@@ -101,7 +101,7 @@ MUTATIONS = [
     ("codex: the hub block is written with both switches off", 'elif os.environ.get("HUB_HOME"):', "elif True:", C),
     # seat-file template
     ("fleet: Artifact is not denied", '"claude": ["Artifact"]', '"claude": ["Artifacts"]', S),
-    ("fleet: the builder has no advisor model", ', "model": "opus-medium" }', " }", S),
+    ("fleet: the builder has no advisor model", '"advisor": { "model": "opus-medium" }', '"advisor": {}', S),
     ("fleet: the lead excludes ~/.claude/CLAUDE.md", '"capability": "lead",\n      "instructions": "full"', '"capability": "lead",\n      "instructions": "worker"', S),
     ("fleet: COORDINATOR_SEAT is not the seat", '(dict "COORDINATOR_SEAT" .seat)', '(dict "COORDINATOR_SEAT" "seat")', F),
     ("fleet: a kept canonical skill is turned off", '{{-   if and (not (has $name $keep)) (ne $name "main-inbox") -}}', '{{-   if ne $name "main-inbox" -}}', F),

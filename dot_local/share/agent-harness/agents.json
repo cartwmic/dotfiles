@@ -32,7 +32,7 @@
     },
     {
       "name": "steward-retro",
-      "host": "agent-host",
+      "host": "omarchy",
       "brain": "thread:steward-retro",
       "seat": "scout",
       "owner_repo": "cartwmic/dotfiles",
@@ -46,7 +46,7 @@
     },
     {
       "name": "steward-retro-mistakes-report",
-      "host": "agent-host",
+      "host": "omarchy",
       "brain": "thread:steward-retro-mistakes-report",
       "seat": "none",
       "owner_repo": "cartwmic/dotfiles",
@@ -57,11 +57,11 @@
           "approval_row": "steward-retro-mistakes-report"
         }
       ],
-      "note": "Seat none: its precheck (mistakes-report) is model-free and never wakes a model, so no seat is read."
+      "note": "Seat none: its precheck (mistakes-report) is model-free, so it has no thread and no seat of its own. The helpers it starts on the linked computers run the scout model."
     },
     {
       "name": "steward-retro-lead",
-      "host": "agent-host",
+      "host": "omarchy",
       "brain": "thread:steward-retro-lead",
       "seat": "lead",
       "owner_repo": "cartwmic/dotfiles",
@@ -383,11 +383,6 @@
       "kind": "approval-row",
       "id": "agent-events",
       "reason": "Systemd user timer; agent-events exporter every 2 minutes; the row says no model call."
-    },
-    {
-      "kind": "approval-row",
-      "id": "landing-log-copy",
-      "reason": "Systemd user timer; daily copy of the cut-down landing log to the agent host; the row says no model call."
     },
     {
       "kind": "approval-row",

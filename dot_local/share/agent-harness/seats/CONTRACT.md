@@ -80,9 +80,11 @@ restarts. The removed set-ups are `coordinator`, `claude-judge` and every
 
 1. Copy `~/.config/agent-harness/seat-models.json` and
    `~/.t3/userdata/settings.json`. Keep both copies on that computer, readable
-   only by you and never in a repository: T3's settings can hold keys. With
-   `seat-models set`, point each row that names a removed set-up at
-   `claudeAgent`. Keep model, effort and label.
+   only by you and never in a repository: T3's settings can hold keys. Also
+   write down which set-up each thread is on (`providerInstanceId` in
+   `t3_thread_list`): neither copy holds that. With `seat-models set`, point
+   each row that names a removed set-up at `claudeAgent`. Keep model, effort
+   and label.
 2. Check the table with the reader of the change, from its checkout. The
    installed reader still accepts the old names.
 
@@ -102,8 +104,8 @@ restarts. The removed set-ups are `coordinator`, `claude-judge` and every
 5. Merge, apply, and run `scripts/harness_parity.py --live --require-t3`. It
    names every separate set-up and settings file that is left.
 
-**Way back.** Before the merge: put the rows and threads back from the copy.
-After it:
+**Way back.** Before the merge: put the rows back from the copy and the
+threads from the list. After it:
 
 1. Revert the change and apply. That writes the files again, and each `seat-*`
    and `claude-judge` entry that the computer had. It does not write
@@ -111,11 +113,12 @@ After it:
 2. Put `providerInstances.coordinator` back into `~/.t3/userdata/settings.json`
    from the copy of step 1, and only that entry. Do it before its row and thread.
 3. Allow usage in T3 for the other restored set-ups; the `coordinator` entry
-   brings its own. Then put back rows and threads.
+   brings its own. Then put back the rows from the copy and the threads from
+   the list.
 
-The revert leaves nothing that the older version does
-not know: on a fresh server the `claudeAgent` entry stays, as T3 itself makes
-it, and the older version sets its window.
+The revert leaves nothing that the older version does not know: on a fresh
+server the `claudeAgent` entry stays, as T3 itself makes it, and the older
+version sets its window.
 
 Tests: `tests/seat-models`, `tests/t3-hub`, `tests/harness-parity`,
 `tests/caller-limits` and `tests/profiles`.

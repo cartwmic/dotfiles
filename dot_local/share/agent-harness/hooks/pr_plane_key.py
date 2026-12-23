@@ -2,7 +2,7 @@
 """pr_plane_key.py: the personal-profile half of `pr-body-check` (rendered into the shim by chezmoi on `personal` only; the work profile never gets this file).
 
 usage: pr_plane_key.py gate     [pr-body-check arguments]   the Plane key gate: every PR body names a real Plane work item
-       pr_plane_key.py degraded [pr-body-check arguments]   the body rules that run on personal, where the coordinator's pr-body-check.ts is not run
+       pr_plane_key.py degraded [pr-body-check arguments]   the check of the head's runs, where the coordinator's pr-body-check.ts is not run
 
 `gate` reads the body the arguments name: the file of `--body-file F`, else the pull request of `REPO PR` (or `--pr N [--repo R]`), read with `gh pr view`. The body must hold a line
 `Plane: PROJ-N` (a project identifier, a dash, a sequence number). Each key is checked with `plane-item exists KEY`, the one place that talks to Plane. A body with no such line, a malformed
@@ -17,10 +17,9 @@ deferral never passes on a key nobody could check.
 `Plane: none` (or no Plane line at all) is accepted for one thing only: a script-made pin or release PR, found by its title, its head branch and every changed file together, from the
 pull request itself (so only where a PR exists: the `REPO PR` forms). The four kinds are written below (PIN_KINDS); a normal PR with `Plane: none` is refused. Every use is logged as `exempt`.
 
-`degraded` is what `pr-body-check` runs on `personal` after the gate (the coordinator's pr-body-check.ts and the legacy coordinator checkout are not used there): the checks that need only text or GitHub. It refuses a
-body that still holds a raw claim token (the expansion needs the coordinator's claims store), copies the body to `--claims-out` for `pr-open`, and, in the merge form, requires the head's
-own check runs to be complete and green (`gh pr view --json statusCheckRollup`: none, pending or red is a refusal, as nothing else then looks at the PR's head). It prints and logs the
-rules it did not run (LOST). Public-text and the review-thread checks are already native in the shim and run either way.
+`degraded` is what `pr-body-check` runs on `personal` in the merge form after the gate (the coordinator's pr-body-check.ts and the legacy coordinator checkout are not used there): the head's own check
+runs must be complete and green (`gh pr view --json statusCheckRollup`: none, pending or red is a refusal, as nothing else then looks at the PR's head).
+Public-text and the review-thread checks are already native in the shim and run either way.
 
 Log: one JSON line per run in ${XDG_STATE_HOME:-~/.local/state}/agent-harness/pr-body-check.jsonl (PR_BODY_CHECK_LOG names another file): time, mode, form, repo, PR number, outcome
 (`ok`, `exempt`, `refused`, `degraded`), the reason, a kind for an exemption, the keys checked and the duration. Never a body, a title or a token.
@@ -40,7 +39,7 @@ from pathlib import Path
 TOOL = "pr-body-check"
 KEY_LINE = re.compile(r"^\s*Plane:[ \t]*(.*?)[ \t\r]*$", re.I | re.M)
 KEY = re.compile(r"[A-Za-z][A-Za-z0-9]*-[0-9]+")
-VALUE_FLAGS = {"body-file", "claims-out", "commits-file", "diff-file", "files-file", "head", "pr", "repo", "base", "title", "owner-approved"}
+VALUE_FLAGS = {"body-file", "commits-file", "diff-file", "files-file", "head", "pr", "repo", "base", "title", "owner-approved"}
 TIMEOUT = int(os.environ.get("PR_BODY_CHECK_TIMEOUT") or 90)  # seconds for one gh or plane-item call; the tests shorten it
 DEFAULT_OWNER = "cartwmic"
 
@@ -53,13 +52,6 @@ PIN_KINDS = (
      "files": lambda p: p in ("CHANGELOG.md", "Cargo.lock", "Cargo.toml")},
 )
 
-# What the coordinator's pr-body-check.ts does that the personal run does not: named so the owner reads the loss, not guesses it.
-LOST = (
-    "principles table in the PR record (needs pr-record)", "bookkeeping and history in the body", "task ids in title, body and diff", "Decisions and Promises lines",
-    "proven-head, description-checked and narrative-fresh rules (need the record or the claims store)", "record jobs and the per-change suite", "intent-review rule",
-    "known-limits-record", "claim-token expansion",
-)
-
 
 class Refuse(Exception):
     def __init__(self, reason, message, code=1):
@@ -68,7 +60,7 @@ class Refuse(Exception):
 
 
 def parse(argv):
-    """The pr-body-check arguments the gate reads: repo, pr, body_file, claims_out, skip_review, flags (long name -> last value)."""
+    """The pr-body-check arguments the gate reads: repo, pr, body_file, skip_review, flags (long name -> last value)."""
     flags, positional, i = {}, [], 0
     skip_review = False
     while i < len(argv):
@@ -90,7 +82,7 @@ def parse(argv):
     if len(positional) >= 2 and positional[1].isdigit():
         repo, pr = positional[0], positional[1]
     merge_form = len(positional) >= 2 and positional[1].isdigit() and not skip_review and "body-file" not in flags
-    return {"repo": normal_repo(repo), "pr": pr if pr and pr.isdigit() else None, "body_file": flags.get("body-file"), "claims_out": flags.get("claims-out"),
+    return {"repo": normal_repo(repo), "pr": pr if pr and pr.isdigit() else None, "body_file": flags.get("body-file"),
             "skip_review": skip_review, "merge_form": merge_form}
 
 
@@ -128,10 +120,8 @@ def gh_json(args, fields):
 
 def read_body(args, pr_facts):
     if args["body_file"]:
-        if args["body_file"] == "-":
-            raise Refuse("body-unreadable", "--body-file - was not buffered by the shim: the Plane gate cannot read it", 2)
         try:
-            return Path(args["body_file"]).read_text(encoding="utf-8")
+            return (sys.stdin.buffer.read() if args["body_file"] == "-" else Path(args["body_file"]).read_bytes()).decode("utf-8")
         except (OSError, UnicodeDecodeError) as exc:
             raise Refuse("body-unreadable", "cannot read the body file %s (%s): the Plane gate does not pass on an unread body" % (args["body_file"], type(exc).__name__))
     if args["pr"]:
@@ -256,31 +246,11 @@ def gate(args):
             raise Refuse("none-refused", "`Plane: none` is accepted only for a script-made pin or release PR (title, branch and files all matching: Loop Engine pin, Loop Engine release prep), "
                          "and only where the PR exists (`pr-body-check REPO PR`). Name the Plane work item this PR is for: `Plane: PROJ-N`")
         if not keys:
-            raise Refuse("key-missing", "the PR body has no `Plane: PROJ-N` line. Add the Plane work item this PR is for (create one in Plane if there is none), as its own line")
+            raise Refuse("key-missing", "the PR body has no `Plane: PROJ-N` line. Put the `Intent:` line that `change brief` prints in the body, and `pr-open` fills this line in from the approved request. "
+                         "Without a request, add the Plane work item this PR is for (create one in Plane if there is none), as its own line")
     for key in keys:
         plane_exists(key)
     return "ok", {"keys": keys, "defer_keys": check_deferrals(body)}
-
-
-def degraded(args):
-    problems = []
-    if args["body_file"]:
-        if args["body_file"] == "-":
-            raise Refuse("body-unreadable", "--body-file - was not buffered by the shim", 2)
-        try:
-            text = Path(args["body_file"]).read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError) as exc:
-            raise Refuse("body-unreadable", "cannot read the body file %s (%s)" % (args["body_file"], type(exc).__name__))
-        if re.search(r"\{\{\s*claim:", text):
-            raise Refuse("raw-claim", "the body still holds a claim token: its expansion needs the coordinator's claims store, which the personal profile does not use. Write the evidence in plain text")
-        if args["claims_out"]:
-            try:
-                Path(args["claims_out"]).write_text(text, encoding="utf-8")
-            except OSError as exc:
-                raise Refuse("claims-out", "cannot write --claims-out %s (%s)" % (args["claims_out"], type(exc).__name__), 2)
-    if args["merge_form"]:
-        head_runs(args)
-    return problems
 
 
 def head_runs(args):
@@ -342,9 +312,8 @@ def main(argv=None):
             outcome, extra = gate(args)
             log(mode, args, started, outcome, None, extra)
             return 0
-        degraded(args)
-        print("pr-body-check: personal profile runs the native rules only, %d coordinator rules not run: %s" % (len(LOST), "; ".join(LOST)), file=sys.stderr)
-        log(mode, args, started, "degraded", None, {"lost": len(LOST)})
+        head_runs(args)
+        log(mode, args, started, "degraded")
         return 0
     except Refuse as exc:
         log(mode, args, started, "refused", exc.reason)

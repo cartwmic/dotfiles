@@ -1,4 +1,4 @@
-"""Seventeen refusals for an agent's shell command, run by refuse_pattern_kill.py after its pkill check, and the door rule that tells a playbook rule. Each names the fix.
+"""Seventeen refusals for an agent's shell command, run by refuse_pattern_kill.py after its pkill check{{ if ne .profile "personal" }}, and the door rule that tells a playbook rule{{ end }}. Each names the fix.
 
 {{/* Profile scope: work keeps its own merge checks and has no personal homelab grant, agent-host volume,
   Linux cluster runner or publication switch. The personal desktop has no coordinator checkout for issue or
@@ -2351,6 +2351,7 @@ def credential_rule(walk, ctx):
             if SECRET_WORD.search(match.group(2)) and MASK_WORD.search(match.group(4)):
                 return CREDENTIAL_REDACT % ("Get-Content ... -replace '%s', '%s'" % (match.group(2)[:40], match.group(4)[:20]))
     return None
+{{- if ne .profile "personal" }}
 
 
 def _without_gh_repo_flag(words):
@@ -2390,7 +2391,6 @@ def door_rule(walk, ctx):
         if told:
             return told
     return None
-{{- if ne .profile "personal" }}
 
 
 # --- bash-engine: a hand-typed Loop Engine write on a lead's or the coordinator's run (design step S2h)
@@ -2625,7 +2625,7 @@ def apply_rule(walk, ctx):
     return None
 
 
-RULES = (poll_rule, heredoc_rule, kube_rule, rollout_rule, raw_merge_rule, merge_rule, pr_body_rule, issue_body_rule, status_write_rule, public_comment_rule, docker_rule, heavy_rule, stash_rule, live_git_rule, shartifacts_link_rule, credential_rule, home_search_rule, {{ if ne .profile "personal" }}bash_engine_rule, {{ else }}shartifact_switch_rule, {{ end }}apply_rule, door_rule)
+RULES = (poll_rule, heredoc_rule, kube_rule, rollout_rule, raw_merge_rule, merge_rule, pr_body_rule, issue_body_rule, status_write_rule, public_comment_rule, docker_rule, heavy_rule, stash_rule, live_git_rule, shartifacts_link_rule, credential_rule, home_search_rule, {{ if ne .profile "personal" }}bash_engine_rule, {{ else }}shartifact_switch_rule, {{ end }}apply_rule{{ if ne .profile "personal" }}, door_rule{{ end }})
 
 
 def refusal(text, ctx):
