@@ -51,12 +51,12 @@ Browse cannot see passkey prompts or browser dialogs. Use the screen tool (docs/
 Keep screen input short: every agent on the desktop shares it.
 
 ## Sign in
-This Chromium has no 1Password extension, so there is no 1Password popup. Do not install the extension, and do not unlock the 1Password app. Open the page first: it may be signed in already. If it asks for a sign-in, use the `developer` vault, the only one agents can read:
+This Chromium has no 1Password extension, so there is no 1Password popup. Do not install the extension, and do not unlock the 1Password app. Open the page first: it may be signed in already. If it asks for a sign-in, use the `developer` vault, the only one agents can read. The password goes from the vault into the field and must never appear in a message, a command line, a log or a screenshot. Step 4 is the only command that does this:
 1. Find the login by its address, without showing a password: `op item list --vault developer --categories Login --format json`. Its host must be exactly the page's host. If there is none, stop and tell your lead.
 2. Type the username with Browse.
-3. Click the password field with Browse, then `agent-desktop focus chromium` and take a screenshot. Go on only if the front window is this page and the cursor is in the password field: the next step types into whatever has the keyboard.
-4. `set -o pipefail; op read --no-newline "op://developer/<item id>/password" | wtype -`. The password goes straight into the field. Never read it into a variable, a file, a Browse call or your reply.
-5. Ask the page only whether the field is filled, never for its value. Submit with Browse, then `snapshot` to confirm you are signed in. If the browser offers to save the password, decline.
+3. Click the password field with Browse, then `agent-desktop focus chromium` and take a screenshot. Go on only if the front window is this page, the cursor is in the password field, and `await page.evaluate(() => document.activeElement.type)` returns `password`: the next step types into whatever has the keyboard.
+4. `set -o pipefail; op read --no-newline "op://developer/<item id>/password" | wtype -`. The command names only the item; the password itself goes through the pipe. Never print it, and never use `$(op read ...)`, a variable, a file, `agent-desktop type`, `browse fill` or a Browse call for it: those put it in a command line or in your session's record.
+5. Take no screenshot and do not press "show password" until the page has moved on. Ask the page only whether the field is filled, never for its value. Submit with Browse, then `snapshot` to confirm you are signed in. If the browser offers to save the password, decline.
 If the site wants a code by email or text, read it from Gmail or Beeper; do not ask Michael first.
 
 **A passkey is Michael's step.** You cannot use his passkeys here. Close the prompt with Escape and look for another method on the page. If there is only the passkey or a backup code, stop and tell your lead which site it is. Never use a backup code without his yes.
