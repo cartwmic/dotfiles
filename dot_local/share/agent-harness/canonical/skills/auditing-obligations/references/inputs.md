@@ -8,6 +8,7 @@
 | `shartifact` | a shartifacts page and its comment threads | one JSON file: `{"artifact": <get_artifact result>, "comments": <artifact_comments result, op list, all true>}` (either key alone is read) | page: the shape of a real `get_artifact` result (`id`, `revisions[version, title, kind, content]`), run on a fixture of that shape; threads: fixture only (the page read had an empty `threads` list) |
 | `workitem` | a GitHub issue or pull request, or a Plane work item | GitHub: `gh issue view N --json number,title,body,comments,state,url,createdAt,author > issue.json` (or `gh pr view`). Plane: the `workitem` retrieve result plus a `comments` list from `workitem_comment` list, in one JSON file | GitHub: real (`cartwmic/dotfiles#1371` run end to end; `#1374` adapted only); Plane: fixture only (the Plane server here answered 404 to a list call, so no real item was read) |
 | `transcript` | a session record of Claude Code, Codex, Pi, Cursor or Antigravity | `cut_window.py RECORD CUT_DIR --hours N` (or `--from`/`--to`, `--whole-session`); pass `CUT_DIR` | Claude Code: real sessions; the other four: fixture only (see [sources.md](sources.md)) |
+| `thread` | the owner's messages of one T3 thread and the answers to them | `standing.py inputs` writes it, one file per thread | real: run on T3's own store, and on a made-up one |
 
 A new kind is one small module in `scripts/adapters/` (`KIND`, `DESCRIBE`, `read(path)`) and a line in `adapters/__init__.py`; `--kind-file KIND=PATH` reads it without a new flag.
 

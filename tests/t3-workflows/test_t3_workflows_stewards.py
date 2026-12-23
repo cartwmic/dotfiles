@@ -1323,7 +1323,7 @@ class T3WorkflowsTests(unittest.TestCase):
         for name in (*EXPECTED_STEWARDS, *LINK_RENEW):
             entry = re.search(r"^  %s:\n((?:    .*\n)+)" % name, text, re.M).group(1)
             self.assertIn("    hosts: [agent-host]\n", entry, name)
-        for name in OMARCHY_STEWARDS:   # pinned to omarchy: the T3 database and the session records are there
+        for name in OMARCHY_STEWARDS:   # pinned to omarchy: the T3 database is there
             entry = re.search(r"^  %s:\n((?:    .*\n)+)" % name, text, re.M).group(1)
             self.assertTrue(entry.startswith('    kind: t3-workflow\n    schedule: "daily 04:00"\n    enabled: true\n    hosts: [omarchy]\n    approved_by: michael\n    approved_at: "2026-12-08"\n'), name)
         self.assertIn("    hosts: [omarchy, agent-host]\n", re.search(r"^  watchdog-hourly:\n((?:    .*\n)+)", text, re.M).group(1))
