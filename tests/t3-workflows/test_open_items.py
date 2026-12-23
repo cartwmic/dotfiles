@@ -141,7 +141,6 @@ class OpenItems(unittest.TestCase):
         return [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
-
 class Listing(OpenItems):
     def test_no_mode_is_a_usage_error_that_names_fleet_view_and_is_logged(self):
         self.fixture_with(all_items=[gate("approve-plan", "run-plan", "Plan?", PLAN_CHOICES)])
@@ -180,15 +179,7 @@ class Listing(OpenItems):
                 self.assertEqual(len(args), 9)
 
 
-
-
-
-
-
-
-
 class Faults(OpenItems):
-
 
     def test_t3_that_fails_on_the_gate_call_is_logged_as_the_t3_step(self):
         self.fixture_with(faults={"all": {"exit": 2, "stderr": "t3 could not read the workflow store.\n"}})
@@ -252,7 +243,6 @@ class Reach(OpenItems):
         self.assertEqual([e["key"] for e in json.loads(r.stdout)], ["run-plan:approve-plan"])
         self.assertNotIn("plan-x", r.stdout)
 
-
     def test_a_log_that_cannot_be_written_is_said_on_stderr_and_the_exit_is_kept(self):
         blocker = self.tmp / "not-a-dir"
         blocker.write_text("x", encoding="utf-8")
@@ -260,7 +250,6 @@ class Reach(OpenItems):
         r = self.run_open_items(args=["--json"], env_extra={"DECISION_CLI_LOG": str(blocker / "decision-cli.jsonl")})
         self.assertEqual((r.returncode, r.stdout), (0, "[]\n"))
         self.assertIn("could not write the call log", r.stderr)
-
 
 
 class Movers(OpenItems):
@@ -281,7 +270,6 @@ class Movers(OpenItems):
         r = self.run_open_items(args=["--json"])
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual([(e["key"], e["mover"]) for e in json.loads(r.stdout)], [("run-u:unknown-ask", None)])
-
 
     def test_a_malformed_table_is_the_same_as_a_missing_one(self):
         bad = self.tmp / "bad.json"
@@ -432,7 +420,6 @@ class Gaps(OpenItems):
         r = self.run_open_items(args=["--measures", "--json"], env_extra=env_extra)
         self.assertEqual(r.returncode, 0, r.stderr)
         return json.loads(r.stdout)
-
 
     def test_a_card_on_a_listed_gate_is_a_duplicate_line_and_an_overridden_card_is_not(self):
         plan = self.aged(gate("approve-plan", "run-plan", "Plan?", PLAN_CHOICES, links=self.link), 1)
@@ -600,7 +587,6 @@ class Measures(unittest.TestCase):
         self.assertEqual(self.log_rows()[-1]["outcome"], "usage-error")
 
 
-
 class BrokenOnPurpose(unittest.TestCase):
     def test_each_broken_rule_of_a_queued_notice_fails_the_test_that_guards_it(self):
         """The broken copy is a file of its own. A's question must end at its queued notice, and B's must not end at the watchdog's row."""
@@ -623,8 +609,6 @@ class BrokenOnPurpose(unittest.TestCase):
 
 class Fold(OpenItems):
     """Step 3: a card about an owner gate folds onto the gate (folded_cards in --json, and the duplicate measure)."""
-
-
 
     def test_a_refused_card_is_an_also_row_in_json_and_an_identical_one_is_dropped(self):
         plan = gate("approve-plan", "run-p", "Plan?", PLAN_CHOICES, recommendation="Approve: the intent matches.")

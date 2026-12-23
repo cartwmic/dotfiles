@@ -1,14 +1,11 @@
 #!/usr/bin/env python3
 """open-items: the open decision cards and owner gates as data, for the other commands (fleet-view, gate-park, decision-open, the watchdog).
 
-    open-items
-        Takes no arguments: a usage error (exit 64) that names fleet-view for the owner's check-in and --json for the data.
-        The owner's check-in is fleet-view's, not this command's.
-
     open-items --json
         Prints one JSON array, one object per open question (cards, and every gate including agent gates): key (runId:name), kind (card or gate), mover,
         item, question, choices, links, recommendation, runId, name, askedAt, thread, pageBacked and complete (question text present and, for a page-backed
-        gate, at least one link). A gate's item is its key; a card's item is its request.data.item.
+        gate, at least one link). A gate's item is its key; a card's item is its request.data.item. choices is every choice in the order T3 shows it:
+        {value, description, requireReason}, or only {value} when T3 has no more on it.
 
     open-items --match
         Reads one card as JSON on stdin (a decision-open payload with item and links, or a question from `t3 workflow questions --json`) and prints
@@ -26,9 +23,9 @@
         T3's status reads show a run whose title is "<workflow> <run>" that started before the ask (a PR-URL run has no name in its title, so only its run-end row closes it).
 
 The table is GATE_MOVERS_PATH, else ~/.local/share/agent-harness/workflow_clients/gate-movers.json. A missing or malformed table is not a
-crash: text and --json still list every non-card question with mover "unknown", say "Gate table missing: <path>" and exit 2 (not 1, so a caller can tell a missing table from a failed read).
+crash: --json still lists every non-card question with mover "unknown", says "Gate table missing: <path>" and exits 2 (not 1, so a caller can tell a missing table from a failed read).
 
-The cards come from `decision-answer list` (the sibling command, run as a subprocess). The questions come from one `t3 workflow questions --json`.
+The cards and gates come from one `t3 workflow questions --json`. The owner reads them in fleet-view, so a call with no mode is a usage error that says so.
 
 Exit codes: 0 printed (a JSON array, or a match), 1 cli-error (t3 failed, could not be started, or
 did not print a JSON array; one line on stderr, nothing on stdout), 2 table-missing (the array is printed with mover unknown, as above),

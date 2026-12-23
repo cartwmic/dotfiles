@@ -9,7 +9,8 @@ stdin is one JSON object with a non-empty string key; the rest is passed on unch
 `t3 workflow start decision --key KEY --json --input JSON` and reads the run from its reply.
 
 A card must have a `recommendation` (one plain sentence; the generic "Check the numbered lines..." text does not count), and the first
-sentence of `decision` must be at most 120 characters. Otherwise no card opens (exit 64, refused-question), before anything else is checked.
+sentence of `decision` must be at most 120 characters: the owner's check-in shows these two. Otherwise no card opens (exit 64,
+refused-question) and t3, open-items and plan-record are not called.
 Before it starts a card, it asks `open-items --match` whether the card is about an open owner gate (same item, or same link).
 If so it starts nothing: it logs the gate's line as the recommendation (gate-recommended, source decision-refused) and exits 3.
 `--separate` skips that check, for a question that is really a different one; the card is then never folded onto the gate.
@@ -283,11 +284,11 @@ def question_problem(payload):
     recommendation = payload.get("recommendation")
     if not isinstance(recommendation, str) or not recommendation.strip() or recommendation.strip().startswith(GENERIC_RECOMMENDATION):
         return ('the card has no recommendation. Write the one thing you advise, in one plain sentence, for example '
-                '"recommendation": "Approve the plan; it matches the request."')
+                '"recommendation": "Yes: the tests pass and one revert undoes it."')
     length = len(first_sentence(payload.get("decision")))
     if length > LONGEST:
-        return ('the first sentence of "decision" is %d characters; the limit is %d. Put the question in a short first sentence, for example '
-                '"decision": "Merge PR 12 into main?"' % (length, LONGEST))
+        return ('the first sentence of "decision" is %d characters; the limit is %d. Ask the question in a short first sentence that ends with "?" or "." '
+                'and start the next one with a capital letter, for example "decision": "Merge PR 12 into main? It adds the search page."' % (length, LONGEST))
     return None
 
 
@@ -407,7 +408,8 @@ def do_open(call, separate=False):
                   file=sys.stderr)
             return call.finish(EXIT_DUPLICATE, "refused-duplicate")
     if record_line is not None:   # only now: the record's lists can quote the owner, and a refused duplicate logs the recommendation
-        payload["recommendation"] = ("%s (%s)" % (payload.get("recommendation") or "", record_line)).strip()
+        recommendation = payload["recommendation"].strip()
+        payload["recommendation"] = "%s%s (%s)" % (recommendation, "" if recommendation[-1] in ".!?" else ".", record_line)
     code, out, err = run_t3(["workflow", "start", "decision", "--key", key, "--json", "--input",
                              json.dumps(payload, separators=(",", ":"))])
     call.rec["t3_exit"] = code
@@ -446,6 +448,8 @@ Notes:
   - key is unique forever (<short-name>-<yyyymmdd>-<n>, n starts at 1).
   - Put a requesting lead's thread id in replyThreadId; keep your own for a run gate.
   - A choice is a string or {"value":"<short-id>","description":"...","requireReason":true}. Values are short ids (letters, digits, hyphens).
+  - "recommendation" is required: the one thing you advise. The first sentence of "decision" is at most 120 characters. The owner's check-in
+    shows these two, so without them no card opens.
   - The card posts the decision and the recommendation in the Coordinator's thread as you write them, and Main reads them out on a phone: one or two plain sentences each.
   - Links need a non-blank label and an http or https url.
   - A card that asks for approval of a plan or design needs "planRecord": the path of a plan record
