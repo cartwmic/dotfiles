@@ -99,8 +99,6 @@ class PersonalRender(unittest.TestCase):
             '    """ISSUE_OPEN, from gh_surface\'s verdict: an issue made by `gh issue create`, a REST POST on `issues` or the graphql `createIssue` has to go through `issue-open`. It waits until',
         '    checks the title and the body for private details."""':
             '    the coordinator checkout holds the claims command; the refusals of the table (an issue\'s text, `gh issue delete`) do not wait, since they name no tool to install."""',
-        '    "Run the job with `run-and-wake -- <cmd>` and end your turn: the end of the job wakes you."':
-            '    "Run the job with `run-and-wake -- <cmd>`: builders wait for it as run-and-wake says, and other seats end their turn."',
         '    if ctx.profile not in GATE_PROFILES:':
             '    if ctx.profile not in GATE_PROFILES or not _issue_open_armed(ctx):',
     }
