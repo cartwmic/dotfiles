@@ -1,0 +1,52 @@
+// Reads the weekly and monthly allowances T3 shows and says which need a warning: `node --experimental-strip-types allowance-check.ts --t3 <t3 command>`.
+// The watchdog runs it once an hour (workflow_clients/allowance-warning.ts). It sends nothing and remembers no message: it gets the marks on stdin (`{now, marks, test?}`) and prints
+// `{t3, hub, allowances, notices, marks}` as one JSON line. The rules are in allowances.ts.
+// The readings are kept in $XDG_STATE_HOME/steward-checks/allowances/history.jsonl (default ~/.local/state), without account names.
+import { execFile } from "node:child_process";
+import { mkdirSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { fromHub, fromT3, judge, needsHub } from "./allowances.ts";
+import type { Allowance, Marks } from "./allowances.ts";
+import { hubStatusOf } from "./burn-check.ts";
+import { keepHistory, readHistory } from "./history.ts";
+import { createLimitsReader } from "./limits-hub.ts";
+import { opRead } from "./op-read.ts";
+import { stateHomeOf } from "./steward-log.ts";
+import type { HubStatus } from "./steward-log.ts";
+import { loadBurnConfig } from "./token-burn-config.ts";
+
+const T3_TIMEOUT_MS = 20_000;
+
+/** What T3 printed, or why there is nothing. The reason holds none of T3's own words: they can name an account. */
+function readT3(bin: string): Promise<{ text: string; why: string }> {
+  return new Promise((resolve) => {
+    execFile(bin, ["usage", "limits"], { timeout: T3_TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024, encoding: "utf8" }, (error, stdout) => {
+      const why = !error ? "" : error.killed ? "timed out" : typeof error.code === "number" ? `exit ${error.code}` : "could not be started";
+      resolve({ text: stdout, why });
+    });
+  });
+}
+
+async function readHub(env: NodeJS.ProcessEnv, home: string, now: number): Promise<{ status: HubStatus; allowances?: Allowance[] }> {
+  const { config } = loadBurnConfig(env, home);
+  const { limits_hub_url: hubUrl, limits_hub_key: ref } = config ?? {};
+  if (hubUrl === undefined || ref === undefined) return { status: "not-configured" };
+  const outcome = await createLimitsReader({ hubUrl, opRead: () => opRead(ref, env, home) }).read();
+  return { status: hubStatusOf(outcome), ...(outcome.kind === "read" ? { allowances: fromHub(outcome.accounts, now) } : {}) };
+}
+
+const env = process.env;
+const home = env.HOME || homedir();
+const input = JSON.parse(readFileSync(0, "utf8")) as { now: number; marks: Marks; test?: boolean };
+const reply = await readT3(process.argv[process.argv.indexOf("--t3") + 1]!);
+const t3 = reply.why === "" ? fromT3(reply.text) : undefined;
+const hub = needsHub(t3, input.now) ? await readHub(env, home, input.now) : undefined;
+
+const dir = join(stateHomeOf(env, home), "steward-checks", "allowances");
+mkdirSync(dir, { recursive: true });
+const file = join(dir, "history.jsonl");
+const history = readHistory(file);
+const { keep, ...result } = judge({ now: input.now, t3, hub: hub?.allowances, history, marks: input.marks, test: input.test });
+keepHistory(file, history, keep, new Date(input.now));
+process.stdout.write(`${JSON.stringify({ t3: t3 ? "read" : reply.why || "reply not understood", hub: hub?.status ?? "not asked", ...result })}\n`);

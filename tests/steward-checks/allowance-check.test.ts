@@ -1,0 +1,90 @@
+// allowance-check.ts run as a real process, the way the watchdog runs it: a stand-in `t3`, a stand-in hub, a fake `op`, and a scratch HOME. Nothing here touches the real home directory.
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+import { codexBody, startHub, weekly } from "./hub.ts";
+import type { Hub } from "./hub.ts";
+
+const SCRIPT = fileURLToPath(new URL("../../dot_local/share/steward-checks/allowance-check.ts", import.meta.url));
+const KEY = "HUB-KEY-VALUE";
+const NOW = Date.parse("2026-11-11T12:00:00.000Z");
+const RESET = "2026-11-14T16:00:00.000Z";
+const hoursAgo = (h: number): string => new Date(NOW - h * 3_600_000).toISOString();
+
+describe("allowance-check.ts as a process", () => {
+  let hub: Hub;
+  let home: string;
+  beforeEach(async () => {
+    hub = await startHub({ key: KEY });
+    hub.setAccounts([
+      { auth_index: "c", provider: "claude", email: "c@example.test", usage: weekly(95, RESET) },
+      { auth_index: "x", provider: "codex", email: "x@example.test", usage: codexBody() },
+    ]);
+    home = mkdtempSync(join(tmpdir(), "allowance-check-"));
+    mkdirSync(join(home, ".local/share/op-shim"), { recursive: true });
+    writeFileSync(join(home, ".local/share/op-shim/op"), `#!/bin/sh\necho ${KEY}\n`, { mode: 0o755 });
+    mkdirSync(join(home, ".config/agent-harness"), { recursive: true });
+    writeFileSync(join(home, ".config/agent-harness/token-burn.json"), JSON.stringify({ limits_hub_url: hub.url, limits_hub_key: "op://v/i/f" }), { mode: 0o600 });
+  });
+  afterEach(async () => {
+    await hub.stop();
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  const account = (driver: string, email: string, used: number, checkedAt: string) => ({ id: email, driver, email, plan: "Pro", limits: { checkedAt, windows: [{ kind: "weekly", label: "Weekly", usedPercent: used, resetsAt: RESET }] } });
+  const history = (): string => join(home, "state/steward-checks/allowances/history.jsonl");
+  /** Runs the check with a `t3` that is this shell script. */
+  async function check(t3: string): Promise<{ t3: string; hub: string; allowances: { name: string; state: string; left?: number; source?: string }[]; notices: { text: string }[] }> {
+    const bin = join(home, "t3");
+    writeFileSync(bin, `#!/bin/sh\n${t3}\n`, { mode: 0o755 });
+    const child = spawn(process.execPath, ["--experimental-strip-types", "--disable-warning=ExperimentalWarning", SCRIPT, "--t3", bin], { env: { PATH: process.env.PATH, HOME: home, XDG_STATE_HOME: join(home, "state"), TZ: "UTC" } });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (d: Buffer) => (stdout += d));
+    child.stderr.on("data", (d: Buffer) => (stderr += d));
+    child.stdin.end(JSON.stringify({ now: NOW, marks: {} }));
+    const code = await new Promise((resolve) => child.on("close", resolve));
+    assert.deepEqual([code, stderr], [0, ""]);
+    const kept = existsSync(history()) ? readFileSync(history(), "utf8") : "";
+    for (const secret of [KEY, "op://", "@example.test"]) assert.ok(!(stdout + kept).includes(secret), `${secret} leaked`);
+    return JSON.parse(stdout);
+  }
+  const prints = (...accounts: unknown[]): string => {
+    writeFileSync(join(home, "reply.json"), JSON.stringify({ accounts }));
+    return `[ "$1 $2" = "usage limits" ] && cat "$HOME/reply.json"`;
+  };
+
+  it("fresh numbers: the hub is not asked, and one reading is kept however often T3 shows it", async () => {
+    const t3 = prints(account("claudeAgent", "c@example.test", 95, hoursAgo(1)), account("cursor", "u@example.test", 8, hoursAgo(1)));
+    const got = await check(t3);
+    assert.deepEqual([got.t3, got.hub, hub.requests.length, got.notices.length], ["read", "not asked", 0, 1]);
+    await check(t3);
+    assert.equal(readFileSync(history(), "utf8").trim().split("\n").length, 2);
+  });
+
+  it("numbers of three hours ago: Claude and Codex come from the hub, Cursor is not known", async () => {
+    const got = await check(prints(account("claudeAgent", "c@example.test", 1, hoursAgo(3)), account("codex", "x@example.test", 1, hoursAgo(3)), account("cursor", "u@example.test", 99, hoursAgo(3))));
+    assert.equal(got.hub, "read");
+    assert.deepEqual(got.allowances.map((a) => [a.name, a.state, a.left, a.source]), [["Claude weekly allowance", "low", 5, "hub"], ["Codex weekly allowance", "ok", 45, "hub"], ["Cursor weekly allowance", "not known", undefined, undefined]]);
+    assert.deepEqual(got.notices.map((n) => n.text), ["Claude's weekly allowance has 5% left and resets on Saturday 14 November at 16:00. How long it will last is not known yet."]);
+  });
+
+  it("a T3 that crashes, prints rubbish or is not there: the hub still gives Claude and Codex", async () => {
+    for (const [t3, why] of [["echo c@example.test >&2; exit 1", "exit 1"], ["echo rubbish", "reply not understood"], ["", "reply not understood"]]) {
+      const got = await check(t3!);
+      assert.deepEqual([got.t3, got.hub, got.notices.length], [why, "read", 1]);
+      assert.deepEqual(got.allowances.map((a) => a.state), ["low", "ok", "not known"]);
+    }
+  });
+
+  it("no T3 and no hub: nothing is known, nothing is said and nothing is kept", async () => {
+    hub.failAll(503);
+    const got = await check("exit 1");
+    assert.deepEqual([got.hub, got.notices, got.allowances.map((a) => a.state)], ["down", [], ["not known"]]);
+    assert.ok(!existsSync(history()));
+  });
+});

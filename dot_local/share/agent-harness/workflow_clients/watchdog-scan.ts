@@ -437,7 +437,10 @@ interface Alerted {
   // B1 receipts (Trust 2.2a): one record per watchdog send, written by deliverNotice and read back by readbackPass. Optional, so a state file from before this change still loads.
   deliveries?: DeliveryRecord[];
   untold: Untold;
+  // The allowance warning (allowance-warning.ts): when it last read, in ms, and the warnings already sent. Optional, so a state file from before it still loads.
+  allowances?: AllowanceState;
 }
+export interface AllowanceState { checkedAt: number; marks: Record<string, unknown> }
 
 // B1 receipts (Trust 2.2a). A send is saved with its destination, marker, send time, attempt and pre-send anchor, then read back on later scans.
 // `anchor` is the newest message before the send ("anchor", matched by run id and text hash), "empty" for a successful read of an empty thread, or "unknown" when the pre-send read failed (such a send never confirms).
@@ -503,6 +506,14 @@ function writeAlerted(file: string, alerted: Alerted): string {
   } catch (err) {
     return String((err as Error).message ?? err).split("\n")[0];
   }
+}
+
+export function readAllowanceState(): AllowanceState {
+  const { checkedAt, marks } = readAlerted(commonPaths().alertedPath).allowances ?? {};
+  return { checkedAt: Number(checkedAt) || 0, marks: marks !== null && typeof marks === "object" ? marks : {} };
+}
+export function saveAllowanceState(state: AllowanceState): void {
+  mutateDeliveries(commonPaths().alertedPath, (_, saved) => { saved.allowances = state; });
 }
 
 function takeUntold(alerted: Alerted, found: Candidates): void {
@@ -1595,7 +1606,7 @@ function anchoredRunner(t3Bin: string, dest: string, attempt: number, readAnchor
 }
 
 // The Watchdog notice kinds whose direct send may be confirmed after a 130 exit. The shared steward reply (coordinator-reply) is not listed and keeps its exit handling unchanged.
-const WATCHDOG_KINDS = new Set(["watchdog-alert", "stuck-work", "quiet", "open-items"]);
+const WATCHDOG_KINDS = new Set(["watchdog-alert", "stuck-work", "quiet", "open-items", "allowance"]);
 
 // Every send is saved (a failed one at once, counted once by sweepDeliveries). `extra.items` names the items the notice is about.
 // `extra.once` is a line of the notice that is said once: it is on the log row, but not in the retry. `rest` is the notice without it; with no rest, nothing is read back.

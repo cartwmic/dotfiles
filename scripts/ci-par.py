@@ -102,6 +102,7 @@ def list_tests(d, pattern="test*.py"):
 # These weights set only the order. Every test file runs, including new ones, which get the mean weight.
 MEASURED_SECONDS = {
     "tests/t3-workflows": {
+        "test_allowance_warning.py": 10.695,
         "test_ask_owner.py": 23.345,
         "test_bars.py": 2.641,
         "test_coordinator_clear.py": 10.909,

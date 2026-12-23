@@ -405,6 +405,8 @@ node_tests() {
   iso_log=$(mktemp "${TMPDIR:-/tmp}/ci-linux-node-isolated.XXXXXX")
   node --experimental-strip-types --disable-warning=ExperimentalWarning --test \
     tests/node-no-leak/leak-guard.test.mjs \
+    tests/steward-checks/allowances.test.ts \
+    tests/steward-checks/allowance-check.test.ts \
     tests/steward-checks/burn-rate.test.ts \
     tests/steward-checks/burn-check.test.ts \
     tests/steward-checks/burn-check-process.test.ts \

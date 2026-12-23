@@ -5,7 +5,7 @@
 // and writes <state>/burn-rate/latest.json. Without `--always` it wakes only for a gap whose key it has not woken for yet (<state>/burn-rate/woke.json); with `--always` it wakes with the reading.
 // The chosen accounts are the config key `burn_accounts`; unset means every Claude account the hub returns. A hub that cannot be read never wakes from stale numbers.
 // <state> is $XDG_STATE_HOME/steward-checks (default ~/.local/state). Every call adds one line to $XDG_STATE_HOME/agent-ops/steward-checks.jsonl (steward-log.ts).
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { burnRate } from "./burn-rate.ts";
@@ -13,6 +13,7 @@ import type { AccountReading, BurnResult, HistoryLine } from "./burn-rate.ts";
 import { burnText } from "./burn-text.ts";
 import { parseCheckInput } from "./check-input.ts";
 import type { CheckInput, CheckOutput, JsonValue } from "./check-input.ts";
+import { keepHistory, readHistory } from "./history.ts";
 import { migrateBurnState } from "./legacy-coordinator.ts";
 import { createLimitsReader } from "./limits-hub.ts";
 import type { AccountLimits, LimitsOutcome } from "./limits-hub.ts";
@@ -21,8 +22,6 @@ import { opRead } from "./op-read.ts";
 import { appendLog, stateHomeOf } from "./steward-log.ts";
 import type { ConfigSource, HubStatus } from "./steward-log.ts";
 import { loadBurnConfig } from "./token-burn-config.ts";
-
-const KEEP_MS = 14 * 24 * 3_600_000;
 
 export interface BurnPorts {
   now(): Date;
@@ -73,21 +72,6 @@ function readingsOf(names: readonly string[], accounts: readonly AccountLimits[]
   });
 }
 
-function readHistory(file: string): HistoryLine[] {
-  if (!existsSync(file)) return [];
-  const lines: HistoryLine[] = [];
-  for (const raw of readFileSync(file, "utf8").split("\n")) {
-    if (raw.trim() === "") continue;
-    try {
-      const line = JSON.parse(raw) as Partial<HistoryLine>;
-      if (typeof line.at === "string" && typeof line.account === "string" && !Number.isNaN(Date.parse(line.at))) lines.push(line as HistoryLine);
-    } catch {
-      // a damaged line is dropped
-    }
-  }
-  return lines;
-}
-
 function writeJson(path: string, value: unknown): void {
   const temp = `${path}.tmp-${process.pid}`;
   writeFileSync(temp, `${JSON.stringify(value)}\n`);
@@ -110,14 +94,9 @@ export async function runBurnCheck(ports: BurnPorts): Promise<{ output: CheckOut
   const earlier = readHistory(historyFile);
   const result: BurnResult = burnRate({ now, accounts: names, readings, history: earlier });
 
-  // Keep 14 days: rewrite only when a line has aged out (the new lines are appended, so two runs at the same minute cannot drop each other's).
-  const fresh = earlier.filter((h) => now.getTime() - Date.parse(h.at) <= KEEP_MS);
-  if (fresh.length !== earlier.length) writeFileSync(historyFile, fresh.map((h) => `${JSON.stringify(h)}\n`).join(""));
   // A hub that could not be read gave no reading to keep.
-  if (hubWhy === undefined) {
-    const lines = readings.map((r): HistoryLine => (r.failure !== undefined ? { at: now.toISOString(), account: r.name, failure: r.failure } : { at: now.toISOString(), account: r.name, usedPercent: r.usedPercent, resetsAt: r.resetsAt }));
-    if (lines.length > 0) appendFileSync(historyFile, lines.map((l) => `${JSON.stringify(l)}\n`).join(""));
-  }
+  const lines = hubWhy !== undefined ? [] : readings.map((r): HistoryLine => (r.failure !== undefined ? { at: now.toISOString(), account: r.name, failure: r.failure } : { at: now.toISOString(), account: r.name, usedPercent: r.usedPercent, resetsAt: r.resetsAt }));
+  keepHistory(historyFile, earlier, lines, now);
 
   const wokeFile = join(ports.burnDir, "woke.json");
   let lastKey: string | null = null;
