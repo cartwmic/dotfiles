@@ -595,9 +595,9 @@ assert(polls.at(-1)<status && status<merge,JSON.stringify(events));
 assert(trace.findIndex(r=>r.step==='merge')<trace.findIndex(r=>r.outcome==='merged'));
 assert.equal(trace.at(-1).merge_sha,JSON.parse(fs.readFileSync(file('snapshot')))[9].merge_commit_sha);
 await reject('wrong-head',/Ambiguous/);
-// The PR was closed and reopened, so its head was tested twice. The newer result counts.
-data.again={[head]:{1:'failure'}}; assert.equal((await land()).outcome,'merged');
-data.again={[head]:{999:'failure'}}; await reject('',/Require successful GitHub Actions ci-ok/);
+// The PR was closed and reopened, so its head was tested twice. For plain `land` the newer result counts, and `land 7` refuses it.
+data.again={[head]:{1:'failure'}}; await reject('',/Ambiguous/); assert.equal((await land('',[7],'',{ready:true})).outcome,'merged');
+data.again={[head]:{999:'failure'}}; await reject('',/Require successful GitHub Actions ci-ok/,[7],'',{ready:true});
 delete data.again;
 assert(!calls().some(a=>a.includes('context=land/reviewed')));
 await reject('status-failed',/gh api failed/);

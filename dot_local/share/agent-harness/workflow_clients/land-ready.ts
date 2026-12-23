@@ -155,9 +155,10 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
         }
       }
       for (const name of required?.names ?? []) {
-        // Closing and reopening a PR tests the same head again. The newest result counts, as on GitHub.
-        const [check] = runs.filter((c: any) => c.name === name && c.app?.slug === "github-actions").sort((a: any, b: any) => b.id - a.id);
-        if (check && check.head_sha !== target.head) {
+        // Closing and reopening a PR tests the same head again. For plain `land` the newest result counts, as on GitHub.
+        // `land <pr>` and an override, which can open a card, still refuse two results.
+        const [check, older] = runs.filter((c: any) => c.name === name && c.app?.slug === "github-actions").sort((a: any, b: any) => b.id - a.id);
+        if ((older && openCard) || (check && check.head_sha !== target.head)) {
           throw Error("Ambiguous GitHub Actions " + name + " on " + target.head);
         }
         if (!check || check.status !== "completed") pending.push(name);
