@@ -24,11 +24,8 @@ MOVED = [  # typed -> what runs
     ("for d in a b; do pytest $d; done", "for d in a b; do kgate -- pytest $d; done"),
     ("X=$(scripts/ci-linux.sh) && echo $X", "X=$(kgate -- scripts/ci-linux.sh) && echo $X"),
     ("bash -c 'cd x && pytest -q'", "bash -c 'cd x && kgate -- pytest -q'"),
-    # what belongs to the run goes with it: its variables, its time limit
-    ("cd sub && A=1 B=\"$HOME/x y\" pytest", "cd sub && kgate -- env A=1 B=\"$HOME/x y\" pytest"),
-    ("timeout 300 python3 -m pytest tests", "kgate -- timeout 300 python3 -m pytest tests"),
-    ("A=1 timeout 9 env B=2 pytest", "kgate -- env A=1 timeout 9 env B=2 pytest"),
-    ("env -i PATH=/x pytest", "kgate -- env -i PATH=/x pytest"),
+    ("timeout 300 python3 -m pytest tests", "kgate -- timeout 300 python3 -m pytest tests"),  # its time limit goes with it
+    ("KEY=x npm test; npm test", "KEY=x npm test; kgate -- npm test"),
     # a wrapper that has to stay here stays in front
     ("run-and-wake -- npm test", "run-and-wake -- kgate -- npm test"),
     ("nice -n 19 run-and-wake -- npm test", "nice -n 19 run-and-wake -- kgate -- npm test"),
@@ -36,6 +33,7 @@ MOVED = [  # typed -> what runs
 ]
 AS_TYPED = ["git status", "kgate -- npm test", "run-and-wake -- kgate -- npm test", "heavy-gate -- kgate -- npm test", "kgate test tests/x", "npm run typecheck", "pytest a.py::test_b",
             "python3 tests/x/test_y.py", "python3 -m unittest pkg.module.Class.test_name", "git commit -m 'npm test'", "heavy-gate priorities",
+            "KEY=x npm test", "cd sub && A=1 B=\"$HOME/x y\" pytest", "env KEY=x npm test", "timeout 9 env KEY=x npm test", "KEY=x timeout 9 npm test",  # the value can be a key
             '"pytest" tests']  # a program name in quotes: no place to put it, so it runs here
 
 
@@ -70,7 +68,7 @@ class Move(unittest.TestCase):
                 self.assertEqual(self.hook(typed), (0, None, ""))
 
     def test_the_agent_is_told_and_the_log_holds_no_command_text(self):
-        answer = self.hook("TOKEN=hush npm test -- --hush")[1]
+        answer = self.hook("npm test -- --hush")[1]
         for said in ("was moved to the cluster", "no exported variable", "the whole output is in the log its last line names"):
             self.assertIn(said, answer["additionalContext"])
         self.assertNotIn("hush", self.log.read_text())

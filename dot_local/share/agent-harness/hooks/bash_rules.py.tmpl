@@ -91,7 +91,7 @@
               On macOS and on the work profile the rule does nothing.
 {{ else }}  A test, journey or stress run (`npm test`, `vitest`, `scripts/journeys.py`, `stress`, a whole Python suite, this repo's suite drivers, a runner script by its file name, `--jobs N` over a
               test folder; `_heavy_spelling` has the list) and anything under `heavy-gate` is not refused: on Linux `on_cluster` puts `kgate -- ` in front of it, so it runs on the cluster.
-              One named test, one test file run directly, typecheck, lint and whatever stands after `kgate` stay as typed.
+              A run with a variable set in front (`KEY=x npm test`), one named test, one test file run directly, typecheck, lint and whatever stands after `kgate` stay as typed.
 {{ end }}  docker      (personal, Linux only)  `docker run`, `docker build`, `docker compose up` and their spellings (`docker container run`,
               `docker image build`, `docker buildx build`, `docker builder build`, `docker-compose up`, global options before the
               subcommand such as `docker -H x run` or `docker compose -f f.yml up`): this workstation runs no local Docker; the refusal
@@ -1945,17 +1945,23 @@ class Matched(str):
     return None
 {{- else }}def _big_runs(text, cwd, home):
     """([(command, its spelling)] for each big test run in `text`, and anything else under heavy-gate, that would run here; how many commands hold kgate). An `env`, `timeout` or `nice` in
-    front of a run belongs to it. A run in a folder known to have no kgate.toml is left out: the cluster cannot take it."""
+    front of a run belongs to it. A run in a folder known to have no kgate.toml is left out: the cluster cannot take it. So is one with a variable set
+    in front (`KEY=x npm test`): the value can be a key or a path of this computer."""
     found, on_kgate, front = [], 0, None
     for cmd in Walk(text, cwd, home).cmds:
         first = front if front and front.words[-len(cmd.words):] == cmd.words else cmd
         front = first if _base(cmd.words[0]) in ("env", "timeout", "nice") else None
         if "kgate" in map(_base, cmd.words):
             on_kgate += 1
-        elif not front and (cmd.cwd is None or any(_has_kgate_file(place) for place in _places(cmd.cwd))):
+        elif not front and not _sets_variable(first, cmd) and (cmd.cwd is None or any(_has_kgate_file(place) for place in _places(cmd.cwd))):
             spelling = _heavy_spelling(cmd.words) or ("heavy-gate" if "heavy-gate" in cmd.under else None)
             found += [(first, spelling)] if spelling else []
     return found, on_kgate
+
+
+def _sets_variable(first, cmd):
+    """Whether a variable is set for the run `cmd`, whose command starts at `first`: `A=1 pytest`, `env A=1 pytest`."""
+    return bool(first.assigns) or any(re.match(r"\w+=", word) for word in first.words[:len(first.words) - len(cmd.words)])
 
 
 def _has_kgate_file(place):
@@ -1969,13 +1975,12 @@ def _has_kgate_file(place):
 
 def on_cluster(text, cwd, home):
     """(`text` with `kgate -- ` in front of each big test run, their spellings), or None when it holds none. The rest of the text stays as typed. Each place is proved by reading the changed
-    text again: more kgate commands and fewer runs here. Variables set for the run (`A=1 pytest`) go with it, and so does a `timeout`, so the wait for the cluster does not use it up."""
+    text again: more kgate commands and fewer runs here. A `timeout` in front goes with the run, so the wait for the cluster does not use it up."""
     moved = []
     found, on_kgate = _big_runs(text, cwd, home)
     while found:
         for cmd, spelling in found:
-            word, put = (cmd.assigns[0].split("=")[0] + "=", "kgate -- env ") if cmd.assigns else (cmd.words[0], "kgate -- ")
-            changed = (text[:m.start()] + put + text[m.start():] for m in re.finditer(r"(?<![\w./=$-])" + re.escape(word), text))
+            changed = (text[:m.start()] + "kgate -- " + text[m.start():] for m in re.finditer(r"(?<![\w./=$-])" + re.escape(cmd.words[0]), text))
             better = next(((new, *read) for new in changed for read in [_big_runs(new, cwd, home)] if read[1] > on_kgate and len(read[0]) < len(found)), None)
             if better:
                 text, found, on_kgate = better
