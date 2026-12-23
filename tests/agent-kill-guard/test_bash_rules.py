@@ -87,7 +87,7 @@ class RawMerge(unittest.TestCase):
             name, message, _ = bash_rules.refusal(raw, context)
             self.assertEqual(name, "raw_merge")
             self.assertIn("refused in agent sessions", message)
-            self.assertIn("land <pr>", message)
+            self.assertIn("Use land, which merges every change that is ready", message)
             self.assertIn("land --override <card-id>", message)
         for repo in ("cartwmic/homelab", "cartwmic/pi-response-visibility"):
             self.assertIsNone(bash_rules.check(self.GATED + " -R " + repo, context))
@@ -137,7 +137,7 @@ esac
                 result = invoke(self.GATED + " -R o/" + repo)
                 self.assertEqual(result.returncode, code, result.stderr)
                 if code:
-                    self.assertIn("land <pr>", result.stderr)
+                    self.assertIn("Use land, which merges every change that is ready", result.stderr)
             self.assertEqual((Path(home) / "requests").read_text().splitlines(),
                              ["api repos/o/%s/branches/main/protection/required_status_checks" % r for r in ("required", "nested", "other", "missing")])
 

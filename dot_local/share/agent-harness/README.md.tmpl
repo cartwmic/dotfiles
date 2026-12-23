@@ -452,11 +452,11 @@ use{{ else }}--ask`. After approval use{{ end }} `change brief intent.json`.
 See the [change contract](change/CONTRACT.md) for the PR fields,
 exceptions, receipts and rollback.
 
-Run `land`. It merges every open PR that is ready and prints why it leaves out
+{{ if eq .profile "personal" }}Run `land`. It merges every open PR that is ready and prints why it leaves out
 each other one. It asks the owner nothing. `land --look` only prints. A PR that
 should wait stays a draft. `land 42`, one PR alone, is for an exception.
 
-{{ if eq .profile "personal" }}`change review` shows the owner's unread comments when it starts.
+`change review` shows the owner's unread comments when it starts.
 {{ end }}`land` checks for unread comments at load and immediately before merge.
 Run `comment-sync check --pr OWNER/REPO#N`, read and answer the comments,
 then run `comment-sync ack --pr OWNER/REPO#N` and retry. Other tools no longer

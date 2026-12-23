@@ -267,7 +267,7 @@ workflow("land", {
     if (reason === undefined) return value!;
     throw Object.assign(Error(reason), { pr: cause.pr, red: cause.red, stage, start });
   };
-  const leftOut = (): Left[] => rows().filter(row => row.step === "left-out");
+  const leftOut = (): Left[] => rows().filter(row => row.step === "left-out").toSorted((a, b) => a.pr - b.pr);
   const said = (left: Left[]) => "Left out: " + left.map(({ pr, reason }) => "#" + pr + ": " + reason.replace(/\.$/, "")).join(". ") + ".";
   const rows = () => actionLines().flatMap(line => { try { return [JSON.parse(line)]; } catch { return []; } }).filter(row => row.run === run.id);
   const cleanup = (head?: string) => logged(log, "cleanup", "cleanup", () => io.cleanup(run.id, head));
