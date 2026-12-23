@@ -271,9 +271,9 @@ fs.writeFileSync(path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml'), 
 const disabled = (await runAsync('steward-x-list', {}));
 if (disabled.result.outcome !== 'skipped-disabled' || disabled.calls.length !== 0) fail(`a disabled steward ran: ${JSON.stringify(disabled)}`);
 
-// as shipped, the two x-list schedules start nothing on their own host (test_t3_workflows.py checks that every other row is still on)
+// as shipped, the two x-list schedules and the two old Claude checks start nothing on their own host (test_t3_workflows.py checks that every other row is still on)
 fs.copyFileSync(approvalsPath, path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml'));
-for (const st of ['steward-x-list', 'steward-x-list-audit']) {
+for (const st of ['steward-x-list', 'steward-x-list-audit', 'steward-token-efficiency', 'steward-token-burn-rate']) {
   const shipped = await runAsync(st, {});
   if (shipped.result.outcome !== 'skipped-disabled' || shipped.calls.length !== 0) fail(`${st} must ship switched off: ${JSON.stringify(shipped)}`);
 }
@@ -1286,8 +1286,8 @@ class T3WorkflowsTests(unittest.TestCase):
         text = APPROVALS.read_text(encoding="utf-8")
         names = re.findall(r"^  ([a-z0-9-]+):\s*$", text, re.M)
         self.assertEqual(sorted(names), sorted((*EXPECTED_SCHEDULED, *EXPECTED_SYSTEMD_TIMERS, *EXPECTED_K8S_CRONJOBS, *EXPECTED_T3_TASKS, *EXPECTED_T3_REMINDERS, *OMARCHY_T3_RECURRING)))
-        # every row is on except agent-events, whose timer was retired on 2026-12-22 (docs/agent-kit-frozen.md), and the two x-list schedules, stopped on 2026-12-23; landing-log-copy waits for the owner's yes
-        off = ("agent-events", "landing-log-copy", "steward-x-list", "steward-x-list-audit")
+        # every row is on except agent-events, whose timer was retired on 2026-12-22 (docs/agent-kit-frozen.md), and the two x-list schedules, stopped on 2026-12-23, and the two old Claude checks (docs/allowance-warning.md); landing-log-copy waits for the owner's yes
+        off = ("agent-events", "landing-log-copy", "steward-x-list", "steward-x-list-audit", "steward-token-efficiency", "steward-token-burn-rate")
         self.assertEqual(text.count("    enabled: false\n"), len(off))
         self.assertEqual(text.count("    enabled: true\n"), len(names) - len(off))
         blocks = {n: re.search(r"^  %s:\n((?:    .*\n)+)" % re.escape(n), text, re.M).group(1) for n in names}
@@ -1328,7 +1328,7 @@ class T3WorkflowsTests(unittest.TestCase):
             self.assertTrue(entry.startswith('    kind: t3-workflow\n    schedule: "daily 04:00"\n    enabled: true\n    hosts: [omarchy]\n    approved_by: michael\n    approved_at: "2026-12-08"\n'), name)
         self.assertIn("    hosts: [omarchy, agent-host]\n", re.search(r"^  watchdog-hourly:\n((?:    .*\n)+)", text, re.M).group(1))
         entry = re.search(r"^  steward-token-efficiency:\n((?:    .*\n)+)", text, re.M).group(1)
-        self.assertIn('    schedule: "daily 08:00"\n    enabled: true\n    hosts: [agent-host]\n    approved_by: michael\n    approved_at: "2026-12-03"\n', entry)
+        self.assertIn('    schedule: "daily 08:00"\n    enabled: false\n    hosts: [agent-host]\n    approved_by: michael\n    approved_at: "2026-12-03"\n', entry)
         for name in EXPECTED_SYSTEMD_TIMERS:
             if name == "landing-log-copy":
                 continue   # waits for the owner's yes, checked above

@@ -10,8 +10,8 @@ renewed, how to park coordinatord, and what to watch.
 |---|---|---|---|
 | `steward-x-list` | daily 06:00 PT | pod | X list scan for blocklist and bot-phrase candidates (read-only) |
 | `steward-x-list-audit` | Sundays (fires daily 12:00, skips other days) | pod | blocklist audit |
-| `steward-token-efficiency` | daily 08:00 | pod | weekly-limit warning from the `burn-daily` reading; when the limits hub does not answer it says the reading is missing |
-| `steward-token-burn-rate` | every 30 min | pod | wakes the scout only when the burn-rate check finds a new gap |
+| `steward-token-efficiency` | daily 08:00 | pod | weekly-limit warning from the `burn-daily` reading; when the limits hub does not answer it says the reading is missing. Off: [allowance-warning](./allowance-warning.md) took over |
+| `steward-token-burn-rate` | every 30 min | pod | wakes the scout only when the burn-rate check finds a new gap. Off, as above |
 | `steward-retro` | daily 17:30 (weekly retro Mondays) | pod | retro of recurring mistakes; reads `~/git/retro` |
 | `steward-retro-mistakes-report` | Mondays 07:30 | pod | runs `mistakes-report`, logs the page URL; no model |
 | `steward-retro-intent-replay` | Mondays 08:00 | pod | replay of merged PRs against the intent they cite |
