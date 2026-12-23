@@ -6,9 +6,9 @@ Usage: standing.py inputs [--now ISO] [--run-id ID] [--t3-home DIR]
        standing.py settle --out OUT [--register F] [--verdicts F] [--empty] [--now ISO]
        standing.py ack --run-id ID
        standing.py close ID --why TEXT [--false] [--miss]
-inputs  gives the window [start, end) (end is 24 hours before now, start is the last settled end), the T3 threads (Main, the Coordinator, every lead: thread_seats.py) with a real
-        message in it, and their records, cut into OUT. The last line it prints is JSON: {"wake": bool, "text": str, ...}. It is the steward's model-free check: "wake": false
-        (and nothing written) when there is no new message, no finding due for a re-send and nothing sent but not acknowledged.
+inputs  gives the window [start, end) (end is 24 hours before now, start is the last settled end) and writes, into OUT, one file for each T3 thread the owner wrote a message in: the
+        owner's messages and the answers to them, nothing else (MESSAGES_SQL). The last line it prints is JSON: {"wake": bool, "text": str, ...}. It is the steward's model-free check:
+        "wake": false (and nothing written) when the owner wrote nothing, no finding is due for a re-send and nothing sent is unacknowledged.
 carry   writes OUT/carry.tsv: the open and tracked findings as register rows, to be merged with the extract output by merge_obligations.py.
 settle  reads OUT/OBLIGATIONS.tsv and OUT/VERDICTS.tsv, writes OUT/NEW.tsv (what to send), rewrites the ledger and moves the window end, all or nothing. Twice is the same as once.
 ack     the message was delivered: clears the `pending` mark of that run.
@@ -21,13 +21,11 @@ import argparse
 import contextlib
 import datetime
 import fcntl
-import glob
 import json
 import os
 import re
 import shlex
 import sqlite3
-import subprocess
 import sys
 import time
 
@@ -36,30 +34,33 @@ sys.dont_write_bytecode = True
 import authors  # noqa: E402
 import obligations  # noqa: E402
 import runlog  # noqa: E402
-import thread_seats  # noqa: E402
 from logged import logged  # noqa: E402
 
-HERE = os.path.dirname(os.path.abspath(__file__))
 COMMANDS = ["inputs", "carry", "settle", "ack", "close"]
 LEDGER_COLUMNS = ["id", "state", "first_seen", "last_sent", "resends", "pending", "noticed", "thread", "source", "ref", "time", "type", "kind", "words", "target", "check", "verdict", "evidence", "why"]
 NEW_COLUMNS = ["id", "reason", "thread", "target", "words", "verdict", "evidence"]
-THREAD_COLUMNS = ["thread_id", "title", "seat", "messages", "driver", "native_id", "record", "adapted", "via", "status"]
+THREAD_COLUMNS = ["thread_id", "title", "messages", "answers", "file"]
 MILLIS = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.000Z$")
 HEADER = re.compile(r"^# window_end=(\S*) run_id=(\S*) settled_at=(\S*)$")
 NO_TIME = {"no time", "see headings"}
 REAL = "{a}.streaming = 0 AND json_type({a}.payload_json,'$.notification') IS NULL AND json_type({a}.payload_json,'$.delegatedCompletion') IS NULL AND COALESCE(json_extract({a}.payload_json,'$.text'),'') <> ''"
-CANDIDATES_SQL = """SELECT thread_id, title, seat, n FROM (
-  SELECT t.thread_id AS thread_id, substr(t.title,1,80) AS title, COALESCE(t.provider_instance_id,'') AS seat,
-    (SELECT count(*) FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id AND %s AND m.created_at >= ? AND m.created_at < ?) AS n
-  FROM orchestration_v2_projection_threads t
-  WHERE t.archived_at IS NULL AND t.deleted_at IS NULL AND t.thread_id NOT LIKE 'workflow:%%'
+# The owner's own outside sign-in (the voice assistant) is `agent` to T3, which writes the sign-in into the message id. :sign_in is null without its file, and then matches nothing.
+OWNER = "{a}.role = 'user' AND (json_extract({a}.payload_json,'$.createdBy') = 'user' OR substr({a}.message_id,1,length(:sign_in)) = :sign_in) AND " + REAL
+THREADS_SQL = """SELECT t.thread_id, substr(t.title,1,80) FROM orchestration_v2_projection_threads t
+  WHERE t.deleted_at IS NULL AND t.thread_id NOT LIKE 'workflow:%%'
     AND json_extract(t.payload_json,'$.lineage.relationshipToParent') IS NULL
     AND json_type(t.payload_json,'$.delegatedFrom') IS NULL
     AND t.title NOT LIKE 'steward-%%'
-) WHERE n > 0 ORDER BY thread_id""" % REAL.format(a="m")
-EXPORT_SQL = ("SELECT m.created_at, COALESCE(json_extract(m.payload_json,'$.createdBy'),''), json_extract(m.payload_json,'$.text') FROM orchestration_v2_projection_messages m "
-              "WHERE m.thread_id = ? AND %s AND m.created_at >= ? AND m.created_at < ? ORDER BY m.created_at, m.message_id" % REAL.format(a="m"))
-PROVIDER_SQL = "SELECT driver, json_extract(payload_json,'$.nativeThreadRef.nativeId') FROM orchestration_v2_projection_provider_threads WHERE thread_id = ? ORDER BY provider_thread_id"
+    AND EXISTS (SELECT 1 FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id AND m.created_at >= :start AND m.created_at < :end AND %s)
+  ORDER BY t.thread_id""" % OWNER.format(a="m")
+# An answer goes with the owner's last message before it in its run (`asked`), so it is read once, also when it came after the end of the window. T3 gives a message steered into a running
+# run the id of that run and a queued one its own run. So an answer to an agent is read only when that agent wrote into a run after the owner did, and an answer to the owner is missed only
+# when it came in a later run that somebody else's message started.
+MESSAGES_SQL = """SELECT time, author, text FROM (
+  SELECT m.message_id, m.created_at AS time, CASE m.role WHEN 'user' THEN 'owner' ELSE 'answer to the owner' END AS author, json_extract(m.payload_json,'$.text') AS text,
+    (SELECT max(o.created_at) FROM orchestration_v2_projection_messages o WHERE o.run_id = m.run_id AND o.created_at <= m.created_at AND %s) AS asked
+  FROM orchestration_v2_projection_messages m WHERE m.thread_id = :thread AND m.created_at >= :start AND (m.role = 'assistant' AND %s OR %s)
+) WHERE asked >= :start AND asked < :end ORDER BY time, author DESC, message_id""" % (OWNER.format(a="o"), REAL.format(a="m"), OWNER.format(a="m"))
 
 
 class Refused(Exception):
@@ -176,40 +177,18 @@ def open_store(t3_home):
     return db
 
 
-def is_read(title, thread):
-    """Whether the daily check reads a thread: Main, the Coordinator and every lead."""
-    return title == "Main" or thread_seats.is_lead(thread) or thread_seats.seat_of(thread) == "coordinator"
-
-
-def threads_in(db, start, end):
-    """(thread_id, title, instance, messages) of Main, the Coordinator and every lead with a real message in [start, end)."""
-    seats = thread_seats.Seats(db)
-    return [row for row in db.execute(CANDIDATES_SQL, (start, end)).fetchall() if is_read(row[1], seats.thread(row[0]))]
+def owner_sign_in():
+    """How a message id of the owner's outside sign-in starts (the rule is in change/CONTRACT.md), or None on a machine without the private file."""
+    try:
+        with open(os.path.expanduser("~/.config/agent-harness/owner-sign-in"), encoding="utf-8") as f:
+            sign_in = f.read().strip()
+    except FileNotFoundError:
+        return None
+    return f"message:mcp:client%3A{sign_in}:" if sign_in else None
 
 
 def safe(name):
     return re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-")[:80] or "thread"
-
-
-def records_of(db, thread_id, t3_home):
-    """Every record of the thread, one row per resolved path: (driver, native_id, path)."""
-    home = os.path.expanduser("~")
-    seen, out = set(), []
-    for driver, native in db.execute(PROVIDER_SQL, (thread_id,)).fetchall():
-        if not isinstance(native, str) or not re.match(r"^[A-Za-z0-9._-]+$", native):
-            continue
-        if driver == "claudeAgent":
-            pattern = os.path.join(home, ".claude*", "projects", "*", native + ".jsonl")
-        elif driver == "antigravity":
-            pattern = os.path.join(authors.t3_home(t3_home), "userdata", "providers", "antigravity", "*", "antigravity-acp", "brain", native, ".system_generated", "logs", "transcript.jsonl")
-        else:
-            continue
-        for p in sorted(glob.glob(pattern)):
-            rp = os.path.realpath(p)
-            if rp not in seen:
-                seen.add(rp)
-                out.append((driver, native, rp))
-    return out
 
 
 # ---- inputs ----
@@ -229,19 +208,6 @@ def due_step(row, today):
     return ""
 
 
-def run_cut(record, folder, start, end, thread_id, t3_home):
-    """0 a cut, 1 nothing in the window on this record, 2 the reader refused, 124 timeout."""
-    binary = os.environ.get("STANDING_CUT_BIN")
-    cmd = [binary] if binary else [sys.executable, "-I", os.path.join(HERE, "cut_window.py")]
-    cmd += [record, folder, "--from", start, "--to", end, "--t3-thread", thread_id, "--t3-home", authors.t3_home(t3_home)]
-    try:
-        return subprocess.run(cmd, capture_output=True, text=True, timeout=float(os.environ.get("STANDING_CUT_SECONDS", "120")), stdin=subprocess.DEVNULL).returncode
-    except subprocess.TimeoutExpired:
-        return 124
-    except OSError:
-        return 2
-
-
 def cmd_inputs(a, stats):
     now = parse(a.now) if a.now else utcnow()
     run_id = a.run_id or str(int(now.timestamp() * 1000))
@@ -252,53 +218,35 @@ def cmd_inputs(a, stats):
     start = header.get("window_end") or fmt(end_dt - datetime.timedelta(hours=24))
     db = open_store(a.t3_home)
     try:
-        threads = threads_in(db, start, end) if start < end else []
+        window = {"start": start, "end": end, "sign_in": owner_sign_in()}
+        threads = db.execute(THREADS_SQL, window).fetchall() if start < end else []
         due = [r["id"] for r in rows if due_step(r, today)]
         unacked = [r["id"] for r in rows if r["state"] in ("open", "tracked") and r["pending"] and r["pending"] != run_id]
         stats.update(threads=len(threads), due=len(due), unacked=len(unacked), run_id=run_id)
         if not (threads or due or unacked):
-            print(json.dumps({"wake": False, "text": f"nothing new in [{start}, {end}), nothing due, nothing unacked"}))
+            print(json.dumps({"wake": False, "text": f"the owner wrote nothing in [{start}, {end}), nothing due, nothing unacked"}))
             return 0
         out = os.path.join(state_dir(), "runs", run_id)
         os.makedirs(os.path.join(out, "threads"), exist_ok=True)
         with open(os.path.join(out, "standing-window.json"), "w", encoding="utf-8") as f:
             json.dump({"start": start, "end": end, "run_id": run_id, "now": fmt(now.replace(microsecond=0))}, f)
         write_table(os.path.join(out, "OPEN-TARGETS.tsv"), ["id", "target"], rows)
-        tsv, adapt, notread, n_cut = [], [], [], 0
-        for thread_id, title, seat, n in threads:
-            export = os.path.realpath(os.path.join(out, "threads", safe(thread_id) + ".md"))
-            with open(export, "w", encoding="utf-8") as f:
-                f.write(f"# T3 thread {thread_id}: {title}\n\nMessages in [{start}, {end}).\n\n")
-                for at, by, text in db.execute(EXPORT_SQL, (thread_id, start, end)):
-                    who = {"user": "owner", "agent": "agent"}.get(by, "cannot tell")
-                    f.write(f"## message at {at} [written by: {who}]\n\n{str(text).strip()}\n\n")
-            recs, cuts, codes = records_of(db, thread_id, a.t3_home), [], []
-            for driver, native, rec in recs:
-                n_cut += 1
-                folder = os.path.realpath(os.path.join(out, f"cut-{n_cut}"))
-                code = run_cut(rec, folder, start, end, thread_id, a.t3_home)
-                codes.append(code)
-                if code == 0:
-                    cuts.append((driver, native, rec, folder))
-            base = {"thread_id": thread_id, "title": title, "seat": seat, "messages": n}
-            if cuts:
-                for driver, native, rec, folder in cuts:
-                    tsv.append({**base, "driver": driver, "native_id": native, "record": rec, "adapted": folder, "via": "cut", "status": "ok"})
-                    adapt.append(("--transcript", folder))
-            else:
-                why = "no record" if not recs else "reader refused rc 2" if 2 in codes else "timeout" if 124 in codes else "all records empty"
-                first = recs[0] if recs else ("", "", "")
-                tsv.append({**base, "driver": first[0], "native_id": first[1], "record": first[2], "adapted": export, "via": "export", "status": why})
-                adapt.append(("--intent", export))
-                notread.append(f"{thread_id} {title}: read from T3 export, not the record ({why})")
+        db.row_factory = sqlite3.Row
+        tsv = []
+        for thread_id, title in threads:
+            messages = [{"ref": f"message {n}", **m} for n, m in enumerate(db.execute(MESSAGES_SQL, {"thread": thread_id, **window}), 1)]
+            path = os.path.realpath(os.path.join(out, "threads", safe(thread_id) + ".json"))
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump({"thread_id": thread_id, "title": title, "messages": messages}, f, ensure_ascii=False, indent=1)
+            asked = sum(m["author"] == "owner" for m in messages)
+            tsv.append({"thread_id": thread_id, "title": title, "messages": asked, "answers": len(messages) - asked, "file": path})
         write_table(os.path.join(out, "THREADS.tsv"), THREAD_COLUMNS, tsv)
         with open(os.path.join(out, "ADAPT-ARGS.txt"), "w", encoding="utf-8") as f:
-            f.write(" ".join(f"{flag} {shlex.quote(p)}" for flag, p in adapt) + "\n")
-        with open(os.path.join(out, "NOT-READ.txt"), "w", encoding="utf-8") as f:
-            f.write("".join(l + "\n" for l in notread))
-        text = "\n".join([f"OUT: {out}", f"window: [{start}, {end})", f"threads with messages: {len(threads)}; findings due for a re-send: {len(due)}; sent but not acknowledged: {len(unacked)}",
-                          f"read from the T3 export, not the record: {len(notread)}" + "".join("\n- " + l for l in notread[:30])])
-        print(json.dumps({"wake": True, "out": out, "text": text, "counts": {"threads": len(threads), "due": len(due), "unacked": len(unacked), "not_read": len(notread)}}))
+            f.write(" ".join(f"--thread {shlex.quote(t['file'])}" for t in tsv) + "\n")
+        open(os.path.join(out, "NOT-READ.txt"), "w").close()   # for the auditing agent: what it could not fetch
+        text = "\n".join([f"OUT: {out}", f"window: [{start}, {end})",
+                          f"messages of the owner: {sum(t['messages'] for t in tsv)}, answers to them: {sum(t['answers'] for t in tsv)}, in {len(tsv)} threads; findings due for a re-send: {len(due)}; sent but not acknowledged: {len(unacked)}"])
+        print(json.dumps({"wake": True, "out": out, "text": text, "counts": {"threads": len(threads), "due": len(due), "unacked": len(unacked)}}))
         return 0
     finally:
         db.close()
@@ -326,9 +274,7 @@ def make_resolver(out):
     """source (a SOURCES.tsv `file` in one of three spellings, or an `origin`) -> T3 thread id, or `-`. Exact matches only; nothing is guessed."""
     threads = read_tsv(os.path.join(out, "THREADS.tsv"))
     sources = read_tsv(os.path.join(out, "SOURCES.tsv"))
-    adapted = {}
-    for t in threads:
-        adapted.setdefault(os.path.realpath(t["adapted"]), set()).add(t["thread_id"])
+    thread_of = {os.path.realpath(t["file"]): t["thread_id"] for t in threads}
 
     def real(p):
         if os.path.isabs(p):
@@ -347,14 +293,7 @@ def make_resolver(out):
             return "-"
         if hits:
             cand = hits[0]["origin"]
-        found = set()
-        for rp in real(cand):
-            for path, ids in adapted.items():
-                if rp == path or rp.startswith(path + os.sep):
-                    found |= ids
-            if found:
-                break
-        return next(iter(found)) if len(found) == 1 else "-"
+        return next((thread_of[p] for p in real(cand) if p in thread_of), "-")
     return resolve
 
 
