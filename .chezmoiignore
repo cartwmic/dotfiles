@@ -405,6 +405,14 @@ Library/LaunchAgents/local.heavy-gate-watchdog.plist
 94_plane_sync_systemd.sh
 {{- end }}
 
+{{- if not (includeTemplate "plane_shared" . | fromJson).host }}
+# plane-shared (docs/plane-shared.md): one copy of the Plane tools for all agent sessions, as a systemd user service. Only on omarchy.
+.local/bin/plane-shared
+.local/share/plane-shared
+.local/share/plane-shared/**
+95_plane_shared.sh
+{{- end }}
+
 {{- /* main-audit on/off (the same logic is in run_onchange_after_97_main_audit_systemd.sh.tmpl; keep the two in step). chezmoi data mainAudit.enabled is "true" or "false". Default: true on the personal profile on Linux, false elsewhere.
 Personal Linux is the only place the timer can run, so `true` anywhere else fails the render, and any other value fails too, so a typo applies nothing. It reads this host's own home, not agentHost.disableTimers. */ -}}
 {{- $mainAuditDefault := and (eq (printf "%v" (dig "profile" "" .)) "personal") (eq .chezmoi.os "linux") -}}
