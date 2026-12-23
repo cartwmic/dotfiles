@@ -44,13 +44,14 @@ MILLIS = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.000Z$")
 HEADER = re.compile(r"^# window_end=(\S*) run_id=(\S*) settled_at=(\S*)$")
 NO_TIME = {"no time", "see headings"}
 REAL = "{a}.streaming = 0 AND json_type({a}.payload_json,'$.notification') IS NULL AND json_type({a}.payload_json,'$.delegatedCompletion') IS NULL AND COALESCE(json_extract({a}.payload_json,'$.text'),'') <> ''"
-OWNER = "{a}.role = 'user' AND json_extract({a}.payload_json,'$.createdBy') = 'user' AND " + REAL
+# The owner's own outside sign-in (the voice assistant) is `agent` to T3, which writes the sign-in into the message id. :sign_in is null without its file, and then matches nothing.
+OWNER = "{a}.role = 'user' AND (json_extract({a}.payload_json,'$.createdBy') = 'user' OR substr({a}.message_id,1,length(:sign_in)) = :sign_in) AND " + REAL
 THREADS_SQL = """SELECT t.thread_id, substr(t.title,1,80) FROM orchestration_v2_projection_threads t
   WHERE t.archived_at IS NULL AND t.deleted_at IS NULL AND t.thread_id NOT LIKE 'workflow:%%'
     AND json_extract(t.payload_json,'$.lineage.relationshipToParent') IS NULL
     AND json_type(t.payload_json,'$.delegatedFrom') IS NULL
     AND t.title NOT LIKE 'steward-%%'
-    AND EXISTS (SELECT 1 FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id AND m.created_at >= ? AND m.created_at < ? AND %s)
+    AND EXISTS (SELECT 1 FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id AND m.created_at >= :start AND m.created_at < :end AND %s)
   ORDER BY t.thread_id""" % OWNER.format(a="m")
 # An answer goes with the owner's last message before it in its run (`asked`), so it is read once, also when it came after the end of the window. T3 gives a message steered into a running
 # run the id of that run and a queued one its own run. So an answer to an agent is read only when that agent wrote into a run after the owner did, and an answer to the owner is missed only
@@ -176,9 +177,18 @@ def open_store(t3_home):
     return db
 
 
+def owner_sign_in():
+    """How a message id of the owner's outside sign-in starts (the rule is in change/CONTRACT.md), or None on a machine without the private file."""
+    try:
+        with open(os.path.expanduser("~/.config/agent-harness/owner-sign-in"), encoding="utf-8") as f:
+            sign_in = f.read().strip()
+    except FileNotFoundError:
+        return None
+    return f"message:mcp:client%3A{sign_in}:" if sign_in else None
+
+
 def safe(name):
     return re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-")[:80] or "thread"
-
 
 
 # ---- inputs ----
@@ -208,7 +218,8 @@ def cmd_inputs(a, stats):
     start = header.get("window_end") or fmt(end_dt - datetime.timedelta(hours=24))
     db = open_store(a.t3_home)
     try:
-        threads = db.execute(THREADS_SQL, (start, end)).fetchall() if start < end else []
+        window = {"start": start, "end": end, "sign_in": owner_sign_in()}
+        threads = db.execute(THREADS_SQL, window).fetchall() if start < end else []
         due = [r["id"] for r in rows if due_step(r, today)]
         unacked = [r["id"] for r in rows if r["state"] in ("open", "tracked") and r["pending"] and r["pending"] != run_id]
         stats.update(threads=len(threads), due=len(due), unacked=len(unacked), run_id=run_id)
@@ -223,7 +234,7 @@ def cmd_inputs(a, stats):
         db.row_factory = sqlite3.Row
         tsv = []
         for thread_id, title in threads:
-            messages = [{"ref": f"message {n}", **m} for n, m in enumerate(db.execute(MESSAGES_SQL, {"thread": thread_id, "start": start, "end": end}), 1)]
+            messages = [{"ref": f"message {n}", **m} for n, m in enumerate(db.execute(MESSAGES_SQL, {"thread": thread_id, **window}), 1)]
             path = os.path.realpath(os.path.join(out, "threads", safe(thread_id) + ".json"))
             with open(path, "w", encoding="utf-8") as f:
                 json.dump({"thread_id": thread_id, "title": title, "messages": messages}, f, ensure_ascii=False, indent=1)

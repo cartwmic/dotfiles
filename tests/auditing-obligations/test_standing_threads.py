@@ -65,6 +65,20 @@ class OwnerSide(unittest.TestCase):
         self.answer(8, "the notice is read", run="r-4")
         self.assertEqual(self.read(self.w.inputs(0)), {"t-main": [("owner", "what is open?"), ("answer to the owner", "two things")]})
 
+    def test_the_owners_outside_sign_in_is_the_owner_and_any_other_sign_in_is_not(self):
+        self.agent(1, "from the voice assistant", run="r-1", sender="message:mcp:client%3Aowner-1:")
+        self.answer(2, "I start it", run="r-1")
+        self.agent(3, "from another outside client", run="r-2", sender="message:mcp:client%3Aother:")
+        self.agent(4, "an id that only begins alike", run="r-3", sender="message:mcp:client%3Aowner-12:")
+        self.assertEqual(self.w.inputs(0)["wake"], False)   # no file: no outside sign-in is the owner
+        sign_in = Path.home() / ".config/agent-harness/owner-sign-in"
+        sign_in.parent.mkdir(parents=True, exist_ok=True)
+        self.addCleanup(sign_in.unlink)
+        sign_in.write_text("\n")
+        self.assertEqual(self.w.inputs(0)["wake"], False)
+        sign_in.write_text("owner-1\n")
+        self.assertEqual(self.read(self.w.inputs(0)), {"t-main": [("owner", "from the voice assistant"), ("answer to the owner", "I start it")]})
+
     def test_an_answer_belongs_to_the_last_message_of_the_owner_before_it_in_its_run(self):
         self.agent(1, "the build is done", run="r-1")
         self.answer(2, "noted", run="r-1")

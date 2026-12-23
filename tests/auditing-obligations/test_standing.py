@@ -62,11 +62,11 @@ class World:
     def thread(self, tid, title, payload="{}", archived_at=None):
         t3_store.add(self.t3, TABLES + "threads", thread_id=tid, title=title, archived_at=archived_at, deleted_at=None, payload_json=payload)
 
-    def msg(self, at, thread="t-lead", text="please move the export first", by="user", role="user", payload=None, run=None):
-        """A message, by default the owner's. As in T3, every message has a run: `run`, or one of its own."""
+    def msg(self, at, thread="t-lead", text="please move the export first", by="user", role="user", payload=None, run=None, sender=""):
+        """A message, by default the owner's. As in T3, every message has a run: `run`, or one of its own. `sender` is what T3 puts before the id of a message sent from outside."""
         self.n += 1
         p = {"createdBy": by, "text": text, **(payload or {})}
-        t3_store.add(self.t3, TABLES + "messages", message_id=f"m{self.n}", thread_id=thread, run_id=run or f"r{self.n}", role=role, created_at=at, streaming=0, payload_json=json.dumps(p))
+        t3_store.add(self.t3, TABLES + "messages", message_id=f"{sender}m{self.n}", thread_id=thread, run_id=run or f"r{self.n}", role=role, created_at=at, streaming=0, payload_json=json.dumps(p))
 
     def day(self, k):
         return iso(N0 + k * DAY, "000").replace(".000Z", "Z")
