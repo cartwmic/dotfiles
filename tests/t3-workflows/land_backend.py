@@ -32,6 +32,13 @@ def git(*argv):
     return subprocess.check_output(["git", *argv], text=True).strip()
 
 
+def save():
+    """Swap the file in one step: `land` checks several PRs at a time, and another call must never read half of it."""
+    new = Path("snapshot-%d" % os.getpid())
+    new.write_text(json.dumps(data))
+    new.replace("snapshot")
+
+
 def emit(value):
     print(json.dumps(value))
     sys.exit()
@@ -115,7 +122,7 @@ if args[0] == "api":
         if data["fault"] == "move":
             original = data["base"]
             data["base"] = data["moved"]
-            Path("snapshot").write_text(json.dumps(data))
+            save()
             emit({"sha": original})
         emit({"sha": data["base"]})
     if route == "branches/main/protection/required_status_checks":
@@ -131,7 +138,7 @@ if args[0] == "api":
             sys.exit(1)
         if data["fault"] == "protection-changed":
             data["fault"] = "non-strict"
-            Path("snapshot").write_text(json.dumps(data))
+            save()
             emit({"contexts": ["build", "test", "land/reviewed"], "strict": True})
         checks = {"contexts": ["build", "test", "land/reviewed"]}
         if data["fault"] != "missing-strict":
@@ -155,7 +162,7 @@ if args[0] == "api":
         if target.get("merged") and data["fault"] in ("merge-lag", "merge-timeout"):
             reads = data.get("merge_reads", 0)
             data["merge_reads"] = reads + 1
-            Path("snapshot").write_text(json.dumps(data))
+            save()
             if reads == 0 or data["fault"] == "merge-timeout":
                 emit(dict(target, merged=False))
             if reads == 1:
@@ -166,7 +173,7 @@ if args[0] == "api":
         if data["fault"] == "status-failed":
             sys.exit(1)
         data["reviewed"] = route.split("/")[1]
-        Path("snapshot").write_text(json.dumps(data))
+        save()
         emit({})
     if route.startswith("commits/"):
         head = route.split("/")[1]
@@ -182,7 +189,7 @@ if args[0] == "api":
             integration = head == data["9"]["head"]["sha"]
             if integration and "check-runs" in route:
                 data["round"] = data.get("round", 0) + 1
-                Path("snapshot").write_text(json.dumps(data))
+                save()
             step = data.get("round", 0)
             if "/statuses?" in route:
                 emit([[{"context": "external", "state": "success"}]] if head == second or (integration and step >= 4) else [[]])
@@ -198,7 +205,7 @@ if args[0] == "api":
             assert "--paginate" in args and "--slurp" in args
             reads = data.get("reads", 0)
             data["reads"] = reads + 1
-            Path("snapshot").write_text(json.dumps(data))
+            save()
             # "breaks" is a file that fails the tests in a combined commit, and "checks" says what a head's own tests gave.
             combined = "9" in data and data["9"]["head"]["sha"] == head
             broken = combined and data.get("breaks") and git("ls-tree", "--name-only", head, *data["breaks"])
@@ -229,7 +236,7 @@ if args[:2] == ["pr", "create"]:
     ref = args[args.index("--head") + 1]
     head = git("ls-remote", "origin", "refs/heads/" + ref).split()[0]
     data["9"] = dict(data["7"], head=dict(data["7"]["head"], sha=head), body=args[args.index("--body") + 1])
-    Path("snapshot").write_text(json.dumps(data))
+    save()
     print("https://github.com/cartwmic/dotfiles/pull/9")
     sys.exit()
 if args[:2] == ["pr", "merge"]:
@@ -242,7 +249,7 @@ if args[:2] == ["pr", "merge"]:
     assert "--squash" in args or "--merge" in args
     merged = git("commit-tree", git("rev-parse", head + "^{tree}"), "-p", data["base"], "-m", "merged")
     target.update(merged=True, merge_commit_sha=merged, state="closed")
-    Path("snapshot").write_text(json.dumps(data))
+    save()
     if Path("cut").exists() and json.loads(Path("cut").read_text())["after"]:
         hold()
     sys.exit(data["fault"] == "merge-error")
