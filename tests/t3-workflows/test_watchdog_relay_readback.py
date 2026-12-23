@@ -83,7 +83,7 @@ same(isRelayTarget(dest), true, 'complete relay file');
     def test_nonce_confirmed_relay_needs_no_local_receipt(self):
         scenario("relay-delivered", r"""
 fs.writeFileSync(relay, config);
-await deliverNotice('liveness', dest, 'still waiting');
+await deliverNotice('quiet', dest, 'still waiting');
 same(calls(commands), ['send --wait'], 'one relay send and no local thread read');
 same(receipts().map(d => [d.outcome, d.anchor, d.body]), [['sent', 'off', '']], 'settled receipt');
 same(events().map(r => [r.outcome, r.route, r.anchor, r.notifyFailures]),
@@ -112,7 +112,7 @@ execFileSync('mkfifo', [relay]);
 const writer = require('node:child_process').spawn('sh', ['-c',
   'exec > "$1" && rm "$1" && printf "%s" "$2"', 'writer', relay, config]);
 try {
-  await deliverNotice('liveness', dest, 'still waiting');
+  await deliverNotice('quiet', dest, 'still waiting');
 } finally {
   writer.kill();
 }
@@ -129,7 +129,7 @@ fs.writeFileSync(relay + '.new', config);
 const writer = require('node:child_process').spawn('sh', ['-c',
   'exec > "$1" && mv -f "$1.new" "$1"', 'writer', relay]);
 try {
-  await deliverNotice('liveness', dest, 'still waiting');
+  await deliverNotice('quiet', dest, 'still waiting');
 } finally {
   writer.kill();
 }
@@ -141,21 +141,21 @@ sameNotice();
     def test_legacy_pending_relay_is_superseded_without_retry(self):
         scenario("relay-legacy", r"""
 fs.writeFileSync(relay, config);
-const old = {kind:'liveness', marker:'old', dest, attempt:1, anchor:'unknown',
+const old = {kind:'quiet', marker:'old', dest, attempt:1, anchor:'unknown',
              outcome:'pending', sentAt:Date.now()-HOUR, body:'still waiting'};
 // The kinds differ so that a row or receipt carrying the other notice's marker fails.
-const recent = {...old, kind:'main-escalation', marker:'recent', sentAt:Date.now()};
+const recent = {...old, kind:'stuck-work', marker:'recent', sentAt:Date.now()};
 const elsewhere = {...recent, kind:'open-items', marker:'elsewhere', dest:other};
 fs.writeFileSync(state, JSON.stringify({deliveries:[old, recent, elsewhere]}));
 const {result} = await runAsync(WD, {});
 same(calls(commands), [], 'no thread read or retry');
 same(receipts().map(d => [d.kind, d.marker, d.outcome, d.body]).sort(),
-     [['liveness', 'old', 'superseded', ''], ['main-escalation', 'recent', 'superseded', ''],
-      ['open-items', 'elsewhere', 'pending', 'still waiting']],
+     [['open-items', 'elsewhere', 'pending', 'still waiting'], ['quiet', 'old', 'superseded', ''],
+      ['stuck-work', 'recent', 'superseded', '']],
      'settle both before and after the retry deadline, and keep the notice to another thread');
 const why = 'relay destination cannot be read back locally';
 same(wdRows().filter(r => r.action === 'watchdog-readback').map(r => [r.kind, r.marker, r.outcome, r.detail]).sort(),
-     [['liveness', 'old', 'superseded', why], ['main-escalation', 'recent', 'superseded', why]], 'one log row for each settled notice');
+     [['quiet', 'old', 'superseded', why], ['stuck-work', 'recent', 'superseded', why]], 'one log row for each settled notice');
 same(result.outcome, 'healthy', 'no false alert');
 """)
 
@@ -165,7 +165,7 @@ same(result.outcome, 'healthy', 'no false alert');
 fs.writeFileSync(relay, config);
 const before = {role:'user', runId:'run-before', text:'the message before the notice'};
 fs.writeFileSync(messages, JSON.stringify({messages:[before, {role:'user', runId:'run-notice', text:'still waiting direct-1'}]}));
-fs.writeFileSync(state, JSON.stringify({deliveries:[{kind:'liveness', marker:'direct-1', dest, attempt:1,
+fs.writeFileSync(state, JSON.stringify({deliveries:[{kind:'quiet', marker:'direct-1', dest, attempt:1,
   anchor:'anchor', anchorRunId:before.runId, anchorSha:require('node:crypto').createHash('sha256').update(before.text).digest('hex'),
   outcome:'pending', sentAt:Date.now(), body:'still waiting'}]}));
 await runAsync(WD, {});
@@ -178,7 +178,7 @@ same(wdRows().filter(r => r.action === 'watchdog-readback').map(r => [r.outcome,
     def test_notice_to_another_thread_goes_direct_while_the_relay_is_configured(self):
         scenario("relay-other-thread", r"""
 fs.writeFileSync(relay, config);
-await deliverNotice('main-escalation', other, 'still waiting');
+await deliverNotice('stuck-work', other, 'still waiting');
 same(calls(commands), ['show --messages ' + other, 'send ' + other], 'read that thread before the direct send');
 same(receipts().map(d => [d.outcome, d.anchor, d.body]),
      [['pending', 'empty', 'still waiting']], 'direct receipt retains retry text');
@@ -187,7 +187,7 @@ sameNotice(other);
 
     def test_direct_send_into_an_empty_thread_is_confirmed_after_the_relay_appears(self):
         scenario("relay-absent", r"""
-await deliverNotice('liveness', dest, 'still waiting');
+await deliverNotice('quiet', dest, 'still waiting');
 same(calls(commands), ['show --messages ' + dest, 'send ' + dest], 'read the same thread before the direct send');
 same(receipts().map(d => [d.outcome, d.anchor, d.body]),
      [['pending', 'empty', 'still waiting']], 'direct receipt retains retry text');

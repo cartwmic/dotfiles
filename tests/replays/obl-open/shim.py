@@ -154,13 +154,4 @@ if mode == "alias-suggest" and original == token and n == 1:
     data = real()
     data["thread"]["activeRunId"] = "scratch-active-turn"
     output({**data, "messages": [{"role": "assistant", "runId": "scratch-active-turn", "text": "partial reply"}]})
-canned = Path(env["SCRATCH_CANNED_FILE"])
-if canned.exists():
-    hit = json.loads(canned.read_text()).get(original)
-    if hit:
-        if hit.get("gone"):
-            error("thread is no longer available")
-        if hit.get("error"):
-            error("scratch fault: thread read refused")
-        output({"thread": hit["thread"], "messages": []})
 os.execv(cli, [cli, *args])
