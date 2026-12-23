@@ -7,7 +7,7 @@ import { intentBody } from "../../.local/share/agent-harness/change/intent.ts";
 import { askedRound, assignment, claimedLines, doubts, finished, fitsKey, fitsQuestion, lineKeys, madeUp, matchesExecution, mustHold, needsAnswer, newRound, withMark } from "../../.local/share/agent-harness/change/review.ts";
 import type { Finding, Reviewed } from "../../.local/share/agent-harness/change/review.ts";
 import { chunks, hunks, unitText } from "../../.local/share/agent-harness/change/units.ts";
-import { loadSeatModels, modelOf } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
+import { harnessOfInstance, loadSeatModels, modelOf } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import type { Reviewer } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import { agentCheckBin, runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import { endNoticeOnce, readThreadId, safeWorkflowRow } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
@@ -219,7 +219,8 @@ workflow("review", {
     const keys = job.kind === "full" ? all : job.fixed.map(finding => finding.id);
     // Only that there is a row for the key. What it says is never judged.
     const missing = (rows: { key: string }[]) => keys.filter(key => !rows.some(row => row.key === key));
-    const answer = yield* agent.try(name, { project: p.project, interactionMode: "plan", model: modelOf(seat),
+    // In plan mode Claude asks a person before it uses a connected tool that is not marked read-only, and nobody answers. For Claude only the brief says to change nothing.
+    const answer = yield* agent.try(name, { project: p.project, interactionMode: harnessOfInstance(seat.instanceId) === "claude" ? "default" : "plan", model: modelOf(seat),
       title: "Review " + p.repo + "#" + p.pr + " " + seat.name, brief: brief(p, item, job, all, principles, hints, covers), returns: Answer, timeout: "20 minutes" });
     const ran = yield* attempt("check-" + seat.name, "review", () => observed(answer, name, seat));
     if (ran.reason) return ran.reason;
@@ -238,7 +239,7 @@ workflow("review", {
     // Saved before it is asked again, so a run that stops there keeps what it said.
     const saved = yield* save("record-" + seat.name, ran.value, answer.value, answer.value.rows);
     if (!saved.value) return saved.reason ?? "";
-    // T3 continuations inherit the project, the model and plan mode.
+    // T3 continuations inherit the project, the model and the mode.
     const again = yield* agent.try(name + "-again", { thread: { threadId: answer.thread.threadId },
       brief: "You skipped some keys. Read the change for them and answer in the same form: a row for each saying what you checked, " +
         "every finding you have not given yet, and fits and fitsReason for the whole change. The keys: " + missing(answer.value.rows).join(", "),
