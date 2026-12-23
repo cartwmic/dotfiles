@@ -137,11 +137,12 @@ function planRecord(record, file) {
 }
 /** Opens the owner's card for a request and returns its run ID. The same request text always gets the same card, so while one is open it is kept as it is,
  * even when it was opened before a request needed a recommendation. It keeps the plan record it was opened with too, so a corrected record would never be seen. */
-function askOwner(record, file) {
+async function askOwner(record, file) {
   const ask = question(record);
   const open = JSON.parse(run("t3", "workflow", "questions", "--kind", "decision", "--json")).find(card => card.request?.data?.key === ask.key);
   if (!open) checkAsk(record);
   const summary = planRecord(record, file), shown = " (" + summary + ")";
+  if (!open) await require(root + "/workflow_clients/change-issue.ts").checkIssue(record, process.cwd());
   if (!open) {
     const advice = record.recommendation.trim();
     return workflow("decision", ask.key, { ...ask, recommendation: summary ? advice.replace(/[^.!?]$/, "$&.") + shown : advice });
@@ -223,7 +224,7 @@ async function settle() {
   console.log(open.length ? "Still open for " + last.head.slice(0, 9) + ": " + open.join("; ") : "The review of " + last.head.slice(0, 9) + " is complete.");
   return { repo, pr: record.pr, open: open.length, ...(id ? { finding: id, mark, reason, owner, trigger: !!record.findings.find(item => item.id === id).happens } : {}) };
 }
-function main() {
+async function main() {
   if (command === "land") return launch();
   if (command === "review") return review();
   if (command === "settle") return settle();
@@ -245,7 +246,7 @@ function main() {
     if (rest.length && (rest.length !== 1 || rest[0] !== "--ask")) throw Error("Use change intent [file] [--ask]");
     if (!fs.existsSync(file)) {
       write(file, { repo: "", source: "", lines: ["1. "], exclusions: [], plane: "Plane: ", design: "design: ", exceptions: [], examples: [""], recommendation: "", planRecord: "" });
-      console.log("Fill " + file + " with the verbatim owner lines, the key of the Plane item and, in examples, a few plain sentences on what the owner will be able to do. An empty repo becomes the one of the checkout you run this in. For --ask, put what you advise in recommendation. Run change intent " + file + " (add --ask for shared work).");
+      console.log("Fill " + file + " with the verbatim owner lines, the key of the Plane item and, in examples, a few plain sentences on what the owner will be able to do. An empty repo becomes the one of the checkout you run this in. For --ask, put what you advise in recommendation and the text of the public GitHub issue in public: the owner reads both, and a run without them shows a sample. Run change intent " + file + " (add --ask for shared work).");
       return { template: true };
     }
     const record = JSON.parse(fs.readFileSync(file, "utf8"));
@@ -254,7 +255,7 @@ function main() {
     if (!record.examples && record.sha256 !== sha256) throw Error('Add examples to ' + file + ': a few plain sentences on what the owner will be able to do, each one something a test can check. Sample:\n  "examples": ["You run undo and the last change is gone from every machine.", "You open the page on your phone and see today\'s runs."]');
     if (record.sha256 !== sha256) record.card = "";
     record.sha256 = sha256;
-    if (rest.length) record.card = askOwner(record, file);
+    if (rest.length) record.card = await askOwner(record, file);
     write(file, record);
     if (rest.length) store(record);
     console.log("Intent: " + sha256 + (record.card ? "\nCard: " + record.card : ""));
@@ -273,6 +274,10 @@ function main() {
   if (card) authorize(record, card);
   store(record);
   if (command === "closeout") return closeout(record);
+  // The first command that sees the yes writes the issue. When it cannot, the work goes on and land stops the merge.
+  const { ensureIssue, writesIssue } = require(root + "/workflow_clients/change-issue.ts");
+  const issue = !writesIssue(record) ? {} : await ensureIssue(record, process.cwd()).then(({ url }) => ({ issue: url }), error => ({ issue_error: error.message }));
+  if (issue.issue_error) console.error(issue.issue_error);
   if (command === "brief") {
     const examples = record.examples ? ["What the owner will be able to do. Write a test for each sentence:", ...record.examples, "Owner lines"] : [];
     console.log([...examples, ...record.lines, "Exclusions", ...record.exclusions, record.design,
@@ -284,10 +289,12 @@ function main() {
       "Add one more line to the PR body: 'New for you: <one plain sentence of at most " + LONGEST + " characters that says what the owner gets from this change, as a fact; no ids, paths or code>', or 'New for you: nothing new'. Write what the change gives, not 'you can now', because merged is not installed.",
       "If this change repairs a fault, put one line in the PR body: 'Caused by: #<number>, <what went wrong>. A reviewer had named it: yes|no' with the number of the change that brought it in (OWNER/REPO#N in another repository), or 'Caused by: not a recent change'.",
       "Give each known limit to pr-open as --limit '<the limit>' --next '<what comes next>', in any words, and it writes the section.",
+      ...(writesIssue(record) ? ["The issue of this request is written for you, and land closes it. The PR body needs no Closes or Refs line."] : []),
+      ...(issue.issue ? ["Issue: " + issue.issue] : []),
       "Builder: <model>"].join("\n"));
   }
   console.log("Intent: " + record.sha256);
-  return { sha256: record.sha256, card: record.card || null,
+  return { sha256: record.sha256, card: record.card || null, ...issue,
     // The log names no outside sign-in.
     owner_message: card?.ownerMessage?.replace(/^(message:mcp:client%3A)[^:]+/, "$1hidden") || null };
 }

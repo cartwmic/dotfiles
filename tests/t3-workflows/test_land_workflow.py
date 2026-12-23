@@ -1,8 +1,11 @@
 """Run the native land definition in the repository workflow harness with isolated Git, T3 and service fixtures."""
 from pathlib import Path
+import sys
 import unittest
 
-from harness_lib import run_harness
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import bin_render  # noqa: E402
+from harness_lib import run_harness  # noqa: E402
 
 SETUP = r"""
 runScenario(async () => {
@@ -34,8 +37,9 @@ const ghDirForLand = path.join(tmpRoot, 'github-cli');
 copy(path.join(repoRoot,'tests/t3-workflows/land_backend.py'),path.join(ghDirForLand,'gh'));
 for (const name of ['t3','plane-item']) copy(path.join(repoRoot,'tests/t3-workflows/land_backend.py'),path.join(bin,name));
 for (const name of ['comment-sync','change','land','public-text-check','agent-refuse']) copy(path.join(repoRoot,'dot_local/bin/executable_'+name),path.join(bin,name));
+copy(issueOpen,path.join(bin,'issue-open'));
 for (const name of ['change','agent_check','design-principles.md']) fs.cpSync(path.join(harnessDir,name),path.join(installed,name),{recursive:true});
-for (const name of ['hooks/pr_plane_key.py','seats/load-bars.ts','seats/load-seat-models.ts','workflow_clients/land-io.ts']) copy(path.join(harnessDir,name),path.join(installed,name));
+for (const name of ['hooks/pr_plane_key.py','seats/load-bars.ts','seats/load-seat-models.ts','workflow_clients/land-io.ts','workflow_clients/change-issue.ts','workflow_clients/plane-item.ts']) copy(path.join(harnessDir,name),path.join(installed,name));
 // the personal render of the table: every class, so only the template marks go
 fs.writeFileSync(path.join(installed,'public-text-classes.json'),fs.readFileSync(path.join(harnessDir,'public-text-classes.json.tmpl'),'utf8').replace(/\{\{.*?\}\}/g,''));
 copy(path.join(wfDir,'decision.ts'),path.join(scratchHome,'.t3/workflows/decision.ts'));
@@ -96,7 +100,8 @@ const saveRecord=r=>{
 };
 const recordDir=pr=>path.join(tmpState,'coordinator/reviews',repo.replace('/','-')+'-'+pr);
 const record={repo,source:'owner-1',lines:['1. Keep spaces exactly.','2. Include the second file.'],exclusions:['No renames.'],
-  plane:'Plane: AGENT-467',design:'design: skipped A revert undoes it.',exceptions:[],recommendation:'Yes: one revert undoes it.',card:'card'};
+  plane:'Plane: AGENT-467',design:'design: skipped A revert undoes it.',exceptions:[],recommendation:'Yes: one revert undoes it.',card:'card',
+  public:{title:'Keep spaces in a price',problem:'A price loses a space.',wanted:'Spaces stay.',done_when:'You type a price and its spaces stay.'}};
 record.sha256=hashIntent(record);
 function decision(id, request, choice, message, reason='', evidence={}) {
  const result = {key:request.key,outcome:'answered',choice};
@@ -119,6 +124,7 @@ if (personal) assert(!cli('intent','intent.json').includes('Card:'));
 else assert.match(cli('intent','intent.json','--ask'),/Card: card/);
 assert.match(cli('verify-intent','intent.json'),new RegExp(record.sha256));
 assert.match(cli('brief'),/1\. Keep spaces exactly\.[^]*Builder: check your diff[^]*the lead does the same[^]*run change review/);
+fs.rmSync(file('plane'),{force:true}); // the comment with the link of the issue
 const dir=path.join(tmpState,'coordinator');
 const saved=path.join(dir,'intents',record.sha256+'.json');
 const log=()=>fs.readFileSync(path.join(dir,'actions.jsonl'),'utf8').trim().split('\n').map(JSON.parse);
@@ -227,6 +233,7 @@ const calls=()=>fs.readFileSync(file('calls'),'utf8').split('\n').filter(Boolean
 const mainThread='a6ef7baf-c273-4a3e-91f8-535cef4d7aaf';
 const appendRow=row=>fs.appendFileSync(path.join(dir,'actions.jsonl'),JSON.stringify(row)+'\n');
 const plane=()=>fs.existsSync(file('plane'))?fs.readFileSync(file('plane'),'utf8').trim().split('\n').map(JSON.parse):[];
+const issues=()=>fs.existsSync(file('issues'))?JSON.parse(fs.readFileSync(file('issues'),'utf8')):[];
 const threadSends=()=>sends().map(s=>({thread:s.args[2],body:s.stdin}));
 // `change` edits the finished review land finds. null leaves the record that is there.
 async function land(fault='',prs=[7],override='',{change=r=>r,...extra}={}){
@@ -288,7 +295,7 @@ const mergedAs=name=>{
 
 class Land(unittest.TestCase):
     def journey(self, code, repo="cartwmic/dotfiles"):
-        self.assertTrue(run_harness(self._testMethodName, f"const landRepo='{repo}';\n" + SETUP + code + END)["ok"])
+        self.assertTrue(run_harness(self._testMethodName, f"const landRepo='{repo}', issueOpen='{bin_render.script('issue-open', 'personal')}';\n" + SETUP + code + END)["ok"])
 
     def test_owner_lock(self):
         self.journey(r"""
@@ -1225,6 +1232,154 @@ assert.equal(out.trace.filter(r=>r.action==='caused-by').length,1,'the action lo
 same(plane().map(r=>r[0]),['comment','transition']); assert.match(out.sends[0].body,/^Merged Price/); assert.equal(out.trace.at(-1).outcome,'merged');
 """)
 
+    ISSUES = r"""
+const {issueText}=core('intent');
+const noIssue=()=>{ for(const at of [file('issues'),path.join(dir,'issues'),file('plane')]) fs.rmSync(at,{recursive:true,force:true}); };
+// The CLI as an agent calls it: what it printed and how it ended.
+const said=(...args)=>{ const {status,stdout,stderr}=require('node:child_process').spawnSync(kit,args,{cwd:projectPath,encoding:'utf8'}); return {status,stdout,stderr}; };
+const wrote=patch=>fs.writeFileSync(file('intent.json'),JSON.stringify({...record,examples:['You type a price and its spaces stay.'],...patch}));
+const cite=request=>{ data[7].body=data[7].body.replace(/^Intent: .*$/m,'Intent: '+request.sha256); flush(); };
+const asked=(patch,choice)=>{
+ wrote(patch); cli('intent','intent.json','--ask');
+ const request=JSON.parse(fs.readFileSync(file('intent.json')));
+ if(choice) decision(request.card,question(request),choice,choice);
+ cite(request);
+ return request;
+};
+const card=()=>JSON.parse(fs.readFileSync(file('decision'))).decision;
+const terms=words=>{ const at=path.join(tmpRoot,'terms'); fs.writeFileSync(at,words+'\n'); process.env.PUBLIC_TEXT_TERMS_FILE=at; };
+"""
+
+    def test_the_issue_is_the_approved_text_byte_for_byte_and_no_other_word_of_the_request_goes_out(self):
+        self.journey(self.ISSUES + r"""
+noIssue(); fs.writeFileSync(file('calls'),'');
+// A made-up message in each field, in every kind of quotation mark and in none.
+const words=n=>['walrus','teapot','lantern','magnet','pickle'].map(word=>word+n);
+const message=n=>{ const [a,b,c,d,e]=words(n); return 'You wrote "'+a+' please", \''+b+' don\'t\', “'+c+'”, ‘'+d+'’ and then '+e+'.'; };
+const text={title:'Prices keep their "spaces"',problem:'A price such as `a  b` loses a space.\nIt happens on *every* page:\n\n- the list\n- the basket',wanted:'The page shows it as typed.',done_when:'You type a price and it stays.'};
+const request=asked({source:message(1),lines:['1. Keep spaces. '+message(2),'2. '+message(3)],exclusions:[message(4)],examples:[message(5)],recommendation:'Yes: '+message(6),public:text},'approve');
+const approvedBody='## Problem\n\n'+text.problem+'\n\n## Wanted\n\n'+text.wanted+'\n\n## Done when\n\n'+text.done_when+'\n';
+assert(card().endsWith('\n\nThis will be public:\n\n```\n'+text.title+'\n\n'+approvedBody+'```\n\n'),card());
+const brief=cli('brief'); cli('verify-intent','intent.json'); cli('brief');
+const [issue,...more]=issues(); same(more,[]);
+assert(Buffer.from(issue.title).equals(Buffer.from(text.title))); assert(Buffer.from(issue.body).equals(Buffer.from(approvedBody))); same(issue.labels,['change']);
+assert(brief.split('\n').includes('Issue: '+issue.html_url)); assert.equal(log().at(-1).issue,issue.html_url);
+same(plane(),[['comment','AGENT-467','--text','-','GitHub issue: '+issue.html_url]]);
+const before=calls();
+const out=await land(); assert.equal(out.outcome,'merged',JSON.stringify(out));
+same(issues(),[{...issue,state:'closed',comments:['Merged #7 as '+out.summary+'.']}]);
+assert.equal(out.trace.find(r=>r.outcome==='ready').issue,issue.html_url);
+const sent=JSON.stringify([issues(),...before,...calls()].filter(args=>args[0]!=='workflow'));
+assert(sent.includes('"label","create"')&&sent.includes('"issue","comment"')&&sent.includes('"issue","create"'));
+for(const word of [1,2,3,4,5,6].flatMap(words).concat(request.sha256,'You wrote')) assert(!sent.includes(word),word+' went out');
+""")
+
+    def test_without_a_yes_there_is_no_issue_and_land_writes_a_missing_one_or_stops(self):
+        self.journey(self.ISSUES + r"""
+noIssue();
+const open=asked({source:'owner-2'});
+assert.equal((await review()).outcome,'reviewed');
+assert.equal(said('brief').status,1);
+await reject('',/Await owner decision/,[7],'',{change:null});
+asked({source:'owner-3'},'reject');
+assert.equal(said('brief').status,1); reviewed(7);
+await reject('',/answered owner card/,[7],'',{change:null});
+same(issues(),[]);
+// The yes comes, and only land sees it.
+cite(open); decision(open.card,question(open),'approve','yes');
+const stopped=await reject('issue-refused',/^The issue of this request was not written: the repository has disabled issues \[issue-open\] ERROR: gh issue create failed\. Nothing merges without it/);
+assert.equal(stopped.trace.find(r=>r.stage==='result').failed_stage,'issue');
+assert.equal((await land()).outcome,'merged'); assert.equal(issues().length,1);
+// change goes on without it, says so, and leaves it to land.
+noIssue(); data.fault='issue-refused'; flush();
+fs.writeFileSync(file('intent.json'),JSON.stringify(open));
+const brief=said('brief'); assert.equal(brief.status,0); assert.match(brief.stdout,/Builder: <model>/);
+assert.match(brief.stderr,/disabled issues[^]*land tries again/); assert.match(log().at(-1).issue_error,/disabled issues/);
+// GitHub took the issue but its answer was lost. An issue with another text, and a pull request, are not it.
+const [near]=JSON.parse(JSON.stringify([{number:12,html_url:'https://github.com/'+repo+'/issues/12',state:'open',...issueText(open.public),labels:['change'],comments:[]}]));
+fs.writeFileSync(file('issues'),JSON.stringify([{...near,body:near.body+'more'},{...near,pull_request:{}}]));
+data.fault='issue-answer-lost'; flush(); said('brief'); assert.equal(issues().length,3);
+assert.equal((await land()).outcome,'merged'); same(issues().map(i=>i.state),['closed','open','open']);
+""")
+
+    def test_a_private_name_in_the_public_text_opens_no_card_and_the_lead_reads_which_line_to_change(self):
+        self.journey(self.ISSUES + r"""
+terms('Hush Name'); process.env.PUBLIC_TEXT_SKIP='not here';
+const text={...record.public,title:'Ask hush name',wanted:'Spaces stay.\n\nHUSH NAME wants it.'};
+fs.rmSync(file('decision')); wrote({public:text});
+const refused=said('intent','intent.json','--ask');
+assert.equal(refused.status,1); assert(!fs.existsSync(file('decision')));
+assert.match(refused.stderr,/^No card opens: the check for private details refuses the public text\. .*: title \(private term\), line 3 of wanted \(private term\)$/m);
+assert(!/hush/i.test(refused.stderr+refused.stdout+JSON.stringify(log().at(-1))));
+wrote({public:undefined}); assert.match(said('intent','intent.json','--ask').stderr,/^Add the text of the public GitHub issue[^]*"public": \{"title"/);
+assert(!fs.existsSync(file('decision')));
+asked({public:{...text,title:'Ask them',wanted:'Spaces stay.'}}); assert(card().includes('\nAsk them\n'));
+""")
+
+    def test_a_refusal_after_the_yes_sends_nothing_and_a_changed_text_needs_a_new_yes(self):
+        self.journey(self.ISSUES + r"""
+noIssue();
+const refusedOne=asked({source:'owner-2',public:{...record.public,problem:'The basket loses a space.'}},'approve');
+terms('basket'); fs.writeFileSync(file('calls'),'');
+const refused=/The check for private details now refuses the public text of this request, so no issue was written and nothing merges\. .*change intent <file> --ask again, because the owner has to say yes to the new text: problem \(private term\)/;
+const brief=said('brief'); assert.equal(brief.status,0); assert.match(brief.stderr,refused);
+const seen=calls();
+assert.equal((await reject('',refused)).trace.find(r=>r.stage==='result').failed_stage,'issue');
+same(issues(),[]); same(plane(),[]); assert(![...seen,...calls()].some(args=>args[0]==='issue'));
+const changedOne=asked({source:'owner-2',public:{...refusedOne.public,problem:'The cart loses a space.'}});
+assert.notEqual(changedOne.sha256,refusedOne.sha256); assert.notEqual(changedOne.card,refusedOne.card);
+await reject('',/Await owner decision/); same(issues(),[]);
+decision(changedOne.card,question(changedOne),'approve','yes');
+assert.equal((await land()).outcome,'merged'); same(issues().map(i=>i.body),[issueText(changedOne.public).body]);
+""")
+
+    def test_work_without_a_card_and_a_request_from_before_the_field_keep_an_issue_by_hand(self):
+        self.journey(self.ISSUES + r"""
+noIssue(); cli('brief'); assert(!cli('brief').includes('issue of this request'));
+assert.equal((await land()).outcome,'merged'); same(issues(),[]);
+""", repo='cartwmic/scratch')
+        self.journey(self.ISSUES + r"""
+noIssue();
+const {public:_,...older}=record; older.sha256=hashIntent(older); older.card='older';
+decision('older',question(older),'approve','yes'); assert(!question(older).decision.includes('public'));
+fs.writeFileSync(file('intent.json'),JSON.stringify(older)); cite(older);
+assert(!cli('brief').includes('issue of this request'));
+assert.equal((await land()).outcome,'merged'); same(issues(),[]);
+""")
+
+    def test_an_older_issue_stays_open_and_is_named(self):
+        self.journey(self.ISSUES + r"""
+noIssue();
+const older={number:12,html_url:'https://github.com/'+repo+'/issues/12',state:'open',title:'Older',body:null,labels:['change'],comments:[]};
+fs.writeFileSync(file('issues'),JSON.stringify([older]));
+data[7].body='Refs #12\n'+pin(head).body; flush();
+const out=await land(); assert.equal(out.outcome,'merged');
+const [issue,...rest]=issues(); same(rest,[older]);
+same([issue.state,issue.comments],['closed',['Merged #7 as '+out.summary+'. An older issue on the same subject: #12.']]);
+""")
+
+    def test_what_remains_keeps_the_issue_open_and_a_batch_closes_each_request_once(self):
+        self.journey(self.ISSUES + r"""
+data[8].body+='\nRemaining: the second half';
+const both=await land('',[7,8]); assert.equal(both.outcome,'merged',JSON.stringify(both));
+same(issues().map(i=>[i.state,i.comments]),[['open',['Merged #7, #8 as '+both.summary+'. Remaining: the second half']]]);
+data[8]=pin(member); const body=data[7].body;
+asked({source:'owner-2',public:{...record.public,title:'Another'}},'approve'); data[8].body=data[7].body; data[7].body=body;
+const two=await land('',[7,8]); assert.equal(two.outcome,'merged',JSON.stringify(two));
+same(issues().map(i=>[i.number,i.state,i.comments.at(-1)]),[[102,'closed','Merged #8 as '+two.summary+'.'],[101,'closed','Merged #7 as '+two.summary+'.']]);
+""")
+
+    def test_two_commands_at_once_write_one_issue(self):
+        self.journey(self.ISSUES + r"""
+noIssue();
+const lock=path.join(dir,'issues',record.sha256+'.json.lock'); fs.mkdirSync(path.dirname(lock),{recursive:true});
+const gone=require('node:child_process').spawnSync('true').pid; fs.writeFileSync(lock,String(gone)); // what a crash leaves
+flush();
+const {execFile}=require('node:child_process');
+const urls=await Promise.all([1,2,3].map(()=>new Promise((done,fail)=>execFile(kit,['brief'],{cwd:projectPath},(error,out)=>error?fail(error):done(/^Issue: (.*)$/m.exec(out)[1])))));
+assert.equal(issues().length,1); assert.equal(new Set(urls).size,1); assert(!fs.existsSync(lock));
+""")
+
     def test_the_receipt_counts_attempts(self):
         self.journey(r"""
 // Started and never ended, as when T3 cancels a run. Another PR's run does not count, a batch with this PR does.
@@ -2020,6 +2175,7 @@ assert.equal(plane().length,2);
 const journal={land:script.journal.land};
 const again=await resume({...run,journal});
 assert.equal(again.outcome,'merged'); assert.equal(again.sends.length,0); assert.equal(plane().length,2);
+same([issues()[0].state,issues()[0].comments.length],['closed',1]);
 assert.equal(again.trace.filter(r=>r.action==='serious-declined').length,1);
 // One of the two was sent before T3 stopped.
 reviewed(7,marked('declined',{},{serious:true}));

@@ -1,4 +1,4 @@
-"""The work rules of the gh wrapper (scripts/gh-wrapper-lib/gh_policy.py): issue first, squash only, the issue form, the close rule.
+"""The work rules of the gh wrapper (scripts/gh-wrapper-lib/gh_policy.py): an issue first, squash only, the close rule.
 
 Each test drives the installed layout (bin/gh next to lib/) as a caller does, with a fake real gh that answers the issue and pull request reads from the
 environment and records every call. A refusal is a non-zero exit with the sentence on standard error and no write reaching the real gh.
@@ -61,7 +61,7 @@ print("real gh out")
 ''' % sys.executable
 
 OPEN = {"5": {"state": "OPEN", "url": ISSUE % 5}}
-GOOD_ISSUE = "## Problem\nIt is slow.\n\n## Wanted\nFast.\n\n## Done when\nIt is fast.\n"
+INTENT = "Intent: " + "a1" * 32
 
 
 class Policy(WrapperBase):
@@ -103,8 +103,8 @@ class Policy(WrapperBase):
 
     # ---- the switch ---------------------------------------------------------------------------------------------------------------------------------
 
-    @pruned
     def test_with_the_switch_off_or_missing_every_command_goes_through_as_before(self):
+        """The work computer has the same file with the switch off: nothing this layer does reaches a call there."""
         for setting in ("off", None):
             with self.subTest(setting):
                 if setting is None:
@@ -112,7 +112,7 @@ class Policy(WrapperBase):
                 else:
                     self.switch(setting)
                 for args in (["pr", "merge", "5", "--merge"], ["pr", "create", "--title", "t", "--body", "no link"], ["issue", "close", "5"],
-                             ["issue", "create", "--title", "t", "--body", "bare"]):
+                             ["pr", "create", "--title", "t", "--body", INTENT], ["issue", "create", "--title", "t", "--body", "bare"]):
                     done = self.run_gh(*args)
                     self.assertEqual((done.returncode, done.stdout), (0, "real gh out\n"), done.stderr)
                     self.assertEqual([c["argv"] for c in self.real_calls()], [args])
@@ -133,6 +133,29 @@ class Policy(WrapperBase):
                 self.refused(done, "first line of its body must be `Closes #N` or `Refs #N`")
                 self.assertIn("issue-open", done.stderr)
                 self.assertIn("pr-open", done.stderr)
+
+    def test_a_pull_request_whose_request_gets_its_issue_from_the_tool_needs_no_line(self):
+        create = lambda body: self.run_gh("pr", "create", "--title", "t", "--body", body)
+        stored = self.home / ".local/state/coordinator/intents" / (INTENT.split()[-1] + ".json")
+        stored.parent.mkdir(parents=True)
+        for request in (None, "{", "[]", {"card": "c"}, {"card": "", "public": {"title": "t"}}):      # by hand: no request here, one from before the public text, one without a card
+            with self.subTest(request=request):
+                if request:
+                    stored.write_text(request if isinstance(request, str) else json.dumps(request))
+                self.refused(create("What.\n\n" + INTENT), "not linked to an issue")
+        stored.write_text(json.dumps({"card": "c", "public": {"title": "t"}}))
+        for body in ("What changed.\n\nPlane: A-1\n%s\n" % INTENT, INTENT, "Refs #404\r\n%s\r\n" % INTENT):
+            with self.subTest(body):
+                self.passed(create(body), "pr", "create", "--title", "t", "--body", body)
+        for body in ("Intent: a1", "see " + INTENT, INTENT + " and more"):
+            with self.subTest(body):
+                self.refused(create(body), "not linked to an issue")
+
+    def test_an_issue_needs_no_headings_and_no_label(self):
+        for tail in (["--body", "just a sentence"], ["--body", "x", "--label", "bug,change"], ["--body-file", self.body("bare\n"), "--label", "urgent"]):
+            with self.subTest(tail):
+                args = ["issue", "create", "--title", "t", *tail]
+                self.passed(self.run_gh(*args), *args)
 
     def test_a_pull_request_whose_body_cannot_be_read_is_refused(self):
         for args, why in ((["--title", "t"], "there is no body"), (["--title", "t", "--fill"], "there is no body"), (["--title", "t", "--body-file", "-"], "standard input"),
@@ -228,22 +251,19 @@ class Policy(WrapperBase):
 
     def test_a_flag_before_the_group_does_not_get_round_any_rule(self):
         body = self.body("no link")
-        issue = self.body("## Problem\nx\n")
         for lead in self.LEADING:
             with self.subTest(lead):
                 self.refused(self.run_gh(*lead, "pr", "merge", "5", "--merge"), "")
                 self.refused(self.run_gh(*lead, "pr", "merge", "5", "--rebase"), "")
                 self.refused(self.run_gh(*lead, "pr", "create", "--title", "t", "--body-file", body), "")
-                self.refused(self.run_gh(*lead, "issue", "create", "--title", "t", "--body-file", issue), "")
                 self.refused(self.run_gh(*lead, "issue", "close", "5"), "")
 
-    def test_a_pull_request_or_issue_body_that_is_not_a_regular_file_is_refused(self):
+    def test_a_pull_request_body_that_is_not_a_regular_file_is_refused(self):
         fifo = str(self.tmp / "body.fifo")
         os.mkfifo(fifo)      # what /dev/stdin and `<(...)` are: opening it here would block or leave gh an empty body
         for path in (fifo, "/dev/null"):
             with self.subTest(path):
                 self.refused(self.run_gh("pr", "create", "--title", "t", "--body-file", path), "regular file")
-                self.refused(self.run_gh("issue", "create", "--title", "t", "--body-file", path, "--label", "bug"), "regular file")
 
     @pruned
     def test_a_call_with_the_repository_flag_before_the_group_that_follows_the_rules_goes_through_and_reads_that_repository(self):
@@ -291,36 +311,6 @@ class Policy(WrapperBase):
         done = self.run_script(named, "--squash")      # the merge call the coordinator's script makes now
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(self.writes(), [["pr", "merge", "5", "--squash", "--match-head-commit", "abc"]])
-
-    # ---- the issue form -----------------------------------------------------------------------------------------------------------------------------
-
-    def test_an_issue_needs_its_three_parts_and_exactly_one_kind_label(self):
-        base = ["issue", "create", "--title", "t"]
-        cases = (
-            (["--body-file", self.body("## Problem\nx\n## Wanted\ny\n"), "--label", "bug"], "no Done when"),
-            (["--body-file", self.body("Problem: x\n"), "--label", "bug"], "no Wanted or Done when"),
-            (["--body", "just a sentence", "--label", "bug"], "no Problem or Wanted or Done when"),
-            (["--body", "Problem statement is long.\nWanted to do it.\nDone when we say.", "--label", "bug"], "no Problem"),
-            (["--body-file", self.body(GOOD_ISSUE)], "exactly one kind label"),
-            (["--body-file", self.body(GOOD_ISSUE), "--label", "urgent"], "exactly one kind label"),
-            (["--body-file", self.body(GOOD_ISSUE), "--label", "bug", "--label", "docs"], "exactly one kind label"),
-            (["--body-file", self.body(GOOD_ISSUE), "--label", "bug,change"], "exactly one kind label"),
-        )
-        for tail, sentence in cases:
-            with self.subTest(tail):
-                done = self.run_gh(*base, *tail)
-                self.refused(done, sentence)
-                self.assertIn("issue-open" if "no " in sentence else "gh label create", done.stderr)
-
-    @pruned
-    def test_a_well_formed_issue_goes_through_and_other_labels_do_not_count(self):
-        for tail in (["--label", "bug"], ["--label", "Flaky Test"], ["--label", "change", "--label", "help wanted"], ["-l", "docs,urgent"], ["--label=question"]):
-            with self.subTest(tail):
-                args = ["issue", "create", "--title", "t", "--body-file", self.body(GOOD_ISSUE), *tail]
-                self.passed(self.run_gh(*args), *args)
-        for body in ("**Problem.** a\n**Wanted.** b\n**Done when.** c\n", "### Problem\na\n### Wanted\nb\n### Done when\nc\n", "problem:\na\nWANTED\nb\ndone when:\nc\n"):
-            args = ["issue", "new", "--title", "t", "--body", body, "--label", "bug"]
-            self.passed(self.run_gh(*args), *args)
 
     # ---- closing issues -----------------------------------------------------------------------------------------------------------------------------
 
@@ -537,10 +527,10 @@ class Policy(WrapperBase):
     def test_each_refusal_is_one_log_line_with_its_rule_and_never_the_text(self):
         self.run_gh("pr", "merge", "5", "--merge", env={"GH_CALLER": "someone"})
         self.run_gh("issue", "close", "5", "--comment", "secret words 4242")
-        self.run_gh("issue", "create", "--title", "private title", "--body", "bare")
+        self.run_gh("pr", "create", "--title", "private title", "--body", "bare")
         log = self.policy_log()
         self.assertEqual([(r["rule"], r["outcome"], r["class"]) for r in log], [("squash-only", "refused", "pr merge"), ("close-rule", "refused", "issue close"),
-                                                                            ("issue-form", "refused", "issue create")])
+                                                                            ("issue-first", "refused", "pr create")])
         self.assertEqual(log[0]["who"], "someone")
         self.assertEqual([(r["reason"], r["marker"]) for r in log], [("rule-not-met", False)] * 3)
         text = (self.home / ".local" / "state" / "gh-wrapper" / "policy.jsonl").read_text()

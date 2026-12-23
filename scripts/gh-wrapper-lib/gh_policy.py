@@ -1,11 +1,11 @@
-"""The work-rules layer of the gh wrapper: four refusals that keep issues and pull requests in the one agreed form. docs/gh-wrapper.md.
+"""The work-rules layer of the gh wrapper: three refusals that keep issues and pull requests in the one agreed form. docs/gh-wrapper.md.
 
 A layer for lib/gh_layers.py: `before(call)` raises Stop(1, message) or lets the call go. It never edits the call. Each refusal says in one sentence what is
 missing and what to run instead.
 
-  pr create     refused unless the first line of the body is `Closes #N` or `Refs #N` and N is an open issue (not a pull request) of the repository.
+  pr create     refused unless the first line of the body is `Closes #N` or `Refs #N` and N is an open issue (not a pull request) of the repository, or the body has the
+                `Intent: <SHA-256>` line of a request whose issue `change` and `land` write.
   pr merge      refused with --merge or --rebase: every pull request lands as one squash commit.
-  issue create  refused unless the body has the three parts Problem, Wanted and Done when, and the labels hold exactly one kind label.
   issue close   refused unless a merged pull request is linked to the issue, or the close says --reason "not planned" and gives a --comment, or it says
                 --reason completed with a --comment that cites a merged pull request in the repository that mentions the issue.
 
@@ -13,14 +13,14 @@ It runs only where ~/.config/gh-wrapper/policy says `on` (the installer writes i
 their own tracker rules). Every refusal, every use of an exemption, and every allowed `issue close` is one line in <state>/gh-wrapper/policy.jsonl: {utc, rule,
 outcome (refused|exempt|allowed), class, kind (the exemption or way used, else null; `check-error` for a close that crashed), pr (the cited pull request of a close
 allowed by it, as OWNER/REPO#N, else null), who ($GH_CALLER, else null), reason (the kind,
-else `rule-not-met`, or `unreadable-call`), marker (whether an agent's harness made the call)}. Never a title, a body or an issue number; for these four rules `pr` is the
+else `rule-not-met`, or `unreadable-call`), marker (whether an agent's harness made the call)}. Never a title, a body or an issue number; for these three rules `pr` is the
 one place a repository is logged. The agent-written header rule (gh_comment.py) is a layer of its own; it shares this file's switch, body reader and log. Its lines
 have reasons of their own and the outcome `failed`, and for a `gh api` call their `class` holds the endpoint's path, which names the repository.
 
-The flags come from the wrapper's own parse (call.parsed): this layer has no flag table. A call whose flags the wrapper could not read is refused for these four
-commands, since nothing says whether it is a merge commit or an issue without a label. Issue and pull request state is read through the real gh (call.real).
+The flags come from the wrapper's own parse (call.parsed): this layer has no flag table. A call whose flags the wrapper could not read is refused for these three
+commands, since nothing says whether it is a merge commit. Issue and pull request state is read through the real gh (call.real).
 A layer's own failure never changes a call (gh_layers): only the Stop here does. The one exception is `issue close`, which fails closed: a read that fails or a
-crash inside the close decision refuses the call (kind `check-error`); the other three rules keep the seam's fail-open behaviour on a bug.
+crash inside the close decision refuses the call (kind `check-error`); the other two rules keep the seam's fail-open behaviour on a bug.
 """
 import datetime
 import json
@@ -53,8 +53,7 @@ PR_WITHOUT_ISSUE = (
     ("revert", r"^revert-\d+(?:-\S+)?$", r'^Revert ".+"$'),
 )
 
-KIND_LABELS = ("bug", "change", "flaky test", "docs", "question")
-PARTS = ("Problem", "Wanted", "Done when")
+INTENT_LINE = re.compile(r"^Intent: ([0-9a-f]{64})\s*$", re.M)      # the approved request, as `change` prints it
 CLOSE_LINE = re.compile(r"^(?:Closes|Refs) #(\d+)\s*$")
 
 
@@ -96,24 +95,6 @@ def linked_issue(body):
     """The issue number on the first line of a body (`Closes #N` or `Refs #N`), or None."""
     m = CLOSE_LINE.match(body.split("\n", 1)[0].rstrip("\r"))
     return int(m.group(1)) if m else None
-
-
-def missing_parts(body):
-    """The parts of PARTS that have no heading in the body, as a line starting `## Problem`, `**Problem.**` or `__Problem__`, or a line that is `Problem` alone or starts
-    `Problem:`, in any case. A sentence that merely starts with the word is not a heading."""
-    found = []
-    for part in PARTS:
-        word = re.escape(part)
-        pattern = r"^[ \t]*(?:#{1,6}[ \t]*%s\b|(?:\*\*|__)[ \t]*%s\b|%s[ \t]*(?:[.:]|$))" % (word, word, word)
-        if not re.search(pattern, body, re.I | re.M):
-            found.append(part)
-    return found
-
-
-def kind_labels(flags):
-    """The kind labels among the --label values (a value may hold several, comma separated), as written, in order."""
-    labels = [l.strip() for val in values(flags, "label") for l in val.split(",")]
-    return [l for l in labels if l.lower() in KIND_LABELS]
 
 
 def exempt_pr(title, head):
@@ -186,17 +167,21 @@ def close_way(flags, linked_merged, cited_merged):
     return None, None
 
 
-def refusal(klass, flags, issue_state):
-    """The sentence to refuse with, or None to let the call go. `klass` is `pr create`, `pr merge` or `issue create` (`issue close` is judged by judge_close); `flags` the wrapper's parse.
-    `issue_state` is a read the caller makes only when the rule needs it: issue_state(n) is the (state, url) of issue n or an error string."""
+def refusal(klass, flags, issue_state, tool_writes):
+    """The sentence to refuse with, or None to let the call go. `klass` is `pr create` or `pr merge` (`issue close` is judged by judge_close); `flags` the wrapper's parse.
+    `issue_state` is a read the caller makes only when the rule needs it: issue_state(n) is the (state, url) of issue n or an error string.
+    tool_writes(digest) says whether the tool writes the issue of that request."""
     if klass in ("pr create", "pr new"):
         body, problem = body_of(flags)
         if body is None:
             return "pr: %s. Open the pull request with `pr-open`, whose first body line is `Closes #N` or `Refs #N`." % problem
+        intent = INTENT_LINE.search(body)
+        if intent and tool_writes(intent.group(1)):
+            return None
         n = linked_issue(body)
         if n is None:
-            return ("this pull request is not linked to an issue: the first line of its body must be `Closes #N` or `Refs #N` for an open issue. "
-                    "File one with `issue-open` (Problem, Wanted, Done when, one kind label), then open the pull request with `pr-open`.")
+            return ("this pull request is not linked to an issue: the first line of its body must be `Closes #N` or `Refs #N` for an open issue. File one with `issue-open`, "
+                    "then open the pull request with `pr-open`. Only a request that the owner was asked about with its public text needs no such line: cite its `Intent:` line.")
         state = issue_state(n)
         if isinstance(state, str):
             return "issue #%d cannot be read (%s), so the link on the first line of the body cannot be checked." % (n, state)
@@ -208,17 +193,6 @@ def refusal(klass, flags, issue_state):
             return "merges are squash only: `--rebase` is refused. Merge with `--squash`."
         if "merge" in names:
             return "merges are squash only: `--merge` is refused. Merge with `--squash`."
-    elif klass in ("issue create", "issue new"):
-        body, problem = body_of(flags)
-        if body is None:
-            return "issue: %s. Open the issue with `issue-open`, with a body file of Problem, Wanted and Done when." % problem
-        lacking = missing_parts(body)
-        if lacking:
-            return "the issue body has no %s: it needs the three parts Problem, Wanted and Done when. Open it with `issue-open`." % " or ".join(lacking)
-        kinds = kind_labels(flags)
-        if len(kinds) != 1:
-            return ("the issue needs exactly one kind label from %s, and has %d: add `--label <one of them>`. A label the repository lacks is created with "
-                    "`gh label create <name> -R OWNER/REPO`." % (", ".join(KIND_LABELS), len(kinds)))
     return None
 
 
@@ -273,6 +247,16 @@ def read_issue(call, flags):
     return read
 
 
+def tool_writes_issue(digest):
+    """True when `change` stored this request with a card and a public text: then `change` or `land` writes its issue after the yes."""
+    try:
+        with open(os.path.join(state_home(), "coordinator", "intents", digest + ".json"), encoding="utf-8") as f:
+            request = json.load(f)
+        return bool(request["card"] and request["public"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
 def read_linked_merged(call, flags, positionals):
     """True when a pull request that closes the issue is merged: the issue's own `closedByPullRequestsReferences`, then each one's state. Anything unreadable is not linked."""
     def read():
@@ -324,11 +308,15 @@ def judge_close(call, flags, positionals):
     return (None, kind, pr) if kind else (CLOSE_REFUSAL, None, None)
 
 
+def state_home(environ=os.environ):
+    return environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
+
+
 def log(rule, outcome, klass, kind=None, pr=None, environ=os.environ, reason=None):
     """One line of policy.jsonl. Without a `reason` of its own, a line says the exemption or way used, else that the rule was not met."""
     entry = {"utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "rule": rule, "outcome": outcome, "class": klass, "kind": kind, "pr": pr,
              "who": environ.get("GH_CALLER"), "reason": reason or kind or "rule-not-met", "marker": marked(environ)}
-    state = os.path.join(environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state"), "gh-wrapper")
+    state = os.path.join(state_home(environ), "gh-wrapper")
     try:
         os.makedirs(state, mode=0o700, exist_ok=True)
         with open(os.path.join(state, "policy.jsonl"), "a") as f:
@@ -346,7 +334,7 @@ def log_check_failed(rule, error, klass=None):
 UNREADABLE = "the command words do not come first, or a flag is not in the wrapper's table"
 WORDS_FIRST = "Put `%s` right after `gh` and the flags after it, and use the long flags `gh %s --help` lists"
 
-RULE_OF = {"pr create": "issue-first", "pr new": "issue-first", "pr merge": "squash-only", "issue create": "issue-form", "issue new": "issue-form", "issue close": "close-rule"}
+RULE_OF = {"pr create": "issue-first", "pr new": "issue-first", "pr merge": "squash-only", "issue close": "close-rule"}
 
 
 def before(call):
@@ -369,7 +357,7 @@ def before(call):
     if call.klass == "issue close":
         judge_issue_close(call, rule, flags, positionals)
         return
-    sentence = refusal(call.klass, flags, read_issue(call, flags))
+    sentence = refusal(call.klass, flags, read_issue(call, flags), tool_writes_issue)
     if sentence:
         log(rule, "refused", call.klass)
         raise Stop(REFUSED, "gh-wrapper: refused `gh %s`: %s" % (call.klass, sentence))

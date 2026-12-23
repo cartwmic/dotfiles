@@ -1,6 +1,8 @@
 // Pure approval contract. Storage, the decision inbox and Main are adapters.
 import { createHash } from "node:crypto";
 
+/** The whole text of the public GitHub issue. Nothing else of a request is ever published. */
+export type PublicText = { title: string; problem: string; wanted: string; done_when: string };
 export type Intent = {
   repo: string;
   source: string;
@@ -11,6 +13,8 @@ export type Intent = {
   exceptions: string[];
   /** What the owner will be able to do. Absent only on intents approved before the field existed. */
   examples?: string[];
+  /** Absent on a request that nobody is asked about, and on one approved before the field existed. */
+  public?: PublicText;
   /** What the owner's card advises. It is not hashed, and only `change intent --ask` needs it. */
   recommendation?: string;
 };
@@ -37,8 +41,40 @@ export function planeLine(given: unknown): unknown {
   return key ? "Plane: " + key.toUpperCase() : given;
 }
 
+const PARTS = [["problem", "Problem"], ["wanted", "Wanted"], ["done_when", "Done when"]] as const;
+const TITLE_LIMIT = 256; // GitHub's
+const SAMPLE = '  "public": {"title": "The shop page fits one screen", "problem": "The page takes three screens.", "wanted": "One screen.", "done_when": "The page opens and nothing scrolls."}';
+
+function checkPublic(text: PublicText): PublicText {
+  const { title, problem, wanted, done_when } = text ?? {};
+  for (const [field, value] of Object.entries({ title, problem, wanted, done_when })) {
+    // What the owner cannot see on the card, such as a zero-width character, may not be in it.
+    if (typeof value !== "string" || !value || value !== value.trim() || /[^\P{C}\n]/u.test(value) || (field === "title" && (/\n/.test(value) || value.length > TITLE_LIMIT))) {
+      throw Error('Write "' + field + '" of "public" as plain text, without spaces or empty lines at its ends and without tabs or invisible characters. The title is one line of at most ' +
+        TITLE_LIMIT + " characters. Sample:\n" + SAMPLE);
+    }
+  }
+  return { title, problem, wanted, done_when };
+}
+
+/** The issue as it is published: the approved text under its three headings. */
+export function issueText(text: PublicText): { title: string; body: string } {
+  return { title: text.title, body: PARTS.map(([field, heading]) => "## " + heading + "\n\n" + text[field] + "\n").join("\n") };
+}
+
+/** The place in the request file of a line that public-text-check names: `title:1` or `body:<line>`. */
+export function publicLine(text: PublicText, label: string, line: number): string {
+  if (label === "title") return "title";
+  for (const [field] of PARTS) {
+    const own = text[field].split("\n").length;
+    if (line <= own + 2) return own === 1 ? field : "line " + Math.max(line - 2, 1) + " of " + field;
+    line -= own + 3;
+  }
+  return "done_when";
+}
+
 export function intentBody(input: Intent): string {
-  const { repo, source, lines, exclusions, plane, design, exceptions, examples } = input;
+  const { repo, source, lines, exclusions, plane, design, exceptions, examples, public: text } = input;
   requireText(repo, "owner/repo");
   if (!/^[\w-]+\/[\w.-]+$/.test(repo) || /\/\.{1,2}$/.test(repo)) throw Error("Expected owner/repo");
   requireText(source, "owner ask or message ID");
@@ -65,8 +101,8 @@ export function intentBody(input: Intent): string {
     if (!Array.isArray(examples) || !examples.length) throw Error("List examples: plain sentences on what the owner will be able to do");
     examples.forEach(example => requireText(example, "one plain sentence per example"));
   }
-  // JSON.stringify drops an undefined field, so an intent without examples keeps its hash.
-  return JSON.stringify({ repo, source, lines, exclusions, plane, design, exceptions, examples });
+  // JSON.stringify drops an undefined field, so an intent without examples or a public text keeps its hash.
+  return JSON.stringify({ repo, source, lines, exclusions, plane, design, exceptions, examples, public: text === undefined ? undefined : checkPublic(text) });
 }
 
 export function hashIntent(input: Intent): string {
@@ -90,8 +126,11 @@ export function firstSentence(text: string): string {
   return flat.split(/(?<=[.!?])\s+(?=[A-Z"'`(])/)[0];
 }
 
-/** The owner's check-in shows a request as the first sentence of line 1 and the recommendation. This refuses a request that has no such pair. */
+/** The owner's check-in shows a request as the first sentence of line 1, the recommendation and the public text. This refuses a request that lacks one. */
 export function checkAsk(intent: Intent): void {
+  if (!intent.public) {
+    throw Error("Add the text of the public GitHub issue. The owner reads it word for word before the yes, and nothing else of the request is published, so do not quote the owner in it. Sample:\n" + SAMPLE);
+  }
   const { recommendation, lines } = intent;
   if (typeof recommendation !== "string" || !recommendation.trim() || /[\r\n]/.test(recommendation.trim())) {
     throw Error("Add a recommendation: one plain sentence, on one line, that tells the owner what you advise and why. Sample:\n" +
@@ -104,10 +143,18 @@ export function checkAsk(intent: Intent): void {
   }
 }
 
+/** The public text on the owner's card, as it will stand in the issue. The fence keeps its Markdown visible as typed, and is longer than any in the text. */
+function shownPublic(text: PublicText): string {
+  const { title, body } = issueText(text), whole = title + "\n\n" + body;
+  const fence = "`".repeat(Math.max(3, ...[...whole.matchAll(/`+/g)].map(run => run[0].length + 1)));
+  return "\n\nThis will be public:\n\n" + fence + "\n" + whole + fence + "\n\n";
+}
+
 export function question(intent: Intent) {
   const key = "land-intent-" + hashIntent(intent);
+  const { public: text, ...request } = intent;
   return {
-    key, decision: "Approve this intent? " + intentBody(intent),
+    key, decision: "Approve this intent? " + intentBody(request) + (text ? shownPublic(text) : ""),
     recommendation: intent.recommendation,
     choices: ["approve", "reject"],
   };

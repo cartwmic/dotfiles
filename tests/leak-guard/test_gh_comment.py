@@ -500,7 +500,7 @@ class Faults(Comments):
         for what in self.BREAKS:
             restore, _ = self.broken(what)
             for args, says in ((["issue", "close", "5", "--comment", BARE], "an issue closes only with a merged pull request"), (["pr", "merge", "5", "--merge"], "merges are squash only"),
-                               (["issue", "create", "--title", "t", "--body", "bare"], "the issue body has no"), (["pr", "create", "--title", "t", "--body", "x"], "not linked to an issue")):
+                               (["pr", "create", "--title", "t", "--body", "x"], "not linked to an issue")):
                 with self.subTest(what=what, args=args):
                     done = self.run_gh(*args)
                     self.assertEqual(done.returncode, 1, done.stderr)

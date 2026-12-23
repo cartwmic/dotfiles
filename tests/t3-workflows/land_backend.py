@@ -77,7 +77,7 @@ if Path(sys.argv[0]).name == "t3":
 if args[:2] == ["repo", "view"]:
     print("cartwmic/dotfiles")
     sys.exit()
-data = json.loads(Path("snapshot").read_text())
+data = json.loads(Path("snapshot").read_text()) if Path("snapshot").exists() else {"fault": ""}
 if Path(sys.argv[0]).name == "gh":
     # "failRead" is the one GitHub call that fails, counted from the start.
     asked = sum(json.loads(line)[0] in ("api", "pr") for line in Path("calls").read_text().splitlines())
@@ -90,6 +90,37 @@ if Path(sys.argv[0]).name == "plane-item":
     with open("plane", "a") as out:
         print(json.dumps([*args, sys.stdin.read() if args[0] == "comment" else ""]), file=out)
     sys.exit(1 if data["fault"] == "plane-down" else 0)
+# The issues of the repository, newest first as GitHub lists them.
+issues = json.loads(Path("issues").read_text()) if Path("issues").exists() else []
+
+
+def save_issues():
+    Path("issues").write_text(json.dumps(issues))
+    sys.exit()
+
+
+if args[:2] == ["label", "create"]:
+    sys.exit()
+if args[:2] == ["issue", "create"]:
+    if data["fault"] == "issue-refused":
+        print("the repository has disabled issues", file=sys.stderr)
+        sys.exit(1)
+    number = 101 + len(issues)
+    url = "https://github.com/cartwmic/dotfiles/issues/%d" % number
+    issues.insert(0, {"number": number, "html_url": url, "state": "open", "title": args[args.index("--title") + 1], "comments": [],
+                      "body": Path(args[args.index("--body-file") + 1]).read_text(), "labels": args[args.index("--label") + 1:]})
+    if data["fault"] == "issue-answer-lost":
+        Path("issues").write_text(json.dumps(issues))
+        sys.exit(1)
+    print(url)
+    save_issues()
+if args[:2] in (["issue", "comment"], ["issue", "close"]):
+    issue = next(item for item in issues if item["number"] == int(args[2]))
+    if args[1] == "comment":
+        issue["comments"].append(args[args.index("--body") + 1])
+    else:
+        issue["state"] = "closed"
+    save_issues()
 if args[:2] == ["pr", "view"]:
     emit(data[args[2]])
 if args[0] == "api":
@@ -111,6 +142,8 @@ if args[0] == "api":
             emit(data.get("comments", []))
         emit([])
     route = args[1].split("/", 3)[-1]
+    if route == "issues?labels=change&per_page=100":
+        emit([issue for issue in issues if issue["state"] == "open"])
     if route == "commits/main":
         if data["fault"] == "move":
             original = data["base"]

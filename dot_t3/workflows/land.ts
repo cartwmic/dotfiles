@@ -9,6 +9,7 @@ import { fitsKey, fitsQuestion, leftOpen, markQuestion, openReasons, shownDoubts
 import { loadSeatModels } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import { runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import { endNoticeOnce, readThreadId, safeWorkflowRow, sendToThread } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import { ensureIssue, savedIssue, writesIssue } from "../../.local/share/agent-harness/workflow_clients/change-issue.ts";
 import { actionLines, causedBy, field, landIo, logEscape, logged, readRecord, sha, steps } from "../../.local/share/agent-harness/workflow_clients/land-io.ts";
 import type { Loaded, Pin } from "../../.local/share/agent-harness/workflow_clients/land-io.ts";
 import { makePlaneClient, planeItemBin } from "../../.local/share/agent-harness/workflow_clients/plane-item.ts";
@@ -25,7 +26,8 @@ type Override = ReturnType<typeof overrideTarget> | null;
 const unanswered = (reason: string) => reason.includes("Await owner decision ");
 // What the steps after the merge need of a PR, as it was when the merge was sent.
 const noteOf = (repo: string, { pr, head, title, branch, body }: Pin) => ({ pr, head, title, plane: field(body, "Plane"),
-  left: /^Remaining: *(\S.*)$/m.exec(body)?.[1].trim() ?? "", caused: causedBy({ title, branch, body }, repo) });
+  left: /^Remaining: *(\S.*)$/m.exec(body)?.[1].trim() ?? "", caused: causedBy({ title, branch, body }, repo),
+  intent: field(body, "Intent"), older: /^(?:Closes|Refs) (#\d+)\s*$/.exec(body.split("\n", 1)[0])?.[1] ?? "" });
 
 function clients(p: Payload) {
   const io = landIo(p);
@@ -288,7 +290,7 @@ function clients(p: Payload) {
       if (poll > 0) await timers.setTimeout(Math.min(poll, remaining));
     }
   };
-  return { ...io, admit, protection, ci, compose, integrate, cleanup, premerge, merge, confirm };
+  return { ...io, gh, admit, protection, ci, compose, integrate, cleanup, premerge, merge, confirm };
 }
 
 // `told` says that everyone who had to hear of the merge has the message.
@@ -455,7 +457,7 @@ workflow("land", {
     const start = Date.now();
     if (rows().some(row => row.action === "land")) return interrupted();
     log("load", "started", start);
-    const { pins, override, personal, base } = await check("load", "load", async () => {
+    const { pins, override, personal, base, intents } = await check("load", "load", async () => {
       const { pins, base } = await io.pinAll(p.prs);
       const moved = pins.find((item, i) => item.head !== p.heads[i]);
       if (moved) throw Error("#" + moved.pr + " has another head than when land was started. Run land again");
@@ -467,8 +469,15 @@ workflow("land", {
       // In order, so of two batches with the same PRs one gets them all.
       for (const pr of p.prs.toSorted((a, b) => a - b)) await io.take(pr, run.id);
       const admitted = await io.admit(pins, base, override);
-      return { pins, override, personal: admitted.every(item => item.bar === "personal"), base };
+      return { pins, override, personal: admitted.every(item => item.bar === "personal"), base, intents: admitted.map(item => item.intent) };
     });
+    // The last place that writes the issue of a request. Nothing merges without one, except work that needs no yes and requests from before the public text.
+    for (const intent of new Map(intents.filter(writesIssue).map(item => [item.sha256, item])).values()) {
+      await check("issue", "issue", async () => {
+        const { url, noted } = await ensureIssue(intent, p.projectPath);
+        log("issue", "ready", start, { intent: intent.sha256, issue: url, plane_noted: noted });
+      });
+    }
     const required = await check("protection", "compose", () => io.protection(personal));
     const combined = await check("compose", "compose", () => io.compose(pins, required, override ? base : undefined));
     try {
@@ -531,6 +540,21 @@ workflow("land", {
           (left.length ? " Remaining: " + left.join("; ") : ""));
         const moved = await (left.length ? plane.transition(key, "In Progress", "started") : plane.transition(key, "Done", "completed"));
         if (!noted || !moved.ok) throw Error("Plane " + key + ": comment " + (noted ? "added" : "failed") + ", state " + (moved.ok ? "moved" : moved.detail));
+      });
+    }
+    // The issue the tool wrote. GitHub itself closes one that a PR links with `Closes`.
+    for (const key of new Set<string>(pins.flatMap(item => item.intent || []))) {
+      yield* once("issue-" + key, async () => {
+        const issue = savedIssue(key);
+        if (!issue) return;
+        const cited = pins.filter(item => item.intent === key);
+        const left = cited.flatMap(item => item.left || []);
+        const older = new Set(cited.flatMap(item => item.older || []));
+        older.delete("#" + issue.number);
+        await io.gh("issue", "comment", String(issue.number), "--body", "Merged " + cited.map(item => "#" + item.pr).join(", ") + " as " + merged + "." +
+          (older.size ? " An older issue on the same subject: " + [...older].join(", ") + "." : "") +
+          (left.length ? " Remaining: " + left.join("; ") : ""));
+        if (!left.length) await io.gh("issue", "close", String(issue.number), "--reason", "completed");
       });
     }
     const tell = (name: string, thread: () => Promise<string>, toOwner: boolean) => once(name, async () => {

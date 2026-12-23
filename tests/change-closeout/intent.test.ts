@@ -1,7 +1,7 @@
 // The pure checks in change/intent.ts: the examples an intent carries, the closeout form, and what a closeout refuses.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { checkAsk, checkCloseout, closeoutTemplate, hashIntent, planeLine, question } from "../../dot_local/share/agent-harness/change/intent.ts";
+import { checkAsk, checkCloseout, closeoutTemplate, hashIntent, issueText, planeLine, publicLine, question } from "../../dot_local/share/agent-harness/change/intent.ts";
 import type { Closeout, Intent, RecordFile } from "../../dot_local/share/agent-harness/change/intent.ts";
 
 const EXAMPLES = ["You can ask for a refund by text.", "You see the refund date."];
@@ -9,6 +9,7 @@ const INTENT: Intent = {
   repo: "cartwmic/scratch", source: "owner-1", lines: ["1. Refunds by text."], exclusions: [],
   plane: "Plane: AGENT-1", design: "design: skipped small change", exceptions: [], examples: EXAMPLES,
 };
+const PUBLIC = { title: "Refunds by text", problem: "You call.\nIt takes long.", wanted: "A text is enough.", done_when: "- You text.\n\n- You get it." };
 const RECORD: RecordFile = { ...INTENT, sha256: hashIntent(INTENT), card: "" };
 const TESTS = ["test_refund.py::test_text", "test_refund.py::test_date"];
 const onMain = (path: string) => { if (path !== "test_refund.py") throw Error("not on main: " + path); return "def test_text(): pass\ndef test_date_old(): pass\n# test_date, test a (b), test_café\n"; };
@@ -44,7 +45,7 @@ test("a recommendation is on the card and changes neither the hash nor the text 
 });
 
 test("a request to the owner needs a recommendation and a first sentence of at most 120 characters", () => {
-  const ask = (recommendation: unknown, line = "1. Refunds by text.") => () => checkAsk({ ...INTENT, recommendation, lines: [line, "2. " + "y".repeat(300)] } as Intent);
+  const ask = (recommendation: unknown, line = "1. Refunds by text.") => () => checkAsk({ ...INTENT, public: PUBLIC, recommendation, lines: [line, "2. " + "y".repeat(300)] } as Intent);
   for (const missing of [undefined, null, "", "  ", "two\nlines", 7]) assert.throws(ask(missing), /^Error: Add a recommendation: one plain sentence/, String(missing));
   const sentence = (length: number) => "1. " + "x".repeat(length - 1) + ". " + "Then more. ".repeat(30);
   ask(" Yes. ", sentence(120))();
@@ -114,4 +115,34 @@ test("a closeout with a gap is refused", () => {
     spoil(out);
     assert.throws(() => checkCloseout(RECORD, out, onMain), (err: Error) => err.message.includes(message), message);
   }
+});
+
+test("the public text is hashed as its exact words, and a request without it keeps its hash", () => {
+  assert.equal(hashIntent({ ...INTENT, public: undefined }), hashIntent(INTENT));
+  const hash = hashIntent({ ...INTENT, public: PUBLIC });
+  for (const field of ["title", "problem", "wanted", "done_when"] as const) assert.notEqual(hashIntent({ ...INTENT, public: { ...PUBLIC, [field]: PUBLIC[field] + "!" } }), hash, field);
+  assert.throws(() => checkAsk({ ...INTENT, recommendation: "Yes." }), /^Error: Add the text of the public GitHub issue[^]*"public": \{"title"/);
+});
+
+test("a public text that is empty, or holds what the owner cannot see, is refused with a sample", () => {
+  const bad = [null, "text", {}, { ...PUBLIC, title: "two\nlines" }, { ...PUBLIC, title: "x".repeat(257) }, { ...PUBLIC, wanted: "" }, { ...PUBLIC, wanted: ["a"] }, { ...PUBLIC, problem: "ends " },
+    { ...PUBLIC, problem: "a\r\nb" }, { ...PUBLIC, problem: "a\tb" }, { ...PUBLIC, problem: "a\u200bb" }, { ...PUBLIC, problem: "a\u202eb" }];
+  for (const text of bad) assert.throws(() => hashIntent({ ...INTENT, public: text } as Intent), /^Error: Write "\w+" of "public" as plain text[^]*Sample:\n/, JSON.stringify(text));
+});
+
+test("the card shows the issue as it will stand under the words This will be public", () => {
+  const { title, body } = issueText(PUBLIC);
+  assert.equal(title, "Refunds by text");
+  assert.equal(body, "## Problem\n\nYou call.\nIt takes long.\n\n## Wanted\n\nA text is enough.\n\n## Done when\n\n- You text.\n\n- You get it.\n");
+  const before = question(INTENT).decision;
+  assert.equal(question({ ...INTENT, public: PUBLIC }).decision, before + "\n\nThis will be public:\n\n```\n" + title + "\n\n" + body + "```\n\n");
+  const fenced = { ...PUBLIC, wanted: "````\ncode\n````" };
+  assert(question({ ...INTENT, public: fenced }).decision.endsWith("\n\n`````\n" + title + "\n\n" + issueText(fenced).body + "`````\n\n"));
+});
+
+test("a refused line of the issue is named as its place in the request", () => {
+  const lines = issueText(PUBLIC).body.split("\n");
+  const at = (text: string) => publicLine(PUBLIC, "body", lines.indexOf(text) + 1);
+  assert.deepEqual([publicLine(PUBLIC, "title", 1), at("You call."), at("It takes long."), at("A text is enough."), at("- You text."), at("- You get it.")],
+    ["title", "line 1 of problem", "line 2 of problem", "wanted", "line 1 of done_when", "line 3 of done_when"]);
 });

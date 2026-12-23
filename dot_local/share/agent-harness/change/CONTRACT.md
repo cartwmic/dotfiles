@@ -26,10 +26,11 @@ fields in order as compact UTF-8 JSON with SHA-256.
 | `design` | `design: reviewed <id>` or `design: skipped <one reversible sentence>` |
 | `exceptions` | Any of `spend`, `protected-paths`, `one-way-door`, `work-machine`, or `[]` |
 | `examples` | A few plain sentences on what the owner will be able to do. Each one becomes a test |
+| `public` | Only `--ask` needs it: the text of the public issue, as `title`, `problem`, `wanted` and `done_when` |
 
-`examples` is hashed last and only when present, so an intent approved before
-the field existed keeps its hash. `change intent` refuses a new or edited
-intent without it. `change brief` prints the examples first, and
+`examples` and `public` are hashed last and only when present, so an intent
+approved before a field existed keeps its hash. `change intent` refuses a new or edited
+intent without `examples`. `change brief` prints the examples first, and
 `change review` shows them to each reviewer.
 
 `--ask` also needs `recommendation`: one plain sentence that tells the owner
@@ -75,6 +76,36 @@ reviewer's requested model against the seat and its executed model against
 the completed T3 provider turn. A missing execution record blocks review.
 The owner and reviewer check fidelity to the original request and any
 undeclared exceptions.
+
+### The issue
+
+A request that asks the owner carries the whole text of its public GitHub
+issue in `public`. The lead writes it for the public. The card shows it under
+"This will be public", as it will stand in the issue, and so does the owner's
+check-in. Nothing else of the request is published.
+
+`--ask` puts that exact title and body through `issue-open --dry-run`, the
+check for private details that the issue itself gets. When it refuses, no card
+opens, and the message names the lines of `public` to change.
+
+Once `change brief` or `change verify-intent` has verified the yes, it writes
+the issue: the approved title, the approved text under Problem, Wanted and
+Done when, and the label `change`. The Plane item gets a comment with the
+link. If that comment fails, the next `change brief` or `land` sends it. When
+`change` cannot write the issue, it says so and goes on. `land` writes a
+missing one before it composes, and refuses to merge when it cannot. If the
+check refuses the text after the yes, change it and run `change intent --ask`
+again: the yes was for the exact words, so the new text needs a new one.
+
+Each request has one issue. `coordinator/issues/<sha256>.json` in the state
+directory holds its number, and a second command waits for the first. Work
+without a card, and a request approved before `public` existed, get their
+issue by hand with `issue-open`. `land` does not stop them.
+
+The merge comments on the issue with its PR and closes it, or leaves it open
+when a PR body has a `Remaining:` line. An older issue that a PR links on its
+first line is named in that comment and left as it is. GitHub itself closes
+one that a PR links with `Closes`, so link it with `Refs`.
 
 The brief also asks for one line in the PR body that the owner's check-in
 shows after the merge: `New for you: <one plain sentence>`, or `New for you:
@@ -306,6 +337,7 @@ happens in two rare cases:
    run `comment-sync check --pr OWNER/REPO#42 --from OWNER`, respond, then
    run `comment-sync ack --pr OWNER/REPO#42` and resolve the owner's
    threads. Comments from bots and other people do not block.
+   Then it writes the issue of each approved request that still has none.
 2. The review must be complete for each PR's head. On shared work an
    owner card opens when two different reviewers raised a doubt under the
    approved text and one is still open: it is not marked `fixed`, has no owner
@@ -341,6 +373,8 @@ happens in two rare cases:
    fix-forward card. Record a merge receipt only after successful readback.
 5. After the merge, comment on each cited Plane item and move it to Done,
    or to In Progress when a PR body has a `Remaining: <what is left>` line.
+   Comment on the issue the tool wrote for each request and close it, or leave
+   it open when there is such a line.
    Log what each repair says of its fault as one `caused-by` row, and copy a
    fault with a number into the review log.
    Send the Coordinator's thread one message that names every finding that was
@@ -426,7 +460,7 @@ For these commands only `stage=result` is terminal. Count once per
 the start and excluding the end. Keep refusals separate from successes.
 A `change-land` result counts a launch. The workflow result counts a
 landing attempt. Intermediate rows such as `load`, `hint`, `review`,
-`circles`, `compose`, `merge` and `after-merge` never add usage. A missing or
+`circles`, `issue`, `compose`, `merge` and `after-merge` never add usage. A missing or
 duplicate terminal row needs investigation. A confirmed merge has
 `action=land`, `outcome=merged` or `action=owner-override`,
 `outcome=approved` with the card and reason. Both carry the full 40-digit

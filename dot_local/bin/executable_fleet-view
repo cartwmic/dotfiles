@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """fleet-view: the owner's check-in. One phone screen: what needs you, what is new, what is stuck, what comes next. No model.
 
-usage: fleet-view                      screen one: at most 30 lines of 40 characters
+usage: fleet-view                      screen one: at most 30 lines of 40 characters, or more when a request has a long public text
        fleet-view --more               screen two: the rest of what waits for you, and what the one number of screen one is made of
        fleet-view --more NAME          one group, one part (stuck, new, next, notes ...) or one numbered item (3, 3-8), in full
        fleet-view --item N             for Main: item N in full, its exact choices and the command that sends the answer
@@ -13,6 +13,9 @@ The rules of the text
   - Needs you: every open card, every open gate whose mover is the owner or nobody (section_for), and every question of the last 24 hours that
     could not reach the owner. With a plain sentence and a plain recommendation it can be shown; the others are one line per kind. The numbers
     run on over both.
+  - This will be public: the text that a request publishes after the owner's yes, copied from its card with its code fence, so that its Markdown
+    is seen as typed. Such a request comes first and is never one of a counted line. The first one always shows its whole text, whatever that
+    leaves of the screen. Another one shows it when it fits, else one line with its number. No part of a text is ever shown.
   - New for you: the line `New for you: <sentence>` in the description of a pull request merged in the last 24 hours, read from GitHub (the
     merge step's own log misses merges made another way). The heading counts the changes without a plain sentence too, and one line says how many
     they are; what they are stays on screen two. Merged does not mean installed.
@@ -34,14 +37,14 @@ FLEET_VIEW_STATE_MD, FLEET_VIEW_LOG, FLEET_VIEW_HQ_ROOT, FLEET_VIEW_NOW (clock, 
 Log: one JSON line per call in agent-ops/fleet.jsonl, never with a title or a message: utc, id, action, thread, outcome (`ok`, `partial` when a
 source failed, `failed`, `usage-error`), duration_ms, and errors {source: why}.
   check-in       lines, needs, needs_no_recommendation, needs_no_plain, new, stuck, next, finished, finished_no_line, left_out, left_out_no_plain,
-                 groups {key: count}, leads_outside_hq, db_ms
+                 public (requests with a public text), public_whole (those whose text was shown), groups {key: count}, leads_outside_hq, db_ms
   more           check_in (the id of the check-in it belongs to), name (null for screen two itself)
   item           check_in, item (the run of the question that the number meant)
   gate-measures  the gate_* counts below
 
 The measures, over the last 20 check-ins of a thread (no_line takes the last one of each day, since two on one day count the same changes):
   jq -s '[.[] | select(.thread == "ID")] as $r | [$r[] | select(.action == "check-in" and .outcome != "failed")][-20:] as $c
-    | [$c | group_by(.utc[:10])[] | last] as $d | {longest: ([$c[].lines] | max),
+    | [$c | group_by(.utc[:10])[] | last] as $d | {longest: ([$c[] | select((.public // 0) == 0) | .lines] | max),
        no_line: (([$d[].finished_no_line // 0] | add) / ([[$d[].finished // 0] | add, 1] | max)),
        asked_more: ([$c[].id as $i | select(any($r[]; .action == "more" and .check_in == $i))] | length)}' fleet.jsonl
 Change course when longest is over 30, no_line is over 0.1, or asked_more is over 10 of 20.
@@ -138,7 +141,7 @@ def one_line(text, limit):
 def phone_lines(lines):
     """How many lines of WIDTH characters the text takes, broken at spaces as `fold -s` does."""
     count = 0
-    for line in lines:
+    for line in "\n".join(lines).split("\n"):
         line = line.rstrip()
         count += 1
         while len(line) > WIDTH:
@@ -312,21 +315,37 @@ def duplicate_counts(rows):
 
 CARD_KEY = re.compile(r"^\S+:\s+")  # decision-open puts "<key>: " in front of the question
 LAND_REQUEST = re.compile(r"^land-intent-[0-9a-f]{64}:\s+Approve this intent\?\s+")  # and then the request as JSON
+PUBLIC_HEADING = "This will be public:"
+PUBLIC_TEXT = re.compile(r"\s*%s\n\n((`{3,})\n(.*?)\n\2)(?=\s|$)" % PUBLIC_HEADING, re.S)  # after that JSON, in a fence longer than any in the text
 GENERIC_RECOMMENDATION = "Check the numbered lines"  # the same words on every older request: no recommendation of its own
 
 
 def request_of(question):
-    """The request inside the question of a `land-intent-` card: {repo, lines, exclusions, examples, exceptions}, or None when there is none that reads."""
+    """The request inside the question of a `land-intent-` card: {repo, lines, exclusions, examples, exceptions, public}, or None when there is none that
+    reads. `public` is the public text in its fence, character by character, None when the request has none and "" when it is empty or does not read."""
     found = LAND_REQUEST.match(question)
     try:
-        request, _ = json.JSONDecoder().raw_decode(question[found.end() :]) if found else (None, 0)
+        request, end = json.JSONDecoder().raw_decode(question[found.end() :]) if found else (None, 0)
     except ValueError:
         return None
     if not isinstance(request, dict):
         return None
     texts = {key: [flat(line) for line in request.get(key) or []] if isinstance(request.get(key), list) else []
              for key in ("lines", "exclusions", "examples", "exceptions")}
-    return dict(texts, repo=flat(request.get("repo") or ""))
+    rest = question[found.end() + end :]
+    shown = PUBLIC_TEXT.match(rest)
+    public = shown[1] if shown and shown[3].strip() else "" if "public" in request or rest.lstrip().startswith(PUBLIC_HEADING) else None
+    return dict(texts, repo=flat(request.get("repo") or ""), public=public)
+
+
+def public_of(need):
+    return (need["request"] or {}).get("public")
+
+
+def public_lines(need):
+    """The whole public text of a request under its heading, [] when it has none. The text is one item with its own line breaks, so nothing changes them."""
+    public = public_of(need)
+    return [] if public is None else [PUBLIC_HEADING, public] if public else ["This will be public, but the text is empty or does not read. Do not say yes to it."]
 
 
 def need_of(row):
@@ -375,9 +394,15 @@ def showable(need):
     return is_plain(need["text"]) and is_plain(need["rec"])
 
 
+def advice(need):
+    if not need["rec"]:
+        return "No recommendation yet."
+    return need["rec"] if is_plain(need["rec"]) else "Its recommendation is not one short plain sentence: say “%d”." % need["n"]
+
+
 def order_needs(needs):
-    """Those that can be shown first, by kind and then age."""
-    return sorted(needs, key=lambda n: (not showable(n), KINDS.index(n["kind"]), not n["rec"], n["askedAt"] or ""))
+    """Requests with a public text first, then those that can be shown, by kind and then age."""
+    return sorted(needs, key=lambda n: (public_of(n) is None, not showable(n), KINDS.index(n["kind"]), not n["rec"], n["askedAt"] or ""))
 
 
 def number_needs(needs, shown):
@@ -629,11 +654,13 @@ def unread_line(view):
 
 
 def render(view, pick):
-    """Screen one. `pick` says how many lines each part shows. Returns (lines, numbered needs, groups)."""
+    """Screen one. `pick` says how many lines each part shows, and in `texts` the numbers of the requests that show their public text. Returns (lines, numbered needs, groups)."""
     needs = number_needs(view["needs"], pick["needs"])
     out = ["**Needs you: %s**" % number_text(view, "needs", len(needs))]
     for need in needs[: pick["needs"]]:
-        out += ["%d. %s" % (need["n"], need["text"]), "→ %s" % need["rec"]]
+        out += ["%d. %s" % (need["n"], need["text"] if is_plain(need["text"]) else "A request with no plain description yet."), "→ %s" % advice(need)]
+        whole = not public_of(need) or need["n"] in pick["texts"]
+        out += public_lines(need) if whole else ["This will be public. Say “%d” to read all of it before you answer." % need["n"]]
     out += rest_lines(needs[pick["needs"] :])
     for key, heading, *_ in PARTS:
         out += ["", "**%s: %s**" % (heading, number_text(view, key, part_size(view, key)))]
@@ -654,15 +681,22 @@ def render(view, pick):
 
 def fit(view):
     """How many lines of each part fit on the screen: first one of each, then more, in the order of the text."""
-    can = {"needs": sum(1 for need in view["needs"] if showable(need)), **{key: len(view["parts"][key]) for key, *_ in PARTS}}
-    pick = dict.fromkeys(can, 0)
+    public = sum(1 for need in view["needs"] if public_of(need) is not None)
+    can = {"needs": sum(1 for need in view["needs"] if public_of(need) is not None or showable(need)), **{key: len(view["parts"][key]) for key, *_ in PARTS}}
+    pick = {**dict.fromkeys(can, 0), "needs": public, "texts": {1}}  # these are shown also when the screen gets too long
+
+    def fits(**more):
+        return phone_lines(render(view, {**pick, **more})[0]) <= SCREEN
 
     def grow(key):
-        if pick[key] < can[key] and phone_lines(render(view, dict(pick, **{key: pick[key] + 1}))[0]) <= SCREEN:
+        if pick[key] < can[key] and fits(**{key: pick[key] + 1}):
             pick[key] += 1
             return True
         return False
 
+    for n in range(2, public + 1):
+        if fits(texts=pick["texts"] | {n}):
+            pick["texts"].add(n)
     for key in can:
         grow(key)
     for key in can:
@@ -685,7 +719,7 @@ def screen_two(shot, now):
             age = ", %s old" % ago(now - asked) if asked else ""
             out.append("%d. %s" % (need["n"], need["text"] or "%s%s. No plain description yet." % (need["kind"].capitalize(), age)))
             if need["rec"]:
-                out.append("→ %s" % (need["rec"] if is_plain(need["rec"]) else "Its recommendation is not one short plain sentence: say “%d”." % need["n"]))
+                out.append("→ %s" % advice(need))
         out.append("")
     listed = [g for g in shot["groups"] if g["count"]]
     if listed:
@@ -699,6 +733,7 @@ def need_lines(need, now):
     out = ["**%d. %s%s**" % (need["n"], need["kind"].capitalize(), ", %s old" % ago(now - asked) if asked else "")]
     if need["request"]:
         out += ["%d. %s" % (n, re.sub(r"^\d+\.(?!\d)\s*", "", line)) for n, line in enumerate(need["request"]["lines"], 1)]
+        out += [""] + public_lines(need) if public_of(need) is not None else []
         for title, key in (("Not included:", "exclusions"), ("Examples:", "examples")):
             if need["request"][key]:
                 out += ["", title] + ["- " + line for line in need["request"][key]]
@@ -1165,6 +1200,7 @@ def check_in(now, row):
         needs_no_recommendation=sum(1 for n in needs if not n["rec"]), needs_no_plain=sum(1 for n in needs if not is_plain(n["text"])),
         **{key: None if number_text(view, key, 0) == UNKNOWN else part_size(view, key) for key, *_ in PARTS},
         finished=view["finished"] if known else None, finished_no_line=view["no_line"] if known else None,
+        public=sum(1 for n in needs if public_of(n) is not None), public_whole=sum(1 for n in needs if public_of(n) and n["n"] in pick["texts"]),
         left_out=sum(g["count"] for g in groups), left_out_no_plain=sum(g["count"] for g in groups if g["no_plain"]),
         groups={g["key"]: g["count"] for g in groups}, leads_outside_hq=leads_outside_hq(data["db"]["threads"]), db_ms=data["db"]["elapsed_ms"],
         errors=data["errors"])

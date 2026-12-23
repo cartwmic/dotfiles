@@ -74,6 +74,13 @@ def request_entry(run_id, lines, recommendation=None, **over):
     return dict(card_entry(run_id, title, recommendation=recommendation), **over)
 
 
+def public_entry(run_id, text, line="1. Water the beds.", advice="Yes: it is cheap.", run="```", **over):
+    """A request whose card holds this public text, as change/intent.ts writes it."""
+    entry = request_entry(run_id, [line], advice, **over)
+    entry["question"] += "\n\nThis will be public:\n\n%s\n%s\n%s\n\n Recommendation: %s" % (run, text, run, advice)
+    return entry
+
+
 def item(kind, key, run_id, first_seen, **over):
     """An open-items.json item in the v1 shape; `over` sets any field."""
     row = {"kind": kind, "key": key, "runId": run_id, "workflow": None, "detail": "", "firstSeen": first_seen, "lastStep": "seen",
@@ -290,6 +297,52 @@ class Text(unittest.TestCase):
         lines, _, _ = screen(view_of(entries=entries))
         self.assertEqual(lines[:6], ["**Needs you: 6**", "1. Start the pump?", "→ Yes: it is dry.", "2–3. 2 questions, 1 with a recommendation",
                                      "4–5. 2 requests, no recommendation yet", "6. 1 alert, no plain description"])
+
+    LONG = "Water the beds\n\n## Problem\n\n" + "\n".join("- Bed %d is *dry* and `hose  %d` leaks." % (n, n) for n in range(40)) + "\n"
+
+    def test_whats_open_shows_the_whole_public_text_word_for_word_whatever_else_waits(self):
+        self.assertGreater(fleet_view.phone_lines([self.LONG]), fleet_view.SCREEN)
+        merged = [merged_pr(n, body="New for you: The pump is quiet.") for n in range(3)]
+        others = [card_entry("r-0", "k: Start the pump?", recommendation="Yes: it is dry.", asked="2026-12-01T18:00:00Z"), request_entry("r-1", ["`code`"])]
+        for line, advice, shown in (("1. Water the beds.", "Yes: it is cheap.", ["1. Water the beds.", "→ Yes: it is cheap."]),
+                                    ("1. `code`", "", ["1. A request with no plain description yet.", "→ No recommendation yet."])):
+            with self.subTest(line=line):
+                view = view_of(entries=[*others, public_entry("r-2", self.LONG, line, advice)], merged=merged)
+                lines, _, pick = screen(view)
+                self.assertEqual(lines[:5], ["**Needs you: 3**", *shown, "This will be public:", "```\n%s\n```" % self.LONG])
+                self.assertEqual((pick["needs"], pick["new"]), (1, 0), "everything else gives way")
+                self.assertEqual(lines[5:7], ["2. 1 question, with a recommendation", "3. 1 request, no recommendation yet"])
+                self.assertIn("\n```\n%s\n```" % self.LONG, fleet_view.markdown(lines))
+
+    def test_a_second_text_that_does_not_fit_is_one_line_with_its_number_and_never_a_part(self):
+        entries = [public_entry("r-1", self.LONG, asked="2026-12-01T18:00:00Z"), public_entry("r-2", self.LONG.replace("Bed", "Pot"), "1. Water the pots."),
+                   public_entry("r-3", "Short", "1. `code`", "")]
+        lines, _, _ = screen(view_of(entries=entries))
+        self.assertEqual(lines[5:11], ["2. Water the pots.", "→ Yes: it is cheap.", "This will be public. Say “2” to read all of it before you answer.",
+                                       "3. A request with no plain description yet.", "→ No recommendation yet.", "This will be public. Say “3” to read all of it before you answer."])
+        self.assertNotIn("Pot 1", "\n".join(lines))
+        lines, _, pick = screen(view_of(entries=[public_entry("r-1", "One"), public_entry("r-2", "Two"), public_entry("r-3", self.LONG, asked="2026-12-08T19:00:00Z")]))
+        self.assertEqual((pick["texts"], [line for line in lines if line.startswith("```")]), ({1, 2}, ["```\nOne\n```", "```\nTwo\n```"]))
+
+    def test_the_public_text_in_full_is_the_card_s_character_by_character(self):
+        text = "A *title* with  two spaces\n\n## Problem\n\n- one\n- `two`\n\n````\n  code <b>  \n````\n\n1. **Stars** \\* Recommendation: none\u2028x\n"
+        need = {**fleet_view.need_of(public_entry("r", text, run="`````")), "n": 1}
+        lines = fleet_view.need_lines(need, THEN)
+        self.assertEqual(lines[1:8], ["1. Water the beds.", "", "This will be public:", "`````\n%s\n`````" % text, "", "Not included:", "- No new pipes."])
+        self.assertLess(lines.index("This will be public:"), lines.index("→ Yes: it is cheap."))
+        printed = fleet_view.markdown(lines)
+        self.assertEqual(printed.split("`````\n")[1], text + "\n")
+
+    def test_a_public_text_that_is_empty_or_does_not_read_is_said_and_never_left_out(self):
+        warning = "This will be public, but the text is empty or does not read. Do not say yes to it."
+        empty, unfenced, odd = public_entry("r", " "), public_entry("r", "x"), request_entry("r", ["1. Water the beds."], "Yes: it is cheap.")
+        unfenced["question"] = unfenced["question"].replace("```", "")
+        odd["question"] = odd["question"].replace('"lines"', '"public": 7, "lines"')
+        for name, entry in (("empty", empty), ("without a fence", unfenced), ("not text", odd)):
+            with self.subTest(name):
+                view = view_of(entries=[entry])
+                self.assertEqual(screen(view)[0][3], warning)
+                self.assertIn(warning, fleet_view.need_lines({**view["needs"][0], "n": 1}, THEN))
 
     def test_any_check_in_fits_the_screen_and_its_numbers_add_up(self):
         dice = random.Random(517)
@@ -694,18 +747,37 @@ Not shown: 11, 3 with no plain description. Say “more”.
         folder = self.dir / "home/.local/state/agent-ops"
         self.assertEqual(sorted(path.name for path in folder.iterdir()), ["check-ins", "fleet.jsonl"])
 
-    def test_the_real_open_items_gives_the_questions_and_their_recommendations(self):
-        """The one test with the real open-items: only t3, which it asks for the questions, is a stand-in."""
-        questions = [
-            {"runId": "r-c", "name": "decision", "askedAt": "2026-12-08T19:00:00Z", "request": {
-                "title": "pump: Start the pump tonight?", "kind": "decision", "links": [], "choices": ["yes", "no"], "data": {"recommendation": "Yes: the tank is full."}}},
-            {"runId": "r-g", "name": "ask", "askedAt": "2026-12-08T18:00:00Z", "request": {"title": "Which hose?", "links": []}}]
+    def with_real_open_items(self, questions, *args):
+        """The view with the real open-items: only t3, which it asks for the questions, is a stand-in."""
         (self.dir / "questions.json").write_text(json.dumps(questions), encoding="utf-8")
         (self.bin / "t3").write_text('#!/bin/sh\ncase "$1 $2" in\n  "workflow questions") cat "$FAKES/questions.json";;\n  *) echo "[]";;\nesac\n', encoding="utf-8")
         (self.bin / "t3").chmod(0o755)
-        text = self.view(FLEET_VIEW_OPEN_ITEMS=str(REAL_OPEN_ITEMS), DECISION_T3_BIN=str(self.bin / "t3"), DECISION_CLI_LOG=str(self.dir / "decision-cli.jsonl"),
+        return self.view(*args, FLEET_VIEW_OPEN_ITEMS=str(REAL_OPEN_ITEMS), DECISION_T3_BIN=str(self.bin / "t3"), DECISION_CLI_LOG=str(self.dir / "decision-cli.jsonl"),
                          XDG_STATE_HOME=str(self.dir / "xdg"), INPROC_CHILDREN="0")
+
+    def test_the_real_open_items_gives_the_questions_and_their_recommendations(self):
+        text = self.with_real_open_items([
+            {"runId": "r-c", "name": "decision", "askedAt": "2026-12-08T19:00:00Z", "request": {
+                "title": "pump: Start the pump tonight?", "kind": "decision", "links": [], "choices": ["yes", "no"], "data": {"recommendation": "Yes: the tank is full."}}},
+            {"runId": "r-g", "name": "ask", "askedAt": "2026-12-08T18:00:00Z", "request": {"title": "Which hose?", "links": []}}])
         self.assertIn("1. Start the pump tonight?\n→ Yes: the tank is full.\n", text)
+
+    def test_what_you_read_before_the_yes_is_the_issue_byte_for_byte(self):
+        """From the request file through the card that change/intent.ts makes and the title that decision.ts gives it, to both views."""
+        request = {"repo": "someone/garden", "source": "message 1", "lines": ["1. Water the beds."], "exclusions": [], "plane": "Plane: GARDEN-1", "design": "design: skipped one revert",
+                   "exceptions": [], "examples": ["The beds are wet."], "recommendation": "Yes: it is cheap.",
+                   "public": {"title": "Water the *beds*", "problem": "They are `dry`.\n\n- one\n- two", "wanted": "```\nwater  twice\n```", "done_when": "**Wet** at seven."}}
+        made = subprocess.run(["node", "-e", "const i = require(process.argv[1]), r = JSON.parse(process.argv[2]); console.log(JSON.stringify([i.question(r), i.issueText(r.public)]))",
+                               str(ROOT / "dot_local/share/agent-harness/change/intent.ts"), json.dumps(request)], capture_output=True, text=True, timeout=60)
+        self.assertEqual(made.returncode, 0, made.stderr)
+        card, issue = json.loads(made.stdout)
+        question = {"runId": "r-c", "name": "decision", "askedAt": "2026-12-08T19:00:00Z", "request": {
+            "title": "%s: %s Recommendation: %s" % (card["key"], card["decision"], card["recommendation"]), "kind": "decision", "links": [], "choices": card["choices"], "data": card}}
+        whole = "This will be public:\n````\n%s\n\n%s````" % (issue["title"], issue["body"])
+        first = self.with_real_open_items([question])
+        self.assertIn("1. Water the beds.\n→ Yes: it is cheap.\n%s\n\n" % whole, first)
+        self.assertIn("1. Water the beds.\n\n%s\n\n" % whole, self.with_real_open_items([question], "--item", "1"))
+        self.assertEqual([self.rows()[0][key] for key in ("public", "public_whole")], [1, 1])
 
 
 class GateMeasures(FleetCase):

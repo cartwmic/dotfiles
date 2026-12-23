@@ -625,9 +625,15 @@ class PlanRecordOnTheCard(Base):
         path = self.tmp / "request" / "intent.json"
         path.parent.mkdir(exist_ok=True)
         path.write_text(json.dumps({"repo": "octo/shop", "source": "message-1", "lines": ["1. Keep it small."], "exclusions": [], "plane": "Plane: SHOP-7", "design": design,
-                                    "exceptions": [], "examples": ["You open the shop page and it loads in one screen."], "recommendation": self.ADVICE, **fields}), encoding="utf-8")
+                                    "exceptions": [], "examples": ["You open the shop page and it loads in one screen."], "recommendation": self.ADVICE,
+                                    "public": {"title": "Keep it small", "problem": "It grows.", "wanted": "It is small.", "done_when": "It fits one screen."}, **fields}), encoding="utf-8")
+        home = self.tmp / "home/.local/bin"
+        home.mkdir(parents=True, exist_ok=True)
+        for stand_in in (home / "issue-open", self.tmp / "gh"):  # the check of the public text: tests/t3-workflows/test_land_workflow.py runs the real one
+            stand_in.write_text("#!/bin/sh\n")
+            stand_in.chmod(0o755)
         before = path.read_text(encoding="utf-8")
-        env = {**self.env, "FAKE_START": json.dumps({"runId": "card-1"}), "FAKE_QUESTIONS": json.dumps(list(cards)), "PATH": f"{self.tmp}{os.pathsep}{os.environ['PATH']}"}
+        env = {**self.env, "FAKE_START": json.dumps({"runId": "card-1"}), "FAKE_QUESTIONS": json.dumps(list(cards)), "HOME": str(self.tmp / "home"), "PATH": f"{self.tmp}{os.pathsep}{os.environ['PATH']}"}
         return subprocess.run(["node", str(CHANGE), "intent", str(path), *(["--ask"] if ask else [])], capture_output=True, text=True, env=env, timeout=120), path, before
 
     ADVICE = "Yes: one revert undoes it"

@@ -15,7 +15,7 @@ export type Pin = { pr: number; head: string; branch: string; title: string; bod
 export type Loaded = Pin & { intent: RecordFile; bar: "personal" | "shared"; fork: string };
 type Tolerated = "protection" | "workflows";
 
-function stateDir(): string {
+export function stateDir(): string {
   return path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local/state"), "coordinator");
 }
 
@@ -155,10 +155,10 @@ function githubEnv(home: string) {
 export function landIo(p: { repo: string; projectPath: string }) {
   const home = os.homedir();
   const harness = path.join(home, ".local/share/agent-harness");
-  let env: ReturnType<typeof githubEnv>;
+  let found: ReturnType<typeof githubEnv>;
+  const env = () => found ??= githubEnv(home);
   const run = (bin: string, args: string[], input = "", tolerate?: Tolerated) => new Promise<string>((resolve, reject) => {
-    env ??= githubEnv(home);
-    const child = execFile(bin, args, { cwd: p.projectPath, env, encoding: "buffer", maxBuffer: Infinity }, (err, data, stderr) => {
+    const child = execFile(bin, args, { cwd: p.projectPath, env: env(), encoding: "buffer", maxBuffer: Infinity }, (err, data, stderr) => {
       // Never copy stderr, private comments or the command's input into the log.
       if (err && (tolerate === "protection" || tolerate === "workflows")) {
         const message = stderr.toString();
@@ -263,7 +263,7 @@ export function landIo(p: { repo: string; projectPath: string }) {
     mustHold(now, pr, self);
     return null;
   }, self);
-  return { home, harness, run, git, api, helper, evidence, current, pin, pinAll, load, diffSince, mustGo, mustHave, addUnlessHeld, take };
+  return { home, harness, env, run, git, api, helper, evidence, current, pin, pinAll, load, diffSince, mustGo, mustHave, addUnlessHeld, take };
 }
 
 type Log = (stage: string, outcome: string, start: number, extra?: object) => void;
