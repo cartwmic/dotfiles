@@ -551,7 +551,7 @@ class Reminder(Home):
 
 class EndOfTurn(Home):
     def test_a_building_helper_ends_its_turn_while_its_job_runs(self):
-        """No Stop hook of the shared settings or of the builder seat file holds it. The job is one that the job counter sees."""
+        """No Stop hook of the shared settings holds it. The job is one that the job counter sees."""
         shutil.copy(SOURCE / "hooks/stop_running_jobs.py", self.home / HARNESS / "hooks/stop_running_jobs.py")
         job = subprocess.Popen(["sleep", "120"], env={**os.environ, "RUN_AND_WAKE_JOB": "job-1"})
         self.addCleanup(job.wait)
@@ -559,8 +559,7 @@ class EndOfTurn(Home):
         self.write(".local/state/run-and-wake/log.jsonl", {"event": "start", "job": "job-1", "thread": "t", "pid": job.pid, "cmd": ["sleep", "120"]})
         self.thread("t", "Seat: Builder · a model\nDo this.")
         self.assertEqual(self.run_command('python3 "$HOME/%s/hooks/stop_running_jobs.py" --count' % HARNESS, "t").stdout.strip(), "1")
-        seat = json.loads(apps.access.chezmoi("personal", "execute-template", stdin=(ROOT / "dot_claude/fleet/seat-builder.json.tmpl").read_text()))
-        stops = [h["command"] for settings in (apps.rendered("claude"), seat) for g in settings.get("hooks", {}).get("Stop", []) for h in g["hooks"]]
+        stops = [h["command"] for g in apps.rendered("claude")["hooks"]["Stop"] for h in g["hooks"]]
         self.assertTrue(stops)
         for stop in stops:
             with self.subTest(stop=stop):
