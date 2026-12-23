@@ -1,9 +1,9 @@
 """Seventeen refusals for an agent's shell command, run by refuse_pattern_kill.py after its pkill check{{ if ne .profile "personal" }}, and the door rule that tells a playbook rule{{ end }}. Each names the fix.
 
 {{/* Profile scope: work keeps its own merge checks and has no personal homelab grant, agent-host volume,
-  Linux cluster runner or publication switch. The personal desktop has no coordinator checkout for issue or
-  live-git checks, permits links to the owner's own network and omits the retired Loop Engine workflow.
-  The agent host pod still uses the coordinator checkout. */}}  sleep-poll  (both profiles)  a `while` or `until` loop whose body runs `sleep`: use `run-and-wake -- <cmd>`. Not refused: anything under
+  Linux cluster runner or publication switch. No personal machine has a coordinator checkout for
+  live-git checks. The personal profile permits links to the owner's own network and omits the retired Loop Engine workflow.
+  The personal profile refuses a plain `gh issue create` everywhere: `issue-open` reads the text for private details. */}}  sleep-poll  (both profiles)  a `while` or `until` loop whose body runs `sleep`: use `run-and-wake -- <cmd>`. Not refused: anything under
               `run-and-wake`, `for` loops, `while read` loops (they walk items), a lone sleep. Skipped for Claude's Monitor tool.
   heredoc     (both profiles)  an unquoted heredoc delimiter with an unescaped backtick in the body: quote it (`<<'EOF'`). Any command,
               also inside `$( )`.
@@ -19,7 +19,7 @@
   gh surface  The merge, pr-body and issue-body rules do not read gh arguments. Each asks `gh_surface.surface()` (gh_surface.py, one allow table) what a gh command does to a pull
               request or an issue, and acts on the verdict: ALLOW, PR_BODY, ISSUE_OPEN, MERGE_GATE or REFUSE. Anything the table does not list is refused, and the refusal names the table.
               A command that writes a commit status is status_write_rule's, on the table's STATUS effect alone.
-  raw_merge   (personal)  Use land <pr> or land --override <card-id> where main requires land/reviewed. LAND_RAW_MERGE=1 forces it on, 0 restores the checks below.
+  raw_merge   (personal)  Use land or land --override <card-id> where main requires land/reviewed. LAND_RAW_MERGE=1 forces it on, 0 restores the checks below.
   merge       (work and personal outside raw_merge)  `gh pr merge` unless BOTH gates, in their real form, are joined to it by `&&` earlier in the same and-list
               (any order; a check counts only when the command runs on its success: not after `!`, not on either side of `||`, not before a
               `;`, `&` or a pipe, not inside brackets): `ci-main-status --merge-gate <repo> [--pr N]` (a bare one or `--tip` is not the gate) and
@@ -56,11 +56,10 @@
               edit; for `gh pr edit N` the name must also contain N. A `$VAR` the command does not assign from mktemp is refused. A name
               is checked even when the chain is right; when both are wrong the refusal gives both fixes.
 
-  issue-body  (work only: the personal profile reads no coordinator checkout)  `gh issue create` (`gh issue new`, a `-R` before the verb) and a `gh api` POST on `repos/<o>/<r>/issues` (or the graphql `createIssue`): use
+  issue-body  ({{ if eq .profile "personal" }}personal: everywhere{{ else }}work only: the personal profile reads no coordinator checkout{{ end }})  `gh issue create` (`gh issue new`, a `-R` before the verb) and a `gh api` POST on `repos/<o>/<r>/issues` (or the graphql `createIssue`): use
 {{- if eq .profile "personal" }}
               `issue-open --title T --body-file F`, which checks the title and the body for private details, then runs
-              `gh issue create` as a child process the hook never sees. `gh issue comment|close|view|list` pass, and `gh issue edit` with text is refused (dotfiles issue 890). The rule refuses only on the agent host pod, and
-              there only where the coordinator checkout still holds `src/claims/cli.ts`.
+              `gh issue create` as a child process the hook never sees. `gh issue comment|close|view|list` pass, and `gh issue edit` with text is refused (dotfiles issue 890).
 {{- else }}
               `issue-open --title T --body-file F`, which expands the `{{ "{{" }}claim:ID}}` tokens in F (`claims ran --expect-exit N -- <cmd>`, `claims read`, `claims said` and `claims none` print them), adds the Sources footer, then runs
               `gh issue create` as a child process the hook never sees. `gh issue comment|close|view|list` pass, and `gh issue edit` with text is refused (dotfiles issue 890). The rule refuses only where `src/claims/cli.ts` exists in
@@ -241,7 +240,6 @@ PR_OPEN = {  # the one-command form of PR_BODY, by verb: pr-open checks the body
     "edit": "`pr-open --edit N --body-file F` (it checks the body, then sets it through `gh api`, because `gh pr edit` fails on the agent host; it refuses a merged or closed pull request by design: to take a private detail out of such a description use `pr-redact --repo OWNER/REPO --pr N --replacements FILE`, which only replaces exact listed strings with neutral phrases)",
 }
 {{ if eq .profile "personal" -}}
-ISSUE_OPEN_CLI = "src/claims/cli.ts"  # a file of the coordinator checkout: the issue rule refuses only where it exists
 ISSUE_BODY = (
     "`gh issue create` is refused in agent sessions: nothing checks an issue title or body typed by hand for private details before it is public. "
     "Use `issue-open --title T --body-file F [--repo OWNER/REPO] [--label L ...]` (F is the body file, `-` reads it from stdin). It checks both, posts the body as written and prints the issue's URL. "
@@ -1407,7 +1405,7 @@ def raw_merge_rule(walk, ctx):
                 return _merge_timed_out()
             if not required:
                 continue
-        return _merge_refusal("Raw merges are refused in agent sessions. Use land <pr> or land --override <card-id>.", "raw merge outside land")
+        return _merge_refusal("Raw merges are refused in agent sessions. Use land, which merges every change that is ready, or land --override <card-id>.", "raw merge outside land")
     return None
 
 
@@ -1448,7 +1446,7 @@ def merge_rule(walk, ctx):
         gated_prs = {e[len(GATE_PR):] for e in cmd.gated if e.startswith(GATE_PR)}
         if merged and gated_prs and str(int(merged)) not in gated_prs:
             return _merge_refusal(MERGE_OTHER_GATE % (" and ".join(sorted(gated_prs, key=int)), merged) + _merge_bare(ctx), "the gate names another pull request")
-        if repo and COORDINATOR.search(repo) and not _coordinator_off(ctx):  # the personal desktop has no coordinator merge script (the pod still runs the coordinator)
+        if repo and COORDINATOR.search(repo) and not _coordinator_off(ctx):  # {{ if eq .profile "personal" }}no personal machine has a coordinator merge script{{ else }}the personal desktop has no coordinator merge script (the pod still runs the coordinator){{ end }}
             return _merge_refusal(MERGE_COORDINATOR.replace(MERGE_PR, _merge_pr(ctx)), "coordinator merge goes through its merge script")
     return None
 
@@ -1528,33 +1526,36 @@ def pr_body_rule(walk, ctx):
 
 
 def _coordinator_off(ctx):
+{{- if eq .profile "personal" }}
+    """True on every personal machine: the coordinator repository is retired there."""
+    return ctx.profile == "personal"
+{{- else }}
     """True when this machine runs no coordinator: personal desktop outside the agent host pod."""
     return ctx.profile == "personal" and not ctx.container
+{{- end }}
+{{- if ne .profile "personal" }}
 
 
 def _issue_open_armed(ctx):
-{{- if eq .profile "personal" }}
-    """True on the agent host pod while its coordinator checkout (ctx.coordinator_repo, else ~/git/coordinator) holds ISSUE_OPEN_CLI."""
-{{- else }}
     """True when this machine can run `issue-open`: the coordinator checkout (ctx.coordinator_repo, else ~/git/coordinator) holds the claims command. Until it does, a refusal
     would leave an agent with no way to file an issue, so the rule waits for it, whatever order the dotfiles apply and the coordinator pull land in."""
-{{- end }}
     if _coordinator_off(ctx):  # the personal desktop reads no coordinator checkout; the agent host pod still runs it
         return False
     home = (ctx.env or {}).get("HOME") or os.path.expanduser("~")
     repo = ctx.coordinator_repo or os.path.join(home, LIVE_CHECKOUT)
     return os.path.isfile(os.path.join(repo, ISSUE_OPEN_CLI))
+{{- end }}
 
 
 def issue_body_rule(walk, ctx):
 {{- if eq .profile "personal" }}
-    """ISSUE_OPEN, from gh_surface's verdict: an issue made by `gh issue create`, a REST POST on `issues` or the graphql `createIssue` has to go through `issue-open`, where the rule is
-    armed. The refusals of the table (an issue's text, `gh issue delete`) hold everywhere."""
+    """ISSUE_OPEN, from gh_surface's verdict: an issue made by `gh issue create`, a REST POST on `issues` or the graphql `createIssue` has to go through `issue-open`, which
+    checks the title and the body for private details."""
 {{- else }}
     """ISSUE_OPEN, from gh_surface's verdict: an issue made by `gh issue create`, a REST POST on `issues` or the graphql `createIssue` has to go through `issue-open`. It waits until
     the coordinator checkout holds the claims command; the refusals of the table (an issue's text, `gh issue delete`) do not wait, since they name no tool to install."""
 {{- end }}
-    if ctx.profile not in GATE_PROFILES or not _issue_open_armed(ctx):
+    if ctx.profile not in GATE_PROFILES{{ if ne .profile "personal" }} or not _issue_open_armed(ctx){{ end }}:
         return None
     for cmd in walk.cmds:
         _, found = _gh_surface(cmd)
@@ -2179,7 +2180,7 @@ def stash_rule(walk, ctx):
 
 
 def live_git_rule(walk, ctx):
-    if _coordinator_off(ctx):  # the personal desktop has no coordinator daemon checkout to protect; the pod still does
+    if _coordinator_off(ctx):  # {{ if eq .profile "personal" }}no personal machine has a coordinator daemon checkout to protect{{ else }}the personal desktop has no coordinator daemon checkout to protect; the pod still does{{ end }}
         return None
     for cmd in walk.cmds:
         name = _base(cmd.words[0])

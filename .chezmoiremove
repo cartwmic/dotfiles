@@ -66,7 +66,7 @@
 
 # Retired 2026-12-07: the legacy coordinator daemon's systemd unit on personal Linux. The unit copy and its directory, the PATH drop-in and
 # the script that installed the unit are gone from the source; chezmoi does not delete a deployed copy by itself. The installed unit in
-# .config/systemd/user is hand-written, not from this source, so it is left in place (it is the way back: `systemctl --user enable` it).
+# .config/systemd/user is hand-written, not from this source, so it is left in place (disabled; it runs from the old checkout, which stays on disk).
 # Personal Linux only: the profile gate above and the OS gate here, so a personal Mac is never touched. Prune once the personal machines have applied.
 {{ if eq .chezmoi.os "linux" -}}
 .local/share/instances/systemd
@@ -392,6 +392,15 @@ bin/herdr-jump
 # Personal only, the only profile that had it. Prune once every personal machine has applied.
 {{ if eq .profile "personal" -}}
 .local/bin/coordinator-digest
+{{ end -}}
+
+# Retired 2026-12-23 with the coordinator repository: its command on PATH (a link into the old state folder), the command that parked its container on the agent host,
+# and the inert LaunchAgent unit of the personal Mac (75_instances_reconcile.sh stops a daemon that still runs). Personal only, the only profile that had them; the
+# work computer keeps its own coordinator. The old state folder ~/.local/share/coordinator is data and stays. Prune once every personal machine has applied.
+{{ if eq .profile "personal" -}}
+.local/bin/coordinator
+.local/bin/coordinatord-keeper
+.local/share/instances/launchd/local.coordinatord.plist
 {{ end -}}
 
 # Retired 2026-12-22 (docs/agent-kit-frozen.md): the agent-kit version bump script, and the unused `workflows` command with its link and settings file. Personal is

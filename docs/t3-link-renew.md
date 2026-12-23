@@ -1,8 +1,8 @@
-# T3 link renewal, the stewards on the pod, and parking coordinatord
+# T3 link renewal and the stewards on the pod
 
 Phase 4, Slice 2.3 and Slice 3 (steps 3.1 and 3.2). The shared stewards, the link renewal and the watchdog's new alerts all run as native T3 workflows
 (`dot_t3/workflows/stewards.ts`), most of them on the agent host pod. The three `steward-retro` jobs run on omarchy since 2026-12-23, because the work and its logs are there. The coordinator's `schedules check` timer is retired. This page says what runs where, how a link is
-renewed, how to park coordinatord, and what to watch.
+renewed, and what to watch.
 
 ## What runs where
 
@@ -30,7 +30,7 @@ The burn check reads the limits hub with the host-local file `~/.config/agent-ha
 keeps its history under `~/.local/state/steward-checks/burn-rate/`, and adds one row per call to `~/.local/state/agent-ops/steward-checks.jsonl` (outcome, hub status, config source, never a key). The row's `run_id` is the
 `run_id` on the steward's own rows in `workflows.jsonl`, so the two can be matched. Where the file is missing the check falls back, once, to the old coordinator config and copies it into place (marked `FALLBACK-REMOVE`).
 
-Every steward task is read-only and tells the scout to run no `coordinator` or `ledger` command (those stop working once coordinatord is parked).
+Every steward task is read-only and tells the scout to run no `coordinator` or `ledger` command (the coordinator repository is retired).
 
 ## Which computers the look-back jobs read
 
@@ -67,7 +67,7 @@ Links are unique on (environment, holder). Each run appends rows to `~/.local/st
 `link-renew-daily` logs `link-renewed:<link>`, `link-not-due` or `link-renew-failed` per link in `workflows.jsonl`.
 
 Seeding `t3-links.json` on the pod is a one-time runtime step after the merge (it holds link URLs, which are not committed). Until it exists,
-`link-renew-daily` logs `link-renew-failed: config not found`, the watchdog alerts, and `coordinatord-keeper disable` refuses.
+`link-renew-daily` logs `link-renew-failed: config not found` and the watchdog alerts.
 
 Not covered by the config, on purpose: the work Mac's link (the "AM" link). Pairing on the work Mac needs the owner's confirmation for that action; the watchdog still alerts on that link's expiry.
 
@@ -84,27 +84,8 @@ All three run inside the 10-minute scan (`scanCandidates` in `watchdog-scan.ts`)
 - T3's record: the check of what a thread may use (`caller_limits.py`) cannot read it (`record-read-failed`).
 - Missed wakes: a schedule approved and enabled on this host with no `workflows.jsonl` row for longer than its period plus slack (daily: 26 h, `every`: 1.5 periods).
 
-Measures and where they are logged: `workflows.jsonl` (every steward, link and watchdog row), `plane-sync.jsonl`, `t3-link-renew.jsonl`, `coordinatord-keeper.jsonl`, and the bridge's `/var/lib/bridge/bridge.jsonl`.
+Measures and where they are logged: `workflows.jsonl` (every steward, link and watchdog row), `plane-sync.jsonl`, `t3-link-renew.jsonl`, and the bridge's `/var/lib/bridge/bridge.jsonl`.
 Course-change thresholds: a plane-sync source at 2 failures in a row, any missed steward wake, any forward failure or dropped #homelab reply.
-
-## Parking coordinatord: `coordinatord-keeper` (pod only)
-
-`coordinatord-keeper disable --reason TEXT`, `enable`, `status [--json]`. State is on the pod's persistent volume, in `~/.local/state/coordinatord-keeper/`:
-
-- `disabled` — the marker, what we want: JSON `{"at", "by", "reason"}`. The keeper writes and removes it.
-- `parked` — the acknowledgement, what is true: written by the coordinatord container's supervisor **after the daemon has exited**, removed **before** it starts the daemon again. The keeper never writes it.
-
-`disable` succeeds only with the marker set, `parked` present and nothing answering on `127.0.0.1:8400`; otherwise it exits 1 (`UNCONFIRMED`) and the marker stays. `enable` removes the marker, then waits for
-the acknowledgement to go and the port to answer. `status` shows both files and the port.
-
-**Ordering rule.** `disable` refuses (exit 2) until `t3-link-renew --force` has renewed every link in `t3-links.json` since that file last changed (a `renewed` row with `forced: true` per link). There is no override. Run it
-once per link, check `t3-link-renew --check`, then park.
-
-**Companion change (cartwmic-homelab-v2, not in this repo).** The coordinatord container's `deployment.yaml` must run a supervisor that follows the contract above: start the daemon only when
-`$HOME/.local/state/coordinatord-keeper/disabled` is absent; when the marker appears, stop the daemon, wait for the process to exit, then write `parked`; when the marker goes, remove `parked`, then start the daemon.
-The container and the t3 container must share `$HOME` (the persistent volume). The watchdog's missed-wake check and the keeper's `status` are the proof the contract holds after rollout.
-
-Rollback for the whole slice: `coordinatord-keeper enable`; revert the PR and run `dotfiles-apply`.
 
 ## What the retirement dropped
 

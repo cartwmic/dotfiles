@@ -1,6 +1,6 @@
 {{- /* Where the coordinator checkout and its state directory are, and the hook that counts a session's running jobs. Same places as the coordinator-helper-gate extension:
 personal: instance_repo "coordinator", state ~/.local/share/coordinator. axon-work-computer: instance_repo "coordinator" (~/coordinator-work), state ~/.local/share/coordinator-work.
-agentHost.removeCoordinatorHook (the coordinator runs elsewhere) turns the check off here as it takes the hook out of Claude's settings. */ -}}
+Every personal machine renders the check off (.chezmoitemplates/coordinator_hook_off): the coordinator repository is retired there. */ -}}
 {{- $repo := includeTemplate "instance_repo" (dict "root" . "name" "coordinator") -}}
 {{- $state := printf "%s/.local/share/coordinator" .chezmoi.homeDir -}}
 {{- if eq .profile "axon-work-computer" -}}
@@ -8,8 +8,4 @@ agentHost.removeCoordinatorHook (the coordinator runs elsewhere) turns the check
 {{- end -}}
 {{- $enabled := ne (includeTemplate "coordinator_hook_off" .) "true" -}}
 {{- $config := dict "enabled" $enabled "coordinatorRepo" $repo "stateDir" $state "jobsHook" (printf "%s/.local/share/agent-harness/hooks/stop_running_jobs.py" .chezmoi.homeDir) -}}
-{{- /* `escalation: native-t3` (personal only): the refusal's `ledger open` line becomes the native T3 way to ask (P-24). The work profile keeps `ledger open`. */ -}}
-{{- if eq .profile "personal" -}}
-{{-   $_ := set $config "escalation" "native-t3" -}}
-{{- end -}}
 {{ $config | toPrettyJson }}

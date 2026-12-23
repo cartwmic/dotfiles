@@ -1,6 +1,6 @@
 # Change and land
 
-On `personal`, the `raw_merge` Bash rule requires `land <pr>` when the
+On `personal`, the `raw_merge` Bash rule requires `land` when the
 target repository requires `land/reviewed` on main. The hook queries GitHub
 only for merges. If protection is absent, unreadable or does not require
 that status, the existing merge checks apply. Set `LAND_RAW_MERGE=1` in the
@@ -60,8 +60,8 @@ sent in Main from mobile or web, or by the outside sign-in whose id is in
 `~/.config/agent-harness/owner-sign-in` (the owner's voice assistant). T3
 writes the sign-in into the message ID. Without that private file, or once it
 is deleted, no outside sign-in counts. Main interprets natural language and T3
-inline quotes. One message can answer several cards if it arrived after
-each card opened and before each answer. The gate checks the recorded
+inline quotes. One message can answer several cards, also cards that opened
+after it, if it arrived before each answer. The gate checks the recorded
 choice for each card. Shared work requires fresh approval after any change
 to a hashed field.
 
@@ -272,8 +272,39 @@ small is marked, and every fix of one was rechecked in a later round.
 
 ## Landing
 
-Run `land 42` or `land --batch 42 43` from the checkout. The launcher
-prints the workflow and change IDs. Read the run with
+Run `land` from the checkout, without a number. It looks at every open PR of the
+repository, prints a `Ready:` line for each one it takes and a `Left out:` line
+with the reason for each other one, and starts one run that merges the ready ones
+together. A PR is ready when all of this holds:
+
+- It is open, not a draft, from this repository and goes to main.
+- The owner said yes to its request, the owner's comments are answered and its
+  review is complete, as steps 1 and 2 below say.
+- The required checks on its own head have passed. Checks that still run leave it out.
+- No other run has it.
+- It merges into main without a conflict, together with the ready PRs that have a
+  lower number.
+
+This form never opens a question for the owner. A question that has no answer yet
+leaves the PR out, and the reason names `land 42`, the form that asks it. A PR
+that should wait stays a GitHub draft. There is no other way to hold one.
+
+`land --look` prints the same lines and stops there. Nothing is merged and no run
+starts.
+
+`land 42` takes one PR alone. It is for an exception, such as to ask a question
+that needs the owner. It waits for that PR's checks and can open a card.
+
+A PR that breaks the batch comes out and the rest merge. It comes out when a check
+in the steps below refuses it by its number. When the tests fail on the combined
+commit, `land` tests the first half of the PRs, and halves again until it knows
+with which PR the failure starts. That one comes out and the rest is composed and
+tested again. When no job failed and GitHub only cancelled one, no PR is to blame
+and the run is refused.
+Each PR that comes out has a `compose` row with step `left-out`, its number and the
+reason. The message after the merge and the run's result name them too.
+
+The launcher prints the workflow and change IDs. Read the run with
 `t3 workflow show <run-id>` and use `change replay <id>` to print that
 change's log records in append order. `land` starts no model and judges
 no finding.
@@ -318,7 +349,7 @@ happens in two rare cases:
    raised and no head, so its answer holds for later versions until a reviewer
    raises a new doubt. A yes counts only if the card shows the text of every
    doubt that is open now. After an owner
-   card is approved, run `land` again.
+   card is approved, run `land` again. Only `land 42` opens these cards.
 3. Compose against current main. A single PR up to date with main can use
    its own head on dotfiles or with strict protection. Other protected
    repositories with missing or false `strict` always use an integration
@@ -341,7 +372,7 @@ happens in two rare cases:
    has each PR's number, head, title, Plane item and `Remaining:` text, and the
    override. If it cannot be written, no merge is sent.
    Read back the first parent and tree. A mismatch opens an urgent
-   fix-forward card. Record a merge receipt only after successful readback.
+   fix-forward card, or without a number the run is refused with that text. Record a merge receipt only after successful readback.
 5. After the merge, comment on each cited Plane item and move it to Done,
    or to In Progress when a PR body has a `Remaining: <what is left>` line.
    Log what each repair says of its fault as one `caused-by` row, and copy a
@@ -427,7 +458,7 @@ and usage against known runs. A single missed fault fails the check.
 For these commands only `stage=result` is terminal. Count once per
 `(change_id, action)` by terminal outcome in a UTC interval including
 the start and excluding the end. Keep refusals separate from successes.
-A `change-land` result counts a launch. The workflow result counts a
+A `change-land` result `ok` counts a launch, and `looked` a `land` that started none; its `look` is true for `land --look`. The workflow result counts a
 landing attempt. Intermediate rows such as `load`, `hint`, `review`,
 `circles`, `compose`, `merge` and `after-merge` never add usage. A missing or
 duplicate terminal row needs investigation. A confirmed merge has

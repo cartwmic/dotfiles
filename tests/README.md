@@ -86,7 +86,6 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/container-mode/` | Container mode (the agent host pod): which paths and tools are in the pod. |
 | `tests/coordinator-helper-gate/` | Render dot_pi/private_agent/extensions/coordinator-helper-gate/config.json.tmpl for both desktop profiles with the real chezmoi. |
 | `tests/coordinator-pull-main/` | The daily pull of the work coordinator checkout. |
-| `tests/coordinatord-keeper/` | `coordinatord-keeper`: parks and unparks the coordinatord container on the agent host pod. |
 | `tests/cost-reports-retired/` | The retired `session-cost` command, timer and Monday token audit: a real apply takes their files off the desktop and the agent host and leaves the collected data, a script stops the timer before its units go, and no other file names them. |
 | `tests/council/` | The council skill’s independent reviews, evidence checks and comparison of ideas. |
 | `tests/cursor/` | Cursor as a harness: `apply_harness_config.sh cursor` (MCP file, except `cursor-exclude.txt`, and skills, on both profiles), parity with the canonical files, the Shell guard, the artifact adapter hooks, the agent-check relay and `cursor-mcp-login`. |
@@ -167,7 +166,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/repo-settings-check/` | repo-settings-check, run as a person runs it, against a scripted `gh` that answers like GitHub does for a repository whose settings are all as expected. |
 | `tests/review-intent/` | Black-box test for dot_local/bin/executable_review-intent against a scripted ledger. |
 | `tests/reviewing-prs/` | The reviewing-prs skill. |
-| `tests/run-and-wake/` | Black-box tests for dot_local/bin/executable_run-and-wake. |
+| `tests/run-and-wake/` | Black-box tests for dot_local/bin/executable_run-and-wake.tmpl (rendered for the personal profile). |
 | `tests/running-a-design-trial/` | The running-a-design-trial skill's scripts: `check_design.py`, `log_trial.py`, `pick_skills.py` and `shoot.py`, and its SKILL.md. |
 | `tests/rustdesk/` | RustDesk: the client-only setup on the work Mac and `configure_rustdesk.sh` on Linux with a systemd service. |
 | `tests/schedules-check/` | The retired schedules-check timer. |
@@ -180,12 +179,12 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/spotlight-workshop/` | The Spotlight-off step for the Workshop volume, against a fake `mdutil`. |
 | `tests/ssh-probe/` | The phone `Match ... exec` reachability probe in the SSH config. |
 | `tests/steward-checks/` | TypeScript tests for the steward burn-rate and burn-check scripts. |
-| `tests/stop-running-jobs/` | The Stop hook in the builder settings (dot_local/share/agent-harness/hooks/stop_running_jobs.py) and its place in the seat file. |
+| `tests/stop-running-jobs/` | dot_local/share/agent-harness/hooks/stop_running_jobs.py: the count of a thread's running jobs, and its refusal as the Stop hook of the work profile's builder seat file. |
 | `tests/suite-receipt/` | `suite-receipt`, which skips a suite that already passed for the same tree. |
 | `tests/support/` | Shared test helpers (`source_tree.py`, `gitcopy.py`, ...) and their own tests. |
 | `tests/sync-harness-skills/` | apply_harness_config.sh links canonical skills first, and a canonical skill wins a name collision with an external one. |
 | `tests/system-one/` | Source-only proofs for the System One extension and its profile gate. |
-| `tests/t3-hook/` | The coordinator's T3 hook on both desktop profiles: the Claude Code settings entries (`dot_claude/modify_settings.json.tmpl`) and the Cursor hooks (`dot_cursor/modify_hooks.json.tmpl`), the Node compile cache their commands start with, and `scripts/hook-compile-cache-bench.py`. |
+| `tests/t3-hook/` | The coordinator's T3 hook on the work profile, and its removal on every personal machine: the Claude Code settings entries (`dot_claude/modify_settings.json.tmpl`) and the Cursor hooks (`dot_cursor/modify_hooks.json.tmpl`). |
 | `tests/t3-hub/` | T3 and Claude Code seats: the hub provider instances, token-saving settings, what the installed Claude Code lists to the model under each seat file, the seat env, the cache and Fizzy Grove binary checks and the homelab chat seat's standing check. |
 | `tests/t3-link-renew/` | `t3-link-renew`: renews the T3 environment links before they expire. |
 | `tests/t3-pin/` | `install_t3.sh` in pinned mode (container mode). |

@@ -207,8 +207,8 @@ chezmoi --source "$REPO" apply --dry-run --verbose "$DEST"
 the same `DEST` for any approved apply.
 
 On the `personal` profile, do approved work without asking again. The brief is
-the ask for the commits and pushes it names (playbook a1ffc2e3). A restart that
-the work needs is agent work (playbook c04b6a19). After a dotfiles PR merges
+the ask for the commits and pushes it names. A restart that
+the work needs is agent work. After a dotfiles PR merges
 under the standing personal approval (reviewer PASS and green `tests` check first, and run
 `ci-main-status dotfiles` before the merge), apply only that PR's own targets,
 and only through `dotfiles-apply --contains <merge commit> <paths>`: it asks
@@ -218,12 +218,10 @@ pending change, and exits 1 unless nothing it applied is still pending. While th
 gate says no, wait for the main run; do not apply early (README, "Applying a
 merged change: `dotfiles-apply`"). Still ask the owner before a one-way door (force-push, history rewrite
 or anything else hard to undo), a purchase (hardware, subscriptions, paid
-services) or removing persistent user state: those stay reserved (playbook
-c04b6a19, 4b79e75c). On `axon-work-computer` and any other
+services) or removing persistent user state: those stay reserved. On `axon-work-computer` and any other
 profile, ask before a live apply, commit, push, restart or merge: no grant
-covers a merge or deploy on a work machine (playbook 7cd71e55), and do not
-apply on the work Mac without the owner's confirmation for that action
-(playbook 272f08d0). Never edit a managed live destination as if it were
+covers a merge or deploy on a work machine, and do not
+apply on the work Mac without the owner's confirmation for that action. Never edit a managed live destination as if it were
 source; never put a secret in Git. Only clean up test resources your own check
 created. These markdown rules are advisory. `.chezmoiignore` mechanically
 excludes the root agent guide from home deployment; do not assume a hook
@@ -300,8 +298,8 @@ Done means all of the following that apply:
 - A real `chezmoi apply` ran only with explicit user approval (on `personal`,
   the standing personal approval for merged work covers a merged PR's own targets). If verification
   requires materializing and approval is absent, name that check as pending.
-- Commit and push only what your brief or owner asked for (playbook a1ffc2e3;
-  the profile rule above applies on `axon-work-computer`).
+- Commit and push only what your brief or owner asked for
+  (the profile rule above applies on `axon-work-computer`).
 - Secrets, 1Password references, and `private_*` files were not given
   committed secret values.
 - `~/.pi/agent/AGENTS.md` / `dot_pi/private_agent/literal_AGENTS.md.tmpl`

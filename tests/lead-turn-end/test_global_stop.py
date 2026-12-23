@@ -26,7 +26,6 @@ HOOK = ROOT / "dot_local/share/agent-harness/hooks/lead_turn_end.py"
 MODIFY = ROOT / "dot_claude/modify_settings.json.tmpl"
 WORK_DATA = {"workGitHost": "git.example.test", "workGlmBaseUrl": "https://gateway.test", "workGlmKeyRef": "op://test/gateway",
              "workGlmModelId": "test-model", "workAwsProfile": "test-aws", "workDevportalMcpUrlRef": "op://test/devportal"}
-PROFILES = (("personal", "git/coordinator", "coordinator"), ("axon-work-computer", "coordinator-work", "coordinator-work"))
 SEATS = ("lead", "builder", "reviewer", "scout", "computer", "coordinator", "homelab-chat")
 SKIPPED = ("builder", "planner", "reviewer", "scout", "computer", "coordinator", "homelab-chat")
 MARK = "lead_turn_end.py"
@@ -98,7 +97,7 @@ class RenderTest(unittest.TestCase):
         return json.loads(done.stdout)
 
     def test_global_stop_group(self):
-        for profile, repo, state in PROFILES:
+        for profile, state in (("axon-work-computer", "coordinator-work"),):
             with self.subTest(profile=profile):
                 script = self.script(profile, {"instances": {"coordinator": {"repo": str(self.checkout())}}})
                 first = self.apply(script, {"theme": "dark", "hooks": {"Stop": [USER_STOP]}})
@@ -106,27 +105,24 @@ class RenderTest(unittest.TestCase):
                 self.assertEqual(len(commands), 1, commands)
                 self.assertIn(f"--repo '{self.root / 'coordinator-checkout'}'", commands[0])
                 self.assertIn(f"--state '{self.root}/.local/share/{state}'", commands[0])
-                # Personal leads hand decisions up with t3_thread_send (P-24), so only personal rewrites the refusal's `ledger open` line.
-                self.assertEqual("--escalation native-t3" in commands[0], profile == "personal")
+                self.assertNotIn("--escalation", commands[0])
                 self.assertEqual(first["hooks"]["Stop"][0], USER_STOP)           # the user's own Stop group stays, and stays first
                 self.assertEqual(first["theme"], "dark")
                 self.assertIn("PreToolUse", first["hooks"])                        # the coordinator hook's own entries are still installed
                 self.assertEqual(self.apply(script, first), first)                 # applying again changes nothing
-        self.assertEqual(group_commands(self.apply(self.script("personal"), {})), [])   # the personal desktop installs none unless local data names a checkout (coordinator_hook_off)
-        if sys.platform.startswith("linux"):   # the agent host pod (container mode) keeps it, on the profile's default checkout
-            pod = self.script("personal", {"container": {"enabled": True}})
-            self.assertIn(f"--repo '{self.root}/git/coordinator'", group_commands(self.apply(pod, {}))[0])
 
-    def test_global_stop_group_removed(self):
-        # The switch exists on the personal profile only (agent_host_config fails on any other).
-        named = {"instances": {"coordinator": {"repo": str(self.checkout())}}}
-        installed = self.apply(self.script("personal", named), {"hooks": {"Stop": [USER_STOP]}})
+    def test_every_personal_machine_loses_the_group_and_keeps_the_rest(self):
+        named = {"instances": {"coordinator": {"repo": str(self.checkout())}}}   # local data that still names a checkout changes nothing
+        installed = self.apply(self.script("axon-work-computer", named), {"hooks": {"Stop": [USER_STOP]}})
         self.assertEqual(len(group_commands(installed)), 1)
-        off = self.script("personal", {"agentHost": {"removeCoordinatorHook": True}, **named})
-        self.assertEqual(group_commands(self.apply(off, {})), [])
-        kept = self.apply(off, installed)
-        self.assertEqual(group_commands(kept), [])
-        self.assertEqual([g for g in kept["hooks"]["Stop"] if "bin/agent-check" not in json.dumps(g) and "stop_running_jobs.py" not in json.dumps(g)], [USER_STOP])  # only our group goes (the other two have their own tests)
+        machines = [{}, named] + ([{"container": {"enabled": True}, **named}] if sys.platform.startswith("linux") else [])   # container mode (the agent host) is Linux only
+        for extra in machines:
+            with self.subTest(extra=sorted(extra)):
+                off = self.script("personal", extra)
+                self.assertEqual(group_commands(self.apply(off, {})), [])
+                kept = self.apply(off, installed)
+                self.assertEqual(group_commands(kept), [])
+                self.assertEqual([g for g in kept["hooks"]["Stop"] if "bin/agent-check" not in json.dumps(g)], [USER_STOP])  # only our group goes (the other one has its own tests)
 
     def test_no_seat_file_registers_the_lead_stop(self):
         for seat in (*SEATS, "planner"):
@@ -137,7 +133,7 @@ class RenderTest(unittest.TestCase):
                     self.assertNotIn("hooks", rendered)
 
     def test_the_group_command_passes_exit_2_through_and_fails_open(self):
-        script = self.script("personal", {"instances": {"coordinator": {"repo": str(self.root / "git/coordinator")}}})   # named on purpose: the personal desktop installs none by default
+        script = self.script("axon-work-computer", {"instances": {"coordinator": {"repo": str(self.root / "git/coordinator")}}})
         command = group_commands(self.apply(script, {}))[0]
         home = self.root / "home"
         env = {k: v for k, v in os.environ.items() if k not in ("T3CODE_THREAD_ID", "COORDINATOR_STATE_DIR", "COORDINATOR_SEAT")}
