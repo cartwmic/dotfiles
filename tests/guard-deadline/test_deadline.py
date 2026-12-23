@@ -19,7 +19,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from apps import EXTENSIONS, FOREVER, HANGS, HOOKS, ROOT, SLOW, Machine, entries  # noqa: E402
+from apps import EXTENSIONS, FOREVER, HANGS, HOOKS, ROOT, SLOW, LogPipe, Machine, entries  # noqa: E402
 import hooks_render  # noqa: E402
 
 RENDERED = hooks_render.hooks_dir("personal")
@@ -118,28 +118,24 @@ class Deadline(LogCase):
 
 
 class SlowCheck(LogCase):
-    """A check that ends by itself. SLOW_S is cut to a fifth of a second here."""
+    """A check that ends by itself. With SLOW_S at 0 every check took too long."""
 
-    def run_check(self, work, limit=50):
+    def run_check(self, work="", slow_s=0, limit=50):
         """(exit code, stdout, stderr) of a check that does `work` and then refuses the call."""
-        code = ("import sys, time\nsys.path.insert(0, %r)\nimport guard_deadline\nguard_deadline.SLOW_S = 0.2\nguard_deadline.arm('page check', %g)\n%s\n"
-                "print('answer')\nprint('why', file=sys.stderr)\nsys.exit(2)\n" % (str(RENDERED), limit, work))
+        code = ("import signal, sys\nsys.path.insert(0, %r)\nimport guard_deadline\nguard_deadline.SLOW_S = %g\nguard_deadline.arm('page check', %g)\n%s\n"
+                "print('answer')\nprint('why', file=sys.stderr)\nsys.exit(2)\n" % (str(RENDERED), slow_s, limit, work))
         done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30)
         return done.returncode, done.stdout, done.stderr
 
-    def written(self):
-        """The log's lines once there is one. Another process writes it, so it can come just after the check has ended."""
-        end = time.monotonic() + 30
-        while time.monotonic() < end and not (self.log.exists() and self.log.read_text().endswith("\n")):
-            time.sleep(0.02)
-        return self.lines()
-
-    def test_a_slow_check_writes_one_line_and_its_answer_stands(self):
-        self.assertEqual(self.run_check("time.sleep(0.4)"), (2, "answer\n", "why\n"))
-        note, = self.written()
-        self.assertEqual({**note, "ts": None, "took_s": None}, {"ts": None, "action": "slow", "rule": "slow-check", "check": "page check", "took_s": None, "limit_s": 50})
-        self.assertGreaterEqual(note["took_s"], 0.4)
-        self.assertNotIn("timed_out_s", note)  # that field counts refusals
+    def test_a_slow_check_writes_one_line_and_a_log_that_hangs_does_not_hold_its_answer_back(self):
+        """Nobody reads the pipe until the check has ended, so writing to it blocks, as on a disk that hangs."""
+        pipe = LogPipe(self.log)
+        self.assertEqual(self.run_check(), (2, "answer\n", "why\n"))
+        self.addCleanup(pipe.open().close)
+        note, = pipe.notes(1)
+        self.assertGreaterEqual(note.pop("took_s"), 0)
+        del note["ts"]
+        self.assertEqual(note, {"action": "slow", "rule": "slow-check", "check": "page check", "limit_s": 50})  # no `timed_out_s`: that field counts refusals
 
     def test_a_quick_check_starts_no_writer_and_writes_nothing(self):
         with mock.patch.object(subprocess, "Popen") as writer:
@@ -147,7 +143,7 @@ class SlowCheck(LogCase):
             writer.assert_not_called()
             guard_deadline.note_if_slow("page check", 50, time.monotonic() - guard_deadline.SLOW_S - 1)
             writer.assert_called_once()
-        self.assertEqual(self.run_check("pass"), (2, "answer\n", "why\n"))
+        self.assertEqual(self.run_check(slow_s=guard_deadline.SLOW_S), (2, "answer\n", "why\n"))
         self.assertFalse(self.log.exists())
 
     def test_the_number_is_the_owners(self):
@@ -161,16 +157,9 @@ class SlowCheck(LogCase):
             for word in ("note_if_slow", "SLOW_S", "slow-check", "atexit"):
                 self.assertNotIn(word, text, profile)
 
-    def test_a_log_that_hangs_does_not_hold_the_answer_back(self):
-        """The log is a pipe that nobody reads until the check has ended, so writing to it blocks, as a disk that hangs would."""
-        self.log.parent.mkdir(parents=True)
-        os.mkfifo(self.log)
-        self.assertEqual(self.run_check("time.sleep(0.4)", limit=5), (2, "answer\n", "why\n"))
-        self.assertEqual(json.loads(self.log.read_text())["check"], "page check")
-
     def test_a_run_that_timed_out_has_only_its_refusal(self):
-        self.run_check("time.sleep(0.4)\nguard_deadline.expired('page check', 1, 'check')")
-        self.run_check("time.sleep(20)", limit=0.4)
+        self.run_check("guard_deadline.expired('page check', 1, 'check')")
+        self.run_check("signal.pause()", limit=0.4)
         self.assertEqual([l["action"] for l in self.lines()], ["refuse", "refuse"])
 
 

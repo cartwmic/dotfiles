@@ -9,11 +9,11 @@ import hashlib
 import json
 import os
 import re
+import select
 import shutil
 import subprocess
 import sys
 import tempfile
-import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -77,6 +77,33 @@ def matches(app, matcher, tool):
     return re.search(matcher, tool) is not None if app == "codex" else re.fullmatch(matcher, tool) is not None
 
 
+class LogPipe:
+    """The guard log as a named pipe. Another process writes the note about a slow check, so the line can come just after the answer: reading a pipe waits for it."""
+
+    def __init__(self, path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        os.mkfifo(path)
+        self.path = path
+        self.end = None
+
+    def open(self):
+        self.end = os.open(self.path, os.O_RDWR)  # for writing too, so that it opens at once and a writer never waits
+        return self
+
+    def close(self):
+        os.close(self.end)
+
+    def notes(self, checks):
+        """The notes about slow checks, read until `checks` different checks have one. A pipe that stays quiet gives what came."""
+        text = b""
+        while True:
+            lines = [json.loads(line) for line in text.splitlines()] if text.endswith(b"\n") else []
+            found = [line for line in lines if line["action"] == "slow"]
+            if len({line["check"] for line in found}) >= checks or not select.select([self.end], [], [], 30)[0]:
+                return found
+            text += os.read(self.end, 65536)
+
+
 class Machine:
     """A scratch computer. `slow` puts a check that really sleeps on it; `limit` shortens one limit in the deployed copy."""
 
@@ -118,21 +145,10 @@ class Machine:
         path = self.hooks / name
         path.write_text(SLOW % seconds + path.read_text())
 
-    def lines(self):
-        return [json.loads(line) for line in self.log.read_text().splitlines()] if self.log.exists() else []
-
     def refusals(self):
         """The guard log's lines for checks that ran out of time."""
-        return [line for line in self.lines() if "timed_out_s" in line]
-
-    def notes(self, checks):
-        """The guard log's lines for checks that were slow but answered, once `checks` different ones are there. Another process writes them, so they can come just after the answer."""
-        end = time.monotonic() + 30
-        while True:
-            found = [line for line in self.lines() if line["action"] == "slow"]
-            if len({line["check"] for line in found}) >= checks or time.monotonic() > end:
-                return found
-            time.sleep(0.05)
+        lines = [json.loads(line) for line in self.log.read_text().splitlines()] if self.log.exists() else []
+        return [line for line in lines if "timed_out_s" in line]
 
     def attempt(self, app, tool, value):
         """An agent's call: `shell` with a command, or `publish` with a page. Returns (whether it ran, what the agent reads)."""

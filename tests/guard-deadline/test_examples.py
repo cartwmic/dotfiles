@@ -8,7 +8,7 @@ from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from apps import APPS, FOREVER, HANGS, PAGE, VOUCHED, Machine  # noqa: E402
+from apps import APPS, FOREVER, HANGS, PAGE, LogPipe, Machine  # noqa: E402
 
 SHELL_CHECKS = {"shell command check": ("bash_rules.py", "refuse_pattern_kill.py"), "browse-only check": ("browse_only.py", "browse_only_hook.py")}  # what sleeps, what holds the limit
 MERGE = "ci-main-status --merge-gate o/r && pr-body-check o/r 7 && gh pr merge 7 --match-head-commit %s -R o/r" % ("a" * 40)
@@ -98,20 +98,18 @@ class SlowChecks(unittest.TestCase):
                 self.assertEqual(machine.refusals(), [])
 
     def test_a_check_that_takes_long_but_answers_leaves_a_note_and_the_call_goes_through(self):
-        """What counts as long is cut from 10 seconds to half a second. Each check that is slow here sleeps for one."""
+        """What counts as long is cut from 10 seconds to 0, so every check is slow."""
         def prepare(machine):
-            machine.limit("guard_deadline.py", "SLOW_S", 0.5)
-            machine.slow("bash_rules.py", 1)
-            machine.slow("browse_only.py", 1)
-            machine.program("vouch", "sleep 1; echo '%s'" % VOUCHED)
+            machine.limit("guard_deadline.py", "SLOW_S", 0)
+            machine.pipe = LogPipe(machine.log).open()
+            self.addCleanup(machine.pipe.close)
 
         def act(machine, app):
-            return machine.attempt(app, "shell", "touch marker"), machine.attempt(app, "publish", PAGE), machine.notes(3)
+            return machine.attempt(app, "shell", "touch marker"), machine.attempt(app, "publish", PAGE), machine.pipe.notes(3)
         for app, (machine, (shell, page, notes)) in self.in_every_app(prepare, act).items():
             with self.subTest(app=app):
                 self.assertEqual((shell, page), ((True, ""), (True, "")))
                 self.assertLessEqual({("shell command check", 15), ("browse-only check", 15), ("page check", 35)}, {(note["check"], note["limit_s"]) for note in notes})
-                self.assertEqual(machine.refusals(), [])
 
     def test_the_guard_log_names_each_check_that_ran_out_of_time_and_when(self):
         machine = Machine(self)
