@@ -20,7 +20,7 @@ after a merge, the pin bump tools, and (in a later change) the container start s
   2. It moves the chezmoi source checkout to the tested commit it was given, by fast-forward only, and to no other. A checkout with
      uncommitted changes, or one that is not behind that commit, is left as it is and the run stops.
   3. It shows `chezmoi diff` and applies. With PATH arguments (destination paths: absolute, `~/...` or relative to your home; a script is named
-     by the path `chezmoi status` shows for it) it applies those paths only (and, after a file under ~/.codex, runs the script that makes Codex trust its hooks: Codex skips a changed hook without a word), each one itself (a named directory also stands for the pending paths under it), plus the directories above a
+     by the path `chezmoi status` shows for it) it applies those paths only (and then runs the script that a file among them needs: after a file under ~/.codex the one that makes Codex trust its hooks, because Codex skips a changed hook without a word; after a file of the check-files job the one that starts its timer), each one itself (a named directory also stands for the pending paths under it), plus the directories above a
      new one. It stops, applying nothing, when anything else is pending that you did not name, and lists it: name it too, or pass
      --whole-commit to take everything pending (the work is then done by `dotfiles-update --no-pull`, which holds back a path edited here and
      lists it). A script you name is run through chezmoi, so chezmoi records its run. With no PATH it takes the whole commit.
@@ -334,8 +334,12 @@ def check_open_runs(allow_ids, argv, record):
         raise Stop("open-runs", format_open_runs_stop(blocked, argv))
 
 
-# Runs on every whole apply. Codex skips a hook whose definition changed until it is trusted again, so an apply of named Codex files needs it too.
-CODEX_TRUST = "90_codex_hook_trust.sh"
+# Scripts that run on every full apply and that an apply of only some paths needs too: (the script, the files that need it).
+NEEDED_SCRIPTS = (
+    ("90_codex_hook_trust.sh", (".codex",)),   # Codex skips a hook whose definition changed until it is trusted again
+    ("98_check_files_systemd.sh", (            # starts the ten-minute look at the files of the safety checks
+        ".local/share/agent-harness/hooks/check_files_watch.py", ".config/systemd/user/check-files.service", ".config/systemd/user/check-files.timer")),
+)
 
 
 def always_runs(path):
@@ -358,12 +362,16 @@ def normalize(path, home):
     return os.path.normpath(path if os.path.isabs(path) else os.path.join(home, path))
 
 
-def tell_codex(paths, home):
-    """When one of these paths is Codex's, run the script that makes Codex trust its hooks; it fails when Codex could not be told. The caller passes what was asked for,
-    not only what was pending: an earlier run may have put the files there and then failed to tell Codex."""
-    trust = os.path.join(home, CODEX_TRUST)
-    if any((path + os.sep).startswith(os.path.join(home, ".codex", "")) for path in paths) and always_runs(trust):
-        chezmoi("apply", "--include=scripts", trust)
+def run_needed_scripts(named, applied, home):
+    """Run each of NEEDED_SCRIPTS whose files are among these paths, or under a named directory; a script that fails fails this run. `named` counts too, not only what
+    was pending: an earlier run may have put the files there and then failed at the script."""
+    def under(path, top):
+        return (path + os.sep).startswith(top + os.sep)
+    for script, files in NEEDED_SCRIPTS:
+        script, files = os.path.join(home, script), [os.path.join(home, name) for name in files]
+        if any(under(path, name) for name in files for path in [*named, *applied]) or any(under(name, path) for name in files for path in named):
+            if always_runs(script):   # not on a machine that does not have the script
+                chezmoi("apply", "--include=scripts", script)
 
 
 def apply_paths(named, entries, home, leave=(), guard=None):
@@ -452,9 +460,9 @@ def apply(args, record, home, source, argv):
     applied = apply_whole(entries, guard) if record["whole"] else apply_paths(named, entries, home, leave, guard)
     record["paths"] = [path.replace(home, "~", 1) if path.startswith(home + os.sep) else path for path in applied]
     if not record["whole"]:
-        tell_codex(named + applied, home)
+        run_needed_scripts(named, applied, home)
     elif not applied:   # with something pending, dotfiles-update has just run every script itself
-        tell_codex([os.path.join(home, ".codex")], home)
+        run_needed_scripts([home], [], home)
     if not applied:
         record["outcome"] = "nothing-to-do"
         print("dotfiles-apply: nothing to do: tested commit %s (%s) is in place and everything asked for is already current" % (commit[:12], run))

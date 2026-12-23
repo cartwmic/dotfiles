@@ -89,6 +89,17 @@ files = [
   { path = ".local/share/agent-harness/hooks/refuse_pattern_kill.py" },
   { path = ".local/share/agent-harness/hooks/shartifact_vouch_gate.py" },
   { path = ".local/share/agent-harness/hooks/vouch_adapter.py" },
-  { path = ".local/share/agent-harness/hooks/__pycache__/*.pyc" },  # Python runs a compiled copy in place of a check
-  { path = ".config/systemd/user/check-files.*", profile = "personal" },
+  # Python runs a compiled copy in place of a check: those of the checks above
+  { path = ".local/share/agent-harness/hooks/__pycache__/antigravity_guard.*.pyc" },
+  { path = ".local/share/agent-harness/hooks/__pycache__/bash_rules.*.pyc" },
+  { path = ".local/share/agent-harness/hooks/__pycache__/browse_only*.pyc" },
+  { path = ".local/share/agent-harness/hooks/__pycache__/check_files.*.pyc" },
+  { path = ".local/share/agent-harness/hooks/__pycache__/check_files_watch.*.pyc" },
+  { path = ".local/share/agent-harness/hooks/__pycache__/gh_surface.*.pyc" },
+  { path = ".local/share/agent-harness/hooks/__pycache__/guard_deadline.*.pyc" },
+  { path = ".local/share/agent-harness/hooks/__pycache__/refuse_pattern_kill.*.pyc" },
+  { path = ".local/share/agent-harness/hooks/__pycache__/shartifact_vouch_gate.*.pyc" },
+  { path = ".local/share/agent-harness/hooks/__pycache__/vouch_adapter.*.pyc" },
+  { path = ".config/systemd/user/check-files.service", profile = "personal" },
+  { path = ".config/systemd/user/check-files.timer", profile = "personal" },
 ]

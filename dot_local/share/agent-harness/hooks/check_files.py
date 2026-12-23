@@ -29,7 +29,9 @@ MINIMUM = (
     ".pi/agent/settings.json", ".pi/agent/extensions/browse-only/",
     ".local/share/agent-harness/hooks/browse_only*.py", ".local/share/agent-harness/hooks/check_files.py",
     ".local/share/agent-harness/hooks/check_files.json", ".local/share/agent-harness/hooks/check_files_watch.py",
-    ".local/share/agent-harness/hooks/guard_deadline.py", ".local/share/agent-harness/hooks/__pycache__/*.pyc",
+    ".local/share/agent-harness/hooks/guard_deadline.py", ".local/share/agent-harness/hooks/__pycache__/browse_only*.pyc",
+    ".local/share/agent-harness/hooks/__pycache__/check_files.*.pyc", ".local/share/agent-harness/hooks/__pycache__/check_files_watch.*.pyc",
+    ".local/share/agent-harness/hooks/__pycache__/guard_deadline.*.pyc",
 )
 
 UNKNOWN_HOME = "$?"  # the value of HOME once a command sets it to something that cannot be told: a path below it is no file of the list

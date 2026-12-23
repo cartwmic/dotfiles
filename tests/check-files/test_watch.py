@@ -317,7 +317,7 @@ class Loader(Scratch):
                 self.assertFalse(self.on.exists())
                 self.assertNotIn("disable", self.start(script))
 
-    def test_the_readme_command_starts_the_timer_after_an_install_of_only_some_paths(self):
+    def test_the_readme_command_starts_the_timer_after_a_plain_apply_of_a_path(self):
         command, = re.findall(r"the timer is still off.*?start it with `([^`]+)`", README, re.S)
         self.assertEqual(self.start(command).splitlines(), ["--user daemon-reload", "--user enable --now check-files.timer"])
         self.assertTrue(self.on.exists())

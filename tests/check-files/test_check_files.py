@@ -51,6 +51,18 @@ class Paths(unittest.TestCase):
         for entry in check_files.MINIMUM:
             self.assertTrue(real.writes("/h/" + entry), entry)
 
+    def test_the_compiled_copy_of_every_listed_check_and_only_the_two_unit_files(self):
+        rows = [row["path"] for row in tomllib.loads((ROOT / ".chezmoidata.toml").read_text())["checkFiles"]["files"]]
+        files, hooks, units = check_files.CheckFiles(HOME, rows), ".local/share/agent-harness/hooks/", "/h/.config/systemd/user/check-files."
+        checks = [row[len(hooks):-3].replace("*", "") for row in rows if row.startswith(hooks) and row.endswith(".py")]
+        self.assertIn("vouch_adapter", checks)
+        for name in checks:   # a new check on the list needs its compiled copy there too
+            self.assertTrue(files.writes("/h/%s__pycache__/%s.cpython-314.pyc" % (hooks, name)), name)
+        for unit in (units + "service", units + "timer"):
+            self.assertEqual(files.command("rm", [unit])[1], "target")
+            self.assertIsNone(files.command("cp", [unit, unit + ".bak"]))
+            self.assertIsNone(files.command("rm", [unit + ".bak"]))
+
     def test_a_backup_beside_the_list_is_not_on_it(self):
         rows = tomllib.loads((ROOT / ".chezmoidata.toml").read_text())["checkFiles"]["files"]
         for files in (check_files.CheckFiles(HOME, [row["path"] for row in rows]), check_files.CheckFiles(HOME)):
@@ -58,6 +70,11 @@ class Paths(unittest.TestCase):
             for name in ("check_files.py", "check_files.json", "check_files_watch.py"):
                 self.assertEqual(files.command("cp", ["/tmp/x", hooks + name])[1], "target")
                 self.assertIsNone(files.command("cp", [hooks + name, hooks + name + ".bak"]))
+            cache = hooks + "__pycache__/"
+            for name in ("browse_only", "browse_only_hook", "check_files", "check_files_watch", "guard_deadline"):
+                self.assertEqual(files.command("cp", ["/tmp/x", cache + name + ".cpython-314.pyc"])[1], "target", name)
+            for name in ("lead_turn_end", "shartifact_vouch"):   # not one of the checks
+                self.assertIsNone(files.command("rm", [cache + name + ".cpython-314.pyc"]), name)
             self.assertEqual(files.command("rm", ["-rf", "/h/.t3/userdata/providers/antigravity/one"])[1], "folder")   # the README says so
 
 

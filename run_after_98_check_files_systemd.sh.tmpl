@@ -15,9 +15,9 @@ if systemctl --user is-enabled --quiet $timer && systemctl --user is-active --qu
   case $(systemctl --user show -p NeedDaemonReload --value $timer check-files.service) in *yes*) ;; *) exit 0 ;; esac
 fi
 systemctl --user daemon-reload
-systemctl --user enable $timer >/dev/null 2>&1 || { log ERROR "could not enable $timer"; exit 1; }
-systemctl --user restart $timer || { log ERROR "could not start $timer; see: journalctl --user -u $timer"; exit 1; }
-systemctl --user is-active --quiet $timer || { log ERROR "$timer is not active after the restart"; exit 1; }
+systemctl --user enable $timer >/dev/null 2>&1 || { log ERROR "could not enable $timer" >&2; exit 1; }
+systemctl --user restart $timer || { log ERROR "could not start $timer; see: journalctl --user -u $timer" >&2; exit 1; }
+systemctl --user is-active --quiet $timer || { log ERROR "$timer is not active after the restart" >&2; exit 1; }
 log INFO "loaded $timer (every ten minutes; journalctl --user -u check-files)"
 {{- else -}}
 # The row is off, or names another host.

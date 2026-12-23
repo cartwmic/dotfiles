@@ -304,7 +304,7 @@ git -C ~/.local/share/chezmoi revert --no-edit -m 1 "$(git -C ~/.local/share/che
 - If the revert stops at a conflict, nothing installed has changed. Run `git -C ~/.local/share/chezmoi revert --abort` and make the revert as a pull request in another folder.
 - `check_files*` in the hooks folder and the timer's two unit files stay behind and do nothing.
 
-**After an install of only some paths** (`dotfiles-apply --contains`, `chezmoi apply PATH`) the timer is still off, because only a full apply runs the script that starts it. On the personal desktop, start it with `systemctl --user daemon-reload && systemctl --user enable --now check-files.timer`. See that it is on, and when it looks next, with `systemctl --user list-timers check-files.timer`.
+**After a plain `chezmoi apply PATH`** the timer is still off, because that runs no script (`dotfiles-apply` starts the timer, also when it installs only some paths). On the personal desktop, start it with `systemctl --user daemon-reload && systemctl --user enable --now check-files.timer`. See that it is on, and when it looks next, with `systemctl --user list-timers check-files.timer`.
 
 ### Door delivery
 
