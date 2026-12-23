@@ -150,12 +150,14 @@ class RunLogTest(unittest.TestCase):
         self.bin = Path(self._tmp.name) / "bin"  # holds a fake `claude`
         self.bin.mkdir()
         self.log = self.home / ".local/state/homelab-chat/live-check.jsonl"
+        self.script = self.bin / "homelab-chat-live-check"  # the chat's project ids are at a fixed path, so only a changed copy can read a scratch file
+        self.script.write_text(SCRIPT.read_text().replace(check.HOMELAB_FILE, str(self.home / "homelab-chat.json")))
 
     def install(self, *threads, **payload):
         """T3's settings with the one Claude set-up, and a record with (project, thread, created) rows; project "chat" is the homelab chat's. `payload` goes on every thread."""
         for path, data in ((".t3/userdata/settings.json", {"providerInstances": {"claudeAgent": {"config": {"launchArgs": "--from-the-set-up"}, "environment": [{"name": "FROM_SET_UP", "value": "yes"}]}}}),
-                           (".config/agent-harness/homelab-chat.json", {"projectIds": ["chat"]})):
-            (self.home / path).parent.mkdir(parents=True)
+                           ("homelab-chat.json", {"projectIds": ["chat"]})):
+            (self.home / path).parent.mkdir(parents=True, exist_ok=True)
             (self.home / path).write_text(json.dumps(data))
         db = make_db(self.home / ".t3/userdata/statev2.sqlite")
         for project, thread, created in threads or [("chat", "chat-thread", "2026-01-01")]:
@@ -171,7 +173,7 @@ class RunLogTest(unittest.TestCase):
     def run_check(self, *args, path=None):
         env = {k: v for k, v in os.environ.items() if k not in ("XDG_STATE_HOME", "T3CODE_HOME")}
         env.update(HOME=str(self.home), PATH=path if path is not None else "%s:/usr/bin:/bin" % self.bin)
-        return inproc.run(SCRIPT, *args, timeout=60, env=env)
+        return inproc.run(self.script, *args, timeout=60, env=env)
 
     def lines(self):
         return [json.loads(l) for l in self.log.read_text().splitlines()] if self.log.exists() else []
@@ -225,10 +227,14 @@ class RunLogTest(unittest.TestCase):
         self.install(("other", "another-project", "2026-01-05"))
         self.assertEqual(self.run_check("--model", "m").returncode, 2)
         self.assert_one_line("NOT_RUN", "has no thread yet")
-        for gone, detail in ((".t3/userdata/statev2.sqlite", "cannot read T3's record"), (".config/agent-harness/homelab-chat.json", "cannot read the homelab chat's project")):
+        for gone, detail in ((".t3/userdata/statev2.sqlite", "cannot read T3's record"), ("homelab-chat.json", "cannot read the homelab chat's project")):
             (self.home / gone).unlink()
             self.assertEqual(self.run_check("--model", "m").returncode, 2)
             self.assertIn(detail, self.lines()[-1]["detail"])
+
+    def test_the_chats_project_ids_come_from_the_file_the_check_of_the_caller_reads(self):
+        caller_limits = (HERE.parents[1] / "dot_local/share/agent-harness/hooks/caller_limits.py").read_text()
+        self.assertIn('\nHOMELAB_FILE = "%s"' % check.HOMELAB_FILE, caller_limits)
 
     def test_the_session_runs_on_the_model_and_effort_of_its_thread_unless_told_otherwise(self):
         self.install(modelSelection={"instanceId": "claudeAgent", "model": "from-t3", "options": [{"id": "fastMode", "value": True}, {"id": "effort", "value": "low"}]})

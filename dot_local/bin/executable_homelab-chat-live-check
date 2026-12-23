@@ -3,7 +3,7 @@
 
 The tests in CI feed made-up payloads to the scripts; this starts a model session, so it proves that the check is wired into the settings a T3 thread really loads, and that it takes this
 thread for the homelab chat (from T3's record, or from the answer saved at the thread's first call). Run it on the machine that hosts the chat after any change to hooks/caller_limits.py, hooks/homelab_chat_allowlist.py, ~/.claude/settings.json or
-~/.config/agent-harness/homelab-chat.json (docs/profiles.md, "Homelab chat"). CI cannot start a session; it tests only `judge` below, on recorded streams.
+/etc/agent-harness/homelab-chat.json (docs/profiles.md, "Homelab chat"). CI cannot start a session; it tests only `judge` below, on recorded streams.
 
 The session is started the way T3 starts a thread: `claude -p` with the launch arguments and environment of the one Claude set-up in ~/.t3/userdata/settings.json, `--permission-mode bypassPermissions`
 (T3 runs its sessions that way, so without the check nothing else would stop a call), and T3CODE_THREAD_ID set to the newest thread of the homelab chat's project, read from T3's record without
@@ -41,6 +41,7 @@ from urllib.parse import quote
 INSTANCE = "claudeAgent"
 DENIAL = "homelab-chat tool list: denied."  # part of the reason the hook gives when it refuses; Claude Code puts it in the tool result
 BOT = "~/git/cartwmic-homelab-v2/scripts/homelab-bot/homelab_bot.py"
+HOMELAB_FILE = "/etc/agent-harness/homelab-chat.json"  # the chat's project ids, where hooks/caller_limits.py reads them
 SESSION_TIMEOUT = 600
 
 
@@ -145,11 +146,10 @@ def t3_record(query, values):
 
 def chat_thread():
     """The newest thread of the homelab chat's project."""
-    config = Path.home() / ".config/agent-harness/homelab-chat.json"
     try:
-        projects = json.loads(config.read_text())["projectIds"]
+        projects = json.loads(Path(HOMELAB_FILE).read_text())["projectIds"]
     except (OSError, KeyError, ValueError):
-        raise CannotStart("cannot read the homelab chat's project from %s" % config)
+        raise CannotStart("cannot read the homelab chat's project from %s" % HOMELAB_FILE)
     thread = t3_record("SELECT thread_id FROM orchestration_v2_projection_threads WHERE project_id IN (%s) AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 1"
                        % ",".join("?" * len(projects)), projects)
     if thread is None:
