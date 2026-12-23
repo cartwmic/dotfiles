@@ -249,7 +249,8 @@ async function intentReplay(env: Record<string, string>): Promise<PrecheckResult
     }),
   );
   const passed = checks.filter((check) => check.code === 0);
-  return { status: passed.length ? "wake" : "finding", text: passed.map((check) => `### ${check.pr}\n${check.block}`).join("\n\n"), detail: "", runId: 0, report: replayReport(stewardHostname(), checks, list, unlisted) };
+  const report = replayReport(stewardHostname(), checks, list, unlisted);
+  return { status: passed.length ? "wake" : "finding", text: [report.replay!.read, ...passed.map((check) => `### ${check.pr}\n${check.block}`)].join("\n\n"), detail: "", runId: 0, report };
 }
 
 // ---- the other linked computers of a look-back job (look-back.ts) ----
@@ -539,10 +540,10 @@ const STEWARDS: StewardSpec[] = [
     precheck: { kind: "intent-replay" },
     tryOut: true,
     task:
-      "Weekly intent replay (Mondays): find merged PRs that depart from what the owner approved. This workflow has picked the PRs and run `review-intent` on each; the check output below has each PR with its Owner intent block. Do not pick other PRs, and do not run `review-intent` yourself. " +
+      "Weekly intent replay (Mondays): find merged PRs that depart from what the owner approved. This workflow has picked the PRs and run `review-intent` on each; the check output below starts with a line that says what was read, then has each PR with its Owner intent block. Do not pick other PRs, and do not run `review-intent` yourself. " +
       "For each PR in the check output, run one fresh Opus reviewer on its merged head against its block. If a reviewer gives no verdict, run one more. Do not end your turn before every reviewer has ended: run them in the foreground, or wait for each. " +
       "For each PR whose reviewer gave a verdict, and only for those, put a line `Reviewed: <PR as in its heading below>` in your reply. This workflow counts those lines, takes them out, and adds how many PRs were checked and the numbers of all that were not: do not write that yourself. " +
-      "Publish one page of the departures on shartifacts, each with its PR link, and put the page link in your reply. " +
+      "Publish one page of the departures on shartifacts, each with its PR link, and put the page link in your reply. Start the page with the first line of the check output, word for word. " +
       `${PUBLISH_PAGE_RULE} If no PR departs from its intent, publish no page and reply NONE below those lines.`,
   },
   {

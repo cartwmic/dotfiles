@@ -589,8 +589,7 @@ class CleaningTest(unittest.TestCase):
 
     def test_every_field_of_every_log_with_a_wrong_type_is_skipped_and_counted(self):
         good = {"land": land(at(1), "result", "refused", "z", 11, failed_stage="load", pr=11, cost_usd=1, id="F1"), "guard": {**refuse(at(1), "poll"), "session": "s"},
-                "models": {**check(at(1), "stop", "a", "pass"), "session": "s", "action_id": "1", "model": "m"},
-                "samples": {**sample(at(1), "a", 30, 0.5), "tool_check_rate": 0.5, "model": "m"}, "public": public(at(1), "pass")}
+                "models": {**check(at(1), "stop", "a", "pass"), "session": "s", "action_id": "1"}, "samples": sample(at(1), "a", 30, 0.5), "public": public(at(1), "pass")}
         unused = {"reason", "command", "why", "matched", "error", "skip_reason"}
         for key, row in good.items():
             self.assertEqual(section({key: [row]})[0]["bad"], [], key)
@@ -610,8 +609,7 @@ class CleaningTest(unittest.TestCase):
         switch, refusal = check(at(1), "mode", "a", "mode-updated", 0, "off"), refuse(at(1), "a:1", tool="agent-check")
         for pick, row in ((pw.pick_check, switch), (pw.pick_guard, refusal), (pw.pick_guard, {**refusal, "action": "deny"}), (pw.pick_guard, refuse(at(1), "a", "override"))):
             self.assertIsNotNone(pick(row), row)
-        for pick, row in ((pw.pick_check, {**switch, "mode": ""}), (pw.pick_check, {k: v for k, v in switch.items() if k != "mode"}), *((pw.pick_guard, {**refusal, "action": action}) for action in ("override", "allow", "error")),
-                          *((pw.pick_sample, {**sample(at(1), "a", 30, 0.5), share: 1.5}) for share in ("upheld_rate", "tool_check_rate"))):
+        for pick, row in ((pw.pick_check, {**switch, "mode": ""}), (pw.pick_check, {k: v for k, v in switch.items() if k != "mode"}), *((pw.pick_guard, {**refusal, "action": action}) for action in ("override", "allow", "error"))):
             self.assertRaises(ValueError, pick, row)
 
     def test_a_row_from_the_future_does_not_make_a_stopped_log_look_fresh(self):
@@ -683,30 +681,6 @@ class SampleTest(unittest.TestCase):
     def test_what_a_sample_says_of_the_refusals_it_graded(self):
         for n, rate, said in ((40, 0.1, "4 of 40, from 7 Nov to 14 Nov"), (0, None, "nothing graded on 14 Nov"), (40, None, "40 graded, but not how many were right, on 14 Nov")):
             self.assertEqual(pw.sample_text(pw.pick_sample(sample(at(1), "wrong", n, rate))), said)
-
-    def reasons(self, made_by, more=(), **said):
-        """Why `wrong` is proposed. made_by: the model of each refusal of the days that the sample covers; None is a row that does not say. said: more fields of the sample."""
-        logs, model = evidence(), lambda m: {} if m is None else {"model": m}
-        logs["models"] += [{**check(at(3, i), "stop", "wrong", "refused"), **model(m)} for i, m in enumerate(made_by)]
-        logs["guard"] += more
-        p, html = section({**logs, "samples": [{**sample(at(1), "wrong", 40, 0.1), **said}]})
-        self.assertNotIn("made-up-model", html)
-        return dict(p["proposed"])["wrong"].split("not a person", 1)[1]
-
-    def test_the_proposal_says_when_the_grader_had_made_the_refusals(self):
-        a, b = "made-up-model-a", "made-up-model-b"
-        self.assertEqual(self.reasons([a, a], model=a), ". The logs show that the same model had made every refusal of those days")       # the refusal after those days names no model, and does not matter
-        self.assertEqual(self.reasons([a, b, a], model=a), ". The logs show that the same model had made 2 of the 3 refusals of those days")
-        for made_by, more, said in (([b, b], (), {"model": a}), ([a, None], (), {"model": a}), ([a, a], (), {}), ([], (), {"model": a}),
-                                    ([a], [refuse(at(4), "wrong:1", tool="agent-check")], {"model": a})):                                 # the last one is only in the refusal log, which names no model
-            self.assertEqual(self.reasons(made_by, more, **said), "", (made_by, said))
-
-    def test_the_proposal_says_how_often_the_agent_checked_before_it_answered_again(self):
-        for rate, said in ((0.65, "26"), (0, "none"), (1, "40")):
-            self.assertEqual(self.reasons([], tool_check_rate=rate), ". After %s of the 40 graded refusals the agent looked something up or ran something before it answered again" % said)
-        self.assertEqual(self.reasons([], tool_check_rate=None), "")
-        both = section({**evidence(), "samples": [{**sample(at(1), "wrong", 40, 0.1), "tool_check_rate": 0.5}]}, copy={**evidence(), "samples": [sample(at(2), "wrong", 20, 0.1)]})[0]
-        self.assertNotIn("graded refusals the agent", dict(both["proposed"])["wrong"])                                                       # one of the two samples does not say it
 
     def test_a_refusal_belongs_to_the_machine_whose_log_holds_it(self):
         """One refusal is in both logs, one only in the small-model log and one only in the refusal log. Any of them, on the machine without a sample, stops the proposal."""

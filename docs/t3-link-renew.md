@@ -41,9 +41,9 @@ For `steward-retro` and `steward-retro-mistakes-report` T3 starts one helper on 
 its brief because our files are older there or absent), hands back the counts with their check code, and, for `steward-retro` only, names at most 6 mistakes that repeat. It is told not to quote; no code checks that. `look-back.ts` (`workflow_clients/`) recomputes the check code: wrong numbers are not used.
 Code writes the first line of the report: which computers were read, and which were not and why. While one was not read, or a log that exists could not be read, the run is a finding, whatever the model says. A log that does not exist there is only named. The Monday report proposes no removal of a check that stopped something on one of them in those 7 days, or while one was not read.
 
-`steward-retro-intent-replay` starts no helper: GitHub has the pull requests from every computer. Its report starts with that, and its rows name this computer.
+`steward-retro-intent-replay` starts no helper: GitHub has the pull requests from every computer. Its report starts with that line, the model is told to start its page with it, and its rows name this computer.
 
-Measure: every row of these three jobs in `workflows.jsonl` has `read` and `not_read`, except when a run ends before it reads anything (switched off, not its day, or a list with a mistake). Two missed or failed runs in a week, or one computer in `not_read` three days in a row, change course. Way back: `look_back_computers: []` reads this computer only; a revert moves the jobs back.
+Measure: every row of these three jobs in `workflows.jsonl` has `read` and `not_read`, except when a run ends before it reads anything (switched off, not its day, or a list with a mistake). Two missed or failed runs in a week, or one computer in `not_read` three days in a row, change course. Way back: `look_back_computers: []` reads this computer only; to move the jobs back, revert #2391 first and then #2346.
 
 ## Renewing links: `t3-link-renew`
 

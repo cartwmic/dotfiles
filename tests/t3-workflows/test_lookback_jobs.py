@@ -134,6 +134,8 @@ same([r.summary.split('\n').slice(0, 2), numbers(r.summary)], [[READ, '10 checke
 same(r.rows[0].detail, r.summary, 'the whole report is in the log row');
 for (const n of [3, 12]) if (!r.brief.includes(`### o/a#${n}\n## Owner intent of o/a#${n}`)) fail(`the model gets the block of PR ${n}: ${r.brief}`);
 same([...r.brief.matchAll(/^### /gm)].length, 10, 'the model gets the ten picked PRs and no other');
+// The page is the model's own: it is told to start it with the very line that starts the report. When GitHub cannot be read no model starts (below), so there is no page.
+same([/Start the page with the first line of the check output, word for word/.test(r.brief), r.brief.split('Check output:\n')[1].split('\n')[0]], [true, r.summary.split('\n')[0]], 'the page starts with what was read');
 
 // the model finds a departure: the count stands above it, on the card and in the notice
 r = await run('PR o/a#5 departs: PAGE-LINK');

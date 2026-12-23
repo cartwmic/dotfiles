@@ -91,8 +91,8 @@ HINTS = (("land/flag", "checked"), ("review/hint", "checked"))       # the rows 
 # ---------- cleaning: raw rows to typed ones (pure) ----------
 
 Guard = namedtuple("Guard", "t name kind model session")                            # kind: as in Check. model: agent-check wrote it, so its own log should have it too
-Check = namedtuple("Check", "t name action kind cost off session made_by")          # kind: a value of OUTCOMES, "sorted", or "mode" (a switch) and "skipped", which are not calls. made_by: the model, or "" when the row does not say
-Sample = namedtuple("Sample", "t name n rate cost days unmatched errors checked made_by")      # checked: the share of the graded refusals after which the agent used a tool. made_by: the model that graded
+Check = namedtuple("Check", "t name action kind cost off session")                  # kind: a value of OUTCOMES, "sorted", or "mode" (a switch) and "skipped", which are not calls
+Sample = namedtuple("Sample", "t name n rate cost days unmatched errors")
 Public = namedtuple("Public", "t outcome")
 Land = namedtuple("Land", "t kind outcome run repo prs pr begin cost id round positive result cause named")    # result: a final row, for the shared reader; else "". cause, named: what a repair says of its fault
 
@@ -159,15 +159,15 @@ def pick_check(r):
         kind = OUTCOMES[outcome]
     if kind == "mode" and not mode:
         raise ValueError("a switch that does not say its position")
-    return Check(when(r["utc"]), rule_name(rule or UNNAMED.get(action, action if kind != "mode" else "")), action, kind, number(r, "cost_usd"), one_of(mode, MODES) == "off", text(r, "session"), text(r, "model"))
+    return Check(when(r["utc"]), rule_name(rule or UNNAMED.get(action, action if kind != "mode" else "")), action, kind, number(r, "cost_usd"), one_of(mode, MODES) == "off", text(r, "session"))
 
 
 def pick_sample(r):
     one_of(text(r, "action"), (GRADER,))
-    n, rate, checked = number(r, "sampled", (int,)), number(r, "upheld_rate"), number(r, "tool_check_rate")
-    if n is None or (rate or 0) > 1 or (checked or 0) > 1 or not 0 < (1 if r.get("window_days") is None else r["window_days"]) <= 366:
+    n, rate = number(r, "sampled", (int,)), number(r, "upheld_rate")
+    if n is None or (rate or 0) > 1 or not 0 < (1 if r.get("window_days") is None else r["window_days"]) <= 366:
         raise ValueError("sample")
-    return Sample(when(r["ts"]), rule_name(text(r, "rule")), n, rate, number(r, "cost_usd"), *(number(r, k, (int,)) for k in ("window_days", "unmatched", "errors")), checked, text(r, "model"))
+    return Sample(when(r["ts"]), rule_name(text(r, "rule")), n, rate, number(r, "cost_usd"), *(number(r, k, (int,)) for k in ("window_days", "unmatched", "errors")))
 
 
 def pick_public(r):
@@ -542,7 +542,7 @@ def guardrails(logs, wins):
         off = [p.where for p in sources[0].parts if seen[p.machine] and seen[p.machine][-1][1]]
         out.append({"name": name, "what": WHAT.get(name, ""), "small": small, "sorts": bool(sorts), "caught": weeks(caught, sources, sorts),
                     "flagged": None if flagged is None else weeks(flagged, sources[:1]), "passed": None if passed is None else weeks(passed, sources[:1]),
-                    "catches": [*caught, *(flagged or ()), *(passed or ())], "logs": sources, "seen": seen, "each": each, "refusals": [[] for _ in samples.parts], "makers": [], "right": "", "cost": None,
+                    "catches": [*caught, *(flagged or ()), *(passed or ())], "logs": sources, "seen": seen, "each": each, "refusals": [[] for _ in samples.parts], "right": "", "cost": None,
                     "off": "switched off" + ("" if len(off) == sum(map(bool, seen.values())) else " and".join(off)) if off else "", **extra})
 
     def costs(rows, log, note=""):
@@ -562,7 +562,7 @@ def guardrails(logs, wins):
         elif r.kind == "refused" and twins[key]:
             twins[key] -= 1
         elif r.kind == "refused":
-            checks.setdefault(r.name, []).append(Check(r.t, r.name, "", "refused", None, False, r.session, ""))
+            checks.setdefault(r.name, []).append(Check(r.t, r.name, "", "refused", None, False, r.session))
     for name, rows in by_rule.items():
         add(name, [guard], lambda r, n=name: (False, False) if r.name == n and not r.model else None, [r.t for r in rows if r.kind == "refused"],
             passed=[r.t for r in rows if r.kind == "passed"] or None)
@@ -575,9 +575,8 @@ def guardrails(logs, wins):
     for name, rows in checks.items():
         stop = any(r.action == "stop" for r in rows)
         mine = [r for r in called if (r.action == "stop" if stop else r.name == name)]
-        makers = [[(r.t, r.made_by) for r in rows if r.kind == "refused" and (r.name, r.t, r.session) in there] for there in held]             # each refusal on each machine, and the model that made it
         add(name, [models, guard], lambda r, n=name: (r.off, r.kind in ANSWERS) if r.name == n else None, *([r.t for r in rows if r.kind == kind] for kind in ("refused", "flagged", "passed")),
-            small=True, makers=makers, refusals=[[t for t, _ in there] for there in makers], sorts="it sorts, it does not refuse" if any(r.action == SORTER for r in rows) else "", cost=costs(mine, models, "shared by all the reply checks" if stop else ""))
+            small=True, refusals=[[r.t for r in rows if r.kind == "refused" and (r.name, r.t, r.session) in mine] for mine in held], sorts="it sorts, it does not refuse" if any(r.action == SORTER for r in rows) else "", cost=costs(mine, models, "shared by all the reply checks" if stop else ""))
 
     asked = [r for r in land.rows if (r.kind, r.outcome) in HINTS]
     if asked:                                                          # land wrote a ruling on each flag; the review command writes the flag itself, in its hint row
@@ -610,16 +609,11 @@ def sample_text(r, where=""):
 
 
 def how_chosen(samples):
-    """How the sampler (agent_check/usecases/utility_sample.py) picked the graded refusals, in plain words, and what else the logs say of the grades. samples: {sample: the refusals on its machine, as (time, model)}."""
+    """How the sampler (agent_check/usecases/utility_sample.py) picked the graded refusals, in plain words."""
     failed = sum(r.errors for r in samples)
-    pairs = [(s.made_by, model) for s, made in samples.items() for t, model in made if s.t - timedelta(days=s.days) <= t <= s.t]
-    same = sum(grader == model for grader, model in pairs) if all(map(all, pairs)) else 0                                # one row that names no model: nothing is said
-    graded, looked = sum(s.n for s in samples), None if any(s.checked is None for s in samples) else sum(round(s.n * s.checked) for s in samples)
     return ("They were not picked at random: the weekly check takes every refusal of those days for which it can find the corrected reply that followed. "
-            "It could not find one for %d%s. A small model graded the refused replies, not a person%s%s"
-            % (sum(r.unmatched for r in samples), ", and could not grade %d" % failed if failed else "",
-               ". The logs show that the same model had made %s of those days" % ("every refusal" if same == len(pairs) else "%d of the %d refusals" % (same, len(pairs))) if same else "",
-               "" if looked is None else ". After %s of the %d graded refusals the agent looked something up or ran something before it answered again" % (looked or "none", graded)))
+            "It could not find one for %d%s. A small model graded the refused replies, not a person"
+            % (sum(r.unmatched for r in samples), ", and could not grade %d" % failed if failed else ""))
 
 
 # ---------- what could be removed (pure) ----------
@@ -662,7 +656,6 @@ def mostly_wrong(r, samples, now):
     newest = [r["samples"].get(p.machine) for p in samples.parts]
     faults = [sample_fault(s, p, now) for s, p in zip(newest, samples.parts)]
     good = {s: p.where for s, p, fault in zip(newest, samples.parts, faults) if not fault}
-    made = {s: there for s, there, fault in zip(newest, r["makers"], faults) if not fault}
     if not good:
         return "", joined(*faults)
     start, empty = min(s.t - timedelta(days=s.days) for s in good), ""
@@ -678,7 +671,7 @@ def mostly_wrong(r, samples, now):
             empty = ". It refused nothing%s since %s, so there was nothing to sample" % (p.where, day(start))
     if any(round(s.n * s.rate) * 2 >= s.n for s in good):
         return "", "at least half of the refusals in its newest sample were right"
-    return "too few of its sampled refusals were right: %s%s. %s" % ("; ".join(sample_text(s, where) for s, where in good.items()), empty, how_chosen(made)), ""
+    return "too few of its sampled refusals were right: %s%s. %s" % ("; ".join(sample_text(s, where) for s, where in good.items()), empty, how_chosen(good)), ""
 
 
 def verdict(r, samples, now):
