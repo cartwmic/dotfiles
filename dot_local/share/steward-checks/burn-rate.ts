@@ -2,15 +2,15 @@
 // the chosen account names, the current Weekly reading of each and the history lines it kept; this gives each account's rate, run-out and short-by, the pool's first gap and the cut that would close it.
 //
 // How the numbers are made (the text the lead reads shows the same working):
-// - rate: (used now − used at the oldest history reading in the last 6 hours) ÷ the hours between. Readings from before the account's last reset (its resetsAt differs, or used fell) are ignored. Under 1 hour of history: no rate.
+// - rate: (used now − used at the oldest history reading in the last 6 hours, or `lookBackHours`) ÷ the hours between. Readings from before the account's last reset (its resetsAt differs, or used fell) are ignored. Under 1 hour of history (or `leastHistoryHours`): no rate.
 // - hours left = left ÷ rate; run-out = now + hours left; short by = resetsAt − run-out when the run-out comes first.
 // - pool: the rates of all readable accounts are added and spent on one account at a time, the soonest reset first (the proxy's order). An account gets 100 points back at its resetsAt. The walk stops at the latest known reset.
 //   The first moment every account is at 0 is the gap, and it ends at the next reset.
 // - needed cut: the largest pool rate that gets to the gap-ending reset with no empty moment, and 1 − that ÷ the current pool rate.
 
 const HOUR_MS = 3_600_000;
-const WINDOW_MS = 6 * HOUR_MS;
-const MIN_HISTORY_MS = HOUR_MS;
+const LOOK_BACK_HOURS = 6;
+const LEAST_HISTORY_HOURS = 1;
 /** Two resetsAt values this close are the same reset (the provider's fraction of a second can move between reads); a real reset moves the time by days. */
 const SAME_RESET_MS = 5 * 60_000;
 /** A gap shorter than this is float noise at a reset boundary, not a gap. */
@@ -31,6 +31,10 @@ export interface BurnInput {
   accounts: readonly string[];
   readings: readonly AccountReading[];
   history: readonly HistoryLine[];
+  /** How far back a rate looks; default 6. */
+  lookBackHours?: number;
+  /** The least hours of readings a rate needs; default 1. */
+  leastHistoryHours?: number;
 }
 
 /** The two readings a rate is made from. `left` values are points left (100 − used). */
@@ -89,17 +93,17 @@ const ms = (text: string | null | undefined): number | null => {
   const t = Date.parse(text);
   return Number.isNaN(t) ? null : t;
 };
-const sameReset = (a: string | null | undefined, b: string | null | undefined): boolean => {
+export const sameReset = (a: string | null | undefined, b: string | null | undefined): boolean => {
   const x = ms(a);
   const y = ms(b);
   if (x === null || y === null) return x === y;
   return Math.abs(x - y) < SAME_RESET_MS;
 };
 
-/** The rate of one account from its history and current reading: the points moved between the oldest usable reading in the last 6 hours and now, over the hours between. */
-function rateOf(now: number, current: { usedPercent: number; resetsAt: string | null }, history: readonly HistoryLine[]): { rate: number | null; basis: RateBasis | null; note: string | null } {
+/** The rate of one account from its history and current reading: the points moved between the oldest usable reading in the look-back and now, over the hours between. */
+function rateOf(now: number, current: { usedPercent: number; resetsAt: string | null }, history: readonly HistoryLine[], lookBackMs: number, leastMs: number): { rate: number | null; basis: RateBasis | null; note: string | null } {
   const usable = history
-    .filter((h) => typeof h.usedPercent === 'number' && ms(h.at) !== null && ms(h.at)! < now && ms(h.at)! >= now - WINDOW_MS)
+    .filter((h) => typeof h.usedPercent === 'number' && ms(h.at) !== null && ms(h.at)! < now && ms(h.at)! >= now - lookBackMs)
     .sort((a, b) => ms(b.at)! - ms(a.at)!); // newest first
   let oldest: HistoryLine | undefined;
   let later = current.usedPercent;
@@ -109,7 +113,7 @@ function rateOf(now: number, current: { usedPercent: number; resetsAt: string | 
     oldest = line;
     later = line.usedPercent!;
   }
-  if (oldest === undefined || now - ms(oldest.at)! < MIN_HISTORY_MS) return { rate: null, basis: null, note: 'not enough history' };
+  if (oldest === undefined || now - ms(oldest.at)! < leastMs) return { rate: null, basis: null, note: 'not enough history' };
   const hours = (now - ms(oldest.at)!) / HOUR_MS;
   const points = current.usedPercent - oldest.usedPercent!;
   return {
@@ -168,7 +172,7 @@ export function burnRate(input: BurnInput): BurnResult {
     const left = 100 - used;
     const resetMs = ms(reading.resetsAt);
     const resetsAt = resetMs === null ? null : iso(resetMs);
-    const { rate, basis, note } = rateOf(now, { usedPercent: used, resetsAt }, input.history.filter((h) => h.account === name));
+    const { rate, basis, note } = rateOf(now, { usedPercent: used, resetsAt }, input.history.filter((h) => h.account === name), (input.lookBackHours ?? LOOK_BACK_HOURS) * HOUR_MS, (input.leastHistoryHours ?? LEAST_HISTORY_HOURS) * HOUR_MS);
     let hoursLeft: number | null = null;
     let runOutAt: string | null = null;
     let shortByHours: number | null = null;

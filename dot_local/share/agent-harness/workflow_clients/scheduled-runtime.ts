@@ -31,6 +31,16 @@ function runCommandResult(bin: string, args: string[], opts: { timeout: number; 
   });
 }
 
+// A model-free check of the steward-checks folder dotfiles deploys (personal profile), and how it is run. STEWARD_CHECKS_DIR and STEWARD_NODE_BIN replace the folder and node (the tests).
+function stewardCheckPath(script: string): string {
+  return path.join(process.env.STEWARD_CHECKS_DIR || path.join(os.homedir(), ".local/share/steward-checks"), script);
+}
+function runStewardCheck(script: string, args: string[], opts: { timeout: number; input: string }) {
+  const shim = path.join(os.homedir(), ".local/share/mise/shims/node");
+  const node = process.env.STEWARD_NODE_BIN || (fs.existsSync(shim) ? shim : "node");
+  return runCommandResult(node, ["--experimental-strip-types", "--disable-warning=ExperimentalWarning", script, ...args], { ...opts, cwd: path.dirname(script), env: { ...process.env, PATH: checkPath() } });
+}
+
 const lastLineOf = (text: string): string => text.split("\n").map((l) => l.trim()).filter(Boolean).pop() ?? "";
 function readLines(file: string): string[] {
   return fs.readFileSync(file, "utf8").split("\n").filter((line) => line.trim());
@@ -40,4 +50,4 @@ function rowTime(row: Record<string, unknown>): number {
   return Date.parse(String(row.utc ?? ""));
 }
 
-export { LOG_PATH, DAY_MS, DAILY_SLACK_MS, appendWorkflowLog, checkPath, runCommandResult, lastLineOf, readLines, rowTime };
+export { LOG_PATH, DAY_MS, DAILY_SLACK_MS, appendWorkflowLog, checkPath, runCommandResult, stewardCheckPath, runStewardCheck, lastLineOf, readLines, rowTime };

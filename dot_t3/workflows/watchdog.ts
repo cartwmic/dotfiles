@@ -9,6 +9,7 @@ import { scheduleApprovalNow, approvalSkipDetail, stewardHostname, readWatchdogE
 import { LOG_PATH, appendWorkflowLog, checkPath, runCommandResult } from "../../.local/share/agent-harness/workflow_clients/scheduled-runtime.ts";
 import type { Candidates, MergeFacts, MergeGap } from "../../.local/share/agent-harness/workflow_clients/watchdog-scan.ts";
 import { candidateCountOf, dropUntold, markMergeGapTold, mergeGapDue, mergeGapLine, noteTold, readJsonlRows, scanCandidates as scanSystem, scanThreadsProof as scanProof, judgeQuiet, quietSteps, quietStepOf, watchdogNow, watchdogPaths as resolvePaths, deliverNotice, pendingAsks, trackGatesNow, scanOwnIncompleteApproval, summarizeCandidates, runTriage, runText, noticeCuts } from "../../.local/share/agent-harness/workflow_clients/watchdog-scan.ts";
+import { warnAllowances } from "../../.local/share/agent-harness/workflow_clients/allowance-warning.ts";
 
 const { workflow, step, every } = T3;
 const SCAN_DETAIL_MAX = 4000;
@@ -214,11 +215,22 @@ workflow(
   "watchdog-hourly",
   {
     version: 1,
-    payload: Schema.Struct({ proof: Schema.optionalKey(Schema.Struct({ t3Db: Schema.String, alertedPath: Schema.String })) }),
+    // `allowanceTest`: send one allowance message marked as a test, and do nothing else (docs/allowance-warning.md).
+    payload: Schema.Struct({ proof: Schema.optionalKey(Schema.Struct({ t3Db: Schema.String, alertedPath: Schema.String })), allowanceTest: Schema.optionalKey(Schema.Boolean) }),
     returns: Schema.Struct({ outcome: Schema.String, errorsLastHour: Schema.Number, candidateCount: Schema.Number, triage: Schema.String }),
     triggers: [every("10 minutes")],
   },
-  Effect.fn(function* (payload: { proof?: { t3Db: string; alertedPath: string } }) {
+  Effect.fn(function* (payload: { proof?: { t3Db: string; alertedPath: string }; allowanceTest?: boolean }) {
+    if (payload?.allowanceTest) {
+      const test = yield* step(
+        "test-allowance-warning",
+        { returns: Schema.Struct({ outcome: Schema.String }) },
+        Effect.gen(function* () {
+          return { outcome: yield* Effect.promise(() => warnAllowances(watchdogNow(), true)) };
+        }),
+      );
+      return { outcome: `allowance-test:${test.outcome}`, errorsLastHour: 0, candidateCount: 0, triage: "skipped" };
+    }
     const check = yield* step(
       "scan-recent-logs",
       {
@@ -329,6 +341,7 @@ workflow(
           quietToJudge: found.quietToJudge,
           candidateCount,
         }, SCAN_DETAIL_MAX);
+        yield* Effect.promise(() => warnAllowances(watchdogNow()));
         return {
           enabled: true,
           errorsLastHour: found.agentCheckErrors,

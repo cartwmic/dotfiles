@@ -17,7 +17,6 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 REPORT = REPO / "dot_local/share/mistakes-report"
 sys.path.insert(0, str(REPORT))
-import copy_landing_log as cll  # noqa: E402
 import mistakes_report as mr  # noqa: E402
 import process_week as pw  # noqa: E402
 
@@ -117,11 +116,13 @@ def with_ids(rows):
     return [{**r, **{k: "%032x" % int.from_bytes(r[k].encode(), "big") for k in ("run", "change_id")}} for r in rows]
 
 
-def sent_copy(rows):
-    """What copy_landing_log.py sends of these rows."""
-    kept, dropped = cll.build([json.dumps(r) for r in with_ids(rows)])
-    assert (len(kept), dropped) == (len(rows), 0)
-    return kept
+# The fields that README.md, "Two machines", lists for the landing log. A copy of it may hold no other.
+COPIED = ("ts", "action", "stage", "outcome", "run", "change_id", "repo", "prs", "pr", "duration_ms", "merge_sha", "card", "failed_stage", "id", "round", "cost_usd", "positive")
+
+
+def cut_down(rows):
+    """These rows as a cut-down copy holds them: the reason of an override is only said to be there."""
+    return [{**{k: r[k] for k in COPIED if k in r}, **({"reason": "given"} if r["action"] == "owner-override" else {})} for r in with_ids(rows)]
 
 
 def write_logs(root, logs, clock=None):
@@ -943,7 +944,7 @@ class TwoMachinesTest(unittest.TestCase):
         hint = review(at(2), "checked", "v1", 7, stage="hint", cost_usd=0.5, positive=True)
         flag = land(at(2), "flag", "checked", "r1", 7, pr=7, cost_usd=0.25)
         full = [*old, hint, flag, flag, land(at(1), "result", "refused", "r1", 7, failed_stage="load")]                              # two equal calls in one file are two
-        for pod, copy in ((with_ids(full), sent_copy(full)), (sent_copy(full), with_ids(full))):
+        for pod, copy in ((with_ids(full), cut_down(full)), (cut_down(full), with_ids(full))):
             p = section({"land": pod}, copy={"land": copy})[0]
             row = rail(p, "land-flagger")
             self.assertEqual((row["flagged"]["this"], row["cost"]["this"], change(p, "Tries at landing that were refused")["this"]), (pw.cell(1), pw.cell("$1.00"), pw.cell(1)))
@@ -987,10 +988,10 @@ class TwoMachinesTest(unittest.TestCase):
         self.assertNotIn("stash", [n for n, _ in p["proposed"]])              # omarchy may have caught some: no proposal from half the picture
         self.assertIn("omarchy: not read", html)
 
-    def test_the_copy_that_is_sent_gives_the_same_numbers_as_the_full_log(self):
+    def test_a_cut_down_copy_gives_the_same_numbers_as_the_full_log(self):
         whole, _ = section(full_logs())
         own = {k: v for k, v in full_logs().items() if k != "land"}
-        p, _ = section(own, copy={**own, "land": sent_copy(full_logs()["land"])})
+        p, _ = section(own, copy={**own, "land": cut_down(full_logs()["land"])})
         for label in ("PRs merged by land", "PRs merged by the owner's override", "Review rounds per merged PR", "Time to merge", "Tries at landing that were refused", "— " + pw.STAGES["review"]):
             self.assertEqual([change(p, label)[w]["value"] for w in ("this", "last")], [change(whole, label)[w]["value"] for w in ("this", "last")], label)
         for part in ("flagged", "cost"):

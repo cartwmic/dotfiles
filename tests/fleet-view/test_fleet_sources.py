@@ -192,7 +192,8 @@ class FleetSourcesPure(unittest.TestCase):
         # Where each file names its outcome: the call, and which argument it is. ask-owner.ts writes rows for whichever workflow uses it.
         writers = {flows / "watchdog.ts": {"appendWorkflowLog": 1}, flows / "stewards.ts": {"appendWorkflowLog": 1},
                    clients / "watchdog-scan.ts": {"appendWorkflowLog": 1, "log": 0},
-                   clients / "stalled-items.ts": {"openRow": 2, "log": 1, "row": 0}, clients / "ask-owner.ts": {"row": 0}}
+                   clients / "stalled-items.ts": {"openRow": 2, "log": 1, "row": 0}, clients / "ask-owner.ts": {"row": 0},
+                   clients / "allowance-warning.ts": {"row": 0}}
         # These write under a workflow name of their own, or only define the writer.
         others = {flows / name for name in ("coordinator-clear.ts", "decision.ts", "land.ts", "review.ts", "vouch.ts")} | {clients / "scheduled-runtime.ts"}
         calls = re.compile(r"\b(?:appendWorkflowLog|appendWorkflowRow|safeWorkflowRow|makeAskOwner)\(")
