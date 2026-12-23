@@ -1,144 +1,112 @@
 #!/usr/bin/env python3
-"""fleet-view: one short list of what is moving in T3 Code right now, from the ask to its close. No model, no stored state.
+"""fleet-view: the owner's check-in. One phone screen: what needs you, what is new, what is stuck, what comes next. No model.
 
-usage: fleet-view [--door NAME] [--needs-you-above] [--gate-measures] [--all]
+usage: fleet-view                      screen one: at most 30 lines of 40 characters
+       fleet-view --more               screen two: the rest of what waits for you, and what the one number of screen one is made of
+       fleet-view --more NAME          one group, one part (stuck, new, next, notes ...) or one numbered item (3, 3-8), in full
+       fleet-view --item N             for Main: item N in full, its exact choices and the command that sends the answer
+       fleet-view --gate-measures      the live counts about gates and cards (docs/gate-mover-run-b.md)
 
-It reads T3 through read-only statev2.sqlite, actions.jsonl receipts and open-items (the gate command, below), and prints Markdown in five parts,
-in this order (the output contract):
+The rules of the text
+  - No sentence is made up or cut. A sentence is shown when somebody wrote it and it passes plain_sentence.is_plain; else the thing is counted
+    as having no plain description. The only words of this script are the headings, the labels and the frames around counted facts.
+  - Needs you: every open card, and every open gate whose mover is the owner or nobody (section_for). With a plain sentence and a plain
+    recommendation it can be shown; the others are one line per kind. The numbers run on over both.
+  - New for you: the line `New for you: <sentence>` in the description of a pull request merged in the last 24 hours, read from GitHub (the
+    merge step's own log misses merges made another way). Merged does not mean installed.
+  - Stuck: a lead thread idle for over 4 h that gave no reason (an `Idle:` line in its last message is one); an agent's gate open for over 4 h;
+    a paused job over 12 h old; an open pull request that is not a draft and has not moved for 24 h; a question that reached nobody.
+  - Next: open pull requests whose `Intent:` is a request the owner approved, with the first line of that request.
+  - Everything else is counted in "Not shown", which is the sum of the lines under it on screen two.
+  - A source that cannot be read is named, and what depends on it says "not known" or "at least N", never 0.
 
-  1. Needs you        every gate or card that is yours, oldest first, each once: an owner gate, a gate with no mover row, or a decision
-                      card that no owner gate folds onto. One line each (the line formats below). The inbox-off notice (a decision sent
-                      to Main while the inbox was off) also sits here, as a notice with no count.
-  2. Waiting          agent gates up to 4 h old, and paused runs up to 12 h old, oldest first.
-  3. Stuck            agent gates over 4 h, paused runs over 12 h, and gates whose mover is unknown (the gate table is missing). An
-                      agent gate or paused run with no usable time is stuck too.
-                      Stuck also says `Gate table missing: <path>` when open-items reported that, and when `open-items --json` failed it
-                      says `Main's list failed: <error>` and lists every open question T3 gives, so nothing is hidden.
-  4. Open             lead threads that are not settled, newest activity first. The heading counts as active in the last day each lead
-                      that was updated in the last 24 h or has an active run reporting to it.
-  5. Reporting to the Coordinator, then Closed, last 24 h (unchanged).
+Each screen one is saved before it is printed, for the thread that asked (T3CODE_THREAD_ID, else `cli`). --more and --item read only that
+file, so a number always means the list that was shown. If it cannot be saved, nothing is printed.
 
-Each gate, card and paused run is one row in exactly one of the three sections, so it prints once. A paused run is dropped when an
-open gate has its run id, or when an open card's item is the key of the run's paused-run item. A card folds onto its gate's line
-(`(card <runId>)`) only when the gate is in this list and its mover is `owner` or none; a card with any other match stays a card row.
-Folds come from `folded_cards` in open-items --json when that is set, else from one `open-items --match` per other card. No fold is
-made while the gate table is missing.
+Sources: `open-items --json`; T3's statev2.sqlite, read-only; `gh search prs`; coordinator/actions.jsonl (refused merges) and intents/;
+agent-ops/workflows.jsonl (alerts) and open-items.json (how long a job has been paused); STATE.md (the Coordinator's notes, never changed here).
 
-Line formats (a handle is the bracketed token; the duplicate check counts handles):
-  Needs you:  [<runId>:<name>] <question> — rec: <recommendation>[; also: <also>] — <links>[ (card <cardRunId>)]
-              [card <runId>] <question> — rec: … — <links>
-              <question> is the first line of the title, cut to 160 characters. No recommendation: `rec: none`.
-              Links are the URLs open-items gives, joined by ` · `. No link: `page: not given` for a page-backed gate, else `no link`.
-  Waiting:    [<runId>:<name>] waiting on <thread title>            (an agent gate)
-              [<runId>] waiting on <owner> until <time>            (a paused run; the time is its start plus 12 h)
-  Stuck:      [<runId>:<name>] <question> — mover unknown
-              [<runId>:<name>] waiting on <thread> — age …, over 4 h
-              [<runId>] waiting on <owner> — stuck, age …, over 12 h
+Environment: FLEET_VIEW_T3_DB, FLEET_VIEW_OPEN_ITEMS (command), GATE_MOVERS_PATH, FLEET_VIEW_STATE (agent-ops folder), FLEET_VIEW_COORDINATOR_DIR,
+FLEET_VIEW_STATE_MD, FLEET_VIEW_LOG, FLEET_VIEW_HQ_ROOT, FLEET_VIEW_NOW (clock, ISO 8601 UTC).
 
---needs-you-above (for the general check-in, only after `open-items` printed its list, exit 0 or 2): Needs you is one pointer line,
-and the unknown-mover gates in Stuck are one pointer line, so no handle prints twice. Waiting, the over-age agent gates, the paused
-runs, and the table path stay. If fleet view's own `open-items --json` read failed, the flag is ignored and the full list prints.
+Log: one JSON line per call in agent-ops/fleet.jsonl, never with a title or a message: utc, id, action, thread, outcome (`ok`, `partial` when a
+source failed, `failed`, `usage-error`), duration_ms, and errors {source: why}.
+  check-in       lines, needs, needs_no_recommendation, needs_no_plain, new, stuck, next, finished, finished_no_line, left_out, left_out_no_plain,
+                 groups {key: count}, leads_outside_hq, db_ms
+  more           check_in (the id of the check-in it belongs to), name (null for screen two itself). For the Coordinator's notes also `notes`, the
+                 ids of the notes, written only after they were printed: coordinator-clear removes no other note.
+  item           check_in
+  gate-measures  the gate_* counts below
 
---gate-measures: prints the live gate counts (missed, oldest age, unmapped, duplicate lines, table missing, and this view's own
-duplicate handles) from the same reads as a plain run, writes one fleet.jsonl row with door `gate-measures`, and exits 0 when every
-read succeeded, else 1.
+The measures, over the last 20 check-ins of a thread:
+  jq -s '[.[] | select(.thread == "ID")] as $r | [$r[] | select(.action == "check-in" and .outcome != "failed")][-20:] as $c
+    | {longest: ([$c[].lines] | max), no_line: (([$c[].finished_no_line // 0] | add) / ([[$c[].finished // 0] | add, 1] | max)),
+       asked_more: ([$c[].id as $i | select(any($r[]; .action == "more" and .check_in == $i))] | length)}' fleet.jsonl
+Change course when longest is over 30, no_line is over 0.1, or asked_more is over 10 of 20.
 
-open-items (FLEET_VIEW_OPEN_ITEMS, else the sibling command, else on PATH): `--json` exit 0 ok; exit 2 means the gate table is missing:
-the entries are still printed and the path is read from stderr ("open-items: Gate table missing: <path>"). Any other exit, or bad JSON,
-is a failed `--json` read. `--match` (one card on stdin) is run only when the table is present; a failed call leaves the card unfolded
-and counts in gate_fold_errors. `--measures --json` exit 0 or 2 is ok; anything else is a failed read.
+Gate counts (null when the read behind one failed, never 0):
+  gate_missed, gate_missed_max_age_h   owner gates the gate table misses, and the age of the oldest
+  gate_unmapped                        log rows with no mover plus open gates with no table row
+  gate_duplicates                      open-items' own duplicates plus gate_duplicates_top_block
+  gate_duplicates_top_block            gates and cards that belong to more than one row
+  needs_you_dupes                      rows that need the owner and share a gate, card or item with another
+  gate_table_missing, gate_measures_error, gate_fold_errors, card_item_duplicates, workflow_rows_24h, gates_cleared_24h, gates_cleared_median_age_ms
 
-Fail-closed rules: a failed read logs null, never 0 (see the field table). A failed `--json` read lists every question T3 gives under
-Stuck. A failed `--measures` read leaves the gate counts null. The outcome is `partial` when any read failed.
-
-The cut rule (Open and Closed): a lead's words are the first paragraph of the last message (up to its first blank line). A lead's
-`Idle:` line gives its reason on its header. A thread title or run detail is cut at 160 or 80 characters, with an ellipsis. A link is
-never split. At most 800 characters of a lead's words is printed whole. Longer: cut after the last full sentence that ends within 800
-characters, then ` (more in the thread)`.
-
-fleet_sources classifies top-level agent threads across projects, excluding the pinned Coordinator and registered stewards.
-Leads idle over 24 hours with no open PR or active work are grouped as parked unless --all is given. A run joins a thread
-through its resolve-thread step. The Plane key comes from agent-ops/change-runs/<run id>.json. Merges and refusals come
-from terminal land and owner-override receipts in coordinator/actions.jsonl. An unresolved refusal stays on its open PR
-even when the refusal predates the 24-hour counts. A record stamped after the observation time is left out of every
-last-24-hours figure, and such a receipt never clears a refusal; one stamped exactly at that time counts. A merge or override
-without its evidence (the full merge hash, and for an override its card and reason) counts as no merge: one line under Closed says
-how many were ignored.
-
-open-items.json (in the agent-ops folder; written by the watchdog's stall ladder, read here, never written) is read for the paused-run
-items and the finished-lead items, joined by run id or thread id. A file that cannot be read, or is not the v1 shape, is rejected as a
-whole: one notice line says so and the rest of the list prints.
-
-Environment: FLEET_VIEW_T3_DB (SQLite path), FLEET_VIEW_OPEN_ITEMS (open-items command), GATE_MOVERS_PATH (table path),
-FLEET_VIEW_STATE (agent-ops folder), FLEET_VIEW_COORDINATOR_DIR (receipt folder), FLEET_VIEW_LOG (log file),
-FLEET_VIEW_HQ_ROOT (Coordinator workspace path), FLEET_VIEW_NOW (clock, ISO 8601 UTC).
-
-Log: one JSON line per call in $XDG_STATE_HOME/agent-ops/fleet.jsonl (default ~/.local/state/agent-ops/): utc, id, action (`fleet-view`),
-door, outcome (`ok`, `partial` when any read failed, `failed`, `usage-error` for bad arguments), duration_ms, needs_you, waiting, stuck, open, open_idle_48h,
-needs_you_above (effective pointer mode), open_ids (all open lead IDs including parked), closed_ids (last 24 h),
-coordinator_runs, leads_outside_hq, parked_count, parked_ids (parked thread IDs, also with --all),
-parked_oldest_s (oldest parked age in whole seconds, null when none),
-source (sqlite), db_ms, show_all, closed_24h, merged_24h, refused_24h,
-ignored_24h (merge and override results without their evidence; all three null when actions.jsonl could not be read),
-displayed_merges (one {change_id, run, action} per printed receipt, plus repo, prs, ts, outcome, merge_sha, failed_stage and
-reason_sha256, a fingerprint, when it has neither ID), displayed_refusals (one per printed
-PR suffix: the same receipt fields plus repo, pr and failed_stage), and the error for a failure. Both displayed lists are empty for --gate-measures. Gate fields:
-  gate_missed          int    open-items --measures: owner gates Main's list misses
-  gate_missed_max_age_h float  the oldest of those, in hours
-  gate_unmapped        int    unmapped rows: log rows with no mover plus open gates with no table row
-  gate_duplicates      int    open-items' own duplicate lines plus this view's top-block duplicates (null if either read failed)
-  gate_duplicates_top_block int  handles printed on more than one top-block line (null if `open-items --json` failed)
-  gate_table_missing   bool   the table is missing (measures or --json exit 2); null when both reads failed
-  gate_measures_error  string the failed reads' errors, joined by `; `; null when both read fine
-  gate_fold_errors    int    failed `--match` calls (never null)
-  card_item_duplicates int   open cards beyond the first on each item, from open-items --json: two cards on one item give 1. Blank or missing
-                              items never count (null if `open-items --json` failed)
-  open_items (its item count), open_items_unmatched_paused, open_items_orphan (when open-items.json reads cleanly), and open_items_error
-  (when it cannot be read). Both modes record and print actions_error when actions.jsonl cannot be read, coordinator_error when
-  coordinator-thread-id is damaged, stewards_error when steward-threads.json or one of its entries is, and plane_keys_error naming
-  the runs whose change-runs file is. A missing file is no error for the last three. threads_error counts and
-  names at most three of the T3 thread rows whose data could not be decoded; the list says so too, because a lead may be missing
-  from it. unreadable_thread_ids then holds the ID of every such row.
-A usage-error row has utc, id, action, outcome, duration_ms and the error (an unrecognized argument is not repeated); door and show_all are null because nothing was parsed.
-Course-change checks, from these fields and utc: gate_missed_max_age_h at 12 or more in the first 7 days; gate_duplicates_top_block above 0
-after day 3; any gate_unmapped above 0; card_item_duplicates above 0 for more than one scan; any `null` in a gate field. The old open_items checks are unchanged. Never a title or message text.
-A failure to write the log never changes the outcome.
-Exit 0 printed the list, 1 the SQLite source could not be read (nothing but the error is
-printed), 2 bad arguments. With --gate-measures: 0 when every read succeeded, else 1.
+Exit 0 printed; 1 nothing usable was printed (with --gate-measures: a read failed); 2 bad arguments, or a name that matches nothing.
 """
 import argparse
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 import json
 import os
+from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta, timezone
-from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "share/agent-harness/workflow_clients"))
 try:
     import fleet_sources as fs
+    from plain_sentence import first_sentence, is_plain
 except ImportError as error:
     fs = None
     SOURCE_ERROR = str(error)
 
-PLANE_ITEM_URL = "https://plane.internal.cartwmic.com/personal/browse/%s/"
-QUOTE_CHARS = 160
-MORE = " (more in the thread)"
-IDLE_PREFIX = "Idle:"  # the line a lead ends its last message with when it stops on purpose (case sensitive, at the start of the line)
-IDLE_REASON_AFTER = timedelta(hours=1)  # an idle lead with no Idle: line shows NO_REASON after this long
-NO_REASON = "no idle reason given"
-IDLE_FLAG = timedelta(hours=48)
+WIDTH, SCREEN = 40, 30  # one phone screen: characters in a line, lines
 WINDOW = timedelta(hours=24)
-NEWEST_MERGES = 5
+SILENT_LIMIT = timedelta(hours=4)  # a lead that stopped without a reason is stuck after this long
+AGENT_GATE_LIMIT = timedelta(hours=4)  # an agent gate waits this long before it is stuck
+PAUSED_LIMIT = timedelta(hours=12)  # a paused run waits this long before it is stuck
+READY_LIMIT = timedelta(hours=24)  # a pull request that is ready and does not move is stuck after this long
 OPEN_ITEMS_TIMEOUT_SECONDS = 60
+GH_TIMEOUT_SECONDS = 60
+GH_LIMIT = 1000  # the most `gh search prs` gives
+KINDS = ("question", "request", "alert")
+ALERT_GATES = ("watchdog", "steward-flag")  # gates opened by a check, with a machine label as their title
+
+# What the text says about a source that failed, and what it does to the numbers of each part.
+UNKNOWN, AT_LEAST = "not known", "at least"
+UNREAD = {
+    "open_items": ("questions and requests", {"needs": UNKNOWN, "stuck": AT_LEAST}),
+    "gate_table": ("who must answer each alert", {"needs": AT_LEAST}),
+    "merged": ("finished changes", {"new": UNKNOWN}),
+    "opened": ("changes being built", {"stuck": AT_LEAST, "next": UNKNOWN}),
+    "threads": ("threads and jobs", {"stuck": AT_LEAST, "next": UNKNOWN}),
+    "some_threads": ("some threads", {"stuck": AT_LEAST}),
+    "standing": ("which threads are the standing agents'", {}),
+    "actions": ("refused merges", {}),
+    "workflows": ("alerts", {}),
+    "notes": ("notes from the Coordinator", {}),
+    "paused_since": ("how long jobs were paused", {}),
+}
 
 
 class Failure(Exception):
-    """T3 could not be read: exit 1."""
+    """Nothing usable can be printed: exit 1."""
 
 
 class Parser(argparse.ArgumentParser):
@@ -154,61 +122,53 @@ class Parser(argparse.ArgumentParser):
 # ---- the pure half: records in, text and counts out -------------------------------------------------------------------------
 
 
-def one_line(text, limit=QUOTE_CHARS):
-    """The text on one line, cut to `limit` characters. A cut never lands inside a link: the list keeps the whole link or none of it."""
-    flat = " ".join(str(text or "").split())
-    if len(flat) <= limit:
-        return flat
-    cut = limit - 1
-    start = flat.rfind(" ", 0, cut) + 1
-    end = flat.find(" ", cut)
-    end = len(flat) if end < 0 else end
-    if start < cut < end and "://" in flat[start:end]:
-        cut = start or end
-    kept = flat[:cut].rstrip()
-    return kept + "…" if len(kept) < len(flat) else kept
+def flat(text):
+    return " ".join(str(text or "").split())
 
 
-def idle_line(text):
-    """A lead's last message split at its `Idle:` line: (the reason, the text without that line). The line is the last one that starts with
-    `Idle:` at the start of a line (case sensitive). The reason is folded onto one line and never cut; None when the line has none. With no
-    such line: (None, the text as given)."""
-    lines = str(text or "").split("\n")
-    marks = [n for n, line in enumerate(lines) if line.startswith(IDLE_PREFIX)]
-    if not marks:
-        return None, "\n".join(lines)
-    at = marks[-1]
-    reason = " ".join(lines[at][len(IDLE_PREFIX) :].split()) or None
-    return reason, "\n".join(lines[:at] + lines[at + 1 :])
+def one_line(text, limit):
+    """For error text only: the text on one line, cut to `limit` characters."""
+    line = flat(text)
+    return line if len(line) <= limit else line[: limit - 1].rstrip() + "…"
 
 
-def lead_quote(text):
-    """A lead's last words as its quote: the `Idle:` line is left out (the header shows its reason), then the first paragraph."""
-    return fs.first_paragraph(idle_line(text)[1], MORE)
+def phone_lines(lines):
+    """How many lines of WIDTH characters the text takes, broken at spaces as `fold -s` does."""
+    count = 0
+    for line in lines:
+        line = line.rstrip()
+        count += 1
+        while len(line) > WIDTH:
+            line = line[line.rfind(" ", 0, WIDTH) + 1 or WIDTH :]
+            count += 1
+    return count
 
 
-def idle_state(thread):
-    """The `idle` state of thread_state: not working, not waiting on an answer or a thread wait, and no helper or background task pending."""
-    return fs.is_idle_thread(thread)
+def markdown(lines):
+    """The lines as Markdown that keeps every line break: two spaces end each line that has another one right under it."""
+    after = lines[1:] + [""]
+    return "\n".join(line + "  " if line and below else line for line, below in zip(lines, after)) + "\n"
 
 
-def idle_reason(thread, text, now):
-    """What a lead's line shows after its idle age. `text` None means T3 did not give the last message, so nothing is said about it. A working
-    lead, or one waiting on a helper or background task, shows nothing. Otherwise: its `Idle:` line's reason in full; an idle lead idle for
-    over an hour with no such line shows NO_REASON; anything else shows nothing."""
-    if text is None or thread.get("status") in fs.WORKING_STATUSES or thread.get("pendingBackgroundTasks"):
-        return ""
-    reason = idle_line(text)[0]
-    if reason:
-        return reason
-    updated = fs.parse_time(thread.get("updatedAt"))
-    if idle_state(thread) and updated and now - updated > IDLE_REASON_AFTER:
-        return NO_REASON
-    return ""
+def many(n, one, more=None):
+    return "%d %s" % (n, one if n == 1 else more or one + "s")
+
+
+def ago(age):
+    hours = age.total_seconds() / 3600
+    if hours < 1:
+        return "less than an hour"
+    return many(round(hours / 24), "day") if hours >= 36 else many(round(hours), "hour")
+
+
+def oldest(times, now):
+    """The age of the oldest of these times, or None when none of them reads."""
+    known = [t for t in times if t is not None]
+    return ago(now - min(known)) if known else None
 
 
 def link(label, url):
-    safe = str(label).replace("[", "(").replace("]", ")")
+    safe = flat(label).replace("[", "(").replace("]", ")")
     return "[%s](%s)" % (safe, url) if url else safe
 
 
@@ -216,55 +176,6 @@ def run_name(run):
     title = str(run.get("title") or run.get("runId") or "")
     workflow = str(run.get("workflow") or "")
     return title[len(workflow) + 1 :] if workflow and title.startswith(workflow + " ") else title
-
-
-def thread_state(thread, now):
-    status = thread.get("status")
-    pending = thread.get("pendingBackgroundTasks") or []
-    if status == "waiting" or thread.get("blockedOnThreadWait"):
-        return "waiting"
-    if status in fs.WORKING_STATUSES:
-        return "working"
-    if pending:
-        return "waiting on a %s" % ("helper" if pending[0].get("kind") == "agent" else "background " + str(pending[0].get("kind") or "task"))
-    updated = fs.parse_time(thread.get("updatedAt"))
-    idle = "idle %s" % fs.span(now - updated) if updated else "idle"
-    return idle if status == "completed" else "%s, %s" % (status, idle)
-
-
-def format_refusal_note(ref):
-    """A land refusal as an inline suffix for an open PR: the reason, cut like a lead's quote so its links and findings stay readable."""
-    if not isinstance(ref, dict):
-        return ""
-    stage = ref.get("failed_stage") or "land"
-    why = fs.refusal_reason(ref)
-    return " (land refused at %s%s)" % (stage, ": " + why if why else "")
-
-
-def pull_requests(thread, refusals):
-    """A lead's open pull requests as links (with latest repo-qualified land refusal reason if known); else bare count."""
-    found, displayed = [], []
-    for p in thread.get("pullRequests") or []:
-        if p.get("state") == "open" and p.get("number"):
-            num = p["number"]
-            item = link("#%s" % num, p.get("url"))
-            repo = p.get("repository") or ""
-            ref = refusals.get((repo, num)) if (refusals and repo) else None
-            if ref:
-                item += format_refusal_note(ref)
-                displayed.append({**fs.receipt_ids(ref), "repo": repo, "pr": num, "failed_stage": ref["failed_stage"]})
-            found.append(item)
-    if found:
-        return "open PR%s %s" % ("" if len(found) == 1 else "s", ", ".join(found)), displayed
-    count = thread.get("openPullRequestCount") or 0
-    return ("%d open PR%s" % (count, "" if count == 1 else "s") if count else ""), displayed
-
-
-def run_line(run, keys):
-    key = keys.get(run.get("runId"))
-    plane = " (%s)" % link(key, PLANE_ITEM_URL % key) if key else ""
-    step = one_line(run.get("detail") or run.get("status"), 80)
-    return "%s%s: %s" % (run_name(run), plane, step)
 
 
 def parse_open_items(raw):
@@ -308,31 +219,6 @@ def match_open_item(items, kind, run_id):
     return min(found, key=open_item_order) if found else None
 
 
-def finished_lead(items, thread_id):
-    """Whether open-items.json holds this lead thread as finished (its key is the thread id)."""
-    item = items.get(thread_id)
-    return item is not None and item.get("kind") == "finished-lead"
-
-
-def owner_label(owner, by_id, coordinator):
-    """An item's owner in words: the Coordinator, a lead's linked title, or the raw id when T3 did not give that thread (no read for it)."""
-    text = one_line(owner, 120)
-    if not text:
-        return "unknown"
-    if text in ("coordinator", coordinator):
-        return "Coordinator"
-    thread = by_id.get(text)
-    if thread:
-        return link(thread.get("title") or text, thread.get("link"))
-    return text
-
-
-AGENT_GATE_LIMIT = timedelta(hours=4)  # an agent gate waits this long before it is Stuck
-PAUSED_LIMIT = timedelta(hours=12)  # a paused run waits this long before it is Stuck
-EPOCH = datetime(1, 1, 1, tzinfo=timezone.utc)
-UNKNOWN_MOVER_NOTE = "%d gate%s with mover unknown: listed above by open-items"
-
-
 def entry_ts(entry):
     """When a row started waiting. A gate or card: its askedAt. A paused run: its paused-run item's firstSeen, else its startedAt. None when it does not read."""
     if entry["kind"] == "paused":
@@ -361,7 +247,7 @@ def section_for(entry, now):
 
 
 def summary_entries(oi_entries, folds, paused, open_items, now):
-    """Every open gate, card and paused run, once, each with its `section`. `folds` {card run id: gate key} from --match or folded_cards.
+    """Every open gate, card and paused run, once, each with its `section`. `folds` {card run id: gate key}.
     A card folds onto its gate only when that gate is in oi_entries and is an owner or null-mover gate; otherwise it stays a card row.
     A paused run is dropped when an open gate has its run id, or when an open card's item is its paused-run item's key. Pure."""
     gates = {e["key"]: e for e in oi_entries if e["kind"] == "gate"}
@@ -399,314 +285,447 @@ def summary_entries(oi_entries, folds, paused, open_items, now):
     return rows
 
 
-def question_text(entry):
-    """The first line of the question, cut to 160 characters."""
-    title = entry.get("question")
-    first = title.strip().splitlines()[0] if isinstance(title, str) and title.strip() else ""
-    return one_line(first, 160) or "(no question text)"
-
-
-def link_text(entry):
-    urls = [l["url"] for l in entry.get("links") or [] if isinstance(l, dict) and isinstance(l.get("url"), str) and l["url"]]
-    if urls:
-        return " · ".join(urls)
-    return "page: not given" if entry.get("pageBacked") else "no link"
-
-
 def handle_of(entry):
-    """The bracketed token a line starts with, and the identity the duplicate count uses."""
+    """The identity of a gate, card or run."""
     if entry["kind"] == "card":
-        return "[card %s]" % entry["runId"], "card %s" % entry["runId"]
+        return "card %s" % entry["runId"]
     if entry["kind"] == "gate":
-        return "[%s:%s]" % (entry["runId"], entry["name"]), "%s:%s" % (entry["runId"], entry["name"])
-    return "[%s]" % entry["runId"], entry["runId"]
+        return "%s:%s" % (entry["runId"], entry["name"])
+    return entry["runId"]
 
 
-def needs_line(entry):
-    """[handle] question — rec: … [; also: …] — links [ (card id)] (a gate's folded cards). Returns (line, identities on it)."""
-    handle, identity = handle_of(entry)
-    rec = entry.get("recommendation")
-    text = "rec: %s" % (one_line(rec, 240) if isinstance(rec, str) and rec.strip() else "none")
-    also = [one_line(a.get("text"), 160) for a in entry.get("also_recommended") or [] if isinstance(a, dict) and a.get("text")]
-    if also:
-        text += "; also: " + " / ".join(also)
-    line = "%s %s — %s — %s" % (handle, question_text(entry), text, link_text(entry))
-    ids = [identity]
-    for card in entry.get("folds") or []:
-        line += " (card %s)" % card
-        ids.append("card %s" % card)
-    return line, ids
+def duplicate_counts(rows):
+    """(gates, cards and runs that belong to more than one row, rows that need the owner and share a gate, card or item with another)."""
+    def identities(row):
+        return {handle_of(row)} | ({"card %s" % card for card in row.get("folds") or []} if row["section"] == "needs" else set())
 
-
-def question_entry(question):
-    """A raw T3 question as a row, for the list that prints when `open-items --json` failed (no folding, no mover)."""
-    request = question.get("request") if isinstance(question.get("request"), dict) else {}
-    kind = "card" if question.get("kind") == "decision" or request.get("kind") == "decision" else "gate"
-    return {"kind": kind, "runId": str(question.get("runId") or ""), "name": str(question.get("name") or ""), "question": request.get("title"),
-            "recommendation": None, "also_recommended": [], "links": request.get("links") or [], "pageBacked": False, "folds": []}
-
-
-def agent_title(row, ctx):
-    """An agent gate's thread in words: run_threads[runId] through owner_label (the Coordinator included), else the gate's own thread,
-    else (thread unknown)."""
-    tid = ctx["run_threads"].get(row["runId"])
-    if tid and (tid == ctx["coordinator"] or tid in ctx["by_id"]):
-        return owner_label(tid, ctx["by_id"], ctx["coordinator"])
-    return one_line(row.get("thread")) if row.get("thread") else "(thread unknown)"
-
-
-def paused_owner(row, ctx):
-    """A paused run's owner in words: its paused-run item's owner, else its run's thread, else (thread unknown)."""
-    item_owner = (row.get("item") or {}).get("owner")
-    tid = ctx["run_threads"].get(row["runId"])
-    if item_owner:
-        return owner_label(item_owner, ctx["by_id"], ctx["coordinator"])
-    if tid:
-        return owner_label(tid, ctx["by_id"], ctx["coordinator"])
-    return "(thread unknown)"
-
-
-def top_block(rows, now, ctx, notices, table_missing, table_path, needs_you_above=False, fallback=None):
-    """The three sections, each oldest first (no time first). Returns (lines, handles that print on more than one line).
-    ctx: by_id, coordinator, run_threads. fallback: raw question rows, set when open-items --json failed."""
-    lines_on = []  # one identity set per printed line that names a gate, card or run
-
-    def oldest_first(section):
-        return sorted((r for r in rows if r["section"] == section), key=lambda r: (entry_ts(r) is not None, entry_ts(r) or EPOCH, handle_of(r)[1]))
-
-    needs, waiting, stuck = oldest_first("needs"), oldest_first("waiting"), oldest_first("stuck")
-    needs_lines = [needs_line(row) for row in needs] if fallback is None else []
-    out = ["**Needs you (%d)**" % (len(needs) if fallback is None else 0)]
-    if fallback is not None:
-        out.append("Unknown: Main's list failed, see Stuck.")
-    elif needs_you_above:
-        out.append("%d listed above by open-items." % len(needs) if needs else "Nothing.")
-    else:
-        for n, (line, ids) in enumerate(needs_lines, 1):
-            out.append("%d. %s" % (n, line))
-            lines_on.append(ids)
-        if not needs:
-            out.append("Nothing.")
-    out += notices
-    out += ["", "**Waiting (%d)**" % len(waiting)]
-    for row in waiting:
-        handle, identity = handle_of(row)
-        if row["kind"] == "gate":
-            out.append("- %s waiting on %s" % (handle, agent_title(row, ctx)))
-        else:
-            owner = paused_owner(row, ctx)
-            started = entry_ts(row)
-            until = " until %s" % (started + PAUSED_LIMIT).astimezone().strftime("%a %-d %b %H:%M") if started else ""
-            out.append("- %s waiting on %s%s" % (handle, owner, until))
-        lines_on.append({identity})
-    if not waiting:
-        out.append("Nothing.")
-    out += ["", "**Stuck (%d)**" % (len(stuck) + (len(fallback) if fallback is not None else 0))]
-    stuck_at = len(out)
-    if fallback is not None:
-        out.append("- Main's list failed: %s" % ctx["json_error"])
-        for row in fallback:
-            line, _ = needs_line(row)
-            out.append("- " + line)
-    unknown = [r for r in stuck if r["kind"] == "gate" and r.get("mover") == "unknown"]
-    if needs_you_above and unknown:
-        out.append("- " + UNKNOWN_MOVER_NOTE % (len(unknown), "" if len(unknown) == 1 else "s"))
-    for row in stuck:
-        if row in unknown and needs_you_above:
-            continue
-        handle, identity = handle_of(row)
-        if row["kind"] == "gate" and row.get("mover") == "unknown":
-            out.append("- %s %s — mover unknown" % (handle, question_text(row)))
-        else:
-            started = entry_ts(row)
-            age = "age %s, over %s h" % (fs.span(now - started), int((AGENT_GATE_LIMIT if row["kind"] == "gate" else PAUSED_LIMIT).total_seconds() // 3600)) if started else "age unknown"
-            if row["kind"] == "gate":
-                out.append("- %s waiting on %s — %s" % (handle, agent_title(row, ctx), age))
-            else:
-                out.append("- %s waiting on %s — stuck, %s" % (handle, paused_owner(row, ctx), age))
-        lines_on.append({identity})
-    if table_missing:
-        out.append("- Gate table missing: %s" % table_path)
-    if len(out) == stuck_at:
-        out.append("Nothing.")
-    counts = {}
-    for ids in lines_on:
-        for identity in ids:
-            counts[identity] = counts.get(identity, 0) + 1
-    # needs_you_dupes: Needs-you lines that share a gate key or card with another Needs-you line (the lines Michael reads, not the other sections).
-    def needs_keys(row, ids):
+    owners = Counter(identity for row in rows for identity in identities(row))
+    keyed = []
+    for row in (r for r in rows if r["section"] == "needs"):
         item = row.get("item")
-        return set(ids) | ({"item %s" % item.strip()} if isinstance(item, str) and item.strip() else set())
-    keyed = [needs_keys(row, ids) for row, (_, ids) in zip(needs, needs_lines)]
-    needs_dups = sum(1 for i, keys in enumerate(keyed) if any(keys & other for j, other in enumerate(keyed) if j != i))
-    return out, sum(1 for n in counts.values() if n > 1), needs_dups
+        keyed.append(identities(row) | ({"item %s" % item.strip()} if isinstance(item, str) and item.strip() else set()))
+    shared = sum(1 for i, keys in enumerate(keyed) if any(keys & other for j, other in enumerate(keyed) if j != i))
+    return sum(1 for n in owners.values() if n > 1), shared
 
 
-def build(data, now, needs_you_above=False, show_all=False):
-    """Render the classified SQLite rows, gate reads, and action receipts."""
-    coordinator_id = data["coordinator"]
-    actions = data["actions"]
+# --- what needs the owner
 
-    def updated(thread):
-        return fs.parse_time(thread.get("updatedAt")) or now
+CARD_KEY = re.compile(r"^\S+:\s+")  # decision-open puts "<key>: " in front of the question
+LAND_REQUEST = re.compile(r"^land-intent-[0-9a-f]{64}:\s+Approve this intent\?\s+")  # and then the request as JSON
+GENERIC_RECOMMENDATION = "Check the numbered lines"  # the same words on every older request: no recommendation of its own
 
-    open_leads = sorted(data["threads"], key=updated, reverse=True)
-    closed = data["closed_leads"]
-    by_id = {t["threadId"]: t for t in open_leads + closed}
-    by_id.update(data["other_threads"])
-    open_lead_ids = {t["threadId"] for t in open_leads}
-    keys = data.get("plane_keys", {})
-    open_items = data.get("open_items") or {}
-    said = data.get("last_messages", {})
-    active = data["active_runs"]
-    gate_read = data["gate_read"]
-    json_failed = gate_read["entries"] is None
 
-    # the top block: needs you, waiting, stuck. Each gate, card and run is one row here, so it prints once.
-    decision_ids = {r["runId"] for r in active if r.get("workflow") == "decision" and r.get("status") == "waiting"}
-    gates = [q for q in data["questions"] if q.get("runId") not in decision_ids]
-    paused = [r for r in active if r.get("status") == "paused"]
-    # on-screen sets and the unmatched count are read before any row is dropped, so a dropped row never counts as an orphan
-    on_screen_paused = {r.get("runId") for r in paused}
-    on_screen_gates = {q.get("runId") for q in gates}
-    unmatched_paused = sum(1 for r in paused if match_open_item(open_items, "paused-run", r.get("runId")) is None and r.get("workflow") != "decision")
-    rows = summary_entries(gate_read["entries"] or [], gate_read["folds"], paused, open_items, now)
-    fallback = [question_entry(q) for q in data["questions"] if isinstance(q, dict)] if json_failed else None
-    ctx = {"by_id": by_id, "coordinator": coordinator_id, "run_threads": data["run_threads"], "json_error": gate_read["json_error"]}
+def request_of(question):
+    """The request inside the question of a `land-intent-` card: {lines, exclusions, examples}, or None when there is none that reads."""
+    found = LAND_REQUEST.match(question)
+    try:
+        request, _ = json.JSONDecoder().raw_decode(question[found.end() :]) if found else (None, 0)
+    except ValueError:
+        return None
+    if not isinstance(request, dict):
+        return None
+    return {key: [flat(line) for line in request.get(key) or []] if isinstance(request.get(key), list) else [] for key in ("lines", "exclusions", "examples")}
 
-    # the join: which active runs report where
-    under = {}
-    for run in active:
-        if run.get("workflow") == "decision":
-            continue
-        # a run whose thread T3 did not give is still shown, under the key None
-        under.setdefault(data["run_threads"].get(run["runId"]), []).append(run)
-    coordinator_runs = under.get(coordinator_id, []) if coordinator_id else []
-    # a run under a settled lead is not under any open lead, so it is listed here with that lead's title, not dropped
-    elsewhere = [(tid, rs) for tid, rs in under.items() if not (tid and tid == coordinator_id) and tid not in open_lead_ids]
 
-    # 3. open
-    active_24h = sum(1 for t in open_leads if now - updated(t) <= WINDOW or under.get(t["threadId"]))
-    fresh = [t for t in open_leads if not t["parked"]]
-    folded = [t for t in open_leads if t["parked"]]
-    oldest = now - min(updated(t) for t in folded) if folded else None
-    displayed_refusals = []
-    open_lines = []
-    for thread in fresh:
-        created = fs.parse_time(thread.get("createdAt"))
-        reason = idle_reason(thread, said.get(thread["threadId"]), now)
-        facts = [thread_state(thread, now) + (" — " + reason if reason else "")]
-        if created:
-            facts.append("started %s ago" % fs.span(now - created))
-        pr_text, displayed = pull_requests(thread, actions["latest_refusal"])
-        displayed_refusals.extend(displayed)
-        if pr_text:
-            facts.append(pr_text)
-        if finished_lead(open_items, thread["threadId"]):
-            facts.append("finished, not closed")
-        entry = ["%s — %s" % (link(thread.get("title"), thread.get("link")), ", ".join(facts))]
-        entry += ["↳ " + run_line(r, keys) for r in under.get(thread["threadId"], [])]
-        quote = lead_quote(said.get(thread["threadId"]))
-        if quote:
-            entry.append("“%s”" % quote)
-        open_lines.append(entry)
-    # 5. closed in the window
-    merged = actions["merged"]
-    displayed_merges = merged[:NEWEST_MERGES]
-    # A failed read has no totals: "unknown" on screen, null in the log.
-    merged_24h, refused_24h = (None, None) if data.get("actions_error") else (len(merged), len(actions["refused"]))
-    changes = data["changes_ended"]
-    built = [r for r in changes if r.get("status") == "completed" and (r.get("result") or {}).get("outcome") == "completed"]
-
-    # a decision raised while the inbox was off went to Main chat as a message and its run ended at once: T3 cannot say whether it
-    # was answered, so it is a notice and never a count
-    sent = [r["outcome"] for r in data["decisions_ended"]]
-    notices = []
-    for outcome, where in (("off", "went to Main chat"), ("off-undelivered", "could not reach Main")):
-        n = sent.count(outcome)
-        if n:
-            notices.append(
-                "%d decision%s %s in the last 24 h while the inbox was off; check %s."
-                % (n, "" if n == 1 else "s", where, "Main for any still open" if outcome == "off" else "the Coordinator thread")
-            )
-
-    needs_you_above = needs_you_above and not json_failed
-    block, top_dups, needs_dups = top_block(rows, now, ctx, notices, gate_read["table_missing"], gate_read["table_path"], needs_you_above, fallback)
-    top_counts = {
-        "needs_you": sum(1 for r in rows if r["section"] == "needs"),
-        "waiting": sum(1 for r in rows if r["section"] == "waiting"),
-        "stuck": sum(1 for r in rows if r["section"] == "stuck") + (len(fallback) if fallback else 0),
-        "gate_duplicates_top_block": None if json_failed else top_dups,
-        "needs_you_dupes": None if json_failed else needs_dups,
-    }
-
-    counts = {
-        **top_counts,
-        "needs_you_above": needs_you_above,
-        "open": len(open_leads),
-        "open_ids": [t["threadId"] for t in open_leads],
-        "closed_ids": [t["threadId"] for t in closed],
-        "open_idle_48h": sum(1 for t in open_leads if now - updated(t) > IDLE_FLAG),
-        "coordinator_runs": len(coordinator_runs),
-        "leads_outside_hq": data["leads_outside_hq"],
-        "parked_count": len(folded),
-        "parked_ids": [t["threadId"] for t in folded],
-        "parked_oldest_s": int(oldest.total_seconds()) if oldest is not None else None,
-        "refused_24h": refused_24h,
-        "displayed_refusals": displayed_refusals,
-        "closed_24h": len(closed),
-        "merged_24h": merged_24h,
-        "ignored_24h": None if data.get("actions_error") else actions["ignored"],
-        "displayed_merges": [fs.receipt_ids(r) for r in displayed_merges],
-    }
-    if data.get("open_items_present"):
-        counts["open_items"] = len(open_items)
-        counts["open_items_unmatched_paused"] = unmatched_paused
-        counts["open_items_orphan"] = sum(
-            1
-            for item in open_items.values()
-            if (item.get("kind") == "paused-run" and item.get("runId") not in on_screen_paused)
-            or (item.get("kind") == "gate" and item.get("runId") not in on_screen_gates)
-        )
-
-    out = ["**What's moving** · %s" % now.astimezone().strftime("%a %-d %b, %H:%M"), ""]
-    out += block
-    out += ["", "**Open (%d leads, %d active in the last day)**" % (len(open_leads), active_24h)]
-    for entry in open_lines:
-        out.append("- " + entry[0])
-        out += ["  " + line for line in entry[1:]]
-    if folded and not show_all:
-        out.append("- Parked (>24h idle): %d lead%s — oldest %s; run `fleet-view --all` to list" % (len(folded), "" if len(folded) == 1 else "s", fs.span(oldest)))
+def need_of(row):
+    """One thing that waits for the owner: its kind, first sentence and first sentence of the recommendation ("" for none), and all that
+    --more and --item show of it."""
+    question, recommendation = str(row.get("question") or "").strip(), str(row.get("recommendation") or "").strip()
+    if recommendation.startswith(GENERIC_RECOMMENDATION):
+        recommendation = ""
+    kind, request = "question", None
+    if row["kind"] == "card":
+        if LAND_REQUEST.match(question):
+            kind, request = "request", request_of(question)
+            text = first_sentence((request["lines"] or [""])[0]) if request else ""
+        else:
+            question = CARD_KEY.sub("", question).removesuffix(" Recommendation: " + str(row.get("recommendation") or "").strip())
+            text = first_sentence(question)
+    elif str(row.get("name") or "").startswith(ALERT_GATES):
+        kind, text = "alert", ""
     else:
-        for t in folded:
-            reason = idle_reason(t, said.get(t["threadId"]), now)
-            mark = ", finished, not closed" if finished_lead(open_items, t["threadId"]) else ""
-            out.append("- %s — %s%s%s" % (link(t.get("title"), t.get("link")), thread_state(t, now), " — " + reason if reason else "", mark))
-    if not open_leads:
-        out.append("Nothing.")
-    out += ["", "**Reporting to the Coordinator (%d)**" % len(coordinator_runs)]
-    out += ["- " + run_line(r, keys) for r in coordinator_runs] or ["Nothing."]
-    if elsewhere:
-        out += ["", "**Reporting to another thread (%d)**" % sum(len(rs) for _, rs in elsewhere)]
-        for tid, rs in elsewhere:
-            where = by_id.get(tid) or {}
-            out += ["- %s → %s" % (run_line(r, keys), link(where.get("title") or tid or "(thread unknown)", where.get("link"))) for r in rs]
-    out += ["", "**Closed, last 24 h**"]
-    out.append(
-        "%d lead%s closed · %s merged · %s refused · %d built · %d ended without finishing"
-        % (len(closed), "" if len(closed) == 1 else "s", *("unknown" if n is None else n for n in (merged_24h, refused_24h)),
-           len(built), len(changes) - len(built))
-    )
-    if actions["ignored"]:
-        out.append(fs.format_ignored_line(actions["ignored"]))
-    for thread in closed:
-        quote = lead_quote(said.get(thread["threadId"]))
-        out.append("- %s%s" % (link(thread.get("title"), thread.get("link")), ": “%s”" % quote if quote else ""))
-    out.extend(fs.format_receipt_line(rec) for rec in displayed_merges)
-    return "\n".join(out) + "\n", counts
+        text = first_sentence((question.splitlines() or [""])[0])
+        cards = [CARD_KEY.sub("", str(card.get("question") or "")) for card in row.get("folded_cards") or [] if isinstance(card, dict)]
+        text = next((s for s in [text] + [first_sentence(card) for card in cards] if is_plain(s)), text)
+    return {
+        "kind": kind, "text": text, "rec": first_sentence(recommendation), "recommendation": recommendation, "question": question, "request": request,
+        "also": [flat(a["text"]) for a in row.get("also_recommended") or [] if isinstance(a, dict) and a.get("text")],
+        "links": [l["url"] for l in row.get("links") or [] if isinstance(l, dict) and isinstance(l.get("url"), str) and l["url"]],
+        "choices": [c if isinstance(c, dict) else {"value": c} for c in row.get("choices") or []],
+        "runId": row["runId"], "name": row.get("name") or "decision", "askedAt": row.get("askedAt"),
+    }
 
 
-# ---- the thin shell: ask T3, write the log --------------------------------------------------------------------------------
+def showable(need):
+    return is_plain(need["text"]) and is_plain(need["rec"])
+
+
+def order_needs(needs):
+    """Those that can be shown first, by kind and then age."""
+    return sorted(needs, key=lambda n: (not showable(n), KINDS.index(n["kind"]), not n["rec"], n["askedAt"] or ""))
+
+
+def number_needs(needs, shown):
+    """The numbered list for a screen that shows the first `shown`: the rest go by kind, so each kind is one run of numbers."""
+    rest = sorted(needs[shown:], key=lambda n: (KINDS.index(n["kind"]), not n["rec"], n["askedAt"] or ""))
+    return [dict(need, n=n) for n, need in enumerate(needs[:shown] + rest, 1)]
+
+
+def rest_lines(rest):
+    """One line per kind for the needs that are not shown: `3–8. 6 requests, no recommendation yet`."""
+    out = []
+    for kind in KINDS:
+        group = [n for n in rest if n["kind"] == kind]
+        if not group:
+            continue
+        first, last = group[0]["n"], group[-1]["n"]
+        with_rec = sum(1 for n in group if n["rec"])
+        if kind == "alert":
+            tail = "no plain description"
+        elif not with_rec:
+            tail = "no recommendation yet"
+        elif with_rec < len(group):
+            tail = "%d with a recommendation" % with_rec
+        else:
+            tail = "with a recommendation" if len(group) == 1 else "each with a recommendation"
+        out.append("%s. %s, %s" % (first if first == last else "%d–%d" % (first, last), many(len(group), kind), tail))
+    return out
+
+
+# --- new, stuck, next. A part's line is {text, n, items}: a sentence, how many things it stands for, and each of them in full.
+
+
+def pr_field(body, name):
+    """The value of a `Name: value` line of a pull request's description, "" when it has none."""
+    found = re.search(r"^%s:[ \t]*(.*)$" % re.escape(name), str(body or ""), re.M | re.I)
+    return found.group(1).strip() if found else ""
+
+
+def pr_link(pr):
+    return link("%s #%s" % (pr["repository"]["name"], pr["number"]), "https://github.com/%s/pull/%s" % (pr["repository"]["nameWithOwner"], pr["number"]))
+
+
+def pr_item(pr):
+    return "%s (%s)" % (flat(pr["title"]), pr_link(pr))
+
+
+def sort_merged(merged):
+    """Merged pull requests by what they say: {new: lines, nothing: items, unplain: items, tests: items, no_line: how many lack the line}."""
+    out = {"new": [], "nothing": [], "unplain": [], "tests": [], "no_line": 0}
+    for pr in sorted(merged, key=lambda p: p.get("closedAt") or "", reverse=True):
+        said = pr_field(pr["body"], "New for you")
+        sentence = first_sentence(said)
+        if pr["title"].startswith("Land #"):
+            out["tests"].append(pr_item(pr))
+        elif said.lower().rstrip(".") == "nothing new":
+            out["nothing"].append(pr_item(pr))
+        elif is_plain(sentence):
+            out["new"].append({"text": sentence, "n": 1, "items": ["%s (%s)" % (flat(said), pr_link(pr))]})
+        else:
+            out["unplain"].append(pr_item(pr))
+            out["no_line"] += not said
+    return out
+
+
+def is_ready_and_still(pr, now):
+    moved = fs.parse_time(pr.get("updatedAt"))
+    return not pr["isDraft"] and moved is not None and now - moved > READY_LIMIT
+
+
+def sort_opened(opened, approved, request_line, now):
+    """Open pull requests: {ready: stuck lines, ready_unplain: items, next: lines, next_unplain: items, building: items}.
+    `approved` holds the sha256 of each approved request; request_line(sha) gives its first line, "" when it cannot be read."""
+    out = {"ready": [], "ready_unplain": [], "next": [], "next_unplain": [], "building": []}
+    requests = {}
+    for pr in sorted(opened, key=lambda p: p.get("updatedAt") or ""):
+        if is_ready_and_still(pr, now):
+            title = flat(pr["title"])
+            if is_plain(title):
+                text = "“%s” is ready but nothing has moved for %s." % (title, ago(now - fs.parse_time(pr["updatedAt"])))
+                out["ready"].append({"text": text, "n": 1, "items": [pr_item(pr)]})
+            else:
+                out["ready_unplain"].append(pr_item(pr))
+            continue
+        found = re.match(r"[0-9a-f]{64}\b", pr_field(pr["body"], "Intent"))
+        if found and found.group(0) in approved:
+            sentence = first_sentence(request_line(found.group(0)))
+            # A request approved again after a change is a new request with the same first sentence: one line, not two.
+            requests.setdefault(sentence if is_plain(sentence) else found.group(0), []).append(pr)
+        else:
+            out["building"].append(pr_item(pr))
+    # Nearest to done first: a request with a pull request that is ready, then the one that moved last.
+    for name, prs in sorted(reversed(requests.items()), key=lambda pair: all(pr["isDraft"] for pr in pair[1])):
+        links = ", ".join(pr_link(pr) for pr in sorted(prs, key=lambda pr: pr["number"]))
+        if is_plain(name):
+            out["next"].append({"text": "Being built: " + name, "n": 1, "items": ["Being built: %s (%s)" % (name, links)]})
+        else:
+            out["next_unplain"].append("%s (%s)" % (flat(prs[0]["title"]), links))
+    return out
+
+
+def idle_reason(text):
+    """What a lead wrote after `Idle:` at the start of a line of its last message (the last such line), or ""."""
+    found = re.findall(r"^Idle:[ \t]*(.*)$", text or "", re.M)
+    return flat(found[-1]) if found else ""
+
+
+def sort_threads(db, now):
+    """Open leads: {silent: threads idle too long without a reason, working, held, quiet: items}."""
+    out = {"silent": [], "working": [], "held": [], "quiet": []}
+    for thread in db["threads"]:
+        item = link(thread["title"], thread["link"])
+        reason = idle_reason(db["last_messages"].get(thread["threadId"]))
+        if thread["parked"]:
+            out["quiet"].append(item)
+        elif not fs.is_idle_thread(thread):
+            out["working"].append(item)
+        elif reason:
+            out["held"].append("%s: %s" % (item, reason))
+        elif now - (fs.parse_time(thread["updatedAt"]) or now) > SILENT_LIMIT:
+            out["silent"].append(thread)
+        else:
+            out["working"].append(item)
+    return out
+
+
+def row_item(row, now):
+    """A gate or a paused job in full."""
+    started = entry_ts(row)
+    what = flat(row.get("question")) if row["kind"] == "gate" else flat(row.get("name"))
+    return "%s, %s (%s)" % (what or "No text", "%s old" % ago(now - started) if started else "age not known", handle_of(row))
+
+
+def stuck_lines(db, silent, rows, ready, now):
+    """What is stuck, one line per kind; a pull request that does not move has a line of its own."""
+    out = []
+
+    def add(things, items, one, more):
+        if things:
+            out.append({"text": one if len(things) == 1 else more % len(things), "n": len(things), "items": items})
+
+    lost = [d for d in db["decisions_ended"] if d["outcome"] == "off-undelivered"]
+    add(lost, [flat(d["title"]) for d in lost], "One question could not reach you in the last day.", "%d questions could not reach you in the last day.")
+    age = oldest([fs.parse_time(t["updatedAt"]) for t in silent], now)
+    add(silent, [link(t["title"], t["link"]) for t in silent], "One piece of work stopped %s ago and did not say why." % age,
+        "%%d pieces of work stopped and did not say why, the first %s ago." % age)
+    stuck = [row for row in rows if row["section"] == "stuck"]
+    agents = [r for r in stuck if r["kind"] == "gate" and r.get("mover") != "unknown"]
+    age = oldest(map(entry_ts, agents), now)
+    add(agents, [row_item(r, now) for r in agents], "One agent has not answered%s." % (" for " + age if age else ""),
+        "%%d questions wait for an agent%s." % (", the first for " + age if age else ""))
+    paused = [r for r in stuck if r["kind"] == "paused"]
+    age = oldest(map(entry_ts, paused), now)
+    add(paused, [row_item(r, now) for r in paused], "One paused job still waits%s." % (" after " + age if age else ""),
+        "%%d paused jobs still wait%s." % (", the first after " + age if age else ""))
+    nobody = [r for r in stuck if r["kind"] == "gate" and r.get("mover") == "unknown"]
+    add(nobody, [row_item(r, now) for r in nobody], "One question has nobody named to answer it.", "%d questions have nobody named to answer them.")
+    return out + ready
+
+
+def refused_item(rec):
+    prs = ", ".join("#%d" % n for n in rec["prs"])
+    return flat("%s %s, at the step %s: %s" % (rec["repo"], prs, rec["failed_stage"] or "land", first_sentence(rec["reason"]) or "no reason given"))
+
+
+def answered_item(decision):
+    key = fs.LAND_INTENT.sub(lambda m: "request " + m.group(1)[:8], decision["key"]) or flat(decision["title"])
+    return "%s: %s" % (key, decision["choice"] or decision["outcome"] or decision["status"])
+
+
+# --- the two screens. A view is {needs, parts {new, stuck, next: lines}, unplain {stuck, next: items}, groups,
+# unread: keys of UNREAD, finished and no_line: how many changes merged and how many of them lack their line}.
+
+
+def group(key, one, more, items, no_plain=False):
+    return {"key": key, "one": one, "more": more, "items": items, "count": len(items), "no_plain": no_plain}
+
+
+def gather_view(data, now):
+    """Sort every record that was read into the view. Each thing is in one place, so the numbers add up."""
+    db, entries = data["db"], data["entries"] or []
+    folds = {fold_key(card): e.get("key") for e in entries if e.get("kind") == "gate" for card in e.get("folded_cards") or [] if fold_key(card)}
+    paused = [run for run in db["active_runs"] if run["status"] == "paused"]
+    rows = summary_entries(entries, folds, paused, data["paused_since"], now)
+    gate_runs = {e.get("runId") for e in entries}
+    jobs = [run for run in db["active_runs"] if run["status"] != "paused" and run["workflow"] != "decision" and run["runId"] not in gate_runs]
+    merged = sort_merged(data["merged"])
+    opened = sort_opened(data["opened"], db["approved_intents"], data["request_line"], now)
+    threads = sort_threads(db, now)
+    chat = [d for d in db["decisions_ended"] if d["outcome"] == "off"]
+    answered = [d for d in db["decisions_ended"] if d["outcome"] not in ("off", "off-undelivered")]
+    return {
+        "needs": order_needs([need_of(row) for row in rows if row["section"] == "needs"]),
+        "parts": {"new": merged["new"], "stuck": stuck_lines(db, threads["silent"], rows, opened["ready"], now), "next": opened["next"]},
+        "unplain": {"stuck": opened["ready_unplain"], "next": opened["next_unplain"]},
+        "groups": [
+            group("finished", "finished change with no plain description yet", "finished changes with no plain description yet", merged["unplain"], True),
+            group("nothing-new", "finished change with nothing new for you", "finished changes with nothing new for you", merged["nothing"]),
+            group("building", "other change being built", "other changes being built", opened["building"]),
+            group("working", "thread working, or resting under 4 hours", "threads working, or resting under 4 hours", threads["working"]),
+            group("held", "thread waiting on purpose", "threads waiting on purpose", threads["held"]),
+            group("quiet", "thread quiet for over a day", "threads quiet for over a day", threads["quiet"]),
+            group("closed", "thread closed", "threads closed", [link(t["title"], t["link"]) for t in db["closed_leads"]]),
+            group("jobs", "job running now", "jobs running now", [flat(run_name(run)) for run in jobs]),
+            group("waiting", "agent or paused job waiting, not yet late", "agents and paused jobs waiting, not yet late",
+                  [row_item(row, now) for row in rows if row["section"] == "waiting"]),
+            group("answered", "question or request closed", "questions and requests closed", [answered_item(d) for d in answered]),
+            group("chat", "question sent to you in chat", "questions sent to you in chat", [flat(d["title"]) for d in chat]),
+            group("refused", "try to merge that was refused", "tries to merge that were refused", [refused_item(r) for r in data["refused"]]),
+            group("tests", "test merge made by the merge step", "test merges made by the merge step", merged["tests"]),
+            group("alerts", "alert sent to the Coordinator", "alerts sent to the Coordinator",
+                  [flat("%s: %s. %s" % (a["workflow"], a["outcome"], a["detail"])) for a in data["alerts"]]),
+            group("notes", "note from the Coordinator", "notes from the Coordinator", [note["text"] for note in data["notes"]]),
+        ],
+        "unread": [key for key in UNREAD if key in data["errors"]],
+        "finished": len(data["merged"]) - len(merged["tests"]),
+        "no_line": merged["no_line"],
+    }
+
+
+PARTS = (  # key, heading, one hidden, more hidden, one without a plain sentence, more
+    ("new", "New for you, merged in 24 h", "other thing new for you", "other things new for you", None, None),
+    ("stuck", "Stuck", "other stuck thing", "other stuck things", "stuck thing with no plain description", "stuck things with no plain description"),
+    ("next", "Next", "other thing coming next", "other things coming next", "thing being built with no plain description",
+     "things being built with no plain description"),
+)
+
+
+def part_size(view, key):
+    return sum(line["n"] for line in view["parts"][key]) + len(view["unplain"].get(key, []))
+
+
+def hidden_groups(view, pick):
+    """Every group of screen two when each part shows the first pick[key] of its lines. The group of a part counts what is hidden, and holds
+    the whole part for --more."""
+    out = []
+    for key, heading, one, more, one_unplain, more_unplain in PARTS:
+        lines, unplain = view["parts"][key], view["unplain"].get(key, [])
+        everything = [item for line in lines for item in line["items"]] + unplain
+        out.append(dict(group(key, one, more, everything), count=sum(line["n"] for line in lines[pick[key] :]), title="%s: %d" % (heading, len(everything))))
+        if one_unplain:
+            out.append(group(key + "-no-plain", one_unplain, more_unplain, unplain, True))
+    return out + view["groups"]
+
+
+def number_text(view, key, n):
+    """A count, or what can be said of it when a source of this part failed."""
+    marks = {UNREAD[source][1].get(key) for source in view["unread"]}
+    return UNKNOWN if UNKNOWN in marks else "%s %d" % (AT_LEAST, n) if AT_LEAST in marks else str(n)
+
+
+def render(view, pick):
+    """Screen one. `pick` says how many lines each part shows. Returns (lines, numbered needs, groups)."""
+    needs = number_needs(view["needs"], pick["needs"])
+    out = ["**Needs you: %s**" % number_text(view, "needs", len(needs))]
+    for need in needs[: pick["needs"]]:
+        out += ["%d. %s" % (need["n"], need["text"]), "→ %s" % need["rec"]]
+    out += rest_lines(needs[pick["needs"] :])
+    for key, heading, *_ in PARTS:
+        out += ["", "**%s: %s**" % (heading, number_text(view, key, part_size(view, key)))]
+        out += ["- " + line["text"] for line in view["parts"][key][: pick[key]]]
+    groups = hidden_groups(view, pick)
+    total, unplain = sum(g["count"] for g in groups), sum(g["count"] for g in groups if g["no_plain"])
+    out.append("")
+    if view["unread"]:
+        out.append("Could not be read: %s." % ", ".join(UNREAD[key][0] for key in view["unread"]))
+    out.append("Not shown: %s%s%s." % ("at least " if view["unread"] else "", total, ", %d with no plain description" % unplain if unplain else ""))
+    if total or len(needs) > pick["needs"]:
+        out[-1] += " Say “more”."
+    return out, needs, groups
+
+
+def fit(view):
+    """How many lines of each part fit on the screen: first one of each, then more, in the order of the text."""
+    can = {"needs": sum(1 for need in view["needs"] if showable(need)), **{key: len(view["parts"][key]) for key, *_ in PARTS}}
+    pick = dict.fromkeys(can, 0)
+
+    def grow(key):
+        if pick[key] < can[key] and phone_lines(render(view, dict(pick, **{key: pick[key] + 1}))[0]) <= SCREEN:
+            pick[key] += 1
+            return True
+        return False
+
+    for key in can:
+        grow(key)
+    for key in can:
+        while grow(key):
+            pass
+    return pick
+
+
+def group_name(g):
+    return "%d %s" % (g["count"], g["one"] if g["count"] == 1 else g["more"])
+
+
+def screen_two(shot, now):
+    out = []
+    rest = shot["needs"][shot["shown"] :]
+    if rest:
+        out += ["**Waiting for you, the other %d**" % len(rest)]
+        for need in rest:
+            asked = fs.parse_time(need["askedAt"])
+            age = ", %s old" % ago(now - asked) if asked else ""
+            out.append("%d. %s" % (need["n"], need["text"] or "%s%s. No plain description yet." % (need["kind"].capitalize(), age)))
+            if need["rec"]:
+                out.append("→ %s" % (need["rec"] if is_plain(need["rec"]) else "It has a long recommendation: say “%d”." % need["n"]))
+        out.append("")
+    listed = [g for g in shot["groups"] if g["count"]]
+    if listed:
+        out += ["**Not shown (what happened: last 24 hours)**"] + ["- " + group_name(g) for g in listed] + [""]
+    return out + ["Name a line or a number to see all of it."] if out else ["That was all."]
+
+
+def need_lines(need, now):
+    """One numbered item in full."""
+    asked = fs.parse_time(need["askedAt"])
+    out = ["**%d. %s%s**" % (need["n"], need["kind"].capitalize(), ", %s old" % ago(now - asked) if asked else "")]
+    if need["request"]:
+        out += ["%d. %s" % (n, re.sub(r"^\d+\.\s*", "", line)) for n, line in enumerate(need["request"]["lines"], 1)]
+        for title, key in (("Not included:", "exclusions"), ("Examples:", "examples")):
+            if need["request"][key]:
+                out += ["", title] + ["- " + line for line in need["request"][key]]
+    else:
+        out += [line.rstrip() for line in need["question"].splitlines()] or ["It has no text."]
+    out += ["", "→ " + (flat(need["recommendation"]) or "No recommendation yet.")]
+    out += ["Also: " + text for text in need["also"]] + need["links"]
+    answers = [str(c.get("value")) + (" (needs a reason)" if c.get("requireReason") else "") for c in need["choices"]]
+    return out + (["Answers: %s" % ", ".join(answers)] if answers else [])
+
+
+def group_lines(g):
+    return ["**%s**" % (g.get("title") or group_name(g))] + (["- " + item for item in g["items"]] or ["Nothing."])
+
+
+def resolve(shot, words):
+    """What a name after --more means on the shown check-in: (name for the log, numbered items, group), or None. A number is an item of the
+    list; else it is the size of a group. A name is a key, or words that only one label has."""
+    text = flat(words).lower().strip(" .“”\"'")
+    span = re.fullmatch(r"(\d+)(?:\s*[-–]\s*(\d+))?", text)
+    if span:
+        first, last = int(span.group(1)), int(span.group(2) or span.group(1))
+        if 1 <= first <= last <= len(shot["needs"]):
+            return "item", shot["needs"][first - 1 : last], None
+        found = [g for g in shot["groups"] if g["count"] == first == last]
+    else:
+        found = [g for g in shot["groups"] if g["key"] == text]
+        if not found:
+            parts = [w.rstrip("s") for w in re.findall(r"[a-z]+", text)]
+            found = [g for g in shot["groups"] if parts and all(w in g["more"].lower() for w in parts)]
+    return (found[0]["key"], [], found[0]) if len(found) == 1 else None
+
+
+def quote_shell(text):
+    return "'%s'" % text.replace("'", "'\\''")
+
+
+def answer_lines(need, shot):
+    """What Main needs to send the answer to this item."""
+    asked = fs.parse_time(shot["utc"]).astimezone().strftime("%H:%M")
+    return ["", "From the check-in of %s. To answer it, with <n> 1 for the first try and <choice> copied from the answers above:" % asked, "",
+            "    decision-answer send --run %s --wait %s --id ans-%s-<n> --choice '<choice>'" % (quote_shell(need["runId"]), quote_shell(need["name"]), need["runId"])]
+
+
+# ---- the thin shell: read the sources, save and print, write the log ------------------------------------------------------------
 
 
 def state_dir():
@@ -732,59 +751,133 @@ def read_open_items(path):
     return parse_open_items(raw)
 
 
-def read_plane_keys(run_ids):
-    """({run id: Plane key}, error) from the change-runs files. A run with no file or no claim has no key; a damaged file is an error."""
-    keys, bad = {}, []
-    for run_id in run_ids:
-        try:
-            state = json.loads((state_dir() / "change-runs" / (run_id + ".json")).read_text(encoding="utf-8"))
-            claim = state.get("claim") or {}
-            if claim.get("key"):
-                keys[run_id] = str(claim["key"])
-        except FileNotFoundError:
-            continue
-        except (OSError, ValueError, AttributeError):  # unreadable, not JSON or not UTF-8, or not an object
-            bad.append(run_id)
-    return keys, "change-runs: could not read the file of %s" % ", ".join(sorted(bad)) if bad else None
+def read_json_command(argv, timeout):
+    """The JSON list a command prints. Raises ValueError with one short line when it does not give one."""
+    try:
+        done = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout, check=False)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise ValueError(one_line(error, 200)) from error
+    if done.returncode:
+        raise ValueError("exit %s: %s" % (done.returncode, one_line(done.stderr or done.stdout, 200)))
+    try:
+        found = json.loads(done.stdout)
+    except ValueError as error:
+        raise ValueError("printed no JSON") from error
+    if not isinstance(found, list):
+        raise ValueError("printed no list")
+    return found
 
 
-def gather_sqlite(now, db_path, show_all=False):
-    """Fast all-project read via workflow_clients/fleet_sources.py (statev2.sqlite?mode=ro + actions.jsonl)."""
-    if not Path(db_path).is_file():
-        raise Failure("statev2.sqlite missing: %s" % db_path)
+def read_prs(*query):
+    """Every pull request of the owner's repositories that the query finds. Raises ValueError when they cannot all be read."""
+    found = read_json_command(["gh", "search", "prs", "--owner", "@me", "--limit", str(GH_LIMIT), *query], GH_TIMEOUT_SECONDS)
+    if len(found) >= GH_LIMIT:
+        raise ValueError("more than %d pull requests" % GH_LIMIT)
+    return found
+
+
+def request_line(sha):
+    """The first line of a request the owner approved, "" when its file cannot be read."""
+    try:
+        request = json.loads((fs.coordinator_dir("FLEET_VIEW_COORDINATOR_DIR") / "intents" / (sha + ".json")).read_text(encoding="utf-8"))
+        return str(request["lines"][0])
+    except (OSError, ValueError, KeyError, IndexError, TypeError):
+        return ""
+
+
+NO_DB = {"threads": [], "closed_leads": [], "active_runs": [], "decisions_ended": [], "approved_intents": frozenset(), "last_messages": {},
+         "threads_error": None, "elapsed_ms": None}
+
+
+def read_t3(now, errors):
+    """T3's leads, runs and decisions. What could not be read goes into `errors`."""
     coordinator_id, coordinator_error = fs.coordinator_thread_id(state_dir())
-    coordinator = coordinator_id or None
     steward_ids, stewards_error = fs.load_steward_ids(state_dir())
+    if coordinator_error or stewards_error:
+        errors["standing"] = "; ".join(filter(None, (coordinator_error, stewards_error)))
     cutoff, until = last_day(now)
     try:
-        db_res = fs.read_threads_db(
-            db_path, now, cutoff,
-            coordinator_id=coordinator, steward_ids=steward_ids, include_parked_messages=show_all, until=until,
-        )
-    except Exception as error:
-        raise Failure("statev2.sqlite: %s" % error) from error
-    coord = fs.coordinator_dir("FLEET_VIEW_COORDINATOR_DIR")
-    actions, actions_error = fs.read_actions(coord / "actions.jsonl", cutoff, until=until)
-    keys, plane_keys_error = read_plane_keys([run["runId"] for run in db_res["active_runs"]])
-    open_items, open_items_present, open_items_error = read_open_items(state_dir() / "open-items.json")
-    hq_root = Path(os.environ.get("FLEET_VIEW_HQ_ROOT") or fs.DEFAULT_HQ_ROOT).expanduser().resolve(strict=False)
-    roots = {t["workspaceRoot"] for t in db_res["threads"] if t["workspaceRoot"]}
-    hq_roots = {root for root in roots if Path(root).expanduser().resolve(strict=False) == hq_root}
-    return {
-        **db_res,
-        "leads_outside_hq": sum(1 for t in db_res["threads"] if t["workspaceRoot"] not in hq_roots),
-        "actions": actions,
-        "actions_error": actions_error,
-        "coordinator_error": coordinator_error,
-        "stewards_error": stewards_error,
-        "plane_keys": keys,
-        "plane_keys_error": plane_keys_error,
-        "coordinator": coordinator,
-        "open_items": open_items,
-        "open_items_present": open_items_present,
-        "open_items_error": open_items_error,
-        "gate_read": read_gates(),
-    }
+        db = fs.read_threads_db(Path(os.environ.get("FLEET_VIEW_T3_DB") or fs.DEFAULT_DB), now, cutoff,
+                                coordinator_id=coordinator_id or None, steward_ids=steward_ids, until=until)
+    except Exception as error:  # a missing file, a locked or changed database: all mean the same to the reader
+        errors["threads"] = "statev2.sqlite: %s" % one_line(error, 200)
+        return NO_DB
+    if db["threads_error"]:
+        errors["some_threads"] = db["threads_error"]
+    return db
+
+
+def leads_outside_hq(threads):
+    hq = Path(os.environ.get("FLEET_VIEW_HQ_ROOT") or fs.DEFAULT_HQ_ROOT).expanduser().resolve(strict=False)
+    inside = {root for root in {t["workspaceRoot"] for t in threads} if root and Path(root).expanduser().resolve(strict=False) == hq}
+    return sum(1 for t in threads if t["workspaceRoot"] not in inside)
+
+
+def gather(now):
+    """Read every source of a check-in. The slow ones run side by side. What failed is in `errors`, by its key in UNREAD."""
+    errors = {}
+    cutoff, until = last_day(now)
+    since = cutoff.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def prs(key, *query):
+        try:
+            return read_prs(*query)
+        except ValueError as error:
+            errors[key] = "gh: %s" % error
+            return []
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        entries = pool.submit(read_entries)
+        merged = pool.submit(prs, "merged", "--merged", "--merged-at", ">=" + since, "--json", "number,title,repository,body,closedAt")
+        opened = pool.submit(prs, "opened", "--state", "open", "--json", "number,title,repository,body,isDraft,updatedAt")
+        db = pool.submit(read_t3, now, errors)
+    read = entries.result()
+    if read["entries"] is None:
+        errors["open_items"] = read["json_error"]
+    elif read["table_missing"]:
+        errors["gate_table"] = "missing: %s" % read["table_path"]
+    actions, actions_error = fs.read_actions(fs.coordinator_dir("FLEET_VIEW_COORDINATOR_DIR") / "actions.jsonl", cutoff, until=until)
+    alerts, workflows_error = fs.read_workflow_alerts(state_dir() / "workflows.jsonl", cutoff, until)
+    notes = fs.read_state_fyis(os.environ.get("FLEET_VIEW_STATE_MD") or fs.DEFAULT_STATE_MD)
+    paused_since, _, paused_error = read_open_items(state_dir() / "open-items.json")
+    notes_error = notes["error"] or (None if notes["heading_found"] else "STATE.md has no heading for the notes")
+    errors.update({key: error for key, error in (("actions", actions_error), ("workflows", workflows_error), ("notes", notes_error),
+                                                 ("paused_since", paused_error)) if error})
+    return {"db": db.result(), "entries": read["entries"], "merged": merged.result(), "opened": opened.result(), "refused": actions["refused"],
+            "alerts": alerts, "notes": notes["fyis"], "paused_since": paused_since, "request_line": request_line, "errors": errors}
+
+
+def asking_thread():
+    given = os.environ.get("T3CODE_THREAD_ID", "")
+    return given if fs.THREAD_ID.fullmatch(given) else "cli"
+
+
+def shot_path():
+    return state_dir() / "check-ins" / (asking_thread() + ".json")
+
+
+def save_shot(shot):
+    """Save what is about to be shown, whole or not at all, readable by the owner only."""
+    path = shot_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        handle, name = tempfile.mkstemp(dir=path.parent)  # mode 0600
+        try:
+            with os.fdopen(handle, "w", encoding="utf-8") as file:
+                json.dump(shot, file)
+            os.replace(name, path)
+        except BaseException:
+            os.unlink(name)
+            raise
+    except OSError as error:
+        raise Failure("could not save the check-in, so nothing was printed: %s" % error) from error
+
+
+def load_shot():
+    try:
+        return json.loads(shot_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise Failure("no check-in was shown in this thread yet: run fleet-view first (%s)" % type(error).__name__) from error
 
 
 def open_items_bin():
@@ -821,52 +914,54 @@ def fold_key(folded):
     return folded if isinstance(folded, str) else (folded.get("runId") if isinstance(folded, dict) else None)
 
 
-def read_gates():
-    """What open-items gives for the top block, each read on its own and never raising. Returns a dict:
-    entries (open-items --json; None when it failed), json_error, table_missing (exit 2), table_path, folds {card run id: gate key}
-    (from folded_cards, then one --match per other card; none when the table is missing), fold_errors (failed --match calls),
-    measures (--measures --json; None when it failed), measures_error."""
-    read = {"entries": None, "json_error": None, "table_missing": False, "table_path": None, "folds": {}, "fold_errors": 0,
-            "measures": None, "measures_error": None}
+def read_entries():
+    """`open-items --json`, never raising: {entries (None when it failed), json_error, table_missing (exit 2), table_path}."""
+    read = {"entries": None, "json_error": None, "table_missing": False, "table_path": None}
     code, out, err = run_open_items(["--json"])
-    entries = None
-    if code in (0, 2):
-        try:
-            entries = json.loads(out)
-        except ValueError:
-            entries = None
-        if not isinstance(entries, list):
-            entries, read["json_error"] = None, "open-items --json printed no list"
-        elif code == 2:
-            read["table_missing"], read["table_path"] = True, table_path_of(err)
-    else:
-        read["json_error"] = "open-items --json exit %s: %s" % (code, one_line(err or out, 200)) if code is not None else "open-items --json: %s" % one_line(err, 200)
-    if entries is not None:
-        entries = [e for e in entries if isinstance(e, dict)]
-        read["entries"] = entries
-        for gate in entries:
-            if gate.get("kind") == "gate":
-                for folded in gate.get("folded_cards") or []:
-                    if fold_key(folded):
-                        read["folds"].setdefault(fold_key(folded), gate.get("key"))
-        if read["table_missing"]:
-            read["table_path"] = read["table_path"] or table_path_of("")
-        else:
-            cards = [e for e in entries if e.get("kind") == "card" and e.get("runId") and e["runId"] not in read["folds"]]
+    if code not in (0, 2):
+        read["json_error"] = "open-items --json%s: %s" % ("" if code is None else " exit %s" % code, one_line(err or out, 200))
+        return read
+    try:
+        entries = json.loads(out)
+    except ValueError:
+        entries = None
+    if not isinstance(entries, list):
+        read["json_error"] = "open-items --json printed no list"
+        return read
+    read["entries"] = [e for e in entries if isinstance(e, dict)]
+    if code == 2:
+        read.update(table_missing=True, table_path=table_path_of(err))
+    return read
 
-            def match(card):
-                code, out, _ = run_open_items(["--match"], stdin_text=json.dumps(card))
-                try:
-                    found = json.loads(out) if code == 0 else None
-                except ValueError:
-                    found = None
-                return card["runId"], (found.get("gate") if isinstance(found, dict) else None), found is not None
-            with ThreadPoolExecutor(max_workers=4) as pool:
-                for card_run, gate_key, ok in pool.map(match, cards):
-                    if not ok:
-                        read["fold_errors"] += 1
-                    elif gate_key:
-                        read["folds"][card_run] = gate_key
+
+def read_gates():
+    """What --gate-measures counts from, never raising: read_entries, and folds {card run id: gate key} (from folded_cards, then one --match per
+    other card; no --match when the table is missing), fold_errors (failed --match calls), measures (--measures --json; None when it failed),
+    measures_error."""
+    read = {**read_entries(), "folds": {}, "fold_errors": 0, "measures": None, "measures_error": None}
+    entries = read["entries"] or []
+    for gate in entries:
+        if gate.get("kind") == "gate":
+            for folded in gate.get("folded_cards") or []:
+                if fold_key(folded):
+                    read["folds"].setdefault(fold_key(folded), gate.get("key"))
+    cards = [e for e in entries if e.get("kind") == "card" and e.get("runId") and e["runId"] not in read["folds"]]
+
+    def match(card):
+        code, out, _ = run_open_items(["--match"], stdin_text=json.dumps(card))
+        try:
+            found = json.loads(out) if code == 0 else None
+        except ValueError:
+            found = None
+        return card["runId"], (found.get("gate") if isinstance(found, dict) else None), found is not None
+
+    if not read["table_missing"]:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for card_run, gate_key, ok in pool.map(match, cards):
+                if not ok:
+                    read["fold_errors"] += 1
+                elif gate_key:
+                    read["folds"][card_run] = gate_key
     code, out, err = run_open_items(["--measures", "--json"])
     try:
         measures = json.loads(out) if code in (0, 2) else None
@@ -875,7 +970,7 @@ def read_gates():
     if isinstance(measures, dict):
         read["measures"] = measures
     else:
-        read["measures_error"] = "open-items --measures exit %s: %s" % (code, one_line(err or out, 200)) if code is not None else "open-items --measures: %s" % one_line(err, 200)
+        read["measures_error"] = "open-items --measures%s: %s" % ("" if code is None else " exit %s" % code, one_line(err or out, 200))
     return read
 
 
@@ -1026,73 +1121,130 @@ def gate_measures_text(read, top_dups, fields):
     return "\n".join(lines) + "\n"
 
 
-# What each failed source means for the reader: printed under the list in both modes, and logged under the same key.
-SOURCE_NOTES = {
-    "open_items_error": "open-items.json could not be read: %s; ages from it are not shown.",
-    "actions_error": "actions.jsonl could not be read: %s; merges, refusals and why a PR was refused are unknown.",
-    "coordinator_error": "%s. The Coordinator may appear as a lead.",
-    "stewards_error": "%s. Stewards may appear as leads.",
-    "plane_keys_error": "%s. Plane keys may be missing.",
-    "threads_error": "%s. Leads may be missing.",
-}
+def print_lines(lines):
+    sys.stdout.write(markdown(lines))
+    sys.stdout.flush()
+
+
+def check_in(now, row):
+    data = gather(now)
+    view = gather_view(data, now)
+    pick = fit(view)
+    lines, needs, groups = render(view, pick)
+    save_shot({"utc": fs.utc_stamp(now), "id": row["id"], "shown": pick["needs"], "needs": needs, "groups": groups,
+               "notes": [note["id"] for note in data["notes"]]})
+    print_lines(lines)
+    known = "merged" not in data["errors"]
+    row.update(
+        outcome="partial" if data["errors"] else "ok", lines=phone_lines(lines),
+        needs=None if "open_items" in data["errors"] else len(needs),
+        needs_no_recommendation=sum(1 for n in needs if not n["rec"]), needs_no_plain=sum(1 for n in needs if not is_plain(n["text"])),
+        **{key: None if number_text(view, key, 0) == UNKNOWN else part_size(view, key) for key, *_ in PARTS},
+        finished=view["finished"] if known else None, finished_no_line=view["no_line"] if known else None,
+        left_out=sum(g["count"] for g in groups), left_out_no_plain=sum(g["count"] for g in groups if g["no_plain"]),
+        groups={g["key"]: g["count"] for g in groups}, leads_outside_hq=leads_outside_hq(data["db"]["threads"]), db_ms=data["db"]["elapsed_ms"],
+        errors=data["errors"])
+    return 0
+
+
+def more(now, row, words):
+    shot = load_shot()
+    row.update(check_in=shot["id"], name=None)
+    if not words:
+        print_lines(screen_two(shot, now))
+        row["outcome"] = "ok"
+        return 0
+    found = resolve(shot, " ".join(words))
+    if found is None:
+        row.update(outcome="usage-error", error="no such name")
+        print("fleet-view: that name fits no line, or more than one. Use a number up to %d, or one of these names:\n%s"
+              % (len(shot["needs"]), "\n".join("  %-16s %s" % (g["key"], group_name(g)) for g in shot["groups"])), file=sys.stderr)
+        return 2
+    name, needs, group_found = found
+    lines = group_lines(group_found) if group_found else []
+    for need in needs:
+        lines += ([""] if lines else []) + need_lines(need, now)
+    print_lines(lines)
+    row.update(outcome="ok", name=name)
+    if name == "notes":  # after the print: coordinator-clear removes these notes and no other
+        row["notes"] = shot["notes"]
+    return 0
+
+
+def item(now, row, n):
+    shot = load_shot()
+    row["check_in"] = shot["id"]
+    if not 1 <= n <= len(shot["needs"]):
+        row.update(outcome="usage-error", error="no such item")
+        print("fleet-view: the check-in shown in this thread has the items 1 to %d." % len(shot["needs"]) if shot["needs"]
+              else "fleet-view: nothing waited for an answer in the check-in shown in this thread.", file=sys.stderr)
+        return 2
+    need = shot["needs"][n - 1]
+    print_lines(need_lines(need, now) + answer_lines(need, shot))
+    row["outcome"] = "ok"
+    return 0
+
+
+def gate_measures(now, row):
+    errors = {}
+    db = read_t3(now, errors)
+    if "threads" in errors:
+        raise Failure("T3 could not be read: %s" % errors["threads"])
+    open_items, _, open_items_error = read_open_items(state_dir() / "open-items.json")
+    if open_items_error:
+        errors["paused_since"] = open_items_error
+    read = read_gates()
+    paused = [run for run in db["active_runs"] if run["status"] == "paused"]
+    top_dups, needs_dups = duplicate_counts(summary_entries(read["entries"] or [], read["folds"], paused, open_items, now))
+    if read["entries"] is None:
+        top_dups = needs_dups = None
+    fields = gate_fields(read, top_dups)
+    fields["needs_you_dupes"] = needs_dups
+    fields["workflow_rows_24h"], rows_error = workflow_rows_24h(now)
+    fields["gates_cleared_24h"], fields["gates_cleared_median_age_ms"], cleared_error = gates_cleared_24h(now)
+    if rows_error or cleared_error:
+        errors["workflows"] = rows_error or cleared_error
+    sys.stdout.write(gate_measures_text(read, top_dups, fields))
+    for key, error in errors.items():
+        print("(Could not be read: %s. %s)" % (UNREAD[key][0], one_line(error, 300)))
+    failed = bool(errors or read["json_error"] or read["measures_error"] or read["fold_errors"])
+    row.update(fields, outcome="partial" if failed else "ok", errors=errors, db_ms=db["elapsed_ms"])
+    return 1 if failed else 0
 
 
 def main(argv=None):
     started = time.monotonic()
-    row = {"utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "id": uuid.uuid4().hex[:12], "action": "fleet-view",
-           "door": None, "show_all": None}
-    parser = Parser(prog="fleet-view", description="One short list of what is moving in T3 Code right now.")
-    parser.log_usage = lambda message: log_row(
-        {**row, "outcome": "usage-error", "duration_ms": int((time.monotonic() - started) * 1000),
-         "error": "unrecognized arguments" if message.startswith("unrecognized arguments") else message[:300]})
-    parser.add_argument("--door", default="cli", help="who asked, for the log (Main passes `main`); default cli")
-    parser.add_argument("--needs-you-above", action="store_true",
-                        help="the general check-in, after open-items printed its list: Needs you and the unknown-mover gates in Stuck point to it")
-    parser.add_argument("--gate-measures", action="store_true", help="print the live gate counts and log one row, door gate-measures")
-    parser.add_argument("--all", action="store_true", help="list parked leads (>24h idle with no open PR or active run) instead of folding them")
+    row = {"utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "id": uuid.uuid4().hex[:12], "action": "check-in"}
+
+    def finish(code, **fields):
+        log_row({**row, **fields, "duration_ms": int((time.monotonic() - started) * 1000)})
+        return code
+
+    parser = Parser(prog="fleet-view", description="The check-in: what needs you, what is new, what is stuck and what comes next, on one phone screen.")
+    parser.log_usage = lambda message: finish(
+        2, outcome="usage-error", error="unrecognized arguments" if message.startswith("unrecognized arguments") else message[:300])
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--more", nargs="*", metavar="NAME", help="screen two; with a name or a number of the shown check-in, all of that")
+    mode.add_argument("--item", type=int, metavar="N", help="item N of the shown check-in in full, with the command that answers it")
+    mode.add_argument("--gate-measures", action="store_true", help="the live counts about gates and cards")
     args = parser.parse_args(argv)
-    row.update(door="gate-measures" if args.gate_measures else args.door, show_all=bool(args.all))
-    fixed = os.environ.get("FLEET_VIEW_NOW")
+    row["action"] = "gate-measures" if args.gate_measures else "item" if args.item is not None else "more" if args.more is not None else "check-in"
     try:
         if fs is None:
             raise Failure("could not load fleet_sources: %s" % SOURCE_ERROR)
+        row["thread"] = asking_thread()
+        fixed = os.environ.get("FLEET_VIEW_NOW")
         now = fs.parse_time(fixed) if fixed else datetime.now(timezone.utc)
         if now is None:
             raise Failure("invalid FLEET_VIEW_NOW")
-        data = gather_sqlite(now, Path(os.environ.get("FLEET_VIEW_T3_DB") or fs.DEFAULT_DB), show_all=args.all)
-        text, counts = build(data, now, needs_you_above=args.needs_you_above and not args.gate_measures, show_all=args.all)
+        if args.gate_measures:
+            return finish(gate_measures(now, row))
+        if args.item is not None:
+            return finish(item(now, row, args.item))
+        return finish(more(now, row, args.more) if args.more is not None else check_in(now, row))
     except Failure as error:
-        unread = {k: None for k in ("gate_missed", "gate_missed_max_age_h", "gate_unmapped", "gate_duplicates", "gate_duplicates_top_block",
-                                    "gate_table_missing", "gate_measures_error", "card_item_duplicates", "needs_you_dupes")}
-        log_row({**row, "outcome": "failed", "duration_ms": int((time.monotonic() - started) * 1000), "error": str(error)[:300], **unread, "gate_fold_errors": 0})
-        print("fleet-view: T3 could not be read: %s" % error, file=sys.stderr)
-        return 1
-    row.update(source="sqlite", db_ms=round(data["elapsed_ms"], 2))
-    read = data["gate_read"]
-    top_dups = counts.pop("gate_duplicates_top_block")
-    needs_dups = counts.pop("needs_you_dupes")
-    fields = gate_fields(read, top_dups)
-    workflow_error = None
-    if args.gate_measures:
-        counts["displayed_merges"] = []
-        counts["displayed_refusals"] = []
-        fields["needs_you_dupes"] = needs_dups
-        fields["workflow_rows_24h"], workflow_error = workflow_rows_24h(now)
-        fields["gates_cleared_24h"], fields["gates_cleared_median_age_ms"], cleared_error = gates_cleared_24h(now)
-        workflow_error = workflow_error or cleared_error
-        text = gate_measures_text(read, top_dups, fields)
-        if workflow_error:
-            fields["workflow_rows_error"] = workflow_error
-    source_errors = {key: data[key] for key in SOURCE_NOTES if data.get(key)}
-    for key, error in source_errors.items():
-        text += "\n(%s)\n" % (SOURCE_NOTES[key] % one_line(error, 300))
-    if data["unreadable_thread_ids"]:
-        source_errors["unreadable_thread_ids"] = data["unreadable_thread_ids"]
-    read_failed = bool(source_errors or read["json_error"] or read["measures_error"] or read["fold_errors"] or workflow_error)
-    sys.stdout.write(text)
-    log_row({**row, "outcome": "partial" if read_failed else "ok", "duration_ms": int((time.monotonic() - started) * 1000),
-             **counts, **source_errors, **fields})
-    return 1 if args.gate_measures and read_failed else 0
+        print("fleet-view: %s" % error, file=sys.stderr)
+        return finish(1, outcome="failed", error=str(error)[:300])
 
 
 if __name__ == "__main__":

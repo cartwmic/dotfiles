@@ -1,4 +1,4 @@
-"""Read-only fleet data sources shared by fleet-view and coordinator-digest.
+"""Read-only sources of the owner's check-in (fleet-view). mistakes-report also counts land's results with it.
 
 Reads T3's statev2.sqlite strictly read-only (?mode=ro, PRAGMA query_only=1,
 150 ms busy timeout), coordinator/actions.jsonl, agent-ops/workflows.jsonl, and
@@ -17,18 +17,9 @@ DEFAULT_DB = Path.home() / ".t3/userdata/statev2.sqlite"
 DEFAULT_HQ_ROOT = Path.home() / ".local/share/coordinator-workspace"
 DEFAULT_STATE_MD = DEFAULT_HQ_ROOT / "STATE.md"
 THREAD_ID = re.compile(r"[A-Za-z0-9._:-]{1,200}")
-REL_SHORT_RE = re.compile(r"^\s*(\d+)\s*([mhdw])\s*$", re.IGNORECASE)
-REL_AGO_RE = re.compile(r"^\s*(\d+)\s+(minute|minutes|min|mins|hour|hours|hr|hrs|day|days|week|weeks)\s+ago\s*$", re.IGNORECASE)
-YESTERDAY_RE = re.compile(r"^\s*yesterday(?:\s+(\d{1,2}):(\d{2}))?\s*$", re.IGNORECASE)
-UNIT_SECONDS = {
-    "m": 60, "min": 60, "mins": 60, "minute": 60, "minutes": 60,
-    "h": 3600, "hr": 3600, "hrs": 3600, "hour": 3600, "hours": 3600,
-    "d": 86400, "day": 86400, "days": 86400,
-    "w": 604800, "week": 604800, "weeks": 604800,
-}
 WORKING_STATUSES = frozenset({"running", "starting", "preparing", "queued"})
 IDLE_FOLD = timedelta(hours=24)
-# The outcomes of watchdog and steward rows that the digest leaves out. Every other outcome is shown, a new or unknown one too.
+# The outcomes of watchdog and steward rows that the check-in leaves out. Every other outcome is shown, a new or unknown one too.
 # A word belongs here only when nobody needs to act on it: nothing was wrong, or the run goes on and any finding has its own row.
 # tests/fleet-view/test_fleet_sources.py reads the code that writes these rows and fails on a word nobody has sorted yet.
 ROUTINE_OUTCOMES = frozenset({
@@ -68,75 +59,14 @@ def parse_time(text):
         return None
 
 
-def parse_since(text, now):
-    """Parse --since deterministically into an aware UTC datetime.
-
-    Accepts ISO-8601 dates/timestamps, short spans (30m, 24h, 7d, 1w),
-    relative phrases ("24 hours ago", "2 days ago"), "yesterday [HH:MM]".
-    "yesterday" and a date with no time are local; a timestamp with no zone is UTC, like the digest header.
-    Raises ValueError with accepted formats on invalid or out-of-range input.
-    """
-    if now.tzinfo is None:
-        now = now.replace(tzinfo=timezone.utc)
-    else:
-        now = now.astimezone(timezone.utc)
-    raw = str(text or "").strip()
-    if not raw:
-        raise ValueError("empty --since; expected ISO-8601, e.g. 24h, 30m, 7d, '24 hours ago', or 'yesterday 09:00'")
-    m = REL_SHORT_RE.match(raw) or REL_AGO_RE.match(raw)
-    if m:
-        amount = int(m.group(1))
-        if amount <= 0:
-            raise ValueError("--since duration must be positive")
-        try:
-            return now - timedelta(seconds=amount * UNIT_SECONDS[m.group(2).lower()])
-        except OverflowError as error:
-            raise ValueError("--since duration %r is out of range" % raw) from error
-    m = YESTERDAY_RE.match(raw)
-    if m:
-        day = now.astimezone().date() - timedelta(days=1)  # the owner's day, not UTC's
-        hour = int(m.group(1)) if m.group(1) is not None else 0
-        minute = int(m.group(2)) if m.group(2) is not None else 0
-        if hour > 23 or minute > 59:
-            raise ValueError("invalid time in --since %r" % raw)
-        return datetime(day.year, day.month, day.day, hour, minute).astimezone(timezone.utc)
-    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw):
-        try:
-            return datetime.strptime(raw, "%Y-%m-%d").astimezone(timezone.utc)
-        except (ValueError, OverflowError):
-            pass
-    parsed = parse_time(raw)
-    if parsed is not None and re.match(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}", raw):
-        return parsed
-    raise ValueError(
-        "invalid --since %r; accepted: ISO-8601 (2026-12-20T10:00Z), 30m, 24h, 7d, '24 hours ago', 'yesterday [HH:MM]'" % raw
-    )
-
-
 def in_window(when, cutoff=None, until=None):
-    """Half-open: cutoff <= when < until, so one digest's end can be the next one's start. A bound of None is open."""
+    """Half-open: cutoff <= when < until, so a window can end where the next one starts. A bound of None is open."""
     return (cutoff is None or when >= cutoff) and (until is None or when < until)
 
 
-def span(delta):
-    seconds = max(0, int(delta.total_seconds()))
-    if seconds < 3600:
-        return "%dm" % (seconds // 60)
-    if seconds < 86400:
-        return "%dh" % (seconds // 3600)
-    return "%dd" % (seconds // 86400)
-
-
 def utc_stamp(when):
-    """The full-precision UTC text of an instant. parse_since and parse_time read it back unchanged."""
+    """The full-precision UTC text of an instant. parse_time reads it back unchanged."""
     return when.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-
-
-def short_line(text, limit=140):
-    flat = " ".join(str(text or "").split())
-    if len(flat) <= limit:
-        return flat
-    return flat[: limit - 1].rstrip() + "…"
 
 
 def first_paragraph(text, more):
@@ -164,12 +94,6 @@ def first_paragraph(text, more):
     after = [at for at in spaces if at > QUOTE_CAP]
     cut = before[-1] if before else (after[0] if after else None)
     return flat + left_out if cut is None else flat[:cut] + more
-
-
-def refusal_reason(rec):
-    """Why land refused, short enough for one line and with its links whole. Text left out is named with the place that holds it."""
-    reason = re.sub(r"^Address review findings for (?:#|pr-)\d+[:\s]+", "", rec.get("reason") or "")
-    return first_paragraph(reason, " (more in `change replay %s`)" % rec["change_id"] if rec.get("change_id") else " (more in the action log)")
 
 
 def fyi_id(text):
@@ -226,7 +150,7 @@ def is_parked_lead(thread, now, *, has_active_run=False, idle_fold=IDLE_FOLD):
 
 
 def normalize_prs(raw_prs):
-    """Normalize payload.pullRequests into fleet-view's pullRequests list shape."""
+    """Normalize payload.pullRequests into one list of small records."""
     if not isinstance(raw_prs, list):
         return []
     out = []
@@ -278,7 +202,7 @@ NOTE_SUBHEADING = re.compile(r"^ {0,3}#{1,6}\s")
 def parse_unsent_fyis(state_md_text):
     """Every note under `## Unsent FYIs` in STATE.md, whole and in file order, without mutating the file.
 
-    The heading may have words after it, such as `(for next digest)`. A bullet, a paragraph and a sub-heading line are each one note.
+    The heading may have words after it, such as `(not shown yet)`. A bullet, a paragraph and a sub-heading line are each one note.
     An indented paragraph after a blank line is part of the note before it. A note that is only "None", "Nothing" or "n/a" is left out.
 
     Returns a list of {"id": 8-hex-sha256, "text": normalized-note}.
@@ -333,15 +257,12 @@ def has_evidence(row):
             and all(isinstance(row.get(key), str) and row[key].strip() for key in needed))
 
 
-def parse_actions_lines(lines, cutoff=None, *, include_refusals=True, until=None):
-    """Count the newest valid result per (run, change_id, action), ignoring results at or after `until`.
+def parse_actions_lines(lines, cutoff=None, *, until=None):
+    """The newest valid result per receipt (see receipt_ids) with cutoff <= time < until, as {"merged": [...], "refused": [...]}, newest first.
 
-    receipt_ids decides which results are the same receipt. A landing without its evidence is in no list: `ignored` counts those in the window.
-    A merge wins a tie with a refusal. Both modes count refusals in the window.
-    Only fleet-view needs unresolved refusals from before the cutoff to annotate open PRs.
+    A merge wins a tie with a refusal. A landing without its evidence is in neither list.
     """
-    terminal = {}
-    ignored = 0
+    newest = {}
     for line in lines:
         if not isinstance(line, str) or '"result"' not in line:
             continue
@@ -349,17 +270,12 @@ def parse_actions_lines(lines, cutoff=None, *, include_refusals=True, until=None
             row = json.loads(line)
         except ValueError:
             continue
-        if not isinstance(row, dict) or row.get("stage") != "result":
-            continue
-        if not is_terminal_result(row):
+        if not isinstance(row, dict) or row.get("stage") != "result" or not is_terminal_result(row):
             continue
         outcome = row["outcome"]
         ts = parse_time(row.get("ts"))
-        # `until` applies before the newest result is picked: a later one must not hide the one that belongs to this window.
-        if ts is None or not in_window(ts, None if include_refusals else cutoff, until):
-            continue
-        if not has_evidence(row):
-            ignored += in_window(ts, cutoff)
+        # The window applies before the newest result is picked: a later one must not hide the one that belongs to this window.
+        if ts is None or not in_window(ts, cutoff, until) or not has_evidence(row):
             continue
         prs = row.get("prs")
         rec = {
@@ -371,25 +287,11 @@ def parse_actions_lines(lines, cutoff=None, *, include_refusals=True, until=None
             "reason": str(row.get("reason") or ""),
         }
         key = json.dumps(receipt_ids(rec))
-        prev = terminal.get(key)
-        if prev and (prev["dt"], prev["outcome"] != "refused") >= (ts, outcome != "refused"):
-            continue
-        terminal[key] = rec
-
-    merged, refused, latest_refusal = [], [], {}
-    # Replay chronologically, clearing a refusal when a merge has the same timestamp.
-    for rec in sorted(terminal.values(), key=lambda r: (r["dt"], r["outcome"] != "refused")):
-        is_refusal = rec["outcome"] == "refused"
-        if in_window(rec["dt"], cutoff):
-            (refused if is_refusal else merged).append(rec)
-        if include_refusals:
-            for pr in rec["prs"]:
-                pr_key = (rec["repo"], pr)
-                if is_refusal:
-                    latest_refusal[pr_key] = rec
-                else:
-                    latest_refusal.pop(pr_key, None)
-    return {"merged": merged[::-1], "refused": refused[::-1], "latest_refusal": latest_refusal, "ignored": ignored}
+        prev = newest.get(key)
+        if not prev or (prev["dt"], prev["outcome"] != "refused") < (ts, outcome != "refused"):
+            newest[key] = rec
+    recent = sorted(newest.values(), key=lambda r: (r["dt"], r["outcome"] != "refused"), reverse=True)
+    return {"merged": [r for r in recent if r["outcome"] != "refused"], "refused": [r for r in recent if r["outcome"] == "refused"]}
 
 
 ALERT_WORKFLOWS = ("watchdog", "steward")
@@ -402,7 +304,7 @@ def is_routine_outcome(outcome):
 
 
 def may_hold_alert(line):
-    """Cheap check before JSON parsing: parsing every record of this growing log made the digest slow.
+    """Cheap check before JSON parsing: parsing every record of this growing log is slow.
 
     It drops a watchdog or steward line only when every outcome on it is routine. A line whose outcome it cannot find goes on to the parser.
     """
@@ -455,120 +357,12 @@ def unreadable_threads_error(thread_ids):
 
 
 def receipt_ids(rec):
-    """Which receipt this is, for choosing the newest result and for the logs. Without a run or change ID, its own details name it.
-
-    The reason appears only as a fingerprint, so a log never holds its text.
-    """
+    """Which receipt this is, for choosing the newest result. Without a run or change ID, its own details name it."""
     ids = {"change_id": rec["change_id"], "run": rec["run"], "action": rec["action"]}
     if not (rec["change_id"] or rec["run"]):
         ids.update(repo=rec["repo"], prs=rec["prs"], ts=utc_stamp(rec["dt"]), outcome=rec["outcome"], merge_sha=rec["merge_sha"],
                    failed_stage=rec["failed_stage"], reason_sha256=hashlib.sha256(rec["reason"].encode("utf-8", "replace")).hexdigest()[:16])
     return ids
-
-
-def format_receipt_line(rec):
-    """One landed PR or approved override, shared by the two Markdown views."""
-    repo = rec["repo"]
-    nums = ", ".join(f"[#{p}](https://github.com/{repo}/pull/{p})" if repo else f"#{p}"
-                     for p in rec["prs"]) or rec["change_id"][:8]
-    label = repo + " " if repo else ""
-    sha = " (`%s`)" % rec["merge_sha"][:8] if rec["merge_sha"] else ""
-    kind = "override" if rec["action"] == "owner-override" else "merged"
-    return "- %s %s%s%s" % (kind, label, nums, sha)
-
-
-def format_ignored_line(count):
-    """The line that keeps a landing without its evidence from looking like no landing, shared by the two Markdown views."""
-    return "- %d landing result%s ignored: %s evidence is missing in actions.jsonl" % (count, *(("", "its") if count == 1 else ("s", "their")))
-
-
-def state_freshness(state_mtime, cutoff, now):
-    """Use the same UTC precision for the note window, displayed age and log."""
-    if state_mtime is None:
-        return None, None, None
-    mtime_dt = datetime.fromtimestamp(state_mtime, tz=timezone.utc)
-    return mtime_dt, max(0, int((now - mtime_dt).total_seconds())), mtime_dt < cutoff
-
-
-def digest_is_quiet(cutoff, now, *, landed, refused, closed_leads, decisions, alerts, fyis, ignored=0, state_mtime=None, heading_found=True):
-    """Old notes alone never trigger a new digest. A missing notes heading or an ignored landing always does."""
-    _, _, state_older = state_freshness(state_mtime, cutoff, now)
-    fresh_notes = fyis and not state_older
-    return not (landed or refused or ignored or closed_leads or decisions or alerts or fresh_notes or not heading_found)
-
-
-def format_digest(since_label, cutoff, now, *, landed, refused, closed_leads, decisions, alerts, fyis, ignored=0, state_mtime=None, heading_found=True):
-    """Format a concise, mobile-friendly deterministic digest. Quiet on zero signal."""
-    if digest_is_quiet(cutoff, now, landed=landed, refused=refused, closed_leads=closed_leads, decisions=decisions,
-                       alerts=alerts, fyis=fyis, ignored=ignored, state_mtime=state_mtime, heading_found=heading_found):
-        return "Nothing new since %s.\n" % since_label
-    out = ["**Digest since %s** (%s)" % (since_label, utc_stamp(now))]
-    if landed or refused or ignored:
-        out.append("")
-        out.append("**PRs (%d landed · %d refused)**" % (len(landed), len(refused)))
-        if ignored:
-            out.append(format_ignored_line(ignored))
-        out.extend(format_receipt_line(rec) for rec in landed)
-        # Group repeated refusals by PR so one stuck PR does not hide others on mobile.
-        grouped_refused = []
-        seen_refused = {}
-        for rec in refused:
-            key = (rec["repo"], tuple(rec["prs"])) if rec["prs"] else (rec["repo"], rec["change_id"])
-            if key in seen_refused:
-                seen_refused[key]["count"] += 1
-            else:
-                entry = {"rec": rec, "count": 1}
-                seen_refused[key] = entry
-                grouped_refused.append(entry)
-        for entry in grouped_refused:
-            rec = entry["rec"]
-            nums = ", ".join("#%d" % p for p in rec["prs"]) or rec["change_id"][:8]
-            label = rec["repo"] + " " if rec["repo"] else ""
-            times = " (%d×, latest" % entry["count"] if entry["count"] > 1 else ""
-            stage = " at %s" % rec["failed_stage"] if rec["failed_stage"] else ""
-            close = ")" if entry["count"] > 1 else ""
-            reason = refusal_reason(rec)
-            why = ": " + reason if reason else ""
-            out.append("- refused %s%s%s%s%s%s" % (label, nums, times, stage, close, why))
-    if closed_leads:
-        out.append("")
-        out.append("**Closed leads (%d)**" % len(closed_leads))
-        for lead in closed_leads:
-            out.append("- %s" % short_line(lead.get("title") or lead.get("threadId") or "lead", 100))
-    if decisions:
-        out.append("")
-        out.append("**Decisions (%d)**" % len(decisions))
-        for d in decisions:
-            out.append("- %s → %s" % (
-                short_line(d.get("key") or d.get("title") or d.get("runId") or "card", 80),
-                d.get("choice") or d.get("outcome") or d.get("status") or "",
-            ))
-    if alerts:
-        out.append("")
-        out.append("**Watchdog & stewards (%d)**" % len(alerts))
-        for a in alerts:
-            out.append("- %s (%s)%s" % (
-                a["workflow"] or a["action"] or "alert",
-                a["outcome"],
-                ": %s" % a["detail"] if a["detail"] else "",
-            ))
-    if fyis:
-        out.append("")
-        age_note = ""
-        _, age_seconds, state_older = state_freshness(state_mtime, cutoff, now)
-        if age_seconds is not None:
-            flags = []
-            if state_older:
-                flags.append("older than window")
-            flags.append("unverified")
-            age_note = " · STATE.md %s ago, %s" % (span(timedelta(seconds=age_seconds)), ", ".join(flags))
-        out.append("**Coordinator notes (%d%s)**" % (len(fyis), age_note))
-        for item in fyis:
-            out.append("- `[%s]` %s" % (item["id"], item["text"]))
-    if not heading_found:
-        out.append("")
-        out.append("**Coordinator notes: not read.** STATE.md has no `## Unsent FYIs` heading.")
-    return "\n".join(out) + "\n"
 
 
 # ---- thin read-only adapters ------------------------------------------------
@@ -674,18 +468,13 @@ def _thread_link(env_id, thread_id):
     return "t3-thread://v2/%s/%s" % (env_id, thread_id) if env_id else ""
 
 
-def _thread_dict(thread_id, title, created_at, updated_at, payload, workspace_root, status, env_id, *, fleet_details):
-    summary = {
+def _thread_dict(thread_id, title, updated_at, payload, workspace_root, status, env_id):
+    prs = normalize_prs(payload.get("pullRequests"))
+    return {
         "threadId": thread_id,
         "title": title or payload.get("title") or thread_id,
         "settledAt": payload.get("settledAt"),
         "updatedAt": updated_at or payload.get("updatedAt"),
-    }
-    if not fleet_details:
-        return summary
-    prs = normalize_prs(payload.get("pullRequests"))
-    return {
-        **summary,
         "workspaceRoot": workspace_root or "",
         "link": _thread_link(env_id, thread_id),
         "status": status or "completed",
@@ -693,208 +482,110 @@ def _thread_dict(thread_id, title, created_at, updated_at, payload, workspace_ro
         "openPullRequestCount": normalize_open_pr_count(prs, payload.get("openPullRequestCount")),
         "pendingBackgroundTasks": normalize_background_tasks(payload.get("pendingBackgroundTasks")),
         "blockedOnThreadWait": bool(payload.get("blockedOnThreadWait")),
-        "createdAt": created_at or payload.get("createdAt"),
     }
 
 
-def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_ids=frozenset(), include_open=True,
-                    include_messages=True, include_parked_messages=True, include_runs=True, include_decisions=True,
-                    until=None, connect=connect_ro):
-    """Read leads, workflows, questions and decisions from statev2.sqlite in read-only mode.
+LAND_INTENT = re.compile(r"land-intent-([0-9a-f]{64})")
 
-    Closed leads and ended runs are those with cutoff <= time < until; without `until` there is no upper bound.
+
+def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_ids=frozenset(), until=None, connect=connect_ro):
+    """Read leads, runs and answered decisions from statev2.sqlite in read-only mode.
+
+    Closed leads and ended decisions are those with cutoff <= time < until; without `until` there is no upper bound.
+    `approved_intents` holds the sha256 of every request whose card ended with "approve", whenever that was.
+    `last_messages` holds the last message of each open lead that is not parked.
     `unreadable_thread_ids` lists every live thread whose data could not be decoded, for the log; they are in no other list.
-    `threads_error` is one short line about them for the reader, or None.
-    Only open leads and runs require project data and thread links.
-    A missing table used by the requested subsets raises sqlite3.OperationalError
-    even when there are no rows.
+    `threads_error` is one short line about them, or None.
+    A missing table raises sqlite3.OperationalError even when there are no rows.
     """
     t0 = time.monotonic()
     if cutoff is None:
         cutoff = now - IDLE_FOLD
-    fleet_details = include_open or include_runs
-    env_id = _environment_id(db_path) if fleet_details else ""
+    env_id = _environment_id(db_path)
     con = connect(db_path)
     try:
         con.execute("BEGIN")
-        # Only these reads can be skipped when there are no leads or active runs.
-        if include_open and include_runs:
-            con.execute("SELECT 1 FROM orchestration_v2_projection_runs LIMIT 0")
-        if include_messages:
-            con.execute("SELECT 1 FROM orchestration_v2_projection_messages LIMIT 0")
-        if include_runs:
-            con.execute("SELECT 1 FROM workflow_steps LIMIT 0")
+        # These reads are skipped when there are no leads or active runs, so a missing table must be found here.
+        for table in ("orchestration_v2_projection_runs", "orchestration_v2_projection_messages", "workflow_steps"):
+            con.execute("SELECT 1 FROM %s LIMIT 0" % table)
 
-        # Match T3's active-shell expression index so SQLite can filter on
-        # settledAt without decoding every thread payload on every check-in.
+        # Match T3's active-shell expression index so SQLite can filter on settledAt without decoding every thread payload.
         settled_at = "CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json, '$.settledAt') END"
-        project_join = "LEFT JOIN projection_projects p ON p.project_id = t.project_id" if fleet_details else ""
-        thread_query = f"""
-            SELECT t.thread_id, t.title, t.created_at, t.updated_at, t.payload_json,
-                   {"p.workspace_root" if fleet_details else "NULL"} AS workspace_root
+        thread_query = """
+            SELECT t.thread_id, t.title, t.updated_at, t.payload_json, p.workspace_root
             FROM orchestration_v2_projection_threads t
-            {project_join}
+            LEFT JOIN projection_projects p ON p.project_id = t.project_id
             WHERE t.deleted_at IS NULL AND t.archived_at IS NULL
         """
-        unsettled_rows = []
-        if include_open:
-            unsettled_rows = con.execute(
-                f"{thread_query} AND ({settled_at}) IS NULL"
-            ).fetchall()
-
         cutoff_iso = cutoff.astimezone(timezone.utc).isoformat()
+        unsettled_rows = con.execute(f"{thread_query} AND ({settled_at}) IS NULL").fetchall()
         settled_rows = con.execute(
-            f"""{thread_query}
-              AND julianday({settled_at}) >= julianday(?)
-            ORDER BY julianday({settled_at}) DESC
-            """,
-            (cutoff_iso,),
+            f"{thread_query} AND julianday({settled_at}) >= julianday(?) ORDER BY julianday({settled_at}) DESC", (cutoff_iso,)
         ).fetchall()
-
-        threads = []
-        closed_leads = []
-        last_messages = {}
-        other_threads = {}
-
         unreadable = set(_unreadable_thread_ids(con))
 
-        def ingest(rows, dest, want_status):
-            for tid, title, cat, uat, pj, wroot in rows:
+        def leads(rows, is_open):
+            found = []
+            for tid, title, updated_at, raw, root in rows:
                 try:
-                    payload = json.loads(pj or "")
+                    payload = json.loads(raw or "")
                 except ValueError:
                     unreadable.add(tid)
                     continue
-                if not is_lead_thread(tid, payload, coordinator_id=coordinator_id, steward_ids=steward_ids):
-                    if include_runs and want_status:
-                        # A run can report to a non-lead. Keep its label without reading messages.
-                        other_threads[tid] = {"title": title, "link": _thread_link(env_id, tid)}
-                    continue
-                status = _latest_run_status(con, tid) if want_status and include_runs else "completed"
-                dest.append(_thread_dict(tid, title, cat, uat, payload, wroot, status, env_id, fleet_details=fleet_details))
+                if is_lead_thread(tid, payload, coordinator_id=coordinator_id, steward_ids=steward_ids):
+                    status = _latest_run_status(con, tid) if is_open else "completed"
+                    found.append(_thread_dict(tid, title, updated_at, payload, root, status, env_id))
+            return found
 
-        ingest(unsettled_rows, threads, True)
-        ingest(settled_rows, closed_leads, False)
+        threads = leads(unsettled_rows, True)
+        # SQLite's dates stop at milliseconds: filter again on the exact time.
+        closed_leads = [t for t in leads(settled_rows, False)
+                        if (dt := parse_time(t["settledAt"])) is not None and in_window(dt, cutoff, until)]
 
-        # Double-filter settled leads using exact UTC datetime comparison (handles fractional seconds / offsets).
-        closed_leads = [t for t in closed_leads if (dt := parse_time(t.get("settledAt"))) is not None and in_window(dt, cutoff, until)]
-
-        active_runs = []
-        changes_ended = []
-        run_threads = {}
-        questions = []
-        decisions_ended = []
-
-        if include_runs:
-            for rid, wf, title, status, detail, result_json, started_at, ended_at in con.execute(
+        active_runs = [
+            {"runId": rid, "workflow": wf, "title": title or rid, "status": status, "detail": detail, "startedAt": started_at}
+            for rid, wf, title, status, detail, started_at in con.execute(
                 """
-                SELECT run_id, workflow, title, status, detail, result_json, started_at, ended_at
+                SELECT run_id, workflow, title, status, detail, started_at
                 FROM workflow_runs
                 WHERE status IN ('running', 'waiting', 'paused') AND ended_at IS NULL
                 ORDER BY started_at DESC
-                """
-            ).fetchall():
-                active_runs.append({
-                    "runId": rid, "workflow": wf, "title": title or rid, "status": status,
-                    "detail": detail, "result": normalize_workflow_result(result_json),
-                    "startedAt": started_at, "endedAt": ended_at,
-                })
-            for rid, wf, title, status, detail, result_json, started_at, ended_at in con.execute(
-                """
-                SELECT run_id, workflow, title, status, detail, result_json, started_at, ended_at
-                FROM workflow_runs
-                WHERE workflow = 'change' AND ended_at IS NOT NULL
-                  AND julianday(ended_at) >= julianday(?)
-                ORDER BY julianday(ended_at) DESC
-                """,
-                (cutoff_iso,),
-            ).fetchall():
-                ended_dt = parse_time(ended_at)
-                if ended_dt is None or not in_window(ended_dt, cutoff, until):
-                    continue
-                changes_ended.append({
-                    "runId": rid, "workflow": wf, "title": title or rid, "status": status,
-                    "detail": detail, "result": normalize_workflow_result(result_json),
-                    "startedAt": started_at, "endedAt": ended_at,
-                })
-            active_ids = [r["runId"] for r in active_runs]
-            if active_ids:
-                ph = ",".join("?" * len(active_ids))
-                for rid, sres in con.execute(
-                    f"SELECT run_id, result_json FROM workflow_steps WHERE run_id IN ({ph}) AND name = 'resolve-thread'",
-                    active_ids,
-                ).fetchall():
-                    thread_id = (normalize_workflow_result(sres) or {}).get("threadId")
-                    if isinstance(thread_id, str) and thread_id:
-                        run_threads[rid] = thread_id
+                """)
+        ]
+        linked_threads = set()
+        if active_runs:
+            for sres, in con.execute(
+                "SELECT result_json FROM workflow_steps WHERE run_id IN (%s) AND name = 'resolve-thread'" % ",".join("?" * len(active_runs)),
+                [r["runId"] for r in active_runs],
+            ):
+                thread_id = (normalize_workflow_result(sres) or {}).get("threadId")
+                if isinstance(thread_id, str) and thread_id:
+                    linked_threads.add(thread_id)
 
-            # A run can outlive the closed-lead window. Fetch only its target's label.
-            missing = set(run_threads.values()).difference(other_threads, (t["threadId"] for t in threads + closed_leads))
-            if missing:
-                ph = ",".join("?" * len(missing))
-                for tid, title, project_id, root in con.execute(
-                    f"""
-                    SELECT t.thread_id, t.title, t.project_id, p.workspace_root
-                    FROM orchestration_v2_projection_threads t
-                    LEFT JOIN projection_projects p ON p.project_id = t.project_id
-                    WHERE t.thread_id IN ({ph}) AND t.deleted_at IS NULL AND t.archived_at IS NULL
-                    """,
-                    tuple(missing),
-                ):
-                    other_threads[tid] = {"title": title, "link": _thread_link(env_id, tid),
-                                          "projectId": project_id, "workspaceRoot": root or ""}
+        decisions_ended, approved_intents = [], set()
+        for rid, title, status, result_json, ended_at in con.execute(
+            """
+            SELECT run_id, title, status, result_json, ended_at
+            FROM workflow_runs
+            WHERE workflow = 'decision' AND ended_at IS NOT NULL
+            ORDER BY julianday(ended_at) DESC
+            """
+        ):
+            res = normalize_workflow_result(result_json) or {}
+            key, outcome, choice = (value if isinstance(value, str) else "" for value in map(res.get, ("key", "outcome", "choice")))
+            intent = LAND_INTENT.match(key)
+            if intent and choice == "approve":
+                approved_intents.add(intent.group(1))
+            ended = parse_time(ended_at)
+            if ended is not None and in_window(ended, cutoff, until):
+                decisions_ended.append({"runId": rid, "title": title or rid, "status": status, "key": key, "outcome": outcome,
+                                        "choice": choice, "endedAt": ended_at})
 
-            for rid, name, wf, req_json, opened_at in con.execute(
-                """
-                SELECT run_id, name, workflow, request_json, opened_at
-                FROM workflow_waits
-                WHERE signalled_at IS NULL
-                ORDER BY opened_at ASC
-                """
-            ).fetchall():
-                try:
-                    req = json.loads(req_json or "{}")
-                except ValueError:
-                    req = {}
-                questions.append({
-                    "runId": rid, "name": name, "kind": wf, "askedAt": opened_at, "request": req,
-                })
-
-        if include_decisions:
-            for rid, wf, title, status, result_json, ended_at in con.execute(
-                """
-                SELECT run_id, workflow, title, status, result_json, ended_at
-                FROM workflow_runs
-                WHERE workflow = 'decision' AND ended_at IS NOT NULL
-                  AND julianday(ended_at) >= julianday(?)
-                ORDER BY julianday(ended_at) DESC
-                """,
-                (cutoff_iso,),
-            ).fetchall():
-                ended_dt = parse_time(ended_at)
-                if ended_dt is None or not in_window(ended_dt, cutoff, until):
-                    continue
-                res = normalize_workflow_result(result_json) or {}
-                key, outcome, choice = res.get("key"), res.get("outcome"), res.get("choice")
-                decisions_ended.append({
-                    "runId": rid,
-                    "title": title or rid,
-                    "status": status,
-                    "key": key if isinstance(key, str) else "",
-                    "outcome": outcome if isinstance(outcome, str) else "",
-                    "choice": choice if isinstance(choice, str) else "",
-                    "endedAt": ended_at,
-                })
-
-        linked_threads = set(run_threads.values())
+        last_messages = {}
         for thread in threads:
             tid = thread["threadId"]
             thread["parked"] = is_parked_lead(thread, now, has_active_run=tid in linked_threads)
-            if include_messages and (include_parked_messages or not thread["parked"]):
-                last_messages[tid] = _last_message_text(con, tid)
-        if include_messages:
-            for thread in closed_leads:
-                tid = thread["threadId"]
+            if not thread["parked"]:
                 last_messages[tid] = _last_message_text(con, tid)
 
         unreadable_ids = sorted(unreadable)
@@ -902,13 +593,10 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
             "threads": threads,
             "threads_error": unreadable_threads_error(unreadable_ids),
             "unreadable_thread_ids": unreadable_ids,
-            "other_threads": other_threads,
             "closed_leads": closed_leads,
             "active_runs": active_runs,
-            "changes_ended": changes_ended,
-            "questions": questions,
-            "run_threads": run_threads,
             "decisions_ended": decisions_ended,
+            "approved_intents": approved_intents,
             "last_messages": last_messages,
             "elapsed_ms": (time.monotonic() - t0) * 1000.0,
         }
@@ -920,12 +608,11 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
         con.close()
 
 
-def read_actions(actions_path, cutoff=None, *, include_refusals=True, until=None):
-    """Scan all receipts because in-window results can arrive out of order."""
-    path = Path(actions_path)
+def read_actions(actions_path, cutoff=None, *, until=None):
+    """(results, error). Scan all receipts because in-window results can arrive out of order."""
     try:
-        with path.open(encoding="utf-8") as lines:
-            return parse_actions_lines(lines, cutoff, include_refusals=include_refusals, until=until), None
+        with Path(actions_path).open(encoding="utf-8") as lines:
+            return parse_actions_lines(lines, cutoff, until=until), None
     except FileNotFoundError:
         return parse_actions_lines([]), None
     except (OSError, UnicodeDecodeError) as error:
@@ -944,18 +631,14 @@ def read_workflow_alerts(workflows_path, cutoff=None, until=None):
 
 
 def read_state_fyis(state_md_path):
-    """Read `## Unsent FYIs` and mtime from STATE.md strictly read-only.
+    """Read the notes under `## Unsent FYIs` of STATE.md, strictly read-only.
 
     A missing file is an error. `heading_found` is False only when the file was read, is not the empty state and has no such heading.
     """
-    path = Path(state_md_path)
     try:
-        with path.open(encoding="utf-8") as handle:
-            text = handle.read()
-            # After the read, so a change made during it counts as later than the text, never as part of an older file.
-            stat_res = os.fstat(handle.fileno())
+        text = Path(state_md_path).read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as error:
-        return {"fyis": [], "mtime": None, "error": str(error), "heading_found": True}
-    return {"fyis": parse_unsent_fyis(text), "mtime": stat_res.st_mtime, "error": None,
+        return {"fyis": [], "error": str(error), "heading_found": True}
+    return {"fyis": parse_unsent_fyis(text), "error": None,
             "heading_found": FYI_SECTION.search(text) is not None
             or [line.rstrip() for line in text.splitlines() if line.strip()] == EMPTY_STATE}
