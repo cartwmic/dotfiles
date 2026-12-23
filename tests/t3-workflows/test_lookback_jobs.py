@@ -45,7 +45,7 @@ const run = async (host) => {
   }
   return out;
 };
-script.reply = () => allClear();
+script.reply = (_name, opts) => verdicts(opts, allClear());
 const RAN = { 'steward-retro': ['healthy', 1], 'steward-retro-mistakes-report': ['precheck-quiet', 0], 'steward-retro-intent-replay': ['healthy', 1] };
 const SKIPPED = Object.fromEntries(moved.map((n) => [n, ['skipped-disabled', 0]]));
 same([await run('omarchy'), await run('agent-host')], [RAN, SKIPPED], 'each job runs on the desktop and is skipped on the cluster host');
@@ -61,7 +61,8 @@ console.log(JSON.stringify({ ok: true }));
 # The rules of the Monday check on their own: no command, no model.
 RULES = r"""
 runScenario(async () => {
-const { pickReplayPrs, replayReport } = stewardsMod;
+const { pickReplayPrs, withVerdicts } = stewardsMod;
+const replayReport = (...args) => { const { replay, ...said } = stewardsMod.replayReport(...args); return said; };
 const since = Date.now() - 7 * 24 * 3_600_000;
 const pick = (...prs) => pickReplayPrs(prs, since);
 same(pick(mergedPr('o/a', 1, 'text\nIntent: x', 3), mergedPr('p/a', 1, 'Intent: y\r\n', 1), mergedPr('o/b', 2, 'the Intent: is not a line of its own', 2), mergedPr('o/c', 3, 'Intent: z', 24 * 7 + 1), mergedPr('o/c', 4, '', 24 * 7 + 1), mergedPr('o/a', 5, '', 4)),
@@ -73,17 +74,24 @@ same(pick(), { picked: [], later: [], without: [] }, 'an empty week');
 const ok = (pr) => ({ pr, code: 0, why: '' });
 const bad = (pr, why) => ({ pr, code: 2, why });
 const list = (picked, later = [], without = []) => ({ picked, later, without });
-same(replayReport([ok('o/a#3')], list(['o/a#3'])), { top: '1 checked, except any named below as not reviewed.', rest: 'No other PR was merged in the last 7 days.', finding: false }, 'all checked, and no other');
+same(replayReport([ok('o/a#3')], list(['o/a#3'])), { top: '1 checked.', rest: 'No other PR was merged in the last 7 days.', finding: false }, 'all checked, and no other');
 same(replayReport([ok('o/a#3')], list(['o/a#3'], ['o/b#9', 'o/a#2'], ['o/a#1', 'p/a#1'])), {
-  top: '1 checked, except any named below as not reviewed.',
+  top: '1 checked.',
   rest: 'Other PRs merged in the last 7 days, not checked: 4.\nThey name an approved request, but there are 10 newer ones (2): o/b #9; o/a #2.\nThey name no approved request (2): o/a #1; p/a #1.', finding: false,
 }, 'PRs that were not picked are no finding, and each number is there with its repository');
-same(replayReport([ok('o/a#3'), bad('p/a#3', 'exit 2: it is gone'), bad('o/b#1', 'it ran out of time')], list([])).top, '1 checked, except any named below as not reviewed. Picked but not checked (2): p/a#3 (exit 2: it is gone); o/b#1 (it ran out of time).', 'a pass of one PR does not clear another with the same repository name');
+same(replayReport([ok('o/a#3'), bad('p/a#3', 'exit 2: it is gone'), bad('o/b#1', 'it ran out of time')], list([])).top, '1 checked. Picked but not checked (2): p/a#3 (exit 2: it is gone); o/b#1 (it ran out of time).', 'a pass of one PR does not clear another with the same repository name');
 same([replayReport([ok('o/a#3'), bad('o/a#4', 'x')], list([])).finding, replayReport([bad('o/a#4', 'x')], list([])).finding], [true, true], 'a picked PR that could not be checked is a finding');
 same(replayReport([bad('o/a#4', 'x')], list([])).top, '0 checked. Picked but not checked (1): o/a#4 (x).', 'none of the picked ones');
 const none = replayReport([], list([], [], ['o/a#1']));
 same([none.top, none.finding], ['0 checked: no PR merged in the last 7 days names an approved request.', true], 'none picked is a finding');
 same(replayReport([ok('o/a#3')], list(['o/a#3']), 7).rest, 'No other PR was merged in the last 7 days.\nGitHub counted 7 more merged PRs than it listed: their numbers are not known.', 'what GitHub left out is said');
+
+// only a PR with a `Reviewed:` line counts
+const three = stewardsMod.replayReport([ok('o/a#1'), ok('o/a#12'), ok('p/a#1'), bad('o/b#1', 'x')], list([]));
+const counted = (reply) => { const r = withVerdicts(three, reply); return [r.report.top, r.report.finding, r.reply]; };
+same(counted('Reviewed: o/a#1\n- `Reviewed: o/a#12`\nReviewed: p/a#1\n\nNONE'), ['3 checked. Picked but not checked (1): o/b#1 (x).', true, 'NONE'], 'all three; the lines go');
+same(counted('Reviewed: o/a#12\nPR o/a#1 departs'), ['1 checked. Picked but not checked (3): o/b#1 (x); o/a#1 (its reviewer gave no verdict); p/a#1 (its reviewer gave no verdict).', true, 'PR o/a#1 departs'], 'a number that only begins the same, the same number elsewhere and a mention in the text are no verdict');
+same(withVerdicts(stewardsMod.replayReport([ok('o/a#1')], list([])), 'Reviewed: o/a#1\nNONE').report.finding, false, 'all reviewed is no finding');
 console.log(JSON.stringify({ ok: true }));
 });
 """
@@ -96,10 +104,10 @@ Date.prototype.getDay = () => 1;
 const NAME = 'steward-retro-intent-replay';
 replayStandIns();
 const NOTICE = 'is waiting on the owner';
-const run = async (reply = allClear()) => {
+const run = async (reply = allClear(), silent = []) => {
   for (const f of [path.join(tmpState, 'agent-ops', 'workflows.jsonl'), t3SendLog]) fs.rmSync(f, { force: true });
   asks.length = 0;
-  script.reply = () => reply;
+  script.reply = (_name, opts) => verdicts(opts, reply, silent);
   const r = await runAsync(NAME, {});
   const rows = logRows().filter((x) => x.workflow === NAME && x.action === 'scheduled-run' && x.outcome !== 'thread-saved');
   const notices = sends().filter((m) => m.stdin.includes(NOTICE)).map((m) => m.stdin);
@@ -115,7 +123,7 @@ let r = await run();
 same([r.outcome, r.turns, r.cards.length, outcomes(r)], ['healthy', 1, 0, ['healthy']], 'nothing departs: one row, no card');
 const numbers = (text) => [...text.matchAll(/#(\d+)/g)].map((m) => Number(m[1])).sort((a, b) => a - b);
 const notChecked = [1, 2, ...without.map((pr) => pr.number)];
-same([r.summary.split('\n')[0], numbers(r.summary)], ['10 checked, except any named below as not reviewed.', notChecked], 'the report: how many were checked, and every number that was not');
+same([r.summary.split('\n')[0], numbers(r.summary)], ['10 checked.', notChecked], 'the report: how many were checked, and every number that was not');
 same(r.rows[0].detail, r.summary, 'the whole report is in the log row');
 for (const n of [3, 12]) if (!r.brief.includes(`### o/a#${n}\n## Owner intent of o/a#${n}`)) fail(`the model gets the block of PR ${n}: ${r.brief}`);
 same([...r.brief.matchAll(/^### /gm)].length, 10, 'the model gets the ten picked PRs and no other');
@@ -124,19 +132,26 @@ same([r.opts.quiet, r.opts.timeout], ['30 minutes', '60 minutes'], 'one slow rev
 // the model finds a departure: the count stands above it, on the card and in the notice
 r = await run('PR o/a#5 departs: PAGE-LINK');
 same([r.outcome, r.cards.length, outcomes(r)], ['flagged', 1, ['flagged', 'flag-answered:approve']], 'a departure is a finding');
-same([r.summary.split('\n').slice(0, 2), numbers(r.summary)], [['10 checked, except any named below as not reviewed.', 'PR o/a#5 departs: PAGE-LINK'], [...notChecked, 5].sort((a, b) => a - b)], 'the count, the finding, then the other numbers');
+same([r.summary.split('\n').slice(0, 2), numbers(r.summary)], [['10 checked.', 'PR o/a#5 departs: PAGE-LINK'], [...notChecked, 5].sort((a, b) => a - b)], 'the count, the finding, then the other numbers');
 same(r.rows[0].detail, r.summary, 'the whole report is in the row of a finding too');
-for (const text of [r.cards[0], r.notices[0]]) if (!text.includes('10 checked, except') || !text.includes('PAGE-LINK')) fail(`the card and the notice say both: ${text}`);
+for (const text of [r.cards[0], r.notices[0]]) if (!text.includes('10 checked.') || !text.includes('PAGE-LINK')) fail(`the card and the notice say both: ${text}`);
 
-// a reviewer that failed: the model names the PR, and that is a finding
-if (!r.brief.includes('that PR was not checked: the status is `finding`')) fail(`the model is told what to do when a reviewer fails: ${r.brief}`);
-r = await run('Not reviewed: o/a#5 (no verdict)');
-same([r.outcome, r.cards.length, r.summary.split('\n').slice(0, 2)], ['flagged', 1, ['10 checked, except any named below as not reviewed.', 'Not reviewed: o/a#5 (no verdict)']], 'a PR without a verdict is no all-clear');
+// a reviewer that gave no verdict, and a turn that ended before its reviewers: named by code, and a finding whatever status the model gives
+r = await run(allClear(), ['o/a#5']);
+same([r.outcome, r.cards.length, r.summary.split('\n').slice(0, 2)], ['flagged', 1, ['9 checked. Picked but not checked (1): o/a#5 (its reviewer gave no verdict).', 'Nothing new.']], 'one reviewer fails');
+for (const status of ['healthy', 'finding', 'could-not-finish']) {
+  for (const text of ['', 'The reviewers are running; I will report when they end.']) {
+    r = await run({ status, text }, Array.from({ length: 12 }, (_, i) => `o/a#${i + 1}`));
+    same([r.outcome, r.cards.length, r.summary.startsWith('0 checked. Picked but not checked (10): o/a#12 (its reviewer gave no verdict); ')], ['flagged', 1, true], `the turn ends early: ${status} ${text}`);
+  }
+}
+r = await run({ status: 'could-not-finish', text: 'shartifacts does not answer' });
+same([r.outcome, r.cards.length, outcomes(r), r.summary.split('\n').slice(0, 2)], ['incomplete', 0, ['incomplete'], ['10 checked.', 'shartifacts does not answer']], 'every verdict is there, and the page is not');
 
 // one of the ten cannot be checked: named with the reason, no all-clear, and the model gets only the nine others
 standIn('review-intent', 'case "$2" in o/a#7) echo "review-intent: a warning first" >&2; echo "review-intent: the request is gone" >&2; exit 2;; esac; echo "## Owner intent of $2"');
 r = await run();
-same([r.outcome, r.cards.length, ...r.summary.split('\n').slice(0, 2)], ['flagged', 1, '9 checked, except any named below as not reviewed. Picked but not checked (1): o/a#7 (exit 2: review-intent: a warning first review-intent: the request is gone).', 'Nothing new.'], 'one of ten fails: a finding, though the model found nothing');
+same([r.outcome, r.cards.length, ...r.summary.split('\n').slice(0, 2)], ['flagged', 1, '9 checked. Picked but not checked (1): o/a#7 (exit 2: review-intent: a warning first review-intent: the request is gone).', 'Nothing new.'], 'one of ten fails: a finding, though the model found nothing');
 if (r.brief.includes('### o/a#7') || !r.notices[0].includes('o/a#7')) fail(`PR 7 goes to the coordinator, not to the model: ${r.notices[0]}`);
 same((await run('PR o/a#5 departs')).summary.split('\n')[1], 'PR o/a#5 departs', 'and a departure of another one still stands below it');
 
@@ -351,7 +366,7 @@ const read = (file) => (fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : ''
 const run = async (name, payload, reply = allClear()) => {
   for (const f of [realLog, ownLog, t3SendLog]) fs.rmSync(f, { force: true });
   asks.length = 0;
-  script.reply = () => reply;
+  script.reply = (_name, opts) => verdicts(opts, reply);
   const { result, calls } = await runAsync(name, payload);
   return { ...result, calls, model: calls.find((c) => c.name.startsWith('run-steward'))?.opts, rows: read(ownLog).trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) };
 };
@@ -406,7 +421,7 @@ same((await tryOut(REPORT)).outcome, 'precheck-failed', 'a report that did publi
 writeMergedPrs(mergedPr('o/a', 1, 'Intent: x', 1), mergedPr('o/a', 2, 'Intent: x', 2));
 standIn('review-intent', 'echo refused >> "$AGENT_HARNESS_GUARD_LOG"; [ "$2" = "o/a#1" ] || { echo "not here" >&2; exit 2; }; echo "## Owner intent of $2"');
 r = await tryOut(REPLAY, 'o/a#1 departs');
-same([r.outcome, r.summary.split('\n').slice(0, 2)], ['flagged', ['1 checked, except any named below as not reviewed. Picked but not checked (1): o/a#2 (exit 2: not here).', 'o/a#1 departs']], 'the Monday check');
+same([r.outcome, r.summary.split('\n').slice(0, 2)], ['flagged', ['1 checked. Picked but not checked (1): o/a#2 (exit 2: not here).', 'o/a#1 departs']], 'the Monday check');
 if (!/nothing stops you: publish no page.*no comment.*in your reply/.test(r.model.brief) || /keeps you read-only/.test(r.model.brief)) fail(`what it is asked, and that nothing stops it: ${r.model.brief}`);
 same(read(path.join(own, 'guard.jsonl')), 'refused\nrefused\n', 'the refusals');
 standIn('review-intent', 'exit 2');
@@ -456,7 +471,7 @@ script.computer = (_name, opts) => {
   const [json, check] = execFileSync('python3', ['-I', file, /count_days\.py (\d+)`/.exec(opts.brief)[1]], { encoding: 'utf8', env: { HOME: home, PATH: '/usr/local/bin:/usr/bin:/bin' } }).trim().split('\n');
   return { status: 'read', json, check: check.replace('CHECK ', ''), mistakes: [], why: '' };
 };
-script.reply = () => allClear();
+script.reply = (_name, opts) => verdicts(opts, allClear());
 const { result, calls } = await runAsync('steward-retro', {});
 if (result.outcome !== 'healthy' || !result.summary.includes('Not read: none.') || !result.summary.includes('Not on that computer: agent-host (small-model checks, scheduled runs, landings, public-text checks, T3 runs, Claude session files)')) fail(JSON.stringify(result));
 const brief = calls.find((c) => c.name === 'run-steward').opts.brief;
@@ -476,18 +491,18 @@ process.env.STEWARD_HOSTNAME = 'omarchy';
 process.env.AGENT_HARNESS_PROFILE = 'personal';
 process.env.PATH = `${path.dirname(process.execPath)}:/usr/local/bin:/usr/bin:/bin`;
 Date.prototype.getDay = () => 1;
-script.reply = () => allClear();
+script.reply = (_name, opts) => verdicts(opts, allClear());
 standIn('review-intent', `exec python3 '${repo}/dot_local/bin/executable_review-intent' "$@"`);
 const digests = [digest, 'b'.repeat(64)];
 digests.forEach((d, i) => fs.writeFileSync(path.join(tmpRoot, `body-${i + 1}`), `What it does.\n\nPlane: ABC-12\nIntent: ${d}\n`));
 standIn('gh', `[ "$1" = api ] && exec cat '${mergedPrsFile}'\nexec cat '${tmpRoot}'/body-"$3"`);
 writeMergedPrs(mergedPr('cartwmic/dotfiles', 1, `Intent: ${digest}`, 5), mergedPr('cartwmic/dotfiles', 9, 'no request', 1));
 let r = await runAsync('steward-retro-intent-replay', {});
-same([r.result.outcome, r.result.summary], ['healthy', '1 checked, except any named below as not reviewed.\nNothing new.\nOther PRs merged in the last 7 days, not checked: 1.\nThey name no approved request (1): cartwmic/dotfiles #9.'], 'the request is found');
+same([r.result.outcome, r.result.summary], ['healthy', '1 checked.\nNothing new.\nOther PRs merged in the last 7 days, not checked: 1.\nThey name no approved request (1): cartwmic/dotfiles #9.'], 'the request is found');
 if (!r.calls[0].opts.brief.includes('### cartwmic/dotfiles#1\n## Owner intent') || !r.calls[0].opts.brief.includes('> 1. Keep the tea warm.')) fail(`the model gets the owner's words: ${r.calls[0].opts.brief}`);
 writeMergedPrs(...digests.map((d, i) => mergedPr('cartwmic/dotfiles', i + 1, `Intent: ${d}`, 5 + i)));
 r = await runAsync('steward-retro-intent-replay', {});
-if (r.result.outcome !== 'flagged' || !/^1 checked, except any named below as not reviewed\. Picked but not checked \(1\): cartwmic\/dotfiles#2 \(exit 2: .*cannot be read/.test(r.result.summary)) fail(`the one with no request on disk: ${JSON.stringify(r.result)}`);
+if (r.result.outcome !== 'flagged' || !/^1 checked\. Picked but not checked \(1\): cartwmic\/dotfiles#2 \(exit 2: .*cannot be read/.test(r.result.summary)) fail(`the one with no request on disk: ${JSON.stringify(r.result)}`);
 console.log(JSON.stringify({ ok: true }));
 });
 """
