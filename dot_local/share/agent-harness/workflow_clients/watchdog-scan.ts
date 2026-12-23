@@ -2365,7 +2365,17 @@ async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPath
   if (problem) found.details.push(`could not save ${path.basename(p.alertedPath)} (alerts may repeat): ${problem}`);
   // A reported thread that left the list: one row, after the drop is saved, so a thread leaves once (and the row is never written twice if the save fails and the drop repeats).
   if (!problem) for (const l of found.quietLeft) appendWorkflowLog("watchdog-hourly", "left", `${l.reason}`, { action: "watchdog-quiet", threadId: l.threadId, msgId: l.msgId, reason: l.reason });
+  await logPlaneCopies();
   return found;
+}
+
+// How many sessions still have their own copy of the Plane tools, and the memory of the shared one (docs/plane-shared.md). One row a scan, only on a computer that has the shared copy's command.
+// It only measures: a failed measurement is on the row and never a candidate.
+async function logPlaneCopies(): Promise<void> {
+  const bin = path.join(os.homedir(), ".local/bin/plane-shared");
+  if (!fs.existsSync(bin)) return;
+  const row = await runText(bin, ["measure"], { timeout: 10_000 }).then((text) => JSON.parse(text)).catch((err) => ({ reason: String((err as Error).message ?? err).split("\n")[0] }));
+  appendWorkflowLog("watchdog-hourly", "reason" in row ? "not-measured" : "measured", "", { action: "plane-copies", ...row });
 }
 
 // A manual proof run (`t3 workflow start --key <new key> --input '{"proof":{"t3Db":"...","alertedPath":"..."}}' watchdog-hourly`): only the thread check, against a scratch database and its own dedupe file under the

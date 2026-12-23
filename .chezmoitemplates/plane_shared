@@ -1,0 +1,15 @@
+{{- /* plane_shared: the one shared copy of the Plane tools (docs/plane-shared.md) as JSON {"host", "on", "address", "entries"}.
+  host     true where the shared copy can run: the personal profile on Linux, outside container mode (no systemd there).
+  on       true when this computer's setting file (~/.config/agent-harness/plane-shared, written by the `plane-shared` command) says "on". Everywhere else, and
+           before the first `plane-shared on`, it is false and every list keeps the start command.
+  address  where the service listens. 17713 is outside the ports Linux (32768-60999) and Kubernetes (30000-32767) hand out by themselves.
+  entries  the `plane` entry of the shared list in its two forms. servers.json.tmpl renders one of them; the command reads both from entries.json. */ -}}
+{{- $host := and (eq (printf "%v" (dig "profile" "" .)) "personal") (eq .chezmoi.os "linux") (not (includeTemplate "container" . | fromJson).enabled) -}}
+{{- $setting := joinPath (toString .chezmoi.destDir) ".config/agent-harness/plane-shared" -}}
+{{- $on := false -}}
+{{- if $host -}}{{- if stat $setting -}}{{- $on = eq (include $setting | trim) "on" -}}{{- end -}}{{- end -}}
+{{- $address := "127.0.0.1:17713" -}}
+{{- $entries := dict
+      "shared" (dict "type" "http" "url" (printf "http://%s/mcp" $address))
+      "private" (dict "command" (printf "%s/.local/bin/plane-mcp" .chezmoi.homeDir)) -}}
+{{- dict "host" $host "on" $on "address" $address "entries" $entries | toJson -}}
