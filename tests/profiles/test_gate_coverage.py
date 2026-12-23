@@ -89,7 +89,6 @@ SAMPLES = {
     "heredoc": ("cat <<EOF\n`date`\nEOF", "cat <<'EOF'\n`date`\nEOF"),
     "credential": ("cat ~/.netrc", "config-show ~/.netrc"),
     "live_git": ("git -C ~/coordinator-work merge origin/main", "git -C ~/coordinator-work log -1"),
-    "heavy": ("npm test", "run-and-wake -- kgate -- npm test"),
     "kube": ("kubectl --context example-context get pods", "kubectl get pods"),
     "rollout": ("kubectl rollout restart deploy/agent-host -n agent-host", "kubectl get deploy/agent-host"),
     "docker": ("docker run alpine", "docker ps"),
@@ -106,7 +105,7 @@ def bash_proofs(profile, home, rendered, samples=SAMPLES):
     hooks = home / CHEZMOI_DEST / "hooks"
     hooks.mkdir(parents=True)
     for name in ("refuse_pattern_kill.py", "gh_surface.py"):
-        shutil.copy(HOOK_SRC / name, hooks / name)
+        shutil.copy(hooks_render.hooks_dir(profile) / name, hooks / name)
     (hooks / "bash_rules.py").write_text(rendered)
     (hooks / "profile").write_text(profile)
     checkout = home / ("coordinator-work" if profile == WORK else "git/coordinator")
@@ -127,7 +126,7 @@ if json.load(sys.stdin)["value"] == "git tag":
         import refuse_pattern_kill as hook
     finally:
         sys.path.pop(0)
-    names = [rule.__name__.removesuffix("_rule") for rule in module["RULES"]]
+    names = [rule.__name__.removesuffix("_rule") for rule in module["RULES"] if rule.__name__ != "heavy_rule"]  # in the work render only, and off on that machine
     missing = {"bash_engine"} if profile == PERSONAL else {"shartifact_switch"}
     if sorted(names) != sorted(samples.keys() - missing):
         raise ValueError(f"{profile}: RULES and breach samples differ: {sorted(set(names) ^ (samples.keys() - missing))}")
@@ -156,9 +155,9 @@ if json.load(sys.stdin)["value"] == "git tag":
     coverage = {}
     for name, (bad, good) in samples.items():
         inactive = (name in missing or (profile == PERSONAL and name == "shartifacts_link")
-                    or (profile == WORK and name in {"raw_merge", "kube", "rollout", "docker", "heavy"}))
+                    or (profile == WORK and name in {"raw_merge", "kube", "rollout", "docker"}))
         pod = profile == PERSONAL and name in {"issue_body", "live_git", "door"}
-        linux_only = profile == PERSONAL and name in {"docker", "heavy"}
+        linux_only = profile == PERSONAL and name == "docker"
         if linux_only and not sys.platform.startswith("linux"):
             # The host CLI must allow it here. Exercise the Linux branch through the same dispatcher.
             probe(name, bad, None)

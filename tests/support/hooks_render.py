@@ -24,6 +24,7 @@ SOURCE = REPO / "dot_local/share/agent-harness/hooks"
 TEMPLATE = "bash_rules.py.tmpl"
 LIST = "check_files.json.tmpl"   # the files of the checks
 DEADLINE = "guard_deadline.py.tmpl"   # the time limit of the checks
+CLASSIFIER = "refuse_pattern_kill.py.tmpl"   # what the programs run: only the personal render moves a big test run to the cluster
 _made = {}
 _rendered = {}
 
@@ -50,8 +51,8 @@ def hooks_dir(profile=None):
         root = Path(tempfile.mkdtemp(prefix="hooks-render-"))
         atexit.register(shutil.rmtree, root, ignore_errors=True)
         out = root / "hooks"
-        shutil.copytree(SOURCE, out, ignore=shutil.ignore_patterns("__pycache__", TEMPLATE, LIST, DEADLINE))
-        for template in (TEMPLATE, LIST, DEADLINE):
+        shutil.copytree(SOURCE, out, ignore=shutil.ignore_patterns("__pycache__", TEMPLATE, LIST, DEADLINE, CLASSIFIER))
+        for template in (TEMPLATE, LIST, DEADLINE, CLASSIFIER):
             (out / template[:-len(".tmpl")]).write_text(render(profile, template))
         _made[profile] = out
     return _made[profile]

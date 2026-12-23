@@ -13,8 +13,9 @@ It fails open: input it cannot read is allowed, and an error inside bash_rules a
 missing beside bash_rules.py, a command that runs gh is refused and names the file to restore (every other command still runs).
 A check that hangs does not fail open: after DEADLINE_S the command is refused (guard_deadline.py; without that file the guard has no limit of its own and the limits around it still hold).
 The bash_rules checks that depend on the profile read AGENT_HARNESS_PROFILE, else the file `profile` beside this script (rendered by chezmoi).
-The heavy-job check runs in the agent host pod (AGENT_HARNESS_CONTAINER=true, else the file `container` beside this script reads `true`, rendered by chezmoi from container mode), and on a personal-profile Linux machine outside the pod for a heavy command not run through `heavy-gate`.
-Every bash_rules refusal is also written as one JSON line ({ts, action, rule, tool, cwd, matched}; `matched` is the command name the rule found, from its fixed list such as `npx vitest`, else null; never the command text, which can hold a token) to ~/.local/state/agent-harness/guard.jsonl (AGENT_HARNESS_GUARD_LOG overrides the path); a write that fails is ignored.
+{{ if ne .profile "personal" }}The heavy-job check runs in the agent host pod (AGENT_HARNESS_CONTAINER=true, else the file `container` beside this script reads `true`, rendered by chezmoi from container mode), and on a personal-profile Linux machine outside the pod for a heavy command not run through `heavy-gate`.
+{{ else }}A command that passes and holds a big test run is changed, on Linux: stdout gets the hook answer with the new command, which runs that part on the cluster (cluster_answer below).
+{{ end }}Every bash_rules refusal is also written as one JSON line ({ts, action, rule, tool, cwd, matched}; `matched` is the command name the rule found, from its fixed list such as `npx vitest`, else null; never the command text, which can hold a token) to ~/.local/state/agent-harness/guard.jsonl (AGENT_HARNESS_GUARD_LOG overrides the path); a write that fails is ignored.
 A rule that has a way past (the Loop Engine write rule: `BASH_ENGINE_OVERRIDE='<why>' loop-engine ...`; the apply rule: `DOTFILES_APPLY_OVERRIDE='<why>' chezmoi apply ...`) also writes one line for each use of it, in the same file, with `action: "override"` and the why (300 characters at most).
 
 What counts: the command position of any simple command, found through quotes, `;`, `&&`, `||`, `|`, `&`, newlines, `( )`, `$( )`,
@@ -724,6 +725,33 @@ def search_tool_message(raw):
     return str(found)
 
 
+{{ if eq .profile "personal" -}}
+MOVERS = ("Bash", "Monitor", "run_command", "pi")  # the tool names of the callers that pass a changed command on: Claude Code and Codex, Antigravity, Pi's big-tests extension. Cursor's guard does not
+
+
+def cluster_answer(command, raw):
+    """The hook answer that moves a big test run to the cluster (bash_rules.on_cluster), else None. Linux only. Claude Code and Codex read it as it is; the Pi and Antigravity adapters take
+    the new command from it. Any error leaves the command as typed."""
+    try:
+        import bash_rules  # its folder is on the path since bash_rules_message
+        data = json.loads(raw)
+        tool, cwd = hook_fields(raw)
+        moved = tool in MOVERS and sys.platform.startswith("linux") and bash_rules.on_cluster(command, cwd or os.getcwd(), os.environ.get("HOME"))
+        if not moved:
+            return None
+        log_refusal("heavy", tool, os.environ, cwd, moved[1][0], action="moved")
+        changed = {**data["tool_input"], "command": moved[0]}
+        answer = {"hookEventName": "PreToolUse", "updatedInput": changed, "additionalContext": bash_rules.TO_CLUSTER}
+        if "turn_id" in data:
+            answer["permissionDecision"] = "allow"  # Codex takes a changed command only with it. In Claude Code it would skip the owner's own permission prompt
+        elif tool == "Bash" and not changed.get("run_in_background"):
+            changed["timeout"] = max(changed.get("timeout") or 0, 600_000)  # Claude Code stops a command after two minutes, and a full cluster takes longer to start
+        return {"hookSpecificOutput": answer}
+    except Exception:
+        return None
+
+
+{{ end -}}
 def arm_deadline():
     try:
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -760,6 +788,11 @@ def main(argv):
     if message:
         sys.stderr.write(message + "\n")
         return 2
+{{- if eq .profile "personal" }}
+    answer = cluster_answer(command, raw)
+    if answer:
+        print(json.dumps(answer))
+{{- end }}
     return 0
 
 

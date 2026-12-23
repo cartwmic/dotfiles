@@ -139,16 +139,16 @@ class ContainerHome(Scratch):
     def test_linked_environments_is_on_in_a_fresh_pods_t3_settings_with_no_script_run(self):   # a peer's `t3 environment link` fails while it is off
         self.assertIs(json.loads((self.home / ".t3/userdata/settings.json").read_text())["linkedEnvironmentsEnabled"], True)
 
-    def test_the_pod_refuses_heavy_jobs_the_guard_runs_and_the_container_file_says_true(self):   # the heavy-job rule in bash_rules.py runs only where this file reads true
+    @unittest.skipUnless(sys.platform.startswith("linux"), "a big test run is moved on Linux only")
+    def test_the_pod_moves_a_big_test_run_to_the_cluster_and_the_container_file_says_true(self):
         self.assertEqual((self.home / ".local/share/agent-harness/hooks/container").read_text().strip(), "true")
         guards = [g for g in self.settings["hooks"]["PreToolUse"] if "refuse_pattern_kill.py" in json.dumps(g)]
         self.assertTrue(guards, "Claude's Bash guard hook is in the pod's settings")
-        payload = json.dumps({"tool_name": "Bash", "cwd": str(self.home), "tool_input": {"command": "npx vitest run"}})
+        payload = json.dumps({"tool_name": "Bash", "cwd": str(ROOT), "tool_input": {"command": "npx vitest run"}})
         env = dict(os.environ, HOME=str(self.home), AGENT_HARNESS_GUARD_LOG=os.devnull)
-        env.pop("AGENT_HARNESS_CONTAINER", None)
-        run = subprocess.run([sys.executable, str(self.home / ".local/share/agent-harness/hooks/refuse_pattern_kill.py")], input=payload, capture_output=True, text=True, env=env)
-        self.assertEqual(run.returncode, 2)
-        self.assertIn("kgate", run.stderr)
+        run = subprocess.run(["sh", "-c", guards[0]["hooks"][0]["command"]], input=payload, capture_output=True, text=True, env=env)
+        self.assertEqual((run.returncode, run.stderr), (0, ""))
+        self.assertEqual(json.loads(run.stdout)["hookSpecificOutput"]["updatedInput"]["command"], "kgate -- npx vitest run")
 
     def test_suite_receipt_is_on_the_pod_and_a_wrapped_kgate_job_passes_the_heavy_job_rule(self):   # AGENT-38: the builder brief tells a pod builder to run `run-and-wake -- suite-receipt run ... -- kgate -- CMD`
         helper = self.home / ".local/bin/suite-receipt"
@@ -224,7 +224,7 @@ class T3SettingsMerge(unittest.TestCase):
 
 
 class ContainerFileOutsideThePod(unittest.TestCase):
-    """The container file reads false on a personal home that is not the pod and on the work profile, so the heavy-job rule does nothing there."""
+    """The container file reads false on a personal home that is not the pod and on the work profile, so the rules for the pod do nothing there."""
     def render(self, profile, container):
         tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, tmp, True)

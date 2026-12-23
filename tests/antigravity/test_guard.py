@@ -102,6 +102,18 @@ class AntigravityGuard(unittest.TestCase):
         # bash_rules.py refuses a sleep inside a while/until loop only (tests/agent-kill-guard/test_bash_rules.py: "sleep 30; echo ok" is allowed).
         self.assertEqual(self.guard(payload("sleep 30; ls")), {"decision": "allow"})
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "a big test run is moved on Linux only")
+    def test_a_big_test_run_goes_to_the_cluster_in_agys_words(self):
+        home = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, home, True)
+        hooks = home / ".local/share/agent-harness/hooks"
+        shutil.copytree(hooks_render.hooks_dir("personal"), hooks)
+        shutil.copy(GUARD, hooks / "antigravity_guard.py")
+        (hooks / "profile").write_text("personal")
+        out = self.guard(json.dumps(dict(json.loads(payload("cd x; npm test")), cwd=str(Path(__file__).resolve().parents[2]))), home)
+        self.assertEqual((out["decision"], out["overwrite"]), ("allow", {"CommandLine": "cd x; kgate -- npm test"}))
+        self.assertIn("moved to the cluster", out["reason"])
+
     def test_a_plain_command_is_allowed(self):
         self.assertEqual(self.guard(payload("ls")), {"decision": "allow"})
 

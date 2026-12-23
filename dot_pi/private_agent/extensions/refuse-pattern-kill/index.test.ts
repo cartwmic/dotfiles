@@ -1,5 +1,6 @@
 // Run: node --test dot_pi/private_agent/extensions/refuse-pattern-kill/index.test.ts
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -7,7 +8,9 @@ import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import extension, { guard, refusal } from "./index.ts";
 
-const REAL = join(dirname(fileURLToPath(import.meta.url)), "../../../../dot_local/share/agent-harness/hooks/refuse_pattern_kill.py");
+const SUPPORT = join(dirname(fileURLToPath(import.meta.url)), "../../../../tests/support");
+const REAL = join(mkdtempSync(join(tmpdir(), "rpk-real-")), "refuse_pattern_kill.py"); // a template: the tests' render helper prints it
+writeFileSync(REAL, execFileSync("python3", ["-c", "import hooks_render as h; print(h.render('personal', h.CLASSIFIER), end='')"], { cwd: SUPPORT }));
 
 test("a pattern kill is refused with the exact-PID reason; ordinary commands are not", () => {
 	const reason = refusal("pkill -f something-harmless", REAL);

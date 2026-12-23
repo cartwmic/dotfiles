@@ -43,6 +43,8 @@ run-and-wake -- kgate test tests/x            # a folder
 kgate test src/a.test.ts "adds two numbers"   # JavaScript or TypeScript
 ```
 
+An agent that types a big run without `kgate` on a personal Linux machine is not refused: the agent hook puts `kgate -- ` in front of it (agent-harness README, "Big test runs").
+
 Which runner:
 
 1. A Python test file is `test*.py` or `*_test.py`; a JavaScript one is `*.test.*` or `*.spec.*` (js, ts, mjs and the like).

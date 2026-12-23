@@ -1426,6 +1426,7 @@ class Docker(unittest.TestCase):
             self.assertTrue(bash_rules.check("docker run alpine", ctx()))
 
 
+@unittest.skipIf(PERSONAL_RENDER, "the personal render moves a big test run to the cluster (test_big_tests_move.py)")
 class Heavy(unittest.TestCase):
     """In the agent host pod a test, journey or stress run is refused and kgate is named; kgate runs, light commands and every other machine pass."""
     REFUSED = [
@@ -1558,11 +1559,6 @@ class Heavy(unittest.TestCase):
 
     def test_a_refusal_tells_the_agent_which_single_python_tests_it_may_run_here(self):
         hint = "One Python test while editing is fine here: `python3 tests/<folder>/test_x.py Class.test_m` (the file run directly), `python3 -m unittest pkg.module.Class.test_name`, `pytest path.py::test_x` or `pytest -k expr`."
-        if os.environ.get("HOOKS_RENDER_PROFILE") == "personal":   # the personal kgate has `kgate test`, which finds the runner and the place
-            hint = "To run a test, type `kgate test <file> [Class.test_m]` or `kgate test <folder>`"
-            for typed in ("kgate test tests/x/test_y.py Class.test_m", "run-and-wake -- kgate test tests/x"):
-                self.assertIsNone(check(typed), typed)
-                self.assertIsNone(check(typed, container=True), typed)
         self.assertIn(hint, check("python3 -m unittest discover", container=True))   # the pod's refusal
         outside = bash_rules.refusal("python3 -m unittest discover", bash_rules.Context(**dict(ctx()._asdict(), platform="linux")))
         self.assertIn(hint, outside[1])                                              # personal Linux outside the pod: the heavy-gate refusal
@@ -1595,7 +1591,7 @@ class Heavy(unittest.TestCase):
 
 class DocumentedSingleTestRuns(unittest.TestCase):
     """A command the repo's own text gives for running ONE test file must pass the heavy rule, or an agent that follows it is refused (and the refusal is logged). The text read
-    is every tracked Markdown and Python file (docs, READMEs, AGENTS.md, test docstrings), except this file and show_heavy_refusals.py, whose lists are the refused commands on purpose. A documented
+    is every tracked Markdown and Python file (docs, READMEs, AGENTS.md, test docstrings), except this file, whose lists are the refused commands on purpose. A documented
     command for a whole suite (`unittest discover -s tests/x`) is not read: those are meant for kgate."""
     maxDiff = None   # a failure lists every file and line
     SINGLE_FILE_FORMS = [
@@ -1614,8 +1610,8 @@ class DocumentedSingleTestRuns(unittest.TestCase):
     def test_every_documented_single_file_run_passes_the_heavy_rule(self):
         refused, seen = [], 0
         for name in self.tracked(".md", ".py"):
-            if name in ("tests/agent-kill-guard/test_bash_rules.py", "tests/agent-kill-guard/show_heavy_refusals.py"):
-                continue   # their lists hold the refused commands on purpose
+            if name == "tests/agent-kill-guard/test_bash_rules.py":
+                continue   # its lists hold the refused commands on purpose
             try:
                 lines = (ROOT / name).read_text(errors="replace").splitlines()
             except OSError:
@@ -1638,6 +1634,7 @@ class DocumentedSingleTestRuns(unittest.TestCase):
         self.assertEqual(silent, [], "run directly (the form the refusal's hint gives) these files run no test: add `if __name__ == \"__main__\": unittest.main()`")
 
 
+@unittest.skipIf(PERSONAL_RENDER, "the personal render moves a big test run to the cluster (test_big_tests_move.py)")
 class HeavyOutsideThePod(unittest.TestCase):
     WRAPS = ["kgate -- %s", "kgate --wait 60 -- %s", "run-and-wake -- kgate -- %s", "run-and-wake -- kgate --wait 7200 -- %s"]
 
@@ -2414,6 +2411,7 @@ class Hook(unittest.TestCase):
         payload = {"tool_name": "Bash", "cwd": self.tmp, "tool_input": {"command": command}}
         return _run_hook_proc(self.hooks / "refuse_pattern_kill.py", input=json.dumps(payload), env=env)
 
+    @unittest.skipIf(PERSONAL_RENDER, "the personal render moves a big test run to the cluster (test_big_tests_move.py)")
     def test_the_pod_comes_from_the_container_file_beside_the_script(self):
         for text, want in [("true\n", 2), ("false\n", 0), (None, 0), ("", 0)]:
             with self.subTest(container_file=text):
@@ -2424,6 +2422,7 @@ class Hook(unittest.TestCase):
                     self.assertIn("kgate", run.stderr)
         self.set_container_file(None)
 
+    @unittest.skipIf(PERSONAL_RENDER, "the personal render moves a big test run to the cluster (test_big_tests_move.py)")
     def test_the_container_env_var_overrides_the_file(self):
         self.set_container_file("false\n")
         self.assertEqual(self.run_pod_hook("npm test", container_env="true").returncode, 2)
@@ -2431,6 +2430,7 @@ class Hook(unittest.TestCase):
         self.assertEqual(self.run_pod_hook("kgate -- npm test", container_env="false").returncode, 0)
         self.set_container_file(None)
 
+    @unittest.skipIf(PERSONAL_RENDER, "the personal render moves a big test run to the cluster (test_big_tests_move.py)")
     def test_the_heavy_refusal_carries_the_phrase_the_pi_extension_blocks_on(self):   # refuse-pattern-kill/index.ts REFUSAL_MARK
         self.set_container_file("true\n")
         run = self.run_pod_hook("npx vitest run")
@@ -2438,6 +2438,7 @@ class Hook(unittest.TestCase):
         self.assertIn("refused in agent sessions", run.stderr)
         self.set_container_file(None)
 
+    @unittest.skipIf(PERSONAL_RENDER, "the personal render moves a big test run to the cluster (test_big_tests_move.py)")
     def test_a_python_suite_is_refused_and_one_test_passes_through_the_real_script(self):
         self.set_container_file("true\n")
         for command in ("python3 -m unittest discover -s tests/x", "python3 -m unittest", "pytest tests", "scripts/ci-linux.sh", "python3 tools/linux_check.py --jobs 6",
@@ -2460,6 +2461,7 @@ class Hook(unittest.TestCase):
                 self.assertEqual(self.run_pod_hook(command).returncode, 0)
         self.set_container_file(None)
 
+    @unittest.skipIf(PERSONAL_RENDER, "the personal render moves a big test run to the cluster (test_big_tests_move.py)")
     def test_a_refusal_is_one_json_line_in_the_guard_log(self):
         log = Path(self.tmp) / "state" / "guard.jsonl"
         log.parent.mkdir(exist_ok=True)
@@ -2473,6 +2475,7 @@ class Hook(unittest.TestCase):
         self.assertNotIn("command", records[0])  # a refused command can hold a token
         self.assertRegex(records[0]["ts"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d")
 
+    @unittest.skipIf(PERSONAL_RENDER, "the personal render moves a big test run to the cluster (test_big_tests_move.py)")
     def test_the_record_holds_the_matched_command_and_the_directory_but_not_the_rest_of_the_command(self):
         log = Path(self.tmp) / "state" / "guard.jsonl"
         log.parent.mkdir(exist_ok=True)
@@ -2490,6 +2493,7 @@ class Hook(unittest.TestCase):
         for record in records:
             self.assertEqual(record["cwd"], self.tmp)
 
+    @unittest.skipIf(PERSONAL_RENDER, "the personal render moves a big test run to the cluster (test_big_tests_move.py)")
     def test_a_record_without_a_tool_name_is_still_logged(self):   # the Pi extension sends tool_name "bash"; other callers may send none
         log = Path(self.tmp) / "state" / "guard.jsonl"
         log.parent.mkdir(exist_ok=True)

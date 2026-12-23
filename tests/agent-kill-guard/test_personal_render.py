@@ -59,7 +59,7 @@ class PersonalRender(unittest.TestCase):
             path.write_text(self.personal)
             py_compile.compile(str(path), cfile=str(Path(tmp) / "x.pyc"), doraise=True)
         rules = re.search(r"^RULES = \((.*)\)$", self.personal, re.M).group(1)
-        self.assertEqual(rules.replace("shartifact_switch_rule, ", ""), re.search(r"^RULES = \((.*)\)$", self.work, re.M).group(1).replace("bash_engine_rule, ", ""))
+        self.assertEqual(rules.replace("shartifact_switch_rule, ", ""), re.search(r"^RULES = \((.*)\)$", self.work, re.M).group(1).replace("bash_engine_rule, ", "").replace("heavy_rule, ", ""))
 
     # The lines the personal render rewords (the template guards on them): personal text -> the work line it has. The work render keeps each work line exactly.
     REWORDED = {
@@ -69,8 +69,6 @@ class PersonalRender(unittest.TestCase):
             "              names kgate and a throwaway namespace on the homelab cluster (ledger grant 21). Read-only commands (`docker ps`, `images`,",
         '    "Run the job on kgate (`run-and-wake -- kgate -- <cmd>`), or in a throwaway namespace on the homelab cluster "':
             '    "Run the job on kgate (`run-and-wake -- kgate -- <cmd>`), or in a throwaway namespace on the homelab cluster under ledger grant 21 "',
-        'ONE_TEST = "To run a test, type `kgate test <file> [Class.test_m]` or `kgate test <folder>`: one named test runs here for up to a minute, the rest on the cluster (for a long run: `run-and-wake -- kgate test <folder>`)."':
-            'ONE_TEST = "One Python test while editing is fine here: `python3 tests/<folder>/test_x.py Class.test_m` (the file run directly), `python3 -m unittest pkg.module.Class.test_name`, `pytest path.py::test_x` or `pytest -k expr`."',
         '        message = Matched(_comment_refusal(gh, repo or "OWNER/REPO"), "gh " + command)':
             '        message = Matched(PUBLIC_COMMENT % (gh.group, gh.verb, repo or "OWNER/REPO", gh.group, gh.verb), "gh " + command)',
         "              `issue-open --title T --body-file F`, which checks the title and the body for private details, then runs":
@@ -105,15 +103,17 @@ class PersonalRender(unittest.TestCase):
             self.assertIn(personal_line, personal)
             self.assertIn(work_line, work)
         lines = [self.REWORDED.get(l, l) for l in self.strip_switch(self.personal).splitlines()]
-        self.assertEqual([l for l in lines if l not in work and not l.startswith(("RULES = (", '"""Fourteen refusals', '"""Thirteen refusals'))], [])
+        self.assertEqual([l for l in lines if l not in work and not l.startswith(("RULES = (", '"""Sixteen refusals'))], [])
 
     @staticmethod
     def strip_switch(text):
-        """The two things the personal render adds: the shartifact-switch rule (the Bash side of the vouch kill-switch guard), its two header lines and its place in RULES, and
+        """The three things the personal render adds: the move of a big test run to the cluster (its header lines, TO_CLUSTER and the functions up to on_cluster), the shartifact-switch rule (the Bash side of the vouch kill-switch guard), its two header lines and its place in RULES, and
         the wording that names the agent-written header."""
         text = re.sub(r"# --- agent-header: personal only \(begin\) ---.*?# --- agent-header: personal only \(end\) ---\n", "", text, flags=re.S)
         text = re.sub(r"# --- shartifact-switch: personal only \(begin\) ---.*?# --- shartifact-switch: personal only \(end\) ---\n", "", text, flags=re.S)
         text = re.sub(r"  shartifact-switch \(personal only\).*\n.*\n", "", text)
+        text = re.sub(r"  A test, journey or stress run .*\n.*\n.*\n|^TO_CLUSTER = \((?:\n .*)*\n\)$", "", text, flags=re.M)
+        text = re.sub(r"^def _big_runs.*?(?=^HOME_SEARCHERS)", "", text, flags=re.M | re.S)
         return text.replace("shartifact_switch_rule, ", "")
 
     def test_the_personal_render_adds_only_the_shartifact_switch_rule(self):
@@ -173,8 +173,6 @@ class PersonalRender(unittest.TestCase):
                 ("status_write", "gh api -X POST repos/cartwmic/dotfiles/statuses/abc1234 -f state=success -f context=merge-gate/passed", {}),
                 ("public_comment", "gh pr comment 5 -R cartwmic/dotfiles --body hello", {"visibility": lambda repo: "public"}),
                 ("docker", "docker run --rm alpine true", {}),
-                ("heavy", "npm test", {"container": True}),
-                ("heavy", "npm test", {"container": False}),
                 ("stash", "git stash push -m x", {}),
                 ("home_search", "find ~ -name x", {}),
                 ("live_git", "git reset --hard origin/main", {"cwd": live, "container": True}),
@@ -200,7 +198,7 @@ class PersonalRender(unittest.TestCase):
                     self.assertIsNone(bash_rules.refusal(text, ctx(**kw)))
 
             active = [rule for rule in bash_rules.RULES if rule not in (bash_rules.shartifacts_link_rule, bash_rules.door_rule)]
-            self.assertEqual(len(active), 18)
+            self.assertEqual(len(active), 17)
             self.assertEqual(refused_by, {rule.__name__.replace("_rule", "") for rule in active})
             self.assertNotIn("ledger", (bash_rules.__doc__ or "").lower())
 

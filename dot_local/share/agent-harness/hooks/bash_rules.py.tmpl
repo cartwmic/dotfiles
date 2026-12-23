@@ -1,4 +1,4 @@
-"""Seventeen refusals for an agent's shell command, run by refuse_pattern_kill.py after its pkill check, and the door rule that tells a playbook rule. Each names the fix.
+"""{{ if ne .profile "personal" }}Seventeen{{ else }}Sixteen{{ end }} refusals for an agent's shell command, run by refuse_pattern_kill.py after its pkill check, and the door rule that tells a playbook rule. Each names the fix.
 
 {{/* Profile scope: work keeps its own merge checks and has no personal homelab grant, agent-host volume,
   Linux cluster runner or publication switch. The personal desktop has no coordinator checkout for issue or
@@ -73,7 +73,7 @@
               asks `gh_surface.surface` and refuses only on its STATUS effect. merge_rule and pr_body_rule skip a STATUS surface, so this rule owns every status write. Not seen: `curl`, a script file, a query built by shell expansion, a check-run
               write, and the shared `gh` token.
 
-  heavy       (agent host pod; Linux outside the pod)  a test, journey or stress run in the pod itself: `npm test` / `npm t` / `npm run test*` (and pnpm, yarn, bun,
+{{ if ne .profile "personal" }}  heavy       (agent host pod; Linux outside the pod)  a test, journey or stress run in the pod itself: `npm test` / `npm t` / `npm run test*` (and pnpm, yarn, bun,
               `yarn workspace <x> test`, `corepack pnpm test`), `vitest` (also `npx`, `bunx`, `pnpx`, `pnpm exec`, `npm exec`, `node .../vitest`),
               `python3 scripts/journeys.py` (also `uv run scripts/journeys.py`), `stress` and `stress-ng`, and a whole Python suite: `python3 -m unittest discover ...`
               (any options), `python3 -m unittest` with no test name (it discovers) or with a module, class or file name, `python3 -m pytest` / `pytest` / `py.test` with no `::` node id and
@@ -89,7 +89,10 @@
               AGENT_HARNESS_CONTAINER=true. Outside the pod, on a personal Linux machine (the host's platform), the same commands are refused unless they run under
               `kgate -- ...` (including under `run-and-wake`, even if wrapped in `heavy-gate`); the refusal shows the command rewritten as `run-and-wake -- kgate -- <cmd>`.
               On macOS and on the work profile the rule does nothing.
-  docker      (personal, Linux only)  `docker run`, `docker build`, `docker compose up` and their spellings (`docker container run`,
+{{ else }}  A test, journey or stress run (`npm test`, `vitest`, `scripts/journeys.py`, `stress`, a whole Python suite, this repo's suite drivers, a runner script by its file name, `--jobs N` over a
+              test folder; `_heavy_spelling` has the list) and anything under `heavy-gate` is not refused: on Linux `on_cluster` puts `kgate -- ` in front of it, so it runs on the cluster.
+              One named test, one test file run directly, typecheck, lint and whatever stands after `kgate` stay as typed.
+{{ end }}  docker      (personal, Linux only)  `docker run`, `docker build`, `docker compose up` and their spellings (`docker container run`,
               `docker image build`, `docker buildx build`, `docker builder build`, `docker-compose up`, global options before the
               subcommand such as `docker -H x run` or `docker compose -f f.yml up`): this workstation runs no local Docker; the refusal
               names kgate and a throwaway namespace on the homelab cluster{{ if ne .profile "personal" }} (ledger grant 21){{ end }}. Read-only commands (`docker ps`, `images`,
@@ -309,7 +312,7 @@ DOCKER = (
 )
 
 
-ONE_TEST = {{ if eq .profile "personal" }}"To run a test, type `kgate test <file> [Class.test_m]` or `kgate test <folder>`: one named test runs here for up to a minute, the rest on the cluster (for a long run: `run-and-wake -- kgate test <folder>`)."{{ else }}"One Python test while editing is fine here: `python3 tests/<folder>/test_x.py Class.test_m` (the file run directly), `python3 -m unittest pkg.module.Class.test_name`, `pytest path.py::test_x` or `pytest -k expr`."{{ end }}
+{{ if ne .profile "personal" }}ONE_TEST = "One Python test while editing is fine here: `python3 tests/<folder>/test_x.py Class.test_m` (the file run directly), `python3 -m unittest pkg.module.Class.test_name`, `pytest path.py::test_x` or `pytest -k expr`."
 
 HEAVY = (
     "`%s` is refused in agent sessions in the agent host pod: the pod is shared by every agent and the coordinator, and heavy jobs (tests, journeys, stress runs) run on the cluster (playbook 83fbe006). "
@@ -322,6 +325,13 @@ HEAVY_UNGATED = (
     "`%s` is refused in agent sessions on this machine: heavy jobs (tests, journeys, stress runs) run on the cluster via kgate, not locally or through heavy-gate. "
     "Run it as `%s`. " + ONE_TEST
 )
+{{- else }}TO_CLUSTER = (
+    "The big test run in this command was moved to the cluster: `kgate -- ` was put in front of it, so it did not run on this computer. The cluster gets the files of this checkout "
+    "without the ignored ones (no `node_modules`: `kgate -- sh -c 'npm ci && npm test'`), no exported variable and no other folder, and what the run writes stays there. "
+    "kgate prints its own lines last, so a short `tail` or a `grep` can hide the result: the whole output is in the log its last line names. "
+    "`kgate test <file> [Class.test_m]` runs one named test here. For a long run put `run-and-wake -- ` in front of the command."
+)
+{{- end }}
 
 
 
@@ -1918,7 +1928,7 @@ class Matched(str):
         return self
 
 
-def heavy_rule(walk, ctx):
+{{ if ne .profile "personal" }}def heavy_rule(walk, ctx):
     in_pod = bool(ctx.container)
     if not in_pod and (ctx.profile != "personal" or not (ctx.platform or sys.platform).startswith("linux")):
         return None
@@ -1933,6 +1943,48 @@ def heavy_rule(walk, ctx):
         gated = " ".join(["run-and-wake -- kgate --"] + list(cmd.assigns) + [shlex.quote(word) for word in cmd.words])
         return Matched(HEAVY_UNGATED % (spelling, gated), spelling)
     return None
+{{- else }}def _big_runs(text, cwd, home):
+    """([(command, its spelling)] for each big test run in `text`, and anything else under heavy-gate, that would run here; how many commands hold kgate). An `env`, `timeout` or `nice` in
+    front of a run belongs to it. A run in a folder known to have no kgate.toml is left out: the cluster cannot take it."""
+    found, on_kgate, front = [], 0, None
+    for cmd in Walk(text, cwd, home).cmds:
+        first = front if front and front.words[-len(cmd.words):] == cmd.words else cmd
+        front = first if _base(cmd.words[0]) in ("env", "timeout", "nice") else None
+        if "kgate" in map(_base, cmd.words):
+            on_kgate += 1
+        elif not front and (cmd.cwd is None or any(_has_kgate_file(place) for place in _places(cmd.cwd))):
+            spelling = _heavy_spelling(cmd.words) or ("heavy-gate" if "heavy-gate" in cmd.under else None)
+            found += [(first, spelling)] if spelling else []
+    return found, on_kgate
+
+
+def _has_kgate_file(place):
+    """Whether the checkout that holds `place` has a kgate.toml at its top."""
+    while not os.path.exists(os.path.join(place, ".git")):
+        if place == os.path.dirname(place):
+            return False
+        place = os.path.dirname(place)
+    return os.path.exists(os.path.join(place, "kgate.toml"))
+
+
+def on_cluster(text, cwd, home):
+    """(`text` with `kgate -- ` in front of each big test run, their spellings), or None when it holds none. The rest of the text stays as typed. Each place is proved by reading the changed
+    text again: more kgate commands and fewer runs here. Variables set for the run (`A=1 pytest`) go with it, and so does a `timeout`, so the wait for the cluster does not use it up."""
+    moved = []
+    found, on_kgate = _big_runs(text, cwd, home)
+    while found:
+        for cmd, spelling in found:
+            word, put = (cmd.assigns[0].split("=")[0] + "=", "kgate -- env ") if cmd.assigns else (cmd.words[0], "kgate -- ")
+            changed = (text[:m.start()] + put + text[m.start():] for m in re.finditer(r"(?<![\w./=$-])" + re.escape(word), text))
+            better = next(((new, *read) for new in changed for read in [_big_runs(new, cwd, home)] if read[1] > on_kgate and len(read[0]) < len(found)), None)
+            if better:
+                text, found, on_kgate = better
+                moved.append(spelling)
+                break
+        else:
+            break
+    return (text, moved) if moved else None
+{{- end }}
 
 
 HOME_SEARCHERS = {"find": "find", "bfs": "find", "fd": "fd", "fdfind": "fd", "rg": "rg"}  # command -> the FLAG_ROWS key that reads its flags
@@ -2625,7 +2677,7 @@ def apply_rule(walk, ctx):
     return None
 
 
-RULES = (poll_rule, heredoc_rule, kube_rule, rollout_rule, raw_merge_rule, merge_rule, pr_body_rule, issue_body_rule, status_write_rule, public_comment_rule, docker_rule, heavy_rule, stash_rule, live_git_rule, shartifacts_link_rule, credential_rule, home_search_rule, {{ if ne .profile "personal" }}bash_engine_rule, {{ else }}shartifact_switch_rule, {{ end }}apply_rule, door_rule)
+RULES = (poll_rule, heredoc_rule, kube_rule, rollout_rule, raw_merge_rule, merge_rule, pr_body_rule, issue_body_rule, status_write_rule, public_comment_rule, docker_rule, {{ if ne .profile "personal" }}heavy_rule, {{ end }}stash_rule, live_git_rule, shartifacts_link_rule, credential_rule, home_search_rule, {{ if ne .profile "personal" }}bash_engine_rule, {{ else }}shartifact_switch_rule, {{ end }}apply_rule, door_rule)
 
 
 def refusal(text, ctx):

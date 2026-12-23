@@ -418,6 +418,7 @@ node_tests() {
     dot_pi/private_agent/extensions/shartifact-vouch/index.test.ts \
     dot_pi/private_agent/extensions/t3-text-gate/index.test.ts \
     dot_pi/private_agent/extensions/bash-default-timeout/index.test.ts \
+    dot_pi/private_agent/extensions/big-tests/index.test.ts \
     dot_pi/private_agent/extensions/coordinator-helper-gate/index.test.ts \
     dot_pi/private_agent/extensions/hindsight/index.test.ts \
     dot_pi/private_agent/extensions/inspect-prompt/index.test.ts \

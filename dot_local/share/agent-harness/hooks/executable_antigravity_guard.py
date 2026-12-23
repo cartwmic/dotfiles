@@ -8,6 +8,7 @@ The classifier is ./refuse_pattern_kill.py beside this file (the one Claude Code
 Claude-shaped payload, so one is built here from CommandLine, cwd and conversationId alone; the agy payload is not forwarded. Exit 2 is a refusal.
 Answer, always one JSON object on stdout and exit 0:
   refused               {"decision": "deny", "reason": <the classifier's text>}
+  a big test run        {"decision": "allow", "overwrite": {"CommandLine": <the same command, sent to the cluster>}, "reason": <what changed>}
   anything else         {"decision": "allow"}: a passing command, another tool, garbage input, a missing classifier, an error here.
 A classifier still running after GUARD_LIMIT_S is a refusal too. Any other fault fails open, like the Claude, Codex and Cursor hooks: the command runs. Unlike Cursor's guard it answers "allow" (not nothing)
 for a passing command, because agy's docs name no "no opinion" answer; "allow" skips agy's own approval prompt for that command. Michael's call (the
@@ -48,6 +49,9 @@ def decide(raw):
         return {"decision": "deny", "reason": runpy.run_path(os.path.join(here, "guard_deadline.py"))["expired"]("shell command check", GUARD_LIMIT_S, "antigravity")}
     if result.returncode == 2:
         return {"decision": "deny", "reason": result.stderr.strip()}
+    if result.stdout.strip():
+        changed = json.loads(result.stdout)["hookSpecificOutput"]
+        return {"decision": ALLOW, "reason": changed["additionalContext"], "overwrite": {"CommandLine": changed["updatedInput"]["command"]}}
     return {"decision": ALLOW}
 
 

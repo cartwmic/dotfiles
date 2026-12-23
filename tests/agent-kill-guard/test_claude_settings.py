@@ -17,6 +17,7 @@ os.environ.setdefault("AGENT_HARNESS_GUARD_LOG", os.devnull)  # the hook logs ea
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import hooks_render  # noqa: E402
 import source_slice  # noqa: E402  (execute-template reads a slice of the source: only the templates its text reaches)
 SETTINGS = ROOT / "dot_claude/modify_settings.json.tmpl"
 COMMAND = 'g="$HOME/.local/share/agent-harness/hooks/refuse_pattern_kill.py"; [ -r "$g" ] || exit 0; python3 "$g"; [ $? -eq 2 ] && exit 2; exit 0'
@@ -106,7 +107,7 @@ class GuardSettingsTest(unittest.TestCase):
             self.assertEqual(run(pk, home).returncode, 0)  # script missing: allowed
             deployed = Path(home) / ".local/share/agent-harness/hooks"
             deployed.mkdir(parents=True)
-            shutil.copy(ROOT / "dot_local/share/agent-harness/hooks/refuse_pattern_kill.py", deployed)
+            shutil.copy(hooks_render.hooks_dir() / "refuse_pattern_kill.py", deployed)
             blocked = run(pk, home)
             self.assertEqual(blocked.returncode, 2)
             self.assertIn("pkill is refused in agent sessions", blocked.stderr)

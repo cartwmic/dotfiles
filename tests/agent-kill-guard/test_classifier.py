@@ -1,4 +1,4 @@
-"""The pkill/killall classifier: what it refuses and what it lets through (dot_local/share/agent-harness/hooks/refuse_pattern_kill.py)."""
+"""The pkill/killall classifier: what it refuses and what it lets through (dot_local/share/agent-harness/hooks/refuse_pattern_kill.py.tmpl)."""
 import json
 import os
 import subprocess
@@ -6,8 +6,11 @@ import sys
 import unittest
 from pathlib import Path
 
+sys.path.append(str(Path(__file__).resolve().parents[1] / "support"))
+import hooks_render  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[2]
-SCRIPT = ROOT / "dot_local/share/agent-harness/hooks/refuse_pattern_kill.py"
+SCRIPT = hooks_render.hooks_dir() / "refuse_pattern_kill.py"
 sys.path.insert(0, str(SCRIPT.parent))
 import refuse_pattern_kill as guard  # noqa: E402
 import hook_run  # noqa: E402

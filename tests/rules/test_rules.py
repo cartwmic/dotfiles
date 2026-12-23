@@ -144,7 +144,7 @@ class Command(unittest.TestCase):
                 (repo / path).symlink_to(ROOT / path)
             for path in ("agent_check", "rules", "canonical", "seats", "design-principles.md"):
                 (harness / path).symlink_to(rules.HARNESS / path)
-            for path in ("refuse_pattern_kill.py", "gh_surface.py", "bash_rules.py.tmpl"):
+            for path in ("refuse_pattern_kill.py.tmpl", "gh_surface.py", "bash_rules.py.tmpl"):
                 shutil.copy(rules.HARNESS / "hooks" / path, harness / "hooks" / path)
             hook = harness / "hooks/bash_rules.py.tmpl"
             samples = repo / "tests/profiles/test_gate_coverage.py"

@@ -17,6 +17,7 @@
 .local/share/agent-alert/tests/**
 .local/share/passage-review/test_passage_review.py
 .pi/agent/extensions/bash-default-timeout/*.test.*
+.pi/agent/extensions/big-tests/*.test.*
 .pi/agent/extensions/refuse-pattern-kill/*.test.*
 .pi/agent/extensions/coordinator-helper-gate/*.test.*
 .pi/agent/extensions/lead-turn-end/*.test.*
@@ -174,6 +175,9 @@ bin/**
 .local/share/agent-harness/hooks/t3_text_leak.py
 .pi/agent/extensions/t3-text-gate
 .pi/agent/extensions/t3-text-gate/**
+# Pi's part of moving a big test run to the cluster.
+.pi/agent/extensions/big-tests
+.pi/agent/extensions/big-tests/**
 {{- end }}
 
 {{- if ne .profile "personal" }}

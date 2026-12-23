@@ -8,7 +8,9 @@ An --env value that starts with @ names a file in fixtures/ (KUBECONFIG=@kubecon
 import json, os, subprocess, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-HOOK = os.path.join(HERE, "..", "..", "dot_local", "share", "agent-harness", "hooks", "refuse_pattern_kill.py")
+sys.path.insert(0, os.path.join(HERE, "..", "support"))
+import hooks_render  # noqa: E402
+HOOK = str(hooks_render.hooks_dir() / "refuse_pattern_kill.py")
 
 
 def main(argv):

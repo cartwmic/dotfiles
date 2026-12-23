@@ -19,6 +19,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import hooks_render  # noqa: E402
 import inproc  # noqa: E402
 import source_tree  # noqa: E402  (the repo's source with its archive URLs pointed at local stand-ins: chezmoi downloads nothing)
 SCRIPT = ROOT / "dot_local/bin/executable_kill-mine"
@@ -176,7 +177,7 @@ class KillMine(Sessions):
             self.assertIn("kill-mine:", run.stderr)
 
 
-HOOK = ROOT / "dot_local/share/agent-harness/hooks/refuse_pattern_kill.py"
+HOOK = hooks_render.hooks_dir() / "refuse_pattern_kill.py"
 # Real commands the hook refused in agent sessions (week of 2026-11-09, retro build-1116 L6), with the command line of the process each one was after.
 REAL = [
     ("pkill -f 'ssh.*18317' 2>/dev/null", "ssh -i k -o BatchMode=yes -f -L 18317:127.0.0.1:18317 homelab"),

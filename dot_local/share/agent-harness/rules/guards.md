@@ -37,9 +37,6 @@ Check comment text before posting to a repository of unknown or public visibilit
 <!-- rule remote-containers tier=3 proof=bash.docker -->
 Run container workloads off the personal Linux desktop.
 
-<!-- rule route-heavy-tests tier=3 proof=bash.heavy -->
-Send heavy suites from personal Linux to the cluster.
-
 <!-- rule preserve-stash tier=3 proof=bash.stash -->
 Leave the shared stash list unchanged.
 
