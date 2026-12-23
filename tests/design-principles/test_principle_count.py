@@ -67,6 +67,10 @@ class PrincipleCountTests(unittest.TestCase):
             self.assertEqual(names, HEADINGS, "%s: PRINCIPLES must have one row per heading in design-principles.md, "
                              "in order, with the same names; add a row for each new principle" % rel)
 
+    def test_the_reader_finds_one_line_that_the_code_and_its_tests_are_the_requirements(self):
+        line = "The code and its tests are the requirements. Maintain no `REQUIREMENTS.md` beside them, in any repository."
+        self.assertEqual(PRINCIPLES_FILE.read_text().splitlines().count(line), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
