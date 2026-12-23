@@ -3,7 +3,7 @@
 stdin: the PANE column of the rank file, one value per line. Prints the first of those values, of the form
 `t3:<thread id>`, that names the nearest thread at or above THREAD (its parent, its parent's parent, ...)
 in T3's thread tree, and nothing when there is none. The nearest wins, so a builder a lead launched takes
-the lead's rank. The walk is t3_lineage.nearest, the one token-efficiency/workstreams.py uses.
+the lead's rank. The walk is t3_lineage.nearest.
 
 T3 database: $WORKSTREAM_RANK_T3_DB, else $T3CODE_HOME/userdata/statev2.sqlite, else ~/.t3/userdata/statev2.sqlite.
 Exit 0 when it could look (found or not); exit 3, with a line on stderr, when it could not read the database.
