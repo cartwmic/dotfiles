@@ -537,7 +537,7 @@ data[7].title='Price';
 await reject('plane',/Plane check failed/);
 const originalBody=data[7].body;
 data[7].body=originalBody.replace(record.plane,'');
-await reject('',/one Plane line/);
+await reject('',/one Plane line\. pr-open --edit adds it from the request/);
 data[7].body=originalBody;
 await reject('red',/ci-ok/,[7,8]);
 assert.equal(git('ls-remote','origin','refs/heads/land/*'),'');

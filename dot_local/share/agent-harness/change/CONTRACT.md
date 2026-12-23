@@ -18,10 +18,11 @@ fields in order as compact UTF-8 JSON with SHA-256.
 
 | Field | Required value |
 | --- | --- |
-| `repo`, `source` | GitHub owner/repo and original owner ask or message ID |
+| `repo` | GitHub owner/repo. A name or a URL will do, and an empty one becomes that of the checkout you are in |
+| `source` | Original owner ask or message ID |
 | `lines` | Verbatim strings starting with `1. `, `2. ` and so on |
 | `exclusions` | One string per exclusion, or `[]` |
-| `plane` | `Plane: PROJ-N` |
+| `plane` | `Plane: PROJ-N`. The key or the link of the item will do |
 | `design` | `design: reviewed <id>` or `design: skipped <one reversible sentence>` |
 | `exceptions` | Any of `spend`, `protected-paths`, `one-way-door`, `work-machine`, or `[]` |
 | `examples` | A few plain sentences on what the owner will be able to do. Each one becomes a test |
@@ -67,8 +68,9 @@ to a hashed field.
 `change verify-intent intent.json` and `change brief intent.json` verify
 the hash and any card and store the record under `coordinator/intents/<sha256>.json`
 in the state directory. `change intent --ask` stores it there as soon as the card
-is open, so a stored record is not an approval. Copy the brief's Plane, Builder and Intent lines
-to each PR. The builder supplies its own model ID. The gate checks the
+is open, so a stored record is not an approval. Copy the brief's Builder and Intent lines
+to each PR. `pr-open` adds the Plane line from the request, and takes the
+repository from it when you give none. The builder supplies its own model ID. The gate checks the
 reviewer's requested model against the seat and its executed model against
 the completed T3 provider turn. A missing execution record blocks review.
 The owner and reviewer check fidelity to the original request and any
@@ -143,7 +145,7 @@ owner's comments that no agent has marked as read. They do not stop a review;
 `land` does stop on them.
 
 A review may start as soon as the owner's card is open, before the answer. Until the yes, put the `Intent:` line that `change intent --ask`
-prints in the PR body, with the Plane and Builder lines. A "no" refuses the
+prints in the PR body, with the Builder line. A "no" refuses the
 review, and so does a request that has no card. `land` still needs the yes, and
 then uses the review that is there. A request that is changed after the review
 has another hash, so it needs a new review. Personal work needs no card, but if

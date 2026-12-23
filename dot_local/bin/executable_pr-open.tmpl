@@ -8,6 +8,7 @@
 # F is a file, or `-` for the body on stdin. Each `--limit L --next N` pair is one known limit of the change and what comes next: pr-open writes them into the body as list items under
 # "## Known limits", in the section the body has, else in a new one at its end. An empty or missing field of a pair is refused (exit 2) and named, before anything else runs; the
 # wording is the author's. A section written by hand is posted as it is.
+# When the body has the `Intent:` line of an approved request, pr-open fills in what that request says: the `Plane:` line, in place of any other one, and the repository when there is no --repo.
 {{ else -}}
 #   pr-open --title T --body-file F [--base BRANCH] [--repo OWNER/REPO] [--head BRANCH] [--draft]
 #   pr-open --edit N --body-file F [--title T] [--repo OWNER/REPO]
@@ -30,7 +31,7 @@
 # Create always uses it. Edit uses it when the PR already has a body.src.md or the body file holds a token; any other edit is the plain check, so a PR opened before the claims form is not held to it. Create cannot write body.src.md until the PR has a number: if that
 # write fails the PR exists, and the last line of stderr says so and where the source must go.
 {{- end }}
-# --repo defaults to the origin of the current directory (stderr names the repo it took), --base to the repo's default branch, --head to the current branch. Prints the PR URL; with `pr-record` on PATH it also prints where the PR's agent record goes and the `pr-body-check <repo> <pr> --skip-intent-review` to run once the record is written (the create-time `--body-file` check does not read it).
+# --repo defaults to {{ if eq .profile "personal" }}the repository of the approved request, else {{ end }}the origin of the current directory (stderr names the repo it took), --base to the repo's default branch, --head to the current branch. Prints the PR URL; with `pr-record` on PATH it also prints where the PR's agent record goes and the `pr-body-check <repo> <pr> --skip-intent-review` to run once the record is written (the create-time `--body-file` check does not read it).
 # Create pushes the branch of THIS directory, so it refuses (exit 2, before the body check and any push) when this directory's origin is not --repo, naming both: a PR for one repo is never opened from another repo's checkout.
 # Log: every run, created, edited, refused or failed, appends one JSON line to ${XDG_STATE_HOME:-~/.local/state}/pr-open/log.jsonl, written from the EXIT trap so no exit path skips it:
 # {utc, mode (create|edit|""), repo, pr (number or null), outcome (created, edited, refused: a body check or one of the guards above said no, failed: anything else), exit, reason (the last stderr line's
@@ -158,6 +159,22 @@ if [ -n "$limits" ]; then
     { print }
     !done && tolower($0) ~ /^#+ known limits[ \t\r]*$/ { printf "\n%s", ENVIRON["LIMITS"]; done = 1 }
     END { if (!done) printf "\n## Known limits\n\n%s", ENVIRON["LIMITS"] }' "$copy" > "$rendered" && cat "$rendered" > "$copy" || fail 2 "cannot write the known limits into the body"
+fi
+# `change` stored the request under its SHA-256. A request that is not on this machine fills in nothing.
+request=${XDG_STATE_HOME:-$HOME/.local/state}/coordinator/intents/$(sed -n 's/^Intent: \([0-9a-f]\{64\}\)[[:space:]]*$/\1/p' "$copy" | head -n 1).json
+if [ -f "$request" ]; then
+  asked=$(python3 -c 'import json, sys; r = json.load(open(sys.argv[1])); print(r["repo"], r["plane"])' "$request") || fail 2 "cannot read the approved request $request"
+  # A number names another pull request in every repository, so an edit goes only where the request, the --repo and the checkout agree.
+  if [ -n "$edit" ]; then
+    given=${repo:-$(git remote get-url origin 2>/dev/null | sed -e 's/\.git$//' -e 's#/*$##' | awk -F'[/:]' 'NF >= 2 { print $(NF-1) "/" $NF }')}
+    [ -z "$given" ] || [ "$(printf '%s' "$given" | tr '[:upper:]' '[:lower:]')" = "$(printf '%s' "${asked%% *}" | tr '[:upper:]' '[:lower:]')" ] ||
+      refuse 2 "the approved request in the Intent line is for ${asked%% *}, but $([ -n "$repo" ] && echo "--repo" || echo "this directory's origin") is $given: pass --repo ${asked%% *} if #$edit is there, or put the right Intent line in the body, nothing was changed"
+  fi
+  if [ -z "$repo" ]; then
+    repo=${asked%% *}
+    printf '[pr-open] repo %s: taken from the approved request (pass --repo OWNER/REPO to use another)\n' "$repo" >&2
+  fi
+  PLANE=${asked#* } awk 'tolower($0) ~ /^[ \t]*plane:/ { next } /^Intent: [0-9a-f]+[ \t\r]*$/ && !done++ { print ENVIRON["PLANE"] } { print }' "$copy" > "$rendered" && cat "$rendered" > "$copy" || fail 2 "cannot write the Plane line into the body"
 fi
 {{- end }}
 
