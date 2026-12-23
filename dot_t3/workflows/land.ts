@@ -5,7 +5,7 @@ import * as timers from "node:timers/promises";
 import { appendAction } from "../../.local/share/agent-harness/change/actionlog.ts";
 import { answered, reservedQuestion } from "../../.local/share/agent-harness/change/intent.ts";
 import { overrideTarget, receipt } from "../../.local/share/agent-harness/change/override.ts";
-import { fitsQuestion, leftOpen, markQuestion, misfits, openReasons, withMark } from "../../.local/share/agent-harness/change/review.ts";
+import { fitsKey, fitsQuestion, leftOpen, markQuestion, openReasons, shownDoubts, withMark } from "../../.local/share/agent-harness/change/review.ts";
 import { loadSeatModels } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import { runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import { endNoticeOnce, readThreadId, safeWorkflowRow, sendToThread } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
@@ -30,17 +30,20 @@ function clients(p: Payload) {
   const io = landIo(p);
   const { home, harness, run, git, api, evidence, current, pin } = io;
   const gh = (...args: string[]) => run("gh", [...args, "--repo", p.repo]).then(s => s.trim());
+  // The answer goes to the thread that started land. Without one the Coordinator gets it.
+  const starter = readThreadId(p.notifyThreadId);
   const openCard = async (request: Question & object): Promise<string> => {
     const started = JSON.parse(await run("t3", ["workflow", "start", "decision", "--key", request.key,
-      "--json", "--input", JSON.stringify(request)]));
+      "--json", "--input", JSON.stringify({ ...request, ...(starter.source === "payload" ? { replyThreadId: starter.threadId } : {}) })]));
     const id = started.runId ?? started.id ?? started.run?.runId;
     if (!id) throw Error("Could not open the owner decision " + request.key);
     return id;
   };
-  const approved = async (id: string, request: Question) => {
+  // With `read`, the card may be worded another way, as long as the owner read each of these texts on it.
+  const approved = async (id: string, request: Question, read?: string[]) => {
     const card = await evidence("card", id).catch(() => { throw Error("Await owner decision " + id + ", then retry land"); });
     answered(card, id, request.key, "approve");
-    if (card.decision !== request.decision) throw Error("Owner decision " + id + " does not match this request");
+    if (read ? !read.every(text => card.decision.includes(text)) : card.decision !== request.decision) throw Error("Owner decision " + id + " does not match this request");
   };
   // An override wins over a missing answer and over an earlier "no". Only a "no" after it, or without a time, stops the merge.
   const laterNo = async (key: string, override: NonNullable<Override>) => {
@@ -63,10 +66,10 @@ function clients(p: Payload) {
       // The key ends with the time of the mark. Without it, it finds the answer given before the lead marked it again.
       await (override ? laterNo(markQuestion(record, id, { ...mark, at: "" }).key, override) : approved(mark.card, markQuestion(record, id, mark))).catch(error => reasons.push(id + ": " + error.message));
     }
-    // The owner approved this work, so only the owner can say it still fits. The lead does on personal work.
-    if (reasons.every(unanswered) && item.bar === "shared" && misfits(record).length) {
-      const request = fitsQuestion(record);
-      await (override ? laterNo(request.key, override) : approved(await openCard(request), request)).catch(error => reasons.push("a reviewer says it does not fit what the owner approved. " + error.message));
+    // The lead settles the doubt of one reviewer, and every doubt on personal work.
+    const request = item.bar === "shared" && fitsQuestion(record);
+    if (request && reasons.every(unanswered)) {
+      await (override ? laterNo(fitsKey(record), override) : approved(await openCard(request), request, shownDoubts(record).map(item => item.breaks.replace(/\s+/g, " ")))).catch(error => reasons.push("reviewers said it does not fit what the owner approved. " + error.message));
     }
     return reasons;
   };
@@ -76,9 +79,9 @@ function clients(p: Payload) {
     const loaded = await Promise.all(pins.map(item => io.load(item, base)));
     // A card without an answer does not stop the try, so that it opens every card. A "no" does.
     const waiting: string[] = [];
-    for (const { intent, pr, head } of loaded) if (intent.exceptions.length) {
+    for (const { intent, pr, head } of loaded) {
       const request = reservedQuestion(intent, pr, head);
-      await approved(await openCard(request), request).catch(error => {
+      if (request) await approved(await openCard(request), request).catch(error => {
         if (!unanswered(error.message)) throw error;
         waiting.push("#" + pr + ": " + error.message + ".");
       });

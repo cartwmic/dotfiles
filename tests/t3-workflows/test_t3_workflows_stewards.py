@@ -212,7 +212,7 @@ same((await runAsync('steward-board-grooming', {})).result.outcome, 'flagged', '
 script.reply = () => 'HEALTHY';
 
 // the steward briefs: every steward that wakes a model says it is read-only and never tells the scout to run the retired coordinator or ledger commands
-const WEEKDAY = { 'steward-x-list-audit': 0, 'steward-retro-token-audit': 1, 'steward-retro-intent-replay': 1 };
+const WEEKDAY = { 'steward-x-list-audit': 0, 'steward-retro-intent-replay': 1 };
 const origDay = Date.prototype.getDay;
 for (const st of names.filter((n) => n.startsWith('steward-') && n !== 'steward-retro-mistakes-report' && n !== 'steward-obligations')) {   // steward-obligations is pinned to omarchy and has its own scenario
   Date.prototype.getDay = () => (st in WEEKDAY ? WEEKDAY[st] : 3);
@@ -220,8 +220,8 @@ for (const st of names.filter((n) => n.startsWith('steward-') && n !== 'steward-
     const r = await runAsync(st, {});
     if (r.calls.length === 0) fail(`${st} did not wake the model: ${JSON.stringify(r.result)}`);
     const brief = r.calls[0].opts.brief;
-    // The two Monday retro stewards publish exactly one shartifacts page (legacy retro lead parity); every other steward is read-only.
-    if (st === 'steward-retro-token-audit' || st === 'steward-retro-intent-replay') {
+    // The Monday intent replay publishes exactly one shartifacts page (legacy retro lead parity); every other steward is read-only.
+    if (st === 'steward-retro-intent-replay') {
       if (!/shartifacts/.test(brief)) fail(`${st} must post its page on shartifacts: ${brief}`);
       if (/publish nothing/i.test(brief)) fail(`${st} must not say "Publish nothing": ${brief}`);
       if (!/Edit no repo or file, open no PR/.test(brief)) fail(`${st} must still forbid repo edits and PRs: ${brief}`);
@@ -231,11 +231,10 @@ for (const st of names.filter((n) => n.startsWith('steward-') && n !== 'steward-
     // The scout loads no X tool or browser: the brief must name the x-list tool and keep the blocking commands out of reach.
     if (st === 'steward-x-list' && !(/x-chrome ensure/.test(brief) && /main\.ts scan/.test(brief) && /\$\(date \+%F\)/.test(brief) && /never run `pass`, `phrase-block`, `phrase-decline`, `enable-blocking` or `import-session`/.test(brief) && /tail --pid/.test(brief) && /must not end/.test(brief) && /bare word NONE/.test(brief))) fail(`${st} must tell the scout to run x-chrome ensure and the read-only scan, and forbid pass and phrase-block, and wait with tail --pid, and say it must not end the turn, and reply with the bare word NONE: ${brief}`);
     if (st === 'steward-x-list-audit' && !(/x-chrome ensure/.test(brief) && /main\.ts audit-read/.test(brief) && /never run `pass`, `phrase-block`, `phrase-decline`, `enable-blocking` or `import-session`/.test(brief) && /tail --pid/.test(brief) && /must not end/.test(brief) && /bare word HEALTHY/.test(brief))) fail(`${st} must tell the scout to run x-chrome ensure and audit-read, and wait with tail --pid, and say it must not end the turn, and reply with the bare word HEALTHY: ${brief}`);
-    if (st === 'steward-token-efficiency' && !(/never run `session-cost --refresh`/.test(brief) && /tail --pid/.test(brief) && /must not end/.test(brief))) fail(`${st} must forbid session-cost --refresh, wait with tail --pid, and say it must not end the turn: ${brief}`);
+    // The two limit warnings report the burn-rate reading and nothing about cost; the daily one must say so when there is no reading.
+    if (st.startsWith('steward-token-') && /spend|cost|cache|per seat|workstream/i.test(brief.replace(/^Seat: .*$/gm, '').split('Check output:')[0])) fail(`${st} must not ask for cost, spend, cache ratios or workstreams: ${brief}`);
+    if (st === 'steward-token-efficiency' && !(/reading is missing/.test(brief) && /Never reply HEALTHY then/.test(brief))) fail(`${st} must say plainly that the reading is missing, never HEALTHY: ${brief}`);
     if (st === 'steward-x-list-audit' && r.calls[0].opts.timeout !== '30 minutes') fail(`${st} needs a 30-minute turn for 40 profile reads: ${r.calls[0].opts.timeout}`);
-    if (st === 'steward-retro-token-audit' && !/audit-1116/.test(brief)) fail(`${st} must rerun the audit-1116 scripts: ${brief}`);
-    if (st === 'steward-retro-token-audit' && (!/~\/\.local\/share\/steward-checks\/audit-1116\//.test(brief) || /coordinator-workspace/.test(brief))) fail(`${st} must run the audit scripts from steward-checks, not the coordinator workspace: ${brief}`);
-    if (st === 'steward-retro-token-audit' && !/before/.test(brief)) fail(`${st} must say what "before" is: ${brief}`);
     if (st === 'steward-retro-intent-replay' && !(/review-intent/.test(brief) && /fresh Opus reviewer/.test(brief) && /merged head/.test(brief))) fail(`${st} must run review-intent and a fresh Opus reviewer on the merged head: ${brief}`);
     // the report line: the steward's own name, stage run-steward and its seat word (never the model label)
     const rep = brief.match(/agent-report '([^']*)' 'run-steward' (\w+) "one line"/);
@@ -323,8 +322,8 @@ console.log(JSON.stringify({ ok: true, names, triggers: Object.fromEntries(regis
 REPORT = r"""
 runScenario(async () => {
 const row = (id, more = {}) => ({ id, first_seen: '2030-01-03', words: `words ${id}`, target: `target ${id}`, verdict: 'DROPPED', evidence: `found ${id}`, reason: 'new', ...more });
-const report = (rows, { check = 'prev_cost_usd: 1.5', notRead = [] } = {}) => stewardsMod.findingsMessage(rows, check, notRead, 'LEDGER');
-const head = (counts, cost = '$1.50', notRead = 0) => `Findings: ${counts}. List price for everything on this machine during the previous run, an upper bound: ${cost}. Not read: ${notRead}. Every open finding: LEDGER`;
+const report = (rows, { notRead = [] } = {}) => stewardsMod.findingsMessage(rows, notRead, 'LEDGER');
+const head = (counts, notRead = 0) => `Findings: ${counts}. Not read: ${notRead}. Every open finding: LEDGER`;
 const block = (id, verdict = 'DROPPED', reason = 'new') => `\n\n${id} ${reason}, ${verdict} since 2030-01-03: target ${id}\nasked: words ${id}\nfound: found ${id}`;
 
 same(report([row('A'), row('G', { verdict: 'PARTIAL' }), row('H')]), `${head('3 (3 new; 2 DROPPED, 1 PARTIAL)')}${block('A')}${block('G', 'PARTIAL')}${block('H')}`, 'every row, counted by verdict');
@@ -336,10 +335,9 @@ same(report(Object.entries(why).map(([id, [reason]]) => row(id, { reason }))),
 for (const [text, want] of [['id\treason\tthread\nA\tnew\tt\nB\tresend-3\tt', { A: 'new', B: 'resend-3' }], ['reason\tid\nnew\tA', { A: 'new' }], ['id\treason\nA', { A: '' }], ['id\twhy\nA\tnew', {}], ['name\treason\nA\tnew', {}], ['', {}]])
   same(Object.fromEntries(stewardsMod.sendReasons(text)), want, `reasons in ${JSON.stringify(text)}`);
 same(report([]), 'HEALTHY', 'nothing to send is the all-clear');
-// the cost of the previous run, and the pages not read
-for (const [check, cost] of [['prev_cost_usd: 40', '$40.00'], ['prev_cost_usd: 40.01', '$40.01, over $40'], ['window: [a, b)', 'not known']]) same(report([row('A')], { check }), `${head('1 (1 new; 1 DROPPED)', cost)}${block('A')}`, `cost from ${check}`);
-same(stewardsMod.findingsMessage([row('A')], 'prev_cost_usd: 1.5', undefined, 'LEDGER'), `${head('1 (1 new; 1 DROPPED)', '$1.50', 'not known')}${block('A')}`, 'what was not read is not known: never 0');
-same(report([row('A')], { notRead: ['one page', 'two page'] }), `${head('1 (1 new; 1 DROPPED)', '$1.50', 2)}${block('A')}\n\nNot read:\none page\ntwo page`, 'the pages not read are counted and listed');
+// the pages not read
+same(stewardsMod.findingsMessage([row('A')], undefined, 'LEDGER'), `${head('1 (1 new; 1 DROPPED)', 'not known')}${block('A')}`, 'what was not read is not known: never 0');
+same(report([row('A')], { notRead: ['one page', 'two page'] }), `${head('1 (1 new; 1 DROPPED)', 2)}${block('A')}\n\nNot read:\none page\ntwo page`, 'the pages not read are counted and listed');
 console.log(JSON.stringify({ ok: true }));
 });
 """
@@ -354,7 +352,7 @@ const HEADER = 'steward-obligations: unvouched leads, check live state before ac
 const rowsOf = (name) => logRows().filter((r) => r.workflow === name && r.stage !== 'ask-owner');
 const outcomes = () => rowsOf(NAME).map((r) => r.outcome);
 const clearAll = () => { fs.rmSync(path.join(tmpState, 'agent-ops', 'workflows.jsonl'), { force: true }); fs.rmSync(t3SendLog, { force: true }); fs.rmSync(standingLog, { force: true }); fs.rmSync(settleLog, { force: true }); asks.length = 0; setSendMode('ok'); setStandingAck('ok'); setReport([]); setSettle('ok'); };
-const woke = { wake: true, out: '/tmp/OUT-SENTINEL', text: 'OUT: /tmp/OUT-SENTINEL\nwindow: [a, b)\nprev_cost_usd: 1.5', counts: {} };
+const woke = { wake: true, out: '/tmp/OUT-SENTINEL', text: 'OUT: /tmp/OUT-SENTINEL\nwindow: [a, b)', counts: {} };
 const savedThread = () => JSON.parse(fs.readFileSync(process.env.STEWARD_THREADS_PATH, 'utf8'))[NAME];
 const ackCalls = () => standingCalls().filter((c) => c.startsWith('ack '));
 script.answer = () => 'ack';
@@ -400,7 +398,7 @@ same(sends()[0].args, ['thread', 'send', 'coord-thread', '-'], 'sent to the Coor
 const ledgerFile = path.join(path.dirname(settleLog), 'standing', 'open.tsv');
 // the message as sent, without the mark the shared sender puts on every notice
 const sentText = () => sends()[0].stdin.replace(/\n\n\[wd-coordinator-reply-[a-z0-9-]+\]$/, '');
-same(sentText(), `${HEADER}\n\nFindings: 1 (1 new; 1 DROPPED). List price for everything on this machine during the previous run, an upper bound: $1.50. Not read: 0. Every open finding: ${ledgerFile}\n\n${ONE}`, 'the message is exactly the header and the settled rows, never the reply');
+same(sentText(), `${HEADER}\n\nFindings: 1 (1 new; 1 DROPPED). Not read: 0. Every open finding: ${ledgerFile}\n\n${ONE}`, 'the message is exactly the header and the settled rows, never the reply');
 same(asks.length, 0, 'no card is opened');
 for (const want of ['flagged', 'delivered']) if (!outcomes().includes(want)) fail(`missing ${want} row: ${JSON.stringify(outcomes())}`);
 same(ackCalls(), [`ack --run-id ${rowsOf(NAME)[0].run_id}`], 'the ack runs once with the run id');
@@ -484,15 +482,15 @@ setReport(NOT_DUE);
 script.reply = () => 'SETTLED';
 r = await runAsync(NAME, {});
 same([r.result.outcome, sends().length, ackCalls().length], ['healthy', 0, 0], 'no row waits for this run: nothing is sent');
-// several rows: each one is in the message, with the verdicts counted, a costly previous run named and what was not read. The rows that are not due are left out. The real ack then clears exactly the rows that were sent.
+// several rows: each one is in the message, with the verdicts counted, and what was not read. The rows that are not due are left out. The real ack then clears exactly the rows that were sent.
 clearAll();
-setStanding({ ...woke, text: woke.text.replace('1.5', '72') });
+setStanding(woke);
 setReport([ROW, { ...ROW, id: 'F20300103-2', first_seen: '2029-12-31', verdict: 'PARTIAL', target: 'the import job', reason: 'resend-3' }, ...NOT_DUE],
   { files: { 'runs/RUNID/NOT-READ.txt': 'one page: no access\n' } });
 script.reply = () => 'SETTLED';
 r = await runAsync(NAME, {});
 same([r.result.outcome, sends().length, ackCalls().length], ['flagged', 1, 1], 'two findings, one message');
-same(sentText(), `${HEADER}\n\nFindings: 2 (1 new, 1 re-sent; 1 DROPPED, 1 PARTIAL). List price for everything on this machine during the previous run, an upper bound: $72.00, over $40. Not read: 1. Every open finding: ${ledgerFile}\n\n${ONE}\n\nF20300103-2 re-sent, PARTIAL since 2029-12-31: the import job\nasked: move the export first\nfound: no such job\n\nNot read:\none page: no access`, 'exactly the rows waiting for this run');
+same(sentText(), `${HEADER}\n\nFindings: 2 (1 new, 1 re-sent; 1 DROPPED, 1 PARTIAL). Not read: 1. Every open finding: ${ledgerFile}\n\n${ONE}\n\nF20300103-2 re-sent, PARTIAL since 2029-12-31: the import job\nasked: move the export first\nfound: no such job\n\nNot read:\none page: no access`, 'exactly the rows waiting for this run');
 const waiting = () => { const [, columns, ...rows] = fs.readFileSync(ledgerFile, 'utf8').trim().split('\n').map((l) => l.split('\t')); return rows.filter((l) => l[columns.indexOf('pending')]).map((l) => l[columns.indexOf('id')]); };
 same(waiting(), ['OTHER', 'LONGER', 'LONGER-AT-THE-START', 'SHORTER'], 'the ack cleared the rows that were sent and no other');
 // the run's list of reasons and its list of what was not read are both gone: the finding is still sent, and says that neither is known
@@ -523,7 +521,7 @@ if (!sentText().includes('Findings: 1 (1 reason not known; 1 DROPPED)') || !sent
   r = await runAsync(NAME, {});
   same([r.result.outcome, sends().length, ackCalls().length], ['flagged', 1, 1], 'a run settled by the real script');
   const said = (id, words, since, from = id) => `\n\n${id} ${words}, DROPPED since ${since}: target ${from}\nasked: words ${from}\nfound: found ${from}`;
-  same(sentText(), `${HEADER}\n\nFindings: 4 (1 changed, 1 re-sent, 1 redelivered, 1 new; 4 DROPPED). List price for everything on this machine during the previous run, an upper bound: $1.50. Not read: 0. Every open finding: ${ledgerFile}`
+  same(sentText(), `${HEADER}\n\nFindings: 4 (1 changed, 1 re-sent, 1 redelivered, 1 new; 4 DROPPED). Not read: 0. Every open finding: ${ledgerFile}`
     + said('CHANGED', 'changed', '2030-01-03') + said('OLD', 're-sent', '2029-12-31') + said('UNCONFIRMED', 'redelivered', '2030-01-02') + said('F20300103-1', 'new', '2030-01-03', 'O1'), 'what the real settle marked, each with its reason');
   same(waiting(), [], 'the real ack cleared what the real settle marked');
   script.reply = () => 'SETTLED';
@@ -536,7 +534,7 @@ if (JSON.stringify(many).length <= 8 * 1024 * 1024) fail('the list must be over 
 setReport(many);
 r = await runAsync(NAME, {});
 same([r.result.outcome, sends().length, ackCalls().length], ['flagged', 1, 1], 'a long report is one message');
-const whole = `${HEADER}\n\nFindings: 60000 (60000 new; 60000 DROPPED). List price for everything on this machine during the previous run, an upper bound: $1.50. Not read: 0. Every open finding: ${ledgerFile}\n\n${many.map((x) => ONE.replace('F20300103-1', x.id)).join('\n\n')}`;
+const whole = `${HEADER}\n\nFindings: 60000 (60000 new; 60000 DROPPED). Not read: 0. Every open finding: ${ledgerFile}\n\n${many.map((x) => ONE.replace('F20300103-1', x.id)).join('\n\n')}`;
 const [, start, length, savedAs] = /^([\s\S]*)\n\[cut: (\d+) characters; full text at (.+)\]$/.exec(sentText()) ?? [];
 same([sentText().split('\n')[2], Number(length)], [whole.split('\n')[2], whole.length], 'the total line is whole, and the cut line gives the full length');
 if (!start || !whole.startsWith(start)) fail(`the start of the exact text is sent, then the cut line: ${sentText().slice(-300)}`);
@@ -798,7 +796,8 @@ clearLog();
 setCheck(BURN, 'exit:2');
 r = await runAsync('steward-token-efficiency', {});
 same(r.calls.length, 1, 'the daily steward still runs when its optional reading is unavailable');
-if (r.calls[0].opts.brief.includes('Check output')) fail('no check output expected when the reading failed');
+if (r.calls[0].opts.brief.includes('Check output:\n')) fail('no check output expected when the reading failed');
+if (!/If there is no `Check output:` section[^.]*say plainly that the burn-rate reading is missing/.test(r.calls[0].opts.brief)) fail(`the brief must say what to answer without a reading: ${r.calls[0].opts.brief}`);
 const effRows = outcomesOf('steward-token-efficiency');
 if (!effRows.includes('precheck-unavailable')) fail(`unavailable reading not logged: ${JSON.stringify(effRows)}`);
 if (effRows.some((o) => o.endsWith('-failed'))) fail('an unavailable optional reading must not look like a failed run to the watchdog');
@@ -830,7 +829,7 @@ process.env.STEWARD_MISTAKES_REPORT_BIN = realBin;
 Date.prototype.getDay = realGetDay;
 
 // 5. weekday-gated and interval-gated stewards
-for (const [name, weekday] of [['steward-x-list-audit', 0], ['steward-retro-token-audit', 1], ['steward-retro-intent-replay', 1]]) {
+for (const [name, weekday] of [['steward-x-list-audit', 0], ['steward-retro-intent-replay', 1]]) {
   clearLog();
   day((weekday + 3) % 7);
   r = await runAsync(name, {});
@@ -863,13 +862,12 @@ fs.rmSync(threadsFile, { force: true });
 setCheck(BURN, { wake: true, text: 'BURN-TEXT-SENTINEL', result: {} });
 day(1);
 await runAsync('steward-retro', {});
-await runAsync('steward-retro-token-audit', {});
 await runAsync('steward-retro-intent-replay', {});
 Date.prototype.getDay = realGetDay;
 const t = saved();
 same(Object.keys(t).sort(), ['steward-retro', 'steward-retro-lead'], 'daily retro (Scout) and Monday retro (Lead) keep separate threads by seat');
 day(1);
-const second = await runAsync('steward-retro-token-audit', {});
+const second = await runAsync('steward-retro-intent-replay', {});
 Date.prototype.getDay = realGetDay;
 same(Object.keys(second.calls[0].opts).sort(), ['brief', 'thread', 'timeout'], 'a family member continues the shared thread');
 await runAsync('steward-x-list', {});
@@ -1288,8 +1286,8 @@ class T3WorkflowsTests(unittest.TestCase):
         text = APPROVALS.read_text(encoding="utf-8")
         names = re.findall(r"^  ([a-z0-9-]+):\s*$", text, re.M)
         self.assertEqual(sorted(names), sorted((*EXPECTED_SCHEDULED, *EXPECTED_SYSTEMD_TIMERS, *EXPECTED_K8S_CRONJOBS, *EXPECTED_T3_TASKS, *EXPECTED_T3_REMINDERS, *OMARCHY_T3_RECURRING)))
-        # every row is on except agent-events, whose timer was retired on 2026-12-22 (docs/agent-kit-frozen.md), and the two x-list schedules, stopped on 2026-12-23
-        off = ("agent-events", "steward-x-list", "steward-x-list-audit")
+        # every row is on except agent-events, whose timer was retired on 2026-12-22 (docs/agent-kit-frozen.md), and the two x-list schedules, stopped on 2026-12-23; landing-log-copy waits for the owner's yes
+        off = ("agent-events", "landing-log-copy", "steward-x-list", "steward-x-list-audit")
         self.assertEqual(text.count("    enabled: false\n"), len(off))
         self.assertEqual(text.count("    enabled: true\n"), len(names) - len(off))
         blocks = {n: re.search(r"^  %s:\n((?:    .*\n)+)" % re.escape(n), text, re.M).group(1) for n in names}
@@ -1298,6 +1296,7 @@ class T3WorkflowsTests(unittest.TestCase):
         for n, b in blocks.items():
             self.assertIn("    enabled: false\n" if n in off else "    enabled: true\n", b, n)
         self.assertIn("Off since 2026-12-22", blocks["agent-events"])
+        self.assertIn('    approved_by: ""\n    approved_at: ""\n    notes: "Not approved yet, so the timer stays off.', blocks["landing-log-copy"])
         self.assertEqual(text.count("    kind: t3-workflow\n"), len(EXPECTED_SCHEDULED))
         self.assertEqual(text.count("    kind: systemd-timer\n"), len(EXPECTED_SYSTEM_TIMERS))
         self.assertEqual(text.count("    kind: systemd-user-timer\n"), len(EXPECTED_USER_TIMERS))
@@ -1331,6 +1330,8 @@ class T3WorkflowsTests(unittest.TestCase):
         entry = re.search(r"^  steward-token-efficiency:\n((?:    .*\n)+)", text, re.M).group(1)
         self.assertIn('    schedule: "daily 08:00"\n    enabled: true\n    hosts: [agent-host]\n    approved_by: michael\n    approved_at: "2026-12-03"\n', entry)
         for name in EXPECTED_SYSTEMD_TIMERS:
+            if name == "landing-log-copy":
+                continue   # waits for the owner's yes, checked above
             entry = re.search(r"^  %s:\n((?:    .*\n)+)" % name, text, re.M).group(1)
             self.assertRegex(entry, r'    approved_by: michael\n    approved_at: "\d{4}-\d{2}-\d{2}"\n')
         # the budget steward's two scheduled tasks (its own pod's T3, a model runs) were kept by Michael's decision on 2026-12-07

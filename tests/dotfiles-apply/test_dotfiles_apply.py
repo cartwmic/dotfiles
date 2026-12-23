@@ -650,6 +650,28 @@ esac
         self.assertIn("check-files.timer is stopped", r.stdout)
         self.assertIn("check-files.timer is stopped", " ".join(self.log()[-1]["scripts"]))
 
+    def test_a_file_of_the_shared_plane_copy_also_turns_it_on(self):
+        """The real script 95, with a `plane-shared` that notes what it is asked."""
+        self.install("systemctl", "#!/bin/sh\n")
+        script = "run_after_95_plane_shared.sh"
+        texts = {script: (Path(__file__).resolve().parents[2] / script).read_text(), "dot_a": "two\n", "dot_local/share/plane-shared/server.py": "serve\n",
+                 "dot_local/bin/executable_plane-shared": "#!/bin/sh\necho \"$*\" >> \"$HOME/plane-shared.calls\"\n"}
+        for name, text in texts.items():
+            (self.author / name).parent.mkdir(parents=True, exist_ok=True)
+            self.write(name, text)
+        change = self.commit("the shared copy")
+        self.set_green(change)
+        calls = self.home / "plane-shared.calls"
+        r = self.apply("--contains", change, ".a", *[word for path in (".local", ".local/bin", ".local/bin/plane-shared", ".local/share", ".local/share/plane-shared",
+                                                                                  ".local/share/plane-shared/server.py") for word in ("--leave-pending", path)])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse(calls.exists())   # none of its files
+        for named in ([".local"], [".local/bin/plane-shared"], [".local/share/plane-shared/server.py"], [".local/share/plane-shared"], ["--whole-commit"]):
+            calls.unlink(missing_ok=True)
+            r = self.apply("--contains", change, *named)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual(calls.read_text(), "apply\n", named)
+
     def test_a_script_you_did_not_name_is_other_pending(self):
         self.write("dot_a", "two\n")
         self.write("run_onchange_after_10_mark.sh", "#!/bin/sh\necho ran >> \"$HOME/script-ran\"\n# v2\n")

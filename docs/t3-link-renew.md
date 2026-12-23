@@ -10,11 +10,11 @@ renewed, how to park coordinatord, and what to watch.
 |---|---|---|---|
 | `steward-x-list` | daily 06:00 PT | pod | X list scan for blocklist and bot-phrase candidates (read-only) |
 | `steward-x-list-audit` | Sundays (fires daily 12:00, skips other days) | pod | blocklist audit |
-| `steward-token-efficiency` | daily 08:00 | pod | token and weekly-limit audit; the `burn-daily` reading is added when the limits hub answers |
+| `steward-token-efficiency` | daily 08:00 | pod | weekly-limit warning from the `burn-daily` reading; when the limits hub does not answer it says the reading is missing |
 | `steward-token-burn-rate` | every 30 min | pod | wakes the scout only when the burn-rate check finds a new gap |
 | `steward-retro` | daily 17:30 (weekly retro Mondays) | pod | retro of recurring mistakes; reads `~/git/retro` |
 | `steward-retro-mistakes-report` | Mondays 07:30 | pod | runs `mistakes-report`, logs the page URL; no model |
-| `steward-retro-token-audit`, `steward-retro-intent-replay` | Mondays 07:00, 08:00 | pod | weekly rerun of the token audit; replay of merged PRs against the intent they cite |
+| `steward-retro-intent-replay` | Mondays 08:00 | pod | replay of merged PRs against the intent they cite |
 | `steward-board-grooming` | daily 07:00 | pod | board hygiene |
 | `steward-board-gaps` | every third day (fires daily 07:20) | pod | review gaps |
 | `link-renew-daily` | daily 05:15 | pod | `t3-link-renew --json`: renews every link within 10 days of expiry. No model |
@@ -22,12 +22,12 @@ renewed, how to park coordinatord, and what to watch.
 
 `steward-board-grooming` checks each issue's GitHub labels and does not list an issue labelled `parked`, or its Plane mirror, until the label is removed. The lead or Michael adds and removes the label.
 
-Stewards that share a family share one T3 thread (`steward-retro` family; `steward-board-grooming` family; `steward-x-list` family), so two turns never
+Stewards that share a family share one T3 thread (`steward-board-grooming` family; `steward-x-list` family), so two turns never
 run on one thread at once. Every other steward has its own.
 
 A steward that has a model-free check runs it first (`precheck`): `burn-check.ts` from `~/.local/share/steward-checks/` (dotfiles deploys it; node runs it, read-only)
 and `mistakes-report`. A "no" costs no model call. A check that cannot run logs `precheck-failed`, which the watchdog counts as a
-failure. The one optional check (`burn-daily` on `steward-token-efficiency`) logs `precheck-unavailable` and the steward still runs without it.
+failure. The one optional check (`burn-daily` on `steward-token-efficiency`) logs `precheck-unavailable`; the steward still runs, and says that the reading is missing.
 The burn check reads the limits hub with the host-local file `~/.config/agent-harness/token-burn.json` (mode 0600, never in a repo: `limits_hub_url`, `limits_hub_key` as an `op://` reference, optional `burn_accounts`),
 keeps its history under `~/.local/state/steward-checks/burn-rate/`, and adds one row per call to `~/.local/state/agent-ops/steward-checks.jsonl` (outcome, hub status, config source, never a key). The row's `run_id` is the
 `run_id` on the steward's own rows in `workflows.jsonl`, so the two can be matched. Where the file is missing the check falls back, once, to the old coordinator config and copies it into place (marked `FALLBACK-REMOVE`).

@@ -62,13 +62,15 @@ if Path(sys.argv[0]).name == "t3":
     assert args[:3] == ["workflow", "start", "decision"]
     Path("decision").write_text(args[args.index("--input") + 1])
     key = args[args.index("--key") + 1]
-    for prefix, card in (("land-intent-reserved-", "reserved"), ("land-fits-", "fits"), ("land-finding-", "risk")):
+    for prefix, card in (("land-intent-reserved-", "reserved"), ("land-finding-", "risk")):
         if key.startswith(prefix):
             emit({"runId": card})
-    # Each distinct intent opens its own card, even for a batch answer.
+    # Each distinct intent opens its own card, even for a batch answer, and so does each distinct question about the fit.
     ids = Path("decision-ids")
     cards = json.loads(ids.read_text()) if ids.exists() else {}
-    cards.setdefault(key, "card" if not cards else "card-" + str(len(cards) + 1))
+    kind = "fits" if key.startswith("land-fits-") else "card"
+    count = sum(card.startswith(kind) for card in cards.values())
+    cards.setdefault(key, kind + ("-" + str(count + 1) if count else ""))
     ids.write_text(json.dumps(cards))
     emit({"runId": cards[key]})
 

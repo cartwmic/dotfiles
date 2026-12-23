@@ -177,7 +177,6 @@ class PersonalRender(unittest.TestCase):
                 ("heavy", "npm test", {"container": False}),
                 ("stash", "git stash push -m x", {}),
                 ("home_search", "find ~ -name x", {}),
-                ("token_refresh", "session-cost --refresh", {}),
                 ("live_git", "git reset --hard origin/main", {"cwd": live, "container": True}),
                 ("credential", "cat ~/.netrc", {}),
                 ("credential", "sed 's/password=.*/password=<hidden>/' notes.txt", {}),
@@ -201,7 +200,7 @@ class PersonalRender(unittest.TestCase):
                     self.assertIsNone(bash_rules.refusal(text, ctx(**kw)))
 
             active = [rule for rule in bash_rules.RULES if rule not in (bash_rules.shartifacts_link_rule, bash_rules.door_rule)]
-            self.assertEqual(len(active), 19)
+            self.assertEqual(len(active), 18)
             self.assertEqual(refused_by, {rule.__name__.replace("_rule", "") for rule in active})
             self.assertNotIn("ledger", (bash_rules.__doc__ or "").lower())
 

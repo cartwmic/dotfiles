@@ -9,11 +9,15 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests/support"))
+import source_tree  # noqa: E402
+
 TEMPLATE = ROOT / "run_onchange_after_74_t3_service_linux.sh.tmpl"
 HELPER = ROOT / "dot_local/user_scripts/executable_install_t3.sh"   # the installer step the script calls from ~/.local/user_scripts
 SYSTEMCTL = '''#!/bin/sh
@@ -240,7 +244,43 @@ class AgentCeiling(unittest.TestCase):
     def test_no_other_t3code_agent_scope_dir_exists(self):
         units = ROOT / "dot_config/systemd/user"
         self.assertFalse((units / "t3code-.scope.d").exists(), "a bare t3code-.scope.d would cap the shared Codex scope")
-        self.assertEqual({p.name for p in units.glob("t3code-*.scope.d")}, {"t3code-claude-.scope.d", "t3code-acp-.scope.d"})
+        self.assertEqual({p.name for p in units.glob("t3code-*.scope.d")}, {"t3code-claude-.scope.d", "t3code-acp-.scope.d", "t3code-codex-.scope.d"})
+
+
+class MemoryMark(unittest.TestCase):
+    """The mark that asks systemd-oomd to end another group first: on T3's server and the shared Codex scope, and nothing else."""
+    UNITS = ROOT / "dot_config/systemd/user"
+    FILES = {"t3": ("Service", UNITS / "t3code.service.d/20-memory-mark.conf"), "codex": ("Scope", UNITS / "t3code-codex-.scope.d/20-memory-mark.conf")}
+
+    def test_each_file_sets_the_mark_and_no_limit(self):
+        for label, (section, f) in self.FILES.items():
+            with self.subTest(label=label):
+                self.assertEqual(parse(f), [(section, "ManagedOOMPreference", "avoid")])
+
+    def test_the_codex_folder_holds_only_the_mark(self):
+        self.assertEqual([p.name for p in self.FILES["codex"][1].parent.iterdir()], ["20-memory-mark.conf"])
+
+    def test_no_other_unit_file_sets_a_mark_or_turns_the_memory_guard_off(self):
+        setters = {f for f in self.UNITS.rglob("*") if f.is_file() and re.search(r"^\s*ManagedOOM", f.read_text(), re.M)}
+        self.assertEqual(setters, {f for _, f in self.FILES.values()})
+
+    @unittest.skipUnless(shutil.which("chezmoi"), "chezmoi is required")
+    def test_the_rendered_script_carries_each_files_own_hash_so_an_apply_reloads(self):
+        out = chezmoi_render(TEMPLATE)
+        for label, (_, f) in self.FILES.items():
+            with self.subTest(label=label):
+                self.assertEqual(re.findall("^# mark-" + label + r": ([0-9a-f]{64})$", out, re.M), [hashlib.sha256(f.read_bytes()).hexdigest()])
+
+    @unittest.skipUnless(shutil.which("chezmoi"), "chezmoi is required")
+    def test_only_personal_linux_gets_the_files(self):
+        wanted = {".config/systemd/user/" + f.relative_to(self.UNITS).as_posix() for _, f in self.FILES.values()}
+        for profile in ("personal", "axon-work-computer"):
+            chezmoi = source_tree.ScratchChezmoi(profile)
+            for system in ("linux", "darwin"):
+                with self.subTest(profile=profile, system=system):
+                    done = chezmoi.run("--override-data", json.dumps({"profile": profile, "chezmoi": {"os": system}}), "managed", text=True)
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                    self.assertEqual(wanted & set(done.stdout.split()), wanted if (profile, system) == ("personal", "linux") else set())
 
 
 if __name__ == "__main__":

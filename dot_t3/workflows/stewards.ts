@@ -100,19 +100,17 @@ function countBy(words: string[]): string {
   return [...new Set(words)].map((w) => `${words.filter((x) => x === w).length} ${w}`).join(", ");
 }
 // The message for the rows a settled run has to send, or HEALTHY when there are none. `first_seen` is the day the finding got its verdict: standing.py moves it when the verdict changes. `notRead` is what the audit could not read; undefined means that is not known, which is not the same as none.
-export function findingsMessage(send: LedgerRow[], checkText: string, notRead: string[] | undefined, ledgerFile: string): string {
+export function findingsMessage(send: LedgerRow[], notRead: string[] | undefined, ledgerFile: string): string {
   if (!send.length) return "HEALTHY";
   const counts = `${countBy(send.map((r) => reasonWords(r.reason)))}; ${countBy(send.map((r) => r.verdict))}`;
-  const cost = Number(/^prev_cost_usd: ([\d.]+)$/m.exec(checkText)?.[1] ?? NaN);
-  const costText = Number.isNaN(cost) ? "not known" : `$${cost.toFixed(2)}${cost > 40 ? ", over $40" : ""}`;
   return [
-    `Findings: ${send.length} (${counts}). List price for everything on this machine during the previous run, an upper bound: ${costText}. Not read: ${notRead?.length ?? "not known"}. Every open finding: ${ledgerFile}`,
+    `Findings: ${send.length} (${counts}). Not read: ${notRead?.length ?? "not known"}. Every open finding: ${ledgerFile}`,
     ...send.map((r) => `\n${r.id} ${reasonWords(r.reason)}, ${r.verdict} since ${r.first_seen}: ${r.target}\nasked: ${r.words}\nfound: ${r.evidence}`),
     ...(notRead?.length ? [`\nNot read:\n${notRead.join("\n")}`] : []),
   ].join("\n");
 }
 // Throws when the ledger is damaged or was last settled by another run: it is never guessed at.
-async function settledReport(skill: string, runId: string, checkText: string): Promise<string> {
+async function settledReport(skill: string, runId: string): Promise<string> {
   const dir = path.join(skillStateDir(skill), "standing");
   const ledgerFile = path.join(dir, "open.tsv");
   // -B: no compiled file is left in the skill's folder. No output cap: the list is as long as the backlog, and a run that fails on a long one leaves it longer.
@@ -130,7 +128,7 @@ async function settledReport(skill: string, runId: string, checkText: string): P
   };
   const reasons = sendReasons(runFile("NEW.tsv") ?? "");
   const notRead = runFile("NOT-READ.txt")?.split("\n").filter((line) => line.trim());
-  return findingsMessage(rows.map((r: LedgerRow) => ({ ...r, reason: reasons.get(r.id) })), checkText, notRead, ledgerFile);
+  return findingsMessage(rows.map((r: LedgerRow) => ({ ...r, reason: reasons.get(r.id) })), notRead, ledgerFile);
 }
 // Where a skill's script runs from: the canonical skills folder dotfiles deploys. STEWARD_SKILLS_DIR replaces it (the tests).
 function stewardSkillsDir(): string {
@@ -294,9 +292,9 @@ export function startsWithAllClear(reply: string): boolean {
 }
 
 const REPLY_RULE = "Reply HEALTHY if there is nothing to report, otherwise report only what needs Michael, with exact names and sources.";
-// Most tasks are read-only scouts; the two Monday retro jobs run on the Lead seat and publish one shartifacts page each. None of them tells a model to run a retired command.
+// Most tasks are read-only scouts; the Monday intent replay runs on the Lead seat and publishes one shartifacts page. None of them tells a model to run a retired command.
 const SCOUT_RULE = "Read-only: change nothing.";
-// The Monday retro tasks publish exactly one page on shartifacts (as the legacy retro lead did); everything else stays forbidden.
+// The Monday intent replay publishes exactly one page on shartifacts (as the legacy retro lead did); everything else stays forbidden.
 const PUBLISH_PAGE_RULE = "Edit no repo or file, open no PR; the one page on shartifacts is the only thing you publish.";
 
 const STEWARDS: StewardSpec[] = [
@@ -336,14 +334,13 @@ const STEWARDS: StewardSpec[] = [
     trigger: daily("08:00"),
     timeout: "30 minutes",
     project: SCRATCH_PROJECT,
-    // The `burn-daily` run (burn-check.ts --always) wakes the steward with the reading every morning. The reading is added to the brief when it can be had; without it the steward still runs from session-cost.
+    // The `burn-daily` run (burn-check.ts --always) wakes the steward with the reading every morning, and that reading is all it reports. The check is optional, so a morning without a reading still wakes it: it then says so.
     precheck: { kind: "steward-check", script: "burn-check.ts", args: ["--always"], schedule: "burn-daily", optional: true, timeoutMs: 300_000 },
     task:
-      "Audit Claude and model token use and the weekly limit burn rate. Run `session-cost` (list-price $/day per seat, last 7 days against the 7 before) and read ~/.local/state/token-efficiency/log.jsonl. " +
-      "Read what is there: never run `session-cost --refresh` or the token-efficiency collect.py (agents are refused them, and they load the host). If the `Data collected:` time in the `session-cost` output is old, say how old in your report and report from the data there is. " +
-      "If you start any background command anyway, wait for it in this same turn: note its process id, then run `timeout 550 tail --pid=<pid> -f /dev/null` again and again, each call with a tool timeout of 600000 ms. When a wait ends with exit status 124, the 550 seconds ran out and the process is still running, so wait again; when it ends with exit status 0, the process has ended. You must not end your turn, and must not say you will report later, while a process runs: your reply is the result. " +
-      "Report only a seat or model whose spend jumped against the prior window, a cache-read or cache-write ratio that fell, or a weekly-limit burn rate that would use the limit up before the week ends, with the numbers and the seat. " +
-      "Read-only: change nothing. Reply HEALTHY if the burn rate is on track and nothing jumped.",
+      "Daily weekly-limit warning: say whether an account's weekly limit would run out before it resets, at the pace in the reading below. " +
+      "The `Check output:` section is the whole evidence: which accounts, how much is used, the pace, when the limit runs out and when it resets. Report only an account that would run out before its reset, with those numbers. " +
+      "If there is no `Check output:` section, or it says that the limits hub or an account could not be read, say plainly that the burn-rate reading is missing (and for which account, if only one) and that today's limits are not checked. Never reply HEALTHY then, and never guess a number. " +
+      `${SCOUT_RULE} Reply HEALTHY only when there is a reading for every account and no limit would run out before its reset.`,
   },
   {
     name: "steward-token-burn-rate",
@@ -354,7 +351,7 @@ const STEWARDS: StewardSpec[] = [
     precheck: { kind: "steward-check", script: "burn-check.ts", args: [], schedule: "burn-rate", optional: false, timeoutMs: 300_000 },
     task:
       "The weekly-limit burn-rate check found a new gap: at the current pace an account's weekly limit runs out before it resets (the check output below has the numbers). " +
-      `Say which account, when it runs out against when it resets, and what spend to cut or defer to close the gap (name the seats or workstreams that burn the most). ${SCOUT_RULE} Reply HEALTHY only if the numbers below show no real gap.`,
+      `Say which account, when it runs out against when it resets, and which work to cut or defer to close the gap. ${SCOUT_RULE} Reply HEALTHY only if the numbers below show no real gap.`,
   },
   {
     name: "steward-retro",
@@ -376,18 +373,6 @@ const STEWARDS: StewardSpec[] = [
     // Runs the weekly report and logs the page URL. It never wakes a model, as the legacy mistakes-weekly check never woke the lead; the task is only used if a later change makes the check wake.
     precheck: { kind: "mistakes-report", timeoutMs: 15 * 60_000 },
     task: `Read the weekly mistakes report named below and report the patterns that repeat. ${SCOUT_RULE} Reply NONE if there is nothing new.`,
-  },
-  {
-    name: "steward-retro-token-audit",
-    threadKey: "steward-retro-lead",
-    trigger: daily("07:00"),
-    weekday: 1,
-    timeout: "20 minutes",
-    project: SCRATCH_PROJECT,
-    task:
-      "Weekly token audit rerun (Mondays): rerun the audit-1116 scripts in ~/.local/share/steward-checks/audit-1116/ for the 7 days ending now, and post a one-page before/after on shartifacts; put the page link in your reply. " +
-      "Follow the run order in that folder's README.md, run each script as `python3 <path>`, and set `AUDIT_OUT` to a scratch folder so nothing is written next to the scripts. \"After\" is the 7 days ending now; \"before\" is the 7 days before that, run with the same scripts and a second `AUDIT_OUT`. " +
-      `If the scripts are not on this machine, say so in one line and use \`session-cost\` for the same two windows. ${PUBLISH_PAGE_RULE}`,
   },
   {
     name: "steward-retro-intent-replay",
@@ -752,7 +737,7 @@ for (const spec of STEWARDS) {
           "read-report",
           { returns: Schema.Struct({ ok: Schema.Boolean, text: Schema.String }) },
           Effect.gen(function* () {
-            const got = yield* Effect.promise(() => settledReport(ack.skill, settleRunId, checkText).then(
+            const got = yield* Effect.promise(() => settledReport(ack.skill, settleRunId).then(
               (text) => ({ ok: true, text }),
               (err) => ({ ok: false, text: `the audit settled but its findings could not be read: ${String((err as Error).message ?? err)}`.slice(0, 240) }),
             ));

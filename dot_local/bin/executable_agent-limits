@@ -1,21 +1,28 @@
 #!/usr/bin/env python3
-"""agent-limits: show or change the two limits that all agent sessions on this computer share.
+"""agent-limits: show or change the two limits that all agent sessions on this computer share, and the mark that protects two groups when memory is short.
 
   agent-limits              show both: what the kernel uses now, what is saved, and a warning if they differ
   agent-limits memory 16G   memory for all agent sessions together, in whole gigabytes
   agent-limits cores 4      processor cores for all agent sessions together, or: agent-limits cores off
   agent-limits defaults     forget what was set on this computer and go back to the repo's defaults
+  agent-limits mark on      ask systemd-oomd to end another group before T3's server or the shared Codex process, or: agent-limits mark off
+  agent-limits mark         show whether those two have the mark
 
-A change works at once, restarts nothing, and survives a reload, a T3 start, dotfiles-apply and a reboot. The limits only slow agents down; they
+A limit works at once, restarts nothing, and survives a reload, a T3 start, dotfiles-apply and a reboot. The limits only slow agents down; they
 never end a process themselves. But slowed memory counts as memory pressure, and under long pressure systemd-oomd may end a session.
 
 How: `systemctl --user set-property` applies the value and saves it in ~/.config/systemd/user.control/app-t3code.slice.d/50-*.conf, which chezmoi does
 not manage. The defaults are in ~/.config/systemd/user/app-t3code.slice.d/40-agent-fence.conf; systemd reads files by name and the later one wins.
+The mark is systemd's ManagedOOMPreference=avoid. `mark on` and `mark off` change the two running groups at once and restart nothing, but the settings files
+(20-memory-mark.conf in t3code.service.d and t3code-codex-.scope.d) decide again at each systemd reload and each start; the command says when that will undo
+the change. A marked group can still be ended when no other is left, and the mark does not count when swap is over 90% full.
 Each run, --help too, adds one line to ~/.local/state/agent-ops/agent-limits.jsonl; if it cannot, it warns and the exit code stays the same.
 Exit 0 done, 1 not done or not surely kept (it says why), 2 refused, nothing changed.
 """
 import contextlib
+import errno
 import fcntl
+import fnmatch
 import json
 import os
 import re
@@ -37,6 +44,9 @@ CORES_FLOOR = 1
 DEFAULTS_FILE = "40-agent-fence.conf"
 KEYS = {"memory": "MemoryHigh", "cores": "CPUQuota"}   # systemd's name for each limit; set-property saves it in 50-<name>.conf
 SAVED_FILES = ["50-%s.conf" % key for key in KEYS.values()]
+MARK = "user.oomd_avoid"   # the attribute on a group's folder that systemd sets for ManagedOOMPreference=avoid and systemd-oomd reads
+MARK_FILE = "20-memory-mark.conf"
+MARKED = {"T3's server": "t3code.service", "the shared Codex process": "t3code-codex-*.scope"}   # the only groups the mark is for; T3 gives each Codex process a new id
 UNKNOWN = "unknown"   # the group runs, but the kernel file with this number is missing
 CALLER_VARIABLES = (("t3", "T3CODE_THREAD_ID"), ("codex", "CODEX_THREAD_ID"), ("claude", "CLAUDE_CODE_SESSION_ID"))
 
@@ -60,6 +70,16 @@ class View(NamedTuple):
     @property
     def at_reload(self):
         return winning(self.folders)
+
+
+class Group(NamedTuple):
+    """One of the MARKED groups at one moment."""
+    name: str
+    unit: str
+    path: Optional[str]            # its folder under /sys/fs/cgroup, or None when it is not running
+    source: Optional[str] = None   # what sets the mark at the next reload or start, or None when nothing does
+    unread: bool = False           # a settings file changed after systemd last read them
+    marked: bool = False
 
 
 # Pure: no I/O below until the next heading.
@@ -203,6 +223,44 @@ def pressure_warning(limit, used):
             % (words("memory", used), words("memory", limit))]
 
 
+def groups_in(text):
+    """The MARKED groups, from `systemctl show` of them: one block of Name=value lines for each unit. A group that is not running is there without a folder."""
+    units = [dict(line.partition("=")[::2] for line in block.splitlines()) for block in text.split("\n\n")]
+    groups = []
+    for name, pattern in MARKED.items():
+        running = [unit for unit in units if unit.get("ControlGroup") and fnmatch.fnmatchcase(unit["Id"], pattern)]
+        for unit in running:
+            files = [path for path in unit["DropInPaths"].split() if path.endswith("/" + MARK_FILE)]
+            source = (files or ["its systemd settings"])[-1] if unit["ManagedOOMPreference"] == "avoid" else None
+            groups.append(Group(name, unit["Id"], "/sys/fs/cgroup" + unit["ControlGroup"], source, unit["NeedDaemonReload"] == "yes"))
+        if not running:
+            groups.append(Group(name, pattern, None))
+    return groups
+
+
+def mark_report(groups):
+    """The lines a person reads."""
+    lines, warnings = ["The mark that asks systemd-oomd to end another group first:"], []
+    for group in groups:
+        if not group.path:
+            lines.append("  %s: not running, so there is nothing to mark" % group.name)
+            continue
+        lines.append("  %s (%s): %s" % (group.name, group.unit, "on" if group.marked else "off"))
+        if group.unread:
+            warnings.append("warning: a settings file of %s changed and systemd has not read it yet; the next systemd reload may change the mark." % group.name)
+        elif group.marked and not group.source:
+            warnings.append("warning: no settings file sets the mark on %s, so the next systemd reload takes it off." % group.name)
+        elif group.source and not group.marked:
+            warnings.append("warning: the next systemd reload or start puts the mark back on %s (%s). To keep it off, remove that setting first." % (group.name, group.source))
+    return lines + warnings
+
+
+def not_marked_as(groups, on, errors):
+    """One line for each running group whose mark is not what was asked for. ERRORS is {unit: why it could not be changed}."""
+    return ["the mark on %s should be %s, but it is %s%s" % (group.name, *(("on", "off") if on else ("off", "on")), ": %s" % errors[group.unit] if group.unit in errors else "")
+            for group in groups if group.path and group.marked != on]
+
+
 # I/O.
 
 def systemctl(*args):
@@ -248,6 +306,47 @@ def observe():
     others = [(path, key) for path in shown.get("DropInPaths", "").split() if os.path.realpath(os.path.dirname(path)) not in known
               for key in settings_in(read_file(path) or "")]
     return View(live, used, texts, others)
+
+
+def has_mark(path):
+    try:
+        return os.getxattr(path, MARK) == b"1"
+    except OSError as error:
+        if error.errno in (errno.ENODATA, errno.ENOENT):   # no mark, or the group has just ended
+            return False
+        raise
+
+
+def observe_marks():
+    """Ask systemd first, then read the marks: systemd answers only after a reload is done, and a reload can change them."""
+    groups = groups_in(systemctl("show", *MARKED.values(), "--property=Id,ControlGroup,ManagedOOMPreference,NeedDaemonReload,DropInPaths"))
+    return [group._replace(marked=has_mark(group.path)) if group.path and os.path.isdir(group.path) else group._replace(path=None) for group in groups]
+
+
+def change_marks(groups, on):
+    """Set or remove the mark where it is not yet so. Returns {unit: error}: one group that fails does not stop the other."""
+    errors = {}
+    for group in groups:
+        if group.path and group.marked != on:
+            try:
+                os.setxattr(group.path, MARK, b"1") if on else os.removexattr(group.path, MARK)
+            except OSError as error:
+                errors[group.unit] = error
+    return errors
+
+
+def run_mark(on, row):
+    """Show the marks, or set (ON is True) or remove (False) them. Returns (lines to print, problems). ROW gains the values the log keeps."""
+    def states():
+        return {group.unit: "not running" if not group.path else "on" if group.marked else "off" for group in groups}
+    groups, problems = observe_marks(), []
+    if on is not None:
+        row.update(old=states(), new="on" if on else "off")
+        errors = change_marks(groups, on)
+        groups = observe_marks()
+        problems = not_marked_as(groups, on, errors)
+    row.update(live=states(), at_reload={group.unit: "on" if group.source else "off" for group in groups if group.path})
+    return mark_report(groups), problems
 
 
 def set_limits(wanted, *options):
@@ -310,13 +409,17 @@ def main(argv):
     action = argv[0] if argv else "show"
     row = {"id": uuid.uuid4().hex, "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
            "thread": next(("%s:%s" % (kind, os.environ[name]) for kind, name in CALLER_VARIABLES if os.environ.get(name)), None),
-           "action": action if action in ("show", "defaults", *KEYS) else "help" if argv in (["-h"], ["--help"]) else "other", "asked": " ".join(argv)[:80]}
+           "action": action if action in ("show", "defaults", "mark", *KEYS) else "help" if argv in (["-h"], ["--help"]) else "other", "asked": " ".join(argv)[:80]}
     lines, problems, code = [], [], 0
     try:
         if argv in (["-h"], ["--help"]):
             lines = [__doc__.strip()]
+        elif argv in (["mark"], ["mark", "on"], ["mark", "off"]):
+            with one_at_a_time():
+                lines, problems = run_mark({"on": True, "off": False}.get(argv[-1]), row)
+            code = 1 if problems else 0
         elif argv and argv != ["defaults"] and (len(argv) != 2 or action not in KEYS):
-            raise Refused("use: agent-limits [memory 16G | cores 4 | cores off | defaults | --help]. Nothing changed.")
+            raise Refused("use: agent-limits [memory 16G | cores 4 | cores off | defaults | mark on | mark off | mark | --help]. Nothing changed.")
         else:
             wanted = {action: wanted_by(*argv, os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE"), os.cpu_count())} if len(argv) == 2 else {}
             with one_at_a_time():
