@@ -1,4 +1,4 @@
-"""Unit tests for the t3_adapters helpers in dot_local/share/agent-harness/seats/load-seat-models.ts (AGENT-41 run 3).
+"""Provider and effort helpers in load-seat-models.ts.
 
 Node 26 strips the TypeScript types itself. A small driver imports the module and runs each call, so a throw is reported
 as data. Run directly: python3 tests/seat-models/test_load_seat_models_helpers.py
@@ -51,25 +51,17 @@ class HelpersWithTheRealPolicyTest(unittest.TestCase):
         return run_calls([{"fn": fn, "args": list(args)} for fn, *args in calls], POLICY)
 
     def test_every_hand_made_instance_maps_to_its_harness(self):
-        cases = [("harnessOfInstance", i) for i in ["claudeAgent", "claude-hub", "coordinator", "codex", "codex-hub", "pi", "antigravity"]]
+        cases = [("harnessOfInstance", i) for i in ["claudeAgent", "codex", "codex-hub", "pi", "antigravity"]]
         got = [r["ok"] for r in self.call(*cases)]
-        self.assertEqual(got, ["claude", "claude", "claude", "codex", "codex", "pi", "antigravity"])
+        self.assertEqual(got, ["claude", "codex", "codex", "pi", "antigravity"])
 
-    def test_generated_seat_instances_map_by_the_seat_prefix_and_the_adapter_prefix(self):
-        """Test-edit (AGENT-41 run 4, Slice 2): codex has no `prefix` any more (instance_pattern seat-{seat}-codex), so the retired
-        codex-seat-scout id maps to no harness. Slice 3 rejects it explicitly; here it is simply not a route."""
-        got = self.call(("harnessOfInstance", "seat-lead"), ("harnessOfInstance", "seat-reviewer"),
-                        ("harnessOfInstance", "agy-seat-lead"), ("harnessOfInstance", "pi-seat-builder"),
-                        ("harnessOfInstance", "codex-seat-scout"))
-        # Test-edit (AGENT-41 run 4, Slice 3, lead item 2): only generated routes count. The live policy has antigravity and pi disabled, so
-        # agy-seat-* and pi-seat-* are not routes here (None), while the seat-* Claude rule still reads seat-lead and seat-reviewer as claude.
-        self.assertEqual([r["ok"] for r in got], ["claude", "claude", None, None, None])
-
-    def test_a_dedicated_codex_route_is_unrouteable_while_codex_is_disabled(self):
-        """AGENT-41 run 4 (Slice 3, plan line 50): the live policy has codex disabled, so no seat-<seat>-codex id is a route. Neither the
-        Claude seat-* rule nor anything else may pick one up."""
-        got = self.call(("harnessOfInstance", "seat-lead-codex"), ("harnessOfInstance", "seat-builder-codex"))
-        self.assertEqual([r["ok"] for r in got], [None, None])
+    def test_retired_instances_have_no_harness(self):
+        retired = ("seat-lead", "seat-reviewer", "seat-builder", "seat-computer",
+                   "coordinator", "seat-scout", "seat-homelab-chat", "claude-judge", "claude-hub",
+                   "agy-seat-lead", "pi-seat-builder", "codex-seat-scout", "cursor-seat-reviewer",
+                   "seat-lead-codex", "seat-builder-codex")
+        got = self.call(*[("harnessOfInstance", instance) for instance in retired])
+        self.assertEqual([r["ok"] for r in got], [None] * len(retired))
 
     def test_an_unknown_or_bare_id_maps_to_null_and_never_throws(self):
         got = self.call(("harnessOfInstance", "mystery-1"), ("harnessOfInstance", "main"), ("harnessOfInstance", ""),
@@ -82,38 +74,24 @@ class HelpersWithTheRealPolicyTest(unittest.TestCase):
                         ("effortOptionOf", "nonesuch"))
         self.assertEqual([r["ok"] for r in got], ["effort", "thought_level", "thinking", "reasoningEffort", None, None, None])
 
-    def test_the_adapter_entry_is_read_for_each_harness(self):
-        got = self.call(("adapterOf", "claude"), ("adapterOf", "cursor"), ("adapterOf", None))
-        self.assertEqual(got[0]["ok"]["fast_reader_effort"], "high")
-        self.assertEqual(got[1]["ok"]["effort_values"], [])
-        self.assertIsNone(got[2]["ok"])
-
     def test_withEffort_sets_the_harness_option_when_the_value_is_allowed(self):
-        claude = seat("seat-lead", ("effort", "medium"), model="claude-sonnet-5-5")
-        codex = seat("codex")  # Test-edit (AGENT-41 run 4, Slice 2): a hand-made codex id, since seat-*-codex reads as Claude until Slice 3
+        claude = seat("claudeAgent", ("effort", "medium"), model="claude-sonnet-5-5")
+        codex = seat("codex")
         got = self.call(("withEffort", claude, "high"), ("withEffort", codex, "xhigh"))
         self.assertEqual(got[0]["ok"]["options"], [{"id": "effort", "value": "high"}])
         self.assertEqual(got[1]["ok"]["options"], [{"id": "reasoningEffort", "value": "xhigh"}])
 
     def test_withEffort_refuses_a_value_the_harness_does_not_allow(self):
-        # Test-edit (AGENT-41 run 4, Slice 3, lead item 2): antigravity and pi are disabled in the live policy, so their prefixed ids are not
-        # routes. This test turns both on in a scratch copy so that it still tests the value check.
-        with tempfile.TemporaryDirectory(prefix="seat-agy-on-") as d:
-            policy = json.loads(POLICY.read_text(encoding="utf-8"))
-            policy["t3_adapters"]["antigravity"]["enabled"] = True
-            policy["t3_adapters"]["pi"]["enabled"] = True
-            path = Path(d) / "seats.json"
-            path.write_text(json.dumps(policy), encoding="utf-8")
-            antigravity = seat("agy-seat-reviewer", ("thought_level", "medium"))
-            pi = seat("pi-seat-builder")
-            got = run_calls([{"fn": "withEffort", "args": [antigravity, "xhigh"]}, {"fn": "withEffort", "args": [pi, "medium"]}], path)
+        antigravity = seat("antigravity", ("thought_level", "medium"))
+        pi = seat("pi")
+        got = self.call(("withEffort", antigravity, "xhigh"), ("withEffort", pi, "medium"))
         self.assertIn("not allowed on antigravity", got[0]["throws"])
         self.assertIn("not allowed on pi", got[1]["throws"])
 
     def test_withEffort_checks_claude_values_against_the_model_that_runs(self):
-        haiku = seat("seat-builder", ("effort", "xhigh"), model="claude-haiku-5-5")
-        opus45 = seat("seat-lead", ("effort", "medium"), model="claude-opus-4-5")
-        unlisted = seat("seat-lead", ("effort", "medium"), model="claude-unlisted-9")
+        haiku = seat("claudeAgent", ("effort", "xhigh"), model="claude-haiku-5-5")
+        opus45 = seat("claudeAgent", ("effort", "medium"), model="claude-opus-4-5")
+        unlisted = seat("claudeAgent", ("effort", "medium"), model="claude-unlisted-9")
         got = self.call(("withEffort", haiku, "xhigh"), ("withEffort", opus45, "xhigh"), ("withEffort", opus45, "max"), ("withEffort", unlisted, "low"))
         self.assertEqual(got[0]["ok"]["options"], [{"id": "effort", "value": "xhigh"}])
         self.assertIn("not allowed on claude model claude-opus-4-5", got[1]["throws"])
@@ -127,23 +105,20 @@ class HelpersWithTheRealPolicyTest(unittest.TestCase):
 
 
 class HelpersWithoutAPolicyFileTest(unittest.TestCase):
-    def test_loading_a_missing_policy_gives_no_harness_option_or_adapter_and_does_not_throw(self):
+    def test_loading_a_missing_policy_gives_no_effort_option_or_retired_harness_and_does_not_throw(self):
         missing = Path("/nonexistent-run3-seats/seats.json")
         got = run_calls([
             {"fn": "harnessOfInstance", "args": ["seat-lead"]},
             {"fn": "harnessOfInstance", "args": ["agy-seat-lead"]},
             {"fn": "effortOptionOf", "args": ["claude"]},
-            {"fn": "adapterOf", "args": ["claude"]},
             {"fn": "harnessOfInstance", "args": ["mystery-1"]},
         ], missing)
-        # Test-edit (AGENT-41 run 4, Slice 3): with no policy there are no seat names, so seat-lead is not a Claude seat (fail closed). Before
-        # this, seat-* read as claude for any policy.
-        self.assertEqual([r.get("ok") for r in got], [None, None, None, None, None])
+        self.assertEqual([r["ok"] for r in got], [None] * 4)
         self.assertNotIn("throws", json.dumps(got))
 
     def test_withEffort_still_refuses_when_the_policy_is_missing(self):
         missing = Path("/nonexistent-run3-seats/seats.json")
-        got = run_calls([{"fn": "withEffort", "args": [seat("seat-lead", ("effort", "high")), "high"]}], missing)
+        got = run_calls([{"fn": "withEffort", "args": [seat("claudeAgent", ("effort", "high")), "high"]}], missing)
         self.assertIn("which has no effort option", got[0]["throws"])
 
 

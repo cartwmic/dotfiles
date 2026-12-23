@@ -3657,8 +3657,8 @@ def real_route(harness):
     """(model, effort option id, effort value) for a route, read from the real seat data (seats.json and the seat-models fixture), not typed in.
     Each value is checked against the policy here, so a change to the real data fails in this helper, not in a dispatch case."""
     policy = json.loads(SEATS_POLICY.read_text(encoding="utf-8"))
-    adapter = policy["t3_adapters"][harness]
-    option = policy["harnesses"][harness]["effort_option"]
+    settings = policy["harnesses"][harness]
+    option = settings["effort_option"]
     if harness == "antigravity":
         main = json.loads(MODELS.read_text(encoding="utf-8"))["main"]
         model, value = main["model"], main["options"][0]["value"]
@@ -3669,10 +3669,10 @@ def real_route(harness):
         model, value = entry["model"], entry["effort"]
     elif harness == "codex":
         model, value = "gpt-6.1-sol", "high"
-        assert model in adapter["hidden_models"], model
+        assert model in settings["models"], model
     else:
         raise ValueError(harness)
-    assert value in adapter["effort_values"], value
+    assert value in settings["effort_values"], value
     return model, option, value
 
 
@@ -3680,16 +3680,6 @@ def full_seat(seat, instance_id, harness):
     """A seat entry the loader accepts on `harness`: its instance, its model, and its harness's effort option set to an allowed real value."""
     model, option, value = real_route(harness)
     return {**seat, "instanceId": instance_id, "model": model, "options": [{"id": option, "value": value}]}
-
-
-def scratch_policy(td, enable=None):
-    """A copy of the shipped seats.json in `td` with the adapter `enable` turned on. enable=None keeps the shipped flags."""
-    policy = json.loads(SEATS_POLICY.read_text(encoding="utf-8"))
-    if enable is not None:
-        policy["t3_adapters"][enable]["enabled"] = True
-    path = Path(td) / "seats-scratch.json"
-    path.write_text(json.dumps(policy), encoding="utf-8")
-    return path
 
 
 def workflow_source(name):

@@ -5,13 +5,13 @@ cp or rsync of a profile directory; --user-data-dir pointing at one. The splunk-
 named exactly, is allowed."""
 import unittest
 
-from _runner import HookCase, cases
+from _runner import WORK, HookCase, cases
 
 
 class ProfileCopyCases(HookCase):
 
     def test_profile_copy_rule_cases_through_the_real_hook(self):
-        for case in cases(rule="profile-copy"):
+        for case in cases(rule="profile-copy", profile=self.profile):
             with self.subTest(case=case["name"]):
                 self.check_case(case)
 
@@ -140,6 +140,11 @@ class ProfileCopyCases(HookCase):
                         "cd ~/Li* && cp -r Co* /tmp/x"):
             with self.subTest(command=command):
                 self.assert_refused(self.run_command(command), command)
+
+
+class WorkProfileCopyCases(ProfileCopyCases):
+    """The work computer keeps the rule as it was."""
+    profile = WORK
 
 
 if __name__ == "__main__":

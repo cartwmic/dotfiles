@@ -11,7 +11,7 @@ other tool server, no 1Password, no apply. Each list is replaced in one step, so
 Log: ~/.local/state/agent-harness/plane-shared.jsonl. Exit 0 when done, 1 when not (what is left is printed), 2 for a wrong argument.
 
 Three more words are for scripts: `apply` (run_after_95_plane_shared.sh: `on`, or, on a computer set to off, finish an `off` that could not remove the service; nothing when all is as set), `measure` (the watchdog's scan
-log) and `record` (see record_lists).
+log) and `record` (see record_list).
 """
 import contextlib
 import datetime
@@ -33,10 +33,10 @@ LOG = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state") / "agent-h
 VERSION = LOG.with_name("plane-shared.version")  # the files the running service was started from
 SOCKET, SERVICE = "plane-shared.socket", "plane-shared.service"
 CLAUDE, CODEX = HOME / ".claude.json", HOME / ".codex/config.toml"
-CHEZMOI_LISTS = (HOME / ".local/share/agent-harness/canonical/mcp/servers.json", HOME / ".claude/fleet/mcp.json")
-# The JSON lists, each with how it writes an entry. The first two are chezmoi's; the others are the ones apply_harness_config.sh writes (a test compares the two).
+CHEZMOI_LIST = HOME / ".local/share/agent-harness/canonical/mcp/servers.json"
+# The JSON lists, each with how it writes an entry. The first is chezmoi's; the others are the ones apply_harness_config.sh writes (a test compares the two).
 LISTS = {
-    **{path: lambda e: e for path in CHEZMOI_LISTS},
+    CHEZMOI_LIST: lambda e: e,
     CLAUDE: lambda e: {"type": "stdio", **e, "args": [], "env": {}} if "command" in e else e,
     HOME / ".pi/agent/mcp.json": lambda e: e,
     HOME / ".cursor/mcp.json": lambda e: {k: v for k, v in e.items() if k != "type"},
@@ -133,7 +133,7 @@ def claude_lock():
 def point_lists(want):
     """Point every list that has Plane at `want` (shared or private). A list without Plane stays without. Returns the lists that are not there yet."""
     entry = json.loads((SHARE / "entries.json").read_text())[want]
-    before = {path: digest(path) for path in CHEZMOI_LISTS if path.exists()}
+    before = digest(CHEZMOI_LIST) if CHEZMOI_LIST.exists() else None
     for path, now in lists().items():
         if now in (want, "none"):
             continue
@@ -145,7 +145,8 @@ def point_lists(want):
                     set_json(path, entry)
         except (OSError, ValueError, KeyError, TypeError) as e:
             print(f"plane-shared: {path}: {type(e).__name__}: {e}", file=sys.stderr)
-    record_lists([(path, old, digest(path)) for path, old in before.items() if digest(path) != old])
+    if before and digest(CHEZMOI_LIST) != before:
+        record_list(before, digest(CHEZMOI_LIST))
     return [path for path, now in lists().items() if now not in (want, "none")]
 
 
@@ -153,14 +154,14 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def record_lists(changed):
-    """Tell chezmoi that its two lists now hold what it would write itself. Without this it takes them for files the owner edited, and dotfiles-update holds them back
-    at the next change of their source. During an apply chezmoi has its record locked, so then a detached `plane-shared record` does it once the apply is over."""
-    args = [word for path, old, new in changed for word in (str(path), old, new)]
-    if args and os.environ.get("CHEZMOI"):
+def record_list(old, new):
+    """Tell chezmoi that its list now holds what it would write itself. Without this it takes it for a file the owner edited, and dotfiles-update holds it back
+    at the next change of its source. During an apply chezmoi has its record locked, so then a detached `plane-shared record` does it once the apply is over."""
+    args = [str(CHEZMOI_LIST), old, new]
+    if os.environ.get("CHEZMOI"):
         env = {k: v for k, v in os.environ.items() if not k.startswith("CHEZMOI")}
         subprocess.Popen([sys.executable, __file__, "record", *args], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-    elif args:
+    else:
         record(args, 10)
 
 

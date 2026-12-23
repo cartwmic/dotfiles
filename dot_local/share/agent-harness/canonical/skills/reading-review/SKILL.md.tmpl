@@ -17,7 +17,7 @@ Give Michael a report he can judge the source from. The source comes first. His 
 
 {{ if not $work }}## Who runs it
 
-A lead runs the review. Use `seat-models show` to find a configured reviewer for the lead's harness. Take `model` and `effort` from `seat-models get reviewers.NAME` and `instance` from `seat-models get lead` (normally `seat-lead`). The reviewer instance has this skill off. Never write a model id into a brief. A session that finds itself on another model, or cannot load this skill, says so in its report.
+A lead runs the review. Use `seat-models show` to find a configured reviewer for the lead's harness. Take `model` and `effort` from `seat-models get reviewers.NAME` and `instance` from `seat-models get lead`. Use the default instance for that harness (`claudeAgent` for Claude Code). Never write a model id into a brief. A session that finds itself on another model, or cannot load this skill, says so in its report.
 
 {{ end }}## The four parts
 

@@ -91,122 +91,45 @@ def _check_seat(where, seat):
             raise ValueError("%s.options entry must be { id: text, value: text or boolean }, got %s" % (where, json.dumps(o, separators=(",", ":"), ensure_ascii=False)))
 
 
-def has_claude_seat_file(seat_def):
-    """A seat has a Claude Code seat file unless it is a variant of another seat or says `harnesses.claude.seat_file: false`."""
-    if "variant_of" in seat_def:
-        return False
-    return bool(((seat_def.get("harnesses") or {}).get("claude") or {}).get("seat_file", True))
-
-
 HAND_MADE = {
-    "claudeAgent": "claude", "claude-hub": "claude", "coordinator": "claude", "codex": "codex", "codex-hub": "codex",
+    "claudeAgent": "claude",
+    "codex": "codex", "codex-hub": "codex",
     "pi": "pi", "antigravity": "antigravity", "cursor": "cursor",
 }
 
 
-def adapters(policy):
-    """t3_adapters as a dict, or {} when the policy has none (a missing policy gives no adapters, as readPolicy in the loader)."""
-    found = policy.get("t3_adapters") if isinstance(policy, dict) else None
-    return found if isinstance(found, dict) else {}
-
-
-def rows_of(policy):
-    """Every row that can have an instance: the roles, and builder and scout, which are model settings. Mirrors rowsOf in the loader."""
-    found = [policy.get(key) for key in ("seats", "helper_settings")] if isinstance(policy, dict) else []
-    return {name: row for rows in found if isinstance(rows, dict) for name, row in rows.items()}
-
-
-def claude_seat_names(policy):
-    """The seats that have a Claude Code seat file: the only names a seat-<name> instance may use. A missing policy gives none."""
-    return {name for name, d in rows_of(policy).items() if isinstance(d, dict) and has_claude_seat_file(d)}
-
-
-def platform_ok(policy, harness):
-    """The harness's `os` list names this platform. An empty list names none, so nothing is generated for it (.chezmoitemplates/t3_adapter_seats).
-    The platform is sys.platform, the same string as process.platform in the loader (linux, darwin, win32)."""
-    a = adapters(policy).get(harness)
-    names = a.get("os") if isinstance(a, dict) else None
-    return isinstance(names, list) and sys.platform in names
-
-
-# The seat capabilities the T3 template generates a prefix instance for (.chezmoitemplates/t3_adapter_seats). A variant never gets one.
-GENERATED_CAPABILITIES = ("lead", "worker", "read-only")
-NOT_A_ROUTE = "which is not a route (retired, its harness is disabled, or its seat is not listed)"
-
-
-def generated_seat_names(policy):
-    """The seats a prefix instance (<prefix><seat>) is generated for: not a variant, a lead, worker or read-only capability, and computer only on
-    darwin or linux. Mirrors generatedSeatNames in seats/load-seat-models.ts."""
-    return {name for name, d in rows_of(policy).items()
-            if isinstance(d, dict) and "variant_of" not in d and d.get("capability") in GENERATED_CAPABILITIES
-            and (name != "computer" or sys.platform in ("darwin", "linux"))}
-
-
-def prefix_route(policy, instance_id):
-    """What a prefix-shaped id (antigravity agy-seat-, pi pi-seat-) is: {harness, seat, route}, or None when no adapter's prefix matches. It is a
-    route only when the template generates it and the harness runs on this platform. Mirrors prefixRoute in seats/load-seat-models.ts."""
-    if not isinstance(instance_id, str):
-        return None
-    for harness, a in adapters(policy).items():
-        prefix = a.get("prefix") if isinstance(a, dict) else None
-        if not isinstance(prefix, str) or not instance_id.startswith(prefix) or len(instance_id) <= len(prefix):
-            continue
-        seat = instance_id[len(prefix):]
-        env = a.get("seat_env")
-        enabled = (a.get("enabled") is True and a.get("driver") and platform_ok(policy, harness)
-                   and (env == "T3_SEAT" or isinstance(env, str) and env.startswith("--")))
-        return {"harness": harness, "route": bool(enabled and seat in generated_seat_names(policy))}
-    return None
-
-
-def instance_harness(policy, instance_id):
-    """Match an ordinary instance, a Claude seat file or a generated provider prefix."""
-    if instance_id.startswith("seat-") and instance_id[len("seat-"):] in claude_seat_names(policy):
-        return "claude"
-    if instance_id in HAND_MADE:
-        return HAND_MADE[instance_id]
-    prefixed = prefix_route(policy, instance_id)
-    if prefixed is not None:
-        return prefixed["harness"] if prefixed["route"] else None
-    return None
-
-
-def instance_problem(policy, instance_id, own_seat):
-    """Why an instance id may not sit on a seat, as the words after "<where> points to <id>, ", or None when it may. own_seat is None for a
-    reviewer. Mirrors instanceProblem in seats/load-seat-models.ts; the two must give the same text."""
+def check_instance(where, instance_id, own_seat):
+    """Keep the same refusals as checkInstance in load-seat-models.ts."""
     if instance_id == "cursor" and own_seat != "builder":
-        return "the ordinary Cursor instance, which only builder may use"
-    prefixed = prefix_route(policy, instance_id)
-    if prefixed is not None and not prefixed["route"]:
-        return NOT_A_ROUTE
-    if instance_harness(policy, instance_id) is None:
-        return "which is not a known instance"
-    return None
+        raise ValueError("%s points to cursor, the ordinary Cursor instance, which only builder may use" % where)
+    if instance_id not in HAND_MADE:
+        raise ValueError("%s points to %s, which is not a known instance" % (where, instance_id))
+
+
+def harness_policy(policy, harness):
+    harnesses = policy.get("harnesses")
+    entry = harnesses.get(harness) if isinstance(harnesses, dict) else None
+    return entry if isinstance(entry, dict) else {}
 
 
 def stale_model(policy, instance_id, model):
-    """True when the id is a Codex route and the model is not one the Codex driver lists. That list is the codex adapter's hidden_models, which
-    for codex is the driver's full model list (tests/t3-hub/fixtures/driver-models/codex.json). Mirrors staleModel in seats/load-seat-models.ts."""
-    if instance_harness(policy, instance_id) != "codex":
+    """Codex accepts only models its driver lists."""
+    if HAND_MADE.get(instance_id) != "codex":
         return False
-    codex = adapters(policy).get("codex")
-    listed = codex.get("hidden_models") if isinstance(codex, dict) else None
+    listed = harness_policy(policy, "codex").get("models")
     return not (isinstance(listed, list) and model in listed)
 
 
 def effort_option(policy, harness):
-    """The name of a harness's effort option (effort, thought_level, reasoningEffort, thinking), or None."""
-    h = policy.get("harnesses", {}).get(harness) if isinstance(policy, dict) else None
-    option = h.get("effort_option") if isinstance(h, dict) else None
+    option = harness_policy(policy, harness).get("effort_option")
     return option if isinstance(option, str) and option.strip() else None
 
 
 def allowed_efforts(policy, harness, model):
     """Return the allowed efforts and refusal label. An explicit model list, even an empty one, overrides the harness defaults."""
-    adapter = adapters(policy).get(harness)
-    adapter = adapter if isinstance(adapter, dict) else {}
-    values = adapter.get("effort_values")
-    by_model = adapter.get("effort_values_by_model")
+    settings = harness_policy(policy, harness)
+    values = settings.get("effort_values")
+    by_model = settings.get("effort_values_by_model")
     label = harness
     if isinstance(by_model, dict):
         values = by_model.get(model, values)
@@ -214,23 +137,18 @@ def allowed_efforts(policy, harness, model):
     return (values if isinstance(values, list) else []), label
 
 
-def check_instance(where, instance_id, own_seat, policy):
-    """The loader's checkInstance: the instance must be one the policy admits, including the builder-only Cursor rule."""
-    why = instance_problem(policy, instance_id, own_seat)
-    if why is not None:
-        raise ValueError("%s points to %s, %s" % (where, instance_id, why))
-
-
 def check_effort(where, entry, policy):
     """The loader's checkEffort: the harness's effort option must be present, and its value allowed for the model that runs."""
-    harness = instance_harness(policy, entry["instanceId"])
-    option = effort_option(policy, harness) if harness else None
-    if harness == "cursor" and not no_effort(policy, entry["instanceId"]):
-        raise ValueError("%s needs the Cursor policy with no effort option" % where)
-    if harness == "cursor" and entry["options"]:
-        raise ValueError("%s needs empty options for Cursor" % where)
-    if option is None:
+    harness = HAND_MADE[entry["instanceId"]]
+    if harness == "cursor":
+        if not no_effort(policy, entry["instanceId"]):
+            raise ValueError("%s needs the Cursor policy with no effort option" % where)
+        if entry["options"]:
+            raise ValueError("%s needs empty options for Cursor" % where)
         return
+    option = effort_option(policy, harness)
+    if option is None:
+        raise ValueError("%s needs the %s effort policy" % (where, harness))
     given = next((o for o in entry["options"] if o["id"] == option), None)
     if given is None:
         raise ValueError("%s needs the %s option" % (where, option))
@@ -257,7 +175,7 @@ def validate(raw, policy):
         raise ValueError("reviewer is not a key: list the reviewers in the reviewers array")
     for seat in SEATS:
         _check_seat(seat, raw.get(seat))
-        check_instance(seat, raw[seat]["instanceId"], seat, policy)
+        check_instance(seat, raw[seat]["instanceId"], seat)
         check_effort(seat, raw[seat], policy)
         check_model(seat, raw[seat], policy)
     reviewers = raw.get("reviewers")
@@ -266,7 +184,7 @@ def validate(raw, policy):
     seen = set()
     for i, r in enumerate(reviewers):
         _check_seat("reviewers[%d]" % i, r)
-        check_instance("reviewers[%d]" % i, r["instanceId"], None, policy)
+        check_instance("reviewers[%d]" % i, r["instanceId"], None)
         check_effort("reviewers[%d]" % i, r, policy)
         check_model("reviewers[%d]" % i, r, policy)
         name = r.get("name")
@@ -314,7 +232,7 @@ def resolve(raw, seat):
     return raw[seat]
 
 
-EFFORT_OPTIONS = ("effort", "thought_level", "reasoningEffort")
+EFFORT_OPTIONS = ("effort", "thought_level", "reasoningEffort", "thinking")
 
 
 def effort_of(entry):
@@ -324,17 +242,15 @@ def effort_of(entry):
     return "-"
 
 
-def harness_of(entry, policy):
+def harness_of(entry):
     """The harness an instance runs, by its public name: the loader's internal claude is shown as claude-code."""
-    harness = instance_harness(policy, entry["instanceId"])
+    harness = HAND_MADE.get(entry["instanceId"])
     return "claude-code" if harness == "claude" else harness
 
 
 def no_effort(policy, instance):
     """Only an explicit null in the policy permits an instance without effort."""
-    harnesses = policy.get("harnesses")
-    definition = harnesses.get("cursor") if isinstance(harnesses, dict) else None
-    return instance == "cursor" and isinstance(definition, dict) and definition.get("effort_option", "") is None
+    return instance == "cursor" and harness_policy(policy, "cursor").get("effort_option", "") is None
 
 
 def described(entry):
@@ -533,7 +449,7 @@ def cmd_show(path, args, rec, policy):
     rows = [("seat", "model", "effort", "instance", "harness")]
     seats = [(s, raw[s]) for s in SEATS] + [("reviewers." + r["name"], r) for r in raw["reviewers"]]
     for name, e in seats:
-        rows.append((name, e["model"], effort_of(e), e["instanceId"], harness_of(e, policy)))
+        rows.append((name, e["model"], effort_of(e), e["instanceId"], harness_of(e)))
     widths = [max(len(r[i]) for r in rows) for i in range(5)]
     for r in rows:
         print("  ".join(cell.ljust(widths[i]) for i, cell in enumerate(r)).rstrip())
@@ -550,7 +466,7 @@ def cmd_get(path, args, rec, policy):
         print("model=%s" % e["model"])
         print("effort=%s" % effort_of(e))
         print("instance=%s" % e["instanceId"])
-        print("harness=%s" % harness_of(e, policy))
+        print("harness=%s" % harness_of(e))
         print("label=%s" % e["label"])
     return 0
 
@@ -579,7 +495,7 @@ def cmd_set(path, args, rec, policy):
         raise ValueError("the label %r would be stale: pass --label with the new model and effort, for example --label 'Opus 5.5 medium (via Claude Code)'" % entry["label"])
     entry["model"] = args.model
     entry["instanceId"] = args.instance
-    option = effort_option(policy, instance_harness(policy, args.instance)) or "effort"
+    option = effort_option(policy, HAND_MADE.get(args.instance)) or "effort"
     entry["options"] = [] if bare else [{"id": option, "value": args.effort}]
     if args.label is not None:
         entry["label"] = args.label
