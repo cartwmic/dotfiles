@@ -540,6 +540,11 @@ class Reminder(Home):
         self.assertIn(str(self.home / HARNESS / "seats/coordinator.md"), said)
         self.assertNotIn("Fourth", said)
 
+    def test_only_the_coordinator_is_also_sent_to_its_notes(self):
+        notes = ", and ~/.local/share/coordinator-workspace/STATE.md."
+        self.assertTrue(self.remind("Seat: Coordinator · a model").endswith(notes))
+        self.assertNotIn("STATE.md", self.remind("Seat: Lead · a model"))
+
     def test_it_says_nothing_without_a_role(self):
         self.assertEqual(self.remind("Hello."), "")
 

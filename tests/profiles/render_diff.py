@@ -17,7 +17,7 @@ top-level key of a JSON target; a target that is not JSON takes no key. A spec a
 that target and a whole-file difference; a spec with a key covers only that key, so a mode change still needs a key-less spec. Any other
 difference exits 1, and so does a spec that matches no difference.
 
-    python3 tests/profiles/render_diff.py --base /tmp/dotfiles-base --strict --expect-differ personal:.claude/fleet/seat-scout.json:hooks
+    python3 tests/profiles/render_diff.py --base /tmp/dotfiles-base --strict --expect-differ axon-work-computer:.claude/fleet/seat-scout.json:hooks
 
 The default mode prints one line per template whose render differs (a template that fails in both trees with the same message counts as equal),
 then the non-template source files that changed between the trees (those deploy byte-for-byte on every OS that does not ignore them). The comment

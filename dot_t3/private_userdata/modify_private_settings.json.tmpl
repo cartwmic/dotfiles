@@ -1,27 +1,22 @@
 #!/bin/sh
-# Manage the personal provider instances in ~/.t3/userdata/settings.json. Container mode runs seat-lead, seat-builder, seat-reviewer, seat-scout and seat-homelab-chat.
+# Manage the personal provider instances in ~/.t3/userdata/settings.json.
 # The work profile owns no instance. It writes only the three compaction keys, leaves hub leftovers alone and logs the apply.
 # The hub pair (claude-hub, codex-hub, data switch t3Hub.enabled) is personal Mac only (.chezmoiignore): the hub is reachable from the home LAN or WireGuard, and this is Michael's personal machine.
 # The hub as the default (data switch hub.enabled, below) applies on the personal profile on macOS and Linux. Personal Linux also owns one more instance, pi (see "pi" below).
-# Data switch t3Hub.enabled (default true): false takes the two hub ids (claude-hub, codex-hub) out of WANT, so the next apply removes exactly those two; the seat-* instances (and pi on Linux) stay.
+# Data switch t3Hub.enabled (default true): false takes the two hub ids (claude-hub, codex-hub) out of WANT, so the next apply removes exactly those two; other providers stay.
 #   claude-hub  "Claude (hub)"  driver claudeAgent: ANTHROPIC_BASE_URL at the hub and an empty ANTHROPIC_API_KEY (an ambient key must not win over the helper's), key from ~/.config/t3-hub-claude-settings.json (apiKeyHelper)
 #   codex-hub   "Codex (hub)"   driver codex, not managed: CODEX_HOME stays ~/.codex, `-c model_provider=cliproxy` selects the
 #               [model_providers.cliproxy] block that dot_codex/modify_private_config.toml.tmpl writes
 # pi          Linux only, outside the hub switch: {"driver":"pi","enabled":true}, T3's Pi provider (the default `pi` instance is off, and a thread on
 #               it fails with 'Provider instance "pi" is disabled'). Retro and the steward run as T3 threads on it. Every config key has a default
 #               (binaryPath resolves `pi`). T3 reads a change to this file without a restart. The Mac does not own pi: it is left as it is there.
-# seat-homelab-chat  Linux only, in container mode too (the personal Mac and the work Mac get none; the pod's T3 hosts the lead). The durable lead that answers
-#               #homelab, with a fixed tool list held by configuration: launchArgs `--settings <home>/.claude/fleet/seat-homelab-chat.json --strict-mcp-config
-#               --mcp-config <home>/.claude/fleet/mcp-homelab-chat.json`; the settings file registers a PreToolUse hook (hooks/homelab_chat_allowlist.py)
-#               that denies every call not on the list, and the MCP file holds hindsight only. Window 500000, advisor off, like seat-lead.
 # Default-provider switch hub.enabled (personal profile on macOS and Linux; one switch with Claude and Codex; t3Hub.enabled stays separate and owns only the two ids above):
 #   codex       the T3 `codex` instance is managed (its own CODEX_HOME), so it ignores ~/.codex. While hub.enabled is on it becomes
 #               setupMode existing with T3's downloaded Codex binary (same active.json lookup as codex-hub), so it reads ~/.codex and
 #               its model_provider = "cliproxy". Without active.json the instance is left alone (T3 on personal Linux has no ~/.t3/tools/codex/active.json, so its codex instance keeps its config there). Off restores the recorded original
 #               entry exactly, but only while the entry still looks like ours (setupMode existing, binary under ~/.t3/tools/codex).
-#               claudeAgent and coordinator are touched only for the displayName below, the autoCompactWindow and the CLAUDE_CODE_FIZZY_GROVE environment entry (further down): the global ~/.claude settings cover the rest.
-#   names       displayName only on claudeAgent "Claude", coordinator "Claude (coordinator)" and codex "Codex" (no other field of
-#               claudeAgent or coordinator here; the coordinator repo owns its launchArgs). Off removes a displayName only if it equals ours.
+#               claudeAgent is touched only for the displayName below, the autoCompactWindow and the CLAUDE_CODE_FIZZY_GROVE environment entry (further down): the global ~/.claude settings cover the rest.
+#   names       displayName only on claudeAgent "Claude" and codex "Codex" (no other field here). Off removes a displayName only if it equals ours.
 #   usage       the hub's usage in T3: usageLimitSources.cliproxy-hub. While on, the apply reads the management key with
 #               ~/.local/user_scripts/op_read_cached.sh (service-account token only, never the 1Password app) and writes it as a literal
 #               string into managementKey. T3 then moves a literal into its own secret store and leaves a placeholder in this file, so the
@@ -44,9 +39,7 @@
 # autoCompactWindow: T3's per-instance "Auto-compact after" (Settings > Providers). Unset, Claude Code compacts a 1M-window model at about
 #   967K tokens (1,000,000 minus T3's 33,000 reserve), so long threads ran at 600K-967K for hours. Michael chose "500000" for every session
 #   (2026-12-22, replacing his 2026-11-13 pick of 300000 and 200000, with which the coordinator spent 319 of 711 minutes compacting). The work
-#   mode keeps the 2026-11-13 pick: claudeAgent "300000" and coordinator "200000". Sessions compact about 33K tokens below the value. Values are strings; T3 accepts empty or 100000-1000000. Set on the existing claudeAgent and coordinator
-#   instances only (an absent instance is not created; no other field of theirs is touched, and the coordinator repo's `t3 setup` leaves a
-#   present instance alone). Applies on every apply, hub switch on or off, and on the work profile (the only keys its work mode writes). It reaches new or restarted sessions only: a running session keeps
+#   mode keeps the 2026-11-13 pick: claudeAgent "300000" and coordinator "200000". Sessions compact about 33K tokens below the value. Values are strings; T3 accepts empty or 100000-1000000. Set on an existing instance only. Applies on every apply, hub switch on or off, and on the work profile (the only keys its work mode writes). It reaches new or restarted sessions only: a running session keeps
 #   the window it started with, and T3 ends every running session of an instance, mid-turn too, when its value changes in this file, so apply
 #   a new value when they are idle. To change one, edit its value in AUTO_COMPACT_WINDOWS; to drop one, set it to "" (removes our key on that instance).
 # idleCompaction: T3's top-level "Compact idle threads" (Settings). "beforeCacheExpires" is the choice shown as "Before the cache expires (beta)":
@@ -55,46 +48,9 @@
 #   and threads that are archived, settled, snoozed, deleted or sub-agents; it fires once per finished run, so a big thread nobody returns to is still
 #   compacted once. Applies on every apply, hub switch on or off; to change it, edit IDLE_COMPACTION; '' leaves the key as T3 has it. Source of the
 #   values: T3's settings contract (IDLE_COMPACTION_MODES), checked in the installed 0.1.10 nightly.
-# seat-lead, seat-builder, seat-reviewer and seat-scout run on personal macOS and Linux. Outside container mode, personal also gets seat-computer.
-#               The personal profile has retired seat-planner. Its id stays in $owned only to remove old entries on apply.
-#               One claudeAgent instance per agent seat, so a seat starts with its own settings instead of the default ones. Each has its own
-#               autoCompactWindow, optionally an `environment` entry, and `launchArgs` of
-#                 --settings <home>/.claude/fleet/seat-<seat>.json --strict-mcp-config --mcp-config <home>/.claude/fleet/mcp.json
-#               --strict-mcp-config keeps T3's own t3-code server: T3 hands it to Claude through the SDK, not through --mcp-config, and a
-#               session started by T3 on a seat instance lists the t3-code, hindsight and shartifacts tools (checked on a scratch T3 server).
-#               The seat file (source dot_claude/fleet/seat-<seat>.json.tmpl, built by .chezmoitemplates/fleet_seat) holds the role's tool denials (none for lead,
-#               reviewer and computer) and trims the skills listing; the shared MCP file keeps hindsight and shartifacts, plus plane on the personal profile (T3 adds t3-code itself). The files are read when
-#               a session starts, so an edit reaches the next session only. The instance id is what a caller passes: delegate_task
-#               target.providerInstanceId, t3_thread_launch modelSelection.instanceId. Table (docs/profiles.md "Agent seat instances"):
-#                 seat-lead      window 500000  advisor OFF (CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1)
-#                 seat-builder   window 500000  advisor on
-#                 seat-reviewer  window 500000  advisor OFF  prompt cache 5 minutes (FORCE_PROMPT_CACHING_5M=1)  idleCompaction off
-#                 seat-scout     window 500000  advisor OFF  MCP file mcp-scout.json (empty: a scout reads and searches, T3 still adds t3-code); read-only seat file (fleet_seat)
-#                 seat-computer  window 500000  advisor OFF  MCP file mcp-computer.json (hindsight, shartifacts and the browser tool: browse on personal)
-#               The builder's advisor runs on Opus 5.5 (claude-opus-5-5): fleet_seat puts `advisorModel` in seat-builder.json, which Claude Code reads over the global
-#               advisorModel in ~/.claude/settings.json (Fable 5.2). Checked on the installed binary: a session started with the rendered seat file sent the advisor tool
-#               with model claude-opus-5-5, and its usage iterations list an advisor_message from claude-opus-5-5. The other seats keep the global advisor.
-#               CLAUDE_CODE_SUBAGENT_MODEL=claude-haiku-5-5 (seat-lead and seat-builder only): helpers a session starts with the Agent tool and no model run on Haiku 5.5.
-#               It does not reach a helper whose definition names a model (the reader, or an Agent call that passes `model`), the built-in Explore and Plan kinds, a fork,
-#               or a definition with `model: inherit`; those keep what they have (docs/profiles.md "Agent seat instances" lists the checked results).
-#               seat-computer is the Computer use seat (browser and screen). It is a claudeAgent instance like the others and sets no ANTHROPIC_BASE_URL: it routes
-#               through the CLIProxy hub the way the other seat instances do, by way of ~/.claude/settings.json when the hub is on. Its launchArgs differ from the
-#               others in the MCP file only. It is not written in container mode (the Browse entry has the same gate) and the work profile has no T3 settings file here.
-#               seat-reviewer only: FORCE_PROMPT_CACHING_5M=1 in its `environment` makes Claude Code write the prompt cache with the 5-minute lifetime
-#               for every request of the session, subagents and helpers included, instead of 1 hour (installed 2.1.325 reads it in its cache-TTL
-#               chooser; `claude -p` with it wrote ephemeral_5m_input_tokens only, without it ephemeral_1h only). Audit-1116 proposal 2.2: 0.4% of
-#               reviewer requests come more than 5 minutes after the last, and 1-hour writes cost about $125-$296/week more. Lead, builder,
-#               coordinator and the other instances keep 1 hour. T3 reads the lifetime from each turn's cache_creation usage (5m or 1h), so its idle
-#               compaction window is already [expiry - 2 min, expiry]: for a 5-minute reviewer that is about 3 minutes after the run ends, and a
-#               thread over 200K tokens would be compacted then, a wasted re-read of a thread nobody returns to. The reviewer instance therefore
-#               sets its own `config.idleCompaction` to "off" (T3's per-instance "Compact idle threads: Never"); the reviewer still auto-compacts at
-#               its window. A running session keeps the environment it started with, so this reaches new sessions only.
-#               seat-builder, seat-reviewer, seat-scout and seat-computer also get `--add-dir <home>/.claude/fleet/worker` (before --strict-mcp-config: --add-dir takes several values) and the
-#               environment variable CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1. Their seat file excludes ~/.claude/CLAUDE.md; the worker folder holds the same instructions
-#               without the hindsight guide; the guide's fuller notes are the canonical skill hindsight-memory (docs/profiles.md "Agent seat instances"). The lead, coordinator and default instances are unchanged.
-#               The coordinator instance stays with the coordinator repo (its launchArgs are written there); dot_claude/fleet/seat-coordinator.json
-#               is deployed for it to point at.
-# CLAUDE_CODE_FIZZY_GROVE=1 (every Claude instance: claudeAgent, coordinator, claude-hub and every seat-* instance (lead, builder, reviewer, scout, computer, and homelab-chat on Linux, container mode included); an `environment` entry, merged by name so other entries stay):
+# Every Claude session runs on claudeAgent; what a session may do depends on what started it (hooks/caller_limits.py). The old separate set-ups stay owned
+#   (t3_adapter_seats) only so that an apply removes them from both T3 settings files. scripts/harness_parity.py fails when one comes back.
+# CLAUDE_CODE_FIZZY_GROVE=1 on claudeAgent and claude-hub (merged by name):
 #               T3 delivers a message to a running session as an interrupt (priority "now"). When it lands while Claude Code is still running a
 #               PreToolUse hook, that call is skipped, and Claude Code 2.1.322/323 reports it as "The user doesn't want to take this action right now. STOP
 #               what you are doing and wait for the user to tell you how to proceed." (three false declines in the coordinator session, 2026-11-12/13). With this
@@ -389,62 +345,15 @@ fi
       "environment" (list (dict "name" "ANTHROPIC_BASE_URL" "value" "https://cliproxy.internal.cartwmic.com" "sensitive" false) (dict "name" "ANTHROPIC_API_KEY" "value" "" "sensitive" false) $fizzy)
       "config" (dict "launchArgs" (printf "--settings %s/.config/t3-hub-claude-settings.json" $home)) }}
 {{- $want := dict }}
-{{- $owned := list "claude-hub" "codex-hub" "seat-planner" }}
-{{- $fleet := printf "%s/.claude/fleet" $home }}
-{{- /* subagent: the seat's helpers (sub-agents started with the Agent tool) default to Haiku 5.5 (CLAUDE_CODE_SUBAGENT_MODEL, set below). Lead and builder only; the reviewer, computer and scout instances leave helpers on their own defaults. */}}
-{{- $seats := list (dict "id" "lead" "window" "500000" "advisor" false "subagent" true "mcp" "mcp") (dict "id" "builder" "window" "500000" "advisor" true "subagent" true "mcp" "mcp") (dict "id" "reviewer" "window" "500000" "advisor" false "cache5m" true "mcp" "mcp") (dict "id" "scout" "window" "500000" "advisor" false "mcp" "mcp-scout") }}
-{{- /* seat-computer: the Computer use seat (docs/profiles.md, "Agent seat instances"). Personal profile on macOS and Linux, outside container mode (the same gate as the Browse entry in servers.json.tmpl). Window 500000, no advisor. Its MCP file adds the browser tool (mcp-computer.json). It adds no ANTHROPIC_BASE_URL: it routes the way the other seat instances do, through ~/.claude/settings.json. */}}
-{{- if and (eq .profile "personal") (or (eq .chezmoi.os "darwin") (eq .chezmoi.os "linux")) (not (includeTemplate "container" . | fromJson).enabled) }}
-{{-   $seats = append $seats (dict "id" "computer" "window" "500000" "advisor" false "mcp" "mcp-computer") }}
-{{- end }}
-{{- range $seat := $seats }}
-{{-   $inst := dict "driver" "claudeAgent" "displayName" (printf "Claude (%s)" $seat.id) "enabled" true
-        "config" (dict "autoCompactWindow" $seat.window "launchArgs" (printf "--settings %s/seat-%s.json --strict-mcp-config --mcp-config %s/%s.json" $fleet $seat.id $fleet $seat.mcp)) }}
-{{-   $_ := set $inst "environment" (list $fizzy) }}
-{{-   if not $seat.advisor }}{{ $_ := set $inst "environment" (list (dict "name" "CLAUDE_CODE_DISABLE_ADVISOR_TOOL" "value" "1" "sensitive" false) $fizzy) }}{{ end }}
-{{- /* Reviewer seat only: 5-minute prompt cache writes and no idle compaction (see the seat-reviewer note in the header). */}}
-{{-   if hasKey $seat "cache5m" }}{{ $_ := set $inst "environment" (append (get $inst "environment") (dict "name" "FORCE_PROMPT_CACHING_5M" "value" "1" "sensitive" false)) }}{{ $_ := set (get $inst "config") "idleCompaction" "off" }}{{ end }}
-{{- /* Builder, reviewer, computer and scout: the instructions come from the worker folder, not ~/.claude/CLAUDE.md (excluded in the seat file by fleet_seat). Both pieces are needed: --add-dir adds the folder, the variable makes Claude Code read CLAUDE.md from an added folder. --add-dir takes several values, so it goes before another flag. */}}
-{{-   if has $seat.id (list "builder" "reviewer" "computer" "scout") }}
-{{-     $_ := set $inst.config "launchArgs" (replace " --strict-mcp-config" (printf " --add-dir %s/worker --strict-mcp-config" $fleet) $inst.config.launchArgs) }}
-{{-     $_ := set $inst "environment" (append $inst.environment (dict "name" "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD" "value" "1" "sensitive" false)) }}
-{{-   end }}
-{{-   if hasKey $seat "subagent" }}{{ $_ := set $inst "environment" (append $inst.environment (dict "name" "CLAUDE_CODE_SUBAGENT_MODEL" "value" "claude-haiku-5-5" "sensitive" false)) }}{{ end }}
-{{-   $want = set $want (printf "seat-%s" $seat.id) $inst }}
-{{-   $owned = append $owned (printf "seat-%s" $seat.id) }}
-{{- end }}
-{{- /* AGENT-41 run 3: one T3 instance per seat for each harness with an adapter in seats.json (t3_adapters; contract: seats/CONTRACT.md, "T3 adapters"). The gate and the seat list are in .chezmoitemplates/t3_adapter_seats, shared with modify_client-settings.json.tmpl. Every <prefix><seat> id is owned whatever its flag, so turning a flag off, or reverting an adapter run, deletes the instance on the next apply; an owned id that T3 does not hold deletes nothing. An instance is written only while its flag is on. The seat name is carried by the instance environment (seat_env "T3_SEAT") or by a launch argument (seat_env "--name"). Claude is skipped by name (its seat-<id> instances are above). Container mode and the work profile own and write nothing here. Picker hiding is in modify_client-settings.json.tmpl. */}}
-{{- $adapterSeats := includeTemplate "t3_adapter_seats" . | fromJson }}
-{{- range $id := $adapterSeats.owned }}{{ $owned = append $owned $id }}{{ end }}
-{{- range $id, $w := $adapterSeats.wanted }}
-{{-   if eq (toString $w.seat_env) "T3_SEAT" }}
-{{-     $want = set $want $id (dict "driver" $w.driver "displayName" $w.displayName "enabled" true "environment" (list (dict "name" "T3_SEAT" "value" $w.seat "sensitive" false))) }}
-{{-   else }}
-{{-     $launch := printf "%s %s" $w.seat_env $w.seat }}
-{{-     if eq (toString $w.driver) "pi" }}{{ $launch = printf "--name seat:%s" $w.seat }}{{ end }}
-{{-     $want = set $want $id (dict "driver" $w.driver "displayName" $w.displayName "enabled" true "config" (dict "launchArgs" $launch)) }}
-{{-   end }}
-{{- end }}
+{{- $retired := includeTemplate "t3_adapter_seats" . | fromJson }}
+{{- $owned := concat (list "claude-hub" "codex-hub") $retired.owned }}
 {{- if eq $hub "on" }}
 {{- $want = set (set $want "claude-hub" $claude) "codex-hub" $codex }}
 {{- end }}
 {{- /* Container mode: Pi is not in the pod's tool set (docs/container-mode.md), so pi is not owned there. */}}
 {{- if and (eq .chezmoi.os "linux") (not (includeTemplate "container" . | fromJson).enabled) }}
 {{- $want = set $want "pi" (dict "driver" "pi" "enabled" true) }}
-{{- /* pi-lead was retired 2026-12-08: it stays in OWNED, missing from WANT, so the next apply deletes the deployed entry from settings.json. Remove it from OWNED once every personal machine has applied. */}}
-{{- $owned = append (append $owned "pi") "pi-lead" }}
-{{- /* claude-judge: the isolated judge instance, on the same gate as pi (personal Linux, not container mode). It is not a seat: no workflow, brief or seat list selects it, and it has no consumer; activation is a separate decision. Its settings file holds hooks off and the t3-code denial, and its MCP file is the empty strict one. The flags deny the built-in tools, the t3-code server and slash commands. Owned for removal, so an apply after removal deletes it. */}}
-{{- $judge := dict "driver" "claudeAgent" "displayName" "Claude (judge)" "enabled" true "config" (dict "launchArgs" (printf "--bare --settings %s/judge.json --tools NoTools --disallowedTools mcp__t3-code --strict-mcp-config --mcp-config %s/mcp-scout.json --disable-slash-commands" $fleet $fleet)) }}
-{{- $want = set $want "claude-judge" $judge }}
-{{- $owned = append $owned "claude-judge" }}
-{{- end }}
-{{- if eq .chezmoi.os "linux" }}
-{{- /* seat-homelab-chat: the durable lead that answers #homelab, with a fixed tool list held by a PreToolUse hook in its settings file (docs/profiles.md, "Agent seat instances"). Rendered on personal Linux, where the coordinator runs, and in container mode (the agent host pod, which is Linux: the pod's T3 hosts the #homelab lead, and its settings file, MCP file and hook script are laid down by the same apply); the personal Mac gets no instance and the work profile's restricted work mode writes none. Same window and environment as seat-lead (no advisor); its MCP file holds hindsight only. */}}
-{{- $homelabChat := dict "driver" "claudeAgent" "displayName" "Claude (homelab-chat)" "enabled" true
-      "environment" (list (dict "name" "CLAUDE_CODE_DISABLE_ADVISOR_TOOL" "value" "1" "sensitive" false) $fizzy)
-      "config" (dict "autoCompactWindow" "500000" "launchArgs" (printf "--settings %s/seat-homelab-chat.json --strict-mcp-config --mcp-config %s/mcp-homelab-chat.json" $fleet $fleet)) }}
-{{- $want = set $want "seat-homelab-chat" $homelabChat }}
-{{- $owned = append $owned "seat-homelab-chat" }}
+{{- $owned = append $owned "pi" }}
 {{- end }}
 # WANT stays on one line so a test can swap it. The codex binary is T3's own download, found through ~/.t3/tools/codex/active.json
 # at apply time (T3 does not keep a version-free path); without that file binaryPath is left out.
@@ -453,22 +362,22 @@ OWNED={{ $owned | toJson | squote }}
 # The codex instance. HUB_MODE is on, off or n/a; DEFAULT_BINARY is the Codex binary to write while on (empty without active.json); ORIGINAL is
 # what T3 creates by itself and what off restores; PREFIX tells our entry from one edited by hand.
 HUB_MODE='{{ $hubDefault }}'
-NAMES='{"claudeAgent":"Claude","coordinator":"Claude (coordinator)","codex":"Codex"}'
+NAMES='{"claudeAgent":"Claude","codex":"Codex"}'
 KEY_REF='op://developer/tb36gtnaocyezjk3dslomp64he/management'
 USAGE_ID='cliproxy-hub'
 USAGE_SOURCE='{"kind":"cliproxy","label":"CLIProxy hub","url":"https://cliproxy.internal.cartwmic.com","enabled":true}'
 DEFAULT_BINARY='{{ $defaultBinary }}'
 ORIGINAL='{"driver":"codex","enabled":true,"config":{"setupMode":"managed"}}'
 WORKTREES_DIR='{{- /* personal Linux also applies this file (it has no t3Hub pair, and no codex binaryPath without active.json): worktrees go to ~/t3-worktrees there; /Volumes/Workshop is the Mac's disk */ -}}{{ if and (eq .chezmoi.os "darwin") (includeTemplate "workshop_config" . | fromJson).enabled }}/Volumes/Workshop/macbook/t3-worktrees{{ else }}{{ $home }}/t3-worktrees{{ end }}'
-AUTO_COMPACT_WINDOWS='{"claudeAgent":"500000","coordinator":"500000"}'
-ENV_VARS='{"claudeAgent":[{"name":"CLAUDE_CODE_FIZZY_GROVE","sensitive":false,"value":"1"}],"coordinator":[{"name":"CLAUDE_CODE_FIZZY_GROVE","sensitive":false,"value":"1"}]}'
+AUTO_COMPACT_WINDOWS='{"claudeAgent":"500000"}'
+ENV_VARS='{"claudeAgent":[{"name":"CLAUDE_CODE_FIZZY_GROVE","sensitive":false,"value":"1"}]}'
 IDLE_COMPACTION='beforeCacheExpires'
 PREFIX='{{ $home }}/.t3/tools/codex/'
 
 input=$(cat; printf x)
 input=${input%x}
 {{ if (includeTemplate "container" . | fromJson).enabled -}}
-# Container mode: a fresh pod has no settings.json until T3 has run once, and the seat instances must be there before the first lead starts. An empty file is {}.
+# Container mode: a fresh pod has no settings.json until T3 has run once, and claudeAgent must have its window before the first lead starts. An empty file is {}.
 [ -n "$(printf %s "$input" | tr -d '[:space:]')" ] || input='{}'
 {{ end -}}
 
@@ -500,6 +409,9 @@ out=$(printf %s "$input" | MGMT_KEY=$MGMT_KEY jq --argjson want "$WANT" --argjso
   --argjson names "$NAMES" --arg worktrees "$WORKTREES_DIR" --argjson windows "$AUTO_COMPACT_WINDOWS" --argjson envvars "$ENV_VARS" --arg idle "$IDLE_COMPACTION" --arg usageId "$USAGE_ID" --argjson usageSource "$USAGE_SOURCE" '
   def keep($before): if ($before | type) == "object" and ($before | has("usageAccess")) then {usageAccess: $before.usageAccess} else {} end;
   def upsert($id): if $want[$id] then .[$id] = ($want[$id] + keep(.[$id])) else del(.[$id]) end;
+{{- if (includeTemplate "container" . | fromJson).enabled }}
+  .providerInstances.claudeAgent //= {driver: "claudeAgent", enabled: true} |
+{{- end }}
   (.providerInstances // {}) as $before
   | ($before | reduce $owned[] as $id (.; upsert($id))) as $after
   | if ($after | length) == 0 and (.providerInstances | not) then . else .providerInstances = $after end

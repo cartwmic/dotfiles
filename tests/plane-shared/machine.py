@@ -17,11 +17,9 @@ import source_tree  # noqa: E402
 
 HARNESS = "dot_local/share/agent-harness"
 SOURCE = (".chezmoitemplates", ".chezmoiignore", ".chezmoidata.toml", "dot_local/share/plane-shared", "dot_local/bin/executable_plane-shared", "dot_local/bin/executable_plane-mcp",
-          HARNESS + "/canonical/mcp", HARNESS + "/adapters", HARNESS + "/seats/seats.json", "dot_claude/fleet/mcp.json.tmpl", "dot_claude/fleet/mcp-scout.json.tmpl",
-          "dot_claude/fleet/mcp-computer.json.tmpl", "dot_claude/fleet/mcp-homelab-chat.json.tmpl", "dot_local/user_scripts/executable_apply_harness_config.sh",
+          HARNESS + "/canonical/mcp", HARNESS + "/adapters", HARNESS + "/seats/seats.json", "dot_local/user_scripts/executable_apply_harness_config.sh",
           "dot_local/user_scripts/executable_antigravity_bridge.py", "dot_local/bin/executable_pi-mcp-lazy", "dot_local/share/pi-mcp-lazy",
           "run_onchange_after_20_apply_harness_config.sh.tmpl", "run_after_95_plane_shared.sh")
-ROLES_WITHOUT = ("mcp-scout.json", "mcp-computer.json", "mcp-homelab-chat.json")
 
 STAND_INS = {
     "op": '#!/bin/sh\n[ "$1" = read ] && [ ! -e "$HOME/locked" ] || exit 1\nprintf "secret-for-tests"\n',
@@ -145,7 +143,7 @@ class Machine:
         """The `plane` entry of each list, as the program that reads the list finds it."""
         def load(name):
             return json.loads((self.home / name).read_text())["mcpServers"].get("plane")
-        found = {name: load(name) for name in (".local/share/agent-harness/canonical/mcp/servers.json", ".claude/fleet/mcp.json", ".claude.json", ".pi/agent/mcp.json",
+        found = {name: load(name) for name in (".local/share/agent-harness/canonical/mcp/servers.json", ".claude.json", ".pi/agent/mcp.json",
                                                ".cursor/mcp.json", ".gemini/config/mcp_config.json")}
         found[".codex/config.toml"] = tomllib.loads((self.home / ".codex/config.toml").read_text())["mcp_servers"].get("plane")
         return found
@@ -155,8 +153,7 @@ class Machine:
 
     def texts(self):
         """The lists' own text, without what differs between two homes. Claude's file is compared as data."""
-        names = (*self.entries(), *(".claude/fleet/" + n for n in ROLES_WITHOUT))
-        return {n: re.sub(r"127\.0\.0\.1:%d\b" % self.port, "ADDRESS", (self.home / n).read_text().replace(str(self.root), "ROOT")) for n in names}
+        return {n: re.sub(r"127\.0\.0\.1:%d\b" % self.port, "ADDRESS", (self.home / n).read_text().replace(str(self.root), "ROOT")) for n in self.entries()}
 
     def log(self):
         path = self.home / ".local/state/agent-harness/plane-shared.jsonl"

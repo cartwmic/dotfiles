@@ -7,13 +7,13 @@ files (via read_text) that call webbrowser.open or run open/xdg-open on a URL or
 import unittest
 
 import _runner
-from _runner import HookCase, cases, write_script
+from _runner import WORK, HookCase, cases, write_script
 
 
 class LaunchCases(HookCase):
 
     def test_launch_rule_cases_through_the_real_hook(self):
-        for case in cases(rule="launch"):
+        for case in cases(rule="launch", profile=self.profile):
             with self.subTest(case=case["name"]):
                 self.check_case(case)
 
@@ -113,6 +113,11 @@ class LaunchScriptFiles(HookCase):
         self.assert_refused(self.run_command("python3 -mwebbrowser https://example.com"), "attached -mwebbrowser")
         self.assert_refused(self.run_command("python3 -Im webbrowser https://example.com"), "bundled -Im webbrowser")
         self.assert_refused(self.run_command("python3 -Bmwebbrowser https://example.com"), "bundled -Bmwebbrowser")
+
+
+class WorkLaunchScriptFiles(LaunchScriptFiles):
+    """The work computer keeps the rule as it was."""
+    profile = WORK
 
 
 if __name__ == "__main__":
