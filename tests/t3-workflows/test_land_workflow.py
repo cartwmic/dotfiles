@@ -1076,6 +1076,37 @@ await reject('',new RegExp('#7: '+id+' is marked fixed but not rechecked\\. '),[
 assert.equal((await land('',[7],'',{change:withFinding()})).outcome,'merged');
 """)
 
+    def test_the_lead_hears_of_the_first_serious_finding_while_others_still_read(self):
+        self.journey(r"""
+process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=[first,second]);
+const early=/found 1 serious so far\. Read it with change settle 7 and start the repair\. The other reviewers still read [0-9a-f]{9}\. Mark nothing until/;
+const bodies=async(...rows)=>{ says=name=>({findings:name===first.name?rows:[]}); const {outcome,sends}=await review(7,{T3CODE_THREAD_ID:'lead-thread'}); assert.equal(outcome,'reviewed');
+ same([...new Set(sends.map(s=>s.thread))],['lead-thread']); return sends.map(s=>s.body); };
+const [one,end,...rest]=await bodies(note({serious:true}),note({breaks:'It is slow.'}));
+assert.match(one,early); assert(one.startsWith(repo+'#7: '+first.name)); assert.match(end,/ended: reviewed/); same(rest,[]);
+// Not for a small one, one that was there before, one that never happens, or when nobody else reads.
+data[7]=pin(commit('again',head,{'price.py':"print('a  b')\n"}));
+assert.equal((await bodies(note(),note({serious:true,already:true}),note({serious:true,happens:''}))).length,1);
+process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=[first]);
+data[7]=pin(commit('and-again',head,{'price.py':"print('a   b')\n"}));
+assert.equal((await bodies(note({serious:true}))).length,1);
+""")
+
+    def test_the_diff_and_the_principles_come_with_the_brief(self):
+        self.journey(r"""
+const start='=== The diff.', left='leaves out these generated files';
+fs.writeFileSync(path.join(projectPath,'.gitattributes'),'record.jsonl linguist-generated\n');
+data[7]=pin(commit('with-record',head,{'record.jsonl':'a long record\n'}));
+const [{brief}]=(await review()).agents;
+assert(brief.includes(principlesText)); assert(brief.includes('(its text is at the end)'));
+assert(brief.slice(brief.indexOf(start)).includes("price.py")); assert(!brief.includes('a long record')); assert(brief.includes(left+', which you can still read: record.jsonl'));
+// Too long: the brief names the command and leaves the reading to the reviewer.
+data[7]=pin(commit('long',head,{'long.txt':'word '.repeat(30000)}));
+fs.rmSync(recordDir(7),{recursive:true});
+const [big]=(await review()).agents;
+assert(!big.brief.includes(start)); assert(!big.brief.includes(left)); assert(big.brief.includes(principlesText)); assert(big.brief.includes('The diff: git -C '));
+""")
+
     def test_an_old_serious_fault_merges_and_the_coordinator_is_told(self):
         self.journey(r"""
 fs.rmSync(file('decision'),{force:true});
@@ -1423,12 +1454,12 @@ says=(name,brief,again)=>name===first.name&&!again?{findings:[note({serious:true
 const one=await review(7,{T3CODE_THREAD_ID:'lead-thread'});
 assert.equal(one.outcome,'incomplete',JSON.stringify(one));
 assert.deepEqual(one.agents.map(c=>c.name).sort(),['review-'+first.name,'review-'+second.name].sort());
-assert.equal(one.sends.length,1); assert.equal(one.sends[0].thread,'lead-thread');
-assert.match(one.sends[0].body,new RegExp('1 findings to answer, 0 that stop nothing\\. Not finished: '+second.name+'\\. Another model ran for '+second.name+'\\. Run change review 7 again\\..*change settle 7 and mark each one that says NOT MARKED'));
+same(one.sends.map(s=>s.thread),['lead-thread','lead-thread']); assert.match(one.sends[0].body,/found 1 serious so far/);
+assert.match(one.sends[1].body,new RegExp('1 findings to answer, 0 that stop nothing\\. Not finished: '+second.name+'\\. Another model ran for '+second.name+'\\. Run change review 7 again\\..*change settle 7 and mark each one that says NOT MARKED'));
 same([recordDir(7),path.join(recordDir(7),'1.json')].map(name=>fs.statSync(name).mode&0o777),[0o700,0o600]);
 assert(fs.readdirSync(recordDir(7)).every(name=>/^\d+\.json$/.test(name)),'no temporary file is left');
 const brief=one.agents[0].brief;
-for(const text of ['replace those in your seat file and in the shared reviewer brief','line-2: 2. Include the second file.','exclusion-1: No renames.','diff '+base+' '+head,'It may break one of the owner']) assert(brief.includes(text),text);
+for(const text of ['These instructions are complete.','Open whatever else helps you judge the change.','line-2: 2. Include the second file.','exclusion-1: No renames.','diff '+base+' '+head,'It may break one of the owner']) assert(brief.includes(text),text);
 assert(brief.indexOf('what would break for a user')<brief.indexOf('what could be deleted')&&brief.indexOf('what could be deleted')<brief.indexOf('3. rows'));
 await reject('',new RegExp(second.name+' has not finished; 1-'+first.name+'-1 is not marked'),[7],'',{change:null});
 // Again: only the reviewer that did not finish.

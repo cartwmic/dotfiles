@@ -168,6 +168,14 @@ its request has one, the same holds.
    keys, and `change review` runs it again. This checks only that there is
    a row for the key, never what the row says. The model that ran comes
    from T3's own record.
+   The brief says that it is complete, and that a reviewer may open whatever
+   else helps. It ends with the text of the design principles and of the diff, so
+   nobody has to fetch them in pieces. A diff over 120,000 characters is not in
+   it: the reviewer reads that one with git. Files that `.gitattributes` marks
+   `linguist-generated` are named in the brief and their text is left out.
+   When a reviewer reports a serious finding of this change while another one still
+   reads, the lead's thread hears of it at once, one time in each run. The lead can
+   start the repair. Marks wait for the end of the review.
 3. The record is a folder, `coordinator/reviews/<owner>-<repo>-<pr>/` in the
    state directory. Each opened round, each answer and each mark is a file of
    its own, `1.json`, `2.json` and so on, and none is ever overwritten. Two

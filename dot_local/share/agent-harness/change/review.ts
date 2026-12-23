@@ -27,7 +27,7 @@ export type ReviewRecord = {
   runs: string[];
 };
 export type Seat = { name: string; model: string };
-type Found = Omit<Finding, "id" | "round" | "reviewer">;
+export type Found = Omit<Finding, "id" | "round" | "reviewer">;
 export type Entry =
   | { type: "lock"; run: string }
   | { type: "round"; head: string; fork: string; intent: string; run: string }
