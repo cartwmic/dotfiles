@@ -70,10 +70,13 @@ class Switch(unittest.TestCase):
     def settled(self):
         """The apply has switched the lists (if not, say so here: the record below never comes). Then wait until its detached step has brought chezmoi's record up to date."""
         self.assertEqual((self.pc.kinds(), [row["ok"] for row in self.pc.log() if row["event"] == "on"][-1:]), ({"shared"}, [True]), self.pc.log())
-        ends = time.monotonic() + 60
-        while not any(row["event"] == "chezmoi-record" for row in self.pc.log()):   # safety-deadline: the detached step can die without a line
-            self.assertLess(time.monotonic(), ends, "the detached step left no line in the log")
+        def recorded():
+            return any(row["event"] == "chezmoi-record" for row in self.pc.log())
+        end = time.monotonic() + 60
+        while time.monotonic() < end and not recorded():   # safety-deadline: the detached step can die without a line; then this fails
             time.sleep(0.05)
+        if not recorded():
+            self.fail("the detached step left no line in the log")
 
     def restarts(self):
         return (self.pc.home / "systemctl.log").read_text().count("try-restart")
