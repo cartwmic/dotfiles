@@ -1,0 +1,362 @@
+#!/usr/bin/env python3
+"""plane-shared: turn the one shared copy of the Plane tools on or off on this computer, or show how it is (docs/plane-shared.md).
+
+    plane-shared on       start the service, wait until it answers, then point new sessions at it
+    plane-shared off      give every new session its own copy again, then stop and remove the service; stays off at later applies
+    plane-shared status   the setting, what each list says, the service and its outages in the last 7 days
+
+Both directions change the lists only once what they point at works, so no new session is ever left without Plane. Only the `plane` entry of a list is touched: no
+other tool server, no 1Password, no apply. Each list is replaced in one step, so a stop in the middle leaves the old one or the new one. The setting is
+~/.config/agent-harness/plane-shared; chezmoi reads it (.chezmoitemplates/plane_shared), so a later apply writes the same lists.
+Log: ~/.local/state/agent-harness/plane-shared.jsonl. Exit 0 when done, 1 when not (what is left is printed), 2 for a wrong argument.
+
+Three more words are for scripts: `apply` (run_after_95_plane_shared.sh: `on`, or, on a computer set to off, finish an `off` that could not remove the service; nothing when all is as set), `measure` (the watchdog's scan
+log) and `record` (see record_list).
+"""
+import contextlib
+import datetime
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+from pathlib import Path
+
+HOME = Path.home()
+SHARE = HOME / ".local/share/plane-shared"
+SETTING = HOME / ".config/agent-harness/plane-shared"
+LOG = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state") / "agent-harness/plane-shared.jsonl"
+VERSION = LOG.with_name("plane-shared.version")  # the files the running service was started from
+SOCKET, SERVICE = "plane-shared.socket", "plane-shared.service"
+CLAUDE, CODEX = HOME / ".claude.json", HOME / ".codex/config.toml"
+CHEZMOI_LIST = HOME / ".local/share/agent-harness/canonical/mcp/servers.json"
+# The JSON lists, each with how it writes an entry. The first is chezmoi's; the others are the ones apply_harness_config.sh writes (a test compares the two).
+LISTS = {
+    CHEZMOI_LIST: lambda e: e,
+    CLAUDE: lambda e: {"type": "stdio", **e, "args": [], "env": {}} if "command" in e else e,
+    HOME / ".pi/agent/mcp.json": lambda e: e,
+    HOME / ".cursor/mcp.json": lambda e: {k: v for k, v in e.items() if k != "type"},
+    HOME / ".gemini/config/mcp_config.json": lambda e: ({"serverUrl": e["url"]} if "url" in e else dict(e)) | {"disabled": False},
+}
+CODEX_TABLE = re.compile(r"^\[mcp_servers\.plane\]\n(?:(?!\[|# END ).*\n)*", re.M)
+
+
+def log(event, **fields):
+    row = {"ts": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds"), "event": event, **fields}
+    try:
+        LOG.parent.mkdir(parents=True, exist_ok=True)
+        with open(LOG, "a") as f:
+            f.write(json.dumps(row) + "\n")
+    except OSError:
+        pass
+
+
+def write(path, text):
+    """Replace the file in one step and keep its mode, so a session that starts now reads the old list or the new one, never half of one."""
+    path = path.resolve()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    os.chmod(tmp, path.stat().st_mode & 0o777 if path.exists() else 0o644)
+    os.replace(tmp, path)
+
+
+def kind(entry):
+    """shared, private, or none when the list has no Plane."""
+    if not entry:
+        return "none"
+    return "private" if "command" in entry else "shared"
+
+
+def json_entry(path):
+    return json.loads(path.read_text()).get("mcpServers", {}).get("plane")
+
+
+def codex_entry():
+    table = CODEX_TABLE.search(CODEX.read_text())
+    return dict(line.split(" = ", 1) for line in table[0].splitlines()[1:] if " = " in line) if table else None
+
+
+def lists():
+    """What each list that exists says: {path: shared | private | none | unreadable}."""
+    found = {}
+    for path, read in [*((p, json_entry) for p in LISTS), (CODEX, lambda _: codex_entry())]:
+        if path.exists():
+            try:
+                found[path] = kind(read(path))
+            except (OSError, ValueError, AttributeError):
+                found[path] = "unreadable"
+    return found
+
+
+def set_json(path, entry):
+    text = path.read_text()
+    data = json.loads(text)
+    data["mcpServers"]["plane"] = LISTS[path](entry)
+    write(path, json.dumps(data, indent=2, ensure_ascii=False) + text[len(text.rstrip()):])
+
+
+def set_codex(entry):
+    (key, value), = [(k, v) for k, v in entry.items() if k in ("url", "command")]
+    write(CODEX, CODEX_TABLE.sub(lambda _: f"[mcp_servers.plane]\n{key} = {json.dumps(value)}\n\n", CODEX.read_text(), count=1))
+
+
+@contextlib.contextmanager
+def claude_lock():
+    """Claude Code's own lock on ~/.claude.json (a folder next to it): running sessions write that file all the time. A lock nobody renewed for 15 s is left over."""
+    lock = CLAUDE.with_name(CLAUDE.name + ".lock")
+    deadline = time.monotonic() + 20
+    while True:
+        try:
+            lock.mkdir()
+            break
+        except FileExistsError:
+            with contextlib.suppress(OSError):
+                if time.time() - lock.stat().st_mtime > 15:
+                    lock.rmdir()
+                    continue
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"{lock} is held") from None
+            time.sleep(0.05)
+    try:
+        yield
+    finally:
+        with contextlib.suppress(OSError):
+            lock.rmdir()
+
+
+def point_lists(want):
+    """Point every list that has Plane at `want` (shared or private). A list without Plane stays without. Returns the lists that are not there yet."""
+    entry = json.loads((SHARE / "entries.json").read_text())[want]
+    before = digest(CHEZMOI_LIST) if CHEZMOI_LIST.exists() else None
+    for path, now in lists().items():
+        if now in (want, "none"):
+            continue
+        try:
+            if path == CODEX:
+                set_codex(entry)
+            else:
+                with claude_lock() if path == CLAUDE else contextlib.nullcontext():
+                    set_json(path, entry)
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            print(f"plane-shared: {path}: {type(e).__name__}: {e}", file=sys.stderr)
+    if before and digest(CHEZMOI_LIST) != before:
+        record_list(before, digest(CHEZMOI_LIST))
+    return [path for path, now in lists().items() if now not in (want, "none")]
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def record_list(old, new):
+    """Tell chezmoi that its list now holds what it would write itself. Without this it takes it for a file the owner edited, and dotfiles-update holds it back
+    at the next change of its source. During an apply chezmoi has its record locked, so then a detached `plane-shared record` does it once the apply is over."""
+    args = [str(CHEZMOI_LIST), old, new]
+    if os.environ.get("CHEZMOI"):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("CHEZMOI")}
+        subprocess.Popen([sys.executable, __file__, "record", *args], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    else:
+        record(args, 10)
+
+
+def chezmoi_state(*args):
+    return subprocess.run(["chezmoi", "state", *args, "--bucket=entryState"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+
+
+def record(args, seconds):
+    """Move chezmoi's record of each PATH OLD NEW from OLD to NEW. A record that is not OLD stays: that file was edited here before, and it must go on counting as edited."""
+    outcome, deadline = {}, time.monotonic() + seconds
+    for path, old, new in zip(args[::3], args[1::3], args[2::3]):
+        while True:
+            try:
+                got = chezmoi_state("get", f"--key={path}")
+                known = json.loads(got.stdout) if got.returncode == 0 and got.stdout.strip() else {}
+                if got.returncode == 0 and known.get("contentsSHA256") != old:
+                    outcome[path] = "recorded already" if known.get("contentsSHA256") == new else "edited before, left alone"
+                    break
+                if got.returncode == 0 and chezmoi_state("set", f"--key={path}", f"--value={json.dumps(known | {'contentsSHA256': new})}").returncode == 0:
+                    outcome[path] = "recorded"
+                    break
+            except (OSError, ValueError, subprocess.SubprocessError):
+                pass
+            if time.monotonic() > deadline:
+                outcome[path] = "failed"
+                break
+            time.sleep(1)
+    log("chezmoi-record", outcome=outcome)
+
+
+def systemctl(*args, check=False):
+    try:
+        done = subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError) as e:
+        done = subprocess.CompletedProcess(args, 1, "", str(e))
+    if check and done.returncode:
+        raise RuntimeError(f"systemctl --user {' '.join(args)}: {done.stderr.strip()}")
+    return done.stdout.strip()
+
+
+def tools(seconds):
+    """How many tools the shared copy offers, asked over its address as a session asks; raises when it does not answer in time."""
+    url = json.loads((SHARE / "entries.json").read_text())["shared"]["url"]
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}).encode()
+    ask = urllib.request.Request(url, body, {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"})
+    direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # a proxy setting must not send a call to our own machine elsewhere
+    text = direct.open(ask, timeout=seconds).read().decode()
+    answer = next(line for line in reversed(text.splitlines()) if "{" in line)
+    return len(json.loads(answer[answer.index("{"):])["result"]["tools"])
+
+
+def units_left():
+    """The units systemd still has. One that does not answer may have both."""
+    return [u for u in (SOCKET, SERVICE) if systemctl("show", "-p", "LoadState", "--value", u) != "not-found"]
+
+
+def remove_units():
+    systemctl("disable", "--now", SOCKET, SERVICE)
+    systemctl("reset-failed", SOCKET, SERVICE)
+    return units_left()
+
+
+def turn_on():
+    was_on = setting() == "on"
+    try:
+        systemctl("link", str(SHARE / SERVICE), check=True)
+        systemctl("enable", str(SHARE / SOCKET), check=True)
+        try:
+            systemctl("start", SOCKET, check=True)
+        except RuntimeError:
+            log("start-failed", result="address", status="")  # such as a port another program holds; the service itself never got to start
+            raise
+        if not is_current():
+            systemctl("try-restart", SERVICE, check=True)  # an apply brought new files; calls wait at the socket meanwhile
+        count = tools(90)
+        if not count:
+            raise RuntimeError("the shared copy offers no tools")
+    except (OSError, ValueError, LookupError, StopIteration, RuntimeError) as e:
+        why = f"the shared copy does not answer ({type(e).__name__}: {e})"
+        if was_on:
+            return f"{why}. It keeps trying by itself; until it answers, sessions have no Plane. `plane-shared off` gives every new session its own copy now."
+        remove_units()  # no list points at it, so leave nothing half on
+        return f"{why}; every session keeps its own copy"
+    write(SETTING, "on\n")
+    write(VERSION, version())
+    left = point_lists("shared")
+    print(f"plane-shared: the shared copy answers with {count} tools; new sessions use it")
+    return f"still not on the shared copy: {', '.join(map(str, left))}" if left else None
+
+
+def version():
+    return hashlib.sha256(b"".join(path.read_bytes() for path in (*sorted(SHARE.iterdir()), HOME / ".local/bin/plane-mcp"))).hexdigest() + "\n"
+
+
+def is_current():
+    return VERSION.exists() and VERSION.read_text() == version()
+
+
+def nothing_to_do():
+    """For `apply`: off here and removed, or already on with the files the service was started from."""
+    if setting() == "off":
+        return not units_left()
+    if setting() != "on":
+        return False
+    return is_current() and systemctl("is-active", SOCKET) == "active" and set(lists().values()) <= {"shared", "none"}
+
+
+def turn_off():
+    write(SETTING, "off\n")
+    left = point_lists("private")
+    if left:
+        return f"still not on their own copy, so the service stays: {', '.join(map(str, left))}"
+    units = remove_units()
+    if units:
+        return (f"every new session has its own copy again, but systemd did not say that {' and '.join(units)} are gone, so the service may still run. "
+                "Run `plane-shared off` again; the next full apply does it too")
+    print("plane-shared: every new session has its own copy again; the service is stopped and removed. Reopen the sessions that used the shared copy.")
+
+
+def setting():
+    return SETTING.read_text().strip() if SETTING.exists() else ""
+
+
+def outages(rows, since):
+    """(count over a minute, longest in seconds) of the outages since `since`: from a failed start or a crash to the next start, or to the moment no list points at the
+    shared copy. A clean stop is none: the next call starts it."""
+    down, lengths = None, []
+    for row in rows:
+        failed = row["event"] == "start-failed" or (row["event"] == "stopped" and row.get("result") != "success")
+        at = datetime.datetime.fromisoformat(row["ts"]).timestamp()
+        if failed and down is None:
+            down = at
+        elif (row["event"] in ("started", "off") or row.get("in_use") is False) and down is not None:
+            lengths.append((at, at - down))
+            down = None
+    if down is not None:
+        lengths.append((time.time(), time.time() - down))
+    recent = [length for end, length in lengths if end >= since]
+    return sum(length > 60 for length in recent), round(max(recent, default=0))
+
+
+def measure():
+    """The private copies running now (the server each one starts, not the uvx above it) and the memory of the shared one: what its processes hold, in memory or swapped
+    out, without the files the system keeps cached for them. None while it is not running."""
+    private = 0
+    for cmdline in Path("/proc").glob("[0-9]*/cmdline"):
+        with contextlib.suppress(OSError):
+            words = cmdline.read_text(errors="replace").split("\0")
+            private += len(words) > 2 and words[1].endswith("/plane-mcp-server") and words[2] == "stdio"
+    shared = None
+    if group := systemctl("show", "-p", "ControlGroup", "--value", SERVICE):
+        folder = Path("/sys/fs/cgroup" + group)
+        with contextlib.suppress(OSError):
+            stat = dict(line.split() for line in (folder / "memory.stat").read_text().splitlines())
+            shared = int(stat["anon"]) + int((folder / "memory.swap.current").read_text())
+    return {"privateCopies": private, "sharedBytes": shared}
+
+
+def status():
+    print(f"setting: {setting() or 'never turned on'}")
+    for path, now in lists().items():
+        print(f"  {now:10} {path}")
+    print(f"service: {systemctl('is-active', SERVICE) or 'unknown'}, address: {systemctl('is-active', SOCKET) or 'unknown'}")
+    now = measure()
+    print(f"memory: {now['sharedBytes'] / 2**20:.0f} MB" if now["sharedBytes"] else "memory: none, it is not running", f"(and {now['privateCopies']} private copies)")
+    rows = [json.loads(line) for line in LOG.read_text().splitlines()] if LOG.exists() else []
+    count, longest = outages(rows, time.time() - 7 * 86400)
+    refused = sum(r["event"] == "caller-refused" for r in rows if datetime.datetime.fromisoformat(r["ts"]).timestamp() > time.time() - 7 * 86400)
+    print(f"last 7 days: {count} outages over a minute (longest {longest} s), {refused} refused callers")
+
+
+def main(args):
+    if args == ["status"]:
+        status()
+        return 0
+    if args == ["measure"]:
+        print(json.dumps(measure()))
+        return 0
+    if args[:1] == ["record"]:
+        record(args[1:], 600)
+        return 0
+    if args == ["apply"]:
+        if nothing_to_do():
+            return 0
+        args = ["off" if setting() == "off" else "on"]
+    if args not in (["on"], ["off"]):
+        print("usage: plane-shared on | off | status", file=sys.stderr)
+        return 2
+    begun = time.monotonic()
+    problem = turn_on() if args == ["on"] else turn_off()
+    log(args[0], ok=problem is None, in_use=setting() == "on", seconds=round(time.monotonic() - begun, 1), **({"problem": problem} if problem else {}))
+    if problem:
+        print(f"plane-shared {args[0]}: {problem}", file=sys.stderr)
+    return 1 if problem else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

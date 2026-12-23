@@ -403,3 +403,31 @@ bin/herdr-jump
 .local/share/agent-kit/bin/workflows
 .local/user_scripts/agent_kit_bump.py
 {{ end -}}
+
+# Retired 2026-12-22: the cost reports (the `session-cost` command and its code, and the scripts of the Monday token audit). Personal only, the only profile that had them.
+# File by file, never a whole folder: a file a person left there stays, and so does all collected data (~/.local/state/token-efficiency, ~/.local/share/token-efficiency-snapshots,
+# and the figures of November in ~/.local/share/token-efficiency/baseline-linux-era.md).
+# The timer's units are not listed: script 86 stops the timer and then removes them. Prune once every personal machine has applied.
+{{ if eq .profile "personal" -}}
+.local/bin/session-cost
+.local/share/token-efficiency/README.md
+.local/share/token-efficiency/analyze.py
+.local/share/token-efficiency/collect.py
+.local/share/token-efficiency/rereads.py
+.local/share/token-efficiency/session_cost.py
+.local/share/token-efficiency/workstreams.py
+.local/share/steward-checks/audit-1116/README.md
+.local/share/steward-checks/audit-1116/lead_rule.py
+.local/share/steward-checks/audit-1116/A-spend-map/spend_map.py
+.local/share/steward-checks/audit-1116/B-rework/rework_analysis.py
+.local/share/steward-checks/audit-1116/B-rework/rework_common.py
+.local/share/steward-checks/audit-1116/B-rework/rework_run.py
+.local/share/steward-checks/audit-1116/B-rework/rework_scan.py
+.local/share/steward-checks/audit-1116/C-time/scan_transcripts.py
+.local/share/steward-checks/audit-1116/C-time/t3_snapshot.py
+.local/share/steward-checks/audit-1116/C-time/time_map.py
+.local/share/steward-checks/audit-1116/D-instructions/compliance_grep.py
+.local/share/steward-checks/audit-1116/D-instructions/fixed_cost_from_requests.py
+.local/share/steward-checks/audit-1116/D-instructions/instruction_load.py
+.local/share/steward-checks/audit-1116/D-instructions/session_start_cost.py
+{{ end -}}

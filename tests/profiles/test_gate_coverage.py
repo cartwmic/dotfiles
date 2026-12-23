@@ -94,7 +94,6 @@ SAMPLES = {
     "rollout": ("kubectl rollout restart deploy/agent-host -n agent-host", "kubectl get deploy/agent-host"),
     "docker": ("docker run alpine", "docker ps"),
     "stash": ("git stash pop", "git stash list"),
-    "token_refresh": ("session-cost --refresh", "session-cost"),
     "bash_engine": ("loop-engine append lead-demo-1 --record-id r --kind note", "loop-engine status lead-demo-1"),
     "shartifact_switch": ("touch ~/.config/agent-harness/disable-shartifact-vouch", "cat ~/.config/agent-harness/disable-shartifact-vouch"),
     "apply": ("chezmoi apply", "chezmoi status"),

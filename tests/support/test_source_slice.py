@@ -105,7 +105,7 @@ RENDERED = [
     # tests/agent-desktop
     "run_onchange_after_66_agent_desktop_macos.sh.tmpl",
     # tests/agent-host
-    "run_onchange_after_86_session_cost_systemd.sh.tmpl",
+    "run_onchange_after_87_landing_log_copy_systemd.sh.tmpl",
     "private_dot_ssh/modify_private_authorized_keys.tmpl",
     # tests/agent-kill-guard and tests/profiles
     "dot_codex/modify_hooks.json.tmpl",

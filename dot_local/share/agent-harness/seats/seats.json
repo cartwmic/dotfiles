@@ -1,6 +1,6 @@
 {
   "version": 2,
-  "lead_jobs": ["steward-retro-token-audit", "steward-retro-intent-replay", "steward-obligations"],
+  "lead_jobs": ["steward-retro-intent-replay", "steward-obligations"],
   "harnesses": {
     "claude": {
       "effort_option": "effort",

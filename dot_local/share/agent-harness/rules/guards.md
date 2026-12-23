@@ -43,9 +43,6 @@ Send heavy suites from personal Linux to the cluster.
 <!-- rule preserve-stash tier=3 proof=bash.stash -->
 Leave the shared stash list unchanged.
 
-<!-- rule avoid-log-rescan tier=3 proof=bash.token_refresh -->
-Read cached session costs without a full refresh.
-
 <!-- rule protect-live-checkout tier=3 proof=bash.live_git -->
 Leave the running coordinator’s checkout unchanged.
 

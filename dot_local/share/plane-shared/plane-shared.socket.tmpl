@@ -1,0 +1,11 @@
+# The address of the shared Plane tools. systemd holds it, so a call that comes while the service is not running starts the service and waits for it.
+# `plane-shared on` links this file and plane-shared.service into systemd; `plane-shared off` removes both links. To change the address: off, apply, on.
+[Unit]
+Description=Plane tools, one copy for all agent sessions (docs/plane-shared.md)
+# Never give up the address after many starts in a short time: while the service cannot start, every call triggers it again.
+[Socket]
+ListenStream={{ (includeTemplate "plane_shared" . | fromJson).address }}
+TriggerLimitIntervalSec=0
+
+[Install]
+WantedBy=sockets.target

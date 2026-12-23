@@ -1,0 +1,22 @@
+# The one shared copy of the Plane tools (docs/plane-shared.md), started by plane-shared.socket at the first call. No memory limit: the watchdog's scan log measures it.
+[Unit]
+Description=Plane tools, one copy for all agent sessions
+Requires=plane-shared.socket
+After=plane-shared.socket
+# Keep trying for as long as the start fails (1Password not readable, key refused).
+StartLimitIntervalSec=0
+
+[Service]
+Environment=PATH=%h/.local/share/op-shim:%h/.local/share/mise/shims:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.local/share/plane-shared/start
+ExecStopPost=/usr/bin/python3 -I %h/.local/share/plane-shared/server.py stopped
+# Holds the file that tells ExecStopPost whether this run ever served.
+RuntimeDirectory=%N
+Restart=on-failure
+# 2 s at first, rising to 10 s. Every start reads the key from 1Password once, so this bounds the reads at 360 an hour (the account allows 1,000).
+RestartSec=2
+RestartSteps=4
+RestartMaxDelaySec=10
+# uvx passes the stop on to the server and then exits 143, which is a clean stop.
+KillMode=mixed
+SuccessExitStatus=143

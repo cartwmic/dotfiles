@@ -96,13 +96,11 @@ class ContainerHome(Scratch):
             self.assertFalse([p for p in self.managed if p == left or p.startswith(left + "/")], left)
         self.assertNotIn(".local/bin/git-author-guard", self.managed)   # the pre-push author guard is personal Linux only; script 82 is not in the pod's nine
 
-    def test_session_cost_command_and_code_are_in_the_pod_but_not_its_timer(self):   # `session-cost workstreams` collects and reports by hand; the pod has no systemd
-        self.assertLessEqual({".local/bin/session-cost", ".local/share/token-efficiency/session_cost.py", ".local/share/token-efficiency/workstreams.py",
-                              ".local/share/token-efficiency/collect.py"}, self.managed)
-        self.assertEqual({p for p in self.managed if "session-cost.service" in p or "session-cost.timer" in p or p == "86_session_cost_systemd.sh"}, set())
+    def test_the_landing_log_copy_is_not_scheduled_in_the_pod(self):   # the desktop sends that copy to the pod, and the pod has no systemd
+        self.assertEqual({p for p in self.managed if "landing-log-copy" in p or "landing_log_copy_systemd" in p}, set())
 
     def test_the_steward_checks_are_in_the_pod(self):   # the pod runs the stewards, and they run these checks from ~/.local/share/steward-checks
-        self.assertLessEqual({".local/share/steward-checks/burn-check.ts", ".local/share/steward-checks/package.json", ".local/share/steward-checks/audit-1116/README.md", ".local/share/steward-checks/audit-1116/A-spend-map/spend_map.py"}, self.managed)
+        self.assertLessEqual({".local/share/steward-checks/burn-check.ts", ".local/share/steward-checks/package.json"}, self.managed)
 
     def test_agent_refuse_is_in_the_pod_beside_the_shims_that_refuse_through_it(self):   # a shim without it prints exit 127 and no message
         self.assertLessEqual({".local/bin/agent-report", ".local/bin/agent-refuse", ".local/bin/pr-body-check", ".local/bin/pr-record"}, self.managed)

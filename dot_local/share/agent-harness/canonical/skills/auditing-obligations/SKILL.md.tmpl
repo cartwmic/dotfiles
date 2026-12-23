@@ -46,5 +46,5 @@ A daily audit of the owner's threads, pages and work items keeps one ledger betw
 - **Settle** refuses (exit 1) on a missing verdict, a verdict for an unknown id, a register that leaves out an `open` or `tracked` row (merge `carry.tsv`), a missing `standing-window.json`, or a run folder older than the ledger. A finding closed between `carry` and `settle` stays closed and is not sent. Twice is the same as once: the second call prints `already settled`.
 - **Source to thread.** A register `source` may be a `SOURCES.tsv` file (`sources/…`, `<OUT>/sources/…` or its bare name) or an origin. An unknown or ambiguous one maps to no thread and is counted as `unmapped`.
 - **Findings go out unvouched** (no vouch step), to the Coordinator only: unvouched leads, check live state before acting.
-- **Log** (`log.jsonl`): `standing-settle`, `standing-settle-repeat`, `standing-ack`, `standing-close` (`why`, `false`, `miss`) and `standing-cost`.
+- **Log** (`log.jsonl`): `standing-settle`, `standing-settle-repeat`, `standing-ack` and `standing-close` (`why`, `false`, `miss`).
 - **Way back:** set `enabled: false` on the `steward-obligations` row of the schedule approvals file.

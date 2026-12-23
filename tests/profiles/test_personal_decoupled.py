@@ -69,7 +69,6 @@ ALLOWLIST = {
     "dot_local/share/agent-alert/SPEC.md": "documentation",
     "dot_local/share/agent-alert/tests/test_packaging.py": "agent-alert still writes the coordinator inbox",
     "dot_local/share/instances/launchd/local.coordinatord.work.plist.tmpl": "work daemon",
-    "dot_local/share/token-efficiency/README.md": "documentation",
     "dot_local/user_scripts/executable_instances_reconcile.sh": "coordinator instance reconcile",
     "dot_claude/modify_settings.json.tmpl": "installs the coordinator's T3 hook and lead turn-end hook for the work profile and the agent host pod; the personal desktop removes them (coordinator_hook_off, HookInstallers below)",
     "dot_cursor/modify_hooks.json.tmpl": "installs the coordinator's Cursor T3 hook for the work profile and the agent host pod; the personal desktop removes it (coordinator_hook_off, HookInstallers below)",
@@ -199,21 +198,6 @@ class Tripwire(unittest.TestCase):
         r = self.run_script([sys.executable, str(REPO / "dot_local/bin/executable_ci-main-status")])
         self.assertNotIn("coordinator", r.stdout + r.stderr)
         self.assertEqual(self.tripped(), "")
-
-    def test_session_cost_workstreams_reads_no_ledger_unless_one_is_named(self):
-        import sqlite3
-        db = sqlite3.connect(self.home / ".local/share/coordinator/ledger.sqlite")
-        db.close()
-        env = {k: v for k, v in self.env().items() if k != "COORDINATOR_STATE_DIR"}
-        r = subprocess.run([sys.executable, str(REPO / "dot_local/share/token-efficiency/session_cost.py"), "workstreams", "--help"], capture_output=True, text=True, env=env, timeout=60)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertNotIn("share/coordinator", r.stdout)
-        module = load_script("session_cost", REPO / "dot_local/share/token-efficiency/session_cost.py")
-        with mock.patch.dict(os.environ, {"HOME": str(self.home)}):
-            os.environ.pop("COORDINATOR_STATE_DIR", None)
-            self.assertIsNone(module.default_ledger())
-        with mock.patch.dict(os.environ, {"HOME": str(self.home), "COORDINATOR_STATE_DIR": "/named"}):
-            self.assertEqual(module.default_ledger(), "/named/ledger.sqlite")
 
     def test_the_measures_file_of_main_batch_run_and_dotfiles_apply_is_the_same_state_file_and_not_the_coordinators(self):
         mine = {"HOME": str(self.home), "XDG_STATE_HOME": str(self.dir / "state"), "AGENT_HARNESS_PROFILE": PERSONAL}
