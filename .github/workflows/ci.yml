@@ -220,8 +220,8 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.14"
-      # ci-main-status matches this step name (PINS_STEP) to recognise the pin-fix PR; tests/ci-main-status checks the two match.
-      - name: "Release pins: fail when a Loop Engine or agent-kit pin lags the latest release (playbook 7c57de5a)"
+      # ci-main-status matches the start of this step name (PINS_STEP) to recognise the pin-fix PR; tests/ci-main-status checks the two match.
+      - name: "Release pins: fail when a Loop Engine pin lags the latest release (playbook 7c57de5a)"
         env:
           GH_TOKEN: ${{ github.token }}
           EVENT: ${{ github.event_name }}

@@ -717,7 +717,7 @@ only the directory itself for a directory it would remove). **It applies a path 
 
 | The pending path | What `dotfiles-update` does |
 |---|---|
-| does not exist here (a new file) | applies it |
+| does not exist here (a new file, or one chezmoi itself removed and the source has again, as after an undo) | applies it |
 | exactly what chezmoi last wrote (same type, bytes and permissions) | applies it |
 | a directory that stays a directory | applies it as itself, never its contents |
 | a directory the source drops, every file in it unedited chezmoi work | applies it (removes it) |
@@ -790,8 +790,8 @@ not have finished (and may be half of a change). Builders, leads and the Loop En
   one job each, from a clean worktree of the PR head (`RECEIPT_SUITES` in loop_engine_bump.py: `tests/release-skills` and `tests/loop-engine-bump`);
   kgate's log of them is the receipt, and its apply takes the same route as any other: a green main run, or receipts.
   **Curated.** When no green run contains your change, `dotfiles-apply` asks the gate once more (`ci-main-status --tip dotfiles --contains SHA --curated`).
-  Main's head is applied when every pull request merged since the newest green main commit has a green kgate receipt for its merged head (the same reader as agent-kit's soft
-  gate: every command kgate ran on that head and tree, each one's newest run exiting 0). A green main run still wins. If one pull request has none (nothing ran, the newest run failed,
+  Main's head is applied when every pull request merged since the newest green main commit has a green kgate receipt for its merged head (every
+  command kgate ran on that head and tree, each one's newest run exiting 0). A green main run still wins. If one pull request has none (nothing ran, the newest run failed,
   or kgate ran green only on an older head), it refuses with the message above and names that pull request. A receipt is for the pull request's head, not for the squash commit
   main holds. A curated apply leaves a row in the measures file with `"curated": true`, the pull requests and the receipts it relied on; so does a refusal that names a pull request
   (`"curated": false`, `refused_pr`).

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Load, reload or unload the agent-events LaunchAgent when its plist or its setting changes. macOS only, and only while
-# chezmoi data agentEvents.enabled is true (default: personal profile only) or the plist is still installed (.chezmoiignore).
+# chezmoi data agentEvents.enabled is true (off by default) or the plist is still installed (.chezmoiignore).
 # The agent runs "agent-events run" every 2 minutes: incremental build, then an aggregate-metrics push to the homelab OTel collector.
 # plist: {{ include "Library/LaunchAgents/local.agent-events.plist.tmpl" | sha256sum }}
 # setting: {{ includeTemplate "agent_events_config" . }}

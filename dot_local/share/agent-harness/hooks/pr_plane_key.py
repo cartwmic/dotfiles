@@ -44,17 +44,11 @@ VALUE_FLAGS = {"body-file", "claims-out", "commits-file", "diff-file", "files-fi
 TIMEOUT = int(os.environ.get("PR_BODY_CHECK_TIMEOUT") or 90)  # seconds for one gh or plane-item call; the tests shorten it
 DEFAULT_OWNER = "cartwmic"
 
-# The script-made kinds, as the coordinator's intent-review-check.ts lists them (title, head branch and every changed file together). The loop-engine pin may also carry the two
-# agent-kit pin files: loop_engine_bump.py --pr N and agent_kit_bump.py --pr N commit them onto the same PR (both scripts allow exactly that union).
-KIT_PIN_FILES = ("dot_local/share/agent-kit/package.json", "dot_local/share/agent-kit/package-lock.json")
+# The script-made kinds, as the coordinator's intent-review-check.ts lists them (title, head branch and every changed file together).
 LOOP_ENGINE_SKILLS = "dot_local/share/agent-harness/canonical/skills/"
 PIN_KINDS = (
-    {"kind": "agent-kit-pin", "repo": "cartwmic/dotfiles", "title": re.compile(r"chore\(agent-kit\): pin @cartwmic/agent-kit \d+\.\d+\.\d+"), "branch": re.compile(r"agent-kit-v\d.*"),
-     "files": lambda p: p in KIT_PIN_FILES},
     {"kind": "loop-engine-pin", "repo": "cartwmic/dotfiles", "title": re.compile(r"feat\(loop-engine\): (?:import v\d[\w.-]* skills; )?bump pins to \d[\w.-]*"),
-     "branch": re.compile(r"loop-engine-v\d.*"), "files": lambda p: p == "dot_config/mise/config.toml" or p.startswith(LOOP_ENGINE_SKILLS) or p in KIT_PIN_FILES},
-    {"kind": "agent-kit-release-prep", "repo": "cartwmic/agent-kit", "title": re.compile(r"release: v\d+\.\d+\.\d+"), "branch": None,
-     "files": lambda p: p in ("package.json", "package-lock.json")},
+     "branch": re.compile(r"loop-engine-v\d.*"), "files": lambda p: p == "dot_config/mise/config.toml" or p.startswith(LOOP_ENGINE_SKILLS)},
     {"kind": "loop-engine-release-prep", "repo": "cartwmic/loop-engine", "title": re.compile(r"release: prepare v\d+\.\d+\.\d+"), "branch": None,
      "files": lambda p: p in ("CHANGELOG.md", "Cargo.lock", "Cargo.toml")},
 )
@@ -259,7 +253,7 @@ def gate(args):
         if kind and not keys:
             return "exempt", {"kind": kind}
         if nones and not kind:
-            raise Refuse("none-refused", "`Plane: none` is accepted only for a script-made pin or release PR (title, branch and files all matching: agent-kit pin, Loop Engine pin, the two release-prep kinds), "
+            raise Refuse("none-refused", "`Plane: none` is accepted only for a script-made pin or release PR (title, branch and files all matching: Loop Engine pin, Loop Engine release prep), "
                          "and only where the PR exists (`pr-body-check REPO PR`). Name the Plane work item this PR is for: `Plane: PROJ-N`")
         if not keys:
             raise Refuse("key-missing", "the PR body has no `Plane: PROJ-N` line. Add the Plane work item this PR is for (create one in Plane if there is none), as its own line")
