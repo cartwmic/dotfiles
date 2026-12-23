@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """ci-main-status: is main green, red, or untested? Read before every merge.
 
-usage: ci-main-status [--tip | --merge-gate] REPO     (dotfiles, loop-engine, agent-kit, coordinator, homelab, amazon-itemizer, alert-steward, retro, eval-cases, budget-steward)
+usage: ci-main-status [--tip | --merge-gate] REPO     (dotfiles, loop-engine, coordinator, homelab, amazon-itemizer, alert-steward, retro, eval-cases, budget-steward)
        ci-main-status [--tip | --merge-gate] --all
        ci-main-status --merge-gate REPO --pr N         (the fix for a red main, below; for eval-cases and budget-steward the PR being merged, below)
        ci-main-status [--merge-gate] OWNER/REPO [--pr N]   (any other GitHub repo: its default branch's required checks)
@@ -13,20 +13,16 @@ usage: ci-main-status [--tip | --merge-gate] REPO     (dotfiles, loop-engine, ag
 merge). UNTESTED exits 0 and still prints its UNTESTED line; RED and unreadable still exit 1. Do not use `ci-main-status
 REPO; [ $? -le 2 ] && ...` instead: it lets red (1) through. It cannot be combined with --tip (a deploy needs a pass).
 
-soft_main (dotfiles and agent-kit, a key in their REPOS rows; owner's words, 2026-11-30: "we stop getting blocked stuff we are actively fixing in other areas"): their automatic CI is off,
-so each PR carries its own curated checks and a red or missing main run no longer holds it. Under --merge-gate, for these two repos, a RED main (the newest red, or a hidden red
+soft_main (dotfiles, a key in its REPOS row; owner's words, 2026-11-30: "we stop getting blocked stuff we are actively fixing in other areas"): its automatic CI is off,
+so each PR carries its own curated checks and a red or missing main run no longer holds it. Under --merge-gate, for this repo, a RED main (the newest red, or a hidden red
 nothing handled) prints its lines as before and then one "merge-gate: WARNING" line, and the exit is 0, with or without --pr. The `Handles:` rule therefore never blocks: a --pr that does
-not name the red gets a "note:" sentence on stderr, not a refusal. A PR that is the fix still passes by its own "merge-gate:" line, with no warning. For agent-kit the PR's own head is
-read as before after that, except that a red, running or missing `unit` check on the head prints a WARNING line and no longer refuses (GitHub runs nothing there now): the kgate whole-suite
-receipt on the head still decides, and under soft_main that receipt is whatever the PR's curated set ran on kgate on its head and tree, the whole suite or not (the owner:
-"we run manually curated tests sets per pr in the meantime"): every command's newest run must exit 0 (any failed one refuses, until a rerun of it passes), at least one must exist, and
-the pass line names each command and its kgate job; only a whole-suite pass posts the `kgate/whole-suite` status. Not softened: an unreadable state (ERROR, exit 1), --tip, plain status and --all without --merge-gate, a PR that is not open (both repos), a failed or missing
-kgate run, the other repos' rows, and every other pr-body-check and intent-review rule. CI_MAIN_STATUS_STRICT=1 in the environment restores the old gate for one call; to
-go back for good, revert the change that added soft_main. The measure: a call that exited 0 where the old gate exited 1 carries a `soft_pass` object in its hidden-red.jsonl line (its `exit` is the exit the call ended with, UNTESTED's 0 included; a main with no run on its tip and a PR head with no `unit` check is such a call)
-({"main_red": true when a red main was waved through, "unit_check": the agent-kit head's `unit` check verdict when it was not green, else null, "curated": true when no whole-suite run was on the head}), and every other line has none, so a real fix
-(the pin fix, a PR that names the red) is not counted. The count of let-through reds is:
-  jq -s '[.[] | select(.soft_pass != null)] | length' ~/.local/state/ci-main-status/hidden-red.jsonl
-(under $XDG_STATE_HOME when it is set; add `and .soft_pass.main_red` to count only the red mains).
+not name the red gets a "note:" sentence on stderr, not a refusal. A PR that is the fix still passes by its own "merge-gate:" line, with no warning. Not softened: an unreadable state
+(ERROR, exit 1), --tip, plain status and --all without --merge-gate, a PR that is not open, the other repos' rows, and every other pr-body-check and intent-review rule.
+CI_MAIN_STATUS_STRICT=1 in the environment restores the old gate for one call; to go back for good, revert the change that added soft_main. The measure: a call that exited 0 where the
+old gate exited 1 carries `soft_pass`: {"main_red": true} in its hidden-red.jsonl line, and every other line has null there, so a real fix (the pin fix, a PR that names the red) is not
+counted (a line written before 2026-12-23 can hold more keys, and `main_red` false). The count of let-through reds is:
+  jq -s '[.[] | select(.soft_pass.main_red)] | length' ~/.local/state/ci-main-status/hidden-red.jsonl
+(under $XDG_STATE_HOME when it is set).
 
 --tip REPO --contains SHA answers one question for a deploy: is there a main commit whose own run finished green and that contains commit SHA (7 to 40
 hex digits)? Exit 0 yes, with one line `REPO: GREEN  run N passed on <short>, which contains <short>; commit <full sha>` (the full sha is the commit to
@@ -42,8 +38,8 @@ that passed: --contains says no for a merge made after it (`--curated` below may
 --tip REPO --contains SHA --curated (`dotfiles-apply` asks it when the plain question said no) answers: may main's head be deployed for SHA though no green
 run of it contains SHA? Yes (exit 0, one line `REPO: CURATED  ... commit <full sha of main's head>`, then a `curated-receipts: {json}` line) when main has a newest
 green commit, SHA is on main, and every pull request merged since that green commit (each first-parent commit above it, found by the commit's merged pull request) has a
-green kgate receipt for the head it merged at: kgate ran commands on that head and its tree and each command's newest run exited 0, the same reader as agent-kit's soft
-gate (receipt_state). No (exit 1, `REPO: NO  curated: ...`) names the first pull request, or the commit that is no merged pull request, that has none, and why: nothing
+green kgate receipt for the head it merged at: kgate ran commands on that head and its tree and each command's newest run exited 0
+(receipt_state). No (exit 1, `REPO: NO  curated: ...`) names the first pull request, or the commit that is no merged pull request, that has none, and why: nothing
 ran, the newest run failed, or kgate ran green only on an older head of that pull request. A receipt is for the pull request's head, not for the squash commit main holds:
 the two trees match only when main did not move under the pull request. The call leaves the same log line as --contains, with verdict CURATED when it says yes.
 
@@ -63,7 +59,7 @@ reason goes to stderr. A red verdict that is not a GitHub run (the coordinator's
   lacks and the exact line to add. The run is a run of the same
   workflow whose failure made main red, on PR N's head commit or on a commit with the same tree. It counts only when every job
   that did not pass in main's red run ran in it and passed, and so did each step that failed there. A job or step that was
-  skipped does not count: agent-kit's unit.yml skips `npm test` and the node-floor job on pull_request events, so a
+  skipped does not count: where a workflow skips its full suite on pull_request events, a
   pull_request run is not a full-suite run and a workflow_dispatch run on the branch is. Runs are read newest first: one that
   skipped a red job or step is passed over, and the first one that ran them decides (a failed one refuses). The "merge-gate:"
   line names the run (id and URL) and the sha it names. No such run, a failed one, a run still going with its steps listed, a run on another tree or one that skipped a red job refuses.
@@ -73,26 +69,11 @@ reason goes to stderr. A red verdict that is not a GitHub run (the coordinator's
   dotfiles tries one more rule first (the pin fix), and falls back to the rule above when it does not apply: a red main passes
   as the pin fix when all three hold. (1) The red run's only failing step is the "Release pins: ..." step (the pin check still fails a
   pull request that sets a pin to anything but the latest release, and a main run that could not write the pin-lag issue; a new release alone no longer turns main red,
-  it opens the pin-lag issue the "pin-lag:" line shows; playbook 7c57de5a). (2) PR N changes exactly the pin files: agent-kit's
-  package.json and package-lock.json, or the Loop Engine bump's files (the mise config, plus skills under the canonical skills
-  tree), or both sets in one combined bump PR. (3) PR N's own run on its head (pull_request or started by hand, workflow_dispatch) succeeded and passed that step, or with no run kgate ran `check-release-pins` on its head and tree and every kgate command there exited 0. A dotfiles red that is not that gets the rule above,
+  it opens the pin-lag issue the "pin-lag:" line shows; playbook 7c57de5a). (2) PR N changes exactly the pin files: the Loop Engine
+  bump's files (the mise config, plus skills under the canonical skills tree). (3) PR N's own run on its head (pull_request or started by hand, workflow_dispatch) succeeded and passed that step, or with no run kgate ran `check-release-pins` on its head and tree and every kgate command there exited 0. A dotfiles red that is not that gets the rule above,
   so its fix passes when it names the red and its own full-suite run on its head tree passed what failed. When neither rule passes both reasons go to stderr.
-  The pin bump tools (loop_engine_bump.py, agent_kit_bump.py) call this gate with --pr and stop, PR left open, on a refusal: a pin bump is not the fix for a
-  test failure, so on a red main that a test made they stop until main is green.
-
-agent-kit (a table row with a "receipt"): `--merge-gate agent-kit --pr N` passes only when main's own state passes as above AND, for PR N's head
-commit, (1) the `unit` check on that head is green, and (2) kgate's job record (CI_MAIN_STATUS_KGATE_LOG, as for budget-steward) holds a run of the
-kit's whole-suite command (one `sh -c '...'` job with npm ci, `npm run typecheck` and an unfiltered `npm test` in any order, `npm run build` and `npm run smoke`
-optional; kit_whole_suite says exactly what is accepted) that ran to its end, was not cancelled and exited 0 on that head commit and that head's tree (read from GitHub); the newest such run decides.
-No such run refuses, and the refusal prints the kgate command that makes it pass. Without --pr it refuses: it cannot tell which head to bind. The
-kit's pull request check on GitHub is the fast one, so this record is the whole-suite receipt. The gate also posts what kgate's newest run says on the head as commit
-statuses: `kgate/whole-suite` (the whole-suite run) and `kgate/node-floor` (a run of the kit's node-floor command, `sh -c 'npm ci && sh scripts/node-floor-suite.sh'`, on the same
-head and tree), each described `tree=<tree> job=<id>`: state success when that newest run passed, state failure when it failed, so an earlier success cannot let a release skip
-a suite whose newest run failed. A refusal for a failed whole-suite run posts its failure too; no kgate run posts nothing. The kit's release gate and unit.yml read these on GitHub
-(scripts/cluster-receipt.mjs in the kit) and skip the whole suite and the node-floor job for a commit whose tree is the head's. A status that cannot be posted prints a NOTE and does
-not refuse the merge: the release then waits for GitHub's own run. Each post, and each failed post with its error, is a line of `statuses` in the receipt row of hidden-red.jsonl.
-The merge hook ties the gate's --pr to the PR `gh pr merge` merges. The log is the one on the machine that runs the gate. To go back, revert the
-change that added the "receipt" row; to stop only the statuses, remove "statuses" from the row.
+  The pin bump tool (loop_engine_bump.py) calls this gate with --pr and stops, PR left open, on a refusal: a pin bump is not the fix for a
+  test failure, so on a red main that a test made it stops until main is green.
 
 --owner-approved ASK (only with --merge-gate OWNER/REPO --pr N, a repo outside the table) is the one-time admin merge Michael has approved
 for a repo whose main has no required status check to verify. Without the flag a branch that is not protected is refused, and with it waived; a protected branch with no
@@ -121,7 +102,7 @@ fails, or a malformed answer, is ERROR, exit 1: no silent pass. Every run writes
 error), unresolved (the count, or null on error), threads (path, line and url of each unresolved thread), exit and detail (the error, on error).
 Who runs it: the
 `pr-body-check REPO PR` shim runs it after the body check (every merge chain already runs that: the hook's gh pr merge chain, the
-homelab merge-pr.sh, the bump scripts), and the Gitea PR gate (`--merge-gate budget-steward --pr N`) runs it itself after its own
+homelab merge-pr.sh, the bump script), and the Gitea PR gate (`--merge-gate budget-steward --pr N`) runs it itself after its own
 evidence passes, as that repo's only merge gate.
 
 A table repo marked no_ci has no CI and cannot have required checks (today eval-cases: a private repo on a plan with no
@@ -265,8 +246,8 @@ than 30 days after its run reads RED cold and GREEN warm: the one known differen
 --merge-gate --pr N passes the newest red and the hidden reds together, the way it passes a red tip: dotfiles passes each red the pin-fix
 rule passes by that rule and the rest, once, by the named-red rule (the PR names each of them, and its full-suite run passed the union of what
 failed in them); the "merge-gate:" line names the run. Where --pr N passes (exit 0), one stdout line "  pin-fix-red: <full 40-digit sha>" follows for each red the pin-fix rule passed
-(not for one the full-suite rule passed): the dotfiles pin bump scripts (agent_kit_bump.py, loop_engine_bump.py; personal profile only)
-put one "Handles: <sha>" line in the squash body for each, so the bump leaves main readable as green. A refusal exits 1 with the same
+(not for one the full-suite rule passed): the dotfiles pin bump script (loop_engine_bump.py; personal profile only)
+puts one "Handles: <sha>" line in the squash body for each, so the bump leaves main readable as green. A refusal exits 1 with the same
 stdout as without --pr (no such line).
 Where the line lands: the gate asks GitHub (one `gh api repos/OWNER/REPO` read a call, kept for the call) for the repo's squash_merge_commit_message.
 PR_BODY: the line goes in the PR description. COMMIT_MESSAGES: in a commit message of the fix PR. BLANK: a squash commit carries neither, so no line
@@ -278,7 +259,7 @@ this rule. A merge driver that passes its own --body must carry the line.
 If the fix merged without the line, do not rerun the old run (the old tree still fails): put the line in the squash message of a later small
 pull request, and it clears the red once that merges.
 --merge-gate dotfiles also prints one stdout line "pin-lag: <tool> <pinned> -> <latest>, open <age> (<issue url>)" while the issue labelled pin-lag is open on
-cartwmic/dotfiles: the release-pins job opens it when a Loop Engine or agent-kit pin lags its latest release and closes it when the pins match (it no longer turns
+cartwmic/dotfiles: the release-pins job opens it when a Loop Engine pin lags its latest release and closes it when the pins match (it no longer turns
 main red). The line is a warning: it never changes the exit code, it is also printed when the gate refuses, and a failed read of the issue prints nothing. The call's
 hidden-red log line (below) carries the line as "pin_lag" (null when none) and, when the issue could not be read, the reason as "pin_lag_error".
 --merge-gate REPO also prints one stdout line "repo-settings: <repo> differs (N), open <age> (<issue url>)" or "repo-settings: <repo> could not be read at the last pin bump,
@@ -353,8 +334,6 @@ REPOS = {
     "dotfiles": {"github": "cartwmic/dotfiles", "workflow": "ci.yml", "since": "c666fb34ef3f24c34cb1b6ab7b79334c09df2ef2", "main_queue": True,   # 2026-11-24
                  "handles_labels": ("flaky test", "bug"), "unrelated_merge": True, "soft_main": True},
     "loop-engine": {"github": "cartwmic/loop-engine", "workflow": "ci.yml", "since": "2995bb8e774f0b8d21c9e825e243f755fe3fc2f0", "squash_body": "the PR body"},   # 2026-11-23
-    "agent-kit": {"github": "cartwmic/agent-kit", "workflow": "unit.yml", "since": "9905bd2a3acefe345b8ec2401713d5b16e43ecf6",   # 2026-11-24
-                  "receipt": {"kgate": "agent-kit", "check": "unit", "statuses": {"suite": "kgate/whole-suite", "floor": "kgate/node-floor"}}, "soft_main": True},   # a pull request merges on a kgate whole-suite run of its head, not on GitHub's second run of the suite
     "coordinator": {"github": "cartwmic/coordinator", "journal": True},
     "homelab": None,
     "amazon-itemizer": None,
@@ -364,7 +343,7 @@ REPOS = {
     "eval-cases": {"github": "cartwmic/eval-cases", "no_ci": True},   # private, no CI, no required checks possible: gated on review verify + pr-body-check
 }
 # budget-steward is not in ORDER: --all must not fail on a machine that cannot reach Gitea (the work Mac, a pod with no token).
-ORDER = ["dotfiles", "loop-engine", "agent-kit", "coordinator", "homelab", "amazon-itemizer", "alert-steward", "retro", "eval-cases"]
+ORDER = ["dotfiles", "loop-engine", "coordinator", "homelab", "amazon-itemizer", "alert-steward", "retro", "eval-cases"]
 
 
 def is_personal():
@@ -384,7 +363,7 @@ def repos():
     return {k: v for k, v in REPOS.items() if k != "coordinator"} if is_personal() else REPOS
 
 
-USAGE_REPOS = ("dotfiles", "loop-engine", "agent-kit", "coordinator", "homelab", "amazon-itemizer", "alert-steward", "retro", "eval-cases", "budget-steward")
+USAGE_REPOS = ("dotfiles", "loop-engine", "coordinator", "homelab", "amazon-itemizer", "alert-steward", "retro", "eval-cases", "budget-steward")
 
 
 def order():
@@ -399,11 +378,10 @@ RUN_LIMIT = 100
 NO_RUNNER = "was not acquired by Runner"   # the annotation GitHub puts on a job it cancelled because no runner picked it up
 UNPROVEN = ("flake", "untested")   # verdicts that are not red and not tested
 JOURNAL_SPACE = b" \t\r\n"          # bytes that make a tail blank rather than torn
-# The pin-fix exception. The step name and the file lists are copies: the step is in .github/workflows/ci.yml, the files are
-# agent_kit_bump.py (KIT, PIN_FILES) and loop_engine_bump.py (MISE_CONFIG, SKILLS); tests/ci-main-status checks that they match.
+# The pin-fix exception. The step name and the file list are copies: the step is in .github/workflows/ci.yml, the files are
+# loop_engine_bump.py (MISE_CONFIG, SKILLS); tests/ci-main-status checks that they match.
 PIN_FIX, RED_FIX = "the pin fix", "a fix"   # what --pr says it is not, in a refusal
-PINS_STEP = "Release pins: fail when a Loop Engine or agent-kit pin lags the latest release"
-AGENT_KIT_PIN_FILES = {"dot_local/share/agent-kit/package.json", "dot_local/share/agent-kit/package-lock.json"}
+PINS_STEP = "Release pins: fail when a "   # the start of its name, which older runs share: the step once named a second pin after "Loop Engine"
 LOOP_ENGINE_MISE_CONFIG = "dot_config/mise/config.toml"
 LOOP_ENGINE_SKILLS = "dot_local/share/agent-harness/canonical/skills/"
 WALK_CAP = 250
@@ -1471,17 +1449,19 @@ def hidden_block(name, spec, reds, advice=None):
 
 
 def pin_files_only(names):
-    """True when `names` (a PR's changed files) are only bump pin files: agent-kit's two, the Loop Engine mise config plus skills, or both (one combined bump PR)."""
+    """True when `names` (a PR's changed files) are only bump pin files: the Loop Engine mise config plus skills."""
     names = set(names)
-    kit, rest = names & AGENT_KIT_PIN_FILES, names - AGENT_KIT_PIN_FILES
-    if not names or (kit and kit != AGENT_KIT_PIN_FILES):
-        return False
-    return not rest or (LOOP_ENGINE_MISE_CONFIG in rest and all(n == LOOP_ENGINE_MISE_CONFIG or n.startswith(LOOP_ENGINE_SKILLS) for n in rest))
+    return LOOP_ENGINE_MISE_CONFIG in names and all(n == LOOP_ENGINE_MISE_CONFIG or n.startswith(LOOP_ENGINE_SKILLS) for n in names)
 
 
 def not_ok(steps):
     """The steps (or jobs) that neither passed nor were skipped."""
     return [s for s in steps if s["conclusion"] not in ("success", "skipped")]
+
+
+def step_id(name):
+    """A step's name for comparing runs. The release-pins step was renamed, so a red run from before that and a fix's own run after it name it differently."""
+    return PINS_STEP if name.startswith(PINS_STEP) else name
 
 
 def only_pins_step_failed(jobs):
@@ -1577,7 +1557,7 @@ def refuse(pr, why, kind=RED_FIX, rule=None):
 def red_jobs(repo, red):
     """The jobs of main's red attempt that did not pass or skip, as {job name: names of its steps that did not pass or skip}."""
     jobs = gh(["run", "view", str(red.run_id), "-R", repo, "--attempt", str(red.attempt), "--json", "jobs"])["jobs"]
-    return {j["name"]: [s["name"] for s in not_ok(j["steps"])] for j in not_ok(jobs)}
+    return {j["name"]: [step_id(s["name"]) for s in not_ok(j["steps"])] for j in not_ok(jobs)}
 
 
 def red_jobs_of(repo, reds):
@@ -1602,14 +1582,14 @@ def judge_run(repo, run, wanted):
         job = jobs.get(name)
         if job is None or job["conclusion"] == "skipped":
             return "skipped", f"run {run['databaseId']} skipped job {name}"
-        steps = {s["name"]: s for s in job["steps"]}
+        steps = {step_id(s["name"]): s for s in job["steps"]}
         for step in step_names:
             if step not in steps or steps[step]["conclusion"] == "skipped":
                 return "skipped", f"run {run['databaseId']} skipped step \"{step}\" in job {name}"
     if run["status"] != "completed":
         return "bad", f"run {run['databaseId']} is {run['status']}, not success"
     for name, step_names in wanted.items():
-        if jobs[name]["conclusion"] != "success" or any(s["conclusion"] != "success" for s in jobs[name]["steps"] if s["name"] in step_names):
+        if jobs[name]["conclusion"] != "success" or any(s["conclusion"] != "success" for s in jobs[name]["steps"] if step_id(s["name"]) in step_names):
             return "bad", f"run {run['databaseId']} did not pass {name}"
     if run["conclusion"] != "success":
         return "bad", f"run {run['databaseId']} is {run['conclusion']}, not success"
@@ -1888,7 +1868,7 @@ def unrelated_reason(name, spec, reds, pr):
        merge over another red, that red's handler counts: over_of).
     2. `pr`'s own newest run on its head, a pull_request run or one started by hand (workflow_dispatch), passed, and its `tests` job in it; with no run, kgate ran
        commands on the head and its tree and each one's newest run exited 0. Whatever those commands are counts, and the pass line names each: this is the
-       pull request's own curated set ("we run manually curated tests sets per pr"), the same rule as the soft kit gate, and the gate reads it, it does not judge it.
+       pull request's own curated set ("we run manually curated tests sets per pr"), and the gate reads it, it does not judge it.
        A fixed command set would make a pull request run commands that test nothing it changes. What keeps a change out of the red's own code is rule 3 below, which
        does not depend on the receipt; what the receipt shows is that the author's chosen checks passed on this head.
     3. `pr` changes no file of a failing suite (the suite folders named in the red's job log), no file the red commit changed, and no CI machinery file.
@@ -2163,9 +2143,8 @@ def kgate_log_path():
                 or Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "kgate/log.jsonl")
 
 
-def kgate_verdict(name, tree, head=None, whole_suite=None):
-    """The newest full-suite kgate run of repo `name` on git tree `tree`, as ("pass" | "fail", job id), or None. With `head`, only runs on that
-    commit count. `whole_suite` (a function of the command) says which commands ran the whole suite; by default the command holds GITEA_SUITE."""
+def kgate_verdict(name, tree):
+    """The newest full-suite kgate run of repo `name` on git tree `tree` (its command holds GITEA_SUITE), as ("pass" | "fail", job id), or None."""
     try:
         lines = kgate_log_path().read_text(errors="replace").splitlines()
     except OSError:
@@ -2178,10 +2157,8 @@ def kgate_verdict(name, tree, head=None, whole_suite=None):
             continue   # a torn or foreign line is not a record
         if not isinstance(r, dict) or r.get("repo") != name or r.get("tree") != tree or r.get("ran") is not True or r.get("cancelled"):
             continue
-        if head is not None and r.get("head") != head:
-            continue
         cmd = r.get("cmd")
-        if not isinstance(cmd, str) or not (whole_suite(cmd) if whole_suite else all(w in cmd for w in GITEA_SUITE)):
+        if not isinstance(cmd, str) or not all(w in cmd for w in GITEA_SUITE):
             continue
         code = r.get("exit")
         if isinstance(code, int) and not isinstance(code, bool):
@@ -2191,7 +2168,7 @@ def kgate_verdict(name, tree, head=None, whole_suite=None):
 
 def kgate_runs(name, tree, head):
     """Every command kgate ran for repo `name` on `head` and git tree `tree`, as {cmd: ("pass" | "fail", job id)}: the newest finished run of each command decides,
-    so a rerun that passes clears an earlier failure of the same command. Any command counts, not only a whole-suite one (soft_main: a pull request's curated set)."""
+    so a rerun that passes clears an earlier failure of the same command. Any command counts, not only a whole-suite one (a pull request's curated set)."""
     try:
         lines = kgate_log_path().read_text(errors="replace").splitlines()
     except OSError:
@@ -2303,193 +2280,6 @@ def gitea_check(name, spec, tip_only, pr, gate, rec):
         return 1, [f"{name}: RED  {what} on {tip[:7]}"]
     return 2, [f"{name}: UNTESTED  no Gitea commit status and no full-suite kgate run on main {tip[:7]}'s tree. "
                f"Its merge gate is ci-main-status --merge-gate {name} --pr N."]
-
-
-# ---- agent-kit: a pull request merges on a kgate whole-suite run of its head (see the docstring).
-KIT_VAR = r"(?:VITEST_MAX_WORKERS|VITEST_MIN_WORKERS|VITEST_TEST_TIMEOUT|FORCE_COLOR|NO_COLOR|CI)=[\w.:-]+"   # the only variables a receipt run may set: none can skip, narrow or dry-run a step, or change the shell or npm (not npm_config_*, SHELLOPTS, BASH_ENV, PATH)
-KIT_OUTER = re.compile(r"(?:env (?:" + KIT_VAR + r" )+)?(?:sh|bash) -c '([^']*)'")
-KIT_SAFE_SCRIPT = re.compile(r"[A-Za-z0-9_ .,:=/@%+&;|>-]*")   # no quotes, $, backticks, brackets, braces, <, *, \ or newline: nothing that can hide a failure
-KIT_REDIRECT = re.compile(r"\d?>&\d|\d?>>? *[\w./-]+")   # `2>&1`, `>/dev/null`, `> file`, `>> file`; not `&>`, which `sh` (dash) reads as "run in the background"
-KIT_ENV = re.compile(r"(?:" + KIT_VAR + r" +)+")
-KIT_SET = re.compile(r"set(?: -[eux]*o pipefail| -[eux]+)+")   # `set -e`, `set -eu`, `set -o pipefail`, `set -eo pipefail`; not `set -n` (reads, runs nothing), `-f`, `+e`
-KIT_EXPORT = re.compile(r"export(?: " + KIT_VAR + r")+")
-KIT_FLAG = re.compile(r"--(?:silent|quiet|no-audit|no-fund|no-progress|prefer-offline|legacy-peer-deps|foreground-scripts|loglevel=[a-z]+)")   # npm's own noise and install flags only: none can skip a step, narrow a run or make it a dry run
-KIT_CONSUMER = re.compile(r"(?:tail|head)(?: -n ?\d+| -\d+)?|cat")
-KIT_NPM = {"npm ci": "ci", "npm run typecheck": "typecheck", "npm test": "test", "npm run test": "test",
-           "npm run build": "build", "npm run smoke": "smoke"}   # the only commands a receipt run may hold
-
-
-def kit_step(text):
-    """The step name (ci, typecheck, test, build, smoke) of one command of the receipt run, or None when it is any other command or has a word
-    that is not one of KIT_FLAG. Those flags only quiet npm or tune the install, so `npm test -- x`, `npm test src/x`, `--shard`, `--filter`,
-    `--if-present`, `--dry-run` and `--ignore-scripts` are not steps."""
-    text = text.strip()
-    text = KIT_ENV.sub("", text, count=1) if KIT_ENV.match(text) else text
-    for head, step in KIT_NPM.items():
-        if text == head or text.startswith(head + " "):
-            return step if all(KIT_FLAG.fullmatch(f) for f in text[len(head):].split()) else None
-    return None
-
-
-def kit_whole_suite(cmd):
-    """True when kgate's `cmd` is one `sh -c '...'` (or `bash -c`, after optional `env NAME=value`) job that ran npm ci, `npm run typecheck`
-    and an unfiltered `npm test`, in any order, with `npm run build` and `npm run smoke` optional, and whose exit code is theirs. Only this
-    grammar counts, so a job that exits 0 has run every step and none of them failed:
-    - steps are joined by `&&`, or by `;` after `set -e` (never both: `set -e` ignores a failure before `&&`), never `||`;
-    - a step may carry redirects (`> file`, `>> file`, `2>&1`, `>/dev/null`; not `&>`, which dash reads as a background run), a KIT_VAR `NAME=value` before it and the quiet npm flags of KIT_FLAG after it, no
-      other word (so `npm test -- src/x`, `npm test src/x`, `--shard`, `--if-present` and `--dry-run` do not count);
-    - `| tail`, `| head` or `| cat` after a step hides its exit code in `sh`, so it counts only on build and smoke, or after `set -o pipefail`;
-    - `set -e`, `set -eu`, `set -o pipefail` and `export NAME=value` (KIT_VAR names only) may come first. Any other word (`$`, quotes, braces, `code=$?`) does not count."""
-    outer = KIT_OUTER.fullmatch(cmd) if isinstance(cmd, str) else None
-    if not outer or not KIT_SAFE_SCRIPT.fullmatch(outer.group(1)):
-        return False
-    script = outer.group(1)
-    script = KIT_REDIRECT.sub("", script)                    # `2>&1`, `>/dev/null` and `> file` go; `&` and `>` left over are not in the grammar
-    script = re.sub(r"(?<!&)&(?!&)|\|\||>|<", "\x00", script)       # a lone `&`, `||` or a stray `>` is not in the grammar
-    if "\x00" in script:
-        return False
-    parts = re.split(r"(&&|;|\|)", script)           # item, separator, item, ...
-    items, seps = [parts[i].strip() for i in range(0, len(parts), 2)], parts[1::2]
-    errexit = pipefail = False
-    i = 0
-    while i < len(items) and (KIT_SET.fullmatch(items[i]) or KIT_EXPORT.fullmatch(items[i])):
-        if KIT_SET.fullmatch(items[i]):
-            words = items[i].split()
-            errexit = errexit or any(w.startswith("-") and not w.startswith("-o") and "e" in w[1:] for w in words)
-            pipefail = pipefail or "pipefail" in words
-        if i >= len(seps) or seps[i] not in (";", "&&"):
-            return False
-        i += 1
-    body, body_seps = items[i:], seps[i:]
-    if not body or "" in body:
-        return False
-    main_seps = {s for s in body_seps if s != "|"}
-    if len(main_seps) > 1 or (main_seps == {";"} and not errexit):
-        return False
-    steps, k = [], 0
-    while k < len(body):
-        step = kit_step(body[k])
-        if step is None:
-            return False
-        piped = False
-        while k < len(body_seps) and body_seps[k] == "|":
-            k += 1
-            if not KIT_CONSUMER.fullmatch(body[k]):
-                return False
-            piped = True
-        if piped and not pipefail and step in ("ci", "typecheck", "test"):
-            return False
-        steps.append(step)
-        k += 1
-    return {"ci", "typecheck", "test"} <= set(steps)
-
-
-KIT_SUITE_COMMAND = "sh -c 'npm ci && npm run typecheck && npm test'"
-# The kit's node floor on the test cluster: the whole suite on Node 22.19.0 (kgate-node-floor.toml in the kit). The script fails on any other Node, so this one command is the floor.
-KIT_FLOOR_COMMAND = "sh -c 'npm ci && sh scripts/node-floor-suite.sh'"
-
-
-def kit_node_floor(cmd):
-    """True for the one command that runs the kit's node floor (KIT_FLOOR_COMMAND), exactly."""
-    return cmd == KIT_FLOOR_COMMAND
-
-
-def post_receipt_statuses(name, spec, repo, head, tree, suite, row):
-    """Posts what kgate's log says about a pull request's head as commit statuses on it, so GitHub's runners can read what only this machine's kgate log
-    says (the kit's release gate and unit.yml, scripts/cluster-receipt.mjs). `suite` is kgate_verdict's answer for the whole-suite run (("pass"|"fail", job) or
-    None); the node floor's is read here. A context is posted for the newest run of its suite on this head and tree: state success for a pass, state failure
-    for a fail, so an earlier success cannot let a release skip a suite whose newest run failed. The description is `tree=<tree> job=<id>`. A row without
-    "statuses" posts nothing (the way back). A status that cannot be posted is a line, not a refusal: the merge is not held. Every post, and every failed post
-    with its error, is a line of row["statuses"] (hidden-red.jsonl). Returns the lines to print."""
-    contexts = spec["receipt"].get("statuses")
-    if not contexts:
-        return []
-    floor = kgate_verdict(spec["receipt"]["kgate"], tree, head, kit_node_floor)
-    lines, row["statuses"] = [], []
-    for key, found in (("suite", suite), ("floor", floor)):
-        if not found:
-            continue
-        verdict, job = found
-        state = "success" if verdict == "pass" else "failure"
-        entry = {"context": contexts[key], "state": state, "job": job, "posted": False, "error": None}
-        row["statuses"].append(entry)
-        try:
-            gh(["api", f"repos/{repo}/statuses/{head}", "-X", "POST", "-f", f"state={state}", "-f", f"context={contexts[key]}", "-f", f"description=tree={tree} job={job}"])
-            entry["posted"] = True
-            lines.append(f"{name}: posted {contexts[key]} {state} on {head[:7]} (kgate {job})")
-        except Unreadable as e:
-            entry["error"] = str(e)
-            lines.append(f"{name}: NOTE  could not post {contexts[key]} {state} on {head[:7]}: {e}; a release of this tree waits for GitHub's own run"
-                         + ("" if state == "success" else ", and a success posted earlier for it may still stand"))
-    return lines
-
-
-def receipt_gate(name, spec, pr, rec=None):
-    """(exit code, lines) for PR `pr` of a repo with a "receipt" row: its check on the head is green and kgate ran the whole suite to a pass
-    on the head commit and its tree. The head and the tree come from GitHub, the run from kgate's own log. `rec["receipt"]` gets what it
-    decided, for hidden-red.jsonl: pr, head, tree, check (its verdict word), kgate_job, result (pass, no-pr, not-open, check-not-green,
-    no-kgate-run or kgate-failed) and verdict (GREEN or RED), and, when the row has "statuses", `statuses`: a line for each status the gate posted or tried to
-    (context, state, job, posted, error)."""
-    repo, rule = spec["github"], spec["receipt"]
-    row = {"pr": pr or None, "head": None, "tree": None, "check": None, "kgate_job": None, "result": None, "verdict": "RED"}
-    if rec is not None:
-        rec["receipt"] = row
-    if not pr:
-        row["result"] = "no-pr"
-        return 1, [f"{name}: ERROR  the merge gate for {name} reads the pull request's head, and without --pr it cannot tell which. "
-                   f"Pass --pr N: ci-main-status --merge-gate {repo} --pr N"]
-    pull = gh(["pr", "view", str(pr), "-R", repo, "--json", "headRefOid,state"])
-    head = row["head"] = pull["headRefOid"]
-    where = f"{repo} PR #{pr} head {head[:7]}"
-    if pull.get("state") != "OPEN":
-        row["result"] = "not-open"
-        return 1, [f"{name}: RED  {where} is not open (state {pull.get('state')!r})"]
-    check = rule["check"]
-    verdict, detail = check_verdicts(repo, head, [check])[check]
-    row["check"] = verdict
-    soft_check = None
-    if verdict != "pass":
-        row["result"] = "check-not-green"
-        if not SOFT_MAIN:
-            return 1, [f"{name}: RED  {where}: the {check} check is {detail}. Wait for it or fix it; the merge needs it green."]
-        # GitHub's run on the head is not required in this repo (it has none while automatic CI is off): the kgate receipt below stands instead.
-        soft_check = f"  merge-gate: WARNING {where}: the {check} check is {detail}. It is not required here; the kgate receipt below is."
-        if rec is not None:
-            soft_mark(rec, unit_check=verdict)
-    tree = row["tree"] = tree_of(repo, head)
-    pre = [soft_check] if soft_check else []
-    found = kgate_verdict(rule["kgate"], tree, head, kit_whole_suite)
-    if found:
-        row["kgate_job"] = found[1]
-    if SOFT_MAIN:
-        # The owner's rule while automatic CI is off: "we run manually curated tests sets per pr". Whatever kgate ran on this head and tree counts, the whole suite
-        # included; every command's newest run must pass, and the commands are named in the line so the reviewer reads what was run. Only a whole-suite pass
-        # posts the whole-suite status (a curated set must never tell a release that the suite passed).
-        runs = kgate_runs(rule["kgate"], tree, head)
-        failed = [c for c, (v, _) in runs.items() if v == "fail"]
-        if runs and not failed:
-            named = "; ".join(f"`{c}` (kgate {j})" for c, (_, j) in runs.items())
-            row["result"], row["verdict"] = "pass", "GREEN"
-            row["kgate_job"] = ",".join(j for _, j in runs.values())
-            row["curated"] = [{"cmd": c, "job": j} for c, (_, j) in runs.items()]
-            if not (found and found[0] == "pass"):   # the old gate refused this one: it wanted the whole suite
-                soft_mark(rec, curated=True)
-            return 0, [*pre, f"{name}: GREEN  {where}: " + (f"the {check} check passed and " if not soft_check else "")
-                       + f"kgate ran {len(runs)} command(s) on this head and tree {tree[:7]} and each exited 0: {named}",
-                       *post_receipt_statuses(name, spec, repo, head, tree, found if found and found[0] == "pass" else None, row)]
-        if failed:
-            row["result"] = "kgate-failed"
-            return 1, [*pre, f"{name}: RED  {where}: kgate ran " + ", ".join(f"`{c}` (kgate {runs[c][1]})" for c in failed) + " on this head and tree and it failed. Fix it and run it again; the newest run of each command decides."]
-    if not found or found[0] != "pass":
-        row["result"] = "kgate-failed" if found else "no-kgate-run"
-        posted = post_receipt_statuses(name, spec, repo, head, tree, found, row) if found else []
-        return 1, [*pre, f"{name}: RED  {where}: " + (f"kgate {found[1]} ran the whole suite on this head and it failed. " if found else ("no kgate run on this head and tree. Run your curated checks on kgate (`run-and-wake -- kgate -- <command>`), or the whole suite. " if SOFT_MAIN else "no kgate run of the whole suite on this head and tree. "))
-                   + f"Commit and push everything, then in the PR's checkout run `run-and-wake -- kgate -- {KIT_SUITE_COMMAND}` (kgate's log is read on this machine). "
-                   "Another one-job form counts too: npm ci, `npm run typecheck` and an unfiltered `npm test` in any order, joined by `&&`, redirects allowed, no `| tail` on them.", *posted]
-    row["result"], row["verdict"] = "pass", "GREEN"
-    # Only the strict gate gets here: under soft_main a whole-suite pass is one of kgate_runs' commands, so the curated branch above took it.
-    return 0, [f"{name}: GREEN  {where}: the {check} check passed and kgate {found[1]} ran the whole suite and exited 0 on this head and tree {tree[:7]}",
-               *post_receipt_statuses(name, spec, repo, head, tree, found, row)]
 
 
 THREADS_QUERY = """query($owner: String!, $name: String!, $pr: Int!, $after: String) {
@@ -2625,12 +2415,6 @@ def check_threads(arg, pr):
     return code, lines
 
 
-def soft_mark(rec, **facts):
-    """A soft path: the strict gate would have exited 1 here. rec["soft_pass"] collects why; describe() logs it only when the final exit is 0."""
-    if rec is not None:
-        rec["soft_pass"] = {**(rec.get("soft_pass") or {"main_red": False, "unit_check": None}), **facts}
-
-
 def soft_main_line(name):
     return (f"  merge-gate: WARNING {name} main is red, but a red main no longer holds a pull request in this repo (automatic CI is off; "
             "each PR carries its own curated checks). Merging anyway. To hold a PR for a red main again, set CI_MAIN_STATUS_STRICT=1, or revert the change that added soft_main.")
@@ -2657,15 +2441,13 @@ def check(name, tip_only=False, pr=None, gate=False, rec=None, soft=False):
     if "journal" in spec and not verdicts:
         lines.insert(0, f"  (no journal record at {JOURNAL})")
     if soft and code == 1 and lines and lines[0].startswith(f"{name}: RED"):
-        if pr and not spec.get("receipt"):   # a closed or merged PR is not let through (agent-kit reads the PR's state in receipt_gate)
+        if pr:   # a closed or merged PR is not let through
             state = gh(["pr", "view", str(pr), "-R", spec["github"], "--json", "state"]).get("state")
             if state != "OPEN":
                 return 1, lines + [f"  merge-gate: PR #{pr} is not open (state {state!r})"]
         code, lines = 0, lines + [soft_main_line(name)]
-        soft_mark(rec, main_red=True)
-    if gate and spec.get("receipt") and code != 1:   # main's own state comes first; the head's receipt is the one more thing a pull request needs
-        receipt_code, receipt_lines = receipt_gate(name, spec, pr, rec)
-        return (receipt_code or code), lines + receipt_lines
+        if rec is not None:
+            rec["soft_pass"] = {"main_red": True}
     return code, lines
 
 
@@ -2707,13 +2489,11 @@ def log_hidden(name, spec, action, pr, started, code, lines, rec):   # code: the
     pin_lag (null, or the `pin-lag:` line a --merge-gate dotfiles call printed) and pin_lag_error (null, or why the pin-lag issue could not be read),
     squash_source (null, or what squash_source used: PR_BODY, COMMIT_MESSAGES, BLANK or "fixed:<value>"), repo_settings (null, or the `repo-settings:` line a --merge-gate
     call printed) and repo_settings_error (null, or why the repo-settings issues could not be read), soft_pass (null, or for a "soft_main" repo a --merge-gate call that
-    exited 0 where the old gate exited 1, an UNTESTED main included: {"main_red": a red main was waved through, "unit_check": the head's check verdict when agent-kit's was not green, else null}), and receipt (null, or for a repo with a "receipt"
-    row on a merge gate that got past main's state, what receipt_gate decided; then `verdict` is the receipt's, not main's)."""
+    exited 0 where the old gate exited 1: {"main_red": true})."""
     m = VERDICT_WORD.match(lines[0]) if lines else None
-    receipt = rec.get("receipt")
     append_log(hidden_log_path(),
                {"ts": utc(started), "duration_ms": round((time.time() - started) * 1000), "repo": spec["github"], "action": action, "pr": pr,
-                "verdict": receipt["verdict"] if receipt else m.group(1) if m else "ERROR", "exit": code, "receipt": receipt, "hidden": rec.get("hidden", []), "cache": rec.get("cache"),
+                "verdict": m.group(1) if m else "ERROR", "exit": code, "hidden": rec.get("hidden", []), "cache": rec.get("cache"),
                 "reads": READS[0], "skipped": rec.get("skipped"), "passed_by": rec.get("passed_by"), "refused": rec.get("refused"),
                 "quicker": rec.get("quicker"), "handles_issues": rec.get("handles_issues"), "pin_lag": rec.get("pin_lag"), "pin_lag_error": rec.get("pin_lag_error"),
                 "squash_source": rec.get("squash_source"), "repo_settings": rec.get("repo_settings"), "repo_settings_error": rec.get("repo_settings_error"),
@@ -2786,7 +2566,7 @@ def curated_containing(name, sha):
     """(exit code, lines, answer sha or None): may main's head be deployed for `sha` on kgate receipts, though no green run of it contains `sha`?
 
     Yes when main has a newest green commit and every pull request merged since it (each first-parent commit above it) has a green kgate receipt for the head
-    it merged at: the same reader as the soft kit gate (receipt_state). The answer is main's head. One red pull request names itself and refuses the rest."""
+    it merged at (receipt_state). The answer is main's head. One red pull request names itself and refuses the rest."""
     spec = repos()[name]
     repo = spec["github"]
     try:
