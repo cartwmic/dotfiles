@@ -345,7 +345,7 @@ into whatever is on disk, and never collides:
 |---|---|
 | owned, set on every apply | `defaultProvider`, `defaultModel`, `tuiMode`, `defaultTools`, `codemode`, `compaction`, and `subagents` (the default sub-agent model; work also the thinking switch) |
 | seeded, set only while absent (a choice made in Pi is kept) | `defaultThinkingLevel`, `theme`, `hideThinkingBlock`, `lastChangelogVersion`, and each `modelThinkingLevels` entry on its own |
-| unioned (ours first, yours kept) | `packages` (an entry of ours replaces yours with the same source, so a pin bump arrives), `enabledModels` |
+| unioned (ours first, yours kept) | `packages` (an entry of ours replaces yours with the same source, so a pin bump arrives; a list that already holds all of ours is left as it is), `enabledModels` |
 | untouched | everything else, including `deviceId` and any key a newer Pi adds |
 
 To change a seeded default on a machine that already has it, change it in Pi (or edit the file); the source value only reaches a machine that has none.

@@ -19,6 +19,8 @@ export npm_config_fund=false npm_config_audit=false npm_config_loglevel=error np
 
 log() { echo "[remove_pi_patches] $*" >&2; }
 patched() { grep -rqsE 'chezmoi-pi-patch|response-visibility-bridge|publishBtwHostSession' "$1"; }
+# The question box needs its newest version: it has our patch in it, or it is older than 2.16.0, the first version with our fix.
+box_is_old() { patched "$question_box" || jq -e '[(.version // "") | scan("[0-9]+") | tonumber] < [2, 16]' "$question_box/package.json" >/dev/null 2>&1; }
 
 # The new copy is complete and started once before it takes the old one's place, so a failure or a kill leaves the old Pi working.
 reinstall_release() {
@@ -54,25 +56,27 @@ if [ -d "$global" ] && patched "$global"; then
   if patched "$global"; then failed="$failed npm-Pi"; fi
 fi
 
-# The question box add-on: its newest version has our fix in it. Pi skips an add-on that is already the newest, so the patched copy is moved out first.
+# The question box add-on: its newest version has our fix in it. Pi skips an add-on that is already the newest, so the old copy is moved out first.
 old=$agent/npm/question-box-old
 if [ -d "$old" ]; then rm -rf "$question_box" && mv "$old" "$question_box"; fi
-if patched "$question_box"; then
+if box_is_old; then
   mv "$question_box" "$old"
   pi update --extension npm:@juicesharp/rpiv-ask-user-question >&2 || :
-  if [ -f "$question_box/package.json" ] && ! patched "$question_box"; then rm -rf "$old"
+  if [ -f "$question_box/package.json" ] && ! box_is_old; then rm -rf "$old"
   else rm -rf "$question_box" && mv "$old" "$question_box" && failed="$failed question-box"; fi
 fi
 
-# The two packages that do nothing without a patch. The settings merge only adds packages, so they are taken out here, once.
+# The two packages that do nothing without a patch. The settings merge only adds packages, so they are taken out here, once. Pi stores a package as its
+# source, or as an object with a source once one of its parts is switched off; either can end in @ref.
 settings=$agent/settings.json
 dropped='["https://github.com/cartwmic/pi-btw", "https://github.com/cartwmic/pi-response-visibility"]'
-if [ -f "$settings" ] && jq -e --argjson dropped "$dropped" '(.packages // []) - $dropped != (.packages // [])' "$settings" >/dev/null; then
-  (umask 077 && jq --argjson dropped "$dropped" '.packages -= $dropped' "$settings" >"$settings.plain") && mv "$settings.plain" "$settings"
+is_dropped='def is_dropped: ((if type == "object" then .source else . end) // "" | sub("@[^@/]+$"; "")) as $s | any($dropped[]; . == $s);'
+if [ -f "$settings" ] && jq -e --argjson dropped "$dropped" "$is_dropped"' any(.packages[]?; is_dropped)' "$settings" >/dev/null; then
+  (umask 077 && jq --argjson dropped "$dropped" "$is_dropped"' .packages |= map(select(is_dropped | not))' "$settings" >"$settings.plain") && mv "$settings.plain" "$settings"
 fi
 
 if [ -n "$failed" ]; then
-  log "ERROR: our old patches are still in:$failed. That copy still works as before; the next chezmoi apply tries again."
+  log "ERROR: these could not be replaced:$failed. The old copy is still in place and works as before; the next chezmoi apply tries again."
   exit 1
 fi
 rm -rf "$HOME/.local/state/chezmoi-pi-patches" "$state/pi-patches"

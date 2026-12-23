@@ -125,6 +125,15 @@ class ModifyScript(unittest.TestCase):
         self.assertEqual(s["packages"][-1], "npm:mine")  # ours first, then what the user added
         self.assertIn("https://github.com/cartwmic/pi-token-usage", s["packages"])
 
+    def test_a_list_that_already_holds_our_entries_is_left_alone_with_its_order_and_a_dropped_package(self):
+        for profile in self.scripts:
+            with self.subTest(profile=profile):
+                ours = self.modify(profile, {})["packages"]
+                live = {"packages": ["npm:mine", *ours[2:], "https://github.com/cartwmic/no-longer-ours", *ours[:2]]}
+                self.assertEqual(self.modify(profile, live)["packages"], live["packages"])
+                for changed in ([p for p in live["packages"] if p != ours[0]], live["packages"] + [{"source": ours[0], "extensions": []}]):  # one missing; one of ours twice, once switched off
+                    self.assertEqual(self.modify(profile, {"packages": changed})["packages"], ours + ["npm:mine", "https://github.com/cartwmic/no-longer-ours"])
+
     def test_idempotent_and_stable_after_pi_saves_the_file_again(self):
         for profile in self.scripts:
             with self.subTest(profile=profile):
