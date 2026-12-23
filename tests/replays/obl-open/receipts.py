@@ -12,7 +12,6 @@ MIN = 60_000
 HOUR = 60 * MIN
 CAP = 8_000
 ALIAS = str(UUID(int=0xA11A, version=4))  # Fixed synthetic destination for the alias check.
-BLOCKED = {"semantic-triage", "notify-coordinator-card", "watchdog-alert", "handle-watchdog-choice"}
 
 
 # ---- one tick's own files: the same formats the old driver wrote ----

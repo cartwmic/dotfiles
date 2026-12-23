@@ -203,5 +203,41 @@ same(wdRows().filter(r => r.action === 'watchdog-readback').map(r => [r.outcome,
 """)
 
 
+class WatchdogDirectExit130(unittest.TestCase):
+    def test_exit_130_on_a_direct_card_notice_is_settled_by_one_read_back(self):
+        """t3 can deliver a notice and still exit 130. Only the named thread's own messages decide whether it arrived."""
+        scenario("direct-exit-130", r"""
+const sentTo = path.join(tmpRoot, 'landed.json');
+process.env.LANDED = sentTo;
+process.env.WATCHDOG_T3_BIN = process.env.ASK_OWNER_T3_BIN = fakeBin('t3-130', `
+[ "$1" = thread ] || exit 1
+target=$3
+[ "$3" = --messages ] && target=$6
+echo "$2 $target" >> '${commands}'
+case "$2" in
+  show) if [ "$target" = "$LANDED_IN" ] && [ -f "$LANDED" ]; then cat "$LANDED"; else cat '${messages}'; fi ;;
+  send) tee '${sentText}' | python3 -c 'import json,sys
+print(json.dumps({"messages":[{"role":"user","runId":"run-before","text":"earlier"},{"role":"user","runId":"run-notice","text":sys.stdin.read()}]}))' > "$LANDED"
+    exit 130 ;;
+esac`);
+fs.writeFileSync(messages, JSON.stringify({messages:[{role:'user', runId:'run-before', text:'earlier'}]}));
+for (const [what, landedIn, outcome, readback, failures] of [
+  ['delivered', dest, 'confirmed', 'confirmed', 0],
+  ['not delivered', '', 'not-sent', 'pending', 1],
+  ['delivered to another thread', other, 'not-sent', 'pending', 1],
+]) {
+  for (const file of [state, commands, sentTo, wfLog]) fs.rmSync(file, {force: true});
+  asks.length = 0;
+  process.env.LANDED_IN = landedIn;
+  await runWithMainFault();
+  same(calls(commands).filter(c => c.startsWith('send ')), ['send ' + dest], what + ': sent once');
+  sameNotice();
+  same(receipts().map(d => [d.kind, d.outcome, d.anchor, d.exitCode, d.readback]), [['watchdog-alert', outcome, 'anchor', 130, readback]], what + ': receipt');
+  same(events().map(r => [r.route, r.exitCode, r.readback, r.notifyFailures, r.cardNoticeFailures]), [['direct', 130, readback, failures, failures]], what + ': log row');
+  same(asks.map(a => a.opts.title.startsWith('NOT NOTIFIED: ')), [failures === 1], what + ': card title');
+}
+""")
+
+
 if __name__ == "__main__":
     unittest.main()
