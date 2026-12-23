@@ -152,8 +152,9 @@ class SlowCheck(LogCase):
         self.assertGreaterEqual(note["took_s"], guard_deadline.SLOW_S + 1)
         self.assertLessEqual(note["took_s"], since + 0.05)  # the line is rounded to a tenth
 
-    def test_a_quick_check_writes_nothing(self):
-        self.assertEqual(self.noted(guard_deadline.SLOW_S - 5)[0], [])
+    def test_a_quick_check_starts_no_process_and_writes_nothing(self):
+        guard_deadline.note_if_slow("page check", 50, time.monotonic() - guard_deadline.SLOW_S + 5)
+        self.assertRaises(ChildProcessError, os.waitpid, -1, 0)  # this process has no child
         self.assertEqual(self.run_check(slow_s=guard_deadline.SLOW_S), (2, "answer\n", "why\n"))
         self.assertFalse(self.log.exists())
 
