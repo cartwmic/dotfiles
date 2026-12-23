@@ -9,7 +9,7 @@ import { fitsKey, fitsQuestion, leftOpen, markQuestion, openReasons, shownDoubts
 import { loadSeatModels } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import { runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import { endNoticeOnce, readThreadId, safeWorkflowRow, sendToThread } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
-import { actionLines, field, landIo, logged, readRecord, sha, steps } from "../../.local/share/agent-harness/workflow_clients/land-io.ts";
+import { actionLines, causedBy, field, landIo, logEscape, logged, readRecord, sha, steps } from "../../.local/share/agent-harness/workflow_clients/land-io.ts";
 import type { Loaded, Pin } from "../../.local/share/agent-harness/workflow_clients/land-io.ts";
 import { makePlaneClient, planeItemBin } from "../../.local/share/agent-harness/workflow_clients/plane-item.ts";
 
@@ -24,7 +24,8 @@ type Question = { key: string; decision: string };
 type Override = ReturnType<typeof overrideTarget> | null;
 const unanswered = (reason: string) => reason.includes("Await owner decision ");
 // What the steps after the merge need of a PR, as it was when the merge was sent.
-const noteOf = ({ pr, head, title, body }: Pin) => ({ pr, head, title, plane: field(body, "Plane"), left: /^Remaining: *(\S.*)$/m.exec(body)?.[1].trim() ?? "" });
+const noteOf = (repo: string, { pr, head, title, branch, body }: Pin) => ({ pr, head, title, plane: field(body, "Plane"),
+  left: /^Remaining: *(\S.*)$/m.exec(body)?.[1].trim() ?? "", caused: causedBy({ title, branch, body }, repo) });
 
 function clients(p: Payload) {
   const io = landIo(p);
@@ -258,7 +259,7 @@ function clients(p: Payload) {
     for (const { pr } of new Set([...pins, target])) await comments(pr);
     if (override) overrideTarget(await evidence("card", override.card), override.card);
     if (await current() !== combined.base) throw Error("main moved. Restart land to compose and test again.");
-    await hold({ ...combined, pr: target.pr, pins: pins.map(noteOf), override });
+    await hold({ ...combined, pr: target.pr, pins: pins.map(item => noteOf(p.repo, item)), override });
     let failed: Error | undefined;
     await gh("pr", "merge", String(target.pr), "--match-head-commit", target.head,
       pins.length > 1 || target.pr !== pins[0].pr ? "--merge" : "--squash", ...(override ? ["--admin"] : [])).catch(error => { failed = error; });
@@ -488,7 +489,7 @@ workflow("land", {
       });
       await check("premerge", "merge", () => io.premerge(target, combined, pins, override, personal, required));
       const merged = await check("merge", "merge", () => io.merge(target, combined, pins, override, hold));
-      return { merged, pins: pins.map(noteOf), override, start };
+      return { merged, pins: pins.map(item => noteOf(p.repo, item)), override, start };
     } finally {
       if (pins.length > 1 || combined.head !== pins[0].head) await cleanup(combined.head);
     }
@@ -512,6 +513,14 @@ workflow("land", {
           if (serious) log("after-merge", "declined", Date.now(), { action: "serious-declined", pr, head, reviewer, finding: id, text: breaks, reason });
         }
       }
+    });
+    // What each repair says of the fault it repairs. The Monday page counts the rows here, and the words go to the review log.
+    yield* once("caused-by", async () => {
+      const repairs = pins.flatMap(({ pr, caused }) => caused ? { pr, ...caused } : []);
+      for (const { text, ...said } of repairs) {
+        if (!rows().some(row => row.action === "caused-by" && row.pr === said.pr)) log("after-merge", said.outcome, Date.now(), { action: "caused-by", ...said });
+      }
+      for (const { pr, cause, text } of repairs) if (cause) logEscape(p.repo + "#" + pr, cause, text!);
     });
     for (const key of new Set<string>(pins.map(item => item.plane))) {
       yield* once("plane-" + key, async () => {

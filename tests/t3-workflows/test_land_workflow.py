@@ -1168,6 +1168,63 @@ assert.equal(down.outcome,'merged',JSON.stringify(down));
 assert(down.trace.some(r=>r.stage==='after-merge'&&r.outcome==='refused'&&/comment failed/.test(r.reason)));
 """)
 
+    REPAIRS = r"""
+const reviewLog=path.join(tmpRoot,'traces'); process.env.AGENT_TRACES_DIR=reviewLog;
+const at=item=>path.join(reviewLog,'emitted/review',item,'findings.jsonl');
+const escapes=item=>fs.existsSync(at(item))?fs.readFileSync(at(item),'utf8').trim().split('\n').map(JSON.parse):[];
+const repair=(pr,line,title='Price',branch='price')=>{ data[pr]=pin(data[pr].head.sha); data[pr].title=title; data[pr].head.ref=branch; if(line) data[pr].body+='\r\n'+line+'\r\nRemaining: more'; };
+const told=out=>{ assert.equal(out.outcome,'merged',JSON.stringify(out)); same(out.trace.filter(r=>r.step==='caused-by').map(r=>[r.outcome,r.reason]),[['ok',undefined]]);
+ return out.trace.filter(r=>r.action==='caused-by').map(({pr,stage,outcome,cause,named})=>({pr,stage,outcome,cause,named})); };
+const row=(pr,outcome,more={})=>({pr,stage:'after-merge',outcome,cause:undefined,named:undefined,...more});
+"""
+
+    def test_a_repair_that_names_its_cause_is_one_escape_in_the_review_log(self):
+        self.journey(self.REPAIRS + r"""
+assert.match(cli('brief'),/repairs a fault, put one line in the PR body: 'Caused by: #<number>, <what went wrong>\. A reviewer had named it: yes\|no'.*OWNER\/REPO#N.*'Caused by: not a recent change'/);
+// The change that brought it in was reviewed here twice, so its last round and head are known.
+for(const sha of ['a','b']) addEntry(repo,5,()=>({type:'round',head:sha.repeat(40),fork:base,intent:'x',run:'r'}));
+repair(7,'Caused by: #5, prices lost their spaces. A reviewer had named it: yes');
+same(told(await land()),[row(7,'fault',{cause:repo+'#5',named:true})]);
+const [{at:when,...one},...others]=escapes('dotfiles#5'); same(others,[]); assert.match(when,/^\d{4}-\d\d-\d\dT[\d:]{8}Z$/);
+same(one,{event:'escape',item:'dotfiles#5',head:'b'.repeat(40),round:2,found_by:repo+'#7',text:'prices lost their spaces. A reviewer had named it: yes'});
+// Landed again, and with another repair of the same change and one of another repository, in one batch.
+repair(8,'Caused by: #5, the total was wrong. A reviewer had named it: no');
+same(told(await land('',[7,8])),[row(7,'fault',{cause:repo+'#5',named:true}),row(8,'fault',{cause:repo+'#5',named:false})]);
+same(escapes('dotfiles#5').map(e=>e.found_by),[repo+'#7',repo+'#8']);
+repair(7,'caused by: some-owner/other.repo#12, it never started');
+same(told(await land()),[row(7,'fault',{cause:'some-owner/other.repo#12'})]);
+same(escapes('other.repo#12').map(({at,...e})=>e),[{event:'escape',item:'other.repo#12',found_by:repo+'#7',text:'it never started'}]);
+// A log from before, whose last line has no end.
+fs.mkdirSync(path.dirname(at('dotfiles#4')),{recursive:true}); fs.writeFileSync(at('dotfiles#4'),JSON.stringify({event:'round',round:3,head:'old'}));
+repair(7,'Caused by: #4, it broke. A reviewer had named it: no'); await land();
+same(escapes('dotfiles#4').slice(1).map(e=>[e.found_by,e.round,e.head]),[[repo+'#7',3,'old']]);
+// T3 stopped after the step ended and before it saved that: nothing is written twice.
+repair(7,'Caused by: #3, it broke. A reviewer had named it: no'); reviewed(7);
+const run=await stopAt('sent','land'); await resume(run);
+const again=await resume({...run,journal:{land:script.journal.land}});
+assert.equal(again.outcome,'merged'); assert.equal(again.trace.filter(r=>r.action==='caused-by').length,1); assert.equal(escapes('dotfiles#3').length,1);
+""")
+
+    def test_a_repair_without_a_readable_line_merges_and_is_a_gap(self):
+        self.journey(self.REPAIRS + r"""
+repair(7,'','Price','fix/price'); repair(8,'Caused by: somebody');
+same(told(await land('',[7,8])),[row(7,'missing'),row(8,'missing')]);
+repair(7,'Caused by: not a recent change','fix: the price'); repair(8,''); // the second is no repair
+same(told(await land('',[7,8])),[row(7,'not-recent')]);
+assert(!fs.existsSync(reviewLog));
+""")
+
+    def test_a_review_log_that_cannot_be_written_stops_nothing(self):
+        self.journey(self.REPAIRS + r"""
+fs.writeFileSync(reviewLog,'a file where the folder should be');
+repair(7,'Caused by: #5, it broke. A reviewer had named it: yes'); data[7].body=data[7].body.split('\r\nRemaining')[0];
+const out=await land();
+assert.equal(out.outcome,'merged',JSON.stringify(out));
+assert(out.trace.some(r=>r.step==='caused-by'&&r.outcome==='refused'));
+assert.equal(out.trace.filter(r=>r.action==='caused-by').length,1,'the action log still has the fault');
+same(plane().map(r=>r[0]),['comment','transition']); assert.match(out.sends[0].body,/^Merged Price/); assert.equal(out.trace.at(-1).outcome,'merged');
+""")
+
     def test_the_receipt_counts_attempts(self):
         self.journey(r"""
 // Started and never ended, as when T3 cancels a run. Another PR's run does not count, a batch with this PR does.
@@ -2270,6 +2327,29 @@ data[7].body=body; data.base=head;
 const nothing=await review();
 assert.equal(nothing.outcome,'refused'); assert.match(nothing.summary,/Nothing to review/); assert.equal(nothing.agents.length,0);
 """)
+
+
+class CausedBy(unittest.TestCase):
+    """The rule in workflow_clients/land-io.ts: which merges are repairs, and what each one says."""
+
+    def test_what_a_repair_says(self):
+        self.assertTrue(run_harness(self._testMethodName, r"""
+const assert=require('node:assert'); // not strict: the object comes from another realm
+const {causedBy}=globals.__loadHarnessFile('workflow_clients/land-io.ts');
+const read=(line,title='Price',branch='price')=>causedBy({title,branch,body:'What\r\n'+(line??'')+'\r\nPlane: X-1'},'o/app');
+const fault=(cause,text,named)=>({outcome:'fault',cause,text,...(named!==undefined&&{named})});
+for(const [line,want] of [
+ ['#5, it broke. A reviewer had named it: yes',fault('o/app#5','it broke. A reviewer had named it: yes',true)],
+ ['#5 it broke. a reviewer had named it: No.',fault('o/app#5','it broke. a reviewer had named it: No.',false)],
+ ['some-owner/other.repo#12, it broke',fault('some-owner/other.repo#12','it broke')],
+ ['#5, <what went wrong>. A reviewer had named it: yes|no',fault('o/app#5','<what went wrong>. A reviewer had named it: yes|no')],
+ ...['Not a recent change.','not a recent change. A reviewer had named it: yes'].map(line=>[line,{outcome:'not-recent'}]),
+ ...['','somebody','#5','12, it broke','#0, it broke','#<number>, <what went wrong>. A reviewer had named it: yes|no','../..#5, it broke','a/b/c#5, it broke'].map(line=>[line,{outcome:'missing'}]),
+]) assert.deepEqual(read('Caused by: '+line),want,line);
+assert.deepEqual(read('caused by:#5, it broke'),fault('o/app#5','it broke'));
+for(const at of ['fix: the price','Fix the price','fix(price): it','Repair it','Revert "Price"','fix/price','revert-5-price']) for(const args of [[at,'x'],['x',at]]) assert.deepEqual(read(null,...args),{outcome:'missing'},at);
+for(const at of ['Price','Fixture','fixtures/x','Prefix it','land: fix it','Reverting it']) assert.equal(read(null,at,at),null,at);
+console.log(JSON.stringify({ok:true}));""")["ok"])
 
 
 class ReviewRecord(unittest.TestCase):
