@@ -279,7 +279,7 @@ class Command(unittest.TestCase):
     """The command, through kgate's main, with the fake cluster."""
     for _name in ("kgate_popen", "records", "calls", "op_env", "profile"):
         locals()[_name] = getattr(T.Black, _name)
-    limit = 60
+    limit, slow, setup = 60, False, ""
 
     def setUp(self):
         T.Black.setUp(self)
@@ -290,7 +290,9 @@ class Command(unittest.TestCase):
                           "tests/slow/test_s.py": SLOW % str(self.pids), "tests/code/test_e.py": "import os, unittest\nclass C(unittest.TestCase):\n    def test_exit(self):\n        os._exit(69)\n"})
 
     def stub(self):
-        return T.PLAIN_LAUNCH.replace("sys.exit(", "K.TEST_LOCK, K.TEST_LIMIT_S = %r, %r\nK.QUEUE_POLL_S, K.QUEUE_LOCAL_POLL_S = 60, 30\nK.QUOTA_FIRST_DELAY, K.QUOTA_MAX_DELAY = 60, 120\nsys.exit(" % (str(self.lock), self.limit))
+        # the slow test is not stopped before it wrote its ids: on a busy computer its start alone can take longer than the limit, and then nothing says which processes must be gone
+        started = "stop, ids = K.run_child, %r\nK.run_child = lambda cmd, over, show: stop(cmd, lambda: over() and K.read_text(ids).endswith('\\n'), show)\n" % str(self.pids) if self.slow else ""
+        return T.PLAIN_LAUNCH.replace("sys.exit(", self.setup + started + "sys.exit(").replace("sys.exit(", "K.TEST_LOCK, K.TEST_LIMIT_S = %r, %r\nK.QUEUE_POLL_S, K.QUEUE_LOCAL_POLL_S = 60, 30\nK.QUOTA_FIRST_DELAY, K.QUOTA_MAX_DELAY = 60, 120\nsys.exit(" % (str(self.lock), self.limit))
 
     def launcher(self):   # for kgate_popen
         return T.stub_launcher(self.tmp, "launch.py", self.stub())[:2] + [str(SCRIPT)]
@@ -338,7 +340,7 @@ class Command(unittest.TestCase):
 
     def test_a_test_not_done_in_time_stops_here_and_the_cluster_answers(self):
         """A named test that is not done after a minute stops here, runs on the cluster, and shows the cluster's result, never a pass from the stopped run."""
-        self.limit = 2
+        self.limit, self.slow = 2, True
         code, out, err = self.ask("tests/slow/test_s.py", "C.test_slow")
         self.assertEqual(code, 1, out + err)
         self.assertIn("THE CLUSTER RAN IT", out)
@@ -371,7 +373,7 @@ class Command(unittest.TestCase):
 
     def test_a_test_stopped_here_that_gets_no_place_says_both(self):
         """It never ran on the cluster, and it ran here in part."""
-        self.limit = 2
+        self.limit, self.slow = 2, True
         (self.fake / "quota-full").write_text("12")
         code, out, err = self.ask("tests/slow/test_s.py", "C.test_slow", FAKE_QUOTA_CPU="12")
         self.assertEqual((code, out), (69, ""), err)
@@ -419,6 +421,15 @@ class Command(unittest.TestCase):
         self.assertNotRegex(err, r"(?m)^ran ")
         self.assertNotIn("before", self.last(err), "the test can have finished: only its answer is missing")
         self.assertEqual((self.records()[-1]["skipped"], self.records()[-1]["reason"][:34]), (None, "lost the pod before CMD finished ("), "the record keeps the words other tools read")
+        self.assertStopNoticed()
+
+    def test_a_stop_that_python_misses_as_it_starts_to_wait_is_still_noticed(self):
+        """Python acts on a stop that comes in the instant before a wait only when that wait ends. Here every stop is like that: the kernel goes on with a read that a stop cut off."""
+        self.setup = "import signal\nplain = signal.signal\nsignal.signal = lambda number, handler: (plain(number, handler), signal.siginterrupt(number, False))[0]\n"
+        self.assertStopNoticed()
+
+    def assertStopNoticed(self):
+        last = "NO RESULT (neither a pass nor a fail): "
         write(self.repo, {"tests/hold/test_h.py": "import signal, unittest\nclass C(unittest.TestCase):\n    def test_hold(self):\n        signal.alarm(60)\n        signal.pause()\n"})
         proc = self.kgate_popen("test", "tests/hold", env={"KGATE_OUT": ""})
         self.addCleanup(lambda: (proc.poll() is None and os.killpg(proc.pid, 9), proc.wait(), proc.stdout.close()))
