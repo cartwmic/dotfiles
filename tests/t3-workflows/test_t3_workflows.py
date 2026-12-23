@@ -26,9 +26,11 @@ const userTimers = JSON.parse(process.argv[8]);
 const t3Tasks = JSON.parse(process.argv[9]);
 const omarchySchedules = JSON.parse(process.argv[10]);
 const hostsOf = (n) => (n === 'watchdog-hourly' ? ['omarchy', 'agent-host'] : n === 'coordinator-clear' ? ['omarchy'] : n === 'steward-obligations' ? ['omarchy'] : userTimers.includes(n) ? ['omarchy'] : ['seedbox-sweeper', 'syncthing-watch', 'homelab-steward-renovate'].includes(n) ? ['homelab-cluster'] : n === 'pve-pool01-replicate' ? ['pve'] : omarchySchedules.includes(n) ? ['omarchy'] : t3Tasks.includes(n) ? ['budget-steward'] : ['agent-host']);
+// every row is on except agent-events (retired 2026-12-22, docs/agent-kit-frozen.md)
+const isOn = (n) => n !== 'agent-events';
 for (const name of scheduled) {
   const host = hostsOf(name)[0];
-  if (!stewardsMod.isScheduleEnabledInText(approvalsRaw, name, host)) fail(`isScheduleEnabledInText returned false for enabled entry: ${name}`);
+  if (stewardsMod.isScheduleEnabledInText(approvalsRaw, name, host) !== isOn(name)) fail(`isScheduleEnabledInText returned ${!isOn(name)} for ${isOn(name) ? 'enabled' : 'disabled'} entry: ${name}`);
   const disabled = approvalsRaw.replace(new RegExp(`(  ${name}:\\n[\\s\\S]*?enabled:\\s*)true`), '$1false');
   if (stewardsMod.isScheduleEnabledInText(disabled, name, host)) fail(`isScheduleEnabledInText returned true for disabled entry: ${name}`);
 }
@@ -86,10 +88,10 @@ if (shippedNames.length < 1 || shippedHosts.length !== shippedNames.length) fail
 for (const entryName of shippedNames) {
   const want = hostsOf(entryName);
   for (const host of ['omarchy', 'agent-host']) {
-    same(stewardsMod.isScheduleEnabledInText(approvalsRaw, entryName, host), want.includes(host), `${entryName} on ${host}`);
+    same(stewardsMod.isScheduleEnabledInText(approvalsRaw, entryName, host), isOn(entryName) && want.includes(host), `${entryName} on ${host}`);
   }
   // every shipped entry names who approved it and when: none is refused as incomplete on the host it runs on
-  same(stewardsMod.scheduleApproval(approvalsRaw, entryName, want[0]), { ok: true, reason: 'ok' }, `${entryName} is fully approved`);
+  same(stewardsMod.scheduleApproval(approvalsRaw, entryName, want[0]), isOn(entryName) ? { ok: true, reason: 'ok' } : { ok: false, reason: 'disabled' }, `${entryName} is fully approved, and off only where it was retired`);
 }
 
 // 3. A steward body runs under the strict mock

@@ -10,6 +10,7 @@
 # tools, which Cursor names MCP:<tool> for a direct call and CallDynamicTool (server in tool_input.namespace) for a deferred one.
 {{- /* Personal only, decided here in the template so the work and termux renders carry no trace of it: the agent-check relay (afterAgentResponse + stop, running ~/.local/share/agent-harness/hooks/cursor_agent_check.py; agent_check/CONTRACT.md). It is stripped by its script name and added once, like the guard. */}}
 {{- /* Personal only, same reason: the shartifacts vouch adapter (~/.local/share/agent-harness/hooks/vouch_adapter.py): a preToolUse entry (Shell, Write, Edit, MCP:create_artifact|update_artifact|page, CallDynamicTool) with --harness cursor. Stripped by its script name, added once. */}}
+{{- /* Personal only, same reason: the check of public text in T3's own pull request and issue tools (hooks/t3_text_gate.py): a preToolUse entry on MCP:<tool> for the tools of .chezmoitemplates/t3_text_tools, and on CallDynamicTool. Stripped by its script name, added once. */}}
 set -eu
 
 {{- $t3repo := "" }}
@@ -48,7 +49,7 @@ if [ "$T3_WANT" = true ]; then
   fi
 fi
 
-exec jq -s --arg mode "$T3_MODE" --argjson printed "$T3_JSON" --arg repo "$T3_REPO" --arg state "$T3_STATE" --arg node "$T3_NODE" '
+exec jq -s --arg mode "$T3_MODE" --argjson printed "$T3_JSON" --arg repo "$T3_REPO" --arg state "$T3_STATE" --arg node "$T3_NODE" {{ if eq .profile "personal" }}--arg t3textcmd {{ includeTemplate "shquote" (includeTemplate "t3_text_gate_command" (dict "harness" "cursor")) }} {{ end }}'
   def sq: "\u0027" + gsub("\u0027"; "\u0027\\\u0027\u0027") + "\u0027";
   def ours: ((.command? // "") | (contains("src/t3-hook/hook.ts") or contains("src/t3-coordinator/hook.ts")));
   def guard: ((.command? // "") | contains("cursor/hooks/shell_guard.py"));
@@ -75,6 +76,9 @@ exec jq -s --arg mode "$T3_MODE" --argjson printed "$T3_JSON" --arg repo "$T3_RE
     | .hooks = (.hooks // {})
     | .hooks.afterAgentResponse = ((.hooks.afterAgentResponse // []) + [{command: "python3 -I \"$HOME/.local/share/agent-harness/hooks/cursor_agent_check.py\" after-response", timeout: 10}])
     | .hooks.stop = ((.hooks.stop // []) + [{command: "python3 -I \"$HOME/.local/share/agent-harness/hooks/cursor_agent_check.py\" stop", timeout: 30}]);
+  def t3_text: ((.command? // "") | contains("hooks/t3_text_gate.py"));
+  def add_t3_text:
+    .hooks.preToolUse = ((.hooks.preToolUse // []) + [{command: $t3textcmd, matcher: "^(MCP:({{ includeTemplate "t3_text_tools" . }})|CallDynamicTool)$", timeout: 60}]);
   def cursor_seat: ((.command? // "") | contains("/.cursor/hooks/cursor_seat.py"));
 {{- end }}
   def add_guard:
@@ -105,13 +109,13 @@ exec jq -s --arg mode "$T3_MODE" --argjson printed "$T3_JSON" --arg repo "$T3_RE
     error("~/.cursor/hooks.json must be a JSON object")
   end
 {{- if eq .profile "personal" }}
-  | strip(relay) | strip(vouch) | strip(cursor_seat)
+  | strip(relay) | strip(vouch) | strip(t3_text) | strip(cursor_seat)
 {{- end }}
   | if $mode == "keep" then .
     else (strip_ours | if $mode == "set" then add_ours else .version = (.version // 1) end)
     end
   | strip(guard) | strip(browse_guard) | add_guard | add_browse_guard
 {{- if eq .profile "personal" }}
-  | add_relay | add_vouch
+  | add_relay | add_vouch | add_t3_text
 {{- end }}
 '

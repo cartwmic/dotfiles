@@ -13,7 +13,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 PRINCIPLES_FILE = ROOT / "dot_local/share/agent-harness/design-principles.md"
 HEADINGS = [name for _, name in re.findall(r"(?m)^## (\d+)\. (.+)$", PRINCIPLES_FILE.read_text())]
-BUMP_SCRIPTS = ["dot_local/user_scripts/executable_agent_kit_bump.py", "dot_local/user_scripts/executable_loop_engine_bump.py"]
+BUMP_SCRIPTS = ["dot_local/user_scripts/executable_loop_engine_bump.py"]
 
 # A range or count of principles written as a number: "principles 1 to 15", "principle 1–15",
 # "each of 1 to 15", "table has 15 rows", "15 principles".

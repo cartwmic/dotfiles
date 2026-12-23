@@ -554,6 +554,40 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
         self.assertIn("nothing to do", r.stdout)  # chezmoi recorded the run: the script is no longer pending
         self.assertEqual(self.read("script-ran"), "ran\n")
 
+    def test_naming_a_codex_file_also_runs_the_script_that_makes_codex_trust_its_hooks(self):
+        (self.author / "dot_codex").mkdir()
+        self.write("dot_codex/hooks.json", "{}\n")
+        self.write("dot_a", "two\n")
+        self.write("run_after_90_codex_hook_trust.sh.tmpl", "#!/bin/sh\necho trusted >> \"$HOME/trust-ran\"\n[ ! -e \"$HOME/no-codex\" ]\n")
+        change = self.commit("codex hooks")
+        self.set_green(change)
+        r = self.apply("--contains", change, ".a", "--leave-pending", ".codex", "--leave-pending", ".codex/hooks.json")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse((self.home / "trust-ran").exists())  # no Codex file, no trust step
+        r = self.apply("--contains", change, ".codex/hooks.json")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.read("trust-ran"), "trusted\n")
+        self.write("dot_codex/hooks.json", "{\"hooks\": {}}\n")
+        change = self.commit("codex hooks again")
+        self.set_green(change)
+        (self.home / "no-codex").touch()
+        for _ in range(2):  # Codex could not be told: the install says so, and so does the same install again, although the file is current by then
+            r = self.apply("--contains", change, ".codex/hooks.json")
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertEqual(self.log()[-1]["outcome"], "failed")
+        r = self.apply("--contains", change, "--whole-commit")  # a whole install that finds nothing pending asks Codex too
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.write("dot_a", "three\n")
+        change = self.commit("another file")
+        self.set_green(change)
+        r = self.apply("--contains", change, ".codex/hooks.json", ".a")  # another file is pending and the Codex file is not
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(self.read(".a"), "three\n")
+        (self.home / "no-codex").unlink()
+        r = self.apply("--contains", change, ".codex/hooks.json")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.read("trust-ran"), "trusted\n" * 6)
+
     def test_a_script_you_did_not_name_is_other_pending(self):
         self.write("dot_a", "two\n")
         self.write("run_onchange_after_10_mark.sh", "#!/bin/sh\necho ran >> \"$HOME/script-ran\"\n# v2\n")

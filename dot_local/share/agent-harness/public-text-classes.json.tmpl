@@ -38,6 +38,10 @@
     {
       "name": "email address or secret reference",
       "pattern": "\\bop://[A-Za-z0-9_-]+/\\S|\\b(?!git@)[\\w.+-]+@(?!address\\b|example\\.|users\\.noreply\\.github\\.com\\b|anthropic\\.com\\b)[\\w-]+\\.[\\w.-]+\\b"
-    }
+    }{{ if eq .profile "personal" }},
+    {
+      "name": "key or token",
+      "pattern": "(?<![a-z0-9])(?:gh[pousr]_(?=[a-z]{0,35}[0-9])[a-z0-9]{36,}|github_pat_(?=[a-z_]{0,59}[0-9])[a-z0-9_]{60,}|(?-i:(?:AKIA|ASIA)[A-Z2-7]{16})(?![a-z0-9])|sk-(?:ant|proj|svcacct|admin)-(?=(?:[a-z_-]{0,40}[0-9]){3})[a-z0-9_-]{32,}|sk-(?=[a-z]{0,47}[0-9])[a-z0-9]{48}(?![a-z0-9])|xox[abeoprs]-[0-9][a-z0-9-]{23,}|xapp-[0-9]-(?=(?:[a-z-]{0,40}[0-9]){3})[a-z0-9-]{24,}|AIza(?=[a-z_-]{0,34}[0-9])[a-z0-9_-]{35}|glpat-(?=[a-z_-]{0,19}[0-9])[a-z0-9_-]{20,}|ops_eyJ[a-z0-9+/=_-]{60,})|-----BEGIN (?:[A-Z0-9]+ ){0,3}PRIVATE KEY(?: BLOCK)?-----"
+    }{{ end }}
   ]
 }

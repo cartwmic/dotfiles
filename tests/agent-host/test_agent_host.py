@@ -61,22 +61,27 @@ def config(profile, data=None):
 class AgentHostSwitchTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):   # each chezmoi call takes a few seconds; run them side by side
-        off = {"agentHost": {"disableTimers": False, "removeCoordinatorHook": False}}
-        on = {"agentHost": {"disableTimers": True}}
+        events = {"agentEvents": {"enabled": True}}   # off by default (docs/agent-kit-frozen.md); on here so the switch has both timers to act on
+        off = {**events, "agentHost": {"disableTimers": False, "removeCoordinatorHook": False}}
+        on = {**events, "agentHost": {"disableTimers": True}}
+        hook_only = {**events, "agentHost": {"removeCoordinatorHook": True}}
         with ThreadPoolExecutor() as pool:
             jobs = dict(
-                default=pool.submit(managed, "personal"), off=pool.submit(managed, "personal", off), on=pool.submit(managed, "personal", on),
-                hook_only=pool.submit(managed, "personal", {"agentHost": {"removeCoordinatorHook": True}}),
+                plain=pool.submit(managed, "personal"), default=pool.submit(managed, "personal", events), off=pool.submit(managed, "personal", off), on=pool.submit(managed, "personal", on),
+                hook_only=pool.submit(managed, "personal", hook_only),
                 forced=pool.submit(managed, "personal", {"agentHost": {"disableTimers": True}, "sessionCost": {"enabled": True},
                                                           "mistakesReport": {"enabled": True}, "agentEvents": {"enabled": True}}),
                 work=pool.submit(managed, "axon-work-computer"),
                 cfg_default=pool.submit(config, "personal"), cfg_on=pool.submit(config, "personal", {"agentHost": {"disableTimers": True, "removeCoordinatorHook": True}}),
-                **{"load_default_" + k: pool.submit(loader, "personal", k) for k in LOADERS},
+                **{"load_default_" + k: pool.submit(loader, "personal", k, events) for k in LOADERS},
                 **{"load_on_" + k: pool.submit(loader, "personal", k, on) for k in LOADERS},
-                **{"load_hookonly_" + k: pool.submit(loader, "personal", k, {"agentHost": {"removeCoordinatorHook": True}}) for k in LOADERS})
+                **{"load_hookonly_" + k: pool.submit(loader, "personal", k, hook_only) for k in LOADERS})
             cls.got = {k: v.result() for k, v in jobs.items()}
 
-    def test_default_installs_the_two_timers(self):
+    def test_with_no_settings_only_the_session_cost_timer_is_installed(self):
+        self.assertEqual(UNITS & self.got["plain"], {u for u in UNITS if "session-cost" in u})
+
+    def test_switch_off_installs_the_two_timers(self):
         self.assertLessEqual(UNITS, self.got["default"])
         self.assertEqual(self.got["default"], self.got["off"])  # explicit false is the same as no key
 

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Load, reload or unload the agent-events timer (agent-events.timer) when its units or its setting change. Linux only, and only while chezmoi data
-# agentEvents.enabled is true (default: personal profile only) or the units are still installed (.chezmoiignore). Linux twin of
+# agentEvents.enabled is true (off by default) or the units are still installed (.chezmoiignore). Linux twin of
 # run_onchange_after_70_agent_events_launchd.sh.tmpl: the timer runs "agent-events run" every 2 minutes.
 # service: {{ includeTemplate "dot_config/systemd/user/agent-events.service.tmpl" . | sha256sum }}
 # timer: {{ include "dot_config/systemd/user/agent-events.timer" | sha256sum }}

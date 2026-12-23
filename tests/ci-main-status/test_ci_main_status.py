@@ -2123,7 +2123,7 @@ class RepoSettingsLine(Fixture):
 
 
 class PinFixCopiesMatchTheirSources(unittest.TestCase):
-    """The exception copies the pin step's name and the bump scripts' file lists; they must not drift apart."""
+    """The exception copies the pin step's name and the Loop Engine bump script's file lists; they must not drift apart."""
 
     @staticmethod
     def load(name, path):
@@ -2136,15 +2136,10 @@ class PinFixCopiesMatchTheirSources(unittest.TestCase):
 
     def test_file_lists_and_step_name(self):
         gate = self.load("gate_under_test", "dot_local/bin/executable_ci-main-status")
-        kit = self.load("agent_kit_bump_under_test", "dot_local/user_scripts/executable_agent_kit_bump.py")
         engine = self.load("loop_engine_bump_under_test", "dot_local/user_scripts/executable_loop_engine_bump.py")
-        self.assertEqual(gate.AGENT_KIT_PIN_FILES, {f"{kit.KIT}/{name}" for name in kit.PIN_FILES})
+        self.assertEqual([f for f in gate.AGENT_KIT_PIN_FILES if not (REPO / f).is_file()], [])   # the frozen pin has no bump script (docs/agent-kit-frozen.md)
         self.assertEqual(gate.LOOP_ENGINE_MISE_CONFIG, engine.MISE_CONFIG)
         self.assertEqual(gate.LOOP_ENGINE_SKILLS, engine.SKILLS + "/")
-        # Each bump script also carries a copy of the other's files, for a combined bump PR.
-        self.assertEqual(set(engine.AGENT_KIT_PINS), gate.AGENT_KIT_PIN_FILES)
-        self.assertEqual(kit.LOOP_ENGINE_MISE_CONFIG, engine.MISE_CONFIG)
-        self.assertEqual(kit.LOOP_ENGINE_SKILLS, engine.SKILLS)
         workflow = (REPO / ".github/workflows/ci.yml").read_text()
         self.assertIn(f"name: \"{gate.PINS_STEP} (playbook 7c57de5a)\"", workflow)
         self.assertIn("\n  release-pins:\n", workflow)   # the step lives in its own job, which `tests` does not wait for or depend on
