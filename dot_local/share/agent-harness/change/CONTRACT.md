@@ -66,7 +66,8 @@ to a hashed field.
 
 `change verify-intent intent.json` and `change brief intent.json` verify
 the hash and any card and store the record under `coordinator/intents/<sha256>.json`
-in the state directory. Copy the brief's Plane, Builder and Intent lines
+in the state directory. `change intent --ask` stores it there as soon as the card
+is open, so a stored record is not an approval. Copy the brief's Plane, Builder and Intent lines
 to each PR. The builder supplies its own model ID. The gate checks the
 reviewer's requested model against the seat and its executed model against
 the completed T3 provider turn. A missing execution record blocks review.
@@ -128,6 +129,13 @@ on these two checks.
 After that, and after the tests pass, run `change review 42` from the
 checkout, on the same machine as `land`. The PR must not be a draft. It
 starts the `review` workflow for that exact head.
+
+A review may start as soon as the owner's card is open, before the answer. Until the yes, put the `Intent:` line that `change intent --ask`
+prints in the PR body, with the Plane and Builder lines. A "no" refuses the
+review, and so does a request that has no card. `land` still needs the yes, and
+then uses the review that is there. A request that is changed after the review
+has another hash, so it needs a new review. Personal work needs no card, but if
+its request has one, the same holds.
 
 1. A small model first looks for lines the change may break, and
    `agent-check pragmatism` looks for work that is bigger than the request.
@@ -328,6 +336,11 @@ first. When the log cannot be read, or shows that a merge was sent but not that
 it went through, the notice says to check GitHub. A run that ends after its
 merge but before every message about it was sent sends that notice too. It says
 that the PR merged and that the last steps did not all run.
+
+The answer to a card that `land` or `change settle --owner` opened goes to the
+thread that started it, or to the Coordinator when there is none. If another
+thread runs `land` while the card is open, it finds the same card, whose answer
+still goes to the first thread. The Coordinator is told of every new card.
 
 To override review, `land --override <card-id>` requires decision key
 `land-override:OWNER/REPO#N@HEAD` and question
