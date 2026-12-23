@@ -194,11 +194,11 @@ class PrOpen(Base):
         log = self.dir / "ptc.log"
         return log.read_text().splitlines() if log.exists() else []
 
-    def test_create_reads_the_title_the_rendered_body_and_the_branch_commits_before_pushing(self):
+    def test_create_reads_the_title_the_body_and_the_branch_commits_before_pushing(self):
         result = self.run_open("--title", "A title", "--body-file", str(self.body), extra_env={"FAKE_PTC_LOG": str(self.dir / "ptc.log")})
         self.assertEqual(result.returncode, 0, result.stderr)
         (call,) = self.ptc_calls()
-        self.assertRegex(call, r"^public-text-check \[--repo\] \[cartwmic/scratch\] \[--caller\] \[pr-open\] \[--title\] \[A title\] \[--file\] \[body=[^\]]*pr-open-rendered[^\]]*\] \[--commits\] \[origin/main\.\.HEAD\]$")
+        self.assertRegex(call, r"^public-text-check \[--repo\] \[cartwmic/scratch\] \[--caller\] \[pr-open\] \[--title\] \[A title\] \[--file\] \[body=[^\]]*pr-open-body[^\]]*\] \[--commits\] \[origin/main\.\.HEAD\]$")
 
     def test_create_with_private_text_in_the_title_or_the_description_pushes_and_creates_nothing(self):
         for title, text in (("PRIVATEME title", "clean\n"), ("T", "PRIVATEME in the body\n")):
@@ -269,17 +269,14 @@ class PrOpen(Base):
         self.assertNotIn("--draft", create)
         self.assertEqual(self.posted.read_text(), self.body.read_text())
 
-    def test_the_check_reads_a_private_copy_and_the_post_is_the_file_the_check_expanded_it_into(self):
+    def test_the_check_reads_a_private_copy_and_the_post_is_that_copy(self):
         self.run_open("--title", "T", "--body-file", str(self.body))
         calls = self.calls()
         checked = calls[0].split("[--body-file] [")[1].split("]")[0]
-        expanded = calls[0].split("[--claims-out] [")[1].split("]")[0]
         posted = calls[1].split("[--body-file] [")[1].split("]")[0]
-        self.assertEqual(expanded, posted)  # what gh posts is what the check wrote, never the source
+        self.assertEqual(checked, posted)
         self.assertNotEqual(checked, str(self.body))
-        self.assertNotEqual(checked, posted)
-        self.assertFalse(Path(checked).exists())  # both removed when the command ends
-        self.assertFalse(Path(posted).exists())
+        self.assertFalse(Path(checked).exists())  # removed when the command ends
 
     def test_draft_is_passed_through(self):
         self.assertEqual(self.run_open("--title", "T", "--body-file", str(self.body), "--draft").returncode, 0)
@@ -516,25 +513,30 @@ class PrOpen(Base):
         self.assertEqual(self.limited("--limit", "New.", "--next", "Later.").returncode, 0)
         self.assertEqual(self.posted.read_text(), "What.\n\n## Known limits\n\n- Limit: New.\n  Next: Later.\n\n- An old one.\n\n## Proven\nran it.\n")
 
-    # -- the claims form (coordinator rule proof-rendered): the body file is a source with claim tokens; the posted body is its expansion ----
-
-    SOURCE = "What changed.\n\n## Proven\n\n- {{claim:0123456789abcdef}}\n"
+    # -- the body is posted as written, and a copy is kept beside the PR's agent record for disposition-check --------------------------------
 
     def src_file(self, number):
         return self.dir / "srcs" / "cartwmic" / ("scratch#%s.src.md" % number)
 
-    def test_create_posts_the_expansion_and_keeps_the_source_beside_the_record(self):
-        self.body.write_text(self.SOURCE)
-        result = self.run_open("--title", "T", "--body-file", str(self.body))
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("[--claims-out]", self.calls()[0])
-        self.assertEqual(self.posted.read_text(), "What changed.\n\n## Proven\n\n- EXPANDED\n")  # no token reaches GitHub
-        self.assertEqual(self.src_file(42).read_text(), self.SOURCE)  # the source, once the PR has a number
+    def test_the_body_is_posted_as_written_and_a_copy_is_kept_beside_the_record(self):
+        text = "What changed.\n\n## Proven\n\n{{claim:0123456789abcdef}} is plain text here.\n"
+        self.body.write_text(text)
+        self.assertEqual(self.run_open("--title", "T", "--body-file", str(self.body)).returncode, 0)
+        self.assertEqual((self.posted.read_text(), self.src_file(42).read_text()), (text, text))
+        self.body.write_text(text + "More.\n")
+        self.assertEqual(self.run_open("--edit", "42", "--body-file", str(self.body)).returncode, 0)
+        self.assertEqual((self.posted.read_text(), self.src_file(42).read_text()), (text + "More.\n", text + "More.\n"))
+        self.assertNotIn("--claims-out", self.log.read_text())
+        self.assertNotIn("[--head]", [c for c in self.calls() if c.startswith("pr-body-check")][1])
 
-    def test_a_refused_create_writes_no_source(self):
-        self.body.write_text("REFUSEME {{claim:0123456789abcdef}}\n")
-        self.assertEqual(self.run_open("--title", "T", "--body-file", str(self.body)).returncode, 1)
+    def test_an_edit_of_a_pr_with_no_copy_makes_none_and_a_refused_one_leaves_it_alone(self):
+        self.assertEqual(self.run_open("--edit", "7", "--body-file", str(self.body)).returncode, 0)
         self.assertFalse((self.dir / "srcs").exists())
+        self.src_file(7).parent.mkdir(parents=True)
+        self.src_file(7).write_text("the earlier source\n")
+        self.body.write_text("REFUSEME\n")
+        self.assertEqual(self.run_open("--edit", "7", "--body-file", str(self.body)).returncode, 1)
+        self.assertEqual(self.src_file(7).read_text(), "the earlier source\n")
 
     def test_a_source_that_cannot_be_written_after_the_pr_is_opened_is_a_failure_that_says_so(self):
         (self.dir / "blocker").write_text("a file where the folder should be\n")
@@ -546,8 +548,7 @@ class PrOpen(Base):
         self.assertTrue([c for c in self.calls() if "[pr] [create]" in c])  # the PR does exist
 
     def test_a_create_with_no_pr_record_or_no_source_path_keeps_the_pr_and_says_no_source_was_kept(self):
-        """Personal no longer needs the legacy coordinator checkout, so pr-record may be absent or name no source path: the PR is open, its URL is printed, the run exits 0."""
-        self.body.write_text(self.SOURCE)
+        """pr-record may be absent or name no path: the PR is open, its URL is printed, the run exits 0."""
         stubs = {"pr-record absent": None, "src-path exits non-zero": "#!/bin/sh\n[ \"$1\" != src-path ] || exit 3\necho /records/$2.md\n",
                  "src-path prints nothing": "#!/bin/sh\n[ \"$1\" != src-path ] || exit 0\necho /records/$2.md\n"}
         for label, text in stubs.items():
@@ -563,85 +564,9 @@ class PrOpen(Base):
                 self.assertIn("/pull/42", result.stdout)
                 self.assertIn("no description source was kept", result.stderr)
                 self.assertTrue([c for c in self.calls() if "[pr] [create]" in c])
-                self.assertEqual(self.posted.read_text(), "What changed.\n\n## Proven\n\n- EXPANDED\n")
+                self.assertEqual(self.posted.read_text(), self.body.read_text())
                 self.assertFalse((self.dir / "srcs").exists())
 
-    def test_on_the_personal_profile_the_real_pr_record_keeps_the_source_and_a_later_edit_takes_the_claims_form(self):
-        """pr-record now answers `path` and `src-path` on personal with no coordinator checkout, so create keeps body.src.md and the edit that follows
-        takes the claims form (the source exists). The real pr-record runs here, not the stand-in."""
-        real = ROOT / "dot_local/bin/executable_pr-record"
-        (self.bin / "pr-record").write_text('#!/bin/sh\nexec sh %s "$@"\n' % real)
-        (self.bin / "pr-record").chmod(0o755)
-        (self.bin / "agent-refuse").symlink_to(ROOT / "dot_local/bin/executable_agent-refuse")
-        hooks = self.dir / ".local/share/agent-harness/hooks"
-        hooks.mkdir(parents=True)
-        (hooks / "profile").write_text("personal\n")
-        traces = self.dir / "traces"
-        env = {"AGENT_TRACES_DIR": str(traces) + "/", "AGENT_HARNESS_GUARD_LOG": str(self.dir / "guard.jsonl")}
-        self.body.write_text(self.SOURCE)
-        created = self.run_open("--title", "T", "--body-file", str(self.body), extra_env=env)
-        self.assertEqual(created.returncode, 0, created.stderr)
-        source = traces / "emitted/review/scratch#42/body.src.md"
-        self.assertEqual(source.read_text(), self.SOURCE)
-        self.assertNotIn("no description source was kept", created.stderr)
-        self.log.unlink()
-        edited = self.run_open("--edit", "42", "--body-file", str(self.body),
-                               extra_env=dict(env, FAKE_PR_INFO="open false cafef00dcafef00dcafef00dcafef00dcafef00d"))
-        self.assertEqual(edited.returncode, 0, edited.stderr)
-        check = [c for c in self.calls() if c.startswith("pr-body-check")][0]
-        self.assertIn("[--claims-out]", check)
-        self.assertIn("[--head] [cafef00dcafef00dcafef00dcafef00dcafef00d]", check)
-
-    def test_edit_of_a_pr_that_has_a_source_uses_the_claims_form_at_the_prs_head(self):
-        self.src_file(7).parent.mkdir(parents=True)
-        self.src_file(7).write_text("the earlier source\n")
-        self.body.write_text(self.SOURCE)
-        result = self.run_open("--edit", "7", "--body-file", str(self.body), extra_env={"FAKE_PR_INFO": "open false cafef00dcafef00dcafef00dcafef00dcafef00d"})
-        self.assertEqual(result.returncode, 0, result.stderr)
-        check = [c for c in self.calls() if c.startswith("pr-body-check")][0]
-        self.assertIn("[--claims-out]", check)
-        self.assertIn("[--head] [cafef00dcafef00dcafef00dcafef00dcafef00d]", check)  # the claims are held to the PR's head, not this directory's
-        self.assertEqual(self.posted.read_text(), "What changed.\n\n## Proven\n\n- EXPANDED\n")
-        self.assertEqual(self.src_file(7).read_text(), self.SOURCE)  # replaced
-
-    def test_edit_that_brings_a_claim_token_opts_a_pr_with_no_source_into_the_claims_form(self):
-        self.body.write_text(self.SOURCE)
-        result = self.run_open("--edit", "7", "--body-file", str(self.body), extra_env={"FAKE_PR_INFO": "open false cafef00dcafef00dcafef00dcafef00dcafef00d"})
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.src_file(7).read_text(), self.SOURCE)
-
-    def test_edit_of_a_pr_with_no_source_and_no_token_is_the_plain_check_and_writes_no_source(self):
-        """The cut-over: a PR opened before the claims form is not held to it by an edit."""
-        result = self.run_open("--edit", "7", "--body-file", str(self.body))
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertNotIn("--claims-out", self.calls()[0])
-        self.assertNotIn("[--head]", self.calls()[0])
-        self.assertEqual(self.posted.read_text(), self.body.read_text())
-        self.assertFalse((self.dir / "srcs").exists())
-
-    def test_claims_edit_of_a_merged_pr_is_refused_before_the_check_and_not_patched(self):
-        self.body.write_text(self.SOURCE)
-        result = self.run_open("--edit", "7", "--body-file", str(self.body), extra_env={"FAKE_PR_INFO": "closed true cafef00dcafef00dcafef00dcafef00dcafef00d"})
-        self.assertEqual(result.returncode, 2)
-        self.assertIn("cartwmic/scratch#7 is merged", result.stderr)
-        self.assertEqual(self.patches(), [])
-        self.assertFalse([c for c in self.calls() if c.startswith("pr-body-check")])
-
-    def test_claims_edit_that_cannot_read_the_head_is_a_failure(self):
-        self.body.write_text(self.SOURCE)
-        result = self.run_open("--edit", "7", "--body-file", str(self.body))  # the fake state is "open false": no head
-        self.assertEqual(result.returncode, 2)
-        self.assertIn("could not read the head commit of cartwmic/scratch#7", result.stderr)
-        self.assertEqual(self.patches(), [])
-
-    def test_a_refused_claims_edit_is_not_patched_and_leaves_the_source_alone(self):
-        self.src_file(7).parent.mkdir(parents=True)
-        self.src_file(7).write_text("the earlier source\n")
-        self.body.write_text("REFUSEME {{claim:0123456789abcdef}}\n")
-        result = self.run_open("--edit", "7", "--body-file", str(self.body), extra_env={"FAKE_PR_INFO": "open false cafef00dcafef00dcafef00dcafef00dcafef00d"})
-        self.assertEqual(result.returncode, 1)
-        self.assertEqual(self.patches(), [])
-        self.assertEqual(self.src_file(7).read_text(), "the earlier source\n")
 
     def test_an_unwritable_log_never_changes_the_outcome(self):
         (self.dir / ".local").write_text("a file where the state directory would be\n")
@@ -723,6 +648,80 @@ class PrOpen(Base):
                                 cwd=self.repo, env=env, capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 2)
         self.assertEqual(self.run_rows(), [])
+
+
+class ClaimsOnTheWorkComputer(Base):
+    """There the body file is a source with claim tokens (coordinator rule proof-rendered), and the posted body is its expansion."""
+    SCRIPT = WORK_SCRIPT
+
+    SOURCE = "What changed.\n\n## Proven\n\n- {{claim:0123456789abcdef}}\n"
+
+    def src_file(self, number):
+        return self.dir / "srcs" / "cartwmic" / ("scratch#%s.src.md" % number)
+
+    def test_create_posts_the_expansion_and_keeps_the_source_beside_the_record(self):
+        self.body.write_text(self.SOURCE)
+        result = self.run_open("--title", "T", "--body-file", str(self.body))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("[--claims-out]", self.calls()[0])
+        self.assertEqual(self.posted.read_text(), "What changed.\n\n## Proven\n\n- EXPANDED\n")  # no token reaches GitHub
+        self.assertEqual(self.src_file(42).read_text(), self.SOURCE)  # the source, once the PR has a number
+
+    def test_a_refused_create_writes_no_source(self):
+        self.body.write_text("REFUSEME {{claim:0123456789abcdef}}\n")
+        self.assertEqual(self.run_open("--title", "T", "--body-file", str(self.body)).returncode, 1)
+        self.assertFalse((self.dir / "srcs").exists())
+
+    def test_edit_of_a_pr_that_has_a_source_uses_the_claims_form_at_the_prs_head(self):
+        self.src_file(7).parent.mkdir(parents=True)
+        self.src_file(7).write_text("the earlier source\n")
+        self.body.write_text(self.SOURCE)
+        result = self.run_open("--edit", "7", "--body-file", str(self.body), extra_env={"FAKE_PR_INFO": "open false cafef00dcafef00dcafef00dcafef00dcafef00d"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        check = [c for c in self.calls() if c.startswith("pr-body-check")][0]
+        self.assertIn("[--claims-out]", check)
+        self.assertIn("[--head] [cafef00dcafef00dcafef00dcafef00dcafef00d]", check)  # the claims are held to the PR's head, not this directory's
+        self.assertEqual(self.posted.read_text(), "What changed.\n\n## Proven\n\n- EXPANDED\n")
+        self.assertEqual(self.src_file(7).read_text(), self.SOURCE)  # replaced
+
+    def test_edit_that_brings_a_claim_token_opts_a_pr_with_no_source_into_the_claims_form(self):
+        self.body.write_text(self.SOURCE)
+        result = self.run_open("--edit", "7", "--body-file", str(self.body), extra_env={"FAKE_PR_INFO": "open false cafef00dcafef00dcafef00dcafef00dcafef00d"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.src_file(7).read_text(), self.SOURCE)
+
+    def test_edit_of_a_pr_with_no_source_and_no_token_is_the_plain_check_and_writes_no_source(self):
+        """The cut-over: a PR opened before the claims form is not held to it by an edit."""
+        result = self.run_open("--edit", "7", "--body-file", str(self.body))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("--claims-out", self.calls()[0])
+        self.assertNotIn("[--head]", self.calls()[0])
+        self.assertEqual(self.posted.read_text(), self.body.read_text())
+        self.assertFalse((self.dir / "srcs").exists())
+
+    def test_claims_edit_of_a_merged_pr_is_refused_before_the_check_and_not_patched(self):
+        self.body.write_text(self.SOURCE)
+        result = self.run_open("--edit", "7", "--body-file", str(self.body), extra_env={"FAKE_PR_INFO": "closed true cafef00dcafef00dcafef00dcafef00dcafef00d"})
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("cartwmic/scratch#7 is merged", result.stderr)
+        self.assertEqual(self.patches(), [])
+        self.assertFalse([c for c in self.calls() if c.startswith("pr-body-check")])
+
+    def test_claims_edit_that_cannot_read_the_head_is_a_failure(self):
+        self.body.write_text(self.SOURCE)
+        result = self.run_open("--edit", "7", "--body-file", str(self.body))  # the fake state is "open false": no head
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("could not read the head commit of cartwmic/scratch#7", result.stderr)
+        self.assertEqual(self.patches(), [])
+
+    def test_a_refused_claims_edit_is_not_patched_and_leaves_the_source_alone(self):
+        self.src_file(7).parent.mkdir(parents=True)
+        self.src_file(7).write_text("the earlier source\n")
+        self.body.write_text("REFUSEME {{claim:0123456789abcdef}}\n")
+        result = self.run_open("--edit", "7", "--body-file", str(self.body), extra_env={"FAKE_PR_INFO": "open false cafef00dcafef00dcafef00dcafef00dcafef00d"})
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(self.patches(), [])
+        self.assertEqual(self.src_file(7).read_text(), "the earlier source\n")
 
 
 class LimitsOnTheWorkComputer(Base):

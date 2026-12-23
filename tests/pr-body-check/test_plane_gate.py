@@ -240,7 +240,7 @@ class PlaneKey(Gate):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.lines("plane"), ["exists AGENT-12"])
         self.assertEqual(self.lines("order"), [], "personal never starts node: no coordinator check, no thread check for a body-only form")
-        self.assertEqual([(r["mode"], r["outcome"]) for r in self.rows()], [("gate", "ok"), ("degraded", "degraded")])
+        self.assertEqual([(r["mode"], r["outcome"]) for r in self.rows()], [("gate", "ok")])
 
     def test_crlf_pr_body_from_github_json_passes(self):
         self.set_pr(pr(body="Summary.\r\n\r\nPlane: AGENT-12\r\n"))
@@ -309,16 +309,12 @@ class PlaneKey(Gate):
         self.assertEqual(self.lines("plane"), ["exists AGENT-12", "exists AGENT-13"])
         self.refused(self.run_shim("--body-file", self.body_file("Plane: AGENT-12\nPlane: AGENT-99\n")), 1, "plane-key")
 
-    def test_stdin_body_is_buffered_once_and_both_the_gate_and_the_native_body_rules_read_it(self):
-        out = self.dir / "claims-out.md"
-        result = self.run_shim("--body-file", "-", "--title", "T", "--claims-out", str(out), stdin="Body.\n\nPlane: AGENT-12\n")
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self.lines("plane"), ["exists AGENT-12"])
-        self.assertEqual(out.read_text(), "Body.\n\nPlane: AGENT-12\n", "the second reader (the native rules, which copy the body to --claims-out) got the whole buffered body, not an emptied stdin")
-        self.assertEqual(self.lines("order"), [], "no coordinator check started")
-        self.assertEqual([p for p in os.listdir(tempfile.gettempdir()) if p.startswith("pr-body-check-stdin.") and (Path(tempfile.gettempdir()) / p).stat().st_mtime > self.dir.stat().st_mtime - 5], [],
-                         "the buffer is removed")
-        self.refused(self.run_shim("--body-file=-", stdin="Body.\n"), 1, "key-missing")
+    def test_the_body_can_come_from_stdin(self):
+        for form in (("--body-file", "-"), ("--body-file=-",)):
+            result = self.run_shim(*form, "--title", "T", stdin="Body.\n\nPlane: AGENT-12\n")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual((self.lines("plane"), self.lines("order")), (["exists AGENT-12"], []), "no coordinator check started")
+            self.refused(self.run_shim(*form, stdin="Body.\n"), 1, "key-missing")
 
     def test_the_gate_runs_before_public_text_and_the_coordinator_check(self):
         self.set_pr(pr(body="no key"))
@@ -445,17 +441,12 @@ class CoordinatorAbsent(Gate):
         self.set_pr(pr(body="Plane: AGENT-12\n"), rollup)
         return self.run_shim("cartwmic/dotfiles", "12", *args, **kw)
 
-    def test_the_merge_form_runs_the_native_rules_names_the_ones_it_did_not_run_and_still_reads_threads(self):
+    def test_the_merge_form_checks_the_heads_runs_and_then_reads_threads(self):
         result = self.merge()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("native rules only", result.stderr)
-        self.assertIn("rules not run", result.stderr)
-        self.assertIn("known-limits-record", result.stderr)
-        self.assertNotIn("ledger", result.stderr)
         self.assertEqual([x for x in self.lines("order") if x.startswith("node")], [])
         self.assertEqual(self.lines("order")[-1], "ci-main-status --threads cartwmic/dotfiles 12", "the thread check still runs last")
-        degraded = [r for r in self.rows() if r["mode"] == "degraded"]
-        self.assertEqual((degraded[0]["outcome"], degraded[0]["lost"] > 0), ("degraded", True))
+        self.assertEqual([(r["mode"], r["outcome"]) for r in self.rows()], [("gate", "ok"), ("degraded", "degraded")])
 
     def test_real_retry_through_the_shared_cli_and_missing_id_refusal(self):
         api = json.loads((ROOT / "tests/t3-workflows/fixtures/ci-retry.json").read_text())
@@ -545,19 +536,6 @@ class CoordinatorAbsent(Gate):
         self.set_pr(pr(body="Plane: AGENT-12\n"), [])
         self.assertEqual(self.run_shim("cartwmic/dotfiles", "12", "--skip-intent-review").returncode, 0)
         self.assertEqual(self.run_shim("--body-file", self.body_file("Plane: AGENT-12\n")).returncode, 0)
-
-    def test_claims_out_for_pr_open_gets_the_body_and_a_raw_claim_token_is_refused(self):
-        out = self.dir / "rendered.md"
-        body = self.body_file("Body text.\n\nPlane: AGENT-12\n")
-        self.assertEqual(self.run_shim("--body-file", body, "--claims-out", str(out), "--repo", "cartwmic/dotfiles").returncode, 0)
-        self.assertEqual(out.read_text(), "Body text.\n\nPlane: AGENT-12\n")
-        token = "{" + "{claim:ran-1}" + "}"
-        result = self.run_shim("--body-file", self.body_file("Plane: AGENT-12\nProof: %s\n" % token), "--claims-out", str(self.dir / "o2.md"))
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("claim token", result.stderr)
-        self.assertIn("Write the evidence in plain text", result.stderr)
-        self.assertNotIn("git/coordinator", result.stderr, "the refusal no longer sends the writer to restore the legacy checkout")
-        self.assertFalse((self.dir / "o2.md").exists())
 
     def test_an_explicit_coordinator_repo_is_not_read_on_personal(self):
         result = self.run_shim("cartwmic/dotfiles", "12", env_extra={"COORDINATOR_REPO": str(self.dir / "nope")})

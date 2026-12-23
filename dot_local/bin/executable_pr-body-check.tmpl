@@ -37,21 +37,6 @@ pbc_profile=$(cat "$HOME/.local/share/agent-harness/hooks/profile" 2>/dev/null) 
 pbc_helper="$HOME/.local/share/agent-harness/hooks/pr_plane_key.py"
 [ -f "$pbc_helper" ] || exec agent-refuse pr-body-check helper-missing 127 "$pbc_helper is missing (it ships with the dotfiles on personal): apply them"
 command -v python3 >/dev/null 2>&1 || exec agent-refuse pr-body-check helper-missing 127 "python3 is not on PATH: the Plane gate cannot run"
-# `--body-file -` reads the body from stdin, which the gate and the coordinator check would both need: buffer it in a temp file once and give both the file.
-pbc_tmp=
-trap 'rm -f "$pbc_tmp"' EXIT
-n=$#; prev=
-while [ "$n" -gt 0 ]; do
-  a=$1; shift; n=$((n - 1)); was=$a
-  if [ "$a" = --body-file=- ] || { [ "$a" = - ] && [ "$prev" = --body-file ]; }; then
-    if [ -z "$pbc_tmp" ]; then
-      pbc_tmp=$(mktemp "${TMPDIR:-/tmp}/pr-body-check-stdin.XXXXXX") && cat > "$pbc_tmp" || exec agent-refuse pr-body-check stdin-unreadable 2 "cannot buffer the body read from stdin"
-    fi
-    case "$a" in --body-file=-) a=--body-file=$pbc_tmp ;; *) a=$pbc_tmp ;; esac
-  fi
-  prev=$was
-  set -- "$@" "$a"
-done
 python3 "$pbc_helper" gate "$@" || exit $?
 {{- end }}
 # The merge form also reads the title, the description and the commit messages of the PR for private details (public-text-check, docs/public-text-check.md): they are what a squash merge
@@ -63,11 +48,10 @@ if [ "$merge_form" = 1 ]; then
 fi
 {{- if eq .profile "personal" }}
 # Personal profile only (the work render below holds none of this, and keeps the comments above for its own checkout): the coordinator's pr-body-check.ts is never run here. The legacy coordinator
-# checkout, COORDINATOR_REPO and the coordinator-instance file are not read. The merge form runs the shared GitHub verifier with Node. What runs is pr_plane_key.py degraded (the name is
-# kept for the log's mode field): raw claim tokens are refused, --claims-out for pr-open gets the body, the merge form needs the head's own check runs complete and green, and it prints the rules it
-# did not run (LOST, in the helper). Then, in the merge form, the thread check. The Plane key gate and public-text above ran before it (docs/gate-coverage.md).
-python3 "$pbc_helper" degraded "$@" || exit $?
+# checkout, COORDINATOR_REPO and the coordinator-instance file are not read. The merge form also needs the head's own check runs complete and green (pr_plane_key.py degraded, which runs the
+# shared GitHub verifier with Node; the name is kept for the log's mode field), then no open review thread. The Plane key gate and public-text above ran before it (docs/gate-coverage.md).
 [ "$merge_form" = 1 ] || exit 0
+python3 "$pbc_helper" degraded "$@" || exit $?
 exec ci-main-status --threads "$1" "$2"
 {{- else }}
 # The coordinator checkout: COORDINATOR_REPO, else line 1 of ~/.local/share/agent-harness/coordinator-instance (chezmoi renders it per profile: personal

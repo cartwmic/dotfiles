@@ -22,10 +22,15 @@
 # `pr-body-check --body-file COPY --base origin/BASE --title T` (the title is passed so the check reads it for task ids, coordinator#1605; the same check, on the same branch commits and diff, the hook's own form runs), and only if that
 # passes is the branch pushed (when it has no upstream, or is ahead of it) and `gh pr create` run on the same copy. Edit: the same check on the copy (`pr-body-check --body-file COPY`, plus `--title T` when --title is given, as the hook's edit form), then
 # the PR's state is read through `gh api`: a merged or closed PR is refused, so its description is never overwritten. An open PR is PATCHed through `gh api` (`gh pr edit` fails on the agent host).
+{{- if eq .profile "personal" }}
+# The body file is posted as it is written. Create keeps a copy as `body.src.md` beside the PR's agent record (`pr-record src-path REPO#N` prints where), and an edit renews the copy a PR has:
+# `disposition-check` searches it for a phrase a review asked to remove. Create cannot write it until the PR has a number: if that write fails the PR exists, and the last line of stderr says where it must go.
+{{- else }}
 # The claims form (rule proof-rendered, coordinator scripts/pr-proof-rendered.ts): the body file is the description SOURCE. Its Proven section holds `{{ "{{" }}claim:ID}}` tokens and nothing else (each made by `claims ran --expect-exit N -- <cmd>`, `claims read ...` or `claims none <why>`), and
 # `pr-body-check --claims-out` expands the tokens: the expansion, checked by every rule, is what is posted, and the source is kept as `body.src.md` beside the PR's agent record (`pr-record src-path REPO#N` prints where), so the merge check can compare the two.
 # Create always uses it. Edit uses it when the PR already has a body.src.md or the body file holds a token; any other edit is the plain check, so a PR opened before the claims form is not held to it. Create cannot write body.src.md until the PR has a number: if that
 # write fails the PR exists, and the last line of stderr says so and where the source must go.
+{{- end }}
 # --repo defaults to {{ if eq .profile "personal" }}the repository of the approved request, else {{ end }}the origin of the current directory (stderr names the repo it took), --base to the repo's default branch, --head to the current branch. Prints the PR URL; with `pr-record` on PATH it also prints where the PR's agent record goes and the `pr-body-check <repo> <pr> --skip-intent-review` to run once the record is written (the create-time `--body-file` check does not read it).
 # Create pushes the branch of THIS directory, so it refuses (exit 2, before the body check and any push) when this directory's origin is not --repo, naming both: a PR for one repo is never opened from another repo's checkout.
 # Log: every run, created, edited, refused or failed, appends one JSON line to ${XDG_STATE_HOME:-~/.local/state}/pr-open/log.jsonl, written from the EXIT trap so no exit path skips it:
@@ -239,15 +244,20 @@ write_src() { # write_src NUMBER: keep the source of the PR just created or edit
     return 0
   fi
   { mkdir -p "$(dirname "$src")" && cat "$copy" > "$src"; } ||
-    fail 2 "$repo#$1 was opened, but its description source could not be written (pr-record src-path says: '${src:-nothing}'): save the body file you gave pr-open as the file \`pr-record src-path $repo#$1\` prints, or the merge check refuses the PR"
+    fail 2 "$repo#$1 was opened, but its description source could not be written (pr-record src-path says: '${src:-nothing}'): save the body file you gave pr-open as the file \`pr-record src-path $repo#$1\` prints{{ if ne .profile "personal" }}, or the merge check refuses the PR{{ end }}"
 }
 
 if [ -n "$edit" ]; then
-{{- if ne .profile "personal" }}
+{{- if eq .profile "personal" }}
+  set -- pr-body-check --repo "$repo" --body-file "$copy"
+  [ -z "$title" ] || set -- "$@" --title "$title"
+  check "$@"
+  state_guard
+  post=$copy
+{{- else }}
   record=
   if command -v pr-record >/dev/null 2>&1; then record=$(pr-record path "$repo#$edit" 2>/dev/null) || record=; fi
   if [ -n "$record" ] && [ -f "$record" ]; then limits_check "nothing was changed" --record "$record"; else limits_check "nothing was changed" --record-pending; fi
-{{- end }}
   # An edit uses the claims form when the PR already has a description source, or the body file holds a claim token (that is how a PR opened any other way is brought into it).
   claims=0
   existing=$(src_path "$edit") || existing=
@@ -265,12 +275,18 @@ if [ -n "$edit" ]; then
     state_guard
     post=$copy
   fi
+{{- end }}
   if [ -n "$title" ]; then public_check --title "$title" --file "body=$post"; else public_check --file "body=$post"; fi
   set -- api -X PATCH "repos/$repo/pulls/$edit" -F "body=@$post" --jq .html_url
   [ -z "$title" ] || set -- "$@" -f "title=$title"
   out=$(gh "$@") || fail 2 "gh api could not update the description of $repo#$edit"
   printf '%s\n' "$out"
+{{- if eq .profile "personal" }}
+  kept=$(src_path "$edit") || kept=
+  if [ -n "$kept" ] && [ -f "$kept" ]; then write_src "$edit"; fi
+{{- else }}
   [ "$claims" = 0 ] || write_src "$edit"
+{{- end }}
   exit 0
 fi
 
@@ -288,19 +304,25 @@ if [ -z "$base" ]; then
 fi
 [ "$head" != "$base" ] || fail 2 "the branch '$head' is the base branch: check out a feature branch first"
 
-{{ if ne .profile "personal" -}}
+{{ if eq .profile "personal" -}}
+if git rev-parse --verify -q "refs/remotes/origin/$base" >/dev/null; then
+  check pr-body-check --repo "$repo" --body-file "$copy" --base "origin/$base" --title "$title"
+else
+  check pr-body-check --repo "$repo" --body-file "$copy" --base "$base" --title "$title"
+fi
+{{- else -}}
 limits_check "nothing was created" --record-pending   # a PR that is not open has no number, so no record yet
-{{ end -}}
 # The body file is the description source: the check expands its claim tokens into $rendered, and $rendered is what is posted.
 if git rev-parse --verify -q "refs/remotes/origin/$base" >/dev/null; then
   check pr-body-check --repo "$repo" --body-file "$copy" --claims-out "$rendered" --base "origin/$base" --title "$title"
 else
   check pr-body-check --repo "$repo" --body-file "$copy" --claims-out "$rendered" --base "$base" --title "$title"
 fi
+{{- end }}
 
-# The title, the rendered description and the messages of the branch's commits (a squash merge puts them on the main branch) are read before anything is pushed.
+# The title, the {{ if ne .profile "personal" }}rendered {{ end }}description and the messages of the branch's commits (a squash merge puts them on the main branch) are read before anything is pushed.
 if git rev-parse --verify -q "refs/remotes/origin/$base" >/dev/null; then range="origin/$base..HEAD"; else range="$base..HEAD"; fi
-public_check --title "$title" --file "body=$rendered" --commits "$range"
+public_check --title "$title" --file "body=${{ if eq .profile "personal" }}copy{{ else }}rendered{{ end }}" --commits "$range"
 
 # The branch's own upstream (origin/<head>) is pushed when it is ahead. A branch cut from origin/main tracks origin/main, so any other upstream is replaced.
 upstream=$(git rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null) || upstream=
@@ -312,7 +334,7 @@ else
   git push -q -u origin "HEAD:refs/heads/$head" || fail 2 "git push -u origin $head failed"
 fi
 
-set -- pr create --repo "$repo" --base "$base" --head "$head" --title "$title" --body-file "$rendered"
+set -- pr create --repo "$repo" --base "$base" --head "$head" --title "$title" --body-file "${{ if eq .profile "personal" }}copy{{ else }}rendered{{ end }}"
 [ "$draft" = 0 ] || set -- "$@" --draft
 out=$(gh "$@") || fail 2 "gh pr create failed"
 pr_url=$(printf '%s\n' "$out" | grep -E 'https://[^ ]+/pull/[0-9]+' | tail -n 1) || pr_url=
