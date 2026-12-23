@@ -19,6 +19,7 @@ import { deliverNotice } from "../../.local/share/agent-harness/workflow_clients
 export { scheduleApproval };
 
 const { workflow, step, agent, daily, every } = T3;
+const appendRealLog = appendWorkflowLog;
 
 // Every steward asks the owner through `askOwner` (workflow_clients/ask-owner.ts): a notice to the Coordinator thread first, then the card. A bare T3 `ask` is refused by tests/t3-workflows/test_ask_owner.py.
 // The thread id is resolved the first time it is needed (an ask or a failed end), never on a routine run, so a healthy scan sends nothing. With no thread id the run still goes on: the notice is
@@ -215,8 +216,8 @@ export function replayReport(checks: ReplayCheck[], { later, without }: ReplayLi
   return { top, rest, finding: checks.length === 0 || bad.length > 0 };
 }
 // Exit 0 of review-intent is the only pass. --skip-record-check: its exit code then says one thing, whether the approved request can be read and verified. The checks it leaves out judge a PR before its merge or start a model.
-async function intentReplay(): Promise<PrecheckResult> {
-  const runTool = (bin: string, args: string[], timeout: number) => runCommandResult(bin, args, { timeout, env: { ...process.env, PATH: checkPath(), GH_CALLER: "steward-retro-intent-replay" } });
+async function intentReplay(env: Record<string, string>): Promise<PrecheckResult> {
+  const runTool = (bin: string, args: string[], timeout: number) => runCommandResult(bin, args, { timeout, env: { ...process.env, PATH: checkPath(), GH_CALLER: "steward-retro-intent-replay", ...env } });
   const why = (r: { code: number; stderr: string; timedOut: boolean }) => (r.timedOut ? "it ran out of time" : `exit ${r.code}: ${r.stderr.trim().replace(/\s+/g, " ").slice(0, 300) || "no message"}`);
   const since = Date.now() - 7 * DAY_MS;
   const search = `q=user:cartwmic is:pr is:merged merged:>=${new Date(since).toISOString().slice(0, 10)}`;
@@ -253,7 +254,7 @@ const HelperReturns = Schema.Struct({
   why: Schema.String,
 });
 // The list says which computers; T3 starts one helper on each, side by side, and stops it at the time limit. One that cannot be reached is an answer here, not a stopped run. A list or a settings file that cannot be read gives `failed`.
-function* readComputers(name: string, reads: NonNullable<StewardSpec["reads"]>) {
+function* readComputers(name: string, reads: NonNullable<StewardSpec["reads"]>, isMonday: () => boolean, appendLog: typeof appendWorkflowLog) {
   const setUp = yield* step(
     "read-computer-list",
     { returns: Schema.Struct({ failed: Schema.String, here: Schema.String, days: Schema.Number, program: Schema.String, computersJson: Schema.String }) },
@@ -263,10 +264,10 @@ function* readComputers(name: string, reads: NonNullable<StewardSpec["reads"]>) 
         const scout = loadSeatModels().scout;
         const computers = listed.map((c) => ({ ...c, label: c.model ? `${c.model.model} in ${c.model.instanceId}` : scout.label, model: c.model ?? modelOf(scout) }));
         const program = fs.readFileSync(path.join(stewardChecksDir(), "count_days.py"), "utf8");
-        return { failed: "", here: stewardHostname(), days: reads === "day" && new Date().getDay() !== 1 ? 1 : 7, program, computersJson: JSON.stringify(computers) };
+        return { failed: "", here: stewardHostname(), days: reads === "day" && !isMonday() ? 1 : 7, program, computersJson: JSON.stringify(computers) };
       } catch (err) {
         const failed = String((err as Error).message ?? err).slice(0, 240);
-        appendWorkflowLog(name, "config-failed", failed);
+        appendLog(name, "config-failed", failed);
         return { failed, here: "", days: 0, program: "", computersJson: "[]" };
       }
     }),
@@ -293,6 +294,31 @@ function* readComputers(name: string, reads: NonNullable<StewardSpec["reads"]>) 
   return { failed, here, readings };
 }
 
+// ---- a try-out of a look-back job: `t3 workflow start <job> --input '{"tryOut":true}' --key <key>` ----
+
+// One whole run at any time, on the job's own computer. Its rows and its report stay in a folder of its own, and it tells nobody. `monday`: the Monday version of a job that has one.
+interface TryOut {
+  monday: boolean;
+}
+const tryOutDir = () => skillStateDir("look-back-try-out");
+// The input of a run. The schedule's own input, or none, is the real run. Any other input than exactly a try-out is an error, so a mistyped one never becomes a real run.
+function tryOutOf(spec: StewardSpec, input: Record<string, unknown>): TryOut | undefined {
+  const keys = Object.keys(input);
+  if (keys.every((k) => k === "scheduledAt")) return undefined;
+  const known = spec.mondayTask ? ["tryOut", "monday"] : ["tryOut"];
+  if (!keys.includes("tryOut") || keys.some((k) => !known.includes(k) || input[k] !== true)) throw new Error(`a try-out of this job takes ${known.map((k) => `"${k}": true`).join(" and ")}, and nothing else; nothing was started`);
+  return { monday: input.monday === true };
+}
+const appendTryOutLog: typeof appendWorkflowLog = (name, outcome, detail = "", extra = {}, detailMax = 240) => {
+  fs.mkdirSync(tryOutDir(), { recursive: true });
+  fs.appendFileSync(path.join(tryOutDir(), "runs.jsonl"), JSON.stringify({ utc: new Date().toISOString(), workflow: name, action: "try-out", outcome, detail: detail.slice(0, detailMax), ...extra }) + "\n");
+};
+// `limited`: a check keeps the thread read-only (hooks/caller_limits.py). It does not for the Monday check, which starts reviewers.
+const tryOutRule = (limited: boolean) =>
+  "This is a try-out, and this part goes before anything above that says otherwise. Stopped by code: this workflow sends no card, notice or message for this run, and writes its result only to a log for try-outs" +
+  (limited ? ", and a check keeps you read-only. Asked of you as well: " : ". Only asked of you, nothing stops you: ") +
+  "publish no page, write no comment, send no message, change nothing, and tell the same to every agent you start. Put the full text of what you would have published in your reply.";
+
 interface StewardSpec {
   name: string;
   // The key in steward-threads.json. Schedules of one family share it (one durable thread), so they must fire at different times; a schedule that can fire alongside another gets its own.
@@ -311,6 +337,8 @@ interface StewardSpec {
   precheck?: Precheck;
   // The job also covers the computers of `look_back_computers` in schedule-approvals.yaml. `day`: a helper counts the last day there (on Mondays the last 7) and names mistakes that repeat. `week`: it only counts, the last 7 days.
   reads?: "day" | "week";
+  // It can be tried out (TryOut).
+  tryOut?: true;
   // `coordinator`: a reply that is not HEALTHY goes to the Coordinator thread as one plain message (`sendToThread`) and opens no card. `deliverHeader` starts the message (default `<name>:`).
   deliver?: "coordinator";
   deliverHeader?: string;
@@ -502,6 +530,7 @@ const STEWARDS: StewardSpec[] = [
     timeout: "20 minutes",
     project: SCRATCH_PROJECT,
     reads: "day",
+    tryOut: true,
     task:
       "Daily retro of today's agent work: find recurring mistakes and friction (the same correction twice, repeated review findings, failed or stalled runs) " +
       "from ~/.local/state/agent-ops/*.jsonl and today's session records, and from the retro repo ~/git/retro when it has anything newer (its entry point is ~/git/retro/src/retro-cli/main.ts). Read-only: change nothing. " +
@@ -517,6 +546,7 @@ const STEWARDS: StewardSpec[] = [
     weekday: 1,
     project: SCRATCH_PROJECT,
     reads: "week",
+    tryOut: true,
     // Runs the weekly report and logs the page URL. It never wakes a model, as the legacy mistakes-weekly check never woke the lead; the task is only used if a later change makes the check wake.
     precheck: { kind: "mistakes-report", timeoutMs: 15 * 60_000 },
     task: `Read the weekly mistakes report named below and report the patterns that repeat. ${SCOUT_RULE} Reply NONE if there is nothing new.`,
@@ -529,6 +559,7 @@ const STEWARDS: StewardSpec[] = [
     timeout: "60 minutes",
     project: SCRATCH_PROJECT,
     precheck: { kind: "intent-replay" },
+    tryOut: true,
     task:
       "Weekly intent replay (Mondays): find merged PRs that depart from what the owner approved. This workflow has picked the PRs and run `review-intent` on each; the check output below has each PR with its Owner intent block. Do not pick other PRs, and do not run `review-intent` yourself. " +
       "For each PR in the check output, run one fresh Opus reviewer on its merged head against its block. " +
@@ -597,18 +628,22 @@ interface PrecheckResult {
 
 
 // `computers`: which computers were read, for a report that says it at its top. `readings`: their numbers, for its tables.
-async function runPrecheck(spec: StewardSpec, computers: string, readings: Reading[]): Promise<PrecheckResult> {
+async function runPrecheck(spec: StewardSpec, computers: string, readings: Reading[], tryOut?: TryOut): Promise<PrecheckResult> {
   const pre = spec.precheck!;
   const now = new Date();
   const runId = pre.kind === "steward-check" || pre.kind === "skill-script" ? now.getTime() : 0;
   const fail = (detail: string): PrecheckResult => ({ status: pre.kind === "steward-check" && pre.optional ? "unavailable" : "failed", text: "", detail: detail.slice(0, 240), runId });
-  if (pre.kind === "intent-replay") return intentReplay();
+  if (pre.kind === "intent-replay") return intentReplay(tryOut ? { AGENT_HARNESS_GUARD_LOG: path.join(tryOutDir(), "guard.jsonl") } : {});
   if (pre.kind === "mistakes-report") {
     const bin = process.env.STEWARD_MISTAKES_REPORT_BIN || path.join(os.homedir(), ".local/bin/mistakes-report");
     if (!fs.existsSync(bin)) return fail(`mistakes-report is not installed (${bin})`);
-    const r = await runCommandResult(bin, ["--computers", computers, "--others", JSON.stringify(readings.map(({ name, notRead, counts }) => ({ name, notRead, counts })))], { timeout: pre.timeoutMs, env: { ...process.env, PATH: checkPath() } });
+    const own = path.join(tryOutDir(), "mistakes-report");
+    if (tryOut && fs.existsSync(skillStateDir("mistakes-report"))) fs.cpSync(skillStateDir("mistakes-report"), own, { recursive: true }); // it compares with the saved weeks
+    const r = await runCommandResult(bin, ["--computers", computers, "--others", JSON.stringify(readings.map(({ name, notRead, counts }) => ({ name, notRead, counts }))), ...(tryOut ? ["--no-publish", "--state-dir", own] : [])], { timeout: pre.timeoutMs, env: { ...process.env, PATH: checkPath() } });
     if (r.code !== 0) return fail(lastLineOf(r.stderr) || `mistakes-report exited ${r.code}`);
     const url = lastLineOf(r.stdout);
+    const page = path.join(own, "page.html");
+    if (tryOut) return url === `page written to ${page}` ? { status: "quiet", text: "", detail: page, runId } : fail("mistakes-report did not say that it only wrote the page");
     if (!/^https?:\/\/\S+$/.test(url)) return fail("mistakes-report printed no page URL (its last line was not one)");
     return { status: "quiet", text: "", detail: url, runId };
   }
@@ -676,17 +711,27 @@ for (const spec of STEWARDS) {
     spec.name,
     {
       version: 1,
-      payload: Schema.Struct({}),
+      // A record keeps the fields it does not know, so tryOutOf sees them; T3 drops them from a struct.
+      payload: spec.tryOut ? Schema.Record(Schema.String, Schema.Unknown) : Schema.Struct({}),
       returns: Schema.Struct({ outcome: Schema.String, summary: Schema.String }),
       triggers: [spec.trigger],
     },
-    Effect.fn(function* () {
+    Effect.fn(function* (payload: Record<string, unknown>) {
+      let tryOut: TryOut | undefined;
+      try {
+        tryOut = spec.tryOut && tryOutOf(spec, payload);
+      } catch (err) {
+        return { outcome: "bad-input", summary: (err as Error).message };
+      }
+      // Every row of this run goes through this name, so no row of a try-out can reach the real log.
+      const appendWorkflowLog = tryOut ? appendTryOutLog : appendRealLog;
+      const isMonday = () => (tryOut ? tryOut.monday : new Date().getDay() === 1);
       // Per run, never shared between runs: a thread id cached in the module would outlive a replaced id.
       const getOwner = ownerGetter(helpers, spec.name);
       // Every way the run can end goes through here: a failure is told to the Coordinator thread, a routine end sends nothing.
       const end = (result: { outcome: string; summary: string }) =>
         Effect.gen(function* () {
-          if (isNoticeOutcome(result.outcome)) yield* helpers.notifyRunEnd(yield* getOwner(), { outcome: result.outcome, summary: result.summary });
+          if (!tryOut && isNoticeOutcome(result.outcome)) yield* helpers.notifyRunEnd(yield* getOwner(), { outcome: result.outcome, summary: result.summary });
           return result;
         });
       const gate = yield* step(
@@ -703,7 +748,7 @@ for (const spec of STEWARDS) {
       }
 
       // A weekday- or interval-gated steward fires daily and decides here; the skip is logged, so the watchdog still sees the daily row.
-      if (spec.weekday !== undefined || spec.minDaysSinceLastRun !== undefined) {
+      if (!tryOut && (spec.weekday !== undefined || spec.minDaysSinceLastRun !== undefined)) {
         const due = yield* step(
           "check-due",
           { returns: Schema.Struct({ due: Schema.Boolean, outcome: Schema.String, detail: Schema.String }) },
@@ -730,7 +775,7 @@ for (const spec of STEWARDS) {
       let ownReport: RunReport | undefined; // see RunReport
       let readings: Reading[] = [];
       if (spec.reads) {
-        const others = yield* readComputers(spec.name, spec.reads);
+        const others = yield* readComputers(spec.name, spec.reads, isMonday, appendWorkflowLog);
         if (others.failed) return yield* end({ outcome: "config-failed", summary: others.failed });
         readings = others.readings;
         ownReport = computersReport(others.here, readings);
@@ -744,7 +789,7 @@ for (const spec of STEWARDS) {
           "run-precheck",
           { returns: Schema.Struct({ status: Schema.String, text: Schema.String, detail: Schema.String, runId: Schema.Number, report: Schema.optionalKey(Schema.Struct({ top: Schema.String, rest: Schema.String, finding: Schema.Boolean })) }) },
           Effect.gen(function* () {
-            const r = yield* Effect.promise(() => runPrecheck(spec, ownReport?.top ?? "", readings));
+            const r = yield* Effect.promise(() => runPrecheck(spec, ownReport?.top ?? "", readings, tryOut));
             const withRun = r.runId ? { ...runExtra, run_id: r.runId } : runExtra;
             if (r.status === "failed") appendWorkflowLog(spec.name, "precheck-failed", r.detail, withRun);
             else if (r.status === "unavailable") appendWorkflowLog(spec.name, "precheck-unavailable", r.detail, withRun);
@@ -775,9 +820,9 @@ for (const spec of STEWARDS) {
             if (seat === "scout" && !["claude", "antigravity"].includes(harnessOfInstance(seatEntry.instanceId) ?? "")) {
               throw new Error(`the model row for read-only jobs (scout) points to ${seatEntry.instanceId}, where nothing keeps a read-only job read-only: use a Claude or Antigravity instance`);
             }
-            const rawId = readStewardThreads()[spec.threadKey];
+            const rawId = tryOut ? "" : readStewardThreads()[spec.threadKey]; // a try-out has a new thread, and does not save it
             const threadId = typeof rawId === "string" ? rawId.trim() : "";
-            return { ok: true, detail: "", scoutJson: JSON.stringify(modelOf(seatEntry)), label: seatEntry.label, threadId, monday: new Date().getDay() === 1 };
+            return { ok: true, detail: "", scoutJson: JSON.stringify(modelOf(seatEntry)), label: seatEntry.label, threadId, monday: isMonday() };
           } catch (err) {
             const detail = String((err as Error).message ?? err).slice(0, 240);
             appendWorkflowLog(spec.name, "config-failed", detail, runExtra);
@@ -796,8 +841,8 @@ for (const spec of STEWARDS) {
       const reportLine = `If something blocks or hampers you and you can still go on (a tool fails, this brief is wrong, a limit is too tight, access is missing), run \`agent-report ${shq(spec.name)} 'run-steward' ${seat} "one line"\`, then keep working. Whatever it prints, carry on; do not stop or ask. Nothing answers it; it is read later.`;
       // Scout is a model setting with no role file, so the brief itself carries the standing rules of a daily read.
       const dailyRule = seatTitle === "Scout" ? "This is one thread, continued on every run: read your earlier turns first and report only what changed. Give the source of every number.\n" : "";
-      const brief = `Seat: ${seatTitle} — ${loaded.label}\n${dailyRule}${spec.task}${loaded.monday && spec.mondayTask ? ` ${spec.mondayTask}` : ""}\n\n${reportLine}${readings.length ? `\n\n${computersBrief(readings)}` : ""}${checkText ? `\n\nCheck output:\n${checkText}` : ""}`;
-      const fresh = { project: spec.project, model: seatModel, title: spec.name, brief, timeout: turnTimeout };
+      const brief = `Seat: ${seatTitle} — ${loaded.label}\n${dailyRule}${spec.task}${loaded.monday && spec.mondayTask ? ` ${spec.mondayTask}` : ""}${tryOut ? `\n\n${tryOutRule(seat === "scout")}` : ""}\n\n${reportLine}${readings.length ? `\n\n${computersBrief(readings)}` : ""}${checkText ? `\n\nCheck output:\n${checkText}` : ""}`;
+      const fresh = { project: spec.project, model: seatModel, title: tryOut ? `${spec.name} (try-out)` : spec.name, brief, timeout: turnTimeout };
 
       // Continue the saved thread.
       // - If the turn failed on a live thread (`reused.thread` is attached, e.g. turn timeout or transient provider error),
@@ -854,7 +899,7 @@ for (const spec of STEWARDS) {
         "save-steward-thread",
         { returns: Schema.Struct({ saved: Schema.Boolean }) },
         Effect.gen(function* () {
-          if (!threadId || threadId === loaded.threadId) return { saved: false };
+          if (tryOut || !threadId || threadId === loaded.threadId) return { saved: false };
           const saved = saveStewardThread(spec.threadKey, threadId);
           if (saved) appendWorkflowLog(spec.name, "thread-saved", `key=${spec.threadKey} thread=${threadId}`, { ...runExtra, threadKey: spec.threadKey, threadId });
           return { saved };
@@ -945,6 +990,7 @@ for (const spec of STEWARDS) {
             return { ok: true };
           }),
         );
+        if (tryOut) return { outcome: "flagged", summary: summaryOf(reply) };
         // `deliver: "coordinator"`: one plain message to the Coordinator thread, no card. The send and the ack are two journaled steps, so a replay after a crash between them runs only the ack and never sends twice.
         // A failed send returns directly: `end()` would send a second notice to the thread whose send just failed (the watchdog alerts on the `-failed` outcome).
         if (spec.deliver === "coordinator") {

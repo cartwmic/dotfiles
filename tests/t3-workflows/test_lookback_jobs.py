@@ -314,6 +314,112 @@ console.log(JSON.stringify({ ok: true }));
 });
 """
 
+# A try-out (`t3 workflow start <job> --input '{"tryOut":true}'`): the same run, but nothing of it reaches the real log, the owner, the coordinator, the saved threads or the page.
+TRY_OUT = r"""
+runScenario(async () => {
+process.env.STEWARD_HOSTNAME = 'omarchy';
+const [RETRO, REPORT, REPLAY] = ['steward-retro', 'steward-retro-mistakes-report', 'steward-retro-intent-replay'];
+const day = (n) => { Date.prototype.getDay = () => n; };
+day(3);
+replayStandIns();
+const realLog = path.join(tmpState, 'agent-ops', 'workflows.jsonl');
+const own = path.join(tmpState, 'look-back-try-out');
+const ownLog = path.join(own, 'runs.jsonl');
+const threads = process.env.STEWARD_THREADS_PATH;
+fs.writeFileSync(threads, '{"steward-retro":"daily","steward-retro-lead":"lead"}');
+const read = (file) => (fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '');
+const run = async (name, payload, reply = 'NONE') => {
+  for (const f of [realLog, ownLog, t3SendLog]) fs.rmSync(f, { force: true });
+  asks.length = 0;
+  script.reply = () => reply;
+  const { result, calls } = await runAsync(name, payload);
+  return { ...result, calls, model: calls.find((c) => c.name.startsWith('run-steward'))?.opts, rows: read(ownLog).trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) };
+};
+const tryOut = async (name, reply, input = { tryOut: true }) => {
+  const r = await run(name, input, reply);
+  same([read(realLog), asks.length, sends().length], ['', 0, 0], `${name}: no row in the real log, no card, no message (${r.outcome})`);
+  same(read(threads), '{"steward-retro":"daily","steward-retro-lead":"lead"}', `${name}: the saved threads stay`);
+  if (r.rows.length !== 1 || r.rows[0].outcome !== (r.outcome === 'failed' ? 'turn-failed' : r.outcome) || r.rows[0].workflow !== name) fail(`${name}: one row in its own log: ${JSON.stringify([r.outcome, r.rows])}`);
+  if (r.model && (r.model.thread || !r.model.title.includes('try-out') || !r.model.brief.includes('This is a try-out'))) fail(`${name}: a new thread that knows it: ${JSON.stringify(r.model).slice(0, 400)}`);
+  return r;
+};
+const days = (r) => [...new Set(r.calls.filter((c) => c.opts.environment).map((c) => /count_days\.py (\d)`/.exec(c.opts.brief)[1]))].join();
+
+// the daily look-back: the same helpers; a finding and an all-clear; the Monday version only when it is asked for
+let r = await tryOut(RETRO, 'a pattern');
+same([r.outcome, r.rows[0].detail, r.rows[0].read.length, r.calls.length, days(r), r.model.brief.includes('It is Monday'), r.model.brief.includes('a check keeps you read-only')], ['flagged', r.summary, 5, 5, '1', false, true], 'a finding');
+same((await tryOut(RETRO)).outcome, 'healthy', 'an all-clear');
+r = await tryOut(RETRO, 'NONE', { tryOut: true, monday: true });
+same([days(r), r.model.brief.includes('It is Monday')], ['7', true], 'the Monday version, on a Wednesday');
+day(1);
+same(days(await tryOut(RETRO)), '1', 'on a Monday too, only when it is asked for');
+day(3);
+
+// what goes wrong is told to nobody
+script.fails = (name) => (name === 'read-spotify-steward' ? 'it is off' : null);
+same((await tryOut(RETRO)).outcome, 'flagged', 'one computer not read');
+script.fails = (name) => (name.startsWith('run-steward') ? 'it broke' : null);
+same((await tryOut(RETRO)).outcome, 'failed', 'the model fails');
+script.fails = () => null;
+const cfg = path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml');
+const shipped = fs.readFileSync(cfg, 'utf8');
+fs.writeFileSync(cfg, shipped.replace('look_back_computers:', 'look_back_computers:\n  - broken'));
+same((await tryOut(RETRO)).outcome, 'config-failed', 'a broken list');
+fs.writeFileSync(cfg, shipped);
+
+// the report, on a Wednesday: not published, in a folder of its own that starts with the saved weeks
+const realState = path.join(tmpState, 'mistakes-report');
+fs.mkdirSync(path.join(realState, 'snapshots'), { recursive: true });
+fs.writeFileSync(path.join(realState, 'snapshots', 'week.json'), '{}');
+const page = path.join(own, 'mistakes-report', 'page.html');
+const args = path.join(tmpRoot, 'report-args');
+process.env.STEWARD_MISTAKES_REPORT_BIN = fakeBin('try-report', `echo "$*" > '${args}'\nfor last; do :; done\nls "$last/snapshots" >> '${args}'\necho page > "$last/page.html"\necho "page written to $last/page.html"`);
+r = await tryOut(REPORT);
+same([r.outcome, r.rows[0].detail, read(page)], ['precheck-quiet', page, 'page\n'], 'the row names the page file');
+if (!read(args).endsWith(` --no-publish --state-dir ${path.dirname(page)}\nweek.json\n`)) fail(`not published, and it has the saved weeks: ${read(args)}`);
+same(fs.readdirSync(realState), ['snapshots'], 'the real folder stays as it is');
+process.env.STEWARD_MISTAKES_REPORT_BIN = fakeBin('published', 'echo https://shartifacts.example/a/1');
+same((await tryOut(REPORT)).outcome, 'precheck-failed', 'a report that did publish is no good try-out');
+
+// the Monday check, on a Wednesday; the refusals of review-intent go to a log of its own too
+writeMergedPrs(mergedPr('o/a', 1, 'Intent: x', 1), mergedPr('o/a', 2, 'Intent: x', 2));
+standIn('review-intent', 'echo refused >> "$AGENT_HARNESS_GUARD_LOG"; [ "$2" = "o/a#1" ] || { echo "not here" >&2; exit 2; }; echo "## Owner intent of $2"');
+r = await tryOut(REPLAY, 'o/a#1 departs');
+same([r.outcome, r.summary.split('\n').slice(0, 2)], ['flagged', ['1 checked. Picked but not checked (1): o/a#2 (exit 2: not here).', 'o/a#1 departs']], 'the Monday check');
+if (!/nothing stops you: publish no page.*no comment.*in your reply/.test(r.model.brief) || /keeps you read-only/.test(r.model.brief)) fail(`what it is asked, and that nothing stops it: ${r.model.brief}`);
+same(read(path.join(own, 'guard.jsonl')), 'refused\nrefused\n', 'the refusals');
+standIn('review-intent', 'exit 2');
+r = await tryOut(REPLAY);
+same([r.outcome, r.calls.length], ['flagged', 0], 'none checked: no model');
+
+// only on the computer of the job, and only while the job is on
+process.env.STEWARD_HOSTNAME = 'agent-host';
+for (const name of [RETRO, REPORT, REPLAY]) same([(r = await tryOut(name)).outcome, r.calls.length], ['skipped-disabled', 0], `${name} on another computer`);
+process.env.STEWARD_HOSTNAME = 'omarchy';
+
+// an input that is not exactly a try-out starts nothing: it never becomes a real run
+const other = [{ tryout: true }, { tryOut: false }, { tryOut: 'true' }, { tryOut: true, x: 1 }, { monday: true }, { tryOut: true, monday: false }, { tryOut: true, scheduledAt: 'now' }];
+for (const name of [RETRO, REPORT, REPLAY]) {
+  for (const input of name === RETRO ? other : [...other, { tryOut: true, monday: true }]) {
+    r = await run(name, input);
+    same([r.outcome, r.calls.length, r.rows, read(realLog), asks.length], ['bad-input', 0, [], '', 0], `${name} ${JSON.stringify(input)}`);
+  }
+}
+// T3 drops the fields a payload does not name, so a mistyped one would not be seen: these three take every field
+for (const w of registered.filter((x) => x.name.startsWith('steward-'))) same('_rec' in w.opts.payload, [RETRO, REPORT, REPLAY].includes(w.name), `the payload of ${w.name}`);
+
+// the schedule, and a start by hand with no input, are the real run as before: also right after a try-out
+for (const payload of [{ scheduledAt: '2026-12-23T17:30:00Z' }, {}]) {
+  await run(RETRO, { tryOut: true });
+  r = await run(RETRO, payload);
+  same([r.outcome, r.rows, logRows().filter((x) => x.workflow === RETRO).map((x) => x.outcome), r.calls.at(-1).opts.thread.threadId], ['healthy', [], ['healthy'], 'daily'], 'a real run');
+  if (r.model.brief.includes('try-out')) fail('a real run is told nothing of a try-out');
+  same((await run(REPORT, payload)).outcome, 'skipped-weekday', 'and keeps its weekday');
+}
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
 # The brief's own program, saved and run the way a helper is told to, in a made-up home.
 HELPER = r"""
 runScenario(async () => {
@@ -385,6 +491,9 @@ class LookbackJobs(unittest.TestCase):
 
     def test_the_daily_look_back_covers_the_listed_computers_and_is_no_all_clear_while_one_is_not_read(self):
         run_harness("lookback-computers", COMPUTERS)
+
+    def test_a_try_out_is_the_same_run_and_nobody_is_told(self):
+        run_harness("lookback-try-out", TRY_OUT)
 
     def test_the_program_in_the_brief_runs_on_the_other_computer_and_its_numbers_come_back(self):
         run_harness("lookback-helper", HELPER)
