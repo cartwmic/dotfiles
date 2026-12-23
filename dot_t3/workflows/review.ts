@@ -136,7 +136,8 @@ workflow("review", {
 
   const opened = yield* attempt("load", "load", async () => {
     const start = Date.now();
-    const { pins, base } = await io.pinAll([p.pr]);
+    const pins = [await io.pin(p.pr)];
+    const base = await io.fetchAll(pins);
     const item = await io.load(pins[0], base, true);
     const all = lineKeys(item.intent, fs.readFileSync(principles, "utf8"));
     await io.take(p.pr, run.id);
