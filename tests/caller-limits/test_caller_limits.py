@@ -6,6 +6,7 @@ import contextlib
 import json
 import os
 import re
+import runpy
 import shutil
 import sqlite3
 import subprocess
@@ -205,6 +206,16 @@ class Callers(Home):
     def test_a_session_t3_did_not_start(self):
         self.write(self.homelab, {"projectIds": ["chat"]})
         self.assertEqual(self.answers("", READS + WRITES), {""})
+
+
+class SeatIn(unittest.TestCase):
+    def test_the_seat_a_brief_names(self):
+        check = runpy.run_path(str(SOURCE / "hooks/caller_limits.py"))
+        seats = check["seat_reader"]()
+        for brief, seat in (("Seat: Builder · any model\nBuild it.", "builder"), ("**Seat:** Scout\nRead it.", "scout"), ("Seat: Computer use\nOpen the page.", "computer use"),
+                            ("Seat: Lead\nA helper's brief starts with `Seat: Scout`.", "lead"), ("Build it.", ""), ("", "")):
+            with self.subTest(brief=brief):
+                self.assertEqual(check["seat_in"](brief, seats), seat)
 
 
 class HomelabChat(Home):
