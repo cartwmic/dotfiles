@@ -27,10 +27,10 @@ ROUTINE_OUTCOMES = frozenset({
     "ok", "healthy", "quiet", "proof", "precheck-quiet",
     "skipped", "skipped-concurrent", "skipped-disabled", "skipped-interval", "skipped-transient", "skipped-weekday",
     # Found, and followed by a row of its own, an open card or a message to the Coordinator.
-    "candidates", "info-logged", "deduped", "judged", "missing-handoff", "seen", "told", "suppressed", "carded",
+    "candidates", "info-logged", "deduped", "judged", "seen", "told", "suppressed", "carded",
     "ask-notified", "ask-answered", "open-carded",
     # Over, delivered or saved.
-    "cleared", "left", "open-cleared", "sent", "confirmed", "superseded", "delivered", "run-end-notified", "relay-confirmed", "thread-saved", "false-alert",
+    "cleared", "left", "open-cleared", "sent", "confirmed", "superseded", "delivered", "run-end-notified", "relay-confirmed", "thread-saved",
     # A lookup failed and the step went on without it: the card still opens and the gate is still tracked.
     "dedup-skip-untagged", "dedup-unavailable", "owner-lookup-error",
     # The relay's reply could not be read this time: the next scan reads again, and the watchdog reports the fault itself when it lasts.

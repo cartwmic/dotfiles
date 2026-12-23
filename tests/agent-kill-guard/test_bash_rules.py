@@ -801,7 +801,7 @@ class PrBodyNamesPrOpen(unittest.TestCase):
 
 @on_work
 class IssueBody(unittest.TestCase):
-    """`gh issue create` is refused and names `issue-open`, where the profile's coordinator checkout holds the claims command (src/claims/cli.ts)."""
+    """`gh issue create` is refused and names `issue-open`, where the profile's coordinator checkout holds src/claims/cli.ts."""
     REFUSED = ["gh issue create --title t --body x", "gh issue create -t t -F body.md", "gh issue new --title t", "gh -R cartwmic/x issue create --title t", "gh issue -R cartwmic/x create",
                "gh issue create --repo cartwmic/x --title t --body-file /tmp/b.md --label bug", "cd /tmp && gh issue create --title t", "echo x | gh issue create --title t --body-file -",
                "sh -c 'gh issue create --title t'", "sudo gh issue create --title t", "gh api repos/cartwmic/x/issues -f title=t -f body=b", "gh api -X POST repos/cartwmic/x/issues --input /tmp/i.json",
@@ -809,6 +809,7 @@ class IssueBody(unittest.TestCase):
     PASSES = ["gh issue edit 5 --add-label bug", "gh issue comment 5", "gh issue list", "gh issue view 5", "gh issue close 5", "gh issue status",
               "issue-open --title t --body-file /tmp/b.md", "issue-open --title t --body-file - --dry-run", "echo gh issue create", "grep 'gh issue create' notes.md",
               "gh api repos/cartwmic/x/issues", "gh api repos/cartwmic/x/issues/5/comments -f body=hi", "gh api -X GET repos/cartwmic/x/issues -f labels=bug", "gh pr list"]
+    HOW_TO = "posts the body as written" if PERSONAL_RENDER else "`claims ran --expect-exit N -- <cmd>`"  # what the refusal says about the body
 
     def setUp(self):
         self.repo = tempfile.mkdtemp()
@@ -836,15 +837,17 @@ class IssueBody(unittest.TestCase):
         message = self.issue_check("gh issue create --title t")
         for text in ("pr-body-check --body-file F", "mktemp", "pr-open"):
             self.assertNotIn(text, message)
-        self.assertIn("`claims ran --expect-exit N -- <cmd>`", message)
+        self.assertIn(self.HOW_TO, message)
+        if PERSONAL_RENDER:  # that profile has no `claims` command, and its issue-open refuses a raw token
+            self.assertNotIn("claim", message)
 
     def test_the_work_profile_runs_it_and_personal_termux_and_no_profile_do_not(self):
-        """The personal profile reads no coordinator checkout, so it never arms the rule (the claims command is the coordinator's)."""
+        """The personal profile reads no coordinator checkout, so it never arms the rule."""
         self.assertIsNotNone(self.issue_check("gh issue create --title t", profile="axon-work-computer"))
         for profile in ("personal", "termux", None):
             self.assertIsNone(self.issue_check("gh issue create --title t", profile=profile))
 
-    def test_it_waits_until_the_claims_command_is_in_the_checkout(self):
+    def test_it_waits_until_the_claims_file_is_in_the_checkout(self):
         (Path(self.repo) / "src/claims/cli.ts").unlink()
         for text in ("gh issue create --title t", "gh api repos/cartwmic/x/issues -f title=t"):
             self.assertIsNone(self.issue_check(text))
@@ -871,9 +874,9 @@ class IssueBody(unittest.TestCase):
         api = bash_rules.refusal("gh api repos/cartwmic/x/issues -f title=SECRETVALUE", bash_rules.Context(**dict(ctx(coordinator_repo=self.repo)._asdict(), platform="linux")))
         self.assertNotIn("SECRETVALUE", json.dumps(api[1].log))
 
-    def test_the_api_route_refusal_teaches_the_expected_exit_too(self):
+    def test_the_api_route_refusal_says_how_to_write_the_body_too(self):
         api = bash_rules.refusal("gh api repos/cartwmic/x/issues -f title=t", bash_rules.Context(**dict(ctx(coordinator_repo=self.repo)._asdict(), platform="linux")))
-        self.assertIn("`claims ran --expect-exit N -- <cmd>`", api[1])
+        self.assertIn(self.HOW_TO, api[1])
 
 
 class PublicComment(unittest.TestCase):

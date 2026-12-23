@@ -1,3 +1,6 @@
+{{- /* Work computer only. On the personal profile this renders empty, and chezmoi removes a target that renders empty, so an apply takes the command away
+from a machine that has it. (.chezmoiremove cannot: one source tree may not both install and remove a target, whatever the profile.) */ -}}
+{{ if ne .profile "personal" -}}
 #!/bin/sh
 # intent-review-check REPO PR: the review-record merge rule (scripts/intent-review-check.ts in the coordinator checkout). It passes a PR
 # only when a review round passed on its head, the PR is exempt, or its agent record declares a break-glass. Exit 0 pass, 1 refused (the output
@@ -26,3 +29,4 @@ if [ ! -f "$script" ]; then
   exec agent-refuse intent-review-check script-missing 2 "$script is missing: pull ~/git/coordinator (the check ships there; on the work profile, the coordinator checkout named in ~/.local/share/agent-harness/coordinator-instance) and run again"
 fi
 exec node --experimental-strip-types --disable-warning=ExperimentalWarning "$script" "$@"
+{{ end -}}

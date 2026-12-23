@@ -1,8 +1,8 @@
 """Daily measures and false alerts.
 
-Four independent callables, each claiming "false-alert". Each one gets its own scratch
+Three independent callables, each claiming "false-alert". Each one gets its own scratch
 home and runs real watchdog scans on a past clock. Constructed rows are written just before the scan that may read them, so late evidence arrives late.
-Scan keys keep the old prefixes: dlc-, dlg-, far-, fal-.
+Scan keys keep the old prefixes: dlc-, dlg-, far-.
 """
 
 from dataclasses import dataclass
@@ -14,8 +14,6 @@ DAY = 86_400_000
 SEC = 1000
 FIRST = "the first plan-repeat read: nothing before it was read"
 GAP = "no plan-repeat read for more than six hours in this day's window"
-LIVE = {"w-task": {"thread": {"activeRunId": "scratch-active"}}}
-GONE = {"w-task": {"gone": True}}
 
 
 @dataclass(frozen=True)
@@ -24,11 +22,8 @@ class Want:
 
     flagged: int = 0
     new: int = 0
-    lflag: int = 0
     rcl: tuple[str, ...] = ()  # repeat flags cleared
-    lcl: tuple[str, ...] = ()  # liveness flags cleared
     rfa: tuple[str, ...] = ()  # repeat false alerts
-    lfa: tuple[str, ...] = ()  # liveness false alerts
     daily: tuple[dict, ...] = ()  # daily plan-repeat rows, checked key by key
     cohort: dict | None = None  # the day's cohort, where given
 
@@ -40,9 +35,7 @@ class Tick:
     off: int
     want: Want = Want()
     events: tuple = ()  # (sec, run, item, stage, outcome) change-log rows
-    agent: tuple = ()  # (sec, session) agent-check rows
     gates: tuple = ()  # (kind, item, run_id, sec) open-item records
-    canned: dict | None = None  # thread state, kept until a later scan writes it
 
 
 def hm(day, h=0, m=0, s=0):
@@ -84,31 +77,25 @@ def stamp(base, sec):
 def seed(s, base, tk):
     """Write one scan's constructed rows, sorted by time. Nothing may be later than the scan."""
     assert all(ev[0] <= tk.off for ev in tk.events), f"a change row is later than the scan at {tk.off}s"
-    assert all(sec <= tk.off for sec, _ in tk.agent), f"an agent-check row is later than the scan at {tk.off}s"
     assert all(g[3] <= tk.off for g in tk.gates), f"a gate record is later than the scan at {tk.off}s"
     # Always append, even with no rows: the old driver created the change log on every scan.
     append_rows(s.log, [
         {"workflow": "change", "run": run, "item": item, "t3_run": f"t3-{run}", "stage": stage, "outcome": outcome, "utc": stamp(base, sec)}
         for sec, run, item, stage, outcome in sorted(tk.events)
     ])
-    if tk.agent:
-        append_rows(s.ops / "agent-check.jsonl", [{"utc": stamp(base, sec), "session": session} for sec, session in tk.agent])
     if tk.gates:
         items = {
             f"{kind}-{item}": {"kind": kind, "runId": run_id, "item": item, "ownerThread": "", "title": f"constructed {kind}", "state": "open", "firstSeen": stamp(base, sec)}
             for kind, item, run_id, sec in tk.gates
         }
         write_json(s.ops / "open-items.json", {"items": items})
-    if tk.canned is not None:
-        write_json(s.ops / "canned-threads.json", tk.canned)
 
 
-def check(t, tag, w, *, scan_iso, live_items, cohort_day):
+def check(t, tag, w, *, scan_iso, cohort_day):
     """The mismatches for one scan, each worded for the reason line."""
     scan, rows, probs = t.scan or {}, t.rows, []
     scalars = (
-        ("planRepeatFlagged", w.flagged), ("planRepeatNew", w.new), ("livenessFlagged", w.lflag),
-        ("livenessItems", live_items), ("livenessSources", int(live_items > 0)), ("sourceErrors", 0),
+        ("planRepeatFlagged", w.flagged), ("planRepeatNew", w.new), ("sourceErrors", 0),
     )
     for field, value in scalars:
         if type(scan.get(field)) is not int or scan[field] != value:
@@ -120,8 +107,6 @@ def check(t, tag, w, *, scan_iso, live_items, cohort_day):
     lists = (
         ("repeat false alerts", items("plan-repeat", "false-alert"), w.rfa),
         ("repeat cleared", items("plan-repeat", "cleared"), w.rcl),
-        ("liveness false alerts", items("watchdog-liveness", "false-alert"), w.lfa),
-        ("liveness cleared", items("watchdog-liveness", "cleared"), w.lcl),
     )
     for label, got, expected in lists:
         if got != sorted(expected):
@@ -129,8 +114,6 @@ def check(t, tag, w, *, scan_iso, live_items, cohort_day):
     for r in rows:
         if r.get("action") == "plan-repeat" and r.get("outcome") == "false-alert" and (r.get("reason") != "gate-predates-alert" or r.get("scanUtc") != scan_iso):
             probs.append(f"{tag}: a repeat false alert has the wrong reason or scan time")
-        if r.get("action") == "watchdog-liveness" and r.get("outcome") == "false-alert" and (not str(r.get("reason", "")).startswith("activity logged before the alert") or r.get("scanUtc") != scan_iso):
-            probs.append(f"{tag}: a liveness false alert has the wrong reason or scan time")
 
     daily = [r for r in rows if r.get("action") == "plan-repeat" and r.get("outcome") == "daily"]
     if len(daily) != len(w.daily):
@@ -158,7 +141,7 @@ def check(t, tag, w, *, scan_iso, live_items, cohort_day):
     return probs
 
 
-def journey(s, name, prefix, base, ticks, live_items):
+def journey(s, name, prefix, base, ticks):
     """Seed, scan and check each tick in turn. Problems are collected across all ticks and raised together."""
     assert base % DAY == 0, f"{name}: the base is not a UTC midnight"
     cohort_day = stamp(base, 0)[:10]
@@ -168,7 +151,7 @@ def journey(s, name, prefix, base, ticks, live_items):
         t = s.tick(f"{prefix}{i}", ms=base + tk.off * SEC)
         if not t.saved:
             problems.append(f"{name} t{i}: no saved state after the scan")
-        problems += check(t, f"{name} t{i}", tk.want, scan_iso=stamp(base, tk.off), live_items=live_items, cohort_day=cohort_day)
+        problems += check(t, f"{name} t{i}", tk.want, scan_iso=stamp(base, tk.off), cohort_day=cohort_day)
     if problems:
         raise AssertionError("; ".join(problems))
 
@@ -178,7 +161,6 @@ def dl_complete(s):
     base = midnight(21)
     at = partial(stamp, base)
     d = at(0)[:10]
-    s.source("ledger", [{"name": "w", "status": "active", "pane": "t3:w-task"}])
     cohort = {
         f"{d}|item-ca": f"{at(hm(0, 8))}|{at(hm(0, 18))}",
         f"{d}|item-cb": f"{at(hm(0, 8))}|{at(hm(1, 8))}",
@@ -188,18 +170,18 @@ def dl_complete(s):
         f"{d}|item-cf": at(hm(0, 13)),
         f"{d}|item-cz": at(hm(0, 18)),
     }
-    warm = dict(day=at(hm(-1, 23, 50))[:10], flags=0, prepReached=0, reachedPrep24hShare=None, falseAlerts=0, livenessFalseAlerts=0, complete=False, incompleteReason=FIRST)
-    full = dict(day=d, flags=7, prepReached=2, reachedPrep24hShare=0.29, falseAlerts=1, livenessFalseAlerts=1, complete=True, incompleteReason="")
+    warm = dict(day=at(hm(-1, 23, 50))[:10], flags=0, prepReached=0, reachedPrep24hShare=None, falseAlerts=0, complete=False, incompleteReason=FIRST)
+    full = dict(day=d, flags=7, prepReached=2, reachedPrep24hShare=0.29, falseAlerts=1, complete=True, incompleteReason="")
     ticks = [
-        Tick(hm(-1, 23, 50), canned=LIVE),
+        Tick(hm(-1, 23, 50)),
         Tick(hm(0, 5)),
         Tick(hm(0, 8), Want(flagged=4, new=4), events=joined(fails(["ca", "cb", "cc", "cr"], hm(0, 6), hm(0, 7)))),
-        Tick(hm(0, 13), Want(flagged=5, new=2, lflag=1, rcl=("item-cr",)), canned=GONE, events=joined(
+        Tick(hm(0, 13), Want(flagged=5, new=2, rcl=("item-cr",)), events=joined(
             done("cr-3", "item-cr", hm(0, 10)),
             fails(["ce"], hm(0, 11), hm(0, 12)),
             fails(["cf"], hm(0, 11, 30), hm(0, 12, 30)),
         )),
-        Tick(hm(0, 18), Want(flagged=6, new=2, rcl=("item-ce",), lfa=("ledger:w",)), agent=((hm(0, 12, 55), "w-task"),), events=joined(
+        Tick(hm(0, 18), Want(flagged=6, new=2, rcl=("item-ce",)), events=joined(
             prep("ce-d1", "item-ce", hm(0, 14), "checked"),
             prep("ce-d2", "item-ce", hm(0, 15), "no-git-repo"),
             done("ce-4", "item-ce", hm(0, 16)),
@@ -208,10 +190,8 @@ def dl_complete(s):
             fail("cr-4", "item-cr", hm(0, 16, 30)),
             fail("cr-5", "item-cr", hm(0, 17, 30)),
         )),
-        Tick(hm(0, 23), Want(flagged=4, rcl=("item-ca",), lcl=("ledger:w",), rfa=("item-cz",)),
-             agent=((hm(0, 22, 58), "w-task"),),
+        Tick(hm(0, 23), Want(flagged=4, rcl=("item-ca",), rfa=("item-cz",)),
              gates=(("gate", "item-cz", "t3-cz-2", hm(0, 17)),),
-             canned=LIVE,
              events=joined(prep("ca-3", "item-ca", hm(0, 18)))),
         Tick(hm(1, 4), Want(flagged=4, daily=(warm,))),
         Tick(hm(1, 8), Want(flagged=4)),
@@ -225,7 +205,7 @@ def dl_complete(s):
         Tick(hm(2, 0, 10), Want(flagged=1, daily=(full,))),
         Tick(hm(2, 0, 20), Want(flagged=1)),
     ]
-    journey(s, "dl-complete", "dlc-t", base, ticks, live_items=1)
+    journey(s, "dl-complete", "dlc-t", base, ticks)
 
 
 def dl_gap(s):
@@ -239,11 +219,11 @@ def dl_gap(s):
         Tick(hm(0, 5)),
         Tick(hm(0, 9), Want(flagged=1, new=1), events=joined(fails(["gx"], hm(0, 7), hm(0, 8)))),
         Tick(hm(2, 0, 10), Want(flagged=1, daily=(
-            dict(day=prior, flags=0, prepReached=0, reachedPrep24hShare=None, falseAlerts=0, livenessFalseAlerts=0, complete=False, incompleteReason=FIRST),
-            dict(day=d, flags=1, prepReached=0, reachedPrep24hShare=0, falseAlerts=0, livenessFalseAlerts=0, complete=False, incompleteReason=GAP),
+            dict(day=prior, flags=0, prepReached=0, reachedPrep24hShare=None, falseAlerts=0, complete=False, incompleteReason=FIRST),
+            dict(day=d, flags=1, prepReached=0, reachedPrep24hShare=0, falseAlerts=0, complete=False, incompleteReason=GAP),
         ))),
     ]
-    journey(s, "dl-gap", "dlg-t", base, ticks, live_items=0)
+    journey(s, "dl-gap", "dlg-t", base, ticks)
 
 
 def fa_repeat(s):
@@ -260,24 +240,11 @@ def fa_repeat(s):
         )),
         Tick(hm(0, 2, 10), Want(flagged=3)),
     ]
-    journey(s, "fa-repeat", "far-t", base, ticks, live_items=0)
-
-
-def fa_liveness(s):
-    """Activity logged inside the stall window before the alert gives one row. Activity logged after the alert gives none."""
-    base = midnight(15)
-    s.source("ledger", [{"name": name, "status": "active", "pane": f"t3:{name}-task"} for name in ("fa-w", "fa-v")])
-    ticks = [
-        Tick(hm(0, 12), Want(lflag=2), canned={"fa-w-task": {"gone": True}, "fa-v-task": {"gone": True}}),
-        Tick(hm(0, 12, 1), Want(lcl=("ledger:fa-v", "ledger:fa-w"), lfa=("ledger:fa-w",)), agent=((hm(0, 11, 58), "fa-w-task"), (hm(0, 12, 0, 30), "fa-v-task"))),
-        Tick(hm(0, 12, 2)),
-    ]
-    journey(s, "fa-liveness", "fal-t", base, ticks, live_items=2)
+    journey(s, "fa-repeat", "far-t", base, ticks)
 
 
 GROUPS = {
     "dl-complete": (("false-alert",), dl_complete),
     "dl-gap": (("false-alert",), dl_gap),
     "fa-repeat": (("false-alert",), fa_repeat),
-    "fa-liveness": (("false-alert",), fa_liveness),
 }

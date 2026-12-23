@@ -12,7 +12,7 @@ def db_path():
     home = Path(os.environ["HOME"]).resolve()
     db = (home / ".t3/userdata/statev2.sqlite").resolve(strict=True)
     assert home == Path(os.environ["TMPDIR"]).resolve() / "home" and db.is_relative_to(home)
-    assert home.parent.name == "ledger-exit" and home.parent.parent.name == "homes"
+    assert home.parent.name == "long-card" and home.parent.parent.name == "homes"
     return db
 
 

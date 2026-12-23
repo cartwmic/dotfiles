@@ -102,8 +102,10 @@ class ContainerHome(Scratch):
     def test_the_steward_checks_are_in_the_pod(self):   # the pod runs the stewards, and they run these checks from ~/.local/share/steward-checks
         self.assertLessEqual({".local/share/steward-checks/burn-check.ts", ".local/share/steward-checks/package.json"}, self.managed)
 
-    def test_agent_refuse_is_in_the_pod_beside_the_four_shims_that_refuse_through_it(self):   # a shim without it prints exit 127 and no message
-        self.assertLessEqual({".local/bin/agent-report", ".local/bin/agent-refuse", ".local/bin/pr-body-check", ".local/bin/pr-record", ".local/bin/claims", ".local/bin/intent-review-check"}, self.managed)
+    def test_agent_refuse_is_in_the_pod_beside_the_shims_that_refuse_through_it(self):   # a shim without it prints exit 127 and no message
+        self.assertLessEqual({".local/bin/agent-report", ".local/bin/agent-refuse", ".local/bin/pr-body-check", ".local/bin/pr-record"}, self.managed)
+        for retired in ("claims", "intent-review-check"):  # they render empty on personal, so the applied home has no file
+            self.assertFalse((self.home / ".local/bin" / retired).exists(), retired)
 
     def test_the_files_that_stay_verify_clean(self):
         r = chezmoi(self.config, self.home, "verify", "--exclude=scripts,externals")
