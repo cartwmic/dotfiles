@@ -26,7 +26,7 @@ Chain both merge checks before a direct merge.
 Submit pull request text through the checked file route.
 
 <!-- rule source-issues tier=3 proof=bash.issue_body -->
-Open an issue with `issue-open`. The hook refuses the direct route on the agent host, and on the work computer while it has its coordinator checkout. A personal desktop does not refuse it.
+Open an issue with `issue-open`. It reads the text for private details. The hook refuses the direct route on every personal machine, and on the work computer while it has its coordinator checkout.
 
 <!-- rule protect-commit-status tier=3 proof=bash.status_write -->
 Agents cannot write commit statuses.

@@ -3,7 +3,7 @@
 {{/* Profile scope: work keeps its own merge checks and has no personal homelab grant, agent-host volume,
   Linux cluster runner or publication switch. No personal machine has a coordinator checkout for
   live-git checks. The personal profile permits links to the owner's own network and omits the retired Loop Engine workflow.
-  The agent host pod refuses a plain `gh issue create`; the personal desktop does not. */}}  sleep-poll  (both profiles)  a `while` or `until` loop whose body runs `sleep`: use `run-and-wake -- <cmd>`. Not refused: anything under
+  The personal profile refuses a plain `gh issue create` everywhere: `issue-open` reads the text for private details. */}}  sleep-poll  (both profiles)  a `while` or `until` loop whose body runs `sleep`: use `run-and-wake -- <cmd>`. Not refused: anything under
               `run-and-wake`, `for` loops, `while read` loops (they walk items), a lone sleep. Skipped for Claude's Monitor tool.
   heredoc     (both profiles)  an unquoted heredoc delimiter with an unescaped backtick in the body: quote it (`<<'EOF'`). Any command,
               also inside `$( )`.
@@ -56,10 +56,10 @@
               edit; for `gh pr edit N` the name must also contain N. A `$VAR` the command does not assign from mktemp is refused. A name
               is checked even when the chain is right; when both are wrong the refusal gives both fixes.
 
-  issue-body  ({{ if eq .profile "personal" }}personal: the agent host pod only{{ else }}work only: the personal profile reads no coordinator checkout{{ end }})  `gh issue create` (`gh issue new`, a `-R` before the verb) and a `gh api` POST on `repos/<o>/<r>/issues` (or the graphql `createIssue`): use
+  issue-body  ({{ if eq .profile "personal" }}personal: everywhere{{ else }}work only: the personal profile reads no coordinator checkout{{ end }})  `gh issue create` (`gh issue new`, a `-R` before the verb) and a `gh api` POST on `repos/<o>/<r>/issues` (or the graphql `createIssue`): use
 {{- if eq .profile "personal" }}
               `issue-open --title T --body-file F`, which checks the title and the body for private details, then runs
-              `gh issue create` as a child process the hook never sees. `gh issue comment|close|view|list` pass, and `gh issue edit` with text is refused (dotfiles issue 890). The rule refuses only on the agent host pod.
+              `gh issue create` as a child process the hook never sees. `gh issue comment|close|view|list` pass, and `gh issue edit` with text is refused (dotfiles issue 890).
 {{- else }}
               `issue-open --title T --body-file F`, which expands the `{{ "{{" }}claim:ID}}` tokens in F (`claims ran --expect-exit N -- <cmd>`, `claims read`, `claims said` and `claims none` print them), adds the Sources footer, then runs
               `gh issue create` as a child process the hook never sees. `gh issue comment|close|view|list` pass, and `gh issue edit` with text is refused (dotfiles issue 890). The rule refuses only where `src/claims/cli.ts` exists in
@@ -1533,13 +1533,10 @@ def _coordinator_off(ctx):
     """True when this machine runs no coordinator: personal desktop outside the agent host pod."""
     return ctx.profile == "personal" and not ctx.container
 {{- end }}
+{{- if ne .profile "personal" }}
 
 
 def _issue_open_armed(ctx):
-{{- if eq .profile "personal" }}
-    """True on the agent host pod. The personal desktop does not refuse a plain `gh issue create`."""
-    return bool(ctx.container)
-{{- else }}
     """True when this machine can run `issue-open`: the coordinator checkout (ctx.coordinator_repo, else ~/git/coordinator) holds the claims command. Until it does, a refusal
     would leave an agent with no way to file an issue, so the rule waits for it, whatever order the dotfiles apply and the coordinator pull land in."""
     if _coordinator_off(ctx):  # the personal desktop reads no coordinator checkout; the agent host pod still runs it
@@ -1552,13 +1549,13 @@ def _issue_open_armed(ctx):
 
 def issue_body_rule(walk, ctx):
 {{- if eq .profile "personal" }}
-    """ISSUE_OPEN, from gh_surface's verdict: an issue made by `gh issue create`, a REST POST on `issues` or the graphql `createIssue` has to go through `issue-open`, where the rule is
-    armed. The refusals of the table (an issue's text, `gh issue delete`) hold everywhere."""
+    """ISSUE_OPEN, from gh_surface's verdict: an issue made by `gh issue create`, a REST POST on `issues` or the graphql `createIssue` has to go through `issue-open`, which
+    checks the title and the body for private details."""
 {{- else }}
     """ISSUE_OPEN, from gh_surface's verdict: an issue made by `gh issue create`, a REST POST on `issues` or the graphql `createIssue` has to go through `issue-open`. It waits until
     the coordinator checkout holds the claims command; the refusals of the table (an issue's text, `gh issue delete`) do not wait, since they name no tool to install."""
 {{- end }}
-    if ctx.profile not in GATE_PROFILES or not _issue_open_armed(ctx):
+    if ctx.profile not in GATE_PROFILES{{ if ne .profile "personal" }} or not _issue_open_armed(ctx){{ end }}:
         return None
     for cmd in walk.cmds:
         _, found = _gh_surface(cmd)
