@@ -32,7 +32,8 @@ export function brief(p: Payload, item: Loaded, job: Job, all: string[], princip
   const wrong = "Each finding has: key (" + (job.kind === "fixes" ? "the ID of a listed finding that is not really fixed, otherwise " : "") +
     "the line it breaks, or \"none\"), where (file:line, and every other place where the same cause does harm), breaks (one plain sentence a user would understand), " +
     "happens (what somebody does in normal use so that it occurs), " +
-    "serious (true only if it can lose data, leak something private, cost money or stop the main use, or if you cannot tell), " +
+    "serious (true only if it can lose data, leak something private, cost money or stop the main use, if you cannot tell, or if the fault was there " +
+    "before this change and either the owner would notice it in normal use or an approved line promises to repair it), " +
     "already (true if the version before this change does just the same: check with " + git + " show " + item.fork + ":<path>. Such a finding is still reported, " +
     "but does not hold this change up. False if an approved line promises to repair it, or if you did not check). " +
     "Give one finding for one cause, not one for each example of it. " +
@@ -52,7 +53,7 @@ export function brief(p: Payload, item: Loaded, job: Job, all: string[], princip
     "This change was reviewed before. " + (job.conflict ? "Main was merged in since then with a conflict, so read the whole diff" : "Judge only the fixes: this diff") + (job.fixed.length ? " and the findings below, which the author marked fixed." : "."),
     ...job.fixed.map(finding => finding.id + ": " + finding.where + " " + finding.breaks + (finding.serious ? " (serious)" : "") + (finding.happens ? " It occurs when: " + finding.happens : "")),
     "1. findings: what is not really fixed, and anything this diff breaks. For one that is not really fixed, fill in happens again and say in breaks what the repair has to cover, not one more example. " + wrong,
-    "2. rows: one for each finding ID listed here, saying what you checked. Skip none.",
+    "2. rows: one for each finding the author marked fixed, with its ID as the key, saying what you checked. Skip none.",
     "3. " + fits,
   ];
   return [
@@ -170,9 +171,9 @@ workflow("review", {
       if (answer && card.key === fitsQuestion(record)?.key) return "The owner approved it all the same. Say it again only if this diff adds a new misfit.";
       return "The lead marked that " + mark.mark + " (" + mark.reason + "). Say it again only if that is wrong or this diff adds a new misfit.";
     };
-    // Its own doubts come with `settled`. A reviewer starts fresh each round, so it knows only what is told here.
-    const answered = (seat: Reviewer): Answered[] => (["declined", "follow-up"] as const).flatMap(mark => withMark(record, mark).map(finding => ({ ...finding, mark })))
-      .filter(({ key, reviewer }) => key !== "fits" || reviewer !== seat.name);
+    // A reviewer starts fresh each round, so it knows only what is told here. When its last answer was a doubt, `settled` tells what became of it.
+    const answered = (seat: Reviewer, before?: Reviewed): Answered[] => (["declined", "follow-up"] as const).flatMap(mark => withMark(record, mark).map(finding => ({ ...finding, mark })))
+      .filter(({ key, reviewer }) => key !== "fits" || reviewer !== seat.name || !before || before.fits);
     const jobs: Job[] = [];
     for (const seat of reviewers.filter(seat => !finished(record.rounds[round - 1], seat))) {
       const { since, before, fixed } = assignment(record, seat);
@@ -181,7 +182,7 @@ workflow("review", {
       if (before && same && !fixed.length) {
         await saveAnswer(io, p, run.id, at, round, { ...before, kind: "unchanged" }, []);
         log("review", "unchanged", start, { reviewer: seat.name, head: item.head, round, covers, fits: before.fits, reason: "nothing changed since this reviewer last finished" });
-      } else jobs.push({ seat, kind: since ? "fixes" : "full", from, conflict, fixed, before, settled: settled(seat), answered: answered(seat) });
+      } else jobs.push({ seat, kind: since ? "fixes" : "full", from, conflict, fixed, before, settled: settled(seat), answered: answered(seat, before) });
     }
     return { item, at, round, jobs, start, all, reviewers, covers };
   });
