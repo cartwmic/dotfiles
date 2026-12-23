@@ -32,6 +32,8 @@ class ChangeCloseout(unittest.TestCase):
         kit.mkdir()
         shutil.copy2(ROOT / "dot_local/share/agent-kit/bin/executable_change", kit / "change")
         (kit / "change").chmod(0o755)  # chezmoi sets this from the executable_ prefix; the source file does not have it
+        (kit / "gh").write_text("#!/bin/sh\nexit 1\n")  # no GitHub here: the issue of a request is tested in tests/t3-workflows/test_land_workflow.py
+        (kit / "gh").chmod(0o755)
         harness = cls.base / ".local/share/agent-harness"
         harness.parent.mkdir()
         harness.symlink_to(ROOT / "dot_local/share/agent-harness")

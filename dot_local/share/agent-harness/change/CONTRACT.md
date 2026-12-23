@@ -74,6 +74,32 @@ the completed T3 provider turn. A missing execution record blocks review.
 The owner and reviewer check fidelity to the original request and any
 undeclared exceptions.
 
+### The issue
+
+`change brief` and `change verify-intent` write the GitHub issue of the request
+once they have verified the owner's yes. Personal work without a card gets its
+issue when the request is recorded. `land` is the last place: it writes a
+missing issue before it composes, and stops with GitHub's reason when it
+cannot, so nothing merges without one. Run `land` again then. When
+`change` cannot write it, it says so and goes on. No yes, no issue.
+
+The title is the first sentence of line 1. The body has the headings Problem,
+Wanted and Done when, from `lines`, `exclusions` and `examples` only, and the
+label is `change`. `source` and `recommendation` can quote the owner and are
+never used. The text goes through `issue-open`. A line that
+`public-text-check` refuses keeps its place without its words, and the
+issue says how many were left out.
+
+Each request has one issue. `coordinator/issues/<sha256>.json` in the state
+directory holds its number, and a second command waits for the first. An
+open issue that an open PR of the request links on its first line (`Closes #N` or
+`Refs #N`) is used instead. The Plane item gets a comment with the link. If
+that comment fails, the next `change brief` or `land` sends it.
+
+The merge comments on the issue with its PR and closes it. With a `Remaining:` line in
+a PR body it stays open. GitHub closes an issue that a PR links with
+`Closes`, also in a batch. One linked with `Refs` stays open.
+
 The brief also asks for one line in the PR body that the owner's check-in
 shows after the merge: `New for you: <one plain sentence>`, or `New for you:
 nothing new`. The sentence has at most 120 characters and says what the owner
@@ -286,6 +312,7 @@ happens in two rare cases:
    run `comment-sync check --pr OWNER/REPO#42 --from OWNER`, respond, then
    run `comment-sync ack --pr OWNER/REPO#42` and resolve the owner's
    threads. Comments from bots and other people do not block.
+   Then it makes sure that each request has its issue.
 2. The review must be complete for each PR's head. On shared work an
    owner card opens when two different reviewers raised a doubt under the
    approved text and one is still open: it is not marked `fixed`, has no owner
@@ -321,6 +348,8 @@ happens in two rare cases:
    fix-forward card. Record a merge receipt only after successful readback.
 5. After the merge, comment on each cited Plane item and move it to Done,
    or to In Progress when a PR body has a `Remaining: <what is left>` line.
+   Comment on the issue the tool wrote for each request and close it, or leave
+   it open when there is such a line.
    Send the Coordinator's thread one message that names the declined and
    follow-up findings. Those a reviewer called serious come first, whatever
    was decided about them, and are marked as serious. Main gets a message
@@ -405,7 +434,7 @@ For these commands only `stage=result` is terminal. Count once per
 the start and excluding the end. Keep refusals separate from successes.
 A `change-land` result counts a launch. The workflow result counts a
 landing attempt. Intermediate rows such as `load`, `hint`, `review`,
-`circles`, `compose`, `merge` and `after-merge` never add usage. A missing or
+`circles`, `issue`, `compose`, `merge` and `after-merge` never add usage. A missing or
 duplicate terminal row needs investigation. A confirmed merge has
 `action=land`, `outcome=merged` or `action=owner-override`,
 `outcome=approved` with the card and reason. Both carry the full 40-digit
