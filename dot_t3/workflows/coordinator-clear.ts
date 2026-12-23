@@ -181,26 +181,25 @@ function replaceFile(filePath: string, text: string): void {
 
 const words = (text: string): string => text.trim().replace(/\s+/g, " ");
 
-// Every message this thread's agent posted after `sinceMs`, each on one line. None when T3's record cannot be read, so that every notice is kept.
+// Every message this thread's agent posted since `sinceMs`. None when T3's record cannot be read, so that every notice is kept.
 export function postedSince(threadId: string, sinceMs: number): Promise<string[]> {
   return queryT3(`SELECT json_group_array(json_extract(payload_json, '$.text')) FROM orchestration_v2_projection_messages WHERE thread_id = '${threadId}' AND role = 'assistant' AND created_at >= '${new Date(sinceMs).toISOString()}';`)
-    .then((out) => JSON.parse(out).map((text: unknown) => words(String(text ?? ""))))
+    .then((out) => JSON.parse(out).map((text: unknown) => String(text ?? "")))
     .catch(() => []);
 }
 
-// Saves the notices the new note must hold: those an earlier run could not settle and those in STATE.md now, without each one Main has shown the owner.
-// Shown means that all its words stand together in one message Main posted. That a script printed it for Main proves nothing: Main can leave a notice out or change it.
-export function saveNotices(statePath: string, mainThread: string = MAIN_THREAD_ID, sinceMs: number = Date.now() - POSTED_FOR_MS): Promise<{ status: string; keep: string[]; shown: string[] }> {
-  return postedSince(mainThread, sinceMs).then((posted) => {
-    const saved = savedNoticesPath(statePath);
-    const all = [...new Set([...parseUnsentFyis(readIfThere(saved)), ...parseUnsentFyis(readIfThere(statePath))])];
-    const shown = all.filter((text) => posted.some((message) => message.includes(text)));
-    const keep = all.filter((text) => !shown.includes(text));
-    if (keep.length) replaceFile(saved, addNotices("", keep));
-    else fs.rmSync(saved, { force: true });
-    const status = !all.length ? "none" : !keep.length ? "all-shown" : shown.length ? "some-shown" : "none-shown";
-    return { status, keep, shown };
-  });
+// Saves the notices the new note must hold: those an earlier run could not settle and those in STATE.md now, without each one Main has shown the owner. `posted` is what Main posted.
+// Shown means that all its words stand together in one of those messages. That a script printed it for Main proves nothing: Main can leave a notice out or change it.
+export function saveNotices(statePath: string, posted: readonly string[]): { status: string; keep: string[]; shown: string[] } {
+  const messages = posted.map(words);
+  const saved = savedNoticesPath(statePath);
+  const all = [...new Set([...parseUnsentFyis(readIfThere(saved)), ...parseUnsentFyis(readIfThere(statePath))])];
+  const shown = all.filter((text) => messages.some((message) => message.includes(text)));
+  const keep = all.filter((text) => !shown.includes(text));
+  if (keep.length) replaceFile(saved, addNotices("", keep));
+  else fs.rmSync(saved, { force: true });
+  const status = !all.length ? "none" : !keep.length ? "all-shown" : shown.length ? "some-shown" : "none-shown";
+  return { status, keep, shown };
 }
 
 // Puts the lost notices back when the clear goes on (`write`), and deletes the saved copy once STATE.md holds them all. When the clear stops, STATE.md is left alone: the Coordinator still has its context.
@@ -481,7 +480,7 @@ workflow(
     const marker = updateMarker(runKey);
     const freshMessage = buildFreshContextMessage(statePath, runKey);
     const notices = yield* step("prepare-update-brief", { returns: NoticesS }, Effect.gen(function* () {
-      return yield* Effect.promise(() => saveNotices(statePath).then(
+      return yield* Effect.promise(() => postedSince(MAIN_THREAD_ID, Date.now() - POSTED_FOR_MS).then((posted) => saveNotices(statePath, posted)).then(
         ({ status, keep, shown }) => ({ ok: true, brief: buildUpdateBrief(statePath, runKey, keep, shown), status, keep }),
         (err) => {
           recordSkip(threadId, "notices-not-saved", { detail: errorLine(err) });

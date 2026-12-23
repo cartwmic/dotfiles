@@ -339,47 +339,43 @@ runScenario(async () => {
   const [first, second] = two;
   const noteDir = fs.mkdtempSync(path.join(scenRoot, 'shown-'));
   const noteFile = path.join(noteDir, 'STATE.md');
-  const SINCE = '2026-12-22T17:00:00.000Z';
-  // A database that T3 made, with these messages of its thread `made-done`, which stands for Main. Its own message there says something else.
-  const withPosts = (posts) => {
-    const file = path.join(fs.mkdtempSync(path.join(noteDir, 'db-')), 'made.sqlite');
-    fs.copyFileSync(t3MadeDb(), file);
-    execFileSync('sqlite3', ['-bail', file], { input: posts.map(({ text, thread = 'made-done', role = 'assistant', at = '2026-12-22T17:20:00.000Z' }, n) =>
-      `INSERT INTO orchestration_v2_projection_messages (message_id, thread_id, role, streaming, created_at, updated_at, payload_json) VALUES ('m${n}', ${sqlq(thread)}, ${sqlq(role)}, 0, ${sqlq(at)}, ${sqlq(at)}, ${sqlq(JSON.stringify({ role, text }))});`).join('\n') });
-    return file;
-  };
-  const saveWith = async (db, { note = oldNote, saved } = {}) => {
+  // The reader, on a database T3 made: `made-background-done` holds two answers of its agent and two messages to it, `made-running` one message to it.
+  const readSince = (thread, at) => C.postedSince(thread, Date.parse(at));
+  process.env.COORDINATOR_CLEAR_DB = t3MadeDb();
+  for (const [thread, at, expected, name] of [
+    ['made-background-done', '2026-12-22T17:16:00.000Z', ['ok', 'ok'], 'only what the agent posted counts, not what it was sent'],
+    ['made-background-done', '2026-12-22T17:16:11.704Z', ['ok'], 'a message posted at the very time that counts'],
+    ['made-background-done', '2026-12-22T17:16:11.705Z', [], 'a message posted before the time that counts'],
+    ['made-running', '2026-12-22T17:16:00.000Z', [], 'what other threads posted does not count'],
+  ]) same(await readSince(thread, at), expected, name);
+  process.env.COORDINATOR_CLEAR_DB = path.join(noteDir, 'missing.sqlite');
+  same(await readSince('made-background-done', '2026-12-22T17:16:00.000Z'), [], 'when T3 cannot be read, nothing counts as posted');
+
+  const saveWith = (posted, { note = oldNote, saved } = {}) => {
     fs.rmSync(`${noteFile}.unsent`, { force: true });
     if (saved) fs.writeFileSync(`${noteFile}.unsent`, saved);
-    process.env.COORDINATOR_CLEAR_DB = db;
     fs.writeFileSync(noteFile, note);
-    const result = await C.saveNotices(noteFile, 'made-done', Date.parse(SINCE));
+    const result = C.saveNotices(noteFile, posted);
     return [result.status, result.keep, result.shown, fs.existsSync(`${noteFile}.unsent`)];
   };
   const ALL = ['all-shown', [], two, false], NONE = ['none-shown', two, [], true], SECOND = ['some-shown', [first], [second], true];
   const list = `**2 notes from the Coordinator**  \n- ${first}  \n- ${second}\n`;
-  process.env.COORDINATOR_CLEAR_DB = t3MadeDb();
-  same(await C.saveNotices(noteFile, 'made-done'), { status: 'none', keep: [], shown: [] }, 'no note yet');
   const without = '## Unsent FYIs\n- Another update.\n';   // the note lost the first notice, which an earlier run had saved
-  for (const [name, posts, expected, over] of [
-    ['both in one message', [{ text: list }], ALL],
-    ['each in a message of its own', [{ text: `- ${first}` }, { text: `And: ${second} Good.` }], ALL],
-    ['other spaces and line breaks', [{ text: 'A small\n  update. Another\tupdate.' }], ALL],
-    ['posted before the clear wrote the note again', [{ text: list, at: SINCE }], ALL],
-    ['one left out', [{ text: `- ${second}` }], SECOND],
-    ['one in other words', [{ text: `- A small, new update.\n- ${second}` }], SECOND],
-    ['one cut short', [{ text: `- A small\n- ${second}` }], SECOND],
-    ['one broken over two messages', [{ text: 'A small' }, { text: 'update.' }, { text: second }], SECOND],
-    ['printed for Main, but not posted', [{ text: 'You have two notes.' }], NONE],
+  same(C.saveNotices(noteFile, [list]), { status: 'none', keep: [], shown: [] }, 'no note yet');
+  for (const [name, posted, expected, over] of [
+    ['both in one message', [list], ALL],
+    ['each in a message of its own', [`- ${first}`, `And: ${second} Good.`], ALL],
+    ['other spaces and line breaks', ['A small\n  update. Another\tupdate.'], ALL],
+    ['one left out', [`- ${second}`], SECOND],
+    ['one in other words', [`- A small, new update.\n- ${second}`], SECOND],
+    ['one cut short', [`- A small\n- ${second}`], SECOND],
+    ['one broken over two messages', ['A small', 'update.', second], SECOND],
+    ['printed for Main, but not posted', ['You have two notes.'], NONE],
     ['no message at all', [], NONE],
-    ['posted in another thread', [{ text: list, thread: 'made-running' }], NONE],
-    ['written to Main and not by it', [{ text: list, role: 'user' }], NONE],
-    ['posted before the time that counts', [{ text: list, at: '2026-12-22T16:59:59.999Z' }], NONE],
-    ['one added after the showing', [{ text: list }], ['some-shown', ['Added later.'], two, true], { note: oldNote + '- Added later.\n' }],
-    ['a saved one that was not posted', [{ text: second }], SECOND, { saved: both, note: without }],
-    ['a saved one that was posted, and its file goes', [{ text: list }], ALL, { saved: both, note: without }],
-  ]) same(await saveWith(withPosts(posts), over), expected, name);
-  same(await saveWith(path.join(noteDir, 'missing.sqlite')), NONE, 'when T3 cannot be read, every notice is kept');
+    ['one added after the showing', [list], ['some-shown', ['Added later.'], two, true], { note: oldNote + '- Added later.\n' }],
+    ['a saved one that was not posted', [second], SECOND, { saved: both, note: without }],
+    ['a saved one that was posted, and its file goes', [list], ALL, { saved: both, note: without }],
+  ]) same(saveWith(posted, over), expected, name);
 
   const said = (keep, shown) => C.buildUpdateBrief(noteFile, 't3run-9', keep, shown).split('\n').filter((line) => /^- |^Main /.test(line)).map((line) => line.slice(0, 18));
   same(said([], two), ['Main has shown the', '- A small update.', '- Another update.'], 'the Coordinator is told what the owner was shown');
@@ -391,7 +387,7 @@ runScenario(async () => {
   same([got.outcome, got.notices, got.note, got.saved], ['coordinator-cleared', [['none-shown', 2, 1, 0]], putBack, null], 'the lost notice is put back');
   same(got.calls[0].opts.brief.includes('- A small update.\n- Another update.'), true, 'the prompt lists the notices');
   // A clear that stopped after Main showed the first notice: the note is as it was, and the saved copy holds the second. The next clear puts that one back and not the first.
-  await saveWith(withPosts([{ text: first }]));
+  saveWith([first]);
   const cut = fs.readFileSync(`${noteFile}.unsent`, 'utf8');
   same([fs.readFileSync(noteFile, 'utf8'), cut], [oldNote, '\n## Unsent FYIs\n- Another update.\n'], 'a clear that stopped after a showing');
   const afterStop = await runCase({ oldNote: NOTE, saved: cut, note: NOTE, flags });
