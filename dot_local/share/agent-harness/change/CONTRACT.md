@@ -45,7 +45,10 @@ The file gains `sha256` and, with `--ask`, `card` (the decision run ID). No vouc
 rewrites the owner's words. The card shows the exact record. The owner can
 answer directly on desktop or mobile. Main can relay a listed choice with
 `decision-answer send --owner-message <id>` using a nonblank user message
-sent in Main from mobile or web. Main interprets natural language and T3
+sent in Main from mobile or web, or by the outside sign-in whose id is in
+`~/.config/agent-harness/owner-sign-in` (the owner's voice assistant). T3
+writes the sign-in into the message ID. Without that private file, or once it
+is deleted, no outside sign-in counts. Main interprets natural language and T3
 inline quotes. One message can answer several cards if it arrived after
 each card opened and before each answer. The gate checks the recorded
 choice for each card. Shared work requires fresh approval after any change
