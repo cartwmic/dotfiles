@@ -101,6 +101,12 @@ function fillOrClose(record, file) {
 function here() {
   return run("gh", "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner");
 }
+/** Where review and land find the request. A stored request is not an approved one: they look at the card's answer. */
+function store(record) {
+  const dir = path.join(state, "intents");
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  write(path.join(dir, record.sha256 + ".json"), record);
+}
 /** What the plan record says, for the card, or "" for a request whose design was skipped. A reviewed design is a plan the owner is asked to approve,
  * so it comes with a record like any other plan. A fault can quote the owner, so it is printed and never put in the action log. */
 function planRecord(record, file) {
@@ -232,6 +238,7 @@ function main() {
     record.sha256 = sha256;
     if (rest.length) record.card = askOwner(record, file);
     write(file, record);
+    if (rest.length) store(record);
     console.log("Intent: " + sha256 + (record.card ? "\nCard: " + record.card : ""));
     return { sha256 };
   }
@@ -246,9 +253,7 @@ function main() {
   if (bar.bar === "shared" && !record.card) throw Error("Run change intent " + file + " --ask for an owner card");
   const card = record.card ? evidence("card", record.card) : null;
   if (card) authorize(record, card);
-  const dir = path.join(state, "intents");
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  write(path.join(dir, record.sha256 + ".json"), record);
+  store(record);
   if (command === "closeout") return closeout(record);
   if (command === "brief") {
     const examples = record.examples ? ["What the owner will be able to do. Write a test for each sentence:", ...record.examples, "Owner lines"] : [];

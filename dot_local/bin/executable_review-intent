@@ -87,7 +87,7 @@ INTRO = (
     "A guarantee quoted here that the change does not keep is a finding, even when the restated intent does not mention it."
 )
 PERSONAL_INTRO = (
-    "The owner's intent is quoted below from the intent file this change was signed off against, exactly as written. Judge the change against it ahead of any restated intent in this brief. "
+    "The owner's intent is quoted below from the request this change was built from, exactly as written. Judge the change against it ahead of any restated intent in this brief. "
     "A guarantee quoted here that the change does not keep is a finding, even when the restated intent does not mention it."
 )
 NONE_LINE = "No ask or decision is cited by this change: judge it on the principles and the restated intent only, and say that no owner approval is cited."
