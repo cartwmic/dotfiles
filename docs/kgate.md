@@ -167,7 +167,7 @@ Every other exit-69 reason (a bad profile, a tree hash or tool version mismatch,
 
 ## The coordinator's pause
 
-The coordinator can pause new work on the fleet. Its pause is a folder, `$COORDINATOR_STATE_DIR/brake/` (when it is unset, the profile's own coordinator state: `~/.local/share/coordinator/brake/` on the personal profile and `~/.local/share/coordinator-work/brake/` on the work profile), with one file per reason, named for the trigger that wrote it (the inbox lag alarm writes `lag`). The pause is on while the folder holds any file.
+The coordinator can pause new work on the fleet. Its pause is a folder, `$COORDINATOR_STATE_DIR/brake/` (when it is unset: `~/.local/share/coordinator-work/brake/` on the work profile, and no pause on the personal profile, which has no coordinator any more), with one file per reason, named for the trigger that wrote it (the inbox lag alarm writes `lag`). The pause is on while the folder holds any file.
 
 Before it makes a pod, kgate looks at that folder. If it holds a file, the job prints one line naming each reason, `kgate: paused: waiting for the coordinator's pause to lift before creating a pod (cpu: <words>; lag: <words>)`, makes no pod and does not touch the cluster, and looks again every 10 s (`KGATE_BRAKE_POLL_S` changes that, for tests). When the folder is empty or missing it prints `kgate: the pause lifted after Ns; going on` and carries on as before. A reason that appears while it waits is named again. kgate does not know what a reason is: any file counts, except a dot file or a folder, so a new trigger needs nothing here. There is no switch to skip the wait.
 

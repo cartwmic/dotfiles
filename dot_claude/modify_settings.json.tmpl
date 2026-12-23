@@ -23,31 +23,28 @@
 # SessionStart playbook hook (axon-work-computer only): runs the private playbook's bin/playbook-context so the session starts
 # with that repo's context; stdout becomes session context. It is silent when the playbook is not cloned. The entry is found by
 # the playbook path in its command: other profiles remove only that entry, and user-added hooks are never touched.
-# T3 hook (the work profile, the agent host pod and a personal machine whose local data sets instances.coordinator.repo; NOT the personal desktop by default: .chezmoitemplates/coordinator_hook_off, which also governs the lead turn-end Stop hook below; and only while <repo>/src/t3-hook/hook.ts exists at apply time): the coordinator's hook prints the
+# T3 hook (the work profile only: .chezmoitemplates/coordinator_hook_off, which also governs the lead turn-end Stop hook below; and only while <repo>/src/t3-hook/hook.ts exists at apply time): the coordinator's hook prints the
 # settings entries it needs (`hook.ts --print-settings-json`; src/t3-hook/settings-entries.ts and the "Settings" section of
 # src/t3-hook/README.md there). Each apply installs exactly those entries, in the order printed, one group per entry, so a change to
 # what the hook needs reaches every profile with no edit here. The template reads no hook source text. Each profile runs its own
 # coordinator, so it gets its own repo and state dir:
-#   personal            repo instances.coordinator.repo, else the personal default; state $HOME/.local/share/coordinator
 #   axon-work-computer  repo instances.coordinator.repo, else $HOME/coordinator-work (docs/work-instance-handoff.md there);
 #                       state $HOME/.local/share/coordinator-work (docs/work-instance.md there)
 # The instances.coordinator.enabled flag is not read, so chezmoi never has to manage the daemon's unit. Each command runs the hook with
 # COORDINATOR_STATE_DIR set (the $HOME in it expands when the hook runs, not here) and starts node with the words of .chezmoitemplates/node_hook_launcher
-# (the node flags, and on the personal profile Node's compile cache under the XDG cache folder in front; the Cursor install uses the same words), then the entry's args. failClosed ends the command
+# (the Cursor install uses the same words), then the entry's args. failClosed ends the command
 # with "|| exit 2" (a failing hook blocks the call). t3Only starts it with the T3CODE_THREAD_ID guard, so it does nothing outside a T3 session.
 # They are found by "src/t3-hook/hook.ts" in their command: each apply drops them from every event and appends the printed ones.
 # Off (no hook file, or termux), they are removed. A checkout that cannot print its entries (an older hook without the flag, output that
 # is not schema 1 JSON, or a run that fails here) keeps the entries it already has: nothing is added or removed, and one line goes to stderr.
 # An agent applies on the work Mac only with Michael's confirmation for that action.
-# agentHost.removeCoordinatorHook (personal profile only, local data, default false; .chezmoitemplates/agent_host_config): true puts the hook in the
-# Off state above without looking for a hook file or running it, so the entries are removed. It is the cutover switch for omarchy, once the
-# coordinator runs on the agent host. Flip it back to false and apply this file to bring the entries back. It changes only this file.
-# Lead turn-end Stop hook (both desktop profiles): one Stop group running hooks/lead_turn_end.py, which asks `coordinator t3 turn-end` when a lead thread ends a turn. It is
+# Every personal machine is in the Off state above (.chezmoitemplates/coordinator_hook_off): no hook file is looked for or run, and the entries are removed.
+# Lead turn-end Stop hook (the work profile only): one Stop group running hooks/lead_turn_end.py, which asks `coordinator t3 turn-end` when a lead thread ends a turn. It is
 # registered here, in the user-level settings every T3 provider instance reads, and not in a seat file: the default `claudeAgent` instance has no seat file, so a lead thread
 # there (the sweep lead) never ran it. Seat files carry no copy, so a thread on seat-lead gets it once. The script skips the seats that must not be asked (builder, planner,
 # reviewer, scout, computer, coordinator, homelab-chat: its COORDINATOR_SEAT), a session with no T3CODE_THREAD_ID, a session with no seat that the ledger does not name a lead workstream's
 # thread (one the owner opens), and a one-shot `claude -p` a lead's shell started (it inherits the lead's seat and thread). See the script's docstring. The checkout and state directory are this profile's own
-# coordinator, the places the Pi extension uses. agentHost.removeCoordinatorHook removes the group, as it removes the coordinator hook. It fails open: a missing script or python3 allows the stop.
+# coordinator, the places the Pi extension uses. On a personal machine the group is removed, as the coordinator hook is. It fails open: a missing script or python3 allows the stop.
 # Pattern-kill guard (both desktop profiles): a PreToolUse hook on Bash and Monitor (both run shell commands) that refuses pkill and killall, so an agent's pattern kill
 # cannot hit another agent's jobs (the script is dot_local/share/agent-harness/hooks/refuse_pattern_kill.py, agent-harness README,
 # "Pattern-kill guard"). The entry is found by that script's path in its command: each apply drops it and appends the current one.
@@ -81,17 +78,14 @@ HOOK_COMMAND='p="$HOME/.local/share/agent-harness/external-skills/axon-agents-pl
 HOOK_MARKER='axon-agents-playbook/bin/playbook-context'
 {{- $t3repo := "" }}
 {{- $t3state := "" }}
-{{- if eq .profile "personal" }}
-{{-   $t3repo = includeTemplate "instance_repo" (dict "root" . "name" "coordinator") }}
-{{-   $t3state = "$HOME/.local/share/coordinator" }}
-{{- else if eq .profile "axon-work-computer" }}
+{{- if eq .profile "axon-work-computer" }}
 {{-   $t3repo = includeTemplate "instance_repo" (dict "root" . "name" "coordinator") }}
 {{-   $t3state = "$HOME/.local/share/coordinator-work" }}
 {{- end }}
 {{ $t3hook := printf "%s/src/t3-hook/hook.ts" $t3repo }}
 {{- $t3printed := "" }}
 {{- if eq (includeTemplate "coordinator_hook_off" .) "true" }}
-{{- /* agentHost.removeCoordinatorHook: the coordinator runs elsewhere (the agent host). T3_WANT=false is mode off: the printed entries are neither looked for nor run, and the installed ones are removed. */ -}}
+{{- /* A personal machine: the coordinator repository is retired. T3_WANT=false is mode off: the printed entries are neither looked for nor run, and the installed ones are removed. */ -}}
 T3_WANT=false
 {{- else if and $t3repo (stat $t3hook) }}
 {{- /* Run at render time. A checkout that cannot print its entries gives "" here, and the modify script then keeps what is installed. */ -}}
@@ -109,10 +103,7 @@ T3_MARKER='src/t3-hook/hook.ts'
 {{- $leadRepo := includeTemplate "instance_repo" (dict "root" . "name" "coordinator") }}
 {{- $leadState := joinPath .chezmoi.homeDir ".local/share/coordinator" }}
 {{- if eq .profile "axon-work-computer" }}{{ $leadState = joinPath .chezmoi.homeDir ".local/share/coordinator-work" }}{{ end }}
-{{- /* Personal leads hand decisions up with t3_thread_send (P-24), so the refusal's `ledger open` line is rewritten there; the work profile keeps it. */ -}}
-{{- $leadEscalation := "" }}
-{{- if eq .profile "personal" }}{{ $leadEscalation = " --escalation native-t3" }}{{ end }}
-{{- $leadCommand := printf `g="$HOME/.local/share/agent-harness/hooks/lead_turn_end.py"; [ -r "$g" ] || exit 0; python3 "$g" --repo %s --state %s%s; [ $? -eq 2 ] && exit 2; exit 0` (includeTemplate "shquote" $leadRepo) (includeTemplate "shquote" $leadState) $leadEscalation }}
+{{- $leadCommand := printf `g="$HOME/.local/share/agent-harness/hooks/lead_turn_end.py"; [ -r "$g" ] || exit 0; python3 "$g" --repo %s --state %s; [ $? -eq 2 ] && exit 2; exit 0` (includeTemplate "shquote" $leadRepo) (includeTemplate "shquote" $leadState) }}
 {{- if eq (includeTemplate "coordinator_hook_off" .) "true" }}
 LEAD_STOP_WANT=false
 {{- else }}
