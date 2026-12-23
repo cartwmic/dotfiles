@@ -164,7 +164,7 @@ class CommandTest(ScratchFile):
         self.assertEqual(lines[0].split(), ["seat", "model", "effort", "instance", "harness"])
         self.assertEqual(len(lines), 1 + len(SEATS) + 2)
         rows = {line.split()[0]: line.split() for line in lines[1:]}
-        self.assertEqual(rows["coordinator"], ["coordinator", "claude-opus-5-5", "medium", "coordinator", "claude-code"])
+        self.assertEqual(rows["coordinator"], ["coordinator", "claude-opus-5-6", "medium", "coordinator", "claude-code"])
         self.assertEqual(rows["main"], ["main", "gemini-4-neon", "medium", "antigravity", "antigravity"])
         self.assertEqual(rows["reviewers.neon"], ["reviewers.neon", "gemini-4-neon", "medium", "antigravity", "antigravity"])
 
@@ -182,8 +182,8 @@ class CommandTest(ScratchFile):
     def test_get_prints_key_value_lines_and_json_prints_the_files_own_object(self):
         r = run_cli(["get", "coordinator"], self.file)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stdout.splitlines(), ["model=claude-opus-5-5", "effort=medium", "instance=coordinator", "harness=claude-code",
-                                                 "label=Opus 5.5 medium (via Claude Code)"])
+        self.assertEqual(r.stdout.splitlines(), ["model=claude-opus-5-6", "effort=medium", "instance=coordinator", "harness=claude-code",
+                                                 "label=Opus 5.6 medium (via Claude Code)"])
         r = run_cli(["get", "coordinator", "--json"], self.file)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(json.loads(r.stdout), load_fixture()["coordinator"])
@@ -305,7 +305,7 @@ class CommandTest(ScratchFile):
         shutil.copy(FIXTURE, home / ".config/agent-harness/seat-models.json")
         r = run_cli(["show"], path=None, home=home)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("claude-opus-5-5", r.stdout)
+        self.assertIn("claude-opus-5-6", r.stdout)
         r = run_cli(["check"], path=None, home=self.dir / "empty-home")
         self.assertEqual(r.returncode, 1)
         self.assertIn(str(self.dir / "empty-home/.config/agent-harness/seat-models.json"), r.stderr)
@@ -589,7 +589,7 @@ class SharedCorpusTest(ScratchFile):
         ("a wrong effort on a seat", "off", lambda o: o["lead"]["options"].__setitem__(0, {"id": "effort", "value": "ultra"}),
          "lead " + EFFORTS_SONNET),
         ("a wrong effort on a reviewer", "off", lambda o: o["reviewers"][0]["options"].__setitem__(0, {"id": "effort", "value": "ultra"}),
-         'reviewers[0] effort "ultra" is not allowed on claude model claude-opus-5-5 (allowed: low, medium, high, xhigh, max, ultrathink)'),
+         'reviewers[0] effort "ultra" is not allowed on claude model claude-opus-5-6 (allowed: low, medium, high, xhigh, max, ultrathink)'),
         ("Opus 5.6 accepts xhigh", "off", lambda o: o["builder"].update(model="claude-opus-5-6"), None),
         ("Opus 5.6 lists its six efforts", "off",
          lambda o: o["lead"].update(model="claude-opus-5-6", options=[{"id": "effort", "value": "ultra"}]),
