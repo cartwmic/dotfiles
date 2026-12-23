@@ -71,9 +71,10 @@ class WhatLeaves(unittest.TestCase):
         self.assertEqual(copy({**HINT, "change_id": PROSE, "cost_usd": PROSE}), ([{k: v for k, v in HINT.items() if k not in ("change_id", "cost_usd")}], 0))
 
     @unittest.skipUnless((SCRIPT.parent / "process_week.py").exists(), "the page's own part is not here yet")
-    def test_the_copy_keeps_every_row_the_page_reads(self):
+    def test_the_page_knows_every_row_that_is_sent(self):
         import process_week
-        self.assertEqual(cll.KEEP, process_week.LANDED)
+        for kind, outcomes in cll.KEEP.items():
+            self.assertLessEqual(set(outcomes), set(process_week.LANDED.get(kind, ())), kind)
 
     def test_another_action_is_not_copied_and_not_counted(self):
         self.assertEqual(copy({**MERGED, "action": "vouch"}, {**MERGED, "action": PROSE}, {"kind": "tick"}), ([], 0))

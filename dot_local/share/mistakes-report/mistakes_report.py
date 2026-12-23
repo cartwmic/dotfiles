@@ -362,7 +362,7 @@ def render_page(m):
     names = {c["id"]: c for c in m["classes"]}
 
     def exs(lst):
-        return "".join('<p class="ex small"><code>%s</code> round %s: “%s”</p>' % (h(e["item"]), h(str(e["round"])), h(e["quote"])) for e in lst) or "<span class=\"small\">none</span>"
+        return "".join('<p class="ex small"><code>%s</code>%s: “%s”</p>' % (h(e["item"]), "" if e["round"] is None else " round %s" % h(str(e["round"])), h(e["quote"])) for e in lst) or "<span class=\"small\">none</span>"
 
     def total(table, week):
         c = m["totals"][table][week]
@@ -470,10 +470,10 @@ def publish(base, state_dir, html):
 
 # ---------- one run ----------
 
-def process_section(where, review, escapes, wins, now):
+def process_section(where, review, wins, now):
     """-> (the html of "How the process did", its part of the run record). If it fails, the page says so and keeps its other tables."""
     try:
-        p = process_week.build(process_week.read_process(where, now), review, escapes, wins, now)
+        p = process_week.build(process_week.read_process(where, now), review, wins, now)
         return process_week.render(p), {"logs_missing": p["missing"], "logs_old": [text for text, alarm in p["clocks"] if alarm], "rows_skipped": p["bad"],
                                         "removal_proposals": [n for n, _ in p["proposed"]]}
     except Exception as e:      # any fault in this section, which reads five logs other tools write
@@ -531,7 +531,7 @@ def run(a, model_fn=None, now=None):
         for cid, row in table.items():
             row["last"] = last.get(cid, 0)
     totals = week_totals({"findings": findings, "escapes": escapes}, items, review, wins, now, from_snapshot)
-    process_html, process_record = process_section(where, review, totals["escapes"], wins, now)
+    process_html, process_record = process_section(where, review, wins, now)
     partial = config.get("logs_partial_before") if wins["last"][0] < datetime.fromisoformat(config["logs_partial_before"]).replace(tzinfo=timezone.utc) else ""
     model = {"generated": now.strftime("%Y-%m-%d %H:%M"), "run_id": uuid.uuid4().hex[:12], "this": wins["this"][0:1] + (now,), "last": wins["last"],
              "last_source": last_source, "model": config["model"], "classes": config["classes"], "findings": findings, "escapes": escapes,

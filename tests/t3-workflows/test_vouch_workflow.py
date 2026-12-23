@@ -56,9 +56,16 @@ for (const writer of ['opus', 'gpt-6.3-astra', 'planner (opus 5.5)', 'an unknown
   same(r.calls.map(c => [c.name, c.opts.model.model]),
     [['review-opus','claude-opus-5-6'], ['review-neon','gemini-4-neon'], ['review-astra','gpt-6.3-astra']], writer);
   same(allCalls.at(-1), {n:3,concurrency:'unbounded'}, 'parallel');
-  same(r.calls.map(c => c.opts.interactionMode), ['plan','plan','plan'], 'read only');
   same([r.result.passed, logged().reviewers], [true, 3], 'signed');
 }
+""")
+
+    def test_only_the_claude_reviewer_leaves_plan_mode(self):
+        self.replay(r"""
+script.fails = name => name === 'review-opus' ? "the agent's turn was cut short: lost" : null;
+const r = await submit();
+same(r.calls.map(c => [c.name, c.opts.interactionMode]),
+  [['review-opus','default'], ['retry-opus','default'], ['review-neon','plan'], ['review-astra','plan']], 'mode');
 """)
 
     def test_a_page_with_only_notes_signs_off_and_lists_them(self):
