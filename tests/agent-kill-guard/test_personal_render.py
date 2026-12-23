@@ -73,6 +73,28 @@ class PersonalRender(unittest.TestCase):
             'ONE_TEST = "One Python test while editing is fine here: `python3 tests/<folder>/test_x.py Class.test_m` (the file run directly), `python3 -m unittest pkg.module.Class.test_name`, `pytest path.py::test_x` or `pytest -k expr`."',
         '        message = Matched(_comment_refusal(gh, repo or "OWNER/REPO"), "gh " + command)':
             '        message = Matched(PUBLIC_COMMENT % (gh.group, gh.verb, repo or "OWNER/REPO", gh.group, gh.verb), "gh " + command)',
+        "              `issue-open --title T --body-file F`, which checks the title and the body for private details, then runs":
+            "              `issue-open --title T --body-file F`, which expands the `{{claim:ID}}` tokens in F (`claims ran --expect-exit N -- <cmd>`, `claims read`, `claims said` and `claims none` print them), adds the Sources footer, then runs",
+        "              `gh issue create` as a child process the hook never sees. `gh issue comment|close|view|list` pass, and `gh issue edit` with text is refused (dotfiles issue 890). The rule refuses only on the agent host pod, and":
+            "              `gh issue create` as a child process the hook never sees. `gh issue comment|close|view|list` pass, and `gh issue edit` with text is refused (dotfiles issue 890). The rule refuses only where `src/claims/cli.ts` exists in",
+        "              there only where the coordinator checkout still holds `src/claims/cli.ts`.":
+            "              the profile's coordinator checkout (the file `claims` runs), so a machine that has this hook before it has the coordinator pull is not left unable to file an issue.",
+        'ISSUE_OPEN_CLI = "src/claims/cli.ts"  # a file of the coordinator checkout: the issue rule refuses only where it exists':
+            'ISSUE_OPEN_CLI = "src/claims/cli.ts"  # the coordinator file `claims` (so `issue-open`) runs: the issue rule refuses only where it exists',
+        '    "`gh issue create` is refused in agent sessions: nothing checks an issue title or body typed by hand for private details before it is public. "':
+            '    "`gh issue create` is refused in agent sessions: an issue body typed by hand states facts (a count, a state, a line of code) with no source, and nothing checks them before a person reads it. "',
+        '    "Use `issue-open --title T --body-file F [--repo OWNER/REPO] [--label L ...]` (F is the body file, `-` reads it from stdin). It checks both, posts the body as written and prints the issue\'s URL. "':
+            '    "Use `issue-open --title T --body-file F [--repo OWNER/REPO] [--label L ...]` (F is the body file, `-` reads it from stdin). Put each fact in the body as the token a tool printed: "',
+        '    "`issue-open --dry-run ...` shows the body and creates nothing. "':
+            '    "`claims ran --expect-exit N -- <cmd>` (N is the exit the command must give: 0 for a pass, 1 for a control that must fail) or `claims read <repo>:<path>:<a>-<b>` print `{{claim:ID}}`; where nothing can be observed, `claims said <text>` or `claims none <reason>` print one that shows as unsourced. "',
+        '         "read", "kill", "brew", "apt", "apt-get", "dnf", "pacman", "pip", "pip3", "ledger", "pr-open", "pr-body-check", "public-text-check"}  # programs whose arguments are text, not a command to run: a searcher\'s name among them is not a search':
+            '         "read", "kill", "brew", "apt", "apt-get", "dnf", "pacman", "pip", "pip3", "claims", "ledger", "pr-open", "pr-body-check", "public-text-check"}  # programs whose arguments are text, not a command to run: a searcher\'s name among them is not a search',
+        '    """True on the agent host pod while its coordinator checkout (ctx.coordinator_repo, else ~/git/coordinator) holds ISSUE_OPEN_CLI."""':
+            '    """True when this machine can run `issue-open`: the coordinator checkout (ctx.coordinator_repo, else ~/git/coordinator) holds the claims command. Until it does, a refusal',
+        '    """ISSUE_OPEN, from gh_surface\'s verdict: an issue made by `gh issue create`, a REST POST on `issues` or the graphql `createIssue` has to go through `issue-open`, where the rule is':
+            '    """ISSUE_OPEN, from gh_surface\'s verdict: an issue made by `gh issue create`, a REST POST on `issues` or the graphql `createIssue` has to go through `issue-open`. It waits until',
+        '    armed. The refusals of the table (an issue\'s text, `gh issue delete`) hold everywhere."""':
+            '    the coordinator checkout holds the claims command; the refusals of the table (an issue\'s text, `gh issue delete`) do not wait, since they name no tool to install."""',
     }
 
     def test_every_line_of_the_personal_render_is_in_the_work_render(self):
@@ -121,7 +143,7 @@ class PersonalRender(unittest.TestCase):
         """Every refusal the personal render can give, and its module docstring, is free of the retired word "ledger". Each case must be refused by the rule it names, and together they reach every rule the personal render runs."""
         bash_rules = _load_personal_bash_rules()
         with tempfile.TemporaryDirectory() as home:
-            stub = Path(home) / "coordinator"  # a coordinator checkout that holds the claims command, so the issue rule is armed
+            stub = Path(home) / "coordinator"  # a coordinator checkout that holds the file the issue rule looks for, so the issue rule is armed
             (stub / "src" / "claims").mkdir(parents=True)
             (stub / "src" / "claims" / "cli.ts").write_text("")
             live = os.path.join(home, "git", "coordinator")
@@ -171,6 +193,7 @@ class PersonalRender(unittest.TestCase):
                     self.assertEqual(name, rule)
                     refused_by.add(name)
                     self.assertNotIn("ledger", str(message).lower())
+                    self.assertNotIn("`claims ", str(message))  # not installed on personal (tests/profiles/test_retired_commands.py)
 
             # issue_body and live_git read the coordinator checkout, which a personal desktop does not have: outside the agent host pod they say nothing.
             for text, kw in (("gh issue create --title x --body y", {"coordinator_repo": str(stub)}), ("git reset --hard origin/main", {"cwd": live})):

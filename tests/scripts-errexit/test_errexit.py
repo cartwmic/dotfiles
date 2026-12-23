@@ -1,7 +1,7 @@
 """Every /bin/sh script in the script folders either stops on error or says why it does not (A-SCR-3).
 
 A file under dot_local/bin, dot_local/user_scripts, bin, termux or scripts whose first line is exactly `#!/bin/sh` is checked, `.tmpl` files
-included (their source text is read). It passes when either
+included (their source text is read, without the lines that only hold a template action, such as `{{ if ... -}}`). It passes when either
 - its second line is `# errexit: not used because <reason>` with a reason after `because`, or
 - the first line after the shebang that is neither blank nor a comment is a `set` that turns on `-e` (`set -e`, `set -eu`, `set -u -e`, ...).
 
@@ -25,6 +25,9 @@ SHEBANG = b"#!/bin/sh"
 REASON = b"# errexit: not used because "
 # a `set` whose flag group holds e, as the first word(s) of a command: `set -e`, `set -eu`, `set -u -e`; not `set -o errexit`, not `set -- -e`
 SET_E = re.compile(r"(?:^|[;&|])\s*set\s+(?:-[A-Za-z]+\s+)*-[A-Za-z]*e[A-Za-z]*(?=$|[\s;&|])")
+
+# whole lines that hold one template action or comment and nothing else; a template comment may run over several lines
+TEMPLATE_LINES = re.compile(rb"^\{\{(?:-? ?/\*.*?\*/ ?-?|[^\n{}]*)\}\}[ \t]*\n", re.M | re.S)
 
 
 def _passes(data: bytes) -> bool:
@@ -55,6 +58,8 @@ def find_offending(root: Path) -> list[str]:
                     data = path.read_bytes()
                 except OSError:
                     continue
+                if name.endswith(".tmpl"):
+                    data = TEMPLATE_LINES.sub(b"", data)
                 if b"\x00" in data[:8192] or data.split(b"\n", 1)[0] != SHEBANG:
                     continue
                 if not _passes(data):
@@ -115,6 +120,15 @@ class ErrexitTest(unittest.TestCase):
             done = subprocess.run([sys.executable, str(Path(__file__).resolve()), "--root", str(root)], capture_output=True, text=True, timeout=60)
             self.assertEqual(1, done.returncode, done.stdout + done.stderr)
             self.assertIn("dot_local/bin/offender.tmpl", done.stdout)
+
+    def test_a_template_is_read_without_its_action_lines(self):
+        header = b"{{- /* a note\nover two lines */ -}}\n{{ if ne .profile \"personal\" -}}\n"
+        body = b"#!/bin/sh\n{{ if .x -}}\n# one\n{{ else -}}\n# two\n{{ end -}}\n"
+        for label, data, passes in (("actions between the comments", body + b"set -eu\n", True), ("a header before the shebang", header + body + b"set -eu\n", True),
+                                    ("no set -e", body + b"echo hi\n", False), ("a header hides nothing", header + body + b"echo hi\n", False)):
+            with self.subTest(label), tempfile.TemporaryDirectory(prefix="errexit-template-") as tmp:
+                _write(Path(tmp), "dot_local/bin/case.tmpl", data)
+                self.assertEqual([] if passes else ["dot_local/bin/case.tmpl"], find_offending(Path(tmp)))
 
     def test_skips_symlinks_binaries_other_shebangs_and_other_folders(self):
         with tempfile.TemporaryDirectory(prefix="errexit-skip-") as tmp:

@@ -99,7 +99,7 @@ MAIN_SKILL_TOKENS = (
     "--reason-stdin <<'DECISION_NOTE_END'", "DECISION_NOTE_END", "run `open-items --json`", "`fleet-view --more`", "`fleet-view --more notes`", "`fleet-view --item <number>`",
     "what's currently moving?", "catch me up", "**Any check-in or status question**", "(answered by Main)", "Decision needed [", "DECISION_MSG_END", "never reuse an `--id`", "already answered",
     "needs a reason", "Kept until a run waits for it.", "Delivered.", "Already delivered.", "Never change my choice and never write a reason for me.",
-    "t3 workflow store set decision-inbox",
+    "`~/.config/agent-harness/owner-sign-in`", "Check the id, not the text", "t3 workflow store set decision-inbox",
 )
 BAR_HAND_UP = "a worker goes to its lead, a lead hands it up, the coordinator asks me and puts the answer in the brief."
 DOGFOOD = (
