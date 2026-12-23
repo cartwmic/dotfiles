@@ -385,7 +385,7 @@ class Retry(Gate):
         git("commit", "-q", "--allow-empty", "-m", "topic")
         for name, text in (("gh", POSTING_GH),
                            ("plane-item", '#!/bin/sh\n[ "$*" = "exists ABC-7" ]\n'),
-                           ("pr-body-check", '#!/bin/sh\npython3 "{0}" gate "$@" && python3 "{0}" degraded "$@"\n'.format(HOOKS / "pr_plane_key.py"))):  # the two steps of the real one
+                           ("pr-body-check", '#!/bin/sh\npython3 "%s" gate "$@"\n' % (HOOKS / "pr_plane_key.py"))):  # the step of the real one that reads a body
             (self.home / "bin" / name).write_text(text)
             (self.home / "bin" / name).chmod(0o755)
         shutil.copy(bin_render.script("pr-open", "personal"), self.home / "bin/pr-open")
