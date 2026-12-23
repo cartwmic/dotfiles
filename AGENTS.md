@@ -295,9 +295,7 @@ Done means all of the following that apply:
   source-only docs, confirm they remain ignored; there is no live target to preview.
 - On the personal Mac (the homelab path is personal only; a machine with its own cluster files uses `kgate` for a second cluster, see `docs/kgate.md`), the heavy suites, `tests/heavy-gate` (about 9 minutes) and `tests/workstream-rank`, run on the cluster, not on this Mac: `run-and-wake -- kgate -- sh -c 'python3 -m unittest discover -s tests/heavy-gate && python3 -m unittest discover -s tests/workstream-rank'` (profile `kgate.toml`, moved there 2026-11-05 after a parity run matched; contract in `docs/kgate.md`). Undo: run the same commands under `heavy-gate --wait 7200 --` on the Mac. Other suites run directly.
 - On a personal Linux machine run tests with `kgate test` (`docs/kgate.md`, "kgate test") and other heavy jobs with `run-and-wake -- kgate -- CMD`, not through `heavy-gate`. A big test run typed bare is moved to the cluster by the agent hook (agent-harness README, "Big test runs").
-- No existing test was made to pass by cutting its text. CI step `Test edits` (`scripts/check-test-edits.py`, run on each
-  pull request over every commit) fails a commit that removes text from an existing test file unless its message has a
-  `Test-edit: <why the removed text was wrong>` line in its message (any paragraph). Fix the code first; the line is for a test that was wrong.
+- No existing test was made to pass by cutting its text. Fix the code first; reviewers look for cut tests.
 - An agent session's Bash hook refuses a bare `chezmoi apply`, `chezmoi update`, `chezmoi init --apply`, `dotfiles-update`, a by-hand `run_*` script of the chezmoi source and git `pull`, `merge`, `checkout`, `reset` in that checkout; on `personal` use `dotfiles-apply [--contains SHA] [PATH...]`, which applies only a commit a main run has tested. The logged way past for one command is `DOTFILES_APPLY_OVERRIDE='<why>' <command>`.
 - A real `chezmoi apply` ran only with explicit user approval (on `personal`,
   the standing personal approval for merged work covers a merged PR's own targets). If verification
