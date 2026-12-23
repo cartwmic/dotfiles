@@ -996,12 +996,17 @@ change("print('a   b')\n");
 assert.match(told(await review(),second),/It adds two pages\. The lead marked that declined \(Line 2 is in\.\)\. Say it again only if that is wrong or/);
 settle('declined','4-'+second.name+'-fits');
 await reject('',/Await owner decision fits-3,/,[7],'',{change:null});
-decision('fits-3',asked(),'reject','no','Leave the pages out.');
+decision('fits-3',asked(),'reject','no','Leave the pages out.',{answer:{answeredAt:'2026-12-19T00:05:00Z'}});
 await reject('',/An answered owner card for this exact request is required/,[7],'',{change:null});
-// The reviewer takes it back.
-says=()=>({});
+// Every review tells it of the no until it takes the doubt back, whether the lead marks the doubt fixed or declined.
+const no='Last time you said it does not fit: It adds two pages. The owner said no to the merge (Leave the pages out.). Say it again unless this diff settles it.';
+settle('fixed','4-'+second.name+'-fits');
 change("print('a    b')\n");
-assert.equal(told(await review(),second),'Last time you said it does not fit: It adds two pages. The owner said no to the merge (Leave the pages out.). Say it again unless this diff settles it.');
+assert.equal(told(await review(),second),no);
+settle('declined','5-'+second.name+'-fits');
+says=()=>({});
+change("print('a     b')\n");
+assert.equal(told(await review(),second),no);
 await merges(); assert(!fs.existsSync(file('decision')));
 """)
 

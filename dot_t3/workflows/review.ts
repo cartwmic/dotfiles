@@ -4,7 +4,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { appendAction } from "../../.local/share/agent-harness/change/actionlog.ts";
 import { intentBody } from "../../.local/share/agent-harness/change/intent.ts";
-import { askedRound, assignment, claimedLines, doubts, finished, fitsQuestion, lineKeys, madeUp, matchesExecution, mustHold, newRound, withMark } from "../../.local/share/agent-harness/change/review.ts";
+import { askedRound, assignment, claimedLines, doubts, finished, fitsKey, fitsQuestion, lineKeys, madeUp, matchesExecution, mustHold, newRound, withMark } from "../../.local/share/agent-harness/change/review.ts";
 import type { Finding, Reviewed } from "../../.local/share/agent-harness/change/review.ts";
 import { chunks, hunks, unitText } from "../../.local/share/agent-harness/change/units.ts";
 import { loadSeatModels, modelOf } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
@@ -149,13 +149,16 @@ workflow("review", {
       return newRound(now, at) === now ? null : { type: "round", ...at };
     });
     const round = record.rounds.length;
-    const request = fitsQuestion(record), card = request && await io.evidence("answer", request.key);
+    // The newest answer about the fit. A yes is for the doubts it names. A no holds until the reviewer says that the work fits,
+    // so it is told also when the lead marked the doubt fixed.
+    const card = await io.evidence("answer", fitsKey(record)), answer = card?.answeredBy ? card.choice : "";
     const settled = (seat: Reviewer) => {
       const doubt = doubts(record).raised.findLast(item => item.reviewer === seat.name), mark = doubt && record.marks[doubt.id];
+      if (doubt && answer && answer !== "approve") {
+        return "The owner said no to the merge" + (card.reason ? " (" + card.reason + ")" : "") + ". Say it again unless this diff settles it.";
+      }
       if (!mark || mark.mark === "fixed") return "";
-      const no = card?.reason ? " (" + card.reason + ")" : "";
-      if (card?.answeredBy) return card.choice === "approve" ? "The owner approved it all the same. Say it again only if this diff adds a new misfit."
-        : "The owner said no to the merge" + no + ". Say it again unless this diff settles it.";
+      if (answer && card.key === fitsQuestion(record)?.key) return "The owner approved it all the same. Say it again only if this diff adds a new misfit.";
       return "The lead marked that " + mark.mark + " (" + mark.reason + "). Say it again only if that is wrong or this diff adds a new misfit.";
     };
     const jobs: Job[] = [];
