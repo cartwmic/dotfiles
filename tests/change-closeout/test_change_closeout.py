@@ -10,11 +10,14 @@ import os
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests/support"))
+import bin_render  # noqa: E402
 EXAMPLES = ["You can ask for a refund by text.", "You see the refund date."]
 
 
@@ -141,6 +144,22 @@ class ChangeCloseout(unittest.TestCase):
         self.assertEqual(brief[-2:], ["Builder: <model>", "Intent: " + self.read("intent.json")["sha256"]])
         self.assertNotIn("Plane: AGENT-1", brief)
         self.assertTrue([line for line in brief if "pr-open adds 'Plane: AGENT-1' from the request" in line], brief)
+
+    def test_the_way_out_that_a_missing_plane_line_names_fills_it_in(self):
+        """The refusal, `change brief` and `pr-open`, each the real one: whoever follows the words does not meet the same refusal again."""
+        refusal = (ROOT / "dot_local/share/agent-harness/hooks/pr_plane_key.py").read_text()
+        self.assertIn("Put the `Intent:` line that `change intent --ask` or `change brief` prints in the body", refusal)
+        for name, does in (("gh", 'for a in "$@"; do case $a in body=@*) cp "${a#body=@}" "$HOME/posted" ;; esac; done; echo "open false"'), ("pr-body-check", "exit 0"), ("public-text-check", "exit 0")):
+            (self.bin / name).write_text("#!/bin/sh\n" + does + "\n")
+            (self.bin / name).chmod(0o755)
+        self.intent()
+        self.change("intent")
+        printed = [line for line in self.change("brief").splitlines() if line.startswith("Intent: ")]
+        self.assertEqual(len(printed), 1)
+        (self.repo / "body.md").write_text("What changed.\n\n" + printed[0] + "\n")
+        result = subprocess.run(["sh", str(bin_render.script("pr-open", bin_render.PERSONAL)), "--edit", "7", "--body-file", "body.md"], cwd=self.repo, env=self.env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.dir / "posted").read_text(), "What changed.\n\nPlane: AGENT-1\n" + printed[0] + "\n")
 
     def test_an_intent_approved_without_examples_keeps_its_hash(self):
         self.intent(examples=None)
