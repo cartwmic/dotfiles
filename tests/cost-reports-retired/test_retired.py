@@ -26,19 +26,19 @@ UNITS = ("session-cost.service", "session-cost.timer")
 CODE, AUDIT = ".local/share/token-efficiency/", ".local/share/steward-checks/audit-1116/"
 # What an earlier apply installed (the Linux hosts had all of it, a personal Mac only the audit).
 RETIRED = (".local/bin/session-cost",
-           *(CODE + n for n in ("README.md", "analyze.py", "baseline-linux-era.md", "collect.py", "rereads.py", "session_cost.py", "workstreams.py")),
+           *(CODE + n for n in ("README.md", "analyze.py", "collect.py", "rereads.py", "session_cost.py", "workstreams.py")),
            *(AUDIT + n for n in ("README.md", "lead_rule.py", "A-spend-map/spend_map.py", "B-rework/rework_analysis.py", "B-rework/rework_common.py", "B-rework/rework_run.py",
                                  "B-rework/rework_scan.py", "C-time/scan_transcripts.py", "C-time/t3_snapshot.py", "C-time/time_map.py", "D-instructions/compliance_grep.py",
                                  "D-instructions/fixed_cost_from_requests.py", "D-instructions/instruction_load.py", "D-instructions/session_start_cost.py")))
 # What the reports collected or a person left beside them, and the checks that stay.
-DATA = (".local/state/token-efficiency/usage.db", ".local/state/token-efficiency/log.jsonl", ".local/share/token-efficiency-snapshots/2026-12-06.json",
+DATA = (".local/state/token-efficiency/usage.sqlite", CODE + "baseline-linux-era.md", ".local/state/token-efficiency/log.jsonl", ".local/share/token-efficiency-snapshots/2026-12-06.json",
         ".local/state/agent-ops/landing-log-copy.jsonl", CODE + "notes-by-hand.md", AUDIT + "out/result.json")
 NAMES = re.compile(r"session-cost|session_cost|share/token-efficiency|audit-1116|retro-token-audit|token[-_]refresh|sessionCost|standing-cost|STANDING_SESSION_COST")
 # The places that may still name them: what retires them, this test, and records of the past.
 MAY_NAME = {".chezmoiignore", ".chezmoiremove", RETIRE.name, "docs/profiles.md", "tests/README.md", "tests/cost-reports-retired/test_retired.py",
             "tests/auditing-obligations/test_standing.py", "tests/golden-effects/work-mac.jsonl", "dot_local/share/agent-harness/agent_check/gold/intent-preservation.jsonl",
-            # In a comment only: an edit would make the next apply load the backup timers again.
-            "run_onchange_after_95_mac_backup_systemd.sh.tmpl"}
+            # In a comment only: an edit would make the next apply load these timers again for nothing.
+            "run_onchange_after_93_qmd_refresh_systemd.sh.tmpl", "run_onchange_after_94_plane_sync_systemd.sh.tmpl", "run_onchange_after_95_mac_backup_systemd.sh.tmpl"}
 
 
 def chezmoi(tmp, home, data, *args, stdin=None, override=None):
@@ -66,7 +66,7 @@ class AppliedHome(unittest.TestCase):
 
     def check(self, home):
         self.assertEqual([n for n in RETIRED if (home / n).exists()], [])
-        self.assertEqual([n for n in DATA if (home / n).exists()], list(DATA))
+        self.assertEqual([n for n in DATA if (home / n).exists() and (home / n).read_text() == "x"], list(DATA))
         self.assertIsNone(shutil.which("session-cost", path=str(home / ".local/bin")))       # the example: the command is not found
         self.assertTrue((home / ".local/share/steward-checks/burn-check.ts").is_file())      # the limit warnings stay
 

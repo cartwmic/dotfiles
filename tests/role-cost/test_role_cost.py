@@ -167,6 +167,7 @@ class RoleCost(unittest.TestCase):
         self.turn("Seat: Scout", "claudeAgent", "seat-scout", usage(500, 0, 0, 0, "claude-a"), at="2026-12-20T23:59:59.999Z")
         self.cost(bucket("claude", "claude-a", 1, 0, 0, 0, day="2026-12-21"), bucket("claude", "claude-a", 9, 0, 0, 0))
         self.assertEqual(self.table("--since", "2026-12-21", "--until", DAY), {"lead": 1, "builder": 9})
+        self.assertEqual((self.bin / "asked").read_text(), "usage cost --since 2026-12-21 --until %s\n" % DAY)
         self.assertNotIn("no token count", self.text)
 
     def test_rows_add_up_when_plain_rounding_would_not(self):
