@@ -239,7 +239,7 @@ class Command(unittest.TestCase):
         self.defaults = self.user / DEFAULTS.name
         for folder in (self.group, self.saved, self.runtime, self.user, root / "bin"):
             folder.mkdir(parents=True)
-        shutil.copy(DEFAULTS, self.defaults)   # 12G, no core limit
+        shutil.copy(DEFAULTS, self.defaults)   # 12G and 4 cores
         self.kernel(memory=12, used=2)
         (root / "bin/systemctl").write_text(SYSTEMCTL)
         (root / "bin/systemctl").chmod(0o755)
@@ -255,7 +255,7 @@ class Command(unittest.TestCase):
     def kernel(self, memory, used):
         (self.group / "memory.high").write_text(str(memory * GIB))
         (self.group / "memory.current").write_text(str(used * GIB))
-        (self.group / "cpu.max").write_text("max 100000")
+        (self.group / "cpu.max").write_text("400000 100000")
 
     def write(self, path, *lines, section="[Slice]"):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -297,10 +297,10 @@ class Command(unittest.TestCase):
     def test_each_change_is_one_write_and_one_log_line(self):
         change, none = "--user set-property app-t3code.slice ", "no limit"
         for asked, write, old, new, cpu_max in (
-                ("cores 1", change + "CPUQuota=100%", {"cores": none}, {"cores": "1"}, "100000 100000"),
+                ("cores 1", change + "CPUQuota=100%", {"cores": "4"}, {"cores": "1"}, "100000 100000"),
                 ("cores off", change + "CPUQuota=", {"cores": "1"}, {"cores": none}, "max 100000"),
                 ("memory 11G", change + "MemoryHigh=11G", {"memory": "12G"}, {"memory": "11G"}, "max 100000"),
-                ("defaults", "--user set-property --runtime app-t3code.slice MemoryHigh=12G CPUQuota=", {"memory": "11G", "cores": none}, {"memory": "12G", "cores": none}, "max 100000")):
+                ("defaults", "--user set-property --runtime app-t3code.slice MemoryHigh=12G CPUQuota=400%", {"memory": "11G", "cores": none}, {"memory": "12G", "cores": "4"}, "400000 100000")):
             with self.subTest(asked):
                 self.calls.write_text("")
                 self.log.unlink(missing_ok=True)
@@ -361,7 +361,7 @@ class Command(unittest.TestCase):
         self.run_it("cores", "1")
         out = self.run_it("defaults")
         self.assertIn("memory  now 12G, 2G in use; saved 12G (the default, in 40-agent-fence.conf)", out)
-        self.assertIn("cores   now no limit; saved no limit (no file sets it)", out)
+        self.assertIn("cores   now 4 of 8; saved 4 of 8 (the default, in 40-agent-fence.conf)", out)
         self.assertNotIn("warning", out)
         self.assertEqual((list(self.saved.iterdir()), [p.name for p in self.runtime.iterdir()], self.defaults.exists()), ([], ["50-CPUWeight.conf"], True))
 
