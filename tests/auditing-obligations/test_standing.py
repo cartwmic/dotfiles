@@ -8,8 +8,6 @@ import json
 import os
 import shlex
 import shutil
-import sqlite3
-import weakref
 import subprocess
 import sys
 import tempfile
@@ -19,8 +17,10 @@ from pathlib import Path
 sys.path.insert(0, str(support.SCRIPTS))
 import obligations  # noqa: E402
 import standing  # noqa: E402
+import t3_store  # noqa: E402
 
 SCRIPT = support.SCRIPTS / "standing.py"
+TABLES = "orchestration_v2_projection_"
 STATE = Path(support.STATE) / "auditing-obligations"
 N0 = datetime.datetime(2030, 1, 3, 0, 0, 0, tzinfo=datetime.timezone.utc)
 DAY = datetime.timedelta(days=1)
@@ -51,29 +51,22 @@ class World:
 
     def __init__(self):
         shutil.rmtree(STATE / "standing", ignore_errors=True)
-        self.t3 = tempfile.mkdtemp(dir=support.SCRATCH)
-        (Path(self.t3) / "userdata").mkdir()
-        self.db = sqlite3.connect(Path(self.t3) / "userdata" / "statev2.sqlite")
-        weakref.finalize(self, self.db.close)
-        self.db.executescript("""
-            CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, title TEXT, provider_instance_id TEXT, archived_at TEXT, deleted_at TEXT, payload_json TEXT);
-            CREATE TABLE orchestration_v2_projection_messages (message_id TEXT PRIMARY KEY, thread_id TEXT, run_id TEXT, role TEXT, created_at TEXT, streaming INTEGER, payload_json TEXT);""")
+        self.t3 = Path(tempfile.mkdtemp(dir=support.SCRATCH))
         self.n = 0
-        self.thread("t-lead", "A lead thread", "seat-lead")
+        self.thread("t-lead", "A lead thread")
+        self.msg("2029-01-01T00:00:00.000Z", by="agent")   # long before every window: a store always has messages
         self.log = Path(support.STATE) / "agent-ops" / "workflows.jsonl"
         if self.log.exists():
             self.log.unlink()
 
-    def thread(self, tid, title, seat, payload="{}"):
-        self.db.execute("INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,NULL,NULL,?)", (tid, title, seat, payload))
-        self.db.commit()
+    def thread(self, tid, title, payload="{}", archived_at=None):
+        t3_store.add(self.t3, TABLES + "threads", thread_id=tid, title=title, archived_at=archived_at, deleted_at=None, payload_json=payload)
 
     def msg(self, at, thread="t-lead", text="please move the export first", by="user", role="user", payload=None, run=None):
         """A message, by default the owner's. As in T3, every message has a run: `run`, or one of its own."""
         self.n += 1
         p = {"createdBy": by, "text": text, **(payload or {})}
-        self.db.execute("INSERT INTO orchestration_v2_projection_messages VALUES (?,?,?,?,?,0,?)", (f"m{self.n}", thread, run or f"r{self.n}", role, at, json.dumps(p)))
-        self.db.commit()
+        t3_store.add(self.t3, TABLES + "messages", message_id=f"m{self.n}", thread_id=thread, run_id=run or f"r{self.n}", role=role, created_at=at, streaming=0, payload_json=json.dumps(p))
 
     def day(self, k):
         return iso(N0 + k * DAY, "000").replace(".000Z", "Z")
@@ -435,7 +428,7 @@ class T(unittest.TestCase):
     # ---- sources ----
     def test_every_source_spelling_maps_to_its_thread_and_an_unknown_one_is_unmapped(self):
         w = self.w
-        w.thread("t-chat", "A chat", "claudeAgent")
+        w.thread("t-chat", "A chat")
         w.chat(0)
         w.chat(0, "t-chat")
         out = w.inputs(0)["out"]

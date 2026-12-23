@@ -15,7 +15,7 @@ import test_standing as world  # its store and clock; imported whole, so its tes
 class OwnerSide(unittest.TestCase):
     def setUp(self):
         self.w = world.World()
-        self.w.thread("t-main", "Main", "claudeAgent", json.dumps({"createdBy": "user"}))
+        self.w.thread("t-main", "Main", json.dumps({"createdBy": "user"}))
 
     def at(self, minutes, k=0):
         """A time in the window of run k."""
@@ -47,7 +47,7 @@ class OwnerSide(unittest.TestCase):
         self.owner(3, "and here", "t-lead", run="r-b")
         self.answer(4, "here too", "t-lead", run="r-b")
         for n in range(5):
-            self.w.thread(f"t-agents-{n}", "Main" if n == 0 else f"Lead {n}", "seat-lead", json.dumps({"createdBy": "agent"}))
+            self.w.thread(f"t-agents-{n}", "Main" if n == 0 else f"Lead {n}", json.dumps({"createdBy": "agent"}))
             self.agent(5, "Seat: Lead. Own the import.", f"t-agents-{n}", run=f"r-{n}")
             self.answer(6, "on it", f"t-agents-{n}", run=f"r-{n}")
         info = self.w.inputs(0)
@@ -101,10 +101,8 @@ class OwnerSide(unittest.TestCase):
     def test_helper_steward_workflow_and_archived_threads_are_not_read(self):
         for tid, title, payload in (("t-helper", "A", {"lineage": {"relationshipToParent": "subagent"}}), ("t-delegated", "A", {"delegatedFrom": {"threadId": "t-main"}}),
                                     ("workflow:1", "A", {}), ("t-steward", "steward-daily", {}), ("t-old", "A", {})):
-            self.w.thread(tid, title, "claudeAgent", json.dumps(payload))
+            self.w.thread(tid, title, json.dumps(payload), archived_at="2030-01-02" if tid == "t-old" else None)
             self.owner(1, "please", tid)
-        self.w.db.execute("UPDATE orchestration_v2_projection_threads SET archived_at = '2030-01-02' WHERE thread_id = 't-old'")
-        self.w.db.commit()
         self.assertEqual(self.w.inputs(0)["wake"], False)
 
     def test_the_extraction_workers_see_who_wrote_each_message_and_when_whatever_headings_it_holds(self):
