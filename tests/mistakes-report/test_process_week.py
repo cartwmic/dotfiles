@@ -352,6 +352,12 @@ class NewMergeToolTest(unittest.TestCase):
             p = section({"land": [*self.OLD, row, land(at(0.5), "load", "ok", "l2", 8)]})[0]
             self.assertEqual((p["bad"], change(p, "PRs merged by land")["this"]["gap"]), (["the landing log: 1"], "nothing found, but 1 row of the landing log could not be read"), row)
 
+    def test_the_check_for_reviews_that_go_in_circles_is_known_and_changes_no_number(self):
+        rows = [*new_round(3, "v1", 7, 1), *new_round(2.5, "v2", 7, 2), *new_land(2, "l1", 7)]
+        circles = [review(at(2.4), outcome, "v2", 7, stage="circles", **({} if outcome in pw.STEP else {"round": 2, "reason": SECRET})) for outcome in ("ok", "refused", "progress", "churn", "uncertain")]
+        p, html = section({"land": [*self.OLD, *rows, *circles]})
+        self.assertEqual((p["bad"], html), ([], section({"land": [*self.OLD, *rows]})[1]))
+
     def test_a_reviewer_that_is_asked_again_is_still_one_round(self):
         """What it said is saved first, so one round gets `incomplete` and then `recorded` from the same reviewer."""
         asked = [review(at(3, 5), "incomplete", "v1", 7, 1), review(at(3, 6), "ok", "v1", 7, step="check-astra-again"), review(at(3, 6), "recorded", "v1", 7, 1), review(at(3, 6), "ok", "v1", 7, step="record-astra-again")]
