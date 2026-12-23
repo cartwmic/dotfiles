@@ -583,7 +583,7 @@ def hook_files(source, profile, variants):
     if "gemini" not in variants:
         excluded.update(("antigravity_guard.py", "browse_only_antigravity.py", "antigravity_agent_check.py"))
     if profile == WORK:
-        excluded.update(("caller_limits.py", "pr_plane_key.py", "shartifact_vouch_gate.py", "vouch_adapter.py", "t3_text_gate.py", "t3_text_leak.py"))
+        excluded.update(("caller_limits.py", "homelab_chat_allowlist.py", "pr_plane_key.py", "shartifact_vouch_gate.py", "vouch_adapter.py", "t3_text_gate.py", "t3_text_leak.py"))
     if profile in (WORK, POD):
         excluded.add("cursor_agent_check.py")
     if profile in (WORK, POD) or sys.platform != "linux":
