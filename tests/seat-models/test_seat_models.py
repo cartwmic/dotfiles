@@ -680,12 +680,14 @@ class SharedCorpusTest(ScratchFile):
         self.assertIn("effort=high", r.stdout.splitlines())
         self.assertIn("harness=codex", r.stdout.splitlines())
 
-    def test_the_seed_main_reports_antigravity_and_its_thought_level(self):
-        # Seed regression: the table the chezmoi apply creates runs Main on Antigravity with thought_level.
-        r = run_cli(["get", "main"], self.file, extra={"SEATS_POLICY_PATH": str(self.paths["off"])})
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("harness=antigravity", r.stdout.splitlines())
-        self.assertIn("effort=medium", r.stdout.splitlines())
+    def test_the_seed_reports_main_on_claude_code_and_neon_on_antigravity_with_its_thought_level(self):
+        # Seed regression: the table the chezmoi apply creates runs Main on Claude Code with effort, and the Neon reviewer on Antigravity with thought_level.
+        for seat, harness, effort in (("main", "claude-code", "high"), ("reviewers.neon", "antigravity", "medium")):
+            with self.subTest(seat):
+                r = run_cli(["get", seat], self.file, extra={"SEATS_POLICY_PATH": str(self.paths["off"])})
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn("harness=" + harness, r.stdout.splitlines())
+                self.assertIn("effort=" + effort, r.stdout.splitlines())
 
     def test_plain_codex_main_reports_codex_and_its_reasoningEffort_with_codex_off(self):
         # The real plain Codex Main option (hand-made instance `codex`). It does not need the dedicated-route flag. The installed copy of
@@ -827,12 +829,11 @@ class HandMadeAgreementTest(unittest.TestCase):
 
 
 class FixtureModelsTest(unittest.TestCase):
-    """The original fixture runs Haiku at xhigh on builder and scout, and the command accepts it."""
+    """The fixture runs Haiku at xhigh on scout, and the command accepts it."""
 
-    def test_the_fixture_runs_haiku_at_xhigh_on_builder_and_scout(self):
+    def test_the_fixture_runs_haiku_at_xhigh_on_scout(self):
         obj = load_fixture()
-        for seat in ("builder", "scout"):
-            self.assertEqual((obj[seat]["model"], obj[seat]["options"]), ("claude-haiku-5-5", [{"id": "effort", "value": "xhigh"}]), seat)
+        self.assertEqual((obj["scout"]["model"], obj["scout"]["options"]), ("claude-haiku-5-5", [{"id": "effort", "value": "xhigh"}]))
         r = run_cli(["check"], FIXTURE)
         self.assertEqual(r.returncode, 0, r.stderr)
 
