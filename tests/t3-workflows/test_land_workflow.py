@@ -351,7 +351,7 @@ const ask=(id,ownerMessage,extra={},request=question(record),choice='approve')=>
  decision(id,request,choice,'approve','incident',{...outside,...extra,answer:{ownerMessage}});
  return ()=>readCard(id).answeredBy;
 };
-const change=ask('spoken',spoken('1')), merge=ask('spoken-merge',spoken('2'),{},override,'override');
+const change=ask('spoken',spoken('1')), merge=ask('spoken-merge',spoken('2'),{text:'Merge anyway.'},override,'override');
 const refused={
  'another sign-in':ask('other',spoken('3','another')), 'a longer id':ask('longer',spoken('4',own+'-2')),
  'the id in the text only':ask('text','message:mcp:thread-send:5',{text:spoken('5')}),
