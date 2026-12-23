@@ -6,7 +6,7 @@
 
 | Door | What it checks | File |
 |---|---|---|
-| `pr-open` create | title, rendered description, messages of the branch's commits, before the push | `dot_local/bin/executable_pr-open` |
+| `pr-open` create | title, rendered description, messages of the branch's commits, before the push | `dot_local/bin/executable_pr-open.tmpl` |
 | `pr-open --edit` | title (when given) and the description about to be patched | same |
 | `issue-open` (also `--dry-run`) | title and description as posted | `dot_local/bin/executable_issue-open.tmpl` |
 | `pr-body-check REPO PR` (the merge form) | the description, title and commit messages of the PR as it stands | `dot_local/bin/executable_pr-body-check.tmpl` |
