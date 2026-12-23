@@ -441,7 +441,7 @@ class PrOpen(Base):
         cases = ((("--limit", "No emoji.", "--next", ""), "what comes next (--next) is empty"), (("--limit", "No emoji.", "--next", " \n"), "what comes next (--next) is empty"),
                  (("--limit", "No emoji.", "--next"), "what comes next (--next) is empty"), (("--limit", "No emoji."), "what comes next (--next) is missing after a --limit"),
                  (("--limit", "No emoji.", "--limit", "Slow.", "--next", "x"), "what comes next (--next) is missing after a --limit"),
-                 (("--limit=", "--next", "x"), "the limit (--limit) is empty"), (("--next", "x"), "the limit (--limit) is missing before a --next"))
+                 (("--limit=", "--next", "x"), "the limit (--limit) is empty"), (("--limit", "--next", "No emoji."), "the limit (--limit) is empty"), (("--next", "x"), "the limit (--limit) is missing before a --next"))
         for mode in ("create", "edit"):
             for args, sentence in cases:
                 with self.subTest(mode, args=args):

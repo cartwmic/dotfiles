@@ -536,7 +536,7 @@ workflow("land", {
     for (const key of new Set<string>(pins.flatMap(item => item.intent || []))) {
       yield* once("issue-" + key, async () => {
         const issue = savedIssue(key);
-        if (!issue || issue.linked) return;
+        if (!issue) return;
         const cited = pins.filter(item => item.intent === key);
         const left = cited.flatMap(item => item.left || []);
         await io.gh("issue", "comment", String(issue.number), "--body", "Merged " + cited.map(item => "#" + item.pr).join(", ") + " as " + merged + "." +

@@ -8,22 +8,19 @@ import type { RecordFile } from "../change/intent.ts";
 import { landIo, stateDir } from "./land-io.ts";
 import { makePlaneClient, planeItemBin } from "./plane-item.ts";
 
-/** `noted` says that the Plane item has a comment with the link, `linked` that the tool did not write this issue: an open PR of the request links it. */
-export type Issue = { number: number; url: string; noted: boolean; linked?: true };
+/** `noted` says that the Plane item has a comment with the link. */
+export type Issue = { number: number; url: string; noted: boolean };
 
 const HIDDEN = "(kept in the private request)";
 const TITLE_LIMIT = 256; // GitHub's
 
-// The approved lines can quote the owner too. Nothing marks whose words a quotation holds, so only one or two words that `source` does not have, such as a label, stay.
-const unquoted = (text: string, source: string) => text.replace(/"([^"]*)"|“([^”]*)”/g, (all, straight, curly) => {
-  const words = (straight ?? curly).trim();
-  return words.split(/\s+/).length > 2 || source.includes(words) ? "“…”" : all;
-});
+// The approved lines can quote the owner too, and nothing marks whose words a quotation holds, so none is published. An apostrophe opens no quotation, and a letter after one does not end it.
+const unquoted = (text: string) => text.replace(/"[^"]*"|“[^”]*”|‘(?:[^’]|’(?=\w))*’(?!\w)|(?<!\w)'(?=\S)(?:[^']|'(?=\w))*'(?!\w)/g, "“…”");
 
 /** The title and the body, from the approved lines, exclusions and examples only, without the words in quotation marks: the other fields can quote the owner. `refused` names the lines that may not
  * be public as public-text-check does, `title:1` or `body:<line>`. Each keeps its place, without its words. */
 export function issueText(record: RecordFile, refused: Set<string>) {
-  const [lines, exclusions, examples] = [record.lines, record.exclusions, record.examples ?? ["Every line under Wanted holds."]].map(part => part.map(line => unquoted(line, record.source)));
+  const [lines, exclusions, examples] = [record.lines, record.exclusions, record.examples ?? ["Every line under Wanted holds."]].map(part => part.map(line => unquoted(line)));
   const first = firstSentence(lines[0]);
   const title = refused.has("title:1") ? "Approved request " + record.plane.slice("Plane: ".length)
     : first.length > TITLE_LIMIT ? first.slice(0, TITLE_LIMIT - 1) + "…" : first;
@@ -43,7 +40,7 @@ export function issueText(record: RecordFile, refused: Set<string>) {
 
 const issueFile = (sha256: string) => path.join(stateDir(), "issues", sha256 + ".json");
 
-/** The issue on record for this request. */
+/** The issue the tool wrote for this request, if it did. */
 export function savedIssue(sha256: string): Issue | null {
   return fs.existsSync(issueFile(sha256)) ? JSON.parse(fs.readFileSync(issueFile(sha256), "utf8")) : null;
 }
@@ -64,17 +61,6 @@ async function alone<T>(lock: string, task: () => Promise<T>): Promise<T> {
 
 type Io = ReturnType<typeof landIo>;
 const found = (issue: { number: number; html_url: string }) => ({ number: issue.number, url: issue.html_url });
-
-// The open issue that an open PR of this request links on its first line.
-async function linkedIssue(io: Io, sha256: string) {
-  for (const { body } of await io.api("pulls?state=open&per_page=100")) {
-    const lines = (body || "").split(/\r?\n/);
-    const number = /^(?:Closes|Refs) #(\d+)\s*$/.exec(lines[0])?.[1];
-    if (!number || !lines.includes("Intent: " + sha256)) continue;
-    const issue = await io.api("issues/" + number).catch(() => null);
-    if (issue?.state === "open" && !issue.pull_request) return found(issue);
-  }
-}
 
 async function create(io: Io, record: RecordFile, projectPath: string) {
   // GitHub can have taken an earlier try whose answer never came.
@@ -97,7 +83,7 @@ async function create(io: Io, record: RecordFile, projectPath: string) {
   }
 }
 
-/** The issue of a request whose approval was just verified: the one on record, the one an open PR of the request links, or a new one. */
+/** The issue of a request whose approval was just verified: the one on record or a new one. */
 export function ensureIssue(record: RecordFile, projectPath: string): Promise<Issue> {
   const io = landIo({ repo: record.repo, projectPath });
   const file = issueFile(record.sha256);
@@ -105,11 +91,7 @@ export function ensureIssue(record: RecordFile, projectPath: string): Promise<Is
   return alone(file + ".lock", async () => {
     const save = (issue: Issue) => { fs.writeFileSync(file, JSON.stringify(issue) + "\n", { mode: 0o600 }); return issue; };
     let issue = savedIssue(record.sha256);
-    if (!issue || issue.linked) {
-      const linked = await linkedIssue(io, record.sha256);
-      if (!linked) issue = save({ ...await create(io, record, projectPath), noted: false });
-      else if (linked.number !== issue?.number) issue = save({ ...linked, noted: false, linked: true });
-    }
+    issue ??= save({ ...await create(io, record, projectPath), noted: false });
     // Plane can be away. The next command that sees the request tries again.
     if (!issue.noted && await makePlaneClient((bin, args, opts) => runCommand(bin, args, { ...opts, cwd: projectPath }), planeItemBin(undefined)).comment(record.plane.slice("Plane: ".length), "GitHub issue: " + issue.url)) {
       issue = save({ ...issue, noted: true });

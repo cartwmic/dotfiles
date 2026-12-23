@@ -80,6 +80,7 @@ usage="usage: pr-open --title T --body-file F [--limit L --next N]... [--base BR
 add_limit() { # add_limit --limit|--next VALUE: the two fields of a known limit come as a pair, and neither may be empty
   value=$(printf '%s' "$2" | tr '\n' ' ')
   case $1 in --limit) field="the limit (--limit)" ;; *) field="what comes next (--next)" ;; esac
+  case $value in --limit|--next|--limit=*|--next=*) value= ;; esac # the value was left out and the next flag stands in its place
   case $value in *[![:space:]]*) ;; *) refuse 2 "$field is empty: say it in any words and run pr-open again, nothing was created or changed" ;; esac
   if [ "$1" = --limit ]; then
     limits_paired

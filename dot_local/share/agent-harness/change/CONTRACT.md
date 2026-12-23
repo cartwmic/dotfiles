@@ -78,24 +78,24 @@ undeclared exceptions.
 
 `change brief` and `change verify-intent` write the GitHub issue of the request
 once they have verified the owner's yes. A request without a card gets its
-issue from `land`, which alone sees whether the change needs a yes. `land` is the last place: it writes a
-missing issue before it composes, and stops with GitHub's reason when it
-cannot, so nothing merges without one. Run `land` again then. When
-`change` cannot write it, it says so and goes on. No yes, no issue.
+issue from `land`, which alone sees whether the change needs a yes. `land` is
+the last place: it writes a missing issue before it composes, and stops with
+GitHub's reason when it cannot, so nothing merges without one. Run `land` again
+then. When `change` cannot write it, it says so and goes on. No yes, no issue.
 
 The title is the first sentence of line 1. The body has the headings Problem,
 Wanted and Done when, from `lines`, `exclusions` and `examples` only, and the
 label is `change`. `source` and `recommendation` can quote the owner and are
-never used. The other fields can too, so a quotation is left out (`“…”`) when it
-has more than two words or `source` has it. The text goes through `issue-open`. A line that
-`public-text-check` refuses keeps its place without its words, and the
-issue says how many were left out.
+never used. The other fields can too, so every quotation is left out (`“…”`),
+in single or double marks. Put a name that may be public in backticks. The text
+goes through `issue-open`. A line that `public-text-check` refuses keeps its
+place without its words, and the issue says how many were left out.
 
 Each request has one issue. `coordinator/issues/<sha256>.json` in the state
-directory holds its number, and a second command waits for the first. An
-open issue that an open PR of the request links on its first line (`Closes #N` or
-`Refs #N`) is used instead, as it is. The Plane item gets a comment with the link. If
-that comment fails, the next `change brief` or `land` sends it.
+directory holds its number, and a second command waits for the first. An older
+issue that a PR links on its first line does not take its place. The Plane item
+gets a comment with the link. If that comment fails, the next `change brief` or
+`land` sends it.
 
 The merge comments on the issue with its PR and closes it. With a `Remaining:` line in
 a PR body it stays open. GitHub closes an issue that a PR links with

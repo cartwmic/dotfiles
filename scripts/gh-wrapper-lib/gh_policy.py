@@ -193,7 +193,7 @@ def refusal(klass, flags, issue_state, without_issue=lambda: False):
         if "merge" in names:
             return "merges are squash only: `--merge` is refused. Merge with `--squash`."
         if without_issue():
-            return "the approved request of this pull request has no issue yet. Run `land`, which writes it and merges."
+            return "the approved request of this pull request has no issue yet: a number on the first line does not count. Run `land`, which writes it and merges."
     return None
 
 
@@ -249,12 +249,12 @@ def read_issue(call, flags):
 
 
 def read_without_issue(call, flags, positionals):
-    """True when the pull request has an `Intent:` line and neither links an issue nor has one that the tool wrote (coordinator/issues/<SHA-256>.json). Anything unreadable is no."""
+    """True when the pull request has an `Intent:` line and the tool has written no issue for it (coordinator/issues/<SHA-256>.json). Anything unreadable is no."""
     def read():
         pr, _ = read_json(call, "pr", "view", *positionals[:1], *repo_args(flags), "--json", "body")
         body = pr.get("body") if isinstance(pr, dict) else None
         intent = INTENT_LINE.search(body) if isinstance(body, str) else None
-        return bool(intent) and linked_issue(body) is None and not os.path.exists(os.path.join(state_home(), "coordinator", "issues", intent.group(1) + ".json"))
+        return bool(intent) and not os.path.exists(os.path.join(state_home(), "coordinator", "issues", intent.group(1) + ".json"))
     return read
 
 

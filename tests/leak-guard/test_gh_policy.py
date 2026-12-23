@@ -244,9 +244,10 @@ class Policy(WrapperBase):
         def merge(body):
             return self.run_gh(*call, env={"FAKE_RAW": json.dumps({"body": json.dumps({"body": body})})})
         self.refused(merge("What.\n\n" + INTENT), "has no issue yet. Run `land`")
-        for body in ("What.", "Closes #5\n\n" + INTENT, "Refs #5\n" + INTENT):
+        for body in ("Closes #5\n\n" + INTENT, "Refs #5\n" + INTENT):
             with self.subTest(body):
-                self.passed(merge(body), *call)
+                self.refused(merge(body), "has no issue yet")
+        self.passed(merge("What."), *call)
         written = self.home / ".local" / "state" / "coordinator" / "issues" / (INTENT.split()[-1] + ".json")
         written.parent.mkdir(parents=True)
         written.write_text("{}")
