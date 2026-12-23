@@ -232,6 +232,18 @@ for (const st of names.filter((n) => n.startsWith('steward-') && n !== 'steward-
 // T3 waits for a result that a later turn submits only when it is asked for one (`returns`) and told how long to wait (`quiet`), and never past the time limit.
 if (reads.length < 7) fail(`too few stewards were read: ${reads.map((r) => r.st)}`);
 for (const { st, opts } of reads) checkResultOptions(st, opts);
+// The same on a thread that has earlier turns, where the brief also says to report only what changed. The log goes first, or the every-third-day read would be skipped.
+for (const { st } of reads) {
+  fs.rmSync(path.join(tmpState, 'agent-ops', 'workflows.jsonl'), { force: true });
+  Date.prototype.getDay = () => (st in WEEKDAY ? WEEKDAY[st] : 3);
+  try {
+    const { opts } = (await runAsync(st, {})).calls[0];
+    if (!opts.thread) fail(`${st}: the second read must continue its thread`);
+    checkResultOptions(`${st}, continued`, opts);
+  } finally {
+    Date.prototype.getDay = origDay;
+  }
+}
 // Two stewards on one thread: the earlier one's limit ends before the later one starts, or a result could go to the wrong run.
 const minutesOf = (t) => Number(t.slice(0, 2)) * 60 + Number(t.slice(3));
 const pairs = reads.flatMap((a) => reads.filter((b) => a.at && b.at && a.thread === b.thread && a.at < b.at).map((b) => [a, b]));
@@ -995,7 +1007,8 @@ console.log(JSON.stringify({ ok: true }));
 # were the report. `process.argv[6]` is the case; each runs on a new thread and on a continued one.
 STEWARD_LATE_RESULT = r"""
 runScenario(async () => {
-const NAME = 'steward-board-gaps', NOTE = 'Waiting for `plane_links.py` to finish checking completed Plane items against GitHub links.', REPORT = 'Two merged PRs have no review on record.';
+const NOTE = 'Waiting for `plane_links.py` to finish checking completed Plane items against GitHub links.', REPORT = 'Two merged PRs have no review on record.';
+const BETTER = 'HEALTHY\n\nFrom the 16:00Z Dec 23 check output, `example-account` is no longer projected to run out before its reset:\n- **Changed since Dec 22:** the pace went down.';
 const at = (t) => Date.parse(`2026-12-23T${t}Z`);
 const note = { startedAt: at('15:00:00'), endedAt: at('15:02:54'), said: NOTE };
 const later = (submitted, extra = {}) => ({ startedAt: at('15:05:16'), endedAt: at('15:05:34'), said: 'Done.', submitted, ...extra });
@@ -1004,19 +1017,24 @@ const cases = {
   'later-finding': { turns: [note, later({ status: 'finding', text: REPORT })], outcome: 'flagged', row: ['flagged', REPORT], questions: 1 },
   'longest-gap': { turns: [note, later({ status: 'finding', text: REPORT }, { startedAt: note.endedAt + 644_000, endedAt: note.endedAt + 660_000 })], outcome: 'flagged', row: ['flagged', REPORT], questions: 1 },
   'status-not-words': { turns: [{ ...note, submitted: { status: 'finding', text: 'HEALTHY but the queue is stuck' } }], outcome: 'flagged', row: ['flagged', 'HEALTHY but the queue is stuck'], questions: 1 },
+  // steward-token-efficiency, 2026-12-23 16:00Z: an all-clear that says what got better was asked about, for the words after HEALTHY (the account's name is made up)
+  'good-news': { name: 'steward-token-efficiency', turns: [{ ...note, said: BETTER, submitted: { status: 'healthy', text: BETTER } }], outcome: 'healthy', row: ['healthy', BETTER], questions: 0 },
   'nothing-submitted': { turns: [note], outcome: 'failed', row: ['turn-failed', 'the agent did not return a result: its turn ended with none accepted'], questions: 0 },
   'past-the-limit': { turns: [note, later({ status: 'finding', text: REPORT }, { endedAt: at('15:30:00') })], outcome: 'failed', row: ['turn-failed', "the agent's turn was stopped: it was not done after 19 minutes"], questions: 0 },
   'could-not-finish': { turns: [note, later({ status: 'could-not-finish', text: 'Plane did not answer.' })], outcome: 'incomplete', row: ['incomplete', 'Plane did not answer.'], questions: 0 },
 };
 const want = cases[process.argv[6]];
+const NAME = want.name ?? 'steward-board-gaps';   // the every-third-day read shows whether a run counts as completed
 const COMPLETED = ['healthy', 'flagged'];
-const rows = () => logRows().filter((r) => r.workflow === NAME && r.action === 'scheduled-run' && !['thread-saved', 'flag-answered:ack'].includes(r.outcome));
+const rows = () => logRows().filter((r) => r.workflow === NAME && r.action === 'scheduled-run' && !['thread-saved', 'flag-answered:ack', 'precheck-unavailable'].includes(r.outcome));
 script.turns = () => want.turns;
 script.answer = () => 'ack';
 for (const thread of ['new', 'continued']) {
   fs.rmSync(path.join(tmpState, 'agent-ops', 'workflows.jsonl'), { force: true });
   asks.length = 0;
+  const sentBefore = sends().length;
   const run = await runAsync(NAME, {});
+  same(sends().length - sentBefore, want.outcome === 'healthy' ? 0 : 1, `${thread}: messages to the Coordinator`);
   same(Boolean(run.calls[0].opts.thread), thread === 'continued', `${thread}: the thread`);
   same(run.result.outcome, want.outcome, `${thread}: the outcome`);
   same(rows().map((r) => r.outcome), [want.row[0]], `${thread}: one row for the read`);
@@ -1024,7 +1042,7 @@ for (const thread of ['new', 'continued']) {
   same(asks.map((a) => [a.name, a.opts.title.includes(want.row[1])]), want.questions ? [['steward-flag', true]] : [], `${thread}: the questions, each about the report`);
   if (JSON.stringify([logRows(), run.result, asks]).includes('Waiting for')) fail(`${thread}: the note reached the log or a question`);
   // a run that did not finish does not count as done: the every-third-day read tries again the next day
-  same((await runAsync(NAME, {})).result.outcome === 'skipped-interval', COMPLETED.includes(want.outcome), `${thread}: does it count as a completed run`);
+  if (!want.name) same((await runAsync(NAME, {})).result.outcome === 'skipped-interval', COMPLETED.includes(want.outcome), `${thread}: does it count as a completed run`);
 }
 console.log(JSON.stringify({ ok: true }));
 });
@@ -1423,6 +1441,9 @@ class T3WorkflowsTests(unittest.TestCase):
 
     def test_the_status_decides_and_a_finding_opens_one_question(self):
         self.late_result("status-not-words")
+
+    def test_an_all_clear_that_says_what_got_better_asks_nothing(self):
+        self.late_result("good-news")
 
     def test_a_read_with_no_result_by_the_limit_is_a_failed_turn_and_no_question(self):
         self.late_result("nothing-submitted", "past-the-limit")

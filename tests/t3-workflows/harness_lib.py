@@ -973,9 +973,10 @@ function settleTurns(turns, opts) {
   return { failed: 'the agent did not return a result: its turn ended with none accepted' };
 }
 
-// The options a steward's read needs so that T3 waits for a later turn's result. 644 seconds is the longest gap seen between the turn that started a script and the turn that reported on it.
+// What a steward's read needs: the options that make T3 wait for a later turn's result, and the sentence that keeps good news from being handed in as a finding. 644 seconds is the longest gap seen between the turn that started a script and the turn that reported on it.
 const checkResultOptions = (who, opts) => {
   same([opts.returns && opts.returns.status && opts.returns.status._lits, opts.returns && opts.returns.text], [['healthy', 'finding', 'could-not-finish'], 'string'], `${who}: the typed result`);
+  if (!opts.brief.includes('`healthy`: there is nothing to report, or only good news (a change for the better, a problem that is gone); the text may say what changed.')) fail(`${who}: the brief must say that good news alone is healthy: ${opts.brief}`);
   if (!(spanMs(opts.quiet) > 644_000)) fail(`${who}: quiet is ${opts.quiet}, not longer than the longest gap seen (644 seconds)`);
   if (!(spanMs(opts.timeout) > spanMs(opts.quiet))) fail(`${who}: the time limit (${opts.timeout}) must be longer than quiet (${opts.quiet})`);
 };

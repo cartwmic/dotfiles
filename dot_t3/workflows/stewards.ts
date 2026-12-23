@@ -278,7 +278,7 @@ const QUIET = "12 minutes";
 const DEFAULT_TIMEOUT = "19 minutes";
 
 const RESULT_RULE =
-  "Your result has a `status` and a `text`; the text is your reply, and nothing else you write is read. `healthy`: there is nothing to report. `finding`: the text is the report. `could-not-finish`: you could not do the work; the text says why.";
+  "Your result has a `status` and a `text`; the text is your reply, and nothing else you write is read. `healthy`: there is nothing to report, or only good news (a change for the better, a problem that is gone); the text may say what changed. `finding`: the text is the report. `could-not-finish`: you could not do the work; the text says why.";
 const REPLY_RULE = "Report only what needs Michael, with exact names and sources; with nothing to report, the status is `healthy`.";
 // Most tasks are read-only scouts; the Monday intent replay runs on the Lead seat and publishes one shartifacts page. None of them tells a model to run a retired command.
 const SCOUT_RULE = "Read-only: change nothing.";
