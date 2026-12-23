@@ -492,7 +492,7 @@ def run(a, model_fn=None, now=None):
     wins = windows(now)
 
     where = process_week.machines(a.logs_root, a.copy_root)
-    items, review = read_review_log(a.review_dir, "both machines" if len(where) > 1 else where[0].name, now)     # omarchy's records are copied into the pod's own folder
+    items, review = read_review_log(a.review_dir, "both machines" if len(where) > 1 else where[0].name, now)     # on the pod, omarchy's records are copied into its own folder
     items = [it for it in items if it["kind"] == "escape" or it["at"] >= wins["last"][0]]
     cache_path = os.path.join(a.state_dir, "classifications.json")
     cache = read_json(cache_path, {})

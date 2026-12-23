@@ -96,9 +96,6 @@ class ContainerHome(Scratch):
             self.assertFalse([p for p in self.managed if p == left or p.startswith(left + "/")], left)
         self.assertNotIn(".local/bin/git-author-guard", self.managed)   # the pre-push author guard is personal Linux only; script 82 is not in the pod's nine
 
-    def test_the_landing_log_copy_is_not_scheduled_in_the_pod(self):   # the desktop sends that copy to the pod, and the pod has no systemd
-        self.assertEqual({p for p in self.managed if "landing-log-copy" in p or "landing_log_copy_systemd" in p}, set())
-
     def test_the_steward_checks_are_in_the_pod(self):   # the pod runs the stewards, and they run these checks from ~/.local/share/steward-checks
         self.assertLessEqual({".local/share/steward-checks/burn-check.ts", ".local/share/steward-checks/package.json"}, self.managed)
 

@@ -42,18 +42,21 @@ EXPECTED_STEWARDS = {
     "steward-x-list-audit": {"kind": "daily", "t": "12:00"},
     "steward-token-efficiency": {"kind": "daily", "t": "08:00"},
     "steward-token-burn-rate": {"kind": "every", "i": "30 minutes"},
-    "steward-retro": {"kind": "daily", "t": "17:30"},
-    "steward-retro-mistakes-report": {"kind": "daily", "t": "07:30"},
-    "steward-retro-intent-replay": {"kind": "daily", "t": "08:00"},
     "steward-board-grooming": {"kind": "daily", "t": "07:00"},
     "steward-board-gaps": {"kind": "daily", "t": "07:20"},
 }
 LINK_RENEW = {"link-renew-daily": {"kind": "daily", "t": "05:15"}}
 
-# stewards pinned to omarchy (the T3 database and the session records are there), not to agent-host: they have their own scenario under STEWARD_HOSTNAME=omarchy
-OMARCHY_STEWARDS = {"steward-obligations": {"kind": "daily", "t": "04:00"}}
+# the three look-back jobs: on omarchy since 2026-12-23, where the work and its logs are (test_lookback_jobs.py)
+LOOKBACK_JOBS = {
+    "steward-retro": {"kind": "daily", "t": "17:30"},
+    "steward-retro-mistakes-report": {"kind": "daily", "t": "07:30"},
+    "steward-retro-intent-replay": {"kind": "daily", "t": "08:00"},
+}
+# stewards pinned to omarchy (the T3 database, the session records and the logs are there), not to agent-host: a scenario starts them with runHome or under STEWARD_HOSTNAME=omarchy
+OMARCHY_STEWARDS = {"steward-obligations": {"kind": "daily", "t": "04:00"}, **LOOKBACK_JOBS}
 EXPECTED_SCHEDULED = (*EXPECTED_STEWARDS, *OMARCHY_STEWARDS, *LINK_RENEW, "watchdog-hourly", "coordinator-clear")   # coordinator-clear: S5, every 12 hours, omarchy only (ask 1515, 2026-12-09)
-EXPECTED_USER_TIMERS = ("qmd-refresh", "plane-sync", "mac-backup", "mac-backup-restore-check", "agent-events", "landing-log-copy", "main-audit", "check-files")   # approved schedules that are systemd user timers on omarchy (kind systemd-user-timer), not T3 workflows (no model runs)
+EXPECTED_USER_TIMERS = ("qmd-refresh", "plane-sync", "mac-backup", "mac-backup-restore-check", "agent-events", "main-audit", "check-files")   # approved schedules that are systemd user timers on omarchy (kind systemd-user-timer), not T3 workflows (no model runs)
 EXPECTED_SYSTEM_TIMERS = ("pve-pool01-replicate",)   # approved schedules that are system timers on another host (kind systemd-timer)
 EXPECTED_SYSTEMD_TIMERS = (*EXPECTED_USER_TIMERS, *EXPECTED_SYSTEM_TIMERS)
 EXPECTED_K8S_CRONJOBS = ("seedbox-sweeper", "syncthing-watch", "homelab-steward-renovate")   # approved schedules that are CronJobs in the homelab cluster (cartwmic-homelab-v2 k8s/seedbox-watch; no model runs)
@@ -114,6 +117,15 @@ delete process.env.WATCHDOG_MAIN_MERGE_AUDIT;
 delete process.env.WATCHDOG_MAIN_MERGE_AUDIT_SINCE;
 delete process.env.COORDINATOR_STATE_FILE;
 fs.mkdirSync(path.join(scratchHome, '.config', 'agent-harness'), { recursive: true });
+
+// The two commands steward-retro-intent-replay runs itself, first on the workflow's own PATH: no scenario asks GitHub. gh prints the merged PRs as the workflow's --jq does, one page a line.
+const standIn = (name, body) => { const f = path.join(scratchHome, '.local/bin', name); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, `#!/bin/sh\n${body}\n`, { mode: 0o755 }); };
+const mergedPrsFile = path.join(tmpRoot, 'merged-prs.jsonl');
+const mergedPr = (name, number, body, hoursAgo) => ({ number, body, mergedAt: new Date(Date.now() - hoursAgo * 3_600_000).toISOString(), repository: { nameWithOwner: name } });
+const writeMergedPrs = (...prs) => fs.writeFileSync(mergedPrsFile, [prs.slice(0, 50), prs.slice(50)].map((page) => JSON.stringify({ count: prs.length, prs: page }) + '\n').join(''));
+writeMergedPrs(mergedPr('o/a', 1, 'Intent: x', 5));
+standIn('gh', `cat '${mergedPrsFile}'`);
+standIn('review-intent', 'echo "## Owner intent of $2"');
 
 // watchdog-hourly reads the T3 server, its trace and agent-check, and calls the triage helper. Every scenario gets stand-ins for all of them,
 // so no run touches the real `t3`, the real trace or OpenRouter. A scenario changes a stand-in by setting the env var again.
@@ -1306,7 +1318,7 @@ function _wrappedExecFile(bin, args, opts, cb) {
   if (useInproc && typeof cb === 'function') {
     const child = require(path.join(path.dirname(process.argv[3]), 'fixture_launch.js')).launch(bin, args, opts, cb);
     if (child) return child;
-    if (bin === 'gh' && (process.env.PATH || '').split(path.delimiter)[0] === ghDir) {
+    if (bin === 'gh' && (opts?.env?.PATH || process.env.PATH || '').split(path.delimiter)[0] === ghDir) {
       if (!_inprocState.gh) { _inprocState.gh = true; return _realChildProcess.execFile(bin, args, opts, cb); }
       return _asyncReply(cb, () => _runFakeGhInproc(args));
     }
@@ -1600,6 +1612,12 @@ async function runAsync(name, payload, explicitRunId) {
     curWorkflow = ''; curRunId = '';
   }
 }
+// The same, on the host that the shipped approvals name for this schedule.
+const runHome = async (name) => {
+  const was = process.env.STEWARD_HOSTNAME;
+  process.env.STEWARD_HOSTNAME = fs.readFileSync(approvalsPath, 'utf8').split(`\n  ${name}:\n`)[1].match(/^    hosts: \[([\w-]+)/m)[1];
+  try { return await runAsync(name, {}); } finally { process.env.STEWARD_HOSTNAME = was; }
+};
 // A run of a workflow that suspends where `script.suspendAt` says: the run stops there (no result, no finalizer-free cleanup), the way T3 leaves a run waiting on an agent or an ask.
 async function runUntilSuspended(name, payload) {
   const out = { suspended: false, runId: `t3run-${++runIdSeq}` };
@@ -2354,7 +2372,7 @@ fs.writeFileSync(t3EnvListFile, '[]');
 // 11. Missed wakes: an approved workflow on this host with no row for longer than its period plus slack. The watchdog's own rows (and the missed one's absence) are the evidence.
 const alertedFile = path.join(opsDir, 'watchdog-alerted.json');
 const seenLongAgo = (names, msAgo) => fs.writeFileSync(alertedFile, JSON.stringify({ plane: {}, planeStale: '', wake: {}, link: {}, seen: Object.fromEntries(names.map((n) => [n, iso(msAgo)])) }));
-const everyWake = ['steward-x-list', 'steward-x-list-audit', 'steward-token-efficiency', 'steward-token-burn-rate', 'steward-retro', 'steward-retro-mistakes-report', 'steward-retro-intent-replay', 'steward-board-grooming', 'steward-board-gaps', 'link-renew-daily', WD];
+const everyWake = ['steward-x-list', 'steward-x-list-audit', 'steward-token-efficiency', 'steward-token-burn-rate', 'steward-board-grooming', 'steward-board-gaps', 'link-renew-daily', WD];
 const onTime = (msAgo = 1000) => everyWake.map((workflow) => ({ utc: iso(msAgo), workflow, action: 'scheduled-run', outcome: 'precheck-quiet' }));
 process.env.STEWARD_HOSTNAME = 'agent-host';
 // every approved schedule logged recently: quiet
@@ -2363,15 +2381,15 @@ writeJsonl(wfLog, onTime());
 same((await runAsync(WD, {})).result.outcome, 'healthy', 'every schedule on time');
 // a workflow with no row at all gets grace from the first scan that saw it (nothing is invented on a fresh host)
 reset();
-writeJsonl(wfLog, onTime().filter((r) => r.workflow !== 'steward-retro'));
+writeJsonl(wfLog, onTime().filter((r) => r.workflow !== 'steward-board-grooming'));
 same((await runAsync(WD, {})).result.outcome, 'healthy', 'a workflow never seen gets grace on the first scan');
 // ...but not forever: seen 27 hours ago and still no row is a miss
-seenLongAgo(['steward-retro'], 27 * HOUR);
+seenLongAgo(['steward-board-grooming'], 27 * HOUR);
 alertsNow('a workflow with no row since it was first seen', await runAsync(WD, {}));
-told('a workflow with no row since it was first seen', 'missed wake: steward-retro has not logged');
+told('a workflow with no row since it was first seen', 'missed wake: steward-board-grooming has not logged');
 const lastScan = scans().pop();
 same([lastScan.missedWakes, lastScan.candidateCount], [1, 1], 'never-logged miss scan counts');
-if (!lastScan.detail.includes('steward-retro')) fail(`missed wake detail: ${lastScan.detail}`);
+if (!lastScan.detail.includes('steward-board-grooming')) fail(`missed wake detail: ${lastScan.detail}`);
 same(JSON.parse(fs.readFileSync(triageInput, 'utf8')).missedWakes, 1, 'missed wake count reaches triage');
 // a miss alerts once; its row turning up clears it
 same((await runAsync(WD, {})).result.outcome, 'healthy', 'the same miss does not alert twice');
@@ -2392,7 +2410,7 @@ writeJsonl(wfLog, onTime().map((r) => (r.workflow === 'steward-token-burn-rate' 
 neverHealthy('a 30-minute steward silent for 50 minutes', await runAsync(WD, {}));
 // a weekday-gated steward that skipped today still counts as having woken (its skip row is a row)
 reset();
-writeJsonl(wfLog, onTime().map((r) => (r.workflow === 'steward-retro-intent-replay' ? { ...r, outcome: 'skipped-weekday' } : r)));
+writeJsonl(wfLog, onTime().map((r) => (r.workflow === 'steward-x-list-audit' ? { ...r, outcome: 'skipped-weekday' } : r)));
 same((await runAsync(WD, {})).result.outcome, 'healthy', 'a weekday skip row is a wake');
 // a schedule that is disabled, or approved only for another host, is not expected to wake here
 reset();
@@ -2403,15 +2421,22 @@ same((await runAsync(WD, {})).result.outcome, 'healthy', 'a disabled schedule is
 fs.copyFileSync(runtimeApprovalsPath, path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml'));
 reset();
 process.env.STEWARD_HOSTNAME = 'omarchy';
-// ...the pod's stewards are not expected on omarchy; the one steward pinned to omarchy is, and a missed wake of it alerts there and nowhere else
-writeJsonl(wfLog, [{ utc: iso(1000), workflow: WD, action: 'scheduled-run', outcome: 'precheck-quiet' }, { utc: iso(1000), workflow: 'steward-obligations', action: 'scheduled-run', outcome: 'precheck-quiet' }]);
-seenLongAgo([...everyWake.filter((n) => n !== WD), 'steward-obligations'], 40 * HOUR);
+// ...the pod's stewards are not expected on omarchy; those pinned to omarchy are, and a missed wake of one alerts there and nowhere else
+const onOmarchy = ['steward-obligations', 'steward-retro', 'steward-retro-mistakes-report', 'steward-retro-intent-replay'];
+const omarchyRows = (missing) => [WD, ...onOmarchy].filter((n) => n !== missing).map((workflow) => ({ utc: iso(1000), workflow, action: 'scheduled-run', outcome: 'precheck-quiet' }));
+writeJsonl(wfLog, omarchyRows());
+seenLongAgo([...everyWake.filter((n) => n !== WD), ...onOmarchy], 40 * HOUR);
 same((await runAsync(WD, {})).result.outcome, 'healthy', 'the pod stewards are not expected to wake on omarchy');
 reset();
-writeJsonl(wfLog, [{ utc: iso(1000), workflow: WD, action: 'scheduled-run', outcome: 'precheck-quiet' }]);
+writeJsonl(wfLog, omarchyRows('steward-obligations'));
 seenLongAgo(['steward-obligations'], 27 * HOUR);
 alertsNow('steward-obligations silent for 27 hours on omarchy', await runAsync(WD, {}));
 told('steward-obligations silent for 27 hours on omarchy', 'missed wake: steward-obligations has not logged');
+// the desktop was off at 08:00 on a Monday: Sunday's skip row is the last one, and the watchdog says so when the desktop is back at noon
+reset();
+writeJsonl(wfLog, [...omarchyRows('steward-retro-intent-replay'), { utc: iso(28 * HOUR), workflow: 'steward-retro-intent-replay', action: 'scheduled-run', outcome: 'skipped-weekday' }]);
+alertsNow('the Monday check of merged PRs was missed', await runAsync(WD, {}));
+told('the Monday check of merged PRs was missed', 'missed wake: steward-retro-intent-replay has not logged');
 process.env.STEWARD_HOSTNAME = 'agent-host';
 // a damaged state file is the same as none: no crash, the worst case is one repeated alert
 reset();
@@ -2430,47 +2455,47 @@ const alertsAgain = (what, r) => { logged(what, r); same(r.result.candidateCount
 const approvalAlerts = () => JSON.parse(fs.readFileSync(alertedFile, 'utf8')).approval;
 process.env.STEWARD_HOSTNAME = 'agent-host';
 reset();
-writeJsonl(wfLog, onTime().filter((r) => r.workflow !== 'steward-retro'));
-fs.writeFileSync(cfgApprovalsFile, withoutApproval('steward-retro', ['approved_by']));
+writeJsonl(wfLog, onTime().filter((r) => r.workflow !== 'steward-board-grooming'));
+fs.writeFileSync(cfgApprovalsFile, withoutApproval('steward-board-grooming', ['approved_by']));
 neverHealthy('an enabled entry with no approver', await runAsync(WD, {}));
-told('an enabled entry with no approver', 'approval incomplete: steward-retro is enabled');
+told('an enabled entry with no approver', 'approval incomplete: steward-board-grooming is enabled');
 const incompleteScan = scans().pop();
 same([incompleteScan.incompleteApprovals, incompleteScan.missedWakes, incompleteScan.candidateCount], [1, 0, 1], 'incomplete approval scan counts');
-if (!/approval incomplete: steward-retro is enabled on agent-host but has no approved_by or approved_at/.test(incompleteScan.detail)) fail(`the alert must name the entry: ${incompleteScan.detail}`);
+if (!/approval incomplete: steward-board-grooming is enabled on agent-host but has no approved_by or approved_at/.test(incompleteScan.detail)) fail(`the alert must name the entry: ${incompleteScan.detail}`);
 same(JSON.parse(fs.readFileSync(triageInput, 'utf8')).incompleteApprovals, 1, 'the count reaches triage');
-same(approvalAlerts(), { 'steward-retro': 'incomplete' }, 'the alert is remembered');
+same(approvalAlerts(), { 'steward-board-grooming': 'incomplete' }, 'the alert is remembered');
 same((await runAsync(WD, {})).result.outcome, 'healthy', 'the same incomplete entry does not alert twice');
-same(approvalAlerts(), { 'steward-retro': 'incomplete' }, 'a still-incomplete entry stays remembered');
+same(approvalAlerts(), { 'steward-board-grooming': 'incomplete' }, 'a still-incomplete entry stays remembered');
 // a second entry broken as well alerts on its own, once
-fs.writeFileSync(cfgApprovalsFile, withoutApproval('steward-retro', ['approved_by']).replace(/(  steward-x-list:\n[\s\S]*?)    approved_at: [^\n]*\n/, '$1    approved_at: soon\n'));
+fs.writeFileSync(cfgApprovalsFile, withoutApproval('steward-board-grooming', ['approved_by']).replace(/(  steward-x-list:\n[\s\S]*?)    approved_at: [^\n]*\n/, '$1    approved_at: soon\n'));
 alertsAgain('a second incomplete entry', await runAsync(WD, {}));
-if (!scans().pop().detail.includes('steward-x-list') || scans().pop().detail.includes('steward-retro')) fail(`only the new entry alerts: ${scans().pop().detail}`);
+if (!scans().pop().detail.includes('steward-x-list') || scans().pop().detail.includes('steward-board-grooming')) fail(`only the new entry alerts: ${scans().pop().detail}`);
 // the entry is completed: nothing is remembered; breaking it again alerts again
 fs.copyFileSync(runtimeApprovalsPath, cfgApprovalsFile);
 same((await runAsync(WD, {})).result.outcome, 'healthy', 'a completed entry is quiet');
 same(approvalAlerts(), {}, 'a completed entry is forgotten');
-fs.writeFileSync(cfgApprovalsFile, withoutApproval('steward-retro', ['approved_at']));
+fs.writeFileSync(cfgApprovalsFile, withoutApproval('steward-board-grooming', ['approved_at']));
 alertsAgain('broken again', await runAsync(WD, {}));
 // a switched-off entry or one for another host is not "incomplete": it is simply not here
 reset();
-writeJsonl(wfLog, onTime().filter((r) => r.workflow !== 'steward-retro'));
-fs.writeFileSync(cfgApprovalsFile, withoutApproval('steward-retro').replace(/(  steward-retro:\n[\s\S]*?enabled:\s*)true/, '$1false'));
+writeJsonl(wfLog, onTime().filter((r) => r.workflow !== 'steward-board-grooming'));
+fs.writeFileSync(cfgApprovalsFile, withoutApproval('steward-board-grooming').replace(/(  steward-board-grooming:\n[\s\S]*?enabled:\s*)true/, '$1false'));
 same((await runAsync(WD, {})).result.outcome, 'healthy', 'a disabled entry with no approver is not an alert');
 reset();
 process.env.STEWARD_HOSTNAME = 'omarchy';
 writeJsonl(wfLog, [{ utc: iso(1000), workflow: WD, action: 'scheduled-run', outcome: 'precheck-quiet' }]);
-fs.writeFileSync(cfgApprovalsFile, withoutApproval('steward-retro'));
+fs.writeFileSync(cfgApprovalsFile, withoutApproval('steward-board-grooming'));
 same((await runAsync(WD, {})).result.outcome, 'healthy', 'an entry pinned to another host is not an alert here');
 process.env.STEWARD_HOSTNAME = 'agent-host';
 // the incomplete entry itself starts nothing and says why (not as a plain off switch)
 reset();
-fs.writeFileSync(cfgApprovalsFile, withoutApproval('steward-retro', ['approved_by']));
-const skipped = await runAsync('steward-retro', {});
+fs.writeFileSync(cfgApprovalsFile, withoutApproval('steward-board-grooming', ['approved_by']));
+const skipped = await runAsync('steward-board-grooming', {});
 same([skipped.result.outcome, skipped.calls.length], ['skipped-disabled', 0], 'an incomplete steward starts nothing');
-same(logRows().filter((r) => r.workflow === 'steward-retro' && r.outcome === 'skipped-disabled').pop().detail, 'approval incomplete: missing approved_by/approved_at', 'the skip row says the approval is incomplete');
-fs.writeFileSync(cfgApprovalsFile, withoutApproval('steward-retro', ['approved_by']).replace(/(  steward-retro:\n[\s\S]*?enabled:\s*)true/, '$1false'));
-await runAsync('steward-retro', {});
-if (!/^not enabled for host/.test(logRows().filter((r) => r.workflow === 'steward-retro' && r.outcome === 'skipped-disabled').pop().detail)) fail('a disabled steward keeps the plain "not enabled" skip row');
+same(logRows().filter((r) => r.workflow === 'steward-board-grooming' && r.outcome === 'skipped-disabled').pop().detail, 'approval incomplete: missing approved_by/approved_at', 'the skip row says the approval is incomplete');
+fs.writeFileSync(cfgApprovalsFile, withoutApproval('steward-board-grooming', ['approved_by']).replace(/(  steward-board-grooming:\n[\s\S]*?enabled:\s*)true/, '$1false'));
+await runAsync('steward-board-grooming', {});
+if (!/^not enabled for host/.test(logRows().filter((r) => r.workflow === 'steward-board-grooming' && r.outcome === 'skipped-disabled').pop().detail)) fail('a disabled steward keeps the plain "not enabled" skip row');
 // the watchdog's own approval incomplete: it runs no scan, says why in its skip row, and alerts once, naming itself (nothing else watches it)
 reset();
 fs.rmSync(alertedFile, { force: true });

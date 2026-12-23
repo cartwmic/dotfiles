@@ -1,7 +1,7 @@
 # T3 link renewal, the stewards on the pod, and parking coordinatord
 
 Phase 4, Slice 2.3 and Slice 3 (steps 3.1 and 3.2). The shared stewards, the link renewal and the watchdog's new alerts all run as native T3 workflows
-(`dot_t3/workflows/stewards.ts`) on the agent host pod. The coordinator's `schedules check` timer is retired. This page says what runs where, how a link is
+(`dot_t3/workflows/stewards.ts`), most of them on the agent host pod. The three `steward-retro` jobs run on omarchy since 2026-12-23, because the work and its logs are there. The coordinator's `schedules check` timer is retired. This page says what runs where, how a link is
 renewed, how to park coordinatord, and what to watch.
 
 ## What runs where
@@ -12,9 +12,9 @@ renewed, how to park coordinatord, and what to watch.
 | `steward-x-list-audit` | Sundays (fires daily 12:00, skips other days) | pod | blocklist audit |
 | `steward-token-efficiency` | daily 08:00 | pod | weekly-limit warning from the `burn-daily` reading; when the limits hub does not answer it says the reading is missing |
 | `steward-token-burn-rate` | every 30 min | pod | wakes the scout only when the burn-rate check finds a new gap |
-| `steward-retro` | daily 17:30 (weekly retro Mondays) | pod | retro of recurring mistakes; reads `~/git/retro` |
-| `steward-retro-mistakes-report` | Mondays 07:30 | pod | runs `mistakes-report`, logs the page URL; no model |
-| `steward-retro-intent-replay` | Mondays 08:00 | pod | replay of merged PRs against the intent they cite |
+| `steward-retro` | daily 17:30 (weekly retro Mondays) | omarchy | retro of recurring mistakes; reads `~/git/retro` |
+| `steward-retro-mistakes-report` | Mondays 07:30 | omarchy | runs `mistakes-report`, logs the page URL; no model |
+| `steward-retro-intent-replay` | Mondays 08:00 | omarchy | check of the week's merged PRs against the approved requests they name: the newest 10 that name one |
 | `steward-board-grooming` | daily 07:00 | pod | board hygiene |
 | `steward-board-gaps` | every third day (fires daily 07:20) | pod | review gaps |
 | `link-renew-daily` | daily 05:15 | pod | `t3-link-renew --json`: renews every link within 10 days of expiry. No model |
@@ -26,7 +26,7 @@ Stewards that share a family share one T3 thread (`steward-board-grooming` famil
 run on one thread at once. Every other steward has its own.
 
 A steward that has a model-free check runs it first (`precheck`): `burn-check.ts` from `~/.local/share/steward-checks/` (dotfiles deploys it; node runs it, read-only)
-and `mistakes-report`. A "no" costs no model call. A check that cannot run logs `precheck-failed`, which the watchdog counts as a
+and `mistakes-report`. `steward-retro-intent-replay` picks the merged PRs and runs `review-intent` on each itself: when it can check none, no model starts and the coordinator is told. A "no" costs no model call. A check that cannot run logs `precheck-failed`, which the watchdog counts as a
 failure. The one optional check (`burn-daily` on `steward-token-efficiency`) logs `precheck-unavailable`; the steward still runs, and says that the reading is missing.
 The burn check reads the limits hub with the host-local file `~/.config/agent-harness/token-burn.json` (mode 0600, never in a repo: `limits_hub_url`, `limits_hub_key` as an `op://` reference, optional `burn_accounts`),
 keeps its history under `~/.local/state/steward-checks/burn-rate/`, and adds one row per call to `~/.local/state/agent-ops/steward-checks.jsonl` (outcome, hub status, config source, never a key). The row's `run_id` is the

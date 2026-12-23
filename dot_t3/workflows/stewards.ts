@@ -151,7 +151,95 @@ type Precheck =
   // ~/.local/bin/mistakes-report: publishes the weekly page and prints its URL. It never wakes a model (as the legacy mistakes-weekly check never woke the lead).
   | { kind: "mistakes-report"; timeoutMs: number }
   // A script of a skill, run as `python3 -I <skills>/<skill>/scripts/<script> <args> --run-id <id>`; its last stdout line is JSON {wake, text, ...} as for a steward-check. A missing script or a non-zero exit is `precheck-failed`.
-  | { kind: "skill-script"; skill: string; script: string; args: string[]; timeoutMs: number };
+  | { kind: "skill-script"; skill: string; script: string; args: string[]; timeoutMs: number }
+  // intentReplay(), below: picks the merged PRs and runs review-intent on each. Its result has a `report`; it is `finding`, and no model starts, when no PR could be checked.
+  | { kind: "intent-replay" };
+
+// ---- steward-retro-intent-replay: which merged PRs it checks, and what it says about them. Code does this, so the report cannot say that a PR was checked when it was not. ----
+
+// What this file puts in a steward's report itself: `top` above the model's own words and `rest` below them. A `finding` is told to the owner even when the model found nothing.
+interface RunReport {
+  top: string;
+  rest: string;
+  finding: boolean;
+}
+const REPLAY_MAX = 10;
+// A merged PR as GitHub's search gives it.
+interface MergedPr {
+  number: number;
+  body: string;
+  mergedAt: string;
+  repository: { nameWithOwner: string };
+}
+interface ReplayList {
+  picked: string[];
+  later: string[];
+  without: string[];
+}
+interface ReplayCheck {
+  pr: string;
+  code: number;
+  why: string;
+}
+const MERGED_PRS_QUERY =
+  "query($q: String!, $endCursor: String) { search(query: $q, type: ISSUE, first: 50, after: $endCursor) { issueCount pageInfo { hasNextPage endCursor } nodes { ... on PullRequest { number body mergedAt repository { nameWithOwner } } } } }";
+// Sorts the PRs merged since `since` (ms) by full name, newest first: `picked`, the newest REPLAY_MAX that name an approved request (an `Intent:` line, as review-intent reads it); `later`, the others that name one; `without`, those that name none.
+export function pickReplayPrs(prs: MergedPr[], since: number): ReplayList {
+  const merged = prs.filter((pr) => Date.parse(pr.mergedAt) >= since).sort((a, b) => Date.parse(b.mergedAt) - Date.parse(a.mergedAt));
+  const named = (pr: MergedPr) => /^Intent:/m.test(pr.body);
+  const names = (list: MergedPr[]) => list.map((pr) => `${pr.repository.nameWithOwner}#${pr.number}`);
+  return { picked: names(merged.filter(named).slice(0, REPLAY_MAX)), later: names(merged.filter(named).slice(REPLAY_MAX)), without: names(merged.filter((pr) => !named(pr))) };
+}
+// "owner/a #2, #1; owner/b #7": each repository once.
+function numbersByRepo(names: string[]): string {
+  const repos = new Map<string, string[]>();
+  for (const name of names) {
+    const [repo, number] = name.split("#");
+    repos.set(repo, [...(repos.get(repo) ?? []), `#${number}`]);
+  }
+  return [...repos].map(([repo, numbers]) => `${repo} ${numbers.join(", ")}`).join("; ");
+}
+// `unlisted`: how many merged PRs GitHub counted and did not list (its search stops at 1000).
+export function replayReport(checks: ReplayCheck[], { later, without }: ReplayList, unlisted = 0): RunReport {
+  const bad = checks.filter((check) => check.code !== 0);
+  const top = checks.length === 0 ? "0 checked: no PR merged in the last 7 days names an approved request." : `${checks.length - bad.length} checked.${bad.length ? ` Picked but not checked (${bad.length}): ${bad.map((check) => `${check.pr} (${check.why})`).join("; ")}.` : ""}`;
+  const others = later.length + without.length;
+  const rest = [
+    others ? `Other PRs merged in the last 7 days, not checked: ${others}.` : "No other PR was merged in the last 7 days.",
+    ...(later.length ? [`They name an approved request, but there are ${REPLAY_MAX} newer ones (${later.length}): ${numbersByRepo(later)}.`] : []),
+    ...(without.length ? [`They name no approved request (${without.length}): ${numbersByRepo(without)}.`] : []),
+    ...(unlisted > 0 ? [`GitHub counted ${unlisted} more merged PRs than it listed: their numbers are not known.`] : []),
+  ].join("\n");
+  return { top, rest, finding: checks.length === 0 || bad.length > 0 };
+}
+// Exit 0 of review-intent is the only pass. --skip-record-check: its exit code then says one thing, whether the approved request can be read and verified. The checks it leaves out judge a PR before its merge or start a model.
+async function intentReplay(): Promise<PrecheckResult> {
+  const runTool = (bin: string, args: string[], timeout: number) => runCommandResult(bin, args, { timeout, env: { ...process.env, PATH: checkPath(), GH_CALLER: "steward-retro-intent-replay" } });
+  const why = (r: { code: number; stderr: string; timedOut: boolean }) => (r.timedOut ? "it ran out of time" : `exit ${r.code}: ${r.stderr.trim().replace(/\s+/g, " ").slice(0, 300) || "no message"}`);
+  const since = Date.now() - 7 * DAY_MS;
+  const search = `q=user:cartwmic is:pr is:merged merged:>=${new Date(since).toISOString().slice(0, 10)}`;
+  const found = await runTool("gh", ["api", "graphql", "--paginate", "-f", search, "-f", `query=${MERGED_PRS_QUERY}`, "--jq", ".data.search | {count: .issueCount, prs: .nodes}"], 120_000);
+  let list: ReplayList;
+  let unlisted: number;
+  try {
+    if (found.code !== 0) throw new Error(why(found));
+    const pages = found.stdout.split("\n").filter(Boolean).map((line) => JSON.parse(line) as { count: number; prs: MergedPr[] }); // one page a line
+    const prs = pages.flatMap((page) => page.prs);
+    list = pickReplayPrs(prs, since);
+    unlisted = pages[0].count - prs.length;
+  } catch (err) {
+    const top = `0 checked: the list of merged PRs could not be read (${(err as Error).message}).`;
+    return { status: "finding", text: "", detail: "", runId: 0, report: { top, rest: "", finding: true } };
+  }
+  const checks = await Promise.all(
+    list.picked.map(async (pr) => {
+      const r = await runTool("review-intent", ["--pr", pr, "--skip-record-check"], 5 * 60_000);
+      return { pr, code: r.code, why: r.code === 0 ? "" : why(r), block: r.stdout.trim() };
+    }),
+  );
+  const passed = checks.filter((check) => check.code === 0);
+  return { status: passed.length ? "wake" : "finding", text: passed.map((check) => `### ${check.pr}\n${check.block}`).join("\n\n"), detail: "", runId: 0, report: replayReport(checks, list, unlisted) };
+}
 
 interface StewardSpec {
   name: string;
@@ -384,10 +472,11 @@ const STEWARDS: StewardSpec[] = [
     seat: "lead",
     timeout: "60 minutes",
     project: SCRATCH_PROJECT,
+    precheck: { kind: "intent-replay" },
     task:
-      "Weekly intent replay (Mondays): pick up to 10 PRs merged in the last 7 days that cite asks or touch leads, briefs or permissions. " +
-      "For each, generate the Owner intent block with `review-intent` and run one fresh Opus reviewer on its merged head against that block. " +
-      "On the personal profile `review-intent` verifies the `land` record cited by the PR's `Intent:` line, or reads the legacy change record for the merged head if that line is absent. On exit 2, skip the PR and list it as unreviewable with the reason. " +
+      "Weekly intent replay (Mondays): find merged PRs that depart from what the owner approved. This workflow has picked the PRs and run `review-intent` on each; the check output below has each PR with its Owner intent block. Do not pick other PRs, and do not run `review-intent` yourself. " +
+      "For each PR in the check output, run one fresh Opus reviewer on its merged head against its block. " +
+      "This workflow adds to your reply how many PRs were checked and the numbers of all that were not: do not write that yourself. " +
       "Publish one page of the departures on shartifacts, each with its PR link, and put the page link in your reply. " +
       `${PUBLISH_PAGE_RULE} Reply NONE, and publish no page, if no PR departs from its intent.`,
   },
@@ -443,11 +532,12 @@ const STEWARDS: StewardSpec[] = [
 // ---- model-free prechecks ----
 
 interface PrecheckResult {
-  status: "wake" | "quiet" | "failed" | "unavailable";
+  status: "wake" | "quiet" | "failed" | "unavailable" | "finding";
   text: string;
   detail: string;
   // The id the check was given as its `run.id` (0 when the precheck has no check input); the steward's log rows for this run repeat it as `run_id`.
   runId: number;
+  report?: RunReport;
 }
 
 
@@ -456,6 +546,7 @@ async function runPrecheck(spec: StewardSpec): Promise<PrecheckResult> {
   const now = new Date();
   const runId = pre.kind === "steward-check" || pre.kind === "skill-script" ? now.getTime() : 0;
   const fail = (detail: string): PrecheckResult => ({ status: pre.kind === "steward-check" && pre.optional ? "unavailable" : "failed", text: "", detail: detail.slice(0, 240), runId });
+  if (pre.kind === "intent-replay") return intentReplay();
   if (pre.kind === "mistakes-report") {
     const bin = process.env.STEWARD_MISTAKES_REPORT_BIN || path.join(os.homedir(), ".local/bin/mistakes-report");
     if (!fs.existsSync(bin)) return fail(`mistakes-report is not installed (${bin})`);
@@ -582,10 +673,11 @@ for (const spec of STEWARDS) {
       let checkText = "";
       // The rows of the rest of this run repeat the check's run id (`run_id`), so a row in steward-checks.jsonl matches the row of the run that called the check.
       let runExtra: Record<string, unknown> = {};
+      let ownReport: RunReport | undefined; // see RunReport
       if (spec.precheck) {
         const pre = yield* step(
           "run-precheck",
-          { returns: Schema.Struct({ status: Schema.String, text: Schema.String, detail: Schema.String, runId: Schema.Number }) },
+          { returns: Schema.Struct({ status: Schema.String, text: Schema.String, detail: Schema.String, runId: Schema.Number, report: Schema.optionalKey(Schema.Struct({ top: Schema.String, rest: Schema.String, finding: Schema.Boolean })) }) },
           Effect.gen(function* () {
             const r = yield* Effect.promise(() => runPrecheck(spec));
             const withRun = r.runId ? { run_id: r.runId } : {};
@@ -599,6 +691,8 @@ for (const spec of STEWARDS) {
         if (pre.status === "quiet") return { outcome: "precheck-quiet", summary: pre.detail };
         checkText = pre.status === "wake" ? pre.text : "";
         if (pre.runId) runExtra = { run_id: pre.runId };
+        ownReport = pre.report;
+        if (ownReport && pre.status === "finding") return yield* tellFinding([ownReport.top, ownReport.rest].filter(Boolean).join("\n")); // nothing for a model to do
       }
 
       // The scout seat's model comes from ~/.config/agent-harness/seat-models.json, and the steward's saved thread from steward-threads.json, both read in one journaled step.
@@ -748,99 +842,110 @@ for (const spec of STEWARDS) {
         if (!report.ok) return yield* end({ outcome: "report-failed", summary: report.text });
         reply = report.text;
       }
-      const needsAttention = reply.length > 0 && !isHealthyReply(reply);
+      const allClear = isHealthyReply(reply); // an empty reply counts as one
+      const needsAttention = !allClear || ownReport?.finding === true;
+      // An all-clear of the model does not stand over a finding of this file.
+      if (ownReport) reply = [ownReport.top, allClear && ownReport.finding ? "" : reply, ownReport.rest].filter(Boolean).join("\n");
       if (!needsAttention) {
         yield* step(
           "log-result",
           { returns: Schema.Struct({ ok: Schema.Boolean }) },
           Effect.gen(function* () {
-            appendWorkflowLog(spec.name, "healthy", reply, runExtra);
+            appendWorkflowLog(spec.name, "healthy", reply, runExtra, ownReport && Infinity);
             return { ok: true };
           }),
         );
-        return { outcome: "healthy", summary: reply.slice(0, 500) };
+        return { outcome: "healthy", summary: summaryOf(reply) };
       }
+      return yield* tellFinding(reply);
 
-      // The finding is logged in its own step BEFORE the owner is asked: a flag nobody answers must still leave its record and must not hold the run open forever.
-      yield* step(
-        "log-flagged",
-        { returns: Schema.Struct({ ok: Schema.Boolean }) },
-        Effect.gen(function* () {
-          appendWorkflowLog(spec.name, "flagged", reply, { ...runExtra, ...(startsWithAllClear(reply) ? { healthyPrefix: true } : {}) });
-          return { ok: true };
-        }),
-      );
-      // `deliver: "coordinator"`: one plain message to the Coordinator thread, no card. The send and the ack are two journaled steps, so a replay after a crash between them runs only the ack and never sends twice.
-      // A failed send returns directly: `end()` would send a second notice to the thread whose send just failed (the watchdog alerts on the `-failed` outcome).
-      if (spec.deliver === "coordinator") {
-        const sent = yield* step(
-          "deliver-coordinator",
-          { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String, whole: Schema.Boolean }) },
-          Effect.gen(function* () {
-            const coordinator = readThreadId().threadId;
-            if (!coordinator) {
-              appendWorkflowLog(spec.name, "deliver-failed", "no Coordinator thread id; nothing was sent", runExtra);
-              return { ok: false, detail: "no Coordinator thread id; nothing was sent", whole: false };
-            }
-            const res = yield* Effect.promise(() => deliverNotice("coordinator-reply", coordinator, `${spec.deliverHeader ?? `${spec.name}:`}\n\n${reply}`));
-            if (!res.ok) {
-              appendWorkflowLog(spec.name, "deliver-failed", res.detail, { ...runExtra, route: res.route });
-              return { ok: false, detail: res.detail, whole: false };
-            }
-            appendWorkflowLog(spec.name, "delivered", `sent to the Coordinator thread (${res.route})`, { ...runExtra, route: res.route });
-            if (spec.ack && res.textLost) appendWorkflowLog(spec.name, "ack-failed", "the message was cut and its full text could not be saved; no finding was marked delivered", runExtra);
-            return { ok: true, detail: "", whole: !res.textLost };
-          }),
-        );
-        if (!sent.ok) return { outcome: "deliver-failed", summary: sent.detail.slice(0, 500) };
-        if (spec.ack && sent.whole) {
-          const ack = spec.ack;
-          yield* step(
-            "ack-coordinator",
-            { returns: Schema.Struct({ ok: Schema.Boolean }) },
-            Effect.gen(function* () {
-              const script = path.join(stewardSkillsDir(), ack.skill, "scripts", ack.script);
-              const r = yield* Effect.promise(() => runCommandResult(pythonBin(), ["-I", script, ...ack.args, "--run-id", String(runExtra.run_id ?? "")], { timeout: 120_000, env: { ...process.env, PATH: checkPath() } }));
-              if (r.code !== 0) appendWorkflowLog(spec.name, "ack-failed", `${ack.script} exited ${r.code}: ${lastLineOf(r.stderr)}`.slice(0, 240), runExtra);
-              return { ok: r.code === 0 };
-            }),
-          );
-        }
-        return { outcome: "flagged", summary: reply.slice(0, 500) };
+      // From here on: how a finding is logged and told. A function, because a check that found something for the owner and nothing for a model comes here without a turn.
+      // With an `ownReport` nothing is cut from the row or the summary: they are where its numbers are read.
+      function summaryOf(text: string): string {
+        return ownReport ? text : text.slice(0, 500);
       }
-      const flagOpt = yield* helpers.askOwner(
-        "steward-flag",
-        {
-          title: `${spec.name}: ${reply.slice(0, 140)}`,
-          timeout: "4 hours",
-          choices: [
-            { value: "ack", description: "Acknowledge" },
-            { value: "investigate", description: "Needs follow-up", requireReason: true },
-          ],
-        },
-        yield* getOwner(),
-      );
-      if (Option.isNone(flagOpt)) {
+      function* tellFinding(reply: string) {
+        // The finding is logged in its own step BEFORE the owner is asked: a flag nobody answers must still leave its record and must not hold the run open forever.
         yield* step(
-          "log-flag-timeout",
+          "log-flagged",
           { returns: Schema.Struct({ ok: Schema.Boolean }) },
           Effect.gen(function* () {
-            appendWorkflowLog(spec.name, "flag-timeout", "no answer to steward-flag within 4 hours", runExtra);
+            appendWorkflowLog(spec.name, "flagged", reply, { ...runExtra, ...(startsWithAllClear(reply) ? { healthyPrefix: true } : {}) }, ownReport && Infinity);
             return { ok: true };
           }),
         );
-        return yield* end({ outcome: "flag-timeout", summary: reply.slice(0, 500) });
+        // `deliver: "coordinator"`: one plain message to the Coordinator thread, no card. The send and the ack are two journaled steps, so a replay after a crash between them runs only the ack and never sends twice.
+        // A failed send returns directly: `end()` would send a second notice to the thread whose send just failed (the watchdog alerts on the `-failed` outcome).
+        if (spec.deliver === "coordinator") {
+          const sent = yield* step(
+            "deliver-coordinator",
+            { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String, whole: Schema.Boolean }) },
+            Effect.gen(function* () {
+              const coordinator = readThreadId().threadId;
+              if (!coordinator) {
+                appendWorkflowLog(spec.name, "deliver-failed", "no Coordinator thread id; nothing was sent", runExtra);
+                return { ok: false, detail: "no Coordinator thread id; nothing was sent", whole: false };
+              }
+              const res = yield* Effect.promise(() => deliverNotice("coordinator-reply", coordinator, `${spec.deliverHeader ?? `${spec.name}:`}\n\n${reply}`));
+              if (!res.ok) {
+                appendWorkflowLog(spec.name, "deliver-failed", res.detail, { ...runExtra, route: res.route });
+                return { ok: false, detail: res.detail, whole: false };
+              }
+              appendWorkflowLog(spec.name, "delivered", `sent to the Coordinator thread (${res.route})`, { ...runExtra, route: res.route });
+              if (spec.ack && res.textLost) appendWorkflowLog(spec.name, "ack-failed", "the message was cut and its full text could not be saved; no finding was marked delivered", runExtra);
+              return { ok: true, detail: "", whole: !res.textLost };
+            }),
+          );
+          if (!sent.ok) return { outcome: "deliver-failed", summary: sent.detail.slice(0, 500) };
+          if (spec.ack && sent.whole) {
+            const ack = spec.ack;
+            yield* step(
+              "ack-coordinator",
+              { returns: Schema.Struct({ ok: Schema.Boolean }) },
+              Effect.gen(function* () {
+                const script = path.join(stewardSkillsDir(), ack.skill, "scripts", ack.script);
+                const r = yield* Effect.promise(() => runCommandResult(pythonBin(), ["-I", script, ...ack.args, "--run-id", String(runExtra.run_id ?? "")], { timeout: 120_000, env: { ...process.env, PATH: checkPath() } }));
+                if (r.code !== 0) appendWorkflowLog(spec.name, "ack-failed", `${ack.script} exited ${r.code}: ${lastLineOf(r.stderr)}`.slice(0, 240), runExtra);
+                return { ok: r.code === 0 };
+              }),
+            );
+          }
+          return { outcome: "flagged", summary: summaryOf(reply) };
+        }
+        const flagOpt = yield* helpers.askOwner(
+          "steward-flag",
+          {
+            title: `${spec.name}: ${reply.slice(0, (ownReport?.top.length ?? 0) + 140)}`,
+            timeout: "4 hours",
+            choices: [
+              { value: "ack", description: "Acknowledge" },
+              { value: "investigate", description: "Needs follow-up", requireReason: true },
+            ],
+          },
+          yield* getOwner(),
+        );
+        if (Option.isNone(flagOpt)) {
+          yield* step(
+            "log-flag-timeout",
+            { returns: Schema.Struct({ ok: Schema.Boolean }) },
+            Effect.gen(function* () {
+              appendWorkflowLog(spec.name, "flag-timeout", "no answer to steward-flag within 4 hours", runExtra);
+              return { ok: true };
+            }),
+          );
+          return yield* end({ outcome: "flag-timeout", summary: summaryOf(reply) });
+        }
+        const choice = String(flagOpt.value.choice ?? "");
+        yield* step(
+          "log-flag-answer",
+          { returns: Schema.Struct({ ok: Schema.Boolean }) },
+          Effect.gen(function* () {
+            appendWorkflowLog(spec.name, `flag-answered:${choice}`, String(flagOpt.value.reason ?? flagOpt.value.note ?? ""), runExtra);
+            return { ok: true };
+          }),
+        );
+        return { outcome: "flagged", summary: summaryOf(reply) };
       }
-      const choice = String(flagOpt.value.choice ?? "");
-      yield* step(
-        "log-flag-answer",
-        { returns: Schema.Struct({ ok: Schema.Boolean }) },
-        Effect.gen(function* () {
-          appendWorkflowLog(spec.name, `flag-answered:${choice}`, String(flagOpt.value.reason ?? flagOpt.value.note ?? ""), runExtra);
-          return { ok: true };
-        }),
-      );
-      return { outcome: "flagged", summary: reply.slice(0, 500) };
     }),
   );
 }

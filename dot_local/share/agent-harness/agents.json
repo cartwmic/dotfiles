@@ -51,7 +51,7 @@
     },
     {
       "name": "steward-retro",
-      "host": "agent-host",
+      "host": "omarchy",
       "brain": "thread:steward-retro",
       "seat": "scout",
       "owner_repo": "cartwmic/dotfiles",
@@ -65,7 +65,7 @@
     },
     {
       "name": "steward-retro-mistakes-report",
-      "host": "agent-host",
+      "host": "omarchy",
       "brain": "thread:steward-retro-mistakes-report",
       "seat": "none",
       "owner_repo": "cartwmic/dotfiles",
@@ -80,7 +80,7 @@
     },
     {
       "name": "steward-retro-lead",
-      "host": "agent-host",
+      "host": "omarchy",
       "brain": "thread:steward-retro-lead",
       "seat": "lead",
       "owner_repo": "cartwmic/dotfiles",
@@ -427,11 +427,6 @@
       "kind": "approval-row",
       "id": "agent-events",
       "reason": "Systemd user timer; agent-events exporter every 2 minutes; the row says no model call."
-    },
-    {
-      "kind": "approval-row",
-      "id": "landing-log-copy",
-      "reason": "Systemd user timer; daily copy of the cut-down landing log to the agent host; the row says no model call."
     },
     {
       "kind": "approval-row",

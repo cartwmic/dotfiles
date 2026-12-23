@@ -74,7 +74,6 @@ class AppliedHome(unittest.TestCase):
     def test_the_desktop_loses_the_reports_and_keeps_the_data(self):
         home = self.apply(dict(data_for("personal"), profile="personal"))
         self.check(home)
-        self.assertTrue((home / ".config/systemd/user/landing-log-copy.timer").is_file())    # the step that hung on the old timer
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "the desktop and the pod are Linux")
     def test_the_agent_host_loses_the_reports_and_keeps_the_data(self):
