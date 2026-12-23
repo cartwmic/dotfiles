@@ -212,7 +212,8 @@ async function settle() {
       console.log("Asked the owner: card " + given.card);
     }
     record = await addUnlessHeld(record.pr, checked);
-    if (!owner && mark !== "fixed" && record.findings.find(item => item.id === id).serious) {
+    const { serious, already } = record.findings.find(item => item.id === id);
+    if (!owner && mark !== "fixed" && serious && !already) {
       console.log("The reviewer called " + id + " serious. The reason must name what you checked: a code line, a test or a run. " +
         "If it can happen here and you want to leave it in, add --owner to ask the owner before the merge.");
     }

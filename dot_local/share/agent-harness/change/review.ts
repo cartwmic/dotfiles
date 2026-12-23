@@ -258,11 +258,14 @@ export function noted({ serious, already }: Pick<Finding, "serious" | "already">
   return [serious && "serious", already && "already so before"].filter(Boolean).join(", ");
 }
 
+const OLD_FAULTS = "Faults from before this change. Give each one to somebody to repair:";
+
 // What the Coordinator reads after the merge: every finding that was not fixed, all serious ones first.
-// The owner reads only the serious ones of this change that were declined or that nobody marked. The Coordinator finds somebody for an old one.
+// The owner reads only the serious ones of this change that were declined or that nobody marked. The Coordinator is asked to find somebody for an old one.
 export function leftOpen(records: ReviewRecord[], toOwner = false): string[] {
   const titles: [string, Marking?][] = [["Findings left as they are:", "declined"], ["Findings for a follow-up:", "follow-up"], ["Findings nobody marked:"]];
-  return titles.flatMap(([title, mark]) => records.flatMap(record => withMark(record, mark)).map(finding => ({ ...finding, mark, title })))
+  return titles.flatMap(([title, mark]) => records.flatMap(record => withMark(record, mark))
+    .map(finding => ({ ...finding, mark, title: finding.serious && finding.already && mark !== "declined" ? OLD_FAULTS : title })))
     .filter(({ serious, already, mark }) => !toOwner || (serious && !already && mark !== "follow-up"))
     .toSorted((a, b) => Number(b.serious) - Number(a.serious))
     .flatMap(({ title, pr, serious, already, breaks, reason }, i, all) => [...(all[i - 1]?.title === title ? [] : [title]),
