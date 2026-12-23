@@ -3755,9 +3755,9 @@ def real_route(harness):
     adapter = policy["t3_adapters"][harness]
     option = policy["harnesses"][harness]["effort_option"]
     if harness == "antigravity":
-        main = json.loads(MODELS.read_text(encoding="utf-8"))["main"]
-        model, value = main["model"], main["options"][0]["value"]
-        assert main["options"][0]["id"] == option, option
+        neon = next(r for r in json.loads(MODELS.read_text(encoding="utf-8"))["reviewers"] if r["instanceId"] == "antigravity")
+        model, value = neon["model"], neon["options"][0]["value"]
+        assert neon["options"][0]["id"] == option, option
     elif harness == "pi":
         entry = policy["models"]["gpt-sol-high"]
         assert entry["harness"] == "pi", entry
