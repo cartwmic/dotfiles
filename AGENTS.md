@@ -129,19 +129,8 @@ preview the current source, obtain approval, then deploy it. For skill changes,
 continue with the linked interactive skill sync using the same worktree source.
 For MCP changes, verify the generated output in each affected harness.
 
-Pi runtime patches: `dot_local/share/pi-patches/<name>/patch.mjs`. After
-`npm update -g` / mise reinstall of Pi, patches must be reapplied through
-that mechanism, not by hand-editing installed `dist/` files. A same-version
-reinstall may not retrigger chezmoi's onchange script. For an approved patch
-apply from a worktree, set `PI_PATCHES_ROOT="$REPO/dot_local/share/pi-patches"`
-and the actual `PI_CHEZMOI_PROFILE`; follow the patch guide's checks. The
-standing-reminder extension also requires its input-origin patch. Validate
-that pair through `tests/standing-reminder/isolated_pi.py`, which patches a
-private Pi copy rather than the installed runtime.
-
 After `chezmoi apply`, prove it with `~/.local/user_scripts/verify_dotfiles.sh` (exit 0 clean, 1 broken). Plain `chezmoi verify`
-always exits 1 because the run_after scripts are always pending. The apply also refreshes the response-visibility git extension
-before patching; see the "Extension refresh and verify" section of `dot_local/share/pi-patches/README.md`.
+always exits 1 because the run_after scripts are always pending.
 
 - Before rebooting any cluster node (omarchy included), drain it: `kubectl drain <node> --ignore-daemonsets --delete-emptydir-data`, then `kubectl uncordon <node>` once it is Ready again. A reboot without a drain leaves single-copy apps (for example cliproxyapi) down while their volume moves. This covers both the `personal` and `axon-work-computer` profiles; the work profile has no cluster nodes, so the rule does nothing there.
 
@@ -257,7 +246,6 @@ inside one of these source subtrees loads this file and its local guide:
 
 - [Pi inspector](./dot_pi/private_agent/extensions/inspect-prompt/AGENTS.md) — fullscreen conversation snapshots and editor return; unit tests only, no outside-in proof.
 - [Learnings monitor](./dot_pi/private_agent/extensions/learnings-monitor/AGENTS.md) — opt-in observer, local records, confirmed promotion, and work-bank verification.
-- [Standing reminder](./dot_pi/private_agent/extensions/standing-reminder/AGENTS.md) — session-current state, input-origin patch, and isolated Pi proof.
 - [System One Pi integration](./dot_pi/private_agent/extensions/system-one/AGENTS.md) — personal/work Git package settings, isolated checks, and rollout.
 - [session-recap](./dot_local/share/session-recap/AGENTS.md) — standalone prompt/store invariants.
 - [passage-review](./dot_local/share/passage-review/AGENTS.md) — snapshot, note, export, and phone-local invariants.
@@ -276,10 +264,8 @@ to this guide's apply, secrets, and approval rules.
 
 For common Pi extension procedure, read
 [dot_pi/private_agent/extensions/README.md.tmpl](./dot_pi/private_agent/extensions/README.md.tmpl)
-when editing an extension. Other subtree guides are task-specific:
-[pi-patches](./dot_local/share/pi-patches/README.md) and
-[Neovim](./dot_config/nvim/README.md). Use those guides when
-working in their directories; avoid a second always-on rules file there.
+when editing an extension. For Neovim, read [its guide](./dot_config/nvim/README.md) when
+working there; avoid a second always-on rules file there.
 Ask before adding more nested `AGENTS.md` files. Do not create `~/AGENTS.md`.
 Claude and Codex already have `dot_claude/CLAUDE.md.tmpl` and
 `dot_codex/modify_AGENTS.md.tmpl`.
