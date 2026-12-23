@@ -32,15 +32,21 @@ LOG = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "
 UNIT, OUTSIDE = "t3code.service", "T3_WAY_BACK_OUTSIDE"
 ANSWER_SECONDS = 300    # how long a version may take to answer after its start
 STARTED = time.time()
+RUN = os.environ.get(OUTSIDE) or f"{STARTED:.0f}-{os.getpid()}"    # the job outside T3 logs under the name of the call that started it
 
 
 def finish(code, text, **row):
     LOG.parent.mkdir(parents=True, exist_ok=True)
     utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(STARTED))
     with LOG.open("a") as f:
-        f.write(json.dumps({"utc": utc, "run": f"{utc}-{os.getpid()}", "seconds": round(time.time() - STARTED, 1), "exit": code, "result": text, **row}) + "\n")
+        f.write(json.dumps({"utc": utc, "run": RUN, "seconds": round(time.time() - STARTED, 1), "exit": code, "result": text, **row}) + "\n")
     print(text)
     return code
+
+
+def logged(name):
+    """The lines about one run or one update. The others are not read as JSON: a power cut can leave half a line."""
+    return [json.loads(line) for line in LOG.read_text().splitlines() if f'"{name}"' in line] if LOG.exists() else []
 
 
 def state():
@@ -52,16 +58,17 @@ def link_tree(source, target):
 
 
 def kept_update(folder=KEPT):
-    return json.loads((folder / "update.json").read_text()) if (folder / "update.json").is_file() else None
+    whole = (folder / "update.json").is_file() and (folder / "db/database").is_file()
+    return json.loads((folder / "update.json").read_text()) if whole else None
 
 
 def keep(pause=time.sleep):
-    """T3 names an update in its state file before it makes the copy, and deletes the copy only after the new version runs. The computer may restart in
-    the middle of it: what was linked for this update stays, and update.json, written last, says that it is whole."""
+    """T3 names an update in its state file before it makes the copy, and deletes the copy only after the new version runs. If the computer restarts in
+    the middle of it, T3 goes on with the same update and the same copy, and `keep` starts at login: what is whole (update.json is written last) stays."""
     update = state().get("update") or {}
     if (kept_update(NEXT) or {}).get("id") != update.get("id", ""):
         shutil.rmtree(NEXT, ignore_errors=True)
-    versions = {k: update.get(k) for k in ("fromVersion", "targetVersion")}
+    row = {"action": "keep", "update": update.get("id"), **{k: update.get(k) for k in ("fromVersion", "targetVersion")}}
     while update.get("status") == "pending":
         if not kept_update(NEXT) and (RUNTIME / "db-backup" / update["id"]).is_dir():
             try:
@@ -71,19 +78,19 @@ def keep(pause=time.sleep):
                 (NEXT / "update.json").write_text(json.dumps(update))
             except (OSError, shutil.Error) as why:
                 shutil.rmtree(NEXT, ignore_errors=True)
-                return finish(1, f"T3's copy could not be kept: {why}. After this update there is no way back.", action="keep", **versions)
+                return finish(1, f"T3's copy could not be kept: {why}. After this update there is no way back.", **row)
         pause(0.2)
         update = state().get("update") or {}
     if update.get("status") == "committed" and kept_update(NEXT):
         shutil.rmtree(KEPT, ignore_errors=True)
         NEXT.rename(KEPT)
-        return finish(0, f"Kept: the database and version {update['fromVersion']} from before the update.", action="keep", **versions)
+        return finish(0, f"Kept: the database and version {update['fromVersion']} from before the update.", **row)
     shutil.rmtree(NEXT, ignore_errors=True)
-    if not update or update["id"] == (kept_update() or {}).get("id"):
-        return 0    # the state file changed for another reason
+    if not update or logged(update["id"]):
+        return 0    # a login, or the state file changed for another reason: how this update ended is already in the log
     if update["status"] == "committed":
-        return finish(1, f"The update to {update['targetVersion']} was over before its copy could be kept. There is no way back from it.", action="keep", **versions)
-    return finish(0, f"The update ended as \"{update['status']}\" ({update.get('reason')}); T3 went back by itself. Nothing new was kept.", action="keep", **versions)
+        return finish(1, f"The update to {update['targetVersion']} was over before its copy could be kept. There is no way back from it.", **row)
+    return finish(0, f"The update ended as \"{update['status']}\" ({update.get('reason')}); T3 went back by itself. Nothing new was kept.", **row)
 
 
 def status():
@@ -129,26 +136,22 @@ def install(version, pause):
     raise RuntimeError(f"T3 {version} does not answer")
 
 
-def lines():
-    return LOG.read_text().splitlines() if LOG.exists() else []
-
-
 def outside(*args):
     """Run this script as a job of the system: stopping T3 ends everything that runs in T3."""
-    before = lines()
     keep_env = [f"--setenv={k}={os.environ[k]}" for k in ("PATH", "T3CODE_HOME", "XDG_STATE_HOME") if k in os.environ]
     print("Going back. T3 stops now; the result is also the last line of " + str(LOG), flush=True)
-    code = subprocess.run(["systemd-run", "--user", "--quiet", "--collect", "--wait", "--unit=t3-way-back-now", f"--setenv={OUTSIDE}=1", *keep_env,
+    code = subprocess.run(["systemd-run", "--user", "--quiet", "--collect", "--wait", "--unit=t3-way-back-now", f"--setenv={OUTSIDE}={RUN}", *keep_env,
                            sys.executable, os.path.abspath(__file__), *args]).returncode
-    after = [row for row in map(json.loads, lines()[len(before):]) if row["action"] == "back"]
-    print(after[-1]["result"] if after else "The job was not started, or did not end by itself. Is another one still running? See: journalctl --user -u t3-way-back-now")
-    return code or (0 if after else 1)
+    mine = logged(RUN)
+    print(mine[-1]["result"] if mine else "The job was not started, or did not end by itself. Is another one still running? See: journalctl --user -u t3-way-back-now")
+    return code or (0 if mine else 1)
 
 
 def back(yes, pause=time.sleep):
     u, now = kept_update(), state()["activeVersion"]
     if not u:
-        return finish(1, "Nothing is kept, so there is nothing to go back to.", action="back")
+        halfway = f" An earlier going back stopped halfway: the chats from then are in {BASE / 'way-back'}/newer-<time>." if KEPT.exists() else ""
+        return finish(1, f"Nothing is kept, so there is nothing to go back to.{halfway} Nothing was changed.", action="back")
     old, versions = u["fromVersion"], RUNTIME / "versions"
     row = {"action": "back", "fromVersion": now, "toVersion": old}
     if now != u["targetVersion"]:

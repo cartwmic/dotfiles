@@ -136,7 +136,8 @@ class WayBack(unittest.TestCase):
         copy = self.base / f"runtime/db-backup/u{self.updates}"
         copy.mkdir()
         for side in ("", "-wal"):
-            shutil.copy(f"{self.db}{side}", copy / f"database{side}")
+            if Path(f"{self.db}{side}").exists():    # T3 too leaves out a log that is not there
+                shutil.copy(f"{self.db}{side}", copy / f"database{side}")
         self.inode = (copy / "database").stat().st_ino
 
     def ends(self, status, active, **more):
@@ -147,6 +148,9 @@ class WayBack(unittest.TestCase):
     def updated(self):
         self.sql(f"insert into steps values ({(OLD, NEW, NEWER).index(self.new) + 1})")
         self.ends("committed", self.new)
+
+    def power_cut(self, *_):
+        raise KeyboardInterrupt
 
     def update(self, old=OLD, new=NEW, chat="after"):
         self.begins(old, new)
@@ -192,16 +196,41 @@ class WayBack(unittest.TestCase):
         self.assertIn("rolled-back", said)
 
     def test_a_computer_that_restarts_during_the_update_still_keeps_the_copy(self):
-        self.begins()
+        def half_linked():
+            (self.base / "way-back/next/update.json").unlink()
+            shutil.rmtree(self.base / "way-back/next/runtime")
+            self.power_cut()
 
-        def power_cut():
-            raise KeyboardInterrupt
+        def over():
+            self.updated()
+            self.power_cut()
+        for cut, before, at_login in (("before the copy", [self.power_cut], [self.copied, lambda: None, self.updated]),
+                                      ("while linking", [self.copied, half_linked], [lambda: None, self.updated]),
+                                      ("after linking", [self.copied, lambda: None, self.power_cut], [self.updated]),
+                                      ("when the update was over", [self.copied, lambda: None, over], [])):
+            with self.subTest(cut):
+                self.begins()
+                with self.assertRaises(KeyboardInterrupt):
+                    self.keep(*before)
+                self.assertEqual(self.keep(*at_login)[0], 0)
+                self.assertEqual(self.back()[0], 0)
+                self.assertEqual((self.running(), self.chats()), (OLD, ["before"]))
+                shutil.rmtree(next((self.base / "way-back").glob("newer-*")))
+
+    def test_the_watcher_also_starts_keep_at_login(self):
+        unit = (SCRIPT.parents[2] / "dot_config/systemd/user/t3-way-back.path").read_text().splitlines()
+        self.assertLessEqual({"Wants=t3-way-back.service", "WantedBy=default.target"}, set(unit))
+
+    def test_a_going_back_that_was_cut_off_is_not_done_a_second_time(self):
+        self.update()
+        self.tool.install = self.power_cut    # by then the kept database is in place
         with self.assertRaises(KeyboardInterrupt):
-            self.keep(self.copied, lambda: None, power_cut)
-        self.updated()    # T3 goes on by itself after the restart; only the end of the update starts `keep` again
-        self.assertEqual(self.keep()[0], 0)
-        self.assertEqual(self.back()[0], 0)
-        self.assertEqual((self.running(), self.chats()), (OLD, ["before"]))
+            self.back()
+        code, said = self.back()
+        self.assertEqual((code, self.chats()), (1, ["before"]))
+        self.assertIn("stopped halfway", said)
+        (aside,) = (self.base / "way-back").glob("newer-*")
+        self.assertEqual(self.chats(aside / "statev2.sqlite"), ["before", "after"])
 
     def test_other_changes_of_the_state_file_do_nothing(self):
         self.update()
@@ -217,6 +246,10 @@ class WayBack(unittest.TestCase):
         code, said = self.keep(self.copied)
         self.assertEqual((code, self.log()[-1]["result"]), (1, said.strip()))
         self.assertIn("there is no way back", said)
+        self.updated()
+        self.assertEqual(self.keep(), (0, ""))    # said once
+        self.begins(NEW, NEWER)
+        self.copied()
         self.updated()
         code, said = self.keep()    # started when the update was over
         self.assertEqual((code, self.log()[-1]["result"]), (1, said.strip()))
@@ -248,14 +281,14 @@ class WayBack(unittest.TestCase):
         self.assertEqual(self.back()[0], 0)
         self.assertEqual((self.running(), self.chats()), (OLD, ["before"]))
 
-    def test_a_second_job_beside_a_running_one_does_not_show_an_older_result(self):
+    def test_a_second_job_beside_a_running_one_does_not_show_the_result_of_the_first(self):
         self.update()
-        self.call(self.tool.back, False)
-        self.program(self.top / "bin/systemd-run", "#!/bin/sh\nexit 1\n")    # what systemd-run does when the job's name is taken
-        code, said = self.call(self.tool.back, True)
-        self.assertEqual(code, 1)
-        self.assertIn("another one still running", said)
-        self.assertNotIn("Would go back", said)
+        log = self.top / "state/agent-ops/t3-way-back.jsonl"    # the first job ends while systemd-run refuses the second, whose name is taken
+        self.program(self.top / "bin/systemd-run", f"""#!/bin/sh\necho '{{"run": "first", "action": "back", "result": "T3 runs again"}}' >> {log}\nexit 1\n""")
+        done = subprocess.run([sys.executable, str(SCRIPT), "back", "--yes"], capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 1, done.stderr)
+        self.assertIn("another one still running", done.stdout)
+        self.assertNotIn("T3 runs again", done.stdout)
 
     def test_when_t3_cannot_be_stopped_nothing_moves(self):
         self.update()

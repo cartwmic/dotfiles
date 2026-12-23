@@ -3,7 +3,7 @@
 T3's **Update button** copies the database, starts the new version on trial, and puts both back by itself if that fails. After a successful update it
 deletes the copy, and an older version then refuses the changed database. `t3-way-back` keeps that copy, and the old version's program, until the next update.
 
-Nobody has to start it: `t3-way-back.path` (a systemd user unit) sees that T3 begins an update and runs `t3-way-back keep`, outside T3.
+Nobody has to start it: `t3-way-back.path` (a systemd user unit) sees that T3 begins an update and runs `t3-way-back keep`, outside T3. It also runs it at login, because T3 goes on with an update after a restart of the computer.
 
 The command `t3 update` makes no copy and has no trial. After it there is nothing to go back to, so do not use it for an update.
 
@@ -22,6 +22,7 @@ The command `t3 update` makes no copy and has no trial. After it there is nothin
 - The version and the chats from before the update are back. Nothing is downloaded. It counts as done only when that version answers.
 - Chats written after the update are no longer shown. They stay in `~/.t3/way-back/newer-<time>/statev2.sqlite`; nothing merges them back.
 - If a step fails, or the old version does not answer within 5 minutes, today's database and version are put back. The kept copy stays.
+- If the computer stops in the middle of it, T3 may start with either database. No chat is lost: `t3-way-back back` says where the later ones are.
 - Exit 2 means T3 is not running; the message names where both databases are.
 
 ## What it costs
