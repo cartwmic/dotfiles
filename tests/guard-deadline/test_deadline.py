@@ -11,13 +11,14 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import urllib.error
 from contextlib import redirect_stderr
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from apps import EXTENSIONS, FOREVER, HANGS, HOOKS, ROOT, SLOW, Machine, entries  # noqa: E402
+from apps import EXTENSIONS, FOREVER, HANGS, HOOKS, ROOT, SLOW, LogPipe, Machine, entries  # noqa: E402
 import hooks_render  # noqa: E402
 
 RENDERED = hooks_render.hooks_dir("personal")
@@ -113,6 +114,65 @@ class Deadline(LogCase):
             done = subprocess.run([sys.executable, str(folder / name), *args], input=json.dumps({"tool_name": "Bash", "tool_input": {"command": command}}), capture_output=True, text=True,
                                   timeout=60, env=dict(os.environ, HOME=str(folder)))
             self.assertEqual(done.returncode, 2, name + done.stderr)
+
+
+class SlowCheck(LogCase):
+    """A check that ends by itself. With SLOW_S at 0 every check took too long."""
+
+    def run_check(self, work="", slow_s=0, limit=50):
+        """(exit code, stdout, stderr) of a check that does `work` and then refuses the call."""
+        code = ("import signal, sys\nsys.path.insert(0, %r)\nimport guard_deadline\nguard_deadline.SLOW_S = %g\nguard_deadline.arm('page check', %g)\n%s\n"
+                "print('answer')\nprint('why', file=sys.stderr)\nsys.exit(2)\n" % (str(RENDERED), slow_s, limit, work))
+        done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30)
+        return done.returncode, done.stdout, done.stderr
+
+    def test_a_slow_check_writes_one_line_and_a_log_that_hangs_does_not_hold_its_answer_back(self):
+        """Nobody reads the pipe until the check has ended, so writing to it blocks, as on a disk that hangs."""
+        pipe = LogPipe(self.log)
+        self.assertEqual(self.run_check("sum(range(3 * 10**7))"), (2, "answer\n", "why\n"))  # work of some tenths of a second
+        self.addCleanup(pipe.open().close)
+        note, = pipe.notes(1)
+        self.assertGreater(note.pop("took_s"), 0)  # counted from `arm`, not from the end
+        del note["ts"]
+        self.assertEqual(note, {"action": "slow", "rule": "slow-check", "check": "page check", "limit_s": 50})  # no `timed_out_s`: that field counts refusals
+
+    def noted(self, seconds):
+        """(the log lines, the seconds since the start) after a check that began `seconds` ago has ended, and the process that writes the line too."""
+        started = time.monotonic() - seconds
+        guard_deadline.note_if_slow("page check", 50, started)
+        since = time.monotonic() - started
+        try:
+            os.waitpid(-1, 0)
+        except ChildProcessError:  # none was started, or it has ended already
+            pass
+        return self.lines(), since
+
+    def test_the_line_has_the_seconds_the_check_took(self):
+        (note,), since = self.noted(guard_deadline.SLOW_S + 1)
+        self.assertGreaterEqual(note["took_s"], guard_deadline.SLOW_S + 1)
+        self.assertLessEqual(note["took_s"], since + 0.05)  # the line is rounded to a tenth
+
+    def test_a_quick_check_starts_no_process_and_writes_nothing(self):
+        guard_deadline.note_if_slow("page check", 50, time.monotonic() - guard_deadline.SLOW_S + 5)
+        self.assertRaises(ChildProcessError, os.waitpid, -1, 0)  # this process has no child
+        self.assertEqual(self.run_check(slow_s=guard_deadline.SLOW_S), (2, "answer\n", "why\n"))
+        self.assertFalse(self.log.exists())
+
+    def test_the_number_is_the_owners(self):
+        self.assertEqual(guard_deadline.SLOW_S, 10)
+
+    def test_only_the_personal_profile_has_the_note(self):
+        """The core limit is on the personal computer, and the approved change leaves the work computer as it is."""
+        self.assertIn("def note_if_slow", hooks_render.render("personal", hooks_render.DEADLINE))
+        for profile in ("axon-work-computer", "termux"):
+            text = hooks_render.render(profile, hooks_render.DEADLINE)
+            for word in ("note_if_slow", "SLOW_S", "slow-check", "atexit"):
+                self.assertNotIn(word, text, profile)
+
+    def test_a_run_that_timed_out_has_only_its_refusal(self):
+        self.run_check("guard_deadline.expired('page check', 1, 'check')")
+        self.run_check("signal.pause()", limit=0.4)
+        self.assertEqual([l["action"] for l in self.lines()], ["refuse", "refuse"])
 
 
 @unittest.skipUnless(shutil.which("chezmoi") and shutil.which("jq"), "chezmoi and jq needed")

@@ -24,6 +24,8 @@ from agy_apply import HARNESS, HOOKS_TMPL, access  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "shartifact-vouch"))
 import support  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import hooks_render  # noqa: E402
 
 ADAPTER = HARNESS / "hooks/executable_vouch_adapter.py"
 COMMAND = 'python3 -I "$HOME/.local/share/agent-harness/hooks/vouch_adapter.py" --harness antigravity'
@@ -138,7 +140,7 @@ class AntigravityVouchCalls(unittest.TestCase):
         cls.addClassCleanup(scratch.cleanup)
         cls.home = Path(scratch.name)
         cls.hooks = cls.home / ".local/share/agent-harness/hooks"
-        shutil.copytree(HARNESS / "hooks", cls.hooks, ignore=shutil.ignore_patterns("*.tmpl", "__pycache__"))
+        shutil.copytree(hooks_render.hooks_dir("personal"), cls.hooks, ignore=shutil.ignore_patterns("*.tmpl", "__pycache__"))
         for path in cls.hooks.glob("executable_*"):
             path.rename(path.with_name(path.name.removeprefix("executable_")))
         server = support.FakeShartifacts()
