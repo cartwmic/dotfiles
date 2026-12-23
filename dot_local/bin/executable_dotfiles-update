@@ -9,7 +9,7 @@ wrote it?", then "could not open a new TTY"), and it stops there, leaving every 
   1. pulls the source (`chezmoi update --apply=false`; skipped with --no-pull or --dry-run),
   2. lists the pending paths from `chezmoi status` and decides each from chezmoi's own record of what it last wrote (`chezmoi state dump`),
      never from a status code: a path is applied only when that loses nothing, that is, when
-       - it does not exist here (a new file), or
+       - it does not exist here (a new file, or one chezmoi itself removed and the source has again), or
        - it is exactly what chezmoi last wrote (same type, same bytes, same permissions), or
        - it is a directory that stays a directory (applied as itself, never its contents), or
        - it is a directory the source drops, and every file in it is unedited work of chezmoi.
@@ -185,6 +185,16 @@ def foreign_items(directory, state):
     return bad
 
 
+def removed_by_chezmoi(path, state):
+    """True when a path that is gone went because chezmoi removed it: its record, or that of a directory above it, says "remove". Removing a directory
+    changes only the directory's own record; the paths that were in it keep the record of their last write."""
+    while path not in ("", os.sep):
+        if state.get(path, {}).get("type") == "remove":
+            return True
+        path = os.path.dirname(path)
+    return False
+
+
 def hold_reason(path, code, state, dirs, home):
     """None when applying this entry provably loses nothing; else why it is held. `chezmoi status` is used only to list candidates: its
     first column is blank for a path chezmoi never recorded even when a different file is already there, and it shows only the directory
@@ -194,7 +204,7 @@ def hold_reason(path, code, state, dirs, home):
     if code[1] == " ":
         return None  # disk already equals the target: apply only brings chezmoi's record up to date
     if not os.path.lexists(path):
-        return "you deleted it here" if path in state else None
+        return "you deleted it here" if path in state and not removed_by_chezmoi(path, state) else None
     parent = os.path.dirname(path)
     while parent.startswith(home) and parent != home:
         if os.path.islink(parent):

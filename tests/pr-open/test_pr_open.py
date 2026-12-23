@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/support"))
 import gitcopy  # noqa: E402
 import old_suite  # noqa: E402
+import public_text_table  # noqa: E402
 SCRIPT = ROOT / "dot_local/bin/executable_pr-open"
 LIMITS_CHECK = ROOT / "dot_local/share/agent-harness/bin/executable_known-limits-check"  # the real check, not a stand-in
 
@@ -200,6 +201,25 @@ class PrOpen(unittest.TestCase):
                 self.assertIn("carries private details", result.stderr)
                 self.assertFalse([c for c in self.calls() if c.startswith("gh")])
                 self.assertNotIn("feature", self.remote_branches())
+
+    def test_a_made_up_key_in_a_commit_message_is_refused_by_the_real_check_and_nothing_is_pushed_or_created(self):
+        shutil.copy(ROOT / "dot_local/bin/executable_public-text-check", self.bin / "public-text-check")
+        (self.bin / "public-text-check").chmod(0o755)
+        table = self.dir / "classes.json"
+        table.write_text(public_text_table.render())
+        env = {"PUBLIC_TEXT_CLASSES_FILE": str(table)}
+        key = "ghp_" + "aB3" * 12
+        self.git(self.repo, "commit", "-q", "--allow-empty", "-m", "third\n\nthe token is " + key)
+        result = self.run_open("--title", "T", "--body-file", str(self.body), extra_env=env)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertRegex(result.stderr, r"commit [0-9a-f]{8}:3: key or token")
+        self.assertNotIn(key, result.stdout + result.stderr)
+        self.assertFalse([c for c in self.calls() if "[create]" in c])
+        self.assertNotIn("feature", self.remote_branches())
+        self.git(self.repo, "commit", "-q", "--amend", "--allow-empty", "-m", "third")
+        result = self.run_open("--title", "T", "--body-file", str(self.body), extra_env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("feature", self.remote_branches())
 
     def test_edit_reads_the_posted_body_and_a_given_title_and_refuses_before_the_patch(self):
         result = self.run_open("--edit", "7", "--body-file", str(self.body), "--title", "New", extra_env={"FAKE_PTC_LOG": str(self.dir / "ptc.log")})

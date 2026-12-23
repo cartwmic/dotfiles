@@ -36,7 +36,7 @@
               Never for cartwmic/coordinator on the work profile (`-R`, else the git origin of the directory it runs in): use merge-pr.sh,
               which runs both checks itself; the personal profile has no coordinator merge script, so a coordinator merge takes the two gates above. Never for cartwmic/cartwmic-homelab-v2 either, found the same way and refused even
               before the gates: use `~/git/cartwmic-homelab-v2/scripts/merge-pr.sh N SHA` (it adds the RED-line check the chained
-              form lacks). The playbook CLI, loop_engine_bump.py and agent_kit_bump.py run gh as a child process
+              form lacks). The playbook CLI and loop_engine_bump.py run gh as a child process
               the hook never sees, so they pass.
 
   pr-body     (personal and work)  `gh pr create`, and `gh pr edit` when it sets a body, unless the body comes from `--body-file F` (or `-F F`)
@@ -208,7 +208,7 @@ BODY_TITLE = "pr-body-check --title "  # prefix of the gated entry that names a 
 BODY_PAIR = "pr-body-check --body-file+title "  # prefix of the gated entry for one check that read both a file and a title: BODY_PAIR + F + "\0" + T
 PUBLIC_FILE = "public-text-check --file comment="  # prefix of the gated entry for a comment file that public-text-check already read: PUBLIC_FILE + F + "\0" + the lower-case repo it was given
 CHECK_COUNTS = "A check counts only when the command it guards runs on the check's success: join it with `&&` and nothing else (not after `!`, not before or after `||`, not with `;`, a pipe or `&`, not inside brackets). "
-MERGE_BARE_PINS = "pin bumps use loop_engine_bump.py or agent_kit_bump.py; "
+MERGE_BARE_PINS = "pin bumps use loop_engine_bump.py; "
 # The playbook-edit clause of MERGE_BARE: work only. The personal profile has no coordinator to hand a playbook edit to, so its text drops the whole clause.
 MERGE_BARE_PLAYBOOK = (
     "a playbook edit is made only by the coordinator (any other session sends it to the coordinator by agent message): run the playbook verb on a branch in a worktree, without `--pr`, then `issue-open`, `pr-open` and `" + MERGE_PR + " PR`; never add `--merge` to the playbook CLI: the pinned kit refuses it, and an older kit that accepted it merged by itself and skipped both gates and the whole suite (playbook fab9b713). "
@@ -220,7 +220,7 @@ MERGE_BARE = (
     + CHECK_COUNTS +
     "For cartwmic/coordinator use `" + MERGE_PR + " PR`; for other repos run "
     "`ci-main-status --merge-gate <repo> && pr-body-check <repo> <pr> && gh pr merge <pr> --match-head-commit <head sha> ...` "
-    "(--merge-gate lets an untested tip merge and stops only red, except in dotfiles and agent-kit, where a red main only prints a WARNING line; `--pr <pr>` after it passes a red main only for the PR that fixes it: one that names the red with a `Handles: <full sha>` line "
+    "(--merge-gate lets an untested tip merge and stops only red, except in dotfiles, where a red main only prints a WARNING line; `--pr <pr>` after it passes a red main only for the PR that fixes it: one that names the red with a `Handles: <full sha>` line "
     "(in a commit message of the PR; in its description for a repo that squashes from the PR body) and whose own full-suite run on its head tree passed; pr-body-check enforces playbook rules ecd63156, 385acc43, ccc6c94b and 5a05bfe8; it reads the principles table, the Decisions line and the `Promises:` line (each promise `=>` its evidence, or `none, <reason>`) from the PR's agent record, `pr-record path <repo>#N` prints where, and a PR with none is refused; it also refuses a PR with an unresolved review thread, and a description with no Proven section); "
     "a one-time admin merge Michael approved (an answered ledger ask naming this PR) adds `--owner-approved ASK` to both checks, and `gh pr merge <pr> --admin`; the ledger decides whether the ask holds; "
     + MERGE_BARE_PINS + MERGE_BARE_PLAYBOOK
@@ -307,7 +307,7 @@ DOCKER = (
 )
 
 
-ONE_TEST = "One Python test while editing is fine here: `python3 tests/<folder>/test_x.py Class.test_m` (the file run directly), `python3 -m unittest pkg.module.Class.test_name`, `pytest path.py::test_x` or `pytest -k expr`."
+ONE_TEST = {{ if eq .profile "personal" }}"To run a test, type `kgate test <file> [Class.test_m]` or `kgate test <folder>`: one named test runs here for up to a minute, the rest on the cluster (for a long run: `run-and-wake -- kgate test <folder>`)."{{ else }}"One Python test while editing is fine here: `python3 tests/<folder>/test_x.py Class.test_m` (the file run directly), `python3 -m unittest pkg.module.Class.test_name`, `pytest path.py::test_x` or `pytest -k expr`."{{ end }}
 
 HEAVY = (
     "`%s` is refused in agent sessions in the agent host pod: the pod is shared by every agent and the coordinator, and heavy jobs (tests, journeys, stress runs) run on the cluster (playbook 83fbe006). "
@@ -2149,7 +2149,7 @@ def _merge_bare(ctx):
     """MERGE_BARE for this profile: the work text names the coordinator's merge script; the personal one names the two gates only."""
     if ctx.profile == "personal":
         text = MERGE_BARE
-        for old, new in ((MERGE_BARE_COORDINATOR, "Run "), (MERGE_BARE_ADMIN, ""), (MERGE_BARE_PINS + MERGE_BARE_PLAYBOOK, "pin bumps use loop_engine_bump.py or agent_kit_bump.py.")):
+        for old, new in ((MERGE_BARE_COORDINATOR, "Run "), (MERGE_BARE_ADMIN, ""), (MERGE_BARE_PINS + MERGE_BARE_PLAYBOOK, "pin bumps use loop_engine_bump.py.")):
             assert old in text, old
             text = text.replace(old, new)
         return text

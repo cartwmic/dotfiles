@@ -22,13 +22,11 @@
 .pi/agent/extensions/lead-turn-end/*.test.*
 .local/share/agent-harness/hooks/__pycache__
 .local/share/agent-harness/hooks/__pycache__/**
-.pi/agent/extensions/anthropic-stall-retry/*.test.*
 .pi/agent/extensions/axon-playbook/*.test.*
 .pi/agent/extensions/agent-check/*.test.*
 .pi/agent/extensions/browse-only/*.test.*
 .pi/agent/extensions/shartifact-vouch/*.test.*
-# Source-only instructions for work in the standing-reminder extension tree.
-.pi/agent/extensions/standing-reminder/AGENTS.md
+.pi/agent/extensions/t3-text-gate/*.test.*
 .local/share/passage-review/__pycache__
 .local/share/passage-review/__pycache__/**
 # Python bytecode caches that tests and the CLIs leave inside the source packages: never deployed, never prompted on at apply.
@@ -125,8 +123,7 @@ utils.sh
 20_apply_harness_config.sh
 21_link_skills_and_refresh_seat_files.sh
 90_codex_hook_trust.sh
-99_report_pi_patch_failures.sh
-30_apply_pi_patches.sh
+99_remove_pi_patches.sh
 40_apply_zellij_permissions.sh
 60_configure_rustdesk.sh
 {{- end }}
@@ -172,6 +169,11 @@ bin/**
 .local/bin/shartifact-publish
 .local/share/agent-harness/hooks/shartifact_vouch_gate.py
 .local/share/agent-harness/hooks/vouch_adapter.py
+# The check of public text in T3's own pull request and issue tools (it reuses vouch_adapter.py).
+.local/share/agent-harness/hooks/t3_text_gate.py
+.local/share/agent-harness/hooks/t3_text_leak.py
+.pi/agent/extensions/t3-text-gate
+.pi/agent/extensions/t3-text-gate/**
 {{- end }}
 
 {{- if ne .profile "personal" }}
@@ -244,8 +246,8 @@ bin/**
 
 {{- $agentEvents := includeTemplate "agent_events_config" . | fromJson }}
 {{- if or (ne .chezmoi.os "darwin") (not $agentEvents.enabled) }}
-# Always-on agent-events metrics (local.agent-events): macOS with chezmoi data agentEvents.enabled, which defaults to true on
-# personal only, so the work Mac sends nothing until agentEvents is set there. A bad agentEvents value fails this render.
+# Agent-events metrics (local.agent-events): macOS with chezmoi data agentEvents.enabled, which is off by default, so a Mac sends
+# nothing until agentEvents is set there. A bad agentEvents value fails this render.
 # Disabled: chezmoi leaves the plist alone; the load script below unloads the job and removes it.
 Library/LaunchAgents/local.agent-events.plist
 {{- end }}
@@ -254,7 +256,7 @@ Library/LaunchAgents/local.agent-events.plist
 {{- end }}
 
 {{- if or (ne .chezmoi.os "linux") (not $agentEvents.enabled) }}
-# Linux twin of the above (systemd user timer, agent-events.timer): Linux with agentEvents.enabled, default true on personal only.
+# Linux twin of the above (systemd user timer, agent-events.timer): Linux with agentEvents.enabled, off by default.
 # Disabled: chezmoi leaves the units alone; the load script below stops the timer and removes them.
 .config/systemd/user/agent-events.service
 .config/systemd/user/agent-events.timer
@@ -281,13 +283,9 @@ Library/LaunchAgents/local.agent-events.plist
 # pin files deploy everywhere; without the setting there is no install, so the wrapper exits 3. A bad agentKit value fails this render.
 65_agent_kit_install.sh
 64_retire_rust_lean_change_skill.sh
-.local/user_scripts/agent_kit_bump.py
-# The kit's workflows commands (the `workflows` wrapper, their shared lib and the settings file) need the install too.
+# The kit's `change` wrapper and its lib need the install too.
 .local/share/agent-kit/bin
 .local/share/agent-kit/libexec
-.config/workflows
-# Their links in ~/.local/bin: that folder is on the PATH the agent harness kept from its own start, which the kit's folder is not (it did not exist then).
-.local/bin/workflows
 # The mise file that keeps the Rust `lean-change` off PATH where the kit is.
 .config/mise/conf.d/agent-kit.toml
 {{- end }}
@@ -425,6 +423,13 @@ Personal Linux is the only place the timer can run, so `true` anywhere else fail
 {{- end }}
 {{- if and (not $mainAudit) (not (stat (joinPath (toString .chezmoi.destDir) ".config/systemd/user/main-audit.timer"))) }}
 97_main_audit_systemd.sh
+{{- end }}
+{{- if or (ne .profile "personal") (ne .chezmoi.os "linux") (includeTemplate "container" . | fromJson).enabled }}
+# check-files (the ten-minute look at the files of the safety checks): the script, its timer units and the loader. Personal Linux only, not the pod (no systemd).
+.local/share/agent-harness/hooks/check_files_watch.py
+.config/systemd/user/check-files.service
+.config/systemd/user/check-files.timer
+98_check_files_systemd.sh
 {{- end }}
 
 {{- if ne (includeTemplate "mac_backup_config" .) "true" }}
@@ -643,9 +648,6 @@ Library/Preferences/pnpm/**
 # The pi launcher wrapper reads the work-glm key once into the environment (docs/profiles.md); work only. Elsewhere
 # ~/.local/bin/pi stays pi's own installer symlink.
 .local/bin/pi
-# Anthropic stalls are only seen on the work profile.
-.pi/agent/extensions/anthropic-stall-retry
-.pi/agent/extensions/anthropic-stall-retry/**
 # leak-guard (git hooks that ask whether a change leaks work details) is for the work machine only (docs/leak-guard.md).
 .local/bin/leak-guard
 # The Axon playbook is Axon's private material (docs/profiles.md).

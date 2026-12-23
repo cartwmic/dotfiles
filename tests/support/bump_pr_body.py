@@ -1,9 +1,9 @@
-"""The one check for the PR body that loop_engine_bump.py and agent_kit_bump.py write.
+"""The one check for the PR body that loop_engine_bump.py writes.
 
 A bump PR body is clean when it carries no scratch path (the worktree is gone after the run), no `next:` line of operator steps
 (the script does those itself), no internal rule id (a reader cannot look it up), no bookkeeping (a table outside a code fence, a
-`Decisions:` line, a Principles heading: those are the agent record, `pr-record`), and it has a Proven section. Both scripts' tests
-load this file, so the two bodies are held to the same rule. It is not a runtime dependency of either script.
+`Decisions:` line, a Principles heading: those are the agent record, `pr-record`), and it has a Proven section. tests/release-skills
+and tests/pr-record load this file. It is not a runtime dependency of the script.
 """
 
 import re

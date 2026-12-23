@@ -111,6 +111,7 @@ os.environ["COORDINATOR_STATE_DIR"] = _COORDINATOR_STATE  # no test reads the re
 def tearDownModule():
     for kept in _COMMITTED.values():
         shutil.rmtree(kept, True)
+    _COMMITTED.clear()   # another module of this process may still call commit_once
     shutil.rmtree(_CACHE_HOME, True)
     shutil.rmtree(_COORDINATOR_STATE, True)
     if _SCRIPT_DIR:

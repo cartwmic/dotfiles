@@ -342,15 +342,15 @@ class JsSuites(unittest.TestCase):
         (self.tree / "scripts").mkdir()
         shutil.copy(ROOT / "scripts/ci-linux.sh", self.tree / "scripts/ci-linux.sh")
 
-    def test_the_real_ci_linux_names_43_js_test_files_in_three_commands(self):
+    def test_the_real_ci_linux_names_35_js_test_files_in_three_commands(self):
         runs = runner._runlist().js_runs((ROOT / "scripts/ci-linux.sh").read_text(encoding="utf-8"))
-        self.assertEqual([(name, len(files)) for name, files in runs], [("node", 13), ("node", 28), ("bun", 2)])
-        self.assertEqual(len({f for _name, files in runs for f in files}), 43)
+        self.assertEqual([(name, len(files)) for name, files in runs], [("node", 6), ("node", 27), ("bun", 2)])
+        self.assertEqual(len({f for _name, files in runs for f in files}), 35)
 
     def test_js_list_for_gives_each_folders_files_with_their_runner(self):
-        js = runner.js_list_for(str(self.tree), ["tests/pi-patches", "dot_pi/private_agent/extensions/goal"])
+        js = runner.js_list_for(str(self.tree), ["tests/node-no-leak", "dot_pi/private_agent/extensions/goal"])
         self.assertEqual([(folder, name) for folder, name, _files in js],
-                         [("tests/pi-patches", "node"), ("dot_pi/private_agent/extensions/goal", "bun")])
+                         [("tests/node-no-leak", "node"), ("dot_pi/private_agent/extensions/goal", "bun")])
         self.assertEqual(js[1][2], ["dot_pi/private_agent/extensions/goal/helpers.test.ts"])
         for folder, _name, files in js:
             self.assertTrue(all(f.startswith(folder + "/") for f in files))

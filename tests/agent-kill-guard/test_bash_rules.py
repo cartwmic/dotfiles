@@ -411,7 +411,7 @@ class Merge(unittest.TestCase):
                 self.assertIn("`Promises:` line", message)
                 self.assertIn("unresolved review thread", message)
                 self.assertIn("names the red with a `Handles: <full sha>` line", message)   # `--pr` passes a red main only for the PR that names it
-                self.assertIn("except in dotfiles and agent-kit, where a red main only prints a WARNING line", message)   # the one gate that does not stop red
+                self.assertIn("except in dotfiles, where a red main only prints a WARNING line", message)   # the one gate that does not stop red
                 self.assertNotIn("when that PR's own full-suite run", message)           # the old rule, a green run alone
 
     def test_the_merge_gate_form_with_both_checks_is_allowed_and_the_exit_code_workaround_is_not(self):
@@ -628,8 +628,8 @@ class Merge(unittest.TestCase):
             with self.subTest(text=text):
                 personal = (check(text, profile="personal", env={"LAND_RAW_MERGE": "0"}) or "").lower()
                 self.assertIn("ci-main-status --merge-gate", personal)
-                self.assertIn("loop_engine_bump.py or agent_kit_bump.py", personal)
-                for gone in ("coordinator", "playbook edit", "playbook/batch", "digest", "ledger", "owner-approved", "merge-pr.sh"):
+                self.assertIn("loop_engine_bump.py", personal)
+                for gone in ("agent_kit_bump", "agent-kit", "coordinator", "playbook edit", "playbook/batch", "digest", "ledger", "owner-approved", "merge-pr.sh"):
                     self.assertNotIn(gone, personal)
                 work = check(text, profile="axon-work-computer") or ""
                 for kept in ("a playbook edit is made only by the coordinator", "daily digest", "--owner-approved ASK"):
@@ -638,7 +638,7 @@ class Merge(unittest.TestCase):
     def test_the_gated_paths_are_not_gh_commands_the_hook_sees(self):
         for text in ["~/git/coordinator/scripts/merge-pr.sh 440",
                      "COORDINATOR_STATE_DIR=$HOME/.local/share/coordinator node --experimental-strip-types ~/git/coordinator/src/playbook/cli.ts retire fab9b713 --pr",
-                     "loop_engine_bump.py v0.49.1", "agent_kit_bump.py v1.4.0", "gh pr view 12", "gh pr list", "echo gh pr merge 12",
+                     "loop_engine_bump.py v0.49.1", "gh pr view 12", "gh pr list", "echo gh pr merge 12",
                      "git merge main"]:
             with self.subTest(text=text):
                 self.assertIsNone(check(text))
@@ -1555,6 +1555,11 @@ class Heavy(unittest.TestCase):
 
     def test_a_refusal_tells_the_agent_which_single_python_tests_it_may_run_here(self):
         hint = "One Python test while editing is fine here: `python3 tests/<folder>/test_x.py Class.test_m` (the file run directly), `python3 -m unittest pkg.module.Class.test_name`, `pytest path.py::test_x` or `pytest -k expr`."
+        if os.environ.get("HOOKS_RENDER_PROFILE") == "personal":   # the personal kgate has `kgate test`, which finds the runner and the place
+            hint = "To run a test, type `kgate test <file> [Class.test_m]` or `kgate test <folder>`"
+            for typed in ("kgate test tests/x/test_y.py Class.test_m", "run-and-wake -- kgate test tests/x"):
+                self.assertIsNone(check(typed), typed)
+                self.assertIsNone(check(typed, container=True), typed)
         self.assertIn(hint, check("python3 -m unittest discover", container=True))   # the pod's refusal
         outside = bash_rules.refusal("python3 -m unittest discover", bash_rules.Context(**dict(ctx()._asdict(), platform="linux")))
         self.assertIn(hint, outside[1])                                              # personal Linux outside the pod: the heavy-gate refusal

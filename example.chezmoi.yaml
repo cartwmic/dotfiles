@@ -53,15 +53,15 @@ data:
   #       intervalSeconds: 600       # optional per-check minimum interval between runs, 30 to 3600
   #       alertCommand: /Users/you/bin/page-me  # optional per-check extra command on alert (SESSION_KEEPALIVE_REASON
   #                                             # and SESSION_KEEPALIVE_CHECK are set)
-  # Always-on agent-events metrics (macOS; dot_local/share/agent-events/README.md). On by default on personal only.
-  # enabled: false unloads and removes the LaunchAgent on the next apply. A bad value fails the apply.
+  # The two-minute agent-events timer (macOS and Linux; dot_local/share/agent-events/README.md). Off by default on every profile (docs/agent-kit-frozen.md).
+  # enabled: true installs it; false, or no key, stops it and removes its files on the next apply. A bad value fails the apply.
   # agentEvents:
   #   enabled: true
   #   machine: work    # the machine label on every series: personal / work by default
   #   endpoint: https://collector.example.internal/v1/metrics
   #   export: false    # build the local database but send nothing (a machine whose launchd node cannot reach the collector: macOS Local Network block, symptom EHOSTUNREACH); default true
   #   engine: ts       # ts is the only engine (agent-events runs the agent-kit port); kept so existing data files render. python fails the render. ts needs agentKit.enabled
-  # Pinned agent-kit install for the agent-traces CLI (~/.local/bin/agent-traces; dot_local/share/agent-kit). On by default on personal only.
+  # Pinned agent-kit install for the agent-traces CLI (~/.local/bin/agent-traces; dot_local/share/agent-kit), frozen at one version (docs/agent-kit-frozen.md). On by default on personal only.
   # The install is `npm ci` from GitHub Packages with `gh auth token`. enabled: false (or any other profile) leaves the wrapper exiting 3.
   # agentKit:
   #   enabled: true

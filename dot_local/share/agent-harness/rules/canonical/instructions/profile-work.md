@@ -6,9 +6,6 @@ Never merge or deploy without my explicit approval for that change.
 
 ## Agent seats and models
 
-<!-- rule work-advisor tier=4 -->
-Advisor tool. If you have it, call it once per session, early, before you commit to an approach. This replaces the tool's own advice to call it again before declaring done. Call it a second time only when you are stuck or changing approach. A helper (a sub-agent started with the Agent tool) never calls it.
-
 <!-- rule work-models tier=4 -->
 Each agent seat has a model. This is a rule, not a mechanism: there is no launch helper and no lookup.
 

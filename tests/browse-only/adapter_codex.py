@@ -184,7 +184,7 @@ class CodexAdapterCases(unittest.TestCase):
             for src in sorted(rendered.iterdir()):
                 if src.is_file():
                     shutil.copy(src, deployed / src.name)
-            for src in (HOOK, HOOK_CORE):
+            for src in (HOOK, HOOK_CORE, HOOK_CORE.with_name("check_files.py")):
                 if src.is_file():
                     shutil.copy(src, deployed / src.name)
             (cls.tmp / ("state-" + profile)).mkdir(parents=True)

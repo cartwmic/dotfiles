@@ -129,19 +129,8 @@ preview the current source, obtain approval, then deploy it. For skill changes,
 continue with the linked interactive skill sync using the same worktree source.
 For MCP changes, verify the generated output in each affected harness.
 
-Pi runtime patches: `dot_local/share/pi-patches/<name>/patch.mjs`. After
-`npm update -g` / mise reinstall of Pi, patches must be reapplied through
-that mechanism, not by hand-editing installed `dist/` files. A same-version
-reinstall may not retrigger chezmoi's onchange script. For an approved patch
-apply from a worktree, set `PI_PATCHES_ROOT="$REPO/dot_local/share/pi-patches"`
-and the actual `PI_CHEZMOI_PROFILE`; follow the patch guide's checks. The
-standing-reminder extension also requires its input-origin patch. Validate
-that pair through `tests/standing-reminder/isolated_pi.py`, which patches a
-private Pi copy rather than the installed runtime.
-
 After `chezmoi apply`, prove it with `~/.local/user_scripts/verify_dotfiles.sh` (exit 0 clean, 1 broken). Plain `chezmoi verify`
-always exits 1 because the run_after scripts are always pending. The apply also refreshes the response-visibility git extension
-before patching; see the "Extension refresh and verify" section of `dot_local/share/pi-patches/README.md`.
+always exits 1 because the run_after scripts are always pending.
 
 - Before rebooting any cluster node (omarchy included), drain it: `kubectl drain <node> --ignore-daemonsets --delete-emptydir-data`, then `kubectl uncordon <node>` once it is Ready again. A reboot without a drain leaves single-copy apps (for example cliproxyapi) down while their volume moves. This covers both the `personal` and `axon-work-computer` profiles; the work profile has no cluster nodes, so the rule does nothing there.
 
@@ -257,7 +246,6 @@ inside one of these source subtrees loads this file and its local guide:
 
 - [Pi inspector](./dot_pi/private_agent/extensions/inspect-prompt/AGENTS.md) — fullscreen conversation snapshots and editor return; unit tests only, no outside-in proof.
 - [Learnings monitor](./dot_pi/private_agent/extensions/learnings-monitor/AGENTS.md) — opt-in observer, local records, confirmed promotion, and work-bank verification.
-- [Standing reminder](./dot_pi/private_agent/extensions/standing-reminder/AGENTS.md) — session-current state, input-origin patch, and isolated Pi proof.
 - [System One Pi integration](./dot_pi/private_agent/extensions/system-one/AGENTS.md) — personal/work Git package settings, isolated checks, and rollout.
 - [session-recap](./dot_local/share/session-recap/AGENTS.md) — standalone prompt/store invariants.
 - [passage-review](./dot_local/share/passage-review/AGENTS.md) — snapshot, note, export, and phone-local invariants.
@@ -276,10 +264,8 @@ to this guide's apply, secrets, and approval rules.
 
 For common Pi extension procedure, read
 [dot_pi/private_agent/extensions/README.md.tmpl](./dot_pi/private_agent/extensions/README.md.tmpl)
-when editing an extension. Other subtree guides are task-specific:
-[pi-patches](./dot_local/share/pi-patches/README.md) and
-[Neovim](./dot_config/nvim/README.md). Use those guides when
-working in their directories; avoid a second always-on rules file there.
+when editing an extension. For Neovim, read [its guide](./dot_config/nvim/README.md) when
+working there; avoid a second always-on rules file there.
 Ask before adding more nested `AGENTS.md` files. Do not create `~/AGENTS.md`.
 Claude and Codex already have `dot_claude/CLAUDE.md.tmpl` and
 `dot_codex/modify_AGENTS.md.tmpl`.
@@ -293,7 +279,7 @@ command, helper or pattern for each task. Use the same wording in gate errors.
 | --- | --- |
 | Fast tests | Use `scripts/test-changed --commands FOLDER` to print the selected suite command. On personal Linux, run it as shown below. |
 | Replays | Use `run_harness(scenario, body)` in [harness_lib.py](./tests/t3-workflows/harness_lib.py) for a workflow replay with private state. |
-| Heavy runs | On personal Linux, run `run-and-wake -- kgate -- CMD` from the checkout. |
+| Tests and heavy runs | On personal Linux, run a test with `kgate test FILE [NAME]` or `kgate test FOLDER` (one named test runs here, the rest on the cluster; for a long run `run-and-wake -- kgate test ...`), and any other heavy command with `run-and-wake -- kgate -- CMD`, from the checkout. |
 | Pure logic | Give it a pure zero-mock test (no mocks, patches or port stand-ins). No `Untested-change:` line covers pure logic. Check the change with `check-proof-shape --base BASE --head HEAD`. |
 | Scaffolds | Start a skill with the [portable SKILL.md template](./dot_local/share/agent-harness/canonical/skills/writing-skills/SKILL.md#portable-format). |
 
@@ -308,7 +294,7 @@ Done means all of the following that apply:
   pending with a reason; do not describe unverified behavior as done. For ignored
   source-only docs, confirm they remain ignored; there is no live target to preview.
 - On the personal Mac (the homelab path is personal only; a machine with its own cluster files uses `kgate` for a second cluster, see `docs/kgate.md`), the heavy suites, `tests/heavy-gate` (about 9 minutes) and `tests/workstream-rank`, run on the cluster, not on this Mac: `run-and-wake -- kgate -- sh -c 'python3 -m unittest discover -s tests/heavy-gate && python3 -m unittest discover -s tests/workstream-rank'` (profile `kgate.toml`, moved there 2026-11-05 after a parity run matched; contract in `docs/kgate.md`). Undo: run the same commands under `heavy-gate --wait 7200 --` on the Mac. Other suites run directly.
-- Heavy jobs on a personal Linux machine run on the homelab cluster via `run-and-wake -- kgate -- CMD`, not locally or through `heavy-gate`: the agent hook refuses the heavy commands it lists (`npm test`, `vitest`, journeys, stress runs, `python3 -m unittest discover`, `pytest` with no node id or `-k`, `scripts/ci-linux.sh`, `scripts/ci-par.py`, `scripts/test-changed`, a runner script such as `tools/linux_check.py`, `--jobs N` over a test folder) when they run bare or under `heavy-gate` (one Python test while editing passes) (`.local/share/agent-harness/hooks/bash_rules.py`, the heavy rule; macOS and the work profile are unchanged). Undo: revert the commit.
+- On a personal Linux machine run tests with `kgate test` (`docs/kgate.md`, "kgate test"). Other heavy jobs run on the homelab cluster via `run-and-wake -- kgate -- CMD`, not locally or through `heavy-gate`: the agent hook refuses the heavy commands it lists (`npm test`, `vitest`, journeys, stress runs, `python3 -m unittest discover`, `pytest` with no node id or `-k`, `scripts/ci-linux.sh`, `scripts/ci-par.py`, `scripts/test-changed`, a runner script such as `tools/linux_check.py`, `--jobs N` over a test folder) when they run bare or under `heavy-gate` (one Python test while editing passes) (`.local/share/agent-harness/hooks/bash_rules.py`, the heavy rule; macOS and the work profile are unchanged). Undo: revert the commit.
 - No existing test was made to pass by cutting its text. CI step `Test edits` (`scripts/check-test-edits.py`, run on each
   pull request over every commit) fails a commit that removes text from an existing test file unless its message has a
   `Test-edit: <why the removed text was wrong>` line in its message (any paragraph). Fix the code first; the line is for a test that was wrong.

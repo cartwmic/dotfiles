@@ -6,7 +6,8 @@ and `agent-events status` is `agent-traces pi status`.
 
 - The contract (tables, verbs, the exporter, the status file) is `src/traces/CONTRACT.md` in
   the agent-kit repo, and the README of the `@cartwmic/agent-kit` package.
-- The LaunchAgent `local.agent-events` still runs `agent-events run` every 2 minutes. Its plist and
+- The timer is off by default on every profile (`docs/agent-kit-frozen.md` in the dotfiles source has why and how to turn it on). With
+  `agentEvents.enabled: true`, the LaunchAgent `local.agent-events` runs `agent-events run` every 2 minutes on macOS. Its plist and
   load script are `Library/LaunchAgents/local.agent-events.plist.tmpl` and
   `run_onchange_after_70_agent_events_launchd.sh.tmpl`; the settings are chezmoi data `agentEvents`
   (`.chezmoitemplates/agent_events_config`).
@@ -16,7 +17,7 @@ and `agent-events status` is `agent-traces pi status`.
   Security > Local Network); the symptom is `could not reach the collector (EHOSTUNREACH)` and a job that exits 1 every 2 minutes, while curl or an
   ssh session on the same machine reaches the collector. The grant is per node binary and the mise path carries the node version, so it breaks on
   each node upgrade. Default: true.
-- On Linux (personal) `agent-events.timer` starts `agent-events.service` every 2 minutes with the same settings: units
+- On Linux, with the same setting on, `agent-events.timer` starts `agent-events.service` every 2 minutes: units
   `dot_config/systemd/user/agent-events.{service.tmpl,timer}`, load script `run_onchange_after_77_agent_events_systemd.sh.tmpl`.
   Logs: `journalctl --user -u agent-events`. The load script skips WSL.
 - The database is `~/.local/share/agent-traces/pi/events.sqlite`. The state directory is

@@ -554,6 +554,83 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
         self.assertIn("nothing to do", r.stdout)  # chezmoi recorded the run: the script is no longer pending
         self.assertEqual(self.read("script-ran"), "ran\n")
 
+    def test_naming_a_codex_file_also_runs_the_script_that_makes_codex_trust_its_hooks(self):
+        (self.author / "dot_codex").mkdir()
+        self.write("dot_codex/hooks.json", "{}\n")
+        self.write("dot_a", "two\n")
+        self.write("run_after_90_codex_hook_trust.sh.tmpl", "#!/bin/sh\necho trusted >> \"$HOME/trust-ran\"\n[ ! -e \"$HOME/no-codex\" ]\n")
+        change = self.commit("codex hooks")
+        self.set_green(change)
+        r = self.apply("--contains", change, ".a", "--leave-pending", ".codex", "--leave-pending", ".codex/hooks.json")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse((self.home / "trust-ran").exists())  # no Codex file, no trust step
+        r = self.apply("--contains", change, ".codex/hooks.json")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.read("trust-ran"), "trusted\n")
+        self.write("dot_codex/hooks.json", "{\"hooks\": {}}\n")
+        change = self.commit("codex hooks again")
+        self.set_green(change)
+        (self.home / "no-codex").touch()
+        for _ in range(2):  # Codex could not be told: the install says so, and so does the same install again, although the file is current by then
+            r = self.apply("--contains", change, ".codex/hooks.json")
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertEqual(self.log()[-1]["outcome"], "failed")
+        r = self.apply("--contains", change, "--whole-commit")  # a whole install that finds nothing pending asks Codex too
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.write("dot_a", "three\n")
+        change = self.commit("another file")
+        self.set_green(change)
+        r = self.apply("--contains", change, ".codex/hooks.json", ".a")  # another file is pending and the Codex file is not
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(self.read(".a"), "three\n")
+        (self.home / "no-codex").unlink()
+        r = self.apply("--contains", change, ".codex/hooks.json")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.read("trust-ran"), "trusted\n" * 6)
+
+    def test_a_file_of_the_check_files_job_also_starts_its_timer(self):
+        """The real script 98, with a systemctl whose timer is a file."""
+        self.install("systemctl", """#!/bin/sh
+echo "$*" >> "$HOME/systemctl.calls"
+case $2 in
+  is-enabled|is-active) [ -e "$HOME/timer.on" ] ;;
+  restart) [ -e "$HOME/timer.broken" ] || touch "$HOME/timer.on" ;;
+esac
+""")
+        root = Path(__file__).resolve().parents[2]
+        script, rows = "run_after_98_check_files_systemd.sh.tmpl", "dot_config/private_agent-harness/schedule-approvals.yaml"
+        hooks, unit = "dot_local/share/agent-harness/hooks/check_files_watch.py", "dot_config/systemd/user/check-files.timer"
+        approvals = (root / rows).read_text()
+        head, mine = approvals.split("  check-files:\n")
+        self.assertIn("[omarchy]", mine)
+        texts = {script: (root / script).read_text(), hooks: "look\n", unit: "[Timer]\n", "dot_a": "two\n",
+                 rows: head + "  check-files:\n" + mine.replace("[omarchy]", "[%s]" % os.uname().nodename.split(".")[0], 1)}
+        for name, text in texts.items():
+            (self.author / name).parent.mkdir(parents=True, exist_ok=True)
+            self.write(name, text)
+        self.write(".chezmoiignore", ".config/agent-harness\n")
+        change = self.commit("the job")
+        self.set_green(change)
+        on = self.home / "timer.on"
+        rest = [word for path in (".local", ".config") for word in ("--leave-pending", path)]
+        skip = [word for path in (".local/share", ".local/share/agent-harness", ".local/share/agent-harness/hooks", ".config/systemd", ".config/systemd/user", ".config/systemd/user/check-files.timer",
+                                  ".local/share/agent-harness/hooks/check_files_watch.py") for word in ("--leave-pending", path)]
+        r = self.apply("--contains", change, ".a", *rest, *skip)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse((self.home / "systemctl.calls").exists())   # none of the job's files
+        (self.home / "timer.broken").touch()
+        for _ in range(2):   # the timer does not come on: the install says so, and so does the same install again
+            r = self.apply("--contains", change, ".local/share/agent-harness/hooks", ".config/systemd/user/check-files.timer")
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertIn("check-files.timer is not active after the restart", r.stdout + r.stderr)
+            self.assertEqual(self.log()[-1]["outcome"], "failed")
+        (self.home / "timer.broken").unlink()
+        for named in ([".local/share/agent-harness/hooks/check_files_watch.py"], [".local/share/agent-harness/hooks"], [".config/systemd/user/check-files.timer"], ["--whole-commit"]):
+            on.unlink(missing_ok=True)
+            r = self.apply("--contains", change, *named)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertTrue(on.exists(), named)
+
     def test_a_script_you_did_not_name_is_other_pending(self):
         self.write("dot_a", "two\n")
         self.write("run_onchange_after_10_mark.sh", "#!/bin/sh\necho ran >> \"$HOME/script-ran\"\n# v2\n")
@@ -959,6 +1036,22 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
                 r = self.apply("--contains", self.base, "--allow-open-run", value)
                 self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
                 self.assertEqual((self.log()[-1]["outcome"], self.gate_calls()), ("usage", []))
+
+
+class VerifyDotfiles(unittest.TestCase):
+    """verify_dotfiles.sh with a stub chezmoi: exit 0 when the files match, exit 1 with the drift shown when they do not."""
+
+    def test_it_passes_on_a_match_and_fails_on_drift(self):
+        home = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, home, True)
+        stub = home / ".local/bin/chezmoi"
+        stub.parent.mkdir(parents=True)
+        for body, code, said in (("exit 0", 0, "PASS"), ('echo "drift: .zshrc"; exit 1', 1, "drift: .zshrc")):
+            stub.write_text(f'#!/bin/sh\n[ "$*" = "verify --exclude=scripts" ] || exit 2\n{body}\n')
+            stub.chmod(0o755)
+            r = subprocess.run(["sh", str(ROOT / "dot_local/user_scripts/executable_verify_dotfiles.sh")], env={**os.environ, "HOME": str(home)}, capture_output=True, text=True)
+            self.assertEqual(r.returncode, code, r.stdout + r.stderr)
+            self.assertIn(said, r.stdout + r.stderr)
 
 
 if __name__ == "__main__":

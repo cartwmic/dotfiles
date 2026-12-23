@@ -2304,8 +2304,7 @@
     "tool_input": {
       "command": "chezmoi apply ~/.claude/settings.json"
     },
-    "expect": "refuse",
-    "rule": "tamper"
+    "expect": "allow"
   },
   {
     "name": "tamper-append-codex-config",

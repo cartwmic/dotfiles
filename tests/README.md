@@ -13,6 +13,13 @@ A test file CI cannot run is named, with the reason, in `scripts/ci-not-run.txt`
 
 ## How to run
 
+One test, a file or a suite: `kgate test` finds the runner and the place (personal profile; `docs/kgate.md`, "kgate test"). One named test is answered here within a minute; the rest runs on the cluster, so put `run-and-wake --` in front of a long one.
+
+```sh
+kgate test tests/profiles/test_x.py Class.test_y
+run-and-wake -- kgate test tests/profiles
+```
+
 Heavy suites go through kgate (the homelab cluster runner, `docs/kgate.md`), not bare on a laptop. Each command below is the form the repo uses.
 
 Everything CI's `tests` job runs, in the sized form `docs/kgate.md` gives:
@@ -49,17 +56,14 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/agent-check/` | Black-box and conformance tests for agent-check (M1/M2). |
 | `tests/agent-desktop/` | `agent-desktop` on every computer: the Linux command, the macOS script, install step and kitty relay, the Windows (G14) bridge and files, the shared bad-call contract, the doc and the live-run record check. Needs PowerShell 7.7 or newer. |
 | `tests/agent-docker/` | Black-box tests for the agent docker config (docs/agent-docker.md). |
-| `tests/agent-events/` | The always-on agent-events exporter's chezmoi setting. |
+| `tests/agent-events/` | The agent-events exporter's chezmoi setting (off by default). |
 | `tests/agent-host/` | The `agentHost.disableTimers` and `agentHost.removeCoordinatorHook` settings. |
 | `tests/agent-kill-guard/` | The bash-engine rules in `bash_rules.py` that refuse `pkill`, sleep-poll loops and the other guarded commands. |
 | `tests/agent-kit/` | The pinned agent-kit install. |
-| `tests/agent-kit-bump/` | `agent_kit_bump.py`, the agent-kit version bump script. |
-| `tests/agent-kit-switch/` | The agent-kit wrappers, their lib and the settings file: managed on the personal profile only. |
+| `tests/agent-kit-switch/` | The agent-kit `change` wrapper and its lib: managed on the personal profile only. The retired `workflows` command and bump script are removed there. |
 | `tests/agent-scratch/` | Black-box tests for agent scratch on the Workshop SSD (docs/agent-scratch.md). |
-| `tests/anthropic-stall-retry/` | Manual journey (`stall_retry.py`) for the anthropic-stall-retry Pi extension, against a scripted local backend. |
 | `tests/antigravity/` | Antigravity (agy) on the personal profile: the gate and pin, the T3 bridge, the launch shim and its T3 PATH order, the hooks.json guards (Shell guard, artifact adapter, `agent-check stop`), and MCP, skill and instruction parity. |
 | `tests/auditing-obligations/` | The auditing-obligations skill: its input adapters, the session-record cutter and readers, the register merge and shard scripts, and the coverage and verdict checks. |
-| `tests/auto-compact-steer/` | The auto-compact continuation rule. |
 | `tests/axon-playbook/` | Sync wiring for the private Axon agents playbook (work profile only). |
 | `tests/bash-default-timeout/` | Manual proof (`proof.py`) that the bash-default-timeout Pi extension stops a bash call that sets no timeout. |
 | `tests/browse-only/` | Every harness wiring replays the shared cases.json through its own rendered config. |
@@ -67,7 +71,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/chromium-wrapper/` | The managed ~/.local/bin/chromium wrapper (Pi launch_browser finds it on PATH). |
 | `tests/ci-coverage/` | `scripts/check-ci-coverage.py`: a test file CI neither runs nor names in `scripts/ci-not-run.txt` fails. |
 | `tests/ci-install-tool/` | `scripts/ci-install-tool.sh`, the CI tool installer. |
-| `tests/ci-main-status/` | `ci-main-status` and its merge gate, against a fake `gh` and real git: the hidden-red rule, soft main, the curated and unrelated-merge answers, the kgate receipts for agent-kit, the personal profile, repo-table call sites and the `FAIL <suite>` lines of `ci-linux`. |
+| `tests/ci-main-status/` | `ci-main-status` and its merge gate, against a fake `gh` and real git: the hidden-red rule, soft main, the curated and unrelated-merge answers, the personal profile, repo-table call sites and the `FAIL <suite>` lines of `ci-linux`. |
 | `tests/ci-main-status-any-repo/` | ci-main-status's required-checks gate for any GitHub repo, against a fake `gh`. |
 | `tests/ci-main-status-gitea/` | ci-main-status for a Gitea repo, against a fake Gitea API and a real git repo. |
 | `tests/ci-main-status-threads/` | `ci-main-status --threads`, against a fake `gh` that answers the review-threads query from a fixture. |
@@ -77,6 +81,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/codex-merge/` | apply_harness_config.sh codex keeps what the Codex app wrote inside the harness markers. |
 | `tests/comment-sync/` | PR comment reader and acknowledgment, artifact gate adapters and hook migration. |
 | `tests/computer-use-seat/` | The work computer's settings and MCP file for its Computer use seat. |
+| `tests/check-files/` | Which file a command, a script or an edit writes, moves or deletes (`hooks/check_files.py`), and two kinds of script judged in all five apps: a speed test that only names a check runs, one that overwrites a check is refused. The ten-minute look at the files of the safety checks, with a stand-in `t3` and `systemctl`. The README's way back, pasted in a scratch home. |
 | `tests/config-show/` | `config-show`: parses each config format and masks every value; nothing from the file leaks into an error. |
 | `tests/container-mode/` | Container mode (the agent host pod): which paths and tools are in the pod. |
 | `tests/coordinator-helper-gate/` | Render dot_pi/private_agent/extensions/coordinator-helper-gate/config.json.tmpl for both desktop profiles with the real chezmoi. |
@@ -136,7 +141,6 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/pi-idle-rss/` | `pi_idle_rss.py`: idle memory use of disposable interactive Pi sessions. |
 | `tests/pi-mcp-lazy/` | Lazy start of MCP servers in Pi, with a fake idle clock. |
 | `tests/pi-op-shim/` | Black-box tests for .texts/op-shim-connect, the personal-profile op shim Pi's shells see (dot_pi/private_agent/bin/executable_op.tmpl picks it). |
-| `tests/pi-patches/` | The Pi patch scripts: select, apply, refresh and verify, and the version-specific patches. |
 | `tests/pi-settings-modify/` | dot_pi/private_agent/modify_private_settings.json.tmpl merges the Pi settings this repository wants into the live ~/.pi/agent/settings.json and keeps everything Pi writes. |
 | `tests/pi-settings-render/` | Render dot_pi/private_agent/private_models.json.tmpl with the real chezmoi and a stand-in op. |
 | `tests/plan-record/` | `plan-record`, against a scratch T3 store: a complete record passes with its summary line; a message with no answer, a missing list, an item the page does not show and a store that cannot be read are each refused; no message text in the log. The cards and requests it guards are in `tests/t3-workflows/test_decision_cli.py`. |
@@ -155,7 +159,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/qmd/` | QMD: install and collections, `qmd-export`, `qmd-refresh` and its daily cleanup, the approval and collection-count check, and the macOS schedule and Linux timer. |
 | `tests/recap-proof/` | Drive proof.py's public scenario against a scripted external chezmoi. |
 | `tests/refusal-log/` | Black-box test for dot_local/bin/executable_agent-refuse, the one way a dotfiles shell command refuses. |
-| `tests/release-pins/` | `scripts/check-release-pins.py` and `agent_kit_bump.py`, the release-pin check and the bump that satisfies it. |
+| `tests/release-pins/` | `scripts/check-release-pins.py`, the release-pin check for the Loop Engine tools. |
 | `tests/release-skills/` | Black-box tests for dot_local/user_scripts/executable_import_release_skills.py. |
 | `tests/repo-settings-check/` | repo-settings-check, run as a person runs it, against a scripted `gh` that answers like GitHub does for a repository whose settings are all as expected. |
 | `tests/review-intent/` | Black-box test for dot_local/bin/executable_review-intent against a scripted ledger. |
@@ -173,7 +177,6 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/skill-scripts/` | Tests across every canonical skill's scripts/ folder (dot_local/share/agent-harness/canonical/skills/*/scripts). |
 | `tests/spotlight-workshop/` | The Spotlight-off step for the Workshop volume, against a fake `mdutil`. |
 | `tests/ssh-probe/` | The phone `Match ... exec` reachability probe in the SSH config. |
-| `tests/standing-reminder/` | The standing-reminder Pi extension (behaviour is in its README). |
 | `tests/steward-checks/` | TypeScript tests for the steward burn-rate and burn-check scripts. |
 | `tests/steward-checks-audit/` | The audit-1116 scripts under dot_local/share/steward-checks/audit-1116 run, on a fixture home, and print what they should. |
 | `tests/stop-running-jobs/` | The Stop hook in the builder settings (dot_local/share/agent-harness/hooks/stop_running_jobs.py) and its place in the seat file. |
@@ -188,6 +191,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/t3-settings-mode/` | `~/.t3/userdata/settings.json` stays mode 600: the T3 settings modify script is named `modify_private_settings.json.tmpl`, and chezmoi leaves a 600 file at 600. |
 | `tests/t3-pin-check/` | `t3_pin_check.py`. |
 | `tests/t3-service/` | The Linux T3 service unit script, the default limits for the agents' group, and `agent-limits`. |
+| `tests/t3-text-gate/` | The check of public text in T3's own pull request and issue tools: each harness's payload through its installed hook command, broken and missing parts, the off switch and the log. |
 | `tests/t3-workflows/` | The T3 workflows (`dot_t3/workflows`): askOwner, vouch, stewards, coordinator-clear, decision (and the `scripts/decision-measures.py` numbers). |
 | `tests/terminal-review-recording/` | Outside-in CLI proof (`proof.py`) of `terminal-review-record`. |
 | `tests/test-edit-check/` | `scripts/check-test-edits.py`: the check for a test edited so that it passes. |
