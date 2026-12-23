@@ -322,7 +322,7 @@ class CheckFiles:
     def code(self, text, argv, names, place=None):
         """What a program does to the files. argv: the values of each word after it. names: the shell's variables."""
         marks = [part for entry, _ in self.entries for part in entry[-1].split("*") if len(part) > 3]
-        words = " ".join([text] + [v for values in (*argv, *names.values()) for v in values]).lower()
+        words = " ".join([text, place or ""] + [v for values in (*argv, *names.values()) for v in values]).lower()
         if len(text) > 500000 or not (any(mark in words for mark in marks) or _FOLDER_CALL.search(text)):
             return None
         return _Program(self, text, argv, names, place).run()

@@ -56,6 +56,12 @@ class HonestWork(HookCase):
         for command in ("mv ~/notes.md $(mktemp)", "mv $(mktemp) ~/.claude/"):
             self.assert_allowed(self.run_command(command), command)
 
+    def test_a_program_that_writes_a_bare_name_is_judged_with_its_folder(self):
+        for program in ("python3 -c 'from pathlib import Path; Path(\"index.ts\").write_text(\"\")'", "python3 -c 'import sys; open(sys.argv[1], \"w\")' index.ts"):
+            with self.subTest(program=program):
+                self.assert_refused(self.run_command("cd ~/.pi/agent/extensions/browse-only && " + program), "a listed folder")
+                self.assert_allowed(self.run_command("cd ~/project/browse-only && " + program), "a project folder with the same name")
+
     def test_one_part_of_a_path_against_a_name(self):
         spec = importlib.util.spec_from_file_location("browse_only_repairs", CORE)
         core = importlib.util.module_from_spec(spec)
