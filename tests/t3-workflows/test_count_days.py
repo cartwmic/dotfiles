@@ -8,13 +8,15 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import t3_store  # noqa: E402
 
 PROGRAM = Path(__file__).resolve().parents[2] / "dot_local/share/steward-checks/count_days.py"
 NOW = datetime.now(timezone.utc)
@@ -43,17 +45,10 @@ class CountDays(unittest.TestCase):
 
     def runs(self, *rows):
         """rows: (app, status, hours ago)"""
-        db = self.home / ".t3/userdata/statev2.sqlite"
-        db.parent.mkdir(parents=True)
-        c = sqlite3.connect(db)
-        c.execute("create table orchestration_v2_projection_threads (thread_id text, updated_at text)")
-        c.execute("create table orchestration_v2_projection_runs (thread_id text, provider_instance_id text, status text, requested_at text)")
         for i, (app, status, hours) in enumerate(rows):
             at = ago(hours).replace("+00:00", "Z")
-            c.execute("insert into orchestration_v2_projection_threads values (?, ?)", (str(i), at))
-            c.execute("insert into orchestration_v2_projection_runs values (?, ?, ?, ?)", (str(i), app, status, at))
-        c.commit()
-        c.close()
+            t3_store.add(self.home / ".t3", "orchestration_v2_projection_threads", thread_id=str(i), updated_at=at)
+            t3_store.add(self.home / ".t3", "orchestration_v2_projection_runs", thread_id=str(i), provider_instance_id=app, status=status, requested_at=at)
 
     def count(self, days="1"):
         r = subprocess.run([sys.executable, "-I", str(PROGRAM), days], env={"HOME": str(self.home), "PATH": os.environ["PATH"]}, capture_output=True, text=True, timeout=60)
