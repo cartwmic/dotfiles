@@ -370,7 +370,7 @@ fs.writeFileSync(file('intent.json'),JSON.stringify({...record,card:'spoken'}));
 cli('verify-intent','intent.json');
 assert.equal(log().at(-1).owner_message,spoken('1','hidden'));
 assert(!fs.readFileSync(path.join(dir,'actions.jsonl'),'utf8').includes(own),'the merge log does not name the sign-in');
-command(path.join(bin,'land'),'--override','spoken-merge');
+flush(); command(path.join(bin,'land'),'--override','spoken-merge');
 const launch=JSON.parse(fs.readFileSync(file('launch')));
 assert.equal((await land('',launch.prs,launch.override,{change:null})).outcome,'merged');
 fs.rmSync(signIn); none();
