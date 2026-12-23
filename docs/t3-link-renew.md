@@ -1,7 +1,7 @@
 # T3 link renewal, the stewards on the pod, and parking coordinatord
 
 Phase 4, Slice 2.3 and Slice 3 (steps 3.1 and 3.2). The shared stewards, the link renewal and the watchdog's new alerts all run as native T3 workflows
-(`dot_t3/workflows/stewards.ts`) on the agent host pod. The coordinator's `schedules check` timer is retired. This page says what runs where, how a link is
+(`dot_t3/workflows/stewards.ts`), most of them on the agent host pod. The three `steward-retro` jobs run on omarchy since 2026-12-23, because the work and its logs are there. The coordinator's `schedules check` timer is retired. This page says what runs where, how a link is
 renewed, how to park coordinatord, and what to watch.
 
 ## What runs where
@@ -10,9 +10,9 @@ renewed, how to park coordinatord, and what to watch.
 |---|---|---|---|
 | `steward-token-efficiency` | daily 08:00 PT | pod | weekly-limit warning from the `burn-daily` reading; when the limits hub does not answer it says the reading is missing |
 | `steward-token-burn-rate` | every 30 min | pod | wakes the scout only when the burn-rate check finds a new gap |
-| `steward-retro` | daily 17:30 (weekly retro Mondays) | pod | retro of recurring mistakes; reads `~/git/retro` |
-| `steward-retro-mistakes-report` | Mondays 07:30 | pod | runs `mistakes-report`, logs the page URL; no model |
-| `steward-retro-intent-replay` | Mondays 08:00 | pod | replay of merged PRs against the intent they cite |
+| `steward-retro` | daily 17:30 (weekly retro Mondays) | omarchy | retro of recurring mistakes on this computer and on the linked ones of `look_back_computers` (below); reads `~/git/retro` |
+| `steward-retro-mistakes-report` | Mondays 07:30 | omarchy | runs `mistakes-report` on this computer's logs, with a small table for each linked computer of `look_back_computers` (below); logs the page URL. No model but the helpers there |
+| `steward-retro-intent-replay` | Mondays 08:00 | omarchy | check of the week's merged PRs against the approved requests they name: the newest 10 that name one |
 | `steward-board-grooming` | daily 07:00 | pod | board hygiene |
 | `steward-board-gaps` | every third day (fires daily 07:20) | pod | review gaps |
 | `link-renew-daily` | daily 05:15 | pod | `t3-link-renew --json`: renews every link within 10 days of expiry. No model |
@@ -24,13 +24,24 @@ Stewards that share a family share one T3 thread (`steward-board-grooming` famil
 run on one thread at once. Every other steward has its own.
 
 A steward that has a model-free check runs it first (`precheck`): `burn-check.ts` from `~/.local/share/steward-checks/` (dotfiles deploys it; node runs it, read-only)
-and `mistakes-report`. A "no" costs no model call. A check that cannot run logs `precheck-failed`, which the watchdog counts as a
+and `mistakes-report`. `steward-retro-intent-replay` picks the merged PRs and runs `review-intent` on each itself: when it can check none, no model starts and the coordinator is told. A "no" costs no model call. A check that cannot run logs `precheck-failed`, which the watchdog counts as a
 failure. The one optional check (`burn-daily` on `steward-token-efficiency`) logs `precheck-unavailable`; the steward still runs, and says that the reading is missing.
 The burn check reads the limits hub with the host-local file `~/.config/agent-harness/token-burn.json` (mode 0600, never in a repo: `limits_hub_url`, `limits_hub_key` as an `op://` reference, optional `burn_accounts`),
 keeps its history under `~/.local/state/steward-checks/burn-rate/`, and adds one row per call to `~/.local/state/agent-ops/steward-checks.jsonl` (outcome, hub status, config source, never a key). The row's `run_id` is the
 `run_id` on the steward's own rows in `workflows.jsonl`, so the two can be matched. Where the file is missing the check falls back, once, to the old coordinator config and copies it into place (marked `FALLBACK-REMOVE`).
 
 Every steward task is read-only and tells the scout to run no `coordinator` or `ledger` command (those stop working once coordinatord is parked).
+
+## Which computers the look-back jobs read
+
+One setting: `look_back_computers` in `schedule-approvals.yaml`, read when a job starts. An empty list, or none, means only the computer the job runs on. A list with a mistake in it stops the job (`config-failed`) and is reported.
+A computer that is linked and not listed is never read. To add one: its id from `t3 environment list`, a short name, a folder that exists there, and a `model` when it lacks the app of this machine's scout model.
+
+For `steward-retro` and `steward-retro-mistakes-report` T3 starts one helper on each listed computer, side by side, for at most 10 minutes (`agent.try` with `environment`, the scout model). The helper saves and runs `count_days.py` (`~/.local/share/steward-checks/`, sent in
+its brief because our files are older there or absent), hands back the counts with their check code, and, for `steward-retro` only, names at most 6 mistakes that repeat. It is told not to quote; no code checks that. `look-back.ts` (`workflow_clients/`) recomputes the check code: wrong numbers are not used.
+Code writes the first line of the report: which computers were read, and which were not and why. While one was not read, or a log that exists could not be read, the run is a finding, whatever the model says. A log that does not exist there is only named. The Monday report proposes no removal of a check that stopped something on one of them in those 7 days, or while one was not read.
+
+Measure: every row of these runs in `workflows.jsonl` has `read` and `not_read`. Two missed or failed runs in a week, or one computer in `not_read` three days in a row, change course. Way back: `look_back_computers: []` reads this computer only; a revert moves the jobs back.
 
 ## Renewing links: `t3-link-renew`
 
@@ -53,7 +64,7 @@ Config, host-local and not in this repo: `~/.config/agent-harness/t3-links.json`
 Links are unique on (environment, holder). Each run appends rows to `~/.local/state/agent-ops/t3-link-renew.jsonl` (`link`, `outcome`, `forced`, `expires_at`).
 `link-renew-daily` logs `link-renewed:<link>`, `link-not-due` or `link-renew-failed` per link in `workflows.jsonl`.
 
-Seeding `t3-links.json` on the pod is a one-time runtime step after the merge (it holds environment ids and link URLs, which are not committed). Until it exists,
+Seeding `t3-links.json` on the pod is a one-time runtime step after the merge (it holds link URLs, which are not committed). Until it exists,
 `link-renew-daily` logs `link-renew-failed: config not found`, the watchdog alerts, and `coordinatord-keeper disable` refuses.
 
 Not covered by the config, on purpose: the work Mac's link (the "AM" link). Pairing on the work Mac needs the owner's confirmation for that action; the watchdog still alerts on that link's expiry.

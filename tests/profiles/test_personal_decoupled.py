@@ -78,7 +78,6 @@ ALLOWLIST = {
     "dot_pi/private_agent/extensions/lead-turn-end/config.json.tmpl": "a coordinator extension",
     "dot_pi/private_agent/extensions/lead-turn-end/README.md": "a coordinator extension",
     "dot_local/share/agent-harness/workflow_clients/fleet_sources.py": "reads statev2.sqlite?mode=ro and local coordinator state files (actions.jsonl, STATE.md) read-only for fleet-view; runs no coordinator code and writes nothing",
-    "dot_local/share/mistakes-report/copy_landing_log.py": "reads land's log (actions.jsonl) read-only and sends the agent pod a cut-down copy; runs no coordinator code and writes nothing there",
     # vouch waive checks the owner's answer in the ledger; it opens the file read-only and runs no coordinator code
     "dot_local/share/vouch/vouch/vouch_ledger.py": "vouch waive reads one owner-answered ask from coordinator/ledger.sqlite under the data folder, opened read-only (mode=ro); it runs no coordinator code and writes nothing there",
     "dot_local/share/vouch/vouch/CONTRACT.md": "documents the ledger path vouch_ledger.py reads read-only for vouch waive",

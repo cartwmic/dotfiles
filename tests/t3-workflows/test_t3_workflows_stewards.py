@@ -216,9 +216,9 @@ const origDay = Date.prototype.getDay;
 for (const st of names.filter((n) => n.startsWith('steward-') && n !== 'steward-retro-mistakes-report' && n !== 'steward-obligations')) {   // steward-obligations is pinned to omarchy and has its own scenario
   Date.prototype.getDay = () => (st in WEEKDAY ? WEEKDAY[st] : 3);
   try {
-    const r = await runAsync(st, {});
+    const r = await runHome(st);
     if (r.calls.length === 0) fail(`${st} did not wake the model: ${JSON.stringify(r.result)}`);
-    const brief = r.calls[0].opts.brief;
+    const brief = r.calls.find((c) => c.name.startsWith('run-steward')).opts.brief;   // not the brief of a look-back job's helper on a linked computer
     // The Monday intent replay publishes exactly one shartifacts page (legacy retro lead parity); every other steward is read-only.
     if (st === 'steward-retro-intent-replay') {
       if (!/shartifacts/.test(brief)) fail(`${st} must post its page on shartifacts: ${brief}`);
@@ -230,7 +230,7 @@ for (const st of names.filter((n) => n.startsWith('steward-') && n !== 'steward-
     // The two limit warnings report the burn-rate reading and nothing about cost; the daily one must say so when there is no reading.
     if (st.startsWith('steward-token-') && /spend|cost|cache|per seat|workstream/i.test(brief.replace(/^Seat: .*$/gm, '').split('Check output:')[0])) fail(`${st} must not ask for cost, spend, cache ratios or workstreams: ${brief}`);
     if (st === 'steward-token-efficiency' && !(/reading is missing/.test(brief) && /Never reply HEALTHY then/.test(brief))) fail(`${st} must say plainly that the reading is missing, never HEALTHY: ${brief}`);
-    if (st === 'steward-retro-intent-replay' && !(/review-intent/.test(brief) && /fresh Opus reviewer/.test(brief) && /merged head/.test(brief))) fail(`${st} must run review-intent and a fresh Opus reviewer on the merged head: ${brief}`);
+    if (st === 'steward-retro-intent-replay' && !(/do not run `review-intent` yourself/.test(brief) && /fresh Opus reviewer/.test(brief) && /merged head/.test(brief))) fail(`${st} must run a fresh Opus reviewer on the merged head, against the block it is given: ${brief}`);
     // the report line: the steward's own name, stage run-steward and its seat word (never the model label)
     const rep = brief.match(/agent-report '([^']*)' 'run-steward' (\w+) "one line"/);
     if (!rep || rep[1] !== st || rep[2] !== (brief.startsWith('Seat: Lead') ? 'lead' : 'scout') || !/do not stop or ask/.test(brief)) fail(`${st} brief must carry the agent-report line with its name and seat: ${brief}`);
@@ -243,10 +243,10 @@ for (const st of names.filter((n) => n.startsWith('steward-') && n !== 'steward-
 const origGetDay = Date.prototype.getDay;
 try {
   Date.prototype.getDay = () => 1;
-  const monBrief = (await runAsync('steward-retro', {})).calls[0].opts.brief;
+  const monBrief = (await runHome('steward-retro')).calls.find((c) => c.name === 'run-steward').opts.brief;
   if (!/weekly retro/i.test(monBrief)) fail(`steward-retro must include weekly retro on Mondays: ${monBrief}`);
   Date.prototype.getDay = () => 2;
-  const tueBrief = (await runAsync('steward-retro', {})).calls[0].opts.brief;
+  const tueBrief = (await runHome('steward-retro')).calls.find((c) => c.name === 'run-steward').opts.brief;
   if (/weekly retro/i.test(tueBrief)) fail(`steward-retro must omit weekly retro on non-Mondays: ${tueBrief}`);
 } finally {
   Date.prototype.getDay = origGetDay;
@@ -270,7 +270,7 @@ if (disabled.result.outcome !== 'skipped-disabled' || disabled.calls.length !== 
 const cfgApprovals = path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml');
 fs.copyFileSync(runtimeApprovalsPath, cfgApprovals);
 process.env.STEWARD_HOSTNAME = 'omarchy';
-for (const st of ['steward-token-burn-rate', 'steward-retro', 'steward-board-grooming', 'link-renew-daily']) {
+for (const st of ['steward-token-burn-rate', 'steward-board-gaps', 'steward-board-grooming', 'link-renew-daily']) {
   const elsewhere = await runAsync(st, {});
   if (elsewhere.result.outcome !== 'skipped-disabled' || elsewhere.calls.length !== 0) fail(`${st} ran on a host that is not listed: ${JSON.stringify(elsewhere)}`);
 }
@@ -790,28 +790,29 @@ const effRows = outcomesOf('steward-token-efficiency');
 if (!effRows.includes('precheck-unavailable')) fail(`unavailable reading not logged: ${JSON.stringify(effRows)}`);
 if (effRows.some((o) => o.endsWith('-failed'))) fail('an unavailable optional reading must not look like a failed run to the watchdog');
 
-// 4. steward-retro-mistakes-report: Mondays only; it runs the report and logs the page URL; it never wakes a model
+// 4. steward-retro-mistakes-report: Mondays only; it runs the report and logs the page URL; it wakes no model here (its helpers on linked computers: test_lookback_jobs.py)
+const here = (run) => run.calls.filter((c) => !c.opts.environment).length;
 clearLog();
 day(2);
-r = await runAsync('steward-retro-mistakes-report', {});
-same([r.result.outcome, r.calls.length], ['skipped-weekday', 0], 'mistakes report on a Tuesday');
+r = await runHome('steward-retro-mistakes-report');
+same([r.result.outcome, here(r)], ['skipped-weekday', 0], 'mistakes report on a Tuesday');
 if (!outcomesOf('steward-retro-mistakes-report').includes('skipped-weekday')) fail('the weekday skip must be logged (the missed-wake rule reads it)');
 day(1);
-r = await runAsync('steward-retro-mistakes-report', {});
-same([r.result.outcome, r.calls.length], ['precheck-quiet', 0], 'mistakes report on a Monday');
+r = await runHome('steward-retro-mistakes-report');
+same([r.result.outcome, here(r)], ['precheck-quiet', 0], 'mistakes report on a Monday');
 if (!rowsOf('steward-retro-mistakes-report').some((x) => x.outcome === 'precheck-quiet' && x.detail === 'https://shartifacts.example/a/mistakes-1')) fail(`the page URL must be logged: ${JSON.stringify(rowsOf('steward-retro-mistakes-report'))}`);
 for (const [mode, what] of [['nourl', 'prints no page URL'], ['fail', 'exits non-zero']]) {
   setMistakes(mode);
   clearLog();
-  r = await runAsync('steward-retro-mistakes-report', {});
-  same([r.result.outcome, r.calls.length], ['precheck-failed', 0], `mistakes report ${what}`);
+  r = await runHome('steward-retro-mistakes-report');
+  same([r.result.outcome, here(r)], ['precheck-failed', 0], `mistakes report ${what}`);
   if (!outcomesOf('steward-retro-mistakes-report').includes('precheck-failed')) fail(`mistakes report ${what}: not logged`);
 }
 setMistakes('url');
 const realBin = process.env.STEWARD_MISTAKES_REPORT_BIN;
 process.env.STEWARD_MISTAKES_REPORT_BIN = '/nonexistent/mistakes-report';
 clearLog();
-r = await runAsync('steward-retro-mistakes-report', {});
+r = await runHome('steward-retro-mistakes-report');
 same(r.result.outcome, 'precheck-failed', 'mistakes-report not installed');
 process.env.STEWARD_MISTAKES_REPORT_BIN = realBin;
 Date.prototype.getDay = realGetDay;
@@ -820,10 +821,10 @@ Date.prototype.getDay = realGetDay;
 for (const [name, weekday] of [['steward-retro-intent-replay', 1]]) {
   clearLog();
   day((weekday + 3) % 7);
-  r = await runAsync(name, {});
+  r = await runHome(name);
   same([r.result.outcome, r.calls.length], ['skipped-weekday', 0], `${name} on the wrong day`);
   day(weekday);
-  r = await runAsync(name, {});
+  r = await runHome(name);
   same(r.calls.length, 1, `${name} on its day`);
   Date.prototype.getDay = realGetDay;
 }
@@ -849,13 +850,13 @@ clearLog();
 fs.rmSync(threadsFile, { force: true });
 setCheck(BURN, { wake: true, text: 'BURN-TEXT-SENTINEL', result: {} });
 day(1);
-await runAsync('steward-retro', {});
-await runAsync('steward-retro-intent-replay', {});
+await runHome('steward-retro');
+await runHome('steward-retro-intent-replay');
 Date.prototype.getDay = realGetDay;
 const t = saved();
 same(Object.keys(t).sort(), ['steward-retro', 'steward-retro-lead'], 'daily retro (Scout) and Monday retro (Lead) keep separate threads by seat');
 day(1);
-const second = await runAsync('steward-retro-intent-replay', {});
+const second = await runHome('steward-retro-intent-replay');
 Date.prototype.getDay = realGetDay;
 same(Object.keys(second.calls[0].opts).sort(), ['brief', 'thread', 'timeout'], 'a family member continues the shared thread');
 await runAsync('steward-board-grooming', {});
@@ -1082,7 +1083,7 @@ const cases = {
       await runAsync(K, {});
       script.reply = () => 'HEALTHY';
       failFirst(true);
-      await runAsync('steward-retro', {});
+      await runHome('steward-retro');
       heal();
     } finally {
       fs.appendFileSync = real;
@@ -1270,8 +1271,8 @@ class T3WorkflowsTests(unittest.TestCase):
         text = APPROVALS.read_text(encoding="utf-8")
         names = re.findall(r"^  ([a-z0-9-]+):\s*$", text, re.M)
         self.assertEqual(sorted(names), sorted((*EXPECTED_SCHEDULED, *EXPECTED_SYSTEMD_TIMERS, *EXPECTED_K8S_CRONJOBS, *EXPECTED_T3_TASKS, *EXPECTED_T3_REMINDERS, *OMARCHY_T3_RECURRING)))
-        # every row is on except agent-events, whose timer was retired on 2026-12-22 (docs/agent-kit-frozen.md); landing-log-copy waits for the owner's yes
-        off = ("agent-events", "landing-log-copy")
+        # every row is on except agent-events, whose timer was retired on 2026-12-22 (docs/agent-kit-frozen.md)
+        off = ("agent-events",)
         self.assertEqual(text.count("    enabled: false\n"), len(off))
         self.assertEqual(text.count("    enabled: true\n"), len(names) - len(off))
         blocks = {n: re.search(r"^  %s:\n((?:    .*\n)+)" % re.escape(n), text, re.M).group(1) for n in names}
@@ -1280,7 +1281,6 @@ class T3WorkflowsTests(unittest.TestCase):
         for n, b in blocks.items():
             self.assertIn("    enabled: false\n" if n in off else "    enabled: true\n", b, n)
         self.assertIn("Off since 2026-12-22", blocks["agent-events"])
-        self.assertIn('    approved_by: ""\n    approved_at: ""\n    notes: "Not approved yet, so the timer stays off.', blocks["landing-log-copy"])
         self.assertEqual(text.count("    kind: t3-workflow\n"), len(EXPECTED_SCHEDULED))
         self.assertEqual(text.count("    kind: systemd-timer\n"), len(EXPECTED_SYSTEM_TIMERS))
         self.assertEqual(text.count("    kind: systemd-user-timer\n"), len(EXPECTED_USER_TIMERS))
@@ -1299,7 +1299,7 @@ class T3WorkflowsTests(unittest.TestCase):
         self.assertEqual(text.count('    approved_by: michael\n    approved_at: "2026-12-02"\n'), 2)
         # the watchdog was approved hourly on 2026-12-02 and Michael changed it to every 10 minutes on 2026-12-06
         self.assertIn('    schedule: "every 10 minutes"\n    enabled: true\n    hosts: [omarchy, agent-host]\n    approved_by: michael\n    approved_at: "2026-12-06"\n', re.search(r"^  watchdog-hourly:\n((?:    .*\n)+)", text, re.M).group(1))
-        self.assertEqual(text.count("Phase 4 Intent, shartifacts ca78dc4c37b773e42e416476"), len(EXPECTED_SCHEDULED) - 4 - len(OMARCHY_STEWARDS) - 1)   # minus 1: coordinator-clear came with ask 1515, not the Phase 4 Intent
+        self.assertEqual(text.count("Phase 4 Intent, shartifacts ca78dc4c37b773e42e416476"), len(EXPECTED_SCHEDULED) - 4 - 1 - 1)   # minus 1 each: steward-obligations was approved on 2026-12-08, and coordinator-clear came with ask 1515, not the Phase 4 Intent
         # coordinator-clear (S5): every 12 hours, omarchy only, approved by Michael on ask 1515 (2026-12-09); on when the PR is applied
         clear = re.search(r"^  coordinator-clear:\n((?:    .*\n)+)", text, re.M).group(1)
         self.assertTrue(clear.startswith('    kind: t3-workflow\n    schedule: "every 12 hours (daily 03:00, 15:00 America/Los_Angeles)"\n    enabled: true\n    hosts: [omarchy]\n    approved_by: "michael (ask 1515, reliability design)"\n    approved_at: "2026-12-09"\n'), clear)
@@ -1307,15 +1307,13 @@ class T3WorkflowsTests(unittest.TestCase):
         for name in (*EXPECTED_STEWARDS, *LINK_RENEW):
             entry = re.search(r"^  %s:\n((?:    .*\n)+)" % name, text, re.M).group(1)
             self.assertIn("    hosts: [agent-host]\n", entry, name)
-        for name in OMARCHY_STEWARDS:   # pinned to omarchy: the T3 database is there
-            entry = re.search(r"^  %s:\n((?:    .*\n)+)" % name, text, re.M).group(1)
-            self.assertTrue(entry.startswith('    kind: t3-workflow\n    schedule: "daily 04:00"\n    enabled: true\n    hosts: [omarchy]\n    approved_by: michael\n    approved_at: "2026-12-08"\n'), name)
+        for name in OMARCHY_STEWARDS:   # pinned to omarchy: the T3 database, the session records and the logs are there
+            self.assertIn("    hosts: [omarchy]\n", blocks[name], name)
+        self.assertTrue(blocks["steward-obligations"].startswith('    kind: t3-workflow\n    schedule: "daily 04:00"\n    enabled: true\n    hosts: [omarchy]\n    approved_by: michael\n    approved_at: "2026-12-08"\n'))
         self.assertIn("    hosts: [omarchy, agent-host]\n", re.search(r"^  watchdog-hourly:\n((?:    .*\n)+)", text, re.M).group(1))
         entry = re.search(r"^  steward-token-efficiency:\n((?:    .*\n)+)", text, re.M).group(1)
         self.assertIn('    schedule: "daily 08:00"\n    enabled: true\n    hosts: [agent-host]\n    approved_by: michael\n    approved_at: "2026-12-03"\n', entry)
         for name in EXPECTED_SYSTEMD_TIMERS:
-            if name == "landing-log-copy":
-                continue   # waits for the owner's yes, checked above
             entry = re.search(r"^  %s:\n((?:    .*\n)+)" % name, text, re.M).group(1)
             self.assertRegex(entry, r'    approved_by: michael\n    approved_at: "\d{4}-\d{2}-\d{2}"\n')
         # the budget steward's two scheduled tasks (its own pod's T3, a model runs) were kept by Michael's decision on 2026-12-07
