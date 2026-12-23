@@ -80,7 +80,7 @@ NOTES = {"told", "reseat", "unsourced", "slow"}                      # guard.jso
 # actions.jsonl: every row that land (before and since #2122) and the review command write under these actions. Any other row of theirs is one that cannot be read; other actions are not used here.
 STEP = ("ok", "refused")
 REPAIR = "caused-by/after-merge"                                    # what a merged repair says of the fault it repairs
-LANDED = {"land/load": (*STEP, "started"), "land/flag": (*STEP, "checked", "abstain"), "land/review": (*STEP, "written", "cache-miss", "reused"), "land/adjudication": STEP, "land/issue": (*STEP, "ready"),
+LANDED = {"land/load": (*STEP, "started"), "land/flag": (*STEP, "checked", "abstain"), "land/review": (*STEP, "written", "cache-miss", "reused"), "land/adjudication": STEP,
           "land/compose": (*STEP, "tested"), "land/merge": (*STEP, "sending"), "land/cleanup": (*STEP, "deleted", "failed"), "land/land": STEP, "land/after-merge": STEP,
           "land/result": ("merged", "refused"), "owner-override/result": ("approved",), "flag-ruling/review": ("confirmed-new", "duplicate", "dismissed"),
           "review/load": STEP, "review/hint": (*STEP, "checked", "abstain"), "review/review": (*STEP, "recorded", "incomplete", "unchanged"), "review/finish": STEP, "review/circles": (*STEP, "progress", "churn", "uncertain"),

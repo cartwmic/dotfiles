@@ -341,7 +341,7 @@ class NewMergeToolTest(unittest.TestCase):
 
     def test_every_row_the_tools_write_is_known_and_any_other_is_skipped(self):
         """The step rows of land (before and since #2122) and of the review command."""
-        steps = {"load": "started", "flag": "abstain", "review": "reused cache-miss", "adjudication": "", "issue": "ready", "compose": "tested", "merge": "", "cleanup": "deleted failed", "land": "", "after-merge": ""}
+        steps = {"load": "started", "flag": "abstain", "review": "reused cache-miss", "adjudication": "", "compose": "tested", "merge": "", "cleanup": "deleted failed", "land": "", "after-merge": ""}
         known = [land(at(1), stage, outcome, "l1", 7) for stage, more in steps.items() for outcome in ("ok", "refused", *more.split())]
         known += [review(at(1), outcome, "v1", 7, stage=stage) for stage in ("load", "hint", "review", "finish") for outcome in ("ok", "refused")]
         self.assertEqual(section({"land": [*self.OLD, *known]})[0]["bad"], [])
