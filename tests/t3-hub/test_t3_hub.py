@@ -1794,7 +1794,7 @@ class FleetFilesTest(unittest.TestCase):
         self.assertIn("Builders read the files they edit and reviewers the diffs they judge.", text)
         advisor = "Advisor tool. If you have it, call it once per session, early, before you commit to an approach. This replaces the tool's own advice to call it again before declaring done"
         for profile, there in (("axon-work-computer", True), ("personal", False)):
-            self.assertEqual(advisor in fleet_chezmoi(profile, "execute-template", '{{ includeTemplate "common_instructions" . }}'), there, profile)
+            self.assertEqual(advisor in fleet_chezmoi(profile, "cat", "~/.claude/CLAUDE.md"), there, profile)
 
 
 class WorkerInstructionsTest(unittest.TestCase):
