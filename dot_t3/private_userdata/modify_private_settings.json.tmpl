@@ -440,6 +440,10 @@ out=$(printf %s "$input" | MGMT_KEY=$MGMT_KEY jq --argjson want "$WANT" --argjso
     setCompact | setIdle | setEnvVars
   | .worktreesDirectory = $worktrees
   | .workflowsEnabled = true
+{{- /* T3 passes its own default model to a new thread, so ~/.claude/settings.json does not decide there. Only the earlier default (Opus 5.5 on the
+      ordinary Claude instance) moves to session_default; any other choice made in T3 is kept. */}}
+{{- $policy := include "dot_local/share/agent-harness/seats/seats.json" | fromJson }}
+  | if .defaultModelSelection? == {instanceId: "claudeAgent", model: "claude-opus-5-5"} then .defaultModelSelection.model = "{{ (get $policy.models $policy.session_default.personal).model }}" else . end
 {{- if (includeTemplate "container" . | fromJson).enabled }}
   | .linkedEnvironmentsEnabled = true
 {{- end }}')

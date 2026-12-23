@@ -62,6 +62,13 @@ use, `tool_classes` says which tools that is, and `except` lets one tool of a
 connection through. On personal machines a read-only thread is refused every
 class; `scripts/rules.py check` proves both.
 
+`session_default` names, per profile, the row in `models` that a new Claude
+Code or Pi session starts on when nobody picks a model. Both settings
+templates read it, and on personal the T3 settings script moves T3's own
+default for new threads from Opus 5.5 to it. The owner's own sessions use it. Seats started by T3 use
+the model table instead. A Claude model that Pi's own catalog lacks also needs an entry under
+`claude-compat` in `dot_pi/private_agent/private_models.json.tmpl`.
+
 Pi reads its profile defaults from `pi_settings_desired`.
 
 ### Moving to the shared set-up

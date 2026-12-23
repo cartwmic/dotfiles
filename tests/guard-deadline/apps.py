@@ -23,6 +23,7 @@ import hooks_render  # noqa: E402
 import test_agent_access as access  # noqa: E402  (the chezmoi helper)
 
 APPS = ("claude", "codex", "cursor", "antigravity", "pi")
+FILE_EDITS = ("claude", "cursor", "antigravity", "pi")  # where the browse-only check gets the file edits
 TEMPLATES = {"claude": "dot_claude/modify_settings.json.tmpl", "codex": "dot_codex/modify_hooks.json.tmpl",
              "cursor": "dot_cursor/modify_hooks.json.tmpl", "antigravity": "dot_gemini/config/modify_hooks.json.tmpl"}
 EXTENSIONS = ("refuse-pattern-kill", "browse-only", "shartifact-vouch")
@@ -160,8 +161,9 @@ class Machine:
         return text is None, text or ""
 
     def refused(self, app, tool, value):
+        """What the agent reads when its call is refused, else None. Beside the tools of `attempt` there is `write`, which writes the file `value`, for the apps in FILE_EDITS."""
         if app == "pi":
-            name, args = ("bash", {"command": value}) if tool == "shell" else ("mcp__shartifacts__create_artifact", value)
+            name, args = {"shell": ("bash", {"command": value}), "write": ("write", {"path": value, "content": "x"})}.get(tool) or ("mcp__shartifacts__create_artifact", value)
             done = subprocess.run(["node", "--input-type=module", "-e", PI_RUN, str(self.home), name, json.dumps(args)], cwd=self.home, env=self.env, capture_output=True, text=True, timeout=120)
             assert done.returncode == 0, done.stderr
             return done.stdout or None
@@ -190,6 +192,10 @@ class Machine:
     def payload(self, app, tool, value):
         """(the name the app matches on, the hook payload)."""
         cwd = str(self.home)
+        if tool == "write":
+            if app == "antigravity":
+                return "write_file", {"toolCall": {"name": "write_file", "args": {"Path": value, "Content": "x", "Overwrite": True}}, "conversationId": "c"}
+            return "Write", {"tool_name": "Write", "tool_input": {"file_path": value, "content": "x"}, "cwd": cwd, "session_id": "s"}
         if app == "antigravity":
             args = {"CommandLine": value, "Cwd": cwd} if tool == "shell" else {"ServerName": "shartifacts", "ToolName": "create_artifact", "Arguments": value}
             name = "run_command" if tool == "shell" else "call_mcp_tool"

@@ -32,25 +32,24 @@ const saved = () => (fs.existsSync(threadsFile) ? JSON.parse(fs.readFileSync(thr
 const scoutModel = modelOf(seatModels.scout);
 
 // first run: a new thread on the scout model; its id is saved
-const first = await runAsync('steward-x-list', {});
+const first = await runAsync('steward-board-grooming', {});
 same(first.calls.map((c) => c.name), ['run-steward'], 'first run agent calls');
 const c1 = first.calls[0].opts;
-same(c1.timeout, '30 minutes', 'the x-list scan turn gets 30 minutes (the scan takes about 12)');
 same(c1.model, scoutModel, 'steward runs on the scout seat model from ~/.config/agent-harness/seat-models.json');
-if (c1.thread !== undefined || !c1.project || c1.title !== 'steward-x-list') fail(`first run must start a new thread: ${JSON.stringify(c1)}`);
+if (c1.thread !== undefined || !c1.project || c1.title !== 'steward-board-grooming') fail(`first run must start a new thread: ${JSON.stringify(c1)}`);
 if (!c1.brief.startsWith(`Seat: Scout — ${seatModels.scout.label}\n`)) fail(`brief does not open with the scout seat line: ${c1.brief.slice(0, 80)}`);
-const id1 = saved()['steward-x-list'];
+const id1 = saved()['steward-board-grooming'];
 if (!id1) fail(`first run did not save the thread id: ${JSON.stringify(saved())}`);
 const savedRows = (key) => logRows().filter((r) => r.outcome === 'thread-saved' && r.threadKey === key);
-same(savedRows('steward-x-list').map((r) => r.threadId), [id1], 'the first run logs one thread-saved row with the saved id');
+same(savedRows('steward-board-grooming').map((r) => r.threadId), [id1], 'the first run logs one thread-saved row with the saved id');
 
 // second run: continues that thread, with thread only
-const second = (await runAsync('steward-x-list', {}));
+const second = (await runAsync('steward-board-grooming', {}));
 const c2 = second.calls[0].opts;
 same(Object.keys(c2).sort(), ['brief', 'thread', 'timeout'], 'second run options (thread only)');
 same(c2.thread, { threadId: id1 }, 'second run continues the saved thread');
-same(saved()['steward-x-list'], id1, 'the saved id is unchanged when the thread is continued');
-same(savedRows('steward-x-list').length, 1, 'continuing a saved thread logs no thread-saved row');
+same(saved()['steward-board-grooming'], id1, 'the saved id is unchanged when the thread is continued');
+same(savedRows('steward-board-grooming').length, 1, 'continuing a saved thread logs no thread-saved row');
 const configureArgs = (id, m) => ['thread', 'configure', id, '--provider', m.instanceId, '--model', m.model, ...m.options.flatMap((o) => ['--option', `${o.id}=${o.value}`])];
 same(configures(), [configureArgs(id1, scoutModel)], 'a new thread is started on the scout model; only a continued one is given it');
 
@@ -60,7 +59,7 @@ const otherData = JSON.parse(fs.readFileSync(modelsPath, 'utf8'));
 otherData.scout = { label: 'Another scout', instanceId: 'antigravity', model: 'gemini-4-hydrogen', options: [{ id: 'thought_level', value: 'medium' }] };
 fs.writeFileSync(otherModels, JSON.stringify(otherData));
 process.env.SEAT_MODELS_PATH = otherModels;
-const switched = await runAsync('steward-x-list', {});
+const switched = await runAsync('steward-board-grooming', {});
 if (switched.calls.length !== 1) fail(`the run on another scout model: ${JSON.stringify(switched.result)}`);
 same(configures().at(-1), configureArgs(id1, modelOf(otherData.scout)), 'a changed scout setting reaches the saved thread');
 same(switched.calls[0].opts.thread, { threadId: id1 }, 'the thread that got the new model is the one that runs');
@@ -68,40 +67,40 @@ process.env.SEAT_MODELS_PATH = modelsPath;
 
 // the model cannot be set: the read still runs, and the log says the model may be old
 setSendMode('fail');
-const unset = await runAsync('steward-x-list', {});
+const unset = await runAsync('steward-board-grooming', {});
 setSendMode('ok');
 same(unset.calls.map((c) => c.name), ['run-steward'], 'a failed model switch does not stop the read');
-same(logRows().filter((r) => r.outcome === 'thread-model-not-set').map((r) => [r.workflow, r.threadId]), [['steward-x-list', id1]], 'a failed model switch is logged once, with the thread');
+same(logRows().filter((r) => r.outcome === 'thread-model-not-set').map((r) => [r.workflow, r.threadId]), [['steward-board-grooming', id1]], 'a failed model switch is logged once, with the thread');
 
 // another steward has its own thread
 const effRun = await runAsync('steward-token-efficiency', {});
 const idBudget = saved()['steward-token-efficiency'];
 if (!idBudget || idBudget === id1) fail(`each steward needs its own thread: ${JSON.stringify(saved())}`);
 same(effRun.calls[0].opts.timeout, '30 minutes', 'steward-token-efficiency gets a 30-minute turn, not the 10-minute default');
-same(saved()['steward-x-list'], id1, 'a second steward leaves the first one\'s thread alone');
+same(saved()['steward-board-grooming'], id1, 'a second steward leaves the first one\'s thread alone');
 
 // the saved thread is gone: start a new one, save its id, keep going
 script.deadThreads.add(id1);
-const recovered = (await runAsync('steward-x-list', {}));
+const recovered = (await runAsync('steward-board-grooming', {}));
 same(recovered.calls.map((c) => c.name), ['run-steward', 'run-steward-new-thread'], 'recovery agent calls');
 if (recovered.calls[1].opts.thread !== undefined || !recovered.calls[1].opts.project) fail(`recovery must start a new thread: ${JSON.stringify(recovered.calls[1].opts)}`);
-const id2 = saved()['steward-x-list'];
+const id2 = saved()['steward-board-grooming'];
 if (!id2 || id2 === id1) fail(`recovery did not save the new thread id: ${JSON.stringify(saved())}`);
 if (!['healthy', 'flagged'].includes(recovered.result.outcome)) fail(`recovery run outcome: ${JSON.stringify(recovered.result)}`);
-if (!logRows().some((r) => r.workflow === 'steward-x-list' && r.outcome === 'thread-reuse-failed')) fail('lost thread not logged');
-same(savedRows('steward-x-list').map((r) => r.threadId), [id1, id2], 'recovery logs one thread-saved row with the new id');
-const after = (await runAsync('steward-x-list', {}));
+if (!logRows().some((r) => r.workflow === 'steward-board-grooming' && r.outcome === 'thread-reuse-failed')) fail('lost thread not logged');
+same(savedRows('steward-board-grooming').map((r) => r.threadId), [id1, id2], 'recovery logs one thread-saved row with the new id');
+const after = (await runAsync('steward-board-grooming', {}));
 same(after.calls[0].opts.thread, { threadId: id2 }, 'the run after recovery continues the new thread');
 
 // a turn failure (e.g. 10-minute timeout) on a live thread keeps the saved threadId and never spawns a second thread
 script.fails = (n) => (n === 'run-steward' ? 'turn timed out after 10 minutes' : null);
-const timedOut = (await runAsync('steward-x-list', {}));
+const timedOut = (await runAsync('steward-board-grooming', {}));
 script.fails = () => null;
 same(timedOut.calls.map((c) => c.name), ['run-steward'], 'timeout on live thread must not start a new thread');
 if (timedOut.result.outcome !== 'failed') fail(`timeout outcome must be failed: ${JSON.stringify(timedOut.result)}`);
-same(saved()['steward-x-list'], id2, 'timeout on live thread must keep the saved thread id');
-const liveFail = logRows().filter((r) => r.workflow === 'steward-x-list' && r.outcome === 'turn-failed');
-same(liveFail.map((r) => [r.threadKey, r.threadId]), [['steward-x-list', id2]], 'the turn-failed row names the key and the thread, so a stuck key can be told from a fixed one');
+same(saved()['steward-board-grooming'], id2, 'timeout on live thread must keep the saved thread id');
+const liveFail = logRows().filter((r) => r.workflow === 'steward-board-grooming' && r.outcome === 'turn-failed');
+same(liveFail.map((r) => [r.threadKey, r.threadId]), [['steward-board-grooming', id2]], 'the turn-failed row names the key and the thread, so a stuck key can be told from a fixed one');
 
 // non-array options in the seat model file are rejected by loadSeatModels()
 const badModels = path.join(path.dirname(threadsFile), 'bad-options-models.json');
@@ -155,11 +154,11 @@ await runAsync('steward-board-grooming', {});
 same(asideFiles(), [asideName('[1]')], 'the same damaged bytes twice make one set-aside file');
 // some keys good, some not: the good ones are kept and written back clean, the original is kept whole
 clearAside();
-const mixed = JSON.stringify({ 'steward-x-list': 'T-keep', 'steward-retro': 7, 'steward-board-grooming': null });
+const mixed = JSON.stringify({ 'steward-board-grooming': 'T-keep', 'steward-retro': 7, 'steward-token-efficiency': null });
 fs.writeFileSync(threadsFile, mixed);
-const keptRun = await runAsync('steward-x-list', {});
+const keptRun = await runAsync('steward-board-grooming', {});
 same(keptRun.calls[0].opts.thread, { threadId: 'T-keep' }, 'the string-valued key survives and is continued');
-same(saved(), { 'steward-x-list': 'T-keep' }, 'the clean file holds only the string-valued keys');
+same(saved(), { 'steward-board-grooming': 'T-keep' }, 'the clean file holds only the string-valued keys');
 same(asideFiles(), [asideName(mixed)], 'one copy of the mixed file');
 same(fs.readFileSync(path.join(threadsDir, asideName(mixed)), 'utf8'), mixed, 'the copy of the mixed file is whole');
 // a folder that cannot be written (EROFS) ends the save, not the run, and never writes over the damaged bytes
@@ -212,7 +211,7 @@ same((await runAsync('steward-board-grooming', {})).result.outcome, 'flagged', '
 script.reply = () => 'HEALTHY';
 
 // the steward briefs: every steward that wakes a model says it is read-only and never tells the scout to run the retired coordinator or ledger commands
-const WEEKDAY = { 'steward-x-list-audit': 0, 'steward-retro-intent-replay': 1 };
+const WEEKDAY = { 'steward-retro-intent-replay': 1 };
 const origDay = Date.prototype.getDay;
 for (const st of names.filter((n) => n.startsWith('steward-') && n !== 'steward-retro-mistakes-report' && n !== 'steward-obligations')) {   // steward-obligations is pinned to omarchy and has its own scenario
   Date.prototype.getDay = () => (st in WEEKDAY ? WEEKDAY[st] : 3);
@@ -228,13 +227,9 @@ for (const st of names.filter((n) => n.startsWith('steward-') && n !== 'steward-
     } else if (!/read-only/i.test(brief) && !/change nothing/i.test(brief)) fail(`${st} brief must say it is read-only: ${brief}`);
     // Scout has no role file: a scout brief carries its standing rules itself, and a lead brief does not.
     for (const rule of [/read your earlier turns first and report only what changed/, /Give the source of every number/]) if (brief.startsWith('Seat: Scout') !== rule.test(brief)) fail(`${st}: the daily-read rule ${rule} belongs in scout briefs only: ${brief}`);
-    // The scout loads no X tool or browser: the brief must name the x-list tool and keep the blocking commands out of reach.
-    if (st === 'steward-x-list' && !(/x-chrome ensure/.test(brief) && /main\.ts scan/.test(brief) && /\$\(date \+%F\)/.test(brief) && /never run `pass`, `phrase-block`, `phrase-decline`, `enable-blocking` or `import-session`/.test(brief) && /tail --pid/.test(brief) && /must not end/.test(brief) && /bare word NONE/.test(brief))) fail(`${st} must tell the scout to run x-chrome ensure and the read-only scan, and forbid pass and phrase-block, and wait with tail --pid, and say it must not end the turn, and reply with the bare word NONE: ${brief}`);
-    if (st === 'steward-x-list-audit' && !(/x-chrome ensure/.test(brief) && /main\.ts audit-read/.test(brief) && /never run `pass`, `phrase-block`, `phrase-decline`, `enable-blocking` or `import-session`/.test(brief) && /tail --pid/.test(brief) && /must not end/.test(brief) && /bare word HEALTHY/.test(brief))) fail(`${st} must tell the scout to run x-chrome ensure and audit-read, and wait with tail --pid, and say it must not end the turn, and reply with the bare word HEALTHY: ${brief}`);
     // The two limit warnings report the burn-rate reading and nothing about cost; the daily one must say so when there is no reading.
     if (st.startsWith('steward-token-') && /spend|cost|cache|per seat|workstream/i.test(brief.replace(/^Seat: .*$/gm, '').split('Check output:')[0])) fail(`${st} must not ask for cost, spend, cache ratios or workstreams: ${brief}`);
     if (st === 'steward-token-efficiency' && !(/reading is missing/.test(brief) && /Never reply HEALTHY then/.test(brief))) fail(`${st} must say plainly that the reading is missing, never HEALTHY: ${brief}`);
-    if (st === 'steward-x-list-audit' && r.calls[0].opts.timeout !== '30 minutes') fail(`${st} needs a 30-minute turn for 40 profile reads: ${r.calls[0].opts.timeout}`);
     if (st === 'steward-retro-intent-replay' && !(/review-intent/.test(brief) && /fresh Opus reviewer/.test(brief) && /merged head/.test(brief))) fail(`${st} must run review-intent and a fresh Opus reviewer on the merged head: ${brief}`);
     // the report line: the steward's own name, stage run-steward and its seat word (never the model label)
     const rep = brief.match(/agent-report '([^']*)' 'run-steward' (\w+) "one line"/);
@@ -266,42 +261,35 @@ if (!['healthy', 'skipped-disabled', 'info-logged'].includes(wd.result.outcome) 
 process.env.SEAT_MODELS_PATH = modelsPath;
 
 // a steward switched off in schedule-approvals.yaml starts nothing
-const off = approvalsRaw => approvalsRaw.replace(/(  steward-x-list:\n[\s\S]*?enabled:\s*)true/, '$1false');
+const off = approvalsRaw => approvalsRaw.replace(/(  steward-board-grooming:\n[\s\S]*?enabled:\s*)true/, '$1false');
 fs.writeFileSync(path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml'), off(fs.readFileSync(runtimeApprovalsPath, 'utf8')));
-const disabled = (await runAsync('steward-x-list', {}));
+const disabled = (await runAsync('steward-board-grooming', {}));
 if (disabled.result.outcome !== 'skipped-disabled' || disabled.calls.length !== 0) fail(`a disabled steward ran: ${JSON.stringify(disabled)}`);
-
-// as shipped, the two x-list schedules start nothing on their own host (test_t3_workflows.py checks that every other row is still on)
-fs.copyFileSync(approvalsPath, path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml'));
-for (const st of ['steward-x-list', 'steward-x-list-audit']) {
-  const shipped = await runAsync(st, {});
-  if (shipped.result.outcome !== 'skipped-disabled' || shipped.calls.length !== 0) fail(`${st} must ship switched off: ${JSON.stringify(shipped)}`);
-}
 
 // STEWARD_HOSTNAME decides where an entry with hosts: runs. The shipped approvals pin the stewards to agent-host: another host starts nothing and says which host it was in the log.
 const cfgApprovals = path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml');
 fs.copyFileSync(runtimeApprovalsPath, cfgApprovals);
 process.env.STEWARD_HOSTNAME = 'omarchy';
-for (const st of ['steward-x-list', 'steward-token-burn-rate', 'steward-retro', 'steward-board-grooming', 'link-renew-daily']) {
+for (const st of ['steward-token-burn-rate', 'steward-retro', 'steward-board-grooming', 'link-renew-daily']) {
   const elsewhere = await runAsync(st, {});
   if (elsewhere.result.outcome !== 'skipped-disabled' || elsewhere.calls.length !== 0) fail(`${st} ran on a host that is not listed: ${JSON.stringify(elsewhere)}`);
 }
-const skipRow = logRows().filter((r) => r.workflow === 'steward-x-list' && r.outcome === 'skipped-disabled').pop();
+const skipRow = logRows().filter((r) => r.workflow === 'steward-board-grooming' && r.outcome === 'skipped-disabled').pop();
 if (!skipRow || !skipRow.detail.includes('omarchy')) fail(`the skip does not say which host it was: ${JSON.stringify(skipRow)}`);
 process.env.STEWARD_HOSTNAME = 'agent-host';
-const listed = await runAsync('steward-x-list', {});
+const listed = await runAsync('steward-board-grooming', {});
 if (listed.result.outcome === 'skipped-disabled' || listed.calls.length === 0) fail(`a steward did not run on its listed host: ${JSON.stringify(listed)}`);
 // moving the pin moves the steward
 const pinTo = (name, list) => fs.writeFileSync(cfgApprovals, fs.readFileSync(runtimeApprovalsPath, 'utf8').replace(new RegExp(`(  ${name}:\\n[\\s\\S]*?)    hosts: \\[[^\\]]*\\]\\n`), `$1    hosts: [${list}]\n`));
-pinTo('steward-x-list', 'omarchy');
+pinTo('steward-board-grooming', 'omarchy');
 process.env.STEWARD_HOSTNAME = 'omarchy';
-if ((await runAsync('steward-x-list', {})).result.outcome === 'skipped-disabled') fail('a steward pinned to omarchy did not run there');
+if ((await runAsync('steward-board-grooming', {})).result.outcome === 'skipped-disabled') fail('a steward pinned to omarchy did not run there');
 process.env.STEWARD_HOSTNAME = 'agent-host';
-if ((await runAsync('steward-x-list', {})).result.outcome !== 'skipped-disabled') fail('a steward pinned to omarchy ran on agent-host');
+if ((await runAsync('steward-board-grooming', {})).result.outcome !== 'skipped-disabled') fail('a steward pinned to omarchy ran on agent-host');
 // an entry without hosts: runs on any host
 fs.writeFileSync(cfgApprovals, fs.readFileSync(runtimeApprovalsPath, 'utf8').replace(/^    hosts: \[[^\]]*\]\n/gm, ''));
 process.env.STEWARD_HOSTNAME = 'some-other-host';
-if ((await runAsync('steward-x-list', {})).result.outcome === 'skipped-disabled') fail('an entry without hosts: was skipped');
+if ((await runAsync('steward-board-grooming', {})).result.outcome === 'skipped-disabled') fail('an entry without hosts: was skipped');
 // the watchdog runs on both personal machines, and not on a third
 fs.copyFileSync(runtimeApprovalsPath, cfgApprovals);
 for (const host of ['omarchy', 'agent-host']) {
@@ -829,7 +817,7 @@ process.env.STEWARD_MISTAKES_REPORT_BIN = realBin;
 Date.prototype.getDay = realGetDay;
 
 // 5. weekday-gated and interval-gated stewards
-for (const [name, weekday] of [['steward-x-list-audit', 0], ['steward-retro-intent-replay', 1]]) {
+for (const [name, weekday] of [['steward-retro-intent-replay', 1]]) {
   clearLog();
   day((weekday + 3) % 7);
   r = await runAsync(name, {});
@@ -870,13 +858,12 @@ day(1);
 const second = await runAsync('steward-retro-intent-replay', {});
 Date.prototype.getDay = realGetDay;
 same(Object.keys(second.calls[0].opts).sort(), ['brief', 'thread', 'timeout'], 'a family member continues the shared thread');
-await runAsync('steward-x-list', {});
-await runAsync('steward-x-list-audit', {}); // Sunday-gated: skipped today unless Sunday
 await runAsync('steward-board-grooming', {});
+await runAsync('steward-board-gaps', {}); // shares the thread of steward-board-grooming
 await runAsync('steward-token-burn-rate', {});
 await runAsync('steward-token-efficiency', {});
 const keys = Object.keys(saved()).sort();
-same(keys, ['steward-board-grooming', 'steward-retro', 'steward-retro-lead', 'steward-token-burn-rate', 'steward-token-efficiency', 'steward-x-list'].sort(), 'one thread per family/seat, one per standalone steward');
+same(keys, ['steward-board-grooming', 'steward-retro', 'steward-retro-lead', 'steward-token-burn-rate', 'steward-token-efficiency'].sort(), 'one thread per family/seat, one per standalone steward');
 const ids = Object.values(saved());
 same(new Set(ids).size, ids.length, 'no two families share a thread');
 
@@ -934,13 +921,13 @@ script.reply = () => 'the list is unreachable since 03:00';
 // nobody answers the flag: the run logs `flagged` BEFORE it asks, waits at most 4 hours, then logs `flag-timeout` and finishes (no hang, no pause)
 let seenAtAsk = null;
 script.timeoutAsks.add('steward-flag');
-script.beforeAsk = (n) => { seenAtAsk = rowsOf('steward-x-list'); };
-const timedOut = (await runAsync('steward-x-list', {}));
+script.beforeAsk = (n) => { seenAtAsk = rowsOf('steward-board-grooming'); };
+const timedOut = (await runAsync('steward-board-grooming', {}));
 same(timedOut.result.outcome, 'flag-timeout', 'an unanswered flag finishes the run');
 same(asks.map((a) => a.name), ['steward-flag'], 'one flag question');
 same(asks[0].opts.timeout, '4 hours', 'the flag question must time out');
 same(seenAtAsk, ['thread-saved', 'flagged'], 'the thread is saved, then the flagged row is written, both before the question is asked');
-same(rowsOf('steward-x-list'), ['thread-saved', 'flagged', 'flag-timeout'], 'log rows of a timed-out flag');
+same(rowsOf('steward-board-grooming'), ['thread-saved', 'flagged', 'flag-timeout'], 'log rows of a timed-out flag');
 if (!timedOut.result.summary.includes('unreachable')) fail(`the summary keeps the finding: ${JSON.stringify(timedOut.result)}`);
 
 // answered: the outcome stays `flagged` and the answer is logged
@@ -948,14 +935,14 @@ script.timeoutAsks.clear();
 script.beforeAsk = null;
 asks.length = 0;
 script.answer = () => ({ choice: 'investigate', reason: 'look at it today' });
-const answered = (await runAsync('steward-x-list', {}));
+const answered = (await runAsync('steward-board-grooming', {}));
 same(answered.result.outcome, 'flagged', 'an answered flag');
-same(rowsOf('steward-x-list').slice(3), ['flagged', 'flag-answered:investigate'], 'log rows of an answered flag (the thread was saved on the first run; this run continues it and saves nothing)');
+same(rowsOf('steward-board-grooming').slice(3), ['flagged', 'flag-answered:investigate'], 'log rows of an answered flag (the thread was saved on the first run; this run continues it and saves nothing)');
 
 // healthy: no question at all
 asks.length = 0;
 script.reply = () => 'HEALTHY';
-same((await runAsync('steward-x-list', {})).result.outcome, 'healthy', 'a healthy run');
+same((await runAsync('steward-board-grooming', {})).result.outcome, 'healthy', 'a healthy run');
 same(asks.length, 0, 'a healthy run asks nothing');
 
 // the Coordinator thread is told first: the notice for the card went out before the card, with the steward's name, once per ask
@@ -964,22 +951,22 @@ script.answer = () => 'ack';
 asks.length = 0;
 const sentBefore = sends().length;
 script.beforeAsk = () => { script.noticesAtAsk = sends().slice(sentBefore).length; };
-await runAsync('steward-x-list', {});
+await runAsync('steward-board-grooming', {});
 script.beforeAsk = null;
 same(script.noticesAtAsk, 1, 'one notice was already sent when the card opened');
 const askNotice = sends().slice(sentBefore)[0];
-if (!askNotice.stdin.includes('steward-x-list') || !askNotice.stdin.includes('"steward-flag"')) fail(`the ask notice: ${askNotice.stdin}`);
+if (!askNotice.stdin.includes('steward-board-grooming') || !askNotice.stdin.includes('"steward-flag"')) fail(`the ask notice: ${askNotice.stdin}`);
 same(askNotice.args, ['thread', 'send', 'coord-thread', '-'], 'the notice goes to the Coordinator thread, message on stdin');
 
 // a routine end sends nothing; a failed end is told once
 script.reply = () => 'HEALTHY';
 const quietBefore = sends().length;
-await runAsync('steward-x-list', {});
+await runAsync('steward-board-grooming', {});
 same(sends().length, quietBefore, 'a healthy run notifies nobody');
 script.reply = () => 'the list is unreachable since 03:00';
 script.fails = (name) => (name === 'run-steward' || name === 'run-steward-new-thread' ? 'the agent turn timed out' : null);
 const failBefore = sends().length;
-const failed = await runAsync('steward-x-list', {});
+const failed = await runAsync('steward-board-grooming', {});
 script.fails = () => null;
 same(failed.result.outcome, 'failed', 'a failed turn ends failed');
 const failedNotices = sends().slice(failBefore).filter((x) => x.stdin.includes('ended: failed'));
@@ -989,7 +976,7 @@ const savedThread = process.env.AGENT_COORDINATOR_THREAD_ID;
 delete process.env.AGENT_COORDINATOR_THREAD_ID;
 asks.length = 0;
 const noThreadBefore = sends().length;
-await runAsync('steward-x-list', {});
+await runAsync('steward-board-grooming', {});
 process.env.AGENT_COORDINATOR_THREAD_ID = savedThread;
 same(sends().length, noThreadBefore, 'nothing is sent with no thread id');
 if (!asks[0].opts.title.startsWith('NOT NOTIFIED')) fail(`the card must say it was not notified: ${asks[0].opts.title}`);
@@ -1071,18 +1058,15 @@ const cases = {
     same(run1.calls.map((c) => c.name), ['run-steward'], 'the turn ran');
     same(rowsOf('thread-saved', K).length, 0, 'the save failed, so no thread-saved row');
   },
-  // steward-x-list-audit shares the thread (and key) of steward-x-list: the row carries the key, not the workflow name. Sundays only, so the weekday is fixed here.
+  // steward-board-gaps shares the thread (and key) of steward-board-grooming: the row carries the key, not the workflow name.
   async sharedKeyRowCarriesTheKey() {
     fs.rmSync(threadsFile, { force: true });
-    const realGetDay = Date.prototype.getDay;
-    Date.prototype.getDay = function () { return 0; };
-    let run1;
-    try { run1 = await runAsync('steward-x-list-audit', {}); } finally { Date.prototype.getDay = realGetDay; }
-    same(run1.calls.map((c) => c.name), ['run-steward'], 'the audit ran its turn (it is not skipped on a Sunday)');
-    const id = saved()['steward-x-list'];
+    const run1 = await runAsync('steward-board-gaps', {});
+    same(run1.calls.map((c) => c.name), ['run-steward'], 'the review-gaps steward ran its turn');
+    const id = saved()['steward-board-grooming'];
     if (!id) fail(`the shared key got no thread: ${JSON.stringify(saved())}`);
-    const rows = rowsOf('thread-saved', 'steward-x-list');
-    same(rows.map((r) => [r.workflow, r.threadId]), [['steward-x-list-audit', id]], 'the row names the shared key and the audit workflow');
+    const rows = rowsOf('thread-saved', 'steward-board-grooming');
+    same(rows.map((r) => [r.workflow, r.threadId]), [['steward-board-gaps', id]], 'the row names the shared key and the workflow that ran');
   },
   // every row of a run is written inside a journaled step: a resumed run (T3 replays the body, but does not re-run a finished step) then writes no second row.
   // The stand-in has no replay, so this reads where each row is written, the way test_ask_owner.py does for askOwner.
@@ -1139,12 +1123,12 @@ class SeatModelsFile(unittest.TestCase):
         self.assertEqual([r["name"] for r in reviewers], ["opus", "neon"])
         for r in reviewers:
             self.assert_selection(f"reviewers.{r['name']}", r)
-        self.assertEqual((reviewers[0]["model"], reviewers[0]["options"]), ("claude-opus-5-5", [{"id": "effort", "value": "medium"}]))
+        self.assertEqual((reviewers[0]["model"], reviewers[0]["options"]), ("claude-opus-5-6", [{"id": "effort", "value": "medium"}]))
         self.assertEqual((reviewers[1]["model"], reviewers[1]["options"]), ("gemini-4-neon", [{"id": "thought_level", "value": "medium"}]))
 
     def test_seats_follow_the_seat_table(self):
         m = self.models
-        self.assertEqual((m["coordinator"]["instanceId"], m["coordinator"]["model"], m["coordinator"]["options"]), ("claudeAgent", "claude-opus-5-5", [{"id": "effort", "value": "medium"}]))
+        self.assertEqual((m["coordinator"]["instanceId"], m["coordinator"]["model"], m["coordinator"]["options"]), ("claudeAgent", "claude-opus-5-6", [{"id": "effort", "value": "medium"}]))
         self.assertNotIn("planner", m)
         self.assertEqual((m["lead"]["model"], m["lead"]["options"]), ("claude-sonnet-5-5", [{"id": "effort", "value": "high"}]))
         for seat in ("builder", "scout"):
@@ -1161,7 +1145,7 @@ class SeatModelsFile(unittest.TestCase):
 STEWARD_SCOUT_DISPATCH = r"""
 runScenario(async () => {
 const expected = process.argv[6];
-const run = await runAsync('steward-x-list', {});
+const run = await runAsync('steward-board-grooming', {});
 same(run.calls.map((c) => c.name), ['run-steward'], 'one agent call: the steward');
 same(run.calls[0].opts.model, modelOf(seatModels.scout), 'the steward runs on the scout seat entry from the seat file');
 same(run.calls[0].opts.model.instanceId, expected, 'the steward dispatches on the instance the scout entry names');
@@ -1172,7 +1156,7 @@ console.log(JSON.stringify({ ok: true }));
 
 STEWARD_SCOUT_REFUSAL = r"""
 runScenario(async () => {
-const run = await runAsync('steward-x-list', {});
+const run = await runAsync('steward-board-grooming', {});
 same(run.result.outcome, 'config-failed', 'a scout on a retired instance refuses the seat table');
 same(run.calls.length, 0, 'no steward runs when the table is refused');
 console.log(JSON.stringify({ summary: run.result.summary }));
@@ -1206,7 +1190,7 @@ class T3WorkflowsTests(unittest.TestCase):
                 refused = run_harness("steward-scout-refusal", STEWARD_SCOUT_REFUSAL, models=path)
                 self.assertIn(f"scout points to {instance}, which is not a known instance", refused["summary"])
 
-    def test_stewards_are_the_four_requested_each_on_a_durable_thread(self):
+    def test_stewards_are_the_requested_ones_each_on_a_durable_thread(self):
         data = run_harness("stewards", STEWARDS)
         self.assertEqual(data["names"], sorted((*EXPECTED_STEWARDS, *OMARCHY_STEWARDS, *LINK_RENEW, "watchdog-hourly")))
         for name, trigger in {**EXPECTED_STEWARDS, **OMARCHY_STEWARDS}.items():
@@ -1261,8 +1245,8 @@ class T3WorkflowsTests(unittest.TestCase):
         text = APPROVALS.read_text(encoding="utf-8")
         names = re.findall(r"^  ([a-z0-9-]+):\s*$", text, re.M)
         self.assertEqual(sorted(names), sorted((*EXPECTED_SCHEDULED, *EXPECTED_SYSTEMD_TIMERS, *EXPECTED_K8S_CRONJOBS, *EXPECTED_T3_TASKS, *EXPECTED_T3_REMINDERS, *OMARCHY_T3_RECURRING)))
-        # every row is on except agent-events, whose timer was retired on 2026-12-22 (docs/agent-kit-frozen.md), and the two x-list schedules, stopped on 2026-12-23; landing-log-copy waits for the owner's yes
-        off = ("agent-events", "landing-log-copy", "steward-x-list", "steward-x-list-audit")
+        # every row is on except agent-events, whose timer was retired on 2026-12-22 (docs/agent-kit-frozen.md); landing-log-copy waits for the owner's yes
+        off = ("agent-events", "landing-log-copy")
         self.assertEqual(text.count("    enabled: false\n"), len(off))
         self.assertEqual(text.count("    enabled: true\n"), len(names) - len(off))
         blocks = {n: re.search(r"^  %s:\n((?:    .*\n)+)" % re.escape(n), text, re.M).group(1) for n in names}
@@ -1285,12 +1269,12 @@ class T3WorkflowsTests(unittest.TestCase):
             self.assertRegex(text, r"  %s:\n    kind: systemd-user-timer\n" % name)
         for name in EXPECTED_SYSTEM_TIMERS:
             self.assertRegex(text, r"  %s:\n    kind: systemd-timer\n" % name)
-        # four original schedules (x-list, retro, board-grooming, the watchdog) were approved on 2026-12-02 and token-efficiency a day later;
-        # the other eight rows came with the Phase 4 Intent (the cutover of the shared stewards to the pod, the link renewal)
-        self.assertEqual(text.count('    approved_by: michael\n    approved_at: "2026-12-02"\n'), 3)
+        # three original schedules (retro, board-grooming, the watchdog) were approved on 2026-12-02 and token-efficiency a day later;
+        # the other five rows came with the Phase 4 Intent (the cutover of the shared stewards to the pod, the link renewal)
+        self.assertEqual(text.count('    approved_by: michael\n    approved_at: "2026-12-02"\n'), 2)
         # the watchdog was approved hourly on 2026-12-02 and Michael changed it to every 10 minutes on 2026-12-06
         self.assertIn('    schedule: "every 10 minutes"\n    enabled: true\n    hosts: [omarchy, agent-host]\n    approved_by: michael\n    approved_at: "2026-12-06"\n', re.search(r"^  watchdog-hourly:\n((?:    .*\n)+)", text, re.M).group(1))
-        self.assertEqual(text.count("Phase 4 Intent, shartifacts ca78dc4c37b773e42e416476"), len(EXPECTED_SCHEDULED) - 5 - len(OMARCHY_STEWARDS) - 1)   # minus 1: coordinator-clear came with ask 1515, not the Phase 4 Intent
+        self.assertEqual(text.count("Phase 4 Intent, shartifacts ca78dc4c37b773e42e416476"), len(EXPECTED_SCHEDULED) - 4 - len(OMARCHY_STEWARDS) - 1)   # minus 1: coordinator-clear came with ask 1515, not the Phase 4 Intent
         # coordinator-clear (S5): every 12 hours, omarchy only, approved by Michael on ask 1515 (2026-12-09); on when the PR is applied
         clear = re.search(r"^  coordinator-clear:\n((?:    .*\n)+)", text, re.M).group(1)
         self.assertTrue(clear.startswith('    kind: t3-workflow\n    schedule: "every 12 hours (daily 03:00, 15:00 America/Los_Angeles)"\n    enabled: true\n    hosts: [omarchy]\n    approved_by: "michael (ask 1515, reliability design)"\n    approved_at: "2026-12-09"\n'), clear)
@@ -1298,7 +1282,7 @@ class T3WorkflowsTests(unittest.TestCase):
         for name in (*EXPECTED_STEWARDS, *LINK_RENEW):
             entry = re.search(r"^  %s:\n((?:    .*\n)+)" % name, text, re.M).group(1)
             self.assertIn("    hosts: [agent-host]\n", entry, name)
-        for name in OMARCHY_STEWARDS:   # pinned to omarchy: the T3 database and the session records are there
+        for name in OMARCHY_STEWARDS:   # pinned to omarchy: the T3 database is there
             entry = re.search(r"^  %s:\n((?:    .*\n)+)" % name, text, re.M).group(1)
             self.assertTrue(entry.startswith('    kind: t3-workflow\n    schedule: "daily 04:00"\n    enabled: true\n    hosts: [omarchy]\n    approved_by: michael\n    approved_at: "2026-12-08"\n'), name)
         self.assertIn("    hosts: [omarchy, agent-host]\n", re.search(r"^  watchdog-hourly:\n((?:    .*\n)+)", text, re.M).group(1))

@@ -260,7 +260,7 @@ After T3 shortens a thread's history, the same script prints the top of its firs
 
 **Measure.** Refusals per kind and tool: `jq -r 'select(.rule == "caller-limits") | [.action, .caller, .tool] | @tsv' ~/.local/state/agent-harness/guard.jsonl | sort | uniq -c`. A `record-unreadable` line means a thread nobody knows yet met a record that cannot be read. The watchdog tells the Coordinator within ten minutes, once for as long as it lasts, on the machines its row in `schedule-approvals.yaml` names.
 
-**Way back, one command.** `touch ~/.config/agent-harness/caller-limits.off` in a plain terminal. From the next tool call this check is off in both apps, in running threads too; every other check stays on. It needs no apply, no T3 and no readable record. Read-only threads and the homelab chat then have no list, and a homelab chat call waits for a person's approval. Remove the file to put the check back.
+**Way back, one command.** `touch ~/.config/agent-harness/caller-limits.off` in a plain terminal. From the next tool call this check is off in both apps, in running threads too; every other check stays on. It needs no apply, no T3 and no readable record. Read-only threads and the homelab chat then have no list, and a homelab chat call waits for a person's approval. Remove the file to put the check back. Only a person makes or removes it: [the checks protect their own files](#the-checks-protect-their-own-files), and the ten-minute look sends one message when the file is still there at its second look, also when you made it.
 
 **To take it out for good,** switch off, apply, then revert, apply. Set `CALLER_LIMITS=false` in `dot_claude/modify_settings.json.tmpl` and apply on every computer: that takes this check, the reminder, the Stop hook for running jobs, the five denied tools and the advisor value out of `~/.claude/settings.json` and leaves every other entry. Then revert that edit together with the pull request, and apply. A revert alone leaves all five there, because the older script does not know them. In Antigravity a revert alone takes the check out.
 
@@ -302,14 +302,9 @@ One is enough to look again at the core limit of the agent sessions (`agent-limi
 
 **When every agent command is refused.** Run these in a plain terminal, which no agent app started and no check judges.
 
-1. Take the change back. COMMIT is the change as it sits on main; `git -C ~/.local/share/chezmoi log --first-parent --oneline -20` lists the newest ones. A change that landed in a batch (`Land #A, #B`) has its own commit inside it, `Compose #A` with the pull request's number: `git -C ~/.local/share/chezmoi log --oneline -1 --grep='^Compose #A$'` finds it. Reverting `Land` takes the whole batch back.
-
-   ```sh
-   git -C ~/.local/share/chezmoi revert --no-edit -m 1 COMMIT && chezmoi apply --force ~/.local/share/agent-harness/hooks ~/.claude/settings.json ~/.codex/hooks.json ~/.cursor/hooks ~/.pi/agent/extensions/refuse-pattern-kill ~/.pi/agent/extensions/browse-only ~/90_codex_hook_trust.sh
-   ```
-
-   On a personal computer add ` ~/.gemini/config/hooks.json ~/.pi/agent/extensions/shartifact-vouch`. The path `~/90_codex_hook_trust.sh` makes Codex trust its entry again. After reverting the change that brought these limits, Codex keeps the new limits in `~/.codex/hooks.json`: the older script keeps an entry it finds, and that does no harm.
-   The revert is local: send it to main as a pull request, or `dotfiles-apply` refuses to move this checkout. A pod applies only when it starts, so it gets the revert from main with a restart.
+1. Take the change back: a revert as a pull request, repaired by hand where later changes touch the same files. When agents cannot work, step 2 is the quick way: do it first, and an agent can then prepare the pull request.
+   A change that landed in a batch (`Land #A, #B`) has its own commit inside it, `Compose #A` with the pull request's number: `git -C ~/.local/share/chezmoi log --oneline -1 --grep='^Compose #A$'` finds it. Reverting `Land` takes the whole batch back. The time limits came with #2195; #2256 and #2271 changed the same files after it.
+   Once the revert is on main, bring each computer up to it. If step 2 was used, run its last command then, because an ordinary apply stops at the moved files. A pod applies only when it starts, so it gets the revert with a restart. After reverting the change that brought these limits, Codex keeps the new limits in `~/.codex/hooks.json`: the older script keeps an entry it finds, and that does no harm.
 2. If commands still hang after that, the computer is slow and not the change: Claude Code waits on every command, for up to ten minutes with the old settings, and Codex refuses after 45 s. Stop the checks until it is repaired. This also works on its own, on every computer and in a pod:
 
    ```sh
@@ -336,16 +331,11 @@ An agent must not change the files of the safety checks: the checks themselves, 
 
 **The ten-minute look** (`check-files.timer`, on the personal desktop only, no model) is for what the check does not catch. When one of these files is not what chezmoi wrote, twice in a row, it sends one message to the Coordinator thread with the file and the command that puts it back. When it could not check twice in a row, the message says that instead. When its own script or the whole hooks folder is gone, the copy in the dotfiles folder does the look, so that loss is told too. It does not see a file chezmoi does not manage (a compiled copy, `~/.claude/settings.local.json`), a check that was changed in the dotfiles folder and then applied, nor its own script changed so that it ends without a look. One false alarm is known: a person changes one of these files while a newer version waits to be applied. Look by hand: `python3 ~/.local/share/agent-harness/hooks/check_files_watch.py --show`. Stop it: `enabled: false` in the `check-files` row of `schedule-approvals.yaml`, and an apply.
 
-**The way back.** One command, in a plain terminal, on each computer:
+**The way back** is a revert as a pull request, repaired by hand where later changes touch the same files.
 
-```sh
-git -C ~/.local/share/chezmoi revert --no-edit -m 1 "$(git -C ~/.local/share/chezmoi log -1 --format=%H --grep='^Compose #2256$' --grep='^fix: the browse-only check judges the file a command writes, not the files it names (#2256)$')" && chezmoi apply --force ~/.local/share/agent-harness/hooks
-```
-
-- The checks of before are back at once. The ten-minute look stops its own timer at its next start.
-- The revert is local: send it to main as a pull request, or `dotfiles-apply` refuses to move this checkout.
-- If the revert stops at a conflict, nothing installed has changed. Run `git -C ~/.local/share/chezmoi revert --abort` and make the revert as a pull request in another folder.
-- `check_files*` in the hooks folder and the timer's two unit files stay behind and do nothing.
+- Revert "the check of what each thread may use has its files protected too" first, then #2256. In the other order the revert stops at a conflict.
+- Repair by hand: where git stops, keep what later changes added and take out only what #2256 added. In `tests/support/hooks_render.py` keep what renders `guard_deadline.py` and take out what renders `check_files.json`; take the line that copies `check_files.py` out of `tests/caller-limits/test_caller_limits.py`; leave `tests/golden-effects/work-mac.jsonl` as it is on main.
+- Once it is on main and applied, the checks of before are back, and the ten-minute look stops its own timer at its next start. `check_files*` in the hooks folder and the timer's two unit files stay behind and do nothing.
 
 **After a plain `chezmoi apply PATH`, and after the first install of this change when it takes only some paths,** the timer is still off. On the personal desktop, start it with `systemctl --user daemon-reload && systemctl --user enable --now check-files.timer`. See that it is on, and when it looks next, with `systemctl --user list-timers check-files.timer`.
 
@@ -451,7 +441,8 @@ use{{ else }}--ask`. After approval use{{ end }} `change brief intent.json`.
 See the [change contract](change/CONTRACT.md) for the PR fields, `land --batch`,
 exceptions, receipts and rollback.
 
-`land` checks for unread comments at load and immediately before merge.
+{{ if eq .profile "personal" }}`change review` shows the owner's unread comments when it starts.
+{{ end }}`land` checks for unread comments at load and immediately before merge.
 Run `comment-sync check --pr OWNER/REPO#N`, read and answer the comments,
 then run `comment-sync ack --pr OWNER/REPO#N` and retry. Other tools no longer
 inject comments or check them at write time. Artifact review stays on.

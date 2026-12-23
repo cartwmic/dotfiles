@@ -48,7 +48,6 @@ ALLOWLIST = {
     "dot_local/bin/executable_heavy-gate": "a comment only",
     "dot_local/share/agent-harness/hooks/caller_limits.py": "the reminder after a shortened history names the Coordinator's hand-over (STATE.md); runs no coordinator code",
     "dot_t3/workflows/watchdog.ts": "the personal watchdog reads the Coordinator hand-over (STATE.md) to suppress parked threads",
-    "dot_t3/workflows/stewards.ts": "the two x-list stewards run tools/x-list from the coordinator checkout on the agent-host pod; the tool has no other home yet",
     "dot_local/share/agent-harness/rules/seats/coordinator.md": "source of the personal playbook that names its own hand-over note",
     "dot_local/share/agent-harness/seats/coordinator.md": "the Coordinator's own seat playbook; it names the Coordinator's hand-over note in its workspace (S5), which is personal by design and off the work profile",
     "dot_t3/workflows/coordinator-clear.ts": "the personal Coordinator's scheduled context clear (S5); it runs on omarchy only and is kept off the work profile",

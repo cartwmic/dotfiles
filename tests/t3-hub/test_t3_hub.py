@@ -65,8 +65,9 @@ WORKER_SEATS = ("builder", "planner", "reviewer", "computer", "scout")
 
 
 def with_window(data):
-    """data without the retired set-ups, with the autoCompactWindow added to claudeAgent's config (appended last, the way the script does) and idleCompaction set."""
+    """data without the retired set-ups, with the autoCompactWindow added to claudeAgent's config (appended last, the way the script does), idleCompaction set and Opus 5.6 as the default model."""
     out = json.loads(json.dumps(data))
+    out["defaultModelSelection"]["model"] = "claude-opus-5-6"
     for i in RETIRED_CLAUDE:
         out.get("providerInstances", {}).pop(i, None)
     for i, w in WINDOWS.items():
@@ -478,6 +479,16 @@ class LinuxSettingsTest(unittest.TestCase):
         off = json.loads(FIXTURE)
         off["workflowsEnabled"] = False
         self.assertIs(json.loads(run_script(script, json.dumps(off)))["workflowsEnabled"], True)
+
+    def test_a_new_thread_starts_on_opus_5_6_unless_another_model_was_picked_in_t3(self):
+        script, _ = self.render()
+        self.assertEqual(json.loads(run_script(script, FIXTURE))["defaultModelSelection"], {"instanceId": "claudeAgent", "model": "claude-opus-5-6"})
+        for picked in ({"instanceId": "codex", "model": "gpt-6"}, {"instanceId": "claudeAgent", "model": "claude-sonnet-5-5"}, {"instanceId": "claude-hub", "model": "claude-opus-5-5"}, None):
+            doc = json.loads(FIXTURE)
+            doc.pop("defaultModelSelection")
+            if picked:
+                doc["defaultModelSelection"] = picked
+            self.assertEqual(json.loads(run_script(script, json.dumps(doc))).get("defaultModelSelection"), picked)
 
     def reordered(self, script, **edit):
         """The script's own output as T3 would rewrite it: other key order and indent, same data. edit sets top-level keys first."""
