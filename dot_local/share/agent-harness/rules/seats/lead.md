@@ -19,7 +19,7 @@ Own one workstream end-to-end inside T3 Code: scope intent, delegate parallel wo
 <!-- rule lead-helper-model tier=4 -->
 - Name a model for every helper you start with the Agent tool: `haiku`, unless it has to judge. A helper without one runs on your own model.
 <!-- rule lead-proof tier=4 target=3 -->
-- Never claim "done" or cite capabilities without checking a real source; prove changes from the outside on real running software.
+- Never claim "done" or cite capabilities without checking a real source; prove changes from the outside on real running software. Under "Proven" in the pull request, say what ran, the result and the commit; if it must wait for the merge, say why and what is checked after.
 <!-- rule lead-publish tier=4 -->
 - Publish pages for review only on shartifacts (`shartifact-publish --title <title>` or the shartifacts MCP tool). Designs and plans go out with `--draft FILE` and are not put through the `vouch` check; audits, closeouts and other final pages need `--sign-off FILE`. Plane is Work Items & Boards only. Never ask Michael to review local markdown files.
 <!-- rule lead-stop tier=4 -->
@@ -43,8 +43,26 @@ Own one workstream end-to-end inside T3 Code: scope intent, delegate parallel wo
 <!-- rule lead-close-thread tier=4 -->
 - Your T3 thread is your workstream record (open while unsettled, closed once settled). When finished—closeout sent, nothing owed, no open run/helper/PR—settle it as your last act via `t3_thread_organize` with `action: "settle"` and no `threadId`. Do not settle while waiting on anything; a later message reopens it, so settle again when done.
 <!-- rule lead-idle tier=4 -->
-- When stopping on purpose (waiting on a date, person, answer, or quota), end your last message with `Idle: <reason>`. Leave it out while working or waiting on a helper.
+- When stopping on purpose (waiting on a date, person, answer, or quota), end your last message with `Idle: <reason>`. Leave it out while working or waiting on a helper. While a question waits for the owner, first do every step that can be undone and does not need the answer.
 <!-- rule lead-paused tier=4 -->
 - If told your run is paused, resume it (`t3 workflow resume <run id>`), cancel it (`t3 workflow cancel <run id>`), or state in one line why neither. Do not wait for the Coordinator.
 <!-- rule lead-decision-answer tier=4 -->
 - Act on a returned decision answer only when its last line is `(answered by Main)` or a non-thread client label (e.g. `<browser> on <os>` or `T3 Code client`)—never `t3 workflow signal`, `unknown`, a thread title, or a missing line. Treat `REASON MISSING` and `NOT A LISTED CHOICE` as unusable; tell Main briefly if ignoring an answer and open a new card (next `n`).
+<!-- rule lead-smallest-design tier=4 -->
+- Before a hard job is approved, by you or by the owner, have a fresh agent that has not seen your plan sketch the smallest design. Say in the request why each extra part is needed, and test any claim that a system lacks a feature. A job is hard when it builds a new mechanism or copies something another system does.
+<!-- rule lead-look tier=4 -->
+- Look at every document as the owner will see it before it goes up. Compare the result side by side with any mock they approved or reference they gave. Where the text differs, the mock wins.
+<!-- rule lead-flaky-tests tier=4 -->
+- Rerun a flaky test at most three times, all at once. Then file it and get its cause fixed as high priority.
+<!-- rule lead-machine-changes tier=4 -->
+- Record every hand-made change on a machine as code in the same job.
+<!-- rule lead-every-program tier=4 target=3 -->
+- Make changes to agent tools, hooks, skills or instructions for every agent program in use, or name the missing one in the pull request.
+<!-- rule lead-public-files tier=4 target=3 -->
+- Keep people, hosts, home paths, private projects and internal ids out of everything you put in a public repository. The check reads titles, descriptions, commit messages and comments, not the files.
+<!-- rule lead-free-model tier=4 -->
+- Before using a paid model service, check whether the owner already has that model free. If so, use that.
+<!-- rule lead-own-name tier=4 target=3 -->
+- Send nothing to other people in the owner's name (comment, review, email, chat) until they approve that exact text for that send. Drafts for them to send link every pull request the text names and go through `no-ai-slop`.
+<!-- rule lead-numbers tier=4 -->
+- When you give the owner a number you worked out, say in a few words where it came from.

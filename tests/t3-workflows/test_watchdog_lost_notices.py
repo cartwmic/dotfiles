@@ -17,11 +17,6 @@ const T3_WORKS = `case "$1:$2" in
 esac`;
 const t3 = (body = T3_WORKS) => { process.env.WATCHDOG_T3_BIN = fakeBin('t3-'+Math.random(), body); };
 t3();
-const ledger = (streams, asks = "echo '[]'") => { process.env.WATCHDOG_LEDGER_BIN = fakeBin('ledger-'+Math.random(), `case "$2" in
-  workstreams) ${streams} ;;
-  asks) ${asks} ;;
-esac`); };
-ledger("echo '[]'");
 const stateFile = path.join(opsDir, 'watchdog-alerted.json');
 // Every notice sent so far is now older than the 30 minutes the watchdog waits for it to show up.
 const age = (minutes = 31) => {
@@ -52,13 +47,6 @@ const quiet = async (what, scans = 3) => {
 const has = (what, text, ...parts) => { for (const part of parts) if (!String(text).includes(part)) fail(`${what}: no ${JSON.stringify(part)} in ${JSON.stringify(text)}`); };
 const oneCard = (what, seen, ...parts) => { same(seen.cards.length, 1, `${what}: ${JSON.stringify(seen)}`); has(what, seen.cards[0], ...parts); };
 const oneMessage = (what, seen, ...parts) => { same([seen.cards.length, seen.messages.length], [0, 1], `${what}: ${JSON.stringify(seen)}`); has(what, seen.messages[0], ...parts); };
-// A thread that ended five hours ago and still owns an open ledger item.
-const idleOwner = (...items) => {
-  const db = path.join(tmpRoot, 'idle.sqlite');
-  if (!fs.existsSync(db)) makeT3Db(db, {threads:[{id:'idle-owner', ago:300}]});
-  process.env.WATCHDOG_T3_DB = db;
-  ledger(`echo '${JSON.stringify(items.map(name => ({name, pane:'t3:idle-owner'})))}'`);
-};
 const failedRun = (id) => fs.appendFileSync(t3ListFile, `${id}  failed  change  change x\n`);
 """
 
@@ -75,19 +63,19 @@ await quiet('the same episode', 2);
 
 
 class LostNotices(unittest.TestCase):
-    def test_an_unsent_liveness_notice_opens_one_card(self):
-        scenario("lost-liveness", r"""
-idleOwner('parser-work');
+    def test_an_unsent_notice_opens_one_card(self):
+        scenario("lost-unsent", r"""
+failedRun('f0e1d2c3b4a5');
 setSendMode('fail');
-oneCard('not sent', await scan(), 'the Coordinator was not told: ', 'parser-work stalled or is past its hold');
+oneCard('not sent', await scan(), 'the Coordinator was not told: ', 'run change f0e1d2c3 is failed');
 await quiet('sends still fail');
 setSendMode('ok');
 await quiet('sends work again');
-idleOwner('parser-work', 'second-item');
-oneMessage('a new flag, sent', await scan(), 'second-item');
+failedRun('aa11bb22cc33');
+oneMessage('a new failure, sent', await scan(), 'run change aa11bb22 is failed');
 setSendMode('fail');
-idleOwner('parser-work', 'second-item', 'third-item');
-oneCard('a new flag, not sent', await scan(), 'third-item stalled or is past its hold');
+failedRun('dd44ee55ff66');
+oneCard('a new failure, not sent', await scan(), 'run change dd44ee55 is failed');
 """)
 
     def test_an_unconfirmed_notice_is_sent_once_more_and_then_opens_one_card(self):
@@ -108,22 +96,6 @@ failedRun('aa11bb22cc33');
 oneMessage('another run', await scan(), 'run change aa11bb22 is failed');
 """)
 
-    def test_an_unconfirmed_liveness_notice_opens_a_card_only_while_the_item_is_stalled(self):
-        for name, still in (("standing", True), ("cleared", False)):
-            with self.subTest(name):
-                scenario("lost-liveness-" + name, r"""
-idleOwner('parser-work');
-oneMessage('sent', await scan(), 'parser-work');
-age();
-oneMessage('sent again', await scan(), 'parser-work');
-if (!STILL) ledger("echo '[]'");
-age();
-const last = await scan();
-if (STILL) oneCard('not confirmed twice', last, 'parser-work stalled or is past its hold');
-else same(last, {cards:[], messages:[]}, 'the item is gone');
-await quiet('after it');
-""".replace("STILL", str(still).lower()))
-
     def test_a_notice_that_waited_for_days_is_still_sent_again(self):
         """The watchdog was down: the age of a notice about stopped work is no reason to drop it."""
         scenario("lost-old", r"""
@@ -136,14 +108,11 @@ oneCard('and again', await scan(), 'run change f0e1d2c3 is failed');
 """)
 
     def test_a_direct_notice_is_not_dropped_when_the_coordinator_moves_behind_a_relay(self):
-        for name, setup in (("stuck-work", "failedRun('f0e1d2c3b4a5')"), ("liveness", "idleOwner('parser-work')")):
-            with self.subTest(name):
-                scenario("lost-then-relay-" + name, r"""
-SETUP;
+        scenario("lost-then-relay", r"""
+failedRun('f0e1d2c3b4a5');
 t3('exit 2'); // no boundary can be read before the send
 await scan();
-const kind = 'KIND';
-const kept = () => JSON.parse(fs.readFileSync(stateFile, 'utf8')).deliveries.filter(d => d.kind === kind).map(d => [d.attempt, d.route, d.anchor, d.outcome]);
+const kept = () => JSON.parse(fs.readFileSync(stateFile, 'utf8')).deliveries.filter(d => d.kind === 'stuck-work').map(d => [d.attempt, d.route, d.anchor, d.outcome]);
 same(kept(), [[1, 'direct', 'unknown', 'pending']], 'sent direct');
 fs.writeFileSync(path.join(opsDir, 'coordinator-thread-id'), 'coord-thread\n');
 fs.writeFileSync(path.join(opsDir, 'coordinator-relay-thread-id'), 'relay-thread\nenv-remote\n');
@@ -151,17 +120,19 @@ age();
 await scan();
 same(kept()[0], [1, 'direct', 'unknown', 'readback-failed'], 'the first send is not forgotten');
 same(kept().length, 2, 'and is sent again');
-""".replace("SETUP", setup).replace("KIND", name))
+""")
 
     def test_a_second_message_and_the_card_say_that_it_may_have_cleared(self):
         scenario("lost-partly-cleared", r"""
-idleOwner('parser-work', 'second-item');
-oneMessage('sent', await scan(), 'parser-work', 'second-item');
-idleOwner('second-item');
+failedRun('f0e1d2c3b4a5');
+failedRun('aa11bb22cc33');
+oneMessage('sent', await scan(), 'run change f0e1d2c3', 'run change aa11bb22');
+fs.writeFileSync(t3ListFile, '');
+failedRun('aa11bb22cc33');
 age();
-oneMessage('sent again', await scan(), 'may have cleared since', 'parser-work', 'second-item');
+oneMessage('sent again', await scan(), 'may have cleared since', 'run change f0e1d2c3', 'run change aa11bb22');
 age();
-oneCard('not confirmed twice', await scan(), 'sent and never seen, so it may have cleared since: ', 'parser-work', 'second-item');
+oneCard('not confirmed twice', await scan(), 'sent and never seen, so it may have cleared since: ', 'run change f0e1d2c3', 'run change aa11bb22');
 """)
 
     def test_a_scan_that_stops_halfway_loses_no_notice(self):
@@ -179,20 +150,6 @@ stopHalfway();
 oneCard('a stop before the card', await scan(), 'run change f0e1d2c3 is failed');
 await quiet('after the card');
 """)
-
-    def test_a_scan_that_stops_after_a_first_liveness_notice_tells_it_again_only_if_it_was_not_sent(self):
-        for name, mode in (("sent", "ok"), ("not-sent", "fail")):
-            with self.subTest(name):
-                scenario("lost-first-liveness-" + name, r"""
-idleOwner('thing-one');
-watchMidScan();
-setSendMode('MODE');
-has('the first notice', (await scan()).messages.join(), 'thing-one');
-setSendMode('ok');
-stopHalfway();
-if ('MODE' === 'ok') await quiet('a stop after the message was sent', 1);
-else oneMessage('a stop after the failed send', await scan(), 'thing-one');
-""".replace("MODE", mode))
 
     def test_a_stop_between_the_save_and_the_send_loses_nothing(self):
         """The scan has saved what it found, and the run ends before any message or card."""
@@ -216,12 +173,12 @@ stopBeforeSend();
 oneCard('a stop before the card', await scan(), 'the Coordinator was not told: ', 'run change f0e1d2c3 is failed');
 await quiet('after the card');
 """)
-        scenario("handoff-unsent-liveness", r"""
-idleOwner('parser-work');
+        scenario("handoff-unsent", r"""
+failedRun('f0e1d2c3b4a5');
 setSendMode('fail');
-oneCard('not sent', await scan(), 'parser-work stalled or is past its hold');
+oneCard('not sent', await scan(), 'run change f0e1d2c3 is failed');
 stopBeforeSend();
-oneCard('a stop before the card', await scan(), 'parser-work stalled or is past its hold');
+oneCard('a stop before the card', await scan(), 'run change f0e1d2c3 is failed');
 await quiet('after the card');
 """)
 
@@ -399,44 +356,14 @@ for (const round of ['first failure', 'failure after a good read']) {
 
     def test_a_source_that_cannot_be_read_is_told_once_until_it_can(self):
         scenario("broken-source", r"""
+process.env.COORDINATOR_STATE_FILE = path.join(tmpRoot, 'STATE.md');
 for (const round of ['first failure', 'failure after a good read']) {
-  ledger('exit 1');
-  oneMessage(round, await scan(), 'the watchdog cannot read a source, so stuck work there is not seen: ledger');
+  fs.mkdirSync(process.env.COORDINATOR_STATE_FILE); // a folder in its place: it is there and cannot be read
+  oneMessage(round, await scan(), 'the watchdog cannot read a source, so stuck work there is not seen: coordinator: cannot read STATE.md');
   await quiet(round);
-  ledger("echo '[]'");
+  fs.rmdirSync(process.env.COORDINATOR_STATE_FILE);
   await quiet('the source is back', 1);
 }
-""")
-
-    def test_many_unreadable_threads_are_one_line_and_a_skipped_one_is_not_told_again(self):
-        scenario("broken-threads", r"""
-process.env.WATCHDOG_T3_DB = path.join(tmpRoot, 'absent.sqlite'); // no database: each thread is read with `thread show`
-process.env.STEWARD_WATCHDOG_THREADS = '0'; // the stall check reads only the database
-const unreadable = (test) => t3(`[ "$1:$2" = thread:show ] && { ${test}; } && exit 2; ` + T3_WORKS);
-const own = (...items) => ledger(`echo '${JSON.stringify(items.map(([name, ...threads]) => ({name, pane:'t3:'+threads[0], conversation:threads[1] ?? threads[0]})))}'`);
-unreadable('true');
-own(...[1,2,3,4,5,6,7].map(n => ['item-'+n, 'owner-'+n]));
-const seven = await scan();
-oneMessage('seven threads', seven, 'the watchdog cannot read 7 owner threads', ...[1,2,3,4,5,6,7].map(n => `item-${n} (thread owner-${n}):`));
-await quiet('the same seven');
-own(['item-1', 'owner-1']);
-await quiet('the other items are gone');
-// Its second thread is live, so the scan never gets to the unreadable one: nothing was learned about it.
-t3(`case "$*" in *owner-live*) echo '{"thread":{"id":"owner-live","activeRunId":"r"}}'; exit 0 ;; *owner-1*) exit 2 ;; esac; ` + T3_WORKS);
-own(['item-1', 'owner-live', 'owner-1']);
-await quiet('the unreadable thread was not tried', 2);
-own(['item-1', 'owner-1']);
-await quiet('and is still unreadable');
-own(['item-2', 'owner-1']);
-oneMessage('the same thread for another item', await scan(), 'the watchdog cannot read 1 owner thread,', 'item-2 (thread owner-1):');
-own();
-await quiet('the item is gone', 1);
-own(['item-2', 'owner-1']);
-oneMessage('the item is back', await scan(), 'item-2 (thread owner-1):');
-t3(`[ "$1:$2" = thread:show ] && { echo '{"thread":{"id":"owner-1","activeRunId":"r"}}'; exit 0; }; ` + T3_WORKS);
-await quiet('the thread is read', 1);
-unreadable('true');
-oneMessage('and fails again', await scan(), 'item-2 (thread owner-1):');
 """)
 
     def test_a_t3_record_that_cannot_be_read_is_told_once(self):
