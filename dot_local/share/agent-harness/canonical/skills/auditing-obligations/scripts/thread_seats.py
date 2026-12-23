@@ -1,6 +1,6 @@
 """Which T3 threads are leads, and the seat a thread's work is reported under. The one place this rule is written.
 
-Used by standing.py (the daily check) and by the token audit scripts in ~/.local/share/steward-checks/audit-1116/, which load it from here.
+Used by standing.py (the daily check).
 
 A lead is a top-level thread that an agent started, unless its first message names another seat, a schedule started it, or it runs on an instance kept
 for another job. A thread on the old `seat-lead` instance always counts. A thread that says nothing about its seat counts: one extra thread to read is

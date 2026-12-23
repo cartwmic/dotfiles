@@ -87,6 +87,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/coordinator-helper-gate/` | Render dot_pi/private_agent/extensions/coordinator-helper-gate/config.json.tmpl for both desktop profiles with the real chezmoi. |
 | `tests/coordinator-pull-main/` | The daily pull of the work coordinator checkout. |
 | `tests/coordinatord-keeper/` | `coordinatord-keeper`: parks and unparks the coordinatord container on the agent host pod. |
+| `tests/cost-reports-retired/` | The retired `session-cost` command, timer and Monday token audit: a real apply takes their files off the desktop and the agent host and leaves the collected data, a script stops the timer before its units go, and no other file names them. |
 | `tests/council/` | The council skill’s independent reviews, evidence checks and comparison of ideas. |
 | `tests/cursor/` | Cursor as a harness: `apply_harness_config.sh cursor` (MCP file, except `cursor-exclude.txt`, and skills, on both profiles), parity with the canonical files, the Shell guard, the artifact adapter hooks, the agent-check relay and `cursor-mcp-login`. |
 | `tests/decisions-scan/` | Black-box test for dot_local/bin/executable_decisions-scan with a scripted judge (DECISIONS_SCAN_JUDGE), so no model runs. |
@@ -129,7 +130,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/mcp-pins/` | MCP servers start from a pinned mise install, never through `npx` or `npm exec`. |
 | `tests/mcp-ticket-lookup/` | Black-box tests for dot_local/share/agent-harness/bin/executable_mcp-ticket-lookup. |
 | `tests/mise/` | The mise bootstrap and install tasks: the PATH an agent harness keeps from `zsh -ilc`, the chezmoi pin, the mise floor, the GitHub token, the install tasks (Rust, kubectl, Chrome, Pi, RustDesk, Spotify, uv tools) and the retired research install. |
-| `tests/mistakes-report/` | The mistakes-report's chezmoi gate (data mistakesReport.enabled, default on only on personal Linux) and the script that retires its old timer. `test_process_week.py`: the "How the process did" section on made-up rows in memory, from one machine and from two, and the installed command under a scratch home. |
+| `tests/mistakes-report/` | The mistakes-report's chezmoi gate (data mistakesReport.enabled, default on only on personal Linux) and the script that retires its old timer. `test_process_week.py`: the "How the process did" section on made-up rows in memory, from one machine and from two, and the installed command under a scratch home. `test_landing_log_timer.py`: the daily timer that copies the landing log to the agent host. |
 | `tests/native-mcp/` | Manual proof (`proof.py`) of the native MCP migration through a real Pi, with scripted model and MCP traffic. |
 | `tests/no-ai-slop/` | Behavioural runner (`run.py`) for the no-ai-slop skill: runs each case through `pi -p` and checks the output with fixed patterns. |
 | `tests/node-no-leak/` | `scripts/node-test-leak-guard.mjs`, which fails a node test that leaves state changed. |
@@ -152,6 +153,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/pr-redact/` | Black-box test for dot_local/bin/executable_pr-redact. |
 | `tests/pr-thread-reply/` | `pr-thread-reply` checks, posts and verifies comments and resolves eligible bot threads. |
 | `tests/prior-art-clone/` | Black-box tests for dot_local/bin/executable_prior-art-clone: the folder is deleted on exit, error and signal, the size cap stops a run, and only its own folder is deleted. Red controls cut each protection out of a copy; `mutate.sh` does the same to the real file, in a kgate pod. |
+| `tests/role-cost/` | `role-cost`, run as a person runs it, with a made-up T3 database and a stand-in `t3`: the shares, the roles, and each reason to stop. |
 | `tests/rules/` | Rulebook syntax, render drift and seeded proof failures. |
 | `tests/profiles/` | Profile gating: the test record of the work-profile scripts lists only what a run itself changed, and the compare names a listed file that the run did not change, every one-profile path has a row in docs/profiles.md, no Python bytecode is managed, the personal profile is decoupled from the coordinator, and the Cursor, formal-verification, shared-text and Windows rows hold. |
 | `tests/public-text-check/` | Black-box test for dot_local/bin/executable_public-text-check. |
@@ -169,7 +171,6 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/schedules-check/` | The retired schedules-check timer. |
 | `tests/seat-context/` | `seat-context`: what Claude Code loads for a seat in a folder. |
 | `tests/seed-op-connect-token/` | Seeding the Connect token (dot_local/user_scripts/executable_seed_op_connect_token.sh). |
-| `tests/session-cost/` | `session-cost`: the `sessionCost.enabled` gate, the collector and command end to end, the worker and pool sizes, and `session-cost workstreams`. |
 | `tests/session-keepalive/` | Black-box tests for dot_local/bin/executable_session-keepalive. |
 | `tests/shartifact-vouch/` | The shartifacts vouch gate (lock 3). |
 | `tests/shx/` | How an agent reaches shartifacts: the MCP entry, picture command and skill as chezmoi renders them for both profiles, the thread header, `shx-note-image`, `shx-waiting` and the core dependency gate. |
@@ -177,7 +178,6 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/spotlight-workshop/` | The Spotlight-off step for the Workshop volume, against a fake `mdutil`. |
 | `tests/ssh-probe/` | The phone `Match ... exec` reachability probe in the SSH config. |
 | `tests/steward-checks/` | TypeScript tests for the steward burn-rate and burn-check scripts. |
-| `tests/steward-checks-audit/` | The audit-1116 scripts under dot_local/share/steward-checks/audit-1116 run, on a fixture home, and print what they should. |
 | `tests/stop-running-jobs/` | The Stop hook in the builder settings (dot_local/share/agent-harness/hooks/stop_running_jobs.py) and its place in the seat file. |
 | `tests/suite-receipt/` | `suite-receipt`, which skips a suite that already passed for the same tree. |
 | `tests/support/` | Shared test helpers (`source_tree.py`, `gitcopy.py`, ...) and their own tests. |

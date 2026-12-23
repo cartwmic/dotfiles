@@ -502,7 +502,6 @@ python3 scripts/ci-par.py \
   tests/review-intent \
   tests/comment-sync \
   tests/ci-par \
-  tests/steward-checks-audit \
   tests/pr-body-check \
   tests/pi-op-shim \
   tests/cursor \
@@ -564,7 +563,7 @@ python3 scripts/ci-par.py \
   tests/hub \
   tests/ci-main-status-any-repo \
   tests/t3-pin \
-  tests/session-cost \
+  tests/cost-reports-retired \
   tests/mac-backup \
   tests/agents-register \
   tests/designing-the-smallest-version \
@@ -608,6 +607,7 @@ python3 scripts/ci-par.py \
   tests/decisions-scan \
   tests/plan-record \
   tests/recap-proof \
+  tests/role-cost \
   tests/codex-merge \
   tests/stop-running-jobs \
   tests/pi-agents-render \

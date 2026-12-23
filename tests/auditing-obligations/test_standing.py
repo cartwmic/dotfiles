@@ -31,7 +31,7 @@ def iso(dt, ms="000"):
 
 
 def stand(*args, env=None):
-    e = {**os.environ, "STANDING_SESSION_COST_BIN": "/bin/false", **(env or {})}
+    e = {**os.environ, **(env or {})}
     return subprocess.run([sys.executable, "-I", str(SCRIPT), *map(str, args)], capture_output=True, text=True, env=e, stdin=subprocess.DEVNULL)
 
 
@@ -515,22 +515,16 @@ class T(unittest.TestCase):
         info = w.inputs(0)   # t-lead has no record at all
         self.assertIn("t-lead A lead thread: read from T3 export, not the record (no record)", (Path(info["out"]) / "NOT-READ.txt").read_text())
 
-    # ---- cost ----
-    def test_the_previous_runs_cost_is_logged_once_and_a_failing_reader_changes_nothing(self):
+    def test_the_daily_check_says_nothing_about_cost(self):
         w = self.w
         w.cycle(0, new=[("x", None)])
-        good = support.fake_executable(Path(support.SCRATCH) / "cost-ok", 'echo "window:   2030-01-02T00:13Z to 2030-01-02T05:59Z, 9881 requests over 0.24 days, list \\$12.50"\n')
-        before = len(log_rows("standing-cost"))
-        info = w.inputs(1, env={"STANDING_SESSION_COST_BIN": str(good)})
-        self.assertEqual(info["prev_cost_usd"], 12.5)
-        w.inputs(1, env={"STANDING_SESSION_COST_BIN": str(good)})
-        self.assertEqual(len(log_rows("standing-cost")) - before, 1)
-        self.assertEqual(log_rows("standing-cost")[-1]["list_usd"], 12.5)
-        w2 = World()
-        w2.cycle(0, new=[("x", None)])
-        info = w2.inputs(1)
-        self.assertEqual(info["prev_cost_usd"], None)
-        self.assertEqual(log_rows("standing-cost")[-1]["outcome"], "failed")
+        reader = support.fake_executable(Path(support.SCRATCH) / "session-cost", 'echo "$*" >> "$0.calls"\necho "window: list \\$12.50"\n')   # one left on PATH is not run
+        for wakes in (False, True):
+            w.chat(1) if wakes else None
+            info = w.inputs(1, env={"PATH": "%s:%s" % (reader.parent, os.environ["PATH"])})
+            self.assertEqual(info["wake"], wakes)
+            self.assertNotIn("cost", json.dumps(info))
+        self.assertFalse(Path(str(reader) + ".calls").exists())
 
     def test_the_cli_names_its_exit_codes_and_refuses_no_arguments(self):
         self.assertIn("Exit codes", stand("--help").stdout)

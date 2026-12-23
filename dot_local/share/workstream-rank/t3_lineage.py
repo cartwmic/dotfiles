@@ -1,7 +1,6 @@
 """Where a T3 thread sits in the thread tree, read from T3's own database (opened read-only).
 
-One way to walk up from a thread to the nearest thread that something owns, shared by
-thread_rank.py (workstream-rank) and token-efficiency/workstreams.py (spend per workstream).
+One way to walk up from a thread to the nearest thread that something owns. Used by thread_rank.py.
 Standard library only.
 """
 import json

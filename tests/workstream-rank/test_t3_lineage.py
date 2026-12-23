@@ -1,7 +1,6 @@
 """t3_lineage.py (the walk up T3's thread tree) and thread_rank.py (its command line), tested on their own.
 
-workstream-rank's own suite (test_workstream_rank.py) covers them through the shell script; these pin the modules' contracts
-that token-efficiency/workstreams.py also relies on.
+workstream-rank's own suite (test_workstream_rank.py) covers them through the shell script; these pin the modules' contracts.
 """
 import json
 import os
