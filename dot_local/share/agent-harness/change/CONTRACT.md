@@ -129,8 +129,8 @@ on these two checks.
 After that, and after the tests pass, run `change review 42` from the
 checkout, on the same machine as `land`. The PR must not be a draft. It
 starts the `review` workflow for that exact head. Before that it shows the
-owner's comments that nobody answered. They do not stop a review; `land`
-waits for the answers.
+owner's comments that no agent has marked as read. They do not stop a review;
+`land` does stop on them.
 
 A review may start as soon as the owner's card is open, before the answer. Until the yes, put the `Intent:` line that `change intent --ask`
 prints in the PR body, with the Plane and Builder lines. A "no" refuses the
