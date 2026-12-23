@@ -85,7 +85,11 @@ class GhInstaller(unittest.TestCase):
                 self.assertEqual(stat.S_IMODE(gh.stat().st_mode), 0o755)
                 self.assertEqual(sorted(p.name for p in (self.base / "lib").iterdir()), LIB_FILES)
                 for name in LIB_FILES:
-                    self.assertEqual((self.base / "lib" / name).read_text(), (LIB / name).read_text())
+                    source = (LIB / name).read_text()
+                    if (name, profile) == ("gh_policy.py", "personal"):
+                        source = source.replace('"issue create": "issue-form", "issue new": "issue-form", ', "")
+                        self.assertNotIn('"issue-form"', source)
+                    self.assertEqual((self.base / "lib" / name).read_text(), source)
                 conf = self.conf.read_text()
                 self.assertIn("[env]", conf)
                 self.assertIn('_.path = ["%s"]' % self.bin, conf)
@@ -109,6 +113,18 @@ class GhInstaller(unittest.TestCase):
             with self.subTest(profile=profile, data=data):
                 self.install(data, profile)
                 self.assertEqual((self.home / ".config" / "gh-wrapper" / "policy").read_text(), want + "\n")
+
+    def test_an_issue_by_hand_needs_no_headings_and_no_label_on_personal(self):
+        self.install()
+        real = self.tmp / "real"
+        real.mkdir()
+        (real / "gh").write_text("#!/bin/sh\necho real gh: \"$@\"\n")
+        (real / "gh").chmod(0o755)
+        env = {"HOME": str(self.home), "PATH": "%s:%s:/usr/bin:/bin" % (self.bin, real)}
+        run = lambda *args: subprocess.run([str(self.bin / "gh"), *args], capture_output=True, text=True, env=env, timeout=60)
+        done = run("issue", "create", "--title", "t", "--body", "just a sentence")
+        self.assertEqual((done.returncode, done.stdout), (0, "real gh: issue create --title t --body just a sentence\n"), done.stderr)
+        self.assertIn("squash only", run("pr", "merge", "5", "--merge").stderr)
 
     def test_bad_budget_data_fails_the_render(self):
         for bad in ("  ghBudget: true\n", "  ghBudget:\n    enabled: yes please\n", "  ghBudget:\n    enabled: 1\n", "  ghBudget:\n    floor: 600\n"):

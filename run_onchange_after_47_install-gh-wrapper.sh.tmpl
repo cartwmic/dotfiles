@@ -41,7 +41,10 @@ mkdir -p "$dir" "$lib" "$HOME/.config/gh-wrapper" "$HOME/.config/mise/conf.d"
 # The lib first, the wrapper last: the wrapper never exists without the files it imports.
 names=""
 {{- range $f := glob (joinPath .chezmoi.sourceDir "scripts/gh-wrapper-lib" "*.py") }}
-printf '%s' {{ include (printf "scripts/gh-wrapper-lib/%s" (base $f)) | b64enc | quote }} | base64 -d > "$lib/{{ base $f }}.tmp"
+{{-   $text := include (printf "scripts/gh-wrapper-lib/%s" (base $f)) }}
+{{- /* On personal an issue needs no form (docs/gh-wrapper.md). The work computer, where these rules are off, keeps the file as it is. */}}
+{{-   if and (eq $.profile "personal") (eq (base $f) "gh_policy.py") }}{{ $text = replace `"issue create": "issue-form", "issue new": "issue-form", ` "" $text }}{{ end }}
+printf '%s' {{ $text | b64enc | quote }} | base64 -d > "$lib/{{ base $f }}.tmp"
 chmod 644 "$lib/{{ base $f }}.tmp"
 mv "$lib/{{ base $f }}.tmp" "$lib/{{ base $f }}"
 names="$names {{ base $f }} "
