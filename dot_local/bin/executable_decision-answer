@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """decision-answer: the open decision cards, and their answers, through `t3 workflow questions` and `t3 workflow signal`.
 
-    decision-answer list [--has-key KEY] [--exclude-run RUNID ...]
+    decision-answer list [--has-key KEY]
         Print the open decision cards, one numbered item each: key, question, recommendation, choices, links, runId and name.
         "Nothing is open." when there are none. With --has-key, say whether a card with that key is open.
-        --exclude-run drops the card with that runId before numbering (open-items uses it for a card shown on its gate's line).
     decision-answer send --run RUN --wait NAME --id ID --choice CHOICE [--reason-stdin] [--owner-message ID]
         Answer a card (or a Coordinator gate) with `t3 workflow signal`. The reason comes only from stdin, never from the command line,
         and one trailing newline is dropped. --owner-message is the id of Michael's own chat message that carries a relayed approval
@@ -109,8 +108,6 @@ def build_parser():
     commands = top.add_subparsers(dest="command", required=True, metavar="{list,send}")
     listing = commands.add_parser("list", help="print the open decision cards")
     listing.add_argument("--has-key", dest="has_key", metavar="KEY", help="exit 0 if a card with this key is open, 2 if not")
-    listing.add_argument("--exclude-run", dest="exclude_run", action="append", default=[], metavar="RUNID",
-                         help="leave out the card with this runId (repeatable)")
     send = commands.add_parser("send", help="answer a card through t3 workflow signal",
                                epilog=HELP_EPILOG, formatter_class=argparse.RawDescriptionHelpFormatter)
     for flag in ("--run", "--wait", "--id", "--choice"):
@@ -239,7 +236,6 @@ def do_list(call, args):
     cards = parse_cards(out)
     if cards is None:
         return fail(call, "t3 did not print the open cards as a JSON array.")
-    cards = [card for card in cards if not (isinstance(card, dict) and card.get("runId") in args.exclude_run)]
     if args.has_key is not None:
         if any(dig(card, "request", "data", "key") == args.has_key for card in cards):
             print("Card %s is open." % args.has_key)
