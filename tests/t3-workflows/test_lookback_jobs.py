@@ -226,7 +226,7 @@ same([...new Set(r.helpers.map((c) => c.opts.timeout))], ['10 minutes'], 'the ti
 same(allCalls.pop(), { n: 4, concurrency: 'unbounded' }, 'side by side');
 const scout = modelOf(seatModels.scout);
 same(r.helpers.map((c) => c.opts.model), [scout, { instanceId: 'pi', model: 'steward-hub/claude-sonnet-5-5' }, scout, scout], 'the model for scheduled reads, and the one of the row that names its own');
-for (const { opts } of r.helpers) if (!/^Seat: Scout — \S/.test(opts.brief) || !opts.brief.includes('count_days.py 1`') || !opts.brief.includes('last 24 hours') || !opts.brief.includes('at most 6')) fail(`the brief of a helper: ${opts.brief.slice(0, 900)}`);
+for (const { opts } of r.helpers) if (!/^Seat: Scout — \S/.test(opts.brief) || !opts.brief.includes('count_days.py 1`') || !opts.brief.includes('last 24 hours') || !opts.brief.includes('at most 6') || !opts.brief.includes('`skipped-` is normal')) fail(`the brief of a helper: ${opts.brief.slice(0, 900)}`);
 day(1);
 if (!(await run()).helpers.every((c) => c.opts.brief.includes('count_days.py 7`'))) fail('on Mondays the last 7 days');
 day(2);
