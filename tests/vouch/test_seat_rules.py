@@ -5,6 +5,7 @@
 """
 import json
 import re
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -17,7 +18,7 @@ SEATS = REPO / "dot_local/share/agent-harness/seats"
 IGNORE = (REPO / ".chezmoiignore").read_text(encoding="utf-8")
 
 INVENTORY = ("~/.t3/workflows/*.ts", "canonical/skills", "~/.local/bin")
-SIGN_OFF = ("vouch verify", "--level sign-off", "claim-check")
+SIGN_OFF = ("vouch verify", '"sign_off": true', "a lowered level", "claim-check")
 SWARM = ("cheap helpers", "seat-models get scout", "Hindsight", "qmd")
 
 
@@ -37,18 +38,16 @@ class SeatRules(unittest.TestCase):
 
     def test_lead_and_coordinator_route_audit_swarms_to_cheap_helpers_with_hindsight_and_qmd_context(self):
         self.need("lead", SWARM)
-        self.need("coordinator", ("lead.md", "helper-gathered audits", "Hindsight", "qmd"))
+        self.need("coordinator", ("Follow `lead.md` for", "audits"))
 
     def test_lead_and_coordinator_require_a_real_vouch_sign_off_on_audits_and_closeout(self):
-        self.need("lead", SIGN_OFF + ("closeout", "vouch.ts", "vouch --help", "Waive", "vouch waive"))
-        self.need("coordinator", ("lead.md", "vouch verify --json"))
+        self.need("lead", SIGN_OFF + ("closeout", "only the owner can waive (`vouch --help`)"))
+        self.need("coordinator", ("Follow `lead.md` for", "sign-off"))
 
     def test_reviewer_knows_how_to_be_a_vouch_reader(self):
         self.need("reviewer", ("vouch", "never the writer", "file-sha256", "`hidden-risk`", "`misleads`", "`note`"))
 
-    def test_the_dedupe_pointers_carry_their_rule(self):
-        self.need("lead", ("“Parallel work” in `profile-personal.md`",))
-        self.need("coordinator", ("“Escalation (native T3)” in `profile-personal.md`",))
+    def test_main_keeps_its_model_its_plain_english_and_its_bounds(self):
         self.need("main", ("`seat-models get main`", "plain English", "without inferring missing permission"))
 
     def test_main_never_reads_a_batch_reply_as_consent_a_card_must_give(self):
@@ -84,8 +83,16 @@ class SeatRules(unittest.TestCase):
             self.assertNotIn("playbook", setting)
             self.assertIn(name, seed)  # the owner still picks what helpers and scheduled reads run on
             self.assertIn(f"seat-models get {name}", rules("lead"))
-        self.assertIn("starts with `Seat: Scout`", rules("lead"))  # the scheduled reads start the same way
-        self.assertIn("starts with `Seat: Builder`", rules("lead"))  # tells a helper that builds from a lead, in T3's own record
+        self.assertIn("first line `Seat: Scout`", rules("lead"))  # the scheduled reads start the same way
+        self.assertIn("first line `Seat: Builder`", rules("lead"))  # tells a helper that builds from a lead, in T3's own record
+        [bullet] = [line for line in rules("lead").splitlines() if line.startswith("- A helper has no role file")]
+        for words in ("never edits outside its brief", "changes nothing", "gives the source of every number", "names a gap instead of guessing"):
+            self.assertIn(words, bullet)
+        every_brief = bullet.partition("Every helper brief also says:")[2]  # what every helper is told, so a rule elsewhere in the file does not count
+        for words in ("`op-shim`", "never committed", "`kgate test`", "`prior-art-clone URL -- CMD` with nothing installed in it", "settings of a server or this computer as code in git"):
+            self.assertIn(words, every_brief)
+        [pointer] = [line for line in rules("coordinator").splitlines() if line.startswith("- Follow `lead.md` for")]
+        self.assertIn("what every helper brief says", pointer)  # the coordinator briefs helpers too
 
     def test_no_invented_playbook_ids_were_added_for_the_new_rules(self):
         # The new bullets cite no playbook id (`ecd63156`-style): an id must come from the playbook, not from a builder.
@@ -104,7 +111,7 @@ class SeatRules(unittest.TestCase):
             self.assertIn(path, block + "\n", f"{path.strip()} must be in the personal-only ignore block")
 
     def test_the_coordinator_points_to_decision_clis_and_avoids_duplicating_lead_rules(self):
-        self.need("coordinator", ("decision-open", "decision-answer", "gate-park --recommend", "--help", "URGENT:", "fleet-view --more notes", "fail closed on exit 1", "urgent: true", "lead.md", "decision-answer trust rule"))
+        self.need("coordinator", ("decision-open", "decision-answer", "gate-park --recommend", "--help", "`URGENT:`", "on exit 1, stop and tell Main", "Follow `lead.md` for", "which decision answers count"))
         for gone in ("coordinator ask open", "t3 workflow store list", "DECISION_INPUT_END", "DECISION_NOTE_END", "<short-name>-<yyyymmdd>-<n>"):
             self.assertNotIn(gone, rules("coordinator"), "CLI heredoc manuals belong in --help, not duplicated in coordinator.md")
         for seat in ("lead", "reviewer", "computer"):
@@ -112,34 +119,45 @@ class SeatRules(unittest.TestCase):
 
     def test_a_lead_settles_its_own_thread_at_closeout_and_the_coordinator_covers_a_miss(self):
         self.need("lead", (
-            "open while unsettled, closed once settled", '`t3_thread_organize` with `action: "settle"` and no `threadId`',
-            "Do not settle while waiting on anything", "a later message reopens it",
+            "nothing is owed or running", '`t3_thread_organize` with `action: "settle"` and no `threadId`',
         ))
         self.need("coordinator", (
-            '`t3_thread_organize` with `action: "settle"` and the lead\'s `threadId`',
-            "no open decision, run, helper, or PR",
+            '`t3_thread_organize`, `action: "settle"` and the lead\'s `threadId`',
+            "no open decision, run, helper or PR",
         ))
         for seat in ("reviewer", "computer"):
             self.assertNotIn("t3_thread_organize", rules(seat), "only a lead and the Coordinator close a workstream")
 
     def test_a_lead_starts_in_personal_hq_and_gives_its_own_thread_to_its_runs(self):
-        self.need("coordinator", ("Start every lead as a top-level thread on the lead seat in `personal hq`", "`leads_outside_hq`"))
-        self.need("lead", ("`notifyThreadId` set to your own thread id, never the Coordinator's", "your workstream"))
+        self.need("coordinator", ("start a new lead when nobody has it, as a top-level thread on the lead seat in `personal hq`",))
+        self.need("lead", ("`notifyThreadId` set to your own thread",))
         self.assertNotIn("or the pinned Coordinator thread's", rules("lead"))
 
     def test_a_lead_forwards_run_owner_gates_to_the_coordinator(self):
-        self.need("lead", ("is waiting on the owner", "t3_thread_send", "t3 workflow questions --json", "gate-park --recommend", "never a card", "never signal an owner gate yourself"))
-        self.need("coordinator", ("leads forward owner gates here",))
+        self.need("lead", ("When a run of yours waits on the owner, send the Coordinator its run id, gate, question, choices, links and your recommendation", "never answer the gate yourself"))
+        self.need("coordinator", ("leads forward owner gates here", "`gate-park --recommend`, never a card"))
 
     def test_a_lead_clears_its_own_paused_run_without_waiting_for_the_coordinator(self):
-        self.need("lead", ("If told your run is paused, resume it (`t3 workflow resume <run id>`), cancel it (`t3 workflow cancel <run id>`), or state in one line why neither.", "Do not wait for the Coordinator."))
+        self.need("lead", ("If told a run is paused, resume it, cancel it, or say in one line why neither.",))
 
     def test_a_lead_carries_the_single_decision_answer_trust_rule(self):
-        self.need("lead", ("(answered by Main)", "non-thread client label", "t3 workflow signal", "REASON MISSING", "NOT A LISTED CHOICE"))
+        self.need("lead", ("(answered by Main)", "`T3 Code client`", "REASON MISSING", "NOT A LISTED CHOICE", "is no answer: tell Main briefly and ask again"))
         self.assertNotIn("REASON MISSING", rules("coordinator"), "coordinator.md points to lead.md instead of duplicating the trust paragraph")
 
-    def test_the_coordinator_puts_the_item_key_in_a_card_it_opens_by_hand(self):
-        self.need("coordinator", ('copy its `Item:` line into `"item"`', "does not open a duplicate"))
+    def test_the_coordinator_looks_once_a_day_for_requests_that_got_lost(self):
+        self.need("coordinator", (
+            "Once a day, at the first fresh start of the day, read the owner's own messages", "`Last daily look: <date and time you began reading>`",
+            "standing instructions, the `Last daily look:` line,",  # the rewrite of the note keeps the line, or the look runs twice
+            "On a fresh context or after a shortened history, read this file",
+        ))
+
+    def test_main_leaves_leads_to_the_coordinator_and_keeps_false_alarms_and_quiet_wakes_from_the_owner(self):
+        self.need("main", ("Do not start leads yourself.", "Settle a false alarm yourself", "end the turn without a message to him"))
+
+    def test_decision_open_explains_what_the_coordinator_brief_leaves_to_it(self):
+        help_text = subprocess.run([sys.executable, "-B", str(REPO / "dot_local/bin/executable_decision-open"), "--help"], capture_output=True, text=True, check=True, timeout=30).stdout
+        for words in ('copy its Item: line into "item"', '"urgent":false', "fail closed; stop and tell Main", '"planRecord"', "inbox off"):
+            self.assertIn(words, help_text)
 
 
 if __name__ == "__main__":
