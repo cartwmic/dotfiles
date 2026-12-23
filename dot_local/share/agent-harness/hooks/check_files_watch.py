@@ -112,7 +112,7 @@ def load(path):
 
 
 def listed(home, managed):
-    """The managed files that are on the list."""
+    """The managed files that are on the list; this script and the list itself always, because a damaged list may leave them out."""
     here = Path(__file__).resolve().parent
     try:
         matcher = load(here / "check_files.py")
@@ -126,7 +126,7 @@ def listed(home, managed):
         except (CouldNotCheck, ValueError):
             entries = None   # the built-in list
     files = matcher(str(home), entries)
-    return [name for name in managed if files.writes(str(home / name))]
+    return [name for name in managed if name in (ME, ME.replace("_watch.py", ".json")) or files.writes(str(home / name))]
 
 
 def look(home):

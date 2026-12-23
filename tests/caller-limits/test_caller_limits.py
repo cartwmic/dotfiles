@@ -6,6 +6,7 @@ import contextlib
 import json
 import os
 import re
+import runpy
 import shutil
 import sqlite3
 import subprocess
@@ -38,7 +39,7 @@ WRITES = [("Write", {"file_path": "/a", "content": "b"}, "write_file", {"Path": 
           ("CronCreate", {}, "schedule", {}), ("CronList", {}, "list_schedules", {}), ("mcp__plane__workitem", {"action": "create"}, "mcp_plane_workitem", {"action": "create"}),
           ("mcp__t3-code__t3_thread_launch", {}, "call_mcp_tool", {"ServerName": "t3-code", "ToolName": "tool_call", "Arguments": json.dumps({"name": "t3_thread_launch", "arguments": {}})}),
           ("mcp__t3-code__a_tool_t3_adds_later", {}, "mcp_t3-code_a_tool_t3_adds_later", {}), ("AToolClaudeAddsLater", {}, "a_tool_agy_adds_later", {})]
-
+OPENS_A_PULL_REQUEST = ("Bash", {"command": "gh pr create --fill"}, "run_command", {"CommandLine": "gh pr create --fill"})
 
 PASSES = {"claude": {""}, "antigravity": {"", "allow"}}  # Antigravity's browse-only check, in the same command, answers a shell command that passes with an allow
 
@@ -140,6 +141,10 @@ class Callers(Home):
             with self.subTest(free=name):
                 self.assertEqual(self.answers(self.thread("f%d" % number, **thread), [READS[0], WRITES[0]]), {""})
 
+    def test_a_job_on_the_list_of_lead_jobs_is_free_whatever_its_first_message_says(self):
+        job = self.thread("workflow:1", "Seat: Scout", SCOUT_MODEL, run=("steward-obligations", "run-steward"))
+        self.assertEqual(self.answers(job, READS + WRITES), {""})
+
     def test_a_helper_has_its_parents_limits_whatever_model_it_runs(self):
         for seat, answer in (("Builder", ""), ("Scout", "deny")):
             with self.subTest(parent=seat):
@@ -157,7 +162,7 @@ class Callers(Home):
     def test_example_4_a_builder_can_do_everything_as_before(self):
         for app in ("claude", "antigravity"):
             with self.subTest(app=app):
-                self.assertEqual(self.answers(self.thread("b-" + app, "Seat: Builder"), READS + WRITES, app), PASSES[app])
+                self.assertEqual(self.answers(self.thread("b-" + app, "Seat: Builder"), READS + WRITES + [OPENS_A_PULL_REQUEST], app), PASSES[app])
 
     def test_two_rows_with_the_model_of_reading_helpers(self):
         self.models(builder=SCOUT_MODEL)
@@ -202,6 +207,16 @@ class Callers(Home):
     def test_a_session_t3_did_not_start(self):
         self.write(self.homelab, {"projectIds": ["chat"]})
         self.assertEqual(self.answers("", READS + WRITES), {""})
+
+
+class SeatIn(unittest.TestCase):
+    def test_the_seat_a_brief_names(self):
+        check = runpy.run_path(str(SOURCE / "hooks/caller_limits.py"))
+        seats = check["seat_reader"]()
+        for brief, seat in (("Seat: Builder · any model\nBuild it.", "builder"), ("**Seat:** Scout\nRead it.", "scout"), ("Seat: Computer use\nOpen the page.", "computer use"),
+                            ("Seat: Lead\nA helper's brief starts with `Seat: Scout`.", "lead"), ("Build it.", ""), ("", "")):
+            with self.subTest(brief=brief):
+                self.assertEqual(check["seat_in"](brief, seats), seat)
 
 
 class HomelabChat(Home):

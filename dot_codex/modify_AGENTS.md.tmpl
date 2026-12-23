@@ -22,7 +22,7 @@ cat - > "$WORK/existing"
 
 cat > "$WORK/managed" <<'BLOCK_END'
 <!-- chezmoi:mcp-memory-guidance:begin -->
-{{ include "dot_local/share/agent-harness/canonical/instructions/AGENTS.md" }}
+{{ includeTemplate "common_instructions" . }}
 {{ include "dot_local/share/agent-harness/canonical/instructions/hindsight-guidance.md" -}}
 {{ if eq .profile "axon-work-computer" }}
 {{ includeTemplate "dot_local/share/agent-harness/canonical/instructions/axon-playbook.md.tmpl" . -}}

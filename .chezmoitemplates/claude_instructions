@@ -20,7 +20,7 @@ Tool calls (Claude Code; the same calls fail every week otherwise):
 - Never `sleep N; cmd` or `sleep N && cmd` for a wait: it is blocked. Use `run-and-wake -- <cmd>`, or Bash `run_in_background` for a short wait.
 - Avoid `${VAR}` and `VAR=x; cmd $VAR` in a command: Claude Code cannot check them and stops to ask. Write the literal path or use `$VAR` from the environment.
 
-{{ include "dot_local/share/agent-harness/canonical/instructions/AGENTS.md" }}
+{{ includeTemplate "common_instructions" .ctx }}
 {{ if .guide }}{{ include "dot_local/share/agent-harness/canonical/instructions/hindsight-guidance.md" }}{{ end -}}
 {{ if eq .ctx.profile "axon-work-computer" }}
 {{ includeTemplate "dot_local/share/agent-harness/canonical/instructions/axon-playbook.md.tmpl" .ctx -}}

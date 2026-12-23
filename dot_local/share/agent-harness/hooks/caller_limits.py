@@ -123,8 +123,11 @@ def classify(db, thread_id):
         return kind if current else classify(db, parent)
     run = thread.get("workflowRun")
     if run or thread_id.startswith("workflow:"):
-        if run["step"].startswith("run-steward") and run["workflow"] not in field(SEATS_FILE, "lead_jobs"):
-            return READ_ONLY
+        if run["step"].startswith("run-steward"):
+            if run["workflow"] not in field(SEATS_FILE, "lead_jobs"):
+                return READ_ONLY
+            if thread_id.startswith("workflow:"):  # the job itself, whatever its first message says. The helpers it starts carry its name too: their own brief decides
+                return NORMAL
     seats = seat_reader()
     brief = seats.Seats(db).thread(thread_id).brief
     if not brief.strip():
