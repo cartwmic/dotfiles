@@ -85,15 +85,15 @@ add_limit() { # add_limit --limit|--next VALUE: the two fields of a known limit 
     limits_paired
     limit=$value
   else
-    [ -n "$limit" ] || refuse 2 "the limit (--limit) is missing before --next '$value': give each limit as --limit L --next N, nothing was created or changed"
-    limits="$limits- $limit
+    [ -n "$limit" ] || refuse 2 "the limit (--limit) is missing before a --next: give each limit as --limit L --next N, nothing was created or changed"
+    limits="$limits- Limit: $limit
   Next: $value
 "
     limit=
   fi
 }
 limits_paired() {
-  [ -z "$limit" ] || refuse 2 "what comes next (--next) is missing for the limit '$limit': give each limit as --limit L --next N, nothing was created or changed"
+  [ -z "$limit" ] || refuse 2 "what comes next (--next) is missing after a --limit: give each limit as --limit L --next N, nothing was created or changed"
 }
 {{ else -}}
 usage="usage: pr-open --title T --body-file F [--base BRANCH] [--repo OWNER/REPO] [--head BRANCH] [--draft]   |   pr-open --edit N --body-file F [--title T] [--repo OWNER/REPO]"

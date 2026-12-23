@@ -429,7 +429,7 @@ class PrOpen(Base):
         return self.run_open(*head, "--body-file", str(self.body), *args)
 
     def test_each_limit_and_what_comes_next_is_written_into_the_section_on_create_and_on_edit(self):
-        section = "\n## Known limits\n\n- The font has no emoji.\n  Next: whatever, maybe never\n- It is slow (see Known limits).\n  Next: nothing\n"
+        section = "\n## Known limits\n\n- Limit: The font has no emoji.\n  Next: whatever, maybe never\n- Limit: It is slow (see Known limits).\n  Next: nothing\n"
         for mode in ("create", "edit"):
             with self.subTest(mode):
                 result = self.limited("--limit", "The font has no emoji.", "--next", "whatever, maybe never", "--limit=It is slow\n(see Known limits).", "--next=nothing", mode=mode)
@@ -439,9 +439,9 @@ class PrOpen(Base):
 
     def test_an_empty_or_missing_field_is_refused_by_name_before_anything_runs(self):
         cases = ((("--limit", "No emoji.", "--next", ""), "what comes next (--next) is empty"), (("--limit", "No emoji.", "--next", " \n"), "what comes next (--next) is empty"),
-                 (("--limit", "No emoji.", "--next"), "what comes next (--next) is empty"), (("--limit", "No emoji."), "what comes next (--next) is missing for the limit 'No emoji.'"),
-                 (("--limit", "No emoji.", "--limit", "Slow.", "--next", "x"), "what comes next (--next) is missing for the limit 'No emoji.'"),
-                 (("--limit=", "--next", "x"), "the limit (--limit) is empty"), (("--next", "x"), "the limit (--limit) is missing before --next 'x'"))
+                 (("--limit", "No emoji.", "--next"), "what comes next (--next) is empty"), (("--limit", "No emoji."), "what comes next (--next) is missing after a --limit"),
+                 (("--limit", "No emoji.", "--limit", "Slow.", "--next", "x"), "what comes next (--next) is missing after a --limit"),
+                 (("--limit=", "--next", "x"), "the limit (--limit) is empty"), (("--next", "x"), "the limit (--limit) is missing before a --next"))
         for mode in ("create", "edit"):
             for args, sentence in cases:
                 with self.subTest(mode, args=args):
@@ -449,6 +449,7 @@ class PrOpen(Base):
                     self.assertEqual(result.returncode, 2)
                     self.assertIn("[pr-open] ERROR: " + sentence, result.stderr.strip().splitlines()[-1])
                     self.assertEqual((self.run_rows()[-1]["outcome"], sentence in self.run_rows()[-1]["reason"]), ("refused", True))
+                    self.assertNotIn("emoji", result.stderr + self.run_rows()[-1]["reason"], "nobody has checked the words yet, and the log keeps them")
         self.assertEqual(self.calls(), [])
         self.assertNotIn("feature", self.remote_branches())
 
@@ -464,7 +465,7 @@ class PrOpen(Base):
     def test_a_pair_joins_the_section_the_body_has(self):
         self.body.write_text("What.\n\n## Known limits\n\n- An old one.\n\n## Proven\nran it.")
         self.assertEqual(self.limited("--limit", "New.", "--next", "Later.").returncode, 0)
-        self.assertEqual(self.posted.read_text(), "What.\n\n## Known limits\n\n- New.\n  Next: Later.\n\n- An old one.\n\n## Proven\nran it.\n")
+        self.assertEqual(self.posted.read_text(), "What.\n\n## Known limits\n\n- Limit: New.\n  Next: Later.\n\n- An old one.\n\n## Proven\nran it.\n")
 
     # -- the claims form (coordinator rule proof-rendered): the body file is a source with claim tokens; the posted body is its expansion ----
 

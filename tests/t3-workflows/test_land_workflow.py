@@ -1201,13 +1201,13 @@ data.fault='issue-answer-lost'; flush(); said('brief'); assert.equal(issues().le
 assert.equal((await land()).outcome,'merged'); assert.equal(issues().length,1); assert.equal(issues()[0].state,'closed');
 """)
         self.journey(self.ISSUES + r"""
-assert.equal(issues().length,1,'personal work without a card has its issue when the request is recorded');
-noIssue(); assert.equal((await land()).outcome,'merged'); assert.equal(issues()[0].state,'closed');
+same(issues(),[],'only land sees whether a change without a card needs a yes');
+assert.equal((await land()).outcome,'merged'); assert.equal(issues()[0].state,'closed');
 """, repo='cartwmic/scratch')
 
     def test_a_linked_issue_is_the_issue_of_the_change_while_it_is_open(self):
         self.journey(self.ISSUES + r"""
-noIssue();
+noIssue(); fs.rmSync(file('plane'),{force:true});
 const older={number:12,html_url:'https://github.com/'+repo+'/issues/12',state:'open',title:'Older',body:'x',labels:[],comments:[]};
 fs.writeFileSync(file('issues'),JSON.stringify([older]));
 for(const word of ['Closes','Refs']){
@@ -1215,6 +1215,7 @@ for(const word of ['Closes','Refs']){
  assert(cli('brief').includes('Issue: '+older.html_url));
  assert.equal((await land()).outcome,'merged'); same(issues(),[older]);
 }
+same(plane().filter(call=>/^GitHub issue: /.test(call.at(-1))),[['comment','AGENT-467','--text','-','GitHub issue: '+older.html_url]]);
 for(const number of [12,99]){
  noIssue(); fs.writeFileSync(file('issues'),JSON.stringify([{...older,state:'closed'}]));
  data[7].body='Closes #'+number+'\n'+pin(head).body;
@@ -1245,6 +1246,24 @@ assert(part.body.endsWith('\n2 lines are kept in the private request, because th
 asked({lines:['1. Hush Name wants spaces.']},'approve'); cli('brief');
 const [whole]=issues(); assert.equal(whole.title,'Approved request AGENT-467'); assert(!/hush/i.test(whole.body));
 assert(whole.body.endsWith('\n1 line is kept in the private request, because the check for private details refused it.\n'));
+""")
+
+    def test_quoted_words_stay_out_of_the_issue(self):
+        self.journey(self.ISSUES + r"""
+noIssue();
+asked({source:'He wrote: "go on"',lines:['1. Keep "each and every space" exactly.','2. You wrote “please do that soon”, then "go on".','3. The "Caused by" line stays.'],exclusions:['No "big new page".'],examples:['You see "a price with spaces".']},'approve');
+cli('brief');
+const [issue]=issues(); assert.equal(issue.title,'Keep “…” exactly.');
+assert(issue.body.includes('1. Keep “…” exactly.\n2. You wrote “…”, then “…”.\n3. The "Caused by" line stays.\n\nNot part of this:\n\n- No “…”.\n\n## Done when\n\n- You see “…”.\n'));
+assert(issue.body.endsWith('\n\nQuoted words are left out. They are in the private request.\n'));
+""")
+
+    def test_a_pull_request_with_the_label_is_not_the_issue(self):
+        self.journey(self.ISSUES + r"""
+noIssue();
+const pull={number:7,html_url:'https://github.com/'+repo+'/pull/7',pull_request:{},state:'open',title:'x',body:data[7].body,labels:['change'],comments:[]};
+fs.writeFileSync(file('issues'),JSON.stringify([pull])); flush();
+cli('brief'); assert.equal(issues().length,2); assert.match(issues()[0].html_url,/\/issues\//);
 """)
 
     def test_two_commands_at_once_write_one_issue(self):

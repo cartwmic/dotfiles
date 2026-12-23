@@ -255,9 +255,10 @@ async function main() {
   if (card) authorize(record, card);
   store(record);
   if (command === "closeout") return closeout(record);
-  // The first command that sees the yes writes the issue. When it cannot, the work goes on and land tries again.
+  // The first command that sees the yes writes the issue. When it cannot, the work goes on and land tries again. Without a card there is no yes yet, and only land sees
+  // whether the change needs one, so land writes that issue.
   const { ensureIssue } = require(root + "/workflow_clients/change-issue.ts");
-  const issue = await ensureIssue(record, process.cwd()).then(({ url }) => ({ issue: url }), error => ({ issue_error: error.message }));
+  const issue = !card ? {} : await ensureIssue(record, process.cwd()).then(({ url }) => ({ issue: url }), error => ({ issue_error: error.message }));
   if (issue.issue_error) console.error(issue.issue_error + "\nland tries again and does not merge without an issue.");
   if (command === "brief") {
     const examples = record.examples ? ["What the owner will be able to do. Write a test for each sentence:", ...record.examples, "Owner lines"] : [];

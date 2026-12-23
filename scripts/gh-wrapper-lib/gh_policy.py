@@ -5,7 +5,7 @@ missing and what to run instead.
 
   pr create     refused unless the body has an `Intent: <SHA-256>` line (`change` and `land` write that request's issue), or its first line is `Closes #N` or
                 `Refs #N` and N is an open issue (not a pull request) of the repository.
-  pr merge      refused with --merge or --rebase: every pull request lands as one squash commit.
+  pr merge      refused with --merge or --rebase: every pull request lands as one squash commit. Refused also while the approved request in its body has no issue.
   issue close   refused unless a merged pull request is linked to the issue, or the close says --reason "not planned" and gives a --comment, or it says
                 --reason completed with a --comment that cites a merged pull request in the repository that mentions the issue.
 
@@ -53,7 +53,7 @@ PR_WITHOUT_ISSUE = (
     ("revert", r"^revert-\d+(?:-\S+)?$", r'^Revert ".+"$'),
 )
 
-INTENT_LINE = re.compile(r"^Intent: [0-9a-f]{64}\s*$", re.M)      # the approved request, as `change` prints it
+INTENT_LINE = re.compile(r"^Intent: ([0-9a-f]{64})\s*$", re.M)      # the approved request, as `change` prints it
 CLOSE_LINE = re.compile(r"^(?:Closes|Refs) #(\d+)\s*$")
 
 
@@ -167,9 +167,10 @@ def close_way(flags, linked_merged, cited_merged):
     return None, None
 
 
-def refusal(klass, flags, issue_state):
+def refusal(klass, flags, issue_state, without_issue=lambda: False):
     """The sentence to refuse with, or None to let the call go. `klass` is `pr create` or `pr merge` (`issue close` is judged by judge_close); `flags` the wrapper's parse.
-    `issue_state` is a read the caller makes only when the rule needs it: issue_state(n) is the (state, url) of issue n or an error string."""
+    `issue_state` is a read the caller makes only when the rule needs it: issue_state(n) is the (state, url) of issue n or an error string.
+    without_issue() says whether the pull request to merge names an approved request that has no issue."""
     if klass in ("pr create", "pr new"):
         body, problem = body_of(flags)
         if body is None:
@@ -191,6 +192,8 @@ def refusal(klass, flags, issue_state):
             return "merges are squash only: `--rebase` is refused. Merge with `--squash`."
         if "merge" in names:
             return "merges are squash only: `--merge` is refused. Merge with `--squash`."
+        if without_issue():
+            return "the approved request of this pull request has no issue yet. Run `land`, which writes it and merges."
     return None
 
 
@@ -245,6 +248,16 @@ def read_issue(call, flags):
     return read
 
 
+def read_without_issue(call, flags, positionals):
+    """True when the pull request has an `Intent:` line and neither links an issue nor has one that the tool wrote (coordinator/issues/<SHA-256>.json). Anything unreadable is no."""
+    def read():
+        pr, _ = read_json(call, "pr", "view", *positionals[:1], *repo_args(flags), "--json", "body")
+        body = pr.get("body") if isinstance(pr, dict) else None
+        intent = INTENT_LINE.search(body) if isinstance(body, str) else None
+        return bool(intent) and linked_issue(body) is None and not os.path.exists(os.path.join(state_home(), "coordinator", "issues", intent.group(1) + ".json"))
+    return read
+
+
 def read_linked_merged(call, flags, positionals):
     """True when a pull request that closes the issue is merged: the issue's own `closedByPullRequestsReferences`, then each one's state. Anything unreadable is not linked."""
     def read():
@@ -296,11 +309,15 @@ def judge_close(call, flags, positionals):
     return (None, kind, pr) if kind else (CLOSE_REFUSAL, None, None)
 
 
+def state_home(environ=os.environ):
+    return environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
+
+
 def log(rule, outcome, klass, kind=None, pr=None, environ=os.environ, reason=None):
     """One line of policy.jsonl. Without a `reason` of its own, a line says the exemption or way used, else that the rule was not met."""
     entry = {"utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "rule": rule, "outcome": outcome, "class": klass, "kind": kind, "pr": pr,
              "who": environ.get("GH_CALLER"), "reason": reason or kind or "rule-not-met", "marker": marked(environ)}
-    state = os.path.join(environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state"), "gh-wrapper")
+    state = os.path.join(state_home(environ), "gh-wrapper")
     try:
         os.makedirs(state, mode=0o700, exist_ok=True)
         with open(os.path.join(state, "policy.jsonl"), "a") as f:
@@ -341,7 +358,7 @@ def before(call):
     if call.klass == "issue close":
         judge_issue_close(call, rule, flags, positionals)
         return
-    sentence = refusal(call.klass, flags, read_issue(call, flags))
+    sentence = refusal(call.klass, flags, read_issue(call, flags), read_without_issue(call, flags, positionals))
     if sentence:
         log(rule, "refused", call.klass)
         raise Stop(REFUSED, "gh-wrapper: refused `gh %s`: %s" % (call.klass, sentence))

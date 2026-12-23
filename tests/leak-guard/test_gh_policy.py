@@ -239,6 +239,19 @@ class Policy(WrapperBase):
             with self.subTest(args):
                 self.passed(self.run_gh(*args), *args)
 
+    def test_a_pull_request_of_a_request_without_an_issue_does_not_merge_by_hand(self):
+        call = ["pr", "merge", "5", "--squash"]
+        def merge(body):
+            return self.run_gh(*call, env={"FAKE_RAW": json.dumps({"body": json.dumps({"body": body})})})
+        self.refused(merge("What.\n\n" + INTENT), "has no issue yet. Run `land`")
+        for body in ("What.", "Closes #5\n\n" + INTENT, "Refs #5\n" + INTENT):
+            with self.subTest(body):
+                self.passed(merge(body), *call)
+        written = self.home / ".local" / "state" / "coordinator" / "issues" / (INTENT.split()[-1] + ".json")
+        written.parent.mkdir(parents=True)
+        written.write_text("{}")
+        self.passed(merge(INTENT), *call)
+
     # gh reads a flag that stands before the group at the command, so a flag there must not switch the rules off: not a repository flag, not a `--name=value`.
     LEADING = (["-R", "x/y"], ["--repo", "x/y"], ["--repo=x/y"], ["-Rx/y"], ["-R=x/y"], ["-R", "x/y", "-R", "z/w"], ["--help=false"], ["--repo=x/y", "--help=false"],
                ["--reason=completed"], ["--merge=true"], ["--hostname", "github.com"], ["--no-such-flag"], ["-x", "value"])
