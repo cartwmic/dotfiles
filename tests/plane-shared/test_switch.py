@@ -75,12 +75,32 @@ class Switch(unittest.TestCase):
             self.assertLess(time.monotonic(), ends, "the detached step left no line in the log")
             time.sleep(0.05)
 
+    def restarts(self):
+        return (self.pc.home / "systemctl.log").read_text().count("try-restart")
+
     def test_the_first_apply_switches_every_list_once_the_shared_copy_has_answered(self):
         server = self.serve()
         self.pc.apply()
         self.assertEqual(server.seen, [{"private"}])
         self.assertEqual(self.pc.kinds(), {"shared"})
         self.assertEqual((self.pc.home / "units/plane-shared.socket").read_text().count(f"ListenStream=127.0.0.1:{self.pc.port}\n"), 1)
+
+    def test_dotfiles_apply_of_only_these_paths_switches_it_on_and_a_changed_service_file_restarts_it(self):
+        server = self.serve()
+        host = '(eq (printf "%v" (dig "profile" "" .)) "personal")'
+        self.pc.edit_source(".chezmoitemplates/plane_shared", host, "false")
+        self.pc.apply()   # the computer before this change
+        self.assertFalse((self.pc.home / ".local/bin/plane-shared").exists())
+        self.pc.edit_source(".chezmoitemplates/plane_shared", "and false ", "and " + host + " ")
+        self.pc.dotfiles_apply(".local/bin/plane-shared", ".local/share/plane-shared")
+        self.settled()
+        self.assertEqual((server.seen, self.restarts()), ([{"private"}], 1))
+        self.pc.dotfiles_apply(".local/share/plane-shared/server.py")
+        self.assertEqual(self.restarts(), 1, "nothing changed")
+        with (self.pc.source / "dot_local/share/plane-shared/server.py").open("a") as f:
+            f.write("# a new version\n")
+        self.pc.dotfiles_apply(".local/share/plane-shared/server.py")
+        self.assertEqual((len(server.seen), self.restarts(), self.pc.kinds()), (2, 2, {"shared"}))
 
     def test_a_later_apply_writes_the_address_itself_and_holds_nothing_back(self):
         server = self.serve()
@@ -102,7 +122,7 @@ class Switch(unittest.TestCase):
         self.assertEqual(claude, claude_again)
         self.assertEqual(by_command, by_apply)
         self.assertEqual(len(server.seen), 1, "an apply that finds it on and unchanged asks nothing")
-        self.assertEqual((self.pc.home / "systemctl.log").read_text().count("try-restart"), 1)
+        self.assertEqual(self.restarts(), 1)
 
     def test_off_gives_every_list_its_start_command_back_and_later_applies_keep_it(self):
         self.pc.edit_source(".chezmoitemplates/plane_shared", '(eq .chezmoi.os "linux")', '(eq .chezmoi.os "linux") (not (env "NO_SHARED"))')

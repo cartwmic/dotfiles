@@ -124,6 +124,20 @@ class Machine:
         """The real dotfiles-update; exit 3 means it holds a file back as edited here."""
         return self.run(sys.executable, REPO / "dot_local/bin/executable_dotfiles-update", "--no-pull", ok=False)
 
+    def dotfiles_apply(self, *paths):
+        """The real dotfiles-apply with named paths, as this computer's applies are run. The stand-in for the gate says yes to the commit made here."""
+        git = ("git", "-C", self.source, "-c", "user.name=plane-shared tests", "-c", "user.email=plane-shared-tests@localhost")
+        if not (self.source / ".git").exists():
+            self.run("git", "init", "-q", "--bare", "-b", "main", self.root / "origin.git")
+            self.run("git", "init", "-q", "-b", "main", self.source)
+            self.run(*git, "remote", "add", "origin", self.root / "origin.git")
+        self.run(*git, "add", "-A"), self.run(*git, "commit", "-q", "--allow-empty", "-m", "a change"), self.run(*git, "push", "-q", "-u", "origin", "main")
+        commit = self.run(*git, "rev-parse", "HEAD").stdout.strip()
+        gate = self.bin / "ci-main-status"
+        gate.write_text(f"#!/bin/sh\necho 'dotfiles: GREEN  run 1 passed on {commit[:7]}, which contains {commit[:7]}; commit {commit}'\n"), gate.chmod(0o755)
+        self.env["DOTFILES_APPLY_CHEZMOI_ARGS"] = " ".join(self.args)
+        return self.run(sys.executable, REPO / "dot_local/bin/executable_dotfiles-apply", "--contains", commit, *paths)
+
     def command(self, word, ok=True):
         return self.run(self.home / ".local/bin/plane-shared", word, ok=ok)
 
