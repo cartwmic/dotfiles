@@ -51,7 +51,7 @@ def run_row(event="pull_request", conclusion="success", status="completed", path
 
 def jobs(tests="success", mise="success"):
     linux = [{"name": f"linux-{n}", "conclusion": tests} for n in range(1, 12)]
-    mac = [{"name": f"mise-tests-{n}", "conclusion": mise} for n in (1, 2, 3, 4)]
+    mac = [{"name": "mise-tests", "conclusion": mise}]
     checks = [{"name": name, "conclusion": "success"} for name in ("ci-ok", "pr-checks", "release-pins")]
     return {"jobs": linux + mac + checks}
 
