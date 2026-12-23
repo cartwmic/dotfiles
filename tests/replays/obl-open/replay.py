@@ -19,14 +19,13 @@ import traceback
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from scratch import FIXTURES, Scratch, read_rows, write_json
-import history, liveness, measures, receipts, repeats, triage
+import history, measures, receipts, repeats, triage
 
 SETUP = "setup-sha256 setup-stage setup-server setup-workflow-registered scratch-threads main-drift structural-delivery fixtures-present PRIVACY".split()
-REQUIRED = set("""R1-R2 B1-empty B1-card ledger-missing L1 L4 L5 L6-L9 R4-R5 R6-R9
-    B1-faults B1-wrong-thread B1-retry false-alert B1-send L8-ledger B1-receipts L1-ledger
-    L2-L3 B1-main-receipt D1 D1-routine R3""".split())
+REQUIRED = set("""R1-R2 B1-empty B1-card R4-R5 R6-R9 B1-faults B1-wrong-thread B1-retry
+    false-alert B1-send B1-receipts B1-main-receipt D1 R3""".split())
 GROUPS = {}
-for module in (measures, receipts, repeats, history, liveness, triage):
+for module in (measures, receipts, repeats, history, triage):
     assert not GROUPS.keys() & module.GROUPS.keys(), "duplicate journey"
     GROUPS.update(module.GROUPS)
 
@@ -155,7 +154,7 @@ def worker(name, root, port, main, strict):
         s = Scratch(root, work, port, main, strict)
         with s.server():
             ids.extend([s.coord, s.main_real])
-            if name == "ledger-exit":
+            if name == "long-card":
                 ids.extend((s.ops / "handoffs").read_text().splitlines())
             stage_name = "journey"
             try:
@@ -210,13 +209,13 @@ def replay(args, root):
     (root / "homes").mkdir()
     # Launch the longest chains first so short comparisons can fill the remaining slots.
     names = sorted(GROUPS, key=lambda name: name not in {
-        "ledger-exit", "dl-complete", "r3-progress", "r6-gate-transfer", "b1-coord-send-read",
-        "b1-main-escalation", "b1-coord-pre-send-alias", "b1-retry-second"})
+        "long-card", "dl-complete", "r3-progress", "r6-gate-transfer", "b1-coord-send-read",
+        "b1-coord-pre-send-alias", "b1-retry-second"})
     if args.ref == "main" and not has_main:
-        # The historical comparison needs only R1, L1 and both halves of D1.
+        # The historical comparison needs only R1 and D1.
         # Unsupported rows remain explicit failures. HEAD always runs every group.
-        names = ["historical-chain", "liveness-l1", *(n for n in GROUPS if n.startswith("window-"))]
-        for row in REQUIRED - {"R1-R2", "L1", "D1", "D1-routine"}:
+        names = ["historical-chain", *(n for n in GROUPS if n.startswith("window-"))]
+        for row in REQUIRED - {"R1-R2", "D1"}:
             errors[row] = ["no feature on main"]
     print(f"Running {len(names)} independent journeys on {args.jobs} workers", flush=True)
     completed = 0

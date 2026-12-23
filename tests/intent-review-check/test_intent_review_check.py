@@ -1,4 +1,4 @@
-"""Black-box test for dot_local/bin/executable_intent-review-check, the shim that runs the review-record merge rule.
+"""Black-box test for dot_local/bin/executable_intent-review-check.tmpl as the work computer gets it (personal has no such command), the shim that runs the review-record merge rule.
 
 The shim execs `node` on $HOME/git/coordinator/scripts/intent-review-check.ts. Here HOME is a scratch directory that holds that path,
 `node` is a stand-in that records the arguments and the environment it was started with, and `gh` is never called.
@@ -10,12 +10,16 @@ Nothing reaches GitHub, the coordinator checkout or the real home directory.
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-SHIM = ROOT / "dot_local/bin/executable_intent-review-check"
+sys.path.insert(0, str(ROOT / "tests/support"))
+import bin_render  # noqa: E402
+
+SHIM = bin_render.script("intent-review-check", bin_render.WORK)
 
 FAKE_NODE = r'''#!/bin/sh
 printf '%s\n' "$@" > "$FAKE_NODE_ARGS_LOG"
