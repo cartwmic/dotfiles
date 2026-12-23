@@ -22,6 +22,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/support"))
+from managed_settings import without_guard  # noqa: E402
 import source_slice  # noqa: E402  (a render reads a slice of the source: only the templates its text reaches)
 SETTINGS = ROOT / "dot_claude/modify_settings.json.tmpl"
 WORK, PERSONAL = "axon-work-computer", "personal"
@@ -134,42 +135,6 @@ def render(data, prepare=None):
 def t3(settings):
     return [(event, g.get("matcher"), h["command"]) for event, groups in settings.get("hooks", {}).items()
             for g in groups for h in g.get("hooks", []) if MARK in h.get("command", "")]
-
-
-def without_lead_stop(settings):
-    """The settings without the lead turn-end Stop group, which every render adds (tests/lead-turn-end covers it). Other Stop groups stay."""
-    hooks = settings.get("hooks", {})
-    stop = [g for g in hooks.get("Stop", [])
-            if not any("lead_turn_end.py" in h.get("command", "") or "bin/agent-check" in h.get("command", "") for h in g.get("hooks", []))]
-    if "Stop" in hooks:
-        if stop:
-            hooks["Stop"] = stop
-        else:
-            del hooks["Stop"]
-        if not hooks:
-            del settings["hooks"]
-    return settings
-
-
-def without_guard(settings):
-    """The settings without the pattern-kill guard hook, which every render adds (tests/agent-kill-guard covers it)."""
-    settings = without_lead_stop(settings)
-    pre = [g for g in settings.get("hooks", {}).get("PreToolUse", [])
-           if not any("refuse_pattern_kill.py" in h.get("command", "") or "shartifact_vouch_gate.py" in h.get("command", "") or "t3_text_gate.py" in h.get("command", "")
-                      or "browse_only_hook.py" in h.get("command", "") for h in g.get("hooks", []))]
-    prompt = settings.get("hooks", {}).get("UserPromptSubmit", [])
-    if "hooks" in settings:
-        if prompt:
-            settings["hooks"]["UserPromptSubmit"] = prompt
-        else:
-            settings["hooks"].pop("UserPromptSubmit", None)
-        if pre:
-            settings["hooks"]["PreToolUse"] = pre
-        else:
-            settings["hooks"].pop("PreToolUse", None)
-        if not settings["hooks"]:
-            del settings["hooks"]
-    return settings
 
 
 def tearDownModule():

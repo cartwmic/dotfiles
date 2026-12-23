@@ -158,6 +158,9 @@ class Case(unittest.TestCase):
             "T3_PIN_CHECK_RELEASE_BASE": (self.dir / "release").as_uri(), "FAKE_TRACES_DIR": str(self.dir / "traces"),
         }
         self.set_host(self.host)
+        self.limits = self.dir / "home/.local/share/agent-harness/hooks/caller_limits.py"  # its own tests are in tests/caller-limits
+        self.limits.parent.mkdir(parents=True)
+        self.limits.write_text("import sys\nassert sys.argv[1:] == ['--check-record']\n")
         write_exec(self.dir / "bin/gh", FAKE_GH)
         write_exec(self.dir / "bin/pr-record", FAKE_PR_RECORD)
         (self.dir / "gh.log").write_text("")
@@ -353,6 +356,12 @@ class InStep(Case):
 
 class Drift(Case):
     host = NEW
+
+    def test_a_t3_whose_record_the_limits_cannot_read_gets_no_pull_request(self):
+        self.limits.write_text("raise SystemExit('caller_limits.py cannot read the record')\n")
+        r = self.run_check("--open-prs")
+        self.assertEqual((r.returncode, "cannot read the record" in r.stderr), (3, True), r.stderr)
+        self.assertNotIn("pr create", (self.dir / "gh.log").read_text())
 
     def test_host_newer_than_both_pins_is_drift_and_exits_1(self):
         r = self.run_check()
@@ -737,6 +746,7 @@ class Notify(Case):
     def test_with_no_state_folder_named_nothing_is_posted_and_no_default_folder_is_read(self):
         home = self.dir / "fakehome"
         (home / ".local/share/coordinator").mkdir(parents=True)
+        shutil.copytree(self.dir / "home/.local/share/agent-harness", home / ".local/share/agent-harness")
         env = dict(self.env, HOME=str(home))
         env.pop("COORDINATOR_STATE_DIR", None)
         cli_args = ("--dotfiles-source", str(self.dotfiles), "--steward-repo", str(self.steward), "--notify")

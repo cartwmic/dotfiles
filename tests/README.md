@@ -98,6 +98,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/distilling-requirements/` | The distilling-requirements skill's scripts (`check_truth.py`, `check_shape.py`, `surface_coverage.py`, `history_signals.py`), its output-shape rules, the owner rows and the run log. |
 | `tests/dotfiles-apply/` | `dotfiles-apply`: puts dotfiles on a machine only from a commit the CI gate has approved. |
 | `tests/dotfiles-update/` | `dotfiles-update`: updates a machine from the source with no TTY and a stated policy for local edits. |
+| `tests/caller-limits/` | `caller_limits.py`: which T3 thread makes a tool call and what it may use, against a scratch copy of T3's record; the wrapper when the script is missing, broken or slow; the settings it is rendered into. |
 | `tests/fleet-view/` | `fleet-view`, the owner's check-in: the approved examples on the real script with a private database and stand-ins for `gh` and `open-items`, any mix of records fits one screen and adds up, every source that cannot be read is said, a number keeps its meaning, notes are logged as shown only after they were printed, and the gate counts of `--gate-measures`. Also its reader `fleet_sources.py` and the rule for a plain sentence. |
 | `tests/git-credential/` | The `git-credential-gitea-op` credential helper for the Gitea server. |
 | `tests/golden-effects/` | Golden effect logs (`work-mac.jsonl`, `work-mode.jsonl`) that `scripts/golden-effects.py` compares against; no test files. Each record lists only the files its run added, changed or removed. |

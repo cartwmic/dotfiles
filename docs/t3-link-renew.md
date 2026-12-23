@@ -70,6 +70,7 @@ All three run inside the 10-minute scan (`scanCandidates` in `watchdog-scan.ts`)
 - Plane sync: a source (`github`, `ticktick`) whose newest real attempt in `~/.local/state/agent-ops/plane-sync.jsonl` shows `consecutive_failures >= 2` (read directly; no copy), or a log
   whose newest row is older than 6 hours. Only on a host that runs the `plane-sync` timer (its approval row, today `omarchy`).
 - T3 links: any link in `t3 environment list --json` within 5 days of `expiresAt`, whatever `t3-links.json` says. It runs on every host that runs the watchdog.
+- T3's record: the check of what a thread may use (`caller_limits.py`) cannot read it (`record-read-failed`).
 - Missed wakes: a schedule approved and enabled on this host with no `workflows.jsonl` row for longer than its period plus slack (daily: 26 h, `every`: 1.5 periods).
 
 Measures and where they are logged: `workflows.jsonl` (every steward, link and watchdog row), `plane-sync.jsonl`, `t3-link-renew.jsonl`, `coordinatord-keeper.jsonl`, and the bridge's `/var/lib/bridge/bridge.jsonl`.
