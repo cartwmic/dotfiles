@@ -255,6 +255,66 @@ class DotfilesUpdate(unittest.TestCase):
         self.assertIn("you had no copy here to save", r.stdout)
         self.assertEqual(self.read(".a"), "two\n")
 
+    def undo_last(self):
+        subprocess.run(["git", "-C", str(self.src), *GIT[1:], "revert", "--no-edit", "HEAD"], check=True, capture_output=True)
+
+    def remove_then_undo(self):
+        """The source removes .a (a file) and .d (a folder with files in it) through .chezmoiremove, this machine takes that, and the source undoes it. The undo also changes the script."""
+        (self.src / "dot_d/e").mkdir(parents=True)
+        self.write("dot_d/f", "f\n")
+        self.write("dot_d/e/g", "g\n")
+        self.commit("a folder")
+        self.assertEqual(self.chezmoi("apply").returncode, 0)
+        subprocess.run(["git", "-C", str(self.src), "rm", "-rq", "dot_a", "dot_d"], check=True)
+        self.write(".chezmoiremove", ".a\n.d\n")
+        self.commit("remove them")
+        r = self.update()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual([(self.home / n).exists() for n in (".a", ".d")], [False, False])
+        self.undo_last()
+        self.write("run_onchange_after_10_mark.sh", "#!/bin/sh\necho ran >> \"$HOME/script-ran\"\n# v2\n")
+        self.commit("the script changes too")
+        self.assertFalse((self.home / "script-ran").exists())
+
+    def test_undoing_a_removal_brings_the_files_back_and_runs_the_scripts(self):
+        self.remove_then_undo()
+        r = self.update()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual((self.read(".a"), self.read(".d/f"), self.read(".d/e/g")), ("one\n", "f\n", "g\n"))
+        self.assertEqual(self.read("script-ran"), "ran\n")
+        self.assertIn("nothing to update", self.update().stdout)
+
+    def test_a_file_you_deleted_stays_held_beside_files_an_undo_brings_back(self):
+        self.remove_then_undo()
+        (self.home / ".b").unlink()
+        r = self.update()
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertEqual((self.read(".a"), self.read(".d/e/g")), ("one\n", "g\n"))
+        self.assertIn("HELD: 1 path(s)", r.stdout)
+        self.assertIn("~/.b   you deleted it here", r.stdout)
+        self.assertEqual([(self.home / n).exists() for n in (".b", "script-ran")], [False, False])
+
+    def test_a_file_you_delete_after_an_undo_brought_it_back_is_held(self):
+        self.remove_then_undo()
+        self.assertEqual(self.update().returncode, 0)
+        (self.home / ".a").unlink()
+        (self.home / ".d/f").unlink()
+        r = self.update()
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("~/.a   you deleted it here", r.stdout)
+        self.assertIn("~/.d/f   you deleted it here", r.stdout)
+
+    def test_a_file_you_deleted_before_the_source_removed_it_is_held_after_the_undo(self):
+        (self.home / ".a").unlink()
+        subprocess.run(["git", "-C", str(self.src), "rm", "-q", "dot_a"], check=True)
+        self.write(".chezmoiremove", ".a\n")
+        self.commit("remove it")
+        self.assertEqual(self.update().returncode, 0)
+        self.undo_last()
+        r = self.update()
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("~/.a   you deleted it here", r.stdout)
+
     def test_take_source_saves_the_local_copy_then_applies_the_source(self):
         self.conflict_state()
         r = self.update("--take-source", ".a", "--keep-local", ".c")

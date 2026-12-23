@@ -71,7 +71,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/chromium-wrapper/` | The managed ~/.local/bin/chromium wrapper (Pi launch_browser finds it on PATH). |
 | `tests/ci-coverage/` | `scripts/check-ci-coverage.py`: a test file CI neither runs nor names in `scripts/ci-not-run.txt` fails. |
 | `tests/ci-install-tool/` | `scripts/ci-install-tool.sh`, the CI tool installer. |
-| `tests/ci-main-status/` | `ci-main-status` and its merge gate, against a fake `gh` and real git: the hidden-red rule, soft main, the curated and unrelated-merge answers, the kgate receipts for agent-kit, the personal profile, repo-table call sites and the `FAIL <suite>` lines of `ci-linux`. |
+| `tests/ci-main-status/` | `ci-main-status` and its merge gate, against a fake `gh` and real git: the hidden-red rule, soft main, the curated and unrelated-merge answers, the personal profile, repo-table call sites and the `FAIL <suite>` lines of `ci-linux`. |
 | `tests/ci-main-status-any-repo/` | ci-main-status's required-checks gate for any GitHub repo, against a fake `gh`. |
 | `tests/ci-main-status-gitea/` | ci-main-status for a Gitea repo, against a fake Gitea API and a real git repo. |
 | `tests/ci-main-status-threads/` | `ci-main-status --threads`, against a fake `gh` that answers the review-threads query from a fixture. |
