@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import re
+import select
 import shutil
 import subprocess
 import sys
@@ -74,6 +75,33 @@ def matches(app, matcher, tool):
     if matcher in (None, "", "*"):
         return True
     return re.search(matcher, tool) is not None if app == "codex" else re.fullmatch(matcher, tool) is not None
+
+
+class LogPipe:
+    """The guard log as a named pipe. Another process writes the note about a slow check, so the line can come just after the answer: reading a pipe waits for it."""
+
+    def __init__(self, path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        os.mkfifo(path)
+        self.path = path
+        self.end = None
+
+    def open(self):
+        self.end = os.open(self.path, os.O_RDWR)  # for writing too, so that it opens at once and a writer never waits
+        return self
+
+    def close(self):
+        os.close(self.end)
+
+    def notes(self, checks):
+        """The notes about slow checks, read until `checks` different checks have one. A pipe that stays quiet gives what came."""
+        text = b""
+        while True:
+            lines = [json.loads(line) for line in text.splitlines()] if text.endswith(b"\n") else []
+            found = [line for line in lines if line["action"] == "slow"]
+            if len({line["check"] for line in found}) >= checks or not select.select([self.end], [], [], 30)[0]:
+                return found
+            text += os.read(self.end, 65536)
 
 
 class Machine:

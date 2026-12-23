@@ -267,7 +267,9 @@ function main() {
       record.plane, "Builder: <model>"].join("\n"));
   }
   console.log("Intent: " + record.sha256);
-  return { sha256: record.sha256, card: record.card || null, owner_message: card?.ownerMessage || null };
+  return { sha256: record.sha256, card: record.card || null,
+    // The log names no outside sign-in.
+    owner_message: card?.ownerMessage?.replace(/^(message:mcp:client%3A)[^:]+/, "$1hidden") || null };
 }
 let intent;
 (async () => main())().then(done => ({ outcome: "ok", ...done }), err => {
