@@ -2297,12 +2297,12 @@ assert.equal(nothing.outcome,'refused'); assert.match(nothing.summary,/Nothing t
 
 
 class CausedBy(unittest.TestCase):
-    """The rule in change/caused-by.ts: which merges are repairs, and what each one says."""
+    """The rule in workflow_clients/land-io.ts: which merges are repairs, and what each one says."""
 
     def test_what_a_repair_says(self):
         self.assertTrue(run_harness(self._testMethodName, r"""
 const assert=require('node:assert'); // not strict: the object comes from another realm
-const {causedBy}=globals.__loadHarnessFile('change/caused-by.ts');
+const {causedBy}=globals.__loadHarnessFile('workflow_clients/land-io.ts');
 const read=(line,title='Price',branch='price')=>causedBy({title,branch,body:'What\r\n'+(line??'')+'\r\nPlane: X-1'},'o/app');
 const fault=(cause,text,named)=>({outcome:'fault',cause,text,...(named!==undefined&&{named})});
 for(const [line,want] of [
@@ -2310,7 +2310,7 @@ for(const [line,want] of [
  ['#5 it broke. a reviewer had named it: No.',fault('o/app#5','it broke. a reviewer had named it: No.',false)],
  ['some-owner/other.repo#12, it broke',fault('some-owner/other.repo#12','it broke')],
  ['#5, <what went wrong>. A reviewer had named it: yes|no',fault('o/app#5','<what went wrong>. A reviewer had named it: yes|no')],
- ['Not a recent change.',{outcome:'not-recent'}],
+ ...['Not a recent change.','not a recent change. A reviewer had named it: yes'].map(line=>[line,{outcome:'not-recent'}]),
  ...['','somebody','#5','12, it broke','#0, it broke','#<number>, <what went wrong>. A reviewer had named it: yes|no','../..#5, it broke','a/b/c#5, it broke'].map(line=>[line,{outcome:'missing'}]),
 ]) assert.deepEqual(read('Caused by: '+line),want,line);
 assert.deepEqual(read('caused by:#5, it broke'),fault('o/app#5','it broke'));

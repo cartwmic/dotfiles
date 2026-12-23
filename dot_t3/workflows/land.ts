@@ -3,14 +3,13 @@
 import * as path from "node:path";
 import * as timers from "node:timers/promises";
 import { appendAction } from "../../.local/share/agent-harness/change/actionlog.ts";
-import { causedBy } from "../../.local/share/agent-harness/change/caused-by.ts";
 import { answered, reservedQuestion } from "../../.local/share/agent-harness/change/intent.ts";
 import { overrideTarget, receipt } from "../../.local/share/agent-harness/change/override.ts";
 import { fitsKey, fitsQuestion, leftOpen, markQuestion, openReasons, shownDoubts, withMark } from "../../.local/share/agent-harness/change/review.ts";
 import { loadSeatModels } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import { runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import { endNoticeOnce, readThreadId, safeWorkflowRow, sendToThread } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
-import { actionLines, field, landIo, logEscape, logged, readRecord, sha, steps } from "../../.local/share/agent-harness/workflow_clients/land-io.ts";
+import { actionLines, causedBy, field, landIo, logEscape, logged, readRecord, sha, steps } from "../../.local/share/agent-harness/workflow_clients/land-io.ts";
 import type { Loaded, Pin } from "../../.local/share/agent-harness/workflow_clients/land-io.ts";
 import { makePlaneClient, planeItemBin } from "../../.local/share/agent-harness/workflow_clients/plane-item.ts";
 

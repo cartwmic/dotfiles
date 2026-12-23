@@ -31,7 +31,6 @@ CHANGE = Path("dot_local/share/agent-harness/change")
 DEPENDENCIES = {
     "intent.ts": {"node:crypto"},
     "units.ts": set(),
-    "caused-by.ts": set(),
     "review.ts": {"./intent.ts", "./units.ts"},
     "override.ts": {"./intent.ts"},
     "actionlog.ts": {"node:fs", "node:os", "node:path"},
