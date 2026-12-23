@@ -134,8 +134,9 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
     }
     for (;;) {
       const runs = await checkRuns(target.head);
-      // A job that GitHub cancelled says nothing about the change.
-      const failed = (why: string) => Object.assign(Error(why), { red: !runs.some((run: any) => run.conclusion === "cancelled") });
+      // A job that GitHub cancelled says nothing about the change, and ci-ok fails for it too. Another job that failed does say something.
+      const ended = (how: string) => runs.some((run: any) => run.name !== "ci-ok" && run.conclusion === how);
+      const failed = (why: string) => Object.assign(Error(why), { red: ended("failure") || !ended("cancelled") });
       const pending: string[] = [];
       if (!required) {
         const missing = new Set(expected);
@@ -203,10 +204,7 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
     let pins: Pin[] = [];
     const open = (await api("pulls?state=open&per_page=100", "--paginate", "--slurp")).flat();
     for (const info of open.toSorted((a: any, b: any) => a.number - b.number)) {
-      try {
-        if (info.head.ref.startsWith("land/")) throw Error("It is the combined commit of a land run");
-        pins.push(io.toPin(info));
-      } catch (error) { leave(info.number, error as Error); }
+      try { pins.push(io.toPin(info)); } catch (error) { leave(info.number, error as Error); }
     }
     const base = await io.fetchAll(pins);
     const ready = await Promise.all(pins.map(async item => {

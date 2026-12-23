@@ -175,7 +175,7 @@ async function launch() {
   const prs = pins.map(item => String(item.pr));
   if (prs.length && !arg) return { ...start("land", repo, { prs: pins.map(item => item.pr), heads: pins.map(item => item.head), override, ready: true }), prs, left };
   if (!prs.length) console.log("Nothing is ready to merge.");
-  return { outcome: "looked", repo, ready: prs, left };
+  return { outcome: "looked", repo, look: !!arg, ready: prs, left };
 }
 function review() {
   if (rest.length || !/^[1-9]\d*$/.test(arg)) throw Error("Use change review <pr>");

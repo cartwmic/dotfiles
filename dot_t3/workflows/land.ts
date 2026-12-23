@@ -347,7 +347,8 @@ workflow("land", {
       const merged = await check("merge", "merge", () => io.merge(target, combined, pins, override, hold));
       return { merged, pins: pins.map(item => noteOf(p.repo, item)), override, start };
     }).catch(async error => {
-      if (!p.ready || !error.red || pins.length === 1) throw error;
+      if (!p.ready || !error.red) throw error;
+      if (pins.length === 1) throw Object.assign(error, { pr: pins[0].pr });
       throw Object.assign(error, { pr: await culprit(pins, required, base), message: "The tests fail when it is added to the others. " + error.message });
     });
   };

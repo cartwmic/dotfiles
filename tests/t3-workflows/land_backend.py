@@ -215,8 +215,9 @@ if args[0] == "api":
                      for name in names]
             pages[0]["check_runs"].append({"name": "land/reviewed", "status": "queued",
                                            "app": {"slug": "github-actions"}, "head_sha": head})
-            if broken and data.get("cancelled"):
-                pages[0]["check_runs"].append({"name": "mac", "status": "completed", "conclusion": "cancelled", "app": {"slug": "github-actions"}, "head_sha": head})
+            if broken:  # The other jobs of the run and how each ended.
+                pages[0]["check_runs"] += [{"name": name, "status": "completed", "conclusion": how, "app": {"slug": "github-actions"}, "head_sha": head}
+                                           for name, how in data.get("jobs", {}).items()]
             emit(pages)
         parent = "0" * 40 if data["fault"] == "race" else git("rev-parse", head + "^")
         emit({"sha": head, "parents": [{"sha": parent}], "commit": {"tree": {"sha": git("rev-parse", head + "^{tree}")}}})

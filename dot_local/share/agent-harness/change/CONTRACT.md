@@ -299,7 +299,8 @@ A PR that breaks the batch comes out and the rest merge. It comes out when a che
 in the steps below refuses it by its number. When the tests fail on the combined
 commit, `land` tests the first half of the PRs, and halves again until it knows
 with which PR the failure starts. That one comes out and the rest is composed and
-tested again. A test job that GitHub cancelled blames no PR: the run is refused.
+tested again. When no job failed and GitHub only cancelled one, no PR is to blame
+and the run is refused.
 Each PR that comes out has a `compose` row with step `left-out`, its number and the
 reason. The message after the merge and the run's result name them too.
 
@@ -457,7 +458,7 @@ and usage against known runs. A single missed fault fails the check.
 For these commands only `stage=result` is terminal. Count once per
 `(change_id, action)` by terminal outcome in a UTC interval including
 the start and excluding the end. Keep refusals separate from successes.
-A `change-land` result `ok` counts a launch, and `looked` a `land` that started none. The workflow result counts a
+A `change-land` result `ok` counts a launch, and `looked` a `land` that started none; its `look` is true for `land --look`. The workflow result counts a
 landing attempt. Intermediate rows such as `load`, `hint`, `review`,
 `circles`, `compose`, `merge` and `after-merge` never add usage. A missing or
 duplicate terminal row needs investigation. A confirmed merge has

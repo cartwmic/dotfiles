@@ -663,7 +663,8 @@ const spend=request('owner-3',{exceptions:['spend'],card:'spend'}); decision('sp
 add(19); cite(19,spend);
 add(20); reviewed(20,doubted([first,'declined'],[second,'declined']));
 add(21).head.repo=null; reviewed(21);
-add(22).head.ref='land/run'; reviewed(22);
+// The PR of another landing's combined commit, as land writes it.
+Object.assign(add(22),{body:'Integrates #7 at '+head+'\n\n'+record.plane}).head.ref='land/run';
 data.checks={[data[14].head.sha]:'failure',[data[15].head.sha]:'pending'};
 Object.assign(data,{commentsOn:17,comments:[{id:4,body:'please wait',user:{login:'cartwmic'}}]});
 const want={7:'Price',8:'Price',
@@ -679,14 +680,15 @@ const want={7:'Price',8:'Price',
  19:/#19: Await owner decision: only `land 19` asks for it\./,
  20:/#20: reviewers said it does not fit what the owner approved\. Await owner decision: only `land 20` asks for it\./,
  21:/Expected an open same-repo PR to main/,
- 22:/It is the combined commit of a land run/};
+ 22:/Use change brief and include one Intent line/};
 const check=lines=>{
  same(lines.filter(line=>/^(Ready|Left out):/.test(line)).map(line=>Number(/#(\d+)/.exec(line)[1])),Object.keys(want).map(Number));
  for(const [pr,why] of Object.entries(want)) assert(lines.some(line=>typeof why==='string'?line==='Ready: #'+pr+' '+why:line.startsWith('Left out: #'+pr+': ')&&why.test(line)),pr+': '+lines.join('\n'));
  assert(!fs.existsSync(file('decision')),'the owner is asked nothing');
 };
-check(plain('--look')); assert.equal(started(),null,'a look starts nothing');
-const looked=log().at(-1); same([looked.action,looked.outcome,looked.ready,looked.left.length],['change-land','looked',['7','8'],13]);
+const wrote=()=>calls().filter(args=>args[0]==='pr'||args[1]?.includes('/statuses/')||args.includes('start'));
+check(plain('--look')); assert.equal(started(),null,'a look starts nothing'); same(wrote(),[]);
+const looked=log().at(-1); same([looked.action,looked.outcome,looked.look,looked.ready,looked.left.length],['change-land','looked',true,['7','8'],13]);
 const lines=plain(); check(lines); assert(lines.some(line=>line.startsWith('Started.')));
 const {prs,heads:pinned,ready}=started(); same([prs,pinned,ready],[[7,8],[head,member],true]);
 assert(!calls().some(args=>['create','merge'].includes(args[1])));
@@ -698,15 +700,16 @@ decision('fits',R.fitsQuestion(readRecord(repo,20)),'approve','yes');
 assert(plain('--look').includes('Ready: #19 Price')); assert(plain('--look').includes('Ready: #20 Price')); assert(!fs.existsSync(file('decision')));
 // Nothing is ready. Without 7, the clash of 13 was gone too.
 for(const pr of [7,8,13,19,20]) data[pr].draft=true;
-assert.equal(plain().at(-1),'Nothing is ready to merge.'); assert.equal(started(),null);
+assert.equal(plain().at(-1),'Nothing is ready to merge.'); assert.equal(started(),null); same([log().at(-1).outcome,log().at(-1).look],['looked',false]);
 // The old form, and other mistakes.
 for(const args of [['--batch','7','8'],['7','8'],['--look','7'],['--override'],['x'],['']]) assert.throws(()=>plain(...args),/Use land to merge every change that is ready/);
 """)
 
     def test_a_change_that_breaks_a_batch_comes_out_and_the_rest_merge(self):
         self.journey(self.PLAIN + r"""
-const f=pr=>'file-'+pr, all=[7,8,10,11];
-delete data[8]; add(8); add(10); add(11);
+const f=pr=>'file-'+pr;
+let all=[7,8,10];
+delete data[8]; add(8); add(10);
 const files=()=>git('ls-tree','--name-only',JSON.parse(fs.readFileSync(file('snapshot')))[9].merge_commit_sha).split('\n');
 const merges=async(prs,out,why)=>{
  for(const pr of all) reviewed(pr);
@@ -717,24 +720,28 @@ const merges=async(prs,out,why)=>{
  for(const pr of out){ assert(!files().includes(f(pr))); assert(got.summary.includes('#'+pr+': '+why),got.summary); assert(got.sends[0].body.includes('Left out: ')); assert(got.sends[0].body.includes('#'+pr+': '+why)); }
  same(got.trace.filter(r=>r.outcome==='sending').length,1); assert.equal(calls().filter(a=>a[1]==='merge').length,1);
  assert.equal(git('ls-remote','origin','refs/heads/land/*'),''); assert(!fs.existsSync(file('decision')));
- return calls().filter(a=>a[1]==='create').length;
 };
 const red='The tests fail when it is added to the others. Require successful GitHub Actions ci-ok';
-// All together, the first two, then the first alone or the first three, and the rest again.
-data.breaks=[f(8)]; assert.equal(await merges([7,10,11],[8],red),3);
-data.breaks=[f(10)]; assert.equal(await merges([7,8,11],[10],red),4);
-data.breaks=[f(11)]; assert.equal(await merges([7,8,10],[11],red),4);
+// Three are ready and only the second breaks the tests. GitHub cancelling another job hides no real failure.
+data.breaks=[f(8)]; await merges([7,10],[8],red);
+data.jobs={linux:'failure',mac:'cancelled'}; await merges([7,10],[8],red); delete data.jobs;
+all=[7,8,10,11]; add(11);
+data.breaks=[f(10)]; await merges([7,8,11],[10],red);
 data.breaks=[f(8),f(11)]; await merges([7,10],[8,11],red);
-delete data.breaks; assert.equal(await merges(all,[],''),1);
-// A job that GitHub cancelled blames nobody.
-Object.assign(data,{breaks:[f(8)],cancelled:true}); for(const pr of all) reviewed(pr);
+delete data.breaks; await merges(all,[],'');
+// GitHub only cancelled a job, and nothing failed. That blames nobody.
+Object.assign(data,{breaks:[f(8)],jobs:{linux:'success',mac:'cancelled'}}); for(const pr of all) reviewed(pr);
 plain(); const cancelled=await run(); assert.equal(cancelled.outcome,'refused'); assert.match(cancelled.summary,/^Require successful/);
 assert(!cancelled.trace.some(r=>r.step==='left-out')); same(cancelled.trace.at(-2).prs??all,all);
-delete data.breaks; delete data.cancelled;
+delete data.breaks; delete data.jobs;
 // After the look: the owner writes on one PR, another gets a new commit, a third is closed.
 const late=async change=>{ for(const pr of all) reviewed(pr); plain(); const {prs,heads,ready}=started(); const before={...data}; change(); const got=await land('',prs,'',{change:null,heads,ready}); data=before; return got; };
 const three=await late(()=>{ Object.assign(data,{commentsOn:8,comments:[{id:4,body:'please wait',user:{login:'cartwmic'}}]}); data[10]={...data[10],state:'closed'}; data[11]=pin(commit('newer',data[11].head.sha,{'newer':'x\n'})); });
 assert.equal(three.outcome,'merged',JSON.stringify(three)); same(three.trace.at(-1).prs,[7]); same(three.trace.filter(r=>r.step==='left-out').map(r=>r.pr).toSorted(),[10,11,8].toSorted());
+// One comes out for a comment and the last one fails the tests. The message names both.
+data.moved=commit('main-moved',base,{'unrelated':'x\n'});
+const both=await late(()=>{ for(const pr of [10,11]) data[pr]={...data[pr],state:'closed'}; Object.assign(data,{base:data.moved,breaks:[f(8)],commentsOn:7,comments:[{id:4,body:'please wait',user:{login:'cartwmic'}}]}); });
+assert.equal(both.outcome,'refused'); assert.match(both.summary,/^Nothing is left to merge\. Left out: #7: The owner's comments are open[^]*#8: Require successful GitHub Actions ci-ok/);
 // None is left.
 const none=await late(()=>{ for(const pr of all) data[pr]={...data[pr],state:'closed'}; });
 assert.equal(none.outcome,'refused'); assert.match(none.summary,/^Nothing is left to merge\. Left out: #7: [^]*#8: [^]*#10: [^]*#11: /); same(none.trace.find(r=>r.stage==='result').prs,all);
