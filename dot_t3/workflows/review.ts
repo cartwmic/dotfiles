@@ -4,7 +4,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { appendAction } from "../../.local/share/agent-harness/change/actionlog.ts";
 import { intentBody } from "../../.local/share/agent-harness/change/intent.ts";
-import { askedRound, assignment, claimedLines, doubts, finished, fitsKey, fitsQuestion, lineKeys, madeUp, matchesExecution, mustHold, newRound, withMark } from "../../.local/share/agent-harness/change/review.ts";
+import { askedRound, assignment, claimedLines, doubts, finished, fitsKey, fitsQuestion, lineKeys, madeUp, matchesExecution, mustHold, needsAnswer, newRound, withMark } from "../../.local/share/agent-harness/change/review.ts";
 import type { Finding, Reviewed } from "../../.local/share/agent-harness/change/review.ts";
 import { chunks, hunks, unitText } from "../../.local/share/agent-harness/change/units.ts";
 import { loadSeatModels, modelOf } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
@@ -30,7 +30,7 @@ export function brief(p: Payload, item: Loaded, job: Job, all: string[], princip
   const wrong = "Each finding has: key (" + (job.kind === "fixes" ? "the ID of a listed finding that is not really fixed, otherwise " : "") +
     "the line it breaks, or \"none\"), where (file:line), breaks (one plain sentence a user would understand), " +
     "happens (what somebody does in normal use so that it occurs), " +
-    "serious (true only if it can lose data, leak something private, cost money or stop the main use). " +
+    "serious (true only if it can lose data, leak something private, cost money or stop the main use, or if you cannot tell). " +
     "Leave happens empty if it occurs only when forced with stand-ins, needs a thing we do not have, or needs a reply nobody has seen. " +
     "Empty means dropped: nobody will act on that finding.";
   const fits = "A defect or a gap in the work is a finding, not a misfit. Set fits to false only if the work does something the owner did not approve, " +
@@ -282,14 +282,14 @@ workflow("review", {
     const open = record ? withMark(record) : [];
     const asked = askedRound(record, round, at);
     const waiting = reviewers.filter(seat => !asked || !finished(asked, seat)).map(seat => seat.name);
-    const serious = open.filter(finding => finding.serious).length;
+    const answers = open.filter(finding => needsAnswer(finding)).length;
     return { outcome: waiting.length ? "incomplete" : "reviewed", summary: [
-      "Review of " + item.head.slice(0, 9) + ": " + open.length + " findings to mark" + (serious ? ", " + serious + " serious" : "") + ".",
+      "Review of " + item.head.slice(0, 9) + ": " + answers + " findings to answer, " + (open.length - answers) + " small ones that stop nothing.",
       ...(waiting.length ? ["Not finished: " + waiting.join(", ") + "."] : []),
       ...left.filter(Boolean).map(reason => reason + "."),
       ...(waiting.length ? ["Run change review " + p.pr + " again."] : []),
       ...(circles ? ["This looks like it is going in circles: " + circles + "."] : []),
-      ...(open.length ? ["Read and mark them with change settle " + p.pr + "."] : []),
+      ...(open.length ? ["Read them with change settle " + p.pr + (answers ? " and mark each one that is not small." : ".")] : []),
     ].join(" ") };
   });
 }));
