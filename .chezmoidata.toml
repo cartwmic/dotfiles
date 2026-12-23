@@ -82,7 +82,7 @@ files = [
   { path = ".local/share/agent-harness/hooks/check_files.json" },
   { path = ".local/share/agent-harness/hooks/check_files_watch.py" },
   { path = ".local/share/agent-harness/hooks/container" },
-  { path = ".local/share/agent-harness/hooks/door.json" },
+  { path = ".local/share/agent-harness/hooks/door.json", profile = "axon-work-computer" },
   { path = ".local/share/agent-harness/hooks/gh_surface.py" },
   { path = ".local/share/agent-harness/hooks/guard_deadline.py" },
   { path = ".local/share/agent-harness/hooks/profile" },

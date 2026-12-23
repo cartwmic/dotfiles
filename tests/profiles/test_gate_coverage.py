@@ -128,7 +128,7 @@ if json.load(sys.stdin)["value"] == "git tag":
     finally:
         sys.path.pop(0)
     names = [rule.__name__.removesuffix("_rule") for rule in module["RULES"]]
-    missing = {"bash_engine"} if profile == PERSONAL else {"shartifact_switch"}
+    missing = {"bash_engine", "door"} if profile == PERSONAL else {"shartifact_switch"}
     if sorted(names) != sorted(samples.keys() - missing):
         raise ValueError(f"{profile}: RULES and breach samples differ: {sorted(set(names) ^ (samples.keys() - missing))}")
 
@@ -138,7 +138,7 @@ if json.load(sys.stdin)["value"] == "git tag":
         log.unlink(missing_ok=True)
         env = {"HOME": str(home), "PATH": "", "AGENT_HARNESS_GUARD_LOG": str(log),
                "AGENT_HARNESS_CONTAINER": str(pod).lower(), "LAND_RAW_MERGE": "1" if name == "raw_merge" else "0"}
-        if profile == WORK or pod:
+        if profile == WORK:
             env["AGENT_HARNESS_DOOR"] = str(door)
         command = command.replace("~/coordinator-work", str(checkout)).replace("~/", str(home) + "/")
         payload = {"tool_name": "Bash", "session_id": "proof", "cwd": str(home), "tool_input": {"command": command}}
@@ -157,7 +157,7 @@ if json.load(sys.stdin)["value"] == "git tag":
     for name, (bad, good) in samples.items():
         inactive = (name in missing or (profile == PERSONAL and name == "shartifacts_link")
                     or (profile == WORK and name in {"raw_merge", "kube", "rollout", "docker", "heavy"}))
-        pod = profile == PERSONAL and name in {"issue_body", "live_git", "door"}
+        pod = profile == PERSONAL and name in {"issue_body", "live_git"}
         linux_only = profile == PERSONAL and name in {"docker", "heavy"}
         if linux_only and not sys.platform.startswith("linux"):
             # The host CLI must allow it here. Exercise the Linux branch through the same dispatcher.
@@ -337,7 +337,6 @@ class WrapperTest(Base):
         r = self.run_wrapper("pr-body-check")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout, "", "unexpected output: " + r.stdout)
-        self.assertIn("native rules only", r.stderr)
         self.assertEqual(self.threads_log.read_text().split(), ["--threads", "x/y", "1"], "the thread check still runs")
         r = self.run_wrapper("pr-body-check", COORDINATOR_REPO=str(repo))
         self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)

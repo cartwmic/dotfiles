@@ -1,0 +1,200 @@
+// Which allowances need a warning, and the words of it, as a table of cases. Pure: no clock, no files, no T3, no hub.
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { fromHub, fromT3, judge, needsHub } from "../../dot_local/share/steward-checks/allowances.ts";
+import type { JudgeInput, Marks } from "../../dot_local/share/steward-checks/allowances.ts";
+import type { HistoryLine } from "../../dot_local/share/steward-checks/burn-rate.ts";
+
+process.env.TZ = "UTC"; // the messages show local time; this file runs in a process of its own
+const HOUR = 3_600_000;
+const NOW = Date.parse("2026-12-23T12:00:00.000Z");
+const at = (hours: number): string => new Date(NOW + hours * HOUR).toISOString();
+const RESET = at(72); // Saturday 26 December at 12:00
+
+type Window = { kind?: string; label?: string; used: number; resetsAt?: string };
+const account = (driver: string, windows: Window[], over: Record<string, unknown> = {}) => ({
+  id: `id-${driver}`, driver, displayName: null, email: `${driver}@example.test`, plan: "Some Subscription", ...over,
+  limits: { checkedAt: over.checkedAt ?? at(0), windows: windows.map((w) => ({ kind: "weekly", label: "Weekly", resetsAt: RESET, ...w, usedPercent: w.used })) },
+});
+const t3 = (...accounts: unknown[]) => fromT3(JSON.stringify({ accounts }));
+/** Hourly readings from `from` percent `hours` ago up to one hour ago, rising `step` an hour, of the first allowance of `reading`. */
+const earlier = (reading: ReturnType<typeof t3>, hours: number, from: number, step: number, resetsAt: string | null = RESET): HistoryLine[] =>
+  Array.from({ length: hours }, (_, i) => ({ at: at(i - hours), account: reading!.allowances[0]!.key, usedPercent: from + step * i, resetsAt }));
+const run = (reading: ReturnType<typeof t3>, over: Partial<JudgeInput> = {}) => judge({ now: NOW, t3: reading, history: [], marks: {}, ...over });
+const texts = (r: ReturnType<typeof run>): string[] => r.notices.map((n) => n.text);
+const marksOf = (r: ReturnType<typeof run>): Marks => ({ ...r.marks, ...Object.fromEntries(r.notices.map((n) => [n.key, n.mark])) });
+
+describe("when a message is due", () => {
+  it("runs out before its reset at the pace of the last day", () => {
+    const reading = t3(account("claudeAgent", [{ used: 60 }]));
+    const r = run(reading, { history: earlier(reading, 24, 36, 1) }); // 1 point an hour, 40 left, 72 hours to go
+    assert.deepEqual(texts(r), ["At the pace of the last day, Claude's weekly allowance runs out on Friday 25 December at 04:00, before it resets on Saturday 26 December at 12:00. It has 40% left."]);
+    assert.deepEqual(r.allowances, [{ name: "Claude weekly allowance", state: "low", left: 40, perDay: 24, runsOutAt: at(40), resetsAt: RESET, ageMinutes: 0, source: "t3" }]);
+  });
+
+  it("lasts until its reset: nothing", () => {
+    const reading = t3(account("claudeAgent", [{ used: 60 }]));
+    assert.deepEqual(texts(run(reading, { history: earlier(reading, 24, 48, 0.5) })), []); // 40 left at 0.5 an hour is 80 hours
+  });
+
+  it("has too few readings for a pace: 17 hours give none, 18 do", () => {
+    const reading = t3(account("claudeAgent", [{ used: 60 }]));
+    assert.equal(run(reading, { history: earlier(reading, 17, 43, 1) }).allowances[0]!.perDay, null);
+    assert.equal(run(reading, { history: earlier(reading, 18, 42, 1) }).allowances[0]!.perDay, 24);
+  });
+
+  it("below 10% with more than a day to go, and not with less", () => {
+    const below = (resetsAt: string, used = 92) => texts(run(t3(account("codex", [{ used, resetsAt }]))));
+    assert.deepEqual(below(at(48)), ["Codex's weekly allowance has 8% left and resets on Friday 25 December at 12:00. How long it will last is not known yet."]);
+    assert.deepEqual(below(at(23)), []);
+    assert.deepEqual(below(at(48), 90), []);
+  });
+
+  it("below 10% but slow enough: the message says that it lasts", () => {
+    const reading = t3(account("codex", [{ used: 92 }]));
+    assert.deepEqual(texts(run(reading, { history: earlier(reading, 24, 91, 0) })), ["Codex's weekly allowance has 8% left and resets on Saturday 26 December at 12:00. At the pace of the last day it lasts until then."]);
+  });
+
+  it("is used up", () => {
+    assert.deepEqual(texts(run(t3(account("cursor", [{ kind: "monthly", label: "Overall", used: 100 }])))), ["Cursor's monthly allowance is used up. It comes back on Saturday 26 December at 12:00."]);
+  });
+
+  it("goes by the exact number, which T3 gives in fractions for Cursor and Antigravity", () => {
+    const now = (used: number, marks: Marks = {}) => run(t3(account("antigravity", [{ used, resetsAt: at(48) }])), { marks });
+    assert.deepEqual(texts(now(90.4)).length, 1); // 9.6% left is below 10%
+    assert.deepEqual(texts(now(90)), []);
+    const nearlyOut = now(99.6);
+    assert.match(texts(nearlyOut)[0]!, /^Antigravity's weekly allowance has 1% left /);
+    assert.match(texts(now(100, marksOf(nearlyOut)))[0]!, /is used up/);
+  });
+
+  it("never for a five-hour allowance, or one with no reset time", () => {
+    const reading = t3(account("antigravity", [{ kind: "session", label: "Session", used: 100 }, { used: 100, resetsAt: undefined }]));
+    const r = run(reading);
+    assert.deepEqual(texts(r), []);
+    assert.deepEqual(r.allowances.map((a) => a.name), ["Antigravity weekly allowance"]);
+  });
+});
+
+describe("one message until the reset", () => {
+  const reading = (used: number, resetsAt = RESET) => t3(account("codex", [{ used, resetsAt }]));
+  const first = run(reading(92));
+
+  it("no second one while it falls, one more when it is used up, then none", () => {
+    const later = run(reading(97), { marks: marksOf(first) });
+    assert.deepEqual(texts(later), []);
+    const empty = run(reading(100), { marks: marksOf(later) });
+    assert.equal(texts(empty).length, 1);
+    assert.deepEqual(texts(run(reading(100), { marks: marksOf(empty) })), []);
+  });
+
+  it("a reset time that moves by seconds is the same reset", () => {
+    assert.deepEqual(texts(run(reading(93, new Date(Date.parse(RESET) + 20_000).toISOString()), { marks: marksOf(first) })), []);
+  });
+
+  it("a new message after the reset", () => {
+    assert.equal(texts(run(reading(92, at(72 + 168)), { marks: marksOf(first) })).length, 1);
+  });
+
+  it("an early reset, with the same reset time, clears the mark, also when use has climbed since the message", () => {
+    const climbed = run(reading(97), { marks: marksOf(first) });
+    const reset = run(reading(94), { marks: marksOf(climbed) }); // 97 -> 94 is a fall, though 94 is above the 92 it was told at
+    assert.equal(texts(reset).length, 1);
+    assert.deepEqual(run(reading(2), { marks: marksOf(climbed) }).marks, {});
+  });
+
+  it("a fall of less than a point is rounding, not a reset", () => {
+    assert.deepEqual(texts(run(reading(91.5), { marks: marksOf(first) })), []);
+  });
+
+  it("no pace across an early reset", () => {
+    const now = reading(20);
+    const before = earlier(now, 24, 50, 1).slice(0, 20); // up to 69% four hours ago, then a free reset
+    const after = [3, 2, 1].map((h) => ({ at: at(-h), account: now!.allowances[0]!.key, usedPercent: 20 - h, resetsAt: RESET }));
+    assert.equal(run(now, { history: [...before, ...after] }).allowances[0]!.perDay, null);
+  });
+
+  it("a missing reading keeps the mark until its reset has passed", () => {
+    const marks = marksOf(first);
+    assert.deepEqual(run(undefined, { marks }).marks, marks);
+    assert.deepEqual(run(undefined, { marks, now: Date.parse(RESET) + 1 }).marks, {});
+  });
+});
+
+describe("which reading is used", () => {
+  it("an old one, or one from before its reset, is not known; Claude and Codex then need the hub, the others do not", () => {
+    for (const [over, window, why] of [[{ checkedAt: at(-3) }, {}, "the reading is 3.0 hours old"], [{ checkedAt: at(-1) }, { resetsAt: at(-0.5) }, "it has reset since the reading"]] as const) {
+      for (const driver of ["claudeAgent", "codex", "cursor", "antigravity"]) {
+        const reading = t3(account(driver, [{ used: 100, ...window }], over));
+        const r = run(reading);
+        assert.deepEqual([texts(r), r.keep], [[], []]);
+        assert.deepEqual(r.allowances.map((a) => [a.state, a.why]), [["not known", why]]);
+        assert.equal(needsHub(reading, NOW), driver === "claudeAgent" || driver === "codex", driver);
+      }
+    }
+    assert.equal(needsHub(t3(account("codex", [{ used: 1 }], { checkedAt: at(-2) })), NOW), false, "two hours is still good");
+  });
+
+  it("the hub's number goes on with the history and the mark of T3's", () => {
+    const old = t3(account("claudeAgent", [{ used: 50 }, { used: 1, label: "Fable" }], { checkedAt: at(-3) }));
+    const hub = fromHub([{ name: "claudeAgent@example.test", provider: "claude", failure: null, windows: [{ label: "Session", usedPercent: 99, resetsAt: at(2) }, { label: "Weekly", usedPercent: 60, resetsAt: RESET }, { label: "Weekly · Fable", usedPercent: 2, resetsAt: RESET }] }], NOW);
+    assert.deepEqual(hub.map((a) => a.key), old!.allowances.map((a) => a.key));
+    const r = run(old, { hub, history: earlier(old, 24, 36, 1) });
+    assert.deepEqual(r.allowances.map((a) => [a.name, a.state, a.source, a.perDay]), [["Claude weekly allowance", "low", "hub", 24], ["Claude weekly Fable allowance", "ok", "hub", null]]);
+  });
+
+  it("anything that is not T3's reply is no reading", () => {
+    for (const text of ["", "null", "[]", "{}", '{"accounts":{}}', "Error: no server"]) assert.equal(fromT3(text), undefined, text);
+    const odd = fromT3(JSON.stringify({ accounts: [null, 7, {}, { driver: "codex" }, { driver: "codex", limits: { checkedAt: "x", windows: [{}] } }, account("codex", [{ used: Number.NaN }])] }));
+    assert.deepEqual(odd!.allowances, []);
+    assert.deepEqual(texts(run(odd)), []);
+  });
+});
+
+describe("telling allowances apart", () => {
+  it("two Codex accounts with a weekly and a monthly one: two histories, two marks, two names", () => {
+    const reading = t3(account("codex", [{ used: 95 }], { id: "a", email: "a@example.test" }), account("codex", [{ used: 95, kind: "monthly", label: "Monthly" }], { id: "b", email: "b@example.test" }));
+    const r = run(reading);
+    assert.deepEqual(r.notices.map((n) => n.name), ["Codex weekly allowance", "Codex monthly allowance"]);
+    assert.equal(new Set(r.keep.map((h) => h.account)).size, 2);
+  });
+
+  it("two with the same kind get their plan, and stay apart even under one address", () => {
+    const reading = t3(account("codex", [{ used: 95 }], { id: "a", plan: "ChatGPT Pro Subscription" }), account("codex", [{ used: 96 }], { id: "b", plan: "ChatGPT Free Subscription" }));
+    const r = run(reading);
+    assert.deepEqual(r.notices.map((n) => n.name), ["Codex (ChatGPT Pro) weekly allowance", "Codex (ChatGPT Free) weekly allowance"]);
+    assert.equal(Object.keys(marksOf(r)).length, 2);
+    const same = { name: "one@example.test", provider: "codex" as const, failure: null, windows: [{ label: "Weekly", usedPercent: 95, resetsAt: RESET }] };
+    assert.deepEqual(fromHub([same, same], NOW), [], "the hub cannot say which is which, so neither is used");
+  });
+
+  it("Cursor's one allowance under two names is one message", () => {
+    const pair = (models: number) => t3(account("cursor", [{ kind: "monthly", label: "Cursor Models", used: models }, { kind: "monthly", label: "Overall", used: 95 }]));
+    assert.deepEqual(run(pair(95)).notices.map((n) => n.name), ["Cursor monthly allowance"]);
+    assert.deepEqual(run(pair(97)).notices.map((n) => n.name), ["Cursor monthly Cursor Models allowance", "Cursor monthly allowance"]);
+  });
+
+  it("Cursor's two names each count when only one of them runs out early", () => {
+    const pair = t3(account("cursor", [{ kind: "monthly", label: "Cursor Models", used: 60 }, { kind: "monthly", label: "Overall", used: 60 }]));
+    assert.deepEqual(run(pair, { history: earlier(pair, 24, 36, 1) }).notices.map((n) => n.name), ["Cursor monthly Cursor Models allowance"]);
+  });
+
+  it("Claude's week and its Fable week are two allowances, also while their numbers are the same", () => {
+    const pair = (used: number) => t3(account("claudeAgent", [{ label: "Fable", used }, { used }]));
+    assert.deepEqual(run(pair(60), { history: earlier(pair(60), 24, 36, 1) }).notices.map((n) => n.name), ["Claude weekly Fable allowance"]);
+    assert.deepEqual(run(pair(95)).notices.map((n) => n.name), ["Claude weekly Fable allowance", "Claude weekly allowance"]);
+  });
+
+  it("no message, log line, kept reading or mark holds an address", () => {
+    const r = run(t3(account("codex", [{ used: 95 }])));
+    assert.doesNotMatch(JSON.stringify([r, marksOf(r)]), /@/);
+  });
+});
+
+describe("the test message", () => {
+  it("starts with TEST, shows a real number and leaves every mark as it was", () => {
+    const reading = t3(account("claudeAgent", [{ used: 3 }]), account("cursor", [{ kind: "monthly", label: "Overall", used: 8 }]));
+    assert.deepEqual(texts(run(reading, { test: true })), ["TEST: nothing is wrong, this only shows that allowance warnings arrive here. Cursor's monthly allowance has 92% left and resets on Saturday 26 December at 12:00."]);
+    assert.match(texts(run(undefined, { test: true }))[0]!, /^TEST: .* No allowance could be read just now\.$/);
+  });
+});

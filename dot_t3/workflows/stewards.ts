@@ -12,7 +12,7 @@ import { runCommand as runIntentCommand } from "../../.local/share/agent-harness
 import { appendWorkflowRow, makeAskOwner, readThreadId, sendToThread, setThreadModel } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import { scheduleApproval, scheduleApprovalNow, approvalSkipDetail, stewardHostname } from "../../.local/share/agent-harness/workflow_clients/schedule-approval.ts";
-import { LOG_PATH, DAY_MS, DAILY_SLACK_MS, appendWorkflowLog, checkPath, runCommandResult, lastLineOf, readLines, rowTime } from "../../.local/share/agent-harness/workflow_clients/scheduled-runtime.ts";
+import { LOG_PATH, DAY_MS, DAILY_SLACK_MS, appendWorkflowLog, checkPath, runCommandResult, stewardCheckPath, runStewardCheck, lastLineOf, readLines, rowTime } from "../../.local/share/agent-harness/workflow_clients/scheduled-runtime.ts";
 import { deliverNotice } from "../../.local/share/agent-harness/workflow_clients/watchdog-scan.ts";
 export { scheduleApproval };
 
@@ -42,10 +42,6 @@ export function isScheduleEnabledInText(raw: string, name: string, hostname?: st
   return scheduleApproval(raw, name, hostname).ok;
 }
 
-// Where a model-free check runs from: the steward-checks folder dotfiles deploys (personal profile). STEWARD_CHECKS_DIR replaces it (the tests).
-function stewardChecksDir(): string {
-  return process.env.STEWARD_CHECKS_DIR || path.join(os.homedir(), ".local/share/steward-checks");
-}
 function skillStateDir(skill: string): string {
   return path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local/state"), skill);
 }
@@ -137,11 +133,6 @@ function stewardSkillsDir(): string {
 // The python a skill script runs with: the system one (a mise shim on the PATH can refuse to run outside a project). STEWARD_PYTHON_BIN replaces it (the tests).
 function pythonBin(): string {
   return process.env.STEWARD_PYTHON_BIN || (fs.existsSync("/usr/bin/python3") ? "/usr/bin/python3" : "python3");
-}
-function nodeBin(): string {
-  if (process.env.STEWARD_NODE_BIN) return process.env.STEWARD_NODE_BIN;
-  const shim = path.join(os.homedir(), ".local/share/mise/shims/node");
-  return fs.existsSync(shim) ? shim : "node";
 }
 
 // What runs before a steward wakes a model. A check that says "no" costs no model call; a check that cannot run is a failure (`precheck-failed`), never a silent skip.
@@ -440,8 +431,7 @@ async function runPrecheck(spec: StewardSpec): Promise<PrecheckResult> {
     // The brief carries the check's text (it names the run folder), so a wake with none is a broken script.
     return parsed.status === "wake" && parsed.text === "" ? fail(`${pre.script} woke the steward with no text`) : parsed;
   }
-  const dir = stewardChecksDir();
-  const script = path.join(dir, pre.script);
+  const script = stewardCheckPath(pre.script);
   if (!fs.existsSync(script)) return fail(`${script} not found`);
   const input = JSON.stringify({
     v: 1,
@@ -451,7 +441,7 @@ async function runPrecheck(spec: StewardSpec): Promise<PrecheckResult> {
     options: {},
     earlier: [],
   });
-  const r = await runCommandResult(nodeBin(), ["--experimental-strip-types", "--disable-warning=ExperimentalWarning", script, ...pre.args], { timeout: pre.timeoutMs, input, cwd: dir, env: { ...process.env, PATH: checkPath() } });
+  const r = await runStewardCheck(script, pre.args, { timeout: pre.timeoutMs, input });
   if (r.code !== 0) return fail(`${pre.script} exited ${r.code}: ${lastLineOf(r.stderr)}`);
   return parseCheckOutput(pre.script, r.stdout, runId, fail);
 }
