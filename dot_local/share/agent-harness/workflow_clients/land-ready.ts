@@ -155,9 +155,9 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
         }
       }
       for (const name of required?.names ?? []) {
-        const matches = runs.filter((c: any) => c.name === name && c.app?.slug === "github-actions");
-        const check = matches[0];
-        if (matches.length > 1 || (check && check.head_sha !== target.head)) {
+        // Closing and reopening a PR tests the same head again. The newest result counts, as on GitHub.
+        const [check] = runs.filter((c: any) => c.name === name && c.app?.slug === "github-actions").sort((a: any, b: any) => b.id - a.id);
+        if (check && check.head_sha !== target.head) {
           throw Error("Ambiguous GitHub Actions " + name + " on " + target.head);
         }
         if (!check || check.status !== "completed") pending.push(name);

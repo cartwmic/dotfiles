@@ -215,6 +215,10 @@ if args[0] == "api":
                      for name in names]
             pages[0]["check_runs"].append({"name": "land/reviewed", "status": "queued",
                                            "app": {"slug": "github-actions"}, "head_sha": head})
+            for number, run in enumerate(pages[0]["check_runs"]):
+                run["id"] = 100 + number
+            # What an earlier (id 1) or a later (id 999) test run of the same head gave.
+            pages[0]["check_runs"][:0] = [{**pages[0]["check_runs"][0], "id": int(run), "conclusion": how} for run, how in data.get("again", {}).get(head, {}).items()]
             if broken:  # The other jobs of the run and how each ended.
                 pages[0]["check_runs"] += [{"name": name, "status": "completed", "conclusion": how, "app": {"slug": "github-actions"}, "head_sha": head}
                                            for name, how in data.get("jobs", {}).items()]

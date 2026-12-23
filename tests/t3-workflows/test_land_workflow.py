@@ -595,6 +595,10 @@ assert(polls.at(-1)<status && status<merge,JSON.stringify(events));
 assert(trace.findIndex(r=>r.step==='merge')<trace.findIndex(r=>r.outcome==='merged'));
 assert.equal(trace.at(-1).merge_sha,JSON.parse(fs.readFileSync(file('snapshot')))[9].merge_commit_sha);
 await reject('wrong-head',/Ambiguous/);
+// The PR was closed and reopened, so its head was tested twice. The newer result counts.
+data.again={[head]:{1:'failure'}}; assert.equal((await land()).outcome,'merged');
+data.again={[head]:{999:'failure'}}; await reject('',/Require successful GitHub Actions ci-ok/);
+delete data.again;
 assert(!calls().some(a=>a.includes('context=land/reviewed')));
 await reject('status-failed',/gh api failed/);
 """)
@@ -665,7 +669,7 @@ add(20); reviewed(20,doubted([first,'declined'],[second,'declined']));
 add(21).head.repo=null; reviewed(21);
 // The PR of another landing's combined commit, as land writes it.
 Object.assign(add(22),{body:'Integrates #7 at '+head+'\n\n'+record.plane}).head.ref='land/run';
-data.checks={[data[14].head.sha]:'failure',[data[15].head.sha]:'pending'};
+data.checks={[data[14].head.sha]:'failure',[data[15].head.sha]:'pending'}; data.again={[head]:{1:'failure'}};
 Object.assign(data,{commentsOn:17,comments:[{id:4,body:'please wait',user:{login:'cartwmic'}}]});
 const want={7:'Price',8:'Price',
  10:/The review is not complete\. #10: there is no review\./,
