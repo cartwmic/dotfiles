@@ -305,6 +305,8 @@ def _normalize(path):
 
 def _comp_glob_matches(pattern, value):
     """One path component (which may carry * or ?) against one literal component."""
+    if "*" not in pattern and "?" not in pattern:
+        return pattern == value
     rx = "".join("[^/]*" if ch == "*" else "." if ch == "?" else re.escape(ch) for ch in pattern)
     return re.fullmatch(rx, value) is not None
 

@@ -14,7 +14,7 @@ The files come from one list, `checkFiles` in .chezmoidata.toml, rendered beside
 a path below the home folder. `*` stands for any text inside one name; a last `/` means the folder and all in it, also
 a file that is not there yet. MINIMUM is used when the list cannot be read.
 
-Followed: ~ and $HOME, cd, a variable set in the same command, a `for` loop over plain words, a{b,c}, and in a program the
+Followed: ~ and $HOME, cd, a variable set in the same command, a `for` loop over plain words, and in a program the
 usual ways to build a path (a variable, + and /, os.path.join, Path, expanduser, f-strings, sys.argv).
 
 Pure, like the core: it opens nothing, reads no environment and imports only re.
@@ -39,17 +39,9 @@ MOST = 64  # readings of one command, or values of one name, that are followed
 
 _VARIABLE = re.compile(r"\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))")
 _SET = re.compile(r"([A-Za-z_]\w*)(\+?)=(.*)", re.DOTALL)
-_BRACES = re.compile(r"(.*?)(?<!\$)\{([^{}]*,[^{}]*)\}(.*)", re.DOTALL)
 
 
 # --- shell words -----------------------------------------------------------------------------------------------------
-
-def _braces(word):
-    m = _BRACES.fullmatch(word) if len(word) < 1000 and " " not in word else None
-    if not m:
-        return [word]
-    return [text for part in m.group(2).split(",") for text in _braces(m.group(1) + part + m.group(3))][:MOST]
-
 
 def fill(words, names):
     """The words with simple variables put in, one list for each value a loop variable has. An unknown variable stays as written."""
@@ -69,7 +61,7 @@ def fill(words, names):
             if (text == "~" or text.startswith("~/")) and names.get("HOME"):
                 text = names["HOME"][0] + text[1:]
             whole = _VARIABLE.fullmatch(word)  # `rm $FILES`: the shell splits the value
-            line.extend(t for part in (text.split() if whole else [text]) for t in _braces(part))
+            line.extend(text.split() if whole else [text])
         lines.append(line)
     return lines
 

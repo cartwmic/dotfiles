@@ -1,13 +1,16 @@
-"""The browse-only check does not stand in the way of a repair: what puts a check back, or brings what is on main, runs. Switching the checks off stays refused.
+"""The browse-only check does not stand in the way of a repair or of honest work: what puts a check back, or brings what is on main, runs. Switching the checks off stays refused.
 
 The repair commands are read from the README, so a changed one is judged here before it lands. The shell check has a rule of its own on some of them
 (an apply in an agent session); tests/guard-deadline/test_repair_commands.py holds that one.
 """
+import importlib.util
+import json
 import re
+import time
 import unittest
 from pathlib import Path
 
-from _runner import HookCase
+from _runner import CORE, HookCase
 
 README = (Path(__file__).resolve().parents[2] / "dot_local/share/agent-harness/README.md.tmpl").read_text()
 
@@ -34,6 +37,24 @@ class Repairs(HookCase):
         stop = blocks("When a check runs out of time")[1]
         self.assertIn(".off", stop)
         self.assert_refused(self.run_command(stop), stop)
+
+
+class HonestWork(HookCase):
+    def test_a_large_quoted_list_gets_its_answer_at_once(self):
+        text = json.dumps([{"x": n, "y": n + 1} for n in range(40)], separators=(",", ":"))
+        command = "printf '%s' > /tmp/points.json" % text
+        start = time.monotonic()
+        self.assert_allowed(self.run_command(command), "a list of 40 objects")
+        self.assertLess(time.monotonic() - start, 5)   # the check gives up at 15 s, and giving up is a refusal
+
+    def test_one_part_of_a_path_against_a_name(self):
+        spec = importlib.util.spec_from_file_location("browse_only_repairs", CORE)
+        core = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(core)
+        for pattern, name, wanted in (("chrome", "chrome", True), ("chrome", "chromium", False), ("a.b", "a.b", True), ("a.b", "axb", False),
+                                      ("chr*", "chrome", True), ("chr*", "edge", False), ("a.*", "axb", False), ("chrom?", "chrome", True), ("chrom?", "chrom", False)):
+            with self.subTest(pattern=pattern, name=name):
+                self.assertEqual(core._comp_glob_matches(pattern, name), wanted)
 
 
 if __name__ == "__main__":
