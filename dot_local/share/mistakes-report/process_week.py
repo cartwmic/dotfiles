@@ -1,7 +1,7 @@
 """How the development process did: one section of the weekly page, counted from local logs. No model call.
 
 read_process() reads the logs, build() counts them (pure), render() writes the html (pure). README.md, "How the process did", has the definitions.
-The report runs on the pod, which can also hold a copy of omarchy's logs: every log is read from both and an event in both counts once.
+The report runs on omarchy and reads its logs. On any other machine it also reads a copy of omarchy's logs: every log is read from both and an event in both counts once.
 Every raw row goes through one pick_* function, which checks each field and keeps no free text. A row with a wrong shape is skipped and counted.
 Every number passes through figure(): one a log cannot give is a gap (a sentence saying why), never 0, and one that covers a single machine says which.
 verdict() alone decides what is proposed for removal, and lacking() whether the evidence for it is complete.
@@ -175,7 +175,7 @@ def pick_public(r):
 
 
 def pick_land(r):
-    """README.md, "Two machines", lists the fields a cut-down copy needs. pr says which PR was reviewed. Only the flagger's figures need cost_usd, positive, id and the flag-ruling rows."""
+    """README.md, "Two machines", lists the fields the page needs. pr says which PR was reviewed. Only the flagger's figures need cost_usd, positive, id and the flag-ruling rows."""
     action, stage, outcome = text(r, "action"), text(r, "stage"), text(r, "outcome")
     if action not in ("land", "review", "flag-ruling", "owner-override", "caused-by"):
         return None
@@ -324,7 +324,7 @@ def file_lines(machine, name, tail=None):
 
 
 def file_time(machine, name):
-    """When a file was last written. copy_landing_log.py replaces the whole file on every good run, so for its copy this is when the copy was made."""
+    """When a file was last written. A copied landing log is replaced as a whole, so for it this is when the copy was made."""
     return datetime.fromtimestamp((Path(machine.root) / name).stat().st_mtime, timezone.utc)
 
 

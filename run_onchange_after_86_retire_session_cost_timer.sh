@@ -1,7 +1,7 @@
 #!/bin/sh
 # Retires the daily session-cost systemd timer (retired 2026-12-22): the cost reports are gone. Stops and disables session-cost.timer, then removes both units and reloads
 # systemd, on a host that still has them. The command and its code go through .chezmoiremove; what they collected stays (~/.local/state/token-efficiency and
-# ~/.local/share/token-efficiency-snapshots). The timer's last step, the daily copy of the landing log, has its own timer now (landing-log-copy.timer, script 87).
+# ~/.local/share/token-efficiency-snapshots). The timer's last step, the daily copy of the landing log, is retired too.
 # .chezmoiignore skips this script on a host with no session-cost.timer left, so it does nothing there. Prune this script, its ignore line, its .chezmoiremove entries
 # and its test once every machine has applied.
 #
