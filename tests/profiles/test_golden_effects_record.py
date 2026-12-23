@@ -41,13 +41,13 @@ class RecordOfOneRun(unittest.TestCase):
         self.tmp = Path(tmp.name)
         self.addCleanup(setattr, golden_effects, "DIR", golden_effects.DIR)
 
-    def record(self, name, big=BIG):
+    def record(self, name, big=BIG, unused="unused\n"):
         """Run the script once on a fresh scratch home, as the work-mac tests do, and return the folder with its record."""
         base, capture = self.tmp / name / "base", self.tmp / name / "capture"
         home = base / "home"
         (home / "source").mkdir(parents=True)
         capture.mkdir()
-        for rel, text in {"source/big.txt": big, "source/small.txt": "small\n", "source/same.txt": "small\n", "changed.txt": "before\n",
+        for rel, text in {"source/big.txt": big, "source/small.txt": "small\n", "source/same.txt": "small\n", "source/unused.txt": unused, "changed.txt": "before\n",
                           "removed.txt": "old\n", "mode.sh": "true\n"}.items():
             (home / rel).write_text(text)
             (home / rel).chmod(0o644)
@@ -55,7 +55,6 @@ class RecordOfOneRun(unittest.TestCase):
         script = base / "work-mac-instances.sh"
         script.write_text(SCRIPT)
         golden_effects.DIR = str(capture)
-        golden_effects._seen.clear()
         done = golden_effects._run(["sh", str(script)], capture_output=True, text=True, env=dict(os.environ, HOME=str(home)))
         self.assertEqual((done.returncode, done.stderr), (0, ""))
         return capture
@@ -63,10 +62,13 @@ class RecordOfOneRun(unittest.TestCase):
     def compare(self, command, capture, golden):
         return subprocess.run([sys.executable, str(COMPARE), command, str(capture), str(golden)], capture_output=True, text=True)
 
-    def rows(self, folder):
+    def line(self, folder):
         (file,) = folder.glob("*.jsonl")
         (line,) = file.read_text().splitlines()
-        return {path: (mode, body) for path, mode, body in json.loads(line)["files"]}
+        return json.loads(line)
+
+    def rows(self, folder):
+        return {path: (mode, body) for path, mode, body in self.line(folder)["files"]}
 
     def test_it_lists_what_the_run_added_changed_and_removed_and_nothing_else(self):
         umask = os.umask(0)
@@ -90,6 +92,25 @@ class RecordOfOneRun(unittest.TestCase):
         self.assertEqual({path for path in one if one[path] != two[path]}, {"home/rendered.txt"})
         self.assertEqual(set(one), set(two))
 
+    def test_edits_to_files_that_change_no_result_leave_the_whole_record_the_same(self):
+        one, two = self.line(self.record("one")), self.line(self.record("two", unused="another text\n" * 40))
+        self.assertEqual((one.pop("n"), two.pop("n")), (0, 1))  # the count of runs in this test, the one field that may differ
+        self.assertEqual(one, two)
+
+    def test_the_compare_names_the_file_in_a_late_run_too(self):
+        """The compare prints the details of the first eight runs that differ. A wrongly listed file is named in every run."""
+        capture, golden = self.tmp / "capture", self.tmp / "golden"
+        capture.mkdir()
+        golden.mkdir()
+        runs = [{"test": "t", "n": n, "rc": 0, "files": []} for n in range(10)]
+        saved = [dict(run, rc=1) for run in runs[:9]] + [dict(runs[9], files=[["home/late.txt", "0o644", ""]])]
+        for folder, records in ((capture, runs), (golden, saved)):
+            (folder / "work-mac.jsonl").write_text("".join(json.dumps(record) + "\n" for record in records))
+        result = self.compare("check", capture, golden)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("The record lists a file this run did not change: home/late.txt. Record it again with `scripts/golden-effects.py`.",
+                      result.stdout.splitlines())
+
     def test_the_compare_fails_and_names_a_listed_file_that_the_run_did_not_change(self):
         capture, golden = self.record("one"), self.tmp / "golden"
         self.assertEqual(self.compare("merge", capture, golden).returncode, 0)
@@ -105,6 +126,39 @@ class RecordOfOneRun(unittest.TestCase):
             result = self.compare("check", capture, golden)
             self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
             self.assertIn(message, result.stdout.splitlines())
+
+
+class ChangedFiles(unittest.TestCase):
+    """The rule on its own: two states in, the changed files out."""
+    OLD = {"kept": ("0o644", b"kept"), "edited": ("0o644", b"1"), "mode": ("0o644", b"same"), "gone": ("0o644", b"x"), "filled/": ("dir", b""),
+           "big": ("0o644", BIG.encode())}
+
+    def changes(self, before, after):
+        return golden_effects._changes(before, after, set(), {})
+
+    def test_each_kind_of_change_is_one_row_and_the_rows_are_in_order(self):
+        new = {"kept": ("0o644", b"kept"), "edited": ("0o644", b"2"), "mode": ("0o755", b"same"), "filled/file": ("0o644", b"in"),
+               "big": ("0o644", BIG.encode()), "copy": ("0o600", BIG.encode()), "added": ("0o644", b"a")}
+        self.assertEqual(self.changes(self.OLD, new), [
+            ["added", "0o644", "a"], ["copy", "0o600", "<copy of big>"], ["edited", "0o644", "2"], ["filled/file", "0o644", "in"],
+            ["gone", "removed", ""], ["mode", "0o755", "same"]])
+
+    def test_a_file_that_the_run_left_alone_is_in_no_row_whatever_it_holds(self):
+        for kept in (b"kept", b"another branch edited this", BIG.encode() * 2):
+            old = dict(self.OLD, kept=("0o644", kept))
+            self.assertEqual(self.changes(old, old), [])
+            self.assertEqual(self.changes(old, dict(old, edited=("0o644", b"2"))), [["edited", "0o644", "2"]])
+
+
+class SavedRecords(unittest.TestCase):
+    def test_golden_file_order_matches_the_capture(self):
+        files = sorted((ROOT / "tests/golden-effects").glob("*.jsonl"))
+        self.assertEqual([file.stem for file in files], ["work-mac", "work-mode"])
+        for file in files:
+            for line in file.read_text(encoding="utf-8").splitlines():
+                record = json.loads(line)
+                paths = [row[0] for row in record["files"] or []]
+                self.assertEqual(paths, sorted(paths), (record["test"], record["n"]))
 
 
 if __name__ == "__main__":
