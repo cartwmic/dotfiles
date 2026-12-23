@@ -5,7 +5,7 @@ import * as timers from "node:timers/promises";
 import { appendAction } from "../../.local/share/agent-harness/change/actionlog.ts";
 import { answered, reservedQuestion } from "../../.local/share/agent-harness/change/intent.ts";
 import { overrideTarget, receipt } from "../../.local/share/agent-harness/change/override.ts";
-import { fitsKey, fitsQuestion, leftOpen, markQuestion, openReasons, withMark } from "../../.local/share/agent-harness/change/review.ts";
+import { fitsKey, fitsQuestion, leftOpen, markQuestion, openReasons, shownDoubts, withMark } from "../../.local/share/agent-harness/change/review.ts";
 import { loadSeatModels } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import { runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import { endNoticeOnce, readThreadId, safeWorkflowRow, sendToThread } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
@@ -39,11 +39,11 @@ function clients(p: Payload) {
     if (!id) throw Error("Could not open the owner decision " + request.key);
     return id;
   };
-  // The question about the fit has to match only by key, which names the doubts. Its text says what is open now, and may be worded anew.
-  const approved = async (id: string, request: Pick<Question, "key"> & Partial<Question>) => {
+  // With `read`, the card may be worded another way, as long as the owner read each of these texts on it.
+  const approved = async (id: string, request: Question, read?: string[]) => {
     const card = await evidence("card", id).catch(() => { throw Error("Await owner decision " + id + ", then retry land"); });
     answered(card, id, request.key, "approve");
-    if (request.decision && card.decision !== request.decision) throw Error("Owner decision " + id + " does not match this request");
+    if (read ? !read.every(text => card.decision.includes(text)) : card.decision !== request.decision) throw Error("Owner decision " + id + " does not match this request");
   };
   // An override wins over a missing answer and over an earlier "no". Only a "no" after it, or without a time, stops the merge.
   const laterNo = async (key: string, override: NonNullable<Override>) => {
@@ -69,7 +69,7 @@ function clients(p: Payload) {
     // The lead settles the doubt of one reviewer, and every doubt on personal work.
     const request = item.bar === "shared" && fitsQuestion(record);
     if (request && reasons.every(unanswered)) {
-      await (override ? laterNo(fitsKey(record), override) : approved(await openCard(request), { key: request.key })).catch(error => reasons.push("reviewers said it does not fit what the owner approved. " + error.message));
+      await (override ? laterNo(fitsKey(record), override) : approved(await openCard(request), request, shownDoubts(record).map(item => item.breaks.replace(/\s+/g, " ")))).catch(error => reasons.push("reviewers said it does not fit what the owner approved. " + error.message));
     }
     return reasons;
   };

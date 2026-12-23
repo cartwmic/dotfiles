@@ -291,9 +291,10 @@ happens in two rare cases:
    approved text and one is still open: it is not marked `fixed`, has no owner
    card of its own, and its reviewer's latest answer still says that the work
    does not fit. The card shows only the open doubts, why the lead would merge
-   all the same, and the number of earlier ones. Its key names every doubt
+   all the same, and the number of other ones. Its key names every doubt
    raised and no head, so its answer holds for later versions until a reviewer
-   raises a new doubt. After an owner
+   raises a new doubt. A yes counts only if the card shows the text of every
+   doubt that is open now. After an owner
    card is approved, run `land` again.
 3. Compose against current main. A single PR up to date with main can use
    its own head on dotfiles or with strict protection. Other protected
