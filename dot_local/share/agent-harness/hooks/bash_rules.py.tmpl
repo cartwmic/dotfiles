@@ -57,9 +57,15 @@
               is checked even when the chain is right; when both are wrong the refusal gives both fixes.
 
   issue-body  (work only: the personal profile reads no coordinator checkout)  `gh issue create` (`gh issue new`, a `-R` before the verb) and a `gh api` POST on `repos/<o>/<r>/issues` (or the graphql `createIssue`): use
+{{- if eq .profile "personal" }}
+              `issue-open --title T --body-file F`, which checks the title and the body for private details, then runs
+              `gh issue create` as a child process the hook never sees. `gh issue comment|close|view|list` pass, and `gh issue edit` with text is refused (dotfiles issue 890). The rule refuses only on the agent host pod, and
+              there only where the coordinator checkout still holds `src/claims/cli.ts`.
+{{- else }}
               `issue-open --title T --body-file F`, which expands the `{{ "{{" }}claim:ID}}` tokens in F (`claims ran --expect-exit N -- <cmd>`, `claims read`, `claims said` and `claims none` print them), adds the Sources footer, then runs
               `gh issue create` as a child process the hook never sees. `gh issue comment|close|view|list` pass, and `gh issue edit` with text is refused (dotfiles issue 890). The rule refuses only where `src/claims/cli.ts` exists in
               the profile's coordinator checkout (the file `claims` runs), so a machine that has this hook before it has the coordinator pull is not left unable to file an issue.
+{{- end }}
               Not seen: an issue made through another tool.
 
   status-write  (personal and work)  a `gh api` call that writes a commit status (`repos/<o>/<r>/statuses/<sha>`, any method but a read, the implicit POST of a `-f`/`-F`/`--input` included): only the `land` workflow
@@ -239,6 +245,15 @@ PR_OPEN = {  # the one-command form of PR_BODY, by verb: pr-open checks the body
     "create": "`pr-open --title T --body-file F [--draft]` (F is the body file, `-` reads it from stdin; it checks the body, pushes the branch and opens the PR)",
     "edit": "`pr-open --edit N --body-file F` (it checks the body, then sets it through `gh api`, because `gh pr edit` fails on the agent host; it refuses a merged or closed pull request by design: to take a private detail out of such a description use `pr-redact --repo OWNER/REPO --pr N --replacements FILE`, which only replaces exact listed strings with neutral phrases)",
 }
+{{ if eq .profile "personal" -}}
+ISSUE_OPEN_CLI = "src/claims/cli.ts"  # a file of the coordinator checkout: the issue rule refuses only where it exists
+ISSUE_BODY = (
+    "`gh issue create` is refused in agent sessions: nothing checks an issue title or body typed by hand for private details before it is public. "
+    "Use `issue-open --title T --body-file F [--repo OWNER/REPO] [--label L ...]` (F is the body file, `-` reads it from stdin). It checks both, posts the body as written and prints the issue's URL. "
+    "`issue-open --dry-run ...` shows the body and creates nothing. "
+    "`gh issue comment|close|view|list` are not affected, and `gh issue edit` with `--title`, `--body` or `--body-file` is refused (dotfiles issue 890)."
+)
+{{ else -}}
 ISSUE_OPEN_CLI = "src/claims/cli.ts"  # the coordinator file `claims` (so `issue-open`) runs: the issue rule refuses only where it exists
 ISSUE_BODY = (
     "`gh issue create` is refused in agent sessions: an issue body typed by hand states facts (a count, a state, a line of code) with no source, and nothing checks them before a person reads it. "
@@ -247,6 +262,7 @@ ISSUE_BODY = (
     "`issue-open` expands the tokens, refuses an unknown or stale one, adds the Sources footer and then creates the issue. `issue-open --dry-run ...` shows the expanded body and creates nothing. "
     "`gh issue comment|close|view|list` are not affected, and `gh issue edit` with `--title`, `--body` or `--body-file` is refused (dotfiles issue 890)."
 )
+{{ end -}}
 PR_TITLE = (
     "`gh pr %s --title %s` sets a title that `pr-body-check` was not given: the check reads the title for task ids, which become part of the commit text on main, and it can only read the one it is passed. "
     "Pass the same title to both: `pr-body-check --body-file F --title T && gh pr %s --title T ... --body-file F`, or use %s."
@@ -410,7 +426,7 @@ REDIR_AMP = re.compile(r"^&>>?(?P<arg>.*)$", re.S)
 STDIN_PASSES = ("env", "command", "exec", "builtin", "nice", "ionice", "time", "timeout", "stdbuf", "nohup")  # the wrappers that leave the command's stdin as they got it; any other program between a pipe and rg loses the pipe proof
 NO_INPUT = "0<&-"  # appended to what a wrapper outside STDIN_PASSES runs: the last redirect of descriptor 0 wins, so the command is read as having no input of its own
 INERT = {"echo", "printf", "which", "type", "whereis", "man", "git", "gh", "grep", "egrep", "fgrep", "pgrep", "ps", "cat", "head", "tail", "wc", "ls", "sed", "awk", "sort", "uniq", "true", "false", "test",
-         "read", "kill", "brew", "apt", "apt-get", "dnf", "pacman", "pip", "pip3", "claims", "ledger", "pr-open", "pr-body-check", "public-text-check"}  # programs whose arguments are text, not a command to run: a searcher's name among them is not a search
+         "read", "kill", "brew", "apt", "apt-get", "dnf", "pacman", "pip", "pip3", {{ if ne .profile "personal" }}"claims", {{ end }}"ledger", "pr-open", "pr-body-check", "public-text-check"}  # programs whose arguments are text, not a command to run: a searcher's name among them is not a search
 LOCAL_ONLY_NOT = {"ssh", "scp", "rsync", "kubectl", "docker", "podman"}  # they run the command elsewhere (another host, a container): a searcher in it does not walk this home
 CWD_PROGRAMS = {"tmux", "screen", "systemd-run", "su", "login", "machinectl", "nsenter", "chroot", "direnv", "sg", "newgrp"}
 DATA_RUNNERS = ("xargs", "parallel")  # run what follows once per input word, and once with no words when the input is empty
@@ -1532,8 +1548,12 @@ def _coordinator_off(ctx):
 
 
 def _issue_open_armed(ctx):
+{{- if eq .profile "personal" }}
+    """True on the agent host pod while its coordinator checkout (ctx.coordinator_repo, else ~/git/coordinator) holds ISSUE_OPEN_CLI."""
+{{- else }}
     """True when this machine can run `issue-open`: the coordinator checkout (ctx.coordinator_repo, else ~/git/coordinator) holds the claims command. Until it does, a refusal
     would leave an agent with no way to file an issue, so the rule waits for it, whatever order the dotfiles apply and the coordinator pull land in."""
+{{- end }}
     if _coordinator_off(ctx):  # the personal desktop reads no coordinator checkout; the agent host pod still runs it
         return False
     home = (ctx.env or {}).get("HOME") or os.path.expanduser("~")
@@ -1542,8 +1562,13 @@ def _issue_open_armed(ctx):
 
 
 def issue_body_rule(walk, ctx):
+{{- if eq .profile "personal" }}
+    """ISSUE_OPEN, from gh_surface's verdict: an issue made by `gh issue create`, a REST POST on `issues` or the graphql `createIssue` has to go through `issue-open`, where the rule is
+    armed. The refusals of the table (an issue's text, `gh issue delete`) hold everywhere."""
+{{- else }}
     """ISSUE_OPEN, from gh_surface's verdict: an issue made by `gh issue create`, a REST POST on `issues` or the graphql `createIssue` has to go through `issue-open`. It waits until
     the coordinator checkout holds the claims command; the refusals of the table (an issue's text, `gh issue delete`) do not wait, since they name no tool to install."""
+{{- end }}
     if ctx.profile not in GATE_PROFILES or not _issue_open_armed(ctx):
         return None
     for cmd in walk.cmds:

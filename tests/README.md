@@ -111,7 +111,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/initramfs-ssh-unlock/` | The `ssh_unlock_check_image.sh` initramfs check. |
 | `tests/instances/` | Instance LaunchAgent units, the opt-in flag and the reconcile script, with golden files for the rendered units. |
 | `tests/instructions-profile/` | The bar table's first-match lookup, over the rendered profiles. |
-| `tests/intent-review-check/` | Black-box test for dot_local/bin/executable_intent-review-check, the shim that runs the review-record merge rule. |
+| `tests/intent-review-check/` | Black-box test for `intent-review-check` (work computer only), the shim that runs the review-record merge rule. |
 | `tests/issue-open/` | `issue-open`: opens a GitHub issue after the private-detail check, as each profile renders it. |
 | `tests/kgate/` | The `kgate` job runner (pod spec, archive, cache, cancel, receipts). CI runs this suite in the main `ci-par.py` pool (two shards); only `tests/kgate/timing-bound.txt` is held out until after the pool. |
 | `tests/kgate-split/` | Tests for dot_local/bin/executable_kgate-split. |
