@@ -423,10 +423,11 @@ What is not covered (each is named in the code or the tests):
 
 On a personal Linux machine and in the agent host pod a command that holds a big test run is not refused: the check puts `kgate -- ` in front of that run and leaves the rest as typed (`cd x && npm test | tail` runs as
 `cd x && kgate -- npm test | tail`), so it runs on the cluster. Big is what `_heavy_spelling` in `bash_rules.py` lists: `npm test` and its kin, `vitest`, `scripts/journeys.py`, `stress`, a Python suite or file through `unittest` or
-`pytest`, this repo's suite drivers, a runner script by its file name, `--jobs N` over a test folder; and anything under `heavy-gate`. One named test, one test file run directly and what stands after `kgate` stay as typed.
+`pytest`, this repo's suite drivers, a runner script by its file name, `--jobs N` over a test folder. One named test, one test file run directly and what stands after `kgate` stay as typed.
 
 - **The agent is told** in one paragraph (`TO_CLUSTER`): what changed, and that the cluster gets this checkout's files only, so no `node_modules`, no exported variable and no other folder.
-- **What the cluster cannot take runs here,** under the memory limit on agent sessions: a run in a checkout with no `kgate.toml`, and one the check cannot place (a program name in quotes, a name built at run time).
+- **What the cluster cannot take runs here,** under the memory limit on agent sessions: a run in a checkout with no `kgate.toml`, one with a variable set in front (`CI=1 npm test`) or a
+  secret among its arguments (`--token "$API_TOKEN"`), because kgate keeps the command in its log, and one the check cannot place (a program name in quotes, a name built at run time).
 - **Each program:** Claude Code reads the changed command from the hook and gets ten minutes for it. Codex does too, but only together with an "allow". Antigravity's guard passes it on as `overwrite`. In Pi the extension
   `big-tests` changes it. Cursor could, but its guard does not pass a changed command on, so there the run stays here.
 - **Log:** one line per moved command in `~/.local/state/agent-harness/guard.jsonl`, `action: "moved"`, `rule: "heavy"`, with the run's fixed name in `matched`. Count: `grep -c '"action": "moved"'`. Course changes when more than

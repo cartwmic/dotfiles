@@ -29,11 +29,14 @@ MOVED = [  # typed -> what runs
     # a wrapper that has to stay here stays in front
     ("run-and-wake -- npm test", "run-and-wake -- kgate -- npm test"),
     ("nice -n 19 run-and-wake -- npm test", "nice -n 19 run-and-wake -- kgate -- npm test"),
-    ("heavy-gate --wait 60 -- cargo build", "heavy-gate --wait 60 -- kgate -- cargo build"),
+    ("heavy-gate --wait 60 -- npm test", "heavy-gate --wait 60 -- kgate -- npm test"),
+    ("python3 -m unittest discover -s tests/kgate -v", "kgate -- python3 -m unittest discover -s tests/kgate -v"),  # a folder, not the command
 ]
 AS_TYPED = ["git status", "kgate -- npm test", "run-and-wake -- kgate -- npm test", "heavy-gate -- kgate -- npm test", "kgate test tests/x", "npm run typecheck", "pytest a.py::test_b",
             "python3 tests/x/test_y.py", "python3 -m unittest pkg.module.Class.test_name", "git commit -m 'npm test'", "heavy-gate priorities",
             "KEY=x npm test", "cd sub && A=1 B=\"$HOME/x y\" pytest", "env KEY=x npm test", "timeout 9 env KEY=x npm test", "KEY=x timeout 9 npm test",  # the value can be a key
+            'npm test -- --token "$API_TOKEN"', "timeout 9 pytest --key ${MY_KEY}", 'pytest tests --password "$(op read op://a/b/c)"',  # kgate keeps the command in its log
+            "heavy-gate --wait 60 -- cargo build",  # no test run
             '"pytest" tests']  # a program name in quotes: no place to put it, so it runs here
 
 

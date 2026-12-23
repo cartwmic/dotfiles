@@ -90,8 +90,8 @@
               `kgate -- ...` (including under `run-and-wake`, even if wrapped in `heavy-gate`); the refusal shows the command rewritten as `run-and-wake -- kgate -- <cmd>`.
               On macOS and on the work profile the rule does nothing.
 {{ else }}  A test, journey or stress run (`npm test`, `vitest`, `scripts/journeys.py`, `stress`, a whole Python suite, this repo's suite drivers, a runner script by its file name, `--jobs N` over a
-              test folder; `_heavy_spelling` has the list) and anything under `heavy-gate` is not refused: on Linux `on_cluster` puts `kgate -- ` in front of it, so it runs on the cluster.
-              A run with a variable set in front (`KEY=x npm test`), one named test, one test file run directly, typecheck, lint and whatever stands after `kgate` stay as typed.
+              test folder; `_heavy_spelling` has the list) is not refused: on Linux `on_cluster` puts `kgate -- ` in front of it, so it runs on the cluster.
+              A run with a variable set in front (`KEY=x npm test`) or a secret among its arguments (`--token "$API_TOKEN"`), one named test, one test file run directly, typecheck, lint and whatever stands after `kgate` stay as typed.
 {{ end }}  docker      (personal, Linux only)  `docker run`, `docker build`, `docker compose up` and their spellings (`docker container run`,
               `docker image build`, `docker buildx build`, `docker builder build`, `docker-compose up`, global options before the
               subcommand such as `docker -H x run` or `docker compose -f f.yml up`): this workstation runs no local Docker; the refusal
@@ -1944,19 +1944,24 @@ class Matched(str):
         return Matched(HEAVY_UNGATED % (spelling, gated), spelling)
     return None
 {{- else }}def _big_runs(text, cwd, home):
-    """([(command, its spelling)] for each big test run in `text`, and anything else under heavy-gate, that would run here; how many commands hold kgate). An `env`, `timeout` or `nice` in
+    """([(command, its spelling)] for each big test run in `text` that would run here; how many commands hold kgate). An `env`, `timeout` or `nice` in
     front of a run belongs to it. A run in a folder known to have no kgate.toml is left out: the cluster cannot take it. So is one with a variable set
-    in front (`KEY=x npm test`): the value can be a key or a path of this computer."""
+    in front (`KEY=x npm test`): the value can be a key or a path of this computer. And so is one with a secret among its arguments: kgate keeps them in its log."""
     found, on_kgate, front = [], 0, None
     for cmd in Walk(text, cwd, home).cmds:
         first = front if front and front.words[-len(cmd.words):] == cmd.words else cmd
         front = first if _base(cmd.words[0]) in ("env", "timeout", "nice") else None
-        if "kgate" in map(_base, cmd.words):
+        if any(word == "kgate" or word.endswith("/bin/kgate") for word in cmd.words):  # a folder of that name, as in tests/kgate, is not the command
             on_kgate += 1
-        elif not front and not _sets_variable(first, cmd) and (cmd.cwd is None or any(_has_kgate_file(place) for place in _places(cmd.cwd))):
-            spelling = _heavy_spelling(cmd.words) or ("heavy-gate" if "heavy-gate" in cmd.under else None)
+        elif not front and not _sets_variable(first, cmd) and not _holds_secret(text, cmd) and (cmd.cwd is None or any(_has_kgate_file(place) for place in _places(cmd.cwd))):
+            spelling = _heavy_spelling(cmd.words)
             found += [(first, spelling)] if spelling else []
     return found, on_kgate
+
+
+def _holds_secret(text, cmd):
+    """Whether an argument of the run is a variable named like a secret, or the command reads one from 1Password."""
+    return bool(re.search(r"\$\{?\w*(?:TOKEN|SECRET|KEY|PASS|CREDENTIAL)", " ".join(cmd.words), re.IGNORECASE) or re.search(r"\bop(?:-shim)? read\b", text))
 
 
 def _sets_variable(first, cmd):
