@@ -37,7 +37,7 @@ WRITES = [("Write", {"file_path": "/a", "content": "b"}, "write_file", {"Path": 
           ("CronCreate", {}, "schedule", {}), ("CronList", {}, "list_schedules", {}), ("mcp__plane__workitem", {"action": "create"}, "mcp_plane_workitem", {"action": "create"}),
           ("mcp__t3-code__t3_thread_launch", {}, "call_mcp_tool", {"ServerName": "t3-code", "ToolName": "tool_call", "Arguments": json.dumps({"name": "t3_thread_launch", "arguments": {}})}),
           ("mcp__t3-code__a_tool_t3_adds_later", {}, "mcp_t3-code_a_tool_t3_adds_later", {}), ("AToolClaudeAddsLater", {}, "a_tool_agy_adds_later", {})]
-
+OPENS_A_PULL_REQUEST = ("Bash", {"command": "gh pr create --fill"}, "run_command", {"CommandLine": "gh pr create --fill"})
 
 PASSES = {"claude": {""}, "antigravity": {"", "allow"}}  # Antigravity's browse-only check, in the same command, answers a shell command that passes with an allow
 
@@ -160,7 +160,7 @@ class Callers(Home):
     def test_example_4_a_builder_can_do_everything_as_before(self):
         for app in ("claude", "antigravity"):
             with self.subTest(app=app):
-                self.assertEqual(self.answers(self.thread("b-" + app, "Seat: Builder"), READS + WRITES, app), PASSES[app])
+                self.assertEqual(self.answers(self.thread("b-" + app, "Seat: Builder"), READS + WRITES + [OPENS_A_PULL_REQUEST], app), PASSES[app])
 
     def test_two_rows_with_the_model_of_reading_helpers(self):
         self.models(builder=SCOUT_MODEL)
