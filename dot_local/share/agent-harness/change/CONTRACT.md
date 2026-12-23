@@ -81,6 +81,16 @@ gets from the change, as a fact, with no ids, paths or code. Write what the
 change gives, not "you can now", because merged is not installed. Nothing
 refuses or stops a PR without the line; fleet-view only counts it.
 
+### The fault a repair names
+
+The PR body of a repair has one line about the fault it repairs, in one of two
+forms: `Caused by: #<number>, <what went wrong>. A reviewer had named it: yes|no`,
+or `Caused by: not a recent change`. The number is the PR that brought the fault
+in, as `OWNER/REPO#N` in another repository. A merge is a repair when it has the
+line, or when its title or its branch starts with the word fix, repair or revert.
+Nothing refuses, asks or warns about a line that is missing or wrong. The Monday
+page counts it as a gap.
+
 ## Closing out
 
 When the last PR for an intent is live, run `change closeout intent.json` from
@@ -128,7 +138,9 @@ on these two checks.
 
 After that, and after the tests pass, run `change review 42` from the
 checkout, on the same machine as `land`. The PR must not be a draft. It
-starts the `review` workflow for that exact head.
+starts the `review` workflow for that exact head. Before that it shows the
+owner's comments that no agent has marked as read. They do not stop a review;
+`land` does stop on them.
 
 A review may start as soon as the owner's card is open, before the answer. Until the yes, put the `Intent:` line that `change intent --ask`
 prints in the PR body, with the Plane and Builder lines. A "no" refuses the
@@ -327,6 +339,8 @@ happens in two rare cases:
    fix-forward card. Record a merge receipt only after successful readback.
 5. After the merge, comment on each cited Plane item and move it to Done,
    or to In Progress when a PR body has a `Remaining: <what is left>` line.
+   Log what each repair says of its fault as one `caused-by` row, and copy a
+   fault with a number into the review log.
    Send the Coordinator's thread one message that names every finding that was
    not fixed. Those a reviewer called serious come first, whatever
    was decided about them, and are marked as serious. Main gets a message
@@ -423,6 +437,17 @@ that merged. It has `pr`, `head` (the PR's own head), `reviewer`,
 `finding` (the id `change settle` shows), `text` and `reason`. The rows
 count serious findings that were declined, not risks that turned out real.
 To find those, compare the rows with defects found later in the same code.
+
+`action=caused-by` is one repair that merged, with its `pr`. Its outcome is
+`fault`, `not-recent`, or `missing` when there is no line that can be read. A
+`fault` has `cause` (`OWNER/REPO#N`), and `named` (true or false) when the line
+says whether a reviewer had named it. The words are not in the row. They are in
+the review log, as an `escape` of the change that brought the fault in
+(`findings-contract.md`): `found_by` is the repair and `text` the line after the
+number. `head` and `round` are those of that change's last review on this
+machine, and are left out when there is none. One repair writes one of each,
+also when a run is carried on after a stop. The Monday page counts the rows and
+does not read the escape.
 
 Investigate any readback mismatch or missed seeded fault immediately.
 Change course if the receipts average more than two attempts per merge

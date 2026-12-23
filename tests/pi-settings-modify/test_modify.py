@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "dot_pi/private_agent/modify_private_settings.json.tmpl"
 WORK_DATA = {"workGitHost": "git.example.test", "workGlmBaseUrl": "https://gateway.test", "workGlmKeyRef": "op://test/gateway",
              "workGlmModelId": "test-model", "workAwsProfile": "test-aws", "workDevportalMcpUrlRef": "op://test/devportal"}
+DEFAULT = {"personal": "claude-compat/claude-opus-5-6", "axon-work-computer": "anthropic/claude-opus-5-5"}  # the work computer stays on Opus 5.5
 PINNED = "git:github.com/cartwmic/pi-claude-request-compat@9ecb03a8cafa77b555f08f7d640762adeb89d219"
 
 
@@ -57,8 +58,7 @@ class ModifyScript(unittest.TestCase):
         for profile in self.scripts:
             with self.subTest(profile=profile):
                 s = self.modify(profile, {})
-                self.assertEqual(s["defaultModel"], "claude-opus-5-5")
-                self.assertEqual(s["defaultProvider"], "claude-compat" if profile == "personal" else "anthropic")
+                self.assertEqual("%s/%s" % (s["defaultProvider"], s["defaultModel"]), DEFAULT[profile])
                 self.assertEqual(s["defaultThinkingLevel"], "high")
                 self.assertEqual(s["compaction"], {"enabled": False, "reserveTokens": 100000})
                 self.assertEqual(s["codemode"], {"mode": "only"})
@@ -72,7 +72,9 @@ class ModifyScript(unittest.TestCase):
                     self.assertIn("work-glm/test-model", s["enabledModels"])
                     self.assertEqual(s["modelThinkingLevels"], {"anthropic/claude-opus-5-5": "medium"})
                 else:
-                    self.assertEqual(s["modelThinkingLevels"]["claude-compat/claude-opus-5-5"], "medium")
+                    self.assertEqual(s["modelThinkingLevels"][DEFAULT[profile]], "medium")
+                    self.assertIn(DEFAULT[profile], s["enabledModels"])
+                    self.assertIn("claude-compat/claude-opus-5-5", s["enabledModels"])  # still there to pick
 
     def test_an_empty_file_is_a_fresh_machine_and_the_final_newline_follows_the_file(self):
         for profile in self.scripts:
@@ -96,23 +98,22 @@ class ModifyScript(unittest.TestCase):
                 for key in ("theme", "hideThinkingBlock", "lastChangelogVersion", "deviceId", "defaultThinkingLevel", "futureKey"):
                     self.assertEqual(s[key], live[key], key)
                 self.assertEqual(s["modelThinkingLevels"]["my/model"], "low")
-                self.assertIn("claude-opus-5-5", json.dumps(s["modelThinkingLevels"]))  # ours added beside it
+                self.assertIn(DEFAULT[profile], s["modelThinkingLevels"])  # ours added beside it
                 self.assertIn("my/model", s["enabledModels"])
                 self.assertIn("npm:my-own-package", s["packages"])
                 self.assertIn({"source": "npm:object-form", "extensions": ["x"]}, s["packages"])
 
     def test_owned_keys_are_set_again_and_a_changed_thinking_entry_of_ours_is_kept(self):
         live = {"defaultModel": "something-else", "defaultProvider": "other", "tuiMode": "fullscreen", "compaction": {"enabled": True}, "codemode": {"mode": "off"},
-                "modelThinkingLevels": {"claude-compat/claude-opus-5-5": "xhigh", "anthropic/claude-opus-5-5": "xhigh"}}
+                "modelThinkingLevels": {key: "xhigh" for key in DEFAULT.values()}}
         for profile in self.scripts:
             with self.subTest(profile=profile):
                 s = self.modify(profile, live)
-                self.assertEqual(s["defaultModel"], "claude-opus-5-5")
+                self.assertEqual("%s/%s" % (s["defaultProvider"], s["defaultModel"]), DEFAULT[profile])
                 self.assertEqual(s["tuiMode"], "regular")  # owned: the documented way to change it is the template
                 self.assertEqual(s["compaction"]["enabled"], False)
                 self.assertEqual(s["codemode"], {"mode": "only"})
-                key = "claude-compat/claude-opus-5-5" if profile == "personal" else "anthropic/claude-opus-5-5"
-                self.assertEqual(s["modelThinkingLevels"][key], "xhigh")
+                self.assertEqual(s["modelThinkingLevels"][DEFAULT[profile]], "xhigh")
 
     def test_a_pin_bump_replaces_the_old_pin_and_a_missing_package_comes_back_in_our_order(self):
         live = {"packages": ["npm:mine", {"source": "git:github.com/cartwmic/pi-claude-request-compat@0000000000000000000000000000000000000000", "extensions": []},

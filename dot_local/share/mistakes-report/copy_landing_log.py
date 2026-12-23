@@ -28,7 +28,7 @@ NAMESPACE = os.environ.get("AGENT_SESSION_COPY_NAMESPACE") or "agent-host"
 TARGET = os.environ.get("AGENT_SESSION_COPY_TARGET") or "deploy/agent-host"
 CONTAINER = os.environ.get("AGENT_SESSION_COPY_CONTAINER") or "t3"
 
-# action/stage -> the outcomes that are copied: the rows the page reads. A test holds it equal to LANDED in process_week.py.
+# action/stage -> the outcomes that are copied: the rows the page reads. A test asks that the page knows each one (LANDED in process_week.py).
 STEP = ("ok", "refused")
 KEEP = {"land/load": (*STEP, "started"), "land/flag": (*STEP, "checked", "abstain"), "land/review": (*STEP, "written", "cache-miss", "reused"), "land/adjudication": STEP,
         "land/compose": (*STEP, "tested"), "land/merge": (*STEP, "sending"), "land/cleanup": (*STEP, "deleted", "failed"), "land/land": STEP, "land/after-merge": STEP,

@@ -161,7 +161,12 @@ async function launch() {
 }
 function review() {
   if (rest.length || !/^[1-9]\d*$/.test(arg)) throw Error("Use change review <pr>");
-  return start("review", here(), { pr: Number(arg) });
+  const repo = here(), target = repo + "#" + arg, from = repo.split("/")[0];
+  // It only shows them. land is the step that waits for an answer.
+  const { status } = spawnSync("comment-sync", ["check", "--pr", target, "--from", from], { stdio: "inherit" });
+  if (status !== 0) console.log("The review starts all the same, but land waits until the owner's comments are read and answered: comment-sync check --pr " +
+    target + " --from " + from + ", then comment-sync ack --pr " + target + " --ids <the IDs you read>.");
+  return start("review", repo, { pr: Number(arg) });
 }
 // List a PR's findings, or say what was done about one. A small one needs no mark.
 async function settle() {
@@ -264,6 +269,8 @@ function main() {
       "land merges when the review is complete, the owner's comments are answered and the tests pass on the exact combined commit.",
       "Include these lines in the PR body and replace the builder placeholder with your model ID. Add a line 'Remaining: <what is left>' if the Plane item is not finished by this PR, and a line 'Covers: 1, 5, 7' if this PR covers only those approved lines.",
       "Add one more line to the PR body: 'New for you: <one plain sentence of at most " + LONGEST + " characters that says what the owner gets from this change, as a fact; no ids, paths or code>', or 'New for you: nothing new'. Write what the change gives, not 'you can now', because merged is not installed.",
+      "If this change repairs a fault, put one line in the PR body: 'Caused by: #<number>, <what went wrong>. A reviewer had named it: yes|no' with the number of the change that brought it in (OWNER/REPO#N in another repository), or 'Caused by: not a recent change'.",
+      "Give each known limit to pr-open as --limit '<the limit>' --next '<what comes next>', in any words, and it writes the section.",
       record.plane, "Builder: <model>"].join("\n"));
   }
   console.log("Intent: " + record.sha256);
