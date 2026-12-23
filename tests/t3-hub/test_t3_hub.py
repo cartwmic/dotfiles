@@ -47,7 +47,7 @@ CLAUDE_FILE = ".config/t3-hub-claude-settings.json"
 TARGETS = (".t3/userdata/settings.json", CLAUDE_FILE, ".codex/config.toml")
 CODEX_VERSION = "9.9.9"
 WORKTREES = "/Volumes/Workshop/macbook/t3-worktrees"
-WINDOWS = {"claudeAgent": "200000", "coordinator": "200000"}  # T3's "Auto-compact after" (autoCompactWindow), strings
+WINDOWS = {"claudeAgent": "500000", "coordinator": "200000"}  # T3's "Auto-compact after" (autoCompactWindow), strings
 WORK_WINDOWS = {**WINDOWS, "claudeAgent": "300000"}
 WINDOW_IDS = tuple(WINDOWS)
 IDLE = "beforeCacheExpires"  # T3's "Compact idle threads: Before the cache expires (beta)" (top-level idleCompaction)
@@ -1215,8 +1215,8 @@ collapses {"a":1,"a":2} to {"a":2,...} and the first
         script = re.sub(r'"pi-lead":\{"config":\{"binaryPath":"[^"]*"\},"displayName":"Pi \(lead\)","driver":"pi","enabled":true\},', "", script)
         # and the judge instance (claude-judge, personal Linux): the head wants it, the merge base does not yet
         script = re.sub(r'"claude-judge":\{"config":\{"launchArgs":"[^"]*"\},"displayName":"Claude \(judge\)","driver":"claudeAgent","enabled":true\},', "", script)
-        # and Claude's compaction window: 200,000 on the head
-        script = script.replace('"claudeAgent":"300000"', '"claudeAgent":"200000"')
+        # and Claude's compaction window: 500,000 on the head
+        script = script.replace('"claudeAgent":"300000"', '"claudeAgent":"500000"')
         # The retired planner remains owned so stale instances are removed.
         def without_planner(match):
             entries = json.loads(match.group(1))
