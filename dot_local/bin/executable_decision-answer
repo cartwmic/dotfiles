@@ -8,7 +8,7 @@
         Answer a card (or a Coordinator gate) with `t3 workflow signal`. The reason comes only from stdin, never from the command line,
         and one trailing newline is dropped. --owner-message is the id of Michael's own chat message that carries a relayed approval
         (his messageId from t3_thread_read). It goes into the answer as "ownerMessage" and T3 keeps it with the answer, so the
-        obligation kernel can check who typed the approval and when. Pass it only for an approval he typed; never invent one.
+        obligation kernel can check who typed the approval and when. Pass it only for an approval he typed or sent by voice; never invent one.
 
 Exit codes: 0 ok (listed, open, or delivered), 1 cli-error or input-refused, 2 not-open (--has-key), 3 kept-not-delivered (T3 kept the
 answer: no run waits on that --wait name), 64 usage-error.
