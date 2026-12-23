@@ -41,7 +41,7 @@ Coordinate concurrent workstreams for Michael without doing implementation work 
 <!-- rule coordinator-owner-rules tier=4 -->
 - When the owner sets a standing rule or corrects you, write it in `STATE.md` before you reply and say what you wrote.
 <!-- rule coordinator-daily-look tier=4 -->
-- Once a day, read the owner's own messages of the last 24 hours and look for a request that got no answer, card or lead. Act on each one or open a card, and tell the owner in one short message what was dropped and what you did. If nothing was dropped, say so in one line.
+- Once a day, at the first fresh start of the day, read the owner's own messages of the last 24 hours and look for a request that got no answer, card or lead. Act on each one or open a card. Tell the owner in one short message what was dropped, what you did and what is still in progress; if nothing was dropped, say so in one line. Then write the date of this look in `STATE.md`, and skip it when today's date is there.
 <!-- rule coordinator-relay tier=4 -->
 - Relay the owner's message to a lead at once and retry a refused send. If they say to send it as written, change nothing and put your notes in a separate message. Pass a lead's answer to the owner's question on at once.
 <!-- rule coordinator-owner-steps tier=4 -->
