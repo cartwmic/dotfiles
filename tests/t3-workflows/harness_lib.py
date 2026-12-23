@@ -86,7 +86,9 @@ const tmpCfg = path.join(tmpRoot, 'cfg');
 const tmpState = path.join(tmpRoot, 'state');
 fs.mkdirSync(path.join(tmpCfg, 'agent-harness'), { recursive: true });
 fs.mkdirSync(tmpState, { recursive: true });
-const runtimeApprovalsPath = approvalsPath;
+// steward-x-list and steward-x-list-audit ship switched off (2026-12-23), and many scenarios drive the shared steward code through them: the copy the runs read turns those two on.
+const runtimeApprovalsPath = path.join(tmpRoot, 'approvals-for-runs.yaml');
+fs.writeFileSync(runtimeApprovalsPath, fs.readFileSync(approvalsPath, 'utf8').replace(/(\n  steward-x-list(?:-audit)?:\n(?:    .*\n)*?    enabled: )false/g, '$1true'));
 fs.copyFileSync(runtimeApprovalsPath, path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml'));
 process.env.XDG_CONFIG_HOME = tmpCfg;
 process.env.XDG_STATE_HOME = tmpState;

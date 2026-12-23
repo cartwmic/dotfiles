@@ -15,7 +15,7 @@ schedules:
   steward-x-list:
     kind: t3-workflow
     schedule: "daily 06:00"
-    enabled: true
+    enabled: false
     hosts: [agent-host]
     approved_by: michael
     approved_at: "2026-12-02"
@@ -47,7 +47,7 @@ schedules:
   steward-x-list-audit:
     kind: t3-workflow
     schedule: "daily 12:00"
-    enabled: true
+    enabled: false
     hosts: [agent-host]
     approved_by: "michael (Phase 4 Intent, shartifacts ca78dc4c37b773e42e416476)"
     approved_at: "2026-12-04"
