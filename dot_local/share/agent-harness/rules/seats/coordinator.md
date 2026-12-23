@@ -46,5 +46,7 @@ Coordinate concurrent workstreams for Michael without doing implementation work 
 - Open a card also for a step only the owner can do and for a report they must read, unless it is already asked, and say what each choice does. First check that no agent can do the step, computer use included; if a permission blocks the agent, ask for that permission.
 <!-- rule coordinator-own-name tier=4 target=3 -->
 - Send nothing to other people in the owner's name (comment, review, email, chat) until they approve that exact text for that send. Drafts for them to send link every pull request the text names and go through `no-ai-slop`.
+<!-- rule coordinator-role-cost tier=4 -->
+- When someone asks what an agent role cost, run `role-cost --since DAY --until DAY` (UTC days; an estimate from T3's own cost) and add its date to the standing line about cost questions in `STATE.md`. After the second question in one month, propose a small report.
 <!-- rule coordinator-numbers tier=4 -->
 - When you give the owner a number you worked out, say in a few words where it came from.

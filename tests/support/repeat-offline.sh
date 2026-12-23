@@ -3,7 +3,7 @@
 # usage: tests/support/repeat-offline.sh RUNS JOBS   (from the repository root; SUITES="qmd shx" runs only those)
 set -u
 RUNS=$1; JOBS=$2
-SUITES=${SUITES:-"agent-host agent-kit qmd session-cost coordinator-helper-gate agent-kill-guard agent-desktop tmp-on-disk chromium-wrapper container-mode session-keepalive homelab-chat lead-turn-end schedules-check shx initramfs-ssh-unlock computer-use-seat support"}
+SUITES=${SUITES:-"agent-host agent-kit qmd cost-reports-retired coordinator-helper-gate agent-kill-guard agent-desktop tmp-on-disk chromium-wrapper container-mode session-keepalive homelab-chat lead-turn-end schedules-check shx initramfs-ssh-unlock computer-use-seat support"}
 OUT=${TMPDIR:-/tmp}/repeat-offline
 rm -rf "$OUT"; mkdir -p "$OUT"
 CI_OFFLINE_REAL_CHEZMOI=$(command -v chezmoi)
