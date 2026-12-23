@@ -98,11 +98,11 @@ class WhatAWildcardReaches(HookCase):
     def test_a_cd_that_may_not_hold_hides_no_wildcard_path(self):
         """A cd in a group, in a pipe or in the background ends early: what follows runs in the folder before it."""
         for command in ("cd ~/.config; (cd /tmp; ls); (tar cf /tmp/a */*/Default)", "(cd /tmp/x; ls); cat $(ls */*/Default/x)", "(cd /tmp/x; ls); bash -c 'cat */*/Default/x'",
-                        "cd /tmp/x & cat */*/Default/x", "cd /tmp/x && sleep 1 & cat $(ls */*/Default/x)", "cd /tmp/x | tar c */*/Default", "cd /tmp/x || cat */*/Default/x",
+                        "cd /tmp/x & cat */*/Default/x", "cd /tmp/x && make & cat $(ls */*/Default/x)", "cd /tmp/x | tar c */*/Default", "cd /tmp/x || cat */*/Default/x",
                         "sh " + write_script(self.home, "group.sh", "(cd /tmp/x; ls)\ncat */*/Default/x\n")):
             with self.subTest(command=command):
                 self.assert_refused(self.run_command(command), command)
-        for command in ("(cd /tmp/x && ls */*)", "cd tests && (ls fixtures/*/*)", "(cd docs; wc -l guides/*/*) && ls src/*/*", "cd /tmp/x && ls */*/y | head", "cd tests; sleep 1 & ls fixtures/*/*"):
+        for command in ("(cd /tmp/x && ls */*)", "cd tests && (ls fixtures/*/*)", "(cd docs; wc -l guides/*/*) && ls src/*/*", "cd /tmp/x && ls */*/y | head", "cd tests; make & ls fixtures/*/*"):
             with self.subTest(command=command):
                 self.assert_allowed(self.run_command(command), command)
 
