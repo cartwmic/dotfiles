@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -117,10 +118,21 @@ class Machine:
         path = self.hooks / name
         path.write_text(SLOW % seconds + path.read_text())
 
+    def lines(self):
+        return [json.loads(line) for line in self.log.read_text().splitlines()] if self.log.exists() else []
+
     def refusals(self):
         """The guard log's lines for checks that ran out of time."""
-        lines = [json.loads(line) for line in self.log.read_text().splitlines()] if self.log.exists() else []
-        return [line for line in lines if "timed_out_s" in line]
+        return [line for line in self.lines() if "timed_out_s" in line]
+
+    def notes(self, checks):
+        """The guard log's lines for checks that were slow but answered, once `checks` different ones are there. Another process writes them, so they can come just after the answer."""
+        end = time.monotonic() + 30
+        while True:
+            found = [line for line in self.lines() if line["action"] == "slow"]
+            if len({line["check"] for line in found}) >= checks or time.monotonic() > end:
+                return found
+            time.sleep(0.05)
 
     def attempt(self, app, tool, value):
         """An agent's call: `shell` with a command, or `publish` with a page. Returns (whether it ran, what the agent reads)."""

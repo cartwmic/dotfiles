@@ -76,7 +76,7 @@ UPKEEP = {"bench", "prepare-rollback", "eval-bridge"}                # not check
 UNNAMED = {"triage": "watchdog-triage"}                              # an action that can leave its rule out -> the rule
 ANSWERS = {"refused", "flagged", "passed", "clean", "sorted"}
 MODES = ("off", "once", "count", "always", "")
-NOTES = {"told", "reseat", "unsourced"}                              # guard.jsonl: what the check on agents' briefs notes there. None is a refusal; its refusals name a door, not a rule
+NOTES = {"told", "reseat", "unsourced", "slow"}                      # guard.jsonl: what the check on agents' briefs notes there (its refusals name a door, not a rule), and a safety check that was slow. None is a refusal
 # actions.jsonl: every row that land (before and since #2122) and the review command write under these actions. Any other row of theirs is one that cannot be read; other actions are not used here.
 STEP = ("ok", "refused")
 LANDED = {"land/load": (*STEP, "started"), "land/flag": (*STEP, "checked", "abstain"), "land/review": (*STEP, "written", "cache-miss", "reused"), "land/adjudication": STEP,
