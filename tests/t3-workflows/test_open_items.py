@@ -2,8 +2,7 @@
 """open-items (dot_local/bin/executable_open-items): the open decision cards and owner gates as data (--json, --match, --measures).
 
 The printed list is gone: the owner's check-in is fleet-view's. Only `t3` is faked (DECISION_T3_BIN): a fixture file says what
-`t3 workflow questions` returns (`--kind decision` for the card call, the unfiltered call for the gate call), and what `t3 workflow signal`
-prints. Fault injection makes one of those calls fail. The card and gate shapes follow the live `t3 workflow questions --json` output (2026-12-09).
+`t3 workflow questions` returns, and what `t3 workflow signal` prints. Fault injection makes a call fail. The card and gate shapes follow the live `t3 workflow questions --json` output (2026-12-09).
 
     python3 tests/t3-workflows/test_open_items.py -v
 """
@@ -35,11 +34,11 @@ if os.environ.get("FAKE_T3_LOG"):
     with open(os.environ["FAKE_T3_LOG"], "a", encoding="utf-8") as handle:
         handle.write(json.dumps(args) + "\n")
 if args[:2] == ["workflow", "questions"]:
-    fault = fx.get("faults", {}).get("kind" if "--kind" in args else "all")
+    fault = fx.get("faults", {}).get("all")
     if fault:
         sys.stderr.write(fault["stderr"])
         sys.exit(fault["exit"])
-    payload = fx["decision"] if "--kind" in args else fx["all"]
+    payload = fx["all"]
     sys.stdout.write((payload if isinstance(payload, str) else json.dumps(payload)) + "\n")
     sys.exit(0)
 if args[:2] == ["workflow", "list"]:
@@ -116,9 +115,9 @@ class OpenItems(unittest.TestCase):
         self.log = self.tmp / "decision-cli.jsonl"
         self.t3_log = self.tmp / "t3-calls.jsonl"
 
-    def fixture_with(self, decision=(), all_items=(), faults=None, signal_reply=None, ended=None):
-        """decision: the --kind decision list. all_items: the unfiltered list, or raw text to print as it is. ended: {status: [runs]} for `workflow list --status`."""
-        doc = {"decision": list(decision), "all": all_items if isinstance(all_items, str) else list(all_items), "faults": faults or {}}
+    def fixture_with(self, all_items=(), faults=None, signal_reply=None, ended=None):
+        """all_items: the list, or raw text to print as it is. ended: {status: [runs]} for `workflow list --status`."""
+        doc = {"all": all_items if isinstance(all_items, str) else list(all_items), "faults": faults or {}}
         if ended is not None:
             doc["ended"] = ended
         if signal_reply is not None:
@@ -216,8 +215,7 @@ class Faults(OpenItems):
 
     def test_the_log_holds_no_card_or_gate_text(self):
         secret = "SECRET-TITLE-XYZ"
-        self.fixture_with(decision=[card("k-s", secret, run_id="run-s")],
-                          all_items=[card("k-s", secret, run_id="run-s"), gate("approve-plan", "run-p", secret, PLAN_CHOICES)])
+        self.fixture_with(all_items=[card("k-s", secret, run_id="run-s"), gate("approve-plan", "run-p", secret, PLAN_CHOICES)])
         r = self.run_open_items(args=["--json"])
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn(secret, r.stdout, "the secret is printed to the user")
@@ -287,7 +285,7 @@ class Movers(OpenItems):
         plan = gate("approve-plan", "run-p", "Plan?", PLAN_CHOICES)
         revised = gate("approve-plan-o1", "run-p2", "Round two?", PLAN_CHOICES, links=[{"label": "Plan", "url": "https://example.test/plan2"}])
         agent = gate("repair-stop-review-r2", "run-a", "Review?", PLAN_CHOICES)
-        self.fixture_with(decision=[c], all_items=[c, plan, revised, agent])
+        self.fixture_with(all_items=[c, plan, revised, agent])
         r = self.run_open_items(args=["--json"], real=True)
         self.assertEqual((r.returncode, r.stderr), (0, ""))
         entries = {e["key"]: e for e in json.loads(r.stdout)}
@@ -304,7 +302,7 @@ class Movers(OpenItems):
         plan = gate("approve-plan", "run-p", "Plan?", PLAN_CHOICES)
         plan["request"]["choices"] = ["approve", "reject", "other"]
         plan["request"]["choiceDetails"] = [{"value": "other", "description": "Something else.", "requireReason": True}]
-        self.fixture_with(decision=[], all_items=[plan])
+        self.fixture_with(all_items=[plan])
         r = self.run_open_items(args=["--json"], real=True)
         self.assertEqual((r.returncode, r.stderr), (0, ""))
         entry = json.loads(r.stdout)[0]
@@ -626,7 +624,7 @@ class Fold(OpenItems):
         c = card("k-old", "A decision?", run_id="run-c", links=[{"label": "Plan", "url": url}])
         c["request"]["data"]["item"] = "a free-text item that names no gate"
         plan = gate("approve-plan", "run-p", "Plan?", PLAN_CHOICES, links=[{"label": "Plan", "url": url}])
-        self.fixture_with(decision=[c], all_items=[c, plan])
+        self.fixture_with(all_items=[c, plan])
         r = self.run_open_items(args=["--json"])
         self.assertEqual((r.returncode, r.stderr), (0, ""), r.stderr)
         entries = {e["key"]: e for e in json.loads(r.stdout)}

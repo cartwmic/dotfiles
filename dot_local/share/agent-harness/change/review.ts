@@ -182,7 +182,7 @@ export function markQuestion(record: ReviewRecord, id: string, mark: Pick<Mark, 
   return ownerQuestion(["land-finding", record.repo + "#" + record.pr, id, mark.at].join("-"),
     "Merge " + record.repo + "#" + record.pr + " with this risk " + (mark.mark === "declined" ? "left as it is" : "left for a follow-up") +
       "? The reviewer says: " + finding.breaks + " The lead says: " + mark.reason,
-    "Approve only if you accept this risk.");
+    "Approve: " + mark.reason);
 }
 
 export function misfits(record: ReviewRecord): Reviewed[] {

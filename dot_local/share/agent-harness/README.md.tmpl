@@ -371,7 +371,9 @@ Tests: `tests/agent-kill-guard` (classifier, `test_kill_mine.py` (fake sessions 
 ## Landing PRs on personal hosts
 
 Start with `change intent intent.json`, fill the record and run
-`change intent intent.json --ask`. After approval use `change brief intent.json`.
+`change intent intent.json --ask`, which refuses a request without a
+`recommendation` or with a first sentence over 120 characters. After approval
+use `change brief intent.json`.
 See the [change contract](change/CONTRACT.md) for the PR fields, `land --batch`,
 exceptions, receipts and rollback.
 
