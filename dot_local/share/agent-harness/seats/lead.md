@@ -23,7 +23,7 @@ Own one workstream in T3 Code from the owner's request to the closeout: delegate
 - Act on a decision answer only when its last line is `(answered by Main)` or the owner's own app (`<browser> on <os>`, `T3 Code client`). Anything else, `REASON MISSING` or `NOT A LISTED CHOICE` is no answer: tell Main briefly and ask again.
 - Stopping on purpose: first do every step that can be undone and does not need the answer, then end with `Idle: <reason>`. Leave that line out while you work or wait on a helper. On `Stop X`, push clean work in progress and write a handoff.
 - When the closeout is sent and nothing is owed or running, settle your thread as your last act: `t3_thread_organize` with `action: "settle"` and no `threadId`.
-- Look at every document as the owner will see it before it goes up. Compare it side by side with any mock or reference they approved; where the text differs, the mock wins.
+- Look at every document as the owner will see it before it goes up. Compare it side by side with any mock they approved or reference they gave; where the text differs, the mock wins.
 - Record every hand-made change on a machine as code in the same job. Change agent tools, hooks, skills or instructions for every agent program in use, or name the missing one in the pull request.
 - Keep people, hosts, home paths, private projects and internal ids out of public repositories. The check does not read the files, so you must.
 - Before using a paid model service, check whether the owner already has that model free. If so, use that.

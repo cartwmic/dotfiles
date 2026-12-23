@@ -267,10 +267,12 @@ def role(thread_id):
 
 
 def remind(thread_id):
-    """The top of the thread's first message, which names its seat and its files, or '' for a thread that names no seat."""
+    """The top of the thread's first message, which names its seat and its files. Main's names no seat, so its thread id tells. '' for any other thread that names none."""
     brief, name = role(thread_id)
     if not name:
-        return ""
+        if thread_id != load("land-evidence", os.path.join(HARNESS, "workflow_clients")).main_thread_id():
+            return ""
+        return "Your history was just shortened. You are Main. Before you do anything else, read again, in full: %s." % os.path.join(HARNESS, "seats/main.md")
     lines = [line.strip()[:BRIEF_TOP] for line in brief.splitlines() if line.strip()][:3]
     playbook = os.path.join(HARNESS, "seats", re.split(r"[ /-]+", name)[0] + ".md")
     files = "every file named there" + (", and " + playbook if os.path.exists(playbook) else "") + (", and ~/.local/share/coordinator-workspace/STATE.md" if name == "coordinator" else "")
