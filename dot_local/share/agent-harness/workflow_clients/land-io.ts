@@ -175,7 +175,7 @@ export function landIo(p: { repo: string; projectPath: string }) {
     if (bar.bar === "shared" && !intent.card) throw Error("Shared work requires an approved intent. Run change intent <file> --ask");
     if (intent.card) {
       const card = review ? await evidence("answer", question(intent).key)
-        : await evidence("card", intent.card).catch(() => { throw Error("Await owner decision " + intent.card + ", then retry land. If that card was withdrawn, run change intent <file> --ask again"); });
+        : await evidence("card", intent.card).catch(() => { throw Error("Await owner decision " + intent.card + ", then retry land. If that card was withdrawn, change a line or an example, run change intent <file> --ask and cite the new Intent line"); });
       if (review && card && card.choice !== "approve") {
         throw Error("The owner did not approve this request, so it is not reviewed. Change the request and run change intent <file> --ask");
       }
