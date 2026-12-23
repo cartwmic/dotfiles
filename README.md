@@ -770,7 +770,7 @@ not have finished (and may be half of a change). Builders, leads and the Loop En
   the checkout's base). The gate says no until the main run that covers your merge has passed (a run cancelled by a newer push is covered by the next one). Then nothing is
   applied and the command exits 1: wait, and run it again.
   Every pull request runs the full suite across 11 Linux runners and one macOS runner. The required `ci-ok` job checks that all 12 runners passed,
-  along with `release-pins` and `pr-checks`. The `pr-checks` job runs preflight and checks test edits, rule rekey trailers, proof shape,
+  along with `release-pins` and `pr-checks`. The `pr-checks` job runs preflight and checks rule rekey trailers, proof shape,
   the refusal baseline and test coverage. Each runner verifies its own results, so you can rerun just the failed jobs.
 
   On a push to main, `plan` looks for a successful pull request run on the exact same Git tree. It checks every required job before reusing that run.

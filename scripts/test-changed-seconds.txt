@@ -103,7 +103,6 @@ tests/t3-hub 44.0
 tests/t3-pin 48.7
 tests/t3-pin-check 22.2
 tests/t3-workflows 564.6
-tests/test-edit-check 62.2
 tests/test-ledger 35.8
 tests/tmp-on-disk 34.4
 tests/triaging-automated-review 15.6
