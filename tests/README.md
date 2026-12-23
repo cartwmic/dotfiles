@@ -56,12 +56,11 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/agent-check/` | Black-box and conformance tests for agent-check (M1/M2). |
 | `tests/agent-desktop/` | `agent-desktop` on every computer: the Linux command, the macOS script, install step and kitty relay, the Windows (G14) bridge and files, the shared bad-call contract, the doc and the live-run record check. Needs PowerShell 7.7 or newer. |
 | `tests/agent-docker/` | Black-box tests for the agent docker config (docs/agent-docker.md). |
-| `tests/agent-events/` | The always-on agent-events exporter's chezmoi setting. |
+| `tests/agent-events/` | The agent-events exporter's chezmoi setting (off by default). |
 | `tests/agent-host/` | The `agentHost.disableTimers` and `agentHost.removeCoordinatorHook` settings. |
 | `tests/agent-kill-guard/` | The bash-engine rules in `bash_rules.py` that refuse `pkill`, sleep-poll loops and the other guarded commands. |
 | `tests/agent-kit/` | The pinned agent-kit install. |
-| `tests/agent-kit-bump/` | `agent_kit_bump.py`, the agent-kit version bump script. |
-| `tests/agent-kit-switch/` | The agent-kit wrappers, their lib and the settings file: managed on the personal profile only. |
+| `tests/agent-kit-switch/` | The agent-kit `change` wrapper and its lib: managed on the personal profile only. The retired `workflows` command and bump script are removed there. |
 | `tests/agent-scratch/` | Black-box tests for agent scratch on the Workshop SSD (docs/agent-scratch.md). |
 | `tests/anthropic-stall-retry/` | Manual journey (`stall_retry.py`) for the anthropic-stall-retry Pi extension, against a scripted local backend. |
 | `tests/antigravity/` | Antigravity (agy) on the personal profile: the gate and pin, the T3 bridge, the launch shim and its T3 PATH order, the hooks.json guards (Shell guard, artifact adapter, `agent-check stop`), and MCP, skill and instruction parity. |
@@ -162,7 +161,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/qmd/` | QMD: install and collections, `qmd-export`, `qmd-refresh` and its daily cleanup, the approval and collection-count check, and the macOS schedule and Linux timer. |
 | `tests/recap-proof/` | Drive proof.py's public scenario against a scripted external chezmoi. |
 | `tests/refusal-log/` | Black-box test for dot_local/bin/executable_agent-refuse, the one way a dotfiles shell command refuses. |
-| `tests/release-pins/` | `scripts/check-release-pins.py` and `agent_kit_bump.py`, the release-pin check and the bump that satisfies it. |
+| `tests/release-pins/` | `scripts/check-release-pins.py`, the release-pin check for the Loop Engine tools. |
 | `tests/release-skills/` | Black-box tests for dot_local/user_scripts/executable_import_release_skills.py. |
 | `tests/repo-settings-check/` | repo-settings-check, run as a person runs it, against a scripted `gh` that answers like GitHub does for a repository whose settings are all as expected. |
 | `tests/review-intent/` | Black-box test for dot_local/bin/executable_review-intent against a scripted ledger. |

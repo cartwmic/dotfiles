@@ -777,7 +777,7 @@ Tests: `tests/dotfiles-update` (real chezmoi, scratch repository and HOME; the r
 
 `dotfiles-apply` (personal profile only: it refuses on any other, and is not deployed there) is the one command that puts dotfiles on an agent machine. The rule it
 follows is "deploy only a commit `ci-main-status --tip` approves": a merge is not a deploy, and a bare `chezmoi apply` after a merge installs a commit whose tests may
-not have finished (and may be half of a change). Builders, leads, the Loop Engine and agent-kit bump tools call it; nothing else should apply on a shared machine.
+not have finished (and may be half of a change). Builders, leads and the Loop Engine bump tool call it; nothing else should apply on a shared machine.
 
     dotfiles-apply --contains <merge commit> <destination path>...    # a change: only its own paths
     dotfiles-apply --contains <merge commit> --whole-commit           # everything pending in the tested commit
@@ -805,9 +805,9 @@ not have finished (and may be half of a change). Builders, leads, the Loop Engin
   `dotfiles-apply` deploys the newest main commit that has a green run, a manual run included (`ci-main-status --tip dotfiles --contains` reads `push` and `workflow_dispatch` runs).
   When no green run contains the merge it says `untested`, then tries the curated route below, and refuses naming the pull request that has no receipt.
   The change-course number is read from the measures file: a main red found later, by a run started on demand, that a merged pull request's curated set missed, more than twice in the
-  first 10 merges (the queries are in `main-batch-run`'s help). The pin bump tools do not start a main run. Before they merge, each runs the suites its pull request touches on kgate,
-  one job each, from a clean worktree of the PR head (`RECEIPT_SUITES` in the tool: `tests/release-pins` for agent_kit_bump.py, `tests/release-skills` and `tests/loop-engine-bump` for
-  loop_engine_bump.py); kgate's log of them is the receipt, and their apply takes the same route as any other: a green main run, or receipts.
+  first 10 merges (the queries are in `main-batch-run`'s help). The pin bump tool does not start a main run. Before it merges, it runs the suites its pull request touches on kgate,
+  one job each, from a clean worktree of the PR head (`RECEIPT_SUITES` in loop_engine_bump.py: `tests/release-skills` and `tests/loop-engine-bump`);
+  kgate's log of them is the receipt, and its apply takes the same route as any other: a green main run, or receipts.
   **Curated.** When no green run contains your change, `dotfiles-apply` asks the gate once more (`ci-main-status --tip dotfiles --contains SHA --curated`).
   Main's head is applied when every pull request merged since the newest green main commit has a green kgate receipt for its merged head (the same reader as agent-kit's soft
   gate: every command kgate ran on that head and tree, each one's newest run exiting 0). A green main run still wins. If one pull request has none (nothing ran, the newest run failed,
@@ -823,10 +823,8 @@ not have finished (and may be half of a change). Builders, leads, the Loop Engin
 - With paths it applies those paths only (each as itself, and a named directory also stands for the pending paths under it; the directories above a new one first; a script, named by the path `chezmoi status` shows,
   through chezmoi so its run is recorded). It stops, applying nothing, when anything else is pending that you did not name, and lists it. `--whole-commit` (or no paths)
   takes everything pending, by `dotfiles-update --no-pull`, which holds back a path edited on the machine and says so. `--leave-pending PATH` (repeatable) names a path
-  that a later run applies, so it does not stop this one; the Loop Engine and agent-kit bump tools use it for the scripts a bump leaves for a full apply.
+  that a later run applies, so it does not stop this one; the Loop Engine bump tool uses it for the scripts a bump leaves for a full apply.
 - A change that is already on the machine is "nothing to do" and exit 0, and the line names the tested commit and the run that tested it (the log has both).
-- A Loop Engine bump and an agent-kit bump in one PR (`agent_kit_bump.py --pr N`) cannot each apply only their own files, because each leaves the other's pending: take the
-  tested merge once with `--whole-commit`, then run both tools again.
 - It shows `chezmoi diff`, applies, then exits 1 unless nothing it applied is still pending.
 - A change to a workflow file (`~/.t3/workflows/*.ts`, from `dot_t3/workflows/` in the source) is refused while a `change`, `merge-gate` or `vouch` run is open on the host
   (`running`, `waiting` or `paused`). The command reads them with `t3 workflow list --status <status> --json` (read only: nothing is started or changed in T3). The check runs before the
@@ -843,7 +841,7 @@ not have finished (and may be half of a change). Builders, leads, the Loop Engin
 - The pod start script that applies at every container start does not call it yet (it lives in the homelab repository). The hook rule that refuses a bare `chezmoi apply` in an agent session is a separate change.
 
 Tests: `tests/dotfiles-apply` (real chezmoi and git against a scratch source and HOME, and a stub gate that answers like the real one; `test_the_bad_day` is the past case),
-`tests/loop-engine-bump` and `tests/agent-kit-bump` (their apply step goes through the command).
+`tests/loop-engine-bump` (its apply step goes through the command).
 
 ## Renaming numbered videos (`video-rename`)
 
