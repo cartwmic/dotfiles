@@ -8,9 +8,7 @@ renewed, how to park coordinatord, and what to watch.
 
 | Schedule (`~/.config/agent-harness/schedule-approvals.yaml`) | When | Host | What it does |
 |---|---|---|---|
-| `steward-x-list` | daily 06:00 PT | pod | X list scan for blocklist and bot-phrase candidates (read-only) |
-| `steward-x-list-audit` | Sundays (fires daily 12:00, skips other days) | pod | blocklist audit |
-| `steward-token-efficiency` | daily 08:00 | pod | weekly-limit warning from the `burn-daily` reading; when the limits hub does not answer it says the reading is missing |
+| `steward-token-efficiency` | daily 08:00 PT | pod | weekly-limit warning from the `burn-daily` reading; when the limits hub does not answer it says the reading is missing |
 | `steward-token-burn-rate` | every 30 min | pod | wakes the scout only when the burn-rate check finds a new gap |
 | `steward-retro` | daily 17:30 (weekly retro Mondays) | pod | retro of recurring mistakes; reads `~/git/retro` |
 | `steward-retro-mistakes-report` | Mondays 07:30 | pod | runs `mistakes-report`, logs the page URL; no model |
@@ -22,7 +20,7 @@ renewed, how to park coordinatord, and what to watch.
 
 `steward-board-grooming` checks each issue's GitHub labels and does not list an issue labelled `parked`, or its Plane mirror, until the label is removed. The lead or Michael adds and removes the label.
 
-Stewards that share a family share one T3 thread (`steward-board-grooming` family; `steward-x-list` family), so two turns never
+Stewards that share a family share one T3 thread (`steward-board-grooming` family), so two turns never
 run on one thread at once. Every other steward has its own.
 
 A steward that has a model-free check runs it first (`precheck`): `burn-check.ts` from `~/.local/share/steward-checks/` (dotfiles deploys it; node runs it, read-only)

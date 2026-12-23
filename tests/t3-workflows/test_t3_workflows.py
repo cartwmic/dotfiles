@@ -26,8 +26,8 @@ const userTimers = JSON.parse(process.argv[8]);
 const t3Tasks = JSON.parse(process.argv[9]);
 const omarchySchedules = JSON.parse(process.argv[10]);
 const hostsOf = (n) => (n === 'watchdog-hourly' ? ['omarchy', 'agent-host'] : n === 'coordinator-clear' ? ['omarchy'] : n === 'steward-obligations' ? ['omarchy'] : userTimers.includes(n) ? ['omarchy'] : ['seedbox-sweeper', 'syncthing-watch', 'homelab-steward-renovate'].includes(n) ? ['homelab-cluster'] : n === 'pve-pool01-replicate' ? ['pve'] : omarchySchedules.includes(n) ? ['omarchy'] : t3Tasks.includes(n) ? ['budget-steward'] : ['agent-host']);
-// every row is on except agent-events (retired 2026-12-22, docs/agent-kit-frozen.md) the two x-list schedules (stopped 2026-12-23) and landing-log-copy (waits for the owner's yes)
-const isOn = (n) => !['agent-events', 'landing-log-copy', 'steward-x-list', 'steward-x-list-audit'].includes(n);
+// every row is on except agent-events (retired 2026-12-22, docs/agent-kit-frozen.md) and landing-log-copy (waits for the owner's yes)
+const isOn = (n) => !['agent-events', 'landing-log-copy'].includes(n);
 for (const name of scheduled) {
   const host = hostsOf(name)[0];
   if (stewardsMod.isScheduleEnabledInText(approvalsRaw, name, host) !== isOn(name)) fail(`isScheduleEnabledInText returned ${!isOn(name)} for ${isOn(name) ? 'enabled' : 'disabled'} entry: ${name}`);

@@ -249,7 +249,7 @@ class FleetSourcesPure(unittest.TestCase):
             json.dumps({"utc": "2026-12-20T13:00:00Z", "workflow": "watchdog-hourly", "outcome": "quiet"}),
             json.dumps({"utc": "2026-12-20T13:00:00Z", "workflow": "watchdog-hourly", "outcome": "healthy"}),
             json.dumps({"utc": "2026-12-20T13:00:00Z", "workflow": "watchdog-hourly", "outcome": "Quiet"}),
-            json.dumps({"utc": "2026-12-20T13:00:00Z", "workflow": "steward-x-list", "outcome": "skipped-disabled"}),
+            json.dumps({"utc": "2026-12-20T13:00:00Z", "workflow": "steward-retro", "outcome": "skipped-disabled"}),
             json.dumps({"utc": "2026-12-20T13:00:00Z", "workflow": "decision", "outcome": "timeout"}),
             json.dumps({"utc": "2026-12-20T13:00:00Z", "workflow": "watchdog-hourly", "outcome": "alerted:ack", "detail": "2 faults"}),
         ]
@@ -258,7 +258,7 @@ class FleetSourcesPure(unittest.TestCase):
         self.assertEqual(alerts[0]["detail"], "2 faults")
 
     def test_only_possible_alert_lines_are_parsed(self):
-        for workflow, outcome, expected in (("watchdog-hourly", "Alerted:ACK", True), ("steward-x-list", "failed", True),
+        for workflow, outcome, expected in (("watchdog-hourly", "Alerted:ACK", True), ("steward-retro", "failed", True),
                                             ("watchdog-hourly", "quiet", False), ("change", "failed", False),
                                             ("watchdog-hourly", "brand-new-word", True), ("watchdog-hourly", None, True)):
             row = {"workflow": workflow, "outcome": outcome}

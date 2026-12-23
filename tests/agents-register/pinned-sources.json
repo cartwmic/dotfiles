@@ -58,10 +58,6 @@
       "burn-rate",
       "burn-daily",
       "lead-upgrade"
-    ],
-    "x-list": [
-      "daily",
-      "audit"
     ]
   },
   "alert_steward_pins": [
