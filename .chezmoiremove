@@ -137,7 +137,6 @@
 # copier. Compat now reuses Pi's own Anthropic OAuth login.
 Library/LaunchAgents/com.cartwmic.sync-claude-pi-auth.plist
 .local/bin/sync-claude-pi-auth.sh
-.local/share/pi-patches/hide-nonbridge-claude-models
 
 # Retired 2026-09-30: replace Luna-only Fast injection with pi-codex-fast.
 # Removing source alone leaves the old extension active on existing hosts.
@@ -239,17 +238,9 @@ bin/herdr-overview-proof
 .local/share/agent-events/test_agent_events_review.py
 .local/share/agent-events/__pycache__
 
-# Retired 2026-09-05 (5d63eac5): the openai-codex-gpt-6-astra Pi patch, replaced by a context window override. A machine that applied it
-# before then still has the deployed directory, which chezmoi does not delete by itself; its --check fails when Pi has no such catalog.
-.local/share/pi-patches/openai-codex-gpt-6-astra
-
 # Retired 2026-11-15 (cartwmic/dotfiles#434, Michael ask #1040): the Playwright MCP server. Its pi-mcp-lazy seed is no longer shipped.
 # (~/.local/state/pi-mcp-lazy/playwright.json is a derived copy, not managed here; it is inert once servers.list drops the name.)
 .local/share/pi-mcp-lazy/seed/playwright.json
-
-# Retired 2026-11-27: the cursor-provider Pi patch, a no-op restore of an old @marckrenn splice that both profiles replaced with the cartwmic/pi-sub fork.
-# A machine that deployed it still has the directory, which chezmoi does not delete by itself.
-.local/share/pi-patches/cursor-provider
 
 # Retired 2026-11-27: the phone notification jump into a Herdr pane (herdr-jump on
 # the phone, herdr-agent-jump on the Mac). Nothing writes a termux://herdr-jump link.
@@ -364,6 +355,14 @@ bin/herdr-jump
 {{ end -}}
 {{ end -}}
 
+# Retired 2026-12-22: our changes inside Pi, and the add-ons that do nothing without them. Pi runs from its plain files; 99_remove_pi_patches.sh puts
+# those back once. Prune once every machine has applied.
+.local/share/pi-patches
+.local/user_scripts/apply_pi_patches.sh
+.pi/agent/extensions/pi-patch-guard
+.pi/agent/extensions/standing-reminder
+.pi/agent/extensions/anthropic-stall-retry
+
 # Renamed 2026-12-22 to 40-agent-fence.conf. Left in place, the 90- name would beat the limits a person saves with `agent-limits` (50-*.conf). Personal Linux only,
 # the only place that had it. Prune once every personal Linux machine has applied.
 {{ if and (eq .profile "personal") (eq .chezmoi.os "linux") -}}
@@ -374,4 +373,14 @@ bin/herdr-jump
 # Personal only, the only profile that had it. Prune once every personal machine has applied.
 {{ if eq .profile "personal" -}}
 .local/bin/coordinator-digest
+{{ end -}}
+
+# Retired 2026-12-22 (docs/agent-kit-frozen.md): the agent-kit version bump script, and the unused `workflows` command with its link and settings file. Personal is
+# the only profile that had them. The catalog it wrote (~/.local/share/workflows) stays. The agent-events units are not listed: scripts 70 and 77 stop the timer
+# and then remove them. Prune once every personal machine has applied.
+{{ if eq .profile "personal" -}}
+.local/bin/workflows
+.config/workflows/workflows.toml
+.local/share/agent-kit/bin/workflows
+.local/user_scripts/agent_kit_bump.py
 {{ end -}}

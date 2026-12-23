@@ -1,6 +1,6 @@
 {{- /* agent_events_config: the always-on agent-events exporter's settings as JSON {"enabled", "machine", "endpoint"} plus "engine" when it is "ts" and "export" when it is false
 (dot_local/share/agent-events/README.md). Local chezmoi data agentEvents:
-  enabled   true or false. Default: true on the personal profile, false everywhere else (the work Mac sends nothing until it is set there).
+  enabled   true or false. Default: false on every profile (off on personal since 2026-12-22, docs/agent-kit-frozen.md). Set true to run the timer on a machine.
   machine   the machine label on every series: a lowercase letter, then up to 31 lowercase letters, digits or hyphens.
             Default: personal on the personal profile, work on axon-work-computer, none elsewhere (then required when enabled).
   endpoint  the collector's OTLP/HTTP metrics URL, http or https, ending in /v1/metrics.
@@ -30,7 +30,7 @@ Used by the plist, its load script and .chezmoiignore. Any other key or value fa
 {{-   end -}}
 {{- end -}}
 {{- $profile := printf "%v" (dig "profile" "" .) -}}
-{{- $on := printf "%v" (eq $profile "personal") -}}
+{{- $on := "false" -}}
 {{- if hasKey $raw "enabled" -}}{{- $on = printf "%v" (get $raw "enabled") -}}{{- end -}}
 {{- if (includeTemplate "agent_host_config" . | fromJson).disableTimers -}}{{- $on = "false" -}}{{- end -}}
 {{- $machine := get (dict "personal" "personal" "axon-work-computer" "work") $profile -}}

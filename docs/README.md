@@ -8,6 +8,7 @@ Status: `current` means a tracked file outside `docs/` refers to the doc by name
 |---|---|---|
 | [agent-desktop.md](./agent-desktop.md) | One command, `agent-desktop`, lets an agent see and drive the screen. | current |
 | [agent-docker.md](./agent-docker.md) | Why agents on a personal Mac get a docker config without the credential helper, and which files deploy it | current |
+| [agent-kit-frozen.md](./agent-kit-frozen.md) | Why the installed agent-kit stays at 0.94.0, what still uses it, and what would let it go | current |
 | [agent-scratch.md](./agent-scratch.md) | Moving agent scratch (work dirs, review checkouts, build targets, dumps) from the internal disk to the Workshop SSD | current |
 | [antigravity-live-proof.sh](./antigravity-live-proof.sh) | Hand-run live proof of the Antigravity apply step and hook adapter in a scratch home | script |
 | [container-mode.md](./container-mode.md) | The setting that makes a personal Linux home fit the agent host pod: no desktop, no systemd, no launchd | current |

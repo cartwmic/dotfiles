@@ -4,7 +4,7 @@ name: CI
 # `tests` runs scripts/ci-linux.sh, which installs nothing: CI installs chezmoi and the apt packages first.
 # chezmoi and mise come from scripts/ci-install-tool.sh (pinned release file, retried, sha256 in scripts/ci-tool-pins.txt), not from the tools' install-script sites.
 # Not run here: *proof.py / journey scripts that drive a real Pi or phone, and
-# anything needing 1Password or other secrets (tests/native-mcp, tests/standing-reminder, ...).
+# anything needing 1Password or other secrets (tests/native-mcp, ...).
 # Every test file (test_*.py, *_test.py, *.test.ts/mjs/js, *.spec.*) is run by this workflow or scripts/ci-linux.sh, or named with its reason in
 # scripts/ci-not-run.txt; tests/ci-coverage (scripts/check-ci-coverage.py) fails on one that is neither.
 #
@@ -20,7 +20,6 @@ on:
 
 permissions:
   contents: read
-  packages: read # job release-pins: check-release-pins.py reads the published versions of the private @cartwmic/agent-kit package
 
 # PR runs cancel the superseded run of the same PR. Main runs (push and workflow_dispatch both use
 # refs/heads/main) share one group that never cancels: GitHub keeps one running and one pending, and a
@@ -209,10 +208,9 @@ jobs:
   release-pins:
     runs-on: ubuntu-latest
     # A job's own permissions replace the top-level block, so this lists every scope the job uses:
-    # packages reads the agent-kit versions; issues writes the pin-lag issue (main runs only).
+    # issues writes the pin-lag issue (main runs only).
     permissions:
       contents: read
-      packages: read
       issues: write
     steps:
       - uses: actions/checkout@v6

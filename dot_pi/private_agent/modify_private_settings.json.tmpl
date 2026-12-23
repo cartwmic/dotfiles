@@ -12,7 +12,9 @@
 #     defaultThinkingLevel, theme, hideThinkingBlock, lastChangelogVersion, and each entry of modelThinkingLevels on its own
 #     (an entry you changed stays; a model this repository adds an entry for gets it).
 #   UNIONED (ours first, in our order; anything else you added stays):
-#     packages (an entry of ours replaces yours with the same source, so a pin bump arrives; a package you installed stays),
+#     packages (an entry of ours replaces yours with the same source, so a pin bump arrives; a package you installed stays). When every entry of ours is
+#     already in the list exactly as we want it, the list and its order are left alone: a package this repository drops then causes no rewrite, and so no hold
+#     of an edited file by dotfiles-update,
 #     enabledModels (ours are always present; a model you added stays; one of ours you removed comes back).
 #   Every other key is left exactly as it is, including deviceId and any key a newer Pi adds.
 #
@@ -50,7 +52,8 @@ out=$(printf '%s' "$input" | jq -s --argjson want "$WANT" '
   | .lastChangelogVersion //= "0.70.2"
   | .modelThinkingLevels = ($want.modelThinkingLevels + (.modelThinkingLevels // {}))
   | .enabledModels = ((.enabledModels // []) | union_by($want.enabledModels; .))
-  | .packages = ((.packages // []) | union_by($want.packages; pkgid))
+  | .packages = ((.packages // []) | . as $live | ($want.packages | map(pkgid)) as $ids
+      | if ([ .[] | select(pkgid as $i | $ids | index($i)) ] | sort) == ($want.packages | sort) then $live else union_by($want.packages; pkgid) end)
 ')
 
 printf '%s' "$out"
