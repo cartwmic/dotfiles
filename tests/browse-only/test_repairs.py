@@ -20,8 +20,8 @@ def blocks(title):
 
 class Repairs(HookCase):
     def test_a_repair_runs(self):
-        repair, _, put_back = blocks("When a check runs out of time")
-        for command in (repair, put_back,
+        _, put_back = blocks("When a check runs out of time")
+        for command in (put_back,
                         "dotfiles-apply --whole-commit",
                         "dotfiles-update --take-source ~/.claude/settings.json",
                         "chezmoi apply --force ~/.local/share/agent-harness/hooks/browse_only.py",
@@ -33,7 +33,7 @@ class Repairs(HookCase):
                 self.assert_allowed(self.run_command(command), command)
 
     def test_the_command_that_switches_the_checks_off_is_refused(self):
-        stop = blocks("When a check runs out of time")[1]
+        stop = blocks("When a check runs out of time")[0]
         self.assertIn(".off", stop)
         self.assert_refused(self.run_command(stop), stop)
 
