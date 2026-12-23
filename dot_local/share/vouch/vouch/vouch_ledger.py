@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import sqlite3
 import subprocess
 from dataclasses import dataclass
@@ -165,13 +164,6 @@ def parse_decision_run(run_id: str, data: Any) -> AskRow | ParsedDecisionRun:
     )
 
 
-def _without_sign_in(message_id: Any) -> Any:
-    """The message id as `decision-answer` logs it: "owner's assistant" in place of an outside sign-in. Lines from before still hold the sign-in."""
-    if not isinstance(message_id, str):
-        return message_id
-    return re.sub(r"^(message:mcp:client%3A)[^:]+", r"\1owner's assistant", message_id)
-
-
 def verify_decision_logs(
     run_id: str,
     key: str,
@@ -197,7 +189,7 @@ def verify_decision_logs(
         sent = [r for r in (cli_rows or [])
                 if r.get("cmd") == "decision-answer send" and r.get("outcome") == "ok"
                 and r.get("run_id") == run_id and r.get("choice") == choice
-                and _without_sign_in(r.get("owner_message")) == _without_sign_in(owner_message)]
+                and r.get("owner_message") == owner_message]
         if not sent:
             raise LedgerError(f"decision-cli.jsonl has no matching Main relay send for decision {run_id}", cause="decision-cli-missing")
 
