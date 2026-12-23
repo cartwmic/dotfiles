@@ -54,7 +54,7 @@ for (const missing of [{sources:undefined}, {sources:[]}, {sources:[' ']}, {sour
 for (const writer of ['opus', 'gpt-6.3-astra', 'planner (opus 5.5)', 'an unknown writer']) {
   const r = await submit({writer});
   same(r.calls.map(c => [c.name, c.opts.model.model]),
-    [['review-opus','claude-opus-5-5'], ['review-neon','gemini-4-neon'], ['review-astra','gpt-6.3-astra']], writer);
+    [['review-opus','claude-opus-5-6'], ['review-neon','gemini-4-neon'], ['review-astra','gpt-6.3-astra']], writer);
   same(allCalls.at(-1), {n:3,concurrency:'unbounded'}, 'parallel');
   same(r.calls.map(c => c.opts.interactionMode), ['plan','plan','plan'], 'read only');
   same([r.result.passed, logged().reviewers], [true, 3], 'signed');
