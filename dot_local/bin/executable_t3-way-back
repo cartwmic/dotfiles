@@ -58,8 +58,15 @@ def link_tree(source, target):
 
 
 def kept_update(folder=KEPT):
-    whole = (folder / "update.json").is_file() and (folder / "db/database").is_file()
-    return json.loads((folder / "update.json").read_text()) if whole else None
+    try:
+        return json.loads((folder / "update.json").read_text()) if (folder / "db/database").is_file() else None
+    except (OSError, ValueError):    # not there, or a power cut left it empty: this copy is not whole
+        return None
+
+
+def set_aside():
+    found = sorted(str(p) for p in (BASE / "way-back").glob("newer-*"))
+    return f" Set aside by an earlier going back: {', '.join(found)}." if found else ""
 
 
 def keep(pause=time.sleep):
@@ -86,7 +93,7 @@ def keep(pause=time.sleep):
         NEXT.rename(KEPT)
         return finish(0, f"Kept: the database and version {update['fromVersion']} from before the update.", **row)
     shutil.rmtree(NEXT, ignore_errors=True)
-    if not update or logged(update["id"]):
+    if not update or logged(update["id"]) or update["id"] == (kept_update() or {}).get("id"):
         return 0    # a login, or the state file changed for another reason: how this update ended is already in the log
     if update["status"] == "committed":
         return finish(1, f"The update to {update['targetVersion']} was over before its copy could be kept. There is no way back from it.", **row)
@@ -143,15 +150,16 @@ def outside(*args):
     code = subprocess.run(["systemd-run", "--user", "--quiet", "--collect", "--wait", "--unit=t3-way-back-now", f"--setenv={OUTSIDE}={RUN}", *keep_env,
                            sys.executable, os.path.abspath(__file__), *args]).returncode
     mine = logged(RUN)
-    print(mine[-1]["result"] if mine else "The job was not started, or did not end by itself. Is another one still running? See: journalctl --user -u t3-way-back-now")
-    return code or (0 if mine else 1)
+    if not mine:
+        return finish(code or 1, "The job was not started, or did not end by itself. Is another one still running? See: journalctl --user -u t3-way-back-now", action="back")
+    print(mine[-1]["result"])
+    return code
 
 
 def back(yes, pause=time.sleep):
     u, now = kept_update(), state()["activeVersion"]
     if not u:
-        halfway = f" An earlier going back stopped halfway: the chats from then are in {BASE / 'way-back'}/newer-<time>." if KEPT.exists() else ""
-        return finish(1, f"Nothing is kept, so there is nothing to go back to.{halfway} Nothing was changed.", action="back")
+        return finish(1, f"Nothing is kept, so there is nothing to go back to. Nothing was changed.{set_aside()}", action="back")
     old, versions = u["fromVersion"], RUNTIME / "versions"
     row = {"action": "back", "fromVersion": now, "toVersion": old}
     if now != u["targetVersion"]:
@@ -159,7 +167,7 @@ def back(yes, pause=time.sleep):
     aside = BASE / "way-back" / time.strftime("newer-%Y%m%dT%H%M%SZ", time.gmtime())
     if not yes:
         return finish(1, f"Would go back from {now} to {old}. T3 restarts, and what runs in it stops.\n"
-                         f"Chats written since the update are then no longer shown. They stay in {aside.parent}/newer-<time>.\nTo do it: t3-way-back back --yes", **row)
+                         f"Chats written since the update are then no longer shown. They stay in {aside.parent}/newer-<time>.{set_aside()}\nTo do it: t3-way-back back --yes", **row)
     if OUTSIDE not in os.environ:
         return outside("back", "--yes")
     if not (versions / old).exists():

@@ -22,7 +22,8 @@ The command `t3 update` makes no copy and has no trial. After it there is nothin
 - The version and the chats from before the update are back. Nothing is downloaded. It counts as done only when that version answers.
 - Chats written after the update are no longer shown. They stay in `~/.t3/way-back/newer-<time>/statev2.sqlite`; nothing merges them back.
 - If a step fails, or the old version does not answer within 5 minutes, today's database and version are put back. The kept copy stays.
-- If the computer stops in the middle of it, T3 may start with either database. No chat is lost: `t3-way-back back` says where the later ones are.
+- If the computer stops in the middle of it, T3 may start with the earlier chats, the later ones, or none, and the old version may no
+  longer be reachable. No chat is lost: `t3-way-back back` names the folder with the later ones.
 - Exit 2 means T3 is not running; the message names where both databases are.
 
 ## What it costs

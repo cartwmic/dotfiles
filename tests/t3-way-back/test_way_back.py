@@ -201,11 +201,16 @@ class WayBack(unittest.TestCase):
             shutil.rmtree(self.base / "way-back/next/runtime")
             self.power_cut()
 
+        def emptied():
+            (self.base / "way-back/next/update.json").write_text("")    # written, but not yet on the disk
+            self.power_cut()
+
         def over():
             self.updated()
             self.power_cut()
         for cut, before, at_login in (("before the copy", [self.power_cut], [self.copied, lambda: None, self.updated]),
                                       ("while linking", [self.copied, half_linked], [lambda: None, self.updated]),
+                                      ("while writing", [self.copied, emptied], [lambda: None, self.updated]),
                                       ("after linking", [self.copied, lambda: None, self.power_cut], [self.updated]),
                                       ("when the update was over", [self.copied, lambda: None, over], [])):
             with self.subTest(cut):
@@ -221,6 +226,19 @@ class WayBack(unittest.TestCase):
         unit = (SCRIPT.parents[2] / "dot_config/systemd/user/t3-way-back.path").read_text().splitlines()
         self.assertLessEqual({"Wants=t3-way-back.service", "WantedBy=default.target"}, set(unit))
 
+    def test_a_going_back_that_was_cut_off_between_the_two_databases_says_where_the_chats_are_and_can_be_done_again(self):
+        self.update()
+        move, self.tool.move = self.tool.move, lambda source, target: move(source, target) if source == self.tool.DB else self.power_cut()
+        with self.assertRaises(KeyboardInterrupt):
+            self.back()
+        self.tool.move = move
+        (aside,) = (self.base / "way-back").glob("newer-*")
+        self.assertIn(str(aside), self.call(self.tool.back, False)[1])
+        self.assertEqual(self.chats(aside / "statev2.sqlite"), ["before", "after"])
+        shutil.move(aside, self.top / "aside")    # a second try in the same second would take the same name
+        self.assertEqual(self.back()[0], 0)
+        self.assertEqual((self.running(), self.chats()), (OLD, ["before"]))
+
     def test_a_going_back_that_was_cut_off_is_not_done_a_second_time(self):
         self.update()
         self.tool.install = self.power_cut    # by then the kept database is in place
@@ -228,8 +246,8 @@ class WayBack(unittest.TestCase):
             self.back()
         code, said = self.back()
         self.assertEqual((code, self.chats()), (1, ["before"]))
-        self.assertIn("stopped halfway", said)
         (aside,) = (self.base / "way-back").glob("newer-*")
+        self.assertIn(str(aside), said)
         self.assertEqual(self.chats(aside / "statev2.sqlite"), ["before", "after"])
 
     def test_other_changes_of_the_state_file_do_nothing(self):
@@ -289,6 +307,7 @@ class WayBack(unittest.TestCase):
         self.assertEqual(done.returncode, 1, done.stderr)
         self.assertIn("another one still running", done.stdout)
         self.assertNotIn("T3 runs again", done.stdout)
+        self.assertEqual((self.log()[-1]["exit"], self.log()[-1]["result"]), (1, done.stdout.splitlines()[-1]))
 
     def test_when_t3_cannot_be_stopped_nothing_moves(self):
         self.update()
