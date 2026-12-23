@@ -46,6 +46,7 @@ The refusal is (rule_id, fragment<=80 chars, message, why). why is "" except for
                   ~/.local/share/agent-chrome-profile), --user-data-dir pointing at one, the
                   Read tool touching one, or the keychain's browser Safe Storage.
 {{- if eq .profile "personal" }}
+                  ~/.mozilla/firefox counts too.
                   A wildcard path is refused only when it can reach a profile: `docs/*/*` and
                   `~/git/*/*` run; `~/*/*`, `~/Library/*`, `~/.config/*/Default/*` and the same
                   under a folder that can be another home do not (_reaches_profile).
@@ -185,6 +186,9 @@ PROFILE_DIRS = (
     ".config/google-chrome",
     ".config/chromium",
     ".local/share/agent-chrome-profile",
+{{- if eq .profile "personal" }}
+    ".mozilla/firefox",
+{{- end }}
 )
 
 # Executables with their own rule handling: a directly-executed path is only read as a script
@@ -336,9 +340,19 @@ def _bare_glob(path):
 
 
 # Folders that hold no homes, so a wildcard inside one reaches no profile. Every other folder may hold one: a mounted disk, /var/lib, another spelling of /Users.
-_NO_HOMES = ("/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp", "/var/folders", "/private/var/folders", "/usr", "/opt", "/srv")
+_NO_HOMES = ("/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp", "/var/folders", "/private/var/folders", "/usr", "/opt", "/srv", "/etc", "/var/log")
 # Words that say a wildcard path is about a browser after all: its other folders (a beta, snap, Flatpak) and the files that hold logins.
 _BROWSER_WORDS = re.compile(r"chrom|firefox|mozilla|librewolf|brave|microsoft[ -]edge|vivaldi|com\.apple\.safari|cookies|login data|logins\.json|key4\.db")
+
+_PIECES = re.compile(r"[\s\x22\x27`(),;:=|<>&!{}]")
+_CD, _CD_PIPED, _CD_TO = re.compile(r"\bcd\b"), re.compile(r"\bcd\b[^;&\n]*\|"), re.compile(r"\bcd\s+([^\s;&|()<>\x22\x27]+)")
+_GROUP, _BACKGROUND = re.compile(r"(?<!\$)\("), re.compile(r"(?<![&>])&(?![&>\d])")
+
+
+def _cd_may_end(text):
+    """Whether a cd may not hold for all that follows it: the text has a group ( ) with or before a cd, a command in the background, or a cd in a pipe or before ||."""
+    cds = [m.start() for m in _CD.finditer(text)]
+    return bool(cds and (_CD_PIPED.search(text) or _GROUP.search(text, 0, cds[-1]) or _BACKGROUND.search(text, cds[0])))
 
 
 def _can_be_a_home(folder, home):
@@ -368,12 +382,14 @@ def _reaches_profile(word, home, cwd=None):
                 before.append(("/" if path.startswith("/") else "") + "/".join(comps[:offset]))
     if before and _BROWSER_WORDS.search(path):
         return True
-    if before and not word.startswith("/"):
-        pieces = re.split(r"[\s\x22\x27`(),;:=|<>&!{}]", word)
-        if len(pieces) > 1:  # code, a text or --flag=PATH: judge each path in it, from the cd folder and from an unknown one (ssh)
-            return any(_reaches_profile(piece, home, where) for piece in pieces for where in (None, cwd))
-        if _bare_glob(_normalize(word)) and not path.startswith("/"):
-            return False  # `*/*` in an unknown folder, as in a `case` pattern, names nothing
+    pieces = _PIECES.split(word) if before else []
+    if len(pieces) > 1:  # code, a text or --flag=PATH: judge each path in it, from the cd folder and from an unknown one (ssh)
+        if any(_reaches_profile(piece, home, where) for piece in pieces for where in (None, cwd)):
+            return True
+        if not word.startswith("/"):  # else it can also be one path with a space in it
+            return False
+    if before and _bare_glob(_normalize(word)) and not path.startswith("/"):
+        return False  # `*/*` in an unknown folder, as in a `case` pattern, names nothing
     return any(_can_be_a_home(folder, home.lower()) for folder in before)
 {{- else }}
 
@@ -489,9 +505,6 @@ def _scan_shell(text):
     word = []
     pending = []  # redirect op waiting for its target word
     body_ends = {}  # index of the newline that ends a heredoc's line -> index after that heredoc's body
-{{- if eq .profile "personal" }}
-    level = 0  # how many ( ) the command stands in: a cd inside them ends with them
-{{- end }}
 
     def end_word():
         if word:
@@ -510,7 +523,7 @@ def _scan_shell(text):
         end_word()
         if words or redirects or heredocs:
             commands.append({"words": list(words), "redirects": list(redirects),
-                             "heredocs": list(heredocs), "left_out": bool(left_out){{ if eq .profile "personal" }}, "level": level{{ end }}})
+                             "heredocs": list(heredocs), "left_out": bool(left_out)})
         del left_out[:]
         del words[:]
         del redirects[:]
@@ -737,9 +750,6 @@ def _scan_shell(text):
         if c in "()":
             end_word()
             end_command()
-{{- if eq .profile "personal" }}
-            level = max(0, level + (1 if c == "(" else -1))
-{{- end }}
             i += 1
             continue
         word.append(c)
@@ -1163,21 +1173,19 @@ def _decide_shell(text, read_text, home, files, cwd=None):
     """Refuse (rule, fragment, reason, why) or None. cwd is the directory an enclosing command already
     changed to; None is unknown, and a relative name from an unknown directory names nothing."""
     commands, nested = _scan_shell(text)
+{{- if eq .profile "personal" }}
+    if _cd_may_end(text):  # then its relative wildcard paths are judged in an unknown folder and in each one a cd names, not only where the last cd went
+        places = {None, *(_expand(place, home) for place in _CD_TO.findall(text))}
+        for piece in {p for p in _PIECES.split(text) if ("*" in p or "?" in p) and not p.startswith(("/", "~", "$"))}:
+            if any(_reaches_profile(piece, home, place) for place in places):
+                return _refuse("profile-copy", piece)
+{{- end }}
     seen = [(cwd, files.place)]  # every directory this text runs in: nested texts are judged in each of them
     earlier = []  # words and heredoc bodies of the commands before this one: what a pipe feeds an interpreter's stdin
     prev = None  # the directory before the last cd, for cd -
     stack = []  # pushd directories, for popd
     place_prev, places = None, []  # the same two for the folder the tamper rule follows
-{{- if eq .profile "personal" }}
-    outer = []  # the folder outside each open ( )
-{{- end }}
     for cmd in commands:
-{{- if eq .profile "personal" }}
-        outer.extend([cwd] * (cmd["level"] - len(outer)))
-        if cmd["level"] < len(outer):
-            cwd = outer[cmd["level"]]
-            del outer[cmd["level"]:]
-{{- end }}
         words = [_expand(w, home) for w in cmd["words"]]
         feeds = [" ".join(words[1:])] + words[1:] + list(cmd["heredocs"])
         r = files.redirect(cmd)

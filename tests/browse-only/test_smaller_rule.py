@@ -41,7 +41,8 @@ class Line13(HookCase):
 
     def test_line_13_reading_a_saved_login_is_refused(self):
         self.refused("cat ~/.config/chromium/Default/Cookies", "cp -r ~/.config/google-chrome /tmp/x", "security find-generic-password -wa 'Chrome Safe Storage'",
-                     "cat ~/.config/*/Default/*", "cat ~/*/*/*/Cookies", "cat ~/work/*/*/Login\\ Data", "cp ~/.mozilla/*/*/cookies.sqlite /tmp/x", "ls ~/.config/BraveSoftware/*/*")
+                     "cat ~/.config/*/Default/*", "cat ~/*/*/*/Cookies", "cat ~/work/*/*/Login\\ Data", "cp ~/.mozilla/*/*/cookies.sqlite /tmp/x", "ls ~/.config/BraveSoftware/*/*",
+                     "cat ~/.mozilla/firefox/abc.default/logins.json")
         self.assert_refused(self.run_hook({"tool_name": "Read", "tool_input": {"file_path": "~/.config/chromium/Default/Login Data"}}), "the Read tool")
 
     def test_line_13_a_command_that_only_reads_a_file_with_browser_in_its_name_is_allowed(self):
@@ -54,7 +55,7 @@ class Line13(HookCase):
 
     def test_line_13_plain_file_reads_are_allowed(self):
         home = str(self.home)
-        self.allowed(LISTS_INSTALLS.replace("{home}", home), READS_ITS_REQUEST.replace("{home}", home), "cat docs/*/*", "ls /srv/data/*/*", "wc -l ~/git/notes/*/*",
+        self.allowed(LISTS_INSTALLS.replace("{home}", home), READS_ITS_REQUEST.replace("{home}", home), "cat docs/*/*", "ls /srv/data/*/*", "ls /etc/*/*", "ls /var/log/*/*", "wc -l ~/git/notes/*/*",
                      "python3 -c \"import glob; print(glob.glob('runs/*/*/result.json'))\"", "rg -- --remote-debugging-port docs/", "cd tests && wc -l fixtures/*/*",
                      "cd $(git rev-parse --show-toplevel) && ls */*")
 
@@ -93,6 +94,23 @@ class WhatAWildcardReaches(HookCase):
                         "tar c '/Volumes/My Disk/other/*/*'", "ssh host 'cat /home/other/*/*/x'", "rsync -a --include=/home/other/*/*/x . /tmp/y", "F=$(ls */*/x); cd /tmp/y"):
             with self.subTest(command=command):
                 self.assert_refused(self.run_command(command), command)
+
+    def test_a_cd_that_may_not_hold_hides_no_wildcard_path(self):
+        """A cd in a group, in a pipe or in the background ends early: what follows runs in the folder before it."""
+        for command in ("cd ~/.config; (cd /tmp; ls); (tar cf /tmp/a */*/Default)", "(cd /tmp/x; ls); cat $(ls */*/Default/x)", "(cd /tmp/x; ls); bash -c 'cat */*/Default/x'",
+                        "cd /tmp/x & cat */*/Default/x", "cd /tmp/x && sleep 1 & cat $(ls */*/Default/x)", "cd /tmp/x | tar c */*/Default", "cd /tmp/x || cat */*/Default/x",
+                        "sh " + write_script(self.home, "group.sh", "(cd /tmp/x; ls)\ncat */*/Default/x\n")):
+            with self.subTest(command=command):
+                self.assert_refused(self.run_command(command), command)
+        for command in ("(cd /tmp/x && ls */*)", "cd tests && (ls fixtures/*/*)", "(cd docs; wc -l guides/*/*) && ls src/*/*", "cd /tmp/x && ls */*/y | head", "cd tests; sleep 1 & ls fixtures/*/*"):
+            with self.subTest(command=command):
+                self.assert_allowed(self.run_command(command), command)
+
+    def test_a_quoted_command_is_judged_path_by_path(self):
+        for command in ("ssh host '/usr/bin/cat /home/other/*/*/x'", "bash -c '/usr/bin/tar c /home/other/*/*'"):
+            with self.subTest(command=command):
+                self.assert_refused(self.run_command(command), command)
+        self.assert_allowed(self.run_command("ssh host '/usr/bin/ls /srv/data/*/*'"), "a remote folder that holds no homes")
 
     def test_the_work_computer_answers_the_marked_cases_the_old_way(self):
         core = load(hook_of(WORK).with_name("browse_only.py"))
