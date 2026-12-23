@@ -322,6 +322,22 @@ const checkInput = (script) => JSON.parse(fs.readFileSync(checkIn(script), 'utf8
 setCheck('burn-check.ts', { wake: true, text: 'BURN-TEXT-SENTINEL', result: { key: 'burn-gap:2026-12-09T00:00:00.000Z' } });
 process.env.STEWARD_CHECKS_DIR = checksDir;
 process.env.STEWARD_NODE_BIN = process.execPath;
+// The X list reading, a program in a private repository. A stand-in (run by the real node, as in production) logs its arguments and prints what the mode file says; `exit:N <text>` makes it end N with <text> on stderr.
+// `xListLimits` holds the time limit of each start. By default both commands wake the steward.
+const xListLog = path.join(tmpRoot, 'x-list-calls.log');
+const xListMode = path.join(tmpRoot, 'x-list.mode');
+const xListProgram = path.join(tmpRoot, 'x-list-steward-check.ts');
+fs.writeFileSync(xListProgram, `const fs = require('node:fs');
+fs.appendFileSync(${JSON.stringify(xListLog)}, JSON.stringify(process.argv.slice(2)) + '\\n');
+const [, code, text] = /^exit:(\\d+) (.*)$/.exec(fs.readFileSync(${JSON.stringify(xListMode)}, 'utf8')) ?? [];
+if (code) { process.stderr.write('starting\\n' + text + '\\n'); process.exit(Number(code)); }
+process.stdout.write('a line that is not the last\\n' + fs.readFileSync(${JSON.stringify(xListMode)}, 'utf8') + '\\n');
+`);
+const setXList = (out) => fs.writeFileSync(xListMode, typeof out === 'string' ? out : JSON.stringify(out));
+const xListCalls = () => (fs.existsSync(xListLog) ? fs.readFileSync(xListLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : []);
+const xListLimits = [];
+setXList({ wake: true, text: 'X-LIST-TEXT-SENTINEL' });
+process.env.STEWARD_X_LIST_PROGRAM = xListProgram;
 // A skill's script, as a steward's `skill-script` precheck and its ack step run it: STEWARD_SKILLS_DIR holds a stand-in standing.py (run by the real python3 -I, as in production) that logs its
 // arguments and, for `inputs`, prints what the mode file says (`exit:N` makes it fail). `ack` is the real ack, unless the ack-mode file says `fail`. The real script also writes and reads the ledger.
 const skillsDir = path.join(tmpRoot, 'skills');
@@ -1339,6 +1355,7 @@ function quietInproc(bin, args, opts, cb, cfg) {
 }
 function _wrappedExecFile(bin, args, opts, cb) {
   if (typeof opts === 'function') { cb = opts; opts = {}; }
+  if (Array.isArray(args) && args.includes(xListProgram)) xListLimits.push(opts.timeout);
   const useInproc = process.env.CI_OLD_SUITE !== '1' && process.env.T3_WF_NODE_ISOLATED !== '1';
   if (useInproc && typeof cb === 'function') {
     const child = require(path.join(path.dirname(process.argv[3]), 'fixture_launch.js')).launch(bin, args, opts, cb);

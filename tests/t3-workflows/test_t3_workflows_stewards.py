@@ -35,7 +35,7 @@ const scoutModel = modelOf(seatModels.scout);
 const first = await runAsync('steward-x-list', {});
 same(first.calls.map((c) => c.name), ['run-steward'], 'first run agent calls');
 const c1 = first.calls[0].opts;
-same(c1.timeout, '30 minutes', 'the x-list scan turn gets 30 minutes (the scan takes about 12)');
+same(c1.timeout, '10 minutes', 'the x-list turn only judges and writes, so it gets the 10-minute default');
 same(c1.model, scoutModel, 'steward runs on the scout seat model from ~/.config/agent-harness/seat-models.json');
 if (c1.thread !== undefined || !c1.project || c1.title !== 'steward-x-list') fail(`first run must start a new thread: ${JSON.stringify(c1)}`);
 if (!c1.brief.startsWith(`Seat: Scout — ${seatModels.scout.label}\n`)) fail(`brief does not open with the scout seat line: ${c1.brief.slice(0, 80)}`);
@@ -228,11 +228,12 @@ for (const st of names.filter((n) => n.startsWith('steward-') && n !== 'steward-
     } else if (!/read-only/i.test(brief) && !/change nothing/i.test(brief)) fail(`${st} brief must say it is read-only: ${brief}`);
     // Scout has no role file: a scout brief carries its standing rules itself, and a lead brief does not.
     for (const rule of [/read your earlier turns first and report only what changed/, /Give the source of every number/]) if (brief.startsWith('Seat: Scout') !== rule.test(brief)) fail(`${st}: the daily-read rule ${rule} belongs in scout briefs only: ${brief}`);
-    // The scout loads no X tool or browser: the brief must name the x-list tool and keep the blocking commands out of reach.
-    if (st === 'steward-x-list' && !(/x-chrome ensure/.test(brief) && /main\.ts scan/.test(brief) && /\$\(date \+%F\)/.test(brief) && /never run `pass`, `phrase-block`, `phrase-decline`, `enable-blocking` or `import-session`/.test(brief) && /tail --pid/.test(brief) && /must not end/.test(brief) && /bare word NONE/.test(brief))) fail(`${st} must tell the scout to run x-chrome ensure and the read-only scan, and forbid pass and phrase-block, and wait with tail --pid, and say it must not end the turn, and reply with the bare word NONE: ${brief}`);
-    if (st === 'steward-x-list-audit' && !(/x-chrome ensure/.test(brief) && /main\.ts audit-read/.test(brief) && /never run `pass`, `phrase-block`, `phrase-decline`, `enable-blocking` or `import-session`/.test(brief) && /tail --pid/.test(brief) && /must not end/.test(brief) && /bare word HEALTHY/.test(brief))) fail(`${st} must tell the scout to run x-chrome ensure and audit-read, and wait with tail --pid, and say it must not end the turn, and reply with the bare word HEALTHY: ${brief}`);
+    // The timer has done the reading: the brief carries its answer and gives the scout nothing to start.
+    if (st.startsWith('steward-x-list') && !(brief.includes('X-LIST-TEXT-SENTINEL') && /Never start the x-list tool, a browser or a scan/.test(brief) && !/x-chrome|main\.ts|steward-check|--experimental|mkdir|tail --pid|~\/git/.test(brief))) fail(`${st} must judge the check's text and start nothing: ${brief}`);
+    if (st === 'steward-x-list' && !/bare word NONE/.test(brief)) fail(`${st} must reply with the bare word NONE: ${brief}`);
+    if (st === 'steward-x-list-audit' && !/bare word HEALTHY/.test(brief)) fail(`${st} must reply with the bare word HEALTHY: ${brief}`);
     if (st === 'steward-token-efficiency' && !(/never run `session-cost --refresh`/.test(brief) && /tail --pid/.test(brief) && /must not end/.test(brief))) fail(`${st} must forbid session-cost --refresh, wait with tail --pid, and say it must not end the turn: ${brief}`);
-    if (st === 'steward-x-list-audit' && r.calls[0].opts.timeout !== '30 minutes') fail(`${st} needs a 30-minute turn for 40 profile reads: ${r.calls[0].opts.timeout}`);
+    if (st === 'steward-x-list-audit' && r.calls[0].opts.timeout !== '10 minutes') fail(`${st} only judges and writes: ${r.calls[0].opts.timeout}`);
     if (st === 'steward-retro-token-audit' && !/audit-1116/.test(brief)) fail(`${st} must rerun the audit-1116 scripts: ${brief}`);
     if (st === 'steward-retro-token-audit' && (!/~\/\.local\/share\/steward-checks\/audit-1116\//.test(brief) || /coordinator-workspace/.test(brief))) fail(`${st} must run the audit scripts from steward-checks, not the coordinator workspace: ${brief}`);
     if (st === 'steward-retro-token-audit' && !/before/.test(brief)) fail(`${st} must say what "before" is: ${brief}`);
@@ -1113,6 +1114,98 @@ console.log(JSON.stringify({ ok: true }));
 """
 
 
+# The X list reading as a plain step of the timer. One scenario per case, so each case fails alone; `process.argv[6]` names the case. The accounts are made up.
+X_LIST = r"""
+runScenario(async () => {
+const which = process.argv[6];
+const SCAN = 'steward-x-list';
+const AUDIT = 'steward-x-list-audit';
+const rowsOf = (name) => logRows().filter((r) => r.workflow === name && r.stage !== 'ask-owner').map((r) => [r.outcome, r.detail]);
+const onDay = async (d, name) => { const real = Date.prototype.getDay; Date.prototype.getDay = () => d; try { return await runAsync(name, {}); } finally { Date.prototype.getDay = real; } };
+const watchdog = async () => (await runAsync('watchdog-hourly', {})).result.outcome;
+// ended as a failed step with this reason: no model, one log row, and the Coordinator is told once
+const failedWith = async (name, reason) => {
+  const r = await onDay(0, name);
+  same([r.result.outcome, r.calls.length, asks.length], ['precheck-failed', 0, 0], `${name}: a failed step, no model, no card`);
+  same(rowsOf(name), [['precheck-failed', reason]], `${name}: the log row gives the reason`);
+  same(sends().map((s) => s.stdin.includes(reason)), [true], `${name}: the Coordinator is told the reason once`);
+};
+const cases = {
+  async nothingFound() {
+    setXList({ wake: false, text: '' });
+    const r = await runAsync(SCAN, {});
+    same([r.result.outcome, r.calls.length, sends().length, asks.length], ['precheck-quiet', 0, 0, 0], 'no model, no notice, no card');
+    same(xListCalls(), [['scan']], 'started once, with the one word');
+    same(xListLimits, [25 * 60_000], 'the scan has 25 minutes');
+    same(rowsOf(SCAN), [['precheck-quiet', 'no wake']], 'a quiet day leaves its row');
+    same(await watchdog(), 'healthy', 'the watchdog takes a quiet day as a run on time');
+  },
+  async twoAccounts() {
+    const lines = ['@alice https://x.com/alice "great point, following" https://x.com/alice/status/1', '@bot1 https://x.com/bot1 "dm me to earn" https://x.com/bot1/status/2'];
+    setXList({ wake: true, text: lines.join('\n') });
+    script.reply = () => 'alice and bot1';
+    const r = await runAsync(SCAN, {});
+    same([r.result.outcome, r.calls.length, xListCalls()], ['flagged', 1, [['scan']]], 'one agent, and its report goes on');
+    for (const line of lines) if (!r.calls[0].opts.brief.includes(line)) fail(`the brief must hold ${line}: ${r.calls[0].opts.brief}`);
+  },
+  async stoppedByAPageChange() {
+    setXList({ wake: false, text: '', error: 'X changed its pages: no posts could be read' });
+    await failedWith(SCAN, 'x-list scan: X changed its pages: no posts could be read');
+    await watchdog();
+    same(logRows().filter((r) => r.action === 'watchdog-scan').map((r) => r.workflowFailures), [1], 'the watchdog counts a failed scan');
+  },
+  async refusedInAnAgentSession() {
+    setXList('exit:3 The timer runs this, not an agent.');
+    await failedWith(SCAN, 'x-list scan exited 3: The timer runs this, not an agent.');
+  },
+  async anyOtherCommandStartsNothing() {
+    for (const command of ['pass', 'scan --all', 'SCAN', '', undefined, ['scan']]) {
+      const r = await stewardsMod.runPrecheck({ precheck: { kind: 'x-list', command, timeoutMs: 10_000 } });
+      if (r.status !== 'failed' || !r.detail.includes('nothing was started')) fail(`command ${JSON.stringify(command)}: ${JSON.stringify(r)}`);
+    }
+    same([xListCalls(), xListLimits], [[], []], 'nothing was started');
+  },
+  async sundayReading() {
+    setXList({ wake: true, text: '/tmp/x-audit/reads.json: 38 read, 2 failed' });
+    same([(await onDay(3, AUDIT)).result.outcome, xListCalls()], ['skipped-weekday', []], 'nothing is read on a Wednesday');
+    const r = await onDay(0, AUDIT);
+    same([r.calls.length, xListCalls(), xListLimits], [1, [['audit-read']], [20 * 60_000]], 'one reading with 20 minutes, then one agent');
+    if (!r.calls[0].opts.brief.includes('/tmp/x-audit/reads.json: 38 read, 2 failed')) fail(`the brief must name the result file: ${r.calls[0].opts.brief}`);
+  },
+  async sundayReadingFails() {
+    setXList({ wake: false, text: '', error: 'no profile could be read' });
+    await failedWith(AUDIT, 'x-list audit-read: no profile could be read');
+  },
+  async unreadableAnswerIsNeverQuiet() {
+    for (const answer of ['not json', { text: 'no wake flag' }, { wake: true, text: '' }, 'exit:1 it broke']) {
+      setXList(answer);
+      const r = await runAsync(SCAN, {});
+      same([r.result.outcome, r.calls.length], ['precheck-failed', 0], `answer ${JSON.stringify(answer)}`);
+    }
+  },
+  async programMissing() {
+    process.env.STEWARD_X_LIST_PROGRAM = '/nonexistent/steward-check.ts';
+    await failedWith(SCAN, 'the x-list program is not installed (/nonexistent/steward-check.ts)');
+  },
+  // A program that ignores SIGTERM is stuck for good unless the limit really kills it.
+  async theLimitEndsTheProgram() {
+    const pidFile = path.join(tmpRoot, 'stuck.pid');
+    process.env.STEWARD_NODE_BIN = fakeBin('stuck', `trap '' TERM\necho $$ > '${pidFile}'\nexec sleep 30`);
+    const r = await stewardsMod.runPrecheck({ precheck: { kind: 'x-list', command: 'scan', timeoutMs: 1_200 } });
+    same([r.status, r.detail], ['failed', 'x-list scan was stopped: it had not ended after 0.02 minutes'], 'the reason is plain');
+    let alive = true;
+    try { process.kill(Number(fs.readFileSync(pidFile, 'utf8')), 0); } catch { alive = false; }
+    same(alive, false, 'the program itself is gone');
+  },
+};
+if (!cases[which]) fail(`no case ${which}`);
+await cases[which]();
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+X_LIST_CASES = ("nothingFound", "twoAccounts", "stoppedByAPageChange", "refusedInAnAgentSession", "anyOtherCommandStartsNothing", "sundayReading", "sundayReadingFails", "unreadableAnswerIsNeverQuiet", "programMissing", "theLimitEndsTheProgram")
+
+
 class SeatModelsFile(unittest.TestCase):
     def setUp(self):
         self.models = json.loads(MODELS.read_text(encoding="utf-8"))
@@ -1240,6 +1333,11 @@ class T3WorkflowsTests(unittest.TestCase):
 
     def test_the_obligations_message_words_every_row_and_its_count(self):
         run_harness("obligations-report", REPORT)
+
+    def test_the_timer_runs_the_x_list_reading_before_any_model_starts(self):
+        for case in X_LIST_CASES:
+            with self.subTest(case=case):
+                run_harness("x-list", X_LIST, extra=(case,))
 
     def test_prechecks_thread_families_weekday_gates_and_link_renewal_run_without_a_silent_skip(self):
         run_harness("prechecks", PRECHECKS)

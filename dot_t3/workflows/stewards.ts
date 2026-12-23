@@ -14,7 +14,7 @@ import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients
 import { scheduleApproval, scheduleApprovalNow, approvalSkipDetail, stewardHostname } from "../../.local/share/agent-harness/workflow_clients/schedule-approval.ts";
 import { LOG_PATH, DAY_MS, DAILY_SLACK_MS, appendWorkflowLog, checkPath, runCommandResult, lastLineOf, readLines, rowTime } from "../../.local/share/agent-harness/workflow_clients/scheduled-runtime.ts";
 import { deliverNotice } from "../../.local/share/agent-harness/workflow_clients/watchdog-scan.ts";
-export { scheduleApproval };
+export { scheduleApproval, runPrecheck };
 
 const { workflow, step, agent, daily, every } = T3;
 
@@ -153,7 +153,17 @@ type Precheck =
   // ~/.local/bin/mistakes-report: publishes the weekly page and prints its URL. It never wakes a model (as the legacy mistakes-weekly check never woke the lead).
   | { kind: "mistakes-report"; timeoutMs: number }
   // A script of a skill, run as `python3 -I <skills>/<skill>/scripts/<script> <args> --run-id <id>`; its last stdout line is JSON {wake, text, ...} as for a steward-check. A missing script or a non-zero exit is `precheck-failed`.
-  | { kind: "skill-script"; skill: string; script: string; args: string[]; timeoutMs: number };
+  | { kind: "skill-script"; skill: string; script: string; args: string[]; timeoutMs: number }
+  // The X list reading, a program in the private homelab repository. It is started with one of its two reading commands and is given no other text; its last stdout line is JSON {wake, text, error?} as for a steward-check.
+  | { kind: "x-list"; command: (typeof X_LIST_COMMANDS)[number]; timeoutMs: number };
+
+const X_LIST_COMMANDS = ["scan", "audit-read"] as const;
+// STEWARD_X_LIST_PROGRAM replaces it (the tests).
+function xListProgram(): string {
+  return process.env.STEWARD_X_LIST_PROGRAM || path.join(os.homedir(), "git/cartwmic-homelab-v2/tools/x-list/steward-check.ts");
+}
+// How node runs a TypeScript check.
+const NODE_TS_ARGS = ["--experimental-strip-types", "--disable-warning=ExperimentalWarning"];
 
 interface StewardSpec {
   name: string;
@@ -298,6 +308,7 @@ export function startsWithAllClear(reply: string): boolean {
 const REPLY_RULE = "Reply HEALTHY if there is nothing to report, otherwise report only what needs Michael, with exact names and sources.";
 // Most tasks are read-only scouts; the two Monday retro jobs run on the Lead seat and publish one shartifacts page each. None of them tells a model to run a retired command.
 const SCOUT_RULE = "Read-only: change nothing.";
+const X_LIST_RULE = `${SCOUT_RULE} Never start the x-list tool, a browser or a scan, and never post, like, follow, block, unblock, mute or message.`;
 // The Monday retro tasks publish exactly one page on shartifacts (as the legacy retro lead did); everything else stays forbidden.
 const PUBLISH_PAGE_RULE = "Edit no repo or file, open no PR; the one page on shartifacts is the only thing you publish.";
 
@@ -307,15 +318,14 @@ const STEWARDS: StewardSpec[] = [
     threadKey: "steward-x-list",
     trigger: daily("06:00"),
     project: SCRATCH_PROJECT,
-    // The scan takes about 12 minutes (about 4,000 posts), so the turn needs more than the 10-minute default.
-    timeout: "30 minutes",
+    // The scan takes about 12 minutes (about 4,000 posts) and ends itself within 22.
+    precheck: { kind: "x-list", command: "scan", timeoutMs: 25 * 60_000 },
     task:
-      "Daily scan of Michael's X list for bot-phrase candidates: accounts whose recent posts or replies hold the stock bot phrases (repeated phrases, reply-guy templates, crypto or giveaway pitches). " +
-      "You have no X tool. Use the x-list tool on this pod, which reads X through a saved login in a headless Chrome. Run it from ~/git/coordinator: `mkdir -p $HOME/tmp/x-scan/$(date +%F) && tools/x-list/x-chrome ensure && XDG_STATE_HOME=$HOME/tmp/x-scan/$(date +%F) node --experimental-strip-types tools/x-list/main.ts scan`. Use a new folder for each day (the date), because the scan never lists an account that is already in an undecided batch in its state folder. " +
-      "Run the `mkdir -p` part by itself first, so the folder exists. Then start the rest of that command (from `tools/x-list/x-chrome ensure` on, with the `XDG_STATE_HOME=$HOME/tmp/x-scan/$(date +%F)` prefix, run from ~/git/coordinator) as a background command in one subshell with its output going to a file in the same state folder: `( cd ~/git/coordinator && ... ) > $HOME/tmp/x-scan/$(date +%F)/scan.out 2>&1 &`, and note the process id (`$!`). Then wait for it in this same turn: run `timeout 550 tail --pid=<pid> -f /dev/null` again and again, each call with a tool timeout of 600000 ms. When a wait ends with exit status 124, the 550 seconds ran out and the process is still running, so wait again; when it ends with exit status 0, the process has ended. The scan takes about 12 minutes, so expect at least two waits. Read scan.out only after a wait returns 0, then take the printed lines from it. You must not end your turn, and must not say you will report later, while the process runs: your reply is the result. It prints `scan: <pass id>`, `result:`, `read:` and `candidates: N`. " +
-      "When N is above 0, read the `scan-candidate` rows for that pass id in $HOME/tmp/x-scan/<today's date>/x-list/log.jsonl, and for each account give the link https://x.com/<handle>, the matched phrases and one line on why. When N is 0, reply with the bare word NONE and nothing else (no scan id, no counts, no explanation: they are in the log). " +
-      "Run only `x-chrome ensure` and `scan`: never run `pass`, `phrase-block`, `phrase-decline`, `enable-blocking` or `import-session`. Read-only: never post, like, follow, block, mute or message; Michael decides what goes on the blocklist. " +
-      "If the scan does not finish with `result: done` (Chrome does not start, the login has expired, X stopped it), say so in one line with the reason it printed.",
+      "Daily report on Michael's X list: bot-phrase candidates, the accounts whose recent posts or replies hold the stock bot phrases (repeated phrases, reply-guy templates, crypto or giveaway pitches). " +
+      "The scan is done: the check output below is its result, one line per account with the handle, the link, the matched phrases and a post. Judge and report from that text. " +
+      "For each account give the link https://x.com/<handle>, the matched phrases and one line on why. If its last line says the list was shortened, give that total and the path of the full log too. " +
+      "If there is no account to report, reply with the bare word NONE and nothing else (no counts, no explanation: they are in the log). " +
+      `${X_LIST_RULE} Michael decides what goes on the blocklist.`,
   },
   {
     name: "steward-x-list-audit",
@@ -323,14 +333,13 @@ const STEWARDS: StewardSpec[] = [
     trigger: daily("12:00"),
     weekday: 0,
     project: SCRATCH_PROJECT,
-    // 40 profile reads at about 8 seconds each, plus the verdicts.
-    timeout: "30 minutes",
+    // 40 profile reads at about 8 seconds each; it ends itself within 17 minutes.
+    precheck: { kind: "x-list", command: "audit-read", timeoutMs: 20 * 60_000 },
     task:
       "Weekly audit of the X blocklist (it runs on Sundays): check that the accounts on it really are AI slop or automated. " +
-      "You have no X tool. The blocklist is the `settled` entries with `how` = `blocked` in ~/.local/state/x-list/state.json (each has `handle` and `at`). Pick up to 30 handles with the latest `at` that the last audit did not read (the `audit-read` rows of the last run in ~/.local/state/x-chrome/audit-read.jsonl list what it read), plus 10 older ones at random, and write them one per line to $HOME/tmp/x-audit/names.txt (run `mkdir -p $HOME/tmp/x-audit` first). " +
-      "Then run from ~/git/coordinator: `tools/x-list/x-chrome ensure && node --experimental-strip-types tools/x-list/main.ts audit-read --handles-file $HOME/tmp/x-audit/names.txt --out $HOME/tmp/x-audit/reads.json`. Start that whole command (from `tools/x-list/x-chrome ensure` on, run from ~/git/coordinator) as a background command in one subshell with its output going to a file in the same state folder: `( cd ~/git/coordinator && ... ) > $HOME/tmp/x-audit/audit.out 2>&1 &` (the folder already exists from the `mkdir -p` above), and note the process id (`$!`). Then wait for it in this same turn: run `timeout 550 tail --pid=<pid> -f /dev/null` again and again, each call with a tool timeout of 600000 ms. When a wait ends with exit status 124, the 550 seconds ran out and the process is still running, so wait again; when it ends with exit status 0, the process has ended. 40 profiles take 5 to 12 minutes, so expect one or two waits. Read audit.out only after a wait returns 0, then take the printed lines from it. You must not end your turn, and must not say you will report later, while the process runs: your reply is the result. " +
-      "Read $HOME/tmp/x-audit/reads.json (bio and up to 5 recent posts per handle; read any `note` and `stop`) and give a verdict per name (correct, doubtful, or wrong) with one line on why. " +
-      `${SCOUT_RULE} The one exception is the files under $HOME/tmp/x-audit. Run only \`x-chrome ensure\` and \`audit-read\`: never run \`pass\`, \`phrase-block\`, \`phrase-decline\`, \`enable-blocking\` or \`import-session\`, and never block, unblock, follow, like or post; Michael decides what changes. If audit-read stops or cannot reach X, say so in one line with the reason. If every name looks right, reply with the bare word HEALTHY and nothing else; otherwise list only the doubtful and wrong ones.`,
+      "The profiles are read: the check output below names the result file and says how many were read and how many failed. " +
+      "Read that file (bio and up to 5 recent posts per handle; read any `note`) and give a verdict per name (correct, doubtful, or wrong) with one line on why. A profile that could not be read gets no verdict. " +
+      `${X_LIST_RULE} Michael decides what changes. If every name looks right, reply with the bare word HEALTHY and nothing else; otherwise list only the doubtful and wrong ones.`,
   },
   {
     name: "steward-token-efficiency",
@@ -486,9 +495,19 @@ async function runPrecheck(spec: StewardSpec): Promise<PrecheckResult> {
     if (!fs.existsSync(script)) return fail(`${script} not found`);
     const r = await runCommandResult(pythonBin(), ["-I", script, ...pre.args, "--run-id", String(runId)], { timeout: pre.timeoutMs, env: { ...process.env, PATH: checkPath() } });
     if (r.code !== 0) return fail(`${pre.script} exited ${r.code}: ${lastLineOf(r.stderr)}`);
-    const parsed = parseCheckOutput(pre.script, r.stdout, runId, fail);
-    // The brief carries the check's text (it names the run folder), so a wake with none is a broken script.
-    return parsed.status === "wake" && parsed.text === "" ? fail(`${pre.script} woke the steward with no text`) : parsed;
+    return needText(pre.script, parseCheckOutput(pre.script, r.stdout, runId, fail), fail);
+  }
+  if (pre.kind === "x-list") {
+    // Checked again here: the type is gone at run time.
+    if (!X_LIST_COMMANDS.includes(pre.command)) return fail(`x-list has no command ${JSON.stringify(pre.command)}; nothing was started`);
+    const name = `x-list ${pre.command}`;
+    const program = xListProgram();
+    if (!fs.existsSync(program)) return fail(`the x-list program is not installed (${program})`);
+    // SIGKILL: the program ends itself before this limit, so one that is still there is stuck and may not heed SIGTERM.
+    const r = await runCommandResult(nodeBin(), [...NODE_TS_ARGS, program, pre.command], { timeout: pre.timeoutMs, killSignal: "SIGKILL", env: { ...process.env, PATH: checkPath() } });
+    if (r.timedOut) return fail(`${name} was stopped: it had not ended after ${pre.timeoutMs / 60_000} minutes`);
+    if (r.code !== 0) return fail(`${name} exited ${r.code}: ${lastLineOf(r.stderr)}`);
+    return needText(name, parseCheckOutput(name, r.stdout, runId, fail), fail);
   }
   const dir = stewardChecksDir();
   const script = path.join(dir, pre.script);
@@ -501,9 +520,14 @@ async function runPrecheck(spec: StewardSpec): Promise<PrecheckResult> {
     options: {},
     earlier: [],
   });
-  const r = await runCommandResult(nodeBin(), ["--experimental-strip-types", "--disable-warning=ExperimentalWarning", script, ...pre.args], { timeout: pre.timeoutMs, input, cwd: dir, env: { ...process.env, PATH: checkPath() } });
+  const r = await runCommandResult(nodeBin(), [...NODE_TS_ARGS, script, ...pre.args], { timeout: pre.timeoutMs, input, cwd: dir, env: { ...process.env, PATH: checkPath() } });
   if (r.code !== 0) return fail(`${pre.script} exited ${r.code}: ${lastLineOf(r.stderr)}`);
   return parseCheckOutput(pre.script, r.stdout, runId, fail);
+}
+
+// For a check whose text the brief is about: a wake with none is a broken check.
+function needText(name: string, parsed: PrecheckResult, fail: (detail: string) => PrecheckResult): PrecheckResult {
+  return parsed.status === "wake" && parsed.text === "" ? fail(`${name} woke the steward with no text`) : parsed;
 }
 
 // The last stdout line of a check or a skill script: JSON {wake, text?, error?}. Anything else is a failed check, never a silent skip.
