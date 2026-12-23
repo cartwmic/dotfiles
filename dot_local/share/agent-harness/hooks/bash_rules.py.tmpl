@@ -194,7 +194,11 @@ SHA = re.compile(r"[0-9a-fA-F]{7,40}")
 
 POLL = (
     "A sleep-poll loop is refused in agent sessions: it holds the pane while it waits. "
+{{- if eq .profile "personal" }}
+    "Run the job with `run-and-wake -- <cmd>` and end your turn: the end of the job wakes you."
+{{- else }}
     "Run the job with `run-and-wake -- <cmd>`: builders wait for it as run-and-wake says, and other seats end their turn."
+{{- end }}
 )
 HEREDOC = (
     "An unquoted heredoc with a backtick is refused in agent sessions: the shell runs the backticked text as a command. "
