@@ -687,6 +687,31 @@ const launch = JSON.parse(fs.readFileSync(file('launch'), 'utf8'));
 assert.equal(launch.notifyThreadId, 'lead-thread-123');
 """)
 
+    def test_the_answer_to_a_card_goes_to_the_thread_that_asked(self):
+        self.journey(r"""
+const asked=()=>JSON.parse(fs.readFileSync(file('decision')));
+const reserved={...record,exceptions:['spend'],card:'spend'};
+reserved.sha256=hashIntent(reserved); decision('spend',question(reserved),'approve','approve');
+fs.writeFileSync(path.join(dir,'intents',reserved.sha256+'.json'),JSON.stringify(reserved));
+data[7].body=data[7].body.replace(record.sha256,reserved.sha256);
+// The Coordinator's own thread is known here, so a card must not name it as the thread that asked.
+process.env.AGENT_COORDINATOR_THREAD_ID='coordinator-thread';
+for(const notifyThreadId of ['lead-thread','mcp:launch:lead']){
+ await reject('',/Await owner decision/,[7],'',{notifyThreadId});
+ assert.match(asked().decision,/spend/); assert.equal(asked().replyThreadId,notifyThreadId);
+}
+for(const extra of [{},{notifyThreadId:'not a thread'}]){
+ await reject('',/Await owner decision/,[7],'',extra);
+ assert(!('replyThreadId' in asked()),JSON.stringify(extra));
+}
+reviewed(7,withFinding({serious:true}));
+const settle=env=>execFileSync(kit,['settle','7','1-'+first.name+'-1','declined','It is meant to.','--owner'],{cwd:projectPath,env:{...process.env,...env}});
+settle({T3CODE_THREAD_ID:'lead-thread'});
+assert.match(asked().key,/^land-finding-/); assert.equal(asked().replyThreadId,'lead-thread');
+settle({});
+assert.match(asked().key,/^land-finding-/); assert(!('replyThreadId' in asked()));
+""")
+
     def test_merge_status_from_lines_pure(self):
         self.assertTrue(run_harness(self._testMethodName, r"""
 const assert = require('node:assert/strict');
