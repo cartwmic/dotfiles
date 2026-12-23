@@ -31,7 +31,7 @@ class SeedTest(unittest.TestCase):
         first = self.apply(scratch)
         self.assertEqual(first.returncode, 0, first.stderr)
         self.assertEqual(target.read_bytes(), (REPO / "tests/seat-models/fixtures/seat-models.json").read_bytes(), "the seed is the live file as of today")
-        edited = target.read_text(encoding="utf-8").replace('"model": "claude-opus-5-5"', '"model": "claude-sonnet-5-5"', 1)
+        edited = target.read_text(encoding="utf-8").replace('"model": "claude-opus-5-6"', '"model": "claude-sonnet-5-5"', 1)
         self.assertNotEqual(edited, target.read_text(encoding="utf-8"))
         target.write_text(edited, encoding="utf-8")
         second = self.apply(scratch)
