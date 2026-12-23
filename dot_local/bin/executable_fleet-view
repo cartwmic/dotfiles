@@ -441,7 +441,7 @@ def sort_opened(opened, approved, request_line, now):
         if is_ready_and_still(pr, now):
             title = flat(pr["title"])
             if is_plain(title):
-                text = "“%s” is ready but nothing has moved for %s." % (title, ago(now - fs.parse_time(pr["updatedAt"])))
+                text = "“%s” is ready but has not moved for %s." % (title, ago(now - fs.parse_time(pr["updatedAt"])))
                 out["ready"].append({"text": text, "n": 1, "items": [pr_item(pr)]})
             else:
                 out["ready_unplain"].append(pr_item(pr))

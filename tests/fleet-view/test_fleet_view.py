@@ -178,7 +178,7 @@ class Text(unittest.TestCase):
             with self.subTest(draft=draft, hours=hours):
                 view = view_of(opened=[open_pr(1, title="Stop the pump at night", draft=draft, hours=hours)])
                 self.assertEqual([line["text"] for line in view["parts"]["stuck"]],
-                                 ["“Stop the pump at night” is ready but nothing has moved for 25 hours."] * stuck)
+                                 ["“Stop the pump at night” is ready but has not moved for 25 hours."] * stuck)
         self.assertEqual(len(view_of(opened=[open_pr(1, title="fix(pump): stop", draft=False, hours=25)])["unplain"]["stuck"]), 1)
 
     def test_a_lead_is_stuck_after_4_silent_hours_unless_it_wrote_why(self):
@@ -464,7 +464,7 @@ class CheckIn(FleetCase):
 **Stuck: 3**
 - One piece of work stopped 6 hours ago and did not say why.
 - One agent has not answered for 10 hours.
-- “Clean the pond filter” is ready but nothing has moved for 2 days.
+- “Clean the pond filter” is ready but has not moved for 2 days.
 
 **Next: 1**
 - Being built: The garden is watered before the sun is up.
