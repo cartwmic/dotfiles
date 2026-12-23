@@ -389,15 +389,15 @@ runScenario(async () => {
   process.env.COORDINATOR_CLEAR_DB = made;
   same(await C.turnsSince('made-done', Date.parse('2026-12-22T17:00:00Z')), [doneTurn], 'the turn as T3 wrote it');
   same(await C.saveNotices(noteFile, 'made-done'), { status: 'none', keep: [], shown: [] }, 'no note yet');
-  same(await saveWith('made-done', '2026-12-22T17:16:02Z', made), ['all-shown', [], two, false], 'notes shown in a turn that ended are free, also when the note was written again after it');
-  same(await saveWith('made-done', '2026-12-22T17:16:02Z', made, { notes: [ids[1]] }), ['some-shown', [two[0]], [two[1]], true], 'the note that was not shown is kept');
-  same(await saveWith('made-done', '2026-12-22T17:16:02Z', made, { note: oldNote + '- Added later.\n' }), ['some-shown', ['Added later.'], two, true], 'a note added after the showing is kept');
+  same(await saveWith('made-done', '2026-12-22T17:16:03Z', made), ['all-shown', [], two, false], 'notes shown in a turn that ended are free, also when the note was written again after it');
+  same(await saveWith('made-done', '2026-12-22T17:16:03Z', made, { notes: [ids[1]] }), ['some-shown', [two[0]], [two[1]], true], 'the note that was not shown is kept');
+  same(await saveWith('made-done', '2026-12-22T17:16:03Z', made, { note: oldNote + '- Added later.\n' }), ['some-shown', ['Added later.'], two, true], 'a note added after the showing is kept');
   same(await saveWith('made-running', '2026-12-22T17:16:05Z', made), ['none-shown', two, [], true], 'notes shown in a turn that still runs are kept');
-  same(await saveWith('made-done', '2026-12-22T17:16:02Z', path.join(noteDir, 'missing.sqlite')), ['none-shown', two, [], true], 'when T3 cannot be read, every notice is kept');
+  same(await saveWith('made-done', '2026-12-22T17:16:03Z', path.join(noteDir, 'missing.sqlite')), ['none-shown', two, [], true], 'when T3 cannot be read, every notice is kept');
   // An earlier run saved both notices, and the note then lost one. The saved one goes only when its own id was shown.
   const without = '## Unsent FYIs\n- Another update.\n';
-  same(await saveWith('made-done', '2026-12-22T17:16:02Z', made, { saved: both, note: without, notes: [ids[1]] }), ['some-shown', [two[0]], [two[1]], true], 'a saved notice that was not shown is kept');
-  same(await saveWith('made-done', '2026-12-22T17:16:02Z', made, { saved: both, note: without }), ['all-shown', [], two, false], 'a saved notice that was shown goes, and its file with it');
+  same(await saveWith('made-done', '2026-12-22T17:16:03Z', made, { saved: both, note: without, notes: [ids[1]] }), ['some-shown', [two[0]], [two[1]], true], 'a saved notice that was not shown is kept');
+  same(await saveWith('made-done', '2026-12-22T17:16:03Z', made, { saved: both, note: without }), ['all-shown', [], two, false], 'a saved notice that was shown goes, and its file with it');
   same(C.noticeId('  A   small\n update. '), ids[0], 'spacing does not change the id');
   same(ids, ['6b143223', 'ec18118a'], 'the ids fleet_sources.fyi_id makes');
 
@@ -411,7 +411,7 @@ runScenario(async () => {
   same([got.outcome, got.notices, got.note, got.saved], ['coordinator-cleared', [['none-shown', 2, 1, 0]], putBack, null], 'the lost notice is put back');
   same(got.calls[0].opts.brief.includes('- A small update.\n- Another update.'), true, 'the prompt lists the notices');
   // A clear that stopped after Main showed the first notice: the note is as it was, and the saved copy holds the second. The next clear puts that one back and not the first.
-  await saveWith('made-done', '2026-12-22T17:16:02Z', made, { notes: [ids[0]] });
+  await saveWith('made-done', '2026-12-22T17:16:03Z', made, { notes: [ids[0]] });
   const cut = fs.readFileSync(`${noteFile}.unsent`, 'utf8');
   same([fs.readFileSync(noteFile, 'utf8'), cut], [oldNote, '\n## Unsent FYIs\n- Another update.\n'], 'a clear that stopped after a showing');
   const afterStop = await runCase({ oldNote: NOTE, saved: cut, note: NOTE, flags });
