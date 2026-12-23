@@ -60,8 +60,8 @@ sent in Main from mobile or web, or by the outside sign-in whose id is in
 `~/.config/agent-harness/owner-sign-in` (the owner's voice assistant). T3
 writes the sign-in into the message ID. Without that private file, or once it
 is deleted, no outside sign-in counts. Main interprets natural language and T3
-inline quotes. One message can answer several cards if it arrived after
-each card opened and before each answer. The gate checks the recorded
+inline quotes. One message can answer several cards, also cards that opened
+after it, if it arrived before each answer. The gate checks the recorded
 choice for each card. Shared work requires fresh approval after any change
 to a hashed field.
 
