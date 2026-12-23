@@ -2311,7 +2311,6 @@ for(const [id,bad] of [['9-astra-1',mark('declined')],['1-astra-1',mark('ignored
 
     def test_a_small_finding_stops_nothing_and_an_unknown_one_is_serious(self):
         self.check(r"""
-const start=R.newRound(empty,at('a'));
 const with_=(...items)=>R.replay(intent.repo,7,[{type:'round',...at('a')},{type:'answer',round:1,reviewer:done(a),findings:items}]);
 const left=record=>open(record,'a','text',[a]);
 same(left(with_(found)),[]);
@@ -2324,7 +2323,10 @@ for(const level of [unsaid,...[null,'','false','low',0].map(serious=>({...found,
 // The owner was asked about a small one, so a fix of it is rechecked too.
 const asked=R.addMark(with_(found),'1-astra-1',mark('declined','because','card'));
 same(left(asked),[]);
-same(left(R.addMark(asked,'1-astra-1',mark('fixed',''))),['1-astra-1 is marked fixed but not rechecked']);
+const tried=R.addMark(asked,'1-astra-1',mark('fixed',''));
+same(left(tried),['1-astra-1 is marked fixed but not rechecked']);
+// And when the fix failed, that is not small either.
+same(open(R.addReview(R.newRound(tried,at('b')),2,done(a,{kind:'fixes'}),[{...found,key:'1-astra-1',breaks:'It still does.'}]),'b','text',[a]),['2-astra-1 is not marked']);
 // Nobody said that a misfit on personal work is small.
 const misfit={key:'fits',where:'',breaks:'It does not fit the approved request: no.',serious:false};
 same(left(with_(found,misfit)),['1-astra-2 is not marked']);

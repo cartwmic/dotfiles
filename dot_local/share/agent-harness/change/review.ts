@@ -124,7 +124,7 @@ function putDoubt(record: ReviewRecord, doubt: Finding): ReviewRecord {
 }
 
 // A reviewer can answer a round more than once. New findings and a "does not fit" add up, and a later
-// answer never undoes a finished one. Once anyone called a finding serious, a repeat of it is serious too, and
+// answer never undoes a finished one. Once anyone called a finding serious, or the owner was asked about it, a repeat of it is serious too, and
 // so is a finding that names it, or a repeat of it, as not really fixed. A repeat that is newly serious is a finding of its own.
 // Only a plain `false` makes a finding small, because a small one stops nothing.
 export function addReview(record: ReviewRecord, number: number, result: Reviewed, found: Found[]): ReviewRecord {
@@ -136,7 +136,7 @@ export function addReview(record: ReviewRecord, number: number, result: Reviewed
   const same = (old: Found, item: Found) => old.key === item.key && old.where === item.where && old.breaks === item.breaks;
   const copy = (old: Found, item: Found) => same(old, item) || record.findings.some(named => named.id === item.key && same(old, named));
   const added = found.filter(item => !madeUp(item))
-    .map(item => ({ ...item, serious: item.serious !== false || record.findings.some(old => old.serious && copy(old, item)) }))
+    .map(item => ({ ...item, serious: item.serious !== false || record.findings.some(old => (old.serious || record.marks[old.id]?.card) && copy(old, item)) }))
     .filter(item => !mine.some(old => same(old, item) && old.serious === item.serious));
   const next = {
     ...record,
