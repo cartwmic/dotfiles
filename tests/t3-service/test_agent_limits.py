@@ -361,7 +361,7 @@ class Command(unittest.TestCase):
         self.run_it("cores", "1")
         out = self.run_it("defaults")
         self.assertIn("memory  now 12G, 2G in use; saved 12G (the default, in 40-agent-fence.conf)", out)
-        self.assertIn("cores   now 4 of 8; saved 4 of 8 (the default, in 40-agent-fence.conf)", out)
+        self.assertIn("cores   now 4 of %d; saved 4 of %d (the default, in 40-agent-fence.conf)" % (CPUS, CPUS), out)
         self.assertNotIn("warning", out)
         self.assertEqual((list(self.saved.iterdir()), [p.name for p in self.runtime.iterdir()], self.defaults.exists()), ([], ["50-CPUWeight.conf"], True))
 
