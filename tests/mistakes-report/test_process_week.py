@@ -67,6 +67,11 @@ def new_land(day, run, number, outcome="merged", **extra):
             land(at(day, 10), "result", outcome, run, number, duration_ms=600000, **extra)]
 
 
+def repair(day, number, outcome, **extra):
+    """What land logs of one repair after its merge (dot_t3/workflows/land.ts, "caused-by"). The words of the line are in no row."""
+    return {**land(at(day), "after-merge", outcome, "m%d" % number, number, pr=number, **extra), "action": "caused-by"}
+
+
 def refuse(ts, rule, action="refuse", tool="Bash"):
     return {"ts": ts, "action": action, "rule": rule, "tool": tool, "reason": SECRET, "command": SECRET, "why": SECRET, "matched": SECRET}
 
@@ -155,10 +160,8 @@ def section(logs, review=REVIEW, now=NOW, copy=None, copy_clock=at(0), copy_made
             raise FileNotFoundError(name)
         return [r if isinstance(r, str) else json.dumps(r) + "\n" for r in held[machine.name][key]]
 
-    items = list({item["key"] if item else i: {"kind": kind, "at": t, "key": 0} for i, (t, kind, _, _, item) in enumerate(review.rows)}.values())      # each once, as the report does
     wins = mr.windows(now)
-    totals = mr.week_totals({"escapes": mr.class_counts(items, {0: "any"}, "escape", wins)}, items, review, wins, now, False)
-    p = pw.build(pw.read_process(where, now, lines, lambda machine, name: pw.when(copy_made)), review, totals["escapes"], wins, now)
+    p = pw.build(pw.read_process(where, now, lines, lambda machine, name: pw.when(copy_made)), review, wins, now)
     return p, pw.render(p)
 
 
@@ -206,20 +209,60 @@ class ChangesTest(unittest.TestCase):
         self.assertEqual(change(self.p, "Tries at landing that were refused")["this"]["value"], 1)
         self.assertEqual([change(self.p, "— " + pw.STAGES["review"])[w]["value"] for w in ("this", "last")], [1, 0])
 
-    def test_escaped_bugs(self):
-        self.assertEqual([change(self.p, "Escaped bugs")[w]["value"] for w in ("this", "last")], [1, 1])
-
-    def test_a_long_silence_about_escapes_is_not_zero(self):
-        for review, why in ((review_log((31, "escape", "app#3", 1), (1, "round", "app#6", 1)), "nobody has recorded one since 15 Oct"),
-                            (review_log((20, "round", "app#3", 1), (1, "round", "app#6", 1)), "nobody has recorded one in the review log")):
-            got = change(section(full_logs(), review)[0], "Escaped bugs")
-            self.assertEqual([(got[w]["value"], got[w]["gap"]) for w in ("this", "last")], [(None, why)] * 2)
-
     def test_a_merged_pr_with_no_review_in_the_logs_is_named_not_counted_as_zero(self):
         logs = full_logs()
         logs["land"] += [land(at(1), "load", "ok", "r5", 11), land(at(1, 1), "result", "merged", "r5", 11)]
         got = change(section(logs)[0], "Review rounds per merged PR")["this"]
         self.assertEqual((got["value"], got["note"]), ("2", "2 of 3 PRs; the logs do not have the others"))
+
+
+class RepairsTest(unittest.TestCase):
+    """The faults that merged repairs name in their `Caused by:` line."""
+
+    LABELS = ("Faults that got past review", "— a reviewer had named it", "Repairs that do not say which change caused the fault")
+    OLD = [land(at(30), "load", "ok", "r0", 1)]
+    ROWS = [*OLD, repair(20, 29, "not-recent"), repair(12, 30, "fault", cause="o/app#2", named=True), repair(9, 31, "missing"),
+            repair(3, 40, "fault", cause="o/app#20", named=True), repair(3, 41, "fault", cause="o/app#20", named=False), repair(2, 42, "fault", cause="other/tool#5", named=False),
+            repair(2, 43, "not-recent"), repair(1, 44, "missing"), repair(1, 45, "missing"), land(at(0.5), "load", "ok", "r9", 50)]
+
+    def rows(self, land_rows, **more):
+        p, html = section({"land": land_rows}, **more)
+        self.assertEqual(p["bad"], [])
+        self.assertNotIn(SECRET, html)
+        return {week: [change(p, label)[week] for label in self.LABELS] for week in ("this", "last")}
+
+    def test_faults_named_ones_and_gaps_for_both_weeks(self):
+        self.assertEqual(self.rows(self.ROWS), {"this": [pw.cell(3), pw.cell(1), pw.cell(2)], "last": [pw.cell(1)] * 3})
+
+    def test_what_a_line_does_not_say_is_not_a_no(self):
+        silent = repair(2, 40, "fault", cause="o/app#20")
+        rows = [*self.OLD, repair(20, 1, "not-recent"), silent]
+        self.assertEqual(self.rows(rows)["this"], [pw.cell(1), pw.cell(gap="not known for 1 of 1"), pw.cell(0)])
+        self.assertEqual(self.rows([*rows, repair(1, 41, "fault", cause="o/app#3", named=True)])["this"][1], pw.cell(1, note="not known for 1 of them"))
+
+    def test_a_week_before_land_recorded_repairs_is_not_measured(self):
+        got = self.rows([*self.OLD, repair(2, 40, "fault", cause="o/app#20", named=True)])
+        self.assertEqual(got["last"], [pw.cell(gap="the record of repairs starts on 13 Nov")] * 3)
+        self.assertEqual(got["this"], [pw.cell(n, note="since 13 Nov, when this log starts") for n in (1, 1, 0)])
+
+    def test_a_quiet_week_is_a_real_zero_and_a_week_with_a_lost_row_is_not(self):
+        quiet = [*self.OLD, repair(20, 1, "not-recent"), land(at(1), "load", "ok", "r1", 1)]
+        self.assertEqual(self.rows(quiet)["this"], [pw.cell(0)] * 3)
+        p, _ = section({"land": [*quiet, "{cut off"]})
+        self.assertEqual([change(p, label)["this"]["gap"] for label in self.LABELS], ["nothing found, but 1 row of the record of repairs could not be read"] * 3)
+
+    def test_logs_without_these_rows_are_not_measured_and_never_zero(self):
+        """As on the pod while the daily copy of omarchy's landing log leaves them out."""
+        merged = [*self.OLD, land(at(9), "result", "merged", "r1", 7), land(at(1), "result", "merged", "r2", 8)]
+        alone, none = "the record of repairs has no rows for this", "the record of repairs has no rows for this on the pod; the record of repairs has no rows for this on omarchy"
+        for got, why in ((self.rows(merged), alone), (self.rows([], copy={"land": merged}), none)):
+            self.assertEqual(got, {week: [pw.cell(gap=why)] * 3 for week in ("this", "last")})
+        self.assertEqual(self.rows(self.ROWS, copy={"land": merged})["this"][0], pw.cell(3, note="the pod only"))
+
+    def test_a_row_that_does_not_say_what_it_counts_for_is_skipped(self):
+        good = repair(1, 40, "fault", cause="o/app#20", named=True)
+        for row in ({**good, "cause": None}, {**good, "cause": "#20"}, {**good, "cause": SECRET}, {**good, "named": "yes"}, {**good, "pr": None}, {**good, "outcome": "ok"}, {**repair(1, 40, "missing"), "cause": "o/app#20"}):
+            self.assertEqual(section({"land": [*self.OLD, row]})[0]["bad"], ["the landing log: 1"], row)
 
 
 class NewMergeToolTest(unittest.TestCase):
@@ -309,6 +352,12 @@ class NewMergeToolTest(unittest.TestCase):
         for row in odd:
             p = section({"land": [*self.OLD, row, land(at(0.5), "load", "ok", "l2", 8)]})[0]
             self.assertEqual((p["bad"], change(p, "PRs merged by land")["this"]["gap"]), (["the landing log: 1"], "nothing found, but 1 row of the landing log could not be read"), row)
+
+    def test_the_check_for_reviews_that_go_in_circles_is_known_and_changes_no_number(self):
+        rows = [*new_round(3, "v1", 7, 1), *new_round(2.5, "v2", 7, 2), *new_land(2, "l1", 7)]
+        circles = [review(at(2.4), outcome, "v2", 7, stage="circles", **({} if outcome in pw.STEP else {"round": 2, "reason": SECRET})) for outcome in ("ok", "refused", "progress", "churn", "uncertain")]
+        p, html = section({"land": [*self.OLD, *rows, *circles]})
+        self.assertEqual((p["bad"], html), ([], section({"land": [*self.OLD, *rows]})[1]))
 
     def test_a_reviewer_that_is_asked_again_is_still_one_round(self):
         """What it said is saved first, so one round gets `incomplete` and then `recorded` from the same reviewer."""

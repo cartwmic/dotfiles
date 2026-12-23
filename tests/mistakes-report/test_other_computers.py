@@ -62,7 +62,7 @@ class Proposals(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             world.write_logs(root, world.evidence(), world.at(0, -10))
             wins = mr.windows(world.NOW)
-            html, record = mr.process_section(pw.machines(root, env={"STEWARD_HOSTNAME": "omarchy"}), world.REVIEW, {w: pw.cell(0) for w in wins}, wins, world.NOW, others)
+            html, record = mr.process_section(pw.machines(root, env={"STEWARD_HOSTNAME": "omarchy"}), world.REVIEW, wins, world.NOW, others)
         self.assertNotIn("process_error", record)
         return words(html), record["removal_proposals"]
 

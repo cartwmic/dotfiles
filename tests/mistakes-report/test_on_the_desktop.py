@@ -39,7 +39,8 @@ class ThePage(unittest.TestCase):
             return (now - timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")
         landing = dict(action="land", run="r1", change_id="c1", repo="o/app", prs=[7], duration_ms=0)
         logs = {
-            "coordinator/actions.jsonl": [dict(landing, ts=ago(50), stage="load", outcome="ok"), dict(landing, ts=ago(30), stage="result", outcome="merged", merge_sha="c" * 40)],
+            "coordinator/actions.jsonl": [dict(landing, ts=ago(50), stage="load", outcome="ok"), dict(landing, ts=ago(30), stage="result", outcome="merged", merge_sha="c" * 40),
+                                          *(dict(landing, ts=ago(20), action="caused-by", stage="after-merge", pr=pr, **said) for pr, said in ((7, dict(outcome="fault", cause="o/app#3", named=True)), (8, dict(outcome="fault", cause="o/app#4", named=False)), (9, dict(outcome="missing"))))],
             "agent-harness/guard.jsonl": [dict(ts=ago(m), action="refuse", rule="stash", tool="Bash") for m in (10, 20, 30)],
             "agent-ops/agent-check.jsonl": [dict(utc=ago(9), action="stop", rule="made-up-rule", outcome="pass", cost_usd=0.01, mode="once")],
             "agent-ops/agent-check-utility.jsonl": [{"ts": ago(9), "action": "utility-sample", "rule": "made-up-rule", "sampled": 0, "upheld_rate": None, "cost_usd": 0, "window_days": 7, "unmatched": 0, "errors": 0}],
@@ -70,6 +71,10 @@ class ThePage(unittest.TestCase):
         top = page[:page.index("How the process did")]
         self.assertRegex(top, r"The detailed figures on this page are of omarchy only; the other computers have a small table each\.\s+Read: omarchy \(this computer\), one\. Not read: two \(<why>\)\.")
         self.assertRegex(page, r"The other computers\s.*\sone\s.*\sT3 runs\s+3, of which 1 failed\s.*\stwo\s+Not read: <why>\.")
+        words = " ".join(page.split())
+        for row in ("Faults that got past review merged repairs that name the change that brought the fault in 2 ", "— a reviewer had named it as the repair says 1 ",
+                    "Repairs that do not say which change caused the fault merged fixes with no “Caused by” line in the description, or with one that cannot be read 1 "):      # on one page with the tables of the other computers
+            self.assertIn(row, words)
         self.assertRegex(page, r"stash\s+3\s")
         self.assertEqual((record["logs_missing"], record["logs_old"]), ([], []))
         for words in ("not copied", "last copied", "the pod"):
