@@ -470,7 +470,7 @@ class PlanRecordOnTheCard(Base):
     def test_a_record_that_passes_opens_the_card_with_its_summary(self):
         r = self.open(self.PLAN, real=True, planRecord=str(fx.record(self.tmp / "plan")))
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.sent(), {**self.PLAN, "recommendation": "approve (" + fx.SUMMARY + ")"}, "planRecord itself is not passed on")
+        self.assertEqual(self.sent(), {**self.PLAN, "recommendation": "approve. (" + fx.SUMMARY + ")"}, "planRecord itself is not passed on")
         check, = self.checks()
         self.assertEqual((check["outcome"], check["caller"]), ("ok", "decision-open:" + self.last()["id"]), "one id ties the card's row to the check's")
 
@@ -505,7 +505,7 @@ class PlanRecordOnTheCard(Base):
     def test_not_a_plan_opens_the_card_with_the_reason_on_it_and_in_the_log(self):
         r = self.open(self.PLAN, planRecord="not a plan: a report on last week")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.sent(), {**self.PLAN, "recommendation": "approve (Not a plan, so it has no plan record: a report on last week)"})
+        self.assertEqual(self.sent(), {**self.PLAN, "recommendation": "approve. (Not a plan, so it has no plan record: a report on last week)"})
         self.assertEqual(self.last()["plan_record"], "not a plan: a report on last week")
         self.assertEqual(self.checks(), [])
 
@@ -609,20 +609,54 @@ class PlanRecordOnTheCard(Base):
                 self.refused(card, '"not a plan: a purchase"')
                 r = self.open(card, planRecord="not a plan: a purchase")
                 self.assertEqual(r.returncode, 0, r.stderr)
-                self.assertEqual(self.sent()["recommendation"], "approve (Not a plan, so it has no plan record: a purchase)")
+                self.assertEqual(self.sent()["recommendation"], "approve. (Not a plan, so it has no plan record: a purchase)")
 
-    def request(self, design="design: reviewed plan-1", cards=(), **fields):
-        """Run `change intent --ask` on a request in its own folder, while `cards` are open: (the finished command, the file, its text before)."""
+    def request(self, design="design: reviewed plan-1", cards=(), ask=True, **fields):
+        """Run `change intent --ask` (or without --ask) on a request in its own folder, while `cards` are open: (the finished command, the file, its text before)."""
         self.fake_t3(DISPATCH)
         path = self.tmp / "request" / "intent.json"
         path.parent.mkdir(exist_ok=True)
         path.write_text(json.dumps({"repo": "octo/shop", "source": "message-1", "lines": ["1. Keep it small."], "exclusions": [], "plane": "Plane: SHOP-7", "design": design,
-                                    "exceptions": [], "examples": ["You open the shop page and it loads in one screen."], **fields}), encoding="utf-8")
+                                    "exceptions": [], "examples": ["You open the shop page and it loads in one screen."], "recommendation": self.ADVICE, **fields}), encoding="utf-8")
         before = path.read_text(encoding="utf-8")
         env = {**self.env, "FAKE_START": json.dumps({"runId": "card-1"}), "FAKE_QUESTIONS": json.dumps(list(cards)), "PATH": f"{self.tmp}{os.pathsep}{os.environ['PATH']}"}
-        return subprocess.run(["node", str(CHANGE), "intent", str(path), "--ask"], capture_output=True, text=True, env=env, timeout=120), path, before
+        return subprocess.run(["node", str(CHANGE), "intent", str(path), *(["--ask"] if ask else [])], capture_output=True, text=True, env=env, timeout=120), path, before
 
-    CHECK_LINES = "Check the numbered lines and exclusions against the original request."
+    ADVICE = "Yes: one revert undoes it"
+    OLD_ADVICE = "Check the numbered lines and exclusions against the original request."  # what every card said before a request had its own
+
+    def starts(self):
+        return [call["argv"] for call in self.t3_calls() if call["argv"][1] == "start"]
+
+    def test_a_request_with_no_recommendation_opens_no_card_and_the_message_says_what_to_add(self):
+        for given in (None, "", "  ", "Yes: it is small.\nOne revert undoes it.", 7):
+            with self.subTest(given=given):
+                r, path, before = self.request("design: skipped A revert undoes it.", recommendation=given)
+                self.assertEqual((r.returncode, self.starts()), (1, []), r.stdout)
+                self.assertIn('"recommendation": "Yes: the page gets shorter and one revert undoes it."', r.stderr)
+                self.assertEqual(path.read_text(encoding="utf-8"), before)
+
+    def test_a_first_sentence_of_line_1_of_120_characters_opens_and_121_is_refused(self):
+        for length, code, started in ((120, 0, 1), (121, 1, 0)):
+            with self.subTest(length=length):
+                self.calls.unlink(missing_ok=True)
+                sentence = "Keep " + "x" * (length - 6) + "."
+                r, _, _ = self.request("design: skipped A revert undoes it.", lines=["1. " + sentence + " " + "More words. " * 30, "2. " + "y" * 300])
+                self.assertEqual((r.returncode, len(self.starts())), (code, started), r.stderr)
+        self.assertIn("The first sentence of line 1 is 121 characters and the limit is 120.", r.stderr)
+
+    def test_a_card_that_is_already_open_stays_usable_with_what_it_was_opened_with(self):
+        """The same request text always gets the same card, so a card from before a request had its own recommendation is found again and nothing is refused."""
+        for line in ("1. Keep it small.", "1. Keep " + "x" * 200 + "."):
+            with self.subTest(line=line[:20]):
+                draft = {"design": "design: skipped A revert undoes it.", "lines": [line], "recommendation": None}
+                r, path, _ = self.request(ask=False, **draft)
+                self.assertEqual((r.returncode, self.t3_calls()), (0, []), r.stderr)
+                key = "land-intent-" + json.loads(path.read_text(encoding="utf-8"))["sha256"]
+                r, path, _ = self.request(cards=[{"runId": "card-7", "request": {"data": {"key": key, "recommendation": self.OLD_ADVICE}}}], **draft)
+                self.assertEqual((r.returncode, self.starts()), (0, []), r.stderr)
+                self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["card"], "card-7")
+                self.calls.unlink()
 
     def test_a_request_with_a_reviewed_design_shows_its_plan_record_on_the_card(self):
         record = fx.record(self.tmp / "plan")
@@ -632,7 +666,7 @@ class PlanRecordOnTheCard(Base):
                 self.calls.unlink(missing_ok=True)
                 r, path, _ = self.request(planRecord=given)
                 self.assertEqual(r.returncode, 0, r.stderr)
-                self.assertEqual(self.sent()["recommendation"], self.CHECK_LINES + " (" + fx.SUMMARY + ")")
+                self.assertEqual(self.sent()["recommendation"], self.ADVICE + ". (" + fx.SUMMARY + ")")
                 self.assertNotIn("planRecord", self.sent()["decision"], "the approved text is the request alone")
                 saved = json.loads(path.read_text(encoding="utf-8"))
                 self.assertEqual((saved["card"], saved["planRecord"]), ("card-1", given))
@@ -646,7 +680,7 @@ class PlanRecordOnTheCard(Base):
                             ({"planRecord": "gone.json"}, "the record cannot be read"), ({"planRecord": silent}, "no answer for owner message " + fx.MOVE)):
             with self.subTest(given=given):
                 r, path, before = self.request(**given)
-                self.assertEqual((r.returncode, self.t3_calls()), (1, []), r.stdout)
+                self.assertEqual((r.returncode, self.starts()), (1, []), r.stdout)
                 self.assertIn(said, r.stderr)
                 self.assertIn('Put "planRecord": "<path of the record>" in', r.stderr)
                 self.assertEqual(path.read_text(encoding="utf-8"), before)
@@ -668,15 +702,18 @@ class PlanRecordOnTheCard(Base):
         self.assertIn("t3 workflow withdraw --run card-1 --wait decision", r.stderr)
         self.assertEqual([call["argv"][1] for call in self.t3_calls()], ["questions"], "no card is asked for")
         self.assertEqual(path.read_text(encoding="utf-8"), before)
-        for again in ({"planRecord": first}, {"planRecord": second, "lines": ["1. Keep it small and quick."]}):
-            with self.subTest(again=again):
-                r, _, _ = self.request(cards=cards, **again)
-                self.assertEqual(r.returncode, 0, r.stderr)
+        old = {"runId": "card-1", "request": {"data": {**cards[2]["request"]["data"], "recommendation": self.OLD_ADVICE + cards[2]["request"]["data"]["recommendation"][len(self.ADVICE) + 1:]}}}
+        for name, again, cards_open, started in (("the first record", {"planRecord": first}, cards, 0), ("a card with the old text", {"planRecord": first}, [old], 0),
+                                                 ("another line", {"planRecord": second, "lines": ["1. Keep it small and quick."]}, cards, 1)):
+            with self.subTest(name):
+                self.calls.unlink()
+                r, _, _ = self.request(cards=cards_open, **again)
+                self.assertEqual((r.returncode, len(self.starts())), (0, started), r.stderr)
 
     def test_a_request_with_a_skipped_design_opens_as_before(self):
         r, _, _ = self.request("design: skipped A revert undoes it.")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual((self.sent()["recommendation"], self.checks()), (self.CHECK_LINES, []))
+        self.assertEqual((self.sent()["recommendation"], self.checks()), (self.ADVICE, []))
 
 
 class Logging(Base):

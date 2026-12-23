@@ -11,6 +11,8 @@ export type Intent = {
   exceptions: string[];
   /** What the owner will be able to do. Absent only on intents approved before the field existed. */
   examples?: string[];
+  /** What the owner's card advises. It is not hashed, and only `change intent --ask` needs it. */
+  recommendation?: string;
 };
 export type RecordFile = Intent & { sha256: string; card: string };
 export type Card = {
@@ -71,11 +73,36 @@ export function verifyIntent(record: RecordFile, expected = record.sha256): void
   }
 }
 
+/** The longest first sentence the owner's check-in shows, in characters. */
+const LONGEST = 120;
+export { LONGEST };
+
+/** The first sentence, on one line, without the "1. " of a numbered line. workflow_clients/plain_sentence.py has the same rule for the check-in,
+ * and tests/fleet-view/test_plain_sentence.py holds the two to one table of examples. */
+export function firstSentence(text: string): string {
+  const flat = text.replace(/\s+/g, " ").trim().replace(/^\d+\.\s*/, "");
+  return flat.split(/(?<=[.!?])\s+(?=[A-Z"'`(])/)[0];
+}
+
+/** The owner's check-in shows a request as the first sentence of line 1 and the recommendation. This refuses a request that has no such pair. */
+export function checkAsk(intent: Intent): void {
+  const { recommendation, lines } = intent;
+  if (typeof recommendation !== "string" || !recommendation.trim() || /[\r\n]/.test(recommendation.trim())) {
+    throw Error("Add a recommendation: one plain sentence, on one line, that tells the owner what you advise and why. Sample:\n" +
+      '  "recommendation": "Yes: the page gets shorter and one revert undoes it."');
+  }
+  const length = [...firstSentence(lines[0])].length;
+  if (length > LONGEST) {
+    throw Error("The first sentence of line 1 is " + length + " characters and the limit is " + LONGEST + ". Put a short sentence in front of it that says what " +
+      'is asked and ends with a full stop, and start the next sentence with a capital letter. Sample:\n  "lines": ["1. Make the shop page fit one screen. It now takes three."]');
+  }
+}
+
 export function question(intent: Intent) {
   const key = "land-intent-" + hashIntent(intent);
   return {
     key, decision: "Approve this intent? " + intentBody(intent),
-    recommendation: "Check the numbered lines and exclusions against the original request.",
+    recommendation: intent.recommendation,
     choices: ["approve", "reject"],
   };
 }
