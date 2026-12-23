@@ -63,6 +63,8 @@ class Rules(unittest.TestCase):
     def test_the_message_names_the_files_and_the_command(self):
         self.assertTrue(watch.message(["b", "a"], "host", "").endswith("with: chezmoi apply --force --parent-dirs ~/a ~/b"))
         self.assertIn("could not check them, twice in a row: no answer", watch.message(["?"], "host", "no answer"))
+        both = watch.message(["a", watch.OFF], "host", "").split("\n\n")
+        self.assertEqual([both[0].split("with: ")[1], both[1].split("with: ")[1]], ["rm ~/" + watch.OFF, "chezmoi apply --force --parent-dirs ~/a"])
 
 
 T3 = """#!/bin/sh
@@ -202,6 +204,23 @@ class Journey(Scratch):
                 self.assertTrue(self.repair().endswith("chezmoi apply --force --parent-dirs " + " ".join("~/" + g for g in gone)))
                 self.assertEqual(self.service(), "check-files: good")
         self.assertEqual(list(self.src.rglob("__pycache__")), [])
+
+    def test_the_switch_of_the_caller_check_is_told_once_and_its_other_files_are_not(self):
+        off = self.home / watch.OFF
+        for path in (off, self.home / ".local/state/agent-ops/coordinator-relay-thread-id", self.home / ".local/state/agent-harness/callers/x.json"):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        self.assertEqual(self.look(), "check-files: switched off by ~/" + watch.OFF)
+        self.assertEqual(self.text("t3.messages"), "")
+        self.look()
+        self.look()
+        self.assertTrue(self.repair().endswith("switch it on again in a plain terminal with: rm ~/" + watch.OFF))
+        self.assertFalse(off.exists())
+        self.assertEqual(self.look(), "check-files: good")
+        self.assertEqual(self.rows(), [("check-files-told", [watch.OFF]), ("check-files-good", [watch.OFF])])
+        off.touch()
+        self.door.unlink()
+        self.assertEqual(self.look("--show"), "check-files: changed since chezmoi wrote them: %s; switched off by ~/%s" % (DOOR, watch.OFF))
 
     def test_a_look_by_hand_without_the_file_matcher_names_it(self):
         (self.home / ".local/share/agent-harness/hooks/check_files.py").unlink()

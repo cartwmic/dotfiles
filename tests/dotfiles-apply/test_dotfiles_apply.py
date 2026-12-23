@@ -588,6 +588,7 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.read("trust-ran"), "trusted\n" * 6)
 
+    @unittest.skipUnless(sys.platform == "linux", "the script is empty off Linux")
     def test_a_file_of_the_check_files_job_also_starts_its_timer(self):
         """The real script 98, with a systemctl whose timer is a file."""
         self.install("systemctl", """#!/bin/sh
@@ -625,11 +626,19 @@ esac
             self.assertIn("check-files.timer is not active after the restart", r.stdout + r.stderr)
             self.assertEqual(self.log()[-1]["outcome"], "failed")
         (self.home / "timer.broken").unlink()
-        for named in ([".local/share/agent-harness/hooks/check_files_watch.py"], [".local/share/agent-harness/hooks"], [".config/systemd/user/check-files.timer"], ["--whole-commit"]):
+        for named in ([".local/share/agent-harness/hooks/check_files_watch.py"], [".local/share/agent-harness/hooks"], [".config/systemd/user/check-files.timer"], ["--whole-commit"],
+                      [".config/agent-harness/schedule-approvals.yaml"]):
             on.unlink(missing_ok=True)
             r = self.apply("--contains", change, *named)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertTrue(on.exists(), named)
+            r2 = self.apply("--contains", change, *named)   # the timer runs by then
+            self.assertIn("nothing to do", r2.stdout)
+            started, nothing = self.log()[-2:]
+            self.assertIn("loaded check-files.timer", r.stdout)
+            self.assertIn("loaded check-files.timer", " ".join(started["scripts"]))
+            self.assertNotIn("scripts", nothing)
+        self.assertIn("no file to apply, and a script ran (see above)", r.stdout)   # a repeat install that starts the timer
 
     def test_a_script_you_did_not_name_is_other_pending(self):
         self.write("dot_a", "two\n")
