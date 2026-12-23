@@ -1,27 +1,14 @@
-{{- /* Personal T3 settings and picker preferences share these ids. Own retired
-       Codex ids only for cleanup, even if a stale adapter flag is enabled. */ -}}
-{{- $seatsFile := include "dot_local/share/agent-harness/seats/seats.json" | fromJson }}
+{{- /* Only previously managed ids belong here. Future seats must never expand cleanup. */ -}}
 {{- $owned := list }}
-{{- $wanted := dict }}
-{{- if and (eq .profile "personal") (not (includeTemplate "container" . | fromJson).enabled) }}
-{{-   if eq .chezmoi.os "linux" }}
-{{-     $owned = list "agy-seat-planner" "pi-seat-planner" "seat-lead-codex" "seat-builder-codex" "codex-seat-lead" "codex-seat-builder" "codex-seat-planner" "codex-seat-reviewer" "codex-seat-scout" "codex-seat-computer" }}
-{{-   end }}
-{{-   range $harness, $ad := $seatsFile.t3_adapters }}
-{{-     if and $ad.driver $ad.prefix (has $.chezmoi.os $ad.os) }}
-{{-       range $name, $seat := merge (dict) $seatsFile.seats $seatsFile.helper_settings }}
-{{-         if and (not (hasKey $seat "variant_of")) (has $seat.capability (list "lead" "worker" "read-only")) }}
-{{-           if or (ne $name "computer") (has $.chezmoi.os (list "darwin" "linux")) }}
-{{-             $id := printf "%s%s" $ad.prefix $name }}
-{{-             $owned = append $owned $id }}
-{{-             if and $ad.enabled (or (eq $ad.seat_env "T3_SEAT") (hasPrefix "--" (toString $ad.seat_env))) }}
-{{-               $entry := dict "driver" $ad.driver "displayName" (printf "%s (%s)" (title $harness) $name) "seat" $name "seat_env" $ad.seat_env "hidden_models" $ad.hidden_models }}
-{{-               $wanted = set $wanted $id $entry }}
-{{-             end }}
-{{-           end }}
-{{-         end }}
+{{- if eq .profile "personal" }}
+{{-   $owned = list "seat-lead" "seat-builder" "seat-reviewer" "seat-computer" "seat-planner" "coordinator" "seat-scout" "seat-homelab-chat" "claude-judge" }}
+{{-   if and (eq .chezmoi.os "linux") (not (includeTemplate "container" . | fromJson).enabled) }}
+{{-     $owned = concat $owned (list "seat-lead-codex" "seat-builder-codex" "pi-lead") }}
+{{-     range $prefix := list "agy-seat-" "pi-seat-" "codex-seat-" }}
+{{-       range $seat := list "lead" "builder" "reviewer" "scout" "computer" "planner" }}
+{{-         $owned = append $owned (printf "%s%s" $prefix $seat) }}
 {{-       end }}
 {{-     end }}
 {{-   end }}
 {{- end }}
-{{- dict "owned" $owned "wanted" $wanted | toJson }}
+{{- dict "owned" $owned | toJson }}

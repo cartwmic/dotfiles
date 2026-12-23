@@ -58,9 +58,6 @@ TRUST_TMPL = ROOT / "run_after_90_codex_hook_trust.sh.tmpl"
 COMMAND = (ROOT / ".chezmoitemplates/codex_guard_command").read_text().strip()
 PREVIOUS_COMMANDS = [line for line in (ROOT / ".chezmoitemplates/codex_guard_command_previous").read_text().splitlines() if line.strip()]
 OLD_COMMAND = PREVIOUS_COMMANDS[0]  # the pattern-kill-only command a live hooks.json made before the browse-only guard was added
-CASES = ROOT / "tests/browse-only/cases.json"
-HOOK = ROOT / "dot_local/share/agent-harness/hooks/browse_only_hook.py"
-HOOK_CORE = ROOT / "dot_local/share/agent-harness/hooks/browse_only.py"
 CLASSIFIER = hooks_render.hooks_dir() / "refuse_pattern_kill.py"
 PERSONAL = {"profile": "personal", "hub": {"enabled": True}, "t3Hub": {"enabled": False}}
 WORK = {"profile": "axon-work-computer", "hub": {"enabled": False}}
@@ -184,9 +181,8 @@ class CodexAdapterCases(unittest.TestCase):
             for src in sorted(rendered.iterdir()):
                 if src.is_file():
                     shutil.copy(src, deployed / src.name)
-            for src in (HOOK, HOOK_CORE, HOOK_CORE.with_name("check_files.py")):
-                if src.is_file():
-                    shutil.copy(src, deployed / src.name)
+            for name in ("browse_only_hook.py", "browse_only.py", "check_files.py"):
+                shutil.copy(_runner.hook_of(profile).with_name(name), deployed / name)
             (cls.tmp / ("state-" + profile)).mkdir(parents=True)
         # Load rendered refuse_pattern_kill.py once for in-process fast-path replay.
         rendered_cls = rendered / CLASSIFIER.name
@@ -241,18 +237,14 @@ class CodexAdapterCases(unittest.TestCase):
         r1 = self._run_classifier_inproc(raw, home, state)
         if r1.returncode == 2:
             return r1
-        return _runner.run_hook_inproc(raw, harness="codex", home=home, state=state)
+        return _runner.run_hook_inproc(raw, harness="codex", home=home, state=state, profile=profile)
 
-    @unittest.skipUnless(HOOK.is_file() and HOOK_CORE.is_file(), "browse_only_hook.py / browse_only.py not in the tree yet (core step)")
-    @unittest.skipUnless(CASES.is_file(), "tests/browse-only/cases.json not in the tree yet (core step)")
     def test_the_rendered_hook_command_refuses_and_allows_the_shared_bash_cases(self):
         # Codex's hook fires on its Bash tool only (the matcher is ^Bash$, asserted in CodexAdapterWiring), so only the Bash
         # cases reach the command; the other tools never get here, which is the wiring doing its job.
-        cases = [c for c in json.loads(CASES.read_text()) if c["tool_name"] == "Bash"]
-        self.assertTrue(cases, "cases.json holds no Bash case")
         for profile in PROFILES:
             seen_expect = set()
-            for case in cases:
+            for case in (c for c in _runner.cases(profile=profile) if c["tool_name"] == "Bash"):
                 with self.subTest(profile=profile, case=case.get("name", case)):
                     first = case["expect"] not in seen_expect
                     seen_expect.add(case["expect"])

@@ -254,7 +254,7 @@ inside one of these source subtrees loads this file and its local guide:
 Also tracked, and not named above, so that every tracked instruction file is named here:
 
 - [dot_claude/CLAUDE.md.tmpl](./dot_claude/CLAUDE.md.tmpl) — one-line template that renders `~/.claude/CLAUDE.md` (Claude's user-level instructions) from the shared `claude_instructions` template.
-- [dot_claude/fleet/worker/CLAUDE.md.tmpl](./dot_claude/fleet/worker/CLAUDE.md.tmpl) — the same text minus the hindsight memory guide; renders `~/.claude/fleet/worker/CLAUDE.md` for fleet workers.
+- [dot_claude/fleet/worker/CLAUDE.md.tmpl](./dot_claude/fleet/worker/CLAUDE.md.tmpl) — the same text minus the hindsight memory guide; renders `~/.claude/fleet/worker/CLAUDE.md` for the work computer's worker seats.
 - [rules/canonical/instructions/AGENTS.md](./dot_local/share/agent-harness/rules/canonical/instructions/AGENTS.md) — editable source for the shared instructions.
 - [canonical/instructions/AGENTS.md](./dot_local/share/agent-harness/canonical/instructions/AGENTS.md) — the shared user-level instruction text that every harness gets (deployed under `~/.local/share/agent-harness/canonical/instructions/`).
 

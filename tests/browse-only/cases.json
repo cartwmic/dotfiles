@@ -3324,5 +3324,139 @@
       "command": "ls ~/.local/share/agent-harness/hooks/__pycache__/"
     },
     "expect": "allow"
+  },
+  {
+    "name": "smaller-allow-repository",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "cat docs/*/*"
+    },
+    "expect": "allow",
+    "rule": "profile-copy",
+    "profile": "personal"
+  },
+  {
+    "name": "smaller-allow-no-homes",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "ls /srv/data/*/*"
+    },
+    "expect": "allow",
+    "rule": "profile-copy",
+    "profile": "personal"
+  },
+  {
+    "name": "smaller-allow-below-home",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "wc -l ~/git/notes/*/*"
+    },
+    "expect": "allow",
+    "rule": "profile-copy",
+    "profile": "personal"
+  },
+  {
+    "name": "smaller-allow-after-cd",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "cd ~/work; ls */note.json */*/note.json"
+    },
+    "expect": "allow",
+    "rule": "profile-copy",
+    "profile": "personal"
+  },
+  {
+    "name": "smaller-allow-browser-in-name",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "cat docs/browser-notes.md docs/browser/*/*"
+    },
+    "expect": "allow",
+    "rule": "profile-copy",
+    "profile": "personal"
+  },
+  {
+    "name": "smaller-allow-flag-is-searched",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "rg -- --remote-debugging-port docs/"
+    },
+    "expect": "allow",
+    "rule": "profile-copy",
+    "profile": "personal"
+  },
+  {
+    "name": "smaller-refuse-home",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "cat ~/*/*"
+    },
+    "expect": "refuse",
+    "rule": "profile-copy",
+    "profile": "personal"
+  },
+  {
+    "name": "smaller-refuse-cd-home",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "cd ~ && cat */*"
+    },
+    "expect": "refuse",
+    "rule": "profile-copy",
+    "profile": "personal"
+  },
+  {
+    "name": "smaller-refuse-library",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "cat ~/Library/*"
+    },
+    "expect": "refuse",
+    "rule": "profile-copy"
+  },
+  {
+    "name": "smaller-refuse-config",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "cat ~/.config/*/Default/*"
+    },
+    "expect": "refuse",
+    "rule": "profile-copy"
+  },
+  {
+    "name": "smaller-refuse-other-home",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "cat /home/other/*/*"
+    },
+    "expect": "refuse",
+    "rule": "profile-copy"
+  },
+  {
+    "name": "smaller-refuse-other-library",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "cat /home/other/Library/*"
+    },
+    "expect": "refuse",
+    "rule": "profile-copy"
+  },
+  {
+    "name": "smaller-refuse-other-config",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "cat /home/other/.config/*/Default/*"
+    },
+    "expect": "refuse",
+    "rule": "profile-copy"
+  },
+  {
+    "name": "smaller-refuse-config-folder-loop",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "for f in ~/.config/words/terms* ~/.config/*/*terms*; do wc -l \"$f\"; done"
+    },
+    "expect": "refuse",
+    "rule": "profile-copy"
   }
 ]

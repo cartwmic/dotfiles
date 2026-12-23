@@ -294,7 +294,7 @@ jobs:
           python3 -m unittest discover -s tests/t3-hub -p test_t3_hub.py -k FizzyGroveTest -k CodexBlockTest -k ApplyPathTest -k SeatFilesRefreshTest -k SkillRequiresTest -k ProfileGateTest -k SeatFilesFirstApplyTest -k HindsightSkillLinkTest -v
           python3 -m unittest discover -s tests/profiles -v
           python3 -m unittest discover -s tests/work-mac-instances -k DerivedFromTheLiveUnitTests -v
-          python3 -m unittest discover -s tests/t3-hub -p test_t3_hub.py -k PickerHidingTest -k SeatInstanceFlagTest -v
+          python3 -m unittest discover -s tests/t3-hub -p test_t3_hub.py -k PickerCleanupTest -k RetiredInstancesTest -v
           python3 -m unittest discover -s tests/work-mac-instances -k ApplyAndCompareTests -v
           python3 -m unittest discover -s tests/t3-hub -p test_t3_hub.py -k WorkModeTest -v
           python3 -m unittest discover -s tests/work-mac-instances -k EnableTests -v
@@ -327,7 +327,6 @@ jobs:
           python3 -m unittest discover -s tests/t3-hub -p test_scout_t3_tools_binary.py -v
           python3 -m unittest discover -s tests/spotlight-workshop -v
           python3 -m unittest discover -s tests/t3-hub -p test_fizzy_grove_binary.py -v
-          python3 -m unittest discover -s tests/t3-hub -p test_force_5m_cache_binary.py -v
           EOF
       # A change meant to alter either script's output, or a new test in its two test modules, changes the golden on purpose. To regenerate it:
       # download the failed run's capture into a folder, run `python3 scripts/golden-effects.py merge <folder> tests/golden-effects`,

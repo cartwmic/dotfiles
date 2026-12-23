@@ -68,19 +68,17 @@ scripts/
 .codex/*
 !.claude/CLAUDE.md
 !.claude/settings.json
+{{- if eq .profile "axon-work-computer" }}
+# The settings files of the separate Claude set-ups, for the work computer only: it still runs on them, and its installed files do not change. Every other
+# machine has one Claude set-up, so .claude/* above keeps this folder out there and .chezmoiremove deletes the files an earlier apply installed.
+# scripts/harness_parity.py fails when another profile gets one of these files.
 !.claude/fleet
-{{- if ne .profile "axon-work-computer" }}
-.claude/fleet/seat-planner.json
 {{- end }}
 !.claude/agents
 !.codex/AGENTS.md
 !.codex/config.toml
 !.codex/rules
 !.codex/hooks.json
-# The isolated claude-judge settings: personal Linux only, not container mode, like the pi instance. No consumer; activation is a separate decision.
-{{- if or (ne .profile "personal") (ne .chezmoi.os "linux") (includeTemplate "container" . | fromJson).enabled }}
-.claude/fleet/judge.json
-{{- end }}
 # Retired staging tree: Termux is first-class via profile "termux"
 # (.termux/, bin/*-jump, .ssh). Keep the git `termux/` docs/helpers, but do
 # not deploy them to ~/termux on any profile.
@@ -143,6 +141,8 @@ bin/**
 {{- if ne .profile "personal" }}
 # fleet-view: the one-screen check-in Main posts from the personal T3 coordination stack (open questions, lead threads, runs, agent-ops state). The work profile has none of that stack (WORK-1), so it does not get the command.
 .local/bin/fleet-view
+# homelab-chat-live-check: it runs against the shared Claude set-up of the machine that hosts the homelab chat. A copy installed earlier on the work computer is left as it is.
+.local/bin/homelab-chat-live-check
 {{- end }}
 
 {{- if ne .profile "personal" }}

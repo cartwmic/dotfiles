@@ -52,7 +52,7 @@ class Rulebook(unittest.TestCase):
                   "tool_classes": {"artifact": {"harnesses": {"claude": ["Artifact"]}}}}
         for denied in ([], ["Artifact", "Read"]):
             with self.assertRaisesRegex(ValueError, "wrong denials"):
-                rules.seat_proofs(policy, {"builder": {"permissions": {"deny": denied}}}, "personal")
+                rules.seat_proofs(policy, {"builder": {"permissions": {"deny": denied}}})
 
     def test_a_class_with_an_exception_needs_the_one_known_blocking_hook(self):
         policy = {"seats": {"scout": {"deny_tool_classes": ["t3"]}},
@@ -62,7 +62,7 @@ class Rulebook(unittest.TestCase):
 
         def proofs(*groups, **settings):
             hooks = {"PreToolUse": [{"matcher": m, "hooks": handlers} for m, *handlers in groups]}
-            return rules.seat_proofs(policy, {"scout": {"permissions": {"deny": []}, "hooks": hooks, **settings}}, "axon-work-computer")
+            return rules.seat_proofs(policy, {"scout": {"permissions": {"deny": []}, "hooks": hooks, **settings}})
 
         self.assertEqual(proofs((matcher, good)), {"t3"})
         with self.assertRaisesRegex(ValueError, "turns hooks off"):
@@ -92,19 +92,17 @@ class Rulebook(unittest.TestCase):
             with self.subTest(groups=groups), self.assertRaisesRegex(ValueError, reason):
                 proofs(*groups)
 
-    def test_each_profile_requires_its_own_denials(self):
-        policy = {"seats": {"lead": {"deny_tool_classes": [], "work_deny_tool_classes": ["artifact"]},
-                            "builder": {"deny_tool_classes": ["artifact"]}},
-                  "tool_classes": {"artifact": {"harnesses": {"claude": ["Artifact"]}}}}
+    def test_on_personal_the_check_of_the_caller_must_refuse_every_class_but_its_exception(self):
+        policy = {"tool_classes": {"write": {"harnesses": {"claude": ["Edit", "Write"]}},
+                                   "t3": {"harnesses": {"claude": ["mcp__t3"]}, "except": "submit"}}}
 
-        def proofs(profile, lead):
-            return rules.seat_proofs(policy, {"lead": {"permissions": {"deny": lead}}, "builder": {"permissions": {"deny": ["Artifact"]}}}, profile)
+        def proofs(*allowed):
+            return rules.caller_proofs(policy, lambda kind, call: None if kind != "read-only" or call["tool_name"] in allowed else "no")
 
-        for profile, right, wrong in (("personal", [], ["Artifact"]), ("axon-work-computer", ["Artifact"], [])):
-            with self.subTest(profile):
-                self.assertEqual(proofs(profile, right), {"artifact"})
-                with self.assertRaisesRegex(ValueError, profile + "/lead: wrong denials"):
-                    proofs(profile, wrong)
+        self.assertEqual(proofs("Read", "mcp__t3__submit"), {"write", "t3"})
+        for reason, allowed in ((r"may use \['Edit'\]", ("Edit", "mcp__t3__submit")), ("may use", ("mcp__t3__any", "mcp__t3__submit")), ("may not use submit", ())):
+            with self.assertRaisesRegex(ValueError, reason):
+                proofs(*allowed)
 
     def test_rendered_drift_and_leaks(self):
         for text in ("edited", "<!-- rule leak tier=4 -->", "[tier:4]"):
@@ -144,7 +142,7 @@ class Command(unittest.TestCase):
                 (repo / path).symlink_to(ROOT / path)
             for path in ("agent_check", "rules", "canonical", "seats", "design-principles.md"):
                 (harness / path).symlink_to(rules.HARNESS / path)
-            for path in ("refuse_pattern_kill.py.tmpl", "gh_surface.py", "bash_rules.py.tmpl"):
+            for path in ("refuse_pattern_kill.py.tmpl", "gh_surface.py", "bash_rules.py.tmpl", "caller_limits.py", "homelab_chat_allowlist.py"):
                 shutil.copy(rules.HARNESS / "hooks" / path, harness / "hooks" / path)
             hook = harness / "hooks/bash_rules.py.tmpl"
             samples = repo / "tests/profiles/test_gate_coverage.py"

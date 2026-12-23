@@ -1,4 +1,4 @@
-"""Under the personal profile's scout seat file, the installed Claude Code runs t3_submit_output and none of the stand-in T3 server's other tools.
+"""Under the work computer's scout seat file, the installed Claude Code runs t3_submit_output and none of the stand-in T3 server's other tools.
 
 The seat file blocks the other T3 tools with a PreToolUse hook whose matcher leaves that one tool out (.chezmoitemplates/fleet_seat). Claude Code reads the matcher,
 and one it cannot read blocks nothing, so this test asks the binary itself: a stand-in for the API calls four tools of a stand-in MCP server named t3-code, from the
@@ -18,7 +18,7 @@ import unittest
 from pathlib import Path
 
 from test_fizzy_grove_binary import find_binary
-from test_t3_hub import fleet_env
+from test_t3_hub import WORK, fleet_env
 
 TOOLS = ("t3_submit_output", "t3_submit_output_v2", "t3_thread_send", "a_tool_t3_adds_later")
 SERVER = '''
@@ -88,7 +88,7 @@ class ScoutT3ToolsBinaryTest(unittest.TestCase):
         self.binary = find_binary()
         if self.binary is None:
             self.skipTest("no claude binary found (set CLAUDE_BINARY to check one)")
-        env = fleet_env("personal")
+        env = fleet_env(WORK)
         try:
             self.seat = json.loads(env.render("dot_claude/fleet/seat-scout.json.tmpl"))
         finally:

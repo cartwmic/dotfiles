@@ -6,6 +6,7 @@
 import http.server
 import json
 import os
+import runpy
 import shutil
 import signal
 import subprocess
@@ -16,7 +17,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from machine import Machine  # noqa: E402
+from machine import REPO, Machine  # noqa: E402
 
 # Runs the command and kills it at the given step: an even one just before a file is replaced, an odd one just after.
 KILL = """
@@ -205,7 +206,7 @@ class Switch(unittest.TestCase):
         self.settled()
         mixed = 0
         for word in ("off", "on"):
-            for step in range(16):   # the setting and seven lists, each killed just before and just after the moment it is replaced
+            for step in range(14):   # the setting and six lists, each killed just before and just after the moment it is replaced
                 killed = subprocess.run([sys.executable, "-c", KILL, str(self.pc.home / ".local/bin/plane-shared"), word, str(step)], env=self.pc.env, capture_output=True)
                 self.assertEqual(killed.returncode, -signal.SIGKILL, (word, step, killed.stderr))
                 self.assertLessEqual(self.pc.kinds(), {"shared", "private"})
@@ -227,7 +228,7 @@ class Switch(unittest.TestCase):
 
         def session():
             data = json.loads((self.pc.home / ".claude.json").read_text())
-            while "plane-mcp" not in (self.pc.home / ".claude/fleet/mcp.json").read_text() and not ended.is_set():   # the list before Claude's own: `off` is at the lock now
+            while "plane-mcp" not in (self.pc.home / ".local/share/agent-harness/canonical/mcp/servers.json").read_text() and not ended.is_set():   # the list before Claude's own: `off` is at the lock now
                 time.sleep(0.01)
             data["numStartups"] = 7
             (self.pc.home / ".claude.json").write_text(json.dumps(data))
@@ -239,13 +240,18 @@ class Switch(unittest.TestCase):
         claude = json.loads((self.pc.home / ".claude.json").read_text())
         self.assertEqual((claude["numStartups"], "command" in claude["mcpServers"]["plane"]), (7, True))
 
-    def test_the_three_roles_without_plane_get_none_in_either_state(self):
+    def test_reading_helpers_and_the_homelab_chat_are_refused_plane_in_either_state(self):
+        """They run on the shared set-up, whose list has Plane; the check of the caller refuses the call. The tool's name comes from the list, as in Claude Code."""
+        limits = runpy.run_path(str(REPO / "dot_local/share/agent-harness/hooks/caller_limits.py"))
         self.serve()
         self.pc.apply()
         for word in ("off", "on"):
             self.pc.command(word)
-            for name in ("scout", "computer", "homelab-chat"):
-                self.assertNotIn("plane", (self.pc.home / f".claude/fleet/mcp-{name}.json").read_text().lower().replace(str(self.pc.root).lower(), ""), (word, name))
+            servers = json.loads((self.pc.home / ".claude.json").read_text())["mcpServers"]
+            name, = [n for n, entry in servers.items() if entry == self.pc.entries()[".claude.json"]]
+            for kind in (limits["READ_ONLY"], limits["HOMELAB"]):
+                for tool in ("workitem", "project"):
+                    self.assertIn("list", limits["refusal"](kind, {"tool_name": f"mcp__{name}__{tool}", "tool_input": {"action": "list"}}) or "", (word, kind, tool))
 
 
 if __name__ == "__main__":
