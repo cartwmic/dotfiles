@@ -39,7 +39,9 @@ WRITES = [("Write", {"file_path": "/a", "content": "b"}, "write_file", {"Path": 
           ("CronCreate", {}, "schedule", {}), ("CronList", {}, "list_schedules", {}), ("mcp__plane__workitem", {"action": "create"}, "mcp_plane_workitem", {"action": "create"}),
           ("mcp__t3-code__t3_thread_launch", {}, "call_mcp_tool", {"ServerName": "t3-code", "ToolName": "tool_call", "Arguments": json.dumps({"name": "t3_thread_launch", "arguments": {}})}),
           ("mcp__t3-code__a_tool_t3_adds_later", {}, "mcp_t3-code_a_tool_t3_adds_later", {}), ("AToolClaudeAddsLater", {}, "a_tool_agy_adds_later", {})]
-OPENS_A_PULL_REQUEST = ("Bash", {"command": "gh pr create --fill"}, "run_command", {"CommandLine": "gh pr create --fill"})
+PR_OPEN = "pr-open --title 'A fix' --body-file body.md"
+OPENS_A_PULL_REQUEST = [("Bash", {"command": PR_OPEN}, "run_command", {"CommandLine": PR_OPEN}),
+                        ("mcp__t3-code__pull_request_create", {}, "call_mcp_tool", {"ServerName": "t3-code", "ToolName": "tool_call", "Arguments": json.dumps({"name": "pull_request_create", "arguments": {}})})]
 
 PASSES = {"claude": {""}, "antigravity": {"", "allow"}}  # Antigravity's browse-only check, in the same command, answers a shell command that passes with an allow
 
@@ -176,9 +178,12 @@ class Callers(Home):
         self.assertEqual(self.ask(self.thread("t", "Read the log.", SCOUT_MODEL), *WRITES[0][:2])[0], "deny")
 
     def test_example_4_a_builder_can_do_everything_as_before(self):
+        computer = apps.Machine(self)  # with every check we install, the one for shell commands too
         for app in ("claude", "antigravity"):
             with self.subTest(app=app):
-                self.assertEqual(self.answers(self.thread("b-" + app, "Seat: Builder"), READS + WRITES + [OPENS_A_PULL_REQUEST], app), PASSES[app])
+                self.assertEqual(self.answers(self.thread("b-" + app, "Seat: Builder"), READS + WRITES + OPENS_A_PULL_REQUEST, app), PASSES[app])
+                self.assertIsNone(computer.refused(app, "shell", PR_OPEN))
+                self.assertIn("pr-open", computer.refused(app, "shell", "gh pr create --fill"))
 
     def test_two_rows_with_the_model_of_reading_helpers(self):
         self.models(builder=SCOUT_MODEL)
