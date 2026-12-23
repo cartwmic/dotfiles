@@ -165,6 +165,8 @@ interface RunReport {
   top: string;
   rest: string;
   finding: boolean;
+  // The Monday check: what `given` and `failed` say is counted once more when the model is done (withVerdicts).
+  replay?: { given: string[]; failed: string[] };
 }
 const REPLAY_MAX = 10;
 // A merged PR as GitHub's search gives it.
@@ -205,7 +207,7 @@ function numbersByRepo(names: string[]): string {
 // `unlisted`: how many merged PRs GitHub counted and did not list (its search stops at 1000).
 export function replayReport(checks: ReplayCheck[], { later, without }: ReplayList, unlisted = 0): RunReport {
   const bad = checks.filter((check) => check.code !== 0);
-  const top = checks.length === 0 ? "0 checked: no PR merged in the last 7 days names an approved request." : `${checks.length - bad.length} checked${bad.length < checks.length ? ", except any named below as not reviewed" : ""}.${bad.length ? ` Picked but not checked (${bad.length}): ${bad.map((check) => `${check.pr} (${check.why})`).join("; ")}.` : ""}`;
+  const replay = { given: checks.filter((check) => check.code === 0).map((check) => check.pr), failed: bad.map((check) => `${check.pr} (${check.why})`) };
   const others = later.length + without.length;
   const rest = [
     others ? `Other PRs merged in the last 7 days, not checked: ${others}.` : "No other PR was merged in the last 7 days.",
@@ -213,7 +215,21 @@ export function replayReport(checks: ReplayCheck[], { later, without }: ReplayLi
     ...(without.length ? [`They name no approved request (${without.length}): ${numbersByRepo(without)}.`] : []),
     ...(unlisted > 0 ? [`GitHub counted ${unlisted} more merged PRs than it listed: their numbers are not known.`] : []),
   ].join("\n");
-  return { top, rest, finding: checks.length === 0 || bad.length > 0 };
+  return { top: replayTop(replay.given.length, replay.failed), rest, finding: checks.length === 0 || bad.length > 0, replay };
+}
+function replayTop(checked: number, failed: string[]): string {
+  if (checked + failed.length === 0) return "0 checked: no PR merged in the last 7 days names an approved request.";
+  return `${checked} checked.${failed.length ? ` Picked but not checked (${failed.length}): ${failed.join("; ")}.` : ""}`;
+}
+// A PR counts as checked only when the model's reply has a line `Reviewed: <PR>` for it. Those lines go out of the reply; a PR without one is a finding, so a turn that ends before its reviewers never reads as all clear.
+export function withVerdicts(report: RunReport, reply: string): { report: RunReport; reply: string } {
+  const { given, failed } = report.replay!;
+  const isVerdict = (line: string) => /^\W*Reviewed:/i.test(line);
+  const lines = reply.split("\n");
+  const seen = new Set(lines.filter(isVerdict).flatMap((line) => line.match(/[\w.-]+\/[\w.-]+#\d+/g) ?? []));
+  const silent = given.filter((pr) => !seen.has(pr));
+  const top = replayTop(given.length - silent.length, [...failed, ...silent.map((pr) => `${pr} (its reviewer gave no verdict)`)]);
+  return { report: { ...report, top, finding: report.finding || silent.length > 0 }, reply: lines.filter((line) => !isVerdict(line)).join("\n").trim() };
 }
 // Exit 0 of review-intent is the only pass. --skip-record-check: its exit code then says one thing, whether the approved request can be read and verified. The checks it leaves out judge a PR before its merge or start a model.
 async function intentReplay(env: Record<string, string>): Promise<PrecheckResult> {
@@ -532,10 +548,10 @@ const STEWARDS: StewardSpec[] = [
     tryOut: true,
     task:
       "Weekly intent replay (Mondays): find merged PRs that depart from what the owner approved. This workflow has picked the PRs and run `review-intent` on each; the check output below has each PR with its Owner intent block. Do not pick other PRs, and do not run `review-intent` yourself. " +
-      "For each PR in the check output, run one fresh Opus reviewer on its merged head against its block. If a reviewer gives no verdict, run one more. If that one gives none either, that PR was not checked: do not reply NONE, and write a line `Not reviewed: <PR link> (<why>)`. " +
-      "This workflow adds to your reply how many PRs were checked and the numbers of all that were not: do not write that yourself. " +
+      "For each PR in the check output, run one fresh Opus reviewer on its merged head against its block. If a reviewer gives no verdict, run one more. Do not end your turn before every reviewer has ended: run them in the foreground, or wait for each. " +
+      "For each PR whose reviewer gave a verdict, and only for those, put a line `Reviewed: <PR as in its heading below>` in your reply. This workflow counts those lines, takes them out, and adds how many PRs were checked and the numbers of all that were not: do not write that yourself. " +
       "Publish one page of the departures on shartifacts, each with its PR link, and put the page link in your reply. " +
-      `${PUBLISH_PAGE_RULE} Reply NONE, and publish no page, if no PR departs from its intent.`,
+      `${PUBLISH_PAGE_RULE} If no PR departs from its intent, publish no page and reply NONE below those lines.`,
   },
   {
     name: "steward-obligations",
@@ -757,7 +773,7 @@ for (const spec of STEWARDS) {
       if (spec.precheck) {
         const pre = yield* step(
           "run-precheck",
-          { returns: Schema.Struct({ status: Schema.String, text: Schema.String, detail: Schema.String, runId: Schema.Number, report: Schema.optionalKey(Schema.Struct({ top: Schema.String, rest: Schema.String, finding: Schema.Boolean })) }) },
+          { returns: Schema.Struct({ status: Schema.String, text: Schema.String, detail: Schema.String, runId: Schema.Number, report: Schema.optionalKey(Schema.Struct({ top: Schema.String, rest: Schema.String, finding: Schema.Boolean, replay: Schema.optionalKey(Schema.Struct({ given: Schema.Array(Schema.String), failed: Schema.Array(Schema.String) })) })) }) },
           Effect.gen(function* () {
             const r = yield* Effect.promise(() => runPrecheck(spec, ownReport?.top ?? "", readings, tryOut));
             const withRun = r.runId ? { ...runExtra, run_id: r.runId } : runExtra;
@@ -928,6 +944,7 @@ for (const spec of STEWARDS) {
         if (!report.ok) return yield* end({ outcome: "report-failed", summary: report.text });
         reply = report.text;
       }
+      if (ownReport?.replay) ({ report: ownReport, reply } = withVerdicts(ownReport, reply));
       const allClear = isHealthyReply(reply); // an empty reply counts as one
       const needsAttention = !allClear || ownReport?.finding === true;
       // An all-clear of the model does not stand over a finding of this file.

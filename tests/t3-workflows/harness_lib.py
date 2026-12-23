@@ -124,6 +124,8 @@ const replayStandIns = () => {
   standIn('gh', `cat '${mergedPrsFile}'`);
   standIn('review-intent', 'echo "## Owner intent of $2"');
 };
+// The model's reply in the Monday check: a verdict for each PR it was given but the `silent` ones, then `reply`. For a job without PRs it is `reply`.
+const verdicts = (opts, reply, silent = []) => [...[...opts.brief.matchAll(/^### (\S+#\d+)$/gm)].map((m) => m[1]).filter((pr) => !silent.includes(pr)).map((pr) => `Reviewed: ${pr}`), reply].join('\n');
 
 // watchdog-hourly reads the T3 server, its trace and agent-check, and calls the triage helper. Every scenario gets stand-ins for all of them,
 // so no run touches the real `t3`, the real trace or OpenRouter. A scenario changes a stand-in by setting the env var again.
