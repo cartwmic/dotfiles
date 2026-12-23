@@ -118,10 +118,7 @@ async function scanMergeGap(now: number, told?: string): Promise<MergeGap | unde
 }
 
 function watchdogPaths() {
-  return resolvePaths(
-    path.join(os.homedir(), ".local/share/coordinator/pane-bin/ledger"),
-    path.join(os.homedir(), ".local/share/coordinator-workspace/STATE.md"),
-  );
+  return resolvePaths(path.join(os.homedir(), ".local/share/coordinator-workspace/STATE.md"));
 }
 
 function scanThreadsProof(proof: { t3Db: string; alertedPath: string }, now = watchdogNow()) {
@@ -130,13 +127,6 @@ function scanThreadsProof(proof: { t3Db: string; alertedPath: string }, now = wa
 
 function scanCandidates(now: number) {
   return scanSystem(now, watchdogPaths(), scanMain, scanMergeGap);
-}
-
-export function onlyLedgerTimeouts(c: Candidates): boolean {
-  return c.sourceErrors >= 1 && (c.ledgerTimeouts ?? 0) === c.sourceErrors &&
-    !c.agentCheckErrors && !c.mainAlerts && !c.notifyFailures &&
-    c.readbackFailures === c.cardReadbackFailures && c.cardNoticeFailures <= c.cardReadbackFailures &&
-    candidateCountOf(c) === c.sourceErrors;
 }
 
 export function alertFingerprint(deterministic: string, details: string[], failureIds: string[] = []): string {
@@ -267,11 +257,6 @@ workflow(
           // Hard signals are optional so a run journaled before them still replays.
           sourceErrors: Schema.optionalKey(Schema.Number),
           ongoingSourceErrors: Schema.optionalKey(Schema.Number),
-          ledgerTimeouts: Schema.optionalKey(Schema.Number),
-          livenessSources: Schema.optionalKey(Schema.Number),
-          sourceStatus: Schema.optionalKey(Schema.String),
-          livenessItems: Schema.optionalKey(Schema.Number),
-          livenessFlagged: Schema.optionalKey(Schema.Number),
           readbackFailures: Schema.optionalKey(Schema.Number),
           // Added with the delivery records: the card's own notice failures, and the notices cut to the cap. Optional, so a run journaled before them still replays.
           cardReadbackFailures: Schema.optionalKey(Schema.Number),
@@ -307,11 +292,6 @@ workflow(
           mainAlerts: found.mainAlerts,
           sourceErrors: found.sourceErrors,
           ongoingSourceErrors: found.ongoingSourceErrors ?? 0,
-          ledgerTimeouts: found.ledgerTimeouts ?? 0,
-          livenessSources: found.livenessSources,
-          livenessItems: found.livenessItems,
-          sourceStatus: found.sourceStatus,
-          livenessFlagged: found.livenessFlagged,
           readbackFailures: found.readbackFailures,
           cardReadbackFailures: found.cardReadbackFailures,
           cardNoticeFailures: found.cardNoticeFailures,
@@ -461,14 +441,9 @@ workflow(
       // The hard-signal counts come from the scan step's own return (Trust 2.2a); spelled out so the Candidates type is complete.
       sourceErrors: check.sourceErrors ?? 0,
       ongoingSourceErrors: check.ongoingSourceErrors ?? 0,
-      ledgerTimeouts: check.ledgerTimeouts ?? 0,
-      livenessSources: check.livenessSources ?? 0,
-      livenessItems: check.livenessItems ?? 0,
-      livenessFlagged: check.livenessFlagged ?? 0,
       readbackFailures: check.readbackFailures ?? 0,
       cardReadbackFailures: check.cardReadbackFailures ?? 0,
       cardNoticeFailures: check.cardNoticeFailures ?? 0,
-      sourceStatus: check.sourceStatus ?? "ledger=not-read",
       details: check.details ? check.details.split("\n") : [],
       stuck: [...(check.stuck ?? [])],
       lostNotices: [...(check.lostNotices ?? [])],
@@ -519,7 +494,7 @@ workflow(
       return { outcome: "receipt-unconfirmed", errorsLastHour: check.errorsLastHour, candidateCount: 0, triage: "skipped" };
     }
 
-    // A failed send with no other candidate (the Main escalation, say) is logged and returned as notice-unsent, never healthy. No card, no triage, no model call: nothing is carded for a send that failed.
+    // A failed send with no other candidate is logged and returned as notice-unsent, never healthy. No card, no triage, no model call: nothing is carded for a send that failed.
     // The outcome does not end in "-failed", so no run-end notice is sent and the failure is not re-counted on the next scan.
     if (!actionable && (check.notifyFailures ?? 0) > 0) {
       yield* step(
@@ -560,8 +535,8 @@ workflow(
     // Stuck work the Coordinator was not told about still opens the card, so it is not lost.
     const untold = [...found.lostNotices, ...(flagged ? [] : found.stuck)];
     // A run journaled before `stuck` was scanned under the older rule, and its card may be open already: only an "info, acknowledge" verdict on soft signals opened none.
-    const soft = !found.mainAlerts && !found.notifyFailures && !found.sourceErrors && !found.livenessFlagged && !found.readbackFailures;
-    const oldRunCard = check.stuck === undefined && !(triage.ok && triage.severity === "info" && triage.action === "ack" && (soft || onlyLedgerTimeouts(found)));
+    const soft = !found.mainAlerts && !found.notifyFailures && !found.sourceErrors && !found.readbackFailures;
+    const oldRunCard = check.stuck === undefined && !(triage.ok && triage.severity === "info" && triage.action === "ack" && soft);
     const carded = found.mainAlerts > 0 || untold.length > 0 || oldRunCard;
     if (!carded) {
       yield* step(

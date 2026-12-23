@@ -8,7 +8,7 @@
 |---|---|---|
 | `pr-open` create | title, rendered description, messages of the branch's commits, before the push | `dot_local/bin/executable_pr-open` |
 | `pr-open --edit` | title (when given) and the description about to be patched | same |
-| `issue-open` (also `--dry-run`) | title and expanded description | `dot_local/bin/executable_issue-open` |
+| `issue-open` (also `--dry-run`) | title and description as posted | `dot_local/bin/executable_issue-open.tmpl` |
 | `pr-body-check REPO PR` (the merge form) | the description, title and commit messages of the PR as it stands | `dot_local/bin/executable_pr-body-check.tmpl` |
 | Bash hook: `gh pr comment`, `gh issue comment`, `gh pr review` with a body | comment text must be checked earlier in the same `&&` list, and the post must run on the check's success (not after `!`, `||`, `;`, `&` or a pipe) | `dot_local/share/agent-harness/hooks/bash_rules.py` (`public_comment_rule`); on personal its refusal names `pr-thread-reply` for a new pull request comment, which runs the check itself |
 | T3's own pull request and issue tools (personal profile) | title, body and review comments, by a hook before the call is sent | `dot_local/share/agent-harness/hooks/t3_text_gate.py` |
