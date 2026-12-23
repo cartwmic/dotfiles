@@ -586,6 +586,7 @@ python3 scripts/ci-par.py \
   tests/axon-playbook \
   tests/log-probe \
   tests/browse-only \
+  tests/plane-shared \
   tests/plane-sync \
   tests/shartifact-vouch \
   tests/t3-link-renew \
