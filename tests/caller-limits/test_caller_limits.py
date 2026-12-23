@@ -78,11 +78,16 @@ class Home(unittest.TestCase):
     def models(self, **rows):
         self.write(".config/agent-harness/seat-models.json", {seat: {"model": model} for seat, model in {"scout": SCOUT_MODEL, **rows}.items()})
 
-    def thread(self, thread_id, brief="Do this.", model="other-model", made_by="agent", project="p", run=None, parent=None):
+    def thread(self, thread_id, brief="Do this.", model="other-model", made_by="agent", project="p", run=None, parent=None, scheduled=None):
+        """`scheduled`: a T3 schedule sent the thread's `first` message, or a `later` one."""
         with contextlib.closing(sqlite3.connect(self.db)) as db, db:
             db.execute("DELETE FROM fixture_rows WHERE data->>'$.thread_id' = ?", (thread_id,))
             add_thread(db, thread_id, project, "", "claudeAgent", "1", created_by=made_by, parent=parent, msg=brief, role="user", projectId=project, modelSelection={"model": model},
                        providerInstanceId="claudeAgent", workflowRun=run and dict(zip(("workflow", "step"), run)))
+            if scheduled:
+                message = {"message_id": "msg-scheduled-" + thread_id, "thread_id": thread_id, "role": "user", "created_at": {"first": "0", "later": "2"}[scheduled],
+                           "payload_json": json.dumps({"text": brief if scheduled == "first" else "Seat: Scout. The daily look.", "scheduledTaskId": "scheduled-task:1"})}
+                db.execute("INSERT INTO fixture_rows VALUES ('message', ?)", (json.dumps(message),))
         return thread_id
 
     def run_command(self, text, thread_id, stdin="", **env):
@@ -144,6 +149,17 @@ class Callers(Home):
     def test_a_job_on_the_list_of_lead_jobs_is_free_whatever_its_first_message_says(self):
         job = self.thread("workflow:1", "Seat: Scout", SCOUT_MODEL, run=("steward-obligations", "run-steward"))
         self.assertEqual(self.answers(job, READS + WRITES), {""})
+
+    def test_a_thread_a_schedule_opened_is_read_only_whatever_its_brief_says(self):
+        for number, brief in enumerate(("Run the weekly check.", "Seat: Lead", "Seat: Builder")):
+            with self.subTest(brief=brief):
+                self.assert_read_only(self.thread("s%d" % number, brief, scheduled="first"), "antigravity" if number else "claude")
+        self.assertEqual(self.ask(self.thread("mine", made_by="user", scheduled="first"), *WRITES[0][:2])[0], "deny")
+
+    def test_a_scheduled_message_later_changes_nothing(self):
+        for name, thread in {"no seat": {}, "a lead": dict(brief="Seat: Lead"), "the coordinator": dict(brief="Seat: Coordinator"), "the owner's own": dict(made_by="user")}.items():
+            with self.subTest(name):
+                self.assertEqual(self.answers(self.thread(name, scheduled="later", **thread), READS + WRITES), {""})
 
     def test_a_helper_has_its_parents_limits_whatever_model_it_runs(self):
         for seat, answer in (("Builder", ""), ("Scout", "deny")):
@@ -232,6 +248,8 @@ class HomelabChat(Home):
             with self.subTest(tool=tool):
                 self.assertEqual(self.ask(chat, tool, value)[0], "deny")
         self.assertEqual({line["decision"] for line in self.lines("homelab-chat/hook.jsonl")}, {"allowed", "denied"})
+        by_schedule = self.thread("by schedule", project="chat", scheduled="first")
+        self.assertEqual([self.ask(by_schedule, "Bash", value)[0] for value in (BOT, {"command": "ls"})], ["allow", "deny"])
         self.assertEqual(self.answers(self.thread("other"), READS + WRITES), {""})
 
     def test_a_thread_that_ran_before_the_file_was_there(self):
@@ -280,6 +298,7 @@ class Relay(Home):
         for relay in ("mcp:old", "mcp:new"):
             self.thread(relay, model=SCOUT_MODEL)
             self.assertEqual(self.ask(relay, *self.SEND)[0], "deny")
+        self.thread("mcp:old", model=SCOUT_MODEL, scheduled="first")
         self.relay_file("mcp:old", "env")
         self.assertEqual([self.ask(relay, *self.SEND)[0] for relay in ("mcp:old", "mcp:new")], ["", "deny"])
         self.relay_file("mcp:new", "env")
