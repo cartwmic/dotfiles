@@ -67,6 +67,7 @@ tests/pi-mcp-lazy 114.2
 tests/pi-op-shim 38.9
 tests/pi-settings-render 19.0
 tests/plane-page 26.3
+tests/plane-shared 41.0
 tests/plane-sync 49.4
 tests/pnpm-store 49.3
 tests/pr-body-check 104.6

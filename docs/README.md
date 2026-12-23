@@ -25,6 +25,7 @@ Status: `current` means a tracked file outside `docs/` refers to the doc by name
 | [leak-guard.md](./leak-guard.md) | `leak-guard`, the work-machine git hook that checks commits and pushes for work details before they leave the machine | current |
 | [mise-path.md](./mise-path.md) | The PATH mise builds, for a person's terminal and for an agent harness | current |
 | [openrouter-keys.md](./openrouter-keys.md) | How OpenRouter keys are kept, one per application, in the 1Password developer vault | current |
+| [plane-shared.md](./plane-shared.md) | One running copy of the Plane tools for all agent sessions on omarchy: `plane-shared on`, `off` and `status` | current |
 | [plane-sync.md](./plane-sync.md) | `plane-sync` mirrors GitHub issues, Projects drafts and TickTick tasks into the personal Plane so one board shows everything | current |
 | [profiles.md](./profiles.md) | Profile coverage: every path one desktop profile gets and the other does not, with the reason | current |
 | [public-text-check.md](./public-text-check.md) | `public-text-check` refuses new public text (pull request text, comments, commit messages) that carries a private detail | current |
