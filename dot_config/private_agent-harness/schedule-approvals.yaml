@@ -91,7 +91,7 @@ schedules:
     hosts: [omarchy]
     approved_by: michael
     approved_at: "2026-12-08"
-    notes: "Daily audit of dropped asks and obligations in Main, Coordinator and lead threads, shartifacts comments, PRs and Plane items. Haiku swarm, lead-seat judge, unvouched findings to the Coordinator. Model-free skip when nothing is new."
+    notes: "Daily audit of dropped asks: reads the owner's messages in any thread, the answers to them and his shartifacts comments; PRs, Plane and the machines are read only to check whether a thing was done. A few Haiku helpers, lead-seat judge, unvouched findings to the Coordinator. Model-free skip when the owner wrote nothing and nothing is due."
   link-renew-daily:
     kind: t3-workflow
     schedule: "daily 05:15"

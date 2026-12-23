@@ -336,7 +336,7 @@ export function buildUpdateBrief(statePath: string, runKey: string, keep: readon
     `${updateMarker(runKey)} Scheduled context clear: write your hand-over note now, before the clear.`,
     `Write ${statePath} in one Bash call, atomically: cat <<'STATE_EOF' > ${shQuote(tmp)} && mv ${shQuote(tmp)} ${shQuote(statePath)}`,
     `then the note, then STATE_EOF on its own line. The note is at most ${MAX_STATE_LINES} lines and holds only what T3 does not:`,
-    "1. standing instructions Michael gave you in chat;",
+    "1. standing instructions Michael gave you in chat, and the `Last daily look:` line as it is;",
     "2. unsent FYIs, as bullets under `## Unsent FYIs`. Drop one only when Main has posted it for the owner, word for word;",
     ...(keep.length ? ["Main is not known to have shown these, so copy each one word for word; the workflow puts back any that is missing:", ...keep.map((text) => `- ${text}`)] : []),
     // Main shows them without the Coordinator, so nobody else tells it what was shown.
