@@ -218,16 +218,20 @@ export function fitsKey(record: ReviewRecord): string {
   return "land-fits-" + record.rounds.at(-1)!.intent + "-" + record.repo + "#" + record.pr + "-";
 }
 
-// The owner is asked when a doubt is open and two reviewers raised one. The question names every doubt raised, not the
-// head or what is still open, so the answer holds until there is a new doubt.
+// The owner is asked when a doubt is open and two reviewers raised one. The key names every doubt raised, not the head or
+// what is still open, so the answer holds until there is a new doubt. The owner reads only the open ones: what each reviewer
+// said last, because that is about the whole change, and why the lead would merge all the same.
 export function fitsQuestion(record: ReviewRecord) {
   const { raised, open } = doubts(record);
-  const count = new Set(raised.map(item => item.reviewer)).size;
-  if (!open.length || count < 2) return;
+  if (!open.length || new Set(raised.map(item => item.reviewer)).size < 2) return;
+  const last = open.filter((item, i) => !open.slice(i + 1).some(({ reviewer }) => reviewer === item.reviewer));
+  const earlier = raised.length - last.length;
   return ownerQuestion(fitsKey(record) + raised.map(item => item.id).join("-"),
-    "Merge " + record.repo + "#" + record.pr + " although " + count + " reviewers have said it does not fit what you approved? At least one of these doubts is still open. " +
-      raised.map(item => item.reviewer + ": " + item.breaks).join(" "),
-    "Approve only if this is still the work you want.");
+    "Merge " + record.repo + "#" + record.pr + " although a reviewer says it does not fit what you approved? " +
+      last.map(item => item.reviewer + ": " + item.breaks).join(" ") +
+      (earlier ? " Earlier doubts that are solved or no longer raised: " + earlier + "." : "") +
+      " Yes merges it as it is. No stops the merge until this is solved.",
+    "The lead would merge it: " + last.map(item => record.marks[item.id]?.reason).join(" "));
 }
 
 // The findings the lead gave this mark, with the reason. Without a mark, the ones nobody marked.
