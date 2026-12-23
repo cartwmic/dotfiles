@@ -400,7 +400,7 @@ Library/LaunchAgents/local.heavy-gate-watchdog.plist
 {{- end }}
 
 {{- if not (includeTemplate "plane_shared" . | fromJson).host }}
-# plane-shared (docs/plane-shared.md): one copy of the Plane tools for all agent sessions, as a systemd user service. Personal Linux only, not the pod (no systemd).
+# plane-shared (docs/plane-shared.md): one copy of the Plane tools for all agent sessions, as a systemd user service. Only on omarchy.
 .local/bin/plane-shared
 .local/share/plane-shared
 .local/share/plane-shared/**

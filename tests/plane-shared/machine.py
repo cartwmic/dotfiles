@@ -55,8 +55,8 @@ units.mkdir(exist_ok=True), active.mkdir(exist_ok=True)
 with open(home / "systemctl.log", "a") as f:
     f.write(" ".join(words) + "\\n")
 verb, rest = words[0], [Path(w).name for w in words[1:]]
-if verb == "show-environment":
-    sys.exit((home / "no-systemd").exists())
+if (home / "no-systemd").exists():
+    sys.exit("Failed to connect to user scope bus")
 if verb in ("link", "enable"):
     (units / rest[0]).write_text(Path(words[1]).read_text())
 elif verb == "start":
@@ -92,6 +92,7 @@ class Machine:
         (self.source / ".chezmoiexternal.toml").write_text("")
         self.port = port or free_port()
         self.edit_source(".chezmoitemplates/plane_shared", "127.0.0.1:17713", f"127.0.0.1:{self.port}")
+        self.edit_source(".chezmoitemplates/plane_shared", '(eq .chezmoi.hostname "omarchy")', "true")   # this scratch computer stands for omarchy; test_elsewhere.py has the others
         config = self.root / "chezmoi.yaml"
         config.write_text("data:\n  profile: personal\n")
         self.args = ["--source", str(self.source), "--config", str(config), "--config-format", "yaml", "--destination", str(self.home)]
