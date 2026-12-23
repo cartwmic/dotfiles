@@ -222,6 +222,21 @@ def ranked_recommendation(key, card_text):
     return winner, [row for row in also if row["text"] != (winner or "").strip()]
 
 
+def all_choices(request):
+    """Every choice of the question, in request.choices order: its choiceDetails object when it has one (T3 lists only the choices with a
+    description there), else {"value": ...}. A detail whose value is not in request.choices goes last. With no request.choices, the details."""
+    listed = request.get("choiceDetails") if isinstance(request.get("choiceDetails"), list) else []
+    details = {c["value"]: c for c in listed if isinstance(c, dict) and isinstance(c.get("value"), str)}
+    values = request.get("choices")
+    if not isinstance(values, list):
+        return listed or values
+    out = []
+    for value in values:
+        if isinstance(value, str):
+            out.append(details.pop(value, {"value": value}))
+    return out + list(details.values())
+
+
 def entry(question, table):
     """One open question as --json prints it. mover: card for a decision card; unknown when the table is missing; else the row's mover, or null when no row matches."""
     request = question["request"]
@@ -229,8 +244,7 @@ def entry(question, table):
     links = request.get("links") if isinstance(request.get("links"), list) else []
     name, run_id = question["name"], question.get("runId")
     key = "%s:%s" % (run_id, name)
-    listed = request.get("choiceDetails")
-    choices = listed if isinstance(listed, list) and listed else request.get("choices")
+    choices = all_choices(request)
     if is_card(question):
         kind, mover, page, item = "card", "card", False, data.get("item")
     else:

@@ -311,6 +311,18 @@ class Movers(OpenItems):
         self.assertEqual(entries["run-a:repair-stop-review-r2"]["mover"], "agent")
         self.assertEqual(self.log_rows()[-1]["outcome"], "json")
 
+    def test_json_lists_every_choice_of_a_real_card_shape_and_keeps_the_description_of_each_that_has_one(self):
+        # T3 lists only the choices with a description in choiceDetails; --json must still list all three.
+        plan = gate("approve-plan", "run-p", "Plan?", PLAN_CHOICES)
+        plan["request"]["choices"] = ["approve", "reject", "other"]
+        plan["request"]["choiceDetails"] = [{"value": "other", "description": "Something else.", "requireReason": True}]
+        self.fixture_with(decision=[], all_items=[plan])
+        r = self.run_open_items(args=["--json"], real=True)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        entry = json.loads(r.stdout)[0]
+        self.assertEqual(entry["choices"], [{"value": "approve"}, {"value": "reject"},
+                                            {"value": "other", "description": "Something else.", "requireReason": True}])
+
     def test_json_with_a_missing_table_still_marks_page_backed_gates_by_name(self):
         plan = gate("approve-plan-o1", "run-p", "Plan?", PLAN_CHOICES, links=[])
         self.fixture_with(all_items=[plan])
