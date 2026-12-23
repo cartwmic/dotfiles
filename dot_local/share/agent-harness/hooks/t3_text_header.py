@@ -1,7 +1,7 @@
 """The `header` check of t3_text_gate.py: a comment an agent sends with T3's own tools starts with the agent-written header (docs/gh-wrapper.md).
 
-The gh wrapper refuses the same text on the way through `gh`. The form of the header, the words of the refusals and the switch are the wrapper's own, read from its
-installed lib, so there is one copy of each. `off` in ~/.config/gh-wrapper/policy turns both routes off.
+The gh wrapper refuses the same text on the way through `gh`. The form of the header and the words of the refusals are the wrapper's own, read from its
+installed lib, so there is one copy of each. `off` in ~/.config/gh-wrapper/policy turns both routes off: the gate reads it before it loads this file.
 """
 import os
 import re
@@ -20,17 +20,16 @@ AGAIN = {
 
 
 def wrapper():
-    """The wrapper's modules (gh_agent_header, gh_comment_check, gh_policy)."""
+    """The wrapper's modules (gh_agent_header, gh_comment_check)."""
     lib = os.path.join(os.path.expanduser("~"), LIB)
     if lib not in sys.path:
         sys.path.append(lib)
     try:
         import gh_agent_header
         import gh_comment_check
-        import gh_policy
     except ImportError:
         raise CheckBroken("the gh wrapper is missing (apply the dotfiles)")
-    return gh_agent_header, gh_comment_check, gh_policy
+    return gh_agent_header, gh_comment_check
 
 
 def tracker(args):
@@ -46,17 +45,15 @@ def tracker(args):
 
 
 def check(call):
-    agent_header, comment_check, policy = wrapper()
-    if not policy.enabled():
-        return None, {"reason": "switched-off"}
-    if agent_header.starts_with_header(dict(call.texts).get("body", "")):
-        return None, {"reason": "header"}
+    agent_header, comment_check = wrapper()
     if call.tool == "comment_on_issue":
         where = tracker(call.args)
         if where == "other":
             return None, {"reason": "other-tracker"}
-        if where is None:
+        if where is None:  # also with the header: the text could reach a customer
             return ("The call does not say which tracker the issue is on. Send it again with the issue's link in `url`. On GitHub the text also has to start with the "
                     "agent-written header. " + comment_check.BY_HAND + AGAIN[call.tool]), {"reason": "no-link"}
+    if agent_header.starts_with_header(dict(call.texts).get("body", "")):
+        return None, {"reason": "header"}
     how = comment_check.REPLY_TOOL + " " if call.tool == "pull_request_respond" else comment_check.BY_HAND
     return "%s%s. %s%s" % (comment_check.NO_HEADER[0].upper(), comment_check.NO_HEADER[1:], how, AGAIN[call.tool]), {"reason": "no-header"}

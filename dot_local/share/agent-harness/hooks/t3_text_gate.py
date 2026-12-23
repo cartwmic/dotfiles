@@ -7,7 +7,7 @@ T3's server posts these texts itself, so `pr-open`, `issue-open` and the Bash ho
 to any other tool, or one with no text (only a label, only `resolved`), passes with nothing read. Antigravity is not covered yet: in version 1.6.1 its hooks
 see tool calls too, so it can be (issue #2155).
 
-Checks. CHECKS lists them by name, each with the tools it reads and the log it writes to. The check NAME is the file t3_text_NAME.py beside this one, with one function:
+Checks. CHECKS lists them by name, each with the tools it reads, the log it writes to and, if it has one, its switch. The check NAME is the file t3_text_NAME.py beside this one, with one function:
 
     check(call) -> (refusal, details)     refusal: None to pass, else the text the agent reads. details: a dict for the log row.
 
@@ -68,11 +68,20 @@ def policy_row(row):
         pass
 
 
-# name: the tools the check reads, and where its rows go.
-Check = namedtuple("Check", "tools log")
+def policy_on():
+    """The gh wrapper's switch (gh_policy.enabled), read here so that `off` also works when the header check or the wrapper cannot be loaded."""
+    try:
+        with open(os.path.join(os.path.expanduser("~"), ".config/gh-wrapper/policy")) as handle:
+            return handle.read().strip() == "on"
+    except OSError:
+        return False
+
+
+# name: the tools the check reads, where its rows go, and whether it is on.
+Check = namedtuple("Check", "tools log on", defaults=(lambda: True,))
 CHECKS = {
     "leak": Check(tuple(TEXT_TOOLS), vouch_adapter.log_row),
-    "header": Check(("pull_request_respond", "pull_request_review", "comment_on_issue"), policy_row),
+    "header": Check(("pull_request_respond", "pull_request_review", "comment_on_issue"), policy_row, policy_on),
 }
 
 # tool: a TEXT_TOOLS name. texts: [(field, text)], never empty, e.g. ("comments[0].body", "..."). args: the tool's arguments as sent. cwd: the harness's folder.
@@ -111,7 +120,7 @@ def read_call(harness, raw):
     return Call(harness, tool, texts, payload["tool_input"], payload.get("cwd")) if texts else None
 
 
-def run_check(name, call, write=vouch_adapter.log_row):
+def run_check(name, call, write=vouch_adapter.log_row, on=lambda: True):
     """The refusal text, or None. Always writes one log row, with WRITE."""
     rule, switch = "t3-text-" + name, "T3_TEXT_%s_OFF" % name.upper()
     row = {"rule": rule, "tool": call.tool, "harness": call.harness, "cwd": call.cwd}
@@ -122,6 +131,9 @@ def run_check(name, call, write=vouch_adapter.log_row):
     off = os.environ.get(switch, "").strip()
     if off:
         log("override", reason=off)
+        return None
+    if not on():
+        log("allow", reason="switched-off")
         return None
     try:
         refusal, details = importlib.import_module("t3_text_" + name).check(call)
@@ -145,7 +157,7 @@ def decide(harness, raw):
         return "t3-text-gate: the call was not sent, because its text could not be read: %s. Send it again with plain text in the title and body fields." % exc
     if call is None:
         return None
-    return "\n".join(filter(None, (run_check(name, call, check.log) for name, check in CHECKS.items() if call.tool in check.tools))) or None
+    return "\n".join(filter(None, (run_check(name, call, check.log, check.on) for name, check in CHECKS.items() if call.tool in check.tools))) or None
 
 
 def main(argv):

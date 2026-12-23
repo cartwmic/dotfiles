@@ -332,6 +332,7 @@ class OffSwitch(Gate):
 
     def test_an_empty_list_of_checks_lets_every_harness_send(self):
         gate = self.hooks / "t3_text_gate.py"
+        self.assertIn(AFTER_CHECKS, gate.read_text())
         gate.write_text(gate.read_text().replace(AFTER_CHECKS, "CHECKS = {}\n" + AFTER_CHECKS))
         for harness in self.HARNESSES:
             tool_name, args = shell_names(harness, "pull_request_respond", {"number": 5, "body": KEY})[0]
@@ -348,6 +349,7 @@ class OffSwitch(Gate):
 
     def test_a_second_check_is_a_file_and_one_name_with_its_own_switch_and_rows(self):
         gate = self.hooks / "t3_text_gate.py"
+        self.assertIn(AFTER_CHECKS, gate.read_text())
         gate.write_text(gate.read_text().replace(AFTER_CHECKS, 'CHECKS["other"] = Check(("create_issue",), vouch_adapter.log_row)\n' + AFTER_CHECKS))
         (self.hooks / "t3_text_other.py").write_text("def check(call):\n    return 'Say why.', {'fields': len(call.texts)}\n")
         self.assertIn("t3-text-other: create_issue was not sent. Say why.", self.call("claude", "create_issue", {"title": CLEAN})[0])
@@ -404,20 +406,14 @@ class Header(Gate):
         self.assertEqual(self.policy_rows(), [])
 
     def test_an_issue_comment_is_checked_on_github_and_asks_for_the_link_when_the_tracker_is_not_told(self):
-        table = [("other-tracker", {"url": self.JIRA}), ("other-tracker", {"url": "gitlab.com/acme/app/-/issues/5"}), ("other-tracker", {"key": "OPS-5"}),
-                 ("other-tracker", {"url": "https://github.example.com/acme/app/issues/5"}), ("other-tracker", {"url": self.JIRA, "key": "#5"}),
-                 ("no-header", {"url": "github.com/acme/public/issues/5"}), ("no-header", {"url": "https://GitHub.com/acme/public/issues/5", "key": "OPS-5"}),
-                 ("no-link", {"key": "#5"}), ("no-link", {"key": "acme/public#5"}), ("no-link", {"key": "5", "projectId": "p"}), ("no-link", {}), ("no-link", {"url": "  "}),
-                 ("no-link", {"url": "https://["})]
-        for reason, where in table:
-            with self.subTest(where=where):
-                (refusal,) = self.call("claude", "comment_on_issue", {**where, "body": CLEAN})
-                self.assertEqual(refusal is None, reason == "other-tracker")
+        for where, body, reason in (({"url": self.JIRA}, CLEAN, "other-tracker"), ({"url": self.GITHUB}, CLEAN, "no-header"), ({"key": "#5"}, CLEAN, "no-link"),
+                                    ({"key": "#5"}, self.HEADED, "no-link"), ({"url": self.GITHUB, "key": "#5"}, self.HEADED, "header")):
+            with self.subTest(where=where, reason=reason):
+                (refusal,) = self.call("claude", "comment_on_issue", {**where, "body": body})
+                self.assertEqual(refusal is None, reason in ("other-tracker", "header"))
                 if reason == "no-link":
                     self.assertIn("Send it again with the issue's link in `url`", refusal)
                 self.assert_rows([("refused" if refusal else "allowed", reason)])
-                self.assertEqual(self.call("claude", "comment_on_issue", {**where, "body": self.HEADED}), [None])
-                self.assert_rows([("allowed", "header")])
 
     def test_the_wrappers_switch_and_the_checks_own_switch_turn_it_off(self):
         args = {"number": 5, "body": CLEAN}
@@ -452,6 +448,16 @@ class Header(Gate):
             for tool, args in NO_TEXT:
                 self.assertEqual(self.call("claude", tool, args), [None])
         self.assertEqual(self.policy_rows(), [])
+
+    def test_the_wrappers_switch_works_when_the_check_or_the_wrapper_is_gone(self):
+        args = {"number": 5, "body": CLEAN}
+        self.switch("off")
+        for gone in (self.hooks / "t3_text_header.py", self.lib / "gh_agent_header.py"):
+            gone.unlink()
+            self.assertEqual(self.call("claude", "pull_request_respond", args), [None])
+            self.assert_rows([("allowed", "switched-off")])
+        self.switch("on")
+        self.assertIn("because the check broke", self.call("claude", "pull_request_respond", args)[0])
 
     def test_a_log_that_cannot_be_written_changes_no_answer(self):
         state = self.home / ".local/state/gh-wrapper"
@@ -674,12 +680,12 @@ class Functions(unittest.TestCase):
         for name, value in (("path", list(sys.path)), ("dont_write_bytecode", sys.dont_write_bytecode)):
             cls.addClassCleanup(setattr, sys, name, value)
         sys.dont_write_bytecode = True
-        for name, file in (("vouch_adapter", "executable_vouch_adapter.py"), ("t3_text_gate", "t3_text_gate.py"), ("t3_text_leak", "t3_text_leak.py")):
+        for name, file in (("vouch_adapter", "executable_vouch_adapter.py"), ("t3_text_gate", "t3_text_gate.py"), ("t3_text_leak", "t3_text_leak.py"), ("t3_text_header", "t3_text_header.py")):
             spec = importlib.util.spec_from_file_location(name, HOOKS / file)
             cls.addClassCleanup(sys.modules.pop, name, None)
             sys.modules[name] = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(sys.modules[name])
-        cls.gate, cls.leak = sys.modules["t3_text_gate"], sys.modules["t3_text_leak"]
+        cls.gate, cls.leak, cls.header = (sys.modules["t3_text_" + name] for name in ("gate", "leak", "header"))
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -788,6 +794,15 @@ class Functions(unittest.TestCase):
         ("github.com/acme/private", "acme/private"), ("https://github.com/acme/app.v2.git\n", "acme/app.v2"), ("https://git.example.test/acme/private.git", UNKNOWN),
         ("https://notgithub.com/acme/private", UNKNOWN), ("https://github.com.example.test/acme/private", UNKNOWN), ("https://github.com@example.test/acme/private", UNKNOWN),
         ("https://example.test/github.com/acme/private", UNKNOWN), ("https://github.com/acme", UNKNOWN), ("../acme/private", UNKNOWN)]
+
+    def test_tracker(self):
+        table = [("other", {"url": Header.JIRA}), ("other", {"url": "gitlab.com/acme/app/-/issues/5"}), ("other", {"url": "https://github.example.com/acme/app/issues/5"}),
+                 ("other", {"key": "OPS-5"}), ("other", {"url": Header.JIRA, "key": "#5"}), ("github", {"url": Header.GITHUB}), ("github", {"url": "github.com/acme/public/issues/5"}),
+                 ("github", {"url": "https://GitHub.com/acme/public/issues/5", "key": "OPS-5"}), (None, {"key": "#5"}), (None, {"key": "acme/public#5"}),
+                 (None, {"key": "5", "projectId": "p"}), (None, {}), (None, {"url": "  "}), (None, {"url": "https://["}), (None, {"url": 7})]
+        for want, args in table:
+            with self.subTest(args=args):
+                self.assertEqual(self.header.tracker(args), want)
 
     def test_slug_of(self):
         for address, want in self.ADDRESSES + [
