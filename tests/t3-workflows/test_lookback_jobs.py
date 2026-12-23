@@ -24,6 +24,7 @@ REGISTER = REPO / "dot_local/share/agent-harness/agents.json"
 HOSTS = r"""
 runScenario(async () => {
 const [moved, stayed] = process.argv.slice(6).map((x) => JSON.parse(x));
+replayStandIns();
 const shipped = fs.readFileSync(runtimeApprovalsPath, 'utf8');   // the shipped rows, with the two x-list schedules on
 const reasons = (raw, names, host) => [...new Set(names.map((n) => stewardsMod.scheduleApproval(raw, n, host).reason))];
 const where = (raw, names) => ['omarchy', 'agent-host'].map((host) => reasons(raw, names, host));
@@ -91,6 +92,7 @@ runScenario(async () => {
 process.env.STEWARD_HOSTNAME = 'omarchy';
 Date.prototype.getDay = () => 1;
 const NAME = 'steward-retro-intent-replay';
+replayStandIns();
 const NOTICE = 'is waiting on the owner';
 const run = async (reply = 'NONE') => {
   for (const f of [path.join(tmpState, 'agent-ops', 'workflows.jsonl'), t3SendLog]) fs.rmSync(f, { force: true });

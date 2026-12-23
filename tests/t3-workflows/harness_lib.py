@@ -118,14 +118,16 @@ delete process.env.WATCHDOG_MAIN_MERGE_AUDIT_SINCE;
 delete process.env.COORDINATOR_STATE_FILE;
 fs.mkdirSync(path.join(scratchHome, '.config', 'agent-harness'), { recursive: true });
 
-// The two commands steward-retro-intent-replay runs itself, first on the workflow's own PATH: no scenario asks GitHub. gh prints the merged PRs as the workflow's --jq does, one page a line.
+// The two commands steward-retro-intent-replay runs itself, first on the workflow's own PATH. Only a scenario that calls replayStandIns (runHome does it for that job) has them. gh prints the merged PRs as the workflow's --jq does, one page a line.
 const standIn = (name, body) => { const f = path.join(scratchHome, '.local/bin', name); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, `#!/bin/sh\n${body}\n`, { mode: 0o755 }); };
 const mergedPrsFile = path.join(tmpRoot, 'merged-prs.jsonl');
 const mergedPr = (name, number, body, hoursAgo) => ({ number, body, mergedAt: new Date(Date.now() - hoursAgo * 3_600_000).toISOString(), repository: { nameWithOwner: name } });
 const writeMergedPrs = (...prs) => fs.writeFileSync(mergedPrsFile, [prs.slice(0, 50), prs.slice(50)].map((page) => JSON.stringify({ count: prs.length, prs: page }) + '\n').join(''));
-writeMergedPrs(mergedPr('o/a', 1, 'Intent: x', 5));
-standIn('gh', `cat '${mergedPrsFile}'`);
-standIn('review-intent', 'echo "## Owner intent of $2"');
+const replayStandIns = () => {
+  writeMergedPrs(mergedPr('o/a', 1, 'Intent: x', 5));
+  standIn('gh', `cat '${mergedPrsFile}'`);
+  standIn('review-intent', 'echo "## Owner intent of $2"');
+};
 
 // watchdog-hourly reads the T3 server, its trace and agent-check, and calls the triage helper. Every scenario gets stand-ins for all of them,
 // so no run touches the real `t3`, the real trace or OpenRouter. A scenario changes a stand-in by setting the env var again.
@@ -1318,7 +1320,7 @@ function _wrappedExecFile(bin, args, opts, cb) {
   if (useInproc && typeof cb === 'function') {
     const child = require(path.join(path.dirname(process.argv[3]), 'fixture_launch.js')).launch(bin, args, opts, cb);
     if (child) return child;
-    if (bin === 'gh' && (opts?.env?.PATH || process.env.PATH || '').split(path.delimiter)[0] === ghDir) {
+    if (bin === 'gh' && (process.env.PATH || '').split(path.delimiter)[0] === ghDir && !fs.existsSync(path.join(scratchHome, '.local/bin/gh'))) {
       if (!_inprocState.gh) { _inprocState.gh = true; return _realChildProcess.execFile(bin, args, opts, cb); }
       return _asyncReply(cb, () => _runFakeGhInproc(args));
     }
@@ -1614,6 +1616,7 @@ async function runAsync(name, payload, explicitRunId) {
 }
 // The same, on the host that the shipped approvals name for this schedule.
 const runHome = async (name) => {
+  if (name === 'steward-retro-intent-replay') replayStandIns();
   const was = process.env.STEWARD_HOSTNAME;
   process.env.STEWARD_HOSTNAME = fs.readFileSync(approvalsPath, 'utf8').split(`\n  ${name}:\n`)[1].match(/^    hosts: \[([\w-]+)/m)[1];
   try { return await runAsync(name, {}); } finally { process.env.STEWARD_HOSTNAME = was; }
