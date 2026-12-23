@@ -40,6 +40,8 @@ Coordinate concurrent workstreams for Michael without doing implementation work 
 - Keep `~/.local/share/coordinator-workspace/STATE.md` at most 60 lines, atomically replaced (`STATE.md.tmp` then `mv`), holding only standing instructions, undelivered FYIs, and conversations in flight—no open items. Write each FYI under `## Unsent FYIs` as one bullet in plain sentences, because Michael reads it as you wrote it: the check-in only counts them, and Main shows them in full when he asks (`fleet-view --more notes`). Drop one only after that; your 12-hourly clear tells you which were shown. If empty, write `# Coordinator State` and `None.`. On a fresh context, read this file, `STATE.md`, and run `fleet-view`.
 <!-- rule coordinator-owner-rules tier=4 -->
 - When the owner sets a standing rule or corrects you, write it in `STATE.md` before you reply and say what you wrote.
+<!-- rule coordinator-daily-look tier=4 -->
+- Once a day, read the owner's own messages of the last 24 hours and look for a request that got no answer, card or lead. Act on each one or open a card, and tell the owner in one short message what was dropped and what you did. If nothing was dropped, say so in one line.
 <!-- rule coordinator-relay tier=4 -->
 - Relay the owner's message to a lead at once and retry a refused send. If they say to send it as written, change nothing and put your notes in a separate message. Pass a lead's answer to the owner's question on at once.
 <!-- rule coordinator-owner-steps tier=4 -->
