@@ -1326,6 +1326,8 @@ class T3WorkflowsTests(unittest.TestCase):
         entry = re.search(r"^  steward-token-efficiency:\n((?:    .*\n)+)", text, re.M).group(1)
         self.assertIn('    schedule: "daily 08:00"\n    enabled: true\n    hosts: [agent-host]\n    approved_by: michael\n    approved_at: "2026-12-03"\n', entry)
         for name in EXPECTED_SYSTEMD_TIMERS:
+            if name == "landing-log-copy":
+                continue   # waits for the owner's yes, checked above
             entry = re.search(r"^  %s:\n((?:    .*\n)+)" % name, text, re.M).group(1)
             self.assertRegex(entry, r'    approved_by: michael\n    approved_at: "\d{4}-\d{2}-\d{2}"\n')
         # the budget steward's two scheduled tasks (its own pod's T3, a model runs) were kept by Michael's decision on 2026-12-07
