@@ -334,7 +334,7 @@ An agent must not change the files of the safety checks: the checks themselves, 
 **The way back** is a revert as a pull request, repaired by hand where later changes touch the same files.
 
 - Revert "the check of what each thread may use has its files protected too" first, then #2256. In the other order the revert stops at a conflict.
-- Repair by hand: in `tests/support/hooks_render.py` keep what renders `guard_deadline.py` and take out what renders `check_files.json`; take the line that copies `check_files.py` out of `tests/caller-limits/test_caller_limits.py`; record `tests/golden-effects/work-mac.jsonl` again.
+- Repair by hand: where git stops, keep what later changes added and take out only what #2256 added. In `tests/support/hooks_render.py` keep what renders `guard_deadline.py` and take out what renders `check_files.json`; take the line that copies `check_files.py` out of `tests/caller-limits/test_caller_limits.py`; leave `tests/golden-effects/work-mac.jsonl` as it is on main.
 - Once it is on main and applied, the checks of before are back, and the ten-minute look stops its own timer at its next start. `check_files*` in the hooks folder and the timer's two unit files stay behind and do nothing.
 
 **After a plain `chezmoi apply PATH`, and after the first install of this change when it takes only some paths,** the timer is still off. On the personal desktop, start it with `systemctl --user daemon-reload && systemctl --user enable --now check-files.timer`. See that it is on, and when it looks next, with `systemctl --user list-timers check-files.timer`.
