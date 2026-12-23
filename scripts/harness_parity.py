@@ -382,7 +382,7 @@ def compare_t3_instances(profile, home, instances, models, coordinator, installe
         check(inst["enabled"] is True, key, "enabled")
         check(inst["driver"] == driver, key, "driver")
         if key in ("coordinator", CHAT):
-            check(inst["window"] == "200000", key, "autoCompactWindow")
+            check(inst["window"] == "500000", key, "autoCompactWindow")
             check(FIZZY in inst["env"], key, FIZZY)
         if key == "codex":
             # T3 uses the existing home when setupMode is omitted.

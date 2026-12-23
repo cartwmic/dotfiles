@@ -78,7 +78,7 @@ class SeatComputerInstanceTest(unittest.TestCase):
                 want, owned = h.settings(os_name)
                 fleet = "%s/.claude/fleet" % h.home
                 self.assertEqual(want["seat-computer"], {
-                    "config": {"autoCompactWindow": "200000",
+                    "config": {"autoCompactWindow": "500000",
                                "launchArgs": "--settings %s/seat-computer.json --add-dir %s/worker --strict-mcp-config --mcp-config %s/mcp-computer.json" % (fleet, fleet, fleet)},
                     "displayName": "Claude (computer)", "driver": "claudeAgent", "enabled": True,
                     "environment": [ADVISOR_OFF, FIZZY, WORKER_ENV]}, os_name)
