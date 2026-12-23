@@ -430,8 +430,9 @@ class GuardrailTest(unittest.TestCase):
         self.assertNotIn("broke", [r["name"] for r in self.p["guardrails"]])                       # an error is not a refusal
         self.assertEqual(counts(self.p, pw.PUBLIC), (1, None, 1))
 
-    def test_notes_about_briefs_are_neither_refusals_nor_unreadable(self):
+    def test_notes_are_neither_refusals_nor_unreadable(self):
         notes = [{"ts": at(1), "action": action, "door": "brief", "outcome": action, "tool": None, "rule": rule} for action, rule in (("told", "a"), ("reseat", None), ("unsourced", None))]
+        notes.append({"ts": at(1), "action": "slow", "rule": "slow-check", "check": "page check", "took_s": 11.2, "limit_s": 35})
         refused = {"ts": at(1), "action": "refuse", "door": "launch", "outcome": "refuse", "tool": "delegate_task", "rule": None}
         p, _ = section({"guard": [*notes, refused]})
         self.assertEqual((p["bad"], [(r["name"], r["caught"]["this"]["value"]) for r in p["guardrails"]]), ([], [("launch", 1)]))
