@@ -33,7 +33,6 @@ import old_suite  # noqa: E402
 HOOKS = hooks_render.hooks_dir("personal")  # guard_deadline.py is a template; this adapter is on the personal profile only
 ADAPTER = HOOKS / "executable_browse_only_antigravity.py"
 SHARED = ("browse_only_hook.py", "browse_only.py", "check_files.py", "guard_deadline.py", "caller_limits.py")  # the last starts the guard in Antigravity
-CASES = ROOT / "tests/browse-only/cases.json"
 NAME = "agent-harness-shell-guard"
 MARK = "browse_only_antigravity.py"
 
@@ -90,7 +89,7 @@ def load_cases():
 
     None when the file is not there yet, so the caller skips and says which.
     """
-    return json.loads(CASES.read_text()) if CASES.is_file() else None
+    return _runner.cases()
 
 
 @unittest.skipUnless(shutil.which("chezmoi") and shutil.which("jq"), "chezmoi and jq needed")

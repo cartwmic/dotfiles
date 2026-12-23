@@ -9,11 +9,11 @@ dot_claude/modify_settings.json.tmpl is installed in the scratch config, plus th
 
   default       a lead workstream's thread on T3's default instance (no COORDINATOR_SEAT, a bare UUID thread id)  -> one record per Stop
   default+agent the same, and its turn starts a native Agent helper (a subagent: it fires no Stop hook)             -> one record per Stop
-  seat-lead     a thread launched the seat-lead way (COORDINATOR_SEAT=lead, this checkout's seat-lead.json)          -> one record per Stop
+  seat-lead     a thread launched the work computer's way (COORDINATOR_SEAT=lead, its seat-lead.json)                -> one record per Stop
   no-seat       a thread with no seat that no lead workstream names (a session Michael opens himself)               -> 0 records
   no-seat+agent the same, and its turn starts a native Agent helper                                                 -> 0 records
   builder       COORDINATOR_SEAT=builder (the seat file's own value)                                                -> 0 records
-  coordinator   COORDINATOR_SEAT=coordinator (the coordinator instance)                                             -> 0 records
+  coordinator   COORDINATOR_SEAT=coordinator                                                                         -> 0 records
   lead+claude-p / default+claude-p  a lead whose turn runs `claude -p` in its shell (hill-climb's judge): the nested run's own Stop adds -> no record (the lead's own end still counts)
 Each session is started the way T3 starts one, as a streaming SDK child (`--input-format stream-json`, the prompt on stdin, no -p); the hook tells it from a one-shot `claude -p` by that command line.
 
@@ -90,7 +90,7 @@ def main():
         scratch["hooks"]["Stop"][0]["hooks"].append({"type": "command", "command": 'echo "$T3CODE_THREAD_ID $(tr -d "\\n")" >> ' + str(stops)})
         (config / "settings.json").write_text(json.dumps(scratch))
         seat_lead = home / "seat-lead.json"
-        seat_lead.write_text(chezmoi(ROOT / "dot_claude/fleet/seat-lead.json.tmpl", home, {}))
+        seat_lead.write_text(chezmoi(ROOT / "dot_claude/fleet/seat-lead.json.tmpl", home, {"profile": "axon-work-computer"}))
 
         def records(thread):
             log = state / "t3-hook/turn-end.jsonl"

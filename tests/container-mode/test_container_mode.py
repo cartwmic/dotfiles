@@ -96,9 +96,6 @@ class ContainerHome(Scratch):
             self.assertFalse([p for p in self.managed if p == left or p.startswith(left + "/")], left)
         self.assertNotIn(".local/bin/git-author-guard", self.managed)   # the pre-push author guard is personal Linux only; script 82 is not in the pod's nine
 
-    def test_the_landing_log_copy_is_not_scheduled_in_the_pod(self):   # the desktop sends that copy to the pod, and the pod has no systemd
-        self.assertEqual({p for p in self.managed if "landing-log-copy" in p or "landing_log_copy_systemd" in p}, set())
-
     def test_the_steward_checks_are_in_the_pod(self):   # the pod runs the stewards, and they run these checks from ~/.local/share/steward-checks
         self.assertLessEqual({".local/share/steward-checks/burn-check.ts", ".local/share/steward-checks/package.json"}, self.managed)
 
@@ -116,25 +113,11 @@ class ContainerHome(Scratch):
         status = chezmoi(self.config, self.home, "status", "--exclude=externals").stdout.split("\n")
         self.assertEqual({line.split()[-1] for line in status if line}, SCRIPTS)   # exactly the kept scripts are still to run
 
-    def test_the_five_seat_instances_exist_on_a_pod_where_t3_has_not_written_its_settings_yet(self):   # playbook 05f37568
+    def test_one_claude_set_up_exists_with_its_window_on_a_pod_where_t3_has_not_written_its_settings_yet(self):   # playbook 05f37568
         instances = json.loads((self.home / ".t3/userdata/settings.json").read_text())["providerInstances"]
-        self.assertEqual({k for k in instances if k.startswith("seat-")}, {"seat-lead", "seat-builder", "seat-reviewer", "seat-scout", "seat-homelab-chat"})
-        self.assertFalse({"pi", "pi-lead"} & set(instances))   # Pi is not in the pod's tool set
-        for seat in ("lead", "builder", "reviewer", "scout"):
-            self.assertIn("--settings %s/.claude/fleet/seat-%s.json" % (self.home, seat), instances["seat-" + seat]["config"]["launchArgs"])
-            self.assertTrue((self.home / ".claude/fleet" / ("seat-%s.json" % seat)).exists())
-
-    def test_the_homelab_chat_seat_instance_is_on_the_pod_with_its_settings_file_mcp_file_and_hook(self):   # dotfiles#719: the pod's T3 hosts the #homelab lead
-        instance = json.loads((self.home / ".t3/userdata/settings.json").read_text())["providerInstances"]["seat-homelab-chat"]
-        fleet = self.home / ".claude/fleet"
-        self.assertEqual((instance["driver"], instance["enabled"]), ("claudeAgent", True))
-        self.assertEqual(instance["config"]["launchArgs"], "--settings %s/seat-homelab-chat.json --strict-mcp-config --mcp-config %s/mcp-homelab-chat.json" % (fleet, fleet))
-        self.assertEqual(sorted(json.loads((fleet / "mcp-homelab-chat.json").read_text())["mcpServers"]), ["hindsight"])
-        hook = self.home / ".local/share/agent-harness/hooks/homelab_chat_allowlist.py"
-        self.assertTrue(hook.exists(), "the hook script the settings file names is in the pod's home")
-        groups = json.loads((fleet / "seat-homelab-chat.json").read_text())["hooks"]["PreToolUse"]
-        self.assertEqual([g["matcher"] for g in groups], ["*"])
-        self.assertIn(str(hook), groups[0]["hooks"][0]["command"])
+        self.assertEqual(list(instances), ["claudeAgent"])   # Pi is not in the pod's tool set
+        self.assertEqual((instances["claudeAgent"]["driver"], instances["claudeAgent"]["enabled"], instances["claudeAgent"]["config"]), ("claudeAgent", True, {"autoCompactWindow": "500000"}))
+        self.assertFalse((self.home / ".claude/fleet").exists())
 
     def test_linked_environments_is_on_in_a_fresh_pods_t3_settings_with_no_script_run(self):   # a peer's `t3 environment link` fails while it is off
         self.assertIs(json.loads((self.home / ".t3/userdata/settings.json").read_text())["linkedEnvironmentsEnabled"], True)

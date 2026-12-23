@@ -46,6 +46,7 @@ ALLOWLIST = {
     "dot_local/bin/executable_workstream-rank": "work keeps its rank file under the coordinator folder; personal uses the state folder",
     "dot_local/bin/executable_dotfiles-apply": "same measures-path rule as main-batch-run",
     "dot_local/bin/executable_heavy-gate": "a comment only",
+    "dot_local/share/agent-harness/hooks/caller_limits.py": "the reminder after a shortened history names the Coordinator's hand-over (STATE.md); runs no coordinator code",
     "dot_t3/workflows/watchdog.ts": "the personal watchdog reads the Coordinator hand-over (STATE.md) to suppress parked threads",
     "dot_local/share/agent-harness/rules/seats/coordinator.md": "source of the personal playbook that names its own hand-over note",
     "dot_local/share/agent-harness/seats/coordinator.md": "the Coordinator's own seat playbook; it names the Coordinator's hand-over note in its workspace (S5), which is personal by design and off the work profile",
@@ -56,7 +57,6 @@ ALLOWLIST = {
     "dot_local/bin/executable_intent-review-check.tmpl": "work computer only; the personal render is empty, so the command is not installed",
     "dot_local/bin/executable_coordinatord-keeper": "keeps the coordinator daemon up; seat infrastructure",
     "dot_local/bin/symlink_coordinator.tmpl": "the `coordinator` command itself",
-    "dot_local/bin/executable_homelab-chat-live-check": "OPEN DECISION for the owner: the family #homelab chat seat reads leads/homelab-chat.json; removing it changes what other people see",
     "dot_local/share/agent-harness/coordinator-instance.tmpl": "the coordinator-instance file names the checkout; other work owns it",
     "dot_local/share/agent-harness/hooks/door.json.tmpl": "names the coordinator's hook.ts for the work profile; the personal render is empty (HookInstallers below)",
     "dot_local/share/agent-harness/hooks/homelab_chat_allowlist.py": "OPEN DECISION for the owner: the #homelab chat seat's tool allowlist names the coordinator's ledger and lead commands; removing it changes what other people see",
@@ -78,7 +78,6 @@ ALLOWLIST = {
     "dot_pi/private_agent/extensions/lead-turn-end/config.json.tmpl": "a coordinator extension",
     "dot_pi/private_agent/extensions/lead-turn-end/README.md": "a coordinator extension",
     "dot_local/share/agent-harness/workflow_clients/fleet_sources.py": "reads statev2.sqlite?mode=ro and local coordinator state files (actions.jsonl, STATE.md) read-only for fleet-view; runs no coordinator code and writes nothing",
-    "dot_local/share/mistakes-report/copy_landing_log.py": "reads land's log (actions.jsonl) read-only and sends the agent pod a cut-down copy; runs no coordinator code and writes nothing there",
     # vouch waive checks the owner's answer in the ledger; it opens the file read-only and runs no coordinator code
     "dot_local/share/vouch/vouch/vouch_ledger.py": "vouch waive reads one owner-answered ask from coordinator/ledger.sqlite under the data folder, opened read-only (mode=ro); it runs no coordinator code and writes nothing there",
     "dot_local/share/vouch/vouch/CONTRACT.md": "documents the ledger path vouch_ledger.py reads read-only for vouch waive",

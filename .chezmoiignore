@@ -67,19 +67,17 @@ scripts/
 .codex/*
 !.claude/CLAUDE.md
 !.claude/settings.json
+{{- if eq .profile "axon-work-computer" }}
+# The settings files of the separate Claude set-ups, for the work computer only: it still runs on them, and its installed files do not change. Every other
+# machine has one Claude set-up, so .claude/* above keeps this folder out there and .chezmoiremove deletes the files an earlier apply installed.
+# scripts/harness_parity.py fails when another profile gets one of these files.
 !.claude/fleet
-{{- if ne .profile "axon-work-computer" }}
-.claude/fleet/seat-planner.json
 {{- end }}
 !.claude/agents
 !.codex/AGENTS.md
 !.codex/config.toml
 !.codex/rules
 !.codex/hooks.json
-# The isolated claude-judge settings: personal Linux only, not container mode, like the pi instance. No consumer; activation is a separate decision.
-{{- if or (ne .profile "personal") (ne .chezmoi.os "linux") (includeTemplate "container" . | fromJson).enabled }}
-.claude/fleet/judge.json
-{{- end }}
 # Retired staging tree: Termux is first-class via profile "termux"
 # (.termux/, bin/*-jump, .ssh). Keep the git `termux/` docs/helpers, but do
 # not deploy them to ~/termux on any profile.
@@ -142,6 +140,8 @@ bin/**
 {{- if ne .profile "personal" }}
 # fleet-view: the one-screen check-in Main posts from the personal T3 coordination stack (open questions, lead threads, runs, agent-ops state). The work profile has none of that stack (WORK-1), so it does not get the command.
 .local/bin/fleet-view
+# homelab-chat-live-check: it runs against the shared Claude set-up of the machine that hosts the homelab chat. A copy installed earlier on the work computer is left as it is.
+.local/bin/homelab-chat-live-check
 {{- end }}
 
 {{- if ne .profile "personal" }}
@@ -362,17 +362,6 @@ Library/LaunchAgents/local.heavy-gate-watchdog.plist
 {{- if or (ne .chezmoi.os "linux") (not (stat (joinPath (toString .chezmoi.destDir) ".config/systemd/user/session-cost.timer"))) }}
 # Retires the daily session-cost timer (2026-12-22): runs only on a Linux host that still has session-cost.timer; it removes the timer, so later applies skip it.
 86_retire_session_cost_timer.sh
-{{- end }}
-
-{{- $landingLogCopy := and (eq .chezmoi.os "linux") (eq .profile "personal") (not (includeTemplate "agent_host_config" . | fromJson).disableTimers) }}
-{{- if not $landingLogCopy }}
-# landing-log-copy (once a day the desktop sends the agent host a cut-down copy of its landing log, for the weekly mistakes report): the timer units. Personal Linux only, and not
-# with agentHost.disableTimers; container mode leaves them out below. Off: chezmoi leaves the units alone; the load script stops the timer and removes them.
-.config/systemd/user/landing-log-copy.service
-.config/systemd/user/landing-log-copy.timer
-{{- end }}
-{{- if and (not $landingLogCopy) (not (stat (joinPath (toString .chezmoi.destDir) ".config/systemd/user/landing-log-copy.timer"))) }}
-87_landing_log_copy_systemd.sh
 {{- end }}
 
 {{- if or (ne .chezmoi.os "linux") (not (stat (joinPath (toString .chezmoi.destDir) ".config/systemd/user/schedules-check.timer"))) }}
@@ -790,7 +779,7 @@ Library/Preferences/pnpm/**
 .local/bin/git-author-guard
 .local/share/initramfs-ssh-unlock
 .local/share/initramfs-ssh-unlock/**
-# (mistakes-report stays: steward-retro-mistakes-report runs it on the pod, Mondays 07:30.)
+# (mistakes-report stays installed. steward-retro-mistakes-report ran it in the pod until 2026-12-23 and runs on the desktop since; if its approval row names the pod again, it needs the command here.)
 # No sshd in the pod, and the jump-host aliases need local data the pod does not have.
 .ssh
 .ssh/**

@@ -80,7 +80,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/claude-compat/` | Manual proofs that the Pi Claude-compat extension loads and observes a session. |
 | `tests/codex-merge/` | apply_harness_config.sh codex keeps what the Codex app wrote inside the harness markers. |
 | `tests/comment-sync/` | PR comment reader and acknowledgment, artifact gate adapters and hook migration. |
-| `tests/computer-use-seat/` | The Computer use seat's T3 instance (`seat-computer`), its seat file and its MCP file. |
+| `tests/computer-use-seat/` | The work computer's settings and MCP file for its Computer use seat. |
 | `tests/check-files/` | Which file a command, a script or an edit writes, moves or deletes (`hooks/check_files.py`), and two kinds of script judged in all five apps: a speed test that only names a check runs, one that overwrites a check is refused. The ten-minute look at the files of the safety checks, with a stand-in `t3` and `systemctl`. |
 | `tests/config-show/` | `config-show`: parses each config format and masks every value; nothing from the file leaks into an error. |
 | `tests/container-mode/` | Container mode (the agent host pod): which paths and tools are in the pod. |
@@ -131,7 +131,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/mcp-pins/` | MCP servers start from a pinned mise install, never through `npx` or `npm exec`. |
 | `tests/mcp-ticket-lookup/` | Black-box tests for dot_local/share/agent-harness/bin/executable_mcp-ticket-lookup. |
 | `tests/mise/` | The mise bootstrap and install tasks: the PATH an agent harness keeps from `zsh -ilc`, the chezmoi pin, the mise floor, the GitHub token, the install tasks (Rust, kubectl, Chrome, Pi, RustDesk, Spotify, uv tools) and the retired research install. |
-| `tests/mistakes-report/` | The mistakes-report's chezmoi gate (data mistakesReport.enabled, default on only on personal Linux) and the script that retires its old timer. `test_process_week.py`: the "How the process did" section on made-up rows in memory, from one machine and from two, and the installed command under a scratch home. `test_landing_log_timer.py`: the daily timer that copies the landing log to the agent host. |
+| `tests/mistakes-report/` | The mistakes-report's chezmoi gate (data mistakesReport.enabled, default on only on personal Linux) and the script that retires its old timer. `test_process_week.py`: the "How the process did" section on made-up rows in memory, from one machine and from two, and the installed command under a scratch home. `test_on_the_desktop.py`: the page on the desktop counts its own logs and names none as missing, and an apply removes the retired copy of the landing log and no data. |
 | `tests/native-mcp/` | Manual proof (`proof.py`) of the native MCP migration through a real Pi, with scripted model and MCP traffic. |
 | `tests/no-ai-slop/` | Behavioural runner (`run.py`) for the no-ai-slop skill: runs each case through `pi -p` and checks the output with fixed patterns. |
 | `tests/node-no-leak/` | `scripts/node-test-leak-guard.mjs`, which fails a node test that leaves state changed. |
@@ -193,7 +193,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/t3-pin-check/` | `t3_pin_check.py`. |
 | `tests/t3-service/` | The Linux T3 service unit script, the default limits for the agents' group, the mark for systemd-oomd, and `agent-limits`. |
 | `tests/t3-text-gate/` | The check of public text in T3's own pull request and issue tools: each harness's payload through its installed hook command, broken and missing parts, the off switch and the log. |
-| `tests/t3-workflows/` | The T3 workflows (`dot_t3/workflows`): askOwner, vouch, stewards, coordinator-clear, decision (and the `scripts/decision-measures.py` numbers). |
+| `tests/t3-workflows/` | The T3 workflows (`dot_t3/workflows`): askOwner, vouch, stewards, the look-back jobs and the counting program they send to linked computers, coordinator-clear, decision (and the `scripts/decision-measures.py` numbers). |
 | `tests/terminal-review-recording/` | Outside-in CLI proof (`proof.py`) of `terminal-review-record`. |
 | `tests/tmp-on-disk/` | The Linux step that masks `tmp.mount` once, and not again. |
 | `tests/triaging-automated-review/` | The triaging-automated-review skill. |

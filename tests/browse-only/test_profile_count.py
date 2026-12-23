@@ -11,10 +11,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from _runner import CORE
+from _runner import CORE, HOOK
 
-ROOT = Path(__file__).resolve().parents[2]
-HOOK = ROOT / "dot_local/share/agent-harness/hooks/browse_only_hook.py"
 COMMAND = ("find ~/.local/share/agent-chrome-profile -type f | wc -l && "
            "du -sb ~/.local/share/agent-chrome-profile")
 

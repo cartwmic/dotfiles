@@ -269,6 +269,7 @@ class PlaneKey(Gate):
             with self.subTest(body=body):
                 self.assertEqual(self.run_shim("--body-file", self.body_file(body)).returncode, 1)
         self.refused(self.run_shim("--body-file", self.body_file("No key here.\n")), 1, "key-missing")
+        self.assertIn("`pr-open` fills this line in", self.run_shim("--body-file", self.body_file("No key here.\n")).stderr)
         self.assertEqual(self.lines("plane"), [], "no Plane call without a key")
 
     def test_a_malformed_key_is_refused_before_any_plane_call(self):

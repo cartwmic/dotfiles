@@ -124,7 +124,8 @@ export function sha(text: string): string {
 
 export function field(body: string, label: string): string {
   const matches = body.split(/\r?\n/).filter(line => line.startsWith(label + ": "));
-  if (matches.length !== 1) throw Error("Use change brief and include one " + label + " line");
+  if (matches.length !== 1) throw Error("Use change brief and include one " + label + " line" +
+    (label === "Plane" ? ". pr-open --edit adds it from the request" : ""));
   return matches[0].slice(label.length + 2);
 }
 

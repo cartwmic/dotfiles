@@ -1,7 +1,7 @@
 // The pure checks in change/intent.ts: the examples an intent carries, the closeout form, and what a closeout refuses.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { checkAsk, checkCloseout, closeoutTemplate, hashIntent, question } from "../../dot_local/share/agent-harness/change/intent.ts";
+import { checkAsk, checkCloseout, closeoutTemplate, hashIntent, planeLine, question } from "../../dot_local/share/agent-harness/change/intent.ts";
 import type { Closeout, Intent, RecordFile } from "../../dot_local/share/agent-harness/change/intent.ts";
 
 const EXAMPLES = ["You can ask for a refund by text.", "You see the refund date."];
@@ -28,6 +28,13 @@ test("examples are plain one-line sentences and change the hash", () => {
   }
   const { examples: _, ...before } = INTENT;
   assert.notEqual(hashIntent(before), hashIntent(INTENT));
+});
+
+test("a Plane item is its key, its line or its link, and anything else is left for a person to say", () => {
+  for (const given of ["Plane: AGENT-1", "AGENT-1", " agent-1 ", "plane: agent-1", "Plane:AGENT-1", "https://plane.example/personal/browse/AGENT-1", "https://plane.example/browse/AGENT-1/"]) {
+    assert.equal(planeLine(given), "Plane: AGENT-1", given);
+  }
+  for (const given of ["", "Plane: ", "Plane: none", "AGENT-0", "AGENT", "AGENT-1, AGENT-2", "see AGENT-1", undefined]) assert.equal(planeLine(given), given);
 });
 
 test("a recommendation is on the card and changes neither the hash nor the text the owner approves", () => {

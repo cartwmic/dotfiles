@@ -284,6 +284,25 @@ bin/herdr-jump
 # here, and that line must come out again on any later re-land (tests/t3-hub fails while a canonical skill is also listed in this file).
 .claude/fleet/worker/.claude/skills/hindsight-memory
 
+# Retired 2026-12-22: the files of the separate Claude set-ups. Personal only: the work computer keeps its files (.chezmoiignore says why). One line for each file
+# we installed, never the folder: a file someone else put there stays. Prune once every personal machine has applied.
+{{ if eq .profile "personal" -}}
+.claude/fleet/judge.json
+.claude/fleet/mcp.json
+.claude/fleet/mcp-computer.json
+.claude/fleet/mcp-homelab-chat.json
+.claude/fleet/mcp-scout.json
+.claude/fleet/seat-builder.json
+.claude/fleet/seat-computer.json
+.claude/fleet/seat-coordinator.json
+.claude/fleet/seat-homelab-chat.json
+.claude/fleet/seat-lead.json
+.claude/fleet/seat-planner.json
+.claude/fleet/seat-reviewer.json
+.claude/fleet/seat-scout.json
+.claude/fleet/worker/CLAUDE.md
+{{ end -}}
+
 # Retired 2026-12-10: the agent Chrome (one browser now: the daily browser through Browse). Source deletion alone leaves the deployed files, and
 # .chezmoiremove runs before the run_once_after_78_retire_agent_chrome.sh step that stops and disables agent-chrome.service. The profile
 # ~/.local/share/agent-chrome-profile (sign-ins, cookies) is kept and is never listed here. Prune once every machine has applied.
@@ -411,4 +430,12 @@ bin/herdr-jump
 .local/share/steward-checks/audit-1116/D-instructions/fixed_cost_from_requests.py
 .local/share/steward-checks/audit-1116/D-instructions/instruction_load.py
 .local/share/steward-checks/audit-1116/D-instructions/session_start_cost.py
+{{ end -}}
+
+# Retired 2026-12-23: the daily copy of the landing log to the agent host. Nothing reads the copy there any more. The timer was never turned on, so no script has to stop it first.
+# Its run log (~/.local/state/agent-ops/landing-log-copy.jsonl) and the copy on the agent host are data and stay. Prune once every personal machine has applied.
+{{ if eq .profile "personal" -}}
+.config/systemd/user/landing-log-copy.service
+.config/systemd/user/landing-log-copy.timer
+.local/share/mistakes-report/copy_landing_log.py
 {{ end -}}

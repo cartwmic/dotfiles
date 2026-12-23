@@ -273,7 +273,7 @@ def remind(thread_id):
         return ""
     lines = [line.strip()[:BRIEF_TOP] for line in brief.splitlines() if line.strip()][:3]
     playbook = os.path.join(HARNESS, "seats", re.split(r"[ /-]+", name)[0] + ".md")
-    files = "every file named there" + (", and " + playbook if os.path.exists(playbook) else "")
+    files = "every file named there" + (", and " + playbook if os.path.exists(playbook) else "") + (", and ~/.local/share/coordinator-workspace/STATE.md" if name == "coordinator" else "")
     return "Your history was just shortened. Your first message began:\n\n%s\n\nThat is still your role. Before you do anything else, read again, in full: %s." % ("\n".join(lines), files)
 
 

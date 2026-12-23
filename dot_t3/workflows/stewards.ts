@@ -14,9 +14,13 @@ import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients
 import { scheduleApproval, scheduleApprovalNow, approvalSkipDetail, stewardHostname } from "../../.local/share/agent-harness/workflow_clients/schedule-approval.ts";
 import { LOG_PATH, DAY_MS, DAILY_SLACK_MS, appendWorkflowLog, checkPath, runCommandResult, stewardCheckPath, runStewardCheck, lastLineOf, readLines, rowTime } from "../../.local/share/agent-harness/workflow_clients/scheduled-runtime.ts";
 import { deliverNotice } from "../../.local/share/agent-harness/workflow_clients/watchdog-scan.ts";
+import { approvalsPath } from "../../.local/share/agent-harness/workflow_clients/schedule-approval.ts";
+import { computersBrief, computersReport, helperBrief, linkedComputers, readingOf } from "../../.local/share/agent-harness/workflow_clients/look-back.ts";
+import type { HelperResult, LinkedComputer, Reading } from "../../.local/share/agent-harness/workflow_clients/look-back.ts";
 export { scheduleApproval };
 
 const { workflow, step, agent, daily, every } = T3;
+const appendRealLog = appendWorkflowLog;
 
 // Every steward asks the owner through `askOwner` (workflow_clients/ask-owner.ts): a notice to the Coordinator thread first, then the card. A bare T3 `ask` is refused by tests/t3-workflows/test_ask_owner.py.
 // The thread id is resolved the first time it is needed (an ask or a failed end), never on a routine run, so a healthy scan sends nothing. With no thread id the run still goes on: the notice is
@@ -142,7 +146,186 @@ type Precheck =
   // ~/.local/bin/mistakes-report: publishes the weekly page and prints its URL. It never wakes a model (as the legacy mistakes-weekly check never woke the lead).
   | { kind: "mistakes-report"; timeoutMs: number }
   // A script of a skill, run as `python3 -I <skills>/<skill>/scripts/<script> <args> --run-id <id>`; its last stdout line is JSON {wake, text, ...} as for a steward-check. A missing script or a non-zero exit is `precheck-failed`.
-  | { kind: "skill-script"; skill: string; script: string; args: string[]; timeoutMs: number };
+  | { kind: "skill-script"; skill: string; script: string; args: string[]; timeoutMs: number }
+  // intentReplay(), below: picks the merged PRs and runs review-intent on each. Its result has a `report`; it is `finding`, and no model starts, when no PR could be checked.
+  | { kind: "intent-replay" };
+
+// ---- steward-retro-intent-replay: which merged PRs it checks, and what it says about them. Code does this, so the report cannot say that a PR was checked when it was not. ----
+
+// What this file puts in a steward's report itself: `top` above the model's own words and `rest` below them. A `finding` is told to the owner even when the model found nothing.
+interface RunReport {
+  top: string;
+  rest: string;
+  finding: boolean;
+  // The Monday check: what `given` and `failed` say is counted once more when the model is done (withVerdicts).
+  replay?: { given: string[]; failed: string[] };
+}
+const REPLAY_MAX = 10;
+// A merged PR as GitHub's search gives it.
+interface MergedPr {
+  number: number;
+  body: string;
+  mergedAt: string;
+  repository: { nameWithOwner: string };
+}
+interface ReplayList {
+  picked: string[];
+  later: string[];
+  without: string[];
+}
+interface ReplayCheck {
+  pr: string;
+  code: number;
+  why: string;
+}
+const MERGED_PRS_QUERY =
+  "query($q: String!, $endCursor: String) { search(query: $q, type: ISSUE, first: 50, after: $endCursor) { issueCount pageInfo { hasNextPage endCursor } nodes { ... on PullRequest { number body mergedAt repository { nameWithOwner } } } } }";
+// Sorts the PRs merged since `since` (ms) by full name, newest first: `picked`, the newest REPLAY_MAX that name an approved request (an `Intent:` line, as review-intent reads it); `later`, the others that name one; `without`, those that name none.
+export function pickReplayPrs(prs: MergedPr[], since: number): ReplayList {
+  const merged = prs.filter((pr) => Date.parse(pr.mergedAt) >= since).sort((a, b) => Date.parse(b.mergedAt) - Date.parse(a.mergedAt));
+  const named = (pr: MergedPr) => /^Intent:/m.test(pr.body);
+  const names = (list: MergedPr[]) => list.map((pr) => `${pr.repository.nameWithOwner}#${pr.number}`);
+  return { picked: names(merged.filter(named).slice(0, REPLAY_MAX)), later: names(merged.filter(named).slice(REPLAY_MAX)), without: names(merged.filter((pr) => !named(pr))) };
+}
+// "owner/a #2, #1; owner/b #7": each repository once.
+function numbersByRepo(names: string[]): string {
+  const repos = new Map<string, string[]>();
+  for (const name of names) {
+    const [repo, number] = name.split("#");
+    repos.set(repo, [...(repos.get(repo) ?? []), `#${number}`]);
+  }
+  return [...repos].map(([repo, numbers]) => `${repo} ${numbers.join(", ")}`).join("; ");
+}
+// `unlisted`: how many merged PRs GitHub counted and did not list (its search stops at 1000).
+export function replayReport(checks: ReplayCheck[], { later, without }: ReplayList, unlisted = 0): RunReport {
+  const bad = checks.filter((check) => check.code !== 0);
+  const replay = { given: checks.filter((check) => check.code === 0).map((check) => check.pr), failed: bad.map((check) => `${check.pr} (${check.why})`) };
+  const others = later.length + without.length;
+  const rest = [
+    others ? `Other PRs merged in the last 7 days, not checked: ${others}.` : "No other PR was merged in the last 7 days.",
+    ...(later.length ? [`They name an approved request, but there are ${REPLAY_MAX} newer ones (${later.length}): ${numbersByRepo(later)}.`] : []),
+    ...(without.length ? [`They name no approved request (${without.length}): ${numbersByRepo(without)}.`] : []),
+    ...(unlisted > 0 ? [`GitHub counted ${unlisted} more merged PRs than it listed: their numbers are not known.`] : []),
+  ].join("\n");
+  return { top: replayTop(replay.given.length, replay.failed), rest, finding: checks.length === 0 || bad.length > 0, replay };
+}
+function replayTop(checked: number, failed: string[]): string {
+  if (checked + failed.length === 0) return "0 checked: no PR merged in the last 7 days names an approved request.";
+  return `${checked} checked.${failed.length ? ` Picked but not checked (${failed.length}): ${failed.join("; ")}.` : ""}`;
+}
+// A PR counts as checked only when the model's reply has a line `Reviewed: <PR>` for it. Those lines go out of the reply; a PR without one is a finding, so a turn that ends before its reviewers never reads as all clear.
+export function withVerdicts(report: RunReport, reply: string): { report: RunReport; reply: string } {
+  const { given, failed } = report.replay!;
+  const isVerdict = (line: string) => /^\W*Reviewed:/i.test(line);
+  const lines = reply.split("\n");
+  const seen = new Set(lines.filter(isVerdict).flatMap((line) => line.match(/[\w.-]+\/[\w.-]+#\d+/g) ?? []));
+  const silent = given.filter((pr) => !seen.has(pr));
+  const top = replayTop(given.length - silent.length, [...failed, ...silent.map((pr) => `${pr} (its reviewer gave no verdict)`)]);
+  return { report: { ...report, top, finding: report.finding || silent.length > 0 }, reply: lines.filter((line) => !isVerdict(line)).join("\n").trim() };
+}
+// Exit 0 of review-intent is the only pass. --skip-record-check: its exit code then says one thing, whether the approved request can be read and verified. The checks it leaves out judge a PR before its merge or start a model.
+async function intentReplay(env: Record<string, string>): Promise<PrecheckResult> {
+  const runTool = (bin: string, args: string[], timeout: number) => runCommandResult(bin, args, { timeout, env: { ...process.env, PATH: checkPath(), GH_CALLER: "steward-retro-intent-replay", ...env } });
+  const why = (r: { code: number; stderr: string; timedOut: boolean }) => (r.timedOut ? "it ran out of time" : `exit ${r.code}: ${r.stderr.trim().replace(/\s+/g, " ").slice(0, 300) || "no message"}`);
+  const since = Date.now() - 7 * DAY_MS;
+  const search = `q=user:cartwmic is:pr is:merged merged:>=${new Date(since).toISOString().slice(0, 10)}`;
+  const found = await runTool("gh", ["api", "graphql", "--paginate", "-f", search, "-f", `query=${MERGED_PRS_QUERY}`, "--jq", ".data.search | {count: .issueCount, prs: .nodes}"], 120_000);
+  let list: ReplayList;
+  let unlisted: number;
+  try {
+    if (found.code !== 0) throw new Error(why(found));
+    const pages = found.stdout.split("\n").filter(Boolean).map((line) => JSON.parse(line) as { count: number; prs: MergedPr[] }); // one page a line
+    const prs = pages.flatMap((page) => page.prs);
+    list = pickReplayPrs(prs, since);
+    unlisted = pages[0].count - prs.length;
+  } catch (err) {
+    const top = `0 checked: the list of merged PRs could not be read (${(err as Error).message}).`;
+    return { status: "finding", text: "", detail: "", runId: 0, report: { top, rest: "", finding: true } };
+  }
+  const checks = await Promise.all(
+    list.picked.map(async (pr) => {
+      const r = await runTool("review-intent", ["--pr", pr, "--skip-record-check"], 5 * 60_000);
+      return { pr, code: r.code, why: r.code === 0 ? "" : why(r), block: r.stdout.trim() };
+    }),
+  );
+  const passed = checks.filter((check) => check.code === 0);
+  return { status: passed.length ? "wake" : "finding", text: passed.map((check) => `### ${check.pr}\n${check.block}`).join("\n\n"), detail: "", runId: 0, report: replayReport(checks, list, unlisted) };
+}
+
+// ---- the other linked computers of a look-back job (look-back.ts) ----
+
+const HelperReturns = Schema.Struct({
+  status: Schema.Literals(["read", "not-read"]),
+  json: Schema.String,
+  check: Schema.String,
+  mistakes: Schema.Array(Schema.Struct({ what: Schema.String, count: Schema.Number, where: Schema.String, fix: Schema.String })),
+  why: Schema.String,
+});
+// The list says which computers; T3 starts one helper on each, side by side, and stops it at the time limit. One that cannot be reached is an answer here, not a stopped run. A list or a settings file that cannot be read gives `failed`.
+function* readComputers(name: string, reads: NonNullable<StewardSpec["reads"]>, isMonday: () => boolean, appendLog: typeof appendWorkflowLog) {
+  const setUp = yield* step(
+    "read-computer-list",
+    { returns: Schema.Struct({ failed: Schema.String, here: Schema.String, days: Schema.Number, program: Schema.String, computersJson: Schema.String }) },
+    Effect.gen(function* () {
+      try {
+        const listed = linkedComputers(fs.readFileSync(approvalsPath(), "utf8"));
+        const scout = loadSeatModels().scout;
+        const computers = listed.map((c) => ({ ...c, label: c.model ? `${c.model.model} in ${c.model.instanceId}` : scout.label, model: c.model ?? modelOf(scout) }));
+        const program = fs.readFileSync(path.join(process.env.STEWARD_CHECKS_DIR || path.join(os.homedir(), ".local/share/steward-checks"), "count_days.py"), "utf8");
+        return { failed: "", here: stewardHostname(), days: reads === "day" && !isMonday() ? 1 : 7, program, computersJson: JSON.stringify(computers) };
+      } catch (err) {
+        const failed = String((err as Error).message ?? err).slice(0, 240);
+        appendLog(name, "config-failed", failed);
+        return { failed, here: "", days: 0, program: "", computersJson: "[]" };
+      }
+    }),
+  );
+  const { failed, here, days, program } = setUp;
+  const computers = JSON.parse(setUp.computersJson) as Array<LinkedComputer & { label: string }>;
+  const readings: Reading[] = yield* Effect.all(
+    computers.map((c) =>
+      Effect.gen(function* () {
+        const result = yield* agent.try(`read-${c.name}`, {
+          environment: c.id,
+          project: c.folder,
+          model: c.model,
+          title: `${name}: read this computer`,
+          brief: helperBrief(c.label, program, days, reads === "day"),
+          returns: HelperReturns,
+          timeout: "10 minutes",
+        });
+        return readingOf(c.name, result as { outcome: string; value?: HelperResult; reason?: unknown }, program, days);
+      }),
+    ),
+    { concurrency: "unbounded" },
+  );
+  return { failed, here, readings };
+}
+
+// ---- a try-out of a look-back job: `t3 workflow start <job> --input '{"tryOut":true}' --key <key>` ----
+
+// One whole run at any time, on the job's own computer. Its rows and its report stay in a folder of its own, and it tells nobody. `monday`: the Monday version of a job that has one.
+interface TryOut {
+  monday: boolean;
+}
+const tryOutDir = () => skillStateDir("look-back-try-out");
+// The input of a run. The schedule's own input, or none, is the real run. Any other input than exactly a try-out is an error, so a mistyped one never becomes a real run.
+function tryOutOf(spec: StewardSpec, input: Record<string, unknown>): TryOut | undefined {
+  const keys = Object.keys(input);
+  if (keys.every((k) => k === "scheduledAt")) return undefined;
+  const known = spec.mondayTask ? ["tryOut", "monday"] : ["tryOut"];
+  if (!keys.includes("tryOut") || keys.some((k) => !known.includes(k) || input[k] !== true)) throw new Error(`a try-out of this job takes ${known.map((k) => `"${k}": true`).join(" and ")}, and nothing else; nothing was started`);
+  return { monday: input.monday === true };
+}
+const appendTryOutLog: typeof appendWorkflowLog = (name, outcome, detail = "", extra = {}, detailMax = 240) => {
+  fs.mkdirSync(tryOutDir(), { recursive: true });
+  fs.appendFileSync(path.join(tryOutDir(), "runs.jsonl"), JSON.stringify({ utc: new Date().toISOString(), workflow: name, action: "try-out", outcome, detail: detail.slice(0, detailMax), ...extra }) + "\n");
+};
+// `limited`: a check keeps the thread read-only (hooks/caller_limits.py). It does not for the Monday check, which starts reviewers.
+const tryOutRule = (limited: boolean) =>
+  "This is a try-out, and this part goes before anything above that says otherwise. Stopped by code: this workflow sends no card, notice or message for this run, and writes its result only to a log for try-outs" +
+  (limited ? ", and a check keeps you read-only. Asked of you as well: " : ". Only asked of you, nothing stops you: ") +
+  "publish no page, write no comment, send no message, change nothing, and tell the same to every agent you start. Put the full text of what you would have published in your reply.";
 
 interface StewardSpec {
   name: string;
@@ -160,6 +343,10 @@ interface StewardSpec {
   // Per-turn timeout string (default "10 minutes"; longer for multi-PR Monday retro jobs).
   timeout?: string;
   precheck?: Precheck;
+  // The job also covers the computers of `look_back_computers` in schedule-approvals.yaml. `day`: a helper counts the last day there (on Mondays the last 7) and names mistakes that repeat. `week`: it only counts, the last 7 days.
+  reads?: "day" | "week";
+  // It can be tried out (TryOut).
+  tryOut?: true;
   // `coordinator`: a reply that is not HEALTHY goes to the Coordinator thread as one plain message (`sendToThread`) and opens no card. `deliverHeader` starts the message (default `<name>:`).
   deliver?: "coordinator";
   deliverHeader?: string;
@@ -318,10 +505,15 @@ const STEWARDS: StewardSpec[] = [
     name: "steward-retro",
     threadKey: "steward-retro",
     trigger: daily("17:30"),
+    timeout: "20 minutes",
     project: SCRATCH_PROJECT,
+    reads: "day",
+    tryOut: true,
     task:
       "Daily retro of today's agent work: find recurring mistakes and friction (the same correction twice, repeated review findings, failed or stalled runs) " +
-      "from ~/.local/state/agent-ops/*.jsonl and today's session records, and from the retro repo ~/git/retro when it has anything newer (its entry point is ~/git/retro/src/retro-cli/main.ts). Read-only: change nothing. Name each pattern with evidence and a suggested fix; otherwise reply NONE.",
+      "from ~/.local/state/agent-ops/*.jsonl and today's session records, and from the retro repo ~/git/retro when it has anything newer (its entry point is ~/git/retro/src/retro-cli/main.ts). Read-only: change nothing. " +
+      "The brief also has the counts, and the mistakes that repeat, of the other computers over the same time. Look for patterns there and across the computers too: many failed runs, jobs or landings on one of them are a pattern. Name the computer with every number that is not from this one. " +
+      "This workflow writes above and below your reply which computers were read and what is missing there: do not write that yourself. Name each pattern with evidence and a suggested fix; otherwise reply NONE.",
     mondayTask:
       "It is Monday: also do the weekly retro over the last 7 days, and say which patterns repeat across days, not only today's. The latest weekly mistakes report URL is in the `steward-retro-mistakes-report` row of ~/.local/state/agent-ops/workflows.jsonl (its detail): read that page too.",
   },
@@ -331,6 +523,8 @@ const STEWARDS: StewardSpec[] = [
     trigger: daily("07:30"),
     weekday: 1,
     project: SCRATCH_PROJECT,
+    reads: "week",
+    tryOut: true,
     // Runs the weekly report and logs the page URL. It never wakes a model, as the legacy mistakes-weekly check never woke the lead; the task is only used if a later change makes the check wake.
     precheck: { kind: "mistakes-report", timeoutMs: 15 * 60_000 },
     task: `Read the weekly mistakes report named below and report the patterns that repeat. ${SCOUT_RULE} Reply NONE if there is nothing new.`,
@@ -342,12 +536,14 @@ const STEWARDS: StewardSpec[] = [
     weekday: 1,
     timeout: "60 minutes",
     project: SCRATCH_PROJECT,
+    precheck: { kind: "intent-replay" },
+    tryOut: true,
     task:
-      "Weekly intent replay (Mondays): pick up to 10 PRs merged in the last 7 days that cite asks or touch leads, briefs or permissions. " +
-      "For each, generate the Owner intent block with `review-intent` and run one fresh Opus reviewer on its merged head against that block. " +
-      "On the personal profile `review-intent` verifies the `land` record cited by the PR's `Intent:` line, or reads the legacy change record for the merged head if that line is absent. On exit 2, skip the PR and list it as unreviewable with the reason. " +
+      "Weekly intent replay (Mondays): find merged PRs that depart from what the owner approved. This workflow has picked the PRs and run `review-intent` on each; the check output below has each PR with its Owner intent block. Do not pick other PRs, and do not run `review-intent` yourself. " +
+      "For each PR in the check output, run one fresh Opus reviewer on its merged head against its block. If a reviewer gives no verdict, run one more. Do not end your turn before every reviewer has ended: run them in the foreground, or wait for each. " +
+      "For each PR whose reviewer gave a verdict, and only for those, put a line `Reviewed: <PR as in its heading below>` in your reply. This workflow counts those lines, takes them out, and adds how many PRs were checked and the numbers of all that were not: do not write that yourself. " +
       "Publish one page of the departures on shartifacts, each with its PR link, and put the page link in your reply. " +
-      `${PUBLISH_PAGE_RULE} Reply NONE, and publish no page, if no PR departs from its intent.`,
+      `${PUBLISH_PAGE_RULE} If no PR departs from its intent, publish no page and reply NONE below those lines.`,
   },
   {
     name: "steward-obligations",
@@ -400,25 +596,32 @@ const STEWARDS: StewardSpec[] = [
 // ---- model-free prechecks ----
 
 interface PrecheckResult {
-  status: "wake" | "quiet" | "failed" | "unavailable";
+  status: "wake" | "quiet" | "failed" | "unavailable" | "finding";
   text: string;
   detail: string;
   // The id the check was given as its `run.id` (0 when the precheck has no check input); the steward's log rows for this run repeat it as `run_id`.
   runId: number;
+  report?: RunReport;
 }
 
 
-async function runPrecheck(spec: StewardSpec): Promise<PrecheckResult> {
+// `computers`: which computers were read, for a report that says it at its top. `readings`: their numbers, for its tables.
+async function runPrecheck(spec: StewardSpec, computers: string, readings: Reading[], tryOut?: TryOut): Promise<PrecheckResult> {
   const pre = spec.precheck!;
   const now = new Date();
   const runId = pre.kind === "steward-check" || pre.kind === "skill-script" ? now.getTime() : 0;
   const fail = (detail: string): PrecheckResult => ({ status: pre.kind === "steward-check" && pre.optional ? "unavailable" : "failed", text: "", detail: detail.slice(0, 240), runId });
+  if (pre.kind === "intent-replay") return intentReplay(tryOut ? { AGENT_HARNESS_GUARD_LOG: path.join(tryOutDir(), "guard.jsonl") } : {});
   if (pre.kind === "mistakes-report") {
     const bin = process.env.STEWARD_MISTAKES_REPORT_BIN || path.join(os.homedir(), ".local/bin/mistakes-report");
     if (!fs.existsSync(bin)) return fail(`mistakes-report is not installed (${bin})`);
-    const r = await runCommandResult(bin, [], { timeout: pre.timeoutMs, env: { ...process.env, PATH: checkPath() } });
+    const own = path.join(tryOutDir(), "mistakes-report");
+    if (tryOut && fs.existsSync(skillStateDir("mistakes-report"))) fs.cpSync(skillStateDir("mistakes-report"), own, { recursive: true }); // it compares with the saved weeks
+    const r = await runCommandResult(bin, ["--computers", computers, "--others", JSON.stringify(readings.map(({ name, notRead, counts }) => ({ name, notRead, counts }))), ...(tryOut ? ["--no-publish", "--state-dir", own] : [])], { timeout: pre.timeoutMs, env: { ...process.env, PATH: checkPath() } });
     if (r.code !== 0) return fail(lastLineOf(r.stderr) || `mistakes-report exited ${r.code}`);
     const url = lastLineOf(r.stdout);
+    const page = path.join(own, "page.html");
+    if (tryOut) return url === `page written to ${page}` ? { status: "quiet", text: "", detail: page, runId } : fail("mistakes-report did not say that it only wrote the page");
     if (!/^https?:\/\/\S+$/.test(url)) return fail("mistakes-report printed no page URL (its last line was not one)");
     return { status: "quiet", text: "", detail: url, runId };
   }
@@ -485,17 +688,27 @@ for (const spec of STEWARDS) {
     spec.name,
     {
       version: 1,
-      payload: Schema.Struct({}),
+      // A record keeps the fields it does not know, so tryOutOf sees them; T3 drops them from a struct.
+      payload: spec.tryOut ? Schema.Record(Schema.String, Schema.Unknown) : Schema.Struct({}),
       returns: Schema.Struct({ outcome: Schema.String, summary: Schema.String }),
       triggers: [spec.trigger],
     },
-    Effect.fn(function* () {
+    Effect.fn(function* (payload: Record<string, unknown>) {
+      let tryOut: TryOut | undefined;
+      try {
+        tryOut = spec.tryOut && tryOutOf(spec, payload);
+      } catch (err) {
+        return { outcome: "bad-input", summary: (err as Error).message };
+      }
+      // Every row of this run goes through this name, so no row of a try-out can reach the real log.
+      const appendWorkflowLog = tryOut ? appendTryOutLog : appendRealLog;
+      const isMonday = () => (tryOut ? tryOut.monday : new Date().getDay() === 1);
       // Per run, never shared between runs: a thread id cached in the module would outlive a replaced id.
       const getOwner = ownerGetter(helpers, spec.name);
       // Every way the run can end goes through here: a failure is told to the Coordinator thread, a routine end sends nothing.
       const end = (result: { outcome: string; summary: string }) =>
         Effect.gen(function* () {
-          if (isNoticeOutcome(result.outcome)) yield* helpers.notifyRunEnd(yield* getOwner(), { outcome: result.outcome, summary: result.summary });
+          if (!tryOut && isNoticeOutcome(result.outcome)) yield* helpers.notifyRunEnd(yield* getOwner(), { outcome: result.outcome, summary: result.summary });
           return result;
         });
       const gate = yield* step(
@@ -512,7 +725,7 @@ for (const spec of STEWARDS) {
       }
 
       // A weekday- or interval-gated steward fires daily and decides here; the skip is logged, so the watchdog still sees the daily row.
-      if (spec.weekday !== undefined || spec.minDaysSinceLastRun !== undefined) {
+      if (!tryOut && (spec.weekday !== undefined || spec.minDaysSinceLastRun !== undefined)) {
         const due = yield* step(
           "check-due",
           { returns: Schema.Struct({ due: Schema.Boolean, outcome: Schema.String, detail: Schema.String }) },
@@ -534,17 +747,27 @@ for (const spec of STEWARDS) {
         if (!due.due) return { outcome: due.outcome, summary: due.detail };
       }
 
+      // The rows of the rest of this run repeat the check's run id (`run_id`), so a row in steward-checks.jsonl matches the row of the run that called the check, and the computers that were read and not read (`read`, `not_read`).
+      let runExtra: Record<string, unknown> = {};
+      let ownReport: RunReport | undefined; // see RunReport
+      let readings: Reading[] = [];
+      if (spec.reads) {
+        const others = yield* readComputers(spec.name, spec.reads, isMonday, appendWorkflowLog);
+        if (others.failed) return yield* end({ outcome: "config-failed", summary: others.failed });
+        readings = others.readings;
+        ownReport = computersReport(others.here, readings);
+        runExtra = { read: [others.here, ...readings.filter((r) => r.counts).map((r) => r.name)], not_read: readings.filter((r) => !r.counts).map((r) => r.name) };
+      }
+
       // The model-free check, when the steward has one. Quiet: logged, no model. Failed: logged as `precheck-failed` (the watchdog alerts on it), no model. Wake: its text goes into the brief.
       let checkText = "";
-      // The rows of the rest of this run repeat the check's run id (`run_id`), so a row in steward-checks.jsonl matches the row of the run that called the check.
-      let runExtra: Record<string, unknown> = {};
       if (spec.precheck) {
         const pre = yield* step(
           "run-precheck",
-          { returns: Schema.Struct({ status: Schema.String, text: Schema.String, detail: Schema.String, runId: Schema.Number }) },
+          { returns: Schema.Struct({ status: Schema.String, text: Schema.String, detail: Schema.String, runId: Schema.Number, report: Schema.optionalKey(Schema.Struct({ top: Schema.String, rest: Schema.String, finding: Schema.Boolean, replay: Schema.optionalKey(Schema.Struct({ given: Schema.Array(Schema.String), failed: Schema.Array(Schema.String) })) })) }) },
           Effect.gen(function* () {
-            const r = yield* Effect.promise(() => runPrecheck(spec));
-            const withRun = r.runId ? { run_id: r.runId } : {};
+            const r = yield* Effect.promise(() => runPrecheck(spec, ownReport?.top ?? "", readings, tryOut));
+            const withRun = r.runId ? { ...runExtra, run_id: r.runId } : runExtra;
             if (r.status === "failed") appendWorkflowLog(spec.name, "precheck-failed", r.detail, withRun);
             else if (r.status === "unavailable") appendWorkflowLog(spec.name, "precheck-unavailable", r.detail, withRun);
             else if (r.status === "quiet") appendWorkflowLog(spec.name, "precheck-quiet", r.detail, withRun);
@@ -552,9 +775,13 @@ for (const spec of STEWARDS) {
           }),
         );
         if (pre.status === "failed") return yield* end({ outcome: "precheck-failed", summary: pre.detail });
+        // A quiet check with something about the computers to tell: its own row (above) has its detail, and the finding says it too.
+        if (pre.status === "quiet" && ownReport?.finding) return yield* tellFinding([ownReport.top, pre.detail, ownReport.rest].filter(Boolean).join("\n"));
         if (pre.status === "quiet") return { outcome: "precheck-quiet", summary: pre.detail };
         checkText = pre.status === "wake" ? pre.text : "";
-        if (pre.runId) runExtra = { run_id: pre.runId };
+        if (pre.runId) runExtra = { ...runExtra, run_id: pre.runId };
+        ownReport = pre.report ?? ownReport;
+        if (ownReport && pre.status === "finding") return yield* tellFinding([ownReport.top, ownReport.rest].filter(Boolean).join("\n")); // nothing for a model to do
       }
 
       // The scout seat's model comes from ~/.config/agent-harness/seat-models.json, and the steward's saved thread from steward-threads.json, both read in one journaled step.
@@ -570,9 +797,9 @@ for (const spec of STEWARDS) {
             if (seat === "scout" && !["claude", "antigravity"].includes(harnessOfInstance(seatEntry.instanceId) ?? "")) {
               throw new Error(`the model row for read-only jobs (scout) points to ${seatEntry.instanceId}, where nothing keeps a read-only job read-only: use a Claude or Antigravity instance`);
             }
-            const rawId = readStewardThreads()[spec.threadKey];
+            const rawId = tryOut ? "" : readStewardThreads()[spec.threadKey]; // a try-out has a new thread, and does not save it
             const threadId = typeof rawId === "string" ? rawId.trim() : "";
-            return { ok: true, detail: "", scoutJson: JSON.stringify(modelOf(seatEntry)), label: seatEntry.label, threadId, monday: new Date().getDay() === 1 };
+            return { ok: true, detail: "", scoutJson: JSON.stringify(modelOf(seatEntry)), label: seatEntry.label, threadId, monday: isMonday() };
           } catch (err) {
             const detail = String((err as Error).message ?? err).slice(0, 240);
             appendWorkflowLog(spec.name, "config-failed", detail, runExtra);
@@ -591,8 +818,8 @@ for (const spec of STEWARDS) {
       const reportLine = `If something blocks or hampers you and you can still go on (a tool fails, this brief is wrong, a limit is too tight, access is missing), run \`agent-report ${shq(spec.name)} 'run-steward' ${seat} "one line"\`, then keep working. Whatever it prints, carry on; do not stop or ask. Nothing answers it; it is read later.`;
       // Scout is a model setting with no role file, so the brief itself carries the standing rules of a daily read.
       const dailyRule = seatTitle === "Scout" ? "This is one thread, continued on every run: read your earlier turns first and report only what changed. Give the source of every number.\n" : "";
-      const brief = `Seat: ${seatTitle} — ${loaded.label}\n${dailyRule}${spec.task}${loaded.monday && spec.mondayTask ? ` ${spec.mondayTask}` : ""}\n\n${reportLine}${checkText ? `\n\nCheck output:\n${checkText}` : ""}`;
-      const fresh = { project: spec.project, model: seatModel, title: spec.name, brief, timeout: turnTimeout };
+      const brief = `Seat: ${seatTitle} — ${loaded.label}\n${dailyRule}${spec.task}${loaded.monday && spec.mondayTask ? ` ${spec.mondayTask}` : ""}${tryOut ? `\n\n${tryOutRule(seat === "scout")}` : ""}\n\n${reportLine}${readings.length ? `\n\n${computersBrief(readings)}` : ""}${checkText ? `\n\nCheck output:\n${checkText}` : ""}`;
+      const fresh = { project: spec.project, model: seatModel, title: tryOut ? `${spec.name} (try-out)` : spec.name, brief, timeout: turnTimeout };
 
       // Continue the saved thread.
       // - If the turn failed on a live thread (`reused.thread` is attached, e.g. turn timeout or transient provider error),
@@ -649,7 +876,7 @@ for (const spec of STEWARDS) {
         "save-steward-thread",
         { returns: Schema.Struct({ saved: Schema.Boolean }) },
         Effect.gen(function* () {
-          if (!threadId || threadId === loaded.threadId) return { saved: false };
+          if (tryOut || !threadId || threadId === loaded.threadId) return { saved: false };
           const saved = saveStewardThread(spec.threadKey, threadId);
           if (saved) appendWorkflowLog(spec.name, "thread-saved", `key=${spec.threadKey} thread=${threadId}`, { ...runExtra, threadKey: spec.threadKey, threadId });
           return { saved };
@@ -708,99 +935,112 @@ for (const spec of STEWARDS) {
         if (!report.ok) return yield* end({ outcome: "report-failed", summary: report.text });
         reply = report.text;
       }
-      const needsAttention = reply.length > 0 && !isHealthyReply(reply);
+      if (ownReport?.replay) ({ report: ownReport, reply } = withVerdicts(ownReport, reply));
+      const allClear = isHealthyReply(reply); // an empty reply counts as one
+      const needsAttention = !allClear || ownReport?.finding === true;
+      // An all-clear of the model does not stand over a finding of this file.
+      if (ownReport) reply = [ownReport.top, allClear && ownReport.finding ? "" : reply, ownReport.rest].filter(Boolean).join("\n");
       if (!needsAttention) {
         yield* step(
           "log-result",
           { returns: Schema.Struct({ ok: Schema.Boolean }) },
           Effect.gen(function* () {
-            appendWorkflowLog(spec.name, "healthy", reply, runExtra);
+            appendWorkflowLog(spec.name, "healthy", reply, runExtra, ownReport && Infinity);
             return { ok: true };
           }),
         );
-        return { outcome: "healthy", summary: reply.slice(0, 500) };
+        return { outcome: "healthy", summary: summaryOf(reply) };
       }
+      return yield* tellFinding(reply);
 
-      // The finding is logged in its own step BEFORE the owner is asked: a flag nobody answers must still leave its record and must not hold the run open forever.
-      yield* step(
-        "log-flagged",
-        { returns: Schema.Struct({ ok: Schema.Boolean }) },
-        Effect.gen(function* () {
-          appendWorkflowLog(spec.name, "flagged", reply, { ...runExtra, ...(startsWithAllClear(reply) ? { healthyPrefix: true } : {}) });
-          return { ok: true };
-        }),
-      );
-      // `deliver: "coordinator"`: one plain message to the Coordinator thread, no card. The send and the ack are two journaled steps, so a replay after a crash between them runs only the ack and never sends twice.
-      // A failed send returns directly: `end()` would send a second notice to the thread whose send just failed (the watchdog alerts on the `-failed` outcome).
-      if (spec.deliver === "coordinator") {
-        const sent = yield* step(
-          "deliver-coordinator",
-          { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String, whole: Schema.Boolean }) },
-          Effect.gen(function* () {
-            const coordinator = readThreadId().threadId;
-            if (!coordinator) {
-              appendWorkflowLog(spec.name, "deliver-failed", "no Coordinator thread id; nothing was sent", runExtra);
-              return { ok: false, detail: "no Coordinator thread id; nothing was sent", whole: false };
-            }
-            const res = yield* Effect.promise(() => deliverNotice("coordinator-reply", coordinator, `${spec.deliverHeader ?? `${spec.name}:`}\n\n${reply}`));
-            if (!res.ok) {
-              appendWorkflowLog(spec.name, "deliver-failed", res.detail, { ...runExtra, route: res.route });
-              return { ok: false, detail: res.detail, whole: false };
-            }
-            appendWorkflowLog(spec.name, "delivered", `sent to the Coordinator thread (${res.route})`, { ...runExtra, route: res.route });
-            if (spec.ack && res.textLost) appendWorkflowLog(spec.name, "ack-failed", "the message was cut and its full text could not be saved; no finding was marked delivered", runExtra);
-            return { ok: true, detail: "", whole: !res.textLost };
-          }),
-        );
-        if (!sent.ok) return { outcome: "deliver-failed", summary: sent.detail.slice(0, 500) };
-        if (spec.ack && sent.whole) {
-          const ack = spec.ack;
-          yield* step(
-            "ack-coordinator",
-            { returns: Schema.Struct({ ok: Schema.Boolean }) },
-            Effect.gen(function* () {
-              const script = path.join(stewardSkillsDir(), ack.skill, "scripts", ack.script);
-              const r = yield* Effect.promise(() => runCommandResult(pythonBin(), ["-I", script, ...ack.args, "--run-id", String(runExtra.run_id ?? "")], { timeout: 120_000, env: { ...process.env, PATH: checkPath() } }));
-              if (r.code !== 0) appendWorkflowLog(spec.name, "ack-failed", `${ack.script} exited ${r.code}: ${lastLineOf(r.stderr)}`.slice(0, 240), runExtra);
-              return { ok: r.code === 0 };
-            }),
-          );
-        }
-        return { outcome: "flagged", summary: reply.slice(0, 500) };
+      // From here on: how a finding is logged and told. A function, because a check that found something for the owner and nothing for a model comes here without a turn.
+      // With an `ownReport` nothing is cut from the row or the summary: they are where its numbers are read.
+      function summaryOf(text: string): string {
+        return ownReport ? text : text.slice(0, 500);
       }
-      const flagOpt = yield* helpers.askOwner(
-        "steward-flag",
-        {
-          title: `${spec.name}: ${reply.slice(0, 140)}`,
-          timeout: "4 hours",
-          choices: [
-            { value: "ack", description: "Acknowledge" },
-            { value: "investigate", description: "Needs follow-up", requireReason: true },
-          ],
-        },
-        yield* getOwner(),
-      );
-      if (Option.isNone(flagOpt)) {
+      function* tellFinding(reply: string) {
+        // The finding is logged in its own step BEFORE the owner is asked: a flag nobody answers must still leave its record and must not hold the run open forever.
         yield* step(
-          "log-flag-timeout",
+          "log-flagged",
           { returns: Schema.Struct({ ok: Schema.Boolean }) },
           Effect.gen(function* () {
-            appendWorkflowLog(spec.name, "flag-timeout", "no answer to steward-flag within 4 hours", runExtra);
+            appendWorkflowLog(spec.name, "flagged", reply, { ...runExtra, ...(startsWithAllClear(reply) ? { healthyPrefix: true } : {}) }, ownReport && Infinity);
             return { ok: true };
           }),
         );
-        return yield* end({ outcome: "flag-timeout", summary: reply.slice(0, 500) });
+        if (tryOut) return { outcome: "flagged", summary: summaryOf(reply) };
+        // `deliver: "coordinator"`: one plain message to the Coordinator thread, no card. The send and the ack are two journaled steps, so a replay after a crash between them runs only the ack and never sends twice.
+        // A failed send returns directly: `end()` would send a second notice to the thread whose send just failed (the watchdog alerts on the `-failed` outcome).
+        if (spec.deliver === "coordinator") {
+          const sent = yield* step(
+            "deliver-coordinator",
+            { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String, whole: Schema.Boolean }) },
+            Effect.gen(function* () {
+              const coordinator = readThreadId().threadId;
+              if (!coordinator) {
+                appendWorkflowLog(spec.name, "deliver-failed", "no Coordinator thread id; nothing was sent", runExtra);
+                return { ok: false, detail: "no Coordinator thread id; nothing was sent", whole: false };
+              }
+              const res = yield* Effect.promise(() => deliverNotice("coordinator-reply", coordinator, `${spec.deliverHeader ?? `${spec.name}:`}\n\n${reply}`));
+              if (!res.ok) {
+                appendWorkflowLog(spec.name, "deliver-failed", res.detail, { ...runExtra, route: res.route });
+                return { ok: false, detail: res.detail, whole: false };
+              }
+              appendWorkflowLog(spec.name, "delivered", `sent to the Coordinator thread (${res.route})`, { ...runExtra, route: res.route });
+              if (spec.ack && res.textLost) appendWorkflowLog(spec.name, "ack-failed", "the message was cut and its full text could not be saved; no finding was marked delivered", runExtra);
+              return { ok: true, detail: "", whole: !res.textLost };
+            }),
+          );
+          if (!sent.ok) return { outcome: "deliver-failed", summary: sent.detail.slice(0, 500) };
+          if (spec.ack && sent.whole) {
+            const ack = spec.ack;
+            yield* step(
+              "ack-coordinator",
+              { returns: Schema.Struct({ ok: Schema.Boolean }) },
+              Effect.gen(function* () {
+                const script = path.join(stewardSkillsDir(), ack.skill, "scripts", ack.script);
+                const r = yield* Effect.promise(() => runCommandResult(pythonBin(), ["-I", script, ...ack.args, "--run-id", String(runExtra.run_id ?? "")], { timeout: 120_000, env: { ...process.env, PATH: checkPath() } }));
+                if (r.code !== 0) appendWorkflowLog(spec.name, "ack-failed", `${ack.script} exited ${r.code}: ${lastLineOf(r.stderr)}`.slice(0, 240), runExtra);
+                return { ok: r.code === 0 };
+              }),
+            );
+          }
+          return { outcome: "flagged", summary: summaryOf(reply) };
+        }
+        const flagOpt = yield* helpers.askOwner(
+          "steward-flag",
+          {
+            title: `${spec.name}: ${reply.slice(0, (ownReport?.top.length ?? 0) + 140)}`,
+            timeout: "4 hours",
+            choices: [
+              { value: "ack", description: "Acknowledge" },
+              { value: "investigate", description: "Needs follow-up", requireReason: true },
+            ],
+          },
+          yield* getOwner(),
+        );
+        if (Option.isNone(flagOpt)) {
+          yield* step(
+            "log-flag-timeout",
+            { returns: Schema.Struct({ ok: Schema.Boolean }) },
+            Effect.gen(function* () {
+              appendWorkflowLog(spec.name, "flag-timeout", "no answer to steward-flag within 4 hours", runExtra);
+              return { ok: true };
+            }),
+          );
+          return yield* end({ outcome: "flag-timeout", summary: summaryOf(reply) });
+        }
+        const choice = String(flagOpt.value.choice ?? "");
+        yield* step(
+          "log-flag-answer",
+          { returns: Schema.Struct({ ok: Schema.Boolean }) },
+          Effect.gen(function* () {
+            appendWorkflowLog(spec.name, `flag-answered:${choice}`, String(flagOpt.value.reason ?? flagOpt.value.note ?? ""), runExtra);
+            return { ok: true };
+          }),
+        );
+        return { outcome: "flagged", summary: summaryOf(reply) };
       }
-      const choice = String(flagOpt.value.choice ?? "");
-      yield* step(
-        "log-flag-answer",
-        { returns: Schema.Struct({ ok: Schema.Boolean }) },
-        Effect.gen(function* () {
-          appendWorkflowLog(spec.name, `flag-answered:${choice}`, String(flagOpt.value.reason ?? flagOpt.value.note ?? ""), runExtra);
-          return { ok: true };
-        }),
-      );
-      return { outcome: "flagged", summary: reply.slice(0, 500) };
     }),
   );
 }
