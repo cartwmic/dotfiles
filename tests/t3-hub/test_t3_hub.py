@@ -47,8 +47,8 @@ CLAUDE_FILE = ".config/t3-hub-claude-settings.json"
 TARGETS = (".t3/userdata/settings.json", CLAUDE_FILE, ".codex/config.toml")
 CODEX_VERSION = "9.9.9"
 WORKTREES = "/Volumes/Workshop/macbook/t3-worktrees"
-WINDOWS = {"claudeAgent": "500000"}  # T3's "Auto-compact after" (autoCompactWindow), strings
-WORK_WINDOWS = {"claudeAgent": "300000", "coordinator": "200000"}
+WINDOWS = {"claudeAgent": "500000"}  # T3's "Auto-compact after" (autoCompactWindow), strings; Michael's pick for every personal session, 2026-12-22
+WORK_WINDOWS = {"claudeAgent": "300000", "coordinator": "200000"}  # the work computer keeps his picks of 2026-11-13
 WINDOW_IDS = tuple(WINDOWS)
 IDLE = "beforeCacheExpires"  # T3's "Compact idle threads: Before the cache expires (beta)" (top-level idleCompaction)
 RETIRED_CLAUDE = {"seat-lead", "seat-builder", "seat-reviewer", "seat-computer", "seat-planner",
@@ -554,6 +554,14 @@ class LinuxSettingsTest(unittest.TestCase):
             out = json.loads(run_script(script, json.dumps(data)))["providerInstances"]
             self.assertEqual({i: v["usageAccess"] for i, v in out.items() if "usageAccess" in v}, {"pi": "allowed"})
 
+    def test_every_personal_session_gets_the_same_window(self):
+        """Michael, 2026-12-22: every session at 500000, on personal Linux and the personal Mac."""
+        for os_name in ("linux", "darwin"):
+            script, _ = self.render(os_name)
+            inst = json.loads(run_script(script, FIXTURE))["providerInstances"]
+            got = {i: v["config"]["autoCompactWindow"] for i, v in inst.items() if "autoCompactWindow" in v.get("config", {})}
+            self.assertEqual(got, {"claudeAgent": "500000"}, os_name)
+
     def test_the_mac_still_gets_workshop(self):
         script, _ = self.render("darwin")
         self.assertIn("WORKTREES_DIR='%s'" % WORKTREES, script)
@@ -563,7 +571,7 @@ class WorkModeTest(unittest.TestCase):
     """The work profile's restricted mode (docs/profiles.md): a small standalone script that owns no provider instance and writes
     only the compaction keys.
 
-    claudeAgent and coordinator keep their autoCompactWindow, each only when the instance is already
+    claudeAgent and coordinator keep their autoCompactWindow (the work values, not the personal ones), each only when the instance is already
     there, and idleCompaction goes to beforeCacheExpires. It adds no seat-*, no pi, no hub instance, no worktreesDirectory, no
     displayName, no usageLimitSources and no CLAUDE_CODE_FIZZY_GROVE environment entry, and it runs no restore: .t3 was never
     managed on the work profile before, so nothing this script wrote there can need undoing and hub leftovers (a codex instance in
@@ -1030,11 +1038,16 @@ collapses {"a":1,"a":2} to {"a":2,...} and the first
                         self.assertEqual(self.strip_allowed(json.loads('{"theme": "dark", "keep": 1}')),
                                          self.strip_allowed(json.loads(r.stdout)), "the corpus check passed on a corrupted output")
 
-    def test_each_profile_has_its_own_window_and_the_same_idle_compaction(self):
+    def test_the_work_literals_against_the_personal_ones(self):
+        """The work branch duplicates the personal body's IDLE_COMPACTION; this keeps the two copies equal. The windows differ on
+        purpose: Michael's 500000 (2026-12-22) is for the personal hosts, the work computer keeps 300000 and 200000."""
         personal = self.render_personal(REPO, "darwin")
-        for script, windows in ((self.script, WORK_WINDOWS), (personal, WINDOWS)):
-            self.assertEqual(re.findall(r"^AUTO_COMPACT_WINDOWS='(.*)'$", script, re.M), [json.dumps(windows, separators=(",", ":"))])
-            self.assertEqual(re.findall(r"^IDLE_COMPACTION='(.*)'$", script, re.M), [IDLE])
+        def literal(script, name):
+            (line,) = [line for line in script.splitlines() if line.startswith(name)]
+            return line[len(name):].strip("'")
+        self.assertEqual(literal(self.script, "IDLE_COMPACTION="), literal(personal, "IDLE_COMPACTION="))
+        self.assertEqual(json.loads(literal(self.script, "AUTO_COMPACT_WINDOWS=")), WORK_WINDOWS)
+        self.assertEqual(json.loads(literal(personal, "AUTO_COMPACT_WINDOWS=")), WINDOWS)
 
     def apply_logged(self, stdin, state):
         """Run the rendered script as a real apply (CHEZMOI_COMMAND=apply, as chezmoi sets it) with HOME and XDG_STATE_HOME in the
@@ -1167,8 +1180,6 @@ collapses {"a":1,"a":2} to {"a":2,...} and the first
     @staticmethod
     def without_retired_instances(script):
         """Compare every other part of the personal script with main."""
-        # The window differs until the first pull request is in main.
-        script = script.replace('"claudeAgent":"300000"', '"claudeAgent":"500000"')
         def remove_retired(match):
             entries = json.loads(match.group(2))
             for name in RETIRED_CLAUDE:
@@ -1186,7 +1197,6 @@ collapses {"a":1,"a":2} to {"a":2,...} and the first
                 for name in RETIRED_CLAUDE:
                     providers.pop(name, None)
             if isinstance(providers, dict):
-                providers.get("claudeAgent", {}).get("config", {}).pop("autoCompactWindow", None)
                 if not providers:
                     del out["providerInstances"]
         except (ValueError, AttributeError):

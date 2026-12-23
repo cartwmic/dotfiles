@@ -106,7 +106,7 @@
       "deny_tool_classes": ["artifact", "unused_orchestration"],
       "mcp_scope": "standard",
       "skills": { "keep": ["correcting-repeated-mistakes", "creating-formal-verification", "deriving-readable-docs", "hill-climb", "hindsight-memory", "no-ai-slop", "omarchy", "research-method", "reviewing-prs", "statechart", "systematic-debugging", "triaging-automated-review"] },
-      "compaction_window": 300000,
+      "compaction_window": 500000,
       "advisor": { "enabled": true, "model": "opus-medium" }
     },
     "scout": {

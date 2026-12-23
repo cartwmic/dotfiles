@@ -37,10 +37,11 @@
 #   are, and nothing here moves them. Workshop unmounted: /Volumes is root-owned, so `git worktree add` fails with an error; there is
 #   no fallback to the internal disk. The pnpm store lives on Workshop too (dot_config/pnpm/config.yaml) so installs there can hardlink.
 # autoCompactWindow: T3's per-instance "Auto-compact after" (Settings > Providers). Unset, Claude Code compacts a 1M-window model at about
-#   967K tokens (1,000,000 minus T3's 33,000 reserve), so long threads ran at 600K-967K for hours. Michael chose (2026-11-13, replacing his
-#   earlier 500000): claudeAgent "300000" and coordinator "200000", still the work computer's values. On personal machines claudeAgent is "500000" since 2026-12-23, his pick for every session there. Sessions compact
-#   about 33K tokens below the value. Values are strings; T3 accepts empty or 100000-1000000. Set on an existing instance only. Applies on every apply, hub switch on or off, and on the work profile (the only keys its work mode writes). It reaches new or restarted sessions only: a running session keeps
-#   the window it started with. To change one, edit its value in AUTO_COMPACT_WINDOWS; to drop one, set it to "" (removes our key on that instance).
+#   967K tokens (1,000,000 minus T3's 33,000 reserve), so long threads ran at 600K-967K for hours. Michael chose "500000" for every session
+#   (2026-12-22, replacing his 2026-11-13 pick of 300000 and 200000, with which the coordinator spent 319 of 711 minutes compacting). The work
+#   mode keeps the 2026-11-13 pick: claudeAgent "300000" and coordinator "200000". Sessions compact about 33K tokens below the value. Values are strings; T3 accepts empty or 100000-1000000. Set on an existing instance only. Applies on every apply, hub switch on or off, and on the work profile (the only keys its work mode writes). It reaches new or restarted sessions only: a running session keeps
+#   the window it started with, and T3 ends every running session of an instance, mid-turn too, when its value changes in this file, so apply
+#   a new value when they are idle. To change one, edit its value in AUTO_COMPACT_WINDOWS; to drop one, set it to "" (removes our key on that instance).
 # idleCompaction: T3's top-level "Compact idle threads" (Settings). "beforeCacheExpires" is the choice shown as "Before the cache expires (beta)":
 #   after a Claude run ends, T3 sends /compact about 2 minutes before the prompt cache lapses (1h on subscriptions), so the re-read stays cheap.
 #   Other stored values are "onReturn" (compact when the user comes back) and "off". Michael's pick, 2026-11-13. It skips threads under 200K tokens
@@ -59,7 +60,7 @@
 #               later Claude Code; tests/t3-hub/test_fizzy_grove_binary.py fails loudly when the installed binary stops reading it.
 #               It reaches new sessions only. Not on the work profile: its work mode (below) writes no environment entry, so its T3 sessions keep the old text
 #               until that is decided (docs/profiles.md).
-# Compaction point: Claude Code compacts about 33,000 tokens below the window, so 200000 compacts near 167K, 300000 near 267K and 500000 near 467K.
+# Compaction point: Claude Code compacts about 33,000 tokens below the window, so 500000 compacts near 467K (and the work mode's 200000 near 167K, 300000 near 267K).
 # Each personal-mode apply replaces exactly the owned ids under providerInstances, sets worktreesDirectory and idleCompaction; no other key or instance is touched. A "usageAccess" field (T3's per-instance usage permission, "allowed") on any instance this script writes (an owned id, or codex on the hub switch) is carried over, so an apply never strips it; an instance with none is given none. No file, or a file that is
 # not a single JSON object, is passed through unchanged; the work mode (below) refuses a multi-value input, a providerInstances, an instance or an instance config that is not an object the same way, and logs the apply. T3 writes the file with a trailing newline, and this script prints a trailing newline exactly when the input has one.
 # To drop an instance, delete it from WANT: the id is still owned (OWNED), so the next apply removes it.
@@ -93,7 +94,8 @@ set -eu
 # document is printed in jq's default pretty
 # form, the form T3 writes, so over a pretty input the apply differs from the input only on the changed lines; when nothing
 # changes as data the input is printed byte for byte, so chezmoi shows no drift.
-# The work profile's own values. The personal body has its AUTO_COMPACT_WINDOWS and IDLE_COMPACTION below; claudeAgent differs there. WorkModeTest holds both.
+# The work computer's own windows: Michael's pick of 2026-11-13. His 500000 of 2026-12-22 is for the personal hosts only (the personal
+# body below has its own literal). IDLE_COMPACTION duplicates the personal body's, and WorkModeTest keeps those two copies equal.
 AUTO_COMPACT_WINDOWS='{"claudeAgent":"300000","coordinator":"200000"}'
 IDLE_COMPACTION='beforeCacheExpires'
 

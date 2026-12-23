@@ -51,7 +51,7 @@ MUTATIONS = [
      'if false; then\n  log_apply unchanged', T),
     ("work: the output is compact, not pretty", 'pretty=$(printf %s "$out" | jq . 2>/dev/null) || pretty=$out', "pretty=$out", T),
     ("work: a trailing newline is always added", 'if [ "$(tail -c 1 "$spool" | wc -l)" -eq 1 ]; then', "if true; then", T),
-    ("work: the work window literal differs from personal", 'AUTO_COMPACT_WINDOWS=\'{"claudeAgent":"300000","coordinator":"200000"}\'\nIDLE_COMPACTION=\'beforeCacheExpires\'\n\n#',
+    ("work: the work window literal changes", 'AUTO_COMPACT_WINDOWS=\'{"claudeAgent":"300000","coordinator":"200000"}\'\nIDLE_COMPACTION=\'beforeCacheExpires\'\n\n#',
      'AUTO_COMPACT_WINDOWS=\'{"claudeAgent":"250000","coordinator":"200000"}\'\nIDLE_COMPACTION=\'beforeCacheExpires\'\n\n#', T),
     # personal mode: owned instances, codex, names, usage
     ("personal: an owned id dropped from WANT is kept", "($want[$id] + keep(.[$id])) else del(.[$id]) end;", "($want[$id] + keep(.[$id])) else . end;", T),
