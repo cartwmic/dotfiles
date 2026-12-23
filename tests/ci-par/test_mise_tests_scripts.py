@@ -3,7 +3,6 @@ pooled test runs exactly once) and scripts/golden-effects.py (the golden effects
 subprocess; mise-tests-cover runs from a copy in a scratch repo with a small ci.yml and suites, so nothing here loads the real suites.
 Run: python3 tests/ci-par/test_mise_tests_scripts.py -v"""
 import json
-import re
 import shutil
 import subprocess
 import sys
@@ -28,37 +27,12 @@ def run(argv, stdin="", cwd=None):
 
 
 class PoolRunnerTest(unittest.TestCase):
-    def test_every_actual_command_runs_on_exactly_one_leg_with_its_golden_family(self):
-        import runpy
-        owner = runpy.run_path(str(PAR))["mac_shard"]
-        workflow = (REPO / ".github/workflows/ci.yml").read_text()
-        commands = workflow.split("scripts/mise-tests-par.py <<'EOF'")[1].split("          EOF")[0].strip().splitlines()
-        matrix = workflow.split("  mise-tests:", 1)[1].split("shard: ", 1)[1].splitlines()[0]
-        legs = json.loads(matrix)
-        self.assertEqual(legs, [1, 2, 3, 4])
-        self.assertEqual(set(map(owner, commands)), set(map(str, legs)))
-        work = [c for c in commands if "tests/work-mac-instances" in c]
-        self.assertEqual(set(map(owner, work)), {"1", "4"})
-        golden = (REPO / "tests/golden-effects/work-mac.jsonl").read_text()
-        selected = []
-        for shard in ("1", "4"):
-            result = run([PAR, "--work-mac-golden", shard], stdin=golden)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertTrue(result.stdout)
-            for line in result.stdout.splitlines():
-                test_class = json.loads(line)["test"].split(".")[-2]
-                # A class split over two commands (-k 'Class.test_[a-g]') keeps both on the runner of its golden records.
-                self.assertEqual({owner(c) for c in work if re.search(rf"\b{test_class}\b", c)}, {shard})
-                selected.append(line)
-        self.assertCountEqual(selected, golden.splitlines())
-        self.assertTrue(all(owner(c) == "2" for c in commands if "tests/t3-hub" in c))
-        suites = ["work-mac-instances", "t3-hub", "profiles", "mise"]
-        for n, suite in zip(map(str, legs), suites):
-            result = subprocess.run([sys.executable, str(PAR)], input="".join(f"echo -s tests/{s}\n" for s in suites),
-                                    env={"PATH": "/usr/bin:/bin", "MISE_TESTS_SHARD": n}, capture_output=True, text=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn("--- 1 commands", result.stdout)
-            self.assertIn("tests/" + suite, result.stdout)
+    def test_one_mac_job_runs_the_whole_pool_and_checks_every_golden_record(self):
+        """No matrix and no filter: the job feeds every command to the pool and compares its capture with the whole golden folder. (CoverTest: every test is in the pool once.)"""
+        job = (REPO / ".github/workflows/ci.yml").read_text().split("\n  mise-tests:\n", 1)[1].split("\n  ci-ok:\n", 1)[0]
+        self.assertNotIn("matrix", job)
+        self.assertNotIn("SHARD", job)
+        self.assertIn('run: python3 scripts/golden-effects.py check "$RUNNER_TEMP/golden-effects" tests/golden-effects\n', job)
 
     def test_every_command_runs_and_one_failure_fails_the_pool(self):
         r = run([PAR], "echo one\nexit 3\n\necho two\n")
