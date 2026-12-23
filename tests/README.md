@@ -116,7 +116,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/issue-open/` | `issue-open`: opens a GitHub issue after the private-detail check, as each profile renders it. |
 | `tests/kgate/` | The `kgate` job runner (pod spec, archive, cache, cancel, receipts). CI runs this suite in the main `ci-par.py` pool (two shards); only `tests/kgate/timing-bound.txt` is held out until after the pool. |
 | `tests/kgate-split/` | Tests for dot_local/bin/executable_kgate-split. |
-| `tests/known-limits-check/` | Black-box tests for dot_local/share/agent-harness/bin/executable_known-limits-check. |
+| `tests/known-limits-check/` | Black-box tests for dot_local/share/agent-harness/bin/executable_known-limits-check.tmpl, as the work computer gets it. |
 | `tests/launchd-reload/` | The shared wait-then-bootstrap launchd helper. |
 | `tests/le-verify-clean/` | Black-box tests for dot_local/bin/executable_le-verify-clean. |
 | `tests/lead-turn-end/` | Where the lead's turn-end Stop hook is registered, and which sessions the script skips. |
@@ -150,7 +150,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/plane-sync/` | `plane-sync`, against fake Plane, `gh` and TickTick: the engine and its runs, the TickTick adapter, personal-only isolation, read-only upstream, the log probe, the timer gate and the `schedule-approvals.yaml` reader. |
 | `tests/pnpm-store/` | pnpm's store directory on the Workshop volume. |
 | `tests/pr-body-check/` | The Plane key gate in `pr-body-check` (personal profile only) and the run without a coordinator checkout. |
-| `tests/pr-open/` | Black-box test for dot_local/bin/executable_pr-open. |
+| `tests/pr-open/` | Black-box test for dot_local/bin/executable_pr-open.tmpl. |
 | `tests/pr-record/` | The release-bump descriptions carry no agent bookkeeping, `pr-record` fills the PR record, and the reviewer brief reaches both desktop profiles. |
 | `tests/pr-redact/` | Black-box test for dot_local/bin/executable_pr-redact. |
 | `tests/pr-thread-reply/` | `pr-thread-reply` checks, posts and verifies comments and resolves eligible bot threads. |
