@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { harnessOfInstance, loadSeatModels, modelOf } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
+import { loadSeatModels, modelOf } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import type { Reviewer } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import { runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import { appendWorkflowRow, makeAskOwner, workflowLogPath } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
@@ -152,8 +152,7 @@ workflow("vouch", {
     const sent = yield* Effect.all(seats.map((seat) => Effect.gen(function* () {
       const review = (name: string) => agent.try(name, {
         project: p.project, model: modelOf(seat), title: "Vouch " + seat.name + ": " + p.name,
-        // In plan mode Claude asks a person before it uses a connected tool that is not marked read-only, and nobody answers. For Claude only the brief says to write nothing.
-        interactionMode: harnessOfInstance(seat.instanceId) === "claude" ? "default" : "plan", timeout: "20 minutes", returns: ReplySchema, brief: brief(seat, p, file, receipt),
+        interactionMode: "plan", timeout: "20 minutes", returns: ReplySchema, brief: brief(seat, p, file, receipt),
       });
       const first = yield* review("review-" + seat.name);
       // A prefix, not a suffix: reviewers named x and x-retry may both be configured.
