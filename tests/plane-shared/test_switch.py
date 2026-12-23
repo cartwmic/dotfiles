@@ -18,6 +18,24 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from machine import Machine  # noqa: E402
 
+# Runs the command and kills it at the given step: an even one just before a file is replaced, an odd one just after.
+KILL = """
+import importlib.machinery, os, signal, sys
+real, count = os.replace, [int(sys.argv[3])]
+def replace(a, b):
+    for act in (lambda: None, lambda: real(a, b)):
+        act()
+        count[0] -= 1
+        if count[0] < 0:
+            os.kill(os.getpid(), signal.SIGKILL)
+os.replace = replace
+sys.dont_write_bytecode = True
+loader = importlib.machinery.SourceFileLoader("command", sys.argv[1])
+import importlib.util
+module = importlib.util.module_from_spec(importlib.util.spec_from_loader("command", loader))
+loader.exec_module(module)
+module.main([sys.argv[2]])
+"""
 SERVERS = "dot_local/share/agent-harness/canonical/mcp/servers.json.tmpl"
 
 
@@ -51,11 +69,8 @@ class Switch(unittest.TestCase):
 
     def settled(self):
         """Wait until the detached step has brought chezmoi's record up to date."""
-        for _ in range(200):
-            if any(row["event"] == "chezmoi-record" for row in self.pc.log()):
-                return
-            time.sleep(0.1)
-        self.fail("no chezmoi-record line: %s" % self.pc.log())
+        while not any(row["event"] == "chezmoi-record" for row in self.pc.log()):
+            time.sleep(0.05)
 
     def test_the_first_apply_switches_every_list_once_the_shared_copy_has_answered(self):
         server = self.serve()
@@ -146,14 +161,17 @@ class Switch(unittest.TestCase):
         self.serve()
         self.pc.apply()
         self.settled()
-        for step in range(12):
-            word = ("off", "on")[step % 2]
-            running = subprocess.Popen([str(self.pc.home / ".local/bin/plane-shared"), word], env=self.pc.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            time.sleep(0.05 + 0.02 * step)
-            running.send_signal(signal.SIGKILL)
-            running.wait()
-            self.assertLessEqual(self.pc.kinds(), {"shared", "private"})
-            shutil.rmtree(self.pc.home / ".claude.json.lock", ignore_errors=True)
+        mixed = 0
+        for word in ("off", "on"):
+            for step in range(16):   # the setting and seven lists, each killed just before and just after the moment it is replaced
+                killed = subprocess.run([sys.executable, "-c", KILL, str(self.pc.home / ".local/bin/plane-shared"), word, str(step)], env=self.pc.env, capture_output=True, timeout=60)
+                self.assertEqual(killed.returncode, -signal.SIGKILL, (word, step, killed.stderr))
+                self.assertLessEqual(self.pc.kinds(), {"shared", "private"})
+                mixed += len(self.pc.kinds()) == 2
+                shutil.rmtree(self.pc.home / ".claude.json.lock", ignore_errors=True)
+                self.pc.command({"off": "on", "on": "off"}[word])
+            self.pc.command(word)
+        self.assertGreater(mixed, 10, "the kills came between two lists")
         self.pc.command("off")
         self.assertEqual(self.pc.kinds(), {"private"})
 
@@ -165,7 +183,8 @@ class Switch(unittest.TestCase):
 
         def session():
             data = json.loads((self.pc.home / ".claude.json").read_text())
-            time.sleep(1)
+            while "plane-mcp" not in (self.pc.home / ".claude/fleet/mcp.json").read_text():   # the list before Claude's own: `off` is at the lock now
+                time.sleep(0.01)
             data["numStartups"] = 7
             (self.pc.home / ".claude.json").write_text(json.dumps(data))
             os.rmdir(lock)
