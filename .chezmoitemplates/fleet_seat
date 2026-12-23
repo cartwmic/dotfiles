@@ -113,8 +113,8 @@
 {{- /* Every seat file tells its session which seat it is: COORDINATOR_SEAT=<seat> in `env`. Claude Code puts a settings `env` into the session's process environment, so a hook sees it from SessionStart on (checked: tests/t3-hub/test_seat_env_binary.py runs the installed binary). The coordinator repo's rules hook reads it instead of asking T3 for the thread's parent, which timed out for 62.6% of sessions (they were told "unknown"). The coordinator's own session gets the same name from `coordinator t3 setup`, which never takes `env` from this file; the line is here so every seat file names its seat. */ -}}
 {{- $_ := set $seatFile "env" (dict "COORDINATOR_SEAT" .seat) -}}
 {{- if $guards -}}{{- $_ := set $seatFile "hooks" (dict "PreToolUse" $guards) -}}{{- end -}}
-{{- /* Builder only: a Stop hook that refuses to stop while a run-and-wake or kgate job this thread started still runs (hooks/stop_running_jobs.py; Retro proposal 12, playbook rule 19e13f7b). It fails open: a missing script or python3 allows the stop. */ -}}
-{{- if eq .seat "builder" -}}
+{{- /* Builder on the work profile only: a Stop hook that refuses to stop while a run-and-wake or kgate job this thread started still runs (hooks/stop_running_jobs.py; Retro proposal 12, playbook rule 19e13f7b). It fails open: a missing script or python3 allows the stop. */ -}}
+{{- if and (eq .seat "builder") (eq .ctx.profile "axon-work-computer") -}}
 {{-   $_ := set $seatFile "hooks" (dict "Stop" (list (dict "hooks" (list (dict "type" "command" "command" `g="$HOME/.local/share/agent-harness/hooks/stop_running_jobs.py"; [ -r "$g" ] || exit 0; python3 "$g"; [ $? -eq 2 ] && exit 2; exit 0`))))) -}}
 {{- end -}}
 {{- /* The lead's turn-end Stop hook (hooks/lead_turn_end.py, `coordinator t3 turn-end`) has no entry here. It is registered once in the user-level settings.json (dot_claude/modify_settings.json.tmpl), which every T3 provider instance reads: a lead thread on the default claudeAgent instance, which has no seat file, never ran it from this file. A copy here would run next to it on seat-lead. */ -}}

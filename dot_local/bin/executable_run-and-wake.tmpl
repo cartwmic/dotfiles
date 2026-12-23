@@ -827,7 +827,7 @@ def sweep_quietly(wait=0.0):
 
 
 def wait_command(job):
-    """The no-poll wait the builder Stop hook names for a run-and-wake job (run_and_wake_wait_hint in dot_local/share/agent-harness/hooks/stop_running_jobs.py).
+    """The no-poll wait{{ if ne .profile "personal" }} the builder Stop hook names{{ end }} for a run-and-wake job (run_and_wake_wait_hint in dot_local/share/agent-harness/hooks/stop_running_jobs.py).
     tests/run-and-wake checks that the two agree."""
     return "%s %s %s" % (NAME, WAIT, job)
 
@@ -984,7 +984,11 @@ def main(argv):
     else:
         say("ERROR", f"job {job} could not start: {started[7:] or 'unknown'}; output {output}")
     if thread and started.startswith("pid "):
+{{- if eq .profile "personal" }}
+        say("INFO", f"when it ends, T3 thread {thread} gets one message tagged [{NAME} k:{job}]. You can end your turn, or wait with `{wait_command(job)}` in Bash (run_in_background), then t3_background_wait; it prints the result and the message is then not sent.")
+{{- else }}
         say("INFO", f"when it ends, T3 thread {thread} gets one message tagged [{NAME} k:{job}]. Builders: wait with `{wait_command(job)}` in Bash (run_in_background), then t3_background_wait; it prints the result and the message is then not sent. The Stop hook refuses to stop while the job runs. Other seats can end the turn.")
+{{- end }}
     elif thread:
         say("INFO", f"when it ends, T3 thread {thread} gets one message tagged [{NAME} k:{job}]; you can end your turn")
     else:

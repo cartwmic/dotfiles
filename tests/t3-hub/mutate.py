@@ -128,7 +128,7 @@ MUTATIONS = [
     ("fleet: the homelab hook allows a call when unsure", 'python3 -I "$g"; [ $? -eq 0 ] || exit 2', 'python3 -I "$g"; exit 0', F),
     ("fleet: a kept skill that clashes with a bundled one renders", "{{- range $name := $bundledOff -}}{{- if has $name $keep -}}{{ fail",
      "{{- range $name := $bundledOff -}}{{- if false -}}{{ fail", F),
-    ("fleet: the builder has no Stop hook", '{{- if eq .seat "builder" -}}\n{{-   $_ := set $seatFile "hooks"', '{{- if false -}}\n{{-   $_ := set $seatFile "hooks"', F),
+    ("fleet: the builder has no Stop hook", '{{- if and (eq .seat "builder") (eq .ctx.profile "axon-work-computer") -}}\n{{-   $_ := set $seatFile "hooks"', '{{- if false -}}\n{{-   $_ := set $seatFile "hooks"', F),
     ("fleet: the builder does not keep the review skills", '"research-method", "reviewing-prs", "statechart", "systematic-debugging", "triaging-automated-review"]',
      '"research-method", "statechart", "systematic-debugging"]', S),
     # link-and-refresh run script and the refresh script

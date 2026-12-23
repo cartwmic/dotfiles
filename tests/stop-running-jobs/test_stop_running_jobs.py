@@ -1,4 +1,4 @@
-"""The builder seat's Stop hook (dot_local/share/agent-harness/hooks/stop_running_jobs.py) and its place in the seat file.
+"""The count of a thread's running jobs (dot_local/share/agent-harness/hooks/stop_running_jobs.py), and its refusal as the Stop hook of the work profile's builder seat file.
 
 The hook runs as a process, the way Claude Code runs it, against throwaway run-and-wake and kgate state folders and real child
 processes. A job is "running" only while its process is. The seat-file tests render the template through real chezmoi.
@@ -262,7 +262,7 @@ class CrashTest(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("chezmoi"), "chezmoi needed")
 class SeatFileTest(unittest.TestCase):
-    """Only the builder's seat file carries this Stop hook (the lead's own, lead_turn_end.py, is in the global settings, tested in tests/lead-turn-end); it runs the script and passes its exit 2 through; it fails open."""
+    """Only the work profile's builder seat file carries this Stop hook (the lead's own, lead_turn_end.py, is in the global settings, tested in tests/lead-turn-end); it runs the script and passes its exit 2 through; it fails open."""
 
     @staticmethod
     def render(seat, profile):
@@ -275,14 +275,14 @@ class SeatFileTest(unittest.TestCase):
         assert r.returncode == 0, r.stderr
         return json.loads(r.stdout)
 
-    def test_only_the_builder_seat_has_this_stop_hook_on_both_profiles(self):
+    def test_only_the_work_profiles_builder_seat_has_this_stop_hook(self):
         for profile in ("personal", "axon-work-computer"):
             seats = ("builder", "lead", "reviewer", "scout", "coordinator")
             for seat in seats + (("planner",) if profile == "axon-work-computer" else ()):
                 hooks = self.render(seat, profile).get("hooks")
                 if seat == "lead":
                     self.assertNotIn("stop_running_jobs.py", json.dumps(hooks))   # the lead's own Stop hook, lead_turn_end.py, is in the global settings, not in its seat file
-                elif seat == "builder":
+                elif seat == "builder" and profile == "axon-work-computer":
                     self.assertEqual(list(hooks), ["Stop"], (profile, seat))
                     self.assertEqual(len(hooks["Stop"]), 1)
                     self.assertIn("stop_running_jobs.py", hooks["Stop"][0]["hooks"][0]["command"])
@@ -292,7 +292,7 @@ class SeatFileTest(unittest.TestCase):
                     self.assertIsNone(hooks, (profile, seat))
 
     def test_the_command_passes_exit_2_through_and_fails_open(self):
-        command = self.render("builder", "personal")["hooks"]["Stop"][0]["hooks"][0]["command"]
+        command = self.render("builder", "axon-work-computer")["hooks"]["Stop"][0]["hooks"][0]["command"]
         with tempfile.TemporaryDirectory() as home:
             def run(thread=None):
                 env = {**os.environ, "HOME": home, "RUN_AND_WAKE_STATE": home + "/rw", "KGATE_STATE": home + "/kg"}

@@ -59,8 +59,8 @@ Scout keeps Bash for searches and must follow its read-only brief. Personal
 scouts also deny questions and push notifications. A tool class with `except`
 blocks its whole MCP server but that one tool: Claude Code gets it as a
 PreToolUse hook, and `scripts/rules.py check` compares the hook's matcher and
-settings and runs its command. Builder keeps the running
-jobs stop hook. Homelab chat keeps its own allowlist. Lead turn-end runs
+settings and runs its command. Work's builder keeps the
+running jobs stop hook. Homelab chat keeps its own allowlist. Lead turn-end runs
 from the global settings.
 
 `lead_jobs` names the scheduled jobs that run as a lead. `stewards.ts` runs every other

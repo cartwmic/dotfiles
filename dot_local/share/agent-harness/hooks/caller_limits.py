@@ -2,7 +2,6 @@
 
     caller_limits.py --harness claude|antigravity   before every tool call (PreToolUse); the call is on stdin
     caller_limits.py --remind                       after a thread's history was shortened (SessionStart, `compact`): prints its role lines
-    caller_limits.py --is-building-helper          exit 0 when the thread's first message has the line `Seat: Builder`: only then does the Stop hook hold it while its jobs run
     caller_limits.py --check-record                 can this T3 version's record still be read? Exit 1 and the reason when not (t3_pin_check.py runs it)
 
 T3 puts the thread's id in T3CODE_THREAD_ID; a helper inside the session and a `claude -p` it starts carry the same id, so they have the same limits.
@@ -255,20 +254,15 @@ def answer(harness, kind, why, raw):
     return json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny" if why else "allow", "permissionDecisionReason": why or "on the homelab chat's list"}})
 
 
-def role(thread_id):
-    """The thread's first message, and the seat it names near its top or ''."""
+def remind(thread_id):
+    """The top of the thread's first message, which names its seat and its files, or '' for a thread that names no seat."""
     seats = seat_reader()
     db = open_record()
     try:
         brief = seats.Seats(db).thread(thread_id).brief
     finally:
         db.close()
-    return brief, next(filter(None, map(seats.named_seat, brief[:BRIEF_TOP].splitlines())), "")
-
-
-def remind(thread_id):
-    """The top of the thread's first message, which names its seat and its files, or '' for a thread that names no seat."""
-    brief, name = role(thread_id)
+    name = next(filter(None, map(seats.named_seat, brief[:BRIEF_TOP].splitlines())), "")
     if not name:
         return ""
     lines = [line.strip()[:BRIEF_TOP] for line in brief.splitlines() if line.strip()][:3]
@@ -306,11 +300,6 @@ def main(argv):
             except Exception as err:
                 log("no-reminder", thread=thread_id, reason=type(err).__name__)
         return 0
-    if argv == ["--is-building-helper"]:
-        try:
-            return int(role(thread_id)[1] != "builder")
-        except Exception:
-            return 1  # nobody is held because the record cannot be read
     harness = argv[1]
     load("guard_deadline").arm("caller check", DEADLINE_S)
     kind = NORMAL

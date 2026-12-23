@@ -1,5 +1,5 @@
 """Claude's rendered settings without what every render adds, for a suite that is about something else. Each entry has its own suite: tests/README.md."""
-HOOKS = ("refuse_pattern_kill.py", "shartifact_vouch_gate.py", "browse_only_hook.py", "t3_text_gate.py", "caller_limits.py", "lead_turn_end.py", "bin/agent-check", "stop_running_jobs.py")
+HOOKS = ("refuse_pattern_kill.py", "shartifact_vouch_gate.py", "browse_only_hook.py", "t3_text_gate.py", "caller_limits.py", "lead_turn_end.py", "bin/agent-check")
 ADVISOR = "CLAUDE_CODE_DISABLE_ADVISOR_TOOL"
 
 
