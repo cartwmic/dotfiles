@@ -485,8 +485,8 @@ class LinuxPoolsTest(unittest.TestCase):
         spec.loader.exec_module(reuse)
         self.assertEqual([j for j in reuse.REQUIRED_JOBS if j.startswith("linux-")], [f"linux-{n}" for n in range(1, mod.LINUX_LEGS + 1)])
         readme = (REPO / "README.md").read_text()
-        self.assertIn(f" {mod.LINUX_LEGS} Linux and four macOS runners", readme)
-        self.assertIn(f"all {mod.LINUX_LEGS + 4} runners passed", readme)
+        self.assertIn(f" {mod.LINUX_LEGS} Linux runners and one macOS runner", readme)
+        self.assertIn(f"all {mod.LINUX_LEGS + 1} runners passed", readme)
         for path in (CI_LINUX, REPO / ".github/workflows/ci.yml"):   # a leg written as N/M: `5/11)`
             code = "\n".join(line for line in path.read_text().splitlines() if not line.lstrip().startswith("#"))
             for leg, count in re.findall(r"(?<![\w/.])(\d+)/(\d+)(?![\w/.])", code):
