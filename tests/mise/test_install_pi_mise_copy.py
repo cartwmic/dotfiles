@@ -31,7 +31,6 @@ esac
 case "$1" in
   uninstall) rm -f "$T/mise-pi" "$T/bin/pi"; exit 0 ;;
   reshim) exit 0 ;;
-  run) exit 0 ;;   # apply-pi-patches
 esac
 exit 91
 """

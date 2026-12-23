@@ -302,7 +302,7 @@ class TestChanged(unittest.TestCase):
         self.assertFalse([f for f in suites if f.startswith("-") or f.isdigit()], "a flag or its number read as a folder")
         self.assertEqual(suites["tests/pi-mcp-lazy"], "--split 2 tests/pi-mcp-lazy")   # in the pool, with the others
         self.assertEqual(apart["dot_pi/private_agent/extensions/axon-playbook"], "node or bun tests")
-        self.assertEqual(apart["tests/pi-patches"], "node or bun tests")
+        self.assertEqual(apart["tests/node-no-leak"], "node or bun tests")
         self.assertEqual(set(suites) & set(apart), set())
 
 
