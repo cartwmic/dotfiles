@@ -234,8 +234,8 @@ class TestShape(Case):
         self.fails("agents[steward-retro].name: duplicate")
 
     def test_duplicate_brain(self):
-        self.agent("steward-retro")["brain"] = "thread:steward-x-list"
-        self.fails("agents[steward-retro].brain: duplicate of steward-x-list")
+        self.agent("steward-retro")["brain"] = "thread:steward-token-efficiency"
+        self.fails("agents[steward-retro].brain: duplicate of steward-token-efficiency")
 
     def test_bad_brain_prefix(self):
         self.agent("steward-retro")["brain"] = "vm:steward-retro"
@@ -268,8 +268,8 @@ class TestShape(Case):
         self.fails("approval_row: 'steward-retro-x' is not a row in schedule-approvals.yaml")
 
     def test_duplicate_trigger(self):
-        self.agent("steward-retro")["triggers"].append(copy.deepcopy(self.agent("steward-x-list")["triggers"][0]))
-        self.fails("duplicate of steward-x-list")
+        self.agent("steward-retro")["triggers"].append(copy.deepcopy(self.agent("steward-token-efficiency")["triggers"][0]))
+        self.fails("duplicate of steward-token-efficiency")
 
     def test_schedule_differs_from_the_approval_row(self):
         self.agent("steward-retro")["triggers"][0]["schedule"] = "daily 03:00"
@@ -363,9 +363,9 @@ class TestCoverage(Case):
         self.assertIn("stewards.ts spec steward-retro: no row has trigger workflow:steward-retro", out)
 
     def test_a_spec_trigger_on_the_wrong_row(self):
-        t = self.agent("steward-x-list")["triggers"].pop()  # steward-x-list-audit
+        t = self.agent("steward-board-grooming")["triggers"].pop()  # steward-board-gaps
         self.agent("steward-retro")["triggers"].append(t)
-        self.fails("agents[steward-retro].brain: spec steward-x-list-audit has threadKey steward-x-list")
+        self.fails("agents[steward-retro].brain: spec steward-board-gaps has threadKey steward-board-grooming")
 
     def test_a_ghost_workflow_trigger(self):
         self.agent("steward-retro")["triggers"].append({"trigger": "workflow:steward-ghost", "schedule": "daily 01:00", "approval_row": "steward-retro"})
@@ -490,11 +490,11 @@ class TestThreadsFile(Case):
         return p
 
     def test_the_known_keys_pass(self):
-        code, out = self.cli(threads=self.write(["steward-board-grooming", "steward-x-list", "steward-token-efficiency", "steward-retro"]))
+        code, out = self.cli(threads=self.write(["steward-board-grooming", "steward-token-efficiency", "steward-retro"]))
         self.assertEqual(code, 0, out)
 
     def test_an_orphan_key_fails(self):
-        self.fails("steward-threads.json key steward-extra: no row has brain thread:steward-extra", threads=self.write(["steward-x-list", "steward-extra"]))
+        self.fails("steward-threads.json key steward-extra: no row has brain thread:steward-extra", threads=self.write(["steward-token-efficiency", "steward-extra"]))
 
     def test_bad_json_is_bad_input(self):
         p = self.tmp / "t.json"

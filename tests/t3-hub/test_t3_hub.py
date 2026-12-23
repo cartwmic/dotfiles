@@ -92,8 +92,9 @@ def seat_instances(home):
 
 
 def with_window(data):
-    """data with each instance's autoCompactWindow added to its config (appended last, the way the script does) and idleCompaction set."""
+    """data with each instance's autoCompactWindow added to its config (appended last, the way the script does), idleCompaction set and Opus 5.6 as the default model."""
     out = json.loads(json.dumps(data))
+    out["defaultModelSelection"]["model"] = "claude-opus-5-6"
     for i, w in WINDOWS.items():
         if isinstance(out.get("providerInstances", {}).get(i), dict):
             out["providerInstances"][i]["config"] = {**out["providerInstances"][i].get("config", {}), "autoCompactWindow": w}
@@ -511,6 +512,16 @@ class LinuxSettingsTest(unittest.TestCase):
         off = json.loads(FIXTURE)
         off["workflowsEnabled"] = False
         self.assertIs(json.loads(run_script(script, json.dumps(off)))["workflowsEnabled"], True)
+
+    def test_a_new_thread_starts_on_opus_5_6_unless_another_model_was_picked_in_t3(self):
+        script, _ = self.render()
+        self.assertEqual(json.loads(run_script(script, FIXTURE))["defaultModelSelection"], {"instanceId": "claudeAgent", "model": "claude-opus-5-6"})
+        for picked in ({"instanceId": "codex", "model": "gpt-6"}, {"instanceId": "claudeAgent", "model": "claude-sonnet-5-5"}, {"instanceId": "claude-hub", "model": "claude-opus-5-5"}, None):
+            doc = json.loads(FIXTURE)
+            doc.pop("defaultModelSelection")
+            if picked:
+                doc["defaultModelSelection"] = picked
+            self.assertEqual(json.loads(run_script(script, json.dumps(doc))).get("defaultModelSelection"), picked)
 
     def reordered(self, script, **edit):
         """The script's own output as T3 would rewrite it: other key order and indent, same data. edit sets top-level keys first."""
@@ -1232,6 +1243,8 @@ collapses {"a":1,"a":2} to {"a":2,...} and the first
         script = re.sub(r'"autoCompactWindow":"\d+"', '"autoCompactWindow":""', script)
         # and the judge instance (claude-judge, personal Linux): the head wants it, the merge base does not yet
         script = re.sub(r'"claude-judge":\{"config":\{"launchArgs":"[^"]*"\},"displayName":"Claude \(judge\)","driver":"claudeAgent","enabled":true\},', "", script)
+        # and T3's own default model, Opus 5.6 since 2026-12-23 (LinuxSettingsTest pins the line's result)
+        script = re.sub(r'\n  \| if \.defaultModelSelection\? == \{instanceId: "claudeAgent", model: "claude-opus-5-5"\} then \.defaultModelSelection\.model = "claude-opus-5-6" else \. end', "", script)
         # The retired planner remains owned so stale instances are removed.
         def without_planner(match):
             entries = json.loads(match.group(1))
@@ -1245,6 +1258,8 @@ collapses {"a":1,"a":2} to {"a":2,...} and the first
         try:
             out = json.loads(done.stdout)
             out.pop("workflowsEnabled", None)
+            if out.get("defaultModelSelection") == {"instanceId": "claudeAgent", "model": "claude-opus-5-6"}:  # the merge base leaves Opus 5.5 there
+                out["defaultModelSelection"]["model"] = "claude-opus-5-5"
             if isinstance(out.get("providerInstances"), dict):
                 out["providerInstances"].pop("seat-planner", None)
                 out["providerInstances"].pop("pi-lead", None)  # the merge base still writes the retired instance

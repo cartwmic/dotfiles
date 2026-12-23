@@ -46,9 +46,9 @@ A stop file holds a run: while ~/.local/state/dotfiles-apply/stop exists (its te
 Create it to hold an apply that a tool is about to make; remove it to let runs go on.
 
 Every run, a refused one too, appends one JSON line to ~/.local/state/dotfiles-apply/log.jsonl: ts, duration_ms, action "apply", outcome, exit,
-asked (the sha it was given or the checkout's base), commit (the tested commit), run (the CI run that tested it, or "kgate receipts of #N, #M" for a curated apply), curated, prs, paths (what was applied), requested (the paths named),
+asked (the sha it was given or the checkout's base), commit (the tested commit), run (the CI run that tested it, or "kgate receipts of #N, #M" for a curated apply), curated, prs, paths (what was applied), scripts (what a script said that this run started for a named or current file), requested (the paths named),
 left (the paths --leave-pending named), open_runs (the ids of the open runs it stopped on), allowed_runs (the ids of open runs overridden with --allow-open-run),
-whole, dry_run, caller (the T3, Codex or Claude session id when the environment gives one) and reason. Outcomes: applied, nothing-to-do, dry-run; wrong usage: usage (exit 2);
+whole, dry_run, caller (the T3, Codex or Claude session id when the environment gives one) and reason. Outcomes: applied, nothing-to-do (no file to apply; `scripts` says when a script still did something), dry-run; wrong usage: usage (exit 2);
 refused: untested, source-not-main, profile, hooks, stopped, source-dirty, source-not-behind, other-pending, open-runs; failed: gate-error, failed, held, still-pending, t3-error. "Was this applied from a tested
 commit" is `grep '"outcome": "applied"'`; applies and refusals per day are counts of that file.
 
@@ -339,7 +339,8 @@ NEEDED_SCRIPTS = (
     ("90_codex_hook_trust.sh", (".codex",)),   # Codex skips a hook whose definition changed until it is trusted again
     ("95_plane_shared.sh", (".local/bin/plane-shared", ".local/bin/plane-mcp", ".local/share/plane-shared")),   # turns on the one shared copy of the Plane tools
     ("98_check_files_systemd.sh", (            # starts the ten-minute look at the files of the safety checks
-        ".local/share/agent-harness/hooks/check_files_watch.py", ".config/systemd/user/check-files.service", ".config/systemd/user/check-files.timer")),
+        ".local/share/agent-harness/hooks/check_files_watch.py", ".config/systemd/user/check-files.service", ".config/systemd/user/check-files.timer",
+        ".config/agent-harness/schedule-approvals.yaml")),   # its row switches the look on and off
 )
 
 
@@ -365,14 +366,17 @@ def normalize(path, home):
 
 def run_needed_scripts(named, applied, home):
     """Run each of NEEDED_SCRIPTS whose files are among these paths, or under a named directory; a script that fails fails this run. `named` counts too, not only what
-    was pending: an earlier run may have put the files there and then failed at the script."""
+    was pending: an earlier run may have put the files there and then failed at the script. Prints and returns what they said."""
     def under(path, top):
         return (path + os.sep).startswith(top + os.sep)
+    said = []
     for script, files in NEEDED_SCRIPTS:
         script, files = os.path.join(home, script), [os.path.join(home, name) for name in files]
         if any(under(path, name) for name in files for path in [*named, *applied]) or any(under(name, path) for name in files for path in named):
             if always_runs(script):   # not on a machine that does not have the script
-                chezmoi("apply", "--include=scripts", script)
+                said += chezmoi("apply", "--include=scripts", script).stdout.splitlines()
+    print("".join(line + "\n" for line in said), end="")
+    return said
 
 
 def apply_paths(named, entries, home, leave=(), guard=None):
@@ -460,13 +464,16 @@ def apply(args, record, home, source, argv):
 
     applied = apply_whole(entries, guard) if record["whole"] else apply_paths(named, entries, home, leave, guard)
     record["paths"] = [path.replace(home, "~", 1) if path.startswith(home + os.sep) else path for path in applied]
+    said = []
     if not record["whole"]:
-        run_needed_scripts(named, applied, home)
+        said = run_needed_scripts(named, applied, home)
     elif not applied:   # with something pending, dotfiles-update has just run every script itself
-        run_needed_scripts([home], [], home)
+        said = run_needed_scripts([home], [], home)
+    if said:
+        record["scripts"] = said
     if not applied:
         record["outcome"] = "nothing-to-do"
-        print("dotfiles-apply: nothing to do: tested commit %s (%s) is in place and everything asked for is already current" % (commit[:12], run))
+        print("dotfiles-apply: " + ("no file to apply, and a script ran (see above)" if said else "nothing to do") + ": tested commit %s (%s) is in place and everything asked for is already current" % (commit[:12], run))
         return 0
     left = [path for _, path in pending() if record["whole"] or path in applied]
     if left:
