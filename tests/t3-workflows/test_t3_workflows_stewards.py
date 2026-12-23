@@ -1123,12 +1123,12 @@ class SeatModelsFile(unittest.TestCase):
         self.assertEqual([r["name"] for r in reviewers], ["opus", "neon"])
         for r in reviewers:
             self.assert_selection(f"reviewers.{r['name']}", r)
-        self.assertEqual((reviewers[0]["model"], reviewers[0]["options"]), ("claude-opus-5-5", [{"id": "effort", "value": "medium"}]))
+        self.assertEqual((reviewers[0]["model"], reviewers[0]["options"]), ("claude-opus-5-6", [{"id": "effort", "value": "medium"}]))
         self.assertEqual((reviewers[1]["model"], reviewers[1]["options"]), ("gemini-4-neon", [{"id": "thought_level", "value": "medium"}]))
 
     def test_seats_follow_the_seat_table(self):
         m = self.models
-        self.assertEqual((m["coordinator"]["instanceId"], m["coordinator"]["model"], m["coordinator"]["options"]), ("coordinator", "claude-opus-5-5", [{"id": "effort", "value": "medium"}]))
+        self.assertEqual((m["coordinator"]["instanceId"], m["coordinator"]["model"], m["coordinator"]["options"]), ("coordinator", "claude-opus-5-6", [{"id": "effort", "value": "medium"}]))
         self.assertNotIn("planner", m)
         self.assertEqual((m["lead"]["model"], m["lead"]["options"]), ("claude-sonnet-5-5", [{"id": "effort", "value": "high"}]))
         for seat in ("builder", "scout"):
