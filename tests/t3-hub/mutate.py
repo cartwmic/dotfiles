@@ -51,7 +51,7 @@ MUTATIONS = [
      'if false; then\n  log_apply unchanged', T),
     ("work: the output is compact, not pretty", 'pretty=$(printf %s "$out" | jq . 2>/dev/null) || pretty=$out', "pretty=$out", T),
     ("work: a trailing newline is always added", 'if [ "$(tail -c 1 "$spool" | wc -l)" -eq 1 ]; then', "if true; then", T),
-    ("work: the work window literal differs from personal", 'AUTO_COMPACT_WINDOWS=\'{"claudeAgent":"300000","coordinator":"200000"}\'\nIDLE_COMPACTION=\'beforeCacheExpires\'\n\n#',
+    ("work: the work window literal changes", 'AUTO_COMPACT_WINDOWS=\'{"claudeAgent":"300000","coordinator":"200000"}\'\nIDLE_COMPACTION=\'beforeCacheExpires\'\n\n#',
      'AUTO_COMPACT_WINDOWS=\'{"claudeAgent":"250000","coordinator":"200000"}\'\nIDLE_COMPACTION=\'beforeCacheExpires\'\n\n#', T),
     # personal mode: owned instances, codex, names, usage
     ("personal: an owned id dropped from WANT is kept", "def upsert($id): if $want[$id] then .[$id] = $want[$id] else del(.[$id]) end;",
@@ -88,8 +88,8 @@ MUTATIONS = [
     ("personal: the input's trailing newline is dropped", "\") printf '\\n' ;;", "\") ;;", T),
     ("personal: a non-object input is not passed through", "if ! printf %s \"$input\" | jq -e 'type == \"object\"'", "if false && printf %s \"$input\" | jq -e 'type == \"object\"'", T),
     # personal mode: the seat instances table
-    ("seats: the reviewer window is 200000", '(dict "id" "reviewer" "window" "300000"', '(dict "id" "reviewer" "window" "200000"', T),
-    ("seats: the lead keeps the advisor", '(dict "id" "lead" "window" "200000" "advisor" false', '(dict "id" "lead" "window" "200000" "advisor" true', T),
+    ("seats: the reviewer window is 200000", '(dict "id" "reviewer" "window" "500000"', '(dict "id" "reviewer" "window" "200000"', T),
+    ("seats: the lead keeps the advisor", '(dict "id" "lead" "window" "500000" "advisor" false', '(dict "id" "lead" "window" "500000" "advisor" true', T),
     ("seats: the reviewer loses the 5-minute cache", '"cache5m" true', '"cache5x" true', T),
     ("seats: the reviewer's helpers run on Haiku", '"cache5m" true "mcp" "mcp")', '"cache5m" true "subagent" true "mcp" "mcp")', T),
     ("seats: the scout gets the shared MCP file", '"mcp" "mcp-scout"', '"mcp" "mcp"', T),
@@ -103,8 +103,8 @@ MUTATIONS = [
      '{{- if (not (includeTemplate "container" . | fromJson).enabled) }}\n{{- $want = set $want "pi"', T),
     ("seats: the homelab chat seat is written on the Mac", '{{- if eq .chezmoi.os "linux" }}\n{{- /* seat-homelab-chat', "{{- if true }}\n{{- /* seat-homelab-chat", T),
     ("seats: the homelab chat seat keeps the advisor",
-     '"environment" (list (dict "name" "CLAUDE_CODE_DISABLE_ADVISOR_TOOL" "value" "1" "sensitive" false) $fizzy)\n      "config" (dict "autoCompactWindow" "200000"',
-     '"environment" (list $fizzy)\n      "config" (dict "autoCompactWindow" "200000"', T),
+     '"environment" (list (dict "name" "CLAUDE_CODE_DISABLE_ADVISOR_TOOL" "value" "1" "sensitive" false) $fizzy)\n      "config" (dict "autoCompactWindow" "500000"',
+     '"environment" (list $fizzy)\n      "config" (dict "autoCompactWindow" "500000"', T),
     # Codex config modify script
     ("codex: the caveman block is kept", 'stripped = block_re.sub("", existing)', "stripped = existing", C),
     ("codex: the hub block is written once per old block", "here = \"\" if hub_seen else HERE", "here = HERE", C),
