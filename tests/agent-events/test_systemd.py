@@ -239,8 +239,9 @@ class LoaderTest(unittest.TestCase):
     def test_the_script_changes_with_the_units_and_the_setting_so_chezmoi_reruns_it(self):
         base = render(LOADER, data=ON)[0].stdout
         self.assertNotEqual(base, render(LOADER)[0].stdout)
-        self.assertNotEqual(base, render(LOADER, data="agentEvents: {machine: other}")[0].stdout)
-        self.assertNotEqual(base, render(LOADER, data="agentEvents: {endpoint: 'http://a.example/v1/metrics'}")[0].stdout)
+        self.assertNotEqual(base, render(LOADER, data="agentEvents: {enabled: true, machine: other}")[0].stdout)   # enabled in each, so only the one setting differs
+        self.assertNotEqual(base, render(LOADER, data="agentEvents: {enabled: true, endpoint: 'http://a.example/v1/metrics'}")[0].stdout)
+        self.assertRegex(base, r'# setting: \{"enabled":true,.*"machine":"personal"\}\n')   # the service's hash alone also changes with both, so the lines above pass without this one
         self.assertEqual(subprocess.run(["sh", "-n"], input=base, text=True, capture_output=True).returncode, 0)
 
 

@@ -14,7 +14,7 @@ after a merge, the pin bump tools, and (in a later change) the container start s
      off, that is the newest run someone started on demand: a merge made after it is untested, and this
      command says `untested` unless the curated route below takes it.
      Curated: when no green run contains your change, it asks the gate once more (`--contains SHA --curated`). Main's head is deployed, on kgate receipts, when
-     every pull request merged since the newest green main commit has a green kgate receipt for its merged head (the receipt reader of agent-kit's soft gate). A green main run
+     every pull request merged since the newest green main commit has a green kgate receipt for its merged head. A green main run
      still wins. If a pull request has none, it refuses with today's message and names that pull request. A curated apply, and a refusal that names a pull request, leave a row in the measures
      file main-batch-run writes (`curated` true or false, the pull requests and receipts it relied on, `refused_pr`); the log line below carries `curated` and `prs`.
   2. It moves the chezmoi source checkout to the tested commit it was given, by fast-forward only, and to no other. A checkout with

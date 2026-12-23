@@ -21,21 +21,17 @@ Two things use it:
 
 ## The way back
 
-Revert the pull request that added this page. Once the revert is on main, run this once:
+In one pull request, revert first the one that took agent-kit out of the shared tools (it changed this page later, so the other revert would conflict), then the one that added this page. Once that is on main, run this once:
 
 ```sh
 dotfiles-update \
   --take-source ~/.config/systemd/user/agent-events.service \
-  --take-source ~/.config/systemd/user/agent-events.timer \
-  --take-source ~/.config/workflows/workflows.toml \
-  --take-source ~/.local/bin/workflows \
-  --take-source ~/.local/share/agent-kit/bin/workflows \
-  --take-source ~/.local/user_scripts/agent_kit_bump.py
+  --take-source ~/.config/systemd/user/agent-events.timer
 ```
 
 It brings the six files back and starts the timer. Pi numbers for the time in between may be missing.
 
-The flags are needed because `dotfiles-update` cannot tell that the retirement removed these files: it takes them for files you deleted, leaves them out, and runs no script, so the timer stays off.
+The four files chezmoi removed come back without a flag. The two timer files need one, because a setup script removed them, not chezmoi: `dotfiles-update` takes them for files you deleted, leaves them out, and runs no script, so the timer stays off.
 
 ## Turning the timer on again
 
