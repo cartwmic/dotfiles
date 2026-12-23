@@ -243,6 +243,9 @@ CANCELLED = "cancelled by kgate cancel"
 CLEANUP_RETRY_S = 60       # how long a client that gave up on a pod keeps trying to delete it (an API timeout or a lost ssh is transient); under `kgate cancel`'s default --wait of 120
 MUX_PERSIST_S = 120        # the ssh master outlives the longest gap between two calls of a job (the delete retries wait up to 30 s); close() ends it earlier
 INTERRUPT_COALESCE_S = 1   # signals this close together are one stop (see main()); under CANCEL_RESEND_S, so a stop asked again is never taken for the first
+{{- if eq .profile "personal" }}
+STREAM_TICK_S = 1          # how often the wait for CMD's output returns: Python can miss a stop that comes just before a wait until that wait ends, so none may be endless
+{{- end }}
 CANCEL_RESEND_S = 2        # how often `kgate cancel` sends its SIGTERM again until the client has ended
 CLEANUP_ATTEMPT_S = 30     # one delete attempt is cut off here, so a hung ssh or kubectl cannot outlast CLEANUP_RETRY_S
 CLEANUP_FIRST_DELAY, CLEANUP_MAX_DELAY = 2, 15   # seconds between delete attempts: 2, 4, 8, 15, 15, ...
@@ -2971,6 +2974,10 @@ class Job:
                         if time.time() >= deadline or not select.select([stream], [], [], deadline - time.time())[0]:
                             self.cut = True
                             break
+{{- if eq .profile "personal" }}
+                    elif not select.select([stream], [], [], STREAM_TICK_S)[0]:
+                        continue
+{{- end }}
                     chunk = stream.read(65536)
                     if not chunk:
                         break
