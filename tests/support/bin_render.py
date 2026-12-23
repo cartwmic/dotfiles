@@ -1,4 +1,4 @@
-"""A command of dot_local/bin that is a template, as a profile renders it, for tests that run the command.
+"""A command that is a template (in dot_local/bin, or in FOLDER), as a profile renders it, for tests that run the command.
 
     script = bin_render.script("issue-open", "personal")   # a runnable file, made once per process and removed when it ends
 
@@ -18,13 +18,14 @@ import source_slice  # noqa: E402
 import source_tree  # noqa: E402
 
 BIN = Path(__file__).resolve().parents[2] / "dot_local/bin"
+HARNESS_BIN = BIN.parent / "share/agent-harness/bin"
 WORK, PERSONAL = "axon-work-computer", "personal"
 _made = {}
 
 
-def text(name, profile):
-    """The text of ~/.local/bin/NAME on that profile. Empty: chezmoi does not install the command there."""
-    template = (BIN / ("executable_%s.tmpl" % name)).read_text(encoding="utf-8")
+def text(name, profile, folder=BIN):
+    """The text of the command NAME on that profile. Empty: chezmoi does not install the command there."""
+    template = (folder / ("executable_%s.tmpl" % name)).read_text(encoding="utf-8")
     done = subprocess.run(["chezmoi", "--source", str(source_slice.source_for(template)), "--config", os.devnull, "--config-format", "yaml", "execute-template",
                            "--override-data", json.dumps({"profile": profile})],
                           input=template, capture_output=True, text=True, timeout=60, env=source_tree.chezmoi_env(Path(tempfile.gettempdir())))
@@ -32,12 +33,12 @@ def text(name, profile):
     return done.stdout
 
 
-def script(name, profile):
+def script(name, profile, folder=BIN):
     if (name, profile) not in _made:
-        folder = Path(tempfile.mkdtemp(prefix="bin-render-"))
-        atexit.register(shutil.rmtree, folder, True)
-        path = folder / name
-        path.write_text(text(name, profile), encoding="utf-8")
+        out = Path(tempfile.mkdtemp(prefix="bin-render-"))
+        atexit.register(shutil.rmtree, out, True)
+        path = out / name
+        path.write_text(text(name, profile, folder), encoding="utf-8")
         path.chmod(0o755)
         _made[name, profile] = path
     return _made[name, profile]
