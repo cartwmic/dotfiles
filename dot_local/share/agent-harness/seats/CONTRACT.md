@@ -78,9 +78,11 @@ that removes the separate set-ups. A server applies the newest main when it
 restarts. The removed set-ups are `coordinator`, `claude-judge` and every
 `seat-*`.
 
-1. Copy `~/.config/agent-harness/seat-models.json`. With `seat-models set`,
-   point each row that names a removed set-up at `claudeAgent`. Keep model,
-   effort and label.
+1. Copy `~/.config/agent-harness/seat-models.json` and
+   `~/.t3/userdata/settings.json`. Keep both copies on that computer, readable
+   only by you and never in a repository: T3's settings can hold keys. With
+   `seat-models set`, point each row that names a removed set-up at
+   `claudeAgent`. Keep model, effort and label.
 2. Check the table with the reader of the change, from its checkout. The
    installed reader still accepts the old names.
 
@@ -101,9 +103,17 @@ restarts. The removed set-ups are `coordinator`, `claude-judge` and every
    names every separate set-up and settings file that is left.
 
 **Way back.** Before the merge: put the rows and threads back from the copy.
-After it: revert the change and apply. That writes the separate set-ups and
-their files again. Then put back rows and threads, and allow usage in T3 for
-each restored set-up. The revert leaves nothing that the older version does
+After it:
+
+1. Revert the change and apply. That writes the files again, and each `seat-*`
+   and `claude-judge` entry that the computer had. It does not write
+   `coordinator`: the older version only updates that entry, it never made it.
+2. Put `providerInstances.coordinator` back into `~/.t3/userdata/settings.json`
+   from the copy of step 1, and only that entry. Do it before its row and thread.
+3. Allow usage in T3 for the other restored set-ups; the `coordinator` entry
+   brings its own. Then put back rows and threads.
+
+The revert leaves nothing that the older version does
 not know: on a fresh server the `claudeAgent` entry stays, as T3 itself makes
 it, and the older version sets its window.
 

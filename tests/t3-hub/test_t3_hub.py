@@ -55,7 +55,7 @@ RETIRED_CLAUDE = {"seat-lead", "seat-builder", "seat-reviewer", "seat-computer",
                   "coordinator", "seat-scout", "seat-homelab-chat", "claude-judge"}
 RETIRED_LINUX = {"seat-lead-codex", "seat-builder-codex", "pi-lead"} | {
     f"{provider}-seat-{role}"
-    for provider in ("agy", "pi", "codex", "cursor")
+    for provider in ("agy", "pi", "codex")
     for role in ("lead", "builder", "reviewer", "scout", "computer", "planner")
 }
 # T3 interrupts a running session to deliver a message; Claude Code then reports a call it skipped as a user decline unless this variable is set (see the template header). Restated here on purpose.
@@ -1235,9 +1235,8 @@ collapses {"a":1,"a":2} to {"a":2,...} and the first
             marker = "\nset -eu\n"
             head_body = head[head.index(marker) + 1:]
             base_body = base_script[base_script.index(marker) + 1:]
-            # Retired instance ids stay owned only for removing stale settings.
-            expected = RETIRED_CLAUDE | (RETIRED_LINUX if os_name == "linux" else set())
-            self.assertEqual(set(self.owned_ids(head)), set(self.owned_ids(base_script)) | expected, os_name)
+            # Of the other apps' set-ups, an apply deletes only the ids that main already deleted.
+            self.assertEqual(set(self.owned_ids(head)), set(self.owned_ids(base_script)) | RETIRED_CLAUDE, os_name)
             drop_owned = lambda body: re.sub(r"(?m)^OWNED='.*'\n", "", body)
             self.assertEqual(self.without_retired_instances(drop_owned(head_body)), self.without_retired_instances(drop_owned(base_body)), os_name)
             r = self.run_personal_over_malformed(head)
@@ -2003,7 +2002,7 @@ class RetiredInstancesTest(unittest.TestCase):
                 client = render_template(REPO, "modify_client-settings.json.tmpl", os_name=os_name, container=container)
                 retired = RETIRED_CLAUDE | (RETIRED_LINUX if os_name == "linux" and not container else set())
                 old = {key: {"driver": "claudeAgent", "usageAccess": "allowed"} for key in retired}
-                foreign = {"seat-my-role", "pi-seat-extra", "agy-seat-coordinator", "cursor-seat-homelab-chat"}
+                foreign = {"seat-my-role", "pi-seat-extra", "agy-seat-coordinator", "cursor-seat-homelab-chat", "cursor-seat-lead"}
                 foreign.update(RETIRED_LINUX - retired)
                 data = json.loads(FIXTURE)
                 data["providerInstances"].update({key: {"driver": "pi"} for key in foreign})
