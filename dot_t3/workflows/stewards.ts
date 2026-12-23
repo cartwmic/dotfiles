@@ -15,7 +15,7 @@ import { scheduleApproval, scheduleApprovalNow, approvalSkipDetail, stewardHostn
 import { LOG_PATH, DAY_MS, DAILY_SLACK_MS, appendWorkflowLog, checkPath, runCommandResult, stewardCheckPath, runStewardCheck, lastLineOf, readLines, rowTime } from "../../.local/share/agent-harness/workflow_clients/scheduled-runtime.ts";
 import { deliverNotice } from "../../.local/share/agent-harness/workflow_clients/watchdog-scan.ts";
 import { approvalsPath } from "../../.local/share/agent-harness/workflow_clients/schedule-approval.ts";
-import { computersBrief, computersReport, helperBrief, linkedComputers, readingOf } from "../../.local/share/agent-harness/workflow_clients/look-back.ts";
+import { computersBrief, computersReport, helperBrief, linkedComputers, readingOf, readWithGitHub } from "../../.local/share/agent-harness/workflow_clients/look-back.ts";
 import type { HelperResult, LinkedComputer, Reading } from "../../.local/share/agent-harness/workflow_clients/look-back.ts";
 export { scheduleApproval };
 
@@ -157,8 +157,8 @@ interface RunReport {
   top: string;
   rest: string;
   finding: boolean;
-  // The Monday check: what `given` and `failed` say is counted once more when the model is done (withVerdicts).
-  replay?: { given: string[]; failed: string[] };
+  // The Monday check: `read` is the first line of `top`. What `given` and `failed` say is counted once more when the model is done (withVerdicts).
+  replay?: { read: string; given: string[]; failed: string[] };
 }
 const REPLAY_MAX = 10;
 // A merged PR as GitHub's search gives it.
@@ -196,10 +196,10 @@ function numbersByRepo(names: string[]): string {
   }
   return [...repos].map(([repo, numbers]) => `${repo} ${numbers.join(", ")}`).join("; ");
 }
-// `unlisted`: how many merged PRs GitHub counted and did not list (its search stops at 1000).
-export function replayReport(checks: ReplayCheck[], { later, without }: ReplayList, unlisted = 0): RunReport {
+// `here`: this computer. `unlisted`: how many merged PRs GitHub counted and did not list (its search stops at 1000).
+export function replayReport(here: string, checks: ReplayCheck[], { later, without }: ReplayList, unlisted = 0): RunReport {
   const bad = checks.filter((check) => check.code !== 0);
-  const replay = { given: checks.filter((check) => check.code === 0).map((check) => check.pr), failed: bad.map((check) => `${check.pr} (${check.why})`) };
+  const replay = { read: readWithGitHub(here, true), given: checks.filter((check) => check.code === 0).map((check) => check.pr), failed: bad.map((check) => `${check.pr} (${check.why})`) };
   const others = later.length + without.length;
   const rest = [
     others ? `Other PRs merged in the last 7 days, not checked: ${others}.` : "No other PR was merged in the last 7 days.",
@@ -207,20 +207,20 @@ export function replayReport(checks: ReplayCheck[], { later, without }: ReplayLi
     ...(without.length ? [`They name no approved request (${without.length}): ${numbersByRepo(without)}.`] : []),
     ...(unlisted > 0 ? [`GitHub counted ${unlisted} more merged PRs than it listed: their numbers are not known.`] : []),
   ].join("\n");
-  return { top: replayTop(replay.given.length, replay.failed), rest, finding: checks.length === 0 || bad.length > 0, replay };
+  return { top: replayTop(replay.read, replay.given.length, replay.failed), rest, finding: checks.length === 0 || bad.length > 0, replay };
 }
-function replayTop(checked: number, failed: string[]): string {
-  if (checked + failed.length === 0) return "0 checked: no PR merged in the last 7 days names an approved request.";
-  return `${checked} checked.${failed.length ? ` Picked but not checked (${failed.length}): ${failed.join("; ")}.` : ""}`;
+function replayTop(read: string, checked: number, failed: string[]): string {
+  if (checked + failed.length === 0) return `${read}\n0 checked: no PR merged in the last 7 days names an approved request.`;
+  return `${read}\n${checked} checked.${failed.length ? ` Picked but not checked (${failed.length}): ${failed.join("; ")}.` : ""}`;
 }
 // A PR counts as checked only when the model's reply has a line `Reviewed: <PR>` for it. Those lines go out of the reply; a PR without one is a finding, so a turn that ends before its reviewers never reads as all clear.
 export function withVerdicts(report: RunReport, reply: string): { report: RunReport; reply: string } {
-  const { given, failed } = report.replay!;
+  const { read, given, failed } = report.replay!;
   const isVerdict = (line: string) => /^\W*Reviewed:/i.test(line);
   const lines = reply.split("\n");
   const seen = new Set(lines.filter(isVerdict).flatMap((line) => line.match(/[\w.-]+\/[\w.-]+#\d+/g) ?? []));
   const silent = given.filter((pr) => !seen.has(pr));
-  const top = replayTop(given.length - silent.length, [...failed, ...silent.map((pr) => `${pr} (its reviewer gave no verdict)`)]);
+  const top = replayTop(read, given.length - silent.length, [...failed, ...silent.map((pr) => `${pr} (its reviewer gave no verdict)`)]);
   return { report: { ...report, top, finding: report.finding || silent.length > 0 }, reply: lines.filter((line) => !isVerdict(line)).join("\n").trim() };
 }
 // Exit 0 of review-intent is the only pass. --skip-record-check: its exit code then says one thing, whether the approved request can be read and verified. The checks it leaves out judge a PR before its merge or start a model.
@@ -239,7 +239,7 @@ async function intentReplay(env: Record<string, string>): Promise<PrecheckResult
     list = pickReplayPrs(prs, since);
     unlisted = pages[0].count - prs.length;
   } catch (err) {
-    const top = `0 checked: the list of merged PRs could not be read (${(err as Error).message}).`;
+    const top = `${readWithGitHub(stewardHostname(), false)}\n0 checked: the list of merged PRs could not be read (${(err as Error).message}).`;
     return { status: "finding", text: "", detail: "", runId: 0, report: { top, rest: "", finding: true } };
   }
   const checks = await Promise.all(
@@ -249,7 +249,7 @@ async function intentReplay(env: Record<string, string>): Promise<PrecheckResult
     }),
   );
   const passed = checks.filter((check) => check.code === 0);
-  return { status: passed.length ? "wake" : "finding", text: passed.map((check) => `### ${check.pr}\n${check.block}`).join("\n\n"), detail: "", runId: 0, report: replayReport(checks, list, unlisted) };
+  return { status: passed.length ? "wake" : "finding", text: passed.map((check) => `### ${check.pr}\n${check.block}`).join("\n\n"), detail: "", runId: 0, report: replayReport(stewardHostname(), checks, list, unlisted) };
 }
 
 // ---- the other linked computers of a look-back job (look-back.ts) ----
@@ -757,6 +757,8 @@ for (const spec of STEWARDS) {
         readings = others.readings;
         ownReport = computersReport(others.here, readings);
         runExtra = { read: [others.here, ...readings.filter((r) => r.counts).map((r) => r.name)], not_read: readings.filter((r) => !r.counts).map((r) => r.name) };
+      } else if (spec.precheck?.kind === "intent-replay") {
+        runExtra = { read: [stewardHostname()], not_read: [] }; // it starts no helper: GitHub has the pull requests from every computer
       }
 
       // The model-free check, when the steward has one. Quiet: logged, no model. Failed: logged as `precheck-failed` (the watchdog alerts on it), no model. Wake: its text goes into the brief.
@@ -764,7 +766,7 @@ for (const spec of STEWARDS) {
       if (spec.precheck) {
         const pre = yield* step(
           "run-precheck",
-          { returns: Schema.Struct({ status: Schema.String, text: Schema.String, detail: Schema.String, runId: Schema.Number, report: Schema.optionalKey(Schema.Struct({ top: Schema.String, rest: Schema.String, finding: Schema.Boolean, replay: Schema.optionalKey(Schema.Struct({ given: Schema.Array(Schema.String), failed: Schema.Array(Schema.String) })) })) }) },
+          { returns: Schema.Struct({ status: Schema.String, text: Schema.String, detail: Schema.String, runId: Schema.Number, report: Schema.optionalKey(Schema.Struct({ top: Schema.String, rest: Schema.String, finding: Schema.Boolean, replay: Schema.optionalKey(Schema.Struct({ read: Schema.String, given: Schema.Array(Schema.String), failed: Schema.Array(Schema.String) })) })) }) },
           Effect.gen(function* () {
             const r = yield* Effect.promise(() => runPrecheck(spec, ownReport?.top ?? "", readings, tryOut));
             const withRun = r.runId ? { ...runExtra, run_id: r.runId } : runExtra;

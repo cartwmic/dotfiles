@@ -151,6 +151,11 @@ export function computersReport(here: string, readings: Reading[]): { top: strin
   return { top, rest, finding: notRead.length > 0 || failed.length > 0 };
 }
 
+// The same first line for the check of merged pull requests, which starts no helper. `github`: whether GitHub gave its list.
+export function readWithGitHub(here: string, github: boolean): string {
+  return `Read: ${here} (this computer)${github ? " and" : ". Not read:"} GitHub, which has the pull requests from every computer. No other computer is read for this check.`;
+}
+
 // The part of the job's own brief about the other computers.
 export function computersBrief(readings: Reading[]): string {
   if (!readings.length) return "";
