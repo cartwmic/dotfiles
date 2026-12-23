@@ -161,13 +161,18 @@ async function launch() {
 }
 function review() {
   if (rest.length || !/^[1-9]\d*$/.test(arg)) throw Error("Use change review <pr>");
-  return start("review", here(), { pr: Number(arg) });
+  const repo = here(), target = repo + "#" + arg, from = repo.split("/")[0];
+  // It only shows them. land is the step that waits for an answer.
+  const { status } = spawnSync("comment-sync", ["check", "--pr", target, "--from", from], { stdio: "inherit" });
+  if (status !== 0) console.log("The review starts all the same, but land waits until the owner's comments are read and answered: comment-sync check --pr " +
+    target + " --from " + from + ", then comment-sync ack --pr " + target + ".");
+  return start("review", repo, { pr: Number(arg) });
 }
-// List a PR's findings, or say what was done about one.
+// List a PR's findings, or say what was done about one. A small one needs no mark.
 async function settle() {
   const repo = here();
   const { loadSeatModels } = require(root + "/seats/load-seat-models.ts");
-  const { addMark, markQuestion, openReasons } = require(root + "/change/review.ts");
+  const { addMark, markQuestion, needsAnswer, openReasons } = require(root + "/change/review.ts");
   const { landIo, readRecord } = require(root + "/workflow_clients/land-io.ts");
   // Load before anything is saved, so a refusal in the log always means nothing changed.
   const { reviewers } = loadSeatModels();
@@ -196,7 +201,7 @@ async function settle() {
   } else {
     for (const item of record.findings) {
       const given = record.marks[item.id];
-      console.log([item.id, given ? given.mark + (given.reason ? " (" + given.reason + ")" : "") : "NOT MARKED", ...(item.serious ? ["serious"] : []),
+      console.log([item.id, given ? given.mark + (given.reason ? " (" + given.reason + ")" : "") : needsAnswer(item) ? "NOT MARKED" : "no mark needed", ...(item.serious ? ["serious"] : []),
         ...(given?.card ? ["owner card " + given.card] : []), item.key, item.where, item.breaks,
         item.happens && "occurs when: " + item.happens].filter(Boolean).join(" | "));
     }
@@ -260,7 +265,7 @@ function main() {
     console.log([...examples, ...record.lines, "Exclusions", ...record.exclusions, record.design,
       "Run git diff --check and run-and-wake -- kgate -- scripts/test-changed.",
       "Builder: check your diff against each approved line above and fix what does not hold. Then the lead does the same.",
-      "Only then run change review <pr>. Mark every finding with change settle <pr> <finding-id> fixed|declined|follow-up, and run change review <pr> again after a fix.",
+      "Only then run change review <pr>. Read every finding with change settle <pr>, and mark each one that says NOT MARKED with change settle <pr> <finding-id> fixed|declined|follow-up. A small one needs no mark. Run change review <pr> again after a fix.",
       "land merges when the review is complete, the owner's comments are answered and the tests pass on the exact combined commit.",
       "Include these lines in the PR body and replace the builder placeholder with your model ID. Add a line 'Remaining: <what is left>' if the Plane item is not finished by this PR, and a line 'Covers: 1, 5, 7' if this PR covers only those approved lines.",
       "Add one more line to the PR body: 'New for you: <one plain sentence of at most " + LONGEST + " characters that says what the owner gets from this change, as a fact; no ids, paths or code>', or 'New for you: nothing new'. Write what the change gives, not 'you can now', because merged is not installed.",

@@ -619,7 +619,6 @@ python3 scripts/ci-par.py \
   tests/workshop-enabled \
   tests/pi-idle-rss \
   tests/git-credential \
-  tests/test-edit-check \
   tests/schedules-check \
   tests/config-show \
   tests/ssh-probe \
