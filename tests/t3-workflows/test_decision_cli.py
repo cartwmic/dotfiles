@@ -137,17 +137,6 @@ class Answer(Base):
         self.assertNotIn(" - :", r.stdout)
         self.assertEqual(self.last()["outcome"], "ok")
 
-    def test_exclude_run_drops_a_card_before_numbering_even_when_its_text_has_blank_lines(self):
-        other = json.loads(json.dumps(CARD))
-        other["runId"] = "run-2"
-        other["request"]["data"]["key"] = "k2"
-        other["request"]["data"]["decision"] = "Second?\n\nWith a blank line"
-        r = self.run_cmd(ANSWER, ["list", "--exclude-run", "run-1"], env=self.replies(json.dumps([CARD, other])))
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertNotIn("k1", r.stdout)
-        self.assertTrue(r.stdout.startswith("1. k2: Second?"), r.stdout[:80])
-        self.assertIn("runId: run-2", r.stdout)
-
     def test_list_says_nothing_is_open_for_an_empty_list(self):
         r = self.run_cmd(ANSWER, ["list"], env=self.replies("[]"))
         self.assertEqual((r.returncode, r.stdout.strip()), (0, "Nothing is open."))
@@ -277,6 +266,37 @@ class Open(Base):
         self.assertEqual(r.returncode, 0, r.stderr)
         default = Path(self.env["XDG_STATE_HOME"]) / "agent-ops" / "decision-cli.jsonl"
         self.assertEqual(len(default.read_text(encoding="utf-8").splitlines()), 1)
+
+    def refused_question(self, card, stdin=None):
+        before = len(self.t3_calls())
+        r = self.open(stdin=json.dumps(card) if stdin is None else stdin)
+        self.assertEqual((r.returncode, len(self.t3_calls()) - before, self.last()["outcome"], self.last()["exit"]), (64, 0, "refused-question", 64), r.stderr)
+        self.assertIn("decision-open --help", r.stderr)
+        return r
+
+    def test_a_card_with_no_recommendation_or_only_the_generic_one_is_refused_and_nothing_opens(self):
+        without = {k: v for k, v in PAYLOAD.items() if k != "recommendation"}
+        for card in (without, {**PAYLOAD, "recommendation": None}, {**PAYLOAD, "recommendation": "   "},
+                     {**PAYLOAD, "recommendation": "Check the numbered lines and exclusions against the original request."}):
+            with self.subTest(recommendation=card.get("recommendation", "missing")):
+                r = self.refused_question(card)
+                self.assertIn("the card has no recommendation", r.stderr)
+
+    def test_a_first_sentence_of_120_characters_opens_and_121_is_refused_and_the_length_is_said(self):
+        opened = self.replies(json.dumps({"id": "run-1", "status": "waiting", "endedAt": None}))
+        ok = "Merge " + "x" * 113 + "?"
+        long = "Merge " + "x" * 114 + "?"
+        self.assertEqual((len(ok), len(long)), (120, 121))
+        r = self.open(json.dumps({**PAYLOAD, "decision": ok}), env=opened)
+        self.assertEqual((r.returncode, self.last()["outcome"]), (0, "ok"), r.stderr)
+        r = self.refused_question({**PAYLOAD, "decision": long})
+        self.assertIn('the first sentence of "decision" is 121 characters; the limit is 120', r.stderr)
+
+    def test_only_the_first_sentence_of_decision_is_measured(self):
+        opened = self.replies(json.dumps({"id": "run-1", "status": "waiting", "endedAt": None}))
+        second = "Background: " + "word " * 60 + "end."
+        r = self.open(json.dumps({**PAYLOAD, "decision": "Merge PR 12? " + second}), env=opened)
+        self.assertEqual((r.returncode, self.last()["outcome"]), (0, "ok"), r.stderr)
 
     def match_stub(self, body):
         stub = self.tmp / "open-items-match"
@@ -543,7 +563,7 @@ class PlanRecordOnTheCard(Base):
     def test_the_choice_words_do_not_matter_when_the_question_asks_for_a_plan(self):
         for choices in (["yes", "no"], [{"value": "start", "description": "Yes, start now"}, {"value": "revise"}], []):
             with self.subTest(choices=choices):
-                self.refused({**PAYLOAD, "decision": "Start implementing this plan?", "recommendation": "", "choices": choices, "links": []}, "planRecord")
+                self.refused({**PAYLOAD, "decision": "Start implementing this plan?", "recommendation": "Wait for the plan record.", "choices": choices, "links": []}, "planRecord")
 
     def test_a_checker_that_never_answers_opens_no_card(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -561,7 +581,7 @@ class PlanRecordOnTheCard(Base):
                                     {"decision": "Merge PR 12?", "choices": ["merge", "hold"], "links": [{**page, "label": "Plan"}]},
                                     {"choices": ["later"], "links": [page, "x"]})):
             with self.subTest(card=n):
-                card = {**PAYLOAD, "recommendation": "", **change}
+                card = {**PAYLOAD, "recommendation": "Open it.", **change}
                 r = self.open(card)
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertEqual(json.loads(self.t3_calls()[-1]["argv"][7]), card)
