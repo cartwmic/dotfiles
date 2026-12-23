@@ -14,6 +14,15 @@ def main_thread_id():
     return thread
 
 
+def from_owner_sign_in(message_id):
+    """Did the owner's own outside sign-in, such as the voice assistant, send this message? T3 writes the sign-in into the id.
+
+    The private file holds that sign-in's id. Without the file no outside sign-in speaks for the owner."""
+    path = Path.home() / ".config/agent-harness/owner-sign-in"
+    sign_in = path.read_text().strip() if path.is_file() else ""
+    return bool(sign_in) and message_id.startswith(f"message:mcp:client%3A{sign_in}:")
+
+
 def common_dir(root):
     if not (root / ".git").exists():
         return None
@@ -105,11 +114,12 @@ def evidence(db, kind, args):
                 message = db.execute("""
                   SELECT json_extract(payload_json, '$.text') FROM orchestration_v2_projection_messages
                   WHERE message_id=? AND thread_id=? AND role='user'
-                    AND json_extract(payload_json, '$.createdBy')='user'
-                    AND json_extract(payload_json, '$.creationSource') IN ('mobile','web')
+                    AND (? OR (json_extract(payload_json, '$.createdBy')='user'
+                               AND json_extract(payload_json, '$.creationSource') IN ('mobile','web')))
                     AND json_type(payload_json, '$.text')='text'
                     AND julianday(created_at)>julianday(?) AND julianday(created_at)<julianday(?)
-                  """, (answer['ownerMessage'], main_thread_id(), row[3], answer['answeredAt'])).fetchone()
+                  """, (answer['ownerMessage'], main_thread_id(), from_owner_sign_in(answer['ownerMessage']),
+                        row[3], answer['answeredAt'])).fetchone()
                 if message and isinstance(message[0], str) and message[0].strip():
                     data.update(answeredBy='Main', ownerMessage=answer['ownerMessage'], messageText=message[0])
             return data

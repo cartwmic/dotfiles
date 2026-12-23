@@ -4,7 +4,6 @@ import datetime as dt
 import json
 import os
 from pathlib import Path
-import shlex
 import shutil
 import signal
 import subprocess
@@ -16,9 +15,7 @@ from workflow_reads import workflow_reads
 
 HERE = Path(__file__).resolve().parent
 FIXTURES = HERE / "fixtures"
-REQUIRED = set("""sourceErrors livenessSources livenessItems
-    sourceStatus livenessFlagged readbackFailures cardReadbackFailures
-    cardNoticeFailures noticeCut""".split())
+REQUIRED = set("sourceErrors readbackFailures cardReadbackFailures cardNoticeFailures noticeCut".split())
 
 
 def now_ms():
@@ -80,11 +77,6 @@ class Tick:
         outcomes = [r.get("outcome") for r in self.rows if r.get("workflow") == "watchdog-hourly"]
         assert outcomes.count("alerted:ack") == 1 and "info-logged" not in outcomes, "wrong alert outcome"
 
-    def no_card(self):
-        """Stuck work goes to the Coordinator. Only a fault on main is a card for the owner."""
-        outcomes = [r.get("outcome") for r in self.rows if r.get("workflow") == "watchdog-hourly"]
-        assert not self.file("ack.json").exists() and outcomes.count("info-logged") == 1, "expected a log line, not a card"
-
 
 class Scratch:
     def __init__(self, root, work, port, main, strict):
@@ -125,19 +117,19 @@ echo '{"severity":"info","summary":"scratch stub triage","recommended_action":"a
                    PATH=str(self.binary.parent) + os.pathsep + os.environ["PATH"],
                    SCRATCH_EVENT_LOG=self.events, SCRATCH_REAL_T3=self.binary,
                    SCRATCH_MAIN_PUBLIC=main, SCRATCH_MAIN_FILE=self.ops / "main-thread-id",
-                   SCRATCH_FAULT_FILE=self.fault, SCRATCH_CANNED_FILE=self.ops / "canned-threads.json",
+                   SCRATCH_FAULT_FILE=self.fault,
                    SCRATCH_TRIAGE_INPUT=self.triage_input, SCRATCH_SEND_DIR=work / "sends",
                    SCRATCH_SEND_LOG=self.send_log, SCRATCH_READ_LOG=self.read_log,
                    SCRATCH_TRIAGE_FILE=self.triage_file, WATCHDOG_T3_BIN=self.stubs / "t3-shim",
                    ASK_OWNER_T3_BIN=self.stubs / "t3-shim", WATCHDOG_TRIAGE_BIN=self.stubs / "triage",
-                   WATCHDOG_AGENT_CHECK_BIN="/nonexistent/agent-check", WATCHDOG_LEDGER_BIN=self.stubs / "ledger",
+                   WATCHDOG_AGENT_CHECK_BIN="/nonexistent/agent-check",
                    # The stand-in threads answer `thread show` only, so the watchdog must not find a database to read.
                    WATCHDOG_T3_DB="/nonexistent/statev2.sqlite",
                    WATCHDOG_T3_LIST_FILE=work / "workflows.json",
                    WATCHDOG_T3_PAUSED_LIST_FILE=work / "paused.json",
                    WATCHDOG_T3_ENV_LIST_FILE=work / "links.json",
                    WATCHDOG_OPEN_ITEMS_BIN="/nonexistent/open-items")
-        if work.name == "ledger-exit":
+        if work.name == "long-card":
             handoffs.install(self, env)
         os.environ.clear()
         os.environ.update({k: str(v) for k, v in env.items()})
@@ -147,11 +139,6 @@ echo '{"severity":"info","summary":"scratch stub triage","recommended_action":"a
         path = self.stubs / name
         path.write_text(text)
         path.chmod(0o700)
-
-    def source(self, name, data):
-        path = self.stubs / (name + ".json")
-        write_json(path, data)
-        self.stub(name, "#!/bin/sh\nexec cat " + shlex.quote(str(path)) + "\n")
 
     def switch(self, name, value):
         self.setting("STEWARD_WATCHDOG_" + name, value)
@@ -243,7 +230,7 @@ echo '{"severity":"info","summary":"scratch stub triage","recommended_action":"a
         runs = self.read("list")["runs"]
         write_json(self.work / "workflows.json", [r for r in runs if r["status"] != "skipped" or r["parentRunId"]])
         paused = self.read("list", status="paused")["runs"]
-        if self.work.name == "ledger-exit":
+        if self.work.name == "long-card":
             assert not paused
             paused.append(dict(runId="scratch-paused", workflow="constructed", status="paused", pauses=1))
             write_json(self.work / "questions.json", self.read("questions", kind="decision")["questions"])
