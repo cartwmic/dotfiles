@@ -1,1 +1,1 @@
-{{ includeTemplate "instance_repo" (dict "root" . "name" "coordinator") }}/skills/model-fit
+{{ if ne .profile "personal" }}{{ includeTemplate "instance_repo" (dict "root" . "name" "coordinator") }}/skills/model-fit{{ end }}

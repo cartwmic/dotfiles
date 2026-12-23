@@ -1,10 +1,9 @@
 {{- /* agent_host_config: the cutover settings for omarchy once the agent host (the pod on the cluster) runs the coordinator, as JSON
 {"removeCoordinatorHook", "disableTimers", "sessionCopy", "podTunnelKey"}. Local chezmoi data agentHost (docs/profiles.md, "Local data keys"):
-  removeCoordinatorHook  true or false. Default false. true takes the coordinator's T3 hook entries out of ~/.claude/settings.json
-                         (dot_claude/modify_settings.json.tmpl): no hook file is looked for and hook.ts is not run. It changes that one file.
-  disableTimers          true or false. Default false. true makes the landing-log-copy and agent-events loaders stop their timer
-                         and remove its two units. It wins over agentEvents.enabled. Setting it back to false installs and starts them again
-                         (agentEvents.enabled applies as before).
+  removeCoordinatorHook  true or false. Default false. No effect any more: every personal machine is without the coordinator's hooks
+                         (.chezmoitemplates/coordinator_hook_off). Still accepted, so that a machine whose data names it renders.
+  disableTimers          true or false. Default false. true makes the agent-events loader stop its timer and remove its
+                         two units. It wins over agentEvents.enabled. Setting it back to false makes agentEvents.enabled apply as before.
   sessionCopy            true or false. Default false. true enables agent-session-copy.timer (every 30 minutes: new and changed Claude Code, Pi and Codex
                          session files go from this desktop into the agent-host pod, for Retro; run_onchange_after_89_agent_session_copy_systemd.sh.tmpl).
                          The timer, its service and the command are installed on personal Linux either way, so the copy can be run by hand.
@@ -13,7 +12,7 @@
                          restrict,port-forwarding,permitopen="127.0.0.1:3773" <key>   (the pod's tunnel to omarchy's T3, and nothing else).
                          A public key, so it is local data, not a secret; it is not committed because the pod makes its own key.
 Personal profile only: it changes omarchy, the personal desktop. Any switch true, or a podTunnelKey, on any other profile fails the render, so a
-copied data file can never change the work Mac. Used by the Claude settings template, .chezmoiignore, the landing-log-copy loader and agent_events_config. Any other key
+copied data file can never change the work Mac. Used by the agent-session-copy loader, the authorized_keys template and agent_events_config. Any other key
 or value fails the whole render, so a typo applies nothing. Default (both switches false, no key) leaves every render byte-for-byte what it was. */ -}}
 {{- $raw := dig "agentHost" dict . -}}
 {{- if not (kindIs "map" $raw) -}}

@@ -59,7 +59,7 @@ class WatchdogFilesTest(unittest.TestCase):
                 self.assertTrue(any(matches(p, [path]) for p in patterns()), f"{path} is no longer covered\n{joined}")
 
     def test_an_unrelated_file_is_not_covered(self):
-        self.assertFalse(any(matches(p, ["README.md", "dot_local/bin/executable_pr-open"]) for p in patterns()))
+        self.assertFalse(any(matches(p, ["README.md", "dot_local/bin/executable_pr-open.tmpl"]) for p in patterns()))
 
 
 if __name__ == "__main__":

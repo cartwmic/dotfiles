@@ -1860,9 +1860,7 @@ def archive(wt, common, files, extra, history=True, skipped=()):
 
 {{- $coord_off := eq (includeTemplate "coordinator_hook_off" .) "true" }}
 {{ if $coord_off -}}
-BRAKE_DEFAULT_STATE = ""   # the personal desktop has no coordinator, so no pause folder of its own: only an explicit COORDINATOR_STATE_DIR names one
-{{- else if eq .profile "personal" -}}
-BRAKE_DEFAULT_STATE = "~/.local/share/coordinator"
+BRAKE_DEFAULT_STATE = ""   # a personal machine has no coordinator, so no pause folder of its own: only an explicit COORDINATOR_STATE_DIR names one
 {{- else -}}
 BRAKE_DEFAULT_STATE = "~/.local/share/coordinator-work"
 {{- end }}
@@ -1870,7 +1868,7 @@ BRAKE_DEFAULT_STATE = "~/.local/share/coordinator-work"
 
 def brake_dir():
 {{- if $coord_off }}
-    """The pause folder: `$COORDINATOR_STATE_DIR/brake/` when that variable is set (the personal desktop has no coordinator, so it has no folder of its own and the job is never paused without it), else None.
+    """The pause folder: `$COORDINATOR_STATE_DIR/brake/` when that variable is set (a personal machine has no coordinator, so it has no folder of its own and the job is never paused without it), else None.
     One file per reason; the pause is on while it holds any file."""
     state = os.environ.get("COORDINATOR_STATE_DIR") or BRAKE_DEFAULT_STATE
     return os.path.join(state, "brake") if state else None

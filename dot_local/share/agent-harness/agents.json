@@ -3,25 +3,6 @@
   "note": "One row per durable agent (a thread or a pod): host, brain, triggers with schedule and approval row, seat, owner repo, and (for Kubernetes stewards) workload. Checked by scripts/check-agents-register.py against stewards.ts, schedule-approvals.yaml, seats.json, the coordinator lead types and the homelab k8s steward manifests (pinned copies in tests/agents-register/pinned-sources.json; AGENTS_REGISTER_LIVE=1 checks the real repos). keeper:<type>/<schedule id> is the lead-type-file identity, not the live job id (ids are lead-<ledger id>-<schedule id>). The register records; it changes no schedule or approval row.",
   "agents": [
     {
-      "name": "steward-x-list",
-      "host": "agent-host",
-      "brain": "thread:steward-x-list",
-      "seat": "scout",
-      "owner_repo": "cartwmic/dotfiles",
-      "triggers": [
-        {
-          "trigger": "workflow:steward-x-list",
-          "schedule": "daily 06:00",
-          "approval_row": "steward-x-list"
-        },
-        {
-          "trigger": "workflow:steward-x-list-audit",
-          "schedule": "daily 12:00",
-          "approval_row": "steward-x-list-audit"
-        }
-      ]
-    },
-    {
       "name": "steward-token-efficiency",
       "host": "agent-host",
       "brain": "thread:steward-token-efficiency",
@@ -51,7 +32,7 @@
     },
     {
       "name": "steward-retro",
-      "host": "agent-host",
+      "host": "omarchy",
       "brain": "thread:steward-retro",
       "seat": "scout",
       "owner_repo": "cartwmic/dotfiles",
@@ -65,7 +46,7 @@
     },
     {
       "name": "steward-retro-mistakes-report",
-      "host": "agent-host",
+      "host": "omarchy",
       "brain": "thread:steward-retro-mistakes-report",
       "seat": "none",
       "owner_repo": "cartwmic/dotfiles",
@@ -76,11 +57,11 @@
           "approval_row": "steward-retro-mistakes-report"
         }
       ],
-      "note": "Seat none: its precheck (mistakes-report) is model-free and never wakes a model, so no seat is read."
+      "note": "Seat none: its precheck (mistakes-report) is model-free, so it has no thread and no seat of its own. The helpers it starts on the linked computers run the scout model."
     },
     {
       "name": "steward-retro-lead",
-      "host": "agent-host",
+      "host": "omarchy",
       "brain": "thread:steward-retro-lead",
       "seat": "lead",
       "owner_repo": "cartwmic/dotfiles",
@@ -124,137 +105,6 @@
           "approval_row": "steward-obligations"
         }
       ]
-    },
-    {
-      "name": "lead-board",
-      "host": "agent-host",
-      "brain": "thread:lead-board",
-      "seat": "lead",
-      "owner_repo": "cartwmic/coordinator",
-      "triggers": [
-        {
-          "trigger": "keeper:board/daily",
-          "schedule": "cron 0 7 * * * America/Los_Angeles",
-          "approval_row": "none",
-          "note": "ledger-approved, no schedule-approvals.yaml row (F-3)"
-        }
-      ],
-      "lead_types": [
-        "board"
-      ],
-      "note": "Suspected overlap (F-7) with the workflow rows; unchanged, so the later check can flag it."
-    },
-    {
-      "name": "lead-retro",
-      "host": "agent-host",
-      "brain": "thread:lead-retro",
-      "seat": "lead",
-      "owner_repo": "cartwmic/coordinator",
-      "triggers": [
-        {
-          "trigger": "keeper:retro/daily",
-          "schedule": "cron 30 17 * * * America/Los_Angeles",
-          "approval_row": "none",
-          "note": "ledger-approved, no schedule-approvals.yaml row (F-3)"
-        },
-        {
-          "trigger": "keeper:retro/mistakes-weekly",
-          "schedule": "cron 30 7 * * 1 America/Los_Angeles",
-          "approval_row": "none",
-          "note": "ledger-approved, no schedule-approvals.yaml row (F-3)"
-        },
-        {
-          "trigger": "keeper:retro/token-audit-weekly",
-          "schedule": "cron 0 7 * * 1 America/Los_Angeles",
-          "approval_row": "none",
-          "note": "ledger-approved, no schedule-approvals.yaml row (F-3)"
-        },
-        {
-          "trigger": "keeper:retro/intent-replay-weekly",
-          "schedule": "cron 0 8 * * 1 America/Los_Angeles",
-          "approval_row": "none",
-          "note": "ledger-approved, no schedule-approvals.yaml row (F-3)"
-        }
-      ],
-      "lead_types": [
-        "retro"
-      ],
-      "note": "Suspected overlap (F-7) with the workflow rows; unchanged, so the later check can flag it."
-    },
-    {
-      "name": "lead-x-list",
-      "host": "agent-host",
-      "brain": "thread:lead-x-list",
-      "seat": "lead",
-      "owner_repo": "cartwmic/coordinator",
-      "triggers": [
-        {
-          "trigger": "keeper:x-list/daily",
-          "schedule": "cron 0 6 * * * America/Los_Angeles",
-          "approval_row": "none",
-          "note": "ledger-approved, no schedule-approvals.yaml row (F-3)"
-        },
-        {
-          "trigger": "keeper:x-list/audit",
-          "schedule": "cron 0 12 * * 0 America/Los_Angeles",
-          "approval_row": "none",
-          "note": "ledger-approved, no schedule-approvals.yaml row (F-3)"
-        }
-      ],
-      "lead_types": [
-        "x-list"
-      ],
-      "note": "Suspected overlap (F-7) with the workflow rows; unchanged, so the later check can flag it."
-    },
-    {
-      "name": "lead-token-efficiency",
-      "host": "agent-host",
-      "brain": "thread:lead-token-efficiency",
-      "seat": "lead",
-      "owner_repo": "cartwmic/coordinator",
-      "triggers": [
-        {
-          "trigger": "keeper:token-efficiency/burn-rate",
-          "schedule": "cron */30 * * * * America/Los_Angeles",
-          "approval_row": "none",
-          "note": "ledger-approved, no schedule-approvals.yaml row (F-3)"
-        },
-        {
-          "trigger": "keeper:token-efficiency/burn-daily",
-          "schedule": "cron 0 8 * * * America/Los_Angeles",
-          "approval_row": "none",
-          "note": "ledger-approved, no schedule-approvals.yaml row (F-3)"
-        },
-        {
-          "trigger": "keeper:token-efficiency/lead-upgrade",
-          "schedule": "cron 0 * * * * America/Los_Angeles",
-          "approval_row": "none",
-          "note": "ledger-approved, no schedule-approvals.yaml row (F-3)"
-        }
-      ],
-      "lead_types": [
-        "token-efficiency"
-      ],
-      "note": "Suspected overlap (F-7) with the workflow rows; unchanged, so the later check can flag it."
-    },
-    {
-      "name": "lead-homelab",
-      "host": "agent-host",
-      "brain": "thread:lead-homelab",
-      "seat": "lead",
-      "owner_repo": "cartwmic/coordinator",
-      "triggers": [
-        {
-          "trigger": "keeper:homelab/none",
-          "schedule": "none",
-          "approval_row": "none",
-          "note": "Woken by messages only: the type file has no schedules."
-        }
-      ],
-      "lead_types": [
-        "homelab"
-      ],
-      "note": "The homelab lead on agent-host, not the homelab-steward pod."
     },
     {
       "name": "budget-steward",
@@ -430,11 +280,6 @@
     },
     {
       "kind": "approval-row",
-      "id": "landing-log-copy",
-      "reason": "Systemd user timer; daily copy of the cut-down landing log to the agent host; the row says no model call."
-    },
-    {
-      "kind": "approval-row",
       "id": "main-audit",
       "reason": "Systemd user timer; daily live-hash drift check; the row says no model call."
     },
@@ -477,6 +322,26 @@
       "kind": "approval-row",
       "id": "t3-task-59e2f323-b96c-41ac-b6c7-75932fdf2080",
       "reason": "Weekly Stop-hook utility check on omarchy (agent-check utility-sample); runs a model call without a durable thread or pod of its own."
+    },
+    {
+      "kind": "lead-type",
+      "id": "board",
+      "reason": "Ran under the coordinator repository's program, retired 2026-12-23."
+    },
+    {
+      "kind": "lead-type",
+      "id": "homelab",
+      "reason": "Ran under the coordinator repository's program, retired 2026-12-23."
+    },
+    {
+      "kind": "lead-type",
+      "id": "retro",
+      "reason": "Ran under the coordinator repository's program, retired 2026-12-23."
+    },
+    {
+      "kind": "lead-type",
+      "id": "token-efficiency",
+      "reason": "Ran under the coordinator repository's program, retired 2026-12-23."
     }
   ]
 }

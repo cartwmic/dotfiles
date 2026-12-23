@@ -30,9 +30,6 @@ sys.path.insert(0, str(ROOT / "tests/support"))
 import _runner  # noqa: E402
 import old_suite  # noqa: E402
 SETTINGS = ROOT / "dot_claude/modify_settings.json.tmpl"
-CASES = ROOT / "tests/browse-only/cases.json"
-HOOK = ROOT / "dot_local/share/agent-harness/hooks/browse_only_hook.py"
-HOOK_CORE = ROOT / "dot_local/share/agent-harness/hooks/browse_only.py"
 MARKER = 'g="$HOME/.local/share/agent-harness/hooks/browse_only_hook.py";'
 MATCHER = "Bash|Monitor|Write|Edit|MultiEdit|NotebookEdit|Read|mcp__.*"
 MATCHED = ["Bash", "Monitor", "Write", "Edit", "MultiEdit", "NotebookEdit", "Read",
@@ -71,9 +68,8 @@ class ClaudeAdapterCases(unittest.TestCase):
             deployed = home / ".local/share/agent-harness/hooks"
             deployed.mkdir(parents=True, exist_ok=True)
             state.mkdir(parents=True, exist_ok=True)
-            for src in (HOOK, HOOK_CORE, HOOK_CORE.with_name("check_files.py")):
-                if src.is_file():
-                    shutil.copy(src, deployed / src.name)
+            for name in ("browse_only_hook.py", "browse_only.py", "check_files.py"):
+                shutil.copy(_runner.hook_of(profile).with_name(name), deployed / name)
             cls.homes[profile] = home
             cls.states[profile] = state
             r = subprocess.run(["sh", str(cls.scripts[profile])], input="{}", capture_output=True, text=True, timeout=30)
@@ -96,7 +92,7 @@ class ClaudeAdapterCases(unittest.TestCase):
         if old_suite.OLD or force_subprocess:
             return subprocess.run(["sh", "-c", self.commands[profile]], input=raw, capture_output=True, text=True, timeout=30,
                                   env=dict(os.environ, HOME=str(self.homes[profile]), XDG_STATE_HOME=str(self.states[profile])))
-        return _runner.run_hook_inproc(raw, harness="claude", home=self.homes[profile], state=self.states[profile])
+        return _runner.run_hook_inproc(raw, harness="claude", home=self.homes[profile], state=self.states[profile], profile=profile)
 
     def test_both_profiles_get_exactly_one_browse_guard_with_the_right_matcher(self):
         for profile in self.scripts:
@@ -135,14 +131,10 @@ class ClaudeAdapterCases(unittest.TestCase):
                 self.assertIn("echo keep-me", kept)
                 self.assertIn("echo mentions browse_only_hook.py but is the owner's", kept)  # a mention is not ours
 
-    @unittest.skipUnless(HOOK.is_file() and HOOK_CORE.is_file(), "browse_only_hook.py / browse_only.py not in the tree yet (core step)")
-    @unittest.skipUnless(CASES.is_file(), "tests/browse-only/cases.json not in the tree yet (core step)")
     def test_the_rendered_hook_command_refuses_and_allows_the_shared_cases(self):
-        cases = json.loads(CASES.read_text())
-        self.assertTrue(cases, "cases.json is empty")
         for profile in self.scripts:
             seen_expect = set()
-            for case in cases:
+            for case in _runner.cases(profile=profile):
                 with self.subTest(profile=profile, case=case.get("name", case)):
                     payload = {"tool_name": case["tool_name"], "tool_input": case["tool_input"]}
                     first = case["expect"] not in seen_expect

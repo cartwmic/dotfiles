@@ -27,7 +27,6 @@
 1 tests/chromium-wrapper/test_wrapper.py
 1 tests/ci-par/test_mise_tests_scripts.py
 1 tests/claude-compat/mock-extension.mjs
-1 tests/coordinatord-keeper/test_keeper.py
 8 tests/cursor/test_cursor_agent_check.py
 5 tests/cursor/test_mcp_login.py
 1 tests/dotfiles-update/test_dotfiles_update.py

@@ -11,7 +11,7 @@ import { mustHold, replay } from "../change/review.ts";
 import type { Entry, ReviewRecord } from "../change/review.ts";
 import { loadBars, normalizeRemote, resolveBarWithPaths } from "../seats/load-bars.ts";
 
-export type Pin = { pr: number; head: string; title: string; body: string };
+export type Pin = { pr: number; head: string; branch: string; title: string; body: string };
 export type Loaded = Pin & { intent: RecordFile; bar: "personal" | "shared"; fork: string };
 type Tolerated = "protection" | "workflows";
 
@@ -78,6 +78,45 @@ export function addEntry(repo: string, pr: number, next: (record: ReviewRecord) 
   }
 }
 
+// What a merged repair says of the fault it repairs, in one `Caused by:` line of its PR body. It refuses nothing: change/CONTRACT.md, "The fault a repair names".
+export type Caused = {
+  outcome: "fault" | "not-recent" | "missing";
+  // The change that brought the fault in, as OWNER/REPO#N, and the rest of the line as written.
+  cause?: string; text?: string;
+  // Whether a reviewer had named it. Left out when the line does not say.
+  named?: boolean;
+};
+
+// A merge is a repair when its PR body has the line, or when its title or its branch starts with the word fix, repair or revert.
+const REPAIR = /^(?:fix|repair|revert)(?![a-z])/i;
+
+export function causedBy({ title, branch, body }: { title: string; branch: string; body: string }, repo: string): Caused | null {
+  const line = /^Caused by:(.*)$/im.exec(body)?.[1].trim();
+  if (line === undefined) return REPAIR.test(title) || REPAIR.test(branch) ? { outcome: "missing" } : null;
+  if (/^not a recent change(?![\w-])/i.test(line)) return { outcome: "not-recent" };
+  const said = /^([\w-]+\/[\w.-]+)?#([1-9]\d*),? +(.+)$/.exec(line);
+  if (!said) return { outcome: "missing" };
+  const [, other = repo, number, text] = said;
+  const named = /A reviewer had named it: *(yes|no)\.?$/i.exec(text)?.[1].toLowerCase();
+  return { outcome: "fault", cause: other + "#" + number, text, ...(named && { named: named === "yes" }) };
+}
+
+// Copy the fault that a merged repair names into the review log, as an `escape` of the change that brought it in (findings-contract.md).
+// `round` and `head` are those of that change's last review. When no record has them they are left out.
+// A fault that is already there for this repair is not written again.
+export function logEscape(repair: string, cause: string, text: string): void {
+  const [repo, pr] = cause.split("#"), item = cause.slice(cause.indexOf("/") + 1);
+  const file = path.join(process.env.AGENT_TRACES_DIR || path.join(os.homedir(), ".local/share/agent-traces"), "emitted/review", item, "findings.jsonl");
+  const log = unlessMissing(() => fs.readFileSync(file, "utf8"), "");
+  const rows = log.split("\n").flatMap(line => { try { return JSON.parse(line) ?? []; } catch { return []; } });
+  if (rows.some(row => row.event === "escape" && row.found_by === repair)) return;
+  const rounds = readRecord(repo, Number(pr))?.rounds ?? [];
+  const { round, head } = rounds.length ? { round: rounds.length, head: rounds.at(-1)!.head } : rows.findLast(row => row.event === "round") ?? {};
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.appendFileSync(file, (log && !log.endsWith("\n") ? "\n" : "") +
+    JSON.stringify({ event: "escape", at: new Date().toISOString().slice(0, 19) + "Z", item, head, round, found_by: repair, text }) + "\n");
+}
+
 export function sha(text: string): string {
   if (!/^[a-f0-9]{40}$/.test(text)) throw Error("Expected full commit or tree SHA");
   return text;
@@ -85,7 +124,8 @@ export function sha(text: string): string {
 
 export function field(body: string, label: string): string {
   const matches = body.split(/\r?\n/).filter(line => line.startsWith(label + ": "));
-  if (matches.length !== 1) throw Error("Use change brief and include one " + label + " line");
+  if (matches.length !== 1) throw Error("Use change brief and include one " + label + " line" +
+    (label === "Plane" ? ". pr-open --edit adds it from the request" : ""));
   return matches[0].slice(label.length + 2);
 }
 
@@ -139,25 +179,23 @@ export function landIo(p: { repo: string; projectPath: string }) {
     run("python3", ["-IB", path.join(harness, "workflow_clients/land-" + name + ".py"), ...args], JSON.stringify(input)).then(JSON.parse);
   const evidence = (...args: string[]) => helper("evidence", args);
   const current = async () => sha((await api("commits/main")).sha);
-  const pin = async (pr: number): Promise<Pin> => {
-    const info = await api("pulls/" + pr);
-    if (info.state !== "open" || info.draft || info.base.ref !== "main" || info.head.repo.full_name !== p.repo) {
+  // A PR as GitHub describes it.
+  const toPin = (info: any): Pin => {
+    if (info.draft) throw Error("It is a draft. Expected an open same-repo PR to main");
+    if (info.state !== "open" || info.base.ref !== "main" || info.head.repo?.full_name !== p.repo) {
       throw Error("Expected an open same-repo PR to main");
     }
-    return { pr, head: sha(info.head.sha), title: info.title, body: info.body || "" };
+    return { pr: info.number, head: sha(info.head.sha), branch: info.head.ref || "", title: info.title, body: info.body || "" };
   };
-  // Pin the PRs and main, and have their commits here.
-  const pinAll = async (prs: number[]) => {
-    if (!prs.length || prs.some(n => !Number.isSafeInteger(n) || n <= 0) || new Set(prs).size !== prs.length) {
-      throw Error("Use land --batch with distinct PR numbers");
-    }
+  const pin = async (pr: number): Promise<Pin> => toPin({ ...await api("pulls/" + pr), number: pr });
+  // Have the commits of these PRs and of main here, and return main.
+  const fetchAll = async (pins: Pin[]): Promise<string> => {
     if (!/^[\w-]+\/[\w.-]+$/.test(p.repo) || normalizeRemote(await git("config", "--get", "remote.origin.url")) !== "github.com/" + p.repo.toLowerCase()) {
       throw Error("Repository mismatch");
     }
-    const pins = await Promise.all(prs.map(pr => pin(pr)));
     const base = await current();
     await git("fetch", "--no-tags", "origin", base, ...pins.map(item => item.head));
-    return { pins, base };
+    return base;
   };
   // The request, the bar and the owner's approval of that request. Personal work needs one only if the owner was asked.
   // A review may start before the owner answers. A "no" stops it, and a yes is checked as for a merge.
@@ -203,11 +241,16 @@ export function landIo(p: { repo: string; projectPath: string }) {
     await mustGo(self);
     for (const pr of prs) mustHold(readRecord(p.repo, pr), pr, self);
   };
+  // Refuses while another run has the PR.
+  const free = async (pr: number, self = ""): Promise<string | undefined> => {
+    const holder = readRecord(p.repo, pr)?.lock;
+    if (holder && holder !== self && await going(holder)) throw Error("Run " + holder + " has #" + pr + ". Try again when it ends: t3 workflow show " + holder);
+    return holder;
+  };
   // Add an entry unless another run has the PR.
   const addUnlessHeld = async (pr: number, next: (record: ReviewRecord) => Entry | null, self = ""): Promise<ReviewRecord> => {
     for (;;) {
-      const holder = readRecord(p.repo, pr)?.lock;
-      if (holder && holder !== self && await going(holder)) throw Error("Run " + holder + " has #" + pr + ". Try again when it ends: t3 workflow show " + holder);
+      const holder = await free(pr, self);
       // Another run can take the PR while T3 answers. Then ask again, about that run.
       let taken = false;
       const record = addEntry(p.repo, pr, now => {
@@ -223,7 +266,7 @@ export function landIo(p: { repo: string; projectPath: string }) {
     mustHold(now, pr, self);
     return null;
   }, self);
-  return { home, harness, run, git, api, helper, evidence, current, pin, pinAll, load, diffSince, mustGo, mustHave, addUnlessHeld, take };
+  return { home, harness, run, git, api, helper, evidence, current, toPin, pin, fetchAll, load, diffSince, mustGo, mustHave, free, addUnlessHeld, take };
 }
 
 type Log = (stage: string, outcome: string, start: number, extra?: object) => void;

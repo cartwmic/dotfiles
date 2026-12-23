@@ -1,7 +1,6 @@
 """gh_surface through the real hook: refuse_pattern_kill.py, run as a script from a temp copy of the hooks directory, the way every harness runs it.
 
-test_gh_surface.py reads the module's own verdicts. This file runs a whole command line through the hook script (profile personal, the claims command present so the issue rule is
-armed) and reads the exit code: 2 refused, 0 allowed. It holds the cases the wiring has to change (the holes that were open, reached by `gh api`, and `gh issue edit` text), the
+test_gh_surface.py reads the module's own verdicts. This file runs a whole command line through the hook script (profile personal) and reads the exit code: 2 refused, 0 allowed. It holds the cases the wiring has to change (the holes that were open, reached by `gh api`, and `gh issue edit` text), the
 cases that must not change (the sanctioned writers, state changes, comments, and every gh command in the two review skills), and a run with the table switched off, to show
 the cases above can fail.
 """
@@ -33,15 +32,14 @@ UNCHANGED = ["P6", "P7", "P8", "S1", "S2", "S3", "S4", "S6", "B6", "C1", "C2", "
 
 
 class Runs:
-    """The personal profile's rendered hooks in a container (the agent host pod, so the coordinator rules are armed: `container` is true), in a git checkout whose origin is GitHub,
-    with a claims command for the issue rule and a stub `public-text-check` that says the repository is private, so a comment reaches the gh rules. `run(command)` is the hook's process."""
+    """The personal profile's rendered hooks in a git checkout whose origin is GitHub,
+    with a stub `public-text-check` that says the repository is private, so a comment reaches the gh rules. `run(command)` is the hook's process."""
 
     def __init__(self, surface_source=None):
         self.tmp = tempfile.mkdtemp()
         self.hooks = Path(self.tmp) / "hooks"
         shutil.copytree(HOOKS, self.hooks, ignore=shutil.ignore_patterns("__pycache__"))
         (self.hooks / "profile").write_text("personal\n")
-        (self.hooks / "container").write_text("true\n")
         if surface_source is not None:
             (self.hooks / "gh_surface.py").write_text(surface_source)
         self.bin = Path(self.tmp) / "bin"
@@ -52,9 +50,6 @@ class Runs:
         self.repo.mkdir()
         subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
         subprocess.run(["git", "-C", str(self.repo), "remote", "add", "origin", "https://github.com/o/r.git"], check=True)
-        self.coordinator = Path(self.tmp) / "coordinator"
-        (self.coordinator / "src/claims").mkdir(parents=True)
-        (self.coordinator / "src/claims/cli.ts").write_text("// stub\n")
         self.guard_log = Path(self.tmp) / "guard.jsonl"
 
     def set_visibility(self, word):
@@ -71,7 +66,7 @@ class Runs:
     def run(self, command, real=False):
         env = {k: v for k, v in os.environ.items() if k not in ENV_DROP}
         env["LAND_RAW_MERGE"] = "0"  # Exercise the underlying merge gates and route-specific refusals.
-        env.update(AGENT_HARNESS_GUARD_LOG=str(self.guard_log), AGENT_HARNESS_COORDINATOR_REPO=str(self.coordinator), PATH=f"{self.bin}{os.pathsep}{env.get('PATH', '')}")
+        env.update(AGENT_HARNESS_GUARD_LOG=str(self.guard_log), PATH=f"{self.bin}{os.pathsep}{env.get('PATH', '')}")
         payload = {"tool_name": "Bash", "cwd": str(self.repo), "tool_input": {"command": command}}
         script = self.hooks / "refuse_pattern_kill.py"
         if real:
@@ -180,7 +175,6 @@ class Hook(unittest.TestCase):
         self.assertEqual(self.hook.run("gh pr merge 5 --squash").returncode, 2)
         self.assertEqual(self.hook.run("ci-main-status --merge-gate o/r && pr-body-check o/r 5 && gh pr merge 5 -R o/r --squash").returncode, 0)
         self.assertEqual(self.hook.run("ci-main-status --merge-gate o/r && pr-body-check o/r 5 && gh pr merge 6 -R o/r --squash").returncode, 2)
-        self.assertEqual(self.hook.run("ci-main-status --merge-gate o/r && pr-body-check o/r 5 && gh pr merge 5 -R cartwmic/coordinator").returncode, 2)
 
     def test_an_unknown_gh_command_or_flag_on_the_surface_is_refused_naming_the_table(self):
         for command in ("gh pe 5 -b x", "gh pr frobnicate 5", "gh api user --newflag", "gh pr -t T edit 5", "gh issue create --newflag"):

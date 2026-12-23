@@ -1,14 +1,14 @@
-"""Standing check on the homelab chat seat (ledger ask #1233, guard G5): the seat can only do what the golden list says, and CI fails when that stops being true.
+"""Standing check on the homelab chat (ledger ask #1233, guard G5): it can only do what the golden list says, and CI fails when that stops being true.
 
 The tool limit is Michael's requirement (ask #1228; tool set decision #3441). Everything here goes through the real files: the seat settings file rendered from its
-chezmoi template (`dot_claude/fleet/seat-homelab-chat.json.tmpl`), the hook command that file names, and the instance's launch arguments rendered by the T3 settings
-script. Nothing is a hand copy of the template output.
+chezmoi template (`dot_claude/fleet/seat-homelab-chat.json.tmpl`, which only the work computer still gets) and the hook command that file names. On a personal machine
+hooks/caller_limits.py puts the same script in front of every tool call of the homelab chat's threads (tests/caller-limits). Nothing is a hand copy of the template output.
 
   1. the denial set (kubectl delete, git push, board add, `queue; rm -rf ~`, Edit, Write, delegate_task, schedule_task, t3_thread_send to another thread) is refused by that command
   2. what the installed hook allows, over every tool name, bot verb and other Bash command in the golden file's `seen` lists, equals the golden `allowed` list (the sweep runs the script's
      main() in this process; the command must agree on one allowed and one refused probe of each sweep); the hook's own constants equal it too,
      so a tool, verb, thread or post flag added to the hook without a change to homelab_chat_allowed.golden.json fails; and the check fails on a hook that gained one (tested on a copy)
-  3. the instance's launch arguments keep --strict-mcp-config and an MCP file that holds hindsight only
+  3. the MCP file holds hindsight only
 
 Runs in CI as the `tests` job of .github/workflows/ci.yml: scripts/ci-linux.sh runs tests/t3-hub.
 """
@@ -17,7 +17,6 @@ import importlib.util
 import io
 import json
 import os
-import shlex
 import shutil
 import sys
 import tempfile
@@ -62,7 +61,7 @@ class Seat:
     """The real hook command from the rendered seat file, with the hook script installed where that command looks for it."""
 
     def __init__(self, script=None):
-        self.env = hub.fleet_env("personal")
+        self.env = hub.fleet_env(hub.WORK)
         seat = json.loads(self.env.render("dot_claude/fleet/seat-homelab-chat.json.tmpl"))
         self.command = seat["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
         self.target = self.env.home / ".local/share/agent-harness/hooks/homelab_chat_allowlist.py"
@@ -187,22 +186,6 @@ def hook_module_from_text(text):
     return module
 
 
-def launch_args(script):
-    """The seat instance's launch arguments, from the rendered T3 settings script."""
-    inst = json.loads(hub.run_script(script, hub.FIXTURE))["providerInstances"][hub.HOMELAB_CHAT]
-    return shlex.split(inst["config"]["launchArgs"])
-
-
-def launch_args_problems(args, home):
-    """What is wrong with the launch arguments; empty when --strict-mcp-config is there and the one MCP file is the seat's own."""
-    if args.count("--strict-mcp-config") != 1:
-        return ["no --strict-mcp-config: the seat would load every MCP server of the machine"]
-    if args.count("--mcp-config") != 1:
-        return ["not exactly one --mcp-config"]
-    mcp = Path(args[args.index("--mcp-config") + 1])
-    return [] if (mcp.name, str(mcp.parent)) == ("mcp-homelab-chat.json", "%s/.claude/fleet" % home) else ["the MCP file is %s, not the seat's own" % mcp]
-
-
 class StandingTest(unittest.TestCase):
     @pruned
     def test_the_denial_set_is_refused_by_the_command_in_the_rendered_seat_file(self):
@@ -288,32 +271,15 @@ class StandingTest(unittest.TestCase):
                 finally:
                     seat.close()
 
-    @pruned
-    def test_the_launch_arguments_keep_strict_mcp_config_and_a_hindsight_only_file(self):
-        script, home = hub.LinuxSettingsTest().render("linux")
-        args = launch_args(script)
-        self.assertEqual(launch_args_problems(args, home), [])
-        mcp = Path(args[args.index("--mcp-config") + 1])
-        settings = Path(args[args.index("--settings") + 1])
-        self.assertEqual(settings.name, "seat-homelab-chat.json")
-        for profile in ("personal", "axon-work-computer"):
-            env = hub.fleet_env(profile)
-            try:
-                servers = json.loads(env.render("dot_claude/fleet/%s.tmpl" % mcp.name))["mcpServers"]
-                self.assertEqual(list(servers), ["hindsight"], profile)
-            finally:
-                env.close()
-
-    @pruned
-    def test_the_check_fails_on_launch_arguments_without_strict_mcp_config_or_with_a_wider_file(self):
-        script, home = hub.LinuxSettingsTest().render("linux")
-        for name, old, new in (("no strict flag", " --strict-mcp-config", ""), ("the shared file", "mcp-homelab-chat.json", "mcp.json")):
-            with self.subTest(change=name):
-                self.assertIn(old, script)
-                self.assertNotEqual(launch_args_problems(launch_args(script.replace(old, new)), home), [])
+    def test_the_mcp_file_holds_hindsight_only(self):
+        env = hub.fleet_env(hub.WORK)
+        try:
+            self.assertEqual(list(json.loads(env.render("dot_claude/fleet/mcp-homelab-chat.json.tmpl"))["mcpServers"]), ["hindsight"])
+        finally:
+            env.close()
 
     def test_seat_permissions_allow_covers_both_home_and_tilde_homelab_bot_paths(self):
-        env = hub.fleet_env("personal")
+        env = hub.fleet_env(hub.WORK)
         try:
             seat = json.loads(env.render("dot_claude/fleet/seat-homelab-chat.json.tmpl"))
             allow = seat.get("permissions", {}).get("allow", [])

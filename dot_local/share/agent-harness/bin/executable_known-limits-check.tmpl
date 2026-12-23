@@ -1,3 +1,6 @@
+{{- /* Work computer only: on the personal profile pr-open writes the known limits itself and nothing judges the wording. It renders empty there, and chezmoi
+removes a target that renders empty. */ -}}
+{{ if ne .profile "personal" -}}
 #!/usr/bin/env python3
 """known-limits-check: every limit a PR body lists under "## Known limits" is tracked or accepted.
 
@@ -808,3 +811,4 @@ def run_check(argv, ctx):
 
 if __name__ == "__main__":
     raise SystemExit(main(sys.argv[1:]))
+{{ end -}}

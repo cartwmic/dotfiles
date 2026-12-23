@@ -40,9 +40,6 @@ import _runner  # noqa: E402
 import old_suite  # noqa: E402
 HOOKS_TMPL = ROOT / "dot_cursor/modify_hooks.json.tmpl"
 ADAPTER = ROOT / "dot_cursor/hooks/executable_browse_only_guard.py"
-CASES = ROOT / "tests/browse-only/cases.json"
-HOOK = ROOT / "dot_local/share/agent-harness/hooks/browse_only_hook.py"
-HOOK_CORE = ROOT / "dot_local/share/agent-harness/hooks/browse_only.py"
 MATCHER = "^(Shell|Read|Write|Edit|MCP:.*|CallDynamicTool)$"
 MATCHED = ["Shell", "Read", "Write", "Edit", "MCP:preview_open", "MCP:rea__inspect_web_page", "CallDynamicTool"]
 UNMATCHED = ["Glob", "Task"]
@@ -144,9 +141,8 @@ class CursorAdapterCases(unittest.TestCase):
             shutil.copy(ADAPTER, home / ".cursor/hooks/browse_only_guard.py")
             deployed = home / ".local/share/agent-harness/hooks"
             deployed.mkdir(parents=True)
-            for src in (HOOK, HOOK_CORE, HOOK_CORE.with_name("check_files.py")):
-                if src.is_file():
-                    shutil.copy(src, deployed / src.name)
+            for name in ("browse_only_hook.py", "browse_only.py", "check_files.py"):
+                shutil.copy(_runner.hook_of(profile).with_name(name), deployed / name)
             (cls.tmp / ("state-" + profile)).mkdir(parents=True)
 
         spec = importlib.util.spec_from_file_location("_browse_only_guard_inproc", ADAPTER)
@@ -166,7 +162,7 @@ class CursorAdapterCases(unittest.TestCase):
             return subprocess.run(["sh", "-c", command], input=raw, capture_output=True, text=True, timeout=30,
                                   env=dict(os.environ, HOME=str(home), XDG_STATE_HOME=str(state)))
         def fake_run(cmd, input="", **kw):
-            return _runner.run_hook_inproc(input, harness="cursor", home=home, state=state, cwd=kw.get("cwd"))
+            return _runner.run_hook_inproc(input, harness="cursor", home=home, state=state, cwd=kw.get("cwd"), profile=profile)
         old_home = os.environ.get("HOME")
         old_state = os.environ.get("XDG_STATE_HOME")
         try:
@@ -190,14 +186,10 @@ class CursorAdapterCases(unittest.TestCase):
             return subprocess.CompletedProcess([str(ADAPTER)], 1, "", "")
         return subprocess.CompletedProcess([str(ADAPTER)], 0, json.dumps(answer) + "\n", "")
 
-    @unittest.skipUnless(HOOK.is_file() and HOOK_CORE.is_file(), "browse_only_hook.py / browse_only.py not in the tree yet (core step)")
-    @unittest.skipUnless(CASES.is_file(), "tests/browse-only/cases.json not in the tree yet (core step)")
     def test_the_rendered_guard_denies_and_passes_the_shared_cases(self):
-        cases = json.loads(CASES.read_text())
-        self.assertTrue(cases, "cases.json is empty")
         for profile in PROFILES:
             seen_expect = set()
-            for case in filter(reaches_cursor, cases):
+            for case in filter(reaches_cursor, _runner.cases(profile=profile)):
                 with self.subTest(profile=profile, case=case.get("name", case)):
                     first = case["expect"] not in seen_expect
                     seen_expect.add(case["expect"])
@@ -212,11 +204,9 @@ class CursorAdapterCases(unittest.TestCase):
                         self.assertEqual(case["expect"], "allow", case.get("expect"))
                         self.assertEqual((r.returncode, r.stdout, r.stderr), (1, "", ""))
 
-    @unittest.skipUnless(HOOK.is_file() and HOOK_CORE.is_file(), "browse_only_hook.py / browse_only.py not in the tree yet (core step)")
-    @unittest.skipUnless(CASES.is_file(), "tests/browse-only/cases.json not in the tree yet (core step)")
     def test_a_direct_mcp_call_is_decided_the_same_way(self):
         # Cursor also names a direct MCP call MCP:<tool>; the adapter maps it to the mcp__ form the core decides by name.
-        cases = [c for c in json.loads(CASES.read_text()) if c["tool_name"].startswith("mcp__")]
+        cases = [c for c in _runner.cases() if c["tool_name"].startswith("mcp__")]
         self.assertTrue(cases, "cases.json holds no mcp__ case to translate")
         for case in cases:
             with self.subTest(case=case.get("name", case)):
@@ -227,7 +217,6 @@ class CursorAdapterCases(unittest.TestCase):
                 else:
                     self.assertEqual((r.returncode, r.stdout), (1, ""), r.stdout + r.stderr)
 
-    @unittest.skipUnless(HOOK.is_file() and HOOK_CORE.is_file(), "browse_only_hook.py / browse_only.py not in the tree yet (core step)")
     def test_a_direct_mcp_call_with_no_server_name_is_decided_by_its_tool_name(self):
         # What Cursor really sends: MCP:<tool>, no server. Browser-driving tool names are refused; Browse's own are not.
         for tool in ("preview_open", "browser_navigate", "navigate_page", "inspect_web_page", "launch_browser", "evaluate_script"):

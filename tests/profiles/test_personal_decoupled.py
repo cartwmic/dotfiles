@@ -46,8 +46,8 @@ ALLOWLIST = {
     "dot_local/bin/executable_workstream-rank": "work keeps its rank file under the coordinator folder; personal uses the state folder",
     "dot_local/bin/executable_dotfiles-apply": "same measures-path rule as main-batch-run",
     "dot_local/bin/executable_heavy-gate": "a comment only",
+    "dot_local/share/agent-harness/hooks/caller_limits.py": "the reminder after a shortened history names the Coordinator's hand-over (STATE.md); runs no coordinator code",
     "dot_t3/workflows/watchdog.ts": "the personal watchdog reads the Coordinator hand-over (STATE.md) to suppress parked threads",
-    "dot_t3/workflows/stewards.ts": "the two x-list stewards run tools/x-list from the coordinator checkout on the agent-host pod; the tool has no other home yet",
     "dot_local/share/agent-harness/rules/seats/coordinator.md": "source of the personal playbook that names its own hand-over note",
     "dot_local/share/agent-harness/seats/coordinator.md": "the Coordinator's own seat playbook; it names the Coordinator's hand-over note in its workspace (S5), which is personal by design and off the work profile",
     "dot_t3/workflows/coordinator-clear.ts": "the personal Coordinator's scheduled context clear (S5); it runs on omarchy only and is kept off the work profile",
@@ -55,11 +55,8 @@ ALLOWLIST = {
     # other work owns these (the coordinator instance, claims and alerts, the T3/Claude/Cursor hook installers, the door)
     "dot_local/bin/executable_claims.tmpl": "work computer only; the personal render is empty, so the command is not installed",
     "dot_local/bin/executable_intent-review-check.tmpl": "work computer only; the personal render is empty, so the command is not installed",
-    "dot_local/bin/executable_coordinatord-keeper": "keeps the coordinator daemon up; seat infrastructure",
-    "dot_local/bin/symlink_coordinator.tmpl": "the `coordinator` command itself",
-    "dot_local/bin/executable_homelab-chat-live-check": "OPEN DECISION for the owner: the family #homelab chat seat reads leads/homelab-chat.json; removing it changes what other people see",
-    "dot_local/share/agent-harness/coordinator-instance.tmpl": "the coordinator-instance file names the checkout; other work owns it",
-    "dot_local/share/agent-harness/hooks/door.json.tmpl": "names the coordinator's hook.ts for the work profile and the agent host pod; the personal desktop renders it disabled (coordinator_hook_off, HookInstallers below)",
+    "dot_local/share/agent-harness/coordinator-instance.tmpl": "work computer only; the personal render is empty, so the file is not installed",
+    "dot_local/share/agent-harness/hooks/door.json.tmpl": "names the coordinator's hook.ts for the work profile; the personal render is empty (HookInstallers below)",
     "dot_local/share/agent-harness/hooks/homelab_chat_allowlist.py": "OPEN DECISION for the owner: the #homelab chat seat's tool allowlist names the coordinator's ledger and lead commands; removing it changes what other people see",
     "dot_local/share/agent-harness/bin/executable_log-probe": "reads the coordinator's logs",
     "dot_local/share/agent-harness/public-text-classes.json.tmpl": "a private-detail pattern list, not a read",
@@ -70,16 +67,15 @@ ALLOWLIST = {
     "dot_local/share/agent-alert/SPEC.md": "documentation",
     "dot_local/share/agent-alert/tests/test_packaging.py": "agent-alert still writes the coordinator inbox",
     "dot_local/share/instances/launchd/local.coordinatord.work.plist.tmpl": "work daemon",
-    "dot_local/user_scripts/executable_instances_reconcile.sh": "coordinator instance reconcile",
-    "dot_claude/modify_settings.json.tmpl": "installs the coordinator's T3 hook and lead turn-end hook for the work profile and the agent host pod; the personal desktop removes them (coordinator_hook_off, HookInstallers below)",
-    "dot_cursor/modify_hooks.json.tmpl": "installs the coordinator's Cursor T3 hook for the work profile and the agent host pod; the personal desktop removes it (coordinator_hook_off, HookInstallers below)",
+    "dot_local/user_scripts/executable_instances_reconcile.sh": "the work daemon; on a personal Mac it only stops a daemon that dotfiles started",
+    "dot_claude/modify_settings.json.tmpl": "installs the coordinator's T3 hook and lead turn-end hook for the work profile; every personal machine removes them (coordinator_hook_off, HookInstallers below)",
+    "dot_cursor/modify_hooks.json.tmpl": "installs the coordinator's Cursor T3 hook for the work profile; every personal machine removes it (coordinator_hook_off, HookInstallers below)",
     "dot_pi/private_agent/extensions/coordinator-helper-gate/config.json.tmpl": "a coordinator extension",
     "dot_pi/private_agent/extensions/coordinator-helper-gate/index.test.ts": "a coordinator extension",
     "dot_pi/private_agent/extensions/coordinator-helper-gate/README.md": "a coordinator extension",
     "dot_pi/private_agent/extensions/lead-turn-end/config.json.tmpl": "a coordinator extension",
     "dot_pi/private_agent/extensions/lead-turn-end/README.md": "a coordinator extension",
     "dot_local/share/agent-harness/workflow_clients/fleet_sources.py": "reads statev2.sqlite?mode=ro and local coordinator state files (actions.jsonl, STATE.md) read-only for fleet-view; runs no coordinator code and writes nothing",
-    "dot_local/share/mistakes-report/copy_landing_log.py": "reads land's log (actions.jsonl) read-only and sends the agent pod a cut-down copy; runs no coordinator code and writes nothing there",
     # vouch waive checks the owner's answer in the ledger; it opens the file read-only and runs no coordinator code
     "dot_local/share/vouch/vouch/vouch_ledger.py": "vouch waive reads one owner-answered ask from coordinator/ledger.sqlite under the data folder, opened read-only (mode=ro); it runs no coordinator code and writes nothing there",
     "dot_local/share/vouch/vouch/CONTRACT.md": "documents the ledger path vouch_ledger.py reads read-only for vouch waive",
@@ -160,11 +156,17 @@ class Tripwire(unittest.TestCase):
         self.assertEqual(r.returncode, 2, r.stderr)
         self.assertIn("~/git/cartwmic-homelab-v2/scripts/merge-pr.sh", r.stderr)
 
-    def test_the_hook_does_not_guard_a_coordinator_checkout_or_arm_the_issue_rule(self):
-        for command in ("git -C %s/git/coordinator merge origin/main" % self.home, "gh issue create --title t --body x"):
+    def test_the_hook_does_not_guard_a_coordinator_checkout(self):
+        r = self.hook("git -C %s/git/coordinator merge origin/main" % self.home)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.tripped(), "")
+
+    def test_the_hook_sends_an_issue_to_the_tool_that_reads_it_for_private_details(self):
+        for command in ("gh issue create --title t --body x", "gh issue create --title t --body-file -", "gh api repos/acme/app/issues -f title=t"):
             with self.subTest(command=command):
                 r = self.hook(command)
-                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertIn("issue-open --title T --body-file F", r.stderr)
         self.assertEqual(self.tripped(), "")
 
     def test_pr_record_answers_path_without_running_the_checkout_script_or_node(self):
@@ -278,9 +280,9 @@ def render_to_file(path, template, profile):
 
 
 class HookInstallers(unittest.TestCase):
-    """The coordinator's hooks (T3 hook entries in Claude and Cursor, the lead turn-end Stop hook, the door, the two Pi extension configs) are off on the personal desktop and on
-    where it is asked for: the work profile, the agent host pod (container mode) and a personal machine whose local data names a coordinator checkout. A stub hook.ts that writes a marker
-    when node runs it stands where the checkout would be: the personal desktop render must never run it."""
+    """The coordinator's hooks (T3 hook entries in Claude and Cursor, the lead turn-end Stop hook, the door, the two Pi extension configs) are off on every personal machine, the agent
+    host pod and a machine whose local data still names a checkout included, and on for the work profile. A stub hook.ts that writes a marker when node runs it stands where the checkout
+    would be: no personal render may run it."""
     TEMPLATES = {"claude": "dot_claude/modify_settings.json.tmpl", "cursor": "dot_cursor/modify_hooks.json.tmpl", "door": "dot_local/share/agent-harness/hooks/door.json.tmpl",
                  "lead": "dot_pi/private_agent/extensions/lead-turn-end/config.json.tmpl", "gate": "dot_pi/private_agent/extensions/coordinator-helper-gate/config.json.tmpl"}
 
@@ -292,44 +294,32 @@ class HookInstallers(unittest.TestCase):
         stub = self.home / "git/coordinator/src/t3-hook/hook.ts"
         stub.parent.mkdir(parents=True)
         stub.write_text('import fs from "node:fs";\nfs.appendFileSync(process.env.HOOK_MARKER, "ran\\n");\nconsole.log(JSON.stringify({schema: 1, entries: []}));\n')
+        self.named = "instances:\n  coordinator:\n    repo: %s\n" % (self.home / "git/coordinator")
 
-    def go(self, name, profile, data=""):
-        return render(self.TEMPLATES[name], profile, self.home, data, {"HOOK_MARKER": str(self.marker)})
+    def assertHooks(self, on, profile, data=""):
+        def go(name):
+            return render(self.TEMPLATES[name], profile, self.home, data, {"HOOK_MARKER": str(self.marker)})
+        want = "true" if on else "false"
+        claude = go("claude")
+        self.assertIn("T3_WANT=" + want, claude)
+        self.assertIn("LEAD_STOP_WANT=" + want, claude)
+        self.assertIn("T3_WANT=" + want, go("cursor"))
+        for name in ("lead", "gate"):
+            self.assertEqual(json.loads(go(name))["enabled"], on, name)
+        self.assertEqual(go("door").strip() != "", on, "the door file is on the work computer only")
+        self.assertEqual(self.marker.exists(), on, "whether a render ran the coordinator's hook.ts")
 
-    def test_the_personal_desktop_installs_none_and_runs_no_coordinator_checkout(self):
-        claude = self.go("claude", PERSONAL)
-        self.assertIn("T3_WANT=false", claude)
-        self.assertIn("LEAD_STOP_WANT=false", claude)
-        self.assertIn("T3_WANT=false", self.go("cursor", PERSONAL))
-        self.assertEqual(json.loads(self.go("door", PERSONAL))["enabled"], False)
-        self.assertEqual(json.loads(self.go("lead", PERSONAL))["enabled"], False)
-        self.assertEqual(json.loads(self.go("gate", PERSONAL))["enabled"], False)
-        self.assertFalse(self.marker.exists(), "a render ran the coordinator's hook.ts on the personal desktop")
-
-    def test_a_personal_machine_that_names_a_coordinator_checkout_keeps_them_and_so_does_the_work_profile(self):
-        named = "instances:\n  coordinator:\n    repo: %s\n" % (self.home / "git/coordinator")
-        for profile, data in ((PERSONAL, named), ("axon-work-computer", named)):
-            with self.subTest(profile=profile):
-                self.marker.unlink(missing_ok=True)
-                self.assertIn("T3_WANT=true", self.go("claude", profile, data))
-                self.assertIn("LEAD_STOP_WANT=true", self.go("claude", profile, data))
-                self.assertIn("T3_WANT=true", self.go("cursor", profile, data))
-                self.assertEqual(json.loads(self.go("door", profile, data))["enabled"], True)
-                self.assertEqual(json.loads(self.go("lead", profile, data))["enabled"], True)
-                self.assertEqual(json.loads(self.go("gate", profile, data))["enabled"], True)
-                self.assertTrue(self.marker.exists(), "the hook was not asked for its entries")
+    def test_a_personal_machine_installs_none_and_runs_no_coordinator_checkout(self):
+        for data in ("", self.named, "agentHost:\n  removeCoordinatorHook: false\n" + self.named):
+            with self.subTest(data=data):
+                self.assertHooks(False, PERSONAL, data)
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "container mode is Linux only")
-    def test_the_agent_host_pod_keeps_them(self):
-        data = "container:\n  enabled: true\n"
-        self.assertIn("T3_WANT=true", self.go("claude", PERSONAL, data))
-        self.assertEqual(json.loads(self.go("door", PERSONAL, data))["enabled"], True)
+    def test_the_agent_host_pod_installs_none(self):
+        self.assertHooks(False, PERSONAL, "container:\n  enabled: true\n" + self.named)
 
-    def test_the_remove_switch_still_wins_everywhere(self):
-        data = "agentHost:\n  removeCoordinatorHook: true\ninstances:\n  coordinator:\n    repo: %s\n" % (self.home / "git/coordinator")
-        self.assertIn("T3_WANT=false", self.go("claude", PERSONAL, data))
-        self.assertEqual(json.loads(self.go("door", PERSONAL, data))["enabled"], False)
-
+    def test_the_work_profile_keeps_them(self):
+        self.assertHooks(True, "axon-work-computer", self.named)
 
 
 if __name__ == "__main__":

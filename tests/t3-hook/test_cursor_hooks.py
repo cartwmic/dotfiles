@@ -1,6 +1,6 @@
-"""dot_cursor/modify_hooks.json.tmpl installs the coordinator's Cursor T3 hooks on both desktop profiles
-from `src/t3-hook/hook.ts --print-cursor-hooks-json`, keeping unrelated hooks and older checkouts intact,
-and one Shell guard entry (tests/cursor/test_shell_guard.py runs that entry) whatever the coordinator checkout is.
+"""dot_cursor/modify_hooks.json.tmpl installs the coordinator's Cursor T3 hooks on the work profile
+from `src/t3-hook/hook.ts --print-cursor-hooks-json`, keeping unrelated hooks and older checkouts intact, removes them on every
+personal machine (whatever its local data says), and installs one Shell guard entry (tests/cursor/test_shell_guard.py runs that entry) whatever the coordinator checkout is.
 
     python3 -m unittest discover -s tests/t3-hook -v
 """
@@ -18,7 +18,7 @@ sys.path.insert(0, str(ROOT / "tests/support"))
 import source_slice  # noqa: E402  (a render reads a slice of the source: only the templates its text reaches)
 HOOKS_TMPL = ROOT / "dot_cursor/modify_hooks.json.tmpl"
 WORK, PERSONAL = "axon-work-computer", "personal"
-STATE = {PERSONAL: "$HOME/.local/share/coordinator", WORK: "$HOME/.local/share/coordinator-work"}
+STATE = "$HOME/.local/share/coordinator-work"
 SCRATCH = Path(tempfile.mkdtemp())
 
 
@@ -94,7 +94,7 @@ def tearDownModule():
 
 @unittest.skipUnless(shutil.which("chezmoi") and shutil.which("jq"), "chezmoi and jq needed")
 class CursorHooksModifyTest(unittest.TestCase):
-    def test_installs_printed_cursor_hooks_on_both_profiles_and_preserves_user_hooks(self):
+    def test_installs_printed_cursor_hooks_on_the_work_profile_only_and_preserves_user_hooks(self):
         user = {"version": 1, "hooks": {"beforeSubmitPrompt": [{"command": "echo user"}], "preToolUse": [{"command": "node /old/src/t3-hook/hook.ts"}]}}
         for profile in (PERSONAL, WORK):
             script = render({"profile": profile, "instances": {"coordinator": {"repo": NEW}}})
@@ -105,8 +105,12 @@ class CursorHooksModifyTest(unittest.TestCase):
             self.assertEqual(out["hooks"]["beforeSubmitPrompt"][0], {"command": "echo user"})
             cmds = [h["command"] for arr in out["hooks"].values() for h in arr]
             self.assertFalse(any("/old/" in c for c in cmds))
-            self.assertTrue(any("src/t3-hook/hook.ts" in c and STATE[profile] in c for c in cmds))
-            self.assertTrue(any("src/t3-coordinator/hook.ts" in c and STATE[profile] in c for c in cmds))
+            for script_path in ("src/t3-hook/hook.ts", "src/t3-coordinator/hook.ts"):
+                self.assertEqual(any(script_path in c and STATE in c for c in cmds), profile == WORK, profile)
+                self.assertEqual(any(script_path in c for c in cmds), profile == WORK, profile)
+            if profile == WORK:  # byte for byte: nothing in front of node but the state folder (no cache variable, so a call writes nothing under HOME)
+                self.assertIn('COORDINATOR_STATE_DIR="%s" node --experimental-strip-types --disable-warning=ExperimentalWarning \'%s/src/t3-hook/hook.ts\' --cursor' % (STATE, NEW),
+                              [c.removesuffix(" || exit 2") for c in cmds])
             # Idempotent on second apply
             r2 = subprocess.run(["sh", "-c", script], input=r.stdout, capture_output=True, text=True, timeout=30)
             self.assertEqual(r2.stdout, r.stdout)
@@ -142,11 +146,11 @@ class CursorHooksModifyTest(unittest.TestCase):
                     pre = json.loads(r.stdout)["hooks"]["preToolUse"]
                     self.assertEqual([h for h in pre if "shell_guard.py" in h["command"]], [GUARD])
                     self.assertIn(foreign, pre)
-                    self.assertEqual(any("src/t3-hook/hook.ts" in h["command"] for h in pre), name == "new")  # the T3 entries stay as they were
+                    self.assertEqual(any("src/t3-hook/hook.ts" in h["command"] for h in pre), profile == WORK and name == "new")  # the T3 entries stay as they were on work, and are on no personal machine
                     r2 = subprocess.run(["sh", "-c", script], input=r.stdout, capture_output=True, text=True, timeout=30)
                     self.assertEqual(r2.stdout, r.stdout)
 
-    def test_the_agent_check_relay_is_personal_only_added_once_and_keeps_foreign_and_t3_stop_hooks(self):
+    def test_the_agent_check_relay_is_personal_only_added_once_and_keeps_foreign_stop_hooks(self):
         foreign = {"command": "echo mine"}
         stale_relay = {"command": "python3 /old/hooks/cursor_agent_check.py stop"}  # an older spelling of ours: replaced, not duplicated
         user = {"version": 1, "hooks": {"stop": [foreign, stale_relay], "afterAgentResponse": [foreign]}}
@@ -163,13 +167,14 @@ class CursorHooksModifyTest(unittest.TestCase):
                 self.assertEqual([h for h in hooks["stop"] if "cursor_agent_check" in h["command"]], [RELAY_STOP])
                 self.assertEqual(hooks["afterAgentResponse"], [foreign, RELAY_AFTER])
                 self.assertIn(foreign, hooks["stop"])
-                self.assertEqual(any("src/t3-coordinator/hook.ts" in h["command"] for h in hooks["stop"]), name == "new")  # the T3 stop entry stays
+                self.assertFalse(any("src/t3-coordinator/hook.ts" in h["command"] for h in hooks["stop"]))
                 r2 = subprocess.run(["sh", "-c", personal], input=r.stdout, capture_output=True, text=True, timeout=30)
                 self.assertEqual(r2.stdout, r.stdout)
                 # The work render leaves a relay entry another profile wrote alone only if it is not ours; it never adds one.
                 w = subprocess.run(["sh", "-c", work], input=json.dumps(user), capture_output=True, text=True, timeout=30)
                 self.assertEqual((w.returncode, w.stderr), (0, ""))
                 self.assertNotIn(RELAY_STOP, json.loads(w.stdout)["hooks"]["stop"])
+                self.assertEqual(any("src/t3-coordinator/hook.ts" in h["command"] for h in json.loads(w.stdout)["hooks"]["stop"]), name == "new")  # the T3 stop entry stays
                 self.assertNotIn(RELAY_AFTER, json.loads(w.stdout)["hooks"].get("afterAgentResponse", []))
 
 
