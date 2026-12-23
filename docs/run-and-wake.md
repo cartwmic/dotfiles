@@ -1,6 +1,6 @@
 # run-and-wake
 
-`run-and-wake` runs a command detached and, when it exits, wakes the T3 Code thread that started it with one tagged message. A worker can start a long or gated job and end its turn; a T3 builder waits for it with `run-and-wake --wait <job>` instead (see the builders bullet below). Nobody polls, and a message that would say nothing new is not sent (see "Wakes that say nothing new").
+`run-and-wake` runs a command detached and, when it exits, wakes the T3 Code thread that started it with one tagged message. A worker can start a long or gated job and end its turn. Only a builder on the work profile waits for it, with `run-and-wake --wait <job>` (see "The caller may end its turn while the job runs" below). Nobody polls, and a message that would say nothing new is not sent (see "Wakes that say nothing new").
 
 ```sh
 run-and-wake -- heavy-gate --wait 7200 -- npm test
