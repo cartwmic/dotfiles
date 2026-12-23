@@ -1,7 +1,6 @@
 """gh_surface through the real hook: refuse_pattern_kill.py, run as a script from a temp copy of the hooks directory, the way every harness runs it.
 
-test_gh_surface.py reads the module's own verdicts. This file runs a whole command line through the hook script (profile personal, in a container so the issue rule is
-armed) and reads the exit code: 2 refused, 0 allowed. It holds the cases the wiring has to change (the holes that were open, reached by `gh api`, and `gh issue edit` text), the
+test_gh_surface.py reads the module's own verdicts. This file runs a whole command line through the hook script (profile personal) and reads the exit code: 2 refused, 0 allowed. It holds the cases the wiring has to change (the holes that were open, reached by `gh api`, and `gh issue edit` text), the
 cases that must not change (the sanctioned writers, state changes, comments, and every gh command in the two review skills), and a run with the table switched off, to show
 the cases above can fail.
 """
@@ -33,7 +32,7 @@ UNCHANGED = ["P6", "P7", "P8", "S1", "S2", "S3", "S4", "S6", "B6", "C1", "C2", "
 
 
 class Runs:
-    """The personal profile's rendered hooks in a container (the agent host pod, where the issue rule is armed: `container` is true), in a git checkout whose origin is GitHub,
+    """The personal profile's rendered hooks in a git checkout whose origin is GitHub,
     with a stub `public-text-check` that says the repository is private, so a comment reaches the gh rules. `run(command)` is the hook's process."""
 
     def __init__(self, surface_source=None):
@@ -41,7 +40,6 @@ class Runs:
         self.hooks = Path(self.tmp) / "hooks"
         shutil.copytree(HOOKS, self.hooks, ignore=shutil.ignore_patterns("__pycache__"))
         (self.hooks / "profile").write_text("personal\n")
-        (self.hooks / "container").write_text("true\n")
         if surface_source is not None:
             (self.hooks / "gh_surface.py").write_text(surface_source)
         self.bin = Path(self.tmp) / "bin"

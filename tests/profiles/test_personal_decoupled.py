@@ -156,11 +156,17 @@ class Tripwire(unittest.TestCase):
         self.assertEqual(r.returncode, 2, r.stderr)
         self.assertIn("~/git/cartwmic-homelab-v2/scripts/merge-pr.sh", r.stderr)
 
-    def test_the_hook_does_not_guard_a_coordinator_checkout_or_arm_the_issue_rule(self):
-        for command in ("git -C %s/git/coordinator merge origin/main" % self.home, "gh issue create --title t --body x"):
+    def test_the_hook_does_not_guard_a_coordinator_checkout(self):
+        r = self.hook("git -C %s/git/coordinator merge origin/main" % self.home)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.tripped(), "")
+
+    def test_the_hook_sends_an_issue_to_the_tool_that_reads_it_for_private_details(self):
+        for command in ("gh issue create --title t --body x", "gh issue create --title t --body-file -", "gh api repos/acme/app/issues -f title=t"):
             with self.subTest(command=command):
                 r = self.hook(command)
-                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertIn("issue-open --title T --body-file F", r.stderr)
         self.assertEqual(self.tripped(), "")
 
     def test_pr_record_answers_path_without_running_the_checkout_script_or_node(self):
