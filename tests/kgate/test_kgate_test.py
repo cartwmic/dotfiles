@@ -387,11 +387,11 @@ class Command(unittest.TestCase):
 
     def test_a_test_stopped_here_that_gets_no_place_says_both(self):
         """It never ran on the cluster, and it ran here in part."""
-        self.limit = 2
+        self.setup = A_MINUTE % str(self.pids)
         (self.fake / "quota-full").write_text("12")
         code, out, err = self.ask("tests/slow/test_s.py", "C.test_slow", FAKE_QUOTA_CPU="12")
         self.assertEqual((code, out), (69, ""), err)
-        self.assertIn("not done after 2 s here, so it was stopped", err)
+        self.assertIn("not done after 60 s here, so it was stopped", err)
         self.assertRegex(self.last(err), r"^NEVER RAN on the cluster \(neither a pass nor a fail\): it got no place there; .* it ran here .* was stopped, .*: quota not available ")
         self.assertNothingLeft()
 
