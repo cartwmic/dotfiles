@@ -942,22 +942,30 @@ data.base=commit('main-moved',base,{unrelated:'from main\n'});
 git('switch','-q','price'); git('merge','-q','--no-edit',data.base); push();
 assert.equal((await review()).agents.length,0);
 await merges(); assert.equal(asked().key,ask.key);
-settle('fixed',doubt(first)); says=()=>({});
+settle('fixed',doubt(first));
 change("print('a  b')\n");
 says=name=>name===second.name?unfit('It adds two pages.'):{};
 const again=await review();
 assert.doesNotMatch(told(again,first),/Say it again/);
-assert.equal(told(again,second),'Last time you said it does not fit: It adds a page. The owner approved it all the same. Say it again only if that is wrong or this diff adds a new misfit.');
+assert.equal(told(again,second),'Last time you said it does not fit: It adds a page. The owner approved it all the same. Say it again only if this diff adds a new misfit.');
 // A new doubt does ask again.
 const newer='3-'+second.name+'-fits';
 await reject('',new RegExp('settle 7 '+newer),[7],'',{change:null});
 settle('declined',newer);
 await reject('',/Await owner decision fits-2,/,[7],'',{change:null});
 assert.notEqual(asked().key,ask.key); assert.match(asked().decision,/It adds two pages\./);
+// It says the same after the lead's reason, and the owner says no. The next review tells it so.
+says=name=>name===second.name?unfit('It adds two pages.'):{};
+change("print('a   b')\n");
+assert.match(told(await review(),second),/It adds two pages\. The lead marked that declined \(Line 2 is in\.\)\. Say it again only if that is wrong or/);
+settle('declined','4-'+second.name+'-fits');
+await reject('',/Await owner decision fits-3,/,[7],'',{change:null});
+decision('fits-3',asked(),'reject','no','Leave the pages out.');
+await reject('',/An answered owner card for this exact request is required/,[7],'',{change:null});
 // The reviewer takes it back.
 says=()=>({});
-change("print('a   b')\n");
-assert.match(told(await review(),second),/It adds two pages\. The lead marked that declined \(Line 2 is in\.\)\. Say it again only if/);
+change("print('a    b')\n");
+assert.equal(told(await review(),second),'Last time you said it does not fit: It adds two pages. The owner said no to the merge (Leave the pages out.). Say it again unless this diff settles it.');
 await merges(); assert(!fs.existsSync(file('decision')));
 """)
 
@@ -973,6 +981,12 @@ fs.rmSync(file('decision'),{force:true});
 await review();
 assert.equal((await land('',[7],'',{change:null})).outcome,'merged');
 assert(!fs.existsSync(file('decision')),'both are fixed');
+// The same for one reviewer's doubt.
+reviewed(7,doubted([first]));
+cli('settle','7',doubt(first),'fixed');
+await review();
+assert.equal((await land('',[7],'',{change:null})).outcome,'merged');
+assert(!fs.existsSync(file('decision')),'the only doubt is fixed');
 // The lead sent both to the owner itself, so there is no second question about them.
 const own=r=>[first,second].reduce((all,seat)=>R.addMark(all,doubt(seat),mark('declined',{card:'own-'+seat.name})),doubted([first],[second])(r));
 reviewed(7,own);
@@ -2365,9 +2379,9 @@ starts({kind:'fixes'},'Judge the fixes against it');
 has(sent({},[],[1,2]),claim+' approved line-1, line-2. This is a claim, not a fact.');
 for(const kind of ['full','fixes']){
  has(sent({kind}),'A defect or a gap in the work is a finding, not a misfit. Set fits to false only if the work does something the owner did not approve, breaks an exclusion, or leaves out an approved line it claims. Say why in fitsReason.');
- const before=done(a,{fits:false,fitsReason:'It drops line 2.'}), repeat='Say it again only if';
+ const before=done(a,{fits:false,fitsReason:'It drops line 2.'}), repeat='Say it again';
  has(sent({kind,before}),last+' It drops line 2.'); lacks(sent({kind,before,settled:''}),repeat);
- has(sent({kind,before,settled:'The lead says no.'}),last+' It drops line 2. The lead says no. '+repeat+' that is wrong or this diff adds a new misfit.');
+ has(sent({kind,before,settled:'The lead says no. '+repeat+' if so.'}),last+' It drops line 2. The lead says no. '+repeat+' if so.');
  lacks(sent({kind,before:done(a)}),last);
 }
 """)

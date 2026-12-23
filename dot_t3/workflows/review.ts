@@ -17,7 +17,7 @@ import type { Loaded } from "../../.local/share/agent-harness/workflow_clients/l
 const { workflow, agent } = T3;
 type Payload = { repo: string; project: string; projectPath: string; pr: number; change_id: string; notifyThreadId?: string };
 // What one reviewer reads in this round: the diff from `from` to the head, and the fixes to recheck.
-// `settled` says what became of its last doubt, if the lead or the owner answered it.
+// `settled` says what became of its last doubt and when to say it again, if the lead or the owner answered it.
 type Job = { seat: Reviewer; kind: "full" | "fixes"; from: string; conflict: boolean; fixed: Finding[]; before?: Reviewed; settled?: string };
 const Answer = Schema.Struct({
   findings: Schema.Array(Schema.Struct({ key: Schema.String, where: Schema.String, breaks: Schema.String, happens: Schema.String, serious: Schema.Boolean })),
@@ -36,7 +36,7 @@ export function brief(p: Payload, item: Loaded, job: Job, all: string[], princip
   const fits = "A defect or a gap in the work is a finding, not a misfit. Set fits to false only if the work does something the owner did not approve, " +
     "breaks an exclusion, or leaves out an approved line it claims. Say why in fitsReason." +
     (job.before && !job.before.fits ? " Last time you said it does not fit: " + job.before.fitsReason +
-      (job.settled ? " " + job.settled + " Say it again only if that is wrong or this diff adds a new misfit." : "") : "");
+      (job.settled ? " " + job.settled : "") : "");
   const asked = job.kind === "full" ? [
     "Answer in this order.",
     "1. findings: what would break for a user? " + wrong,
@@ -153,7 +153,10 @@ workflow("review", {
     const settled = (seat: Reviewer) => {
       const doubt = doubts(record).raised.findLast(item => item.reviewer === seat.name), mark = doubt && record.marks[doubt.id];
       if (!mark || mark.mark === "fixed") return "";
-      return card?.choice === "approve" && card.answeredBy ? "The owner approved it all the same." : "The lead marked that " + mark.mark + " (" + mark.reason + ").";
+      const no = card?.reason ? " (" + card.reason + ")" : "";
+      if (card?.answeredBy) return card.choice === "approve" ? "The owner approved it all the same. Say it again only if this diff adds a new misfit."
+        : "The owner said no to the merge" + no + ". Say it again unless this diff settles it.";
+      return "The lead marked that " + mark.mark + " (" + mark.reason + "). Say it again only if that is wrong or this diff adds a new misfit.";
     };
     const jobs: Job[] = [];
     for (const seat of reviewers.filter(seat => !finished(record.rounds[round - 1], seat))) {
