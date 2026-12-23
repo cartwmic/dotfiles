@@ -9,8 +9,9 @@ T3 puts the thread's id in T3CODE_THREAD_ID; a helper inside the session and a `
 A session T3 did not start is not limited. The callers:
   homelab-chat  a thread of the homelab chat's own T3 project. It may make the calls homelab_chat_allowlist.py allows. Its project ids are in HOMELAB_FILE, on the
                 machine that runs the chat. T3 runs these threads in approval-required mode, so a call that passes is answered with an explicit allow.
-  read-only     a scheduled job (`run-steward` of stewards.ts) that is not in `lead_jobs` of seats.json; a thread whose brief says `Seat: Scout`; a thread an agent or a
-                workflow made that runs the model of reading helpers (`scout` in seat-models.json) and has no other `Seat:` line. It may use READ_ONLY_TOOLS. The shell is one of them, so this stops the
+  read-only     a scheduled job (`run-steward` of stewards.ts) that is not in `lead_jobs` of seats.json; a thread a T3 schedule opened, whatever its brief says (a thread that
+                only gets a scheduled message later is not one); a thread whose brief says `Seat: Scout`; a thread an agent or a workflow made that runs the model of
+                reading helpers (`scout` in seat-models.json) and has no other `Seat:` line. It may use READ_ONLY_TOOLS. The shell is one of them, so this stops the
                 writing tools, not every write.
   normal        everybody else. The check says nothing. A helper T3 shows as a thread of its own has its parent's answer. The notice relay (RELAY_FILE,
                 docs/container-mode.md) is normal by its id alone, read at every call, so that notices still go out when the record cannot be read.
@@ -129,11 +130,11 @@ def classify(db, thread_id):
             if thread_id.startswith("workflow:"):  # the job itself, whatever its first message says. The helpers it starts carry its name too: their own brief decides
                 return NORMAL
     seats = seat_reader()
-    brief = seats.Seats(db).thread(thread_id).brief
-    if not brief.strip():
+    first = seats.Seats(db).thread(thread_id)
+    if not first.brief.strip():
         raise LookupError("the thread has no first message")
-    seat = seat_in(brief, seats)
-    if seat == "scout":
+    seat = seat_in(first.brief, seats)
+    if seat == "scout" or first.scheduled:
         return READ_ONLY
     made_by, model = thread["createdBy"], thread["modelSelection"]["model"]
     if seat or made_by == "user" or model != field(os.path.join(CONFIG, "seat-models.json"), "scout")["model"]:

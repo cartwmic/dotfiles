@@ -242,7 +242,7 @@ In Antigravity one program answers for this check and the [browse-only](#browse-
 
 | Thread | May use |
 |---|---|
-| Read-only: a reading helper (`Seat: Scout`), or a scheduled job that is not in `lead_jobs` of `seats.json` | `READ_ONLY_TOOLS` in the script. A tool or connection added later is refused until it is put on that list. |
+| Read-only: a reading helper (`Seat: Scout`), a scheduled job that is not in `lead_jobs` of `seats.json`, or a thread a T3 schedule opened | `READ_ONLY_TOOLS` in the script. A tool or connection added later is refused until it is put on that list. |
 | The homelab chat's T3 project | What `homelab_chat_allowlist.py` allows. The project ids are in `/etc/agent-harness/homelab-chat.json` (`{"projectIds": ["..."]}`), only on the machine that runs the chat. |
 | Every other thread | Everything; the script says nothing. |
 
