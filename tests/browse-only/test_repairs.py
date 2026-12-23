@@ -44,6 +44,18 @@ class HonestWork(HookCase):
         command = "printf '%s' > /tmp/points.json" % text
         self.assert_allowed(self.run_command(command), "a list of 40 objects")   # a check that runs out of time refuses
 
+    def test_a_cleanup_that_cannot_reach_into_a_protected_folder_runs(self):
+        find = "find ~/.pi/agent/extensions -maxdepth %d %s"
+        for depth, rest in ((1, "-type f -name '*.bak' -delete"), (1, "-name '*.bak' -delete"), (1, "-type f -delete")):
+            self.assert_allowed(self.run_command(find % (depth, rest)), rest)
+        for depth, rest in ((2, "-type f -name '*.ts' -delete"), (1, "-name 'browse*' -exec rm -r {} +")):
+            self.assert_refused(self.run_command(find % (depth, rest)), rest)
+
+    def test_a_move_of_a_check_to_a_computed_name_is_refused(self):
+        self.assert_refused(self.run_command('f=~/.claude/settings.json; mv "$f" $(mktemp)'), "the source is known")
+        for command in ("mv ~/notes.md $(mktemp)", "mv $(mktemp) ~/.claude/"):
+            self.assert_allowed(self.run_command(command), command)
+
     def test_one_part_of_a_path_against_a_name(self):
         spec = importlib.util.spec_from_file_location("browse_only_repairs", CORE)
         core = importlib.util.module_from_spec(spec)

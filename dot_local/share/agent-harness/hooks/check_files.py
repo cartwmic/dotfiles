@@ -243,6 +243,8 @@ class CheckFiles:
             sources, dest = plain, "."
         elif len(plain) >= 2:
             sources, dest = plain[:-1], plain[-1]
+        elif exe == "mv":  # the other name is a $(...), which the core leaves out
+            return self._first(plain, self.writes, place)
         else:
             return None
         if exe == "mv":
@@ -292,7 +294,8 @@ class CheckFiles:
                 below = len(entry) - len(top)
                 if not _named(entry, top) or below < 0 and not whole or depth is not None and below > depth:
                     continue
-                if any(not _meet(entry[-1], name) for name in names) and not whole:
+                alone = whole and depth == below  # only the folder itself is in reach, no file in it
+                if alone and "-type" in tests or any(not _meet(entry[-1], name) for name in names) and (alone or not whole):
                     continue
                 found = "/".join([self.home] + (entry if below >= 0 else top))
                 for action in actions:
