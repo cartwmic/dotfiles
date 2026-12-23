@@ -348,6 +348,42 @@ for (const [source,text] of [['mobile','all approved'],['web','[Assistant quote]
 }
 """)
 
+    def test_the_owners_voice_assistant_speaks_for_the_owner(self):
+        self.journey(r"""
+const signIn=path.join(scratchHome,'.config/agent-harness/owner-sign-in');
+const own='made-up-sign-in', target=repo+'#7@'+head;
+const spoken=(name,who=own)=>'message:mcp:client%3A'+who+':thread-send:'+name;
+const outside={createdBy:'agent',creationSource:'mcp'};
+const override={key:'land-override:'+target,decision:'Override review for '+target+'?',choices:['override','hold']};
+const ask=(id,ownerMessage,extra={},request=question(record),choice='approve')=>{
+ decision(id,request,choice,'approve','incident',{...outside,...extra,answer:{ownerMessage}});
+ return ()=>readCard(id).answeredBy;
+};
+const change=ask('spoken',spoken('1')), merge=ask('spoken-merge',spoken('2'),{text:'Merge anyway.'},override,'override');
+const refused={
+ 'another sign-in':ask('other',spoken('3','another')), 'a longer id':ask('longer',spoken('4',own+'-2')),
+ 'the id in the text only':ask('text','message:mcp:thread-send:5',{text:spoken('5')}),
+ 'another thread':ask('elsewhere',spoken('6'),{thread:'other'}), 'before the card':ask('early',spoken('7'),{time:'2026-12-19T00:00:00Z'}),
+ 'after the answer':ask('late',spoken('8'),{time:'2026-12-19T00:04:00Z'}), 'a blank message':ask('empty',spoken('9'),{text:' '}),
+};
+const none=()=>{ assert.equal(change(),''); assert.equal(merge(),''); assert.equal(readCard('card').answeredBy,'Main','a typed one still works'); };
+none();
+fs.mkdirSync(path.dirname(signIn),{recursive:true});
+fs.writeFileSync(signIn,'\n'); none();
+assert.equal(ask('no-id',spoken('10',''))(),'','an empty file names nobody');
+fs.writeFileSync(signIn,own+'\n');
+assert.equal(change(),'Main'); assert.equal(merge(),'Main');
+for (const [name,by] of Object.entries(refused)) assert.equal(by(),'',name);
+fs.writeFileSync(file('intent.json'),JSON.stringify({...record,card:'spoken'}));
+cli('verify-intent','intent.json');
+assert.equal(log().at(-1).owner_message,spoken('1','hidden'));
+assert(!fs.readFileSync(path.join(dir,'actions.jsonl'),'utf8').includes(own),'the merge log does not name the sign-in');
+flush(); command(path.join(bin,'land'),'--override','spoken-merge');
+const launch=JSON.parse(fs.readFileSync(file('launch')));
+assert.equal((await land('',launch.prs,launch.override,{change:null})).outcome,'merged');
+fs.rmSync(signIn); none();
+""")
+
     def test_design_and_escalation(self):
         self.journey(r"""
 fs.writeFileSync(saved,JSON.stringify({...record,design:''}));

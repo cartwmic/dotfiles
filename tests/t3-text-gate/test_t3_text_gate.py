@@ -23,7 +23,7 @@ import hooks_render  # noqa: E402
 import public_text_table  # noqa: E402
 import source_slice  # noqa: E402
 
-HOOKS = ROOT / "dot_local/share/agent-harness/hooks"
+HOOKS = hooks_render.hooks_dir("personal")
 KEY = "ghp_" + "aB3" * 12
 CLEAN = "Say what the change does."
 TOOL_FIELDS = {  # the tool, a call that fills every field that carries text, the names of those fields
