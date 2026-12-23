@@ -8,8 +8,8 @@ renewed, how to park coordinatord, and what to watch.
 
 | Schedule (`~/.config/agent-harness/schedule-approvals.yaml`) | When | Host | What it does |
 |---|---|---|---|
-| `steward-x-list` | daily 06:00 PT | pod | X list scan for blocklist and bot-phrase candidates (read-only). The scan needs no model, so the timer runs it; a scout is woken only when there are candidates |
-| `steward-x-list-audit` | Sundays (fires daily 12:00, skips other days) | pod | blocklist audit: the timer reads the profiles, then a scout gives the verdicts |
+| `steward-x-list` | daily 06:00 PT | pod | X list scan for blocklist and bot-phrase candidates (read-only). The reading needs no model, so the timer runs it; a scout is woken only when it finds something |
+| `steward-x-list-audit` | Sundays (fires daily 12:00, skips other days) | pod | blocklist audit: the timer runs the reading, then a scout gives the verdicts |
 | `steward-token-efficiency` | daily 08:00 | pod | token and weekly-limit audit; the `burn-daily` reading is added when the limits hub answers |
 | `steward-token-burn-rate` | every 30 min | pod | wakes the scout only when the burn-rate check finds a new gap |
 | `steward-retro` | daily 17:30 (weekly retro Mondays) | pod | retro of recurring mistakes; reads `~/git/retro` |
@@ -26,7 +26,7 @@ Stewards that share a family share one T3 thread (`steward-retro` family; `stewa
 run on one thread at once. Every other steward has its own.
 
 A steward that has a model-free check runs it first (`precheck`): `burn-check.ts` from `~/.local/share/steward-checks/` (dotfiles deploys it; node runs it, read-only),
-`mistakes-report`, and the two reading commands of the X list program (`scan`, `audit-read`; it is in the private homelab repository, and an agent that starts it is refused). A "no" costs no model call. A check that cannot run logs `precheck-failed`, which the watchdog counts as a
+`mistakes-report`, and the two commands of the reading program (`scan`, `audit-read`; it is in a private repository, and an agent that starts it is refused). A "no" costs no model call. A check that cannot run logs `precheck-failed`, which the watchdog counts as a
 failure. The one optional check (`burn-daily` on `steward-token-efficiency`) logs `precheck-unavailable` and the steward still runs without it.
 The burn check reads the limits hub with the host-local file `~/.config/agent-harness/token-burn.json` (mode 0600, never in a repo: `limits_hub_url`, `limits_hub_key` as an `op://` reference, optional `burn_accounts`),
 keeps its history under `~/.local/state/steward-checks/burn-rate/`, and adds one row per call to `~/.local/state/agent-ops/steward-checks.jsonl` (outcome, hub status, config source, never a key). The row's `run_id` is the

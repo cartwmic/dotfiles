@@ -154,13 +154,13 @@ type Precheck =
   | { kind: "mistakes-report"; timeoutMs: number }
   // A script of a skill, run as `python3 -I <skills>/<skill>/scripts/<script> <args> --run-id <id>`; its last stdout line is JSON {wake, text, ...} as for a steward-check. A missing script or a non-zero exit is `precheck-failed`.
   | { kind: "skill-script"; skill: string; script: string; args: string[]; timeoutMs: number }
-  // The X list reading, a program in the private homelab repository. It is started with one of its two reading commands and is given no other text; its last stdout line is JSON {wake, text, error?} as for a steward-check.
-  | { kind: "x-list"; command: (typeof X_LIST_COMMANDS)[number]; timeoutMs: number };
+  // The reading program, in a private repository. It is started with one of its two reading commands and is given no other text; its last stdout line is JSON {wake, text, error?} as for a steward-check.
+  | { kind: "reading"; command: (typeof READING_COMMANDS)[number]; timeoutMs: number };
 
-const X_LIST_COMMANDS = ["scan", "audit-read"] as const;
-// STEWARD_X_LIST_PROGRAM replaces it (the tests).
-function xListProgram(): string {
-  return process.env.STEWARD_X_LIST_PROGRAM || path.join(os.homedir(), "git/cartwmic-homelab-v2/tools/x-list/steward-check.ts");
+const READING_COMMANDS = ["scan", "audit-read"] as const;
+// STEWARD_READING_PROGRAM replaces it (the tests).
+function readingProgram(): string {
+  return process.env.STEWARD_READING_PROGRAM || path.join(os.homedir(), "git/cartwmic-homelab-v2/tools/x-list/steward-check.ts");
 }
 // How node runs a TypeScript check.
 const NODE_TS_ARGS = ["--experimental-strip-types", "--disable-warning=ExperimentalWarning"];
@@ -308,7 +308,7 @@ export function startsWithAllClear(reply: string): boolean {
 const REPLY_RULE = "Reply HEALTHY if there is nothing to report, otherwise report only what needs Michael, with exact names and sources.";
 // Most tasks are read-only scouts; the two Monday retro jobs run on the Lead seat and publish one shartifacts page each. None of them tells a model to run a retired command.
 const SCOUT_RULE = "Read-only: change nothing.";
-const X_LIST_RULE = `${SCOUT_RULE} Never start the x-list tool, a browser or a scan, and never post, like, follow, block, unblock, mute or message.`;
+const READING_RULE = `${SCOUT_RULE} Never start the reading program, a browser or a scan, and never post, like, follow, block, unblock, mute or message.`;
 // The Monday retro tasks publish exactly one page on shartifacts (as the legacy retro lead did); everything else stays forbidden.
 const PUBLISH_PAGE_RULE = "Edit no repo or file, open no PR; the one page on shartifacts is the only thing you publish.";
 
@@ -318,14 +318,14 @@ const STEWARDS: StewardSpec[] = [
     threadKey: "steward-x-list",
     trigger: daily("06:00"),
     project: SCRATCH_PROJECT,
-    // The scan takes about 12 minutes (about 4,000 posts) and ends itself within 22.
-    precheck: { kind: "x-list", command: "scan", timeoutMs: 25 * 60_000 },
+    // The reading takes about 12 minutes and ends itself within 22.
+    precheck: { kind: "reading", command: "scan", timeoutMs: 25 * 60_000 },
     task:
-      "Daily report on Michael's X list: bot-phrase candidates, the accounts whose recent posts or replies hold the stock bot phrases (repeated phrases, reply-guy templates, crypto or giveaway pitches). " +
+      "Daily scan of Michael's X list for bot-phrase candidates: accounts whose recent posts or replies hold the stock bot phrases (repeated phrases, reply-guy templates, crypto or giveaway pitches). " +
       "The scan is done: the check output below is its result, one line per account with the handle, the link, the matched phrases and a post. Judge and report from that text. " +
       "For each account give the link https://x.com/<handle>, the matched phrases and one line on why. If its last line says the list was shortened, give that total and the path of the full log too. " +
       "If there is no account to report, reply with the bare word NONE and nothing else (no counts, no explanation: they are in the log). " +
-      `${X_LIST_RULE} Michael decides what goes on the blocklist.`,
+      `${READING_RULE} Michael decides what goes on the blocklist.`,
   },
   {
     name: "steward-x-list-audit",
@@ -333,13 +333,13 @@ const STEWARDS: StewardSpec[] = [
     trigger: daily("12:00"),
     weekday: 0,
     project: SCRATCH_PROJECT,
-    // 40 profile reads at about 8 seconds each; it ends itself within 17 minutes.
-    precheck: { kind: "x-list", command: "audit-read", timeoutMs: 20 * 60_000 },
+    // The reading ends itself within 17 minutes.
+    precheck: { kind: "reading", command: "audit-read", timeoutMs: 20 * 60_000 },
     task:
       "Weekly audit of the X blocklist (it runs on Sundays): check that the accounts on it really are AI slop or automated. " +
       "The profiles are read: the check output below names the result file and says how many were read and how many failed. " +
       "Read that file (bio and up to 5 recent posts per handle; read any `note`) and give a verdict per name (correct, doubtful, or wrong) with one line on why. A profile that could not be read gets no verdict. " +
-      `${X_LIST_RULE} Michael decides what changes. If every name looks right, reply with the bare word HEALTHY and nothing else; otherwise list only the doubtful and wrong ones.`,
+      `${READING_RULE} Michael decides what changes. If every name looks right, reply with the bare word HEALTHY and nothing else; otherwise list only the doubtful and wrong ones.`,
   },
   {
     name: "steward-token-efficiency",
@@ -497,12 +497,12 @@ async function runPrecheck(spec: StewardSpec): Promise<PrecheckResult> {
     if (r.code !== 0) return fail(`${pre.script} exited ${r.code}: ${lastLineOf(r.stderr)}`);
     return needText(pre.script, parseCheckOutput(pre.script, r.stdout, runId, fail), fail);
   }
-  if (pre.kind === "x-list") {
+  if (pre.kind === "reading") {
     // Checked again here: the type is gone at run time.
-    if (!X_LIST_COMMANDS.includes(pre.command)) return fail(`x-list has no command ${JSON.stringify(pre.command)}; nothing was started`);
-    const name = `x-list ${pre.command}`;
-    const program = xListProgram();
-    if (!fs.existsSync(program)) return fail(`the x-list program is not installed (${program})`);
+    if (!READING_COMMANDS.includes(pre.command)) return fail(`the reading program has no command ${JSON.stringify(pre.command)}; nothing was started`);
+    const name = `reading ${pre.command}`;
+    const program = readingProgram();
+    if (!fs.existsSync(program)) return fail(`the reading program is not installed (${program})`);
     // SIGKILL: the program ends itself before this limit, so one that is still there is stuck and may not heed SIGTERM.
     const r = await runCommandResult(nodeBin(), [...NODE_TS_ARGS, program, pre.command], { timeout: pre.timeoutMs, killSignal: "SIGKILL", env: { ...process.env, PATH: checkPath() } });
     if (r.timedOut) return fail(`${name} was stopped: it had not ended after ${pre.timeoutMs / 60_000} minutes`);
