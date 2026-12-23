@@ -423,6 +423,13 @@ Personal Linux is the only place the timer can run, so `true` anywhere else fail
 {{- if and (not $mainAudit) (not (stat (joinPath (toString .chezmoi.destDir) ".config/systemd/user/main-audit.timer"))) }}
 97_main_audit_systemd.sh
 {{- end }}
+{{- if or (ne .profile "personal") (ne .chezmoi.os "linux") (includeTemplate "container" . | fromJson).enabled }}
+# check-files (the ten-minute look at the files of the safety checks): the script, its timer units and the loader. Personal Linux only, not the pod (no systemd).
+.local/share/agent-harness/hooks/check_files_watch.py
+.config/systemd/user/check-files.service
+.config/systemd/user/check-files.timer
+98_check_files_systemd.sh
+{{- end }}
 
 {{- if ne (includeTemplate "mac_backup_config" .) "true" }}
 # NAS backup (docs/mac-backup.md): the scripts, the config templates, the four systemd user units and the load script. Opt-in: chezmoi data macBackup.enabled, default false, and
