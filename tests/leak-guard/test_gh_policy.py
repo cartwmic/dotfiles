@@ -169,9 +169,7 @@ class Policy(WrapperBase):
 
     # The forms below are what each tool really sets (checked against the last 30 days of real pull requests when they were written).
     EXEMPT = (
-        ("release", "release/v0.76.3", "release: v0.76.3"),
         ("release", "release/v0.71.1", "release: prepare v0.71.1"),
-        ("agent-kit pin bump", "agent-kit-v0.82.0", "chore(agent-kit): pin @cartwmic/agent-kit 0.82.0"),
         ("loop-engine pin bump", "loop-engine-v0.71.2", "feat(loop-engine): bump pins to 0.71.2"),
         ("loop-engine pin bump", "loop-engine-v0.71.2", "feat(loop-engine): import v0.71.2 skills; bump pins to 0.71.2"),  # the title before 2026-12-05
         ("t3 pin bump", "t3-pin/0.0.31", "t3 pin: 0.0.31"),
@@ -189,18 +187,23 @@ class Policy(WrapperBase):
                 self.assertEqual([(r["rule"], r["outcome"], r["kind"]) for r in self.policy_log()][-1], ("issue-first", "exempt", kind))
                 self.assertNotIn(head, json.dumps(self.policy_log()))
 
+    def test_what_agent_kit_s_retired_version_scripts_made_is_refused_like_any_other(self):
+        for head, title in (("agent-kit-v0.82.0", "chore(agent-kit): pin @cartwmic/agent-kit 0.82.0"), ("release/v0.76.3", "release: v0.76.3")):
+            with self.subTest(head=head):
+                self.refused(self.run_gh("pr", "create", "--head", head, "--title", title, "--body", "no link"), "not linked to an issue")
+
     @pruned
     def test_a_look_alike_made_by_hand_is_still_refused(self):
-        for head, title, why in (("feature/x", "release: v1.2.3", "the title alone"), ("release/v1.2.3", "add a thing", "the branch alone"),
+        for head, title, why in (("feature/x", "release: prepare v1.2.3", "the title alone"), ("release/v1.2.3", "add a thing", "the branch alone"),
                                  ("feature/x", 'Revert "something"', "a revert title on an ordinary branch"), ("revert-1-x", "undo it", "a revert branch with an ordinary title"),
                                  ("agent-kit-v1.2.3", "chore: bump", "the branch alone"), ("my-t3-pin/1", "t3 pin: 1", "a prefix"),
-                                 ("release/v1.2", "release: v1.2", "a version with two parts"), ("loop-engine-v1.2.3", "feat(loop-engine): other work", "the branch alone")):
+                                 ("release/v1.2", "release: prepare v1.2", "a version with two parts"), ("loop-engine-v1.2.3", "feat(loop-engine): other work", "the branch alone")):
             with self.subTest(why, head=head, title=title):
                 self.refused(self.run_gh("pr", "create", "--head", head, "--title", title, "--body", "no link"), "not linked to an issue")
 
     @pruned
     def test_an_exempt_form_with_no_head_or_no_title_is_refused(self):
-        self.refused(self.run_gh("pr", "create", "--title", "release: v1.2.3", "--body", "no link"), "not linked to an issue")
+        self.refused(self.run_gh("pr", "create", "--title", "release: prepare v1.2.3", "--body", "no link"), "not linked to an issue")
         self.refused(self.run_gh("pr", "create", "--head", "release/v1.2.3", "--body", "no link"), "not linked to an issue")
 
     # ---- squash only --------------------------------------------------------------------------------------------------------------------------------

@@ -156,10 +156,19 @@ class MainBatchRun(unittest.TestCase):
 
     def test_a_red_run_is_a_failure_line_and_exit_1(self):
         self.set(conclusion="failure")
-        r = self.go("agent-kit")
+        r = self.go("dotfiles")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertIn("unit.yml -R cartwmic/agent-kit", self.calls.read_text())
+        self.assertIn("ci.yml -R cartwmic/dotfiles", self.calls.read_text())
         self.assertEqual([x["result"] for x in self.results()], ["failure"])
+
+    def test_agent_kit_is_refused_like_any_name_it_does_not_know_and_nothing_starts(self):
+        refusals = {}
+        for name in ("agent-kit", "no-such-repo"):
+            r = self.go(name)
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            refusals[name] = (r.stdout + r.stderr).replace(name, "NAME")
+        self.assertEqual(refusals["agent-kit"], refusals["no-such-repo"])
+        self.assertFalse(self.calls.exists() or self.measures.exists(), "it called gh or logged a run")
 
     def test_a_dispatch_gh_refuses_leaves_a_line_with_the_reason(self):
         self.set(refuse=True)

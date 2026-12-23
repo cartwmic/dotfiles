@@ -28,10 +28,10 @@ def check(text):
 
 class GatePrBinding(unittest.TestCase):
     def test_a_gate_for_one_pull_request_does_not_merge_another(self):
-        self.assertIsNotNone(check(f"ci-main-status --merge-gate cartwmic/agent-kit --pr 5 && pr-body-check cartwmic/agent-kit 7 && gh pr merge 7 --squash --match-head-commit {HEAD}"))
+        self.assertIsNotNone(check(f"ci-main-status --merge-gate cartwmic/loop-engine --pr 5 && pr-body-check cartwmic/loop-engine 7 && gh pr merge 7 --squash --match-head-commit {HEAD}"))
 
     def test_a_gate_and_a_merge_naming_the_same_pull_request_pass(self):
-        self.assertIsNone(check(f"ci-main-status --merge-gate cartwmic/agent-kit --pr 5 && pr-body-check cartwmic/agent-kit 5 && gh pr merge 5 --squash --match-head-commit {HEAD}"))
+        self.assertIsNone(check(f"ci-main-status --merge-gate cartwmic/loop-engine --pr 5 && pr-body-check cartwmic/loop-engine 5 && gh pr merge 5 --squash --match-head-commit {HEAD}"))
 
     def test_a_gate_with_no_pr_passes_as_before(self):
         self.assertIsNone(check("ci-main-status --merge-gate dotfiles && pr-body-check dotfiles 5 && gh pr merge 5 --squash -R cartwmic/dotfiles"))
