@@ -180,7 +180,6 @@ class Hook(unittest.TestCase):
         self.assertEqual(self.hook.run("gh pr merge 5 --squash").returncode, 2)
         self.assertEqual(self.hook.run("ci-main-status --merge-gate o/r && pr-body-check o/r 5 && gh pr merge 5 -R o/r --squash").returncode, 0)
         self.assertEqual(self.hook.run("ci-main-status --merge-gate o/r && pr-body-check o/r 5 && gh pr merge 6 -R o/r --squash").returncode, 2)
-        self.assertEqual(self.hook.run("ci-main-status --merge-gate o/r && pr-body-check o/r 5 && gh pr merge 5 -R cartwmic/coordinator").returncode, 2)
 
     def test_an_unknown_gh_command_or_flag_on_the_surface_is_refused_naming_the_table(self):
         for command in ("gh pe 5 -b x", "gh pr frobnicate 5", "gh api user --newflag", "gh pr -t T edit 5", "gh issue create --newflag"):

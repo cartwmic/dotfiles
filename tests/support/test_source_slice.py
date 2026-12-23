@@ -98,7 +98,6 @@ RENDERED = [
     "dot_pi/private_agent/private_models.json.tmpl",
     "dot_local/bin/private_executable_pi.tmpl",
     # tests/instances
-    "dot_local/share/instances/launchd/local.coordinatord.plist.tmpl",
     "run_after_75_instances_reconcile.sh.tmpl",
     # tests/mistakes-report
     ".chezmoitemplates/mistakes_report_config",

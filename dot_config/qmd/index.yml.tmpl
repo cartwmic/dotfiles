@@ -29,7 +29,7 @@ collections:
 {{- if not $workshop }}
 {{- $root = printf "%s/git" .chezmoi.homeDir }}
 {{- end }}
-{{- $repos := list "coordinator" "retro" "loop-engine" "cartwmic-homelab-v2" "budget-steward" }}
+{{- $repos := list "retro" "loop-engine" "cartwmic-homelab-v2" "budget-steward" }}
 {{- if eq .profile "axon-work-computer" }}
 {{- $root = printf "%s/git" .chezmoi.homeDir }}
 {{- $repos = list "coordinator" "retro" }}

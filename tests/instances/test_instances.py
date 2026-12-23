@@ -29,7 +29,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
 import source_slice  # noqa: E402  (execute-template reads a slice of the source: only the templates its text reaches)
 HERE = Path(__file__).resolve().parent
 UNIT_DIR = ROOT / "dot_local" / "share" / "instances" / "launchd"
-COORD_UNIT = UNIT_DIR / "local.coordinatord.plist.tmpl"
 WORK_UNIT = UNIT_DIR / "local.coordinatord.work.plist.tmpl"
 WRAPPER = ROOT / "run_after_75_instances_reconcile.sh.tmpl"
 IGNORE = ROOT / ".chezmoiignore"
@@ -37,11 +36,9 @@ SCRIPT = Path(os.environ.get("INSTANCES_SCRIPT_UNDER_TEST") or ROOT / "dot_local
 LAUNCHD_LIB = ROOT / "dot_local" / "share" / "launchd-reload" / "launchd_reload.sh"
 # The helper's waits, shortened: the numbers (20 polls, 3 retries) stay as they ship.
 FAST = {"LAUNCHD_POLL_SLEEP": "0.01", "LAUNCHD_RETRY_SLEEP": "0"}
-GOLDEN_COORD = HERE / "golden" / "local.coordinatord.plist"
 GOLDEN_WORK = HERE / "golden" / "local.coordinatord.work.plist"
 # docs/launchd/local.coordinatord.work.plist of cartwmic/coordinator (last changed in ef403d3, main 6576675): the template the work setup script renders with sed.
 COORDINATOR_WORK_TEMPLATE = HERE / "golden" / "coordinator-repo.local.coordinatord.work.plist"
-COORD_PATH = "/Volumes/Workshop/macbook/git/coordinator"
 WORK_COORD_PATH = "/Users/test/coordinator-work"
 HAVE_CHEZMOI = shutil.which("chezmoi") is not None
 DOMAIN = "gui/%d" % os.getuid()
@@ -63,25 +60,6 @@ def render(template, data, home="/Users/test"):
 
 @unittest.skipUnless(HAVE_CHEZMOI, "chezmoi not installed")
 class RenderTests(unittest.TestCase):
-    def test_default_coordinator_render_is_byte_identical_to_the_deployed_unit(self):
-        self.assertEqual(render(COORD_UNIT, {"profile": "personal"}), GOLDEN_COORD.read_text(encoding="utf-8"))
-
-    def test_empty_repo_value_falls_back_to_the_default_path(self):
-        data = {"profile": "personal", "instances": {"coordinator": {"repo": ""}}}
-        self.assertEqual(render(COORD_UNIT, data), GOLDEN_COORD.read_text(encoding="utf-8"))
-
-    def test_local_data_changes_only_the_checkout_path(self):
-        data = {"profile": "personal", "instances": {"coordinator": {"repo": "/srv/co"}}}
-        self.assertEqual(render(COORD_UNIT, data), GOLDEN_COORD.read_text(encoding="utf-8").replace(COORD_PATH, "/srv/co"))
-        # The working directory is home, not the checkout: a launchd process cwd'd on /Volumes/Workshop hung on a macOS removable-volume prompt (2026-11-09).
-        self.assertIn("<key>WorkingDirectory</key><string>/Users/test</string>", render(COORD_UNIT, data))
-        self.assertIn("<string>/srv/co/src/coordinatord/main.ts</string>", render(COORD_UNIT, data))
-
-    def test_work_profile_default_checkouts(self):
-        data = {"profile": "axon-work-computer"}
-        self.assertIn("<string>/Users/test/coordinator-work/src/coordinatord/main.ts</string>", render(COORD_UNIT, data))
-        self.assertNotIn("/git/coordinator", render(COORD_UNIT, data))
-
     @staticmethod
     def setup_script_render(template_text, home, repo, state, extra=""):
         """What scripts/work-instance-setup.sh does: three sed substitutions, then the tool directories it found are put first on PATH."""
@@ -118,17 +96,13 @@ class RenderTests(unittest.TestCase):
         self.assertNotIn("INSTANCES_RETRO", text)
         self.assertNotIn("INSTANCES_COORDINATOR_ENABLED", text)
         self.assertNotIn("launchctl", text)
-        personal = render(WRAPPER, {"profile": "personal", "instances": {"coordinator": {"enabled": True}}})
-        self.assertNotIn("INSTANCES_LIST", personal)
-        self.assertNotIn("COORDINATOR_WORK", personal)
 
-    def test_wrapper_hands_the_flags_and_the_same_default_repo_to_the_script(self):
-        # A leftover instances.retro block in the local chezmoi.yaml renders to nothing: no INSTANCES_RETRO_* export, no error.
-        text = render(WRAPPER, {"profile": "personal", "instances": {"retro": {"enabled": True, "channelId": "123", "opItem": "op://V/I/bot_token"}}})
-        self.assertNotIn("RETRO", text)
-        self.assertIn("export INSTANCES_COORDINATOR_ENABLED=''", text)
-        self.assertIn("export INSTANCES_COORDINATOR_REPO='%s'" % COORD_PATH, text)
-        self.assertNotIn("launchctl", text)
+    def test_personal_wrapper_is_always_opted_out_whatever_the_local_data_says(self):
+        for instances in ({}, {"coordinator": {"enabled": True, "repo": "/srv/co"}, "retro": {"enabled": True}}):
+            text = render(WRAPPER, {"profile": "personal", "instances": instances})
+            exports = [line for line in text.splitlines() if line.startswith("export ")]
+            self.assertEqual(exports, ["export INSTANCES_COORDINATOR_ENABLED="])
+            self.assertNotIn("launchctl", text)
 
 
 def write_exec(path, body):
@@ -673,8 +647,8 @@ class QuotingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp).resolve() / "home"
             dump = home / ".local" / "user_scripts" / "instances_reconcile.sh"
-            write_exec(dump, '#!/bin/sh\nprintf "%s" "$INSTANCES_COORDINATOR_REPO" > "' + tmp + '/repo"\n')
-            data = {"profile": "personal", "instances": {"coordinator": {"repo": self.NASTY}}}
+            write_exec(dump, '#!/bin/sh\nprintf "%s" "$INSTANCES_COORDINATOR_WORK_REPO" > "' + tmp + '/repo"\n')
+            data = {"profile": "axon-work-computer", "instances": {"coordinator": {"repo": self.NASTY}}}
             text = render(WRAPPER, data, home=str(home))
             wrapper = Path(tmp) / "wrapper.sh"
             write_exec(wrapper, text)
@@ -684,11 +658,11 @@ class QuotingTests(unittest.TestCase):
 
     def test_units_stay_valid_xml_and_keep_the_path_when_it_has_ampersands_and_apostrophes(self):
         import xml.etree.ElementTree as ET
-        text = render(COORD_UNIT, {"profile": "personal", "instances": {"coordinator": {"repo": self.NASTY}}}, home="/Users/te&st")
+        text = render(WORK_UNIT, {"profile": "axon-work-computer", "instances": {"coordinator": {"repo": self.NASTY}}}, home="/Users/te&st")
         root = ET.fromstring(text)
         strings = [e.text for e in root.iter("string")]
         self.assertTrue(any(t.startswith(self.NASTY + "/src/") for t in strings), strings)
-        self.assertIn("/Users/te&st/Library/Logs/coordinator/coordinatord.log", strings)
+        self.assertIn("/Users/te&st/Library/Logs/coordinator-work/coordinatord.log", strings)
 
 
 @unittest.skipUnless(HAVE_CHEZMOI and sys.platform == "darwin", "needs chezmoi on macOS (launchd units and the reconcile script are darwin-only)")
@@ -720,45 +694,30 @@ class ApplyTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout + result.stderr
 
-    def test_first_apply_with_no_flag_installs_inert_units_and_makes_no_launchctl_call(self):
+    def test_personal_apply_installs_no_unit_and_leaves_a_service_dotfiles_did_not_start_alone(self):
         self.s.load("local.coordinatord")
-        out = self.apply({"profile": "personal"})
-        self.assertEqual(self.s.calls(), [])
-        self.assertEqual(self.s.loaded(), ["local.coordinatord"])
-        self.assertTrue((self.s.home / ".local/share/instances/launchd/local.coordinatord.plist").exists())
-        self.assertFalse((self.s.home / "Library" / "LaunchAgents").exists())
-        self.assertFalse((self.s.home / "Library" / "Logs").exists())
-        self.assertIn("coordinator: not opted in", out)
+        for instances in ({}, {"coordinator": {"enabled": True, "repo": str(self.s.co)}}):   # local data cannot turn it on
+            out = self.apply({"profile": "personal", "instances": instances})
+            self.assertEqual(self.s.calls(), [])
+            self.assertEqual(self.s.loaded(), ["local.coordinatord"])
+            self.assertFalse((self.s.home / ".local/share/instances/launchd/local.coordinatord.plist").exists())
+            self.assertFalse((self.s.home / "Library" / "LaunchAgents").exists())
+            self.assertIn("coordinator: not opted in", out)
 
-    def test_the_inert_units_are_the_golden_units(self):
-        self.apply({"profile": "personal"})
-        d = self.s.home / ".local/share/instances/launchd"
-        self.assertEqual((d / "local.coordinatord.plist").read_text(), GOLDEN_COORD.read_text().replace("/Users/test", str(self.s.home)))
-
-    def test_opt_in_in_chezmoi_yaml_starts_the_instance_and_a_second_apply_only_reads(self):
-        co = self.s.co
+    def test_personal_apply_stops_a_daemon_that_dotfiles_started_and_keeps_its_data(self):
         self.s.have_config(self.s.coordinator_state)
-        data = {"profile": "personal", "instances": {"coordinator": {"enabled": True, "repo": str(co)}}}
-        out = self.apply(data)
-        self.assertEqual(self.s.calls()[:1], [PRINT_CO])
-        self.assertEqual(sum(1 for c in self.s.calls() if c.startswith("bootstrap")), 1)
+        self.s.set_unit("local.coordinatord", 1)
+        self.s.run(coordinator=True)   # as an apply before the retirement left it: unit installed, marked as ours, running
         self.assertEqual(self.s.loaded(), ["local.coordinatord"])
-        self.assertIn("coordinator: READY (started)", out)
-        started = (self.s.home / "Library/LaunchAgents/local.coordinatord.plist").read_text()
-        self.assertIn(str(co) + "/src/coordinatord/main.ts", started)
         self.s.reset_calls()
-        self.apply(data)
-        self.assertEqual(self.s.calls(), [PRINT_CO])
-
-    def test_removing_the_flag_stops_it_once(self):
         data = {"profile": "personal", "instances": {"coordinator": {"enabled": True, "repo": str(self.s.co)}}}
-        self.s.have_config(self.s.coordinator_state)
-        self.apply(data)
-        self.s.reset_calls()
-        out = self.apply({"profile": "personal", "instances": {"coordinator": {"repo": str(self.s.co)}}})
+        self.assertIn("opted out", self.apply(data))
         self.assertEqual(self.s.calls(), [PRINT_CO, "bootout %s/local.coordinatord" % DOMAIN])
-        self.assertIn("opted out", out)
+        self.assertFalse((self.s.home / "Library/LaunchAgents/local.coordinatord.plist").exists())
         self.assertTrue((self.s.coordinator_state / "config.json").exists())
+        self.s.reset_calls()
+        self.apply(data)
+        self.assertEqual(self.s.calls(), [])
 
     def test_work_profile_first_apply_with_no_flag_installs_only_the_inert_work_unit_and_makes_no_call(self):
         self.s.load("local.coordinatord.work")  # the hand-made service
@@ -825,10 +784,10 @@ class IgnoreTests(unittest.TestCase):
         for profile in ("personal", "termux"):
             self.assertNotIn("local.coordinatord.work.plist", self.managed({"profile": profile}))
 
-    @unittest.skipUnless(sys.platform == "darwin", "the units are managed on personal macOS only")
-    def test_personal_macos_manages_the_inert_unit_and_the_script(self):
+    @unittest.skipUnless(sys.platform == "darwin", "the reconcile script is managed on macOS only")
+    def test_personal_macos_manages_no_unit_and_keeps_the_script_that_stops_an_old_daemon(self):
         out = self.managed({"profile": "personal"})
-        self.assertIn(".local/share/instances/launchd/local.coordinatord.plist", out)
+        self.assertNotIn(".local/share/instances/launchd/", out)
         self.assertIn(".local/user_scripts/instances_reconcile.sh", out)
 
     def test_chezmoi_never_places_a_unit_in_launch_agents(self):

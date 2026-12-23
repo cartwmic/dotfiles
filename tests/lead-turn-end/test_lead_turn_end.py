@@ -203,11 +203,10 @@ class RenderTest(unittest.TestCase):
 
     def test_the_pi_config_points_each_profile_at_its_own_coordinator(self):
         jobs = f"{HOME}/.local/share/agent-harness/hooks/stop_running_jobs.py"
-        self.assertEqual(self.render_config("personal"), {"enabled": False, "coordinatorRepo": f"{HOME}/git/coordinator", "stateDir": f"{HOME}/.local/share/coordinator", "jobsHook": jobs, "escalation": "native-t3"})   # off by default on the personal desktop (coordinator_hook_off)
-        self.assertTrue(self.render_config("personal", {"instances": {"coordinator": {"repo": f"{HOME}/git/coordinator"}}})["enabled"])   # on when local data names a checkout
+        self.assertEqual(self.render_config("personal"), {"enabled": False, "coordinatorRepo": f"{HOME}/git/coordinator", "stateDir": f"{HOME}/.local/share/coordinator", "jobsHook": jobs, "escalation": "native-t3"})   # off on every personal machine (coordinator_hook_off)
+        self.assertFalse(self.render_config("personal", {"instances": {"coordinator": {"repo": f"{HOME}/git/coordinator"}}})["enabled"])   # local data cannot turn it on
         self.assertEqual(self.render_config("axon-work-computer"), {"enabled": True, "coordinatorRepo": f"{HOME}/coordinator-work", "stateDir": f"{HOME}/.local/share/coordinator-work", "jobsHook": jobs})
-        self.assertEqual(self.render_config("personal", {"instances": {"coordinator": {"repo": "/srv/coordinator"}}})["coordinatorRepo"], "/srv/coordinator")
-        self.assertFalse(self.render_config("personal", {"agentHost": {"removeCoordinatorHook": True}})["enabled"])
+        self.assertEqual(self.render_config("axon-work-computer", {"instances": {"coordinator": {"repo": "/srv/coordinator"}}})["coordinatorRepo"], "/srv/coordinator")
 
     def managed(self, profile):
         done = self.chezmoi(lambda tmp: ["--destination", tmp, "managed", "--include=files", "--path-style=relative", "--override-data", json.dumps(self.data(profile))])

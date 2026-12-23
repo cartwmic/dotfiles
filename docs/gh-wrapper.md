@@ -22,7 +22,7 @@ To re-run it by hand: `chezmoi execute-template < "$(chezmoi source-path)/run_on
 
 `~/.local/share/gh-wrapper/bin` must come before every other `gh`. Three pieces do it, as they did for leak-guard: the mise file (mise puts `_.path` entries ahead of the real gh, and is the load-bearing one wherever mise is active), `dot_zshenv` (plain `zsh -c`) and `dot_zprofile` (login shells, after `/etc/zprofile`'s `path_helper`). `tests/leak-guard/test_gh_path.py` runs fresh `zsh -c`, `-lc`, `-ic` and `-lic` on a work install and on a personal install with no data, and checks each prints the wrapper. One host thing breaks it: a `gh` in `~/.local/share/mise/command-wrappers/bin`, which mise puts ahead of `_.path` (the Omarchy-owned directory). Remove a `gh` file there.
 
-Service unit PATHs (t3code, coordinatord) are separate changes. In container mode there is no systemd. The installer writes the link `~/.local/bin/gh` to the wrapper, and the pod image's `ENV PATH` starts with `~/.local/bin`, so the T3 server, its sessions and the coordinator daemon find the wrapper first ([container-mode.md](./container-mode.md)).
+The service unit's PATH (t3code) is a separate change. In container mode there is no systemd. The installer writes the link `~/.local/bin/gh` to the wrapper, and the pod image's `ENV PATH` starts with `~/.local/bin`, so the T3 server and its sessions find the wrapper first ([container-mode.md](./container-mode.md)).
 
 ## What a call goes through
 
