@@ -14,10 +14,9 @@ import subprocess
 import sys
 import tempfile
 import threading
-import types
 import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from unittest import mock
 
 REPO = Path(__file__).resolve().parents[2]
 SHARE = REPO / "dot_local/share/plane-shared"
@@ -35,32 +34,30 @@ server = load("plane_shared_server", SHARE / "server.py")
 command = load("plane_shared_command", REPO / "dot_local/bin/executable_plane-shared")
 
 
-def fake_anyio():
-    """The one thing the guard uses of anyio (a library of the Plane program): run a function in a thread."""
-    async def run_sync(function, *args, limiter=None):
-        return await asyncio.to_thread(function, *args)
-    package, to_thread = types.ModuleType("anyio"), types.ModuleType("anyio.to_thread")
-    package.CapacityLimiter, package.to_thread, to_thread.run_sync = (lambda n: n), to_thread, run_sync
-    return mock.patch.dict(sys.modules, {"anyio": package, "anyio.to_thread": to_thread})
-
-
 class Scratch(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.tmp = Path(folder.name)
-        patch = mock.patch.dict(os.environ, {"HOME": str(self.tmp), "XDG_STATE_HOME": str(self.tmp / "state"), "RUNTIME_DIRECTORY": str(self.tmp)})
-        patch.start()
-        self.addCleanup(patch.stop)
+        before = dict(os.environ)
+        self.addCleanup(lambda: (os.environ.clear(), os.environ.update(before)))
+        os.environ.update(HOME=str(self.tmp), XDG_STATE_HOME=str(self.tmp / "state"), RUNTIME_DIRECTORY=str(self.tmp))
 
     def log(self):
         path = self.tmp / "state/agent-harness/plane-shared.jsonl"
         return [{k: v for k, v in json.loads(line).items() if k != "ts"} for line in path.read_text().splitlines()] if path.exists() else []
 
 
+UNKNOWN = "could not find out which account is calling"
+
+
+def broken_look(*_):
+    raise RuntimeError("the look failed")
+
+
 class WhoGetsIn(Scratch):
-    def ask(self, account, headers=None, app=None):
-        """One request through the guard. `account` is the made-up answer of the look at the connection list; everything else is the service's own code."""
+    def ask(self, look, headers=None):
+        """One request through the guard. `look` gives the made-up answer of the look at the connection list; everything else is the service's own code."""
         sent = []
 
         async def let_in(scope, receive, send):
@@ -70,8 +67,7 @@ class WhoGetsIn(Scratch):
             sent.append(message)
         headers = {"host": "127.0.0.1:17713", **(headers or {})}
         scope = {"type": "http", "client": ("127.0.0.1", 40000), "headers": [(k.encode(), v.encode()) for k, v in headers.items()]}
-        with fake_anyio(), mock.patch.object(server, "account_of", account):
-            asyncio.run(server.Guard(let_in, 17713)(scope, None, send))
+        asyncio.run(server.Guard(let_in, 17713, look)(scope, None, send))
         return sent[0]["status"], sent[1]["body"].decode() if len(sent) > 1 else ""
 
     def test_the_owner_gets_in(self):
@@ -79,22 +75,28 @@ class WhoGetsIn(Scratch):
         self.assertEqual(self.ask(lambda *_: os.getuid(), {"host": "localhost:17713"})[0], 200)
         self.assertEqual(self.log(), [])
 
+    def test_only_the_owners_account_is_not_refused(self):
+        headers = {"host": "127.0.0.1:17713"}
+        for name, look, want in (("the owner", lambda: 1000, None), ("another account", lambda: 65534, "another account"), ("the administrator", lambda: 0, "another account"),
+                                 ("not found", lambda: None, UNKNOWN), ("an error", broken_look, UNKNOWN)):
+            with self.subTest(name):
+                self.assertEqual(server.refusal(headers, 17713, look, 1000), want)
+
     def test_everybody_else_gets_403_and_one_log_line(self):
-        def error(*_):
-            raise RuntimeError("the look failed")
-        unknown = "could not find out which account is calling"
-        cases = {"another account": (lambda *_: 65534, "another account"), "the administrator": (lambda *_: 0, "another account"), "not found": (lambda *_: None, unknown), "an error": (error, unknown)}
-        for name, (account, reason) in cases.items():
-            with self.subTest(name), mock.patch.object(server.os, "getuid", lambda: 1000):
-                self.assertEqual(self.ask(account), (403, reason))
+        cases = {"another account": (lambda *_: os.getuid() + 1, "another account"), "not found": (lambda *_: None, UNKNOWN), "an error": (broken_look, UNKNOWN)}
+        if os.getuid():  # as the administrator, the administrator is the owner
+            cases["the administrator"] = (lambda *_: 0, "another account")
+        for name, (look, reason) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self.ask(look), (403, reason))
                 self.assertEqual(self.log()[-1], {"event": "caller-refused", "reason": reason})
         self.assertEqual(len(self.log()), len(cases))
 
     def test_a_web_page_and_a_foreign_host_name_get_403_without_a_look(self):
-        def no_look(*_):
-            raise AssertionError("looked")
+        looked = []
         for headers, reason in (({"origin": "https://example.com"}, "comes from a web page"), ({"host": "evil.example:17713"}, "wrong host name"), ({"host": ""}, "wrong host name")):
-            self.assertEqual(self.ask(no_look, headers), (403, reason))
+            self.assertEqual(self.ask(lambda *_: looked.append(1), headers), (403, reason))
+        self.assertEqual(looked, [])
 
     def test_a_slow_look_does_not_hold_up_another_caller(self):
         release, done = threading.Event(), []
@@ -109,11 +111,10 @@ class WhoGetsIn(Scratch):
             return os.getuid()
 
         async def both():
-            guard = server.Guard(app, 17713)
+            guard = server.Guard(app, 17713, account)
             scope = {"type": "http", "headers": [(b"host", b"127.0.0.1:17713")]}
             await asyncio.gather(*(guard({**scope, "client": ("127.0.0.1", port)}, None, None) for port in (1, 2)))
-        with fake_anyio(), mock.patch.object(server, "account_of", account):
-            asyncio.run(both())
+        asyncio.run(both())
         self.assertEqual(done, [2, 1])
 
     @unittest.skipUnless(sys.platform == "linux", "reads Linux's connection list")
@@ -155,20 +156,34 @@ class Key(Scratch):
         self.assertRegex(words, r"^--from plane-mcp-server==[\d.]+ python -I \S+/server\.py$")
 
     def test_a_key_that_plane_refuses_is_a_failed_start_and_plane_away_is_not(self):
-        import urllib.error
-        env = {"PLANE_BASE_URL": "http://127.0.0.1:1", "PLANE_API_KEY": "old"}
-        for answer, refused in ((urllib.error.HTTPError("", 401, "", {}, None), True), (urllib.error.HTTPError("", 403, "", {}, None), True),
-                                (urllib.error.HTTPError("", 502, "", {}, None), False), (urllib.error.URLError("away"), False)):
-            with mock.patch.dict(os.environ, env), mock.patch.object(server.urllib.request, "urlopen", side_effect=answer):
+        class Plane(BaseHTTPRequestHandler):
+            def do_GET(self):
+                asked.append((self.path, self.headers["X-API-Key"]))
+                self.send_response(code)
+                self.end_headers()
+
+            def log_message(self, *_):
+                pass
+        asked = []
+        plane = HTTPServer(("127.0.0.1", 0), Plane)
+        threading.Thread(target=plane.serve_forever, daemon=True).start()
+        os.environ.update(PLANE_BASE_URL=f"http://127.0.0.1:{plane.server_port}", PLANE_API_KEY="old", no_proxy="*")
+        os.environ.pop("PLANE_INTERNAL_BASE_URL", None)
+        for code, refused in ((401, True), (403, True), (502, False), (200, False)):
+            with self.subTest(code):
                 self.assertEqual(server.key_refused(), refused)
+        self.assertEqual(asked, [("/api/v1/users/me/", "old")] * 4)
+        plane.shutdown()
+        plane.server_close()
+        self.assertFalse(server.key_refused(), "nobody answers at that address any more")
 
 
 class Log(Scratch):
     def test_a_stop_and_a_failed_start_are_told_apart(self):
-        with mock.patch.dict(os.environ, {"SERVICE_RESULT": "exit-code", "EXIT_STATUS": "1"}):
-            (self.tmp / "ready").touch()
-            server.stopped()
-            server.stopped()
+        os.environ.update(SERVICE_RESULT="exit-code", EXIT_STATUS="1")
+        (self.tmp / "ready").touch()
+        server.stopped()
+        server.stopped()
         self.assertEqual([row["event"] for row in self.log()], ["stopped", "start-failed"])
 
     def test_outages_over_a_minute_are_counted_from_the_log(self):

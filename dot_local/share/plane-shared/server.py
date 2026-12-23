@@ -3,6 +3,7 @@
 `server.py` serves. `server.py stopped` is the service's ExecStopPost and only writes the log line of a stop or a failed start.
 Log: one JSON line per start, failed start, stop and refused caller in ~/.local/state/agent-harness/plane-shared.jsonl. Never what was sent, never the key.
 """
+import asyncio
 import datetime
 import json
 import logging
@@ -11,6 +12,7 @@ import socket
 import sys
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 CALLS_AT_ONCE = 200  # the Plane program does 40 at a time by itself, so 40 slow calls would hold up every other session
@@ -56,8 +58,8 @@ def account_of(port, me):
     return None
 
 
-def refusal(headers, port, account):
-    """Why this request is refused, or None. `account` is called only when the headers pass."""
+def refusal(headers, port, account, owner):
+    """Why this request is refused, or None. `account` looks up who calls; it is asked only when the headers pass."""
     if headers.get("host") not in (f"127.0.0.1:{port}", f"localhost:{port}"):
         return "wrong host name"
     if "origin" in headers:
@@ -68,25 +70,21 @@ def refusal(headers, port, account):
         uid = None
     if uid is None:
         return "could not find out which account is calling"
-    return None if uid == os.getuid() else "another account"
+    return None if uid == owner else "another account"
 
 
 class Guard:
     """Lets only programs of this account through. The look at the connection list runs in its own few threads, so it neither holds up other calls nor waits behind them."""
 
-    def __init__(self, app, port):
-        import anyio
-
-        self.app, self.port, self.looks = app, port, anyio.CapacityLimiter(8)
+    def __init__(self, app, port, look=account_of):
+        self.app, self.port, self.look, self.threads = app, port, look, ThreadPoolExecutor(8)
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
-        import anyio.to_thread
-
         headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope["headers"]}
         caller = (scope.get("client") or ("", 0))[1]
-        why = await anyio.to_thread.run_sync(refusal, headers, self.port, lambda: account_of(caller, self.port), limiter=self.looks)
+        why = await asyncio.get_running_loop().run_in_executor(self.threads, refusal, headers, self.port, lambda: self.look(caller, self.port), os.getuid())
         if why is None:
             return await self.app(scope, receive, send)
         log("caller-refused", reason=why)
@@ -101,7 +99,8 @@ def key_refused():
     try:
         urllib.request.urlopen(ask, timeout=10).close()
     except urllib.error.HTTPError as e:
-        return e.code in (401, 403)
+        with e:
+            return e.code in (401, 403)
     except OSError:
         pass
     return False
@@ -114,8 +113,6 @@ def ready_file():
 def serve():
     if key_refused():
         sys.exit("Plane refused the key")
-    import asyncio
-
     import anyio.to_thread
     import uvicorn
     from plane_mcp.server import get_stdio_mcp
