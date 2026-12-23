@@ -1215,7 +1215,7 @@ cli('brief'); cli('brief');
 const [issue,...rest]=issues(); same(rest,[older]); same([issue.title,issue.labels],['Keep spaces exactly.',['change']]);
 same(plane(),[['comment','AGENT-467','--text','-','GitHub issue: '+issue.html_url]]);
 const out=await land(); assert.equal(out.outcome,'merged');
-same(issues(),[{...issue,state:'closed',comments:['Merged #7 as '+out.summary+'.']},older]);
+same(issues(),[{...issue,state:'closed',comments:['Merged #7 as '+out.summary+'. An older issue on the same subject: #12.']},older]);
 """)
 
     def test_what_remains_keeps_the_issue_open_and_a_batch_closes_each_request_once(self):

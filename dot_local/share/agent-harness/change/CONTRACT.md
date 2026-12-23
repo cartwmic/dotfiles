@@ -93,7 +93,8 @@ place without its words, and the issue says how many were left out.
 
 Each request has one issue. `coordinator/issues/<sha256>.json` in the state
 directory holds its number, and a second command waits for the first. An older
-issue that a PR links on its first line does not take its place. The Plane item
+issue that a PR links on its first line does not take its place: the tool
+leaves it as it is and names it on the new issue at the merge. The Plane item
 gets a comment with the link. If that comment fails, the next `change brief` or
 `land` sends it.
 

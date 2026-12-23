@@ -25,7 +25,8 @@ type Question = { key: string; decision: string };
 type Override = ReturnType<typeof overrideTarget> | null;
 const unanswered = (reason: string) => reason.includes("Await owner decision ");
 // What the steps after the merge need of a PR, as it was when the merge was sent.
-const noteOf = ({ pr, head, title, body }: Pin) => ({ pr, head, title, plane: field(body, "Plane"), intent: field(body, "Intent"), left: /^Remaining: *(\S.*)$/m.exec(body)?.[1].trim() ?? "" });
+const noteOf = ({ pr, head, title, body }: Pin) => ({ pr, head, title, plane: field(body, "Plane"), intent: field(body, "Intent"), left: /^Remaining: *(\S.*)$/m.exec(body)?.[1].trim() ?? "",
+  older: /^(?:Closes|Refs) (#\d+)\s*$/.exec(body.split("\n", 1)[0])?.[1] ?? "" });
 
 function clients(p: Payload) {
   const io = landIo(p);
@@ -539,7 +540,10 @@ workflow("land", {
         if (!issue) return;
         const cited = pins.filter(item => item.intent === key);
         const left = cited.flatMap(item => item.left || []);
+        const older = new Set(cited.flatMap(item => item.older || []));
+        older.delete("#" + issue.number);
         await io.gh("issue", "comment", String(issue.number), "--body", "Merged " + cited.map(item => "#" + item.pr).join(", ") + " as " + merged + "." +
+          (older.size ? " An older issue on the same subject: " + [...older].join(", ") + "." : "") +
           (left.length ? " Remaining: " + left.join("; ") : ""));
         if (!left.length) await io.gh("issue", "close", String(issue.number), "--reason", "completed");
       });
