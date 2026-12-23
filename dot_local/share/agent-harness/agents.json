@@ -86,11 +86,6 @@
       "owner_repo": "cartwmic/dotfiles",
       "triggers": [
         {
-          "trigger": "workflow:steward-retro-token-audit",
-          "schedule": "daily 07:00",
-          "approval_row": "steward-retro-token-audit"
-        },
-        {
           "trigger": "workflow:steward-retro-intent-replay",
           "schedule": "daily 08:00",
           "approval_row": "steward-retro-intent-replay"
@@ -435,8 +430,8 @@
     },
     {
       "kind": "approval-row",
-      "id": "session-cost",
-      "reason": "Systemd user timer; daily session-cost snapshot; the row says no model call."
+      "id": "landing-log-copy",
+      "reason": "Systemd user timer; daily copy of the cut-down landing log to the agent host; the row says no model call."
     },
     {
       "kind": "approval-row",

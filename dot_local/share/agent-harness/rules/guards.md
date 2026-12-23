@@ -26,7 +26,7 @@ Chain both merge checks before a direct merge.
 Submit pull request text through the checked file route.
 
 <!-- rule source-issues tier=3 proof=bash.issue_body -->
-Use `issue-open` when the coordinator supplies the claims command.
+Open an issue with `issue-open`. The hook refuses the direct route only while the machine has the old coordinator checkout, and never on a personal desktop.
 
 <!-- rule protect-commit-status tier=3 proof=bash.status_write -->
 Agents cannot write commit statuses.
@@ -42,9 +42,6 @@ Send heavy suites from personal Linux to the cluster.
 
 <!-- rule preserve-stash tier=3 proof=bash.stash -->
 Leave the shared stash list unchanged.
-
-<!-- rule avoid-log-rescan tier=3 proof=bash.token_refresh -->
-Read cached session costs without a full refresh.
 
 <!-- rule protect-live-checkout tier=3 proof=bash.live_git -->
 Leave the running coordinator’s checkout unchanged.

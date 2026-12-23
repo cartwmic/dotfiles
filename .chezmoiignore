@@ -226,7 +226,7 @@ bin/**
 .local/user_scripts/codex_trust_stop_hook.py
 .t3/workflows
 .t3/workflows/**
-# The steward checks (the burn-rate check the stewards run before they wake a model, and the weekly token-audit scripts): personal only (docs/profiles.md).
+# The steward checks (the burn-rate check the stewards run before they wake a model): personal only (docs/profiles.md).
 .local/share/steward-checks
 .local/share/steward-checks/**
 .config/agent-harness/schedule-approvals.yaml
@@ -309,6 +309,11 @@ Library/LaunchAgents/local.heavy-gate-watchdog.plist
 {{- end }}
 
 {{- if not (and (eq .chezmoi.os "linux") (eq .profile "personal")) }}
+# role-cost (header of the script): what each agent role cost, from `t3 usage cost` and T3's own database. Personal Linux only: that is where the agents' T3 runs.
+.local/bin/role-cost
+{{- end }}
+
+{{- if not (and (eq .chezmoi.os "linux") (eq .profile "personal")) }}
 # le-verify-clean (header of the script): runs a Loop Engine run's `change verify` in bwrap with a private /tmp. Loop Engine runs are driven from the personal Linux host; macOS has no bwrap.
 .local/bin/le-verify-clean
 {{- end }}
@@ -351,19 +356,20 @@ Library/LaunchAgents/local.heavy-gate-watchdog.plist
 96_chromium_browse_policy_linux.sh
 {{- end }}
 
-{{- $sessionCost := eq (includeTemplate "session_cost_config" .) "true" }}
-{{- if not $sessionCost }}
-# session-cost (list-price cost per agent seat from the Claude Code logs): the command, its code folder and the daily timer units. chezmoi data
-# sessionCost.enabled, default true on personal Linux only: the logs and the timer live on that host and the work profile reads and applies none of it.
-# Disabled: chezmoi leaves the units alone; the load script below stops the timer and removes them.
-.local/bin/session-cost
-.local/share/token-efficiency
-.local/share/token-efficiency/**
-.config/systemd/user/session-cost.service
-.config/systemd/user/session-cost.timer
+{{- if or (ne .chezmoi.os "linux") (not (stat (joinPath (toString .chezmoi.destDir) ".config/systemd/user/session-cost.timer"))) }}
+# Retires the daily session-cost timer (2026-12-22): runs only on a Linux host that still has session-cost.timer; it removes the timer, so later applies skip it.
+86_retire_session_cost_timer.sh
 {{- end }}
-{{- if and (not $sessionCost) (not (stat (joinPath (toString .chezmoi.destDir) ".config/systemd/user/session-cost.timer"))) }}
-86_session_cost_systemd.sh
+
+{{- $landingLogCopy := and (eq .chezmoi.os "linux") (eq .profile "personal") (not (includeTemplate "agent_host_config" . | fromJson).disableTimers) }}
+{{- if not $landingLogCopy }}
+# landing-log-copy (once a day the desktop sends the agent host a cut-down copy of its landing log, for the weekly mistakes report): the timer units. Personal Linux only, and not
+# with agentHost.disableTimers; container mode leaves them out below. Off: chezmoi leaves the units alone; the load script stops the timer and removes them.
+.config/systemd/user/landing-log-copy.service
+.config/systemd/user/landing-log-copy.timer
+{{- end }}
+{{- if and (not $landingLogCopy) (not (stat (joinPath (toString .chezmoi.destDir) ".config/systemd/user/landing-log-copy.timer"))) }}
+87_landing_log_copy_systemd.sh
 {{- end }}
 
 {{- if or (ne .chezmoi.os "linux") (not (stat (joinPath (toString .chezmoi.destDir) ".config/systemd/user/schedules-check.timer"))) }}
@@ -744,7 +750,7 @@ Library/Preferences/pnpm/**
 {{ $name }}
 {{-   end }}
 {{- end }}
-# Desktop, systemd and launchd. (session-cost and its code folder stay: `session-cost workstreams` collects and reports by hand on the pod. Its timer units are under .config/systemd, so they and script 86 stay out.)
+# Desktop, systemd and launchd.
 .config/systemd
 .config/systemd/**
 .config/hypr

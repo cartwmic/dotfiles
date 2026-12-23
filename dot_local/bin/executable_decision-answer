@@ -8,17 +8,19 @@
         Answer a card (or a Coordinator gate) with `t3 workflow signal`. The reason comes only from stdin, never from the command line,
         and one trailing newline is dropped. --owner-message is the id of Michael's own chat message that carries a relayed approval
         (his messageId from t3_thread_read). It goes into the answer as "ownerMessage" and T3 keeps it with the answer, so the
-        obligation kernel can check who typed the approval and when. Pass it only for an approval he typed; never invent one.
+        obligation kernel can check who typed the approval and when. Pass it only for an approval he typed or sent by voice; never invent one.
 
 Exit codes: 0 ok (listed, open, or delivered), 1 cli-error or input-refused, 2 not-open (--has-key), 3 kept-not-delivered (T3 kept the
 answer: no run waits on that --wait name), 64 usage-error.
 t3 is DECISION_T3_BIN, else T3CODE_CLI_PATH, else `t3` on PATH. Each call appends one JSON line to DECISION_CLI_LOG (default: the
-agent-ops decision-cli.jsonl under XDG_STATE_HOME). The line never holds the reason.
+agent-ops decision-cli.jsonl under XDG_STATE_HOME). The line never holds the reason. In a message id from an outside sign-in
+(message:mcp:client%3A<sign-in>:...) it says "owner's assistant" in place of the sign-in; T3 gets the full id.
 """
 import argparse
 import datetime
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -254,7 +256,7 @@ def do_send(call, args):
         return usage(call, "--owner-message needs the message id, not an empty value")
     reason = read_reason() if args.reason_stdin else None
     call.rec.update(action="send", run_id=args.run, wait=args.wait, signal_id=args.id, choice=args.choice, has_reason=reason is not None,
-                    owner_message=args.owner_message)
+                    owner_message=args.owner_message and re.sub(r"^(message:mcp:client%3A)[^:]+", r"\1owner's assistant", args.owner_message))
     code, out, err = run_t3(["workflow", "signal", "--run", args.run, "--wait", args.wait, "--id", args.id,
                              signal_value(args.choice, reason, args.owner_message)])
     call.rec["t3_exit"] = code

@@ -12,7 +12,6 @@ MIN = 60_000
 HOUR = 60 * MIN
 CAP = 8_000
 ALIAS = str(UUID(int=0xA11A, version=4))  # Fixed synthetic destination for the alias check.
-BLOCKED = {"semantic-triage", "notify-coordinator-card", "watchdog-alert", "handle-watchdog-choice"}
 
 
 # ---- one tick's own files: the same formats the old driver wrote ----
@@ -41,12 +40,6 @@ def runres(t):
 
 def runout(t):
     return runres(t).get("outcome")
-
-
-def no_triage_or_card(t):
-    steps = run_show(t).get("steps") or []
-    return (bool(steps) and not any(step.get("name") in BLOCKED for step in steps)
-            and not t.file("question.json").exists() and not t.file("ack.json").exists())
 
 
 def acknowledged(t):
@@ -99,14 +92,6 @@ def hit(t, kind, orig=None):
     return any(e[0] == kind and len(e) > 2 and e[1] == "hit" and (orig is None or e[2] == orig) for e in events(t))
 
 
-def hits_of(t, kind, orig, mapped):
-    return [e for e in events(t) if len(e) > 3 and e[0] == kind and e[1] == "hit" and e[2] == orig and e[3] == mapped]
-
-
-def passed_to(t, orig, mapped):
-    return any(len(e) > 3 and e[0] == "send" and e[1] == "pass" and e[2] == orig and e[3] == mapped for e in events(t))
-
-
 def dropped(t):
     total = 0
     for e in events(t):
@@ -136,22 +121,16 @@ def absent_from(s, thread, marker):
     return not any(marker in str(m.get("text", "")) for m in json.loads(out.stdout)["messages"])
 
 
-def ledger_row(name):
-    return {"name": name, "status": "active", "state": "constructed, never read", "pane": "", "conversation": "",
-            "closed_at": None, "parked_at": None, "parked_why": None, "unparked_at": None}
-
-
 class Home:
     """One fresh scratch home, ticked on a constructed clock. The clock starts five hours back, so each
     read-back deadline falls on the tick named for it. `passes` also requires a pass-through send on each
     notice-sending tick, as the old B1-faults checks did."""
 
-    def __init__(self, s, ledger=(), passes=False):
+    def __init__(self, s, passes=False):
         assert s.seam, "the watchdog has no WATCHDOG_NOW seam, so the constructed clock cannot run"
         assert "AGENT_COORDINATOR_THREAD_ID" not in os.environ, "AGENT_COORDINATOR_THREAD_ID is set, so the alias control cannot be trusted"
         for thread in (s.coord, s.main_real):
             s.seed_message(thread)
-        s.source("ledger", [ledger_row(name) for name in ledger])
         self.s, self.passes, self.problems = s, passes, []
         self.t0 = now_ms() - 5 * HOUR
 
@@ -448,84 +427,6 @@ def coord_pre_send_alias(s):
     h.done()
 
 
-def card_receipt(s):
-    """bf-c1..c3: the watchdog card's marker is dropped on its deadline tick, then one retry is confirmed."""
-    h = Home(s, ledger=["bf-card"], passes=True)
-    c = h.check
-    c1 = h.tick("bf-c1", 194)
-    cards = c1.sent("watchdog-alert")
-    c(len(cards) == 1, "C1: want one watchdog card")
-    card_marker = cards[0].get("marker") if len(cards) == 1 else None
-    c(isinstance(card_marker, str) and card_marker.startswith("wd-watchdog-alert-"), "C1: the card has no watchdog-alert marker")
-    c2 = h.tick("bf-c2", 225, f"drop-marker {s.coord} {card_marker or 'missing-card-marker'}")
-    c3 = h.tick("bf-c3", 226)
-    c(hit(c2, "drop-marker"), "C2: no drop-marker hit")
-    c(len(rws(c2, "watchdog-readback", outcome="readback-failed", kind="watchdog-alert", marker=card_marker)) == 1,
-      "C2: the card was not readback-failed at its deadline")
-    sc2 = c2.scan
-    c(num(sc2, "readbackFailures") == 1, f"C2: readbackFailures is not 1 ({sc2.get('readbackFailures')})")
-    c(num(sc2, "cardReadbackFailures") == 1, f"C2: cardReadbackFailures is not 1 ({sc2.get('cardReadbackFailures')})")
-    c(sc2.get("outcome") == "receipt-unconfirmed", f"C2: the scan outcome is {sc2.get('outcome')}, want receipt-unconfirmed")
-    c(num(sc2, "candidateCount") == 0, "C2: the card tick had other candidates, or candidateCount is missing")
-    cr2 = c2.sent("watchdog-alert", 2)
-    c(len(cr2) == 1 and cr2[0].get("destination") == s.coord, "C2: want one attempt-2 card retry to the Coordinator")
-    c(len(cr2) == 1 and cr2[0].get("anchor") == "anchor", "C2: the retry did not capture a real message boundary")
-    c(not c2.sent("watchdog-alert", 1), "C2: a second card was opened")
-    # The failed card tick sends no first attempt, asks no choice, and skips triage.
-    c(not rws(c2, "watchdog-delivery", outcome="sent", attempt=1), "C2: a first attempt was sent on the failed card tick")
-    c(no_triage_or_card(c2), "C2: a choice was asked on the failed card tick")
-    c(num(runres(c2), "candidateCount") == 0 and runres(c2).get("triage") == "skipped",
-      f"C2: triage did not skip (triage {runres(c2).get('triage')})")
-    c(runout(c2) == "receipt-unconfirmed", f"C2: the run's final outcome is {runout(c2)}, want receipt-unconfirmed")
-    c(dropped(c2) >= 1, "C2: the drop-marker removed no message")
-    mc2 = cr2[0].get("marker") if len(cr2) == 1 else None
-    c(st_at(c3, mc2) == "confirmed", f"C3: the card retry was not confirmed ({st_at(c3, mc2)})")
-    c(not c3.sent("watchdog-alert"), "C3: another card was sent")
-    h.done()
-
-
-def main_refused(s):
-    """bf-m1..m3: the Main escalation due at two hours has its send refused. It stays open, with no duplicate on the next tick."""
-    h = Home(s, ledger=["bf-main"], passes=True)
-    c = h.check
-    m1 = h.tick("bf-m1", 260)
-    m2 = h.tick("bf-m2", 381, f"send-fail {s.main}")
-    m3 = h.tick("bf-m3", 382)
-    cm1 = m1.sent("watchdog-alert")
-    c(len(cm1) == 1, "M1: want one card for the ledger item")
-    mm1 = cm1[0].get("marker") if len(cm1) == 1 else None
-    c(hit(m2, "send-fail", s.main), "M2: no send-fail hit on Main")
-    c(all(e[2] == s.main for e in events(m2) if e[0] == "send-fail" and len(e) > 2), "M2: a send-fail reached a thread other than Main")
-    c(len(rws(m2, "watchdog-delivery", kind="main-escalation", outcome="not-sent")) == 1, "M2: want one not-sent Main escalation")
-    sm2 = m2.scan
-    c(num(sm2, "notifyFailures") == 1, f"M2: notifyFailures is not 1 on the same tick ({sm2.get('notifyFailures')})")
-    c(sm2.get("outcome") == "notice-unsent", f"M2: the scan outcome is {sm2.get('outcome')}, want notice-unsent")
-    c(num(sm2, "candidateCount") == 0, "M2: the tick had candidates, or candidateCount is missing")
-    c(not m2.sent("watchdog-alert"), "M2: a card was opened for the failed send")
-    c(st_at(m2, mm1) == "confirmed", f"M2: the M1 card was not confirmed on its readback ({st_at(m2, mm1)})")
-    c(num(sm2, "readbackFailures") == 0, "M2: a readback failed on a tick with no read fault")
-    open_esc = [d for d in deliveries(m2) if d.get("kind") == "main-escalation" and d.get("outcome") == "not-sent"]
-    c(len(open_esc) == 1, "M2: the failed escalation is not persisted as an open item")
-    # The one delivery row of the tick is the failed Main escalation, and it matches the saved open item.
-    mrow = rws(m2, "watchdog-delivery", kind="main-escalation", outcome="not-sent")
-    open_row = open_esc[0] if len(open_esc) == 1 else {}
-    c(len(mrow) == 1 and bool(open_row) and mrow[0].get("attempt") == 1 and mrow[0].get("destination") == s.main
-      and open_row.get("attempt") == 1 and open_row.get("dest") == s.main
-      and "ledger:bf-main" in (mrow[0].get("items") or []) and mrow[0].get("items") == open_row.get("items")
-      and bool(mrow[0].get("marker")) and mrow[0].get("marker") == open_row.get("marker"),
-      "M2: the failed Main escalation in delivery does not match the saved open item")
-    c(len(mrow) == 1 and mrow[0].get("items") == ["ledger:bf-main"],
-      f"M2: the due list is {mrow[0].get('items') if len(mrow) == 1 else mrow}, want exactly ledger:bf-main")
-    c(not rws(m2, "watchdog-delivery", outcome="sent"), "M2: a notice was sent on the failed Main tick")
-    c(no_triage_or_card(m2), "M2: a choice was asked on the failed Main tick")
-    c(num(runres(m2), "candidateCount") == 0 and runres(m2).get("triage") == "skipped",
-      f"M2: triage did not skip (triage {runres(m2).get('triage')})")
-    c(runout(m2) == "notice-unsent", f"M2: the run's final outcome is {runout(m2)}, want notice-unsent")
-    c(not m3.sent("main-escalation"), "M3: a Main escalation was sent on the following tick")
-    c(num(m3.scan, "notifyFailures") == 0, "M3: a notice failed on the following tick, or notifyFailures is missing")
-    h.done()
-
-
 def thread_gone(s):
     """bf-g1..g4: the Coordinator read-backs are refused, so the notice and card never confirm and each is retried once."""
     h = Home(s, passes=True)
@@ -543,109 +444,6 @@ def thread_state(s):
     ticks = [h.tick("bf-s1", 420, f"thread-state {s.coord}"), h.tick("bf-s2", 440, f"thread-state {s.coord}"),
              h.tick("bf-s3", 451, f"thread-state {s.coord}"), h.tick("bf-s4", 452)]
     read_back_chain(h, "S", ticks, "item-bf-8", "read-state")
-    h.done()
-
-
-def main_escalation(s):
-    """bfe-1..7: a liveness flag reaches the Coordinator and its card confirms. A Main escalation is due at two hours.
-    Main's read-backs are refused at the deadline, so the escalation is retried once and the card for the failed read confirms."""
-    h = Home(s, ledger=["bf-esc"])
-    c = h.check
-    t1 = h.tick("bfe-1", 700)
-    t2 = h.tick("bfe-2", 819)
-    t3 = h.tick("bfe-3", 820)
-    t4 = h.tick("bfe-4", 849, f"thread-gone {s.main}")
-    t5 = h.tick("bfe-5", 850, f"thread-gone {s.main}")
-    t6 = h.tick("bfe-6", 851, f"thread-gone {s.main}")
-    t7 = h.tick("bfe-7", 852)
-    item = "ledger:bf-esc"
-    head = (f"Watchdog escalation: flags unresolved for two hours or more: {item} (liveness). "
-            "The Coordinator was told when each was first flagged.")
-    # t1, t2: flagged on its first scan. One card reaches the Coordinator, its run is acknowledged, and it is confirmed on the next clean read.
-    first = srow(t1, "liveness", 1) or {}
-    live = first.get("marker")
-    c(first.get("items") == [item] and first.get("destination") == s.coord and bool(captured(t1, live, s.coord)),
-      "MR1: missing Coordinator liveness notice for the ledger item")
-    c(st_at(t2, live) == "confirmed", "MR2: liveness notice not confirmed")
-    cards1 = t1.sent("watchdog-alert")
-    c(len(cards1) == 1 and cards1[0].get("destination") == s.coord, f"MR1: want one watchdog card to the Coordinator for {item}")
-    c(acknowledged(t1), "MR1: the card has no acknowledged run")
-    card_a = cards1[0].get("marker") if len(cards1) == 1 else None
-    c(st_at(t2, card_a) == "confirmed", f"MR2: the card was not confirmed on a clean read ({st_at(t2, card_a)})")
-    c(not rws(t2, "watchdog-delivery", outcome="sent"), "MR2: a notice was sent on the clean tick")
-    # t3: due two hours after the flag. The only send is one Main escalation for this item alone, to the Main id.
-    sent3 = rws(t3, "watchdog-delivery", outcome="sent")
-    c(len(sent3) == 1 and sent3[0].get("kind") == "main-escalation" and sent3[0].get("attempt") == 1,
-      "MR3: want one Main escalation (attempt 1) as the only send at two hours")
-    e3 = sent3[0] if len(sent3) == 1 else {}
-    m3 = e3.get("marker")
-    c(e3.get("destination") == s.main and e3.get("items") == [item],
-      f"MR3: the escalation is not for {item} alone, sent to the Main id ({e3.get('destination')}, {e3.get('items')})")
-    c(drow(t3, m3).get("dest") == s.main and drow(t3, m3).get("outcome") == "pending", "MR3: the saved Main record is not pending at the Main id")
-    text3 = captured(t3, m3, s.main, s.main_real)
-    c(text3 is not None and text3.startswith(head), f"MR3: the escalation text does not name only {item}")
-    c(passed_to(t3, s.main, s.main_real), "MR3: no pass-through send from the Main id to the scratch Main thread")
-    # t4: one tick before the deadline, Main's read-backs refused: still pending, nothing sent, no card or triage.
-    c(len(hits_of(t4, "read-gone", s.main, s.main_real)) == 1, "MR4: want one refused read-back of the Main id")
-    c(st_at(t4, m3) == "pending", f"MR4: the Main escalation was not pending before its deadline ({st_at(t4, m3)})")
-    c(not rws(t4, "watchdog-delivery", outcome="sent"), "MR4: a notice was sent before the deadline")
-    c(num(t4.scan, "readbackFailures") == 0, "MR4: a read-back failed before the deadline")
-    c(num(runres(t4), "candidateCount") == 0 and runres(t4).get("triage") == "skipped" and no_triage_or_card(t4),
-      "MR4: a card or triage ran on a tick that only waits")
-    # t5: the deadline, Main still refused. One failed read-back, the counts, one attempt-2 retry to Main, and one new card to the Coordinator.
-    c(len(hits_of(t5, "read-gone", s.main, s.main_real)) == 1, "MR5: want one refused read-back of the Main id")
-    rb5 = rws(t5, "watchdog-readback", outcome="readback-failed")
-    c(len(rb5) == 1 and rb5[0].get("marker") == m3 and rb5[0].get("destination") == s.main and rb5[0].get("kind") == "main-escalation"
-      and rb5[0].get("attempt") == 1 and rb5[0].get("items") == [item],
-      f"MR5: want exactly one readback-failed row for the escalation, at the Main id and for {item}")
-    c(drow(t5, m3).get("outcome") == "readback-failed", "MR5: the saved Main record is not readback-failed")
-    s5 = t5.scan
-    c(num(s5, "readbackFailures") == 1 and num(s5, "cardReadbackFailures") == 0 and num(s5, "cardNoticeFailures") == 0,
-      f"MR5: counts are readbackFailures {s5.get('readbackFailures')}, cardReadbackFailures {s5.get('cardReadbackFailures')}, "
-      f"cardNoticeFailures {s5.get('cardNoticeFailures')}; want 1, 0, 0")
-    retry5 = t5.sent("main-escalation", 2)
-    c(len(retry5) == 1 and retry5[0].get("destination") == s.main and retry5[0].get("items") == [item],
-      f"MR5: want one attempt-2 retry for {item} to the Main id")
-    m_retry = retry5[0].get("marker") if len(retry5) == 1 else None
-    c(bool(m_retry) and m_retry != m3, "MR5: retry did not have a fresh marker")
-    c(num(s5, "candidateCount") == 1 and num(runres(t5), "candidateCount") == 1, "MR5: expected only the failed Main read as a candidate")
-    text_r = captured(t5, m_retry, s.main, s.main_real)
-    c(text3 is not None and text_r is not None and norm(text_r, m_retry) == norm(text3, m3),
-      "MR5: the retry text is not the first escalation's text")
-    c(passed_to(t5, s.main, s.main_real), "MR5: the retry was not passed to the scratch Main thread")
-    c(drow(t5, m_retry).get("attempt") == 2 and drow(t5, m_retry).get("dest") == s.main and drow(t5, m_retry).get("outcome") == "pending",
-      "MR5: the saved retry is not pending on attempt 2 at the Main id")
-    card5 = t5.sent("watchdog-alert", 1)
-    c(len(card5) == 1 and card5[0].get("destination") == s.coord, "MR5: want one new first-attempt card to the Coordinator for the failed Main read-back")
-    c(acknowledged(t5), "MR5: the card for the failed Main read-back has no acknowledged run")
-    m_card = card5[0].get("marker") if len(card5) == 1 else None
-    c(bool(captured(t5, m_card, s.coord)) and drow(t5, m_card).get("outcome") == "pending",
-      "MR5: the Coordinator card was not delivered and saved pending")
-    c(len(rws(t5, "watchdog-delivery", outcome="sent")) == 2, "MR5: sends on the deadline tick are not exactly the retry and the card")
-    # t6: Main still refused. The Coordinator card is confirmed on this read; the retry is still pending and nothing is sent.
-    c(len(hits_of(t6, "read-gone", s.main, s.main_real)) == 1, "MR6: want one refused read-back of the Main id (the retry)")
-    c(st_at(t6, m_card) == "confirmed", f"MR6: the Coordinator card was not confirmed while Main was faulted ({st_at(t6, m_card)})")
-    c(len(rws(t6, "watchdog-readback", outcome="confirmed", destination=s.coord, marker=m_card)) == 1,
-      "MR6: no confirmed read-back row for the Coordinator card")
-    c(st_at(t6, m_retry) == "pending", f"MR6: the Main retry was not pending while Main was faulted ({st_at(t6, m_retry)})")
-    c(not rws(t6, "watchdog-delivery", outcome="sent"), "MR6: a notice was sent while Main was faulted")
-    c(num(t6.scan, "readbackFailures") == 0, "MR6: a read-back failed before the retry's deadline")
-    # t7: the first clean read. The retry is confirmed in Main, and nothing is sent.
-    c(len(hits_of(t7, "read-gone", s.main, s.main_real)) == 0, "MR7: a Main read was refused on the clean tick")
-    c(st_at(t7, m_retry) == "confirmed", f"MR7: the Main retry was not confirmed on the next clean read ({st_at(t7, m_retry)})")
-    c(len(rws(t7, "watchdog-readback", outcome="confirmed", destination=s.main, marker=m_retry, attempt=2)) == 1,
-      "MR7: no confirmed read-back row for the Main retry")
-    c(not rws(t7, "watchdog-delivery", outcome="sent"), "MR7: a third send was made")
-    c(num(t7.scan, "readbackFailures") == 0, "MR7: a read-back failed on the clean tick")
-    c(num(runres(t7), "candidateCount") == 0 and no_triage_or_card(t7), "MR7: a card or triage ran on the clean tick")
-    # Across the window: exactly two Main escalations, attempt 1 then attempt 2.
-    mains = [r for t in (t1, t2, t3, t4, t5, t6, t7) for r in rws(t, "watchdog-delivery", kind="main-escalation")]
-    c([r.get("attempt") for r in mains] == [1, 2], f"MR: Main escalations sent were attempts {[r.get('attempt') for r in mains]}, want 1 then 2 only")
-    # Real receipts, read without the shim: the escalation and the retry are in scratch Main, the card is in the Coordinator, and the escalation is not.
-    h.real("MR: the first Main escalation is not in the scratch Main thread (real read)", s.main_real, m3)
-    h.real("MR: the Main retry is not in the scratch Main thread (real read)", s.main_real, m_retry)
-    h.real("MR: the Coordinator card is not in the Coordinator thread (real read)", s.coord, m_card)
-    h.absent("MR: the Main escalation is also in the Coordinator thread", s.coord, m3)
     h.done()
 
 
@@ -746,11 +544,8 @@ GROUPS = {
     "b1-coord-send-read": (("B1-faults",), coord_send_read),
     "b1-coord-malformed": (("B1-faults",), coord_malformed),
     "b1-coord-pre-send-alias": (("B1-faults",), coord_pre_send_alias),
-    "b1-card-receipt": (("B1-faults",), card_receipt),
-    "b1-main-refused": (("B1-faults",), main_refused),
     "b1-thread-gone": (("B1-faults",), thread_gone),
     "b1-thread-state": (("B1-faults",), thread_state),
-    "b1-main-escalation": (("B1-faults",), main_escalation),
     "b1-wrong-thread": (("B1-wrong-thread",), wrong_thread),
     "b1-retry-first": (("B1-retry",), retry_first),
     "b1-retry-second": (("B1-retry",), retry_second),

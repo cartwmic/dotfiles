@@ -265,6 +265,13 @@ class T3WaivePure(unittest.TestCase):
         verify_decision_logs(run_id, "tier6-waive-20261220-1", choice, "Main", "msg-1", ok_wf, ok_cli)
         verify_decision_logs(run_id, "tier6-waive-20261220-1", choice, "owner", None,
                              [{**ok_wf[0], "answeredBy": "owner"}], None)
+        # A spoken approval: the log says "owner's assistant" in place of the sign-in; a line from before still holds it.
+        spoken = "message:mcp:client%3Amade-up-sign-in:thread-send:m1"
+        logged = "message:mcp:client%3Aowner's assistant:thread-send:m1"
+        for row in (logged, spoken):
+            verify_decision_logs(run_id, "tier6-waive-20261220-1", choice, "Main", spoken, ok_wf, [{**ok_cli[0], "owner_message": row}])
+        with self.assertRaises(d.LedgerError):
+            verify_decision_logs(run_id, "tier6-waive-20261220-1", choice, "Main", spoken + "2", ok_wf, [{**ok_cli[0], "owner_message": logged}])
         # Direct-owner row with wrong `run` id (every other field matching) must fail.
         with self.assertRaises(d.LedgerError) as ctx:
             verify_decision_logs(run_id, "tier6-waive-20261220-1", choice, "owner", None,

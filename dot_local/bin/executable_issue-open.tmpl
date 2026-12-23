@@ -1,9 +1,22 @@
 #!/bin/sh
+{{ if eq .profile "personal" -}}
+# issue-open: open a GitHub issue from a body file, after the private-detail check.
+#
+#   issue-open --title T --body-file F [--repo OWNER/REPO] [--label L]... [--assignee A]... [--milestone M] [--project P] [--dry-run]
+#
+# F is a file, or `-` for the body on stdin. The body is copied to a private mktemp file and posted as it is written. A title or a body that holds a raw
+# `{{ "{{" }}claim:` token is refused: nothing on this profile turns a token into text, so it would be posted as it stands.
+# --dry-run prints the body, then the `gh issue create` it would run, and creates nothing. --repo defaults to the origin of the current directory (stderr names it).
+# Prints the issue URL. Log: every run appends one JSON line to ${XDG_STATE_HOME:-~/.local/state}/issue-open/log.jsonl, written from the EXIT trap so no exit path skips it:
+# {utc, repo, mode (create|dry-run), outcome (created, dry-run, refused: the body or the private-detail check said no, failed: anything else), exit, reason, duration_s}; a log that
+# cannot be written never changes the exit code, and --help writes none.
+# Exit 0 done; 1 the text was refused; 2 bad arguments, a token in the title, or any other failure. The last line of stderr is `[issue-open] ERROR: <reason>`.
+{{ else -}}
 # issue-open: open a GitHub issue whose body states its facts as claims, in the one form the agent-harness Bash hook accepts (it refuses a bare `gh issue create`).
 #
 #   issue-open --title T --body-file F [--repo OWNER/REPO] [--label L]... [--assignee A]... [--milestone M] [--project P] [--dry-run]
 #
-# F is a file, or `-` for the body on stdin. The body holds a {{claim:ID}} token for each fact, as `claims ran|read|live|said|none` printed it (the coordinator's
+# F is a file, or `-` for the body on stdin. The body holds a {{ "{{" }}claim:ID}} token for each fact, as `claims ran|read|live|said|none` printed it (the coordinator's
 # src/claims/CONTRACT.md). The body is copied to a private mktemp file, `claims expand` replaces each token with the claim's own words and adds the Sources footer, and only
 # then is `gh issue create` run on the expanded copy. An unknown, edited, stale or changed claim, or text left over from a token, is a refusal (exit 1, the reason on stderr,
 # nothing created). A `said` or `none` claim is allowed: it shows in the issue as the author's word and is counted in the footer. The title is not expanded: a token in it is refused.
@@ -13,10 +26,15 @@
 # changes the exit code, and --help writes none. CLAIMS names another claims command (the tests use it); the default is the one installed beside this script (`claims` on PATH).
 # Exit 0 done; 1 the claims check refused the body (its output comes first); 2 bad arguments or any other failure. The last line of stderr is `[issue-open] ERROR: <reason>`.
 # Both desktop profiles (docs/gate-coverage.md): it runs `claims`, which runs the coordinator checkout this profile's `coordinator-instance` file names.
+{{ end -}}
 set -eu
 
 repo= title= body_file= dry=0 extra=
+{{- if eq .profile "personal" }}
+mode=create reason= refused=0 copy= keep_log=1 started=$(date +%s)
+{{- else }}
 mode=create reason= refused=0 copy= expanded= keep_log=1 started=$(date +%s)
+{{- end }}
 
 fail() { # fail CODE REASON
   printf '[issue-open] ERROR: %s\n' "$2" >&2
@@ -24,7 +42,11 @@ fail() { # fail CODE REASON
   exit "$1"
 }
 
+{{ if eq .profile "personal" -}}
+refuse() { # refuse CODE REASON: the text may not be posted (a failure that is not a refusal is `fail`)
+{{- else -}}
 refuse() { # refuse CODE REASON: the claims check said no (a failure that is not a refusal is `fail`)
+{{- end }}
   refused=1
   fail "$@"
 }
@@ -43,7 +65,9 @@ finish() { # the EXIT trap: the one place every exit path passes through
   rc=$?
   trap - EXIT
   [ -z "$copy" ] || rm -f "$copy"
+{{- if ne .profile "personal" }}
   [ -z "$expanded" ] || rm -f "$expanded"
+{{- end }}
   [ "$keep_log" = 0 ] || log_run "$rc" 2>/dev/null || :
   exit "$rc"
 }
@@ -75,13 +99,13 @@ while [ $# -gt 0 ]; do
     --label=*|--assignee=*|--milestone=*|--project=*) add_flag "${1%%=*}" "${1#*=}"; shift ;;
     --dry-run) dry=1; mode=dry-run; shift ;;
     -h|--help) printf '%s\n' "$usage"; keep_log=0; exit 0 ;;
-    *) fail 2 "unknown argument '$1' (issue-open takes no inline --body, --fill, --web or --editor: the body is a file of claim tokens). $usage" ;;
+    *) fail 2 "unknown argument '$1' (issue-open takes no inline --body, --fill, --web or --editor: the body is a file{{ if ne .profile "personal" }} of claim tokens{{ end }}). $usage" ;;
   esac
 done
 
 [ -n "$title" ] || fail 2 "--title T is required. $usage"
 [ -n "$body_file" ] || fail 2 "--body-file F is required. $usage"
-case $title in *'{{claim:'*) fail 2 "the title holds a claim token: tokens are expanded in the body only, so put the fact in the body and keep the title plain" ;; esac
+case $title in *'{{ "{{" }}claim:'*) fail 2 "the title holds a claim token: {{ if eq .profile "personal" }}nothing expands it, so write the fact in plain words{{ else }}tokens are expanded in the body only, so put the fact in the body and keep the title plain{{ end }}" ;; esac
 if [ "$body_file" != - ] && [ ! -s "$body_file" ]; then
   fail 2 "body file '$body_file' is missing or empty"
 fi
@@ -90,8 +114,10 @@ copy=$(mktemp "${TMPDIR:-/tmp}/issue-open-body.XXXXXX") || fail 2 "cannot make a
 if [ "$body_file" = - ]; then cat > "$copy"; else cat < "$body_file" > "$copy"; fi
 [ -s "$copy" ] || fail 2 "the body is empty"
 
+{{ if ne .profile "personal" -}}
 claims=${CLAIMS:-claims}
 command -v "$claims" >/dev/null 2>&1 || fail 2 "$claims is not on PATH (it ships with the agent harness, on both desktop profiles)"
+{{ end -}}
 command -v gh >/dev/null 2>&1 || fail 2 "gh is not on PATH"
 export GH_CALLER=issue-open
 
@@ -102,6 +128,11 @@ if [ -z "$repo" ]; then
 fi
 case $repo in */*) ;; *) fail 2 "cannot read OWNER/REPO from '$repo'" ;; esac
 
+{{ if eq .profile "personal" -}}
+if grep -qF '{{ "{{" }}claim:' "$copy"; then
+  refuse 1 "the issue body holds a raw claim token: nothing expands it, so it would be posted as it stands. Write the fact in plain words and run issue-open again; nothing was created"
+fi
+{{- else -}}
 # The claims check's own output is the refusal message; its exit code says which it was (1 refused, anything else could not run).
 expanded=$(mktemp "${TMPDIR:-/tmp}/issue-open-expanded.XXXXXX") || fail 2 "cannot make a temporary body file"
 if "$claims" expand "$copy" > "$expanded"; then :; else
@@ -112,10 +143,11 @@ if "$claims" expand "$copy" > "$expanded"; then :; else
   esac
 fi
 [ -s "$expanded" ] || fail 2 "claims expand printed nothing"
+{{- end }}
 
-# The private-detail check on the title and the expanded body (public-text-check, docs/public-text-check.md): its own output is the refusal message, with the class and the line, never the text.
+# The private-detail check on the title and the {{ if ne .profile "personal" }}expanded {{ end }}body (public-text-check, docs/public-text-check.md): its own output is the refusal message, with the class and the line, never the text.
 command -v public-text-check >/dev/null 2>&1 || fail 2 "public-text-check is not on PATH (it ships with the dotfiles, on both desktop profiles and the agent pod)"
-if public-text-check --repo "$repo" --caller issue-open --title "$title" --file "body=$expanded"; then :; else
+if public-text-check --repo "$repo" --caller issue-open --title "$title" --file "body=${{ if eq .profile "personal" }}copy{{ else }}expanded{{ end }}"; then :; else
   code=$?
   case $code in
     1) refuse 1 "the issue text carries private details (output above); say it in plain words and run issue-open again; nothing was created" ;;
@@ -124,7 +156,7 @@ if public-text-check --repo "$repo" --caller issue-open --title "$title" --file 
 fi
 
 # The gh command, as a list of lines so a value with a space survives: --repo, --title and --body-file first, then the flags passed through.
-set -- issue create --repo "$repo" --title "$title" --body-file "$expanded"
+set -- issue create --repo "$repo" --title "$title" --body-file "${{ if eq .profile "personal" }}copy{{ else }}expanded{{ end }}"
 oldifs=$IFS
 IFS='
 '
@@ -136,8 +168,8 @@ IFS=$oldifs
 
 if [ "$dry" = 1 ]; then
   printf '%s\n' "--- body as it would be filed ---"
-  cat "$expanded"
-  printf '%s\n' "--- command (the body file is the expanded copy above) ---"
+  cat "${{ if eq .profile "personal" }}copy{{ else }}expanded{{ end }}"
+  printf '%s\n' "--- command (the body file is the {{ if ne .profile "personal" }}expanded {{ end }}copy above) ---"
   printf 'gh'
   for a in "$@"; do printf " '%s'" "$a"; done
   printf '\n'

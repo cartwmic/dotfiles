@@ -47,18 +47,19 @@ CLAUDE_FILE = ".config/t3-hub-claude-settings.json"
 TARGETS = (".t3/userdata/settings.json", CLAUDE_FILE, ".codex/config.toml")
 CODEX_VERSION = "9.9.9"
 WORKTREES = "/Volumes/Workshop/macbook/t3-worktrees"
-WINDOWS = {"claudeAgent": "300000", "coordinator": "200000"}  # T3's "Auto-compact after" (autoCompactWindow), strings; Michael's picks, 2026-11-13
+WINDOWS = {"claudeAgent": "500000", "coordinator": "500000"}  # T3's "Auto-compact after" (autoCompactWindow), strings; Michael's pick for every personal session, 2026-12-22
+WORK_WINDOWS = {"claudeAgent": "300000", "coordinator": "200000"}  # the work computer keeps his picks of 2026-11-13
 WINDOW_IDS = tuple(WINDOWS)
 IDLE = "beforeCacheExpires"  # T3's "Compact idle threads: Before the cache expires (beta)" (top-level idleCompaction)
 # One claudeAgent instance per agent seat: id, window, and whether the advisor tool is switched off. Restated here on purpose, not read from the template.
-SEAT_TABLE = (("seat-lead", "200000", False), ("seat-builder", "300000", True), ("seat-reviewer", "300000", False), ("seat-scout", "200000", False), ("seat-computer", "200000", False))
+SEAT_TABLE = (("seat-lead", "500000", False), ("seat-builder", "500000", True), ("seat-reviewer", "500000", False), ("seat-scout", "500000", False), ("seat-computer", "500000", False))
 # The seats whose helpers (sub-agents started with the Agent tool) default to Haiku 5.5 through CLAUDE_CODE_SUBAGENT_MODEL. Restated here on purpose.
 HELPER_SEATS = ("seat-lead", "seat-builder")
 HELPER_MODEL = {"name": "CLAUDE_CODE_SUBAGENT_MODEL", "sensitive": False, "value": "claude-haiku-5-5"}
 SEATS = tuple(i for i, _, _ in SEAT_TABLE)
 # T3 interrupts a running session to deliver a message; Claude Code then reports a call it skipped as a user decline unless this variable is set (see the template header). Restated here on purpose.
 FIZZY = {"name": "CLAUDE_CODE_FIZZY_GROVE", "sensitive": False, "value": "1"}
-# Reviewer seat only (audit-1116 proposal 2.2): 5-minute prompt cache writes, and no T3 idle compaction (a 5-minute cache would make it fire about 3 minutes after a run). Restated here on purpose.
+# Reviewer seat only (the token audit of 2026-11-16, proposal 2.2): 5-minute prompt cache writes, and no T3 idle compaction (a 5-minute cache would make it fire about 3 minutes after a run). Restated here on purpose.
 FIVE_MIN = {"name": "FORCE_PROMPT_CACHING_5M", "sensitive": False, "value": "1"}
 # The durable lead that answers #homelab: a seat-like instance on personal Linux only (where the coordinator runs), with a hook-enforced tool list. Restated here on purpose.
 HOMELAB_CHAT = "seat-homelab-chat"
@@ -222,11 +223,6 @@ class SettingsScriptTest(unittest.TestCase):
     def test_auto_compact_window_does_not_depend_on_the_hub_switch(self):
         inst = json.loads(self.apply(FIXTURE, want="{}"))["providerInstances"]
         self.assertEqual({i: inst[i]["config"]["autoCompactWindow"] for i in WINDOW_IDS}, WINDOWS)
-
-    def test_builders_and_the_coordinator_get_different_windows(self):
-        """Leads and builders share claudeAgent at 300000; the coordinator is 200000. The two are separate values."""
-        inst = json.loads(self.apply(FIXTURE))["providerInstances"]
-        self.assertEqual((inst["claudeAgent"]["config"]["autoCompactWindow"], inst["coordinator"]["config"]["autoCompactWindow"]), ("300000", "200000"))
 
     def test_idle_compaction_is_added_when_absent_and_an_empty_value_leaves_it_alone(self):
         data = json.loads(FIXTURE)
@@ -592,6 +588,15 @@ class LinuxSettingsTest(unittest.TestCase):
             self.assertEqual(out["seat-lead"]["usageAccess"], "allowed")
             self.assertEqual([i for i, v in out.items() if "usageAccess" in v], ["seat-lead"])
 
+    def test_every_personal_session_gets_the_same_window(self):
+        """Michael, 2026-12-22: every session at 500000, on personal Linux and the personal Mac: the two existing instances and every seat."""
+        for os_name in ("linux", "darwin"):
+            script, _ = self.render(os_name)
+            inst = json.loads(run_script(script, FIXTURE))["providerInstances"]
+            got = {i: v["config"]["autoCompactWindow"] for i, v in inst.items() if "autoCompactWindow" in v.get("config", {})}
+            want = {"claudeAgent", "coordinator", *SEATS} | ({HOMELAB_CHAT} if os_name == "linux" else set())
+            self.assertEqual(got, dict.fromkeys(want, "500000"), os_name)
+
     def test_the_mac_still_gets_workshop(self):
         script, _ = self.render("darwin")
         self.assertIn("WORKTREES_DIR='%s'" % WORKTREES, script)
@@ -601,7 +606,7 @@ class WorkModeTest(unittest.TestCase):
     """The work profile's restricted mode (docs/profiles.md): a small standalone script that owns no provider instance and writes
     only the compaction keys.
 
-    claudeAgent and coordinator keep their autoCompactWindow (the same values as personal), each only when the instance is already
+    claudeAgent and coordinator keep their autoCompactWindow (the work values, not the personal ones), each only when the instance is already
     there, and idleCompaction goes to beforeCacheExpires. It adds no seat-*, no pi, no hub instance, no worktreesDirectory, no
     displayName, no usageLimitSources and no CLAUDE_CODE_FIZZY_GROVE environment entry, and it runs no restore: .t3 was never
     managed on the work profile before, so nothing this script wrote there can need undoing and hub leftovers (a codex instance in
@@ -626,8 +631,8 @@ class WorkModeTest(unittest.TestCase):
         before = json.loads(FIXTURE)
         out = json.loads(self.apply(FIXTURE))
         expected = json.loads(json.dumps(before))
-        expected["providerInstances"]["claudeAgent"]["config"] = dict(expected["providerInstances"]["claudeAgent"].get("config", {}), autoCompactWindow=WINDOWS["claudeAgent"])
-        expected["providerInstances"]["coordinator"]["config"] = dict(expected["providerInstances"]["coordinator"]["config"], autoCompactWindow=WINDOWS["coordinator"])
+        expected["providerInstances"]["claudeAgent"]["config"] = dict(expected["providerInstances"]["claudeAgent"].get("config", {}), autoCompactWindow=WORK_WINDOWS["claudeAgent"])
+        expected["providerInstances"]["coordinator"]["config"] = dict(expected["providerInstances"]["coordinator"]["config"], autoCompactWindow=WORK_WINDOWS["coordinator"])
         expected["idleCompaction"] = IDLE
         self.assertEqual(out, expected)
         self.assertEqual(out["providerInstances"]["claudeAgent"]["config"]["autoCompactWindow"], "300000")
@@ -646,7 +651,7 @@ class WorkModeTest(unittest.TestCase):
         data = json.loads(FIXTURE)
         data["providerInstances"]["claudeAgent"]["config"] = {"launchArgs": "--x", "binaryPath": "/b/claude"}
         inst = json.loads(self.apply(json.dumps(data, indent=2)))["providerInstances"]
-        self.assertEqual(inst["claudeAgent"]["config"], {"launchArgs": "--x", "binaryPath": "/b/claude", "autoCompactWindow": WINDOWS["claudeAgent"]})
+        self.assertEqual(inst["claudeAgent"]["config"], {"launchArgs": "--x", "binaryPath": "/b/claude", "autoCompactWindow": WORK_WINDOWS["claudeAgent"]})
 
     @pruned
     def test_an_absent_coordinator_is_not_created(self):
@@ -654,7 +659,7 @@ class WorkModeTest(unittest.TestCase):
         del data["providerInstances"]["coordinator"]
         out = json.loads(self.apply(json.dumps(data, indent=2)))
         self.assertNotIn("coordinator", out["providerInstances"])
-        self.assertEqual(out["providerInstances"]["claudeAgent"]["config"]["autoCompactWindow"], WINDOWS["claudeAgent"])
+        self.assertEqual(out["providerInstances"]["claudeAgent"]["config"]["autoCompactWindow"], WORK_WINDOWS["claudeAgent"])
         self.assertEqual(json.loads(self.apply('{"a": 1}')), {"a": 1, "idleCompaction": IDLE})
 
     @pruned
@@ -707,8 +712,8 @@ class WorkModeTest(unittest.TestCase):
             self.assertEqual(out["providerInstances"][i]["displayName"], data["providerInstances"][i]["displayName"])
         self.assertEqual(out["usageLimitSources"], data["usageLimitSources"])
         self.assertEqual(out["secretProviders"], data["secretProviders"])
-        self.assertEqual(out["providerInstances"]["claudeAgent"]["config"]["autoCompactWindow"], WINDOWS["claudeAgent"])
-        self.assertEqual(out["providerInstances"]["coordinator"]["config"]["autoCompactWindow"], WINDOWS["coordinator"])
+        self.assertEqual(out["providerInstances"]["claudeAgent"]["config"]["autoCompactWindow"], WORK_WINDOWS["claudeAgent"])
+        self.assertEqual(out["providerInstances"]["coordinator"]["config"]["autoCompactWindow"], WORK_WINDOWS["coordinator"])
         self.assertEqual(out["idleCompaction"], IDLE)
         self.assertEqual(out["worktreesDirectory"], data["worktreesDirectory"], "worktreesDirectory is touched")
 
@@ -719,8 +724,8 @@ class WorkModeTest(unittest.TestCase):
         self.assertEqual(before["providerInstances"]["codex"], {"driver": "codex", "enabled": True, "config": {"setupMode": "managed"}})
         out = json.loads(self.apply(FIXTURE))
         expected = json.loads(json.dumps(before))
-        expected["providerInstances"]["claudeAgent"]["config"] = dict(expected["providerInstances"]["claudeAgent"].get("config", {}), autoCompactWindow=WINDOWS["claudeAgent"])
-        expected["providerInstances"]["coordinator"]["config"] = dict(expected["providerInstances"]["coordinator"]["config"], autoCompactWindow=WINDOWS["coordinator"])
+        expected["providerInstances"]["claudeAgent"]["config"] = dict(expected["providerInstances"]["claudeAgent"].get("config", {}), autoCompactWindow=WORK_WINDOWS["claudeAgent"])
+        expected["providerInstances"]["coordinator"]["config"] = dict(expected["providerInstances"]["coordinator"]["config"], autoCompactWindow=WORK_WINDOWS["coordinator"])
         expected["idleCompaction"] = IDLE
         self.assertEqual(out, expected)
 
@@ -832,8 +837,8 @@ class WorkModeTest(unittest.TestCase):
         still write. Shapes may be str or bytes (the invalid-UTF-8 shape is bytes: it has no valid UTF-8 spelling)."""
         f = json.loads(FIXTURE)
         set_vals = json.loads(json.dumps(f))
-        set_vals["providerInstances"]["claudeAgent"].setdefault("config", {})["autoCompactWindow"] = WINDOWS["claudeAgent"]
-        set_vals["providerInstances"]["coordinator"]["config"]["autoCompactWindow"] = WINDOWS["coordinator"]
+        set_vals["providerInstances"]["claudeAgent"].setdefault("config", {})["autoCompactWindow"] = WORK_WINDOWS["claudeAgent"]
+        set_vals["providerInstances"]["coordinator"]["config"]["autoCompactWindow"] = WORK_WINDOWS["coordinator"]
         set_vals["idleCompaction"] = IDLE
         only_claude = {"providerInstances": {"claudeAgent": {"driver": "claudeAgent", "enabled": True}}}
         only_coord = {"providerInstances": {"coordinator": {"driver": "claudeAgent", "enabled": True, "config": {"launchArgs": "--x"}}}}
@@ -1068,16 +1073,16 @@ collapses {"a":1,"a":2} to {"a":2,...} and the first
                         self.assertEqual(self.strip_allowed(json.loads('{"theme": "dark", "keep": 1}')),
                                          self.strip_allowed(json.loads(r.stdout)), "the corpus check passed on a corrupted output")
 
-    def test_the_work_literals_equal_the_personal_ones(self):
-        """The work branch duplicates the personal body's two literals (the personal body must stay byte for byte what main has,
-        so the work branch cannot read the values from there); this test keeps the copies equal."""
+    def test_the_work_literals_against_the_personal_ones(self):
+        """The work branch duplicates the personal body's IDLE_COMPACTION; this keeps the two copies equal. The windows differ on
+        purpose: Michael's 500000 (2026-12-22) is for the personal hosts, the work computer keeps 300000 and 200000."""
         personal = self.render_personal(REPO, "darwin")
-        for name in ("AUTO_COMPACT_WINDOWS=", "IDLE_COMPACTION="):
-            w = [line for line in self.script.splitlines() if line.startswith(name)]
-            p = [line for line in personal.splitlines() if line.startswith(name)]
-            self.assertEqual(len(w), 1, name)
-            self.assertEqual(len(p), 1, name)
-            self.assertEqual(w[0], p[0], name)
+        def literal(script, name):
+            (line,) = [line for line in script.splitlines() if line.startswith(name)]
+            return line[len(name):].strip("'")
+        self.assertEqual(literal(self.script, "IDLE_COMPACTION="), literal(personal, "IDLE_COMPACTION="))
+        self.assertEqual(json.loads(literal(self.script, "AUTO_COMPACT_WINDOWS=")), WORK_WINDOWS)
+        self.assertEqual(json.loads(literal(personal, "AUTO_COMPACT_WINDOWS=")), WINDOWS)
 
     def apply_logged(self, stdin, state):
         """Run the rendered script as a real apply (CHEZMOI_COMMAND=apply, as chezmoi sets it) with HOME and XDG_STATE_HOME in the
@@ -1122,8 +1127,8 @@ collapses {"a":1,"a":2} to {"a":2,...} and the first
             self.assertEqual(record["action"], "proposed")
             self.assertEqual(record["keys"], ["idleCompaction", "claudeAgent.autoCompactWindow", "coordinator.autoCompactWindow"])
             self.assertEqual(record["values"], {"idleCompaction": IDLE,
-                                                "claudeAgent.autoCompactWindow": WINDOWS["claudeAgent"],
-                                                "coordinator.autoCompactWindow": WINDOWS["coordinator"]})
+                                                "claudeAgent.autoCompactWindow": WORK_WINDOWS["claudeAgent"],
+                                                "coordinator.autoCompactWindow": WORK_WINDOWS["coordinator"]})
             self.assertIn("utc", record)
             for sentinel in self.SENTINELS:
                 for line in lines:
@@ -1152,8 +1157,8 @@ collapses {"a":1,"a":2} to {"a":2,...} and the first
             self.assertEqual(record["action"], "proposed")
             self.assertEqual(record["keys"], ["idleCompaction", "claudeAgent.autoCompactWindow", "coordinator.autoCompactWindow"])
             self.assertEqual(record["values"], {"idleCompaction": IDLE,
-                                                "claudeAgent.autoCompactWindow": WINDOWS["claudeAgent"],
-                                                "coordinator.autoCompactWindow": WINDOWS["coordinator"]})
+                                                "claudeAgent.autoCompactWindow": WORK_WINDOWS["claudeAgent"],
+                                                "coordinator.autoCompactWindow": WORK_WINDOWS["coordinator"]})
             for name in ("removed:", "restored:", "Codex", "cliproxy"):
                 self.assertNotIn(name, lines[0])
 
@@ -1222,6 +1227,9 @@ collapses {"a":1,"a":2} to {"a":2,...} and the first
         script = script.replace("= ({driver:", "= {driver:").replace("binaryPath: $bin}} + keep(.providerInstances.codex))", "binaryPath: $bin}}")
         # and the retired pi-lead instance (the merge base still wants it; OWNED keeps its id so an apply deletes a deployed entry)
         script = re.sub(r'"pi-lead":\{"config":\{"binaryPath":"[^"]*"\},"displayName":"Pi \(lead\)","driver":"pi","enabled":true\},', "", script)
+        # and the auto-compact windows, 500000 since 2026-12-22 (WINDOWS and SEAT_TABLE pin the values themselves)
+        script = re.sub(r"(?m)^AUTO_COMPACT_WINDOWS='.*'$", "AUTO_COMPACT_WINDOWS=''", script)
+        script = re.sub(r'"autoCompactWindow":"\d+"', '"autoCompactWindow":""', script)
         # and the judge instance (claude-judge, personal Linux): the head wants it, the merge base does not yet
         script = re.sub(r'"claude-judge":\{"config":\{"launchArgs":"[^"]*"\},"displayName":"Claude \(judge\)","driver":"claudeAgent","enabled":true\},', "", script)
         # The retired planner remains owned so stale instances are removed.
@@ -1233,7 +1241,7 @@ collapses {"a":1,"a":2} to {"a":2,...} and the first
 
     @staticmethod
     def outcome(done):
-        """(return code, stdout, stderr) of a personal run, with the workflows switch the personal merge adds and the retired pi-lead instance taken out of a JSON answer."""
+        """(return code, stdout, stderr) of a personal run, with the workflows switch the personal merge adds, the retired pi-lead instance and the values of the auto-compact windows taken out of a JSON answer."""
         try:
             out = json.loads(done.stdout)
             out.pop("workflowsEnabled", None)
@@ -1241,6 +1249,9 @@ collapses {"a":1,"a":2} to {"a":2,...} and the first
                 out["providerInstances"].pop("seat-planner", None)
                 out["providerInstances"].pop("pi-lead", None)  # the merge base still writes the retired instance
                 out["providerInstances"].pop("claude-judge", None)  # the merge base does not write the judge yet
+                for instance in out["providerInstances"].values():  # the window's value changed on 2026-12-22; WINDOWS and SEAT_TABLE pin it
+                    if isinstance(instance, dict) and isinstance(instance.get("config"), dict) and "autoCompactWindow" in instance["config"]:
+                        instance["config"]["autoCompactWindow"] = "set"
         except (ValueError, AttributeError):
             out = done.stdout
         return done.returncode, out, done.stderr
@@ -1661,7 +1672,7 @@ class FleetFilesTest(unittest.TestCase):
                                      | ({"claudeMdExcludes"} if seat in WORKER_SEATS else set())
                                      | ({"autoCompactWindow"} if seat == "coordinator" else set()), (profile, seat))
                     if seat == "coordinator":
-                        self.assertEqual(f["autoCompactWindow"], 200000, profile)
+                        self.assertEqual(f["autoCompactWindow"], 500000 if profile == "personal" else 200000, profile)
                     every_tool = profile == "personal" and seat in EVERY_TOOL_SEATS
                     self.assertEqual(f["permissions"], {"deny": [] if every_tool else ["Artifact"] + (sorted(UNUSED_TOOLS) if denies_unused(seat, profile) else []) + (SCOUT_DENY + (["AskUserQuestion", "PushNotification"] if profile == "personal" else []) if seat == "scout" else []) + (COORDINATOR_DENY if seat == "coordinator" else [])}, (profile, seat))
                     for tool in COORDINATOR_KEEPS:
@@ -2004,7 +2015,7 @@ class HomelabChatSeatTest(unittest.TestCase):
         inst, home, script = self.instance("linux")
         fleet = "%s/.claude/fleet" % home
         self.assertEqual(inst[HOMELAB_CHAT], {
-            "config": {"autoCompactWindow": "200000",
+            "config": {"autoCompactWindow": "500000",
                        "launchArgs": "--settings %s/seat-homelab-chat.json --strict-mcp-config --mcp-config %s/mcp-homelab-chat.json" % (fleet, fleet)},
             "displayName": "Claude (homelab-chat)", "driver": "claudeAgent", "enabled": True,
             "environment": [{"name": "CLAUDE_CODE_DISABLE_ADVISOR_TOOL", "sensitive": False, "value": "1"}, FIZZY]})
@@ -2030,7 +2041,7 @@ class HomelabChatSeatTest(unittest.TestCase):
         fleet = "%s/.claude/fleet" % home
         self.assertEqual(out[HOMELAB_CHAT]["config"]["launchArgs"], "--settings %s/seat-homelab-chat.json --strict-mcp-config --mcp-config %s/mcp-homelab-chat.json" % (fleet, fleet))
         self.assertEqual({k: v for k, v in out[HOMELAB_CHAT].items() if k != "config"}, {k: v for k, v in outside.items() if k != "config"})
-        self.assertEqual(out[HOMELAB_CHAT]["config"]["autoCompactWindow"], "200000")
+        self.assertEqual(out[HOMELAB_CHAT]["config"]["autoCompactWindow"], "500000")
         self.assertIn(HOMELAB_CHAT, json.loads(script.split("OWNED='")[1].split("'")[0]))
         self.assertFalse({"pi", "pi-lead"} & set(out), "Pi is not in the pod's tool set")
         self.assertEqual(sorted(k for k in out if k.startswith("seat-")), sorted(["seat-%s" % s for s in ("lead", "builder", "reviewer", "scout", "homelab-chat")]))

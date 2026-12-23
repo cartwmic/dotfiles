@@ -15,6 +15,7 @@ from test_coverage import PROFILES, managed  # noqa: E402
 import source_slice  # noqa: E402
 import source_tree  # noqa: E402  (test_coverage has put tests/support on the path)
 import inproc  # noqa: E402
+import bin_render  # noqa: E402
 import hooks_render  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[2]
@@ -93,7 +94,6 @@ SAMPLES = {
     "rollout": ("kubectl rollout restart deploy/agent-host -n agent-host", "kubectl get deploy/agent-host"),
     "docker": ("docker run alpine", "docker ps"),
     "stash": ("git stash pop", "git stash list"),
-    "token_refresh": ("session-cost --refresh", "session-cost"),
     "bash_engine": ("loop-engine append lead-demo-1 --record-id r --kind note", "loop-engine status lead-demo-1"),
     "shartifact_switch": ("touch ~/.config/agent-harness/disable-shartifact-vouch", "cat ~/.config/agent-harness/disable-shartifact-vouch"),
     "apply": ("chezmoi apply", "chezmoi status"),
@@ -235,8 +235,8 @@ class WorkHookTest(Base):
 
 
 class WrapperTest(Base):
-    """pr-body-check, pr-record and intent-review-check run scripts in the coordinator checkout. A fake `node` records which script and which
-    state directory the wrapper chose."""
+    """On work, pr-body-check, pr-record, intent-review-check and claims run scripts in the coordinator checkout. On personal none does, and the last two are not
+    installed (test_retired_commands.py). A fake `node` records which script and which state directory the wrapper chose."""
     WRAPPERS = {"pr-body-check": "scripts/pr-body-check.ts", "pr-record": "scripts/pr-record.ts", "intent-review-check": "scripts/intent-review-check.ts", "claims": "src/claims/cli.ts"}
 
     def setUp(self):
@@ -291,11 +291,7 @@ class WrapperTest(Base):
     def run_wrapper(self, name, **env):
         pairs = {"HOME": str(self.home), "PATH": "%s:/usr/bin:/bin" % self.bin}
         pairs.update(env)
-        shim = str(REPO / "dot_local/bin" / ("executable_" + name))
-        if name == "pr-body-check":  # a template: the shim as this test's profile renders it
-            rendered = self.root / ("pr-body-check-%s" % self.profile)
-            rendered.write_text(self.render_template("dot_local/bin/executable_pr-body-check.tmpl", {"profile": self.profile}))
-            shim = str(rendered)
+        shim = str(bin_render.script(name, self.profile) if name != "pr-record" else REPO / "dot_local/bin/executable_pr-record")  # the others are templates
         return subprocess.run(["/usr/bin/env", "-i", *["%s=%s" % kv for kv in pairs.items()], "/bin/sh", shim, "x/y", "1"],
                               capture_output=True, text=True, timeout=60)
 
@@ -330,17 +326,6 @@ class WrapperTest(Base):
         self.assertIn("state=unset", self.run_wrapper("pr-body-check").stdout)
         self.install(work_data(), repo, state)
         self.assertIn("state=/mine", self.run_wrapper("pr-body-check", COORDINATOR_STATE_DIR="/mine").stdout)
-
-    def test_personal_wrappers_still_use_git_coordinator_and_leave_the_state_dir_alone(self):
-        """intent-review-check and claims still run the checkout's script on personal; pr-body-check and pr-record no longer do (the next tests)."""
-        repo = self.home / "git/coordinator"
-        self.install(personal_data(), repo, self.home / ".local/share/coordinator-work")
-        for name, script in self.WRAPPERS.items():
-            if name in ("pr-body-check", "pr-record"):
-                continue
-            with self.subTest(wrapper=name):
-                r = self.run_wrapper(name)
-                self.assertEqual(r.stdout.split(), ["script=%s/%s" % (repo, script), "state=unset"])
 
     def test_the_personal_pr_body_check_never_runs_the_coordinator_script_even_when_the_checkout_holds_one(self):
         repo = self.home / "git/coordinator"

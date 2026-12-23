@@ -208,6 +208,14 @@ class Answer(Base):
         self.assertEqual(json.loads(self.t3_calls()[0]["argv"][8]), {"choice": "pick"})
         self.assertFalse(self.last()["has_reason"])
 
+    def test_the_log_names_the_owners_assistant_and_t3_gets_the_full_message_id(self):
+        spoken, typed = "message:mcp:client%3Amade-up-sign-in:thread-send:m1", "0f0f0f0f-0000-4000-8000-000000000001"
+        for sent, logged in ((spoken, "message:mcp:client%3Aowner's assistant:thread-send:m1"), (typed, typed)):
+            self.assertEqual(self.send("--owner-message", sent, env=self.replies("Delivered.")).returncode, 0)
+            self.assertEqual(self.last()["owner_message"], logged)
+            self.assertEqual(json.loads(self.t3_calls()[-1]["argv"][-1])["ownerMessage"], sent)
+        self.assertNotIn("made-up-sign-in", self.log.read_text(encoding="utf-8"))
+
     def test_a_usage_error_exits_64_and_is_logged(self):
         r = self.run_cmd(ANSWER, ["send", "--run", "run-1"])
         self.assertEqual(r.returncode, 64)

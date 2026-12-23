@@ -46,15 +46,15 @@ ALLOWLIST = {
     "dot_local/bin/executable_workstream-rank": "work keeps its rank file under the coordinator folder; personal uses the state folder",
     "dot_local/bin/executable_dotfiles-apply": "same measures-path rule as main-batch-run",
     "dot_local/bin/executable_heavy-gate": "a comment only",
-    "dot_t3/workflows/watchdog.ts": "the personal watchdog reads the Coordinator hand-over and existing ledger workstreams to suppress parked threads",
+    "dot_t3/workflows/watchdog.ts": "the personal watchdog reads the Coordinator hand-over (STATE.md) to suppress parked threads",
     "dot_t3/workflows/stewards.ts": "the two x-list stewards run tools/x-list from the coordinator checkout on the agent-host pod; the tool has no other home yet",
     "dot_local/share/agent-harness/rules/seats/coordinator.md": "source of the personal playbook that names its own hand-over note",
     "dot_local/share/agent-harness/seats/coordinator.md": "the Coordinator's own seat playbook; it names the Coordinator's hand-over note in its workspace (S5), which is personal by design and off the work profile",
     "dot_t3/workflows/coordinator-clear.ts": "the personal Coordinator's scheduled context clear (S5); it runs on omarchy only and is kept off the work profile",
     "dot_local/user_scripts/executable_t3_pin_check.py": "an explicit --coordinator-state or COORDINATOR_STATE_DIR only; no default folder",
     # other work owns these (the coordinator instance, claims and alerts, the T3/Claude/Cursor hook installers, the door)
-    "dot_local/bin/executable_claims": "the claims command is the coordinator's (the issue rule is work-only now)",
-    "dot_local/bin/executable_intent-review-check": "runs the coordinator checkout's script; other work owns it",
+    "dot_local/bin/executable_claims.tmpl": "work computer only; the personal render is empty, so the command is not installed",
+    "dot_local/bin/executable_intent-review-check.tmpl": "work computer only; the personal render is empty, so the command is not installed",
     "dot_local/bin/executable_coordinatord-keeper": "keeps the coordinator daemon up; seat infrastructure",
     "dot_local/bin/symlink_coordinator.tmpl": "the `coordinator` command itself",
     "dot_local/bin/executable_homelab-chat-live-check": "OPEN DECISION for the owner: the family #homelab chat seat reads leads/homelab-chat.json; removing it changes what other people see",
@@ -63,14 +63,13 @@ ALLOWLIST = {
     "dot_local/share/agent-harness/hooks/homelab_chat_allowlist.py": "OPEN DECISION for the owner: the #homelab chat seat's tool allowlist names the coordinator's ledger and lead commands; removing it changes what other people see",
     "dot_local/share/agent-harness/bin/executable_log-probe": "reads the coordinator's logs",
     "dot_local/share/agent-harness/public-text-classes.json.tmpl": "a private-detail pattern list, not a read",
-    "dot_local/share/agent-harness/reviewer-brief.md": "text for reviewers",
+    "dot_local/share/agent-harness/reviewer-brief.md.tmpl": "text for reviewers",
     "dot_local/share/agent-harness/README.md.tmpl": "documentation",
     "dot_local/share/agent-alert/core/executable_agent-alert": "still writes coordinator/inbox.jsonl; do not re-route callers until it moves",
     "dot_local/share/agent-alert/README.md": "documentation",
     "dot_local/share/agent-alert/SPEC.md": "documentation",
     "dot_local/share/agent-alert/tests/test_packaging.py": "agent-alert still writes the coordinator inbox",
     "dot_local/share/instances/launchd/local.coordinatord.work.plist.tmpl": "work daemon",
-    "dot_local/share/token-efficiency/README.md": "documentation",
     "dot_local/user_scripts/executable_instances_reconcile.sh": "coordinator instance reconcile",
     "dot_claude/modify_settings.json.tmpl": "installs the coordinator's T3 hook and lead turn-end hook for the work profile and the agent host pod; the personal desktop removes them (coordinator_hook_off, HookInstallers below)",
     "dot_cursor/modify_hooks.json.tmpl": "installs the coordinator's Cursor T3 hook for the work profile and the agent host pod; the personal desktop removes it (coordinator_hook_off, HookInstallers below)",
@@ -200,21 +199,6 @@ class Tripwire(unittest.TestCase):
         r = self.run_script([sys.executable, str(REPO / "dot_local/bin/executable_ci-main-status")])
         self.assertNotIn("coordinator", r.stdout + r.stderr)
         self.assertEqual(self.tripped(), "")
-
-    def test_session_cost_workstreams_reads_no_ledger_unless_one_is_named(self):
-        import sqlite3
-        db = sqlite3.connect(self.home / ".local/share/coordinator/ledger.sqlite")
-        db.close()
-        env = {k: v for k, v in self.env().items() if k != "COORDINATOR_STATE_DIR"}
-        r = subprocess.run([sys.executable, str(REPO / "dot_local/share/token-efficiency/session_cost.py"), "workstreams", "--help"], capture_output=True, text=True, env=env, timeout=60)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertNotIn("share/coordinator", r.stdout)
-        module = load_script("session_cost", REPO / "dot_local/share/token-efficiency/session_cost.py")
-        with mock.patch.dict(os.environ, {"HOME": str(self.home)}):
-            os.environ.pop("COORDINATOR_STATE_DIR", None)
-            self.assertIsNone(module.default_ledger())
-        with mock.patch.dict(os.environ, {"HOME": str(self.home), "COORDINATOR_STATE_DIR": "/named"}):
-            self.assertEqual(module.default_ledger(), "/named/ledger.sqlite")
 
     def test_the_measures_file_of_main_batch_run_and_dotfiles_apply_is_the_same_state_file_and_not_the_coordinators(self):
         mine = {"HOME": str(self.home), "XDG_STATE_HOME": str(self.dir / "state"), "AGENT_HARNESS_PROFILE": PERSONAL}

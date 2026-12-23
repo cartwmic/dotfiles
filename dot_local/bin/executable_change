@@ -19,6 +19,7 @@ const { appendAction, validateAction } = require(root + "/change/actionlog.ts");
 const { authorize, checkAsk, checkCloseout, closeoutTemplate, hashIntent, LONGEST, question, verifyIntent } = require(root + "/change/intent.ts");
 const started = Date.now();
 const change_id = randomUUID();
+const thread = (process.env.T3CODE_THREAD_ID || "").trim();
 // Loop Engine also uses this command for its stdin protocol and the steps printed by the provider.
 const [command, arg, ...rest] = process.argv.slice(2);
 const forward = providerCommand(command);
@@ -100,6 +101,12 @@ function fillOrClose(record, file) {
 function here() {
   return run("gh", "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner");
 }
+/** Where review and land find the request. A stored request is not an approved one: they look at the card's answer. */
+function store(record) {
+  const dir = path.join(state, "intents");
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  write(path.join(dir, record.sha256 + ".json"), record);
+}
 /** What the plan record says, for the card, or "" for a request whose design was skipped. A reviewed design is a plan the owner is asked to approve,
  * so it comes with a record like any other plan. A fault can quote the owner, so it is printed and never put in the action log. */
 function planRecord(record, file) {
@@ -133,9 +140,8 @@ function askOwner(record, file) {
 }
 function start(name, repo, request) {
   const projectPath = run("git", "rev-parse", "--show-toplevel");
-  const notifyThreadId = (process.env.T3CODE_THREAD_ID || "").trim();
   const id = workflow(name, change_id, { repo, project: evidence("project", projectPath), projectPath, ...request, change_id,
-    ...(notifyThreadId ? { notifyThreadId } : {}) });
+    ...(thread ? { notifyThreadId: thread } : {}) });
   console.log("Started. Read t3 workflow show " + id + " and change replay " + change_id);
   return { run: id, repo };
 }
@@ -161,7 +167,7 @@ function review() {
 async function settle() {
   const repo = here();
   const { loadSeatModels } = require(root + "/seats/load-seat-models.ts");
-  const { addMark, markQuestion, misfits, openReasons } = require(root + "/change/review.ts");
+  const { addMark, markQuestion, openReasons } = require(root + "/change/review.ts");
   const { landIo, readRecord } = require(root + "/workflow_clients/land-io.ts");
   // Load before anything is saved, so a refusal in the log always means nothing changed.
   const { reviewers } = loadSeatModels();
@@ -178,7 +184,8 @@ async function settle() {
     await addUnlessHeld(record.pr, current => checked(current) && null);
     if (owner) {
       const ask = markQuestion(record, id, given);
-      given.card = workflow("decision", ask.key, ask);
+      // The answer goes to the thread that asked. Without one the Coordinator gets it.
+      given.card = workflow("decision", ask.key, { ...ask, ...(thread ? { replyThreadId: thread } : {}) });
       console.log("Asked the owner: card " + given.card);
     }
     record = await addUnlessHeld(record.pr, checked);
@@ -193,7 +200,6 @@ async function settle() {
         ...(given?.card ? ["owner card " + given.card] : []), item.key, item.where, item.breaks,
         item.happens && "occurs when: " + item.happens].filter(Boolean).join(" | "));
     }
-    for (const item of misfits(record)) console.log(item.name + " says it does not fit what was approved: " + item.fitsReason);
   }
   const last = record.rounds.at(-1);
   const open = openReasons(record, last.head, last.intent, reviewers);
@@ -232,6 +238,7 @@ function main() {
     record.sha256 = sha256;
     if (rest.length) record.card = askOwner(record, file);
     write(file, record);
+    if (rest.length) store(record);
     console.log("Intent: " + sha256 + (record.card ? "\nCard: " + record.card : ""));
     return { sha256 };
   }
@@ -246,9 +253,7 @@ function main() {
   if (bar.bar === "shared" && !record.card) throw Error("Run change intent " + file + " --ask for an owner card");
   const card = record.card ? evidence("card", record.card) : null;
   if (card) authorize(record, card);
-  const dir = path.join(state, "intents");
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  write(path.join(dir, record.sha256 + ".json"), record);
+  store(record);
   if (command === "closeout") return closeout(record);
   if (command === "brief") {
     const examples = record.examples ? ["What the owner will be able to do. Write a test for each sentence:", ...record.examples, "Owner lines"] : [];
@@ -262,7 +267,9 @@ function main() {
       record.plane, "Builder: <model>"].join("\n"));
   }
   console.log("Intent: " + record.sha256);
-  return { sha256: record.sha256, card: record.card || null, owner_message: card?.ownerMessage || null };
+  return { sha256: record.sha256, card: record.card || null,
+    // The log names no outside sign-in.
+    owner_message: card?.ownerMessage?.replace(/^(message:mcp:client%3A)[^:]+/, "$1hidden") || null };
 }
 let intent;
 (async () => main())().then(done => ({ outcome: "ok", ...done }), err => {

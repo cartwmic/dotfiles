@@ -44,7 +44,6 @@ EXPECTED_STEWARDS = {
     "steward-token-burn-rate": {"kind": "every", "i": "30 minutes"},
     "steward-retro": {"kind": "daily", "t": "17:30"},
     "steward-retro-mistakes-report": {"kind": "daily", "t": "07:30"},
-    "steward-retro-token-audit": {"kind": "daily", "t": "07:00"},
     "steward-retro-intent-replay": {"kind": "daily", "t": "08:00"},
     "steward-board-grooming": {"kind": "daily", "t": "07:00"},
     "steward-board-gaps": {"kind": "daily", "t": "07:20"},
@@ -54,7 +53,7 @@ LINK_RENEW = {"link-renew-daily": {"kind": "daily", "t": "05:15"}}
 # stewards pinned to omarchy (the T3 database and the session records are there), not to agent-host: they have their own scenario under STEWARD_HOSTNAME=omarchy
 OMARCHY_STEWARDS = {"steward-obligations": {"kind": "daily", "t": "04:00"}}
 EXPECTED_SCHEDULED = (*EXPECTED_STEWARDS, *OMARCHY_STEWARDS, *LINK_RENEW, "watchdog-hourly", "coordinator-clear")   # coordinator-clear: S5, every 12 hours, omarchy only (ask 1515, 2026-12-09)
-EXPECTED_USER_TIMERS = ("qmd-refresh", "plane-sync", "mac-backup", "mac-backup-restore-check", "agent-events", "session-cost", "main-audit", "check-files")   # approved schedules that are systemd user timers on omarchy (kind systemd-user-timer), not T3 workflows (no model runs)
+EXPECTED_USER_TIMERS = ("qmd-refresh", "plane-sync", "mac-backup", "mac-backup-restore-check", "agent-events", "landing-log-copy", "main-audit", "check-files")   # approved schedules that are systemd user timers on omarchy (kind systemd-user-timer), not T3 workflows (no model runs)
 EXPECTED_SYSTEM_TIMERS = ("pve-pool01-replicate",)   # approved schedules that are system timers on another host (kind systemd-timer)
 EXPECTED_SYSTEMD_TIMERS = (*EXPECTED_USER_TIMERS, *EXPECTED_SYSTEM_TIMERS)
 EXPECTED_K8S_CRONJOBS = ("seedbox-sweeper", "syncthing-watch", "homelab-steward-renovate")   # approved schedules that are CronJobs in the homelab cluster (cartwmic-homelab-v2 k8s/seedbox-watch; no model runs)
@@ -87,7 +86,9 @@ const tmpCfg = path.join(tmpRoot, 'cfg');
 const tmpState = path.join(tmpRoot, 'state');
 fs.mkdirSync(path.join(tmpCfg, 'agent-harness'), { recursive: true });
 fs.mkdirSync(tmpState, { recursive: true });
-const runtimeApprovalsPath = approvalsPath;
+// steward-x-list and steward-x-list-audit ship switched off (2026-12-23), and many scenarios drive the shared steward code through them: the copy the runs read turns those two on.
+const runtimeApprovalsPath = path.join(tmpRoot, 'approvals-for-runs.yaml');
+fs.writeFileSync(runtimeApprovalsPath, fs.readFileSync(approvalsPath, 'utf8').replace(/(\n  steward-x-list(?:-audit)?:\n(?:    .*\n)*?    enabled: )false/g, '$1true'));
 fs.copyFileSync(runtimeApprovalsPath, path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml'));
 process.env.XDG_CONFIG_HOME = tmpCfg;
 process.env.XDG_STATE_HOME = tmpState;
@@ -155,7 +156,6 @@ process.env.WATCHDOG_T3_PAUSED_LIST_FILE = openPausedListFile;
 const openQuestionsFile = path.join(tmpRoot, 't3-questions.json');
 fs.writeFileSync(openQuestionsFile, '[]');
 process.env.WATCHDOG_T3_QUESTIONS_FILE = openQuestionsFile;
-process.env.WATCHDOG_LEDGER_BIN = '/nonexistent/ledger';
 process.env.WATCHDOG_TRACE_PATH = tracePath;
 process.env.WATCHDOG_TRIAGE_BIN = triageOk();
 process.env.WATCHDOG_AGENT_CHECK_BIN = fakeBin('agent-check', `echo "$@" >> '${agentCheckCalls}'`);
@@ -701,29 +701,6 @@ function writeRecord(over = {}) {
 // `shartifact-publish` as change calls it for the intent review (--draft) and the closeout (--sign-off). The default stand-in exits 1, so no scenario reaches the real binary or shartifacts and the review stays a local file;
 // the shartifacts scenarios point CHANGE_SHARTIFACT_BIN at their own stand-ins.
 process.env.CHANGE_SHARTIFACT_BIN = fakeBin('shartifact-publish-off', 'exit 1');
-
-// `session-cost thread` as change calls it for every agent stage (CHANGE_THREAD_USAGE_BIN). The default stand-in answers a fixed usage (so no scenario reads the real ~/.t3 or the real token-efficiency log);
-// `setUsage(mode)` makes it answer as Gemini (`{usage:null, reason:"provider-not-claude"}`, exit 0), fail (exit 1), print junk, or hang. Every call is written to usage-calls.log.
-const usageMode = path.join(tmpRoot, 'usage-mode');
-const usageCallsFile = path.join(tmpRoot, 'usage-calls.log');
-fs.writeFileSync(usageMode, 'ok');
-const setUsage = (mode) => fs.writeFileSync(usageMode, mode);
-const usageCalls = () => (fs.existsSync(usageCallsFile) ? fs.readFileSync(usageCallsFile, 'utf8').trim().split('\n').filter(Boolean) : []);
-const USAGE_FIXED = { input_tokens: 10, output_tokens: 20, cache_read_tokens: 100, cache_write_5m_tokens: 5, cache_write_1h_tokens: 7, cost_usd: 0.5, advisor_cost_usd: 0.25, cost_total_usd: 0.75 };
-const usageBody = [
-  `echo "$*" >> '${usageCallsFile}'`, `mode=$(cat '${usageMode}')`,
-  `[ "$1" = thread ] || exit 2`,
-  `case "$mode" in`,
-  `ok) printf '{"schema":1,"thread":"%s","requests":3,"models":["claude-sonnet-5-5"],"input_tokens":10,"output_tokens":20,"cache_read_tokens":100,"cache_write_5m_tokens":5,"cache_write_1h_tokens":7,"cost_usd":0.5,"advisor":{"requests":1,"input_tokens":1,"output_tokens":1,"cost_usd":0.25,"model":"m","priced":"analyze.advisor_cost"},"cost_total_usd":0.75,"by_rate":[{"rate_key":"claude-sonnet-5-5","requests":3,"input":10,"output":20,"cache_read":100,"cache_write_5m":5,"cache_write_1h":7,"cost_usd":0.5}],"child_threads":0,"subagent_files":0,"skipped":[],"incomplete":false,"last_write_age_s":9.5,"rates":"analyze.py RATES, list price"}\\n' "$2"; exit 0;;`,
-  `gemini) printf '{"schema":1,"thread":"%s","usage":null,"reason":"provider-not-claude","skipped":[{"thread":"%s","reason":"provider-not-claude"}]}\\n' "$2" "$2"; exit 0;;`,
-  `fail) echo "boom" >&2; exit 1;;`,
-  `junk) echo "not json"; exit 0;;`,
-  `hang) exec sleep 30;;`,
-  `esac`,
-].join('\n');
-const usageStandIn = fakeBin('session-cost-thread', usageBody);
-process.env.CHANGE_THREAD_USAGE_BIN = usageStandIn;
-process.env.CHANGE_THREAD_USAGE_TIMEOUT_MS = '1500';
 
 // The bar table the workflows read: the repo's real seats/bars.json (BARS_PATH), as SEAT_MODELS_PATH points at the real seat file.
 const repoRoot = path.resolve(path.dirname(process.argv[3]), '../..');
@@ -1276,20 +1253,6 @@ function opPlan(args) {
     return { code: 0, stdout: KUBECONFIG_SENTINEL + '\n', stderr: '' };
   };
 }
-// The session-cost stand-in (CHANGE_THREAD_USAGE_BIN) for `thread <id> --json`. Its modes hang and anything unknown stay real launches.
-function usagePlan(args) {
-  if (!Array.isArray(args) || args.length !== 3 || args[0] !== 'thread' || args[2] !== '--json') return null;
-  const mode = fs.readFileSync(usageMode, 'utf8').trim();
-  if (!['ok', 'gemini', 'fail', 'junk'].includes(mode)) return null;
-  const id = args[1];
-  return () => {
-    fs.appendFileSync(usageCallsFile, args.join(' ') + '\n');
-    if (mode === 'ok') return { code: 0, stdout: `{"schema":1,"thread":"${id}","requests":3,"models":["claude-sonnet-5-5"],"input_tokens":10,"output_tokens":20,"cache_read_tokens":100,"cache_write_5m_tokens":5,"cache_write_1h_tokens":7,"cost_usd":0.5,"advisor":{"requests":1,"input_tokens":1,"output_tokens":1,"cost_usd":0.25,"model":"m","priced":"analyze.advisor_cost"},"cost_total_usd":0.75,"by_rate":[{"rate_key":"claude-sonnet-5-5","requests":3,"input":10,"output":20,"cache_read":100,"cache_write_5m":5,"cache_write_1h":7,"cost_usd":0.5}],"child_threads":0,"subagent_files":0,"skipped":[],"incomplete":false,"last_write_age_s":9.5,"rates":"analyze.py RATES, list price"}\n`, stderr: '' };
-    if (mode === 'gemini') return { code: 0, stdout: `{"schema":1,"thread":"${id}","usage":null,"reason":"provider-not-claude","skipped":[{"thread":"${id}","reason":"provider-not-claude"}]}\n`, stderr: '' };
-    if (mode === 'fail') return { code: 1, stdout: '', stderr: 'boom\n' };
-    return { code: 0, stdout: 'not json\n', stderr: '' };
-  };
-}
 // The quiet judge: the answers the quiet script gives for one input, with its two logs passed in. The script itself is this function plus a stdin wrapper (WATCHDOG_REST).
 function quietJudge(cfg, inp, logCall, logRow) {
   const input = JSON.parse(inp);
@@ -1485,11 +1448,6 @@ function _wrappedExecFile(bin, args, opts, cb) {
         return { stdin: { on() {}, write(c) { inp += String(c); }, end(c) { if (c !== undefined) inp += String(c); finish(); } }, kill() { return true; } };
       }
       return _asyncReply(cb, () => runPlaneInproc(''));
-    }
-    if (bin === usageStandIn && plainCall(opts) && fs.readFileSync(usageStandIn, 'utf8') === '#!/bin/sh\n' + usageBody + '\n') {
-      if (!_inprocState.cost) { _inprocState.cost = true; return _realChildProcess.execFile(bin, args, opts, cb); }
-      const plan = usagePlan(args);
-      if (plan) return _asyncReply(cb, plan);
     }
     // The t3 recorder (ASK_OWNER_T3_BIN) for `thread send <id> -`: the message comes on stdin. The first call per worker is real; the rest log and exit as the script does.
     if (bin === t3Path && plainCall(opts) && Array.isArray(args) && args.length === 4 && args[0] === 'thread' && args[1] === 'send' && args[3] === '-' &&
@@ -2396,7 +2354,7 @@ fs.writeFileSync(t3EnvListFile, '[]');
 // 11. Missed wakes: an approved workflow on this host with no row for longer than its period plus slack. The watchdog's own rows (and the missed one's absence) are the evidence.
 const alertedFile = path.join(opsDir, 'watchdog-alerted.json');
 const seenLongAgo = (names, msAgo) => fs.writeFileSync(alertedFile, JSON.stringify({ plane: {}, planeStale: '', wake: {}, link: {}, seen: Object.fromEntries(names.map((n) => [n, iso(msAgo)])) }));
-const everyWake = ['steward-x-list', 'steward-x-list-audit', 'steward-token-efficiency', 'steward-token-burn-rate', 'steward-retro', 'steward-retro-mistakes-report', 'steward-retro-token-audit', 'steward-retro-intent-replay', 'steward-board-grooming', 'steward-board-gaps', 'link-renew-daily', WD];
+const everyWake = ['steward-x-list', 'steward-x-list-audit', 'steward-token-efficiency', 'steward-token-burn-rate', 'steward-retro', 'steward-retro-mistakes-report', 'steward-retro-intent-replay', 'steward-board-grooming', 'steward-board-gaps', 'link-renew-daily', WD];
 const onTime = (msAgo = 1000) => everyWake.map((workflow) => ({ utc: iso(msAgo), workflow, action: 'scheduled-run', outcome: 'precheck-quiet' }));
 process.env.STEWARD_HOSTNAME = 'agent-host';
 // every approved schedule logged recently: quiet
@@ -2434,7 +2392,7 @@ writeJsonl(wfLog, onTime().map((r) => (r.workflow === 'steward-token-burn-rate' 
 neverHealthy('a 30-minute steward silent for 50 minutes', await runAsync(WD, {}));
 // a weekday-gated steward that skipped today still counts as having woken (its skip row is a row)
 reset();
-writeJsonl(wfLog, onTime().map((r) => (r.workflow === 'steward-retro-token-audit' ? { ...r, outcome: 'skipped-weekday' } : r)));
+writeJsonl(wfLog, onTime().map((r) => (r.workflow === 'steward-retro-intent-replay' ? { ...r, outcome: 'skipped-weekday' } : r)));
 same((await runAsync(WD, {})).result.outcome, 'healthy', 'a weekday skip row is a wake');
 // a schedule that is disabled, or approved only for another host, is not expected to wake here
 reset();
@@ -2644,7 +2602,6 @@ const fresh12 = () => {
   for (const k of ['STEWARD_WATCHDOG_THREADS', 'STEWARD_WATCHDOG_K8S', 'STEWARD_WATCHDOG_QUIET', 'WATCHDOG_QUIET_MINUTES', 'WATCHDOG_QUIET_BIN', 'WATCHDOG_STALL_MINUTES', 'WATCHDOG_SQLITE_TIMEOUT_MS', 'WATCHDOG_AGENTS_REGISTER']) delete process.env[k];
   process.env.WATCHDOG_T3_DB = t3DbFile;
   process.env.WATCHDOG_SQLITE_BIN = 'sqlite3';
-  process.env.WATCHDOG_LEDGER_BIN = '/nonexistent/ledger';
   makeT3Db(t3DbFile, healthyDbRows());
   healthyK8s();
   fs.rmSync(k8sCalls, { force: true });
@@ -3480,107 +3437,20 @@ for (const [what, patch, reason] of [['settled', { payload: { settledAt: new Dat
   same(threw, true, 'harness guard: a present optional key is still checked');
 }
 
-// 12k. Quiet threads waiting on the owner: a thread that an open ledger row points at is left out of the notice, the judge and the remembered keys, and is judged once the row closes.
-// The stand-in ledger answers `list asks --state open --json` and `list workstreams --json` from a state file; `mode` makes every call exit 1 ('exit'), print junk ('junk') or print `{}` ('object'). Each call is appended to a calls file.
-const lState = path.join(tmpRoot, 'ledger-state.json');
-const lCalls = path.join(tmpRoot, 'ledger-calls.log');
-const lScript = path.join(tmpRoot, 'ledger-standin.js');
-fs.writeFileSync(lScript, [
-  "const fs = require('fs');",
-  `const st = JSON.parse(fs.readFileSync(${JSON.stringify(lState)}, 'utf8'));`,
-  "const args = process.argv.slice(2).join(' ');",
-  `fs.appendFileSync(${JSON.stringify(lCalls)}, args + '\\n');`,
-  "if (st.mode === 'exit') process.exit(1);",
-  "if (st.mode === 'junk') { process.stdout.write('{not json'); process.exit(0); }",
-  "if (st.mode === 'object') { process.stdout.write('{}'); process.exit(0); }",
-  "process.stdout.write(JSON.stringify(args === 'list asks --state open --json' ? st.asks : args === 'list workstreams --json' ? st.workstreams : []));",
-].join('\n'));
-const lBin = fakeBin('ledger', `exec '${process.execPath}' '${lScript}' "$@"`);
-const lSet = (cfg) => fs.writeFileSync(lState, JSON.stringify({ asks: [], workstreams: [], mode: 'ok', ...cfg }));
-const lCallList = () => (fs.existsSync(lCalls) ? fs.readFileSync(lCalls, 'utf8').trim().split('\n').filter(Boolean) : []);
-// Call after qfresh, which resets the ledger path to a missing one.
-const ledgerFresh = (cfg) => { lSet(cfg); fs.rmSync(lCalls, { force: true }); process.env.WATCHDOG_LEDGER_BIN = lBin; };
+// 12k. A park in STATE.md keeps its thread out of the quiet check. Removing one park releases only that thread.
 {
   qfresh([{ id: 'q-park', quiet: 70 }, { id: 'q-held', quiet: 70 }], { default: 'handoff' });
-  ledgerFresh({ workstreams: [
-    { name: 'parking', status: 'active', pane: 't3:q-park' },
-    { name: 'held', status: 'parked', pane: 't3:q-held', parked_at: new Date(T0 - 48 * HOUR).toISOString(), parked_by: 'michael', parked_why: 'waiting' },
-  ] });
   const note = path.join(scratchHome, '.local/share/coordinator-workspace/STATE.md');
   fs.mkdirSync(path.dirname(note), {recursive:true});
-  fs.writeFileSync(note, '- **Intentionally parked (do not wake on watchdog quiet/liveness flags):** Example (`q-park`)');
+  const held = '- **Owner-held:** `q-held`\n';
+  fs.writeFileSync(note, held + '- **Intentionally parked (do not wake on watchdog quiet flags):** Example (`q-park`)');
   const before = qSent();
   const t = await tick(0);
-  same([t.found.quietToJudge, t.found.livenessFlagged, t.found.sourceErrors, qSent() - before], [0, 0, 0, 0], 'same holds suppress quiet and liveness');
-  fs.unlinkSync(note);
+  same([t.found.quietToJudge, t.found.sourceErrors, qSent() - before], [0, 0, 0], 'a hold suppresses the quiet check');
+  fs.writeFileSync(note, held);
   same((await tick(10)).found.quietItems.map(i => i.threadId), ['q-park'], 'removing a park releases only that thread');
+  fs.unlinkSync(note);
 }
-{
-  // Case 1: an open row whose worker is the thread (with the t3: prefix, or bare) skips it: not judged, not remembered, not noticed; the info line counts it. Once the rows close, both are judged.
-  qfresh([{ id: 'q-ask-t3', quiet: 70 }, { id: 'q-ask-bare', quiet: 70 }]);
-  ledgerFresh({ asks: [{ id: 1, worker: 't3:q-ask-t3', workstream: 'ws-a', state: 'open', question: 'Q1' }, { id: 2, worker: 'q-ask-bare', workstream: 'ws-b', state: 'open', question: 'Q2' }] });
-  const judgeBefore = qCallList().length;
-  const sentBefore = qSent();
-  const t = await tick(0);
-  same([t.found.quietThreads, t.found.quietToJudge, t.found.quietItems.length, t.found.quietInfo, qCallList().length - judgeBefore, qSent() - sentBefore, Object.keys(savedQuiet())],
-    [0, 0, 0, 'ok: 0 quiet, 0 new to judge (first step 60 min), 2 waiting on owner (open ask)', 0, 0, []], 'ledger: two open rows skip two threads: none judged, none noticed, none remembered');
-  lSet({ asks: [] });
-  const t2 = await tick(10);
-  same([t2.found.quietToJudge, t2.j.judged, Object.keys(savedQuiet()).sort(), t2.found.quietInfo], [2, 2, ['q-ask-bare', 'q-ask-t3'], 'ok: 2 quiet, 2 new to judge (first step 60 min)'], 'ledger: when the rows close, both are judged on the next tick');
-}
-{
-  // Case 2: a thread is skipped through a ledger workstream: an open row names the workstream (by its worker or its workstream) and the workstream's conversation or pane is the thread. A workstream no open row names skips nothing.
-  qfresh([{ id: 'q-ws-conv', quiet: 70 }, { id: 'q-ws-pane', quiet: 70 }, { id: 'q-ws-free', quiet: 70 }]);
-  ledgerFresh({
-    asks: [{ id: 3, worker: 'ws-one', workstream: '', state: 'open', question: 'Q3' }, { id: 4, worker: 'lead-x', workstream: 'ws-two', state: 'open', question: 'Q4' }],
-    workstreams: [
-      { name: 'ws-one', pane: '', conversation: 't3:mcp:q-ws-conv', state: 'open', status: 'waiting' },
-      { name: 'ws-two', pane: 't3:q-ws-pane', conversation: '', state: 'open', status: 'waiting' },
-      { name: 'ws-free', pane: '', conversation: 't3:mcp:q-ws-free', state: 'open', status: 'working' },
-    ],
-  });
-  const t = await tick(0);
-  same([t.found.quietThreads, t.found.quietToJudge, t.found.quietInfo, qCallList().map((c) => c.ids), t.j.judged, Object.keys(savedQuiet())],
-    [1, 1, 'ok: 1 quiet, 1 new to judge (first step 60 min), 2 waiting on owner (open ask)', [['q-ws-free']], 1, ['q-ws-free']], 'ledger: the two threads an open row reaches through a workstream are skipped; the free one is judged');
-}
-{
-  // Case 3: no row for the thread, or only a closed one, judges it as before; the info line is unchanged and the ledger is still asked (both commands).
-  for (const [what, asks] of [['no row', []], ['a closed row', [{ id: 9, worker: 't3:q-open-none', workstream: 'ws-c', state: 'closed', question: 'Q9' }]]]) {
-    qfresh([{ id: 'q-open-none', quiet: 70 }]);
-    ledgerFresh({ asks, workstreams: [{ name: 'ws-c', pane: '', conversation: 't3:mcp:q-open-none', state: 'closed', status: 'done' }] });
-    const t = await tick(0);
-    same([t.found.quietInfo, t.j.judged, Object.keys(savedQuiet()), lCallList().sort()],
-      ['ok: 1 quiet, 1 new to judge (first step 60 min)', 1, ['q-open-none'], ['list asks --state open --json', 'list workstreams --json']], `ledger: ${what} judges the thread as before`);
-  }
-}
-{
-  // Case 4: a ledger that fails, or prints something other than two JSON arrays, skips nothing (even where a row would match); the info line ends with ', ledger failed'.
-  for (const mode of ['exit', 'junk', 'object']) {
-    qfresh([{ id: 'q-led', quiet: 70 }]);
-    ledgerFresh({ asks: [{ id: 5, worker: 't3:q-led', workstream: '', state: 'open', question: 'Q5' }], mode });
-    const t = await tick(0);
-    same([t.found.quietInfo, t.found.quietToJudge, t.j.judged, t.found.workflowFailures + t.found.crashedRuns],
-      ['ok: 1 quiet, 1 new to judge (first step 60 min), ledger failed', 1, 1, 0], `ledger: a ledger that ${mode} skips nothing`);
-  }
-}
-{
-  // Case 5: a thread already alerted as a handoff keeps its key while an open row names it: no `left` row, no second notice. Once the row closes, the same key is still not noticed again.
-  qfresh([{ id: 'q-alerted-ask', quiet: 70 }], { verdicts: { 'q-alerted-ask': 'handoff' } });
-  ledgerFresh({ asks: [] });
-  const sent0 = qSent();
-  const t0 = await tick(0);
-  same([t0.j.judged, savedQuiet()['q-alerted-ask'] && savedQuiet()['q-alerted-ask'].verdict, qSent() - sent0], [1, 'handoff', 1], 'ledger: a handoff is noticed once before the row opens');
-  lSet({ asks: [{ id: 6, worker: 't3:q-alerted-ask', workstream: '', state: 'open', question: 'Q6' }] });
-  const sent10 = qSent();
-  const t10 = await tick(10);
-  same([t10.found.quietThreads, t10.found.quietToJudge, t10.found.quietInfo, quietRows().filter((r) => r.outcome === 'left').length, savedQuiet()['q-alerted-ask'] && savedQuiet()['q-alerted-ask'].verdict, qSent() - sent10],
-    [0, 0, 'ok: 0 quiet, 0 new to judge (first step 60 min), 1 waiting on owner (open ask)', 0, 'handoff', 0], 'ledger: an alerted thread that gains an open row gets no left row and no notice, and keeps its key');
-  lSet({ asks: [] });
-  const sent20 = qSent();
-  const t20 = await tick(20);
-  same([t20.found.quietToJudge, qSent() - sent20, quietRows().filter((r) => r.outcome === 'left').length, Object.keys(savedQuiet())], [0, 0, 0, ['q-alerted-ask']], 'ledger: once the row closes, the same key is not noticed again');
-}
-process.env.WATCHDOG_LEDGER_BIN = '/nonexistent/ledger';
 
 // 10b. Proof on a replay of a real thread (manual: REAL_REPLAY_DB=<a scratch database from `quiet-bench.py replay-db`>). The stand-in judge answers handoff; only ids, counts, open PRs and the notice are printed.
 if (process.env.REAL_REPLAY_DB) {

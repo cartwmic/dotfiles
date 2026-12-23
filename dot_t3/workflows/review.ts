@@ -4,7 +4,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { appendAction } from "../../.local/share/agent-harness/change/actionlog.ts";
 import { intentBody } from "../../.local/share/agent-harness/change/intent.ts";
-import { askedRound, assignment, claimedLines, finished, lineKeys, madeUp, matchesExecution, mustHold, newRound, withMark } from "../../.local/share/agent-harness/change/review.ts";
+import { askedRound, assignment, claimedLines, doubts, finished, fitsKey, fitsQuestion, lineKeys, madeUp, matchesExecution, mustHold, newRound, withMark } from "../../.local/share/agent-harness/change/review.ts";
 import type { Finding, Reviewed } from "../../.local/share/agent-harness/change/review.ts";
 import { chunks, hunks, unitText } from "../../.local/share/agent-harness/change/units.ts";
 import { loadSeatModels, modelOf } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
@@ -17,7 +17,8 @@ import type { Loaded } from "../../.local/share/agent-harness/workflow_clients/l
 const { workflow, agent } = T3;
 type Payload = { repo: string; project: string; projectPath: string; pr: number; change_id: string; notifyThreadId?: string };
 // What one reviewer reads in this round: the diff from `from` to the head, and the fixes to recheck.
-type Job = { seat: Reviewer; kind: "full" | "fixes"; from: string; conflict: boolean; fixed: Finding[]; before?: Reviewed };
+// `settled` says what became of its last doubt and when to say it again, if the lead or the owner answered it.
+type Job = { seat: Reviewer; kind: "full" | "fixes"; from: string; conflict: boolean; fixed: Finding[]; before?: Reviewed; settled?: string };
 const Answer = Schema.Struct({
   findings: Schema.Array(Schema.Struct({ key: Schema.String, where: Schema.String, breaks: Schema.String, happens: Schema.String, serious: Schema.Boolean })),
   rows: Schema.Array(Schema.Struct({ key: Schema.String, checked: Schema.String })), fits: Schema.Boolean, fitsReason: Schema.String,
@@ -34,7 +35,8 @@ export function brief(p: Payload, item: Loaded, job: Job, all: string[], princip
     "Empty means dropped: nobody will act on that finding.";
   const fits = "A defect or a gap in the work is a finding, not a misfit. Set fits to false only if the work does something the owner did not approve, " +
     "breaks an exclusion, or leaves out an approved line it claims. Say why in fitsReason." +
-    (job.before && !job.before.fits ? " Last time you said it does not fit: " + job.before.fitsReason : "");
+    (job.before && !job.before.fits ? " Last time you said it does not fit: " + job.before.fitsReason +
+      (job.settled ? " " + job.settled : "") : "");
   const asked = job.kind === "full" ? [
     "Answer in this order.",
     "1. findings: what would break for a user? " + wrong,
@@ -56,7 +58,7 @@ export function brief(p: Payload, item: Loaded, job: Job, all: string[], princip
     "The order and answer format here replace those in your seat file and in the shared reviewer brief.",
     "The diff: " + git + " diff " + job.from + " " + item.head,
     "Any file as the change leaves it: " + git + " show " + item.head + ":<path>",
-    "", "What the owner approved:",
+    "", "What the owner approved, or was asked for and has not answered yet. Treat it as approved:",
     ...lines.map((line, i) => "line-" + (i + 1) + ": " + line),
     ...exclusions.map((line, i) => "exclusion-" + (i + 1) + ": " + line),
     all.filter(key => key.startsWith("principle-")).join(", ") + ": the numbered sections of " + principles,
@@ -135,7 +137,7 @@ workflow("review", {
   const opened = yield* attempt("load", "load", async () => {
     const start = Date.now();
     const { pins, base } = await io.pinAll([p.pr]);
-    const item = await io.load(pins[0], base);
+    const item = await io.load(pins[0], base, true);
     const all = lineKeys(item.intent, fs.readFileSync(principles, "utf8"));
     await io.take(p.pr, run.id);
     const covers = claimedLines(item.body, item.intent.lines.length);
@@ -147,6 +149,18 @@ workflow("review", {
       return newRound(now, at) === now ? null : { type: "round", ...at };
     });
     const round = record.rounds.length;
+    // The newest answer about the fit. A yes is for the doubts it names. A no holds until the reviewer says that the work fits,
+    // so it is told also when the lead marked the doubt fixed.
+    const card = await io.evidence("answer", fitsKey(record)), answer = card?.answeredBy ? card.choice : "";
+    const settled = (seat: Reviewer) => {
+      const doubt = doubts(record).raised.findLast(item => item.reviewer === seat.name), mark = doubt && record.marks[doubt.id];
+      if (doubt && answer && answer !== "approve") {
+        return "The owner said no to the merge" + (card.reason ? " (" + card.reason + ")" : "") + ". Say it again unless this diff settles it.";
+      }
+      if (!mark || mark.mark === "fixed") return "";
+      if (answer && card.key === fitsQuestion(record)?.key) return "The owner approved it all the same. Say it again only if this diff adds a new misfit.";
+      return "The lead marked that " + mark.mark + " (" + mark.reason + "). Say it again only if that is wrong or this diff adds a new misfit.";
+    };
     const jobs: Job[] = [];
     for (const seat of reviewers.filter(seat => !finished(record.rounds[round - 1], seat))) {
       const { since, before, fixed } = assignment(record, seat);
@@ -155,7 +169,7 @@ workflow("review", {
       if (before && same && !fixed.length) {
         await saveAnswer(io, p, run.id, at, round, { ...before, kind: "unchanged" }, []);
         log("review", "unchanged", start, { reviewer: seat.name, head: item.head, round, covers, fits: before.fits, reason: "nothing changed since this reviewer last finished" });
-      } else jobs.push({ seat, kind: since ? "fixes" : "full", from, conflict, fixed, before });
+      } else jobs.push({ seat, kind: since ? "fixes" : "full", from, conflict, fixed, before, settled: settled(seat) });
     }
     return { item, at, round, jobs, start, all, reviewers, covers };
   });
@@ -213,7 +227,7 @@ workflow("review", {
     const save = (step: string, executedModel: string, { findings, fits, fitsReason }: typeof answer.value, rows: { key: string }[]) => attempt(step, "review", async () => {
       const skipped = missing(rows);
       const found = [...findings,
-        // On shared work the owner answers this on a card. land opens it.
+        // On shared work addReview makes it a serious finding.
         ...(!fits && item.bar === "personal" ? [{ key: "fits", where: "", breaks: "It does not fit the approved request: " + fitsReason, serious: false }] : []),
       ];
       await saveAnswer(io, p, run.id, at, round, { name: seat.name, model: seat.model, executedModel,

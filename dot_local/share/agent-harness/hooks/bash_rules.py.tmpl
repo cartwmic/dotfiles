@@ -1,4 +1,4 @@
-"""Eighteen refusals for an agent's shell command, run by refuse_pattern_kill.py after its pkill check, and the door rule that tells a playbook rule. Each names the fix.
+"""Seventeen refusals for an agent's shell command, run by refuse_pattern_kill.py after its pkill check, and the door rule that tells a playbook rule. Each names the fix.
 
 {{/* Profile scope: work keeps its own merge checks and has no personal homelab grant, agent-host volume,
   Linux cluster runner or publication switch. The personal desktop has no coordinator checkout for issue or
@@ -57,9 +57,15 @@
               is checked even when the chain is right; when both are wrong the refusal gives both fixes.
 
   issue-body  (work only: the personal profile reads no coordinator checkout)  `gh issue create` (`gh issue new`, a `-R` before the verb) and a `gh api` POST on `repos/<o>/<r>/issues` (or the graphql `createIssue`): use
+{{- if eq .profile "personal" }}
+              `issue-open --title T --body-file F`, which checks the title and the body for private details, then runs
+              `gh issue create` as a child process the hook never sees. `gh issue comment|close|view|list` pass, and `gh issue edit` with text is refused (dotfiles issue 890). The rule refuses only on the agent host pod, and
+              there only where the coordinator checkout still holds `src/claims/cli.ts`.
+{{- else }}
               `issue-open --title T --body-file F`, which expands the `{{ "{{" }}claim:ID}}` tokens in F (`claims ran --expect-exit N -- <cmd>`, `claims read`, `claims said` and `claims none` print them), adds the Sources footer, then runs
               `gh issue create` as a child process the hook never sees. `gh issue comment|close|view|list` pass, and `gh issue edit` with text is refused (dotfiles issue 890). The rule refuses only where `src/claims/cli.ts` exists in
               the profile's coordinator checkout (the file `claims` runs), so a machine that has this hook before it has the coordinator pull is not left unable to file an issue.
+{{- end }}
               Not seen: an issue made through another tool.
 
   status-write  (personal and work)  a `gh api` call that writes a commit status (`repos/<o>/<r>/statuses/<sha>`, any method but a read, the implicit POST of a `-f`/`-F`/`--input` included): only the `land` workflow
@@ -99,11 +105,6 @@
               pop from one worktree takes another worktree's work (2026-11-24: twice in coordinator worktrees, once as a swap between two builders).
               Read-only `stash list` and `stash show` pass. The refusal names the fix: commit the work in progress on your branch, or make a throwaway
               worktree with `git worktree add <path> origin/main`.
-  token-refresh (both profiles)  a command that runs `session-cost` or `session_cost.py` with `--refresh` (in any argument order, also as `--ref`, which Python's argument parser accepts), or the token-efficiency `collect.py`
-              (a path in a `token-efficiency` folder, or a bare name run from one): each re-reads every Claude Code log with a pool of worker processes that all wait on the same disk (2026-12-05 and 2026-12-06: a scout ran one,
-              the host load passed 40 and builders were held). Not refused: `session-cost` without `--refresh` (including `--snapshot` and `--help`), `session-cost workstreams`, a `collect.py` of another tool, and text that only
-              mentions the commands (`grep session_cost`, `git log --grep=refresh`, `echo`). The refusal names the existing data: `session-cost`, or `session-cost workstreams --since DATE --no-collect`. The daily timer and a
-              person at a terminal do not go through the hook.
   live git    (work only: the personal profile has no coordinator daemon checkout)  git that changes the working tree, index, HEAD or a branch of the live coordinator checkout, ~/git/coordinator (and the profile's own checkout when it is another path: line 1 of the `coordinator-instance` file chezmoi renders, ~/coordinator-work on work),
               which the coordinator daemon runs from (2026-11-11: a reviewer checked out PR #438 there and the daemon restarted onto PR code;
               2026-11-16: a builder ran `git merge origin/main` there). Refused: merge, pull, reset, checkout, switch, restore, commit, rebase,
@@ -239,6 +240,15 @@ PR_OPEN = {  # the one-command form of PR_BODY, by verb: pr-open checks the body
     "create": "`pr-open --title T --body-file F [--draft]` (F is the body file, `-` reads it from stdin; it checks the body, pushes the branch and opens the PR)",
     "edit": "`pr-open --edit N --body-file F` (it checks the body, then sets it through `gh api`, because `gh pr edit` fails on the agent host; it refuses a merged or closed pull request by design: to take a private detail out of such a description use `pr-redact --repo OWNER/REPO --pr N --replacements FILE`, which only replaces exact listed strings with neutral phrases)",
 }
+{{ if eq .profile "personal" -}}
+ISSUE_OPEN_CLI = "src/claims/cli.ts"  # a file of the coordinator checkout: the issue rule refuses only where it exists
+ISSUE_BODY = (
+    "`gh issue create` is refused in agent sessions: nothing checks an issue title or body typed by hand for private details before it is public. "
+    "Use `issue-open --title T --body-file F [--repo OWNER/REPO] [--label L ...]` (F is the body file, `-` reads it from stdin). It checks both, posts the body as written and prints the issue's URL. "
+    "`issue-open --dry-run ...` shows the body and creates nothing. "
+    "`gh issue comment|close|view|list` are not affected, and `gh issue edit` with `--title`, `--body` or `--body-file` is refused (dotfiles issue 890)."
+)
+{{ else -}}
 ISSUE_OPEN_CLI = "src/claims/cli.ts"  # the coordinator file `claims` (so `issue-open`) runs: the issue rule refuses only where it exists
 ISSUE_BODY = (
     "`gh issue create` is refused in agent sessions: an issue body typed by hand states facts (a count, a state, a line of code) with no source, and nothing checks them before a person reads it. "
@@ -247,6 +257,7 @@ ISSUE_BODY = (
     "`issue-open` expands the tokens, refuses an unknown or stale one, adds the Sources footer and then creates the issue. `issue-open --dry-run ...` shows the expanded body and creates nothing. "
     "`gh issue comment|close|view|list` are not affected, and `gh issue edit` with `--title`, `--body` or `--body-file` is refused (dotfiles issue 890)."
 )
+{{ end -}}
 PR_TITLE = (
     "`gh pr %s --title %s` sets a title that `pr-body-check` was not given: the check reads the title for task ids, which become part of the commit text on main, and it can only read the one it is passed. "
     "Pass the same title to both: `pr-body-check --body-file F --title T && gh pr %s --title T ... --body-file F`, or use %s."
@@ -289,15 +300,6 @@ STASH = (
     "Commit your work in progress on your branch, or make a throwaway worktree for a clean tree: `git worktree add <path> origin/main`. "
     "`git stash list` and `git stash show` are allowed."
 )
-
-
-TOKEN_REFRESH = (
-    "`%s` is refused in agent sessions: it reads every Claude Code log again with a pool of worker processes that all wait on the same disk, and two such runs held builders back when the host load passed 40. "
-    "Read the data that is already collected: `session-cost` without `--refresh` (with `--days N`, or `--since ISO --until ISO`), or `session-cost workstreams --since DATE --no-collect`. "
-    "The table says when the data was last collected. A person refreshes it at a terminal, and the daily timer does where one runs."
-)
-TOKEN_EFFICIENCY = re.compile(r"(?:^|/)token-efficiency(?:/|$)")
-COST_COMMANDS = {"session-cost", "session_cost.py"}
 
 
 DOCKER = (
@@ -410,7 +412,7 @@ REDIR_AMP = re.compile(r"^&>>?(?P<arg>.*)$", re.S)
 STDIN_PASSES = ("env", "command", "exec", "builtin", "nice", "ionice", "time", "timeout", "stdbuf", "nohup")  # the wrappers that leave the command's stdin as they got it; any other program between a pipe and rg loses the pipe proof
 NO_INPUT = "0<&-"  # appended to what a wrapper outside STDIN_PASSES runs: the last redirect of descriptor 0 wins, so the command is read as having no input of its own
 INERT = {"echo", "printf", "which", "type", "whereis", "man", "git", "gh", "grep", "egrep", "fgrep", "pgrep", "ps", "cat", "head", "tail", "wc", "ls", "sed", "awk", "sort", "uniq", "true", "false", "test",
-         "read", "kill", "brew", "apt", "apt-get", "dnf", "pacman", "pip", "pip3", "claims", "ledger", "pr-open", "pr-body-check", "public-text-check"}  # programs whose arguments are text, not a command to run: a searcher's name among them is not a search
+         "read", "kill", "brew", "apt", "apt-get", "dnf", "pacman", "pip", "pip3", {{ if ne .profile "personal" }}"claims", {{ end }}"ledger", "pr-open", "pr-body-check", "public-text-check"}  # programs whose arguments are text, not a command to run: a searcher's name among them is not a search
 LOCAL_ONLY_NOT = {"ssh", "scp", "rsync", "kubectl", "docker", "podman"}  # they run the command elsewhere (another host, a container): a searcher in it does not walk this home
 CWD_PROGRAMS = {"tmux", "screen", "systemd-run", "su", "login", "machinectl", "nsenter", "chroot", "direnv", "sg", "newgrp"}
 DATA_RUNNERS = ("xargs", "parallel")  # run what follows once per input word, and once with no words when the input is empty
@@ -995,7 +997,6 @@ FLAG_ROWS = {
     ("pytest", ""): "k:=,m:=,p:=,c:=,o:=,W:=,n:=,r:=,deselect=,ignore=,ignore-glob=,maxfail=,rootdir=,confcutdir=,tb=,basetemp=,junitxml=,import-mode=,capture=,durations=",
     ("test-changed", ""): "list,slow,plain,commands,h:help",  # scripts/test-changed in this repo; --plain and --commands only print (see _suite_driver)
     ("jobs", ""): "j:jobs=",  # any command's parallelism flag, read to catch `--jobs 6` over a test folder
-    ("session-cost", ""): "days=,now=,since=,until=,db=,refresh,snapshot?,h:help",
     ("sh", ""): "c:=,o:=,O:=",  # sh, bash, zsh: the options before the script that take a value
     ("find", ""): "H:,L:,P:,x:,s:,E:,X:,D:=,O:=",  # find and bfs: the options that may come before the roots (the rest are expression primaries)
     # fd and rg are listed in full, value flags and the others, from `rg --help` (ripgrep 14.1.1) and fd's src/cli.rs (v10.5.2), because the home-search rule fails closed on a flag it does not
@@ -1532,8 +1533,12 @@ def _coordinator_off(ctx):
 
 
 def _issue_open_armed(ctx):
+{{- if eq .profile "personal" }}
+    """True on the agent host pod while its coordinator checkout (ctx.coordinator_repo, else ~/git/coordinator) holds ISSUE_OPEN_CLI."""
+{{- else }}
     """True when this machine can run `issue-open`: the coordinator checkout (ctx.coordinator_repo, else ~/git/coordinator) holds the claims command. Until it does, a refusal
     would leave an agent with no way to file an issue, so the rule waits for it, whatever order the dotfiles apply and the coordinator pull land in."""
+{{- end }}
     if _coordinator_off(ctx):  # the personal desktop reads no coordinator checkout; the agent host pod still runs it
         return False
     home = (ctx.env or {}).get("HOME") or os.path.expanduser("~")
@@ -1542,8 +1547,13 @@ def _issue_open_armed(ctx):
 
 
 def issue_body_rule(walk, ctx):
+{{- if eq .profile "personal" }}
+    """ISSUE_OPEN, from gh_surface's verdict: an issue made by `gh issue create`, a REST POST on `issues` or the graphql `createIssue` has to go through `issue-open`, where the rule is
+    armed. The refusals of the table (an issue's text, `gh issue delete`) hold everywhere."""
+{{- else }}
     """ISSUE_OPEN, from gh_surface's verdict: an issue made by `gh issue create`, a REST POST on `issues` or the graphql `createIssue` has to go through `issue-open`. It waits until
     the coordinator checkout holds the claims command; the refusals of the table (an issue's text, `gh issue delete`) do not wait, since they name no tool to install."""
+{{- end }}
     if ctx.profile not in GATE_PROFILES or not _issue_open_armed(ctx):
         return None
     for cmd in walk.cmds:
@@ -2168,39 +2178,6 @@ def stash_rule(walk, ctx):
     return None
 
 
-def _program(words):
-    """(what a command runs, its arguments): the script of `python3 SCRIPT ...` or `sh SCRIPT ...`, else the command itself. (None, []) when no script is named."""
-    name = _base(words[0])
-    if name in SHELLS:
-        script = normalise([("sh", "")], words[1:], until_positional=True)
-        return (script.positional[0], script.tail) if script.positional else (None, [])
-    if name.startswith("python"):
-        run = _python_command(words)
-        return (run[1], run[2]) if run and run[0] == "script" else (None, [])
-    return words[0], words[1:]
-
-
-def _refreshes(args):
-    """True when the arguments of session_cost.py carry `--refresh`, or a prefix of it that Python's argument parser accepts (`--ref`)."""
-    read = normalise([("session-cost", "")], args)
-    return any(spelling.startswith("--") and name and "refresh".startswith(name) for name, _, spelling in read.flags)
-
-
-def token_refresh_rule(walk, ctx):
-    """`session-cost --refresh` and the token-efficiency `collect.py` re-read every Claude Code log with a pool of worker processes. Only the command position counts, so text that mentions them passes.
-    A `collect.py` is the token-efficiency one when its path, or the directory a relative path runs from, is in a `token-efficiency` folder."""
-    for cmd in walk.cmds:
-        target, args = _program(cmd.words)
-        if target is None:
-            continue
-        name = _base(target)
-        if name in COST_COMMANDS and _refreshes(args):
-            return Matched(TOKEN_REFRESH % "session-cost --refresh", "session-cost --refresh")
-        if name == "collect.py" and TOKEN_EFFICIENCY.search(os.path.join(cmd.cwd or "", target)):
-            return Matched(TOKEN_REFRESH % "collect.py", "collect.py")
-    return None
-
-
 def live_git_rule(walk, ctx):
     if _coordinator_off(ctx):  # the personal desktop has no coordinator daemon checkout to protect; the pod still does
         return None
@@ -2648,7 +2625,7 @@ def apply_rule(walk, ctx):
     return None
 
 
-RULES = (poll_rule, heredoc_rule, kube_rule, rollout_rule, raw_merge_rule, merge_rule, pr_body_rule, issue_body_rule, status_write_rule, public_comment_rule, docker_rule, heavy_rule, stash_rule, token_refresh_rule, live_git_rule, shartifacts_link_rule, credential_rule, home_search_rule, {{ if ne .profile "personal" }}bash_engine_rule, {{ else }}shartifact_switch_rule, {{ end }}apply_rule, door_rule)
+RULES = (poll_rule, heredoc_rule, kube_rule, rollout_rule, raw_merge_rule, merge_rule, pr_body_rule, issue_body_rule, status_write_rule, public_comment_rule, docker_rule, heavy_rule, stash_rule, live_git_rule, shartifacts_link_rule, credential_rule, home_search_rule, {{ if ne .profile "personal" }}bash_engine_rule, {{ else }}shartifact_switch_rule, {{ end }}apply_rule, door_rule)
 
 
 def refusal(text, ctx):
