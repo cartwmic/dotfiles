@@ -1173,6 +1173,19 @@ const three=hears(await review());
 assert(three.length===1&&three[0].includes(doubt(first)+': ')&&three[0].includes('Answer: declined, '+answer),three[0]);
 """)
 
+    def test_on_personal_work_a_reviewer_hears_the_answer_to_its_own_misfit(self):
+        self.journey(r"""
+process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=[first,second]);
+says=name=>name===first.name?{fits:false,fitsReason:'It misses line 2.'}:{};
+const round=async n=>{ flush(); return (await going('review',{project:'p',projectPath,repo,pr:7,change_id:'personal-'+n},'personal-'+n)).calls; };
+assert((await round(1)).length>1);
+const id='1-'+first.name+'-1';
+addEntry(repo,7,()=>({type:'mark',id,mark:mark('declined',{reason:'Line 2 is in price.py:1.'})}));
+data[7]=pin(commit('price-two',data[7].head.sha,{'price.py':"print('a  b')\n"})); says=()=>({});
+const {brief}=(await round(2)).find(({name})=>name==='review-'+first.name).opts;
+assert(brief.includes(id+': ')&&brief.includes('Answer: declined, Line 2 is in price.py:1.'),brief);
+""", repo="cartwmic/scratch")
+
     def test_a_declined_complaint_merges_and_the_coordinator_is_told_once(self):
         self.journey(r"""
 data[7].title='Keep the spaces';

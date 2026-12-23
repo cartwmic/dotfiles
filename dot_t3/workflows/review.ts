@@ -169,8 +169,9 @@ workflow("review", {
     // The newest answer about the fit. A yes is for the doubts it names. A no holds until the reviewer says that the work fits,
     // so it is told also when the lead marked the doubt fixed.
     const card = await io.evidence("answer", fitsKey(record)), answer = card?.answeredBy ? card.choice : "";
+    const lastDoubt = (seat: Reviewer) => doubts(record).raised.findLast(item => item.reviewer === seat.name);
     const settled = (seat: Reviewer) => {
-      const doubt = doubts(record).raised.findLast(item => item.reviewer === seat.name), mark = doubt && record.marks[doubt.id];
+      const doubt = lastDoubt(seat), mark = doubt && record.marks[doubt.id];
       if (doubt && answer && answer !== "approve") {
         return "The owner said no to the merge" + (card.reason ? " (" + card.reason + ")" : "") + ". Say it again unless this diff settles it.";
       }
@@ -178,9 +179,9 @@ workflow("review", {
       if (answer && card.key === fitsQuestion(record)?.key) return "The owner approved it all the same. Say it again only if this diff adds a new misfit.";
       return "The lead marked that " + mark.mark + " (" + mark.reason + "). Say it again only if that is wrong or this diff adds a new misfit.";
     };
-    // A reviewer starts fresh each round, so it knows only what is told here. When its last answer was a doubt, `settled` tells what became of it.
+    // A reviewer starts fresh each round, so it knows only what is told here. The brief already tells what `settled` says of its last doubt, so that one is left out.
     const answered = (seat: Reviewer, before?: Reviewed): Answered[] => (["declined", "follow-up"] as const).flatMap(mark => withMark(record, mark).map(finding => ({ ...finding, mark })))
-      .filter(({ key, reviewer }) => key !== "fits" || reviewer !== seat.name || !before || before.fits);
+      .filter(({ id }) => id !== (before && !before.fits && settled(seat) ? lastDoubt(seat)?.id : ""));
     const jobs: Job[] = [];
     for (const seat of reviewers.filter(seat => !finished(record.rounds[round - 1], seat))) {
       const { since, before, fixed } = assignment(record, seat);
