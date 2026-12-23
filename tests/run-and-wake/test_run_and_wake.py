@@ -1,4 +1,4 @@
-"""Black-box tests for dot_local/bin/executable_run-and-wake.
+"""Black-box tests for dot_local/bin/executable_run-and-wake.tmpl (rendered here for the personal profile).
 
 The real script runs as a real process and its job really detaches. Only T3 is scripted: a fake `t3` first on PATH records each
 `thread send` (argv and stdin) and can say the server is down or refuses the thread. Everything is checked from outside: the launcher's
@@ -23,15 +23,17 @@ import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-SCRIPT = Path(os.environ.get("RUN_AND_WAKE_SCRIPT") or ROOT / "dot_local/bin/executable_run-and-wake")
 HEAVY_GATE = ROOT / "dot_local/bin/executable_heavy-gate"
-HOOK = ROOT / "dot_local/share/agent-harness/hooks/stop_running_jobs.py"  # the builder Stop hook, whose wait_hint the launcher's message must match
+HOOK = ROOT / "dot_local/share/agent-harness/hooks/stop_running_jobs.py"  # the Stop hook of the work profile's builder seat, whose wait_hint the launcher's message must match
 sys.path.insert(0, str(ROOT / "tests/heavy-gate"))
 from test_heavy_gate import FAKES as GATE_FAKES, QUIET as GATE_QUIET  # noqa: E402  (the gate's scripted host figures)
 import sys as _sys
 from pathlib import Path as _Path
 _sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+import bin_render  # noqa: E402
 from old_suite import pruned  # noqa: E402
+
+SCRIPT = Path(os.environ.get("RUN_AND_WAKE_SCRIPT") or bin_render.script("run-and-wake", bin_render.PERSONAL))
 
 FAKE_T3_PY = r'''import json, os, sys
 fake = os.environ["FAKE"]
@@ -268,9 +270,9 @@ class RunAndWake(unittest.TestCase):
         return path.read_text().splitlines() if path.exists() else []
 
     # --- the script ---
-    def launch(self, *cmd, env=None, timeout=20):
+    def launch(self, *cmd, env=None, timeout=20, script=SCRIPT):
         started = time.monotonic()
-        result = subprocess.run([sys.executable, str(SCRIPT), *cmd], env={**self.env, **(env or {})}, cwd=self.root,
+        result = subprocess.run([sys.executable, str(script), *cmd], env={**self.env, **(env or {})}, cwd=self.root,
                                 text=True, capture_output=True, timeout=timeout)
         result.seconds = time.monotonic() - started
         return result
@@ -639,7 +641,9 @@ class RunAndWake(unittest.TestCase):
         spec.loader.exec_module(hook)
         command = hook.run_and_wake_wait_hint(job).split("`")[1]  # the wait the Stop hook names for this job
         self.assertEqual(command, f"run-and-wake --wait {job}")
-        self.assertIn(f"wait with `{command}` in Bash", result.stdout, "a builder is told to wait, with the hook's command")
+        self.assertIn(f"wait with `{command}` in Bash", result.stdout, "the caller is told how to wait, with the hook's command")
+        self.assertIn("You can end your turn", result.stdout)
+        self.assertNotIn("Stop hook", result.stdout)
         self.assertIn("t3_background_wait", result.stdout)
         self.assertEqual([records[-1]["target"], records[-1]["result"]], ["t3", "sent"])
         sends = self.t3_sends()
@@ -649,6 +653,11 @@ class RunAndWake(unittest.TestCase):
         self.assertTrue(text.startswith(f"[run-and-wake k:{job}] job finished: exit 7 after 1s: "), text)
         self.assertIn(shlex.join(cmd), text)
         self.assertIn(f"Output: {records[0]['output']}", text)
+
+    def test_the_work_profile_still_names_its_stop_hook(self):
+        result = self.launch("--", "true", env=self.t3_env(), script=bin_render.script("run-and-wake", bin_render.WORK))
+        self.replay(self.job_id(result))
+        self.assertIn("The Stop hook refuses to stop while the job runs.", result.stdout)
 
     def test_the_t3_cli_defaults_to_the_one_in_home(self):
         home = self.root / "home"

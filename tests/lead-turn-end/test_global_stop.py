@@ -122,7 +122,7 @@ class RenderTest(unittest.TestCase):
                 self.assertEqual(group_commands(self.apply(off, {})), [])
                 kept = self.apply(off, installed)
                 self.assertEqual(group_commands(kept), [])
-                self.assertEqual([g for g in kept["hooks"]["Stop"] if "bin/agent-check" not in json.dumps(g) and "stop_running_jobs.py" not in json.dumps(g)], [USER_STOP])  # only our group goes (the other two have their own tests)
+                self.assertEqual([g for g in kept["hooks"]["Stop"] if "bin/agent-check" not in json.dumps(g)], [USER_STOP])  # only our group goes (the other one has its own tests)
 
     def test_no_seat_file_registers_the_lead_stop(self):
         for seat in (*SEATS, "planner"):

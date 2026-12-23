@@ -1,4 +1,4 @@
-"""The builder seat's Stop hook (dot_local/share/agent-harness/hooks/stop_running_jobs.py) and its place in the seat file.
+"""The count of a thread's running jobs (dot_local/share/agent-harness/hooks/stop_running_jobs.py), and its refusal as the Stop hook of the work profile's builder seat file.
 
 The hook runs as a process, the way Claude Code runs it, against throwaway run-and-wake and kgate state folders and real child
 processes. A job is "running" only while its process is. The seat-file tests render the template through real chezmoi.

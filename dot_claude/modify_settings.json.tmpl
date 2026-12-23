@@ -136,14 +136,12 @@ SHARTIFACT_VOUCH_MARKER='hooks/shartifact_vouch_gate.py'
 T3_TEXT_COMMAND={{ includeTemplate "shquote" (includeTemplate "t3_text_gate_command" (dict "harness" "claude")) }}
 {{- end }}
 
-# Personal only: which T3 thread calls and what it may use (hooks/caller_limits.py), its role lines again after a shortened history, and no stop for a building helper (first line `Seat: Builder`) while its own jobs run.
-# One switch for these three, DENY_TOOLS and the advisor value. false takes all five out and leaves every other entry. To revert the change that brought them, set false and apply first: the script of before does not know them.
+# Personal only: which T3 thread calls and what it may use (hooks/caller_limits.py), and its role lines again after a shortened history.
+# One switch for these two, DENY_TOOLS and the advisor value. false takes all four out and leaves every other entry. To revert the change that brought them, set false and apply first: the script of before does not know them.
 CALLER_LIMITS={{ eq .profile "personal" }}
 CALLER_COMMAND={{ includeTemplate "shquote" (includeTemplate "caller_limits_command" "claude") }}
 CALLER_MARKER='hooks/caller_limits.py'
 REMIND_COMMAND='g="$HOME/.local/share/agent-harness/hooks/caller_limits.py"; [ -r "$g" ] || exit 0; /usr/bin/python3 -I "$g" --remind; exit 0'
-JOBS_STOP_COMMAND='h="$HOME/.local/share/agent-harness"; [ -r "$h/hooks/stop_running_jobs.py" ] || exit 0; /usr/bin/python3 -I "$h/hooks/caller_limits.py" --is-building-helper 2>/dev/null || exit 0; python3 "$h/hooks/stop_running_jobs.py"; [ $? -eq 2 ] && exit 2; exit 0'
-JOBS_STOP_MARKER='hooks/stop_running_jobs.py'
 # Personal only: tools no Claude session gets. To give one back, remove its line. Pages go on shartifacts, not Artifact; the other four were used once in three weeks.
 DENY_TOOLS='
 Artifact
@@ -202,7 +200,7 @@ exec jq -s --argjson session {{ includeTemplate "shquote" (dict "model" $session
   --argjson leadwant "$LEAD_STOP_WANT" --arg leadcmd "$LEAD_STOP_COMMAND" --arg leadmarker "$LEAD_STOP_MARKER" \
   --argjson acwant "$AGENT_CHECK_STOP_WANT" --arg accmd "$AGENT_CHECK_STOP_COMMAND" --arg acmarker "$AGENT_CHECK_STOP_MARKER" \
   --argjson svwant "$VOUCH_WANT" --argjson personal {{ eq .profile "personal" }} --argjson limits "$CALLER_LIMITS" --arg denytools "$DENY_TOOLS" \
-  --arg callercmd "$CALLER_COMMAND" --arg callermarker "$CALLER_MARKER" --arg remindcmd "$REMIND_COMMAND" --arg jobscmd "$JOBS_STOP_COMMAND" --arg jobsmarker "$JOBS_STOP_MARKER" \
+  --arg callercmd "$CALLER_COMMAND" --arg callermarker "$CALLER_MARKER" --arg remindcmd "$REMIND_COMMAND" \
   --arg svmcpcmd "$SHARTIFACT_VOUCH_MCP_COMMAND" --arg svbashcmd "$SHARTIFACT_VOUCH_BASH_COMMAND" --arg svmarker "$SHARTIFACT_VOUCH_MARKER" {{ if eq .profile "personal" }}--arg t3textcmd "$T3_TEXT_COMMAND" {{ end }}'
   def ours: (.command? // "") | contains($marker);
   def count_ours: [.hooks.SessionStart[]?.hooks[]? | select(ours)] | length;
@@ -279,10 +277,9 @@ exec jq -s --argjson session {{ includeTemplate "shquote" (dict "model" $session
   def ensure_browse:
     strip("PreToolUse"; (.command? // "") | startswith($browsemarker)) | check("Bash|Monitor|Write|Edit|MultiEdit|NotebookEdit|Read|mcp__.*"; $browsecmd; 30);
   def ensure_lead_stop:
-    strip("Stop"; holds($leadmarker) or holds($acmarker) or holds($jobsmarker))
+    strip("Stop"; holds($leadmarker) or holds($acmarker) or holds("hooks/stop_running_jobs.py"))  # the last one is retired
     | (if $leadwant then on_stop($leadcmd) else . end)
-    | (if $acwant then on_stop($accmd) else . end)
-    | (if $limits then on_stop($jobscmd) else . end);
+    | (if $acwant then on_stop($accmd) else . end);
   # First in the pipeline: an event that holds only ours must not keep its place while the hook entries below are re-added after it.
   def strip_first:
     def ours: holds($svmarker) or holds($callermarker){{ if eq .profile "personal" }} or holds("hooks/t3_text_gate.py"){{ end }} or ((.command? // "") | test("hooks/comment_sync_(gate|inject)[.]py"));  # the last two are retired

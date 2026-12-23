@@ -166,7 +166,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/repo-settings-check/` | repo-settings-check, run as a person runs it, against a scripted `gh` that answers like GitHub does for a repository whose settings are all as expected. |
 | `tests/review-intent/` | Black-box test for dot_local/bin/executable_review-intent against a scripted ledger. |
 | `tests/reviewing-prs/` | The reviewing-prs skill. |
-| `tests/run-and-wake/` | Black-box tests for dot_local/bin/executable_run-and-wake. |
+| `tests/run-and-wake/` | Black-box tests for dot_local/bin/executable_run-and-wake.tmpl (rendered for the personal profile). |
 | `tests/running-a-design-trial/` | The running-a-design-trial skill's scripts: `check_design.py`, `log_trial.py`, `pick_skills.py` and `shoot.py`, and its SKILL.md. |
 | `tests/rustdesk/` | RustDesk: the client-only setup on the work Mac and `configure_rustdesk.sh` on Linux with a systemd service. |
 | `tests/schedules-check/` | The retired schedules-check timer. |
@@ -179,7 +179,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/spotlight-workshop/` | The Spotlight-off step for the Workshop volume, against a fake `mdutil`. |
 | `tests/ssh-probe/` | The phone `Match ... exec` reachability probe in the SSH config. |
 | `tests/steward-checks/` | TypeScript tests for the steward burn-rate and burn-check scripts. |
-| `tests/stop-running-jobs/` | The Stop hook in the builder settings (dot_local/share/agent-harness/hooks/stop_running_jobs.py) and its place in the seat file. |
+| `tests/stop-running-jobs/` | dot_local/share/agent-harness/hooks/stop_running_jobs.py: the count of a thread's running jobs, and its refusal as the Stop hook of the work profile's builder seat file. |
 | `tests/suite-receipt/` | `suite-receipt`, which skips a suite that already passed for the same tree. |
 | `tests/support/` | Shared test helpers (`source_tree.py`, `gitcopy.py`, ...) and their own tests. |
 | `tests/sync-harness-skills/` | apply_harness_config.sh links canonical skills first, and a canonical skill wins a name collision with an external one. |
