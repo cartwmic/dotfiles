@@ -76,7 +76,7 @@
           "approval_row": "steward-retro-mistakes-report"
         }
       ],
-      "note": "Seat none: its precheck (mistakes-report) is model-free and never wakes a model, so no seat is read."
+      "note": "Seat none: its precheck (mistakes-report) is model-free, so it has no thread and no seat of its own. The helpers it starts on the linked computers run the scout model."
     },
     {
       "name": "steward-retro-lead",

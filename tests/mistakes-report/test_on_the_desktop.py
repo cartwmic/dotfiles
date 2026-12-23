@@ -22,6 +22,8 @@ from work_data import data_for  # noqa: E402
 
 COPIER = ".local/share/mistakes-report/copy_landing_log.py"
 UNITS = (".config/systemd/user/landing-log-copy.service", ".config/systemd/user/landing-log-copy.timer")
+COUNTS = {"days": 7, "from": "2026-11-08T08:00", "to": "2026-11-15T08:00", "logs": {}, "missing": ["landings"], "failed": {}, "refused": {}, "small_models": {}, "scheduled": {}, "landed": 0, "landings_refused": 0,
+          "t3_runs": {"lead": {"completed": 2, "failed": 1}}, "failed_tool_calls": 0}        # what steward-checks/count_days.py prints on another computer
 DATA = (".local/state/agent-ops/landing-log-copy.jsonl", ".local/state/coordinator/actions.jsonl", "omarchy-state/coordinator/actions.jsonl", ".local/state/mistakes-report/page-id")
 NAMES = re.compile(r"landing[-_]log[-_]copy|copy_landing_log")
 # What may still name it: what removes it, this test, and the test that keeps its run log as data.
@@ -60,12 +62,14 @@ class ThePage(unittest.TestCase):
             command = home / ".local/bin/mistakes-report"
             command.parent.mkdir(parents=True)
             shutil.copy(REPO / "dot_local/bin/executable_mistakes-report", command)
-            done = subprocess.run(["sh", str(command), "--no-publish", "--computers", "Read: omarchy (this computer). Not read: agent-host (<why>)."], env={"HOME": tmp, "PATH": os.environ["PATH"], "STEWARD_HOSTNAME": "omarchy"}, capture_output=True, text=True, timeout=60)
+            done = subprocess.run(["sh", str(command), "--no-publish", "--computers", "Read: omarchy (this computer), one. Not read: two (<why>).",
+                                   "--others", json.dumps([{"name": "one", "counts": COUNTS}, {"name": "two", "notRead": "<why>"}])], env={"HOME": tmp, "PATH": os.environ["PATH"], "STEWARD_HOSTNAME": "omarchy"}, capture_output=True, text=True, timeout=60)
             self.assertEqual((done.returncode, done.stderr), (0, ""))
             page = htmllib.unescape(re.sub(r"<[^>]+>", " ", (state / "mistakes-report/page.html").read_text()))
             record = json.loads((state / "mistakes-report/runs.jsonl").read_text().splitlines()[-1])
         top = page[:page.index("How the process did")]
-        self.assertRegex(top, r"This page counts omarchy only\.\s+Read: omarchy \(this computer\)\. Not read: agent-host \(<why>\)\.")
+        self.assertRegex(top, r"The detailed figures on this page are of omarchy only; the other computers have a small table each\.\s+Read: omarchy \(this computer\), one\. Not read: two \(<why>\)\.")
+        self.assertRegex(page, r"The other computers\s.*\sone\s.*\sT3 runs\s+3, of which 1 failed\s.*\stwo\s+Not read: <why>\.")
         self.assertRegex(page, r"stash\s+3\s")
         self.assertEqual((record["logs_missing"], record["logs_old"]), ([], []))
         for words in ("not copied", "last copied", "the pod"):

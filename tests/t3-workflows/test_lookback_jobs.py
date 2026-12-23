@@ -284,16 +284,32 @@ r = await run();
 same([r.outcome, r.helpers.length, r.turns, r.rows.map((x) => x.outcome)], ['config-failed', 0, 0, ['config-failed']], 'a broken list stops the run');
 if (!/look_back_computers, line \d+: /.test(r.summary) || !sends().some((m) => m.stdin.includes('config-failed'))) fail(`and is told: ${r.summary}`);
 
-// the Monday report starts no helper: it gets the sentence for its top, and its row names the computers
+// the Monday report: the same helpers, for the counts only. It gets the sentence for its top and the numbers for its tables, and its row names the computers
 fs.writeFileSync(cfg, shipped);
 day(1);
-const args = path.join(tmpRoot, 'report-args');
-process.env.STEWARD_MISTAKES_REPORT_BIN = fakeBin('report', `printf '%s\n' "$@" > '${args}'\necho https://shartifacts.example/a/1`);
-const { result, calls } = await runAsync('steward-retro-mistakes-report', {});
-const why = '(this report does not read other computers yet)';
-same([result.outcome, calls.length, fs.readFileSync(args, 'utf8')], ['precheck-quiet', 0, `--computers\nRead: omarchy (this computer). Not read: ${FOUR.map((n) => `${n} ${why}`).join('; ')}.\n`], 'the Monday report');
-const last = logRows().filter((x) => x.workflow === 'steward-retro-mistakes-report').pop();
-same([last.outcome, last.detail, last.read, last.not_read], ['precheck-quiet', 'https://shartifacts.example/a/1', ['omarchy'], FOUR], 'its row');
+const args = path.join(tmpRoot, 'report-args.json');
+const URL_LINE = 'https://shartifacts.example/a/1';
+process.env.STEWARD_MISTAKES_REPORT_BIN = fakeBin('report', `python3 -c 'import json, sys; json.dump(sys.argv[1:], open("${args}", "w"))' "$@"\necho ${URL_LINE}`);
+const REPORT = 'steward-retro-mistakes-report';
+const report = async () => {
+  fs.rmSync(path.join(tmpState, 'agent-ops', 'workflows.jsonl'), { force: true });
+  asks.length = 0;
+  const { result, calls } = await runAsync(REPORT, {});
+  const [, computers, , others] = JSON.parse(fs.readFileSync(args, 'utf8'));
+  return { ...result, calls, computers, others: JSON.parse(others), rows: logRows().filter((x) => x.workflow === REPORT && x.action === 'scheduled-run'), cards: asks.map((a) => a.opts.title) };
+};
+answer({ 'read-agent-host': (o) => computerRead(o, { refused: { merge: 2 }, missing: ['landings'] }, mistakes) });
+r = await report();
+same([r.outcome, r.summary, r.cards.length, r.computers], ['precheck-quiet', URL_LINE, 0, ALL_READ], 'the Monday report, all read');
+same(r.calls.map((c) => c.name), FOUR.map((n) => `read-${n}`), 'four helpers and no other model');
+for (const { opts } of r.calls) if (!opts.brief.includes('count_days.py 7`') || !opts.brief.includes('Leave `mistakes` empty')) fail(`counts of 7 days and nothing else: ${opts.brief.slice(0, 1500)}`);
+same([r.others.map((o) => Object.keys(o)), r.others[0].counts.refused], [FOUR.map(() => ['name', 'counts']), { merge: 2 }], 'the numbers for the tables, and no words of a helper');
+same(r.rows.map((x) => [x.outcome, x.detail, x.read, x.not_read]), [['precheck-quiet', URL_LINE, ['omarchy', ...FOUR], []]], 'its row');
+script.fails = (name) => (name === 'read-spotify-steward' ? 'it is off' : null);
+r = await report();
+same([r.outcome, r.summary.split('\n').slice(0, 2), r.cards.length, r.others[3]], ['flagged', ['Read: omarchy (this computer), agent-host, budget-steward, homelab-steward. Not read: spotify-steward (it is off).', URL_LINE], 1, { name: 'spotify-steward', notRead: 'it is off' }], 'one not read: a finding, with the page');
+same(r.rows.map((x) => [x.outcome, x.not_read]).slice(0, 2), [['precheck-quiet', ['spotify-steward']], ['flagged', ['spotify-steward']]], 'the row with the page address stays');
+script.fails = () => null;
 console.log(JSON.stringify({ ok: true }));
 });
 """

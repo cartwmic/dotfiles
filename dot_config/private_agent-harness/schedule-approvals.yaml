@@ -12,7 +12,7 @@
 # `t3-task` rows record T3 schedules, including one-off reminders and recurring agent tasks. Pause them in the host's T3.
 # Where present, `task_id` is the exact T3 id. The key omits its colon. Nothing here reads `task_id` or `enabled` for these rows.
 version: 1
-# Which other linked T3 computers the look-back jobs read (steward-retro, and by name only steward-retro-mistakes-report): the one setting for it, read when a job starts. An empty list, or none, means only the computer the job runs on.
+# Which other linked T3 computers the look-back jobs read (steward-retro and steward-retro-mistakes-report): the one setting for it, read when a job starts. An empty list, or none, means only the computer the job runs on.
 # A computer that is linked and not listed is never read. One row a line, as JSON: `id` (`t3 environment list`), `name` for the reports, `folder` where the helper's thread opens there (an existing one, by its full path),
 # and `model` for a computer without the app of this machine's scout model. The parser is linkedComputers in workflow_clients/look-back.ts: a list it cannot read stops the job and is reported.
 look_back_computers:
@@ -76,7 +76,7 @@ schedules:
     hosts: [omarchy]
     approved_by: "michael (Phase 4 Intent, shartifacts ca78dc4c37b773e42e416476)"
     approved_at: "2026-12-04"
-    notes: "Monday weekly mistakes report (model-free; logs the page URL, never wakes a model); other days log a skip. On omarchy since 2026-12-23 (before that on agent-host): the logs it counts are there."
+    notes: "Monday weekly mistakes report (logs the page URL; the only model is a read-only helper on each computer of look_back_computers, which counts what happened there); other days log a skip. On omarchy since 2026-12-23 (before that on agent-host): the logs it counts are there."
   steward-retro-intent-replay:
     kind: t3-workflow
     schedule: "daily 08:00"

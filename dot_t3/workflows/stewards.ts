@@ -273,7 +273,6 @@ function* readComputers(name: string, reads: NonNullable<StewardSpec["reads"]>) 
   );
   const { failed, here, days, program } = setUp;
   const computers = JSON.parse(setUp.computersJson) as Array<LinkedComputer & { label: string }>;
-  if (reads === "names") return { failed, here, readings: computers.map((c): Reading => ({ name: c.name, notRead: "this report does not read other computers yet", mistakes: [] })) };
   const readings: Reading[] = yield* Effect.all(
     computers.map((c) =>
       Effect.gen(function* () {
@@ -310,8 +309,8 @@ interface StewardSpec {
   // Per-turn timeout string (default "10 minutes"; longer for multi-PR Monday retro jobs).
   timeout?: string;
   precheck?: Precheck;
-  // The job also covers the computers of `look_back_computers` in schedule-approvals.yaml. `day`: a helper counts the last day there (on Mondays the last 7) and names mistakes that repeat. `names`: no helper starts, and the report says that they are not read.
-  reads?: "day" | "names";
+  // The job also covers the computers of `look_back_computers` in schedule-approvals.yaml. `day`: a helper counts the last day there (on Mondays the last 7) and names mistakes that repeat. `week`: it only counts, the last 7 days.
+  reads?: "day" | "week";
   // `coordinator`: a reply that is not HEALTHY goes to the Coordinator thread as one plain message (`sendToThread`) and opens no card. `deliverHeader` starts the message (default `<name>:`).
   deliver?: "coordinator";
   deliverHeader?: string;
@@ -517,7 +516,7 @@ const STEWARDS: StewardSpec[] = [
     trigger: daily("07:30"),
     weekday: 1,
     project: SCRATCH_PROJECT,
-    reads: "names",
+    reads: "week",
     // Runs the weekly report and logs the page URL. It never wakes a model, as the legacy mistakes-weekly check never woke the lead; the task is only used if a later change makes the check wake.
     precheck: { kind: "mistakes-report", timeoutMs: 15 * 60_000 },
     task: `Read the weekly mistakes report named below and report the patterns that repeat. ${SCOUT_RULE} Reply NONE if there is nothing new.`,
@@ -597,8 +596,8 @@ interface PrecheckResult {
 }
 
 
-// `computers`: which computers were read, for a report that says it at its top.
-async function runPrecheck(spec: StewardSpec, computers: string): Promise<PrecheckResult> {
+// `computers`: which computers were read, for a report that says it at its top. `readings`: their numbers, for its tables.
+async function runPrecheck(spec: StewardSpec, computers: string, readings: Reading[]): Promise<PrecheckResult> {
   const pre = spec.precheck!;
   const now = new Date();
   const runId = pre.kind === "steward-check" || pre.kind === "skill-script" ? now.getTime() : 0;
@@ -607,7 +606,7 @@ async function runPrecheck(spec: StewardSpec, computers: string): Promise<Preche
   if (pre.kind === "mistakes-report") {
     const bin = process.env.STEWARD_MISTAKES_REPORT_BIN || path.join(os.homedir(), ".local/bin/mistakes-report");
     if (!fs.existsSync(bin)) return fail(`mistakes-report is not installed (${bin})`);
-    const r = await runCommandResult(bin, ["--computers", computers], { timeout: pre.timeoutMs, env: { ...process.env, PATH: checkPath() } });
+    const r = await runCommandResult(bin, ["--computers", computers, "--others", JSON.stringify(readings.map(({ name, notRead, counts }) => ({ name, notRead, counts })))], { timeout: pre.timeoutMs, env: { ...process.env, PATH: checkPath() } });
     if (r.code !== 0) return fail(lastLineOf(r.stderr) || `mistakes-report exited ${r.code}`);
     const url = lastLineOf(r.stdout);
     if (!/^https?:\/\/\S+$/.test(url)) return fail("mistakes-report printed no page URL (its last line was not one)");
@@ -730,15 +729,12 @@ for (const spec of STEWARDS) {
       let runExtra: Record<string, unknown> = {};
       let ownReport: RunReport | undefined; // see RunReport
       let readings: Reading[] = [];
-      let computers = "";
       if (spec.reads) {
         const others = yield* readComputers(spec.name, spec.reads);
         if (others.failed) return yield* end({ outcome: "config-failed", summary: others.failed });
         readings = others.readings;
-        const report = computersReport(others.here, readings);
-        computers = report.top;
+        ownReport = computersReport(others.here, readings);
         runExtra = { read: [others.here, ...readings.filter((r) => r.counts).map((r) => r.name)], not_read: readings.filter((r) => !r.counts).map((r) => r.name) };
-        if (spec.reads === "day") ownReport = report;
       }
 
       // The model-free check, when the steward has one. Quiet: logged, no model. Failed: logged as `precheck-failed` (the watchdog alerts on it), no model. Wake: its text goes into the brief.
@@ -748,7 +744,7 @@ for (const spec of STEWARDS) {
           "run-precheck",
           { returns: Schema.Struct({ status: Schema.String, text: Schema.String, detail: Schema.String, runId: Schema.Number, report: Schema.optionalKey(Schema.Struct({ top: Schema.String, rest: Schema.String, finding: Schema.Boolean })) }) },
           Effect.gen(function* () {
-            const r = yield* Effect.promise(() => runPrecheck(spec, computers));
+            const r = yield* Effect.promise(() => runPrecheck(spec, ownReport?.top ?? "", readings));
             const withRun = r.runId ? { ...runExtra, run_id: r.runId } : runExtra;
             if (r.status === "failed") appendWorkflowLog(spec.name, "precheck-failed", r.detail, withRun);
             else if (r.status === "unavailable") appendWorkflowLog(spec.name, "precheck-unavailable", r.detail, withRun);
@@ -757,10 +753,12 @@ for (const spec of STEWARDS) {
           }),
         );
         if (pre.status === "failed") return yield* end({ outcome: "precheck-failed", summary: pre.detail });
+        // A quiet check with something about the computers to tell: its own row (above) has its detail, and the finding says it too.
+        if (pre.status === "quiet" && ownReport?.finding) return yield* tellFinding([ownReport.top, pre.detail, ownReport.rest].filter(Boolean).join("\n"));
         if (pre.status === "quiet") return { outcome: "precheck-quiet", summary: pre.detail };
         checkText = pre.status === "wake" ? pre.text : "";
         if (pre.runId) runExtra = { ...runExtra, run_id: pre.runId };
-        ownReport = pre.report;
+        ownReport = pre.report ?? ownReport;
         if (ownReport && pre.status === "finding") return yield* tellFinding([ownReport.top, ownReport.rest].filter(Boolean).join("\n")); // nothing for a model to do
       }
 
