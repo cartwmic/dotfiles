@@ -88,7 +88,9 @@ class GhInstaller(unittest.TestCase):
                     source = (LIB / name).read_text()
                     if (name, profile) == ("gh_policy.py", "personal"):
                         source = source.replace('"issue create": "issue-form", "issue new": "issue-form", ', "")
+                        source = source.replace("`issue-open` (Problem, Wanted, Done when, one kind label)", "`issue-open`")
                         self.assertNotIn('"issue-form"', source)
+                        self.assertNotIn("one kind label)", source)
                     self.assertEqual((self.base / "lib" / name).read_text(), source)
                 conf = self.conf.read_text()
                 self.assertIn("[env]", conf)

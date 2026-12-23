@@ -63,14 +63,12 @@ class PersonalRender(unittest.TestCase):
 
     # The lines the personal render rewords (the template guards on them): personal text -> the work line it has. The work render keeps each work line exactly.
     REWORDED = {
-        "  issue-body  (personal: the agent host pod only)  `gh issue create` (`gh issue new`, a `-R` before the verb) and a `gh api` POST on `repos/<o>/<r>/issues` (or the graphql `createIssue`): use":
+        "  issue-body  (personal: everywhere)  `gh issue create` (`gh issue new`, a `-R` before the verb) and a `gh api` POST on `repos/<o>/<r>/issues` (or the graphql `createIssue`): use":
             "  issue-body  (work only: the personal profile reads no coordinator checkout)  `gh issue create` (`gh issue new`, a `-R` before the verb) and a `gh api` POST on `repos/<o>/<r>/issues` (or the graphql `createIssue`): use",
         '    """True on every personal machine: the coordinator repository is retired there."""':
             '    """True when this machine runs no coordinator: personal desktop outside the agent host pod."""',
         '    return ctx.profile == "personal"':
             '    return ctx.profile == "personal" and not ctx.container',
-        '    return bool(ctx.container)':
-            '    return os.path.isfile(os.path.join(repo, ISSUE_OPEN_CLI))',
         '        if repo and COORDINATOR.search(repo) and not _coordinator_off(ctx):  # no personal machine has a coordinator merge script':
             '        if repo and COORDINATOR.search(repo) and not _coordinator_off(ctx):  # the personal desktop has no coordinator merge script (the pod still runs the coordinator)',
         '    if _coordinator_off(ctx):  # no personal machine has a coordinator daemon checkout to protect':
@@ -87,7 +85,7 @@ class PersonalRender(unittest.TestCase):
             '        message = Matched(PUBLIC_COMMENT % (gh.group, gh.verb, repo or "OWNER/REPO", gh.group, gh.verb), "gh " + command)',
         "              `issue-open --title T --body-file F`, which checks the title and the body for private details, then runs":
             "              `issue-open --title T --body-file F`, which expands the `{{claim:ID}}` tokens in F (`claims ran --expect-exit N -- <cmd>`, `claims read`, `claims said` and `claims none` print them), adds the Sources footer, then runs",
-        "              `gh issue create` as a child process the hook never sees. `gh issue comment|close|view|list` pass, and `gh issue edit` with text is refused (dotfiles issue 890). The rule refuses only on the agent host pod.":
+        "              `gh issue create` as a child process the hook never sees. `gh issue comment|close|view|list` pass, and `gh issue edit` with text is refused (dotfiles issue 890).":
             "              `gh issue create` as a child process the hook never sees. `gh issue comment|close|view|list` pass, and `gh issue edit` with text is refused (dotfiles issue 890). The rule refuses only where `src/claims/cli.ts` exists in",
         '    "`gh issue create` is refused in agent sessions: nothing checks an issue title or body typed by hand for private details before it is public. "':
             '    "`gh issue create` is refused in agent sessions: an issue body typed by hand states facts (a count, a state, a line of code) with no source, and nothing checks them before a person reads it. "',
@@ -97,12 +95,12 @@ class PersonalRender(unittest.TestCase):
             '    "`claims ran --expect-exit N -- <cmd>` (N is the exit the command must give: 0 for a pass, 1 for a control that must fail) or `claims read <repo>:<path>:<a>-<b>` print `{{claim:ID}}`; where nothing can be observed, `claims said <text>` or `claims none <reason>` print one that shows as unsourced. "',
         '         "read", "kill", "brew", "apt", "apt-get", "dnf", "pacman", "pip", "pip3", "ledger", "pr-open", "pr-body-check", "public-text-check"}  # programs whose arguments are text, not a command to run: a searcher\'s name among them is not a search':
             '         "read", "kill", "brew", "apt", "apt-get", "dnf", "pacman", "pip", "pip3", "claims", "ledger", "pr-open", "pr-body-check", "public-text-check"}  # programs whose arguments are text, not a command to run: a searcher\'s name among them is not a search',
-        '    """True on the agent host pod. The personal desktop does not refuse a plain `gh issue create`."""':
-            '    """True when this machine can run `issue-open`: the coordinator checkout (ctx.coordinator_repo, else ~/git/coordinator) holds the claims command. Until it does, a refusal',
-        '    """ISSUE_OPEN, from gh_surface\'s verdict: an issue made by `gh issue create`, a REST POST on `issues` or the graphql `createIssue` has to go through `issue-open`, where the rule is':
+        '    """ISSUE_OPEN, from gh_surface\'s verdict: an issue made by `gh issue create`, a REST POST on `issues` or the graphql `createIssue` has to go through `issue-open`, which':
             '    """ISSUE_OPEN, from gh_surface\'s verdict: an issue made by `gh issue create`, a REST POST on `issues` or the graphql `createIssue` has to go through `issue-open`. It waits until',
-        '    armed. The refusals of the table (an issue\'s text, `gh issue delete`) hold everywhere."""':
+        '    checks the title and the body for private details."""':
             '    the coordinator checkout holds the claims command; the refusals of the table (an issue\'s text, `gh issue delete`) do not wait, since they name no tool to install."""',
+        '    if ctx.profile not in GATE_PROFILES:':
+            '    if ctx.profile not in GATE_PROFILES or not _issue_open_armed(ctx):',
     }
 
     def test_every_line_of_the_personal_render_is_in_the_work_render(self):
@@ -151,9 +149,6 @@ class PersonalRender(unittest.TestCase):
         """Every refusal the personal render can give, and its module docstring, is free of the retired word "ledger". Each case must be refused by the rule it names, and together they reach every rule the personal render runs."""
         bash_rules = _load_personal_bash_rules()
         with tempfile.TemporaryDirectory() as home:
-            stub = Path(home) / "coordinator"  # a coordinator checkout that holds the file the issue rule looks for, so the issue rule is armed
-            (stub / "src" / "claims").mkdir(parents=True)
-            (stub / "src" / "claims" / "cli.ts").write_text("")
             live = os.path.join(home, "git", "coordinator")
 
             def ctx(cwd="/work", raw=False, **kw):
@@ -177,7 +172,7 @@ class PersonalRender(unittest.TestCase):
                 ("pr_body", "gh api -X PATCH repos/cartwmic/dotfiles/pulls/5 -f title=x", {}),
                 ("pr_body", "gh api -X PATCH repos/cartwmic/dotfiles/issues/5 -f title=x", {}),
                 ("pr_body", "pr-body-check --body-file /tmp/pr-body.md --title T && gh pr create --title T --body-file /tmp/pr-body.md", {}),
-                ("issue_body", "gh issue create --title x --body y", {"container": True}),
+                ("issue_body", "gh issue create --title x --body y", {}),
                 ("status_write", "gh api -X POST repos/cartwmic/dotfiles/statuses/abc1234 -f state=success -f context=merge-gate/passed", {}),
                 ("public_comment", "gh pr comment 5 -R cartwmic/dotfiles --body hello", {"visibility": lambda repo: "public"}),
                 ("docker", "docker run --rm alpine true", {}),
@@ -201,8 +196,8 @@ class PersonalRender(unittest.TestCase):
                     self.assertNotIn("ledger", str(message).lower())
                     self.assertNotIn("`claims ", str(message))  # not installed on personal (tests/profiles/test_retired_commands.py)
 
-            # issue_body holds on the agent host pod only. live_git guards a coordinator checkout, and no personal machine has one, the pod included.
-            for text, kw in (("gh issue create --title x --body y", {"coordinator_repo": str(stub)}), ("git reset --hard origin/main", {"cwd": live}),
+            # live_git guards a coordinator checkout, and no personal machine has one, the pod included.
+            for text, kw in (("git reset --hard origin/main", {"cwd": live}),
                              ("git reset --hard origin/main", {"cwd": live, "container": True, "coordinator_repo": live})):
                 with self.subTest(text=text, **kw):
                     self.assertIsNone(bash_rules.refusal(text, ctx(**kw)))

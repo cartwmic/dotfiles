@@ -58,8 +58,8 @@ class Base(unittest.TestCase):
         return chezmoi(["execute-template"], data, self.home, stdin=(REPO / source).read_text())
 
 
-# The hook is installed on both desktops. Some rules only arm on the personal
-# agent pod, or with a coordinator checkout (work desktop).
+# The hook is installed on both desktops. Some rules only arm
+# with a coordinator checkout (work desktop).
 DESKTOP = {
     ".local/bin/" + name for name in
     "pr-body-check pr-record pr-open pr-redact public-text-check intent-review-check ci-main-status agent-traces issue-open claims agent-refuse".split()
@@ -134,10 +134,10 @@ if json.load(sys.stdin)["value"] == "git tag":
 
     log = home / "guard.jsonl"
 
-    def probe(name, command, expected, pod=False):
+    def probe(name, command, expected):
         log.unlink(missing_ok=True)
         env = {"HOME": str(home), "PATH": "", "AGENT_HARNESS_GUARD_LOG": str(log),
-               "AGENT_HARNESS_CONTAINER": str(pod).lower(), "LAND_RAW_MERGE": "1" if name == "raw_merge" else "0"}
+               "AGENT_HARNESS_CONTAINER": "false", "LAND_RAW_MERGE": "1" if name == "raw_merge" else "0"}
         if profile == WORK:
             env["AGENT_HARNESS_DOOR"] = str(door)
         command = command.replace("~/coordinator-work", str(checkout)).replace("~/", str(home) + "/")
@@ -157,7 +157,6 @@ if json.load(sys.stdin)["value"] == "git tag":
     for name, (bad, good) in samples.items():
         inactive = (name in missing or (profile == PERSONAL and name in {"shartifacts_link", "live_git"})
                     or (profile == WORK and name in {"raw_merge", "kube", "rollout", "docker", "heavy"}))
-        pod = profile == PERSONAL and name == "issue_body"
         linux_only = profile == PERSONAL and name in {"docker", "heavy"}
         if linux_only and not sys.platform.startswith("linux"):
             # The host CLI must allow it here. Exercise the Linux branch through the same dispatcher.
@@ -167,12 +166,10 @@ if json.load(sys.stdin)["value"] == "git tag":
             if not refusal or refusal[0] != name or module["refusal"](good, ctx):
                 raise ValueError(f"{profile}/{name}: wrong Linux verdict")
         else:
-            if pod:
-                probe(name, bad, None)
-            probe(name, bad, None if inactive else name, pod)
-            probe(name, good, None, pod)
+            probe(name, bad, None if inactive else name)
+            probe(name, good, None)
         if not inactive:
-            coverage[name] = "pod" if pod else "Linux" if linux_only else "yes"
+            coverage[name] = "Linux" if linux_only else "yes"
     return coverage
 
 

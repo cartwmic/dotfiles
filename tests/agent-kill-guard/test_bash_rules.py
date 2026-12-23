@@ -801,7 +801,7 @@ class PrBodyNamesPrOpen(unittest.TestCase):
 
 @on_work
 class IssueBody(unittest.TestCase):
-    """`gh issue create` is refused and names `issue-open`: on the work profile where its coordinator checkout holds src/claims/cli.ts, on personal on the agent host pod."""
+    """`gh issue create` is refused and names `issue-open`: on the work profile where its coordinator checkout holds src/claims/cli.ts, on personal everywhere."""
     REFUSED = ["gh issue create --title t --body x", "gh issue create -t t -F body.md", "gh issue new --title t", "gh -R cartwmic/x issue create --title t", "gh issue -R cartwmic/x create",
                "gh issue create --repo cartwmic/x --title t --body-file /tmp/b.md --label bug", "cd /tmp && gh issue create --title t", "echo x | gh issue create --title t --body-file -",
                "sh -c 'gh issue create --title t'", "sudo gh issue create --title t", "gh api repos/cartwmic/x/issues -f title=t -f body=b", "gh api -X POST repos/cartwmic/x/issues --input /tmp/i.json",
@@ -819,7 +819,6 @@ class IssueBody(unittest.TestCase):
 
     def issue_check(self, text, **kw):
         kw.setdefault("coordinator_repo", self.repo)
-        kw.setdefault("container", PERSONAL_RENDER)
         return check(text, **kw)
 
     def test_each_form_is_refused_and_names_issue_open(self):
@@ -843,10 +842,10 @@ class IssueBody(unittest.TestCase):
             self.assertNotIn("claim", message)
 
     @unittest.skipUnless(PERSONAL_RENDER, "the personal render's rule")
-    def test_personal_refuses_it_on_the_agent_host_pod_only_and_looks_for_no_checkout(self):
+    def test_personal_refuses_it_everywhere_and_looks_for_no_checkout(self):
         for repo in (self.repo, str(Path(self.repo) / "missing")):
-            self.assertIn("issue-open", self.issue_check("gh issue create --title t", profile="personal", container=True, coordinator_repo=repo) or "")
-            self.assertIsNone(self.issue_check("gh issue create --title t", profile="personal", container=False, coordinator_repo=repo))
+            for container in (True, False):
+                self.assertIn("issue-open", self.issue_check("gh issue create --title t", profile="personal", container=container, coordinator_repo=repo) or "")
 
     @unittest.skipIf(PERSONAL_RENDER, "the personal render asks for no checkout")
     def test_the_work_profile_runs_it_and_personal_termux_and_no_profile_do_not(self):
@@ -877,15 +876,15 @@ class IssueBody(unittest.TestCase):
         self.assertEqual([gh.argv.value(n) for n in ("type", "title", "body-file", "repo")], ["bug", "T", "f", "o/r"])  # `type` is on the issue row only, not the pr one
 
     def test_the_refusal_writes_a_reason_for_the_guard_log(self):
-        found = bash_rules.refusal("gh issue create --title t", bash_rules.Context(**dict(ctx(coordinator_repo=self.repo, container=PERSONAL_RENDER)._asdict(), platform="linux")))
+        found = bash_rules.refusal("gh issue create --title t", bash_rules.Context(**dict(ctx(coordinator_repo=self.repo)._asdict(), platform="linux")))
         self.assertEqual(found[0], "issue_body")
         self.assertEqual(found[1].log, {"reason": "issue created without issue-open", "effects": "body issue-create title"})
         self.assertEqual(found[2], "gh issue create")
-        api = bash_rules.refusal("gh api repos/cartwmic/x/issues -f title=SECRETVALUE", bash_rules.Context(**dict(ctx(coordinator_repo=self.repo, container=PERSONAL_RENDER)._asdict(), platform="linux")))
+        api = bash_rules.refusal("gh api repos/cartwmic/x/issues -f title=SECRETVALUE", bash_rules.Context(**dict(ctx(coordinator_repo=self.repo)._asdict(), platform="linux")))
         self.assertNotIn("SECRETVALUE", json.dumps(api[1].log))
 
     def test_the_api_route_refusal_says_how_to_write_the_body_too(self):
-        api = bash_rules.refusal("gh api repos/cartwmic/x/issues -f title=t", bash_rules.Context(**dict(ctx(coordinator_repo=self.repo, container=PERSONAL_RENDER)._asdict(), platform="linux")))
+        api = bash_rules.refusal("gh api repos/cartwmic/x/issues -f title=t", bash_rules.Context(**dict(ctx(coordinator_repo=self.repo)._asdict(), platform="linux")))
         self.assertIn(self.HOW_TO, api[1])
 
 
@@ -1070,7 +1069,7 @@ class IssueBodyRealHook(unittest.TestCase):
 
     def run_hook(self, command, repo=None):
         env = {k: v for k, v in os.environ.items() if k not in ("AGENT_HARNESS_CONTAINER", "AGENT_HARNESS_PROFILE", "AGENT_HARNESS_COORDINATOR_REPO")}
-        env.update(AGENT_HARNESS_GUARD_LOG=str(self.log), AGENT_HARNESS_COORDINATOR_REPO=str(repo or self.repo), AGENT_HARNESS_CONTAINER="true" if PERSONAL_RENDER else "false")
+        env.update(AGENT_HARNESS_GUARD_LOG=str(self.log), AGENT_HARNESS_COORDINATOR_REPO=str(repo or self.repo), AGENT_HARNESS_CONTAINER="false")
         payload = {"tool_name": "Bash", "cwd": self.tmp, "tool_input": {"command": command}}
         return _run_hook_proc(self.hooks / "refuse_pattern_kill.py", input=json.dumps(payload), env=env)
 

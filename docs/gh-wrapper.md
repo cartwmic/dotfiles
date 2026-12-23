@@ -143,7 +143,7 @@ jq -sr 'map(select(.event=="exit")) | group_by(.class,.who) | map({class:.[0].cl
 
 ## The work rules (`gh_policy.py`)
 
-Refusals that keep issues and pull requests in the one agreed form. An issue needs no form on `personal`: the installer takes the `issue create` rule out of the installed `gh_policy.py` there, and the work computer, where the switch is off, keeps the file as it is in the source. The layer sits in the wrapper because every `gh` call passes it: an agent's command, `pr-open`, `issue-open`, the bump scripts, a coordinator script, whatever harness started them. The Bash hook's tables decide which route an agent may use (`pr-open`, `issue-open`, the merge gates); this layer decides what that route may send, so no rule is written twice.
+Refusals that keep issues and pull requests in the one agreed form. An issue needs no form on `personal`: the installer takes the `issue create` rule out of the installed `gh_policy.py` there, and the work computer, where the switch is off, keeps the file as it is in the source. An agent still opens it with `issue-open`, which reads the title and the body for private details: the Bash hook refuses the direct route. The layer sits in the wrapper because every `gh` call passes it: an agent's command, `pr-open`, `issue-open`, the bump scripts, a coordinator script, whatever harness started them. The Bash hook's tables decide which route an agent may use (`pr-open`, `issue-open`, the merge gates); this layer decides what that route may send, so no rule is written twice.
 
 | Call | Refused unless | Run instead |
 |---|---|---|
