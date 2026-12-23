@@ -801,7 +801,7 @@ class PrBodyNamesPrOpen(unittest.TestCase):
 
 @on_work
 class IssueBody(unittest.TestCase):
-    """`gh issue create` is refused and names `issue-open`, where the profile's coordinator checkout holds src/claims/cli.ts."""
+    """`gh issue create` is refused and names `issue-open`: on the work profile where its coordinator checkout holds src/claims/cli.ts, on personal on the agent host pod."""
     REFUSED = ["gh issue create --title t --body x", "gh issue create -t t -F body.md", "gh issue new --title t", "gh -R cartwmic/x issue create --title t", "gh issue -R cartwmic/x create",
                "gh issue create --repo cartwmic/x --title t --body-file /tmp/b.md --label bug", "cd /tmp && gh issue create --title t", "echo x | gh issue create --title t --body-file -",
                "sh -c 'gh issue create --title t'", "sudo gh issue create --title t", "gh api repos/cartwmic/x/issues -f title=t -f body=b", "gh api -X POST repos/cartwmic/x/issues --input /tmp/i.json",
@@ -819,6 +819,7 @@ class IssueBody(unittest.TestCase):
 
     def issue_check(self, text, **kw):
         kw.setdefault("coordinator_repo", self.repo)
+        kw.setdefault("container", PERSONAL_RENDER)
         return check(text, **kw)
 
     def test_each_form_is_refused_and_names_issue_open(self):
@@ -841,18 +842,27 @@ class IssueBody(unittest.TestCase):
         if PERSONAL_RENDER:  # that profile has no `claims` command, and its issue-open refuses a raw token
             self.assertNotIn("claim", message)
 
+    @unittest.skipUnless(PERSONAL_RENDER, "the personal render's rule")
+    def test_personal_refuses_it_on_the_agent_host_pod_only_and_looks_for_no_checkout(self):
+        for repo in (self.repo, str(Path(self.repo) / "missing")):
+            self.assertIn("issue-open", self.issue_check("gh issue create --title t", profile="personal", container=True, coordinator_repo=repo) or "")
+            self.assertIsNone(self.issue_check("gh issue create --title t", profile="personal", container=False, coordinator_repo=repo))
+
+    @unittest.skipIf(PERSONAL_RENDER, "the personal render asks for no checkout")
     def test_the_work_profile_runs_it_and_personal_termux_and_no_profile_do_not(self):
         """The personal profile reads no coordinator checkout, so it never arms the rule."""
         self.assertIsNotNone(self.issue_check("gh issue create --title t", profile="axon-work-computer"))
         for profile in ("personal", "termux", None):
             self.assertIsNone(self.issue_check("gh issue create --title t", profile=profile))
 
+    @unittest.skipIf(PERSONAL_RENDER, "the personal render asks for no checkout")
     def test_it_waits_until_the_claims_file_is_in_the_checkout(self):
         (Path(self.repo) / "src/claims/cli.ts").unlink()
         for text in ("gh issue create --title t", "gh api repos/cartwmic/x/issues -f title=t"):
             self.assertIsNone(self.issue_check(text))
         self.assertIsNone(self.issue_check("gh issue create --title t", coordinator_repo=str(Path(self.repo) / "missing")))
 
+    @unittest.skipIf(PERSONAL_RENDER, "the personal render asks for no checkout")
     def test_with_no_instance_file_it_looks_in_git_coordinator_under_home(self):
         home = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, home, ignore_errors=True)
@@ -867,15 +877,15 @@ class IssueBody(unittest.TestCase):
         self.assertEqual([gh.argv.value(n) for n in ("type", "title", "body-file", "repo")], ["bug", "T", "f", "o/r"])  # `type` is on the issue row only, not the pr one
 
     def test_the_refusal_writes_a_reason_for_the_guard_log(self):
-        found = bash_rules.refusal("gh issue create --title t", bash_rules.Context(**dict(ctx(coordinator_repo=self.repo)._asdict(), platform="linux")))
+        found = bash_rules.refusal("gh issue create --title t", bash_rules.Context(**dict(ctx(coordinator_repo=self.repo, container=PERSONAL_RENDER)._asdict(), platform="linux")))
         self.assertEqual(found[0], "issue_body")
         self.assertEqual(found[1].log, {"reason": "issue created without issue-open", "effects": "body issue-create title"})
         self.assertEqual(found[2], "gh issue create")
-        api = bash_rules.refusal("gh api repos/cartwmic/x/issues -f title=SECRETVALUE", bash_rules.Context(**dict(ctx(coordinator_repo=self.repo)._asdict(), platform="linux")))
+        api = bash_rules.refusal("gh api repos/cartwmic/x/issues -f title=SECRETVALUE", bash_rules.Context(**dict(ctx(coordinator_repo=self.repo, container=PERSONAL_RENDER)._asdict(), platform="linux")))
         self.assertNotIn("SECRETVALUE", json.dumps(api[1].log))
 
     def test_the_api_route_refusal_says_how_to_write_the_body_too(self):
-        api = bash_rules.refusal("gh api repos/cartwmic/x/issues -f title=t", bash_rules.Context(**dict(ctx(coordinator_repo=self.repo)._asdict(), platform="linux")))
+        api = bash_rules.refusal("gh api repos/cartwmic/x/issues -f title=t", bash_rules.Context(**dict(ctx(coordinator_repo=self.repo, container=PERSONAL_RENDER)._asdict(), platform="linux")))
         self.assertIn(self.HOW_TO, api[1])
 
 
@@ -1060,7 +1070,7 @@ class IssueBodyRealHook(unittest.TestCase):
 
     def run_hook(self, command, repo=None):
         env = {k: v for k, v in os.environ.items() if k not in ("AGENT_HARNESS_CONTAINER", "AGENT_HARNESS_PROFILE", "AGENT_HARNESS_COORDINATOR_REPO")}
-        env.update(AGENT_HARNESS_GUARD_LOG=str(self.log), AGENT_HARNESS_COORDINATOR_REPO=str(repo or self.repo))
+        env.update(AGENT_HARNESS_GUARD_LOG=str(self.log), AGENT_HARNESS_COORDINATOR_REPO=str(repo or self.repo), AGENT_HARNESS_CONTAINER="true" if PERSONAL_RENDER else "false")
         payload = {"tool_name": "Bash", "cwd": self.tmp, "tool_input": {"command": command}}
         return _run_hook_proc(self.hooks / "refuse_pattern_kill.py", input=json.dumps(payload), env=env)
 
@@ -1081,6 +1091,7 @@ class IssueBodyRealHook(unittest.TestCase):
         lines = [json.loads(line) for line in self.log.read_text().splitlines()]
         self.assertEqual([(l["rule"], l["matched"]) for l in lines], [("issue_body", "gh issue create")])
 
+    @unittest.skipIf(PERSONAL_RENDER, "the personal render asks for no checkout")
     def test_it_passes_while_the_checkout_has_no_claims_command(self):
         self.assertEqual(self.run_hook("gh issue create --title t", repo=Path(self.tmp) / "none").returncode, 0)
 
@@ -1877,24 +1888,18 @@ class LiveGit(unittest.TestCase):
 
     def test_the_work_profile_and_no_profile_run_it_and_personal_does_not(self):
         self.assertIsNone(self.live("cd ~/git/coordinator && git merge origin/main", profile="personal"))
-        self.assertTrue(self.live("cd ~/git/coordinator && git merge origin/main", profile="personal", container=True))
+        if PERSONAL_RENDER:  # the agent host pod included: no personal machine has a daemon checkout to protect
+            self.assertIsNone(self.live("cd ~/git/coordinator && git merge origin/main", profile="personal", container=True))
         for profile in ("axon-work-computer", None):
             with self.subTest(profile=profile):
                 self.assertTrue(self.live("cd ~/git/coordinator && git merge origin/main", profile=profile))
                 self.assertIsNone(self.live("cd ~/git/coordinator && git merge --ff-only " + self.SHA, profile=profile))
 
-    def test_the_agent_host_pod_keeps_coordinator_merge_and_issue_guards_on_personal(self):
+    @unittest.skipUnless(PERSONAL_RENDER, "the personal render's rule")
+    def test_no_personal_machine_sends_a_merge_to_the_coordinators_merge_script(self):
         merge_cmd = "pr-body-check cartwmic/coordinator 1 && ci-main-status --merge-gate cartwmic/coordinator --pr 1 && gh pr merge 1 -R cartwmic/coordinator"
-        self.assertIsNone(check(merge_cmd, profile="personal", env={"LAND_RAW_MERGE": "0"}, container=False))
-        pod_merge = check(merge_cmd, profile="personal", env={"LAND_RAW_MERGE": "0"}, container=True)
-        self.assertIsNotNone(pod_merge)
-        self.assertIn("merge-pr", pod_merge)
-        with tempfile.TemporaryDirectory() as tmp:
-            cli = Path(tmp) / "src" / "claims" / "cli.ts"
-            cli.parent.mkdir(parents=True)
-            cli.write_text("")
-            self.assertFalse(bash_rules._issue_open_armed(ctx(profile="personal", container=False, coordinator_repo=tmp)))
-            self.assertTrue(bash_rules._issue_open_armed(ctx(profile="personal", container=True, coordinator_repo=tmp)))
+        for container in (False, True):
+            self.assertIsNone(check(merge_cmd, profile="personal", env={"LAND_RAW_MERGE": "0"}, container=container))
 
     def test_home_comes_from_the_context_not_the_test_machine(self):
         text = "cd ~/git/coordinator && git merge origin/main"

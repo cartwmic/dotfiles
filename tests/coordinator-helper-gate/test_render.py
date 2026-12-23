@@ -1,7 +1,7 @@
 """Render dot_pi/private_agent/extensions/coordinator-helper-gate/config.json.tmpl for both desktop profiles with the real chezmoi.
 
-The extension reads the coordinator checkout and state directory from that file. Personal and work point at their own coordinator;
-agentHost.removeCoordinatorHook (the coordinator runs elsewhere) renders the gate off, as it takes the hook out of Claude's settings.
+The extension reads the coordinator checkout and state directory from that file. It is on for the work
+profile, and off on every personal machine (.chezmoitemplates/coordinator_hook_off).
 Also checks the extension lands in each profile's file list, and its test file does not. Skipped when chezmoi is not installed.
 
     python3 -m unittest discover -s tests/coordinator-helper-gate -v
@@ -57,20 +57,16 @@ def managed(profile):
 
 @unittest.skipUnless(shutil.which("chezmoi"), "chezmoi not installed")
 class HelperGateRenderTests(unittest.TestCase):
-    def test_personal_points_at_the_personal_coordinator(self):
-        self.assertEqual(render("personal"), {"enabled": False, "coordinatorRepo": f"{HOME}/git/coordinator", "stateDir": f"{HOME}/.local/share/coordinator"})   # off by default on the personal desktop (coordinator_hook_off)
-        self.assertTrue(render("personal", {"instances": {"coordinator": {"repo": f"{HOME}/git/coordinator"}}})["enabled"])   # on when local data names a checkout
+    def test_every_personal_machine_renders_the_gate_off(self):
+        self.assertEqual(render("personal"), {"enabled": False, "coordinatorRepo": f"{HOME}/git/coordinator", "stateDir": f"{HOME}/.local/share/coordinator"})
+        self.assertFalse(render("personal", {"instances": {"coordinator": {"repo": f"{HOME}/git/coordinator"}}})["enabled"])   # local data cannot turn it on (coordinator_hook_off)
 
     def test_work_points_at_the_work_coordinator(self):
         self.assertEqual(render("axon-work-computer"), {"enabled": True, "coordinatorRepo": f"{HOME}/coordinator-work", "stateDir": f"{HOME}/.local/share/coordinator-work"})
 
     def test_an_instance_repo_override_wins_as_it_does_for_the_claude_hook(self):
-        got = render("personal", {"instances": {"coordinator": {"repo": "/srv/coordinator"}}})
+        got = render("axon-work-computer", {"instances": {"coordinator": {"repo": "/srv/coordinator"}}})
         self.assertEqual(got["coordinatorRepo"], "/srv/coordinator")
-
-    def test_the_agent_host_switch_renders_the_gate_off(self):
-        got = render("personal", {"agentHost": {"removeCoordinatorHook": True}})
-        self.assertFalse(got["enabled"])
 
     def test_the_extension_deploys_on_both_profiles_and_its_test_does_not(self):
         for profile in ("personal", "axon-work-computer"):

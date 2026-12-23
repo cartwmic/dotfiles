@@ -15,7 +15,8 @@ export INSTANCES_COORDINATOR_WORK_ENABLED={{ includeTemplate "shquote" (dig "ins
 export INSTANCES_COORDINATOR_WORK_REPO={{ includeTemplate "shquote" (includeTemplate "instance_repo" (dict "root" . "name" "coordinator")) }}
 export INSTANCES_COORDINATOR_WORK_EXTRA_PATH={{ includeTemplate "shquote" (dig "instances" "coordinator" "extraPath" "" . | printf "%v") }}
 {{- else }}
-export INSTANCES_COORDINATOR_ENABLED={{ includeTemplate "shquote" (dig "instances" "coordinator" "enabled" "" . | printf "%v") }}
-export INSTANCES_COORDINATOR_REPO={{ includeTemplate "shquote" (includeTemplate "instance_repo" (dict "root" . "name" "coordinator")) }}
+# The personal coordinator is retired (2026-12-23): always off, whatever the local data says. A personal Mac that still runs a daemon this script
+# started has it stopped and its unit removed; any other Mac is left alone. Prune this script on personal once every personal Mac has applied.
+export INSTANCES_COORDINATOR_ENABLED=
 {{- end }}
 exec "$SCRIPT"
