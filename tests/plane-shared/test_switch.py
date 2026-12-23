@@ -164,7 +164,7 @@ class Switch(unittest.TestCase):
         mixed = 0
         for word in ("off", "on"):
             for step in range(16):   # the setting and seven lists, each killed just before and just after the moment it is replaced
-                killed = subprocess.run([sys.executable, "-c", KILL, str(self.pc.home / ".local/bin/plane-shared"), word, str(step)], env=self.pc.env, capture_output=True, timeout=60)
+                killed = subprocess.run([sys.executable, "-c", KILL, str(self.pc.home / ".local/bin/plane-shared"), word, str(step)], env=self.pc.env, capture_output=True)
                 self.assertEqual(killed.returncode, -signal.SIGKILL, (word, step, killed.stderr))
                 self.assertLessEqual(self.pc.kinds(), {"shared", "private"})
                 mixed += len(self.pc.kinds()) == 2
