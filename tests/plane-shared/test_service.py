@@ -56,7 +56,7 @@ def broken_look(*_):
 
 
 class WhoGetsIn(Scratch):
-    def ask(self, look, headers=None):
+    def ask(self, look, headers=None, client=("127.0.0.1", 40000)):
         """One request through the guard. `look` gives the made-up answer of the look at the connection list; everything else is the service's own code."""
         sent = []
 
@@ -66,7 +66,7 @@ class WhoGetsIn(Scratch):
         async def send(message):
             sent.append(message)
         headers = {"host": "127.0.0.1:17713", **(headers or {})}
-        scope = {"type": "http", "client": ("127.0.0.1", 40000), "headers": [(k.encode(), v.encode()) for k, v in headers.items()]}
+        scope = {"type": "http", "client": client, "headers": [(k.encode(), v.encode()) for k, v in headers.items()]}
         asyncio.run(server.Guard(let_in, 17713, look)(scope, None, send))
         return sent[0]["status"], sent[1]["body"].decode() if len(sent) > 1 else ""
 
@@ -80,7 +80,14 @@ class WhoGetsIn(Scratch):
         for name, look, want in (("the owner", lambda: 1000, None), ("another account", lambda: 65534, "another account"), ("the administrator", lambda: 0, "another account"),
                                  ("not found", lambda: None, UNKNOWN), ("an error", broken_look, UNKNOWN)):
             with self.subTest(name):
-                self.assertEqual(server.refusal(headers, 17713, look, 1000), want)
+                self.assertEqual(server.refusal(headers, 17713, "127.0.0.1", look, 1000), want)
+
+    def test_a_caller_at_another_address_or_without_one_gets_403_without_a_look(self):
+        looked = []
+        for client in (("127.0.0.2", 40000), ("192.0.2.1", 40000), ("::1", 40000), None):
+            with self.subTest(client):
+                self.assertEqual(self.ask(lambda *_: looked.append(1), client=client), (403, "does not come from 127.0.0.1"))
+        self.assertEqual(looked, [])
 
     def test_everybody_else_gets_403_and_one_log_line(self):
         cases = {"another account": (lambda *_: os.getuid() + 1, "another account"), "not found": (lambda *_: None, UNKNOWN), "an error": (broken_look, UNKNOWN)}

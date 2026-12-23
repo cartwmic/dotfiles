@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""The caller's address through the real web server (uvicorn, pinned in uvicorn.txt and fetched with pip, or uv where there is no pip): no header can name another one.
+"""The caller's address through the real web server (uvicorn, pinned in uvicorn.txt and fetched with pip, or uv where there is no pip): no header can name another one,
+and a caller at another address of this machine is not taken for the program that has the same port at 127.0.0.1.
 
     python3 tests/plane-shared/test_address.py -v
 """
+import contextlib
 import http.client
 import importlib.util
 import os
@@ -40,8 +42,9 @@ class Address(unittest.TestCase):
         sys.path.insert(0, folder.name + "/lib")
         cls.addClassCleanup(sys.path.remove, folder.name + "/lib")
 
-    def call(self, look, **headers):
-        """One call over a real connection to the real web server with the service's own settings. Returns the status and the caller's port."""
+    @contextlib.contextmanager
+    def serving(self, look):
+        """The real web server with the service's own settings; gives its port."""
         import uvicorn
 
         with socket.create_server(("127.0.0.1", 0)) as listener:
@@ -50,19 +53,33 @@ class Address(unittest.TestCase):
             running = threading.Thread(target=web.run, kwargs={"sockets": [listener]})
             running.start()
             try:
-                caller = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
-                caller.request("POST", "/mcp", b"", {name.replace("_", "-"): value for name, value in headers.items()})
-                mine = caller.sock.getsockname()[1]
-                return caller.getresponse().status, mine
+                yield port
             finally:
-                caller.close()
                 web.should_exit = True
                 running.join()
+
+    def ask(self, port, headers=(), source=None):
+        """One call over a real connection, from the address and port `source` if given. Returns the status and the caller's port."""
+        with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=30, source_address=source)) as caller:
+            caller.request("POST", "/mcp", b"", dict(headers))
+            mine = caller.sock.getsockname()[1]
+            return caller.getresponse().status, mine
+
+    def call(self, look, **headers):
+        with self.serving(look) as port:
+            return self.ask(port, {name.replace("_", "-"): value for name, value in headers.items()})
 
     @unittest.skipUnless(sys.platform == "linux", "reads Linux's connection list")
     def test_the_real_look_finds_the_owner_whatever_address_a_header_names(self):
         self.assertEqual(self.call(server.account_of)[0], 200)
         self.assertEqual(self.call(server.account_of, X_Forwarded_For="127.0.0.1:1")[0], 200)
+
+    @unittest.skipUnless(sys.platform == "linux", "reads Linux's connection list")
+    def test_a_caller_at_another_address_with_the_port_of_an_open_connection_of_the_owner_does_not_get_in(self):
+        with self.serving(server.account_of) as port, socket.create_connection(("127.0.0.1", port)) as owner:
+            same = owner.getsockname()[1]
+            self.assertEqual(self.ask(port, source=("127.0.0.2", same)), (403, same))
+            self.assertEqual(self.ask(port)[0], 200, "the owner still gets in")
 
     def test_another_account_does_not_get_in_by_naming_a_connection_of_the_owner(self):
         asked = []

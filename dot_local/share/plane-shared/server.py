@@ -58,12 +58,15 @@ def account_of(port, me):
     return None
 
 
-def refusal(headers, port, account, owner):
-    """Why this request is refused, or None. `account` looks up who calls; it is asked only when the headers pass."""
+def refusal(headers, port, address, account, owner):
+    """Why this request is refused, or None. `account` looks up who calls by the port alone, at 127.0.0.1; it is asked only when the headers pass and the caller's own
+    address is that one. At another address of this machine the same port can belong to somebody else."""
     if headers.get("host") not in (f"127.0.0.1:{port}", f"localhost:{port}"):
         return "wrong host name"
     if "origin" in headers:
         return "comes from a web page"
+    if address != "127.0.0.1":
+        return "does not come from 127.0.0.1"
     try:
         uid = account()
     except Exception:  # whatever went wrong, nobody gets in unseen
@@ -83,8 +86,8 @@ class Guard:
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
         headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope["headers"]}
-        caller = (scope.get("client") or ("", 0))[1]
-        why = await asyncio.get_running_loop().run_in_executor(self.threads, refusal, headers, self.port, lambda: self.look(caller, self.port), os.getuid())
+        address, caller = scope.get("client") or ("", 0)
+        why = await asyncio.get_running_loop().run_in_executor(self.threads, refusal, headers, self.port, address, lambda: self.look(caller, self.port), os.getuid())
         if why is None:
             return await self.app(scope, receive, send)
         log("caller-refused", reason=why)
