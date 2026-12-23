@@ -161,7 +161,7 @@ function review() {
 async function settle() {
   const repo = here();
   const { loadSeatModels } = require(root + "/seats/load-seat-models.ts");
-  const { addMark, markQuestion, misfits, openReasons } = require(root + "/change/review.ts");
+  const { addMark, markQuestion, openReasons } = require(root + "/change/review.ts");
   const { landIo, readRecord } = require(root + "/workflow_clients/land-io.ts");
   // Load before anything is saved, so a refusal in the log always means nothing changed.
   const { reviewers } = loadSeatModels();
@@ -193,7 +193,6 @@ async function settle() {
         ...(given?.card ? ["owner card " + given.card] : []), item.key, item.where, item.breaks,
         item.happens && "occurs when: " + item.happens].filter(Boolean).join(" | "));
     }
-    for (const item of misfits(record)) console.log(item.name + " says it does not fit what was approved: " + item.fitsReason);
   }
   const last = record.rounds.at(-1);
   const open = openReasons(record, last.head, last.intent, reviewers);
