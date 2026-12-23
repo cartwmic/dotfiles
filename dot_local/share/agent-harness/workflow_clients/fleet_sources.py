@@ -66,11 +66,6 @@ def utc_stamp(when):
     return when.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
-def fyi_id(text):
-    norm = " ".join(str(text or "").split()).encode("utf-8")
-    return hashlib.sha256(norm).hexdigest()[:8]
-
-
 def coordinator_dir(env_var):
     """Resolve the coordinator state directory from env_var or $XDG_STATE_HOME/coordinator."""
     given = os.environ.get(env_var)
@@ -109,16 +104,6 @@ def is_idle_thread(thread):
                 or thread.get("pendingBackgroundTasks") or thread.get("blockedOnThreadWait"))
 
 
-def is_parked_lead(thread, now, *, has_active_run=False, idle_fold=IDLE_FOLD):
-    """True when an open lead has been idle past idle_fold with no active work, PR, or linked run."""
-    if has_active_run or not is_idle_thread(thread):
-        return False
-    if any(p.get("state") == "open" and p.get("number") for p in thread.get("pullRequests") or []) or thread.get("openPullRequestCount"):
-        return False
-    updated = parse_time(thread.get("updatedAt")) or now
-    return now - updated > idle_fold
-
-
 def normalize_prs(raw_prs):
     """Normalize payload.pullRequests into one list of small records."""
     if not isinstance(raw_prs, list):
@@ -154,12 +139,13 @@ def normalize_open_pr_count(prs, raw_count):
     return max(count, sum(1 for pr in prs if pr["state"] == "open"))
 
 
-def normalize_workflow_result(raw_json):
+def json_object(raw_json):
+    """The JSON object in this text, or an empty one."""
     try:
-        result = json.loads(raw_json) if raw_json else None
+        found = json.loads(raw_json) if raw_json else None
     except ValueError:
-        return None
-    return result if isinstance(result, dict) else None
+        return {}
+    return found if isinstance(found, dict) else {}
 
 
 FYI_SECTION = re.compile(r"^##\s+Unsent\s+FYIs\b[^\n]*(?:\n|\Z)(.*?)(?=^##\s|\Z)", re.MULTILINE | re.DOTALL | re.IGNORECASE)
@@ -175,7 +161,7 @@ def parse_unsent_fyis(state_md_text):
     The heading may have words after it, such as `(not shown yet)`. A bullet, a paragraph and a sub-heading line are each one note.
     An indented paragraph after a blank line is part of the note before it. A note that is only "None", "Nothing" or "n/a" is left out.
 
-    Returns a list of {"id": 8-hex-sha256, "text": normalized-note}.
+    Returns each note on one line.
     """
     if not isinstance(state_md_text, str) or not state_md_text.strip():
         return []
@@ -193,7 +179,7 @@ def parse_unsent_fyis(state_md_text):
         current.clear()
         if not body or body.lower().rstrip(".") in ("none", "nothing", "n/a"):
             return
-        items.append({"id": fyi_id(body), "text": body})
+        items.append(body)
 
     for line in match.group(1).splitlines():
         bullet = NOTE_BULLET.match(line)
@@ -463,7 +449,8 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
 
     Closed leads and ended decisions are those with cutoff <= time < until; without `until` there is no upper bound.
     `approved_intents` holds the sha256 of every request whose card ended with "approve", whenever that was.
-    `last_messages` holds the last message of each open lead that is not parked.
+    `last_messages` holds the last message of each open lead.
+    An ended decision holds in `asked` what it was opened with: the question, its recommendation, choices and links, and the thread that asked.
     `unreadable_thread_ids` lists every live thread whose data could not be decoded, for the log; they are in no other list.
     `threads_error` is one short line about them, or None.
     A missing table raises sqlite3.OperationalError even when there are no rows.
@@ -475,8 +462,8 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
     con = connect(db_path)
     try:
         con.execute("BEGIN")
-        # These reads are skipped when there are no leads or active runs, so a missing table must be found here.
-        for table in ("orchestration_v2_projection_runs", "orchestration_v2_projection_messages", "workflow_steps"):
+        # These reads are skipped when there are no leads, so a missing table must be found here.
+        for table in ("orchestration_v2_projection_runs", "orchestration_v2_projection_messages"):
             con.execute("SELECT 1 FROM %s LIMIT 0" % table)
 
         # Match T3's active-shell expression index so SQLite can filter on settledAt without decoding every thread payload.
@@ -522,26 +509,16 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
                 ORDER BY started_at DESC
                 """)
         ]
-        linked_threads = set()
-        if active_runs:
-            for sres, in con.execute(
-                "SELECT result_json FROM workflow_steps WHERE run_id IN (%s) AND name = 'resolve-thread'" % ",".join("?" * len(active_runs)),
-                [r["runId"] for r in active_runs],
-            ):
-                thread_id = (normalize_workflow_result(sres) or {}).get("threadId")
-                if isinstance(thread_id, str) and thread_id:
-                    linked_threads.add(thread_id)
-
         decisions_ended, approved_intents = [], set()
-        for rid, title, status, result_json, ended_at in con.execute(
+        for rid, title, status, input_json, result_json, ended_at in con.execute(
             """
-            SELECT run_id, title, status, result_json, ended_at
+            SELECT run_id, title, status, input_json, result_json, ended_at
             FROM workflow_runs
             WHERE workflow = 'decision' AND ended_at IS NOT NULL
             ORDER BY julianday(ended_at) DESC
             """
         ):
-            res = normalize_workflow_result(result_json) or {}
+            res = json_object(result_json)
             key, outcome, choice = (value if isinstance(value, str) else "" for value in map(res.get, ("key", "outcome", "choice")))
             intent = LAND_INTENT.match(key)
             if intent and choice == "approve":
@@ -549,14 +526,9 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
             ended = parse_time(ended_at)
             if ended is not None and in_window(ended, cutoff, until):
                 decisions_ended.append({"runId": rid, "title": title or rid, "status": status, "key": key, "outcome": outcome,
-                                        "choice": choice, "endedAt": ended_at})
+                                        "choice": choice, "endedAt": ended_at, "asked": json_object(input_json)})
 
-        last_messages = {}
-        for thread in threads:
-            tid = thread["threadId"]
-            thread["parked"] = is_parked_lead(thread, now, has_active_run=tid in linked_threads)
-            if not thread["parked"]:
-                last_messages[tid] = _last_message_text(con, tid)
+        last_messages = {thread["threadId"]: _last_message_text(con, thread["threadId"]) for thread in threads}
 
         unreadable_ids = sorted(unreadable)
         return {

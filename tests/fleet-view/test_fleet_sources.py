@@ -85,14 +85,6 @@ class FleetSourcesPure(unittest.TestCase):
         self.assertFalse(fs.is_idle_thread({"blockedOnThreadWait": True}))
         self.assertFalse(fs.is_idle_thread({"pendingBackgroundTasks": [{"kind": "agent"}]}))
 
-    def test_is_parked_lead_keeps_active_running_open_pr_and_linked_run_leads_visible(self):
-        old = "2026-12-17T10:00:00Z"
-        self.assertTrue(fs.is_parked_lead({"updatedAt": old, "status": "completed", "pullRequests": []}, NOW))
-        self.assertFalse(fs.is_parked_lead({"updatedAt": old, "status": "running", "pullRequests": []}, NOW))
-        self.assertFalse(fs.is_parked_lead({"updatedAt": old, "status": "completed", "pullRequests": fs.normalize_prs([pr_obj("o/r", 1)])}, NOW))
-        self.assertFalse(fs.is_parked_lead({"updatedAt": old, "status": "completed", "pullRequests": []}, NOW, has_active_run=True))
-        self.assertFalse(fs.is_parked_lead({"updatedAt": "2026-12-20T13:00:00Z", "status": "completed", "pullRequests": []}, NOW))
-
     def test_non_list_pull_requests_are_empty(self):
         for raw in (123, True):
             self.assertEqual(fs.normalize_prs(raw), [])
@@ -113,10 +105,10 @@ class FleetSourcesPure(unittest.TestCase):
         self.assertEqual(fs.normalize_open_pr_count(fs.normalize_prs([pr_obj("o/r", 1, "merged")]), 0), 0)
 
     def test_workflow_results_accept_only_json_objects(self):
-        self.assertEqual(fs.normalize_workflow_result('{"outcome":"completed"}'), {"outcome": "completed"})
+        self.assertEqual(fs.json_object('{"outcome":"completed"}'), {"outcome": "completed"})
         for raw in (None, "bad", "[1]", "true", "42", '"text"'):
             with self.subTest(raw=raw):
-                self.assertIsNone(fs.normalize_workflow_result(raw))
+                self.assertEqual(fs.json_object(raw), {})
 
     def test_a_merge_or_override_without_its_evidence_counts_nothing(self):
         base = dict(stage="result", repo="o/r", prs=[7])
@@ -280,12 +272,12 @@ class FleetSourcesPure(unittest.TestCase):
         for suffix in ("", " (for next digest)", " (since 2026-12-14 06:00 UTC)", ": since Monday"):
             with self.subTest(suffix=suffix):
                 text = f"# State\n## Conversations\n- Not this\n## Unsent FYIs{suffix}\n- First\n- Second\n  goes on\n## Next\n- Nor this\n"
-                self.assertEqual([item["text"] for item in fs.parse_unsent_fyis(text)], ["First", "Second goes on"])
+                self.assertEqual(fs.parse_unsent_fyis(text), ["First", "Second goes on"])
         self.assertEqual(fs.parse_unsent_fyis("## Unsent FYIsmore\n- Other section\n"), [])
 
     def test_a_note_keeps_its_later_paragraphs(self):
         text = "## Unsent FYIs\n- First\n\n  goes on\n  here\n\n- Second\n\nNot a note\n"
-        self.assertEqual([item["text"] for item in fs.parse_unsent_fyis(text)], ["First goes on here", "Second", "Not a note"])
+        self.assertEqual(fs.parse_unsent_fyis(text), ["First goes on here", "Second", "Not a note"])
 
     def test_text_that_is_not_a_bullet_is_a_note_of_its_own_in_file_order(self):
         cases = {
@@ -305,7 +297,7 @@ class FleetSourcesPure(unittest.TestCase):
         for name, (section, notes) in cases.items():
             with self.subTest(name=name):
                 found = fs.parse_unsent_fyis("# State\n## Unsent FYIs\n" + section + "## Next\nNot this\n")
-                self.assertEqual(found, [{"id": fs.fyi_id(note), "text": note} for note in notes])
+                self.assertEqual(found, notes)
 
 
 class EndToEnd(unittest.TestCase):
@@ -353,14 +345,15 @@ class EndToEnd(unittest.TestCase):
         add_thread(con, "mcp:tz-closed-lead", "p-hq", "Offset closed lead", "codex", "2026-12-19T13:30:00-01:00", settled_at="2026-12-19T13:30:00-01:00", msg="TZ done.")
         add_thread(con, "count-only", "p-dot", "Count only", "codex", "2026-12-17T09:00:00Z", openPullRequestCount=2)
         add_workflow(con, "wf-active-1", "vouch", "vouch demo", "running", "2026-12-20T13:00:00Z",
-                     detail="checking", reports_to="mcp:run-lead")
-        add_workflow(con, "wf-invalid", "change", "change invalid", "running", NOW_ISO, reports_to=["bad"])
+                     detail="checking")
+        add_workflow(con, "wf-invalid", "change", "change invalid", "running", NOW_ISO)
         add_workflow(con, "wf-chg-ok", "change", "change ok", "completed", "2026-12-20T10:00:00Z",
                      result={"outcome": "completed"}, ended_at="2026-12-20T10:30:00Z")
         add_workflow(con, "wf-chg-fail", "change", "change fail", "failed", "2026-12-20T09:00:00Z",
                      result={"outcome": "failed"}, ended_at="2026-12-20T09:30:00Z")
         add_workflow(con, "dec-ended-1", "decision", "Ship it?", "completed", "2026-12-20T11:00:00Z",
-                     result={"key": "k-ship", "outcome": "answered", "choice": "approve"}, ended_at="2026-12-20T11:30:00Z")
+                     result={"key": "k-ship", "outcome": "answered", "choice": "approve"}, ended_at="2026-12-20T11:30:00Z",
+                     asked={"key": "k-ship", "decision": "Ship it?", "recommendation": "Yes."})
         add_wait(con, "wf-wait-1", "decision", "2026-12-20T13:00:00Z", {"title": "Open card?", "kind": "decision"})
         con.commit()
         con.close()
@@ -481,11 +474,15 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(second["threads"], [])
         self.assertEqual([t["threadId"] for t in second["closed_leads"]], ["lead"])
 
-    def test_the_last_words_are_read_only_for_open_leads_that_are_not_parked(self):
+    def test_the_last_words_are_read_for_every_open_lead_however_old_and_for_no_closed_one(self):
         db = fs.read_threads_db(self.db, NOW)
-        self.assertEqual({t["threadId"] for t in db["threads"] if t["parked"]}, {"mcp:parked-lead"})
-        self.assertEqual(db["last_messages"]["mcp:run-lead"], "Waiting on run.")
-        self.assertFalse({"mcp:parked-lead", "mcp:closed-lead"} & set(db["last_messages"]))
+        self.assertEqual(set(db["last_messages"]), {t["threadId"] for t in db["threads"]})
+        self.assertEqual((db["last_messages"]["mcp:run-lead"], db["last_messages"]["mcp:parked-lead"]), ("Waiting on run.", "Parked."))
+        self.assertNotIn("mcp:closed-lead", db["last_messages"])
+
+    def test_an_ended_question_keeps_what_it_was_opened_with(self):
+        decision, = fs.read_threads_db(self.db, NOW)["decisions_ended"]
+        self.assertEqual(decision["asked"], {"key": "k-ship", "decision": "Ship it?", "recommendation": "Yes."})
 
     def test_an_approved_request_is_known_by_its_whole_hash(self):
         path = self.tmp / "approved.sqlite"
@@ -537,9 +534,8 @@ class EndToEnd(unittest.TestCase):
                 self.assertEqual(row["outcome"], "partial")
                 self.assertIn(error, row["errors"]["standing"])
 
-    def test_a_lead_a_running_job_reports_to_is_not_parked(self):
+    def test_the_running_jobs_are_read(self):
         db = fs.read_threads_db(self.db, NOW)
-        self.assertIn("mcp:run-lead", {t["threadId"] for t in db["threads"] if not t["parked"]})
         self.assertEqual({run["runId"] for run in db["active_runs"]}, {"wf-active-1", "wf-invalid"})
 
     def test_a_receipt_out_of_order_is_still_read(self):
@@ -622,7 +618,7 @@ class EndToEnd(unittest.TestCase):
 
     def test_a_missing_table_is_named_in_the_log_and_said(self):
         for table in ("orchestration_v2_projection_threads", "workflow_runs", "projection_projects", "orchestration_v2_projection_runs",
-                      "orchestration_v2_projection_messages", "workflow_steps"):
+                      "orchestration_v2_projection_messages"):
             with self.subTest(table=table):
                 db = self.tmp / (table + ".sqlite")
                 con = make_db(db)

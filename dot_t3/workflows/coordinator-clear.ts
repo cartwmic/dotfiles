@@ -4,7 +4,7 @@
 // is at most 60 lines, and that no other turn started after it; (3) sends a fresh-context turn to the same thread (`t3_thread_send` with `freshContext: true`, from a Haiku builder helper,
 // because the `t3` command line has no such flag); (4) checks in code that the fresh turn landed AND that T3 recorded it as fresh (`freshContext = 1` in the run's payload); then logs one row.
 // Any failed check logs `coordinator-clear-skipped` with the reason and stops. Nothing clears without a fresh note.
-// Unsent notices for the owner survive the rewrite. Before (1) they are saved in STATE.md.unsent, except each one that Main has shown the owner (`fleet-view --more notes`) in a turn that ended normally. Before (3) any that the new note lost are put back.
+// Unsent notices for the owner survive the rewrite. Before (1) they are saved in STATE.md.unsent, except each one whose words stand in a message that Main posted. Before (3) any that the new note lost are put back.
 // STATE.md.unsent is deleted only when STATE.md holds every notice in it. Until then the next run keeps them. A run that saves or checks notices writes a `notice-check` row; its `unsettled` counts the notices that still wait in that file.
 //
 // Mechanism is in code: the approval, the env switch, the model, the waits, the checks, the verification and the logging. The helper only sends the one message.
@@ -14,7 +14,6 @@
 // A scratch run (payload `allowScratchWhenDisabled: true` with a thread and a state file that are not the real ones) still runs while the switch is off; the real Coordinator never can.
 //
 // Written so tests/t3-workflows/ts_loader.js can load it: every helper the tests call is `export function`, and the imports are the workflow_clients and seats helpers it needs.
-import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -37,7 +36,7 @@ const SEND_TIMEOUT = "5 minutes";
 const MAX_IDLE_CHECKS = 4;
 const VERIFY_POLLS = 6;
 const CONSECUTIVE_SKIP_LIMIT = 2;
-const SHOWN_FOR_MS = 48 * 3_600_000; // how long a showing counts: four of the 12-hourly runs, so a clear that is put off still knows it
+const POSTED_FOR_MS = 48 * 3_600_000; // how far back Main's messages are read: four of the 12-hourly runs, so a clear that is put off still finds the notice
 const READ_MESSAGES = 20;
 const BUSY_STATUSES = ["queued", "preparing", "starting", "running", "waiting"];
 const SCRATCH_PROJECT = path.join(os.homedir(), ".t3/scratch");
@@ -146,7 +145,7 @@ export function parseUnsentFyis(note: string): string[] {
     else if (/^\s/.test(line) && entries.length) entries[entries.length - 1] += " " + line;
     else entries.push(line);
   }
-  return entries.map((text) => text.trim().replace(/\s+/g, " ")).filter((text) => text && !saysNone(text));
+  return entries.map(words).filter((text) => text && !saysNone(text));
 }
 
 // The notices in `keep` that the note does not hold word for word.
@@ -180,43 +179,27 @@ function replaceFile(filePath: string, text: string): void {
   fs.renameSync(`${filePath}.new`, filePath);
 }
 
-// One turn of a thread as T3 records it. `to` is "" while it runs.
-export type Turn = { status: string; from: string; to: string };
+const words = (text: string): string => text.trim().replace(/\s+/g, " ");
 
-// The id fleet-view logs for a notice: a hash of its words, so spacing and line breaks do not matter. fleet_sources.py makes the same one (fyi_id).
-export function noticeId(text: string): string {
-  return createHash("sha256").update(text.trim().replace(/\s+/g, " ")).digest("hex").slice(0, 8);
+// Every message this thread's agent posted after `sinceMs`, each on one line. None when T3's record cannot be read, so that every notice is kept.
+export function postedSince(threadId: string, sinceMs: number): Promise<string[]> {
+  return queryT3(`SELECT json_group_array(json_extract(payload_json, '$.text')) FROM orchestration_v2_projection_messages WHERE thread_id = '${threadId}' AND role = 'assistant' AND created_at >= '${new Date(sinceMs).toISOString()}';`)
+    .then((out) => JSON.parse(out).map((text: unknown) => words(String(text ?? ""))))
+    .catch(() => []);
 }
 
-// The ids of the notices Main has shown the owner. `fleet-view --more notes` logs its caller's thread, its start in whole seconds and the id of each notice it printed, which is before Main replies.
-// So a row counts only when it started after `sinceMs` and in a turn that T3 recorded as completed, not one that still runs, was stopped or failed. A row with no ids shows nothing: the check-in only counts notices.
-export function shownNoticeIds(rows: ReadonlyArray<Record<string, unknown>>, turns: readonly Turn[], mainThread: string, sinceMs: number): Set<unknown> {
-  return new Set(rows.flatMap((row) => {
-    const ms = Date.parse(String(row.utc));
-    if (row.action !== "more" || row.name !== "notes" || row.outcome !== "ok" || row.thread !== mainThread || !Array.isArray(row.notes) || !(ms >= sinceMs)) return [];
-    return turns.some((turn) => turn.status === "completed" && Date.parse(turn.from) <= ms && Date.parse(turn.to) >= ms) ? row.notes : [];
-  }));
-}
-
-// The thread's turns that ended after `sinceMs`. None when T3's record cannot be read, so that no row counts and every notice is kept.
-export function turnsSince(threadId: string, sinceMs: number): Promise<Turn[]> {
-  return queryT3(`SELECT status, requested_at, completed_at FROM orchestration_v2_projection_runs WHERE thread_id = '${threadId}' AND completed_at >= '${new Date(sinceMs).toISOString()}';`)
-    .then((out) => out.split("\n").map((line) => line.split("|")).filter((cells) => cells.length === 3).map(([status, from, to]) => ({ status, from, to })));
-}
-
-// Saves the notices the new note must hold: those an earlier run could not settle and those in STATE.md now, without each one Main has shown. A notice that fleet-view read in other words has another id, so it is kept.
-// When STATE.md was last written does not matter: the Coordinator writes it many times a day, and an id already says which words were shown.
-export function saveNotices(statePath: string, mainThread: string = MAIN_THREAD_ID, sinceMs: number = Date.now() - SHOWN_FOR_MS): Promise<{ status: string; keep: string[]; shown: string[] }> {
-  const log = process.env.FLEET_VIEW_LOG || path.join(path.dirname(workflowLogPath()), "fleet.jsonl");
-  return turnsSince(mainThread, sinceMs).then((turns) => {
+// Saves the notices the new note must hold: those an earlier run could not settle and those in STATE.md now, without each one Main has shown the owner.
+// Shown means that all its words stand together in one message Main posted. That a script printed it for Main proves nothing: Main can leave a notice out or change it.
+export function saveNotices(statePath: string, mainThread: string = MAIN_THREAD_ID, sinceMs: number = Date.now() - POSTED_FOR_MS): Promise<{ status: string; keep: string[]; shown: string[] }> {
+  return postedSince(mainThread, sinceMs).then((posted) => {
     const saved = savedNoticesPath(statePath);
     const all = [...new Set([...parseUnsentFyis(readIfThere(saved)), ...parseUnsentFyis(readIfThere(statePath))])];
-    const ids = shownNoticeIds(readRows(log), turns, mainThread, sinceMs);
-    const keep = all.filter((text) => !ids.has(noticeId(text)));
+    const shown = all.filter((text) => posted.some((message) => message.includes(text)));
+    const keep = all.filter((text) => !shown.includes(text));
     if (keep.length) replaceFile(saved, addNotices("", keep));
     else fs.rmSync(saved, { force: true });
-    const status = !all.length ? "none" : !keep.length ? "all-shown" : keep.length < all.length ? "some-shown" : "none-shown";
-    return { status, keep, shown: all.filter((text) => !keep.includes(text)) };
+    const status = !all.length ? "none" : !keep.length ? "all-shown" : shown.length ? "some-shown" : "none-shown";
+    return { status, keep, shown };
   });
 }
 
@@ -355,7 +338,7 @@ export function buildUpdateBrief(statePath: string, runKey: string, keep: readon
     `Write ${statePath} in one Bash call, atomically: cat <<'STATE_EOF' > ${shQuote(tmp)} && mv ${shQuote(tmp)} ${shQuote(statePath)}`,
     `then the note, then STATE_EOF on its own line. The note is at most ${MAX_STATE_LINES} lines and holds only what T3 does not:`,
     "1. standing instructions Michael gave you in chat;",
-    "2. unsent FYIs, as bullets under `## Unsent FYIs`. Drop one only when Main has shown it to the owner (`fleet-view --more notes`);",
+    "2. unsent FYIs, as bullets under `## Unsent FYIs`. Drop one only when Main has posted it for the owner, word for word;",
     ...(keep.length ? ["Main is not known to have shown these, so copy each one word for word; the workflow puts back any that is missing:", ...keep.map((text) => `- ${text}`)] : []),
     // Main shows them without the Coordinator, so nobody else tells it what was shown.
     ...(shown.length ? ["Main has shown the owner these, so drop them:", ...shown.map((text) => `- ${text}`)] : []),

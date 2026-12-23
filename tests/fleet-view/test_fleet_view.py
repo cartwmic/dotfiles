@@ -95,8 +95,14 @@ def open_pr(number, title="fix(pump): a title", intent=None, draft=True, hours=2
             "body": "Words.\n\nIntent: %s\n" % intent if intent else "Words.", "isDraft": draft, "updatedAt": hours_ago(hours)}
 
 
-def lead(tid, *, hours=1, parked=False, **over):
-    return {"threadId": tid, "title": "Lead " + tid, "link": "", "updatedAt": hours_ago(hours), "parked": parked, "status": "completed", "workspaceRoot": "", **over}
+def lead(tid, *, hours=1, **over):
+    return {"threadId": tid, "title": "Lead " + tid, "link": "", "updatedAt": hours_ago(hours), "status": "completed", "workspaceRoot": "", **over}
+
+
+def lost_question(run_id, **asked):
+    """A question of the last day that could not reach the owner, as fleet_sources reads it."""
+    return {"runId": run_id, "title": "decision hose", "status": "completed", "key": "hose", "outcome": "off-undelivered", "choice": "", "endedAt": hours_ago(3),
+            "asked": {"key": "hose", **asked}}
 
 
 def data(**over):
@@ -188,12 +194,27 @@ class Text(unittest.TestCase):
             "a reason": (lead("t", hours=9), "Stopped.\nIdle: waits for the new pump", "held"),
             "the word inside a sentence is no reason": (lead("t", hours=9), "I am Idle: yes", "silent"),
             "a helper still works": (lead("t", hours=9, pendingBackgroundTasks=[{"kind": "agent"}]), "Stopped.", "working"),
-            "parked": (lead("t", hours=50, parked=True), None, "quiet"),
+            "silent 50 h": (lead("t", hours=50), "Stopped.", "silent"),
+            "a reason, 50 h ago": (lead("t", hours=50), "Idle: waits for spring", "held"),
         }
         for name, (thread, message, place) in cases.items():
             with self.subTest(name=name):
                 found = fleet_view.sort_threads({"threads": [thread], "last_messages": {"t": message}}, THEN)
                 self.assertEqual([key for key, value in found.items() if value], [place])
+
+    def test_work_that_stopped_over_a_day_ago_stays_stuck_and_is_counted(self):
+        cases = {(5,): ["One piece of work stopped 5 hours ago and did not say why."], (24,): ["One piece of work stopped 24 hours ago and did not say why."],
+                 (300,): ["One piece of work stopped 12 days ago and did not say why."],
+                 (5, 9): ["2 pieces of work stopped and did not say why, the first 9 hours ago."],
+                 (50, 300): ["2 pieces of work stopped and did not say why, all over a day ago."],
+                 (5, 300, 9, 50): ["4 pieces of work stopped and did not say why, 2 of them over a day ago."]}
+        for hours, lines in cases.items():
+            with self.subTest(hours=hours):
+                view = view_of(db={"threads": [lead("t%d" % h, hours=h) for h in hours]})
+                self.assertEqual([line["text"] for line in view["parts"]["stuck"]], lines)
+                self.assertEqual(sum(line["n"] for line in view["parts"]["stuck"]), len(hours))
+        self.assertEqual(view["parts"]["stuck"][0]["items"],
+                         ["Lead t5, quiet for 5 hours", "Lead t9, quiet for 9 hours", "Lead t50, quiet for 2 days", "Lead t300, quiet for 12 days"])
 
     def test_a_gate_or_job_is_stuck_past_its_limit_and_counted_as_waiting_before(self):
         paused = [{"runId": "r-p", "workflow": "change", "title": "change pump", "status": "paused", "startedAt": hours_ago(20)}]
@@ -201,7 +222,6 @@ class Text(unittest.TestCase):
             "an agent for 4 h": ([gate_entry("r", "ask", "Q?", mover="agent", asked=hours_ago(4))], [], {}, "waiting"),
             "an agent for 5 h": ([gate_entry("r", "ask", "Q?", mover="agent", asked=hours_ago(5))], [], {}, "One agent has not answered for 5 hours."),
             "an agent, no time": ([gate_entry("r", "ask", "Q?", mover="agent", asked=None)], [], {}, "One agent has not answered."),
-            "nobody named": ([gate_entry("r", "ask", "Q?", mover="unknown")], [], {}, "One question has nobody named to answer it."),
             "a job for 20 h": ([], paused, {}, "One paused job still waits after 20 hours."),
             "a job first seen 12 h ago": ([], paused, keyed(item("paused-run", "r-p:x", "r-p", hours_ago(12))), "waiting"),
         }
@@ -212,12 +232,23 @@ class Text(unittest.TestCase):
                 self.assertEqual(count_of(view["groups"], "waiting"), expected == "waiting")
                 self.assertEqual(view["needs"], [])
 
-    def test_a_question_that_reached_nobody_is_stuck_and_one_sent_in_chat_is_counted(self):
-        ended = [{"runId": "r%d" % n, "title": "Q", "status": "completed", "key": "k", "outcome": outcome, "choice": "", "endedAt": NOW}
-                 for n, outcome in enumerate(("off-undelivered", "off", "answered"))]
-        view = view_of(db={"decisions_ended": ended})
-        self.assertEqual([line["text"] for line in view["parts"]["stuck"]], ["One question could not reach you in the last day."])
-        self.assertEqual((count_of(view["groups"], "chat"), count_of(view["groups"], "answered")), (1, 1))
+    def test_a_question_nobody_is_named_for_or_that_could_not_reach_you_needs_you(self):
+        lost = lost_question("r-lost", decision="Buy a new hose? The old one leaks.", recommendation="Yes: it is cheap.", choices=["yes", "no"])
+        ended = [lost, {**lost, "runId": "r-chat", "outcome": "off"}, {**lost, "runId": "r-ok", "outcome": "answered"}]
+        view = view_of(entries=[gate_entry("r-g", "ask", "Which hose?", mover="unknown")], db={"decisions_ended": ended})
+        self.assertEqual([(need["runId"], need["text"], need["rec"]) for need in view["needs"]],
+                         [("r-lost", "Buy a new hose?", "Yes: it is cheap."), ("r-g", "Which hose?", "")])
+        self.assertEqual((view["parts"]["stuck"], count_of(view["groups"], "chat"), count_of(view["groups"], "answered")), ([], 1, 1))
+
+    def test_the_answer_to_a_question_that_could_not_reach_you_goes_to_the_thread_that_asked(self):
+        for thread, words in (("mcp:asker", "Send the answer with t3_thread_send to mcp:asker."), (None, "to the Coordinator, who finds out who asked.")):
+            with self.subTest(thread=thread):
+                need, = view_of(db={"decisions_ended": [lost_question("r", decision="Buy a new hose?", choices=["yes"], replyThreadId=thread)]})["needs"]
+                text = "\n".join(fleet_view.answer_lines(need, {"utc": NOW}))
+                self.assertIn(words, text)
+                self.assertNotIn("decision-answer", text)
+        need, = view_of(db={"decisions_ended": [lost_question("r")]})["needs"]  # nothing of the question reads
+        self.assertEqual((need["question"], need["rec"], need["choices"]), ("decision hose", "", []))
 
     def test_a_paused_job_that_already_asks_you_is_not_shown_twice(self):
         paused = [{"runId": "r-p", "workflow": "change", "title": "change pump", "status": "paused", "startedAt": hours_ago(20)}]
@@ -283,10 +314,11 @@ class Text(unittest.TestCase):
                 ("", "New for you: nothing new", "New for you: " + words(dice.randrange(1, 130))))), most)
             opened = some(lambda n: open_pr(n, title=dice.choice(("fix: x", words(dice.randrange(1, 130)))), intent=dice.choice((None, *texts)),
                                             draft=dice.random() < 0.5, hours=dice.randrange(60)), most)
-            threads = some(lambda n: lead("t%d" % n, hours=dice.randrange(40), parked=dice.random() < 0.3), most)
+            threads = some(lambda n: lead("t%d" % n, hours=dice.randrange(90)), most)
+            lost = some(lambda n: lost_question("l%d" % n, decision=words(dice.randrange(1, 130))), most)
             errors = {key: "why" for key in fleet_view.UNREAD if dice.random() < 0.3}
             view = view_of(entries=entries, merged=merged, opened=opened, errors=errors, request_line=texts.get,
-                           db={"threads": threads, "approved_intents": set(list(texts)[:10])})
+                           db={"threads": threads, "decisions_ended": lost, "approved_intents": set(list(texts)[:10])})
             pick = fleet_view.fit(view)
             lines, needs, groups = fleet_view.render(view, pick)
             with self.subTest(turn=turn):
@@ -300,12 +332,12 @@ class Text(unittest.TestCase):
                 # every record is in one place: a need, a line that is shown, or the one number (an approved request joins its pull requests)
                 joined = sum(max(0, len(re.findall(r"\]\(", i)) - 1) for line in view["parts"]["next"] for i in line["items"])
                 joined += sum(len(re.findall(r"\]\(", i)) - 1 for i in view["unplain"]["next"])
-                self.assertEqual(len(needs) + sum(shown.values()) + left_out + joined, len(entries) + len(merged) + len(opened) + len(threads))
+                self.assertEqual(len(needs) + sum(shown.values()) + left_out + joined, len(entries) + len(merged) + len(opened) + len(threads) + len(lost))
 
     def test_a_count_whose_source_failed_is_never_a_plain_number(self):
-        cases = {"open_items": ("Needs you: not known", "Stuck: at least 0"), "gate_table": ("Needs you: at least 0",),
+        cases = {"open_items": ("Needs you: not known", "Stuck: at least 0"), "gate_table": ("Needs you: not known", "Stuck: at least 0"),
                  "merged": ("New for you, merged in 24 h: not known",), "opened": ("Stuck: at least 0", "Next: not known"),
-                 "threads": ("Stuck: at least 0", "Next: not known"), "some_threads": ("Stuck: at least 0",)}
+                 "threads": ("Needs you: at least 0", "Stuck: at least 0", "Next: not known"), "some_threads": ("Stuck: at least 0",)}
         for key in fleet_view.UNREAD:
             with self.subTest(source=key):
                 text = "\n".join(screen(view_of(errors={key: "why"}))[0])
@@ -317,7 +349,7 @@ class Text(unittest.TestCase):
 
     def test_a_name_means_one_item_one_group_or_nothing(self):
         view = view_of(entries=[card_entry("r-1", "k: Go?"), card_entry("r-2", "k: Stop?")], merged=[merged_pr(n) for n in range(5)],
-                       notes=[{"id": "1a2b3c4d", "text": "A note."}])
+                       notes=["A note."])
         _, needs, groups = fleet_view.render(view, fleet_view.fit(view))
         shot = {"needs": needs, "groups": groups}
         for words, expected in (("2", ("item", ["r-2"])), ("1-2", ("item", ["r-1", "r-2"])), ("1–2", ("item", ["r-1", "r-2"])), ("5", ("finished", [])),
@@ -328,7 +360,7 @@ class Text(unittest.TestCase):
                 self.assertEqual(found and (found[0], [need["runId"] for need in found[1]]), expected)
 
     def test_an_answer_command_survives_a_quote_in_a_name(self):
-        need = {"runId": "it's", "name": "a b"}
+        need = {"runId": "it's", "name": "a b", "reply_to": None}
         self.assertIn("--run 'it'\\''s' --wait 'a b' --id ans-it's-<n>", fleet_view.answer_lines(need, {"utc": NOW})[-1])
 
     def test_a_bad_open_items_file_is_rejected_whole(self):
@@ -355,7 +387,7 @@ class Text(unittest.TestCase):
 
     def test_a_card_joins_its_gate_only_when_that_gate_asks_the_owner(self):
         card = card_entry("r-c", "k: Card?")
-        for mover, places in (("owner", ["needs"]), (None, ["needs"]), ("agent", ["waiting", "needs"]), ("unknown", ["stuck", "needs"])):
+        for mover, places in (("owner", ["needs"]), (None, ["needs"]), ("agent", ["waiting", "needs"]), ("unknown", ["needs"])):
             with self.subTest(mover=mover):
                 rows = fleet_view.summary_entries([gate_entry("r-g", "ask", "Q?", mover=mover), card], {"r-c": "r-g:ask"}, [], {}, THEN)
                 self.assertEqual([row["section"] for row in rows], places)
@@ -596,11 +628,11 @@ Not shown: 11, 3 with no plain description. Say “more”.
             self.assertIn(words, text)
         self.assertIsNone(self.rows()[-1]["needs"])
 
-    def test_a_missing_gate_table_is_said_and_its_gates_are_stuck(self):
+    def test_a_missing_gate_table_is_said_and_its_gates_need_you(self):
         self.oi["json"] = {"exit": 2, "stdout": json.dumps([gate_entry("r-g", "ask", "Which hose?", mover="unknown")]), "stderr": "open-items: Gate table missing: /x\n"}
         text = self.view()
-        self.assertIn("**Needs you: at least 0**", text)
-        self.assertIn("- One question has nobody named to answer it.", text)
+        self.assertTrue(text.startswith("**Needs you: not known**\n1. 1 question, no recommendation yet\n"), text)
+        self.assertIn("**Stuck: at least 0**", text)
         self.assertIn("Could not be read: who must answer each alert.", text)
         self.assertEqual(self.rows()[0]["errors"], {"gate_table": "missing: /x"})
 
@@ -608,26 +640,11 @@ Not shown: 11, 3 with no plain description. Say “more”.
         self.state_md.write_text("# Coordinator State\n\n- The plumber came.\n", encoding="utf-8")
         self.assertIn("Could not be read: notes from the Coordinator.", self.view())
 
-    def test_the_log_names_the_notes_only_after_they_were_shown_in_full(self):
+    def test_the_notes_are_those_of_the_check_in_that_was_shown(self):
         self.busy_day()
         self.view()
-        self.view("--more")
-        self.assertFalse([row for row in self.rows() if "notes" in row])
-        # A note written after the check-in was not in the list that was shown, so it is neither printed nor named.
         self.state_md.write_text(self.state_md.read_text() + "- A late note.\n", encoding="utf-8")
         self.assertEqual(self.view("--more", "notes"), "**2 notes from the Coordinator**\n- The plumber came.\n- The bill is paid.\n")
-        row = self.rows()[-1]
-        self.assertEqual({key: row[key] for key in ("action", "outcome", "thread", "name", "notes")}, {
-            "action": "more", "outcome": "ok", "thread": "thread-main", "name": "notes", "notes": [fs.fyi_id("The plumber came."), fs.fyi_id("The bill is paid.")]})
-
-    def test_notes_that_could_not_be_printed_are_not_named_in_the_log(self):
-        self.busy_day()
-        self.view()
-        env = self.env()
-        with open(os.devnull) as unwritable:
-            done = subprocess.run([sys.executable, str(SCRIPT), "--more", "notes"], env=env, stdout=unwritable, stderr=subprocess.PIPE, text=True, check=False)
-        self.assertNotEqual(done.returncode, 0)
-        self.assertFalse([row for row in self.rows() if "notes" in row])
 
     def test_a_check_in_that_cannot_be_saved_is_not_shown(self):
         self.busy_day()

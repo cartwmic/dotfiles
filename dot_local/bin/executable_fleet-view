@@ -10,12 +10,13 @@ usage: fleet-view                      screen one: at most 30 lines of 40 charac
 The rules of the text
   - No sentence is made up or cut. A sentence is shown when somebody wrote it and it passes plain_sentence.is_plain; else the thing is counted
     as having no plain description. The only words of this script are the headings, the labels and the frames around counted facts.
-  - Needs you: every open card, and every open gate whose mover is the owner or nobody (section_for). With a plain sentence and a plain
-    recommendation it can be shown; the others are one line per kind. The numbers run on over both.
+  - Needs you: every open card, every open gate whose mover is the owner or nobody (section_for), and every question of the last 24 hours that
+    could not reach the owner. With a plain sentence and a plain recommendation it can be shown; the others are one line per kind. The numbers
+    run on over both.
   - New for you: the line `New for you: <sentence>` in the description of a pull request merged in the last 24 hours, read from GitHub (the
     merge step's own log misses merges made another way). Merged does not mean installed.
-  - Stuck: a lead thread idle for over 4 h that gave no reason (an `Idle:` line in its last message is one); an agent's gate open for over 4 h;
-    a paused job over 12 h old; an open pull request that is not a draft and has not moved for 24 h; a question that reached nobody.
+  - Stuck: a lead thread idle for over 4 h, however long, that gave no reason (an `Idle:` line in its last message is one); an agent's gate open
+    for over 4 h; a paused job over 12 h old; an open pull request that is not a draft and has not moved for 24 h.
   - Next: open pull requests whose `Intent:` is a request the owner approved, with the first line of that request.
   - Everything else is counted in "Not shown", which is the sum of the lines under it on screen two.
   - A source that cannot be read is named, and what depends on it says "not known" or "at least N", never 0.
@@ -33,8 +34,7 @@ Log: one JSON line per call in agent-ops/fleet.jsonl, never with a title or a me
 source failed, `failed`, `usage-error`), duration_ms, and errors {source: why}.
   check-in       lines, needs, needs_no_recommendation, needs_no_plain, new, stuck, next, finished, finished_no_line, left_out, left_out_no_plain,
                  groups {key: count}, leads_outside_hq, db_ms
-  more           check_in (the id of the check-in it belongs to), name (null for screen two itself). For the Coordinator's notes also `notes`, the
-                 ids of the notes, written only after they were printed: coordinator-clear removes no other note.
+  more           check_in (the id of the check-in it belongs to), name (null for screen two itself)
   item           check_in, item (the run of the question that the number meant)
   gate-measures  the gate_* counts below
 
@@ -87,16 +87,17 @@ OPEN_ITEMS_TIMEOUT_SECONDS = 60
 GH_TIMEOUT_SECONDS = 60
 GH_LIMIT = 1000  # the most `gh search prs` gives
 KINDS = ("question", "request", "alert")
+OWNER_MOVERS = ("owner", "unknown", None)  # a gate with nobody named to answer it is the owner's, as in open-items
 ALERT_GATES = ("watchdog", "steward-flag")  # gates opened by a check, with a machine label as their title
 
 # What the text says about a source that failed, and what it does to the numbers of each part.
 UNKNOWN, AT_LEAST = "not known", "at least"
 UNREAD = {
     "open_items": ("questions and requests", {"needs": UNKNOWN, "stuck": AT_LEAST}),
-    "gate_table": ("who must answer each alert", {"needs": AT_LEAST}),
+    "gate_table": ("who must answer each alert", {"needs": UNKNOWN, "stuck": AT_LEAST}),
     "merged": ("finished changes", {"new": UNKNOWN}),
     "opened": ("changes being built", {"stuck": AT_LEAST, "next": UNKNOWN}),
-    "threads": ("threads and jobs", {"stuck": AT_LEAST, "next": UNKNOWN}),
+    "threads": ("threads and jobs", {"needs": AT_LEAST, "stuck": AT_LEAST, "next": UNKNOWN}),
     "some_threads": ("some threads", {"stuck": AT_LEAST}),
     "standing": ("which threads are the standing agents'", {}),
     "actions": ("refused merges", {}),
@@ -230,16 +231,13 @@ def entry_ts(entry):
 
 
 def section_for(entry, now):
-    """needs, waiting or stuck. A gate's mover decides: owner and null movers need you; agent gates wait 4 h, then are stuck; unknown is stuck.
+    """needs, waiting or stuck. A gate's mover decides: OWNER_MOVERS need you; agent gates wait 4 h, then are stuck.
     A paused run waits 12 h, then is stuck. No time, or an unreadable one, counts as over the limit."""
     if entry["kind"] == "card":
         return "needs"
     if entry["kind"] == "gate":
-        mover = entry.get("mover")
-        if mover in ("owner", None):
+        if entry.get("mover") in OWNER_MOVERS:
             return "needs"
-        if mover == "unknown":
-            return "stuck"
         limit = AGENT_GATE_LIMIT
     else:
         limit = PAUSED_LIMIT
@@ -249,7 +247,7 @@ def section_for(entry, now):
 
 def summary_entries(oi_entries, folds, paused, open_items, now):
     """Every open gate, card and paused run, once, each with its `section`. `folds` {card run id: gate key}.
-    A card folds onto its gate only when that gate is in oi_entries and is an owner or null-mover gate; otherwise it stays a card row.
+    A card folds onto its gate only when that gate is in oi_entries and needs the owner; otherwise it stays a card row.
     A paused run is dropped when an open gate has its run id, or when an open card's item is its paused-run item's key. Pure."""
     gates = {e["key"]: e for e in oi_entries if e["kind"] == "gate"}
     cards = {e["runId"]: e for e in oi_entries if e["kind"] == "card"}
@@ -258,7 +256,7 @@ def summary_entries(oi_entries, folds, paused, open_items, now):
     folded = {}
     for card_run, gate_key in folds.items():
         gate = gates.get(gate_key)
-        if gate is not None and gate.get("mover") in ("owner", None):
+        if gate is not None and gate.get("mover") in OWNER_MOVERS:
             folded[card_run] = gate_key  # folded_cards (step 3) leaves the card out of the list, so it need not be in `cards`
     fold_onto = {}
     for card_run, gate_key in folded.items():
@@ -359,7 +357,17 @@ def need_of(row):
                   for l in row.get("links") or [] if isinstance(l, dict) and isinstance(l.get("url"), str) and l["url"]],
         "choices": [c if isinstance(c, dict) else {"value": c} for c in row.get("choices") or []],
         "runId": row["runId"], "name": row.get("name") or "decision", "askedAt": row.get("askedAt"),
+        "reply_to": row.get("reply_to"),
     }
+
+
+def undelivered_row(decision):
+    """A question that ended because it could not reach the owner, as the card it should have been. `reply_to` is the thread that asked, "" when
+    the question names none."""
+    asked = decision["asked"]
+    return {"kind": "card", "runId": decision["runId"], "question": "%s: %s" % (decision["key"] or "question", asked.get("decision") or decision["title"]),
+            "recommendation": asked.get("recommendation"), "choices": asked.get("choices"), "links": asked.get("links"),
+            "askedAt": decision["endedAt"], "reply_to": asked.get("replyThreadId") or ""}
 
 
 def showable(need):
@@ -476,14 +484,12 @@ def idle_reason(text):
 
 
 def sort_threads(db, now):
-    """Open leads: {silent: threads idle too long without a reason, working, held, quiet: items}."""
-    out = {"silent": [], "working": [], "held": [], "quiet": []}
+    """Open leads: {silent: threads idle too long without a reason, working, held: items}."""
+    out = {"silent": [], "working": [], "held": []}
     for thread in db["threads"]:
         item = link(thread["title"], thread["link"])
         reason = idle_reason(db["last_messages"].get(thread["threadId"]))
-        if thread["parked"]:
-            out["quiet"].append(item)
-        elif not fs.is_idle_thread(thread):
+        if not fs.is_idle_thread(thread):
             out["working"].append(item)
         elif reason:
             out["held"].append("%s: %s" % (item, reason))
@@ -501,7 +507,7 @@ def row_item(row, now):
     return "%s, %s (%s)" % (what or "No text", "%s old" % ago(now - started) if started else "age not known", handle_of(row))
 
 
-def stuck_lines(db, silent, rows, ready, now):
+def stuck_lines(silent, rows, ready, now):
     """What is stuck, one line per kind; a pull request that does not move has a line of its own."""
     out = []
 
@@ -509,13 +515,13 @@ def stuck_lines(db, silent, rows, ready, now):
         if things:
             out.append({"text": one if len(things) == 1 else more % len(things), "n": len(things), "items": items})
 
-    lost = [d for d in db["decisions_ended"] if d["outcome"] == "off-undelivered"]
-    add(lost, [flat(d["title"]) for d in lost], "One question could not reach you in the last day.", "%d questions could not reach you in the last day.")
-    age = oldest([fs.parse_time(t["updatedAt"]) for t in silent], now)
-    add(silent, [link(t["title"], t["link"]) for t in silent], "One piece of work stopped %s ago and did not say why." % age,
-        "%%d pieces of work stopped and did not say why, the first %s ago." % age)
+    ages = sorted((now - fs.parse_time(t["updatedAt"]), link(t["title"], t["link"])) for t in silent)
+    age, old = ago(ages[-1][0]) if ages else "", sum(1 for age, _ in ages if age > WINDOW)
+    since = "the first %s ago" % age if not old else "all over a day ago" if old == len(ages) else "%d of them over a day ago" % old
+    add(ages, ["%s, quiet for %s" % (name, ago(age)) for age, name in ages], "One piece of work stopped %s ago and did not say why." % age,
+        "%%d pieces of work stopped and did not say why, %s." % since)
     stuck = [row for row in rows if row["section"] == "stuck"]
-    agents = [r for r in stuck if r["kind"] == "gate" and r.get("mover") != "unknown"]
+    agents = [r for r in stuck if r["kind"] == "gate"]
     age = oldest(map(entry_ts, agents), now)
     add(agents, [row_item(r, now) for r in agents], "One agent has not answered%s." % (" for " + age if age else ""),
         "%%d questions wait for an agent%s." % (", the first for " + age if age else ""))
@@ -523,8 +529,6 @@ def stuck_lines(db, silent, rows, ready, now):
     age = oldest(map(entry_ts, paused), now)
     add(paused, [row_item(r, now) for r in paused], "One paused job still waits%s." % (" after " + age if age else ""),
         "%%d paused jobs still wait%s." % (", the first after " + age if age else ""))
-    nobody = [r for r in stuck if r["kind"] == "gate" and r.get("mover") == "unknown"]
-    add(nobody, [row_item(r, now) for r in nobody], "One question has nobody named to answer it.", "%d questions have nobody named to answer them.")
     return out + ready
 
 
@@ -557,11 +561,12 @@ def gather_view(data, now):
     merged = sort_merged(data["merged"])
     opened = sort_opened(data["opened"], db["approved_intents"], data["request_line"], now)
     threads = sort_threads(db, now)
+    lost = [undelivered_row(d) for d in db["decisions_ended"] if d["outcome"] == "off-undelivered"]
     chat = [d for d in db["decisions_ended"] if d["outcome"] == "off"]
     answered = [d for d in db["decisions_ended"] if d["outcome"] not in ("off", "off-undelivered")]
     return {
-        "needs": order_needs([need_of(row) for row in rows if row["section"] == "needs"]),
-        "parts": {"new": merged["new"], "stuck": stuck_lines(db, threads["silent"], rows, opened["ready"], now), "next": opened["next"]},
+        "needs": order_needs([need_of(row) for row in [r for r in rows if r["section"] == "needs"] + lost]),
+        "parts": {"new": merged["new"], "stuck": stuck_lines(threads["silent"], rows, opened["ready"], now), "next": opened["next"]},
         "unplain": {"stuck": opened["ready_unplain"], "next": opened["next_unplain"]},
         "groups": [
             group("finished", "finished change with no plain description yet", "finished changes with no plain description yet", merged["unplain"], True),
@@ -569,7 +574,6 @@ def gather_view(data, now):
             group("building", "other change being built", "other changes being built", opened["building"]),
             group("working", "thread working, or resting under 4 hours", "threads working, or resting under 4 hours", threads["working"]),
             group("held", "thread waiting on purpose", "threads waiting on purpose", threads["held"]),
-            group("quiet", "thread quiet for over a day", "threads quiet for over a day", threads["quiet"]),
             group("closed", "thread closed", "threads closed", [link(t["title"], t["link"]) for t in db["closed_leads"]]),
             group("jobs", "job running now", "jobs running now", [flat(run_name(run)) for run in jobs]),
             group("waiting", "agent or paused job waiting, not yet late", "agents and paused jobs waiting, not yet late",
@@ -580,7 +584,7 @@ def gather_view(data, now):
             group("tests", "test merge made by the merge step", "test merges made by the merge step", merged["tests"]),
             group("alerts", "alert sent to the Coordinator", "alerts sent to the Coordinator",
                   [flat("%s: %s. %s" % (a["workflow"], a["outcome"], a["detail"])) for a in data["alerts"]]),
-            group("notes", "note from the Coordinator", "notes from the Coordinator", [note["text"] for note in data["notes"]]),
+            group("notes", "note from the Coordinator", "notes from the Coordinator", data["notes"]),
         ],
         "unread": [key for key in UNREAD if key in data["errors"]],
         "finished": len(data["merged"]) - len(merged["tests"]),
@@ -689,7 +693,7 @@ def need_lines(need, now):
     asked = fs.parse_time(need["askedAt"])
     out = ["**%d. %s%s**" % (need["n"], need["kind"].capitalize(), ", %s old" % ago(now - asked) if asked else "")]
     if need["request"]:
-        out += ["%d. %s" % (n, re.sub(r"^\d+\.\s*", "", line)) for n, line in enumerate(need["request"]["lines"], 1)]
+        out += ["%d. %s" % (n, re.sub(r"^\d+\.(?!\d)\s*", "", line)) for n, line in enumerate(need["request"]["lines"], 1)]
         for title, key in (("Not included:", "exclusions"), ("Examples:", "examples")):
             if need["request"][key]:
                 out += ["", title] + ["- " + line for line in need["request"][key]]
@@ -732,6 +736,9 @@ def quote_shell(text):
 
 def answer_lines(need, shot):
     """What Main needs to send the answer to this item."""
+    if need["reply_to"] is not None:
+        return ["", "This question could not reach you, so no command takes its answer. Send the answer with t3_thread_send to %s."
+                % (need["reply_to"] or "the Coordinator, who finds out who asked")]
     asked = fs.parse_time(shot["utc"]).astimezone().strftime("%H:%M")
     return ["", "From the check-in of %s. To answer it, with <n> 1 for the first try and <choice> copied from the answers above:" % asked, "",
             "    decision-answer send --run %s --wait %s --id ans-%s-<n> --choice '<choice>'" % (quote_shell(need["runId"]), quote_shell(need["name"]), need["runId"])]
@@ -1144,12 +1151,12 @@ def check_in(now, row):
     pick = fit(view)
     lines, needs, groups = render(view, pick)
     save_shot({"utc": fs.utc_stamp(now), "id": row["id"], "shown": pick["needs"], "needs": needs, "groups": groups,
-               "notes": [note["id"] for note in data["notes"]], "unread": unread_line(view)})
+               "unread": unread_line(view)})
     print_lines(lines)
     known = "merged" not in data["errors"]
     row.update(
         outcome="partial" if data["errors"] else "ok", lines=phone_lines(lines),
-        needs=None if "open_items" in data["errors"] else len(needs),
+        needs=None if number_text(view, "needs", 0) == UNKNOWN else len(needs),
         needs_no_recommendation=sum(1 for n in needs if not n["rec"]), needs_no_plain=sum(1 for n in needs if not is_plain(n["text"])),
         **{key: None if number_text(view, key, 0) == UNKNOWN else part_size(view, key) for key, *_ in PARTS},
         finished=view["finished"] if known else None, finished_no_line=view["no_line"] if known else None,
@@ -1178,8 +1185,6 @@ def more(now, row, words):
         lines += ([""] if lines else []) + need_lines(need, now)
     print_lines(lines + (shot["unread"] if group_found else []))
     row.update(outcome="ok", name=name)
-    if name == "notes":  # after the print: coordinator-clear removes these notes and no other
-        row["notes"] = shot["notes"]
     return 0
 
 

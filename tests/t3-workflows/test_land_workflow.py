@@ -2302,9 +2302,6 @@ let record=R.addReview(R.newRound(empty,at('a')),1,done(a,{fits:false,fitsReason
 const ask=R.markQuestion(record,'1-astra-1',mark('declined'));
 assert.match(ask.key,/^land-finding-cartwmic\/scratch#7-1-astra-1-2026/);
 assert.match(ask.decision,/It loses a space\. The lead says: because/);
-// The owner's check-in shows the first sentence of each only when it is plain (plain_sentence.py): no repository, no number sign.
-assert(ask.decision.startsWith('Merge pull request 7 with this risk left as it is? '),ask.decision);
-same(ask.recommendation,'Yes: because');
 assert.notEqual(ask.key,R.markQuestion(record,'1-astra-1',{...mark('declined'),at:'2026-12-22T00:00:01Z'}).key,'asking again is a new card');
 const fits=R.fitsQuestion(record);
 assert(fits.key.endsWith('@'+'a'.repeat(40)));

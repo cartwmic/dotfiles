@@ -160,7 +160,6 @@ runScenario(async () => {
     const savedPath = `${statePath}.unsent`;
     if (c.saved !== undefined) fs.writeFileSync(savedPath, c.saved);
     for (const name of c.folders ?? []) fs.mkdirSync(path.join(dir, name));   // no file can be read or written under this name, for root too
-    process.env.FLEET_VIEW_LOG = path.join(dir, 'fleet.jsonl');
     const turnWrites = () => {
       if (c.note !== undefined) fs.writeFileSync(statePath, c.note);
       if (c.breaks) fs.mkdirSync(path.join(dir, c.breaks));
@@ -329,77 +328,58 @@ runScenario(async () => {
   const otherHost = await runCase({ host: 'agent-host', note: NOTE }); cases += 1;
   same([otherHost.outcome, names(otherHost)], ['skipped-disabled', []], 'a host the approval does not list runs nothing');
 
-  // 9. the notices for the owner: each leaves the note only after Main has shown it. The heading carries words, as the Coordinator really adds.
-  const MAIN = 'a6ef7baf-c273-4a3e-91f8-535cef4d7aaf';
+  // 9. the notices for the owner: each leaves the note only when its words stand in a message Main posted. The heading carries words, as the Coordinator really adds.
   const oldNote = '## Unsent FYIs (for the owner)\n- A small update.\n- Another update.\n';
   const lostOne = '## Unsent FYIs (since 06:16Z)\n- Another update.\n- A new one.\n## Conversations\n- None.\n';
   const putBack = lostOne.replace('- A new one.\n', '- A new one.\n- A small update.\n');
   const both = '\n## Unsent FYIs\n- A small update.\n- Another update.\n';   // STATE.md.unsent
   const flags = { 'run-3': true };
-  const second = Math.floor(Date.now() / 1000) - 600;
-  const at = (s) => new Date(s * 1000);
   const C = coordinatorClearMod;
   const two = ['A small update.', 'Another update.'];
-  const ids = two.map(C.noticeId);
-  // One row as fleet-view logs it. Which rows free a notice: the rule itself, then the same on a database that T3 made (its thread `made-done` stands for Main).
-  const shownRow = (over = {}) => ({ utc: at(second).toISOString().slice(0, 19) + 'Z', id: 'fv-1', action: 'more', outcome: 'ok', thread: MAIN, name: 'notes', notes: ids, ...over });
-  const turn = (status, from, to) => ({ status, from: at(second + from).toISOString(), to: to === null ? '' : at(second + to).toISOString() });
-  const ended = [turn('completed', -20, 90)];
-  for (const [name, rows, shown, turns = ended] of [
-    ['both notes shown in Main', [shownRow()], ids],
-    ['one note shown and one not', [shownRow({ notes: [ids[0]] })], [ids[0]]],
-    ['each note shown by its own call', [shownRow({ notes: [ids[0]] }), shownRow({ notes: [ids[1]] })], ids],
-    ['a failed call, and one that worked after it', [shownRow({ outcome: 'failed' }), shownRow()], ids],
-    ['no call', [], []],
-    ['a call that failed', [shownRow({ outcome: 'failed' })], []],
-    ['a call that showed only a part', [shownRow({ outcome: 'partial' })], []],
-    ['a check-in, which only counts notes', [shownRow({ action: 'check-in', name: undefined, notes: 2 })], []],
-    ['a check-in that has a list', [shownRow({ action: 'check-in' })], []],
-    ['a call with a count and no list', [shownRow({ notes: 2 })], []],
-    ['a call with an empty list', [shownRow({ notes: [] })], []],
-    ['a call with no list', [shownRow({ notes: undefined })], []],
-    ['another part of the check-in', [shownRow({ name: 'cards' })], []],
-    ['a call in another thread', [shownRow({ thread: 'mcp:other' })], []],
-    ['a call whose thread is not known', [shownRow({ thread: null }), shownRow({ thread: undefined })], []],
-    ['a call from before the time that counts', [shownRow({ utc: at(second - 7200).toISOString() })], [], [turn('completed', -7220, 90)]],
-    ['a call with no time', [shownRow({ utc: undefined })], []],
-    ['a call in the second its turn began, which may belong to the turn before', [shownRow()], [], [turn('completed', 0.4, 90)]],
-    ['a call whose turn was stopped before Main replied', [shownRow()], [], [turn('cancelled', -20, 5)]],
-    ['a call whose turn failed', [shownRow()], [], [turn('failed', -20, 5)]],
-    ['a call whose turn still runs', [shownRow()], [], [turn('running', -20, null)]],
-    ['a call no turn is known for', [shownRow()], [], []],
-    ['a stopped call between turns that made none', [shownRow()], [], [turn('completed', -90, -30), turn('cancelled', -20, 5), turn('completed', 10, 60)]],
-    ['a stopped call, and one that Main finished', [shownRow(), shownRow({ notes: [ids[1]], utc: at(second + 100).toISOString() })], [ids[1]], [turn('cancelled', -20, 5), turn('completed', 95, 160)]],
-  ]) same([...C.shownNoticeIds(rows, turns, MAIN, (second - 3600) * 1000)], shown, name);
-
+  const [first, second] = two;
   const noteDir = fs.mkdtempSync(path.join(scenRoot, 'shown-'));
   const noteFile = path.join(noteDir, 'STATE.md');
-  process.env.FLEET_VIEW_LOG = path.join(noteDir, 'fleet.jsonl');
-  const saveWith = async (thread, utc, db, { note = oldNote, notes = ids, saved } = {}) => {
+  const SINCE = '2026-12-22T17:00:00.000Z';
+  // A database that T3 made, with these messages of its thread `made-done`, which stands for Main. Its own message there says something else.
+  const withPosts = (posts) => {
+    const file = path.join(fs.mkdtempSync(path.join(noteDir, 'db-')), 'made.sqlite');
+    fs.copyFileSync(t3MadeDb(), file);
+    execFileSync('sqlite3', ['-bail', file], { input: posts.map(({ text, thread = 'made-done', role = 'assistant', at = '2026-12-22T17:20:00.000Z' }, n) =>
+      `INSERT INTO orchestration_v2_projection_messages (message_id, thread_id, role, streaming, created_at, updated_at, payload_json) VALUES ('m${n}', ${sqlq(thread)}, ${sqlq(role)}, 0, ${sqlq(at)}, ${sqlq(at)}, ${sqlq(JSON.stringify({ role, text }))});`).join('\n') });
+    return file;
+  };
+  const saveWith = async (db, { note = oldNote, saved } = {}) => {
     fs.rmSync(`${noteFile}.unsent`, { force: true });
     if (saved) fs.writeFileSync(`${noteFile}.unsent`, saved);
     process.env.COORDINATOR_CLEAR_DB = db;
     fs.writeFileSync(noteFile, note);
-    fs.writeFileSync(process.env.FLEET_VIEW_LOG, JSON.stringify(shownRow({ thread, utc, notes })) + '\n');
-    const result = await C.saveNotices(noteFile, thread, Date.parse('2026-12-22T17:00:00Z'));
+    const result = await C.saveNotices(noteFile, 'made-done', Date.parse(SINCE));
     return [result.status, result.keep, result.shown, fs.existsSync(`${noteFile}.unsent`)];
   };
-  const made = t3MadeDb();
-  const doneTurn = { status: 'completed', from: '2026-12-22T17:16:02.380Z', to: '2026-12-22T17:16:05.323Z' };
-  process.env.COORDINATOR_CLEAR_DB = made;
-  same(await C.turnsSince('made-done', Date.parse('2026-12-22T17:00:00Z')), [doneTurn], 'the turn as T3 wrote it');
+  const ALL = ['all-shown', [], two, false], NONE = ['none-shown', two, [], true], SECOND = ['some-shown', [first], [second], true];
+  const list = `**2 notes from the Coordinator**  \n- ${first}  \n- ${second}\n`;
+  process.env.COORDINATOR_CLEAR_DB = t3MadeDb();
   same(await C.saveNotices(noteFile, 'made-done'), { status: 'none', keep: [], shown: [] }, 'no note yet');
-  same(await saveWith('made-done', '2026-12-22T17:16:03Z', made), ['all-shown', [], two, false], 'notes shown in a turn that ended are free, also when the note was written again after it');
-  same(await saveWith('made-done', '2026-12-22T17:16:03Z', made, { notes: [ids[1]] }), ['some-shown', [two[0]], [two[1]], true], 'the note that was not shown is kept');
-  same(await saveWith('made-done', '2026-12-22T17:16:03Z', made, { note: oldNote + '- Added later.\n' }), ['some-shown', ['Added later.'], two, true], 'a note added after the showing is kept');
-  same(await saveWith('made-running', '2026-12-22T17:16:05Z', made), ['none-shown', two, [], true], 'notes shown in a turn that still runs are kept');
-  same(await saveWith('made-done', '2026-12-22T17:16:03Z', path.join(noteDir, 'missing.sqlite')), ['none-shown', two, [], true], 'when T3 cannot be read, every notice is kept');
-  // An earlier run saved both notices, and the note then lost one. The saved one goes only when its own id was shown.
-  const without = '## Unsent FYIs\n- Another update.\n';
-  same(await saveWith('made-done', '2026-12-22T17:16:03Z', made, { saved: both, note: without, notes: [ids[1]] }), ['some-shown', [two[0]], [two[1]], true], 'a saved notice that was not shown is kept');
-  same(await saveWith('made-done', '2026-12-22T17:16:03Z', made, { saved: both, note: without }), ['all-shown', [], two, false], 'a saved notice that was shown goes, and its file with it');
-  same(C.noticeId('  A   small\n update. '), ids[0], 'spacing does not change the id');
-  same(ids, ['6b143223', 'ec18118a'], 'the ids fleet_sources.fyi_id makes');
+  const without = '## Unsent FYIs\n- Another update.\n';   // the note lost the first notice, which an earlier run had saved
+  for (const [name, posts, expected, over] of [
+    ['both in one message', [{ text: list }], ALL],
+    ['each in a message of its own', [{ text: `- ${first}` }, { text: `And: ${second} Good.` }], ALL],
+    ['other spaces and line breaks', [{ text: 'A small\n  update. Another\tupdate.' }], ALL],
+    ['posted before the clear wrote the note again', [{ text: list, at: SINCE }], ALL],
+    ['one left out', [{ text: `- ${second}` }], SECOND],
+    ['one in other words', [{ text: `- A small, new update.\n- ${second}` }], SECOND],
+    ['one cut short', [{ text: `- A small\n- ${second}` }], SECOND],
+    ['one broken over two messages', [{ text: 'A small' }, { text: 'update.' }, { text: second }], SECOND],
+    ['printed for Main, but not posted', [{ text: 'You have two notes.' }], NONE],
+    ['no message at all', [], NONE],
+    ['posted in another thread', [{ text: list, thread: 'made-running' }], NONE],
+    ['written to Main and not by it', [{ text: list, role: 'user' }], NONE],
+    ['posted before the time that counts', [{ text: list, at: '2026-12-22T16:59:59.999Z' }], NONE],
+    ['one added after the showing', [{ text: list }], ['some-shown', ['Added later.'], two, true], { note: oldNote + '- Added later.\n' }],
+    ['a saved one that was not posted', [{ text: second }], SECOND, { saved: both, note: without }],
+    ['a saved one that was posted, and its file goes', [{ text: list }], ALL, { saved: both, note: without }],
+  ]) same(await saveWith(withPosts(posts), over), expected, name);
+  same(await saveWith(path.join(noteDir, 'missing.sqlite')), NONE, 'when T3 cannot be read, every notice is kept');
 
   const said = (keep, shown) => C.buildUpdateBrief(noteFile, 't3run-9', keep, shown).split('\n').filter((line) => /^- |^Main /.test(line)).map((line) => line.slice(0, 18));
   same(said([], two), ['Main has shown the', '- A small update.', '- Another update.'], 'the Coordinator is told what the owner was shown');
@@ -411,7 +391,7 @@ runScenario(async () => {
   same([got.outcome, got.notices, got.note, got.saved], ['coordinator-cleared', [['none-shown', 2, 1, 0]], putBack, null], 'the lost notice is put back');
   same(got.calls[0].opts.brief.includes('- A small update.\n- Another update.'), true, 'the prompt lists the notices');
   // A clear that stopped after Main showed the first notice: the note is as it was, and the saved copy holds the second. The next clear puts that one back and not the first.
-  await saveWith('made-done', '2026-12-22T17:16:03Z', made, { notes: [ids[0]] });
+  await saveWith(withPosts([{ text: first }]));
   const cut = fs.readFileSync(`${noteFile}.unsent`, 'utf8');
   same([fs.readFileSync(noteFile, 'utf8'), cut], [oldNote, '\n## Unsent FYIs\n- Another update.\n'], 'a clear that stopped after a showing');
   const afterStop = await runCase({ oldNote: NOTE, saved: cut, note: NOTE, flags });
