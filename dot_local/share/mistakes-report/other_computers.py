@@ -35,6 +35,7 @@ def rows(c):
             ("Scheduled runs", "scheduled runs", each(outcomes) or "0"),
             ("Refused actions", "refused actions", "%d%s" % (sum(refused.values()), ": " + each(refused) if refused else "")),
             ("Small-model checks", "small-model checks", "%d calls, %d refused, $%.2f" % tuple(sum(m[k] for m in models) for k in ("calls", "refused", "usd"))),
+            ("Refused public texts", "public-text checks", "%d" % refused.get("public-text-check", 0)),
             ("Landings", "landings", "%d landed, %d refused" % (c["landed"], c["landings_refused"])),
             ("Failed tool calls", "Claude session files", "%d" % c["failed_tool_calls"])]
 

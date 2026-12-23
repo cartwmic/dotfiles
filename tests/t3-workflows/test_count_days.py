@@ -70,7 +70,8 @@ class CountDays(unittest.TestCase):
         self.log("agent-ops/agent-check.jsonl", {"utc": ago(3), "action": "stop", "rule": "claims", "outcome": "refused", "cost_usd": 0.25}, {"utc": ago(2), "action": "stop", "rule": "claims", "outcome": "pass", "cost_usd": 0.5},
                  {"utc": ago(2), "action": "stop", "rule": "claims", "outcome": "skipped-no-numbers"}, {"utc": ago(2), "action": "triage", "outcome": "info", "cost_usd": None})
         self.log("agent-ops/workflows.jsonl", {"utc": ago(3), "workflow": "job-a", "action": "scheduled-run", "outcome": "turn-failed", "detail": SECRET}, {"utc": ago(2), "workflow": "job-a", "action": "scheduled-run", "outcome": "healthy"},
-                 {"utc": ago(2), "workflow": "job-b", "action": "scheduled-run", "outcome": "skipped-disabled"}, {"utc": ago(2), "workflow": "job-c", "action": "other", "outcome": "healthy"})
+                 {"utc": ago(2), "workflow": "job-b", "action": "scheduled-run", "outcome": "skipped-disabled"}, {"utc": ago(2), "workflow": "job-c", "action": "other", "outcome": "healthy"},
+                 *({"utc": ago(2), "workflow": "job-d", "action": "scheduled-run", "outcome": o} for o in ("thread-saved", "flagged", "flag-answered:ack")))
         self.log("coordinator/actions.jsonl", {"ts": ago(3), "action": "land", "stage": "result", "outcome": "merged"}, {"ts": ago(3), "action": "land", "stage": "result", "outcome": "refused", "reason": SECRET},
                  {"ts": ago(3), "action": "land", "stage": "merge", "outcome": "refused"}, {"ts": ago(2), "action": "owner-override", "stage": "result", "outcome": "approved"})
         self.log("public-text-check/log.jsonl", {"utc": ago(3), "outcome": "refused"}, {"utc": ago(3), "outcome": "pass"})
@@ -80,7 +81,7 @@ class CountDays(unittest.TestCase):
         out = self.count()
         self.assertEqual(out["refused"], {"merge": 2, "launch": 1, "public-text-check": 1})
         self.assertEqual(out["small_models"], {"claims": {"calls": 2, "refused": 1, "usd": 0.75}, "watchdog-triage": {"calls": 1, "refused": 0, "usd": 0}})
-        self.assertEqual(out["scheduled"], {"job-a": {"turn-failed": 1, "healthy": 1}})
+        self.assertEqual(out["scheduled"], {"job-a": {"turn-failed": 1, "healthy": 1}, "job-d": {"flagged": 1}})
         self.assertEqual((out["landed"], out["landings_refused"]), (2, 1))
         self.assertEqual(out["t3_runs"], {"seat-lead": {"completed": 1, "failed": 2}, "pi": {"completed": 1}})
         self.assertEqual(out["failed_tool_calls"], 2)

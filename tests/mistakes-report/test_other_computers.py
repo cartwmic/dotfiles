@@ -39,8 +39,8 @@ class Tables(unittest.TestCase):
 
     def test_a_number_that_was_not_counted_is_never_a_zero(self):
         gone = dict(refused={}, small_models={}, landed=0, landings_refused=0, t3_runs={}, failed_tool_calls=0)
-        page = words(mr.other_computers.render([computer(**gone, missing=["refused actions", "small-model checks", "landings", "Claude session files"], failed={"T3 runs": "DatabaseError"})]))
-        for said in ("T3 runs could not be read (DatabaseError)", "Refused actions no such log there", "Small-model checks no such log there", "Landings no such log there", "Failed tool calls no such log there"):
+        page = words(mr.other_computers.render([computer(**gone, missing=["refused actions", "small-model checks", "public-text checks", "landings", "Claude session files"], failed={"T3 runs": "DatabaseError"})]))
+        for said in ("T3 runs could not be read (DatabaseError)", "Refused actions no such log there", "Small-model checks no such log there", "Refused public texts no such log there", "Landings no such log there", "Failed tool calls no such log there"):
             self.assertIn(said, page)
         half = counts()["logs"]
         half["landings"] = {"rows": 8, "last": "", "skipped": 2}

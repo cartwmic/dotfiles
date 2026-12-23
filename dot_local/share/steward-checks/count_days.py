@@ -56,7 +56,8 @@ def check(r):
 
 
 def job(r):
-    if text(r, "action") == "scheduled-run" and not text(r, "outcome").startswith("skipped-"):
+    # A run writes one row for its result; the rows for a saved thread and for the answer to its card are not runs.
+    if text(r, "action") == "scheduled-run" and not text(r, "outcome").startswith(("skipped-", "flag-", "thread-saved")):
         scheduled[name(r.get("workflow"))][name(r.get("outcome"))] += 1
 
 

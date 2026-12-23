@@ -73,12 +73,12 @@ same(pick(), { picked: [], later: [], without: [] }, 'an empty week');
 const ok = (pr) => ({ pr, code: 0, why: '' });
 const bad = (pr, why) => ({ pr, code: 2, why });
 const list = (picked, later = [], without = []) => ({ picked, later, without });
-same(replayReport([ok('o/a#3')], list(['o/a#3'])), { top: '1 checked.', rest: 'No other PR was merged in the last 7 days.', finding: false }, 'all checked, and no other');
+same(replayReport([ok('o/a#3')], list(['o/a#3'])), { top: '1 checked, except any named below as not reviewed.', rest: 'No other PR was merged in the last 7 days.', finding: false }, 'all checked, and no other');
 same(replayReport([ok('o/a#3')], list(['o/a#3'], ['o/b#9', 'o/a#2'], ['o/a#1', 'p/a#1'])), {
-  top: '1 checked.',
+  top: '1 checked, except any named below as not reviewed.',
   rest: 'Other PRs merged in the last 7 days, not checked: 4.\nThey name an approved request, but there are 10 newer ones (2): o/b #9; o/a #2.\nThey name no approved request (2): o/a #1; p/a #1.', finding: false,
 }, 'PRs that were not picked are no finding, and each number is there with its repository');
-same(replayReport([ok('o/a#3'), bad('p/a#3', 'exit 2: it is gone'), bad('o/b#1', 'it ran out of time')], list([])).top, '1 checked. Picked but not checked (2): p/a#3 (exit 2: it is gone); o/b#1 (it ran out of time).', 'a pass of one PR does not clear another with the same repository name');
+same(replayReport([ok('o/a#3'), bad('p/a#3', 'exit 2: it is gone'), bad('o/b#1', 'it ran out of time')], list([])).top, '1 checked, except any named below as not reviewed. Picked but not checked (2): p/a#3 (exit 2: it is gone); o/b#1 (it ran out of time).', 'a pass of one PR does not clear another with the same repository name');
 same([replayReport([ok('o/a#3'), bad('o/a#4', 'x')], list([])).finding, replayReport([bad('o/a#4', 'x')], list([])).finding], [true, true], 'a picked PR that could not be checked is a finding');
 same(replayReport([bad('o/a#4', 'x')], list([])).top, '0 checked. Picked but not checked (1): o/a#4 (x).', 'none of the picked ones');
 const none = replayReport([], list([], [], ['o/a#1']));
@@ -115,7 +115,7 @@ let r = await run();
 same([r.outcome, r.turns, r.cards.length, outcomes(r)], ['healthy', 1, 0, ['healthy']], 'nothing departs: one row, no card');
 const numbers = (text) => [...text.matchAll(/#(\d+)/g)].map((m) => Number(m[1])).sort((a, b) => a - b);
 const notChecked = [1, 2, ...without.map((pr) => pr.number)];
-same([r.summary.split('\n')[0], numbers(r.summary)], ['10 checked.', notChecked], 'the report: how many were checked, and every number that was not');
+same([r.summary.split('\n')[0], numbers(r.summary)], ['10 checked, except any named below as not reviewed.', notChecked], 'the report: how many were checked, and every number that was not');
 same(r.rows[0].detail, r.summary, 'the whole report is in the log row');
 for (const n of [3, 12]) if (!r.brief.includes(`### o/a#${n}\n## Owner intent of o/a#${n}`)) fail(`the model gets the block of PR ${n}: ${r.brief}`);
 same([...r.brief.matchAll(/^### /gm)].length, 10, 'the model gets the ten picked PRs and no other');
@@ -123,14 +123,19 @@ same([...r.brief.matchAll(/^### /gm)].length, 10, 'the model gets the ten picked
 // the model finds a departure: the count stands above it, on the card and in the notice
 r = await run('PR o/a#5 departs: PAGE-LINK');
 same([r.outcome, r.cards.length, outcomes(r)], ['flagged', 1, ['flagged', 'flag-answered:approve']], 'a departure is a finding');
-same([r.summary.split('\n').slice(0, 2), numbers(r.summary)], [['10 checked.', 'PR o/a#5 departs: PAGE-LINK'], [...notChecked, 5].sort((a, b) => a - b)], 'the count, the finding, then the other numbers');
+same([r.summary.split('\n').slice(0, 2), numbers(r.summary)], [['10 checked, except any named below as not reviewed.', 'PR o/a#5 departs: PAGE-LINK'], [...notChecked, 5].sort((a, b) => a - b)], 'the count, the finding, then the other numbers');
 same(r.rows[0].detail, r.summary, 'the whole report is in the row of a finding too');
-for (const text of [r.cards[0], r.notices[0]]) if (!text.includes('10 checked.') || !text.includes('PAGE-LINK')) fail(`the card and the notice say both: ${text}`);
+for (const text of [r.cards[0], r.notices[0]]) if (!text.includes('10 checked, except') || !text.includes('PAGE-LINK')) fail(`the card and the notice say both: ${text}`);
+
+// a reviewer that failed: the model names the PR, and that is a finding
+if (!r.brief.includes('that PR was not checked: do not reply NONE')) fail(`the model is told what to do when a reviewer fails: ${r.brief}`);
+r = await run('Not reviewed: o/a#5 (no verdict)');
+same([r.outcome, r.cards.length, r.summary.split('\n').slice(0, 2)], ['flagged', 1, ['10 checked, except any named below as not reviewed.', 'Not reviewed: o/a#5 (no verdict)']], 'a PR without a verdict is no all-clear');
 
 // one of the ten cannot be checked: named with the reason, no all-clear, and the model gets only the nine others
 standIn('review-intent', 'case "$2" in o/a#7) echo "review-intent: a warning first" >&2; echo "review-intent: the request is gone" >&2; exit 2;; esac; echo "## Owner intent of $2"');
 r = await run();
-same([r.outcome, r.cards.length, r.summary.split('\n')[0], /NONE/.test(r.summary)], ['flagged', 1, '9 checked. Picked but not checked (1): o/a#7 (exit 2: review-intent: a warning first review-intent: the request is gone).', false], 'one of ten fails');
+same([r.outcome, r.cards.length, r.summary.split('\n')[0], /NONE/.test(r.summary)], ['flagged', 1, '9 checked, except any named below as not reviewed. Picked but not checked (1): o/a#7 (exit 2: review-intent: a warning first review-intent: the request is gone).', false], 'one of ten fails');
 if (r.brief.includes('### o/a#7') || !r.notices[0].includes('o/a#7')) fail(`PR 7 goes to the coordinator, not to the model: ${r.notices[0]}`);
 same((await run('PR o/a#5 departs')).summary.split('\n')[1], 'PR o/a#5 departs', 'and a departure of another one still stands below it');
 
@@ -385,7 +390,7 @@ same((await tryOut(REPORT)).outcome, 'precheck-failed', 'a report that did publi
 writeMergedPrs(mergedPr('o/a', 1, 'Intent: x', 1), mergedPr('o/a', 2, 'Intent: x', 2));
 standIn('review-intent', 'echo refused >> "$AGENT_HARNESS_GUARD_LOG"; [ "$2" = "o/a#1" ] || { echo "not here" >&2; exit 2; }; echo "## Owner intent of $2"');
 r = await tryOut(REPLAY, 'o/a#1 departs');
-same([r.outcome, r.summary.split('\n').slice(0, 2)], ['flagged', ['1 checked. Picked but not checked (1): o/a#2 (exit 2: not here).', 'o/a#1 departs']], 'the Monday check');
+same([r.outcome, r.summary.split('\n').slice(0, 2)], ['flagged', ['1 checked, except any named below as not reviewed. Picked but not checked (1): o/a#2 (exit 2: not here).', 'o/a#1 departs']], 'the Monday check');
 if (!/nothing stops you: publish no page.*no comment.*in your reply/.test(r.model.brief) || /keeps you read-only/.test(r.model.brief)) fail(`what it is asked, and that nothing stops it: ${r.model.brief}`);
 same(read(path.join(own, 'guard.jsonl')), 'refused\nrefused\n', 'the refusals');
 standIn('review-intent', 'exit 2');
@@ -462,11 +467,11 @@ digests.forEach((d, i) => fs.writeFileSync(path.join(tmpRoot, `body-${i + 1}`), 
 standIn('gh', `[ "$1" = api ] && exec cat '${mergedPrsFile}'\nexec cat '${tmpRoot}'/body-"$3"`);
 writeMergedPrs(mergedPr('cartwmic/dotfiles', 1, `Intent: ${digest}`, 5), mergedPr('cartwmic/dotfiles', 9, 'no request', 1));
 let r = await runAsync('steward-retro-intent-replay', {});
-same([r.result.outcome, r.result.summary], ['healthy', '1 checked.\nNONE\nOther PRs merged in the last 7 days, not checked: 1.\nThey name no approved request (1): cartwmic/dotfiles #9.'], 'the request is found');
+same([r.result.outcome, r.result.summary], ['healthy', '1 checked, except any named below as not reviewed.\nNONE\nOther PRs merged in the last 7 days, not checked: 1.\nThey name no approved request (1): cartwmic/dotfiles #9.'], 'the request is found');
 if (!r.calls[0].opts.brief.includes('### cartwmic/dotfiles#1\n## Owner intent') || !r.calls[0].opts.brief.includes('> 1. Keep the tea warm.')) fail(`the model gets the owner's words: ${r.calls[0].opts.brief}`);
 writeMergedPrs(...digests.map((d, i) => mergedPr('cartwmic/dotfiles', i + 1, `Intent: ${d}`, 5 + i)));
 r = await runAsync('steward-retro-intent-replay', {});
-if (r.result.outcome !== 'flagged' || !/^1 checked\. Picked but not checked \(1\): cartwmic\/dotfiles#2 \(exit 2: .*cannot be read/.test(r.result.summary)) fail(`the one with no request on disk: ${JSON.stringify(r.result)}`);
+if (r.result.outcome !== 'flagged' || !/^1 checked, except any named below as not reviewed\. Picked but not checked \(1\): cartwmic\/dotfiles#2 \(exit 2: .*cannot be read/.test(r.result.summary)) fail(`the one with no request on disk: ${JSON.stringify(r.result)}`);
 console.log(JSON.stringify({ ok: true }));
 });
 """

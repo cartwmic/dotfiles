@@ -205,7 +205,7 @@ function numbersByRepo(names: string[]): string {
 // `unlisted`: how many merged PRs GitHub counted and did not list (its search stops at 1000).
 export function replayReport(checks: ReplayCheck[], { later, without }: ReplayList, unlisted = 0): RunReport {
   const bad = checks.filter((check) => check.code !== 0);
-  const top = checks.length === 0 ? "0 checked: no PR merged in the last 7 days names an approved request." : `${checks.length - bad.length} checked.${bad.length ? ` Picked but not checked (${bad.length}): ${bad.map((check) => `${check.pr} (${check.why})`).join("; ")}.` : ""}`;
+  const top = checks.length === 0 ? "0 checked: no PR merged in the last 7 days names an approved request." : `${checks.length - bad.length} checked${bad.length < checks.length ? ", except any named below as not reviewed" : ""}.${bad.length ? ` Picked but not checked (${bad.length}): ${bad.map((check) => `${check.pr} (${check.why})`).join("; ")}.` : ""}`;
   const others = later.length + without.length;
   const rest = [
     others ? `Other PRs merged in the last 7 days, not checked: ${others}.` : "No other PR was merged in the last 7 days.",
@@ -532,7 +532,7 @@ const STEWARDS: StewardSpec[] = [
     tryOut: true,
     task:
       "Weekly intent replay (Mondays): find merged PRs that depart from what the owner approved. This workflow has picked the PRs and run `review-intent` on each; the check output below has each PR with its Owner intent block. Do not pick other PRs, and do not run `review-intent` yourself. " +
-      "For each PR in the check output, run one fresh Opus reviewer on its merged head against its block. " +
+      "For each PR in the check output, run one fresh Opus reviewer on its merged head against its block. If a reviewer gives no verdict, run one more. If that one gives none either, that PR was not checked: do not reply NONE, and write a line `Not reviewed: <PR link> (<why>)`. " +
       "This workflow adds to your reply how many PRs were checked and the numbers of all that were not: do not write that yourself. " +
       "Publish one page of the departures on shartifacts, each with its PR link, and put the page link in your reply. " +
       `${PUBLISH_PAGE_RULE} Reply NONE, and publish no page, if no PR departs from its intent.`,
