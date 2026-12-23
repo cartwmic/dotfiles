@@ -10,6 +10,8 @@ export type Finding = {
   id: string; round: number; reviewer: string; key: string; where: string; breaks: string; serious: boolean;
   // What somebody does in normal use so that it occurs. Findings from before this field, and those the tool adds, have none.
   happens?: string;
+  // The version before the change does just the same. It is reported, but it does not hold this change up.
+  already?: boolean;
 };
 // `skipped` holds the keys it gave no row for, also after it was asked again. With any, it has not finished.
 export type Reviewed = {
@@ -137,7 +139,7 @@ export function addReview(record: ReviewRecord, number: number, result: Reviewed
   const copy = (old: Found, item: Found) => same(old, item) || record.findings.some(named => named.id === item.key && same(old, named));
   const added = found.filter(item => !madeUp(item))
     .map(item => ({ ...item, serious: item.serious !== false || record.findings.some(old => (old.serious || record.marks[old.id]?.card) && copy(old, item)) }))
-    .filter(item => !mine.some(old => same(old, item) && old.serious === item.serious));
+    .filter(item => !mine.some(old => same(old, item) && old.serious === item.serious && !!old.already === !!item.already));
   const next = {
     ...record,
     rounds: record.rounds.with(number - 1, { ...round, reviewers: [...round.reviewers.filter(item => item !== before), entry] }),
@@ -158,7 +160,7 @@ export function addMark(record: ReviewRecord, id: string, mark: Omit<Mark, "roun
   const asked = record.marks[id]?.card;
   if (asked && !mark.card && mark.mark !== "fixed") throw Error("The owner was asked about " + id + ". Mark it fixed, or add --owner to ask again");
   // A follow-up leaves a real risk in place. Declined says the risk is not real, and the owner reads that after the merge.
-  if (finding.serious && !mark.card && mark.mark === "follow-up") {
+  if (finding.serious && !finding.already && !mark.card && mark.mark === "follow-up") {
     throw Error("The reviewer called " + id + " serious. Add --owner to leave it for a follow-up, so the owner sees the risk before the merge");
   }
   return putMark(record, id, mark);
@@ -169,10 +171,10 @@ function putMark(record: ReviewRecord, id: string, mark: Omit<Mark, "round">): R
   return { ...record, marks: { ...record.marks, [id]: { ...mark, card: mark.card || record.marks[id]?.card || "", round: record.rounds.length } } };
 }
 
-// A small finding stops nothing. One the owner was asked about is not small, nor is work that does not fit the request:
-// on personal work review.ts calls that not serious, but no reviewer said so.
-export function needsAnswer({ serious, key }: Finding, mark?: Mark): boolean {
-  return serious || key === "fits" || !!mark?.card;
+// A small finding stops nothing, nor does a fault that was already there. One the owner was asked about does, and so does work
+// that does not fit the request: on personal work review.ts calls that not serious, but no reviewer said so.
+export function needsAnswer({ serious, key, already }: Finding, mark?: Mark): boolean {
+  return (serious && !already) || key === "fits" || !!mark?.card;
 }
 
 // Every reason the review is not complete for this head. What the reviewers thought of the work is not one.
@@ -251,15 +253,20 @@ export function withMark({ pr, findings, marks }: ReviewRecord, mark?: Marking) 
   return findings.filter(({ id }) => marks[id]?.mark === mark).map(finding => ({ ...finding, pr, reason: marks[finding.id]?.reason }));
 }
 
+// What a reviewer said of a finding, for a list.
+export function noted({ serious, already }: Pick<Finding, "serious" | "already">): string {
+  return [serious && "serious", already && "already so before"].filter(Boolean).join(", ");
+}
+
 // What the Coordinator reads after the merge: every finding that was not fixed, all serious ones first.
-// The owner reads only the serious ones that were declined or that nobody marked.
+// The owner reads only the serious ones of this change that were declined or that nobody marked. The Coordinator finds somebody for an old one.
 export function leftOpen(records: ReviewRecord[], toOwner = false): string[] {
   const titles: [string, Marking?][] = [["Findings left as they are:", "declined"], ["Findings for a follow-up:", "follow-up"], ["Findings nobody marked:"]];
   return titles.flatMap(([title, mark]) => records.flatMap(record => withMark(record, mark)).map(finding => ({ ...finding, mark, title })))
-    .filter(({ serious, mark }) => !toOwner || (serious && mark !== "follow-up"))
+    .filter(({ serious, already, mark }) => !toOwner || (serious && !already && mark !== "follow-up"))
     .toSorted((a, b) => Number(b.serious) - Number(a.serious))
-    .flatMap(({ title, pr, serious, breaks, reason }, i, all) => [...(all[i - 1]?.title === title ? [] : [title]),
-      "#" + pr + (serious ? " (serious)" : "") + ": " + breaks + (reason ? " (" + reason + ")" : "")]);
+    .flatMap(({ title, pr, serious, already, breaks, reason }, i, all) => [...(all[i - 1]?.title === title ? [] : [title]),
+      "#" + pr + (serious || already ? " (" + noted({ serious, already }) + ")" : "") + ": " + breaks + (reason ? " (" + reason + ")" : "")]);
 }
 
 // Antigravity reports the selected effort as a suffix on Gemini model IDs.

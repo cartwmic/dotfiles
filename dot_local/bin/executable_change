@@ -190,7 +190,7 @@ function review() {
 async function settle() {
   const repo = here();
   const { loadSeatModels } = require(root + "/seats/load-seat-models.ts");
-  const { addMark, markQuestion, needsAnswer, openReasons } = require(root + "/change/review.ts");
+  const { addMark, markQuestion, needsAnswer, noted, openReasons } = require(root + "/change/review.ts");
   const { landIo, readRecord } = require(root + "/workflow_clients/land-io.ts");
   // Load before anything is saved, so a refusal in the log always means nothing changed.
   const { reviewers } = loadSeatModels();
@@ -219,7 +219,7 @@ async function settle() {
   } else {
     for (const item of record.findings) {
       const given = record.marks[item.id];
-      console.log([item.id, given ? given.mark + (given.reason ? " (" + given.reason + ")" : "") : needsAnswer(item) ? "NOT MARKED" : "no mark needed", ...(item.serious ? ["serious"] : []),
+      console.log([item.id, given ? given.mark + (given.reason ? " (" + given.reason + ")" : "") : needsAnswer(item) ? "NOT MARKED" : "no mark needed", noted(item),
         ...(given?.card ? ["owner card " + given.card] : []), item.key, item.where, item.breaks,
         item.happens && "occurs when: " + item.happens].filter(Boolean).join(" | "));
     }
