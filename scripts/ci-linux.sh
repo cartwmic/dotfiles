@@ -608,6 +608,7 @@ python3 scripts/ci-par.py \
   tests/decisions-scan \
   tests/plan-record \
   tests/recap-proof \
+  tests/role-cost \
   tests/codex-merge \
   tests/stop-running-jobs \
   tests/pi-agents-render \
