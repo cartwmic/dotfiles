@@ -5,7 +5,7 @@
 # steward-obligations and, since 2026-12-23, the three look-back jobs (steward-retro, steward-retro-mistakes-report, steward-retro-intent-replay). watchdog-hourly runs on both machines, because the plane-sync log and each
 # machine's own T3 links are read where they are written. The user timers (qmd-refresh, plane-sync, mac-backup, mac-backup-restore-check, agent-events, main-audit, check-files) need systemd, which the pod has not, so they stay on omarchy.
 # Michael approved the stewards on 2026-12-02 (token-efficiency on 2026-12-03); each runs on its own durable T3 thread. The alert steward folded into homelab-steward; the budget and homelab stewards run as their own pods (the budget steward's two scheduled tasks are the rows budget-steward-daily-pass and budget-steward-weekly-report; decision page: shartifacts 131bfdb42214f76340a3cc3e).
-# The rows with approved_at 2026-12-04 and "Phase 4 Intent" are the sub-schedules of the legacy x-list, token-efficiency, retro and board leads, ported to the pod under the Phase 4 Intent
+# The rows with approved_at 2026-12-04 and "Phase 4 Intent" are the sub-schedules of the legacy token-efficiency, retro and board leads, ported to the pod under the Phase 4 Intent
 # (shartifacts ca78dc4c37b773e42e416476) Michael approved, with link-renew-daily, which replaces the coordinator's lead-renew.
 # The qmd-refresh timer's ExecCondition (qmd_refresh_check.py enabled) reads its `enabled:` and `hosts:` here: `enabled: false` skips every run at once, no apply.
 # `plane-sync` is a systemd user timer, not a T3 workflow: no model runs (docs/plane-sync.md). Its `plane-sync all --scheduled` reads this row on every start.
@@ -21,14 +21,6 @@ look_back_computers:
   - {"id": "b02c9d78-14e1-42cf-8bdf-6212a10bb917", "name": "homelab-steward", "folder": "/home/agent/.t3/scratch"}
   - {"id": "03a02725-381c-482f-8342-759723cd7110", "name": "spotify-steward", "folder": "/home/agent/spotify-steward"}
 schedules:
-  steward-x-list:
-    kind: t3-workflow
-    schedule: "daily 06:00"
-    enabled: false
-    hosts: [agent-host]
-    approved_by: michael
-    approved_at: "2026-12-02"
-    notes: "Daily X list scan for blocklist and bot-phrase candidates (read-only)."
   steward-token-efficiency:
     kind: t3-workflow
     schedule: "daily 08:00"
@@ -53,14 +45,6 @@ schedules:
     approved_by: michael
     approved_at: "2026-12-02"
     notes: "Daily GitHub and Plane board hygiene and stale PR/issue check (read-only)."
-  steward-x-list-audit:
-    kind: t3-workflow
-    schedule: "daily 12:00"
-    enabled: false
-    hosts: [agent-host]
-    approved_by: "michael (Phase 4 Intent, shartifacts ca78dc4c37b773e42e416476)"
-    approved_at: "2026-12-04"
-    notes: "Sunday X blocklist audit: runs on Sundays only (the other days log a skip), read-only."
   steward-token-burn-rate:
     kind: t3-workflow
     schedule: "every 30 minutes"

@@ -3,25 +3,6 @@
   "note": "One row per durable agent (a thread or a pod): host, brain, triggers with schedule and approval row, seat, owner repo, and (for Kubernetes stewards) workload. Checked by scripts/check-agents-register.py against stewards.ts, schedule-approvals.yaml, seats.json, the coordinator lead types and the homelab k8s steward manifests (pinned copies in tests/agents-register/pinned-sources.json; AGENTS_REGISTER_LIVE=1 checks the real repos). keeper:<type>/<schedule id> is the lead-type-file identity, not the live job id (ids are lead-<ledger id>-<schedule id>). The register records; it changes no schedule or approval row.",
   "agents": [
     {
-      "name": "steward-x-list",
-      "host": "agent-host",
-      "brain": "thread:steward-x-list",
-      "seat": "scout",
-      "owner_repo": "cartwmic/dotfiles",
-      "triggers": [
-        {
-          "trigger": "workflow:steward-x-list",
-          "schedule": "daily 06:00",
-          "approval_row": "steward-x-list"
-        },
-        {
-          "trigger": "workflow:steward-x-list-audit",
-          "schedule": "daily 12:00",
-          "approval_row": "steward-x-list-audit"
-        }
-      ]
-    },
-    {
       "name": "steward-token-efficiency",
       "host": "agent-host",
       "brain": "thread:steward-token-efficiency",
@@ -178,31 +159,6 @@
       ],
       "lead_types": [
         "retro"
-      ],
-      "note": "Suspected overlap (F-7) with the workflow rows; unchanged, so the later check can flag it."
-    },
-    {
-      "name": "lead-x-list",
-      "host": "agent-host",
-      "brain": "thread:lead-x-list",
-      "seat": "lead",
-      "owner_repo": "cartwmic/coordinator",
-      "triggers": [
-        {
-          "trigger": "keeper:x-list/daily",
-          "schedule": "cron 0 6 * * * America/Los_Angeles",
-          "approval_row": "none",
-          "note": "ledger-approved, no schedule-approvals.yaml row (F-3)"
-        },
-        {
-          "trigger": "keeper:x-list/audit",
-          "schedule": "cron 0 12 * * 0 America/Los_Angeles",
-          "approval_row": "none",
-          "note": "ledger-approved, no schedule-approvals.yaml row (F-3)"
-        }
-      ],
-      "lead_types": [
-        "x-list"
       ],
       "note": "Suspected overlap (F-7) with the workflow rows; unchanged, so the later check can flag it."
     },

@@ -38,8 +38,6 @@ EXPECTED_FILES = (
 
 # name -> the trigger it registers (daily(time, options) as the stand-in prints it)
 EXPECTED_STEWARDS = {
-    "steward-x-list": {"kind": "daily", "t": "06:00"},
-    "steward-x-list-audit": {"kind": "daily", "t": "12:00"},
     "steward-token-efficiency": {"kind": "daily", "t": "08:00"},
     "steward-token-burn-rate": {"kind": "every", "i": "30 minutes"},
     "steward-board-grooming": {"kind": "daily", "t": "07:00"},
@@ -89,9 +87,7 @@ const tmpCfg = path.join(tmpRoot, 'cfg');
 const tmpState = path.join(tmpRoot, 'state');
 fs.mkdirSync(path.join(tmpCfg, 'agent-harness'), { recursive: true });
 fs.mkdirSync(tmpState, { recursive: true });
-// steward-x-list and steward-x-list-audit ship switched off (2026-12-23), and many scenarios drive the shared steward code through them: the copy the runs read turns those two on.
-const runtimeApprovalsPath = path.join(tmpRoot, 'approvals-for-runs.yaml');
-fs.writeFileSync(runtimeApprovalsPath, fs.readFileSync(approvalsPath, 'utf8').replace(/(\n  steward-x-list(?:-audit)?:\n(?:    .*\n)*?    enabled: )false/g, '$1true'));
+const runtimeApprovalsPath = approvalsPath;
 fs.copyFileSync(runtimeApprovalsPath, path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml'));
 process.env.XDG_CONFIG_HOME = tmpCfg;
 process.env.XDG_STATE_HOME = tmpState;
@@ -2384,7 +2380,7 @@ fs.writeFileSync(t3EnvListFile, '[]');
 // 11. Missed wakes: an approved workflow on this host with no row for longer than its period plus slack. The watchdog's own rows (and the missed one's absence) are the evidence.
 const alertedFile = path.join(opsDir, 'watchdog-alerted.json');
 const seenLongAgo = (names, msAgo) => fs.writeFileSync(alertedFile, JSON.stringify({ plane: {}, planeStale: '', wake: {}, link: {}, seen: Object.fromEntries(names.map((n) => [n, iso(msAgo)])) }));
-const everyWake = ['steward-x-list', 'steward-x-list-audit', 'steward-token-efficiency', 'steward-token-burn-rate', 'steward-board-grooming', 'steward-board-gaps', 'link-renew-daily', WD];
+const everyWake = ['steward-token-efficiency', 'steward-token-burn-rate', 'steward-board-grooming', 'steward-board-gaps', 'link-renew-daily', WD];
 const onTime = (msAgo = 1000) => everyWake.map((workflow) => ({ utc: iso(msAgo), workflow, action: 'scheduled-run', outcome: 'precheck-quiet' }));
 process.env.STEWARD_HOSTNAME = 'agent-host';
 // every approved schedule logged recently: quiet
@@ -2407,11 +2403,11 @@ same(JSON.parse(fs.readFileSync(triageInput, 'utf8')).missedWakes, 1, 'missed wa
 same((await runAsync(WD, {})).result.outcome, 'healthy', 'the same miss does not alert twice');
 // a daily workflow whose last row is 27 hours old: missed (limit is 26 hours); 25 hours old: on time
 reset();
-writeJsonl(wfLog, onTime().map((r) => (r.workflow === 'steward-x-list' ? { ...r, utc: iso(27 * HOUR) } : r)));
+writeJsonl(wfLog, onTime().map((r) => (r.workflow === 'steward-board-grooming' ? { ...r, utc: iso(27 * HOUR) } : r)));
 neverHealthy('a daily steward silent for 27 hours', await runAsync(WD, {}));
-if (!scans()[0].detail.includes('missed wake: steward-x-list')) fail(`daily miss detail: ${scans()[0].detail}`);
+if (!scans()[0].detail.includes('missed wake: steward-board-grooming')) fail(`daily miss detail: ${scans()[0].detail}`);
 reset();
-writeJsonl(wfLog, onTime().map((r) => (r.workflow === 'steward-x-list' ? { ...r, utc: iso(25 * HOUR) } : r)));
+writeJsonl(wfLog, onTime().map((r) => (r.workflow === 'steward-board-grooming' ? { ...r, utc: iso(25 * HOUR) } : r)));
 same((await runAsync(WD, {})).result.outcome, 'healthy', 'a daily steward 25 hours since its last row is on time');
 // an every-30-minutes steward: 40 minutes is fine, 50 is a miss (limit 45)
 reset();
