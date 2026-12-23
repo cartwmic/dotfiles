@@ -164,8 +164,8 @@ class CommandTest(ScratchFile):
         self.assertEqual(lines[0].split(), ["seat", "model", "effort", "instance", "harness"])
         self.assertEqual(len(lines), 1 + len(SEATS) + 2)
         rows = {line.split()[0]: line.split() for line in lines[1:]}
-        self.assertEqual(rows["coordinator"], ["coordinator", "claude-opus-5-6", "high", "coordinator", "claude-code"])
-        self.assertEqual(rows["main"], ["main", "claude-opus-5-6", "high", "claudeAgent", "claude-code"])
+        self.assertEqual(rows["coordinator"], ["coordinator", "claude-opus-5-5", "medium", "coordinator", "claude-code"])
+        self.assertEqual(rows["main"], ["main", "gemini-4-neon", "medium", "antigravity", "antigravity"])
         self.assertEqual(rows["reviewers.neon"], ["reviewers.neon", "gemini-4-neon", "medium", "antigravity", "antigravity"])
 
     def test_an_entry_without_its_harness_effort_option_is_refused_by_show_and_get(self):
@@ -182,8 +182,8 @@ class CommandTest(ScratchFile):
     def test_get_prints_key_value_lines_and_json_prints_the_files_own_object(self):
         r = run_cli(["get", "coordinator"], self.file)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stdout.splitlines(), ["model=claude-opus-5-6", "effort=high", "instance=coordinator", "harness=claude-code",
-                                                 "label=Opus 5.6 high (via Claude Code)"])
+        self.assertEqual(r.stdout.splitlines(), ["model=claude-opus-5-5", "effort=medium", "instance=coordinator", "harness=claude-code",
+                                                 "label=Opus 5.5 medium (via Claude Code)"])
         r = run_cli(["get", "coordinator", "--json"], self.file)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(json.loads(r.stdout), load_fixture()["coordinator"])
@@ -217,8 +217,8 @@ class CommandTest(ScratchFile):
     def test_set_without_a_label_is_refused_when_the_model_effort_or_instance_would_change_and_writes_nothing(self):
         before = self.file.read_bytes()
         for args in (["--model", "claude-opus-5-5", "--instance", "seat-lead", "--effort", "high"],    # model changes
-                     ["--model", "claude-opus-5-6", "--instance", "seat-lead", "--effort", "xhigh"],  # effort changes
-                     ["--model", "claude-opus-5-6", "--instance", "seat-builder", "--effort", "high"]):  # instance changes
+                     ["--model", "claude-sonnet-5-5", "--instance", "seat-lead", "--effort", "xhigh"],  # effort changes
+                     ["--model", "claude-sonnet-5-5", "--instance", "seat-builder", "--effort", "high"]):  # instance changes
             with self.subTest(args):
                 r = run_cli(["set", "lead"] + args, self.file)
                 self.assertEqual(r.returncode, 1, r.stdout)
@@ -226,7 +226,7 @@ class CommandTest(ScratchFile):
                 self.assertEqual(self.file.read_bytes(), before)
 
     def test_set_without_a_label_is_fine_when_nothing_changes(self):
-        r = run_cli(["set", "lead", "--model", "claude-opus-5-6", "--instance", "seat-lead", "--effort", "high"], self.file)
+        r = run_cli(["set", "lead", "--model", "claude-sonnet-5-5", "--instance", "seat-lead", "--effort", "high"], self.file)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(json.loads(self.file.read_text())["lead"], load_fixture()["lead"])
 
@@ -305,7 +305,7 @@ class CommandTest(ScratchFile):
         shutil.copy(FIXTURE, home / ".config/agent-harness/seat-models.json")
         r = run_cli(["show"], path=None, home=home)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("claude-opus-5-6", r.stdout)
+        self.assertIn("claude-opus-5-5", r.stdout)
         r = run_cli(["check"], path=None, home=self.dir / "empty-home")
         self.assertEqual(r.returncode, 1)
         self.assertIn(str(self.dir / "empty-home/.config/agent-harness/seat-models.json"), r.stderr)
@@ -332,7 +332,7 @@ class LogTest(ScratchFile):
         self.assertEqual(r.returncode, 0, r.stderr)
         [rec] = self.records()
         self.assertEqual((rec["action"], rec["seat"], rec["outcome"], rec["exit"]), ("set", "lead", "ok", 0))
-        self.assertEqual(rec["from"], {"model": "claude-opus-5-6", "effort": "high", "instance": "seat-lead"})
+        self.assertEqual(rec["from"], {"model": "claude-sonnet-5-5", "effort": "high", "instance": "seat-lead"})
         self.assertEqual(rec["to"], {"model": "claude-opus-5-5", "effort": "medium", "instance": "seat-lead"})
         self.assertTrue(rec["id"] and rec["utc"] and rec["duration_ms"] is not None)
 
@@ -345,7 +345,7 @@ class LogTest(ScratchFile):
         self.assertIn('effort "ultra" is not allowed on claude model claude-opus-5-5', rec["reason"])
         # Test-edit (AGENT-41 run 4, Slice 3): the policy refuses the effort after the table is read, so the record carries the seat's models
         # before the change, as the other refusals do. It used to be none, because the old level check ran before the table was read.
-        self.assertEqual(rec["from"], {"model": "claude-opus-5-6", "effort": "high", "instance": "seat-lead"})
+        self.assertEqual(rec["from"], {"model": "claude-sonnet-5-5", "effort": "high", "instance": "seat-lead"})
         self.assertEqual(rec["to"]["effort"], "ultra")
 
     def test_a_change_the_file_would_fail_on_is_refused_with_the_seats_models_before_it(self):
@@ -354,7 +354,7 @@ class LogTest(ScratchFile):
         [rec] = self.records()
         self.assertEqual(rec["outcome"], "refused")
         self.assertIn("the change is refused", rec["reason"])
-        self.assertEqual(rec["from"]["model"], "claude-opus-5-6")
+        self.assertEqual(rec["from"]["model"], "claude-sonnet-5-5")
 
     def test_undo_adds_a_record_naming_the_two_files_it_swapped(self):
         self.run_logged(["set", "lead", "--model", "claude-opus-5-5", "--instance", "seat-lead", "--effort", "medium", "--label", "Test label"])
@@ -565,7 +565,7 @@ class SharedCorpusTest(ScratchFile):
         cls.policies.cleanup()
 
     NOT_A_ROUTE = "which is not a route (retired, its harness is disabled, or its seat is not listed)"
-    EFFORTS_OPUS = 'effort "ultra" is not allowed on claude model claude-opus-5-6 (allowed: low, medium, high, xhigh, max, ultrathink)'
+    EFFORTS_SONNET = 'effort "ultra" is not allowed on claude model claude-sonnet-5-5 (allowed: low, medium, high, xhigh, max, ultrathink)'
 
     CASES = (
         ("the default table", "off", lambda o: None, None),
@@ -587,16 +587,16 @@ class SharedCorpusTest(ScratchFile):
         ("a dedicated route while codex is off", "off", lambda o: o["lead"].update(instanceId="seat-lead-codex"),
          "lead points to seat-lead-codex, which is not a known instance"),
         ("a wrong effort on a seat", "off", lambda o: o["lead"]["options"].__setitem__(0, {"id": "effort", "value": "ultra"}),
-         "lead " + EFFORTS_OPUS),
+         "lead " + EFFORTS_SONNET),
         ("a wrong effort on a reviewer", "off", lambda o: o["reviewers"][0]["options"].__setitem__(0, {"id": "effort", "value": "ultra"}),
-         "reviewers[0] " + EFFORTS_OPUS),
-        ("Opus 5.6 accepts xhigh", "off", lambda o: o["builder"].update(model="claude-opus-5-6", options=[{"id": "effort", "value": "xhigh"}]), None),
+         'reviewers[0] effort "ultra" is not allowed on claude model claude-opus-5-5 (allowed: low, medium, high, xhigh, max, ultrathink)'),
+        ("Opus 5.6 accepts xhigh", "off", lambda o: o["builder"].update(model="claude-opus-5-6"), None),
         ("Opus 5.6 lists its six efforts", "off",
          lambda o: o["lead"].update(model="claude-opus-5-6", options=[{"id": "effort", "value": "ultra"}]),
          'lead effort "ultra" is not allowed on claude model claude-opus-5-6 (allowed: low, medium, high, xhigh, max, ultrathink)'),
         ("an unlisted Claude model accepts high", "off", lambda o: o["lead"].update(model="claude-opus-5-7-fake"), None),
         ("an alias accepts high", "off", lambda o: o["lead"].update(model="latest"), None),
-        ("an unlisted model rejects xhigh", "off", lambda o: o["builder"].update(model="claude-unlisted-9", options=[{"id": "effort", "value": "xhigh"}]),
+        ("an unlisted model rejects xhigh", "off", lambda o: o["builder"].update(model="claude-unlisted-9"),
          'builder effort "xhigh" is not allowed on claude model claude-unlisted-9 (allowed: low, medium, high, max)'),
         ("an empty override rejects high", "off", lambda o: o["lead"].update(model="claude-haiku-4-5"),
          'lead effort "high" is not allowed on claude model claude-haiku-4-5 (allowed: none)'),
@@ -680,14 +680,12 @@ class SharedCorpusTest(ScratchFile):
         self.assertIn("effort=high", r.stdout.splitlines())
         self.assertIn("harness=codex", r.stdout.splitlines())
 
-    def test_the_seed_reports_main_on_claude_code_and_neon_on_antigravity_with_its_thought_level(self):
-        # Seed regression: the table the chezmoi apply creates runs Main on Claude Code with effort, and the Neon reviewer on Antigravity with thought_level.
-        for seat, harness, effort in (("main", "claude-code", "high"), ("reviewers.neon", "antigravity", "medium")):
-            with self.subTest(seat):
-                r = run_cli(["get", seat], self.file, extra={"SEATS_POLICY_PATH": str(self.paths["off"])})
-                self.assertEqual(r.returncode, 0, r.stderr)
-                self.assertIn("harness=" + harness, r.stdout.splitlines())
-                self.assertIn("effort=" + effort, r.stdout.splitlines())
+    def test_the_seed_main_reports_antigravity_and_its_thought_level(self):
+        # Seed regression: the table the chezmoi apply creates runs Main on Antigravity with thought_level.
+        r = run_cli(["get", "main"], self.file, extra={"SEATS_POLICY_PATH": str(self.paths["off"])})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("harness=antigravity", r.stdout.splitlines())
+        self.assertIn("effort=medium", r.stdout.splitlines())
 
     def test_plain_codex_main_reports_codex_and_its_reasoningEffort_with_codex_off(self):
         # The real plain Codex Main option (hand-made instance `codex`). It does not need the dedicated-route flag. The installed copy of
@@ -829,11 +827,12 @@ class HandMadeAgreementTest(unittest.TestCase):
 
 
 class FixtureModelsTest(unittest.TestCase):
-    """The fixture runs Haiku at xhigh on scout, and the command accepts it."""
+    """The original fixture runs Haiku at xhigh on builder and scout, and the command accepts it."""
 
-    def test_the_fixture_runs_haiku_at_xhigh_on_scout(self):
+    def test_the_fixture_runs_haiku_at_xhigh_on_builder_and_scout(self):
         obj = load_fixture()
-        self.assertEqual((obj["scout"]["model"], obj["scout"]["options"]), ("claude-haiku-5-5", [{"id": "effort", "value": "xhigh"}]))
+        for seat in ("builder", "scout"):
+            self.assertEqual((obj[seat]["model"], obj[seat]["options"]), ("claude-haiku-5-5", [{"id": "effort", "value": "xhigh"}]), seat)
         r = run_cli(["check"], FIXTURE)
         self.assertEqual(r.returncode, 0, r.stderr)
 

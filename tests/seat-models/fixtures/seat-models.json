@@ -1,28 +1,28 @@
 {
   "version": 1,
   "main": {
-    "label": "Opus 5.6 high (via Claude Code)",
-    "instanceId": "claudeAgent",
-    "model": "claude-opus-5-6",
-    "options": [{ "id": "effort", "value": "high" }]
+    "label": "Gemini 4 Neon medium (via Antigravity)",
+    "instanceId": "antigravity",
+    "model": "gemini-4-neon",
+    "options": [{ "id": "thought_level", "value": "medium" }]
   },
   "coordinator": {
-    "label": "Opus 5.6 high (via Claude Code)",
+    "label": "Opus 5.5 medium (via Claude Code)",
     "instanceId": "coordinator",
-    "model": "claude-opus-5-6",
-    "options": [{ "id": "effort", "value": "high" }]
+    "model": "claude-opus-5-5",
+    "options": [{ "id": "effort", "value": "medium" }]
   },
   "lead": {
-    "label": "Opus 5.6 high (via Claude Code)",
+    "label": "Sonnet 5.5 high (via Claude Code)",
     "instanceId": "seat-lead",
-    "model": "claude-opus-5-6",
+    "model": "claude-sonnet-5-5",
     "options": [{ "id": "effort", "value": "high" }]
   },
   "builder": {
-    "label": "Opus 5.6 high (via Claude Code)",
+    "label": "Haiku 5.5 xhigh (via Claude Code)",
     "instanceId": "seat-builder",
-    "model": "claude-opus-5-6",
-    "options": [{ "id": "effort", "value": "high" }]
+    "model": "claude-haiku-5-5",
+    "options": [{ "id": "effort", "value": "xhigh" }]
   },
   "computer": {
     "label": "Sonnet 5.5 high (via Claude Code)",
@@ -39,9 +39,9 @@
   "reviewers": [
     {
       "name": "opus",
-      "label": "Opus 5.6 medium (via Claude Code)",
+      "label": "Opus 5.5 medium (via Claude Code)",
       "instanceId": "seat-reviewer",
-      "model": "claude-opus-5-6",
+      "model": "claude-opus-5-5",
       "options": [{ "id": "effort", "value": "medium" }]
     },
     {
