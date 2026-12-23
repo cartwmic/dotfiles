@@ -7,7 +7,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as timers from "node:timers/promises";
 import { createHash } from "node:crypto";
-import { loadSeatModels, modelOf } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
+import { harnessOfInstance, isLeadJob, loadSeatModels, modelOf } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import { runCommand as runIntentCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import { appendWorkflowRow, makeAskOwner, readThreadId, sendToThread, setThreadModel } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
@@ -166,8 +166,6 @@ interface StewardSpec {
   weekday?: number;
   // Runs only when this workflow has no completed run (healthy, flagged, flag-timeout or flag-answered) in the last N days; otherwise logs `skipped-interval`.
   minDaysSinceLastRun?: number;
-  // Seat from ~/.config/agent-harness/seat-models.json (default "scout"; Monday retro publishing jobs use "lead").
-  seat?: "scout" | "lead";
   // Per-turn timeout string (default "10 minutes"; longer for multi-PR Monday retro jobs).
   timeout?: string;
   precheck?: Precheck;
@@ -381,7 +379,6 @@ const STEWARDS: StewardSpec[] = [
     threadKey: "steward-retro-lead",
     trigger: daily("08:00"),
     weekday: 1,
-    seat: "lead",
     timeout: "60 minutes",
     project: SCRATCH_PROJECT,
     task:
@@ -395,7 +392,6 @@ const STEWARDS: StewardSpec[] = [
     name: "steward-obligations",
     threadKey: "steward-obligations",
     trigger: daily("04:00"),
-    seat: "lead",
     // One audit is 35 to 60 minutes of helper work on a normal day and up to 3 hours on a busy one.
     timeout: "120 minutes",
     project: SCRATCH_PROJECT,
@@ -426,7 +422,7 @@ const STEWARDS: StewardSpec[] = [
     project: SCRATCH_PROJECT,
     task:
       "Daily board hygiene on GitHub and Plane: stale PRs and issues, items with no owner or no next step, and drift between a PR and its issue. Before you list a GitHub issue, or a Plane item that mirrors one, read the issue's GitHub label names; if it is labelled parked, do not list it until the label is removed. " +
-      `Read-only: change nothing. List each item with its link. ${REPLY_RULE}`,
+      `${SCOUT_RULE} If you keep your own notes, as before, save them with the shell in your working folder: you have no file tool. List each item with its link. ${REPLY_RULE}`,
   },
   {
     name: "steward-board-gaps",
@@ -436,7 +432,7 @@ const STEWARDS: StewardSpec[] = [
     project: SCRATCH_PROJECT,
     task:
       "Review gaps, every third day: find work that is done (a merged PR or a closed Plane item) but has no review and no follow-up ask recorded, and say for each whether a review is needed or why none is. " +
-      `${SCOUT_RULE} List each item with its link. ${REPLY_RULE}`,
+      `${SCOUT_RULE} If you keep your own notes, as before, save them with the shell in your working folder: you have no file tool. List each item with its link. ${REPLY_RULE}`,
   },
 ];
 
@@ -603,13 +599,17 @@ for (const spec of STEWARDS) {
 
       // The scout seat's model comes from ~/.config/agent-harness/seat-models.json, and the steward's saved thread from steward-threads.json, both read in one journaled step.
       // A missing or invalid ~/.config/agent-harness/seat-models.json ends this run only; the other workflows in this file are not affected.
+      const seat = isLeadJob(spec.name) ? "lead" : "scout";
       const loaded = yield* step(
         "load-steward-thread",
         { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String, scoutJson: Schema.String, label: Schema.String, threadId: Schema.String, monday: Schema.Boolean }) },
         Effect.gen(function* () {
           try {
-            const seatKey = spec.seat ?? "scout";
-            const seatEntry = loadSeatModels()[seatKey];
+            const seatEntry = loadSeatModels()[seat];
+            // The check that keeps a job read-only (hooks/caller_limits.py) runs in these two apps only.
+            if (seat === "scout" && !["claude", "antigravity"].includes(harnessOfInstance(seatEntry.instanceId) ?? "")) {
+              throw new Error(`the model row for read-only jobs (scout) points to ${seatEntry.instanceId}, where nothing keeps a read-only job read-only: use a Claude or Antigravity instance`);
+            }
             const rawId = readStewardThreads()[spec.threadKey];
             const threadId = typeof rawId === "string" ? rawId.trim() : "";
             return { ok: true, detail: "", scoutJson: JSON.stringify(modelOf(seatEntry)), label: seatEntry.label, threadId, monday: new Date().getDay() === 1 };
@@ -624,11 +624,11 @@ for (const spec of STEWARDS) {
         return yield* end({ outcome: "config-failed", summary: loaded.detail });
       }
       const seatModel = JSON.parse(loaded.scoutJson);
-      const seatTitle = spec.seat === "lead" ? "Lead" : "Scout";
+      const seatTitle = seat === "lead" ? "Lead" : "Scout";
       const turnTimeout = spec.timeout ?? "10 minutes";
       // One line that lets the steward report a problem it can work around, then carry on (agent-report writes one line to a log; nobody answers it). RUN and STAGE are single-quoted, a `'` inside escaped.
       const shq = (v: string) => "'" + v.split("'").join("'\\''") + "'";
-      const reportLine = `If something blocks or hampers you and you can still go on (a tool fails, this brief is wrong, a limit is too tight, access is missing), run \`agent-report ${shq(spec.name)} 'run-steward' ${spec.seat ?? "scout"} "one line"\`, then keep working. Whatever it prints, carry on; do not stop or ask. Nothing answers it; it is read later.`;
+      const reportLine = `If something blocks or hampers you and you can still go on (a tool fails, this brief is wrong, a limit is too tight, access is missing), run \`agent-report ${shq(spec.name)} 'run-steward' ${seat} "one line"\`, then keep working. Whatever it prints, carry on; do not stop or ask. Nothing answers it; it is read later.`;
       // Scout is a model setting with no role file, so the brief itself carries the standing rules of a daily read.
       const dailyRule = seatTitle === "Scout" ? "This is one thread, continued on every run: read your earlier turns first and report only what changed. Give the source of every number.\n" : "";
       const brief = `Seat: ${seatTitle} — ${loaded.label}\n${dailyRule}${spec.task}${loaded.monday && spec.mondayTask ? ` ${spec.mondayTask}` : ""}\n\n${reportLine}${checkText ? `\n\nCheck output:\n${checkText}` : ""}`;

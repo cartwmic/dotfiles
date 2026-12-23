@@ -55,6 +55,13 @@ def scenario(name, body):
     run_harness(name, SETUP + body + WATCHDOG_END)
 
 
+# The log holds the rows caller_limits.py writes when it cannot read T3's record.
+RECORD_UNREADABLE = r"""
+oneMessage('the record', await scan(), "- new T3 threads are refused tools on ", "cannot read T3's record", 'guard.jsonl');
+await quiet('the same episode', 2);
+"""
+
+
 class LostNotices(unittest.TestCase):
     def test_an_unsent_notice_opens_one_card(self):
         scenario("lost-unsent", r"""
@@ -357,6 +364,17 @@ for (const round of ['first failure', 'failure after a good read']) {
   fs.rmdirSync(process.env.COORDINATOR_STATE_FILE);
   await quiet('the source is back', 1);
 }
+""")
+
+    def test_a_t3_record_that_cannot_be_read_is_told_once(self):
+        for rows in (1, 20):
+            with self.subTest(rows=rows):
+                scenario("record-unreadable-%d" % rows, r"""
+const row = (ago) => ({utc:iso(ago), workflow:'caller-limits', action:'read-t3-record', outcome:'record-read-failed', detail:'x'});
+writeJsonl(wfLog, Array.from({length:%d}, (_, i) => row(20_000 + i * 1000)));
+""" % rows + RECORD_UNREADABLE + r"""
+fs.appendFileSync(wfLog, JSON.stringify(row(10_000)) + '\n');
+await quiet('another refused call', 1);
 """)
 
     def test_a_scheduled_clear_that_keeps_being_skipped_is_told_again_after_twelve_hours(self):
