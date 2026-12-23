@@ -296,7 +296,7 @@ An agent must not change the files of the safety checks: the checks themselves, 
 **The way back.** One command, in a plain terminal, on each computer:
 
 ```sh
-git -C ~/.local/share/chezmoi revert --no-edit -m 1 "$(git -C ~/.local/share/chezmoi log -1 --format=%H --grep='^Compose #2256$')" && chezmoi apply --force ~/.local/share/agent-harness/hooks
+git -C ~/.local/share/chezmoi revert --no-edit -m 1 "$(git -C ~/.local/share/chezmoi log -1 --format=%H --grep='^Compose #2256$' --grep='(#2256)$')" && chezmoi apply --force ~/.local/share/agent-harness/hooks
 ```
 
 - The checks of before are back at once. The ten-minute look stops its own timer at its next start.

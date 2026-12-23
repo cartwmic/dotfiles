@@ -1,6 +1,6 @@
 """The way back of the README ("The checks protect their own files"), pasted as it is written in a scratch home with real git and real chezmoi.
 
-The change lands there as it does here: a commit, a merge "Compose #N" and another commit after it. The files of before the change are made up, or, with
+The change lands there in both ways it can here: in a batch, as a merge "Compose #N", and alone, as one commit "<title> (#N)"; then comes another commit. The files of before the change are made up, or, with
 WAY_BACK_BEFORE=COMMIT, are the ones of that commit; then the test also prints what it saw.
 """
 import json
@@ -75,7 +75,14 @@ class WayBack(unittest.TestCase):
     def installed(self):
         return {p.name: p.read_bytes() for p in self.hooks.iterdir() if p.is_file()}
 
-    def test_the_pasted_command_brings_the_checks_of_before_back(self):
+    def test_the_pasted_command_after_a_batch(self):
+        self.way_back("merge", "Compose #%s", "(#%s)$")
+
+    def test_the_pasted_command_after_the_change_landed_alone(self):
+        self.way_back("squash", "Judge the file a command writes (#%s)", "^Compose #%s$")
+
+    def way_back(self, landing, subject, other):
+        """Land the change this way and paste the command. `other` is the pattern of the other way: with it alone the command finds nothing and changes nothing."""
         section = (ROOT / README).read_text().split("\n### The checks protect their own files\n")[1].split("\n### ")[0]
         block, = re.findall(r"```sh\n(.*?)```", section, re.S)
         number = re.search(r"\^Compose #(\w+)\$", block).group(1)
@@ -89,11 +96,24 @@ class WayBack(unittest.TestCase):
         self.fill(self.now())
         self.git("commit", "-qm", "the change")
         self.git("switch", "-q", "main")
-        self.git("merge", "-q", "--no-ff", "-m", "Compose #" + number, "change")
+        if landing == "merge":
+            self.git("merge", "-q", "--no-ff", "-m", subject % number, "change")
+        else:
+            self.git("merge", "-q", "--squash", "change")
+            self.git("commit", "-qm", subject % number)
+        landed = self.git("log", "-1", "--format=%h, parents: %p, %s")
+        self.assertEqual(len(self.git("log", "-1", "--format=%p").split()), 2 if landing == "merge" else 1)
         self.git("commit", "-q", "--allow-empty", "-m", "another change")
         self.shell("chezmoi apply --force ~/.local/share/agent-harness/hooks ~/.config/systemd/user/check-files.service ~/.config/systemd/user/check-files.timer")
         after = self.installed()
         self.assertNotEqual(after["browse_only.py"], before["browse_only.py"])
+
+        one, count = re.subn(r"( --grep='[^']*')+", lambda _: " --grep='%s'" % (other % number), block)
+        self.assertEqual(count, 1)
+        head = self.git("rev-parse", "HEAD")
+        failed = subprocess.run(["sh", "-c", one], cwd=self.home, env=self.env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+        self.assertNotEqual(failed.returncode, 0, one)
+        self.assertEqual((self.git("rev-parse", "HEAD"), self.git("status", "--porcelain"), self.installed()), (head, "", after))
 
         self.shell(block)
 
@@ -106,8 +126,8 @@ class WayBack(unittest.TestCase):
         self.assertIn("no longer manages this look; stopping its timer", look)
         self.assertEqual(self.shell("cat systemctl.calls"), "--user disable --now check-files.timer")
         if BEFORE:
-            print("\n$ %s\nchanged by the change: %s\nas before %s again: all %d files of the hooks folder\nleft behind: %s\nthe next look: %s\nsystemctl was asked: %s" % (
-                block.strip(), ", ".join(n for n in sorted(before) if before[n] != after[n]), BEFORE[:9], len(before), ", ".join(left), look, self.shell("cat systemctl.calls")))
+            print("\nlanded as: %s\nwith only --grep='%s': exit %d, %s\n$ %s\nchanged by the change: %s\nas before %s again: all %d files of the hooks folder\nleft behind: %s\nthe next look: %s\nsystemctl was asked: %s" % (
+                landed, other % number, failed.returncode, failed.stderr.strip(), block.strip(),", ".join(n for n in sorted(before) if before[n] != after[n]), BEFORE[:9], len(before), ", ".join(left), look, self.shell("cat systemctl.calls")))
 
 
 if __name__ == "__main__":
