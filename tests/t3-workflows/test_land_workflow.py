@@ -306,8 +306,7 @@ for (const patch of [{sha256:''},{lines:['1. Changed scope.']},{source:'other'}]
  fs.writeFileSync(saved,JSON.stringify({...record,...patch}));
  await reject('',/SHA-256/);
 }
-for (const [id,evidence] of [['stale',{time:'2026-12-18T12:00:00Z'}],['server',{creationSource:'server'}],
- ['at-open',{time:'2026-12-19T00:01:00Z'}],['at-answer',{time:'2026-12-19T00:03:00Z'}],
+for (const [id,evidence] of [['server',{creationSource:'server'}],['at-answer',{time:'2026-12-19T00:03:00Z'}],
  ['wrong-thread',{thread:'other'}],['non-user',{role:'assistant'}],['forged',{createdBy:'agent'}],
  ['missing-id',{answer:{ownerMessage:undefined}}],['blank',{text:' \n '}],['missing-text',{text:undefined}],
  ['invalid-text',{text:{}}],['blank-id',{answer:{ownerMessage:' '}}],
@@ -332,6 +331,20 @@ for (const patch of [{id:'other'},{key:'other'},{choice:'reject'},{choices:['rej
  {answeredBy:'agent'},{ownerMessage:undefined},{ownerMessage:' '},{messageText:undefined},{messageText:' \n '}]) {
  assert.throws(()=>authorize(record,{...relay,...patch}));
 }
+""")
+
+    def test_a_yes_from_before_the_card_opened_counts(self):
+        self.journey(r"""
+// The stand-in opens each card at 00:01.
+fs.rmSync(file('decision'),{force:true});
+for (const [id,time] of [['at-open','2026-12-19T00:01:00Z'],['ten-minutes-before','2026-12-18T23:51:00Z']]) {
+ decision(id,question(record),'approve','yes','',{time});
+ fs.writeFileSync(saved,JSON.stringify({...record,card:id}));
+ const got=await land(); assert.equal(got.outcome,'merged',JSON.stringify(got)); assert(!fs.existsSync(file('decision')),'nothing is asked again');
+}
+decision('no-words',question(record),'approve',null);
+fs.writeFileSync(saved,JSON.stringify({...record,card:'no-words'}));
+await reject('',/owner card/);
 """)
 
     def test_main_can_relay_one_message_to_two_distinct_cards(self):
@@ -369,11 +382,11 @@ const ask=(id,ownerMessage,extra={},request=question(record),choice='approve')=>
  decision(id,request,choice,'approve','incident',{...outside,...extra,answer:{ownerMessage}});
  return ()=>readCard(id).answeredBy;
 };
-const change=ask('spoken',spoken('1')), merge=ask('spoken-merge',spoken('2'),{text:'Merge anyway.'},override,'override');
+const change=ask('spoken',spoken('1')), early=ask('early',spoken('7'),{time:'2026-12-19T00:00:00Z'}), merge=ask('spoken-merge',spoken('2'),{text:'Merge anyway.'},override,'override');
 const refused={
  'another sign-in':ask('other',spoken('3','another')), 'a longer id':ask('longer',spoken('4',own+'-2')),
  'the id in the text only':ask('text','message:mcp:thread-send:5',{text:spoken('5')}),
- 'another thread':ask('elsewhere',spoken('6'),{thread:'other'}), 'before the card':ask('early',spoken('7'),{time:'2026-12-19T00:00:00Z'}),
+ 'another thread':ask('elsewhere',spoken('6'),{thread:'other'}),
  'after the answer':ask('late',spoken('8'),{time:'2026-12-19T00:04:00Z'}), 'a blank message':ask('empty',spoken('9'),{text:' '}),
 };
 const none=()=>{ assert.equal(change(),''); assert.equal(merge(),''); assert.equal(readCard('card').answeredBy,'Main','a typed one still works'); };
@@ -382,7 +395,7 @@ fs.mkdirSync(path.dirname(signIn),{recursive:true});
 fs.writeFileSync(signIn,'\n'); none();
 assert.equal(ask('no-id',spoken('10',''))(),'','an empty file names nobody');
 fs.writeFileSync(signIn,own+'\n');
-assert.equal(change(),'Main'); assert.equal(merge(),'Main');
+assert.equal(change(),'Main'); assert.equal(merge(),'Main'); assert.equal(early(),'Main','said before the card opened');
 for (const [name,by] of Object.entries(refused)) assert.equal(by(),'',name);
 fs.writeFileSync(file('intent.json'),JSON.stringify({...record,card:'spoken'}));
 cli('verify-intent','intent.json');
