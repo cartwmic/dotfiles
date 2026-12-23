@@ -272,6 +272,13 @@ fs.writeFileSync(path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml'), 
 const disabled = (await runAsync('steward-x-list', {}));
 if (disabled.result.outcome !== 'skipped-disabled' || disabled.calls.length !== 0) fail(`a disabled steward ran: ${JSON.stringify(disabled)}`);
 
+// as shipped, the two x-list schedules start nothing on their own host (test_t3_workflows.py checks that every other row is still on)
+fs.copyFileSync(approvalsPath, path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml'));
+for (const st of ['steward-x-list', 'steward-x-list-audit']) {
+  const shipped = await runAsync(st, {});
+  if (shipped.result.outcome !== 'skipped-disabled' || shipped.calls.length !== 0) fail(`${st} must ship switched off: ${JSON.stringify(shipped)}`);
+}
+
 // STEWARD_HOSTNAME decides where an entry with hosts: runs. The shipped approvals pin the stewards to agent-host: another host starts nothing and says which host it was in the log.
 const cfgApprovals = path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml');
 fs.copyFileSync(runtimeApprovalsPath, cfgApprovals);
@@ -1281,14 +1288,15 @@ class T3WorkflowsTests(unittest.TestCase):
         text = APPROVALS.read_text(encoding="utf-8")
         names = re.findall(r"^  ([a-z0-9-]+):\s*$", text, re.M)
         self.assertEqual(sorted(names), sorted((*EXPECTED_SCHEDULED, *EXPECTED_SYSTEMD_TIMERS, *EXPECTED_K8S_CRONJOBS, *EXPECTED_T3_TASKS, *EXPECTED_T3_REMINDERS, *OMARCHY_T3_RECURRING)))
-        # every row is on except agent-events, whose timer was retired on 2026-12-22 (docs/agent-kit-frozen.md)
-        self.assertEqual(text.count("    enabled: false\n"), 1)
-        self.assertEqual(text.count("    enabled: true\n"), len(names) - 1)
+        # every row is on except agent-events, whose timer was retired on 2026-12-22 (docs/agent-kit-frozen.md), and the two x-list schedules, stopped on 2026-12-23
+        off = ("agent-events", "steward-x-list", "steward-x-list-audit")
+        self.assertEqual(text.count("    enabled: false\n"), len(off))
+        self.assertEqual(text.count("    enabled: true\n"), len(names) - len(off))
         blocks = {n: re.search(r"^  %s:\n((?:    .*\n)+)" % re.escape(n), text, re.M).group(1) for n in names}
         for part in ("    hosts: [omarchy]\n", "    approved_by: michael\n", '    approved_at: "2026-12-03"\n'):
             self.assertIn(part, blocks["qmd-refresh"])
         for n, b in blocks.items():
-            self.assertIn("    enabled: false\n" if n == "agent-events" else "    enabled: true\n", b, n)
+            self.assertIn("    enabled: false\n" if n in off else "    enabled: true\n", b, n)
         self.assertIn("Off since 2026-12-22", blocks["agent-events"])
         self.assertEqual(text.count("    kind: t3-workflow\n"), len(EXPECTED_SCHEDULED))
         self.assertEqual(text.count("    kind: systemd-timer\n"), len(EXPECTED_SYSTEM_TIMERS))
