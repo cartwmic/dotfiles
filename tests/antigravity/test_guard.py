@@ -106,18 +106,19 @@ class AntigravityGuard(unittest.TestCase):
         self.assertEqual(self.guard(payload("ls")), {"decision": "allow"})
 
     def test_the_decision_inbox_commands_main_runs_from_a_chat_turn_are_allowed(self):
-        # canonical/skills/main-inbox/SKILL.md P-26 to P-29 and P-31 (pointed to from profile-personal.md P-30): a refused command would break the phone flow ("what's open?", answering a card or gate, "what happened?", "what's moving?", "catch me up").
+        # canonical/skills/main-inbox/SKILL.md (pointed to from profile-personal.md): a refused command would break the phone flow ("what's open?", answering a card or gate, "what happened?", "what's moving?", "catch me up").
         note = ("decision-answer send --run run-1 --wait decision --id ans-run-1-2 --choice other --reason-stdin <<'DECISION_NOTE_END'\nit's a \"quote\"\nDECISION_NOTE_END")
         for command in (
             "decision-answer list",
             "decision-answer list --has-key k1",
-            "open-items",
+            "fleet-view",
+            "open-items --json",
             "cat ~/.gemini/config/skills/main-inbox/SKILL.md",
-            "fleet-view --door main",
+            "fleet-view --more notes",
+            "fleet-view --item 1",
             note,
             "decision-answer send --run run-1 --wait decision --id ans-run-1-1 --choice pick",
             "t3 thread send reply-thread - <<'DECISION_MSG_END'\nDecision k1: pick. fine\n(answered by Main)\nDECISION_MSG_END",
-            "coordinator-digest --since \"24 hours ago\"",
             "t3 workflow store list --json",
             "decision-open <<'DECISION_INPUT_END'\n{\"key\":\"k1\"}\nDECISION_INPUT_END",
         ):

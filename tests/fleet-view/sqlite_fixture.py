@@ -53,15 +53,11 @@ def _empty_db():
                    data->>'$.title' title,
                    data->>'$.status' status,
                    data->>'$.detail' detail,
+                   data->>'$.input_json' input_json,
                    data->>'$.result_json' result_json,
                    data->>'$.started_at' started_at,
                    data->>'$.ended_at' ended_at
             FROM fixture_rows WHERE kind = 'workflow_run';
-        CREATE VIEW workflow_steps AS
-            SELECT data->>'$.run_id' run_id,
-                   data->>'$.name' name,
-                   data->>'$.result_json' result_json
-            FROM fixture_rows WHERE kind = 'workflow_step';
         CREATE VIEW workflow_waits AS
             SELECT data->>'$.run_id' run_id,
                    data->>'$.name' name,
@@ -123,16 +119,12 @@ def pr_obj(repo, number, state="open", url=None):
     }
 
 
-def add_workflow(con, rid, workflow, title, status, started_at, *, detail=None, result=None, ended_at=None, reports_to=None):
+def add_workflow(con, rid, workflow, title, status, started_at, *, detail=None, asked=None, result=None, ended_at=None):
     con.execute("INSERT INTO fixture_rows VALUES ('workflow_run', ?)", (json.dumps({
         "run_id": rid, "workflow": workflow, "title": title, "status": status,
-        "detail": detail, "result_json": json.dumps(result) if result is not None else None,
+        "detail": detail, "input_json": json.dumps(asked or {}), "result_json": json.dumps(result) if result is not None else None,
         "started_at": started_at, "ended_at": ended_at,
     }),))
-    if reports_to is not None:
-        con.execute("INSERT INTO fixture_rows VALUES ('workflow_step', ?)", (json.dumps({
-            "run_id": rid, "name": "resolve-thread", "result_json": json.dumps({"threadId": reports_to}),
-        }),))
 
 
 def add_wait(con, runId, name, askedAt, request):

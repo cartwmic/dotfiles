@@ -8,6 +8,9 @@
 stdin is one JSON object with a non-empty string key; the rest is passed on unchanged. It runs
 `t3 workflow start decision --key KEY --json --input JSON` and reads the run from its reply.
 
+A card must have a `recommendation` (one plain sentence; the generic "Check the numbered lines..." text does not count), and the first
+sentence of `decision` must be at most 120 characters: the owner's check-in shows these two. Otherwise no card opens (exit 64,
+refused-question) and t3, open-items and plan-record are not called.
 Before it starts a card, it asks `open-items --match` whether the card is about an open owner gate (same item, or same link).
 If so it starts nothing: it logs the gate's line as the recommendation (gate-recommended, source decision-refused) and exits 3.
 `--separate` skips that check, for a question that is really a different one; the card is then never folded onto the gate.
@@ -27,7 +30,7 @@ row and the exit stays 0. The same key re-run finds only its own card, so it wit
 Exit codes: 0 ok (the card is open) or off (the decision inbox is off, so decision sent the question to Main),
 1 cli-error (fail closed: t3 failed, or the run is paused or in a status this does not know), 2 already-ended (the key was used
 before: bump n and open a new card), 3 refused-duplicate (the gate already has its line in Main: use gate-park --recommend, or --separate),
-64 usage-error, or refused-plan-record (planRecord is missing or its record fails).
+64 usage-error, refused-question (no recommendation, or the first sentence of decision is over 120 characters), or refused-plan-record (planRecord is missing or its record fails).
 t3 is DECISION_T3_BIN, else T3CODE_CLI_PATH, else `t3` on PATH. Each call appends one JSON line to DECISION_CLI_LOG (default: the
 agent-ops decision-cli.jsonl under XDG_STATE_HOME). The line never holds the input JSON, except a
 `not a plan` reason, in plan_record. open-items is OPEN_ITEMS_BIN, else the sibling open-items, else open-items on PATH; plan-record is
@@ -42,7 +45,12 @@ import subprocess
 import sys
 import time
 import uuid
+from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "share/agent-harness/workflow_clients"))
+from plain_sentence import LONGEST, first_sentence   # the one first-sentence rule, shared with fleet-view and tests/fleet-view/test_plain_sentence.py
+
+GENERIC_RECOMMENDATION = "Check the numbered lines and exclusions"   # the default change intent.ts wrote before it asked for a recommendation
 CHECK_SECONDS = 300   # plan-record reads each thread for at most 60 s; past this the card is refused and the sender can try again
 EXIT_OK, EXIT_ERROR, EXIT_ALREADY_ENDED, EXIT_DUPLICATE, EXIT_USAGE = 0, 1, 2, 3, 64
 PROG = "decision-open"
@@ -270,6 +278,20 @@ def needs_plan_record(payload):
                 or approves and any(PLAN.search(str(link.get("label"))) for link in links if isinstance(link, dict)))
 
 
+def question_problem(payload):
+    """What is wrong with the card's question, or None. A card needs a recommendation that is not the generic default, and a first sentence of
+    `decision` of at most LONGEST characters, so the phone shows the whole question."""
+    recommendation = payload.get("recommendation")
+    if not isinstance(recommendation, str) or not recommendation.strip() or recommendation.strip().startswith(GENERIC_RECOMMENDATION):
+        return ('the card has no recommendation. Write the one thing you advise, in one plain sentence, for example '
+                '"recommendation": "Yes: the tests pass and one revert undoes it."')
+    length = len(first_sentence(payload.get("decision")))
+    if length > LONGEST:
+        return ('the first sentence of "decision" is %d characters; the limit is %d. Ask the question in a short first sentence that ends with "?" or "." '
+                'and start the next one with a capital letter, for example "decision": "Merge PR 12 into main? It adds the search page."' % (length, LONGEST))
+    return None
+
+
 def plan_record(call, given):
     """(text for the card, None) for a `not a plan` reason or a record that passes, else (None, why the card does not open)."""
     given = given.strip() if isinstance(given, str) else ""
@@ -357,6 +379,10 @@ def do_open(call, separate=False):
         problem = "replyThreadId is not a thread id, so the answer would be lost"
     if problem is not None:
         return usage(call, problem)
+    question = question_problem(payload)
+    if question is not None:
+        print("%s: refused: %s. Run `decision-open --help` for the input format." % (PROG, question), file=sys.stderr)
+        return call.finish(EXIT_USAGE, "refused-question")
     item = payload.get("item") if isinstance(payload.get("item"), str) else None
 
     given, record_line = payload.pop("planRecord", None), None
@@ -382,7 +408,8 @@ def do_open(call, separate=False):
                   file=sys.stderr)
             return call.finish(EXIT_DUPLICATE, "refused-duplicate")
     if record_line is not None:   # only now: the record's lists can quote the owner, and a refused duplicate logs the recommendation
-        payload["recommendation"] = ("%s (%s)" % (payload.get("recommendation") or "", record_line)).strip()
+        recommendation = payload["recommendation"].strip()
+        payload["recommendation"] = "%s%s (%s)" % (recommendation, "" if recommendation[-1] in ".!?" else ".", record_line)
     code, out, err = run_t3(["workflow", "start", "decision", "--key", key, "--json", "--input",
                              json.dumps(payload, separators=(",", ":"))])
     call.rec["t3_exit"] = code
@@ -421,6 +448,8 @@ Notes:
   - key is unique forever (<short-name>-<yyyymmdd>-<n>, n starts at 1).
   - Put a requesting lead's thread id in replyThreadId; keep your own for a run gate.
   - A choice is a string or {"value":"<short-id>","description":"...","requireReason":true}. Values are short ids (letters, digits, hyphens).
+  - "recommendation" is required: the one thing you advise. The first sentence of "decision" is at most 120 characters. The owner's check-in
+    shows these two, so without them no card opens.
   - The card posts the decision and the recommendation in the Coordinator's thread as you write them, and Main reads them out on a phone: one or two plain sentences each.
   - Links need a non-blank label and an http or https url.
   - A card that asks for approval of a plan or design needs "planRecord": the path of a plan record
@@ -432,7 +461,7 @@ Exit codes:
   1  cli-error (fail closed; stop and tell Main)
   2  already-ended (key used before; bump n and open a new card)
   3  refused-duplicate (open owner gate; use gate-park --recommend, or --separate)
-  64 usage-error, or planRecord is missing or its record fails (no card; the message says what to add)
+  64 usage-error; or the card has no recommendation, its first sentence is over 120 characters, or planRecord is missing or its record fails (no card; the message says what to add)
 """
 
 
