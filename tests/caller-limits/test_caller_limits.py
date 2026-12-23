@@ -31,6 +31,7 @@ FILES = {"hooks/caller_limits.py": "hooks/caller_limits.py", "hooks/guard_deadli
          "hooks/executable_browse_only_antigravity.py": "hooks/browse_only_antigravity.py", "hooks/browse_only_hook.py": "hooks/browse_only_hook.py", "hooks/browse_only.py": "hooks/browse_only.py",
          "hooks/check_files.py": "hooks/check_files.py",
          "seats/seats.json": "seats/seats.json",
+         "workflow_clients/land-evidence.py": "workflow_clients/land-evidence.py",
          "canonical/skills/auditing-obligations/scripts/thread_seats.py": "canonical/skills/auditing-obligations/scripts/thread_seats.py"}
 BOT = {"command": "python3 ~/git/cartwmic-homelab-v2/scripts/homelab-bot/homelab_bot.py queue"}
 # (Claude's tool, its input, Antigravity's name for it, its arguments there)
@@ -527,6 +528,13 @@ class BrowseOnlyInAntigravity(Home):
 
 
 class Reminder(Home):
+    def setUp(self):
+        super().setUp()
+        decision = self.home / ".t3/workflows/decision.ts"  # names Main
+        decision.parent.mkdir()
+        shutil.copy(ROOT / "dot_t3/workflows/decision.ts", decision)
+        self.main_id = re.search(r'^const MAIN_THREAD_ID = "(.+)";$', decision.read_text(), re.M)[1]
+
     def remind(self, brief):
         self.thread("t", brief)
         (self.home / HARNESS / "seats/coordinator.md").write_text("x")
@@ -547,6 +555,16 @@ class Reminder(Home):
 
     def test_it_says_nothing_without_a_role(self):
         self.assertEqual(self.remind("Hello."), "")
+
+    def test_main_whose_first_message_names_no_role_is_sent_to_its_role_file(self):
+        """An ordinary chat of the owner, with the same first message, gets nothing."""
+        said = {}
+        for thread_id in (self.main_id, "another-chat"):
+            self.thread(thread_id, "Hello.", made_by="user")
+            said[thread_id] = self.run_command(command("claude", "SessionStart"), thread_id, "{}").stdout.strip()
+        playbook = self.home / HARNESS / "seats/main.md"
+        self.assertEqual(said, {self.main_id: "Your history was just shortened. You are Main. Before you do anything else, read again, in full: %s." % playbook, "another-chat": ""})
+        self.assertEqual(self.lines("agent-harness/guard.jsonl"), [])
 
 
 class EndOfTurn(Home):
