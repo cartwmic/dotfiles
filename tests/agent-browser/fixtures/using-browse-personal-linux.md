@@ -1,6 +1,6 @@
 ---
 name: using-browse
-description: Use for any task in a web page, as Michael: open or read a site, sign in, fill a form, click, scrape, download a file, pass a 1Password or passkey prompt, or check how a page looks. Browse (the browse MCP server) is the default browser tool; agent-desktop handles what is outside the page. Use it without being told to; do not start another browser or browser tool.
+description: Use for any task in a web page, as Michael: open or read a site, sign in, fill a form, click, scrape, download a file, or check how a page looks. Browse (the browse MCP server) is the default browser tool; agent-desktop handles what is outside the page. Use it without being told to; do not start another browser or browser tool.
 ---
 
 # Using Browse
@@ -27,7 +27,7 @@ Wait a few seconds, then retry that call once. The extension reconnects by itsel
 - `return await page.screenshot()` to look at the page when text is not enough.
 - Browse does not clear cookies or storage and refuses other extensions' pages and `file:` URLs. A bot check or captcha is reported to you: do not retry-loop it.
 - Menu popups (a right-click or dropdown menu) are missing from `snapshot()`. A Playwright text selector still finds them: `browse click --tab 12 --selector 'text=Rename'` (the same `--selector` works in `execute` and the other tools).
-- `handoff()` and `demonstrate()` ask Michael to act. Do not use them until you have tried the 1Password extension, his Beeper and Gmail for login codes, and screen control (below).
+- `handoff()` and `demonstrate()` ask Michael to act. Do not use them until you have tried the sign-in steps below and his Beeper and Gmail for login codes. A passkey is always his step.
 
 ## The `browse` command line
 `browse status` shows the pairing in a shell. Its `Setup: not installed. Run browse install` and `Updates: not installed in a way that updates` lines can appear, and they are expected: this machine never runs `browse install` (it would write a self-updating copy over the pinned one) and Browse's own updates are off on purpose. Do not act on them. `Extension: connected` is the line that matters.
@@ -44,13 +44,23 @@ Browse has no download tool. Use `agent-download`:
 3. `path=$(agent-download wait --mark "$mark")` prints the file's path (exit 1 if nothing arrives in 60 s: `--timeout N` changes it). Use that path; do not guess a file name, and `rm` the file when you are done with it.
 
 ## Outside the page: `agent-desktop`
-Browse cannot see the 1Password popup, passkey prompts or browser dialogs. Use the screen tool (docs/agent-desktop.md):
+Browse cannot see passkey prompts or browser dialogs. Use the screen tool (docs/agent-desktop.md):
 1. Make the page's tab the active one, then the browser window the keyboard-active one: `agent-desktop focus chromium`
    (raises Chromium over any floating 1Password desktop window).
-2. Open the 1Password popup: `agent-desktop key x ctrl shift`. Wait about 2 seconds, then `agent-desktop shot /tmp/x.png` and read the image. Escape closes the popup: `agent-desktop key Escape`.
-3. Pick the entry for that exact host; confirm with `agent-desktop key Return`. Then return to Browse and `snapshot` to confirm you are signed in.
-Keep screen input short: every agent on the desktop shares it. Do not leave a popup open. If a code is needed (email, text), read it from Gmail or Beeper; do not ask Michael first.
+2. `agent-desktop shot /tmp/x.png` and read the image. Escape closes a dialog: `agent-desktop key Escape`.
+Keep screen input short: every agent on the desktop shares it.
+
+## Sign in
+This Chromium has no 1Password extension, so there is no 1Password popup. Do not install the extension, and do not unlock the 1Password app. Open the page first: it may be signed in already. If it asks for a sign-in, use the `developer` vault, the only one agents can read:
+1. Find the login by its address, without showing a password: `op item list --vault developer --categories Login --format json`. Its host must be exactly the page's host. If there is none, stop and tell your lead.
+2. Type the username with Browse.
+3. Click the password field with Browse, then `agent-desktop focus chromium` and take a screenshot. Go on only if the front window is this page and the cursor is in the password field: the next step types into whatever has the keyboard.
+4. `set -o pipefail; op read --no-newline "op://developer/<item id>/password" | wtype -`. The password goes straight into the field. Never read it into a variable, a file, a Browse call or your reply.
+5. Ask the page only whether the field is filled, never for its value. Submit with Browse, then `snapshot` to confirm you are signed in. If the browser offers to save the password, decline.
+If the site wants a code by email or text, read it from Gmail or Beeper; do not ask Michael first.
+
+**A passkey is Michael's step.** You cannot use his passkeys here. Close the prompt with Escape and look for another method on the page. If there is only the passkey or a backup code, stop and tell your lead which site it is. Never use a backup code without his yes.
 
 ## 1Password rules
 - 1Password personal account only. Never print or log a password, code or token.
-- Every login you add or edit in 1Password fills only on its exact host (the full subdomain it was made for: "only fill on this exact domain"), not the parent domain. Fix an existing agent-made login the same way when you touch it.
+- Every login you add or edit in 1Password fills only on its exact host (the full subdomain it was made for: "only fill on this exact domain"), not the parent domain. Fix an existing agent-made login the same way when you touch it. Only the 1Password app can set this, so if it is locked, tell your lead.
