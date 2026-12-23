@@ -156,7 +156,10 @@ its request has one, the same holds.
    Both only add hints to the full review. They cannot block it, and a hint
    that fails or abstains is only logged.
 2. Every reviewer in `seat-models.json` reads the change in parallel, each
-   in a fresh plan-mode thread. Each answers what would break for a user,
+   in a fresh thread. Each runs in plan mode except the Claude reviewer:
+   in that mode Claude asks a person before it uses a connected tool that is
+   not marked read-only, and nobody answers. For Claude the brief alone says
+   to change nothing. Each answers what would break for a user,
    what could be deleted, what it checked for every line, exclusion and
    numbered design principle, and whether the work fits what the owner
    approved. A reviewer that skips a key is asked once more, in the

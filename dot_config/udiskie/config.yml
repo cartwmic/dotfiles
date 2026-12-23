@@ -1,0 +1,5 @@
+# The disk automounter on the Omarchy box (Omarchy starts it: udiskie --automount). It leaves disk images alone: a program that attaches
+# one as a loop device mounts it itself, and udiskie's own try opens a password window on the desktop for each one. USB disks still mount.
+device_config:
+  - is_loop: true
+    ignore: true
