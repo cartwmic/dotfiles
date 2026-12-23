@@ -95,10 +95,6 @@
 # Its check_verdict.py moved into auditing-obligations; its ledger dump went with catching-up-the-owner (retired 2026-12-05 below). Prune once every machine has applied.
 .local/share/agent-harness/canonical/skills/auditing-dropped-asks
 
-# Retired 2026-12-23: the rule for which T3 threads are leads. Only the daily check for dropped asks used it, and that reads the owner's messages in any thread now.
-# Both profiles had the script. Prune once every machine has applied.
-.local/share/agent-harness/canonical/skills/auditing-obligations/scripts/thread_seats.py
-
 # Retired 2026-12-05: stack-map-merge-check, the merge-time build of the agent stack map page. pr-body-check no longer calls it, and the page and its generator are gone.
 # Both profiles had the script. Prune once every machine has applied.
 .local/bin/stack-map-merge-check
