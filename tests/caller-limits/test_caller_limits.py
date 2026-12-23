@@ -139,6 +139,10 @@ class Callers(Home):
             with self.subTest(free=name):
                 self.assertEqual(self.answers(self.thread("f%d" % number, **thread), [READS[0], WRITES[0]]), {""})
 
+    def test_a_job_on_the_list_of_lead_jobs_is_free_whatever_its_first_message_says(self):
+        job = self.thread("workflow:1", "Seat: Scout", SCOUT_MODEL, run=("steward-obligations", "run-steward"))
+        self.assertEqual(self.answers(job, READS + WRITES), {""})
+
     def test_a_helper_has_its_parents_limits_whatever_model_it_runs(self):
         for seat, answer in (("Builder", ""), ("Scout", "deny")):
             with self.subTest(parent=seat):
