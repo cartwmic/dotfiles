@@ -11,11 +11,12 @@ import { harnessOfInstance, isLeadJob, loadSeatModels, modelOf } from "../../.lo
 import { runCommand as runIntentCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import { appendWorkflowRow, makeAskOwner, readThreadId, sendToThread, setThreadModel } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
-import { scheduleApproval, scheduleApprovalNow, approvalsPath, approvalSkipDetail, stewardHostname } from "../../.local/share/agent-harness/workflow_clients/schedule-approval.ts";
+import { scheduleApproval, scheduleApprovalNow, approvalSkipDetail, stewardHostname } from "../../.local/share/agent-harness/workflow_clients/schedule-approval.ts";
 import { LOG_PATH, DAY_MS, DAILY_SLACK_MS, appendWorkflowLog, checkPath, runCommandResult, lastLineOf, readLines, rowTime } from "../../.local/share/agent-harness/workflow_clients/scheduled-runtime.ts";
+import { deliverNotice } from "../../.local/share/agent-harness/workflow_clients/watchdog-scan.ts";
+import { approvalsPath } from "../../.local/share/agent-harness/workflow_clients/schedule-approval.ts";
 import { computersBrief, computersReport, helperBrief, linkedComputers, readingOf } from "../../.local/share/agent-harness/workflow_clients/look-back.ts";
 import type { HelperResult, LinkedComputer, Reading } from "../../.local/share/agent-harness/workflow_clients/look-back.ts";
-import { deliverNotice } from "../../.local/share/agent-harness/workflow_clients/watchdog-scan.ts";
 export { scheduleApproval };
 
 const { workflow, step, agent, daily, every } = T3;
@@ -279,7 +280,7 @@ function* readComputers(name: string, reads: NonNullable<StewardSpec["reads"]>, 
         const listed = linkedComputers(fs.readFileSync(approvalsPath(), "utf8"));
         const scout = loadSeatModels().scout;
         const computers = listed.map((c) => ({ ...c, label: c.model ? `${c.model.model} in ${c.model.instanceId}` : scout.label, model: c.model ?? modelOf(scout) }));
-        const program = fs.readFileSync(path.join(stewardChecksDir(), "count_days.py"), "utf8");
+        const program = fs.readFileSync(path.join(process.env.STEWARD_CHECKS_DIR || path.join(os.homedir(), ".local/share/steward-checks"), "count_days.py"), "utf8");
         return { failed: "", here: stewardHostname(), days: reads === "day" && !isMonday() ? 1 : 7, program, computersJson: JSON.stringify(computers) };
       } catch (err) {
         const failed = String((err as Error).message ?? err).slice(0, 240);
