@@ -39,8 +39,7 @@ class PlainFixture(unittest.TestCase):
         cls.addClassCleanup(cls.tmp.cleanup)
         root = Path(cls.tmp.name) / "repo"
         (root / "scripts").mkdir(parents=True)
-        for name in ("test-changed", "commit_range.py"):
-            shutil.copy(REPO / "scripts" / name, root / "scripts" / name)
+        shutil.copy(REPO / "scripts/test-changed", root / "scripts/test-changed")
         (root / "scripts/ci-linux.sh").write_text(CI_LINUX)
         (root / "scripts/test-changed-seconds.txt").write_text("tests/beta 99\ntests/t3-workflows 99\n")
         files = {
