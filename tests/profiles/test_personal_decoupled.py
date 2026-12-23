@@ -58,7 +58,7 @@ ALLOWLIST = {
     "dot_local/bin/symlink_coordinator.tmpl": "the `coordinator` command itself",
     "dot_local/bin/executable_homelab-chat-live-check": "OPEN DECISION for the owner: the family #homelab chat seat reads leads/homelab-chat.json; removing it changes what other people see",
     "dot_local/share/agent-harness/coordinator-instance.tmpl": "the coordinator-instance file names the checkout; other work owns it",
-    "dot_local/share/agent-harness/hooks/door.json.tmpl": "names the coordinator's hook.ts for the work profile and the agent host pod; the personal desktop renders it disabled (coordinator_hook_off, HookInstallers below)",
+    "dot_local/share/agent-harness/hooks/door.json.tmpl": "names the coordinator's hook.ts for the work profile; the personal render is empty (HookInstallers below)",
     "dot_local/share/agent-harness/hooks/homelab_chat_allowlist.py": "OPEN DECISION for the owner: the #homelab chat seat's tool allowlist names the coordinator's ledger and lead commands; removing it changes what other people see",
     "dot_local/share/agent-harness/bin/executable_log-probe": "reads the coordinator's logs",
     "dot_local/share/agent-harness/public-text-classes.json.tmpl": "a private-detail pattern list, not a read",
@@ -300,7 +300,7 @@ class HookInstallers(unittest.TestCase):
         self.assertIn("T3_WANT=false", claude)
         self.assertIn("LEAD_STOP_WANT=false", claude)
         self.assertIn("T3_WANT=false", self.go("cursor", PERSONAL))
-        self.assertEqual(json.loads(self.go("door", PERSONAL))["enabled"], False)
+        self.assertEqual(self.go("door", PERSONAL), "")
         self.assertEqual(json.loads(self.go("lead", PERSONAL))["enabled"], False)
         self.assertEqual(json.loads(self.go("gate", PERSONAL))["enabled"], False)
         self.assertFalse(self.marker.exists(), "a render ran the coordinator's hook.ts on the personal desktop")
@@ -313,7 +313,8 @@ class HookInstallers(unittest.TestCase):
                 self.assertIn("T3_WANT=true", self.go("claude", profile, data))
                 self.assertIn("LEAD_STOP_WANT=true", self.go("claude", profile, data))
                 self.assertIn("T3_WANT=true", self.go("cursor", profile, data))
-                self.assertEqual(json.loads(self.go("door", profile, data))["enabled"], True)
+                door = self.go("door", profile, data)
+                self.assertTrue(json.loads(door)["enabled"] if profile != PERSONAL else door == "", "the door is on the work computer only")
                 self.assertEqual(json.loads(self.go("lead", profile, data))["enabled"], True)
                 self.assertEqual(json.loads(self.go("gate", profile, data))["enabled"], True)
                 self.assertTrue(self.marker.exists(), "the hook was not asked for its entries")
@@ -322,12 +323,11 @@ class HookInstallers(unittest.TestCase):
     def test_the_agent_host_pod_keeps_them(self):
         data = "container:\n  enabled: true\n"
         self.assertIn("T3_WANT=true", self.go("claude", PERSONAL, data))
-        self.assertEqual(json.loads(self.go("door", PERSONAL, data))["enabled"], True)
+        self.assertEqual(self.go("door", PERSONAL, data), "")
 
     def test_the_remove_switch_still_wins_everywhere(self):
         data = "agentHost:\n  removeCoordinatorHook: true\ninstances:\n  coordinator:\n    repo: %s\n" % (self.home / "git/coordinator")
         self.assertIn("T3_WANT=false", self.go("claude", PERSONAL, data))
-        self.assertEqual(json.loads(self.go("door", PERSONAL, data))["enabled"], False)
 
 
 

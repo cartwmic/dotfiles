@@ -2075,6 +2075,7 @@ class Credential(unittest.TestCase):
         self.assertIsNone(check("cat peers/1.toml", cwd="/home/u/git/app"))
 
 
+@unittest.skipIf(PERSONAL_RENDER, "the rule is on the work computer only")
 class DoorDelivery(unittest.TestCase):
     """Rule `door`: a command named by a playbook rule's `At:` line is refused once with the rule text, by asking the coordinator's renderer (here a stub script).
     The real script and `bash_rules.py` are copied beside a `door.json` that points at the stub and an index of the prefixes the renderer answers for."""
@@ -2269,31 +2270,17 @@ class DoorDelivery(unittest.TestCase):
         run = subprocess.run(["chezmoi", "--source", str(ROOT), "--config", str(config), "--config-format", "yaml", "--destination", str(home), "execute-template"],
                              input=(HOOKS / "door.json.tmpl").read_text(), capture_output=True, text=True, env=dict(os.environ, HOME=str(home)), timeout=60)
         self.assertEqual(run.returncode, 0, run.stderr)
-        return home, json.loads(run.stdout)
+        return home, run.stdout
 
     @unittest.skipUnless(shutil.which("chezmoi"), "chezmoi is not installed")
-    def test_the_rendered_file_names_each_profiles_own_renderer_and_state_directory(self):
-        home, personal = self.render("personal")
-        self.assertEqual(personal["state"], str(home / ".local/share/coordinator"))
-        self.assertEqual(personal["command"][-2:], [str(home / "git/coordinator/src/t3-hook/hook.ts"), "--door"])
-        home, work = self.render("axon-work-computer")
+    def test_the_rendered_file_names_the_work_renderer_and_state_directory_and_is_empty_on_personal(self):
+        home, text = self.render("axon-work-computer")
+        work = json.loads(text)
         self.assertEqual(work["state"], str(home / ".local/share/coordinator-work"))
         self.assertEqual(work["command"][-2:], [str(home / "coordinator-work/src/t3-hook/hook.ts"), "--door"])
         self.assertIs(work["enabled"], True)
-        self.assertIs(personal["enabled"], False)   # the personal desktop installs none of the coordinator's hooks by default (coordinator_hook_off)
-        _, named = self.render("personal", "  instances:\n    coordinator:\n      repo: /srv/coordinator\n")
-        self.assertIs(named["enabled"], True)   # on when local data names a checkout on purpose
-
-    @unittest.skipUnless(shutil.which("chezmoi"), "chezmoi is not installed")
-    def test_remove_coordinator_hook_renders_the_door_off(self):
-        _, off = self.render("personal", "  agentHost:\n    removeCoordinatorHook: true\n")
-        self.assertIs(off["enabled"], False)
-        _, on = self.render("personal", "  agentHost:\n    removeCoordinatorHook: false\n  instances:\n    coordinator:\n      repo: /srv/coordinator\n")
-        self.assertIs(on["enabled"], True)
-        _, wins = self.render("personal", "  agentHost:\n    removeCoordinatorHook: true\n  instances:\n    coordinator:\n      repo: /srv/coordinator\n")
-        self.assertIs(wins["enabled"], False)
-        _, work = self.render("axon-work-computer", "  agentHost:\n    removeCoordinatorHook: false\n")
-        self.assertIs(work["enabled"], True)
+        self.assertEqual(self.render("personal")[1], "")
+        self.assertEqual(self.render("personal", "  instances:\n    coordinator:\n      repo: /srv/coordinator\n")[1], "")
 
     def test_a_renderer_that_tells_once_per_run_lets_the_same_command_pass_the_second_time(self):
         told = Path(self.tmp) / "told.json"
