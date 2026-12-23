@@ -17,7 +17,6 @@ executable_passage-review: 1
 executable_qmd: 2
 executable_qmd-refresh: 3
 executable_qmd-refresh-scheduled: 6
-executable_session-cost: 1
 executable_session-recap: 2
 executable_shx-note-image: 1
 executable_shx-waiting: 1

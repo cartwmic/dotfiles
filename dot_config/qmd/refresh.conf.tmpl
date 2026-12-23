@@ -3,7 +3,7 @@
 cleanup={{ includeTemplate "qmd_refresh_cleanup" . }}
 # embed=off: the refresh job runs `qmd-export` and `qmd update` only (keyword search, ask #1452): no `qmd embed`, no model check, no `qmd cleanup`.
 # Set chezmoi data qmd.refresh.embed: true and apply to turn it on. Any other value fails the render.
-{{- /* embed: "on" or "off". Local chezmoi data: qmd.refresh.embed (default false). Inline here, not a .chezmoitemplates/ file: tests/golden-effects/work-mac.jsonl pins every file there. */ -}}
+{{- /* embed: "on" or "off". Local chezmoi data: qmd.refresh.embed (default false). */ -}}
 {{- $embed := dig "qmd" "refresh" "embed" false . | printf "%v" -}}
 {{- if not (has $embed (list "true" "false")) }}
 {{-   fail (printf "qmd.refresh.embed must be true or false, got %q" $embed) }}
