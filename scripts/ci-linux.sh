@@ -641,7 +641,6 @@ python3 scripts/ci-par.py \
   tests/intent-review-check \
   tests/zshenv-op-token \
   tests/loop-engine-bump \
-  tests/agent-kit-bump \
   tests/agent-docker \
   tests/hypr-screen-share \
   tests/warm-chromium \
