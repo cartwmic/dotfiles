@@ -210,7 +210,19 @@ A review needs the header on its main text, also when it has only line comments.
 
 **Its own part.** `gh_comment.py` runs after `gh_policy.py` and loads the check, `gh_comment_check.py`, inside the call. When the check fails (an exception, a file that does not parse, a missing file), gh runs after one warning line, and the issue, merge and close rules have already had their say. The header's form is in `gh_agent_header.py`, the markers in `gh_policy.py`. `loop_engine_bump.py` and `check-release-pins.py` use that file too, so their closing notes carry the header when an agent runs them and are unchanged in CI. The close rule above judges those notes first, and the header does not change its answer.
 
-**Not covered:** T3's own comment tools, which are not shell commands; the real gh by its full path, and `curl`; a gh alias or extension; the message of a dismissed review; comments on commits, discussions and deployments. The check does not know whether the owner approved the text.
+**Not covered:** the real gh by its full path, and `curl`; a gh alias or extension; the message of a dismissed review; comments on commits, discussions and deployments. The check does not know whether the owner approved the text.
+
+### The same rule for T3's own comment tools
+
+T3 posts `pull_request_respond`, `pull_request_review` and `comment_on_issue` itself, so they never pass the wrapper. In Claude Code, Codex, Cursor and Pi the hook that reads their text ([T3's own tools](./public-text-check.md#t3s-own-tools)) runs `hooks/t3_text_header.py` too. It uses this wrapper's header form, refusal words and switch.
+
+- Pull request text always needs the header, a review on its main text. The call does not say which host it goes to, so a GitLab merge request needs it too. A call without text passes.
+- An issue comment is checked on GitHub only, because the same tool writes to trackers whose comments a customer reads. `url` decides: github.com is checked and any other host passes. Without `url`, a key like `OPS-5` passes, and any other key, or none, is refused with a request for the link. Text that has the header always passes.
+- When the check breaks, text to these three tools is refused with the reason, and nothing else is. When the hook itself cannot run, every T3 call with public text is refused (that is the rule of the text check it is part of).
+
+**Not covered:** Antigravity (issue #2155), and text T3 posts for the owner from its own screens.
+
+Its lines in the log below have the tool in `class`, and `harness` and `duration_s` as well. Two more reasons for an allowed call: `other-tracker` and `switched-off`. One more for a refused call: `no-link`. Here `failed` means that the call was refused because the check broke, and `off` that `T3_TEXT_HEADER_OFF="reason"` in the harness's environment let it through. Turn the rule off, as below, when it refuses one comment to a tracker other than GitHub.
 
 **Log.** Every covered call is one line in `policy.jsonl` with `rule` `agent-header`: `outcome` (`allowed`, `refused`, or `failed` when the check broke and gh ran), `reason` and `marker`, next to the fields above. Reasons: `header` and `no-marker` for an allowed call; `no-header`, `unreadable-text` and `unreadable-call` for a refused one; the exception's type for a failure. Never the text. The log cannot show that an agent's call was missed, so look into a reported miss and add its marker.
 
