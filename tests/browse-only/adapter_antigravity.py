@@ -31,7 +31,7 @@ import old_suite  # noqa: E402
 
 HOOKS = ROOT / "dot_local/share/agent-harness/hooks"
 ADAPTER = HOOKS / "executable_browse_only_antigravity.py"
-SHARED = ("browse_only_hook.py", "browse_only.py", "guard_deadline.py", "caller_limits.py")  # the last starts the guard in Antigravity
+SHARED = ("browse_only_hook.py", "browse_only.py", "check_files.py", "guard_deadline.py", "caller_limits.py")  # the last starts the guard in Antigravity
 CASES = ROOT / "tests/browse-only/cases.json"
 NAME = "agent-harness-shell-guard"
 MARK = "browse_only_antigravity.py"

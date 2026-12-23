@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -655,6 +656,8 @@ def hook_files(source, profile, variants):
         excluded.update(("caller_limits.py", "pr_plane_key.py", "shartifact_vouch_gate.py", "vouch_adapter.py", "t3_text_gate.py", "t3_text_leak.py"))
     if profile in (WORK, POD):
         excluded.add("cursor_agent_check.py")
+    if profile in (WORK, POD) or sys.platform != "linux":
+        excluded.add("check_files_watch.py")   # the look runs on the personal desktop only
     for name in sorted(bundle_files(source / SOURCE / "hooks")):
         dest = name.removeprefix("executable_").removesuffix(".tmpl")
         if dest not in excluded:
@@ -662,12 +665,17 @@ def hook_files(source, profile, variants):
     if "cursor" in variants:
         for path in sorted((source / "dot_cursor/hooks").glob("executable_*.py")):
             files[path.relative_to(source)] = Path(".cursor/hooks") / path.name.removeprefix("executable_")
+    # A whole folder on the list of the checks' own files: every file chezmoi installs there is compared, not only index.ts.
+    protected = {entry["path"] for entry in tomllib.loads((source / ".chezmoidata.toml").read_text())["checkFiles"]["files"]}
     if profile != WORK:
         files[Path("dot_local/bin/executable_agent-check")] = Path(".local/bin/agent-check")
     for extension in (*GUARDS, "lead-turn-end"):
         if profile == WORK and extension in ("agent-check", "shartifact-vouch"):
             continue
-        for name in ("index.ts", "config.json.tmpl") if extension == "lead-turn-end" else ("index.ts",):
+        names = {"index.ts", "config.json.tmpl"} if extension == "lead-turn-end" else {"index.ts"}
+        if f".pi/agent/extensions/{extension}/" in protected:
+            names |= {name for name in bundle_files(source / PI_EXTENSIONS / extension) if ".test." not in name}
+        for name in sorted(names):
             files[PI_EXTENSIONS / extension / name] = Path(".pi/agent/extensions") / extension / name.removesuffix(".tmpl")
     return files
 

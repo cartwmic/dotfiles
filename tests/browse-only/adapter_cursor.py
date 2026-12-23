@@ -144,7 +144,7 @@ class CursorAdapterCases(unittest.TestCase):
             shutil.copy(ADAPTER, home / ".cursor/hooks/browse_only_guard.py")
             deployed = home / ".local/share/agent-harness/hooks"
             deployed.mkdir(parents=True)
-            for src in (HOOK, HOOK_CORE):
+            for src in (HOOK, HOOK_CORE, HOOK_CORE.with_name("check_files.py")):
                 if src.is_file():
                     shutil.copy(src, deployed / src.name)
             (cls.tmp / ("state-" + profile)).mkdir(parents=True)

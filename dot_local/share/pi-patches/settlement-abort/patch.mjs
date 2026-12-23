@@ -1,8 +1,0 @@
-// Entry point (apply loop, onchange hash, proofs). Selects the payload for the installed Pi minor series; see ../pi-select.mjs.
-import { dispatchByPiVersion } from "../pi-select.mjs";
-
-dispatchByPiVersion(import.meta.url, {
-	name: "settlement-abort",
-	packageEnv: "PI_SETTLEMENT_ABORT_PACKAGE",
-	variants: { "1.1": "patch.pi-1.1.mjs", "1.2": "patch.pi-1.2.mjs" },
-});
