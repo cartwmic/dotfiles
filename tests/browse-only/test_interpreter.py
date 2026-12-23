@@ -16,6 +16,7 @@ LINES = [
     ("dot_claude/modify_settings.json.tmpl", r"browse_only_hook\.py"),
     ("dot_cursor/modify_hooks.json.tmpl", r"browse_only_guard\.py"),
     ("dot_gemini/config/modify_hooks.json.tmpl", r"browse_only_antigravity\.py"),
+    (".chezmoitemplates/caller_limits_command", r"browse_only_antigravity\.py"),
     (".chezmoitemplates/codex_guard_command", r"--harness codex"),
 ]
 

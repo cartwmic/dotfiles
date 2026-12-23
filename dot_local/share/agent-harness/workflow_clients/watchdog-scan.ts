@@ -317,6 +317,8 @@ function pruneFailures(alerted: Alerted, now: number): void {
 // A run whose notice went to nobody. It may be waiting unseen.
 const isLostNotice = (row: Record<string, unknown>): boolean => row.outcome === "notify-thread-failed" || (row.stage === "ask-owner" && row.outcome === "notify-failed");
 const CLEAR_STALLED = "coordinator-clear-stalled-failed";
+// caller_limits.py writes such a row at every call it has no answer for. Its detail never changes, so the rows are one failure and told once.
+const RECORD_UNREADABLE = "record-read-failed";
 // What makes two failure rows the same failure: workflow, stage, outcome and detail, with no time and no run. A row with no detail therefore matches every run of that workflow with the same stage and outcome.
 // Two kinds are told to the Coordinator and have a name that lasts, so their detail (an error text, a count) is left out: a lost notice is its run and question, since each run waits on its own; a stuck clear is one thing.
 export function failureKey(row: Record<string, unknown>): string {
@@ -1834,6 +1836,7 @@ async function scanCandidatesBody(now: number, p: ReturnType<typeof watchdogPath
           }
           // The Coordinator's own clear keeps being skipped. This row exists only to say so.
           if (row.outcome === CLEAR_STALLED) found.stuck.push(`the Coordinator's scheduled clear is stuck: ${row.consecutiveSkips ?? "?"} skips in a row (last reason: ${row.reason ?? "?"})`);
+          if (row.outcome === RECORD_UNREADABLE) found.stuck.push(`new T3 threads are refused tools on ${stewardHostname()}, because the check of what a thread may use cannot read T3's record. The reason is in ~/.local/state/agent-harness/guard.jsonl there, in the lines with record-unreadable`);
           return `${row.workflow ?? "?"} ${row.stage ? row.stage + " " : ""}${row.outcome}`;
         },
         { alerted, prefix: "failure", repeatKey: failureKey },

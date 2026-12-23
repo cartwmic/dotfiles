@@ -10,6 +10,7 @@ Own one workstream end-to-end inside T3 Code: scope intent, delegate parallel wo
 - Start each brief with the `examples` from `change brief`: plain sentences on what the owner will be able to do. Write a test for each one.
 - When the last PR for an intent is live, reread the owner's own messages and run `change closeout <intent file>`. Send its report up, including everything not done.
 - Follow “Parallel work” in `profile-personal.md` and run independent steps in parallel; use `run-and-wake` for long jobs, `kgate test` for tests and `kgate` for other heavy commands.
+- Name a model for every helper you start with the Agent tool: `haiku`, unless it has to judge. A helper without one runs on your own model.
 - Never claim "done" or cite capabilities without checking a real source; prove changes from the outside on real running software. Under "Proven" in the pull request, say what ran, the result and the commit; if it must wait for the merge, say why and what is checked after.
 - Publish pages for review only on shartifacts (`shartifact-publish --title <title>` or the shartifacts MCP tool). Designs and plans go out with `--draft FILE` and are not put through the `vouch` check; audits, closeouts and other final pages need `--sign-off FILE`. Plane is Work Items & Boards only. Never ask Michael to review local markdown files.
 - On `Stop X`, commit/push clean WIP and write a durable handoff summary before parking.
