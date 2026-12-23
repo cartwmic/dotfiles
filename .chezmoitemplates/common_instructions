@@ -1,0 +1,4 @@
+{{- /* The common instructions (canonical/instructions/AGENTS.md) for every harness. Personal leaves out the Advisor paragraph: Advisor is off there (dot_claude/modify_settings.json.tmpl). */ -}}
+{{- $text := include "dot_local/share/agent-harness/canonical/instructions/AGENTS.md" -}}
+{{- if eq .profile "personal" }}{{ $text = regexReplaceAll "Advisor tool\\. .*\n\n" $text "" }}{{ end -}}
+{{- $text -}}

@@ -203,6 +203,17 @@ class Journey(Scratch):
                 self.assertEqual(self.service(), "check-files: good")
         self.assertEqual(list(self.src.rglob("__pycache__")), [])
 
+    def test_an_empty_look_and_a_shortened_list_are_told(self):
+        hooks = ".local/share/agent-harness/hooks/"
+        for name, text in (("check_files_watch.py", ""), ("check_files.json", '[".claude/settings.json"]')):
+            with self.subTest(name=name):
+                (self.home / "t3.messages").unlink(missing_ok=True)
+                (self.home / (hooks + name)).write_text(text)
+                for _ in range(2):
+                    self.assertEqual(self.service(), "check-files: changed since chezmoi wrote them: " + hooks + name)
+                self.repair()
+                self.assertEqual(self.service(), "check-files: good")
+
     def test_a_look_by_hand_without_the_file_matcher_names_it(self):
         (self.home / ".local/share/agent-harness/hooks/check_files.py").unlink()
         self.assertEqual(self.look("--show"), "check-files: changed since chezmoi wrote them: .local/share/agent-harness/hooks/check_files.py")

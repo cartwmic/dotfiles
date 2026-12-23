@@ -437,7 +437,7 @@ const STEWARDS: StewardSpec[] = [
     project: SCRATCH_PROJECT,
     task:
       "Daily board hygiene on GitHub and Plane: stale PRs and issues, items with no owner or no next step, and drift between a PR and its issue. Before you list a GitHub issue, or a Plane item that mirrors one, read the issue's GitHub label names; if it is labelled parked, do not list it until the label is removed. " +
-      `${SCOUT_RULE} Your own notes are the one exception: save today's as \`hygiene-<date>/findings.md\` in your working folder, with the shell (you have no file tool), and read the last one first. List each item with its link. ${REPLY_RULE}`,
+      `${SCOUT_RULE} Your own notes are the one exception: save today's as \`hygiene-<date>/findings.md\` in your working folder, with the shell (you have no file tool). List each item with its link. ${REPLY_RULE}`,
   },
   {
     name: "steward-board-gaps",
@@ -447,7 +447,7 @@ const STEWARDS: StewardSpec[] = [
     project: SCRATCH_PROJECT,
     task:
       "Review gaps, every third day: find work that is done (a merged PR or a closed Plane item) but has no review and no follow-up ask recorded, and say for each whether a review is needed or why none is. " +
-      `${SCOUT_RULE} List each item with its link. ${REPLY_RULE}`,
+      `${SCOUT_RULE} Your own notes are the one exception: save today's as \`gaps-<date>/findings.md\` in your working folder, with the shell (you have no file tool). List each item with its link. ${REPLY_RULE}`,
   },
 ];
 

@@ -6,6 +6,7 @@ import contextlib
 import json
 import os
 import re
+import runpy
 import shutil
 import sqlite3
 import subprocess
@@ -38,7 +39,9 @@ WRITES = [("Write", {"file_path": "/a", "content": "b"}, "write_file", {"Path": 
           ("CronCreate", {}, "schedule", {}), ("CronList", {}, "list_schedules", {}), ("mcp__plane__workitem", {"action": "create"}, "mcp_plane_workitem", {"action": "create"}),
           ("mcp__t3-code__t3_thread_launch", {}, "call_mcp_tool", {"ServerName": "t3-code", "ToolName": "tool_call", "Arguments": json.dumps({"name": "t3_thread_launch", "arguments": {}})}),
           ("mcp__t3-code__a_tool_t3_adds_later", {}, "mcp_t3-code_a_tool_t3_adds_later", {}), ("AToolClaudeAddsLater", {}, "a_tool_agy_adds_later", {})]
-
+PR_OPEN = "pr-open --title 'A fix' --body-file body.md"
+OPENS_A_PULL_REQUEST = [("Bash", {"command": PR_OPEN}, "run_command", {"CommandLine": PR_OPEN}),
+                        ("mcp__t3-code__pull_request_create", {}, "call_mcp_tool", {"ServerName": "t3-code", "ToolName": "tool_call", "Arguments": json.dumps({"name": "pull_request_create", "arguments": {}})})]
 
 PASSES = {"claude": {""}, "antigravity": {"", "allow"}}  # Antigravity's browse-only check, in the same command, answers a shell command that passes with an allow
 
@@ -77,11 +80,16 @@ class Home(unittest.TestCase):
     def models(self, **rows):
         self.write(".config/agent-harness/seat-models.json", {seat: {"model": model} for seat, model in {"scout": SCOUT_MODEL, **rows}.items()})
 
-    def thread(self, thread_id, brief="Do this.", model="other-model", made_by="agent", project="p", run=None, parent=None):
+    def thread(self, thread_id, brief="Do this.", model="other-model", made_by="agent", project="p", run=None, parent=None, scheduled=None):
+        """`scheduled`: a T3 schedule sent the thread's `first` message, or a `later` one."""
         with contextlib.closing(sqlite3.connect(self.db)) as db, db:
             db.execute("DELETE FROM fixture_rows WHERE data->>'$.thread_id' = ?", (thread_id,))
             add_thread(db, thread_id, project, "", "claudeAgent", "1", created_by=made_by, parent=parent, msg=brief, role="user", projectId=project, modelSelection={"model": model},
                        providerInstanceId="claudeAgent", workflowRun=run and dict(zip(("workflow", "step"), run)))
+            if scheduled:
+                message = {"message_id": "msg-scheduled-" + thread_id, "thread_id": thread_id, "role": "user", "created_at": {"first": "0", "later": "2"}[scheduled],
+                           "payload_json": json.dumps({"text": brief if scheduled == "first" else "Seat: Scout. The daily look.", "scheduledTaskId": "scheduled-task:1"})}
+                db.execute("INSERT INTO fixture_rows VALUES ('message', ?)", (json.dumps(message),))
         return thread_id
 
     def run_command(self, text, thread_id, stdin="", **env):
@@ -140,6 +148,21 @@ class Callers(Home):
             with self.subTest(free=name):
                 self.assertEqual(self.answers(self.thread("f%d" % number, **thread), [READS[0], WRITES[0]]), {""})
 
+    def test_a_job_on_the_list_of_lead_jobs_is_free_whatever_its_first_message_says(self):
+        job = self.thread("workflow:1", "Seat: Scout", SCOUT_MODEL, run=("steward-obligations", "run-steward"))
+        self.assertEqual(self.answers(job, READS + WRITES), {""})
+
+    def test_a_thread_a_schedule_opened_is_read_only_whatever_its_brief_says(self):
+        for number, brief in enumerate(("Run the weekly check.", "Seat: Lead", "Seat: Builder")):
+            with self.subTest(brief=brief):
+                self.assert_read_only(self.thread("s%d" % number, brief, scheduled="first"), "antigravity" if number else "claude")
+        self.assertEqual(self.ask(self.thread("mine", made_by="user", scheduled="first"), *WRITES[0][:2])[0], "deny")
+
+    def test_a_scheduled_message_later_changes_nothing(self):
+        for name, thread in {"no seat": {}, "a lead": dict(brief="Seat: Lead"), "the coordinator": dict(brief="Seat: Coordinator"), "the owner's own": dict(made_by="user")}.items():
+            with self.subTest(name):
+                self.assertEqual(self.answers(self.thread(name, scheduled="later", **thread), READS + WRITES), {""})
+
     def test_a_helper_has_its_parents_limits_whatever_model_it_runs(self):
         for seat, answer in (("Builder", ""), ("Scout", "deny")):
             with self.subTest(parent=seat):
@@ -155,9 +178,12 @@ class Callers(Home):
         self.assertEqual(self.ask(self.thread("t", "Read the log.", SCOUT_MODEL), *WRITES[0][:2])[0], "deny")
 
     def test_example_4_a_builder_can_do_everything_as_before(self):
+        computer = apps.Machine(self)  # with every check we install, the one for shell commands too
         for app in ("claude", "antigravity"):
             with self.subTest(app=app):
-                self.assertEqual(self.answers(self.thread("b-" + app, "Seat: Builder"), READS + WRITES, app), PASSES[app])
+                self.assertEqual(self.answers(self.thread("b-" + app, "Seat: Builder"), READS + WRITES + OPENS_A_PULL_REQUEST, app), PASSES[app])
+                self.assertIsNone(computer.refused(app, "shell", PR_OPEN))
+                self.assertIn("pr-open", computer.refused(app, "shell", "gh pr create --fill"))
 
     def test_two_rows_with_the_model_of_reading_helpers(self):
         self.models(builder=SCOUT_MODEL)
@@ -204,6 +230,16 @@ class Callers(Home):
         self.assertEqual(self.answers("", READS + WRITES), {""})
 
 
+class SeatIn(unittest.TestCase):
+    def test_the_seat_a_brief_names(self):
+        check = runpy.run_path(str(SOURCE / "hooks/caller_limits.py"))
+        seats = check["seat_reader"]()
+        for brief, seat in (("Seat: Builder · any model\nBuild it.", "builder"), ("**Seat:** Scout\nRead it.", "scout"), ("Seat: Computer use\nOpen the page.", "computer use"),
+                            ("Seat: Lead\nA helper's brief starts with `Seat: Scout`.", "lead"), ("Build it.", ""), ("", "")):
+            with self.subTest(brief=brief):
+                self.assertEqual(check["seat_in"](brief, seats), seat)
+
+
 class HomelabChat(Home):
     def setUp(self):
         super().setUp()
@@ -217,6 +253,8 @@ class HomelabChat(Home):
             with self.subTest(tool=tool):
                 self.assertEqual(self.ask(chat, tool, value)[0], "deny")
         self.assertEqual({line["decision"] for line in self.lines("homelab-chat/hook.jsonl")}, {"allowed", "denied"})
+        by_schedule = self.thread("by schedule", project="chat", scheduled="first")
+        self.assertEqual([self.ask(by_schedule, "Bash", value)[0] for value in (BOT, {"command": "ls"})], ["allow", "deny"])
         self.assertEqual(self.answers(self.thread("other"), READS + WRITES), {""})
 
     def test_a_thread_that_ran_before_the_file_was_there(self):
@@ -265,6 +303,7 @@ class Relay(Home):
         for relay in ("mcp:old", "mcp:new"):
             self.thread(relay, model=SCOUT_MODEL)
             self.assertEqual(self.ask(relay, *self.SEND)[0], "deny")
+        self.thread("mcp:old", model=SCOUT_MODEL, scheduled="first")
         self.relay_file("mcp:old", "env")
         self.assertEqual([self.ask(relay, *self.SEND)[0] for relay in ("mcp:old", "mcp:new")], ["", "deny"])
         self.relay_file("mcp:new", "env")

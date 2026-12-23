@@ -41,6 +41,8 @@ def render(profile, template=None):
 # The playbook and work-profile fragments as the work profile renders them, included right after the heading block.
 PLAYBOOK_SECTION = render("axon-work-computer", PLAYBOOK_TEMPLATE).rstrip("\n") + "\n\n"
 WORK_RULE = render("axon-work-computer", INSTR / "profile-work.md").rstrip("\n") + "\n\n"
+# The one paragraph of the common text that personal leaves out (.chezmoitemplates/common_instructions).
+ADVISOR_RULE = next(line for line in (INSTR / "AGENTS.md").read_text(encoding="utf-8").splitlines() if line.startswith("Advisor tool.")) + "\n\n"
 
 
 @unittest.skipUnless(shutil.which("chezmoi"), "chezmoi not installed")
@@ -57,11 +59,12 @@ class AgentsRenderTests(unittest.TestCase):
         self.assertEqual(render("axon-work-computer").count(PLAYBOOK_SECTION), 1)
         self.assertNotIn("## Axon playbook", render("personal"))
 
-    def test_the_profiles_differ_only_by_the_playbook_and_the_profile_rules(self):
+    def test_the_profiles_differ_only_by_the_playbook_the_profile_rules_and_the_advisor_paragraph(self):
         personal, work = render("personal"), render("axon-work-computer")
+        self.assertEqual((work.count(ADVISOR_RULE), personal.count("Advisor tool")), (1, 0))
         self.assertEqual(
             personal.replace(PERSONAL_RULE, "", 1),
-            work.replace(PLAYBOOK_SECTION, "", 1).replace(WORK_RULE, "", 1),
+            work.replace(PLAYBOOK_SECTION, "", 1).replace(WORK_RULE, "", 1).replace(ADVISOR_RULE, "", 1),
         )
 
 

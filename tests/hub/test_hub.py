@@ -543,7 +543,7 @@ class ApplyPathTest(unittest.TestCase):
         self.apply(*self.targets())
         baseline = self.read()  # what an apply leaves with the hub off: the other keys these scripts own are added here
         settled = json.loads(FIXTURE)  # plus the "Auto-compact after" values and idleCompaction the script sets (tests/t3-hub covers them)
-        settled["providerInstances"]["claudeAgent"]["config"] = {"autoCompactWindow": "200000"}
+        settled["providerInstances"]["claudeAgent"]["config"] = {"autoCompactWindow": "500000"}
         settled["providerInstances"]["claudeAgent"]["environment"] = [{"name": "CLAUDE_CODE_FIZZY_GROVE", "sensitive": False, "value": "1"}]  # tests/t3-hub covers it
         settled["idleCompaction"] = "beforeCacheExpires"
         settled["worktreesDirectory"] = "/Volumes/Workshop/macbook/t3-worktrees" if sys.platform == "darwin" else "%s/t3-worktrees" % self.home

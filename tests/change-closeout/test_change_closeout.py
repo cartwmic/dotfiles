@@ -110,6 +110,8 @@ class ChangeCloseout(unittest.TestCase):
         brief = self.change("brief").splitlines()
         self.assertIn("Write a test for each sentence", brief[0])
         self.assertEqual(brief[1:5], [*EXAMPLES, "Owner lines", "1. Refunds by text."])
+        asked = [line for line in brief if "'New for you: <one plain sentence of at most 120 characters" in line]
+        self.assertEqual((len(asked), "'New for you: nothing new'" in asked[0]), (1, True), brief)
 
     def test_a_new_intent_needs_examples(self):
         self.intent(examples=None)

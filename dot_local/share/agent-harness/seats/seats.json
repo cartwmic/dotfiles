@@ -116,7 +116,7 @@
       "deny_tool_classes": ["artifact", "unused_orchestration", "file_write", "notebook_write", "worktree", "schedule", "agent_control", "design_sync", "t3_orchestration"],
       "mcp_scope": "none",
       "skills": { "keep": ["correcting-repeated-mistakes", "hindsight-memory"] },
-      "compaction_window": 200000,
+      "compaction_window": 500000,
       "advisor": { "enabled": false },
       "harnesses": { "claude": { "seat_default_model": true } }
     }

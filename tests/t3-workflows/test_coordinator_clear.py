@@ -160,8 +160,6 @@ runScenario(async () => {
     const savedPath = `${statePath}.unsent`;
     if (c.saved !== undefined) fs.writeFileSync(savedPath, c.saved);
     for (const name of c.folders ?? []) fs.mkdirSync(path.join(dir, name));   // no file can be read or written under this name, for root too
-    process.env.DECISION_CLI_LOG = path.join(dir, 'decision-cli.jsonl');
-    fs.writeFileSync(process.env.DECISION_CLI_LOG, (c.digests ?? []).map((x) => JSON.stringify(x) + '\n').join(''));
     const turnWrites = () => {
       if (c.note !== undefined) fs.writeFileSync(statePath, c.note);
       if (c.breaks) fs.mkdirSync(path.join(dir, c.breaks));
@@ -330,74 +328,75 @@ runScenario(async () => {
   const otherHost = await runCase({ host: 'agent-host', note: NOTE }); cases += 1;
   same([otherHost.outcome, names(otherHost)], ['skipped-disabled', []], 'a host the approval does not list runs nothing');
 
-  // 9. the notices for the owner: they leave the note only after a digest that ran in Main. The heading carries the words the Coordinator really adds.
-  const MAIN = 'a6ef7baf-c273-4a3e-91f8-535cef4d7aaf';
-  const oldNote = '## Unsent FYIs (for next digest)\n- A small update.\n- Another update.\n';
-  const lostOne = '## Unsent FYIs (since the last digest)\n- Another update.\n- A new one.\n## Conversations\n- None.\n';
+  // 9. the notices for the owner: each leaves the note only when its words stand in a message Main posted. The heading carries words, as the Coordinator really adds.
+  const oldNote = '## Unsent FYIs (for the owner)\n- A small update.\n- Another update.\n';
+  const lostOne = '## Unsent FYIs (since 06:16Z)\n- Another update.\n- A new one.\n## Conversations\n- None.\n';
   const putBack = lostOne.replace('- A new one.\n', '- A new one.\n- A small update.\n');
   const both = '\n## Unsent FYIs\n- A small update.\n- Another update.\n';   // STATE.md.unsent
   const flags = { 'run-3': true };
-  const second = Math.floor(Date.now() / 1000) - 600;
-  const at = (s) => new Date(s * 1000);
   const C = coordinatorClearMod;
-  // Which digests free a notice: the rule itself, then the same on a database that T3 made (its thread `made-done` stands for Main), then the whole clear.
-  const digest = (over = {}) => ({ cmd: 'coordinator-digest', ts: at(second).toISOString().slice(0, 19) + 'Z', duration_ms: 40_000, outcome: 'ok', thread: MAIN, ...over });
-  const turn = (status, from, to) => ({ status, from: at(second + from).toISOString(), to: to === null ? '' : at(second + to).toISOString() });
-  const ended = [turn('completed', -20, 90)];
-  for (const [name, digests, shown, turns = ended] of [
-    ['a digest that succeeded in Main', [digest()], true],
-    ['a failed digest, and one that succeeded after it', [digest({ outcome: 'cli-error' }), digest()], true],
-    ['no digest', [], false],
-    ['a digest that failed', [digest({ outcome: 'cli-error' })], false],
-    ['a digest that timed out in Main while one succeeded elsewhere', [digest({ outcome: 'timeout' }), digest({ thread: 'mcp:other' })], false],
-    ['a digest whose caller is not known', [digest({ thread: null })], false],
-    ['a digest logged before callers were', [digest({ thread: undefined })], false],
-    ['a digest from before the note was last written', [digest({ ts: at(second - 7200).toISOString() })], false, [turn('completed', -7220, 90)]],
-    ['a digest with no time', [digest({ ts: undefined })], false],
-    ['another tool in Main', [digest({ cmd: 'decision-answer' })], false],
-    ['a digest in the same second as its turn began', [digest()], true, [turn('completed', 0.4, 90)]],
-    ['a digest whose turn was stopped before Main replied', [digest()], false, [turn('cancelled', -20, 5)]],
-    ['a digest whose turn failed', [digest()], false, [turn('failed', -20, 5)]],
-    ['a digest whose turn still runs', [digest()], false, [turn('running', -20, null)]],
-    ['a digest no turn is known for', [digest()], false, []],
-    ['a stopped digest between turns that ran none', [digest()], false, [turn('completed', -90, -30), turn('cancelled', -20, 5), turn('completed', 10, 60)]],
-    ['a stopped digest, and one that Main finished', [digest(), digest({ ts: at(second + 100).toISOString() })], true, [turn('cancelled', -20, 5), turn('completed', 95, 160)]],
-  ]) same(C.digestShown(digests, turns, MAIN, (second - 3600) * 1000), shown, name);
-
-  const noteDir = fs.mkdtempSync(path.join(scenRoot, 'digest-'));
-  const noteFile = path.join(noteDir, 'STATE.md');
-  process.env.DECISION_CLI_LOG = path.join(noteDir, 'decision-cli.jsonl');
-  const saveWith = async (thread, ts, db) => {
-    process.env.COORDINATOR_CLEAR_DB = db;
-    fs.writeFileSync(noteFile, oldNote);
-    fs.utimesSync(noteFile, new Date('2026-12-22T17:00:00Z'), new Date('2026-12-22T17:00:00Z'));
-    fs.writeFileSync(process.env.DECISION_CLI_LOG, JSON.stringify(digest({ thread, ts })) + '\n');
-    return C.saveNotices(noteFile, thread);
-  };
-  const made = t3MadeDb();
   const two = ['A small update.', 'Another update.'];
-  const doneTurn = { status: 'completed', from: '2026-12-22T17:16:02.380Z', to: '2026-12-22T17:16:05.323Z' };
-  process.env.COORDINATOR_CLEAR_DB = made;
-  same(await C.turnsSince('made-done', Date.parse('2026-12-22T17:00:00Z')), [doneTurn], 'the turn as T3 wrote it');
-  same(await C.saveNotices(noteFile, 'made-done'), { status: 'none', keep: [], shown: [] }, 'no note yet');
-  same(await saveWith('made-done', '2026-12-22T17:16:02Z', made), { status: 'digest-asked', keep: [], shown: two }, 'a digest in a turn that ended frees the notices');
-  same(await saveWith('made-running', '2026-12-22T17:16:05Z', made), { status: 'no-digest', keep: two, shown: [] }, 'a digest in a turn that still runs does not');
-  same(await saveWith('made-done', '2026-12-22T17:16:02Z', path.join(noteDir, 'missing.sqlite')), { status: 'no-digest', keep: two, shown: [] }, 'when T3 cannot be read, every notice is kept');
-  // That last call saved both notices. They stay saved after a later digest: it may have been made from a note without them.
-  same(await saveWith('made-done', '2026-12-22T17:16:02Z', made), { status: 'digest-asked', keep: two, shown: [] }, 'a digest does not free notices an earlier run saved');
+  const [first, second] = two;
+  const noteDir = fs.mkdtempSync(path.join(scenRoot, 'shown-'));
+  const noteFile = path.join(noteDir, 'STATE.md');
+  // The reader, on a database T3 made: `made-background-done` holds two answers of its agent and two messages to it, `made-running` one message to it.
+  const readSince = (thread, at) => C.postedSince(thread, Date.parse(at));
+  process.env.COORDINATOR_CLEAR_DB = t3MadeDb();
+  for (const [thread, at, expected, name] of [
+    ['made-background-done', '2026-12-22T17:16:00.000Z', ['ok', 'ok'], 'only what the agent posted counts, not what it was sent'],
+    ['made-background-done', '2026-12-22T17:16:11.704Z', ['ok'], 'a message posted at the very time that counts'],
+    ['made-background-done', '2026-12-22T17:16:11.705Z', [], 'a message posted before the time that counts'],
+    ['made-running', '2026-12-22T17:16:00.000Z', [], 'what other threads posted does not count'],
+  ]) same(await readSince(thread, at), expected, name);
+  process.env.COORDINATOR_CLEAR_DB = path.join(noteDir, 'missing.sqlite');
+  same(await readSince('made-background-done', '2026-12-22T17:16:00.000Z'), [], 'when T3 cannot be read, nothing counts as posted');
 
-  const said = (keep, shown) => C.buildUpdateBrief(noteFile, 't3run-9', keep, shown).split('\n').filter((line) => /^- |^A digest|^No digest/.test(line)).map((line) => line.slice(0, 18));
-  same(said([], two), ['A digest that Main', '- A small update.', '- Another update.'], 'the Coordinator is told what the digest showed');
-  same(said(two, []), ['No digest that Mai', '- A small update.', '- Another update.'], 'and what it must copy');
+  const saveWith = (posted, { note = oldNote, saved } = {}) => {
+    fs.rmSync(`${noteFile}.unsent`, { force: true });
+    if (saved) fs.writeFileSync(`${noteFile}.unsent`, saved);
+    fs.writeFileSync(noteFile, note);
+    const result = C.saveNotices(noteFile, posted);
+    return [result.status, result.keep, result.shown, fs.existsSync(`${noteFile}.unsent`)];
+  };
+  const ALL = ['all-shown', [], two, false], NONE = ['none-shown', two, [], true], SECOND = ['some-shown', [first], [second], true];
+  const list = `**2 notes from the Coordinator**  \n- ${first}  \n- ${second}\n`;
+  const without = '## Unsent FYIs\n- Another update.\n';   // the note lost the first notice, which an earlier run had saved
+  same(C.saveNotices(noteFile, [list]), { status: 'none', keep: [], shown: [] }, 'no note yet');
+  for (const [name, posted, expected, over] of [
+    ['both in one message', [list], ALL],
+    ['each in a message of its own', [`- ${first}`, `And: ${second} Good.`], ALL],
+    ['other spaces and line breaks', ['A small\n  update. Another\tupdate.'], ALL],
+    ['one left out', [`- ${second}`], SECOND],
+    ['one in other words', [`- A small, new update.\n- ${second}`], SECOND],
+    ['one cut short', [`- A small\n- ${second}`], SECOND],
+    ['one broken over two messages', ['A small', 'update.', second], SECOND],
+    ['printed for Main, but not posted', ['You have two notes.'], NONE],
+    ['no message at all', [], NONE],
+    ['one added after the showing', [list], ['some-shown', ['Added later.'], two, true], { note: oldNote + '- Added later.\n' }],
+    ['a saved one that was not posted', [second], SECOND, { saved: both, note: without }],
+    ['a saved one that was posted, and its file goes', [list], ALL, { saved: both, note: without }],
+  ]) same(saveWith(posted, over), expected, name);
+
+  const said = (keep, shown) => C.buildUpdateBrief(noteFile, 't3run-9', keep, shown).split('\n').filter((line) => /^- |^Main /.test(line)).map((line) => line.slice(0, 18));
+  same(said([], two), ['Main has shown the', '- A small update.', '- Another update.'], 'the Coordinator is told what the owner was shown');
+  same(said(two, []), ['Main is not known ', '- A small update.', '- Another update.'], 'and what it must copy');
+  same(said([two[0]], [two[1]]), ['Main is not known ', '- A small update.', 'Main has shown the', '- Another update.'], 'and both when one was shown');
   same(said([], []), [], 'and nothing when there are no notices');
 
-  const got = await runCase({ oldNote, digests: [digest()], note: lostOne, flags });
-  same([got.outcome, got.notices, got.note, got.saved], ['coordinator-cleared', [['no-digest', 2, 1, 0]], putBack, null], 'the lost notice is put back');
+  const got = await runCase({ oldNote, note: lostOne, flags });
+  same([got.outcome, got.notices, got.note, got.saved], ['coordinator-cleared', [['none-shown', 2, 1, 0]], putBack, null], 'the lost notice is put back');
   same(got.calls[0].opts.brief.includes('- A small update.\n- Another update.'), true, 'the prompt lists the notices');
+  // A clear that stopped after Main showed the first notice: the note is as it was, and the saved copy holds the second. The next clear puts that one back and not the first.
+  saveWith([first]);
+  const cut = fs.readFileSync(`${noteFile}.unsent`, 'utf8');
+  same([fs.readFileSync(noteFile, 'utf8'), cut], [oldNote, '\n## Unsent FYIs\n- Another update.\n'], 'a clear that stopped after a showing');
+  const afterStop = await runCase({ oldNote: NOTE, saved: cut, note: NOTE, flags });
+  same([afterStop.outcome, afterStop.note, afterStop.saved], ['coordinator-cleared', NOTE + cut.trimStart(), null], 'the next clear puts back only the notice that was not shown');
+
   const noNotices = await runCase({ oldNote: '## Unsent FYIs\n- None.\n', note: NOTE, flags });
   same([noNotices.outcome, noNotices.notices, noNotices.note, noNotices.saved], ['coordinator-cleared', [['none', 0, 0, 0]], NOTE, null], 'no notices, nothing to keep');
   const fits = await runCase({ oldNote, note: LINES(60), flags });
-  same([fits.outcome, fits.notices], ['coordinator-cleared', [['no-digest', 2, 2, 0]]], 'the notices put back do not count toward the 60 lines');
+  same([fits.outcome, fits.notices], ['coordinator-cleared', [['none-shown', 2, 2, 0]]], 'the notices put back do not count toward the 60 lines');
 
   // A clear that stops leaves the note to the Coordinator, which still has its context. The saved copy stays until a note holds every notice.
   for (const [reason, over, unsettled] of [
@@ -412,20 +411,20 @@ runScenario(async () => {
   ]) {
     const got = await runCase({ oldNote, flags, ...over });
     same([got.outcome, reasonOf(got), names(got), got.note], ['coordinator-clear-skipped', reason, ['update-state'], over.note ?? oldNote], `${reason}: the note is as the turn left it`);
-    same([got.notices, got.saved], [[['no-digest', 2, 0, unsettled]], unsettled ? both : null], `${reason}: the saved copy`);
+    same([got.notices, got.saved], [[['none-shown', 2, 0, unsettled]], unsettled ? both : null], `${reason}: the saved copy`);
   }
   // The next run keeps the saved notices, whatever the note says now.
   const next = await runCase({ oldNote: '## Unsent FYIs\n- None.\n', saved: both, note: NOTE, flags });
-  same([next.outcome, next.notices, next.note, next.saved], ['coordinator-cleared', [['none', 2, 2, 0]], NOTE + both.trimStart(), null], 'the next run puts back what an earlier run could not');
+  same([next.outcome, next.notices, next.note, next.saved], ['coordinator-cleared', [['none-shown', 2, 2, 0]], NOTE + both.trimStart(), null], 'the next run puts back what an earlier run could not');
   same(next.calls[0].opts.brief.includes('- A small update.\n- Another update.'), true, 'the prompt lists the saved notices');
   const firstNote = await runCase({ saved: both, note: NOTE, flags });
-  same([firstNote.outcome, firstNote.notices], ['coordinator-cleared', [['none', 2, 2, 0]]], 'the saved notices outlive the note itself');
+  same([firstNote.outcome, firstNote.notices], ['coordinator-cleared', [['none-shown', 2, 2, 0]]], 'the saved notices outlive the note itself');
 
   // A clear that was already running when this code arrived goes on with it: it has none of the new steps in its journal.
   const { journal } = await runCase({ note: NOTE, flags });
   const upTo = (...steps) => Object.fromEntries(steps.map((name) => [name, journal[name]]));
   const duringUpdate = await runCase({ oldNote, note: lostOne, flags, replay: upTo('check-approval', 'load-model', 'wait-for-idle') });
-  same([duringUpdate.outcome, duringUpdate.notices, duringUpdate.note], ['coordinator-cleared', [['no-digest', 2, 1, 0]], putBack], 'a clear caught before its update turn protects the notices');
+  same([duringUpdate.outcome, duringUpdate.notices, duringUpdate.note], ['coordinator-cleared', [['none-shown', 2, 1, 0]], putBack], 'a clear caught before its update turn protects the notices');
   const duringSend = await runCase({ oldNote, note: oldNote, flags, updateDone: true, replay: upTo('check-approval', 'load-model', 'wait-for-idle', 'check-state-file') });
   same(duringSend.calls.map((x) => [x.name, x.replayed === true]), [['update-state', true], ['send-fresh-context', false]], 'the finished rewrite does not run again');
   same([duringSend.outcome, duringSend.notices, duringSend.note, duringSend.saved], ['coordinator-cleared', [], oldNote, both], 'a clear caught before its send finishes; the copy it saved waits for the next clear');
@@ -481,7 +480,7 @@ class CoordinatorClearTests(unittest.TestCase):
         result = run_harness("clear-notices", r"""
 const {parseUnsentFyis} = coordinatorClearMod;
 for (const [name, note, want] of [
-  ['one line for each bullet', '- outside\n## Unsent FYIs (since 06:16Z digest)\n- A   small\n  update.\n* Another update.\n## More\n- outside', ['A small update.', 'Another update.']],
+  ['one line for each bullet', '- outside\n## Unsent FYIs (since 06:16Z)\n- A   small\n  update.\n* Another update.\n## More\n- outside', ['A small update.', 'Another update.']],
   ['no notices', '## Unsent FYIs\n- None.\n2. None\nn/a\n', []],
   ['a notice counts whatever its bullet', '## Unsent FYIs\nA line with no bullet.\n1. One.\n2) Two.\n', ['A line with no bullet.', 'One.', 'Two.']],
   ['a line with no bullet is its own notice unless it is indented', '## Unsent FYIs\nFirst.\nSecond\n  notice.\n\nThird.\n- Fourth.\nFifth.\n', ['First.', 'Second notice.', 'Third.', 'Fourth.', 'Fifth.']],

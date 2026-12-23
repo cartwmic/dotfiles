@@ -333,7 +333,7 @@ def compare_t3_instances(profile, instances, models, *, linux):
         check(inst["enabled"] is True, key, "enabled")
         check(inst["driver"] == key, key, "driver")
         if key == CLAUDE:
-            check(inst["window"] == "200000", key, "autoCompactWindow")
+            check(inst["window"] == "500000", key, "autoCompactWindow")
             check(FIZZY in inst["env"], key, FIZZY)
         elif key == "codex":
             # T3 uses the existing home when setupMode is omitted.
@@ -399,6 +399,8 @@ def expected_outputs(source, profile, execute, variants):
     """Assemble canonical bytes in declared order. Only take static prose from the wrapper of a requested output."""
     directory = source / SOURCE / "canonical/instructions"
     agents = (directory / "AGENTS.md").read_text()
+    if profile != WORK:  # as .chezmoitemplates/common_instructions does
+        agents = re.sub(r"Advisor tool\. .*\n\n", "", agents)
     guide = (directory / "hindsight-guidance.md").read_text()
     if profile == WORK:
         playbook = execute((directory / "axon-playbook.md.tmpl").read_text())

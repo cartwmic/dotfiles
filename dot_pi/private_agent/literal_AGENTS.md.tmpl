@@ -1,6 +1,6 @@
 # Home agent instructions (Pi global)
 
-{{ include "dot_local/share/agent-harness/canonical/instructions/AGENTS.md" }}
+{{ includeTemplate "common_instructions" . }}
 {{- if eq .profile "axon-work-computer" }}
 
 {{ includeTemplate "dot_local/share/agent-harness/canonical/instructions/axon-playbook.md.tmpl" . | trimSuffix "\n" }}

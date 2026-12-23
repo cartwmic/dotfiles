@@ -451,7 +451,7 @@ OLD_SET_UPS = ("coordinator", "seat-lead", "seat-builder", "seat-reviewer", "sea
 def t3_inputs():
     providers = {name: dict(driver=name, enabled=True)
                  for name in ("claudeAgent", "codex", "antigravity", "cursor", "pi")}
-    providers["claudeAgent"].update(config=dict(autoCompactWindow="200000", launchArgs="hidden-args"),
+    providers["claudeAgent"].update(config=dict(autoCompactWindow="500000", launchArgs="hidden-args"),
                                     environment=[{"name": "CLAUDE_CODE_FIZZY_GROVE", "value": "hidden-env"}])
     models = {name: {"instanceId": target} for name, target in (
         ("main", "antigravity"), ("lead", "antigravity"), ("coordinator", "claudeAgent"),
@@ -561,7 +561,7 @@ class Providers(unittest.TestCase):
 
     def test_the_shared_set_up_keeps_its_window_and_its_message_setting(self):
         self.providers["claudeAgent"]["environment"] = []
-        self.providers["claudeAgent"]["config"]["autoCompactWindow"] = 200000
+        self.providers["claudeAgent"]["config"]["autoCompactWindow"] = 500000
         self.assertEqual(self.compare(), [("claudeAgent", "autoCompactWindow"), ("claudeAgent", "CLAUDE_CODE_FIZZY_GROVE")])
 
     def test_codex_setup_mode(self):
