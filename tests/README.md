@@ -153,6 +153,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/pr-redact/` | Black-box test for dot_local/bin/executable_pr-redact. |
 | `tests/pr-thread-reply/` | `pr-thread-reply` checks, posts and verifies comments and resolves eligible bot threads. |
 | `tests/prior-art-clone/` | Black-box tests for dot_local/bin/executable_prior-art-clone: the folder is deleted on exit, error and signal, the size cap stops a run, and only its own folder is deleted. Red controls cut each protection out of a copy; `mutate.sh` does the same to the real file, in a kgate pod. |
+| `tests/role-cost/` | `role-cost`, run as a person runs it, with a made-up T3 database and a stand-in `t3`: the shares, the roles, and each reason to stop. |
 | `tests/rules/` | Rulebook syntax, render drift and seeded proof failures. |
 | `tests/profiles/` | Profile gating: the work-Mac golden file matches every checkout file its capture copies (digests, exec bits, short plain-text files, deletions, additions under the copied directories, other/ clones, and the applied instances_reconcile.sh copy), every one-profile path has a row in docs/profiles.md, no Python bytecode is managed, the personal profile is decoupled from the coordinator, and the Cursor, formal-verification, shared-text and Windows rows hold. |
 | `tests/public-text-check/` | Black-box test for dot_local/bin/executable_public-text-check. |
