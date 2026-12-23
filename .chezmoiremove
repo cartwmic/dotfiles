@@ -369,3 +369,9 @@ bin/herdr-jump
 {{ if and (eq .profile "personal") (eq .chezmoi.os "linux") -}}
 .config/systemd/user/app-t3code.slice.d/90-agent-fence.conf
 {{ end -}}
+
+# Deleted 2026-12-22: `fleet-view` now prints the whole check-in, so no command or skill calls the old digest any more.
+# Personal only, the only profile that had it. Prune once every personal machine has applied.
+{{ if eq .profile "personal" -}}
+.local/bin/coordinator-digest
+{{ end -}}
