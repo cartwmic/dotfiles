@@ -28,11 +28,15 @@ def run(argv, stdin="", cwd=None):
 
 class PoolRunnerTest(unittest.TestCase):
     def test_one_mac_job_runs_the_whole_pool_and_checks_every_golden_record(self):
-        """No matrix and no filter: the job feeds every command to the pool and compares its capture with the whole golden folder. (CoverTest: every test is in the pool once.)"""
-        job = (REPO / ".github/workflows/ci.yml").read_text().split("\n  mise-tests:\n", 1)[1].split("\n  ci-ok:\n", 1)[0]
-        self.assertNotIn("matrix", job)
-        self.assertNotIn("SHARD", job)
-        self.assertIn('run: python3 scripts/golden-effects.py check "$RUNNER_TEMP/golden-effects" tests/golden-effects\n', job)
+        """One runner, and no step picks a part of the pool or of the records. (CoverTest: every test is in the pool once.)"""
+        text = (REPO / ".github/workflows/ci.yml").read_text().split("\n  mise-tests:\n", 1)[1].split("\n  ci-ok:\n", 1)[0]
+        job = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+        head, *steps = job.split("\n      - ")
+        self.assertNotIn("strategy:", head)
+        compare, = (step for step in steps if "golden-effects.py check" in step)
+        self.assertIn("if: ${{ !cancelled() }}", compare, "it also runs, and counts, when a test failed")
+        self.assertNotIn("continue-on-error", compare)
+        self.assertEqual(compare.split("golden-effects.py check", 1)[1].split(), ['"$RUNNER_TEMP/golden-effects"', "tests/golden-effects"])
 
     def test_every_command_runs_and_one_failure_fails_the_pool(self):
         r = run([PAR], "echo one\nexit 3\n\necho two\n")
@@ -72,6 +76,44 @@ class PoolRunnerTest(unittest.TestCase):
                            env={"PATH": "/usr/bin:/bin", "MISE_TESTS_JOBS": "1"})
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("--- 2 commands, 1 at a time", r.stdout)
+
+
+class MacTimesTest(unittest.TestCase):
+    """You open a finished run and read how long the Mac job waited for a machine and how long it ran: the step of ci-ok, on job lists as GitHub gives them."""
+
+    @staticmethod
+    def job(name, created, started, completed, runner="GitHub Actions 1"):
+        clock = "2026-12-23T%sZ".__mod__
+        return {"name": name, "conclusion": "success" if runner else "skipped", "runner_name": runner, "created_at": clock(created), "started_at": clock(started), "completed_at": clock(completed)}
+
+    def read(self, jobs, attempt="1"):
+        step = (REPO / ".github/workflows/ci.yml").read_text().split("      - name: Report how long the Mac job waited and ran\n", 1)[1].split("\n      - ", 1)[0]
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "jobs.json").write_text(json.dumps({"jobs": jobs}))
+            gh, summary = Path(d) / "gh", Path(d) / "summary"
+            gh.write_text('#!/bin/sh\ncase "$2" in\n  repos/o/r/actions/runs/7/attempts/%s/jobs*) cat "$(dirname "$0")/jobs.json" ;;\n  *) exit 1 ;;\nesac\n' % attempt)
+            gh.chmod(0o755)
+            r = subprocess.run([sys.executable, "-c", textwrap.dedent(step.split("        run: |\n", 1)[1])], capture_output=True, text=True, timeout=60,
+                               env={"PATH": d + ":/usr/bin:/bin", "GITHUB_REPOSITORY": "o/r", "GITHUB_RUN_ID": "7", "GITHUB_RUN_ATTEMPT": attempt, "GITHUB_STEP_SUMMARY": str(summary)})
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(summary.read_text(), r.stdout)
+        return r.stdout.strip()
+
+    def test_a_full_run(self):
+        mac = self.job("mise-tests", "10:00:00", "10:05:06", "10:08:30")
+        linux = [self.job("linux-1", "10:00:00", "10:00:04", "10:03:00"), self.job("linux-2", "10:00:00", "10:00:09", "10:03:30")]
+        self.assertEqual(self.read([*linux, mac]), "The Mac job waited 306s for a machine and ran 204s. It ended 300s after the last Linux job.")
+
+    def test_a_push_to_main_that_reuses_a_run(self):
+        skipped = [self.job(name, "10:00:00", "10:00:00", "10:00:00", runner=None) for name in ("mise-tests", "linux-${{ matrix.shard }}")]
+        self.assertEqual(self.read(skipped), "No Mac job ran in this attempt.")
+
+    def test_a_rerun_of_the_failed_jobs(self):
+        """The jobs that are not repeated are listed again with a new created_at and their old times."""
+        old, new = ("10:30:05", "10:01:00", "10:04:00"), ("10:30:05", "10:30:15", "10:33:15")
+        self.assertEqual(self.read([self.job("mise-tests", *new), self.job("linux-1", *old)], "2"), "The Mac job waited 10s for a machine and ran 180s.")
+        self.assertEqual(self.read([self.job("mise-tests", *new), self.job("linux-1", *new)], "2"), "The Mac job waited 10s for a machine and ran 180s.")
+        self.assertEqual(self.read([self.job("mise-tests", *old), self.job("linux-1", *new)], "2"), "No Mac job ran in this attempt.")
 
 
 class CoverTest(unittest.TestCase):
