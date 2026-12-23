@@ -5,7 +5,7 @@ import * as path from "node:path";
 import * as os from "node:os";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { authorize, verifyIntent } from "../change/intent.ts";
+import { authorize, question, verifyIntent } from "../change/intent.ts";
 import type { RecordFile } from "../change/intent.ts";
 import { mustHold, replay } from "../change/review.ts";
 import type { Entry, ReviewRecord } from "../change/review.ts";
@@ -159,8 +159,9 @@ export function landIo(p: { repo: string; projectPath: string }) {
     await git("fetch", "--no-tags", "origin", base, ...pins.map(item => item.head));
     return { pins, base };
   };
-  // The approved text, the bar and, on shared work, the owner's approval of that text.
-  const load = async (item: Pin, base: string): Promise<Loaded> => {
+  // The request, the bar and, on shared work, the owner's approval of that request.
+  // A review may start before the owner answers. A "no" stops it, and a yes is checked as for a merge.
+  const load = async (item: Pin, base: string, review = false): Promise<Loaded> => {
     const digest = field(item.body, "Intent");
     if (!/^[a-f0-9]{64}$/.test(digest)) throw Error("Run change verify-intent <file> and cite its SHA-256");
     const intent: RecordFile = JSON.parse(fs.readFileSync(path.join(stateDir(), "intents", digest + ".json"), "utf8"));
@@ -173,7 +174,12 @@ export function landIo(p: { repo: string; projectPath: string }) {
     if (!bar || bar.invalidPath) throw Error("Resolve repository bar before landing");
     if (bar.bar === "shared") {
       if (!intent.card) throw Error("Shared work requires an approved intent. Run change intent <file> --ask");
-      authorize(intent, await evidence("card", intent.card));
+      const card = review ? await evidence("answer", question(intent).key)
+        : await evidence("card", intent.card).catch(() => { throw Error("Await owner decision " + intent.card + ", then retry land"); });
+      if (review && card && card.choice !== "approve") {
+        throw Error("The owner did not approve this request, so it is not reviewed. Change the request and run change intent <file> --ask");
+      }
+      if (!review || card) authorize(intent, card);
     }
     return { ...item, intent, bar: bar.bar, fork };
   };

@@ -1030,6 +1030,42 @@ decision('risk',ask,'approve','yes');
 assert.equal((await land('',[7],'',{change:null})).outcome,'merged');
 """)
 
+    def test_a_review_may_start_before_the_owner_answers_and_a_merge_may_not(self):
+        self.journey(r"""
+// Ask for a request with another source, and let the PR cite it.
+const ask=source=>{
+ fs.writeFileSync(file('intent.json'),JSON.stringify({...record,source,examples:['You type a price and its spaces stay.']}));
+ const said=cli('intent','intent.json','--ask');
+ const request=JSON.parse(fs.readFileSync(file('intent.json')));
+ cite(request); assert(said.split('\n').includes('Intent: '+request.sha256));
+ return request;
+};
+const cite=request=>{ data[7].body=data[7].body.replace(/^Intent: .*$/m,'Intent: '+request.sha256); };
+const refused=async why=>{ const out=await review(); assert.equal(out.outcome,'refused'); assert.match(out.summary,why); assert.equal(out.agents.length,0); };
+const asked=ask('owner-2');
+const early=await review();
+assert.equal(early.outcome,'reviewed',JSON.stringify(early.summary));
+assert.match(early.agents[0].brief,/What the owner approved, or was asked for and has not answered yet\./);
+await reject('',new RegExp('Await owner decision '+asked.card+', then retry land'),[7],'',{change:null});
+// Another text needs its own review, also when the owner approved it.
+const changed=ask('owner-3');
+decision(changed.card,question(changed),'approve','yes');
+await reject('',/the last review is for an earlier approved text/,[7],'',{change:null});
+cite(asked);
+decision(asked.card,question(asked),'approve','yes');
+assert.equal((await land('',[7],'',{change:null})).outcome,'merged');
+assert.equal(readRecord(repo,7).rounds.length,1,'the early review is the one that counts');
+const no=ask('owner-4');
+decision(no.card,question(no),'reject','no');
+await refused(/The owner did not approve this request/);
+const forged=ask('owner-5');
+decision(forged.card,question(forged),'approve',null,'',{answer:{answeredBy:'client',answeredBySession:'other',ownerMessage:undefined}});
+await refused(/Use the owner card/);
+const none={...ask('owner-6'),card:''};
+fs.writeFileSync(path.join(dir,'intents',none.sha256+'.json'),JSON.stringify(none));
+await refused(/Shared work requires an approved intent/);
+""")
+
     def test_a_finding_the_owner_refused_can_be_fixed(self):
         self.journey(r"""
 reviewed(7,marked('declined',{card:'risk'}));
