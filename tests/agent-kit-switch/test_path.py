@@ -1,4 +1,4 @@
-"""The kit's `workflows` and the intent CLI `change` win on PATH after an upgrade, in the shells agents use, started from a PATH that has a shims folder FIRST
+"""The intent CLI `change` wins on PATH, and no `workflows` command is found, after an upgrade, in the shells agents use, started from a PATH that has a shims folder FIRST
 (the shape of the agent harness's own PATH). On the personal profile nothing on PATH is named `lean-change`: the Rust program is not installed there.
 
 Fresh Bash and zsh processes with inherited kit and shim paths in a throwaway HOME: the source's own zsh startup files, mise config and the personal-only agent-kit.toml rendered by
@@ -256,8 +256,7 @@ class KitPath(unittest.TestCase):
         stale = self.bin / "change"
         stale.write_text("#!/bin/sh\n")
         stale.chmod(0o755)
-        self.apply(self.home, [self.bin, self.bin.parent / "libexec", self.home / ".config/workflows",
-                               self.home / ".local/bin/change", self.home / ".local/bin/workflows"])
+        self.apply(self.home, [self.bin, self.bin.parent / "libexec", self.home / ".local/bin/change"])
 
     def shell_env(self):
         scratch = Path(tempfile.mkdtemp(dir=self.tmp))
@@ -1078,7 +1077,7 @@ if [ "$(($(wc -l < "$CALLS")))" = "$LEAK_AT" ]; then echo "$LEAK"; echo "$LEAK" 
         self.assertEqual(personal.read_text(), "# unrelated after restore\n")
 
     @unittest.skipUnless(ZSH and MISE, "needs zsh and mise")
-    def test_the_wrappers_resolve_first_in_every_shell_agents_use(self):
+    def test_change_resolves_first_and_workflows_is_gone_in_every_shell_agents_use(self):
         self.install()
         # A stale workflows shim wins in a shims-first shell until the upgrade runs.
         for name in ("workflows", "chezmoi"):
@@ -1090,14 +1089,11 @@ if [ "$(($(wc -l < "$CALLS")))" = "$LEAK_AT" ]; then echo "$LEAK"; echo "$LEAK" 
         self.assertTrue((self.shims / "chezmoi").samefile(MISE))
         provider = self.bin / "change"
         self.assertTrue(os.access(provider, os.X_OK))
-        self.assertTrue((self.home / ".local/bin/workflows").samefile(self.bin / "workflows"))
-        settings = tomllib.loads((self.home / ".config/workflows/workflows.toml").read_text())
-        self.assertEqual(settings["providers"]["change"]["command"], str(provider))
-        for mode, found in self.in_shells("command -v workflows; command -v change; print -r -- $PATH"):
+        for mode, found in self.in_shells("print -r -- \"workflows=$(command -v workflows)\"; command -v change; print -r -- $PATH"):
             with self.subTest(mode=mode):
                 paths = found.pop().split(":")
                 self.assertLess(paths.index(str(self.home / ".local/bin")), paths.index(str(self.bin)))
-                self.assertEqual(found[-2:], [str(self.home / ".local/bin/workflows"), str(self.home / ".local/bin/change")])
+                self.assertEqual(found[-2:], ["workflows=", str(self.home / ".local/bin/change")])
 
     @unittest.skipUnless(ZSH and MISE, "needs zsh and mise")
     def test_full_activation_keeps_the_op_guard_and_pinned_chezmoi_ahead_of_local_copies(self):
@@ -1118,8 +1114,8 @@ if [ "$(($(wc -l < "$CALLS")))" = "$LEAK_AT" ]; then echo "$LEAK"; echo "$LEAK" 
         project = self.tmp / "project"
         project.mkdir()
         (project / "mise.toml").write_text('[env]\n_.path = ["./bin"]\n')
-        expected = list(map(str, (guard, pinned, local / "change", local / "workflows")))
-        lookup = "command -v op chezmoi change workflows; "
+        expected = list(map(str, (guard, pinned, local / "change")))
+        lookup = "command -v op chezmoi change; "
         found = self.zsh("-il", lookup + self.REFRESH + lookup + "cd project; " + lookup + "print -r -- $PATH")
         paths = found.pop().split(":")
         self.assertEqual(found, expected * 3)
@@ -1132,7 +1128,7 @@ if [ "$(($(wc -l < "$CALLS")))" = "$LEAK_AT" ]; then echo "$LEAK"; echo "$LEAK" 
         self.assertFalse(old.exists())
         # Bash inherits both providers directly. Mise must preserve their relative order,
         # including the stale kit-first order that only a harness restart can correct.
-        command = 'printf "%s\\n" "$PATH"; eval "$(mise env -s bash)" && command -v op chezmoi change workflows'
+        command = 'printf "%s\\n" "$PATH"; eval "$(mise env -s bash)" && command -v op chezmoi change'
         for first, second in ((local, self.bin), (self.bin, local)):
             with self.subTest(first=first):
                 env = self.shell_env()
@@ -1142,7 +1138,7 @@ if [ "$(($(wc -l < "$CALLS")))" = "$LEAK_AT" ]; then echo "$LEAK"; echo "$LEAK" 
                 inherited, *found = bash.stdout.splitlines()
                 self.assertEqual(inherited, env["PATH"])
                 self.assertIn(str(self.bin), inherited.split(os.pathsep))
-                self.assertEqual(found, list(map(str, (guard, pinned, first / "change", first / "workflows"))), bash.stderr)
+                self.assertEqual(found, list(map(str, (guard, pinned, first / "change"))), bash.stderr)
 
     @unittest.skipUnless(ZSH and MISE, "needs zsh and mise")
     def test_where_the_wrapper_folder_is_absent_change_is_not_found_and_workflows_is_not_the_kits(self):

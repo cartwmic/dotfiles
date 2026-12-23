@@ -1,10 +1,9 @@
-"""The kit's wrappers, their lib and the settings file are managed on the personal profile only: without them the work Mac and termux keep the Rust `lean-change` and get no `workflows` or `change` command.
+"""The kit's `change` wrapper and its lib are managed on the personal profile only: without them the work Mac and termux keep the Rust `lean-change` and get no `change` command.
 
 The real chezmoi lists what it manages for each profile (`chezmoi managed`: no files written, no network). The gate is the `agent_kit_config.enabled` block of .chezmoiignore.
 """
 import hashlib
 import json
-import os
 import shutil
 import subprocess
 import sys
@@ -16,7 +15,7 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "tests/support"))
 import source_tree  # noqa: E402
 
-KIT_FILES = {".local/share/agent-kit/bin/workflows", ".local/share/agent-kit/bin/change", ".local/share/agent-kit/libexec/kit.sh", ".config/workflows/workflows.toml"}
+KIT_FILES = {".local/share/agent-kit/bin/change", ".local/share/agent-kit/libexec/kit.sh"}
 SKILLS = ".local/share/agent-harness/canonical/skills"
 # The eight skills retired on 2026-12-05, on every profile: no file of any of them is managed (.chezmoiremove takes the deployed folders away).
 RETIRED_SKILLS = ("status-page", "catching-up-the-owner", "coordinating-loop-engine", "using-loop-engine", "using-change", "using-lean-change-provider",
@@ -40,7 +39,7 @@ def managed(profile, extra="", kind="files"):
 
 @unittest.skipUnless(shutil.which("chezmoi"), "needs chezmoi")
 class ProfileGate(unittest.TestCase):
-    def test_personal_manages_the_four_files(self):
+    def test_personal_manages_the_two_files(self):
         self.assertEqual(KIT_FILES - managed("personal"), set())
 
     def test_personal_gets_the_mise_file_and_not_the_old_wrapper(self):
@@ -75,11 +74,11 @@ class ProfileGate(unittest.TestCase):
                 self.assertNotIn("using-lean-change-provider", run.stdout)
 
     def test_work_mise_shells_and_guide_match_the_pre_split_bytes(self):
-        # SHA-256 of the literal work files at be668c77a. The test also runs in archives without .git.
+        # SHA-256 of the literal work files at be668c77a; the README's is from after the agent-kit version script left its text. The test also runs in archives without .git.
         baseline = {
             ".zshenv": "9d937ce45b18f618172d9ff5d24eeefae96ecb1f736d13ca963c701a2a41b1d4",
             ".zprofile": "50402468bbb5000b0bed90aee00cc888f1852eaf128ffc6cbe1e16d7ad1eedd8",
-            ".local/share/agent-harness/README.md": "ff42149b0cae56d6e414719a282d02ce007de04a6e42f8335a3dc52d7485298d",
+            ".local/share/agent-harness/README.md": "0ab5ea0c51a4939fe565985c6411a8420c684f2b952fcc98ab08ef6cd5dd697a",
         }
         work = source_tree.ScratchChezmoi("axon-work-computer")
         for target, expected in baseline.items():
@@ -152,30 +151,25 @@ class ProfileGate(unittest.TestCase):
     def test_termux_manages_none_of_them(self):
         self.assertEqual(KIT_FILES & managed("termux"), set())
 
-    def test_personal_links_workflows_and_installs_change_and_land(self):
-        """~/.local/bin is on the PATH the agent harness keeps from its own start, so the links reach every seat's shell; the kit's own folder does not (it was made after that start)."""
+    def test_personal_installs_change_and_land(self):
+        """~/.local/bin is on the PATH the agent harness keeps from its own start, so the commands reach every seat's shell; the kit's own folder does not (it was made after that start)."""
         commands = {".local/bin/change", ".local/bin/land"}
         self.assertEqual(commands - managed("personal"), set())
         self.assertFalse(commands & managed("axon-work-computer", "".join("  %s: %s\n" % kv for kv in WORK_DATA.items())))
         self.assertFalse(commands & managed("termux"))
-        links = {".local/bin/workflows"}
-        self.assertEqual(links - managed("personal", kind="symlinks"), set())
-        self.assertEqual(links & managed("axon-work-computer", "".join("  %s: %s\n" % kv for kv in WORK_DATA.items()), kind="symlinks"), set())
-        self.assertEqual(links & managed("termux", kind="symlinks"), set())
 
-    def test_the_links_point_at_the_kits_wrappers(self):
+    def test_change_is_the_intent_cli_and_not_a_link_to_the_kit(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "chezmoi.yaml").write_text("data:\n  profile: personal\n")
             home = root / "home"
             (home / ".local/bin").mkdir(parents=True)
             run = subprocess.run(["chezmoi", "--source", str(source_tree.source()), "--config", str(root / "chezmoi.yaml"), "--config-format", "yaml", "--destination", str(home),
-                                  "apply", "--exclude=scripts,externals", str(home / ".local/bin/change"), str(home / ".local/bin/workflows")],
+                                  "apply", "--exclude=scripts,externals", str(home / ".local/bin/change")],
                                  capture_output=True, text=True, env=source_tree.chezmoi_env(home), timeout=300)
             self.assertEqual(run.returncode, 0, run.stderr)
             self.assertEqual((home / ".local/bin/change").read_bytes(), (REPO / "dot_local/bin/executable_change").read_bytes())
-            for name in ("workflows",):
-                self.assertEqual(os.readlink(home / ".local/bin" / name), str(home / ".local/share/agent-kit/bin" / name))
+            self.assertFalse((home / ".local/bin/change").is_symlink())
 
 
 if __name__ == "__main__":

@@ -345,7 +345,7 @@ into whatever is on disk, and never collides:
 |---|---|
 | owned, set on every apply | `defaultProvider`, `defaultModel`, `tuiMode`, `defaultTools`, `codemode`, `compaction`, and `subagents` (the default sub-agent model; work also the thinking switch) |
 | seeded, set only while absent (a choice made in Pi is kept) | `defaultThinkingLevel`, `theme`, `hideThinkingBlock`, `lastChangelogVersion`, and each `modelThinkingLevels` entry on its own |
-| unioned (ours first, yours kept) | `packages` (an entry of ours replaces yours with the same source, so a pin bump arrives), `enabledModels` |
+| unioned (ours first, yours kept) | `packages` (an entry of ours replaces yours with the same source, so a pin bump arrives; a list that already holds all of ours is left as it is), `enabledModels` |
 | untouched | everything else, including `deviceId` and any key a newer Pi adds |
 
 To change a seeded default on a machine that already has it, change it in Pi (or edit the file); the source value only reaches a machine that has none.
@@ -387,25 +387,6 @@ is no runtime fail-closed guard. See the
 [Learnings guide](./dot_pi/private_agent/extensions/learnings-monitor/README.md)
 for configuration, review, promotion, and scripted-backend proofs. Termux
 does not deploy the extension.
-
-## Standing reminder in Pi
-
-On desktop profiles, `/reminder` edits one current reminder for the saved Pi
-session. Successful editor close activates it; canceled or failed edits leave
-the prior value unchanged. Each operator message receives the value current
-when Pi processes it, including queued steering. `/tree` keeps the session's
-current value; `/fork` and `/clone` copy it into independent sessions. Selected
-completed `ask_user_question` results refresh it by default; saved edits or clears
-affect the next normal agent request. Unchanged ordinary tool continuations and
-unselected extension-generated messages do not independently refresh it. No
-control forces a request; transcript/history, private storage, session lifecycle,
-and editor handoff rules remain unchanged.
-
-The extension needs the source-managed input-origin runtime patch. Apply both
-only after approval, then restart Pi. Its isolated proof currently pins Pi
-0.99.2; rerun it after checking patch anchors on upgrades. See the
-[extension guide](./dot_pi/private_agent/extensions/standing-reminder/README.md)
-and [proof commands](./tests/standing-reminder/README.md). Termux excludes Pi.
 
 ## System One in Pi
 
@@ -709,7 +690,7 @@ Desktop tool installation runs through the profile-gated mise bootstrap after `c
 
 Edit **source** in this repository (or via `chezmoi edit` on a destination
 path). Apply to materialize `$HOME`. Onchange scripts re-run when their
-inputs change (mise bootstrap, harness apply, Pi patches, RustDesk, and so on).
+inputs change (mise bootstrap, harness apply, RustDesk, and so on).
 
 ```bash
 # Edit config files
@@ -736,7 +717,7 @@ only the directory itself for a directory it would remove). **It applies a path 
 
 | The pending path | What `dotfiles-update` does |
 |---|---|
-| does not exist here (a new file) | applies it |
+| does not exist here (a new file, or one chezmoi itself removed and the source has again, as after an undo) | applies it |
 | exactly what chezmoi last wrote (same type, bytes and permissions) | applies it |
 | a directory that stays a directory | applies it as itself, never its contents |
 | a directory the source drops, every file in it unedited chezmoi work | applies it (removes it) |
@@ -777,7 +758,7 @@ Tests: `tests/dotfiles-update` (real chezmoi, scratch repository and HOME; the r
 
 `dotfiles-apply` (personal profile only: it refuses on any other, and is not deployed there) is the one command that puts dotfiles on an agent machine. The rule it
 follows is "deploy only a commit `ci-main-status --tip` approves": a merge is not a deploy, and a bare `chezmoi apply` after a merge installs a commit whose tests may
-not have finished (and may be half of a change). Builders, leads, the Loop Engine and agent-kit bump tools call it; nothing else should apply on a shared machine.
+not have finished (and may be half of a change). Builders, leads and the Loop Engine bump tool call it; nothing else should apply on a shared machine.
 
     dotfiles-apply --contains <merge commit> <destination path>...    # a change: only its own paths
     dotfiles-apply --contains <merge commit> --whole-commit           # everything pending in the tested commit
@@ -805,12 +786,12 @@ not have finished (and may be half of a change). Builders, leads, the Loop Engin
   `dotfiles-apply` deploys the newest main commit that has a green run, a manual run included (`ci-main-status --tip dotfiles --contains` reads `push` and `workflow_dispatch` runs).
   When no green run contains the merge it says `untested`, then tries the curated route below, and refuses naming the pull request that has no receipt.
   The change-course number is read from the measures file: a main red found later, by a run started on demand, that a merged pull request's curated set missed, more than twice in the
-  first 10 merges (the queries are in `main-batch-run`'s help). The pin bump tools do not start a main run. Before they merge, each runs the suites its pull request touches on kgate,
-  one job each, from a clean worktree of the PR head (`RECEIPT_SUITES` in the tool: `tests/release-pins` for agent_kit_bump.py, `tests/release-skills` and `tests/loop-engine-bump` for
-  loop_engine_bump.py); kgate's log of them is the receipt, and their apply takes the same route as any other: a green main run, or receipts.
+  first 10 merges (the queries are in `main-batch-run`'s help). The pin bump tool does not start a main run. Before it merges, it runs the suites its pull request touches on kgate,
+  one job each, from a clean worktree of the PR head (`RECEIPT_SUITES` in loop_engine_bump.py: `tests/release-skills` and `tests/loop-engine-bump`);
+  kgate's log of them is the receipt, and its apply takes the same route as any other: a green main run, or receipts.
   **Curated.** When no green run contains your change, `dotfiles-apply` asks the gate once more (`ci-main-status --tip dotfiles --contains SHA --curated`).
-  Main's head is applied when every pull request merged since the newest green main commit has a green kgate receipt for its merged head (the same reader as agent-kit's soft
-  gate: every command kgate ran on that head and tree, each one's newest run exiting 0). A green main run still wins. If one pull request has none (nothing ran, the newest run failed,
+  Main's head is applied when every pull request merged since the newest green main commit has a green kgate receipt for its merged head (every
+  command kgate ran on that head and tree, each one's newest run exiting 0). A green main run still wins. If one pull request has none (nothing ran, the newest run failed,
   or kgate ran green only on an older head), it refuses with the message above and names that pull request. A receipt is for the pull request's head, not for the squash commit
   main holds. A curated apply leaves a row in the measures file with `"curated": true`, the pull requests and the receipts it relied on; so does a refusal that names a pull request
   (`"curated": false`, `refused_pr`).
@@ -823,10 +804,8 @@ not have finished (and may be half of a change). Builders, leads, the Loop Engin
 - With paths it applies those paths only (each as itself, and a named directory also stands for the pending paths under it; the directories above a new one first; a script, named by the path `chezmoi status` shows,
   through chezmoi so its run is recorded). It stops, applying nothing, when anything else is pending that you did not name, and lists it. `--whole-commit` (or no paths)
   takes everything pending, by `dotfiles-update --no-pull`, which holds back a path edited on the machine and says so. `--leave-pending PATH` (repeatable) names a path
-  that a later run applies, so it does not stop this one; the Loop Engine and agent-kit bump tools use it for the scripts a bump leaves for a full apply.
+  that a later run applies, so it does not stop this one; the Loop Engine bump tool uses it for the scripts a bump leaves for a full apply.
 - A change that is already on the machine is "nothing to do" and exit 0, and the line names the tested commit and the run that tested it (the log has both).
-- A Loop Engine bump and an agent-kit bump in one PR (`agent_kit_bump.py --pr N`) cannot each apply only their own files, because each leaves the other's pending: take the
-  tested merge once with `--whole-commit`, then run both tools again.
 - It shows `chezmoi diff`, applies, then exits 1 unless nothing it applied is still pending.
 - A change to a workflow file (`~/.t3/workflows/*.ts`, from `dot_t3/workflows/` in the source) is refused while a `change`, `merge-gate` or `vouch` run is open on the host
   (`running`, `waiting` or `paused`). The command reads them with `t3 workflow list --status <status> --json` (read only: nothing is started or changed in T3). The check runs before the
@@ -843,7 +822,7 @@ not have finished (and may be half of a change). Builders, leads, the Loop Engin
 - The pod start script that applies at every container start does not call it yet (it lives in the homelab repository). The hook rule that refuses a bare `chezmoi apply` in an agent session is a separate change.
 
 Tests: `tests/dotfiles-apply` (real chezmoi and git against a scratch source and HOME, and a stub gate that answers like the real one; `test_the_bad_day` is the past case),
-`tests/loop-engine-bump` and `tests/agent-kit-bump` (their apply step goes through the command).
+`tests/loop-engine-bump` (its apply step goes through the command).
 
 ## Renaming numbered videos (`video-rename`)
 
@@ -907,7 +886,7 @@ Component READMEs cover setup and use:
 - [QMD search](./docs/qmd.md)
 - [passage-review](./dot_local/share/passage-review/README.md) and its [Pi `/review` entry point](./dot_pi/private_agent/extensions/passage-review/README.md)
 - [Pi extensions](./dot_pi/private_agent/extensions/README.md.tmpl) (index for the other extension guides)
-- [Harness skills and MCP](./dot_local/share/agent-harness/README.md.tmpl), [Pi patches](./dot_local/share/pi-patches/README.md), [Neovim](./dot_config/nvim/README.md), and [Zellij](./dot_config/zellij/README.md)
+- [Harness skills and MCP](./dot_local/share/agent-harness/README.md.tmpl), [Neovim](./dot_config/nvim/README.md), and [Zellij](./dot_config/zellij/README.md)
 - [docs/ index](./docs/README.md) (every doc in `docs/`, with a status column)
 
 ## Validation

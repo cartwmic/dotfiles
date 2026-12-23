@@ -995,5 +995,21 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
                 self.assertEqual((self.log()[-1]["outcome"], self.gate_calls()), ("usage", []))
 
 
+class VerifyDotfiles(unittest.TestCase):
+    """verify_dotfiles.sh with a stub chezmoi: exit 0 when the files match, exit 1 with the drift shown when they do not."""
+
+    def test_it_passes_on_a_match_and_fails_on_drift(self):
+        home = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, home, True)
+        stub = home / ".local/bin/chezmoi"
+        stub.parent.mkdir(parents=True)
+        for body, code, said in (("exit 0", 0, "PASS"), ('echo "drift: .zshrc"; exit 1', 1, "drift: .zshrc")):
+            stub.write_text(f'#!/bin/sh\n[ "$*" = "verify --exclude=scripts" ] || exit 2\n{body}\n')
+            stub.chmod(0o755)
+            r = subprocess.run(["sh", str(ROOT / "dot_local/user_scripts/executable_verify_dotfiles.sh")], env={**os.environ, "HOME": str(home)}, capture_output=True, text=True)
+            self.assertEqual(r.returncode, code, r.stdout + r.stderr)
+            self.assertIn(said, r.stdout + r.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
