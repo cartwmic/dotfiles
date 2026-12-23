@@ -143,35 +143,27 @@ class ContainerHome(Scratch):
         run = subprocess.run([sys.executable, str(self.home / ".local/share/agent-harness/hooks/refuse_pattern_kill.py")], input=payload, capture_output=True, text=True, env=env)
         self.assertEqual(run.returncode, 0, run.stderr)
 
-    def test_hook_entries_are_installed_when_node_is_there(self):
-        self.assertEqual([g["matcher"] for g in self.settings["hooks"]["PreToolUse"] if "hook.ts" in json.dumps(g)], ["^AskUserQuestion$"])
+    def test_the_coordinators_hook_entries_are_not_installed_although_a_checkout_is_there(self):
+        self.assertTrue((self.home / "git/coordinator/src/t3-hook/hook.ts").is_file())
+        self.assertNotIn("hook.ts", json.dumps(self.settings["hooks"]))
 
 
-@unittest.skipUnless(shutil.which("node"), "node is needed to print the hook entries")
 class FirstApplyHasNoNode(unittest.TestCase):
-    """The pod has no node when chezmoi renders settings.json on its first apply: the hook entries are skipped with a warning and the second apply adds them."""
-    def test_the_second_apply_installs_the_hook_entries_the_first_could_not_print(self):
+    """A fresh pod has no node and no python3 when chezmoi renders for the first time: the apply must succeed all the same."""
+    def test_the_first_apply_succeeds_before_node_and_python_are_there(self):
         tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, tmp, True)
         home, bare = tmp / "home", tmp / "bin"
-        (home / "git/coordinator/src/t3-hook").mkdir(parents=True)
-        (home / "git/coordinator/src/t3-hook/hook.ts").write_text(HOOK)
+        home.mkdir()
         bare.mkdir()
-        for tool in IMAGE_TOOLS:   # what the first apply's PATH has here: shell, coreutils, git, curl, jq, unzip, chezmoi, mise. No node, no python3 (the PATH leaves them out so the test shows the no-node first apply).
+        for tool in IMAGE_TOOLS:   # what the first apply's PATH has here: shell, coreutils, git, curl, jq, unzip, chezmoi, mise. No node, no python3.
             if shutil.which(tool) and not os.path.lexists(bare / tool):
                 (bare / tool).symlink_to(shutil.which(tool))
         config = tmp / "chezmoi.yaml"
         config.write_text(CONFIG % ("personal", ""))
         first = chezmoi(config, home, "apply", "--exclude=scripts,externals", path=str(bare))
         self.assertEqual(first.returncode, 0, first.stderr)
-        self.assertIn("did not print its settings entries", first.stderr)
-        self.assertNotIn("hooks", {k for k in json.loads((home / ".claude/settings.json").read_text()) if "hook.ts" in json.dumps(json.loads((home / ".claude/settings.json").read_text())[k])})
-        node_dir = tmp / "node-bin"
-        node_dir.mkdir()
-        (node_dir / "node").symlink_to(shutil.which("node"))
-        second = chezmoi(config, home, "apply", "--exclude=scripts,externals", path="%s:%s" % (bare, node_dir))
-        self.assertEqual(second.returncode, 0, second.stderr)
-        self.assertIn("hook.ts", (home / ".claude/settings.json").read_text())
+        self.assertIn("hooks", json.loads((home / ".claude/settings.json").read_text()))
 
 
 class T3SettingsMerge(unittest.TestCase):

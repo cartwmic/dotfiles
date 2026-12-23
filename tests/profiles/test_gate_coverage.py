@@ -58,8 +58,8 @@ class Base(unittest.TestCase):
         return chezmoi(["execute-template"], data, self.home, stdin=(REPO / source).read_text())
 
 
-# The hook is installed on both desktops. Some rules only arm with the personal
-# cluster, or with a coordinator checkout (work desktop and personal agent pod).
+# The hook is installed on both desktops. Some rules only arm on the personal
+# agent pod, or with a coordinator checkout (work desktop).
 DESKTOP = {
     ".local/bin/" + name for name in
     "pr-body-check pr-record pr-open pr-redact public-text-check intent-review-check ci-main-status agent-traces issue-open claims agent-refuse".split()
@@ -155,9 +155,9 @@ if json.load(sys.stdin)["value"] == "git tag":
 
     coverage = {}
     for name, (bad, good) in samples.items():
-        inactive = (name in missing or (profile == PERSONAL and name == "shartifacts_link")
+        inactive = (name in missing or (profile == PERSONAL and name in {"shartifacts_link", "live_git"})
                     or (profile == WORK and name in {"raw_merge", "kube", "rollout", "docker", "heavy"}))
-        pod = profile == PERSONAL and name in {"issue_body", "live_git"}
+        pod = profile == PERSONAL and name == "issue_body"
         linux_only = profile == PERSONAL and name in {"docker", "heavy"}
         if linux_only and not sys.platform.startswith("linux"):
             # The host CLI must allow it here. Exercise the Linux branch through the same dispatcher.

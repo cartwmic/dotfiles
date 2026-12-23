@@ -593,7 +593,6 @@ python3 scripts/ci-par.py \
   tests/plane-sync \
   tests/shartifact-vouch \
   tests/t3-link-renew \
-  tests/coordinatord-keeper \
   tests/auditing-obligations \
   tests/mistakes-report \
   dot_local/share/agent-harness/canonical/skills/minimizing-prompt-compat-edits/tests \
