@@ -164,11 +164,17 @@ fi
 request=${XDG_STATE_HOME:-$HOME/.local/state}/coordinator/intents/$(sed -n 's/^Intent: \([0-9a-f]\{64\}\)[[:space:]]*$/\1/p' "$copy" | head -n 1).json
 if [ -f "$request" ]; then
   asked=$(python3 -c 'import json, sys; r = json.load(open(sys.argv[1])); print(r["repo"], r["plane"])' "$request") || fail 2 "cannot read the approved request $request"
+  # A number names another pull request in every repository, so an edit goes only where the request, the --repo and the checkout agree.
+  if [ -n "$edit" ]; then
+    given=${repo:-$(git remote get-url origin 2>/dev/null | sed -e 's/\.git$//' -e 's#/*$##' | awk -F'[/:]' 'NF >= 2 { print $(NF-1) "/" $NF }')}
+    [ -z "$given" ] || [ "$(printf '%s' "$given" | tr '[:upper:]' '[:lower:]')" = "$(printf '%s' "${asked%% *}" | tr '[:upper:]' '[:lower:]')" ] ||
+      refuse 2 "the approved request in the Intent line is for ${asked%% *}, but $([ -n "$repo" ] && echo "--repo" || echo "this directory's origin") is $given: pass --repo ${asked%% *} if #$edit is there, or put the right Intent line in the body, nothing was changed"
+  fi
   if [ -z "$repo" ]; then
     repo=${asked%% *}
     printf '[pr-open] repo %s: taken from the approved request (pass --repo OWNER/REPO to use another)\n' "$repo" >&2
   fi
-  PLANE=${asked#* } awk '/^[ \t]*[Pp]lane:/ { next } /^Intent: [0-9a-f]+[ \t\r]*$/ && !done++ { print ENVIRON["PLANE"] } { print }' "$copy" > "$rendered" && cat "$rendered" > "$copy" || fail 2 "cannot write the Plane line into the body"
+  PLANE=${asked#* } awk 'tolower($0) ~ /^[ \t]*plane:/ { next } /^Intent: [0-9a-f]+[ \t\r]*$/ && !done++ { print ENVIRON["PLANE"] } { print }' "$copy" > "$rendered" && cat "$rendered" > "$copy" || fail 2 "cannot write the Plane line into the body"
 fi
 {{- end }}
 

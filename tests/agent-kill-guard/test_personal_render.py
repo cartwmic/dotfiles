@@ -63,7 +63,6 @@ class PersonalRender(unittest.TestCase):
 
     # The lines the personal render rewords (the template guards on them): personal text -> the work line it has. The work render keeps each work line exactly.
     REWORDED = {
-        "        problems = []": "        problems = [_body_file_problem(body_file, verb, number, walk.mktemps)]",
         "              a table in a Proven section, a Decisions: line, ask/decision/grant or job ids; it belongs in the PR's agent record, playbook 5a05bfe8; a":
             "              a table in a Proven section, a Decisions: line, ledger or job ids; it belongs in the PR's agent record, playbook 5a05bfe8; a",
         "              names kgate and a throwaway namespace on the homelab cluster. Read-only commands (`docker ps`, `images`,":
@@ -140,22 +139,6 @@ class PersonalRender(unittest.TestCase):
         for word in ("pr-thread-reply", "AGENT_HEADER", "Agent-assisted"):
             self.assertNotIn(word, self.work)
 
-    def test_no_refusal_is_about_the_name_of_the_body_file(self):
-        bash_rules = _load_personal_bash_rules()
-
-        def refusal(text):
-            ctx = bash_rules.Context(tool="Bash", profile="personal", env={"HOME": "/nonexistent"}, cwd="/work", read_file=lambda path: None, origin_of=lambda directory: None, platform="linux")
-            return bash_rules.refusal(text, ctx)
-        for name in ("/tmp/pr-body.md", "body.md", '"$F"', "/tmp/pr-4-body.aB3xY9"):
-            with self.subTest(name):
-                self.assertIsNone(refusal("pr-body-check --body-file %s --title T && gh pr create --title T --body-file %s" % (name, name)))
-                self.assertIsNone(refusal("pr-body-check --body-file %s && gh pr edit 5 --body-file %s" % (name, name)))
-                self.assertIsNone(refusal("pr-open --title T --body-file %s" % name))
-                rule, message, _ = refusal("gh pr edit 5 --body-file %s" % name)      # nothing read this text
-                self.assertEqual(rule, "pr_body")
-                self.assertIn("`pr-open --edit N --body-file F`", message)
-                self.assertNotIn("mktemp", message)
-
     def test_no_personal_refusal_mentions_ledger(self):
         """Every refusal the personal render can give, and its module docstring, is free of the retired word "ledger". Each case must be refused by the rule it names, and together they reach every rule the personal render runs."""
         bash_rules = _load_personal_bash_rules()
@@ -185,7 +168,7 @@ class PersonalRender(unittest.TestCase):
                 ("pr_body", "gh api -X PATCH repos/cartwmic/dotfiles/issues/5 -f body=x", {}),
                 ("pr_body", "gh api -X PATCH repos/cartwmic/dotfiles/pulls/5 -f title=x", {}),
                 ("pr_body", "gh api -X PATCH repos/cartwmic/dotfiles/issues/5 -f title=x", {}),
-                ("pr_body", "pr-body-check --body-file /tmp/pr-body.md --title T; gh pr create --title T --body-file /tmp/pr-body.md", {}),
+                ("pr_body", "pr-body-check --body-file /tmp/pr-body.md --title T && gh pr create --title T --body-file /tmp/pr-body.md", {}),
                 ("issue_body", "gh issue create --title x --body y", {"container": True, "coordinator_repo": str(stub)}),
                 ("status_write", "gh api -X POST repos/cartwmic/dotfiles/statuses/abc1234 -f state=success -f context=merge-gate/passed", {}),
                 ("public_comment", "gh pr comment 5 -R cartwmic/dotfiles --body hello", {"visibility": lambda repo: "public"}),

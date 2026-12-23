@@ -789,7 +789,6 @@ class PrBodyNamesPrOpen(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertIn("`pr-open --edit N --body-file F`", check(text))
 
-    @unittest.skipIf(PERSONAL_RENDER, "the personal render refuses no name")
     def test_the_body_file_name_refusal_names_it_too(self):
         self.assertIn("Or use `pr-open --title T --body-file F [--draft]`", check("pr-body-check --body-file /tmp/pr-body.md && gh pr create --body-file /tmp/pr-body.md"))
         self.assertIn("Or use `pr-open --edit N --body-file F`", check("pr-body-check --body-file /tmp/pr-body.md && gh pr edit 5 --body-file /tmp/pr-body.md"))
@@ -1285,9 +1284,8 @@ class PrBodyNamesFileListFlags(unittest.TestCase):
                     self.assertIn(flag, text)
 
 
-@unittest.skipIf(PERSONAL_RENDER, "the personal render asks for no name; test_personal_render.py has its test")
 class PrBodyFileName(unittest.TestCase):
-    """The body file's name on the work profile: not a fixed shared name, and for an edit it names the PR number (2026-11-15: /tmp/pr-body.md put #347's body on #345)."""
+    """The body file's name: not a fixed shared name, and for an edit it names the PR number (2026-11-15: /tmp/pr-body.md put #347's body on #345)."""
     FIX = "F=$(mktemp /tmp/pr-N-body.XXXXXX)"
     FIXED = ["/tmp/pr-body.md", "/tmp/body.md", "/tmp/pr-5-body.md", "/tmp/pr-5-body.markdown", "pr-body.md", "/tmp/pr345.md", "/tmp/pr-5-body"]
 
