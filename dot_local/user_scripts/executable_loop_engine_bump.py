@@ -27,7 +27,7 @@ anything. The steps, and the step a stop names:
            moves the chezmoi source checkout to that commit (never to an untested tip, so a later full apply cannot restore the old pins) and applies from
            it. While no tested commit contains the merge it refuses: this stops here with the PR merged, and a rerun picks up at this step.
            Then apply_harness_config.sh skills (skill links only, no MCP)
-  install  mise install for the four tools
+  install  mise install for those of the four tools that this machine's mise file lists (the desktop and pod files leave lean-change out)
   verify   import_release_skills.py verify-deployed for the changed bundles; mise's active installed version is the version
   scripts  on the agent host pod only: dotfiles-apply runs its one pending script, 05_container_tools.sh, through chezmoi so its run is recorded (its steps are
            no-ops after the install above, and it checks that no mise tool is missing). It embeds a hash of the mise config, so without
@@ -55,6 +55,7 @@ import shlex
 import sys
 import tempfile
 import time
+import tomllib
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -519,11 +520,17 @@ def check_drift(wt, dest, targets, log):
     return mise_dest
 
 
-def installed_versions(dest):
+def listed_tools(mise_dest):
+    """The Loop Engine tools the mise file on this machine lists. The desktop and pod files leave lean-change out."""
+    listed = tomllib.loads(mise_dest.read_text(encoding="utf-8"))["tools"]
+    return [tool for tool in TOOLS if tool in listed]
+
+
+def installed_versions(dest, tools):
     """{tool: the active installed version, or "(not installed)"}, from one query of mise's installed inventory."""
     inventory = json.loads(run(["mise", "ls", "--installed", "--json"], "verify", cwd=dest).stdout or "{}")
     return {tool: next((e["version"] for e in inventory.get(tool, []) if e.get("active")), "(not installed)")
-            for tool in TOOLS}
+            for tool in tools}
 
 
 def deploy(sha, paths, step, leave=()):
@@ -590,7 +597,7 @@ def apply(source, dest, sha, pr, version, log):
         raise Stop("drift", "merge commit %s is not on origin/main" % sha)
     with Worktree(source, sha, "drift") as wt:
         targets = pr_targets(wt.path, sha)
-        check_drift(wt.path, dest, targets, log)
+        mise_dest = check_drift(wt.path, dest, targets, log)
         # The scripts the PR leaves pending stay so: the container script runs last, below, once mise has installed the tools; the others wait for a later
         # full apply. A new bundle's directories go first, inside the command, so nothing outside the PR is applied.
         deploy(sha, targets, "apply", leave=other_scripts(wt.path, dest, "apply"))
@@ -598,15 +605,16 @@ def apply(source, dest, sha, pr, version, log):
         if bundles:  # links every run, so a rerun repairs links a failed run left behind
             print(run(["sh", wt.path / HARNESS_TOOL, "skills"], "apply").stdout, end="", flush=True)
         log.record("apply", "ok", "%d target(s): %s" % (len(targets), ", ".join(str(t) for t in sorted(targets))))
-        run(["mise", "install", *TOOLS], "install", cwd=dest)
-        log.record("install", "ok", "mise install %s" % " ".join(TOOLS))
+        tools = listed_tools(mise_dest)
+        run(["mise", "install", *tools], "install", cwd=dest)
+        log.record("install", "ok", "mise install %s" % " ".join(tools))
         if bundles:
             result = run([sys.executable, wt.path / IMPORT_TOOL, "verify-deployed", "--source", wt.path, *bundles],
                          "verify", check=False)
             print(result.stdout, end="", flush=True)
             if result.returncode != 0:
                 raise Stop("verify", "verify-deployed found problems in %s" % ", ".join(bundles))
-        versions = installed_versions(dest)
+        versions = installed_versions(dest, tools)
         wrong = sorted("%s %s" % (t, v) for t, v in versions.items() if v != version)
         if wrong:
             raise Stop("verify", "mise has not installed %s as the active version of: %s" % (version, ", ".join(wrong)))
@@ -649,7 +657,7 @@ def bump_personal(args, dest, log):
         log.record("pr", "ok", "no PR for %s yet" % branch)
         pr = publish(source, args.tag, branch, log)
         if pr is None:
-            versions = installed_versions(dest)
+            versions = installed_versions(dest, listed_tools(mise_destination(source, dest / ".config/mise/config.toml")))
             wrong = sorted("%s %s" % (t, v) for t, v in versions.items() if v != version)
             if wrong:
                 raise Stop("apply", "%s is already pinned on origin/main by a PR this script did not make, and this "

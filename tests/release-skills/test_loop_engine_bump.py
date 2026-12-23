@@ -541,7 +541,11 @@ class BumpTests(Fixture):
         self.world()
         result = self.bump()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(tomllib.loads(self.live(".config/mise/conf.d/00-personal.toml")), tomllib.loads(pins("1.0.0")))
+        expected = tomllib.loads(pins("1.0.0"))
+        del expected["tools"]["lean-change"]   # a desktop does not install it, so the bump must not ask mise for it
+        self.assertEqual(tomllib.loads(self.live(".config/mise/conf.d/00-personal.toml")), expected)
+        self.assertEqual(self.mise_installs()[-1], ["install", "loop-engine", "policy-document", "bookends-check"])
+        self.assertIn("installed: loop-engine 1.0.0, policy-document 1.0.0, bookends-check 1.0.0\n", result.stdout)
         self.assertIsNone(self.live(".config/mise/config.toml"))
         self.assertIsNone(self.live(".config/mise/conf.d/container.toml"))
 

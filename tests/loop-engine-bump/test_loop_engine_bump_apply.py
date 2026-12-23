@@ -42,6 +42,8 @@ class Apply(unittest.TestCase):
         self.log = self.tmp / "stub.log"
         self.dest = self.tmp / "home"
         self.mise = self.dest / ".config/mise/config.toml"
+        self.mise.parent.mkdir(parents=True)
+        self.mise.write_text('[tools]\nloop-engine = "1.2.3"\nbookends-check = "1.2.3"\n')
         self.commands = []
         self.old = {k: os.environ.get(k) for k in ("PATH", "STUB_LOG", "STUB_SAYS", "STUB_EXIT")}
         os.environ.update(PATH="%s:%s" % (self.bin, os.environ["PATH"]), STUB_LOG=str(self.log), STUB_SAYS="applied")
@@ -74,7 +76,7 @@ class Apply(unittest.TestCase):
         self.m.pr_targets = lambda wt, sha: {self.mise: ("dot_config/mise/config.toml", b"a", b"b")}
         self.m.check_drift = lambda wt, dest, targets, log: self.mise
         self.m.chezmoi = lambda wt, *args, step, check=True: types.SimpleNamespace(returncode=0, stdout=self.pending, stderr="")
-        self.m.installed_versions = lambda dest: {tool: "1.2.3" for tool in self.m.TOOLS}
+        self.m.installed_versions = lambda dest, tools: {tool: "1.2.3" for tool in tools}
         self.logged = types.SimpleNamespace(record=lambda *a: None)
 
     def tearDown(self):
@@ -95,7 +97,7 @@ class Apply(unittest.TestCase):
     def test_nothing_applies_or_moves_the_source_checkout_by_itself(self):
         self.apply()
         self.assertEqual([c for c in self.commands if "chezmoi" in c[0] or c[0] == "git"], [])
-        self.assertIn(["mise", "install", *self.m.TOOLS], self.commands)
+        self.assertIn(["mise", "install", "loop-engine", "bookends-check"], self.commands)
 
     def test_a_refusal_stops_the_apply_before_the_install_and_a_rerun_can_resume(self):
         os.environ.update(STUB_EXIT="1", STUB_SAYS="the gate does not approve a commit that contains the merge")
@@ -107,7 +109,7 @@ class Apply(unittest.TestCase):
         self.assertEqual(self.commands, [])  # no mise install, no verify
         os.environ.pop("STUB_EXIT")
         self.apply()  # the rerun: the same call, now approved
-        self.assertIn(["mise", "install", *self.m.TOOLS], self.commands)
+        self.assertIn(["mise", "install", "loop-engine", "bookends-check"], self.commands)
 
     def test_the_pods_container_tools_script_is_run_through_dotfiles_apply_after_the_install(self):
         self.pending = " R 05_container_tools.sh\n"

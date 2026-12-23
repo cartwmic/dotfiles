@@ -654,7 +654,7 @@ and `check`, naming it: a new skill would reach both profiles, the work Mac incl
 branch `loop-engine-vX.Y.Z`, waits for its checks, squash-merges it, and applies only the PR's targets here: it runs
 `chezmoi status` and `diff` on the skills tree and the mise config ({{ if eq .profile "personal" }}`~/.config/mise/{{ if (includeTemplate "agent_kit_config" . | fromJson).enabled }}conf.d/00-personal.toml{{ else }}config.toml{{ end }}` on a desktop or `~/.config/mise/conf.d/container.toml` on the agent host pod{{ else }}the file chezmoi manages: `~/.config/mise/config.toml`, or on the agent host pod `~/.config/mise/conf.d/container.toml`, which chezmoi renders from the same pins{{ end }}), stops if anything there differs in a way the PR did
 not make, then applies exactly the PR's files, relinks skills with `apply_harness_config.sh skills` (skill links
-only; MCP settings are left alone), runs `mise install` for the four tools and `verify-deployed`, and checks that
+only; MCP settings are left alone), runs `mise install` for the {{ if eq .profile "personal" }}tools that file lists{{ else }}four tools{{ end }} and `verify-deployed`, and checks that
 mise has each version installed and active. It reads the profile with `chezmoi dump-config` and runs every other chezmoi
 command with a copy of that config without hooks, so no configured chezmoi hook runs. It prints the PR, the merge SHA and the installed versions, and logs each step to
 `~/.local/state/loop-engine-bump/log.jsonl`. A stop names its step (orphans, red checks, drift, another profile); a

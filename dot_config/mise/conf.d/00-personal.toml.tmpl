@@ -12,4 +12,8 @@
 {{-     if not . -}}{{- $_ := unset $config.env "_" -}}{{- end -}}
 {{-   end -}}
 {{- end -}}
+{{- /* The kit's `change` replaces the Rust lean-change here, so leave it out. Never name it in `disable_tools`: a newer mise then drops every tool with the same alias source. */ -}}
+{{- range $table := list "tools" "tool_alias" -}}
+{{-   with get $config $table }}{{ $_ := unset . "lean-change" }}{{ end -}}
+{{- end -}}
 {{- $config | toToml -}}

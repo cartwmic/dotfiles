@@ -285,8 +285,6 @@ Library/LaunchAgents/local.agent-events.plist
 # The kit's `change` wrapper and its lib need the install too.
 .local/share/agent-kit/bin
 .local/share/agent-kit/libexec
-# The mise file that keeps the Rust `lean-change` off PATH where the kit is.
-.config/mise/conf.d/agent-kit.toml
 {{- end }}
 
 {{- if and (ne .chezmoi.os "darwin") (ne .chezmoi.os "linux") }}

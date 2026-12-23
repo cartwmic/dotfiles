@@ -1,7 +1,7 @@
 """The intent CLI `change` wins on PATH, and no `workflows` command is found, after an upgrade, in the shells agents use, started from a PATH that has a shims folder FIRST
 (the shape of the agent harness's own PATH). On the personal profile nothing on PATH is named `lean-change`: the Rust program is not installed there.
 
-Fresh Bash and zsh processes with inherited kit and shim paths in a throwaway HOME: the source's own zsh startup files, mise config and the personal-only agent-kit.toml rendered by
+Fresh Bash and zsh processes with inherited kit and shim paths in a throwaway HOME: the source's own zsh startup files, and mise config rendered by
 the real chezmoi, the complete zshrc and the real mise. Each case requires only the tools it runs.
 """
 import ctypes
@@ -927,7 +927,7 @@ if [ "$(($(wc -l < "$CALLS")))" = "$LEAK_AT" ]; then echo "$LEAK"; echo "$LEAK" 
         config = self.tmp / "chezmoi.yaml"
         for kit, stopped in (("true", False), ("false", True)):
             config.write_text(f"data:\n  profile: personal\n  agentKit: {{enabled: {kit}}}\n")
-            for action, target in itertools.product((("apply", "--dry-run"), ("diff",), ("status",)), (".config/mise", ".config/mise/conf.d/agent-kit.toml", ".zshenv")):
+            for action, target in itertools.product((("apply", "--dry-run"), ("diff",), ("status",)), (".config/mise", ".config/mise/conf.d/00-personal.toml", ".zshenv")):
                 with self.subTest(kit=kit, action=action[0], target=target):
                     result = subprocess.run([CHEZMOI, "--source", str(self.source), "--config", str(config), "--destination", str(self.home),
                                              "--persistent-state", str(self.home / ".chezmoi-state"), *action, str(self.home / target)],
@@ -1104,6 +1104,8 @@ if [ "$(($(wc -l < "$CALLS")))" = "$LEAK_AT" ]; then echo "$LEAK"; echo "$LEAK" 
         shared = tomllib.loads((ROOT / "dot_config/mise/config.toml").read_text())
         personal = tomllib.loads((config / "conf.d/00-personal.toml").read_text())
         self.assertEqual(shared["env"].pop("_"), {"path": ["{{ env.HOME }}/.local/share/agent-kit/bin"]})
+        for table in ("tools", "tool_alias"):
+            del shared[table]["lean-change"]
         self.assertEqual(personal, shared)
         pin = personal["tools"]["chezmoi"]
         pinned = self.tmp / "data/installs/chezmoi" / pin / "chezmoi"
@@ -1148,10 +1150,9 @@ if [ "$(($(wc -l < "$CALLS")))" = "$LEAK_AT" ]; then echo "$LEAK"; echo "$LEAK" 
                 self.assertNotIn(str(self.bin), found[-1])
 
     @unittest.skipUnless(ZSH and MISE, "needs zsh and mise")
-    def test_personal_zsh_loads_the_mise_drop_ins_and_disables_the_rust_provider(self):
-        disabled = tomllib.loads("tools = " + self.zsh("-c", "mise settings get disable_tools")[0])["tools"]
-        self.assertIn("lean-change", disabled)
+    def test_personal_zsh_loads_the_mise_drop_ins_without_the_rust_provider(self):
         if sys.platform == "linux":
+            disabled = tomllib.loads("tools = " + self.zsh("-c", "mise settings get disable_tools")[0])["tools"]
             self.assertIn("rust", disabled)
             self.assertIn("pi", disabled)
 
@@ -1159,6 +1160,7 @@ if [ "$(($(wc -l < "$CALLS")))" = "$LEAK_AT" ]; then echo "$LEAK"; echo "$LEAK" 
         configured = {tool for config in json.loads("\n".join(tools)) for tool in config["tools"]}
         for tool in ("chezmoi", "npm:@tobilu/qmd", "npm:@opencode/browse", "github:kenn-io/agentsview", "antigravity-cli"):
             self.assertIn(tool, configured)
+        self.assertNotIn("lean-change", configured)
 
 
 if __name__ == "__main__":

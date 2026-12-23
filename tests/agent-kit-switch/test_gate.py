@@ -20,7 +20,6 @@ SKILLS = ".local/share/agent-harness/canonical/skills"
 # The eight skills retired on 2026-12-05, on every profile: no file of any of them is managed (.chezmoiremove takes the deployed folders away).
 RETIRED_SKILLS = ("status-page", "catching-up-the-owner", "coordinating-loop-engine", "using-loop-engine", "using-change", "using-lean-change-provider",
                   "using-policy-document-provider", "desloppify")
-MISE_OFF = ".config/mise/conf.d/agent-kit.toml"   # the file that tells mise not to install the Rust lean-change: personal only
 WORK_DATA = {"workGitHost": "git.example.test", "workGlmBaseUrl": "https://gateway.test", "workGlmKeyRef": "op://test/gateway",
              "workGlmModelId": "test-model", "workAwsProfile": "test-aws", "workDevportalMcpUrlRef": "op://test/devportal"}
 
@@ -42,10 +41,8 @@ class ProfileGate(unittest.TestCase):
     def test_personal_manages_the_two_files(self):
         self.assertEqual(KIT_FILES - managed("personal"), set())
 
-    def test_personal_gets_the_mise_file_and_not_the_old_wrapper(self):
-        files = managed("personal")
-        self.assertIn(MISE_OFF, files)
-        self.assertNotIn(".local/share/agent-kit/bin/lean-change", files)
+    def test_personal_does_not_get_the_old_wrapper(self):
+        self.assertNotIn(".local/share/agent-kit/bin/lean-change", managed("personal"))
 
     def test_none_of_the_eight_retired_skills_has_a_managed_file_on_any_profile(self):
         for profile, extra in (("personal", ""), ("axon-work-computer", "".join("  %s: %s\n" % kv for kv in WORK_DATA.items())), ("termux", "")):
@@ -105,10 +102,8 @@ class ProfileGate(unittest.TestCase):
                                         work.home / ".config/mise/config.toml", check=True).stdout
                     self.assertEqual(rendered, expected)
 
-    def test_the_work_profile_has_no_kit_so_it_keeps_the_shared_rust_pin_and_gets_no_mise_file(self):
+    def test_the_work_profile_has_no_kit_so_it_keeps_the_shared_rust_pin(self):
         """The work profile has no kit: the new tool is installed on the personal profile only, so work keeps the Rust `lean-change` and the shared pin."""
-        files = managed("axon-work-computer", "".join("  %s: %s\n" % kv for kv in WORK_DATA.items()))
-        self.assertNotIn(MISE_OFF, files)
         pins = (REPO / "dot_config/mise/config.toml").read_text()
         self.assertIn('lean-change = "github:cartwmic/loop-engine"', pins)
         self.assertNotIn("disable_tools", pins)   # the shared config is not where lean-change is switched off

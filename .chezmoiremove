@@ -448,3 +448,9 @@ bin/herdr-jump
 .config/systemd/user/landing-log-copy.timer
 .local/share/mistakes-report/copy_landing_log.py
 {{ end -}}
+
+# Retired 2026-12-23: the mise file that switched the Rust lean-change off by name. With it still in place mise 2026.11.8 also drops loop-engine, policy-document and
+# bookends-check. conf.d/00-personal.toml leaves lean-change out instead. Prune once every personal machine has applied.
+{{ if eq .profile "personal" -}}
+.config/mise/conf.d/agent-kit.toml
+{{ end -}}
