@@ -245,8 +245,8 @@ bin/**
 
 {{- $agentEvents := includeTemplate "agent_events_config" . | fromJson }}
 {{- if or (ne .chezmoi.os "darwin") (not $agentEvents.enabled) }}
-# Always-on agent-events metrics (local.agent-events): macOS with chezmoi data agentEvents.enabled, which defaults to true on
-# personal only, so the work Mac sends nothing until agentEvents is set there. A bad agentEvents value fails this render.
+# Agent-events metrics (local.agent-events): macOS with chezmoi data agentEvents.enabled, which is off by default, so a Mac sends
+# nothing until agentEvents is set there. A bad agentEvents value fails this render.
 # Disabled: chezmoi leaves the plist alone; the load script below unloads the job and removes it.
 Library/LaunchAgents/local.agent-events.plist
 {{- end }}
@@ -255,7 +255,7 @@ Library/LaunchAgents/local.agent-events.plist
 {{- end }}
 
 {{- if or (ne .chezmoi.os "linux") (not $agentEvents.enabled) }}
-# Linux twin of the above (systemd user timer, agent-events.timer): Linux with agentEvents.enabled, default true on personal only.
+# Linux twin of the above (systemd user timer, agent-events.timer): Linux with agentEvents.enabled, off by default.
 # Disabled: chezmoi leaves the units alone; the load script below stops the timer and removes them.
 .config/systemd/user/agent-events.service
 .config/systemd/user/agent-events.timer
@@ -282,13 +282,9 @@ Library/LaunchAgents/local.agent-events.plist
 # pin files deploy everywhere; without the setting there is no install, so the wrapper exits 3. A bad agentKit value fails this render.
 65_agent_kit_install.sh
 64_retire_rust_lean_change_skill.sh
-.local/user_scripts/agent_kit_bump.py
-# The kit's workflows commands (the `workflows` wrapper, their shared lib and the settings file) need the install too.
+# The kit's `change` wrapper and its lib need the install too.
 .local/share/agent-kit/bin
 .local/share/agent-kit/libexec
-.config/workflows
-# Their links in ~/.local/bin: that folder is on the PATH the agent harness kept from its own start, which the kit's folder is not (it did not exist then).
-.local/bin/workflows
 # The mise file that keeps the Rust `lean-change` off PATH where the kit is.
 .config/mise/conf.d/agent-kit.toml
 {{- end }}

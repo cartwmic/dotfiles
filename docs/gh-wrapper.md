@@ -98,7 +98,7 @@ Over-use of `GH_URGENT=1` on reads shows up as `urgent:"env"` in the log.
 
 **Invariants.** It fails open: if the rate read fails, takes over 3 seconds, or returns something unexpected, the call goes on. It never refuses a write, an urgent call, `free` or `search`. It never changes the call's arguments. The floor is an estimate; read the log and set `GH_BUDGET_FLOOR` to what the numbers say.
 
-**Who sets `GH_URGENT=1`.** `ci-main-status --merge-gate` and `--tip` (the cache-and-tags change, PR1). `loop_engine_bump.py`, `agent_kit_bump.py`, `intent-review-check`, `pr-record` and the `pr-body-check` shim set it for every gh call they make (dotfiles #537), and `merge-pr.sh` sets it too (coordinator#882, merged as ba086d75), so the reads on their merge paths are not refused under the floor. Plain `ci-main-status` stays non-urgent, so a refusal there reads as `ERROR cannot read state: ... gh-wrapper: core budget low ...`.
+**Who sets `GH_URGENT=1`.** `ci-main-status --merge-gate` and `--tip` (the cache-and-tags change, PR1). `loop_engine_bump.py`, `intent-review-check`, `pr-record` and the `pr-body-check` shim set it for every gh call they make (dotfiles #537), and `merge-pr.sh` sets it too (coordinator#882, merged as ba086d75), so the reads on their merge paths are not refused under the floor. Plain `ci-main-status` stays non-urgent, so a refusal there reads as `ERROR cannot read state: ... gh-wrapper: core budget low ...`.
 
 ## The budget file
 
@@ -167,7 +167,7 @@ The body must be given as text or a file (`--body`, `--body-file FILE`): a body 
 | Kind | Branch | Title | Set by |
 |---|---|---|---|
 | release | `release/vX.Y.Z` | `release: vX.Y.Z` or `release: prepare vX.Y.Z` | Loop Engine's `release-after-merge.sh`, the agent-kit release |
-| agent-kit pin bump | `agent-kit-vX.Y.Z` | `chore(agent-kit): pin @cartwmic/agent-kit <version>` | `agent_kit_bump.py` |
+| agent-kit pin bump | `agent-kit-vX.Y.Z` | `chore(agent-kit): pin @cartwmic/agent-kit <version>` | nothing now: its bump script was retired on 2026-12-22 ([agent-kit-frozen.md](./agent-kit-frozen.md)) and the rule is unused |
 | loop-engine pin bump | `loop-engine-vX.Y.Z` | `feat(loop-engine): bump pins to <version>` (the older `feat(loop-engine): import vX.Y.Z skills; bump pins to <version>` also passes) | `loop_engine_bump.py` |
 | t3 pin bump | `t3-pin/<version>` | `t3 pin: <version>` | `t3_pin_check.py` |
 | revert | `revert-<number>[-<branch>]` | `Revert "<original title>"` | GitHub's Revert button |

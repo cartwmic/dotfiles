@@ -198,7 +198,7 @@ def _load_body_check():
     return module
 
 
-body_problems = _load_body_check().problems  # the check shared with tests/release-pins (agent_kit_bump.py)
+body_problems = _load_body_check().problems  # the check shared with tests/pr-record
 
 
 def assert_clean_body(test, body, *scratch):
@@ -1123,7 +1123,7 @@ class ReleaseBodyTests(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("chezmoi") and shutil.which("git"), "needs chezmoi and git")
 class PrTargetsTests(unittest.TestCase):
-    """pr_targets on a merge commit with the files of dotfiles#573: the Loop Engine bump and the agent-kit pin in one PR."""
+    """pr_targets on a merge commit: the Loop Engine pins and skills, and nothing else."""
 
     KIT = ("dot_local/share/agent-kit/package.json", "dot_local/share/agent-kit/package-lock.json")
     LE = ("dot_config/mise/config.toml", SKILLS_SRC + "/using-x/SKILL.md")
@@ -1164,26 +1164,23 @@ class PrTargetsTests(unittest.TestCase):
             return self.module.pr_targets(self.repo, sha)
 
     @pruned
-    def test_a_combined_pr_gives_the_loop_engine_files_and_leaves_the_agent_kit_pins_out(self):
-        targets = self.targets(self.LE + self.KIT)
+    def test_a_bump_pr_gives_the_loop_engine_files(self):
+        targets = self.targets(self.LE)
         self.assertEqual(sorted(name for name, _, _ in targets.values()), sorted(self.LE))
 
     @pruned
-    def test_a_third_file_in_a_combined_pr_still_stops_and_the_message_names_only_it(self):
+    def test_another_file_in_the_pr_stops_and_the_message_names_only_it(self):
         with self.assertRaises(self.module.Stop) as stop:
-            self.targets(self.LE + self.KIT + ("dot_unrelated",))
+            self.targets(self.LE + ("dot_unrelated",))
         self.assertEqual(stop.exception.step, "drift")
         self.assertIn("outside the pins and skills: dot_unrelated", str(stop.exception))
 
-    def test_one_agent_kit_pin_file_is_skipped_but_any_other_agent_kit_file_stops(self):
+    def test_the_frozen_agent_kit_pin_files_stop_like_any_other_file(self):
         with self.assertRaises(self.module.Stop) as stop:
-            self.targets(self.LE + (self.KIT[0], "dot_local/share/agent-kit/dot_npmrc"))
-        self.assertIn("outside the pins and skills: dot_local/share/agent-kit/dot_npmrc", str(stop.exception))
-
-    def test_a_pr_with_only_the_agent_kit_pins_stops(self):
-        with self.assertRaises(self.module.Stop) as stop:
-            self.targets(self.KIT)
-        self.assertIn("no Loop Engine pin or skill", str(stop.exception))
+            self.targets(self.LE + self.KIT)
+        self.assertEqual(stop.exception.step, "drift")
+        for name in self.KIT:
+            self.assertIn(name, str(stop.exception))
 
 
 class ReadmeTests(unittest.TestCase):

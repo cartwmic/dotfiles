@@ -20,7 +20,6 @@ on:
 
 permissions:
   contents: read
-  packages: read # job release-pins: check-release-pins.py reads the published versions of the private @cartwmic/agent-kit package
 
 # PR runs cancel the superseded run of the same PR. Main runs (push and workflow_dispatch both use
 # refs/heads/main) share one group that never cancels: GitHub keeps one running and one pending, and a
@@ -209,10 +208,9 @@ jobs:
   release-pins:
     runs-on: ubuntu-latest
     # A job's own permissions replace the top-level block, so this lists every scope the job uses:
-    # packages reads the agent-kit versions; issues writes the pin-lag issue (main runs only).
+    # issues writes the pin-lag issue (main runs only).
     permissions:
       contents: read
-      packages: read
       issues: write
     steps:
       - uses: actions/checkout@v6

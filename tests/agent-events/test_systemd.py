@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from test_config import BAD, DEFAULT_ENDPOINT, REPO, WORK, render, source_slice
+from test_config import BAD, DEFAULT_ENDPOINT, ON, REPO, WORK, render, source_slice
 
 SERVICE = REPO / "dot_config/systemd/user/agent-events.service.tmpl"
 TIMER = REPO / "dot_config/systemd/user/agent-events.timer"
@@ -117,10 +117,19 @@ class UnitTest(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("chezmoi"), "chezmoi is not installed")
 class GateTest(unittest.TestCase):
-    def test_personal_linux_manages_the_units_and_the_loader(self):
+    def test_personal_linux_manages_none_until_the_setting_is_turned_on(self):
         ig = ignored("personal", "linux")
         for name in (*UNITS, SCRIPT):
+            self.assertIn(name, ig)
+        ig = ignored("personal", "linux", data={"enabled": True})
+        for name in (*UNITS, SCRIPT):
             self.assertNotIn(name, ig)
+
+    def test_a_personal_machine_that_still_has_the_timer_keeps_only_the_script_that_stops_it(self):
+        ig = ignored("personal", "linux", installed=True)
+        for name in UNITS:
+            self.assertIn(name, ig)
+        self.assertNotIn(SCRIPT, ig)
 
     def test_work_linux_manages_none_until_the_setting_is_turned_on(self):
         ig = ignored("axon-work-computer", "linux")
@@ -153,7 +162,7 @@ class GateTest(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("chezmoi"), "chezmoi is not installed")
 class LoaderTest(unittest.TestCase):
-    def run_loader(self, data="", profile="personal", installed=True, wsl=False, user_manager=True, active=True, active_after_stop=False):
+    def run_loader(self, data=ON, profile="personal", installed=True, wsl=False, user_manager=True, active=True, active_after_stop=False):
         if os.uname().sysname != "Linux":   # the loader's first gate is uname -s = Linux; elsewhere it exits 0 before it calls systemctl
             self.skipTest("the loader runs only on Linux (uname -s gate)")
         with tempfile.TemporaryDirectory() as tmp:
@@ -215,11 +224,12 @@ class LoaderTest(unittest.TestCase):
         self.assertEqual(calls, [])
 
     def test_disabled_stops_the_timer_and_removes_the_units(self):
-        r, calls, left = self.run_loader(data="agentEvents: {enabled: false}", active=False)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("--user disable --now agent-events.timer", calls)
-        self.assertEqual(left, [])
-        self.assertIn("removed", r.stdout)
+        for data in ("", "agentEvents: {enabled: false}"):   # no key at all is the personal default
+            r, calls, left = self.run_loader(data=data, active=False)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("--user disable --now agent-events.timer", calls)
+            self.assertEqual(left, [])
+            self.assertIn("removed", r.stdout)
 
     def test_a_timer_that_will_not_stop_fails_the_apply_and_keeps_the_units(self):
         r, _, left = self.run_loader(data="agentEvents: {enabled: false}", active=True)
@@ -227,7 +237,8 @@ class LoaderTest(unittest.TestCase):
         self.assertEqual(left, ["agent-events.service", "agent-events.timer"])
 
     def test_the_script_changes_with_the_units_and_the_setting_so_chezmoi_reruns_it(self):
-        base = render(LOADER)[0].stdout
+        base = render(LOADER, data=ON)[0].stdout
+        self.assertNotEqual(base, render(LOADER)[0].stdout)
         self.assertNotEqual(base, render(LOADER, data="agentEvents: {machine: other}")[0].stdout)
         self.assertNotEqual(base, render(LOADER, data="agentEvents: {endpoint: 'http://a.example/v1/metrics'}")[0].stdout)
         self.assertEqual(subprocess.run(["sh", "-n"], input=base, text=True, capture_output=True).returncode, 0)
