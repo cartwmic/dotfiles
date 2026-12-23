@@ -8,7 +8,7 @@ import json
 import unittest
 from pathlib import Path
 
-from _runner import CORE
+from _runner import WORK, hook_of
 
 CORPUS = Path(__file__).with_name("shell_corpus.json")
 
@@ -23,7 +23,12 @@ def load(path):
 class ShellCorpus(unittest.TestCase):
 
     def test_every_text_is_judged_as_a_shell_would_run_it(self):
-        core, check_files = load(CORE), load(CORE.with_name("check_files.py"))
+        for profile in ("personal", WORK):
+            with self.subTest(profile=profile):
+                self.judge(hook_of(profile).with_name("browse_only.py"))
+
+    def judge(self, path):
+        core, check_files = load(path), load(path.with_name("check_files.py"))
         files = check_files.CheckFiles("/home/x")   # the built-in list
         corpus = json.loads(CORPUS.read_text())
         self.assertGreater(len(corpus), 800, "the corpus shrank")

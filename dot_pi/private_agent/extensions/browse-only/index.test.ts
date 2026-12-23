@@ -1,6 +1,7 @@
 // Run: node --test dot_pi/private_agent/extensions/browse-only/index.test.ts
 import assert from "node:assert/strict";
-import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { chmodSync, copyFileSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 // The hook logs refusals under XDG_STATE_HOME; point it at a scratch dir so the real state log is never touched.
 process.env.XDG_STATE_HOME = mkdtempSync(join(tmpdir(), "browse-only-state-"));
@@ -9,7 +10,13 @@ import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import extension, { guard, payload, refuse } from "./index.ts";
 
-const REAL = join(dirname(fileURLToPath(import.meta.url)), "../../../../dot_local/share/agent-harness/hooks/browse_only_hook.py");
+// The real hook as the personal profile gets it: its core is a template.
+const HOOKS = join(dirname(fileURLToPath(import.meta.url)), "../../../../dot_local/share/agent-harness/hooks");
+const INSTALLED = mkdtempSync(join(tmpdir(), "browse-only-hooks-"));
+const REAL = join(INSTALLED, "browse_only_hook.py");
+for (const name of ["browse_only_hook.py", "check_files.py"]) copyFileSync(join(HOOKS, name), join(INSTALLED, name));
+writeFileSync(join(INSTALLED, "browse_only.py"), execFileSync("chezmoi", ["--source", mkdtempSync(join(tmpdir(), "browse-only-source-")), "execute-template", "--override-data", '{"profile": "personal"}'],
+	{ input: readFileSync(join(HOOKS, "browse_only.py.tmpl"), "utf8"), encoding: "utf8" }));
 
 test("Pi tool calls map to the payload the shared core's rule table speaks", () => {
 	assert.deepEqual(payload("bash", { command: "open -a 'Google Chrome'" }), { tool_name: "Bash", tool_input: { command: "open -a 'Google Chrome'" } });
@@ -97,6 +104,7 @@ test("the real hook refuses the routes Browse must own, through the Pi adapter",
 		["bash", { command: "open -a \"Google Chrome\"" }],
 		["bash", { command: "python3 - <<'EOF'\nimport playwright\nEOF" }],
 		["bash", { command: "curl 127.0.0.1:9333/json" }],
+		["bash", { command: "cat ~/.config/*/Default/*" }],
 		["mcp__t3-code__preview_open", { url: "http://localhost:4173" }],
 	] as const) {
 		const blocked = handler({ toolName, input } as any);
@@ -109,5 +117,6 @@ test("the real hook allows ordinary work through the Pi adapter", () => {
 	const handler = guard(REAL);
 	assert.equal(handler({ toolName: "bash", input: { command: "browse status" } }), undefined);
 	assert.equal(handler({ toolName: "bash", input: { command: "rg playwright ." } }), undefined);
+	assert.equal(handler({ toolName: "bash", input: { command: "cat docs/*/*" } }), undefined);
 	assert.equal(handler({ toolName: "mcp__browse__browse", input: { url: "http://example.com" } }), undefined);
 });

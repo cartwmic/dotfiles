@@ -45,6 +45,11 @@ The refusal is (rule_id, fragment<=80 chars, message, why). why is "" except for
                   ~/.config/google-chrome, ~/.config/chromium,
                   ~/.local/share/agent-chrome-profile), --user-data-dir pointing at one, the
                   Read tool touching one, or the keychain's browser Safe Storage.
+{{- if eq .profile "personal" }}
+                  A wildcard path is refused only when it can reach a profile: `docs/*/*` and
+                  `~/git/*/*` run; `~/*/*`, `~/Library/*`, `~/.config/*/Default/*` and the same
+                  under a folder that can be another home do not (_reaches_profile).
+{{- end }}
     mcp-tool      browser-driving MCP tools: mcp__t3-code__preview_* tools
                   (t3_preview_list and t3_preview_close excepted), the rea server's
                   browser/web/Electron tools, the exact rea tool names listed below, and any
@@ -202,6 +207,10 @@ _DEVTOOLS_JSON = re.compile(
     _LOOPBACK + r"(?::\d+)?/(?:json(?:/(?:version|list|new|activate))?(?![\w-])|devtools/)",
     re.IGNORECASE)
 DEBUG_FLAGS = ("--remote-debugging-port", "--remote-debugging-pipe")
+{{- if eq .profile "personal" }}
+# The text a test compares with, as in assertNotIn("127.0.0.1:9333", page): nothing opens it.
+_ASSERTED = re.compile(r"\bassert(?:(?:Not)?(?:In|Equal)\(\s*|\s+)(?:\x22[^\x22\n]*\x22|\x27[^\x27\n]*\x27)(?=\s*(?:,|(?:not\s+)?in\b|[=!]=))")
+{{- end }}
 
 _Q = r"[\x22\x27]"  # either quote character, as a regex class
 _AUTO_IMPORT_PY = re.compile(
@@ -274,6 +283,7 @@ def _expand(word, home):
     if "${HOME}" in word:
         word = word.replace("${HOME}", home)
     return word
+{{- if ne .profile "personal" }}
 
 
 def _relative(path, home):
@@ -284,6 +294,7 @@ def _relative(path, home):
     if path.startswith("./"):
         return path[2:]
     return path
+{{- end }}
 
 
 def _normalize(path):
@@ -321,6 +332,50 @@ def _in_cwd(path, cwd):
 def _bare_glob(path):
     """No component of the path carries a literal character (each is only * and ?)."""
     return not any(c.replace("*", "").replace("?", "") for c in path.split("/") if c)
+{{- if eq .profile "personal" }}
+
+
+# Folders that hold no homes, so a wildcard inside one reaches no profile. Every other folder may hold one: a mounted disk, /var/lib, another spelling of /Users.
+_NO_HOMES = ("/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp", "/var/folders", "/private/var/folders", "/usr", "/opt", "/srv")
+# Words that say a wildcard path is about a browser after all: its other folders (a beta, snap, Flatpak) and the files that hold logins.
+_BROWSER_WORDS = re.compile(r"chrom|firefox|mozilla|librewolf|brave|microsoft[ -]edge|vivaldi|com\.apple\.safari|cookies|login data|logins\.json|key4\.db")
+
+
+def _can_be_a_home(folder, home):
+    """Whether the folder before a wildcard can be a home folder or one above it. Not one: a folder below the home the guard protects, a folder of
+    _NO_HOMES, a plain relative name (`docs`, `tests/*`). `..`, `$D`, `~other` and any other absolute folder can be."""
+    if folder.startswith("/"):
+        return folder == home or folder != "/" and not (folder + "/").startswith(tuple(r + "/" for r in (home,) + _NO_HOMES))
+    parts = folder.split("/")
+    return (not re.fullmatch(r"[\w./@+*?#-]+", folder) or all("*" in p or "?" in p for p in parts)
+            or not {"..", "home", "users", "root", home.rsplit("/", 1)[-1]}.isdisjoint(parts))
+
+
+def _reaches_profile(word, home, cwd=None):
+    """Whether a word names a browser profile, or is a wildcard path that can reach one. The profile dir may sit at the start (under home) or after a
+    folder (another user's home). `*/*` alone fits a profile dir anywhere, so it counts only after a folder that can be a home."""
+    word = _expand(word, home)
+    path = _normalize(re.sub(r"\A[~$][^/]*", "..", _in_cwd(word, cwd))).lower()  # $D or ~other: it can be anywhere
+    comps = [c for c in path.split("/") if c]
+    before = []  # the folder before each place where wildcards alone fit a profile dir
+    for d in PROFILE_DIRS:
+        dcomps = d.lower().split("/")
+        for offset in range(len(comps) - len(dcomps) + 1):
+            part = comps[offset:offset + len(dcomps)]
+            if all(map(_comp_glob_matches, part, dcomps)):
+                if not _bare_glob("/".join(part)):
+                    return True
+                before.append(("/" if path.startswith("/") else "") + "/".join(comps[:offset]))
+    if before and _BROWSER_WORDS.search(path):
+        return True
+    if before and not word.startswith("/"):
+        pieces = re.split(r"[\s\x22\x27`(),;:=|<>&!{}]", word)
+        if len(pieces) > 1:  # code, a text or --flag=PATH: judge each path in it, from the cd folder and from an unknown one (ssh)
+            return any(_reaches_profile(piece, home, where) for piece in pieces for where in (None, cwd))
+        if _bare_glob(_normalize(word)) and not path.startswith("/"):
+            return False  # `*/*` in an unknown folder, as in a `case` pattern, names nothing
+    return any(_can_be_a_home(folder, home.lower()) for folder in before)
+{{- else }}
 
 
 def _profile_windows(path, home):
@@ -372,6 +427,7 @@ def _cd_folder_is_safe(cwd, home):
     if p == home or p.startswith(home + "/"):
         return True
     return any(p == r or p.startswith(r + "/") for r in _SAFE_ROOTS)
+{{- end }}
 
 
 def _match_paren(text, j):
@@ -433,6 +489,9 @@ def _scan_shell(text):
     word = []
     pending = []  # redirect op waiting for its target word
     body_ends = {}  # index of the newline that ends a heredoc's line -> index after that heredoc's body
+{{- if eq .profile "personal" }}
+    level = 0  # how many ( ) the command stands in: a cd inside them ends with them
+{{- end }}
 
     def end_word():
         if word:
@@ -451,7 +510,7 @@ def _scan_shell(text):
         end_word()
         if words or redirects or heredocs:
             commands.append({"words": list(words), "redirects": list(redirects),
-                             "heredocs": list(heredocs), "left_out": bool(left_out)})
+                             "heredocs": list(heredocs), "left_out": bool(left_out){{ if eq .profile "personal" }}, "level": level{{ end }}})
         del left_out[:]
         del words[:]
         del redirects[:]
@@ -678,6 +737,9 @@ def _scan_shell(text):
         if c in "()":
             end_word()
             end_command()
+{{- if eq .profile "personal" }}
+            level = max(0, level + (1 if c == "(" else -1))
+{{- end }}
             i += 1
             continue
         word.append(c)
@@ -953,6 +1015,10 @@ def _check_rules(exe, args, words, codes, modules, read_text, home, cwd=None):
     # profile-copy first: a browser launch that points at a profile dir is a profile refusal.
     for w in words:
         v = w.split("=", 1)[1] if w.startswith("--user-data-dir=") else w
+{{- if eq .profile "personal" }}
+        if _reaches_profile(v, home, cwd):
+            return _refuse("profile-copy", v)
+{{- else }}
         if _under_profile(v, home):
             return _refuse("profile-copy", v)
         joined = _in_cwd(v, cwd)
@@ -966,6 +1032,7 @@ def _check_rules(exe, args, words, codes, modules, read_text, home, cwd=None):
             continue
         if _under_profile(joined, home):
             return _refuse("profile-copy", v)
+{{- end }}
     r = _check_launch_exe(exe, args, codes, modules, read_text, home)
     if r:
         return r
@@ -982,11 +1049,11 @@ def _check_rules(exe, args, words, codes, modules, read_text, home, cwd=None):
         if m:
             return _refuse("automation", m.group(0).strip()[:80])
     for w in words:
-        if w.split("=", 1)[0] in DEBUG_FLAGS:
+        if w.split("=", 1)[0] in DEBUG_FLAGS{{ if eq .profile "personal" }} and exe not in ("grep", "rg", "pgrep"){{ end }}:
             return _refuse("debug-port", w)
     net_args = _net_scan_args(exe, args)
     if net_args is not None:
-        for text in list(net_args) + list(codes):
+        for text in list(net_args) + {{ if eq .profile "personal" }}[_ASSERTED.sub("", code) for code in codes]{{ else }}list(codes){{ end }}:
             m = _DEVTOOLS_PORT.search(text) or _DEVTOOLS_JSON.search(text)
             if m:
                 return _refuse("debug-port", m.group(0))
@@ -1101,7 +1168,16 @@ def _decide_shell(text, read_text, home, files, cwd=None):
     prev = None  # the directory before the last cd, for cd -
     stack = []  # pushd directories, for popd
     place_prev, places = None, []  # the same two for the folder the tamper rule follows
+{{- if eq .profile "personal" }}
+    outer = []  # the folder outside each open ( )
+{{- end }}
     for cmd in commands:
+{{- if eq .profile "personal" }}
+        outer.extend([cwd] * (cmd["level"] - len(outer)))
+        if cmd["level"] < len(outer):
+            cwd = outer[cmd["level"]]
+            del outer[cmd["level"]:]
+{{- end }}
         words = [_expand(w, home) for w in cmd["words"]]
         feeds = [" ".join(words[1:])] + words[1:] + list(cmd["heredocs"])
         r = files.redirect(cmd)
@@ -1130,12 +1206,22 @@ def _decide_shell(text, read_text, home, files, cwd=None):
                 if exe == "pushd":
                     stack.append(cwd)
                     places.append(files.place)
+{{- if eq .profile "personal" }}
+                cwd, prev = _change_cwd(args, cwd or ".", prev, home)
+                if cwd is None or cmd["left_out"]:
+                    cwd = ".."  # cd $D, cd $(...): it can be anywhere
+{{- else }}
                 cwd, prev = _change_cwd(args, cwd, prev, home)
+{{- end }}
                 to = files.check.fill(written[len(written) - len(args):], files.names) if files.check else [args]
                 there = files.names.get("HOME", ("",))[0]
                 files.place, place_prev = (_change_cwd(to[0], files.place, place_prev, there if there.startswith("/") else None)
                                            if len(to) == 1 and not cmd["left_out"] else (None, files.place))  # cd $(...) can be anywhere
             seen.append((cwd, files.place))
+{{- if eq .profile "personal" }}
+            if cmd is commands[0] and not cmd["left_out"] and "$(" not in str(cmd) and "`" not in str(cmd):
+                seen[0] = (cwd, seen[0][1])  # a cd comes first: no $( ) of this text runs in the folder before it
+{{- end }}
             earlier.extend(feeds)
             continue
         if exe == "trap" and args:
@@ -1206,6 +1292,10 @@ def _decide_shell(text, read_text, home, files, cwd=None):
 
 def _check_shell(exe, args, read_text, home, files, cwd=None):
     """sh -c 'text' recursion, or the script file a shell would run."""
+{{- if eq .profile "personal" }}
+    if args[:1] == ["-n"] and args[1:] and not args[1].startswith(("-", "+")):
+        return None  # sh -n FILE reads the file and runs nothing
+{{- end }}
     j = 0
     while j < len(args):
         a = args[j]
@@ -1310,7 +1400,7 @@ def decide(tool_name, tool_input, read_text, home, files=None):
         return None
     if tool_name == "Read":
         path = tool_input.get("file_path") or tool_input.get("path")
-        if isinstance(path, str) and path.strip() and _under_profile(path.strip(), home):
+        if isinstance(path, str) and path.strip() and {{ if eq .profile "personal" }}_reaches_profile{{ else }}_under_profile{{ end }}(path.strip(), home):
             return _refuse("profile-copy", path.strip())
         return None
     return None
