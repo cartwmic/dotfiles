@@ -433,7 +433,7 @@ class PrOpen(Base):
         intent = self.approve()
         elsewhere = self.dir / "elsewhere"
         elsewhere.mkdir()
-        for name, typed in (("no Plane line", ""), ("an empty one", "Plane:\n"), ("another item", "Plane: AGENT-8\n"), ("the right one", "Plane: AGENT-7\n")):
+        for name, typed in (("no Plane line", ""), ("an empty one", "Plane:\n"), ("another item", "Plane: AGENT-8\n"), ("another spelling", "PLANE: TBD\n"), ("the right one", "Plane: AGENT-7\n")):
             for mode, args in (("create", ("--title", "T")), ("edit", ("--edit", "7"))):
                 with self.subTest(name, mode=mode):
                     result = self.run_open(*args, "--body-file", "-", stdin="What changed.\n\n" + typed + "Builder: m\n" + intent)
@@ -448,11 +448,17 @@ class PrOpen(Base):
 
     def test_a_request_of_another_repository_never_changes_a_pull_request_of_this_one(self):
         self.body.write_text(self.approve("cartwmic/other"))
-        self.assertEqual(self.run_open("--edit", "7", "--body-file", str(self.body)).returncode, 0)
-        self.assertIn("repos/cartwmic/other/pulls/7", self.patches()[-1])
         result = self.run_open("--title", "T", "--body-file", str(self.body))
         self.assertEqual(result.returncode, 2)
         self.assertIn("this directory's origin is cartwmic/scratch, not cartwmic/other", result.stderr)
+        for args, given in (((), "this directory's origin is cartwmic/scratch"), (("--repo", "cartwmic/scratch"), "--repo is cartwmic/scratch")):
+            with self.subTest(args):
+                result = self.run_open("--edit", "7", "--body-file", str(self.body), *args)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("the approved request in the Intent line is for cartwmic/other, but " + given, result.stderr)
+        self.assertEqual(self.patches(), [])
+        self.assertEqual(self.run_open("--edit", "7", "--body-file", str(self.body), "--repo", "Cartwmic/Other").returncode, 0)
+        self.assertIn("/pulls/7", self.patches()[-1])
 
     def test_a_body_without_a_request_this_machine_knows_is_posted_as_typed(self):
         self.approve()

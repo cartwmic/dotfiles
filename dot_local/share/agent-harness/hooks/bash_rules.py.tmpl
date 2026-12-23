@@ -50,13 +50,11 @@
               body flag and no title (labels, reviewers) passes; one that sets only a title needs the chained check given the same title. One check must see both the file and the title. A REST or graphql write of a pull request's or an issue's title or body is refused outright, whatever the and-list: `gh api` on `repos/<o>/<r>/pulls` (POST, PATCH, PUT),
               a PATCH on `pulls/<n>` or `issues/<n>` (a PR is an issue) with a `title` or `body` field, a `--input` body the hook cannot read, and the graphql `createPullRequest`, `updatePullRequest` and `updateIssue`.
               The refusal names `pr-open`, the one checked route. No repo is exempt: unlike the merge rule, nothing else runs this check at create time.
-{{- if ne .profile "personal" }}
               The body file must also be a mktemp name, so another session cannot overwrite it (2026-11-15: a shared /tmp/pr-body.md put
               one PR's body on another): `F=$(mktemp /tmp/pr-N-body.XXXXXX)` earlier in the same command and `--body-file "$F"`, or the
               literal name mktemp made (last dot-part 6+ letters and digits with a digit or capital). A fixed name is refused for create and
               edit; for `gh pr edit N` the name must also contain N. A `$VAR` the command does not assign from mktemp is refused. A name
               is checked even when the chain is right; when both are wrong the refusal gives both fixes.
-{{- end }}
 
   issue-body  (work only: the personal profile reads no coordinator checkout)  `gh issue create` (`gh issue new`, a `-R` before the verb) and a `gh api` POST on `repos/<o>/<r>/issues` (or the graphql `createIssue`): use
 {{- if eq .profile "personal" }}
@@ -264,7 +262,6 @@ PR_TITLE = (
     "`gh pr %s --title %s` sets a title that `pr-body-check` was not given: the check reads the title for task ids, which become part of the commit text on main, and it can only read the one it is passed. "
     "Pass the same title to both: `pr-body-check --body-file F --title T && gh pr %s --title T ... --body-file F`, or use %s."
 )
-{{- if ne .profile "personal" }}
 PR_BODY_FILE = (
     "The body file %s is refused in agent sessions: %s. Make the body file with `F=$(mktemp /tmp/pr-%s-body.XXXXXX)` in the same command "
     "and pass `--body-file \"$F\"`; a fixed name like /tmp/pr-body.md can be overwritten by another session. "
@@ -276,7 +273,6 @@ PR_BODY_FILE = (
 # to find the template; a bare `mktemp` has the template tmp.XXXXXXXXXX.
 MKTEMP_MIN_X = 6
 MKTEMP_LITERAL = re.compile(r"\.(?=[A-Za-z0-9]*[0-9A-Z])[A-Za-z0-9]{%d,}$" % 6)
-{{- end }}
 MERGE_OTHER_PR = "`pr-body-check` checked PR %s, but `gh pr merge` merges PR %s: the check must name the PR that is merged. "
 MERGE_OTHER_GATE = "`ci-main-status --merge-gate --pr` checked PR %s, but `gh pr merge` merges PR %s: the gate must name the PR that is merged. "
 MERGE_COORDINATOR = (
@@ -525,9 +521,7 @@ class Walk:
         self.cmds = []    # Cmd: words from the command position (wrappers unwrapped), the assignments before it,
         self.scans = []   # in a polling loop, under run-and-wake, the merge checks run earlier by && (a frozenset), working directory
         self.text = text
-{{- if ne .profile "personal" }}
         self.mktemps = {}  # variable name -> the mktemp template of the last `VAR=$(mktemp TEMPLATE)` in the text (nested texts included)
-{{- end }}
         self._text(text, cwd, False, frozenset(), frozenset(), depth)
 
     def _text(self, text, cwd, loop, under, gated, depth):
@@ -535,13 +529,11 @@ class Walk:
             return
         scan = Scan(text)
         self.scans.append(scan)
-{{- if ne .profile "personal" }}
         code = text
         for _quoted, body in scan.documents:  # a heredoc body is data (a PR body may quote the fix line), not an assignment
             code = code.replace(body, "")
         for name, args in MKTEMP_ASSIGN.findall(code):
             self.mktemps[name] = _mktemp_template(args)
-{{- end }}
         loops = []  # one entry per open while/until/for: True when it polls (not a `while read` and not a `for`)
         start = chain = end = cwd  # the directory a new list starts in; the one an `&&` after a `cd` sees; the one a `;` after the list sees
         frames = []  # a `(` saves the three, a `)` brings them back; a `{` saves them and a `}` keeps them unless the group runs in a subshell or the background
@@ -884,7 +876,6 @@ class Walk:
             self._command(top.tail[split + 1:], assigns, loop, under, gated, cwd, depth + 1)
 
 
-{{ if ne .profile "personal" -}}
 MKTEMP_ASSIGN = re.compile(r"(?<![\w$])([A-Za-z_]\w*)=[\"']?(?:\$\(|`)\s*mktemp\b([^)`]*)")
 
 
@@ -894,7 +885,6 @@ def _mktemp_template(args):
     return read.positional[0] if read.positional else "tmp.XXXXXXXXXX"
 
 
-{{ end -}}
 def _resolve(target, cwd, home):
     """The directory a `cd` goes to, or None when it cannot be known here (a variable other than $HOME, `-`, no argument)."""
     if not target or target == "-":
@@ -999,9 +989,7 @@ FLAG_ROWS = {
     ("mise", ""): "C:cd=,E:env=,j:jobs=,q:quiet,v:verbose,y:yes,no-config,no-env,no-hooks,raw,locked,silent,h:help",
     ("mise", "exec"): "c:command=,j:jobs=,allow-env=,allow-net=,allow-read=,allow-write=,deny-all,deny-env,deny-net,deny-read,deny-write,fresh-env,no-deps,raw,secrets=,secrets-all,"
                       "h:help,q:quiet,v:verbose,y:yes,locked,silent",
-{{- if ne .profile "personal" }}
     ("mktemp", ""): "p:tmpdir=,suffix=",
-{{- end }}
     ("js", ""): "C:cwd=,F:filter=,w:workspace=,prefix=,dir=",  # npm, pnpm, yarn, bun: the options before the subcommand that take a value
     # Python suite runs (the heavy rule). Only the flags that take a value are listed, as for grep: the rule needs to know which words are values, not names or files.
     ("python", ""): "m:=,c:=,W:=,X:=,check-hash-based-pycs=",  # the interpreter's options before the script or `-m module`
@@ -1484,7 +1472,6 @@ def _pr_number(gh):
     return (found.group(1) or found.group(0)) if found else None
 
 
-{{ if ne .profile "personal" -}}
 def _body_file_problem(body_file, verb, number, mktemps):
     """Why the body file's name is refused (a fixed name, a mktemp name without the PR number), else None."""
     var = re.fullmatch(r"\$(\w+)|\$\{(\w+)\}", body_file)
@@ -1500,7 +1487,6 @@ def _body_file_problem(body_file, verb, number, mktemps):
     return None
 
 
-{{ end -}}
 def pr_body_rule(walk, ctx):
     """Text of a pull request or an issue, from gh_surface's verdict. PR_BODY (`gh pr create`, `gh pr edit` with a title, body, body file or attachment) passes only through the
     checked-body form below. Every other REFUSE the table gives (a REST or graphql write of a title or body, `gh issue edit` text, `gh pr revert`, `gh issue delete`) is refused with
@@ -1526,12 +1512,8 @@ def pr_body_rule(walk, ctx):
             continue
         if body_file is None or body_file == "-":
             return PR_BODY % (verb, PR_OPEN[verb], verb)
-{{- if ne .profile "personal" }}
         number = _pr_number(gh) if verb == "edit" else None
         problems = [_body_file_problem(body_file, verb, number, walk.mktemps)]
-{{- else }}
-        problems = []
-{{- end }}
         title_unchecked = False
         if BODY_FILE + body_file not in cmd.gated:
             problems.append(PR_BODY % (verb, PR_OPEN[verb], verb))
