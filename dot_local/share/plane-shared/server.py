@@ -110,6 +110,14 @@ def ready_file():
     return Path(os.environ["RUNTIME_DIRECTORY"]) / "ready"
 
 
+def web_server(app):
+    """uvicorn's settings. By default it believes X-Forwarded-For from this machine and passes the address in that header on as the caller's: then any program could
+    name the owner's connection. The address must be the connection's own. Without `ws` an upgrade is an ordinary request, so the guard sees every one."""
+    import uvicorn
+
+    return uvicorn.Config(app, log_level="warning", access_log=False, timeout_graceful_shutdown=10, proxy_headers=False, ws="none")
+
+
 def serve():
     if key_refused():
         sys.exit("Plane refused the key")
@@ -129,8 +137,7 @@ def serve():
     async def run():
         listener = socket.socket(fileno=3)  # systemd's first socket
         app = Guard(get_stdio_mcp().http_app(stateless_http=True), listener.getsockname()[1])
-        config = uvicorn.Config(app, log_level="warning", access_log=False, timeout_graceful_shutdown=10)
-        await Server(config).serve(sockets=[listener])
+        await Server(web_server(app)).serve(sockets=[listener])
 
     asyncio.run(run())
 
