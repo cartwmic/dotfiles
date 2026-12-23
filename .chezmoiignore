@@ -343,9 +343,11 @@ Library/LaunchAgents/local.heavy-gate-watchdog.plist
 {{- end }}
 
 {{- if not (and (eq .chezmoi.os "linux") (eq .profile "personal")) }}
-# 1Password windows in screen shares on the Omarchy box (Hyprland): personal Linux only. The work profile has no Linux desktop.
+# 1Password windows in screen shares on the Omarchy box (Hyprland), and the disk automounter's rule for disk images: personal Linux only. The work profile has no Linux desktop.
 .config/hypr
 .config/hypr/**
+.config/udiskie
+.config/udiskie/**
 {{- end }}
 
 {{- if not (and (eq .chezmoi.os "linux") (eq .profile "personal")) }}
@@ -764,6 +766,8 @@ Library/Preferences/pnpm/**
 .config/systemd/**
 .config/hypr
 .config/hypr/**
+.config/udiskie
+.config/udiskie/**
 .config/kitty
 .config/kitty/**
 .config/zellij
