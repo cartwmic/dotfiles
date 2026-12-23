@@ -145,6 +145,11 @@ if args[0] == "api":
         if data["fault"] == "unprotected-registering":
             pages.append({"workflows": [{"state": "active"}]})
         emit(pages if "--paginate" in args and "--slurp" in args else pages[0])
+    if route.startswith("pulls?state=open&"):
+        assert "--paginate" in args and "--slurp" in args
+        # Newest first and on two pages, as GitHub gives them.
+        found = [dict(data[key], number=int(key), head={"ref": "work", **data[key]["head"]}) for key in sorted(data, key=len) if key.isdigit() and data[key]["state"] == "open"][::-1]
+        emit([found[:2], found[2:]])
     if route.startswith("pulls/"):
         target = data[route.split("/")[1]]
         if target.get("merged") and data["fault"] in ("merge-lag", "merge-timeout"):
@@ -194,18 +199,24 @@ if args[0] == "api":
             reads = data.get("reads", 0)
             data["reads"] = reads + 1
             Path("snapshot").write_text(json.dumps(data))
+            # "breaks" is a file that fails the tests in a combined commit, and "checks" says what a head's own tests gave.
+            combined = "9" in data and data["9"]["head"]["sha"] == head
+            broken = combined and data.get("breaks") and git("ls-tree", "--name-only", head, *data["breaks"])
+            own = data.get("checks", {}).get(head)
             delayed = data["fault"] in ("delayed", "unprotected-registering")
             if delayed and reads == 0:
                 emit([{"check_runs": []}])
-            pending = delayed and reads == 1
+            pending = delayed and reads == 1 or own == "pending"
             names = ["ci-ok"] if args[1].startswith("repos/cartwmic/dotfiles/") else ["build", "test"]
             pages = [{"check_runs": [{"app": {"slug": "github-actions"}, "name": name,
                       "status": "in_progress" if pending else "completed",
                       "head_sha": "0" * 40 if data["fault"] == "wrong-head" else head,
-                      "conclusion": None if pending else "failure" if data["fault"] in ("red", "unprotected-red") else "success"}]}
+                      "conclusion": None if pending else "failure" if data["fault"] in ("red", "unprotected-red") or broken or own == "failure" else "success"}]}
                      for name in names]
             pages[0]["check_runs"].append({"name": "land/reviewed", "status": "queued",
                                            "app": {"slug": "github-actions"}, "head_sha": head})
+            if broken and data.get("cancelled"):
+                pages[0]["check_runs"].append({"name": "mac", "status": "completed", "conclusion": "cancelled", "app": {"slug": "github-actions"}, "head_sha": head})
             emit(pages)
         parent = "0" * 40 if data["fault"] == "race" else git("rev-parse", head + "^")
         emit({"sha": head, "parents": [{"sha": parent}], "commit": {"tree": {"sha": git("rev-parse", head + "^{tree}")}}})

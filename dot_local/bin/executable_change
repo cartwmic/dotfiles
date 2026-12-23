@@ -146,18 +146,24 @@ function start(name, repo, request) {
   return { run: id, repo };
 }
 async function launch() {
-  const override = arg === "--override" ? rest[0] : "";
-  if (arg === "--override" && (!override || rest.length !== 1)) throw Error("Use land --override <card-id>");
-  const prs = override && rest.length === 1 ? [String(overrideTarget(evidence("card", override), override).pr)]
-    : arg === "--batch" ? rest : [arg, ...rest];
-  if (!prs.length || prs.some(n => !/^[1-9]\d*$/.test(n)) || (arg !== "--batch" && prs.length !== 1)) {
-    throw Error("Use land <pr>, land --batch N M or land --override <card-id>");
+  const override = arg === "--override" ? rest[0] : "", plain = arg === undefined || arg === "--look";
+  if (override ? rest.length !== 1 : rest.length || !(plain || /^[1-9]\d*$/.test(arg))) {
+    throw Error("Use land to merge every change that is ready, land --look to see which those are, land <pr> for one change as an exception, or land --override <card-id>");
   }
   const repo = here();
-  // Read past the cached gh. land merges these heads and no later one.
-  const { pin } = require(root + "/workflow_clients/land-io.ts").landIo({ repo, projectPath: process.cwd() });
-  const heads = (await Promise.all(prs.map(pr => pin(Number(pr))))).map(item => item.head);
-  return { ...start("land", repo, { prs: prs.map(Number), heads, override }), prs };
+  // Both read past the cached gh. land merges these heads and no later one.
+  const { look, pin } = require(root + "/workflow_clients/land-ready.ts").landReady({ repo, projectPath: process.cwd() });
+  if (!plain) {
+    const { head, pr } = await pin(override ? overrideTarget(evidence("card", override), override).pr : Number(arg));
+    return { ...start("land", repo, { prs: [pr], heads: [head], override }), prs: [String(pr)] };
+  }
+  const { pins, left } = await look();
+  for (const { pr, title } of pins) console.log("Ready: #" + pr + " " + title);
+  for (const { pr, reason } of left) console.log("Left out: #" + pr + ": " + reason);
+  const prs = pins.map(item => String(item.pr));
+  if (prs.length && !arg) return { ...start("land", repo, { prs: pins.map(item => item.pr), heads: pins.map(item => item.head), override, ready: true }), prs, left };
+  if (!prs.length) console.log("Nothing is ready to merge.");
+  return { outcome: "looked", repo, ready: prs, left };
 }
 function review() {
   if (rest.length || !/^[1-9]\d*$/.test(arg)) throw Error("Use change review <pr>");
@@ -266,7 +272,7 @@ function main() {
       "Run git diff --check and run-and-wake -- kgate -- scripts/test-changed.",
       "Builder: check your diff against each approved line above and fix what does not hold. Then the lead does the same.",
       "Only then run change review <pr>. Read every finding with change settle <pr>, and mark each one that says NOT MARKED with change settle <pr> <finding-id> fixed|declined|follow-up. A small one needs no mark. Run change review <pr> again after a fix.",
-      "land merges when the review is complete, the owner's comments are answered and the tests pass on the exact combined commit.",
+      "Then run land. It merges every change whose review is complete, whose owner comments are answered and whose tests pass, on its own commit and on the exact combined one. A change that should wait stays a GitHub draft.",
       "Include these lines in the PR body and replace the builder placeholder with your model ID. Add a line 'Remaining: <what is left>' if the Plane item is not finished by this PR, and a line 'Covers: 1, 5, 7' if this PR covers only those approved lines.",
       "Add one more line to the PR body: 'New for you: <one plain sentence of at most " + LONGEST + " characters that says what the owner gets from this change, as a fact; no ids, paths or code>', or 'New for you: nothing new'. Write what the change gives, not 'you can now', because merged is not installed.",
       "If this change repairs a fault, put one line in the PR body: 'Caused by: #<number>, <what went wrong>. A reviewer had named it: yes|no' with the number of the change that brought it in (OWNER/REPO#N in another repository), or 'Caused by: not a recent change'.",
