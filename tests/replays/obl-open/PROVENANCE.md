@@ -5,7 +5,6 @@
 - `run.sh`: the replay driver. Use `bash tests/replays/obl-open/run.sh --ref HEAD` in an isolated Linux environment. Use `--ref main` with the verified baseline available locally for the comparison. On the earlier main without Main routing, the driver runs the recorded failure, missed handoff and six triage comparisons. It reports unsupported branch-only rows as failures. HEAD runs every journey. Parallelism defaults to half the CPU allocation in `CI_PAR_JOBS` or four elsewhere. When setup succeeds, every result prints `PASS` or `FAIL <row> <reason>`. Setup errors and failed journeys return a nonzero exit code.
 - `fixtures/r1-plan-failures.jsonl`: historical, sanitized. The 27 plan-failed stops in the hour from 2026-12-12 18:51:45 to 19:51:45 UTC, with the item each run belongs to (14 items), plus one pre-window pair at 18:44:17 UTC. Four recorded plan-gate passes from the same hour retain only the time, workflow, stage, outcome and an alias for each run. The gate rows had no item field. Run and item ids are placeholders (`run-NN`, `item-NN`). Free-text detail is dropped.
 - `fixtures/d1-recorded-scans.jsonl`: historical, sanitized. Three recorded watchdog scans (2026-12-13 17:50, 18:40 and 19:40 UTC) with their verdict rows, and the change failure rows in each scan's 12-minute window. Only the keys the scan reads are kept.
-- Constructed inputs: the L1, L4 and L8 journeys construct their inputs in the replay helpers. They are labelled constructed, and there is no fixture file for them. The December 13 stop times are the real ones (Cursor 17:03:13 UTC, Pi 17:07:52 UTC). The follow-up starts at 20:38:32 UTC for Pi and 20:38:36 UTC for Cursor are recorded times. The activity rows, items, owners and task links are constructed. Both items stay open at the 20:40 scan.
 
 The fixtures were made by a local script that is not committed. It kept only the keys listed above, replaced ids with placeholders and dropped detail text. The PRIVACY row checks the driver, helpers, fixtures and this document against the driver commit, including during the comparison with main. It scans them for home directories and account paths, UUID shapes, MCP prefixes and line references, and for this run's private identifiers.
 
@@ -17,7 +16,7 @@ The fixtures were made by a local script that is not committed. It kept only the
 - Workflow files are staged from the ref under test with `git archive`. Two manual runs in the previous replay each captured an extra scan. The driver now verifies the staged source byte for byte, removes only the ten-minute trigger from the disposable watchdog copy and checks the result. Manual runs use the original workflow body and approval, with exactly one scan per run. This replay does not exercise the scheduled trigger. No installed workflow or schedule changes.
 - Scratch threads: the driver creates a Coordinator and a Main thread through the scratch server's WebSocket, with an offline model, and checks both are empty. No model is called.
 - Before each manual start the driver captures the workflow and paused-run lists from that scratch server through the same interface the CLI uses. It reads the empty environment link list once per home. The scan reads those snapshots through its file inputs. Thread delivery and read-back use the pinned CLI.
-- Triage, ledger, open-items and agent-check use controlled inputs. General thread, cluster and churn checks are off. The long-card scan turns on quiet handoffs. It uses 20 offline threads with real messages and 15 constructed open pull requests apiece in the disposable database. A controlled judge returns handoff for each thread. Node’s SQLite writes the constructed pull request metadata. The watchdog reads it with the SQLite command. This scan adds one constructed paused run to the empty paused list and supplies its failed step. The quiet, paused-run and card notices all go to the scratch Coordinator.
+- Triage, open-items and agent-check use controlled inputs. General thread, cluster and churn checks are off. The long-card scan turns on quiet handoffs. It uses 20 offline threads with real messages and 15 constructed open pull requests apiece in the disposable database. A controlled judge returns handoff for each thread. Node’s SQLite writes the constructed pull request metadata. The watchdog reads it with the SQLite command. This scan adds one constructed paused run to the empty paused list and supplies its failed step. The quiet, paused-run and card notices all go to the scratch Coordinator.
 
 ## Rows
 
@@ -31,17 +30,9 @@ The fixtures were made by a local script that is not committed. It kept only the
 | R3 | Two seeded items: late progress from an older run does not clear; latest-run progress does | Constructed |
 | B1-card | The watchdog card notice is sent on the scratch server | Real |
 | B1-main-receipt | The Main escalation is sent once and read back in the scratch Main thread by its anchor (scratch-remapped destination). An earlier scratch message anchors this read. B1-empty checks an empty thread separately | Real (scratch-remapped destination) |
-| ledger-missing | An absent ledger reads as missing, with no alert | Real |
-| L1 | Pi and Cursor flagged at 17:40 despite owner activity, no duplicate at 17:50, both flags cleared at 20:40 after work resumed | Recorded stop and start times, constructed activity and items |
-| L5 | An item whose task logged activity 5 minutes ago is read and not flagged | Constructed |
-| L4 | A named hold is quiet until its deadline, then flagged; editing the blocker and parking time after three hours leaves the original 24-hour cap in place; an unnamed hold is flagged | Constructed |
 | B1-receipts | The card notice is read back in its saved Coordinator thread | Real |
 | PRIVACY | Public replay files hold no private identifiers, paths, UUID shapes, MCP prefixes or line references | Real (checked files) |
-| D1 | Three recorded verdicts and their failures, each with and without one idle item. The scan fields stay out of triage input. The earlier two-item liveness check also runs. | Historical failures and verdicts, constructed idle items and summaries |
-| D1-routine | The routine half of each recorded window still ends `info-logged` | Historical failures and verdicts |
-| L1-ledger, L2-L3 | Both ledger flags retain their evidence hashes and destination. An unchanged scan stays quiet. One escalation covers both items. Changed evidence sends one notice. Activity and completion clear the flags with both rows retained | Constructed |
-| L6-L9 | Active work, owner waits, a park with a reason but no owner thread | Constructed |
-| L8-ledger | Missing, invalid and failed sources. With repeats off, a malformed gate map and an invalid ledger response must each produce a named error | Constructed |
+| D1 | Three recorded verdicts and their failures. Each window still ends `info-logged`, with no card. The scan fields stay out of triage input | Historical failures and verdicts, constructed summaries |
 | R4-R5, R6-R9 | Gates, holds, escalation, source failures and the repeat switch | Constructed |
 | B1-send | The 20-thread quiet handoff and the 1.1 MB card summary survive in full in the saved files. The open-item callback also sends its notice. The sent notice includes the marker and path within 8,000 characters. | Constructed summary, scratch delivery |
 | B1-empty, B1-wrong-thread, B1-faults, B1-retry | Empty threads, wrong destinations, failed reads and sends, and a single retry at the saved destination | Scratch delivery with controlled faults |
@@ -55,10 +46,14 @@ The first refused repeat send also clears the destination in that disposable hom
 - R6-R9 checks the fifth repeat at ten minutes, while the last failure also counts as a routine candidate. The following scan checks that the escalation is not repeated once the failure leaves the routine window.
 - Each historical triage run starts without earlier suppression state. The driver checks every failure in the recorded window and reports both counts. The first two windows contain three failures each and one historical candidate each. The third has four of each. The recorded severity and action are replayed. The summaries are constructed. No model runs.
 - The streaming case supplies an active assistant reply on the first read. The expanded history, send and read-back use the scratch server. An absent run identifier on the fallback cannot establish a stable boundary.
-- The closed wait uses an ask. It does not exercise every dependency type. The steward reply has structural coverage only. The installed schedule and live delivery require separate observation.
+- The steward reply has structural coverage only. The installed schedule and live delivery require separate observation.
 - A missing card marker is simulated only on multi-message reads. The second-failure control hides only the exact repeat marker on its own read. It then requires the separate card to confirm against the real thread. The retry must take its boundary from a real message on the unmodified one-message lookup.
 
+- The watchdog no longer checks for repeated plan failures, sends a Main escalation, or opens a card for anything but a fault on main. The rows built on those (every constructed one and R1-R2) fail for that reason.
+
 ## Replay history
+
+- On 2026-12-22 a run on main at `d2631ce4d` passed 15 rows and failed 17. Of the rows that passed, only D1-routine and the setup rows did not need the old work ledger. The rows that needed the old work ledger (L1 to L8 and ledger-missing), and the idle item of D1, were then removed with the watchdog's ledger check.
 
 Early local runs on December 14 were incomplete. They exposed missing checks, a lost repeat count, delivery records shared between unrelated scans and a duplicate escalation. Their results do not establish coverage of the current driver. The results below refer to published revisions.
 

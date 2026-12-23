@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/support"))
 import inproc  # noqa: E402
 SCRIPT = ROOT / "dot_local/bin/executable_decisions-scan"
-BRIEF = ROOT / "dot_local/share/agent-harness/reviewer-brief.md"
+BRIEF = ROOT / "dot_local/share/agent-harness/reviewer-brief.md.tmpl"
 
 # A judge stand-in: keeps the prompt it was given and prints JUDGE_DIR/answer (exit JUDGE_DIR/code, 0 without the file).
 JUDGE = """#!/bin/sh

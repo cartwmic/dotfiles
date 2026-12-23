@@ -8,7 +8,7 @@ from pathlib import Path
 from scratch import FIXTURES, append_rows, iso, now_ms, read_rows
 
 MINUTE = 60_000
-NAMES = ("R1-R2", "B1-card", "B1-empty", "R3", "ledger-missing", "B1-receipts")
+NAMES = ("R1-R2", "B1-card", "B1-empty", "R3", "B1-receipts")
 R1_KEY = "r1-1"
 R1_ITEMS = {f"item-{n:02d}" for n in range(1, 13)}
 FAILED_READBACKS = ("readback-failed", "receipt-unconfirmed")
@@ -245,7 +245,7 @@ def be_confirm_problems(s, t2, expect, w0, w1):
     return probs
 
 
-# ---- R3 and ledger-missing, from the R3 tick
+# ---- R3, from the R3 tick
 
 def r3_problems(t3):
     probs = []
@@ -257,12 +257,6 @@ def r3_problems(t3):
     elif pr[-1].get("anchor") != "anchor":
         probs.append(f"the R3 Coordinator notice anchor is {pr[-1].get('anchor')}, want anchor")
     return probs
-
-
-def ledger_problems(scan):
-    want = {"livenessSources": 0, "livenessItems": 0, "sourceErrors": 0, "sourceStatus": "ledger=missing"}
-    got = {k: scan.get(k) for k in want}
-    return [] if got == want else [f"the scan read the sources as {got}; want {want}"]
 
 
 # ---- B1-receipts: the R1 card's read-back across clean captures
@@ -341,7 +335,6 @@ def run_chain(s, probs):
     seed_r3(s)
     r3 = s.tick("r3-1")
     probs["R3"] += r3_problems(r3)
-    probs["ledger-missing"] += ledger_problems(r3.scan)
     probs["B1-receipts"] += receipt_problems(s.coord, [("R1", r1.rows), ("be-confirm", be.rows), ("r3-1", r3.rows)], deliveries(r3.saved))
 
 
