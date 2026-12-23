@@ -495,6 +495,7 @@ python3 scripts/ci-par.py \
   tests/agent-check \
   tests/agent-kill-guard \
   tests/guard-deadline \
+  tests/caller-limits \
   tests/fleet-view \
   tests/session-keepalive \
   tests/kgate-split \

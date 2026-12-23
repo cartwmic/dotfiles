@@ -25,6 +25,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+from managed_settings import without_guard  # noqa: E402
 from old_suite import pruned  # noqa: E402
 import source_slice  # noqa: E402  (execute-template reads a slice of the source: only the templates its text reaches)
 import source_tree  # noqa: E402  (the repo's source with its archive URLs pointed at local stand-ins: chezmoi downloads nothing)
@@ -173,40 +174,6 @@ def without_codex_guard(text):
     return text.rstrip("\n") + "\n" if dropped and text.strip() else text
 
 
-def without_lead_stop(settings):
-    """The settings without the lead turn-end Stop group, which every render adds (tests/lead-turn-end covers it). Other Stop groups stay."""
-    hooks = settings.get("hooks", {})
-    stop = [g for g in hooks.get("Stop", []) if not any("lead_turn_end.py" in h.get("command", "") or "bin/agent-check" in h.get("command", "") for h in g.get("hooks", []))]
-    if "Stop" in hooks:
-        if stop:
-            hooks["Stop"] = stop
-        else:
-            del hooks["Stop"]
-        if not hooks:
-            del settings["hooks"]
-    return settings
-
-
-def without_guard(settings):
-    """The settings without the pattern-kill guard hook, which every render adds (tests/agent-kill-guard covers it), and without the lead Stop group."""
-    settings = without_lead_stop(settings)
-    pre = [g for g in settings.get("hooks", {}).get("PreToolUse", [])
-           if not any("refuse_pattern_kill.py" in h.get("command", "") or "shartifact_vouch_gate.py" in h.get("command", "") or "t3_text_gate.py" in h.get("command", "") or "browse_only_hook.py" in h.get("command", "") for h in g.get("hooks", []))]
-    prompt = settings.get("hooks", {}).get("UserPromptSubmit", [])
-    if "hooks" in settings:
-        if prompt:
-            settings["hooks"]["UserPromptSubmit"] = prompt
-        else:
-            settings["hooks"].pop("UserPromptSubmit", None)
-        if pre:
-            settings["hooks"]["PreToolUse"] = pre
-        else:
-            settings["hooks"].pop("PreToolUse", None)
-        if not settings["hooks"]:
-            del settings["hooks"]
-    return settings
-
-
 @needs
 class ClaudeTest(unittest.TestCase):
     USER = {"theme": "dark", "env": {"FOO": "bar"}, "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "echo stop"}]}]}}
@@ -268,7 +235,7 @@ class ClaudeTest(unittest.TestCase):
         for case in ("off", "work", "off_linux"):
             self.assertEqual(self.modify(case, mine)["env"], self.expected_env(case, mine["env"]), case)
             self.assertEqual(self.modify(case, mine)["apiKeyHelper"], "/bin/my-helper", case)
-            self.assertEqual(self.modify(case, {"env": {}})["env"], self.expected_env(case, {}), case)
+            self.assertEqual(self.modify(case, {"env": {}}).get("env", {}), self.expected_env(case, {}), case)
 
     def test_work_sets_code_mode_to_one_and_keeps_every_other_key(self):
         self.assertEqual(self.modify("work", "{}")["env"], {CODE_MODE: "1"})
@@ -594,7 +561,7 @@ class ApplyPathTest(unittest.TestCase):
         self.set_switch(True)
         self.apply(*self.targets())
         claude = json.loads((self.home / ".claude/settings.json").read_text())
-        self.assertEqual(claude["env"], {"FOO": "bar", "ANTHROPIC_BASE_URL": URL})
+        self.assertEqual(without_guard(claude)["env"], {"FOO": "bar", "ANTHROPIC_BASE_URL": URL})
         self.assertEqual(claude["apiKeyHelper"], "%s/.local/user_scripts/op_read_cached.sh '%s'" % (self.home, CLAUDE_REF))
         toml = tomllib.loads(without_codex_guard((self.home / ".codex/config.toml").read_text()))
         self.assertEqual((toml["model"], toml["model_provider"]), ("gpt-6", "cliproxy"))

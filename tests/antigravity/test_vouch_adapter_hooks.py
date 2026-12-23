@@ -77,6 +77,7 @@ class AntigravityVouchHooks(unittest.TestCase):
         got = commands(self.personal)
         self.assertEqual(len(got), 3)
         self.assertIn("antigravity_guard.py", got[0])
+        self.assertIn("caller_limits.py", got[1])
         self.assertIn("browse_only_antigravity.py", got[1])
         self.assertEqual(got[2], COMMAND)
 
