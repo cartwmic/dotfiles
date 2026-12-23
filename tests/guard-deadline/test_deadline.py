@@ -163,9 +163,9 @@ class SlowCheck(LogCase):
 
     def test_only_the_personal_profile_has_the_note(self):
         """The core limit is on the personal computer, and the approved change leaves the work computer as it is."""
-        self.assertIn("def note_if_slow", hooks_render.render("personal", "guard_deadline.py"))
+        self.assertIn("def note_if_slow", hooks_render.render("personal", hooks_render.DEADLINE))
         for profile in ("axon-work-computer", "termux"):
-            text = hooks_render.render(profile, "guard_deadline.py")
+            text = hooks_render.render(profile, hooks_render.DEADLINE)
             for word in ("note_if_slow", "SLOW_S", "slow-check", "atexit"):
                 self.assertNotIn(word, text, profile)
 

@@ -32,7 +32,7 @@ import old_suite  # noqa: E402
 
 HOOKS = hooks_render.hooks_dir("personal")  # guard_deadline.py is a template; this adapter is on the personal profile only
 ADAPTER = HOOKS / "executable_browse_only_antigravity.py"
-SHARED = ("browse_only_hook.py", "browse_only.py", "guard_deadline.py")
+SHARED = ("browse_only_hook.py", "browse_only.py", "check_files.py", "guard_deadline.py")
 CASES = ROOT / "tests/browse-only/cases.json"
 NAME = "agent-harness-shell-guard"
 MARK = "browse_only_antigravity.py"

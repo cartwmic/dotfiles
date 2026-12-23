@@ -12,25 +12,32 @@ import atexit
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import source_slice  # noqa: E402
+
 REPO = Path(__file__).resolve().parents[2]
 SOURCE = REPO / "dot_local/share/agent-harness/hooks"
-RULES = "bash_rules.py"
-TEMPLATES = (RULES, "guard_deadline.py")
+TEMPLATE = "bash_rules.py.tmpl"
+LIST = "check_files.json.tmpl"   # the files of the checks
+DEADLINE = "guard_deadline.py.tmpl"   # the time limit of the checks
 _made = {}
 _rendered = {}
 
 
-def render(profile, name=RULES):
-    """The text of bash_rules.py, or another of TEMPLATES, for a profile (a chezmoi `.profile` value)."""
-    if (profile, name) not in _rendered:
-        r = subprocess.run(["chezmoi", "execute-template", "--override-data", '{"profile": "%s"}' % profile],
-                           input=(SOURCE / (name + ".tmpl")).read_text(), capture_output=True, text=True, timeout=60)
+def render(profile, template=TEMPLATE):
+    """The text a template of the hooks folder (bash_rules.py unless named) renders to for a profile (a chezmoi `.profile` value)."""
+    key = (profile, template)
+    if key not in _rendered:
+        text = (SOURCE / template).read_text()
+        r = subprocess.run(["chezmoi", "--source", str(source_slice.source_for(text)), "execute-template", "--override-data", '{"profile": "%s"}' % profile],
+                           input=text, capture_output=True, text=True, timeout=60)
         assert r.returncode == 0, r.stderr
-        _rendered[profile, name] = r.stdout
-    return _rendered[profile, name]
+        _rendered[key] = r.stdout
+    return _rendered[key]
 
 
 def hooks_dir(profile=None):
@@ -43,8 +50,8 @@ def hooks_dir(profile=None):
         root = Path(tempfile.mkdtemp(prefix="hooks-render-"))
         atexit.register(shutil.rmtree, root, ignore_errors=True)
         out = root / "hooks"
-        shutil.copytree(SOURCE, out, ignore=shutil.ignore_patterns("__pycache__", *(name + ".tmpl" for name in TEMPLATES)))
-        for name in TEMPLATES:
-            (out / name).write_text(render(profile, name))
+        shutil.copytree(SOURCE, out, ignore=shutil.ignore_patterns("__pycache__", TEMPLATE, LIST, DEADLINE))
+        for template in (TEMPLATE, LIST, DEADLINE):
+            (out / template[:-len(".tmpl")]).write_text(render(profile, template))
         _made[profile] = out
     return _made[profile]
