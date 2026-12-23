@@ -62,7 +62,10 @@ def refusal(headers, port, account):
         return "wrong host name"
     if "origin" in headers:
         return "comes from a web page"
-    uid = account()
+    try:
+        uid = account()
+    except Exception:  # whatever went wrong, nobody gets in unseen
+        uid = None
     if uid is None:
         return "could not find out which account is calling"
     return None if uid == os.getuid() else "another account"
