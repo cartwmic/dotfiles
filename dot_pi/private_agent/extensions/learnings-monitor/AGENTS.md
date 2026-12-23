@@ -57,8 +57,7 @@ test -f "$(npm root -g)/@earendil-works/pi-coding-agent/dist/index.js"
 ```
 
 Check that the `pi` command resolves through the intended Node installation;
-fix a stale PATH before the full Pi proof. Follow the repo-root Pi-patch
-procedure after reinstalling the package. Supply the active global module
+fix a stale PATH before the full Pi proof. Supply the active global module
 root to tests when Node does not find global packages by default:
 
 ```sh

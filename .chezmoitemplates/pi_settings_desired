@@ -83,7 +83,6 @@
     "https://github.com/cartwmic/pi-subagents",
     "https://github.com/hk-vk/pi-connect",
     "https://github.com/cartwmic/pi-cursor",
-    "https://github.com/cartwmic/pi-btw",
 {{- if eq .profile "personal" }}
     "https://github.com/cartwmic/pi-codex-fast",
     "git:github.com/patlux/pi-auto-session-name@19a83557d77638a25b065755be6779eaad901101",
@@ -94,7 +93,6 @@
     },
 {{- end }}
     "https://github.com/cartwmic/system-one-tools",
-    "https://github.com/cartwmic/pi-response-visibility",
     "npm:@juicesharp/rpiv-ask-user-question",
     "npm:@injaneity/pi-computer-use",
     "npm:@narumitw/pi-stamp"
