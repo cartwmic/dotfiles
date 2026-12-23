@@ -1,16 +1,13 @@
 #!/usr/bin/env python3
-"""open-items (dot_local/bin/executable_open-items): the open decision cards and the approve-plan / approve-merge gates in ONE numbered list.
+"""open-items (dot_local/bin/executable_open-items): the open decision cards and owner gates as data (--json, --match, --measures).
 
-The command runs the real sibling decision-answer (dot_local/bin/executable_decision-answer) and its real send path. Only `t3` is faked
-(DECISION_T3_BIN): a fixture file says what `t3 workflow questions` returns (`--kind decision` for the card call, the unfiltered call for the gate
-call), and what `t3 workflow signal` prints. Fault injection makes one of those calls fail, or replaces decision-answer with a stub
-(OPEN_ITEMS_DECISION_ANSWER_BIN). The card and gate shapes follow the live `t3 workflow questions --json` output (2026-12-09).
+The printed list is gone: the owner's check-in is fleet-view's. Only `t3` is faked (DECISION_T3_BIN): a fixture file says what
+`t3 workflow questions` returns, and what `t3 workflow signal` prints. Fault injection makes a call fail. The card and gate shapes follow the live `t3 workflow questions --json` output (2026-12-09).
 
     python3 tests/t3-workflows/test_open_items.py -v
 """
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -26,7 +23,6 @@ import inproc  # noqa: E402
 
 OPEN_ITEMS = REPO / "dot_local/bin/executable_open-items"
 DECISION_ANSWER = REPO / "dot_local/bin/executable_decision-answer"
-OTHER_LINE = "other (say what you want, needs a reason)"
 MOVERS = str(REPO / "dot_local/share/agent-harness/workflow_clients/gate-movers.json")
 
 # Keep read-only FAKE_T3 free of inproc._PROCESS_ONLY words (like workflow signal) so repeated listing runs in-process.
@@ -38,11 +34,11 @@ if os.environ.get("FAKE_T3_LOG"):
     with open(os.environ["FAKE_T3_LOG"], "a", encoding="utf-8") as handle:
         handle.write(json.dumps(args) + "\n")
 if args[:2] == ["workflow", "questions"]:
-    fault = fx.get("faults", {}).get("kind" if "--kind" in args else "all")
+    fault = fx.get("faults", {}).get("all")
     if fault:
         sys.stderr.write(fault["stderr"])
         sys.exit(fault["exit"])
-    payload = fx["decision"] if "--kind" in args else fx["all"]
+    payload = fx["all"]
     sys.stdout.write((payload if isinstance(payload, str) else json.dumps(payload)) + "\n")
     sys.exit(0)
 if args[:2] == ["workflow", "list"]:
@@ -119,9 +115,9 @@ class OpenItems(unittest.TestCase):
         self.log = self.tmp / "decision-cli.jsonl"
         self.t3_log = self.tmp / "t3-calls.jsonl"
 
-    def fixture_with(self, decision=(), all_items=(), faults=None, signal_reply=None, ended=None):
-        """decision: the --kind decision list. all_items: the unfiltered list, or raw text to print as it is. ended: {status: [runs]} for `workflow list --status`."""
-        doc = {"decision": list(decision), "all": all_items if isinstance(all_items, str) else list(all_items), "faults": faults or {}}
+    def fixture_with(self, all_items=(), faults=None, signal_reply=None, ended=None):
+        """all_items: the list, or raw text to print as it is. ended: {status: [runs]} for `workflow list --status`."""
+        doc = {"all": all_items if isinstance(all_items, str) else list(all_items), "faults": faults or {}}
         if ended is not None:
             doc["ended"] = ended
         if signal_reply is not None:
@@ -131,7 +127,6 @@ class OpenItems(unittest.TestCase):
     def run_open_items(self, env_extra=None, t3=None, args=(), stdin=None, real=False):
         env = dict(os.environ, DECISION_T3_BIN=str(t3 or self.t3), FAKE_T3_FIXTURE=str(self.fixture), FAKE_T3_LOG=str(self.t3_log),
                    DECISION_CLI_LOG=str(self.log), GATE_MOVERS_PATH=MOVERS)
-        env.pop("OPEN_ITEMS_DECISION_ANSWER_BIN", None)
         for key, value in (env_extra or {}).items():
             if value is None:
                 env.pop(key, None)
@@ -144,96 +139,25 @@ class OpenItems(unittest.TestCase):
     def log_rows(self):
         return [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines() if line.strip()]
 
-    def numbered(self, out):
-        """(number, gate name or None) for each item header: a card's "N. key: decision" line, or a gate's "N. [name] title" line."""
-        return [(int(m.group(1)), m.group(2)) for m in re.finditer(r"^(\d+)\. (?:\[(?:[^\]:\n]+:)?([a-z0-9-]+)\]|[^\[\n]*?: )", out, re.M)]
-
 
 class Listing(OpenItems):
-    def test_nothing_open_prints_nothing_is_open_and_logs_an_empty_call(self):
-        self.fixture_with()
+    def test_no_mode_is_a_usage_error_that_names_fleet_view_and_is_logged(self):
+        self.fixture_with(all_items=[gate("approve-plan", "run-plan", "Plan?", PLAN_CHOICES)])
         r = self.run_open_items()
-        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "Nothing is open.\n", ""))
+        self.assertEqual((r.returncode, r.stdout), (64, ""))
+        self.assertIn("fleet-view for the owner's check-in, or --json", r.stderr)
         row = self.log_rows()[-1]
-        self.assertEqual((row["cmd"], row["outcome"], row["exit"], row["cards"], row["gates"], row["total"], row["failed_step"]),
-                         ("open-items", "empty", 0, 0, 0, 0, None))
+        self.assertEqual((row["outcome"], row["exit"], row["failed_step"]), ("usage-error", 64, "usage"))
 
-    def test_cards_only_are_one_list_with_the_card_text_and_the_footer(self):
-        cards = [card("k-one", "First decision?", "Yes: it helps.", run_id="run-1"), card("k-two", "Second decision?", run_id="run-2")]
-        self.fixture_with(decision=cards, all_items=cards)
-        r = self.run_open_items()
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("1. k-one: First decision?", r.stdout)
-        self.assertIn("2. k-two: Second decision?", r.stdout)
-        self.assertIn("   runId: run-2   name: decision", r.stdout)
-        self.assertIn("     - " + OTHER_LINE, r.stdout, "the other choice is printed with its reason note")
-        self.assertEqual(self.numbered(r.stdout), [(1, None), (2, None)])
-        row = self.log_rows()[-1]
-        self.assertEqual((row["outcome"], row["cards"], row["gates"], row["total"]), ("ok", 2, 0, 2))
-
-    def test_gates_only_are_numbered_from_one_and_show_the_reasons_and_links(self):
-        plan = gate("approve-plan", "run-plan", 'Approve shared-bar intent for "x"?', PLAN_CHOICES, recommendation="Approve: reviewers agree.",
-                    links=[{"label": "Plan", "url": "https://example.test/plan"}])
-        revised = gate("approve-plan-o1", "run-plan-2", "Approve the second round?", PLAN_CHOICES)
-        merge = gate("approve-merge", "run-merge", "Merge shared PR (squash): x?", MERGE_CHOICES)
-        agent = gate("repair-stop-gaps-r1", "run-x", "an agent gate, not listed here", PLAN_CHOICES)
-        self.fixture_with(all_items=[plan, revised, merge, agent])
-        r = self.run_open_items()
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.numbered(r.stdout), [(1, "approve-plan"), (2, "approve-plan-o1"), (3, "approve-merge")])
-        self.assertNotIn("repair-stop-gaps", r.stdout, "an agent gate is in --json only")
-        self.assertIn("   Recommendation: Approve: reviewers agree.", r.stdout)
-        self.assertIn("     - revise: Needs changes. (needs a reason)", r.stdout)
-        self.assertIn("     - hold: Hold merge for changes. (needs a reason)", r.stdout)
-        self.assertIn("     - approve: Intent looks good.", r.stdout)
-        self.assertNotIn(OTHER_LINE, r.stdout, "an approve gate has no other choice")
-        self.assertIn("     - Plan: https://example.test/plan", r.stdout)
-        self.assertIn("   runId: run-merge   name: approve-merge", r.stdout)
-        self.assertEqual(r.stdout.count("Recommendation:"), 1, "a gate without a recommendation prints none")
-        row = self.log_rows()[-1]
-        self.assertEqual((row["cards"], row["gates"], row["total"]), (0, 3, 3))
-
-    def test_a_card_and_both_gates_are_one_continuous_list(self):
-        card_one = card("k-one", "Pick one?", run_id="run-card")
-        self.fixture_with(decision=[card_one], all_items=[card_one, gate("approve-plan", "run-plan", "Plan?", PLAN_CHOICES),
-                                                          gate("approve-merge", "run-merge", "Merge?", MERGE_CHOICES)])
-        r = self.run_open_items(real=True)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.numbered(r.stdout), [(1, None), (2, "approve-plan"), (3, "approve-merge")])
-        self.assertEqual(self.log_rows()[-1]["total"], 3)
-
-    def test_a_multi_paragraph_card_does_not_misnumber_the_gate_after_it(self):
-        multi = card("k-multi", "Para one.\n\nPara two with a list:\n1. first\n2. second", recommendation="Rec one.\n\nRec two.",
-                     choices=[{"value": "a", "description": "Desc one.\n\n3. not a card"}, {"value": "other", "requireReason": True}],
-                     run_id="run-multi")
-        self.fixture_with(decision=[multi], all_items=[multi, gate("approve-plan", "run-plan", "Plan?", PLAN_CHOICES)])
-        r = self.run_open_items()
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("Para two with a list:", r.stdout)
-        self.assertIn("     - " + OTHER_LINE, r.stdout)
-        gates = [line for line in r.stdout.splitlines() if re.match(r"^\d+\. \[", line)]
-        self.assertEqual(gates, ["2. [run-plan:approve-plan] Plan?"], "the gate after a multi-paragraph card is numbered 2, not 3 or 4")
-
-    def test_the_gate_numbers_follow_the_cards_in_this_call_not_the_gate_call(self):
-        # The card list and the gate call disagree (a card closes between them). The gate numbers follow the cards printed here.
-        cards = [card("k-a", "A?", run_id="run-a"), card("k-b", "B?", run_id="run-b")]
-        self.fixture_with(decision=cards, all_items=[cards[0], gate("approve-plan", "run-plan", "Plan?", PLAN_CHOICES)])
-        r = self.run_open_items()
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.numbered(r.stdout), [(1, None), (2, None), (3, "approve-plan")])
-        self.fixture_with(decision=cards[:1], all_items=cards + [gate("approve-plan", "run-plan", "Plan?", PLAN_CHOICES)])
-        r = self.run_open_items()
-        self.assertEqual(self.numbered(r.stdout), [(1, None), (2, "approve-plan")])
-
-    def test_a_printed_runid_and_name_answer_through_decision_answer_send(self):
+    def test_a_runid_and_name_from_json_answer_through_decision_answer_send(self):
         plan = gate("approve-plan-o1", "run-plan-7", "Plan round two?", PLAN_CHOICES)
         merge = gate("approve-merge", "run-merge-9", "Merge?", MERGE_CHOICES)
         self.fixture_with(all_items=[plan, merge])
         t3_signal = self.tmp / "t3-signal"
         t3_signal.write_text(f"#!{sys.executable}\n" + FAKE_T3_SIGNAL, encoding="utf-8")
         t3_signal.chmod(0o755)
-        listed = self.run_open_items(real=True).stdout
-        footers = re.findall(r"^   runId: (\S+)   name: (\S+)$", listed, re.M)
+        listed = json.loads(self.run_open_items(args=["--json"], real=True).stdout)
+        footers = [(e["runId"], e["name"]) for e in listed]
         self.assertEqual(footers, [("run-plan-7", "approve-plan-o1"), ("run-merge-9", "approve-merge")])
         cases = [(0, "approve", None), (0, "revise", "Tighten the plan."), (1, "merge", None), (1, "hold", "Wait for the tests.")]
         for index, choice, reason in cases:
@@ -255,47 +179,27 @@ class Listing(OpenItems):
 
 
 class Faults(OpenItems):
-    def test_decision_answer_that_fails_is_one_line_and_the_log_names_the_step(self):
-        self.fixture_with(faults={"kind": {"exit": 1, "stderr": "t3 workflow questions failed with exit 1.\n"}})
-        r = self.run_open_items()
-        self.assertEqual((r.returncode, r.stdout), (1, ""))
-        self.assertEqual(len(r.stderr.strip().splitlines()), 1)
-        row = self.log_rows()[-1]
-        self.assertEqual((row["outcome"], row["exit"], row["failed_step"], row["decision_answer_exit"], row["t3_exit"]),
-                         ("cli-error", 1, "decision-answer", 1, 0))
-        self.assertIn("t3 workflow questions failed", row["error"])
-
-    def test_decision_answer_that_cannot_start_is_logged_with_no_exit_code(self):
-        self.fixture_with()
-        r = self.run_open_items(env_extra={"OPEN_ITEMS_DECISION_ANSWER_BIN": str(self.tmp / "missing-decision-answer")}, real=True)
-        self.assertEqual((r.returncode, len(r.stderr.strip().splitlines())), (1, 1))
-        row = self.log_rows()[-1]
-        self.assertEqual((row["failed_step"], row["decision_answer_exit"]), ("decision-answer", None))
-        self.assertTrue(row["error"])
 
     def test_t3_that_fails_on_the_gate_call_is_logged_as_the_t3_step(self):
         self.fixture_with(faults={"all": {"exit": 2, "stderr": "t3 could not read the workflow store.\n"}})
-        r = self.run_open_items()
+        r = self.run_open_items(args=["--json"])
         self.assertEqual((r.returncode, r.stdout, len(r.stderr.strip().splitlines())), (1, "", 1))
         row = self.log_rows()[-1]
-        self.assertEqual((row["failed_step"], row["decision_answer_exit"], row["t3_exit"]), ("t3", None, 2))
+        self.assertEqual((row["failed_step"], row["t3_exit"]), ("t3", 2))
 
     def test_t3_that_cannot_start_is_logged_with_no_exit_code(self):
         self.fixture_with()
-        ok_list = self.tmp / "ok-list"
-        ok_list.write_text("#!/bin/sh\necho 'Nothing is open.'\n", encoding="utf-8")
-        ok_list.chmod(0o755)
-        r = self.run_open_items(env_extra={"OPEN_ITEMS_DECISION_ANSWER_BIN": str(ok_list)}, t3=self.tmp / "no-such-t3", real=True)
+        r = self.run_open_items(args=["--json"], t3=self.tmp / "no-such-t3", real=True)
         self.assertEqual((r.returncode, len(r.stderr.strip().splitlines())), (1, 1))
         row = self.log_rows()[-1]
-        self.assertEqual((row["failed_step"], row["decision_answer_exit"], row["t3_exit"]), ("t3", None, None))
+        self.assertEqual((row["failed_step"], row["t3_exit"]), ("t3", None))
         self.assertTrue(row["error"])
 
     def test_t3_that_prints_no_json_array_is_the_t3_parse_step(self):
         for text in ("not json at all", '{"not": "a list"}'):
             with self.subTest(text=text):
                 self.fixture_with(all_items=text)
-                r = self.run_open_items()
+                r = self.run_open_items(args=["--json"])
                 self.assertEqual((r.returncode, r.stdout), (1, ""))
                 self.assertEqual(r.stderr.strip(), "open-items: t3 did not print workflow questions as a JSON array.")
                 row = self.log_rows()[-1]
@@ -311,9 +215,8 @@ class Faults(OpenItems):
 
     def test_the_log_holds_no_card_or_gate_text(self):
         secret = "SECRET-TITLE-XYZ"
-        self.fixture_with(decision=[card("k-s", secret, run_id="run-s")],
-                          all_items=[card("k-s", secret, run_id="run-s"), gate("approve-plan", "run-p", secret, PLAN_CHOICES)])
-        r = self.run_open_items()
+        self.fixture_with(all_items=[card("k-s", secret, run_id="run-s"), gate("approve-plan", "run-p", secret, PLAN_CHOICES)])
+        r = self.run_open_items(args=["--json"])
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn(secret, r.stdout, "the secret is printed to the user")
         self.assertNotIn(secret, self.log.read_text(encoding="utf-8"))
@@ -321,8 +224,8 @@ class Faults(OpenItems):
     def test_without_decision_cli_log_the_row_lands_under_xdg_state_home(self):
         self.fixture_with()
         state = self.tmp / "state"
-        done = self.run_open_items(env_extra={"XDG_STATE_HOME": str(state), "DECISION_CLI_LOG": None})
-        self.assertEqual((done.returncode, done.stdout), (0, "Nothing is open.\n"), done.stderr)
+        done = self.run_open_items(args=["--json"], env_extra={"XDG_STATE_HOME": str(state), "DECISION_CLI_LOG": None})
+        self.assertEqual((done.returncode, done.stdout), (0, "[]\n"), done.stderr)
         self.assertTrue((state / "agent-ops" / "decision-cli.jsonl").is_file())
 
 
@@ -330,51 +233,21 @@ class Reach(OpenItems):
     """The paths the other tests do not reach: junk in the gate list, gate choices as plain text, links with no label, an other choice on a gate,
     a log that cannot be written, and a decision-answer found on PATH when there is no sibling."""
 
-    def test_junk_in_the_gate_list_is_skipped_and_the_real_gate_is_numbered_one(self):
+    def test_junk_in_the_gate_list_is_skipped_and_the_real_gate_is_the_only_entry(self):
         junk = ["junk", 5, {"kind": "ask"}, {"name": 7, "kind": "ask"}, {"name": "plan-x", "request": "text"}]
         self.fixture_with(all_items=junk + [gate("approve-plan", "run-plan", "Plan?", PLAN_CHOICES)])
-        r = self.run_open_items()
+        r = self.run_open_items(args=["--json"])
         self.assertEqual((r.returncode, r.stderr), (0, ""))
-        self.assertEqual(self.numbered(r.stdout), [(1, "approve-plan")])
+        self.assertEqual([e["key"] for e in json.loads(r.stdout)], ["run-plan:approve-plan"])
         self.assertNotIn("plan-x", r.stdout)
-
-    def test_a_gate_with_text_choices_an_unlabelled_link_and_an_other_choice(self):
-        bare = {"runId": "run-bare", "name": "approve-merge", "kind": "ask",
-                "request": {"title": "Merge?", "choices": ["merge", "other"], "links": [{"url": "https://example.test/bare"}]}}
-        other = gate("approve-plan", "run-other", "Plan?", PLAN_CHOICES + [{"value": "other", "requireReason": True}])
-        self.fixture_with(all_items=[other, bare])
-        r = self.run_open_items()
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.numbered(r.stdout), [(1, "approve-plan"), (2, "approve-merge")])
-        self.assertIn("     - " + OTHER_LINE, r.stdout)
-        self.assertIn("     - merge\n", r.stdout, "a text choice with no details is printed as its value")
-        self.assertIn("     - https://example.test/bare", r.stdout, "a link with no label prints its url")
-        self.assertIn("   runId: run-bare   name: approve-merge", r.stdout)
 
     def test_a_log_that_cannot_be_written_is_said_on_stderr_and_the_exit_is_kept(self):
         blocker = self.tmp / "not-a-dir"
         blocker.write_text("x", encoding="utf-8")
         self.fixture_with()
-        r = self.run_open_items(env_extra={"DECISION_CLI_LOG": str(blocker / "decision-cli.jsonl")})
-        self.assertEqual((r.returncode, r.stdout), (0, "Nothing is open.\n"))
+        r = self.run_open_items(args=["--json"], env_extra={"DECISION_CLI_LOG": str(blocker / "decision-cli.jsonl")})
+        self.assertEqual((r.returncode, r.stdout), (0, "[]\n"))
         self.assertIn("could not write the call log", r.stderr)
-
-    def test_without_a_sibling_decision_answer_the_one_on_path_runs(self):
-        bin_dir = self.tmp / "bin"
-        bin_dir.mkdir()
-        stub = bin_dir / "decision-answer"
-        stub.write_text("#!/bin/sh\necho 'Nothing is open.'\n", encoding="utf-8")
-        stub.chmod(0o755)
-        alone = self.tmp / "alone"
-        alone.mkdir()
-        copied = alone / "open-items"
-        shutil.copy(OPEN_ITEMS, copied)
-        self.fixture_with()
-        env = dict(os.environ, DECISION_T3_BIN=str(self.t3), FAKE_T3_FIXTURE=str(self.fixture), FAKE_T3_LOG=str(self.t3_log),
-                   DECISION_CLI_LOG=str(self.log), GATE_MOVERS_PATH=MOVERS, PATH=str(bin_dir) + os.pathsep + os.environ.get("PATH", ""))
-        env.pop("OPEN_ITEMS_DECISION_ANSWER_BIN", None)
-        r = subprocess.run([sys.executable, str(copied)], capture_output=True, text=True, env=env, timeout=120)
-        self.assertEqual((r.returncode, r.stdout), (0, "Nothing is open.\n"), r.stderr)
 
 
 class Movers(OpenItems):
@@ -384,37 +257,25 @@ class Movers(OpenItems):
         blockers = gate("plan-blockers-o1", "run-b", "Blockers?", PLAN_CHOICES)
         budget = gate("repair-budget-tokens-abc", "run-r", "Budget?", PLAN_CHOICES)
         self.fixture_with(all_items=[blockers, budget])
-        r = self.run_open_items()
+        r = self.run_open_items(args=["--json"])
         self.assertEqual((r.returncode, r.stderr), (0, ""))
-        self.assertEqual(self.numbered(r.stdout), [(1, "plan-blockers-o1"), (2, "repair-budget-tokens-abc")])
-        self.assertEqual(r.stdout.count("runId: run-b"), 1)
+        entries = json.loads(r.stdout)
+        self.assertEqual([(e["key"], e["mover"]) for e in entries], [("run-b:plan-blockers-o1", "owner"), ("run-r:repair-budget-tokens-abc", "owner")])
 
-    def test_a_gate_with_no_mover_row_is_listed_and_marked(self):
+    def test_a_gate_with_no_mover_row_is_listed_with_a_null_mover(self):
         odd = gate("unknown-ask", "run-u", "Unmapped?", PLAN_CHOICES)
         self.fixture_with(all_items=[odd])
-        r = self.run_open_items()
-        self.assertEqual((r.returncode, self.numbered(r.stdout)), (0, [(1, "unknown-ask")]))
-        self.assertIn("   (no mover row)", r.stdout)
-
-    def test_a_missing_table_lists_every_gate_as_unknown_and_exits_2(self):
-        cards = [card("k-one", "A decision?", run_id="run-c")]
-        agent = gate("repair-stop-gaps-r1", "run-a", "Agent?", PLAN_CHOICES)
-        self.fixture_with(decision=cards, all_items=cards + [agent, gate("approve-plan", "run-p", "Plan?", PLAN_CHOICES)])
-        missing = str(self.tmp / "no-such-table.json")
-        r = self.run_open_items(env_extra={"GATE_MOVERS_PATH": missing})
-        self.assertEqual(r.returncode, 2, r.stderr)
-        self.assertTrue(r.stdout.startswith("Gate table missing: " + missing), r.stdout)
-        self.assertEqual(self.numbered(r.stdout), [(1, None), (2, "repair-stop-gaps-r1"), (3, "approve-plan")])
-        row = self.log_rows()[-1]
-        self.assertEqual((row["outcome"], row["exit"], row["failed_step"]), ("table-missing", 2, "gate-table"))
+        r = self.run_open_items(args=["--json"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([(e["key"], e["mover"]) for e in json.loads(r.stdout)], [("run-u:unknown-ask", None)])
 
     def test_a_malformed_table_is_the_same_as_a_missing_one(self):
         bad = self.tmp / "bad.json"
         bad.write_text('{"gates": {"approve-plan": {"suffix": "", "mover": "boss", "pageBacked": true}}}', encoding="utf-8")
         self.fixture_with(all_items=[gate("approve-plan", "run-p", "Plan?", PLAN_CHOICES)])
-        r = self.run_open_items(env_extra={"GATE_MOVERS_PATH": str(bad)})
+        r = self.run_open_items(args=["--json"], env_extra={"GATE_MOVERS_PATH": str(bad)})
         self.assertEqual(r.returncode, 2)
-        self.assertIn("Gate table missing", r.stdout)
+        self.assertIn("Gate table missing", r.stderr)
         row = self.log_rows()[-1]
         self.assertEqual((row["outcome"], row["exit"]), ("table-missing", 2))
 
@@ -424,7 +285,7 @@ class Movers(OpenItems):
         plan = gate("approve-plan", "run-p", "Plan?", PLAN_CHOICES)
         revised = gate("approve-plan-o1", "run-p2", "Round two?", PLAN_CHOICES, links=[{"label": "Plan", "url": "https://example.test/plan2"}])
         agent = gate("repair-stop-review-r2", "run-a", "Review?", PLAN_CHOICES)
-        self.fixture_with(decision=[c], all_items=[c, plan, revised, agent])
+        self.fixture_with(all_items=[c, plan, revised, agent])
         r = self.run_open_items(args=["--json"], real=True)
         self.assertEqual((r.returncode, r.stderr), (0, ""))
         entries = {e["key"]: e for e in json.loads(r.stdout)}
@@ -435,6 +296,18 @@ class Movers(OpenItems):
         self.assertTrue(entries["run-p2:approve-plan-o1"]["complete"])
         self.assertEqual(entries["run-a:repair-stop-review-r2"]["mover"], "agent")
         self.assertEqual(self.log_rows()[-1]["outcome"], "json")
+
+    def test_json_lists_every_choice_of_a_real_card_shape_and_keeps_the_description_of_each_that_has_one(self):
+        # T3 lists only the choices with a description in choiceDetails; --json must still list all three.
+        plan = gate("approve-plan", "run-p", "Plan?", PLAN_CHOICES)
+        plan["request"]["choices"] = ["approve", "reject", "other"]
+        plan["request"]["choiceDetails"] = [{"value": "other", "description": "Something else.", "requireReason": True}]
+        self.fixture_with(all_items=[plan])
+        r = self.run_open_items(args=["--json"], real=True)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        entry = json.loads(r.stdout)[0]
+        self.assertEqual(entry["choices"], [{"value": "approve"}, {"value": "reject"},
+                                            {"value": "other", "description": "Something else.", "requireReason": True}])
 
     def test_json_with_a_missing_table_still_marks_page_backed_gates_by_name(self):
         plan = gate("approve-plan-o1", "run-p", "Plan?", PLAN_CHOICES, links=[])
@@ -497,28 +370,25 @@ class EndedRuns(OpenItems):
 
     def test_a_gate_on_a_cancelled_run_is_dropped_and_a_live_run_is_listed(self):
         self.fixture_with(all_items=self.gates_for("run-gone", "run-live"), ended={"cancelled": [{"runId": "run-gone", "status": "cancelled"}]})
-        r = self.run_open_items()
+        r = self.run_open_items(args=["--json"])
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn("run-gone", r.stdout)
-        self.assertIn("runId: run-live", r.stdout)
+        self.assertEqual([e["runId"] for e in json.loads(r.stdout)], ["run-live"])
         self.assertEqual(self.log_rows()[-1]["gates"], 1)
 
     def test_a_failed_status_read_keeps_the_gate_and_flags_it(self):
         self.fixture_with(all_items=self.gates_for("run-a"), faults={"status:cancelled": {"exit": 2, "stderr": "boom\n"}})
-        r = self.run_open_items()
+        r = self.run_open_items(args=["--json"])
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("runId: run-a", r.stdout)
-        self.assertIn("(run status unknown: kept open)", r.stdout)
-        entries = json.loads(self.run_open_items(args=["--json"]).stdout)
-        self.assertEqual([e.get("status_unknown") for e in entries], [True])
+        self.assertEqual([(e["runId"], e.get("status_unknown")) for e in json.loads(r.stdout)], [("run-a", True)])
 
     def test_a_waiting_run_past_the_500_start_cut_is_listed(self):
         # The status reads name only other runs; the question list still names this one, so nothing ended drops it.
         self.fixture_with(all_items=self.gates_for("run-old"), ended={"completed": [{"runId": "run-other", "status": "completed"}]})
-        r = self.run_open_items()
+        r = self.run_open_items(args=["--json"])
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("runId: run-old", r.stdout)
-        self.assertNotIn("status unknown", r.stdout)
+        self.assertEqual([e["runId"] for e in json.loads(r.stdout)], ["run-old"])
+        self.assertNotIn("status_unknown", r.stdout)
 
 
 def ago(hours):
@@ -548,13 +418,6 @@ class Gaps(OpenItems):
         r = self.run_open_items(args=["--measures", "--json"], env_extra=env_extra)
         self.assertEqual(r.returncode, 0, r.stderr)
         return json.loads(r.stdout)
-
-    def test_the_gate_handle_names_the_run_and_the_name(self):
-        self.fixture_with(all_items=[gate("approve-plan", "run-plan", "Plan?", PLAN_CHOICES, links=self.link)])
-        r = self.run_open_items()
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("1. [run-plan:approve-plan] Plan?", r.stdout)
-        self.assertIn("runId: run-plan   name: approve-plan", r.stdout)
 
     def test_a_card_on_a_listed_gate_is_a_duplicate_line_and_an_overridden_card_is_not(self):
         plan = self.aged(gate("approve-plan", "run-plan", "Plan?", PLAN_CHOICES, links=self.link), 1)
@@ -722,7 +585,6 @@ class Measures(unittest.TestCase):
         self.assertEqual(self.log_rows()[-1]["outcome"], "usage-error")
 
 
-
 class BrokenOnPurpose(unittest.TestCase):
     def test_each_broken_rule_of_a_queued_notice_fails_the_test_that_guards_it(self):
         """The broken copy is a file of its own. A's question must end at its queued notice, and B's must not end at the watchdog's row."""
@@ -744,30 +606,7 @@ class BrokenOnPurpose(unittest.TestCase):
 
 
 class Fold(OpenItems):
-    """Step 3: a card about an owner gate shows on the gate's line only. Text, --json, the duplicate measure and the cutoff are checked here."""
-
-    def test_text_shows_a_folded_card_as_a_note_on_its_gate_and_not_as_its_own_card(self):
-        c = card("k-one", "A decision?", run_id="run-c")
-        c["request"]["data"]["item"] = "run-p:approve-plan"
-        plan = gate("approve-plan", "run-p", "Plan?", PLAN_CHOICES, recommendation="Approve: the intent matches.")
-        self.fixture_with(decision=[c], all_items=[c, plan])
-        r = self.run_open_items()
-        self.assertEqual((r.returncode, r.stderr), (0, ""), r.stderr)
-        self.assertIn("(card run-c, same gate)", r.stdout)
-        self.assertNotIn("k-one: A decision?", r.stdout, "the folded card has no line of its own")
-        self.assertEqual(self.numbered(r.stdout), [(1, "approve-plan")])
-
-    def test_an_also_row_that_repeats_the_gates_recommendation_is_dropped(self):
-        plan = gate("approve-plan", "run-p", "Plan?", PLAN_CHOICES, recommendation="Approve: the intent matches.")
-
-        def refused(text):
-            return {"utc": ago(1), "workflow": "gate-park", "run": "run-p", "stage": "gate-park", "outcome": "gate-recommended",
-                    "gate": "run-p:approve-plan", "text": text, "by": "t1", "source": "decision-refused"}
-        self.fixture_with(all_items=[plan])
-        same = self.run_open_items(env_extra=self.workflows([refused("Approve: the intent matches.")]))
-        self.assertNotIn("also (from a refused card", same.stdout, "identical text is one entry")
-        other = self.run_open_items(env_extra=self.workflows([refused("Revise the second step.")]))
-        self.assertIn("also (from a refused card by t1): Revise the second step.", other.stdout, "different text still shows as also")
+    """Step 3: a card about an owner gate folds onto the gate (folded_cards in --json, and the duplicate measure)."""
 
     def test_a_refused_card_is_an_also_row_in_json_and_an_identical_one_is_dropped(self):
         plan = gate("approve-plan", "run-p", "Plan?", PLAN_CHOICES, recommendation="Approve: the intent matches.")
@@ -785,15 +624,12 @@ class Fold(OpenItems):
         c = card("k-old", "A decision?", run_id="run-c", links=[{"label": "Plan", "url": url}])
         c["request"]["data"]["item"] = "a free-text item that names no gate"
         plan = gate("approve-plan", "run-p", "Plan?", PLAN_CHOICES, links=[{"label": "Plan", "url": url}])
-        self.fixture_with(decision=[c], all_items=[c, plan])
+        self.fixture_with(all_items=[c, plan])
         r = self.run_open_items(args=["--json"])
         self.assertEqual((r.returncode, r.stderr), (0, ""), r.stderr)
         entries = {e["key"]: e for e in json.loads(r.stdout)}
         self.assertEqual(entries["run-p:approve-plan"]["folded_cards"], [{"runId": "run-c", "rule": "link", "question": "k-old: A decision?"}])
         self.assertEqual([e for e in json.loads(r.stdout) if e.get("runId") == "run-c"], [], "the folded card has no entry of its own")
-        text = self.run_open_items()
-        self.assertIn("(card run-c, same gate)", text.stdout)
-        self.assertNotIn("k-old: A decision?", text.stdout, "the folded card has no line of its own")
 
     def refused_row(self, text, by="t1"):
         """A gate-park row a refused card wrote for the gate run-p:approve-plan (decision-open's gate-recommended row)."""

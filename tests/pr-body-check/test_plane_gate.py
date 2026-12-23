@@ -334,16 +334,34 @@ class PlaneKey(Gate):
 
 class PlaneNoneExemption(Gate):
     PINS = {
-        "agent-kit-pin": ("cartwmic/dotfiles", "chore(agent-kit): pin @cartwmic/agent-kit 1.2.3", "agent-kit-v1.2.3", ["dot_local/share/agent-kit/package.json", "dot_local/share/agent-kit/package-lock.json"]),
         "loop-engine-pin": ("cartwmic/dotfiles", "feat(loop-engine): bump pins to 0.9.0", "loop-engine-v0.9.0",
-                            ["dot_config/mise/config.toml", "dot_local/share/agent-harness/canonical/skills/x/SKILL.md", "dot_local/share/agent-kit/package.json"]),
-        "agent-kit-release-prep": ("cartwmic/agent-kit", "release: v1.2.3", "release/1.2.3", ["package.json", "package-lock.json"]),
+                            ["dot_config/mise/config.toml", "dot_local/share/agent-harness/canonical/skills/x/SKILL.md"]),
         "loop-engine-release-prep": ("cartwmic/loop-engine", "release: prepare v0.9.0", "release/0.9.0", ["CHANGELOG.md", "Cargo.toml", "Cargo.lock"]),
+    }
+
+    KIT_PIN = ["dot_local/share/agent-kit/package.json", "dot_local/share/agent-kit/package-lock.json"]
+    RETIRED = {   # what the two agent-kit version scripts made: retired, so each is a pull request like any other (docs/agent-kit-frozen.md)
+        "agent-kit pin": ("cartwmic/dotfiles", "chore(agent-kit): pin @cartwmic/agent-kit 1.2.3", "agent-kit-v1.2.3", KIT_PIN),
+        "agent-kit release": ("cartwmic/agent-kit", "release: v1.2.3", "release/1.2.3", ["package.json", "package-lock.json"]),
+        "a loop-engine pin that also moves the agent-kit pin": ("cartwmic/dotfiles", "feat(loop-engine): bump pins to 0.9.0", "loop-engine-v0.9.0", ["dot_config/mise/config.toml", *KIT_PIN]),
     }
 
     def merge(self, repo, **kw):
         self.set_pr(pr(**kw))
         return self.run_shim(repo, "12")
+
+    def test_an_agent_kit_version_pr_needs_a_work_item_like_any_other_and_passes_with_one(self):
+        for label, (repo, title, branch, files) in self.RETIRED.items():
+            made = dict(title=title, branch=branch, files=files)
+            for body in ("", "Plane: none (script-made)\n"):
+                with self.subTest(label=label, body=body):
+                    self.pbc_log.unlink(missing_ok=True)
+                    refused = self.merge(repo, body=body, **made)
+                    self.refused(refused, 1)
+                    self.assertNotIn("agent-kit pin", refused.stderr)   # the list of script-made kinds in the refusal
+                    self.assertNotIn("exempt", [row["outcome"] for row in self.rows()])
+            with self.subTest(label=label, body="a real key"):
+                self.assertEqual(self.merge(repo, body="Plane: AGENT-12\n", **made).returncode, 0)
 
     def test_a_normal_pr_with_plane_none_is_refused(self):
         for body in ("Plane: none\n", "Plane: none, a docs fix\n", "Plane: NONE\n", ""):
@@ -363,14 +381,14 @@ class PlaneNoneExemption(Gate):
         self.assertEqual(self.lines("plane"), [], "an exempt PR needs no Plane call")
 
     def test_a_pin_pr_that_does_carry_a_real_key_is_checked_like_any_other(self):
-        repo, title, branch, files = self.PINS["agent-kit-pin"]
+        repo, title, branch, files = self.PINS["loop-engine-pin"]
         self.assertEqual(self.merge(repo, title=title, branch=branch, files=files, body="Plane: AGENT-12\n").returncode, 0)
         self.assertEqual(self.lines("plane"), ["exists AGENT-12"])
 
     def test_the_right_title_with_a_wrong_file_branch_repo_or_unlisted_file_is_refused(self):
-        repo, title, branch, files = self.PINS["agent-kit-pin"]
+        repo, title, branch, files = self.PINS["loop-engine-pin"]
         for label, kw in (("extra file", dict(files=files + ["dot_local/bin/executable_gh"])), ("only a foreign file", dict(files=["README.md"])), ("wrong branch", dict(branch="feature/x")),
-                          ("wrong title", dict(title="chore(agent-kit): pin something else")), ("no files", dict(files=[])), ("truncated list", dict(changed=len(files) + 1)),
+                          ("wrong title", dict(title="feat(loop-engine): something else")), ("no files", dict(files=[])), ("truncated list", dict(changed=len(files) + 1)),
                           ("repo", dict(repo="cartwmic/other"))):
             with self.subTest(label=label):
                 args = dict(title=title, branch=branch, files=files, body="Plane: none\n")
@@ -379,7 +397,7 @@ class PlaneNoneExemption(Gate):
                 self.refused(self.merge(kw.get("repo", repo), **args), 1)
 
     def test_none_is_never_accepted_where_no_pr_exists_yet(self):
-        repo, title, branch, files = self.PINS["agent-kit-pin"]
+        repo, title, branch, files = self.PINS["loop-engine-pin"]
         self.set_pr(pr(title=title, branch=branch, files=files))
         for body in ("Plane: none\n", ""):
             self.refused(self.run_shim("--body-file", self.body_file(body), "--repo", repo, "--title", title), 1)

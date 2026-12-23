@@ -16,7 +16,7 @@ const { execFileSync, spawnSync } = require("node:child_process");
 const { randomUUID } = require("node:crypto");
 const root = path.resolve(__dirname, "../share/agent-harness");
 const { appendAction, validateAction } = require(root + "/change/actionlog.ts");
-const { authorize, checkCloseout, closeoutTemplate, hashIntent, question, verifyIntent } = require(root + "/change/intent.ts");
+const { authorize, checkAsk, checkCloseout, closeoutTemplate, hashIntent, LONGEST, question, verifyIntent } = require(root + "/change/intent.ts");
 const started = Date.now();
 const change_id = randomUUID();
 // Loop Engine also uses this command for its stdin protocol and the steps printed by the provider.
@@ -116,10 +116,18 @@ function planRecord(record, file) {
   console.error(error?.message || stderr.trim() || "plan-record gave no reason (exit " + status + ")");
   throw Error("The plan record does not pass, so no card opens. " + help);
 }
-/** T3 gives back the card that is already open for the same request text, with the record it was opened with. So a corrected record would never be seen. */
-function refuseOlderRecord(ask) {
+/** Opens the owner's card for a request and returns its run ID. The same request text always gets the same card, so while one is open it is kept as it is,
+ * even when it was opened before a request needed a recommendation. It keeps the plan record it was opened with too, so a corrected record would never be seen. */
+function askOwner(record, file) {
+  const ask = question(record);
   const open = JSON.parse(run("t3", "workflow", "questions", "--kind", "decision", "--json")).find(card => card.request?.data?.key === ask.key);
-  if (!open || open.request.data.recommendation === ask.recommendation) return;
+  if (!open) checkAsk(record);
+  const summary = planRecord(record, file), shown = " (" + summary + ")";
+  if (!open) {
+    const advice = record.recommendation.trim();
+    return workflow("decision", ask.key, { ...ask, recommendation: summary ? advice.replace(/[^.!?]$/, "$&.") + shown : advice });
+  }
+  if (!summary || open.request.data.recommendation.endsWith(shown)) return open.runId;
   throw Error("The card that is open for this request shows an older plan record. Withdraw it: t3 workflow withdraw --run " + open.runId +
     " --wait decision --reason 'corrected plan record'. Then change a line or an example in the request, because the same text gets the same card, and run this again");
 }
@@ -213,8 +221,8 @@ function main() {
   if (command === "intent") {
     if (rest.length && (rest.length !== 1 || rest[0] !== "--ask")) throw Error("Use change intent [file] [--ask]");
     if (!fs.existsSync(file)) {
-      write(file, { repo: "", source: "", lines: ["1. "], exclusions: [], plane: "Plane: ", design: "design: ", exceptions: [], examples: [""], planRecord: "" });
-      console.log("Fill " + file + " with the verbatim owner lines and, in examples, a few plain sentences on what the owner will be able to do. Run change intent " + file + " (add --ask for shared work).");
+      write(file, { repo: "", source: "", lines: ["1. "], exclusions: [], plane: "Plane: ", design: "design: ", exceptions: [], examples: [""], recommendation: "", planRecord: "" });
+      console.log("Fill " + file + " with the verbatim owner lines and, in examples, a few plain sentences on what the owner will be able to do. For --ask, put what you advise in recommendation. Run change intent " + file + " (add --ask for shared work).");
       return { template: true };
     }
     const record = JSON.parse(fs.readFileSync(file, "utf8"));
@@ -222,14 +230,7 @@ function main() {
     if (!record.examples && record.sha256 !== sha256) throw Error('Add examples to ' + file + ': a few plain sentences on what the owner will be able to do, each one something a test can check. Sample:\n  "examples": ["You run undo and the last change is gone from every machine.", "You open the page on your phone and see today\'s runs."]');
     if (record.sha256 !== sha256) record.card = "";
     record.sha256 = sha256;
-    if (rest.length) {
-      const ask = question(record), summary = planRecord(record, file);
-      if (summary) {
-        ask.recommendation += " (" + summary + ")";
-        refuseOlderRecord(ask);
-      }
-      record.card = workflow("decision", ask.key, ask);
-    }
+    if (rest.length) record.card = askOwner(record, file);
     write(file, record);
     console.log("Intent: " + sha256 + (record.card ? "\nCard: " + record.card : ""));
     return { sha256 };
@@ -257,6 +258,7 @@ function main() {
       "Only then run change review <pr>. Mark every finding with change settle <pr> <finding-id> fixed|declined|follow-up, and run change review <pr> again after a fix.",
       "land merges when the review is complete, the owner's comments are answered and the tests pass on the exact combined commit.",
       "Include these lines in the PR body and replace the builder placeholder with your model ID. Add a line 'Remaining: <what is left>' if the Plane item is not finished by this PR, and a line 'Covers: 1, 5, 7' if this PR covers only those approved lines.",
+      "Add one more line to the PR body: 'New for you: <one plain sentence of at most " + LONGEST + " characters that says what the owner gets from this change, as a fact; no ids, paths or code>', or 'New for you: nothing new'. Write what the change gives, not 'you can now', because merged is not installed.",
       record.plane, "Builder: <model>"].join("\n"));
   }
   console.log("Intent: " + record.sha256);
