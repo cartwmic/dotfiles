@@ -63,6 +63,9 @@ class Rules(unittest.TestCase):
     def test_the_message_names_the_files_and_the_command(self):
         self.assertTrue(watch.message(["b", "a"], "host", "").endswith("with: chezmoi apply --force --parent-dirs ~/a ~/b"))
         self.assertIn("could not check them, twice in a row: no answer", watch.message(["?"], "host", "no answer"))
+        for other, command in (("a", "chezmoi apply --force --parent-dirs ~/a"), ("?", "python3 %s --show" % (ROOT / HOOKS / "check_files_watch.py"))):
+            both = watch.message([other, watch.OFF], "host", "").split("\n\n")
+            self.assertEqual([part.split("with: ")[1] for part in both], ["rm ~/" + watch.OFF, command])
 
 
 T3 = """#!/bin/sh
@@ -202,6 +205,40 @@ class Journey(Scratch):
                 self.assertTrue(self.repair().endswith("chezmoi apply --force --parent-dirs " + " ".join("~/" + g for g in gone)))
                 self.assertEqual(self.service(), "check-files: good")
         self.assertEqual(list(self.src.rglob("__pycache__")), [])
+
+    def test_the_switch_of_the_caller_check_is_told_once_and_its_other_files_are_not(self):
+        off = self.home / watch.OFF
+        for path in (off, self.home / ".local/state/agent-ops/coordinator-relay-thread-id", self.home / ".local/state/agent-harness/callers/x.json"):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        self.assertEqual(self.look(), "check-files: switched off by ~/" + watch.OFF)
+        self.assertEqual(self.text("t3.messages"), "")
+        self.look()
+        self.assertEqual(len(self.text("t3.messages").splitlines()), 1)
+        self.look()
+        self.assertTrue(self.repair().endswith("switch it on again in a plain terminal with: rm ~/" + watch.OFF))
+        self.assertFalse(off.exists())
+        self.assertEqual(self.look(), "check-files: good")
+        self.assertEqual(self.rows(), [("check-files-told", [watch.OFF]), ("check-files-good", [watch.OFF])])
+        off.touch()
+        self.door.unlink()
+        self.assertEqual(self.look("--show"), "check-files: changed since chezmoi wrote them: %s; switched off by ~/%s" % (DOOR, watch.OFF))
+
+    def test_the_switch_is_told_at_the_second_look_also_when_chezmoi_fails(self):
+        off = self.home / watch.OFF
+        off.parent.mkdir(parents=True, exist_ok=True)
+        off.touch()
+        self.door.unlink()
+        self.look()
+        self.tool("chezmoi", "#!/bin/sh\necho busy >&2\nexit 1\n")
+        self.assertEqual(self.look(), "check-files: could not check: chezmoi --no-tty: exit 1: busy; switched off by ~/" + watch.OFF)
+        self.assertIn("switch it on again", self.repair())
+        (self.home / "t3.messages").unlink()
+        self.look()
+        self.assertIn("could not check them, twice in a row", self.text("t3.messages"))
+        (self.bin / "chezmoi").unlink()
+        self.look()   # the second look that could see the lost file: its count stayed
+        self.assertEqual(self.rows(), [("check-files-told", [watch.OFF]), ("check-files-told", []), ("check-files-good", [watch.OFF]), ("check-files-told", [DOOR]), ("check-files-good", [])])
 
     def test_an_empty_look_and_a_shortened_list_are_told(self):
         hooks = ".local/share/agent-harness/hooks/"
