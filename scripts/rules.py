@@ -152,15 +152,24 @@ def check_exception(label, seat, server, tool):
                 raise ValueError(f"{label}: the hook exits {code}, not 2, when its helper is {helper or 'missing'}")
 
 
-def seat_proofs(policy, seats, profile):
-    """Check omissions, extra denials and the one-tool exceptions against the rendered Claude settings."""
+def caller_proofs(policy, refusal):
+    """Personal has one Claude set-up: there the check of the caller refuses a read-only thread each of these tools, but for a class's one exception."""
+    for name, tool_class in policy["tool_classes"].items():
+        tools, one = tool_class["harnesses"]["claude"], tool_class.get("except")
+        if not tools:
+            raise ValueError(f"{name}: empty tool class")
+        if let_through := [t for t in tools if not refusal("read-only", {"tool_name": f"{t}__any" if one else t})]:
+            raise ValueError(f"{name}: a read-only thread may use {let_through}")
+        if one and any(refusal("read-only", {"tool_name": f"{t}__{one}"}) for t in tools):
+            raise ValueError(f"{name}: a read-only thread may not use {one}")
+    return set(policy["tool_classes"])
+
+
+def seat_proofs(policy, seats):
+    """Check omissions, extra denials and the one-tool exceptions against the work computer's rendered Claude settings."""
     covered = set()
     for seat, definition in {**policy["seats"], **policy.get("helper_settings", {})}.items():
         classes = set(definition["deny_tool_classes"])
-        if profile == "axon-work-computer":
-            classes = set(definition.get("work_deny_tool_classes", classes))
-        if seat == "scout" and profile == "personal":
-            classes.update(("user_question", "notify"))
         expected = set()
         for name in classes:
             tool_class = policy["tool_classes"][name]
@@ -169,12 +178,12 @@ def seat_proofs(policy, seats, profile):
                 raise ValueError(f"{name}: empty tool class")
             if "except" in tool_class:
                 for server in tools:
-                    check_exception(f"{profile}/{seat}/{name}", seats[seat], server, tool_class["except"])
+                    check_exception(f"{seat}/{name}", seats[seat], server, tool_class["except"])
             else:
                 expected.update(tools)
         actual = set(seats[seat]["permissions"]["deny"])
         if expected != actual:
-            raise ValueError(f"{profile}/{seat}: wrong denials {sorted(expected ^ actual)}")
+            raise ValueError(f"{seat}: wrong denials {sorted(expected ^ actual)}")
         covered.update(classes)
     return covered
 
@@ -207,8 +216,11 @@ def evidence():
             hook = execute((HARNESS / "hooks/bash_rules.py.tmpl").read_text(), profile, home)
             for name, status in bash_proofs(profile, home, hook).items():
                 coverage.setdefault("bash." + name, {})[profile] = status
-            seats = dict(zip(names, map(json.loads, execute(template, profile, home).splitlines()), strict=True))
-            for name in seat_proofs(policy, seats, profile):
+            if profile == "personal":
+                proved = caller_proofs(policy, runpy.run_path(str(HARNESS / "hooks/caller_limits.py"))["refusal"])
+            else:
+                proved = seat_proofs(policy, dict(zip(names, map(json.loads, execute(template, profile, home).splitlines()), strict=True)))
+            for name in proved:
                 coverage["seat." + name][profile] = "yes"
     sys.path.insert(0, str(ROOT / "tests/agent-check"))
     from test_agent_check import AgentCheckBlackBoxTests
