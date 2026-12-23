@@ -610,7 +610,8 @@ class CleaningTest(unittest.TestCase):
         switch, refusal = check(at(1), "mode", "a", "mode-updated", 0, "off"), refuse(at(1), "a:1", tool="agent-check")
         for pick, row in ((pw.pick_check, switch), (pw.pick_guard, refusal), (pw.pick_guard, {**refusal, "action": "deny"}), (pw.pick_guard, refuse(at(1), "a", "override"))):
             self.assertIsNotNone(pick(row), row)
-        for pick, row in ((pw.pick_check, {**switch, "mode": ""}), (pw.pick_check, {k: v for k, v in switch.items() if k != "mode"}), *((pw.pick_guard, {**refusal, "action": action}) for action in ("override", "allow", "error"))):
+        for pick, row in ((pw.pick_check, {**switch, "mode": ""}), (pw.pick_check, {k: v for k, v in switch.items() if k != "mode"}), *((pw.pick_guard, {**refusal, "action": action}) for action in ("override", "allow", "error")),
+                          *((pw.pick_sample, {**sample(at(1), "a", 30, 0.5), share: 1.5}) for share in ("upheld_rate", "tool_check_rate"))):
             self.assertRaises(ValueError, pick, row)
 
     def test_a_row_from_the_future_does_not_make_a_stopped_log_look_fresh(self):
