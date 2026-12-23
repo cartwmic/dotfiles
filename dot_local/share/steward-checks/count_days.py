@@ -47,12 +47,12 @@ def guard(r):
 
 def check(r):
     action, outcome = text(r, "action"), text(r, "outcome")
-    if action in ("mode", "bench", "prepare-rollback", "eval-bridge") or outcome.startswith("skipped-"):
+    if action in ("mode", "bench", "prepare-rollback", "eval-bridge") or text(r, "rule") == "all" or outcome.startswith("skipped-"):
         return
     row = small[name(text(r, "rule") or {"triage": "watchdog-triage"}.get(action, action))]
     row["calls"] += 1
     row["refused"] += outcome == "refused"
-    row["usd"] = round(row["usd"] + (r.get("cost_usd") or 0), 4)
+    row["usd"] += r.get("cost_usd") or 0
 
 
 def job(r):
@@ -147,7 +147,7 @@ read("landings", "coordinator/actions.jsonl", landing)
 read("public-text checks", "public-text-check/log.jsonl", public)
 read_t3()
 out = {"days": DAYS, "from": SINCE.isoformat()[:16], "to": NOW.isoformat()[:16], "program": hashlib.sha256(Path(__file__).read_bytes().strip()).hexdigest()[:16],
-       "failed_tool_calls": read_sessions(), "logs": logs, "missing": missing, "failed": failed, "refused": +refused, "small_models": small, "scheduled": scheduled,
+       "failed_tool_calls": read_sessions(), "logs": logs, "missing": missing, "failed": failed, "refused": +refused, "small_models": {rule: {**row, "usd": round(row["usd"], 4)} for rule, row in small.items()}, "scheduled": scheduled,
        "landed": landings["landed"], "landings_refused": landings["refused"], "t3_runs": runs}
 line = json.dumps(out, separators=(",", ":"), sort_keys=True)
 print(line)

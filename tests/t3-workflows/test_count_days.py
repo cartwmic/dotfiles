@@ -93,6 +93,10 @@ class CountDays(unittest.TestCase):
         self.assertEqual(out["logs"]["refused actions"], {"rows": 4, "last": ago(1)[:16], "skipped": 0})
         self.assertEqual(self.count("7")["refused"]["old"], 1)
 
+    def test_very_small_costs_add_up_and_a_row_for_all_checks_together_is_no_check(self):
+        self.log("agent-ops/agent-check.jsonl", *[{"utc": ago(1), "action": "stop", "rule": "claims", "outcome": "pass", "cost_usd": 0.00002}] * 100, {"utc": ago(1), "action": "stop", "rule": "all", "outcome": "pass"})
+        self.assertEqual(self.count()["small_models"], {"claims": {"calls": 100, "refused": 0, "usd": 0.002}})
+
     def test_text_where_a_name_is_expected_is_other(self):
         self.log("agent-harness/guard.jsonl", {"ts": ago(1), "action": "refuse", "rule": SECRET}, {"ts": ago(1), "action": "refuse", "rule": "x" * 80})
         self.log("agent-ops/agent-check.jsonl", {"utc": ago(1), "action": SECRET, "outcome": "refused"})

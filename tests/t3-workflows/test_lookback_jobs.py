@@ -27,7 +27,7 @@ HOSTS = r"""
 runScenario(async () => {
 const [moved, stayed] = process.argv.slice(6).map((x) => JSON.parse(x));
 replayStandIns();
-const shipped = fs.readFileSync(runtimeApprovalsPath, 'utf8');   // the shipped rows, with the two x-list schedules on
+const shipped = fs.readFileSync(runtimeApprovalsPath, 'utf8');
 const reasons = (raw, names, host) => [...new Set(names.map((n) => stewardsMod.scheduleApproval(raw, n, host).reason))];
 const where = (raw, names) => ['omarchy', 'agent-host'].map((host) => reasons(raw, names, host));
 same(where(shipped, moved), [['ok'], ['host-mismatch']], 'the three jobs: on the desktop, not on the cluster host');

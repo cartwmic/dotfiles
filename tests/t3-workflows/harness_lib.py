@@ -2420,10 +2420,6 @@ same((await runAsync(WD, {})).result.outcome, 'healthy', 'a 30-minute steward 40
 reset();
 writeJsonl(wfLog, onTime().map((r) => (r.workflow === 'steward-token-burn-rate' ? { ...r, utc: iso(50 * 60_000) } : r)));
 neverHealthy('a 30-minute steward silent for 50 minutes', await runAsync(WD, {}));
-// a weekday-gated steward that skipped today still counts as having woken (its skip row is a row)
-reset();
-writeJsonl(wfLog, onTime().map((r) => (r.workflow === 'steward-x-list-audit' ? { ...r, outcome: 'skipped-weekday' } : r)));
-same((await runAsync(WD, {})).result.outcome, 'healthy', 'a weekday skip row is a wake');
 // a schedule that is disabled, or approved only for another host, is not expected to wake here
 reset();
 writeJsonl(wfLog, onTime().filter((r) => r.workflow !== 'steward-board-gaps'));
@@ -2439,6 +2435,10 @@ const omarchyRows = (missing) => [WD, ...onOmarchy].filter((n) => n !== missing)
 writeJsonl(wfLog, omarchyRows());
 seenLongAgo([...everyWake.filter((n) => n !== WD), ...onOmarchy], 40 * HOUR);
 same((await runAsync(WD, {})).result.outcome, 'healthy', 'the pod stewards are not expected to wake on omarchy');
+// a weekday-gated steward that skipped today still counts as having woken (its skip row is a row)
+reset();
+writeJsonl(wfLog, omarchyRows().map((r) => (r.workflow === 'steward-retro-mistakes-report' ? { ...r, outcome: 'skipped-weekday' } : r)));
+same((await runAsync(WD, {})).result.outcome, 'healthy', 'a weekday skip row is a wake');
 reset();
 writeJsonl(wfLog, omarchyRows('steward-obligations'));
 seenLongAgo(['steward-obligations'], 27 * HOUR);
@@ -2479,9 +2479,9 @@ same(approvalAlerts(), { 'steward-board-grooming': 'incomplete' }, 'the alert is
 same((await runAsync(WD, {})).result.outcome, 'healthy', 'the same incomplete entry does not alert twice');
 same(approvalAlerts(), { 'steward-board-grooming': 'incomplete' }, 'a still-incomplete entry stays remembered');
 // a second entry broken as well alerts on its own, once
-fs.writeFileSync(cfgApprovalsFile, withoutApproval('steward-board-grooming', ['approved_by']).replace(/(  steward-x-list:\n[\s\S]*?)    approved_at: [^\n]*\n/, '$1    approved_at: soon\n'));
+fs.writeFileSync(cfgApprovalsFile, withoutApproval('steward-board-grooming', ['approved_by']).replace(/(  steward-board-gaps:\n[\s\S]*?)    approved_at: [^\n]*\n/, '$1    approved_at: soon\n'));
 alertsAgain('a second incomplete entry', await runAsync(WD, {}));
-if (!scans().pop().detail.includes('steward-x-list') || scans().pop().detail.includes('steward-board-grooming')) fail(`only the new entry alerts: ${scans().pop().detail}`);
+if (!scans().pop().detail.includes('steward-board-gaps') || scans().pop().detail.includes('steward-board-grooming')) fail(`only the new entry alerts: ${scans().pop().detail}`);
 // the entry is completed: nothing is remembered; breaking it again alerts again
 fs.copyFileSync(runtimeApprovalsPath, cfgApprovalsFile);
 same((await runAsync(WD, {})).result.outcome, 'healthy', 'a completed entry is quiet');
