@@ -10,7 +10,7 @@ other tool server, no 1Password, no apply. Each list is replaced in one step, so
 ~/.config/agent-harness/plane-shared; chezmoi reads it (.chezmoitemplates/plane_shared), so a later apply writes the same lists.
 Log: ~/.local/state/agent-harness/plane-shared.jsonl. Exit 0 when done, 1 when not (what is left is printed), 2 for a wrong argument.
 
-Three more words are for scripts: `apply` (run_after_95_plane_shared.sh: `on`, unless this computer is set to off or nothing changed), `measure` (the watchdog's scan
+Three more words are for scripts: `apply` (run_after_95_plane_shared.sh: `on`, or, on a computer set to off, finish an `off` that could not remove the service; nothing when all is as set), `measure` (the watchdog's scan
 log) and `record` (see record_lists).
 """
 import contextlib
@@ -212,10 +212,15 @@ def tools(seconds):
     return len(json.loads(answer[answer.index("{"):])["result"]["tools"])
 
 
+def units_left():
+    """The units systemd still has. One that does not answer may have both."""
+    return [u for u in (SOCKET, SERVICE) if systemctl("show", "-p", "LoadState", "--value", u) != "not-found"]
+
+
 def remove_units():
     systemctl("disable", "--now", SOCKET, SERVICE)
     systemctl("reset-failed", SOCKET, SERVICE)
-    return [u for u in (SOCKET, SERVICE) if systemctl("show", "-p", "LoadState", "--value", u) == "loaded"]
+    return units_left()
 
 
 def turn_on():
@@ -255,9 +260,11 @@ def is_current():
 
 
 def nothing_to_do():
-    """For `apply`: turned off here, or already on with the files the service was started from."""
+    """For `apply`: off here and removed, or already on with the files the service was started from."""
+    if setting() == "off":
+        return not units_left()
     if setting() != "on":
-        return setting() == "off"
+        return False
     return is_current() and systemctl("is-active", SOCKET) == "active" and set(lists().values()) <= {"shared", "none"}
 
 
@@ -268,7 +275,8 @@ def turn_off():
         return f"still not on their own copy, so the service stays: {', '.join(map(str, left))}"
     units = remove_units()
     if units:
-        return f"every new session has its own copy again, but systemd still has {', '.join(units)}"
+        return (f"every new session has its own copy again, but systemd did not say that {' and '.join(units)} are gone, so the service may still run. "
+                "Run `plane-shared off` again; the next full apply does it too")
     print("plane-shared: every new session has its own copy again; the service is stopped and removed. Reopen the sessions that used the shared copy.")
 
 
@@ -337,7 +345,7 @@ def main(args):
     if args == ["apply"]:
         if nothing_to_do():
             return 0
-        args = ["on"]
+        args = ["off" if setting() == "off" else "on"]
     if args not in (["on"], ["off"]):
         print("usage: plane-shared on | off | status", file=sys.stderr)
         return 2

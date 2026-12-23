@@ -68,8 +68,11 @@ class Switch(unittest.TestCase):
         return server
 
     def settled(self):
-        """Wait until the detached step has brought chezmoi's record up to date."""
-        while not any(row["event"] == "chezmoi-record" for row in self.pc.log()):
+        """The apply has switched the lists (if not, say so here: the record below never comes). Then wait until its detached step has brought chezmoi's record up to date."""
+        self.assertEqual((self.pc.kinds(), [row["ok"] for row in self.pc.log() if row["event"] == "on"][-1:]), ({"shared"}, [True]), self.pc.log())
+        ends = time.monotonic() + 60
+        while not any(row["event"] == "chezmoi-record" for row in self.pc.log()):   # safety-deadline: the detached step can die without a line
+            self.assertLess(time.monotonic(), ends, "the detached step left no line in the log")
             time.sleep(0.05)
 
     def test_the_first_apply_switches_every_list_once_the_shared_copy_has_answered(self):
@@ -138,7 +141,8 @@ class Switch(unittest.TestCase):
 
     def test_a_copy_that_does_not_answer_leaves_the_lists_and_the_next_apply_tries_again(self):
         done = self.pc.apply()
-        self.assertIn("the next apply tries again", done.stdout + done.stderr)
+        self.assertIn("the next full apply tries again, or run plane-shared on, or off (see: plane-shared status)", done.stdout + done.stderr)
+        self.assertEqual([row["event"] for row in self.pc.log()].count("on"), 1)   # the advice is printed, not run
         self.assertEqual(self.pc.kinds(), {"private"})
         self.assertEqual([p.name for p in (self.pc.home / "units").iterdir()], [])
         self.serve()
@@ -156,6 +160,21 @@ class Switch(unittest.TestCase):
         (self.pc.home / "no-systemd").touch()
         self.pc.apply()
         self.assertEqual(self.pc.kinds(), {"private"})
+
+    def test_off_without_systemd_says_what_is_left_and_a_later_off_or_apply_finishes_it(self):
+        self.serve()
+        units, lost = self.pc.home / "units", self.pc.home / "no-systemd"
+        for finish in (lambda: self.pc.command("off"), self.pc.apply):
+            self.pc.command("on") if units.exists() else self.pc.apply()
+            lost.touch()
+            done = self.pc.command("off", ok=False)
+            self.assertEqual((done.returncode, done.stdout), (1, ""))
+            self.assertIn("plane-shared.socket and plane-shared.service are gone, so the service may still run", done.stderr)
+            self.assertEqual(self.pc.kinds(), {"private"})
+            self.assertEqual({p.name for p in units.iterdir()}, {"plane-shared.socket", "plane-shared.service"})
+            lost.unlink()
+            finish()
+            self.assertEqual(([p.name for p in units.iterdir()], self.pc.kinds()), ([], {"private"}))
 
     def test_a_kill_in_the_middle_leaves_every_list_readable_in_one_of_its_two_forms(self):
         self.serve()
@@ -180,10 +199,12 @@ class Switch(unittest.TestCase):
         self.pc.apply()
         lock = self.pc.home / ".claude.json.lock"
         lock.mkdir()
+        ended = threading.Event()
+        self.addCleanup(ended.set)   # a failed `off` ends this test at once: the other thread must not wait on
 
         def session():
             data = json.loads((self.pc.home / ".claude.json").read_text())
-            while "plane-mcp" not in (self.pc.home / ".claude/fleet/mcp.json").read_text():   # the list before Claude's own: `off` is at the lock now
+            while "plane-mcp" not in (self.pc.home / ".claude/fleet/mcp.json").read_text() and not ended.is_set():   # the list before Claude's own: `off` is at the lock now
                 time.sleep(0.01)
             data["numStartups"] = 7
             (self.pc.home / ".claude.json").write_text(json.dumps(data))

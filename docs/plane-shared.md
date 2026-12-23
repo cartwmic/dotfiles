@@ -15,9 +15,9 @@ After `off`, reopen the sessions that used the shared copy. Sessions with their 
 
 - systemd holds the address `127.0.0.1:17713` (`plane-shared.socket`) and starts `plane-shared.service` at the first call. The service runs outside T3, so a T3 restart does not touch it.
 - The service runs `plane-mcp`, the same start command a private copy uses. So the version, the place of the key and the start record have one home. The key is read from 1Password at each start, past the 12-hour store, and lives only in the service.
-- While a start fails (1Password not readable, or Plane refuses the key), systemd tries again after 2 seconds, rising to 10, for as long as it takes. Calls wait meanwhile.
-- **Who gets in.** For each request the service looks up which account the caller's connection belongs to. Another account, a caller it cannot find, a web page and a foreign host name get a 403.
-- **Turning it on.** `run_after_95_plane_shared.sh` runs at the end of every apply. It starts the service, waits until it lists its tools, and only then changes the seven lists new sessions read. Without an answer in 90 seconds every session keeps its own copy, the apply goes on, and the next one tries again. `off` goes the other way round: lists first, then the service.
+- While a start fails (1Password not readable, or Plane refuses the key), systemd tries again after 2 seconds, rising to 10, for as long as it takes. Calls wait meanwhile. A restart while 1Password cannot be read takes the stored key; if that is an old key Plane still accepts, one more restart is needed later.
+- **Who gets in.** For each request the service looks up which account the caller's connection belongs to. It believes no header that names another address. Another account, a caller it cannot find, a web page and a foreign host name get a 403.
+- **Turning it on.** `run_after_95_plane_shared.sh` runs at the end of every full apply, and of a `dotfiles-apply` of named paths when a file of the shared copy is among them. It starts the service, waits until it lists its tools, and only then changes the seven lists new sessions read. Without an answer in 90 seconds every session keeps its own copy, the apply goes on, and the next full one tries again. `off` goes the other way round: lists first, then the service. When systemd does not answer, `off` says so and exits 1; a later `off` or full apply removes the service.
 - **The choice** is the word in `~/.config/agent-harness/plane-shared`. chezmoi reads it, so later applies write the right list at once.
 
 ## What gets worse
