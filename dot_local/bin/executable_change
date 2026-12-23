@@ -161,7 +161,12 @@ async function launch() {
 }
 function review() {
   if (rest.length || !/^[1-9]\d*$/.test(arg)) throw Error("Use change review <pr>");
-  return start("review", here(), { pr: Number(arg) });
+  const repo = here(), target = repo + "#" + arg, from = repo.split("/")[0];
+  // It only shows them. land is the step that waits for an answer.
+  const { status } = spawnSync("comment-sync", ["check", "--pr", target, "--from", from], { stdio: "inherit" });
+  if (status !== 0) console.log("The review starts all the same, but land waits until the owner's comments are read and answered: comment-sync check --pr " +
+    target + " --from " + from + ", then comment-sync ack --pr " + target + ".");
+  return start("review", repo, { pr: Number(arg) });
 }
 // List a PR's findings, or say what was done about one. A small one needs no mark.
 async function settle() {
