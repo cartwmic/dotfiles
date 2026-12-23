@@ -14,14 +14,14 @@ NOT_PLAIN = re.compile("|".join((
     r"#\d", r"\b[A-Z]{2,}-\d", r"\b[0-9a-f]{8,}\b",        # a pull request, work item, hash or run
     r"[`{}_|<>]", r"\w/\w", r"\s--?\w",                    # code, a path, an option
     r"^(?!(?:Yes|No):)[\w().-]+(?: [\w-]+)?:",             # "fix(tests):" or "Seat models:" in front
-    r"^(?:Add|Stop|Copy) \S*[./]",                         # "Add tests.yml ..."
+    r"^(?:Add|Stop|Copy) \S*[./]\w",                         # "Add tests.yml ..."
     r"\b[Yy]ou can now\b",                                 # merged is not installed, so nobody can promise "now"
 )))
 
 
 def first_sentence(text):
     """The first sentence, on one line, without the "1. " of a numbered line."""
-    flat = re.sub(r"^\d+\.\s*", "", " ".join(str(text or "").split()))
+    flat = re.sub(r"^\d+\.(?!\d)\s*", "", " ".join(str(text or "").split()))
     return SENTENCE_END.split(flat)[0]
 
 

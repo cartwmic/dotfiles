@@ -180,9 +180,9 @@ function ownerQuestion(key: string, decision: string, recommendation: string) {
 export function markQuestion(record: ReviewRecord, id: string, mark: Pick<Mark, "mark" | "reason" | "at">) {
   const finding = record.findings.find(item => item.id === id)!;
   return ownerQuestion(["land-finding", record.repo + "#" + record.pr, id, mark.at].join("-"),
-    "Merge " + record.repo + "#" + record.pr + " with this risk " + (mark.mark === "declined" ? "left as it is" : "left for a follow-up") +
-      "? The reviewer says: " + finding.breaks + " The lead says: " + mark.reason,
-    "Approve: " + mark.reason);
+    "Merge pull request " + record.pr + " with this risk " + (mark.mark === "declined" ? "left as it is" : "left for a follow-up") +
+      "? It is in " + record.repo + ". The reviewer says: " + finding.breaks + " The lead says: " + mark.reason,
+    "Yes: " + mark.reason);
 }
 
 export function misfits(record: ReviewRecord): Reviewed[] {

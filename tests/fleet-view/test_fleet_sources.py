@@ -248,15 +248,10 @@ class FleetSourcesPure(unittest.TestCase):
         shown = [a["outcome"] for a in fs.parse_workflow_alerts([json.dumps(row) for row in rows])]
         self.assertEqual(shown, [row["outcome"] or "no outcome" for row in rows])
 
-    def test_an_alert_keeps_its_whole_detail_and_a_cut_one_says_where_the_rest_is(self):
-        link = "[the run](https://example.org/%s)" % ("r" * 150)
-        whole = "The check failed twice. See %s. Nobody was told." % link
-        long = whole + " More detail follows here." * 100
-        shown = [a["detail"] for a in fs.parse_workflow_alerts(
-            [json.dumps({"utc": NOW_ISO, "workflow": "watchdog-hourly", "outcome": "flagged", "detail": detail}) for detail in (whole, long)])]
-        self.assertEqual(shown[0], whole)
-        self.assertTrue(shown[1].startswith(whole))
-        self.assertTrue(shown[1].endswith("More detail follows here. (more in agent-ops/workflows.jsonl)"), shown[1])
+    def test_an_alert_keeps_its_whole_detail(self):
+        detail = "The check failed twice.\n\n" + "Nobody was told. " * 100
+        row = {"utc": NOW_ISO, "workflow": "watchdog-hourly", "outcome": "flagged", "detail": detail}
+        self.assertEqual([a["detail"] for a in fs.parse_workflow_alerts([json.dumps(row)])], [" ".join(detail.split())])
 
     def test_workflow_alerts_leave_out_routine_rows_and_other_workflows(self):
         cutoff = NOW - datetime.timedelta(hours=24)

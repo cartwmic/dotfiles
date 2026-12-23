@@ -361,9 +361,9 @@ runScenario(async () => {
     ['another part of the check-in', [shownRow({ name: 'cards' })], []],
     ['a call in another thread', [shownRow({ thread: 'mcp:other' })], []],
     ['a call whose thread is not known', [shownRow({ thread: null }), shownRow({ thread: undefined })], []],
-    ['a call from before the note was last written', [shownRow({ utc: at(second - 7200).toISOString() })], [], [turn('completed', -7220, 90)]],
+    ['a call from before the time that counts', [shownRow({ utc: at(second - 7200).toISOString() })], [], [turn('completed', -7220, 90)]],
     ['a call with no time', [shownRow({ utc: undefined })], []],
-    ['a call in the same second as its turn began', [shownRow()], ids, [turn('completed', 0.4, 90)]],
+    ['a call in the second its turn began, which may belong to the turn before', [shownRow()], [], [turn('completed', 0.4, 90)]],
     ['a call whose turn was stopped before Main replied', [shownRow()], [], [turn('cancelled', -20, 5)]],
     ['a call whose turn failed', [shownRow()], [], [turn('failed', -20, 5)]],
     ['a call whose turn still runs', [shownRow()], [], [turn('running', -20, null)]],
@@ -380,9 +380,8 @@ runScenario(async () => {
     if (saved) fs.writeFileSync(`${noteFile}.unsent`, saved);
     process.env.COORDINATOR_CLEAR_DB = db;
     fs.writeFileSync(noteFile, note);
-    fs.utimesSync(noteFile, new Date('2026-12-22T17:00:00Z'), new Date('2026-12-22T17:00:00Z'));
     fs.writeFileSync(process.env.FLEET_VIEW_LOG, JSON.stringify(shownRow({ thread, utc, notes })) + '\n');
-    const result = await C.saveNotices(noteFile, thread);
+    const result = await C.saveNotices(noteFile, thread, Date.parse('2026-12-22T17:00:00Z'));
     return [result.status, result.keep, result.shown, fs.existsSync(`${noteFile}.unsent`)];
   };
   const made = t3MadeDb();
@@ -390,7 +389,7 @@ runScenario(async () => {
   process.env.COORDINATOR_CLEAR_DB = made;
   same(await C.turnsSince('made-done', Date.parse('2026-12-22T17:00:00Z')), [doneTurn], 'the turn as T3 wrote it');
   same(await C.saveNotices(noteFile, 'made-done'), { status: 'none', keep: [], shown: [] }, 'no note yet');
-  same(await saveWith('made-done', '2026-12-22T17:16:02Z', made), ['all-shown', [], two, false], 'notes shown in a turn that ended are free');
+  same(await saveWith('made-done', '2026-12-22T17:16:02Z', made), ['all-shown', [], two, false], 'notes shown in a turn that ended are free, also when the note was written again after it');
   same(await saveWith('made-done', '2026-12-22T17:16:02Z', made, { notes: [ids[1]] }), ['some-shown', [two[0]], [two[1]], true], 'the note that was not shown is kept');
   same(await saveWith('made-done', '2026-12-22T17:16:02Z', made, { note: oldNote + '- Added later.\n' }), ['some-shown', ['Added later.'], two, true], 'a note added after the showing is kept');
   same(await saveWith('made-running', '2026-12-22T17:16:05Z', made), ['none-shown', two, [], true], 'notes shown in a turn that still runs are kept');

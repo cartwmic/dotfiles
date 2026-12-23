@@ -35,12 +35,13 @@ source failed, `failed`, `usage-error`), duration_ms, and errors {source: why}.
                  groups {key: count}, leads_outside_hq, db_ms
   more           check_in (the id of the check-in it belongs to), name (null for screen two itself). For the Coordinator's notes also `notes`, the
                  ids of the notes, written only after they were printed: coordinator-clear removes no other note.
-  item           check_in
+  item           check_in, item (the run of the question that the number meant)
   gate-measures  the gate_* counts below
 
-The measures, over the last 20 check-ins of a thread:
+The measures, over the last 20 check-ins of a thread (no_line takes the last one of each day, since two on one day count the same changes):
   jq -s '[.[] | select(.thread == "ID")] as $r | [$r[] | select(.action == "check-in" and .outcome != "failed")][-20:] as $c
-    | {longest: ([$c[].lines] | max), no_line: (([$c[].finished_no_line // 0] | add) / ([[$c[].finished // 0] | add, 1] | max)),
+    | [$c | group_by(.utc[:10])[] | last] as $d | {longest: ([$c[].lines] | max),
+       no_line: (([$d[].finished_no_line // 0] | add) / ([[$d[].finished // 0] | add, 1] | max)),
        asked_more: ([$c[].id as $i | select(any($r[]; .action == "more" and .check_in == $i))] | length)}' fleet.jsonl
 Change course when longest is over 30, no_line is over 0.1, or asked_more is over 10 of 20.
 
@@ -316,7 +317,7 @@ GENERIC_RECOMMENDATION = "Check the numbered lines"  # the same words on every o
 
 
 def request_of(question):
-    """The request inside the question of a `land-intent-` card: {lines, exclusions, examples}, or None when there is none that reads."""
+    """The request inside the question of a `land-intent-` card: {repo, lines, exclusions, examples, exceptions}, or None when there is none that reads."""
     found = LAND_REQUEST.match(question)
     try:
         request, _ = json.JSONDecoder().raw_decode(question[found.end() :]) if found else (None, 0)
@@ -324,14 +325,18 @@ def request_of(question):
         return None
     if not isinstance(request, dict):
         return None
-    return {key: [flat(line) for line in request.get(key) or []] if isinstance(request.get(key), list) else [] for key in ("lines", "exclusions", "examples")}
+    texts = {key: [flat(line) for line in request.get(key) or []] if isinstance(request.get(key), list) else []
+             for key in ("lines", "exclusions", "examples", "exceptions")}
+    return dict(texts, repo=flat(request.get("repo") or ""))
 
 
 def need_of(row):
     """One thing that waits for the owner: its kind, first sentence and first sentence of the recommendation ("" for none), and all that
     --more and --item show of it."""
     question, recommendation = str(row.get("question") or "").strip(), str(row.get("recommendation") or "").strip()
+    also = [flat(a["text"]) for a in row.get("also_recommended") or [] if isinstance(a, dict) and a.get("text")]
     if recommendation.startswith(GENERIC_RECOMMENDATION):
+        also = [text for text in [recommendation[len(first_sentence(recommendation)) :].strip()] if text] + also  # the plan record that followed it
         recommendation = ""
     kind, request = "question", None
     if row["kind"] == "card":
@@ -349,8 +354,9 @@ def need_of(row):
         text = next((s for s in [text] + [first_sentence(card) for card in cards] if is_plain(s)), text)
     return {
         "kind": kind, "text": text, "rec": first_sentence(recommendation), "recommendation": recommendation, "question": question, "request": request,
-        "also": [flat(a["text"]) for a in row.get("also_recommended") or [] if isinstance(a, dict) and a.get("text")],
-        "links": [l["url"] for l in row.get("links") or [] if isinstance(l, dict) and isinstance(l.get("url"), str) and l["url"]],
+        "also": also,
+        "links": ["%s%s" % (flat(l["label"]) + ": " if l.get("label") else "", l["url"])
+                  for l in row.get("links") or [] if isinstance(l, dict) and isinstance(l.get("url"), str) and l["url"]],
         "choices": [c if isinstance(c, dict) else {"value": c} for c in row.get("choices") or []],
         "runId": row["runId"], "name": row.get("name") or "decision", "askedAt": row.get("askedAt"),
     }
@@ -601,7 +607,7 @@ def hidden_groups(view, pick):
     for key, heading, one, more, one_unplain, more_unplain in PARTS:
         lines, unplain = view["parts"][key], view["unplain"].get(key, [])
         everything = [item for line in lines for item in line["items"]] + unplain
-        out.append(dict(group(key, one, more, everything), count=sum(line["n"] for line in lines[pick[key] :]), title="%s: %d" % (heading, len(everything))))
+        out.append(dict(group(key, one, more, everything), count=sum(line["n"] for line in lines[pick[key] :]), title="%s: %s" % (heading, number_text(view, key, len(everything)))))
         if one_unplain:
             out.append(group(key + "-no-plain", one_unplain, more_unplain, unplain, True))
     return out + view["groups"]
@@ -611,6 +617,10 @@ def number_text(view, key, n):
     """A count, or what can be said of it when a source of this part failed."""
     marks = {UNREAD[source][1].get(key) for source in view["unread"]}
     return UNKNOWN if UNKNOWN in marks else "%s %d" % (AT_LEAST, n) if AT_LEAST in marks else str(n)
+
+
+def unread_line(view):
+    return ["Could not be read: %s." % ", ".join(UNREAD[key][0] for key in view["unread"])] if view["unread"] else []
 
 
 def render(view, pick):
@@ -626,8 +636,7 @@ def render(view, pick):
     groups = hidden_groups(view, pick)
     total, unplain = sum(g["count"] for g in groups), sum(g["count"] for g in groups if g["no_plain"])
     out.append("")
-    if view["unread"]:
-        out.append("Could not be read: %s." % ", ".join(UNREAD[key][0] for key in view["unread"]))
+    out += unread_line(view)
     out.append("Not shown: %s%s%s." % ("at least " if view["unread"] else "", total, ", %d with no plain description" % unplain if unplain else ""))
     if total or len(needs) > pick["needs"]:
         out[-1] += " Say “more”."
@@ -667,7 +676,7 @@ def screen_two(shot, now):
             age = ", %s old" % ago(now - asked) if asked else ""
             out.append("%d. %s" % (need["n"], need["text"] or "%s%s. No plain description yet." % (need["kind"].capitalize(), age)))
             if need["rec"]:
-                out.append("→ %s" % (need["rec"] if is_plain(need["rec"]) else "It has a long recommendation: say “%d”." % need["n"]))
+                out.append("→ %s" % (need["rec"] if is_plain(need["rec"]) else "Its recommendation is not one short plain sentence: say “%d”." % need["n"]))
         out.append("")
     listed = [g for g in shot["groups"] if g["count"]]
     if listed:
@@ -684,12 +693,15 @@ def need_lines(need, now):
         for title, key in (("Not included:", "exclusions"), ("Examples:", "examples")):
             if need["request"][key]:
                 out += ["", title] + ["- " + line for line in need["request"][key]]
+        out += ["", "Repository: " + need["request"]["repo"]] if need["request"]["repo"] else []
+        out += ["Needs your yes for: " + ", ".join(need["request"]["exceptions"])] if need["request"]["exceptions"] else []
     else:
         out += [line.rstrip() for line in need["question"].splitlines()] or ["It has no text."]
     out += ["", "→ " + (flat(need["recommendation"]) or "No recommendation yet.")]
-    out += ["Also: " + text for text in need["also"]] + need["links"]
-    answers = [str(c.get("value")) + (" (needs a reason)" if c.get("requireReason") else "") for c in need["choices"]]
-    return out + (["Answers: %s" % ", ".join(answers)] if answers else [])
+    out += [line.rstrip() for text in need["also"] for line in ("Also: " + text).splitlines()] + need["links"]
+    answers = ["- %s%s%s" % (c.get("value"), ": " + flat(c["description"]) if c.get("description") else "", " (needs a reason)" if c.get("requireReason") else "")
+               for c in need["choices"]]
+    return out + (["", "Answers:"] + answers if answers else [])
 
 
 def group_lines(g):
@@ -1132,7 +1144,7 @@ def check_in(now, row):
     pick = fit(view)
     lines, needs, groups = render(view, pick)
     save_shot({"utc": fs.utc_stamp(now), "id": row["id"], "shown": pick["needs"], "needs": needs, "groups": groups,
-               "notes": [note["id"] for note in data["notes"]]})
+               "notes": [note["id"] for note in data["notes"]], "unread": unread_line(view)})
     print_lines(lines)
     known = "merged" not in data["errors"]
     row.update(
@@ -1151,7 +1163,7 @@ def more(now, row, words):
     shot = load_shot()
     row.update(check_in=shot["id"], name=None)
     if not words:
-        print_lines(screen_two(shot, now))
+        print_lines(screen_two(shot, now) + shot["unread"])
         row["outcome"] = "ok"
         return 0
     found = resolve(shot, " ".join(words))
@@ -1164,7 +1176,7 @@ def more(now, row, words):
     lines = group_lines(group_found) if group_found else []
     for need in needs:
         lines += ([""] if lines else []) + need_lines(need, now)
-    print_lines(lines)
+    print_lines(lines + (shot["unread"] if group_found else []))
     row.update(outcome="ok", name=name)
     if name == "notes":  # after the print: coordinator-clear removes these notes and no other
         row["notes"] = shot["notes"]
@@ -1181,7 +1193,7 @@ def item(now, row, n):
         return 2
     need = shot["needs"][n - 1]
     print_lines(need_lines(need, now) + answer_lines(need, shot))
-    row["outcome"] = "ok"
+    row.update(outcome="ok", item=need["runId"])
     return 0
 
 

@@ -16,6 +16,7 @@ ROWS = (
     ("1. Keep it small. Then stop.", "Keep it small."),
     ("  12.  Keep\n it\tsmall!  Then stop.", "Keep it small!"),
     ("1.Keep it small.", "Keep it small."),
+    ("1.5 hours are kept.", "1.5 hours are kept."),
     ("Version 2.5 is out. Install it?", "Version 2.5 is out."),
     ("Use shop.example. or not", "Use shop.example. or not"),              # a small letter does not start a sentence
     ("Open the shop at 9. 10 is late.", "Open the shop at 9. 10 is late."),  # nor does a digit

@@ -80,7 +80,7 @@ export { LONGEST };
 /** The first sentence, on one line, without the "1. " of a numbered line. workflow_clients/plain_sentence.py has the same rule for the check-in,
  * and tests/fleet-view/test_plain_sentence.py holds the two to one table of examples. */
 export function firstSentence(text: string): string {
-  const flat = text.replace(/\s+/g, " ").trim().replace(/^\d+\.\s*/, "");
+  const flat = text.replace(/\s+/g, " ").trim().replace(/^\d+\.(?!\d)\s*/, "");
   return flat.split(/(?<=[.!?])\s+(?=[A-Z"'`(])/)[0];
 }
 

@@ -38,9 +38,6 @@ ROUTINE_OUTCOMES = frozenset({
     # The relay had not answered in time. The watchdog settles the notice later: a lost one then gets its own row, which is shown.
     "relay-queued-timeout",
 })
-QUOTE_CAP = 800  # a first paragraph longer than this is cut after its last full sentence inside it
-LINK_SPAN = re.compile(r"\[[^\]]*\]\([^)]*\)|\S*://\S*")  # a Markdown link or a bare URL: no cut lands inside one
-SENTENCE_END = re.compile(r"""[.!?]["')\]”’]*(?= )""")  # a sentence ends at its punctuation when a space follows
 EMPTY_STATE = ["# Coordinator State", "None."]  # STATE.md with nothing to say: these two lines and no others
 
 
@@ -67,33 +64,6 @@ def in_window(when, cutoff=None, until=None):
 def utc_stamp(when):
     """The full-precision UTC text of an instant. parse_time reads it back unchanged."""
     return when.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-
-
-def first_paragraph(text, more):
-    """The first paragraph of a text (up to its first blank line), whitespace folded onto one line. At most QUOTE_CAP characters is
-    printed whole. Longer: cut after the last full sentence that ends within QUOTE_CAP characters, then `more`. With no sentence end inside that
-    limit, cut at the last space inside it. A first word longer than the limit is kept whole and the cut is at the next space after it. A
-    sentence end or a space inside a Markdown link or a bare URL is never a cut point, so a link is never split. `more` is added whenever text is
-    left out, a later paragraph included, and only then. Nothing is cut with an ellipsis."""
-    body = str(text or "").strip()
-    first, _, rest = re.sub(r"\n[ \t]*\n\s*", "\n\n", body).partition("\n\n")
-    flat = " ".join(first.split())
-    left_out = more if rest.strip() else ""
-    if len(flat) <= QUOTE_CAP:
-        return flat + left_out
-    spans = [(m.start(), m.end()) for m in LINK_SPAN.finditer(flat)]
-
-    def inside(at):
-        return any(start < at < end for start, end in spans)
-
-    ends = [m.end() for m in SENTENCE_END.finditer(flat) if m.end() <= QUOTE_CAP and not inside(m.start()) and not inside(m.end())]
-    if ends:
-        return flat[: ends[-1]] + more
-    spaces = [at for at, char in enumerate(flat) if char == " " and not inside(at)]
-    before = [at for at in spaces if at <= QUOTE_CAP]
-    after = [at for at in spaces if at > QUOTE_CAP]
-    cut = before[-1] if before else (after[0] if after else None)
-    return flat + left_out if cut is None else flat[:cut] + more
 
 
 def fyi_id(text):
@@ -341,7 +311,7 @@ def parse_workflow_alerts(lines, cutoff=None, until=None):
             "workflow": workflow,
             "action": str(row.get("action") or row.get("stage") or ""),
             "outcome": outcome,
-            "detail": first_paragraph(row.get("detail") or row.get("reason") or row.get("summary"), " (more in agent-ops/workflows.jsonl)"),
+            "detail": " ".join(str(row.get("detail") or row.get("reason") or row.get("summary") or "").split()),
         })
     alerts.sort(key=lambda r: r["dt"], reverse=True)
     return alerts

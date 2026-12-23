@@ -238,6 +238,8 @@ class Text(unittest.TestCase):
         self.assertEqual(shown(request_entry("r", ["1. The beds are watered at seven. Every day."], "Yes: it is cheap.")),
                          ("request", "The beds are watered at seven.", "Yes: it is cheap.", True))
         self.assertEqual(shown(request_entry("r", ["The beds are watered."], "Check the numbered lines and approve."))[2:], ("", False))
+        self.assertEqual(shown(card_entry("r", "k: Stop alerts.", recommendation="Yes."))[1:], ("Stop alerts.", "Yes.", True))
+        self.assertFalse(fleet_view.is_plain("Stop alerts.yml from running."))
         self.assertEqual(shown(gate_entry("r", "watchdog-alert", "watchdog-hourly:abc", recommendation="Yes."))[:2], ("alert", ""))
         folded = gate_entry("r", "plan", "approve-plan-r3 `x`", folded=[{"runId": "r-c", "question": "k: Build the shed?"}])
         self.assertEqual(shown(folded)[1], "Build the shed?")
@@ -496,6 +498,21 @@ Not shown: 11, 3 with no plain description. Say “more”.
         self.assertIn("- 3 finished changes with no plain description yet\n", text)
         self.assertEqual({key: self.rows()[-1][key] for key in ("action", "name", "check_in")}, {"action": "more", "name": None, "check_in": self.rows()[0]["id"]})
 
+    def test_an_item_in_full_says_what_each_answer_and_link_means(self):
+        card = {"kind": "card", "runId": "r-1", "question": "Where does the pump go?", "askedAt": hours_ago(2), "links": [{"label": "The pump plan", "url": "https://example.org/plan"}],
+                "choices": [{"value": "a", "description": "Move it to the pond"}, "b", {"value": "other", "description": "None of these", "requireReason": True}]}
+        need = {**fleet_view.need_of(card), "n": 1}
+        self.assertEqual(fleet_view.need_lines(need, THEN)[-6:], ["The pump plan: https://example.org/plan", "", "Answers:", "- a: Move it to the pond", "- b",
+                                                                  "- other: None of these (needs a reason)"])
+
+    def test_a_request_in_full_names_its_repository_what_it_reserves_and_an_old_plan_record(self):
+        request = {"repo": "someone/garden", "lines": ["1. Water the beds."], "exclusions": [], "exceptions": ["spend", "work-machine"]}
+        old = card_entry("r", "land-intent-%s: Approve this intent? %s" % (SHA_C, json.dumps(request)),
+                         recommendation="Check the numbered lines and exclusions against the original request.\n\nPlan:\n- Delete the old hose.")
+        lines = fleet_view.need_lines({**fleet_view.need_of(old), "n": 1}, THEN)
+        self.assertEqual(lines[1:9], ["1. Water the beds.", "", "Repository: someone/garden", "Needs your yes for: spend, work-machine", "", "→ No recommendation yet.",
+                                      "Also: Plan:", "- Delete the old hose."])
+
     def test_naming_a_line_or_a_number_shows_all_of_it(self):
         self.busy_day()
         self.view()
@@ -503,7 +520,7 @@ Not shown: 11, 3 with no plain description. Say “more”.
         self.assertIn("- [Pond lead](t3-thread://v2/env-test/mcp:lead-c): waits for fish\n", self.view("--more", "waiting", "on", "purpose"))
         self.assertEqual(self.view("--more", "stuck").count("\n- "), 3)
         self.assertEqual(self.view("--more", "3"), "**3. Request, 2 hours old**\n1. The beds are watered at seven.\n\nNot included:\n- No new pipes.\n\n"
-                                                   "Examples:\n- The beds are wet at seven.\n\n→ No recommendation yet.\nAnswers: yes, no (needs a reason)\n")
+                                                   "Examples:\n- The beds are wet at seven.\n\n→ No recommendation yet.\n\nAnswers:\n- yes\n- no (needs a reason)\n")
         self.assertEqual(self.view("--more", "1-2").count("Answers:"), 2)
         bad = self.run_view("--more", "nonsense")
         self.assertEqual((bad.returncode, bad.stdout), (2, ""))
@@ -519,6 +536,7 @@ Not shown: 11, 3 with no plain description. Say “more”.
         text = self.view("--item", "1")
         self.assertIn("**1. Question, 11 hours old**\nStart the pump tonight? It is dry.\n\n→ Yes: the tank is full.\n", text)
         self.assertIn("From the check-in of 20:00.", text)
+        self.assertEqual(self.rows()[-1]["item"], "r-pump")
         self.assertIn("    decision-answer send --run 'r-pump' --wait 'decision' --id ans-r-pump-<n> --choice '<choice>'\n", text)
         self.assertIn("--run 'r-new' ", self.view("--item", "1", T3CODE_THREAD_ID="thread-other"))
         for n in ("0", "8"):
@@ -546,6 +564,8 @@ Not shown: 11, 3 with no plain description. Say “more”.
                 self.assertIn("Could not be read: finished changes.\nNot shown: at least ", text)
                 row = self.rows()[-1]
                 self.assertEqual((row["outcome"], row["new"], row["finished"], row["finished_no_line"], list(row["errors"])), ("partial", None, None, None, ["merged"]))
+                self.assertEqual(self.view("--more", "new"), "**New for you, merged in 24 h: not known**\nNothing.\nCould not be read: finished changes.\n")
+                self.assertTrue(self.view("--more").endswith("\nCould not be read: finished changes.\n"))
         self.gh = {**good, "opened": {"exit": 1, "stderr": "no"}}
         text = self.view()
         self.assertIn("**Next: not known**", text)

@@ -37,6 +37,7 @@ const SEND_TIMEOUT = "5 minutes";
 const MAX_IDLE_CHECKS = 4;
 const VERIFY_POLLS = 6;
 const CONSECUTIVE_SKIP_LIMIT = 2;
+const SHOWN_FOR_MS = 48 * 3_600_000; // how long a showing counts: four of the 12-hourly runs, so a clear that is put off still knows it
 const READ_MESSAGES = 20;
 const BUSY_STATUSES = ["queued", "preparing", "starting", "running", "waiting"];
 const SCRATCH_PROJECT = path.join(os.homedir(), ".t3/scratch");
@@ -188,12 +189,12 @@ export function noticeId(text: string): string {
 }
 
 // The ids of the notices Main has shown the owner. `fleet-view --more notes` logs its caller's thread, its start in whole seconds and the id of each notice it printed, which is before Main replies.
-// So a row counts only when it started after `noteMs` (when the note was last written) and in a turn that T3 recorded as completed, not one that still runs, was stopped or failed. A row with no ids shows nothing: the check-in only counts notices.
-export function shownNoticeIds(rows: ReadonlyArray<Record<string, unknown>>, turns: readonly Turn[], mainThread: string, noteMs: number): Set<unknown> {
+// So a row counts only when it started after `sinceMs` and in a turn that T3 recorded as completed, not one that still runs, was stopped or failed. A row with no ids shows nothing: the check-in only counts notices.
+export function shownNoticeIds(rows: ReadonlyArray<Record<string, unknown>>, turns: readonly Turn[], mainThread: string, sinceMs: number): Set<unknown> {
   return new Set(rows.flatMap((row) => {
     const ms = Date.parse(String(row.utc));
-    if (row.action !== "more" || row.name !== "notes" || row.outcome !== "ok" || row.thread !== mainThread || !Array.isArray(row.notes) || !(ms >= noteMs)) return [];
-    return turns.some((turn) => turn.status === "completed" && Date.parse(turn.from) < ms + 1000 && Date.parse(turn.to) >= ms) ? row.notes : [];
+    if (row.action !== "more" || row.name !== "notes" || row.outcome !== "ok" || row.thread !== mainThread || !Array.isArray(row.notes) || !(ms >= sinceMs)) return [];
+    return turns.some((turn) => turn.status === "completed" && Date.parse(turn.from) <= ms && Date.parse(turn.to) >= ms) ? row.notes : [];
   }));
 }
 
@@ -204,13 +205,13 @@ export function turnsSince(threadId: string, sinceMs: number): Promise<Turn[]> {
 }
 
 // Saves the notices the new note must hold: those an earlier run could not settle and those in STATE.md now, without each one Main has shown. A notice that fleet-view read in other words has another id, so it is kept.
-export function saveNotices(statePath: string, mainThread: string = MAIN_THREAD_ID): Promise<{ status: string; keep: string[]; shown: string[] }> {
-  const noteMs = mtimeOf(statePath);
+// When STATE.md was last written does not matter: the Coordinator writes it many times a day, and an id already says which words were shown.
+export function saveNotices(statePath: string, mainThread: string = MAIN_THREAD_ID, sinceMs: number = Date.now() - SHOWN_FOR_MS): Promise<{ status: string; keep: string[]; shown: string[] }> {
   const log = process.env.FLEET_VIEW_LOG || path.join(path.dirname(workflowLogPath()), "fleet.jsonl");
-  return turnsSince(mainThread, noteMs).then((turns) => {
+  return turnsSince(mainThread, sinceMs).then((turns) => {
     const saved = savedNoticesPath(statePath);
     const all = [...new Set([...parseUnsentFyis(readIfThere(saved)), ...parseUnsentFyis(readIfThere(statePath))])];
-    const ids = shownNoticeIds(readRows(log), turns, mainThread, noteMs);
+    const ids = shownNoticeIds(readRows(log), turns, mainThread, sinceMs);
     const keep = all.filter((text) => !ids.has(noticeId(text)));
     if (keep.length) replaceFile(saved, addNotices("", keep));
     else fs.rmSync(saved, { force: true });
