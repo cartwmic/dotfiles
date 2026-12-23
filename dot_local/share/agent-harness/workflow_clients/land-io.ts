@@ -159,7 +159,7 @@ export function landIo(p: { repo: string; projectPath: string }) {
     await git("fetch", "--no-tags", "origin", base, ...pins.map(item => item.head));
     return { pins, base };
   };
-  // The request, the bar and, on shared work, the owner's approval of that request.
+  // The request, the bar and the owner's approval of that request. Personal work needs one only if the owner was asked.
   // A review may start before the owner answers. A "no" stops it, and a yes is checked as for a merge.
   const load = async (item: Pin, base: string, review = false): Promise<Loaded> => {
     const digest = field(item.body, "Intent");
@@ -172,10 +172,10 @@ export function landIo(p: { repo: string; projectPath: string }) {
     const files = (await run("git", ["diff", "--name-only", "--no-renames", "-z", fork, item.head])).split("\0").filter(Boolean);
     const bar = resolveBarWithPaths(loadBars(), "github.com/" + p.repo, files);
     if (!bar || bar.invalidPath) throw Error("Resolve repository bar before landing");
-    if (bar.bar === "shared") {
-      if (!intent.card) throw Error("Shared work requires an approved intent. Run change intent <file> --ask");
+    if (bar.bar === "shared" && !intent.card) throw Error("Shared work requires an approved intent. Run change intent <file> --ask");
+    if (intent.card) {
       const card = review ? await evidence("answer", question(intent).key)
-        : await evidence("card", intent.card).catch(() => { throw Error("Await owner decision " + intent.card + ", then retry land"); });
+        : await evidence("card", intent.card).catch(() => { throw Error("Await owner decision " + intent.card + ", then retry land. If that card was withdrawn, run change intent <file> --ask again"); });
       if (review && card && card.choice !== "approve") {
         throw Error("The owner did not approve this request, so it is not reviewed. Change the request and run change intent <file> --ask");
       }

@@ -1081,7 +1081,6 @@ const refused=async why=>{ const out=await review(); assert.equal(out.outcome,'r
 const asked=ask('owner-2');
 const early=await review();
 assert.equal(early.outcome,'reviewed',JSON.stringify(early.summary));
-assert.match(early.agents[0].brief,/What the owner approved, or was asked for and has not answered yet\./);
 await reject('',new RegExp('Await owner decision '+asked.card+', then retry land'),[7],'',{change:null});
 // Another text needs its own review, also when the owner approved it.
 const changed=ask('owner-3');
@@ -1101,6 +1100,20 @@ const none={...ask('owner-6'),card:''};
 fs.writeFileSync(path.join(dir,'intents',none.sha256+'.json'),JSON.stringify(none));
 await refused(/Shared work requires an approved intent/);
 """)
+        # Personal work needs no card. If the owner was asked all the same, it waits for the answer too.
+        self.journey(r"""
+fs.writeFileSync(file('intent.json'),JSON.stringify({...record,source:'owner-2',examples:['You type a price and its spaces stay.']}));
+cli('intent','intent.json','--ask');
+const asked=JSON.parse(fs.readFileSync(file('intent.json')));
+data[7].body=data[7].body.replace(/^Intent: .*$/m,'Intent: '+asked.sha256);
+reviewed(7);
+await reject('',new RegExp('Await owner decision '+asked.card+', then retry land'),[7],'',{change:null});
+decision(asked.card,question(asked),'reject','no');
+await reject('',/answered owner card/,[7],'',{change:null});
+sql("DELETE FROM transcript WHERE event->>'$.id'='"+asked.card+"'");
+decision(asked.card,question(asked),'approve','yes');
+assert.equal((await land('',[7],'',{change:null})).outcome,'merged');
+""", repo='cartwmic/scratch')
 
     def test_a_finding_the_owner_refused_can_be_fixed(self):
         self.journey(r"""

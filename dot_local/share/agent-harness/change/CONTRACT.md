@@ -130,12 +130,12 @@ After that, and after the tests pass, run `change review 42` from the
 checkout, on the same machine as `land`. The PR must not be a draft. It
 starts the `review` workflow for that exact head.
 
-On shared work a review may start as soon as the owner's card is open, before
-the answer. Until the yes, put the `Intent:` line that `change intent --ask`
+A review may start as soon as the owner's card is open, before the answer. Until the yes, put the `Intent:` line that `change intent --ask`
 prints in the PR body, with the Plane and Builder lines. A "no" refuses the
 review, and so does a request that has no card. `land` still needs the yes, and
 then uses the review that is there. A request that is changed after the review
-has another hash, so it needs a new review.
+has another hash, so it needs a new review. Personal work needs no card, but if
+its request has one, the same holds.
 
 1. A small model first looks for lines the change may break, and
    `agent-check pragmatism` looks for work that is bigger than the request.
