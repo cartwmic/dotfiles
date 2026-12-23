@@ -243,7 +243,7 @@ class Policy(WrapperBase):
         call = ["pr", "merge", "5", "--squash"]
         def merge(body):
             return self.run_gh(*call, env={"FAKE_RAW": json.dumps({"body": json.dumps({"body": body})})})
-        self.refused(merge("What.\n\n" + INTENT), "has no issue yet. Run `land`")
+        self.refused(merge("What.\n\n" + INTENT), "Run `land`, which writes it")
         for body in ("Closes #5\n\n" + INTENT, "Refs #5\n" + INTENT):
             with self.subTest(body):
                 self.refused(merge(body), "has no issue yet")
