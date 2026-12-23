@@ -92,8 +92,9 @@ def seat_instances(home):
 
 
 def with_window(data):
-    """data with each instance's autoCompactWindow added to its config (appended last, the way the script does) and idleCompaction set."""
+    """data with each instance's autoCompactWindow added to its config (appended last, the way the script does), idleCompaction set and Opus 5.6 as the default model."""
     out = json.loads(json.dumps(data))
+    out["defaultModelSelection"]["model"] = "claude-opus-5-6"
     for i, w in WINDOWS.items():
         if isinstance(out.get("providerInstances", {}).get(i), dict):
             out["providerInstances"][i]["config"] = {**out["providerInstances"][i].get("config", {}), "autoCompactWindow": w}
