@@ -512,6 +512,16 @@ class LinuxSettingsTest(unittest.TestCase):
         off["workflowsEnabled"] = False
         self.assertIs(json.loads(run_script(script, json.dumps(off)))["workflowsEnabled"], True)
 
+    def test_a_new_thread_starts_on_opus_5_6_unless_another_model_was_picked_in_t3(self):
+        script, _ = self.render()
+        self.assertEqual(json.loads(run_script(script, FIXTURE))["defaultModelSelection"], {"instanceId": "claudeAgent", "model": "claude-opus-5-6"})
+        for picked in ({"instanceId": "codex", "model": "gpt-6"}, {"instanceId": "claudeAgent", "model": "claude-sonnet-5-5"}, None):
+            doc = json.loads(FIXTURE)
+            doc.pop("defaultModelSelection")
+            if picked:
+                doc["defaultModelSelection"] = picked
+            self.assertEqual(json.loads(run_script(script, json.dumps(doc))).get("defaultModelSelection"), picked)
+
     def reordered(self, script, **edit):
         """The script's own output as T3 would rewrite it: other key order and indent, same data. edit sets top-level keys first."""
         data = json.loads(run_script(script, FIXTURE))

@@ -18,7 +18,7 @@
 {{- /* The default model, the personal subagent model and the thinking levels come from seats/seats.json (the Pi adapter of the seat policy; contract: seats/CONTRACT.md). Pi names a model <provider>/<id>, and the provider differs by profile. The thinking levels are an ordered list per profile because the output order is part of the file. The work profile's subagent model (work-glm/<workGlmModelId>), enabledModels and packages stay literal here: the first is machine data, the others are not seat policy. */ -}}
 {{- $policy := include "dot_local/share/agent-harness/seats/seats.json" | fromJson -}}
 {{- $side := ternary "personal" "work" (eq .profile "personal") -}}
-{{- $default := get $policy.models $policy.pi.defaultModel -}}
+{{- $default := get $policy.models (get $policy.session_default $side) -}}
 {
 {{- if eq .profile "personal" }}
 {{- $sub := get $policy.models (get $policy.pi.subagentModel "personal") }}
@@ -51,6 +51,7 @@
     "openai-codex/gpt-6.1-sol",
     "openrouter/z-ai/glm-5.3-flash",
     "claude-compat/claude-sonnet-5-5",
+    "claude-compat/claude-opus-5-6",
     "claude-compat/claude-opus-5-5",
     "claude-compat/claude-haiku-5-5"
 {{- else }}

@@ -66,6 +66,13 @@ from the global settings.
 `lead_jobs` names the scheduled jobs that run as a lead. `stewards.ts` runs every other
 job as a read-only helper, and `hooks/caller_limits.py` refuses it the writing tools.
 
+`session_default` names, per profile, the row in `models` that a new Claude
+Code or Pi session starts on when nobody picks a model. Both settings
+templates read it, and on personal the T3 settings script moves T3's own
+default for new threads from Opus 5.5 to it. The owner's own sessions use it. Seats started by T3 use
+the model table instead. A Claude model that Pi's own catalog lacks also needs an entry under
+`claude-compat` in `dot_pi/private_agent/private_models.json.tmpl`.
+
 Pi reads its profile defaults from `pi_settings_desired`. Its work model
 settings remain profile-specific. T3 settings and picker preferences share
 `t3_adapter_seats` on personal desktops outside container mode. Only enabled
