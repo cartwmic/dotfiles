@@ -441,7 +441,9 @@ class PrOpen(Base):
         cases = ((("--limit", "No emoji.", "--next", ""), "what comes next (--next) is empty"), (("--limit", "No emoji.", "--next", " \n"), "what comes next (--next) is empty"),
                  (("--limit", "No emoji.", "--next"), "what comes next (--next) is empty"), (("--limit", "No emoji."), "what comes next (--next) is missing after a --limit"),
                  (("--limit", "No emoji.", "--limit", "Slow.", "--next", "x"), "what comes next (--next) is missing after a --limit"),
-                 (("--limit=", "--next", "x"), "the limit (--limit) is empty"), (("--limit", "--next", "No emoji."), "the limit (--limit) is empty"), (("--next", "x"), "the limit (--limit) is missing before a --next"))
+                 (("--limit=", "--next", "x"), "the limit (--limit) is empty"), (("--limit", "--next", "No emoji."), "the limit (--limit) is empty"),
+                 (("--limit", "x", "--next", "--title", "No emoji."), "what comes next (--next) is empty"), (("--limit", "x", "--next", "--title=No emoji."), "what comes next (--next) is empty"),
+                 (("--limit", "x", "--next", "--draft"), "what comes next (--next) is empty"), (("--next", "x"), "the limit (--limit) is missing before a --next"))
         for mode in ("create", "edit"):
             for args, sentence in cases:
                 with self.subTest(mode, args=args):
@@ -461,6 +463,10 @@ class PrOpen(Base):
                     result = self.limited(mode=mode)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(self.posted.read_text(), body)
+
+    def test_a_text_that_starts_with_a_flag_goes_through_after_an_equals_sign(self):
+        self.assertEqual(self.limited("--limit", "--slow is not there.", "--next=--limit=50 until fixed").returncode, 0)
+        self.assertIn("- Limit: --slow is not there.\n  Next: --limit=50 until fixed\n", self.posted.read_text())
 
     def test_a_pair_joins_the_section_the_body_has(self):
         self.body.write_text("What.\n\n## Known limits\n\n- An old one.\n\n## Proven\nran it.")

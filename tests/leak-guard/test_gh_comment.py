@@ -486,7 +486,7 @@ class Faults(Comments):
                     before = len(self.policy_log())
                     done = self.run_gh(*args)
                     self.assertEqual((done.returncode, done.stdout), (0, "real gh out\n"), done.stderr)
-                    self.assertEqual([c["argv"] for c in self.real_calls() if c["argv"][1] != "view"], [args])      # gh_policy.py reads the body of a pull request to merge
+                    self.assertEqual([c["argv"] for c in self.real_calls()], [args])
                     warned = [l for l in done.stderr.splitlines() if l != "real gh err"]
                     self.assertEqual(len(warned), 1, warned)
                     self.assertRegex(warned[0], r"^gh-wrapper: layer gh_comment failed \(%s: .*\); the call goes on$" % error)
@@ -500,7 +500,7 @@ class Faults(Comments):
         for what in self.BREAKS:
             restore, _ = self.broken(what)
             for args, says in ((["issue", "close", "5", "--comment", BARE], "an issue closes only with a merged pull request"), (["pr", "merge", "5", "--merge"], "merges are squash only"),
-                               (["pr", "create", "--title", "t", "--body", "x"], "not linked to a request or an issue")):
+                               (["issue", "create", "--title", "t", "--body", "bare"], "the issue body has no"), (["pr", "create", "--title", "t", "--body", "x"], "not linked to an issue")):
                 with self.subTest(what=what, args=args):
                     done = self.run_gh(*args)
                     self.assertEqual(done.returncode, 1, done.stderr)

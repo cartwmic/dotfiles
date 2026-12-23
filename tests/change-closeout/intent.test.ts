@@ -4,8 +4,6 @@ import { test } from "node:test";
 import { checkAsk, checkCloseout, closeoutTemplate, hashIntent, question } from "../../dot_local/share/agent-harness/change/intent.ts";
 import type { Closeout, Intent, RecordFile } from "../../dot_local/share/agent-harness/change/intent.ts";
 
-import { issueText } from "../../dot_local/share/agent-harness/workflow_clients/change-issue.ts";
-
 const EXAMPLES = ["You can ask for a refund by text.", "You see the refund date."];
 const INTENT: Intent = {
   repo: "cartwmic/scratch", source: "owner-1", lines: ["1. Refunds by text."], exclusions: [],
@@ -109,19 +107,4 @@ test("a closeout with a gap is refused", () => {
     spoil(out);
     assert.throws(() => checkCloseout(RECORD, out, onMain), (err: Error) => err.message.includes(message), message);
   }
-});
-
-test("the issue text holds the approved lines and nothing that quotes the owner", () => {
-  const { title, body } = issueText({ ...RECORD, source: "PRIVATE", recommendation: "PRIVATE", design: "design: skipped PRIVATE" }, new Set());
-  assert.equal(title, "Refunds by text.");
-  assert.equal(body, "## Problem\n\nRefunds by text.\n\n## Wanted\n\n1. Refunds by text.\n\n## Done when\n\n- " + EXAMPLES.join("\n- ") + "\n\nPlane: AGENT-1\nIntent: " + RECORD.sha256 + "\n");
-  assert.match(issueText({ ...RECORD, examples: undefined }, new Set()).body, /## Done when\n\n- Every line under Wanted holds\.\n/);
-  assert.equal(issueText({ ...RECORD, lines: ["1. " + "y".repeat(300)] }, new Set()).title.length, 256);
-});
-
-test("a refused line keeps its place and number, without its words", () => {
-  const { title, body } = issueText(RECORD, new Set(["title:1", "body:7", "body:12"]));
-  assert.equal(title, "Approved request AGENT-1");
-  assert.equal(body, "## Problem\n\n(kept in the private request)\n\n## Wanted\n\n1. (kept in the private request)\n\n## Done when\n\n- " + EXAMPLES[0] +
-    "\n- (kept in the private request)\n\nPlane: AGENT-1\nIntent: " + RECORD.sha256 + "\n\n2 lines are kept in the private request, because the check for private details refused them.\n");
 });

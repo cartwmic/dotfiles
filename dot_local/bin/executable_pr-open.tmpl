@@ -80,7 +80,6 @@ usage="usage: pr-open --title T --body-file F [--limit L --next N]... [--base BR
 add_limit() { # add_limit --limit|--next VALUE: the two fields of a known limit come as a pair, and neither may be empty
   value=$(printf '%s' "$2" | tr '\n' ' ')
   case $1 in --limit) field="the limit (--limit)" ;; *) field="what comes next (--next)" ;; esac
-  case $value in --limit|--next|--limit=*|--next=*) value= ;; esac # the value was left out and the next flag stands in its place
   case $value in *[![:space:]]*) ;; *) refuse 2 "$field is empty: say it in any words and run pr-open again, nothing was created or changed" ;; esac
   if [ "$1" = --limit ]; then
     limits_paired
@@ -117,8 +116,10 @@ while [ $# -gt 0 ]; do
     --draft) draft=1; shift ;;
 {{- if eq .profile "personal" }}
     --limit|--next)
-      [ $# -ge 2 ] || set -- "$1" ""
-      add_limit "$1" "$2"; shift 2 ;;
+      value=${2-}
+      # A flag of this command here means that the value was left out. `--next=TEXT` takes any text.
+      case $value in --repo|--base|--head|--title|--body-file|--edit|--draft|--limit|--next|--help|-h|--repo=*|--base=*|--head=*|--title=*|--body-file=*|--edit=*|--limit=*|--next=*) value= ;; esac
+      add_limit "$1" "$value"; shift 2 ;;
     --limit=*|--next=*) add_limit "${1%%=*}" "${1#*=}"; shift ;;
 {{- end }}
     -h|--help) printf '%s\n' "$usage"; keep_log=0; exit 0 ;;
