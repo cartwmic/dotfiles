@@ -3,7 +3,7 @@
 
     copy_landing_log.py [--dry-run]        --dry-run contacts nothing and prints counts and field names, never a value
 
-Reads ~/.local/state/coordinator/actions.jsonl and replaces ~/omarchy-state/coordinator/actions.jsonl on the pod. Last step of session-cost.service (daily).
+Reads ~/.local/state/coordinator/actions.jsonl and replaces ~/omarchy-state/coordinator/actions.jsonl on the pod. landing-log-copy.timer runs it once a day.
 Only what KEEP, fields() and SHAPES name leaves this machine; everything else, free text above all, is left out by default.
 Each run adds a line to ~/.local/state/agent-ops/landing-log-copy.jsonl. Exit: 0 sent, 1 failed, 69 pod unreachable; the pod then keeps its old copy.
 The pod is reached as agent-session-copy reaches it, with the same AGENT_SESSION_COPY_* settings.

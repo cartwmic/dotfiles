@@ -2,7 +2,7 @@
 # Set `enabled: false` on any entry to pause it immediately without editing workflow code. A durable pause is this file in the repo, then `dotfiles-apply`: every pod start re-applies it.
 # `hosts:` pins an entry to the machines it may run on (hostname, or STEWARD_HOSTNAME), so two personal hosts never run one steward twice.
 # The stewards and the link renewal run on the agent-host pod ([agent-host]; the pod sets STEWARD_HOSTNAME=agent-host). watchdog-hourly runs on both machines, because the plane-sync log and each
-# machine's own T3 links are read where they are written. The user timers (qmd-refresh, plane-sync, mac-backup, mac-backup-restore-check, agent-events, session-cost, main-audit, check-files) need systemd, which the pod has not, so they stay on omarchy.
+# machine's own T3 links are read where they are written. The user timers (qmd-refresh, plane-sync, mac-backup, mac-backup-restore-check, agent-events, landing-log-copy, main-audit, check-files) need systemd, which the pod has not, so they stay on omarchy.
 # Michael approved the stewards on 2026-12-02 (token-efficiency on 2026-12-03); each runs on its own durable T3 thread. The alert steward folded into homelab-steward; the budget and homelab stewards run as their own pods (the budget steward's two scheduled tasks are the rows budget-steward-daily-pass and budget-steward-weekly-report; decision page: shartifacts 131bfdb42214f76340a3cc3e).
 # The rows with approved_at 2026-12-04 and "Phase 4 Intent" are the sub-schedules of the legacy x-list, token-efficiency, retro and board leads, ported to the pod under the Phase 4 Intent
 # (shartifacts ca78dc4c37b773e42e416476) Michael approved, with link-renew-daily, which replaces the coordinator's lead-renew.
@@ -27,7 +27,7 @@ schedules:
     hosts: [agent-host]
     approved_by: michael
     approved_at: "2026-12-03"
-    notes: "Daily audit of Claude and model token use and weekly-limit burn rate (read-only)."
+    notes: "Daily weekly-limit warning from the burn-rate reading (read-only); it says so when there is no reading. Narrowed 2026-12-22: it no longer reports token use or cost."
   steward-retro:
     kind: t3-workflow
     schedule: "daily 17:30"
@@ -68,14 +68,6 @@ schedules:
     approved_by: "michael (Phase 4 Intent, shartifacts ca78dc4c37b773e42e416476)"
     approved_at: "2026-12-04"
     notes: "Monday weekly mistakes report (model-free; logs the page URL, never wakes a model); other days log a skip."
-  steward-retro-token-audit:
-    kind: t3-workflow
-    schedule: "daily 07:00"
-    enabled: true
-    hosts: [agent-host]
-    approved_by: "michael (Phase 4 Intent, shartifacts ca78dc4c37b773e42e416476)"
-    approved_at: "2026-12-04"
-    notes: "Monday weekly token audit rerun, read-only; other days log a skip."
   steward-retro-intent-replay:
     kind: t3-workflow
     schedule: "daily 08:00"
@@ -156,14 +148,14 @@ schedules:
     approved_by: michael
     approved_at: "2026-12-06"
     notes: "agent-events exporter (agent-events.timer; starts 5 seconds after load, then every 2 minutes; no model call). Michael approved on 2026-12-06 (ask 11, answer a). Off since 2026-12-22: the timer is retired and its units are removed; the database it filled stays. Way back: agentEvents.enabled: true in the chezmoi data, enabled: true here, then dotfiles-update with a --take-source for each of the two units (docs/agent-kit-frozen.md, Turning the timer on again): a plain run holds them as files you deleted."
-  session-cost:
+  landing-log-copy:
     kind: systemd-user-timer
     schedule: "daily 08:00 UTC"
     enabled: true
     hosts: [omarchy]
     approved_by: michael
     approved_at: "2026-12-06"
-    notes: "Daily session-cost snapshot (session-cost.timer; list-price cost per agent seat from the Claude Code logs; no model call). Michael approved on 2026-12-06 (ask 11, answer a)."
+    notes: "Daily copy of the cut-down landing log to the agent host (landing-log-copy.timer; mistakes-report/copy_landing_log.py; no model call). The same daily step as before, approved 2026-12-06 as part of the daily cost snapshot timer, now under its own name."
   main-audit:
     kind: systemd-user-timer
     schedule: "daily 09:00 UTC"

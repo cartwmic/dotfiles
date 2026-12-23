@@ -44,7 +44,6 @@ EXPECTED_STEWARDS = {
     "steward-token-burn-rate": {"kind": "every", "i": "30 minutes"},
     "steward-retro": {"kind": "daily", "t": "17:30"},
     "steward-retro-mistakes-report": {"kind": "daily", "t": "07:30"},
-    "steward-retro-token-audit": {"kind": "daily", "t": "07:00"},
     "steward-retro-intent-replay": {"kind": "daily", "t": "08:00"},
     "steward-board-grooming": {"kind": "daily", "t": "07:00"},
     "steward-board-gaps": {"kind": "daily", "t": "07:20"},
@@ -54,7 +53,7 @@ LINK_RENEW = {"link-renew-daily": {"kind": "daily", "t": "05:15"}}
 # stewards pinned to omarchy (the T3 database and the session records are there), not to agent-host: they have their own scenario under STEWARD_HOSTNAME=omarchy
 OMARCHY_STEWARDS = {"steward-obligations": {"kind": "daily", "t": "04:00"}}
 EXPECTED_SCHEDULED = (*EXPECTED_STEWARDS, *OMARCHY_STEWARDS, *LINK_RENEW, "watchdog-hourly", "coordinator-clear")   # coordinator-clear: S5, every 12 hours, omarchy only (ask 1515, 2026-12-09)
-EXPECTED_USER_TIMERS = ("qmd-refresh", "plane-sync", "mac-backup", "mac-backup-restore-check", "agent-events", "session-cost", "main-audit", "check-files")   # approved schedules that are systemd user timers on omarchy (kind systemd-user-timer), not T3 workflows (no model runs)
+EXPECTED_USER_TIMERS = ("qmd-refresh", "plane-sync", "mac-backup", "mac-backup-restore-check", "agent-events", "landing-log-copy", "main-audit", "check-files")   # approved schedules that are systemd user timers on omarchy (kind systemd-user-timer), not T3 workflows (no model runs)
 EXPECTED_SYSTEM_TIMERS = ("pve-pool01-replicate",)   # approved schedules that are system timers on another host (kind systemd-timer)
 EXPECTED_SYSTEMD_TIMERS = (*EXPECTED_USER_TIMERS, *EXPECTED_SYSTEM_TIMERS)
 EXPECTED_K8S_CRONJOBS = ("seedbox-sweeper", "syncthing-watch", "homelab-steward-renovate")   # approved schedules that are CronJobs in the homelab cluster (cartwmic-homelab-v2 k8s/seedbox-watch; no model runs)
@@ -702,29 +701,6 @@ function writeRecord(over = {}) {
 // the shartifacts scenarios point CHANGE_SHARTIFACT_BIN at their own stand-ins.
 process.env.CHANGE_SHARTIFACT_BIN = fakeBin('shartifact-publish-off', 'exit 1');
 
-// `session-cost thread` as change calls it for every agent stage (CHANGE_THREAD_USAGE_BIN). The default stand-in answers a fixed usage (so no scenario reads the real ~/.t3 or the real token-efficiency log);
-// `setUsage(mode)` makes it answer as Gemini (`{usage:null, reason:"provider-not-claude"}`, exit 0), fail (exit 1), print junk, or hang. Every call is written to usage-calls.log.
-const usageMode = path.join(tmpRoot, 'usage-mode');
-const usageCallsFile = path.join(tmpRoot, 'usage-calls.log');
-fs.writeFileSync(usageMode, 'ok');
-const setUsage = (mode) => fs.writeFileSync(usageMode, mode);
-const usageCalls = () => (fs.existsSync(usageCallsFile) ? fs.readFileSync(usageCallsFile, 'utf8').trim().split('\n').filter(Boolean) : []);
-const USAGE_FIXED = { input_tokens: 10, output_tokens: 20, cache_read_tokens: 100, cache_write_5m_tokens: 5, cache_write_1h_tokens: 7, cost_usd: 0.5, advisor_cost_usd: 0.25, cost_total_usd: 0.75 };
-const usageBody = [
-  `echo "$*" >> '${usageCallsFile}'`, `mode=$(cat '${usageMode}')`,
-  `[ "$1" = thread ] || exit 2`,
-  `case "$mode" in`,
-  `ok) printf '{"schema":1,"thread":"%s","requests":3,"models":["claude-sonnet-5-5"],"input_tokens":10,"output_tokens":20,"cache_read_tokens":100,"cache_write_5m_tokens":5,"cache_write_1h_tokens":7,"cost_usd":0.5,"advisor":{"requests":1,"input_tokens":1,"output_tokens":1,"cost_usd":0.25,"model":"m","priced":"analyze.advisor_cost"},"cost_total_usd":0.75,"by_rate":[{"rate_key":"claude-sonnet-5-5","requests":3,"input":10,"output":20,"cache_read":100,"cache_write_5m":5,"cache_write_1h":7,"cost_usd":0.5}],"child_threads":0,"subagent_files":0,"skipped":[],"incomplete":false,"last_write_age_s":9.5,"rates":"analyze.py RATES, list price"}\\n' "$2"; exit 0;;`,
-  `gemini) printf '{"schema":1,"thread":"%s","usage":null,"reason":"provider-not-claude","skipped":[{"thread":"%s","reason":"provider-not-claude"}]}\\n' "$2" "$2"; exit 0;;`,
-  `fail) echo "boom" >&2; exit 1;;`,
-  `junk) echo "not json"; exit 0;;`,
-  `hang) exec sleep 30;;`,
-  `esac`,
-].join('\n');
-const usageStandIn = fakeBin('session-cost-thread', usageBody);
-process.env.CHANGE_THREAD_USAGE_BIN = usageStandIn;
-process.env.CHANGE_THREAD_USAGE_TIMEOUT_MS = '1500';
-
 // The bar table the workflows read: the repo's real seats/bars.json (BARS_PATH), as SEAT_MODELS_PATH points at the real seat file.
 const repoRoot = path.resolve(path.dirname(process.argv[3]), '../..');
 process.env.BARS_PATH = path.join(repoRoot, 'dot_local/share/agent-harness/seats/bars.json');
@@ -1276,20 +1252,6 @@ function opPlan(args) {
     return { code: 0, stdout: KUBECONFIG_SENTINEL + '\n', stderr: '' };
   };
 }
-// The session-cost stand-in (CHANGE_THREAD_USAGE_BIN) for `thread <id> --json`. Its modes hang and anything unknown stay real launches.
-function usagePlan(args) {
-  if (!Array.isArray(args) || args.length !== 3 || args[0] !== 'thread' || args[2] !== '--json') return null;
-  const mode = fs.readFileSync(usageMode, 'utf8').trim();
-  if (!['ok', 'gemini', 'fail', 'junk'].includes(mode)) return null;
-  const id = args[1];
-  return () => {
-    fs.appendFileSync(usageCallsFile, args.join(' ') + '\n');
-    if (mode === 'ok') return { code: 0, stdout: `{"schema":1,"thread":"${id}","requests":3,"models":["claude-sonnet-5-5"],"input_tokens":10,"output_tokens":20,"cache_read_tokens":100,"cache_write_5m_tokens":5,"cache_write_1h_tokens":7,"cost_usd":0.5,"advisor":{"requests":1,"input_tokens":1,"output_tokens":1,"cost_usd":0.25,"model":"m","priced":"analyze.advisor_cost"},"cost_total_usd":0.75,"by_rate":[{"rate_key":"claude-sonnet-5-5","requests":3,"input":10,"output":20,"cache_read":100,"cache_write_5m":5,"cache_write_1h":7,"cost_usd":0.5}],"child_threads":0,"subagent_files":0,"skipped":[],"incomplete":false,"last_write_age_s":9.5,"rates":"analyze.py RATES, list price"}\n`, stderr: '' };
-    if (mode === 'gemini') return { code: 0, stdout: `{"schema":1,"thread":"${id}","usage":null,"reason":"provider-not-claude","skipped":[{"thread":"${id}","reason":"provider-not-claude"}]}\n`, stderr: '' };
-    if (mode === 'fail') return { code: 1, stdout: '', stderr: 'boom\n' };
-    return { code: 0, stdout: 'not json\n', stderr: '' };
-  };
-}
 // The quiet judge: the answers the quiet script gives for one input, with its two logs passed in. The script itself is this function plus a stdin wrapper (WATCHDOG_REST).
 function quietJudge(cfg, inp, logCall, logRow) {
   const input = JSON.parse(inp);
@@ -1485,11 +1447,6 @@ function _wrappedExecFile(bin, args, opts, cb) {
         return { stdin: { on() {}, write(c) { inp += String(c); }, end(c) { if (c !== undefined) inp += String(c); finish(); } }, kill() { return true; } };
       }
       return _asyncReply(cb, () => runPlaneInproc(''));
-    }
-    if (bin === usageStandIn && plainCall(opts) && fs.readFileSync(usageStandIn, 'utf8') === '#!/bin/sh\n' + usageBody + '\n') {
-      if (!_inprocState.cost) { _inprocState.cost = true; return _realChildProcess.execFile(bin, args, opts, cb); }
-      const plan = usagePlan(args);
-      if (plan) return _asyncReply(cb, plan);
     }
     // The t3 recorder (ASK_OWNER_T3_BIN) for `thread send <id> -`: the message comes on stdin. The first call per worker is real; the rest log and exit as the script does.
     if (bin === t3Path && plainCall(opts) && Array.isArray(args) && args.length === 4 && args[0] === 'thread' && args[1] === 'send' && args[3] === '-' &&
@@ -2396,7 +2353,7 @@ fs.writeFileSync(t3EnvListFile, '[]');
 // 11. Missed wakes: an approved workflow on this host with no row for longer than its period plus slack. The watchdog's own rows (and the missed one's absence) are the evidence.
 const alertedFile = path.join(opsDir, 'watchdog-alerted.json');
 const seenLongAgo = (names, msAgo) => fs.writeFileSync(alertedFile, JSON.stringify({ plane: {}, planeStale: '', wake: {}, link: {}, seen: Object.fromEntries(names.map((n) => [n, iso(msAgo)])) }));
-const everyWake = ['steward-x-list', 'steward-x-list-audit', 'steward-token-efficiency', 'steward-token-burn-rate', 'steward-retro', 'steward-retro-mistakes-report', 'steward-retro-token-audit', 'steward-retro-intent-replay', 'steward-board-grooming', 'steward-board-gaps', 'link-renew-daily', WD];
+const everyWake = ['steward-x-list', 'steward-x-list-audit', 'steward-token-efficiency', 'steward-token-burn-rate', 'steward-retro', 'steward-retro-mistakes-report', 'steward-retro-intent-replay', 'steward-board-grooming', 'steward-board-gaps', 'link-renew-daily', WD];
 const onTime = (msAgo = 1000) => everyWake.map((workflow) => ({ utc: iso(msAgo), workflow, action: 'scheduled-run', outcome: 'precheck-quiet' }));
 process.env.STEWARD_HOSTNAME = 'agent-host';
 // every approved schedule logged recently: quiet
@@ -2434,7 +2391,7 @@ writeJsonl(wfLog, onTime().map((r) => (r.workflow === 'steward-token-burn-rate' 
 neverHealthy('a 30-minute steward silent for 50 minutes', await runAsync(WD, {}));
 // a weekday-gated steward that skipped today still counts as having woken (its skip row is a row)
 reset();
-writeJsonl(wfLog, onTime().map((r) => (r.workflow === 'steward-retro-token-audit' ? { ...r, outcome: 'skipped-weekday' } : r)));
+writeJsonl(wfLog, onTime().map((r) => (r.workflow === 'steward-retro-intent-replay' ? { ...r, outcome: 'skipped-weekday' } : r)));
 same((await runAsync(WD, {})).result.outcome, 'healthy', 'a weekday skip row is a wake');
 // a schedule that is disabled, or approved only for another host, is not expected to wake here
 reset();
