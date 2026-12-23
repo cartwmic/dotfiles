@@ -111,6 +111,18 @@ export function assignment(record: ReviewRecord, seat: Seat): { since?: Round; b
   return { since, before: since && finished(since, seat), fixed: fixesBetween(record, index + 1, count) };
 }
 
+// A doubt is the finding the tool adds when a reviewer says that shared work does not fit what the owner approved.
+function isDoubt({ id }: Finding): boolean {
+  return id.endsWith("-fits");
+}
+
+// One per reviewer and round, with an ID that shifts no other. A new reason in the same round needs a new mark.
+function putDoubt(record: ReviewRecord, doubt: Finding): ReviewRecord {
+  if (record.findings.some(item => item.id === doubt.id && item.breaks === doubt.breaks)) return record;
+  return { ...record, findings: [...record.findings.filter(item => item.id !== doubt.id), doubt],
+    marks: Object.fromEntries(Object.entries(record.marks).filter(([id]) => id !== doubt.id)) };
+}
+
 // A reviewer can answer a round more than once. New findings and a "does not fit" add up, and a later
 // answer never undoes a finished one. Once anyone called a finding serious, a repeat of it is serious too, and
 // so is a finding that names it, or a repeat of it, as not really fixed. A repeat that is newly serious is a finding of its own.
@@ -119,19 +131,22 @@ export function addReview(record: ReviewRecord, number: number, result: Reviewed
   const before = round.reviewers.find(item => item.name === result.name);
   const unfit = [before, result].filter(item => item && !item.fits).map(item => item!.fitsReason);
   const entry = { ...(finished(round, result) ?? result), ...(unfit.length ? { fits: false, fitsReason: [...new Set(unfit)].join(" ") } : {}) };
-  const mine = record.findings.filter(item => item.round === number && item.reviewer === result.name);
+  const mine = record.findings.filter(item => item.round === number && item.reviewer === result.name && !isDoubt(item));
   const same = (old: Found, item: Found) => old.key === item.key && old.where === item.where && old.breaks === item.breaks;
   const copy = (old: Found, item: Found) => same(old, item) || record.findings.some(named => named.id === item.key && same(old, named));
   const added = found.filter(item => !madeUp(item))
     .map(item => ({ ...item, serious: item.serious || record.findings.some(old => old.serious && copy(old, item)) }))
     .filter(item => !mine.some(old => same(old, item) && old.serious === item.serious));
-  return {
+  const next = {
     ...record,
     rounds: record.rounds.with(number - 1, { ...round, reviewers: [...round.reviewers.filter(item => item !== before), entry] }),
     findings: [...record.findings, ...added.map((item, i) => ({
       id: [number, result.name, mine.length + i + 1].join("-"), round: number, reviewer: result.name, ...item,
     }))],
   };
+  // On personal work review.ts gives this finding itself, and it is not a doubt. Only the tool leaves out `happens`.
+  if (result.fits || result.kind === "unchanged" || found.some(item => item.key === "fits" && item.happens === undefined)) return next;
+  return putDoubt(next, { id: [number, result.name, "fits"].join("-"), round: number, reviewer: result.name, key: "fits", where: "", breaks: entry.fitsReason, serious: true });
 }
 
 export function addMark(record: ReviewRecord, id: string, mark: Omit<Mark, "round">): ReviewRecord {
@@ -164,9 +179,11 @@ export function openReasons(record: ReviewRecord | null, head: string, intent: s
     const skipped = last.reviewers.find(item => item.name === seat.name)?.skipped ?? [];
     reasons.push(seat.name + " has not finished" + (skipped.length ? " and skipped " + skipped.join(", ") : ""));
   }
-  for (const { id } of record.findings) {
-    const mark = record.marks[id];
-    if (!mark) reasons.push(id + " is not marked");
+  for (const finding of record.findings) {
+    const { id, breaks } = finding, mark = record.marks[id];
+    if (!mark && isDoubt(finding)) reasons.push("one reviewer says #" + record.pr + " does not fit (" + breaks + "). Fix it, or run change settle " +
+      record.pr + " " + id + " declined \"<reason>\", then land " + record.pr);
+    else if (!mark) reasons.push(id + " is not marked");
     else if (mark.mark !== "fixed" && !mark.reason.trim()) reasons.push(id + " is " + mark.mark + " without a reason");
     else if (mark.mark === "fixed" && mark.round >= record.rounds.length) reasons.push(id + " is marked fixed but not rechecked");
   }
@@ -185,16 +202,31 @@ export function markQuestion(record: ReviewRecord, id: string, mark: Pick<Mark, 
     "Approve only if you accept this risk.");
 }
 
-export function misfits(record: ReviewRecord): Reviewed[] {
-  return record.rounds.at(-1)?.reviewers.filter(item => !item.fits) ?? [];
+// The doubts raised under the approved text of the last round. One is open until it is marked fixed, its reviewer says
+// that the work fits, or it gets an owner card of its own.
+export function doubts(record: ReviewRecord): { raised: Finding[]; open: Finding[] } {
+  const intent = record.rounds.at(-1)?.intent;
+  const answers = record.rounds.filter(round => round.intent === intent).flatMap(round => round.reviewers);
+  const raised = record.findings.filter(item => isDoubt(item) && record.rounds[item.round - 1].intent === intent);
+  const open = raised.filter(({ id, reviewer }) => record.marks[id]?.mark !== "fixed" && !record.marks[id]?.card &&
+    !answers.findLast(item => item.name === reviewer)!.fits);
+  return { raised, open };
 }
 
+// What the key of every question about the fit starts with, whichever doubts it names.
+export function fitsKey(record: ReviewRecord): string {
+  return "land-fits-" + record.rounds.at(-1)!.intent + "-" + record.repo + "#" + record.pr + "-";
+}
+
+// The owner is asked when a doubt is open and two reviewers raised one. The question names every doubt raised, not the
+// head or what is still open, so the answer holds until there is a new doubt.
 export function fitsQuestion(record: ReviewRecord) {
-  const { head, intent } = record.rounds.at(-1)!;
-  const target = record.repo + "#" + record.pr + "@" + head;
-  return ownerQuestion("land-fits-" + intent + "-" + target,
-    "Merge " + target + " although a reviewer says it does not fit what you approved? " +
-      misfits(record).map(item => item.name + ": " + item.fitsReason).join(" "),
+  const { raised, open } = doubts(record);
+  const count = new Set(raised.map(item => item.reviewer)).size;
+  if (!open.length || count < 2) return;
+  return ownerQuestion(fitsKey(record) + raised.map(item => item.id).join("-"),
+    "Merge " + record.repo + "#" + record.pr + " although " + count + " reviewers have said it does not fit what you approved? At least one of these doubts is still open. " +
+      raised.map(item => item.reviewer + ": " + item.breaks).join(" "),
     "Approve only if this is still the work you want.");
 }
 
