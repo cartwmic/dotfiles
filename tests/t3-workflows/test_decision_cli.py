@@ -1,18 +1,15 @@
 #!/usr/bin/env python3
-"""The three decision commands, black box, against a fake t3 (DECISION_T3_BIN): decision-answer, decision-open, coordinator-digest.
+"""The decision commands, black box, against a fake t3 (DECISION_T3_BIN): decision-answer, decision-open, decision-close and `change intent --ask`.
 
-Nothing sleeps: the timeout test blocks on a FIFO nobody writes to, and only --timeout ends the wait.
 Every test writes its log and state to a temp folder, never to the real ~/.local/state.
 
     python3 tests/t3-workflows/test_decision_cli.py
 """
-import fcntl
 import importlib.machinery
 import importlib.util
 import json
 import os
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
@@ -26,12 +23,8 @@ if str(SUPPORT) not in sys.path:
 import inproc  # noqa: E402
 import plan_record_fixture as fx  # noqa: E402
 
-sys.path.insert(0, str(REPO / "tests/fleet-view"))
-from sqlite_fixture import make_db  # noqa: E402
-
 ANSWER = REPO / "dot_local/bin/executable_decision-answer"
 OPEN = REPO / "dot_local/bin/executable_decision-open"
-DIGEST = REPO / "dot_local/bin/executable_coordinator-digest"
 CHANGE = REPO / "dot_local/bin/executable_change"
 _loader = importlib.machinery.SourceFileLoader("decision_open_under_test", str(OPEN))
 OPEN_MODULE = importlib.util.module_from_spec(importlib.util.spec_from_loader(_loader.name, _loader))
@@ -78,8 +71,7 @@ class Base(unittest.TestCase):
         self.log = self.tmp / "decision-cli.jsonl"
         self.calls = self.tmp / "t3-calls.jsonl"
         self.env = {k: v for k, v in os.environ.items()
-                    if k not in ("DECISION_T3_BIN", "T3CODE_CLI_PATH", "AGENT_COORDINATOR_THREAD_ID", "DECISION_CLI_LOG", "XDG_STATE_HOME")
-                    and not k.startswith("COORDINATOR_DIGEST_")}
+                    if k not in ("DECISION_T3_BIN", "T3CODE_CLI_PATH", "AGENT_COORDINATOR_THREAD_ID", "DECISION_CLI_LOG", "XDG_STATE_HOME")}
         self.env.update(DECISION_CLI_LOG=str(self.log), XDG_STATE_HOME=str(self.tmp / "state"), FAKE_T3_LOG=str(self.calls))
         self.t3 = self.fake_t3(FAKE_REPLY)
         self.env["DECISION_T3_BIN"] = str(self.t3)
@@ -136,17 +128,6 @@ class Answer(Base):
         self.assertNotIn("None", r.stdout)
         self.assertNotIn(" - :", r.stdout)
         self.assertEqual(self.last()["outcome"], "ok")
-
-    def test_exclude_run_drops_a_card_before_numbering_even_when_its_text_has_blank_lines(self):
-        other = json.loads(json.dumps(CARD))
-        other["runId"] = "run-2"
-        other["request"]["data"]["key"] = "k2"
-        other["request"]["data"]["decision"] = "Second?\n\nWith a blank line"
-        r = self.run_cmd(ANSWER, ["list", "--exclude-run", "run-1"], env=self.replies(json.dumps([CARD, other])))
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertNotIn("k1", r.stdout)
-        self.assertTrue(r.stdout.startswith("1. k2: Second?"), r.stdout[:80])
-        self.assertIn("runId: run-2", r.stdout)
 
     def test_list_says_nothing_is_open_for_an_empty_list(self):
         r = self.run_cmd(ANSWER, ["list"], env=self.replies("[]"))
@@ -277,6 +258,37 @@ class Open(Base):
         self.assertEqual(r.returncode, 0, r.stderr)
         default = Path(self.env["XDG_STATE_HOME"]) / "agent-ops" / "decision-cli.jsonl"
         self.assertEqual(len(default.read_text(encoding="utf-8").splitlines()), 1)
+
+    def refused_question(self, card, stdin=None):
+        before = len(self.t3_calls())
+        r = self.open(stdin=json.dumps(card) if stdin is None else stdin)
+        self.assertEqual((r.returncode, len(self.t3_calls()) - before, self.last()["outcome"], self.last()["exit"]), (64, 0, "refused-question", 64), r.stderr)
+        self.assertIn("decision-open --help", r.stderr)
+        return r
+
+    def test_a_card_with_no_recommendation_or_only_the_generic_one_is_refused_and_nothing_opens(self):
+        without = {k: v for k, v in PAYLOAD.items() if k != "recommendation"}
+        for card in (without, {**PAYLOAD, "recommendation": None}, {**PAYLOAD, "recommendation": "   "},
+                     {**PAYLOAD, "recommendation": "Check the numbered lines and exclusions against the original request."}):
+            with self.subTest(recommendation=card.get("recommendation", "missing")):
+                r = self.refused_question(card)
+                self.assertIn("the card has no recommendation", r.stderr)
+
+    def test_a_first_sentence_of_120_characters_opens_and_121_is_refused_and_the_length_is_said(self):
+        opened = self.replies(json.dumps({"id": "run-1", "status": "waiting", "endedAt": None}))
+        ok = "Merge " + "x" * 113 + "?"
+        long = "Merge " + "x" * 114 + "?"
+        self.assertEqual((len(ok), len(long)), (120, 121))
+        r = self.open(json.dumps({**PAYLOAD, "decision": ok}), env=opened)
+        self.assertEqual((r.returncode, self.last()["outcome"]), (0, "ok"), r.stderr)
+        r = self.refused_question({**PAYLOAD, "decision": long})
+        self.assertIn('the first sentence of "decision" is 121 characters; the limit is 120', r.stderr)
+
+    def test_only_the_first_sentence_of_decision_is_measured(self):
+        opened = self.replies(json.dumps({"id": "run-1", "status": "waiting", "endedAt": None}))
+        second = "Background: " + "word " * 60 + "end."
+        r = self.open(json.dumps({**PAYLOAD, "decision": "Merge PR 12? " + second}), env=opened)
+        self.assertEqual((r.returncode, self.last()["outcome"]), (0, "ok"), r.stderr)
 
     def match_stub(self, body):
         stub = self.tmp / "open-items-match"
@@ -458,7 +470,7 @@ class PlanRecordOnTheCard(Base):
     def test_a_record_that_passes_opens_the_card_with_its_summary(self):
         r = self.open(self.PLAN, real=True, planRecord=str(fx.record(self.tmp / "plan")))
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.sent(), {**self.PLAN, "recommendation": "approve (" + fx.SUMMARY + ")"}, "planRecord itself is not passed on")
+        self.assertEqual(self.sent(), {**self.PLAN, "recommendation": "approve. (" + fx.SUMMARY + ")"}, "planRecord itself is not passed on")
         check, = self.checks()
         self.assertEqual((check["outcome"], check["caller"]), ("ok", "decision-open:" + self.last()["id"]), "one id ties the card's row to the check's")
 
@@ -493,7 +505,7 @@ class PlanRecordOnTheCard(Base):
     def test_not_a_plan_opens_the_card_with_the_reason_on_it_and_in_the_log(self):
         r = self.open(self.PLAN, planRecord="not a plan: a report on last week")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.sent(), {**self.PLAN, "recommendation": "approve (Not a plan, so it has no plan record: a report on last week)"})
+        self.assertEqual(self.sent(), {**self.PLAN, "recommendation": "approve. (Not a plan, so it has no plan record: a report on last week)"})
         self.assertEqual(self.last()["plan_record"], "not a plan: a report on last week")
         self.assertEqual(self.checks(), [])
 
@@ -543,7 +555,7 @@ class PlanRecordOnTheCard(Base):
     def test_the_choice_words_do_not_matter_when_the_question_asks_for_a_plan(self):
         for choices in (["yes", "no"], [{"value": "start", "description": "Yes, start now"}, {"value": "revise"}], []):
             with self.subTest(choices=choices):
-                self.refused({**PAYLOAD, "decision": "Start implementing this plan?", "recommendation": "", "choices": choices, "links": []}, "planRecord")
+                self.refused({**PAYLOAD, "decision": "Start implementing this plan?", "recommendation": "Wait for the plan record.", "choices": choices, "links": []}, "planRecord")
 
     def test_a_checker_that_never_answers_opens_no_card(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -561,7 +573,7 @@ class PlanRecordOnTheCard(Base):
                                     {"decision": "Merge PR 12?", "choices": ["merge", "hold"], "links": [{**page, "label": "Plan"}]},
                                     {"choices": ["later"], "links": [page, "x"]})):
             with self.subTest(card=n):
-                card = {**PAYLOAD, "recommendation": "", **change}
+                card = {**PAYLOAD, "recommendation": "Open it.", **change}
                 r = self.open(card)
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertEqual(json.loads(self.t3_calls()[-1]["argv"][7]), card)
@@ -597,20 +609,54 @@ class PlanRecordOnTheCard(Base):
                 self.refused(card, '"not a plan: a purchase"')
                 r = self.open(card, planRecord="not a plan: a purchase")
                 self.assertEqual(r.returncode, 0, r.stderr)
-                self.assertEqual(self.sent()["recommendation"], "approve (Not a plan, so it has no plan record: a purchase)")
+                self.assertEqual(self.sent()["recommendation"], "approve. (Not a plan, so it has no plan record: a purchase)")
 
-    def request(self, design="design: reviewed plan-1", cards=(), **fields):
-        """Run `change intent --ask` on a request in its own folder, while `cards` are open: (the finished command, the file, its text before)."""
+    def request(self, design="design: reviewed plan-1", cards=(), ask=True, **fields):
+        """Run `change intent --ask` (or without --ask) on a request in its own folder, while `cards` are open: (the finished command, the file, its text before)."""
         self.fake_t3(DISPATCH)
         path = self.tmp / "request" / "intent.json"
         path.parent.mkdir(exist_ok=True)
         path.write_text(json.dumps({"repo": "octo/shop", "source": "message-1", "lines": ["1. Keep it small."], "exclusions": [], "plane": "Plane: SHOP-7", "design": design,
-                                    "exceptions": [], "examples": ["You open the shop page and it loads in one screen."], **fields}), encoding="utf-8")
+                                    "exceptions": [], "examples": ["You open the shop page and it loads in one screen."], "recommendation": self.ADVICE, **fields}), encoding="utf-8")
         before = path.read_text(encoding="utf-8")
         env = {**self.env, "FAKE_START": json.dumps({"runId": "card-1"}), "FAKE_QUESTIONS": json.dumps(list(cards)), "PATH": f"{self.tmp}{os.pathsep}{os.environ['PATH']}"}
-        return subprocess.run(["node", str(CHANGE), "intent", str(path), "--ask"], capture_output=True, text=True, env=env, timeout=120), path, before
+        return subprocess.run(["node", str(CHANGE), "intent", str(path), *(["--ask"] if ask else [])], capture_output=True, text=True, env=env, timeout=120), path, before
 
-    CHECK_LINES = "Check the numbered lines and exclusions against the original request."
+    ADVICE = "Yes: one revert undoes it"
+    OLD_ADVICE = "Check the numbered lines and exclusions against the original request."  # what every card said before a request had its own
+
+    def starts(self):
+        return [call["argv"] for call in self.t3_calls() if call["argv"][1] == "start"]
+
+    def test_a_request_with_no_recommendation_opens_no_card_and_the_message_says_what_to_add(self):
+        for given in (None, "", "  ", "Yes: it is small.\nOne revert undoes it.", 7):
+            with self.subTest(given=given):
+                r, path, before = self.request("design: skipped A revert undoes it.", recommendation=given)
+                self.assertEqual((r.returncode, self.starts()), (1, []), r.stdout)
+                self.assertIn('"recommendation": "Yes: the page gets shorter and one revert undoes it."', r.stderr)
+                self.assertEqual(path.read_text(encoding="utf-8"), before)
+
+    def test_a_first_sentence_of_line_1_of_120_characters_opens_and_121_is_refused(self):
+        for length, code, started in ((120, 0, 1), (121, 1, 0)):
+            with self.subTest(length=length):
+                self.calls.unlink(missing_ok=True)
+                sentence = "Keep " + "x" * (length - 6) + "."
+                r, _, _ = self.request("design: skipped A revert undoes it.", lines=["1. " + sentence + " " + "More words. " * 30, "2. " + "y" * 300])
+                self.assertEqual((r.returncode, len(self.starts())), (code, started), r.stderr)
+        self.assertIn("The first sentence of line 1 is 121 characters and the limit is 120.", r.stderr)
+
+    def test_a_card_that_is_already_open_stays_usable_with_what_it_was_opened_with(self):
+        """The same request text always gets the same card, so a card from before a request had its own recommendation is found again and nothing is refused."""
+        for line in ("1. Keep it small.", "1. Keep " + "x" * 200 + "."):
+            with self.subTest(line=line[:20]):
+                draft = {"design": "design: skipped A revert undoes it.", "lines": [line], "recommendation": None}
+                r, path, _ = self.request(ask=False, **draft)
+                self.assertEqual((r.returncode, self.t3_calls()), (0, []), r.stderr)
+                key = "land-intent-" + json.loads(path.read_text(encoding="utf-8"))["sha256"]
+                r, path, _ = self.request(cards=[{"runId": "card-7", "request": {"data": {"key": key, "recommendation": self.OLD_ADVICE}}}], **draft)
+                self.assertEqual((r.returncode, self.starts()), (0, []), r.stderr)
+                self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["card"], "card-7")
+                self.calls.unlink()
 
     def test_a_request_with_a_reviewed_design_shows_its_plan_record_on_the_card(self):
         record = fx.record(self.tmp / "plan")
@@ -620,7 +666,7 @@ class PlanRecordOnTheCard(Base):
                 self.calls.unlink(missing_ok=True)
                 r, path, _ = self.request(planRecord=given)
                 self.assertEqual(r.returncode, 0, r.stderr)
-                self.assertEqual(self.sent()["recommendation"], self.CHECK_LINES + " (" + fx.SUMMARY + ")")
+                self.assertEqual(self.sent()["recommendation"], self.ADVICE + ". (" + fx.SUMMARY + ")")
                 self.assertNotIn("planRecord", self.sent()["decision"], "the approved text is the request alone")
                 saved = json.loads(path.read_text(encoding="utf-8"))
                 self.assertEqual((saved["card"], saved["planRecord"]), ("card-1", given))
@@ -634,7 +680,7 @@ class PlanRecordOnTheCard(Base):
                             ({"planRecord": "gone.json"}, "the record cannot be read"), ({"planRecord": silent}, "no answer for owner message " + fx.MOVE)):
             with self.subTest(given=given):
                 r, path, before = self.request(**given)
-                self.assertEqual((r.returncode, self.t3_calls()), (1, []), r.stdout)
+                self.assertEqual((r.returncode, self.starts()), (1, []), r.stdout)
                 self.assertIn(said, r.stderr)
                 self.assertIn('Put "planRecord": "<path of the record>" in', r.stderr)
                 self.assertEqual(path.read_text(encoding="utf-8"), before)
@@ -656,195 +702,32 @@ class PlanRecordOnTheCard(Base):
         self.assertIn("t3 workflow withdraw --run card-1 --wait decision", r.stderr)
         self.assertEqual([call["argv"][1] for call in self.t3_calls()], ["questions"], "no card is asked for")
         self.assertEqual(path.read_text(encoding="utf-8"), before)
-        for again in ({"planRecord": first}, {"planRecord": second, "lines": ["1. Keep it small and quick."]}):
-            with self.subTest(again=again):
-                r, _, _ = self.request(cards=cards, **again)
-                self.assertEqual(r.returncode, 0, r.stderr)
+        old = {"runId": "card-1", "request": {"data": {**cards[2]["request"]["data"], "recommendation": self.OLD_ADVICE + cards[2]["request"]["data"]["recommendation"][len(self.ADVICE) + 1:]}}}
+        for name, again, cards_open, started in (("the first record", {"planRecord": first}, cards, 0), ("a card with the old text", {"planRecord": first}, [old], 0),
+                                                 ("another line", {"planRecord": second, "lines": ["1. Keep it small and quick."]}, cards, 1)):
+            with self.subTest(name):
+                self.calls.unlink()
+                r, _, _ = self.request(cards=cards_open, **again)
+                self.assertEqual((r.returncode, len(self.starts())), (0, started), r.stderr)
 
     def test_a_request_with_a_skipped_design_opens_as_before(self):
         r, _, _ = self.request("design: skipped A revert undoes it.")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual((self.sent()["recommendation"], self.checks()), (self.CHECK_LINES, []))
-
-
-class Digest(Base):
-    def digest(self, *args, env=None, real=False):
-        return self.run_cmd(DIGEST, ["--ask-coordinator", *args], env=env, real=real)
-
-    def setUp(self):
-        super().setUp()
-        self.env["AGENT_COORDINATOR_THREAD_ID"] = "coord-1"
-
-    def test_deterministic_default_calls_no_t3_and_is_quiet_on_zero_signal(self):
-        empty_db = self.tmp / "empty.sqlite"
-        make_db(empty_db).close()
-        state_md = self.tmp / "STATE.md"
-        state_md.write_text("# Coordinator State\n\nNone.\n", encoding="utf-8")
-        r = self.run_cmd(DIGEST, [], env={
-            "COORDINATOR_DIGEST_DB": str(empty_db),
-            "COORDINATOR_DIGEST_STATE_MD": str(state_md),
-            "COORDINATOR_DIGEST_COORDINATOR_DIR": str(self.tmp / "coord"),
-        }, real=True)
-        self.assertEqual((r.returncode, r.stdout), (0, "Nothing new since 24 hours ago.\n"), r.stderr)
-        self.assertEqual(self.t3_calls(), [])
-        self.assertEqual((self.last()["mode"], self.last()["outcome"]), ("deterministic", "ok"))
-
-    def test_it_sends_the_digest_request_to_the_coordinator_and_prints_the_reply(self):
-        r = self.digest(env=self.replies(json.dumps({"status": "completed", "reply": "FYI one\nFYI two\n"})), real=True)
-        self.assertEqual((r.returncode, r.stdout), (0, "FYI one\nFYI two\n"))
-        call = self.t3_calls()[0]
-        self.assertEqual(call["argv"], ["thread", "send", "--wait", "--json", "coord-1", "-"])
-        self.assertEqual(call["stdin"], "Digest please: your FYIs since 24 hours ago. Reply with one digest.\n")
-        self.assertEqual((self.last()["outcome"], self.last()["t3_reply"]), ("ok", "completed"))
-        self.assertNotIn("FYI one", self.log.read_text(encoding="utf-8"), "the log never holds the digest")
-
-    def test_the_log_says_which_thread_asked(self):
-        ok = self.replies(json.dumps({"status": "completed", "reply": "x"}))
-        self.digest(env=dict(ok, T3CODE_THREAD_ID="main-1"))
-        self.digest(env=dict(ok, T3CODE_THREAD_ID=None))
-        self.run_cmd(DIGEST, [], env={"T3CODE_THREAD_ID": "main-1"})  # the default mode, which asks nobody
-        self.assertEqual([(r["mode"], r["thread"]) for r in self.records()], [("llm", "main-1"), ("llm", None), ("deterministic", "main-1")])
-
-    def test_the_since_text_goes_into_the_request(self):
-        self.digest("--since", "yesterday 09:00", env=self.replies(json.dumps({"status": "completed", "reply": "x"})))
-        self.assertIn("since yesterday 09:00.", self.t3_calls()[0]["stdin"])
-
-    def test_the_thread_id_comes_from_the_state_file_when_the_env_has_none_or_a_bad_one(self):
-        state = self.tmp / "state" / "agent-ops"
-        state.mkdir(parents=True)
-        (state / "coordinator-thread-id").write_text("coord-file\n", encoding="utf-8")
-        ok = self.replies(json.dumps({"status": "completed", "reply": "x"}))
-        self.digest(env=dict(ok, AGENT_COORDINATOR_THREAD_ID=None))
-        self.digest(env=dict(ok, AGENT_COORDINATOR_THREAD_ID="bad id!"))
-        self.assertEqual([c["argv"][4] for c in self.t3_calls()], ["coord-file", "coord-file"])
-
-    def test_a_t3_that_cannot_start_exits_1(self):
-        r = self.digest(env={"DECISION_T3_BIN": str(self.tmp / "missing-t3")}, real=True)
-        self.assertEqual((r.returncode, self.last()["outcome"]), (1, "cli-error"))
-
-    def test_no_thread_id_at_all_exits_1_without_calling_t3(self):
-        r = self.digest(env={"AGENT_COORDINATOR_THREAD_ID": None})
-        self.assertEqual(r.returncode, 1)
-        self.assertEqual(self.last()["outcome"], "cli-error")
-        self.assertEqual(self.t3_calls(), [])
-
-    def test_a_bad_timeout_is_a_usage_error_64(self):
-        for value in ("abc", "0", "-3", "nan", "inf"):
-            with self.subTest(value=value):
-                r = self.digest("--timeout=" + value)
-                self.assertEqual(r.returncode, 64, r.stderr)
-                self.assertEqual(self.last()["outcome"], "usage-error")
-
-    def test_no_reply_is_an_error_1_and_nothing_is_printed_as_a_reply(self):
-        cases = [
-            self.replies(json.dumps({"status": "completed", "reply": ""})),
-            self.replies(json.dumps({"status": "completed", "reply": None})),
-            self.replies(json.dumps({"status": "needs_input", "reply": "half"})),
-            self.replies(json.dumps({"status": "completed", "reply": "x"}), code=1, stderr="thread failed"),
-            self.replies(json.dumps({"status": "completed", "reply": "x"}), code=2),
-            self.replies("not json"),
-        ]
-        for env in cases:
-            with self.subTest(env=env):
-                r = self.digest(env=env)
-                self.assertEqual((r.returncode, r.stdout), (1, ""))
-                self.assertIn("nothing was posted", r.stderr)
-                self.assertEqual((self.last()["outcome"], self.last()["error"]), ("cli-error", "the Coordinator gave no reply; nothing was posted."))
-
-    def test_a_coordinator_that_never_answers_times_out_with_124_and_t3_group_is_killed(self):
-        # t3 starts a child that holds its stdout and stderr open, then both block reading a FIFO nobody writes to.
-        # Only --timeout ends the wait; the whole process group is killed, so the command returns promptly with 124.
-        fifo = self.tmp / "never-written.fifo"
-        os.mkfifo(fifo)
-        try:
-            child_code = "open(%r).read()" % str(fifo)
-            self.fake_t3("import subprocess\nsubprocess.Popen([sys.executable, '-c', %r])\nopen(%r).read()\n" % (child_code, str(fifo)))
-            r = self.digest("--timeout", "0.5", real=True)
-        finally:
-            fifo.unlink()
-        self.assertEqual(r.returncode, 124, r.stderr)
-        self.assertEqual(r.stderr.strip(), "Coordinator did not answer; nothing was posted.")
-        self.assertEqual(self.last()["error"], "Coordinator did not answer; nothing was posted.")
-        self.assertEqual((self.last()["outcome"], self.last()["exit"]), ("timeout", 124))
-
-    def test_a_grandchild_that_left_the_group_cannot_hold_the_digest_past_the_timeout(self):
-        # t3 forks a grandchild and puts it in its own session (os.setsid), so the group kill does not reach it. The grandchild takes an
-        # exclusive fcntl.flock on lock_file, writes its pid to pid_file, and signals readiness by closing a sync pipe. Then it blocks on
-        # a FIFO nobody writes to, with a 60-second alarm as a backstop. The test runs coordinator-digest --timeout 5, then probes
-        # lock_file with LOCK_EX | LOCK_NB before cleanup: a held lock means the grandchild was still alive when the command returned.
-        # The test kills the grandchild by pid in finally.
-        fifo = self.tmp / "escaped-never-written.fifo"
-        pid_file = self.tmp / "grandchild.pid"
-        pid_tmp = self.tmp / "grandchild.pid.tmp"
-        lock_file = self.tmp / "grandchild.lock"
-        os.mkfifo(fifo)
-        grandchild_pid = None
-        pid_present = False
-        alive = False
-        fake_body = "\n".join([
-            "import fcntl, signal",
-            "r_fd, w_fd = os.pipe()",
-            "pid = os.fork()",
-            "if pid == 0:",
-            "    os.close(r_fd)",
-            "    os.setsid()",
-            "    signal.alarm(60)",
-            f"    lock_fd = os.open({str(lock_file)!r}, os.O_CREAT | os.O_WRONLY, 0o600)",
-            "    fcntl.flock(lock_fd, fcntl.LOCK_EX)",
-            f"    with open({str(pid_tmp)!r}, 'w', encoding='utf-8') as f: f.write(str(os.getpid()))",
-            f"    os.replace({str(pid_tmp)!r}, {str(pid_file)!r})",
-            "    os.close(w_fd)",
-            f"    open({str(fifo)!r}).read()",
-            "    os._exit(0)",
-            "os.close(w_fd)",
-            "os.read(r_fd, 1)",
-            "os.close(r_fd)",
-            f"open({str(fifo)!r}).read()",
-            "",
-        ])
-        try:
-            self.fake_t3(fake_body)
-            r = self.digest("--timeout", "5", real=True)
-            pid_present = pid_file.exists()
-            if pid_present:
-                grandchild_pid = int(pid_file.read_text(encoding="utf-8"))
-                with open(lock_file, "r+b") as lock_handle:
-                    try:
-                        fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        alive = False
-                    except BlockingIOError:
-                        alive = True
-        finally:
-            fifo.unlink()
-            if grandchild_pid is None and pid_file.exists():
-                grandchild_pid = int(pid_file.read_text(encoding="utf-8"))
-            if grandchild_pid is not None:
-                try:
-                    os.kill(grandchild_pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass  # the 60-second safety alarm already ended it
-        self.assertEqual(r.returncode, 124, r.stderr)
-        self.assertTrue(pid_present, "grandchild never started before --timeout")
-        # Returning at --timeout leaves the grandchild blocked on the FIFO while it holds LOCK_EX, so the probe gets BlockingIOError
-        # (alive). Had the command waited for the grandchild, its 60-second alarm would have ended it, and the kernel releases its flock
-        # on exit even if it is an unreaped zombie, so the probe would get the lock (not alive).
-        self.assertTrue(alive, "grandchild already exited; coordinator-digest did not return at --timeout")
-        self.assertEqual((self.last()["outcome"], self.last()["exit"]), ("timeout", 124))
+        self.assertEqual((self.sent()["recommendation"], self.checks()), (self.ADVICE, []))
 
 
 class Logging(Base):
     def test_every_call_writes_one_line_with_an_id_and_the_fields(self):
         self.run_cmd(ANSWER, ["list"], env=self.replies("[]"))
         self.run_cmd(OPEN, stdin="not json")
-        self.run_cmd(DIGEST, ["--timeout", "abc"])
         self.run_cmd(ANSWER, ["send", "--run", "run-1"])
         recs = self.records()
-        self.assertEqual(len(recs), 4)
-        self.assertEqual(len({r["id"] for r in recs}), 4, "one id per call")
+        self.assertEqual(len(recs), 3)
+        self.assertEqual(len({r["id"] for r in recs}), 3, "one id per call")
         for rec in recs:
             self.assertTrue({"id", "ts", "cmd", "action", "key", "run_id", "wait", "signal_id", "choice", "has_reason", "t3_exit",
                              "t3_reply", "outcome", "exit", "duration_ms"} <= set(rec), rec)
-        self.assertEqual([r["outcome"] for r in recs], ["empty", "usage-error", "usage-error", "usage-error"])
+        self.assertEqual([r["outcome"] for r in recs], ["empty", "usage-error", "usage-error"])
 
 
 # gate-mover run B, step B5: decision-open supersedes and decision-close closes cards by item. A fake t3 that answers each subcommand
@@ -1042,13 +925,13 @@ class DecisionCloseProfile(unittest.TestCase):
 
 
 class WorkMacBoundary(unittest.TestCase):
-    def test_the_three_commands_are_personal_only(self):
+    def test_the_two_commands_are_personal_only(self):
         sys.path.insert(0, str(REPO / "tests/profiles"))
         import test_coverage
 
         personal = test_coverage.managed("personal")
         work = test_coverage.managed("axon-work-computer")
-        for path in (".local/bin/decision-answer", ".local/bin/decision-open", ".local/bin/coordinator-digest"):
+        for path in (".local/bin/decision-answer", ".local/bin/decision-open"):
             self.assertIn(path, personal)
             self.assertNotIn(path, work)
 

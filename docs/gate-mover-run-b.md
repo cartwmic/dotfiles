@@ -11,7 +11,7 @@ Plan: the reliability root fix (umbrella cartwmic/dotfiles#1753). This change bu
 | B5 one card per item | `decision-open` withdraws the other open cards with the same `item`; `decision-close ITEM --reason R` withdraws the open cards for an item. A card with no `item` supersedes nothing. | `git revert` |
 | Switch | `STEWARD_WATCHDOG_GATES`: on when unset or empty, off only when exactly `0` (process env or `watchdog.env`). Nothing reads it yet. | n/a (inert) |
 
-`fleet-view --gate-measures` counts the rows these write (`workflow_rows_24h`) and reports `needs_you_dupes`.
+`fleet-view --gate-measures` counts the rows these write (`workflow_rows_24h`) and reports `needs_you_dupes`. Its row in `fleet.jsonl` has action `gate-measures`; the owner's check-in logs no gate counts.
 
 ## What is NOT built
 

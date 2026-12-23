@@ -12,5 +12,5 @@ TimeoutStartSec=570
 WorkingDirectory=%h
 # Same PATH as main-audit: a user service has no shell PATH.
 Environment=PATH={{ $home }}/.local/share/gh-wrapper/bin:{{ $home }}/.local/share/op-shim:{{ $home }}/.local/share/mise/shims:{{ $home }}/.local/bin:/usr/local/bin:/usr/bin:/bin
-# The script always ends with 0 when it could look. When it is gone, its copy in the dotfiles folder looks, so its own loss is told too.
-ExecStart=/bin/sh -c '/usr/bin/python3 -I -X pycache_prefix=/var/empty %h/.local/share/agent-harness/hooks/check_files_watch.py || exec /usr/bin/python3 -I -X pycache_prefix=/var/empty %h/.local/share/chezmoi/dot_local/share/agent-harness/hooks/check_files_watch.py'
+# The script always ends with 0 when it could look. When it is gone or empty, its copy in the dotfiles folder looks, so its own loss is told too.
+ExecStart=/bin/sh -c 'test -s %h/.local/share/agent-harness/hooks/check_files_watch.py && /usr/bin/python3 -I -X pycache_prefix=/var/empty %h/.local/share/agent-harness/hooks/check_files_watch.py || exec /usr/bin/python3 -I -X pycache_prefix=/var/empty %h/.local/share/chezmoi/dot_local/share/agent-harness/hooks/check_files_watch.py'

@@ -350,7 +350,7 @@ def read_process(where, now, lines=file_lines, made=file_time):
 
 
 def shared_reader():
-    """fleet_sources.py, which also counts land's results for fleet-view and the daily digest."""
+    """fleet_sources.py, which also reads land's results for fleet-view."""
     if str(READER_DIR) not in sys.path:
         sys.path.append(str(READER_DIR))
     import fleet_sources
