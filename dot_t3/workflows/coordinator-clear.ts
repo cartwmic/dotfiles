@@ -4,7 +4,7 @@
 // is at most 60 lines, and that no other turn started after it; (3) sends a fresh-context turn to the same thread (`t3_thread_send` with `freshContext: true`, from a Haiku builder helper,
 // because the `t3` command line has no such flag); (4) checks in code that the fresh turn landed AND that T3 recorded it as fresh (`freshContext = 1` in the run's payload); then logs one row.
 // Any failed check logs `coordinator-clear-skipped` with the reason and stops. Nothing clears without a fresh note.
-// Unsent notices for the owner survive the rewrite. Before (1) they are saved in STATE.md.unsent, except those a digest in Main has shown in a turn that ended normally. Before (3) any that the new note lost are put back.
+// Unsent notices for the owner survive the rewrite. Before (1) they are saved in STATE.md.unsent, except each one that Main has shown the owner (`fleet-view --more notes`) in a turn that ended normally. Before (3) any that the new note lost are put back.
 // STATE.md.unsent is deleted only when STATE.md holds every notice in it. Until then the next run keeps them. A run that saves or checks notices writes a `notice-check` row; its `unsettled` counts the notices that still wait in that file.
 //
 // Mechanism is in code: the approval, the env switch, the model, the waits, the checks, the verification and the logging. The helper only sends the one message.
@@ -14,6 +14,7 @@
 // A scratch run (payload `allowScratchWhenDisabled: true` with a thread and a state file that are not the real ones) still runs while the switch is off; the real Coordinator never can.
 //
 // Written so tests/t3-workflows/ts_loader.js can load it: every helper the tests call is `export function`, and the imports are the workflow_clients and seats helpers it needs.
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -126,14 +127,14 @@ export function mtimeOf(filePath: string): number {
 
 // ---- the unsent notices ----
 
-const NoticesS = Schema.Struct({ ok: Schema.Boolean, brief: Schema.String, status: Schema.Literals(["none", "digest-asked", "no-digest"]), keep: Schema.Array(Schema.String) });
+const NoticesS = Schema.Struct({ ok: Schema.Boolean, brief: Schema.String, status: Schema.String, keep: Schema.Array(Schema.String) });
 
 const UNSENT_HEADING = /^##\s+Unsent\s+FYIs\b/i;
 const HEADING = /^##?\s/;
 const BULLET = /^\s*(?:[-*+]|\d+[.)])\s+/;
 const saysNone = (line: string): boolean => /^(?:none|nothing|n\/a)\.*$/i.test(line.replace(BULLET, "").trim());
 
-// The entries of the note's `## Unsent FYIs` section, one line each: bullets, numbered items, or lines with no bullet. An indented line continues the entry above it. The Coordinator usually adds words to that heading, such as "(for next digest)".
+// The entries of the note's `## Unsent FYIs` section, one line each: bullets, numbered items, or lines with no bullet. An indented line continues the entry above it. The Coordinator usually adds words to that heading, such as "(since 06:16Z)".
 export function parseUnsentFyis(note: string): string[] {
   const entries: string[] = [];
   let inside = false;
@@ -181,33 +182,40 @@ function replaceFile(filePath: string, text: string): void {
 // One turn of a thread as T3 records it. `to` is "" while it runs.
 export type Turn = { status: string; from: string; to: string };
 
-// Main tells the owner the notices when it runs coordinator-digest. The tool logs its caller's thread, its start in whole seconds, and `ok` once it has printed a digest, which is before Main replies.
-// So a digest counts only when it started after `noteMs` (when the note was last written: an earlier one says nothing about what the note holds now) and in a turn that T3 recorded as completed, not one that still runs, was stopped or failed.
-export function digestShown(rows: ReadonlyArray<Record<string, unknown>>, turns: readonly Turn[], mainThread: string, noteMs: number): boolean {
-  return rows.some((row) => {
-    const ms = Date.parse(String(row.ts));
-    if (row.cmd !== "coordinator-digest" || row.outcome !== "ok" || row.thread !== mainThread || !(ms >= noteMs)) return false;
-    return turns.some((turn) => turn.status === "completed" && Date.parse(turn.from) < ms + 1000 && Date.parse(turn.to) >= ms);
-  });
+// The id fleet-view logs for a notice: a hash of its words, so spacing and line breaks do not matter. fleet_sources.py makes the same one (fyi_id).
+export function noticeId(text: string): string {
+  return createHash("sha256").update(text.trim().replace(/\s+/g, " ")).digest("hex").slice(0, 8);
 }
 
-// The thread's turns that ended after `sinceMs`. None when T3's record cannot be read, so that no digest counts and every notice is kept.
+// The ids of the notices Main has shown the owner. `fleet-view --more notes` logs its caller's thread, its start in whole seconds and the id of each notice it printed, which is before Main replies.
+// So a row counts only when it started after `noteMs` (when the note was last written) and in a turn that T3 recorded as completed, not one that still runs, was stopped or failed. A row with no ids shows nothing: the check-in only counts notices.
+export function shownNoticeIds(rows: ReadonlyArray<Record<string, unknown>>, turns: readonly Turn[], mainThread: string, noteMs: number): Set<unknown> {
+  return new Set(rows.flatMap((row) => {
+    const ms = Date.parse(String(row.utc));
+    if (row.action !== "more" || row.name !== "notes" || row.outcome !== "ok" || row.thread !== mainThread || !Array.isArray(row.notes) || !(ms >= noteMs)) return [];
+    return turns.some((turn) => turn.status === "completed" && Date.parse(turn.from) < ms + 1000 && Date.parse(turn.to) >= ms) ? row.notes : [];
+  }));
+}
+
+// The thread's turns that ended after `sinceMs`. None when T3's record cannot be read, so that no row counts and every notice is kept.
 export function turnsSince(threadId: string, sinceMs: number): Promise<Turn[]> {
   return queryT3(`SELECT status, requested_at, completed_at FROM orchestration_v2_projection_runs WHERE thread_id = '${threadId}' AND completed_at >= '${new Date(sinceMs).toISOString()}';`)
     .then((out) => out.split("\n").map((line) => line.split("|")).filter((cells) => cells.length === 3).map(([status, from, to]) => ({ status, from, to })));
 }
 
-// Saves the notices the new note must hold: those an earlier run could not settle, and those in STATE.md now, unless a digest showed them.
-export function saveNotices(statePath: string, mainThread: string = MAIN_THREAD_ID): Promise<{ status: typeof NoticesS.Type["status"]; keep: string[]; shown: string[] }> {
+// Saves the notices the new note must hold: those an earlier run could not settle and those in STATE.md now, without each one Main has shown. A notice that fleet-view read in other words has another id, so it is kept.
+export function saveNotices(statePath: string, mainThread: string = MAIN_THREAD_ID): Promise<{ status: string; keep: string[]; shown: string[] }> {
   const noteMs = mtimeOf(statePath);
-  const digests = process.env.DECISION_CLI_LOG || path.join(path.dirname(workflowLogPath()), "decision-cli.jsonl");
+  const log = process.env.FLEET_VIEW_LOG || path.join(path.dirname(workflowLogPath()), "fleet.jsonl");
   return turnsSince(mainThread, noteMs).then((turns) => {
     const saved = savedNoticesPath(statePath);
-    const now = parseUnsentFyis(readIfThere(statePath));
-    const status = !now.length ? "none" : digestShown(readRows(digests), turns, mainThread, noteMs) ? "digest-asked" : "no-digest";
-    const keep = [...new Set([...parseUnsentFyis(readIfThere(saved)), ...(status === "no-digest" ? now : [])])];
+    const all = [...new Set([...parseUnsentFyis(readIfThere(saved)), ...parseUnsentFyis(readIfThere(statePath))])];
+    const ids = shownNoticeIds(readRows(log), turns, mainThread, noteMs);
+    const keep = all.filter((text) => !ids.has(noticeId(text)));
     if (keep.length) replaceFile(saved, addNotices("", keep));
-    return { status, keep, shown: now.filter((text) => !keep.includes(text)) };
+    else fs.rmSync(saved, { force: true });
+    const status = !all.length ? "none" : !keep.length ? "all-shown" : keep.length < all.length ? "some-shown" : "none-shown";
+    return { status, keep, shown: all.filter((text) => !keep.includes(text)) };
   });
 }
 
@@ -346,10 +354,10 @@ export function buildUpdateBrief(statePath: string, runKey: string, keep: readon
     `Write ${statePath} in one Bash call, atomically: cat <<'STATE_EOF' > ${shQuote(tmp)} && mv ${shQuote(tmp)} ${shQuote(statePath)}`,
     `then the note, then STATE_EOF on its own line. The note is at most ${MAX_STATE_LINES} lines and holds only what T3 does not:`,
     "1. standing instructions Michael gave you in chat;",
-    "2. unsent FYIs, as bullets under `## Unsent FYIs`. Drop one only when a digest that Main asked for has shown it;",
-    ...(keep.length ? ["No digest that Main asked for is known to have shown these, so copy each one word for word; the workflow puts back any that is missing:", ...keep.map((text) => `- ${text}`)] : []),
-    // The digest does not go through the Coordinator, so nobody else tells it what was shown.
-    ...(shown.length ? ["A digest that Main asked for has shown these, so drop them:", ...shown.map((text) => `- ${text}`)] : []),
+    "2. unsent FYIs, as bullets under `## Unsent FYIs`. Drop one only when Main has shown it to the owner (`fleet-view --more notes`);",
+    ...(keep.length ? ["Main is not known to have shown these, so copy each one word for word; the workflow puts back any that is missing:", ...keep.map((text) => `- ${text}`)] : []),
+    // Main shows them without the Coordinator, so nobody else tells it what was shown.
+    ...(shown.length ? ["Main has shown the owner these, so drop them:", ...shown.map((text) => `- ${text}`)] : []),
     "3. conversations in flight.",
     "No open items: those live in open-items.json and in T3. If all three sections are empty, write `# Coordinator State` and `None.`, never a blank file.",
     "Then reply with one line: `STATE updated: <line count> lines`.",
@@ -493,7 +501,7 @@ workflow(
         ({ status, keep, shown }) => ({ ok: true, brief: buildUpdateBrief(statePath, runKey, keep, shown), status, keep }),
         (err) => {
           recordSkip(threadId, "notices-not-saved", { detail: errorLine(err) });
-          return { ok: false, brief: "", status: "none" as const, keep: [] as string[] };
+          return { ok: false, brief: "", status: "none", keep: [] as string[] };
         },
       ));
     }));

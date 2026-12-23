@@ -31,6 +31,16 @@ the field existed keeps its hash. `change intent` refuses a new or edited
 intent without it. `change brief` prints the examples first, and
 `change review` shows them to each reviewer.
 
+`--ask` also needs `recommendation`: one plain sentence that tells the owner
+what you advise and why, for example "Yes: the page gets shorter and one
+revert undoes it." The owner's check-in shows a request as the first sentence
+of line 1 and this recommendation, so `--ask` also refuses a line 1 whose
+first sentence is over 120 characters. When the owner's own words start with a
+longer one, put a short sentence in front of them. The field is not hashed, so
+it changes no intent that is already approved, and only `--ask` reads it. A
+card that is already open for the same request text stays as it is, with or
+without the field.
+
 A request with `design: reviewed <id>` asks the owner to approve a plan, so
 `--ask` also needs `planRecord`: the path of a plan record, from the intent
 file's folder, that `plan-record check` passes. Without one that passes, no
@@ -59,6 +69,13 @@ reviewer's requested model against the seat and its executed model against
 the completed T3 provider turn. A missing execution record blocks review.
 The owner and reviewer check fidelity to the original request and any
 undeclared exceptions.
+
+The brief also asks for one line in the PR body that the owner's check-in
+shows after the merge: `New for you: <one plain sentence>`, or `New for you:
+nothing new`. The sentence has at most 120 characters and says what the owner
+gets from the change, as a fact, with no ids, paths or code. Write what the
+change gives, not "you can now", because merged is not installed. Nothing
+refuses or stops a PR without the line; fleet-view only counts it.
 
 ## Closing out
 
