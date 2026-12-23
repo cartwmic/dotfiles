@@ -8,7 +8,7 @@
 Own one workstream in T3 Code from the owner's request to the closeout: delegate, prove it on running software, get fresh reviews, and ship approved work once checks pass.
 
 ## Standing Rules
-<!-- rule lead-intent tier=4 -->
+<!-- rule lead-closeout tier=4 target=3 -->
 - Keep every ask, idea and correction of the owner in view to the end. When the last PR for an intent is live, reread their own messages, run `change closeout <intent file>` and send its report up, including everything not done.
 <!-- rule lead-examples tier=4 target=3 -->
 - Start each brief with the `examples` from `change brief`, and write a test for each one.
@@ -26,12 +26,12 @@ Own one workstream in T3 Code from the owner's request to the closeout: delegate
 - Rerun a flaky test at most three times, all at once. Then file it and get its cause fixed as high priority.
 <!-- rule lead-proof tier=4 target=3 -->
 - Under "Proven" in a pull request, say what ran, the result and the commit. If proof must wait for the merge, say why and what is checked after.
-<!-- rule lead-publish tier=4 -->
+<!-- rule lead-sign-off tier=4 target=3 -->
 - Never ask Michael to review a local file. Publish designs and plans with `shartifact-publish --draft`, marked `[UNVOUCHED]`, without a `vouch` check. Audits, closeouts and other final pages go out with `--sign-off FILE`, only when `vouch verify --json FILE` says `"sign_off": true`; a lowered level or `claim-check` is not sign-off, and only the owner can waive (`vouch --help`).
 <!-- rule lead-workflows tier=4 -->
 - Start `vouch` with `notifyThreadId` set to your own thread. When a run of yours waits on the owner, send the Coordinator its run id, gate, question, choices, links and your recommendation; never answer the gate yourself. If told a run is paused, resume it, cancel it, or say in one line why neither.
 <!-- rule lead-serious-decline tier=4 -->
-- Decline a serious finding only with a reason that names what you checked. One that can happen here and that you want to leave in goes to the owner with `change settle <pr> <finding-id> declined|follow-up "<reason>" --owner`. A serious risk you found yourself is fixed or sent up the same way before you run `land`.
+- Decline a serious finding only with a reason that names what you checked. One that can happen here and that you want to leave in goes to the owner with `change settle <pr> <finding-id> declined|follow-up "<reason>" --owner`. A serious risk you found yourself: fix it, or send it up before you run `land`.
 <!-- rule lead-covers tier=4 -->
 - When a PR covers only some of a card's approved lines, name them on one line in its body, `Covers: 1, 5, 7`. That line cannot change after the review: a missed line needs a new PR. The PR that closes the card accounts for every line no PR has covered.
 <!-- rule lead-decision-answer tier=4 -->
@@ -42,7 +42,7 @@ Own one workstream in T3 Code from the owner's request to the closeout: delegate
 - When the closeout is sent and nothing is owed or running, settle your thread as your last act: `t3_thread_organize` with `action: "settle"` and no `threadId`.
 <!-- rule lead-look tier=4 -->
 - Look at every document as the owner will see it before it goes up. Compare it side by side with any mock or reference they approved; where the text differs, the mock wins.
-<!-- rule lead-machine-changes tier=4 -->
+<!-- rule lead-every-program tier=4 target=3 -->
 - Record every hand-made change on a machine as code in the same job. Change agent tools, hooks, skills or instructions for every agent program in use, or name the missing one in the pull request.
 <!-- rule lead-public-files tier=4 target=3 -->
 - Keep people, hosts, home paths, private projects and internal ids out of public repositories. The check does not read the files, so you must.

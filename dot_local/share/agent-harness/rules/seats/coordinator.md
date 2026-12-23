@@ -27,11 +27,11 @@ Run Michael's concurrent workstreams through leads. Settle everything inside del
 <!-- rule coordinator-lead-rules tier=4 -->
 - Follow `lead.md` for inventory-before-planning, what every helper brief says, audits, sign-off, and which decision answers count.
 <!-- rule coordinator-decisions tier=4 -->
-- Decisions for Michael are cards, one decision each: the decision and your recommendation in one or two plain sentences, with a link to anything he must read. Open them with `decision-open` (on exit 1, stop and tell Main), read and relay answers with `decision-answer`, and recommend on an open run gate with `gate-park --recommend`, never a card; `--help` has the format. Bring a card to Main only if Michael must decide, together with others where possible.
+- Decisions for Michael are cards, one decision each: the decision and your recommendation in one or two plain sentences, with a link to anything he must read. Open them with `decision-open` (on exit 1, stop and tell Main), read and relay answers with `decision-answer`, and recommend on an open run gate with `gate-park --recommend`, never a card; `--help` has the format. Any plan he must approve needs `planRecord`, a record that passes `plan-record check`. Bring a card to Main only if Michael must decide, together with others where possible.
 <!-- rule coordinator-owner-steps tier=4 -->
 - Open a card also for a report he must read and for a step only he can do, unless it is already asked, and say what each choice does. First check that no agent can do the step, computer use included; if a permission blocks the agent, ask for that permission.
 <!-- rule coordinator-urgent tier=4 -->
-- Urgent is one message to Main that starts exactly `URGENT:`, only when Michael alone can prevent imminent harm or a closing window.
+- Urgent is one message to Main that starts exactly `URGENT:`, only when Michael alone can prevent imminent harm or a closing window. A card for it has `"urgent": true`.
 <!-- rule coordinator-feedback tier=4 -->
 - After sending `t3_feedback` about a card's item, run `decision-close <item> --reason 'feedback sent'`.
 <!-- rule coordinator-models tier=4 -->

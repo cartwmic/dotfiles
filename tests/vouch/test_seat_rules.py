@@ -111,7 +111,7 @@ class SeatRules(unittest.TestCase):
             self.assertIn(path, block + "\n", f"{path.strip()} must be in the personal-only ignore block")
 
     def test_the_coordinator_points_to_decision_clis_and_avoids_duplicating_lead_rules(self):
-        self.need("coordinator", ("decision-open", "decision-answer", "gate-park --recommend", "--help", "`URGENT:`", "on exit 1, stop and tell Main", "Follow `lead.md` for", "which decision answers count"))
+        self.need("coordinator", ("decision-open", "decision-answer", "gate-park --recommend", "--help", "`URGENT:`", "on exit 1, stop and tell Main", "Any plan he must approve needs `planRecord`", '"urgent": true', "Follow `lead.md` for", "which decision answers count"))
         for gone in ("coordinator ask open", "t3 workflow store list", "DECISION_INPUT_END", "DECISION_NOTE_END", "<short-name>-<yyyymmdd>-<n>"):
             self.assertNotIn(gone, rules("coordinator"), "CLI heredoc manuals belong in --help, not duplicated in coordinator.md")
         for seat in ("lead", "reviewer", "computer"):
@@ -152,11 +152,15 @@ class SeatRules(unittest.TestCase):
         ))
 
     def test_main_leaves_leads_to_the_coordinator_and_keeps_false_alarms_and_quiet_wakes_from_the_owner(self):
-        self.need("main", ("Do not start leads yourself.", "Settle a false alarm yourself", "end the turn without a message to him"))
+        self.need("main", (
+            "- Send new lead work to the Coordinator, who starts the leads and takes their reports. Do not start leads yourself.\n",
+            "- Settle a false alarm yourself and have its cause fixed; do not bring it to Michael.\n",
+            "- When a wake brings nothing Michael needs to know or decide, end the turn without a message to him.",
+        ))
 
     def test_decision_open_explains_what_the_coordinator_brief_leaves_to_it(self):
         help_text = subprocess.run([sys.executable, "-B", str(REPO / "dot_local/bin/executable_decision-open"), "--help"], capture_output=True, text=True, check=True, timeout=30).stdout
-        for words in ('copy its Item: line into "item"', '"urgent":false', "fail closed; stop and tell Main", '"planRecord"', "inbox off"):
+        for words in ('copy its Item: line into "item"', '"urgent":false', "fail closed; stop and tell Main", '"planRecord"', "inbox off"):  # it misses a plan the card never calls one, so the brief keeps that rule too
             self.assertIn(words, help_text)
 
 
