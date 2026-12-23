@@ -46,6 +46,11 @@ def main():
                 if k not in g or k not in w:
                     print("GOLDEN DIFF %s %s #%d: %s" % (fam, k[0], k[1], "missing from the capture" if k not in g else "not in the golden"))
                     continue
+                listed, changed = ({f[0] for f in r[k].get("files") or []} for r in (w, g))
+                for path in sorted(listed - changed):
+                    print("The record lists a file this run did not change: %s. Record it again with `scripts/golden-effects.py`." % path)
+                for path in sorted(changed - listed):
+                    print("This run changed a file the record does not list: %s." % path)
                 for field in sorted(set(w[k]) | set(g[k])):
                     if w[k].get(field) != g[k].get(field) and isinstance(w[k].get(field), list) and isinstance(g[k].get(field), list):
                         a, b = w[k][field], g[k][field]

@@ -345,7 +345,7 @@ jobs:
       # scripts/mise-tests-par.py --work-mac-golden N < tests/golden-effects/work-mac.jsonl > <folder>/work-mac.pass-N.jsonl
       # Run `python3 scripts/golden-effects.py merge <folder> tests/golden-effects`,
       # then read the diff of tests/golden-effects before committing it: every changed record is a changed effect.
-      - name: work-profile scripts, golden effects (outputs, commands and files of every run equal tests/golden-effects)
+      - name: work-profile scripts, golden effects (outputs, commands and changed files of every run equal tests/golden-effects)
         if: ${{ !cancelled() && matrix.shard != 3 }}
         env:
           SHARD: ${{ matrix.shard }}

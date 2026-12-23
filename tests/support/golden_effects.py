@@ -3,9 +3,10 @@ dot_t3/private_userdata/modify_private_settings.json.tmpl.
 
 With GOLDEN_EFFECTS_DIR set, every run of one of them that a test makes is recorded, one JSON line per run: the test id, the run's
 place in that test, its arguments and stdin, exit code, stdout and stderr, every git command it ran (argv, through a logging shim
-first on PATH), and every file under the run's scratch root afterwards (path, mode, content; the work-mac stubs already log the
-chezmoi and launchctl calls there). Paths, clock times and commit ids are normalised, so two runs of the same tree record the same
-bytes. scripts/golden-effects.py compares a capture with the locked golden: a change that makes either script cheaper must leave
+first on PATH), and every file under the run's scratch root that the run itself added, changed or removed (path, mode, content; the
+work-mac stubs already log the chezmoi and launchctl calls there). A file that a test only put in place before the run is not listed, so
+an edit to a file that the tests copy changes no record unless it changes a result. Paths, clock times and commit ids are normalised, so
+two runs of the same tree record the same bytes. scripts/golden-effects.py compares a capture with the locked golden: a change that makes either script cheaper must leave
 every record byte for byte as it was. Without GOLDEN_EFFECTS_DIR nothing changes.
 """
 import hashlib
@@ -79,32 +80,43 @@ def _text(b):
     return b
 
 
-def _files(root, roots, ids):
-    out = []
+def _state(root):
+    """{path under root: (mode, bytes)} of every file, link and empty directory. Git's own folders and the logging shim are left out."""
+    out = {}
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if d != ".git" and not d.endswith(".git") and d != "golden-shim")
-        for name in sorted(filenames) + sorted(d for d in os.listdir(dirpath) if os.path.islink(os.path.join(dirpath, d)) and os.path.isdir(os.path.join(dirpath, d))):
-            p = os.path.join(dirpath, name)
-            rel = _norm(os.path.relpath(p, root), roots, ids)
-            st = os.lstat(p)
-            if stat.S_ISLNK(st.st_mode):
-                out.append([rel, "link", _norm(os.readlink(p), roots, ids)])
-                continue
-            if name == "chezmoistate.boltdb":  # chezmoi's own state (binary, holds times): its presence and mode only
-                out.append([rel, oct(st.st_mode & 0o777), "<chezmoi state>"])
-                continue
-            data = Path(p).read_bytes()
-            body = _text(data)
-            body = _norm(body, roots, ids)
-            if len(body) > 256:  # a big file is kept as the hash of its normalised text
-                body = "<sha256 %s>" % hashlib.sha256(body.encode()).hexdigest()
-            out.append([rel, oct(st.st_mode & 0o777), body])
-    for dirpath, dirnames, _ in os.walk(root):
         dirnames[:] = [d for d in dirnames if d != ".git" and not d.endswith(".git") and d != "golden-shim"]
-        for d in dirnames:
-            p = os.path.join(dirpath, d)
-            if not os.listdir(p):
-                out.append([_norm(os.path.relpath(p, root), roots, ids) + "/", "dir", ""])
+        for name in filenames + [d for d in dirnames if os.path.islink(os.path.join(dirpath, d))]:
+            p = os.path.join(dirpath, name)
+            st = os.lstat(p)
+            link = stat.S_ISLNK(st.st_mode)
+            out[os.path.relpath(p, root)] = ("link", os.readlink(p).encode()) if link else (oct(st.st_mode & 0o777), Path(p).read_bytes())
+        if dirpath != str(root) and not os.listdir(dirpath):
+            out[os.path.relpath(dirpath, root) + "/"] = ("dir", b"")
+    return out
+
+
+def _changes(before, after, roots, ids):
+    """What the run did to the files, as sorted [path, mode, content] rows: added and changed ones as they are now, gone ones as "removed"."""
+    held = {}
+    for path in sorted(before, reverse=True):
+        held[before[path][1]] = path
+    out = []
+    for path in sorted(after):
+        if after[path] == before.get(path):
+            continue
+        mode, data = after[path]
+        rel = _norm(path, roots, ids)
+        body = _norm(_text(data), roots, ids)
+        if path.endswith("chezmoistate.boltdb"):  # chezmoi's own state (binary, holds times): its presence and mode only
+            body = "<chezmoi state>"
+        elif len(body) > 256:  # a big file is kept as the name of the file it is a copy of, else as the hash of its normalised text
+            copied = held.get(data)
+            body = "<copy of %s>" % _norm(copied, roots, ids) if copied else "<sha256 %s>" % hashlib.sha256(body.encode()).hexdigest()
+        out.append([rel, mode, body])
+    for path in sorted(set(before) - set(after)):
+        if path.endswith("/") and any(p.startswith(path) for p in after):
+            continue  # an empty directory that now holds something: its files are listed
+        out.append([_norm(path, roots, ids), "removed", ""])
     return sorted(out)
 
 
@@ -124,6 +136,9 @@ def _run(*a, **kw):
         (shim / "git").chmod(0o755)
         env["PATH"] = "%s:%s" % (shim, env.get("PATH", ""))
     kw["env"] = env
+    # only a scratch root is listed (a run with the real HOME lists nothing)
+    scratch = root.exists() and any(os.path.realpath(root).startswith(os.path.realpath(t) + os.sep) for t in TMPROOTS)
+    before = _state(root) if scratch else None
     r = _real_run(*a, **kw)
     roots = {str(root), os.path.realpath(root), str(shim), os.path.realpath(shim)}
     tid = _test_id()
@@ -140,8 +155,7 @@ def _run(*a, **kw):
         "stdout": _norm(_text(r.stdout) or "", roots, ids),
         "stderr": _norm(_text(r.stderr) or "", roots, ids),
         "git": [_norm(line, roots, ids).split("\x1f") for line in (log.read_text().splitlines() if log.exists() else [])],
-        # only a scratch root is listed (a run with the real HOME lists nothing)
-        "files": _files(root, roots, ids) if root.exists() and any(os.path.realpath(root).startswith(os.path.realpath(t) + os.sep) for t in TMPROOTS) else None,
+        "files": _changes(before, _state(root), roots, ids) if scratch else None,
     }
     shutil.rmtree(shim, ignore_errors=True)
     with open(os.path.join(DIR, "%s.%d.jsonl" % (fam, os.getpid())), "a") as f:
