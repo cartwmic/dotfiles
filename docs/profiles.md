@@ -153,7 +153,7 @@ Only the work computer still has seats with files of their own. This repository 
 
 ### Homelab chat
 
-Classification (native-T3 sweep, 2026-12-05): personal only, and enforced by code, not by instruction prose. The seat's `ledger approve-schedule` (below) is how it approves its own wakes under ledger grant 37, and `hooks/homelab_chat_allowlist.py` allows exactly that call. It stays on the ledger until the coordinator repo has a native-T3 route for seat schedules; it is a known limit, not an instruction to follow on other seats (leads still hand decisions up with `t3_thread_send`, P-24). Tracked in #1390.
+Classification (native-T3 sweep, 2026-12-05): personal only, and enforced by code, not by instruction prose. The seat's `ledger approve-schedule` (below) is how it approves its own wakes under ledger grant 37, and `hooks/homelab_chat_allowlist.py` allows exactly that call. It stays on the ledger until the coordinator repo has a native-T3 route for seat schedules; it is a known limit, not an instruction to follow on other seats (leads still hand decisions up with `t3_thread_send`: "Escalation (native T3)" in `profile-personal.md`). Tracked in #1390.
 
 The lead that answers #homelab has a fixed tool list that a program enforces, not its prompt. The tool limit is the owner's own requirement (ledger asks #1228; the tool set is decision #3441, the enforcement #3439, the route #3440). `caller_limits.py` takes a thread for the homelab chat when it is in the chat's own T3 project, and then asks `hooks/homelab_chat_allowlist.py` about every call. If T3's record cannot be read and the thread has no saved answer, the call is refused.
 

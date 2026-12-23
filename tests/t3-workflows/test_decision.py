@@ -6,7 +6,7 @@ The workflow runs against the strict stand-in for the T3 runtime (harness_lib.py
 (resumes the run from its journal) and `withdraw`. `sim.signal` answers as T3 0.1.16 does (proved with a probe): a right signal prints `Delivered.`; the same `--id` again prints `Already delivered.`; a wrong `--wait` name
 or an ended run prints `Kept until a run waits for it.` (exit 0, the card stays open); a choice not on the card, a requireReason choice with no reason and a value that is not JSON are refused at signal time (exit 1,
 nothing reaches the workflow); `answeredBy` is the title of the signalling thread, never what the caller wrote. The workflow's own checks of a bad answer stay as defence in depth and are driven past T3 on purpose
-(`answerPast`). The answer commands are not written here: they are read out of P-26 (canonical/skills/main-inbox/SKILL.md) and S-COORDINATOR-16 (seats/coordinator.md) and run. `t3 thread send` is a recorder, so no run ever messages a real thread. The seeded faults prove the checks can fail.
+(`answerPast`). The answer commands are not written here: they are read out of canonical/skills/main-inbox/SKILL.md and the help of `decision-open` and `decision-answer`, and run. `t3 thread send` is a recorder, so no run ever messages a real thread. The seeded faults prove the checks can fail.
 
     python3 tests/t3-workflows/test_decision.py
 """
@@ -41,7 +41,7 @@ def one_span(spans, start, exact=False):
 
 
 def rule_commands():
-    """The answer and start commands from their canonical sources: P-26's send (SKILL.md) and the decision CLI --help text."""
+    """The answer and start commands from their canonical sources: the send command of the main-inbox skill and the decision CLI --help text."""
     p26 = rule_spans("canonical/skills/main-inbox/SKILL.md", "decision-answer send --run <runId>")
     open_help = subprocess.check_output(["python3", str(REPO / "dot_local/bin/executable_decision-open"), "--help"], text=True).splitlines()
     ans_help = subprocess.check_output(["python3", str(REPO / "dot_local/bin/executable_decision-answer"), "--help"], text=True).splitlines()
@@ -142,7 +142,7 @@ const runRuleCommand = (command) => {
   return r.argv;
 };
 const fill = (text, vars) => Object.entries(vars).reduce((t, [k, v]) => t.split(`<${k}>`).join(v), text);
-// P-26's answer command, from canonical/skills/main-inbox/SKILL.md: the note through the heredoc, then the signal. Returns what the signal got as its arguments.
+// The answer command of canonical/skills/main-inbox/SKILL.md: the note through the heredoc, then the signal. Returns what the signal got as its arguments.
 const answerArgs = (choice, note, runId = 'run-x', name = 'decision', n = 1) => {
   const r = RULES.p26;
   const argv = runRuleCommand(`${fill(r.send, { runId, name, n: String(n), choice })}\n${note}\n${r.close}`);
@@ -245,7 +245,7 @@ const answerWith = async (text, over = {}, title = null, force = false) => {
   return { rows: decRows(), lines: toThread(over.replyThreadId ?? REPLY).map((c) => c.stdin), result: sim.result(s.runId), runId: s.runId };
 };
 const answerPast = (text, over = {}, title = null) => answerWith(text, over, title, true);
-// The value P-26's command builds for a note (run from the rule's own text).
+// The value that command builds for a note (run from the rule's own text).
 const answerValue = (choice, note) => answerArgs(choice, note).value;
 // decision.ts again from a different text (a seeded fault): the real file stays unregistered.
 const useSource = (text) => {
@@ -674,7 +674,7 @@ same(JSON.parse(value), { choice: 'other', reason: OUT_NOTE }, 'jq built the val
 const { rows, lines } = await answerWith(value);
 same(lines, [`Decision k1: other. ${OUT_NOTE}${BY}`], 'the reply carries the note byte for byte');
 same(rows.find((x) => x.outcome === 'answered').hasReason, true, 'hasReason');
-// a start input written the Coordinator's way: S-COORDINATOR-16's own command (quoted heredoc, validated and compacted by jq, then `t3 workflow start`), read out of seats/coordinator.md and run
+// a start input written the Coordinator's way: the command of `decision-open --help` (quoted heredoc, validated and compacted by jq, then `t3 workflow start`), read out of that text and run
 fresh();
 const c = RULES.c16;
 const body = '{"key":"k2","decision":"Don\'t merge \\"it\\"?","recommendation":"hold","choices":["yes","no"],"links":[{"label":"PR","url":"https://example.test/pr/2"}],"replyThreadId":"reply-thread"}';
@@ -685,14 +685,14 @@ const input = argv[argv.indexOf('--input') + 1];
 const s = await sim.start('k2', JSON.parse(input));
 const q = sim.questions('decision')[0];
 if (!q.request.title.includes('Don\'t merge "it"?')) fail(`the title lost the quotes: ${q.request.title}`);
-// the gate command (S-COORDINATOR-16): the same recipe with a note, ending in the cleanup
+// the gate command (`decision-answer --help`): the same recipe with a note, ending in the cleanup
 const g = runRuleCommand(`${fill(c.gate, { 'run id': 'run-9', 'gate ask name': 'approve', key: 'gate-1', choice: 'other' })}\n${OUT_NOTE}\n${RULES.p26.close}`);
 same(JSON.parse(g[g.length - 1]), { choice: 'other', reason: OUT_NOTE }, 'the gate signal carries the note byte for byte');
 // a refusal keeps its non-zero exit (the cleanup must not hide it), in all three commands, and the temp file is still removed
 const refusals = [
-  ['P-26 answer', `${fill(RULES.p26.send, { runId: 'run-x', name: 'decision', n: '1', choice: 'pick' })}\n${OUT_NOTE}\n${RULES.p26.close}`],
-  ['S-COORDINATOR-16 start', `${c.open}\n${body}\n${c.close}`],
-  ['S-COORDINATOR-16 gate', `${fill(c.gate, { 'run id': 'run-9', 'gate ask name': 'approve', key: 'gate-1', choice: 'other' })}\n${OUT_NOTE}\n${RULES.p26.close}`],
+  ['main-inbox answer', `${fill(RULES.p26.send, { runId: 'run-x', name: 'decision', n: '1', choice: 'pick' })}\n${OUT_NOTE}\n${RULES.p26.close}`],
+  ['decision-open start', `${c.open}\n${body}\n${c.close}`],
+  ['decision-answer gate', `${fill(c.gate, { 'run id': 'run-9', 'gate ask name': 'approve', key: 'gate-1', choice: 'other' })}\n${OUT_NOTE}\n${RULES.p26.close}`],
 ];
 for (const [what, cmd] of refusals) {
   const r = runRuleCommandStatus(cmd, true);

@@ -117,7 +117,7 @@ The timer (`plane-sync.timer`, every 15 minutes, `Persistent=true`) starts `plan
 
 `--scheduled` reads `~/.config/agent-harness/schedule-approvals.yaml`, entry `plane-sync` (`enabled`, `hosts`, `approved_by`, `approved_at`; same reading as `scheduleApproval` in `dot_t3/workflows/stewards.ts`, checked by one shared case table, `tests/support/schedule_approval_cases.json`). Disabled, another host, or an entry with no `approved_by` or no YYYY-MM-DD `approved_at` is a logged `skipped-disabled` (with `skip_reason`) and exit 0. A missing or unreadable file, or one with no entry, fails closed with `approvals-unreadable`. To pause the sync without touching the timer: set `enabled: false` on that entry. To remove it entirely: `planeSync.enabled: false` and apply.
 
-The row is in the source (`dot_config/private_agent-harness/schedule-approvals.yaml`) with `approved_at` set to the day it was written. The approval itself is the owner's go-ahead (rule P-03 in `canonical/instructions/profile-personal.md`: every approved recurring schedule has a row in `~/.config/agent-harness/schedule-approvals.yaml`). Set `approved_at` in the yaml to the day Michael said yes. Until he has, do not apply this change on omarchy.
+The row is in the source (`dot_config/private_agent-harness/schedule-approvals.yaml`) with `approved_at` set to the day it was written. The approval itself is the owner's go-ahead ("Scheduled work" in `canonical/instructions/profile-personal.md`: every approved recurring schedule has a row in `~/.config/agent-harness/schedule-approvals.yaml`). Set `approved_at` in the yaml to the day Michael said yes. Until he has, do not apply this change on omarchy.
 
 ## Failures: how you find out
 
