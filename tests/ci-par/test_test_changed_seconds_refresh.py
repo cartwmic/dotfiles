@@ -28,7 +28,6 @@ class TestSecondsRefresh(unittest.TestCase):
         root = Path(cls.tmp.name) / "repo"
         (root / "scripts").mkdir(parents=True)
         shutil.copy(REPO / "scripts/test-changed", root / "scripts/test-changed")
-        shutil.copy(REPO / "scripts/commit_range.py", root / "scripts/commit_range.py")
         shutil.copy(REPO / "scripts/test-changed-seconds-refresh", root / "scripts/test-changed-seconds-refresh")
         (root / "scripts/ci-linux.sh").write_text(CI_LINUX)
         (root / "scripts/test-changed-seconds.txt").write_text("tests/beta 300\ntests/alpha 5\ntests/gone 77\n")   # the table before the refresh

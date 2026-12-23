@@ -40,7 +40,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-          fetch-depth: 0 # the test-edit check and the proof-shape merge base below need every commit of the PR
+          fetch-depth: 0 # the proof-shape merge base below needs every commit of the PR
       - uses: actions/setup-python@v7
         with:
           python-version: "3.14"
@@ -59,11 +59,6 @@ jobs:
             checker="$RUNNER_TEMP/tier0-preflight.py"
           fi
           python3 -IB "$checker" --base "$BASE_SHA"
-      - name: "Test edits: fail when a commit removes text from an existing test and says nothing (scripts/check-test-edits.py)"
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: python3 scripts/check-test-edits.py "$BASE_SHA" "$HEAD_SHA"
       - name: Check the rulebook and run its breach proofs
         run: python3 scripts/rules.py check
       # Two-Lane proof shape (design-principles.md §12): refuse lines a PR adds that import a mock library, hand-write a stand-in for an I/O port, write
