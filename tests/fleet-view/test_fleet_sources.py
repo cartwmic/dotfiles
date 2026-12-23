@@ -295,7 +295,7 @@ class FleetSourcesPure(unittest.TestCase):
     # Every outcome a watchdog or steward run writes that the digest shows. The words it leaves out are fs.ROUTINE_OUTCOMES.
     SHOWN_OUTCOMES = {
         # Somebody has to look, or an answer was given.
-        "alerted:${choice}", "alert-timeout", "flagged", "flag-timeout", "flag-answered:${choice}", "hold-expired", "unmatched",
+        "alerted:${choice}", "alert-timeout", "flagged", "flag-timeout", "flag-answered:${choice}", "unmatched",
         # A notice or a card did not reach anybody, or nobody can tell.
         "notify-failed", "notify-skipped", "not-sent", "notice-unsent", "send-error", "delivery-error", "readback-failed", "receipt-unconfirmed",
         "retry-next-scan",
@@ -330,11 +330,9 @@ class FleetSourcesPure(unittest.TestCase):
                     written |= words
                     if not words:
                         unread.add((path.name, outcome))
-        # A liveness row takes its outcome from the saved flag. The rest are the wrappers' own calls, read above where they are used.
-        self.assertEqual(unread, {("watchdog-scan.ts", "kind"), ("watchdog-scan.ts", "outcome"), ("stalled-items.ts", "action: string"),
+        # These are the wrappers' own calls, read above where they are used.
+        self.assertEqual(unread, {("watchdog-scan.ts", "outcome"), ("stalled-items.ts", "action: string"),
                                   ("stalled-items.ts", "outcome"), ("stalled-items.ts", "action"), ("ask-owner.ts", "outcome")})
-        kinds = re.search(r"STALL_FLAG_KINDS = new Set\(\[(.*?)\]\)", (clients / "watchdog-scan.ts").read_text(encoding="utf-8"))[1]
-        written |= set(re.findall(r'"([^"]+)"', kinds))
         # The later check of a relay notice writes its row under the workflow that sent the notice, which can be a watchdog or a steward.
         settled = re.search(r"const settledAs = (.+);", (clients / "watchdog-scan.ts").read_text(encoding="utf-8"))[1]
         written |= outcome_words("", 0, settled)
