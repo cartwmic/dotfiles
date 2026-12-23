@@ -14,7 +14,10 @@ Two looks in a row with a loss make one message, with the file and the command t
 tried again at the next look and leaves a row that ends in -failed in ~/.local/state/agent-ops/workflows.jsonl, which the watchdog reports. The other rows there: check-files-told,
 check-files-good (a file it told about is good again) and check-files-retired. State: ~/.local/state/agent-harness/check-files.json.
 
-It does not see a file chezmoi does not manage: a compiled copy (__pycache__), ~/.claude/settings.local.json. Nor a changed check in the dotfiles folder that was applied.
+When this script or check_files.py is gone, the copy in the dotfiles folder does the look (check-files.service starts it), so their own loss is told like any other.
+
+It does not see a file chezmoi does not manage: a compiled copy (__pycache__), ~/.claude/settings.local.json. Nor a changed check in the dotfiles folder that was applied,
+nor this script changed so that it ends without a look.
 Once chezmoi no longer manages this script (its change was reverted) it stops its own timer.
 """
 import datetime
@@ -27,10 +30,13 @@ import sys
 import uuid
 from pathlib import Path
 
+sys.dont_write_bytecode = True   # no compiled copy beside the checks or in the dotfiles folder
 LOOKS = 2            # looks in a row before it tells
-CHEZMOI_S = 150      # one chezmoi call; the unit allows more than two of them and two sends
+CHEZMOI_S = 150      # one chezmoi call; the unit allows more than three of them and two sends
 SEND_S = 30
 ME = ".local/share/agent-harness/hooks/check_files_watch.py"
+SOURCE = ".local/share/chezmoi"
+TRUST = SOURCE + "/run_after_90_codex_hook_trust.sh.tmpl"   # an apply of a file runs no script, and Codex skips a hook that is not trusted
 UNREAD = "?"         # the key of "could not check" beside the files in the saved state
 
 
@@ -73,9 +79,10 @@ def message(keys, host, why):
     files = sorted(k for k in keys if k != UNREAD)
     if not files:
         return ("The ten-minute look at the files of the safety checks on %s could not check them, twice in a row: %s. This is not a loss, but one would go unseen. "
-                "See for yourself with: python3 ~/%s --show" % (host, why, ME))
+                "See for yourself with: python3 %s --show" % (host, why, Path(__file__).resolve()))
     return ("%s of the safety checks on %s changed or went away, and did not come back in ten minutes: %s. If nobody did this on purpose, look at who did, and put %s back in a plain terminal with: "
-            "chezmoi apply --force %s" % ("A file" if len(files) == 1 else "Files", host, ", ".join("~/" + f for f in files), "it" if len(files) == 1 else "them", " ".join("~/" + f for f in files)))
+            "chezmoi apply --force --parent-dirs %s%s" % ("A file" if len(files) == 1 else "Files", host, ", ".join("~/" + f for f in files), "it" if len(files) == 1 else "them", " ".join("~/" + f for f in files),
+                                                " && chezmoi execute-template < ~/%s | sh" % TRUST if any(f.startswith(".codex/") for f in files) else ""))
 
 
 # --- the machine ---------------------------------------------------------------------------------------------------------
@@ -93,17 +100,28 @@ def run(*command, seconds, text=None):
     return done.stdout
 
 
+def load(path):
+    spec = importlib.util.spec_from_file_location("check_files", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.CheckFiles
+
+
 def listed(home, managed):
     """The managed files that are on the list."""
     here = Path(__file__).resolve().parent
-    spec = importlib.util.spec_from_file_location("check_files", here / "check_files.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    try:
+        matcher = load(here / "check_files.py")
+    except Exception:
+        matcher = load(home / SOURCE / "dot_local/share/agent-harness/hooks/check_files.py")
     try:
         entries = json.loads((here / "check_files.json").read_text())
     except (OSError, ValueError):
-        entries = None   # the built-in list
-    files = module.CheckFiles(str(home), entries)
+        try:
+            entries = json.loads(run("chezmoi", "--no-tty", "cat", str(home / ME.replace("_watch.py", ".json")), seconds=CHEZMOI_S))
+        except (CouldNotCheck, ValueError):
+            entries = None   # the built-in list
+    files = matcher(str(home), entries)
     return [name for name in managed if files.writes(str(home / name))]
 
 

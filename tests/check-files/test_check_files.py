@@ -51,6 +51,15 @@ class Paths(unittest.TestCase):
         for entry in check_files.MINIMUM:
             self.assertTrue(real.writes("/h/" + entry), entry)
 
+    def test_a_backup_beside_the_list_is_not_on_it(self):
+        rows = tomllib.loads((ROOT / ".chezmoidata.toml").read_text())["checkFiles"]["files"]
+        for files in (check_files.CheckFiles(HOME, [row["path"] for row in rows]), check_files.CheckFiles(HOME)):
+            hooks = "/h/.local/share/agent-harness/hooks/"
+            for name in ("check_files.py", "check_files.json", "check_files_watch.py"):
+                self.assertEqual(files.command("cp", ["/tmp/x", hooks + name])[1], "target")
+                self.assertIsNone(files.command("cp", [hooks + name, hooks + name + ".bak"]))
+            self.assertEqual(files.command("rm", ["-rf", "/h/.t3/userdata/providers/antigravity/one"])[1], "folder")   # the README says so
+
 
 class Commands(unittest.TestCase):
     def test_one_command(self):
@@ -81,6 +90,17 @@ class Commands(unittest.TestCase):
         check_files.assign(["F=$(pick)"], names)
         self.assertEqual(check_files.fill(["rm", "$F"], names), [["rm", "$F"]])
 
+    def test_a_home_that_cannot_be_told_is_not_the_real_one(self):
+        for set_it in (lambda n: check_files.assign(["HOME=$(mktemp -d)"], n), lambda n: check_files.loop("HOME", ["$X"], n), lambda n: check_files.drop("HOME", n)):
+            names = {"HOME": (HOME,)}
+            set_it(names)
+            check_files.assign(["D=$HOME/.app"], names)
+            for word in ("$HOME/.app/settings.json", "${HOME}/.app/settings.json", "~/.app/settings.json", "$D/settings.json"):
+                with self.subTest(word=word):
+                    line, = check_files.fill(["rm", word], names)
+                    self.assertIsNone(FILES.command("rm", line[1:]))
+            self.assertEqual(FILES.command("rm", [SETTINGS])[1], "target")   # written out, it is still the real one
+
     def test_many_values_stay_few_readings(self):
         names = {}
         for name in "abc":
@@ -105,6 +125,15 @@ class Programs(unittest.TestCase):
                 found = self.code(text)
                 self.assertEqual(found and found[1], "code")
         self.assertEqual(self.code("import sys\nopen(sys.argv[1], 'w')", SETTINGS)[1], "code")
+
+    def test_a_path_that_only_a_shell_variable_holds(self):
+        names = {"HOME": (HOME,), "F": (SETTINGS,), "OUT": ("/tmp/out",)}
+        for text in ("open('$F', 'w')", "import os\nopen(os.environ['F'], 'w')", "import os\nos.remove(os.getenv('F'))", "require('fs').writeFileSync(process.env.F, '{}')"):
+            with self.subTest(text=text):
+                self.assertEqual(FILES.code(text, [], names), (SETTINGS, "code"))
+        for text in ("import os\nprint(open(os.environ['F']).read())", "import os\nopen(os.environ['OUT'], 'w').write(open(os.environ['F']).read())"):
+            with self.subTest(text=text):
+                self.assertIsNone(FILES.code(text, [], names))
 
     def test_a_program_that_only_names_or_reads_a_file(self):
         for text in ("print(open('/h/.app/settings.json').read())",

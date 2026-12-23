@@ -427,6 +427,7 @@ def _scan_shell(text):
     """
     commands, nested = [], []
     words, redirects, heredocs = [], [], []
+    left_out = []  # the $( ) and ` ` of this command that stand outside quotes: they are not among its words
     word = []
     pending = []  # redirect op waiting for its target word
     body_ends = {}  # index of the newline that ends a heredoc's line -> index after that heredoc's body
@@ -448,7 +449,8 @@ def _scan_shell(text):
         end_word()
         if words or redirects or heredocs:
             commands.append({"words": list(words), "redirects": list(redirects),
-                             "heredocs": list(heredocs)})
+                             "heredocs": list(heredocs), "left_out": bool(left_out)})
+        del left_out[:]
         del words[:]
         del redirects[:]
         del heredocs[:]
@@ -457,6 +459,8 @@ def _scan_shell(text):
         end_word()
         if pending:  # a $( ) as a redirect target: scan it, drop the redirect
             del pending[:]
+        else:
+            left_out.append(inner)
         nested.append(inner)
 
     i, n = 0, len(text)
@@ -1047,17 +1051,18 @@ class _Files:
                     return _refuse("tamper", target, "redirect")
         return None
 
-    def command(self, words, codes, modules, rest):
+    def command(self, words, codes, modules, rest, names):
+        """names are the shell's own: in `HOME=/tmp/x rm ~/f` the shell puts in ~ before HOME changes. The program that starts sees self.names."""
         if not self.check:
             return None
-        for line in self.check.fill(words, self.names):
+        for line in self.check.fill(words, names):
             exe, args, _ = _resolve_exe(line)
             found = exe and self.check.command(exe, args, self.place)
             if found:
                 return self.refuse(found, words)
         if not codes and not modules:
             return None
-        lines = self.check.fill(rest, self.names)
+        lines = self.check.fill(rest, names)
         for line in lines if modules else ():
             found = self.check.module(modules, line, self.place)
             if found:
@@ -1077,7 +1082,10 @@ class _Files:
             self.check.loop(args[0], args[2:], self.names)
         elif exe in ("export", "local", "declare", "typeset", "readonly"):
             self.check.assign(args, self.names)
-        elif exe in ("read", "unset"):
+        elif exe == "read":
+            for name in args:
+                self.check.drop(name, self.names)
+        elif exe == "unset":
             for name in args:
                 self.names.pop(name, None)
 
@@ -1122,7 +1130,9 @@ def _decide_shell(text, read_text, home, files, cwd=None):
                     places.append(files.place)
                 cwd, prev = _change_cwd(args, cwd, prev, home)
                 to = files.check.fill(written[len(written) - len(args):], files.names) if files.check else [args]
-                files.place, place_prev = (_change_cwd(to[0], files.place, place_prev, home) if len(to) == 1 else (None, files.place))
+                there = files.names.get("HOME", ("",))[0]
+                files.place, place_prev = (_change_cwd(to[0], files.place, place_prev, there if there.startswith("/") else None)
+                                           if len(to) == 1 and not cmd["left_out"] else (None, files.place))  # cd $(...) can be anywhere
             seen.append((cwd, files.place))
             earlier.extend(feeds)
             continue
@@ -1180,7 +1190,7 @@ def _decide_shell(text, read_text, home, files, cwd=None):
         if script_code is not None:
             codes.append(script_code)
             rest = args
-        r = _check_rules(exe, args, words, codes, modules, read_text, home, cwd) or inner.command(written, codes, modules, rest)
+        r = _check_rules(exe, args, words, codes, modules, read_text, home, cwd) or inner.command(written, codes, modules, rest, files.names)
         if r:
             return r
         earlier.extend(feeds)

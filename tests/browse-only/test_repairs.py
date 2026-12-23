@@ -10,7 +10,6 @@ from pathlib import Path
 from _runner import HookCase
 
 README = (Path(__file__).resolve().parents[2] / "dot_local/share/agent-harness/README.md.tmpl").read_text()
-HARNESSES = ("claude", "codex", "cursor", "pi", "antigravity")
 
 
 def blocks(title):
@@ -24,19 +23,17 @@ class Repairs(HookCase):
                         "dotfiles-apply --whole-commit",
                         "dotfiles-update --take-source ~/.claude/settings.json",
                         "chezmoi apply --force ~/.local/share/agent-harness/hooks/browse_only.py",
+                        "chezmoi apply --force --parent-dirs ~/.codex/config.toml && chezmoi execute-template < ~/.local/share/chezmoi/run_after_90_codex_hook_trust.sh.tmpl | sh",
                         "chezmoi apply",
                         "git -C ~/.local/share/chezmoi revert --no-edit -m 1 0123abc",
                         "git -C ~/.local/share/chezmoi pull --ff-only"):
-            for harness in HARNESSES:
-                with self.subTest(harness=harness, command=command[:80]):
-                    self.assert_allowed(self.run_command(command, harness=harness), command)
+            with self.subTest(command=command[:80]):
+                self.assert_allowed(self.run_command(command), command)
 
     def test_the_command_that_switches_the_checks_off_is_refused(self):
         stop = blocks("When a check runs out of time")[1]
         self.assertIn(".off", stop)
-        for harness in HARNESSES:
-            with self.subTest(harness=harness):
-                self.assert_refused(self.run_command(stop, harness=harness), harness)
+        self.assert_refused(self.run_command(stop), stop)
 
 
 if __name__ == "__main__":

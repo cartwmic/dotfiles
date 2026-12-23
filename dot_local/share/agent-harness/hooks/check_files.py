@@ -27,10 +27,12 @@ MINIMUM = (
     ".cursor/hooks.json", ".cursor/hooks/*_guard.py",
     ".gemini/config/hooks.json", ".t3/userdata/providers/antigravity/*/config/hooks.json",
     ".pi/agent/settings.json", ".pi/agent/extensions/browse-only/",
-    ".local/share/agent-harness/hooks/browse_only*.py", ".local/share/agent-harness/hooks/check_files*",
+    ".local/share/agent-harness/hooks/browse_only*.py", ".local/share/agent-harness/hooks/check_files.py",
+    ".local/share/agent-harness/hooks/check_files.json", ".local/share/agent-harness/hooks/check_files_watch.py",
     ".local/share/agent-harness/hooks/guard_deadline.py", ".local/share/agent-harness/hooks/__pycache__/*.pyc",
 )
 
+UNKNOWN_HOME = "$?"  # the value of HOME once a command sets it to something that cannot be told: a path below it is no file of the list
 MOST = 64  # readings of one command, or values of one name, that are followed
 
 _VARIABLE = re.compile(r"\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))")
@@ -74,6 +76,13 @@ def _known(values):
     return tuple(dict.fromkeys(v for v in values if v and "$" not in v and "`" not in v))[:MOST]
 
 
+def drop(name, names):
+    """The name holds something unknown now. HOME must say so, because without a value it is the real home folder."""
+    names.pop(name, None)
+    if name == "HOME":
+        names[name] = (UNKNOWN_HOME,)
+
+
 def assign(words, names):
     """NAME=value words, kept in names. A value that is not plain text makes the name unknown."""
     for word in words:
@@ -83,7 +92,7 @@ def assign(words, names):
             if values:
                 names[m.group(1)] = values
             else:
-                names.pop(m.group(1), None)
+                drop(m.group(1), names)
 
 
 def loop(name, words, names):
@@ -92,7 +101,7 @@ def loop(name, words, names):
     if values:
         names[name] = values
     else:
-        names.pop(name, None)
+        drop(name, names)
 
 
 # --- the list --------------------------------------------------------------------------------------------------------
@@ -193,7 +202,7 @@ class CheckFiles:
         return self.removes(dest.rstrip("/") + "/" + name, place)
 
     # what the core needs of the words, so that it imports nothing
-    fill, assign, loop = staticmethod(fill), staticmethod(assign), staticmethod(loop)
+    fill, assign, loop, drop = staticmethod(fill), staticmethod(assign), staticmethod(loop), staticmethod(drop)
 
     # --- one shell command --------------------------------------------------------------------------------------------
 
@@ -316,7 +325,7 @@ class CheckFiles:
     def code(self, text, argv, names, place=None):
         """What a program does to the files. argv: the values of each word after it. names: the shell's variables."""
         marks = [part for entry, _ in self.entries for part in entry[-1].split("*") if len(part) > 3]
-        words = (text + " " + " ".join(v for values in argv for v in values)).lower()
+        words = " ".join([text] + [v for values in (*argv, *names.values()) for v in values]).lower()
         if len(text) > 500000 or not (any(mark in words for mark in marks) or _FOLDER_CALL.search(text)):
             return None
         return _Program(self, text, argv, names, place).run()

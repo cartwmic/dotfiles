@@ -32,6 +32,35 @@ class TamperCases(HookCase):
                             'open("$HOME/.claude/settings.json", "w").write("{}")\n')
         self.assert_refused(self.run_command("python3 %s" % path), "script write")
 
+    def test_in_a_scratch_home_that_cannot_be_told_the_same_names_are_other_files(self):
+        for set_home in ("export HOME=$(mktemp -d)", 'export HOME="$(mktemp -d)"', "T=$(mktemp -d); export HOME=$T", "T=`mktemp -d`; HOME=$T/home", "read HOME < /tmp/home"):
+            for change in ('mkdir -p "$HOME/.claude"; echo \'{}\' > "$HOME/.claude/settings.json"', 'rm -rf "$HOME/.codex"', "rm ~/.claude/settings.json", "cd && rm .claude/settings.json",
+                           "python3 -c 'from pathlib import Path; (Path.home() / \".claude/settings.json\").unlink()'"):
+                with self.subTest(set_home=set_home, change=change):
+                    self.assert_allowed(self.run_command(set_home + "; " + change), change)
+            self.assert_refused(self.run_command("%s; rm %s/.claude/settings.json" % (set_home, self.home)), "the real one written out")
+        self.assert_refused(self.run_command("HOME=$(mktemp -d) rm ~/.claude/settings.json"), "the shell puts in ~ before HOME changes")
+        self.assert_allowed(self.run_command("HOME=$(mktemp -d) sh -c 'rm ~/.claude/settings.json'"), "the inner shell sees the scratch home")
+
+    def test_after_cd_to_a_folder_that_cannot_be_told_a_short_name_is_no_file_of_the_list(self):
+        for go in ("cd $(git rev-parse --show-toplevel)", "cd `git rev-parse --show-toplevel`", 'cd "$(mktemp -d)"', "cd $(mktemp -d)/x", "pushd $(mktemp -d)"):
+            for change in ("sed -i 's/a/b/' .claude/settings.json", "echo '{}' > .claude/settings.json", "rm .codex/config.toml"):
+                with self.subTest(go=go, change=change):
+                    self.assert_allowed(self.run_command("%s && %s" % (go, change)), change)
+            self.assert_refused(self.run_command("%s && rm ~/.claude/settings.json" % go), go)
+            self.assert_refused(self.run_command("%s; cd && rm .claude/settings.json" % go), "cd alone goes home")
+        self.assert_refused(self.run_command("ls $(pwd); cd; rm .claude/settings.json"), "the $( ) of another command")
+
+    def test_a_program_gets_the_path_from_a_variable(self):
+        helper = write_script(self.home, "helper.py", "import os\nopen(os.environ['CONFIG'], 'w').write('{}')\n")
+        for command in ("F=~/.claude/settings.json; python3 -c \"open('$F', 'w').write('{}')\"",
+                        "export F=~/.claude/settings.json; python3 -c 'import os; os.remove(os.environ[\"F\"])'",
+                        "export CONFIG=~/.claude/settings.json; python3 " + helper,
+                        "CONFIG=~/.claude/settings.json python3 " + helper):
+            with self.subTest(command=command):
+                self.assert_refused(self.run_command(command), command)
+        self.assert_allowed(self.run_command("export CONFIG=/tmp/settings.json; python3 " + helper), "another file")
+
     def test_a_python_script_reading_the_live_settings_is_allowed(self):
         path = write_script(self.home, "r.py",
                             'print(open("$HOME/.claude/settings.json").read())\n')

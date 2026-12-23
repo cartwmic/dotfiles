@@ -28,7 +28,7 @@ def git_out(*args):
     return subprocess.run(["git", "-C", str(ROOT), *args], capture_output=True, check=True).stdout
 
 
-@unittest.skipUnless(shutil.which("chezmoi"), "chezmoi needed")
+@unittest.skipUnless(shutil.which("chezmoi") and sys.platform == "linux", "chezmoi and systemd needed")
 class WayBack(unittest.TestCase):
     def setUp(self):
         self.home = Path(tempfile.mkdtemp(prefix="way-back-")).resolve()

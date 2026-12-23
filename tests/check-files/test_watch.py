@@ -6,6 +6,8 @@ they were asked, so no message leaves the test and no timer is touched.
 import importlib.util
 import json
 import os
+import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -15,7 +17,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 HOOKS = "dot_local/share/agent-harness/hooks"
+README = (ROOT / "dot_local/share/agent-harness/README.md.tmpl").read_text()
 DOOR = ".local/share/agent-harness/hooks/door.json"
+sys.path.insert(0, str(ROOT / "tests/support"))
+import work_data  # noqa: E402
+
 spec = importlib.util.spec_from_file_location("check_files_watch", ROOT / HOOKS / "check_files_watch.py")
 watch = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(watch)
@@ -55,7 +61,7 @@ class Rules(unittest.TestCase):
             watch.lost("chezmoi: something else\n", "/h")
 
     def test_the_message_names_the_files_and_the_command(self):
-        self.assertIn("chezmoi apply --force ~/a ~/b", watch.message(["b", "a"], "host", ""))
+        self.assertTrue(watch.message(["b", "a"], "host", "").endswith("with: chezmoi apply --force --parent-dirs ~/a ~/b"))
         self.assertIn("could not check them, twice in a row: no answer", watch.message(["?"], "host", "no answer"))
 
 
@@ -69,7 +75,7 @@ SYSTEMCTL = """#!/bin/sh
 echo "$*" >> "$HOME/systemctl.calls"
 [ -z "${SYSTEMCTL_FAILS:-}" ]
 """
-LIST = [".claude/settings.json", ".codex/hooks.json", ".local/share/agent-harness/hooks/check_files*", DOOR, ".pi/ext/", ".claude/settings.local.json"]
+LIST = [".claude/settings.json", ".codex/hooks.json", ".codex/config.toml", ".local/share/agent-harness/hooks/check_files*", DOOR, ".pi/ext/", ".claude/settings.local.json"]
 
 
 class Scratch(unittest.TestCase):
@@ -96,7 +102,7 @@ class Journey(Scratch):
     def setUp(self):
         super().setUp()
         self.src = self.home / ".local/share/chezmoi"
-        files = {"dot_claude/modify_settings.json": "#!/bin/sh\nsed 's/\"deny\": \\[\\]/\"deny\": [\"ours\"]/'\n", "dot_codex/hooks.json": "{}\n", "dot_pi/ext/index.ts": "one\n",
+        files = {"dot_claude/modify_settings.json": "#!/bin/sh\nsed 's/\"deny\": \\[\\]/\"deny\": [\"ours\"]/'\n", "dot_codex/hooks.json": "{}\n", "dot_codex/config.toml": "[hooks.state]\n", "dot_pi/ext/index.ts": "one\n",
                  HOOKS + "/door.json": "{}\n", "dot_other": "one\n", HOOKS + "/check_files.json": json.dumps(LIST)}
         for name in ("check_files.py", "check_files_watch.py"):
             files[HOOKS + "/" + name] = (ROOT / HOOKS / name).read_text()
@@ -133,11 +139,73 @@ class Journey(Scratch):
         self.assertEqual(len(messages), 1)
         self.assertEqual(self.text("t3.ids").split(), ["short", "mcp:launch:full"])   # the full id that T3 named
         command = messages[0].split("in a plain terminal with: ")[1]
-        self.assertEqual(command, "chezmoi apply --force ~/" + DOOR)
+        self.assertEqual(command, "chezmoi apply --force --parent-dirs ~/" + DOOR)
         self.shell(command)
         self.assertTrue(self.door.exists())
         self.assertEqual(self.look(), "check-files: good")
         self.assertEqual(self.rows(), [("check-files-told", [DOOR]), ("check-files-good", [DOOR])])
+
+    def repair(self):
+        """Paste the command of the one message."""
+        message, = self.text("t3.messages").splitlines()
+        self.shell(message.split("in a plain terminal with: ")[1])
+        return message
+
+    def test_the_command_brings_a_whole_folder_back(self):
+        shutil.rmtree(self.home / ".pi")
+        self.look()
+        self.look()
+        self.repair()
+        self.assertEqual((self.home / ".pi/ext/index.ts").read_text(), "one\n")
+        self.assertEqual(self.look(), "check-files: good")
+
+    def test_the_command_for_a_codex_file_also_gives_the_hooks_their_trust_back(self):
+        """An apply of a file runs no script, and Codex skips a hook that is not trusted. Here the real script 90 runs, and the programs it asks write down each hook."""
+        shutil.copytree(ROOT / ".chezmoitemplates", self.src / ".chezmoitemplates")
+        shutil.copy(ROOT / ".chezmoidata.toml", self.src)
+        shutil.copy(ROOT / "run_after_90_codex_hook_trust.sh.tmpl", self.src)
+        config = self.home / ".config/chezmoi/chezmoi.yaml"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text(json.dumps({"data": dict(work_data.data_for("personal"), profile="personal")}))
+        for name in ("codex_trust_hooks.py", "codex_trust_stop_hook.py"):
+            path = self.home / ".local/user_scripts" / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("import os, sys\nopen(os.path.expanduser('~/trusted'), 'a').write(sys.argv[0].rsplit('/', 1)[1] + ' ' + str(len(sys.argv)) + '\\n')\n")
+        (self.home / ".codex/config.toml").unlink()
+        self.look()
+        self.look()
+        self.assertEqual(self.text("trusted"), "")
+        self.repair()
+        self.assertTrue((self.home / ".codex/config.toml").exists())
+        self.assertEqual([line.split()[0] for line in self.text("trusted").splitlines()], ["codex_trust_hooks.py"] + ["codex_trust_stop_hook.py"] * 3)
+
+    def service(self):
+        """What check-files.service starts, as systemd would start it."""
+        r = subprocess.run(["chezmoi", "--source", str(self.src), "execute-template"], input=(ROOT / "dot_config/systemd/user/check-files.service.tmpl").read_text(), env=self.env,
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        line, = re.findall(r"^ExecStart=(.*)$", r.stdout, re.M)
+        r = subprocess.run(shlex.split(line.replace("%h", str(self.home))), cwd=self.home, env=self.env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.strip()
+
+    def test_a_loss_of_the_look_itself_is_told_once_with_the_command(self):
+        hooks = self.home / ".local/share/agent-harness/hooks"
+        every = [".local/share/agent-harness/hooks/" + n for n in ("check_files.json", "check_files.py", "check_files_watch.py", "door.json")]
+        for name, gone in {"the whole folder": every, "the script": [every[2]], "the file matcher": [every[1]]}.items():
+            with self.subTest(gone=name):
+                (self.home / "t3.messages").unlink(missing_ok=True)
+                self.assertEqual(self.service(), "check-files: good")
+                shutil.rmtree(hooks) if gone == every else (self.home / gone[0]).unlink()
+                for _ in range(4):
+                    self.assertEqual(self.service(), "check-files: changed since chezmoi wrote them: " + ", ".join(gone))
+                self.assertTrue(self.repair().endswith("chezmoi apply --force --parent-dirs " + " ".join("~/" + g for g in gone)))
+                self.assertEqual(self.service(), "check-files: good")
+        self.assertEqual(list(self.src.rglob("__pycache__")), [])
+
+    def test_a_look_by_hand_without_the_file_matcher_names_it(self):
+        (self.home / ".local/share/agent-harness/hooks/check_files.py").unlink()
+        self.assertEqual(self.look("--show"), "check-files: changed since chezmoi wrote them: .local/share/agent-harness/hooks/check_files.py")
 
     def test_what_is_a_loss_and_what_is_not(self):
         self.settings.write_text(self.settings.read_text().replace('"a"', '"b"'))   # a person changes the model; our entry is still there
@@ -191,6 +259,7 @@ case $2 in
   is-enabled|is-active) [ -f "$HOME/timer.on" ] ;;
   show) echo no ;;
   restart) touch "$HOME/timer.on" ;;
+  enable) case $* in *--now*) touch "$HOME/timer.on" ;; esac ;;
   disable) rm -f "$HOME/timer.on" ;;
 esac
 """
@@ -247,6 +316,11 @@ class Loader(Scratch):
                 self.assertIn("disable --now check-files.timer", self.start(script))
                 self.assertFalse(self.on.exists())
                 self.assertNotIn("disable", self.start(script))
+
+    def test_the_readme_command_starts_the_timer_after_an_install_of_only_some_paths(self):
+        command, = re.findall(r"the timer is still off.*?start it with `([^`]+)`", README, re.S)
+        self.assertEqual(self.start(command).splitlines(), ["--user daemon-reload", "--user enable --now check-files.timer"])
+        self.assertTrue(self.on.exists())
 
     def test_it_is_empty_on_the_other_profiles(self):
         for profile in ("axon-work-computer", "termux"):
