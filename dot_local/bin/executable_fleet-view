@@ -14,7 +14,8 @@ The rules of the text
     could not reach the owner. With a plain sentence and a plain recommendation it can be shown; the others are one line per kind. The numbers
     run on over both.
   - New for you: the line `New for you: <sentence>` in the description of a pull request merged in the last 24 hours, read from GitHub (the
-    merge step's own log misses merges made another way). Merged does not mean installed.
+    merge step's own log misses merges made another way). The heading counts the changes without a plain sentence too, and one line says how many
+    they are; what they are stays on screen two. Merged does not mean installed.
   - Stuck: a lead thread idle for over 4 h, however long, that gave no reason (an `Idle:` line in its last message is one); an agent's gate open
     for over 4 h; a paused job over 12 h old; an open pull request that is not a draft and has not moved for 24 h.
   - Next: open pull requests whose `Intent:` is a request the owner approved, with the first line of that request.
@@ -567,7 +568,7 @@ def gather_view(data, now):
     return {
         "needs": order_needs([need_of(row) for row in [r for r in rows if r["section"] == "needs"] + lost]),
         "parts": {"new": merged["new"], "stuck": stuck_lines(threads["silent"], rows, opened["ready"], now), "next": opened["next"]},
-        "unplain": {"stuck": opened["ready_unplain"], "next": opened["next_unplain"]},
+        "unplain": {"new": merged["unplain"], "stuck": opened["ready_unplain"], "next": opened["next_unplain"]},
         "groups": [
             group("finished", "finished change with no plain description yet", "finished changes with no plain description yet", merged["unplain"], True),
             group("nothing-new", "finished change with nothing new for you", "finished changes with nothing new for you", merged["nothing"]),
@@ -637,6 +638,10 @@ def render(view, pick):
     for key, heading, *_ in PARTS:
         out += ["", "**%s: %s**" % (heading, number_text(view, key, part_size(view, key)))]
         out += ["- " + line["text"] for line in view["parts"][key][: pick[key]]]
+        silent = len(view["unplain"]["new"]) if key == "new" else 0
+        if silent:
+            out.append("- One finished change does not say plainly what is new for you." if silent == 1 else
+                       "- %d finished changes do not say plainly what is new for you." % silent)
     groups = hidden_groups(view, pick)
     total, unplain = sum(g["count"] for g in groups), sum(g["count"] for g in groups if g["no_plain"])
     out.append("")

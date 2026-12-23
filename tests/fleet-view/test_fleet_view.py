@@ -492,8 +492,9 @@ class CheckIn(FleetCase):
 → No: wait for spring.
 3–7. 5 requests, no recommendation yet
 
-**New for you, merged in 24 h: 1**
+**New for you, merged in 24 h: 4**
 - The gate closes by itself after ten minutes.
+- 3 finished changes do not say plainly what is new for you.
 
 **Stuck: 3**
 - One piece of work stopped 6 hours ago and did not say why.
@@ -515,7 +516,7 @@ Not shown: 11, 3 with no plain description. Say “more”.
         (row,) = self.rows()
         self.assertEqual({key: row[key] for key in ("action", "outcome", "thread", "needs", "needs_no_recommendation", "new", "stuck", "next", "finished",
                                                     "finished_no_line", "left_out", "left_out_no_plain", "leads_outside_hq", "errors")},
-                         {"action": "check-in", "outcome": "ok", "thread": "thread-main", "needs": 7, "needs_no_recommendation": 5, "new": 1, "stuck": 3, "next": 1,
+                         {"action": "check-in", "outcome": "ok", "thread": "thread-main", "needs": 7, "needs_no_recommendation": 5, "new": 4, "stuck": 3, "next": 1,
                           "finished": 5, "finished_no_line": 3, "left_out": 11, "left_out_no_plain": 3, "leads_outside_hq": 0, "errors": {}})
         self.assertEqual(row["lines"], fleet_view.phone_lines(done.stdout.splitlines()))
         self.assertNotIn("plumber", self.log.read_text())
@@ -578,6 +579,12 @@ Not shown: 11, 3 with no plain description. Say “more”.
         self.gh["merged"]["stdout"] = json.dumps([merged_pr(1), merged_pr(2, body="New for you: nothing new")])
         self.assertIn("Not shown: 2, 1 with no plain description.", self.view())
         self.assertEqual((self.rows()[0]["finished"], self.rows()[0]["finished_no_line"]), (2, 1))
+
+    def test_finished_changes_without_a_plain_sentence_are_never_shown_as_nothing_new(self):
+        for merged, number, line in ([merged_pr(1)], 1, "One finished change does not say"), ([merged_pr(n) for n in range(54)], 54, "54 finished changes do not say"):
+            self.gh["merged"]["stdout"] = json.dumps(merged)
+            self.assertIn("**New for you, merged in 24 h: %d**\n- %s plainly what is new for you.\n\n" % (number, line), self.view())
+            self.assertEqual(self.view("--more", "new").count("\n- "), number)
 
     def test_a_quiet_day_says_so(self):
         self.assertEqual(self.view(), "**Needs you: 0**\n\n**New for you, merged in 24 h: 0**\n\n**Stuck: 0**\n\n**Next: 0**\n\nNot shown: 0.\n")
