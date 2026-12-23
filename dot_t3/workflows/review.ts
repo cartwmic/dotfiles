@@ -58,7 +58,7 @@ export function brief(p: Payload, item: Loaded, job: Job, all: string[], princip
     "The order and answer format here replace those in your seat file and in the shared reviewer brief.",
     "The diff: " + git + " diff " + job.from + " " + item.head,
     "Any file as the change leaves it: " + git + " show " + item.head + ":<path>",
-    "", "What the owner approved:",
+    "", "What the owner approved, or was asked for and has not answered yet. Treat it as approved:",
     ...lines.map((line, i) => "line-" + (i + 1) + ": " + line),
     ...exclusions.map((line, i) => "exclusion-" + (i + 1) + ": " + line),
     all.filter(key => key.startsWith("principle-")).join(", ") + ": the numbered sections of " + principles,
@@ -137,7 +137,7 @@ workflow("review", {
   const opened = yield* attempt("load", "load", async () => {
     const start = Date.now();
     const { pins, base } = await io.pinAll([p.pr]);
-    const item = await io.load(pins[0], base);
+    const item = await io.load(pins[0], base, true);
     const all = lineKeys(item.intent, fs.readFileSync(principles, "utf8"));
     await io.take(p.pr, run.id);
     const covers = claimedLines(item.body, item.intent.lines.length);

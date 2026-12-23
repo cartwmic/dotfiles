@@ -34,7 +34,7 @@ def main():
         print("GOLDEN written families=%s records=%d" % (",".join(sorted(got)), sum(map(len, got.values()))))
         return
     want = {f.stem: [json.loads(l) for l in f.read_text().splitlines()] for f in sorted(golden.glob("*.jsonl"))}
-    bad = 0
+    bad, named = 0, set()
     for fam in sorted(set(want) | set(got)):
         w = {(r["test"], r["n"]): r for r in want.get(fam, [])}
         g = {(r["test"], r["n"]): r for r in got.get(fam, [])}
@@ -42,6 +42,10 @@ def main():
             if w.get(k) == g.get(k):
                 continue
             bad += 1
+            if k in g and k in w:  # each file is named once, also when the details below have stopped
+                listed, changed = ({f[0] for f in r[k].get("files") or []} for r in (w, g))
+                named |= {"The record lists a file this run did not change: %s. Record it again with `scripts/golden-effects.py`." % p for p in listed - changed}
+                named |= {"This run changed a file the record does not list: %s." % p for p in changed - listed}
             if bad <= 8:
                 if k not in g or k not in w:
                     print("GOLDEN DIFF %s %s #%d: %s" % (fam, k[0], k[1], "missing from the capture" if k not in g else "not in the golden"))
@@ -58,6 +62,8 @@ def main():
                         print("GOLDEN DIFF %s %s #%d field %s at char %d:\n  golden:  ...%s\n  capture: ...%s" % (fam, k[0], k[1], field, i, a[max(0, i - 150):i + 300], b[max(0, i - 150):i + 300]))
     n = sum(map(len, want.values()))
     if bad:
+        for message in sorted(named):
+            print(message)
         print("GOLDEN DIFF records=%d of %d differ" % (bad, n))
         sys.exit(1)
     print("GOLDEN ok families=%s records=%d" % (",".join(sorted(want)), n))

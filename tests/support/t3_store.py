@@ -16,3 +16,13 @@ def make(home, rows, columns="message_id, thread_id, role, created_at, payload_j
     db.commit()
     db.close()
     return home
+
+
+def add(home, table, **row):
+    """Adds one row to `table` of the made-up store in `home`; its columns are the row's keys. The first row makes the store and the table."""
+    (home / "userdata").mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(home / "userdata" / "statev2.sqlite")
+    db.execute(f"create table if not exists {table} ({', '.join(row)})")
+    db.execute(f"insert into {table} ({', '.join(row)}) values ({', '.join('?' * len(row))})", tuple(row.values()))
+    db.commit()
+    db.close()

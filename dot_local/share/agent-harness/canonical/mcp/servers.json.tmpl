@@ -35,9 +35,7 @@
         "mcp"
       ]
     }{{ end }}{{ if and (eq .profile "personal") (not (includeTemplate "container" . | fromJson).enabled) }},
-    "plane": {
-      "command": "{{ .chezmoi.homeDir }}/.local/bin/plane-mcp"
-    }{{ end }}{{ if eq .profile "axon-work-computer" }},
+    "plane": {{ $plane := includeTemplate "plane_shared" . | fromJson }}{{ index $plane.entries (ternary "shared" "private" $plane.on) | toPrettyJson | trim | replace "\n" "\n    " }}{{ end }}{{ if eq .profile "axon-work-computer" }},
     "jira": {
       "type": "http",
       "url": "${JIRA_MCP_URL}"

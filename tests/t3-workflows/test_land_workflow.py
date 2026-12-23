@@ -740,6 +740,31 @@ const launch = JSON.parse(fs.readFileSync(file('launch'), 'utf8'));
 assert.equal(launch.notifyThreadId, 'lead-thread-123');
 """)
 
+    def test_the_answer_to_a_card_goes_to_the_thread_that_asked(self):
+        self.journey(r"""
+const asked=()=>JSON.parse(fs.readFileSync(file('decision')));
+const reserved={...record,exceptions:['spend'],card:'spend'};
+reserved.sha256=hashIntent(reserved); decision('spend',question(reserved),'approve','approve');
+fs.writeFileSync(path.join(dir,'intents',reserved.sha256+'.json'),JSON.stringify(reserved));
+data[7].body=data[7].body.replace(record.sha256,reserved.sha256);
+// The Coordinator's own thread is known here, so a card must not name it as the thread that asked.
+process.env.AGENT_COORDINATOR_THREAD_ID='coordinator-thread';
+for(const notifyThreadId of ['lead-thread','mcp:launch:lead']){
+ await reject('',/Await owner decision/,[7],'',{notifyThreadId});
+ assert.match(asked().decision,/spend/); assert.equal(asked().replyThreadId,notifyThreadId);
+}
+for(const extra of [{},{notifyThreadId:'not a thread'}]){
+ await reject('',/Await owner decision/,[7],'',extra);
+ assert(!('replyThreadId' in asked()),JSON.stringify(extra));
+}
+reviewed(7,withFinding({serious:true}));
+const settle=env=>execFileSync(kit,['settle','7','1-'+first.name+'-1','declined','It is meant to.','--owner'],{cwd:projectPath,env:{...process.env,...env}});
+settle({T3CODE_THREAD_ID:'lead-thread'});
+assert.match(asked().key,/^land-finding-/); assert.equal(asked().replyThreadId,'lead-thread');
+settle({});
+assert.match(asked().key,/^land-finding-/); assert(!('replyThreadId' in asked()));
+""")
+
     def test_merge_status_from_lines_pure(self):
         self.assertTrue(run_harness(self._testMethodName, r"""
 const assert = require('node:assert/strict');
@@ -1180,6 +1205,55 @@ sql("DELETE FROM transcript WHERE event->>'$.id'='risk'");
 decision('risk',ask,'approve','yes');
 assert.equal((await land('',[7],'',{change:null})).outcome,'merged');
 """)
+
+    def test_a_review_may_start_before_the_owner_answers_and_a_merge_may_not(self):
+        self.journey(r"""
+// Ask for a request with another source, and let the PR cite it.
+const ask=source=>{
+ fs.writeFileSync(file('intent.json'),JSON.stringify({...record,source,examples:['You type a price and its spaces stay.']}));
+ const said=cli('intent','intent.json','--ask');
+ const request=JSON.parse(fs.readFileSync(file('intent.json')));
+ cite(request); assert(said.split('\n').includes('Intent: '+request.sha256));
+ return request;
+};
+const cite=request=>{ data[7].body=data[7].body.replace(/^Intent: .*$/m,'Intent: '+request.sha256); };
+const refused=async why=>{ const out=await review(); assert.equal(out.outcome,'refused'); assert.match(out.summary,why); assert.equal(out.agents.length,0); };
+const asked=ask('owner-2');
+const early=await review();
+assert.equal(early.outcome,'reviewed',JSON.stringify(early.summary));
+await reject('',new RegExp('Await owner decision '+asked.card+', then retry land'),[7],'',{change:null});
+// Another text needs its own review, also when the owner approved it.
+const changed=ask('owner-3');
+decision(changed.card,question(changed),'approve','yes');
+await reject('',/the last review is for an earlier approved text/,[7],'',{change:null});
+cite(asked);
+decision(asked.card,question(asked),'approve','yes');
+assert.equal((await land('',[7],'',{change:null})).outcome,'merged');
+assert.equal(readRecord(repo,7).rounds.length,1,'the early review is the one that counts');
+const no=ask('owner-4');
+decision(no.card,question(no),'reject','no');
+await refused(/The owner did not approve this request/);
+const forged=ask('owner-5');
+decision(forged.card,question(forged),'approve',null,'',{answer:{answeredBy:'client',answeredBySession:'other',ownerMessage:undefined}});
+await refused(/Use the owner card/);
+const none={...ask('owner-6'),card:''};
+fs.writeFileSync(path.join(dir,'intents',none.sha256+'.json'),JSON.stringify(none));
+await refused(/Shared work requires an approved intent/);
+""")
+        # Personal work needs no card. If the owner was asked all the same, it waits for the answer too.
+        self.journey(r"""
+fs.writeFileSync(file('intent.json'),JSON.stringify({...record,source:'owner-2',examples:['You type a price and its spaces stay.']}));
+cli('intent','intent.json','--ask');
+const asked=JSON.parse(fs.readFileSync(file('intent.json')));
+data[7].body=data[7].body.replace(/^Intent: .*$/m,'Intent: '+asked.sha256);
+reviewed(7);
+await reject('',new RegExp('Await owner decision '+asked.card+', then retry land'),[7],'',{change:null});
+decision(asked.card,question(asked),'reject','no');
+await reject('',/answered owner card/,[7],'',{change:null});
+sql("DELETE FROM transcript WHERE event->>'$.id'='"+asked.card+"'");
+decision(asked.card,question(asked),'approve','yes');
+assert.equal((await land('',[7],'',{change:null})).outcome,'merged');
+""", repo='cartwmic/scratch')
 
     def test_a_finding_the_owner_refused_can_be_fixed(self):
         self.journey(r"""
