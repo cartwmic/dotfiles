@@ -59,6 +59,15 @@ describe("when a message is due", () => {
     assert.deepEqual(texts(run(t3(account("cursor", [{ kind: "monthly", label: "Overall", used: 100 }])))), ["Cursor's monthly allowance is used up. It comes back on Saturday 26 December at 12:00."]);
   });
 
+  it("goes by the exact number, which T3 gives in fractions for Cursor and Antigravity", () => {
+    const now = (used: number, marks: Marks = {}) => run(t3(account("antigravity", [{ used, resetsAt: at(48) }])), { marks });
+    assert.deepEqual(texts(now(90.4)).length, 1); // 9.6% left is below 10%
+    assert.deepEqual(texts(now(90)), []);
+    const nearlyOut = now(99.6);
+    assert.match(texts(nearlyOut)[0]!, /^Antigravity's weekly allowance has 1% left /);
+    assert.match(texts(now(100, marksOf(nearlyOut)))[0]!, /is used up/);
+  });
+
   it("never for a five-hour allowance, or one with no reset time", () => {
     const reading = t3(account("antigravity", [{ kind: "session", label: "Session", used: 100 }, { used: 100, resetsAt: undefined }]));
     const r = run(reading);
@@ -163,6 +172,17 @@ describe("telling allowances apart", () => {
     const pair = (models: number) => t3(account("cursor", [{ kind: "monthly", label: "Cursor Models", used: models }, { kind: "monthly", label: "Overall", used: 95 }]));
     assert.deepEqual(run(pair(95)).notices.map((n) => n.name), ["Cursor monthly allowance"]);
     assert.deepEqual(run(pair(97)).notices.map((n) => n.name), ["Cursor monthly Cursor Models allowance", "Cursor monthly allowance"]);
+  });
+
+  it("Cursor's two names each count when only one of them runs out early", () => {
+    const pair = t3(account("cursor", [{ kind: "monthly", label: "Cursor Models", used: 60 }, { kind: "monthly", label: "Overall", used: 60 }]));
+    assert.deepEqual(run(pair, { history: earlier(pair, 24, 36, 1) }).notices.map((n) => n.name), ["Cursor monthly Cursor Models allowance"]);
+  });
+
+  it("Claude's week and its Fable week are two allowances, also while their numbers are the same", () => {
+    const pair = (used: number) => t3(account("claudeAgent", [{ label: "Fable", used }, { used }]));
+    assert.deepEqual(run(pair(60), { history: earlier(pair(60), 24, 36, 1) }).notices.map((n) => n.name), ["Claude weekly Fable allowance"]);
+    assert.deepEqual(run(pair(95)).notices.map((n) => n.name), ["Claude weekly Fable allowance", "Claude weekly allowance"]);
   });
 
   it("no message, log line, kept reading or mark holds an address", () => {
