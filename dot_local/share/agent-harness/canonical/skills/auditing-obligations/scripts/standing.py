@@ -164,20 +164,6 @@ def read_tsv(path):
     return [dict(zip(cols, l.split("\t"))) for l in lines[1:]]
 
 
-def log_rows():
-    path = runlog.log_path()
-    if not os.path.exists(path):
-        return
-    with open(path, encoding="utf-8") as f:
-        for line in f:
-            try:
-                row = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(row, dict):
-                yield row
-
-
 # ---- the T3 store ----
 
 def open_store(t3_home):
@@ -243,33 +229,6 @@ def due_step(row, today):
     return ""
 
 
-def cost_of(header):
-    """The previous run's list cost, from a `standing-cost` row, written once. None when unavailable."""
-    prev = header.get("run_id")
-    if not prev:
-        return None
-    for row in log_rows():
-        if row.get("action") == "standing-cost" and str(row.get("prev_run_id")) == prev:
-            return row.get("list_usd")
-    try:
-        since = fmt(datetime.datetime.fromtimestamp(int(prev) / 1000, datetime.timezone.utc))
-        until = check_fmt(header["settled_at"]) if header.get("settled_at") else fmt(utcnow())
-    except (ValueError, Refused):
-        return None
-    cmd = [os.environ.get("STANDING_SESSION_COST_BIN") or "session-cost", "--since", since, "--until", until]
-    try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL)
-        m = re.search(r"window:.*? list \$([0-9][0-9,]*(?:\.\d+)?)", r.stdout)
-        if r.returncode != 0 or not m:
-            raise ValueError(f"session-cost exited {r.returncode} with no window line")
-        usd = float(m.group(1).replace(",", ""))
-        runlog.log_run("standing.py", "standing-cost", "ok", prev_run_id=prev, since=since, until=until, list_usd=usd, scope="host-wide upper bound")
-        return usd
-    except (OSError, ValueError, subprocess.SubprocessError) as e:
-        runlog.log_run("standing.py", "standing-cost", "failed", prev_run_id=prev, since=since, until=until, unavailable=type(e).__name__ + ": " + str(e)[:120])
-        return None
-
-
 def run_cut(record, folder, start, end, thread_id, t3_home):
     """0 a cut, 1 nothing in the window on this record, 2 the reader refused, 124 timeout."""
     binary = os.environ.get("STANDING_CUT_BIN")
@@ -291,16 +250,14 @@ def cmd_inputs(a, stats):
     end = fmt(end_dt)
     header, rows = read_ledger()
     start = header.get("window_end") or fmt(end_dt - datetime.timedelta(hours=24))
-    prev_cost = cost_of(header)
     db = open_store(a.t3_home)
     try:
         threads = threads_in(db, start, end) if start < end else []
         due = [r["id"] for r in rows if due_step(r, today)]
         unacked = [r["id"] for r in rows if r["state"] in ("open", "tracked") and r["pending"] and r["pending"] != run_id]
         stats.update(threads=len(threads), due=len(due), unacked=len(unacked), run_id=run_id)
-        cost_line = f"previous run cost: ${prev_cost:.2f} list (host-wide)" if prev_cost is not None else "previous run cost: unavailable"
         if not (threads or due or unacked):
-            print(json.dumps({"wake": False, "text": f"nothing new in [{start}, {end}), nothing due, nothing unacked", "prev_cost_usd": prev_cost}))
+            print(json.dumps({"wake": False, "text": f"nothing new in [{start}, {end}), nothing due, nothing unacked"}))
             return 0
         out = os.path.join(state_dir(), "runs", run_id)
         os.makedirs(os.path.join(out, "threads"), exist_ok=True)
@@ -340,8 +297,8 @@ def cmd_inputs(a, stats):
         with open(os.path.join(out, "NOT-READ.txt"), "w", encoding="utf-8") as f:
             f.write("".join(l + "\n" for l in notread))
         text = "\n".join([f"OUT: {out}", f"window: [{start}, {end})", f"threads with messages: {len(threads)}; findings due for a re-send: {len(due)}; sent but not acknowledged: {len(unacked)}",
-                          f"prev_cost_usd: {prev_cost}", cost_line, f"read from the T3 export, not the record: {len(notread)}" + "".join("\n- " + l for l in notread[:30])])
-        print(json.dumps({"wake": True, "out": out, "text": text, "counts": {"threads": len(threads), "due": len(due), "unacked": len(unacked), "not_read": len(notread)}, "prev_cost_usd": prev_cost}))
+                          f"read from the T3 export, not the record: {len(notread)}" + "".join("\n- " + l for l in notread[:30])])
+        print(json.dumps({"wake": True, "out": out, "text": text, "counts": {"threads": len(threads), "due": len(due), "unacked": len(unacked), "not_read": len(notread)}}))
         return 0
     finally:
         db.close()

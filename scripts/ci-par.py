@@ -322,7 +322,7 @@ DEDICATED = {
     3: ("tests/shx",),
     4: ("tests/release-skills",),
     5: ("tests/run-and-wake", "tests/agent-check"),
-    6: ("tests/seat-models", "tests/ci-par", "tests/t3-hook", "tests/session-cost"),
+    6: ("tests/seat-models", "tests/ci-par", "tests/t3-hook"),
     PACKAGE_LEG: (*PACKAGE_SUITES, "tests/agent-kill-guard"),
     8: (BROWSER_DIR, "tests/fleet-view"),
 }
