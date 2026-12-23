@@ -1,4 +1,4 @@
-"""agent-limits: show and change the memory and core limits that all agent sessions share, and the move of the defaults file from 90- to 40-.
+"""agent-limits: show and change the memory and core limits that all agent sessions share, the mark on T3's server and the shared Codex process, and the move of the defaults file from 90- to 40-.
 
 The rules (what a file sets, which file wins, bounds, wording) are tested as plain tables. The command runs in scratch config, runtime and state folders with a stand-in systemctl, so the real group and the real settings are never touched. The stand-in
 takes only this group's name, saves and applies like `set-property` does, and records every call. It cannot show what systemd itself does at a reload: that was
@@ -65,6 +65,26 @@ elif args[0] == "set-property":
             (group / {"MemoryHigh": "memory.high", "CPUQuota": "cpu.max"}[key]).write_text(live)
 else:
     sys.exit("unexpected: " + args[0])
+"""
+# For the mark. $UNITS is a file with {unit: {property: value}}; it answers `show` for the units that match the names asked for, as systemd 262 does. With RELOAD_AFTER set, a
+# systemd reload comes just before that call and takes the mark off every group whose settings do not set it.
+MARK_SYSTEMCTL = """#!/usr/bin/env python3
+import fnmatch, json, os, sys
+from pathlib import Path
+calls = Path(os.environ["CALLS"])
+with open(calls, "a") as out:
+    out.write(" ".join(sys.argv[1:]) + "\\n")
+units = json.loads(Path(os.environ["UNITS"]).read_text())
+if sys.argv[2] != "show":
+    sys.exit("unexpected: " + sys.argv[2])
+if len(calls.read_text().splitlines()) == int(os.environ.get("RELOAD_AFTER", 0)):
+    for unit in units.values():
+        folder = "/sys/fs/cgroup" + unit["ControlGroup"]
+        if unit["ManagedOOMPreference"] == "none" and "user.oomd_avoid" in os.listxattr(folder):
+            os.removexattr(folder, "user.oomd_avoid")
+names = [arg for arg in sys.argv[3:] if not arg.startswith("--")]
+found = {name: unit for name, unit in units.items() if any(fnmatch.fnmatchcase(name, asked) for asked in names)}
+print("\\n\\n".join("\\n".join("%s=%s" % pair for pair in {"Id": name, **unit}.items()) for name, unit in found.items()))
 """
 
 
@@ -207,6 +227,58 @@ class Rules(unittest.TestCase):
                 self.assertEqual("systemd-oomd" in "".join(self.m.pressure_warning(limit * GIB, used and used * GIB)), named)
 
 
+def shown(unit, group="/g", preference="none", reload="no", files=""):
+    """One unit as `systemctl show` prints it."""
+    return "Id=%s\nControlGroup=%s\nManagedOOMPreference=%s\nNeedDaemonReload=%s\nDropInPaths=%s" % (unit, group, preference, reload, files)
+
+
+class MarkRules(unittest.TestCase):
+    """No files, no processes."""
+    T3, CODEX = "T3's server", "the shared Codex process"
+    FILE = "/c/t3code.service.d/20-memory-mark.conf"
+
+    def test_only_the_two_groups_are_picked_out(self):
+        others = ("t3code-claude-1.scope", "t3code-acp-1.scope", "t3code-terminal-1.scope", "app-t3code.slice", "app-t3code-agents.slice", "t3code-codex-1.service", "my-t3code-codex-1.scope")
+        text = "\n\n".join(map(shown, (*others, "t3code.service", "t3code-codex-1.scope")))
+        self.assertEqual([(g.name, g.unit, g.path) for g in M.groups_in(text)],
+                         [(self.T3, "t3code.service", "/sys/fs/cgroup/g"), (self.CODEX, "t3code-codex-1.scope", "/sys/fs/cgroup/g")])
+
+    def test_a_group_that_does_not_run_is_kept_without_a_folder(self):
+        for name, text, want in (("no Codex process", shown("t3code.service"), ["/sys/fs/cgroup/g", None]), ("an old failed one", shown("t3code.service") + "\n\n" + shown("t3code-codex-1.scope", group=""), ["/sys/fs/cgroup/g", None]),
+                                 ("nothing runs", shown("t3code.service", group=""), [None, None])):
+            with self.subTest(name):
+                self.assertEqual([g.path for g in M.groups_in(text)], want)
+
+    def test_what_the_settings_files_will_do(self):
+        for name, text, want in (("no file", shown("t3code.service"), (None, False)), ("the file", shown("t3code.service", preference="avoid", files="/c/a.conf " + self.FILE), (self.FILE, False)),
+                                 ("another way", shown("t3code.service", preference="avoid", files="/c/a.conf"), ("its systemd settings", False)),
+                                 ("overruled", shown("t3code.service", files=self.FILE), (None, False)), ("not read yet", shown("t3code.service", reload="yes"), (None, True))):
+            with self.subTest(name):
+                group = M.groups_in(text)[0]
+                self.assertEqual((group.source, group.unread), want)
+
+    def test_the_report(self):
+        def group(**values):
+            return M.Group(self.T3, "t3code.service", "/g", **values)
+        on, off = "  T3's server (t3code.service): on", "  T3's server (t3code.service): off"
+        unread = "warning: a settings file of T3's server changed and systemd has not read it yet; the next systemd reload may change the mark."
+        for name, seen, want in (
+                ("on for good", group(marked=True, source=self.FILE), [on]), ("off for good", group(), [off]),
+                ("on until a reload", group(marked=True), [on, "warning: no settings file sets the mark on T3's server, so the next systemd reload takes it off."]),
+                ("off until a reload", group(source=self.FILE), [off, "warning: the next systemd reload or start puts the mark back on T3's server (%s). To keep it off, remove that setting first." % self.FILE]),
+                ("not read yet", group(marked=True, unread=True), [on, unread]), ("not read yet, off", group(source=self.FILE, unread=True), [off, unread]),
+                ("not running", M.Group(self.CODEX, "x", None), ["  the shared Codex process: not running, so there is nothing to mark"])):
+            with self.subTest(name):
+                self.assertEqual(M.mark_report([seen])[1:], want)
+
+    def test_a_mark_that_is_not_as_asked_is_a_problem(self):
+        t3, codex, gone = M.Group(self.T3, "a", "/g", marked=True), M.Group(self.CODEX, "b", "/g"), M.Group(self.CODEX, "c", None)
+        for on, errors, want in ((True, {}, ["the mark on the shared Codex process should be on, but it is off"]), (False, {}, ["the mark on T3's server should be off, but it is on"]),
+                                 (True, {"b": "no", "c": "gone"}, ["the mark on the shared Codex process should be on, but it is off: no"])):
+            with self.subTest(on=on, errors=errors):
+                self.assertEqual(M.not_marked_as([t3, codex, gone], on, errors), want)
+
+
 class Stopped(BaseException):
     """The process ends here."""
 
@@ -224,7 +296,8 @@ def before_each_delete(action):
         BEFORE_A_DELETE.clear()
 
 
-class Command(unittest.TestCase):
+class Scratch(unittest.TestCase):
+    """The command with scratch folders and a stand-in systemctl."""
     @classmethod
     def setUpClass(cls):
         cls.m = load()
@@ -274,11 +347,13 @@ class Command(unittest.TestCase):
     def rows(self):
         return [json.loads(line) for line in self.log.read_text().splitlines()]
 
-    def writes(self):
-        return [line for line in self.calls.read_text().splitlines() if " set-property " in line]
-
     def snapshot(self):
         return {str(p): p.read_text() for d in (self.config, self.run_dir / "systemd", self.group) for p in d.rglob("*") if p.is_file()}
+
+
+class Command(Scratch):
+    def writes(self):
+        return [line for line in self.calls.read_text().splitlines() if " set-property " in line]
 
     # Changes.
 
@@ -480,6 +555,119 @@ class Command(unittest.TestCase):
         self.assertEqual(["\n".join(row["printed"]) + "\n" for row in rows], printed)
         self.assertIn("warning", printed[1])
         self.assertEqual([rows[2][k]["memory"] for k in ("live", "saved", "at_reload")], ["11G", "11G", "13G"])
+
+
+@unittest.skipUnless(hasattr(os, "setxattr"), "the mark is a Linux file attribute")
+class Mark(Scratch):
+    """`agent-limits mark` on scratch folders that stand for the groups; the attribute is a real one."""
+    T3, CODEX, CLAUDE = "t3code.service", "t3code-codex-1a2b3c4d.scope", "t3code-claude-1a2b3c4d.scope"
+
+    def setUp(self):
+        super().setUp()
+        root = self.group.parent
+        (root / "bin/systemctl").write_text(MARK_SYSTEMCTL)
+        self.units = {}
+        self.env["UNITS"] = str(root / "units")
+        self.groups = root / "groups"
+        for unit in (self.T3, self.CODEX, self.CLAUDE, "app-t3code.slice"):
+            self.add(unit)
+
+    def add(self, unit, **properties):
+        (self.groups / unit).mkdir(parents=True, exist_ok=True)
+        self.units[unit] = {"ControlGroup": "/../../..%s" % (self.groups / unit), "ManagedOOMPreference": "none", "NeedDaemonReload": "no", "DropInPaths": "", **properties}
+        Path(self.env["UNITS"]).write_text(json.dumps(self.units))
+
+    def settings(self, unit):
+        file = "/c/%s.d/20-memory-mark.conf" % unit
+        self.add(unit, ManagedOOMPreference="avoid", DropInPaths=file)
+        return file
+
+    def end(self, unit):
+        (self.groups / unit).rmdir()
+        del self.units[unit]
+        Path(self.env["UNITS"]).write_text(json.dumps(self.units))
+
+    def marks(self):
+        """{unit: {attribute: value}} for each group that has any attribute."""
+        found = {p.name: {name: os.getxattr(p, name) for name in os.listxattr(p) if name.startswith("user.")} for p in self.groups.iterdir()}
+        return {unit: marks for unit, marks in found.items() if marks}
+
+    def test_on_marks_the_two_groups_and_no_other_and_off_takes_it_off(self):
+        self.settings(self.T3)
+        self.settings(self.CODEX)
+        before = self.snapshot()
+        out = self.run_it("mark", "on")
+        self.assertEqual(self.marks(), {self.T3: {"user.oomd_avoid": b"1"}, self.CODEX: {"user.oomd_avoid": b"1"}})
+        self.assertIn("T3's server (t3code.service): on\n", out)
+        self.assertIn("the shared Codex process (%s): on\n" % self.CODEX, out)
+        self.assertNotIn("warning", out)
+        self.run_it("mark", "off")
+        self.assertEqual(self.marks(), {})
+        self.assertEqual(self.snapshot(), before)   # no limit and no settings file changed
+        self.assertEqual({line.split()[1] for line in self.calls.read_text().splitlines()}, {"show"})   # no reload, no restart, no set-property
+
+    def test_the_mark_of_another_group_is_left_as_it_is(self):
+        os.setxattr(self.groups / self.CLAUDE, "user.oomd_avoid", b"1")
+        self.run_it("mark", "off")
+        self.assertEqual(self.marks(), {self.CLAUDE: {"user.oomd_avoid": b"1"}})
+
+    def test_on_twice_and_off_twice_are_done(self):
+        for change, want in (("on", {self.T3, self.CODEX}), ("off", set())):
+            for time in ("first", "second"):
+                with self.subTest(change=change, time=time):
+                    self.run_it("mark", change)
+                    self.assertEqual(set(self.marks()), want)
+
+    def test_off_says_when_a_settings_file_brings_the_mark_back(self):
+        file = self.settings(self.T3)
+        self.run_it("mark", "on")
+        out = self.run_it("mark", "off")
+        self.assertEqual(self.marks(), {})
+        self.assertIn("puts the mark back on T3's server (%s)" % file, out)
+        self.assertNotIn("back on the shared Codex process", out)
+
+    def test_with_no_codex_process_t3_is_still_marked_and_that_is_no_error(self):
+        self.end(self.CODEX)
+        out = self.run_it("mark", "on")
+        self.assertEqual(set(self.marks()), {self.T3})
+        self.assertIn("T3's server (t3code.service): on\n", out)
+        self.assertIn("the shared Codex process: not running, so there is nothing to mark\n", out)
+
+    def test_a_group_that_has_just_ended_is_not_running(self):
+        (self.groups / self.CODEX).rmdir()   # systemd still names it
+        self.assertIn("the shared Codex process: not running", self.run_it("mark", "on"))
+
+    def test_a_mark_that_does_not_stick_is_reported_and_the_other_result_is_still_shown(self):
+        self.settings(self.CODEX)
+        out = self.run_it("mark", "on", code=1, RELOAD_AFTER="2")
+        self.assertIn("agent-limits: the mark on T3's server should be on, but it is off\n", out)
+        self.assertIn("the shared Codex process (%s): on\n" % self.CODEX, out)
+        self.assertEqual(self.rows()[-1]["outcome"], "failed")
+
+    @unittest.skipIf(os.geteuid() == 0, "root may write to any folder")
+    def test_a_group_that_refuses_the_mark_is_reported_and_the_other_one_is_marked(self):
+        (self.groups / self.T3).chmod(0o555)
+        out = self.run_it("mark", "on", code=1)
+        self.assertIn("the mark on T3's server should be on, but it is off: [Errno 13] Permission denied", out)
+        self.assertEqual(set(self.marks()), {self.CODEX})
+
+    def test_show_changes_nothing_and_each_run_is_logged(self):
+        self.settings(self.T3)
+        out = self.run_it("mark")
+        self.assertIn("T3's server (t3code.service): off", out)
+        self.assertEqual(self.marks(), {})
+        self.run_it("mark", "on")
+        show, on = self.rows()
+        off_both = {self.T3: "off", self.CODEX: "off"}
+        self.assertEqual([show[k] for k in ("action", "asked", "live", "outcome")], ["mark", "mark", off_both, "done"])
+        self.assertEqual([on[k] for k in ("action", "asked", "old", "new", "live", "at_reload")],
+                         ["mark", "mark on", off_both, "on", {self.T3: "on", self.CODEX: "on"}, {self.T3: "on", self.CODEX: "off"}])
+
+    def test_the_real_command_marks_and_refuses_other_words(self):
+        for args, code, marked in ((("mark", "on"), 0, {self.T3, self.CODEX}), (("mark", self.CLAUDE), 2, {self.T3, self.CODEX}), (("mark", "on", self.CLAUDE), 2, {self.T3, self.CODEX}), (("mark", "off"), 0, set())):
+            with self.subTest(args=args):
+                done = subprocess.run([sys.executable, "-B", str(COMMAND), *args], env=self.env, capture_output=True, text=True, timeout=60)
+                self.assertEqual((done.returncode, set(self.marks())), (code, marked), done.stderr)
 
 
 @unittest.skipUnless(shutil.which("chezmoi"), "chezmoi is required")
