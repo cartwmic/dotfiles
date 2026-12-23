@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """main-batch-run: start a whole-suite run on main by hand, on demand, wait for it, and record its result.
 
-    main-batch-run REPO [--prs N,N,...] [--timeout SECONDS]        REPO is dotfiles (ci.yml) or agent-kit (unit.yml)
+    main-batch-run REPO [--prs N,N,...] [--timeout SECONDS]        REPO is dotfiles (ci.yml)
 
 While a repo's automatic CI is off (its workflow runs by hand only), nothing tests main on its own, and nothing starts a run after a merge: not a merger, not a
 merge tool, not a pin bump (the owner: "disable these runs to not waste compute ... in fact dont even run it"). Merges go on each pull request's
@@ -44,7 +44,7 @@ import subprocess
 import sys
 import time
 
-TARGETS = {"dotfiles": ("cartwmic/dotfiles", "ci.yml"), "agent-kit": ("cartwmic/agent-kit", "unit.yml")}
+TARGETS = {"dotfiles": ("cartwmic/dotfiles", "ci.yml")}
 MEASURES = "~/.local/share/coordinator/workstreams/setup-design-sweep/fast-tests/m30/measures.jsonl"   # the work profile's file
 
 

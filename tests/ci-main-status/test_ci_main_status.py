@@ -522,7 +522,7 @@ def template_repo():
     return _TEMPLATE["path"], _TEMPLATE["shas"]
 
 
-REPOS_GITHUB = {"dotfiles": "cartwmic/dotfiles", "loop-engine": "cartwmic/loop-engine", "agent-kit": "cartwmic/agent-kit",
+REPOS_GITHUB = {"dotfiles": "cartwmic/dotfiles", "loop-engine": "cartwmic/loop-engine",
                 "alert-steward": "cartwmic/alert-steward", "retro": "cartwmic/retro"}
 
 
@@ -580,7 +580,7 @@ class Fixture(unittest.TestCase):
                     "FAKE_GH_LOG": str(self.log), "FAKE_GH_ENV_LOG": str(self.env_log), "FAKE_GH_FIXTURE": str(t / "fixture.json"),
                     "CI_MAIN_STATUS_JOURNAL": str(self.journal), "CI_MAIN_STATUS_LOCK": str(self.lock),
                     "CI_MAIN_STATUS_SINCE": self.c3, "CI_MAIN_STATUS_RETRY_SLEEP": "0",
-                    "CI_MAIN_STATUS_STRICT": "1",   # the tests below read the strict gate; the soft one (a red main only warns, dotfiles and agent-kit) is in tests/ci-main-status/test_soft_main.py
+                    "CI_MAIN_STATUS_STRICT": "1",   # the tests below read the strict gate; the soft one (a red main only warns, dotfiles) is in tests/ci-main-status/test_soft_main.py
                     "XDG_STATE_HOME": str(t / "state"),   # the hidden-red cache and the logs land here, never in the real state folder
                     "CI_MAIN_STATUS_HIDDEN_LOG": str(t / "hidden-red.jsonl")}   # grandfather every commit by default: a test of the hidden-red rule sets an earlier one
         for name in ("GH_CALLER", "GH_URGENT"):   # each test sets these itself; an inherited value must not leak in
@@ -590,7 +590,7 @@ class Fixture(unittest.TestCase):
         self.tmp.cleanup()
 
     def write_fixture(self):
-        repos = {r: str(self.src) for r in ("cartwmic/dotfiles", "cartwmic/loop-engine", "cartwmic/agent-kit", "cartwmic/coordinator",
+        repos = {r: str(self.src) for r in ("cartwmic/dotfiles", "cartwmic/loop-engine", "cartwmic/coordinator",
                                             "cartwmic/alert-steward", "cartwmic/retro")}
         repos.update(getattr(self, "extra_repos", {}))
         Path(self.env["FAKE_GH_FIXTURE"]).write_text(json.dumps(
@@ -607,15 +607,6 @@ class Fixture(unittest.TestCase):
              "fail_path": getattr(self, "fail_path", {}), "reply": getattr(self, "reply", {}),
              "issues": getattr(self, "issues", {}), "squash": getattr(self, "squash", {}),
              "commit_pulls": getattr(self, "commit_pulls", {}), "pull_commits": getattr(self, "pull_commits", {})}))
-
-    def give_kit_receipt(self, head):
-        """What the agent-kit gate also reads on PR 7's head (test_kit_receipt.py covers it): an open PR, a green `unit` check and a kgate whole-suite pass."""
-        self.prs["7"]["state"] = "OPEN"
-        self.check_runs = {"cartwmic/agent-kit": {head: [{"id": 1, "name": "unit", "status": "completed", "conclusion": "success"}]}}
-        log = Path(self.tmp.name) / "kgate.jsonl"
-        log.write_text(json.dumps({"id": "kgate-1", "repo": "agent-kit", "head": head, "tree": git(self.src, "rev-parse", head + "^{tree}"),
-                                   "cmd": "sh -c 'npm ci && npm run typecheck && npm test'", "ran": True, "exit": 0}) + "\n")
-        self.env["CI_MAIN_STATUS_KGATE_LOG"] = str(log)
 
     def dotfiles_runs(self, runs):
         self.runs = {"cartwmic/dotfiles|ci.yml": runs}
@@ -880,7 +871,7 @@ class TipFlag(Fixture):
 
     def test_all_with_tip_is_2_when_one_repo_is_untested_at_the_tip(self):
         runs = {f"cartwmic/{r}|{w}": [run(1, self.c3, "success")]
-                for r, w in (("dotfiles", "ci.yml"), ("loop-engine", "ci.yml"), ("agent-kit", "unit.yml"),
+                for r, w in (("dotfiles", "ci.yml"), ("loop-engine", "ci.yml"),
                              ("alert-steward", "image.yml"))}
         runs["cartwmic/dotfiles|ci.yml"] = [run(2, self.c3, status="queued", age=5), run(1, self.c2, "success", age=1)]
         runs["cartwmic/retro|unit.yml"] = [run(1, self.c3, "success")]
@@ -895,8 +886,7 @@ class TipFlag(Fixture):
 
     def test_all_with_tip_red_beats_untested(self):
         self.runs = {"cartwmic/dotfiles|ci.yml": [run(1, self.c2, "success")],
-                     "cartwmic/loop-engine|ci.yml": [run(1, self.c3, "failure")],
-                     "cartwmic/agent-kit|unit.yml": [run(1, self.c3, "success")]}
+                     "cartwmic/loop-engine|ci.yml": [run(1, self.c3, "failure")]}
         self.journal.write_text(json.dumps({"tip": self.c3, "verdict": "pass"}) + "\n")
         rc, out = self.status("--all", "--tip")
         self.assertEqual(rc, 1, out)
@@ -1000,8 +990,7 @@ class MergeGateFlag(Fixture):
 
     def test_all_with_merge_gate_is_red_beats_untested_and_untested_is_0(self):
         self.runs = {"cartwmic/dotfiles|ci.yml": [run(1, self.c2, "success")],
-                     "cartwmic/loop-engine|ci.yml": [run(1, self.c3, "success")],
-                     "cartwmic/agent-kit|unit.yml": [run(1, self.c3, "success")]}
+                     "cartwmic/loop-engine|ci.yml": [run(1, self.c3, "success")]}
         self.journal.write_text(json.dumps({"tip": self.c3, "verdict": "pass"}) + "\n")
         self.assertEqual(self.status("--all")[0], 2)
         self.assertEqual(self.status("--all", "--merge-gate")[0], 0)
@@ -1063,7 +1052,7 @@ class MergeGateFlag(Fixture):
     def test_every_table_repos_full_name_is_its_table_entry(self):
         # --merge-gate, plain status, --tip and --pr give the same answer for the full name as for the short name,
         # for every table repo that has a GitHub workflow, in any letter case.
-        wf = {"dotfiles": "ci.yml", "loop-engine": "ci.yml", "agent-kit": "unit.yml", "alert-steward": "image.yml",
+        wf = {"dotfiles": "ci.yml", "loop-engine": "ci.yml", "alert-steward": "image.yml",
               "retro": "unit.yml"}
         for short, workflow in wf.items():
             github = REPOS_GITHUB[short]
@@ -1088,8 +1077,9 @@ class MergeGateFlag(Fixture):
         self.assertEqual(self.status("--tip", "dotfiles")[0], 2)
 
 
-PINS_STEP_FULL = "Release pins: fail when a Loop Engine or agent-kit pin lags the latest release (playbook 7c57de5a)"
-KIT_FILES = ["dot_local/share/agent-kit/package.json", "dot_local/share/agent-kit/package-lock.json"]
+PINS_STEP_FULL = "Release pins: fail when a Loop Engine pin lags the latest release (playbook 7c57de5a)"
+PINS_STEP_OLD = "Release pins: fail when a Loop Engine or agent-kit pin lags the latest release (playbook 7c57de5a)"   # its name in runs from before agent-kit was retired
+KIT_FILES = ["dot_local/share/agent-kit/package.json", "dot_local/share/agent-kit/package-lock.json"]   # frozen: a change to them is no pin fix
 LE_FILES = ["dot_config/mise/config.toml", "dot_local/share/agent-harness/canonical/skills/loop-engine/SKILL.md"]
 PR_HEAD = "81b63016555d0346d97e03934ced3abe0e7dc93f"
 
@@ -1130,7 +1120,7 @@ class PinFixException(Fixture):
         git(self.src, "switch", "-q", "main")
         self.set_world()
 
-    def set_world(self, red_steps=None, red_extra_jobs=(), files=KIT_FILES, own_run=None, own_steps=None):
+    def set_world(self, red_steps=None, red_extra_jobs=(), files=LE_FILES, own_run=None, own_steps=None):
         """Run 2 on main's tip c3 is red; PR 7's head has its own pull_request run 3."""
         own_run = own_run or run(3, self.head, "success", event="pull_request", age=7, branch="fix")
         self.dotfiles_runs([run(2, self.c3, "failure", age=5), run(1, self.c2, "success", age=1), own_run])
@@ -1194,16 +1184,42 @@ class PinFixException(Fixture):
         self.assertIn("run view 2 -R cartwmic/dotfiles --attempt 1 --json jobs", calls, "the red run's own attempt is the one read")
         self.assertTrue(any(c.startswith("run list") and f"--commit {self.head}" in c and "--event pull_request" in c for c in calls))
 
-    def test_pass_case_for_a_loop_engine_bump_the_mise_config_and_skills(self):
-        self.set_world(files=LE_FILES)
-        self.assertEqual(self.gate("--pr", "7")[0], 0)
+    def old_step_name(self, *run_ids):
+        """Give the release-pins step of those runs the name it had before agent-kit was retired."""
+        for run_id in run_ids:
+            for job in self.jobs[run_id]:
+                for step in job["steps"]:
+                    if step["name"] == PINS_STEP_FULL:
+                        step["name"] = PINS_STEP_OLD
 
-    def test_pass_case_for_a_combined_bump_both_agent_kit_pins_and_the_loop_engine_files(self):
-        """dotfiles#573: one PR carried the Loop Engine bump and the agent-kit pin, so neither blocked the other."""
-        self.set_world(files=LE_FILES + KIT_FILES)
+    def test_a_red_run_from_before_the_step_was_renamed_is_still_the_pins_step(self):
+        self.old_step_name("2")
         rc, out, err = self.gate("--pr", "7")
         self.assertEqual(rc, 0, out + err)
         self.assertIn("is the pin fix for this red", out)
+        self.assertIn("its own run 3 passed that step", out)
+
+    def test_a_fix_whose_own_run_still_has_the_old_step_name_is_read_too(self):
+        self.old_step_name("3")
+        rc, out, err = self.gate("--pr", "7")
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("its own run 3 passed that step", out)
+
+    def test_the_general_rule_compares_the_renamed_step_as_one_step(self):
+        self.set_world(files=["scripts/check-release-pins.py"])   # not the pin files, so only the general rule can pass it
+        self.old_step_name("2")
+        rc, out, err = self.gate("--pr", "7")
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("passed as a red-main fix: its own full-suite run 3", out)
+        self.set_world(files=["scripts/check-release-pins.py"], own_steps=steps(pins="skipped"))
+        self.old_step_name("2")
+        self.assert_stays_red("run 3 skipped step")
+
+    def test_the_frozen_agent_kit_pin_files_are_no_pin_fix_alone_or_beside_the_loop_engine_files(self):
+        for files in (KIT_FILES, KIT_FILES[:1], LE_FILES + KIT_FILES):
+            with self.subTest(files=files):
+                self.set_world(files=files, own_run=NO_HEAD_RUN)
+                self.assert_stays_red("its diff is not exactly the pin files")
 
     def test_no_pr_given_stays_red(self):
         rc, out, err = self.gate()
@@ -1230,17 +1246,13 @@ class PinFixException(Fixture):
         self.assert_stays_red("failed on more than the release-pins step")
 
     def test_an_extra_file_in_the_diff_stays_red(self):
-        self.set_world(files=KIT_FILES + ["README.md"], own_run=NO_HEAD_RUN)
-        self.assert_stays_red("its diff is not exactly the pin files: " + ", ".join(KIT_FILES + ["README.md"]))
+        self.set_world(files=LE_FILES + ["README.md"], own_run=NO_HEAD_RUN)
+        self.assert_stays_red("its diff is not exactly the pin files: " + ", ".join(LE_FILES + ["README.md"]))
 
     def test_a_file_list_shorter_than_the_changed_file_count_stays_red(self):
         self.set_world(own_run=NO_HEAD_RUN)
         self.prs["7"]["changedFiles"] = 150   # gh returned the pin files but not the other 148
         self.assert_stays_red("gh listed 2 of its 150 changed files")
-
-    def test_half_the_agent_kit_pin_files_stays_red(self):
-        self.set_world(files=KIT_FILES[:1], own_run=NO_HEAD_RUN)
-        self.assert_stays_red("its diff is not exactly the pin files")
 
     def test_loop_engine_skills_without_the_mise_config_stays_red(self):
         self.set_world(files=LE_FILES[1:], own_run=NO_HEAD_RUN)
@@ -1283,8 +1295,8 @@ class PinFixException(Fixture):
         and passed what failed in main, the general rule passes the PR: the pin rule is an extra path, not a limit."""
         worlds = {"another step failed": dict(red_steps=steps(other="failure", pins="skipped")),
                   "pins step and another step failed": dict(red_steps=steps(pins="failure", linux="failure")),
-                  "extra file in the diff": dict(files=KIT_FILES + ["README.md"]),
-                  "half the agent-kit pin files": dict(files=KIT_FILES[:1]),
+                  "extra file in the diff": dict(files=LE_FILES + ["README.md"]),
+                  "the frozen agent-kit pin files": dict(files=KIT_FILES),
                   "loop-engine skills without the mise config": dict(files=LE_FILES[1:]),
                   "loop-engine diff with a file outside the skills": dict(files=LE_FILES + ["dot_local/bin/executable_pr-body-check"])}
         for label, kwargs in worlds.items():
@@ -1366,10 +1378,10 @@ def _red_main_fix_template():
 class RedMainFix(Fixture):
     """--merge-gate REPO --pr N: a red main passes when PR N's own full-suite run on its head tree passed.
 
-    The shape is agent-kit on 2026-11-16: unit.yml fails main in `unit` and `node-floor`; the PR's pull_request run skips both
+    The shape is a `unit.yml` repo on 2026-11-16: unit.yml fails main in `unit` and `node-floor`; the PR's pull_request run skips both
     (so it proves nothing) and its workflow_dispatch run is the full suite.
     """
-    WF = "cartwmic/agent-kit|unit.yml"
+    WF = "cartwmic/retro|unit.yml"
 
     def setUp(self):
         super().setUp()
@@ -1401,9 +1413,7 @@ class RedMainFix(Fixture):
     def pull_request(self, run_id, sha=None, conclusion="success"):
         return run(run_id, sha or self.head, conclusion, event="pull_request", age=run_id, branch="fix"), pull_request_jobs()
 
-    def gate(self, *extra, repo="agent-kit"):
-        if repo == "agent-kit" and "7" in self.prs:
-            self.give_kit_receipt(self.head)
+    def gate(self, *extra, repo="retro"):
         self.write_fixture()
         r = run_gate(SCRIPT, ["--merge-gate", repo, *extra], self.env)
         return r.returncode, r.stdout, r.stderr
@@ -1496,14 +1506,13 @@ class RedMainFix(Fixture):
 
     def test_a_gh_failure_in_the_check_stays_red(self):
         self.world(self.dispatch(4))
-        self.failing_pr = ["cartwmic/agent-kit"]
+        self.failing_pr = ["cartwmic/retro"]
         self.write_fixture()
         self.assert_stays_red("could not read it")
 
     def test_a_green_main_with_pr_prints_what_it_prints_without_it(self):
-        self.WF = "cartwmic/loop-engine|ci.yml"   # agent-kit's gate also reads the head's receipt, so --pr changes what it prints
         self.runs = {self.WF: [run(1, self.c3, "success")]}
-        self.assertEqual(self.gate("--pr", "7", repo="loop-engine")[:2], self.gate(repo="loop-engine")[:2])
+        self.assertEqual(self.gate("--pr", "7")[:2], self.gate()[:2])
 
     def test_a_run_still_queued_with_no_steps_listed_is_passed_over_and_an_older_green_run_decides(self):
         """Documented behaviour (review note n1): nothing has run yet, so it says nothing; it does not refuse."""
@@ -1635,12 +1644,12 @@ class RedMainFix(Fixture):
         self.assertIn(f"put `Handles: {self.c3}` in the PR description (loop-engine squashes from the PR body)", err)
 
     SQUASH_CASES = [   # (repo, workflow, live setting, where the PR carries the line, exit, text that must show, squash_source in the log)
-        ("agent-kit", "unit.yml", "PR_BODY", "body", 0, "", "PR_BODY"),
-        ("agent-kit", "unit.yml", "PR_BODY", "commit", 1, "put `Handles: {sha}` in the PR description", "PR_BODY"),
-        ("agent-kit", "unit.yml", "COMMIT_MESSAGES", "commit", 0, "", "COMMIT_MESSAGES"),
-        ("agent-kit", "unit.yml", "COMMIT_MESSAGES", "body", 1, "put `Handles: {sha}` in the fix's commit message", "COMMIT_MESSAGES"),
-        ("agent-kit", "unit.yml", "BLANK", "commit", 1, "squashes with a blank message (BLANK)", "BLANK"),
-        ("agent-kit", "unit.yml", None, "commit", 0, "could not read cartwmic/agent-kit's squash_merge_commit_message", "fixed:the commit messages"),
+        ("retro", "unit.yml", "PR_BODY", "body", 0, "", "PR_BODY"),
+        ("retro", "unit.yml", "PR_BODY", "commit", 1, "put `Handles: {sha}` in the PR description", "PR_BODY"),
+        ("retro", "unit.yml", "COMMIT_MESSAGES", "commit", 0, "", "COMMIT_MESSAGES"),
+        ("retro", "unit.yml", "COMMIT_MESSAGES", "body", 1, "put `Handles: {sha}` in the fix's commit message", "COMMIT_MESSAGES"),
+        ("retro", "unit.yml", "BLANK", "commit", 1, "squashes with a blank message (BLANK)", "BLANK"),
+        ("retro", "unit.yml", None, "commit", 0, "could not read cartwmic/retro's squash_merge_commit_message", "fixed:the commit messages"),
         ("loop-engine", "ci.yml", None, "body", 0, "using the row's fixed value, the PR body", "fixed:the PR body"),
         ("loop-engine", "ci.yml", "fail:HTTP 403: forbidden", "commit", 1, "put `Handles: {sha}` in the PR description", "fixed:the PR body"),
     ]
@@ -1660,11 +1669,11 @@ class RedMainFix(Fixture):
                 Path(self.env["CI_MAIN_STATUS_HIDDEN_LOG"]).unlink()
 
     def test_a_blank_squash_setting_refuses_a_red_fix_under_its_own_rule(self):
-        self.WF = "cartwmic/agent-kit|unit.yml"
-        self.squash = {"cartwmic/agent-kit": "BLANK"}
+        self.WF = "cartwmic/retro|unit.yml"
+        self.squash = {"cartwmic/retro": "BLANK"}
         self.world(self.dispatch(4))
         self.prs["7"].update(names(self.c3, in_body=True))
-        rc, out, err = self.gate("--pr", "7", repo="agent-kit")
+        rc, out, err = self.gate("--pr", "7", repo="retro")
         self.assertEqual(rc, 1, out + err)
         last = json.loads(Path(self.env["CI_MAIN_STATUS_HIDDEN_LOG"]).read_text().splitlines()[-1])
         self.assertEqual([r["rule"] for r in last["refused"]], ["blank-squash"])
@@ -1699,8 +1708,8 @@ class RedMainFix(Fixture):
         """The pin rule runs first: a pin fix is named as one even though its own run would also satisfy the general rule."""
         pins = PINS_STEP_FULL
         self.dotfiles_world((run(3, self.head, "success", event="pull_request", age=7, branch="fix"), "success"), red_step=pins)
-        self.prs["7"]["files"] = [{"path": f} for f in KIT_FILES]
-        self.prs["7"]["changedFiles"] = len(KIT_FILES)
+        self.prs["7"]["files"] = [{"path": f} for f in LE_FILES]
+        self.prs["7"]["changedFiles"] = len(LE_FILES)
         rc, out, err = self.gate("--pr", "7", repo="dotfiles")
         self.assertEqual(rc, 0, out + err)
         self.assertIn("is the pin fix for this red", out)
@@ -2003,7 +2012,7 @@ def lag_issue(title, ago):
 
 class PinLagLine(Fixture):
     """--merge-gate dotfiles prints one `pin-lag:` warning while the pin-lag issue is open, and never changes the exit code."""
-    TITLE = "Pin lag: loop-engine 0.70.0 -> 0.72.2, agent-kit 0.85.0 -> 0.86.0"
+    TITLE = "Pin lag: loop-engine 0.70.0 -> 0.72.2"
 
     def lines(self, out):
         return [line for line in out.splitlines() if line.startswith("pin-lag:")]
@@ -2013,7 +2022,7 @@ class PinLagLine(Fixture):
         self.reply = {"issue list": lag_issue(self.TITLE, datetime.timedelta(hours=3, minutes=12, seconds=30))}
         rc, out = self.status("--merge-gate", "dotfiles")
         self.assertEqual(rc, 0, out)
-        self.assertEqual(self.lines(out), ["pin-lag: loop-engine 0.70.0 -> 0.72.2, agent-kit 0.85.0 -> 0.86.0, open 3h 12m (https://github.com/cartwmic/dotfiles/issues/1019)"])
+        self.assertEqual(self.lines(out), ["pin-lag: loop-engine 0.70.0 -> 0.72.2, open 3h 12m (https://github.com/cartwmic/dotfiles/issues/1019)"])
         self.assertIn("GREEN", out)
         self.assertIn("--label pin-lag --state open", self.log.read_text())
         (record,) = [json.loads(l) for l in Path(self.env["CI_MAIN_STATUS_HIDDEN_LOG"]).read_text().splitlines()]
@@ -2094,7 +2103,7 @@ class RepoSettingsLine(Fixture):
         return self.status("--merge-gate", repo)
 
     def test_an_open_issue_for_the_repo_prints_one_line_and_the_exit_stays_0(self):
-        other = settings_issue("Repo settings: cartwmic/agent-kit differs (1)")
+        other = settings_issue("Repo settings: cartwmic/retro differs (1)")
         for title, tail in ((self.DIFFERS, "differs (3)"), (self.UNREAD, "could not be read at the last pin bump")):
             with self.subTest(title=title):
                 rc, out = self.gate([other, settings_issue(title)])
@@ -2105,7 +2114,7 @@ class RepoSettingsLine(Fixture):
                 self.assertEqual((last["repo_settings"], last["repo_settings_error"]), (self.lines(out)[0], None))
 
     def test_no_issue_for_the_repo_prints_no_line_and_a_red_main_still_refuses(self):
-        rc, out = self.gate([settings_issue("Repo settings: cartwmic/agent-kit differs (1)")])
+        rc, out = self.gate([settings_issue("Repo settings: cartwmic/retro differs (1)")])
         self.assertEqual((rc, self.lines(out)), (0, []))
         self.runs = {"cartwmic/loop-engine|ci.yml": [run(2, self.c3, "failure", age=5), run(1, self.c2, "success", age=1)]}
         self.reply = {self.LABEL_READ: json.dumps([settings_issue(self.DIFFERS)])}
@@ -2137,11 +2146,12 @@ class PinFixCopiesMatchTheirSources(unittest.TestCase):
     def test_file_lists_and_step_name(self):
         gate = self.load("gate_under_test", "dot_local/bin/executable_ci-main-status")
         engine = self.load("loop_engine_bump_under_test", "dot_local/user_scripts/executable_loop_engine_bump.py")
-        self.assertEqual([f for f in gate.AGENT_KIT_PIN_FILES if not (REPO / f).is_file()], [])   # the frozen pin has no bump script (docs/agent-kit-frozen.md)
         self.assertEqual(gate.LOOP_ENGINE_MISE_CONFIG, engine.MISE_CONFIG)
         self.assertEqual(gate.LOOP_ENGINE_SKILLS, engine.SKILLS + "/")
         workflow = (REPO / ".github/workflows/ci.yml").read_text()
-        self.assertIn(f"name: \"{gate.PINS_STEP} (playbook 7c57de5a)\"", workflow)
+        self.assertIn(f'name: "{PINS_STEP_FULL}"', workflow)
+        for name in (PINS_STEP_FULL, PINS_STEP_OLD):
+            self.assertTrue(name.startswith(gate.PINS_STEP), name)
         self.assertIn("\n  release-pins:\n", workflow)   # the step lives in its own job, which `tests` does not wait for or depend on
         self.assertNotIn(gate.PINS_STEP, workflow.split("\n  release-pins:\n")[0].split("\n  tests:\n")[1])
 
@@ -2155,7 +2165,7 @@ class AllAndHomelab(Fixture):
         self.assertEqual(rc, 1, out)
         self.assertIn("dotfiles: RED", out)
         self.assertIn("loop-engine: UNTESTED", out)
-        self.assertIn("agent-kit: UNTESTED", out)
+        self.assertNotIn("agent-kit", out)
         self.assertIn("coordinator: GREEN", out)
         self.assertIn("homelab: n/a", out)
         self.assertIn("amazon-itemizer: n/a", out)
@@ -2164,8 +2174,7 @@ class AllAndHomelab(Fixture):
 
     def test_all_untested_without_red_exits_2(self):
         self.runs = {"cartwmic/dotfiles|ci.yml": [run(1, self.c3, "success")],
-                     "cartwmic/loop-engine|ci.yml": [run(2, self.c2, "success")],
-                     "cartwmic/agent-kit|unit.yml": [run(3, self.c3, "success")]}
+                     "cartwmic/loop-engine|ci.yml": [run(2, self.c2, "success")]}
         self.journal.write_text(json.dumps({"tip": self.c3, "verdict": "pass"}) + "\n")
         rc, out = self.status("--all")
         self.assertEqual(rc, 2, out)
@@ -2191,7 +2200,7 @@ class AllAndHomelab(Fixture):
         self.env["PATH"] = str(empty)
         rc, out = self.status("--all")
         self.assertEqual(rc, 1, out)
-        for name in ("dotfiles", "loop-engine", "agent-kit", "coordinator", "alert-steward", "retro"):
+        for name in ("dotfiles", "loop-engine", "coordinator", "alert-steward", "retro"):
             self.assertIn(f"{name}: ERROR  cannot read state: gh could not start", out)
         self.assertIn("homelab: n/a", out)
         self.assertIn("amazon-itemizer: n/a", out)
@@ -2786,6 +2795,14 @@ class AnyRepo(AnyRepoFixture):
         rc, out = self.status("no-such-repo")
         self.assertEqual(rc, 1, out)
         self.assertIn("usage:", out)
+
+    def test_agent_kit_gets_the_answer_any_unknown_repository_gets(self):
+        """agent-kit is retired (docs/agent-kit-frozen.md): it has no row, by short name or by full name."""
+        for form in ([], ["--merge-gate"], ["--tip"], ["--merge-gate", "--pr", "7"]):
+            with self.subTest(form=form):
+                self.assertEqual(self.status(*form, "agent-kit"), self.status(*form, "no-such-repo"))
+                gate = [self.status(*form, f"cartwmic/{name}") for name in ("agent-kit", "no-such-repo")]
+                self.assertEqual((gate[0][0], gate[0][1].replace("cartwmic/agent-kit", "cartwmic/no-such-repo")), gate[1])
 
     def test_a_table_repo_by_full_name_does_not_use_this_path(self):
         # A table repo's full name is its table entry (the whole CI run), not a required-checks read: see

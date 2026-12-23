@@ -12,7 +12,7 @@ P = os.path.expanduser("~/.claude/projects")
 seat = {}
 for l in open(os.path.join(a.out, "sessions.jsonl")):
     d = json.loads(l); seat[d["path"]] = ("subagent" if d["is_sub"] else d["seat_label"])
-BASH = {"loop_engine_bump": r"loop_engine_bump", "agent_kit_bump": r"agent_kit_bump", "release_prep": r"release-prep|release\.yml",
+BASH = {"loop_engine_bump": r"loop_engine_bump", "release_prep": r"release-prep|release\.yml",
         "git_describe_tags": r"git describe --tags", "reviewer_brief_cat": r"(cat|sed|head|bat|less)\b[^|;&]*reviewer-brief",
         "design_principles_cat": r"(cat|sed|head|bat|less)\b[^|;&]*design-principles", "findings_contract_cat": r"(cat|sed|head)\b[^|;&]*findings-contract",
         "pr_decisions_check": r"pr-decisions-check", "merge_pr_sh": r"merge-pr\.sh"}

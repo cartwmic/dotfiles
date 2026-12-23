@@ -74,11 +74,11 @@ class ProfileGate(unittest.TestCase):
                 self.assertNotIn("using-lean-change-provider", run.stdout)
 
     def test_work_mise_shells_and_guide_match_the_pre_split_bytes(self):
-        # SHA-256 of the literal work files at be668c77a. The test also runs in archives without .git.
+        # SHA-256 of the literal work files at be668c77a; the README's is from after the agent-kit version script left its text. The test also runs in archives without .git.
         baseline = {
             ".zshenv": "9d937ce45b18f618172d9ff5d24eeefae96ecb1f736d13ca963c701a2a41b1d4",
             ".zprofile": "50402468bbb5000b0bed90aee00cc888f1852eaf128ffc6cbe1e16d7ad1eedd8",
-            ".local/share/agent-harness/README.md": "dbe1c456d227340f4e9ebfa385a19529e5c0f6c6d311361fbf92a869e315f45a",
+            ".local/share/agent-harness/README.md": "514af9741c9ac5f487eef041dd8fbe0f487077c518f5f514d4f7142ce0e542d4",
         }
         work = source_tree.ScratchChezmoi("axon-work-computer")
         for target, expected in baseline.items():
