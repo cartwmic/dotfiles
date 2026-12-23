@@ -154,6 +154,12 @@ harness: `pi mcp login ticktick`, `codex mcp login ticktick`, or Claude's `/mcp`
 menu. Credentials stay in the harness's local OAuth store, not in canonical
 configuration or 1Password adapter metadata. In a running Pi session, use
 `/reload` after applying, then `/mcp login ticktick`.
+{{- if eq .profile "personal" }}
+
+**When you change the Plane key** in 1Password, run `systemctl --user restart plane-shared` on omarchy: all agent sessions there
+use one running copy of the Plane tools, and it reads the key at its start. If 1Password or the network was away during that
+restart, run it once more when they are back. See [docs/plane-shared.md](../../../docs/plane-shared.md).
+{{- end }}
 
 Cursor keeps each MCP sign-in per folder, so a sign-in made from `~` does not reach T3 Cursor children, which start in
 another folder. `cursor-mcp-login` signs in for the folder those children use, one server at a time with a timeout, and
