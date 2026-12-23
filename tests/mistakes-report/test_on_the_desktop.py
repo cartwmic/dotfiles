@@ -30,7 +30,7 @@ MAY_NAME = {".chezmoiremove", "tests/mistakes-report/test_on_the_desktop.py", "t
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "the report is installed on Linux only")
 class ThePage(unittest.TestCase):
-    def test_it_counts_the_desktops_refused_actions_and_names_no_log_as_missing(self):
+    def test_it_counts_the_desktops_refused_actions_says_so_at_its_top_and_names_no_log_as_missing(self):
         now = datetime.now(timezone.utc)
 
         def ago(minutes):
@@ -60,10 +60,12 @@ class ThePage(unittest.TestCase):
             command = home / ".local/bin/mistakes-report"
             command.parent.mkdir(parents=True)
             shutil.copy(REPO / "dot_local/bin/executable_mistakes-report", command)
-            done = subprocess.run(["sh", str(command), "--no-publish"], env={"HOME": tmp, "PATH": os.environ["PATH"], "STEWARD_HOSTNAME": "omarchy"}, capture_output=True, text=True, timeout=60)
+            done = subprocess.run(["sh", str(command), "--no-publish", "--computers", "Read: omarchy (this computer). Not read: agent-host (<why>)."], env={"HOME": tmp, "PATH": os.environ["PATH"], "STEWARD_HOSTNAME": "omarchy"}, capture_output=True, text=True, timeout=60)
             self.assertEqual((done.returncode, done.stderr), (0, ""))
             page = htmllib.unescape(re.sub(r"<[^>]+>", " ", (state / "mistakes-report/page.html").read_text()))
             record = json.loads((state / "mistakes-report/runs.jsonl").read_text().splitlines()[-1])
+        top = page[:page.index("How the process did")]
+        self.assertRegex(top, r"This page counts omarchy only\.\s+Read: omarchy \(this computer\)\. Not read: agent-host \(<why>\)\.")
         self.assertRegex(page, r"stash\s+3\s")
         self.assertEqual((record["logs_missing"], record["logs_old"]), ([], []))
         for words in ("not copied", "last copied", "the pod"):

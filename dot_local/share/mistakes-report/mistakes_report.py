@@ -351,6 +351,8 @@ def render_page(m):
     out.append('<section><p class="eyebrow">Weekly report · made %s UTC</p><h1>%s</h1>' % (m["generated"], h(TITLE)))
     out.append("<p><strong>This week:</strong> %s (UTC). <strong>Last week:</strong> %s. %s</p></section>"
                % (fmt_range(*m["this"]), fmt_range(*m["last"]), h(m["last_source"])))
+    if m["computers"]:
+        out[-1] = out[-1].replace("</section>", "<p><strong>This page counts %s only.</strong> %s</p></section>" % (h(m["counted"]), h(m["computers"])))
     out.append(m["process_html"])
     out.append('<section><div class="card"><h2>How to read this</h2><ul>'
                "<li>Your agents keep making some mistakes more than once. This page counts them so you can fix the biggest one at its root (a check or a test) instead of patching each case.</li>"
@@ -539,7 +541,7 @@ def run(a, model_fn=None, now=None):
                           "escape": examples(items, labels, "escape", {})},
              "tools": tool_rows(this_rows, last_rows, failures), "exits": {"this": this_exits, "last": last_exits}, "partial_logs": partial,
              "usage": usage, "cached": cached, "stats": stats, "totals": totals, "process_html": process_html,
-             "sessions_from": where[0].name if len(where) > 1 else ""}
+             "computers": a.computers, "counted": " and ".join(m.name for m in where), "sessions_from": where[0].name if len(where) > 1 else ""}
     html = render_page(model)
     Path(a.state_dir).mkdir(parents=True, exist_ok=True)
     Path(a.state_dir, "page.html").write_text(html)
@@ -571,6 +573,7 @@ def parser():
     p.add_argument("--sessions-dir", default=os.path.expanduser("~/.claude/projects"))
     p.add_argument("--logs-root", default=state, help="the folder that holds coordinator/, agent-harness/, agent-ops/ and public-text-check/")
     p.add_argument("--copy-root", help="the copy of omarchy's logs, laid out like --logs-root (default ~/omarchy-state; on omarchy itself, none)")
+    p.add_argument("--computers", default="", help="a sentence for the top of the page: which computers were read, and which were not and why")
     p.add_argument("--state-dir", default=os.path.join(state, "mistakes-report"))
     p.add_argument("--classes", default=str(HERE / "classes.json"))
     p.add_argument("--shartifacts", default=os.environ.get("SHARTIFACTS_URL") or "https://shartifacts.internal.cartwmic.com")

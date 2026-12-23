@@ -12,6 +12,14 @@
 # `t3-task` rows record T3 schedules, including one-off reminders and recurring agent tasks. Pause them in the host's T3.
 # Where present, `task_id` is the exact T3 id. The key omits its colon. Nothing here reads `task_id` or `enabled` for these rows.
 version: 1
+# Which other linked T3 computers the look-back jobs read (steward-retro, and by name only steward-retro-mistakes-report): the one setting for it, read when a job starts. An empty list, or none, means only the computer the job runs on.
+# A computer that is linked and not listed is never read. One row a line, as JSON: `id` (`t3 environment list`), `name` for the reports, `folder` where the helper's thread opens there (an existing one, by its full path),
+# and `model` for a computer without the app of this machine's scout model. The parser is linkedComputers in workflow_clients/look-back.ts: a list it cannot read stops the job and is reported.
+look_back_computers:
+  - {"id": "7ad32af8-9b48-4bfa-b26c-11941e5aadac", "name": "agent-host", "folder": "/home/agent/.t3/scratch"}
+  - {"id": "20ae0de8-5e82-4a28-8a23-04297a811dd2", "name": "budget-steward", "folder": "/data/agent/work", "model": {"instanceId": "pi", "model": "steward-hub/claude-sonnet-5-5"}}
+  - {"id": "b02c9d78-14e1-42cf-8bdf-6212a10bb917", "name": "homelab-steward", "folder": "/home/agent/.t3/scratch"}
+  - {"id": "03a02725-381c-482f-8342-759723cd7110", "name": "spotify-steward", "folder": "/home/agent/spotify-steward"}
 schedules:
   steward-x-list:
     kind: t3-workflow
@@ -36,7 +44,7 @@ schedules:
     hosts: [omarchy]
     approved_by: michael
     approved_at: "2026-12-02"
-    notes: "Daily retro of recurring mistakes and friction, plus the weekly retro on Mondays (read-only). On omarchy since 2026-12-23 (before that on agent-host): the work and its logs are there."
+    notes: "Daily retro of recurring mistakes and friction, plus the weekly retro on Mondays (read-only). A read-only helper on each computer of look_back_computers counts what happened there. On omarchy since 2026-12-23 (before that on agent-host): the work and its logs are there."
   steward-board-grooming:
     kind: t3-workflow
     schedule: "daily 07:00"

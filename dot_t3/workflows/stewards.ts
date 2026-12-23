@@ -11,8 +11,10 @@ import { harnessOfInstance, isLeadJob, loadSeatModels, modelOf } from "../../.lo
 import { runCommand as runIntentCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import { appendWorkflowRow, makeAskOwner, readThreadId, sendToThread, setThreadModel } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
-import { scheduleApproval, scheduleApprovalNow, approvalSkipDetail, stewardHostname } from "../../.local/share/agent-harness/workflow_clients/schedule-approval.ts";
+import { scheduleApproval, scheduleApprovalNow, approvalsPath, approvalSkipDetail, stewardHostname } from "../../.local/share/agent-harness/workflow_clients/schedule-approval.ts";
 import { LOG_PATH, DAY_MS, DAILY_SLACK_MS, appendWorkflowLog, checkPath, runCommandResult, lastLineOf, readLines, rowTime } from "../../.local/share/agent-harness/workflow_clients/scheduled-runtime.ts";
+import { computersBrief, computersReport, helperBrief, linkedComputers, readingOf } from "../../.local/share/agent-harness/workflow_clients/look-back.ts";
+import type { HelperResult, LinkedComputer, Reading } from "../../.local/share/agent-harness/workflow_clients/look-back.ts";
 import { deliverNotice } from "../../.local/share/agent-harness/workflow_clients/watchdog-scan.ts";
 export { scheduleApproval };
 
@@ -241,6 +243,57 @@ async function intentReplay(): Promise<PrecheckResult> {
   return { status: passed.length ? "wake" : "finding", text: passed.map((check) => `### ${check.pr}\n${check.block}`).join("\n\n"), detail: "", runId: 0, report: replayReport(checks, list, unlisted) };
 }
 
+// ---- the other linked computers of a look-back job (look-back.ts) ----
+
+const HelperReturns = Schema.Struct({
+  status: Schema.Literals(["read", "not-read"]),
+  json: Schema.String,
+  check: Schema.String,
+  mistakes: Schema.Array(Schema.Struct({ what: Schema.String, count: Schema.Number, where: Schema.String, fix: Schema.String })),
+  why: Schema.String,
+});
+// The list says which computers; T3 starts one helper on each, side by side, and stops it at the time limit. One that cannot be reached is an answer here, not a stopped run. A list or a settings file that cannot be read gives `failed`.
+function* readComputers(name: string, reads: NonNullable<StewardSpec["reads"]>) {
+  const setUp = yield* step(
+    "read-computer-list",
+    { returns: Schema.Struct({ failed: Schema.String, here: Schema.String, days: Schema.Number, program: Schema.String, computersJson: Schema.String }) },
+    Effect.gen(function* () {
+      try {
+        const listed = linkedComputers(fs.readFileSync(approvalsPath(), "utf8"));
+        const scout = loadSeatModels().scout;
+        const computers = listed.map((c) => ({ ...c, label: c.model ? `${c.model.model} in ${c.model.instanceId}` : scout.label, model: c.model ?? modelOf(scout) }));
+        const program = fs.readFileSync(path.join(stewardChecksDir(), "count_days.py"), "utf8");
+        return { failed: "", here: stewardHostname(), days: reads === "day" && new Date().getDay() !== 1 ? 1 : 7, program, computersJson: JSON.stringify(computers) };
+      } catch (err) {
+        const failed = String((err as Error).message ?? err).slice(0, 240);
+        appendWorkflowLog(name, "config-failed", failed);
+        return { failed, here: "", days: 0, program: "", computersJson: "[]" };
+      }
+    }),
+  );
+  const { failed, here, days, program } = setUp;
+  const computers = JSON.parse(setUp.computersJson) as Array<LinkedComputer & { label: string }>;
+  if (reads === "names") return { failed, here, readings: computers.map((c): Reading => ({ name: c.name, notRead: "this report does not read other computers yet", mistakes: [] })) };
+  const readings: Reading[] = yield* Effect.all(
+    computers.map((c) =>
+      Effect.gen(function* () {
+        const result = yield* agent.try(`read-${c.name}`, {
+          environment: c.id,
+          project: c.folder,
+          model: c.model,
+          title: `${name}: read this computer`,
+          brief: helperBrief(c.label, program, days, reads === "day"),
+          returns: HelperReturns,
+          timeout: "10 minutes",
+        });
+        return readingOf(c.name, result as { outcome: string; value?: HelperResult; reason?: unknown }, program, days);
+      }),
+    ),
+    { concurrency: "unbounded" },
+  );
+  return { failed, here, readings };
+}
+
 interface StewardSpec {
   name: string;
   // The key in steward-threads.json. Schedules of one family share it (one durable thread), so they must fire at different times; a schedule that can fire alongside another gets its own.
@@ -257,6 +310,8 @@ interface StewardSpec {
   // Per-turn timeout string (default "10 minutes"; longer for multi-PR Monday retro jobs).
   timeout?: string;
   precheck?: Precheck;
+  // The job also covers the computers of `look_back_computers` in schedule-approvals.yaml. `day`: a helper counts the last day there (on Mondays the last 7) and names mistakes that repeat. `names`: no helper starts, and the report says that they are not read.
+  reads?: "day" | "names";
   // `coordinator`: a reply that is not HEALTHY goes to the Coordinator thread as one plain message (`sendToThread`) and opens no card. `deliverHeader` starts the message (default `<name>:`).
   deliver?: "coordinator";
   deliverHeader?: string;
@@ -445,10 +500,14 @@ const STEWARDS: StewardSpec[] = [
     name: "steward-retro",
     threadKey: "steward-retro",
     trigger: daily("17:30"),
+    timeout: "20 minutes",
     project: SCRATCH_PROJECT,
+    reads: "day",
     task:
       "Daily retro of today's agent work: find recurring mistakes and friction (the same correction twice, repeated review findings, failed or stalled runs) " +
-      "from ~/.local/state/agent-ops/*.jsonl and today's session records, and from the retro repo ~/git/retro when it has anything newer (its entry point is ~/git/retro/src/retro-cli/main.ts). Read-only: change nothing. Name each pattern with evidence and a suggested fix; otherwise reply NONE.",
+      "from ~/.local/state/agent-ops/*.jsonl and today's session records, and from the retro repo ~/git/retro when it has anything newer (its entry point is ~/git/retro/src/retro-cli/main.ts). Read-only: change nothing. " +
+      "The brief also has the counts, and the mistakes that repeat, of the other computers over the same time. Look for patterns there and across the computers too: many failed runs, jobs or landings on one of them are a pattern. Name the computer with every number that is not from this one. " +
+      "This workflow writes above and below your reply which computers were read and what is missing there: do not write that yourself. Name each pattern with evidence and a suggested fix; otherwise reply NONE.",
     mondayTask:
       "It is Monday: also do the weekly retro over the last 7 days, and say which patterns repeat across days, not only today's. The latest weekly mistakes report URL is in the `steward-retro-mistakes-report` row of ~/.local/state/agent-ops/workflows.jsonl (its detail): read that page too.",
   },
@@ -458,6 +517,7 @@ const STEWARDS: StewardSpec[] = [
     trigger: daily("07:30"),
     weekday: 1,
     project: SCRATCH_PROJECT,
+    reads: "names",
     // Runs the weekly report and logs the page URL. It never wakes a model, as the legacy mistakes-weekly check never woke the lead; the task is only used if a later change makes the check wake.
     precheck: { kind: "mistakes-report", timeoutMs: 15 * 60_000 },
     task: `Read the weekly mistakes report named below and report the patterns that repeat. ${SCOUT_RULE} Reply NONE if there is nothing new.`,
@@ -537,7 +597,8 @@ interface PrecheckResult {
 }
 
 
-async function runPrecheck(spec: StewardSpec): Promise<PrecheckResult> {
+// `computers`: which computers were read, for a report that says it at its top.
+async function runPrecheck(spec: StewardSpec, computers: string): Promise<PrecheckResult> {
   const pre = spec.precheck!;
   const now = new Date();
   const runId = pre.kind === "steward-check" || pre.kind === "skill-script" ? now.getTime() : 0;
@@ -546,7 +607,7 @@ async function runPrecheck(spec: StewardSpec): Promise<PrecheckResult> {
   if (pre.kind === "mistakes-report") {
     const bin = process.env.STEWARD_MISTAKES_REPORT_BIN || path.join(os.homedir(), ".local/bin/mistakes-report");
     if (!fs.existsSync(bin)) return fail(`mistakes-report is not installed (${bin})`);
-    const r = await runCommandResult(bin, [], { timeout: pre.timeoutMs, env: { ...process.env, PATH: checkPath() } });
+    const r = await runCommandResult(bin, ["--computers", computers], { timeout: pre.timeoutMs, env: { ...process.env, PATH: checkPath() } });
     if (r.code !== 0) return fail(lastLineOf(r.stderr) || `mistakes-report exited ${r.code}`);
     const url = lastLineOf(r.stdout);
     if (!/^https?:\/\/\S+$/.test(url)) return fail("mistakes-report printed no page URL (its last line was not one)");
@@ -665,18 +726,30 @@ for (const spec of STEWARDS) {
         if (!due.due) return { outcome: due.outcome, summary: due.detail };
       }
 
-      // The model-free check, when the steward has one. Quiet: logged, no model. Failed: logged as `precheck-failed` (the watchdog alerts on it), no model. Wake: its text goes into the brief.
-      let checkText = "";
-      // The rows of the rest of this run repeat the check's run id (`run_id`), so a row in steward-checks.jsonl matches the row of the run that called the check.
+      // The rows of the rest of this run repeat the check's run id (`run_id`), so a row in steward-checks.jsonl matches the row of the run that called the check, and the computers that were read and not read (`read`, `not_read`).
       let runExtra: Record<string, unknown> = {};
       let ownReport: RunReport | undefined; // see RunReport
+      let readings: Reading[] = [];
+      let computers = "";
+      if (spec.reads) {
+        const others = yield* readComputers(spec.name, spec.reads);
+        if (others.failed) return yield* end({ outcome: "config-failed", summary: others.failed });
+        readings = others.readings;
+        const report = computersReport(others.here, readings);
+        computers = report.top;
+        runExtra = { read: [others.here, ...readings.filter((r) => r.counts).map((r) => r.name)], not_read: readings.filter((r) => !r.counts).map((r) => r.name) };
+        if (spec.reads === "day") ownReport = report;
+      }
+
+      // The model-free check, when the steward has one. Quiet: logged, no model. Failed: logged as `precheck-failed` (the watchdog alerts on it), no model. Wake: its text goes into the brief.
+      let checkText = "";
       if (spec.precheck) {
         const pre = yield* step(
           "run-precheck",
           { returns: Schema.Struct({ status: Schema.String, text: Schema.String, detail: Schema.String, runId: Schema.Number, report: Schema.optionalKey(Schema.Struct({ top: Schema.String, rest: Schema.String, finding: Schema.Boolean })) }) },
           Effect.gen(function* () {
-            const r = yield* Effect.promise(() => runPrecheck(spec));
-            const withRun = r.runId ? { run_id: r.runId } : {};
+            const r = yield* Effect.promise(() => runPrecheck(spec, computers));
+            const withRun = r.runId ? { ...runExtra, run_id: r.runId } : runExtra;
             if (r.status === "failed") appendWorkflowLog(spec.name, "precheck-failed", r.detail, withRun);
             else if (r.status === "unavailable") appendWorkflowLog(spec.name, "precheck-unavailable", r.detail, withRun);
             else if (r.status === "quiet") appendWorkflowLog(spec.name, "precheck-quiet", r.detail, withRun);
@@ -686,7 +759,7 @@ for (const spec of STEWARDS) {
         if (pre.status === "failed") return yield* end({ outcome: "precheck-failed", summary: pre.detail });
         if (pre.status === "quiet") return { outcome: "precheck-quiet", summary: pre.detail };
         checkText = pre.status === "wake" ? pre.text : "";
-        if (pre.runId) runExtra = { run_id: pre.runId };
+        if (pre.runId) runExtra = { ...runExtra, run_id: pre.runId };
         ownReport = pre.report;
         if (ownReport && pre.status === "finding") return yield* tellFinding([ownReport.top, ownReport.rest].filter(Boolean).join("\n")); // nothing for a model to do
       }
@@ -725,7 +798,7 @@ for (const spec of STEWARDS) {
       const reportLine = `If something blocks or hampers you and you can still go on (a tool fails, this brief is wrong, a limit is too tight, access is missing), run \`agent-report ${shq(spec.name)} 'run-steward' ${seat} "one line"\`, then keep working. Whatever it prints, carry on; do not stop or ask. Nothing answers it; it is read later.`;
       // Scout is a model setting with no role file, so the brief itself carries the standing rules of a daily read.
       const dailyRule = seatTitle === "Scout" ? "This is one thread, continued on every run: read your earlier turns first and report only what changed. Give the source of every number.\n" : "";
-      const brief = `Seat: ${seatTitle} — ${loaded.label}\n${dailyRule}${spec.task}${loaded.monday && spec.mondayTask ? ` ${spec.mondayTask}` : ""}\n\n${reportLine}${checkText ? `\n\nCheck output:\n${checkText}` : ""}`;
+      const brief = `Seat: ${seatTitle} — ${loaded.label}\n${dailyRule}${spec.task}${loaded.monday && spec.mondayTask ? ` ${spec.mondayTask}` : ""}\n\n${reportLine}${readings.length ? `\n\n${computersBrief(readings)}` : ""}${checkText ? `\n\nCheck output:\n${checkText}` : ""}`;
       const fresh = { project: spec.project, model: seatModel, title: spec.name, brief, timeout: turnTimeout };
 
       // Continue the saved thread.

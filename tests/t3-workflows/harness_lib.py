@@ -315,6 +315,7 @@ const opFakeIntact = () => { try { return fs.readFileSync(opFake, 'utf8') === '#
 const checksDir = path.join(tmpRoot, 'steward-checks');
 fs.mkdirSync(checksDir, { recursive: true });
 const checkLog = path.join(tmpRoot, 'check-calls.log');
+fs.copyFileSync(path.resolve(wfDir, '../../dot_local/share/steward-checks/count_days.py'), path.join(checksDir, 'count_days.py'));   // the real program that a look-back job sends to the linked computers
 const checkIn = (script) => path.join(tmpRoot, `${script}.stdin`);
 const checkMode = (script) => path.join(tmpRoot, `${script}.mode`);
 for (const script of ['burn-check.ts']) {
@@ -855,7 +856,7 @@ const passReply = (name) => (
 // timeoutAsks: names of asks that nobody answers (the ask comes back as Option.none()); beforeAsk: a hook called with the ask's name before it is answered.
 // `script.journal` holds the value each step of the current run returned, by name. A run started with `script.replayJournal` set to an earlier run's journal skips the body of every step that is in it and
 // takes the journaled value, as T3 does when it resumes a run it suspended on an agent or an ask (a replay never re-runs a step body). This models that rule; it is not T3's own runtime.
-const script = { journal: {}, replayJournal: null, repo: '', reply: passReply, fails: () => null, answer: () => 'approve', reason: () => 'a stated reason', deadThreads: new Set(), timeoutAsks: new Set(), beforeAsk: null, failsWithThread: () => false, store: new Map(), openCards: [], threadTitles: {}, answeredBy: () => (script.threadTitles[process.env.T3CODE_THREAD_ID] ?? 'Decision inbox: test'), hasRawAnswer: false, rawAnswer: undefined,
+const script = { journal: {}, replayJournal: null, repo: '', reply: passReply, computer: (_name, opts) => computerRead(opts), fails: () => null, answer: () => 'approve', reason: () => 'a stated reason', deadThreads: new Set(), timeoutAsks: new Set(), beforeAsk: null, failsWithThread: () => false, store: new Map(), openCards: [], threadTitles: {}, answeredBy: () => (script.threadTitles[process.env.T3CODE_THREAD_ID] ?? 'Decision inbox: test'), hasRawAnswer: false, rawAnswer: undefined,
   // `agentOutcomes` holds what each agent of the current run returned, by name. A scenario copies it after a run and sets `agentReplay` to the copy for the next one: an agent named in it then returns that
   // recorded outcome (no worktree made, its options not compared, its row marked `replayed`), as T3 does for an agent that already finished when it replays the body. Off (null) unless a scenario sets it:
   // this encodes what real T3 showed in the probe for #1578 (a finished agent is not run again, and its changed options are not refused); it is not T3's own runtime.
@@ -970,6 +971,13 @@ function textToStruct(returns, text) {
   return { verdict: allPass ? 'pass' : 'fail', findings: findingText, deferrals };
 }
 
+// The helper of a look-back job on a linked computer, as script.computer answers unless a scenario changes it: it did what its brief says, and nothing happened there. `counts` and `mistakes` say what did.
+const sha16 = (text) => require('node:crypto').createHash('sha256').update(text).digest('hex').slice(0, 16);
+const briefProgram = (opts) => /```python\n([\s\S]*)\n```$/.exec(opts.brief)[1];
+function computerRead(opts, counts = {}, mistakes = []) {
+  const json = JSON.stringify({ days: Number(/count_days\.py (\d+)`/.exec(opts.brief)[1]), program: sha16(briefProgram(opts)), logs: {}, missing: [], failed: {}, t3_runs: {}, ...counts });
+  return { status: 'read', json, check: sha16(json), mistakes, why: '' };
+}
 // What the run gets back: a failed turn on a thread that is gone, a scripted failure, or the scripted reply on a thread (new or continued).
 function runAgent(name, opts) {
   agentCalls.push({ name, opts });
@@ -999,7 +1007,7 @@ function runAgent(name, opts) {
   agentCalls[agentCalls.length - 1].worktreePath = worktreePath;
   // The plan file the planner names in the planner's brief (`Plan file: <path>`); '' when the brief has none (before #1581).
   const planFile = ((/^Plan file: (.+)$/m.exec(String(opts.brief || ''))) || [])[1] || '';
-  let value = script.reply(name, opts, { worktreePath, planFile });
+  let value = opts.environment ? script.computer(name, opts) : script.reply(name, opts, { worktreePath, planFile });
   // The planner's plan lives in the plan file (#1581). Unless a scenario writes it itself (script.manualPlanFile), the harness writes the reply there, as the planner would: a revise reply of 'VERDICT: PASS' becomes a distinct revised plan.
   if (!script.manualPlanFile && planFile && (name === 'explore-and-plan' || name.startsWith('revise-plan-')) && typeof value === 'string') {
     // A revise that answers with the default pass writes its own distinct plan (a summary and a body that names the turn), so the file changes and the revise is not `failed:unchanged`.
@@ -1556,6 +1564,7 @@ function loadScenarioTs(filePath) {
 globals.__loadHarnessFile = (rel) => loadScenarioTs(path.resolve(harnessDir, rel));
 const loadModule = require(process.argv[3]).scenarioLoader(globals);
 const stewardsMod = loadScenarioTs(path.join(wfDir, 'stewards.ts'));
+const lookBack = loadScenarioTs(path.resolve(wfDir, '../../dot_local/share/agent-harness/workflow_clients/look-back.ts'));
 const watchdogMod = loadScenarioTs(path.join(wfDir, 'watchdog.ts'));
 // One scan whose lines all reached somebody, as after a full run, so the next scan does not carry them over.
 async function scanAndTell(now) {

@@ -12,8 +12,8 @@ renewed, how to park coordinatord, and what to watch.
 | `steward-x-list-audit` | Sundays (fires daily 12:00, skips other days) | pod | blocklist audit |
 | `steward-token-efficiency` | daily 08:00 | pod | weekly-limit warning from the `burn-daily` reading; when the limits hub does not answer it says the reading is missing |
 | `steward-token-burn-rate` | every 30 min | pod | wakes the scout only when the burn-rate check finds a new gap |
-| `steward-retro` | daily 17:30 (weekly retro Mondays) | omarchy | retro of recurring mistakes; reads `~/git/retro` |
-| `steward-retro-mistakes-report` | Mondays 07:30 | omarchy | runs `mistakes-report`, logs the page URL; no model |
+| `steward-retro` | daily 17:30 (weekly retro Mondays) | omarchy | retro of recurring mistakes on this computer and on the linked ones of `look_back_computers` (below); reads `~/git/retro` |
+| `steward-retro-mistakes-report` | Mondays 07:30 | omarchy | runs `mistakes-report` on this computer's logs, logs the page URL; no model. The page names the other computers of the list as not read |
 | `steward-retro-intent-replay` | Mondays 08:00 | omarchy | check of the week's merged PRs against the approved requests they name: the newest 10 that name one |
 | `steward-board-grooming` | daily 07:00 | pod | board hygiene |
 | `steward-board-gaps` | every third day (fires daily 07:20) | pod | review gaps |
@@ -33,6 +33,17 @@ keeps its history under `~/.local/state/steward-checks/burn-rate/`, and adds one
 `run_id` on the steward's own rows in `workflows.jsonl`, so the two can be matched. Where the file is missing the check falls back, once, to the old coordinator config and copies it into place (marked `FALLBACK-REMOVE`).
 
 Every steward task is read-only and tells the scout to run no `coordinator` or `ledger` command (those stop working once coordinatord is parked).
+
+## Which computers the look-back jobs read
+
+One setting: `look_back_computers` in `schedule-approvals.yaml`, read when a job starts. An empty list, or none, means only the computer the job runs on. A list with a mistake in it stops the job (`config-failed`) and is reported.
+A computer that is linked and not listed is never read. To add one: its id from `t3 environment list`, a short name, a folder that exists there, and a `model` when it lacks the app of this machine's scout model.
+
+For `steward-retro` T3 starts one helper on each listed computer, side by side, for at most 10 minutes (`agent.try` with `environment`, the scout model). The helper saves and runs `count_days.py` (`~/.local/share/steward-checks/`, sent in
+its brief because our files are older there or absent), hands back the counts with their check code, and names at most 6 mistakes that repeat. It is told not to quote; no code checks that. `look-back.ts` (`workflow_clients/`) recomputes the check code: wrong numbers are not used.
+Code writes the first line of the report: which computers were read, and which were not and why. While one was not read, or a log that exists could not be read, the run is a finding, whatever the model says. A log that does not exist there is only named.
+
+Measure: every row of these runs in `workflows.jsonl` has `read` and `not_read`. Two missed or failed runs in a week, or one computer in `not_read` three days in a row, change course. Way back: `look_back_computers: []` reads this computer only; a revert moves the jobs back.
 
 ## Renewing links: `t3-link-renew`
 
@@ -55,7 +66,7 @@ Config, host-local and not in this repo: `~/.config/agent-harness/t3-links.json`
 Links are unique on (environment, holder). Each run appends rows to `~/.local/state/agent-ops/t3-link-renew.jsonl` (`link`, `outcome`, `forced`, `expires_at`).
 `link-renew-daily` logs `link-renewed:<link>`, `link-not-due` or `link-renew-failed` per link in `workflows.jsonl`.
 
-Seeding `t3-links.json` on the pod is a one-time runtime step after the merge (it holds environment ids and link URLs, which are not committed). Until it exists,
+Seeding `t3-links.json` on the pod is a one-time runtime step after the merge (it holds link URLs, which are not committed). Until it exists,
 `link-renew-daily` logs `link-renew-failed: config not found`, the watchdog alerts, and `coordinatord-keeper disable` refuses.
 
 Not covered by the config, on purpose: the work Mac's link (the "AM" link). Pairing on the work Mac needs the owner's confirmation for that action; the watchdog still alerts on that link's expiry.

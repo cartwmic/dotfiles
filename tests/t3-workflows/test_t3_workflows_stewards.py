@@ -219,7 +219,7 @@ for (const st of names.filter((n) => n.startsWith('steward-') && n !== 'steward-
   try {
     const r = await runHome(st);
     if (r.calls.length === 0) fail(`${st} did not wake the model: ${JSON.stringify(r.result)}`);
-    const brief = r.calls[0].opts.brief;
+    const brief = r.calls.find((c) => c.name.startsWith('run-steward')).opts.brief;   // not the brief of a look-back job's helper on a linked computer
     // The Monday intent replay publishes exactly one shartifacts page (legacy retro lead parity); every other steward is read-only.
     if (st === 'steward-retro-intent-replay') {
       if (!/shartifacts/.test(brief)) fail(`${st} must post its page on shartifacts: ${brief}`);
@@ -248,10 +248,10 @@ for (const st of names.filter((n) => n.startsWith('steward-') && n !== 'steward-
 const origGetDay = Date.prototype.getDay;
 try {
   Date.prototype.getDay = () => 1;
-  const monBrief = (await runHome('steward-retro')).calls[0].opts.brief;
+  const monBrief = (await runHome('steward-retro')).calls.find((c) => c.name === 'run-steward').opts.brief;
   if (!/weekly retro/i.test(monBrief)) fail(`steward-retro must include weekly retro on Mondays: ${monBrief}`);
   Date.prototype.getDay = () => 2;
-  const tueBrief = (await runHome('steward-retro')).calls[0].opts.brief;
+  const tueBrief = (await runHome('steward-retro')).calls.find((c) => c.name === 'run-steward').opts.brief;
   if (/weekly retro/i.test(tueBrief)) fail(`steward-retro must omit weekly retro on non-Mondays: ${tueBrief}`);
 } finally {
   Date.prototype.getDay = origGetDay;

@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """The three look-back jobs (steward-retro, steward-retro-mistakes-report, steward-retro-intent-replay): they run on the desktop only, and the Monday check of merged PRs picks and counts by code.
 
+The daily look-back also covers the linked computers of look_back_computers in schedule-approvals.yaml (workflow_clients/look-back.ts). The program its helpers run there is tested in test_count_days.py.
+
 The workflows run against the strict stand-in for the T3 runtime in harness_lib.py. A missed run is in test_t3_workflows_gate_and_watchdog.py (its missed-wake part).
 
     python3 tests/t3-workflows/test_lookback_jobs.py
@@ -38,7 +40,7 @@ const run = async (host) => {
   const out = {};
   for (const name of moved) {
     const { result, calls } = await runAsync(name, {});
-    out[name] = [result.outcome, calls.length];
+    out[name] = [result.outcome, calls.length - calls.filter((c) => c.opts.environment).length];
     if (result.outcome === 'skipped-disabled' && !logRows().filter((r) => r.workflow === name).pop().detail.includes(host)) fail(`${name}: the log says on which host it was skipped`);
   }
   return out;
@@ -161,6 +163,165 @@ console.log(JSON.stringify({ ok: true }));
 });
 """
 
+# The list of other computers, from the text of the approvals file.
+LIST = r"""
+runScenario(async () => {
+const { linkedComputers } = lookBack;
+const row = (name, more = {}) => JSON.stringify({ id: `id-${name}`, name, folder: '/f', ...more });
+const read = (text) => { try { return linkedComputers(text).map((c) => c.name); } catch (err) { return err.message; } };
+const list = (...rows) => `version: 1\nlook_back_computers:\n${rows.map((r) => `  - ${r}\n`).join('')}schedules:\n  a:\n    enabled: true\n`;
+same(read(fs.readFileSync(approvalsPath, 'utf8')), ['agent-host', 'budget-steward', 'homelab-steward', 'spotify-steward'], 'the shipped list');
+same([read(list(row('a'))), read(list(row('a'), row('b')))], [['a'], ['a', 'b']], 'a row more is a computer more');
+same(['version: 1\nschedules:\n', 'look_back_computers: []\nschedules:\n', 'look_back_computers:   # none\nschedules:\n', list()].map(read), [[], [], [], []], 'no list and an empty list are no other computer');
+const broken = {
+  'not JSON': [list('{"id": "x", name: a}'), 'line 3'],
+  'a text': [list('agent-host'), 'line 3'],
+  'a list written on the key line': ['look_back_computers: [agent-host]\n', 'same line'],
+  'a line that is no row': [list(row('a')).replace('schedules:', '  b: 1\nschedules:'), 'line 4: not a row'],
+  'rows under []': [list(row('a')).replace('computers:', 'computers: []'), 'line 3: not a row'],
+  'the list twice': [list(row('a')) + list(row('b')), 'there twice'],
+  'the same computer twice': [list(row('a'), row('b', { id: 'id-a' })), 'line 4: its id or name is there twice'],
+  'the same name twice': [list(row('a'), row('a', { id: 'other' })), 'line 4: its id or name is there twice'],
+  'a key it does not know': [list(row('a', { modle: 'x' })), '`modle` is not one of'],
+  'no id': [list(row('a', { id: '' })), 'needs an id'],
+  'a name that is a sentence': [list(row('a b')), 'a name of lowercase letters'],
+  'a folder from the home': [list(row('a', { folder: '~/x' })), 'full path'],
+  'half a model': [list(row('a', { model: { instanceId: 'pi' } })), 'needs an instanceId and a model'],
+};
+for (const [what, [text, why]] of Object.entries(broken)) if (typeof read(text) !== 'string' || !read(text).includes(why)) fail(`${what}: ${JSON.stringify(read(text))}`);
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+# A run of the daily look-back over the linked computers: who is asked, what is used, what the report says.
+COMPUTERS = r"""
+runScenario(async () => {
+process.env.STEWARD_HOSTNAME = 'omarchy';
+const NAME = 'steward-retro';
+const cfg = path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml');
+const shipped = fs.readFileSync(cfg, 'utf8');
+const setList = (text) => fs.writeFileSync(cfg, shipped.replace(/look_back_computers:\n(  - .*\n)+/, text));
+const day = (n) => { Date.prototype.getDay = () => n; };
+day(2);
+const run = async (reply = 'NONE') => {
+  for (const f of [path.join(tmpState, 'agent-ops', 'workflows.jsonl'), t3SendLog]) fs.rmSync(f, { force: true });
+  asks.length = 0;
+  script.reply = () => reply;
+  const { result, calls } = await runAsync(NAME, {});
+  const rows = logRows().filter((x) => x.workflow === NAME && x.action === 'scheduled-run' && x.outcome !== 'thread-saved');
+  const helpers = calls.filter((c) => c.name !== 'run-steward');
+  return { ...result, helpers, turns: calls.length - helpers.length, brief: calls.find((c) => c.name === 'run-steward')?.opts.brief, rows, cards: asks.map((a) => a.opts.title) };
+};
+const top = (r) => r.summary.split('\n')[0];
+const answer = (answers) => { script.computer = (name, opts) => (answers[name] ?? computerRead)(opts); };
+const FOUR = ['agent-host', 'budget-steward', 'homelab-steward', 'spotify-steward'];
+const ALL_READ = 'Read: omarchy (this computer), agent-host, budget-steward, homelab-steward, spotify-steward. Not read: none.';
+
+// everything read, nothing found
+let r = await run();
+same([r.outcome, r.summary, r.cards.length, r.turns], ['healthy', `${ALL_READ}\nNONE`, 0, 1], 'all five read');
+same(r.rows.map((x) => [x.outcome, x.detail, x.read, x.not_read]), [['healthy', r.summary, ['omarchy', ...FOUR], []]], 'one row names the computers');
+same(r.helpers.map((c) => [c.name, c.opts.environment]), lookBack.linkedComputers(shipped).map((c) => [`read-${c.name}`, c.id]), 'one helper on each computer of the list and nowhere else');
+same([...new Set(r.helpers.map((c) => c.opts.timeout))], ['10 minutes'], 'the time limit is T3\'s');
+same(allCalls.pop(), { n: 4, concurrency: 'unbounded' }, 'side by side');
+const scout = modelOf(seatModels.scout);
+same(r.helpers.map((c) => c.opts.model), [scout, { instanceId: 'pi', model: 'steward-hub/claude-sonnet-5-5' }, scout, scout], 'the model for scheduled reads, and the one of the row that names its own');
+for (const { opts } of r.helpers) if (!/^Seat: Scout — \S/.test(opts.brief) || !opts.brief.includes('count_days.py 1`') || !opts.brief.includes('last 24 hours') || !opts.brief.includes('at most 6')) fail(`the brief of a helper: ${opts.brief.slice(0, 900)}`);
+day(1);
+if (!(await run()).helpers.every((c) => c.opts.brief.includes('count_days.py 7`'))) fail('on Mondays the last 7 days');
+day(2);
+
+// many failed runs on one computer: the number and the computer are in the report, whatever the model says, and the model has the counts and the findings
+const mistakes = Array.from({ length: 8 }, (_, i) => ({ what: `pattern ${i + 1}`, count: 9 - i, where: 'guard.jsonl', fix: 'do\nthis' }));
+answer({ 'read-homelab-steward': (o) => computerRead(o, { t3_runs: { 'seat-lead': { completed: 100, failed: 70 }, pi: { completed: 2, failed: 1 } } }, mistakes) });
+r = await run('homelab-steward: 71 failed runs.');
+same([r.outcome, r.summary], ['flagged', `${ALL_READ}\nhomelab-steward: 71 failed runs.\nFailed T3 runs on the other computers: homelab-steward 71 of 173.`], 'failed runs');
+if (!r.brief.includes('"failed":70') || !r.brief.includes('- pattern 6 (4 times; guard.jsonl) Fix: do this') || r.brief.includes('pattern 7')) fail(`the look-back gets the counts and six findings: ${r.brief}`);
+
+// a log that is not there is named, and is no finding; one that is there and cannot be read is
+answer({ 'read-budget-steward': (o) => computerRead(o, { missing: ['refused actions', 'landings'], logs: { 'scheduled runs': { rows: 5, last: '', skipped: 2 }, x: { rows: 1, last: '', skipped: 0 } } }) });
+r = await run();
+same([r.outcome, r.summary], ['healthy', `${ALL_READ}\nNONE\nLog rows that could not be read: budget-steward (2 in scheduled runs).\nNot on that computer: budget-steward (refused actions, landings).`], 'a missing log');
+answer({ 'read-agent-host': (o) => computerRead(o, { failed: { 'T3 runs': 'DatabaseError' } }) });
+r = await run();
+same([r.outcome, r.summary], ['flagged', `${ALL_READ}\nThere, but could not be read: agent-host (T3 runs: DatabaseError).`], 'a log that cannot be read');
+
+// one computer is not read, in every way that can happen: named with the reason, no all clear, a card; the others still count
+const changed = (change) => (o) => { const v = computerRead(o); return { ...v, ...change(v) }; };
+const recount = (change) => changed((v) => { const json = JSON.stringify({ ...JSON.parse(v.json), ...change }); return { json, check: sha16(json) }; });
+const wrong = {
+  'its numbers do not match their check code': changed((v) => ({ json: v.json.replace('"days":1', '"days":2') })),
+  'its numbers are not JSON': changed(() => ({ json: 'x', check: sha16('x') })),
+  'its numbers come from another program or another time': recount({ days: 7 }),
+  'its numbers come from another program or another time ': recount({ program: 'another' }),
+  'its helper could not read it: there is no python': changed(() => ({ status: 'not-read', why: 'there is no python.' })),
+};
+const notRead = async (why) => {
+  r = await run('HEALTHY');
+  same([r.outcome, r.summary, r.cards.length], ['flagged', `Read: omarchy (this computer), agent-host, budget-steward, homelab-steward. Not read: spotify-steward (${why}).`, 1], `not read: ${why}`);
+  same([r.rows[0].read, r.rows[0].not_read], [['omarchy', ...FOUR.slice(0, 3)], ['spotify-steward']], 'the row');
+  if (!r.cards[0].includes(`spotify-steward (${why})`) || !r.brief.includes(`### spotify-steward\nNot read: ${why}.`)) fail(`the card and the brief say it: ${r.cards[0]}`);
+};
+for (const [why, reply] of Object.entries(wrong)) { answer({ 'read-spotify-steward': reply }); await notRead(why.trim()); }
+answer({});
+script.fails = (name) => (name === 'read-spotify-steward' ? 'the agent could not be started: it does not answer' : null);
+await notRead('the agent could not be started: it does not answer');
+same(top(await run('a pattern')), top(r), 'a finding of the model stands below it');
+if (!(await run('a pattern')).summary.includes('\na pattern')) fail('and is kept');
+script.fails = () => null;
+
+// the list decides
+setList('look_back_computers:\n  - {"id": "one", "name": "only-one", "folder": "/f"}\n');
+r = await run();
+same([r.helpers.map((c) => c.opts.environment), top(r)], [['one'], 'Read: omarchy (this computer), only-one. Not read: none.'], 'a list of one');
+for (const none of ['', 'look_back_computers: []\n']) {
+  setList(none);
+  r = await run();
+  same([r.outcome, r.helpers.length, r.turns, top(r), r.brief.includes('Other computers.')], ['healthy', 0, 1, 'Read: omarchy (this computer). No other computer is on the list.', false], 'no other computer');
+}
+setList('look_back_computers:\n  - agent-host\n');
+r = await run();
+same([r.outcome, r.helpers.length, r.turns, r.rows.map((x) => x.outcome)], ['config-failed', 0, 0, ['config-failed']], 'a broken list stops the run');
+if (!/look_back_computers, line \d+: /.test(r.summary) || !sends().some((m) => m.stdin.includes('config-failed'))) fail(`and is told: ${r.summary}`);
+
+// the Monday report starts no helper: it gets the sentence for its top, and its row names the computers
+fs.writeFileSync(cfg, shipped);
+day(1);
+const args = path.join(tmpRoot, 'report-args');
+process.env.STEWARD_MISTAKES_REPORT_BIN = fakeBin('report', `printf '%s\n' "$@" > '${args}'\necho https://shartifacts.example/a/1`);
+const { result, calls } = await runAsync('steward-retro-mistakes-report', {});
+const why = '(this report does not read other computers yet)';
+same([result.outcome, calls.length, fs.readFileSync(args, 'utf8')], ['precheck-quiet', 0, `--computers\nRead: omarchy (this computer). Not read: ${FOUR.map((n) => `${n} ${why}`).join('; ')}.\n`], 'the Monday report');
+const last = logRows().filter((x) => x.workflow === 'steward-retro-mistakes-report').pop();
+same([last.outcome, last.detail, last.read, last.not_read], ['precheck-quiet', 'https://shartifacts.example/a/1', ['omarchy'], FOUR], 'its row');
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+# The brief's own program, saved and run the way a helper is told to, in a made-up home.
+HELPER = r"""
+runScenario(async () => {
+process.env.STEWARD_HOSTNAME = 'omarchy';
+Date.prototype.getDay = () => 2;
+const home = path.join(tmpRoot, 'linked');
+const logs = path.join(home, '.local/state/agent-harness');
+fs.mkdirSync(logs, { recursive: true });
+fs.writeFileSync(path.join(logs, 'guard.jsonl'), JSON.stringify({ ts: new Date().toISOString(), action: 'refuse', rule: 'merge', reason: 'A PRIVATE SENTENCE' }) + '\n');
+script.computer = (_name, opts) => {
+  const file = path.join(home, 'count_days.py');
+  execFileSync('bash', ['-c', `cat > '${file}' <<'END_OF_PROGRAM'\n${briefProgram(opts)}\nEND_OF_PROGRAM`]);
+  const [json, check] = execFileSync('python3', ['-I', file, /count_days\.py (\d+)`/.exec(opts.brief)[1]], { encoding: 'utf8', env: { HOME: home, PATH: '/usr/local/bin:/usr/bin:/bin' } }).trim().split('\n');
+  return { status: 'read', json, check: check.replace('CHECK ', ''), mistakes: [], why: '' };
+};
+script.reply = () => 'NONE';
+const { result, calls } = await runAsync('steward-retro', {});
+if (result.outcome !== 'healthy' || !result.summary.includes('Not read: none.') || !result.summary.includes('Not on that computer: agent-host (small-model checks, scheduled runs, landings, public-text checks, T3 runs, Claude session files)')) fail(JSON.stringify(result));
+const brief = calls.find((c) => c.name === 'run-steward').opts.brief;
+if (!brief.includes('"refused":{"merge":1}') || brief.includes('PRIVATE')) fail(brief);
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
 # The real review-intent on a request that is on disk, up to the end of the run. GitHub and the model are the only stand-ins.
 JOURNEY = r"""
 runScenario(async () => {
@@ -202,6 +363,15 @@ class LookbackJobs(unittest.TestCase):
                     hosts = block.split("    hosts: [")[1].split("]")[0].split(", ")
                     with self.subTest(agent=agent["name"], row=trigger["approval_row"]):
                         self.assertIn(agent["host"], hosts)
+
+    def test_the_list_of_other_computers_and_that_a_broken_one_is_never_empty(self):
+        run_harness("lookback-list", LIST)
+
+    def test_the_daily_look_back_covers_the_listed_computers_and_is_no_all_clear_while_one_is_not_read(self):
+        run_harness("lookback-computers", COMPUTERS)
+
+    def test_the_program_in_the_brief_runs_on_the_other_computer_and_its_numbers_come_back(self):
+        run_harness("lookback-helper", HELPER)
 
     def test_which_prs_the_monday_check_picks_and_what_it_says_about_the_rest(self):
         run_harness("lookback-rules", RULES)
