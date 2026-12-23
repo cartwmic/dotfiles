@@ -596,6 +596,7 @@ echo "$*" >> "$HOME/systemctl.calls"
 case $2 in
   is-enabled|is-active) [ -e "$HOME/timer.on" ] ;;
   restart) [ -e "$HOME/timer.broken" ] || touch "$HOME/timer.on" ;;
+  disable) rm "$HOME/timer.on" ;;
 esac
 """)
         root = Path(__file__).resolve().parents[2]
@@ -639,6 +640,15 @@ esac
             self.assertIn("loaded check-files.timer", " ".join(started["scripts"]))
             self.assertNotIn("scripts", nothing)
         self.assertIn("no file to apply, and a script ran (see above)", r.stdout)   # a repeat install that starts the timer
+        self.write(rows, texts[rows].replace("[%s]" % os.uname().nodename.split(".")[0], "[another-host]"))
+        change = self.commit("this host leaves the row")
+        self.set_green(change)
+        self.assertTrue(on.exists())
+        r = self.apply("--contains", change, ".config/agent-harness/schedule-approvals.yaml")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse(on.exists())
+        self.assertIn("check-files.timer is stopped", r.stdout)
+        self.assertIn("check-files.timer is stopped", " ".join(self.log()[-1]["scripts"]))
 
     def test_a_script_you_did_not_name_is_other_pending(self):
         self.write("dot_a", "two\n")

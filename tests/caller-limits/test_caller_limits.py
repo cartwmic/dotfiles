@@ -399,17 +399,28 @@ class ItsOwnFiles(Home):
         super().setUp()
         shutil.copy(apps.hooks_render.hooks_dir("personal") / "check_files.json", self.home / HARNESS / "hooks")
 
-    def judged(self, tool, value, harness="claude"):
-        done = subprocess.run([sys.executable, "-I", str(self.home / HARNESS / "hooks/browse_only_hook.py"), "--harness", harness], input=json.dumps({"tool_name": tool, "tool_input": value}),
+    def judged(self, tool, value):
+        done = subprocess.run([sys.executable, "-I", str(self.home / HARNESS / "hooks/browse_only_hook.py"), "--harness", "claude"], input=json.dumps({"tool_name": tool, "tool_input": value}),
                               capture_output=True, text=True, env={"HOME": str(self.home), "PATH": os.environ["PATH"]}, timeout=30)
         self.assertIn(done.returncode, (0, 2), done.stderr)
         return done.returncode == 2, done.stderr
 
-    def test_an_agent_may_not_switch_it_off_or_change_what_it_reads(self):
-        for harness in ("claude", "codex", "cursor", "pi", "antigravity"):
-            refused, text = self.judged("Bash", {"command": "touch ~/" + self.OFF}, harness)
-            self.assertTrue(refused, harness)
-            self.assertNotIn("caller-limits", text)   # the refusal does not teach the switch
+    @unittest.skipUnless(all(map(shutil.which, ("chezmoi", "jq", "node"))), "chezmoi, jq and node needed")
+    def test_no_app_lets_an_agent_switch_it_off(self):
+        """Each app's own hooks get the call as that app sends it."""
+        machine = apps.Machine(self)
+        for app in apps.APPS:
+            calls = [("shell", "touch ~/" + self.OFF, "touch ~/notes.md")]
+            if app in apps.FILE_EDITS:
+                calls.append(("write", str(machine.home / self.OFF), str(machine.home / "notes.md")))
+            for tool, switch, other in calls:
+                with self.subTest(app=app, tool=tool):
+                    text = machine.refused(app, tool, switch)
+                    self.assertIn("a file of the safety checks", text or "it ran")
+                    self.assertNotIn("caller-limits", text)   # the refusal does not teach the switch
+                    self.assertIsNone(machine.refused(app, tool, other))
+
+    def test_an_agent_may_not_change_it_or_what_it_reads(self):
         for change in ("echo > ~/" + self.OFF, "rm ~/" + CHECK, "rm ~/.local/state/agent-ops/coordinator-relay-thread-id", "rm -r ~/.local/state/agent-harness/callers",
                        "echo '{}' > ~/.local/state/agent-harness/callers/x.json", "cp /tmp/x ~/%s/hooks/homelab_chat_allowlist.py" % HARNESS,
                        "cp /tmp/x ~/%s/canonical/skills/auditing-obligations/scripts/thread_seats.py" % HARNESS):
