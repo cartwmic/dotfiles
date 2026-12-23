@@ -28,6 +28,7 @@ HOMELAB_FILE = "/etc/agent-harness/homelab-chat.json"
 SCOUT_MODEL = "scout-model"
 FILES = {"hooks/caller_limits.py": "hooks/caller_limits.py", "hooks/guard_deadline.py": "hooks/guard_deadline.py", "hooks/homelab_chat_allowlist.py": "hooks/homelab_chat_allowlist.py",
          "hooks/executable_browse_only_antigravity.py": "hooks/browse_only_antigravity.py", "hooks/browse_only_hook.py": "hooks/browse_only_hook.py", "hooks/browse_only.py": "hooks/browse_only.py",
+         "hooks/check_files.py": "hooks/check_files.py",
          "seats/seats.json": "seats/seats.json",
          "canonical/skills/auditing-obligations/scripts/thread_seats.py": "canonical/skills/auditing-obligations/scripts/thread_seats.py"}
 BOT = {"command": "python3 ~/git/cartwmic-homelab-v2/scripts/homelab-bot/homelab_bot.py queue"}

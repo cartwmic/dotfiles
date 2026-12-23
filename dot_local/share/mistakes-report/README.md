@@ -10,7 +10,7 @@ Personal profile, Linux only (`docs/profiles.md`). Nothing is read on the work M
 |---|---|---|
 | reads | `~/.local/share/agent-traces/emitted/review/*/findings.jsonl` | The review log. Contract: `~/.local/share/agent-harness/findings-contract.md`. Blocking findings (`effective: blocking`) and `escape` events. |
 | reads | `~/.claude/projects/**/*.jsonl` | Claude Code session files. Failed `tool_result` blocks (`is_error`). |
-| reads | `~/.local/state/` (`--logs-root`) and the copy of omarchy's logs in `~/omarchy-state/` (`--copy-root`): `coordinator/actions.jsonl`, `agent-harness/guard.jsonl`, `agent-ops/agent-check.jsonl`, `agent-ops/agent-check-utility.jsonl`, `public-text-check/log.jsonl`, `agent-ops/workflows.jsonl` | For "How the process did", below. Merges and refusals go through `agent-harness/workflow_clients/fleet_sources.py`, the reader `fleet-view` and `coordinator-digest` use. |
+| reads | `~/.local/state/` (`--logs-root`) and the copy of omarchy's logs in `~/omarchy-state/` (`--copy-root`): `coordinator/actions.jsonl`, `agent-harness/guard.jsonl`, `agent-ops/agent-check.jsonl`, `agent-ops/agent-check-utility.jsonl`, `public-text-check/log.jsonl`, `agent-ops/workflows.jsonl` | For "How the process did", below. Merges and refusals go through `agent-harness/workflow_clients/fleet_sources.py`, the reader `fleet-view` uses. |
 | calls | `claude -p --model claude-haiku-5-5` | Headless, no hooks, no tools, no session saved. One call per 20 items. |
 | writes | `~/.local/state/mistakes-report/` | State, below. |
 | publishes | `https://shartifacts.internal.cartwmic.com` | One html page, created once, updated in place (POST, then GET and PUT with `base_version`; a 409 is retried up to 3 times). |

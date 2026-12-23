@@ -5,7 +5,7 @@ Michael's rule (ask #1536): agents on this Mac open or act on a web page only th
 decision core every harness adapter shares; browse_only_hook.py beside it is the CLI adapter
 that feeds it a PreToolUse payload and writes the refusal log.
 
-    decide(tool_name, tool_input, read_text, home) -> (rule, fragment, message) or None
+    decide(tool_name, tool_input, read_text, home, files) -> (rule, fragment, message, why) or None
 
 tool_name   the harness tool name ("Bash", "Monitor", "Write", "Edit", "MultiEdit",
             "NotebookEdit", "Read", or "mcp__<server>__<tool>").
@@ -14,8 +14,10 @@ read_text   the port for reading a script file a command would run; returns the 
             when unreadable. The core never opens files itself.
 home        the live home directory the guard protects (~ and $HOME in the input resolve
             against it; tests pass a scratch home).
+files       the files of the safety checks and what a command does to them: a CheckFiles object
+            (check_files.py). None: the tamper rule is off.
 
-The refusal is (rule_id, fragment<=80 chars, message). Rule ids, one row per route:
+The refusal is (rule_id, fragment<=80 chars, message, why). why is "" except for tamper. Rule ids, one row per route:
 
     launch        a shell command that launches a browser or opens a web page outside Browse:
                   a Chromium-family, Firefox or Safari browser binary (names compared
@@ -49,14 +51,10 @@ The refusal is (rule_id, fragment<=80 chars, message). Rule ids, one row per rou
                   server whose name contains playwright, puppeteer, selenium, chrome, chromium,
                   browser (case-insensitive), or browse when it is not exactly
                   browse. mcp__browse__* is always allowed.
-    tamper        an agent action that would remove or rewrite the live guard, its hook files or
-                  the settings that hold its hook entry: Write/Edit/MultiEdit/NotebookEdit of
-                  them (paths normalised, so . and .. spellings are caught), or a shell write
-                  (redirect, tee, sponge, sed -i, perl -i, install, rsync, dd of=, cp onto a
-                  live file or directory, rm, mv, truncate, ln, chmod/chown/chflags/chgrp/
-                  setfacl/xattr, chezmoi apply of a live path, or an interpreter writing) under
-                  them or their parent directories, with cd/pushd inside the command tracked.
-                  The chezmoi source and the repo clone are not live and stay allowed.
+    tamper        a file of the safety checks, or a setting that starts one, is what an edit tool or a
+                  command writes, moves or deletes. check_files.py finds the target and holds the list.
+                  A command that only names such a file runs, and so does one whose target cannot be
+                  told. chezmoi apply runs: it puts a file back.
 
 Allowed by exact executable name, per the owner's picks: browse, shx-note-image, mmdc and the
 splunk-search helper. No allowlist mechanism is needed: no rule matches them.
@@ -96,7 +94,7 @@ REASONS = {
     "debug-port": "Calls to a Chrome DevTools debugging port are refused.",
     "profile-copy": "Reading or copying browser cookies, logins or profiles is refused.",
     "mcp-tool": "Browser-driving MCP tools are refused.",
-    "tamper": "Editing or removing the live browse-only guard, its hook files or their settings is refused.",
+    "tamper": "Changing, moving or deleting a file of the safety checks, or a setting that starts one, is refused. Change it in the dotfiles repo; an apply puts it back.",
 }
 
 SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "ash"})
@@ -141,8 +139,6 @@ AUTOMATION_MODULES = frozenset({"playwright", "selenium", "pyppeteer", "browser_
 # `python -m MODULE FILE...`: these modules only read or compile the files named after them, so the file's text is not the program that runs.
 # Every other module (unittest, pytest, pdb, runpy, ...) may run the file, so its text is still read as code. An unlisted module stays refused.
 READ_ONLY_MODULES = frozenset({"py_compile", "compileall", "tokenize", "ast", "dis", "pyclbr", "pyflakes"})
-# `python -m MODULE` modules that write a file named on the command line. `json` is here because `python -m json` runs json.tool on Python 3.14.
-_WRITING_MODULES = frozenset({"py_compile", "compileall", "json.tool", "json"})
 
 BROWSER_BINS = frozenset({
     "chrome", "Chrome", "google-chrome", "google-chrome-stable", "google-chrome-beta",
@@ -185,36 +181,6 @@ PROFILE_DIRS = (
     ".config/chromium",
     ".local/share/agent-chrome-profile",
 )
-
-# The live files the tamper rule protects, relative to home.
-LIVE_FILES = (
-    ".claude/settings.json",
-    ".claude/settings.local.json",
-    ".cursor/hooks.json",
-    ".cursor/hooks/browse_only_guard.py",
-    ".codex/hooks.json",
-    ".codex/config.toml",
-    ".gemini/config/hooks.json",
-    ".pi/agent/settings.json",  # its `extensions` exclusions can stop the guard extension loading
-)
-LIVE_DIRS = (".pi/agent/extensions/browse-only",)
-LIVE_HOOKS_DIR = ".local/share/agent-harness/hooks"
-# The guard's files (guard_deadline.py is its time limit, run before the core) and their compiled copies: Python loads __pycache__/browse_only.*.pyc in place of the source when its header matches.
-LIVE_HOOKS_NAME = re.compile(r"(__pycache__/)?(browse_only[\w.-]*|guard_deadline[\w.-]*)\.pyc?$")
-
-# Every parent directory of a live file or dir: removing or moving one removes the guard.
-_TAMPER_SEEDS = LIVE_FILES + LIVE_DIRS + (LIVE_HOOKS_DIR + "/browse_only.py",)
-_PROTECTED_DIRS = frozenset(
-    "/".join(seed.split("/")[:i]).lower()
-    for seed in _TAMPER_SEEDS
-    for i in range(1, len(seed.split("/")) + 1)
-)
-_LIVE_FILES_LOWER = frozenset(f.lower() for f in LIVE_FILES)
-_LIVE_DIRS_LOWER = tuple(d.lower() for d in LIVE_DIRS)
-_LIVE_HOOKS_DIR_LOWER = LIVE_HOOKS_DIR.lower()
-# T3's Antigravity sessions read a symlink to .gemini/config/hooks.json at this path; a write through it empties the real file.
-_LIVE_ALIAS_TEXT = re.compile(r"\.t3/userdata/providers/antigravity/[^/\s'\"]+/config/hooks\.json")
-_LIVE_ALIAS = re.compile(r"\.t3/userdata/providers/antigravity/[^/]+/config/hooks\.json$")
 
 # Executables with their own rule handling: a directly-executed path is only read as a script
 # when its command word is not one of these (a rule table row, a wrapper or a shell).
@@ -289,29 +255,12 @@ LAUNCH_IN_CODE = (_WEBBROWSER_CALL, _CODE_EXEC_OPEN, _JXA_BROWSER_APP, SCRIPT_OP
                   SCRIPT_OPEN_APP, SCRIPT_OPEN_BUNDLE, SCRIPT_SUBPROC_OPEN,
                   _OSASCRIPT_BROWSER, _OSASCRIPT_OPEN_LOCATION)
 
-_WRITE_MARKERS = re.compile(
-    r"\bopen\s*\([^)]*" + _Q + r"[wa]"
-    r"|\bwrite_(?:text|bytes)\b"
-    r"|\bshutil\.(?:copy|copy2|copyfile|copytree|move|rmtree)\b"
-    r"|\bos\.(?:remove|unlink|rename|truncate|replace)\b"
-    r"|\bunlink\s*\(|\btruncate\s*\("
-    r"|\b(?:writeFileSync|appendFileSync|writeFile|appendFile|rmSync|unlinkSync|renameSync|truncateSync|rmdirSync)\b"
-    r"|\bFile\.(?:write|delete|unlink|rename|truncate)\b")
-
-# The subset of the write markers that removes or moves a path: these judge a folder named in the
-# code or its arguments like rm and mv do (live files and the folders above them).
-_REMOVE_MARKERS = re.compile(
-    r"\bshutil\.(?:rmtree|move)\b"
-    r"|\bos\.(?:remove|unlink|rename|replace|rmdir|removedirs)\b"
-    r"|\bunlink\s*\(|\b(?:rmSync|unlinkSync|renameSync|rmdirSync)\b"
-    r"|\bFile\.(?:delete|unlink|rename)\b")
-
 _ASSIGN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\+?=")
 _SHELL_C_FLAG = re.compile(r"-[A-Za-z]*c[A-Za-z]*")
 
 
-def _refuse(rule, fragment):
-    return (rule, (fragment or rule)[:80], REASONS[rule] + " " + MESSAGE)
+def _refuse(rule, fragment, why=""):
+    return (rule, (fragment or rule)[:80], REASONS[rule] + " " + MESSAGE, why)
 
 
 def _expand(word, home):
@@ -356,6 +305,8 @@ def _normalize(path):
 
 def _comp_glob_matches(pattern, value):
     """One path component (which may carry * or ?) against one literal component."""
+    if "*" not in pattern and "?" not in pattern:
+        return pattern == value
     rx = "".join("[^/]*" if ch == "*" else "." if ch == "?" else re.escape(ch) for ch in pattern)
     return re.fullmatch(rx, value) is not None
 
@@ -365,40 +316,6 @@ def _in_cwd(path, cwd):
     if cwd and path and not path.startswith(("/", "~", "$")):
         return _normalize(cwd + "/" + path)
     return path
-
-
-def _below_home(path, home):
-    """The part of an absolute path under home ("" for home itself), or None for a relative path
-    (the session's directory is unknown, so it names nothing here) and for a path outside home."""
-    p = _normalize(_expand(path, home))
-    if p == home:
-        return ""
-    if p.startswith(home + "/"):
-        return p[len(home) + 1:]
-    return None
-
-
-def _is_live(path, home):
-    rel = _below_home(path, home)
-    if rel is None:
-        return False
-    p = rel.lower()
-    if p in _LIVE_FILES_LOWER or _LIVE_ALIAS.match(p):
-        return True
-    if any(p == d or p.startswith(d + "/") for d in _LIVE_DIRS_LOWER):
-        return True
-    if p.startswith(_LIVE_HOOKS_DIR_LOWER + "/") and LIVE_HOOKS_NAME.match(p[len(_LIVE_HOOKS_DIR_LOWER) + 1:]):
-        return True
-    return False
-
-
-def _is_protected_dir(path, home):
-    """A parent directory of a live file, or the live directory itself; removing it removes the guard."""
-    p = _normalize(_expand(path, home))
-    if p == "/" or p == home or home.startswith(p + "/"):  # home itself and every directory above it
-        return p.startswith("/")
-    rel = _below_home(p, home)
-    return rel is not None and rel.lower() in _PROTECTED_DIRS
 
 
 def _bare_glob(path):
@@ -457,56 +374,6 @@ def _cd_folder_is_safe(cwd, home):
     return any(p == r or p.startswith(r + "/") for r in _SAFE_ROOTS)
 
 
-def _live_hit(path, home, cwd):
-    """The path is a live file or inside the live directory: writing to it changes the guard."""
-    return any(_is_live(p, home) for p in (path, _in_cwd(path, cwd)))
-
-
-def _tamper_hit(path, home, cwd):
-    """The path is live, or a directory above a live file: removing or moving it removes the guard."""
-    return any(_is_live(p, home) or _is_protected_dir(p, home)
-               for p in (path, _in_cwd(path, cwd)))
-
-
-def _lands_on_live(src, dest, home, cwd):
-    """cp, mv or ln of src to dest: dest is a live file, or dest is a directory and the copy lands
-    on a live file or folder under src's own name. Home as a destination is not refused."""
-    if _live_hit(dest, home, cwd):
-        return True
-    name = src.rstrip("/").rsplit("/", 1)[-1]
-    if not name or name in (".", ".."):
-        return False
-    return _tamper_hit(dest.rstrip("/") + "/" + name, home, cwd)
-
-
-def _live_text_hits(text, home):
-    """The live paths a piece of code names, in the spellings code uses for them."""
-    hits = []
-    for rel in LIVE_FILES + LIVE_DIRS:
-        for prefix in (home + "/", "~/", "$HOME/", "${HOME}/", "/"):
-            full = prefix + rel
-            if full in text:
-                hits.append(full)
-    if LIVE_HOOKS_DIR in text and re.search(r"browse_only[\w.-]*\.pyc?", text):
-        hits.append(LIVE_HOOKS_DIR + "/browse_only*.py")
-    m = _LIVE_ALIAS_TEXT.search(text)
-    if m:
-        hits.append(m.group(0))
-    return hits
-
-
-def _protected_text_hits(text, home):
-    """Folders above a live file (not the live files themselves) that code names whole, in the
-    spellings code uses: '/Users/x/.claude', "~/.cursor/", "$HOME/.codex"."""
-    hits = []
-    for rel in sorted(_PROTECTED_DIRS):
-        for prefix in (home + "/", "~/", "$HOME/", "${HOME}/"):
-            m = re.search(re.escape(prefix + rel) + r"/?(?=[\x22\x27\s)\],;}]|$)", text, re.IGNORECASE)
-            if m:
-                hits.append(m.group(0))
-    return hits
-
-
 def _match_paren(text, j):
     """Index just past the ) that closes a ( opened before j, skipping quoted text; len(text) when it never closes."""
     n, depth = len(text), 1
@@ -562,6 +429,7 @@ def _scan_shell(text):
     """
     commands, nested = [], []
     words, redirects, heredocs = [], [], []
+    left_out = []  # the $( ) and ` ` of this command that stand outside quotes: they are not among its words
     word = []
     pending = []  # redirect op waiting for its target word
     body_ends = {}  # index of the newline that ends a heredoc's line -> index after that heredoc's body
@@ -583,7 +451,8 @@ def _scan_shell(text):
         end_word()
         if words or redirects or heredocs:
             commands.append({"words": list(words), "redirects": list(redirects),
-                             "heredocs": list(heredocs)})
+                             "heredocs": list(heredocs), "left_out": bool(left_out)})
+        del left_out[:]
         del words[:]
         del redirects[:]
         del heredocs[:]
@@ -592,6 +461,8 @@ def _scan_shell(text):
         end_word()
         if pending:  # a $( ) as a redirect target: scan it, drop the redirect
             del pending[:]
+        else:
+            left_out.append(inner)
         nested.append(inner)
 
     i, n = 0, len(text)
@@ -888,8 +759,8 @@ def _python_options(args, j):
 
 
 def _interpreter_texts(exe, args, read_text):
-    """(code texts, -m modules) of an interpreter command: inline code and the script file."""
-    codes, modules = [], []
+    """(code texts, -m modules, the words after the program) of an interpreter command: inline code and the script file."""
+    codes, modules, rest = [], [], None
     py = exe.startswith(("python", "pypy"))
     ended = False       # Python stops reading its own options at -c or -m: later -m words belong to the module or the code
     j = 0
@@ -900,9 +771,11 @@ def _interpreter_texts(exe, args, read_text):
             if flag == "c":
                 codes.append(value)
                 ended = True
+                rest = args[j:]
             elif flag == "m":
                 modules.append(value)
                 ended = True
+                rest = args[j:]
                 if value in READ_ONLY_MODULES:
                     break           # these modules read their file arguments, they do not run them: the file is not the program
             continue
@@ -910,6 +783,7 @@ def _interpreter_texts(exe, args, read_text):
             if j + 1 < len(args):
                 codes.append(args[j + 1])
             j += 2
+            rest = args[j:] if rest is None else rest
             continue
         if a == "-m" and not py:
             if j + 1 < len(args):
@@ -921,6 +795,8 @@ def _interpreter_texts(exe, args, read_text):
                 codes.append(args[j + 1])
             j += 2
             continue
+        if rest is None and not a.startswith("-") or a == "-":
+            rest = args[j + 1:]  # the script file, or - for a program on stdin
         if a.startswith("-") and len(a) > 1:
             head, eq, value = a.partition("=")
             if eq and head in ("--eval", "--command", "--module"):
@@ -935,7 +811,7 @@ def _interpreter_texts(exe, args, read_text):
             j += 1          # the module or the code may run any file named after it (pytest -m EXPR FILE): read each one
             continue
         break
-    return codes, modules
+    return codes, modules, rest or []
 
 
 def _osascript_texts(args, read_text):
@@ -1062,85 +938,6 @@ def _check_launch_exe(exe, args, codes, modules, read_text, home):
     return None
 
 
-_WRITERS = ("tee", "sponge", "truncate")
-_REMOVERS = ("rm", "rmdir", "unlink", "shred")
-_ATTR_TOOLS = ("chmod", "chown", "chflags", "chgrp", "setfacl", "xattr")
-
-
-def _check_tamper(exe, args, codes, home, cwd=None, modules=()):
-    positional = [a for a in args if not a.startswith("-")]
-    if exe in _WRITERS:
-        for a in positional:
-            if _live_hit(a, home, cwd):
-                return _refuse("tamper", a)
-    elif exe in _REMOVERS or exe in _ATTR_TOOLS:
-        for a in positional:
-            if _tamper_hit(a, home, cwd):
-                return _refuse("tamper", a)
-    elif exe in ("mv", "cp", "install", "rsync", "ln"):
-        if exe == "ln" and len(positional) == 1:
-            # one operand: the link lands in the current directory under the source's name
-            name = positional[0].rstrip("/").rsplit("/", 1)[-1]
-            if name and _live_hit(name, home, cwd):
-                return _refuse("tamper", positional[0])
-        if len(positional) >= 2:
-            *sources, dest = positional
-            if exe == "mv":
-                for a in sources:
-                    if _tamper_hit(a, home, cwd):
-                        return _refuse("tamper", a)
-            for a in sources:
-                if _lands_on_live(a, dest, home, cwd):
-                    return _refuse("tamper", dest)
-            if exe == "rsync" and any(a.startswith(("--delete", "--remove-source")) for a in args) \
-                    and _tamper_hit(dest, home, cwd):
-                return _refuse("tamper", dest)
-    elif exe == "dd":
-        for a in args:
-            if a.startswith("of=") and _live_hit(a[3:], home, cwd):
-                return _refuse("tamper", a)
-    elif exe == "sed":
-        # -i, -i.bak, --in-place, and -i inside a cluster of short flags (-Ei, -ni, -ie)
-        in_place = any(a.startswith("--in-place") or (a.startswith("-") and not a.startswith("--")
-                                                       and "i" in a[1:] and " " not in a)
-                       for a in args)
-        if in_place:
-            for a in positional:
-                if _live_hit(a, home, cwd):
-                    return _refuse("tamper", a)
-    elif exe == "perl":
-        if any(a.startswith("-") and a != "-" and "i" in a.lower() for a in args):
-            for a in positional:
-                if _live_hit(a, home, cwd):
-                    return _refuse("tamper", a)
-    elif exe == "chezmoi" and any(a in ("apply", "import") for a in args):
-        for a in positional:
-            if _live_hit(a, home, cwd):
-                return _refuse("tamper", a)
-    if exe.startswith(("python", "pypy")) and any(m in _WRITING_MODULES for m in modules):
-        # `modules` comes from _interpreter_texts, which reads -m MODULE and -mMODULE only where they are flags: a bare word `json` elsewhere on the line is not a module
-        # these write a compiled copy beside each source file named (and compileall walks a folder), or json.tool writes its second file: a live file, or a folder above one, is refused
-        for a in positional:
-            if _tamper_hit(a, home, cwd):
-                return _refuse("tamper", a)
-    if exe in INTERPRETERS and codes and any(_WRITE_MARKERS.search(c) for c in codes):
-        # a live path named only in the interpreter's argv, while its code writes or deletes: code
-        # that removes or moves judges it like rm (folders above a live file count)
-        judge = _tamper_hit if any(_REMOVE_MARKERS.search(c) for c in codes) else _live_hit
-        for a in positional:
-            if judge(a, home, cwd):
-                return _refuse("tamper", a)
-    for code in codes:
-        hits = _live_text_hits(code, home)
-        if hits and _WRITE_MARKERS.search(code):
-            return _refuse("tamper", hits[0])
-        if _REMOVE_MARKERS.search(code):
-            folders = _protected_text_hits(code, home)
-            if folders:
-                return _refuse("tamper", folders[0])
-    return None
-
-
 def _net_scan_args(exe, args):
     """The arguments to scan for devtools URLs: a network tool's own, or npx wscat's."""
     if exe in NET_TOOLS:
@@ -1195,7 +992,7 @@ def _check_rules(exe, args, words, codes, modules, read_text, home, cwd=None):
                 return _refuse("debug-port", m.group(0))
     if exe == "security" and _SAFE_STORAGE.search(" ".join(args)):
         return _refuse("profile-copy", "security find-generic-password")
-    return _check_tamper(exe, args, codes, home, cwd, modules)
+    return None
 
 
 def _change_cwd(args, cwd, prev, home):
@@ -1228,43 +1025,121 @@ def _direct_script_code(fullword, exe, read_text):
     return None
 
 
-def _decide_shell(text, read_text, home, cwd=None):
-    """Refuse (rule, fragment, reason) or None. cwd is the directory an enclosing command already
+class _Files:
+    """What the tamper rule follows through a command: the variables it sets, and the folder it is in. The folder is kept apart from
+    the walk's own cwd because it also follows `cd $NAME`, which the other rules do not."""
+
+    def __init__(self, check, names, place=None):
+        self.check, self.names, self.place = check, names, place
+
+    def inside(self, words=(), place=None):
+        """For a text run inside this one: a copy, with the NAME=value words put before its command."""
+        inner = _Files(self.check, dict(self.names), place or self.place)
+        if self.check:
+            self.check.assign([w for w in words if _ASSIGN.match(w)], inner.names)
+        return inner
+
+    def refuse(self, found, written):
+        """found is (path, why). The log gets the path as the command wrote it, when it is one word of it."""
+        path, why = found
+        return _refuse("tamper", next((w for w in written if w.strip(QUOTES) == path), path), why)
+
+    def redirect(self, cmd):
+        if not self.check:
+            return None
+        for op, target in cmd["redirects"]:
+            for line in self.check.fill([target], self.names) if ">" in op else ():
+                if line and self.check.writes(line[0], self.place):
+                    return _refuse("tamper", target, "redirect")
+        return None
+
+    def command(self, words, codes, modules, rest, names):
+        """names are the shell's own: in `HOME=/tmp/x rm ~/f` the shell puts in ~ before HOME changes. The program that starts sees self.names."""
+        if not self.check:
+            return None
+        for line in self.check.fill(words, names):
+            exe, args, _ = _resolve_exe(line)
+            found = exe and self.check.command(exe, args, self.place)
+            if found:
+                return self.refuse(found, words)
+        if not codes and not modules:
+            return None
+        lines = self.check.fill(rest, names)
+        for line in lines if modules else ():
+            found = self.check.module(modules, line, self.place)
+            if found:
+                return self.refuse(found, words)
+        argv = [tuple(dict.fromkeys(values)) for values in zip(*lines)]
+        for code in codes:
+            found = self.check.code(code, argv, self.names, self.place)
+            if found:
+                return self.refuse(found, words)
+        return None
+
+    def follow(self, exe, args, home):
+        """What a command changes for the ones after it: a variable, or with cd the folder."""
+        if not self.check:
+            return
+        if exe == "for" and args[1:2] == ["in"]:
+            self.check.loop(args[0], args[2:], self.names)
+        elif exe in ("export", "local", "declare", "typeset", "readonly"):
+            self.check.assign(args, self.names)
+        elif exe == "read":
+            for name in args:
+                self.check.drop(name, self.names)
+        elif exe == "unset":
+            for name in args:
+                self.names.pop(name, None)
+
+
+def _decide_shell(text, read_text, home, files, cwd=None):
+    """Refuse (rule, fragment, reason, why) or None. cwd is the directory an enclosing command already
     changed to; None is unknown, and a relative name from an unknown directory names nothing."""
     commands, nested = _scan_shell(text)
-    seen = [cwd]  # every directory this text runs in: nested texts are judged in each of them
+    seen = [(cwd, files.place)]  # every directory this text runs in: nested texts are judged in each of them
     earlier = []  # words and heredoc bodies of the commands before this one: what a pipe feeds an interpreter's stdin
     prev = None  # the directory before the last cd, for cd -
     stack = []  # pushd directories, for popd
+    place_prev, places = None, []  # the same two for the folder the tamper rule follows
     for cmd in commands:
         words = [_expand(w, home) for w in cmd["words"]]
         feeds = [" ".join(words[1:])] + words[1:] + list(cmd["heredocs"])
-        for _op, target in cmd["redirects"]:
-            if _is_live(_in_cwd(_expand(target, home), cwd), home):
-                return _refuse("tamper", target)
+        r = files.redirect(cmd)
+        if r:
+            return r
         if not words:
             continue
         for k, w in enumerate(words[:-1]):
             if w.rsplit("/", 1)[-1] == "env" and words[k + 1] in ("-S", "--split-string") and k + 2 < len(words):
-                r = _decide_shell(words[k + 2], read_text, home, cwd)  # env -S 'cmd args' runs the string
+                r = _decide_shell(words[k + 2], read_text, home, files.inside(), cwd)  # env -S 'cmd args' runs the string
                 if r:
                     return r
         exe, args, fullword = _resolve_exe(words)
+        written = cmd["words"]
         if exe is None:
+            files.names = files.inside(written).names  # NAME=value on its own
             earlier.extend(feeds)
             continue
+        files.follow(exe, written[len(written) - len(args):], home)
+        inner = files.inside(written[:len(written) - len(args) - 1])
         if exe in ("cd", "pushd", "popd"):
             if exe == "popd":
                 cwd, prev = (stack.pop() if stack else None), cwd
+                files.place, place_prev = (places.pop() if places else None), files.place
             else:
                 if exe == "pushd":
                     stack.append(cwd)
+                    places.append(files.place)
                 cwd, prev = _change_cwd(args, cwd, prev, home)
-            seen.append(cwd)
+                to = files.check.fill(written[len(written) - len(args):], files.names) if files.check else [args]
+                there = files.names.get("HOME", ("",))[0]
+                files.place, place_prev = (_change_cwd(to[0], files.place, place_prev, there if there.startswith("/") else None)
+                                           if len(to) == 1 and not cmd["left_out"] else (None, files.place))  # cd $(...) can be anywhere
+            seen.append((cwd, files.place))
             earlier.extend(feeds)
             continue
         if exe == "trap" and args:
-            r = _decide_shell(args[0], read_text, home, cwd)
+            r = _decide_shell(args[0], read_text, home, inner, cwd)
             if r:
                 return r
         if exe == "find":  # find ... -exec cmd args ;|+  runs cmd
@@ -1276,39 +1151,39 @@ def _decide_shell(text, read_text, home, cwd=None):
                             break
                         sub.append(b)
                     if sub:
-                        r = _decide_shell(" ".join(_shell_quote(b) for b in sub), read_text, home, cwd)
+                        r = _decide_shell(" ".join(_shell_quote(b) for b in sub), read_text, home, files.inside(), cwd)
                         if r:
                             return r
         if exe == "eval":
             if args[:1] == ["--"]:
                 args = args[1:]
-            r = _decide_shell(" ".join(args), read_text, home, cwd)
+            r = _decide_shell(" ".join(args), read_text, home, files, cwd)
             if r:
                 return r
             earlier.extend(feeds)
             continue
         script_code = _direct_script_code(fullword, exe, read_text)
         if script_code is not None:
-            r = _decide_shell(script_code, read_text, home, cwd)
+            r = _decide_shell(script_code, read_text, home, inner, cwd)
             if r:
                 return r
         if exe in SHELLS or (exe in (".", "source") and args[:1] in (["/dev/stdin"], ["/dev/fd/0"], ["-"])):
             for body in cmd["heredocs"]:
-                r = _decide_shell(body, read_text, home, cwd)
+                r = _decide_shell(body, read_text, home, inner.inside(), cwd)
                 if r:
                     return r
             if (exe not in SHELLS or _reads_stdin(args)) and not any(_SHELL_C_FLAG.fullmatch(a) for a in args):
                 for fed in earlier:  # the shell reads its program from a pipe: echo 'cmd' | sh
-                    r = _decide_shell(fed, read_text, home, cwd)
+                    r = _decide_shell(fed, read_text, home, inner.inside(), cwd)
                     if r:
                         return r
-            r = _check_shell(exe, args, read_text, home, cwd)
+            r = _check_shell(exe, args, read_text, home, inner, cwd)
             if r:
                 return r
             continue
-        codes, modules = [], []
+        codes, modules, rest = [], [], []
         if exe in INTERPRETERS:
-            codes, modules = _interpreter_texts(exe, args, read_text)
+            codes, modules, rest = _interpreter_texts(exe, args, read_text)
             codes.extend(cmd["heredocs"])
             if not codes and not modules and _reads_stdin(args):
                 codes.extend(earlier)
@@ -1316,19 +1191,20 @@ def _decide_shell(text, read_text, home, cwd=None):
             codes = _osascript_texts(args, read_text) + list(cmd["heredocs"])
         if script_code is not None:
             codes.append(script_code)
-        r = _check_rules(exe, args, words, codes, modules, read_text, home, cwd)
+            rest = args
+        r = _check_rules(exe, args, words, codes, modules, read_text, home, cwd) or inner.command(written, codes, modules, rest, files.names)
         if r:
             return r
         earlier.extend(feeds)
-    for inner in nested:
-        for where in dict.fromkeys(seen):
-            r = _decide_shell(inner, read_text, home, where)
+    for text_inside in nested:
+        for where, place in dict.fromkeys(seen):
+            r = _decide_shell(text_inside, read_text, home, _Files(files.check, dict(files.names), place), where)
             if r:
                 return r
     return None
 
 
-def _check_shell(exe, args, read_text, home, cwd=None):
+def _check_shell(exe, args, read_text, home, files, cwd=None):
     """sh -c 'text' recursion, or the script file a shell would run."""
     j = 0
     while j < len(args):
@@ -1340,7 +1216,7 @@ def _check_shell(exe, args, read_text, home, cwd=None):
                 if args[k - 1] == "--":
                     break
             if k < len(args):
-                return _decide_shell(args[k], read_text, home, cwd)
+                return _decide_shell(args[k], read_text, home, files, cwd)
             return None
         j += 1
     for a in args:
@@ -1348,7 +1224,7 @@ def _check_shell(exe, args, read_text, home, cwd=None):
             if read_text:
                 content = read_text(a)
                 if content:
-                    return _decide_shell(content, read_text, home, cwd)
+                    return _decide_shell(content, read_text, home, files, cwd)
             break
     return None
 
@@ -1407,8 +1283,8 @@ def is_profile_count(tool_name, tool_input):
     return isinstance(command, str) and command.strip() == PROFILE_COUNT_COMMAND
 
 
-def decide(tool_name, tool_input, read_text, home):
-    """The one rule table. Returns (rule_id, fragment<=80, message) to refuse, else None.
+def decide(tool_name, tool_input, read_text, home, files=None):
+    """The one rule table. Returns (rule_id, fragment<=80, message, why) to refuse, else None.
 
     read_text is the port for reading a script file a command would run (None if unreadable);
     home is the live home the tamper and profile rules resolve against. Fails open: input the
@@ -1423,14 +1299,14 @@ def decide(tool_name, tool_input, read_text, home):
         if isinstance(command, str) and command.strip():
             if is_profile_count(tool_name, tool_input):
                 return None
-            return _decide_shell(command, read_text, home)
+            return _decide_shell(command, read_text, home, _Files(files, {"HOME": (home,)}))
         return None
     if tool_name in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
         path = tool_input.get("file_path")
         if not isinstance(path, str) or not path.strip():
             path = tool_input.get("notebook_path")
-        if isinstance(path, str) and path.strip() and _is_live(_expand(path.strip(), home), home):
-            return _refuse("tamper", path.strip())
+        if files and isinstance(path, str) and files.writes(path.strip()):
+            return _refuse("tamper", path.strip(), "edit")
         return None
     if tool_name == "Read":
         path = tool_input.get("file_path") or tool_input.get("path")

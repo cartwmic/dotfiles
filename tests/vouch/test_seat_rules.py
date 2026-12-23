@@ -104,7 +104,7 @@ class SeatRules(unittest.TestCase):
             self.assertIn(path, block + "\n", f"{path.strip()} must be in the personal-only ignore block")
 
     def test_the_coordinator_points_to_decision_clis_and_avoids_duplicating_lead_rules(self):
-        self.need("coordinator", ("decision-open", "decision-answer", "gate-park --recommend", "--help", "URGENT:", "digest", "fail closed on exit 1", "urgent: true", "lead.md", "decision-answer trust rule"))
+        self.need("coordinator", ("decision-open", "decision-answer", "gate-park --recommend", "--help", "URGENT:", "fleet-view --more notes", "fail closed on exit 1", "urgent: true", "lead.md", "decision-answer trust rule"))
         for gone in ("coordinator ask open", "t3 workflow store list", "DECISION_INPUT_END", "DECISION_NOTE_END", "<short-name>-<yyyymmdd>-<n>"):
             self.assertNotIn(gone, rules("coordinator"), "CLI heredoc manuals belong in --help, not duplicated in coordinator.md")
         for seat in ("lead", "reviewer", "computer"):

@@ -118,7 +118,7 @@ else if (a[1] === 'questions') process.stdout.write('[]\\n');
 else process.stdout.write('Delivered.\\n');
 process.exit(0);
 `, { mode: 0o755 });
-for (const name of ['decision-answer', 'decision-open', 'coordinator-digest']) fs.symlinkSync(path.join(SCRIPTS, `executable_${name}`), path.join(rdir, name));
+for (const name of ['decision-answer', 'decision-open']) fs.symlinkSync(path.join(SCRIPTS, `executable_${name}`), path.join(rdir, name));
 const strays = () => fs.readdirSync('/tmp').filter((f) => f.startsWith('decision-note.') || f.startsWith('decision-input.')).sort();
 // Runs a command text exactly as a shell would run it from a rule, with the recording t3 first on PATH. Returns the argv t3 got; fails if the command left its temp file behind.
 // With `refuse` set the recording t3 exits 1 (T3 refusing); the command's own exit status must then be non-zero too (the rules end `; rc=$?; rm -f "$F"; (exit "$rc")`, a subshell exit so a harness that keeps one shell open between commands is not closed), and the temp file must still be gone. The command is followed by `echo STILL-OPEN:$?` in the same shell: it must run (the shell was not closed) and show the command's status.

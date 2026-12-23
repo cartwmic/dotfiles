@@ -140,7 +140,7 @@ bin/**
 {{- end }}
 
 {{- if ne .profile "personal" }}
-# fleet-view: the "What's moving?" list Main prints from the personal T3 coordination stack (lead threads, the change and merge-gate runs, agent-ops state). The work profile has none of that stack (WORK-1), so it does not get the command.
+# fleet-view: the one-screen check-in Main posts from the personal T3 coordination stack (open questions, lead threads, runs, agent-ops state). The work profile has none of that stack (WORK-1), so it does not get the command.
 .local/bin/fleet-view
 {{- end }}
 
@@ -210,8 +210,7 @@ bin/**
 .local/bin/vouch
 .local/bin/decision-answer
 .local/bin/decision-open
-.local/bin/coordinator-digest
-# open-items: the one Main list of open decision cards and approve gates (personal only). main-inbox: the on-demand skill that tells Main to use it (personal only; test_t3_hub.py).
+# open-items: the open decision cards and gates as data, for fleet-view and other commands (personal only). main-inbox: the on-demand skill for Main's check-in and answers (personal only; test_t3_hub.py).
 .local/bin/open-items
 # gate-park: the one command for a recommendation on an open gate (personal only; it reads open-items).
 .local/bin/gate-park
@@ -423,6 +422,13 @@ Personal Linux is the only place the timer can run, so `true` anywhere else fail
 {{- end }}
 {{- if and (not $mainAudit) (not (stat (joinPath (toString .chezmoi.destDir) ".config/systemd/user/main-audit.timer"))) }}
 97_main_audit_systemd.sh
+{{- end }}
+{{- if or (ne .profile "personal") (ne .chezmoi.os "linux") (includeTemplate "container" . | fromJson).enabled }}
+# check-files (the ten-minute look at the files of the safety checks): the script, its timer units and the loader. Personal Linux only, not the pod (no systemd).
+.local/share/agent-harness/hooks/check_files_watch.py
+.config/systemd/user/check-files.service
+.config/systemd/user/check-files.timer
+98_check_files_systemd.sh
 {{- end }}
 
 {{- if ne (includeTemplate "mac_backup_config" .) "true" }}

@@ -57,6 +57,8 @@ if Path(sys.argv[0]).name == "t3":
             Path(data["take"]).write_text(data["entry"])
         run = json.loads(Path("runs").read_text()).get(args[2], {"status": "completed", "endedAt": "then"})
         emit({"run": run}) if run else sys.exit(1)
+    if args[:2] == ["workflow", "questions"]:
+        emit([])
     assert args[:3] == ["workflow", "start", "decision"]
     Path("decision").write_text(args[args.index("--input") + 1])
     key = args[args.index("--key") + 1]
