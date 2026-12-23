@@ -486,7 +486,7 @@ class Faults(Comments):
                     before = len(self.policy_log())
                     done = self.run_gh(*args)
                     self.assertEqual((done.returncode, done.stdout), (0, "real gh out\n"), done.stderr)
-                    self.assertEqual([c["argv"] for c in self.real_calls()], [args])
+                    self.assertEqual([c["argv"] for c in self.real_calls() if c["argv"][1] != "view"], [args])      # gh_policy.py reads the body of a pull request to merge
                     warned = [l for l in done.stderr.splitlines() if l != "real gh err"]
                     self.assertEqual(len(warned), 1, warned)
                     self.assertRegex(warned[0], r"^gh-wrapper: layer gh_comment failed \(%s: .*\); the call goes on$" % error)

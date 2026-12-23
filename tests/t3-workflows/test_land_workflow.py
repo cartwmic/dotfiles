@@ -1212,10 +1212,10 @@ const older={number:12,html_url:'https://github.com/'+repo+'/issues/12',state:'o
 fs.writeFileSync(file('issues'),JSON.stringify([older]));
 for(const word of ['Closes','Refs']){
  data[7].body=word+' #12\n'+pin(head).body; flush();
- assert(cli('brief').includes('Issue: '+older.html_url));
+ assert(cli('brief').includes('Issue: '+older.html_url)); cli('brief');
+ same(plane().filter(call=>/^GitHub issue: /.test(call.at(-1))),word==='Closes'?[['comment','AGENT-467','--text','-','GitHub issue: '+older.html_url]]:[],'one link on the Plane item');
  assert.equal((await land()).outcome,'merged'); same(issues(),[older]);
 }
-same(plane().filter(call=>/^GitHub issue: /.test(call.at(-1))),[['comment','AGENT-467','--text','-','GitHub issue: '+older.html_url]]);
 for(const number of [12,99]){
  noIssue(); fs.writeFileSync(file('issues'),JSON.stringify([{...older,state:'closed'}]));
  data[7].body='Closes #'+number+'\n'+pin(head).body;
