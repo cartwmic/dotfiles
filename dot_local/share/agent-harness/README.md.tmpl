@@ -451,7 +451,8 @@ use{{ else }}--ask`. After approval use{{ end }} `change brief intent.json`.
 See the [change contract](change/CONTRACT.md) for the PR fields, `land --batch`,
 exceptions, receipts and rollback.
 
-`land` checks for unread comments at load and immediately before merge.
+{{ if eq .profile "personal" }}`change review` shows the owner's unread comments when it starts.
+{{ end }}`land` checks for unread comments at load and immediately before merge.
 Run `comment-sync check --pr OWNER/REPO#N`, read and answer the comments,
 then run `comment-sync ack --pr OWNER/REPO#N` and retry. Other tools no longer
 inject comments or check them at write time. Artifact review stays on.

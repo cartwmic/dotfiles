@@ -596,7 +596,12 @@ const comment=(id,login,body='please read')=>({id,body,user:{login}});
 data.comments=[comment(1,'someone'),comment(2,'helper[bot]'),comment(3,owner,'> [!NOTE]\n> 🤖 Agent-assisted reply for @'+owner+'\n\nnoted')];
 data.threads=['someone','helper[bot]'];
 assert.equal((await land()).outcome,'merged','only the owner can hold a merge');
+// A review shows the owner's comments and starts all the same.
+const start=()=>{ flush(); fs.rmSync(file('launch'),{force:true}); const said=command(kit,'review','7'); assert.equal(JSON.parse(fs.readFileSync(file('launch'))).pr,7); return said; };
+assert.match(start(),/^Started\./);
 data.comments.push(comment(4,owner));
+assert.match(start(),/1 unread comment\(s\)[^]*issue:4 [^]*please read[^]*land waits[^]*comment-sync ack --pr [^]*Started\./);
+data.fault='threads-unreadable'; assert.match(start(),/^The review starts all the same[^]*Started\./); data.fault='';
 assert.equal((await reject('',/owner's comments.*comment-sync ack/)).trace.find(r=>r.stage==='result').failed_stage,'load');
 assert.equal((await reject('late',/owner's comments/)).trace.find(r=>r.stage==='result').failed_stage,'merge');
 data.comments.pop();

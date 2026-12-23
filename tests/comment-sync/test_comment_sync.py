@@ -613,7 +613,7 @@ class CommentSyncTests(GitHubData, unittest.TestCase):
 
     def test_a_bad_target_is_named_but_its_text_is_not_logged(self):
         for flag, bad in (("--pr", "private note"), ("--pr", "private-note/..#1"), ("--pr", ""), ("--shartifact", "private note"), ("--shartifact", "")):
-            for command in ("check", "ack", "watch"):
+            for command in ("check", "ack"):
                 with self.subTest(flag=flag, bad=bad, command=command):
                     result = self.run_script(command, flag, bad)
                     self.assertEqual(result.returncode, 2, result.stdout + result.stderr)

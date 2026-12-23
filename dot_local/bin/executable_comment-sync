@@ -3,8 +3,6 @@
 
 usage: comment-sync check --pr OWNER/REPO#N [--from LOGIN] | --shartifact ID
        comment-sync ack   --pr OWNER/REPO#N | --shartifact ID [--ids ID,ID,...]
-       comment-sync watch  --pr OWNER/REPO#N | --shartifact ID
-       comment-sync check-all [--cwd DIR] [--timeout SECONDS]
 
 `check` reads pull request conversation comments (issue:<id>) and inline comments (review:<id>) through GitHub REST. It reads submitted reviews
 (reviewsum:<id>) through GraphQL so `updatedAt` tracks edits to review summaries. Both use `gh api`. It also reads comments on a shartifacts page
@@ -24,28 +22,21 @@ With no saved `check` and no `--ids`, `ack` records nothing and exits 2.
 Run `check`, read and answer, then `ack`.
 
 On a shartifacts page the comments written by the agent itself (author `agent`) are not unread; the owner's (author `you`) are.
-Plane Pages are retired (agents publish artifacts only on shartifacts): a `plane-page:*` entry left in the watches or state files is skipped and dropped, with one log line.
-`watch` registers a target for the working folder's git toplevel (else the folder), in ${XDG_STATE_HOME:-~/.local/state}/agent-ops/comment-sync-watches.json (COMMENT_SYNC_WATCHES_PATH
-replaces it; ids only, never text). `check` and `ack` register their target too. A target not registered again for 14 days is dropped.
-`check-all` checks, for the working folder's toplevel, up to 5 registered targets plus the pull request of the checked-out branch (found with `gh pr view`; a branch with no pull request
-is not asked again for 5 minutes), fetching in parallel within one time budget (--timeout, default 8 seconds). It prints what `check` prints for each target, and for each target it
-could not read or that ran out of time a line `comment-sync could not check <target>: <reason>`. It never stays silent on a failure. No registered target and no branch pull request: no output, no network call.
-Exit 1 when any target has unread comments, else 3 when any could not be checked, else 0. Land calls `check --from <repo owner>` before the tests and again at merge.
+`change review` shows the result of `check --from <repo owner>` when it starts. `land` runs it before the tests and again at merge, and stops on it.
 
 A failed read never passes the gate: if the comments cannot be fetched or understood, `check` exits 3 and saves nothing; an unreadable or unwritable state file makes `check` and `ack` exit 3.
-`check` exits 4 when the read failed for a transient reason (a network error or timeout, a 5xx or 429 from gh or shartifacts): the service is down, not the input. It is still a failure, and no caller may pass on it. Anything else stays 3.
+`check` exits 4 when the read failed for a transient reason (a network error or timeout, a 5xx or 429 from gh or shartifacts): the service is down, not the input. It is still a failure, and `land` does not pass on it. Anything else stays 3.
 
 State: ${XDG_STATE_HOME:-~/.local/state}/agent-ops/comment-sync-state.json (COMMENT_SYNC_STATE_PATH replaces the path), written to a temporary file and
 renamed over the old one, so a crash never leaves half a file. It holds only the tokens above per target (`<target>`: seen; `pending:<target>`: what the last `check` saw).
 Environment (the tests use these): COMMENT_SYNC_GH_BIN (the gh binary), COMMENT_SYNC_SHARTIFACTS_URL (the page's comments URL; the page id is
-added as <url>/<id>/comments, default https://shartifacts.internal.cartwmic.com/api/artifacts), COMMENT_SYNC_WATCHES_PATH, COMMENT_SYNC_LOG (another log file).
+added as <url>/<id>/comments, default https://shartifacts.internal.cartwmic.com/api/artifacts), COMMENT_SYNC_LOG (another log file).
 Log: one JSON line per run in ${XDG_STATE_HOME:-~/.local/state}/agent-harness/comment-sync.jsonl: time, command, target, outcome (`clean`, `unread`,
-`acked`, `watched`, `failed`, `dropped-stale`), the counts of comments seen (or acked) and unread, the tokens of the unread comments (`unread_ids`, `<target>:<id@rev>`, a bare id when no revision is known, on `check` and `check-all`) or the tokens this run acked (`acked_ids`, `<target>:<id@rev>`, a bare id when no revision is known, on `ack`; a revision named in full is logged as given, even when a newer one stays seen), duration in milliseconds and, on a failure, the reason. `check-all` names every target it could not check with the reason, whatever the exit code (`failed_targets`). All lines of one run share an `action_id`. A path or address from a setting is shown on stderr only; the log has `(not logged)` in its place.
+`acked`, `failed`), the counts of comments seen (or acked) and unread, the tokens of the unread comments (`unread_ids`, `<target>:<id@rev>`, a bare id when no revision is known, on `check`) or the tokens this run acked (`acked_ids`, `<target>:<id@rev>`, a bare id when no revision is known, on `ack`; a revision named in full is logged as given, even when a newer one stays seen), duration in milliseconds and, on a failure, the reason. Each run has its own `action_id`. A path or address from a setting is shown on stderr only; the log has `(not logged)` in its place.
 Never a comment's text, author or an excerpt (those go to stdout only) and never a credential. The tokens are what lets a replay tell a comment, or an edit of it, that reached the agent from one that did not. A failure to write the log never changes the outcome.
-Exit 0 clean (check) or recorded (ack, watch), 1 unread comments, 2 bad arguments or nothing to ack, 3 the comments could not be read, 4 the service could not be reached (a transient outage, `check` only).
+Exit 0 clean (check) or recorded (ack), 1 unread comments, 2 bad arguments or nothing to ack, 3 the comments could not be read, 4 the service could not be reached (a transient outage, `check` only).
 """
 import argparse
-import concurrent.futures
 import json
 import os
 import re
@@ -72,19 +63,11 @@ UNSAFE_SEGMENTS = (".", "..")  # a dot segment would climb out of repos/OWNER/RE
 EXCERPT = 100
 TIMEOUT_SECONDS = 30
 AGENT_AUTHOR = "agent"  # a shartifacts comment the agent itself wrote
-LIVE_KINDS = ("pr", "shartifact")  # the target kinds that exist; a retired one (plane-page) found in a state file is dropped
-RETIRED_PREFIXES = ("plane-page:", PENDING_PREFIX + "plane-page:")
-WATCH_DAYS = 14
-WATCH_MAX = 5  # targets one check-all looks at
-DISCOVER_RECHECK = 300  # seconds before a branch with no pull request is asked about again
-DEFAULT_BUDGET = 8
-CALL_TIMEOUT = 120  # seconds one fetch may take; check-all lowers it to its budget
-ACTION_ID = str(uuid.uuid4())  # on every log row of this run
-LOG_EXTRA = {}  # more fields of this run's log row: unread_ids and acked_ids, each (target key, token), and failed_targets, each (target key, Problem)
+CALL_TIMEOUT = 120  # seconds one fetch may take
+ACTION_ID = str(uuid.uuid4())  # on the log row of this run
+LOG_EXTRA = {}  # more fields of this run's log row: unread_ids and acked_ids, each (target key, token)
 API_PATH = re.compile(r"repos/[\w.%-]+/[\w.%-]+/(?:issues|pulls)/[0-9]+/comments|graphql review(?:s| threads)", re.ASCII)
 LOGIN = re.compile(r"[A-Za-z0-9_-]{1,39}(?:\[bot\])?")
-DEFAULT_BRANCHES = ("main", "master", "")
-PR_URL = re.compile(r"https?://[^/]+/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/([0-9]+)")
 
 
 class Problem(Exception):
@@ -113,7 +96,7 @@ class Unreadable(Problem):
 
 
 class Unavailable(Unreadable):
-    """A transient service outage (the network, a 5xx or 429 from the service, a timeout): exit 4. Still a failure: no caller may pass on it. Only these named cases are transient; anything unknown stays exit 3."""
+    """A transient service outage (the network, a 5xx or 429 from the service, a timeout): exit 4. Still a failure: `land` does not pass on it. Only these named cases are transient; anything unknown stays exit 3."""
 
 
 class Usage(Problem):
@@ -172,49 +155,23 @@ def json_values(text):
         out.append(value)
 
 
-CHILDREN = []  # helper processes now running; check-all kills the ones left when its budget ends, because os._exit would orphan them
-
-
 # gh's stderr for a transient outage. A short, named list, pinned by test_comment_sync.py: gh gives no typed status, so anything unmatched (401, 403, 404, auth) stays exit 3.
 TRANSIENT_GH = re.compile(r"HTTP 5\d\d|HTTP 429|connection refused|connection reset|timed out|could not resolve host|i/o timeout|TLS handshake", re.IGNORECASE)
-
-
-def run_child(cmd):
-    """Runs a helper and returns (returncode, stdout, stderr). A helper past CALL_TIMEOUT is killed (subprocess.TimeoutExpired)."""
-    child = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    CHILDREN.append(child)
-    try:
-        out, err = child.communicate(timeout=CALL_TIMEOUT)
-    except BaseException:
-        child.kill()
-        child.communicate()
-        raise
-    finally:
-        CHILDREN.remove(child)
-    return child.returncode, out, err
-
-
-def kill_children():
-    for child in list(CHILDREN):
-        try:
-            child.kill()
-        except OSError:
-            pass
 
 
 def gh_api(path, *args):
     gh = os.environ.get("COMMENT_SYNC_GH_BIN") or "gh"
     try:
-        code, stdout, stderr = run_child([gh, "api", *args])
+        done = subprocess.run([gh, "api", *args], capture_output=True, text=True, timeout=CALL_TIMEOUT)
     except subprocess.TimeoutExpired:
         raise Unavailable("gh api %s timed out", path)
     except OSError as exc:
         raise Unreadable("gh could not be run: %s", type(exc))
-    if code != 0:
-        if TRANSIENT_GH.search(stderr or ""):
-            raise Unavailable("gh api %s failed with a transient error (exit %d)", path, code)
-        raise Unreadable("gh api %s failed (exit %d)", path, code)
-    return stdout
+    if done.returncode != 0:
+        if TRANSIENT_GH.search(done.stderr):
+            raise Unavailable("gh api %s failed with a transient error (exit %d)", path, done.returncode)
+        raise Unreadable("gh api %s failed (exit %d)", path, done.returncode)
+    return done.stdout
 
 
 def gh_pages(path, *args):
@@ -438,7 +395,7 @@ def ref_problem(kind, ref):
 
 def is_live_key(key):
     kind, _, ref = key.partition(":")
-    return kind in LIVE_KINDS and ref_problem(kind, ref) is None
+    return kind in ("pr", "shartifact") and ref_problem(kind, ref) is None
 
 
 def is_token(key, text):
@@ -555,100 +512,16 @@ def show_unread(key, unread):
         print("  %s  %s  %s  %s" % (c["id"], c["author"], c["at"], excerpt(c["body"])))
 
 
-def watches_path():
-    return Path(os.environ.get("COMMENT_SYNC_WATCHES_PATH") or Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "agent-ops/comment-sync-watches.json")
-
-
-def root_of(directory):
-    """The git toplevel of `directory` (each slice has its own worktree), else the folder itself."""
-    try:
-        done = subprocess.run(["git", "-C", directory, "rev-parse", "--show-toplevel"], capture_output=True, text=True, timeout=3, stdin=subprocess.DEVNULL)
-        if done.returncode == 0 and done.stdout.strip():
-            return done.stdout.strip()
-    except (OSError, subprocess.TimeoutExpired):
-        pass
-    return os.path.realpath(directory)
-
-
-def read_watches(path):
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return {}
-    except (OSError, ValueError):
-        raise Unreadable("watches file unreadable or not JSON (%s): move it away to start again", Setting(path))
-    if not isinstance(data, dict) or not all(isinstance(v, dict) for v in data.values()):
-        raise Unreadable("watches file is not the expected shape (%s)", Setting(path))
-    return data
-
-
-def prune(watches, now):
-    for root in list(watches):
-        entry = watches[root]
-        targets = {k: v for k, v in (entry.get("targets") or {}).items() if isinstance(v, dict) and now - v.get("at", 0) < WATCH_DAYS * 86400}
-        entry["targets"] = targets
-        entry["discover"] = {b: t for b, t in (entry.get("discover") or {}).items() if isinstance(t, (int, float)) and now - t < DISCOVER_RECHECK}
-        if not targets and not entry["discover"]:
-            del watches[root]
-
-
-def drop_stale_watches(watches):
-    """Drops targets of a retired kind (a `plane-page` entry from before Plane Pages were retired) from every folder; returns how many."""
-    dropped = 0
-    for entry in watches.values():
-        targets = entry.get("targets") or {}
-        for key in [k for k, v in targets.items() if not isinstance(v, dict) or v.get("kind") not in LIVE_KINDS]:
-            del targets[key]
-            dropped += 1
-    return dropped
-
-
-def drop_stale_state(state):
-    """Drops state keys of a retired kind; returns how many."""
-    stale = [k for k in state if k.startswith(RETIRED_PREFIXES)]
-    for key in stale:
-        del state[key]
-    return len(stale)
-
-
-def log_stale(count):
-    log_record({"command": "check-all", "target": "stale", "outcome": "dropped-stale", "seen": count, "unread": 0, "duration_ms": 0, "error": Problem("dropped %d retired plane-page entries", count)})
-
-
-def save_watches(path, watches):
-    write_state(path, watches)
-
-
-def register(kind, ref, directory=None):
-    """Remembers the target for the folder's toplevel. A failure here is never the command's failure (the log says so)."""
-    try:
-        path, now = watches_path(), time.time()
-        watches = read_watches(path)
-        entry = watches.setdefault(root_of(directory or os.getcwd()), {})
-        entry.setdefault("targets", {})[key_of(kind, ref)] = {"kind": kind, "ref": ref, "at": int(now)}
-        prune(watches, now)
-        save_watches(path, watches)
-        return None
-    except Unreadable as exc:
-        return exc
-
-
 def run(args):
     """Returns (exit code, outcome, seen count, unread count)."""
     kind, ref, key = target(args)
     path = state_path()
     state = read_state(path)
-    id_list(state, key)  # a broken saved list stops every command, `watch` too
-    if args.command == "watch":
-        failed = register(kind, ref)
-        if failed:
-            raise failed
-        return 0, "watched", 0, 0
+    id_list(state, key)  # a broken saved list stops every command
     if args.command == "ack":
         acked = acknowledge(state, key, args.ids)
         LOG_EXTRA["acked_ids"] = [(key, token) for token in sorted(acked)]
         write_state(path, state)
-        register(kind, ref)
         return 0, "acked", len({token_id(key, token) for token in acked}), 0
     login = getattr(args, "login", None)
     if login and kind != "pr":
@@ -658,7 +531,6 @@ def run(args):
     unread, changed = decide(state, key, comments)
     if changed:
         write_state(path, state)
-    register(kind, ref)
     if not unread and not threads:
         return 0, "clean", len(comments), 0
     if unread:
@@ -672,119 +544,20 @@ def run(args):
     return 1, "unread", len(comments), len(waiting)
 
 
-def current_branch(directory):
-    try:
-        return subprocess.run(["git", "-C", directory, "symbolic-ref", "--short", "-q", "HEAD"], capture_output=True, text=True, timeout=3, stdin=subprocess.DEVNULL).stdout.strip()
-    except (OSError, subprocess.TimeoutExpired):
-        return ""
-
-
-def branch_pr(directory, timeout, branch=None):
-    """OWNER/REPO#N of the pull request the folder's branch heads, else None (no branch, a default branch, no pull request, or gh could not say)."""
-    if branch is None:
-        branch = current_branch(directory)
-    if not branch or branch in DEFAULT_BRANCHES:
-        return None, ""
-    gh = os.environ.get("COMMENT_SYNC_GH_BIN") or "gh"
-    try:
-        done = subprocess.run([gh, "pr", "view", "--json", "url", "-q", ".url"], capture_output=True, text=True, timeout=max(timeout, 1), cwd=directory, stdin=subprocess.DEVNULL)
-    except (OSError, subprocess.TimeoutExpired):
-        return None, branch
-    found = PR_URL.search(done.stdout) if done.returncode == 0 else None
-    return ("%s/%s#%s" % found.groups()) if found else None, branch
-
-
-def check_all(directory, budget):
-    """Returns (exit code, seen count, unread count). Every failure is a printed line, never silence."""
-    global CALL_TIMEOUT
-    start = time.monotonic()
-    CALL_TIMEOUT = budget
-    root, path, now = root_of(directory), watches_path(), time.time()
-    watches = read_watches(path)
-    prune(watches, now)
-    stale = drop_stale_watches(watches)
-    entry = watches.get(root, {})
-    targets = sorted((entry.get("targets") or {}).values(), key=lambda t: -t.get("at", 0))
-    recent = entry.get("discover") or {}
-    found, branch = (None, "")
-    if os.path.isdir(directory):
-        cur = current_branch(directory)
-        if cur and cur not in DEFAULT_BRANCHES and now - recent.get(cur, 0) >= DISCOVER_RECHECK:
-            found, branch = branch_pr(directory, budget / 2, branch=cur)
-    if found:
-        entry = watches.setdefault(root, entry)
-        entry.setdefault("targets", {})[key_of("pr", found)] = {"kind": "pr", "ref": found, "at": int(now)}
-        targets = sorted(entry["targets"].values(), key=lambda t: -t.get("at", 0))
-    elif branch:
-        watches.setdefault(root, entry).setdefault("discover", {})[branch] = now
-    targets = targets[:WATCH_MAX]
-    state = read_state(state_path())
-    stale += drop_stale_state(state)
-    changed_stale = stale > 0
-    pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(targets)))
-    futures = {pool.submit(fetch, t["kind"], t["ref"]): t for t in targets}
-    remaining = max(0.1, budget - (time.monotonic() - start))
-    done, late = concurrent.futures.wait(list(futures), timeout=remaining)
-    pool.shutdown(wait=False, cancel_futures=True)
-    changed, seen_total, unread_total, answers, failed = changed_stale, 0, 0, [], []
-    for future in done:
-        t = futures[future]
-        key = key_of(t["kind"], t["ref"])
-        try:
-            answers.append((key, future.result()))
-        except Unreadable as exc:
-            failed.append((key, exc))
-        except Exception as exc:  # a bug in one fetch must not hide the others
-            failed.append((key, Problem("%s", type(exc))))
-    for future in late:
-        t = futures[future]
-        failed.append((key_of(t["kind"], t["ref"]), Problem("no answer within %s seconds", budget)))
-    if failed:
-        LOG_EXTRA["failed_targets"] = failed  # before any saved list is read: a broken one ends the run
-    for key, comments in answers:
-        unread, did = decide(state, key, comments)
-        changed = changed or did
-        seen_total += len(comments)
-        unread_total += len(unread)
-        if unread:
-            show_unread(key, unread)
-            LOG_EXTRA.setdefault("unread_ids", []).extend((key, c["token"]) for c in unread)
-    for key, problem in failed:
-        print("comment-sync could not check %s: %s" % (key, problem))
-    if changed:
-        write_state(state_path(), state)
-    if stale:
-        log_stale(stale)
-    if stale or root in watches:
-        try:
-            save_watches(path, watches)
-        except Unreadable:
-            pass
-    return (1 if unread_total else (3 if failed else 0)), seen_total, unread_total
-
-
 def log(args, started, outcome, seen, unread, error):
-    name = "check-all:%s" % args.cwd if args.command == "check-all" else target(args)[2]
-    log_record({"command": args.command, "target": name, "from": getattr(args, "login", None), "outcome": outcome, "seen": seen, "unread": unread,
+    log_record({"command": args.command, "target": target(args)[2], "from": getattr(args, "login", None), "outcome": outcome, "seen": seen, "unread": unread,
                 "duration_ms": round((time.monotonic() - started) * 1000), "error": error, **LOG_EXTRA})
 
 
 def log_target(name):
-    kind, _, ref = name.partition(":")
-    if kind == "check-all":
-        return name if os.path.isdir(ref) else "check-all:(no such folder)"
-    return name if name == "stale" or is_live_key(name) else "%s:(invalid)" % kind
+    return name if is_live_key(name) else "%s:(invalid)" % name.partition(":")[0]
 
 
 def log_ids(pairs):
     return ["%s:%s" % (key, token) if is_live_key(key) and is_token(key, token) else "(not logged)" for key, token in pairs]
 
 
-def log_failures(pairs):
-    return [{"target": log_target(key), "error": problem.for_log} for key, problem in pairs]
-
-
-LOG_FORMS = {"target": log_target, "from": lambda login: login if LOGIN.fullmatch(login) else "(invalid)", "unread_ids": log_ids, "acked_ids": log_ids, "failed_targets": log_failures, "error": lambda problem: problem.for_log}  # each other field is a number or a fixed word
+LOG_FORMS = {"target": log_target, "from": lambda login: login if LOGIN.fullmatch(login) else "(invalid)", "unread_ids": log_ids, "acked_ids": log_ids, "error": lambda problem: problem.for_log}  # each other field is a number or a fixed word
 
 
 def log_record(fields):
@@ -809,13 +582,10 @@ def add_target(p):
 def parser():
     top = argparse.ArgumentParser(prog="comment-sync", description=__doc__.split("\n\n")[0])
     sub = top.add_subparsers(dest="command", required=True)
-    for name in ("check", "ack", "watch"):
+    for name in ("check", "ack"):
         add_target(sub.add_parser(name))
     sub.choices["check"].add_argument("--from", dest="login", metavar="LOGIN", help="with --pr: only this person's comments, and the review threads they started that are still open")
     sub.choices["ack"].add_argument("--ids", metavar="ID,ID", help="ack pending revisions by id, or exact revisions by id@rev (rev is a GitHub time)")
-    every = sub.add_parser("check-all")
-    every.add_argument("--cwd", default=None, help="the working folder (default: the current one)")
-    every.add_argument("--timeout", type=float, default=DEFAULT_BUDGET, help="seconds for the whole run (default %d)" % DEFAULT_BUDGET)
     return top
 
 
@@ -823,16 +593,6 @@ def main(argv=None):
     args = parser().parse_args(argv)
     started = time.monotonic()
     try:
-        if args.command == "check-all":
-            args.cwd = os.path.abspath(args.cwd or os.getcwd())
-            if args.timeout <= 0:
-                raise Usage("--timeout must be above 0")
-            code, seen, unread = check_all(args.cwd, args.timeout)
-            outcome = "unread" if code == 1 else ("failed" if code == 3 else "clean")
-            log(args, started, outcome, seen, unread, Problem("a target could not be checked") if code == 3 else None)
-            sys.stdout.flush()
-            kill_children()
-            os._exit(code)  # a fetch that ran past the budget is a thread still waiting on its own timeout: do not wait for it
         problem = ref_problem(*target(args)[:2])
         if problem:
             raise Usage(problem)
