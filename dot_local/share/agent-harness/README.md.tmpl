@@ -279,10 +279,20 @@ Each limit is longer than the one inside it, so the innermost one answers. The o
 When Claude Code's or Codex's own limit runs out, the app refuses. Cursor and Antigravity let the call run, so an adapter that itself hangs there is not caught.
 
 **Log.** Every refusal by a check or an adapter is one line in `~/.local/state/agent-harness/guard.jsonl` with the time (`ts`), which check (`check`), whose limit it was (`limit`: `check`, or the app of the adapter) and the limit in seconds (`timed_out_s`). A merge refused because GitHub was slow is a `raw_merge` line with `timed_out_s`. When the app's own limit runs out, only the session shows it.
+{{- if eq .profile "personal" }}
+
+A check that answered, but took over 10 s, leaves a note in the same file: `{"action": "slow", "rule": "slow-check", "check", "took_s", "limit_s"}`. It refuses nothing. A separate process writes it, so a slow disk cannot hold the answer back. The time runs from the moment the check sets its limit, so the start of Python before that is not in it.
+
+No note does not mean everything was fast. The note covers the three checks above and the T3 text check (`t3_text_gate.py`), in every app that runs them. These do not go through `guard_deadline.py`: the checks at the end of a turn (`agent-check`, `lead_turn_end.py`, `stop_running_jobs.py`), Pi's extensions that judge by themselves (such as `coordinator-helper-gate` and `openrouter-gate`), the time an app or adapter takes around a check, and commands that check their own input (`pr-body-check`, `public-text-check`, git hooks).
+{{- end }}
 
 **Measure.** Time-out refusals per day on this computer:
 `jq -r 'select(.timed_out_s) | .ts[:10] + " " + (.check // .rule)' ~/.local/state/agent-harness/guard.jsonl | sort | uniq -c`.
 More than 3 a day on one computer: find what is slow before raising a limit.
+{{- if eq .profile "personal" }}
+Checks that took over 10 s: `jq -r 'select(.action == "slow") | "\(.ts) \(.check) \(.took_s) s of \(.limit_s)"' ~/.local/state/agent-harness/guard.jsonl`.
+One is enough to look again at the core limit of the agent sessions (`agent-limits cores off` takes it away).
+{{- end }}
 
 **When every agent command is refused.** Run these in a plain terminal, which no agent app started and no check judges.
 

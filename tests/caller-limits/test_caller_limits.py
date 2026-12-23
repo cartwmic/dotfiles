@@ -23,6 +23,7 @@ from sqlite_fixture import add_thread, make_db  # noqa: E402
 
 HARNESS = ".local/share/agent-harness"
 SOURCE = ROOT / "dot_local/share/agent-harness"
+RENDERED = apps.hooks_render.hooks_dir("personal").parent  # guard_deadline.py is a template
 CHECK = HARNESS + "/hooks/caller_limits.py"
 HOMELAB_FILE = "/etc/agent-harness/homelab-chat.json"
 SCOUT_MODEL = "scout-model"
@@ -58,7 +59,7 @@ class Home(unittest.TestCase):
         for source, target in FILES.items():
             path = self.home / HARNESS / target
             path.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy(SOURCE / source, path)
+            shutil.copy((RENDERED if source.startswith("hooks/") else SOURCE) / source, path)
         self.homelab = self.home / "homelab-chat.json"
         (self.home / CHECK).write_text(self.in_scratch((self.home / CHECK).read_text()))
         self.models(builder="builder-model")
