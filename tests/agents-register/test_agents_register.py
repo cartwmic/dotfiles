@@ -680,28 +680,21 @@ class TestLiveTrees(Case):
 
 
 class TestRetiredHook(Case):
-    def test_live_hook_fails_retired_permissions_check(self):
+    def test_the_chats_hook_refuses_every_retired_command(self):
         code, out = self.cli(retired_hook=True)
+        self.assertEqual(code, 0, out)
+        (rec,) = self.log_lines()
+        self.assertEqual((rec["outcome"], rec["exit"], rec["retired_hook_checked"]), ("ok", 0, True))
+
+    def test_a_hook_that_allows_them_fails(self):
+        hook = self.tmp / "open_hook.py"
+        hook.write_text("raise SystemExit(0)\n")
+        code, out = self.cli(retired_hook=hook)
         self.assertEqual(code, 1, out)
         for label, _ in checker.RETIRED_HOOK_CASES:
             self.assertIn(f"retired hook ({label}): expected exit 2 (denied), got 0", out)
         (rec,) = self.log_lines()
         self.assertEqual((rec["outcome"], rec["exit"], rec["retired_hook_checked"]), ("failed", 1, True))
-
-    def test_cleaned_hook_fixture_passes_retired_permissions_check(self):
-        hook = self.tmp / "cleaned_hook.py"
-        hook.write_text(
-            "import json, sys\n"
-            "p = json.load(sys.stdin)\n"
-            "cmd = (p.get('tool_input') or {}).get('command', '')\n"
-            "if p.get('tool_name') == 'Bash' and ('coordinator ' in cmd or 'approve-schedule' in cmd):\n"
-            "    sys.exit(2)\n"
-            "sys.exit(0)\n"
-        )
-        code, out = self.cli(retired_hook=hook)
-        self.assertEqual(code, 0, out)
-        (rec,) = self.log_lines()
-        self.assertEqual((rec["outcome"], rec["exit"], rec["retired_hook_checked"]), ("ok", 0, True))
 
     def test_missing_retired_hook_is_bad_input(self):
         self.bad_input(retired_hook=self.tmp / "nope.py")
