@@ -4,13 +4,13 @@ activate URL on any port; --remote-debugging-port and --remote-debugging-pipe. O
 port) is not refused."""
 import unittest
 
-from _runner import HookCase, cases, write_script
+from _runner import WORK, HookCase, cases, write_script
 
 
 class DebugPortCases(HookCase):
 
     def test_debug_port_rule_cases_through_the_real_hook(self):
-        for case in cases(rule="debug-port"):
+        for case in cases(rule="debug-port", profile=self.profile):
             with self.subTest(case=case["name"]):
                 self.check_case(case)
 
@@ -48,6 +48,11 @@ class DebugPortCases(HookCase):
     def test_ordinary_loopback_work_is_allowed(self):
         self.assert_allowed(self.run_command("curl -s http://127.0.0.1:8080/health"), "health")
         self.assert_allowed(self.run_command("git commit -m 'fix 127.0.0.1:9333 handling'"), "commit msg")
+
+
+class WorkDebugPortCases(DebugPortCases):
+    """The work computer keeps the rule as it was."""
+    profile = WORK
 
 
 if __name__ == "__main__":
