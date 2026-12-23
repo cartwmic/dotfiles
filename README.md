@@ -345,7 +345,7 @@ into whatever is on disk, and never collides:
 |---|---|
 | owned, set on every apply | `defaultProvider`, `defaultModel`, `tuiMode`, `defaultTools`, `codemode`, `compaction`, and `subagents` (the default sub-agent model; work also the thinking switch) |
 | seeded, set only while absent (a choice made in Pi is kept) | `defaultThinkingLevel`, `theme`, `hideThinkingBlock`, `lastChangelogVersion`, and each `modelThinkingLevels` entry on its own |
-| unioned (ours first, yours kept) | `packages` (an entry of ours replaces yours with the same source, so a pin bump arrives), `enabledModels` |
+| unioned (ours first, yours kept) | `packages` (an entry of ours replaces yours with the same source, so a pin bump arrives; a list that already holds all of ours is left as it is), `enabledModels` |
 | untouched | everything else, including `deviceId` and any key a newer Pi adds |
 
 To change a seeded default on a machine that already has it, change it in Pi (or edit the file); the source value only reaches a machine that has none.
@@ -387,25 +387,6 @@ is no runtime fail-closed guard. See the
 [Learnings guide](./dot_pi/private_agent/extensions/learnings-monitor/README.md)
 for configuration, review, promotion, and scripted-backend proofs. Termux
 does not deploy the extension.
-
-## Standing reminder in Pi
-
-On desktop profiles, `/reminder` edits one current reminder for the saved Pi
-session. Successful editor close activates it; canceled or failed edits leave
-the prior value unchanged. Each operator message receives the value current
-when Pi processes it, including queued steering. `/tree` keeps the session's
-current value; `/fork` and `/clone` copy it into independent sessions. Selected
-completed `ask_user_question` results refresh it by default; saved edits or clears
-affect the next normal agent request. Unchanged ordinary tool continuations and
-unselected extension-generated messages do not independently refresh it. No
-control forces a request; transcript/history, private storage, session lifecycle,
-and editor handoff rules remain unchanged.
-
-The extension needs the source-managed input-origin runtime patch. Apply both
-only after approval, then restart Pi. Its isolated proof currently pins Pi
-0.99.2; rerun it after checking patch anchors on upgrades. See the
-[extension guide](./dot_pi/private_agent/extensions/standing-reminder/README.md)
-and [proof commands](./tests/standing-reminder/README.md). Termux excludes Pi.
 
 ## System One in Pi
 
@@ -709,7 +690,7 @@ Desktop tool installation runs through the profile-gated mise bootstrap after `c
 
 Edit **source** in this repository (or via `chezmoi edit` on a destination
 path). Apply to materialize `$HOME`. Onchange scripts re-run when their
-inputs change (mise bootstrap, harness apply, Pi patches, RustDesk, and so on).
+inputs change (mise bootstrap, harness apply, RustDesk, and so on).
 
 ```bash
 # Edit config files
@@ -736,7 +717,7 @@ only the directory itself for a directory it would remove). **It applies a path 
 
 | The pending path | What `dotfiles-update` does |
 |---|---|
-| does not exist here (a new file) | applies it |
+| does not exist here (a new file, or one chezmoi itself removed and the source has again, as after an undo) | applies it |
 | exactly what chezmoi last wrote (same type, bytes and permissions) | applies it |
 | a directory that stays a directory | applies it as itself, never its contents |
 | a directory the source drops, every file in it unedited chezmoi work | applies it (removes it) |
@@ -809,8 +790,8 @@ not have finished (and may be half of a change). Builders, leads and the Loop En
   one job each, from a clean worktree of the PR head (`RECEIPT_SUITES` in loop_engine_bump.py: `tests/release-skills` and `tests/loop-engine-bump`);
   kgate's log of them is the receipt, and its apply takes the same route as any other: a green main run, or receipts.
   **Curated.** When no green run contains your change, `dotfiles-apply` asks the gate once more (`ci-main-status --tip dotfiles --contains SHA --curated`).
-  Main's head is applied when every pull request merged since the newest green main commit has a green kgate receipt for its merged head (the same reader as agent-kit's soft
-  gate: every command kgate ran on that head and tree, each one's newest run exiting 0). A green main run still wins. If one pull request has none (nothing ran, the newest run failed,
+  Main's head is applied when every pull request merged since the newest green main commit has a green kgate receipt for its merged head (every
+  command kgate ran on that head and tree, each one's newest run exiting 0). A green main run still wins. If one pull request has none (nothing ran, the newest run failed,
   or kgate ran green only on an older head), it refuses with the message above and names that pull request. A receipt is for the pull request's head, not for the squash commit
   main holds. A curated apply leaves a row in the measures file with `"curated": true`, the pull requests and the receipts it relied on; so does a refusal that names a pull request
   (`"curated": false`, `refused_pr`).
@@ -905,7 +886,7 @@ Component READMEs cover setup and use:
 - [QMD search](./docs/qmd.md)
 - [passage-review](./dot_local/share/passage-review/README.md) and its [Pi `/review` entry point](./dot_pi/private_agent/extensions/passage-review/README.md)
 - [Pi extensions](./dot_pi/private_agent/extensions/README.md.tmpl) (index for the other extension guides)
-- [Harness skills and MCP](./dot_local/share/agent-harness/README.md.tmpl), [Pi patches](./dot_local/share/pi-patches/README.md), [Neovim](./dot_config/nvim/README.md), and [Zellij](./dot_config/zellij/README.md)
+- [Harness skills and MCP](./dot_local/share/agent-harness/README.md.tmpl), [Neovim](./dot_config/nvim/README.md), and [Zellij](./dot_config/zellij/README.md)
 - [docs/ index](./docs/README.md) (every doc in `docs/`, with a status column)
 
 ## Validation

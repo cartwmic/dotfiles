@@ -360,7 +360,7 @@ class OffAndWrong(unittest.TestCase):
         self.assertIn(".config/mise/conf.d/00-personal.toml", managed)
         self.assertNotIn(".config/mise/conf.d/container.toml", managed)
         self.assertNotIn("05_container_tools.sh", managed)
-        self.assertTrue({"10_mise_bootstrap.sh", "99_report_pi_patch_failures.sh"} <= managed)
+        self.assertTrue({"10_mise_bootstrap.sh", "99_remove_pi_patches.sh"} <= managed)
         self.assertNotIn("75_instances_reconcile.sh", managed)   # macOS only: the Linux unit it ran is retired
 
     def test_the_work_profile_refuses_container_mode(self):

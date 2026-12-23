@@ -166,8 +166,7 @@ The body must be given as text or a file (`--body`, `--body-file FILE`): a body 
 
 | Kind | Branch | Title | Set by |
 |---|---|---|---|
-| release | `release/vX.Y.Z` | `release: vX.Y.Z` or `release: prepare vX.Y.Z` | Loop Engine's `release-after-merge.sh`, the agent-kit release |
-| agent-kit pin bump | `agent-kit-vX.Y.Z` | `chore(agent-kit): pin @cartwmic/agent-kit <version>` | nothing now: its bump script was retired on 2026-12-22 ([agent-kit-frozen.md](./agent-kit-frozen.md)) and the rule is unused |
+| release | `release/vX.Y.Z` | `release: prepare vX.Y.Z` | Loop Engine's `release-after-merge.sh` |
 | loop-engine pin bump | `loop-engine-vX.Y.Z` | `feat(loop-engine): bump pins to <version>` (the older `feat(loop-engine): import vX.Y.Z skills; bump pins to <version>` also passes) | `loop_engine_bump.py` |
 | t3 pin bump | `t3-pin/<version>` | `t3 pin: <version>` | `t3_pin_check.py` |
 | revert | `revert-<number>[-<branch>]` | `Revert "<original title>"` | GitHub's Revert button |
