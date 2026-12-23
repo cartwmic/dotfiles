@@ -588,6 +588,49 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.read("trust-ran"), "trusted\n" * 6)
 
+    def test_a_file_of_the_check_files_job_also_starts_its_timer(self):
+        """The real script 98, with a systemctl whose timer is a file."""
+        self.install("systemctl", """#!/bin/sh
+echo "$*" >> "$HOME/systemctl.calls"
+case $2 in
+  is-enabled|is-active) [ -e "$HOME/timer.on" ] ;;
+  restart) [ -e "$HOME/timer.broken" ] || touch "$HOME/timer.on" ;;
+esac
+""")
+        root = Path(__file__).resolve().parents[2]
+        script, rows = "run_after_98_check_files_systemd.sh.tmpl", "dot_config/private_agent-harness/schedule-approvals.yaml"
+        hooks, unit = "dot_local/share/agent-harness/hooks/check_files_watch.py", "dot_config/systemd/user/check-files.timer"
+        approvals = (root / rows).read_text()
+        head, mine = approvals.split("  check-files:\n")
+        self.assertIn("[omarchy]", mine)
+        texts = {script: (root / script).read_text(), hooks: "look\n", unit: "[Timer]\n", "dot_a": "two\n",
+                 rows: head + "  check-files:\n" + mine.replace("[omarchy]", "[%s]" % os.uname().nodename.split(".")[0], 1)}
+        for name, text in texts.items():
+            (self.author / name).parent.mkdir(parents=True, exist_ok=True)
+            self.write(name, text)
+        self.write(".chezmoiignore", ".config/agent-harness\n")
+        change = self.commit("the job")
+        self.set_green(change)
+        on = self.home / "timer.on"
+        rest = [word for path in (".local", ".config") for word in ("--leave-pending", path)]
+        skip = [word for path in (".local/share", ".local/share/agent-harness", ".local/share/agent-harness/hooks", ".config/systemd", ".config/systemd/user", ".config/systemd/user/check-files.timer",
+                                  ".local/share/agent-harness/hooks/check_files_watch.py") for word in ("--leave-pending", path)]
+        r = self.apply("--contains", change, ".a", *rest, *skip)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse((self.home / "systemctl.calls").exists())   # none of the job's files
+        (self.home / "timer.broken").touch()
+        for _ in range(2):   # the timer does not come on: the install says so, and so does the same install again
+            r = self.apply("--contains", change, ".local/share/agent-harness/hooks", ".config/systemd/user/check-files.timer")
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertIn("check-files.timer is not active after the restart", r.stdout + r.stderr)
+            self.assertEqual(self.log()[-1]["outcome"], "failed")
+        (self.home / "timer.broken").unlink()
+        for named in ([".local/share/agent-harness/hooks/check_files_watch.py"], [".local/share/agent-harness/hooks"], [".config/systemd/user/check-files.timer"], ["--whole-commit"]):
+            on.unlink(missing_ok=True)
+            r = self.apply("--contains", change, *named)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertTrue(on.exists(), named)
+
     def test_a_script_you_did_not_name_is_other_pending(self):
         self.write("dot_a", "two\n")
         self.write("run_onchange_after_10_mark.sh", "#!/bin/sh\necho ran >> \"$HOME/script-ran\"\n# v2\n")

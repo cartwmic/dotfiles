@@ -1,7 +1,7 @@
 // The pure checks in change/intent.ts: the examples an intent carries, the closeout form, and what a closeout refuses.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { checkCloseout, closeoutTemplate, hashIntent } from "../../dot_local/share/agent-harness/change/intent.ts";
+import { checkAsk, checkCloseout, closeoutTemplate, hashIntent, question } from "../../dot_local/share/agent-harness/change/intent.ts";
 import type { Closeout, Intent, RecordFile } from "../../dot_local/share/agent-harness/change/intent.ts";
 
 const EXAMPLES = ["You can ask for a refund by text.", "You see the refund date."];
@@ -28,6 +28,20 @@ test("examples are plain one-line sentences and change the hash", () => {
   }
   const { examples: _, ...before } = INTENT;
   assert.notEqual(hashIntent(before), hashIntent(INTENT));
+});
+
+test("a recommendation is on the card and changes neither the hash nor the text the owner approves", () => {
+  const asked = { ...INTENT, recommendation: "Yes: one revert undoes it." };
+  assert.equal(hashIntent(asked), hashIntent(INTENT));
+  assert.deepEqual(question(asked), { ...question(INTENT), recommendation: "Yes: one revert undoes it." });
+});
+
+test("a request to the owner needs a recommendation and a first sentence of at most 120 characters", () => {
+  const ask = (recommendation: unknown, line = "1. Refunds by text.") => () => checkAsk({ ...INTENT, recommendation, lines: [line, "2. " + "y".repeat(300)] } as Intent);
+  for (const missing of [undefined, null, "", "  ", "two\nlines", 7]) assert.throws(ask(missing), /^Error: Add a recommendation: one plain sentence/, String(missing));
+  const sentence = (length: number) => "1. " + "x".repeat(length - 1) + ". " + "Then more. ".repeat(30);
+  ask(" Yes. ", sentence(120))();
+  assert.throws(ask("Yes.", sentence(121)), /The first sentence of line 1 is 121 characters and the limit is 120\./);
 });
 
 test("the form repeats the intent and leaves every answer empty", () => {

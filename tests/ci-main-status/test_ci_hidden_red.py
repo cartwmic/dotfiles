@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 
 import test_ci_main_status as base
-from test_ci_main_status import (SCRIPT, REPOS_GITHUB, git, commit, run, is_ancestor, steps, ci_jobs, red_unit_jobs, full_suite_jobs, pull_request_jobs, UNIT_STEP, FLOOR_STEP, KIT_FILES)
+from test_ci_main_status import (SCRIPT, REPOS_GITHUB, git, commit, run, is_ancestor, steps, ci_jobs, red_unit_jobs, full_suite_jobs, pull_request_jobs, UNIT_STEP, FLOOR_STEP, LE_FILES)
 import sys as _sys
 from pathlib import Path as _Path
 _sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
@@ -228,9 +228,9 @@ class HiddenRed(base.Fixture):
         self.assertNotIn("No main run is going", out)
 
     def test_a_repo_whose_main_runs_are_not_known_to_queue_gets_the_line_but_no_claim_about_quickness(self):
-        self.runs = {self.AK: [run(3, self.c3, None, status="in_progress", age=3), run(2, self.c3, "success", age=2), run(1, self.c2, "failure", age=1)]}
+        self.runs = {self.RETRO: [run(3, self.c3, None, status="in_progress", age=3), run(2, self.c3, "success", age=2), run(1, self.c2, "failure", age=1)]}
         self.jobs = {"1": red_unit_jobs()}
-        rc, out = self.three_ways("--merge-gate", "agent-kit")
+        rc, out = self.three_ways("--merge-gate", "retro")
         self.assertEqual(rc, 1, out)
         self.assertNotIn("Quicker", out)
         self.assertIsNone(self.log_lines()[-1]["quicker"])
@@ -489,7 +489,7 @@ class HiddenRed(base.Fixture):
                 self.assertIn("ERROR  cannot read state", out)
 
     # -- --pr
-    AK = "cartwmic/agent-kit|unit.yml"
+    RETRO = "cartwmic/retro|unit.yml"
 
     def fix_pr(self):
         git(self.src, "switch", "-q", "-c", "fix", self.c3)
@@ -498,20 +498,19 @@ class HiddenRed(base.Fixture):
         head = commit(self.src, "the fix")
         git(self.src, "switch", "-q", "main")
         self.prs = {"7": {"headRefOid": head, "headRefName": "fix", **base.names(self.c2)}}
-        self.give_kit_receipt(head)
         return head
 
     def test_a_pr_whose_full_suite_run_passed_what_failed_passes_a_hidden_red(self):
         head = self.fix_pr()
-        self.runs = {self.AK: [run(2, self.c3, "success", age=2), run(1, self.c2, "failure", age=1)]}
+        self.runs = {self.RETRO: [run(2, self.c3, "success", age=2), run(1, self.c2, "failure", age=1)]}
         self.jobs = {"1": red_unit_jobs()}
-        rc, out = self.three_ways("--merge-gate", "agent-kit")
+        rc, out = self.three_ways("--merge-gate", "retro")
         self.assertEqual(rc, 1, out)
         for jobs, want in ((full_suite_jobs(), 0), (full_suite_jobs(unit="failure"), 1), (pull_request_jobs(), 1)):
             with self.subTest(want=want, jobs=jobs[0]["conclusion"]):
-                self.runs[self.AK] = [run(4, head, "success" if jobs[0]["conclusion"] == "success" else "failure", event="workflow_dispatch", age=4, branch="fix")] + self.runs[self.AK][-2:]
+                self.runs[self.RETRO] = [run(4, head, "success" if jobs[0]["conclusion"] == "success" else "failure", event="workflow_dispatch", age=4, branch="fix")] + self.runs[self.RETRO][-2:]
                 self.jobs["4"] = jobs
-                rc, out = self.three_ways("--merge-gate", "agent-kit", "--pr", "7")
+                rc, out = self.three_ways("--merge-gate", "retro", "--pr", "7")
                 self.assertEqual(rc, want, out)
                 if want == 0:
                     self.assertIn("its own full-suite run 4", out)
@@ -521,10 +520,10 @@ class HiddenRed(base.Fixture):
         head = self.fix_pr()   # names c2 only
         second = commit(self.src, "second red")
         tip = commit(self.src, "tip")
-        self.runs = {self.AK: [run(5, tip, "success", age=5), run(4, head, "success", event="workflow_dispatch", age=4, branch="fix"),
+        self.runs = {self.RETRO: [run(5, tip, "success", age=5), run(4, head, "success", event="workflow_dispatch", age=4, branch="fix"),
                                run(3, second, "failure", age=3), run(1, self.c2, "failure", age=1)]}
         self.jobs = {"1": red_unit_jobs(), "3": red_unit_jobs(), "4": full_suite_jobs()}   # its own run passed everything: only the tie is missing
-        rc, out, err = self.streams("--merge-gate", "agent-kit", "--pr", "7")
+        rc, out, err = self.streams("--merge-gate", "retro", "--pr", "7")
         self.assertEqual(rc, 1, out)
         self.assertIn("does not name this red", err)
         self.assertIn(f"put `Handles: {second}`", err)
@@ -538,21 +537,21 @@ class HiddenRed(base.Fixture):
                           {"databaseId": 32, "name": "node-floor", "conclusion": "failure", "steps": [{"name": FLOOR_STEP, "conclusion": "failure"}]}]
         unit_red = [{"databaseId": 11, "name": "unit", "conclusion": "failure", "steps": [{"name": UNIT_STEP, "conclusion": "failure"}]},
                     {"databaseId": 12, "name": "node-floor", "conclusion": "success", "steps": [{"name": FLOOR_STEP, "conclusion": "success"}]}]
-        self.runs = {self.AK: [run(5, tip, "success", age=5), run(4, head, "success", event="workflow_dispatch", age=4, branch="fix"),
+        self.runs = {self.RETRO: [run(5, tip, "success", age=5), run(4, head, "success", event="workflow_dispatch", age=4, branch="fix"),
                                run(3, second, "failure", age=3), run(1, self.c2, "failure", age=1)]}
         self.jobs = {"1": unit_red, "3": node_floor_red}
         self.prs["7"].update(base.names(self.c2, second))   # it names both reds, so only its run decides below
         self.jobs["4"] = [{"databaseId": 21, "name": "unit", "conclusion": "success", "steps": [{"name": UNIT_STEP, "conclusion": "success"}]},
                           {"databaseId": 22, "name": "node-floor", "conclusion": "skipped", "steps": []}]   # passes unit, skips node-floor
-        rc, out = self.three_ways("--merge-gate", "agent-kit", "--pr", "7")
+        rc, out = self.three_ways("--merge-gate", "retro", "--pr", "7")
         self.assertEqual(rc, 1, out)
         self.assertIn("2 unhandled red(s)", out)
         self.jobs["4"] = [{"databaseId": 21, "name": "unit", "conclusion": "skipped", "steps": []},   # the other way round: node-floor passes, unit is skipped
                           {"databaseId": 22, "name": "node-floor", "conclusion": "success", "steps": [{"name": FLOOR_STEP, "conclusion": "success"}]}]
-        rc, out = self.three_ways("--merge-gate", "agent-kit", "--pr", "7")
+        rc, out = self.three_ways("--merge-gate", "retro", "--pr", "7")
         self.assertEqual(rc, 1, out)
         self.jobs["4"] = full_suite_jobs()
-        rc, out = self.three_ways("--merge-gate", "agent-kit", "--pr", "7")
+        rc, out = self.three_ways("--merge-gate", "retro", "--pr", "7")
         self.assertEqual(rc, 0, out)
         self.assertIn("failed in run 3, run 1", out.replace("run 1, run 3", "run 3, run 1"))
 
@@ -568,7 +567,7 @@ class HiddenRed(base.Fixture):
         mise = {"name": "mise-tests", "conclusion": "success", "steps": []}
         self.jobs = {"1": [*ci_jobs(steps(pins="failure", linux="skipped")), mise], "3": [*ci_jobs(steps(linux="failure")), mise],
                      "5": [*ci_jobs(steps()), {**mise, "conclusion": "skipped"}]}
-        self.prs = {"7": {"files": [{"path": f} for f in KIT_FILES], "changedFiles": 2, "headRefOid": head, "headRefName": "fix", **base.names(self.c3)}}
+        self.prs = {"7": {"files": [{"path": f} for f in LE_FILES], "changedFiles": 2, "headRefOid": head, "headRefName": "fix", **base.names(self.c3)}}
         rc, out = self.three_ways("--merge-gate", "dotfiles", "--pr", "7")
         self.assertEqual(rc, 0, out)
         self.assertEqual([l for l in out.splitlines() if "pin-fix-red:" in l], [f"  pin-fix-red: {self.c2}"], out)
@@ -670,7 +669,7 @@ class HiddenRed(base.Fixture):
                      "5": [*ci_jobs(steps()), {**mise, "conclusion": "skipped"}]}
         for issues, want in (({}, 1), ({50: base.backing(self.c3)}, 0)):
             with self.subTest(issues=list(issues)):
-                self.prs = {"7": {"files": [{"path": f} for f in KIT_FILES], "changedFiles": 2, "headRefOid": head, "headRefName": "fix", **base.names(self.c3)}}
+                self.prs = {"7": {"files": [{"path": f} for f in LE_FILES], "changedFiles": 2, "headRefOid": head, "headRefName": "fix", **base.names(self.c3)}}
                 self.issues = {"cartwmic/dotfiles": {str(n): row for n, row in issues.items()}}
                 rc, out, err = self.streams("--merge-gate", "dotfiles", "--pr", "7")
                 self.assertEqual(rc, want, out + err)
@@ -684,11 +683,11 @@ class HiddenRed(base.Fixture):
         rc, out = self.three_ways("--merge-gate", "dotfiles")
         self.assertIn("A `Handles:` line counts when the same message also names an issue (`#N`) whose body holds the red's full sha", out)
         head = self.fix_pr()
-        self.runs = {self.AK: [run(2, self.c3, "success", age=2), run(1, self.c2, "failure", age=1),
+        self.runs = {self.RETRO: [run(2, self.c3, "success", age=2), run(1, self.c2, "failure", age=1),
                                run(4, head, "success", event="workflow_dispatch", age=4, branch="fix")]}
         self.jobs = {"1": red_unit_jobs(), "4": full_suite_jobs()}
-        self.prs["7"].update(base.names(self.c2, issue=None))   # no issue, and agent-kit still passes it
-        rc, out = self.three_ways("--merge-gate", "agent-kit", "--pr", "7")
+        self.prs["7"].update(base.names(self.c2, issue=None))   # no issue, and retro still passes it
+        rc, out = self.three_ways("--merge-gate", "retro", "--pr", "7")
         self.assertEqual(rc, 0, out)
         self.assertNotIn("counts when the same message also names an issue", out)
 
@@ -783,8 +782,7 @@ class HiddenRed(base.Fixture):
         self.assertEqual(rc, 1, out)
         self.assertIn("coordinator: GREEN", out)   # the journal repo is judged from the journal, as before
         self.assertNotIn("cartwmic/coordinator", {l["repo"] for l in self.log_lines()})
-        self.assertEqual({l["repo"] for l in self.log_lines()}, {"cartwmic/dotfiles", "cartwmic/loop-engine", "cartwmic/agent-kit", "cartwmic/alert-steward",
-                                                                "cartwmic/retro"})
+        self.assertEqual({l["repo"] for l in self.log_lines()}, {"cartwmic/dotfiles", "cartwmic/loop-engine", "cartwmic/alert-steward", "cartwmic/retro"})
 
     def test_the_since_table_gives_every_gated_workflow_repo_a_full_sha_and_the_journal_none(self):
         gate = base.PinFixCopiesMatchTheirSources.load("gate_since_under_test", "dot_local/bin/executable_ci-main-status")

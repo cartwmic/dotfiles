@@ -369,6 +369,12 @@ bin/herdr-jump
 .config/systemd/user/app-t3code.slice.d/90-agent-fence.conf
 {{ end -}}
 
+# Deleted 2026-12-22: `fleet-view` now prints the whole check-in, so no command or skill calls the old digest any more.
+# Personal only, the only profile that had it. Prune once every personal machine has applied.
+{{ if eq .profile "personal" -}}
+.local/bin/coordinator-digest
+{{ end -}}
+
 # Retired 2026-12-22 (docs/agent-kit-frozen.md): the agent-kit version bump script, and the unused `workflows` command with its link and settings file. Personal is
 # the only profile that had them. The catalog it wrote (~/.local/share/workflows) stays. The agent-events units are not listed: scripts 70 and 77 stop the timer
 # and then remove them. Prune once every personal machine has applied.

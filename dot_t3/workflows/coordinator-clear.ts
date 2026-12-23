@@ -4,7 +4,7 @@
 // is at most 60 lines, and that no other turn started after it; (3) sends a fresh-context turn to the same thread (`t3_thread_send` with `freshContext: true`, from a Haiku builder helper,
 // because the `t3` command line has no such flag); (4) checks in code that the fresh turn landed AND that T3 recorded it as fresh (`freshContext = 1` in the run's payload); then logs one row.
 // Any failed check logs `coordinator-clear-skipped` with the reason and stops. Nothing clears without a fresh note.
-// Unsent notices for the owner survive the rewrite. Before (1) they are saved in STATE.md.unsent, except those a digest in Main has shown in a turn that ended normally. Before (3) any that the new note lost are put back.
+// Unsent notices for the owner survive the rewrite. Before (1) they are saved in STATE.md.unsent, except each one whose words stand in a message that Main posted. Before (3) any that the new note lost are put back.
 // STATE.md.unsent is deleted only when STATE.md holds every notice in it. Until then the next run keeps them. A run that saves or checks notices writes a `notice-check` row; its `unsettled` counts the notices that still wait in that file.
 //
 // Mechanism is in code: the approval, the env switch, the model, the waits, the checks, the verification and the logging. The helper only sends the one message.
@@ -36,6 +36,7 @@ const SEND_TIMEOUT = "5 minutes";
 const MAX_IDLE_CHECKS = 4;
 const VERIFY_POLLS = 6;
 const CONSECUTIVE_SKIP_LIMIT = 2;
+const POSTED_FOR_MS = 48 * 3_600_000; // how far back Main's messages are read: four of the 12-hourly runs, so a clear that is put off still finds the notice
 const READ_MESSAGES = 20;
 const BUSY_STATUSES = ["queued", "preparing", "starting", "running", "waiting"];
 const SCRATCH_PROJECT = path.join(os.homedir(), ".t3/scratch");
@@ -126,14 +127,14 @@ export function mtimeOf(filePath: string): number {
 
 // ---- the unsent notices ----
 
-const NoticesS = Schema.Struct({ ok: Schema.Boolean, brief: Schema.String, status: Schema.Literals(["none", "digest-asked", "no-digest"]), keep: Schema.Array(Schema.String) });
+const NoticesS = Schema.Struct({ ok: Schema.Boolean, brief: Schema.String, status: Schema.String, keep: Schema.Array(Schema.String) });
 
 const UNSENT_HEADING = /^##\s+Unsent\s+FYIs\b/i;
 const HEADING = /^##?\s/;
 const BULLET = /^\s*(?:[-*+]|\d+[.)])\s+/;
 const saysNone = (line: string): boolean => /^(?:none|nothing|n\/a)\.*$/i.test(line.replace(BULLET, "").trim());
 
-// The entries of the note's `## Unsent FYIs` section, one line each: bullets, numbered items, or lines with no bullet. An indented line continues the entry above it. The Coordinator usually adds words to that heading, such as "(for next digest)".
+// The entries of the note's `## Unsent FYIs` section, one line each: bullets, numbered items, or lines with no bullet. An indented line continues the entry above it. The Coordinator usually adds words to that heading, such as "(since 06:16Z)".
 export function parseUnsentFyis(note: string): string[] {
   const entries: string[] = [];
   let inside = false;
@@ -144,7 +145,7 @@ export function parseUnsentFyis(note: string): string[] {
     else if (/^\s/.test(line) && entries.length) entries[entries.length - 1] += " " + line;
     else entries.push(line);
   }
-  return entries.map((text) => text.trim().replace(/\s+/g, " ")).filter((text) => text && !saysNone(text));
+  return entries.map(words).filter((text) => text && !saysNone(text));
 }
 
 // The notices in `keep` that the note does not hold word for word.
@@ -178,37 +179,27 @@ function replaceFile(filePath: string, text: string): void {
   fs.renameSync(`${filePath}.new`, filePath);
 }
 
-// One turn of a thread as T3 records it. `to` is "" while it runs.
-export type Turn = { status: string; from: string; to: string };
+const words = (text: string): string => text.trim().replace(/\s+/g, " ");
 
-// Main tells the owner the notices when it runs coordinator-digest. The tool logs its caller's thread, its start in whole seconds, and `ok` once it has printed a digest, which is before Main replies.
-// So a digest counts only when it started after `noteMs` (when the note was last written: an earlier one says nothing about what the note holds now) and in a turn that T3 recorded as completed, not one that still runs, was stopped or failed.
-export function digestShown(rows: ReadonlyArray<Record<string, unknown>>, turns: readonly Turn[], mainThread: string, noteMs: number): boolean {
-  return rows.some((row) => {
-    const ms = Date.parse(String(row.ts));
-    if (row.cmd !== "coordinator-digest" || row.outcome !== "ok" || row.thread !== mainThread || !(ms >= noteMs)) return false;
-    return turns.some((turn) => turn.status === "completed" && Date.parse(turn.from) < ms + 1000 && Date.parse(turn.to) >= ms);
-  });
+// Every message this thread's agent posted since `sinceMs`. None when T3's record cannot be read, so that every notice is kept.
+export function postedSince(threadId: string, sinceMs: number): Promise<string[]> {
+  return queryT3(`SELECT json_group_array(json_extract(payload_json, '$.text')) FROM orchestration_v2_projection_messages WHERE thread_id = '${threadId}' AND role = 'assistant' AND created_at >= '${new Date(sinceMs).toISOString()}';`)
+    .then((out) => JSON.parse(out).map((text: unknown) => String(text ?? "")))
+    .catch(() => []);
 }
 
-// The thread's turns that ended after `sinceMs`. None when T3's record cannot be read, so that no digest counts and every notice is kept.
-export function turnsSince(threadId: string, sinceMs: number): Promise<Turn[]> {
-  return queryT3(`SELECT status, requested_at, completed_at FROM orchestration_v2_projection_runs WHERE thread_id = '${threadId}' AND completed_at >= '${new Date(sinceMs).toISOString()}';`)
-    .then((out) => out.split("\n").map((line) => line.split("|")).filter((cells) => cells.length === 3).map(([status, from, to]) => ({ status, from, to })));
-}
-
-// Saves the notices the new note must hold: those an earlier run could not settle, and those in STATE.md now, unless a digest showed them.
-export function saveNotices(statePath: string, mainThread: string = MAIN_THREAD_ID): Promise<{ status: typeof NoticesS.Type["status"]; keep: string[]; shown: string[] }> {
-  const noteMs = mtimeOf(statePath);
-  const digests = process.env.DECISION_CLI_LOG || path.join(path.dirname(workflowLogPath()), "decision-cli.jsonl");
-  return turnsSince(mainThread, noteMs).then((turns) => {
-    const saved = savedNoticesPath(statePath);
-    const now = parseUnsentFyis(readIfThere(statePath));
-    const status = !now.length ? "none" : digestShown(readRows(digests), turns, mainThread, noteMs) ? "digest-asked" : "no-digest";
-    const keep = [...new Set([...parseUnsentFyis(readIfThere(saved)), ...(status === "no-digest" ? now : [])])];
-    if (keep.length) replaceFile(saved, addNotices("", keep));
-    return { status, keep, shown: now.filter((text) => !keep.includes(text)) };
-  });
+// Saves the notices the new note must hold: those an earlier run could not settle and those in STATE.md now, without each one Main has shown the owner. `posted` is what Main posted.
+// Shown means that all its words stand together in one of those messages. That a script printed it for Main proves nothing: Main can leave a notice out or change it.
+export function saveNotices(statePath: string, posted: readonly string[]): { status: string; keep: string[]; shown: string[] } {
+  const messages = posted.map(words);
+  const saved = savedNoticesPath(statePath);
+  const all = [...new Set([...parseUnsentFyis(readIfThere(saved)), ...parseUnsentFyis(readIfThere(statePath))])];
+  const shown = all.filter((text) => messages.some((message) => message.includes(text)));
+  const keep = all.filter((text) => !shown.includes(text));
+  if (keep.length) replaceFile(saved, addNotices("", keep));
+  else fs.rmSync(saved, { force: true });
+  const status = !all.length ? "none" : !keep.length ? "all-shown" : shown.length ? "some-shown" : "none-shown";
+  return { status, keep, shown };
 }
 
 // Puts the lost notices back when the clear goes on (`write`), and deletes the saved copy once STATE.md holds them all. When the clear stops, STATE.md is left alone: the Coordinator still has its context.
@@ -346,10 +337,10 @@ export function buildUpdateBrief(statePath: string, runKey: string, keep: readon
     `Write ${statePath} in one Bash call, atomically: cat <<'STATE_EOF' > ${shQuote(tmp)} && mv ${shQuote(tmp)} ${shQuote(statePath)}`,
     `then the note, then STATE_EOF on its own line. The note is at most ${MAX_STATE_LINES} lines and holds only what T3 does not:`,
     "1. standing instructions Michael gave you in chat;",
-    "2. unsent FYIs, as bullets under `## Unsent FYIs`. Drop one only when a digest that Main asked for has shown it;",
-    ...(keep.length ? ["No digest that Main asked for is known to have shown these, so copy each one word for word; the workflow puts back any that is missing:", ...keep.map((text) => `- ${text}`)] : []),
-    // The digest does not go through the Coordinator, so nobody else tells it what was shown.
-    ...(shown.length ? ["A digest that Main asked for has shown these, so drop them:", ...shown.map((text) => `- ${text}`)] : []),
+    "2. unsent FYIs, as bullets under `## Unsent FYIs`. Drop one only when Main has posted it for the owner, word for word;",
+    ...(keep.length ? ["Main is not known to have shown these, so copy each one word for word; the workflow puts back any that is missing:", ...keep.map((text) => `- ${text}`)] : []),
+    // Main shows them without the Coordinator, so nobody else tells it what was shown.
+    ...(shown.length ? ["Main has shown the owner these, so drop them:", ...shown.map((text) => `- ${text}`)] : []),
     "3. conversations in flight.",
     "No open items: those live in open-items.json and in T3. If all three sections are empty, write `# Coordinator State` and `None.`, never a blank file.",
     "Then reply with one line: `STATE updated: <line count> lines`.",
@@ -489,11 +480,11 @@ workflow(
     const marker = updateMarker(runKey);
     const freshMessage = buildFreshContextMessage(statePath, runKey);
     const notices = yield* step("prepare-update-brief", { returns: NoticesS }, Effect.gen(function* () {
-      return yield* Effect.promise(() => saveNotices(statePath).then(
+      return yield* Effect.promise(() => postedSince(MAIN_THREAD_ID, Date.now() - POSTED_FOR_MS).then((posted) => saveNotices(statePath, posted)).then(
         ({ status, keep, shown }) => ({ ok: true, brief: buildUpdateBrief(statePath, runKey, keep, shown), status, keep }),
         (err) => {
           recordSkip(threadId, "notices-not-saved", { detail: errorLine(err) });
-          return { ok: false, brief: "", status: "none" as const, keep: [] as string[] };
+          return { ok: false, brief: "", status: "none", keep: [] as string[] };
         },
       ));
     }));

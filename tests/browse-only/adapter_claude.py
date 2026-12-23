@@ -71,7 +71,7 @@ class ClaudeAdapterCases(unittest.TestCase):
             deployed = home / ".local/share/agent-harness/hooks"
             deployed.mkdir(parents=True, exist_ok=True)
             state.mkdir(parents=True, exist_ok=True)
-            for src in (HOOK, HOOK_CORE):
+            for src in (HOOK, HOOK_CORE, HOOK_CORE.with_name("check_files.py")):
                 if src.is_file():
                     shutil.copy(src, deployed / src.name)
             cls.homes[profile] = home
