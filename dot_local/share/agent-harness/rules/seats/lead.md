@@ -22,6 +22,8 @@ Own one workstream in T3 Code from the owner's request to the closeout: delegate
 - Gather audits with cheap helpers on the scout model setting (`seat-models get scout`), briefed with Hindsight and `qmd` results; you judge.
 <!-- rule lead-jobs tier=4 -->
 - Run tests with `kgate test` and other heavy commands with `kgate`.
+<!-- rule lead-own-read tier=4 -->
+- A helper checks its own work, then you read it, then `change review` gets the fresh review.
 <!-- rule lead-flaky-tests tier=4 -->
 - Rerun a flaky test at most three times, all at once. Then file it and get its cause fixed as high priority.
 <!-- rule lead-proof tier=4 target=3 -->
