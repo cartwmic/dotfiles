@@ -468,7 +468,7 @@ def t3_inputs(home):
             env.append({"name": "CLAUDE_CODE_DISABLE_ADVISOR_TOOL"})
         providers[key] = dict(driver="claudeAgent", enabled=True, environment=env,
                               displayName="Claude (coordinator)" if key == "coordinator" else "Claude (homelab-chat)",
-                              config=dict(autoCompactWindow="200000", launchArgs=args))
+                              config=dict(autoCompactWindow="500000", launchArgs=args))
     models = {name: {"instanceId": target} for name, target in (
         ("main", "antigravity"), ("lead", "antigravity"), ("coordinator", "coordinator"),
         ("builder", "codex"), ("computer", "codex"), ("scout", SCOUT))}
@@ -746,7 +746,7 @@ class Providers(unittest.TestCase):
         self.assertIn(("coordinator", "displayName"), self.compare())
         for key in ("coordinator", CHAT):
             self.providers[key]["environment"] = []
-            self.providers[key]["config"]["autoCompactWindow"] = 200000
+            self.providers[key]["config"]["autoCompactWindow"] = 500000
             self.assertIn((key, "autoCompactWindow"), self.compare())
             self.assertIn((key, "CLAUDE_CODE_FIZZY_GROVE"), self.compare())
         self.assertIn((CHAT, "CLAUDE_CODE_DISABLE_ADVISOR_TOOL"), self.compare())

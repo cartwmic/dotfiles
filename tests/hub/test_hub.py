@@ -578,7 +578,7 @@ class ApplyPathTest(unittest.TestCase):
         self.apply(*self.targets())
         baseline = self.read()  # what an apply leaves with the hub off: the other keys these scripts own are added here
         settled = json.loads(FIXTURE)  # plus the "Auto-compact after" values and idleCompaction the script sets (tests/t3-hub covers them)
-        for i, w in (("claudeAgent", "300000"), ("coordinator", "200000")):
+        for i, w in (("claudeAgent", "500000"), ("coordinator", "500000")):
             settled["providerInstances"][i]["config"] = {**settled["providerInstances"][i].get("config", {}), "autoCompactWindow": w}
             settled["providerInstances"][i]["environment"] = [{"name": "CLAUDE_CODE_FIZZY_GROVE", "sensitive": False, "value": "1"}]  # tests/t3-hub covers it
         settled["idleCompaction"] = "beforeCacheExpires"

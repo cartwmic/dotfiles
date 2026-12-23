@@ -55,7 +55,10 @@ The file gains `sha256` and, with `--ask`, `card` (the decision run ID). No vouc
 rewrites the owner's words. The card shows the exact record. The owner can
 answer directly on desktop or mobile. Main can relay a listed choice with
 `decision-answer send --owner-message <id>` using a nonblank user message
-sent in Main from mobile or web. Main interprets natural language and T3
+sent in Main from mobile or web, or by the outside sign-in whose id is in
+`~/.config/agent-harness/owner-sign-in` (the owner's voice assistant). T3
+writes the sign-in into the message ID. Without that private file, or once it
+is deleted, no outside sign-in counts. Main interprets natural language and T3
 inline quotes. One message can answer several cards if it arrived after
 each card opened and before each answer. The gate checks the recorded
 choice for each card. Shared work requires fresh approval after any change
@@ -179,6 +182,13 @@ counts as serious, and so does a recheck's finding that it, or a repeat of it,
 is not really fixed. If a repeat is the first to call it serious, it is a finding of its
 own that needs its own mark.
 
+When a reviewer says that shared work does not fit what the owner approved, the
+record gets a serious finding for it, with an ID that ends in `-fits`: a doubt.
+The lead fixes it, or declines it with a reason. The owner reads a declined one
+with its reason after the merge. The next time that reviewer reads the change,
+the brief says how its doubt was answered. On personal work it is a finding that
+is not serious.
+
 A PR that covers only some of the approved lines can say so in its body, on
 one line of its own: `Covers: 1, 5, 7`. The brief shows this to the reviewers
 as the author's claim. They still see every line and give a row for every key,
@@ -261,15 +271,20 @@ happens in two rare cases:
 1. Load pins open, same-repository PRs targeting main. Each must still have
    the head it had when `land` was started. It then takes the PRs and checks their
    hashes, approvals and protected paths. A match in `shared_paths` raises
-   the bar to shared. Declared reserved actions need an owner decision for
-   the intent, PR and exact head. The owner's comments must be answered:
+   the bar to shared. A declared `spend`, `protected-paths` or `one-way-door`
+   needs an owner decision for the intent, PR and exact head. `work-machine`
+   needs none: the owner's yes to the request covers it, and a merge puts
+   nothing on the work computer. The owner's comments must be answered:
    run `comment-sync check --pr OWNER/REPO#42 --from OWNER`, respond, then
    run `comment-sync ack --pr OWNER/REPO#42` and resolve the owner's
    threads. Comments from bots and other people do not block.
-2. The review must be complete for each PR's head. On shared work, a
-   reviewer's "does not fit" opens an owner card for that head. On personal
-   work it is a finding for the lead to mark. After an owner card is
-   approved, run `land` again.
+2. The review must be complete for each PR's head. On shared work an
+   owner card opens when two different reviewers raised a doubt under the
+   approved text and one is still open: it is not marked `fixed`, has no owner
+   card of its own, and its reviewer's latest answer still says that the work
+   does not fit. The card names every doubt raised and no head, so its answer
+   holds for later versions until a reviewer raises a new doubt. After an owner
+   card is approved, run `land` again.
 3. Compose against current main. A single PR up to date with main can use
    its own head on dotfiles or with strict protection. Other protected
    repositories with missing or false `strict` always use an integration

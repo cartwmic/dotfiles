@@ -19,11 +19,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/support"))
+import bin_render  # noqa: E402
 import hooks_render  # noqa: E402
 import public_text_table  # noqa: E402
 import source_slice  # noqa: E402
 
-HOOKS = ROOT / "dot_local/share/agent-harness/hooks"
+HOOKS = hooks_render.hooks_dir("personal")
 KEY = "ghp_" + "aB3" * 12
 CLEAN = "Say what the change does."
 TOOL_FIELDS = {  # the tool, a call that fills every field that carries text, the names of those fields
@@ -382,13 +383,13 @@ class Retry(Gate):
         git("update-ref", "refs/remotes/origin/main", "HEAD")
         git("checkout", "-q", "-b", "topic")
         git("commit", "-q", "--allow-empty", "-m", "topic")
-        for name, text in (("gh", POSTING_GH), ("known-limits-check", "#!/bin/sh\nexit 0\n"), ("claims", '#!/bin/sh\ncat "$2"\n'),
+        for name, text in (("gh", POSTING_GH), ("known-limits-check", "#!/bin/sh\nexit 0\n"),
                            ("plane-item", '#!/bin/sh\n[ "$*" = "exists ABC-7" ]\n'),
                            ("pr-body-check", '#!/bin/sh\npython3 "{0}" gate "$@" && python3 "{0}" degraded "$@"\n'.format(HOOKS / "pr_plane_key.py"))):  # the two steps of the real one
             (self.home / "bin" / name).write_text(text)
             (self.home / "bin" / name).chmod(0o755)
-        for name in ("pr-open", "issue-open"):
-            shutil.copy(ROOT / "dot_local/bin" / ("executable_" + name), self.home / "bin" / name)
+        shutil.copy(ROOT / "dot_local/bin/executable_pr-open", self.home / "bin/pr-open")
+        shutil.copy(bin_render.script("issue-open", "personal"), self.home / "bin/issue-open")
         shutil.copy(self.checker, self.home / "bin/public-text-check")
         self.rules = self.home / "shell-hooks"
         shutil.copytree(hooks_render.hooks_dir("personal"), self.rules)

@@ -59,6 +59,8 @@ Code enforces structure: schemas, transitions, idempotency, delivery, storage. I
 
 The same split applies to repeated work: a deterministic pattern (same inputs, same steps, no judgment) becomes a script or code; a recurring pattern that needs judgment becomes a reusable skill. Do not use an LLM for deterministic repeated work or leave recurring semantic work as a one-off prompt.
 
+An answer belongs to the request. A later step may refuse because of a fact a machine can check, or hand a finding back to the worker. It asks the owner only what they have not answered, and the answer goes to whoever is waiting.
+
 <!-- rule design-causes tier=4 -->
 ## 9. Fix the cause; no arbitrary caps or unrequested defense in depth
 - Don't add budgets, caps, rate limits or thresholds to cover for behavior that is incorrect. If something is noisy, wrong or too frequent, fix its cause. Do not paper over it with an arbitrary limit.

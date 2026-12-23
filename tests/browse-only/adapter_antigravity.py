@@ -27,9 +27,10 @@ sys.path.insert(0, str(ROOT / "tests/support"))
 sys.path.insert(0, str(ROOT / "tests/antigravity"))
 import _runner  # noqa: E402
 import agy_apply  # noqa: E402  (HOOKS_TMPL and the chezmoi render helper the Antigravity tests share)
+import hooks_render  # noqa: E402
 import old_suite  # noqa: E402
 
-HOOKS = ROOT / "dot_local/share/agent-harness/hooks"
+HOOKS = hooks_render.hooks_dir("personal")  # guard_deadline.py is a template; this adapter is on the personal profile only
 ADAPTER = HOOKS / "executable_browse_only_antigravity.py"
 SHARED = ("browse_only_hook.py", "browse_only.py", "check_files.py", "guard_deadline.py")
 CASES = ROOT / "tests/browse-only/cases.json"

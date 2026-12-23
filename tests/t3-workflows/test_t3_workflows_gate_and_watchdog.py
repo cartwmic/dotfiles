@@ -62,32 +62,6 @@ same([asks.length, sends().length - before, calls(triageCalls).length], [0, 0, 0
 same(wdRows().filter(r => r.action === 'watchdog-delivery').length, 0, 'no attempted delivery');
 """ + WATCHDOG_END)
 
-    def test_fresh_ledger_thread_timeouts_are_logged(self):
-        run_harness("watchdog-ledger-thread-timeout", WATCHDOG_SETUP + r"""
-reset();
-setSendMode('ok');
-process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
-fs.writeFileSync(verdictFile, JSON.stringify({...okVerdict,severity:'info',recommended_action:'ack'}));
-process.env.WATCHDOG_LEDGER_BIN = fakeBin('ledger', `case "$2" in
-  workstreams) echo '[{"name":"waiting","pane":"t3:slow"}]' ;;
-  asks) echo '[]' ;;
-  *) exit 1 ;; esac`);
-process.env.WATCHDOG_T3_DB = path.join(tmpRoot, 'absent.sqlite'); // no database: the reader falls back to `thread show`
-process.env.STEWARD_WATCHDOG_THREADS = '0';
-process.env.WATCHDOG_T3_BIN = fakeBin('slow-thread', `[ "$1 $2 $6" = "thread show slow" ] || exit 1
-exec tail -f /dev/null`);
-const before = sends().length;
-const {result} = await runAsync(WD, {});
-const scan = script.journal['scan-recent-logs'];
-same([scan.ledgerTimeouts,scans()[0].ledgerTimeouts], [1,1], 'timeout recorded in journal and scan log');
-same([scan.sourceErrors,scan.details], [1,'source-error thread-read ledger:waiting (thread slow): thread show timed out'], 'scanner evidence');
-const triage = script.journal['semantic-triage'];
-same([triage.severity,triage.action], ['info','ack'], 'informational triage');
-same(result.outcome, 'info-logged', 'ledger timeout alone');
-told('ledger timeout alone', 'cannot read 1 owner thread, so a stall there is not seen: ledger:waiting (thread slow): thread show timed out');
-same([asks.length,sends().length-before], [0,1], 'one message and no card');
-""" + WATCHDOG_END)
-
     def test_alert_fingerprint_uses_only_the_scan_summary_and_unordered_details(self):
         run_harness("watchdog-fingerprint", r"""
 const key = watchdogMod.alertFingerprint;
@@ -145,21 +119,6 @@ same([tick.stalledThreads,new Set(tick.failureIds).size], [2,2], 'one distinct I
 same(JSON.stringify([tick,logRows(),sends()]).includes('private-'), false, 'run IDs stay private');
 """ + WATCHDOG_END)
 
-    def test_liveness_failure_ids_distinguish_owner_evidence_and_destination(self):
-        run_harness("watchdog-liveness-ids", WATCHDOG_FAILURE_IDS + r"""
-process.env.WATCHDOG_T3_BIN = fakeBin('idle-thread', `echo '{"thread":{"settled":true}}'`);
-const flagged = (owner, dest) => {
-  process.env.AGENT_COORDINATOR_THREAD_ID = dest;
-  process.env.WATCHDOG_LEDGER_BIN = fakeBin('ledger', `case "$2" in
-    workstreams) echo '[{"name":"waiting","pane":"t3:${owner}"}]' ;;
-    asks) echo '[]' ;;
-  esac`);
-  return scan();
-};
-distinctFailures('livenessFlagged', await flagged('private-a','coord-a'),
-  await flagged('private-b','coord-a'), await flagged('private-b','coord-b'));
-""" + WATCHDOG_END)
-
     def test_trace_failure_ids_distinguish_span_and_time_for_the_same_name(self):
         run_harness("watchdog-trace-ids", WATCHDOG_FAILURE_IDS + r"""
 const crash = (spanId, at) => {
@@ -198,132 +157,33 @@ const failed = reason => {
 distinctFailures('crashedRuns', await failed('private-a'), await failed('private-b'));
 """ + WATCHDOG_END)
 
-    def test_distinct_owners_keep_their_order_after_prefix_removal(self):
-        owners = run_harness("ledger-owners", r"""
-const {holdSnapshot} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
-const rows = [
-  {pane:'one', conversation:'one'}, {pane:'t3:one', conversation:'one'},
-  {pane:'t3:one', conversation:'t3:one'}, {pane:'two', conversation:'t3:one'},
-];
-console.log(JSON.stringify(holdSnapshot(rows, '', 0, {}).items.map(item => item.owner)));
-""")
-        self.assertEqual(owners, [["one"], ["one"], ["one"], ["two", "one"]])
-
     def test_a_lasting_read_error_is_told_once_until_a_good_read(self):
         run_harness("watchdog-source-errors", r"""
 runScenario(async () => {
   const {watchdogPaths} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
-  const paths = watchdogPaths('', '');
-  fs.mkdirSync(path.dirname(paths.alertedPath), {recursive:true});
-  const scan = async (fresh, ongoing, why, source) => {
+  process.env.COORDINATOR_STATE_FILE = path.join(tmpRoot, 'STATE.md');
+  const paths = watchdogPaths('');
+  fs.mkdirSync(path.dirname(paths.openItemsPath), {recursive:true});
+  const scan = async (ongoing, why, ...sources) => {
     const found = await scanAndTell(Date.now());
     const told = found.details.filter(d => d.startsWith('source-error ')).length;
-    same([found.sourceErrors, told, found.ongoingSourceErrors], [fresh, fresh, ongoing], why);
-    const lines = found.stuck.map(line => /^the watchdog cannot read (?:a source|\d+ owner threads?), so .*?: (\S+?):? /.exec(line)?.[1]).filter(Boolean);
-    same(lines, fresh ? [source] : [], why+': what the Coordinator is told');
+    same([found.sourceErrors, told, found.ongoingSourceErrors], [sources.length, sources.length, ongoing], why);
+    const lines = found.stuck.map(line => /^the watchdog cannot read a source, so .*?: (\S+?):? /.exec(line)?.[1]).filter(Boolean);
+    same(lines, sources, why+': what the Coordinator is told');
   };
-  const ledger = body => { process.env.WATCHDOG_LEDGER_BIN = fakeBin('ledger-'+Math.random(), body); };
-  const owner = `case "$2" in
-    workstreams) echo '[{"name":"work","pane":"t3:one","conversation":"one"}]' ;;
-    asks) echo '[]' ;;
-  esac`;
-  process.env.WATCHDOG_T3_DB = path.join(tmpRoot, 'broken.sqlite');
-  fs.writeFileSync(process.env.WATCHDOG_T3_DB, 'not a database');
-  ledger(owner);
-  await scan(1, 1, 'one thread under two names is one error', 'ledger:work');
-  await scan(0, 1, 'the same error again');
-  ledger('exit 1');
-  await scan(1, 2, 'a failed ledger is new, and hides the thread without clearing it', 'ledger');
-  ledger(owner);
-  await scan(0, 1, 'the ledger is back, the thread is still unreadable');
-  ledger('[ "$2" = workstreams ] || exit 1; echo "[]"');
-  await scan(1, 2, 'failed asks clear nothing', 'ledger-asks');
+  await scan(0, 'missing files are no error');
   fs.writeFileSync(paths.openItemsPath, '{');
-  ledger('echo "[]"');
-  await scan(1, 2, 'failed gates clear only what was read', 'open-gates');
-  process.env.STEWARD_WATCHDOG_LIVENESS = '0';
-  await scan(0, 2, 'a check that is off clears nothing');
-  delete process.env.STEWARD_WATCHDOG_LIVENESS;
+  await scan(1, 'unreadable gates', 'open-gates');
+  await scan(1, 'the same error again');
+  fs.mkdirSync(paths.stateFile);
+  await scan(2, 'a second source is new, and does not clear the first', 'coordinator');
   fs.writeFileSync(paths.openItemsPath, '{"items":{}}');
-  await scan(0, 0, 'a good read clears them');
-  ledger(owner);
-  await scan(1, 1, 'and the next failure is told again', 'ledger:work');
+  await scan(1, 'a good read clears only its own source');
+  fs.writeFileSync(paths.openItemsPath, '{');
+  await scan(2, 'and the next failure is told again', 'open-gates');
   console.log(JSON.stringify({ok:true}));
 });
 """)
-
-    def test_sqlite_live_states_and_cli_only_when_unavailable(self):
-        result = run_harness("ledger-live", r"""
-runScenario(async () => {
-  const {threadLiveState} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
-  const db = path.join(tmpRoot, 'ledger #1?.sqlite');
-  const openRuns = ['running','queued','starting','preparing','waiting'];
-  const activeItems = ['command_execution','dynamic_tool'].flatMap(type =>
-    ['pending','running','waiting'].map(status => ({thread:type+'-'+status, type, status})));
-  const live = [...openRuns, ...activeItems.map(i => i.thread), 'child','child-less','link','ask','watching'];
-  const idle = ['done','finished-running','empty','settled-link','unrelated','watch-ended','left-over'];
-  const more = {watching:{payload:{pullRequests:[{number:1},{number:2, watch:{passed:false}}]}},
-    'watch-ended':{payload:{pullRequests:[{number:1, watch:null, endedWatch:{passed:true}}]}}};
-  makeT3Db(db, {
-    threads: [...live.concat(idle).map(id => ({id, ...more[id]})), {id:'gone', deleted:true}],
-    runs: [
-      ...openRuns.map(status => ({id:status, thread:status, status})),
-      {id:'finished', thread:'finished-running', status:'running', done:true},
-      {id:'done', thread:'done', status:'completed', done:true},
-      {id:'gone', thread:'gone', status:'running'},
-      {id:'helper-busy', thread:'helper-busy', status:'running'},
-      {id:'helper-done', thread:'helper-done', status:'completed', done:true},
-    ],
-    requests: [{thread:'ask', status:'pending'}, {thread:'done', status:'answered'}],
-    subagents: [
-      {id:'active', thread:'child', child:'helper-busy', status:'running'},
-      {id:'native', thread:'child-less', child:null, status:'running'},
-      {id:'left-over', thread:'left-over', child:'helper-done', status:'running'},   // its helper finished, but T3 still says "running"
-      {id:'inactive', thread:'done', status:'idle'},
-    ],
-    items: [
-      ...activeItems,
-      {thread:'link', type:'link_request', status:'waiting'},
-      {thread:'settled-link', type:'link_request', status:'completed'},
-      {thread:'unrelated', type:'message', status:'waiting'},
-      {thread:'left-over', type:'subagent', status:'running'},
-      ...['command_execution','dynamic_tool','subagent'].map(type => ({thread:'done', type, status:'completed'})),
-    ],
-  });
-  const t3Bin = fakeBin('ledger-thread', `[ "$*" = "thread show --messages 1 --json absent" ] || exit 9
-echo '{"thread":{"activeRunId":"active"}}'`);
-  const paths = {t3Db: db, sqliteBin:'sqlite3', t3Bin};
-  for (const id of live) same(await threadLiveState(paths, id), 'live', id);
-  for (const id of idle) same(await threadLiveState(paths, id), 'idle', id);
-  for (const id of ['gone','absent']) same(await threadLiveState(paths, id), 'missing', id);
-  const made = {...paths, t3Db: t3MadeDb()};
-  for (const [id, state] of [['made-running','live'], ['made-background','live'], ['made-second-session','live'], ['made-background-done','idle'], ['made-done','idle'], ['absent','missing']]) same(await threadLiveState(made, id), state, `${id} in T3's own database`);
-  same(await threadLiveState({...paths, t3Db: db+'.absent'}, 'absent'), 'live', 'no database');
-  same(await threadLiveState({...paths, sqliteBin:'/nonexistent/sqlite3'}, 'absent'), 'live', 'no sqlite');
-  const broken = path.join(tmpRoot, 'broken.sqlite');
-  fs.writeFileSync(broken, 'unreadable');
-  await require('node:assert/strict').rejects(threadLiveState({...paths, t3Db:broken}, 'absent'), /sqlite3/);
-  console.log(JSON.stringify({ok:true}));
-});
-""")
-        self.assertTrue(result["ok"])
-
-    def test_failed_thread_reads_distinguish_owners_of_the_same_ledger_item(self):
-        run_harness("watchdog-thread-read-ids", WATCHDOG_FAILURE_IDS + r"""
-process.env.WATCHDOG_T3_DB = path.join(tmpRoot, 'absent.sqlite'); // no database: the reader falls back to `thread show`
-process.env.STEWARD_WATCHDOG_THREADS = '0'; // the stall check would count the absent database as its own failure
-process.env.WATCHDOG_T3_BIN = fakeBin('unreadable-thread', 'exit 2');
-const failed = owner => {
-  process.env.WATCHDOG_LEDGER_BIN = fakeBin('ledger', `case "$2" in
-    workstreams) echo '[{"name":"waiting","pane":"t3:${owner}"}]' ;;
-    asks) echo '[]' ;;
-  esac`);
-  return scan();
-};
-const ticks = [await failed('owner-a'), await failed('owner-b')];
-same(ticks.map(tick => tick.details.map(line => /\(thread (\S+)\)/.exec(line)?.[1])), [['owner-a'],['owner-b']], 'the line names the thread');
-same(new Set(ticks.map(tick => watchdogMod.alertFingerprint(summarizeCandidates(tick), tick.details, tick.failureIds))).size, 2, 'two threads are two faults');
-""" + WATCHDOG_END)
 
     def test_agent_check_spikes_distinguish_errors_beyond_the_first_example(self):
         run_harness("watchdog-agent-check-ids", WATCHDOG_FAILURE_IDS + r"""
@@ -356,7 +216,7 @@ const tick = async (fields, severity='critical', action='investigate') => {
   return {outcome:result.outcome, cards:asks.length-opened, sent:sends().slice(sent), row:wdRows().slice(rows).at(-1)};
 };
 // Vague signals: a row with the verdict on it, however bad triage thinks it is.
-const vague = {workflowFailures:1, crashedRuns:1, traceErrors:1, errorsLastHour:9, sourceErrors:1, readbackFailures:1, livenessFlagged:1};
+const vague = {workflowFailures:1, crashedRuns:1, traceErrors:1, errorsLastHour:9, sourceErrors:1, readbackFailures:1};
 for (const [field, count] of Object.entries(vague)) for (const severity of ['info','warn','critical']) {
   const t = await tick({[field]:count, details:field+' fault'}, severity);
   same([t.outcome,t.cards,t.sent.length], ['info-logged',0,0], field+' '+severity);
@@ -364,23 +224,20 @@ for (const [field, count] of Object.entries(vague)) for (const severity of ['inf
 }
 // A failed triage changes nothing: the row says so, and no card opens.
 fs.writeFileSync(verdictFile, 'no verdict');
-script.replayJournal = {'scan-recent-logs': {...clean, candidateCount:1, sourceErrors:1, details:'source-error ledger: failed'}};
+script.replayJournal = {'scan-recent-logs': {...clean, candidateCount:1, sourceErrors:1, details:'source-error open-gates: failed'}};
 const [untriagedCards, untriagedSends] = [asks.length, sends().length];
 same((await runAsync(WD, {})).result, {outcome:'info-logged', errorsLastHour:0, candidateCount:1, triage:'failed'}, 'failed triage');
 same([asks.length-untriagedCards, sends().length-untriagedSends, wdRows().at(-1).triageOk], [0,0,false], 'failed triage is a row');
 // A main fault: one card, one notice. This is the alert for a merge with no record.
 const main = await tick({mainAlerts:1, details:'dotfiles: merge abc123 has no review record'});
 same([main.outcome,main.cards,main.sent.map(s => s.args[2])], ['alerted:ack',1,['coord-thread']], 'main fault');
-// A run from before the stuck lines keeps its older rule: an "info, acknowledge" verdict on soft signals, or on ledger timeouts alone, opened no card. Anything else did.
+// A run from before the stuck lines keeps its older rule: an "info, acknowledge" verdict on soft signals opened no card. Anything else did.
 const old = async (fields, ...verdict) => { const t = await tick({stuck:undefined, ...fields}, ...verdict); return [t.outcome, t.cards]; };
-const timeouts = {candidateCount:2, sourceErrors:2, ledgerTimeouts:2};
 for (const [what, fields, verdict, want] of [
   ['soft, acknowledged', {workflowFailures:1}, ['info','ack'], ['info-logged',0]],
-  ['ledger timeouts, acknowledged', timeouts, ['info','ack'], ['info-logged',0]],
   ['soft, worse', {workflowFailures:1}, ['warn','ack'], ['alerted:ack',1]],
   ['soft, to look into', {workflowFailures:1}, ['info','investigate'], ['alerted:ack',1]],
-  ['another source error', {...timeouts, ledgerTimeouts:1}, ['info','ack'], ['alerted:ack',1]],
-  ['ledger timeouts and a failure', {...timeouts, candidateCount:3, workflowFailures:1}, ['info','ack'], ['alerted:ack',1]],
+  ['a source error', {sourceErrors:1}, ['info','ack'], ['alerted:ack',1]],
 ]) same(await old({details:what, ...fields}, ...verdict), want, 'an old run: '+what);
 // Stuck work: one message with every line, no card, and it says nothing was changed.
 const lines = ['stalled thread one', 'missed wake: steward-x'];
@@ -644,7 +501,6 @@ same([asks.length, sends().length-before, calls(triageCalls).length], [0,0,0], '
 reset();
 setSendMode('ok');
 const before = sends().length;
-process.env.WATCHDOG_LEDGER_BIN = fakeBin('empty-ledger', 'echo "[]"');
 const deliveries = ['watchdog-alert', 'plan-repeat', 'liveness', 'quiet'].map(kind => ({
   kind, marker:kind, dest:'coord-thread', attempt:1, anchor:'unknown', outcome:'pending',
   sentAt:Date.now() - (kind === 'quiet' ? 25 : 1)*HOUR, body:'stale', items:['ledger:closed']
@@ -659,76 +515,50 @@ same(fingerprint('', details ? details.split('\n') : [], failureIds), fingerprin
 same([asks.length, sends().length-before, calls(triageCalls).length], [0,0,0], 'no stale retry or follow-up card');
 """ + WATCHDOG_END)
 
-    def test_liveness_delivery_requires_a_confirmed_resolution(self):
-        run_harness("liveness-receipts", WATCHDOG_SETUP + r"""
+    def test_state_saved_by_the_ledger_watchdog_loads_and_nothing_is_missed(self):
+        """An upgraded machine: the state file holds every key the ledger checks wrote, and there is no `ledger` and no coordinator checkout."""
+        run_harness("old-ledger-state", WATCHDOG_SETUP + r"""
 reset();
-const file = path.join(opsDir, 'watchdog-alerted.json');
-const now = Date.now();
-const deliveries = ['liveness', 'main-escalation'].map(kind => ({
-  kind, marker:kind, dest:'coord-thread', attempt:1, anchor:'unknown', outcome:'pending',
-  sentAt:now-60000, body:'still waiting', items:['ledger:closed','ledger:waiting']
-}));
+setSendMode('ok');
+process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
+process.env.PATH = process.env.PATH.split(':').filter(dir => !fs.existsSync(path.join(dir, 'ledger'))).join(':');
+if (fs.existsSync(path.join(os.homedir(), 'git/coordinator'))) fail('a coordinator checkout is in the scratch home');
+const now = Date.now(), at = new Date(now-HOUR).toISOString(), item = 'ledger:parser-work';
+const old = ['liveness','main-escalation'].map(kind => ({kind, marker:kind, dest:'coord-thread', attempt:1, anchor:'unknown', outcome:'pending', sentAt:now-HOUR, body:'still waiting', items:[item]}));
 fs.mkdirSync(opsDir, {recursive:true});
-fs.writeFileSync(file, JSON.stringify({deliveries}));
-const statuses = () => JSON.parse(fs.readFileSync(file, 'utf8')).deliveries.map(d => d.outcome);
-const pending = ['pending','pending'];
-process.env.WATCHDOG_LEDGER_BIN = fakeBin('failed-ledger', 'exit 1');
-same((await watchdogMod.scanCandidates(now)).sourceStatus, 'ledger=error', 'failed ledger read');
-same(statuses(), pending, 'read failure cannot resolve a delivery');
-process.env.WATCHDOG_LEDGER_BIN = fakeBin('empty-ledger', 'echo "[]"');
-process.env.STEWARD_WATCHDOG_LIVENESS = '0';
-await watchdogMod.scanCandidates(now);
-same(statuses(), pending, 'disabled liveness cannot resolve a delivery');
-delete process.env.STEWARD_WATCHDOG_LIVENESS;
-process.env.WATCHDOG_LEDGER_BIN = fakeBin('unknown-thread', `case "$2" in
- workstreams) echo '[{"name":"waiting","pane":"t3:unknown"}]' ;;
- asks) echo '[]' ;;
-esac`);
-process.env.WATCHDOG_T3_DB = path.join(tmpRoot, 'absent.sqlite'); // no database: the reader falls back to `thread show`
-process.env.WATCHDOG_T3_BIN = fakeBin('unreadable-thread', 'exit 2');
-const unknown = await watchdogMod.scanCandidates(now);
-same(unknown.ledgerTimeouts, 0, 'a failed thread command did not time out');
-if (!unknown.details.some(d => d.includes('thread-read ledger:waiting'))) fail('missing unreadable thread evidence');
-same(statuses(), pending, 'one unknown item keeps both notices pending');
-process.env.WATCHDOG_LEDGER_BIN = fakeBin('empty-ledger', 'echo "[]"');
-await watchdogMod.scanCandidates(now);
-same(statuses(), ['superseded','superseded'], 'a clean empty ledger settles both');
+const file = path.join(opsDir, 'watchdog-alerted.json');
+fs.writeFileSync(file, JSON.stringify({
+  liveness:{[item]:'missing-handoff|abc|coord-thread'}, liveSince:{[item]:at}, mainEscalated:{[item]:at}, liveFalse:{[item]:at},
+  holdAnchor:{[item]:String(now-HOUR), 'state:chat-held':String(now-HOUR)},
+  sourceErrors:{ledger:at, 'ledger-asks':at, liveness:at, ['thread-read|'+item+'|idle-owner']:at}, deliveries:old,
+}));
+fs.writeFileSync(process.env.COORDINATOR_STATE_FILE = path.join(tmpRoot, 'STATE.md'), '- **Parked:** `chat-held`');
+makeT3Db(t3DbFile, {threads:[{id:'chat-stuck', ago:45.5}], runs:[{id:'run-a', thread:'chat-stuck'}]});
+fs.writeFileSync(t3ListFile, 'f0e1d2c3b4a5  failed  change  change x\n');
+const before = sends().length;
+const {result} = await runAsync(WD, {});
+same([result.outcome, result.candidateCount, asks.length], ['info-logged', 2, 0], 'the scan runs to its end');
+const sent = sends().slice(before);
+same(sent.length, 1, 'one message');
+for (const text of ['run change f0e1d2c3 is failed', 'chat-stuck']) if (!sent[0].stdin.includes(text)) fail('not told: '+text+' in '+sent[0].stdin);
+const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+same([saved.sourceErrors, saved.holdAnchor], [{}, {'state:chat-held':String(now-HOUR)}], 'the ledger errors and holds are gone, the STATE.md hold keeps its clock');
+same(saved.deliveries.filter(d => old.some(o => o.marker === d.marker)).map(d => d.outcome), ['superseded','superseded'], 'the old notices are settled, not sent again');
+if (/ledger|liveness/.test(JSON.stringify(scans().pop()))) fail('the scan row still names the ledger');
 """ + WATCHDOG_END)
 
-    def test_owner_command_pins_only_the_current_park_across_cold_starts(self):
+    def test_owner_command_pins_a_state_park_past_its_cap(self):
         run_harness("owner-command", WATCHDOG_SETUP + r"""
 reset();
-const parked_at = iso(45*24*HOUR);
-const park = {name:'example', status:'parked', pane:'t3:lead', parked_at, updated_by:'coordinator', parked_why:'paused'};
-process.env.WATCHDOG_LEDGER_BIN = fakeBin('ledger', `case "$2" in
- workstreams) echo '${JSON.stringify([park])}' ;;
- asks) echo '[]' ;;
-esac`);
-const before = sends().length;
-execFileSync('python3', [path.resolve(wfDir, '../../dot_local/bin/executable_gate-park'), '--owner', park.name, '--parked-at', parked_at]);
-for (let i=0; i<2; i++) {
-  fs.rmSync(path.join(opsDir,'watchdog-alerted.json'), {force:true});
-  same((await runAsync(WD, {})).result.candidateCount, 0, 'no expiry after 45 days');
-  same(scans().pop().livenessItems, 1, 'the ledger was read');
-}
-same([asks.length, sends().length-before], [0,0], 'no stale owner notifications');
-""" + WATCHDOG_END)
-
-    def test_owner_command_survives_a_ledger_rename(self):
-        run_harness("renamed-owner-park", WATCHDOG_SETUP + r"""
-reset();
-const parked_at = iso(90*24*HOUR);
-const park = {id:17, name:'renamed', status:'parked', pane:'t3:lead', parked_at, parked_why:'waiting'};
-execFileSync('python3', [path.resolve(wfDir, '../../dot_local/bin/executable_gate-park'), '--owner', 'original',
-  '--id', String(park.id), '--parked-at', parked_at]);
-process.env.WATCHDOG_LEDGER_BIN = fakeBin('ledger', `case "$2" in
- workstreams) echo '${JSON.stringify([park])}' ;;
- asks) echo '[]' ;;
-esac`);
-const found = await watchdogMod.scanCandidates(Date.now());
-same([found.livenessItems, found.livenessFlagged, found.sourceErrors], [1,0,0], 'the numeric ledger id survives a rename');
-const log = logRows().find(row => row.outcome === 'owner-hold-recorded');
-if (log.id === String(park.id) || log.workstream_id !== String(park.id)) fail('workstream id must not overwrite the log event id');
+const now = Date.now();
+fs.writeFileSync(process.env.COORDINATOR_STATE_FILE = path.join(tmpRoot, 'STATE.md'), '- **Parked:** `mcp:lead`');
+execFileSync('python3', [path.resolve(wfDir, '../../dot_local/bin/executable_gate-park'), '--owner', 'mcp:lead', '--parked-at', iso(45*24*HOUR)]);
+const {holdSnapshot, readJsonlRows} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
+const marks = readJsonlRows(path.join(opsDir, 'owner-holds.jsonl'));
+const prior = {'state:mcp:lead':String(now-45*24*HOUR)}, note = fs.readFileSync(process.env.COORDINATOR_STATE_FILE, 'utf8');
+same([...holdSnapshot(note, now, prior, marks).threads], ['mcp:lead'], 'no expiry after 45 days');
+same([...holdSnapshot(note, now, prior).threads], [], 'the same park without the command has expired');
+same((await runAsync(WD, {})).result.candidateCount, 0, 'the scan reads the record');
 """ + WATCHDOG_END)
 
     def test_authoritative_state_holds_and_legacy_spellings(self):
@@ -736,7 +566,7 @@ if (log.id === String(park.id) || log.workstream_id !== String(park.id)) fail('w
 const {holdSnapshot} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
 const at = Date.parse('2026-01-01T00:00:00Z'), now = at + 90*86400000;
 const prior = {'state:mcp:lead':String(at)};
-const held = (note, rows=[]) => [...holdSnapshot([], note, now, prior, rows).threads];
+const held = (note, rows=[]) => [...holdSnapshot(note, now, prior, rows).threads];
 for (const heading of ['Owner held', 'Owner-held', 'Owner   held', 'Owner - held']) {
   same(held('- **'+heading+':** `t3:mcp:lead`'), ['mcp:lead'], heading);
 }
@@ -745,9 +575,8 @@ same(held('- **Parked:** `mcp:lead`', [record]), ['mcp:lead'], 'named hold survi
 same(held('## Held — pending review\n- `mcp:lead`', [{...record, name:'other', thread:'t3:mcp:lead'}]), ['mcp:lead'], 'explicit thread in a held section');
 same(held('- **Parked:** `mcp:lead`'), [], 'unmarked state park expires');
 same(held('', [record]), [], 'removing the state entry releases it');
-const park = {name:'  work  ', id:17, pane:'t3:x', parked_at:record.parked_at, status:'parked', parked_why:'waiting'};
-same([...holdSnapshot([park], '', now, {}, [{...record,name:'work'}]).threads], ['x'], 'trim legacy names');
-same([...holdSnapshot([park], '', now, {}, [{...record,id:'17',parked_at:new Date(at-1).toISOString()}]).threads], [], 'id still needs the exact event');
+same(held('- **Parked:** `mcp:lead`', [{...record, name:'  mcp:lead  '}]), ['mcp:lead'], 'trim legacy names');
+same(held('- **Parked:** `mcp:lead`', [{...record, id:'17'}]), [], 'a record with a ledger id is for no thread');
 console.log(JSON.stringify({ok:true}));
 """)
 
@@ -758,7 +587,7 @@ const at = Date.parse('2026-01-01T00:00:00Z');
 const record = {name:'mcp:lead', owner_hold:true, parked_at:new Date(at).toISOString()};
 const prior = {'state:mcp:lead':String(at)};
 for (const note of ['- **In flight:** `mcp:lead`', '- **Waiting:** `mcp:lead`', '- `mcp:lead` resumed', '## Parked\n## In flight\n- `mcp:lead`']) {
-  const released = holdSnapshot([], note, at+90*86400000, prior, [record]);
+  const released = holdSnapshot(note, at+90*86400000, prior, [record]);
   same([[...released.threads], released.anchors], [[], {'released:state:mcp:lead':String(at+90*86400000)}], 'a mention ends the park: '+note);
 }
 console.log(JSON.stringify({ok:true}));
@@ -770,7 +599,7 @@ const {holdSnapshot} = globals.__loadHarnessFile('workflow_clients/watchdog-scan
 const at = Date.parse('2026-01-01T00:00:00Z'), hour = 3600000;
 const record = {name:'mcp:lead', owner_hold:true, parked_at:new Date(at).toISOString()};
 const note = '- Parked: `mcp:lead`';
-const scan = (text, hours, prior={}) => holdSnapshot([], text, at+hours*hour, prior, [record]);
+const scan = (text, hours, prior={}) => holdSnapshot(text, at+hours*hour, prior, [record]);
 const first = scan(note, 5/60);
 const later = scan(note, 30, first.anchors);
 same([...later.threads], ['mcp:lead'], 'owner parked five minutes before the first scan');
@@ -783,7 +612,7 @@ same([...again.threads], ['mcp:lead'], 'agent park starts a fresh clock');
 same([...scan(note, 72, again.anchors).threads], [], 'agent park expires at 24 hours');
 for (const [offset, expected] of [[0, []], [1, ['mcp:lead']]]) {
   const mark = {...record, parked_at:new Date(at+31*hour+offset).toISOString()};
-  same([...holdSnapshot([], note, at+72*hour, again.anchors, [mark]).threads], expected, 'only marks after release count');
+  same([...holdSnapshot(note, at+72*hour, again.anchors, [mark]).threads], expected, 'only marks after release count');
 }
 for (const prose of ['Hold off on restarting', 'Held up by']) {
   same([...scan('- '+prose+' `mcp:lead`', 1).threads], [], 'prose is not a park: '+prose);
@@ -797,7 +626,7 @@ const {holdSnapshot} = globals.__loadHarnessFile('workflow_clients/watchdog-scan
 const at = Date.parse('2026-01-01T00:00:00Z'), hour = 3600000;
 const note = '- **Parked:** `mcp:lead`';
 const record = {thread:'t3:mcp:lead', owner_hold:true, parked_at:new Date(at).toISOString()};
-const scan = (text, hours, prior, marks=[record]) => holdSnapshot([], text, at+hours*hour, prior, marks);
+const scan = (text, hours, prior, marks=[record]) => holdSnapshot(text, at+hours*hour, prior, marks);
 const first = scan(note, 0, {});
 same([...scan(note, 48, first.anchors).threads], ['mcp:lead'], 'owner park has no cap');
 const released = scan('', 49, first.anchors);
@@ -809,56 +638,15 @@ same([...scan(note, 75, next.anchors, [newMark,record]).threads], ['mcp:lead'], 
 console.log(JSON.stringify({ok:true}));
 """)
 
-    def test_hold_expiry_authorship_and_cleanup(self):
+    def test_hold_expiry_and_cleanup(self):
         run_harness("hold-expiry", r"""
-const { holdSnapshot } = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
-const at = Date.parse('2026-12-19T00:00:00.123Z');
-const day = 86400000;
-const park = {name:'a', pane:'t3:x', status:'parked', parked_at:new Date(at).toISOString(), parked_why:'Michael mentioned in agent text'};
-const initial = holdSnapshot([park], '', at, {'retired:item': '1'});
-same(initial.anchors, {'ledger:a': String(at)}, 'obsolete anchors of any kind pruned');
-const edited = {...park, parked_at:new Date(at+day-1).toISOString()};
-same([...holdSnapshot([edited], '', at+day-1, initial.anchors).threads], ['x'], 'agent held until cap');
-same([...holdSnapshot([edited], '', at+day, initial.anchors).threads], [], 'editing cannot renew the cap');
-same([...holdSnapshot([park], '- **Owner-held:** `x`', at+day, {}).threads], [], 'a heading cannot promote an agent park');
-const owner = {...park, updated_at:park.parked_at, updated_by:'Michael'};
-same([...holdSnapshot([owner], '', at+3*day, initial.anchors).threads], ['x'], 'owner park remains');
-same([...holdSnapshot([{...owner,updated_at:new Date(at+1).toISOString()}], '', at+3*day, initial.anchors).threads], [], 'later owner edit does not claim the park');
-same(holdSnapshot([{...owner,unparked_at:new Date(at+day).toISOString()}], '', at+3*day, initial.anchors).anchors, {}, 'released');
-same([...holdSnapshot([], '- **Owner-held:** `mcp:x`', at+day, {'state:mcp:x':String(at)}).threads], ['mcp:x'], 'explicit owner hold outside the ledger');
-console.log(JSON.stringify({ok:true}));
-""")
-
-    def test_hold_follows_the_park_event_across_pane_changes_and_releases(self):
-        run_harness("hold-events", r"""
-const { holdSnapshot } = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
-const day = 86400000;
-const at = Date.parse('2026-12-19T00:00:00.123Z');
-const iso = offset => new Date(at + offset).toISOString();
-const park = {name:'work', pane:'t3:old', status:'parked', parked_at:iso(0), parked_why:'waiting',
-  parked_by:'  ', updated_at:iso(0), updated_by:'Michael'};
-const initial = holdSnapshot([park], '', at, {});
-const explicit = {...park, owner_hold:true, updated_by:'agent', parked_why:''};
-same([...holdSnapshot([explicit], '', at+45*day, {}).heldItems], ['ledger:work'], 'explicit owner field needs no prose');
-const event = [{name:'work', parked_at:iso(0), owner_hold:true}];
-same([...holdSnapshot([{...park,updated_by:'agent'}], '', at+45*day, {}, event).threads], ['old'], 'event-specific hold');
-const moved = {...park, pane:'t3:new', updated_at:iso(10), updated_by:'Coordinator'};
-for (const [row, prior] of [[moved,initial.anchors], [{...moved,parked_by:' Michael '},{}], [{...moved,owner_held:true},{}]]) {
-  const snap = holdSnapshot([row], '', at+2*day, prior);
-  same([...snap.threads], ['new'], 'the owner hold follows the new pane');
-  same([...snap.heldItems], ['ledger:work'], 'still held for liveness');
-}
-const released = {...moved,status:'active',unparked_at:iso(day),parked_by:'michael'};
-const note = '- **Parked:** `new`';
-const paused = holdSnapshot([released], note, at+day+1, initial.anchors);
-same([...paused.threads], ['new'], 'a new Coordinator hold starts after release');
-same([...holdSnapshot([released], note, at+2*day+1, paused.anchors).threads], [], 'stale parked_by grants no indefinite hold');
-const repark = {...moved,unparked_at:iso(day),parked_at:iso(day+1)};
-same([...holdSnapshot([repark], '', at+45*day, {}, event).threads], [], 'an old command cannot grant the next park');
-const fresh = holdSnapshot([repark], '', at+day+1, initial.anchors);
-same([...fresh.threads], ['new'], 'a re-park after a release starts a new clock');
-same([...holdSnapshot([repark], '', at+2*day+1, fresh.anchors).threads], [], 'the old owner marker does not cross events');
-same([...holdSnapshot([{...repark,unparked_at:repark.parked_at}], '', at+day+1, {}).threads], [], 'equal times are released');
+const {holdSnapshot} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
+const at = Date.parse('2026-12-19T00:00:00.123Z'), day = 86400000, note = '- **Parked:** `mcp:x`';
+const initial = holdSnapshot(note, at, {'retired:item':'1', 'ledger:a':String(at)});
+same(initial.anchors, {'state:mcp:x':String(at)}, 'obsolete anchors of any kind pruned');
+same([...holdSnapshot(note, at+day-1, initial.anchors).threads], ['mcp:x'], 'an agent park is held until the cap');
+same([...holdSnapshot(note, at+day, initial.anchors).threads], [], 'and no longer');
+same([...holdSnapshot('- **Owner-held:** `mcp:x`', at+day, initial.anchors).threads], ['mcp:x'], 'an owner park has no cap');
 console.log(JSON.stringify({ok:true}));
 """)
 
@@ -909,7 +697,7 @@ await runAsync(WD, {});
 const clean = script.journal['scan-recent-logs'];
 const before = sends().length;
 script.replayJournal = {'scan-recent-logs': {...clean, mainAlerts:1, sourceErrors:1, candidateCount:2,
-  errorsLastHour:4, readbackFailures:1, cardReadbackFailures:1, details:'dotfiles: RED tests failed\nsource-error ledger'}};
+  errorsLastHour:4, readbackFailures:1, cardReadbackFailures:1, details:'dotfiles: RED tests failed\nsource-error open-gates'}};
 fs.writeFileSync(verdictFile, JSON.stringify({severity:'warn',summary:'no signals',recommended_action:'investigate'}));
 await runAsync(WD, {});
 const sent = sends().slice(before);
