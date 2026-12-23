@@ -2375,7 +2375,7 @@ async function logPlaneCopies(): Promise<void> {
   const bin = path.join(os.homedir(), ".local/bin/plane-shared");
   if (!fs.existsSync(bin)) return;
   const row = await runText(bin, ["measure"], { timeout: 10_000 }).then((text) => JSON.parse(text)).catch((err) => ({ reason: String((err as Error).message ?? err).split("\n")[0] }));
-  appendWorkflowLog("watchdog-hourly", "reason" in row ? "not-measured" : "measured", "", { action: "plane-copies", ...row });
+  appendWorkflowLog("watchdog-hourly", row.reason ? "unavailable" : "ok", row.reason ?? "", { action: "plane-copies", ...row });
 }
 
 // A manual proof run (`t3 workflow start --key <new key> --input '{"proof":{"t3Db":"...","alertedPath":"..."}}' watchdog-hourly`): only the thread check, against a scratch database and its own dedupe file under the

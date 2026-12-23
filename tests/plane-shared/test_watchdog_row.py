@@ -30,9 +30,9 @@ const without = await scanRows('');
 same(without.filter(r => r.action === 'plane-copies'), [], 'not installed: no row');
 const measured = await scanRows('[ "$1" = measure ] && echo \'{"privateCopies": 3, "sharedBytes": 7}\'\n');
 same(measured.filter(r => r.action !== 'plane-copies'), without, 'every other row is the same');
-same(measured.filter(r => r.action === 'plane-copies').map(r => [r.outcome, r.privateCopies, r.sharedBytes]), [['measured', 3, 7]], 'installed: one row');
+same(measured.filter(r => r.action === 'plane-copies').map(r => [r.outcome, r.privateCopies, r.sharedBytes]), [['ok', 3, 7]], 'installed: one row');
 const broken = await scanRows('exit 1\n');
-same(broken.filter(r => r.action === 'plane-copies').map(r => r.outcome), ['not-measured'], 'a failed measurement says so');
+same(broken.filter(r => r.action === 'plane-copies').map(r => [r.outcome, !!r.reason, r.detail === r.reason.slice(0, 240)]), [['unavailable', true, true]], 'a failed measurement says so');
 """ + WATCHDOG_END)
 
 
