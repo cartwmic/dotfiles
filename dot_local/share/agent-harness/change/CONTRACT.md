@@ -318,9 +318,9 @@ merge but before every message about it was sent sends that notice too. It says
 that the PR merged and that the last steps did not all run.
 
 The answer to a card that `land` or `change settle --owner` opened goes to the
-thread that started it, or to the Coordinator when there is none. A second try
-from another thread finds the same card, whose answer still goes to the first
-thread. The Coordinator is told of every new card either way.
+thread that started it, or to the Coordinator when there is none. If another
+thread runs `land` while the card is open, it finds the same card, whose answer
+still goes to the first thread. The Coordinator is told of every new card.
 
 To override review, `land --override <card-id>` requires decision key
 `land-override:OWNER/REPO#N@HEAD` and question
