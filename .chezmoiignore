@@ -575,6 +575,8 @@ Library/LaunchAgents/local.session-keepalive.plist
 {{- if ne .profile "personal" }}
 # The T3 link renewal renews the personal pod's T3 environment links; the work profile holds none (docs/profiles.md).
 .local/bin/t3-link-renew
+# Going back after a T3 update: it drives the systemd service `t3 service install` makes on the personal desktop (docs/profiles.md).
+.local/bin/t3-way-back
 # The homelab Connect token seed (agents' op reads through the homelab 1Password Connect server): personal only (docs/profiles.md).
 .local/user_scripts/seed_op_connect_token.sh
 .local/user_scripts/configure_rustdesk.sh

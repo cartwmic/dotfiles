@@ -187,6 +187,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/t3-hook/` | The coordinator's T3 hook on the work profile, and its removal on every personal machine: the Claude Code settings entries (`dot_claude/modify_settings.json.tmpl`) and the Cursor hooks (`dot_cursor/modify_hooks.json.tmpl`). |
 | `tests/t3-hub/` | T3 and Claude Code seats: the hub provider instances, token-saving settings, what the installed Claude Code lists to the model under each seat file, the seat env, the cache and Fizzy Grove binary checks and the homelab chat seat's standing check. |
 | `tests/t3-link-renew/` | `t3-link-renew`: renews the T3 environment links before they expire. |
+| `tests/t3-way-back/` | `t3-way-back`: keeps T3's copy of its database from before an update, and goes back to it. |
 | `tests/t3-pin/` | `install_t3.sh` in pinned mode (container mode). |
 | `tests/t3-settings-mode/` | `~/.t3/userdata/settings.json` stays mode 600: the T3 settings modify script is named `modify_private_settings.json.tmpl`, and chezmoi leaves a 600 file at 600. |
 | `tests/t3-pin-check/` | `t3_pin_check.py`. |
