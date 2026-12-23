@@ -1,0 +1,55 @@
+# allowance-warning
+
+One message in Main before a weekly or monthly allowance that T3 shows (Claude, Codex, Antigravity, Cursor) runs out. The watchdog on omarchy reads the numbers once an hour. No model runs.
+
+You get a message when an allowance
+
+- would run out before its reset at the pace of the last day, or
+- has less than 10% left with more than a day to go, or
+- is used up.
+
+There is one message per allowance until its reset, and one more when it is used up. Five-hour allowances give none. It only warns: it stops no work and uses no free reset.
+
+## Switches
+
+The two switches are not linked: they are on two computers. Turning the new warning off does not bring the old checks back. To go back, run both.
+
+```sh
+# on omarchy: the new warning off (=1 is on again; the last line in the file counts)
+echo STEWARD_WATCHDOG_ALLOWANCES=0 >> ~/.config/agent-harness/watchdog.env
+
+# on the agent host: the two old Claude checks on again (the half-hourly one and the one at 08:00)
+sed -i -E '/^  steward-token-(burn-rate|efficiency):/,/enabled:/s/enabled: false/enabled: true/' ~/.config/agent-harness/schedule-approvals.yaml
+```
+
+Both work at the next run, with no restart. The agent host takes the approvals file from this repo at each start, so also revert the commit that set the two rows to `false`.
+
+## Check that it works
+
+```sh
+# one message in Main, marked TEST; use a new key each time
+t3 workflow start watchdog-hourly --key allowance-test-1 --input '{"allowanceTest":true}'
+
+# the newest pace it worked out for Claude from real readings (nothing printed: none yet)
+jq -c 'select(.action=="allowances") | .utc as $utc | .allowances[]? | select((.name|startswith("Claude")) and .perDay!=null) | {$utc,name,left,perDay,runsOutAt,resetsAt}' ~/.local/state/agent-ops/workflows.jsonl | tail -n 1
+```
+
+Switch the old checks off only after both show something. A pace needs 18 hours of readings since the last reset, so until then only the "less than 10%" and "used up" messages can come.
+
+## How it works
+
+- `workflow_clients/allowance-warning.ts` is the part in the watchdog: once an hour, only on omarchy, it runs the check, sends to Main and remembers what was sent (`allowances` in `watchdog-alerted.json`). A failure is a log row and never a fault of the watchdog.
+- `steward-checks/allowance-check.ts` reads `t3 usage limits` and keeps the readings in `~/.local/state/steward-checks/allowances/history.jsonl` (14 days, no account names). `allowances.ts` holds the rules; the pace is the one of the old check (`burn-rate.ts`) over 24 hours.
+- T3 refreshes its numbers only while somebody has it open. A number older than two hours, or from before its reset, is not used. Claude and Codex then come from our own account hub; the others are `not known` in the log.
+- A reset can come early, when a free one is used. The used share falls, and that starts a new period: no pace across the fall, and the next warning comes again.
+- Each message ends with the mark every watchdog message has. If Main does not show the message within 30 minutes, it is sent once more.
+
+## What gets worse
+
+While omarchy is off, or T3 there is stopped, there is no warning at all.
+
+## What to watch
+
+`~/.local/state/agent-ops/workflows.jsonl`, rows with the action `allowances`: one an hour with every reading, its age and source, the pace, and the text of each warning. Outcomes: `ok`, `warned`, `not-sent`, `unavailable`, `off`. The sends are the rows with the action `watchdog-delivery` and the kind `allowance`.
+
+Change course when a warning is wrong more than once in two weeks, or when an allowance runs out without one.

@@ -1,0 +1,217 @@
+// The weekly and monthly allowances T3 shows, and which of them need a warning. Pure: no I/O, no clock. allowance-check.ts gives it the readings, the kept history and what was already told.
+//
+// - A reading counts while it is at most 2 hours old and its reset has not passed. Five-hour allowances are left out: they come back by themselves.
+// - An allowance is "low" when it would run out before its reset at the pace of the last day (burn-rate.ts), or has less than 10% left with more than a day to go. It is "used up" at 0%. Both go by the exact number; only the number in the text is rounded.
+// - One message per allowance until its reset, and one more when it is used up. A reset can come early (a free one was used): then the used share falls. That starts a new period, with no pace across the fall and no memory of the old message.
+import { createHash } from "node:crypto";
+import { burnRate, sameReset } from "./burn-rate.ts";
+import type { HistoryLine } from "./burn-rate.ts";
+import type { AccountLimits } from "./limits-hub.ts";
+
+const HOUR_MS = 3_600_000;
+const MAX_AGE_MS = 2 * HOUR_MS;
+const LOW_PERCENT = 10;
+/** "The pace of the last day": the look-back, and the least readings that hold a night as well as a day. */
+const PACE = { lookBackHours: 24, leastHistoryHours: 18 };
+/** A fall in the used share larger than this is a reset. A smaller one is rounding between two sources. */
+const RESET_FALL = 1;
+
+const PROVIDERS: Record<string, string> = { claudeAgent: "Claude", codex: "Codex", cursor: "Cursor", antigravity: "Antigravity" };
+/** The providers our own account hub can read too, by the hub's name. */
+const HUB_DRIVERS: Record<string, string> = { claude: "claudeAgent", codex: "codex" };
+
+export interface Allowance {
+  /** Names the allowance in the history and the marks. A hash, so neither holds an account name. */
+  key: string;
+  driver: string;
+  /** Which account it is of, for telling apart only. Never shown, logged or kept. */
+  account: string;
+  provider: string;
+  plan: string;
+  kind: "weekly" | "monthly";
+  /** What it is for when it is not the whole account ("Fable"); else empty. */
+  scope: string;
+  usedPercent: number;
+  resetsAt: string | null;
+  /** When it was read, in ms. */
+  at: number;
+  source: "t3" | "hub";
+}
+/** One warning that was sent. `usedPercent` follows the readings, so a fall shows. */
+export interface Mark { stage: "low" | "used up"; resetsAt: string; usedPercent: number }
+export type Marks = Record<string, Mark>;
+
+/** One allowance as the log shows it. */
+export interface Judged {
+  name: string;
+  state: "ok" | "low" | "used up" | "not known";
+  why?: string;
+  left?: number;
+  /** Points used per day at the pace of the last day; null while there are too few readings. */
+  perDay?: number | null;
+  runsOutAt?: string | null;
+  resetsAt?: string | null;
+  ageMinutes?: number;
+  source?: "t3" | "hub";
+}
+export interface Notice { key: string; mark: Mark; name: string; text: string }
+
+const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+const textOf = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
+const hash = (...parts: string[]): string => createHash("sha256").update(parts.join("\n")).digest("hex").slice(0, 16);
+const scopeOf = (label: string): string => (/^overall$/i.test(label) ? "" : label.replace(/\b(weekly|monthly)\b/i, "").replace(/^\s*·\s*/, "").trim());
+const timeOf = (v: unknown): string | null => (typeof v === "string" && !Number.isNaN(Date.parse(v)) ? new Date(v).toISOString() : null);
+
+/** What `t3 usage limits` printed, or undefined when it is not that. An account whose limits T3 could not read is in `unread`. */
+export function fromT3(text: string): { allowances: Allowance[]; unread: { driver: string; provider: string }[] } | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+  if (!isObject(parsed) || !Array.isArray(parsed.accounts)) return undefined;
+  const allowances: Allowance[] = [];
+  const unread: { driver: string; provider: string }[] = [];
+  const ids: string[] = [];
+  for (const account of parsed.accounts.filter(isObject)) {
+    const driver = textOf(account.driver);
+    const provider = PROVIDERS[driver] ?? (textOf(account.displayName) || driver);
+    const limits = isObject(account.limits) ? account.limits : {};
+    const at = Date.parse(textOf(limits.checkedAt));
+    const windows = Array.isArray(limits.windows) ? limits.windows.filter(isObject) : [];
+    if (windows.length === 0 || Number.isNaN(at)) {
+      unread.push({ driver, provider });
+      continue;
+    }
+    const id = textOf(account.id);
+    const owner = textOf(account.email).toLowerCase() || id;
+    for (const w of windows) {
+      if ((w.kind !== "weekly" && w.kind !== "monthly") || typeof w.usedPercent !== "number" || !Number.isFinite(w.usedPercent)) continue;
+      const scope = scopeOf(textOf(w.label));
+      allowances.push({ key: hash(driver, owner, w.kind, scope), driver, account: owner, provider, plan: textOf(account.plan).replace(/ (subscription|account)$/i, ""), kind: w.kind, scope, usedPercent: w.usedPercent, resetsAt: timeOf(w.resetsAt), at, source: "t3" });
+      ids.push(id);
+    }
+  }
+  // Two entries that would share a key are two accounts under one address: T3's own id keeps their history and marks apart.
+  const shared = repeated(allowances);
+  return { allowances: allowances.map((a, i) => (shared.has(a.key) ? { ...a, key: hash(a.key, ids[i]!), account: ids[i]! } : a)), unread };
+}
+
+/** The hub's reply as allowances. Two that cannot be told apart are left out: neither may get the other's history. */
+export function fromHub(accounts: readonly AccountLimits[], at: number): Allowance[] {
+  const found = accounts.flatMap((a) => a.windows.flatMap((w): Allowance[] => {
+    const kind = /^weekly/i.test(w.label) ? "weekly" : w.label === "Monthly" ? "monthly" : undefined;
+    if (kind === undefined) return [];
+    const driver = HUB_DRIVERS[a.provider]!;
+    const scope = scopeOf(w.label);
+    const owner = a.name.toLowerCase();
+    return [{ key: hash(driver, owner, kind, scope), driver, account: owner, provider: PROVIDERS[driver]!, plan: "", kind, scope, usedPercent: w.usedPercent, resetsAt: w.resetsAt, at, source: "hub" }];
+  }));
+  const shared = repeated(found);
+  return found.filter((a) => !shared.has(a.key));
+}
+
+function repeated(all: readonly Allowance[]): Set<string> {
+  const seen = new Set<string>();
+  return new Set(all.filter((a) => seen.has(a.key) || !seen.add(a.key)).map((a) => a.key));
+}
+
+/** Why a reading cannot be used now, or empty when it can. */
+function outdated(a: Allowance, now: number): string {
+  if (a.resetsAt !== null && Date.parse(a.resetsAt) <= now) return "it has reset since the reading";
+  return now - a.at > MAX_AGE_MS ? `the reading is ${((now - a.at) / HOUR_MS).toFixed(1)} hours old` : "";
+}
+
+type T3Reading = ReturnType<typeof fromT3>;
+
+/** Whether the hub has to be asked: T3 gave nothing, or gave no usable number for a Claude or Codex account. */
+export function needsHub(t3: T3Reading, now: number): boolean {
+  const onHub = (x: { driver: string }): boolean => Object.values(HUB_DRIVERS).includes(x.driver);
+  return t3 === undefined || t3.unread.some(onHub) || t3.allowances.some((a) => onHub(a) && outdated(a, now) !== "");
+}
+
+const day = (iso: string | number): string => {
+  const at = new Date(iso);
+  const date = at.toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "long" }).replace(",", "");
+  return `${date} at ${at.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" })}`;
+};
+
+/** The provider, with the plan when two accounts of it have the same kind of allowance. */
+function ownerOf(a: Allowance, all: readonly Allowance[]): string {
+  const twin = all.some((b) => b !== a && b.driver === a.driver && b.account !== a.account && b.kind === a.kind && b.scope === a.scope);
+  if (!twin) return a.provider;
+  return a.plan ? `${a.provider} (${a.plan})` : `one ${a.provider} account`;
+}
+
+export interface JudgeInput {
+  now: number;
+  t3: T3Reading;
+  /** The hub's allowances; undefined when it was not asked or could not be read. */
+  hub?: readonly Allowance[];
+  history: readonly HistoryLine[];
+  marks: Marks;
+  /** Make one message marked as a test, whatever the numbers say. */
+  test?: boolean;
+}
+export interface JudgeResult { allowances: Judged[]; notices: Notice[]; marks: Marks; keep: HistoryLine[] }
+
+export function judge({ now, t3, hub = [], history, marks, test = false }: JudgeInput): JudgeResult {
+  const fromT3Now = t3?.allowances ?? [];
+  const usable = fromT3Now.filter((a) => outdated(a, now) === "");
+  const plans = new Map(fromT3Now.map((a) => [a.key, a.plan]));
+  const have = new Set(usable.map((a) => a.key));
+  usable.push(...hub.filter((a) => !have.has(a.key) && outdated(a, now) === "").map((a) => ({ ...a, plan: plans.get(a.key) ?? "" })));
+  const known = new Set(usable.map((a) => a.key));
+
+  const judged = usable.map((a) => {
+    const owner = ownerOf(a, usable);
+    const thing = [a.kind, a.scope, "allowance"].filter(Boolean).join(" ");
+    const burn = burnRate({ now: new Date(a.at), accounts: [a.key], readings: [{ name: a.key, usedPercent: a.usedPercent, resetsAt: a.resetsAt }], history, ...PACE }).accounts[0]!;
+    const rest = Math.max(0, 100 - a.usedPercent);
+    const left = rest === 0 ? 0 : Math.max(1, Math.round(rest)); // for the text: 0% only when nothing is left
+    const early = burn.shortByHours !== null;
+    // With no reset time there is no "before its reset" and no "until its reset", so there is nothing to say.
+    const state: Judged["state"] = a.resetsAt === null ? "ok" : rest === 0 ? "used up" : early || (rest < LOW_PERCENT && Date.parse(a.resetsAt) - now > 24 * HOUR_MS) ? "low" : "ok";
+    const log: Judged = { name: `${owner} ${thing}`, state, left, perDay: burn.rate === null ? null : Number((burn.rate * 24).toFixed(2)), runsOutAt: burn.runOutAt, resetsAt: a.resetsAt, ageMinutes: Math.round((now - a.at) / 60_000), source: a.source };
+    const name = `${owner}'s ${thing}`.replace(/^one /, "One ");
+    const amount = `${name} has ${left}% left${a.resetsAt === null ? "" : ` and resets on ${day(a.resetsAt)}`}.`;
+    const text = rest === 0 ? `${name} is used up. It comes back on ${day(a.resetsAt ?? now)}.`
+      : early ? `At the pace of the last day, ${name.replace(/^One /, "one ")} runs out on ${day(burn.runOutAt!)}, before it resets on ${day(a.resetsAt!)}. It has ${left}% left.`
+      : `${amount} ${burn.rate === null ? "How long it will last is not known yet." : "At the pace of the last day it lasts until then."}`;
+    return { a, log, text, amount };
+  });
+
+  // A mark holds until the allowance's reset. A reading that is missing now changes nothing; a moved reset or a fall in use ends it.
+  const kept: Marks = {};
+  for (const [key, mark] of Object.entries(marks)) {
+    const a = usable.find((u) => u.key === key);
+    if (a === undefined) {
+      if (Date.parse(mark.resetsAt) > now) kept[key] = mark;
+    } else if (a.resetsAt !== null && sameReset(a.resetsAt, mark.resetsAt) && a.usedPercent >= mark.usedPercent - RESET_FALL) {
+      kept[key] = { ...mark, resetsAt: a.resetsAt, usedPercent: a.usedPercent };
+    }
+  }
+
+  // Cursor shows one allowance under two names while they are equal: the plain one speaks for both, unless only one of them needs a warning.
+  const equal = (x: Allowance, y: Allowance): boolean => x.driver === "cursor" && y.driver === "cursor" && x.account === y.account && x.kind === y.kind && x.usedPercent === y.usedPercent && x.resetsAt === y.resetsAt;
+  const speaks = judged.filter(({ a, log }) => !judged.some(({ a: b, log: other }) => b !== a && equal(a, b) && log.state === other.state && (b.scope === "" ? a.scope !== "" : a.scope !== "" && b.scope < a.scope)));
+  const notices = speaks
+    .filter(({ a, log }) => (log.state === "low" && kept[a.key] === undefined) || (log.state === "used up" && kept[a.key]?.stage !== "used up"))
+    .map(({ a, log, text }): Notice => ({ key: a.key, name: log.name, text, mark: { stage: log.state as Mark["stage"], resetsAt: a.resetsAt!, usedPercent: a.usedPercent } }));
+
+  const unknown: Judged[] = [
+    ...(t3 === undefined ? [{ name: "what only T3 shows", state: "not known" as const, why: "T3 could not be read" }] : []),
+    ...fromT3Now.filter((a) => !known.has(a.key)).map((a): Judged => ({ name: `${ownerOf(a, fromT3Now)} ${[a.kind, a.scope, "allowance"].filter(Boolean).join(" ")}`, state: "not known", why: outdated(a, now) })),
+    ...(t3?.unread ?? []).filter((u) => !hub.some((h) => h.driver === u.driver)).map((u): Judged => ({ name: u.provider, state: "not known", why: "T3 has no reading" })),
+  ];
+  const least = [...speaks].sort((x, y) => x.log.left! - y.log.left!)[0];
+  const testNotice: Notice = { key: "", name: "test", mark: { stage: "low", resetsAt: "", usedPercent: 0 }, text: `TEST: nothing is wrong, this only shows that allowance warnings arrive here. ${least?.amount ?? "No allowance could be read just now."}` };
+  const seen = new Set(history.map((h) => `${h.account} ${h.at}`));
+  return {
+    allowances: [...judged.map((j) => j.log), ...unknown],
+    notices: test ? [testNotice] : notices,
+    marks: kept,
+    keep: usable.map((a): HistoryLine => ({ at: new Date(a.at).toISOString(), account: a.key, usedPercent: a.usedPercent, resetsAt: a.resetsAt })).filter((h) => !seen.has(`${h.account} ${h.at}`)),
+  };
+}
