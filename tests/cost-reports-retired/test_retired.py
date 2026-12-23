@@ -37,6 +37,8 @@ NAMES = re.compile(r"session-cost|session_cost|share/token-efficiency|audit-1116
 # The places that may still name them: what retires them, this test, and records of the past.
 MAY_NAME = {".chezmoiignore", ".chezmoiremove", RETIRE.name, "docs/profiles.md", "tests/README.md", "tests/cost-reports-retired/test_retired.py",
             "tests/auditing-obligations/test_standing.py", "tests/golden-effects/work-mac.jsonl", "dot_local/share/agent-harness/agent_check/gold/intent-preservation.jsonl",
+            # In a comment only: an edit would make the next apply load the backup timers again.
+            "run_onchange_after_95_mac_backup_systemd.sh.tmpl",
             # In words only (a docstring, a table row): these also ship to the work computer, so their text changes on its own.
             *("dot_local/share/agent-harness/" + n for n in ("README.md.tmpl", "hooks/refuse_pattern_kill.py", "canonical/skills/auditing-obligations/SKILL.md.tmpl",
                                                             "canonical/skills/auditing-obligations/scripts/thread_seats.py"))}
