@@ -863,7 +863,7 @@ same(Object.keys(t).sort(), ['steward-retro', 'steward-retro-lead'], 'daily retr
 day(1);
 const second = await runAsync('steward-retro-intent-replay', {});
 Date.prototype.getDay = realGetDay;
-same(Object.keys(second.calls[0].opts).sort(), ['brief', 'thread', 'timeout'], 'a family member continues the shared thread');
+same(Object.keys(second.calls[0].opts).sort(), ['brief', 'quiet', 'returns', 'thread', 'timeout'], 'a family member continues the shared thread');
 await runAsync('steward-x-list', {});
 await runAsync('steward-x-list-audit', {}); // Sunday-gated: skipped today unless Sunday
 await runAsync('steward-board-grooming', {});
@@ -1059,7 +1059,7 @@ const cases = {
     same(failedNotices(before).length, 1, 'one failure notice for the run');
     const run2 = await runAsync(K, {});
     same(run2.calls.map((c) => c.name), ['run-steward'], 'the next run asks the saved thread');
-    same(Object.keys(run2.calls[0].opts).sort(), ['brief', 'thread', 'timeout'], 'the next run continues the thread (thread only)');
+    same(Object.keys(run2.calls[0].opts).sort(), ['brief', 'quiet', 'returns', 'thread', 'timeout'], 'the next run continues the thread (thread only)');
     same(run2.calls[0].opts.thread, { threadId: id }, 'the next run continues the thread the failed turn left');
     same(saved()[K], id, 'the saved id is unchanged');
     same(rowsOf('thread-saved', K).length, 1, 'continuing logs no second thread-saved row');
