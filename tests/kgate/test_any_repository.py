@@ -7,6 +7,8 @@ import hashlib
 import io
 import json
 import os
+import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -345,8 +347,6 @@ class Any(T.Black):
         full, killed = (K.files_trouble("6Gi", "12544Mi", full=f, killed=not f, settings=None) for f in (True, False))
         self.assertIn('kgate --profile FILE -- CMD, where FILE is outside the repository and has the line files_in_memory = "12288Mi"', full)
         self.assertIn("kgate --mem-limit SIZE -- CMD with more than the standard 6Gi", killed)
-        done, _ = self.run_job("--mem", "8Gi", "--", "true")
-        self.assertIn("--mem-limit raises the limit", done.stdout)
 
     def with_mise(self, script):
         """A stand-in for the mise that a job downloads: `script` is what it does."""
@@ -399,6 +399,76 @@ class Any(T.Black):
             done, rec = self.run_job("--", *command.split())
             self.assertEqual((done.returncode, self.made()), (69, []), done.stdout)
             self.assertTrue(rec["reason"].endswith(": kgate " + want), rec["reason"])
+
+    def test_every_command_a_refusal_names_is_taken_and_does_what_it_says(self):
+        """Each refusal is made, the command in its words is typed as it stands, and it has to run: kgate's own check of the command line and settings, the pod and CMD."""
+        (self.repo / "kgate.toml").unlink()
+        tools = self.tmp / "tools"
+        tools.mkdir()
+        for name in ("go", "mvn", "bundle", "cargo", "java", "rake", "make"):
+            (tools / name).write_text('#!/bin/sh\necho "DID $(basename "$0") $* in $(basename "$PWD")"\n')
+            (tools / name).chmod(0o755)
+        self.with_mise('#!/bin/sh\necho "{}"\n')
+        root, here = self.repo.resolve(), os.getcwd()
+        self.addCleanup(os.chdir, here)
+
+        def typed(words, cwd, **settings):
+            """What the words in a refusal do when they are typed in `cwd`."""
+            command = words.replace("run-and-wake -- ", "")
+            if command.startswith("cd "):
+                folder, _, command = command[3:].partition(" && ")
+                cwd = os.path.join(cwd, *shlex.split(folder))
+            for name, value in settings.items():
+                self.assertIn(name, command)
+                command = command.replace(name, value)
+            args = shlex.split(command)
+            self.assertEqual(args[0], "kgate", words)
+            self.repo = Path(cwd)
+            done, rec = self.run_job(*args[1:], env={"PATH": "%s:%s" % (tools, os.environ["PATH"])})
+            self.repo = root
+            self.assertEqual((done.returncode, rec["ran"]), (0, True), words + "\n" + done.stdout)
+            return done.stdout, rec
+
+        # `kgate test` of a test in another language: one file and a folder, at the top and from below
+        for mark, file, did in (("go.mod", "x_test.go", "go test ./pkg"), ("Cargo.toml", "x_test.rs", "cargo test"), ("pom.xml", "x_test.java", "mvn test"), ("Gemfile", "x_test.rb", "bundle exec rake test")):
+            project = root / ("sub-" + mark.split(".")[0])
+            (project / "pkg").mkdir(parents=True)
+            (project / mark).write_text("")
+            (project / "pkg" / file).write_text("")
+            for cwd in (root, project, project / "pkg") if mark == "go.mod" else (root,):   # only Go's command names a folder
+                for path, below in ((project / "pkg" / file, ""), (project / "pkg", "/..." if mark == "go.mod" else "")):
+                    os.chdir(cwd)
+                    with self.assertRaises(K.Refused) as got:
+                        K.test_plan([os.path.relpath(path)])
+                    os.chdir(here)
+                    out, _ = typed(re.search("type `(.*)`$", str(got.exception))[1], cwd)
+                    self.assertIn("DID %s%s in %s\n" % (did, below, project.name), out)
+
+        # a refusal by the client: what was typed, and what the command it names has to do
+        outside = self.tmp / "outside.toml"
+        (root / "kgate.toml").write_text('image = "%s"\n' % T.DIGEST)
+        for text, args, did in (
+                ("", ("go", "vet"), "go vet"), ("", ("mvn", "verify"), "mvn verify"), ("", ("rake", "a b"), "rake a b"), ("", ("java", "-version"), "java -version"),
+                ('[secrets]\nX = "op://a/b/c"\n', ("make", "check"), "make check"), ('services = ["docker"]\n' + DOCKER_TABLE, ("make", "check"), "make check"), ('cluster = "elsewhere"\n', ("make", "check"), "make check"),
+                (None, ("make", "check"), "make check")):
+            outside.write_text('image = "%s"\n%s' % (T.DIGEST, text))
+            options = ("--profile", "kgate.toml") if text is None else ("--profile", str(outside)) if text else ()
+            done, rec = self.run_job(*options, "--", *args)
+            self.assertEqual((done.returncode, rec["ran"]), (69, False), done.stdout)
+            out, _ = typed(re.search(r"\bkgate .*?-- .*?(?=\. For other settings|$)", rec["reason"])[0], root)
+            self.assertIn("DID %s in " % did, out)
+
+        # too little space or memory: the job then has more of it
+        full, killed = (K.files_trouble("6Gi", "12544Mi", full=f, killed=not f, settings=None) for f in (True, False))
+        outside.write_text(re.search("has the line (.*)$", full)[1] + "\n")
+        _, rec = typed(re.search("type (kgate .*? CMD)", full)[1], root, FILE=str(outside), CMD="true")
+        self.assertEqual((rec["files_in_memory"], rec["mem_limit"], rec["code"]), ("12288Mi", "6Gi", "unknown"))
+        _, rec = typed(re.search("type (kgate .*? CMD)", killed)[1], root, SIZE="12Gi", CMD="true")
+        self.assertEqual((rec["mem_limit"], rec["files_in_memory"]), ("12Gi", "6Gi"))
+        done, rec = self.run_job("--mem", "8Gi", "--", "true")
+        self.assertEqual(done.returncode, 69, done.stdout)
+        _, rec = typed("kgate --mem 8Gi %s -- true" % re.search("add (--mem-limit .*)$", rec["reason"])[1], root)
+        self.assertEqual((rec["mem"], rec["mem_limit"]), ("8Gi", "8Gi"))
 
     def test_a_repository_with_an_image_of_its_own_fetches_nothing_it_did_not_ask_for(self):
         self.origin("https://github.com/cartwmic/repo")

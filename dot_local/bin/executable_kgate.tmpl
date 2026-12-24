@@ -695,7 +695,7 @@ def check_settings(image, cpu, memory, memory_limit=None):
     if not isinstance(memory_limit, str) or not re.fullmatch(MEM_SIZE, memory_limit):
         raise Unavailable("memory_limit must look like 4Gi or 512Mi, got %r" % (memory_limit,))
     if mem_bytes(memory_limit) < mem_bytes(memory):
-        raise Unavailable("memory_limit must be at least memory, got memory_limit=%r and memory=%r: --mem-limit raises the limit" % (memory_limit, memory))
+        raise Unavailable("memory_limit must be at least memory, got memory_limit=%r and memory=%r: add --mem-limit %s" % (memory_limit, memory, memory))
 
 
 def version_found(text, expected):
@@ -1744,7 +1744,7 @@ def home_is_closed(home, open_at, wait_s, try_s, connect=socket.create_connectio
         silent = silent + 1 if answers(home) is False and answers(open_at) else 0
         if not silent and clock.monotonic() >= end:
             return False
-        clock.sleep(0.2)
+        clock.sleep(try_s / 5)
     return True
 
 
