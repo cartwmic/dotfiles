@@ -348,7 +348,8 @@ process.env.STEWARD_HOSTNAME = 'omarchy';
 const NAME = 'steward-obligations', settled = process.argv[6] === 'settled';
 process.env.STEWARD_SETTLE_WAIT_MS = '200';   // a run that waits for the list, which it must not, ends soon
 const ROW = { id: 'F20300103-1', first_seen: '2030-01-03', target: 'the nightly export job', words: 'move the export first', verdict: 'DROPPED', evidence: 'no such job', reason: 'new' };
-const rows = () => logRows().filter((r) => r.workflow === NAME && r.stage !== 'ask-owner' && r.outcome !== 'thread-saved').map((r) => r.outcome);
+const NOTED = 'no-result-settled';
+const rows = () => logRows().filter((r) => r.workflow === NAME && r.stage !== 'ask-owner' && !['thread-saved', NOTED].includes(r.outcome)).map((r) => r.outcome);
 const ackCalls = () => standingCalls().filter((c) => c.startsWith('ack ')).length;
 script.failsWithThread = () => true;
 for (const thread of ['new', 'saved']) for (const why of ["the agent's turn was stopped: it was not done after 2h", 'the agent did not return a result: its turn ended with none accepted']) for (const found of [[ROW], []]) {
@@ -365,6 +366,9 @@ for (const thread of ['new', 'saved']) for (const why of ["the agent's turn was 
   const run = await runAsync(NAME, {});
   same([run.calls.map((c) => c.name), Boolean(run.calls[0].opts.thread)], [['run-steward'], thread === 'saved'], `${what}: one turn`);
   const got = [run.result.outcome, rows(), sends().length, ackCalls(), asks.length];
+  // the reason is kept, once, in a row that is no failure, no result and not a run of its own; `got` shows that nobody hears of it
+  const threadId = JSON.parse(fs.readFileSync(process.env.STEWARD_THREADS_PATH, 'utf8'))[NAME];
+  same(logRows().filter((r) => r.outcome === NOTED).map((r) => [r.workflow, r.action, r.detail, r.run_id, r.threadId]), settled ? [[NAME, 'no-result', why, Number(standingCalls()[0].split(' ').pop()), threadId]] : [], `${what}: why the turn gave no result`);
   if (!settled) {
     same(got, ['failed', ['turn-failed'], 1, 0, 0], `${what}: it fails, and nothing is acked`);
     if (!sends()[0].stdin.includes(why) || sends()[0].stdin.includes(ROW.target)) fail(`${what}: the notice says why, and holds no finding: ${sends()[0].stdin}`);
