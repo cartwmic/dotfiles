@@ -474,16 +474,13 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
         r = self.apply("--contains", change, "--whole-commit")
         self.assertEqual((r.returncode, self.read(".b")), (0, "two\n"), r.stdout + r.stderr)
 
-    def test_a_whole_commit_leaves_a_changed_script_and_refuses_to_leave_one_that_runs_on_every_apply(self):
+    def test_a_whole_commit_leaves_a_changed_script_and_still_runs_one_that_runs_on_every_apply(self):
         self.write("dot_a", "two\n")
         self.write("run_onchange_after_10_mark.sh", "#!/bin/sh\necho ran >> \"$HOME/script-ran\"\n# v2\n")
         self.write("run_after_20_always.sh", "#!/bin/sh\necho x >> \"$HOME/always-ran\"\n")
         change = self.commit("change")
         self.set_green(change)
-        r = self.apply("--contains", change, "--whole-commit", "--leave-pending", "~/20_always.sh")
-        self.assertEqual((r.returncode, self.read(".a"), self.read_or_none("always-ran")), (2, "one\n", None), r.stdout + r.stderr)
-        self.assertIn("that script runs on every apply", r.stdout + r.stderr)
-        r = self.apply("--contains", change, "--whole-commit", "--leave-pending", "~/10_mark.sh")
+        r = self.apply("--contains", change, "--whole-commit", "--leave-pending", "~/10_mark.sh", "--leave-pending", "~/20_always.sh")
         self.assertEqual((r.returncode, self.read(".a"), self.read("always-ran"), self.read_or_none("script-ran")), (0, "two\n", "x\n", None), r.stdout + r.stderr)
         self.assertEqual(self.apply("--contains", change, "--whole-commit").returncode, 0)
         self.assertEqual(self.read("script-ran"), "ran\n")
@@ -808,6 +805,49 @@ esac
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertEqual(self.checkout(), ahead)
         self.assertEqual(self.log()[-1]["outcome"], "source-not-behind")
+
+    # --- the commit another computer gave this host -----------------------------------------------------------------------------------------
+
+    def keep(self, commit):
+        path = self.home / ".local/state/agent-host/dotfiles-commit"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(commit + "\n")
+
+    def test_the_kept_commit_is_taken_exactly_forward_and_back_and_no_gate_is_asked(self):
+        self.write("dot_a", "two\n")
+        change = self.commit("change")
+        self.write("dot_a", "three\n")
+        newer = self.commit("a newer one")
+        for commit, text in ((change, "two\n"), (newer, "three\n"), (change, "two\n"), (self.base, "one\n")):
+            with self.subTest(text):
+                self.keep(commit)
+                r = self.apply("--kept-commit", "--whole-commit")
+                self.assertEqual((r.returncode, self.checkout(), self.read(".a")), (0, commit, text), r.stdout + r.stderr)
+                self.assertEqual((self.log()[-1]["commit"], self.log()[-1]["run"]), (commit, "--kept-commit"))
+        self.assertEqual(self.gate_calls(), [])
+        self.assertEqual(subprocess.run(["git", "-C", str(self.src), "symbolic-ref", "--short", "HEAD"], capture_output=True, text=True).stdout, "main\n")
+
+    def test_a_kept_commit_that_is_missing_unreadable_or_not_in_main_applies_nothing(self):
+        self.write("dot_a", "two\n")
+        self.commit("change")
+        subprocess.run(["git", "-C", str(self.author), *GIT[1:], "commit", "-q", "--allow-empty", "-m", "never pushed to main"], check=True)
+        own = self.rev("HEAD", self.author)
+        subprocess.run(["git", "-C", str(self.author), "push", "-q", "origin", "HEAD:refs/heads/side"], check=True, capture_output=True)
+        for text in (None, "main", "f" * 40, own):
+            with self.subTest(text):
+                if text:
+                    self.keep(text)
+                r = self.apply("--kept-commit", "--whole-commit")
+                self.assertEqual((r.returncode, self.log()[-1]["outcome"], self.checkout(), self.read(".a")), (1, "untested", self.base, "one\n"), r.stdout + r.stderr)
+
+    def test_a_checkout_with_a_commit_or_an_edit_of_its_own_is_not_moved_to_a_kept_commit(self):
+        self.write("dot_a", "two\n")
+        self.keep(self.commit("change"))
+        (self.src / "dot_a").write_text("mine\n")
+        self.assertEqual((self.apply("--kept-commit", "--whole-commit").returncode, self.log()[-1]["outcome"]), (1, "source-dirty"))
+        subprocess.run(["git", "-C", str(self.src), *GIT[1:], "commit", "-qam", "a commit of its own"], check=True, capture_output=True)
+        self.assertEqual((self.apply("--kept-commit", "--whole-commit").returncode, self.log()[-1]["outcome"]), (1, "source-not-behind"))
+        self.assertEqual(self.apply("--kept-commit", "--contains", self.base).returncode, 2)
 
     # --- stop, profile, dry run, log --------------------------------------------------------------------------------------------------------
 
