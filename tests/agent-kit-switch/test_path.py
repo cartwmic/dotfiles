@@ -902,7 +902,7 @@ if [ "$(($(wc -l < "$CALLS")))" = "$LEAK_AT" ]; then echo "$LEAK"; echo "$LEAK" 
                  (settings, f"data:\n  profile: {secret}\n"), (settings, f"data:\n  profile: {secret}\n  container: {{enabled: true}}\n"),
                  (git, f"[core]\n\tbigFileThreshold = {secret}\n\tabbrev = {secret}\n"), (mise, f"[env]\nTOKEN = '{secret}\n")]
         # Each setting's own check once, and every shape a value can have for the one setting both tables share.
-        for name, others in (("container", ("cliproxyUrl", "cliproxyKeyFile", "t3Next")), ("agentKit", ())):
+        for name, others in (("container", ("cliproxyUrl", "cliproxyKeyFile")), ("agentKit", ())):
             shapes = [secret, f"[{secret}]", f"{{{secret}: true}}"]
             shapes += [json.dumps({"enabled": value}) for value in (secret, [secret], {secret: secret})]
             shapes += [json.dumps({"enabled": True, key: secret}) for key in others]

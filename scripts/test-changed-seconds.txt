@@ -99,8 +99,7 @@ tests/support 47.8
 tests/sync-harness-skills 50.3
 tests/t3-hook 37.9
 tests/t3-hub 44.0
-tests/t3-pin 48.7
-tests/t3-pin-check 22.2
+tests/t3-pin 1.6
 tests/t3-workflows 564.6
 tests/test-ledger 35.8
 tests/tmp-on-disk 34.4

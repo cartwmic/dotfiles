@@ -454,3 +454,9 @@ bin/herdr-jump
 {{ if eq .profile "personal" -}}
 .local/user_scripts/loop_engine_bump.py
 {{ end -}}
+
+# Retired 2026-12-24: the script that compared the pinned T3 versions. No T3 version is pinned in this repo any more (docs/container-mode.md, "T3 version").
+# Its log (~/.local/state/t3-pin-check) and the pods' pin log (~/.local/state/t3-pin) are data and stay. Prune once every personal machine has applied.
+{{ if eq .profile "personal" -}}
+.local/user_scripts/t3_pin_check.py
+{{ end -}}

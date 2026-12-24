@@ -354,12 +354,12 @@ class PodSpec(unittest.TestCase):
     @pruned
     def test_default_render_is_byte_identical_to_the_one_before_memory_limit(self):
         # the pins moved once, when every pod gained the compile caches and the worker counts (tuning_env), and again when the compile caches moved from /tmp to /var/tmp (the only change: NODE_COMPILE_CACHE and PYTHONPYCACHEPREFIX); a profile without scratch_tmpfs or tmp_tmpfs still renders no memory volume
-        # sha256 of json.dumps(manifests); re-pinned 2026-12-03 for the default CPU limit (limits.cpu = the request) and the removal of the agent-host pod anti-affinity (the only two changes), 2026-12-01 for the G14 becoming pin-only (the weight-100 G14 term goes; an unpinned pod gains the G14 in its required NotIn; the only change), 2026-11-08 for the G14 preference (the only change from the agent-4 overflow render, #263), 2026-11-16 for the 4 h pod bound (the only change: activeDeadlineSeconds 28800 to 14400, dotfiles#479), and 2026-11-16 for the ephemeral-storage request (the only change: requests gain "ephemeral-storage": "4Gi", dotfiles#484), and 2026-11-16 for the default ephemeral-storage limit (the only changes: the request 3Gi to 4Gi, and limits gain "ephemeral-storage": "12Gi"), and 2026-11-16 for the PriorityClass (the only change: the pod spec gains "priorityClassName": "kgate"), and 2026-11-16 for agent-3 (the only change: the NotIn hostname list gains "ubuntu-server-k8s-agent-3", decision #3311), and 2026-11-22 for the agent host pod anti-affinity (the only change: the affinity gains "podAntiAffinity" against app=agent-host in namespace agent-host), and 2026-12-22 for the machines' label in place of their names (the only changes: the node affinity, and topologySpreadConstraints on an unpinned pod)
+        # sha256 of json.dumps(manifests); re-pinned 2026-12-24 for automountServiceAccountToken false (the only change), 2026-12-03 for the default CPU limit (limits.cpu = the request) and the removal of the agent-host pod anti-affinity (the only two changes), 2026-12-01 for the G14 becoming pin-only (the weight-100 G14 term goes; an unpinned pod gains the G14 in its required NotIn; the only change), 2026-11-08 for the G14 preference (the only change from the agent-4 overflow render, #263), 2026-11-16 for the 4 h pod bound (the only change: activeDeadlineSeconds 28800 to 14400, dotfiles#479), and 2026-11-16 for the ephemeral-storage request (the only change: requests gain "ephemeral-storage": "4Gi", dotfiles#484), and 2026-11-16 for the default ephemeral-storage limit (the only changes: the request 3Gi to 4Gi, and limits gain "ephemeral-storage": "12Gi"), and 2026-11-16 for the PriorityClass (the only change: the pod spec gains "priorityClassName": "kgate"), and 2026-11-16 for agent-3 (the only change: the NotIn hostname list gains "ubuntu-server-k8s-agent-3", decision #3311), and 2026-11-22 for the agent host pod anti-affinity (the only change: the affinity gains "podAntiAffinity" against app=agent-host in namespace agent-host), and 2026-12-22 for the machines' label in place of their names (the only changes: the node affinity, and topologySpreadConstraints on an unpinned pod)
         cases = [
-            (K.pod_manifests("kgate-1-2", DIGEST, 3, "6Gi", None, {}, None), "d77bf0393dd1cd49e1ddc9d27c369dabcbb02508b0ddcd8e046acddb9466f617"),
+            (K.pod_manifests("kgate-1-2", DIGEST, 3, "6Gi", None, {}, None), "64bed6c5a49b93fbf3017e4d4f26583d03f9436443b0ac336c6b10a79b329bac"),
             (K.pod_manifests("kgate-1-2", DIGEST, 2, "1Gi", "ubuntu-server-k8s-agent-1", {"TOK": b"s3cret"}, ("ghcr.io", "u", b"pw")),
-             "2c18614150f04fc9de7c2e54c66d2d118e893fb221061754428bb4aa59d6cf77"),
-            (K.pod_manifests("kgate-9-9", DIGEST, 1, "512Mi", None, {}, None, 1000), "4f88b71632f02791fac1ec7230b78c95f4c88ac540ec810b49c4e8519c4bbc77"),
+             "02c8739e9a8fbe7584e7236e59d7b62b3c4b87622170a43aed2e83c1997e7f74"),
+            (K.pod_manifests("kgate-9-9", DIGEST, 1, "512Mi", None, {}, None, 1000), "3b07420eb3e755bc140d91a8b6dab4b8c80faf3949bc51f68e029290b6cb8df0"),
         ]
         for manifests, want in cases:
             self.assertEqual(hashlib.sha256(json.dumps(manifests).encode()).hexdigest(), want)
@@ -768,6 +768,9 @@ log({"kubectl": a})
 scenario = os.environ.get("FAKE_POD", "ready")
 if a[:2] == ["get", "namespace"]:
     print("namespace/kgate"); sys.exit(0)
+if a[:2] == ["get", "networkpolicies"]:   # the rule for unknown code, or with FAKE_NO_RULE another one
+    spec = {"podSelector": {"matchLabels": {"app": "other"} if os.environ.get("FAKE_NO_RULE") else {"kgate-code": "unknown"}}, "policyTypes": ["Egress"]}
+    print(json.dumps({"items": [{"spec": spec}]})); sys.exit(0)
 if a[:2] == ["get", "nodes"]:   # the cluster's nodes (FAKE_NODES: a space-separated list instead; FAKE_NODES_FAIL: the read fails)
     if os.environ.get("FAKE_NODES_FAIL"):
         sys.stderr.write("Error from server (Forbidden): nodes is forbidden\n"); sys.exit(1)
@@ -923,6 +926,8 @@ if a[0] == "exec" and "-c" in a and a[a.index("-c") + 1] == "dind":   # the side
 if a[0] == "exec" and "-i" in a:
     job = a[2]
     data = sys.stdin.buffer.read()
+    if os.environ.get("FAKE_KEEP_SENT"):   # the archive as it was sent: below, the job runs in the test's own repository, not in the sent copy
+        open(os.environ["FAKE_KEEP_SENT"], "wb").write(data)
     if os.environ.get("FAKE_UNPACK_FULL"):   # the files do not fit where they go: tar fails and the pod side never starts
         sys.stderr.write("tar: repo/tracked.txt: Wrote only 4096 of 10240 bytes: No space left on device\ntar: Exiting with failure status due to previous errors\n"); sys.exit(2)
     # A real pod has a real /tmp; on a Mac /tmp is a symlink tar will not extract through, so the job's own two files go under FAKE.
@@ -1122,6 +1127,7 @@ class Black(unittest.TestCase):
         (self.repo / ".gitignore").write_text("ignored.txt\nnode_modules/\n")
         self.profile(tools='node = "1.2.3"\n' if False else "")
         commit_once(self.repo)
+        git(self.repo, "config", "remote.origin.url", "https://github.com/cartwmic/repo.git")   # one of our own: what an unknown one gets is in test_any_repository.py
         (self.repo / "untracked.txt").write_text("new\n")
         (self.repo / "tracked.txt").write_text("tracked and changed\n")
         (self.repo / "ignored.txt").write_text("stays here\n")
@@ -1512,14 +1518,14 @@ class Black(unittest.TestCase):
 
     @pruned
     def test_the_repo_is_named_for_the_origin_not_the_folder(self):
-        git(self.repo, "remote", "add", "origin", "git@github.com:cartwmic/coordinator.git")
+        git(self.repo, "remote", "set-url", "origin", "git@github.com:cartwmic/coordinator.git")
         done = self.kgate("--", "true")
         self.assertEqual(done.returncode, 0, done.stdout)
         self.assertEqual(self.records()[-1]["repo"], "coordinator")  # the folder is "repo"
 
     @pruned
     def test_a_linked_worktree_of_a_clone_is_named_for_the_origin_too(self):
-        git(self.repo, "remote", "add", "origin", "https://github.com/cartwmic/coordinator")
+        git(self.repo, "remote", "set-url", "origin", "https://github.com/cartwmic/coordinator")
         git(self.repo, "add", "-A")
         git(self.repo, "commit", "-q", "-m", "second")
         linked = self.tmp / "wt-x"
@@ -1934,13 +1940,6 @@ class Black(unittest.TestCase):
         for env in ({"FAKE_NODES_FAIL": "1"}, {"FAKE_NODES": " "}):   # the pod's own affinity decides then
             done = self.kgate("--", "true", env=env)
             self.assertEqual(done.returncode, 0, done.stdout)
-
-    @pruned
-    def test_no_profile_and_no_image_is_69(self):
-        (self.repo / "kgate.toml").unlink()
-        done = self.kgate("--", "true")
-        self.assertEqual(done.returncode, 69)
-        self.assertIn("pinned by digest", done.stdout)
 
     @pruned
     def test_outside_a_git_worktree_is_69_not_a_mac_run(self):
@@ -3165,7 +3164,7 @@ class KubectlPodSpec(unittest.TestCase):
 
     @pruned
     def test_homelab_render_is_unchanged_by_the_kubectl_adapter(self):
-        want = "d77bf0393dd1cd49e1ddc9d27c369dabcbb02508b0ddcd8e046acddb9466f617"  # the same pin as test_default_render_is_byte_identical
+        want = "64bed6c5a49b93fbf3017e4d4f26583d03f9436443b0ac336c6b10a79b329bac"  # the same pin as test_default_render_is_byte_identical
         self.assertEqual(hashlib.sha256(json.dumps(K.pod_manifests("kgate-1-2", DIGEST, 3, "6Gi", None, {}, None)).encode()).hexdigest(), want)
 
 
