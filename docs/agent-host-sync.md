@@ -22,7 +22,7 @@ The one switch is `follow` under `[agentHostSync]` in `.chezmoidata.toml`. Set i
 
 A skipped run is not tried again by itself: the next apply here brings the newest commit. What this computer installed while a run was at work is sent right after it, however that run ended.
 
-A file edited by hand on the agent host is never overwritten by a run: the apply there ends as `held`, and no setup script runs until somebody decides (`dotfiles-update --take-source PATH` or `--keep-local PATH` there). Going back to an older commit leaves a file on disk that only the newer commits added. That happens only when the agent host took a newer commit by itself before it followed; the next commits from here bring the file again.
+A file edited by hand on the agent host is never overwritten by a run: the apply there ends as `held`, and no setup script runs until somebody decides (`dotfiles-update --take-source PATH` or `--keep-local PATH` there; it pulls nothing there while it follows, and leaves T3's settings file alone). Going back to an older commit leaves a file on disk that only the newer commits added. That happens only when the agent host took a newer commit by itself before it followed; the next commits from here bring the file again.
 
 While it follows, a `dotfiles-apply` typed on the agent host is refused (`follows`): only this computer changes the dotfiles there.
 
