@@ -1,0 +1,3 @@
+{{- $follow := printf "%v" .agentHostSync.follow -}}
+{{- if not (has $follow (list "true" "false")) -}}{{- fail (printf "agentHostSync.follow must be true or false, got %q" $follow) -}}{{- end -}}
+{{ ternary "on" "off" (eq $follow "true") }}

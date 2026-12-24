@@ -347,7 +347,7 @@ same(audits().pop().checked, 3, 'ISO from watchdog.env');
 """ + WATCHDOG_END)
 
     def test_scan_step_returns_keep_every_new_field_optional_and_the_quiet_text_out(self):
-        """A run saved before a change must still resume: every key of `scan-recent-logs` `returns` after the 13 old required ones is wrapped in Schema.optionalKey.
+        """A run saved before a change must still resume: every key of `scan-recent-logs` `returns` after the required ones is wrapped in Schema.optionalKey.
         Generic on purpose: a future unwrapped field fails it too. Only the ids of the quiet threads are journaled."""
         import re
 
@@ -364,8 +364,8 @@ same(audits().pop().checked, 3, 'ISO from watchdog.env');
                 break
         body = block[len("returns: Schema.Struct(") : end]
         keys = re.findall(r"^          (\w+): (.*?),?$", body, flags=re.M)
-        old = ["enabled", "errorsLastHour", "workflowFailures", "crashedRuns", "notifyFailures", "traceErrors", "planeSyncFailures", "planeSyncStale", "linksExpiring", "missedWakes", "incompleteApprovals", "candidateCount", "details"]
-        self.assertEqual([k for k, _ in keys[: len(old)]], old, "the 13 required keys are the fixed old ones")
+        old = ["enabled", "errorsLastHour", "candidateCount", "details"]
+        self.assertEqual([k for k, _ in keys[: len(old)]], old, "the required keys are ones that every older saved run has")
         for name, value in keys[len(old) :]:
             self.assertTrue(value.startswith("Schema.optionalKey("), f"{name} must be Schema.optionalKey(...) so an older saved run still decodes")
         names = [k for k, _ in keys]

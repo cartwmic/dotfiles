@@ -324,7 +324,7 @@ def compare_t3_instances(profile, instances, models, *, linux):
     if linux and profile != POD:
         defaults.add("pi")
     check_bindings(check, models, instances, defaults)
-    # The pod installs neither Codex nor Cursor. A seat bound to one of them still needs it enabled.
+    # No pod has Cursor, and only the agent host has Codex. A seat bound to one of them still needs it enabled.
     for key in sorted(defaults - ({"codex", "cursor"} if profile == POD else set())):
         inst = instances.get(key)
         if inst is None:
