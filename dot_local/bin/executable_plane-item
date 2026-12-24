@@ -16,8 +16,8 @@ succeeds. `--group` (started, unstarted, completed, cancelled, ...) is the fallb
 does it. `--parent` is the goal it belongs to, an item of the same project. It prints the new item's key.
 
 A merge finishes nothing: `land` comments on the item and leaves it In Progress. An item is done when the owner has what they asked for. So a move to a state of the group `completed` is refused
-(exit 1) while a child is not completed or cancelled; without `--owner-has`, one text on what the owner now has, checked against their words, which becomes a comment; and while a merged request of
-the item has no final report (`change closeout`; see `unreported`). Cancelled needs none of this.
+(exit 1) while a part of it, at any depth, is not completed or cancelled; without `--owner-has`, one text on what the owner now has, checked against their words, which becomes a comment; and while an approved request of
+the item has no final report (`change closeout`). An approved request that was replaced later is closed by a closeout that says so. Cancelled needs none of this.
 
 `show` prints one JSON object, `{"key", "state", "group", "parent", "children", "comments": [{"id", "created_at", "text"}]}`, the parent (or null) and each child as `{"key", "title", "state", "group"}`, comments oldest first and read page by page (`--no-comments` skips them;
 `text` is Plane's comment HTML with tags removed). Exit 0 read it, 3 the project or the item is not there, 1 Plane could not be read. `comment` adds one comment (HTML-escaped
@@ -148,8 +148,8 @@ class Plane:
     def states(self, project_id):
         return self.results(self.call("GET", "/api/v1/workspaces/%s/projects/%s/states/" % (quote(self.workspace), quote(project_id))))
 
-    def state(self, project_id, name, group=None):
-        found = self.states(project_id)
+    def state(self, found, name, group=None):
+        """The state of that name among `found`, the project's states."""
         hits = [s for s in found if str(s.get("name", "")).lower() == name.lower()]
         if not hits and group:  # no state has that name here: the first one in the group (`unstarted` falls back to `backlog`)
             for wanted in (("unstarted", "backlog") if group == "unstarted" else (group,)):
@@ -196,10 +196,10 @@ class Plane:
         self.call("PATCH", "/api/v1/workspaces/%s/projects/%s/issues/%s/" % (quote(self.workspace), quote(project_id), quote(item_id)), {"state": state_id})
 
 
-def family(plane, project_id, item_ref):
-    """The item, its state, its parent (or None) and its children; the last two as `show` prints them."""
+def family(plane, project_id, item_ref, states):
+    """The item, its state, its parent (or None), its children and every part below it at any depth; the last three as `show` prints them."""
     prefix, sequence = ITEM.fullmatch(item_ref).groups()
-    states = {s.get("id"): s for s in plane.states(project_id)}
+    states = {s.get("id"): s for s in states}
     entries = list(plane.pages(project_id, "issues"))
     item = plane.item(project_id, int(sequence), entries)
 
@@ -207,7 +207,13 @@ def family(plane, project_id, item_ref):
         state = states.get(entry.get("state"), {})
         return {"key": "%s-%s" % (prefix.upper(), entry.get("sequence_id")), "title": entry.get("name"), "state": state.get("name"), "group": state.get("group")}
     parent = next((brief(e) for e in entries if e["id"] == item.get("parent")), None)
-    return item, states.get(item.get("state"), {}), parent, [brief(e) for e in entries if e.get("parent") == item["id"]]
+    children = [e for e in entries if e.get("parent") == item["id"]]
+    below, more, seen = [], children, {item["id"]}
+    while more:
+        below += more
+        seen.update(e["id"] for e in more)
+        more = [e for e in entries if e.get("parent") in seen and e["id"] not in seen]
+    return item, states.get(item.get("state"), {}), parent, [brief(e) for e in children], [brief(e) for e in below]
 
 
 def json_lines(path):
@@ -230,36 +236,30 @@ def json_lines(path):
 
 
 def unreported(item_ref):
-    """(repository, request file) of each merged request of this item without a final report. `land` logs what it sends (`sending`: each pull request, its commit and its item) and that the merge
-    went through. The review record of that pull request names the request that was reviewed on that commit. So a request that was replaced or never merged does not count.
-    Neither does one merged by the owner's override without a review: no record names it. `change closeout` closes a request with its line in the report log."""
+    """(repository, request file) of each request that names this item, that the owner approved (the `decision` workflow's row for its card) and that has no final report. `change closeout`
+    closes a request with its line in the report log."""
     state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
-    rows = [row for row in json_lines(state / "coordinator/actions.jsonl") if row.get("action") == "land" and row.get("stage") == "merge"]
-    merged = {row.get("run") for row in rows if row.get("step") == "merge" and row.get("outcome") == "ok"}
+    approved = {str(row.get("key")).removeprefix("land-intent-") for row in json_lines(state / "agent-ops/workflows.jsonl") if row.get("choice") == "approve"}
     closed = {row.get("run") for row in json_lines(Path(os.environ.get("AGENT_HARNESS_REPORT_LOG") or state / "agent-harness/agent-reports.jsonl")) if row.get("stage") == "closeout"}
-    found = {}
-    for row in rows:
-        for pin in row.get("pins") or [] if row.get("outcome") == "sending" and row.get("run") in merged else []:
-            if str(pin.get("plane")).upper() != item_ref.upper():
-                continue
-            folder = state / "coordinator/reviews" / ("%s-%s" % (row["repo"].replace("/", "-"), pin["pr"]))
-            entries = [entry for file in sorted(folder.glob("*.json"), key=lambda f: int(f.stem)) for entry in json_lines(file)]
-            requests = [entry["intent"] for entry in entries if entry.get("type") == "round" and entry.get("head") == pin["head"]]
-            if requests and requests[-1] not in closed:
-                found[requests[-1]] = (row["repo"], state / "coordinator/intents" / (requests[-1] + ".json"))
-    return list(found.values())
+    found = []
+    for file in sorted((state / "coordinator/intents").glob("*.json")):
+        if file.stem in approved - closed:
+            request = json.loads(file.read_text(encoding="utf-8"))
+            if request["plane"].upper() == "PLANE: " + item_ref.upper():
+                found.append((request["repo"], file))
+    return found
 
 
-def check_finished(item_ref, children, owner_has):
+def check_finished(item_ref, parts, owner_has):
     """Refuses Done until the owner has what they asked for."""
-    still = [child for child in children if child["group"] not in ("completed", "cancelled")]
+    still = [part for part in parts if part["group"] not in ("completed", "cancelled")]
     if still:
         raise Failure("%s is not done, because a part of it is open: %s" % (item_ref, "; ".join("%s %s (%s)" % (c["key"], c["title"], c["state"]) for c in still)),
                       "a part is open: %s" % ", ".join(c["key"] for c in still))
     owed = unreported(item_ref)
     if owed:
-        raise Failure("%s is not done, because a merged request of it has no final report. Run from a checkout of its repository: %s" % (
-            item_ref, "; ".join("change closeout %s (%s)" % (file, repo) for repo, file in owed)), "%d merged requests have no final report" % len(owed))
+        raise Failure("%s is not done, because an approved request of it has no final report. Run from a checkout of its repository, and if a later request replaced it, say so in the closeout: %s" % (
+            item_ref, "; ".join("change closeout %s (%s)" % (file, repo) for repo, file in owed)), "no final report: %s" % ", ".join(file.stem for _, file in owed))
     if not (owner_has or "").strip():
         raise Failure("%s is not done until you say what the owner now has. Read their words in the item, check them against what is there, and add --owner-has TEXT" % item_ref, "no --owner-has")
 
@@ -268,18 +268,19 @@ def transition(plane, item_ref, state_name, group=None, owner_has=None):
     """Moves the item; returns `moved` or `unchanged`."""
     match = ITEM.fullmatch(item_ref)
     project_id = plane.project(match.group(1))
-    state = plane.state(project_id, state_name, group)
+    states = plane.states(project_id)
+    state = plane.state(states, state_name, group)
     done = state.get("group") == "completed"
     if owner_has is not None and not done:
         raise Usage("--owner-has goes with a state that finishes the item, and %s does not" % state["name"])
     if done:
-        item, _, _, children = family(plane, project_id, item_ref)
+        item, _, _, _, parts = family(plane, project_id, item_ref, states)
     else:
         item = plane.item(project_id, int(match.group(2)))
     if item.get("state") == state["id"]:
         return "unchanged"
     if done:
-        check_finished(item_ref, children, owner_has)
+        check_finished(item_ref, parts, owner_has)
         plane.add_comment(project_id, item["id"], comment_to_html("What the owner now has, checked against their words: " + owner_has.strip()))
     plane.set_state(project_id, item["id"], state["id"])
     return "moved"
@@ -296,7 +297,10 @@ def add(plane, args):
     if parent:
         fields["parent"] = plane.item(project_id, int(parent.group(2)))["id"]
     if args.state:
-        fields["state"] = plane.state(project_id, args.state)["id"]
+        state = plane.state(plane.states(project_id), args.state)
+        if state.get("group") == "completed":
+            raise Usage("a new item cannot be %s: finish it with transition" % state["name"])
+        fields["state"] = state["id"]
     if args.priority:
         fields["priority"] = args.priority
     return "%s-%s" % (args.item.upper(), plane.add_item(project_id, fields)["sequence_id"])
@@ -327,7 +331,7 @@ def comment_to_html(text):
 def show(plane, item_ref, with_comments=True):
     """The item's state and group, its parent and children and (oldest first) its comments, as the JSON object `show` prints."""
     project_id = plane.project(ITEM.fullmatch(item_ref).group(1))
-    item, state, parent, children = family(plane, project_id, item_ref)
+    item, state, parent, children, _ = family(plane, project_id, item_ref, plane.states(project_id))
     comments = [{"id": str(c.get("id")), "created_at": str(c.get("created_at") or ""), "text": plain_text(c.get("comment_html"))} for c in plane.comments(project_id, item["id"])] if with_comments else []
     return {"key": item_ref, "state": state.get("name"), "group": state.get("group"), "parent": parent, "children": children, "comments": comments}
 

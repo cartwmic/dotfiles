@@ -323,6 +323,7 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual(self.add("--parent", "OTH-1").returncode, 2, "a goal in another project")
         self.assertEqual(self.add("--parent", "WORK-99").returncode, 1)
         self.assertEqual(self.add("--words", " ").returncode, 2, "no words of the owner")
+        self.assertEqual(self.add("--state", "Done").returncode, 2, "a new item is not finished")
         self.assertEqual(len(self.state["items"]), 6)
 
     def refused(self, *args, says):
@@ -351,34 +352,44 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual([c["comment_html"] for c in self.state["comments"]["item-1"]], ["<p>What the owner now has, checked against their words: %s</p>" % HAS[1]])
         self.assertEqual(self.run_script("transition", "WORK-2", "--state", "In Progress", *HAS).returncode, 2, "the text belongs to Done only")
 
-    def records(self, *landed, closed=()):
-        """The logs `land`, the reviews and `change closeout` leave: (request, pull request, commit reviewed, commit landed, whether the merge went through)."""
+    def records(self, closed=(), **requests):
+        """What `change intent`, the owner's card and `change closeout` leave: each request with its item and the answer on its card ("" when it is still open)."""
         state = Path(self.tmp.name) / "state"
+        intents = state / "coordinator/intents"
+        intents.mkdir(parents=True, exist_ok=True)
         rows = []
-        for request, pr, reviewed, head, merged in landed:
-            run = {"action": "land", "stage": "merge", "run": "run-%d" % pr, "repo": "owner/app"}
-            rows += [{**run, "outcome": "sending", "pins": [{"pr": pr, "head": head, "plane": "WORK-1"}]}, {**run, "step": "merge", "outcome": "ok" if merged else "refused"}]
-            entry = state / ("coordinator/reviews/owner-app-%d" % pr)
-            entry.mkdir(parents=True, exist_ok=True)
-            taken = len(list(entry.iterdir()))
-            (entry / ("%d.json" % (taken + 1))).write_text(json.dumps({"type": "round", "head": reviewed, "intent": request}))
-        for name, lines in (("coordinator/actions.jsonl", rows), ("agent-harness/agent-reports.jsonl", [{"run": request, "stage": "closeout"} for request in closed])):
+        for request, (item, choice) in requests.items():
+            (intents / (request + ".json")).write_text(json.dumps({"repo": "owner/app", "plane": "Plane: " + item}))
+            rows.append({"workflow": "decision", "stage": "decision", "key": "land-intent-" + request, "outcome": "answered" if choice else "opened", **({"choice": choice} if choice else {})})
+        for name, lines in (("agent-ops/workflows.jsonl", rows), ("agent-harness/agent-reports.jsonl", [{"run": request, "stage": "closeout"} for request in closed])):
             (state / name).parent.mkdir(parents=True, exist_ok=True)
             (state / name).write_text("half a li\n" + "".join(json.dumps(line) + "\n" for line in lines))
         return {"XDG_STATE_HOME": str(state)}
 
-    def test_done_is_refused_while_a_merged_request_has_no_final_report(self):
-        landed = [("replaced", 7, "old", "new", True), ("merged-request", 7, "new", "new", True), ("never-merged", 8, "x", "x", False)]
-        env = self.records(*landed)
+    def test_done_is_refused_while_an_approved_request_has_no_final_report(self):
+        requests = {"built": ("WORK-1", "approve"), "unbuilt": ("WORK-1", "approve"), "declined": ("WORK-1", "reject"), "waiting": ("WORK-1", ""), "elsewhere": ("WORK-3", "approve")}
+        env = self.records(closed=["built"], **requests)
         r = self.run_script("transition", "WORK-1", "--state", "Done", *HAS, **env)
         self.assertEqual((r.returncode, self.state["patches"]), (1, []), r.stdout + r.stderr)
-        self.assertIn("change closeout", r.stderr)
-        self.assertIn("intents/merged-request.json", r.stderr)
-        self.assertNotIn("replaced", r.stderr)
-        self.assertNotIn("never-merged", r.stderr)
+        for text in ("change closeout", "intents/unbuilt.json", "replaced"):
+            self.assertIn(text, r.stderr)
+        for other in ("built.json", "declined", "waiting", "elsewhere"):
+            self.assertNotIn("/" + other, r.stderr)
+        self.assertIn("unbuilt", self.rows()[-1]["error"], "the log names the request")
         self.assertEqual(self.run_script("transition", "WORK-2", "--state", "Done", *HAS, **env).returncode, 0, "another item is not held")
-        env = self.records(*landed, closed=["merged-request"])
+        env = self.records(closed=["built", "unbuilt"], **requests)
         self.assertEqual(self.run_script("transition", "WORK-1", "--state", "Done", *HAS, **env).returncode, 0)
+
+    def test_done_is_refused_while_a_part_of_a_finished_part_is_open(self):
+        for n, parent, state in ((1, 1, "s-done"), (2, 2, "s-gone"), (3, 3, "s-prog")):
+            self.state["items"][n].update(parent="item-%d" % parent, state=state)
+        self.refused("Done", *HAS, says=["WORK-4", "secret item title 4"])
+        self.assertEqual([c["key"] for c in json.loads(self.run_script("show", "WORK-1").stdout)["children"]], ["WORK-2"], "show names the direct children")
+        self.state["items"][3]["state"] = "s-done"
+        self.state["items"][0]["parent"] = "item-4"  # a loop in Plane must end
+        self.state["requests"].clear()
+        self.assertEqual(self.run_script("transition", "WORK-1", "--state", "Done", *HAS).returncode, 0)
+        self.assertEqual(len([path for _, path in self.state["requests"] if path.endswith("/states/")]), 1, "the states are read once")
 
     def test_the_record_survives_the_terminal_per_log_probe(self):
         env = {k: v for k, v in self.env().items() if k != "PLANE_ITEM_LOG"}

@@ -102,7 +102,8 @@ export function countLines(text: string): number {
 
 export type StateCheck = { ok: true; lines: number } | { ok: false; reason: "missing" | "stale" | "empty" | "open-work" | "too-long"; lines: number; detail?: string };
 
-// The only `##` parts the note may have. Words may follow in brackets or after a colon or a dash.
+// The only parts the note may have, whether its heading is a `#` line of any level, a bold line or a line that ends in a colon. The title in the first line is no part. Words may follow in brackets or after a colon or a dash.
+const PART = /^(?:#{1,6}[ \t]+(.+?)|\*\*([^*]+)\*\*:?|([^\s#*+>\d-].*):)\s*$/gm;
 const ALLOWED_PART = /^(?:standing instructions|unsent FYIs|held threads|thread ids)\s*(?:[(:\u2013\u2014-].*)?$/i;
 
 // The note must exist, be newer than before the update turn, be non-empty, have only the allowed parts and be at most maxLines lines. Checked in that order.
@@ -115,7 +116,7 @@ export function checkStateFile(filePath: string, beforeMtimeMs: number, maxLines
   }
   const text = fs.readFileSync(filePath, "utf8");
   const lines = countLines(text);
-  const refused = [...text.matchAll(/^##[ \t]+(.+?)\s*$/gm)].map((heading) => heading[1]).filter((heading) => !ALLOWED_PART.test(heading));
+  const refused = [...text.replace(/^#[ \t].*/, "").matchAll(PART)].map((part) => (part[1] ?? part[2] ?? part[3]).replace(/:$/, "")).filter((heading) => !ALLOWED_PART.test(heading));
   if (mtimeMs <= beforeMtimeMs) return { ok: false, reason: "stale", lines };
   if (lines === 0) return { ok: false, reason: "empty", lines };
   if (refused.length) return { ok: false, reason: "open-work", lines, detail: `${refused.join(", ")}: Open work does not belong in the note. Put it on the board with plane-item, in the owner's words.` };
@@ -348,7 +349,7 @@ export function buildUpdateBrief(statePath: string, runKey: string, keep: readon
     // Main shows them without the Coordinator, so nobody else tells it what was shown.
     ...(shown.length ? ["Main has shown the owner these, so drop them:", ...shown.map((text) => `- ${text}`)] : []),
     "3. held threads, under `## Held threads`, and thread ids, under `## Thread ids`.",
-    "Standing instructions go under `## Standing instructions`. A note with any other `##` part is refused.",
+    "Standing instructions go under `## Standing instructions`. A note with any other heading is refused.",
     "No open work: put it on the board with plane-item, in the owner's words, before you write the note. If all these sections are empty, write `# Coordinator State` and `None.`, never a blank file.",
     "Then reply with one line: `STATE updated: <line count> lines`.",
   ].join("\n");

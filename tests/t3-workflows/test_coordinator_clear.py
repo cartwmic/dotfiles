@@ -82,6 +82,13 @@ runScenario(async () => {
     const got = C.checkStateFile(f, NOW);
     same([got.reason, got.detail], ['open-work', `${part}: Open work does not belong in the note. Put it on the board with plane-item, in the owner's words.`], `a note with the part "${part}" is refused`);
   }
+  for (const line of ['# In flight', '### In flight', '**In flight**', '**In flight:**', '**In flight**:', 'In flight:']) {
+    put(partsOf('Standing instructions') + line + '\n- a promise\n', NOW + 5000);
+    const got = C.checkStateFile(f, NOW);
+    same([got.reason, (got.detail || '').startsWith('In flight: Open work')], ['open-work', true], `"${line}" is refused as a part`);
+  }
+  put(partsOf('Standing instructions') + '- **Rule:** text\n- He said:\n  so it goes:\n1. Do this:\nPlain text: more.\n**Bold** and text\n', NOW + 5000);
+  same(C.checkStateFile(f, NOW).ok, true, 'normal text is no heading');
   same([C.countLines(''), C.countLines('a\nb\n'), C.countLines('a\nb')], [0, 2, 2], 'lines are counted with or without the last newline');
 
   // the scratch bypass: a scratch thread and note only, real paths compared, fails closed on an unknown real thread

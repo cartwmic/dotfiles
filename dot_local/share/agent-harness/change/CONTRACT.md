@@ -132,7 +132,8 @@ helper can write it later. If it is stopped at any point, run it again. Two clos
 the same moment cannot both log: the second is refused. Last, it prints the
 report and the command that finishes the Plane item. That command,
 `plane-item transition <item> --state Done --owner-has <text>`, refuses while a
-part of the item is open or a merged request of it has no closeout.
+part of the item, at any depth, is open or an approved request of it has no
+closeout. An approved request that was replaced later needs a closeout that says so.
 
 ## Review
 
