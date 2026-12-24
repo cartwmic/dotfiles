@@ -138,11 +138,11 @@ class Any(T.Black):
         cls.addClassCleanup(names.close)
         cls.addClassCleanup(silent.close)
         cls.names, cls.silent = names.getsockname()[1], silent.getsockname()[1]
-        try:
-            while True:   # nobody takes these, so the queue fills up
-                cls.addClassCleanup(socket.create_connection(("127.0.0.1", cls.silent), timeout=0.1).close)
-        except TimeoutError:
-            pass
+        for _ in range(4):   # nobody takes these; the queue has room for one, so it is full
+            waiting = socket.socket()
+            cls.addClassCleanup(waiting.close)
+            waiting.setblocking(False)
+            waiting.connect_ex(("127.0.0.1", cls.silent))
 
     def setUp(self):
         super().setUp()
