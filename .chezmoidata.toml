@@ -36,9 +36,9 @@ threadId = "mcp:73124055-f673-4d34-b32d-76e7b74320f2"
 relayThreadId = "mcp:launch:659ae83d179f65f4b03b0cd6a6bd48bd5beb90fe8be94a98a5b5b38790f202be"
 environmentId = "3a092d17-5b57-48c1-9a89-c3334a253ca7"
 
-# Whether the agent host takes each dotfiles commit right after this computer did (docs/agent-host-sync.md). false turns that off, and the nightly comparison with it.
+# Whether the agent host takes the dotfiles commit of this computer, right after it was installed here, and has Codex (docs/agent-host-sync.md). false turns both off, and the nightly comparison.
 [agentHostSync]
-follow = false
+follow = true
 
 # The installed files of the safety checks (dangerous shell commands, browse-only, published pages; on the personal profile also what each thread may use), the settings that start them, this list and the job
 # that watches them. An agent must not write, move or delete one. Read by hooks/browse_only_hook.py (from the rendered hooks/check_files.json),
@@ -52,6 +52,7 @@ files = [
   { path = ".claude/settings.local.json" },
   { path = ".codex/hooks.json" },
   { path = ".codex/config.toml" },
+  { path = ".config/codex-system/", profile = "personal" },  # the same two in one file, on the agent host, where /etc/codex is a link to it
   { path = ".cursor/hooks.json" },
   { path = ".cursor/hooks/browse_only_guard.py" },
   { path = ".cursor/hooks/shell_guard.py" },

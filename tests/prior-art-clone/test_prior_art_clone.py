@@ -62,8 +62,15 @@ SIGNALS_THROUGHOUT_THE_END = (
 
 DU_PROBE = """#!/bin/sh
 # Once CMD has left a background process (its pid is in bgpid), records that process's state at each read: a letter while it lives, gone when it is not there.
+# A killed process still needs a moment to end, and shows R or D until then. So this waits for the end (gone, or Z: a zombie awaits its reaper) and records
+# another letter only when the process lives on. STUB_DU_WAIT is a hang guard in seconds.
+state() { awk '{print $3}' "/proc/$pid/stat" 2>/dev/null || echo gone; }
 pid=$(cat "$STUB_DIR/bgpid" 2>/dev/null)
-[ -n "$pid" ] && { awk '{print $3}' "/proc/$pid/stat" 2>/dev/null || echo gone; } >> "$STUB_DIR/du_sees"
+if [ -n "$pid" ]; then
+  end=$(($(date +%s) + ${STUB_DU_WAIT:-30}))
+  while sees=$(state); [ "$sees" != gone ] && [ "$sees" != Z ] && [ "$(date +%s)" -lt "$end" ]; do sleep 0.05; done
+  echo "$sees" >> "$STUB_DIR/du_sees"
+fi
 exec du "$@"
 """
 
@@ -588,7 +595,7 @@ class PriorArtClone(Harness):
         pid = int((self.stub / "bgpid").read_text())
         self.addCleanup(kill, pid)
         self.assertEqual(code, 0)
-        self.assertIn((self.stub / "du_sees").read_text().split()[0], ("gone", "Z"))  # the first read after CMD ended came after the stop (a zombie awaits its reaper)
+        self.assertIn((self.stub / "du_sees").read_text().split()[0], ("gone", "Z"))  # the first read after CMD ended came after the stop
 
     def test_a_signal_while_the_group_is_being_stopped_does_not_cut_the_wait_short(self):
         events = self.signal_during_kill_group()
@@ -828,7 +835,7 @@ class RedControls(Harness):
         du.write_text(DU_PROBE)
         du.chmod(0o755)
         self.run_to_end(["file:///x/one", "--", "sh", "-c", 'tail -f /dev/null >/dev/null 2>&1 & echo $! > "$STUB_DIR/bgpid"'], PRIOR_ART_DU=str(du),
-                        PRIOR_ART_POLL_SECONDS="60")
+                        PRIOR_ART_POLL_SECONDS="60", STUB_DU_WAIT="1")  # nothing stopped it, so no wait is long enough
         self.assertNotIn((self.stub / "du_sees").read_text().split()[0], ("gone", "Z"))
 
     def test_without_the_signal_mask_in_the_group_kill_a_signal_skips_the_wait(self):

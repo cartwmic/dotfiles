@@ -215,6 +215,14 @@ class Refusals(Gate):
         (refusal,) = self.call("claude", "pull_request_review", args)
         self.assertIn("  body line 2: home path\n  comments[1].body line 1: key or token\n", refusal)
 
+    def test_the_list_of_private_words_that_the_session_names_is_read_in_every_harness(self):
+        terms = self.home / "mounted-terms"
+        terms.write_text("zebra-host\n")
+        for harness in self.HARNESSES:
+            with self.subTest(harness=harness):
+                for refusal in self.call(harness, "pull_request_respond", {"body": "It ran on zebra-host."}, PUBLIC_TEXT_TERMS_FILE=str(terms)):
+                    self.assertIn("  body line 1: private term\n", refusal or "")
+
     def test_clean_text_passes_and_is_logged_without_the_text(self):
         cases = [("claude", tool) for tool in TOOL_FIELDS] + [(harness, "pull_request_review") for harness in self.HARNESSES if harness != "claude"]
         for harness, tool in cases:

@@ -360,7 +360,7 @@ class Any(T.Black):
 
     def test_the_language_a_project_names_is_there_when_its_command_starts(self):
         (self.repo / "kgate.toml").unlink()
-        (self.repo / "go.mod").write_text("module x\n\ngo 1.15\n")   # the oldest Go it may be used with, not the one to test with
+        (self.repo / "go.mod").write_text("module x\n\ngo 1.23\n")
         (self.repo / "mise.toml").write_text("[env]\nOWN = 'read'\n")
         fetched = self.tmp / "fetched"
         fetched.mkdir()
@@ -368,13 +368,11 @@ class Any(T.Black):
         (fetched / "go").chmod(0o755)
         self.with_mise('echo "{\\"PATH\\": \\"%s:$PATH\\", \\"FETCHED\\": \\"$* with no settings: $MISE_NO_CONFIG, from $PWD\\"}"\n' % fetched)
         done, rec = self.run_job("--", "go", "test", "./...")
-        self.assertEqual((done.returncode, rec["languages"]), (0, ["go@9.9"]), done.stdout)
-        self.assertRegex(self.said(done), r"^kgate: no settings file, standard set-up; fetches go@latest \(go.mod\); unknown repository ")
-        self.assertRegex(done.stdout, r"\]: languages go@9\.9 [\d.]+\n")   # the version that the newest is
-        self.assertIn("fake go, asked for env --json go@latest with no settings: 1, from /, in %s" % self.repo.resolve(), done.stdout)
-        self.assertGreaterEqual(rec["languages_s"], 0)
-        done, rec = self.run_job("--with", "go@1.23", "--", "go", "test", "./...")   # the way to force one
         self.assertEqual((done.returncode, rec["languages"]), (0, ["go@1.23.12"]), done.stdout)
+        self.assertRegex(self.said(done), r"^kgate: no settings file, standard set-up; fetches go@1.23 \(go.mod\); unknown repository ")
+        self.assertRegex(done.stdout, r"\]: languages go@1\.23\.12 [\d.]+\n")   # the version that 1.23 became
+        self.assertIn("fake go, asked for env --json go@1.23 with no settings: 1, from /, in %s" % self.repo.resolve(), done.stdout)
+        self.assertGreaterEqual(rec["languages_s"], 0)
 
     def test_a_language_asked_for_takes_the_place_of_the_projects(self):
         (self.repo / "kgate.toml").unlink()
@@ -388,13 +386,13 @@ class Any(T.Black):
 
     def test_a_language_that_cannot_be_fetched_ends_the_job_before_its_command(self):
         (self.repo / "kgate.toml").unlink()
-        (self.repo / "Gemfile").write_text("ruby '9.99'\n")
+        (self.repo / "go.mod").write_text("go 9.99\n")
         self.with_mise("", install="echo 'mise ERROR no version 9.99' >&2; exit 1")   # `mise env` would still end with 0
         done, rec = self.run_job("--", "echo", "ran anyway")
         self.assertEqual((done.returncode, rec["ran"]), (69, False), done.stdout)
-        self.assertRegex(rec["reason"], "could not be fetched: .*no version 9.99.* With the newest version: kgate --with ruby -- echo 'ran anyway'$")
-        done, rec = self.run_job("--cpu", "2", "--with", "ruby@9.99", "--with", "uv", "--", "true")
-        self.assertRegex(rec["reason"], "With the newest version: kgate --cpu 2 --with uv --with ruby -- true$")
+        self.assertRegex(rec["reason"], "could not be fetched: .*no version 9.99.* With the newest version: kgate --with go -- echo 'ran anyway'$")
+        done, rec = self.run_job("--cpu", "2", "--with", "go@9.99", "--with", "uv", "--", "true")
+        self.assertRegex(rec["reason"], "With the newest version: kgate --cpu 2 --with uv --with go -- true$")
         self.mise["sha256"] = "0" * 64
         done, rec = self.run_job("--", "true")
         self.assertRegex(rec["reason"], r"could not be fetched: .*mise does not have the checksum.* Again: kgate -- true$")
@@ -698,7 +696,7 @@ class Languages(unittest.TestCase):
 
     def test_each_project_file_names_its_language_and_version(self):
         for files, want in (
-                ({"go__mod": "go 1.15\ntoolchain go1.20.1\n"}, [("go", "latest")]), ({"go__work": "go 1.26.0\n"}, [("go", "latest")]), ({"go__mod": "", "go__work": ""}, [("go", "latest")]),
+                ({"go__mod": "module x\n\ngo 1.24.0\n"}, [("go", "1.24.0")]), ({"go__mod": "go 1.24\ntoolchain go1.25.1\n"}, [("go", "1.25.1")]), ({"go__mod": "module x\n"}, [("go", "latest")]), ({"go__mod": "\tgo 1.24\ntoolchain\tgo1.25.1\n"}, [("go", "1.25.1")]), ({"go__mod": "go 1.24\n", "go__work": "go 1.26.0\n"}, [("go", "1.26.0")]),
                 ({"pom__xml": "<project/>"}, [("java", "temurin-21"), ("maven", "3")]), ({"pom__xml": "<maven.compiler.release>8</maven.compiler.release>"}, [("java", "temurin-21"), ("maven", "3")]),
                 ({"pom__xml": "<java.version>25</java.version>"}, [("java", "temurin-25"), ("maven", "3")]), ({"pom__xml": "<source>1.8</source><release>25</release>"}, [("java", "temurin-25"), ("maven", "3")]),
                 ({"build__gradle": ""}, [("gradle build", None)]), ({"settings__gradle__kts": "", "gradlew": ""}, [("gradle build", None)]), ({"build__gradle": "", "pom__xml": ""}, [("java", "temurin-21"), ("maven", "3"), ("gradle build", None)]),
@@ -725,7 +723,7 @@ class Languages(unittest.TestCase):
         Path(self.root, "go.mod").write_text("go 1.1\n")
         self.assertEqual(K.project_languages(str(inner), str(inner.parent)), [])
         (inner.parent / "go.mod").write_text("go 1.2\n")
-        self.assertEqual(K.project_languages(str(inner), str(inner.parent)), [("go", "latest", "go.mod")])
+        self.assertEqual(K.project_languages(str(inner), str(inner.parent)), [("go", "1.2", "go.mod")])
 
 
 if __name__ == "__main__":

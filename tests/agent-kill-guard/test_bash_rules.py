@@ -2201,7 +2201,7 @@ class DoorDelivery(unittest.TestCase):
         check = seconds(script, r"^DEADLINE_S = (\d+)")
         self.assertGreater(check, inner, "the script stops itself after %s s, before its %s s renderer wait" % (check, inner))
         for name, outer in (("Pi", seconds(ROOT / "dot_pi/private_agent/extensions/refuse-pattern-kill/index.ts", r"^export const GUARD_LIMIT_MS = ([\d_]+)") / 1000),
-                            ("Codex", seconds(ROOT / "dot_codex/modify_hooks.json.tmpl", r"command: \$cmd, timeout: (\d+)")),
+                            ("Codex", seconds(ROOT / ".chezmoitemplates/codex_hooks", r"""includeTemplate "codex_guard_command" \.\) "timeout" (\d+)""")),
                             ("Cursor", seconds(ROOT / "dot_cursor/hooks/executable_shell_guard.py", r"^GUARD_LIMIT_S = (\d+)"))):
             self.assertGreater(outer, check, "%s stops the classifier after %s s, before its own %s s limit" % (name, outer, check))
 

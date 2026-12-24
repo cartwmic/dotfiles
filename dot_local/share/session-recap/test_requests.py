@@ -1,4 +1,5 @@
 """Outside-in supervisor checks: private stores and scripted backends only."""
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,8 @@ import inproc  # noqa: E402  (repeats of a subcommand call it in this process: t
 _STARTED = set()
 # A wait for a process that must end is a hang guard, not a measure: a loaded host can take far longer than any figure a test could pick.
 HANG_GUARD = 120
+# The supervisor's own limit for one attempt, where the limit is not what the test checks.
+ATTEMPT = 60
 
 
 class RequestCLI(unittest.TestCase):
@@ -38,6 +41,12 @@ class RequestCLI(unittest.TestCase):
             raise subprocess.CalledProcessError(result.returncode, [str(CLI), *args], result.stdout)
         return json.loads(result.stdout)
 
+    def wait_until(self, fact, what):
+        end = time.monotonic() + HANG_GUARD
+        while not fact():
+            self.assertLess(time.monotonic(), end, what)
+            time.sleep(.01)
+
     def reserve(self):
         return self.cli('reserve', '--key', 'arbitrary/key', '--json')['token']
 
@@ -46,7 +55,7 @@ class RequestCLI(unittest.TestCase):
         request = dict(schema_version=1, request_key='arbitrary/key', token=token or self.reserve(),
                        kind='single', source_kind='generic', source_id='captured', material='fact alpha',
                        instructions='Recap', command=[sys.executable, str(self.backend)],
-                       timeout_seconds=2, recursive=False, input_budget_bytes=4096,
+                       timeout_seconds=ATTEMPT, recursive=False, input_budget_bytes=4096,
                        backend_identity={'provider': 'fake', 'model': 'script'}, metadata={'coverage': 'opaque'})
         request.update(updates)
         path = self.root / (str(time.time_ns()) + '.json')
@@ -63,9 +72,7 @@ class RequestCLI(unittest.TestCase):
         if pipe:
             accepted = json.loads(process.stdout.readline())
         else:
-            end = time.monotonic() + 8
-            while '\n' not in self.stdout_path.read_text() and time.monotonic() < end:
-                time.sleep(.01)
+            self.wait_until(lambda: '\n' in self.stdout_path.read_text() or process.poll() is not None, 'no accepted line')
             lines = self.stdout_path.read_text().splitlines()
             self.assertTrue(lines, self.report('no accepted line'))
             accepted = json.loads(lines[0])
@@ -98,12 +105,9 @@ class RequestCLI(unittest.TestCase):
         for cancel in (False, True):
             gate = self.root / 'gate'
             gate.unlink(missing_ok=True)
-            self.backend.write_text('import pathlib,time\npathlib.Path(' + repr(str(gate)) + ').write_text("started")\ntime.sleep(30)\nprint("late")\n')
+            self.backend.write_text('import pathlib,time\npathlib.Path(' + repr(str(gate)) + ').write_text("started")\ntime.sleep(300)\nprint("late")\n')
             process, _ = self.start()
-            end = time.monotonic() + 3
-            while not gate.exists() and time.monotonic() < end:
-                time.sleep(.01)
-            self.assertTrue(gate.exists())
+            self.wait_until(gate.exists, 'the backend did not start')
             if cancel:
                 self.assertIsNone(self.cli('cancel', '--key', 'arbitrary/key', '--json')['token'])
             else:
@@ -120,9 +124,10 @@ class RequestCLI(unittest.TestCase):
         terminal = self.finish(process)
         self.assertEqual(terminal['status'], 'failed')
         self.assertEqual(terminal['failure']['reason'], 'timed_out')
-        self.assertEqual(calls.read_text().splitlines(), ['call', 'call'])
+        # Each attempt leaves one record. On a busy machine an attempt can end before the backend has started, so its lines only show that there was no third one.
         records = self.cli('list', '--status', 'failed', '--json')['records']
         self.assertEqual(len(records), 2)
+        self.assertLessEqual(len(calls.read_text().splitlines()) if calls.exists() else 0, 2)
         for record in records:
             self.assertEqual(record['failure'], {
                 'message': 'attempt deadline exceeded', 'reason': 'timed_out'})
@@ -149,12 +154,9 @@ class RequestCLI(unittest.TestCase):
         # Scripted reducer removes padding, retaining every numbered fact across chunks.
         self.backend.write_text('import re,sys\nx=sys.stdin.read()\nprint(" ".join(re.findall(r"FACT[0-9]+", x)))\n')
         material = ''.join('FACT%d ' % i + ' ' * 80 for i in range(20))
-        # The 20 chunks each start a backend process, so the supervisor's attempt deadline (timeout_seconds) is the
-        # time a loaded machine needs for them, not what this test checks (test_timeout_* checks the deadline). Give
-        # it room for two attempts and wait for the supervisor to exit, not for a clock.
-        attempt = 60
-        process, _ = self.start(material=material, recursive=True, input_budget_bytes=350, timeout_seconds=attempt)
-        terminal = self.finish(process, wait=2 * attempt + 10)
+        # The 20 chunks each start a backend process: wait for the supervisor to exit, with room for two attempts.
+        process, _ = self.start(material=material, recursive=True, input_budget_bytes=350)
+        terminal = self.finish(process, wait=2 * ATTEMPT + 10)
         self.assertEqual(terminal['status'], 'published')
         record = self.cli('read', terminal['record_id'], '--json')['record']
         for i in range(20):
@@ -175,26 +177,29 @@ class RequestCLI(unittest.TestCase):
         self.assertIn('not saved', terminal['warning'])
 
     def test_owned_descendant_cannot_finish_after_cancel(self):
-        marker = self.root / 'descendant-finished'
-        started = self.root / 'descendant-started'
-        child = ('import pathlib,time; pathlib.Path(' + repr(str(started)) + ').touch(); '
-                 'time.sleep(2); pathlib.Path(' + repr(str(marker)) + ').touch()')
-        self.backend.write_text('import subprocess,sys,time\nsubprocess.Popen([sys.executable,"-c",' + repr(child) + '])\ntime.sleep(30)\n')
+        # The descendant holds a lock for as long as it lives, so the test sees its end and measures no time.
+        held, started = self.root / 'descendant-alive', self.root / 'descendant-started'
+        child = ('import fcntl,pathlib,time; f = open(' + repr(str(held)) + ', "w"); fcntl.flock(f, fcntl.LOCK_EX); '
+                 'pathlib.Path(' + repr(str(started)) + ').touch(); time.sleep(300)')
+        self.backend.write_text('import subprocess,sys,time\nsubprocess.Popen([sys.executable,"-c",' + repr(child) + '])\ntime.sleep(300)\n')
         process, _ = self.start()
-        end = time.monotonic() + 3
-        while not started.exists() and time.monotonic() < end:
-            time.sleep(.01)
-        self.assertTrue(started.exists())
+        self.wait_until(started.exists, 'the descendant did not start')
         self.cli('cancel', '--key', 'arbitrary/key', '--json')
         self.assertEqual(self.finish(process)['status'], 'canceled')
-        time.sleep(2.5)
-        self.assertFalse(marker.exists())
+        with held.open() as probe:
+            def ended():
+                try:
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return False
+                return True
+            self.wait_until(ended, 'the descendant outlived the cancel')
 
     def test_host_exit_detached_completion(self):
         token = self.reserve()
         request = dict(schema_version=1, request_key='arbitrary/key', token=token, kind='single',
                        source_kind='generic', source_id='departed', material='captured before exit',
-                       instructions='Recap', command=[sys.executable, str(self.backend)], timeout_seconds=2,
+                       instructions='Recap', command=[sys.executable, str(self.backend)], timeout_seconds=ATTEMPT,
                        recursive=False, input_budget_bytes=4096)
         path = self.root / 'detached.json'
         path.write_text(json.dumps(request))
@@ -203,11 +208,7 @@ class RequestCLI(unittest.TestCase):
                     ' subprocess.Popen(sys.argv[2:],stdout=out,stderr=subprocess.DEVNULL,start_new_session=True)\n')
         subprocess.check_call([sys.executable, '-c', launcher, str(events), sys.executable, str(CLI),
                                'run', '--request-file', str(path), '--json-lines'], env=self.env)
-        end = time.monotonic() + 5
-        while time.monotonic() < end:
-            if events.exists() and 'terminal' in events.read_text():
-                break
-            time.sleep(.02)
+        self.wait_until(lambda: events.exists() and 'terminal' in events.read_text(), 'no terminal line')
         terminal = json.loads(events.read_text().splitlines()[-1])
         self.assertEqual(terminal['status'], 'published')
         self.assertIn('captured before exit', self.cli('read', terminal['record_id'], '--json')['record']['summary'])
