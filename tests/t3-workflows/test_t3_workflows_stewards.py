@@ -1588,6 +1588,22 @@ class BoardGroomingParkedRule(unittest.TestCase):
                 self.assertNotEqual(mutated, self.grooming, "the mutation must change the brief, or the test passes for the wrong reason")
                 self.assertNotEqual(problems(mutated, self.gaps), [], f"a {label} rule must fail the check")
 
+    def test_both_briefs_leave_out_only_the_open_items_of_archived_repositories(self):
+        for name, brief in (("grooming", self.grooming), ("gaps", self.gaps)):
+            sentences = re.split(r"(?<=\.) ", brief)
+
+            def one_sentence_says(why, *parts):
+                with self.subTest(brief=name, rule=why):
+                    self.assertTrue([s for s in sentences if all(part in s for part in parts)], f"no sentence of the brief has all of {parts}")
+
+            one_sentence_says("open items and their Plane copies are left out and not counted", "archived repository", "open issues", "open pull requests", "open Plane items that mirror them",
+                              "do not list them, count them or ask about them")
+            one_sentence_says("merged work stays in", "Merged pull requests", "still count", "from every repository, archived or not")
+            # gh lists 30 repositories when no limit is given
+            one_sentence_says("GitHub is asked on every run", "on every run", "`gh repo list OWNER --limit 1000 --json nameWithOwner,isArchived`")
+            one_sentence_says("the filter is for open items only", "`--archived=false` only", "open items")
+            one_sentence_says("kept scripts follow", "scripts you kept", "the same")
+
 
 def tearDownModule():
     node_worker.close()
