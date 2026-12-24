@@ -333,6 +333,12 @@ class DockerJobs(unittest.TestCase):
         spec = self.manifest()["items"][-1]["spec"]
         self.assertEqual((spec["priorityClassName"], [c["name"] for c in spec["containers"]], [c["name"] for c in spec["initContainers"]]), ("kgate-docker", ["job"], ["dind"]))
 
+    def test_a_docker_job_without_an_image_of_its_own_books_2_cpus_as_before(self):
+        (self.repo / "kgate.toml").write_text('services = ["docker"]\n' + DOCKER_TABLE)
+        done = self.kgate("--", "true", env={"FAKE_DOCKER": "ready"})
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertEqual(self.manifest()["items"][-1]["spec"]["containers"][0]["resources"]["requests"]["cpu"], "2")
+
     def test_the_cpu_flag_books_all_it_asks_for_in_a_docker_job(self):
         # the sidecar's 2 count in the slots: 6 + 2 is two slots, 3 + 2 is raised to them; a cpu_limit below the flag is lifted to it
         for extra, asked, booked, files, said in (("", 6, 6, "6Gi", None), ("", 3, 6, "6Gi", "cpu request raised from 3 to 6: "), ("cpu_limit = 4", 6, 6, "6Gi", "cpu limit raised from 4 to 6, "), ("cpu_limit = 4", 3, 3, "6Gi", None)):
