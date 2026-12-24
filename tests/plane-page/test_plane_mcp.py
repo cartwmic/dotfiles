@@ -48,8 +48,8 @@ json.dump({"argv": sys.argv[2:], "env": {k: os.environ[k] for k in names if k in
         done = self.run_launcher('[ "$1" = "%s" ] && printf "%s"\n' % (REF, KEY))
         self.assertEqual(done.returncode, 0, done.stderr)
         seen = json.loads(self.seen.read_text())
-        self.assertRegex(seen["argv"][0], r"^plane-mcp-server==\d+\.\d+\.\d+$", "the server version is pinned")
-        self.assertEqual(seen["argv"][1:], ["stdio"])
+        self.assertRegex(seen["argv"][1], r"^plane-mcp-server==\d+\.\d+\.\d+$", "the server version is pinned")
+        self.assertEqual(seen["argv"][:1] + seen["argv"][2:], ["--from", "python", "-I", self.tmp.name + "/.local/share/plane-mcp/done_rule.py"])
         self.assertEqual(seen["env"], {"PLANE_API_KEY": KEY, "PLANE_BASE_URL": "https://plane.internal.cartwmic.com", "PLANE_WORKSPACE_SLUG": "personal"})
         self.assertNotIn(KEY, done.stdout + done.stderr + " ".join(seen["argv"]))
 

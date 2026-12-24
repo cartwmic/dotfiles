@@ -4,9 +4,6 @@ These rules describe the scope of each proof. The hook supplies the commands to 
 
 ## Shell commands
 
-<!-- rule avoid-sleep-loops tier=3 proof=bash.poll -->
-Wait for long jobs with `run-and-wake`. A loop that sleeps between checks is refused.
-
 <!-- rule quote-heredocs tier=3 proof=bash.heredoc -->
 Quote the delimiter when a here-document contains literal backticks.
 

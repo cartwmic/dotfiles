@@ -1,0 +1,14 @@
+#!/bin/sh
+# Load or reload local.t3-nightly (docs/t3-nightly.md, "The work computer") when its plist changes. axon-work-computer on macOS only (.chezmoiignore).
+# plist: {{ include "Library/LaunchAgents/local.t3-nightly.plist.tmpl" | sha256sum }}
+# Fails, and so fails the apply, when launchd does not end up with the job: chezmoi then tries again at the next apply.
+set -eu
+log() { printf '[t3_nightly_launchd] %s: %s\n' "$1" "$2"; }
+label=local.t3-nightly
+plist="$HOME/Library/LaunchAgents/$label.plist"
+LAUNCHD_TAG=t3_nightly_launchd
+. "$HOME/.local/share/launchd-reload/launchd_reload.sh"
+launchctl bootout "gui/$(id -u)/$label" >/dev/null 2>&1 || :
+launchd_wait_gone "$label" || { log ERROR "could not unload $label; apply again" >&2; exit 1; }
+launchd_bootstrap "$label" "$plist"
+log INFO "loaded $label (every night at 03:00 local time; log: ~/Library/Logs/t3-nightly.log)"

@@ -270,6 +270,7 @@ jobs:
           python3 -m unittest discover -s tests/agent-browser -p test_render.py -v
           python3 -m unittest discover -s tests/agent-browser -p test_retire_agent_chrome.py -v
           python3 -m unittest discover -s tests/agent-browser -p test_chromium_policy.py -v
+          python3 -m unittest discover -s tests/agent-browser -p test_browser_1password.py -v
           python3 -m unittest discover -s tests/agent-browser -p test_skill.py -v
           python3 -m unittest discover -s tests/t3-hub -p test_token_cuts.py -v
           python3 -m unittest discover -s tests/launchd-reload -v

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Refuse `pkill` and `killall` in an agent's shell command, then run the seventeen checks of bash_rules.py (sleep-poll, heredoc, kube context, kubectl rollout restart of agent-host, merge, PR body, issue body, local docker, heavy jobs in the agent host pod, a search rooted at the home directory or above it, git stash, git in the live coordinator checkout, a shartifacts link in pull request or issue text, credential config, a hand-typed Loop Engine write on a lead's or the coordinator's run, an apply of an untested dotfiles commit, a commit status written with `gh api`).
+"""Refuse `pkill` and `killall` in an agent's shell command, then run the checks of bash_rules.py (heredoc, kube context, kubectl rollout restart of agent-host, merge, PR body, issue body, local docker, heavy jobs in the agent host pod, a search rooted at the home directory or above it, git stash, git in the live coordinator checkout, a shartifacts link in pull request or issue text, credential config, a hand-typed Loop Engine write on a lead's or the coordinator's run, an apply of an untested dotfiles commit, a commit status written with `gh api`).
 
 A pattern kill can hit another agent's jobs (three incidents in two days). This is the one classifier; the harness adapters call it:
   Claude Code  PreToolUse hook on Bash (and Monitor, Glob and Grep):  python3 refuse_pattern_kill.py        (reads the hook JSON on stdin)
@@ -625,7 +625,7 @@ def requires_land_review(repo):
 
 
 def bash_rules_message(command, raw):
-    """The refusal from the bash_rules module (sleep-poll, heredoc, kube context, merge, PR body, local docker, heavy jobs in the pod, git stash, live-checkout git), else None. Any error allows the command."""
+    """The refusal from the bash_rules module (heredoc, kube context, merge, PR body, local docker, heavy jobs in the pod, git stash, live-checkout git), else None. Any error allows the command."""
     try:
         here = os.path.dirname(os.path.abspath(__file__))
         if here not in sys.path:
@@ -638,7 +638,7 @@ def bash_rules_message(command, raw):
             return gh_surface_missing(command, raw)
         tool, cwd = hook_fields(raw)
         run_id, adapter = hook_session(raw)
-        ctx = bash_rules.Context(tool=tool, profile=load_profile(os.environ, here), env=dict(os.environ), cwd=cwd or os.getcwd(),
+        ctx = bash_rules.Context(profile=load_profile(os.environ, here), env=dict(os.environ), cwd=cwd or os.getcwd(),
                                  container=load_container(os.environ, here), coordinator_repo=load_coordinator_repo(os.environ, here),
                                  requires_land_review=requires_land_review, run=run_id, door=load_door(os.environ, here, run_id, adapter),
                                  note=lambda rule, matched, extra: log_refusal(rule, tool, os.environ, cwd or os.getcwd(), matched, extra, action="override"))
@@ -711,7 +711,7 @@ def search_tool_message(raw):
         if here not in sys.path:
             sys.path.insert(0, here)
         import bash_rules
-        found = bash_rules.search_tool_refusal(tool, params, bash_rules.Context(tool=tool, env=dict(os.environ), cwd=cwd))
+        found = bash_rules.search_tool_refusal(tool, params, bash_rules.Context(env=dict(os.environ), cwd=cwd))
     except Exception:
         try:
             refused = home_search_refused(tool, params, cwd, os.environ)

@@ -108,7 +108,9 @@ class ChangeCloseout(unittest.TestCase):
     def test_asking_for_help_prints_the_commands_and_writes_no_file(self):
         for words in (["intent", "--help"], ["intent", "-h"], ["closeout", "--help"], ["settle", "--help"]):
             with self.subTest(words=words):
-                self.assertIn("change intent [file] [--ask]", self.change(*words))
+                help_text = self.change(*words)
+                self.assertIn("change intent <file> --ask", help_text)
+                self.assertNotIn("[--ask]", help_text)
         self.assertIn("The file comes before the option", self.change("intent", "--ask", ok=False))
         left = subprocess.run(["git", "status", "--porcelain"], cwd=self.repo, env=self.env, capture_output=True, text=True, timeout=30, check=True).stdout
         self.assertEqual(left, "")
@@ -290,7 +292,8 @@ class ChangeCloseout(unittest.TestCase):
         self.save(self.form(), out)
         report = self.change("closeout")
         self.assertIn("Read the reply\n  Test named, not run: test_refund.py::test_date\n  Found at line 2: def test_date(): ...", report)
-        self.assertEqual(report.splitlines()[-1], "Not done: 0. Tests named, not run: 2")
+        self.assertEqual(report.splitlines()[-2:], ["Not done: 0. Tests named, not run: 2",
+            "When the owner has everything they asked for, finish the item: plane-item transition AGENT-1 --state Done --group completed --owner-has '<what the owner now has, checked against their words>'"])
         self.assertEqual(self.rows("coordinator/actions.jsonl")[-1]["not_run"], 2)
 
     def test_a_closeout_that_logs_nothing_stays_open(self):

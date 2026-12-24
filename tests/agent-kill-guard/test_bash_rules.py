@@ -1,4 +1,4 @@
-"""The bash_rules checks (sleep-poll, heredoc, kube context, merge, PR body, issue body, local docker, heavy jobs in the agent host pod, git stash, git in the live coordinator checkout, credential config, kubectl rollout restart of agent-host; the Loop Engine write rule has its own file, test_bash_engine_rule.py): what each refuses and what it lets through.
+"""The bash_rules checks (heredoc, kube context, merge, PR body, issue body, local docker, heavy jobs in the agent host pod, git stash, git in the live coordinator checkout, credential config, kubectl rollout restart of agent-host; the Loop Engine write rule has its own file, test_bash_engine_rule.py): what each refuses and what it lets through.
 
 Most cases call bash_rules.check with a Context (pure); the profile file, the Monitor tool, fail-open and the message the Pi extension
 looks for go through the real hook script in a temp copy. Nothing here writes inside the repo.
@@ -69,11 +69,11 @@ def on_work(cls):
     return cls
 
 
-def ctx(profile=DEFAULT_PROFILE, tool="Bash", env=None, cwd="/work", files=None, origins=None, container=False, coordinator_repo=None, visibility=None, requires_land_review=lambda repo: False):
+def ctx(profile=DEFAULT_PROFILE, env=None, cwd="/work", files=None, origins=None, container=False, coordinator_repo=None, visibility=None, requires_land_review=lambda repo: False):
     files = KUBE if files is None else files
     origins = origins or {}
     profile = DEFAULT_PROFILE[0] if profile is DEFAULT_PROFILE else profile  # an explicit None is still "no profile"
-    return bash_rules.Context(tool=tool, profile=profile, env={"HOME": SCRATCH_HOME, **(env or {})}, cwd=cwd, read_file=files.get,
+    return bash_rules.Context(profile=profile, env={"HOME": SCRATCH_HOME, **(env or {})}, cwd=cwd, read_file=files.get,
                               origin_of=lambda directory: origins.get(directory), container=container, coordinator_repo=coordinator_repo, visibility=visibility, requires_land_review=requires_land_review)
 
 
@@ -155,54 +155,15 @@ def check(text, platform="linux", **kw):
     return bash_rules.check(text, bash_rules.Context(**dict(ctx(**kw)._asdict(), platform=platform)))
 
 
-class Poll(unittest.TestCase):
-    REFUSED = [
-        "until test -f /tmp/done; do sleep 2; done",
-        "while ! curl -fsS localhost:8080/health; do echo waiting; sleep 5; done",
-        "while true\ndo\n  sleep 1\ndone",
-        "sh -c 'until test -f /tmp/done; do sleep 2; done'",
-        "bash -lc \"while pgrep x; do sleep 1; done\"",
-        "sudo timeout 600 sh -c 'until ok; do sleep 3; done'",
-        "x=$(until ok; do sleep 1; done)",
-        "until ok; do timeout 5 sleep 1; done",
-        "until ok; do sh -c 'sleep 1'; done",
-        "while read x; do while ! ok; do sleep 1; done; done",
-        "until ok; do sleep 1; done | tail -1",
-        "nohup sh -c 'while :; do sleep 9; done' &",
-    ]
-    ALLOWED = [
-        "run-and-wake -- sh -c 'until test -f /tmp/done; do sleep 2; done'",
-        "run-and-wake -- bash -c \"while ! ok; do sleep 1; done\"",
-        "git log -3 --format=%H | while read c; do git show --stat $c; done",
-        "gh pr list | while read x; do gh pr view $x; sleep 3; done",
-        "while IFS= read -r line; do echo $line; sleep 1; done < file",
-        "for p in 448 450; do gh pr view $p; sleep 3; done",
-        "sleep 30; echo ok",
-        "sleep 30",
-        "until ok; do echo waiting; done",
-        "echo sleep; grep sleep file",
-    ]
+class WaitingLoop(unittest.TestCase):
+    def test_an_ordinary_waiting_loop_is_allowed(self):
+        for text in ("until test -f /tmp/done; do sleep 2; done", "sh -c 'while ! ok; do sleep 5; done' &"):
+            for profile in ("personal", "axon-work-computer", None):
+                with self.subTest(text=text, profile=profile):
+                    self.assertIsNone(check(text, profile=profile))
 
-    def test_refused(self):
-        for text in self.REFUSED:
-            with self.subTest(text=text):
-                self.assertIn("run-and-wake -- <cmd>", check(text) or "")
-
-    def test_allowed(self):
-        for text in self.ALLOWED:
-            with self.subTest(text=text):
-                self.assertIsNone(check(text))
-
-    def test_both_profiles_and_no_profile(self):
-        text = "until ok; do sleep 2; done"
-        for profile in ("personal", "axon-work-computer", None):
-            with self.subTest(profile=profile):
-                self.assertTrue(check(text, profile=profile))
-
-    def test_the_monitor_tool_is_exempt(self):
-        self.assertIsNone(check("until ok; do sleep 2; done", tool="Monitor"))
-        self.assertTrue(check("until ok; do sleep 2; done", tool="Bash"))
-        self.assertTrue(check("until ok; do sleep 2; done", tool=None))
+    def test_a_refused_command_inside_one_is_still_refused(self):
+        self.assertIn("refused in agent sessions", check("until ok; do sleep 2; git stash; done") or "")
 
 
 class Heredoc(unittest.TestCase):
@@ -2349,20 +2310,17 @@ class Hook(unittest.TestCase):
         self.assertEqual(self.run_hook("gh pr merge 12", profile="termux").returncode, 0)
         self.set_profile_file(None)
 
-    def test_poll_and_heredoc_run_with_no_profile_at_all(self):
+    def test_heredoc_runs_with_no_profile_at_all(self):
         self.set_profile_file(None)
-        self.assertEqual(self.run_hook("until ok; do sleep 1; done").returncode, 2)
+        self.assertEqual(self.run_hook("until ok; do sleep 1; done").returncode, 0)
         self.assertEqual(self.run_hook("cat <<EOF\n`date`\nEOF").returncode, 2)
 
-    def test_monitor_skips_sleep_poll_only(self):
-        self.assertEqual(self.run_hook("until ok; do sleep 1; done", tool="Monitor").returncode, 0)
-        self.assertEqual(self.run_hook("until ok; do sleep 1; done", tool="Bash").returncode, 2)
-        self.assertEqual(self.run_hook("until ok; do sleep 1; done", tool=None).returncode, 2)  # Pi sends no tool name
+    def test_the_monitor_tool_is_checked_too(self):
         self.assertEqual(self.run_hook("pkill x", tool="Monitor").returncode, 2)
         self.assertEqual(self.run_hook("gh pr merge 1", tool="Monitor", profile="personal").returncode, 2)
 
     def test_every_refusal_carries_the_phrase_the_pi_extension_looks_for(self):
-        for command, profile in [("until ok; do sleep 1; done", None), ("cat <<EOF\n`x`\nEOF", None), ("gh pr merge 1", "personal"),
+        for command, profile in [("cat <<EOF\n`x`\nEOF", None), ("gh pr merge 1", "personal"),
                                  ("gh pr create --body-file b.md", "personal"),
                                  ("kubectl --context a get no", "personal"), ("pkill x", None),
                                  ("cd ~/git/coordinator && git merge origin/main", None),
@@ -2374,20 +2332,20 @@ class Hook(unittest.TestCase):
                 self.assertIn("refused in agent sessions", run.stderr)
 
     def test_the_command_flag_works_too(self):
-        run = self.run_hook("", argv=["--command", "until ok; do sleep 1; done"])
+        run = self.run_hook("", argv=["--command", "cat <<EOF\n`date`\nEOF"])
         self.assertEqual(run.returncode, 2)
-        self.assertIn("run-and-wake", run.stderr)
+        self.assertIn("Quote the delimiter", run.stderr)
 
     def test_an_error_inside_the_new_rules_allows_the_command(self):
         broken = Path(self.tmp) / "broken"
         broken.mkdir()
         shutil.copy(HOOKS / "refuse_pattern_kill.py", broken / "refuse_pattern_kill.py")
         (broken / "bash_rules.py").write_text("def refusal(text, ctx):\n    raise RuntimeError('boom')\nContext = lambda **kw: None\n")
-        run = self.run_hook("until ok; do sleep 1; done", hooks=broken)
+        run = self.run_hook("cat <<EOF\n`date`\nEOF", hooks=broken)
         self.assertEqual((run.returncode, run.stderr), (0, ""))
         self.assertEqual(self.run_hook("pkill x", hooks=broken).returncode, 2)  # the old check still works
         (broken / "bash_rules.py").unlink()  # a missing sibling allows too
-        self.assertEqual(self.run_hook("until ok; do sleep 1; done", hooks=broken).returncode, 0)
+        self.assertEqual(self.run_hook("cat <<EOF\n`date`\nEOF", hooks=broken).returncode, 0)
 
     def set_container_file(self, text):
         path = self.hooks / "container"
@@ -2470,13 +2428,13 @@ class Hook(unittest.TestCase):
         secret = "ghp_notARealToken123456789"
         self.assertEqual(self.run_pod_hook("API_KEY=%s npx vitest run --reporter=%s" % (secret, secret), container_env="true", log=log).returncode, 2)
         self.assertEqual(self.run_pod_hook("npm run test:unit -- --token %s" % secret, container_env="true", log=log).returncode, 2)
-        self.assertEqual(self.run_pod_hook("until ok; do sleep 1; done", container_env="true", log=log).returncode, 2)  # a rule with no fixed list
+        self.assertEqual(self.run_pod_hook("cat <<EOF\n`date`\nEOF", container_env="true", log=log).returncode, 2)  # a rule with no fixed list
         text = log.read_text()
         self.assertNotIn(secret, text)
         self.assertNotIn("--reporter", text)
         self.assertNotIn("--token", text)
         records = [json.loads(line) for line in text.splitlines()]
-        self.assertEqual([(r["rule"], r["matched"]) for r in records], [("heavy", "npx vitest"), ("heavy", "npm run test:unit"), ("poll", None)])
+        self.assertEqual([(r["rule"], r["matched"]) for r in records], [("heavy", "npx vitest"), ("heavy", "npm run test:unit"), ("heredoc", None)])
         for record in records:
             self.assertEqual(record["cwd"], self.tmp)
 

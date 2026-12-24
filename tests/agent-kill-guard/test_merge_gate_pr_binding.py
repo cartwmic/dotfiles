@@ -17,7 +17,7 @@ from old_suite import pruned  # noqa: E402
 
 os.environ.setdefault("AGENT_HARNESS_GUARD_LOG", os.devnull)
 
-CONTEXT = bash_rules.Context(tool="Bash", profile="personal", env={"LAND_RAW_MERGE": "0"}, cwd="/work", read_file={}.get,
+CONTEXT = bash_rules.Context(profile="personal", env={"LAND_RAW_MERGE": "0"}, cwd="/work", read_file={}.get,
                              origin_of=lambda directory: None, container=False, coordinator_repo=None, platform="linux")
 HEAD = "a" * 40
 

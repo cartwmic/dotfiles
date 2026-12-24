@@ -77,7 +77,7 @@ class World:
         (self.canon / "mcp").mkdir(parents=True)
         (self.canon / "skills").mkdir()
         canonical = render_canonical(profile)
-        canonical["mcpServers"]["context7"]["headers"] = {"CONTEXT7_API_KEY": SECRET_MARK}
+        canonical["mcpServers"]["with-key"] = {"type": "http", "url": "https://mcp.example.test/mcp", "headers": {"EXAMPLE_API_KEY": SECRET_MARK}}
         (self.canon / "mcp" / "servers.json").write_text(json.dumps(canonical, indent=2))
         self.canonical = canonical
         (self.tmp / "adapters").mkdir()
@@ -166,7 +166,7 @@ class RenderTests(unittest.TestCase):
                 self.assertEqual(s[name]["command"], want["command"], (harness, name))
                 self.assertEqual(s[name]["args"], want["args"], (harness, name))
             self.assertEqual(s["browse"], c["browse"], harness)  # browse is a plain stdio entry: not wrapped, not lazy
-        for name in ("hindsight", "context7", "ticktick"):
+        for name in ("hindsight", "with-key", "ticktick"):
             self.assertEqual(w.claude_servers()[name], c[name])
             self.assertEqual(w.pi_servers()[name], c[name])
             self.assertEqual(set(w.codex_servers()[name]), {"url"} | ({"http_headers"} if "headers" in c[name] else set()))  # not wrapped: still a url entry
@@ -231,11 +231,11 @@ class RenderTests(unittest.TestCase):
         for inline, want in (("1", "Bearer from-env"), ("0", "Bearer ${APPLY_TEST_VALUE}")):
             w = self.world()
             canonical = json.loads((w.canon / "mcp" / "servers.json").read_text())
-            canonical["mcpServers"]["context7"]["headers"]["X-Test"] = "Bearer ${APPLY_TEST_VALUE}"
+            canonical["mcpServers"]["with-key"]["headers"]["X-Test"] = "Bearer ${APPLY_TEST_VALUE}"
             (w.canon / "mcp" / "servers.json").write_text(json.dumps(canonical))
             r = w.run("claude", extra={"APPLY_TEST_VALUE": "from-env", "AGENT_HARNESS_INLINE_SECRETS": inline})
             self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertEqual(w.claude_servers()["context7"]["headers"]["X-Test"], want, "inline secrets " + inline)
+            self.assertEqual(w.claude_servers()["with-key"]["headers"]["X-Test"], want, "inline secrets " + inline)
 
     def test_the_rendered_file_is_owner_only_even_when_an_open_file_was_there_before(self):
         for inline in ("1", "0"):
@@ -318,12 +318,13 @@ class PruneTests(unittest.TestCase):
 
     def test_retired_names_from_before_the_record_are_pruned(self):
         w = self.world()
-        self.seed_pi(w, {"furi": {"command": "furi"}, "automation-mcp": {"command": "am"}, "mine": {"command": "m"}})
+        self.seed_pi(w, {"furi": {"command": "furi"}, "automation-mcp": {"command": "am"}, "context7": {"url": "https://x.test"}, "mine": {"command": "m"}})
         r = w.run("pi")
         self.assertEqual(r.returncode, 0, r.stderr)
         s = w.pi_servers()
         self.assertNotIn("furi", s)
         self.assertNotIn("automation-mcp", s)
+        self.assertNotIn("context7", s)
         self.assertIn("mine", s)
 
     def test_user_entry_never_in_canonical_survives_repeated_applies(self):

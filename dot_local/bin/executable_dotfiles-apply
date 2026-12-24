@@ -379,7 +379,7 @@ def check_open_runs(allow_ids, argv, record):
 # Scripts that run on every full apply and that an apply of only some paths needs too: (the script, the files that need it).
 NEEDED_SCRIPTS = (
     ("90_codex_hook_trust.sh", (".codex",)),   # Codex skips a hook whose definition changed until it is trusted again
-    ("95_plane_shared.sh", (".local/bin/plane-shared", ".local/bin/plane-mcp", ".local/share/plane-shared")),   # turns on the one shared copy of the Plane tools
+    ("95_plane_shared.sh", (".local/bin/plane-shared", ".local/bin/plane-mcp", ".local/share/plane-mcp", ".local/share/plane-shared")),   # turns on the one shared copy of the Plane tools
     ("98_check_files_systemd.sh", (            # starts the ten-minute look at the files of the safety checks
         ".local/share/agent-harness/hooks/check_files_watch.py", ".config/systemd/user/check-files.service", ".config/systemd/user/check-files.timer",
         ".config/agent-harness/schedule-approvals.yaml")),   # its row switches the look on and off

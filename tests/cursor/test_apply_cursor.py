@@ -20,7 +20,6 @@ from cursor_apply import PROFILES, Apply, canonical_servers, dummy  # noqa: E402
 
 FOREIGN = {"command": "npx", "args": ["x"], "env": {"A": "${env:A}"}}
 JIRA_REF = "op://developer/jira - mcp url/credential"
-CONTEXT7_REF = "op://developer/context7 - api key/credential"
 SECRET = "resolved-test-value-0600"
 # Generated files that can hold a resolved value, with the mode each must have (the script is executable, so 0700).
 RESOLVED = {
@@ -104,7 +103,6 @@ class ApplyCursor(unittest.TestCase):
                     self.assertNotIn("${T3CODE_THREAD_ID:-}", json.dumps(entry))  # the shell form is never written
                 self.assertEqual(got["shartifacts"]["headers"]["X-Thread"], "${env:T3CODE_THREAD_ID}")
                 self.assertEqual(got["shartifacts"]["headers"]["X-Origin"], "work" if profile == "axon-work-computer" else "personal")
-                self.assertEqual(got["context7"]["headers"]["CONTEXT7_API_KEY"], dummy(CONTEXT7_REF))
                 self.assertTrue(got["rea"]["command"].endswith("/.local/share/mise/shims/rea"))
                 self.assertEqual(got["rea"]["args"], ["mcp"])
 
@@ -153,7 +151,6 @@ class ApplyCursor(unittest.TestCase):
                 a.run()
                 got = a.servers()
                 self.assertNotIn("jira", got)
-                self.assertNotIn("context7", got)
                 self.assertIn("hindsight", got)  # the servers with no secret still land
                 self.assertIn("shartifacts", got)
 
@@ -178,6 +175,13 @@ class ApplyCursor(unittest.TestCase):
         r = b.run()
         self.assertNotIn("ticktick", b.servers())
         self.assertIn("Pruned Cursor MCP server no longer in canonical: ticktick", r.stdout)
+
+    def test_a_retired_server_goes_without_a_record_of_it(self):
+        a = Apply(self, "personal")
+        a.mcp.write_text(json.dumps({"mcpServers": {"mine": FOREIGN, "context7": {"url": "https://x.test", "headers": {"K": "made-up"}}}}))
+        a.run()
+        self.assertNotIn("context7", a.servers())
+        self.assertEqual(a.servers()["mine"], FOREIGN)
 
     def test_a_server_dropped_from_canonical_is_pruned_but_a_foreign_one_stays(self):
         a = Apply(self, "personal")
@@ -230,7 +234,7 @@ class ApplyCursor(unittest.TestCase):
         r = subprocess.run(["sh", str(a.script), "pi"], env=a.env, capture_output=True, text=True, timeout=120)
         self.assertEqual(r.returncode, 0, r.stderr)
         pi_mcp = a.home / ".pi/agent/mcp.json"
-        self.assertIn("context7", json.loads(pi_mcp.read_text())["mcpServers"])
+        self.assertIn("hindsight", json.loads(pi_mcp.read_text())["mcpServers"])
         self.assertEqual(stat.S_IMODE(pi_mcp.stat().st_mode), 0o600)
 
     def test_generated_files_that_can_hold_a_resolved_value_are_owner_only(self):
@@ -249,7 +253,7 @@ class ApplyCursor(unittest.TestCase):
                 assert_generated_modes(self, b)
 
     def test_the_codex_config_is_only_readable_by_its_owner_new_or_existing(self):
-        # It holds the resolved MCP block, such as the context7 key. Pin the umask as the test above does.
+        # It holds the resolved MCP block, such as a server's key. Pin the umask as the test above does.
         old_umask = os.umask(0o022)
         self.addCleanup(os.umask, old_umask)
         for profile in PROFILES:
