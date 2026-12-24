@@ -9,6 +9,12 @@ from test_gh_comment_units import COMMENTS, Units, W
 REPOS = {("github.com", "o/r")}
 TEXT = "SECRETWORD of the call"
 AT = ["-R", "o/r"]
+GRAPHQL = ("graphql?x=1", "graphql#x", "graphql/", "graphql/x", "//graphql", "./graphql", "x/../graphql", "%67raphql", "GraphQL", "api/graphql/", "https://api.github.com//graphql", "HTTPS://API.github.com:443/graphql")
+MUTATION = ["-f", "query=mutation($b:String!){addComment(input:{body:$b}){clientMutationId}}", "-f", "b=" + TEXT]
+SAME_REPOSITORY = ("REPOS/O/R", "https://API.GitHub.com/repos/o/r", "HTTPS://api.github.com/repos/o/r", "https://api.github.com:443/repos/o/r", "https://api.github.com./repos/o/r", "https://u@api.github.com/repos/o/r",
+                   "https://Uploads.github.com:443/repos/o/r", "https://api.github.com//repos/o/r")      # read as repos/o/r
+UNCLEAR = ("repos/%6f/r", "repos/o%2Fr", "%72epos/o/r", "repos/./o/r", "repos/o/./r", "repos/x/../o/r", "repos/x/y/../../o/r", "repos/x/y/%2e%2e/%2E%2E/o/r", "gists/../repos/o/r", "repos//o/r", "//repos/o/r", "./repos/o/r",
+           "api/v3/repos/o//r", "repos/%6f/r.git", "repos/{owner}/r", "repos/o/{repo}")
 NEEDS = {("pr", "merge"): ["--squash"], ("pr", "review"): ["--comment"], ("release", "create"): ["v1"]}      # what gh would otherwise ask for on a terminal
 
 
@@ -120,6 +126,66 @@ class Verb(Units):
         for args in (["pr", "", "comment", *AT], ["pr", "", "comment", "https://github.com/o/r/pull/5"]):      # the call itself names a guarded one
             with self.subTest(args):
                 self.refused(*args, "--body", TEXT, repo="x/y")
+
+    def test_a_graphql_mutation_is_read_in_every_form_of_its_address(self):
+        for address in ("graphql", *GRAPHQL):
+            with self.subTest(address):
+                self.assertEqual(self.outcome("api", address, *MUTATION, repo="x/y"), ("read", "api graphql"))
+                self.assertEqual(self.outcome("api", address, "-f", "query={viewer{login}}", repo="x/y"), ("as is",))
+                self.assertEqual(self.outcome("api", address, *MUTATION, "--help", repo="x/y"), ("help", ["api", "--help"]))
+                self.refused("api", address, "--frob", *MUTATION, repo="x/y", says="a flag this wrapper does not know")
+
+    def test_a_graphql_call_that_can_write_is_refused_when_api_is_not_first(self):
+        for lead in ([""], ["-X", "POST"], ["-XPOST"], ["--method=POST"], ["-i=true"], ["", "", "-X", "POST"], ["-f", "x=y"]):
+            for address in ("graphql", *GRAPHQL):
+                with self.subTest(lead=lead, address=address):
+                    self.refused(*lead, "api", address, *MUTATION, repo="x/y")
+        for args in (["-X", "GET", "api", "graphql/x"], ["-X", "POST", "api", "graphql", "--help"]):      # neither sends anything
+            with self.subTest(args):
+                self.assertEqual(self.outcome(*args, repo="x/y"), ("as is",))
+
+    def test_the_repository_in_the_address_of_a_write_is_read_or_the_write_is_refused(self):
+        for address in SAME_REPOSITORY:
+            with self.subTest(address):
+                self.assertEqual(self.outcome("api", address + "/issues", "-f", "body=" + TEXT, repo="x/y"), ("read", "api"))
+                self.refused("-X", "POST", "api", address + "/issues", "-f", "body=" + TEXT, repo="x/y")
+        for host in ("GitHub.com", "API.github.com"):
+            self.assertEqual(self.outcome("api", "--hostname", host, COMMENTS, "-f", "body=" + TEXT, repo="x/y"), ("read", "api"))
+        for address in UNCLEAR:
+            with self.subTest(address):
+                self.refused("api", address + "/issues", "-f", "body=" + TEXT, repo="x/y", says="write the address as repos/<owner>/<name>/...")
+                self.refused("api", address + "/issues", "--frob", "-f", "body=" + TEXT, repo="x/y", says="a flag this wrapper does not know")
+                self.refused("-X", "POST", "api", address + "/issues", "-f", "body=" + TEXT, repo="x/y")
+                self.assertEqual(self.outcome("api", address + "/issues", repo="x/y"), ("as is",))      # a read
+        self.refused("api", "repositories//1/issues", "-f", "body=" + TEXT, repo="x/y", says="numeric id")
+
+    def test_the_query_in_the_address_of_a_checked_write_is_read(self):
+        for query in ("body=" + TEXT, "x=1&body=" + TEXT.replace(" ", "%20"), "body=" + TEXT.replace(" ", "+"), "body=%53" + TEXT[1:]):
+            with self.subTest(query), self.home(GH_REPO="x/y", GH_HOST="github.com"):
+                for args in (["-X", "POST", COMMENTS + "?" + query], ["-X", "POST", "graphql?query=mutation{x}&" + query]):
+                    _, texts, _ = W.decide(["api", *args], REPOS)
+                    self.assertIn(TEXT.encode(), [data for _, data in texts.items])
+        self.assertEqual(self.outcome("api", "-X", "POST", "repos/x/y/issues?body=" + TEXT, repo="x/y"), ("as is",))
+
+    def test_api_calls_to_other_places_run_as_they_are(self):
+        send = ["-f", "title=" + TEXT]
+        for args in (["repos/x/y/labels/good%20first%20issue", "-X", "PATCH", *send], ["repos/x/y/labels/good first issue", "-X", "PATCH", *send], ["repos/x/y/contents/a%2Fb/../c", "-X", "PUT", *send],
+                     ["repos/x/y/issues", "--frob", *send], ["repos/x/y/issues", *send, "-i=true"], ["-i=true", "repos/x/y/issues", *send], ["repos/{owner}/{repo}/issues", *send], ["repos/:owner/:repo/issues", *send],
+                     ["repos/x/y.git/issues", *send], ["https://API.github.com:443/repos/X/Y/issues", *send], ["gists", *send], ["user/repos", *send], ["orgs/x/repos", *send], ["markdown", *send],
+                     ["projects/1/columns", *send], ["projects/columns/cards/1", *send], ["app/installations/1/access_tokens", *send], ["codespaces/x", *send], ["user/codespaces/x/y%20z", *send]):
+            with self.subTest(args):
+                self.assertEqual(self.outcome("api", *args, repo="x/y"), ("as is",))
+        for args in (["", "issue", "list", "--label", "api"], ["", "issue", "list", "--label", "api", "graphql"], ["-X", "POST", "api", "repos/x/y/issues", *send], ["", "api", "projects/1/columns", *send]):
+            with self.subTest(args):
+                self.assertEqual(self.outcome(*args, repo="x/y"), ("as is",))
+
+    def test_how_the_layers_class_an_api_call_does_not_depend_on_the_leak_check(self):
+        read = ["-f", "query={viewer{login}}"]
+        self.assertEqual(W.api_facts(["api", "graphql", *read]), ("POST", "graphql", False))
+        self.assertEqual(W.api_facts(["api", "graphql?x=1", *read]), ("POST", "graphql?x=1", None))
+        self.assertEqual(W.api_facts(["api", "graphql/x", *read]), ("POST", "graphql/x", None))
+        self.assertEqual(W.layer_command(["-X", "GET", "api", "graphql/x"]), ("", None))
+        self.assertEqual(W.layer_command(["-X", "GET", "api", "graphql/"]), ("api", None))
 
 
 if __name__ == "__main__":
