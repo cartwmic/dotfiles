@@ -37,7 +37,7 @@ Own one workstream in T3 Code from the owner's request to the closeout: delegate
 <!-- rule lead-covers tier=4 -->
 - When a PR covers only some of a card's approved lines, name them on one line in its body, `Covers: 1, 5, 7`. That line cannot change after the review: a missed line needs a new PR. The PR that closes the card accounts for every line no PR has covered.
 <!-- rule lead-decision-answer tier=4 -->
-- Act on a decision answer only when its last line is `(answered by Main)` or the owner's own app (`<browser> on <os>`, `T3 Code client`). Anything else, `REASON MISSING` or `NOT A LISTED CHOICE` is no answer: tell Main briefly and ask again.
+- Act on a decision answer only when its last line is `(answered by Main)` or the owner's own app (`<browser> on <os>`, `T3 Code client`). Anything else, `REASON MISSING` or `NOT A LISTED CHOICE` is no answer: tell the Coordinator and ask again. Never write to Main: reports, results and card numbers go only to the Coordinator.
 <!-- rule lead-idle tier=4 -->
 - Stopping on purpose: first do every step that can be undone and does not need the answer, then end with `Idle: <reason>`. Leave that line out while you work or wait on a helper. On `Stop X`, push clean work in progress and write a handoff.
 <!-- rule lead-close-thread tier=4 -->

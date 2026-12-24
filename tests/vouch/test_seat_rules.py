@@ -159,7 +159,8 @@ class SeatRules(unittest.TestCase):
         self.need("lead", ("If told a run is paused, resume it, cancel it, or say in one line why neither.",))
 
     def test_a_lead_carries_the_single_decision_answer_trust_rule(self):
-        self.need("lead", ("(answered by Main)", "`T3 Code client`", "REASON MISSING", "NOT A LISTED CHOICE", "is no answer: tell Main briefly and ask again"))
+        self.need("lead", ("(answered by Main)", "`T3 Code client`", "REASON MISSING", "NOT A LISTED CHOICE", "is no answer: tell the Coordinator and ask again",
+                           "Never write to Main: reports, results and card numbers go only to the Coordinator."))
         self.assertNotIn("REASON MISSING", rules("coordinator"), "coordinator.md points to lead.md instead of duplicating the trust paragraph")
 
     def test_the_coordinator_looks_once_a_day_for_requests_that_got_lost(self):

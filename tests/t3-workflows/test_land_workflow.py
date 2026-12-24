@@ -2182,7 +2182,7 @@ assert.match(retry.sends[0].body,/by the owner's override\.$/); assert.equal(ret
 
     def test_a_run_that_ends_right_after_its_merge_says_so_once(self):
         self.journey(r"""
-const half=/ended: (cancelled|failed|refused)\.\nSummary: .*Merged, but the last steps did not all run\. Check the Plane item\. Tell the Coordinator what is left open and how many doubts are solved, and Main .*, except a doubt that its reviewer took back or said again later\. /;
+const half=/ended: (cancelled|failed|refused)\.\nSummary: .*Merged, but the last steps did not all run\. Check the Plane item\. Tell the Coordinator what is left open and how many doubts are solved, and first each serious finding .*, except a doubt that its reviewer took back or said again later\. /;
 const end=async(run,how='cancelled')=>{ t3Runs({[run.id]:ended}); await endOfRun('land',run.payload,how,run.id); };
 const fresh=()=>fs.rmSync(t3SendLog,{force:true});
 for(const at of ['serious-declined','plane-AGENT-467','tell-coordinator']) for(const how of ['cancelled','failed']){
