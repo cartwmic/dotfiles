@@ -140,7 +140,7 @@ const reviewed=(pr,change=r=>r)=>{
  for(const seat of reviewers()) result=R.addReview(result,1,answerOf(seat),[]);
  saveRecord(change(result));
 };
-const note=(extra={})=>({key:'line-1',where:'price.py:1',breaks:'It loses a space.',happens:'Somebody prices a name with two spaces.',serious:false,...extra});
+const note=(extra={})=>({key:'line-1',where:'price.py:1',breaks:'It loses a space.',happens:'Somebody prices a name with two spaces.',serious:false,already:false,...extra});
 const mark=(kind,extra={})=>({mark:kind,reason:'It is meant to.',at:'2026-12-22T00:00:00Z',card:'',...extra});
 // The last round again, with one finding from the first reviewer.
 const answerOf=(seat,extra={})=>({name:seat.name,model:seat.model,executedModel:seat.model,kind:'full',covered:[],skipped:[],fits:true,fitsReason:'',...extra});
@@ -166,8 +166,9 @@ script.reply=(name,opts)=>{
  const {fault='',...said}=says(seat.name,opts.brief,again); // fault steers the T3 stand-in and is no part of the answer
  event('agent',{id:curRunId,name,thread,turn:curRunId+name,
   ...JSON.parse(command('python3',path.join(repoRoot,'tests/t3-workflows/land_backend.py'),seat.model,fault))});
- const fixes=[...opts.brief.matchAll(/^(\d+-[a-z0-9-]+-(?:\d+|fits)): /gm)].map(m=>m[1]);
- const keys=opts.brief.includes('This change was reviewed before')?fixes:R.lineKeys(record,principlesText);
+ const since=opts.brief.indexOf('This change was reviewed before');
+ const fixes=[...opts.brief.slice(since).matchAll(/^(\d+-[a-z0-9-]+-(?:\d+|fits)): /gm)].map(m=>m[1]);
+ const keys=since>=0?fixes:R.lineKeys(record,principlesText);
  return {findings:[],rows:keys.map(key=>({key,checked:'read it'})),fits:true,fitsReason:'',...said};
 };
 // change review, then the workflow it starts.
@@ -1057,7 +1058,7 @@ const small=['It is slow.','The name is odd.','A comment is stale.','The help is
 fs.rmSync(file('decision'),{force:true});
 says=()=>({findings:[...small.map(breaks=>note({breaks})),note({breaks:loss,serious:true})]});
 const seen=await review();
-assert.match(seen.sends[0].body,/: 1 findings to answer, 4 small ones that stop nothing\. .*change settle 7 and mark each one that is not small\.$/);
+assert.match(seen.sends[0].body,/: 1 findings to answer, 4 that stop nothing\. .*change settle 7 and mark each one that says NOT MARKED\. Repair the cause in every place where it does harm, not only the example\.$/);
 const id='1-'+first.name+'-5', list=cli('settle','7');
 for(const [i,breaks] of small.entries()) assert.match(list,new RegExp('1-'+first.name+'-'+(i+1)+' \\| no mark needed \\| .*'+breaks));
 assert.match(list,new RegExp(id+' \\| NOT MARKED \\| serious \\| .*'+loss));
@@ -1074,6 +1075,71 @@ assert(!fs.existsSync(file('decision')),'no owner card');
 await reject('',new RegExp('#7: '+id+' is marked fixed but not rechecked\\. '),[7],'',{change:()=>R.addMark(seen.record,id,mark('fixed'))});
 // Small ones alone stop nothing.
 assert.equal((await land('',[7],'',{change:withFinding()})).outcome,'merged');
+""")
+
+    def test_an_old_serious_fault_merges_and_the_coordinator_is_told(self):
+        self.journey(r"""
+fs.rmSync(file('decision'),{force:true});
+const old='Saving loses the last value.', fresh='It charges twice.', list=()=>cli('settle','7');
+says=name=>({findings:name===first.name?[note({breaks:old,serious:true,already:true}),note({breaks:fresh,serious:true})]:[]});
+const seen=await review();
+assert.match(seen.sends[0].body,/: 1 findings to answer, 1 that stop nothing\./);
+assert(seen.agents.every(({brief})=>brief.includes('or if the fault was there before this change and either the owner would notice it in normal use or an approved line promises to repair it')));
+assert(seen.agents.every(({brief})=>brief.includes('check with git -C '+JSON.stringify(projectPath)+' show '+base+':<path>')),'the brief names the version before the change');
+assert.match(list(),new RegExp('1-'+first.name+'-1 \\| no mark needed \\| serious, already so before \\| .*'+old));
+await reject('',new RegExp('#7: 1-'+first.name+'-2 is not marked\\. '),[7],'',{change:null});
+assert.match(cli('settle','7','1-'+first.name+'-2','declined','price.py:1 charges once.'),/is complete/);
+const merged=await land('',[7],'',{change:null});
+assert.equal(merged.outcome,'merged',JSON.stringify(merged));
+const [toCoordinator,toMain]=merged.sends.map(s=>s.body);
+assert(toCoordinator.endsWith('Faults from before this change. Give each one to somebody to repair:\n#7 (serious, already so before): '+old),toCoordinator);
+assert(toMain.includes(fresh)&&!toMain.includes(old),'the owner reads only what this change did');
+assert(!fs.existsSync(file('decision')),'no owner card');
+// Marking it by hand gives no advice to ask the owner, and the declined one is no fault of this change.
+const said=cli('settle','7','1-'+first.name+'-1','follow-up','The report owner takes it.');
+assert(!said.includes('--owner'),said);
+""")
+
+    def test_what_was_answered_is_told_to_every_reviewer_of_the_next_round(self):
+        self.journey(r"""
+process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=[first,second]);
+const told='Already answered on this change', id='1-'+first.name+'-1', left='1-'+first.name+'-2', fixed='1-'+first.name+'-3';
+says=name=>name===first.name?{findings:[note({serious:true}),note({breaks:'The name is odd.'}),note({breaks:'It is slow.',serious:true})]}:{};
+const one=await review();
+assert(one.agents.length>1&&one.agents.every(({brief})=>!brief.includes(told)),'nothing is answered in the first round');
+cli('settle','7',id,'declined','price.py:1 keeps the space.'); cli('settle','7',left,'follow-up','Rename it later.'); cli('settle','7',fixed,'fixed');
+data[7]=pin(commit('price-again',head,{'price.py':"print('a  b')\n"}));
+says=()=>({});
+const two=await review();
+assert.equal(two.agents.length,one.agents.length);
+for(const {brief} of two.agents){
+ const part=brief.slice(brief.indexOf(told),brief.indexOf('This change was reviewed before.'));
+ assert(part.includes(id+': price.py:1 It loses a space. Answer: declined, price.py:1 keeps the space.'),brief);
+ assert(part.includes(left+': price.py:1 The name is odd. Answer: follow-up, Rename it later.'),brief);
+ assert(!part.includes(fixed),'a repair is read again, not answered');
+}
+// No reviewer gave a row for an answered finding, and nobody has to answer it again.
+assert.match(two.sends[0].body,/: 0 findings to answer, 0 that stop nothing/);
+assert.match(cli('settle','7'),/is complete/);
+assert.equal((await land('',[7],'',{change:null})).outcome,'merged');
+""")
+
+    def test_a_reviewer_keeps_hearing_the_answer_to_its_own_doubt(self):
+        self.journey(r"""
+process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=[first,second]);
+const why='It misses line 2.', answer='Line 2 is in price.py:1.', next=(name,text)=>{data[7]=pin(commit(name,data[7].head.sha,{'price.py':text}));};
+says=name=>name===first.name?{fits:false,fitsReason:why}:{};
+await review();
+cli('settle','7',doubt(first),'declined',answer);
+next('price-two',"print('a  b')\n"); says=()=>({});
+const hears=seen=>seen.agents.filter(({name})=>name==='review-'+first.name).map(({brief})=>brief);
+const two=hears(await review());
+assert(two.length===1&&two[0].includes('The lead marked that declined ('+answer),two[0]);
+assert(!two[0].includes(doubt(first)+': '),'told once');
+// It now says that the work fits. In the third round it still knows.
+next('price-three',"print('a   b')\n");
+const three=hears(await review());
+assert(three.length===1&&three[0].includes(doubt(first)+': ')&&three[0].includes('Answer: declined, '+answer),three[0]);
 """)
 
     def test_a_declined_complaint_merges_and_the_coordinator_is_told_once(self):
@@ -1385,7 +1451,7 @@ const one=await review(7,{T3CODE_THREAD_ID:'lead-thread'});
 assert.equal(one.outcome,'incomplete',JSON.stringify(one));
 assert.deepEqual(one.agents.map(c=>c.name).sort(),['review-'+first.name,'review-'+second.name].sort());
 assert.equal(one.sends.length,1); assert.equal(one.sends[0].thread,'lead-thread');
-assert.match(one.sends[0].body,new RegExp('1 findings to answer, 0 small ones that stop nothing\\. Not finished: '+second.name+'\\. Another model ran for '+second.name+'\\. Run change review 7 again\\..*change settle 7 and mark each one that is not small'));
+assert.match(one.sends[0].body,new RegExp('1 findings to answer, 0 that stop nothing\\. Not finished: '+second.name+'\\. Another model ran for '+second.name+'\\. Run change review 7 again\\..*change settle 7 and mark each one that says NOT MARKED'));
 same([recordDir(7),path.join(recordDir(7),'1.json')].map(name=>fs.statSync(name).mode&0o777),[0o700,0o600]);
 assert(fs.readdirSync(recordDir(7)).every(name=>/^\d+\.json$/.test(name)),'no temporary file is left');
 const brief=one.agents[0].brief;
@@ -2285,7 +2351,7 @@ const id='1-'+first.name+'-1', made='The log is lost.';
 fs.rmSync(file('decision'),{force:true});
 says=()=>({findings:[note({breaks:made,happens:' ',serious:true}),note({serious:true})]});
 const result=await review();
-assert.equal(result.outcome,'reviewed'); assert.match(result.sends[0].body,/: 1 findings to answer, 0 small/);
+assert.equal(result.outcome,'reviewed'); assert.match(result.sends[0].body,/: 1 findings to answer, 0 that stop nothing/);
 same(result.record.findings.map(f=>[f.id,f.breaks]),[[id,note().breaks]]);
 const stored=fs.readdirSync(recordDir(7)).map(name=>JSON.parse(fs.readFileSync(path.join(recordDir(7),name)))).find(entry=>entry.type==='answer');
 same(stored.findings.map(f=>[f.breaks,f.happens]),[[made,' '],[note().breaks,note().happens]],'the raw answer is kept');
@@ -2317,6 +2383,9 @@ const {happens,...without}=note({serious:true});
 const {serious,...unsaid}=note();
 says=()=>({findings:[unsaid]});
 assert.equal((await review()).outcome,'incomplete','nor without saying whether it is serious');
+const {already,...unchecked}=note();
+says=()=>({findings:[unchecked]});
+assert.equal((await review()).outcome,'incomplete','nor without saying whether it was so before');
 says=()=>({findings:[without]});
 const one=await review();
 assert.equal(one.outcome,'incomplete'); assert.match(one.summary,new RegExp(first.name+' did not finish'));
@@ -2439,7 +2508,7 @@ fault='effort';
 const suffixed=await review(7,{T3CODE_THREAD_ID:'lead-thread'});
 assert.equal(suffixed.outcome,'reviewed');
 assert.equal(suffixed.record.rounds[0].reviewers[1].executedModel,second.model+'-xhigh');
-assert.match(suffixed.sends[0].body,/0 findings to answer, 0 small/); assert.doesNotMatch(suffixed.sends[0].body,/change settle/);
+assert.match(suffixed.sends[0].body,/0 findings to answer, 0 that stop nothing/); assert.doesNotMatch(suffixed.sends[0].body,/change settle/);
 """)
 
     def test_a_cancelled_or_refused_review_says_so(self):
@@ -2645,6 +2714,23 @@ same(all(add(named,b,{...found,key:'1-astra-1',breaks:'Not fixed.'})).slice(2),[
 same(all(add(later,b,found,{...found,key:'1-astra-1',breaks:'Not fixed.'},{...found,breaks:'New.'})).slice(1),[['2-nova-1',true],['2-nova-2',true],['2-nova-3',false]]);
 """)
 
+    def test_a_fault_that_was_already_there_holds_nothing_up(self):
+        self.check(r"""
+const old={...risk,already:true}, start=R.newRound(empty,at('a'));
+const one=R.addReview(start,1,done(a),[old]);
+same(open(one,'a','text',[a]),[]);
+same(R.addReview(one,1,done(a),[old]).findings.length,1,'a repeat adds nothing');
+// Somebody who says that this change did it still holds it up, and a card for the owner does too.
+same(open(R.addReview(one,1,done(a),[risk]),'a','text',[a]),['1-astra-2 is not marked']);
+same(open(R.addReview(one,1,done(b),[risk]),'a','text',[a,b]),['1-nova-1 is not marked']);
+same(R.needsAnswer(one.findings[0],mark('declined','because','card')),true);
+same(R.needsAnswer({...one.findings[0],key:'fits'}),true);
+// It can be left for a follow-up without asking the owner.
+same(R.leftOpen([R.addMark(one,'1-astra-1',mark('follow-up','AGENT-1'))]),['Faults from before this change. Give each one to somebody to repair:','#7 (serious, already so before): It loses a space. (AGENT-1)']);
+same(R.leftOpen([one],true),[]);
+same([{},{serious:true},{already:true},old].map(R.noted),['','serious','already so before','serious, already so before']);
+""")
+
     def test_only_an_empty_answer_to_when_it_occurs_drops_a_finding(self):
         self.check(r"""
 const rows=[{},{happens:''},{happens:' \n'},{happens:'Somebody saves twice.'}].map((extra,i)=>({...found,breaks:'Finding '+i+'.',serious:true,...extra}));
@@ -2761,7 +2847,7 @@ same(R.leftOpen(both),[
     def test_what_a_reviewer_is_told(self):
         self.check(r"""
 const {brief}=loadScenarioTs(path.join(wfDir,'review.ts'));
-const sent=(job={},hints=[],covers=[],examples)=>brief({repo:intent.repo,projectPath:'/a repo',pr:7},{head:'h1',bar:'shared',intent:{...intent,examples}},
+const sent=(job={},hints=[],covers=[],examples)=>brief({repo:intent.repo,projectPath:'/a repo',pr:7},{head:'h1',fork:'f1',bar:'shared',intent:{...intent,examples}},
  {seat:{...a,label:'Astra'},kind:'full',from:'f1',conflict:false,fixed:[],...job},['line-1','line-2','exclusion-1','principle-1','principle-2'],'/rules.md',hints,covers);
 const has=(text,...parts)=>{ for(const part of parts) assert(text.includes(part),part+' is missing in:\n'+text); };
 const lacks=(text,...parts)=>{ for(const part of parts) assert(!text.includes(part),part+' is in:\n'+text); };
@@ -2769,15 +2855,23 @@ const again='This change was reviewed before.', only='Judge only the fixes: this
 const claim='The author says this PR covers', hint='Look at price.py.', last='Last time you said it does not fit:';
 const fixed=[{id:'1-astra-1',...found,serious:true},{id:'1-astra-2',...found,where:'other:2',breaks:'It is slow.'}];
 const full=sent({},[hint]);
-has(full,'stop the main use, or if you cannot tell');
+has(full,'stop the main use, if you cannot tell, or if the fault was there before this change');
 has(full,'happens (what somebody does in normal use so that it occurs)','Empty means dropped','stand-ins','a thing we do not have','a reply nobody has seen');
 has(full,'Seat: Reviewer Astra','Bar: cartwmic/scratch = shared','#7 at h1.','git -C "/a repo" diff f1 h1','line-2: 2. Two.','exclusion-1: None.',
  'principle-1, principle-2: the numbered sections of /rules.md','what would break for a user','one for every key above','Hints from a small model. They may be wrong.\n'+hint);
 lacks(full,again,claim,last,'the ID of a listed finding');
 lacks(sent(),'Hints');
+has(full,'where (file:line, and every other place where the same cause does harm)','one finding for one cause',
+ 'already (true if the version before this change does just the same: check with git -C "/a repo" show f1:<path>.','False if an approved line promises to repair it');
+const answered=[{id:'1-nova-1',...found,mark:'declined',reason:'price.py:1 keeps it.'},{id:'1-nova-2',...found,breaks:'It is slow.',mark:'follow-up'}];
+for(const kind of ['full','fixes']){
+ has(sent({kind,answered}),'Already answered on this change, by the lead or the owner. Do not report one of these again, in other words either, unless its answer is wrong or this diff makes it so.',
+  '\n1-nova-1: price.py:1 It loses a space. Answer: declined, price.py:1 keeps it.\n1-nova-2: price.py:1 It is slow. Answer: follow-up\n');
+ lacks(sent({kind,answered:[]}),'Already answered');
+}
 const fixes=sent({kind:'fixes',fixed},[hint]);
 has(fixes,again+' '+only+' and the findings below, which the author marked fixed.','\n1-astra-1: price.py:1 It loses a space. (serious)\n1-astra-2: other:2 It is slow.\n',
- 'the ID of a listed finding','one for each finding ID listed here');
+ 'the ID of a listed finding','one for each finding the author marked fixed, with its ID as the key','say in breaks what the repair has to cover, not one more example');
 lacks(fixes,'Hints',hint,'one for every key above',whole);
 has(sent({kind:'fixes'}),again+' '+only+'.');
 const conflict=sent({kind:'fixes',fixed,conflict:true});
