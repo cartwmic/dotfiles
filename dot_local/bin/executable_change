@@ -232,7 +232,17 @@ async function settle() {
   console.log(open.length ? "Still open for " + last.head.slice(0, 9) + ": " + open.join("; ") : "The review of " + last.head.slice(0, 9) + " is complete.");
   return { repo, pr: record.pr, open: open.length, ...(id ? { finding: id, mark, reason, owner, trigger: !!record.findings.find(item => item.id === id).happens } : {}) };
 }
+const USAGE = `change intent [file] [--ask]          write a request, check it, and with --ask open the owner's card
+change brief <file>                   print what a builder needs
+change verify-intent <file>           check that an approved request is unchanged
+change closeout <file>                account for every line of a request
+change review <pr>                    start the review of a pull request
+change settle <pr> [<finding-id> fixed|declined|follow-up ["reason"] [--owner]]
+change replay <id>                    print what the log holds about one change
+land [--look | <pr> | --override <card-id>]`;
 function main() {
+  // Before anything reads the word as a file name: intent writes a new file under a name it does not find.
+  if ([command, arg].some(word => word === "--help" || word === "-h")) { console.log(USAGE); return { help: true }; }
   if (command === "land") return launch();
   if (command === "review") return review();
   if (command === "settle") return settle();
@@ -251,6 +261,7 @@ function main() {
   }
   const file = arg || "intent.json";
   if (command === "intent") {
+    if (file.startsWith("-")) throw Error("The file comes before the option: change intent <file> --ask");
     if (rest.length && (rest.length !== 1 || rest[0] !== "--ask")) throw Error("Use change intent [file] [--ask]");
     if (!fs.existsSync(file)) {
       write(file, { repo: "", source: "", lines: ["1. "], exclusions: [], plane: "Plane: ", design: "design: ", exceptions: [], examples: [""], recommendation: "", planRecord: "" });

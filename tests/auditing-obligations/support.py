@@ -24,7 +24,10 @@ sys.dont_write_bytecode = True
 atexit.register(shutil.rmtree, SCRATCH, True)
 
 SKILL = Path(__file__).resolve().parents[2] / "dot_local/share/agent-harness/canonical/skills/auditing-obligations"
-SCRIPTS = SKILL / "scripts"
+# The scripts under the names they are installed with. standing.py is a template: its markers stand in comments, so the file as it is runs as the personal copy does.
+SCRIPTS = Path(shutil.copytree(SKILL / "scripts", os.path.join(SCRATCH, SKILL.name, "scripts"), ignore=shutil.ignore_patterns("__pycache__")))
+for _path in SCRIPTS.glob("*.tmpl"):
+    _path.rename(_path.with_suffix(""))
 
 
 def source(name):

@@ -36,7 +36,7 @@ Reading files. Leads and the coordinator delegate wide searches and long reads b
 Advisor tool. If you have it, call it once per session, early, before you commit to an approach. This replaces the tool's own advice to call it again before declaring done. Call it a second time only when you are stuck or changing approach. A helper (a sub-agent started with the Agent tool) never calls it.
 
 <!-- rule global-waiting tier=4 target=3 -->
-Waiting. Wait for CI with `gh run watch <id> --exit-status --interval 60` (the default 3 s poll costs ~3,300 API calls an hour) and for long jobs with `run-and-wake`. Never poll by hand in a loop.
+Waiting. Wait for CI with `gh run watch <id> --exit-status --interval 60` (the default 3 s poll costs ~3,300 API calls an hour) and for long jobs with `run-and-wake`. Never poll by hand in a loop. Never wait with `read -t` on `/dev/zero`: in zsh it never times out and fills the memory.
 
 <!-- rule global-parallel tier=4 -->
 Parallel work. Keep adding safe parallel work until a measured limit stops it. Name the limit and its number, then fix it if the fix is cheap, or accept it and say why. A pause names what ends it, and whoever ordered it lifts it.

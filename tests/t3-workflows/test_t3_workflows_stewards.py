@@ -389,7 +389,7 @@ console.log(JSON.stringify({ ok: true }));
 """
 
 
-# steward-obligations (the daily dropped-asks audit): pinned to omarchy, a model-free check from the skill's standing.py, findings to the Coordinator thread as one message and no card.
+# steward-obligations (the dropped-asks audit, every 8 hours): pinned to omarchy, a model-free check from the skill's standing.py, findings to the Coordinator thread as one message and no card.
 OBLIGATIONS = r"""
 runScenario(async () => {
 process.env.STEWARD_HOSTNAME = 'omarchy';
@@ -574,7 +574,7 @@ if (!sentText().includes('Findings: 1 (1 reason not known; 1 DROPPED)') || !sent
   const said = (id, words, since, from = id) => `\n\n${id} ${words}, DROPPED since ${since}: target ${from}\nasked: words ${from}\nfound: found ${from}`;
   same(sentText(), `${many(4)}Findings: 4 (1 changed, 1 re-sent, 1 redelivered, 1 new; 4 DROPPED). Not read: 0. Every open finding: ${ledgerFile}`
     + said('CHANGED', 'changed', '2030-01-03') + said('OLD', 're-sent', '2029-12-31') + said('UNCONFIRMED', 'redelivered', '2030-01-02') + said('F20300103-1', 'new', '2030-01-03', 'O1'), 'what the real settle marked, each with its reason');
-  same(waiting(), [], 'the real ack cleared what the real settle marked');
+  same(waiting(), [], 'the real ack cleared what the real settle marked');  // -3: the reports above gave -1 and -2 on the same day
   script.reply = () => 'SETTLED';
 }
 // a very long report is sent whole. The rows alone are over the 8 MB at which the output of other commands is cut off
@@ -1334,7 +1334,7 @@ class T3WorkflowsTests(unittest.TestCase):
         data = run_harness("stewards", STEWARDS)
         self.assertEqual(data["names"], sorted((*EXPECTED_STEWARDS, *OMARCHY_STEWARDS, *LINK_RENEW, "watchdog-hourly")))
         for name, trigger in {**EXPECTED_STEWARDS, **OMARCHY_STEWARDS}.items():
-            self.assertEqual(data["triggers"][name], [trigger], name)
+            self.assertEqual(data["triggers"][name], trigger if isinstance(trigger, list) else [trigger], name)
         self.assertEqual(data["triggers"]["watchdog-hourly"], [{"kind": "every", "i": "10 minutes"}])
 
     def test_a_steward_saves_its_thread_when_the_thread_exists_even_if_the_first_turn_fails(self):
@@ -1419,7 +1419,7 @@ class T3WorkflowsTests(unittest.TestCase):
         self.assertEqual(text.count('    approved_by: michael\n    approved_at: "2026-12-02"\n'), 2)
         # the watchdog was approved hourly on 2026-12-02 and Michael changed it to every 10 minutes on 2026-12-06
         self.assertIn('    schedule: "every 10 minutes"\n    enabled: true\n    hosts: [omarchy, agent-host]\n    approved_by: michael\n    approved_at: "2026-12-06"\n', re.search(r"^  watchdog-hourly:\n((?:    .*\n)+)", text, re.M).group(1))
-        self.assertEqual(text.count("Phase 4 Intent, shartifacts ca78dc4c37b773e42e416476"), len(EXPECTED_SCHEDULED) - 4 - 1 - 1)   # minus 1 each: steward-obligations was approved on 2026-12-08, and coordinator-clear came with ask 1515, not the Phase 4 Intent
+        self.assertEqual(text.count("Phase 4 Intent, shartifacts ca78dc4c37b773e42e416476"), len(EXPECTED_SCHEDULED) - 4 - 1 - 1)   # minus 1 each: steward-obligations was approved on its own (every 8 hours since 2026-12-24), and coordinator-clear came with ask 1515, not the Phase 4 Intent
         # coordinator-clear (S5): every 12 hours, omarchy only, approved by Michael on ask 1515 (2026-12-09); on when the PR is applied
         clear = re.search(r"^  coordinator-clear:\n((?:    .*\n)+)", text, re.M).group(1)
         self.assertTrue(clear.startswith('    kind: t3-workflow\n    schedule: "every 12 hours (daily 03:00, 15:00 America/Los_Angeles)"\n    enabled: true\n    hosts: [omarchy]\n    approved_by: "michael (ask 1515, reliability design)"\n    approved_at: "2026-12-09"\n'), clear)
@@ -1429,7 +1429,7 @@ class T3WorkflowsTests(unittest.TestCase):
             self.assertIn("    hosts: [agent-host]\n", entry, name)
         for name in OMARCHY_STEWARDS:   # pinned to omarchy: the T3 database, the session records and the logs are there
             self.assertIn("    hosts: [omarchy]\n", blocks[name], name)
-        self.assertTrue(blocks["steward-obligations"].startswith('    kind: t3-workflow\n    schedule: "daily 04:00"\n    enabled: true\n    hosts: [omarchy]\n    approved_by: michael\n    approved_at: "2026-12-08"\n'))
+        self.assertTrue(blocks["steward-obligations"].startswith('    kind: t3-workflow\n    schedule: "every 8 hours (daily 04:00, 12:00, 20:00 America/Los_Angeles)"\n    enabled: true\n    hosts: [omarchy]\n    approved_by: michael\n    approved_at: "2026-12-24"\n'))
         self.assertIn("    hosts: [omarchy, agent-host]\n", re.search(r"^  watchdog-hourly:\n((?:    .*\n)+)", text, re.M).group(1))
         entry = re.search(r"^  steward-token-efficiency:\n((?:    .*\n)+)", text, re.M).group(1)
         self.assertIn('    schedule: "daily 08:00"\n    enabled: false\n    hosts: [agent-host]\n    approved_by: michael\n    approved_at: "2026-12-03"\n', entry)

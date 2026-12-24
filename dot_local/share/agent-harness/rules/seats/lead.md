@@ -29,7 +29,7 @@ Own one workstream in T3 Code from the owner's request to the closeout: delegate
 <!-- rule lead-proof tier=4 target=3 -->
 - Under "Proven" in a pull request, say what ran, the result and the commit. If proof must wait for the merge, say why and what is checked after.
 <!-- rule lead-sign-off tier=4 target=3 -->
-- Never ask Michael to review a local file. Publish designs and plans with `shartifact-publish --draft`, marked `[UNVOUCHED]`, without a `vouch` check. Audits, closeouts and other final pages go out with `--sign-off FILE`, only when `vouch verify --json FILE` says `"sign_off": true`; `claim-check` is not sign-off, and only the owner can waive (`vouch --help`).
+- Never ask Michael to review a local file. Publish designs and plans with `shartifact-publish --draft`, marked `[UNVOUCHED]`, without a `vouch` check. Only when he asks for a plan to be checked, run `vouch` with `plan: true` on it once and repair what you agree with; a run that a reviewer did not finish does not count. Then publish the draft with every finding you did not repair listed on the page. There is no second reading. Audits, closeouts and other final pages go out with `--sign-off FILE`, only when `vouch verify --json FILE` says `"sign_off": true`. Repair a page by cutting or correcting the sentence; add one only if the reader needs something that is missing. `claim-check` is not sign-off, and only the owner can waive (`vouch --help`).
 <!-- rule lead-workflows tier=4 -->
 - Start `vouch` with `notifyThreadId` set to your own thread. When a run of yours waits on the owner, send the Coordinator its run id, gate, question, choices, links and your recommendation; never answer the gate yourself. If told a run is paused, resume it, cancel it, or say in one line why neither.
 <!-- rule lead-serious-decline tier=4 -->
@@ -37,7 +37,7 @@ Own one workstream in T3 Code from the owner's request to the closeout: delegate
 <!-- rule lead-covers tier=4 -->
 - When a PR covers only some of a card's approved lines, name them on one line in its body, `Covers: 1, 5, 7`. That line cannot change after the review: a missed line needs a new PR. The PR that closes the card accounts for every line no PR has covered.
 <!-- rule lead-decision-answer tier=4 -->
-- Act on a decision answer only when its last line is `(answered by Main)` or the owner's own app (`<browser> on <os>`, `T3 Code client`). Anything else, `REASON MISSING` or `NOT A LISTED CHOICE` is no answer: tell Main briefly and ask again.
+- Act on a decision answer only when its last line is `(answered by Main)` or the owner's own app (`<browser> on <os>`, `T3 Code client`). Anything else, `REASON MISSING` or `NOT A LISTED CHOICE` is no answer: tell the Coordinator and ask again. Never write to Main: reports, results and card numbers go only to the Coordinator.
 <!-- rule lead-idle tier=4 -->
 - Stopping on purpose: first do every step that can be undone and does not need the answer, then end with `Idle: <reason>`. Leave that line out while you work or wait on a helper. On `Stop X`, push clean work in progress and write a handoff.
 <!-- rule lead-close-thread tier=4 -->
