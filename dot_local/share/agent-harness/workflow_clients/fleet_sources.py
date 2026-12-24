@@ -40,6 +40,7 @@ ROUTINE_OUTCOMES = frozenset({
     # The relay had not answered in time. The watchdog settles the notice later: a lost one then gets its own row, which is shown.
     "relay-queued-timeout",
 })
+ALERT_DETAIL_MAX = 240  # characters of a row's text that an alert shows
 EMPTY_STATE = ["# Coordinator State", "None."]  # STATE.md with nothing to say: these two lines and no others
 
 
@@ -273,7 +274,7 @@ def may_hold_alert(line):
 
 
 def parse_workflow_alerts(lines, cutoff=None, until=None):
-    """The watchdog and steward rows in the window whose outcome is not routine, newest first."""
+    """The watchdog and steward rows in the window whose outcome is not routine, newest first. A detail is cut to ALERT_DETAIL_MAX: a `flagged` row holds a whole report."""
     alerts = []
     for line in lines:
         if not isinstance(line, str) or not may_hold_alert(line):
@@ -299,7 +300,7 @@ def parse_workflow_alerts(lines, cutoff=None, until=None):
             "workflow": workflow,
             "action": str(row.get("action") or row.get("stage") or ""),
             "outcome": outcome,
-            "detail": " ".join(str(row.get("detail") or row.get("reason") or row.get("summary") or "").split()),
+            "detail": " ".join(str(row.get("detail") or row.get("reason") or row.get("summary") or "").split())[:ALERT_DETAIL_MAX],
         })
     alerts.sort(key=lambda r: r["dt"], reverse=True)
     return alerts
