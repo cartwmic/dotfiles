@@ -3,7 +3,6 @@
 
     dotfiles-apply [--contains SHA] [--whole-commit] [--dry-run] [--allow-open-run RUN_ID ...] [PATH ...]
     dotfiles-apply --kept-commit [--take-source PATH ...] [--dry-run] [--allow-open-run RUN_ID ...]
-    dotfiles-apply --wait-installed PR
 
 The rule is "deploy only a commit `ci-main-status --tip` approves". This is the one command every actor calls to follow it: a builder or lead
 after a merge, and (in a later change) the container start script. A bare `chezmoi apply` follows nothing.
@@ -35,11 +34,6 @@ after a merge, and (in a later change) the container start script. A bare `chezm
      runs when it changed; one that runs on every apply cannot be left with --whole-commit, and naming it is wrong usage.
   4. It checks again and exits 1 unless nothing it was asked to apply is still pending.
 
---wait-installed applies nothing. It ends with exit 0 as soon as this machine has a pull request of this repository. Under run-and-wake it wakes a T3 thread, and no model runs meanwhile:
-`run-and-wake -- dotfiles-apply --wait-installed 2549`. The pull request is installed when the newest run in the log below that ended well holds its merge and left (`left`) no path that the merge
-changes and that is still pending. A script that runs on every apply is never pending, so it does not count. It reads the log every minute, and asks GitHub every five minutes until the pull request is merged. It has no end
-of its own. Exit 1: the pull request was closed.
-
 --dry-run asks the gate and says what it would do, and moves and applies nothing.
 
 After a run that ended well, the agent host is made to take the same commit, by `agent-host-sync follow` in a process of its own: this command does not wait for it and
@@ -62,7 +56,7 @@ A stop file holds a run: while ~/.local/state/dotfiles-apply/stop exists (its te
 Create it to hold an apply that a tool is about to make; remove it to let runs go on.
 With --kept-commit a T3 update on this host holds the run the same way, at the same moments.
 
-Every run, a refused one too, appends one JSON line to ~/.local/state/dotfiles-apply/log.jsonl: ts, duration_ms, action "apply" ("wait-installed" for a wait, whose outcomes are installed and closed), outcome, exit,
+Every run, a refused one too, appends one JSON line to ~/.local/state/dotfiles-apply/log.jsonl: ts, duration_ms, action "apply", outcome, exit,
 asked (the sha it was given or the checkout's base), commit (the tested commit), run (the CI run that tested it, "kgate receipts of #N, #M" for a curated apply, or "--kept-commit"), curated, prs, paths (what was applied), scripts (what a script said that this run started for a named or current file), requested (the paths named),
 left (the paths --leave-pending named), open_runs (the ids of the open runs it stopped on), allowed_runs (the ids of open runs overridden with --allow-open-run),
 whole, dry_run, caller (the T3, Codex or Claude session id when the environment gives one) and reason. Outcomes: applied, nothing-to-do (no file to apply; `scripts` says when a script still did something), dry-run; wrong usage: usage (exit 2);
@@ -77,10 +71,8 @@ import json
 import os
 import re
 import shlex
-import shutil
 import subprocess
 import sys
-import tempfile
 import time
 
 INSTALL_STEP = ".install-password-manager.sh"
@@ -94,8 +86,6 @@ GATE_LINE = re.compile(r"GREEN\s+(?P<run>.+?) passed on \S+, which contains \S+;
 CALLER_VARIABLES = (("t3", "T3CODE_THREAD_ID"), ("codex", "CODEX_THREAD_ID"), ("claude", "CLAUDE_CODE_SESSION_ID"))
 OPEN_RUN_WORKFLOWS = ("change", "merge-gate", "vouch")   # the runs a change to a workflow file must not break: their saved steps may not load under new workflow code
 OPEN_RUN_STATUSES = ("running", "waiting", "paused")
-REPO = "cartwmic/dotfiles"
-READ_LOG_S, ASK_GITHUB_S = 60, 300   # --wait-installed
 WORKFLOW_SOURCE = "dot_t3/workflows/"   # where the workflow files sit in the source checkout
 
 
@@ -543,67 +533,6 @@ def apply(args, record, home, source, argv):
     return 0
 
 
-def last_installed():
-    """The log line of the newest run that ended well, or None."""
-    try:
-        with open(os.path.join(state_dir(), "log.jsonl"), encoding="utf-8") as handle:
-            rows = [json.loads(line) for line in handle if line.strip()]
-    except FileNotFoundError:
-        return None
-    return next((row for row in reversed(rows) if row["action"] == "apply" and row["outcome"] in ("applied", "nothing-to-do")), None)
-
-
-def merged_as(number):
-    """The commit that a pull request merged as, or None while it is open or GitHub does not answer. Stops when it was closed."""
-    try:
-        got = subprocess.run(["gh", "pr", "view", number, "--repo", REPO, "--json", "state,mergeCommit"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
-        found = json.loads(got.stdout)
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        return None
-    if found["state"] == "CLOSED":
-        raise Stop("closed", "pull request #%s was closed and not merged, so it will not be installed." % number)
-    return (found["mergeCommit"] or {}).get("oid")
-
-
-def still_out(row):
-    """The paths that are pending now and that the run in this log line left; a run may leave a path that is current."""
-    home = os.path.expanduser("~")
-    left = [normalize(path, home) + os.sep for path in row["left"]]
-    return [path for _, path in pending() if (path + os.sep).startswith(tuple(left))] if left else []
-
-
-def changed_by(commit, paths, source):
-    """Those of these paths that the merge `commit` changes: chezmoi makes them from the repository as it was before the merge and after it, in one folder, so a
-    changed template, data file or script that a path is made from counts too. A path that chezmoi cannot make counts as changed."""
-    made = []
-    with tempfile.TemporaryDirectory() as base:
-        repo, tar = os.path.join(base, "source"), os.path.join(base, "tar")
-        for tree in (commit + "^1", commit):
-            shutil.rmtree(repo, ignore_errors=True)   # the same folder for both: some paths hold the folder they were made in
-            git(source, "archive", "--prefix=source/", "-o", tar, tree)
-            shutil.unpack_archive(tar, base, "tar", filter="data")
-            made.append([chezmoi("--source", repo, "dump", "--format", "json", path, check=False) for path in paths])
-    return {path for path, before, after in zip(paths, *made) if before.returncode or after.returncode or before.stdout != after.stdout}
-
-
-def wait_installed(number, source, record, clock=time.monotonic, sleep=time.sleep):
-    """Return 0 once the pull request is installed here; stop when it was closed."""
-    commit, seen, changed, ask_at = None, None, None, clock()
-    while True:
-        if not commit and clock() >= ask_at:
-            commit, ask_at = merged_as(number), clock() + ASK_GITHUB_S
-        row = last_installed() if commit else None
-        if row and git(source, "merge-base", "--is-ancestor", commit, row["commit"], check=False).returncode == 0:
-            out = still_out(row)
-            if out and row != seen:
-                seen, changed = row, changed_by(commit, out, source)
-            if not out or changed.isdisjoint(out):
-                record.update(outcome="installed", commit=row["commit"])
-                print("dotfiles-apply: #%s is installed here, with commit %s at %s" % (number, row["commit"][:12], row["ts"]))
-                return 0
-        sleep(READ_LOG_S)
-
-
 def follow_agent_host():
     """Start `agent-host-sync follow` as a unit of its own; it reads this run in the log. This command may run inside an agent's session, whose processes end with it. The unit is not waited for."""
     follower = os.path.expanduser("~/.local/bin/agent-host-sync")
@@ -687,7 +616,6 @@ def main(argv):
     parser.add_argument("--take-source", action="append", default=[], metavar="PATH", help="with --kept-commit: a path edited here by hand; save that copy and take ours (repeatable)")
     parser.add_argument("--allow-open-run", action="append", default=[], metavar="RUN_ID",
                         help="go ahead with a workflow-file change although this open change, merge-gate or vouch run is open (repeatable: one per run; the stop names the ids)")
-    parser.add_argument("--wait-installed", metavar="PR", help="apply nothing: end once this pull request is installed here")
     parser.add_argument("paths", nargs="*", metavar="PATH", help="destination paths to apply (default: the whole commit)")
     started = time.time()
     record = {"ts": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "action": "apply", "asked": None, "commit": None, "run": None,
@@ -698,10 +626,6 @@ def main(argv):
             args = parser.parse_args(argv)
         except SystemExit:  # --help: argparse prints it and exits 0, and that is no run
             return 0
-        if args.wait_installed is not None:
-            record.update(action="wait-installed", asked=args.wait_installed, dry_run=False)
-            if argv not in (["--wait-installed", args.wait_installed], ["--wait-installed=" + args.wait_installed]) or not re.fullmatch(r"#?\d{1,6}", args.wait_installed):
-                raise Usage("--wait-installed takes one pull request number, and nothing else")
         if args.kept_commit:
             if args.contains or args.paths:
                 raise Usage("--kept-commit takes the kept commit whole: no --contains and no PATH")
@@ -715,7 +639,7 @@ def main(argv):
             raise Usage("--allow-open-run takes a run id, not an empty value")
         args.allow_open_run = [run_id.strip() for run_id in args.allow_open_run]
         home, source = check_profile()
-        code = wait_installed(args.wait_installed.lstrip("#"), source, record) if args.wait_installed is not None else apply(args, record, home, source, argv)
+        code = apply(args, record, home, source, argv)
     except Usage as usage:
         record.update(outcome="usage", reason=str(usage)[:300])
         print("dotfiles-apply: wrong usage: %s (see --help)" % usage, file=sys.stderr)
@@ -735,7 +659,7 @@ def main(argv):
     for key in ("curated_used", "curated_refused_pr"):
         record.pop(key, None)
     write_record(record)
-    if code == 0 and record["action"] == "apply" and not record["dry_run"]:
+    if code == 0 and not record["dry_run"]:
         follow_agent_host()
     return code
 

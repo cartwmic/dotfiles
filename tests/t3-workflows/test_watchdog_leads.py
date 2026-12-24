@@ -48,8 +48,8 @@ def scenario(name, body):
 
 
 class Examples(unittest.TestCase):
-    def test_a_lead_that_waits_for_an_install_is_left_alone_until_the_wait_ends(self):
-        scenario("lead-install", r"""
+    def test_a_lead_with_a_job_that_will_wake_it_is_left_alone_until_the_job_ends(self):
+        scenario("lead-job", r"""
 await begin();
 chats = {one: lead()};
 const jobs = path.join(opsDir, '../run-and-wake/log.jsonl');

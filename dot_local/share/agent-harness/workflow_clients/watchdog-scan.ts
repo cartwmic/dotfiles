@@ -1106,7 +1106,7 @@ async function scanLeads(now: number, dbPath: string, sqliteBin: string, alerted
   return due.tell;
 }
 
-const LEAD_REMINDER = "Watchdog: you stopped with an open chat, and nothing will wake you: no watched pull request, open card, running helper, timer or running job. If you wait for something, look whether it is already done and set an alarm for it if not (`watch_pull_request`, `schedule_task`, `run-and-wake -- dotfiles-apply --wait-installed PR`); if you owe nothing, settle this thread.";
+const LEAD_REMINDER = "Watchdog: you stopped with an open chat, and nothing will wake you: no watched pull request, open card, running helper, timer or running job. If you wait for something, look whether it is already done and set an alarm for it if not (`watch_pull_request`, or a one-off `schedule_task`); if you owe nothing, settle this thread.";
 
 // One reminder for each. The marker is the same for the same stop, so one that T3 took without saying so is found in T3's record at the next scan, and is not sent twice.
 async function remindLeads(now: number, leads: readonly LeadStop[]): Promise<number> {
