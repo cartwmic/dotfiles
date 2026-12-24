@@ -3,8 +3,8 @@
 
     t3_pin_check.py [--open-prs [--dry-run]] [--notify] [--dotfiles-source DIR] [--steward-repo DIR]
 
-T3 refuses a link between two T3s of different versions ("The linked environment's answer did not match this version"). Three places
-name a T3 release, and they must be the same:
+Linked machines run one release, because that is the pair that has been tried (what a link between two versions does:
+docs/container-mode.md, "T3 version"). Three places name a T3 release, and they must be the same:
 
   host       `t3 --version` on this machine (omarchy); T3 updates it, nothing here pins it
   dotfiles   [t3Pin] in .chezmoidata.toml on origin/main: the pods' T3 (install_t3.sh), a version and a sha256 for each CPU
@@ -404,7 +404,7 @@ BUMP_DECISIONS = "#3685"  # the decision that has the checker open these PRs
 
 def open_dotfiles_pr(source, slug, host, pin, sums, dry_run=False):
     title = "t3 pin: %s" % host
-    body = ("## What changes\n\nMoves `[t3Pin]` (and `[t3PinNext]` when it is older) from %s to %s, so the agent pods run the same T3 as the host (T3 refuses a link between two versions). "
+    body = ("## What changes\n\nMoves `[t3Pin]` (and `[t3PinNext]` when it is older) from %s to %s, so the agent pods run the same T3 as the host. "
             "Made by `t3_pin_check.py --open-prs`; it does not merge.\n\n"
             "## Why\n\nThe agent pods and the host must run one T3 release. The budget-steward image pin moves in a matching PR in that repo.\n\n"
             "## How it was checked\n\nThe sha256s are the linux lines of the release's `SHA256SUMS` (%s), not a copy by hand. The install checks the archive against them, "
@@ -427,7 +427,7 @@ def open_dotfiles_pr(source, slug, host, pin, sums, dry_run=False):
 
 def open_steward_pr(repo, api, token, host, pin, sums, dry_run=False):
     title = "t3 pin: %s" % host
-    body = ("## What changes\n\nMoves the T3 pin in the image from %s to %s, so the pod's T3 matches the host's (T3 refuses a link between two versions). "
+    body = ("## What changes\n\nMoves the T3 pin in the image from %s to %s, so the pod's T3 matches the host's. "
             "Made by dotfiles' `t3_pin_check.py --open-prs`; it does not merge. A matching PR bumps `[t3Pin]` in dotfiles.\n\n"
             "## Why\n\nThe agent pods and the host must run one T3 release.\n\n"
             "## How it was checked\n\nThe sha256s are the linux lines of the release's `SHA256SUMS` (%s), not a copy by hand. The image build checks the archive against them, "

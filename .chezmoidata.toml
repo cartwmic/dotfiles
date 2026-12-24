@@ -23,8 +23,8 @@ version = "1.64.1"
 build = "1248"
 
 # The T3 release that container mode (the agent host pods) installs: `05_container_tools.sh` passes it to install_t3.sh, which reinstalls when
-# `t3 --version` differs. T3 refuses a link between two T3s whose versions differ, so keep it equal to the T3 on the machine that links to the pods
-# (omarchy's `t3 --version`) and to the pin in the budget-steward Dockerfile. sha256: the linux lines of
+# `t3 --version` differs. Keep it equal to the T3 on the machine that links to the pods (omarchy's `t3 --version`), so both sides run one tested pair (what a
+# link between two versions does: docs/container-mode.md, "T3 version"), and to the pin in the budget-steward Dockerfile. sha256: the linux lines of
 # https://github.com/pingdotgg/t3code/releases/download/v<version>/SHA256SUMS. Changing any value reruns script 05 on the next pod start; a wrong
 # sha256 fails that apply, and the pod does not start. Host installs (script 74) ignore this table.
 # A pod whose local chezmoi data sets `container.t3Next: true` installs [t3PinNext] instead, so one pod can move to a new build ahead of the others;
