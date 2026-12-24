@@ -170,11 +170,12 @@ its request has one, the same holds.
    from T3's own record.
    The brief says that it is complete, and that a reviewer may open whatever
    else helps. It ends with the text of the design principles and of the diff, so
-   nobody has to fetch them in pieces. A diff over 120,000 characters is not in
-   it: the reviewer reads that one with git. Files that `.gitattributes` marks
-   `linguist-generated` are named in the brief and their text is left out.
-   When a reviewer reports a serious finding of this change while another one still
-   reads, the lead's thread hears of it at once, one time in each run. The lead can
+   nobody has to fetch them in pieces. T3 takes 120,000 characters in a message:
+   when the brief would come near that, or the diff is not UTF-8, the diff is
+   not in it and the reviewer reads it with git. Files that `.gitattributes` on
+   main marks `linguist-generated` are always named and their text is left out.
+   When the record gets a serious finding of this change from one reviewer while
+   another one still reads, the lead's thread hears of it at once, one time in each run. The lead can
    start the repair. Marks wait for the end of the review.
 3. The record is a folder, `coordinator/reviews/<owner>-<repo>-<pr>/` in the
    state directory. Each opened round, each answer and each mark is a file of

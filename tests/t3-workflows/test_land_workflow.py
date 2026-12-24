@@ -1087,25 +1087,63 @@ const [one,end,...rest]=await bodies(note({serious:true}),note({breaks:'It is sl
 assert.match(one,early); assert(one.startsWith(repo+'#7: '+first.name)); assert.match(end,/ended: reviewed/); same(rest,[]);
 // Not for a small one, one that was there before, one that never happens, or when nobody else reads.
 data[7]=pin(commit('again',head,{'price.py':"print('a  b')\n"}));
-assert.equal((await bodies(note(),note({serious:true,already:true}),note({serious:true,happens:''}))).length,1);
+assert.equal((await bodies(note({breaks:'It is odd.'}),note({serious:true,already:true}),note({serious:true,happens:''}))).length,1);
 process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=[first]);
 data[7]=pin(commit('and-again',head,{'price.py':"print('a   b')\n"}));
 assert.equal((await bodies(note({serious:true}))).length,1);
 """)
 
+    def test_the_lead_reads_the_fault_while_another_reviewer_hangs(self):
+        self.journey(r"""
+process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=[first,second]);
+says=name=>({findings:name===first.name?[note({serious:true})]:[]});
+const early=()=>threadSends().filter(({body})=>/found 1 serious so far/.test(body)).length===1;
+let settled=''; const answer=script.reply; script.together=true;
+script.reply=(name,opts)=>{
+ if(name!=='review-'+second.name) return answer(name,opts);
+ // This one answers only after the lead was told and has read the fault.
+ let watch; const told=new Promise(done=>{ const look=()=>{ if(early()) done(); }; watch=fs.watch(path.dirname(t3SendLog),look); look(); });
+ return told.then(()=>{ watch.close(); settled=cli('settle','7'); return answer(name,opts); });
+};
+const seen=await review(7,{T3CODE_THREAD_ID:'lead-thread'});
+assert.equal(seen.outcome,'reviewed'); assert(settled.includes('1-'+first.name+'-1 | NOT MARKED'),settled); assert.equal(seen.sends.length,2);
+""")
+
+    def test_the_lead_hears_early_of_a_misfit_a_second_answer_and_a_repair_that_failed(self):
+        self.journey(r"""
+process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=[first,second]);
+let n=0;
+const early=async answers=>{ says=(name,brief,again)=>name===first.name?answers(again):{};
+ data[7]=pin(commit('price-'+(++n),data[7].head.sha,{'price.py':"print('a"+' '.repeat(n+1)+"b')\n"}));
+ const {sends}=await review(7,{T3CODE_THREAD_ID:'lead-thread'}); return sends.filter(({body})=>/found 1 serious so far/.test(body)).length; };
+assert.equal(await early(()=>({fits:false,fitsReason:'It misses line 2.'})),1);
+cli('settle','7',doubt(first),'declined','Line 2 is in price.py:1.');
+assert.equal(await early(()=>({findings:[note({serious:true})]})),1);
+cli('settle','7','2-'+first.name+'-1','fixed','Repaired.');
+assert.equal(await early(()=>({findings:[note({key:'2-'+first.name+'-1',breaks:'It is still so.',serious:false})]})),1);
+fs.rmSync(recordDir(7),{recursive:true});
+assert.equal(await early(again=>again?{findings:[note({serious:true})]}:{rows:[]}),1);
+""")
+
     def test_the_diff_and_the_principles_come_with_the_brief(self):
         self.journey(r"""
-const start='=== The diff.', left='leaves out these generated files';
-fs.writeFileSync(path.join(projectPath,'.gitattributes'),'record.jsonl linguist-generated\n');
+const start='=== The diff.', left='Generated files in this change, not part of the text at the end. You can still read them: record.jsonl';
+const only=async()=>{ fs.rmSync(recordDir(7),{recursive:true,force:true}); return (await review()).agents[0].brief; };
+// Main says which files are generated. The branch and the folder do not have it.
+data.base=commit('main-marks',base,{'.gitattributes':'record.jsonl linguist-generated\n'}); git('switch','-q','price');
 data[7]=pin(commit('with-record',head,{'record.jsonl':'a long record\n'}));
-const [{brief}]=(await review()).agents;
+const brief=await only();
 assert(brief.includes(principlesText)); assert(brief.includes('(its text is at the end)'));
-assert(brief.slice(brief.indexOf(start)).includes("price.py")); assert(!brief.includes('a long record')); assert(brief.includes(left+', which you can still read: record.jsonl'));
-// Too long: the brief names the command and leaves the reading to the reviewer.
-data[7]=pin(commit('long',head,{'long.txt':'word '.repeat(30000)}));
-fs.rmSync(recordDir(7),{recursive:true});
-const [big]=(await review()).agents;
-assert(!big.brief.includes(start)); assert(!big.brief.includes(left)); assert(big.brief.includes(principlesText)); assert(big.brief.includes('The diff: git -C '));
+assert(brief.slice(brief.indexOf(start)).includes("price.py")); assert(!brief.includes('a long record')); assert(brief.includes(left));
+// The whole comes near T3's limit for a message: the reviewer reads the diff itself.
+for(const words of [21000,30000]){
+ data[7]=pin(commit('long-'+words,head,{'record.jsonl':'a long record\n','long.txt':'word '.repeat(words)}));
+ const big=await only();
+ assert(big.length<110000,String(big.length)); assert(!big.includes(start)); assert(big.includes(left)); assert(big.includes(principlesText)); assert(big.includes('The diff: git -C '));
+}
+data[7]=pin(commit('old-letters',head,{'old.txt':Buffer.from([0x93,0x61,0x94,10])}));
+const old=await only();
+assert(!old.includes(start)); assert(old.includes(principlesText)); assert(old.includes('The diff: git -C '));
 """)
 
     def test_an_old_serious_fault_merges_and_the_coordinator_is_told(self):
