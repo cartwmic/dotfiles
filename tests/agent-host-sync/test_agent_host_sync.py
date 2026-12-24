@@ -88,7 +88,7 @@ class World(unittest.TestCase):
             (cls.w / "bin" / name).chmod(0o755)
         subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(cls.w / "remote.git")], check=True)
         subprocess.run(["git", "clone", "-q", str(cls.w / "remote.git"), str(cls.w / "author")], check=True, capture_output=True)
-        cls.source({"dot_rules": "one\n", "dot_config/agent-harness/create_seat-models.json": "{}\n", "dot_t3/private_userdata/modify_private_settings.json": SETTINGS_SCRIPT % ("500000", "off"),
+        cls.source({"dot_rules": "one\n", ".chezmoiignore": '{{ dig "without" "" . }}\n', "dot_config/agent-harness/create_seat-models.json": "{}\n", "dot_t3/private_userdata/modify_private_settings.json": SETTINGS_SCRIPT % ("500000", "off"),
                     "run_onchange_after_10_mark.sh": '#!/bin/sh\necho ran >> "$HOME/script-ran"\n# one\n'})
         for name in ("here", "there"):
             cls.make_home(cls.w / name)
@@ -213,10 +213,10 @@ class World(unittest.TestCase):
 
 
 class Following(World):
-    def test_an_apply_here_brings_the_commit_and_the_five_settings_there(self):
-        chosen = {"defaultModelSelection": {"instanceId": "claudeAgent", "model": "m"}, "sidebarAutoSettleAfterDays": 5, "sidebarAutoSettleOnMerge": False, "backgroundCompactionEnabled": False}
-        self.settings(self.here, **chosen)
-        self.settings(self.there, autoResumeLimitedThreads=True, sidebarAutoSettleAfterDays=9)   # the first is not set here: T3's default
+    def test_an_apply_here_brings_the_commit_and_the_four_settings_there(self):
+        chosen = {"defaultModelSelection": {"instanceId": "claudeAgent", "model": "m"}, "sidebarAutoSettleAfterDays": 5, "backgroundCompactionEnabled": False}
+        self.settings(self.here, **chosen)   # sidebarAutoSettleOnMerge is not set here: T3's default
+        self.settings(self.there, autoResumeLimitedThreads=True, sidebarAutoSettleAfterDays=9, sidebarAutoSettleOnMerge=False)
         change = self.source({"dot_rules": "two\n", "run_onchange_after_10_mark.sh": '#!/bin/sh\necho ran >> "$HOME/script-ran"\n# two\n'})
         done = self.apply("--contains", change, "--whole-commit")
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
@@ -226,10 +226,33 @@ class Following(World):
         self.assertEqual((self.rules_there(), self.head(self.there), (self.there / "script-ran").read_text()), ("two\n", change, "ran\nran\n"))
         after = self.settings(self.there)
         self.assertEqual({key: after[key] for key in chosen}, chosen)
-        self.assertNotIn("autoResumeLimitedThreads", after)
+        self.assertNotIn("sidebarAutoSettleOnMerge", after)
+        self.assertIs(after["autoResumeLimitedThreads"], True)   # the dotfiles write this one on both
         self.assertEqual((after["theme"], after["usageLimitSources"]["hub"]["managementKey"]), ("there", SECRET))   # no other key is touched
         self.assertEqual((self.there / ".t3/userdata/settings.json").stat().st_mode & 0o777, 0o600)
         self.assertRegex(self.ssh_calls()[0], r" -- timeout 900 python3 -I - there-apply %s " % change)   # the time limit is inside
+
+    def test_what_this_computer_left_pending_is_left_pending_there_too_files_and_scripts(self):
+        change = self.source({"dot_rules": "two\n", "dot_other": "new\n", "dot_t3/private_userdata/modify_private_settings.json": SETTINGS_SCRIPT % ("300000", "on"),
+                              "run_onchange_after_10_mark.sh": '#!/bin/sh\necho ran >> "$HOME/script-ran"\n# two\n'})
+        done = self.apply("--contains", change, "--leave-pending", "~/.rules", "--leave-pending", "~/.t3/userdata/settings.json", "--leave-pending", "~/10_mark.sh", "~/.other")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        row = self.followed()
+        self.assertEqual((row["outcome"], row["waiting"]), ("followed", []))
+        for home in (self.here, self.there):
+            self.assertEqual(((home / ".rules").read_text(), (home / ".other").read_text(), (home / "script-ran").read_text()), ("one\n", "new\n", "ran\n"))
+            self.assertEqual(self.settings(home)["idleCompaction"], "off")
+        self.assertEqual(self.compare()[1]["different"], [])   # the same files are pending on both
+        self.assertEqual(self.apply("--contains", change, "--whole-commit").returncode, 0)
+        self.assertEqual(self.followed()["outcome"], "followed")
+        self.assertEqual((self.rules_there(), self.settings(self.there)["idleCompaction"], (self.there / "script-ran").read_text()), ("two\n", "on", "ran\nran\n"))
+
+    def test_a_held_file_does_not_stop_the_settings_file_from_being_taken(self):
+        self.source({"dot_t3/private_userdata/modify_private_settings.json": SETTINGS_SCRIPT % ("300000", "on"), "dot_rules": "two\n"})
+        self.move_here()
+        (self.here / ".rules").write_text("one\n")   # pending here again
+        self.assertEqual(self.follow()["outcome"], "followed")
+        self.assertEqual((self.rules_there(), self.settings(self.there)["idleCompaction"]), ("one\n", "on"))
 
     def test_the_seat_list_follows_too_and_one_that_is_missing_or_broken_here_leaves_the_one_there_alone(self):
         mine, theirs = (home / ".config/agent-harness/seat-models.json" for home in (self.here, self.there))
@@ -335,7 +358,7 @@ class Following(World):
         code, row = self.compare()
         self.assertEqual(code, 1)
         self.assertIn("waits for a chat there to end: ~/.t3/userdata/settings.json", row["different"])
-        self.assertNotIn("changed there: ~/.t3/userdata/settings.json", row["different"])
+        self.assertNotIn("pending there, not here: ~/.t3/userdata/settings.json", row["different"])
         shutil.rmtree(self.w / "proc/77")
         self.chat("codex")   # the change is to claudeAgent
         self.assertEqual(self.follow()["waiting"], [])
@@ -414,9 +437,20 @@ class Comparing(World):
         (self.there / ".local/share/chezmoi/docs-draft").touch()
         code, row = self.compare()
         self.assertEqual((code, row["equal"]), (1, False))
-        self.assertEqual(set(row["different"]) - {"changed there: ~/docs-draft"}, {
+        self.assertEqual(set(row["different"]) - {"pending there, not here: ~/docs-draft"}, {
             "setting sidebarAutoSettleOnMerge", "setting workflowsEnabled", "agent program codex", "tool server context7", "skill council", "workflow land.ts", "project coordinator",
-            "login GitHub", "login model hub", "login 1Password", "changed there: ~/.rules", "checkout there has changes"})
+            "login GitHub", "login model hub", "login 1Password", "pending there, not here: ~/.rules", "checkout there has changes"})
+
+    def test_a_path_pending_on_one_side_only_is_named_and_one_that_the_agent_host_does_not_have_is_not(self):
+        (self.here / ".rules").write_text("by hand\n")
+        self.assertEqual(self.compare()[1]["different"], ["pending here, not there: ~/.rules"])
+        (self.there / ".rules").write_text("by hand there\n")
+        self.assertEqual(self.compare()[0], 0)
+        (self.here / ".rules").write_text("one\n")
+        self.assertEqual(self.compare()[1]["different"], ["pending there, not here: ~/.rules"])
+        (self.here / ".rules").write_text("by hand\n")
+        dump(self.there / ".config/chezmoi/chezmoi.json", {"data": {"profile": "personal", "without": ".rules"}})
+        self.assertEqual(self.compare()[0], 0)
 
     def test_a_program_entry_that_differs_is_named(self):
         self.settings(self.there, providerInstances={"claudeAgent": {"driver": "claudeAgent", "config": {"autoCompactWindow": "1"}}, "codex": {"driver": "codex"}})

@@ -255,6 +255,16 @@ class DotfilesUpdate(unittest.TestCase):
         self.assertIn("kept your local version of ~/.a", r.stdout)
         self.assertEqual((self.update().returncode, self.read(".a")), (0, "two\n"))
 
+    def test_keep_local_leaves_a_script_for_a_later_run(self):
+        self.write("dot_a", "two\n")
+        self.write("run_onchange_after_10_mark.sh", "#!/bin/sh\necho ran >> \"$HOME/script-ran\"\n# v2\n")
+        self.commit("change")
+        before = (self.home / "script-ran").read_text() if (self.home / "script-ran").exists() else ""
+        r = self.update("--keep-local", "10_mark.sh")
+        self.assertEqual((r.returncode, self.read(".a")), (0, "two\n"), r.stdout + r.stderr)
+        self.assertEqual((self.home / "script-ran").read_text() if (self.home / "script-ran").exists() else "", before)
+        self.assertEqual((self.update().returncode, self.read("script-ran")), (0, before + "ran\n"))   # a later run takes it
+
     def test_take_source_on_a_file_deleted_here_says_there_was_no_copy(self):
         self.conflict_state()
         (self.home / ".a").unlink()

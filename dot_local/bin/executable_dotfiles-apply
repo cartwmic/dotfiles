@@ -243,11 +243,8 @@ def workflow_paths_from_pending(paths, home):
 
 
 def targets_workflow_files(wf_paths, whole, named, leave):
-    """The workflow files this run would change: all of them for a whole-commit run; else those named, or under a named directory, and not left pending."""
-    if whole:
-        return list(wf_paths)
-    skip = set(leave)
-    return [path for path in wf_paths if path not in skip and any(path == name or path.startswith(name + os.sep) for name in named)]
+    """The workflow files this run would change, without those left pending: all of them for a whole-commit run; else those named, or under a named directory."""
+    return [path for path in wf_paths if path not in leave and (whole or any(path == name or path.startswith(name + os.sep) for name in named))]
 
 
 def parse_t3_runs(raw, status):

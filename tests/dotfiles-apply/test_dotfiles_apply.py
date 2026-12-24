@@ -1006,6 +1006,15 @@ esac
         self.assertEqual(self.read(self.WF), "v2\n")
         self.assertEqual(self.log()[-1]["allowed_runs"], ["scratch-1"])
 
+    def test_a_whole_commit_that_leaves_the_workflow_file_pending_is_not_stopped_by_an_open_run(self):
+        self.install_t3([("scratch-1", "change", "running", "scratch run")])
+        (self.author / "dot_t3/workflows").mkdir(parents=True, exist_ok=True)
+        self.write("dot_a", "two\n")
+        change = self.workflow_commit("change.ts")
+        r = self.apply("--contains", change, "--whole-commit", "--leave-pending", "~/" + self.WF)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual((self.read(".a"), self.read_or_none(self.WF)), ("two\n", None))
+
     def test_an_open_vouch_run_stops_a_workflow_apply_too(self):
         self.install_t3([("v1", "vouch", "waiting", "vouch run"), ("v2", "vouch", "paused", None)])   # a paused run with no title, as t3 prints one
         change = self.workflow_commit("change.ts")
