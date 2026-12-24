@@ -122,6 +122,7 @@ class ContainerHome(Scratch):
 
     def test_one_claude_set_up_exists_with_its_window_on_a_pod_where_t3_has_not_written_its_settings_yet(self):   # playbook 05f37568
         instances = json.loads((self.home / ".t3/userdata/settings.json").read_text())["providerInstances"]
+        self.assertNotIn("autoResumeLimitedThreads", json.loads((self.home / ".t3/userdata/settings.json").read_text()))   # the agent host only
         self.assertEqual(sorted(instances), ["claudeAgent"])   # Pi is not in the pod's tool set
         self.assertEqual((instances["claudeAgent"]["driver"], instances["claudeAgent"]["enabled"], instances["claudeAgent"]["config"]), ("claudeAgent", True, {"autoCompactWindow": "500000"}))
         self.assertFalse((self.home / ".claude/fleet").exists())
@@ -169,9 +170,12 @@ class AgentHost(Scratch):
         more = self.managed - steward
         self.assertEqual({p for p in more if not p.startswith(".codex")}, {CODEX_PIN, "95_agent_host_coordinator_thread_id.sh", "96_container_codex_hook_trust.sh"})
         self.assertEqual(steward - self.managed, set())
-        # the agent host's home, read as a steward's: every file they share has the same content, T3's settings too (its codex entry is left alone there)
+        # the agent host's home, read as a steward's: every file they share has the same content, T3's settings too (what only the agent host writes there is left alone)
         same = chezmoi(self.config, self.home, "verify", "--exclude=scripts,externals")
         self.assertEqual((same.returncode, same.stdout), (0, ""), same.stderr)
+
+    def test_a_chat_stopped_by_a_usage_limit_goes_on_by_itself(self):
+        self.assertIs(json.loads((self.home / ".t3/userdata/settings.json").read_text())["autoResumeLimitedThreads"], True)
 
     def test_codex_runs_the_installed_program_through_the_hub_with_the_pods_key_file_and_no_login(self):
         self.assertEqual(json.loads((self.home / ".t3/userdata/settings.json").read_text())["providerInstances"]["codex"],

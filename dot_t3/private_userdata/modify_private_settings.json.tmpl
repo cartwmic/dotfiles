@@ -49,6 +49,7 @@
 #   and threads that are archived, settled, snoozed, deleted or sub-agents; it fires once per finished run, so a big thread nobody returns to is still
 #   compacted once. Applies on every apply, hub switch on or off; to change it, edit IDLE_COMPACTION; '' leaves the key as T3 has it. Source of the
 #   values: T3's settings contract (IDLE_COMPACTION_MODES), checked in the installed 0.1.10 nightly.
+# autoResumeLimitedThreads: true on omarchy and on the agent host only: a chat that a usage limit stopped goes on by itself. Set on every apply; everywhere else the key stays as T3 has it.
 # Every Claude session runs on claudeAgent; what a session may do depends on what started it (hooks/caller_limits.py). The old separate set-ups stay owned
 #   (t3_adapter_seats) only so that an apply removes them from both T3 settings files. scripts/harness_parity.py fails when one comes back.
 # CLAUDE_CODE_FIZZY_GROVE=1 on claudeAgent and claude-hub (merged by name):
@@ -444,6 +445,9 @@ out=$(printf %s "$input" | MGMT_KEY=$MGMT_KEY jq --argjson want "$WANT" --argjso
     setCompact | setIdle | setEnvVars
   | .worktreesDirectory = $worktrees
   | .workflowsEnabled = true
+{{- if or (includeTemplate "plane_shared" . | fromJson).host (includeTemplate "container" . | fromJson).agentHost }}
+  | .autoResumeLimitedThreads = true
+{{- end }}
 {{- /* T3 passes its own default model to a new thread, so ~/.claude/settings.json does not decide there. Only the earlier default (Opus 5.5 on the
       ordinary Claude instance) moves to session_default; any other choice made in T3 is kept. */}}
 {{- $policy := include "dot_local/share/agent-harness/seats/seats.json" | fromJson }}

@@ -549,6 +549,7 @@ class ApplyPathTest(unittest.TestCase):
         settled["worktreesDirectory"] = "/Volumes/Workshop/macbook/t3-worktrees" if sys.platform == "darwin" else "%s/t3-worktrees" % self.home
         settled["workflowsEnabled"] = True  # the personal merge turns T3's workflows switch on (tests/t3-hub covers it)
         no_seats = json.loads(baseline[".t3/userdata/settings.json"])
+        no_seats.pop("autoResumeLimitedThreads", None)  # only on the one desktop that may run this test (tests/t3-hub covers it)
         if sys.platform == "linux":
             del no_seats["providerInstances"]["pi"]
         self.assertEqual(json.dumps(no_seats, indent=2, ensure_ascii=False), json.dumps(settled, indent=2, ensure_ascii=False))
