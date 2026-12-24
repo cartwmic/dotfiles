@@ -469,7 +469,7 @@ def parse_flags(args, group, verb, switch_values=False):
     `-xvalue`, `-x=value`, clusters of switches (`-dw`), a value flag taking the next argument whatever it looks like, and `--` ending the flags.
     Returns ([(long name, value or None)], [positional arguments], unknown, missing): `unknown` is the position of the first flag the table does not
     list (parsing stops there, since nothing tells whether it takes a value), `missing` the position of a value flag with no value. A short switch with a
-    value (`-d=true`) is unknown unless `switch_values`: the leak-guard check refuses it; the layers and clear_read read it."""
+    value (`-d=true`) is unknown unless `switch_values`: the leak-guard check refuses it in a text command; `gh api` and the layers read it."""
     longs, shorts = flag_table(group, verb)
     flags, positionals, unknown, missing, i = [], [], None, None, 0
     while i < len(args) and unknown is None and missing is None:
@@ -596,7 +596,7 @@ def gather_text(found, texts):
 def parse_api(args):
     """(method, endpoint, [(typed, "key=value")], [input path], hostname, last help value, unknown flag position, missing value position) for `gh api`
     arguments, parsed with gh's own flag table for `gh api`. Reads nothing."""
-    return read_api(parse_flags(args, "api", ""))
+    return read_api(parse_flags(args, "api", "", True))
 
 
 def read_api(read):
@@ -650,12 +650,18 @@ def endpoint_path(endpoint):
 
 
 def api_targets(endpoint, hostname=None):
-    m = re.match(r"^(?:https?://([^/]+)/)?/?(?:api/v3/)?repos/([^/{}]+)/([^/?{}]+)", endpoint)
+    m = re.match(r"(?:https?://(?:[^/]*@)?([^/]+?)\.?(?::\d*)?/)?/?(?:api/v3/)?repos/([^/{}:]+)/([^/?{}:]+)", endpoint, re.I)
     if m:
-        host = m.group(1) or hostname
-        r = parse_repo("%s/%s" % (m.group(2), m.group(3)), None if host is None else "github.com" if host in ("api.github.com", "uploads.github.com") else host)
+        host = (m.group(1) or hostname or "").lower()
+        r = parse_repo("%s/%s" % (m.group(2), m.group(3)), "github.com" if host.endswith(".github.com") else host)
         return [r] if r else []
-    return []      # {owner}/{repo} placeholders name the current checkout or GH_REPO, which context_targets() covers
+    return []      # {owner}/{repo} and :owner/:repo placeholders name the current checkout or GH_REPO, which context_targets() covers
+
+
+def unclear_repository(endpoint):
+    """False when an `api` endpoint names its repository as repos/<owner>/<name> or by the placeholders for the current one, or names none."""
+    m = re.match(r"(?:api/v3/)?repos/([^/]+/[^/]+?)(?:\.git)?(?:/|$)", address_path(endpoint))
+    return m is not None and not re.fullmatch(r"(\{owner\}|:owner)/(\{repo\}|:repo)", m.group(1)) and m.group(1) not in [name for _, name in api_targets(endpoint)]
 
 
 # ---- the decision ------------------------------------------------------------------------------------------------------------------------------------
@@ -695,11 +701,19 @@ def words_first(args):
     return words + flags + args[i:]
 
 
-def is_graphql(endpoint):
-    """Whether an endpoint is GitHub's GraphQL in any spelling: `/graphql`, `./graphql`, `graphql/`, `%67raphql`, a full address."""
+def address_path(endpoint):
+    """The path an `api` endpoint leads to: decoded, in lower case, without scheme, host, query and outer slashes."""
     from urllib.parse import unquote      # only here: most calls never need it
     path = unquote(re.split(r"[?#]", re.sub(r"^[A-Za-z][A-Za-z0-9+.-]*://[^/?#]*", "", endpoint), maxsplit=1)[0])
-    return posixpath.normpath("/" + path).strip("/").lower() in ("graphql", "api/graphql")
+    return posixpath.normpath("/" + path).strip("/").lower()
+
+
+def is_graphql(endpoint):
+    return re.match(r"(api/v3/)?(api/)?graphql(/|$)", address_path(endpoint)) is not None
+
+
+def is_repository_id(endpoint):
+    return re.match(r"(api/v3/)?repositories/\d", address_path(endpoint)) is not None
 
 
 def clear_read(args):
@@ -711,7 +725,7 @@ def clear_read(args):
     if args.count("api") > 1 or unknown is not None or missing is not None:
         return False
     return helped or ((method or "GET").upper() in ("GET", "HEAD") and len(read[1]) == 1 and not fields and not inputs
-                      and not is_graphql(endpoint))
+                      and address_path(endpoint) not in ("graphql", "api/graphql"))
 
 
 def layer_command(args):
@@ -831,32 +845,39 @@ def decide(args, repos, texts=None, real=None, depth=0):
     if args[0][:1] in ("", "-"):
         # gh accepts flags before the command group (`gh -R <repo> pr comment ...`), and the subcommand then parses the whole command line. Which command
         # that is cannot be told from here, so the any-target rule decides: refused when any target is guarded, run untouched when none is.
-        if any(t in repos for t in raw_targets(args) + [r for a in args for r in api_targets(a)]):
+        words = [w for w in parse_flags(args, "api", "", True)[1] if w]      # with the flags of `api`, so the first word is `api` only when that is the command
+        misplaced = words[:1] == ["api"] and not clear_read(args) and any(is_graphql(w) or is_repository_id(w) or unclear_repository(w) for w in words[1:2])
+        if misplaced or any(t in repos for t in raw_targets(args) + [r for a in args for r in api_targets(a)]):
             raise Refuse("the command words do not come first, so what gh runs cannot be told. Put the command group first, right after `gh`, "
                          "e.g. `gh pr comment ... -R ...`")
         return "", None, []
     group = args[0]
     if group == "api":
         method, endpoint, fields, inputs, hostname, helped, unknown, missing = parse_api(args[1:])
+        graphql, unclear = is_graphql(endpoint), unclear_repository(endpoint)
         if unknown is not None or missing is not None:      # the arguments cannot be read reliably: refuse when the call may be aimed at a guarded repository
-            if (endpoint_path(endpoint) in ("graphql", "api/graphql") or any(t in repos for t in api_targets(endpoint, hostname) + context_targets())):
+            if graphql or unclear or any(t in repos for t in api_targets(endpoint, hostname) + context_targets()):
                 if help_token(args):
                     raise Help(help_args("api"))
                 raise Refuse("argument %d of this `gh api` call is a flag this wrapper does not know, or a flag with no value, so the call cannot be read "
                              "and its text cannot be checked. Use the flags `gh api --help` lists" % ((unknown if unknown is not None else missing) + 2))
             return "", None, []
         write = (method or ("POST" if fields or inputs else "GET")).upper() not in ("GET", "HEAD")
-        if helped and (endpoint_path(endpoint) in ("graphql", "api/graphql") or (write and any(t in repos for t in api_targets(endpoint, hostname) + context_targets()))):
+        if helped and (graphql or (write and (unclear or any(t in repos for t in api_targets(endpoint, hostname) + context_targets())))):
             raise Help(help_args("api"))
-        if endpoint_path(endpoint) in ("graphql", "api/graphql"):      # a mutation names objects by node id, never a repository: check every one
+        from urllib.parse import parse_qsl
+        fields = fields + [(False, "%s=%s" % pair) for pair in parse_qsl(endpoint.partition("?")[2], keep_blank_values=True)]
+        if graphql:      # a mutation names objects by node id, never a repository: check every one
             query = gather_api(fields, inputs, texts, True)
             return ("api graphql", texts, []) if query is not None and is_mutation(query) else ("", texts, [])
-        if write and re.match(r"^repositories/\d+", endpoint_path(endpoint)):
+        if write and is_repository_id(endpoint):
             raise Refuse("this `gh api` write names a repository by its numeric id, which this wrapper cannot map to a guarded repository. "
                          "Use the repos/<owner>/<repo>/... form of the endpoint")
         if write and any(t in repos for t in api_targets(endpoint, hostname) + context_targets()):
             gather_api(fields, inputs, texts, False)
             return "api", texts, guarded_once(api_targets(endpoint, hostname), repos)
+        if write and unclear:
+            raise Refuse("the repository in the address of this `gh api` write cannot be told: write the address as repos/<owner>/<name>/...")
         return "", None, []
     if group in NOT_REPO:
         return "", None, []

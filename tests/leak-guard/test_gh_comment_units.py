@@ -146,7 +146,7 @@ class CommandWords(Units):
 
 
 class LeakCheck(Units):
-    """The leak-guard check refuses a short switch with a value as a flag it does not know, so its text is never taken for read."""
+    """The leak-guard check refuses a short switch with a value in a text command as a flag it does not know, and reads it in a `gh api` call."""
 
     def test_a_command_with_one_cannot_be_read_and_help_switched_off_can(self):
         for flag in ("-d=true", "-d=false", "-fd=true", "-w=false"):
@@ -157,10 +157,8 @@ class LeakCheck(Units):
         found, _, _, refusal, unparsed, helped = W.parse_text(["create", "-h=false", "--draft=true", "--body", BARE], "pr", "create")
         self.assertEqual((found, refusal, unparsed, helped), ([("body", BARE, False)], None, False, False))
 
-    def test_an_api_call_with_one_cannot_be_read_and_help_switched_off_can(self):
-        for flag in ("-i=true", "-i=false"):
-            self.assertEqual(W.parse_api([flag, COMMENTS, "-f", "body=x"])[-2:], (0, None), flag)
-        for flags in (["-h=false"], ["--include=true"]):
+    def test_an_api_call_with_one_is_read(self):
+        for flags in (["-i=true"], ["-i=false"], ["-h=false"], ["--include=true"]):
             self.assertEqual(W.parse_api([*flags, COMMENTS, "-f", "body=x"])[1:3] + W.parse_api([*flags, COMMENTS])[-2:], (COMMENTS, [(False, "body=x")], None, None), flags)
 
 
