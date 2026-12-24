@@ -37,6 +37,7 @@ HOOK = "console.log(process.argv.includes('--print-settings-json') ? %s : '');\n
 IMAGE_TOOLS = ("sh bash cat sed awk grep egrep tr head tail cut sort uniq dirname basename mktemp rm mkdir cp mv chmod ln wc tee uname env date sleep tar gzip find xargs "
                "readlink realpath expr test true false printf echo id whoami printenv diff cmp od sha256sum stat touch rmdir ls git curl jq unzip chezmoi mise").split()
 CONFIG = "data:\n  profile: %s\n  container:\n    enabled: true\n%s"
+FOLLOWS, FOLLOWS_NOT = ("  agentHostSync:\n    follow: %s\n" % value for value in ("true", "false"))   # docs/agent-host-sync.md; Codex comes with it
 
 
 def chezmoi(config, home, *args, path=None, steward=None):
@@ -52,6 +53,7 @@ def chezmoi(config, home, *args, path=None, steward=None):
 class Scratch(unittest.TestCase):
     """One throwaway HOME with a stub coordinator checkout, applied once with container mode on: a steward's pod, or with STEWARD the agent host."""
     STEWARD = None
+    MORE = ""   # more chezmoi data
 
     @classmethod
     def setUpClass(cls):
@@ -60,7 +62,7 @@ class Scratch(unittest.TestCase):
         (cls.home / "git/coordinator/src/t3-hook").mkdir(parents=True)
         (cls.home / "git/coordinator/src/t3-hook/hook.ts").write_text(HOOK)
         cls.config = cls.tmp / "chezmoi.yaml"
-        cls.config.write_text(CONFIG % ("personal", ""))
+        cls.config.write_text(CONFIG % ("personal", cls.MORE))
         r = cls.chezmoi("apply", "--exclude=scripts,externals")
         assert r.returncode == 0, r.stderr
         cls.settings = json.loads((cls.home / ".claude/settings.json").read_text())
@@ -163,8 +165,8 @@ class ContainerHome(Scratch):
 
 
 class AgentHost(Scratch):
-    """The agent host itself: a container where STEWARD_HOSTNAME is agent-host. It has Codex, which no steward's pod has."""
-    STEWARD = "agent-host"
+    """The agent host itself while it follows this computer: a container where STEWARD_HOSTNAME is agent-host. It has Codex, which no steward's pod has."""
+    STEWARD, MORE = "agent-host", FOLLOWS
 
     def test_codex_is_all_that_the_agent_host_has_more(self):
         steward = set(chezmoi(self.config, self.home, "managed").stdout.split())
@@ -228,6 +230,19 @@ class AgentHost(Scratch):
         self.assertEqual((done.returncode, (home / ".local/state/agent-ops/codex-last-failure").exists()), (0, True), done.stdout + done.stderr)
 
 
+class AgentHostThatDoesNotFollow(Scratch):
+    STEWARD, MORE = "agent-host", FOLLOWS_NOT
+
+    def test_it_has_nothing_of_codex_and_keeps_what_does_not_hang_on_the_switch(self):
+        self.assertEqual(self.managed - set(chezmoi(self.config, self.home, "managed").stdout.split()), {"95_agent_host_coordinator_thread_id.sh"})   # more than a steward's pod, which has no Codex
+        path = self.home / ".t3/userdata/settings.json"
+        settings = json.loads(path.read_text())
+        self.assertEqual((sorted(settings["providerInstances"]), settings["autoResumeLimitedThreads"]), (["claudeAgent"], True))
+        settings["providerInstances"]["codex"] = {"driver": "codex", "enabled": False, "config": {"setupMode": "managed"}, "displayName": "Codex"}   # T3's own entry
+        path.write_text(json.dumps(settings))
+        self.assertEqual(json.loads(self.chezmoi("cat", str(path)).stdout), settings)
+
+
 class FirstApplyHasNoNode(unittest.TestCase):
     """A fresh pod has no node and no python3 when chezmoi renders for the first time: the apply must succeed all the same."""
     def test_the_first_apply_succeeds_before_node_and_python_are_there(self):
@@ -240,7 +255,7 @@ class FirstApplyHasNoNode(unittest.TestCase):
             if shutil.which(tool) and not os.path.lexists(bare / tool):
                 (bare / tool).symlink_to(shutil.which(tool))
         config = tmp / "chezmoi.yaml"
-        config.write_text(CONFIG % ("personal", ""))
+        config.write_text(CONFIG % ("personal", FOLLOWS))
         first = chezmoi(config, home, "apply", "--exclude=scripts,externals", path=str(bare), steward="agent-host")
         self.assertEqual(first.returncode, 0, first.stderr)
         self.assertIn("hooks", json.loads((home / ".claude/settings.json").read_text()))
@@ -441,7 +456,7 @@ elif sys.argv[1:] != ["run", "install-claude"]:
 
 class SetupScriptOnTheAgentHost(SetupScript):
     """The same script where Codex belongs: the same tools and no complaint, because script 96 installs Codex."""
-    STEWARD = "agent-host"
+    STEWARD, MORE = "agent-host", FOLLOWS
 
 
 class OffAndWrong(unittest.TestCase):

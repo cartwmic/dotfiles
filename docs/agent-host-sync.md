@@ -2,7 +2,7 @@
 
 The agent host (the T3 server in the cluster, [container-mode.md](./container-mode.md)) takes each dotfiles commit right after this computer took it, so a chat behaves the same on both. One command does it, `agent-host-sync`, installed on one computer only (`.chezmoiignore`).
 
-**It is switched off.** The one setting is `follow` under `[agentHostSync]` in `.chezmoidata.toml`. Set it to `true` or `false` in a pull request and apply. `false` stops the following and the nightly comparison. Before the first `true`, see "Switching it on".
+**It is switched off.** The one setting is `follow` under `[agentHostSync]` in `.chezmoidata.toml`. Set it to `true` or `false` in a pull request and apply. Codex on the agent host comes with it. `false` stops the following and the nightly comparison; what stays behind is under "Switching it off". Before the first `true`, see "Switching it on".
 
 ## Following
 
@@ -49,8 +49,25 @@ Change course when the agent host is more than 60 minutes behind on three days i
 ## Switching it on
 
 1. The agent host must run this version of `dotfiles-apply` and `dotfiles-update` (`--not-while-t3-updates`, and `--leave-pending` with `--whole-commit`), and must no longer install a pinned older T3.
-2. Do one whole apply there by hand first. It holds back `~/.codex/config.toml`, which exists there and was not written by chezmoi: take it once with `dotfiles-update --no-pull --take-source ~/.codex/config.toml` there. Pass `--leave-pending ~/.t3/userdata/settings.json` to the apply, and apply that file by itself when no chat runs.
-3. Bring what is pending on this computer to zero, or expect the comparison to name those files: the agent host holds another version of them.
-4. Set `follow = true`, merge, and apply here.
+2. Set `follow = true` in a pull request and merge it. Do not apply it here yet: `~/.codex/config.toml` exists there and was not written by chezmoi, so a run from here would end as `held`.
+3. On the agent host, take that commit whole, by hand:
+   - `dotfiles-apply --contains COMMIT --whole-commit --leave-pending ~/.t3/userdata/settings.json` ends as `held`: it takes the other files and leaves that one.
+   - `dotfiles-update --no-pull --take-source ~/.codex/config.toml --keep-local ~/.t3/userdata/settings.json` takes it once and runs the setup scripts, which install Codex.
+
+   T3's settings, with the Codex entry, wait for step 5, which looks for running chats first. A restart of the agent host after step 2 does all of step 3 by itself, and writes T3's settings too: its start takes the newest tested commit, and chezmoi does not ask about that file.
+4. Bring what is pending on this computer to zero, or expect the comparison to name those files: the agent host holds another version of them.
+5. Apply the commit here. That starts the first run.
+
+## Switching it off
+
+Set `follow = false`, merge and apply here. From then on nothing is sent, not even this change: the agent host takes it with its next restart or an apply by hand there. After that:
+
+- Codex stays on the agent host and still works: the program, `~/.config/mise/conf.d/agent-host-codex.toml`, our files in `~/.codex` and T3's `codex` entry. The dotfiles do not update these any more. The program can still update itself, because that mise file asks for the newest release.
+- `20_apply_harness_config.sh` goes on writing the tool servers in `~/.codex/config.toml` and the links in `~/.codex/skills`. It does so on every computer, with or without Codex.
+
+To remove Codex there, take its entry out in T3's settings first (that ends its chats), then:
+
+    mise uninstall --all codex
+    rm ~/.config/mise/conf.d/agent-host-codex.toml ~/.codex/AGENTS.md ~/.codex/hooks.json ~/.codex/rules/agent-guard.rules
 
 Tests: `tests/agent-host-sync`.
