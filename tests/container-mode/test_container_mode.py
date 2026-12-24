@@ -6,6 +6,7 @@ has no always-pending script), the paths left out, the lean mise set, and the ho
 
     python3 -m unittest discover -s tests/container-mode -v
 """
+import hashlib
 import json
 import os
 import shutil
@@ -189,15 +190,42 @@ class AgentHost(Scratch):
         self.assertFalse((self.home / ".codex/auth.json").exists())
         self.assertLessEqual({".codex/AGENTS.md", ".codex/hooks.json", ".codex/rules/agent-guard.rules"}, self.managed)   # the rules and guards of every other machine
 
-    def test_a_codex_hook_that_cannot_be_trusted_is_loud_and_does_not_stop_the_pod(self):
-        script = self.chezmoi("execute-template", (ROOT / "run_onchange_after_96_container_codex_hook_trust.sh.tmpl").read_text())
-        self.assertEqual(script.returncode, 0, script.stderr)
-        with tempfile.TemporaryDirectory() as tmp:
-            (Path(tmp) / "codex").write_text("#!/bin/sh\nexit 1\n")
-            (Path(tmp) / "codex").chmod(0o755)
-            done = subprocess.run(["sh", "-c", script.stdout], capture_output=True, text=True, env={"HOME": str(self.home), "PATH": "%s:%s" % (tmp, os.environ["PATH"])}, timeout=90)
-        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
-        self.assertIn("[container_codex_hook_trust] ERROR", done.stdout)
+    def codex_home(self):
+        """A copy of this home, with stand-ins for mise and the two trust scripts: `no-codex` and `no-trust` make them fail. Returns it, a function that applies script 96 alone, and one that says whether it is due."""
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        home, config = tmp / "home", tmp / "chezmoi.yaml"
+        shutil.copytree(self.home, home, symlinks=True)
+        shutil.copy(self.config, config)
+        (home / ".local/bin/mise").write_text('#!/bin/sh\necho "$@" >> "$HOME/mise-ran"\n[ ! -e "$HOME/hangs" ] || exec sleep 60\n[ ! -e "$HOME/no-codex" ]\n')
+        (home / ".local/bin/mise").chmod(0o755)
+        for name in ("codex_trust_hooks.py", "codex_trust_stop_hook.py"):
+            (home / ".local/user_scripts" / name).write_text("import os, sys\nsys.exit(os.path.exists(os.path.expanduser('~/no-trust')))\n")
+        script = str(home / "96_container_codex_hook_trust.sh")
+        return home, lambda: chezmoi(config, home, "apply", "--include=scripts", script, steward="agent-host"), lambda: bool(chezmoi(config, home, "status", "--include=scripts", script, steward="agent-host").stdout)
+
+    def test_a_codex_that_is_not_ready_is_loud_stops_nothing_and_is_tried_again_by_every_apply_until_it_is(self):
+        home, apply, due = self.codex_home()
+        marker = home / ".local/state/agent-ops/codex-not-ready"
+        for broken in ("no-codex", "no-trust"):
+            (home / broken).touch()
+            for _ in range(2):   # as the pod's start does
+                done = apply()
+                self.assertEqual((done.returncode, "[container_codex_hook_trust] ERROR" in done.stdout, marker.exists(), due()), (0, True, True, True), done.stdout + done.stderr)
+            (home / broken).unlink()
+        self.assertEqual((home / "mise-ran").read_text(), "install codex\n" * 4)
+        self.assertEqual((apply().returncode, marker.exists(), due()), (0, False, True))   # the time is gone from the script's text, so it is due once more
+        self.assertEqual((apply().returncode, marker.exists(), due()), (0, False, False))
+
+    def test_the_codex_script_runs_again_when_anything_in_its_hooks_changes_and_has_a_limit(self):
+        script, hooks = (self.chezmoi("execute-template", (ROOT / name).read_text()).stdout for name in ("run_onchange_after_96_container_codex_hook_trust.sh.tmpl", "dot_codex/modify_hooks.json.tmpl"))
+        self.assertIn("^mcp__t3", hooks)   # the tool names of .chezmoitemplates/t3_text_tools
+        self.assertIn(hashlib.sha256(hooks.encode()).hexdigest(), script)
+        home, _, _ = self.codex_home()
+        (home / "hangs").touch()
+        self.assertEqual(script.count("timeout -k 5 120 "), 1)
+        done = subprocess.run(["sh", "-c", script.replace("timeout -k 5 120 ", "timeout -k 5 1 ")], capture_output=True, text=True, env={"HOME": str(home), "PATH": os.environ["PATH"]}, timeout=30)
+        self.assertEqual((done.returncode, (home / ".local/state/agent-ops/codex-not-ready").exists()), (0, True), done.stdout + done.stderr)
 
 
 class FirstApplyHasNoNode(unittest.TestCase):
@@ -383,10 +411,6 @@ installed = Path.home() / "installed"
 wanted.discard(os.environ.get("MISE_DISABLE_TOOLS"))
 if sys.argv[1:] == ["install"]:
     installed.write_text(" ".join(sorted(wanted - {os.environ.get("NOT_INSTALLED")})))
-elif sys.argv[1:] == ["install", "codex"] and "codex" in wanted:
-    if os.environ.get("NOT_INSTALLED") == "codex":
-        sys.exit("no codex")
-    installed.write_text(installed.read_text() + " codex")
 elif sys.argv[1:] == ["ls", "--missing"]:
     print("".join(t + " (missing)\\n" for t in sorted(wanted - set(installed.read_text().split()))), end="")
 elif sys.argv[1:] != ["run", "install-claude"]:
@@ -416,19 +440,8 @@ elif sys.argv[1:] != ["run", "install-claude"]:
 
 
 class SetupScriptOnTheAgentHost(SetupScript):
-    """The same script where Codex belongs: it is installed too, and without it the agent host still starts."""
+    """The same script where Codex belongs: the same tools and no complaint, because script 96 installs Codex."""
     STEWARD = "agent-host"
-
-    def test_the_setup_ends_well_with_exactly_the_lean_tools(self):
-        done = self.setup_script()
-        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
-        self.assertEqual(set((self.home / "installed").read_text().split()), LEAN | {"antigravity-cli", "codex"})
-
-    def test_a_codex_that_did_not_install_is_loud_and_does_not_stop_the_setup(self):
-        done = self.setup_script(NOT_INSTALLED="codex")
-        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
-        self.assertIn("[container_tools] ERROR: Codex did not install", done.stdout)
-        self.assertEqual(set((self.home / "installed").read_text().split()), LEAN | {"antigravity-cli"})
 
 
 class OffAndWrong(unittest.TestCase):

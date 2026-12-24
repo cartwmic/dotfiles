@@ -744,7 +744,7 @@ Library/Preferences/pnpm/**
 # Run scripts: only the nine below run (the tools, the pin log, the harness config, agent-kit, the gh wrapper, the two git settings a pod needs to push and commit, and the removal of the retired research install a pod from before its retirement still holds). A script nobody listed is left out, so a new one never reaches the pod unseen, and plain `chezmoi verify` has no always-pending run_after
 # script to fail on (c6). The list is computed, not written: every run_ script in the source root, minus these.
 {{- $keep := list "05_container_tools.sh" "06_t3_pin_log.sh" "20_apply_harness_config.sh" "47_install-gh-wrapper.sh" "64_retire_rust_lean_change_skill.sh" "65_agent_kit_install.sh" "76_git_credential_linux.sh" "69_retire_research_mise_install.sh" "77_git_identity_linux.sh" }}
-{{- /* Two more run only on the agent host itself (its T3 container, not a steward's pod). The trust of the Codex hooks comes with Codex's files, whose scripts need python: a fresh pod's first apply installs it. */}}
+{{- /* Two more run only on the agent host itself (its T3 container, not a steward's pod). Codex and the trust of its hooks come with Codex's files, whose scripts need python: a fresh pod's first apply installs that. */}}
 {{- if eq (includeTemplate "on_agent_host" .) "true" }}
 {{-   $keep = append $keep "95_agent_host_coordinator_thread_id.sh" }}
 {{-   if lookPath "python3" }}{{ $keep = append $keep "96_container_codex_hook_trust.sh" }}{{ end }}

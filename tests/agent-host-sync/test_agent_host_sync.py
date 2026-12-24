@@ -32,7 +32,7 @@ GIT = {"GIT_AUTHOR_NAME": "agent-host-sync tests", "GIT_AUTHOR_EMAIL": "agent-ho
 
 STUBS = {
     "ci-main-status": '#!/bin/sh\necho asked >> "$HOME/gate-asked"\n[ -e "$HOME/at-gate" ] && sh "$HOME/at-gate"\necho "dotfiles: GREEN  run 777 passed on x, which contains x; commit $(git -C "$WORLD/remote.git" rev-parse main)"\n',
-    "dotfiles-apply": '#!/bin/sh\nexec python3 "%s" "$@"\n' % APPLY,
+    "dotfiles-apply": APPLY.read_text(),   # agent-host-sync loads it too
     "dotfiles-update": '#!/bin/sh\nexec python3 "%s" "$@"\n' % (BIN / "executable_dotfiles-update"),
     "gh": '#!/bin/sh\n[ -e "$HOME/no-gh" ] && exit 1\necho %s\n' % SECRET,
     "t3": '#!/bin/sh\n[ "$1 $2 $4" = "thread send -" ] || exit 2\n[ -e "$HOME/no-t3" ] && exit 1\n{ echo "to $3"; cat; echo; } >> "$WORLD/messages"\n',
@@ -48,24 +48,30 @@ for line in sys.stdin:
     if "id" in asked:
         print(json.dumps({"id": asked["id"], "result": answer}), flush=True)
 """ % sys.executable,
-    "mise": '#!/bin/sh\necho "$@" >> "$HOME/mise-ran"\n',
     # after its own flags come the command and its arguments, as systemd-run takes them
     "systemd-run": '#!/bin/sh\n[ -e "$HOME/no-systemd" ] && exit 1\nwhile [ "${1#--}" != "$1" ]; do shift; done\necho x >> "$WORLD/starts"\nsetsid sh -c \'"$@"; echo > "$WORLD/ended"\' sh "$@" &\n',
-    # MODE (a file): "down" = no answer, "broken" = the connection ends after the start, "late" = the time limit there, "wait" = say `asked`, then hold until `go` (`asked`, `go` and `ended` are pipes)
+    # MODE (a file): "down" = no answer, "broken" = the connection ends after the start, "late" = the time limit there, "wait" before one of these or alone = say `asked`, then hold until `go` (`asked`, `go` and `ended` are pipes)
     "ssh": '''#!/bin/sh
 for last in "$@"; do :; done
 echo "$last" >> "$WORLD/ssh.log"
-case "$(cat "$WORLD/mode" 2>/dev/null)" in
+mode=$(cat "$WORLD/mode" 2>/dev/null)
+case "$mode" in wait*) echo > "$WORLD/asked"; read -r _ < "$WORLD/go" ;; esac
+case "${mode#wait}" in
   down) exit 255 ;;
   broken) echo started; exit 255 ;;
   late) echo started; exit 124 ;;
-  wait) echo > "$WORLD/asked"; read -r _ < "$WORLD/go" ;;
 esac
 HOME="$WORLD/there"; export HOME
 cd "$HOME" || exit 1
 eval "exec ${last##* -- }"
 ''',
 }
+# The dotfiles' script for Codex in short: when it fails it leaves a file whose content is part of its own text, so it is due again (tests/container-mode runs the real one).
+CODEX_SCRIPT = """#!/bin/sh
+# %s {{ $marker := joinPath (toString .chezmoi.destDir) "not-ready" }}{{ if stat $marker }}{{ include $marker }}{{ end }}
+echo x >> "$HOME/codex-tries"
+if [ -e "$HOME/no-trust" ]; then date +%%N > "$HOME/not-ready"; else rm -f "$HOME/not-ready" "$HOME/codex-untrusted"; fi
+"""
 # The dotfiles' script for T3's settings: the window is part of the program's entry, idleCompaction is not.
 SETTINGS_SCRIPT = """#!/usr/bin/env python3
 import json, os, subprocess, sys
@@ -106,7 +112,7 @@ class World(unittest.TestCase):
         subprocess.run(["git", "clone", "-q", str(cls.w / "remote.git"), str(cls.w / "author")], check=True, capture_output=True)
         cls.source({"dot_rules": "one\n", ".chezmoiignore": '{{ dig "without" "" . }}\n', "dot_config/agent-harness/create_seat-models.json": "{}\n", "dot_t3/private_userdata/modify_private_settings.json": SETTINGS_SCRIPT % ("500000", "off"),
                     "run_onchange_after_10_mark.sh": '#!/bin/sh\necho ran >> "$HOME/script-ran"\n# one\n',
-                    "run_onchange_after_96_container_codex_hook_trust.sh": '#!/bin/sh\n[ -e "$HOME/no-trust" ] || rm -f "$HOME/codex-untrusted"\n'})
+                    "run_onchange_after_96_container_codex_hook_trust.sh.tmpl": CODEX_SCRIPT % "one"})
         for name in ("here", "there"):
             cls.make_home(cls.w / name)
         here = cls.w / "here"
@@ -348,7 +354,7 @@ class Following(World):
         self.source({"dot_rules": "two\n"})
         self.move_here()
         state, unreadable = self.there / ".t3/runtime/service-state.json", "the state of T3's update cannot be read"
-        for text, reason in ((json.dumps({"update": {"status": "pending"}}), "T3 updates itself there"), ("{", unreadable), (json.dumps({"update": {"status": "a new word"}}), unreadable), (None, unreadable)):
+        for text, reason in ((json.dumps({"update": {"status": "pending"}}), "T3 updates itself"), ("{", unreadable), (json.dumps({"update": {"status": "a new word"}}), unreadable), (None, unreadable)):
             with self.subTest(text):
                 state.write_text(text) if text else state.unlink()
                 row = self.follow()
@@ -375,10 +381,13 @@ class Following(World):
         self.move_here()
         self.settings(self.here, sidebarAutoSettleAfterDays=5)
         before, state = self.settings(self.there), self.there / ".t3/runtime/service-state.json"
-        (self.there / "at-gate").write_text("echo '{\"update\": {\"status\": \"pending\"}}' > \"$HOME/.t3/runtime/service-state.json\"\n")
-        row = self.follow()
-        self.assertEqual((row["outcome"], row["reason"], self.rules_there(), self.settings(self.there)), ("skipped", "T3 updates itself there", "two\n", before))
-        dump(state, {"update": {"status": "committed"}})
+        for command, rules in (("diff", "one\n"), ("cat", "two\n")):   # the last step before the apply there writes, and the one before T3's settings are written
+            with self.subTest(command):
+                (self.there / "at-render").write_text('case "$1" in *" %s "*) echo \'{"update": {"status": "pending"}}\' > "$HOME/.t3/runtime/service-state.json" ;; esac\n' % command)
+                row = self.follow()
+                self.assertEqual((row["outcome"], row["reason"], self.rules_there(), self.settings(self.there)), ("skipped", "T3 updates itself", rules, before))
+                dump(state, {"update": {"status": "committed"}})
+        (self.there / "at-render").unlink()
         (self.there / "at-gate").write_text('mkdir "$WORLD/proc/77"\nprintf "claude\\0" > "$WORLD/proc/77/cmdline"\n')
         self.assertEqual(self.follow()["waiting"], ["~/.t3/userdata/settings.json"])
         self.assertEqual(self.settings(self.there)["providerInstances"], before["providerInstances"])
@@ -414,29 +423,35 @@ class Following(World):
         self.assertEqual(self.follow()["outcome"], "followed")
         self.assertEqual((self.settings(self.there)["theme"], self.settings(self.there)["idleCompaction"]), ("therexxxx", "on"))
 
-    def test_a_codex_without_trust_in_our_hooks_gets_one_more_try_and_never_fails_the_run(self):
+    def test_a_codex_that_is_not_ready_never_fails_a_run_and_every_run_tries_again(self):
         self.assertEqual(self.follow()["codex"], "trusted")
-        self.assertFalse((self.there / "mise-ran").exists())
-        (self.there / "codex-untrusted").touch()
-        (self.there / "no-trust").touch()   # the trust step fails again
-        row = self.follow()
-        self.assertEqual((row["outcome"], row["codex"]), ("followed", "untrusted"))
+        tried = lambda: len((self.there / "codex-tries").read_text().splitlines())
+        self.assertEqual(tried(), 1)   # not due, so only the first apply of that home ran it
+        for name in ("codex-untrusted", "no-trust"):
+            (self.there / name).touch()
+        self.source({"run_onchange_after_96_container_codex_hook_trust.sh.tmpl": CODEX_SCRIPT % "two"})
+        self.move_here()
+        for tries in (2, 3):
+            row = self.follow()
+            self.assertEqual((row["outcome"], row["codex"], tried()), ("followed", "untrusted", tries))
         self.assertEqual(self.compare()[1]["different"], ["trust of the Codex hooks"])
         (self.there / "no-trust").unlink()
-        self.assertEqual((self.follow()["codex"], (self.there / "mise-ran").read_text()), ("repaired", "install codex\n" * 2))
-        self.assertEqual(self.compare()[0], 0)
+        self.assertEqual((self.follow()["codex"], tried(), self.compare()[0]), ("trusted", 4, 0))
 
-    def test_a_path_taken_here_from_the_same_commit_while_a_run_is_at_work_arrives_too(self):
-        change = self.source({"dot_rules": "two\n", "dot_other": "new\n"})
-        (self.w / "mode").write_text("wait")
-        self.assertEqual(self.apply("--contains", change, "--leave-pending", "~/.rules", "~/.other").returncode, 0)
-        self.wait_for("asked")
-        (self.w / "mode").unlink()
-        self.assertEqual(self.apply("--contains", change, "~/.rules").returncode, 0)
-        self.assertEqual(self.followed()["reason"], "a T3 update or another run has the lock")
-        subprocess.run(["sh", "-c", 'echo > "$1"', "sh", str(self.w / "go")], check=True, timeout=60)
-        self.assertEqual(self.followed()["outcome"], "followed")
-        self.assertEqual((self.rules_there(), [row["outcome"] for row in self.log()]), ("two\n", ["skipped", "followed", "followed"]))
+    def test_a_path_taken_here_while_a_run_is_at_work_arrives_too_however_that_run_ends(self):
+        for ending, outcome in (("", "followed"), ("down", "skipped"), ("late", "failed")):
+            with self.subTest(outcome):
+                self.fresh_world()
+                change = self.source({"dot_rules": "two\n", "dot_other": "new\n"})
+                (self.w / "mode").write_text("wait" + ending)
+                self.assertEqual(self.apply("--contains", change, "--leave-pending", "~/.rules", "~/.other").returncode, 0)
+                self.wait_for("asked")
+                (self.w / "mode").unlink()
+                self.assertEqual(self.apply("--contains", change, "~/.rules").returncode, 0)
+                self.assertEqual(self.followed()["reason"], "a T3 update or another run has the lock")
+                subprocess.run(["sh", "-c", 'echo > "$1"', "sh", str(self.w / "go")], check=True, timeout=60)
+                self.assertEqual(self.followed()["outcome"], "followed")
+                self.assertEqual((self.rules_there(), [row["outcome"] for row in self.log()]), ("two\n", ["skipped", outcome, "followed"]))
 
     def test_a_process_that_cannot_be_started_is_one_line_and_no_failure(self):
         (self.here / "no-systemd").touch()
@@ -544,7 +559,9 @@ class Comparing(World):
         (self.here / ".rules").write_text("by hand\n")
         self.assertEqual(self.compare()[1]["different"], ["pending here, not there: ~/.rules"])
         (self.there / ".rules").write_text("by hand there\n")
-        self.assertEqual(self.compare()[1]["different"], ["changed by hand there: ~/.rules"])
+        self.assertEqual(self.compare()[1]["different"], ["pending on both, but not the same: ~/.rules"])
+        (self.there / ".rules").unlink()
+        self.assertEqual(self.compare()[1]["different"], ["pending on both, but not the same: ~/.rules"])
         (self.there / ".rules").write_text("by hand\n")   # the same edit on both
         self.assertEqual(self.compare()[0], 0)
         (self.here / ".rules").write_text("one\n")
@@ -553,16 +570,15 @@ class Comparing(World):
         dump(self.there / ".config/chezmoi/chezmoi.json", {"data": {"profile": "personal", "without": ".rules"}})
         self.assertEqual(self.compare()[0], 0)
 
-    def test_an_edit_there_to_a_file_that_is_only_pending_here_is_named(self):
+    def test_a_file_pending_on_both_is_named_when_it_differs_unless_programs_write_into_it(self):
         self.source({"dot_rules": "two\n"})
         self.move_here()
-        self.source({"dot_rules": "three\n"})
+        self.source({"dot_rules": "three\n", "dot_t3/private_userdata/modify_private_settings.json": SETTINGS_SCRIPT % ("300000", "on")})
         for home in (self.here, self.there):
             git(home / ".local/share/chezmoi", "pull", "-q", "--ff-only")
         self.assertEqual(((self.here / ".rules").read_text(), self.rules_there()), ("two\n", "one\n"))
-        self.assertEqual(self.compare()[0], 0)   # two older versions, nobody's edit
-        (self.there / ".rules").write_text("by hand\n")
-        self.assertEqual(self.compare()[1]["different"], ["changed by hand there: ~/.rules"])
+        self.assertNotEqual(self.settings(self.here), self.settings(self.there))
+        self.assertEqual(self.compare()[1]["different"], ["pending on both, but not the same: ~/.rules"])
 
     def test_a_program_entry_that_differs_is_named(self):
         self.settings(self.there, providerInstances={"claudeAgent": {"driver": "claudeAgent", "config": {"autoCompactWindow": "1"}}, "codex": {"driver": "codex"}})

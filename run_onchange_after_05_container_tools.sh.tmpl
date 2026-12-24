@@ -20,7 +20,7 @@ export PATH="$HOME/.local/bin:$HOME/.local/share/mise/shims:$PATH"
 command -v mise >/dev/null 2>&1 || { log ERROR "mise is not on PATH; the image installs it"; exit 1; }
 
 {{ if $agentHost -}}
-# Codex (conf.d/agent-host-codex.toml) comes last and by itself: without it the agent host still starts. {{ include "dot_config/mise/conf.d/agent-host-codex.toml" | sha256sum }}
+# Script 96 installs Codex (conf.d/agent-host-codex.toml), because the agent host must start without it too.
 export MISE_DISABLE_TOOLS=codex
 {{ end -}}
 log INFO "mise install"
@@ -31,7 +31,4 @@ T3_PIN_VERSION='{{ $pin.version }}' T3_PIN_SHA256_X64='{{ $pin.sha256X64 }}' T3_
   "$HOME/.local/user_scripts/install_t3.sh" || exit 1
 missing=$(mise ls --missing 2>&1)   # stderr too, as the c6 check reads it
 [ -z "$missing" ] || { log ERROR "mise tools are still missing after the install:"; printf '%s\n' "$missing" >&2; exit 1; }
-{{ if $agentHost -}}
-MISE_DISABLE_TOOLS= mise install codex || log ERROR "Codex did not install; everything else did. Try again here with: mise install codex"
-{{ end -}}
 log INFO "done"
