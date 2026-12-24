@@ -24,7 +24,7 @@ esac
 
 
 @unittest.skipUnless(shutil.which("chezmoi"), "chezmoi needed")
-class Timer(Case):
+class TheTimer(Case):
     def setUp(self):
         super().setUp()
         self.src = self.home / "src"
