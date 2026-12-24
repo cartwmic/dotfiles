@@ -534,13 +534,14 @@ class DesktopApp(Case):
         for name, value in app.items():
             setattr(self.app, name, value)
         (self.home / ".config/agent-harness/t3-nightly.json").write_text(json.dumps({"machines": [{"name": "work-computer", "on": True, "login": "the-item"}]}))
-        clock, self.told = [0.0], []
+        self.clock, self.told = [0.0], []
+        clock = self.clock
 
         class World(self.job.World):
             now = staticmethod(lambda: clock[0])
 
             def sleep(world, seconds):
-                clock[0] += seconds
+                clock[0] += seconds * 10   # each look starts node, so there are fewer of them
 
             def not_now(world):
                 return None
@@ -597,6 +598,7 @@ class DesktopApp(Case):
             self.app.asked.clear()
             line = self.night("ready", end, asleep=False)
             self.assertEqual((line["result"], line["why"], len(self.told)), ("failed", "%s is not there after 30 minutes. T3 was left alone" % NEW, 1))
+            self.assertTrue(30 * 60 < self.clock[0] <= 40 * 60)
             self.assertEqual([tag for tag, _ in self.app.asked], ["server.updateServer", "server.commitDesktopUpdate"])
 
     def test_a_login_that_has_ended_is_told_and_a_new_pairing_replaces_it(self):
