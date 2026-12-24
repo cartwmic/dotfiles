@@ -88,7 +88,7 @@ On the personal profile `kgate` takes any git repository. Two questions decide w
 
   | File | Fetched |
   |---|---|
-  | `go.work`, else `go.mod` | Go, the version of its `toolchain` or `go` line |
+  | `go.work`, else `go.mod` | Go, the version of its `toolchain` or `go` line. The newest one when that is older than 1.21 or missing: before 1.21 nothing checked that line, and the project's tests may need more |
   | `pom.xml` | Java 21, or the newer one that it or a `pom.xml` above it names, and Maven 3. Not for a `gradle` or `gradlew` command |
   | `build.gradle`, `settings.gradle` (also `.kts`), `gradlew` | Nothing: which Java and which Gradle a build needs is in its code. The first line says so, also beside a `pom.xml`, and names what to type: `--with java@temurin-21` or another version, and `--with gradle` when the build has no `gradlew`. For a build with two Javas type `--with` twice; Gradle runs on the first and finds the others in `/usr/lib/jvm` |
   | `Gemfile` | Ruby, the version of `.ruby-version` or its `ruby` line (`~> 3.3` is the newest 3), else the newest |
