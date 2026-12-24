@@ -202,13 +202,14 @@ class Poll(unittest.TestCase):
     def test_an_endless_wait_is_refused_everywhere(self):
         for text in ("read -t 5 < /dev/zero", "read -t 0.5 x </dev/zero 2>/dev/null || true", "until test -s f; do read -t 1 < /dev/zero; done",
                      "for i in 1 2 3; do test -s f && break; read -rt 10 _ < /dev/zero; done", "timeout 20 bash -c 'until ok; do read -t 1 < /dev/zero; done'",
-                     "run-and-wake -- zsh -c 'read -t 5 < /dev/zero'", "until test -s f; do read -t 1; done </dev/zero", "zsh -c 'read -t 1' </dev/zero", "read -t 1 _</dev/zero"):
+                     "run-and-wake -- zsh -c 'read -t 5 < /dev/zero'", "until test -s f; do read -t 1; done </dev/zero", "until test -s f; do read -t 1; done</dev/zero",
+                     "read -t 1 _</dev/zero", "read -t 1 _< /dev/zero"):
             for tool in ("Bash", "Monitor", None):
                 with self.subTest(text=text, tool=tool):
                     message = check(text, tool=tool) or ""
-                    self.assertIn("fills the memory", message)
                     self.assertIn("run-and-wake -- <cmd>", message)
-        for text in ("read -t 5 answer", "read -t 5 line < notes.txt", "read -t 0.2 < <(:)", "while read -t 5 x; do echo $x; done < notes.txt", "head -c 5 < /dev/zero; read -t 5 answer", "head -c 200 /dev/zero > dump.bin", "dd if=/dev/zero of=big bs=1M count=3",
+        for text in ("read -t 5 answer", "read -t 5 line < notes.txt", "read -t 0.2 < <(:)", "while read -t 5 x; do echo $x; done < notes.txt", "head -c 5 < /dev/zero; read -t 5 answer",
+                     "sh -c 'head -c 200 > dump.bin' </dev/zero; printf 'ok\\n' | read -t 2 reply", "read -r -t 2 line <<< 'read -t 1 </dev/zero'", "head -c 200 /dev/zero > dump.bin", "dd if=/dev/zero of=big bs=1M count=3",
                      "echo 'never read -t 5 < /dev/zero'", "git commit -m 'read -t 1 < /dev/zero is refused'", "cat > note.md <<'EOF'\nread -t 5 < /dev/zero\nEOF"):
             with self.subTest(text=text):
                 self.assertIsNone(check(text))

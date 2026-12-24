@@ -1232,17 +1232,18 @@ def _unescaped_backtick(body):
 
 
 def _reads_zero(words):
-    """True when the command's input is /dev/zero, also with no space before the redirect (`read -t 1 _</dev/zero`, which Scan keeps as one word)."""
-    return _strip_redirects(words)[1] == ("file", "/dev/zero") or any(word.endswith("</dev/zero") for word in words)
+    """True when the command's own input is /dev/zero, also where Scan keeps the redirect on the word before it (`_</dev/zero`, `_< /dev/zero`)."""
+    stdin = _strip_redirects(words)[1]
+    return stdin == ("file", "/dev/zero") or stdin is None and re.search(r"[^<\s]< ?/dev/zero( |$)", " ".join(words)) is not None
 
 
 def _endless_wait(walk):
-    """True for a `read -t` whose input is /dev/zero: its own, or that of the loop or the `sh -c` around it."""
+    """True for a `read -t` whose input is /dev/zero: its own, or that of the loop around it."""
     timed = [cmd for cmd in walk.cmds if _base(cmd.words[0]) == "read" and any(re.match("-[A-Za-z]*t", word) for word in cmd.words[1:])]
-    if any(cmd.stdin == ("file", "/dev/zero") or _reads_zero(cmd.words) for cmd in timed):
+    if any(cmd.stdin == ("file", "/dev/zero") or cmd.stdin is None and _reads_zero(cmd.words) for cmd in timed):
         return True
-    around = any(words and (words[0] == "done" or _base(words[0]) in SHELLS) and _reads_zero(words) for scan in walk.scans for words in scan.commands)
-    return around and any(cmd.stdin is None for cmd in timed)
+    loop = any(words and words[0].split("<")[0] == "done" and _reads_zero(words) for scan in walk.scans for words in scan.commands)
+    return loop and any(cmd.stdin is None and not cmd.piped for cmd in timed)
 
 
 def poll_rule(walk, ctx):
