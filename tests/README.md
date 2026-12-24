@@ -185,9 +185,8 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/t3-hook/` | The coordinator's T3 hook on the work profile, and its removal on every personal machine: the Claude Code settings entries (`dot_claude/modify_settings.json.tmpl`) and the Cursor hooks (`dot_cursor/modify_hooks.json.tmpl`). |
 | `tests/t3-hub/` | T3 and Claude Code seats: the hub provider instances, token-saving settings, what the installed Claude Code lists to the model under each seat file, the seat env, the cache and Fizzy Grove binary checks and the homelab chat seat's standing check. |
 | `tests/t3-link-renew/` | `t3-link-renew`: renews the T3 environment links before they expire. |
-| `tests/t3-pin/` | `install_t3.sh` in pinned mode (container mode). |
+| `tests/t3-pin/` | `install_t3.sh --container`: which T3 version a starting container machine gets. |
 | `tests/t3-settings-mode/` | `~/.t3/userdata/settings.json` stays mode 600: the T3 settings modify script is named `modify_private_settings.json.tmpl`, and chezmoi leaves a 600 file at 600. |
-| `tests/t3-pin-check/` | `t3_pin_check.py`. |
 | `tests/t3-service/` | The Linux T3 service unit script, the default limits for the agents' group, the mark for systemd-oomd, and `agent-limits`. |
 | `tests/t3-text-gate/` | The check of public text in T3's own pull request and issue tools: each harness's payload through its installed hook command, broken and missing parts, the off switch and the log. |
 | `tests/t3-workflows/` | The T3 workflows (`dot_t3/workflows`): askOwner, vouch, stewards, the look-back jobs and the counting program they send to linked computers, coordinator-clear, decision (and the `scripts/decision-measures.py` numbers). |
