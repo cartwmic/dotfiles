@@ -80,7 +80,7 @@ new (Object.getPrototypeOf(async () => {}).constructor)('ref', code)(ref).then(c
 
     def test_personal_linux_names_the_site_when_it_cannot_sign_in(self):
         text = render("personal", "linux")
-        self.assertIn("If there is none, stop and tell your lead which site it is.", text)
+        self.assertIn("If there is none, stop and tell your lead which site it is, and whether 1Password was locked.", text)
         self.assertIn("If there is only a passkey you cannot use or a backup code, stop and tell your lead which site it is.", text)
 
     def test_personal_macos_focuses_chrome_and_keeps_the_personal_text(self):

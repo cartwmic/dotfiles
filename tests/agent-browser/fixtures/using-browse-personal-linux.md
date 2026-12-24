@@ -53,14 +53,14 @@ Keep screen input short: every agent on the desktop shares it.
 ## Sign in
 Open the page first: it may be signed in already. If it asks for a sign-in, use a login only on the site the task needs, and try these two ways in this order. A password goes into its field and must never appear in a message, a file, a command line, a log or a screenshot.
 
-**First, the 1Password extension.** `browser-1password status` prints `on` when it is installed. It is open only while Michael has his 1Password app unlocked. Never type, look for or ask for his password, and never unlock the app.
+**First, the 1Password extension.** If `browser-1password status` does not print `on`, skip this way. The extension is open only while Michael has his 1Password app unlocked. Never type, look for or ask for his password, and never unlock the app.
 1. Raise the window as above, then click the username field with Browse.
 2. Wait about 2 seconds, then `agent-desktop shot /tmp/x.png` and read the image. A small menu under the field offers the logins saved for this site. No menu, or a lock in it: 1Password is locked or has no login here. Go on with the `developer` vault.
 3. Click the login of his personal account in that menu with `agent-desktop click X Y`. Submit with Browse, then `snapshot` to confirm you are signed in.
 Use nothing but that menu. Do not open the 1Password popup or app, do not search or list items or vaults, and do not show or copy a password. Never use a login from a work account. If two logins fit and the task does not say which, ask your lead.
 
 **Second, the `developer` vault,** the only one agents can read with a command. The command in step 3 is the only one that puts the password into the field:
-1. Find the login by its address, without showing a password: `op item list --vault developer --categories Login --format json`. Its host must be exactly the page's host. If there is none, stop and tell your lead which site it is.
+1. Find the login by its address, without showing a password: `op item list --vault developer --categories Login --format json`. Its host must be exactly the page's host. If there is none, stop and tell your lead which site it is, and whether 1Password was locked.
 2. Type the username with Browse. Then take a `snapshot()` and note the ref of the password field.
 3. Put your item id, the ref, the host and the tab into this command and run it in the shell:
 ```
