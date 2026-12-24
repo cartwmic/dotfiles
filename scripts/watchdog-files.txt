@@ -1,6 +1,6 @@
 # The files the watchdog scenario (test_watchdog_is_crash_aware_and_logs_every_scan_first) reads. One extended regex per line, matched with
 # `grep -E` against a changed path. The "Watchdog scenario" step in .github/workflows/ci.yml runs the 35 s test on a PR that changes any of them.
-# Found by running the one test with every file it reads or runs recorded (dotfiles#1960); the run of scripts/quiet-bench.py was found only by also recording child processes. tests/ci-coverage/test_watchdog_files.py fails on a line that matches no tracked file.
+# Found by running the one test with every file it reads or runs recorded (dotfiles#1960). tests/ci-coverage/test_watchdog_files.py fails on a line that matches no tracked file.
 # The workflow files and the clients they load:
 ^dot_t3/workflows/[a-z-]+\.ts$
 ^dot_local/share/agent-harness/agent_check/intent-check\.ts$
@@ -11,8 +11,6 @@
 ^dot_local/share/agent-harness/agents\.json$
 ^dot_config/private_agent-harness/schedule-approvals\.yaml$
 ^tests/seat-models/fixtures/seat-models\.json$
-# A script the harness runs as a program (replay-db builds the scenario's scratch database):
-^scripts/quiet-bench\.py$
 # The scenario's own harness and test file:
 ^tests/t3-workflows/(harness_lib|node_worker|test_t3_workflows_gate_and_watchdog)\.py$
 ^tests/t3-workflows/(node_worker|ts_loader)\.js$

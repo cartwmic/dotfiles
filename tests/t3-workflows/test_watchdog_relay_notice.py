@@ -70,7 +70,7 @@ same(isRelayTarget(dest), true, 'complete relay file');
     def test_a_relayed_message_is_told_and_logged(self):
         scenario("relay-delivered", r"""
 fs.writeFileSync(relay, config);
-same((await deliverNotice('quiet', dest, 'still waiting')).ok, true, 'relayed');
+same((await deliverNotice('no-alarm', dest, 'still waiting')).ok, true, 'relayed');
 same(calls(commands), ['send --wait'], 'one relay send');
 same(events().map(r => [r.outcome, r.route, r.state, r.notifyFailures, r.marker, r.destination]), [['sent', 'relay', 'delivered', 0, sentMarker(), dest]], 'delivery log');
 """)

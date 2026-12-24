@@ -34,7 +34,6 @@ from agent_check.domain.models import (
     CheckMode,
     DEFAULT_MODEL,
     INTENT_KINDS,
-    parse_quiet_input,
     validate_model,
 )
 from agent_check.domain.routing import role_for_rule
@@ -48,7 +47,6 @@ from agent_check.usecases.engine import (
 )
 from agent_check.usecases.utility_sample import WINDOW_DAYS, sample_rule
 from agent_check.usecases.churn import parse_churn_input, run_churn
-from agent_check.usecases.quiet import run_quiet
 
 
 def _utc_now() -> str:
@@ -116,7 +114,7 @@ def _load_gold_jsonl(path: Path) -> List[Tuple[str, bool]]:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="agent-check",
-        description="System One OpenRouter decision-model checks (stop, intent, claim-check, churn, quiet, mode, bench, utility-sample, prepare-rollback).",
+        description="System One OpenRouter decision-model checks (stop, intent, claim-check, churn, mode, bench, utility-sample, prepare-rollback).",
     )
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -163,10 +161,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_churn = sub.add_parser("churn", help="Say whether a review and its rechecks make progress or go round in circles (JSON on stdin); prints JSON.")
     p_churn.add_argument("--model", default=None, help="Approved OpenRouter decision model (default from routing).")
     p_churn.add_argument("--timeout", type=float, default=None, help=f"HTTP timeout seconds (default {DEFAULT_TIMEOUT_S:g} from routing).")
-
-    p_quiet = sub.add_parser("quiet", help="Judge quiet threads: done, waiting, handoff or unclear (JSON on stdin, at most 20 threads); prints JSON verdicts and the threads whose call failed.")
-    p_quiet.add_argument("--model", default=None, help="Approved OpenRouter decision model (default from routing).")
-    p_quiet.add_argument("--timeout", type=float, default=None, help=f"HTTP timeout seconds (default {DEFAULT_TIMEOUT_S:g} from routing).")
 
     p_bench = sub.add_parser("bench", help="Evaluate a rule against a >=40y/40n gold set (>=90%% precision and >=90%% recall).")
     p_bench.add_argument("--rule", required=True, help="Rule name to benchmark.")
@@ -323,41 +317,6 @@ def main(argv: Optional[List[str]] = None) -> int:
                 route=route,
             )
             print(json.dumps({"verdict": result.verdict, "summary": result.summary}))
-            return 0
-
-        if args.cmd == "quiet":
-            try:
-                threads = parse_quiet_input(json.loads(sys.stdin.read()))
-            except json.JSONDecodeError:
-                raise ValueError("quiet: stdin is not JSON") from None  # never echo the input
-
-            def quiet_classifier() -> OpenRouterDecisionAdapter:
-                # With no key it sets api_key to "" and only classify() raises. Fail here, once, so no thread is attempted and none is blamed.
-                adapter = OpenRouterDecisionAdapter(timeout_s=args.timeout, **adapter_limits_kw)
-                if not adapter.api_key:
-                    raise RuntimeError("missing OPENROUTER_API_KEY")
-                return adapter
-
-            verdicts, errors = run_quiet(
-                threads=threads,
-                model=args.model,
-                session=session,
-                get_classifier=quiet_classifier,
-                log=log,
-                now_utc=_utc_now,
-                now_ms=_ms_now,
-                new_id=_new_id,
-                route=route,
-            )
-            print(
-                json.dumps(
-                    {
-                        "verdicts": [{"threadId": v.thread_id, "messageId": v.message_id, "step": v.step, "verdict": v.verdict} for v in verdicts],
-                        "errors": [{"threadId": e.thread_id, "messageId": e.message_id, "step": e.step} for e in errors],
-                    },
-                    separators=(",", ":"),
-                )
-            )
             return 0
 
         if args.cmd == "pragmatism":

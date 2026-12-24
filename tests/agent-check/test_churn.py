@@ -117,7 +117,7 @@ class Churn(unittest.TestCase):
             self.assertEqual((code, out), (2, ""), stdin)
             self.assertNotIn("private text", err)
         raw = json.loads(self.routing.read_text())
-        raw["roles"]["churn"] = {**raw["roles"]["quiet"], "status": "disabled", "questions": {
+        raw["roles"]["churn"] = {**raw["roles"]["intent"], "status": "disabled", "questions": {
             q: {"instructions": q, "criteria": {"true": "yes", "false": "no"}} for q in churn.QUESTIONS}}
         self.routing.write_text(json.dumps(raw))
         code, _, err = self.run_cli(json.dumps({"rounds": [rnd(["a"]), rnd([])]}))
