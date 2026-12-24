@@ -53,7 +53,8 @@ corrected record is refused while the card with the older one is open. The
 message says how to withdraw that card and ask again.
 
 The file gains `sha256` and, with `--ask`, `card` (the decision run ID). No vouch round
-rewrites the owner's words. The card shows the exact record. The owner can
+rewrites the owner's words. The card shows the exact record, and the
+answer goes to the thread that ran `--ask`. The owner can
 answer directly on desktop or mobile. Main can relay a listed choice with
 `decision-answer send --owner-message <id>` using a nonblank user message
 sent in Main from mobile or web, or by the outside sign-in whose id is in

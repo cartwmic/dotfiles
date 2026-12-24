@@ -25,7 +25,7 @@ Carry one ordinary change alone from the owner's request to the closeout: write 
 <!-- rule lead-jobs tier=4 -->
 - Run tests with `kgate test` and other heavy commands with `kgate`.
 <!-- rule lead-own-read tier=4 -->
-- Read the whole diff yourself, also when a helper wrote it, then `change review` gets the fresh review. When it is ready, send the landing thread named in your brief one message with the PR, its head and what the install needs.
+- Read the whole diff yourself, also when a helper wrote it, then `change review` gets the fresh review. When it is ready, send the landing thread named in your brief one message with the PR, its head and what the install needs, and watch the PR until it merges.
 <!-- rule lead-flaky-tests tier=4 -->
 - Rerun a flaky test at most three times, all at once. Then file it and get its cause fixed as high priority.
 <!-- rule lead-proof tier=4 target=3 -->
