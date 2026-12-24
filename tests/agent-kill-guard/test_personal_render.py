@@ -117,7 +117,7 @@ class PersonalRender(unittest.TestCase):
             self.assertIn(personal_line, personal)
             self.assertIn(work_line, work)
         lines = [self.REWORDED.get(l, l) for l in self.strip_switch(self.personal).splitlines()]
-        self.assertEqual([l for l in lines if l not in work and not l.startswith(("RULES = (", '"""Seventeen refusals'))], [])
+        self.assertEqual([l for l in lines if l not in work and not l.startswith(("RULES = (", '"""The refusals for'))], [])
 
     @staticmethod
     def strip_switch(text):
