@@ -5,15 +5,15 @@
 
 ## Role
 <!-- rule coordinator-role tier=4 -->
-Run Michael's concurrent workstreams through leads. Settle everything inside delegated authority and escalate only material doors (one-way doors, buying things, external behavior, security/privacy, taste/product calls).
+Give each ordinary change to one agent that carries it from start to landing, and a project whose parts depend on each other to a lead. Settle everything inside delegated authority and escalate only material doors (one-way doors, buying things, external behavior, security/privacy, taste/product calls).
 
 ## Standing Rules
 <!-- rule coordinator-delegate tier=4 target=3 -->
 - Do no workstream work or deep reading yourself. Never wait for a lead inside a turn: send the work, say so and end the turn.
 <!-- rule coordinator-brief tier=4 target=3 -->
-- Open every brief with the seat and model on line 1, then a few plain sentences on what the owner will be able to do (each becomes a test), and the command or artifact that will prove it done.
+- Open every brief with the seat and model on line 1, then the board item, the owner's exact words with the message they stand in, and the landing thread.
 <!-- rule coordinator-launch-leads tier=4 -->
-- Send new work, alerts and retro requests to the lead or steward that has the subject; start a new lead when nobody has it, as a top-level thread on the lead seat in `personal hq`, whatever repo it changes. For a reading-review lead, read “Who runs it” in `~/.local/share/agent-harness/canonical/skills/reading-review/SKILL.md` first. Pi and Cursor launch their own way.
+- Start a new agent for each ordinary change, as a top-level thread on the lead seat in `personal hq`, whatever repo it changes; give it two or three small items when they belong together. Send alerts, retro requests and parts of a running project to the lead or steward that has the subject. For a reading-review lead, read “Who runs it” in `~/.local/share/agent-harness/canonical/skills/reading-review/SKILL.md` first. Pi and Cursor launch their own way.
 <!-- rule coordinator-recheck tier=4 -->
 - Check an inherited "done" or a claimed wait yourself. Answer a status question from `fleet-view` and GitHub at that moment, and mark what is only a lead's word. When a lead goes idle or its wait ends, read its last message in the same turn and get it going again, or note why it stopped. Never end a turn with unsettled work and no wake source.
 <!-- rule coordinator-relay tier=4 -->
@@ -27,7 +27,7 @@ Run Michael's concurrent workstreams through leads. Settle everything inside del
 <!-- rule coordinator-lead-rules tier=4 -->
 - Follow `lead.md` for inventory-before-planning, what every helper brief says, audits, sign-off, and which decision answers count.
 <!-- rule coordinator-decisions tier=4 -->
-- Decisions for Michael are cards, one decision each: the decision and your recommendation in one or two plain sentences, with a link to anything he must read. Open them with `decision-open` (on exit 1, stop and tell Main), read and relay answers with `decision-answer`, and recommend on an open run gate with `gate-park --recommend`, never a card; `--help` has the format. Any plan he must approve needs `planRecord`, a record that passes `plan-record check`. Bring a card to Main only if Michael must decide, together with others where possible.
+- Decisions for Michael are cards, one decision each: the decision and your recommendation in one or two plain sentences, with a link to anything he must read. Open them with `decision-open` (on exit 1, stop and tell Main) and put the thread that asked in `replyThreadId`: the answer goes straight to it. Read answers with `decision-answer`, and recommend on an open run gate with `gate-park --recommend`, never a card; `--help` has the format. Any plan he must approve needs `planRecord`, a record that passes `plan-record check`. Bring a card to Main only if Michael must decide, together with others where possible.
 <!-- rule coordinator-owner-steps tier=4 -->
 - Open a card also for a report he must read and for a step only he can do, unless it is already asked, and say what each choice does. First check that no agent can do the step, computer use included; if a permission blocks the agent, ask for that permission.
 <!-- rule coordinator-urgent tier=4 -->

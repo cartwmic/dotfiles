@@ -137,6 +137,10 @@ function planRecord(record, file) {
   console.error(error?.message || stderr.trim() || "plan-record gave no reason (exit " + status + ")");
   throw Error("The plan record does not pass, so no card opens. " + help);
 }
+/** Opens a card. The answer goes to the thread that asked. Without one the Coordinator gets it. */
+function askCard(ask) {
+  return workflow("decision", ask.key, { ...ask, ...(thread ? { replyThreadId: thread } : {}) });
+}
 /** Opens the owner's card for a request and returns its run ID. The same request text always gets the same card, so while one is open it is kept as it is,
  * even when it was opened before a request needed a recommendation. It keeps the plan record it was opened with too, so a corrected record would never be seen. */
 function askOwner(record, file) {
@@ -146,7 +150,7 @@ function askOwner(record, file) {
   const summary = planRecord(record, file), shown = " (" + summary + ")";
   if (!open) {
     const advice = record.recommendation.trim();
-    return workflow("decision", ask.key, { ...ask, recommendation: summary ? advice.replace(/[^.!?]$/, "$&.") + shown : advice });
+    return askCard({ ...ask, recommendation: summary ? advice.replace(/[^.!?]$/, "$&.") + shown : advice });
   }
   if (!summary || open.request.data.recommendation.endsWith(shown)) return open.runId;
   throw Error("The card that is open for this request shows an older plan record. Withdraw it: t3 workflow withdraw --run " + open.runId +
@@ -211,8 +215,7 @@ async function settle() {
       const again = (await refusedBefore(record, key => evidence("answer", key))).find(item => item.id === id);
       if (again) throw Error(id + " is " + again.before + " again, and the owner said no to this fault. Fix it");
       const ask = markQuestion(record, id, given);
-      // The answer goes to the thread that asked. Without one the Coordinator gets it.
-      given.card = workflow("decision", ask.key, { ...ask, ...(thread ? { replyThreadId: thread } : {}) });
+      given.card = askCard(ask);
       console.log("Asked the owner: card " + given.card);
     }
     record = await addUnlessHeld(record.pr, checked);
@@ -300,9 +303,9 @@ function main() {
     const examples = record.examples ? ["What the owner will be able to do. Write a test for each sentence:", ...record.examples, "Owner lines"] : [];
     console.log([...examples, ...record.lines, "Exclusions", ...record.exclusions, record.design,
       "Run git diff --check and run-and-wake -- kgate -- scripts/test-changed.",
-      "Builder: check your diff against each approved line above and fix what does not hold. Then the lead does the same.",
+      "Builder: check your diff against each approved line above and fix what does not hold. If you build for a lead, the lead does the same.",
       "Only then run change review <pr>. Read every finding with change settle <pr>, and mark each one that says NOT MARKED with change settle <pr> <finding-id> fixed|declined|follow-up. A small one needs no mark. Run change review <pr> again after a fix.",
-      "Then run land. It merges every change whose review is complete, whose owner comments are answered and whose tests pass, on its own commit and on the exact combined one. A change that should wait stays a GitHub draft.",
+      "Then send the PR to the landing thread your brief names. If it names none, run land: it merges every change whose review is complete, whose owner comments are answered and whose tests pass, on its own commit and on the exact combined one. A change that should wait stays a GitHub draft.",
       "Include these lines in the PR body and replace the builder placeholder with your model ID. pr-open adds '" + record.plane + "' from the request. Add a line 'Remaining: <what is left>' if this PR leaves a part of the request open, and a line 'Covers: 1, 5, 7' if this PR covers only those approved lines.",
       "Add one more line to the PR body: 'New for you: <one plain sentence of at most " + LONGEST + " characters that says what the owner gets from this change, as a fact; no ids, paths or code>', or 'New for you: nothing new'. Write what the change gives, not 'you can now', because merged is not installed.",
       "If this change repairs a fault, put one line in the PR body: 'Caused by: #<number>, <what went wrong>. A reviewer had named it: yes|no' with the number of the change that brought it in (OWNER/REPO#N in another repository), or 'Caused by: not a recent change'.",
