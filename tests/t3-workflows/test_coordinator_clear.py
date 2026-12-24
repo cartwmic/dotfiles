@@ -69,10 +69,43 @@ runScenario(async () => {
   same(C.checkStateFile(f, NOW).reason, 'stale', 'a note not newer than before the update is stale');
   put('', NOW + 5000);
   same(C.checkStateFile(f, NOW).reason, 'empty', 'an empty note is empty');
-  put(Array.from({ length: 61 }, (_, i) => `line ${i + 1}`).join('\n') + '\n', NOW + 5000);
+  put('## Thread ids\n' + '- a line\n'.repeat(60), NOW + 5000);
   same(C.checkStateFile(f, NOW).reason, 'too-long', 'a note of 61 lines is too long');
-  put(Array.from({ length: 60 }, (_, i) => `line ${i + 1}`).join('\n') + '\n', NOW + 5000);
+  put('## Thread ids\n' + '- a line\n'.repeat(59), NOW + 5000);
   same([C.checkStateFile(f, NOW).ok, C.checkStateFile(f, NOW).lines], [true, 60], 'a note of exactly 60 lines passes');
+  // open work: only four parts may stand in the note, and the reason names the others and the board
+  const partsOf = (...parts) => ['# Coordinator State (rewritten)', 'Last daily look: 2026-12-24T17:00Z', ...parts.flatMap((part) => [`## ${part}`, '- a line'])].join('\n') + '\n';
+  put(partsOf('Standing instructions (the owner, in chat)', 'Unsent FYIs (since 06:16Z)', 'Held threads', 'Thread ids'), NOW + 5000);
+  same(C.checkStateFile(f, NOW).ok, true, 'a note with only the four parts passes');
+  for (const part of ['Conversations in flight', 'In flight', 'Later', 'Held threads and work in flight']) {
+    put(partsOf('Standing instructions', part), NOW + 5000);
+    const got = C.checkStateFile(f, NOW);
+    same([got.reason, got.detail], ['open-work', `## ${part}: Open work does not belong in the note. Put it on the board with plane-item, in the owner's words.`], `a note with the part "${part}" is refused`);
+  }
+  // outside those parts only the title, blank lines and the daily look may stand, whatever the loose text looks like
+  const top = '# Coordinator State\n\nLast daily look: 2026-12-24T17:00Z\n';
+  const parts = '## Standing instructions\n- **Rule:** text\n  more of it\n1. He said:\n* so it goes\n\n## Held threads\nNone.\n';
+  put(top + parts, NOW + 5000);
+  same(C.checkStateFile(f, NOW).ok, true, 'list items in an allowed part are not judged');
+  for (const [note, named] of [
+    [top + 'Conversations in flight: change 3 waits\n' + parts, 'Conversations in flight: change 3 waits'],
+    [top + '**In flight:** change 3\n' + parts, '**In flight:** change 3'],
+    [top + 'Conversations in flight\n- change 3\n' + parts, 'Conversations in flight, - change 3'],
+    ['# Conversations in flight\n- change 3 waits\n' + parts, '- change 3 waits'],
+    [top + '# In flight\n' + parts, '# In flight'],
+    [top + parts + '# In flight\n- change 3\n', '# In flight'],
+    [top + parts + '### In flight\n- change 3\n', '### In flight'],
+    [top + parts + '**Conversations in flight:**\n- change 3\n', '**Conversations in flight:**'],
+    [top + parts + 'In flight: change 3\n', 'In flight: change 3'],
+    [top, 'none of the four parts'],
+    ['- change 3\n', '- change 3'],
+    [top + 'a\nb\nc\nd\n' + parts, 'a, b, c'],
+    [top + 'x'.repeat(200) + '\n' + parts, 'x'.repeat(60)],
+  ]) {
+    put(note, NOW + 5000);
+    const got = C.checkStateFile(f, NOW);
+    same([got.reason, got.detail], ['open-work', `${named}: Open work does not belong in the note. Put it on the board with plane-item, in the owner's words.`], `refused: ${named}`);
+  }
   same([C.countLines(''), C.countLines('a\nb\n'), C.countLines('a\nb')], [0, 2, 2], 'lines are counted with or without the last newline');
 
   // the scratch bypass: a scratch thread and note only, real paths compared, fails closed on an unknown real thread
@@ -104,7 +137,8 @@ runScenario(async () => {
 
   // the briefs: the update names the marker and the cap; the helper names every busy reason, the fresh flag and its request id
   const ub = C.buildUpdateBrief('/x/STATE.md', 't3run-9');
-  for (const part of [M, 'at most 60 lines', 'STATE updated', 'under `## Unsent FYIs`']) same(ub.includes(part), true, `the update brief says: ${part}`);
+  same(/conversations in flight/i.test(ub), false, 'the update brief asks for no open work');
+  for (const part of [M, 'plane-item', "in the owner's words", 'at most 60 lines', 'STATE updated', 'under `## Unsent FYIs`']) same(ub.includes(part), true, `the update brief says: ${part}`);
   same(C.buildFreshContextMessage('/x/STATE.md', 't3run-9').includes('seats/coordinator.md'), true, 'the fresh message sends the Coordinator to its playbook');
   const sb = C.buildSendBrief('Haiku 5.5 xhigh (via Claude Code)', CO, 't3run-9', M, fresh);
   for (const word of ['queued', 'preparing', 'starting', 'running', 'waiting', 'activeRunId is not null', 'pendingRequestCount is above 0', 'blockedOnThreadWait is true', 'pendingBackgroundTasks is not empty', 'freshContext true', 'clientRequestId "coordinator-clear-t3run-9"']) same(sb.includes(word), true, `the helper's pre-send check names: ${word}`);
@@ -234,8 +268,8 @@ runScenario(async () => {
     return { outcome: r.result.outcome, calls: r.calls, rows: rows.filter((x) => x.action !== 'notice-check'), notices, note: text(statePath), saved: text(savedPath), reads, runId: r.runId, journal: script.journal };
   }
 
-  const LINES = (n) => Array.from({ length: n }, (_, i) => `line ${i + 1}`).join('\n') + '\n';
-  const NOTE = '# Coordinator State\n- Michael: standing rule\n- None.\n';
+  const LINES = (n) => '## Thread ids\n' + '- a line\n'.repeat(n - 1);
+  const NOTE = '# Coordinator State\n## Standing instructions\n- Michael: standing rule\n- None.\n';
   const names = (r) => r.calls.map((x) => x.name);
   const outcomes = (r) => r.rows.map((x) => x.outcome);
   // why a run stopped: the reason on its first skip row, else the outcome of its first row (a failure, a config failure, a disabled run, a clear)
@@ -255,7 +289,7 @@ runScenario(async () => {
   same(ok.calls[1].opts.model, { instanceId: seatModels.builder.instanceId, model: seatModels.builder.model, options: seatModels.builder.options }, 'a clear: the helper runs on the builder seat with its options (effort xhigh)');
   same(outcomes(ok), ['coordinator-cleared'], 'a clear: one row');
   const row = ok.rows[0];
-  same([row.lines, row.runCount, row.run, row.freshRunId, row.turnsSinceLastClear], [3, 3, ok.runId, 'run-3', null], 'a clear: the row carries lines, run count, run, fresh run and turns since the last clear (none yet)');
+  same([row.lines, row.runCount, row.run, row.freshRunId, row.turnsSinceLastClear], [4, 3, ok.runId, 'run-3', null], 'a clear: the row carries lines, run count, run, fresh run and turns since the last clear (none yet)');
   same(typeof row.duration_ms, 'number', 'a clear: the row carries duration_ms');
 
   // 2. the note checks: each skip names its reason, and no fresh send follows
@@ -272,6 +306,10 @@ runScenario(async () => {
   const long = await runCase({ note: LINES(61) }); cases += 1;
   same([reasonOf(long), long.rows[0].lines], ['too-long', 61], 'a note of 61 lines is too long');
   same(names(long), ['update-state'], 'a note too long: no fresh send');
+  const open = await runCase({ note: NOTE + '## In flight\n- a promise\n' }); cases += 1;
+  same([open.outcome, names(open), open.rows[0].reason], ['coordinator-clear-skipped', ['update-state'], 'open-work'], 'a note with open work: no fresh send');
+  const alert = open.rows.find((x) => x.outcome === 'coordinator-clear-stalled-failed');
+  same([open.rows[0].detail, alert.reason].map((text) => /In flight: Open work .* board/.test(text)), [true, true], 'the skip and the alert the Coordinator gets say what to move, and where');
 
   // 3. busy: the idle check reads 4 times, every reason counts, then the update turn is never started
   const allBusy = await runCase({ allBusy: true }); cases += 1;
@@ -330,7 +368,7 @@ runScenario(async () => {
 
   // 9. the notices for the owner: each leaves the note only when its words stand in a message Main posted. The heading carries words, as the Coordinator really adds.
   const oldNote = '## Unsent FYIs (for the owner)\n- A small update.\n- Another update.\n';
-  const lostOne = '## Unsent FYIs (since 06:16Z)\n- Another update.\n- A new one.\n## Conversations\n- None.\n';
+  const lostOne = '## Unsent FYIs (since 06:16Z)\n- Another update.\n- A new one.\n## Thread ids\n- None.\n';
   const putBack = lostOne.replace('- A new one.\n', '- A new one.\n- A small update.\n');
   const both = '\n## Unsent FYIs\n- A small update.\n- Another update.\n';   // STATE.md.unsent
   const flags = { 'run-3': true };
@@ -532,7 +570,7 @@ console.log(JSON.stringify({ok:true}));
     def test_a_clear_runs_only_after_every_check_passes_and_every_skip_says_why(self):
         data = run_harness("coordinator-clear-run", CASES_JS)
         self.assertTrue(data["ok"])
-        self.assertEqual(data["cases"], 25)
+        self.assertEqual(data["cases"], 26)
 
     def test_the_numbers_the_brief_fixes_are_in_the_workflow(self):
         src = WORKFLOW.read_text(encoding="utf-8")

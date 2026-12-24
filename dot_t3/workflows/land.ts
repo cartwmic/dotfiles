@@ -424,8 +424,9 @@ workflow("land", {
         const left = cited.flatMap(item => item.left || []);
         const plane = makePlaneClient(ownerRun, planeItemBin(undefined));
         const noted = await plane.comment(key, "Merged " + cited.map(link).join(", ") + " as " + merged + "." +
-          (left.length ? " Remaining: " + left.join("; ") : ""));
-        const moved = await (left.length ? plane.transition(key, "In Progress", "started") : plane.transition(key, "Done", "completed"));
+          (left.length ? " Remaining: " + left.join("; ") + "." : " Nothing remains in this change.") + " The item stays open.");
+        // A merge is not Done: the owner may not have it yet. `plane-item transition` finishes an item.
+        const moved = await plane.transition(key, "In Progress", "started");
         if (!noted || !moved.ok) throw Error("Plane " + key + ": comment " + (noted ? "added" : "failed") + ", state " + (moved.ok ? "moved" : moved.detail));
       });
     }

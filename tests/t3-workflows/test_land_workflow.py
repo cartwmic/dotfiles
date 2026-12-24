@@ -1490,12 +1490,12 @@ assert.equal(await tried(),'merged');
         self.journey(r"""
 assert.equal((await land()).outcome,'merged');
 const [comment,move]=plane();
-assert.match(comment.at(-1),/^Merged https:.*\/pull\/7 as [0-9a-f]{40}\.$/);
-assert.deepEqual(move.slice(0,6),['transition','AGENT-467','--state','Done','--group','completed']);
+assert.match(comment.at(-1),/^Merged https:.*\/pull\/7 as [0-9a-f]{40}\. Nothing remains in this change\. The item stays open\.$/);
+assert.deepEqual(move.slice(0,6),['transition','AGENT-467','--state','In Progress','--group','started']);
 data[8].body+='\nRemaining: the second half';
 assert.equal((await land('',[7,8])).outcome,'merged');
 assert.equal(plane().length,2,'one item gets one comment for the whole batch');
-assert.match(plane()[0].at(-1),/pull\/7, .*pull\/8 as .* Remaining: the second half$/);
+assert.match(plane()[0].at(-1),/pull\/7, .*pull\/8 as .* Remaining: the second half\. The item stays open\.$/);
 assert.equal(plane()[1][3],'In Progress');
 const down=await land('plane-down');
 assert.equal(down.outcome,'merged',JSON.stringify(down));
