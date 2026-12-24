@@ -37,7 +37,7 @@ after a merge, and (in a later change) the container start script. A bare `chezm
 
 --wait-installed applies nothing. It ends with exit 0 as soon as this machine has a pull request of this repository. Under run-and-wake it wakes a T3 thread, and no model runs meanwhile:
 `run-and-wake -- dotfiles-apply --wait-installed 2549`. The pull request is installed when the newest run in the log below that ended well holds its merge and left (`left`) no path that the merge
-changes. A script that runs on every apply is never pending, so it does not count. It reads the log every minute, and asks GitHub every five minutes until the pull request is merged. It has no end
+changes and that is still pending. A script that runs on every apply is never pending, so it does not count. It reads the log every minute, and asks GitHub every five minutes until the pull request is merged. It has no end
 of its own. Exit 1: the pull request was closed.
 
 --dry-run asks the gate and says what it would do, and moves and applies nothing.
@@ -565,31 +565,39 @@ def merged_as(number):
     return (found["mergeCommit"] or {}).get("oid")
 
 
-def left_out(paths, commit, source):
+def still_out(row):
+    """The paths that are pending now and that the run in this log line left; a run may leave a path that is current."""
+    home = os.path.expanduser("~")
+    left = [normalize(path, home) + os.sep for path in row["left"]]
+    return [path for _, path in pending() if (path + os.sep).startswith(tuple(left))] if left else []
+
+
+def changed_by(commit, paths, source):
     """Those of these paths that the merge `commit` changes: chezmoi makes them from the repository as it was before the merge and after it, in one folder, so a
-    changed template, data file or script that a path is made from counts too. A script that runs on every apply is never pending and is not among them."""
-    paths = [path for path in (normalize(path, os.path.expanduser("~")) for path in paths) if not always_runs(path)]
+    changed template, data file or script that a path is made from counts too. A path that chezmoi cannot make counts as changed."""
     made = []
     with tempfile.TemporaryDirectory() as base:
         repo, tar = os.path.join(base, "source"), os.path.join(base, "tar")
-        for tree in (commit + "^1", commit) if paths else ():
+        for tree in (commit + "^1", commit):
             shutil.rmtree(repo, ignore_errors=True)   # the same folder for both: some paths hold the folder they were made in
             git(source, "archive", "--prefix=source/", "-o", tar, tree)
             shutil.unpack_archive(tar, base, "tar", filter="data")
-            made.append([(got.returncode, got.stdout) for got in (chezmoi("--source", repo, "dump", "--format", "json", path, check=False) for path in paths)])
-    return [path for path, *versions in zip(paths, *made) if versions[0] != versions[1]]
+            made.append([chezmoi("--source", repo, "dump", "--format", "json", path, check=False) for path in paths])
+    return {path for path, before, after in zip(paths, *made) if before.returncode or after.returncode or before.stdout != after.stdout}
 
 
 def wait_installed(number, source, record, clock=time.monotonic, sleep=time.sleep):
     """Return 0 once the pull request is installed here; stop when it was closed."""
-    commit, seen, ask_at = None, None, clock()
+    commit, seen, changed, ask_at = None, None, None, clock()
     while True:
         if not commit and clock() >= ask_at:
             commit, ask_at = merged_as(number), clock() + ASK_GITHUB_S
         row = last_installed() if commit else None
-        if row and row != seen and git(source, "merge-base", "--is-ancestor", commit, row["commit"], check=False).returncode == 0:
-            seen = row
-            if not left_out(row["left"], commit, source):
+        if row and git(source, "merge-base", "--is-ancestor", commit, row["commit"], check=False).returncode == 0:
+            out = still_out(row)
+            if out and row != seen:
+                seen, changed = row, changed_by(commit, out, source)
+            if not out or changed.isdisjoint(out):
                 record.update(outcome="installed", commit=row["commit"])
                 print("dotfiles-apply: #%s is installed here, with commit %s at %s" % (number, row["commit"][:12], row["ts"]))
                 return 0
@@ -692,7 +700,7 @@ def main(argv):
             return 0
         if args.wait_installed is not None:
             record.update(action="wait-installed", asked=args.wait_installed, dry_run=False)
-            if vars(args) != vars(parser.parse_args(["--wait-installed", args.wait_installed])) or not re.fullmatch(r"#?\d{1,6}", args.wait_installed):
+            if argv not in (["--wait-installed", args.wait_installed], ["--wait-installed=" + args.wait_installed]) or not re.fullmatch(r"#?\d{1,6}", args.wait_installed):
                 raise Usage("--wait-installed takes one pull request number, and nothing else")
         if args.kept_commit:
             if args.contains or args.paths:

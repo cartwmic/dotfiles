@@ -1113,6 +1113,27 @@ esac
         self.gh("MERGED", later)
         self.assertEqual(self.wait(), (0, "installed", 0))
 
+    def test_a_path_that_is_left_and_current_does_not_hold_the_wait(self):
+        change = self.merged(a="two\n")
+        self.ok("--contains", change, ".a")
+        self.write("dot_b", "two\n")
+        later = self.commit("later")
+        self.set_green(later)
+        self.ok("--contains", later, ".b", "--leave-pending", ".a")
+        self.assertEqual(self.wait(), (0, "installed", 0))
+
+    def test_a_left_path_that_chezmoi_cannot_make_holds_the_wait(self):
+        self.write(".chezmoidata.yaml", "tool: one\n")
+        self.merged(**{"c.tmpl": "{{ .tool }}\n"})
+        self.write(".chezmoidata.yaml", "tool: [\n")   # neither side of the merge below can be read
+        self.commit("broken")
+        self.merged(b="two\n")
+        self.write(".chezmoidata.yaml", "tool: one\n")
+        good = self.commit("good")
+        self.set_green(good)
+        self.ok("--contains", good, ".b", "--leave-pending", ".c")
+        self.assertEqual(self.wait(lambda: self.ok("--contains", good, ".c")), (0, "installed", 1))
+
     def test_a_wait_for_a_change_that_is_installed_after_two_days_ends_then(self):
         self.ok("--contains", self.base)
         change = self.merged(a="two\n")
@@ -1121,7 +1142,8 @@ esac
     def test_a_wait_takes_one_pull_request_and_nothing_else(self):
         for args in (["main"], [""], [self.base], ["12", ".a"], ["12", "--dry-run"]):
             self.assertEqual(self.apply("--wait-installed", *args).returncode, 2, args)
-        self.assertEqual(self.apply("--dry-run", "--wait-installed=12").returncode, 2)
+        for args in (["--dry-run", "--wait-installed=12"], ["--wait-installed", "11", "--wait-installed", "12"]):
+            self.assertEqual(self.apply(*args).returncode, 2, args)
 
     # --- open runs: a workflow file is not changed while a change, merge-gate or vouch run is open ------------------------------------
 
