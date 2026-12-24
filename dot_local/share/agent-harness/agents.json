@@ -101,7 +101,7 @@
       "triggers": [
         {
           "trigger": "workflow:steward-obligations",
-          "schedule": "daily 04:00",
+          "schedule": "every 8 hours (daily 04:00, 12:00, 20:00 America/Los_Angeles)",
           "approval_row": "steward-obligations"
         }
       ]
