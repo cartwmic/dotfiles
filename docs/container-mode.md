@@ -87,7 +87,7 @@ A download that fails stops the start; no other version is tried. T3's installer
 
 What it did is in the output of the apply, which the image's start script keeps on the volume (`~/.local/state/agent-host/chezmoi-*.log`); `t3-supervise.jsonl` beside it has one line per start with the version. A `refused` line there, or a start that stops with `T3 not installed`, is the sign that something is wrong.
 
-**T3 does not start on a pod, and its log says `Cannot find module` or `Failed to load`:** a library file was lost in an unclean stop, and script 05 does not notice every such file. The container starts again by itself; while its apply runs, run in it `rm ~/.t3/runtime/versions/<activeVersion>/.install-complete && ~/.local/user_scripts/install_t3.sh --container`. It downloads the same version again and does not touch the chats. Do not delete the pod: that is how files get lost.
+**T3 does not start on a pod, and its log says `Cannot find module` or `Failed to load`:** a library file was lost in an unclean stop, and script 05 does not notice every such file. Run in the pod's T3 container: `echo reinstall > ~/.local/state/agent-host/arch && pkill -f agent-host-start`. The container starts again and does what it does after a move to the other processor type: it clears the installed programs, installs them again, T3 at the noted version, and only then starts T3. The note and the chats stay. It takes minutes. A start that fails on the way tries again by itself. Do not delete the pod: that is how files get lost.
 
 Undo: revert the commit and `dotfiles-apply`. `tests/t3-pin` runs the script through each case.
 
