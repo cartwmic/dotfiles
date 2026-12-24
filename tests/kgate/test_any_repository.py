@@ -455,19 +455,15 @@ class Test(unittest.TestCase):
         for typed, files, want in (   # the ending of the files says which project they belong to
                 ("p/u/x_test.go", ["go.mod"], "mise exec go -- go test ./p/u'"), ("x_test.go", ["go.mod", "Cargo.toml", "package.json"], "mise exec go -- go test .'"),
                 ("p/a.rs", ["Cargo.toml"], "kgate -- cargo test"), ("p/ATest.java", ["pom.xml"], "mise exec java maven -- mvn test'"),
-                ("p", ["go.mod", "package.json", "Gemfile", "p/x_test.go"], "mise exec go -- go test ./p/...'"), ("p", ["go.mod", "Cargo.toml", "cmd/a.go", "p/a.rs"], "kgate -- cargo test")):
+                ("p", ["go.mod", "package.json", "Gemfile", "p/x_test.go", "p/eslint.config.js"], "mise exec go -- go test ./p/...'"), ("p", ["go.mod", "Cargo.toml", "cmd/a.go", "p/a.rs"], "kgate -- cargo test")):
             said = self.project(typed, *([] if typed == "p" else [typed]), *files)
             self.assertIn("runs no others: kgate runs these with `run-and-wake -- kgate -- ", said)
             self.assertTrue(said.endswith(want + "`"), (typed, files, said))
 
-    def test_a_folder_with_files_of_two_kinds_of_project_names_a_file_that_has_a_command(self):
-        for files, named in ((("go.mod", "Cargo.toml", "p/a.rs", "p/b.go"), "p/a.rs"), (("Gemfile", "Cargo.toml", "p/a.rb", "p/b.rs"), "p/b.rs")):
-            self.assertTrue(self.project("p", *files).endswith("runs no others: type one file at a time, for example `kgate test %s`, or %s" % (named, self.LOOK_UP)), files)
-            self.assertTrue(self.told(named).endswith("kgate -- cargo test`"))
-
     def test_what_no_project_file_settles_gets_one_sentence_and_no_guess(self):
         for typed, *files in (("p/a_spec.rb", "Gemfile"), ("p/ATest.java", "build.gradle"), ("p/ATest.java", "pom.xml", "gradlew"), ("p/m/ATest.java", "pom.xml", "p/m/pom.xml"), ("p/a.zig", "go.mod"), ("p/x_test.go",),
-                              ("p", "go.mod", "p/x"), ("p", "go.mod", "p/package.json", "p/a.js"), ("p", "Cargo.toml", "Gemfile", "p/a_spec.rb"), ("p", "pom.xml", "gradlew", "p/ATest.java")):
+                              ("p", "go.mod", "p/x"), ("p", "go.mod", "p/package.json", "p/a.js"), ("p", "Cargo.toml", "Gemfile", "p/a_spec.rb"), ("p", "pom.xml", "gradlew", "p/ATest.java"),
+                              ("p", "go.mod", "Cargo.toml", "p/a.rs", "p/b_test.go"), ("p/main.go", "go.mod"), ("p", "go.mod", "p/main.go")):   # tests of two kinds, and no test at all
             said = self.project(typed, *([] if typed == "p" else [typed]), *files)
             self.assertTrue(said.endswith("runs no others: " + self.LOOK_UP), (typed, files, said))
 

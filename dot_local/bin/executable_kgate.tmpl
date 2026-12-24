@@ -3603,8 +3603,8 @@ SUMMARIES = (   # the line each runner ends with: `count` is the number of skipp
 
 LOOK_UP = "look up the project's own test command and run it with `run-and-wake -- kgate -- CMD`"
 PROJECTS = (   # (a project's own file, the ending of its test files, the command that runs its tests, or None when the file does not settle it)
-    ("go.mod", ".go", "go test %s"), ("Cargo.toml", ".rs", "cargo test"), ("pom.xml", ".java", "mvn test"), *((name, (".java", ".kt", ".groovy"), None) for name in ("build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts", "gradlew")),
-    ("Gemfile", ".rb", None), ("package.json", (".js", ".ts", ".jsx", ".tsx"), None), ("pyproject.toml", ".py", None))
+    ("go.mod", "_test.go", "go test %s"), ("Cargo.toml", ".rs", "cargo test"), ("pom.xml", ".java", "mvn test"), *((name, (".java", ".kt", ".groovy"), None) for name in ("build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts", "gradlew")),
+    ("Gemfile", ".rb", None))
 
 
 class Refused(Exception):
@@ -3752,16 +3752,13 @@ def names_image(root):
 
 def other_tests(path, root):
     """What to type for tests that `kgate test` does not run. The endings of the typed file, or of the files in the typed folder, say which languages they are in; the nearest project file of one
-    of these gives the usual command, in its own folder. None is read and nothing is guessed: a Gemfile or a Gradle file does not say what runs the tests, and a Maven module below another one
-    may need the one above. That is LOOK_UP. A folder with two kinds of project gets a file to type, one that has a command."""
+    of these gives the usual command, in its own folder. None is read and nothing is guessed: files of two projects, a Gemfile, a Gradle file and a Maven module below another one do not settle
+    the command. That is LOOK_UP."""
     folder = path if os.path.isdir(path) else os.path.dirname(path)
     files = test_files(path, re.compile(r".+\.\w+")) if folder == path else [path]
     marks = {mark: cmd for mark, ending, cmd in PROJECTS if any(f.endswith(ending) for f in files)}
     at = nearest(folder, root, *marks)
     found = [mark for mark in marks if at and os.path.exists(os.path.join(at, mark))]
-    if len(found) > 1 and folder == path:
-        one = next((f for f in files if other_tests(f, root) != LOOK_UP), None)
-        return one_at_a_time(one) if one else LOOK_UP
     if len(found) != 1 or not marks[found[0]] or found == ["pom.xml"] and at != root and nearest(os.path.dirname(at), root, "pom.xml"):
         return LOOK_UP
     package = os.path.normpath(os.path.join(os.path.relpath(folder, at), "..." if folder == path else "."))
