@@ -177,6 +177,13 @@ class Nights(Case):
         self.assertEqual((line["result"], line["why"], self.asked, self.told), ("skipped", "no whole copy on another machine: chats", [], []))
         self.assertEqual(self.slept, [])
 
+    def test_a_check_that_could_not_run_stops_the_night_and_is_told(self):
+        def silent(asked, now):
+            raise self.job.Failed("the checks could not run, because the cluster does not answer")
+        lines = self.night(why=silent)
+        self.assertEqual((self.asked, [line["result"] for line in lines], len(self.told)), ([], ["failed"], 1))
+        self.assertIn("the checks could not run", self.told[0])
+
     def test_the_checks_are_made_again_before_each_machine(self):
         lines = self.night(why=lambda asked, now: "a backup runs" if asked == 2 else None)
         self.assertEqual([(line["machine"], line["result"]) for line in lines], [("agent-host", "done"), ("homelab-steward", "done"), ("spotify-steward", "skipped")])
@@ -234,12 +241,18 @@ class Nights(Case):
 class Checks(Case):
     def test_a_backup_or_a_volume_with_its_only_whole_copy_here_says_no(self):
         def replica(node="other", **spec):
-            return {"spec": {"volumeName": "v1", "nodeID": node, "healthyAt": "x", **spec}, "status": {"currentState": "running"}}
+            return {"metadata": {}, "spec": {"volumeName": "v1", "nodeID": node, "healthyAt": "x", **spec}, "status": {"currentState": "running"}}
         volumes, busy = [{"metadata": {"name": "v1"}, "status": {"kubernetesStatus": {"pvcName": "chats"}}}], [{"status": {"active": 1}}]
         self.assertIsNone(self.job.reason([{"status": {}}], volumes, [replica()], "here", "inactive"))
         for replicas in ([replica("here")], [replica(failedAt="y")], [replica(healthyAt="")], []):
             self.assertEqual(self.job.reason([], volumes, replicas, "here", "inactive"), "no whole copy on another machine: chats")
         self.assertIn("no whole copy", self.job.reason([], [], [], "here", "inactive"))   # a list without volumes is no yes
+        stopped, unused = {"status": {"currentState": "stopped"}}, [{"metadata": {"name": "v1"}, "status": {"state": "detached"}}]   # an app that is switched off
+        self.assertIsNone(self.job.reason([], unused, [{**replica(), **stopped}], "here", "inactive"))
+        for copies, of in (([{**replica(failedAt="y"), **stopped}], unused), ([{**replica("here"), **stopped}], unused), ([{**replica(), **stopped}], volumes),
+                           ([{**replica(), **stopped, "metadata": {"deletionTimestamp": "z"}}], unused), ([{**replica(), "metadata": {"deletionTimestamp": "z"}}], volumes),
+                           ([{**replica(), "status": {"currentState": "error"}}], unused), ([{**replica(), "status": {"currentState": "unknown"}}], unused)):
+            self.assertIn("no whole copy", self.job.reason([], of, copies, "here", "inactive"))
         self.assertIsNone(self.job.reason([], volumes, [replica()], "here", "failed"))
         for jobs, backup in ((busy, "inactive"), ([], "activating"), ([], "active"), ([], "deactivating"), ([], "")):   # no word from systemd is no yes
             self.assertEqual(self.job.reason(jobs, volumes, [replica()], "here", backup), "a backup runs")
@@ -248,8 +261,9 @@ class Checks(Case):
         """The real question to systemd, for the real unit. A oneshot unit is "activating" while it runs, and `is-active` calls that no."""
         self.assertIn("Type=oneshot", (ROOT / "dot_config/systemd/user/mac-backup.service").read_text())
         world, tool = self.job.World(), self.home / "bin/systemctl"
+        world.at_its_hour = True
         volumes = {"items": [{"metadata": {"name": "v1"}, "status": {}}]}
-        replicas = {"items": [{"spec": {"volumeName": "v1", "nodeID": "other", "healthyAt": "x"}, "status": {"currentState": "running"}}]}
+        replicas = {"items": [{"metadata": {}, "spec": {"volumeName": "v1", "nodeID": "other", "healthyAt": "x"}, "status": {"currentState": "running"}}]}
         world.kubectl = lambda *args, **more: json.dumps({"volumes.longhorn.io": volumes, "replicas.longhorn.io": replicas}.get(args[3], {"items": []}))
         self.live_here()
         for state, says in (("activating", "a backup runs"), ("inactive", None)):
@@ -274,7 +288,29 @@ class Checks(Case):
     def test_a_cluster_that_does_not_answer_says_no(self):
         world = self.job.World()
         world.kubectl = lambda *args, **more: ""   # what it gives when no machine of the cluster can be reached
-        self.assertEqual(world.not_now(), "the cluster does not answer")
+        world.at_its_hour = True
+        with self.assertRaisesRegex(self.job.Failed, "the cluster does not answer"):
+            world.not_now()
+
+    def test_a_night_counts_only_when_it_begins_at_the_hour_of_the_timer(self):
+        """With systemd's own words: the timer as delivered, and one with a local time. Not when an install after the hour made systemd start it."""
+        timer = self.home / ".config/systemd/user/t3-nightly.timer"
+        self.put(timer, "")
+        delivered = next(line for line in (ROOT / "dot_config/systemd/user/t3-nightly.timer").read_text().splitlines() if line.startswith("OnCalendar="))
+        self.live_here()
+        for hour, clock in ((delivered, time.gmtime), ("OnCalendar=*-*-* 05:30:00", time.localtime)):
+            self.put(self.home / "bin/systemctl", "#!/bin/sh\ncase \"$*\" in *TimersCalendar*t3-nightly.timer*) echo '{ %s ; next_elapse=Fri 2026-12-25 05:30:00 PST }' ;; esac\n" % hour)
+            at = next(t for t in range(0, 172800, 60) if time.strftime("%H:%M:%S", clock(t)) in hour)
+            for installed, after, counts in ((-3600, 0, True), (-3600, 90, True), (-3600, 1800, True), (-3600, 4 * 3600, False), (-7200, -60, False), (30, 60, False), (900, 900, False)):
+                os.utime(timer, (at + installed, at + installed))
+                world = self.job.World()
+                world.kubectl, world.began = (lambda *args, **more: self.fail("it asked the cluster")), at + after
+                self.assertEqual(world.at_its_hour, counts, (hour, installed, after))
+            self.assertEqual(world.not_now(), "it was not started at the timer's hour")
+        self.put(self.home / "bin/systemctl", "#!/bin/sh\n")
+        self.assertEqual(world.not_now(), "it was not started at the timer's hour")   # asked once: an hour changed during the night does not cut it short
+        with self.assertRaisesRegex(self.job.Failed, "no daily hour"):
+            self.job.World().not_now()
 
 
 class T3(http.server.BaseHTTPRequestHandler):
