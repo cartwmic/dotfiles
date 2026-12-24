@@ -22,11 +22,11 @@ from old_suite import pruned  # noqa: E402
 import source_slice  # noqa: E402
 import source_tree  # noqa: E402  (the repo's source with its archive URLs pointed at local stand-ins: chezmoi downloads nothing)
 from work_data import WORK_DATA  # noqa: E402
-LEAN = {"node", "python", "gh", "jq", "chezmoi", "aqua:1password/cli"}
-SCRIPTS = {"05_container_tools.sh", "06_t3_pin_log.sh", "20_apply_harness_config.sh", "47_install-gh-wrapper.sh", "64_retire_rust_lean_change_skill.sh", "65_agent_kit_install.sh", "69_retire_research_mise_install.sh", "76_git_credential_linux.sh", "77_git_identity_linux.sh"}
+LEAN = {"node", "python", "gh", "jq", "chezmoi", "aqua:1password/cli", "codex"}
+SCRIPTS = {"05_container_tools.sh", "06_t3_pin_log.sh", "20_apply_harness_config.sh", "47_install-gh-wrapper.sh", "64_retire_rust_lean_change_skill.sh", "65_agent_kit_install.sh", "69_retire_research_mise_install.sh", "76_git_credential_linux.sh", "77_git_identity_linux.sh", "96_container_codex_hook_trust.sh"}
 URL = "http://cliproxyapi.cliproxyapi.svc.cluster.local"
 KEY_FILE = "/run/secrets/cliproxy/api-key"
-LEFT_OUT = [".codex", ".config/systemd", ".config/hypr", ".config/udiskie", ".config/kitty", ".config/zellij", ".config/nvim", ".local/share/instances", ".ssh", "Library",
+LEFT_OUT = [".config/systemd", ".config/hypr", ".config/udiskie", ".config/kitty", ".config/zellij", ".config/nvim", ".local/share/instances", ".ssh", "Library",
             ".config/mise/config.toml", ".config/mise/conf.d/00-personal.toml", ".config/mise/conf.d/linux.toml", ".local/bin/agent-desktop", ".local/bin/agent-session-copy", ".local/share/chromium-policies",
             ".local/share/initramfs-ssh-unlock",
             ".config/mise/conf.d/browse.toml", ".local/bin/agent-download", ".local/share/agent-harness/canonical/skills/using-browse"]
@@ -79,7 +79,7 @@ class ContainerHome(Scratch):
         for rel in ("seat_policy.py", "seat_guard.py", "seat_stop.py", "mappers/claude.py", "mappers/cursor.py"):
             self.assertFalse((self.home / ".local/share/agent-harness/seats" / rel).exists(), rel)
 
-    def test_only_the_nine_run_scripts_stay_and_none_runs_on_every_apply(self):   # c6: plain `chezmoi verify` has no always-pending script
+    def test_only_the_ten_run_scripts_stay_and_none_runs_on_every_apply(self):   # c6: plain `chezmoi verify` has no always-pending script
         scripts = {p for p in self.managed if p[:2].isdigit() and p.endswith(".sh") and "/" not in p}
         self.assertEqual(scripts, SCRIPTS)
         for name in SCRIPTS:   # run_onchange or run_once: recorded after the first success, so `chezmoi verify` is clean after it
@@ -94,7 +94,7 @@ class ContainerHome(Scratch):
     def test_desktop_systemd_launchd_and_unused_tool_files_are_left_out(self):
         for left in LEFT_OUT:
             self.assertFalse([p for p in self.managed if p == left or p.startswith(left + "/")], left)
-        self.assertNotIn(".local/bin/git-author-guard", self.managed)   # the pre-push author guard is personal Linux only; script 82 is not in the pod's nine
+        self.assertNotIn(".local/bin/git-author-guard", self.managed)   # the pre-push author guard is personal Linux only; script 82 is not among the pod's
 
     def test_the_steward_checks_are_in_the_pod(self):   # the pod runs the stewards, and they run these checks from ~/.local/share/steward-checks
         self.assertLessEqual({".local/share/steward-checks/burn-check.ts", ".local/share/steward-checks/package.json"}, self.managed)
@@ -115,9 +115,31 @@ class ContainerHome(Scratch):
 
     def test_one_claude_set_up_exists_with_its_window_on_a_pod_where_t3_has_not_written_its_settings_yet(self):   # playbook 05f37568
         instances = json.loads((self.home / ".t3/userdata/settings.json").read_text())["providerInstances"]
-        self.assertEqual(list(instances), ["claudeAgent"])   # Pi is not in the pod's tool set
+        self.assertEqual(sorted(instances), ["claudeAgent", "codex"])   # Pi is not in the pod's tool set
         self.assertEqual((instances["claudeAgent"]["driver"], instances["claudeAgent"]["enabled"], instances["claudeAgent"]["config"]), ("claudeAgent", True, {"autoCompactWindow": "500000"}))
         self.assertFalse((self.home / ".claude/fleet").exists())
+
+    def test_codex_runs_the_installed_program_through_the_hub_with_the_pods_key_file_and_no_login(self):
+        self.assertEqual(json.loads((self.home / ".t3/userdata/settings.json").read_text())["providerInstances"]["codex"],
+                         {"driver": "codex", "enabled": True, "config": {"setupMode": "existing"}, "displayName": "Codex"})
+        text = (self.home / ".codex/config.toml").read_text()
+        config = tomllib.loads(text)
+        self.assertEqual(config["model_provider"], "cliproxy")
+        provider = config["model_providers"]["cliproxy"]
+        self.assertEqual((provider["base_url"], provider["auth"]), (URL + "/v1", {"command": "cat", "args": [KEY_FILE]}))
+        self.assertNotIn("op://", text)
+        self.assertFalse((self.home / ".codex/auth.json").exists())
+        self.assertLessEqual({".codex/AGENTS.md", ".codex/hooks.json", ".codex/rules/agent-guard.rules"}, self.managed)   # the rules and guards of every other machine
+
+    def test_a_codex_hook_that_cannot_be_trusted_is_loud_and_does_not_stop_the_pod(self):
+        script = chezmoi(self.config, self.home, "execute-template", (ROOT / "run_onchange_after_96_container_codex_hook_trust.sh.tmpl").read_text())
+        self.assertEqual(script.returncode, 0, script.stderr)
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "codex").write_text("#!/bin/sh\nexit 1\n")
+            (Path(tmp) / "codex").chmod(0o755)
+            done = subprocess.run(["sh", "-c", script.stdout], capture_output=True, text=True, env={"HOME": str(self.home), "PATH": "%s:%s" % (tmp, os.environ["PATH"])}, timeout=90)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn("[container_codex_hook_trust] ERROR", done.stdout)
 
     def test_linked_environments_is_on_in_a_fresh_pods_t3_settings_with_no_script_run(self):   # a peer's `t3 environment link` fails while it is off
         self.assertIs(json.loads((self.home / ".t3/userdata/settings.json").read_text())["linkedEnvironmentsEnabled"], True)
@@ -164,6 +186,12 @@ class FirstApplyHasNoNode(unittest.TestCase):
         first = chezmoi(config, home, "apply", "--exclude=scripts,externals", path=str(bare))
         self.assertEqual(first.returncode, 0, first.stderr)
         self.assertIn("hooks", json.loads((home / ".claude/settings.json").read_text()))
+        codex = {".codex/config.toml", ".codex/hooks.json", "96_container_codex_hook_trust.sh"}   # they need python3, so they come with the second apply, the trust not before the hooks
+        self.assertFalse(codex & set(chezmoi(config, home, "managed", path=str(bare)).stdout.split()))
+        second = chezmoi(config, home, "apply", "--exclude=scripts,externals")
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertLessEqual(codex, set(chezmoi(config, home, "managed").stdout.split()))
+        self.assertTrue((home / ".codex/hooks.json").exists())
 
 
 class T3SettingsMerge(unittest.TestCase):
@@ -297,7 +325,7 @@ class LeanMiseSet(Scratch):
         lean = self.lean()
         full = tomllib.loads((ROOT / "dot_config/mise/config.toml").read_text())
         self.assertEqual(set(lean["tools"]), LEAN)
-        for name in LEAN - {"aqua:1password/cli"}:
+        for name in LEAN - {"aqua:1password/cli", "codex"}:   # a desktop has these two from elsewhere
             self.assertEqual(lean["tools"][name], full["tools"][name], name)
         self.assertEqual(lean["tool_alias"], {k: v for k, v in full["tool_alias"].items() if k in LEAN})
         self.assertEqual(lean["tasks"]["install-claude"], full["tasks"]["install-claude"])

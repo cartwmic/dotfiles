@@ -741,10 +741,10 @@ Library/Preferences/pnpm/**
 {{- if (includeTemplate "container" . | fromJson).enabled }}
 # Container mode. Everything above that is not left out stays. This leaves out what needs a desktop, systemd or launchd, and the files of tools the container does not install
 # (the lean set is dot_config/mise/conf.d/container.toml.tmpl). A new path is in the pod unless it is listed here; tests/container-mode names the exact set that stays.
-# Run scripts: only the nine below run (the tools, the pin log, the harness config, agent-kit, the gh wrapper, the two git settings a pod needs to push and commit, and the removal of the retired research install a pod from before its retirement still holds). A script nobody listed is left out, so a new one never reaches the pod unseen, and plain `chezmoi verify` has no always-pending run_after
+# Run scripts: only the ten below run (the tools, the pin log, the harness config, agent-kit, the gh wrapper, the two git settings a pod needs to push and commit, the trust of the Codex hooks, and the removal of the retired research install a pod from before its retirement still holds). A script nobody listed is left out, so a new one never reaches the pod unseen, and plain `chezmoi verify` has no always-pending run_after
 # script to fail on (c6). The list is computed, not written: every run_ script in the source root, minus these.
-{{- $keep := list "05_container_tools.sh" "06_t3_pin_log.sh" "20_apply_harness_config.sh" "47_install-gh-wrapper.sh" "64_retire_rust_lean_change_skill.sh" "65_agent_kit_install.sh" "76_git_credential_linux.sh" "69_retire_research_mise_install.sh" "77_git_identity_linux.sh" }}
-{{- /* The tenth script runs only where STEWARD_HOSTNAME is agent-host: the pod's T3 container. */}}
+{{- $keep := list "05_container_tools.sh" "06_t3_pin_log.sh" "20_apply_harness_config.sh" "47_install-gh-wrapper.sh" "64_retire_rust_lean_change_skill.sh" "65_agent_kit_install.sh" "76_git_credential_linux.sh" "69_retire_research_mise_install.sh" "77_git_identity_linux.sh" "96_container_codex_hook_trust.sh" }}
+{{- /* One more script runs only where STEWARD_HOSTNAME is agent-host: the pod's T3 container. */}}
 {{- if eq (env "STEWARD_HOSTNAME") "agent-host" }}
 {{-   $keep = append $keep "95_agent_host_coordinator_thread_id.sh" }}
 {{- end }}
@@ -787,9 +787,13 @@ Library/Preferences/pnpm/**
 # No sshd in the pod, and the jump-host aliases need local data the pod does not have.
 .ssh
 .ssh/**
-# Tools the container does not install (Codex too: there is no OpenAI model in the pod, so Codex is out of scope): their config and the pins that install them.
+{{- if not (lookPath "python3") }}
+# A fresh pod's first apply installs python; the scripts that write Codex's files need it, so they come with the second apply (docs/container-mode.md, "Two applies").
 .codex
 .codex/**
+96_container_codex_hook_trust.sh
+{{- end }}
+# Tools the container does not install: their config and the pins that install them.
 .cursor
 .cursor/**
 .local/share/agent-harness/hooks/cursor_agent_check.py
@@ -826,6 +830,7 @@ Library/Preferences/pnpm/**
 .config/mise/conf.d/container.toml
 05_container_tools.sh
 06_t3_pin_log.sh
+96_container_codex_hook_trust.sh
 # The agent host pod's Coordinator thread id (container mode and STEWARD_HOSTNAME=agent-host only): omarchy keeps its own coordinator-thread-id file.
 95_agent_host_coordinator_thread_id.sh
 {{- end }}
