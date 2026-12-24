@@ -10,7 +10,7 @@ description: Use for any task in a web page, as Michael: open or read a site, si
 
 Browse (`browse` MCP server) drives Michael's daily browser, one browser only: Chromium on personal Linux (`chromium-omarchy`), Chrome on the Mac. It
 does this through the Browse extension in that browser; there is no separate agent browser and no debug port. Use it by default. Do not
-start another browser or tool. {{ if $work }}Work Mac. Never use personal accounts, personal 1Password, Beeper or Gmail. If a site needs a sign-in, a code or an approval you do not have, stop and ask your lead.{{ else }}Personal accounts only; never the work Mac.{{ end }}
+start another browser or tool. {{ if $work }}Work Mac. Never use personal accounts, personal 1Password, Beeper or Gmail. If a site needs a sign-in, a code or an approval you do not have, stop and ask your lead.{{ else }}No work site and no work login unless Michael asked for exactly that; never the work Mac.{{ end }}
 
 ## Start
 1. Call the `status` tool. It lists connected browsers, pairing, tabs, and `nextStep` if something is missing. The relay starts on the first Browse call, and the extension reconnects about 1-2 seconds later. So if `status` says the browser is not connected or `paired-offline` right after that first call, wait about 5 seconds and call `status` again, up to 3 times.
@@ -58,7 +58,7 @@ Keep screen input short: every agent on the desktop shares it. If `agent-desktop
 Keep screen input short: every agent on the desktop shares it.
 
 ## Sign in
-Open the page first: it may be signed in already. If it asks for a sign-in, use a login only on the site the task needs. Open no work site and use no work login unless Michael asked for exactly that. Try these two ways in this order. A password goes into its field and must never appear in a message, a file, a command line, a log or a screenshot.
+Open the page first: it may be signed in already. If it asks for a sign-in, use a login only on the site the task needs. Try these two ways in this order. A password goes into its field and must never appear in a message, a file, a command line, a log or a screenshot.
 
 **First, the 1Password extension.** If `browser-1password status` does not print `on`, skip this way. The extension is open only while Michael has his 1Password app unlocked. Never type, look for or ask for his password, and never unlock the app.
 1. Raise the window as above, then click the username field with Browse.
@@ -88,6 +88,6 @@ If the site wants a code by email or text, read it from Gmail or Beeper; do not 
 Keep screen input short: every agent on the desktop shares it. Do not leave a popup open. If a code is needed (email, text), read it from Gmail or Beeper; do not ask Michael first.
 
 ## 1Password rules
-- 1Password personal account only. Never print or log a password, code or token.
+- Use a login only on the site your task needs, and no work login unless Michael asked for exactly that. Never print or log a password, code or token.
 - Every login you add or edit in 1Password fills only on its exact host (the full subdomain it was made for: "only fill on this exact domain"), not the parent domain. Fix an existing agent-made login the same way when you touch it.
 {{- end }}

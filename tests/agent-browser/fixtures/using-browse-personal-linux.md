@@ -7,7 +7,7 @@ description: Use for any task in a web page, as Michael: open or read a site, si
 
 Browse (`browse` MCP server) drives Michael's daily browser, one browser only: Chromium on personal Linux (`chromium-omarchy`), Chrome on the Mac. It
 does this through the Browse extension in that browser; there is no separate agent browser and no debug port. Use it by default. Do not
-start another browser or tool. Personal accounts only; never the work Mac.
+start another browser or tool. No work site and no work login unless Michael asked for exactly that; never the work Mac.
 
 ## Start
 1. Call the `status` tool. It lists connected browsers, pairing, tabs, and `nextStep` if something is missing. The relay starts on the first Browse call, and the extension reconnects about 1-2 seconds later. So if `status` says the browser is not connected or `paired-offline` right after that first call, wait about 5 seconds and call `status` again, up to 3 times.
@@ -51,7 +51,7 @@ Browse cannot see passkey prompts or browser dialogs. Use the screen tool (docs/
 Keep screen input short: every agent on the desktop shares it.
 
 ## Sign in
-Open the page first: it may be signed in already. If it asks for a sign-in, use a login only on the site the task needs. Open no work site and use no work login unless Michael asked for exactly that. Try these two ways in this order. A password goes into its field and must never appear in a message, a file, a command line, a log or a screenshot.
+Open the page first: it may be signed in already. If it asks for a sign-in, use a login only on the site the task needs. Try these two ways in this order. A password goes into its field and must never appear in a message, a file, a command line, a log or a screenshot.
 
 **First, the 1Password extension.** If `browser-1password status` does not print `on`, skip this way. The extension is open only while Michael has his 1Password app unlocked. Never type, look for or ask for his password, and never unlock the app.
 1. Raise the window as above, then click the username field with Browse.
