@@ -566,8 +566,8 @@ if (!sentText().includes('Findings: 1 (1 reason not known; 1 DROPPED)') || !sent
   same([r.result.outcome, sends().length, ackCalls().length], ['flagged', 1, 1], 'a run settled by the real script');
   const said = (id, words, since, from = id) => `\n\n${id} ${words}, DROPPED since ${since}: target ${from}\nasked: words ${from}\nfound: found ${from}`;
   same(sentText(), `${many(4)}Findings: 4 (1 changed, 1 re-sent, 1 redelivered, 1 new; 4 DROPPED). Not read: 0. Every open finding: ${ledgerFile}`
-    + said('CHANGED', 'changed', '2030-01-03') + said('OLD', 're-sent', '2029-12-31') + said('UNCONFIRMED', 'redelivered', '2030-01-02') + said('F20300103-1', 'new', '2030-01-03', 'O1'), 'what the real settle marked, each with its reason');
-  same(waiting(), [], 'the real ack cleared what the real settle marked');
+    + said('CHANGED', 'changed', '2030-01-03') + said('OLD', 're-sent', '2029-12-31') + said('UNCONFIRMED', 'redelivered', '2030-01-02') + said('F20300103-3', 'new', '2030-01-03', 'O1'), 'what the real settle marked, each with its reason');
+  same(waiting(), [], 'the real ack cleared what the real settle marked');  // -3: the reports above gave -1 and -2 on the same day
   script.reply = () => 'SETTLED';
 }
 // a very long report is sent whole. The rows alone are over the 8 MB at which the output of other commands is cut off

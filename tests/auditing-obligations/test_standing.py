@@ -372,6 +372,15 @@ class T(unittest.TestCase):
             self.assertEqual([(r["id"], r["target"]) for r in new], [(f"F20300103-{run + 1}", target)])
             self.assertEqual(stand("close", new[0]["id"], "--why", "no").returncode, 0)
 
+    def test_an_id_is_not_given_again_on_the_day_its_finding_was_done(self):
+        w = self.w
+        w.cycle(0, new=[("one", None)])
+        w.msg(iso(N0 + DAY / 3 - DAY - datetime.timedelta(hours=1)))
+        w.cycle(1 / 3, verdicts={"one": "DONE"}, chat=False)   # done: it leaves the ledger
+        w.msg(iso(N0 + 2 * DAY / 3 - DAY - datetime.timedelta(hours=1)))
+        _, _, new = w.cycle(2 / 3, new=[("two", None)], chat=False)
+        self.assertEqual([(r["id"], r["target"]) for r in new], [("F20300103-2", "two")])
+
     # ---- settle refuses ----
     def test_settle_refuses_a_register_that_leaves_out_a_carried_finding_and_changes_nothing(self):
         w = self.w

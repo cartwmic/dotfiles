@@ -439,7 +439,13 @@ def cmd_settle(a, stats):
                     c["redeliver"] += 1
                     send(led, "redeliver", v)
                 continue
-            # a row the extract workers found this run
+            # a row the extract workers found this run{{ if eq .profile "personal" }}
+            # With several runs a day a done finding has left the ledger while its id still stands in an earlier message: no id that was sent before is given again.
+            for run in os.scandir(os.path.join(state_dir(), "runs")):
+                told = os.path.join(run.path, "NEW.tsv")
+                numbers = [r["id"].removeprefix(f"F{stamp}-") for r in read_tsv(told)] if os.path.isfile(told) else []
+                counter = max([counter, *(int(n) for n in numbers if n.isdigit())])
+            #{{ end }}
             if r["target"] in targets:
                 c["folded"] += 1   # a restated ask: the exact target text is already a ledger row, and that row's own probe decides
                 continue
