@@ -9,8 +9,9 @@ The real gate is exercised by hand (PR body), not here.
 import fcntl
 import json
 import os
-import sqlite3
+import shutil
 import signal
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -101,6 +102,8 @@ class Env:
         (self.bin / "agent-refuse").write_text(AGENT_REFUSE.read_text())   # the real one: qmd-refresh refuses through it
         for f in (self.bin / "qmd", self.bin / "heavy-gate", self.bin / "qmd-export", self.bin / "agent-refuse"):
             f.chmod(0o755)
+        # The sqlite3 this computer's own PATH finds: in the cluster's test image the one in /usr/bin does not fit the library there and stops, the one in /usr/local/bin works.
+        (self.bin / "sqlite3").symlink_to(shutil.which("sqlite3"))
         self.cache = self.root / "cache"
         self.state = self.root / "state"
         self.model = self.cache / "qmd" / "models" / MODEL
