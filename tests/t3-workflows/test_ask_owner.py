@@ -251,6 +251,14 @@ same(wrapperRows().map((r) => r.outcome), ['notify-failed'], 'rows after a lost 
 resetAll();
 await probe(function* () { yield* ao.notifyRunEnd({ run: 'r3', threadId: '', threadSource: 'none' }, { outcome: 'completed', summary: '' }); });
 same([sends().length, wrapperRows().map((r) => r.outcome)], [0, ['notify-skipped']], 'no thread: skipped, logged');
+// a notice cuts its summary; a `message` goes out as it is
+resetAll();
+const long = 'x'.repeat(601);
+await probe(function* () { yield* ao.notifyRunEnd(ctx, { outcome: 'completed', summary: long }); });
+if (!sends()[0].stdin.endsWith(`Summary: ${'x'.repeat(600)}`)) fail(`the summary keeps its 600 characters: ${sends()[0].stdin}`);
+resetAll();
+await probe(function* () { yield* ao.notifyRunEnd(ctx, { outcome: 'completed', summary: 's', message: long }); });
+same(sends().map((m) => m.stdin), [long], 'the message');
 """)
 
     def test_a_good_id_is_sent_once_with_no_retry_fields(self):
@@ -734,10 +742,10 @@ class AskBan(unittest.TestCase):
                 shutil.copy(f, root / "dot_t3/workflows" / f.name)
             shutil.copy(ASK_OWNER, root / "dot_local/share/agent-harness/workflow_clients/ask-owner.ts")
             self.assertEqual(ask_ban.scan_tree(root), {})
-            stew = root / "dot_t3/workflows/stewards.ts"
-            stew.write_text(stew.read_text(encoding="utf-8").replace("helpers.askOwner(", "ask(", 1), encoding="utf-8")
+            flow = root / "dot_t3/workflows/decision.ts"
+            flow.write_text(flow.read_text(encoding="utf-8").replace("askOwner(", "ask(", 1), encoding="utf-8")
             found = ask_ban.scan_tree(root)
-            self.assertEqual(list(found), ["dot_t3/workflows/stewards.ts"])
+            self.assertEqual(list(found), ["dot_t3/workflows/decision.ts"])
             # and a new helper that reads T3.ask is caught too, in a file the scan has never seen
             (root / "dot_local/share/agent-harness/workflow_clients/other.ts").write_text("const a = T3.ask;\n", encoding="utf-8")
             self.assertIn("dot_local/share/agent-harness/workflow_clients/other.ts", ask_ban.scan_tree(root))

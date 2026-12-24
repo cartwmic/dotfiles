@@ -7,16 +7,16 @@ T3's server posts these texts itself, so `pr-open`, `issue-open` and the Bash ho
 to any other tool, or one with no text (only a label, only `resolved`), passes with nothing read. Antigravity is not covered yet: in version 1.6.1 its hooks
 see tool calls too, so it can be (issue #2155).
 
-Checks. CHECKS lists them by name. The check NAME is the file t3_text_NAME.py beside this one, with one function:
+Checks. CHECKS lists them by name, each with the tools it reads, the log it writes to and, if it has one, its switch. The check NAME is the file t3_text_NAME.py beside this one, with one function:
 
     check(call) -> (refusal, details)     refusal: None to pass, else the text the agent reads. details: a dict for the log row.
 
-To add a check: write its file and add its name to CHECKS. `call` is a Call (below). A check that raises, or whose file is missing, refuses the call: nothing is
+To add a check: write its file and add its name to CHECKS. A check runs, and can refuse, only for its own tools. `call` is a Call (below). A check that raises, or whose file is missing, refuses the call: nothing is
 sent unchecked. A check bounds its own run time; all of them together must stay under DEADLINE_S, after which the call is refused (guard_deadline.py), and that
 under the 60 s the harnesses give this hook.
 Off switch: T3_TEXT_NAME_OFF="reason" in the environment the harness starts with (T3_TEXT_LEAK_OFF for `leak`). Each call it lets through is logged.
 
-Log: one row per check and call in the guard log (vouch_adapter.log_row): {ts, action (allow|refuse|error|off), rule: "t3-text-NAME", tool, harness, cwd, duration_s,
+Log: one row per check and call in the guard log (vouch_adapter.log_row), or for `header` in the gh wrapper's policy.jsonl (policy_row): {ts, action (allow|refuse|error|off), rule: "t3-text-NAME", tool, harness, cwd, duration_s,
 reason, ...details}. A call that cannot be read is one row with rule "t3-text-gate". No row and no refusal holds the text.
 
 Exit status: 10 the call may go; 2 refused, with the reason on stderr; for Cursor a refusal is its JSON answer with exit 0. Any other status, and for Cursor also
@@ -24,6 +24,7 @@ the 2 of a run past DEADLINE_S, means this script did not finish, and the hook c
 one row: action "error", rule "t3-text-gate", reason "did not run".
 """
 import importlib
+import json
 import os
 import sys
 import time
@@ -40,7 +41,6 @@ DEADLINE_S = 40  # one check: 5 s to ask git for the repository, then 25 s for p
 if hasattr(vouch_adapter, "log_failure") and not hasattr(vouch_adapter, "log_row"):
     sys.exit(PASS)
 
-CHECKS = ("leak",)
 SERVER = "t3-code"
 # tool: the fields that hold text other people will read. `comments[].body` is the body of each entry of `comments`.
 TEXT_TOOLS = {
@@ -50,6 +50,38 @@ TEXT_TOOLS = {
     "pull_request_review": ("body", "comments[].body"),
     "create_issue": ("title", "body"),
     "comment_on_issue": ("body",),
+}
+
+
+def policy_row(row):
+    """One line in the gh wrapper's log, in that log's form (scripts/gh-wrapper-lib/gh_policy.py), so that one count covers both routes a comment can take. It also
+    has the harness and the duration. `failed` is a call that was refused because the check broke. A log that cannot be written never changes the answer."""
+    outcome = {"allow": "allowed", "refuse": "refused", "error": "failed", "override": "off"}[row["action"]]
+    line = {"utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "rule": "agent-header", "outcome": outcome, "class": row["tool"], "kind": None, "pr": None,
+            "who": os.environ.get("GH_CALLER"), "reason": row.get("reason"), "marker": True, "harness": row["harness"], "duration_s": row["duration_s"]}
+    state = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local/state"), "gh-wrapper")
+    try:
+        os.makedirs(state, mode=0o700, exist_ok=True)
+        with open(os.path.join(state, "policy.jsonl"), "a") as handle:
+            handle.write(json.dumps(line) + "\n")
+    except OSError:
+        pass
+
+
+def policy_on():
+    """The gh wrapper's switch (gh_policy.enabled), read here so that `off` also works when the header check or the wrapper cannot be loaded."""
+    try:
+        with open(os.path.join(os.path.expanduser("~"), ".config/gh-wrapper/policy")) as handle:
+            return handle.read().strip() == "on"
+    except OSError:
+        return False
+
+
+# name: the tools the check reads, where its rows go, and whether it is on.
+Check = namedtuple("Check", "tools log on", defaults=(lambda: True,))
+CHECKS = {
+    "leak": Check(tuple(TEXT_TOOLS), vouch_adapter.log_row),
+    "header": Check(("pull_request_respond", "pull_request_review", "comment_on_issue"), policy_row, policy_on),
 }
 
 # tool: a TEXT_TOOLS name. texts: [(field, text)], never empty, e.g. ("comments[0].body", "..."). args: the tool's arguments as sent. cwd: the harness's folder.
@@ -88,17 +120,20 @@ def read_call(harness, raw):
     return Call(harness, tool, texts, payload["tool_input"], payload.get("cwd")) if texts else None
 
 
-def run_check(name, call):
-    """The refusal text, or None. Always writes one log row."""
+def run_check(name, call, write=vouch_adapter.log_row, on=lambda: True):
+    """The refusal text, or None. Always writes one log row, with WRITE."""
     rule, switch = "t3-text-" + name, "T3_TEXT_%s_OFF" % name.upper()
     row = {"rule": rule, "tool": call.tool, "harness": call.harness, "cwd": call.cwd}
     started = time.monotonic()
 
     def log(action, **more):
-        vouch_adapter.log_row({"action": action, **row, "duration_s": round(time.monotonic() - started, 3), **more})
+        write({"action": action, **row, "duration_s": round(time.monotonic() - started, 3), **more})
     off = os.environ.get(switch, "").strip()
     if off:
         log("override", reason=off)
+        return None
+    if not on():
+        log("allow", reason="switched-off")
         return None
     try:
         refusal, details = importlib.import_module("t3_text_" + name).check(call)
@@ -122,7 +157,7 @@ def decide(harness, raw):
         return "t3-text-gate: the call was not sent, because its text could not be read: %s. Send it again with plain text in the title and body fields." % exc
     if call is None:
         return None
-    return "\n".join(filter(None, (run_check(name, call) for name in CHECKS))) or None
+    return "\n".join(filter(None, (run_check(name, call, check.log, check.on) for name, check in CHECKS.items() if call.tool in check.tools))) or None
 
 
 def main(argv):

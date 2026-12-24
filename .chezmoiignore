@@ -142,6 +142,8 @@ bin/**
 .local/bin/fleet-view
 # homelab-chat-live-check: it runs against the shared Claude set-up of the machine that hosts the homelab chat. A copy installed earlier on the work computer is left as it is.
 .local/bin/homelab-chat-live-check
+# homelab_chat_allowlist.py: what the homelab chat may do. Only personal hosts run the chat. The copy installed earlier on the work computer is left as it is.
+.local/share/agent-harness/hooks/homelab_chat_allowlist.py
 {{- end }}
 
 {{- if ne .profile "personal" }}
@@ -172,6 +174,7 @@ bin/**
 # The check of public text in T3's own pull request and issue tools (it reuses vouch_adapter.py).
 .local/share/agent-harness/hooks/t3_text_gate.py
 .local/share/agent-harness/hooks/t3_text_leak.py
+.local/share/agent-harness/hooks/t3_text_header.py
 .pi/agent/extensions/t3-text-gate
 .pi/agent/extensions/t3-text-gate/**
 {{- end }}

@@ -491,6 +491,12 @@ class GuardrailTest(unittest.TestCase):
         self.assertEqual(proposed(section(logs)[0]), proposed(section(evidence())[0]))
         self.assertTrue(proposed(section(logs)[0]))
 
+    def test_a_call_that_no_guard_judged_is_a_note(self):
+        note = {"ts": at(1), "action": "not-judged", "rule": "browse-only-adapter", "tool": "antigravity", "reason": "unknown tool name: made_up"}       # as executable_browse_only_antigravity.py writes it
+        p, html = section({"guard": [refuse(at(10), "stash"), refuse(at(2), "apply"), note]})
+        self.assertEqual((p["bad"], [(r["name"], r["caught"]["this"]["value"]) for r in p["guardrails"]]), ([], [("apply", 1), ("stash", 0)]))
+        self.assertNotIn("could not be read", html)
+
     def test_a_rule_with_no_description_keeps_its_row_under_its_raw_name(self):
         self.assertIn("<code>brand-new-rule</code>", self.html)
         self.assertEqual(rail(self.p, "brand-new-rule")["caught"]["last"]["gap"], "no record before 14 Nov")

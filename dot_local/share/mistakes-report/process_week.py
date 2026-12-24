@@ -76,7 +76,7 @@ UPKEEP = {"bench", "prepare-rollback", "eval-bridge"}                # not check
 UNNAMED = {"triage": "watchdog-triage"}                              # an action that can leave its rule out -> the rule
 ANSWERS = {"refused", "flagged", "passed", "clean", "sorted"}
 MODES = ("off", "once", "count", "always", "")
-NOTES = {"told", "reseat", "unsourced", "slow"}                      # guard.jsonl: what the check on agents' briefs notes there (its refusals name a door, not a rule), and a safety check that was slow. None is a refusal
+NOTES = {"told", "reseat", "unsourced", "slow", "not-judged"}        # guard.jsonl: what the check on agents' briefs notes there (its refusals name a door, not a rule), a safety check that was slow, and a call of a tool that no guard knows. None is a refusal
 # actions.jsonl: every row that land (before and since #2122) and the review command write under these actions. Any other row of theirs is one that cannot be read; other actions are not used here.
 STEP = ("ok", "refused")
 REPAIR = "caused-by/after-merge"                                    # what a merged repair says of the fault it repairs
