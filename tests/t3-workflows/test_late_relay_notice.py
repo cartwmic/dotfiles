@@ -84,6 +84,18 @@ same(settling().map(r => [r.outcome, r.nonce, r.runOutcome, r.detail]), [['notif
 same(row.notifyFailures, 1, 'counted by the same scan');
 """)
 
+    def test_a_steward_finding_whose_reply_never_comes_is_lost(self):
+        self.scenario("late-finding", EARLY + r"""
+reset();
+commands = [];
+await globals.__loadHarnessFile('workflow_clients/ask-owner.ts').sendRunEndNotice(waitsWith(() => relayRuns([RELAY, undefined])), 'steward-board-grooming', {...ctx, run: 'run-7'}, {outcome: 'flagged', message: 'a finding'});
+same(rows().map(r => [r.outcome, r.runOutcome, r.run]), [['relay-queued-timeout', 'flagged', 'run-7']], 'no reply in time');
+writeJsonl(wfLog, rows().map(r => ({...r, sentAt: iso(31 * MIN)})));
+const row = await scan();
+same(rows().filter(r => r.workflow === 'steward-board-grooming').map(r => [r.outcome, r.runOutcome, r.run]).pop(), ['notify-failed', 'flagged', 'run-7'], 'lost after 30 minutes');
+same(row.notifyFailures, 1, 'counted by the same scan');
+""")
+
     def test_no_reply_is_a_failure_after_30_minutes_and_not_before(self):
         self.scenario("late-none", r"""
 // None of these is this notice's reply: a turn with no reply, another nonce, and the right nonce in another thread.

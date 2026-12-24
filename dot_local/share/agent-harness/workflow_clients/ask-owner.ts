@@ -4,7 +4,7 @@
 // then opens the ask card, then logs the answer. Native T3 asks do not reach the Coordinator thread by themselves, so without this the owner is the only one who ever sees a card.
 // On the agent host pod the Coordinator lives in another T3 environment, which `t3 thread send` cannot reach. When `agent-ops/coordinator-relay-thread-id` exists (two lines: the relay thread id, the
 // Coordinator's environment id) a notice for the Coordinator goes to that pod-local relay thread instead, and the relay agent forwards it with the t3-code MCP tool `t3_thread_send`. Rows say `route: relay|direct`.
-// A failed or skipped notice never changes a run's outcome and never blocks an ask: it is logged (`notify-failed`, `notify-skipped`) and the card says NOT NOTIFIED.
+// A failed or skipped notice never changes a run's outcome and never blocks an ask: it is logged (`notify-failed`, or `notify-skipped` for an ask with no thread id) and the card says NOT NOTIFIED.
 // When the relay wait runs out, T3's stored reply is read once: the relay may have replied while its turn goes on. With no reply there, the notice may still arrive: that is logged `relay-queued-timeout`,
 // and the watchdog settles it later (watchdog-scan.ts `settleQueuedRelays`).
 //
@@ -427,17 +427,19 @@ export function lostNotice(res: { detail: string; queued?: QueuedRelay; early?: 
 
 /**
  * The run-end notice, as a plain promise with no T3 step in it: the body of `notifyRunEnd`'s journaled step, and the one a workflow's `onEnd` calls directly (T3 runs `onEnd` as its own reserved step,
- * outside the run's context, so `T3.step` cannot be called there). Writes the same rows either way (`run-end-notified`, `notify-failed`, `relay-queued-timeout`, `notify-skipped`, with `runOutcome`). Never throws or rejects.
+ * outside the run's context, so `T3.step` cannot be called there). Writes the same rows either way (`run-end-notified`, `notify-failed`, `relay-queued-timeout`, with `runOutcome`). Never throws or rejects.
+ * With no thread id the row is `notify-failed` too: no card shows a run's end, so the watchdog has to report it as lost.
+ * `result.message`: the whole text to send, instead of the standard one with its cut summary.
  */
-export function sendRunEndNotice(run: OwnerRunner, workflow: string, ctx: OwnerCtx, result: { outcome: string; summary?: string; branch?: string; worktreePath?: string }): Promise<{ ok: boolean; route?: "relay" | "direct"; detail?: string }> {
+export function sendRunEndNotice(run: OwnerRunner, workflow: string, ctx: OwnerCtx, result: { outcome: string; summary?: string; branch?: string; worktreePath?: string; message?: string }): Promise<{ ok: boolean; route?: "relay" | "direct"; detail?: string }> {
   return (async () => {
     const row = (outcome: string, extra: Record<string, unknown>) =>
       safeWorkflowRow({ workflow, run: ctx.run, stage: "ask-owner", outcome, ...extra });
     if (!ctx.threadId) {
-      row("notify-skipped", { detail: "no Coordinator thread id", runOutcome: result.outcome });
+      row("notify-failed", { detail: "no Coordinator thread id", runOutcome: result.outcome });
       return { ok: false, detail: "no Coordinator thread id" };
     }
-    const res = await sendToThread(run, ctx.threadId, runEndNoticeText(workflow, ctx.run, result));
+    const res = await sendToThread(run, ctx.threadId, result.message ?? runEndNoticeText(workflow, ctx.run, result));
     if (res.ok) row("run-end-notified", { runOutcome: result.outcome, threadId: ctx.threadId, threadIdSource: ctx.threadSource, ...retryFields(res), ...res.early });
     else {
       const [outcome, extra] = lostNotice(res);
@@ -645,7 +647,7 @@ export function makeAskOwner(T3: any, deps: { Effect: any; Schema: any; runComma
       return answer;
     });
 
-  const notifyRunEnd = (ctx: OwnerCtx, result: { outcome: string; summary?: string; branch?: string; worktreePath?: string }) =>
+  const notifyRunEnd = (ctx: OwnerCtx, result: { outcome: string; summary?: string; branch?: string; worktreePath?: string; message?: string }) =>
     step(
       "notify-run-end",
       { returns: Schema.Struct({ ok: Schema.Boolean }) },

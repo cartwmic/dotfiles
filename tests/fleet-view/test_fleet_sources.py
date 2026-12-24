@@ -177,7 +177,7 @@ class FleetSourcesPure(unittest.TestCase):
     # Every outcome a watchdog or steward run writes that the digest shows. The words it leaves out are fs.ROUTINE_OUTCOMES.
     SHOWN_OUTCOMES = {
         # Somebody has to look, or an answer was given.
-        "alerted:${choice}", "alert-timeout", "flagged", "flag-timeout", "flag-answered:${choice}", "unmatched",
+        "alerted:${choice}", "alert-timeout", "flagged", "unmatched",
         # A notice or a card did not reach anybody, or nobody can tell.
         "notify-failed", "notify-skipped", "not-sent", "notice-unsent", "send-error", "delivery-error", "readback-failed", "receipt-unconfirmed",
         "retry-next-scan",

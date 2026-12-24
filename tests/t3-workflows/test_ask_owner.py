@@ -250,7 +250,15 @@ same(res.ok, false, 'a lost notice is reported, not thrown');
 same(wrapperRows().map((r) => r.outcome), ['notify-failed'], 'rows after a lost notice');
 resetAll();
 await probe(function* () { yield* ao.notifyRunEnd({ run: 'r3', threadId: '', threadSource: 'none' }, { outcome: 'completed', summary: '' }); });
-same([sends().length, wrapperRows().map((r) => r.outcome)], [0, ['notify-skipped']], 'no thread: skipped, logged');
+same([sends().length, wrapperRows().map((r) => r.outcome)], [0, ['notify-failed']], 'no thread: nothing is sent, and it counts as lost');
+// a notice cuts its summary; a `message` goes out as it is
+resetAll();
+const long = 'x'.repeat(601);
+await probe(function* () { yield* ao.notifyRunEnd(ctx, { outcome: 'completed', summary: long }); });
+if (!sends()[0].stdin.endsWith(`Summary: ${'x'.repeat(600)}`)) fail(`the summary keeps its 600 characters: ${sends()[0].stdin}`);
+resetAll();
+await probe(function* () { yield* ao.notifyRunEnd(ctx, { outcome: 'completed', summary: 's', message: long }); });
+same(sends().map((m) => m.stdin), [long], 'the message');
 """)
 
     def test_a_good_id_is_sent_once_with_no_retry_fields(self):
