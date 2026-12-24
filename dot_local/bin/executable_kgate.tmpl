@@ -154,7 +154,7 @@ PULL = {"ghcr.io": ("cartwmic", "op://developer/kgate-github-packages-read/passw
 QUOTA_REFUSAL = re.compile(r'^Error from server \(Forbidden\): (?:error when creating "[^"]*": )?pods "[^"]*" is forbidden: exceeded quota: [^\s,]+, requested: .+, used: .+, limited: .+$', re.M)
 {{- if and (eq .profile "personal") .kgate.anyRepository }}
 # Any repository (docs/kgate.md). STANDARD is what a repository without a settings file gets; the image is the one of dotfiles' own kgate.toml, so there is one place to change it.
-STANDARD = {"image": "{{ (include "kgate.toml" | fromToml).image }}", "cpu": 2, "cpu_limit": 4, "memory": "2Gi", "memory_limit": "6Gi", "files_in_memory": "6Gi"}
+STANDARD = {"image": "{{ (include "kgate.toml" | fromToml).image }}", "cpu": 1, "cpu_limit": 4, "memory": "2Gi", "memory_limit": "6Gi", "files_in_memory": "6Gi"}
 {{- else }}
 STANDARD = None   # a repository needs its own kgate.toml, and nobody asks whose it is
 {{- end }}
@@ -734,7 +734,7 @@ def check_cpu_limit(prof, cpu):
 
 
 def slot_cpu(cpu, service_cpu=0):
-    """The job container's CPU on the homelab, before --cpu halves the booking: the pod's total is rounded up to a whole number of SLOT_CPU slots (1 to 3 -> 4, 4 -> 4, 6 -> 8, 12 -> 12), so no CPU is left stranded.
+    """The job container's CPU on the homelab in whole slots. A job without --cpu and a Docker job book this; a job with --cpu may use it and books half of the number typed. The pod's total is rounded up to a whole number of SLOT_CPU slots (1 to 3 -> 4, 4 -> 4, 6 -> 8, 12 -> 12), so no CPU is left stranded.
     `cpu` is what the profile or --cpu asks for, `service_cpu` the service containers' requests, which stay as they are: the job container takes the rise
     (a Docker job's `[docker] cpu`: its sidecar's request is part of the pod's, so the pod rounds up as a whole)."""
     total = cpu + service_cpu
@@ -742,7 +742,7 @@ def slot_cpu(cpu, service_cpu=0):
 
 
 def standard_files(cpu):
-    """files_in_memory of a homelab job whose profile sets neither it nor files_on_disk (or that has no profile). `cpu` is that of the whole pod, a sidecar included, before --cpu halves the booking. A job that books more slots does
+    """files_in_memory of a homelab job whose profile sets neither it nor files_on_disk (or that has no profile). `cpu` is that of the whole pod in whole slots, a sidecar included; with --cpu that is what it may use, not what it books. A job that books more slots does
     more at once and writes more, and a machine then holds the same number of slots whichever jobs fill them. A part of a slot counts as one."""
     return "%dGi" % (-(-cpu // SLOT_CPU) * FILES_GIB_PER_SLOT)
 
@@ -4332,7 +4332,7 @@ USAGE_TEXT = "usage: kgate [--profile FILE] [--wait SECONDS] [--cpu N] [--mem SI
              "       kgate test FILE [NAME] | FOLDER   run a test: one named test here for up to a minute, everything else on the cluster (docs/kgate.md, \"kgate test\")\n" \
 {{- end }}
              "cpu is rounded up to whole 4-cpu slots on the homelab (1-3 -> 4, 6 -> 8) unless the profile sets cpu_limit; the client prints a line when it does.\n" \
-             "--cpu N on the homelab: the job may use N, rounded up the same way (or the profile's cpu_limit, if larger), and books half of N; with services = [\"docker\"] all of N.\n" \
+             "--cpu N on the homelab: the job may use N, rounded up the same way (or the profile's cpu_limit, if larger), and books half of the N you typed, rounded up. With services = [\"docker\"] it books what the round-up gives, or N if the profile sets cpu_limit.\n" \
              "exit: CMD's code; 64 bad command line; 69 could not run on the cluster (kgate never runs CMD on this Mac); 75 pod still Unschedulable after --sched-wait (default 1800 s, env KGATE_SCHED_WAIT). See docs/kgate.md."
 
 

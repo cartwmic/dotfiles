@@ -183,7 +183,7 @@ class Any(T.Black):
         self.assertIn("tracked and changed", done.stdout)
         self.assertRegex(self.said(done), "^kgate: no settings file, standard set-up; unknown repository .*internet only, empty home and cache, no secrets$")
         self.assertEqual({k: rec[k] for k in ("image", "cpu", "cpu_limit", "mem", "mem_limit", "files_in_memory", "code", "standard", "profile")},
-                         {"image": K.STANDARD["image"], "cpu": 2, "cpu_limit": 4, "mem": "2Gi", "mem_limit": "6Gi", "files_in_memory": "6Gi", "code": "unknown", "standard": True, "profile": None})
+                         {"image": K.STANDARD["image"], "cpu": 1, "cpu_limit": 4, "mem": "2Gi", "mem_limit": "6Gi", "files_in_memory": "6Gi", "code": "unknown", "standard": True, "profile": None})
         self.assertEqual(self.made()[-1][-1]["metadata"]["labels"]["kgate-code"], "unknown")
 
     def test_the_standard_image_is_the_one_of_dotfiles_own_settings(self):

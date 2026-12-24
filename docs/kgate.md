@@ -69,7 +69,7 @@ Each run answered here is one line in `${XDG_STATE_HOME:-~/.local/state}/kgate/h
 
 On the personal profile `kgate` takes any git repository. Two questions decide what a job gets, and `kgate` says the answers in its first line.
 
-**Does it have a settings file?** One without a `kgate.toml` gets the standard set-up: the image of dotfiles' own `kgate.toml`, 2 CPUs booked and up to 4 used, 2Gi of memory with a 6Gi limit, and 6Gi for its files in memory. The command's own flags still win. For more, write a settings file outside the repository and give it with `--profile FILE`. A settings file that names no `image` changes only what it sets, so one line such as `files_in_memory = "12Gi"` is enough.
+**Does it have a settings file?** One without a `kgate.toml` gets the standard set-up: the image of dotfiles' own `kgate.toml`, 1 CPU booked and up to 4 used, 2Gi of memory with a 6Gi limit, and 6Gi for its files in memory. The command's own flags still win. For more, write a settings file outside the repository and give it with `--profile FILE`. A settings file that names no `image` changes only what it sets, so one line such as `files_in_memory = "12Gi"` is enough.
 
 **Is it ours?** Ours is a repository whose `origin` address is under our own account on GitHub or on our Gitea, in the `https://`, `ssh://` or `git@` form. Every other one is unknown code, also a folder with no origin or with a local path as its origin. So a tool of ours that makes a fresh folder with `git init` and needs our network, caches or secrets sets `remote.origin.url` to the repository the files come from, as `test-ledger run` does. The address counts as it is written in the repository; git's `insteadOf` changes nothing. A copy of somebody's project under our own account counts as ours.
 
@@ -286,7 +286,7 @@ A gate that builds or runs containers can ask for a Docker daemon. It is opt-in:
 
 ## How many jobs at once
 
-The scheduler places pods by what they ask for, not by what they use. A job asks for its profile's `memory`, a third of the space for its files (1 GiB of the 3 for each slot of 4 CPUs) and `/dev/shm` (0.25 GiB): 1.75 GiB for a normal dotfiles job, which books 2 CPUs and may use 4.
+The scheduler places pods by what they ask for, not by what they use. A job asks for its profile's `memory`, a third of the space for its files (1 GiB of the 3 for each slot of 4 CPUs) and `/dev/shm` (0.25 GiB): 1.75 GiB for a normal dotfiles job, which books 1 CPU and may use 4. On 24 December 2026 sixteen such jobs, booking 2 each, had booked 47 of the 48 CPUs of the first server together with the other services, while 24 were in use.
 
 Three limits hold: what a machine still has free by these sums, the slot each job takes (`kgate-slot` in the `kgate-cpu` quota, which is the number of test places), and the CPUs in the same quota. The homelab repository has the numbers (`k8s/kgate/resource-quota.yaml`). They go up step by step until the disk of the cluster's database, the processors or the memory of a machine are really full. Past any limit, jobs wait in the queue.
 
