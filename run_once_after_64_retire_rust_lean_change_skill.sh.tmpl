@@ -1,7 +1,7 @@
 #!/bin/sh
 # Remove the Rust `lean-change` from a machine where the agent kit is enabled (personal): the kit's `change` command replaces it.
 # It takes away what an earlier apply left that chezmoi does not manage: the `lean-change` kit wrapper, mise's `lean-change` shim and the Loop Engine importer
-# (.chezmoiremove cannot take that one: the work computer still gets it, and chezmoi skips a removal it also ignores). The old skill
+# (that one on the personal profile only; .chezmoiremove cannot take it: the work computer still gets it, and chezmoi skips a removal it also ignores). The old skill
 # folder and the links to it are not handled here: .chezmoiremove removes the folder on apply, and apply_harness_config.sh
 # (run by script 21 on every apply) prunes the dangling links in each agent's skills folder.
 # It touches nothing but those three files, and does nothing, quietly, where there is none (a new machine, or a second run). .chezmoiignore leaves it out
@@ -14,7 +14,7 @@ log() { printf '[retire_rust_lean_change] %s: %s\n' "$1" "$2"; }
 
 wrapper="$HOME/.local/share/agent-kit/bin/lean-change"
 shim="${MISE_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/mise}/shims/lean-change"
-importer="$HOME/.local/user_scripts/import_release_skills.py"
+importer={{ if eq .profile "personal" }}"$HOME/.local/user_scripts/import_release_skills.py"{{ end }}   # empty on the work profile, which keeps the importer also with the kit on
 removed=
 
 for file in "$wrapper" "$shim" "$importer"; do

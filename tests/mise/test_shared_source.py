@@ -20,12 +20,11 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "tests/support"))
 import source_tree  # noqa: E402
+from work_data import WORK_DATA  # noqa: E402
 
 MISE = shutil.which("mise")
 LITERAL = "dot_config/mise/config.toml"
 LOOP_ENGINE = {"loop-engine", "lean-change", "policy-document", "bookends-check"}
-WORK_DATA = {"workGitHost": "git.example.test", "workGlmBaseUrl": "https://gateway.test", "workGlmKeyRef": "op://test/gateway",
-             "workGlmModelId": "test-model", "workAwsProfile": "test-aws", "workDevportalMcpUrlRef": "op://test/devportal"}
 PERSONAL = {"personal linux": ("personal", {"chezmoi": {"os": "linux"}}), "personal darwin": ("personal", {"chezmoi": {"os": "darwin"}}),
             "pod": ("personal", {"chezmoi": {"os": "linux"}, "container": {"enabled": True}})}
 WORK = {"work darwin": ("axon-work-computer", {**WORK_DATA, "chezmoi": {"os": "darwin"}})}

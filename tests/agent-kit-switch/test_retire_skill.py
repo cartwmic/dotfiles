@@ -1,18 +1,19 @@
 """Run script 64 removes the Rust `lean-change` kit wrapper, mise's shim and the Loop Engine importer where the agent kit is enabled, and nothing else; it records one JSON line when it removed something.
 
 The skill folder and its links are not script 64's job (.chezmoiremove and apply_harness_config.sh do them), so it must leave them alone.
-The real script runs in a throwaway HOME.
+The real script, as chezmoi renders it for a profile, runs in a throwaway HOME.
 
     python3 -m unittest discover -s tests/agent-kit-switch -v
 """
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
-SCRIPT = Path(__file__).resolve().parents[2] / "run_once_after_64_retire_rust_lean_change_skill.sh"
+SCRIPT = (Path(__file__).resolve().parents[2] / "run_once_after_64_retire_rust_lean_change_skill.sh.tmpl").read_text()
 SKILL = ".local/share/agent-harness/canonical/skills/using-lean-change-provider"
 WRAPPER = ".local/share/agent-kit/bin/lean-change"
 SHIM = ".local/share/mise/shims/lean-change"
@@ -22,6 +23,7 @@ OTHER_SKILL = ".local/share/agent-harness/canonical/skills/reviewing-prs"
 RECORD = ".local/state/agent-harness/retire-rust-lean-change.jsonl"
 
 
+@unittest.skipUnless(shutil.which("chezmoi"), "needs chezmoi")
 class RetireRustLeanChange(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -34,8 +36,9 @@ class RetireRustLeanChange(unittest.TestCase):
         (self.home / OTHER_SKILL).mkdir(parents=True)
         (self.home / OTHER_SKILL / "SKILL.md").write_text("kept")
 
-    def run_script(self):
-        done = subprocess.run(["sh", str(SCRIPT)], capture_output=True, text=True, env={"HOME": str(self.home), "PATH": os.environ["PATH"]}, timeout=30)
+    def run_script(self, profile="personal"):
+        script = subprocess.run(["chezmoi", "execute-template", "--override-data", json.dumps({"profile": profile})], input=SCRIPT, capture_output=True, text=True, timeout=60, check=True).stdout
+        done = subprocess.run(["sh", "-c", script], capture_output=True, text=True, env={"HOME": str(self.home), "PATH": os.environ["PATH"]}, timeout=30)
         self.assertEqual(done.returncode, 0, done.stderr)
         return done.stdout
 
@@ -48,6 +51,11 @@ class RetireRustLeanChange(unittest.TestCase):
         record = json.loads((self.home / RECORD).read_text().splitlines()[-1])
         self.assertEqual((record["event"], record["count"]), ("rust-lean-change-retired", 3))
         self.assertIn("removed", out)
+
+    def test_a_work_computer_with_the_kit_on_keeps_the_importer(self):
+        self.run_script("axon-work-computer")
+        self.assertFalse((self.home / WRAPPER).exists())
+        self.assertEqual((self.home / IMPORTER).read_text(), "old")
 
     def test_a_rerun_with_all_three_already_gone_exits_0_and_changes_nothing(self):
         self.run_script()
