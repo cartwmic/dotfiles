@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import sqlite3
 import time
+from urllib.parse import unquote_plus
 
 DEFAULT_DB = Path.home() / ".t3/userdata/statev2.sqlite"
 DEFAULT_HQ_ROOT = Path.home() / ".local/share/coordinator-workspace"
@@ -553,6 +554,60 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
         except Exception:
             pass
         con.close()
+
+
+CATCH_UP = re.compile(r"\bcatch\s+me\s+up\b", re.I)
+SAME_MOMENT = timedelta(minutes=15)  # an owner's message this soon after "catch me up" is an addition to it, not the last thing they read
+QUOTE = re.compile(r"\[Assistant quote\]\(t3-citation://[^)\s]*?[?&]text=([^&)\s]*)[^)\s]*\)")
+
+
+def owner_message_prefix():
+    """How a message id of the owner's outside sign-in starts (the rule is in change/CONTRACT.md), or None without the private file."""
+    try:
+        sign_in = (Path.home() / ".config/agent-harness/owner-sign-in").read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        return None
+    return "message:mcp:client%%3A%s:" % sign_in if sign_in else None
+
+
+def read_talk(db_path, thread_id, now, *, connect=connect_ro):
+    """What was said in a chat since the owner's last message before the one that asks to be caught up.
+
+    {since: the time of that message, None when there was none, said: [{at, owner, text}], oldest first}. `said` starts with that message and
+    holds the owner's messages and the answers in the chat; what other agents wrote into it is left out. The rows are read newest first by T3's
+    index on thread and time, and only as far back as needed.
+    """
+    prefix = owner_message_prefix()
+    con = connect(db_path)
+    try:
+        said, owners = [], []
+        for message_id, role, created_at, raw in con.execute(
+            """
+            SELECT message_id, role, created_at, payload_json
+            FROM orchestration_v2_projection_messages
+            WHERE thread_id = ?
+            ORDER BY created_at DESC
+            """,
+            (thread_id,),
+        ):
+            at, payload = parse_time(created_at), json_object(raw)
+            if at is None or at > now:
+                continue
+            owner = role == "user" and (payload.get("createdBy") == "user" or bool(prefix and message_id.startswith(prefix)))
+            if not owner and role != "assistant":
+                continue
+            text = QUOTE.sub(lambda m: "“%s”" % unquote_plus(m.group(1)), str(payload.get("text") or "")).strip()
+            message = {"at": at, "owner": owner, "text": text}
+            said.append(message)
+            if owner:
+                owners.append(message)
+                if len(owners) > 1 and owners[0]["at"] - at > SAME_MOMENT:
+                    break
+    finally:
+        con.close()
+    asking = next((n for n, m in enumerate(owners) if owners[0]["at"] - m["at"] <= SAME_MOMENT and CATCH_UP.search(m["text"])), 0)
+    since = owners[asking + 1]["at"] if len(owners) > asking + 1 else None
+    return {"since": since, "said": [m for m in reversed(said) if m["text"] and (since is None or m["at"] >= since)]}
 
 
 def read_actions(actions_path, cutoff=None, *, until=None):

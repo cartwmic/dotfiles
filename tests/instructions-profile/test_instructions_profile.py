@@ -291,14 +291,24 @@ class InstructionProfileTests(unittest.TestCase):
         # The skill is personal only: the work and termux profiles ignore it (.chezmoiignore) and their seat files and script 20 leave it out
         self.assertIn(".local/share/agent-harness/canonical/skills/main-inbox", (ROOT / ".chezmoiignore").read_text(encoding="utf-8"))
 
-    def test_every_check_in_question_has_one_answer_that_main_posts_unchanged(self):
+    def test_catch_me_up_is_written_from_the_collected_material_and_stands_alone(self):
+        body = MAIN_SKILL.read_text(encoding="utf-8").split("\n---\n", 1)[1]
+        start = body.index('**"Catch me up"**')
+        rule, before = body[start : body.index('**"More"**')], body[:start]
+        self.assertNotIn('"catch me up" and the like', before)
+        for phrase in ("Run `fleet-view --catch-up` and write one message", "Do not post that output, nor the short `fleet-view` text", "`End of the material.`",
+                       "I have read nothing you wrote since my last message before this one", "every open item once", "your recommendation",
+                       'which numbers a plain "yes to all" answers', "write only what is true now"):
+            self.assertIn(phrase, rule)
+
+    def test_every_other_check_in_question_has_one_answer_that_main_posts_unchanged(self):
         frontmatter, body = MAIN_SKILL.read_text(encoding="utf-8").split("\n---\n", 1)
         for phrase in ("anything new?", "what's up?", "status?", "how are things?", "what did I miss?", "catch me up", "what's open?", "what needs my focus?",
                        "what's happened?", "what's currently moving?", "what's moving?", "ANY general check-in or status question"):
             self.assertIn(phrase, frontmatter)
         rules = {p.split("**")[1]: p for p in body.strip().split("\n\n") if p.startswith("**")}
-        self.assertEqual(list(rules), ["Any check-in or status question", '"More"', 'An answer by number ("1 yes")'])
-        check_in, more, answer = rules.values()
+        self.assertEqual(list(rules), ["Any check-in or status question", '"Catch me up"', '"More"', 'An answer by number ("1 yes")'])
+        check_in, _, more, answer = rules.values()
         for phrase in ("Run `fleet-view` and post what it prints as your whole reply, exactly as printed", "Add nothing, cut nothing, do not summarise it"):
             self.assertIn(phrase, check_in)
         for phrase in ("post it unchanged", "post every note in full", "merged, which does not mean it is installed"):
