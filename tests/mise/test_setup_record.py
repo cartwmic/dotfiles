@@ -98,7 +98,9 @@ class SetupRecordTest(unittest.TestCase):
 
     def test_every_real_task_goes_through_the_record(self):
         """mise starts a task that names its own shell, or begins with #!, without the record; and Rust must still be part of the bootstrap."""
-        tasks = tomllib.loads((REPO / "dot_config/mise/config.toml").read_text())["tasks"]
+        tasks = {}
+        for path in (REPO / "dot_config/mise/config.toml", *(REPO / "dot_config/mise/conf.d").glob("*.toml")):
+            tasks.update(tomllib.loads(path.read_text()).get("tasks", {}))
         self.assertEqual([n for n, t in tasks.items() if "shell" in t or "file" in t or str(t.get("run", "")).lstrip().startswith("#!")], [])
         reached, todo = set(), ["bootstrap"]
         while todo:
@@ -130,7 +132,7 @@ class SetupRecordTest(unittest.TestCase):
             "plainvalue-of-the-token": "remote said plainvalue-of-the-token is bad",
             "gh" + "p_" + "a1B2" * 9: "bad credential gh" + "p_" + "a1B2" * 9,
             "proxyuser:proxypass@10.0.0.1:3128": "curl: (5) Could not resolve proxy: proxyuser:proxypass@10.0.0.1:3128",
-            "curlrcpass": "curl: (5) Unsupported proxy: someone:curlrcpass@10.0.0.2:99999",
+            "curlrc pa/ss": "curl: (5) Unsupported proxy syntax in 'someone:curlrc pa/ss@10.0.0.2:3128': Bad password",
             "hunter2hunter2": "DB_PASSWORD=hunter2hunter2",
             "two words": 'password: "two words"',
             "flagvalue99": "curl --token flagvalue99 x",
@@ -140,14 +142,14 @@ class SetupRecordTest(unittest.TestCase):
             "signedpart": "GET https://example.com/f.tgz?X-Sig=signedpart 403",
             "MIIEkeybody": "-----BEGIN RSA PRIVATE" + " KEY-----\nMIIEkeybody\n-----END RSA PRIVATE" + " KEY-----",
         }
-        rust = "cat <<'TXT'\nreason before\n%s\nreason after\nTXT\nexit 1" % "\n".join(secrets.values())
+        rust = "cat <<'TXT'\nreason before npm:some-tool@1.2.3\n%s\nreason after\nTXT\nexit 1" % "\n".join(secrets.values())
         r, records = self.run_script(rust=rust, https_proxy="proxyuser:proxypass@10.0.0.1:3128")
         (failed,) = [s for s in records if s["step"] == "install-rust"]
         for secret in secrets:
             with self.subTest(secret=secret):
                 self.assertNotIn(secret, self.text)
                 self.assertIn(secret, r.stdout)  # the screen is unchanged
-        for kept in ("reason before", "reason after", "DB_PASSWORD=[redacted]", "example.com/f.tgz"):
+        for kept in ("npm:some-tool@1.2.3", "reason before", "reason after", "DB_PASSWORD=[redacted]", "example.com/f.tgz"):
             self.assertIn(kept, failed["last_lines"])
 
     def test_a_missing_mise_is_recorded(self):
