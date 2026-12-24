@@ -34,7 +34,7 @@ The work computer runs T3 as a desktop app, and the job reaches it over the inte
 
 - **Asleep or offline:** a line `skipped` in the log and no message. After 5 skipped nights in a row, change the hour of the timer.
 - **T3 says no,** for example because the company switched updates off: one message with T3's reason, and nothing else is tried.
-- **No agent programs:** the login has no right to update them.
+- **Only T3:** the job does not update the agent programs there, and its login has no right to. T3's own switch does that, once it is turned on: Settings → Providers → Advanced → **Automatically update provider CLIs**. It is off by default.
 - **No copy of the chats:** T3 makes none before it updates a desktop app, and it cannot go back by itself.
 
 **Once, by hand.** In T3 on that machine, make a pairing code (it works once, for 5 minutes) and save it to a file here. The link's name is the one T3 shows under Linked environments:
