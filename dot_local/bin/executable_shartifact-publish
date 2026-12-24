@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """shartifact-publish: the one way an agent script publishes a readable artifact on shartifacts, with Lock 3 built in (personal profile only).
 
-usage: shartifact-publish --title TITLE [--kind KIND] --sign-off FILE     a sign-off document: FILE must pass `vouch verify` at level sign-off
+usage: shartifact-publish --title TITLE [--kind KIND] --sign-off FILE     a sign-off document: FILE must pass `vouch verify`
        shartifact-publish --title TITLE [--kind KIND] --draft FILE        publish with [UNVOUCHED] visible in the title
        shartifact-publish --check ID                                      show draft, vouched or unvouched
 

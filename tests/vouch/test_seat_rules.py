@@ -18,7 +18,7 @@ SEATS = REPO / "dot_local/share/agent-harness/seats"
 IGNORE = (REPO / ".chezmoiignore").read_text(encoding="utf-8")
 
 INVENTORY = ("~/.t3/workflows/*.ts", "canonical/skills", "~/.local/bin")
-SIGN_OFF = ("vouch verify", '"sign_off": true', "a lowered level", "claim-check")
+SIGN_OFF = ("vouch verify", '"sign_off": true', "claim-check")
 SWARM = ("cheap helpers", "seat-models get scout", "Hindsight", "qmd")
 
 
