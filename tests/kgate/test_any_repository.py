@@ -393,8 +393,8 @@ class Any(T.Black):
         done, rec = self.run_job("--", "echo", "ran anyway")
         self.assertEqual((done.returncode, rec["ran"]), (69, False), done.stdout)
         self.assertRegex(rec["reason"], "could not be fetched: .*no version 9.99.* With the newest version: kgate --with ruby -- echo 'ran anyway'$")
-        done, rec = self.run_job("--cpu", "2", "--with", "go@9.99", "--with", "uv", "--", "true")
-        self.assertRegex(rec["reason"], "With the newest version: kgate --cpu 2 --with uv --with go -- true$")
+        done, rec = self.run_job("--cpu", "2", "--with", "ruby@9.99", "--with", "uv", "--", "true")
+        self.assertRegex(rec["reason"], "With the newest version: kgate --cpu 2 --with uv --with ruby -- true$")
         self.mise["sha256"] = "0" * 64
         done, rec = self.run_job("--", "true")
         self.assertRegex(rec["reason"], r"could not be fetched: .*mise does not have the checksum.* Again: kgate -- true$")
