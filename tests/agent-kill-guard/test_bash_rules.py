@@ -202,13 +202,13 @@ class Poll(unittest.TestCase):
     def test_an_endless_wait_is_refused_everywhere(self):
         for text in ("read -t 5 < /dev/zero", "read -t 0.5 x </dev/zero 2>/dev/null || true", "until test -s f; do read -t 1 < /dev/zero; done",
                      "for i in 1 2 3; do test -s f && break; read -rt 10 _ < /dev/zero; done", "timeout 20 bash -c 'until ok; do read -t 1 < /dev/zero; done'",
-                     "run-and-wake -- zsh -c 'read -t 5 < /dev/zero'"):
+                     "run-and-wake -- zsh -c 'read -t 5 < /dev/zero'", "until test -s f; do read -t 1; done </dev/zero", "zsh -c 'read -t 1' </dev/zero", "read -t 1 _</dev/zero"):
             for tool in ("Bash", "Monitor", None):
                 with self.subTest(text=text, tool=tool):
                     message = check(text, tool=tool) or ""
                     self.assertIn("fills the memory", message)
                     self.assertIn("run-and-wake -- <cmd>", message)
-        for text in ("read -t 5 answer", "read -t 5 line < notes.txt", "read -t 0.2 < <(:)", "head -c 200 /dev/zero > dump.bin", "dd if=/dev/zero of=big bs=1M count=3",
+        for text in ("read -t 5 answer", "read -t 5 line < notes.txt", "read -t 0.2 < <(:)", "while read -t 5 x; do echo $x; done < notes.txt", "head -c 5 < /dev/zero; read -t 5 answer", "head -c 200 /dev/zero > dump.bin", "dd if=/dev/zero of=big bs=1M count=3",
                      "echo 'never read -t 5 < /dev/zero'", "git commit -m 'read -t 1 < /dev/zero is refused'", "cat > note.md <<'EOF'\nread -t 5 < /dev/zero\nEOF"):
             with self.subTest(text=text):
                 self.assertIsNone(check(text))
@@ -2367,6 +2367,13 @@ class Hook(unittest.TestCase):
         self.set_profile_file(None)
         self.assertEqual(self.run_hook("until ok; do sleep 1; done").returncode, 2)
         self.assertEqual(self.run_hook("cat <<EOF\n`date`\nEOF").returncode, 2)
+
+    def test_an_endless_wait_is_stopped_before_it_runs_and_a_file_of_zeros_is_not(self):
+        for tool in ("Bash", "Monitor", None):
+            run = self.run_hook("until test -s f; do read -t 1 < /dev/zero; done", tool=tool)
+            self.assertEqual(run.returncode, 2)
+            self.assertIn("run-and-wake -- <cmd>", run.stderr)
+        self.assertEqual(self.run_hook("head -c 200 /dev/zero > dump.bin").returncode, 0)
 
     def test_monitor_skips_sleep_poll_only(self):
         self.assertEqual(self.run_hook("until ok; do sleep 1; done", tool="Monitor").returncode, 0)

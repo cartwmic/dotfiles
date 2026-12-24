@@ -1744,6 +1744,7 @@ class FleetFilesTest(unittest.TestCase):
         self.assertIn("They read small known files themselves.", text)
         self.assertIn("in another harness they use its cheapest read-only helper, or read directly if it has none", text)
         self.assertIn("Wait for CI with `gh run watch <id> --exit-status --interval 60` (the default 3 s poll costs ~3,300 API calls an hour) and for long jobs with `run-and-wake`. Never poll by hand in a loop.", text)
+        self.assertNotIn("/dev/zero", text)  # the shell check refuses that wait, so no sentence has to
         self.assertIn("Builders read the files they edit and reviewers the diffs they judge.", text)
         advisor = "Advisor tool. If you have it, call it once per session, early, before you commit to an approach. This replaces the tool's own advice to call it again before declaring done"
         for profile, there in (("axon-work-computer", True), ("personal", False)):
