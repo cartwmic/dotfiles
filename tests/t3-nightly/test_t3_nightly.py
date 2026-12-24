@@ -36,6 +36,7 @@ HOUR, CODE = "hour-that-must-stay-secret", "code-that-must-stay-secret"
 HERE = os.uname().nodename.split(".")[0]
 ROW = '  t3-nightly:\n    enabled: true\n    hosts: [%s]\n    approved_by: x\n    approved_at: "2026-12-24"\n  other:\n    enabled: true\n' % HERE
 OFF = ".config/agent-harness/t3-nightly.off"
+FOUR = ["agent-host", "homelab-steward", "spotify-steward", "omarchy"]   # the machines that are on as delivered
 
 
 class Case(unittest.TestCase):
@@ -77,7 +78,7 @@ class Case(unittest.TestCase):
 class Nights(Case):
     """`after` says what an update does on a machine: good, never comes back, goes back, or refused."""
 
-    def night(self, after=None, versions=None, why=None, programs=None, takes=lambda now: None, begins=0.0):
+    def night(self, after=None, versions=None, why=None, steward=None, programs=None, takes=lambda now: None, begins=0.0):
         after, clock, self.asked, self.told, self.slept = after or {}, [begins], [], [], []
         self.clock = clock
         self.versions = {**dict.fromkeys(self.names, OLD), **(versions or {})}
@@ -92,6 +93,9 @@ class Nights(Case):
 
             def not_now(self):
                 return why(len(case.asked), clock[0]) if why else None
+
+            def steward(self):
+                return steward
 
             def newest(self):
                 return NEW
@@ -206,9 +210,23 @@ class Nights(Case):
             (config / "schedule-approvals.yaml").write_text(text)
             self.assertEqual((len(self.night()), self.asked), (1, []))
 
-    def test_as_delivered_only_the_agent_host_is_updated(self):
+    def test_as_delivered_the_agent_host_the_stewards_and_then_this_computer_are_updated(self):
         shutil.copy(ROOT / CONFIG / "t3-nightly.json", self.home / ".config/agent-harness")
-        self.assertEqual(([line["machine"] for line in self.night()], self.asked), (["agent-host"], [("agent-host", NEW)]))
+        self.assertEqual(([line["machine"] for line in self.night()], self.asked), (FOUR, [(name, NEW) for name in FOUR]))
+
+    def test_a_daily_check_that_runs_here_leaves_out_this_computer_and_nothing_else(self):
+        lines = self.night(steward="steward-obligations runs")
+        self.assertEqual([(line["machine"], line["result"], line.get("why")) for line in lines], [(name, "skipped", "steward-obligations runs") if name == "omarchy" else (name, "done", None) for name in self.names])
+        self.assertEqual(([name for name, _ in self.asked], self.told), ([name for name in self.names if name != "omarchy"], []))
+        self.assertEqual(self.night(versions={"omarchy": NEW}, steward="steward-obligations runs")[-2]["result"], "done")   # no new build, no restart
+
+    def test_the_off_file_of_one_machine_leaves_out_only_that_one(self):
+        command = "touch ~/.config/agent-harness/t3-nightly.omarchy.off"
+        self.assertIn("`%s`" % command, (ROOT / "docs/t3-nightly.md").read_text())
+        self.live_here()
+        subprocess.run(["sh", "-c", command], check=True)
+        others = [name for name in self.names if name != "omarchy"]
+        self.assertEqual(([line["machine"] for line in self.night()], [name for name, _ in self.asked]), (others, others))
 
     @unittest.skipUnless(sys.platform == "linux" and shutil.which("chezmoi"), "a systemd timer, put there by chezmoi")
     def test_the_off_file_lasts_through_an_apply_that_starts_the_timer_again(self):
@@ -220,7 +238,7 @@ class Nights(Case):
         self.put(self.home / "chezmoi.json", json.dumps({"data": {"profile": "personal"}}))
         guide = (ROOT / "docs/t3-nightly.md").read_text()
         self.live_here()
-        for command, machines in (("touch ~/" + OFF, []), ("rm ~/" + OFF, ["agent-host"])):
+        for command, machines in (("touch ~/" + OFF, []), ("rm ~/" + OFF, FOUR)):
             self.assertIn("```sh\n%s\n```" % command, guide)
             subprocess.run(["sh", "-c", command], check=True)
             timer.unlink(missing_ok=True)   # somebody stopped it too
@@ -269,6 +287,13 @@ class Checks(Case):
         self.job.main([])
         self.job.main([])
         self.assertEqual(((self.home / "sent").read_text(), unsent.exists()), ("thread send the-coordinator -\nThe nightly update stopped.\n", False))
+
+    def test_a_daily_check_that_runs_is_seen_in_what_t3_says(self):
+        self.live_here()
+        for says, why in (('[{"workflow": "land"}, {"workflow": "steward-obligations"}]', "steward-obligations runs"), ('[{"workflow": "land"}, {"workflow": "homelab-steward"}]', None), ("[]", None),
+                          ("", "T3 does not say which workflows run")):
+            self.put(self.home / "bin/t3", "#!/bin/sh\n[ \"$*\" != 'workflow list --status running --limit 500 --json' ] || echo '%s'\n" % says)
+            self.assertEqual(self.job.World().steward(), why)
 
     def test_a_cluster_that_does_not_answer_says_no(self):
         world = self.job.World()

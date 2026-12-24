@@ -82,7 +82,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/comment-sync/` | PR comment reader and acknowledgment, artifact gate adapters and hook migration. |
 | `tests/computer-use-seat/` | The work computer's settings and MCP file for its Computer use seat. |
 | `tests/check-files/` | Which file a command, a script or an edit writes, moves or deletes (`hooks/check_files.py`), and two kinds of script judged in all five apps: a speed test that only names a check runs, one that overwrites a check is refused. The ten-minute look at the files of the safety checks, with a stand-in `t3` and `systemctl`. |
-| `tests/t3-nightly/` | The nightly update of T3 and the agent programs (docs/t3-nightly.md): the order of the machines, the stop at the first failure, the two checks, and the requests themselves against a stand-in T3, also one that is a desktop app behind https. No test reaches a real T3 or 1Password. |
+| `tests/t3-nightly/` | The nightly update of T3 and the agent programs (docs/t3-nightly.md): the order of the machines, the stop at the first failure, the checks, and the requests themselves against a stand-in T3, also one that is a desktop app behind https. No test reaches a real T3 or 1Password. |
 | `tests/config-show/` | `config-show`: parses each config format and masks every value; nothing from the file leaks into an error. |
 | `tests/container-mode/` | Container mode (the agent host pod): which paths and tools are in the pod. |
 | `tests/coordinator-helper-gate/` | Render dot_pi/private_agent/extensions/coordinator-helper-gate/config.json.tmpl for both desktop profiles with the real chezmoi. |

@@ -225,6 +225,14 @@ class World:
             return "the cluster does not answer"
         return reason(*found, self.host, run("systemctl", "--user", "show", "--property=ActiveState", "--value", "mac-backup.service").stdout.strip())
 
+    def steward(self):
+        """Why this computer's T3 may not restart now, or None: that cuts off a daily check, which runs in it as a workflow named steward-..."""
+        try:
+            names = [flow["workflow"] for flow in json.loads(run("t3", "workflow", "list", "--status", "running", "--limit", "500", "--json").stdout)]
+        except (subprocess.TimeoutExpired, ValueError):
+            return "T3 does not say which workflows run"
+        return next((name + " runs" for name in names if name.startswith("steward-")), None)
+
     def newest(self):
         with urllib.request.urlopen("https://registry.npmjs.org/t3/nightly", timeout=30) as reply:
             return json.load(reply)["version"]
@@ -248,6 +256,9 @@ def visit(world, row, newest, line):
             return line.update(result="skipped", why="it does not answer")
         raise Failed(seen.get("failed") or ("the look at it ended without a word" if app else "T3 does not answer"))
     if number(newest) > number(line["before"]):
+        why = world.steward() if not app and "pod" not in row else None
+        if why:
+            return line.update(result="skipped", why=why)
         begun = away = world.now()
         said = world.call(row, "update", newest, seconds=1800 if app else 700) or {}
         if said.get("lost"):   # before the install, so nothing was installed
@@ -281,6 +292,10 @@ def night(world, machines):
     """All machines, one after the other. What the Coordinator has to know, or nothing."""
     told, newest, date = [], None, dt.datetime.fromtimestamp(world.now(), dt.timezone.utc).strftime("%-d %B %Y")   # it may be read a day later
     for row in [row for row in machines if row["on"]]:
+        off = HOME / ".config/agent-harness" / ("t3-nightly.%s.off" % row["name"])
+        if off.exists():
+            print("t3-nightly: %s is off (%s is there)" % (row["name"], off))
+            continue
         line = entry(world, row["name"], result="done")
         try:
             why = world.not_now()
@@ -294,7 +309,7 @@ def night(world, machines):
             told.append("It stopped at %s: %s. Nothing more was updated that night." % (row["name"], line["why"]))
         told += ["%s could not be updated on %s: %s." % (p["program"], row["name"], p["why"]) for p in line.get("programs", []) if p["result"] == "failed"]
         log(line)
-        if line["result"] != "done":
+        if line["result"] == "failed" or why:   # a machine that is left out for its own reason stops nothing
             break
     return "\n".join(["The nightly update of %s:" % date, *told, "Log: ~/.local/state/agent-ops/t3-nightly.jsonl"]) if told else None
 
