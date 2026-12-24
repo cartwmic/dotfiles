@@ -192,7 +192,7 @@ An agent's comments go out under the owner's account, so each one starts with th
 The comment.
 ```
 
-`pr-thread-reply` writes that header, and its posts pass because of their text: no caller has an exemption. The check reads the form only and makes no network call. It has the same switch as the work rules, `~/.config/gh-wrapper/policy`, so it does nothing on the work profile.
+`pr-thread-reply` writes that header, and its posts pass because of their text: no caller has an exemption. The check of the header reads the form only and makes no network call; the word check of closing notes, below, does. It has the same switch as the work rules, `~/.config/gh-wrapper/policy`, so it does nothing on the work profile.
 
 **Whose call it is.** A call is an agent's when its harness's own marker is in the environment and not empty: `CLAUDECODE`, `CODEX_THREAD_ID`, `CURSOR_AGENT`, `PI_CODING_AGENT` or `ANTIGRAVITY_AGENT`. A call with no marker passes. A terminal says nothing: Antigravity always has one. This is a strong default, not proof of who wrote the text. A command the owner types inside a harness, or in a tmux server an agent started, counts as the agent's. An agent that runs gh through sudo, systemd or a cleaned environment passes.
 

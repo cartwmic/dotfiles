@@ -24,6 +24,8 @@ TOOL, HAND = "pr-thread-reply --repo", "> 🤖 Agent-assisted reply for @LOGIN"
 ISSUE_COMMENTS = "repos/o/r/issues/5/comments"
 LOOKUPS = """import json, os, sys
 if sys.argv[2:3] == ["view"] and sys.argv[-2:] == ["--json", "url"]:
+    if sys.argv[1] not in ("issue", "pr") or sys.argv[3] not in ("5", "https://github.com/o/r/issues/5"):
+        sys.exit("fake gh: no such number: " + sys.argv[3])
     said = sys.argv[sys.argv.index("-R") + 1] if "-R" in sys.argv else os.environ.get("GH_REPO") or "someone/other"
     print(json.dumps({"url": "https://github.com/%s/issues/5" % said}) if said != "o/gone" else "")
     sys.exit(0)
@@ -127,6 +129,8 @@ class CommandLine(Comments):
         reopen = ["issue", "reopen", "5", "-c", secret]
         self.passed(self.run_gh(*reopen, env=dict(env, GH_REPO="o/hidden")), reopen)
         self.refused(self.run_gh(*reopen, env=dict(env, GH_REPO="o/r")), "for o/r")
+        self.refused(self.run_gh("issue", "reopen", "-c", secret, "https://github.com/o/r/issues/5", env=env), "comment:4: private term")
+        self.refused(self.run_gh("issue", "reopen", "6", "-c", GOOD, env=env), "gh does not say which repository")
         self.passed(self.run_gh(*reopen, env=dict(env, PUBLIC_TEXT_SKIP="a made-up word")), reopen)
         self.passed(self.run_gh(*reopen, env={k: v for k, v in env.items() if k not in AGENT}), reopen)      # a person types it
         self.assertNotIn("zebra", json.dumps(self.policy_log()))

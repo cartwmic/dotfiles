@@ -484,10 +484,10 @@ def advice(kind, api):
 # --- private-words: personal only (begin) ---
 def private_words(call, rule, notes, environ):
     """A closing or reopening note an agent sends is read by public-text-check first, as its other public texts are; a note that check does not pass is refused.
-    gh itself says which repository the call goes to, so --repo, GH_REPO, a URL and the checkout count as they do for the post. The check lets a private repository be."""
+    gh itself says which repository the call goes to, so --repo, GH_REPO, a URL and the checkout count as they do for the post. The check lets a private repository be. Unlike the header check, this one asks GitHub."""
     group = call.klass.split(" ")[0]
-    flags, positionals = call.parsed
-    doc, _ = gh_policy.read_json(call, group, "view", *positionals[:1], *gh_policy.repo_args(flags), "--json", "url")
+    flags, positionals = call.parsed      # the first positional is the verb itself
+    doc, _ = gh_policy.read_json(call, group, "view", *positionals[1:2], *gh_policy.repo_args(flags), "--json", "url")
     named = re.match(r"https?://[^/\s]+/([^/\s]+/[^/\s]+)/", str((doc or {}).get("url")))
     if not named:
         reason, said = "repository-unknown", "gh does not say which repository it goes to"
