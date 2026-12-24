@@ -6,9 +6,9 @@ Usage: standing.py inputs [--now ISO] [--run-id ID] [--t3-home DIR]
        standing.py settle --out OUT [--register F] [--verdicts F] [--empty] [--now ISO]
        standing.py ack --run-id ID
        standing.py close ID --why TEXT [--false] [--miss]
-inputs  gives the window [start, end) (end is 24 hours before now, start is the last settled end) and writes, into OUT, one file for each T3 thread the owner wrote a message in: the
+inputs  gives the window [start, end) (end is now, start is the last settled end, or 24 hours before now when there is none) and writes, into OUT, one file for each T3 thread the owner wrote a message in: the
         owner's messages and the answers to them, nothing else (MESSAGES_SQL). The last line it prints is JSON: {"wake": bool, "text": str, ...}. It is the steward's model-free check:
-        "wake": false (and nothing written) when the owner wrote nothing, no finding is due for a re-send and nothing sent is unacknowledged.
+        "wake": false (and nothing written) when the owner wrote nothing, no finding is tracked or due for a re-send and nothing sent is unacknowledged.
 carry   writes OUT/carry.tsv: the open and tracked findings as register rows, to be merged with the extract output by merge_obligations.py.
 settle  reads OUT/OBLIGATIONS.tsv and OUT/VERDICTS.tsv, writes OUT/NEW.tsv (what to send), rewrites the ledger and moves the window end, all or nothing. Twice is the same as once.
 ack     the message was delivered: clears the `pending` mark of that run.
@@ -224,7 +224,7 @@ def cmd_inputs(a, stats):
     now = parse(a.now) if a.now else utcnow()
     run_id = a.run_id or str(int(now.timestamp() * 1000))
     today = now.astimezone(datetime.timezone.utc).date().isoformat()
-    end_dt = (now - datetime.timedelta(hours=24)).replace(microsecond=0)
+    end_dt = now.replace(microsecond=0)
     end = fmt(end_dt)
     header, rows = read_ledger()
     start = header.get("window_end") or fmt(end_dt - datetime.timedelta(hours=24))
@@ -234,9 +234,10 @@ def cmd_inputs(a, stats):
         threads = db.execute(THREADS_SQL, window).fetchall() if start < end else []
         due = [r["id"] for r in rows if due_step(r, today)]
         unacked = [r["id"] for r in rows if r["state"] in ("open", "tracked") and r["pending"] and r["pending"] != run_id]
-        stats.update(threads=len(threads), due=len(due), unacked=len(unacked), run_id=run_id)
-        if not (threads or due or unacked):
-            print(json.dumps({"wake": False, "text": f"the owner wrote nothing in [{start}, {end}), nothing due, nothing unacked"}))
+        tracked = [r["id"] for r in rows if r["state"] == "tracked"]   # judged again in every run: work that has stopped makes no message of the owner
+        stats.update(threads=len(threads), due=len(due), unacked=len(unacked), tracked=len(tracked), run_id=run_id)
+        if not (threads or due or unacked or tracked):
+            print(json.dumps({"wake": False, "text": f"the owner wrote nothing in [{start}, {end}), nothing tracked, nothing due, nothing unacked"}))
             return 0
         out = os.path.join(state_dir(), "runs", run_id)
         os.makedirs(os.path.join(out, "threads"), exist_ok=True)
@@ -404,7 +405,8 @@ def cmd_settle(a, stats):
         stamp = re.sub(r"-", "", today)
         counter = max([int(m.group(1)) for r in ledger for m in [re.match(rf"^F{stamp}-(\d+)$", r["id"])] if m] or [0])
         win_start = parse(start)
-        targets = {r["target"] for r in ledger}
+        # Each message is a request of its own, also when it repeats an earlier one: no row joins another. A message that is in the ledger already, open or closed, is not taken in twice.
+        known = {(r["target"], r["words"], r["time"]) for r in ledger}
         sent, c = [], {"new": 0, "changed": 0, "resend": 0, "redeliver": 0, "done": 0, "closed_midrun": 0, "unmapped": 0, "to_tracked": 0, "folded": 0}
         tally = {v: 0 for v in obligations.VERDICTS}
         kept = list(ledger)
@@ -458,8 +460,8 @@ def cmd_settle(a, stats):
                 numbers = [r["id"].removeprefix(f"F{stamp}-") for r in read_tsv(listed)] if os.path.isfile(listed) else []
                 counter = max([counter, *(int(n) for n in numbers if n.isdigit())])
             #{{ end }}
-            if r["target"] in targets:
-                c["folded"] += 1   # a restated ask: the exact target text is already a ledger row, and that row's own probe decides
+            if (r["target"], r["words"], r["time"]) in known:
+                c["folded"] += 1
                 continue
             if v["verdict"] == "DONE":
                 c["done"] += 1
@@ -472,10 +474,9 @@ def cmd_settle(a, stats):
             noticed = thread != "-" and noticed_since(handoffs, thread, when)
             row = {**{k: r[k] for k in obligations.COLUMNS}, "id": f"F{stamp}-{counter}", "state": "tracked" if v["verdict"] == "GATED" else "open", "first_seen": today, "last_sent": "", "resends": "0",
                    "pending": "", "noticed": "1" if noticed else "", "thread": thread, "verdict": v["verdict"], "evidence": v["evidence"], "why": ""}
-            targets.add(r["target"])
             added.append(row)
-            if noticed and row["state"] == "open":
-                continue   # the detector already told the Coordinator: held until the first re-send step
+            if noticed or row["state"] == "tracked":
+                continue   # held until the first re-send step, because the detector already told the Coordinator; or silent until its verdict changes, because somebody is still working on it
             c["new"] += 1
             send(row, "new", v)
         out_rows = [r for r in kept if r["id"] not in dropped] + added

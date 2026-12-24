@@ -74,7 +74,7 @@ runScenario(async () => {
   put('## Thread ids\n' + '- a line\n'.repeat(59), NOW + 5000);
   same([C.checkStateFile(f, NOW).ok, C.checkStateFile(f, NOW).lines], [true, 60], 'a note of exactly 60 lines passes');
   // open work: only four parts may stand in the note, and the reason names the others and the board
-  const partsOf = (...parts) => ['# Coordinator State (rewritten)', 'Last daily look: 2026-12-24T17:00Z', ...parts.flatMap((part) => [`## ${part}`, '- a line'])].join('\n') + '\n';
+  const partsOf = (...parts) => ['# Coordinator State (rewritten)', ...parts.flatMap((part) => [`## ${part}`, '- a line'])].join('\n') + '\n';
   put(partsOf('Standing instructions (the owner, in chat)', 'Unsent FYIs (since 06:16Z)', 'Held threads', 'Thread ids'), NOW + 5000);
   same(C.checkStateFile(f, NOW).ok, true, 'a note with only the four parts passes');
   for (const part of ['Conversations in flight', 'In flight', 'Later', 'Held threads and work in flight']) {
@@ -82,13 +82,14 @@ runScenario(async () => {
     const got = C.checkStateFile(f, NOW);
     same([got.reason, got.detail], ['open-work', `## ${part}: Open work does not belong in the note. Put it on the board with plane-item, in the owner's words.`], `a note with the part "${part}" is refused`);
   }
-  // outside those parts only the title, blank lines and the daily look may stand, whatever the loose text looks like
-  const top = '# Coordinator State\n\nLast daily look: 2026-12-24T17:00Z\n';
+  // outside those parts only the title and blank lines may stand, whatever the loose text looks like
+  const top = '# Coordinator State\n\n';
   const parts = '## Standing instructions\n- **Rule:** text\n  more of it\n1. He said:\n* so it goes\n\n## Held threads\nNone.\n';
   put(top + parts, NOW + 5000);
   same(C.checkStateFile(f, NOW).ok, true, 'list items in an allowed part are not judged');
   for (const [note, named] of [
     [top + 'Conversations in flight: change 3 waits\n' + parts, 'Conversations in flight: change 3 waits'],
+    [top + 'Last daily look: 2026-12-24T17:00Z\n' + parts, 'Last daily look: 2026-12-24T17:00Z'],
     [top + '**In flight:** change 3\n' + parts, '**In flight:** change 3'],
     [top + 'Conversations in flight\n- change 3\n' + parts, 'Conversations in flight, - change 3'],
     ['# Conversations in flight\n- change 3 waits\n' + parts, '- change 3 waits'],
@@ -138,6 +139,7 @@ runScenario(async () => {
   // the briefs: the update names the marker and the cap; the helper names every busy reason, the fresh flag and its request id
   const ub = C.buildUpdateBrief('/x/STATE.md', 't3run-9');
   same(/conversations in flight/i.test(ub), false, 'the update brief asks for no open work');
+  same(/daily look/i.test(ub), false, 'nor for the time of a daily look');
   for (const part of [M, 'plane-item', "in the owner's words", 'at most 60 lines', 'STATE updated', 'under `## Unsent FYIs`']) same(ub.includes(part), true, `the update brief says: ${part}`);
   same(C.buildFreshContextMessage('/x/STATE.md', 't3run-9').includes('seats/coordinator.md'), true, 'the fresh message sends the Coordinator to its playbook');
   const sb = C.buildSendBrief('Haiku 5.5 xhigh (via Claude Code)', CO, 't3run-9', M, fresh);

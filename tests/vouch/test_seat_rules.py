@@ -172,12 +172,10 @@ class SeatRules(unittest.TestCase):
                            "Never write to Main: reports, results and card numbers go only to the Coordinator."))
         self.assertNotIn("REASON MISSING", rules("coordinator"), "coordinator.md points to lead.md instead of duplicating the trust paragraph")
 
-    def test_the_coordinator_looks_once_a_day_for_requests_that_got_lost(self):
-        self.need("coordinator", (
-            "Once a day, at the first fresh start of the day, read the owner's own messages", "`Last daily look: <date and time you began reading>`",
-            "standing instructions, the `Last daily look:` line,",  # the rewrite of the note keeps the line, or the look runs twice
-            "On a fresh context or after a shortened history, read this file",
-        ))
+    def test_the_coordinator_does_not_read_the_owners_messages_a_second_time(self):
+        self.need("coordinator", ("standing instructions, held threads, thread ids", "On a fresh context or after a shortened history, read this file"))
+        for text in (rules("coordinator"), (SEATS.parent / "rules/seats/coordinator.md").read_text(encoding="utf-8")):
+            self.assertNotRegex(text, r"(?i)daily.look|read the owner's own messages")
 
     def test_main_leaves_leads_to_the_coordinator_and_keeps_false_alarms_and_quiet_wakes_from_the_owner(self):
         self.need("main", (

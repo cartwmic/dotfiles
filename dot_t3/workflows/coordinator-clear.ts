@@ -105,14 +105,14 @@ export type StateCheck = { ok: true; lines: number } | { ok: false; reason: "mis
 // The only parts the note may have. Words may follow the name in brackets or after a colon or a dash.
 const PART = /^##[ \t]+(?:standing instructions|unsent FYIs|held threads|thread ids)\s*(?:[(:\u2013\u2014-].*)?$/i;
 
-// The lines that do not belong in the note: every other heading, and above the first part everything but the title, blank lines and the daily look, inside a part everything but list items, their indented lines and `None.`. What a list item says is not judged.
+// The lines that do not belong in the note: every other heading, and above the first part everything but the title and blank lines, inside a part everything but list items, their indented lines and `None.`. What a list item says is not judged.
 export function strayLines(text: string): string[] {
   let inside = false;
   const stray = text.trimStart().split(/\r?\n/).filter((line, i) => {
     if (PART.test(line)) return !(inside = true);
     if (/^ {0,3}#{1,6}(?:\s|$)/.test(line)) return i > 0 || !line.startsWith("# ");
     if (line.trim() === "") return false;
-    return inside ? !/^(?:[ \t]|(?:[-*+]|\d+\.)[ \t]|None\.?$)/.test(line) : !line.startsWith("Last daily look:");
+    return !inside || !/^(?:[ \t]|(?:[-*+]|\d+\.)[ \t]|None\.?$)/.test(line);
   });
   return stray.length || inside ? stray : ["none of the four parts"];
 }
@@ -354,13 +354,13 @@ export function buildUpdateBrief(statePath: string, runKey: string, keep: readon
     `${updateMarker(runKey)} Scheduled context clear: write your hand-over note now, before the clear.`,
     `Write ${statePath} in one Bash call, atomically: cat <<'STATE_EOF' > ${shQuote(tmp)} && mv ${shQuote(tmp)} ${shQuote(statePath)}`,
     `then the note, then STATE_EOF on its own line. The note is at most ${MAX_STATE_LINES} lines and holds only what T3 does not:`,
-    "1. standing instructions Michael gave you in chat, and the `Last daily look:` line as it is;",
+    "1. standing instructions Michael gave you in chat;",
     "2. unsent FYIs, as bullets under `## Unsent FYIs`. Drop one only when Main has posted it for the owner, word for word;",
     ...(keep.length ? ["Main is not known to have shown these, so copy each one word for word; the workflow puts back any that is missing:", ...keep.map((text) => `- ${text}`)] : []),
     // Main shows them without the Coordinator, so nobody else tells it what was shown.
     ...(shown.length ? ["Main has shown the owner these, so drop them:", ...shown.map((text) => `- ${text}`)] : []),
     "3. held threads, under `## Held threads`, and thread ids, under `## Thread ids`.",
-    "Standing instructions go under `## Standing instructions`. A note with any other heading, or with other text above the first of these four headings than a `# ` title and the `Last daily look:` line, is refused. Under them, write only bullets.",
+    "Standing instructions go under `## Standing instructions`. A note with any other heading, or with other text above the first of these four headings than a `# ` title, is refused. Under them, write only bullets.",
     "No open work: put it on the board with plane-item, in the owner's words, before you write the note. Write `None.` under a heading that has nothing, never a blank file.",
     "Then reply with one line: `STATE updated: <line count> lines`.",
   ].join("\n");

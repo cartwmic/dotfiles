@@ -28,12 +28,15 @@ class MergeTest(unittest.TestCase):
         ids = [l.split("\t")[0] for l in out.read_text().splitlines()[1:]]
         self.assertEqual((ids[0], len(set(ids))), ("O1", 3))
 
-    def test_a_row_repeating_source_ref_words_and_target_is_dropped_and_counted(self):
+    def test_the_same_message_quoted_twice_is_one_row_and_the_same_words_at_another_time_are_two(self):
         a = worker([fx.ob("", "t1"), fx.ob("", "t1"), fx.ob("", "t1", words="Different words")])
         out = fx.folder() / "o.tsv"
-        r = support.run("merge_obligations.py", a, "--out", out)
+        later = fx.ob("", "t1")
+        later[fx.COLUMNS.index("time")] = "2031-01-01T00:00:00Z"   # refs are counted anew in each run, so only the time tells the two messages apart
+        b = worker([later])
+        r = support.run("merge_obligations.py", a, b, "--out", out)
         self.assertIn("(1 repeated rows dropped)", r.stdout)
-        self.assertEqual(len(out.read_text().splitlines()), 3)
+        self.assertEqual(len(out.read_text().splitlines()), 4)
         self.assertEqual(support.log_lines()[-1]["dropped_duplicates"], 1)
 
     def test_a_row_that_breaks_the_schema_stops_the_merge_and_writes_nothing(self):

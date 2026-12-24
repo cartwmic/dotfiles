@@ -62,6 +62,22 @@ class SkillFolderTest(unittest.TestCase):
         self.assertIn("correct the report by cutting or correcting the sentence; add one only if the reader needs something that is missing.", personal)
         self.assertNotRegex(personal, r"(?i)two (independent|read-only)|both (readers|reviewers|sets)|resolve all findings|addresses findings")
 
+    def test_the_standing_check_asks_one_question_and_a_green_test_does_not_answer_it(self):
+        def text(profile):
+            branch = r"\1" if profile == "personal" else r"\2"
+            md = re.sub(r'{{-? if eq \.profile "personal" -?}}(.*?){{-? else -?}}(.*?){{-? end }}', branch, MD, flags=re.S)
+            return md.split("## Standing audits", 1)[1]
+        personal, work = text("personal"), text("work")
+        self.assertIn("> For every row ask one thing: is it answered, live, or on the board? One yes is `DONE`. A passed test, a green check or a merge is none of the three.", personal)
+        self.assertIn("an open item of the AGENT project in Plane", personal)
+        self.assertIn("a copy of a GitHub issue does not count", personal)
+        self.assertIn("> For every row ask one thing: is it answered or live? One yes is `DONE`. A passed test, a green check or a merge is neither.", work)
+        self.assertNotRegex(work, r"on the board|plane-item|AGENT")
+        for each in (personal, work):
+            self.assertIn("`end` is the time of the run", each)
+            self.assertIn("somebody is still working on it", each)
+            self.assertIn("write no script of your own that joins", each)
+
     def test_the_old_skill_is_gone_and_no_script_or_reference_depends_on_the_retired_ledger(self):
         self.assertFalse((SKILL.parent / "auditing-dropped-asks").exists())
         for p in list(SCRIPTS.rglob("*.py")) + list((SKILL / "references").iterdir()) + [support.source("SKILL.md")]:

@@ -4,7 +4,7 @@
 Usage: merge_obligations.py WORKER_FILE [WORKER_FILE ...] --out OBLIGATIONS.tsv [--prefix O]
 Each WORKER_FILE is a TSV with the columns of references/obligations.md; its `id` cells may be empty (a worker does not know the others' numbers).
 Rows are kept in the order of the files and of the lines; an empty or a repeated id is replaced by the next free `<prefix><n>` (a worker's own unique ids are kept).
-A row that repeats an earlier one in source, ref, words and target is dropped, and the count of dropped rows is printed. Every row is checked against the
+A row that repeats an earlier one in source, ref, time, words and target (the same message quoted twice) is dropped, and the count of dropped rows is printed. Every row is checked against the
 schema; one that fails stops the merge, and nothing is written (exit 1, one line per problem).
 Exit codes: 0 merged; 1 a row breaks the schema; 2 bad input, an unreadable file or no rows.
 """
@@ -41,7 +41,7 @@ def cli(argv, stats):
     taken = {r["id"] for r in merged if r["id"]}
     used, seen_content, out, dropped, n = set(), set(), [], 0, 0
     for r in merged:
-        key = (r["source"], r["ref"], r["words"], r["target"])
+        key = (r["source"], r["ref"], r["time"], r["words"], r["target"])
         if key in seen_content:
             dropped += 1
             continue
