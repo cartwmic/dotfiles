@@ -101,13 +101,20 @@ def have_run():
 
 
 def clear():
-    """Delete the texts of tasks that ended more than KEEP_DAYS ago."""
-    before = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - KEEP_DAYS * 86400))
+    """Delete the texts of the tasks that started more than KEEP_DAYS ago (an id begins with its start), whether or not their end was written; nothing else that lies in their folders."""
+    before = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(time.time() - KEEP_DAYS * 86400))
     for id, t in tasks().items():
-        if t["end"] and t["end"].get("utc", before) < before:
-            shutil.rmtree(RUNS / id, ignore_errors=True)
-            if t["end"].get("results"):
-                Path(t["end"]["results"], "session.jsonl").unlink(missing_ok=True)
+        folder = RUNS / id
+        if id >= before or not folder.is_dir():
+            continue
+        if not t["end"]:
+            shutil.rmtree(folder / t["repo"], ignore_errors=True)   # its copy, with the brief
+        elif t["end"].get("results"):
+            shutil.rmtree(t["end"]["results"], ignore_errors=True)
+        for name in ("report.md", "change.patch", "profile.toml"):
+            (folder / name).unlink(missing_ok=True)
+        if not any(folder.iterdir()):
+            folder.rmdir()
 
 
 def out(*cmd, cwd=None):
@@ -124,7 +131,6 @@ def out(*cmd, cwd=None):
 def start(brief):
     if OFF.exists():
         raise Refused("helpers on the cluster are switched off. `cluster-builder on` switches them on")
-    clear()
     ran = have_run()
     usable = sum(t["usable"] is True for t in ran)
     if len(ran) >= JUDGE_AFTER and usable * 2 < len(ran):
@@ -200,7 +206,7 @@ def run(id, version, model, effort):
         shutil.copy(patch, folder / "change.patch")
         files = len(re.findall(r"^diff --git ", patch.read_text(errors="replace"), re.M))
     (folder / "report.md").write_text((report or "The helper wrote no report.") + "\n", encoding="utf-8")
-    trouble = None if code == 0 and files else "no change came back" if code == 0 else "it ended with exit code %d: %s" % (code, report.strip()[:300] or last)
+    trouble = None if code == 0 and files else "no change came back" if code == 0 else "it ended with exit code %d: %s" % (code, last)   # not the report: its text has an age limit, the logs do not
     log("end", id=id, ran=ran, exit=code, files=files, trouble=trouble, seconds=round(time.time() - began), results=str(results) if results else None, **used)
     shutil.rmtree(copy)
     print("\ncluster-builder: task %s: %s" % (id, "%d files changed" % files if files else "no change") + (". " + trouble if trouble and files else "; " + trouble if code else ""))
@@ -226,7 +232,7 @@ def mark(id, word, why):
 
 def status():
     judged, usable = counts()
-    print("helpers on the cluster are %s; %d tasks started, %d ran, %d judged, %d usable" % ("OFF" if OFF.exists() else "on", len(tasks()), len(have_run()), judged, usable))
+    print("helpers on the cluster are %s; %d tasks ran, %d judged, %d usable" % ("OFF" if OFF.exists() else "on", len(have_run()), judged, usable))
     for id, t in tasks().items():
         said = "usable" if t["usable"] else "NOT usable" if t["usable"] is False else "did not start" if t["end"] and not t["end"]["ran"] else "came back, not judged yet" if t["end"] else "running, or its end was never written"
         print("  %s  %s  %s%s" % (id, t["repo"], said, ": " + t["why"] if t["why"] else ""))
@@ -249,6 +255,7 @@ def main(argv):
     if argv in (["-h"], ["--help"]):
         print(__doc__, end="")
         return 0
+    clear()
     try:
         if argv in (["off"], ["on"]):
             return switch(argv[0])

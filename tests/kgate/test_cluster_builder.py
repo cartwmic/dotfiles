@@ -129,7 +129,7 @@ class ClusterBuilder(T.Black):
         self.helper(work=":")
         done, end = self.start()
         self.assertEqual((done.returncode, end["exit"], end["files"], end["trouble"]), (1, 0, 0, "no change came back"), done.stdout)
-        self.assertRegex(self.command("status").stdout, "2 tasks started, 2 ran, 1 judged, 0 usable")
+        self.assertRegex(self.command("status").stdout, "2 tasks ran, 1 judged, 0 usable")
         self.assertIn("1 of 1 judged", self.command("mark", end["id"], "usable", "nothing had to change").stdout)
 
     def test_a_helper_stopped_before_its_report_leaves_its_last_words_and_its_key_stays_out_of_the_results(self):
@@ -141,18 +141,26 @@ exit 124
         done, end = self.start(ANTHROPIC_API_KEY="a|b/c&d")
         self.assertEqual((done.returncode, end["files"]), (124, 1), done.stdout)
         self.assertRegex((self.folder() / "report.md").read_text(), r"(?s)stopped before its report.*Two tests pass\. key=\[key\]")
+        self.assertNotIn("Two tests pass", json.dumps(self.rows()) + done.stdout)   # the logs stay, so they do not quote it
         self.assertIn("key=[key]", (Path(end["results"]) / "session.jsonl").read_text())
 
     def test_the_texts_of_a_task_go_after_30_days_and_its_line_in_the_log_stays(self):
         _, end = self.start()
-        old, talk = self.folder(), Path(end["results"]) / "session.jsonl"
-        self.start()
-        self.assertTrue(old.exists() and talk.exists())
-        log = self.state / "agent-harness/cluster-builder.jsonl"
-        log.write_text(log.read_text().replace(json.dumps(end, ensure_ascii=False), json.dumps({**end, "utc": "2026-01-01T00:00:00Z"}, ensure_ascii=False)))
-        self.start()
-        self.assertFalse(old.exists() or talk.exists())
-        self.assertIn(end["id"], self.command("status").stdout)
+        log, runs = self.state / "agent-harness/cluster-builder.jsonl", self.state / "cluster-builder"
+        self.command("off")
+        self.assertTrue(self.folder_of(end).exists() and Path(end["results"]).exists())
+        old, lost = "20260101T000000Z-abc123", "20260101T000000Z-def456"   # the second one's end was never written
+        log.write_text(log.read_text().replace(end["id"], old) + json.dumps({"action": "start", "id": lost, "repo": "r"}) + "\n")
+        (runs / end["id"]).rename(runs / old)
+        (runs / lost / "r").mkdir(parents=True)
+        (runs / old / "notes").write_text("mine")   # not ours, so it stays
+        shown = self.command("status").stdout   # helpers are switched off: it clears all the same
+        self.assertEqual([p.name for p in (runs / old).iterdir()], ["notes"])
+        self.assertFalse((runs / lost).exists() or Path(end["results"]).exists())
+        self.assertIn(old, shown)
+
+    def folder_of(self, end):
+        return self.state / "cluster-builder" / end["id"]
 
     def test_run_typed_again_by_hand_never_touches_the_folder_it_is_typed_in(self):
         _, end = self.start()
@@ -165,7 +173,7 @@ exit 124
         self.assertEqual((done.returncode, end["exit"], end["files"]), (69, 69, 0), done.stdout)
         self.assertIn("the network rule for helpers that build was not found", end["trouble"])
         self.assertFalse(self.seen.exists())
-        self.assertRegex(self.command("status").stdout, "1 tasks started, 0 ran, 0 judged, 0 usable\n.*did not start: it ended with exit code 69")   # it says nothing about helpers
+        self.assertRegex(self.command("status").stdout, "0 tasks ran, 0 judged, 0 usable\n.*did not start: it ended with exit code 69")   # it says nothing about helpers
         self.refused(self.command("mark", end["id"], "usable", "x"), "has not run to its end")
 
     def test_off_stops_new_helpers_and_on_starts_them_again(self):
