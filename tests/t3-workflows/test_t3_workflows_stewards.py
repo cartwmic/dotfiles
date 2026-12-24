@@ -1300,6 +1300,9 @@ class T3WorkflowsTests(unittest.TestCase):
         self.assertIn('    schedule: "daily 08:00"\n    enabled: true\n    hosts: [agent-host]\n    approved_by: michael\n    approved_at: "2026-12-03"\n', entry)
         for name in EXPECTED_SYSTEMD_TIMERS:
             entry = re.search(r"^  %s:\n((?:    .*\n)+)" % name, text, re.M).group(1)
+            if name == "t3-nightly":   # off, and not approved yet: no approval is written down that was not given
+                self.assertIn("    approved_by: \"not yet: the owner's answer is open\"\n", entry)
+                continue
             self.assertRegex(entry, r'    approved_by: michael\n    approved_at: "\d{4}-\d{2}-\d{2}"\n')
         # the budget steward's two scheduled tasks (its own pod's T3, a model runs) were kept by Michael's decision on 2026-12-07
         for name, schedule in (("budget-steward-daily-pass", "daily 06:00 (America/Los_Angeles)"), ("budget-steward-weekly-report", "Mondays 06:30 (America/Los_Angeles)")):
