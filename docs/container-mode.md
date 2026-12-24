@@ -79,7 +79,7 @@ No T3 version is written in this repo. A pod starts with the T3 that last opened
 `05_container_tools.sh` runs `install_t3.sh --container`:
 
 1. The version is the one in the note. A machine whose note gives none (the stewards have no note yet) takes the version its own `~/.local/bin/t3` runs.
-2. There is a version: when its folder is complete and its T3 answers, it does nothing and needs no network. The homelab's start script `t3-supervise` points the `t3` command at that version if it runs another one. Otherwise it runs T3's own installer for exactly that version. This is what happens after a move to a computer with the other processor type, where the start clears the installed programs and keeps the note and the chats, and after an unclean stop that cut the folder short.
+2. There is a version: when its folder is complete, its T3 starts (`t3 serve --help` loads its libraries) and the `t3` command runs it, it does nothing and needs no network. Otherwise it runs T3's own installer for exactly that version; the installer points the `t3` command at a good folder and downloads only a missing or damaged one. This is what happens after a move to a computer with the other processor type, where the start clears the installed programs and keeps the note and the chats, and after an unclean stop that cut the folder short.
 3. There is none: when `t3 --version` answers, it does nothing. Otherwise, when there are chats (`~/.t3/userdata/statev2.sqlite` or `state.sqlite`), it stops, and the pod does not start. An older T3 may not open the chats, so it never guesses. The message says what to write into the note.
 4. Nothing is there: it installs the newest stable T3.
 

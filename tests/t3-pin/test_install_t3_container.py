@@ -114,18 +114,26 @@ class Container(Machine):
         self.assertEqual((done.returncode, done.stdout, done.stderr), (0, "", ""))
         self.assertEqual((self.installed(), self.command.read_text()), ([], before))
 
-    def test_a_complete_noted_version_is_left_alone_whatever_the_command_runs(self):
-        # The homelab's start script points a stale command at the noted version itself.
+    def test_a_complete_noted_version_that_the_command_runs_is_left_alone(self):
         for write in (self.unquoted, self.quoted):
-            for runs in (NOTED, "0.1.9"):
-                with self.subTest(write=write.__name__, runs=runs):
-                    self.reset()
-                    self.note()
-                    self.chats()
-                    self.good_folder(NOTED)
-                    self.good_folder("0.1.9")
-                    write(runs)
-                    self.assert_nothing_to_do()
+            with self.subTest(write=write.__name__):
+                self.reset()
+                self.note()
+                self.chats()
+                self.good_folder(NOTED)
+                write(NOTED)
+                self.assert_nothing_to_do()
+
+    def test_a_command_that_runs_an_older_version_is_pointed_at_the_noted_one_without_a_download(self):
+        for write in (self.unquoted, self.quoted):
+            with self.subTest(write=write.__name__):
+                self.reset()
+                self.note()
+                self.chats()
+                self.good_folder(NOTED)
+                self.good_folder("0.1.9")
+                write("0.1.9")
+                self.assert_runs(self.start(NO_DOWNLOAD="1"), NOTED)
 
     def test_the_note_wins_over_a_command_that_still_runs_an_older_version(self):
         for state in ("missing", "without its mark", "marked for another version", "cut short"):
@@ -223,7 +231,8 @@ class Container(Machine):
         self.assertTrue((elsewhere / "runtime/versions" / NOTED / "t3").exists())
 
     # An unclean stop can leave `.install-complete` on a folder that was cut short. The `t3` command is then the unquoted one from the last start.
-    DAMAGE = {"cut short": '#!/bin/sh\necho "t3 v', "empty": "", "crashes": "#!/bin/sh\nexit 139\n"}
+    DAMAGE = {"cut short": '#!/bin/sh\necho "t3 v', "empty": "", "crashes": "#!/bin/sh\nexit 139\n",
+              "without its libraries": f'#!/bin/sh\n[ "$1" = --version ] && echo "t3 v{NOTED}"\n'}
 
     def test_a_damaged_folder_is_downloaded_again_and_the_unquoted_command_replaced(self):
         for what, t3 in self.DAMAGE.items():

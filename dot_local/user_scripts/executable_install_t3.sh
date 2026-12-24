@@ -5,7 +5,7 @@
 #
 # install_t3.sh --container (the container tools script, 05): the machine keeps the T3 version that last opened its chats (docs/container-mode.md, "T3 version").
 #   1. The version is the one in $T3CODE_HOME/runtime/service-state.json, the note T3 itself writes after each update; without one there, the one our own `t3` command runs.
-#   2. There is a version: do nothing when its folder is complete and its T3 answers, otherwise install exactly that version.
+#   2. There is a version: do nothing when it is complete, starts, and is what `t3` runs. Otherwise T3's installer brings back exactly that version (a good folder is not downloaded again).
 #   3. There is none: do nothing when `t3 --version` answers. Else, when there are chats, stop: a wrong guess could be a T3 that cannot open them.
 #   4. An empty machine: install the newest stable release.
 #
@@ -28,12 +28,11 @@ if [ "${1:-}" = --container ]; then
   named=$(exact "$(sed -n "2s|^exec '\{0,1\}$base/runtime/versions/\(.*\)/t3'\{0,1\} \"\$@\"\$|\1|p" "$command" 2>/dev/null)")
   version=$(exact "$([ ! -f "$note" ] || jq -rs '.[0].activeVersion | strings' "$note")")
   version=${version:-$named}
-  # What T3 answers is read, not only its exit code: sh runs an empty file without an error.
+  # What T3 answers is read, not only its exit code: sh runs an empty file without an error. `--version` answers without T3's libraries; `serve --help` loads them and starts nothing.
   if [ -n "$version" ]; then
     folder=$base/runtime/versions/$version
-    if [ "$(cat "$folder/.install-complete" 2>/dev/null) $("$folder/t3" --version 2>/dev/null)" = "$version t3 v$version" ]; then
-      # A command that runs another version is put right by the homelab's start script.
-      if command -v t3 >/dev/null 2>&1; then exit 0; fi
+    if [ "$(cat "$folder/.install-complete" 2>/dev/null) $("$folder/t3" --version 2>/dev/null)" = "$version t3 v$version" ] && "$folder/t3" serve --help >/dev/null 2>&1; then
+      if [ "$(t3 --version 2>/dev/null)" = "t3 v$version" ]; then exit 0; fi
     else
       rm -f "$folder/.install-complete"   # the installer trusts this mark, and an unclean stop can leave it on a folder that was cut short
     fi
