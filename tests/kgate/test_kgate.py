@@ -1629,7 +1629,7 @@ class Black(unittest.TestCase):
         done = self.kgate("--", "true")
         self.assertEqual(done.returncode, 0, done.stdout)
         res = next(c["manifest"] for c in self.calls() if "manifest" in c)["items"][-1]["spec"]["containers"][0]["resources"]
-        self.assertEqual((res["requests"]["ephemeral-storage"], res["limits"]["ephemeral-storage"]), ("4Gi", "12Gi"))
+        self.assertEqual((res["requests"]["ephemeral-storage"], res["limits"]["ephemeral-storage"]), ("1Gi", "12Gi"))
         self.profile(extra='ephemeral_storage = "20Gi"')
         (self.fake / "calls.jsonl").unlink()
         done = self.kgate("--", "true")
@@ -2179,7 +2179,7 @@ class Black(unittest.TestCase):
         manifest = next(c["manifest"] for c in self.calls() if "manifest" in c)
         c = manifest["items"][-1]["spec"]["containers"][0]
         self.assertEqual(c["resources"]["limits"], {"memory": self.on_top("2Gi", "2Gi"), "ephemeral-storage": "12Gi", "cpu": "4"})   # the profile's memory, the default /dev/shm and the space for the job's files
-        self.assertEqual(c["resources"]["requests"], {"cpu": "2", "memory": self.booked("2Gi"), "ephemeral-storage": "4Gi"})   # half of 3, rounded up
+        self.assertEqual(c["resources"]["requests"], {"cpu": "2", "memory": self.booked("2Gi"), "ephemeral-storage": "1Gi"})   # half of 3, rounded up
 
     def on_top(self, size, limit):
         """`size` plus what the pod adds on top of the profile's memory: the default /dev/shm and the space for the job's files. `limit` (the memory limit) makes no difference."""
@@ -2198,7 +2198,7 @@ class Black(unittest.TestCase):
         self.profile(memory="256Mi", extra='memory_limit = "512Mi"')
         done = self.kgate("--", "true")
         self.assertEqual(done.returncode, 0, done.stdout)
-        self.assertEqual(self.pod_resources(), {"requests": {"cpu": "4", "memory": self.booked("256Mi"), "ephemeral-storage": "4Gi"}, "limits": {"memory": self.on_top("512Mi", "512Mi"), "ephemeral-storage": "12Gi", "cpu": "4"}})
+        self.assertEqual(self.pod_resources(), {"requests": {"cpu": "4", "memory": self.booked("256Mi"), "ephemeral-storage": "1Gi"}, "limits": {"memory": self.on_top("512Mi", "512Mi"), "ephemeral-storage": "12Gi", "cpu": "4"}})
         rec = self.records()[-1]
         self.assertEqual((rec["mem"], rec["mem_limit"]), ("256Mi", "512Mi"), "the record keeps the profile's figures; the pod adds the /dev/shm and the space for the job's files")
         self.assertIn("%s memory request, %s limit" % (self.booked("256Mi"), self.on_top("512Mi", "512Mi")), done.stdout)
@@ -2207,7 +2207,7 @@ class Black(unittest.TestCase):
     def test_without_memory_limit_the_limit_is_the_request(self):
         done = self.kgate("--", "true")
         self.assertEqual(done.returncode, 0, done.stdout)
-        self.assertEqual(self.pod_resources(), {"requests": {"cpu": "4", "memory": self.booked("1Gi"), "ephemeral-storage": "4Gi"}, "limits": {"memory": self.on_top("1Gi", "1Gi"), "ephemeral-storage": "12Gi", "cpu": "4"}})
+        self.assertEqual(self.pod_resources(), {"requests": {"cpu": "4", "memory": self.booked("1Gi"), "ephemeral-storage": "1Gi"}, "limits": {"memory": self.on_top("1Gi", "1Gi"), "ephemeral-storage": "12Gi", "cpu": "4"}})
         rec = self.records()[-1]
         self.assertEqual((rec["mem"], rec["mem_limit"]), ("1Gi", "1Gi"))
         self.assertIn("%s memory request, %s limit, priority class kgate\n" % (self.booked("1Gi"), self.on_top("1Gi", "1Gi")), done.stdout)
@@ -2234,7 +2234,7 @@ class Black(unittest.TestCase):
     def test_mem_sets_the_request_and_the_profile_limit_stays(self):
         self.profile(memory="1Gi", extra='memory_limit = "2Gi"')
         self.assertEqual(self.kgate("--mem", "512Mi", "--", "true").returncode, 0)
-        self.assertEqual(self.pod_resources(), {"requests": {"cpu": "4", "memory": self.booked("512Mi"), "ephemeral-storage": "4Gi"}, "limits": {"memory": self.on_top("2Gi", "2Gi"), "ephemeral-storage": "12Gi", "cpu": "4"}})
+        self.assertEqual(self.pod_resources(), {"requests": {"cpu": "4", "memory": self.booked("512Mi"), "ephemeral-storage": "1Gi"}, "limits": {"memory": self.on_top("2Gi", "2Gi"), "ephemeral-storage": "12Gi", "cpu": "4"}})
 
     @pruned
     def test_mem_above_the_profile_limit_is_refused(self):
@@ -2247,7 +2247,7 @@ class Black(unittest.TestCase):
     @pruned
     def test_mem_limit_flag_sets_the_limit(self):
         self.assertEqual(self.kgate("--mem-limit", "3Gi", "--", "true").returncode, 0)
-        self.assertEqual(self.pod_resources(), {"requests": {"cpu": "4", "memory": self.booked("1Gi"), "ephemeral-storage": "4Gi"}, "limits": {"memory": self.on_top("3Gi", "3Gi"), "ephemeral-storage": "12Gi", "cpu": "4"}})
+        self.assertEqual(self.pod_resources(), {"requests": {"cpu": "4", "memory": self.booked("1Gi"), "ephemeral-storage": "1Gi"}, "limits": {"memory": self.on_top("3Gi", "3Gi"), "ephemeral-storage": "12Gi", "cpu": "4"}})
 
     # -- a homelab pod's CPU request is a whole number of 4-cpu slots (the nodes are split into slots that kgate pods and the pinned CI runners share)
 
