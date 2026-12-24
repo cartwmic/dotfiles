@@ -90,7 +90,7 @@ On the personal profile `kgate` takes any git repository. Two questions decide w
   |---|---|
   | `go.mod` | Go, the version of its `toolchain` or `go` line |
   | `pom.xml` | Java 21, or the newer one it names, and Maven 3 |
-  | `build.gradle`, `settings.gradle` (also `.kts`), `gradlew` | A Java that the project's Gradle runs on (21, or an older one for a wrapper before Gradle 8.5), and every other Java that a `.gradle` or `.gradle.kts` file of the project asks for with a plain number, such as `jvmToolchain(17)`. A number that is kept elsewhere (a variable, a property, the version catalog, code) is not worked out: where such a file asks for one, the first line says so and names the `--with java@temurin-17` to type. Gradle finds the Javas in `/usr/lib/jvm`. Gradle itself when there is no wrapper, or when the command is `gradle` |
+  | `build.gradle`, `settings.gradle` (also `.kts`), `gradlew` | Nothing: which Java and which Gradle a build needs is in its code. The first line says so and names what to type, `--with java@temurin-21`. For a build with two Javas type `--with` twice; Gradle runs on the first and finds the others in `/usr/lib/jvm` |
   | `Gemfile` | Ruby, the version of `.ruby-version` or its `ruby` line, else the newest |
   | `uv.lock`, or a `pyproject.toml` that uses uv | uv |
   | `.nvmrc`, `.node-version`, `package.json` | Node, when the image's version does not fit: the newest one that does, by the rules of npm's own semver |

@@ -458,15 +458,21 @@ class Any(T.Black):
         done, rec = self.run_job("--", "true")
         self.assertRegex(rec["reason"], "could not be fetched: .no version of node fits 77.* With the newest version: kgate --with node -- true$")
 
-    def test_the_advice_for_a_java_that_cannot_be_read_keeps_the_one_gradle_runs_on(self):
+    def test_a_gradle_project_gets_the_words_to_type_and_no_guess(self):
         (self.repo / "kgate.toml").unlink()
         self.with_mise('echo "{}"\n')
         (self.repo / "gradlew").write_text("")
-        (self.repo / "build.gradle.kts").write_text("kotlin { jvmToolchain(Versions.JDK) }\njava { languageVersion = JavaLanguageVersion.of(11) }")
-        said = self.said(self.run_job("--", "true")[0])
-        advice = re.search(r"\(for 17: (.*?)\)", said)[1]
-        done, rec = self.run_job(*shlex.split(advice), "--", "true", env={"KGATE_JVM_DIR": str(self.tmp / "jvm")})
-        self.assertEqual(rec["languages"], ["java@temurin-21", "java@temurin-11", "java@temurin-17"], done.stdout)
+        done, rec = self.run_job("--", "true")
+        said = self.said(done)
+        self.assertIn("no java, as the one a Gradle build needs is not worked out", said)
+        self.assertFalse(rec.get("languages"), done.stdout)
+        advice = re.search(r"\((--with .*?) fetches that one\)", said)[1]
+        done, rec = self.run_job(*shlex.split(advice), "--", "true")
+        self.assertEqual(rec["languages"], ["java@temurin-21"], done.stdout)
+        self.assertNotIn("not worked out", done.stdout)
+        done, rec = self.run_job("--", "gradle", "test")   # refused, with both that it needs
+        self.assertEqual((done.returncode, rec["ran"]), (69, False), done.stdout)
+        self.assertIn("kgate --with java --with gradle -- gradle test", rec["reason"])
 
     def test_a_command_whose_language_nothing_names_is_refused_with_one_that_fetches_it(self):
         (self.repo / "kgate.toml").unlink()
@@ -686,56 +692,13 @@ class Languages(unittest.TestCase):
                 ({"go__mod": "module x\n\ngo 1.24.0\n"}, [("go", "1.24.0")]), ({"go__mod": "go 1.24\ntoolchain go1.25.1\n"}, [("go", "1.25.1")]), ({"go__mod": "module x\n"}, [("go", "latest")]),
                 ({"pom__xml": "<project/>"}, [("java", "temurin-21"), ("maven", "3")]), ({"pom__xml": "<maven.compiler.release>8</maven.compiler.release>"}, [("java", "temurin-21"), ("maven", "3")]),
                 ({"pom__xml": "<java.version>25</java.version>"}, [("java", "temurin-25"), ("maven", "3")]),
-                ({"build__gradle": ""}, [("java", "temurin-21"), ("gradle", "latest")]), ({"settings__gradle__kts": "", "gradlew": ""}, [("java", "temurin-21")]), ({"build__gradle": "", "pom__xml": ""}, [("java", "temurin-21"), ("maven", "3")]),
-                ({"build__gradle__kts": "java { toolchain { languageVersion = JavaLanguageVersion.of(17) } }", "gradlew": ""}, [("java", "temurin-17")]), ({"build__gradle__kts": "kotlin { jvmToolchain(8) }", "gradlew": ""}, [("java", "temurin-21"), ("java", "temurin-8")]),
+                ({"build__gradle": ""}, [("java", None)]), ({"settings__gradle__kts": "", "gradlew": ""}, [("java", None)]), ({"build__gradle": "", "pom__xml": ""}, [("java", "temurin-21"), ("maven", "3")]),
                 ({"Gemfile": "source 'x'\n"}, [("ruby", "latest")]), ({"Gemfile": "ruby '3.3.1'\n"}, [("ruby", "3.3.1")]), ({"Gemfile": "ruby '~> 3.2'\n", "__ruby-version": "ruby-3.4.2\n"}, [("ruby", "3.4.2")]),
                 ({"uv__lock": ""}, [("uv", "latest")]), ({"pyproject__toml": "[tool.uv]\n"}, [("uv", "latest")]), ({"pyproject__toml": "[tool.black]\n"}, []), ({"Cargo__toml": ""}, []),
                 ({"package__json": '{"engines": {"node": ">= 22"}}'}, [("node", ">= 22")]), ({"package__json": '{"engines": {"node": ">=22"}}', "__nvmrc": "v20\n"}, [("node", "v20"), ("node", ">=22")]),
-                ({"__nvmrc": "\n22 # LTS\n"}, [("node", "22")]), ({"__nvmrc": "22; not a version\n"}, [("node", None)]), ({"__nvmrc": "lts/jod\n"}, [("node", None)]), ({"__nvmrc": "lts/jod\n", "package__json": '{"engines": {"node": "22"}}'}, [("node", "22")]), ({"build__gradle": "a(JavaLanguageVersion.of(\n  11\n)); b(JavaLanguageVersion.of(17)); c(JavaLanguageVersion.of(21))"}, [("java", "temurin-21"), ("java", "temurin-17"), ("java", "temurin-11"), ("gradle", "latest")]), ({"package__json": '{"engines": {"node": "*"}}'}, [("node", "*")]),
+                ({"__nvmrc": "\n22 # LTS\n"}, [("node", "22")]), ({"__nvmrc": "22; not a version\n"}, [("node", None)]), ({"__nvmrc": "lts/jod\n"}, [("node", None)]), ({"__nvmrc": "lts/jod\n", "package__json": '{"engines": {"node": "22"}}'}, [("node", "22")]), ({"package__json": '{"engines": {"node": "*"}}'}, [("node", "*")]),
                 ({"package__json": "{}"}, []), ({"package__json": "[1]"}, []), ({"package__json": "not json 1"}, [])):
             self.assertEqual(self.found(**files), want, files)
-
-    def test_a_gradle_wrapper_gets_a_java_that_its_gradle_runs_on(self):
-        folder = Path(self.root, "g")
-        (folder / "gradle/wrapper").mkdir(parents=True)
-        (folder / "gradlew").write_text("")
-        for version, named, want in (("9.1.0", "", [21]), ("8.5", "", [21]), ("8.4", "", [17]), ("7.2", "", [11]), ("4.10.2", "", [8]), ("9.1.0", "25", [25]), ("8.14", "11", [11]), ("9.0.0", "11", [21, 11]), ("8.0", "21", [17, 21]), ("8.5", "12", [21, 12])):
-            (folder / "gradle/wrapper/gradle-wrapper.properties").write_text("distributionUrl=https\\://services.gradle.org/distributions/gradle-%s-bin.zip\n" % version)
-            (folder / "build.gradle").write_text("languageVersion = JavaLanguageVersion.of(%s)\n" % named if named else "")
-            self.assertEqual(K.project_languages(str(folder), str(folder)), [("java", ("temurin-%d" if java != 12 else "zulu-%d") % java, "build.gradle") for java in want], (version, named))
-        self.assertEqual([f[:2] for f in K.project_languages(str(folder), str(folder), program="gradle")], [("java", "temurin-21"), ("java", "zulu-12"), ("gradle", "latest")])   # `gradle` typed: not the wrapper's
-        (folder / "build.gradle").write_text("")
-        for name, text in (("app", "jvmToolchain(17)"), ("lib", "jvmToolchain(11)")):   # each part of the project has its own
-            (folder / name).mkdir()
-            (folder / name / (name + ".gradle.kts")).write_text(text)
-        for at in (folder, folder / "app"):
-            self.assertEqual(K.project_languages(str(at), str(folder)), [("java", "temurin-17", "app.gradle.kts"), ("java", "temurin-11", "lib.gradle.kts")])
-
-    def test_a_java_that_is_not_a_plain_number_is_said_and_never_guessed(self):
-        folder = Path(self.root, "v")
-        (folder / "gradle").mkdir(parents=True)
-        (folder / "gradlew").write_text("")
-        (folder / "gradle.properties").write_text("java.version=17\nversion=11\n")
-        (folder / "gradle/libs.versions.toml").write_text('[versions]\njava = "17"\n')
-        for text in ("kotlin { jvmToolchain(libs.versions.java.get().toInt()) }", "val jdk = 11\nkotlin { jvmToolchain(jdk) }", 'languageVersion = JavaLanguageVersion.of(property("java.version").toString())',
-                     "languageVersion = libs.versions.java.map(JavaLanguageVersion::of)", "languageVersion.set(\n  Versions.JAVA)", "kotlin { jvmToolchain 17 }", "jvmToolchain(1)", "languageVersion = JavaLanguageVersion.of(1 + 16)"):
-            (folder / "build.gradle.kts").write_text(text + "\n")
-            self.assertEqual(K.project_languages(str(folder), str(folder)), [("java", "temurin-21", "build.gradle.kts"), ("java", None, "build.gradle.kts")], text)
-        for text, want in (("import org.gradle.jvm.toolchain.JavaLanguageVersion\nlanguageVersion.set(JavaLanguageVersion.of (11))", ["temurin-21", "temurin-11"]), ("jvmToolchain {\n  languageVersion = JavaLanguageVersion.of(\"17\")\n}", ["temurin-17"]),
-                           ('languageVersion = "2.1"\nlanguageVersion.set(KotlinVersion.KOTLIN_2_0)\nlanguageVersion = org.jetbrains.kotlin.gradle.dsl.KotlinVersion.KOTLIN_2_1', ["temurin-21"])):
-            (folder / "build.gradle.kts").write_text(text + "\n")
-            self.assertEqual([f[1] for f in K.project_languages(str(folder), str(folder))], want, text)
-
-    def test_a_gradle_build_inside_a_maven_one_keeps_its_own_java_first(self):
-        folder = Path(self.root, "m")
-        (folder / "g").mkdir(parents=True)
-        (folder / "pom.xml").write_text("<project/>")
-        (folder / "g/build.gradle").write_text("languageVersion = JavaLanguageVersion.of(17)")
-        self.assertEqual([f[1] for f in K.project_languages(str(folder / "g"), str(folder))], ["temurin-17", "temurin-21", "3", "latest"])   # Java for Gradle, Java for Maven, Maven, Gradle
-        self.assertEqual([f[1] for f in K.project_languages(str(folder), str(folder))], ["temurin-21", "3"])
-        (folder / "g/build.gradle").rename(folder / "g/build.gradle.kts")
-        (folder.parent / "build.gradle").write_text("")   # a build further up does not hide the nearest one
-        self.assertIn(("gradle", "latest", "build.gradle.kts"), K.project_languages(str(folder / "g"), str(folder.parent)))
 
     def test_the_file_nearest_to_the_command_counts_and_none_above_the_repository(self):
         inner = Path(self.root, "repo/sub")
