@@ -711,7 +711,8 @@ class Languages(unittest.TestCase):
 
     def test_each_project_file_names_its_language_and_version(self):
         for files, want in (
-                ({"go__mod": "go 1.15\ntoolchain go1.20.1\n"}, [("go", "latest")]), ({"go__work": "go 1.26.0\n"}, [("go", "latest")]), ({"go__mod": "", "go__work": ""}, [("go", "latest")]),
+                ({"go__mod": "module x\n\ngo 1.24.0\n"}, [("go", "1.24.0")]), ({"go__mod": "go 1.24\ntoolchain go1.25.1\n"}, [("go", "1.25.1")]), ({"go__mod": "module x\n"}, [("go", "latest")]), ({"go__mod": "\tgo 1.24\ntoolchain\tgo1.25.1\n"}, [("go", "1.25.1")]), ({"go__mod": "go 1.24\n", "go__work": "go 1.26.0\n"}, [("go", "1.26.0")]),
+                ({"go__mod": "go 1.15\n"}, [("go", "latest")]), ({"go__mod": "go 1.20.14\n"}, [("go", "latest")]), ({"go__mod": "go 1.2\n"}, [("go", "latest")]), ({"go__mod": "go 1.21\n"}, [("go", "1.21")]), ({"go__mod": "go 1.18\ntoolchain go1.22.3\n"}, [("go", "1.22.3")]), ({"go__mod": "go 2.0\n"}, [("go", "2.0")]),
                 ({"pom__xml": "<project/>"}, [("java", "temurin-21"), ("maven", "3")]), ({"pom__xml": "<maven.compiler.release>8</maven.compiler.release>"}, [("java", "temurin-21"), ("maven", "3")]),
                 ({"pom__xml": "<java.version>25</java.version>"}, [("java", "temurin-25"), ("maven", "3")]), ({"pom__xml": "<source>1.8</source><release>25</release>"}, [("java", "temurin-25"), ("maven", "3")]),
                 ({"build__gradle": ""}, [("gradle build", None)]), ({"settings__gradle__kts": "", "gradlew": ""}, [("gradle build", None)]), ({"build__gradle": "", "pom__xml": ""}, [("java", "temurin-21"), ("maven", "3"), ("gradle build", None)]),

@@ -804,9 +804,12 @@ def project_languages(cwd, root, sent=None):
     read_text = lambda path: project_text(path, root, sent)
     here = lambda name: bool(folders(name))
     first = lambda pattern, text: next((g for m in [re.search(pattern, text, re.M)] if m for g in m.groups() if g), None)
-    go = next((name for name in ("go.mod", "go.work") if here(name)), None)
-    if go:   # always the newest: the version in these files is the oldest one that may be used, and Go fetches a newer one itself when they ask for it
-        found.append(("go", "latest", go))
+    go = "go.work" if here("go.work") else "go.mod"   # a workspace says it for its modules
+    if here(go):
+        text = read_text(at(go))
+        named = first(r"^\s*toolchain\s+go(\d[\w.]*)", text) or first(r"^\s*go\s+(\d[\w.]*)", text) or "1"
+        old = re.match(r"1(?:\.(?:\d|1\d|20)(?!\d)|$)", named)   # before Go 1.21 the line was advice that nothing checked, and the tests may need a newer one
+        found.append(("go", "latest" if old else named, go))
     if here("pom.xml"):   # a module takes the Java of the ones above it, unless it names its own
         named = [int(n) for d in folders("pom.xml") for n in re.findall(r"<(?:maven\.compiler\.(?:release|source|target)|java\.version|release|source|target)>\s*(?:1\.)?(\d+)\s*<", read_text(os.path.join(d, "pom.xml")))]
         found += [("java", "temurin-%d" % max([21, *named]), "pom.xml"), ("maven", "3", "pom.xml")]   # Java 21 builds for every version from 8 on
