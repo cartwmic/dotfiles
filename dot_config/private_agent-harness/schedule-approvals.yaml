@@ -24,11 +24,11 @@ schedules:
   steward-token-efficiency:
     kind: t3-workflow
     schedule: "daily 08:00"
-    enabled: true
+    enabled: false
     hosts: [agent-host]
     approved_by: michael
     approved_at: "2026-12-03"
-    notes: "Daily weekly-limit warning from the burn-rate reading (read-only); it says so when there is no reading. Narrowed 2026-12-22: it no longer reports token use or cost."
+    notes: "Daily weekly-limit warning from the burn-rate reading (read-only); it says so when there is no reading. Narrowed 2026-12-22: it no longer reports token use or cost. Off: the watchdog on omarchy warns in Main instead (docs/allowance-warning.md has the way back)."
   steward-retro:
     kind: t3-workflow
     schedule: "daily 17:30"
@@ -48,11 +48,11 @@ schedules:
   steward-token-burn-rate:
     kind: t3-workflow
     schedule: "every 30 minutes"
-    enabled: true
+    enabled: false
     hosts: [agent-host]
     approved_by: "michael (Phase 4 Intent, shartifacts ca78dc4c37b773e42e416476)"
     approved_at: "2026-12-04"
-    notes: "Weekly-limit burn-rate check every 30 minutes (model-free precheck; wakes a scout only on a new gap), read-only."
+    notes: "Weekly-limit burn-rate check every 30 minutes (model-free precheck; wakes a scout only on a new gap), read-only. Off: the watchdog on omarchy warns in Main instead (docs/allowance-warning.md has the way back)."
   steward-retro-mistakes-report:
     kind: t3-workflow
     schedule: "daily 07:30"
