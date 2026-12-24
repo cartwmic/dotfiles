@@ -78,7 +78,7 @@ class Case(unittest.TestCase):
 class Nights(Case):
     """`after` says what an update does on a machine: good, never comes back, goes back, or refused."""
 
-    def night(self, after=None, versions=None, why=None, programs=None, takes=lambda now: None, begins=0.0):
+    def night(self, after=None, versions=None, why=None, programs=None, takes=lambda now: None, begins=0.0, argv=()):
         after, clock, self.asked, self.told, self.slept = after or {}, [begins], [], [], []
         self.clock = clock
         self.versions = {**dict.fromkeys(self.names, OLD), **(versions or {})}
@@ -90,6 +90,9 @@ class Nights(Case):
             def sleep(self, seconds):
                 clock[0] += seconds
                 case.slept.append(seconds)
+
+            def on_time(self):
+                return getattr(case, "on_time", True)
 
             def not_now(self):
                 return why(len(case.asked), clock[0]) if why else None
@@ -119,7 +122,7 @@ class Nights(Case):
                     record["status"] = "rolled-back" if how == "goes back" else "committed"
                     case.versions[name] = OLD if how == "goes back" else NEW
                 return {"answers": None if record["status"] == "pending" else case.versions[name], **record}
-        self.job.main([], World())
+        self.job.main(list(argv), World())
         log = self.home / ".local/state/agent-ops/t3-nightly.jsonl"
         return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
@@ -176,6 +179,20 @@ class Nights(Case):
         line, = self.night(why=lambda asked, now: "no whole copy on another machine: chats")
         self.assertEqual((line["result"], line["why"], self.asked, self.told), ("skipped", "no whole copy on another machine: chats", [], []))
         self.assertEqual(self.slept, [])
+
+    def test_a_check_that_could_not_run_stops_the_night_and_is_told(self):
+        def silent(asked, now):
+            raise self.job.Failed("the checks could not run, because the cluster does not answer")
+        lines = self.night(why=silent)
+        self.assertEqual((self.asked, [line["result"] for line in lines], len(self.told)), ([], ["failed"], 1))
+        self.assertIn("the checks could not run", self.told[0])
+
+    def test_a_start_at_another_hour_updates_nothing(self):
+        self.on_time = False
+        lines = self.night()
+        self.assertEqual((self.asked, [line["result"] for line in lines], self.told), ([], ["skipped"], []))
+        self.night(argv=["now"])
+        self.assertEqual([name for name, _ in self.asked], self.names)
 
     def test_the_checks_are_made_again_before_each_machine(self):
         lines = self.night(why=lambda asked, now: "a backup runs" if asked == 2 else None)
@@ -274,7 +291,18 @@ class Checks(Case):
     def test_a_cluster_that_does_not_answer_says_no(self):
         world = self.job.World()
         world.kubectl = lambda *args, **more: ""   # what it gives when no machine of the cluster can be reached
-        self.assertEqual(world.not_now(), "the cluster does not answer")
+        with self.assertRaisesRegex(self.job.Failed, "checks could not run"):
+            world.not_now()
+
+    def test_a_start_counts_only_at_the_hour_of_the_timer(self):
+        """With systemd's own words for the timer as delivered."""
+        hour = next(line for line in (ROOT / "dot_config/systemd/user/t3-nightly.timer").read_text().splitlines() if line.startswith("OnCalendar="))
+        self.put(self.home / "bin/systemctl", "#!/bin/sh\ncase \"$*\" in *TimersCalendar*t3-nightly.timer*) echo '{ %s ; next_elapse=Fri 2026-12-25 05:30:00 PST }' ;; esac\n" % hour)
+        self.live_here()
+        at, world = (int(hour[-12:-10]) * 60 + int(hour[-9:-7])) * 60, self.job.World()
+        for after, runs in ((0, True), (1700, True), (4 * 3600, False), (-60, False)):
+            world.now = lambda: at + after
+            self.assertEqual(world.on_time(), runs, after)
 
 
 class T3(http.server.BaseHTTPRequestHandler):
@@ -570,7 +598,7 @@ esac
             def tell(world, text):
                 self.told.append(text)
         with contextlib.redirect_stdout(self.said), contextlib.redirect_stderr(self.said):
-            self.job.main([], World())
+            self.job.main(["now"], World())
         return json.loads((self.job.LOGS / "t3-nightly.jsonl").read_text().splitlines()[-1])
 
     def test_it_downloads_then_installs_and_the_new_version_is_the_proof(self):

@@ -5,6 +5,7 @@ For a machine it checks that no backup runs and that every cluster volume has a 
 new version with its own record at `committed`. T3 makes the copy and goes back by itself. The first failure stops the night and is told to the Coordinator. Guide: docs/t3-nightly.md.
 
     python3 -I - there look|update VERSION|programs     the half that runs on the machine itself; this file is sent to it over standard input
+    t3_nightly.py now                                   a night by hand, at any hour
 """
 import base64
 import datetime as dt
@@ -218,11 +219,18 @@ class World:
         except (subprocess.TimeoutExpired, ValueError):
             return None
 
+    def on_time(self):
+        """Whether the timer's hour is now or was in the last half hour. systemd starts the job at once when an install moves the hour to one that has passed today."""
+        timer = run("systemctl", "--user", "show", "--property=TimersCalendar", "--value", "t3-nightly.timer").stdout
+        hour, minute = map(int, re.search(r"OnCalendar=\S+ (\d\d):(\d\d):00 UTC", timer).groups())
+        now = dt.datetime.fromtimestamp(self.now(), dt.timezone.utc)
+        return (now.hour * 60 + now.minute - hour * 60 - minute) % 1440 < 30
+
     def not_now(self):
         try:
             found = tuple(json.loads(self.kubectl("-n", "longhorn-system", "get", kind, "-o", "json"))["items"] for kind in ("jobs", "volumes.longhorn.io", "replicas.longhorn.io"))
         except (subprocess.TimeoutExpired, ValueError):
-            return "the cluster does not answer"
+            raise Failed("the checks could not run, because the cluster does not answer") from None
         return reason(*found, self.host, run("systemctl", "--user", "show", "--property=ActiveState", "--value", "mac-backup.service").stdout.strip())
 
     def newest(self):
@@ -332,6 +340,8 @@ def main(argv, world=None):
     approved, why = borrow("plane-sync/plane_sync_gate.py", "approval")((config / "schedule-approvals.yaml").read_text(), world.host, "t3-nightly")
     if not approved:
         return print("t3-nightly: off (its row in schedule-approvals.yaml: %s)" % why)
+    if argv != ["now"] and not world.on_time():
+        return log(entry(world, "all", result="skipped", why="it was not started at the timer's hour"))
     with open(LOGS / "t3-nightly.lock", "a") as lock:   # shared with the job that applies the dotfiles on the agent host
         for left in reversed(range(5)):
             try:
