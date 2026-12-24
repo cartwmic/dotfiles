@@ -117,6 +117,9 @@ data:
   #       image = "registry.example/ci/runner:1@sha256:<64 hex>"
   #       cpu = 2
   #       memory = "4Gi"
+  # personal only, Linux and macOS: the private words that public-text-check refuses in public texts (docs/public-text-check.md, "The classes"). Each entry is one line of
+  # ~/.config/public-text-check/terms: a word, or a class name, a tab and a word. These are made up; the real ones stay in this file, never in the repo. Omit the key and the file stays as it is.
+  # publicTextTerms: ["Pat Example", "host name\texample-host"]
   # axon-work-computer only: the leak-guard git hooks and the gh wrapper (docs/leak-guard.md). Terms are regexes matched case-insensitively against the added lines of every commit and push;
   # the context tells Claude what counts as a work detail. Omit the key and no hook or file is installed. The real terms stay in this file, never in the repo.
   # leakGuard:

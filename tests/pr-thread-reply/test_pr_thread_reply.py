@@ -400,6 +400,11 @@ class Journeys(unittest.TestCase):
             self.assertEqual(summary[key], self.record[key])
         return summary
 
+    def test_the_check_reads_the_list_of_private_words_that_the_session_names(self):
+        (self.root / "public-text-check").write_text('#!/bin/sh\necho "list: $PUBLIC_TEXT_TERMS_FILE" >&2\nexit 1\n')
+        self.invoke("--body-file", "-", code=1, real=True, PUBLIC_TEXT_TERMS_FILE="/mounted/terms")
+        self.assertIn("list: /mounted/terms", self.stderr)
+
     def test_private_file_checked_then_posted_and_verified(self):
         source = self.root / "input"
         source.write_text(TEXT)

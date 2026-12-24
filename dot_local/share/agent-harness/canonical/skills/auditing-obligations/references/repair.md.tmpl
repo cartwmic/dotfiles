@@ -17,4 +17,4 @@ Each item below is a fault that earlier audits had repaired after a check found 
 
 ## When a check fails
 
-The author reads {{ if eq .profile "personal" }}every blocking finding{{ else }}both sets of findings{{ end }}. Resolve conflicts against evidence, update the register and verdicts first, then regenerate counts and correct the report. Recheck coverage and resubmit the same report with the original request and evidence inventory. Surface any unresolved disagreement to the lead. Readers never change the document.
+The author reads {{ if eq .profile "personal" }}every blocking finding{{ else }}both sets of findings{{ end }}. Resolve conflicts against evidence, update the register and verdicts first, then regenerate counts and {{ if eq .profile "personal" }}correct the report by cutting or correcting the sentence; add one only if the reader needs something that is missing.{{ else }}correct the report.{{ end }} Recheck coverage and resubmit the same report with the original request and evidence inventory. Surface any unresolved disagreement to the lead. Readers never change the document.

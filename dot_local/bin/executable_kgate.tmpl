@@ -807,7 +807,9 @@ def project_languages(cwd, root, sent=None):
     go = "go.work" if here("go.work") else "go.mod"   # a workspace says it for its modules
     if here(go):
         text = read_text(at(go))
-        found.append(("go", first(r"^\s*toolchain\s+go(\d[\w.]*)", text) or first(r"^\s*go\s+(\d[\w.]*)", text) or "latest", go))
+        named = first(r"^\s*toolchain\s+go(\d[\w.]*)", text) or first(r"^\s*go\s+(\d[\w.]*)", text) or "1"
+        old = re.match(r"1(?:\.(?:\d|1\d|20)(?!\d)|$)", named)   # before Go 1.21 the line was advice that nothing checked, and the tests may need a newer one
+        found.append(("go", "latest" if old else named, go))
     if here("pom.xml"):   # a module takes the Java of the ones above it, unless it names its own
         named = [int(n) for d in folders("pom.xml") for n in re.findall(r"<(?:maven\.compiler\.(?:release|source|target)|java\.version|release|source|target)>\s*(?:1\.)?(\d+)\s*<", read_text(os.path.join(d, "pom.xml")))]
         found += [("java", "temurin-%d" % max([21, *named]), "pom.xml"), ("maven", "3", "pom.xml")]   # Java 21 builds for every version from 8 on

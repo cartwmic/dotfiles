@@ -336,6 +336,61 @@ class T(unittest.TestCase):
         stand("close", "F20300103-1", "--why", "no")
         self.assertFalse(w.inputs(1)["wake"])
 
+    # ---- three runs a day ----
+    def test_three_runs_a_day_read_every_message_once_also_after_a_skipped_and_a_failed_run(self):
+        w, hour = self.w, datetime.timedelta(hours=1)
+        for n in range(80):   # one message an hour, from the start of the first window to after the end of the last
+            w.msg(iso(N0 - 2 * DAY + n * hour), text=f"note {n}.")
+        ends, read = [iso(N0 - 2 * DAY)], []
+        for run in (0, 1, 2, 4, 5, 6):   # eight hours apart; run 3 never started
+            if run == 5:
+                self.assertTrue(w.inputs(run / 3)["wake"])   # started, and never settled
+                continue
+            out, s, _ = w.cycle(run / 3, new=[("the nightly export job", None)], chat=False)
+            self.assertEqual(s.returncode, 0, s.stderr)
+            win = json.loads((Path(out) / "standing-window.json").read_text())
+            self.assertEqual((win["start"], win["end"]), (ends[-1], iso(N0 - DAY + run * 8 * hour)))
+            ends.append(win["end"])
+            read += [m["text"] for m in json.loads((Path(out) / "threads" / "t-lead.json").read_text())["messages"]]
+        self.assertEqual(read, [f"note {n}." for n in range(24 + 6 * 8)])
+
+    def test_three_runs_a_day_send_a_finding_once_and_each_reminder_once(self):
+        w, sent = self.w, {}
+        for day in (0, 1, 3, 7, 8):
+            for run in range(day * 3, day * 3 + 3):
+                w.msg(iso(N0 + run * DAY / 3 - DAY - datetime.timedelta(hours=1)))   # so that every run wakes and checks the finding
+                out, s, new = w.cycle(run / 3, new=[("the nightly export job", None)], chat=False)
+                self.assertEqual(s.returncode, 0, s.stderr)
+                sent.update({run: [r["reason"] for r in new]} if new else {})
+        self.assertEqual(sent, {0: ["new"], 9: ["resend-3"], 21: ["resend-7"]})
+
+    def test_ids_of_one_day_do_not_repeat_when_an_earlier_finding_was_closed(self):
+        w = self.w
+        for run, target in enumerate(("one", "two", "three")):
+            w.msg(iso(N0 + run * DAY / 3 - DAY - datetime.timedelta(hours=1)))
+            out, s, new = w.cycle(run / 3, new=[(target, None)], chat=False)
+            self.assertEqual([(r["id"], r["target"]) for r in new], [(f"F20300103-{run + 1}", target)])
+            self.assertEqual(stand("close", new[0]["id"], "--why", "no").returncode, 0)
+
+    def test_an_id_is_not_given_again_on_the_day_its_finding_was_done(self):
+        w = self.w
+        w.cycle(0, new=[("one", None)])
+        w.msg(iso(N0 + DAY / 3 - DAY - datetime.timedelta(hours=1)))
+        w.cycle(1 / 3, verdicts={"one": "DONE"}, chat=False)   # done: it leaves the ledger
+        w.msg(iso(N0 + 2 * DAY / 3 - DAY - datetime.timedelta(hours=1)))
+        _, _, new = w.cycle(2 / 3, new=[("two", None)], chat=False)
+        self.assertEqual([(r["id"], r["target"]) for r in new], [("F20300103-2", "two")])
+
+    def test_an_id_seen_only_in_the_open_list_is_not_given_again_either(self):
+        w = self.w
+        w.watchdog_row("2030-01-02T00:00:00.000Z", "t-lead")
+        self.assertEqual(w.cycle(0, new=[("one", None)])[2], [])   # held: in the list, in no message
+        w.msg(iso(N0 + DAY / 3 - DAY - datetime.timedelta(hours=1)))
+        w.cycle(1 / 3, verdicts={"one": "DONE"}, chat=False)
+        w.msg(iso(N0 + 2 * DAY / 3 - DAY - datetime.timedelta(hours=1)))
+        w.cycle(2 / 3, new=[("two", None)], chat=False)
+        self.assertEqual([(r["id"], r["target"]) for r in w.ledger()], [("F20300103-2", "two")])
+
     # ---- settle refuses ----
     def test_settle_refuses_a_register_that_leaves_out_a_carried_finding_and_changes_nothing(self):
         w = self.w

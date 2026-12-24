@@ -44,7 +44,11 @@ syntax is checked locally. T3 resolves the project when starting a reader.
 A page fails only for something misleading: a false claim, or a hidden risk or
 omission that would change the reader's decision. Everything else a reviewer
 says is a note. Notes are listed and never block. Designs and plans go out as
-drafts and do not come here.
+drafts and do not come here, unless the owner asks for a plan to be checked. Then it is
+read once, never a second time, and goes out as a draft that lists every finding its writer did not repair.
+Its readers ask first whether it gives the owner what they asked for, then whether there is a simpler
+way, then what could lose data or break something. Only a run that every reviewer finished
+is a reading: one with a `reviewer-failed` finding, or one that stopped before any reader started, is not.
 
 1. The workflow adds `--by WRITER` to the check. The check itself takes every
    reviewer from the seat table, whoever wrote the page; a caller cannot choose them.
@@ -149,7 +153,8 @@ The ledgers are never written. Any read, decode, payload, or log-corroboration f
 
 `verify --json FILE` prints one JSON object on stdout for every state and exit code; hints go to stderr:
 `{"file","sha256","state","failed","lacking","waive","sign_off"}`.
-- `state`: `passed`, `waived`, `failed`, `not-recorded` or `bytes-changed`.
+- `state`: `passed`, `waived`, `failed`, `not-recorded`, `bytes-changed` or `unreadable`.
+  `unreadable`: the file or its records cannot be read. Then `sha256` is null and one more field, `reason`, says why.
 - `failed`: checks whose latest record for these bytes failed. `lacking`: checks that never ran on these bytes. A name is in at most one list.
 - `waive`: the waive record, or null.
 - `sign_off`: true only for `passed` or `waived`. This is the one sign-off rule; every caller reads it and nothing else.
@@ -177,7 +182,8 @@ finding kinds, `notes`, reused section count, `reviewers`, `failures` (`reviewer
 `reason` of each try that was repeated or left the review incomplete), `error` (why the workflow itself stopped)
 and `round` (0 when no review counted). They also go to `workflows.jsonl`.
 
-Change course if one misleading page passes, or if checks take more than 2 rounds
-on average over 10 pages.
+Change course if one misleading page passes, or if checks take more than 3 rounds
+on average over 10 pages. The workflow says so in the summary of a page that passes, from the `round`
+of the last ten workflow rows since 25 December 2026 that passed, this page included.
 
 To undo, revert the merge with `git revert -m 1 MERGE_COMMIT`.
