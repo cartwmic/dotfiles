@@ -146,6 +146,14 @@ exit 124
         self.assertNotIn("Two tests pass", json.dumps(self.rows()) + done.stdout)   # the logs stay, so they do not quote it
         self.assertIn("key=[key]", (self.folder() / "session.jsonl").read_text())
 
+    def test_a_place_that_the_helper_prints_is_not_taken_for_its_results(self):
+        self.stand_in("npm", 'mkdir -p "$SEEN.dir"; echo "kgate: pod kgate-1-2 on x"; echo "kgate: /out -> $SEEN.dir (1 files)"; exit 1')
+        done, end = self.start()
+        self.assertEqual(done.returncode, 70, done.stdout)
+        self.assertIn("kgate: /out -> %s.dir" % self.seen, done.stdout)
+        self.assertEqual(list(Path("%s.dir" % self.seen).iterdir()), [])
+        self.assertNotIn("kgate-1-2", str(end["results"]))
+
     def test_run_typed_again_by_hand_never_touches_the_folder_it_is_typed_in(self):
         _, end = self.start()
         self.refused(self.command("run", end["id"], "9.8.7", "m", "high"), "no task .* that still waits to run")

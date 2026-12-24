@@ -169,7 +169,7 @@ def run(id, version, model, effort):
     if id not in tasks() or tasks()[id]["end"] or not (folder / tasks()[id]["repo"]).is_dir():
         raise Refused("there is no task %s that still waits to run. Start it again with `cluster-builder start BRIEF`" % id)
     copy = folder / tasks()[id]["repo"]
-    began, results, last, ran = time.time(), None, "", False
+    began, results, last, ran = time.time(), None, "", False   # results: where kgate puts what comes back
     env = {k: v for k, v in os.environ.items() if k != "KGATE_PRIORITY_CLASS"}
     job = subprocess.Popen(["kgate", "--profile", str(folder / "profile.toml"), "--node", MACHINE, "--wait", str(QUEUE_S), "--", "sh", ".cluster-builder/run.sh", version, model, effort],
                            cwd=copy, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
@@ -178,9 +178,10 @@ def run(id, version, model, effort):
         print(line, end="", flush=True)
         last = line.strip() or last
         ran = ran or bool(re.match(r"kgate\[[^]]+\]: running ", line))
-        back = re.match(r"kgate: /out -> (.+) \(\d+ files\)$", line)
-        results = Path(back[1]) if back else results
+        pod = re.match(r"kgate: pod (kgate-\d+-\d+) on ", line)
+        results = results or pod and STATE / "kgate" / (pod[1] + ".out")   # from kgate's own first lines: later ones may be the helper's
     code = job.wait()
+    results = results if results and results.is_dir() else None
     report, used, files = "", {}, 0
     if results:   # everything of the task stays where kgate keeps what a job brought back, and goes with it
         report, used = report_of(results / "session.jsonl")
@@ -228,7 +229,7 @@ def switch(word):
     else:
         OFF.unlink(missing_ok=True)
     log(word)
-    print("cluster-builder: %s" % ("no new helper starts. One that runs goes on; `kgate cancel --list` shows it and `kgate cancel ID` stops it" if word == "off" else "helpers start again"))
+    print("cluster-builder: %s" % ("no new helper starts. One that runs or waits for its turn goes on; `kgate cancel --list` shows it with the ID that `kgate cancel ID` takes" if word == "off" else "helpers start again"))
     return 0
 
 

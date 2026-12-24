@@ -38,4 +38,4 @@ Each command is one line in `~/.local/state/agent-harness/cluster-builder.jsonl`
 
 `status` shows how many tasks ran, how many were usable and what broke. When ten or more ran and fewer than half of them are marked usable, `start` refuses, so judge each one when it comes back. The report, the patch and the conversation (without the key) stay in kgate's results folder of the job, `~/.local/state/kgate/JOB.out`, and go with `kgate prune` like every other result. The copy of the repository and the brief are in `~/.local/state/cluster-builder/ID` and are deleted when the task ends; when the computer stops in the middle they stay there, and you can delete that folder by hand.
 
-The way back is `cluster-builder off`: no new helper starts. `kgate cancel ID` stops one that runs. Helpers on this computer work as before.
+The way back is `cluster-builder off`: no new helper starts. `kgate cancel --list` shows one that runs or waits for its turn, with the ID that `kgate cancel ID` takes to stop it. Helpers on this computer work as before.
