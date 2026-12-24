@@ -26,7 +26,7 @@ BASE = Path(os.environ.get("T3CODE_HOME") or HOME / ".t3")
 PORT = int(os.environ.get("T3CODE_PORT") or 3773)
 LOGS = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state") / "agent-ops"
 WAIT_S = 30 * 60   # past updates here took 4 to 15 minutes
-CHECKS = 60        # one a minute, before a machine
+CHECKS = 60        # one a minute before a machine, and one every 3 seconds for T3's view of the programs
 MISE = {"antigravity": "antigravity-cli", "cursor": "cursor-agent"}   # the programs T3 cannot update, and mise's names for them
 
 
@@ -128,12 +128,17 @@ def by_mise(tool):
 def programs():
     """One row per installed program, not per account. T3's saved view says who can update it; whether there is something new, T3 and mise find out themselves."""
     accounts = json.loads((BASE / "userdata/settings.json").read_text()).get("providerInstances", {})
-    shown = [json.loads(path.read_text()) for path in sorted((BASE / "caches").glob("*.json"))]   # removed accounts leave their file there
+    for left in reversed(range(CHECKS)):   # after a start T3 saves a program first without its verdict, and adds that a little later
+        shown = [json.loads(path.read_text()) for path in (BASE / "caches").glob("*.json")]
+        shown = [p for p in shown if p.get("enabled") and p.get("installed") and (p["instanceId"] in accounts or p["instanceId"] == p["driver"])]   # removed accounts leave their file there
+        if not left or all(p.get("versionAdvisory") or p["driver"] in MISE for p in shown):
+            break
+        time.sleep(3)
     rows = {}
-    for p in sorted(shown, key=lambda p: p["instanceId"] != p["driver"]):
+    for p in sorted(shown, key=lambda p: (p["instanceId"] != p["driver"], p["instanceId"])):
         verdict, name = p.get("versionAdvisory") or {}, p["driver"]
         key = (name, verdict.get("updateCommand"))
-        if key in rows or not (p.get("enabled") and p.get("installed") and (p["instanceId"] in accounts or p["instanceId"] == name)):
+        if key in rows:
             continue
         rows[key] = {"program": name, "before": p.get("version")}
         try:

@@ -273,6 +273,19 @@ class Requests(Case):
             row, = self.programs(*shown, status="failed", message=message)
             self.assertEqual((row["result"], row["why"]), (result, message))
 
+    def test_after_a_start_it_waits_three_minutes_at_most_until_t3_has_said_who_can_update_a_program(self):
+        shown = {"instanceId": "claudeAgent", "driver": "claudeAgent", "enabled": True, "installed": True}
+        for comes, result in ((2, "done"), (1000, "failed")):
+            slept = []
+
+            def sleep(seconds):
+                slept.append(seconds)
+                if len(slept) == comes:
+                    self.put(self.base / "caches/claudeAgent.json", json.dumps({**shown, "versionAdvisory": {"canUpdate": True}}))
+            self.put(self.base / "caches/claudeAgent.json", json.dumps(shown))
+            with mock.patch("time.sleep", sleep), mock.patch.object(self.job, "by_t3", return_value={"result": "done"}):
+                self.assertEqual(([row["result"] for row in self.job.programs()], slept), ([result], [3] * min(comes, 59)))
+
     def test_only_what_t3_cannot_update_goes_through_mise(self):
         rows = self.programs(("antigravity", "antigravity", {"canUpdate": False}), ("cursor", "cursor", None))
         self.assertEqual(rows, [{"program": "antigravity", "before": "1.0", "result": "done", "after": "1.6.4"},
