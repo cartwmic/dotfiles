@@ -19,9 +19,9 @@ Not covered: the direct forms the hook still accepts for a pull request, `pr-bod
 
 ## T3's own tools
 
-T3's server posts these texts itself, so no command on this machine sees them. A hook in Claude Code, Codex, Cursor and Pi reads the call first: `pull_request_create`, `pull_request_update`, `pull_request_respond`, `pull_request_review`, `create_issue` and `comment_on_issue`. Every other tool call is left alone, and so is a call to one of these that carries no text. A hit is refused with the field, the line in it and the class.
+T3's server posts these texts itself, so no command on this machine sees them. A hook in Claude Code, Codex, Cursor, Antigravity and Pi reads the call first: `pull_request_create`, `pull_request_update`, `pull_request_respond`, `pull_request_review`, `create_issue` and `comment_on_issue`. Every other tool call is left alone, and so is a call to one of these that carries no text. A hit is refused with the field, the line in it and the class.
 
-The repository is the one the call names, in an argument that tool really has (`pull_request_create` has none), else the git remote of the working folder. When it cannot be told, the text is checked as public. If the check breaks, is missing or takes over 25 seconds, a call that carries text is refused and the message says what broke. A hook that has not answered after 40 seconds refuses the call too and writes one row with rule `timed-out`; the apps wait 60 seconds. If the hook file itself is missing, a call that names another server still passes. Cursor's direct calls (`MCP:create_issue`) name no server, so there another server's tool of the same name is checked, and refused when the check cannot run. With the hook file missing, Cursor can also refuse an unrelated call whose text mentions one of these tools: the stand-in is plain shell and cannot read JSON.
+The repository is the one the call names, in an argument that tool really has (`pull_request_create` has none), else the git remote of the working folder. When it cannot be told, the text is checked as public. If the check breaks, is missing or takes over 25 seconds, a call that carries text is refused and the message says what broke. A hook that has not answered after 40 seconds refuses the call too and writes one row with rule `timed-out`; the apps wait 60 seconds. If the hook file itself is missing, a call that names another server still passes. Cursor's direct calls (`MCP:create_issue`) name no server, so there another server's tool of the same name is checked, and refused when the check cannot run. With the hook file missing, Cursor can also refuse an unrelated MCP call whose text mentions one of these tools, and Antigravity one whose text quotes such a call as JSON: the stand-in is plain shell and cannot read JSON.
 
 Off switch: start the harness with `T3_TEXT_LEAK_OFF="reason"`. Each call it lets through is logged. `PUBLIC_TEXT_SKIP` has no effect here. For a false hit, the refusal gives the command that posts the text and logs the skip:
 
@@ -34,11 +34,11 @@ Off switch: start the harness with `T3_TEXT_LEAK_OFF="reason"`. Each call it let
 
 A reply in a review thread and a line comment go out as a plain comment, with the file and line on a line of their own above the text, which stays as it was; the rest of the call is sent again without the text. The command can ask for more in the text, such as a `Plane:` line for a pull request or the agent-written header for a comment; the refusal says to add it and run the command again. A private pull request, the title or body of a closed or merged one, and anything not on GitHub have no logged way: the refusal says so, and the text has to be reworded.
 
-Log: one row per call in `~/.local/state/agent-harness/guard.jsonl` with rule `t3-text-leak`, action `allow`, `refuse`, `error` or `override` (the off switch), and how long it took. A call refused because it could not be read, or because the hook did not run (reason `did not run`), is one row with rule `t3-text-gate` and action `error`; when the hook did not run in Claude Code, Codex or Cursor, that row cannot name the tool or the folder. These rows hold the refusals, right or wrong, unless the log cannot be written: that never changes the answer. The false ones are counted in the log of `public-text-check` itself (Measure, below): the agent posts the text with the command in the refusal, and that row says `skipped`. Count a second try of the same text once. Two false refusals are the number that changes course: fix the pattern, or switch the check off.
+Log: one row per call in `~/.local/state/agent-harness/guard.jsonl` with rule `t3-text-leak`, action `allow`, `refuse`, `error` or `override` (the off switch), and how long it took. A call refused because it could not be read, or because the hook did not run (reason `did not run`), is one row with rule `t3-text-gate` and action `error`; when the hook did not run in Claude Code, Codex, Cursor or Antigravity, that row cannot name the tool or the folder. These rows hold the refusals, right or wrong, unless the log cannot be written: that never changes the answer. The false ones are counted in the log of `public-text-check` itself (Measure, below): the agent posts the text with the command in the refusal, and that row says `skipped`. Count a second try of the same text once. Two false refusals are the number that changes course: fix the pattern, or switch the check off.
 
 The same hook also checks that a comment starts with the agent-written header ([gh-wrapper.md](./gh-wrapper.md#the-same-rule-for-t3s-own-comment-tools)). To add another check of the same text, write `hooks/t3_text_NAME.py` and add NAME, with its tools and its log, to `CHECKS` in `t3_text_gate.py`, whose header has the contract.
 
-Not covered: Antigravity, not yet (a test on version 1.6.1 shows that its hooks see tool calls too, so it can be covered; issue #2155 tracks it); the messages of the commits that `pull_request_create` pushes; T3's feedback tool; a call made by T3 itself or from its own screens.
+Not covered: the messages of the commits that `pull_request_create` pushes; T3's feedback tool; a call made by T3 itself or from its own screens.
 
 ### Way back
 
@@ -56,7 +56,7 @@ Optional, after the revert. A person pastes these commands: the browse-only guar
 (umask 077; tar -C ~ -cf ~/t3-text-copy.tar .claude/settings.json .codex/hooks.json .codex/config.toml .cursor/hooks.json)
 ```
 
-2. Take this hook's entries out, with its Codex trust entry. Every other change to the settings files stays.
+2. Take this hook's entries out, with its Codex trust entry. The one for Antigravity goes with the revert. Every other change to the settings files stays.
 
 ```sh
 n=$(jq '[.hooks.PreToolUse[] | tojson | contains("hooks/t3_text_gate.py")] | index(true)' ~/.codex/hooks.json)
