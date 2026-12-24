@@ -837,10 +837,10 @@ def check_wiring(home, profile, harness, script, scripts, guards, ask_codex=code
         yield failure("hooks", profile, harness, "wiring", "managed hooks missing, stale or changed")
 
 
-def guard_failures(profile, table):
+def guard_failures(profile, table, listed=LACKS):
     wired = {item.split("/")[0] for guards in table.values() for item in guards}
     for harness, guards in table.items():
-        lacks = LACKS.get(harness, {})
+        lacks = listed.get(harness, {})
         required = set().union(*(items(guard, [kind for kind in GUARDS[guard][2] if kind in TOOLS[harness]]) for guard in wired))
         for guard in sorted(required - guards - set(lacks)):
             yield failure("guard", profile, harness, guard, "this harness lacks the check for that: add it, or say in LACKS why not")

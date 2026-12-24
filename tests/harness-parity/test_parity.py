@@ -11,7 +11,6 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
-from unittest import mock
 
 REPO = Path(os.environ.get("DOTFILES_ROOT", Path(__file__).resolve().parents[2]))
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts/harness_parity.py"
@@ -138,13 +137,9 @@ class Core(unittest.TestCase):
     def test_a_tool_only_one_harness_has_is_asked_of_that_harness(self):
         """No other harness has a tool that deletes, so no comparison between them would show that Cursor's is not looked at."""
         for harness, item in (("cursor", "protected-files/delete"), ("codex", "protected-files/edit")):
-            with self.subTest(harness=harness), mock.patch.dict(hp.LACKS, {harness: {k: v for k, v in hp.LACKS[harness].items() if k != item}}):
-                self.assertEqual([(f["harness"], f["item"]) for f in hp.guard_failures("personal", self.everything_but(harness, item))], [(harness, item)])
-
-    def everything_but(self, harness, item):
-        table = self.everything()
-        table[harness].discard(item)
-        return table
+            with self.subTest(harness=harness):
+                listed = {**hp.LACKS, harness: {k: v for k, v in hp.LACKS[harness].items() if k != item}}
+                self.assertEqual([(f["harness"], f["item"]) for f in hp.guard_failures("personal", self.everything(), listed)], [(harness, item)])
 
     def test_a_kind_of_tool_nobody_named_for_a_check_is_reported(self):
         def kinds(matcher, script):
