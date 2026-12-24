@@ -58,7 +58,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/agent-docker/` | Black-box tests for the agent docker config (docs/agent-docker.md). |
 | `tests/agent-events/` | The agent-events exporter's chezmoi setting (off by default). |
 | `tests/agent-host/` | The `agentHost.disableTimers` and `agentHost.removeCoordinatorHook` settings. |
-| `tests/agent-kill-guard/` | The bash-engine rules in `bash_rules.py` that refuse `pkill`, sleep-poll loops and the other guarded commands. |
+| `tests/agent-kill-guard/` | The bash-engine rules in `bash_rules.py` that refuse `pkill` and the other guarded commands. |
 | `tests/agent-kit/` | The pinned agent-kit install. |
 | `tests/agent-kit-switch/` | The agent-kit `change` wrapper and its lib: managed on the personal profile only. The retired `workflows` command and bump script are removed there. |
 | `tests/agent-scratch/` | Black-box tests for agent scratch on the Workshop SSD (docs/agent-scratch.md). |

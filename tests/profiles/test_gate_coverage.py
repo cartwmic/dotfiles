@@ -84,7 +84,6 @@ SAMPLES = {
     "shartifacts_link": ("gh api repos/acme/app/issues/5/comments -f body='see https://shartifacts.internal.cartwmic.com/a/1'", "gh issue list"),
     "status_write": ("gh api -X POST repos/acme/app/statuses/0123abc -f state=success -f context=merge-gate/passed", "gh api repos/acme/app/commits/0123abc/status"),
     "public_comment": ("gh pr comment 12 --body 'x'", "gh pr view 12"),
-    "poll": ("until test -f /tmp/x; do sleep 2; done", "run-and-wake -- make"),
     "home_search": ("find ~ -name x", "find ~/src -name x"),
     "heredoc": ("cat <<EOF\n`date`\nEOF", "cat <<'EOF'\n`date`\nEOF"),
     "credential": ("cat ~/.netrc", "config-show ~/.netrc"),

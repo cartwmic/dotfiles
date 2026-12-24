@@ -366,7 +366,7 @@ class MergeLookup(LogCase):
 
     def test_an_unknown_answer_refuses_the_merge_and_nothing_else(self):
         asked = []
-        context = bash_rules.Context(tool="Bash", profile="personal", env={"HOME": "/nowhere"}, cwd="/work", read_file=lambda path: None, origin_of=lambda folder: None,
+        context = bash_rules.Context(profile="personal", env={"HOME": "/nowhere"}, cwd="/work", read_file=lambda path: None, origin_of=lambda folder: None,
                                      container=False, coordinator_repo=None, visibility=None, requires_land_review=lambda repo: asked.append(repo))
         rule, message, matched = bash_rules.refusal("gh pr merge 7 -R o/r", context)
         self.assertEqual((rule, asked), ("raw_merge", ["o/r"]))

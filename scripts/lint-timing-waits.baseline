@@ -18,7 +18,6 @@
 1 tests/agent-desktop/test_pwsh_host.py
 3 tests/agent-desktop/test_windows_bridge.py
 3 tests/agent-desktop/windows_testlib.py
-6 tests/agent-kill-guard/test_bash_rules.py
 4 tests/agent-kill-guard/test_classifier.py
 2 tests/agent-kill-guard/test_kill_mine.py
 2 tests/agent-scratch/test_agent_scratch.py
