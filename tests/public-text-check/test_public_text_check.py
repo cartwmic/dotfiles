@@ -68,6 +68,7 @@ MORE = [
     ("session folder", "~/.claude/projects/-home-pat-demo"), ("session folder", "~/.local/share/coordinator/state"), ("session folder", "workstreams/some-sweep"),
     ("ledger or rule id", "rule 0a1b2c3d says no"), ("ledger or rule id", "see Ask #4321"), ("ledger or rule id", "Retro #12"),
     ("email address or secret reference", "write to pat@corp.test"), ("email address or secret reference", "op://vault/item"),
+    *(("email address or secret reference", text) for text in ("Co-authored-by: Codex <someone@openai.com>", "x.noreply@openai.com", "noreply@openai.com.corp.test", "noreply@mail.openai.com")),
     # Made-up keys, put together here so that no scanner sees one in the repository.
     *(("key or token", key) for key in (
         *("gh%s_" % kind + "aB3" * 12 for kind in "opusr"), "github_pat_" + "aB3_" * 20,
@@ -197,9 +198,11 @@ class PublicTextCheck(unittest.TestCase):
             with self.subTest(prefix):
                 subprocess.run([sys.executable, "-c", code, pattern, prefix], check=True, timeout=10)
 
-    def test_the_work_render_is_the_table_without_the_key_class(self):
+    def test_the_work_render_is_the_table_without_the_key_class_and_the_codex_address(self):
         work, personal = (json.loads(public_text_table.render(profile))["classes"] for profile in ("axon-work-computer", "personal"))
-        self.assertEqual(work, [row for row in personal if row["name"] != "key or token"])
+        codex = r"(?!noreply@openai\.com(?!\.?[\w-]))"
+        self.assertEqual(sum(codex in row["pattern"] for row in personal), 1)
+        self.assertEqual(work, [{**row, "pattern": row["pattern"].replace(codex, "")} for row in personal if row["name"] != "key or token"])
         self.assertEqual(len(work), len(personal) - 1)
 
     def test_clean_text_passes_and_a_runner_line_in_a_title_is_a_scope_prefix_not_a_hit(self):
@@ -218,6 +221,12 @@ class PublicTextCheck(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("title:1: owner name", result.stderr)
         self.assertRegex(result.stderr, r"commit [0-9a-f]{8}:3: home path")
+
+    def test_the_standard_co_author_lines_of_claude_and_codex_pass(self):
+        self.pr.write_text(json.dumps({"title": "A clean title", "body": "ok\n", "commits": [
+            "one\n\nCo-Authored-By: Claude <noreply@anthropic.com>", "two\n\nCo-authored-by: Codex <noreply@openai.com>", "It wrote as noreply@openai.com."]}))
+        result = self.run_check("--pr", "5")
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_a_made_up_key_in_a_commit_message_is_refused_before_and_after_the_pull_request_is_open(self):
         git = lambda *a: subprocess.run(["git", "-C", str(self.dir / "repo"), "-c", "user.name=a", "-c", "user.email=a@x.test", *a], check=True, capture_output=True)

@@ -3,6 +3,7 @@
 The work profile's render must stay byte-identical to the file before it became a template (the pull request that made it one shows the comparison).
     python3 tests/agent-kill-guard/test_personal_render.py
 """
+import ast
 import importlib.util
 import os
 import py_compile
@@ -123,11 +124,13 @@ class PersonalRender(unittest.TestCase):
 
     @staticmethod
     def strip_switch(text):
-        """The two things the personal render adds: the shartifact-switch rule (the Bash side of the vouch kill-switch guard), its two header lines and its place in RULES, and
-        the wording that names the agent-written header."""
+        """The things the personal render adds: the shartifact-switch rule (the Bash side of the vouch kill-switch guard), its two header lines and its place in RULES,
+        the wording that names the agent-written header, and the check of the note of a close or reopening (its flag rows and its lines in public_comment_rule)."""
         text = re.sub(r"# --- agent-header: personal only \(begin\) ---.*?# --- agent-header: personal only \(end\) ---\n", "", text, flags=re.S)
         text = re.sub(r"# --- shartifact-switch: personal only \(begin\) ---.*?# --- shartifact-switch: personal only \(end\) ---\n", "", text, flags=re.S)
         text = re.sub(r"  shartifact-switch \(personal only\).*\n.*\n", "", text)
+        text = re.sub(r'    \("(?:pr|issue)", "(?:close|reopen)"\): .*\n', "", text)
+        text = re.sub(r"        if \(gh.group, gh.verb\) in NOTE_VERBS:\n            body_file, inline = _note\(walk, cmd, gh\)\n", "", text).replace("COMMENT_VERBS + NOTE_VERBS", "COMMENT_VERBS")
         return text.replace("shartifact_switch_rule, ", "")
 
     def test_the_personal_render_adds_only_the_shartifact_switch_rule(self):
@@ -141,6 +144,14 @@ class PersonalRender(unittest.TestCase):
                                                          origin_of=lambda directory: None, platform="linux"))
         self.assertTrue(said.endswith("and a description with no Proven section)."), said[-200:])
         self.assertNotIn("loop_engine_bump", self.personal)
+
+    def test_the_note_of_a_close_or_reopening_is_read_with_the_gh_wrappers_rows_and_on_personal_only(self):
+        wrapper = ast.literal_eval(re.search(r"^FLAGS = (\{.*?^\})", (hooks_render.REPO / "scripts/gh-wrapper").read_text(), re.M | re.S).group(1))
+        bash_rules = _load_personal_bash_rules()
+        self.assertEqual(len(bash_rules.NOTE_VERBS), 4)
+        for key in bash_rules.NOTE_VERBS:
+            self.assertEqual(bash_rules.FLAG_ROWS[key], wrapper[key])
+        self.assertNotIn("NOTE_VERBS", self.work)
 
     def test_the_comment_refusals_name_a_way_the_gh_wrapper_lets_through(self):
         bash_rules = _load_personal_bash_rules()

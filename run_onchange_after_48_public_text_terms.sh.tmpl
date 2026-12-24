@@ -1,0 +1,21 @@
+{{- /*
+  Writes ~/.config/public-text-check/terms, the private words that public-text-check refuses, from the machine's own chezmoi data:
+    publicTextTerms: ["Example Name", "host name\texample-host"]     # one line of the file each: TERM, or CLASS NAME<TAB>TERM
+  Personal profile only. Without the key, or with an empty list, this renders nothing, chezmoi runs no script, and the file stays as it is. Not in container mode either: .chezmoiignore leaves
+  this script out there, and PUBLIC_TEXT_TERMS_FILE names the list. The words are never in an error message, and here only in base64, because `chezmoi diff` shows scripts.
+*/ -}}
+{{- if and (eq .profile "personal") (hasKey . "publicTextTerms") -}}
+{{-   $terms := .publicTextTerms -}}
+{{-   if not (kindIs "slice" $terms) }}{{ fail "publicTextTerms must be a list of strings" }}{{ end -}}
+{{-   range $terms }}{{ if not (kindIs "string" .) }}{{ fail "publicTextTerms must contain only strings" }}{{ end }}{{ end -}}
+{{-   if $terms -}}
+#!/bin/sh
+# The private words of public-text-check, written from the chezmoi data key `publicTextTerms`. Edit the data, not the file.
+set -eu
+umask 077
+dest="$HOME/.config/public-text-check"
+mkdir -p "$dest"
+printf '%s' {{ printf "%s\n" (join "\n" $terms) | b64enc | quote }} | base64 -d > "$dest/terms.tmp"
+mv "$dest/terms.tmp" "$dest/terms"
+{{    end -}}
+{{- end -}}
