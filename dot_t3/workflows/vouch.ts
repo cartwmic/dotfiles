@@ -213,11 +213,12 @@ workflow("vouch", {
     const before = fs.existsSync(log) ? fs.readFileSync(log, "utf8").split("\n") : [];
     fs.appendFileSync(log, JSON.stringify({ utc: new Date().toISOString(), action: "workflow", ...row }) + "\n");
     if (!passed) return "";
-    // The round of a page that passed is how many reviews it took since its last sign-off.
+    // The round of a page that passed is how many reviews it took since its last sign-off. Older rows hold plans that were read until nothing was found; a plan is now read once.
+    const countFrom = "2026-12-25";
     const last = [...before.flatMap((line) => {
       try {
         const r = JSON.parse(line);
-        return r?.action === "workflow" && r.passed === true && r.round > 0 ? [r.round as number] : [];
+        return r?.action === "workflow" && r.passed === true && r.round > 0 && r.utc >= countFrom ? [r.round as number] : [];
       } catch {
         return [];
       }

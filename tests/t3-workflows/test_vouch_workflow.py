@@ -230,9 +230,9 @@ same((await submit()).result.outcome, 'blocked', 'stopped by a reply nobody can 
     def test_ten_signed_off_pages_with_too_many_rounds_are_reported(self):
         self.replay(r"""
 fs.mkdirSync(path.dirname(log), {recursive: true});
-const row = (round, passed = true) => JSON.stringify({action: 'workflow', passed, round});
+const row = (round, passed = true, utc = '2026-12-25T08:00:00.000Z') => JSON.stringify({utc, action: 'workflow', passed, round});
 const three = Array(8).fill(3);
-const noise = [row(9, false), row(0), 'not json', 'null', JSON.stringify({action: 'verify', outcome: 'pass'})];
+const noise = [row(9, false), row(0), row(11, true, '2026-12-22T22:02:31.930Z'), 'not json', 'null', JSON.stringify({action: 'verify', outcome: 'pass'})];
 const pages = [
   [[...three, 6], true, 'ten pages, 31 rounds'],
   [[...three, 5], false, 'ten pages, 30 rounds'],

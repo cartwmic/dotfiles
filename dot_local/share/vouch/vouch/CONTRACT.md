@@ -184,6 +184,6 @@ and `round` (0 when no review counted). They also go to `workflows.jsonl`.
 
 Change course if one misleading page passes, or if checks take more than 3 rounds
 on average over 10 pages. The workflow says so in the summary of a page that passes, from the `round`
-of the last ten workflow rows that passed, this page included.
+of the last ten workflow rows since 25 December 2026 that passed, this page included.
 
 To undo, revert the merge with `git revert -m 1 MERGE_COMMIT`.
