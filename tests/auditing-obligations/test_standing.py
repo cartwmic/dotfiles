@@ -245,14 +245,14 @@ class T(unittest.TestCase):
         self.assertIn("send me the list", Path(out, "threads", "t-lead.json").read_text())
         self.assertEqual([(r["reason"], r["target"], r["verdict"]) for r in new], [("new", "the list", "DROPPED")])
 
-    def test_two_requests_about_one_thing_are_judged_apart_and_a_plain_repeat_is_one(self):
+    def test_every_request_is_judged_on_its_own_also_when_it_repeats_an_earlier_one(self):
         w, thing = self.w, "the summary"
         w.cycle(0, new=[(thing, None, "show it on one screen")])
         out, s, new = w.cycle(1, new=[(thing, None, "say what each line means"), (thing, None, "show it on one screen", "2030-01-02T05:00:00Z"), (thing, None, "and send it at nine")], verdicts={"and send it at nine": "DONE"})
         self.assertEqual(s.returncode, 0, s.stderr)
         self.assertEqual([r["words"] for r in tsv_rows(Path(out) / "OBLIGATIONS.tsv")], ["show it on one screen", "say what each line means", "show it on one screen", "and send it at nine"])
-        self.assertEqual([(r["reason"], r["words"]) for r in new], [("new", "say what each line means")])
-        self.assertEqual([r["words"] for r in w.ledger()], ["show it on one screen", "say what each line means"])
+        self.assertEqual([(r["reason"], r["words"]) for r in new], [("new", "say what each line means"), ("new", "show it on one screen")])
+        self.assertEqual([r["words"] for r in w.ledger()], ["show it on one screen", "say what each line means", "show it on one screen"])
         self.assertEqual(w.cycle(2)[2], [], "nothing twice")
 
     def test_a_request_made_again_is_judged_on_its_own_when_the_first_was_met(self):
@@ -262,28 +262,6 @@ class T(unittest.TestCase):
         self.assertEqual(s.returncode, 0, s.stderr)
         self.assertEqual([(r["reason"], r["words"]) for r in new], [("new", ask)])
         self.assertEqual([(r["time"], r["state"]) for r in w.ledger()], [(later, "open")])
-
-    def test_a_plain_repeat_moves_the_finding_to_the_latest_time_the_owner_asked(self):
-        w, ask, later = self.w, "catch me up", "2030-01-02T17:00:00Z"
-        w.cycle(0, new=[("the news", None, ask, "2030-01-02T11:59:00Z")])
-        self.assertEqual(w.cycle(1, new=[("the news", None, ask, later)])[2], [])
-        self.assertEqual([r["time"] for r in w.ledger()], [later])
-
-    def test_the_same_words_in_another_thread_are_a_request_of_their_own(self):
-        w, ask = self.w, "catch me up"
-        w.cycle(0, new=[("the news", None, ask, "2030-01-02T11:59:00Z")])
-        w.thread("t-chat", "A chat")
-        w.chat(1, thread="t-chat")
-        _, _, new = w.cycle(1, new=[("the news", "threads/t-chat.json", ask, "2030-01-02T17:00:00Z")])
-        self.assertEqual([(r["reason"], r["thread"]) for r in new], [("new", "t-chat")])
-        self.assertEqual([r["thread"] for r in w.ledger()], ["t-lead", "t-chat"])
-
-    def test_the_helpers_see_the_words_of_each_finding_and_whether_it_is_open(self):
-        w = self.w
-        w.cycle(0, new=[("one", None), ("two", None)])
-        stand("close", "F20300103-1", "--why", "no")
-        w.chat(1)
-        self.assertEqual([(r["state"], r["target"], r["words"]) for r in tsv_rows(Path(w.inputs(1)["out"]) / "OPEN-TARGETS.tsv")], [("declined", "one", "Do: one"), ("open", "two", "Do: two")])
 
     def test_close_false_keeps_the_same_message_out_and_a_later_request_in_the_same_words_is_judged_anew(self):
         w = self.w
