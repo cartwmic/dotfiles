@@ -11,6 +11,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(os.environ.get("DOTFILES_ROOT", Path(__file__).resolve().parents[2]))
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts/harness_parity.py"
@@ -63,7 +64,7 @@ def write_program(path, text):
     return path
 
 
-BROWSE = {"browse-only/shell", "browse-only/edit", "browse-only/server"}
+BROWSE = {"browse-only/shell", "browse-only/read", "browse-only/server", "protected-files/shell", "protected-files/edit"}
 
 
 class Core(unittest.TestCase):
@@ -114,16 +115,18 @@ class Core(unittest.TestCase):
         self.actual["claude-main"] += RULE
         self.fault("instruction", "claude-main")
 
+    def everything(self):
+        """What each harness has when it lacks only what its list says."""
+        return {name: set().union(*(hp.items(guard, [kind for kind in kinds if kind in hp.TOOLS[name]]) for guard, (_, _, kinds) in hp.GUARDS.items()))
+                - set(hp.LACKS.get(name, {})) for name in hp.TOOLS}
+
     def test_only_guards_wired_somewhere_are_required_everywhere(self):
-        table = {"claude": set(), "pi": set()}
-        self.assertEqual(list(hp.guard_failures(WORK, table)), [])
-        table["pi"].add("browse-only")
-        self.assertEqual([(f["harness"], f["item"]) for f in hp.guard_failures(WORK, table)],
-                         [("claude", "browse-only")])
+        self.assertEqual(list(hp.guard_failures(WORK, {"claude": set(), "pi": set()})), [])
+        found = hp.guard_failures(WORK, {"claude": set(), "pi": {"agent-check"}})
+        self.assertEqual([(f["harness"], f["item"]) for f in found], [("claude", "agent-check")])
 
     def test_a_missing_check_needs_a_reason_and_a_reason_needs_a_missing_check(self):
-        everything = set().union(*(hp.items(name, kinds) for name, (_, _, kinds) in hp.GUARDS.items()))
-        table = {name: everything - set(hp.LACKS.get(name, {})) for name in (*hp.TOOLS, "pi")}
+        table = self.everything()
         self.assertEqual(list(hp.guard_failures("personal", table)), [])
         for harness in table:
             with self.subTest(harness=harness):
@@ -132,6 +135,26 @@ class Core(unittest.TestCase):
                 self.assertEqual([(f["harness"], f["item"]) for f in found], [(harness, item) for item in (lost, *stale)])
         self.assertTrue(all(reason.strip() for lacks in hp.LACKS.values() for reason in lacks.values()))
 
+    def test_a_tool_only_one_harness_has_is_asked_of_that_harness(self):
+        """No other harness has a tool that deletes, so no comparison between them would show that Cursor's is not looked at."""
+        for harness, item in (("cursor", "protected-files/delete"), ("codex", "protected-files/edit")):
+            with self.subTest(harness=harness), mock.patch.dict(hp.LACKS, {harness: {k: v for k, v in hp.LACKS[harness].items() if k != item}}):
+                self.assertEqual([(f["harness"], f["item"]) for f in hp.guard_failures("personal", self.everything_but(harness, item))], [(harness, item)])
+
+    def everything_but(self, harness, item):
+        table = self.everything()
+        table[harness].discard(item)
+        return table
+
+    def test_a_kind_of_tool_nobody_named_for_a_check_is_reported(self):
+        def kinds(matcher, script):
+            group = {"matcher": matcher, "hooks": [{"command": f'python3 "$HOME/.local/share/agent-harness/hooks/{script}"'}]}
+            return set(hp.unnamed_kinds("claude", "PreToolUse", group))
+
+        self.assertEqual(kinds("Bash|Monitor|Read", "shartifact_vouch_gate.py"), {("shartifact_vouch_gate.py", "read")})
+        self.assertEqual(kinds("Bash|Monitor|Write|Edit|NotebookEdit|Read|mcp__.*", "browse_only_hook.py"), set())
+        self.assertEqual(kinds("*", "caller_limits.py"), set())
+
     def test_which_guards_an_installed_group_counts_for(self):
         def group(matcher, *names):
             return {"enabled": True, "PreToolUse": [{"matcher": matcher, "hooks": [
@@ -139,9 +162,9 @@ class Core(unittest.TestCase):
 
         both = ("browse_only_antigravity.py", "vouch_adapter.py")
         for harness, matcher, installed, enabled, expected in (
-            ("gemini", "*", both, True, {"browse-only/shell", "browse-only/edit", "browse-only/server", "shartifact-vouch/shell", "shartifact-vouch/page"}),
-            ("gemini", "run_command", both, True, {"browse-only/shell", "shartifact-vouch/shell"}),
-            ("gemini", "*", both[:1], True, {"browse-only/shell", "browse-only/edit", "browse-only/server"}),
+            ("gemini", "*", both, True, BROWSE | {"shartifact-vouch/shell", "shartifact-vouch/edit", "shartifact-vouch/page"}),
+            ("gemini", "run_command", both, True, {"browse-only/shell", "protected-files/shell", "shartifact-vouch/shell"}),
+            ("gemini", "*", both[:1], True, BROWSE),
             ("gemini", "*", both, False, set()),
         ):
             with self.subTest(matcher=matcher, installed=installed, enabled=enabled):
@@ -531,7 +554,7 @@ class Wiring(unittest.TestCase):
         for trusted, expected in (({"1:0", "1:1"}, []), ({"0:0", "0:1"}, [untrusted] * 2), ({"1:0"}, [untrusted]), (set(), [untrusted] * 2)):
             answer = {key + place: place in trusted for place in ("0:0", "0:1", "1:0", "1:1")}
             with self.subTest(trusted=trusted):
-                self.assertEqual(self.check([self.USERS, self.OURS], harness="codex", codex=answer), (expected, BROWSE))
+                self.assertEqual(self.check([self.USERS, self.OURS], harness="codex", codex=answer), (expected, BROWSE - {"browse-only/read"}))  # Codex has no tool that reads
                 self.assertEqual(self.check([self.USERS, self.OURS], codex=answer)[0], [])  # no other harness has a trust record
         self.assertEqual(self.check([self.OURS], harness="codex", codex=None)[0],
                          [("hook-trust", "trust", "could not be confirmed: no Codex program answered")])
@@ -1001,7 +1024,7 @@ class Installation(unittest.TestCase):
         fixture.install("skills")
         row = self.check_live(fixture, 1)
         self.assertEqual([(f["kind"], f["harness"], f["item"]) for f in row["failures"]],
-                         [("guard", "gemini", item) for item in ("browse-only/edit", "browse-only/server", "shartifact-vouch/page")])
+                         [("guard", "gemini", item) for item in ("browse-only/read", "browse-only/server", "protected-files/edit", "shartifact-vouch/edit", "shartifact-vouch/page")])
 
     def test_a_new_check_in_one_harness_fails_until_it_is_named(self):
         source = self.private_source("new-check")
@@ -1015,7 +1038,7 @@ class Installation(unittest.TestCase):
         fixture = self.scratch_home(source=source)
         fixture.install("skills")
         found = {(f["harness"], f["item"]) for f in self.check_live(fixture, 1)["failures"] if f["kind"] == "guard"}
-        self.assertEqual(found, {("gemini", "new_check.py"), ("gemini", "refuse-pattern-kill"), ("pi", "new-extension")})
+        self.assertEqual(found, {("gemini", "new_check.py"), ("gemini", "refuse-pattern-kill/shell"), ("pi", "new-extension")})
 
     def test_a_skill_header_that_pi_cannot_read_fails(self):
         source = self.private_source("skill-header")
