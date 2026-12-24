@@ -125,6 +125,8 @@ OWNERSHIP = (
     "Ownership. A codebase you work in is yours: what it's for and how it's built are your call, and you'll keep "
     "building on it. Merge duplicate code and fix bugs you find nearby. The escalation rules below still hold."
 )
+NO_SANDBOX = ("Do not add sandboxing or require it as a condition of work unless Michael explicitly asks for it. "
+              "Respect existing access controls and task permissions.")
 SCHEDULE_HEADING = "## Scheduled work"
 SCHEDULE_RULE = (
     "A schedule is agent work if a run starts or messages a model. On personal hosts, standing agent schedules run "
@@ -291,14 +293,25 @@ class InstructionProfileTests(unittest.TestCase):
         # The skill is personal only: the work and termux profiles ignore it (.chezmoiignore) and their seat files and script 20 leave it out
         self.assertIn(".local/share/agent-harness/canonical/skills/main-inbox", (ROOT / ".chezmoiignore").read_text(encoding="utf-8"))
 
-    def test_every_check_in_question_has_one_answer_that_main_posts_unchanged(self):
+    def test_catch_me_up_is_written_from_the_collected_material_and_stands_alone(self):
+        body = MAIN_SKILL.read_text(encoding="utf-8").split("\n---\n", 1)[1]
+        start = body.index('**"Catch me up"**')
+        rule, before = body[start : body.index('**"More"**')], body[:start]
+        self.assertNotIn('"catch me up" and the like', before)
+        for phrase in ("Run `fleet-view --catch-up` and write one message", "Do not post that output, nor the short `fleet-view` text", "`End of the material.`",
+                       "I have read nothing you wrote since my last message before this one", "a question to me without a card and without my answer, put it last, by name and without a number", '"Yes:" with what changes', '"No:" with what stays or stops', "your advice as a plain yes or no",
+                       'which numbers a plain "yes to all" answers', "write only what is true now"):
+            self.assertIn(phrase, rule)
+        self.assertIn('"Yes to all" after a "catch me up" means the numbers that this message named for it', body[body.index("**An answer by number") :])
+
+    def test_every_other_check_in_question_has_one_answer_that_main_posts_unchanged(self):
         frontmatter, body = MAIN_SKILL.read_text(encoding="utf-8").split("\n---\n", 1)
         for phrase in ("anything new?", "what's up?", "status?", "how are things?", "what did I miss?", "catch me up", "what's open?", "what needs my focus?",
                        "what's happened?", "what's currently moving?", "what's moving?", "ANY general check-in or status question"):
             self.assertIn(phrase, frontmatter)
         rules = {p.split("**")[1]: p for p in body.strip().split("\n\n") if p.startswith("**")}
-        self.assertEqual(list(rules), ["Any check-in or status question", '"More"', 'An answer by number ("1 yes")'])
-        check_in, more, answer = rules.values()
+        self.assertEqual(list(rules), ["Any check-in or status question", '"Catch me up"', '"More"', 'An answer by number ("1 yes")'])
+        check_in, _, more, answer = rules.values()
         for phrase in ("Run `fleet-view` and post what it prints as your whole reply, exactly as printed", "Add nothing, cut nothing, do not summarise it"):
             self.assertIn(phrase, check_in)
         for phrase in ("post it unchanged", "post every note in full", "merged, which does not mean it is installed"):
@@ -326,6 +339,15 @@ class InstructionProfileTests(unittest.TestCase):
                     text = render(template, profile)
                     self.assertEqual(text.count(DOGFOOD), 1)
                     self.assertEqual(text.count("Dogfood, not trials."), 1)
+
+    def test_the_no_sandbox_rule_is_in_every_personal_render_once_and_in_no_other(self):
+        # Presence and count only. The work computer keeps its instructions as they are.
+        self.assertEqual(render(GEMINI, "personal").split("\n").count(NO_SANDBOX), 1)
+        for name, template in {**TEMPLATES, "cursor": CURSOR}.items():
+            for profile in ("personal", "axon-work-computer", "termux"):
+                with self.subTest(harness=name, profile=profile):
+                    text = render(template, profile)
+                    self.assertEqual(text.split("\n").count(NO_SANDBOX), int(profile == "personal"))
 
     def test_personal_seat_section_points_at_the_file_and_has_no_table(self):
         for name, template in {**TEMPLATES, "cursor": CURSOR, "gemini": GEMINI, "worker": WORKER}.items():

@@ -3,14 +3,17 @@
 The client runs with the fake cluster of test_kgate, whose fake pod runs kgate's own pod side as a process. The agent of the machine, which an unknown job tries before anything
 else, is a port of this machine whose queue is full: a connection to it gets no answer, which is what the network rule looks like. One that answers is a cluster without the rule.
 """
-import contextlib
+import hashlib
 import io
 import json
 import os
+import re
+import shlex
 import shutil
 import socket
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -148,6 +151,7 @@ class Any(T.Black):
 
     def setUp(self):
         super().setUp()
+        self.mise = None
         self.origin(STRANGER)
 
     def origin(self, url):
@@ -209,7 +213,7 @@ class Any(T.Black):
             self.assertTrue(rec["reason"].endswith("kgate -- make check"), rec["reason"])
 
     def launcher(self):
-        return T.stub_launcher(self.tmp, "kgate_launch.py", T.PLAIN_LAUNCH.replace("sys.exit(", "K.RULE_WAIT_S, K.RULE_TRY_S = 0.5, 0.05\nsys.exit("))
+        return T.stub_launcher(self.tmp, "kgate_launch.py", T.PLAIN_LAUNCH.replace("sys.exit(", "K.RULE_WAIT_S, K.RULE_TRY_S, K.MISE = 0.5, 0.05, %r\nsys.exit(" % (self.mise,)))
 
     def test_without_the_network_rule_nothing_of_the_repository_runs(self):
         with socket.create_server(("127.0.0.1", 0)) as home:
@@ -343,14 +347,240 @@ class Any(T.Black):
         full, killed = (K.files_trouble("6Gi", "12544Mi", full=f, killed=not f, settings=None) for f in (True, False))
         self.assertIn('kgate --profile FILE -- CMD, where FILE is outside the repository and has the line files_in_memory = "12288Mi"', full)
         self.assertIn("kgate --mem-limit SIZE -- CMD with more than the standard 6Gi", killed)
-        done, _ = self.run_job("--mem", "8Gi", "--", "true")
-        self.assertIn("--mem-limit raises the limit", done.stdout)
 
-    def test_a_language_that_is_not_there_is_named_with_a_command_that_fetches_it(self):
+    def with_mise(self, script, install="exit 0", listed=""):
+        """A stand-in for the mise that a job downloads: `script` is what `mise env` does once `mise install` was asked for the same. Before that, `mise env` complains and ends with 0, as the real one can."""
+        script = '#!/bin/sh\nasked=%s all=$*\ncase $1 in install) shift; echo "$*" > $asked; %s;; where) case $2 in *@1.23) echo /installs/go/1.23.12;; *@latest) echo /installs/x/9.9;; *) echo "/installs/x/${2#*@}";; esac; exit 0;; ls-remote) echo %s; exit 0;; esac\n[ "$(cat $asked 2>&1)" = "${all#env --json }" ] || { echo "mise ERROR $* not installed" >&2; echo "{}"; exit 0; }\n%s' % (self.tmp / "asked", install, listed, script)
+        archive = self.tmp / "mise.tar.gz"
+        with tarfile.open(archive, "w:gz") as tar:
+            info = tarfile.TarInfo("mise/bin/mise")
+            info.size = len(script)
+            tar.addfile(info, io.BytesIO(script.encode()))
+        self.mise = {"url": archive.as_uri(), "sha256": hashlib.sha256(archive.read_bytes()).hexdigest(), "member": "mise/bin/mise"}
+
+    def test_the_language_a_project_names_is_there_when_its_command_starts(self):
         (self.repo / "kgate.toml").unlink()
+        (self.repo / "go.mod").write_text("module x\n\ngo 1.15\n")   # the oldest Go it may be used with, not the one to test with
+        (self.repo / "mise.toml").write_text("[env]\nOWN = 'read'\n")
+        fetched = self.tmp / "fetched"
+        fetched.mkdir()
+        (fetched / "go").write_text("#!/bin/sh\necho fake go, asked for $FETCHED, in $PWD\n")
+        (fetched / "go").chmod(0o755)
+        self.with_mise('echo "{\\"PATH\\": \\"%s:$PATH\\", \\"FETCHED\\": \\"$* with no settings: $MISE_NO_CONFIG, from $PWD\\"}"\n' % fetched)
         done, rec = self.run_job("--", "go", "test", "./...")
-        self.assertEqual((done.returncode, self.made()), (69, []), done.stdout)
-        self.assertRegex(rec["reason"], r"^Go is not on the standard image.* kgate -- sh -c '.*mise exec go -- go test \./\.\.\.'$")
+        self.assertEqual((done.returncode, rec["languages"]), (0, ["go@9.9"]), done.stdout)
+        self.assertRegex(self.said(done), r"^kgate: no settings file, standard set-up; fetches go@latest \(go.mod\); unknown repository ")
+        self.assertRegex(done.stdout, r"\]: languages go@9\.9 [\d.]+\n")   # the version that the newest is
+        self.assertIn("fake go, asked for env --json go@latest with no settings: 1, from /, in %s" % self.repo.resolve(), done.stdout)
+        self.assertGreaterEqual(rec["languages_s"], 0)
+        done, rec = self.run_job("--with", "go@1.23", "--", "go", "test", "./...")   # the way to force one
+        self.assertEqual((done.returncode, rec["languages"]), (0, ["go@1.23.12"]), done.stdout)
+
+    def test_a_language_asked_for_takes_the_place_of_the_projects(self):
+        (self.repo / "kgate.toml").unlink()
+        (self.repo / "pom.xml").write_text("<project/>")
+        self.with_mise('echo "{\\"FETCHED\\": \\"$*\\"}"\n')
+        done, rec = self.run_job("--with", "java@17", "--with", "uv", "--", "sh", "-c", "echo $FETCHED")
+        self.assertEqual((done.returncode, rec["languages"]), (0, ["java@17", "uv@9.9", "maven@3"]), done.stdout)
+        self.assertIn("\nenv --json java@17 uv@latest maven@3\n", done.stdout)
+        done, _ = self.run_job("--with", "npm:left-pad", "--", "true")
+        self.assertEqual(done.returncode, 64, "only names that mise itself knows")
+
+    def test_a_language_that_cannot_be_fetched_ends_the_job_before_its_command(self):
+        (self.repo / "kgate.toml").unlink()
+        (self.repo / "Gemfile").write_text("ruby '9.99'\n")
+        self.with_mise("", install="echo 'mise ERROR no version 9.99' >&2; exit 1")   # `mise env` would still end with 0
+        done, rec = self.run_job("--", "echo", "ran anyway")
+        self.assertEqual((done.returncode, rec["ran"]), (69, False), done.stdout)
+        self.assertRegex(rec["reason"], "could not be fetched: .*no version 9.99.* With the newest version: kgate --with ruby -- echo 'ran anyway'$")
+        done, rec = self.run_job("--cpu", "2", "--with", "go@9.99", "--with", "uv", "--", "true")
+        self.assertRegex(rec["reason"], "With the newest version: kgate --cpu 2 --with uv --with go -- true$")
+        self.mise["sha256"] = "0" * 64
+        done, rec = self.run_job("--", "true")
+        self.assertRegex(rec["reason"], r"could not be fetched: .*mise does not have the checksum.* Again: kgate -- true$")
+
+    def test_a_node_that_was_asked_for_is_fetched_whatever_the_image_has(self):
+        (self.repo / "kgate.toml").unlink()
+        (self.repo / ".nvmrc").write_text("1\n")   # what a file says gives way
+        self.with_mise('echo "{\\"FETCHED\\": \\"$*\\"}"\n')
+        for asked, want in (("node", "node@latest"), ("node@24.1.0", "node@24.1.0")):
+            done, rec = self.run_job("--with", asked, "--", "sh", "-c", "echo $FETCHED")
+            self.assertIn("\nenv --json %s\n" % want, done.stdout)
+
+    def test_a_link_in_strange_code_shows_nothing_of_this_computer(self):
+        (self.repo / "kgate.toml").unlink()
+        (self.tmp / "private").write_text("22 letters\n")
+        (self.repo / "ignored").write_text("22 letters\n")
+        (self.repo / ".gitignore").write_text("ignored\n")
+        for target in (self.tmp / "private", "ignored"):
+            (self.repo / ".nvmrc").symlink_to(target)
+            done, rec = self.run_job("--", "true")
+            self.assertEqual((done.returncode, rec.get("languages")), (0, None), done.stdout)
+            self.assertIn("fetches no node, as .nvmrc is not understood (--with node@22 fetches that one)", self.said(done))
+            self.assertNotIn("letters", done.stdout)
+            (self.repo / ".nvmrc").unlink()
+        (self.repo / ".gitignore").write_text("ignored\n.nvmrc\n")   # a file of this computer only, which the job does not get
+        (self.repo / ".nvmrc").write_text("22.7.1\n")
+        self.assertNotIn("22.7.1", self.run_job("--", "true")[0].stdout)
+        (self.repo / ".gitignore").write_text("ignored\n")
+        (self.repo / ".nvmrc").write_text("22 is; not a version\n")
+        self.assertIn("fetches no node", self.said(self.run_job("--", "true")[0]))
+
+    def test_gradle_finds_the_second_java_where_it_looks(self):
+        (self.repo / "kgate.toml").unlink()
+        self.with_mise('echo "{}"\n')
+        folder = self.tmp / "jvm"
+        for javas, want in ((("java@21",), []), (("java@21", "java@17"), ["kgate-17", "kgate-21"])):
+            self.run_job(*(word for java in javas for word in ("--with", java)), "--", "true", env={"KGATE_JVM_DIR": str(folder)})
+            self.assertEqual(sorted(os.listdir(folder)) if folder.exists() else [], want)
+        self.assertEqual(os.readlink(folder / "kgate-17"), "/installs/x/17")
+
+    @unittest.skipUnless(shutil.which("npm"), "npm's semver reads the versions")
+    def test_the_images_node_stays_only_when_the_project_allows_it(self):
+        (self.repo / "kgate.toml").unlink()
+        have = subprocess.run(["node", "-p", "process.versions.node"], stdout=subprocess.PIPE, text=True).stdout.strip()
+        major = int(have.split(".")[0])
+        self.with_mise('echo "{\\"FETCHED\\": \\"$3\\"}"\n', listed="16.0.0 18.1.0 18.20.8 22.3.0 22.4.9 22.5.0 22.24.0 99.0.1")
+        for wish, want in ((">=16", None), (have, None), (">=22 <22.5", "22.4.9"), ("16 - 18", "18.20.8"), ("^18.12 || ^16", "18.20.8"), (">22.0.0 <22.4 || 18.1.0", "22.3.0"), (">%d" % major, "99.0.1"), ("v18.1.0", "18.1.0")):
+            (self.repo / "package.json").write_text(json.dumps({"engines": {"node": wish}}))
+            done, rec = self.run_job("--", "sh", "-c", "echo got $FETCHED")
+            self.assertIn("\ngot%s\n" % (" node@" + want if want else ""), done.stdout, wish)
+            self.assertEqual(rec["languages"], ["node@" + want] if want else [], wish)
+        (self.repo / "package.json").unlink()
+        (self.repo / ".nvmrc").write_text("22 or 23\n")
+        (self.repo / "package.json").write_text('{"engines": {"node": "22.5.0"}}')
+        done, rec = self.run_job("--", "true")
+        self.assertIn("node: 22 or 23 is not understood, so 22.5.0 counts.", done.stdout)
+        self.assertEqual(rec["languages"], ["node@22.5.0"])
+        self.assertEqual(self.said(done).count("node"), 1)
+        (self.repo / "package.json").unlink()
+        done, _ = self.run_job("--", "true")
+        self.assertIn("]: node: 22 or 23 is not understood, so the image's runs. This fetches another: --with node@22\n", done.stdout)
+        (self.repo / ".nvmrc").write_text("77\n")
+        done, rec = self.run_job("--", "true")
+        self.assertRegex(rec["reason"], "could not be fetched: .no version of node fits 77.* With the newest version: kgate --with node -- true$")
+
+    def test_a_gradle_project_gets_the_words_to_type_and_no_guess(self):
+        (self.repo / "kgate.toml").unlink()
+        self.with_mise('echo "{}"\n')
+        (self.repo / "gradlew").write_text("#!/bin/sh\necho DID gradlew $*\n")
+        (self.repo / "gradlew").chmod(0o755)
+        notice = "nothing for the Gradle build here: type --with java@temurin-21, or another version that it needs, and --with gradle too when it has no gradlew"
+        done, rec = self.run_job("--", "true")
+        self.assertIn(notice, self.said(done))
+        self.assertFalse(rec.get("languages"), done.stdout)
+        done, rec = self.run_job("--with", "java@temurin-21", "--with", "gradle", "--", "true")
+        self.assertEqual(rec["languages"], ["java@temurin-21", "gradle@9.9"], done.stdout)
+        self.assertNotIn(notice, done.stdout)
+
+        for command, words in ((("./gradlew", "test"), "--with java@temurin-21"), (("gradle", "test"), "--with java@temurin-21 --with gradle"), (("--with", "gradle", "--", "gradle", "test"), "--with gradle --with java@temurin-21")):   # refused at once, with what it needs
+            done, rec = self.run_job(*(command if "--" in command else ("--", *command)))
+            self.assertEqual((done.returncode, rec["ran"]), (69, False), done.stdout)
+            self.assertIn(notice, self.said(done))
+            self.assertTrue(rec["reason"].endswith("kgate %s -- %s" % (words, " ".join(command[-2:]))), rec["reason"])
+        done, rec = self.run_job(*shlex.split("--with java@temurin-21 -- ./gradlew test"))
+        self.assertIn("DID gradlew test", done.stdout)
+
+        (self.repo / "pom.xml").write_text("<project/>")   # Maven's Java is not taken for an answer, and Maven still gets it
+        for command, words in ((("./gradlew", "test"), "--with java@temurin-21"), (("gradle", "test"), "--with java@temurin-21 --with gradle")):
+            done, rec = self.run_job("--", *command)
+            self.assertEqual((done.returncode, rec["ran"]), (69, False), done.stdout)
+            self.assertIn(notice, self.said(done))
+            self.assertTrue(rec["reason"].endswith("kgate %s -- %s" % (words, " ".join(command))), rec["reason"])
+        done, rec = self.run_job("--", "true")
+        self.assertEqual(rec["languages"], ["java@temurin-21", "maven@3"])
+
+    def test_a_command_whose_language_nothing_names_is_refused_with_one_that_fetches_it(self):
+        (self.repo / "kgate.toml").unlink()
+        for command, want in (("go vet", "--with go -- go vet"), ("mvn test", "--with java --with maven -- mvn test"), ("rake test", "--with ruby -- rake test")):
+            done, rec = self.run_job("--", *command.split())
+            self.assertEqual((done.returncode, self.made()), (69, []), done.stdout)
+            self.assertTrue(rec["reason"].endswith(": kgate " + want), rec["reason"])
+
+    def test_every_command_a_refusal_names_is_taken_and_does_what_it_says(self):
+        """Each refusal is made, the command in its words is typed as it stands, and it has to run: kgate's own check of the command line and settings, the pod and CMD."""
+        (self.repo / "kgate.toml").unlink()
+        tools = self.tmp / "tools"
+        tools.mkdir()
+        for name in ("go", "mvn", "gradle", "bundle", "cargo", "java", "rake", "make"):
+            (tools / name).write_text('#!/bin/sh\necho "DID $(basename "$0") $* in $(basename "$PWD")"\n')
+            (tools / name).chmod(0o755)
+        self.with_mise('echo "{}"\n')
+        root, here = self.repo.resolve(), os.getcwd()
+        self.addCleanup(os.chdir, here)
+
+        def typed(words, cwd, **settings):
+            """What the words in a refusal do when they are typed in `cwd`."""
+            command = words.replace("run-and-wake -- ", "")
+            if command.startswith("cd "):
+                folder, _, command = command[3:].partition(" && ")
+                cwd = os.path.join(cwd, *shlex.split(folder))
+            for name, value in settings.items():
+                self.assertIn(name, command)
+                command = command.replace(name, value)
+            args = shlex.split(command)
+            self.assertEqual(args[0], "kgate", words)
+            self.repo = Path(cwd)
+            done, rec = self.run_job(*args[1:], env={"PATH": "%s:%s:%s" % (tools, self.bin, os.environ["PATH"])})
+            self.repo = root
+            self.assertEqual((done.returncode, rec["ran"]), (0, True), words + "\n" + done.stdout)
+            return done.stdout, rec
+
+        # `kgate test` of a test in another language: one file and a folder, at the top and from below
+        for mark, file, did in (("go.mod", "x_test.go", "go test ./pkg"), ("Cargo.toml", "x_test.rs", "cargo test"), ("pom.xml", "x_test.java", "mvn test")):
+            project = root / ("sub-" + mark.split(".")[0])
+            (project / "pkg").mkdir(parents=True)
+            (project / mark).write_text("")
+            (project / "pkg" / file).write_text("")
+            for cwd in (root, project, project / "pkg") if mark == "go.mod" else (root,):   # only Go's command names a folder
+                for path, below in ((project / "pkg" / file, ""), (project / "pkg", "/..." if mark == "go.mod" else "")):
+                    os.chdir(cwd)
+                    with self.assertRaises(K.Refused) as got:
+                        K.test_plan([os.path.relpath(path)])
+                    os.chdir(here)
+                    out, _ = typed(re.search("with `(.*)`$", str(got.exception))[1], cwd)
+                    self.assertIn("DID %s%s in %s\n" % (did, below, project.name), out)
+
+        # a refusal by the client: what was typed, and what the command it names has to do
+        outside = self.tmp / "outside.toml"
+        (root / "kgate.toml").write_text('image = "%s"\n' % T.DIGEST)
+        for text, args, did in (
+                ("", ("go", "vet"), "go vet"), ("", ("mvn", "verify"), "mvn verify"), ("", ("rake", "a b"), "rake a b"), ("", ("java", "-version"), "java -version"),
+                ('[secrets]\nX = "op://a/b/c"\n', ("make", "check"), "make check"), ('services = ["docker"]\n' + DOCKER_TABLE, ("make", "check"), "make check"), ('cluster = "elsewhere"\n', ("make", "check"), "make check"),
+                (None, ("make", "check"), "make check")):
+            outside.write_text('image = "%s"\n%s' % (T.DIGEST, text))
+            options = ("--profile", "kgate.toml") if text is None else ("--profile", str(outside)) if text else ()
+            done, rec = self.run_job(*options, "--", *args)
+            self.assertEqual((done.returncode, rec["ran"]), (69, False), done.stdout)
+            out, _ = typed(re.search(r"\bkgate .*?-- .*?(?=\. For other settings|$)", rec["reason"])[0], root)
+            self.assertIn("DID %s in " % did, out)
+
+        done, rec = self.run_job("--profile", "kgate.toml", "--with", "go", "--cpu", "2", "--", "go", "version")   # what was typed stays
+        self.assertIn(" runs: kgate --cpu 2 --with go -- go version. For ", rec["reason"])
+        done, rec = self.run_job("--profile", "kgate.toml", "--wait", "60", "--sched-wait", "30", "--", "go", "version")   # and what the command needs comes with it
+        self.assertIn(" runs: kgate --wait 60 --sched-wait 30 --with go -- go version. For ", rec["reason"])
+        out, _ = typed(re.search("runs: (kgate .*?)\\. For ", rec["reason"])[1], root)
+        self.assertIn("DID go version", out)
+        done, rec = self.run_job("--profile", "kgate.toml", "--image", K.STANDARD["image"], "--", "go", "version")
+        self.assertIn("--with go -- go version. For ", rec["reason"])
+
+        # too little space or memory: the job then has more of it
+        full, killed = (K.files_trouble("6Gi", "12544Mi", full=f, killed=not f, settings=None) for f in (True, False))
+        outside.write_text(re.search("has the line (.*)$", full)[1] + "\n")
+        _, rec = typed(re.search("type (kgate .*? CMD)", full)[1], root, FILE=str(outside), CMD="true")
+        self.assertEqual((rec["files_in_memory"], rec["mem_limit"], rec["code"]), ("12288Mi", "6Gi", "unknown"))
+        _, rec = typed(re.search("type (kgate .*? CMD)", killed)[1], root, SIZE="12Gi", CMD="true")
+        self.assertEqual((rec["mem_limit"], rec["files_in_memory"]), ("12Gi", "6Gi"))
+        done, rec = self.run_job("--mem", "8Gi", "--", "true")
+        self.assertEqual(done.returncode, 69, done.stdout)
+        _, rec = typed("kgate --mem 8Gi %s -- true" % re.search("add (--mem-limit .*)$", rec["reason"])[1], root)
+        self.assertEqual((rec["mem"], rec["mem_limit"]), ("8Gi", "8Gi"))
+
+    def test_a_repository_with_an_image_of_its_own_fetches_nothing_it_did_not_ask_for(self):
+        self.origin("https://github.com/cartwmic/repo")
+        (self.repo / "go.mod").write_text("go 1.23\n")
+        done, rec = self.run_job("--", "true")
+        self.assertEqual((done.returncode, rec.get("languages")), (0, None), done.stdout)
 
     def test_a_program_of_the_project_is_not_taken_for_a_missing_language(self):
         (self.repo / "bundle").write_text("#!/bin/sh\necho own launcher\n")
@@ -436,13 +666,19 @@ class Test(unittest.TestCase):
         with self.assertRaisesRegex(K.Refused, "nobody can tell whose code it is and its tests run nowhere: type `git -C "):
             K.test_plan(["test_y.py"])
 
+    def test_a_link_to_a_test_of_the_same_checkout_is_read_for_its_runner(self):
+        (self.repo / "real").mkdir()
+        (self.repo / "real/shared.py").write_text("import pytest\n")
+        (self.repo / "test_shared.py").symlink_to("real/shared.py")
+        self.assertEqual(K.test_plan(["test_shared.py"])[1], ["python3", "-m", "pytest", "test_shared.py"])
+
     def test_a_folder_of_go_tests_is_asked_for_with_all_below_it(self):
         (self.repo / "go.mod").write_text("")
         (self.repo / "test_y.py").unlink()
         (self.repo / "pkg").mkdir()
         (self.repo / "pkg/x_test.go").write_text("")
         for typed, want in ((".", "./..."), ("pkg", "./pkg/...")):
-            self.assertIn("-- go test %s'`" % want, self.told(typed))
+            self.assertIn("-- go test %s`" % want, self.told(typed))
 
     LOOK_UP = "look up the project's own test command and run it with `run-and-wake -- kgate -- CMD`"
 
@@ -458,9 +694,9 @@ class Test(unittest.TestCase):
 
     def test_a_test_in_another_language_gets_its_command_where_the_project_file_settles_it(self):
         for typed, files, want in (   # the ending of the files says which project they belong to
-                ("p/u/x_test.go", ["go.mod"], "mise exec go -- go test ./p/u'"), ("x_test.go", ["go.mod", "Cargo.toml", "package.json"], "mise exec go -- go test .'"),
-                ("p/a.rs", ["Cargo.toml"], "kgate -- cargo test"), ("p/ATest.java", ["pom.xml"], "mise exec java maven -- mvn test'"),
-                ("p", ["go.mod", "package.json", "Gemfile", "p/x_test.go", "p/eslint.config.js"], "mise exec go -- go test ./p/...'"), ("p", ["go.mod", "Cargo.toml", "cmd/a.go", "p/a.rs"], "kgate -- cargo test")):
+                ("p/u/x_test.go", ["go.mod"], "kgate -- go test ./p/u"), ("x_test.go", ["go.mod", "Cargo.toml", "package.json"], "kgate -- go test ."),
+                ("p/a.rs", ["Cargo.toml"], "kgate -- cargo test"), ("p/ATest.java", ["pom.xml"], "kgate -- mvn test"),
+                ("p", ["go.mod", "package.json", "Gemfile", "p/x_test.go", "p/eslint.config.js"], "kgate -- go test ./p/..."), ("p", ["go.mod", "Cargo.toml", "cmd/a.go", "p/a.rs"], "kgate -- cargo test")):
             said = self.project(typed, *([] if typed == "p" else [typed]), *files)
             self.assertIn("runs no others: kgate runs these with `run-and-wake -- kgate -- ", said)
             self.assertTrue(said.endswith(want + "`"), (typed, files, said))
@@ -482,33 +718,62 @@ class Test(unittest.TestCase):
         (self.repo / "test_y.py").write_text("")
         self.assertTrue(self.told(".").endswith("has Python and JavaScript tests: " + rest % "test_y.py"), self.told("."))
 
-    def test_a_python_test_that_needs_uv_goes_to_the_cluster_with_uv_fetched_unless_our_image_has_it(self):
-        for name in ("pytest.ini", "uv.lock"):
-            (self.repo / name).write_text("")
-        run = "uv run python3 -m pytest test_y.py"
-        for ours, settings, want in ((False, None, ["sh", "-c", K.FETCH % ("uv", run)]), (True, 'image = "%s"\n' % T.DIGEST, run.split())):
-            if ours:
-                T.git(self.repo, "config", "remote.origin.url", "https://github.com/cartwmic/x")
-                (self.repo / "kgate.toml").write_text(settings)
-            with contextlib.redirect_stderr(io.StringIO()):
-                self.assertEqual(K.test_main(["test_y.py"]), (None, ["--", *want]))
-
     def test_a_javascript_test_with_no_known_runner_gets_the_same_sentence(self):
         self.assertTrue(self.project("a.test.js", "a.test.js", "package.json").endswith("bun:test: " + self.LOOK_UP))
 
-    def test_the_command_to_type_runs_in_the_projects_own_folder_and_a_settings_file_of_ours_is_trusted_to_have_the_language(self):
+    def test_the_command_to_type_runs_in_the_projects_own_folder(self):
         (self.repo / "go/pkg").mkdir(parents=True)
         (self.repo / "go/go.mod").write_text("")
         (self.repo / "go/pkg/x_test.go").write_text("")
 
-        self.assertRegex(self.told("go/pkg/x_test.go"), r"with `cd go && run-and-wake -- kgate -- sh -c '.*mise exec go -- go test \./pkg'`$")
+        self.assertRegex(self.told("go/pkg/x_test.go"), r"with `cd go && run-and-wake -- kgate -- go test \./pkg`$")
         os.chdir(self.repo / "go/pkg")
-        self.assertIn("with `cd .. && run-and-wake -- kgate -- sh -c ", self.told("x_test.go"))
-        T.git(self.repo, "config", "remote.origin.url", "https://github.com/cartwmic/x")
-        os.chdir(self.repo / "go")
-        for settings, want in (("cpu = 2\n", "sh -c "), ('image = "%s"\n' % T.DIGEST, "go test ./pkg`")):
-            (self.repo / "kgate.toml").write_text(settings)
-            self.assertIn("with `run-and-wake -- kgate -- " + want, self.told("pkg/x_test.go"), "without an image it is the standard one")
+        self.assertIn("with `cd .. && run-and-wake -- kgate -- go test ./pkg`", self.told("x_test.go"))
+
+
+class Languages(unittest.TestCase):
+    """What the project files name."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="kt-lang-")
+        self.addCleanup(shutil.rmtree, self.root, True)
+
+    def found(self, **files):
+        folder = tempfile.mkdtemp(dir=self.root)
+        for name, text in files.items():
+            Path(folder, name.replace("__", ".")).write_text(text)
+        return [f[:2] for f in K.project_languages(folder, folder)]
+
+    def test_each_project_file_names_its_language_and_version(self):
+        for files, want in (
+                ({"go__mod": "go 1.15\ntoolchain go1.20.1\n"}, [("go", "latest")]), ({"go__work": "go 1.26.0\n"}, [("go", "latest")]), ({"go__mod": "", "go__work": ""}, [("go", "latest")]),
+                ({"pom__xml": "<project/>"}, [("java", "temurin-21"), ("maven", "3")]), ({"pom__xml": "<maven.compiler.release>8</maven.compiler.release>"}, [("java", "temurin-21"), ("maven", "3")]),
+                ({"pom__xml": "<java.version>25</java.version>"}, [("java", "temurin-25"), ("maven", "3")]), ({"pom__xml": "<source>1.8</source><release>25</release>"}, [("java", "temurin-25"), ("maven", "3")]),
+                ({"build__gradle": ""}, [("gradle build", None)]), ({"settings__gradle__kts": "", "gradlew": ""}, [("gradle build", None)]), ({"build__gradle": "", "pom__xml": ""}, [("java", "temurin-21"), ("maven", "3"), ("gradle build", None)]),
+                ({"Gemfile": "source 'x'\n"}, [("ruby", "latest")]), ({"Gemfile": "ruby '3.3.1'\n"}, [("ruby", "3.3.1")]), ({"Gemfile": 'ruby("3.3.1")\n'}, [("ruby", "3.3.1")]), ({"Gemfile": "ruby '~> 3.3'\n"}, [("ruby", "3")]), ({"Gemfile": "ruby '~> 3.3.1'\n"}, [("ruby", "3.3")]), ({"Gemfile": "ruby '~> 3.2'\n", "__ruby-version": "ruby-3.4.2\n"}, [("ruby", "3.4.2")]),
+                ({"uv__lock": ""}, [("uv", "latest")]), ({"pyproject__toml": "[tool.uv]\n"}, [("uv", "latest")]), ({"pyproject__toml": "[tool.black]\n"}, []), ({"Cargo__toml": ""}, []),
+                ({"package__json": '{"engines": {"node": ">= 22"}}'}, [("node", ">= 22")]), ({"package__json": '{"engines": {"node": ">=22"}}', "__nvmrc": "v20\n"}, [("node", "v20"), ("node", ">=22")]),
+                ({"__nvmrc": "\n22 # LTS\n"}, [("node", "22")]), ({"__nvmrc": "22; not a version\n"}, [("node", None)]), ({"__nvmrc": "lts/jod\n"}, [("node", None)]), ({"__nvmrc": "lts/jod\n", "package__json": '{"engines": {"node": "22"}}'}, [("node", "22")]), ({"package__json": '{"engines": {"node": "*"}}'}, [("node", "*")]),
+                ({"package__json": "{}"}, []), ({"package__json": "[1]"}, []), ({"package__json": "not json 1"}, [])):
+            self.assertEqual(self.found(**files), want, files)
+
+    def test_a_module_takes_the_java_of_the_one_above_and_a_package_its_own_node(self):
+        inner = Path(self.root, "repo/in")
+        inner.mkdir(parents=True)
+        for name, above, own in (("pom.xml", "<java.version>25</java.version>", "<parent/>"), ("package.json", "", '{"engines": {"node": "22"}}'), (".nvmrc", "20\n", "")):
+            for folder, text in ((inner.parent, above), (inner, own)):
+                if text:
+                    (folder / name).write_text(text)
+        self.assertEqual([f[:2] for f in K.project_languages(str(inner), str(inner.parent))], [("java", "temurin-25"), ("maven", "3"), ("node", "22"), ("node", "20")])
+        self.assertEqual(K.project_languages(str(inner), str(inner.parent), ["in/pom.xml"])[0][1], "temurin-21", "a file that does not go to the job says nothing")
+
+    def test_the_file_nearest_to_the_command_counts_and_none_above_the_repository(self):
+        inner = Path(self.root, "repo/sub")
+        inner.mkdir(parents=True)
+        Path(self.root, "go.mod").write_text("go 1.1\n")
+        self.assertEqual(K.project_languages(str(inner), str(inner.parent)), [])
+        (inner.parent / "go.mod").write_text("go 1.2\n")
+        self.assertEqual(K.project_languages(str(inner), str(inner.parent)), [("go", "latest", "go.mod")])
 
 
 if __name__ == "__main__":

@@ -19,7 +19,7 @@ The pane that started the job is woken when it ends, with the exit code and the 
 ## CLI
 
 ```
-kgate [--profile FILE] [--wait SECONDS] [--cpu N] [--mem SIZE] [--mem-limit SIZE] [--image REF] [--node NODE] [--sched-wait SECONDS] -- CMD [ARGS...]
+kgate [--profile FILE] [--wait SECONDS] [--cpu N] [--mem SIZE] [--mem-limit SIZE] [--image REF] [--with LANGUAGE[@VERSION]] [--node NODE] [--sched-wait SECONDS] -- CMD [ARGS...]
 ```
 
 - `--profile FILE`: the gate's profile. Default `kgate.toml` at the worktree root, or the standard set-up when there is none (see "Any repository"). A repo with several gates keeps one profile per gate next to its script and passes `--profile`.
@@ -84,7 +84,21 @@ On the personal profile `kgate` takes any git repository. Two questions decide w
 | `kgate test` | one named test here, the rest on the cluster | everything on the cluster |
 
 - **The network rule** is in the homelab repository (`k8s/kgate`). It selects the pod label `kgate-code: unknown`, which `kgate` puts on every such job. `kgate` makes no such pod while the rule is not on the cluster. Before the job reads a file of the repository, it tries the agent (kubelet) of the machine it runs on, which has just started the job and so is alive, and the cluster's name server, which the rule leaves open. It goes on after three tries in a row in which the agent was silent and the name server answered. When it has not come to that after 10 seconds, the job ends as 69 and nothing has run.
-- **Languages.** Rust, Python, Node and Bun are on the standard image. A command that starts with `go`, `java`, `mvn`, `gradle`, `ruby`, `bundle`, `rake`, `rspec` or `uv` is refused at once, and the message has the command that fetches the language inside the job.
+- **Languages.** Rust, Python, Node and Bun are on the standard image. With the standard set-up a job first fetches what the project files nearest to the command name, with [mise](https://mise.jdx.dev) in the version and with the checksum of `scripts/ci-tool-pins.txt`:
+
+  | File | Fetched |
+  |---|---|
+  | `go.mod`, `go.work` | The newest Go. The version in these files is the oldest one that may be used, and when they ask for a newer one than that, Go fetches it itself. `--with go@1.23` forces one |
+  | `pom.xml` | Java 21, or the newer one that it or a `pom.xml` above it names, and Maven 3. Not for a `gradle` or `gradlew` command |
+  | `build.gradle`, `settings.gradle` (also `.kts`), `gradlew` | Nothing: which Java and which Gradle a build needs is in its code. The first line says so, also beside a `pom.xml`, and names what to type: `--with java@temurin-21` or another version, and `--with gradle` when the build has no `gradlew`. For a build with two Javas type `--with` twice; Gradle runs on the first and finds the others in `/usr/lib/jvm` |
+  | `Gemfile` | Ruby, the version of `.ruby-version` or its `ruby` line (`~> 3.3` is the newest 3), else the newest |
+  | `uv.lock`, or a `pyproject.toml` that uses uv | uv |
+  | `.nvmrc`, `.node-version`, `package.json` | Node, when the image's version does not fit: the newest one that does, by the rules of npm's own semver |
+
+  The first line of output says what is fetched and which file asked for it. The line `languages` of the job then has the version that was installed (`go@latest` became `go@1.27.5`), and so has the job log. The file nearest to the command wins. A file that Git ignores counts for nothing, and a link is followed only to another file of the project.
+
+  `--with java@17` (may be repeated) adds a language or takes the place of what a file names. It works with any image on the homelab. A command such as `gradle` or `./gradlew` whose language no file names is refused at once, with the `--with` that fetches it. mise reads none of the project's own settings.
+  A failed fetch ends the job as 69 before its command, and the message has the command to type next.
   `kgate test` runs Python and JavaScript tests only and refuses the others. The ending of the typed file, or of the files in the typed folder, says which project file counts. Where the nearest one settles the command, the refusal names it, in that file's folder: `go test` for a `go.mod`, `cargo test` for a `Cargo.toml`, `mvn test` for a `pom.xml` with none above it. Everything else (Ruby, Gradle, a Maven module below another one, a folder with tests of two kinds or with a project of its own further down) gets one sentence: look up the project's own test command and run it with `run-and-wake -- kgate -- CMD`. It reads none of these files and does not say how much of the project a command tests.
 - **No job carries a login to the cluster**, ours or unknown.
 - **The way back** is one setting: `anyRepository = false` under `[kgate]` in `.chezmoidata.toml`, then apply. `kgate` then refuses a repository without a `kgate.toml`, and asks nobody whose it is.
@@ -326,6 +340,7 @@ One JSON line per job in `${XDG_STATE_HOME:-~/.local/state}/kgate/log.jsonl`; th
 | `files_in_memory`, `files_on_disk`, `files_peak_bytes`, `files_full` | the size of the memory space the job's files were in, or null; the profile's reason for files on disk, or null; the most of that space the job used at one moment; whether it was full at any moment (see "Files in memory"). The last two are null with files on disk, and when the pod said nothing about them |
 | `run_s` | seconds CMD itself ran in the pod, from just before it started (the `running` line) to its exit. Two readings of a clock in the pod, so it leaves out queue, `pod_start_s`, unpack, tree hash and tool checks, and always lies below `duration_s`. Null when the pod never ran CMD |
 | `code`, `standard` | `code`: `own` or `unknown`, whose repository it is. `standard`: true when the job got the standard set-up (no settings file was read, or one that names no image), absent otherwise. See "Any repository" |
+| `languages`, `languages_s` | what the job fetched before CMD, in the versions it got, as `go@1.23.12`, and the seconds that took. Absent when nothing was to be fetched. See "Any repository", "Languages" |
 | `repo`, `cwd`, `head` | repo name (the last part of the `origin` remote's URL without `.git`, so a clone in any folder logs its repo's name; the folder that holds `.git` when there is no origin), working directory, Mac HEAD |
 | `tree` | the tree hash of what was shipped |
 | `node`, `image`, `profile`, `cpu`, `mem`, `mem_limit` | where and how it ran; `cpu` is the CPU request the pod asked for (on the homelab, after the round-up to whole slots, see "CPU slots"); `mem` is the memory request and `mem_limit` the limit |

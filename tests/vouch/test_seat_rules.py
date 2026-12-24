@@ -53,6 +53,10 @@ class SeatRules(unittest.TestCase):
     def test_main_never_reads_a_batch_reply_as_consent_a_card_must_give(self):
         self.need("main", ("never bypassing explicit per-card approval rules in `main-inbox`",))
 
+    def test_main_has_a_card_opened_for_every_question_it_asks(self):
+        # In the playbook, not in the main-inbox skill: Main asks questions in chats that never load the skill.
+        self.need("main", ("Every question you ask Michael needs a card", "ask the Coordinator for a card in the same turn"))
+
     def test_main_answers_a_card_with_a_yes_from_before_it_opened(self):
         text = (SEATS.parent / "canonical/skills/main-inbox/SKILL.md").read_text(encoding="utf-8")
         self.assertIn("a yes I typed here to that same question counts, also when I typed it before the card opened", text)
