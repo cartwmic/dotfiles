@@ -43,6 +43,7 @@ class Paths(unittest.TestCase):
         for entries in (None, []):
             files = check_files.CheckFiles(HOME, entries)
             self.assertTrue(files.writes("/h/.claude/settings.json"))
+            self.assertTrue(files.writes("/etc/codex/config.toml"))
             self.assertFalse(files.writes("/h/notes"))
 
     def test_codexs_system_folder_is_the_folder_it_links_to_on_the_agent_host(self):

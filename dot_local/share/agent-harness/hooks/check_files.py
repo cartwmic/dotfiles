@@ -23,7 +23,7 @@ import re
 
 MINIMUM = (
     ".claude/settings.json", ".claude/settings.local.json",
-    ".codex/hooks.json", ".codex/config.toml",
+    ".codex/hooks.json", ".codex/config.toml", ".config/codex-system/",
     ".cursor/hooks.json", ".cursor/hooks/*_guard.py",
     ".gemini/config/hooks.json", ".t3/userdata/providers/antigravity/*/config/hooks.json",
     ".pi/agent/settings.json", ".pi/agent/extensions/browse-only/",

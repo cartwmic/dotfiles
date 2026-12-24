@@ -117,7 +117,7 @@ def there_apply(commit, following, wanted, seats):
     switched off, takes its commit the same way and forgets it, so the starts take the newest tested commit again."""
     was = head(source_dir())
     replace(KEPT_COMMIT, commit + "\n")
-    done = run("dotfiles-apply", "--kept-commit", "--whole-commit", "--not-while-t3-updates", "--leave-pending", SETTINGS)
+    done = run("dotfiles-apply", "--kept-commit")
     if not following:
         os.remove(KEPT_COMMIT)
     said = "dotfiles-apply there: " + rows(APPLY_LOG)[0]["outcome"] if done.returncode else None   # its own word for what happened

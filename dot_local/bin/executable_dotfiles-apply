@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """dotfiles-apply: put dotfiles on this machine from a commit the gate has approved, and from no other.
 
-    dotfiles-apply [--contains SHA | --kept-commit] [--whole-commit] [--dry-run] [--allow-open-run RUN_ID ...] [PATH ...]
+    dotfiles-apply [--contains SHA] [--whole-commit] [--dry-run] [--allow-open-run RUN_ID ...] [PATH ...]
+    dotfiles-apply --kept-commit [--dry-run] [--allow-open-run RUN_ID ...]
 
 The rule is "deploy only a commit `ci-main-status --tip` approves". This is the one command every actor calls to follow it: a builder or lead
 after a merge, and (in a later change) the container start script. A bare `chezmoi apply` follows nothing.
@@ -21,6 +22,7 @@ after a merge, and (in a later change) the container start script. A bare `chezm
      uncommitted changes, or one that is not behind that commit, is left as it is and the run stops.
      --kept-commit is for the agent host, which follows another computer (docs/agent-host-sync.md): it goes to exactly the commit in ~/.local/state/agent-host/dotfiles-commit, forward or
      back, and asks no gate, because that computer has tested and installed it. The commit must be in origin/main. No other host has that file, so there this stops.
+     It takes the commit whole, but for T3's settings file, which waits for the next start: T3 ends the running chats of a program whose entry in it changes. It writes nothing while T3 updates itself.
      Going back leaves a file on disk that only the newer commits added, as any revert does.
   3. It shows `chezmoi diff` and applies. With PATH arguments (destination paths: absolute, `~/...` or relative to your home; a script is named
      by the path `chezmoi status` shows for it) it applies those paths only (and then runs the script that a file among them needs: after a file under ~/.codex the one that makes Codex trust its hooks, because Codex skips a changed hook without a word; after a file of the check-files job the one that starts its timer; after a file of the shared Plane copy the one that turns it on), each one itself (a named directory also stands for the pending paths under it), plus the directories above a
@@ -51,7 +53,7 @@ this command reads the source, after the checkout has moved to the tested commit
 
 A stop file holds a run: while ~/.local/state/dotfiles-apply/stop exists (its text is shown), a run stops before it moves or applies anything.
 Create it to hold an apply that a tool is about to make; remove it to let runs go on.
---not-while-t3-updates holds a run the same way, at the same moments, while T3 on this host updates itself (agent-host-sync passes it).
+With --kept-commit a T3 update on this host holds the run the same way, at the same moments.
 
 Every run, a refused one too, appends one JSON line to ~/.local/state/dotfiles-apply/log.jsonl: ts, duration_ms, action "apply", outcome, exit,
 asked (the sha it was given or the checkout's base), commit (the tested commit), run (the CI run that tested it, "kgate receipts of #N, #M" for a curated apply, or "--kept-commit"), curated, prs, paths (what was applied), scripts (what a script said that this run started for a named or current file), requested (the paths named),
@@ -74,6 +76,7 @@ import time
 
 INSTALL_STEP = ".install-password-manager.sh"
 SHA = re.compile(r"[0-9a-fA-F]{7,40}")
+T3_SETTINGS = "~/.t3/userdata/settings.json"
 KEPT_COMMIT = "~/.local/state/agent-host/dotfiles-commit"   # agent-host-sync writes it, the agent host's start script reads it too
 CURATED_LINE = re.compile(r"CURATED\s.*; commit (?P<commit>[0-9a-f]{40})$")
 REFUSED_PR = re.compile(r"\bPR #(\d+)\b")
@@ -471,7 +474,7 @@ def apply_whole(entries, leave=(), guard=None, may_write=check_stop_file):
 def apply(args, record, home, source, argv):
     def may_write():
         check_stop_file()
-        why = t3_update() if args.not_while_t3_updates else None
+        why = t3_update() if args.kept_commit else None
         if why:
             raise Stop("t3-updates", why)
 
@@ -603,12 +606,11 @@ class Parser(argparse.ArgumentParser):
 def main(argv):
     parser = Parser(prog="dotfiles-apply", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--contains", metavar="SHA", help="the change being deployed, as a commit on main (7 to 40 hex digits); the gate must approve a tested commit containing it")
-    parser.add_argument("--kept-commit", action="store_true", help="go to exactly the commit in %s, forward or back, and ask no gate: the computer this host follows has tested it" % KEPT_COMMIT)
+    parser.add_argument("--kept-commit", action="store_true", help="go to exactly the commit in %s, forward or back, and ask no gate: the computer this host follows has tested it. Leaves T3's settings file for the next start, and stops while T3 updates itself" % KEPT_COMMIT)
     parser.add_argument("--whole-commit", action="store_true", help="take everything pending, not only the named paths")
     parser.add_argument("--dry-run", action="store_true", help="ask the gate and say what it would do; move and apply nothing")
     parser.add_argument("--leave-pending", action="append", default=[], metavar="PATH",
                         help="a path that may stay pending in this run because a later run of this command applies it (repeatable); nothing else may")
-    parser.add_argument("--not-while-t3-updates", action="store_true", help="stop, with nothing written, while T3 on this host updates itself or the state of its update cannot be read")
     parser.add_argument("--allow-open-run", action="append", default=[], metavar="RUN_ID",
                         help="go ahead with a workflow-file change although this open change, merge-gate or vouch run is open (repeatable: one per run; the stop names the ids)")
     parser.add_argument("paths", nargs="*", metavar="PATH", help="destination paths to apply (default: the whole commit)")
@@ -621,11 +623,13 @@ def main(argv):
             args = parser.parse_args(argv)
         except SystemExit:  # --help: argparse prints it and exits 0, and that is no run
             return 0
+        if args.kept_commit:
+            if args.contains or args.paths:
+                raise Usage("--kept-commit takes the kept commit whole: no --contains and no PATH")
+            args.leave_pending.append(T3_SETTINGS)
         record.update(requested=args.paths, left=args.leave_pending, whole=args.whole_commit or not args.paths, dry_run=args.dry_run)
         if args.contains and not SHA.fullmatch(args.contains):
             raise Usage("--contains takes a commit sha of 7 to 40 hex digits")
-        if args.contains and args.kept_commit:
-            raise Usage("--contains and --kept-commit do not go together")
         if any(not run_id.strip() for run_id in args.allow_open_run):
             raise Usage("--allow-open-run takes a run id, not an empty value")
         args.allow_open_run = [run_id.strip() for run_id in args.allow_open_run]

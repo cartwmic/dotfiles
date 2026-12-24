@@ -17,7 +17,7 @@ The one switch is `follow` under `[agentHostSync]` in `.chezmoidata.toml`. Set i
 1. It takes the lock `~/.local/state/agent-ops/t3-nightly.lock`, which the nightly T3 update takes too, and keeps it until the apply there has ended. Taken: it skips.
 2. It runs its own text on the agent host, over ssh to the first of kgate's hosts that answers (`~/.config/kgate/host`) and `kubectl exec`. The limit of 15 minutes runs there. If the connection breaks, it keeps the lock until that limit has passed, because the apply may still be going.
 3. There it writes the commit to `~/.local/state/agent-host/dotfiles-commit`, one line. The agent host's start script reads that file, so a start takes the same commit, also when this computer is off or the run stops below.
-4. It runs `dotfiles-apply --kept-commit --whole-commit --not-while-t3-updates` there, without T3's settings file. `--kept-commit` goes to the commit in that file, forward or back, when `origin/main` holds it. It does not ask the gate: this computer did. The other refusals hold: a stop file, an open workflow run, a checkout with changes. `--not-while-t3-updates` stops with nothing written while T3 there updates itself. One gap stays: an update that somebody starts in the same few seconds.
+4. It runs `dotfiles-apply --kept-commit` there. That goes to the commit in that file, forward or back, when `origin/main` holds it, and takes it whole but for T3's settings file. It does not ask the gate: this computer did. The other refusals hold: a stop file, an open workflow run, a checkout with changes. It stops with nothing written while T3 there updates itself. One gap stays: an update that somebody starts in the same few seconds.
 5. It copies the seat list (`~/.config/agent-harness/seat-models.json`, which model each role runs on) and five T3 settings: `defaultModelSelection`, `backgroundCompactionEnabled`, `sidebarAutoSettleAfterDays`, `sidebarAutoSettleOnMerge` and `sidebarAutoSettleKeepPullRequests`. Change them on this computer. A setting that is not set here is removed there. A seat list that is missing or not valid JSON here leaves the one there alone. When T3 writes its file in the same moment, it starts again from that, three times at most.
 
 A skipped run is not tried again by itself: the next apply here brings the newest commit. What this computer installed while a run was at work is sent right after it, however that run ended.
@@ -50,8 +50,9 @@ Change course when the agent host is more than 60 minutes behind on three days i
 
 ## Switching it on
 
-1. The agent host must run a version of `dotfiles-apply` that knows `--kept-commit`, and its image must have the link `/etc/codex` to `~/.config/codex-system` and a start script that reads the commit file. An older `dotfiles-apply` there refuses the option: the run is `failed` and nothing is applied.
-2. Set `follow = true`, merge, and apply here. That starts the first run. T3's `codex` entry comes with the next start there.
+1. The agent host's image must have the link `/etc/codex` to `~/.config/codex-system` and a start script that reads the commit file.
+2. Set `follow = true`, merge, and restart the agent host once: its start takes the merged commit, Codex and T3's `codex` entry too.
+3. Apply here. That starts the first run. Without the restart, an older `dotfiles-apply` there refuses `--kept-commit`: the run is `failed`, nothing is applied, and the next start takes the commit.
 
 ## Switching it off
 
