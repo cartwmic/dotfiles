@@ -5,6 +5,8 @@ Real chezmoi and real git against a scratch source checkout (with a bare reposit
 commit it was told is green contains SHA, no (exit 1) otherwise, so a history can be written down commit by commit. The past case is in
 `test_the_bad_day`: a change is merged, the only green commit does not contain it, and nothing may be applied until a later green commit does.
 """
+import importlib.machinery
+import importlib.util
 import json
 import os
 import shlex
@@ -1016,6 +1018,79 @@ esac
         self.assertEqual(r.returncode, 0)
         self.assertIn("Exit 0: applied, or nothing to do. Exit 1: refused or failed", r.stdout)
         self.assertIn("~/.local/state/dotfiles-apply/stop", r.stdout)
+
+    # --- --wait-installed: the end of the command is the alarm -------------------------------------------------------------------------
+
+    def gh(self, state, commit=None):
+        """A stub `gh` that gives a pull request as the real one does, and counts how often it was asked."""
+        self.install("gh", "#!/bin/sh\necho \"$*\" >> '%s'\necho '%s'\n" % (self.tmp / "gh.log", json.dumps({"state": state, "mergeCommit": commit and {"oid": commit}})))
+
+    def wait(self, change, *steps):
+        """What the wait returns, and the minutes it took on a clock that only its own sleeps move. At each sleep the next of `steps` runs."""
+        loader = importlib.machinery.SourceFileLoader("dotfiles_apply_wait", str(SCRIPT))
+        module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(module)
+        now, todo, record = [0], list(steps), {}
+
+        def sleep(seconds):
+            now[0] += seconds
+            if todo:
+                todo.pop(0)()
+        saved = dict(os.environ)
+        os.environ.update(self.env)
+        try:
+            code = module.wait_installed(change, str(self.src), record, clock=lambda: now[0], sleep=sleep)
+        except module.Stop as stop:
+            code, record["outcome"] = stop.code, stop.outcome
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+        return code, record["outcome"], now[0] / 60
+
+    def change_a(self):
+        self.write("dot_a", "two\n")
+        change = self.commit("change")
+        self.set_green(change)
+        return change
+
+    def test_a_wait_for_a_change_that_is_installed_ends_at_once_and_applies_nothing(self):
+        change = self.change_a()
+        self.assertEqual(self.apply("--contains", change, ".a").returncode, 0)
+        r = self.apply("--wait-installed", change)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("is installed here", r.stdout)
+        line = self.log()[-1]
+        self.assertEqual((line["action"], line["outcome"], line["asked"], line["commit"]), ("wait-installed", "installed", change, change))
+        self.gh("MERGED", change)
+        self.assertEqual(self.wait("#12"), (0, "installed", 0))
+        self.assertEqual(self.wait(self.base), (0, "installed", 0), "an older commit is in it")
+
+    def test_a_wait_ends_when_the_change_is_installed_and_not_at_a_dry_run_or_a_failed_or_other_apply(self):
+        self.assertEqual(self.apply("--contains", self.base).returncode, 0)
+        change = self.change_a()
+        self.write("dot_b", "two\n")
+        self.set_green(self.commit("later"))
+        steps = [lambda: self.assertEqual(self.apply("--contains", change, "--dry-run").returncode, 0),
+                 lambda: self.assertEqual(self.apply("--contains", change, ".a").returncode, 1),
+                 lambda: self.assertEqual(self.apply("--contains", change, ".a", "--leave-pending", ".b").returncode, 0)]
+        self.assertEqual(self.wait(change, *steps), (0, "installed", 3))
+        self.assertEqual([row["outcome"] for row in self.log()], ["nothing-to-do", "dry-run", "other-pending", "applied"])
+
+    def test_a_wait_for_a_pull_request_asks_github_every_five_minutes_until_it_is_merged(self):
+        change = self.change_a()
+        self.apply("--contains", change, ".a")
+        self.gh("OPEN")
+        self.assertEqual(self.wait("12", *[lambda: None] * 6, lambda: self.gh("MERGED", change)), (0, "installed", 10))
+        self.assertEqual((self.tmp / "gh.log").read_text().splitlines(), ["pr view 12 --repo cartwmic/dotfiles --json state,mergeCommit"] * 3)
+        self.gh("CLOSED")
+        self.assertEqual(self.wait("12"), (1, "closed", 0))
+
+    def test_a_wait_gives_up_after_24_hours(self):
+        self.assertEqual(self.wait(self.change_a()), (1, "gave-up", 24 * 60))
+
+    def test_a_wait_takes_one_change_and_nothing_else(self):
+        for args in (["--wait-installed", "main"], ["--wait-installed", self.base, ".a"], ["--wait-installed", self.base, "--dry-run"]):
+            self.assertEqual(self.apply(*args).returncode, 2, args)
 
     # --- open runs: a workflow file is not changed while a change, merge-gate or vouch run is open ------------------------------------
 

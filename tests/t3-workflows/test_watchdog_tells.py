@@ -19,7 +19,7 @@ const binHome = path.join(home, '.local/bin');
 fs.mkdirSync(binHome, {recursive:true});
 // The one program through which the watchdog can reach a model.
 const modelCalls = path.join(tmpRoot, 'model-calls');
-for (const name of ['WATCHDOG_TRIAGE_BIN', 'WATCHDOG_QUIET_BIN', 'WATCHDOG_AGENT_CHECK_BIN']) delete process.env[name];
+for (const name of ['WATCHDOG_TRIAGE_BIN', 'WATCHDOG_AGENT_CHECK_BIN']) delete process.env[name];
 fs.writeFileSync(path.join(binHome, 'agent-check'), `#!/bin/sh\necho "$@" >> '${modelCalls}'\ncat > /dev/null\n`, {mode:0o755});
 const main = (text) => fs.writeFileSync(path.join(binHome, 'ci-main-status'), `#!/bin/sh\necho '${text}'\n`, {mode:0o755});
 // Only the named schedules and the watchdog are approved, each at the time given for it, so no other schedule is missed, whatever the time of day.
@@ -343,14 +343,14 @@ class Measure(unittest.TestCase):
 
         delivery = {"action": "watchdog-delivery"}
         unsent = [
-            *(row("watchdog-hourly", "not-sent", kind=kind, **delivery) for kind in ("stuck-work", "quiet", "open-items", "allowance")),
-            row("watchdog-hourly", "notice-unsent", action="scheduled-run"), row("watchdog-hourly", "send-error", action="watchdog-quiet"),
+            *(row("watchdog-hourly", "not-sent", kind=kind, **delivery) for kind in ("stuck-work", "no-alarm", "open-items", "allowance")),
+            row("watchdog-hourly", "notice-unsent", action="scheduled-run"),
             row("watchdog-hourly", "delivery-error", stage="open-items", action="open-told"),
             row("steward-a", "notify-failed", "lost"), row("steward-obligations", "deliver-failed", "undelivered"), row("link-renew-daily", "notify-failed", "links"),
             row("steward-a", "flagged", "stopped"), row("steward-a", "flagged"), row("steward-a", "relay-queued-timeout", "open"),
         ]
         others = [
-            row("watchdog-hourly", "sent", kind="quiet", **delivery), row("watchdog-hourly", "told", action="scheduled-run"),
+            row("watchdog-hourly", "sent", kind="no-alarm", **delivery), row("watchdog-hourly", "told", action="scheduled-run"),
             row("steward-a", "flagged", "sent"), row("steward-a", "run-end-notified", "sent"), row("steward-obligations", "flagged", "delivered"), row("steward-obligations", "delivered", "delivered"),
             row("steward-a", "relay-queued-timeout", "late"), row("steward-a", "run-end-notified", "late"), row("steward-a", "healthy", "quiet"),
             row("steward-a", "flagged", "old", days=8), row("land", "notify-failed", "land"), row("land", "run-end-notified"), {"outcome": "x"},

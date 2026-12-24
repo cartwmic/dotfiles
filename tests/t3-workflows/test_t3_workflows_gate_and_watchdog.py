@@ -346,9 +346,9 @@ same((await watchdogMod.scanCandidates(now)).main.length, 2, 'date includes the 
 same(audits().pop().checked, 3, 'ISO from watchdog.env');
 """ + WATCHDOG_END)
 
-    def test_scan_step_returns_keep_every_new_field_optional_and_the_quiet_text_out(self):
+    def test_scan_step_returns_keep_every_new_field_optional(self):
         """A run saved before a change must still resume: every key of `scan-recent-logs` `returns` after the required ones is wrapped in Schema.optionalKey.
-        Generic on purpose: a future unwrapped field fails it too. Only the ids of the quiet threads are journaled."""
+        Generic on purpose: a future unwrapped field fails it too."""
         import re
 
         source = workflow_source("watchdog.ts")
@@ -368,10 +368,6 @@ same(audits().pop().checked, 3, 'ISO from watchdog.env');
         self.assertEqual([k for k, _ in keys[: len(old)]], old, "the required keys are ones that every older saved run has")
         for name, value in keys[len(old) :]:
             self.assertTrue(value.startswith("Schema.optionalKey("), f"{name} must be Schema.optionalKey(...) so an older saved run still decodes")
-        names = [k for k, _ in keys]
-        self.assertIn("quietItems", names)
-        for dead in ("quiet", "quietThreads", "quietToJudge", "quietInfo", "quietLeft"):
-            self.assertNotIn(dead, names, f"{dead} is written to the scan row inside the step, not journaled")
 
 
 def tearDownModule():

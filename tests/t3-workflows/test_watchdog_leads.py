@@ -1,0 +1,239 @@
+"""A lead that stops without an alarm is reminded once, then the Coordinator gets one line. Every test runs the whole watchdog on a made-up T3 store; its clock is WATCHDOG_NOW, so nothing waits."""
+import unittest
+
+from harness_lib import WATCHDOG_END, WATCHDOG_SETUP, run_harness
+
+
+SETUP = WATCHDOG_SETUP + r"""
+reset();
+setSendMode('ok');
+process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
+// Only the watchdog itself is approved, so no other schedule is missed when the clock moves on.
+const own = new RegExp(`^  ${WD}:\\n(?:    .*\\n)+`, 'm').exec(fs.readFileSync(approvalsPath, 'utf8'))[0];
+fs.writeFileSync(path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml'), 'version: 1\nschedules:\n' + own);
+const T0 = Date.now(), MIN = 60_000;
+const at = (m) => new Date(T0 + m * MIN).toISOString();
+const LEAD = 'Seat: Lead (model x). Do the work.';
+// chats: id -> {turns: [text or [text, 'running']], payload, sender}. The made-up store lets every ended run end one minute before the test, so the scans before 0 see nothing stop, and the clock moves on after it.
+let chats = {}, more = {}, lost = false;
+const lead = (over = {}) => ({turns: [LEAD], ...over});
+const store = () => {
+  const rows = {threads: [], runs: [], messages: [], ...more};
+  for (const [id, {turns, payload, sender}] of Object.entries(chats)) {
+    rows.threads.push({id, title: `Title ${id}`, payload});
+    turns.map((turn) => [turn].flat()).forEach(([text, status = 'completed'], i) => {
+      rows.messages.push({id: `${id}-m${i}`, thread: id, role: 'user', at: T0 - 5 * MIN + i, text, extra: {senderThreadId: sender}});
+      rows.runs.push({id: `${id}-r${i}`, thread: id, ordinal: i + 1, status, done: status === 'completed'});
+    });
+  }
+  makeT3Db(t3DbFile, rows);
+  if (lost) execFileSync('sqlite3', ['-bail', t3DbFile, 'DROP TABLE workflow_runs;']); // a T3 that stores its workflow runs elsewhere
+};
+// The messages of the scan at minute `m`, as [thread, text].
+const look = async (m) => {
+  store();
+  process.env.WATCHDOG_NOW = String(T0 + m * MIN);
+  const before = sends().length;
+  await runAsync(WD, {});
+  return sends().slice(before).map((s) => [s.args[2], s.stdin]);
+};
+const who = async (m) => (await look(m)).map(([thread]) => thread);
+const begin = async () => same(await who(-10), [], 'the first scan');
+const leadRows = () => wdRows().filter((r) => r.action === 'watchdog-lead').map((r) => [r.outcome, r.threadId, r.minutes >= 45]);
+"""
+
+
+def scenario(name, body):
+    run_harness(name, SETUP + body + WATCHDOG_END)
+
+
+class Examples(unittest.TestCase):
+    def test_a_lead_that_waits_for_an_install_is_left_alone_until_the_wait_ends(self):
+        scenario("lead-install", r"""
+await begin();
+chats = {one: lead()};
+const jobs = path.join(opsDir, '../run-and-wake/log.jsonl');
+fs.mkdirSync(path.dirname(jobs), {recursive: true});
+const start = {job: 'j1', event: 'start', thread: 'one', pid: process.pid};
+writeJsonl(jobs, [start]);
+same(await who(300), [], 'the job runs');
+writeJsonl(jobs, [{...start, thread: 'another'}]);
+same(await who(310), ['one'], 'a job of another thread');
+chats = {two: lead()};
+writeJsonl(jobs, [{...start, thread: 'two'}, {job: 'j1', event: 'end', exit: 0}]);
+same(await who(320), ['two'], 'the job has ended');
+chats = {three: lead()};
+writeJsonl(jobs, [{...start, thread: 'three', pid: 2 ** 22 + 1}]);
+same(await who(330), ['three'], 'its process is gone, and no end was written');
+""")
+
+    def test_a_lead_with_a_timer_for_its_report_is_not_reminded(self):
+        scenario("lead-timer", r"""
+await begin();
+chats = {one: lead()};
+more = {tasks: [{thread: 'one'}]};
+same(await who(300), [], 'the timer is set');
+more = {tasks: [{thread: 'one', enabled: false}]};
+same(await who(310), ['one'], 'the timer has fired and is off');
+""")
+
+    def test_a_lead_that_sets_an_alarm_after_the_reminder_is_all_the_coordinator_never_hears_of(self):
+        scenario("lead-reminded", r"""
+await begin();
+chats = {one: lead()};
+same(await who(40), [], '41 minutes after the stop');
+const [[thread, text], ...others] = await look(50);
+same([thread, others], ['one', []], '51 minutes after the stop');
+if (!/nothing will wake you.*set an alarm.*settle this thread/s.test(text)) fail(text);
+same(leadRows(), [['reminded', 'one', true]], 'its row');
+chats.one.turns.push(text);
+more = {tasks: [{thread: 'one'}]};
+for (const m of [60, 100, 400]) same(await who(m), [], `with its alarm, at ${m}`);
+""")
+
+    def test_a_lead_that_sets_none_gives_the_coordinator_one_line_until_a_new_message(self):
+        scenario("lead-told", r"""
+await begin();
+chats = {one: lead(), two: lead()};
+const reminders = await look(50);
+same(reminders.map(([t]) => t), ['one', 'two'], 'one reminder each');
+for (const [t, text] of reminders) chats[t].turns.push(text);
+same(await who(94), [], '44 minutes after the reminder');
+const [[thread, text], ...others] = await look(95);
+same([thread, others, text.match(/lead (one|two) "Title/g)], ['coord-thread', [], ['lead one "Title', 'lead two "Title']], 'one message, one line for each');
+same(leadRows().slice(2), [['told-coordinator', 'one', true], ['told-coordinator', 'two', true]], 'their rows');
+for (const m of [105, 200, 2000]) same(await who(m), [], `silence at ${m}`);
+chats.one.turns.push('Go on.');
+same(await who(2010), ['one'], 'a new message starts afresh');
+""")
+
+    def test_a_lead_that_closed_its_chat_is_told_to_nobody(self):
+        scenario("lead-settled", r"""
+await begin();
+chats = {one: lead({payload: {settledAt: at(5)}}), open: lead()};
+same(await who(300), ['open'], 'only the open one');
+""")
+
+
+class Who(unittest.TestCase):
+    def test_nobody_else_is_ever_reminded(self):
+        scenario("lead-others", r"""
+await begin();
+const first = (text) => ({turns: [text]});
+chats = {
+  owner: first('Can you look at this?'), quotes: first('What does "Seat: Lead" mean?'), builder: first('Seat: Builder (model x). Build.'), coordinator: first('Seat: Coordinator'),
+  helper: lead({payload: {lineage: {relationshipToParent: 'subagent'}}}), moved: lead({payload: {handoff: {state: 'departed'}}}),
+  pinned: lead({payload: {pinnedAt: at(1)}}), snoozed: lead({payload: {snoozedUntil: at(5000)}}), working: lead({turns: [LEAD, ['Go on.', 'running']]}), held: lead(),
+  woken: lead({payload: {snoozedUntil: at(100)}}), small: first('Seat: lead'), comma: first('Seat: Lead, model x'), bare: first('SEAT: LEAD\nGo.'),
+};
+const note = path.join(scratchHome, '.local/share/coordinator-workspace/STATE.md');
+fs.mkdirSync(path.dirname(note), {recursive: true});
+fs.writeFileSync(note, '- **Owner-held:** `held`\n');
+// `working` is silent for hours by the clock of the store, which is another check's business.
+process.env.STEWARD_WATCHDOG_THREADS = '0';
+same((await who(300)).sort(), ['bare', 'comma', 'small', 'woken'], 'the leads with nothing to wake them, however the first line is written');
+fs.rmSync(note);
+same(await who(310), ['held'], 'no longer held');
+""")
+
+    def test_leads_that_were_open_before_the_first_scan_are_left_alone(self):
+        scenario("lead-first-scan", r"""
+fs.mkdirSync(opsDir, {recursive: true});
+const file = path.join(opsDir, 'watchdog-alerted.json');
+fs.writeFileSync(file, JSON.stringify({quiet: {old: {key: 'm|60', msgId: 'm', verdict: 'handoff'}}, quietTries: {old: {key: 'm|60', msgId: 'm', n: 1, attempts: 1, retryAfter: 1}}}));
+chats = {old: lead()};
+same(await who(1), [], 'the first scan, after the stop');
+same(Object.keys(JSON.parse(fs.readFileSync(file, 'utf8'))).filter((k) => k.startsWith('quiet')), [], 'what the old check saved is dropped');
+same(await who(300), [], 'a stop from before');
+""")
+
+
+class Alarms(unittest.TestCase):
+    def test_each_kind_of_alarm_silences_and_a_spent_one_does_not(self):
+        scenario("lead-alarms", r"""
+await begin();
+process.env.STEWARD_WATCHDOG_THREADS = '0'; // the helpers below are silent for hours, which is that check's business
+const pr = (watch, state) => ({payload: {pullRequests: [{number: 1, snapshot: state === undefined ? null : {state}, watch}]}});
+const working = (sender) => ({turns: [['Build.', 'running']], sender});
+const woken = {'watched-pr': pr({until: 'merged'}, 'open'), 'new-pr': pr({until: 'merged'}), card: {}, review: {}, helper: {}, launched: {}, native: {}};
+const asleep = {'unwatched-pr': pr(undefined, 'open'), 'merged-pr': pr({until: 'merged'}, 'merged'), 'answered-card': {}, 'other-card': {}, 'ended-helper': {}, 'reused-helper': {}, 'ended-launch': {}, 'lost-native': {}};
+chats = {
+  ...Object.fromEntries(Object.entries({...woken, ...asleep}).map(([id, over]) => [id, lead(over)])),
+  h1: working(), h2: {turns: ['Build.']}, h3: working('launched'), h4: {turns: ['Build.', ['More.', 'running']], sender: 'ended-launch'},
+};
+more = {
+  workflowRuns: [{input: {replyThreadId: 'card'}}, {input: {notifyThreadId: 'review'}}, {input: {replyThreadId: 'answered-card'}, ended: true}, {input: {replyThreadId: 'h1', decision: 'other-card'}}],
+  subagents: [['helper', 'h1'], ['ended-helper', 'h1', 'completed'], ['reused-helper', 'h2'], ['native', null, 'running', 0], ['lost-native', null, 'running', 200]].map(([thread, child, status = 'running', ago = 1]) => ({id: `s-${thread}`, thread, child, status, ago})),
+};
+same((await who(44.5)).sort(), Object.keys(asleep).sort(), 'the leads that nothing will wake');
+""")
+
+
+    def test_the_query_reads_a_store_that_t3_wrote(self):
+        """The tables, the runs and the background commands are T3's own (scripts/make-t3-thread-db.py)."""
+        scenario("lead-t3-made", r"""
+const {WILL_WAKE_SQL} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
+const sql = `SELECT t.title, ${WILL_WAKE_SQL(at(0), at(-45))} AS wakes FROM orchestration_v2_projection_threads t ORDER BY t.title;`;
+const rows = JSON.parse(execFileSync('sqlite3', ['-readonly', '-json', t3MadeDb(), sql], {encoding: 'utf8'}));
+same(rows.map((r) => [r.title, r.wakes]), [['background', 1], ['background-done', 0], ['done', 0], ['running', 1], ['second-session', 1]], 'which of its threads T3 will wake');
+""")
+
+
+class Rule(unittest.TestCase):
+    def test_who_is_reminded_and_who_is_told_at_each_minute(self):
+        run_harness("lead-rule", r"""
+const {dueLeads} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
+const MIN = 60_000, at = (m) => new Date(m * MIN).toISOString();
+const row = (over = {}) => ({thread_id: 'one', title: 'One', stop: at(1), ended: at(10), excused: 0, ...over});
+const due = (now, mark, over, since = 0) => { const d = dueLeads([row(over)], mark ? {one: mark} : {}, since * MIN, now * MIN); return [d.remind.length, d.tell.length]; };
+const mark = (remindedAt, over = {}) => ({stop: at(1), remindedAt: remindedAt * MIN, told: false, ...over});
+for (const [what, got, expected] of [
+  ['44 minutes after the stop', due(54), [0, 0]], ['45 minutes after it', due(55), [1, 0]], ['with an alarm', due(55, undefined, {excused: 1}), [0, 0]],
+  ['a stop before the first scan', due(55, undefined, {}, 10), [0, 0]], ['no run has ended', due(55, undefined, {ended: null}), [0, 0]],
+  ['44 minutes after a reminder that started no turn', due(99, mark(55)), [0, 0]], ['45 minutes after it', due(100, mark(55)), [0, 1]],
+  ['44 minutes after the turn of the reminder', due(104, mark(55), {ended: at(60)}), [0, 0]], ['45 minutes after it', due(105, mark(55), {ended: at(60)}), [0, 1]],
+  ['told', due(5000, mark(55, {told: true})), [0, 0]], ['44 minutes after the next stop', due(244, mark(55, {told: true}), {stop: at(190), ended: at(200)}), [0, 0]],
+  ['45 minutes after it', due(245, mark(55, {told: true}), {stop: at(190), ended: at(200)}), [1, 0]],
+]) same(got, expected, what);
+const marks = {one: mark(1), closed: mark(1)};
+dueLeads([row()], marks, 0, 0);
+same(Object.keys(marks), ['one'], 'a chat that is not open any more is forgotten');
+console.log(JSON.stringify({ok: true}));
+""")
+
+
+class Failures(unittest.TestCase):
+    def test_a_query_that_fails_reminds_nobody_and_is_told_once(self):
+        scenario("lead-query", r"""
+await begin();
+chats = {one: lead()};
+lost = true;
+const before = JSON.parse(fs.readFileSync(path.join(opsDir, 'watchdog-alerted.json'), 'utf8')).leadsSince;
+const sent = await look(300);
+same([sent.length, sent[0][0], sent[0][1].includes('cannot read which leads have an alarm')], [1, 'coord-thread', true], 'told as a check that does not work');
+same(await who(310), [], 'once');
+same(JSON.parse(fs.readFileSync(path.join(opsDir, 'watchdog-alerted.json'), 'utf8')).leadsSince, before, 'and nothing changed');
+lost = false;
+same(await who(320), ['one'], 'it works again');
+""")
+
+    def test_a_reminder_that_was_not_sent_is_sent_at_the_next_scan_and_one_that_arrived_is_not_sent_twice(self):
+        scenario("lead-unsent", r"""
+process.env.ASK_OWNER_T3_DB = t3DbFile;
+await begin();
+chats = {one: lead()};
+setSendMode('fail');
+const [[, text]] = await look(50);
+same(leadRows(), [], 'not sent, so no row');
+setSendMode('ok');
+same((await look(60)).map(([t, again]) => [t, again === text]), [['one', true]], 'the same text again');
+// The state file loses the mark, as when an overlapping scan writes over it. T3's record still has the message.
+const file = path.join(opsDir, 'watchdog-alerted.json');
+fs.writeFileSync(file, JSON.stringify({...JSON.parse(fs.readFileSync(file, 'utf8')), leads: {}}));
+chats.one.turns.push(text);
+same(await who(110), [], 'it is there already');
+""")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -460,3 +460,9 @@ bin/herdr-jump
 {{ if eq .profile "personal" -}}
 .local/user_scripts/t3_pin_check.py
 {{ end -}}
+
+# Retired 2026-12-24: the model that guessed whether a silent thread is stuck. The watchdog looks for an alarm instead. Prune once every personal machine has applied.
+{{ if eq .profile "personal" -}}
+.local/share/agent-harness/agent_check/usecases/quiet.py
+.local/share/agent-harness/agent_check/gold/quiet-threads.jsonl
+{{ end -}}
