@@ -7,7 +7,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as timers from "node:timers/promises";
 import { createHash } from "node:crypto";
-import { harnessOfInstance, isLeadJob, loadSeatModels, modelOf } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
+import { effortOptionOf, harnessOfInstance, isLeadJob, loadSeatModels, modelOf, withEffort } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
+import type { SeatModel } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import { runCommand as runIntentCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import { appendWorkflowRow, makeAskOwner, readThreadId, sendToThread, setThreadModel } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
@@ -499,6 +500,16 @@ const ARCHIVED_RULE =
   "Ask GitHub on every run which repositories are archived: `gh repo list OWNER --limit 1000 --json nameWithOwner,isArchived`. " +
   "With `gh search`, pass `--archived=false` only in a search for open items. The scripts you kept from earlier days must do the same.";
 
+// The jobs that run as a lead take the lead row for their model and rights, but are nobody's lead: they start on high whatever effort the row has, and the label in their brief says so.
+// An app without an effort option keeps its row.
+function onHigh(row: SeatModel): SeatModel {
+  const option = effortOptionOf(harnessOfInstance(row.instanceId));
+  if (!option) return row;
+  const was = row.options.find((o) => o.id === option)?.value;
+  const words = row.label.split(" ").map((word) => (word === was ? "high" : word));
+  return { ...withEffort(row, "high"), label: (words.includes("high") ? words : [...words, "high"]).join(" ") };
+}
+
 const STEWARDS: StewardSpec[] = [
   {
     name: "steward-token-efficiency",
@@ -835,7 +846,7 @@ for (const spec of STEWARDS) {
         { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String, scoutJson: Schema.String, label: Schema.String, threadId: Schema.String, monday: Schema.Boolean }) },
         Effect.gen(function* () {
           try {
-            const seatEntry = loadSeatModels()[seat];
+            const seatEntry = seat === "lead" ? onHigh(loadSeatModels().lead) : loadSeatModels().scout;
             // The check that keeps a job read-only (hooks/caller_limits.py) runs in these two apps only.
             if (seat === "scout" && !["claude", "antigravity"].includes(harnessOfInstance(seatEntry.instanceId) ?? "")) {
               throw new Error(`the model row for read-only jobs (scout) points to ${seatEntry.instanceId}, where nothing keeps a read-only job read-only: use a Claude or Antigravity instance`);
