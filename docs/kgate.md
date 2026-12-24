@@ -90,14 +90,12 @@ On the personal profile `kgate` takes any git repository. Two questions decide w
   |---|---|
   | `go.mod` | Go, the version of its `toolchain` or `go` line |
   | `pom.xml` | Java 21, or the newer one it names, and Maven 3 |
-  | `build.gradle`, `settings.gradle` (also `.kts`), `gradlew` | A Java that Gradle runs on: 21, an older one when the project's wrapper is older than Gradle 8.5, or the one that `gradle-daemon-jvm.properties` names. Gradle itself, when the build has no wrapper of its own or `gradle` was typed. Every other Java that the build asks for is downloaded by Gradle, see below |
+  | `build.gradle`, `settings.gradle` (also `.kts`), `gradlew` | Nothing: which Java and which Gradle a build needs is in its code. The first line says so and names what to type, `--with java@temurin-21`. For a build with two Javas type `--with` twice; Gradle runs on the first and finds the others in `/usr/lib/jvm` |
   | `Gemfile` | Ruby, the version of `.ruby-version` or its `ruby` line, else the newest |
   | `uv.lock`, or a `pyproject.toml` that uses uv | uv |
   | `.nvmrc`, `.node-version`, `package.json` | Node, when the image's version does not fit: the newest one that does, by the rules of npm's own semver |
 
   The first line of output says what is fetched and which file asked for it. The line `languages` of the job then has the version that was installed (`go@1.23` became `go@1.23.12`), and so has the job log. A project file that is a link, or that Git ignores, is not read.
-
-  **A Gradle build's own Javas.** kgate does not read which Java a build asks for. It switches on Gradle's own download, the plugin `org.gradle.toolchains:foojay-resolver` in version 1.0.0, through a start script in a Gradle home that only this job has; no file of the project changes. A build that has such a plugin keeps its own. Gradle before 7.6 cannot do this, and a job with secrets does not get it: the first line then says so and names the `--with` to type, such as `--with java@temurin-11 --with java@temurin-17`. Gradle runs on the first and finds the others in `/usr/lib/jvm`.
 
   `--with java@17` (may be repeated) adds a language or takes the place of what a file names. It works with any image on the homelab. A command such as `gradle` whose language no file names is refused at once, with the `--with` that fetches it. mise reads none of the project's own settings.
   A failed fetch ends the job as 69 before its command, and the message has the command to type next.

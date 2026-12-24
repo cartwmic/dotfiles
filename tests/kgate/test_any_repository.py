@@ -458,45 +458,21 @@ class Any(T.Black):
         done, rec = self.run_job("--", "true")
         self.assertRegex(rec["reason"], "could not be fetched: .no version of node fits 77.* With the newest version: kgate --with node -- true$")
 
-    def test_gradle_downloads_the_javas_of_its_build_through_its_own_start_settings(self):
+    def test_a_gradle_project_gets_the_words_to_type_and_no_guess(self):
         (self.repo / "kgate.toml").unlink()
         self.with_mise('echo "{}"\n')
-        (self.repo / "gradle/wrapper").mkdir(parents=True)
         (self.repo / "gradlew").write_text("")
-        (self.repo / "build.gradle").write_text("")
-        wrapper = self.repo / "gradle/wrapper/gradle-wrapper.properties"
-        show = ("--", "sh", "-c", 'echo "HOME-OF-GRADLE $GRADLE_USER_HOME"; cat "$GRADLE_USER_HOME/init.d/"*; git status --porcelain')
-        wrapper.write_text("distributionUrl=https\\://services.gradle.org/distributions/gradle-8.14.2-bin.zip\n")
-        before = T.git(self.repo, "status", "--porcelain")
-        done, rec = self.run_job(*show)
-        self.assertIn("fetches java@temurin-21 (to run Gradle 8.14), and Gradle downloads any other Java that the build asks for;", self.said(done))
-        self.assertIn('classpath "org.gradle.toolchains:foojay-resolver:1.0.0"', done.stdout)
-        self.assertRegex(done.stdout, r"HOME-OF-GRADLE \S*%s\S*/gradle-home\n" % re.escape(rec["id"]))   # of this job alone
-        self.assertEqual(T.git(self.repo, "status", "--porcelain"), before)
-
-        wrapper.write_text("distributionUrl=https\\://services.gradle.org/distributions/gradle-7.2-bin.zip\n")   # too old for it: said, with words that work
-        done, _ = self.run_job(*show)
+        done, rec = self.run_job("--", "true")
         said = self.said(done)
-        self.assertIn("no other java, as Gradle 7.2 cannot download one", said)
-        self.assertIn("HOME-OF-GRADLE \n", done.stdout)
-        advice = re.search(r"\(for 17: (.*?)\)", said)[1]
-        done, rec = self.run_job(*shlex.split(advice), *show, env={"KGATE_JVM_DIR": str(self.tmp / "jvm")})
-        self.assertEqual(rec["languages"], ["java@temurin-11", "java@temurin-17"], done.stdout)
-        done, _ = self.run_job("--with", "gradle@6.9", "--", "gradle", "test")
-        self.assertIn("no other java, as Gradle 6.9 cannot download one", self.said(done))
-
-    def test_a_job_with_secrets_does_not_get_gradles_download_plugin(self):
-        job = K.Job.__new__(K.Job)
-        job.o, job.root, job.sent = K.parse_args(["--", "./gradlew", "test"]), str(self.repo), None
-        job.rec = {"standard": True}
-        (self.repo / "gradlew").write_text("")
-        here = os.getcwd()
-        self.addCleanup(os.chdir, here)
-        os.chdir(self.repo)
-        for secrets, want in (({}, True), ({"X": "op://a/b/c"}, False)):
-            job.choose_languages(K.STANDARD["image"], secrets)
-            self.assertEqual(job.gradle_downloads, want)
-            self.assertEqual(any("Gradle downloads none in a job with secrets (for 17: --with java@temurin-21 --with java@temurin-17)" in f for f in job.fetches), not want, job.fetches)
+        self.assertIn("no java, as the one a Gradle build needs is not worked out", said)
+        self.assertFalse(rec.get("languages"), done.stdout)
+        advice = re.search(r"\((--with .*?) fetches that one\)", said)[1]
+        done, rec = self.run_job(*shlex.split(advice), "--", "true")
+        self.assertEqual(rec["languages"], ["java@temurin-21"], done.stdout)
+        self.assertNotIn("not worked out", done.stdout)
+        done, rec = self.run_job("--", "gradle", "test")   # refused, with both that it needs
+        self.assertEqual((done.returncode, rec["ran"]), (69, False), done.stdout)
+        self.assertIn("kgate --with java --with gradle -- gradle test", rec["reason"])
 
     def test_a_command_whose_language_nothing_names_is_refused_with_one_that_fetches_it(self):
         (self.repo / "kgate.toml").unlink()
@@ -716,35 +692,13 @@ class Languages(unittest.TestCase):
                 ({"go__mod": "module x\n\ngo 1.24.0\n"}, [("go", "1.24.0")]), ({"go__mod": "go 1.24\ntoolchain go1.25.1\n"}, [("go", "1.25.1")]), ({"go__mod": "module x\n"}, [("go", "latest")]),
                 ({"pom__xml": "<project/>"}, [("java", "temurin-21"), ("maven", "3")]), ({"pom__xml": "<maven.compiler.release>8</maven.compiler.release>"}, [("java", "temurin-21"), ("maven", "3")]),
                 ({"pom__xml": "<java.version>25</java.version>"}, [("java", "temurin-25"), ("maven", "3")]),
-                ({"build__gradle": ""}, [("java", "temurin-21"), ("gradle", "latest")]), ({"settings__gradle__kts": "", "gradlew": ""}, [("java", "temurin-21")]), ({"build__gradle": "", "pom__xml": ""}, [("java", "temurin-21"), ("maven", "3"), ("gradle", "latest")]),
+                ({"build__gradle": ""}, [("java", None)]), ({"settings__gradle__kts": "", "gradlew": ""}, [("java", None)]), ({"build__gradle": "", "pom__xml": ""}, [("java", "temurin-21"), ("maven", "3")]),
                 ({"Gemfile": "source 'x'\n"}, [("ruby", "latest")]), ({"Gemfile": "ruby '3.3.1'\n"}, [("ruby", "3.3.1")]), ({"Gemfile": "ruby '~> 3.2'\n", "__ruby-version": "ruby-3.4.2\n"}, [("ruby", "3.4.2")]),
                 ({"uv__lock": ""}, [("uv", "latest")]), ({"pyproject__toml": "[tool.uv]\n"}, [("uv", "latest")]), ({"pyproject__toml": "[tool.black]\n"}, []), ({"Cargo__toml": ""}, []),
                 ({"package__json": '{"engines": {"node": ">= 22"}}'}, [("node", ">= 22")]), ({"package__json": '{"engines": {"node": ">=22"}}', "__nvmrc": "v20\n"}, [("node", "v20"), ("node", ">=22")]),
                 ({"__nvmrc": "\n22 # LTS\n"}, [("node", "22")]), ({"__nvmrc": "22; not a version\n"}, [("node", None)]), ({"__nvmrc": "lts/jod\n"}, [("node", None)]), ({"__nvmrc": "lts/jod\n", "package__json": '{"engines": {"node": "22"}}'}, [("node", "22")]), ({"package__json": '{"engines": {"node": "*"}}'}, [("node", "*")]),
                 ({"package__json": "{}"}, []), ({"package__json": "[1]"}, []), ({"package__json": "not json 1"}, [])):
             self.assertEqual(self.found(**files), want, files)
-
-    def test_gradle_gets_a_java_that_it_runs_on(self):
-        folder = Path(self.root, "g")
-        def build(at, version=None, daemon=None):
-            (folder / at / "gradle/wrapper").mkdir(parents=True, exist_ok=True)
-            (folder / at / "settings.gradle").write_text("")
-            if version:
-                (folder / at / "gradlew").write_text("")
-                (folder / at / "gradle/wrapper/gradle-wrapper.properties").write_text("distributionUrl=https\\://services.gradle.org/distributions/gradle-%s-bin.zip\n" % version)
-            if daemon:
-                (folder / at / "gradle/gradle-daemon-jvm.properties").write_text("#generated\ntoolchainVersion=%d\n" % daemon)
-        found = lambda at=".", program="sh": [f[1] for f in K.project_languages(str(folder / at), str(folder), program=program)]
-        for i, (version, daemon, want) in enumerate((("9.1.0", None, 21), ("8.5", None, 21), ("8.4", None, 17), ("7.2", None, 11), ("4.10.2", None, 8), ("1.12", None, 8), ("8.10", 17, 17), ("9.1.0", 25, 25))):
-            build(str(i), version, daemon)
-            self.assertEqual(found(str(i)), ["temurin-%d" % want], version)
-        build(".", "7.2")
-        build("examples")   # a build of its own below: not the wrapper above it, unless that one is typed
-        self.assertEqual((found("examples"), found("examples", "gradle"), found("examples", "../gradlew")), (["temurin-21", "latest"], ["temurin-21", "latest"], ["temurin-11"]))
-        self.assertEqual((found(".", "./gradlew"), found(".", "gradle")), (["temurin-11"], ["temurin-21", "latest"]))
-        (folder / "pom.xml").write_text("<project/>")   # beside a Maven build: each has its Java, and the typed one's comes first
-        for program, want in (("./gradlew", ["temurin-11", "temurin-21", "3"]), ("mvn", ["temurin-21", "temurin-11", "3"]), ("sh", ["temurin-21", "temurin-11", "3"]), ("gradle", ["temurin-21", "3", "latest"])):
-            self.assertEqual(found(".", program), want, program)
 
     def test_the_file_nearest_to_the_command_counts_and_none_above_the_repository(self):
         inner = Path(self.root, "repo/sub")
