@@ -446,11 +446,27 @@ class Any(T.Black):
             self.assertEqual(rec["languages"], ["node@" + want] if want else [], wish)
         (self.repo / "package.json").unlink()
         (self.repo / ".nvmrc").write_text("22 or 23\n")
+        (self.repo / "package.json").write_text('{"engines": {"node": "22.5.0"}}')
+        done, rec = self.run_job("--", "true")
+        self.assertIn("node: 22 or 23 is not understood, so 22.5.0 counts.", done.stdout)
+        self.assertEqual(rec["languages"], ["node@22.5.0"])
+        self.assertEqual(self.said(done).count("node"), 1)
+        (self.repo / "package.json").unlink()
         done, _ = self.run_job("--", "true")
         self.assertIn("]: node: 22 or 23 is not understood, so the image's runs. This fetches another: --with node@22\n", done.stdout)
         (self.repo / ".nvmrc").write_text("77\n")
         done, rec = self.run_job("--", "true")
         self.assertRegex(rec["reason"], "could not be fetched: .no version of node fits 77.* With the newest version: kgate --with node -- true$")
+
+    def test_the_advice_for_a_java_that_cannot_be_read_keeps_the_one_gradle_runs_on(self):
+        (self.repo / "kgate.toml").unlink()
+        self.with_mise('echo "{}"\n')
+        (self.repo / "gradlew").write_text("")
+        (self.repo / "build.gradle.kts").write_text("kotlin { jvmToolchain(Versions.JDK) }")
+        said = self.said(self.run_job("--", "true")[0])
+        advice = re.search(r"\(for 17: (.*?)\)", said)[1]
+        done, rec = self.run_job(*shlex.split(advice), "--", "true", env={"KGATE_JVM_DIR": str(self.tmp / "jvm")})
+        self.assertEqual(rec["languages"], ["java@temurin-21", "java@temurin-17"], done.stdout)
 
     def test_a_command_whose_language_nothing_names_is_refused_with_one_that_fetches_it(self):
         (self.repo / "kgate.toml").unlink()
@@ -613,6 +629,12 @@ class Test(unittest.TestCase):
             _, _, one, _, settings = K.test_plan(typed)
             self.assertEqual((one, settings), (here, True), (typed, ours))
 
+    def test_a_test_file_that_git_ignores_does_not_count(self):
+        (self.repo / ".gitignore").write_text("venv\n")
+        (self.repo / "venv").mkdir()
+        (self.repo / "venv/a.test.js").write_text('import test from "node:test"')
+        self.assertEqual(K.test_plan(["."])[1][:3], ["python3", "-m", "unittest"])
+
     def told(self, typed):
         with self.assertRaises(K.Refused) as got:
             K.test_plan([typed])
@@ -674,8 +696,8 @@ class Languages(unittest.TestCase):
                 ({"build__gradle__kts": "java { toolchain { languageVersion = JavaLanguageVersion.of(17) } }", "gradlew": ""}, [("java", "temurin-17")]), ({"build__gradle__kts": "kotlin { jvmToolchain(8) }", "gradlew": ""}, [("java", "temurin-21"), ("java", "temurin-8")]),
                 ({"Gemfile": "source 'x'\n"}, [("ruby", "latest")]), ({"Gemfile": "ruby '3.3.1'\n"}, [("ruby", "3.3.1")]), ({"Gemfile": "ruby '~> 3.2'\n", "__ruby-version": "ruby-3.4.2\n"}, [("ruby", "3.4.2")]),
                 ({"uv__lock": ""}, [("uv", "latest")]), ({"pyproject__toml": "[tool.uv]\n"}, [("uv", "latest")]), ({"pyproject__toml": "[tool.black]\n"}, []), ({"Cargo__toml": ""}, []),
-                ({"package__json": '{"engines": {"node": ">= 22"}}'}, [("node", ">= 22")]), ({"package__json": '{"engines": {"node": ">=22"}}', "__nvmrc": "v20\n"}, [("node", "v20")]),
-                ({"__nvmrc": "\n22 # LTS\n"}, [("node", "22")]), ({"__nvmrc": "22; not a version\n"}, [("node", None)]), ({"__nvmrc": "lts/jod\n"}, [("node", None)]), ({"__nvmrc": "lts/jod\n", "package__json": '{"engines": {"node": "22"}}'}, [("node", "22")]), ({"package__json": '{"engines": {"node": "*"}}'}, [("node", "*")]),
+                ({"package__json": '{"engines": {"node": ">= 22"}}'}, [("node", ">= 22")]), ({"package__json": '{"engines": {"node": ">=22"}}', "__nvmrc": "v20\n"}, [("node", "v20"), ("node", ">=22")]),
+                ({"__nvmrc": "\n22 # LTS\n"}, [("node", "22")]), ({"__nvmrc": "22; not a version\n"}, [("node", None)]), ({"__nvmrc": "lts/jod\n"}, [("node", None)]), ({"__nvmrc": "lts/jod\n", "package__json": '{"engines": {"node": "22"}}'}, [("node", "22")]), ({"build__gradle": "a(JavaLanguageVersion.of(\n  11\n)); b(JavaLanguageVersion.of(17)); c(JavaLanguageVersion.of(21))"}, [("java", "temurin-21"), ("java", "temurin-17"), ("java", "temurin-11"), ("gradle", "latest")]), ({"package__json": '{"engines": {"node": "*"}}'}, [("node", "*")]),
                 ({"package__json": "{}"}, []), ({"package__json": "[1]"}, []), ({"package__json": "not json 1"}, [])):
             self.assertEqual(self.found(**files), want, files)
 
@@ -716,8 +738,8 @@ class Languages(unittest.TestCase):
         (folder / "g").mkdir(parents=True)
         (folder / "pom.xml").write_text("<project/>")
         (folder / "g/build.gradle").write_text("languageVersion = JavaLanguageVersion.of(17)")
-        self.assertEqual([f[1] for f in K.project_languages(str(folder / "g"), str(folder)) if f[0] == "java"], ["temurin-17", "temurin-21"])
-        self.assertEqual([f[1] for f in K.project_languages(str(folder), str(folder)) if f[0] == "java"], ["temurin-21"])
+        self.assertEqual([f[1] for f in K.project_languages(str(folder / "g"), str(folder))], ["temurin-17", "temurin-21", "3", "latest"])   # Java for Gradle, Java for Maven, Maven, Gradle
+        self.assertEqual([f[1] for f in K.project_languages(str(folder), str(folder))], ["temurin-21", "3"])
 
     def test_the_file_nearest_to_the_command_counts_and_none_above_the_repository(self):
         inner = Path(self.root, "repo/sub")

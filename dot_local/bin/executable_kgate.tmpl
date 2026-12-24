@@ -810,8 +810,7 @@ def project_languages(cwd, root, sent=None):
         found.append(("ruby", named or first(r"^\s*ruby +[\"'](\d+(?:\.\d+)*)[\"']", read_text(at("Gemfile"))) or "latest", "Gemfile"))
     if here("uv.lock") or re.search(r"^\[tool\.uv\b|\buv_build\b|\btox-uv\b", read_text(at("pyproject.toml")) if here("pyproject.toml") else "", re.M):
         found.append(("uv", "latest", "uv.lock" if here("uv.lock") else "pyproject.toml"))
-    wish = node_wish(cwd, root, sent)
-    return found + ([("node", *wish)] if wish else [])
+    return found + [("node", *wish) for wish in node_wish(cwd, root, sent)]
 
 
 def gradle_languages(cwd, root, found, sent=None):
@@ -830,11 +829,11 @@ def gradle_languages(cwd, root, found, sent=None):
             text = project_text(os.path.join(base, name), root, sent)
             for key, java in re.findall(r"^[ \t]*(?:[\w.]+[ \t]+)*([\w.-]+)[ \t]*(?::[ \t]*\w+[ \t]*)?=[ \t]*[\"']?(?:1\.)?(\d\d?)[\"']?[ \t]*$", text, re.M):
                 values.setdefault(plain(key), (int(java), name))
-            for words in re.findall(r"(?:JavaLanguageVersion\.of|jvmToolchain)\(([^\n]*)|^toolchainVersion=(.*)", text, re.M):
-                java = re.match(r"\s*[\"']?(\d+)", "".join(words))
+            for words in re.findall(r"(?:JavaLanguageVersion\.of|jvmToolchain)\(((?:[^()]|\((?:[^()]|\([^()]*\))*\))*)\)|^toolchainVersion=(.*)", text, re.M):   # up to the call's own closing bracket
+                java = re.fullmatch(r"\s*[\"']?(\d+)[\"']?\s*", "".join(words))
                 if java:
                     named.setdefault(int(java[1]), name)
-                elif not re.match(r"\s*\{?\s*$", "".join(words)):
+                elif "".join(words).strip():
                     calls.append((plain("".join(words)), name))
     other = None   # a file with a call whose name stands for nothing that is known
     for words, name in calls:
@@ -848,16 +847,17 @@ def gradle_languages(cwd, root, found, sent=None):
     maker = lambda java: ("temurin-%d" if java in (8, 11) or java >= 16 else "zulu-%d") % java   # Temurin has no 9, 10 and 12 to 15
     javas = [("java", maker(java), named.get(java, mark)) for java in [first, *sorted(set(named) - {first}, reverse=True)]]
     maven = next((f for f in found if f[0] == "java"), None)
+    nearer = not maven or len(nearest(cwd, root, mark)) > len(nearest(cwd, root, "pom.xml"))
     if maven:   # the command's build runs on the first: that of the nearer file
         rest = [java for java in javas if java[1] != maven[1]]
         found = [f for f in found if f != maven]
-        javas = javas + [maven] * (maven[1] not in [java[1] for java in javas]) if len(nearest(cwd, root, mark)) > len(nearest(cwd, root, "pom.xml")) else [maven] + rest
-    return javas + found + ([] if wrapper or maven else [("gradle", "latest", mark)]) + ([("java", None, other)] if other else [])
+        javas = javas + [maven] * (maven[1] not in [java[1] for java in javas]) if nearer else [maven] + rest
+    return javas + found + ([("gradle", "latest", mark)] if nearer and not wrapper else []) + ([("java", None, other)] if other else [])
 
 
 def node_wish(cwd, root, sent=None):
-    """(the Node versions the project allows, in its own words, the file that says so), or None. The first is None when those are no words for a version."""
-    unread = None
+    """[(the Node versions the project allows, in its own words, the file that says so)], the nearest file first. The words are None when no file has words for a version."""
+    wishes, unread = [], None
     for name in (".nvmrc", ".node-version", "package.json"):
         folder = nearest(cwd, root, name)
         text = project_text(os.path.join(folder, name), root, sent) if folder else ""
@@ -871,9 +871,10 @@ def node_wish(cwd, root, sent=None):
             text = next((line for line in (line.partition("#")[0].strip() for line in text.splitlines()) if line), "?")
         text = " ".join(str(text).split())
         if re.fullmatch(r"[*xX]|[\w. ^~<>=|*-]{0,99}\d[\w. ^~<>=|*-]{0,99}", text):   # nothing else is a version, and the first line shows it
-            return text, name
-        unread = unread or (name if text else None)
-    return (None, unread) if unread else None
+            wishes.append((text, name))
+        elif text:
+            unread = unread or name
+    return wishes or ([(None, unread)] if unread else [])
 
 
 # prints "there" when this node fits, "?" when the words are no range, else the newest of the given versions that fits, or "none". npm brings semver, which defines these words;
@@ -1813,9 +1814,13 @@ def home_is_closed(home, open_at, wait_s, try_s, connect=socket.create_connectio
 
 def fetch_languages(languages, node, mise, folder, env, as_user, out):
     """Download the pinned mise and let it fetch each tool@version as CMD's user: (the environment that has them, what was fetched). `node`: what a project file says of Node. mise reads no settings of the project."""
-    picked = pick_node(node, [], env, as_user) if node else "there"   # the image has one
-    if picked == "?":
-        out("kgate: node: %s is not understood, so the image's runs. This fetches another: --with node@22\n" % node)
+    picked = "there"   # the image has one
+    for i, words in enumerate(node):
+        picked = pick_node(words, [], env, as_user)
+        if picked != "?":
+            node = words
+            break
+        out("kgate: node: %s is not understood, so %s. This fetches another: --with node@22\n" % (words, "%s counts" % node[i + 1] if node[i + 1:] else "the image's runs"))
     if not languages and picked != "none":
         return {}, []
     with urllib.request.urlopen(mise["url"], timeout=60) as answer:
@@ -2695,7 +2700,7 @@ class Job:
     def __init__(self, opts):
         self.o = opts
         self.t0 = time.time()
-        self.languages, self.node, self.fetches = [], None, []   # choose_languages
+        self.languages, self.node, self.fetches = [], [], []   # choose_languages
         self.hold_s = 0.0   # seconds held by the cluster's kgate-hold quota (QuotaWait): part of wait_deadline(), beside brake_s
         self.behind_hold = False
         self.id = "kgate-%d-%d" % (self.t0, os.getpid())
@@ -2926,9 +2931,19 @@ class Job:
         asked = [w.partition("@")[::2] for w in self.o.languages]
         standard = STANDARD and image == STANDARD["image"] and self.rec.get("standard")
         found = [f for f in (project_languages(os.getcwd(), self.root, self.sent) if standard else []) if f[0] not in {tool for tool, _ in asked}]
-        self.node = next((wish for tool, wish, _ in found if tool == "node"), None)   # compared with the image's own in the job
+        self.node = [wish for tool, wish, _ in found if tool == "node" and wish]   # compared with the image's own in the job
         self.languages = ["%s@%s" % (tool, version or "latest") for tool, version in asked] + ["%s@%s" % f[:2] for f in found if f[0] != "node" and f[1]]
-        self.fetches = ["%s@%s (--with)" % (t, v or "latest") for t, v in asked] + ["no other java, as the one in %s is no plain number (--with java@temurin-17 fetches that one)" % f[2] if f[:2] == ("java", None) else "%s@%s (%s)" % f if f[0] != "node" else "node %s (%s) unless the image's fits" % f[1:] if f[1] else "no node, as %s is not understood (--with node@22 fetches that one)" % f[2] for f in found]
+        first = next((name for name in self.languages if name.startswith("java@")), "")
+        self.fetches = ["%s@%s (--with)" % (t, v or "latest") for t, v in asked]
+        for tool, version, name in found:
+            if version is None and tool == "java":   # --with takes the place of all that the files name, so the Java that Gradle runs on has to be there too
+                text = "no other java, as the one in %s is not in plain words (for 17: --with %s --with java@temurin-17)" % (name, first)
+            elif version is None:
+                text = "no node, as %s is not understood (--with node@22 fetches that one)" % name
+            else:
+                text = "node %s (%s) unless the image's fits" % (version, name) if tool == "node" else "%s@%s (%s)" % (tool, version, name)
+            if tool != "node" or not any(t.startswith(("node ", "no node")) for t in self.fetches):
+                self.fetches.append(text)
         lacking = self.lacking({name.partition("@")[0] for name in self.languages}) if standard else []
         if lacking:
             raise Unavailable("%s is not on the standard image, and no project file here names it. This fetches it: %s" % (self.o.command[0], self.again(*lacking)))
@@ -3937,6 +3952,9 @@ def test_plan(args):
             raise Refused("git cannot read the repository of %s, so nobody can tell whose code it is and its tests run nowhere: type `git -C %s status` to see why" % (asked, shlex.quote(folder)))
     if folder == path:
         python, js = test_files(path, PY_TEST), test_files(path, JS_TEST)
+        if root:   # a file that Git ignores does not reach the cluster
+            sent = {os.path.join(root, os.fsdecode(f)) for f in git(root, "ls-files", "-co", "--exclude-standard", "-z").split(b"\0") if f}
+            python, js = ([f for f in files if f in sent] for files in (python, js))
         if name:
             raise Refused("a test name needs its file: type `kgate test FILE NAME`")
         if python and js:
