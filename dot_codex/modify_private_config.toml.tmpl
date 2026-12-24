@@ -18,8 +18,6 @@
 # top-level `model_provider = "cliproxy"`. Off, or on any other profile, removes that line only when it equals "cliproxy"; a different
 # value stays. The provider block above is kept while either switch is on, since the default needs it.
 #
-# Container mode (docs/container-mode.md): the same block calls the in-cluster hub address and reads the key from the pod's file, as Claude Code does there.
-#
 # Tables Codex writes (both profiles): Codex appends a new table just before the file's last comment, and on the personal profile that
 # comment is the hub block's end marker, so the table lands inside the block. This script owns the block, so it rewrites the block in
 # place with only its own tables and moves every other table found in it (a [header] it does not write, with its keys, comments and
@@ -36,7 +34,6 @@
 
 set -eu
 
-{{ $container := includeTemplate "container" . | fromJson -}}
 {{ if or (eq (includeTemplate "t3_hub" .) "on") (eq (includeTemplate "hub" .) "on") -}}
 HUB_HOME='{{ .chezmoi.homeDir }}'
 {{- else -}}
@@ -68,22 +65,13 @@ stripped = re.sub(r"^\n+", "", stripped)
 HUB = """# chezmoi:cliproxy-hub:begin
 [model_providers.cliproxy]
 name = "CLIProxy hub"
-{{- if $container.enabled }}
-base_url = "{{ $container.cliproxyUrl }}/v1"
-{{- else }}
 base_url = "https://cliproxy.internal.cartwmic.com/v1"
-{{- end }}
 wire_api = "responses"
 supports_websockets = true
 
 [model_providers.cliproxy.auth]
-{{- if $container.enabled }}
-command = "cat"
-args = ["{{ $container.cliproxyKeyFile }}"]
-{{- else }}
 command = "%s/.local/user_scripts/op_read_cached.sh"
 args = ["op://developer/tb36gtnaocyezjk3dslomp64he/laptop-codex"]
-{{- end }}
 # chezmoi:cliproxy-hub:end
 """
 OWNED = set(re.findall(r"(?m)^\[.*\]$", HUB))
@@ -124,9 +112,9 @@ if not re.search(r"(?m)^\[hooks\.state", stripped):
 if HERE in stripped:
     pre, post = stripped.split(HERE, 1)
     home = os.environ.get("HUB_HOME", "")
-    stripped = "\n\n".join(p.strip("\n") for p in (pre, HUB.replace("%s", home) if home else "", post) if p.strip()) + "\n"
+    stripped = "\n\n".join(p.strip("\n") for p in (pre, HUB % home if home else "", post) if p.strip()) + "\n"
 elif os.environ.get("HUB_HOME"):
-    stripped = stripped.rstrip("\n") + ("\n\n" if stripped.strip() else "") + HUB.replace("%s", os.environ["HUB_HOME"])
+    stripped = stripped.rstrip("\n") + ("\n\n" if stripped.strip() else "") + HUB % os.environ["HUB_HOME"]
 
 sys.stdout.write(stripped)
 '

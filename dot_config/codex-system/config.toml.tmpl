@@ -1,0 +1,11 @@
+{{- /* The agent host's /etc/codex/config.toml: that folder is a link to this one in its image (docs/container-mode.md). Only there (.chezmoiignore), and empty while the agent host does not follow:
+chezmoi deletes a file that renders empty. Codex takes the hooks of this file as managed: it runs them with no trust step. The provider is in the same file, so there is no Codex without them. */ -}}
+{{- if eq (printf "%v" .agentHostSync.follow) "true" -}}
+{{- $container := includeTemplate "container" . | fromJson -}}
+# From the dotfiles: the model hub and the safety hooks of every machine (.chezmoitemplates/codex_hooks). The key is not here: Codex reads its file through the command below.
+{{ dict
+  "model_provider" "cliproxy"
+  "model_providers" (dict "cliproxy" (dict "name" "CLIProxy hub" "base_url" (printf "%s/v1" $container.cliproxyUrl) "wire_api" "responses" "supports_websockets" true
+    "auth" (dict "command" "cat" "args" (list $container.cliproxyKeyFile))))
+  "hooks" (includeTemplate "codex_hooks" . | fromJson) | toToml }}
+{{- end -}}

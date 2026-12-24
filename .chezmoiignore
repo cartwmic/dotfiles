@@ -75,9 +75,11 @@ scripts/
 {{- end }}
 !.claude/agents
 !.codex/AGENTS.md
-!.codex/config.toml
 !.codex/rules
+{{- if ne (includeTemplate "on_agent_host" .) "true" }}
+!.codex/config.toml
 !.codex/hooks.json
+{{- end }}
 # Retired staging tree: Termux is first-class via profile "termux"
 # (.termux/, bin/*-jump, .ssh). Keep the git `termux/` docs/helpers, but do
 # not deploy them to ~/termux on any profile.
@@ -742,13 +744,13 @@ Library/Preferences/pnpm/**
 # Run scripts: only the eight below run (the tools, the harness config, agent-kit, the gh wrapper, the two git settings a pod needs to push and commit, and the removal of the retired research install a pod from before its retirement still holds). A script nobody listed is left out, so a new one never reaches the pod unseen, and plain `chezmoi verify` has no always-pending run_after
 # script to fail on (c6). The list is computed, not written: every run_ script in the source root, minus these.
 {{- $keep := list "05_container_tools.sh" "20_apply_harness_config.sh" "47_install-gh-wrapper.sh" "64_retire_rust_lean_change_skill.sh" "65_agent_kit_install.sh" "76_git_credential_linux.sh" "69_retire_research_mise_install.sh" "77_git_identity_linux.sh" }}
-{{- /* Two more run only on the agent host itself (its T3 container, not a steward's pod). Codex and the trust of its hooks come with Codex's files, whose scripts need python: a fresh pod's first apply installs that.
+{{- /* Two more run only on the agent host itself (its T3 container, not a steward's pod). The second installs Codex.
      Nothing of Codex is there while the agent host does not follow this computer (agentHostSync.follow, docs/agent-host-sync.md). */}}
 {{- $agentHost := eq (includeTemplate "on_agent_host" .) "true" }}
 {{- $codex := and $agentHost (eq (printf "%v" .agentHostSync.follow) "true") }}
 {{- if $agentHost }}
 {{-   $keep = append $keep "95_agent_host_coordinator_thread_id.sh" }}
-{{-   if and $codex (lookPath "python3") }}{{ $keep = append $keep "96_container_codex_hook_trust.sh" }}{{ end }}
+{{-   if $codex }}{{ $keep = append $keep "96_container_codex.sh" }}{{ end }}
 {{- end }}
 {{- range $path := glob (joinPath .chezmoi.sourceDir "run_*") }}
 {{-   $name := regexReplaceAll "^run_(once_|onchange_)?(before_|after_)?" (base $path | trimSuffix ".tmpl") "" }}
@@ -789,12 +791,15 @@ Library/Preferences/pnpm/**
 # No sshd in the pod, and the jump-host aliases need local data the pod does not have.
 .ssh
 .ssh/**
-# Tools the container does not install: their config and the pins that install them. Only the agent host has Codex, from its second apply on (docs/container-mode.md, "Two applies").
-{{- if not (has "96_container_codex_hook_trust.sh" $keep) }}
+# Tools the container does not install: their config and the pins that install them. Only the agent host has Codex. Its provider and hooks are in codex-system,
+# so ~/.codex/config.toml and hooks.json are not ours there (above). The script of ~/.codex/AGENTS.md needs python, which a fresh pod's first apply installs.
+{{- if not (and $codex (lookPath "python3")) }}
 .codex
 .codex/**
 {{- end }}
-{{- if not $codex }}
+{{- if not $agentHost }}
+.config/codex-system
+.config/codex-system/**
 .config/mise/conf.d/agent-host-codex.toml
 {{- end }}
 .cursor
@@ -831,9 +836,11 @@ Library/Preferences/pnpm/**
 {{- else }}
 # Not container mode: the container-only files.
 .config/mise/conf.d/container.toml
+.config/codex-system
+.config/codex-system/**
 .config/mise/conf.d/agent-host-codex.toml
 05_container_tools.sh
-96_container_codex_hook_trust.sh
+96_container_codex.sh
 # The agent host pod's Coordinator thread id (container mode and STEWARD_HOSTNAME=agent-host only): omarchy keeps its own coordinator-thread-id file.
 95_agent_host_coordinator_thread_id.sh
 {{- end }}
