@@ -11,7 +11,7 @@
     "comment-sync-outage-n": { "historical": true, "suffix": "[0-9]+", "mover": "owner", "pageBacked": false },
     "repair-budget-": { "historical": true, "suffix": ".+", "mover": "owner", "pageBacked": false },
     "steward-flag": { "historical": true, "suffix": "", "mover": "owner", "pageBacked": false },
-    "watchdog-alert": { "suffix": "", "mover": "owner", "pageBacked": false },
+    "watchdog-alert": { "historical": true, "suffix": "", "mover": "owner", "pageBacked": false },
     "repair-stop-gaps-r": { "historical": true, "suffix": "[0-9]+", "mover": "agent", "pageBacked": false },
     "repair-stop-review-r": { "historical": true, "suffix": "[0-9]+", "mover": "agent", "pageBacked": false },
     "decision": { "suffix": "", "mover": "card", "pageBacked": false }

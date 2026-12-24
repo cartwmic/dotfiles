@@ -584,7 +584,7 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
             f"""\
             import unittest
             class T3WorkflowsTests(unittest.TestCase):
-                def test_watchdog_is_crash_aware_logs_every_scan_first_and_triages_only_on_candidates(self):
+                def test_watchdog_is_crash_aware_and_logs_every_scan_first(self):
                     {wf_body_crash}
                 def test_gate_other(self):
                     pass
