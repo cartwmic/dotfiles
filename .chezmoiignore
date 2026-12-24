@@ -174,6 +174,7 @@ bin/**
 # The check of public text in T3's own pull request and issue tools (it reuses vouch_adapter.py).
 .local/share/agent-harness/hooks/t3_text_gate.py
 .local/share/agent-harness/hooks/t3_text_leak.py
+.local/share/agent-harness/hooks/t3_text_header.py
 .pi/agent/extensions/t3-text-gate
 .pi/agent/extensions/t3-text-gate/**
 {{- end }}

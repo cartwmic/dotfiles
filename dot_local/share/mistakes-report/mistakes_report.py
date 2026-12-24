@@ -376,7 +376,7 @@ def render_page(m):
     def count(table, row, week):
         return "not measured" if m["totals"][table][week]["gap"] else "%d" % row[week]
 
-    out.append('<section><h2>1. Blocking review findings, by kind</h2><p class="small">From the review log. Reviews that run inside <code>land</code> are not in that log.</p><div class="wrap"><table><tr><th>Kind</th><th>This week</th><th>Last week</th><th>Two examples</th></tr>')
+    out.append('<section><h2>1. Blocking review findings, by kind</h2><p class="small">From the review log: only reviews that someone recorded there with <code>agent-traces review add</code>. The reviews that <code>change review</code> runs, and those that <code>land</code> ran before, are not in it, so a lower number here does not mean fewer findings.</p><div class="wrap"><table><tr><th>Kind</th><th>This week</th><th>Last week</th><th>Two examples</th></tr>')
     rows = sorted(m["findings"].items(), key=lambda kv: (-(kv[1]["this"] + kv[1]["last"]), kv[0]))
     for cid, c in rows:
         if c["this"] + c["last"] == 0:

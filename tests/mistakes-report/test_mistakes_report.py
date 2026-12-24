@@ -148,6 +148,11 @@ class ClassifyTest(Base):
         self.assertIn("1 of 1", html)       # the escapes' all-records column
         self.assertIn("4 new items sorted in 1 call, 400 input tokens and 10 output tokens, list-price cost $0.0010", html)
 
+    def test_table_1_says_which_reviews_it_does_not_count(self):
+        html = Path(self.run_at(NOW)["page_html"]).read_text()
+        self.assertIn("only reviews that someone recorded there with <code>agent-traces review add</code>. The reviews that <code>change review</code> runs, and those that <code>land</code> ran before, "
+                      "are not in it, so a lower number here does not mean fewer findings.", html)
+
     def test_a_rerun_costs_nothing(self):
         self.run_at(NOW)
         self.assertEqual(FAKE.calls, [4])
