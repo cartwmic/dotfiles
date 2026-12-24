@@ -650,12 +650,12 @@ def endpoint_path(endpoint):
 
 
 def api_targets(endpoint, hostname=None):
-    m = re.match(r"(?:https?://(?:[^/]*@)?([^/]+?)\.?(?::\d*)?/)?/?(?:api/v3/)?repos/([^/{}]+)/([^/?{}]+)", endpoint, re.I)
+    m = re.match(r"(?:https?://(?:[^/]*@)?([^/]+?)\.?(?::\d*)?/)?/?(?:api/v3/)?repos/([^/{}:]+)/([^/?{}:]+)", endpoint, re.I)
     if m:
         host = (m.group(1) or hostname or "").lower()
         r = parse_repo("%s/%s" % (m.group(2), m.group(3)), "github.com" if host.endswith(".github.com") else host)
         return [r] if r else []
-    return []      # {owner}/{repo} placeholders name the current checkout or GH_REPO, which context_targets() covers
+    return []      # {owner}/{repo} and :owner/:repo placeholders name the current checkout or GH_REPO, which context_targets() covers
 
 
 def unclear_repository(endpoint):

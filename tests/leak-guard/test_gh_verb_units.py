@@ -14,7 +14,7 @@ MUTATION = ["-f", "query=mutation($b:String!){addComment(input:{body:$b}){client
 SAME_REPOSITORY = ("REPOS/O/R", "https://API.GitHub.com/repos/o/r", "HTTPS://api.github.com/repos/o/r", "https://api.github.com:443/repos/o/r", "https://api.github.com./repos/o/r", "https://u@api.github.com/repos/o/r",
                    "https://Uploads.github.com:443/repos/o/r", "https://api.github.com//repos/o/r")      # read as repos/o/r
 UNCLEAR = ("repos/%6f/r", "repos/o%2Fr", "%72epos/o/r", "repos/./o/r", "repos/o/./r", "repos/x/../o/r", "repos/x/y/../../o/r", "repos/x/y/%2e%2e/%2E%2E/o/r", "gists/../repos/o/r", "repos//o/r", "//repos/o/r", "./repos/o/r",
-           "api/v3/repos/o//r", "repos/%6f/r.git", "repos/{owner}/r", "repos/o/{repo}")
+           "api/v3/repos/o//r", "repos/%6f/r.git", "repos/{owner}/r", "repos/o/{repo}", "repos/:owner/r", "repos/o/:repo", "repos/o/:repo.git")
 NEEDS = {("pr", "merge"): ["--squash"], ("pr", "review"): ["--comment"], ("release", "create"): ["v1"]}      # what gh would otherwise ask for on a terminal
 
 
