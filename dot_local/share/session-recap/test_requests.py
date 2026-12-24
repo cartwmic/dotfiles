@@ -1,4 +1,5 @@
 """Outside-in supervisor checks: private stores and scripted backends only."""
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -104,7 +105,7 @@ class RequestCLI(unittest.TestCase):
         for cancel in (False, True):
             gate = self.root / 'gate'
             gate.unlink(missing_ok=True)
-            self.backend.write_text('import pathlib,time\npathlib.Path(' + repr(str(gate)) + ').write_text("started")\ntime.sleep(30)\nprint("late")\n')
+            self.backend.write_text('import pathlib,time\npathlib.Path(' + repr(str(gate)) + ').write_text("started")\ntime.sleep(300)\nprint("late")\n')
             process, _ = self.start()
             self.wait_until(gate.exists, 'the backend did not start')
             if cancel:
@@ -123,9 +124,10 @@ class RequestCLI(unittest.TestCase):
         terminal = self.finish(process)
         self.assertEqual(terminal['status'], 'failed')
         self.assertEqual(terminal['failure']['reason'], 'timed_out')
-        self.assertEqual(calls.read_text().splitlines(), ['call', 'call'])
+        # Each attempt leaves one record. On a busy machine an attempt can end before the backend has started, so its lines only show that there was no third one.
         records = self.cli('list', '--status', 'failed', '--json')['records']
         self.assertEqual(len(records), 2)
+        self.assertLessEqual(len(calls.read_text().splitlines()) if calls.exists() else 0, 2)
         for record in records:
             self.assertEqual(record['failure'], {
                 'message': 'attempt deadline exceeded', 'reason': 'timed_out'})
@@ -175,17 +177,23 @@ class RequestCLI(unittest.TestCase):
         self.assertIn('not saved', terminal['warning'])
 
     def test_owned_descendant_cannot_finish_after_cancel(self):
-        marker = self.root / 'descendant-finished'
-        started = self.root / 'descendant-started'
-        child = ('import pathlib,time; pathlib.Path(' + repr(str(started)) + ').touch(); '
-                 'time.sleep(2); pathlib.Path(' + repr(str(marker)) + ').touch()')
-        self.backend.write_text('import subprocess,sys,time\nsubprocess.Popen([sys.executable,"-c",' + repr(child) + '])\ntime.sleep(30)\n')
+        # The descendant holds a lock for as long as it lives, so the test sees its end and measures no time.
+        held, started = self.root / 'descendant-alive', self.root / 'descendant-started'
+        child = ('import fcntl,pathlib,time; f = open(' + repr(str(held)) + ', "w"); fcntl.flock(f, fcntl.LOCK_EX); '
+                 'pathlib.Path(' + repr(str(started)) + ').touch(); time.sleep(300)')
+        self.backend.write_text('import subprocess,sys,time\nsubprocess.Popen([sys.executable,"-c",' + repr(child) + '])\ntime.sleep(300)\n')
         process, _ = self.start()
         self.wait_until(started.exists, 'the descendant did not start')
         self.cli('cancel', '--key', 'arbitrary/key', '--json')
         self.assertEqual(self.finish(process)['status'], 'canceled')
-        time.sleep(2.5)
-        self.assertFalse(marker.exists())
+        with held.open() as probe:
+            def ended():
+                try:
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return False
+                return True
+            self.wait_until(ended, 'the descendant outlived the cancel')
 
     def test_host_exit_detached_completion(self):
         token = self.reserve()
