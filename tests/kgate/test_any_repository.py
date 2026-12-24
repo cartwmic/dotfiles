@@ -191,8 +191,12 @@ class Any(T.Black):
             self.assertEqual((done.returncode, rec["ran"]), (69, False), done.stdout)
             self.assertIn("the network rule for unknown code is not in force", rec["reason"])
             self.assertNotIn("hash ok", done.stdout)
+            pods = len(self.made())
+            done, rec = self.run_job("--", "true", env={"FAKE_NO_RULE": "1"})
+            self.assertEqual((done.returncode, len(self.made())), (69, pods), "no pod is made while the rule is not on the cluster")
+            self.assertRegex(rec["reason"], "was not found on the cluster.* kgate -- true$")
             self.origin("https://github.com/cartwmic/repo")
-            done, rec = self.run_job("--", "true", port=home.getsockname()[1])
+            done, rec = self.run_job("--", "true", port=home.getsockname()[1], env={"FAKE_NO_RULE": "1"})
             self.assertEqual((done.returncode, rec["code"]), (0, "own"), "our own jobs reach the home network as before")
 
     def test_no_login_or_command_of_the_clones_settings_reaches_the_job(self):
@@ -213,7 +217,23 @@ class Any(T.Black):
         (self.repo / ".git/config.local").write_text('[http]\n\textraHeader = "AUTHORIZATION: basic %s"\n' % TOKEN)
         T.git(self.repo, "config", "include.path", "config.local")
         (self.repo / ".git/info/exclude").write_text("*.kept-out\n")
+        T.git(self.repo, "tag", "-a", "v1", "-m", "one")
+        T.git(self.repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+        T.git(self.repo, "checkout", "-q", "-b", "private")
+        (self.repo / "tracked.txt").write_text("on a branch of my own")
+        T.git(self.repo, "commit", "-q", "-am", "mine")
+        T.git(self.repo, "checkout", "-q", "-")
+        (self.repo / ".env").write_text(TOKEN)
+        (self.repo / "tracked.txt").write_text("staged and stashed")
+        T.git(self.repo, "stash", "push", "-q", "--all")
+        secrets = [T.gitout(self.repo, "rev-parse", name) for name in ("private", "stash", "stash^3:.env")]
+        (self.repo / "tracked.txt").write_text("staged only")
+        T.git(self.repo, "add", "tracked.txt")
         sent = self.sent()
+        objects = T.gitout(sent, "cat-file", "--batch-all-objects", "--batch-check=%(objectname)").split()
+        self.assertEqual([s for s in secrets if s in objects], [], "a branch of my own, a stash and the login in it")
+        self.assertEqual(T.gitout(sent, "for-each-ref", "--format=%(refname)").split(), [T.gitout(self.repo, "symbolic-ref", "HEAD"), "refs/remotes/origin/main", "refs/tags/v1"])
+        self.assertEqual((T.gitout(sent, "describe"), T.gitout(sent, "show", ":tracked.txt")), ("v1", "staged only"))
         self.assertEqual([str(p) for p in sent.rglob("*") if p.is_file() and TOKEN.encode() in p.read_bytes()], [])
         self.assertEqual((sent / ".git/info/exclude").read_text(), "*.kept-out\n")
         self.assertEqual(T.gitout(sent, "fsck", "--no-dangling"), "")
@@ -246,6 +266,8 @@ class Any(T.Black):
         configs = list((self.tmp / "sent").rglob("config"))
         self.assertEqual(len(configs), 1, "the shared git folder's")
         self.assertIn(STRANGER, configs[0].read_text())
+        self.assertEqual((self.tmp / "sent" / str(main.resolve()).lstrip("/") / ".git/worktrees/linked/HEAD").read_text(), "ref: refs/heads/linked\n")
+        self.assertEqual(len(list((self.tmp / "sent").rglob("*.pack"))), 1)
         self.assertNotIn(TOKEN, configs[0].read_text())
 
     def test_a_settings_file_without_an_image_changes_only_what_it_sets(self):
@@ -338,10 +360,22 @@ class Test(unittest.TestCase):
             _, _, one, _, settings = K.test_plan(typed)
             self.assertEqual((one, settings), (here, True), (typed, ours))
 
+    def told(self, typed):
+        with self.assertRaises(K.Refused) as got:
+            K.test_plan([typed])
+        return str(got.exception)
+
     def test_a_repository_git_cannot_read_runs_nowhere(self):
         (self.repo / ".git/HEAD").unlink()   # like a folder of another user: git refuses it, and the .git is there
         with self.assertRaisesRegex(K.Refused, "nobody can tell whose code it is and its tests run nowhere: type `git -C "):
             K.test_plan(["test_y.py"])
+
+    def test_a_folder_of_go_tests_is_asked_for_with_all_below_it(self):
+        (self.repo / "go.mod").write_text("")
+        (self.repo / "test_y.py").unlink()
+        (self.repo / "pkg").mkdir()
+        for typed, want in ((".", "./..."), ("pkg", "./pkg/...")):
+            self.assertIn("-- go test %s'`" % want, self.told(typed))
 
     def test_a_test_in_another_language_is_refused_with_the_command_to_type(self):
         for mark, want in (("go.mod", "mise exec go -- go test ./pkg/utils'"), ("Cargo.toml", "kgate -- cargo test"), ("pom.xml", "mise exec java maven -- mvn test'"), ("Gemfile", "mise exec ruby -- bundle exec rake test'"), (None, "kgate -- CMD")):
@@ -360,17 +394,14 @@ class Test(unittest.TestCase):
         (self.repo / "go/go.mod").write_text("")
         (self.repo / "go/pkg/x_test.go").write_text("")
 
-        def told(typed):
-            with self.assertRaises(K.Refused) as got:
-                K.test_plan([typed])
-            return str(got.exception)
-        self.assertRegex(told("go/pkg/x_test.go"), r"type `cd go && run-and-wake -- kgate -- sh -c '.*mise exec go -- go test \./pkg'`$")
+        self.assertRegex(self.told("go/pkg/x_test.go"), r"type `cd go && run-and-wake -- kgate -- sh -c '.*mise exec go -- go test \./pkg'`$")
         os.chdir(self.repo / "go/pkg")
-        self.assertIn("type `cd .. && run-and-wake -- kgate -- sh -c ", told("x_test.go"))
+        self.assertIn("type `cd .. && run-and-wake -- kgate -- sh -c ", self.told("x_test.go"))
         T.git(self.repo, "config", "remote.origin.url", "https://github.com/cartwmic/x")
-        (self.repo / "kgate.toml").write_text("")
         os.chdir(self.repo / "go")
-        self.assertIn("type `run-and-wake -- kgate -- go test ./pkg`", told("pkg/x_test.go"))
+        for settings, want in (("cpu = 2\n", "sh -c "), ('image = "%s"\n' % T.DIGEST, "go test ./pkg`")):
+            (self.repo / "kgate.toml").write_text(settings)
+            self.assertIn("type `run-and-wake -- kgate -- " + want, self.told("pkg/x_test.go"), "without an image it is the standard one")
 
 
 if __name__ == "__main__":

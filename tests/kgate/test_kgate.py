@@ -768,6 +768,9 @@ log({"kubectl": a})
 scenario = os.environ.get("FAKE_POD", "ready")
 if a[:2] == ["get", "namespace"]:
     print("namespace/kgate"); sys.exit(0)
+if a[:2] == ["get", "networkpolicies"]:   # the rule for unknown code, or with FAKE_NO_RULE another one
+    spec = {"podSelector": {"matchLabels": {"app": "other"} if os.environ.get("FAKE_NO_RULE") else {"kgate-code": "unknown"}}, "policyTypes": ["Egress"]}
+    print(json.dumps({"items": [{"spec": spec}]})); sys.exit(0)
 if a[:2] == ["get", "nodes"]:   # the cluster's nodes (FAKE_NODES: a space-separated list instead; FAKE_NODES_FAIL: the read fails)
     if os.environ.get("FAKE_NODES_FAIL"):
         sys.stderr.write("Error from server (Forbidden): nodes is forbidden\n"); sys.exit(1)

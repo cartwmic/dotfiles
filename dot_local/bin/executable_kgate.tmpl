@@ -1821,11 +1821,11 @@ def belongs_to(path, wt):
     return any(f.startswith(os.path.realpath(place) + "/") for f in folders for place in places)
 
 
-SHIPPED_CONFIG = re.compile(r"core\.(repositoryformatversion|bare|filemode|symlinks|ignorecase)|extensions\.[^.]+|remote\.origin\.(url|fetch|promisor|partialclonefilter)")
+SHIPPED_CONFIG = re.compile(r"core\.(repositoryformatversion|bare|filemode|symlinks|ignorecase)|extensions\.(?!refstorage$)[^.]+|remote\.origin\.(url|fetch|promisor|partialclonefilter)")
 
 
-# What git needs to read a folder. A clone's git folder can hold more: files its config includes, stored logins, hooks.
-SHIPPED_GIT = re.compile(r"|worktrees(/[^/]+)?|(worktrees/[^/]+/)?(HEAD|index|sharedindex\.[0-9a-f]+|commondir|gitdir|shallow|packed-refs|info(/(exclude|attributes|sparse-checkout|grafts))?|(objects|refs|reftable)(/.*)?)")
+# What goes from the git folder of an unknown repository as it is; git_folder makes the rest anew. A clone's folder can hold more: stashes, files its config includes, stored logins, hooks.
+SHIPPED_GIT = re.compile(r"|worktrees(/[^/]+)?|(worktrees/[^/]+/)?(index|sharedindex\.[0-9a-f]+|commondir|gitdir|shallow|info(/(exclude|attributes|sparse-checkout|grafts))?)|objects|refs")
 
 
 def shipped_config(common):
@@ -1841,6 +1841,27 @@ def shipped_config(common):
                 value = re.sub(r"(?<=://)[^/]*@", "", value)
             text += '[%s%s]\n\t%s = "%s"\n' % (head, ' "%s"' % sub if sub else "", name, value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n"))
     return text.encode(errors="surrogateescape")
+
+
+def git_folder(wt, common):
+    """The part of an unknown repository's git folder that is made anew for its job, {path in the shared git folder: bytes}: the settings (shipped_config), HEAD, and one pack with the history of
+    what is checked out, the files of the index, the tags and origin's branches. Other local branches, stashes and lost objects can hold private files, so they stay here."""
+    gitdir = os.fsdecode(git(wt, "rev-parse", "--path-format=absolute", "--git-dir")).rstrip("\n")
+    ask = lambda *args: subprocess.run(["git", "-C", wt, *args], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout.decode(errors="surrogateescape").strip()
+    branch, tip = ask("symbolic-ref", "-q", "HEAD"), ask("rev-parse", "-q", "--verify", "HEAD^{commit}")
+    refs = git(wt, "for-each-ref", "--format=%(objectname) %(refname)", "refs/tags", "refs/remotes/origin", *([branch] if branch else []))
+    staged = [r.split()[1] for r in git(wt, "ls-files", "-s", "-z").split(b"\0") if r and not r.startswith(b"160000 ")]
+    head = os.fsencode(("ref: " + branch if branch else tip) + "\n")
+    made = {"config": shipped_config(common), "HEAD": head, "packed-refs": refs, os.path.join(os.path.relpath(gitdir, common), "HEAD"): head}
+    with tempfile.TemporaryDirectory(prefix="kgate-git-") as tmp:
+        want = b"\n".join([r.split()[0] for r in refs.splitlines()] + staged + ([tip.encode()] if tip else [])) + b"\n"
+        done = subprocess.run(["git", "-C", wt, "pack-objects", "--revs", "--missing=allow-any", "--delta-base-offset", "-q", os.path.join(tmp, "pack")], input=want, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if done.returncode:
+            raise Unavailable("git pack-objects failed: " + done.stderr.decode(errors="replace").strip())
+        for name in os.listdir(tmp):
+            with open(os.path.join(tmp, name), "rb") as f:
+                made["objects/pack/" + name] = f.read()
+    return {os.path.normpath(name): data for name, data in made.items()}
 
 
 def repo_name(wt, common):
@@ -1923,11 +1944,11 @@ def add_git_dir(tar, path, arcname, keep):
                 add_git_dir(tar, os.path.join(path, name), arcname + "/" + name, keep)
 
 
-def archive(wt, common, files, extra, history=True, skipped=(), config=None):
+def archive(wt, common, files, extra, history=True, skipped=(), made=None):
     """The tar stream (bytes) of the worktree files, its .git and the shared git folder (not with history=False: a kubectl cluster rebuilds a one-commit repo in the pod), plus extra {name: bytes}.
     With history, each skipped submodule gets an empty directory, so the shipped .git and the tree agree (git status is clean in the pod), and its repository under modules/ stays out.
     The shared git folder also leaves out rr-cache, the reflogs and the metadata of the other linked worktrees (see `lean`): about 190 of the 279 MB of a coordinator worktree's folder.
-    `config`: the bytes that go in the place of the git folder's own config files (shipped_config); of the rest only SHIPPED_GIT goes then."""
+    `made`: what goes in the place of the git folder's own files (git_folder); of those only SHIPPED_GIT goes then."""
     buf = io.BytesIO()
     root = lambda tarinfo: (setattr(tarinfo, "uid", 0), setattr(tarinfo, "gid", 0),
                             setattr(tarinfo, "uname", ""), setattr(tarinfo, "gname", ""), tarinfo)[-1]
@@ -1941,7 +1962,7 @@ def archive(wt, common, files, extra, history=True, skipped=(), config=None):
             parts = tarinfo.name[len(base):].strip("/").split("/")
             if parts[0] in ("modules", "rr-cache", "logs"):
                 return None
-            if config is not None and not SHIPPED_GIT.fullmatch("/".join(parts)):
+            if made is not None and not SHIPPED_GIT.fullmatch("/".join(parts)):
                 return None
             if parts[0] == "worktrees" and len(parts) > 1 and (parts[1] != own or (len(parts) > 2 and parts[2] in ("modules", "logs"))):
                 return None
@@ -1965,8 +1986,7 @@ def archive(wt, common, files, extra, history=True, skipped=(), config=None):
             add_git_dir(tar, os.path.join(wt, ".git"), (wt + "/.git").lstrip("/"), lean((wt + "/.git").lstrip("/"), own))
             if os.path.realpath(common) != os.path.realpath(os.path.join(wt, ".git")):
                 add_git_dir(tar, common, common.lstrip("/"), lean(common.lstrip("/"), own))
-            if config is not None:
-                extra = {**extra, (common + "/config").lstrip("/"): config}
+            extra = {**extra, **{(common + "/" + name).lstrip("/"): data for name, data in (made or {}).items()}}
         for name, data in extra.items():
             info = tarfile.TarInfo(name)
             info.size, info.mode, info.mtime = len(data), 0o644, int(time.time())
@@ -2575,7 +2595,7 @@ class Job:
         self.unknown = STANDARD is not None and not own_repository(wt)
         there = os.path.exists(path)
         if self.unknown and o.profile and belongs_to(path, wt):
-            raise Unavailable("the settings file of an unknown repository is not read, also not with --profile. Without it the job runs: kgate -- %s. For other settings name a file outside the repository" % self.rec["cmd"])
+            raise Unavailable("the settings file of an unknown repository is not read, also not with --profile. Without it the job runs: kgate -- %s. For other settings name a file outside the repository" % with_language(self.rec["cmd"]))
         if there and (o.profile or not self.unknown):
             with open(path) as f:
                 prof = parse_profile(f.read())
@@ -2664,7 +2684,7 @@ class Job:
         """Refuse what an unknown repository does not get."""
         if self.unknown and (prof["secrets"] or prof["docker"] or prof["cluster"] != "homelab"):
             what = "secrets" if prof["secrets"] else "Docker" if prof["docker"] else "another cluster"
-            raise Unavailable("an unknown repository does not get %s. Without a settings file it runs: kgate -- %s" % (what, self.rec["cmd"]))
+            raise Unavailable("an unknown repository does not get %s. Without a settings file it runs: kgate -- %s" % (what, with_language(self.rec["cmd"])))
 
     def check_language(self, image):
         """Refuse a language the standard image does not have. A path (./bin/bundle) is the project's own program."""
@@ -2746,6 +2766,17 @@ class Job:
         check_reachable(self.cluster)
         if len(getattr(self.cluster, "hosts", ())) > 1:
             self.note("control plane %s" % self.cluster.host)
+
+    def check_rule(self):
+        """Unknown code: the network rule has to be on the cluster before the pod is made. The pod itself then finds out whether it is in force there (home_is_closed)."""
+        try:
+            done = self.cluster.run(["get", "networkpolicies", "-o", "json"], timeout=60)
+            rules = [r["spec"] for r in json.loads(done.stdout)["items"]]
+        except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError):
+            rules = []
+        if not any(r.get("podSelector") == {"matchLabels": UNKNOWN_LABEL} and "Egress" in r.get("policyTypes", ()) for r in rules):
+            raise Unavailable("the network rule for unknown code was not found on the cluster, so no pod was made. The rule is k8s/kgate in the homelab repository; "
+                              "with it this works as you typed it: kgate -- %s" % self.rec["cmd"])
 
     def check_nodes(self):
         """Homelab: refuse a job no machine can take before its pod is made. A pod that matches no node is never scheduled: it sits Pending, holds its CPU in the quota and
@@ -3222,11 +3253,13 @@ class Job:
                        "cache/%s/files.nul" % self.id: b"".join(os.fsencode(f) + b"\0" for f in files)}
         else:
             shipped = {"tmp/%s/job.json" % self.id: json.dumps(job).encode(), "tmp/%s/kgate.py" % self.id: open(os.path.realpath(__file__), "rb").read()}
-        tar_bytes = archive(wt, common, files, shipped, history=self.cluster.kind != "kubectl", skipped=skipped, config=shipped_config(common) if self.unknown else None)
+        tar_bytes = archive(wt, common, files, shipped, history=self.cluster.kind != "kubectl", skipped=skipped, made=git_folder(wt, common) if self.unknown else None)
         self.note("%s %s tree %s, %d files, %.1f MB" % (self.rec["repo"], (self.rec["head"] or "no HEAD")[:12], tree[:12], len(files), len(tar_bytes) / 1e6))
         self.wait_for_brake()
         self.reachable()
         self.check_nodes()
+        if self.unknown:
+            self.check_rule()
         self.reap()
         self.sweep()
         secret_env = {k: op_read(ref) for k, ref in prof["secrets"].items()}
@@ -3662,20 +3695,32 @@ def test_plan(args):
     else:
         python, js = ([path] if pattern.fullmatch(os.path.basename(path)) else [] for pattern in (PY_TEST, JS_TEST))
     if not python and not js:
-        raise Refused("%s has no test file (test_*.py, *_test.py, *.test.ts and the like): for any other command type `%s`" % (asked, other_tests(folder, root) if STANDARD and root else "run-and-wake -- kgate -- CMD"))
+        raise Refused("%s has no test file (test_*.py, *_test.py, *.test.ts and the like): for any other command type `%s`" % (asked, other_tests(path, root) if STANDARD and root else "run-and-wake -- kgate -- CMD"))
     cwd, cmd, one, note = (python_plan if python else js_plan)(path, python or js, name, root or folder)
     if STANDARD and root:   # every repository has settings then, and strange code does not run on this computer
         return cwd, cmd, one and own_repository(root), note, True
     return cwd, cmd, one, note, bool(root) and os.path.exists(os.path.join(root, "kgate.toml"))
 
 
-def other_tests(folder, root):
-    """What to type for the tests of a folder in another language: the usual command, in the folder that holds the project's own file, with the language when the standard image has it not."""
+def names_image(root):
+    """Does a repository of ours name an image in its own settings file? Without one its jobs get the standard image."""
+    try:
+        with open(os.path.join(root, "kgate.toml"), "rb") as f:
+            return own_repository(root) and bool(tomllib.load(f).get("image"))
+    except (OSError, ValueError):
+        return False
+
+
+def other_tests(path, root):
+    """What to type for tests in another language, of a file's folder or of a folder and all below it: the usual command, in the folder that holds the project's own file, with the language when the
+    image has it not."""
+    folder = path if os.path.isdir(path) else os.path.dirname(path)
     for name, cmd in (("go.mod", "go test %s"), ("Cargo.toml", "cargo test"), ("pom.xml", "mvn test"), ("Gemfile", "bundle exec rake test")):
         at = nearest(folder, root, name)
         if at:
-            cmd = cmd.replace("%s", shlex.quote("./" + os.path.relpath(folder, at)))
-            if not (os.path.exists(os.path.join(root, "kgate.toml")) and own_repository(root)):
+            package = "./" + os.path.relpath(folder, at) + ("/..." if folder == path else "")
+            cmd = cmd.replace("%s", shlex.quote(package.replace("/./", "/")))
+            if not names_image(root):
                 cmd = with_language(cmd)
             return ("" if at == os.getcwd() else "cd %s && " % shlex.quote(os.path.relpath(at))) + "run-and-wake -- kgate -- " + cmd
     return "run-and-wake -- kgate -- CMD"

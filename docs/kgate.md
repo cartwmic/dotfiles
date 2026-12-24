@@ -80,10 +80,10 @@ On the personal profile `kgate` takes any git repository. Two questions decide w
 | Secrets, Docker, another cluster | as the settings file says | refused, also with `--profile` |
 | Network | as before | the internet only |
 | Home folder and download cache | the machine's, shared by jobs | empty at the start, gone at the end, in the job's own memory |
-| The clone's git folder | sent, as in "What it does" | only what git needs to read it: no hooks, no included files, and the settings without any login or command |
+| The clone's git folder | sent, as in "What it does" | made anew: the history of what is checked out, the tags, origin's branches, and the settings without any login or command. Stashes, other local branches, hooks and included files stay here |
 | `kgate test` | one named test here, the rest on the cluster | everything on the cluster |
 
-- **The network rule** is in the homelab repository (`k8s/kgate`). It selects the pod label `kgate-code: unknown`, which `kgate` puts on every such job. Before the job reads a file of the repository, it tries the cluster's own address. While that answers, the rule is not in force there: the job tries for 10 seconds, then ends as 69 and nothing has run. It goes on after three tries in a row without an answer; a refused connection counts as an answer.
+- **The network rule** is in the homelab repository (`k8s/kgate`). It selects the pod label `kgate-code: unknown`, which `kgate` puts on every such job. `kgate` makes no such pod while the rule is not on the cluster. Before the job reads a file of the repository, it tries the cluster's own address. While that answers, the rule is not in force there: the job tries for 10 seconds, then ends as 69 and nothing has run. It goes on after three tries in a row without an answer; a refused connection counts as an answer.
 - **Languages.** Rust, Python, Node and Bun are on the standard image. A command that starts with `go`, `java`, `mvn`, `gradle`, `ruby`, `bundle`, `rake`, `rspec` or `uv` is refused at once, and the message has the command that fetches the language inside the job.
 - **No job carries a login to the cluster**, ours or unknown.
 - **The way back** is one setting: `anyRepository = false` under `[kgate]` in `.chezmoidata.toml`, then apply. `kgate` then refuses a repository without a `kgate.toml`, and asks nobody whose it is.
