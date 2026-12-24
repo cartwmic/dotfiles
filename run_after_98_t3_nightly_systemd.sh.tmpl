@@ -2,7 +2,7 @@
 {{- $row := index (include "dot_config/private_agent-harness/schedule-approvals.yaml" | fromYaml).schedules "t3-nightly" -}}
 #!/bin/sh
 # Keep t3-nightly.timer (t3-nightly/t3_nightly.py) on or off, as the t3-nightly row of schedule-approvals.yaml says for this host. It runs at every full apply, not
-# only when its text changes, like 98_check_files_systemd.sh: a timer somebody stopped by hand runs again after it (docs/t3-nightly.md, "Switch it off").
+# only when its text changes, like 98_check_files_systemd.sh: a timer somebody stopped by hand runs again after it. The switch that lasts is the file t3-nightly.off, which the job reads (docs/t3-nightly.md, "Switch it off").
 # A host with no systemd user manager has nothing to load. Exit 1 when the timer does not end up active.
 set -eu
 timer=t3-nightly.timer

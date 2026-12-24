@@ -23,7 +23,9 @@ SCRIPT = ROOT / "dot_local/share/agent-harness/t3-nightly/t3_nightly.py"
 CONFIG = "dot_config/private_agent-harness/"
 OLD, NEW = "0.1.18-nightly.20261223.6701", "0.1.18-nightly.20261224.6720"
 LOGIN, TICKET = "login-that-must-stay-secret", "ticket-that-must-stay-secret"
-ROW = "  t3-nightly:\n    enabled: true\n    hosts: [%s]\n  other:\n    enabled: true\n" % os.uname().nodename.split(".")[0]
+HERE = os.uname().nodename.split(".")[0]
+ROW = '  t3-nightly:\n    enabled: true\n    hosts: [%s]\n    approved_by: x\n    approved_at: "2026-12-24"\n  other:\n    enabled: true\n' % HERE
+OFF = ".config/agent-harness/t3-nightly.off"
 
 
 class Case(unittest.TestCase):
@@ -35,12 +37,31 @@ class Case(unittest.TestCase):
         spec.loader.exec_module(self.job)
         self.job.HOME, self.job.BASE, self.job.LOGS = self.home, self.home / ".t3", self.home / ".local/state/agent-ops"
         self.job.PORT = 1   # no mistake in a test reaches a real T3
+        for script in ("plane-sync/plane_sync_gate.py", "agent-harness/hooks/check_files_watch.py"):   # the two it borrows from
+            copy = self.home / ".local/share" / script
+            copy.parent.mkdir(parents=True)
+            shutil.copy(ROOT / "dot_local/share" / script, copy)
         config = self.home / ".config/agent-harness"
         config.mkdir(parents=True)
         (config / "schedule-approvals.yaml").write_text(ROW)
         machines = json.loads((ROOT / CONFIG / "t3-nightly.json").read_text())["machines"]
         (config / "t3-nightly.json").write_text(json.dumps({"machines": [{**row, "on": True} for row in machines]}))
         self.names = [row["name"] for row in machines]
+
+
+    def put(self, path, text):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        path.chmod(0o755)
+
+    def live_here(self):
+        """This home, and the programs in its bin before the real ones, for what a test calls directly."""
+        before = dict(os.environ)
+        self.addCleanup(os.environ.update, before)
+        self.addCleanup(os.environ.clear)
+        for name in ("XDG_STATE_HOME", "AGENT_COORDINATOR_THREAD_ID"):
+            os.environ.pop(name, None)
+        os.environ.update(HOME=str(self.home), PATH="%s:%s" % (self.home / "bin", before["PATH"]))
 
 
 class Nights(Case):
@@ -106,14 +127,15 @@ class Nights(Case):
                 self.assertIn(why, line["why"])
                 self.assertEqual((line["result"], len(self.told), len(self.asked)), ("failed", 1, 1))
 
-    def test_a_volume_without_a_copy_elsewhere_stops_the_night_after_an_hour_without_a_message(self):
+    def test_a_volume_without_a_copy_elsewhere_stops_the_night_at_once_without_a_message(self):
         line, = self.night(why=lambda asked, now: "no whole copy on another machine: chats")
         self.assertEqual((line["result"], line["why"], self.asked, self.told), ("skipped", "no whole copy on another machine: chats", [], []))
-        self.assertEqual(self.slept, [60] * 59)
+        self.assertEqual(self.slept, [])
 
     def test_the_checks_are_made_again_before_each_machine(self):
-        lines = self.night(why=lambda asked, now: "a backup runs" if asked == 0 and now < 300 or asked == 2 else None)
+        lines = self.night(why=lambda asked, now: "a backup runs" if asked == 2 else None)
         self.assertEqual([(line["machine"], line["result"]) for line in lines], [("agent-host", "done"), ("homelab-steward", "done"), ("spotify-steward", "skipped")])
+        self.assertEqual(({line["run"] for line in lines}, self.told), ({self.job.RUN}, []))
 
     def test_a_machine_with_the_newest_build_gets_only_its_programs(self):
         lines = self.night(versions={"agent-host": NEW, "homelab-steward": "0.1.19-nightly.20261225.6800"})
@@ -127,20 +149,41 @@ class Nights(Case):
         self.assertIn("pi could not be updated on omarchy: exit 1.", self.told[0])
         self.assertNotIn("claudeAgent", self.told[0])
 
-    def test_nothing_is_sent_while_another_job_holds_the_lock_or_the_row_or_the_machine_is_off(self):
+    def test_nothing_is_sent_while_another_job_holds_the_lock_or_the_row_is_off(self):
         lock = self.home / ".local/state/agent-ops/t3-nightly.lock"
         lock.parent.mkdir(parents=True)
         with open(lock, "w") as other:
             fcntl.flock(other, fcntl.LOCK_EX)
             line, = self.night()
-        self.assertEqual((line["result"], line["why"], self.asked), ("skipped", "another job holds t3-nightly.lock", []))
+        self.assertEqual((line, self.asked), ({"run": self.job.RUN, "utc": "1970-01-01T00:04:00Z", "machine": "all", "result": "skipped", "why": "another job holds t3-nightly.lock"}, []))
         config = self.home / ".config/agent-harness"
-        shutil.copy(ROOT / CONFIG / "t3-nightly.json", config)   # as delivered: every machine is off
-        self.assertEqual((len(self.night()), self.asked), (1, []))
-        (config / "t3-nightly.json").unlink()
-        for text in (ROW.replace("true", "false", 1), ROW.replace("hosts: [", "hosts: [not-"), "", (ROOT / CONFIG / "schedule-approvals.yaml").read_text()):
+        (config / "t3-nightly.json").unlink()   # it does not even read the settings
+        for text in (ROW.replace("true", "false", 1), ROW.replace("hosts: [", "hosts: [not-"), ROW.replace("approved_by: x", "approved_by:")):
             (config / "schedule-approvals.yaml").write_text(text)
-            self.night()   # it does not even read the settings
+            self.assertEqual((len(self.night()), self.asked), (1, []))
+
+    def test_as_delivered_only_the_agent_host_is_updated(self):
+        shutil.copy(ROOT / CONFIG / "t3-nightly.json", self.home / ".config/agent-harness")
+        self.assertEqual(([line["machine"] for line in self.night()], self.asked), (["agent-host"], [("agent-host", NEW)]))
+
+    @unittest.skipUnless(shutil.which("chezmoi"), "chezmoi needed")
+    def test_the_off_file_lasts_through_an_apply_that_starts_the_timer_again(self):
+        source, timer = self.home / "source", self.home / "timer.on"
+        self.put(self.home / "bin/systemctl", '#!/bin/sh\ncase "$*" in *is-enabled*|*is-active*) [ -e "$HOME/timer.on" ] ;; *restart*) touch "$HOME/timer.on" ;; esac\n')
+        for name in ("run_after_98_t3_nightly_systemd.sh.tmpl", CONFIG + "schedule-approvals.yaml", CONFIG + "t3-nightly.json"):
+            self.put(source / name, (ROOT / name).read_text().replace("hosts: [omarchy]", "hosts: [%s]" % HERE))
+            (source / name).chmod(0o644)
+        self.put(self.home / "chezmoi.json", json.dumps({"data": {"profile": "personal"}}))
+        guide = (ROOT / "docs/t3-nightly.md").read_text()
+        self.live_here()
+        for command, machines in (("touch ~/" + OFF, []), ("rm ~/" + OFF, ["agent-host"])):
+            self.assertIn("```sh\n%s\n```" % command, guide)
+            subprocess.run(["sh", "-c", command], check=True)
+            timer.unlink(missing_ok=True)   # somebody stopped it too
+            done = subprocess.run(["chezmoi", "--source", str(source), "--destination", str(self.home), "--config", str(self.home / "chezmoi.json"), "--persistent-state",
+                                   str(self.home / "chezmoi.state"), "apply", "--force", "--no-tty"], capture_output=True, text=True, timeout=60)
+            self.assertEqual((done.returncode, timer.exists()), (0, True), done.stderr)
+            self.assertEqual([line["machine"] for line in self.night()], machines)
 
 
 class Checks(Case):
@@ -163,14 +206,25 @@ class Checks(Case):
         volumes = {"items": [{"metadata": {"name": "v1"}, "status": {}}]}
         replicas = {"items": [{"spec": {"volumeName": "v1", "nodeID": "other", "healthyAt": "x"}, "status": {"currentState": "running"}}]}
         world.kubectl = lambda *args, **more: json.dumps({"volumes.longhorn.io": volumes, "replicas.longhorn.io": replicas}.get(args[3], {"items": []}))
-        tool.parent.mkdir()
-        path = os.environ["PATH"]
-        self.addCleanup(os.environ.__setitem__, "PATH", path)
-        os.environ["PATH"] = "%s:%s" % (tool.parent, path)
+        self.live_here()
         for state, says in (("activating", "a backup runs"), ("inactive", None)):
-            tool.write_text("#!/bin/sh\ncase \"$*\" in *is-active*) exit 3;; *ActiveState*mac-backup.service*) echo %s;; esac\n" % state)
-            tool.chmod(0o755)
+            self.put(tool, "#!/bin/sh\ncase \"$*\" in *is-active*) exit 3;; *ActiveState*mac-backup.service*) echo %s;; esac\n" % state)
             self.assertEqual(world.not_now(), says)
+
+    def test_the_message_goes_out_when_this_computers_t3_is_back(self):
+        """The real sending, with a stand-in for the `t3` command that is down for the first two tries."""
+        self.put(self.home / "bin/t3", '#!/bin/sh\necho x >> "$HOME/tries"\n[ "$(wc -l < "$HOME/tries")" -gt 2 ] || { echo "T3 is not running" >&2; exit 1; }\necho "$*" > "$HOME/sent"\ncat >> "$HOME/sent"\n')
+        self.put(self.home / ".local/state/agent-ops/coordinator-thread-id", "the-coordinator\n")
+        self.live_here()
+        world, slept = self.job.World(), []
+        world.sleep = slept.append
+        world.tell("The nightly update stopped.")
+        self.assertEqual(((self.home / "sent").read_text(), slept), ("thread send the-coordinator -\nThe nightly update stopped.", [60, 60]))
+        self.put(self.home / "bin/t3", "#!/bin/sh\necho T3 is not running >&2\nexit 1\n")
+        slept.clear()
+        with self.assertRaisesRegex(SystemExit, "the message was not sent .*T3 is not running.*: The nightly update stopped."):
+            world.tell("The nightly update stopped.")
+        self.assertEqual(slept, [60] * 179)   # three hours
 
     def test_a_cluster_that_does_not_answer_says_no(self):
         world = self.job.World()
@@ -236,13 +290,8 @@ class Requests(Case):
         self.put(self.base / "userdata/settings.json", json.dumps({"providerInstances": {"second": {}}}))
         self.tool = self.base / "runtime/versions" / OLD / "t3"
         self.put(self.tool, '#!/bin/sh\necho "$*" >> "$HOME/t3.calls"\necho %s\n' % LOGIN)
-        self.put(self.home / "bin/mise", '#!/bin/sh\necho "$*" >> "$HOME/mise.calls"\n[ "$1 $2" != "upgrade cursor-agent" ] || { echo broken >&2; exit 1; }\n[ "$1" = upgrade ] || echo 1.6.4\n')
+        self.put(self.home / "bin/mise", '#!/bin/sh\necho "$*" >> "$HOME/mise.calls"\n[ "$1 $2" != "upgrade cursor-agent" ] || { echo broken >&2; exit 1; }\n[ "$1" != where ] || echo "$HOME/installs/$2/1.6.3"\n[ "$1" != current ] || echo 1.6.4\n')
         self.said = ""
-
-    def put(self, path, text):
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text)
-        path.chmod(0o755)
 
     def there(self, *args):
         env = {"HOME": str(self.home), "PATH": "%s:/usr/bin:/bin" % (self.home / "bin"), "T3CODE_PORT": str(self.t3.server_port)}
@@ -252,7 +301,7 @@ class Requests(Case):
         return json.loads(done.stdout)
 
     def tearDown(self):   # no login in what it says or leaves behind
-        self.assertNotIn("must-stay-secret", self.said + "".join(path.read_text() for path in self.home.rglob("*") if path.is_file() and path != self.tool))
+        self.assertNotIn("must-stay-secret", self.said + "".join(path.read_text(errors="replace") for path in self.home.rglob("*") if path.is_file() and path != self.tool))
 
     def test_the_look(self):
         self.assertEqual(self.there("look"), {"answers": OLD, "id": "one", "status": "committed"})
@@ -304,7 +353,25 @@ class Requests(Case):
         rows = self.programs(("antigravity", "antigravity", {"canUpdate": False}), ("cursor", "cursor", None))
         self.assertEqual(rows, [{"program": "antigravity", "before": "1.0", "result": "done", "after": "1.6.4"},
                                 {"program": "cursor", "before": "1.0", "result": "failed", "why": "mise upgrade cursor-agent: broken"}])
-        self.assertEqual(((self.home / "mise.calls").read_text().splitlines()[0], self.t3.asked), ("upgrade antigravity-cli", []))
+        self.assertEqual(((self.home / "mise.calls").read_text().splitlines()[:2], self.t3.asked), (["where antigravity-cli", "upgrade antigravity-cli"], []))
+
+    def test_a_program_that_only_mise_can_update_is_left_while_a_process_runs_from_its_folder(self):
+        """Also from an older version, because mise deletes that one."""
+        for shown, tool in ((("antigravity", "antigravity", {"canUpdate": False}), "antigravity-cli"), (("cursor", "cursor", None), "cursor-agent")):
+            program = self.home / "installs" / tool / "1.6.2/sleep"
+            self.put(program, "")
+            shutil.copy(shutil.which("sleep"), program)
+            shutil.rmtree(self.base / "caches", True)
+            agent = subprocess.Popen([program, "60"])
+            try:
+                row, = self.programs(shown)
+            finally:
+                agent.kill()
+                agent.wait()
+            self.assertEqual((row["result"], row["why"]), ("left", "in use"))
+            self.assertNotIn("upgrade " + tool, (self.home / "mise.calls").read_text())
+            row, = self.programs(shown)
+            self.assertNotEqual(row["result"], "left")
 
 
 if __name__ == "__main__":

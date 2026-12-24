@@ -4,19 +4,25 @@ Every night at 13:06 UTC, `t3-nightly` has T3 update itself to its newest nightl
 
 For each machine:
 
-1. **Two checks.** No volume backup and no backup of this computer runs. Every cluster volume has a whole copy on a machine other than this computer. If one says no, the job looks again every minute for up to an hour, then stops for tonight with a line in the log.
+1. **Two checks.** No volume backup and no backup of this computer runs. Every cluster volume has a whole copy on a machine other than this computer. If one says no, this machine and the ones after it wait for the next night, with a line in the log.
 2. **T3.** It sends the request of T3's own Update button, once, and waits until T3 answers on the new version and its own record says `committed`. T3 makes a copy first and goes back by itself when the new version does not start. After 30 minutes the job reports and leaves T3 alone. A machine that has the newest build already skips this step.
-3. **The agent programs.** T3 updates each installation where it can. `mise upgrade` does it for the ones T3 cannot update. A program that agents are using waits for the next night. A program that fails is told and does not stop the night.
+3. **The agent programs.** T3 updates each installation where it can. `mise upgrade` does it for the ones T3 cannot update. A program that agents are using waits for the next night: T3 says so for its programs, and for the others the job looks whether a process runs from their folder. A program that fails is told and does not stop the night.
 
 The first failure stops the night, and the Coordinator's thread gets one message. The job never puts an old copy back. Going back after an update costs the chats since the last backup.
 
 ## Switch it off
 
 ```sh
-systemctl --user disable --now t3-nightly.timer
+touch ~/.config/agent-harness/t3-nightly.off
 ```
 
-That holds until the next full `chezmoi apply`. For good, set `enabled: false` in the `t3-nightly` row of `schedule-approvals.yaml` and apply. The job reads the installed row at every start too.
+The job looks for this file first and then does nothing. No apply removes it. On again:
+
+```sh
+rm ~/.config/agent-harness/t3-nightly.off
+```
+
+A night that has begun is not stopped by it. Stopping only the timer does not last: the next apply starts it again. To take the job out for good, set `enabled: false` in the `t3-nightly` row of `schedule-approvals.yaml` and apply.
 
 ## Add a machine
 
@@ -24,6 +30,6 @@ Put a row in `~/.config/agent-harness/t3-nightly.json` (source `dot_config/priva
 
 ## Where to look
 
-- `~/.local/state/agent-ops/t3-nightly.jsonl`: one line per machine and night: `done`, `skipped` or `failed` with the reason, the versions before and after, the minutes away, and each program (`done`, `left` for the next night, or `failed`).
-- `journalctl --user -u t3-nightly`. When this computer's own T3 is down, the message cannot be sent; it is there, and the unit counts as failed.
+- `~/.local/state/agent-ops/t3-nightly.jsonl`: one line per machine and night (`run` is the same for one night): `done`, `skipped` or `failed` with the reason, the versions before and after, the minutes away, and each program (`done`, `left` for the next night, or `failed`).
+- `journalctl --user -u t3-nightly`. When this computer's own T3 is down, the job tries to send the message again every minute for three hours. After that the message is only there, and the unit counts as failed.
 - `~/.local/state/agent-ops/t3-nightly.lock` is held during a run. A job that touches the same machines takes the same lock. The nightly job waits a few minutes for it, then leaves the night out.

@@ -1,6 +1,6 @@
 {
   "machines": [
-    {"name": "agent-host", "on": false, "pod": "deploy/agent-host"},
+    {"name": "agent-host", "on": true, "pod": "deploy/agent-host"},
     {"name": "homelab-steward", "on": false, "pod": "deploy/homelab-steward"},
     {"name": "spotify-steward", "on": false, "pod": "deploy/agent-pod"},
     {"name": "omarchy", "on": false}

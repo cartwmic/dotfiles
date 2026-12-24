@@ -160,11 +160,11 @@ schedules:
   t3-nightly:
     kind: systemd-user-timer
     schedule: "daily 13:06 UTC"
-    enabled: false
+    enabled: true
     hosts: [omarchy]
     approved_by: michael
     approved_at: "2026-12-24"
-    notes: "Approved with 'Build it'; off until the first machine is switched on. Has T3 update itself and the agent programs on the listed machines, one at a time (t3-nightly.timer; t3-nightly/t3_nightly.py; no model call; docs/t3-nightly.md). The job reads this row at every start."
+    notes: "Approved with 'Build it'. Has T3 update itself and the agent programs on the machines that are on in t3-nightly.json, one at a time (t3-nightly.timer; t3-nightly/t3_nightly.py; no model call; docs/t3-nightly.md). Off: touch ~/.config/agent-harness/t3-nightly.off."
   pve-pool01-replicate:
     kind: systemd-timer
     schedule: "daily 04:15 PST"

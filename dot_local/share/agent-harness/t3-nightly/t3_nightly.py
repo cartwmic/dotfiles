@@ -10,6 +10,7 @@ import base64
 import datetime as dt
 import fcntl
 import http.client
+import importlib
 import json
 import os
 import re
@@ -26,7 +27,9 @@ BASE = Path(os.environ.get("T3CODE_HOME") or HOME / ".t3")
 PORT = int(os.environ.get("T3CODE_PORT") or 3773)
 LOGS = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state") / "agent-ops"
 WAIT_S = 30 * 60   # past updates here took 4 to 15 minutes
-CHECKS = 60        # one a minute before a machine, and one every 3 seconds for T3's view of the programs
+CHECKS = 60        # one every 3 seconds, for T3's view of the programs
+TELLS = 3 * 60     # one a minute: this computer's own T3 may be the one that is down
+RUN = os.urandom(4).hex()   # one night
 MISE = {"antigravity": "antigravity-cli", "cursor": "cursor-agent"}   # the programs T3 cannot update, and mise's names for them
 
 
@@ -119,10 +122,21 @@ def by_t3(shown):
 
 
 def by_mise(tool):
-    done = subprocess.run(["mise", "upgrade", tool], capture_output=True, text=True, timeout=900, cwd=HOME, stdin=subprocess.DEVNULL)
-    if done.returncode:
-        raise Failed("mise upgrade %s: %s" % (tool, done.stderr.strip()[-300:]))
-    return {"result": "done", "after": subprocess.run(["mise", "current", tool], capture_output=True, text=True, timeout=60, cwd=HOME).stdout.strip()}
+    def mise(*words):
+        done = subprocess.run(["mise", *words], capture_output=True, text=True, timeout=900, cwd=HOME, stdin=subprocess.DEVNULL)
+        if done.returncode:
+            raise Failed("mise %s: %s" % (" ".join(words), done.stderr.strip()[-300:]))
+        return done.stdout.strip()
+
+    folder = os.path.dirname(os.path.realpath(mise("where", tool))) + "/"   # with its older versions: mise deletes the one it replaces
+    for process in Path("/proc").glob("[0-9]*/exe"):
+        try:
+            if os.readlink(process).startswith(folder):
+                return {"result": "left", "why": "in use"}
+        except OSError:   # it has ended, or belongs to somebody else
+            pass
+    mise("upgrade", tool)
+    return {"result": "done", "after": mise("current", tool)}
 
 
 def programs(sleep=time.sleep):
@@ -156,11 +170,11 @@ def run(*command, seconds=60, text=""):
     return subprocess.run(command, input=text, capture_output=True, text=True, timeout=seconds)
 
 
-def switched_on(text, host):
-    """The approval row says yes for this host. Anything it cannot read is no."""
-    row = (re.search(r"^  t3-nightly:\n((?:    .*\n?)+)", text, re.M) or [""] * 2)[1]
-    hosts = (re.search(r"^    hosts: \[(.*)\]", row, re.M) or [""] * 2)[1]
-    return host in re.split(r",\s*", hosts) and bool(re.search(r"^    enabled: true\s*$", row, re.M))
+def borrow(script, name):
+    """A function of another script under ~/.local/share."""
+    path = HOME / ".local/share" / script
+    sys.path.insert(0, str(path.parent))
+    return getattr(importlib.import_module(path.stem), name)
 
 
 def number(version):
@@ -212,11 +226,14 @@ class World:
             return json.load(reply)["version"]
 
     def tell(self, text):
-        sys.path.insert(0, str(HOME / ".local/share/agent-harness/hooks"))
-        from check_files_watch import send
-        error = send(HOME, text)
-        if error:
-            sys.exit("t3-nightly: the message was not sent (%s): %s" % (error, text))
+        send = borrow("agent-harness/hooks/check_files_watch.py", "send")
+        for left in reversed(range(TELLS)):
+            error = send(HOME, text)
+            if not error:
+                return
+            if left:
+                self.sleep(60)
+        sys.exit("t3-nightly: the message was not sent (%s): %s" % (error, text))
 
 
 def visit(world, row, newest, line):
@@ -244,16 +261,17 @@ def visit(world, row, newest, line):
     line["programs"] = world.call(row, "programs", seconds=3600) or [{"program": "every program", "result": "failed", "why": "no answer"}]
 
 
+def entry(world, machine, **more):
+    return {"run": RUN, "utc": dt.datetime.fromtimestamp(world.now(), dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "machine": machine, **more}
+
+
 def night(world, machines):
+    """All machines, one after the other. What the Coordinator has to know, or nothing."""
     told, newest = [], None
     for row in [row for row in machines if row["on"]]:
-        line = {"utc": dt.datetime.fromtimestamp(world.now(), dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "machine": row["name"], "result": "done"}
+        line = entry(world, row["name"], result="done")
         try:
-            for left in reversed(range(CHECKS)):
-                why = world.not_now()
-                if not why or not left:
-                    break
-                world.sleep(60)
+            why = world.not_now()
             if why:
                 line.update(result="skipped", why=why)
             else:
@@ -266,8 +284,7 @@ def night(world, machines):
         log(line)
         if line["result"] != "done":
             break
-    if told:
-        world.tell("\n".join(told) + "\nLog: ~/.local/state/agent-ops/t3-nightly.jsonl")
+    return "\n".join([*told, "Log: ~/.local/state/agent-ops/t3-nightly.jsonl"]) if told else None
 
 
 def log(line):
@@ -280,8 +297,11 @@ def main(argv, world=None):
     if argv[:1] == ["there"]:
         return print(json.dumps({"look": look, "update": update, "programs": programs}[argv[1]](*argv[2:])))
     world, config = world or World(), HOME / ".config/agent-harness"
-    if not switched_on((config / "schedule-approvals.yaml").read_text(), world.host):
-        return print("t3-nightly: off (its row in schedule-approvals.yaml)")
+    if (config / "t3-nightly.off").exists():
+        return print("t3-nightly: off (%s is there)" % (config / "t3-nightly.off"))
+    approved, why = borrow("plane-sync/plane_sync_gate.py", "approval")((config / "schedule-approvals.yaml").read_text(), world.host, "t3-nightly")
+    if not approved:
+        return print("t3-nightly: off (its row in schedule-approvals.yaml: %s)" % why)
     LOGS.mkdir(parents=True, exist_ok=True)
     with open(LOGS / "t3-nightly.lock", "a") as lock:   # shared with the job that applies the dotfiles on the agent host
         for left in reversed(range(5)):
@@ -290,9 +310,11 @@ def main(argv, world=None):
                 break
             except BlockingIOError:
                 if not left:
-                    return log({"machine": "all", "result": "skipped", "why": "another job holds t3-nightly.lock"})
+                    return log(entry(world, "all", result="skipped", why="another job holds t3-nightly.lock"))
                 world.sleep(60)
-        night(world, json.loads((config / "t3-nightly.json").read_text())["machines"])
+        told = night(world, json.loads((config / "t3-nightly.json").read_text())["machines"])
+    if told:   # without the lock: this can take hours
+        world.tell(told)
 
 
 if __name__ == "__main__":
