@@ -272,7 +272,8 @@ His newest answer about the fault counts, whichever ID he read it under.
 A finding is the same fault when it names the ID of the earlier one or says the same
 in the same words. A doubt names it at the start of its reason. So every later brief
 lists the faults the owner said no to and asks the reviewers to name the ID. If one
-words such a fault anew and names no ID, no code sees that it is the same.
+words such a fault anew and names no ID, no code sees that it is the same. So the end
+notice asks the lead to check that by eye.
 
 Every later brief lists the findings that were declined or left for a follow-up,
 whoever raised them, with the reason. A reviewer gives one again, under its ID, only

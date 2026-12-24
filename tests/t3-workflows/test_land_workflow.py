@@ -1554,11 +1554,13 @@ assert(!fs.existsSync(file('decision')));
 cli('settle','7',later,'fixed'); fix('try-2',"print('a   b')\n");
 says=()=>({findings:[note({key:later,breaks:'It charges twice at night.',serious:true,already:true})]});
 // The third round no longer rechecks the first number, but it still hears of the no.
-const {brief}=(await review()).agents[0], no=brief.slice(brief.indexOf('The owner said no to leaving these faults in.'),brief.indexOf('This change was reviewed before.'));
+const round3=await review(), {brief}=round3.agents[0], no=brief.slice(brief.indexOf('The owner said no to leaving these faults in.'),brief.indexOf('This change was reviewed before.'));
 assert.equal(no.split('\n')[1],id+': price.py:1 '+why); assert(no.includes('give its ID as the key')); assert(no.includes('start fitsReason with its ID and a colon')); same(no.trim().split('\n').length,2);
 await refused(last+' is '+id+' again');
+// The lead is asked to look for one that names no number, but not when there is nothing to read.
+assert(round3.sends[0].body.includes('The owner said no to '+id+': check yourself whether a finding without that ID is the same fault. If it is, fix it.'),round3.sends[0].body);
 // A real repair ends it, and so does his yes.
-cli('settle','7',last,'fixed'); fix('try-3',"print('a    b')\n"); says=()=>({}); await review();
+cli('settle','7',last,'fixed'); fix('try-3',"print('a    b')\n"); says=()=>({}); assert(!(await review()).sends[0].body.includes('said no to'));
 assert.equal((await tried()).outcome,'merged');
 Object.assign(data[7],{state:'open',merged:false});
 fix('try-4',"print('a     b')\n"); says=()=>({findings:[note({key:id,breaks:'It charges twice again.',serious:true})]}); await review(); cli('settle','7','5-'+first.name+'-1','declined','It is meant to.');

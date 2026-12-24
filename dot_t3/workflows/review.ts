@@ -193,11 +193,11 @@ workflow("review", {
         log("review", "unchanged", start, { reviewer: seat.name, head: item.head, round, covers, fits: before.fits, reason: "nothing changed since this reviewer last finished" });
       } else jobs.push({ seat, kind: since ? "fixes" : "full", from, conflict, fixed, before, settled: settled(seat), answered: answered(seat, before), refused });
     }
-    return { item, at, round, jobs, start, all, reviewers, covers };
+    return { item, at, round, jobs, start, all, reviewers, covers, refused: refused.map(({ id }) => id) };
   });
   if (opened.reason) return yield* end(Date.now(), () => ({ outcome: "refused", summary: opened.reason! }));
   const { item, at, round, start, all, reviewers, covers }: { item: Loaded; at: { head: string; intent: string }; round: number; start: number; all: string[]; reviewers: Reviewer[]; covers: number[] } = opened.value;
-  const jobs: Job[] = opened.value.jobs;
+  const jobs: Job[] = opened.value.jobs, refused: string[] = opened.value.refused ?? [];
 
   let hints: string[] = [];
   if (jobs.some(job => job.kind === "full")) {
@@ -313,6 +313,7 @@ workflow("review", {
       ...(waiting.length ? ["Run change review " + p.pr + " again."] : []),
       ...(circles ? ["This looks like it is going in circles: " + circles + "."] : []),
       ...(open.length ? ["Read them with change settle " + p.pr + (answers ? " and mark each one that says NOT MARKED. Repair the cause in every place where it does harm, not only the example." : ".")] : []),
+      ...(open.length && refused.length ? ["The owner said no to " + refused.join(", ") + ": check yourself whether a finding without that ID is the same fault. If it is, fix it."] : []),
     ].join(" ") };
   });
 }));
