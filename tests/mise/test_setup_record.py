@@ -6,6 +6,7 @@ to MISE_LOG_FILE. Run: python3 -m unittest discover -s tests/mise
 """
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -13,6 +14,9 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 SCRIPT = REPO / "run_onchange_after_10_mise_bootstrap.sh.tmpl"
+TOOLS = "sh bash env awk basename cat cut date dirname grep ls mkdir mkfifo mktemp rm sed sleep tail tee tr uname".split()
+# Where the script looks for a mise that is not on PATH; a test must never start the machine's own.
+MACHINE_MISE = ("/opt/homebrew/bin/mise", "/usr/local/bin/mise")
 PROFILES = ("personal", "axon-work-computer")
 
 FAKE_MISE = r"""#!/bin/sh
@@ -33,6 +37,12 @@ esac
 """
 
 
+def link_tools(folder):
+    """Only these tools, so that nothing else on the machine (its mise above all) can be found on PATH."""
+    for name in TOOLS:
+        (folder / name).symlink_to(shutil.which(name, path="/usr/bin:/bin"))
+
+
 class SetupRecordTest(unittest.TestCase):
     def run_script(self, profile="personal", *, rust="echo rust ready", mise=True, **env_extra):
         with tempfile.TemporaryDirectory() as tmp:
@@ -45,11 +55,15 @@ class SetupRecordTest(unittest.TestCase):
             rendered = subprocess.run(["chezmoi", "--source", str(REPO), "--config", str(cfg), "--config-format", "yaml", "--destination", str(home),
                                        "execute-template"], input=SCRIPT.read_text(), capture_output=True, text=True, env=dict(os.environ, HOME=str(home)), check=True).stdout
             script = root / "script.sh"
+            for path in MACHINE_MISE:
+                self.assertIn(path, rendered)
+                rendered = rendered.replace(path, str(root / "no-mise-here"))
             script.write_text(rendered)
+            link_tools(bin_dir)
             if mise:
                 (bin_dir / "mise").write_text(FAKE_MISE)
                 (bin_dir / "mise").chmod(0o755)
-            env = {"HOME": str(home), "PATH": "%s:/usr/bin:/bin" % bin_dir, "TMPDIR": str(scratch), "GITHUB_TOKEN": "plainvalue-of-the-token",
+            env = {"HOME": str(home), "PATH": str(bin_dir), "TMPDIR": str(scratch), "GITHUB_TOKEN": "plainvalue-of-the-token",
                    "FAKE_RUST": rust, **env_extra}
             r = subprocess.run(["sh", str(script)], capture_output=True, text=True, env=env, timeout=60)
             log = home / ".local/state/mise-bootstrap/steps.jsonl"
@@ -102,6 +116,7 @@ class SetupRecordTest(unittest.TestCase):
         secrets = {
             "plainvalue-of-the-token": "remote said plainvalue-of-the-token is bad",
             "gh" + "p_" + "a1B2" * 9: "bad credential gh" + "p_" + "a1B2" * 9,
+            "proxyuser:proxypass@10.0.0.1:3128": "curl: (5) Could not resolve proxy: proxyuser:proxypass@10.0.0.1:3128",
             "hunter2hunter2": "DB_PASSWORD=hunter2hunter2",
             "two words": 'password: "two words"',
             "flagvalue99": "curl --token flagvalue99 x",
@@ -112,7 +127,7 @@ class SetupRecordTest(unittest.TestCase):
             "MIIEkeybody": "-----BEGIN RSA PRIVATE" + " KEY-----\nMIIEkeybody\n-----END RSA PRIVATE" + " KEY-----",
         }
         rust = "cat <<'TXT'\nreason before\n%s\nreason after\nTXT\nexit 1" % "\n".join(secrets.values())
-        r, records = self.run_script(rust=rust)
+        r, records = self.run_script(rust=rust, https_proxy="proxyuser:proxypass@10.0.0.1:3128")
         (failed,) = [s for s in records if s["step"] == "install-rust"]
         for secret in secrets:
             with self.subTest(secret=secret):

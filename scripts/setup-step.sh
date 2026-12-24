@@ -1,10 +1,13 @@
 #!/bin/sh
+# errexit: not used because this script must outlive a failing step to write its record.
 # Runs one step of setting up a computer and leaves one JSON line about it in ~/.local/state/mise-bootstrap/steps.jsonl: the step, ok, failed or
 # stopped, and for a step that did not end well its last lines without secrets. The step keeps its output on the screen and its exit code; when the
-# record cannot be written, the step runs all the same. Plain sh with the tools macOS and a fresh Linux have. Used by run_onchange_after_10_mise_bootstrap.sh.tmpl.
+# record cannot be written, the step runs all the same. Plain sh with the tools macOS and a fresh Linux have. Used by run_onchange_after_10_mise_bootstrap.sh.tmpl and, on a
+# machine set up with the README's block, by chezmoi for every .sh script (its `interpreters` setting).
 #
 #   setup-step.sh mise ARGS...            run a mise command; its reason comes from mise's own log file, so mise keeps the terminal
 #   setup-step.sh --task SCRIPT           run a mise task's script (mise calls this through MISE_UNIX_DEFAULT_INLINE_SHELL_ARGS and sets MISE_TASK_NAME)
+#   setup-step.sh --script FILE           run one of chezmoi's scripts; one that runs at every apply leaves a line only when it does not end well
 #   setup-step.sh --failed NAME           record a step that failed before it could run; the reason comes on stdin
 #
 # SETUP_RUN, when set, is the id that ties the lines of one run together.
@@ -28,7 +31,7 @@ without_secrets() {
     -e 's/(^|[^A-Za-z0-9])(sk-|xox[baprs]-|glpat-|npm_|ops_|eyJ|AKIA|ASIA|AGE-SECRET-KEY-)[A-Za-z0-9._-]{12,}/\1[redacted]/g' \
     -e 's/(gh[pousr]_|github_pat_)[A-Za-z0-9_]+/[redacted]/g' \
     -e 's/op:\/\/[^[:space:]"]+/[redacted]/g' |
-    awk 'BEGIN { for (k in ENVIRON) if (toupper(k) ~ /TOKEN|SECRET|PASS|KEY|CREDENTIAL/ && length(ENVIRON[k]) >= 8 && !index("[redacted]", ENVIRON[k])) secret[ENVIRON[k]] }
+    awk 'BEGIN { for (k in ENVIRON) if (toupper(k) ~ /TOKEN|SECRET|PASS|KEY|CREDENTIAL|PROXY/ && length(ENVIRON[k]) >= 8 && !index("[redacted]", ENVIRON[k])) secret[ENVIRON[k]] }
       { for (s in secret) while (i = index($0, s)) $0 = substr($0, 1, i - 1) "[redacted]" substr($0, i + length(s)); print }'
 }
 
@@ -51,12 +54,39 @@ record() (
       "${SETUP_RUN:-}" "$1" "$result" "$2" "$(($(date +%s) - started))" "$why" >> "$dir/steps.jsonl"
 ) 2>/dev/null
 
+# run_recorded NAME COMMAND...: the command, with its output on the screen and in the log.
+run_recorded() {
+  name="$1"
+  shift
+  if [ -z "$tmp" ] || ! mkfifo "$tmp/out" "$tmp/err" 2>/dev/null; then
+    "$@" || status=$?
+    return 0
+  fi
+  err="$tmp/err"
+  if [ -t 1 ] && [ -t 2 ]; then err="$tmp/out"; fi # one pipe, so that lines keep their order on a terminal
+  {
+    tee -a "$tmp/log" < "$tmp/out" &
+    [ "$err" = "$tmp/out" ] || tee -a "$tmp/log" < "$tmp/err" >&2 &
+    wait
+    [ ! -d "$tmp" ] || : > "$tmp/ended"
+  } &
+  { "$@" > "$tmp/out" 2> "$err"; } 2>/dev/null || status=$? # the outer 2> hides bash's own "Terminated" line
+  # Up to 5 seconds for the last lines: a service the step started may keep the pipe open for good.
+  tries=0
+  until [ -e "$tmp/ended" ] || [ "$tries" -ge 50 ]; do
+    tries=$((tries + 1))
+    sleep 0.1
+  done
+  if [ "$status" -ne 0 ] || [ "$only_failures" = no ]; then record "$name" "$status" "$tmp/log"; fi
+}
+
 started="$(date +%s)"
 status=0
+only_failures=no
 mode="$1"
 [ "$mode" = mise ] || shift
 
-tmp="$(mktemp -d 2>/dev/null)" && : > "$tmp/log" && mkfifo "$tmp/out" "$tmp/err" || tmp=""
+tmp="$(mktemp -d 2>/dev/null)" && : > "$tmp/log" || tmp=""
 trap '[ -z "$tmp" ] || rm -rf "$tmp"' EXIT
 # A signal reaches the step too; this script outlives it to write the line.
 trap : HUP INT TERM
@@ -67,19 +97,15 @@ case "$mode" in
     ;;
   --task)
     unset MISE_UNIX_DEFAULT_INLINE_SHELL_ARGS # for this task only, not for what a mise call inside it starts
-    if [ -z "$tmp" ]; then
-      sh -o errexit -c "$@" || status=$?
+    run_recorded "${MISE_TASK_NAME:-task}" sh -o errexit -c "$@"
+    ;;
+  --script)
+    name="$(basename "$1" | sed 's/^[0-9]*\.//')" # chezmoi runs a copy named <number>.<script>
+    if [ "$name" = 10_mise_bootstrap.sh ]; then
+      "$@" || status=$? # it records its own steps
     else
-      tee -a "$tmp/log" < "$tmp/out" &
-      if [ -t 1 ] && [ -t 2 ]; then
-        err="$tmp/out" # one pipe, so that lines keep their order on a terminal
-      else
-        err="$tmp/err"
-        tee -a "$tmp/log" < "$tmp/err" >&2 &
-      fi
-      { sh -o errexit -c "$@" > "$tmp/out" 2> "$err"; } 2>/dev/null || status=$? # the outer 2> hides bash's own "Terminated" line
-      wait
-      record "${MISE_TASK_NAME:-task}" "$status" "$tmp/log"
+      ls "${CHEZMOI_SOURCE_DIR:-.}"/run_on*_"$name"* >/dev/null 2>&1 || only_failures=yes
+      run_recorded "$name" "$@"
     fi
     ;;
   mise)
