@@ -200,8 +200,8 @@ HOMELAB_SERVICES = ("docker",)   # ... and for the homelab: a privileged dind si
 DOCKER_CLASS = "kgate-docker"
 DOCKER_HOST = "tcp://127.0.0.1:2375"   # the daemon listens on the pod's loopback only: no socket file, no group, no TLS
 DOCKER_READY_S = 120         # how long the dind sidecar has to pass its startup probe (`docker info`) when the profile says nothing
-DOCKER_SIDECAR_DISK, DOCKER_SIDECAR_DISK_LIMIT = "512Mi", "1Gi"   # the sidecar's own ephemeral-storage request and limit (its writable layer and logs). Every container has both, set here and not left to the API server (it admits a pod with none, and the kubelet enforces a pod's disk only when every container has a limit). Its images and layers are in the data root, an emptyDir sized by the pod's limit. They come out of the profile's disk: the job container gets the rest
-# A Docker pod's disk in total, when the profile says nothing (the plan's campaign default): the request, and the limit that is also the data root's sizeLimit. A profile that sets only the request gets the larger of this limit and the request.
+DOCKER_SIDECAR_DISK, DOCKER_SIDECAR_DISK_LIMIT = "512Mi", "1Gi"   # the sidecar's own ephemeral-storage request and limit (its writable layer and logs). Every container has both, set here and not left to the API server (it admits a pod with none, and the kubelet enforces a pod's disk only when every container has a limit). Its images and layers are in the data root: in memory (DOCKER_DATA), or with data_on_disk an emptyDir sized by the pod's limit. They come out of the profile's disk: the job container gets the rest
+# A Docker pod's disk in total, when the profile says nothing (the plan's campaign default): the request, and the limit that is also the data root's sizeLimit when the data is on disk. A profile that sets only the request gets the larger of this limit and the request.
 DOCKER_EPHEMERAL, DOCKER_EPHEMERAL_LIMIT = "24Gi", "40Gi"
 DOCKER_SETTLE_S, DOCKER_SETTLE_POLL_S = 5, 1   # after a CMD that failed, how long the pod's status is read again for the daemon's end: a docker client is cut off the moment the daemon dies, and the kubelet shows it about a second later
 DOCKER_SETTLE_CLOCK = time
@@ -405,7 +405,7 @@ def parse_profile(text):
         request = ephemeral or (DOCKER_EPHEMERAL if docker_job else EPHEMERAL_DEFAULT)
         if mem_bytes(ephemeral_limit) < mem_bytes(request):
             raise Unavailable("profile ephemeral_storage_limit must be at least ephemeral_storage, got ephemeral_storage_limit=%r and ephemeral_storage=%r" % (ephemeral_limit, request))
-    if docker_job:   # a Docker pod always has a disk request and a limit the kubelet enforces (the data root's sizeLimit is the limit)
+    if docker_job:   # a Docker pod always has a disk request and a limit the kubelet enforces (with data_on_disk the data root's sizeLimit is the limit)
         ephemeral = ephemeral or DOCKER_EPHEMERAL
         ephemeral_limit = ephemeral_limit or max(DOCKER_EPHEMERAL_LIMIT, ephemeral, key=mem_bytes)
         if mem_bytes(ephemeral) <= mem_bytes(DOCKER_SIDECAR_DISK) or mem_bytes(ephemeral_limit) <= mem_bytes(DOCKER_SIDECAR_DISK_LIMIT):
@@ -3583,9 +3583,9 @@ class Job:
                 if self.cluster.kind != "kubectl":
                     gone = self.evicted()
                     if gone:   # read before cleanup deletes the pod; the result is still unknown (CMD may have had effects), so exit 69 and no rerun
-                        raise Unavailable("evicted: " + gone)
+                        raise Unavailable("; ".join(filter(None, ("evicted: " + gone, self.docker_data_reason()))))
                     why = self.end_reason_text()
-                    trouble = self.files_reason("OOMKilled" in why or "oom_kill" in why)
+                    trouble = "; ".join(filter(None, (self.docker_data_reason(), self.files_reason("OOMKilled" in why or "oom_kill" in why))))
                     if trouble:   # part of why the pod went, so the record's lost_pod says it too
                         self.rec["lost_pod"] = "; ".join(filter(None, (self.rec.get("lost_pod"), trouble)))
                         why = "; pod end reason: " + self.rec["lost_pod"]
@@ -3634,7 +3634,8 @@ class Job:
             raise Unavailable("the network rule for unknown code was not seen in force on %s: the job may reach the home network, so nothing of the repository ran. The rule is k8s/kgate in the homelab repository; "
                               "with it this works as you typed it: %s" % (self.rec["node"], self.again()))
         docker_full = self.docker_data_reason()
-        trouble = docker_full or self.files_reason()
+        own_files = self.files_reason()   # also when Docker's space is the reason: the record has both
+        trouble = docker_full or own_files
         if trouble and "running" not in seen:
             raise Unavailable(trouble + " (CMD not run)")
         if "hash" in seen and seen["hash"].startswith("MISMATCH"):
@@ -3862,6 +3863,10 @@ SUMMARIES = (   # the line each runner ends with: `count` is the number of skipp
     re.compile(r"^ *\d+ pass\n(?: *(?P<count>\d+) skip\n)?", re.M))                                                                          # bun test
 
 
+OTHER_TESTS = ("run it with the project's own test command from its own folder, for example `run-and-wake -- kgate -- go test ./...`, `run-and-wake -- kgate -- cargo test --workspace` "
+               "or `run-and-wake -- kgate -- mvn test`")   # the same for every folder: which command is right is written in the project, and a wrong one can look like a passed test
+
+
 class Refused(Exception):
     """`kgate test` cannot place what was typed. The message says what to type instead."""
 
@@ -3981,28 +3986,15 @@ def test_plan(args):
         if name:
             raise Refused("a test name needs its file: type `kgate test FILE NAME`")
         if python and js:
-            raise Refused("%s has Python and JavaScript tests: type one file at a time, or `run-and-wake -- kgate -- python3 -m unittest discover -s %s` for its Python tests" % (asked, shlex.quote(os.path.relpath(path, root or os.getcwd()))))
+            raise Refused("%s has Python and JavaScript tests: type one file at a time" % asked)
     else:
         python, js = ([path] if pattern.fullmatch(os.path.basename(path)) else [] for pattern in (PY_TEST, JS_TEST))
     if not python and not js:
-        raise Refused("%s has no test file (test_*.py, *_test.py, *.test.ts and the like): for any other command type `%s`" % (asked, other_tests(path, root) if STANDARD and root else "run-and-wake -- kgate -- CMD"))
+        raise Refused("%s has no Python or JavaScript test file (test_*.py, *_test.py, *.test.ts and the like), and `kgate test` runs no others: %s" % (asked, OTHER_TESTS))
     cwd, cmd, one, note = (python_plan if python else js_plan)(path, python or js, name, root or folder)
     if STANDARD and root:   # every repository has settings then, and strange code does not run on this computer
         return cwd, cmd, one and own_repository(root), note, True
     return cwd, cmd, one, note, bool(root) and os.path.exists(os.path.join(root, "kgate.toml"))
-
-
-def other_tests(path, root):
-    """What to type for tests in another language, of a file's folder or of a folder and all below it: the usual command, in the folder that holds the project's own file. The job
-    fetches the language."""
-    folder = path if os.path.isdir(path) else os.path.dirname(path)
-    for name, cmd in (("go.mod", "go test %s"), ("Cargo.toml", "cargo test"), ("pom.xml", "mvn test"), ("Gemfile", "sh -c 'bundle install && bundle exec rake test'")):
-        at = nearest(folder, root, name)
-        if at:
-            package = "./" + os.path.relpath(folder, at) + ("/..." if folder == path else "")
-            cmd = cmd.replace("%s", shlex.quote(package.replace("/./", "/")))
-            return ("" if at == os.getcwd() else "cd %s && " % shlex.quote(os.path.relpath(at))) + "run-and-wake -- kgate -- " + cmd
-    return "run-and-wake -- kgate -- CMD"
 
 
 def plain(text):

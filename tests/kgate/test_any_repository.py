@@ -526,20 +526,13 @@ class Any(T.Black):
             self.assertEqual((done.returncode, rec["ran"]), (0, True), words + "\n" + done.stdout)
             return done.stdout, rec
 
-        # `kgate test` of a test in another language: one file and a folder, at the top and from below
-        for mark, file, did in (("go.mod", "x_test.go", "go test ./pkg"), ("Cargo.toml", "x_test.rs", "cargo test"), ("pom.xml", "x_test.java", "mvn test"), ("Gemfile", "x_test.rb", "bundle exec rake test")):
+        # `kgate test` of a test in another language names the usual commands as examples: each runs in its project's own folder
+        for mark, did in (("go.mod", "go test ./..."), ("Cargo.toml", "cargo test --workspace"), ("pom.xml", "mvn test")):
             project = root / ("sub-" + mark.split(".")[0])
-            (project / "pkg").mkdir(parents=True)
+            project.mkdir()
             (project / mark).write_text("")
-            (project / "pkg" / file).write_text("")
-            for cwd in (root, project, project / "pkg") if mark == "go.mod" else (root,):   # only Go's command names a folder
-                for path, below in ((project / "pkg" / file, ""), (project / "pkg", "/..." if mark == "go.mod" else "")):
-                    os.chdir(cwd)
-                    with self.assertRaises(K.Refused) as got:
-                        K.test_plan([os.path.relpath(path)])
-                    os.chdir(here)
-                    out, _ = typed(re.search("type `(.*)`$", str(got.exception))[1], cwd)
-                    self.assertIn("DID %s%s in %s\n" % (did, below, project.name), out)
+            out, _ = typed(next(c for c in re.findall("`(.*?)`", K.OTHER_TESTS) if did in c), project)
+            self.assertIn("DID %s in %s\n" % (did, project.name), out)
 
         # a refusal by the client: what was typed, and what the command it names has to do
         outside = self.tmp / "outside.toml"
@@ -628,10 +621,15 @@ class WayBack(unittest.TestCase):
         (repo / "kgate").write_text(off)
         T.git(repo, "init", "-q")
         (repo / "test_y.py").write_text("import unittest\nclass C(unittest.TestCase):\n    def test_a(self):\n        pass\n")
+        env = {**os.environ, "XDG_STATE_HOME": str(repo / "state"), "KGATE_SSH": "", "HOME": str(repo / "no-home")}   # a home without a cluster address
         for typed, code, says in ((("--", "true"), 69, "image must be pinned by digest"), (("test", "test_y.py"), 0, "ran here, exit 0")):
-            done = subprocess.run([sys.executable, "kgate", *typed], cwd=repo, capture_output=True, text=True, timeout=60, env={**os.environ, "XDG_STATE_HOME": str(repo / "state"), "KGATE_SSH": ""})
+            done = subprocess.run([sys.executable, "kgate", *typed], cwd=repo, capture_output=True, text=True, timeout=60, env=env)
             self.assertEqual(done.returncode, code, done.stdout + done.stderr)
             self.assertIn(says, done.stdout + done.stderr)
+        for name, text in (("kgate.toml", 'image = "%s"\n' % T.DIGEST), ("pytest.ini", ""), ("uv.lock", "")):   # its own image brings uv: the job gets the command as it is, with no fetch in front
+            (repo / name).write_text(text)
+        subprocess.run([sys.executable, "kgate", "test", "test_y.py"], cwd=repo, capture_output=True, timeout=60, env=env)
+        self.assertEqual(json.loads((repo / "state/kgate/log.jsonl").read_text().splitlines()[-1])["cmd"], "uv run python3 -m pytest test_y.py")
 
 
 class Test(unittest.TestCase):
@@ -667,33 +665,22 @@ class Test(unittest.TestCase):
         (self.repo / "test_shared.py").symlink_to("real/shared.py")
         self.assertEqual(K.test_plan(["test_shared.py"])[1], ["python3", "-m", "pytest", "test_shared.py"])
 
-    def test_a_folder_of_go_tests_is_asked_for_with_all_below_it(self):
-        (self.repo / "go.mod").write_text("")
+    def test_a_test_in_another_language_gets_the_same_line_whatever_the_folder_holds(self):
         (self.repo / "test_y.py").unlink()
-        (self.repo / "pkg").mkdir()
-        for typed, want in ((".", "./..."), ("pkg", "./pkg/...")):
-            self.assertIn("-- go test %s`" % want, self.told(typed))
+        (self.repo / "p").mkdir()
+        said = set()
+        for mark, file in (("go.mod", "x_test.go"), ("Cargo.toml", "a.rs"), ("pom.xml", "ATest.java"), ("Gemfile", "a_spec.rb"), ("build.gradle", "BTest.java")):
+            (self.repo / mark).write_text("")
+            (self.repo / "p" / file).write_text("")
+            for typed in ("p/" + file, "p", "."):
+                said.add(self.told(typed).partition(", and `kgate test` runs no others: ")[2])
+        self.assertEqual(said, {K.OTHER_TESTS})
+        for cmd in ("go test ./...", "cargo test --workspace", "mvn test"):
+            self.assertIn("`run-and-wake -- kgate -- %s`" % cmd, K.OTHER_TESTS)
 
-    def test_a_test_in_another_language_is_refused_with_the_command_to_type(self):
-        for mark, want in (("go.mod", "kgate -- go test ./pkg/utils"), ("Cargo.toml", "kgate -- cargo test"), ("pom.xml", "kgate -- mvn test"), ("Gemfile", "kgate -- sh -c 'bundle install && bundle exec rake test'"), (None, "kgate -- CMD")):
-            (self.repo / "pkg/utils").mkdir(parents=True, exist_ok=True)
-            (self.repo / "pkg/utils/x_test.go").write_text("")
-            if mark:
-                (self.repo / mark).write_text("")
-            with self.assertRaises(K.Refused) as got:
-                K.test_plan(["pkg/utils/x_test.go"])
-            self.assertIn(want + "`", str(got.exception))
-            if mark:
-                (self.repo / mark).unlink()
-
-    def test_the_command_to_type_runs_in_the_projects_own_folder(self):
-        (self.repo / "go/pkg").mkdir(parents=True)
-        (self.repo / "go/go.mod").write_text("")
-        (self.repo / "go/pkg/x_test.go").write_text("")
-
-        self.assertRegex(self.told("go/pkg/x_test.go"), r"type `cd go && run-and-wake -- kgate -- go test \./pkg`$")
-        os.chdir(self.repo / "go/pkg")
-        self.assertIn("type `cd .. && run-and-wake -- kgate -- go test ./pkg`", self.told("x_test.go"))
+    def test_a_folder_with_tests_for_two_runners_is_typed_one_file_at_a_time(self):
+        (self.repo / "a.test.js").write_text('import "node:test"')
+        self.assertTrue(self.told(".").endswith("has Python and JavaScript tests: type one file at a time"), self.told("."))
 
 
 class Languages(unittest.TestCase):
