@@ -293,14 +293,14 @@ class Checks(Case):
             world.not_now()
 
     def test_a_night_counts_only_when_it_begins_at_the_hour_of_the_timer(self):
-        """With systemd's own words: the timer as delivered, and one with a local time. Not when an install after the hour made systemd start it."""
+        """With systemd's own words: the timer as delivered, and one with another hour. Not when an install after the hour made systemd start it."""
         timer = self.home / ".config/systemd/user/t3-nightly.timer"
         self.put(timer, "")
         delivered = next(line for line in (ROOT / "dot_config/systemd/user/t3-nightly.timer").read_text().splitlines() if line.startswith("OnCalendar="))
         self.live_here()
-        for hour, clock in ((delivered, time.gmtime), ("OnCalendar=*-*-* 05:30:00", time.localtime)):
+        for hour in (delivered, "OnCalendar=*-*-* 05:30:00"):
             self.put(self.home / "bin/systemctl", "#!/bin/sh\ncase \"$*\" in *TimersCalendar*t3-nightly.timer*) echo '{ %s ; next_elapse=Fri 2026-12-25 05:30:00 PST }' ;; esac\n" % hour)
-            at = next(t for t in range(0, 172800, 60) if time.strftime("%H:%M:%S", clock(t)) in hour)
+            at = next(t for t in range(0, 172800, 60) if time.strftime("%H:%M:%S", time.localtime(t)) in hour)
             for installed, after, counts in ((-3600, 0, True), (-3600, 90, True), (-3600, 1800, True), (-3600, 4 * 3600, False), (-7200, -60, False), (30, 60, False), (900, 900, False)):
                 os.utime(timer, (at + installed, at + installed))
                 world = self.job.World()
