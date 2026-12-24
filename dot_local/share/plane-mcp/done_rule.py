@@ -4,10 +4,8 @@ Both ways the Plane tools are served use it: `plane-mcp` runs this file as a pri
 """
 import asyncio
 
-import requests
 from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware import Middleware
-from plane.errors import HttpError
 from plane_mcp.__main__ import get_stdio_mcp
 from plane_mcp.client import get_plane_client_context
 
@@ -16,12 +14,9 @@ REFUSED = 'Nothing was written. An item is finished only with: plane-item transi
 
 
 def group_of(project, state):
-    """The state's group, or None when Plane does not say: then Plane answers the write itself."""
+    """The state's group. When Plane does not say, the error ends the call, so nothing is written unchecked."""
     client, workspace = get_plane_client_context()
-    try:
-        return client.states.retrieve(workspace, project, state).group
-    except (HttpError, requests.RequestException):
-        return None
+    return client.states.retrieve(workspace, project, state).group
 
 
 class DoneRule(Middleware):

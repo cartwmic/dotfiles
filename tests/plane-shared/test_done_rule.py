@@ -89,8 +89,8 @@ class DoneRule(unittest.TestCase):
             self.assertFalse(refused, text)
             self.assertEqual(self.plane.writes.pop(), ("PATCH", ITEMS + "item-1/", given))
         self.plane.away = True
-        call("workitem", {"action": "update", **write, "state": "s-done"})
-        self.assertEqual(len(self.plane.writes), 1, "Plane does not say which group: the write goes on, and Plane answers it")
+        self.assertTrue(call("workitem", {"action": "update", **write, "state": "s-done"})[0])
+        self.assertEqual(self.plane.writes, [], "Plane does not say which group: nothing is written")
 
     def test_the_private_copy(self):
         run = self.start("plane-mcp/done_rule.py", stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)

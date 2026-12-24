@@ -69,9 +69,9 @@ runScenario(async () => {
   same(C.checkStateFile(f, NOW).reason, 'stale', 'a note not newer than before the update is stale');
   put('', NOW + 5000);
   same(C.checkStateFile(f, NOW).reason, 'empty', 'an empty note is empty');
-  put('## Thread ids\n' + 'a line\n'.repeat(60), NOW + 5000);
+  put('## Thread ids\n' + '- a line\n'.repeat(60), NOW + 5000);
   same(C.checkStateFile(f, NOW).reason, 'too-long', 'a note of 61 lines is too long');
-  put('## Thread ids\n' + 'a line\n'.repeat(59), NOW + 5000);
+  put('## Thread ids\n' + '- a line\n'.repeat(59), NOW + 5000);
   same([C.checkStateFile(f, NOW).ok, C.checkStateFile(f, NOW).lines], [true, 60], 'a note of exactly 60 lines passes');
   // open work: only four parts may stand in the note, and the reason names the others and the board
   const partsOf = (...parts) => ['# Coordinator State (rewritten)', 'Last daily look: 2026-12-24T17:00Z', ...parts.flatMap((part) => [`## ${part}`, '- a line'])].join('\n') + '\n';
@@ -84,9 +84,9 @@ runScenario(async () => {
   }
   // outside those parts only the title, blank lines and the daily look may stand, whatever the loose text looks like
   const top = '# Coordinator State\n\nLast daily look: 2026-12-24T17:00Z\n';
-  const parts = '## Standing instructions\n- **Rule:** text\nTHREADS: one, two\n**Bold label**\nHe said:\n- so it goes\n';
+  const parts = '## Standing instructions\n- **Rule:** text\n  more of it\n1. He said:\n* so it goes\n\n## Held threads\nNone.\n';
   put(top + parts, NOW + 5000);
-  same(C.checkStateFile(f, NOW).ok, true, 'text inside an allowed part is not judged');
+  same(C.checkStateFile(f, NOW).ok, true, 'list items in an allowed part are not judged');
   for (const [note, named] of [
     [top + 'Conversations in flight: change 3 waits\n' + parts, 'Conversations in flight: change 3 waits'],
     [top + '**In flight:** change 3\n' + parts, '**In flight:** change 3'],
@@ -95,6 +95,8 @@ runScenario(async () => {
     [top + '# In flight\n' + parts, '# In flight'],
     [top + parts + '# In flight\n- change 3\n', '# In flight'],
     [top + parts + '### In flight\n- change 3\n', '### In flight'],
+    [top + parts + '**Conversations in flight:**\n- change 3\n', '**Conversations in flight:**'],
+    [top + parts + 'In flight: change 3\n', 'In flight: change 3'],
     [top, 'none of the four parts'],
     ['- change 3\n', '- change 3'],
     [top + 'a\nb\nc\nd\n' + parts, 'a, b, c'],
@@ -266,7 +268,7 @@ runScenario(async () => {
     return { outcome: r.result.outcome, calls: r.calls, rows: rows.filter((x) => x.action !== 'notice-check'), notices, note: text(statePath), saved: text(savedPath), reads, runId: r.runId, journal: script.journal };
   }
 
-  const LINES = (n) => '## Thread ids\n' + 'a line\n'.repeat(n - 1);
+  const LINES = (n) => '## Thread ids\n' + '- a line\n'.repeat(n - 1);
   const NOTE = '# Coordinator State\n## Standing instructions\n- Michael: standing rule\n- None.\n';
   const names = (r) => r.calls.map((x) => x.name);
   const outcomes = (r) => r.rows.map((x) => x.outcome);
