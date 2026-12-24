@@ -297,7 +297,7 @@ class InstructionProfileTests(unittest.TestCase):
         rule, before = body[start : body.index('**"More"**')], body[:start]
         self.assertNotIn('"catch me up" and the like', before)
         for phrase in ("Run `fleet-view --catch-up` and write one message", "Do not post that output, nor the short `fleet-view` text", "`End of the material.`",
-                       "I have read nothing you wrote since my last message before this one", "every open item once", "your recommendation",
+                       "I have read nothing you wrote since my last message before this one", "every question to me has a card, so take none from the chat", "your recommendation",
                        'which numbers a plain "yes to all" answers', "write only what is true now"):
             self.assertIn(phrase, rule)
 
