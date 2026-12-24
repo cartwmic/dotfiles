@@ -1130,14 +1130,14 @@ class Installation(unittest.TestCase):
         row = self.check_live(home, 1)
         self.assertNotIn("hidden-", json.dumps(row))
         self.assertEqual({f["item"] for f in row["failures"] if f["kind"] == "hook-file"}, set(files))
-        self.assertIn(("pi", "browse-only/shell"), [(f["harness"], f["item"]) for f in row["failures"]])
+        self.assertIn(("pi", "browse-only/bash"), [(f["harness"], f["item"]) for f in row["failures"]])
 
     def test_codex_user_prompt_submit_requires_its_own_trust_record(self):
         source = self.private_source("prompt-hook")
         home = self.scratch_home(source=source)
         home.install("skills")
         modifier = source / "dot_codex/modify_hooks.json.tmpl"
-        extra = '.hooks.UserPromptSubmit = [{hooks: [{type: "command", command: "true"}]}]'
+        extra = '.hooks.UserPromptSubmit = [{hooks: [{type: "command", command: "true lead_turn_end.py"}]}]'  # a script the list names
         modifier.write_text(f"(\n{modifier.read_text()}\n) | jq '{extra}'\n")
         path = home.home / ".codex/hooks.json"
         path.write_text(home.run(["jq", extra], path.read_text()))

@@ -649,6 +649,7 @@ NOT_GUARDS = {
     "afteragentresponse cursor_agent_check.py": "keeps the reply for the check at the end of the turn, which does not get it in Cursor",
     "coordinator-helper-gate": "the work computer's coordinator only",
     "axon-playbook": "the work computer's coordinator only",
+    "playbook-context": "the same, in Claude Code",
     "hindsight": "recalls memory by itself; elsewhere the agent calls the memory tools, as the instructions say",
     "openrouter-gate": "for a model service that only Pi uses",
     "claude-compat-guard": "for the way Pi reaches Claude models",
@@ -816,7 +817,7 @@ def unnamed(harness, event, group):
     """(name, what to do) for a hook of ours that no list here names: then nobody has said which harnesses need it, or for which tools."""
     for action, command, matcher in commands(harness, event, group):
         guards = [guard for guard in GUARDS if GUARDS[guard][0] == action and in_command(guard, command)]
-        scripts = set(re.findall(r"[\w-]+\.(?:py|sh|ts|js|mjs)\b|(?<=\.local/bin/)[\w-]+", command)) or {command[:60]}
+        scripts = set(re.findall(r"[\w-]+\.(?:py|sh|ts|js|mjs)\b|(?<=/bin/)(?!python3\b)[\w-]+", command)) or {command[:60]}
         known = {name for guard in guards for name in in_command(guard, command)}
         yield from ((name, "a new check: name it in GUARDS or NOT_GUARDS")
                     for name in scripts - known if not {name, f"{action} {name}"} & set(NOT_GUARDS))
