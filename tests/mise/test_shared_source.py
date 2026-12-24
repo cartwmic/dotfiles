@@ -110,6 +110,17 @@ class Machines(unittest.TestCase):
         self.assertFalse([name for name, text in files.items() if "disable_tools" in tomllib.loads(text).get("settings", {})])
         self.assertFalse({"conf.d/00-personal.toml", "conf.d/agent-kit.toml"} & set(files))
 
+    def test_a_work_computer_with_the_kit_on_keeps_lean_change_switched_off_and_a_personal_one_loses_that_file(self):
+        with_kit = render("axon-work-computer", {**WORK_DATA, "chezmoi": {"os": "darwin"}, "agentKit": {"enabled": True}})
+        self.assertEqual({**self.files["work darwin"], "conf.d/agent-kit.toml": with_kit["conf.d/agent-kit.toml"]}, with_kit)
+        self.assertEqual(tomllib.loads(with_kit["conf.d/agent-kit.toml"]), {"settings": {"disable_tools": ["lean-change"]}})
+        personal = source_tree.ScratchChezmoi("personal")
+        old = personal.home / ".config/mise/conf.d/agent-kit.toml"
+        old.parent.mkdir(parents=True)
+        old.write_text(with_kit["conf.d/agent-kit.toml"])
+        done = personal.run("apply", "--force", old, text=True)
+        self.assertEqual((done.returncode, old.exists()), (0, False), done.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

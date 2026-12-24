@@ -449,10 +449,8 @@ bin/herdr-jump
 .local/share/mistakes-report/copy_landing_log.py
 {{ end -}}
 
-# Retired 2026-12-24: Loop Engine on personal machines. conf.d/00-personal.toml leaves its four programs out; the file that switched one off by name goes, because
-# mise 2026.11.8 then also drops every tool with the same source. The bump script goes with it. The installed copies, the run records and the database
+# Retired 2026-12-24: Loop Engine on personal machines. conf.d/00-personal.toml leaves its four programs out. The bump script goes with them. The installed copies, the run records and the database
 # (~/.local/share/loop-engine) stay. The importer still ships to the work computer, so run script 64 removes it here. Prune once every personal machine has applied.
 {{ if eq .profile "personal" -}}
-.config/mise/conf.d/agent-kit.toml
 .local/user_scripts/loop_engine_bump.py
 {{ end -}}

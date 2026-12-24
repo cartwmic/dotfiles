@@ -13,7 +13,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 RETIRED = (".local/bin/workflows", ".config/workflows/workflows.toml", ".local/share/agent-kit/bin/workflows", ".local/user_scripts/agent_kit_bump.py",
-           ".config/mise/conf.d/agent-kit.toml", ".local/user_scripts/loop_engine_bump.py")
+           ".local/user_scripts/loop_engine_bump.py")
 # The catalog `workflows` wrote, the Pi database, and what the review log commands and `change` still use. The timer's unit is here because its load
 # script must stop the timer before the unit goes (tests/agent-events). The Loop Engine database is here because the nightly backup reads it.
 KEPT = (".local/share/workflows/catalog.db", ".local/share/agent-traces/pi/events.sqlite", ".local/share/agent-kit/bin/change",

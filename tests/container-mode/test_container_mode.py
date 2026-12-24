@@ -315,6 +315,43 @@ class LeanMiseSet(Scratch):
         self.assertEqual({t.strip() for t in rows[0][1].split(",")}, LEAN)
 
 
+class SetupScript(Scratch):
+    """Script 05 from start to end, as the agent host and the homelab steward run it at their start (one image, one container mode). Stand-ins for mise and the T3 installer download nothing."""
+    MISE = """#!%s
+import os, sys, tomllib
+from pathlib import Path
+wanted = {t for f in Path.home().glob(".config/mise/conf.d/*.toml") for t in tomllib.loads(f.read_text()).get("tools", {})}
+installed = Path.home() / "installed"
+if sys.argv[1:] == ["install"]:
+    installed.write_text(" ".join(sorted(wanted - {os.environ.get("NOT_INSTALLED")})))
+elif sys.argv[1:] == ["ls", "--missing"]:
+    print("".join(t + " (missing)\\n" for t in sorted(wanted - set(installed.read_text().split()))), end="")
+elif sys.argv[1:] != ["run", "install-claude"]:
+    sys.exit("unexpected: %%s" %% sys.argv[1:])
+""" % sys.executable
+
+    def setup_script(self, **env):
+        for rel, text in ((".local/bin/mise", self.MISE), (".local/user_scripts/install_t3.sh", '#!/bin/sh\n[ -n "$T3_PIN_VERSION" ]\n')):
+            path = self.home / rel
+            path.unlink(missing_ok=True)
+            path.write_text(text)
+            path.chmod(0o755)
+        script = chezmoi(self.config, self.home, "execute-template", (ROOT / "run_onchange_after_05_container_tools.sh.tmpl").read_text())
+        self.assertEqual(script.returncode, 0, script.stderr)
+        return subprocess.run(["sh", "-c", script.stdout], capture_output=True, text=True, env={"HOME": str(self.home), "PATH": os.environ["PATH"], **env}, timeout=60)
+
+    def test_the_setup_ends_well_with_exactly_the_lean_tools(self):
+        done = self.setup_script()
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn("[container_tools] INFO: done", done.stdout)
+        self.assertEqual(set((self.home / "installed").read_text().split()), LEAN | {"antigravity-cli"})
+
+    def test_a_listed_tool_that_did_not_install_stops_the_setup(self):
+        done = self.setup_script(NOT_INSTALLED="gh")
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn("gh (missing)", done.stderr)
+
+
 class OffAndWrong(unittest.TestCase):
     def render(self, profile, extra="", os_name=None):
         tmp = Path(tempfile.mkdtemp())
