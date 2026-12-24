@@ -6257,7 +6257,7 @@ QUEUE_LAUNCH = ("import importlib.machinery, importlib.util, sys\n"
 
 
 class QueueHomelab(OnThreads, unittest.TestCase):
-    """The job profile asks 2 cpu, 1Gi and the default 4Gi of disk. A pod that waits for room and asks no more than that, and is at least as urgent, means the
+    """The job profile asks 2 cpu, 1Gi and the default 1Gi of disk. A pod that waits for room and asks no more than that, and is at least as urgent, means the
     cluster has no room for this job either, so the job queues instead of creating a pod that would sit Unschedulable until --sched-wait gives 75."""
     for _name in ("kgate_popen", "records", "calls", "op_env", "profile"):
         locals()[_name] = getattr(Black, _name)
@@ -6271,7 +6271,7 @@ class QueueHomelab(OnThreads, unittest.TestCase):
     def launcher(self):
         return stub_launcher(self.tmp, "queue_launch.py", self.stub_text())
 
-    def waiting(self, name="other", cpu="2", memory="1Gi", disk="4Gi", cls="kgate", pin=None, message="0/7 nodes are available: 7 Insufficient cpu."):
+    def waiting(self, name="other", cpu="2", memory="1Gi", disk="1Gi", cls="kgate", pin=None, message="0/7 nodes are available: 7 Insufficient cpu."):
         required = [{"key": "kubernetes.io/hostname", "operator": "In", "values": [pin]}] if pin else [{"key": "kubernetes.io/arch", "operator": "In", "values": ["amd64"]}]
         return {"metadata": {"name": name, "creationTimestamp": "2026-11-16T12:00:00Z"},
                 "spec": {"priorityClassName": cls, "affinity": {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": [{"matchExpressions": required}]}}},
@@ -6409,7 +6409,7 @@ class QueueHomelab(OnThreads, unittest.TestCase):
         queue.mkdir(parents=True, exist_ok=True)
         ident = K.proc_identity(pid)
         (queue / (name + ".json")).write_text(json.dumps({"id": name, "pid": pid, "start": ident[0] if ident else "gone", "pidns": K.pid_namespace(), "t": t,
-                                                         "shape": {"cpu": 2.0, "mem": float(1 << 30), "disk": float(4 << 30), "pin": None, "priority": priority}}))
+                                                         "shape": {"cpu": 2.0, "mem": float(1 << 30), "disk": float(1 << 30), "pin": None, "priority": priority}}))
         return queue / (name + ".json")
 
     @pruned
