@@ -2,8 +2,12 @@
 One browser only: the daily browser through the Browse extension. Personal Linux is the text the machines run, byte for byte
 (fixtures/using-browse-personal-linux.md). The work Mac gets no personal account, 1Password, Beeper or Gmail instruction."""
 import json
+import os
 import re
+import subprocess
+import tempfile
 import unittest
+from pathlib import Path
 
 from test_render import ROOT, chezmoi
 
@@ -31,6 +35,44 @@ class UsingBrowseSkillTest(unittest.TestCase):
         text = render("personal", "linux")
         self.assertIn("agent-desktop focus chromium", text)
         self.assertIn("## 1Password rules", text)
+
+    def test_personal_linux_puts_the_password_only_into_the_right_field(self):
+        # The guide's own command, with a stand-in for `op` and one for `browse` that runs the script on a made-up page.
+        text = render("personal", "linux")
+        command = next(line for line in text.splitlines() if line.startswith("set -o pipefail; op read"))
+        for name, value in (("ITEM_ID", "item-1"), ("REF", "e2"), ("HOST", "example.com"), ("TAB", "7")):
+            self.assertEqual(command.count(name), 1, name)
+            command = command.replace(name, value)
+        op = "#!/bin/sh\necho \"op $*\" >> calls\nprintf %s \"$SECRET\"\nexit ${OP_EXIT:-0}\n"
+        browse = """#!/usr/bin/env node
+const fs = require('fs'), code = fs.readFileSync(0, 'utf8'), [host, type] = process.env.FIELD.split(' ');
+fs.appendFileSync('calls', 'browse ' + process.argv.slice(2).join(' ') + '\\n');
+globalThis.location = { host };
+const field = { evaluate: async fn => fn({ type }), fill: async value => fs.writeFileSync('field', value) };
+const ref = name => { if (name !== 'e2') throw Error('unknown ref'); return field; };
+new (Object.getPrototypeOf(async () => {}).constructor)('ref', code)(ref).then(console.log);
+"""
+        password = "a\"b\\n`$c'\u00e9! 9"
+        for field, secret, code, said in (("example.com password", password, "0", "filled"), ("other.com password", password, "0", "stopped"),
+                                          ("example.com text", password, "0", "stopped"), ("example.com password", "", "1", "stopped")):
+            with self.subTest(field=field, code=code), tempfile.TemporaryDirectory() as folder:
+                for name, script in (("op", op), ("browse", browse)):
+                    Path(folder, name).write_text(script)
+                    Path(folder, name).chmod(0o755)
+                ran = subprocess.run(["bash", "-c", command], cwd=folder, capture_output=True, text=True,
+                                     env={**os.environ, "PATH": folder + ":" + os.environ["PATH"], "SECRET": secret, "OP_EXIT": code, "FIELD": field})
+                self.assertTrue(ran.stdout.startswith(said), ran.stdout + ran.stderr)
+                self.assertEqual(ran.returncode, int(code))
+                filled = Path(folder, "field")
+                self.assertEqual(filled.read_text() if filled.exists() else None, password if said == "filled" else None)
+                calls = Path(folder, "calls").read_text()
+                self.assertEqual(sorted(calls.splitlines()), ["browse execute --tab 7 --file -", "op read --no-newline op://developer/item-1/password"])
+                self.assertNotIn(password, ran.stdout + ran.stderr)
+
+    def test_personal_linux_names_the_site_when_it_cannot_sign_in(self):
+        text = render("personal", "linux")
+        self.assertIn("If there is none, stop and tell your lead which site it is.", text)
+        self.assertIn("If there is only the passkey or a backup code, stop and tell your lead which site it is.", text)
 
     def test_personal_macos_focuses_chrome_and_keeps_the_personal_text(self):
         text = render("personal", "darwin")

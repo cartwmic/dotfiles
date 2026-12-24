@@ -2,7 +2,7 @@
 
 The subagents, ownership and escalation paragraphs are in every render, ownership directly before escalation. profile-work.md is included only for axon-work-computer and
 profile-personal.md only for personal; termux gets neither. The ledger sentences are work-only (profile-work.md); personal and termux never name the ledger,
-and personal carries the native T3 escalation paragraph (P-24). Skipped when chezmoi is not installed.
+and personal carries the native T3 escalation paragraph. Skipped when chezmoi is not installed.
 
     python3 -m unittest discover -s tests/instructions-profile -v
 """
@@ -81,7 +81,7 @@ WORK_ESCALATION = (
     "a lead records it with `ledger open`",
 )
 WORK_ESCALATION_HEADING = "## Work escalation"
-# Personal only (profile-personal.md, P-24): the native T3 path.
+# Personal only (profile-personal.md): the native T3 path.
 PERSONAL_ESCALATION_HEADING = "## Escalation (native T3)"
 PERSONAL_ESCALATION = (
     "A lead hands a decision up by sending it, with its recommendation, to the pinned Coordinator thread with `t3_thread_send`, "
@@ -89,7 +89,7 @@ PERSONAL_ESCALATION = (
     '"Questions waiting on you", or "what\'s open?" in Main) and keeps FYIs in its own thread. It does not use a question tool, '
     "because that tool holds its pane. A worker still goes to its lead."
 )
-# Personal only. profile-personal.md keeps one pointer (P-30) to the on-demand skill canonical/skills/main-inbox/SKILL.md, which holds the Main inbox
+# Personal only. profile-personal.md keeps one pointer to the on-demand skill canonical/skills/main-inbox/SKILL.md, which holds the Main inbox
 # rules. The commands are the contract: a phone has no Workflows page.
 MAIN_INBOX_HEADING = "## Main: what's open and what happened"
 MAIN_INBOX_TOKENS = ("load the `main-inbox` skill", "forwarding inbox-off decisions", "In Main (the Antigravity chat thread), for any inbox, status or check-in question")  # the pointer: each personal render carries it
@@ -242,7 +242,7 @@ class InstructionProfileTests(unittest.TestCase):
                         self.assertNotIn("ledger", text)
 
     def test_personal_escalation_is_native_t3_and_never_lead_asks(self):
-        # Personal: P-24 once. The common text still says a lead does not ask me directly; nothing may say a lead asks me, or records with the ledger.
+        # Personal: that paragraph once. The common text still says a lead does not ask me directly; nothing may say a lead asks me, or records with the ledger.
         for name, template in {**TEMPLATES, "cursor": CURSOR, "worker": WORKER}.items():
             for profile in ("personal", "axon-work-computer", "termux"):
                 with self.subTest(harness=name, profile=profile):
