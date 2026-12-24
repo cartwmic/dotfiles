@@ -533,6 +533,9 @@ def render_files(paths, execute):
     return dict(zip(paths, map(json.loads, execute(request).splitlines()), strict=True)) if request else {}
 
 
+BARE_COLON = re.compile(r"""^[\w-]+: +[^\s"'|>\[{].*: """, re.M)
+
+
 def check_skill_files(source, home, profile, files, execute):
     """Render templates together, then compare each skill and its supporting files byte for byte."""
     excluded = HARNESS_MANIFEST["profiles"][profile]["excluded_skills"]
@@ -551,6 +554,8 @@ def check_skill_files(source, home, profile, files, execute):
         expected = contents[src].encode() if src in contents else (source / src).read_bytes()
         if actual != expected:
             yield failure("skill-file", profile, "canonical", str(dest), "missing or different installed bytes")
+        if dest.parts[1:] == ("SKILL.md",) and BARE_COLON.search(expected.decode().split("\n---", 1)[0]):
+            yield failure("skill-file", profile, "canonical", str(dest), "a header value with ': ' in it needs quotes: Pi leaves the skill out without a word")
 
     for name in sorted({p.parts[0] for p in paths if len(p.parts) > 1}):
         for file in sorted(bundle_files(home / SHARE / folder / name)):
@@ -564,13 +569,66 @@ HOOK_MODIFIERS = {
     "cursor": ("dot_cursor/modify_hooks.json.tmpl", ".cursor/hooks.json"),
     "gemini": ("dot_gemini/config/modify_hooks.json.tmpl", ".gemini/config/hooks.json"),
 }
-# Lead turn-end belongs to a role, so check its installation but never require it across defaults.
-# Pi extension -> (event, script names in the other harnesses' managed commands).
+# Every check of ours. A guard one harness has, every harness of that profile must have, for every kind of tool it judges, or LACKS says why not.
+# Pi extension -> (event, script names in the other harnesses' managed commands, kinds of tool it judges).
 GUARDS = {
-    "refuse-pattern-kill": ("pretooluse", ("refuse_pattern_kill.py", "shell_guard.py", "antigravity_guard.py")),
-    "browse-only": ("pretooluse", ("browse_only_hook.py", "browse_only_guard.py", "browse_only_antigravity.py")),
-    "shartifact-vouch": ("pretooluse", ("shartifact_vouch_gate.py", "vouch_adapter.py")),
-    "agent-check": ("stop", ("bin/agent-check", "cursor_agent_check.py", "antigravity_agent_check.py")),
+    "refuse-pattern-kill": ("pretooluse", ("refuse_pattern_kill.py", "shell_guard.py", "antigravity_guard.py"), ("shell",)),
+    "browse-only": ("pretooluse", ("browse_only_hook.py", "browse_only_guard.py", "browse_only_antigravity.py"), ("shell", "edit", "server")),
+    "shartifact-vouch": ("pretooluse", ("shartifact_vouch_gate.py", "vouch_adapter.py"), ("shell", "page")),
+    "t3-text-gate": ("pretooluse", ("t3_text_gate.py",), ("pull-request",)),
+    "caller-limits": ("pretooluse", ("caller_limits.py",), ()),
+    "agent-check": ("stop", ("bin/agent-check", "cursor_agent_check.py", "antigravity_agent_check.py"), ()),
+    "role-reminder": ("sessionstart", ("caller_limits.py",), ()),
+}
+# One tool of each kind, by the name a harness gives its hooks.
+TOOLS = {
+    "claude": {"shell": "Bash", "edit": "Edit", "server": "mcp__browse__execute",
+               "page": "mcp__shartifacts__create_artifact", "pull-request": "mcp__t3-code__pull_request_create"},
+    "codex": {"shell": "Bash", "edit": "apply_patch", "server": "mcp__browse__execute",
+              "page": "mcp__shartifacts__create_artifact", "pull-request": "mcp__t3-code__pull_request_create"},
+    "cursor": {"shell": "Shell", "edit": "Edit", "server": "MCP:execute",
+               "page": "MCP:create_artifact", "pull-request": "MCP:pull_request_create"},
+    "gemini": {"shell": "run_command", "edit": "write_to_file", "server": "call_mcp_tool",
+               "page": "call_mcp_tool", "pull-request": "call_mcp_tool"},
+}
+# What a harness lacks today, and why. An entry for something it has fails too, so the list cannot go stale.
+# "Open" is a gap that can be closed. Anything else is a gap we accept.
+NO_JOBS = "Read-only jobs never start here: the job starter takes only Claude Code and Antigravity for them."
+LACKS = {
+    "codex": {
+        "browse-only/edit": "Open. Codex can hook its edits (apply_patch).",
+        "browse-only/server": "Open. Codex can hook server tools (mcp__...).",
+        "caller-limits": NO_JOBS,
+        "role-reminder": "Open. Codex starts a SessionStart hook after it shortens a history.",
+    },
+    "cursor": {
+        "caller-limits": NO_JOBS,
+        "role-reminder": "Cursor's hook for a shortened history shows the user a message; its text never reaches the agent.",
+    },
+    "gemini": {
+        "t3-text-gate": "Open. Pull request 2462 adds it.",
+        "role-reminder": "Antigravity documents no hook that says a history was shortened.",
+    },
+    "pi": {
+        "caller-limits": NO_JOBS,
+        "role-reminder": "Open. A Pi extension can see that a history was shortened.",
+    },
+}
+# Scripts in our hook commands, and Pi extensions, that are no check every harness needs. A new one must be named here or in GUARDS.
+NOT_GUARDS = {
+    "lead-turn-end": "belongs to a role, on the work computer only",
+    "lead_turn_end.py": "the same, in Claude Code",
+    "coordinator-helper-gate": "the work computer's coordinator only",
+    "axon-playbook": "the work computer's coordinator only",
+    "hindsight": "recalls memory by itself; elsewhere the agent calls the memory tools, as the instructions say",
+    "openrouter-gate": "for a model service that only Pi uses",
+    "claude-compat-guard": "for the way Pi reaches Claude models",
+    "catalog-overlay-nudge": "for Pi's own model list",
+    "auto-compact": "Pi's own way to shorten a history",
+    "bash-default-timeout": "Pi's shell has no time limit of its own",
+    "goal": "a command for Pi", "inspect-prompt": "a command for Pi", "passage-review": "a command for Pi",
+    "learnings-monitor": "off unless asked for", "subagent": "settings of a Pi package", "system-one": "notes on a Pi package",
+    "web-search": "a tool Pi does not bring along", "winnow-local": "a tool for Pi",
 }
 PI_EXTENSIONS = Path("dot_pi/private_agent/extensions")
 # Spell no installed guard file out from the home folder in this script: the browse-only guard then refuses to let an agent run it.
@@ -600,7 +658,7 @@ def hook_files(source, profile, variants):
     if profile != WORK:
         files[Path("dot_local/bin/executable_agent-check")] = Path(".local/bin/agent-check")
     for extension in (*GUARDS, "lead-turn-end"):
-        if profile == WORK and extension in ("agent-check", "shartifact-vouch"):
+        if profile == WORK and extension in ("agent-check", "shartifact-vouch", "t3-text-gate") or not (source / PI_EXTENSIONS / extension).is_dir():
             continue
         names = {"index.ts", "config.json.tmpl"} if extension == "lead-turn-end" else {"index.ts"}
         if f".pi/agent/extensions/{extension}/" in protected:
@@ -671,29 +729,39 @@ def codex_trust(home):
     return None
 
 
-# Antigravity shows a hook every tool call, so a guard that also judges files and MCP calls must listen to all of them.
-EVERY_TOOL = {"browse-only", "shartifact-vouch"}
+def items(guard, kinds):
+    """The names a guard has in the table: one for each kind of tool, or its own name when there is at most one."""
+    return {f"{guard}/{kind}" for kind in kinds} if len(GUARDS[guard][2]) > 1 else {guard} if kinds or not GUARDS[guard][2] else set()
 
 
 def commands(harness, event, group):
     if harness == "gemini":
         if group.get("enabled") is True:
-            for key in ("PreToolUse", "Stop"):
-                for entry in group.get(key, []):
+            for key, entries in group.items():
+                for entry in entries if isinstance(entries, list) else ():
                     yield from commands("nested", key, entry)
         return
     for handler in group.get("hooks", [group]):
         yield event.lower(), handler.get("command", ""), group.get("matcher")
 
 
+def matches(matcher, tool):
+    return matcher in (None, "", "*") or re.fullmatch(matcher, tool) is not None
+
+
 def wired_guards(harness, event, group, scripts):
-    """The guards one installed group runs, counting only installed scripts and a guard that sees every tool it judges."""
+    """What one installed group checks, counting only installed scripts and the kinds of tool it is shown."""
     for action, command, matcher in commands(harness, event, group):
-        for guard, (target, markers) in GUARDS.items():
-            if harness == "gemini" and guard in EVERY_TOOL and matcher != "*":
-                continue
+        for guard, (target, markers, kinds) in GUARDS.items():
             if action == target and any("/" + name in command and Path(name).name in scripts for name in markers):
-                yield guard
+                yield from items(guard, [kind for kind in kinds if matches(matcher, TOOLS[harness][kind])])
+
+
+def unnamed_scripts(harness, event, group):
+    """Our scripts in one group's commands that no list here names, so nobody has said which harnesses need them."""
+    known = {Path(name).name for _, markers, _ in GUARDS.values() for name in markers} | set(NOT_GUARDS)
+    for _, command, _ in commands(harness, event, group):
+        yield from set(re.findall(r"/(?:agent-harness/hooks|\.cursor/hooks|\.local/bin)/([\w.-]+)", command)) - known
 
 
 def check_wiring(home, profile, harness, script, scripts, guards, ask_codex=codex_trust):
@@ -731,6 +799,8 @@ def check_wiring(home, profile, harness, script, scripts, guards, ask_codex=code
                     if not trust.get(f"{path}:{name}:{entries.index(group)}:{index}"):
                         yield failure("hook-trust", profile, harness, event, "Codex does not trust the installed hook, so it skips it")
             guards.update(wired_guards(harness, event, group, scripts))
+            for name in sorted(unnamed_scripts(harness, event, group)):
+                yield failure("guard", profile, harness, name, "a new check: name it in GUARDS or NOT_GUARDS")
     if drift:
         yield failure("hooks", profile, harness, "wiring", "managed hooks missing, stale or changed")
 
@@ -738,8 +808,11 @@ def check_wiring(home, profile, harness, script, scripts, guards, ask_codex=code
 def guard_failures(profile, table):
     required = set().union(*table.values())
     for harness, guards in table.items():
-        for guard in sorted(required - guards):
-            yield failure("guard", profile, harness, guard, "guard of another default is missing or does not see every tool it judges")
+        lacks = LACKS.get(harness, {})
+        for guard in sorted(required - guards - set(lacks)):
+            yield failure("guard", profile, harness, guard, "another harness has this check: add it here, or say in LACKS why not")
+        for guard in sorted(guards & set(lacks)):
+            yield failure("guard", profile, harness, guard, "installed here, but LACKS says it is not: remove the entry")
 
 
 def check_hooks(source, home, profile, variants, execute):
@@ -758,11 +831,14 @@ def check_hooks(source, home, profile, variants, execute):
             yield failure("hook-file", profile, "pi" if PI_EXTENSIONS in src.parents else "hooks",
                           str(dest), "missing, changed or not executable")
         elif PI_EXTENSIONS in src.parents and src.parent.name in GUARDS:
-            table["pi"].add(src.parent.name)
+            table["pi"] |= items(src.parent.name, GUARDS[src.parent.name][2])
             if pi_switched_off(home, home / dest):
                 yield failure("guard", profile, "pi", src.parent.name, "switched off by the extensions list in Pi's settings")
         else:
             scripts.add(dest.name)
+    for path in sorted((source / PI_EXTENSIONS).iterdir()):
+        if path.is_dir() and path.name not in {*GUARDS, *NOT_GUARDS}:
+            yield failure("guard", profile, "pi", path.name, "a new extension: name it in GUARDS or NOT_GUARDS")
     for harness, src in modifiers.items():
         table[harness] = set()
         yield from check_wiring(home, profile, harness, rendered[src], scripts, table[harness])
