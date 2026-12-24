@@ -99,7 +99,8 @@ def counts():
 
 
 def have_run():
-    return [t for t in tasks().values() if t["end"] and t["end"]["ran"]]
+    """Those whose container started. One whose end was never written (the computer restarted) counts from the moment someone judges it."""
+    return [t for t in tasks().values() if (t["end"]["ran"] if t["end"] else t["usable"] is not None)]
 
 
 def out(*cmd, cwd=None):
@@ -173,10 +174,7 @@ def run(id, version, model, effort):
         raise Refused("there is no task %s that still waits to run. Start it again with `cluster-builder start BRIEF`" % id)
     copy = folder / tasks()[id]["repo"]
     began, results, last, ran, broke = time.time(), None, "", False, None   # results: where kgate puts what comes back; broke: what the script in the container says went wrong
-    stop = os.environ.get("RUN_AND_WAKE_JOB")
-    log("run", id=id, job=stop)
-    if stop:
-        print("cluster-builder: `kgate cancel %s` stops it" % stop, flush=True)
+    log("run", id=id, job=os.environ.get("RUN_AND_WAKE_JOB"))
     env = {k: v for k, v in os.environ.items() if k != "KGATE_PRIORITY_CLASS"}
     job = subprocess.Popen(["kgate", "--profile", str(folder / "profile.toml"), "--node", MACHINE, "--wait", str(QUEUE_S), "--", "sh", ".cluster-builder/run.sh", version, model, effort],
                            cwd=copy, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
@@ -212,8 +210,8 @@ def mark(id, word, why):
     known = tasks()
     if id not in known:
         raise Refused("there is no task %s" % id)
-    if not known[id]["end"] or not known[id]["end"]["ran"]:
-        raise Refused("task %s has not run to its end, so there is nothing to judge" % id)
+    if known[id]["end"] and not known[id]["end"]["ran"]:
+        raise Refused("task %s did not start, so there is nothing to judge" % id)
     if word not in ("usable", "unusable") or not why.strip():
         raise Refused('say `cluster-builder mark %s usable|unusable "WHY"`' % id)
     log("mark", id=id, usable=word == "usable", why=why)
@@ -226,7 +224,7 @@ def status():
     print("helpers on the cluster are %s; %d tasks ran, %d judged, %d usable" % ("OFF" if OFF.exists() else "on", len(have_run()), judged, usable))
     for id, t in tasks().items():
         broke = t["end"] and t["end"]["trouble"]
-        said = "usable" if t["usable"] else "NOT usable" if t["usable"] is False else "did not start" if t["end"] and not t["end"]["ran"] else "came back, not judged yet" if t["end"] else "runs or waits for its turn%s, or its end was never written" % (" (`kgate cancel %s` stops it)" % t["job"] if t["job"] else "")
+        said = "usable" if t["usable"] else "NOT usable" if t["usable"] is False else "did not start" if t["end"] and not t["end"]["ran"] else "came back, not judged yet" if t["end"] else "runs or waits for its turn%s; if the computer restarted meanwhile it is lost: mark it unusable" % (" (`kgate cancel %s` stops it)" % t["job"] if t["job"] else "")
         print("  %s  %s  %s" % (id, t["repo"], ": ".join(filter(None, (said, t["why"], broke)))))
     return 0
 
