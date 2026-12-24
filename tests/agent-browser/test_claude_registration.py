@@ -66,7 +66,7 @@ class ClaudeEnvTest(unittest.TestCase):
 
 
 class ClaudeRetiredTest(unittest.TestCase):
-    """browser-harness is retired on both profiles: the Claude step removes a stored entry when canonical lacks it, and leaves a name
+    """browser-harness and context7 are retired on both profiles: the Claude step removes a stored entry when canonical lacks it, and leaves a name
     alone when canonical has it. A fake claude records its calls."""
 
     def calls(self, servers):
@@ -81,10 +81,11 @@ class ClaudeRetiredTest(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             return log.read_text().splitlines(), r.stdout
 
-    def test_a_stored_browser_harness_is_removed_when_canonical_lacks_it(self):
+    def test_a_stored_retired_server_is_removed_when_canonical_lacks_it(self):
         calls, out = self.calls({"browse": {"command": "/x/browse", "args": ["mcp"]}})
-        self.assertIn("mcp remove -s user browser-harness", calls)
-        self.assertIn("browser-harness: retired, removed", out)
+        for name in ("browser-harness", "context7"):
+            self.assertIn("mcp remove -s user " + name, calls)
+            self.assertIn(name + ": retired, removed", out)
 
     def test_a_stored_retired_name_is_kept_when_canonical_has_it(self):   # the guard in RETIRED's loop
         calls, _ = self.calls({"browser-harness": {"command": "uvx", "args": ["x"]}})

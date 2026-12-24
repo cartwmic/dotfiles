@@ -386,7 +386,7 @@ for name, cfg in servers.items():
 
 # Servers dropped from canonical: Claude keeps a stored entry until it is removed, so remove it here (a no-op once it is gone).
 # browser-harness is retired on both profiles (Browse replaced it: ask 1192 on personal, ask 1215 on the work Mac); the check below skips a name canonical has.
-RETIRED = ("playwright", "browser-harness")  # playwright: the Playwright MCP server, retired (Michael, ask #1040)
+RETIRED = ("playwright", "browser-harness", "context7")  # playwright: the Playwright MCP server, retired (Michael, ask #1040); context7: documentation look-ups, removed on 24 Dec 2026
 for name in RETIRED:
     if name not in servers:
         lines.append(f"if \"${{CLAUDE_BIN:-claude}}\" mcp remove -s user {json.dumps(name)} >/dev/null 2>&1; then log {json.dumps(name + ': retired, removed')}; fi")
