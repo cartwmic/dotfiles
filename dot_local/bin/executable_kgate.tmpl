@@ -3601,6 +3601,12 @@ SUMMARIES = (   # the line each runner ends with: `count` is the number of skipp
     re.compile(r"^ *\d+ pass\n(?: *(?P<count>\d+) skip\n)?", re.M))                                                                          # bun test
 
 
+LOOK_UP = "look up the project's own test command and run it with `run-and-wake -- kgate -- CMD`"
+PROJECTS = (   # (a project's own file, the ending of its test files, the command that runs its tests, or None when the file does not settle it)
+    ("go.mod", ".go", "go test %s"), ("Cargo.toml", ".rs", "cargo test"), ("pom.xml", ".java", "mvn test"), *((name, (".java", ".kt", ".groovy"), None) for name in ("build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts", "gradlew")),
+    ("Gemfile", ".rb", None), ("package.json", (".js", ".ts", ".jsx", ".tsx"), None), ("pyproject.toml", ".py", None))
+
+
 class Refused(Exception):
     """`kgate test` cannot place what was typed. The message says what to type instead."""
 
@@ -3689,9 +3695,9 @@ def js_plan(path, files, name, root):
     """The same for JavaScript and TypeScript. The name is matched as text, not as a pattern."""
     runners = sorted({js_runner(f, root) or "" for f in files})
     if "" in runners:
-        raise Refused("%s imports none of vitest, node:test and bun:test: run it with its own command, `run-and-wake -- kgate -- CMD`" % os.path.relpath(next(f for f in files if not js_runner(f, root))))
+        raise Refused("%s imports none of vitest, node:test and bun:test: %s" % (os.path.relpath(next(f for f in files if not js_runner(f, root))), LOOK_UP))
     if len(runners) > 1:
-        raise Refused("%s has tests for %s: type one file at a time" % (os.path.relpath(path), " and ".join(runners)))
+        raise Refused("%s has tests for %s: %s" % (os.path.relpath(path), " and ".join(runners), one_at_a_time(files[0])))
     cwd = nearest(path if os.path.isdir(path) else os.path.dirname(path), root, "package.json") or root
     text = re.sub(r"[\\^$.*+?()\[\]{}|/]", r"\\\g<0>", name)
     if runners == ["node:test"]:
@@ -3699,6 +3705,10 @@ def js_plan(path, files, name, root):
         return cwd, ["node", *types, "--test", *(["--test-name-pattern", text] if name else []), *(os.path.relpath(f, cwd) for f in files)], bool(name), None
     run = ["npx", "vitest", "run"] if runners == ["vitest"] else ["bun", "test"]
     return cwd, run + ["./" + os.path.relpath(path, cwd) if run[0] == "bun" else os.path.relpath(path, cwd)] + (["-t", text] if name else []), bool(name), None
+
+
+def one_at_a_time(file):
+    return "type one file at a time, for example `kgate test %s`, or %s" % (shlex.quote(os.path.relpath(file)), LOOK_UP)
 
 
 def test_plan(args):
@@ -3720,11 +3730,11 @@ def test_plan(args):
         if name:
             raise Refused("a test name needs its file: type `kgate test FILE NAME`")
         if python and js:
-            raise Refused("%s has Python and JavaScript tests: type one file at a time, or `run-and-wake -- kgate -- python3 -m unittest discover -s %s` for its Python tests" % (asked, shlex.quote(os.path.relpath(path, root or os.getcwd()))))
+            raise Refused("%s has Python and JavaScript tests: %s" % (asked, one_at_a_time(python[0])))
     else:
         python, js = ([path] if pattern.fullmatch(os.path.basename(path)) else [] for pattern in (PY_TEST, JS_TEST))
     if not python and not js:
-        raise Refused("%s has no test file (test_*.py, *_test.py, *.test.ts and the like): for any other command type `%s`" % (asked, other_tests(path, root) if STANDARD and root else "run-and-wake -- kgate -- CMD"))
+        raise Refused("%s has no Python or JavaScript test file (test_*.py, *_test.py, *.test.ts and the like), and `kgate test` runs no others: %s" % (asked, other_tests(path, root) if STANDARD and root else LOOK_UP))
     cwd, cmd, one, note = (python_plan if python else js_plan)(path, python or js, name, root or folder)
     if STANDARD and root:   # every repository has settings then, and strange code does not run on this computer
         return cwd, cmd, one and own_repository(root), note, True
@@ -3741,18 +3751,19 @@ def names_image(root):
 
 
 def other_tests(path, root):
-    """What to type for tests in another language, of a file's folder or of a folder and all below it: the usual command, in the folder that holds the project's own file, with the language when the
-    image has it not."""
+    """What to type for tests that `kgate test` does not run: the usual command, in the folder of the project's own file, where that file settles it, else LOOK_UP. No file is read and nothing
+    is guessed: two kinds of project in one folder, or a Maven module below another one, settle nothing."""
     folder = path if os.path.isdir(path) else os.path.dirname(path)
-    for name, cmd in (("go.mod", "go test %s"), ("Cargo.toml", "cargo test"), ("pom.xml", "mvn test"), ("Gemfile", "bundle exec rake test")):
-        at = nearest(folder, root, name)
-        if at:
-            package = "./" + os.path.relpath(folder, at) + ("/..." if folder == path else "")
-            cmd = cmd.replace("%s", shlex.quote(package.replace("/./", "/")))
-            if not names_image(root):
-                cmd = with_language(cmd)
-            return ("" if at == os.getcwd() else "cd %s && " % shlex.quote(os.path.relpath(at))) + "run-and-wake -- kgate -- " + cmd
-    return "run-and-wake -- kgate -- CMD"
+    marks = {mark: cmd for mark, ending, cmd in PROJECTS if folder == path or path.endswith(ending)}
+    at = nearest(folder, root, *marks)
+    found = [mark for mark in marks if at and os.path.exists(os.path.join(at, mark))]
+    if len(found) != 1 or not marks[found[0]] or found == ["pom.xml"] and at != root and nearest(os.path.dirname(at), root, "pom.xml"):
+        return LOOK_UP
+    package = os.path.normpath(os.path.join(os.path.relpath(folder, at), "..." if folder == path else "."))
+    cmd = marks[found[0]].replace("%s", shlex.quote("." if package == "." else "./" + package))
+    if not names_image(root):
+        cmd = with_language(cmd)
+    return "kgate runs these with `%srun-and-wake -- kgate -- %s`" % ("" if at == os.getcwd() else "cd %s && " % shlex.quote(os.path.relpath(at)), cmd)
 
 
 def plain(text):

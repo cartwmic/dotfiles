@@ -436,31 +436,57 @@ class Test(unittest.TestCase):
         for typed, want in ((".", "./..."), ("pkg", "./pkg/...")):
             self.assertIn("-- go test %s'`" % want, self.told(typed))
 
-    def test_a_test_in_another_language_is_refused_with_the_command_to_type(self):
-        for mark, want in (("go.mod", "mise exec go -- go test ./pkg/utils'"), ("Cargo.toml", "kgate -- cargo test"), ("pom.xml", "mise exec java maven -- mvn test'"), ("Gemfile", "mise exec ruby -- bundle exec rake test'"), (None, "kgate -- CMD")):
-            (self.repo / "pkg/utils").mkdir(parents=True, exist_ok=True)
-            (self.repo / "pkg/utils/x_test.go").write_text("")
-            if mark:
-                (self.repo / mark).write_text("")
-            with self.assertRaises(K.Refused) as got:
-                K.test_plan(["pkg/utils/x_test.go"])
-            self.assertIn(want + "`", str(got.exception))
-            if mark:
-                (self.repo / mark).unlink()
+    LOOK_UP = "look up the project's own test command and run it with `run-and-wake -- kgate -- CMD`"
+
+    def project(self, typed, *files):
+        """What is said for `typed` in a repository of these files and nothing else."""
+        for f in self.repo.iterdir():
+            if f.name != ".git":
+                shutil.rmtree(f) if f.is_dir() else f.unlink()
+        for f in files:
+            (self.repo / f).parent.mkdir(parents=True, exist_ok=True)
+            (self.repo / f).write_text("")
+        return self.told(typed)
+
+    def test_a_test_in_another_language_gets_its_command_where_the_project_file_settles_it(self):
+        for typed, files, want in (
+                ("p/u/x_test.go", ["go.mod"], "mise exec go -- go test ./p/u'"), ("x_test.go", ["go.mod"], "mise exec go -- go test .'"), ("p", ["go.mod", "p/x_test.go"], "mise exec go -- go test ./p/...'"),
+                ("p/a.rs", ["Cargo.toml"], "kgate -- cargo test"), ("p/ATest.java", ["pom.xml"], "mise exec java maven -- mvn test'"),
+                ("x_test.go", ["go.mod", "Cargo.toml", "package.json"], "mise exec go -- go test .'")):   # a file's ending says which project it belongs to
+            said = self.project(typed, *([] if typed == "p" else [typed]), *files)
+            self.assertIn("runs no others: kgate runs these with `run-and-wake -- kgate -- ", said)
+            self.assertTrue(said.endswith(want + "`"), (typed, files, said))
+
+    def test_what_no_project_file_settles_gets_one_sentence_and_no_guess(self):
+        for typed, *files in (("p/a_spec.rb", "Gemfile"), ("p/ATest.java", "build.gradle"), ("p/ATest.java", "pom.xml", "gradlew"), ("p/m/ATest.java", "pom.xml", "p/m/pom.xml"), ("p/a.zig", "go.mod"), ("p/x_test.go",),
+                              ("p", "go.mod", "Cargo.toml", "p/x"), ("p", "go.mod", "p/package.json"), ("p", "go.mod", "package.json", "p/x")):
+            said = self.project(typed, *([] if typed == "p" else [typed]), *files)
+            self.assertTrue(said.endswith("runs no others: " + self.LOOK_UP), (typed, files, said))
+
+    def test_a_folder_with_tests_for_two_runners_names_a_file_to_type(self):
+        for other, text in (("b.test.js", 'import "bun:test"'), ("test_y.py", "")):
+            self.project("none", "x")   # empties the repository
+            (self.repo / "a b.test.js").write_text('import "node:test"')
+            (self.repo / other).write_text(text)
+            named = "'a b.test.js'" if other == "b.test.js" else "test_y.py"
+            self.assertTrue(self.told(".").endswith(": type one file at a time, for example `kgate test %s`, or %s" % (named, self.LOOK_UP)), self.told("."))
+
+    def test_a_javascript_test_with_no_known_runner_gets_the_same_sentence(self):
+        self.assertTrue(self.project("a.test.js", "a.test.js", "package.json").endswith("bun:test: " + self.LOOK_UP))
 
     def test_the_command_to_type_runs_in_the_projects_own_folder_and_a_settings_file_of_ours_is_trusted_to_have_the_language(self):
         (self.repo / "go/pkg").mkdir(parents=True)
         (self.repo / "go/go.mod").write_text("")
         (self.repo / "go/pkg/x_test.go").write_text("")
 
-        self.assertRegex(self.told("go/pkg/x_test.go"), r"type `cd go && run-and-wake -- kgate -- sh -c '.*mise exec go -- go test \./pkg'`$")
+        self.assertRegex(self.told("go/pkg/x_test.go"), r"with `cd go && run-and-wake -- kgate -- sh -c '.*mise exec go -- go test \./pkg'`$")
         os.chdir(self.repo / "go/pkg")
-        self.assertIn("type `cd .. && run-and-wake -- kgate -- sh -c ", self.told("x_test.go"))
+        self.assertIn("with `cd .. && run-and-wake -- kgate -- sh -c ", self.told("x_test.go"))
         T.git(self.repo, "config", "remote.origin.url", "https://github.com/cartwmic/x")
         os.chdir(self.repo / "go")
         for settings, want in (("cpu = 2\n", "sh -c "), ('image = "%s"\n' % T.DIGEST, "go test ./pkg`")):
             (self.repo / "kgate.toml").write_text(settings)
-            self.assertIn("type `run-and-wake -- kgate -- " + want, self.told("pkg/x_test.go"), "without an image it is the standard one")
+            self.assertIn("with `run-and-wake -- kgate -- " + want, self.told("pkg/x_test.go"), "without an image it is the standard one")
 
 
 if __name__ == "__main__":

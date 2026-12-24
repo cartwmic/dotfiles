@@ -49,7 +49,7 @@ Which runner:
 2. Python runs with pytest when a `pytest.ini`, a `conftest.py` or a `pyproject.toml` with a `[tool.pytest` table is in its folder or above it, or the file imports pytest (through `uv run` when a `uv.lock` is beside those settings). Otherwise it runs with unittest.
 3. JavaScript runs with the runner the file imports: vitest, `node:test` or `bun:test`. With no such import, it is vitest when the nearest `package.json` names it.
 4. It runs from the folder of those pytest settings or of that `package.json`, otherwise from the repo root. The first line prints the folder and the command.
-5. Anything else is refused with exit 64 and one line that says what to type: a folder with tests for two runners, a file that does not exist, a flag.
+5. Anything else is refused with exit 64 and one line that says what to type: a folder with tests for two runners, a file that does not exist, a flag. For a test in another language see "Any repository".
 
 Where it runs:
 
@@ -85,6 +85,7 @@ On the personal profile `kgate` takes any git repository. Two questions decide w
 
 - **The network rule** is in the homelab repository (`k8s/kgate`). It selects the pod label `kgate-code: unknown`, which `kgate` puts on every such job. `kgate` makes no such pod while the rule is not on the cluster. Before the job reads a file of the repository, it tries the agent (kubelet) of the machine it runs on, which has just started the job and so is alive, and the cluster's name server, which the rule leaves open. It goes on after three tries in a row in which the agent was silent and the name server answered. When it has not come to that after 10 seconds, the job ends as 69 and nothing has run.
 - **Languages.** Rust, Python, Node and Bun are on the standard image. A command that starts with `go`, `java`, `mvn`, `gradle`, `ruby`, `bundle`, `rake`, `rspec` or `uv` is refused at once, and the message has the command that fetches the language inside the job.
+  `kgate test` runs Python and JavaScript tests only and refuses the others. Where the nearest project file settles the command it names it, in that file's folder: `go test` for a `go.mod`, `cargo test` for a `Cargo.toml`, `mvn test` for a `pom.xml` with none above it. Everything else (Ruby, Gradle, two kinds of project in one folder) gets one sentence: look up the project's own test command and run it with `run-and-wake -- kgate -- CMD`. It reads none of these files and does not say how much of the project a command tests.
 - **No job carries a login to the cluster**, ours or unknown.
 - **The way back** is one setting: `anyRepository = false` under `[kgate]` in `.chezmoidata.toml`, then apply. `kgate` then refuses a repository without a `kgate.toml`, and asks nobody whose it is.
 
