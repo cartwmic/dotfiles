@@ -341,6 +341,47 @@ console.log(JSON.stringify({ ok: true }));
 """
 
 
+# The audit's turn ends without a submitted result (the limit is reached, or it submits nothing). `process.argv[6]`: `settled`, this run's list was settled before that; `not-settled`, it was not. Each on a saved thread and on a new one.
+OBLIGATIONS_NO_RESULT = r"""
+runScenario(async () => {
+process.env.STEWARD_HOSTNAME = 'omarchy';
+const NAME = 'steward-obligations', settled = process.argv[6] === 'settled';
+process.env.STEWARD_SETTLE_WAIT_MS = '200';   // a run that waits for the list, which it must not, ends soon
+const ROW = { id: 'F20300103-1', first_seen: '2030-01-03', target: 'the nightly export job', words: 'move the export first', verdict: 'DROPPED', evidence: 'no such job', reason: 'new' };
+const rows = () => logRows().filter((r) => r.workflow === NAME && r.stage !== 'ask-owner' && r.outcome !== 'thread-saved').map((r) => r.outcome);
+const ackCalls = () => standingCalls().filter((c) => c.startsWith('ack ')).length;
+script.failsWithThread = () => true;
+for (const thread of ['new', 'saved']) for (const why of ["the agent's turn was stopped: it was not done after 2h", 'the agent did not return a result: its turn ended with none accepted']) for (const found of [[ROW], []]) {
+  const what = `${thread} thread, ${found.length} findings, ${why}`;
+  for (const f of [path.join(tmpState, 'agent-ops', 'workflows.jsonl'), t3SendLog, standingLog, settleLog, ...(thread === 'new' ? [process.env.STEWARD_THREADS_PATH] : [])]) fs.rmSync(f, { force: true });
+  setStanding({ wake: true, out: '/tmp/OUT-SENTINEL', text: 'OUT: /tmp/OUT-SENTINEL', counts: {} });
+  setReport(found);
+  setSettle(settled ? 'ok' : 'none');
+  if (!settled) {   // the settled list of another run does not count
+    fs.mkdirSync(path.dirname(settleLog), { recursive: true });
+    fs.writeFileSync(settleLog, JSON.stringify({ action: 'standing-settle', outcome: 'ok', run_id: '1' }) + '\n');
+  }
+  script.fails = () => why;
+  const run = await runAsync(NAME, {});
+  same([run.calls.map((c) => c.name), Boolean(run.calls[0].opts.thread)], [['run-steward'], thread === 'saved'], `${what}: one turn`);
+  // why the turn gave no result is logged each time, also when the run is reported from its list
+  const failed = logRows().filter((r) => r.workflow === NAME && r.outcome === 'turn-failed').map((r) => [r.detail, r.run_id, r.threadId]);
+  same(failed, [[why, Number(standingCalls()[0].split(' ').pop()), JSON.parse(fs.readFileSync(process.env.STEWARD_THREADS_PATH, 'utf8'))[NAME]]], `${what}: one turn-failed row, with the reason, the run and the thread`);
+  const got = [run.result.outcome, rows(), sends().length, ackCalls(), asks.length];
+  if (!settled) {
+    same(got, ['failed', ['turn-failed'], 1, 0, 0], `${what}: it fails, and nothing is acked`);
+    if (!sends()[0].stdin.includes(why) || sends()[0].stdin.includes(ROW.target)) fail(`${what}: the notice says why, and holds no finding: ${sends()[0].stdin}`);
+    if ('settle-deadline' in script.journal) fail(`${what}: the run waited for the list`);
+  } else if (found.length) {
+    same(got, ['flagged', ['turn-failed', 'flagged', 'delivered'], 1, 1, 0], `${what}: the settled list is sent and acked`);
+    if (!sends()[0].stdin.includes(ROW.target)) fail(`${what}: the message holds the finding: ${sends()[0].stdin}`);
+  } else same(got, ['healthy', ['turn-failed', 'healthy'], 0, 0, 0], `${what}: a settled list with nothing to send`);
+}
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+
 # steward-obligations (the daily dropped-asks audit): pinned to omarchy, a model-free check from the skill's standing.py, findings to the Coordinator thread as one message and no card.
 OBLIGATIONS = r"""
 runScenario(async () => {
@@ -1297,6 +1338,12 @@ class T3WorkflowsTests(unittest.TestCase):
 
     def test_the_obligations_steward_checks_first_delivers_to_the_coordinator_without_a_card_and_acks_once(self):
         run_harness("obligations", OBLIGATIONS)
+
+    def test_an_audit_that_settled_and_submitted_nothing_is_reported_from_its_list(self):
+        run_harness("obligations-no-result", OBLIGATIONS_NO_RESULT, extra=("settled",))
+
+    def test_an_audit_that_did_not_settle_and_submitted_nothing_fails_at_once(self):
+        run_harness("obligations-no-result", OBLIGATIONS_NO_RESULT, extra=("not-settled",))
 
     def test_the_obligations_message_words_every_row_and_its_count(self):
         run_harness("obligations-report", REPORT)

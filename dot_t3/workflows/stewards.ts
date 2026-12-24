@@ -463,6 +463,7 @@ const StewardResult = Schema.Struct({ status: Schema.Literals(["healthy", "findi
 const QUIET = "12 minutes";
 // T3 counts the time limit from the first turn's start, over every later turn and wait. The default ends before the next steward on the same thread starts: board-grooming at 07:00, board-gaps at 07:20.
 const DEFAULT_TIMEOUT = "19 minutes";
+const NO_RESULT = { status: "could-not-finish", text: "" }; // stands in for the result of an audit that settled and submitted nothing: its list decides
 
 const RESULT_RULE =
   "Your result has a `status` and a `text`; the text is your reply, and nothing else you write is read. `healthy`: there is nothing to report, or only good news (a change for the better, a problem that is gone); the text may say what changed. `finding`: the text is the report. `could-not-finish`: you could not do the work; the text says why.";
@@ -889,7 +890,8 @@ for (const spec of STEWARDS) {
               return { ok: true };
             }),
           );
-          return yield* end({ outcome: "failed", summary: reason.slice(0, 500) });
+          if (!(yield* settledAnyway())) return yield* end({ outcome: "failed", summary: reason.slice(0, 500) });
+          res = { value: NO_RESULT, thread: reused.thread };
         } else {
           yield* step(
             "log-thread-lost",
@@ -929,7 +931,8 @@ for (const spec of STEWARDS) {
             return { ok: true };
           }),
         );
-        return yield* end({ outcome: "failed", summary: reason.slice(0, 500) });
+        if (!threadId || !(yield* settledAnyway())) return yield* end({ outcome: "failed", summary: reason.slice(0, 500) });
+        res = { value: NO_RESULT, thread: freshRes?.thread };
       }
 
       let status = res.value.status;
@@ -1002,6 +1005,13 @@ for (const spec of STEWARDS) {
       );
       return { outcome: "healthy", summary: summaryOf(reply) };
 
+      // A turn that ended without a submitted result is logged as `turn-failed`. Then one look, no wait, whether an audit settled its list in this run all the same: if so, the run is reported from that list.
+      function* settledAnyway() {
+        if (!spec.ack) return false;
+        const skill = spec.ack.skill;
+        const look = Effect.gen(function* () { return { ok: settledThisRun(skill, String(runExtra.run_id ?? "")) }; });
+        return (yield* step("check-settled-without-result", { returns: Schema.Struct({ ok: Schema.Boolean }) }, look)).ok;
+      }
       // From here on: how a finding is logged and told. A function, because a check that found something for the owner and nothing for a model comes here without a turn.
       // With an `ownReport` nothing is cut from the row or the summary: they are where its numbers are read.
       function summaryOf(text: string): string {
