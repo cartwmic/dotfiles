@@ -47,7 +47,7 @@ IN_THE_CONTAINER = """set -u
 version=$1 model=$2 effort=$3 own=$(mktemp -d) || exit
 mv .cluster-builder "$own/task"
 base=$(git rev-parse HEAD) || exit
-npm install --silent --no-audit --no-fund --prefix "$own" "@anthropic-ai/claude-code@$version" || { echo "cluster-builder: Claude Code $version could not be installed"; exit 70; }
+npm install --silent --no-audit --no-fund --prefix "$own" "@anthropic-ai/claude-code@$version" || { echo "cluster-builder: broke: Claude Code $version could not be installed"; exit 70; }
 export ANTHROPIC_BASE_URL=http://cliproxyapi.cliproxyapi.svc.cluster.local DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
 timeout -k 60 12600 "$own/node_modules/.bin/claude" -p --model "$model" --effort "$effort" --permission-mode bypassPermissions \\
   --no-session-persistence --output-format stream-json --verbose <"$own/task/brief.md" >"$own/session.jsonl"
@@ -55,6 +55,7 @@ code=$?
 # What the helper printed is kept at home; its key is not.
 python3 -c 'import os, sys; from pathlib import Path; p = Path(sys.argv[1]); key = os.environ.get("ANTHROPIC_API_KEY", "").encode(); key and p.write_bytes(p.read_bytes().replace(key, b"[key]"))' "$own/session.jsonl" && cp "$own/session.jsonl" "$KGATE_OUT/"   # not before: a cancelled job brings back what is in KGATE_OUT
 git add -A && git diff --cached --binary "$base" >"$KGATE_OUT/change.patch" || exit
+[ $code != 124 ] || echo "cluster-builder: broke: its 3.5 hours ran out"
 exit $code
 """
 PREFACE = """You work in a throwaway container, on a copy of a repository at its last commit. You have no login and cannot push. Only what you change in this folder comes back, as one patch: leave your change in the files.
@@ -77,14 +78,16 @@ def log(action, **more):
 
 
 def tasks():
-    """{id: what the log says about the task}, oldest first: repo, end (its end line), usable (None: nobody has said) and why. One that ran and brought no change back is not usable until someone says otherwise; one that never ran is not judged."""
+    """{id: what the log says about the task}, oldest first: repo, job (what `kgate cancel` takes), end (its end line), usable (None: nobody has said) and why. One that ran and brought no change back is not usable until someone says otherwise; one that never ran is not judged."""
     found = {}
     for line in LOG.read_text(encoding="utf-8").splitlines() if LOG.exists() else ():
         row = json.loads(line)
         if row["action"] == "start":
-            found[row["id"]] = {"repo": row["repo"], "end": None, "usable": None, "why": None}
+            found[row["id"]] = {"repo": row["repo"], "job": None, "end": None, "usable": None, "why": None}
+        elif row["action"] == "run":
+            found[row["id"]]["job"] = row["job"]
         elif row["action"] == "end":
-            found[row["id"]].update(end=row, why=None if row["files"] else row["trouble"], usable=False if row["ran"] and not row["files"] else None)
+            found[row["id"]].update(end=row, usable=False if row["ran"] and not row["files"] else None)
         elif row["action"] == "mark":
             found[row["id"]].update(usable=row["usable"], why=row["why"])
     return found
@@ -96,7 +99,8 @@ def counts():
 
 
 def have_run():
-    return [t for t in tasks().values() if t["end"] and t["end"]["ran"]]
+    """Those whose container started. One whose end was never written (the computer restarted) counts from the moment someone judges it."""
+    return [t for t in tasks().values() if (t["end"]["ran"] if t["end"] else t["usable"] is not None)]
 
 
 def out(*cmd, cwd=None):
@@ -169,7 +173,8 @@ def run(id, version, model, effort):
     if id not in tasks() or tasks()[id]["end"] or not (folder / tasks()[id]["repo"]).is_dir():
         raise Refused("there is no task %s that still waits to run. Start it again with `cluster-builder start BRIEF`" % id)
     copy = folder / tasks()[id]["repo"]
-    began, results, last, ran = time.time(), None, "", False   # results: where kgate puts what comes back
+    began, results, last, ran, broke = time.time(), None, "", False, None   # results: where kgate puts what comes back; broke: what the script in the container says went wrong
+    log("run", id=id, job=os.environ.get("RUN_AND_WAKE_JOB"))
     env = {k: v for k, v in os.environ.items() if k != "KGATE_PRIORITY_CLASS"}
     job = subprocess.Popen(["kgate", "--profile", str(folder / "profile.toml"), "--node", MACHINE, "--wait", str(QUEUE_S), "--", "sh", ".cluster-builder/run.sh", version, model, effort],
                            cwd=copy, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
@@ -177,6 +182,7 @@ def run(id, version, model, effort):
     for line in job.stdout:
         print(line, end="", flush=True)
         last = line.strip() or last
+        broke = line.strip().partition("cluster-builder: broke: ")[2] or broke
         ran = ran or bool(re.match(r"kgate\[[^]]+\]: running ", line))
         pod = re.match(r"kgate: pod (kgate-\d+-\d+) on ", line)
         results = results or pod and STATE / "kgate" / (pod[1] + ".out")   # from kgate's own first lines: later ones may be the helper's
@@ -188,7 +194,7 @@ def run(id, version, model, effort):
         (results / "report.md").write_text((report or "The helper wrote no report.") + "\n", encoding="utf-8")
         patch = results / "change.patch"
         files = len(re.findall(r"^diff --git ", patch.read_text(errors="replace"), re.M)) if patch.exists() else 0
-    trouble = None if code == 0 and files else "no change came back" if code == 0 else "it ended with exit code %d: %s" % (code, last)   # not the report: the logs quote none of it
+    trouble = None if code == 0 and files else "no change came back" if code == 0 else "it ended with exit code %d: %s" % (code, broke or used.get("error") and report and "Claude Code said: " + " ".join(report.split())[:300] or last)   # Claude Code's own error, never the helper's words: the logs quote none of those
     log("end", id=id, ran=ran, exit=code, files=files, trouble=trouble, seconds=round(time.time() - began), results=str(results) if results else None, **used)
     shutil.rmtree(folder)
     print("\ncluster-builder: task %s: %s" % (id, "%d files changed" % files if files else "no change") + (". " + trouble if trouble and files else "; " + trouble if code else ""))
@@ -204,8 +210,8 @@ def mark(id, word, why):
     known = tasks()
     if id not in known:
         raise Refused("there is no task %s" % id)
-    if not known[id]["end"] or not known[id]["end"]["ran"]:
-        raise Refused("task %s has not run to its end, so there is nothing to judge" % id)
+    if known[id]["end"] and not known[id]["end"]["ran"]:
+        raise Refused("task %s did not start, so there is nothing to judge" % id)
     if word not in ("usable", "unusable") or not why.strip():
         raise Refused('say `cluster-builder mark %s usable|unusable "WHY"`' % id)
     log("mark", id=id, usable=word == "usable", why=why)
@@ -217,8 +223,9 @@ def status():
     judged, usable = counts()
     print("helpers on the cluster are %s; %d tasks ran, %d judged, %d usable" % ("OFF" if OFF.exists() else "on", len(have_run()), judged, usable))
     for id, t in tasks().items():
-        said = "usable" if t["usable"] else "NOT usable" if t["usable"] is False else "did not start" if t["end"] and not t["end"]["ran"] else "came back, not judged yet" if t["end"] else "running, or its end was never written"
-        print("  %s  %s  %s%s" % (id, t["repo"], said, ": " + t["why"] if t["why"] else ""))
+        broke = t["end"] and t["end"]["trouble"]
+        said = "usable" if t["usable"] else "NOT usable" if t["usable"] is False else "did not start" if t["end"] and not t["end"]["ran"] else "came back, not judged yet" if t["end"] else "runs or waits for its turn%s; if the computer restarted meanwhile it is lost: mark it unusable" % (" (`kgate cancel %s` stops it)" % t["job"] if t["job"] else "")
+        print("  %s  %s  %s" % (id, t["repo"], ": ".join(filter(None, (said, t["why"], broke)))))
     return 0
 
 
@@ -229,7 +236,7 @@ def switch(word):
     else:
         OFF.unlink(missing_ok=True)
     log(word)
-    print("cluster-builder: %s" % ("no new helper starts. One that runs or waits for its turn goes on; `kgate cancel --list` shows it with the ID that `kgate cancel ID` takes" if word == "off" else "helpers start again"))
+    print("cluster-builder: %s" % ("no new helper starts. One that runs or waits for its turn goes on; `cluster-builder status` says how to stop it" if word == "off" else "helpers start again"))
     return 0
 
 

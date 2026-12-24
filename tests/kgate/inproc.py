@@ -365,7 +365,7 @@ class FakeSsh:
             return 0
         except SystemExit as e:
             return e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
-        except subprocess.TimeoutExpired:
+        except (subprocess.TimeoutExpired, KeyboardInterrupt):   # KeyboardInterrupt: a stop of the client that runs this fake in its own process, not a failure of the fake
             raise
         except BaseException:
             import traceback
