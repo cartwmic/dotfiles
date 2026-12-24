@@ -486,7 +486,7 @@ esac
             database.executescript("pragma journal_mode = wal; create table chats (text); insert into chats values ('hello');")
         self.copy = self.home / "t3-copy/statev2.sqlite"
         self.t3.answer, self.state = self.app, {"status": "succeeded", "message": "Provider updated."}
-        self.program("cursor", None)
+        self.program("cursor", None, can=False)
         script, room = self.home / "t3_nightly.py", "\nROOM = 5 * 10 ** 9 "
         self.assertEqual(SCRIPT.read_text().count(room), 1)
         self.put(script, SCRIPT.read_text().replace(room, "\nROOM = 0 "))   # the free space of the computer that runs the tests is not what they are about
@@ -545,9 +545,9 @@ esac
         return json.loads(log.read_text().splitlines()[-1]) if log.exists() else None
 
     def program(self, name, command, can=True):
-        """What T3 has saved about a program, and how it would update it. None: it has no advice."""
+        """What T3 has saved about a program, and how it would update it."""
         self.put(self.base / "caches" / (name + ".json"), json.dumps({"instanceId": name, "driver": name, "enabled": True, "installed": True, "version": "1.0",
-                                                                      "versionAdvisory": command and {"canUpdate": can, "updateCommand": command}}))
+                                                                      "versionAdvisory": {"canUpdate": can, "updateCommand": command}}))
 
     def left(self, name):
         path = self.home / name
@@ -590,9 +590,9 @@ esac
                              (".local/share/mise/installs/theirs/latest", outside / "bin")):
             (self.home / link).parent.mkdir(parents=True, exist_ok=True)
             (self.home / link).symlink_to(target)
-        own = {"native": "%s/.local/bin/tool update" % self.home, "quoted": "'%s/own programs/tool' update" % self.home, "npm": "npm install -g --prefix %s/npm @a/tool@latest" % self.home, "mise": "mise upgrade codex"}
+        own = {"native": "%s/.local/bin/tool update" % self.home, "quoted": "'%s/own programs/tool' update" % self.home, "npm": "npm install -g --prefix %s/npm @a/tool@latest" % self.home, "mise": "mise upgrade codex", "by-t3-itself": None}
         theirs = {"linked": "%s/.local/bin/theirs update" % self.home, "brew": "%s/bin/brew upgrade --cask tool" % outside, "npm-theirs": "npm install -g --prefix %s tool@latest" % outside,
-                  "mise-linked": "mise upgrade theirs", "mise-elsewhere": "mise upgrade nowhere", "gone": "%s/gone update" % self.home, "bare": "brew upgrade tool", "half": "%s/.local/bin/tool %s/bin/tool update" % (self.home, outside)}
+                  "mise-linked": "mise upgrade theirs", "mise-elsewhere": "mise upgrade nowhere", "gone": "%s/gone update" % self.home, "bare": "brew upgrade tool", "bun": "bun i -g tool@latest", "pnpm": "pnpm add -g tool@latest", "yarn": "yarn global add tool@latest", "volta": "volta install tool@latest", "empty": "", "half": "%s/.local/bin/tool %s/bin/tool update" % (self.home, outside)}
         for name, command in {**own, **theirs}.items():
             self.program(name, command)
         self.program("manual", "sudo port upgrade tool", can=False)

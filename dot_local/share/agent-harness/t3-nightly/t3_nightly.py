@@ -207,7 +207,8 @@ def by_desktop(shown, verdict):
     """On the work computer only T3 updates programs, and none that the employer may have installed. What is left alone is in the log, without a message."""
     if not verdict.get("canUpdate"):
         return {"result": "left", "why": "T3 does not say that it can update it"}
-    if not at_home(verdict.get("updateCommand") or ""):
+    command = verdict.get("updateCommand")   # none: T3 downloaded this copy itself, and replaces it without a command
+    if command is not None and not at_home(command):
         return {"result": "left", "why": "not seen in the home folder, so perhaps the employer's"}
     return by_t3(shown)
 
