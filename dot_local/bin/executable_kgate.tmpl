@@ -853,14 +853,18 @@ def node_wish(cwd, root):
     return None
 
 
-# prints "there" when this node fits, "?" when the words are no range, else the newest of the given versions that fits, or "none". npm brings semver, which defines these words
-NODE_PICK = """const s = require(process.argv[1] + "/npm/node_modules/semver"), [wish, ...all] = process.argv.slice(2);
+# prints "there" when this node fits, "?" when the words are no range, else the newest of the given versions that fits, or "none". npm brings semver, which defines these words;
+# its folder is found from the npm program, or, where that is a small script elsewhere, from `npm root -g`
+NODE_PICK = """const [npm, root, wish, ...all] = process.argv.slice(1), from = (file) => { try { return require("module").createRequire(file)("semver") } catch { return null } };
+const s = from(npm) || from(root + "/npm/package.json");
+if (!s) throw new Error("npm brings no semver");
 console.log(!s.validRange(wish) ? "?" : s.satisfies(process.version, wish) ? "there" : s.maxSatisfying(all, wish) || "none")"""
 
 
 def pick_node(wish, versions, env, as_user):
+    npm = os.path.realpath(shutil.which("npm", path=env["PATH"]) or "/npm")   # .../npm/bin/npm-cli.js
     root = subprocess.run(["npm", "root", "-g"], cwd="/", env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, **as_user).stdout.strip()
-    done = subprocess.run(["node", "-e", NODE_PICK, root, wish, *versions], cwd="/", env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", **as_user)
+    done = subprocess.run(["node", "-e", NODE_PICK, npm, root, wish, *versions], cwd="/", env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", **as_user)
     if done.returncode:
         raise ValueError("node: " + " ".join(done.stderr.split())[-300:])
     return done.stdout.strip()
@@ -2663,7 +2667,7 @@ def cluster_setup(argv):
 
 
 class Job:
-    typed_in = None   # the folder where a `kgate test` was typed
+    typed_in = None   # the folder where the command was typed, when kgate went to another one
 
     def __init__(self, opts):
         self.o = opts
@@ -2845,7 +2849,7 @@ class Job:
         return image, cpu, mem, mem_limit, prof
 
     def again(self, *more, without=()):
-        """The command to type instead: this one with its options, but `without` some, and with `more`; in this folder when it was typed in another (kgate test)."""
+        """The command to type instead: this one with its options, but `without` some, and with `more`; with a `cd` when it was typed in another folder."""
         o = self.o
         typed = [("--profile", o.profile), ("--wait", o.wait if o.wait != WAIT_S else None), ("--cpu", o.cpu), ("--mem", o.mem), ("--mem-limit", o.mem_limit), ("--image", o.image), ("--node", o.node),
                  ("--sched-wait", o.typed_sched_wait), *(("--with", name) for name in o.languages)]
