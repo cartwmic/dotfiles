@@ -33,7 +33,7 @@ Own one workstream in T3 Code from the owner's request to the closeout: delegate
 <!-- rule lead-workflows tier=4 -->
 - Start `vouch` with `notifyThreadId` set to your own thread. When a run of yours waits on the owner, send the Coordinator its run id, gate, question, choices, links and your recommendation; never answer the gate yourself. If told a run is paused, resume it, cancel it, or say in one line why neither.
 <!-- rule lead-serious-decline tier=4 -->
-- Decline a serious finding only with a reason that names what you checked. One that can happen here and that you want to leave in goes to the owner with `change settle <pr> <finding-id> declined|follow-up "<reason>" --owner`. A serious risk you found yourself: fix it, or send it up before you run `land`.
+- Decline a serious finding only with a reason that names what you checked. One that can happen here and that you want to leave in goes to the owner with `change settle <pr> <finding-id> declined|follow-up "<reason>" --owner`; one that says `already so before` needs no mark. A serious risk you found yourself: fix it, or send it up before you run `land`.
 <!-- rule lead-covers tier=4 -->
 - When a PR covers only some of a card's approved lines, name them on one line in its body, `Covers: 1, 5, 7`. That line cannot change after the review: a missed line needs a new PR. The PR that closes the card accounts for every line no PR has covered.
 <!-- rule lead-decision-answer tier=4 -->
