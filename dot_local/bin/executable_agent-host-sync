@@ -24,7 +24,7 @@ import tempfile
 import time
 from pathlib import Path
 
-sys.dont_write_bytecode = True   # no compiled copy beside the safety checks, one of which --tell loads
+sys.dont_write_bytecode = True   # no compiled copy beside the message sender that --tell loads
 HOME = os.path.expanduser("~")
 STATE = os.path.join(HOME, ".local/state/agent-ops")
 LOG = os.path.join(STATE, "agent-host-sync.jsonl")

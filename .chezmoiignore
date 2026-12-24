@@ -462,13 +462,10 @@ Personal Linux is the only place the timer can run, so `true` anywhere else fail
 .config/systemd/user/t3-nightly.timer
 98_t3_nightly_systemd.sh
 {{-   if or (ne .profile "axon-work-computer") (ne .chezmoi.os "darwin") }}
-# The script is on the work Mac too: its T3 updates itself with it.
+# The script is on the work Mac too: its T3 updates itself with it. So is the message sender it shares with agent-host-sync.
 .local/share/agent-harness/t3-nightly
-{{-   end }}
-{{- end }}
-{{- if not (or (and (eq .profile "personal") (eq .chezmoi.os "linux")) (and (eq .profile "axon-work-computer") (eq .chezmoi.os "darwin"))) }}
-# The message sender of t3-nightly and agent-host-sync: personal Linux, the agent host too, and the work Mac.
 .local/share/agent-harness/tell_coordinator.py
+{{-   end }}
 {{- end }}
 
 {{- if ne (includeTemplate "mac_backup_config" .) "true" }}

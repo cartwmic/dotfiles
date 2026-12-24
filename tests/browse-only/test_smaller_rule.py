@@ -1,7 +1,7 @@
 """The smaller browse-only rule of the personal profile (line 13 of the approved request, one test for each sentence).
 
 A wildcard path is refused only when it can reach a browser profile, `sh -n FILE` runs nothing, and the text an assertion compares with is not a call.
-Starting or driving the browser, reading a saved login and changing the rule's own files stay refused. No command here is run: the hook only judges it."""
+Starting or driving the browser and reading a saved login stay refused. No command here is run: the hook only judges it."""
 import itertools
 import unittest
 
