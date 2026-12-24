@@ -63,7 +63,7 @@ class OwnerSide(unittest.TestCase):
         self.answer(6, "I pass it on", run="r-3")
         self.owner(7, "a notice", run="r-4", payload={"notification": {"source": {"kind": "monitor"}}})
         self.answer(8, "the notice is read", run="r-4")
-        self.assertEqual(self.read(self.w.inputs(0)), {"t-main": [("owner", "what is open?"), ("answer to the owner", "two things")]})
+        self.assertEqual(self.read(self.w.inputs(0)), {"t-main": [("owner", "what is open?"), ("answer to the owner", "two things"), ("answer to the owner", "the notice is read")]})
 
     def test_the_owners_outside_sign_in_is_the_owner_and_any_other_sign_in_is_not(self):
         self.agent(1, "from the voice assistant", run="r-1", sender="message:mcp:client%3Aowner-1:")
@@ -120,15 +120,15 @@ class OwnerSide(unittest.TestCase):
         self.agent(7, "T3: it failed", run="r-2", payload={"delegatedCompletion": {"outcome": "failed"}})
         self.assertEqual(self.read(self.w.inputs(0)), {"t-main": [("owner", "sort the list")]})
 
-    def test_what_follows_an_agents_message_is_not_read_also_after_a_notice(self):
+    def test_an_answer_after_a_notice_is_read_also_when_an_agent_wrote_in_between_and_the_answer_to_that_agent_is_not(self):
         self.owner(1, "sort the list", run="r-1")
         self.agent(2, "the build is done", run="r-2")
         self.answer(3, "noted, the build is done", run="r-2")
         self.notice(4, "r-3")
-        self.answer(5, "the build is checked", run="r-3")
+        self.answer(5, "here is the list", run="r-3")
         self.owner(6, "steered in", run="r-3")
         self.answer(7, "to the owner", run="r-3")
-        self.assertEqual([t for _, t in self.read(self.w.inputs(0))["t-main"]], ["sort the list", "steered in", "to the owner"])
+        self.assertEqual([t for _, t in self.read(self.w.inputs(0))["t-main"]], ["sort the list", "here is the list", "steered in", "to the owner"])
 
     def test_an_answer_after_a_notice_is_in_the_window_of_the_owners_message(self):
         day = 24 * 60
