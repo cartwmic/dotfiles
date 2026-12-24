@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""vouch: standalone byte-bound checks. Records a file's exact bytes, runs checks against them, says whether it passed. No agent-kit dependency."""
+"""vouch: byte-bound sign-off. Records a file's exact bytes, their checks and reviews, and says whether the file is signed off."""
 import sys
 from pathlib import Path
 
