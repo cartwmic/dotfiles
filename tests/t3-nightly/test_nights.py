@@ -125,15 +125,18 @@ class WhatStopsIt(Case):
         _, _, night = make_world(self, {"agent-host": host})
         self.assertEqual((night(28)["agent-host"]["result"], len(host.asked)), ("done", 1))
 
-    def test_after_the_job_itself_was_ended_the_next_tick_only_looks(self):
-        host = Host()
-        _, _, night = make_world(self, {"agent-host": host})
-        bring_home, self.job.bring_home = self.job.bring_home, lambda *a: sys.exit("ended")
-        with self.assertRaises(SystemExit):
-            night(28)
-        self.job.bring_home = bring_home
-        line = night(29)["agent-host"]
-        self.assertEqual((line["result"], line["after"], len(host.asked)), ("done", NEW, 1))
+    def test_after_the_job_itself_was_ended_the_next_start_looks_how_it_went(self):
+        for after, result, told in (("good", "done", 0), ("rolls back", "failed", 1)):
+            with self.subTest(after):
+                self.setUp()
+                host = Host(after)
+                world, _, night = make_world(self, {"agent-host": host})
+                bring_home, self.job.bring_home = self.job.bring_home, lambda *a: sys.exit("ended")
+                with self.assertRaises(SystemExit):
+                    night(28)
+                self.job.bring_home = bring_home
+                line = night(29)["agent-host"]
+                self.assertEqual((line["result"], line["wanted"], line["chats_before"], len(host.asked), len(world.told)), (result, NEW, 40, 1, told))
 
     def test_a_fault_of_the_job_is_told_and_stops_the_night(self):
         world, _, night = make_world(self, {"agent-host": Host(), "omarchy": Host()})
@@ -168,6 +171,14 @@ class WhatWaits(Case):
         night(28)
         hosts["agent-host"].awake = False
         self.assertIn("agent-host has not run", night(29)["omarchy"]["why"])
+
+    def test_a_version_a_person_put_on_the_first_machine_today_waits_a_night_too(self):
+        hosts = {"agent-host": Host(), "omarchy": Host()}
+        hosts["agent-host"].version, hosts["agent-host"].step = NEW, 190
+        _, _, night = make_world(self, hosts)
+        self.assertIn("agent-host has not run", night(28)["omarchy"]["why"])
+        night(29)
+        self.assertEqual((hosts["agent-host"].asked, hosts["omarchy"].version), ([], NEW))
 
     def test_a_newer_release_on_the_first_machine_does_not_skip_the_night_for_the_others(self):
         hosts = {"agent-host": Host(), "omarchy": Host()}
@@ -317,6 +328,19 @@ class Switches(Case):
         self.assertFalse(self.job.switched_on(text, "omarchy"))
         self.assertEqual({row["on"] for row in SETTINGS["machines"]}, {False})
         self.assertEqual((SETTINGS["channel"], [row["name"] for row in SETTINGS["machines"]][::5]), ("stable", ["agent-host", "work-computer"]))
+
+
+class WhenAnUpdateIsGood(Case):
+    def test_only_the_new_version_answering_with_a_committed_record_is(self):
+        good = {"answers": NEW, "status": "committed", "targetVersion": NEW, "command": NEW, "chats": 41}
+        for change, state in (({}, "good"), ({"status": "pending"}, "says pending"), ({"answers": None}, "answers with None"), ({"answers": OLD}, "answers with " + OLD),
+                              ({"targetVersion": OLD}, "says committed"), ({"command": OLD}, "command is not the new one"), ({"chats": None}, "cannot be counted"), ({"chats": 39}, "missing"),
+                              ({"status": "rolled-back", "answers": OLD}, "back"), ({"status": "failed", "answers": OLD}, "back"), ({"status": "rolled-back", "answers": None}, "answers with None"),
+                              ({"status": "rolled-back", "answers": OLD, "targetVersion": OLD}, "answers with " + OLD)):
+            with self.subTest(change):
+                said = self.job.state_of({**good, **change}, NEW, 40)
+                self.assertTrue(said == state or " " in state and state in said, said)
+        self.assertIn("answers with None", self.job.state_of({}, NEW, 40))   # the machine itself did not answer
 
 
 NOW = "2026-12-29T07:06:00Z"
