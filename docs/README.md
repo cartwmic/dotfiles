@@ -37,6 +37,7 @@ Status: `current` means a tracked file outside `docs/` refers to the doc by name
 | [session-keepalive.md](./session-keepalive.md) | A general keepalive for VPNs and other sessions: it probes each one, and alerts or refreshes when a session goes stale | current |
 | [suite-receipt.md](./suite-receipt.md) | `suite-receipt` makes a slow kgate suite run once per tree. | current |
 | [t3-link-renew.md](./t3-link-renew.md) | How T3 link renewal and the stewards run on the agent host pod | current |
+| [t3-nightly.md](./t3-nightly.md) | The nightly update of T3 and the agent programs: what a night does, the off switch, the settings and the log | current |
 | [video-rename.example.toml](./video-rename.example.toml) | Example config for `video-rename` (copy and fill in your own values) | example |
 | [work-coordinator-pull.md](./work-coordinator-pull.md) | The daily pull of the work coordinator checkout | current |
 | [work-mac/](./work-mac/) | One-time helper script and notes for the work Mac's coordinator instances | current |

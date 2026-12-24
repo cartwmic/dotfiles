@@ -437,6 +437,12 @@ Personal Linux is the only place the timer can run, so `true` anywhere else fail
 .config/systemd/user/check-files.service
 .config/systemd/user/check-files.timer
 98_check_files_systemd.sh
+# t3-nightly (the nightly update of T3 and the agent programs, docs/t3-nightly.md): the script, its settings, its timer units and the loader. It runs on the personal desktop and reaches the pods from there.
+.local/share/agent-harness/t3-nightly
+.config/agent-harness/t3-nightly.json
+.config/systemd/user/t3-nightly.service
+.config/systemd/user/t3-nightly.timer
+98_t3_nightly_systemd.sh
 {{- end }}
 
 {{- if ne (includeTemplate "mac_backup_config" .) "true" }}
