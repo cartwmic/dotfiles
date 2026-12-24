@@ -6,7 +6,7 @@
 Own one workstream in T3 Code from the owner's request to the closeout: delegate, prove it on running software, get fresh reviews, and ship approved work once checks pass.
 
 ## Standing Rules
-- Keep every ask, idea and correction of the owner in view to the end. When the last PR for an intent is live, reread their own messages, run `change closeout <intent file>` and send its report up, including everything not done.
+- Keep every ask, idea and correction of the owner in view to the end. When the last PR for an intent is live, reread their own messages, run `change closeout <intent file>` and send its report up, including everything not done. A merge does not finish a Plane item: when the owner has what they asked for, run the command the closeout prints.
 - Start each brief with the `examples` from `change brief`, and write a test for each one.
 - Before planning, list what exists and cite it: `~/.t3/workflows/*.ts`, `~/.local/share/agent-harness/canonical/skills`, `~/.claude/skills`, `~/.local/bin`.
 - Before a hard job is approved (a new mechanism, or a copy of something another system does), have a fresh agent that has not seen your plan sketch the smallest design. Say in the request why each extra part is needed, and test any claim that a system lacks a feature.

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""plane-item: move a work item in the personal Plane (https://plane.internal.cartwmic.com) to another state.
+"""plane-item: put a request on the board of the personal Plane (https://plane.internal.cartwmic.com), and read, comment on and finish it.
 
-usage: plane-item transition PROJECT-SEQ --state STATE [--group GROUP]
+usage: plane-item add PROJECT --title TITLE (--words WORDS | --words -) --said WHERE --finished-when WHEN --who WHO [--parent PROJECT-SEQ] [--state STATE] [--priority PRIORITY]
+       plane-item transition PROJECT-SEQ --state STATE [--group GROUP] [--owner-has TEXT]
        plane-item exists PROJECT-SEQ
        plane-item show PROJECT-SEQ [--no-comments]
        plane-item comment PROJECT-SEQ (--text TEXT | --text - | --text-file FILE)
@@ -11,23 +12,29 @@ name of one of that project's states ("In Progress", "Done"; the match ignores c
 succeeds. `--group` (started, unstarted, completed, cancelled, ...) is the fallback when no state has that exact name: the project's first state in that group
 (`unstarted` falls back to `backlog`), so a project that calls its states something else still moves.
 
-`show` prints one JSON object, `{"key", "state", "group", "comments": [{"id", "created_at", "text"}]}`, comments oldest first and read page by page (`--no-comments` skips them;
+`add` makes an item for something the owner asked for. Its text starts with the owner's own words (`--words -` reads them from stdin), then where they said them, when it is finished and who
+does it. `--parent` is the goal it belongs to, an item of the same project. It prints the new item's key.
+
+A merge finishes nothing: `land` comments on the item and leaves it In Progress. An item is done when the owner has what they asked for. So a move to a state of the group `completed` is refused
+(exit 1) while a child is not completed or cancelled; without `--owner-has`, one text on what the owner now has, checked against their words, which becomes a comment; and while a merged request of
+the item has no final report (`change closeout`; see `unreported`). Cancelled needs none of this.
+
+`show` prints one JSON object, `{"key", "state", "group", "parent", "children", "comments": [{"id", "created_at", "text"}]}`, the parent (or null) and each child as `{"key", "title", "state", "group"}`, comments oldest first and read page by page (`--no-comments` skips them;
 `text` is Plane's comment HTML with tags removed). Exit 0 read it, 3 the project or the item is not there, 1 Plane could not be read. `comment` adds one comment (HTML-escaped
 paragraphs, `http(s)://` links made clickable); `--text -` reads stdin and `--text-file` a file, so text that starts with `-` or is long never meets argv.
 
 `exists` reads only: exit 0 and `KEY exists` when the project and the item are there; exit 1 when the project, the item or the key is missing or Plane could not be reached (the
 message says which; nothing is retried and nothing passes on an error). The pr-body-check Plane gate calls it.
 
-Why this exists: the change and merge-gate workflows move the item they work on to In Progress when the build starts and to Done after the merge.
-They call this command; nothing else here needs a model.
+Why this exists: everything the agents owe the owner stands on the board, in the owner's words, and Done means that the owner has it.
 
 It uses Plane's public REST API (v1) with an API key in the X-API-Key header: /api/v1/workspaces/<slug>/projects/, then the project's /states/ and
-/issues/ (paged), then a PATCH of the item's state. Nothing else is written.
+/issues/ (paged), then a PATCH of the item's state, or a POST of a new item or a comment. Nothing else is written.
 Credentials: the 1Password item "Plane API token" (field credential) through ~/.local/user_scripts/op_read_cached.sh. It is never printed or logged.
 Environment (the tests use these): PLANE_BASE_URL, PLANE_WORKSPACE_SLUG (default personal), PLANE_API_KEY (skips 1Password),
 PLANE_ITEM_OP_HELPER (another helper), PLANE_ITEM_LOG (another log file).
 Log: one JSON line per run in $XDG_STATE_HOME/agent-harness/plane-item.jsonl (default ~/.local/state/agent-harness/): time, command, item, state, outcome
-(`moved`, `unchanged`, `exists`, `shown`, `commented` or `failed`), duration in milliseconds and the error (for an HTTP refusal only the method, path and status, never what Plane sent
+(`moved`, `unchanged`, `exists`, `shown`, `commented`, `added` or `failed`), duration in milliseconds and the error (for an HTTP refusal only the method, path and status, never what Plane sent
 back; that goes to stderr). Never the key or an item's text. A failure to write the log never changes the outcome.
 Exit 0 done (`exists`: the item is there), 1 Plane or the key could not be had or reached, or `exists` found no such item (nothing is retried), 2 bad arguments,
 3 (`show` only) no such project or item. The log never holds comment text, titles or the key: the command, the item, the state asked for and the outcome.
@@ -50,7 +57,8 @@ from pathlib import Path
 DEFAULT_BASE = "https://plane.internal.cartwmic.com"
 DEFAULT_OP_HELPER = "~/.local/user_scripts/op_read_cached.sh"
 OP_KEY_REF = "op://developer/Plane API token/credential"
-ITEM = re.compile(r"([A-Za-z][A-Za-z0-9]*)-([0-9]+)")
+PROJECT = r"[A-Za-z][A-Za-z0-9]*"
+ITEM = re.compile("(%s)-([0-9]+)" % PROJECT)
 TIMEOUT_SECONDS = 30
 PAGE_SIZE = 100
 
@@ -140,7 +148,7 @@ class Plane:
     def states(self, project_id):
         return self.results(self.call("GET", "/api/v1/workspaces/%s/projects/%s/states/" % (quote(self.workspace), quote(project_id))))
 
-    def state_id(self, project_id, name, group=None):
+    def state(self, project_id, name, group=None):
         found = self.states(project_id)
         hits = [s for s in found if str(s.get("name", "")).lower() == name.lower()]
         if not hits and group:  # no state has that name here: the first one in the group (`unstarted` falls back to `backlog`)
@@ -151,41 +159,35 @@ class Plane:
         if len(hits) != 1:
             known = ", ".join(str(s.get("name")) for s in found) or "none"
             raise Failure("%s state is named %r in this project; states here: %s" % ("no" if not hits else "more than one", name, known))
-        return hits[0]["id"]
+        return hits[0]
 
-    def item(self, project_id, sequence):
-        """The item whose sequence number is `sequence`, read page by page (Plane pages with a cursor)."""
+    def pages(self, project_id, path):
+        """Every entry of a list under the project, read page by page (Plane pages with a cursor)."""
         cursor, seen = None, set()
         while True:
             query = {"per_page": PAGE_SIZE}
             if cursor:
                 query["cursor"] = cursor
-            path = "/api/v1/workspaces/%s/projects/%s/issues/?%s" % (quote(self.workspace), quote(project_id), urllib.parse.urlencode(query))
-            page = self.call("GET", path)
-            for entry in self.results(page):
-                if entry.get("sequence_id") == sequence:
-                    return entry
+            page = self.call("GET", "/api/v1/workspaces/%s/projects/%s/%s/?%s" % (quote(self.workspace), quote(project_id), path, urllib.parse.urlencode(query)))
+            yield from (entry for entry in self.results(page) if isinstance(entry, dict))
             cursor = page.get("next_cursor") if isinstance(page, dict) and page.get("next_page_results") else None
             if not cursor or cursor in seen:  # a cursor Plane repeats would loop for ever
-                break
+                return
             seen.add(cursor)
+
+    def item(self, project_id, sequence, entries=None):
+        """The item whose sequence number is `sequence`, of `entries` or read from Plane up to that item."""
+        for entry in self.pages(project_id, "issues") if entries is None else entries:
+            if entry.get("sequence_id") == sequence:
+                return entry
         raise NotFound("no item with sequence number %d in this project" % sequence)
 
     def comments(self, project_id, item_id):
-        """Every comment of the item, oldest first, read page by page."""
-        found, cursor, seen = [], None, set()
-        while True:
-            query = {"per_page": PAGE_SIZE}
-            if cursor:
-                query["cursor"] = cursor
-            path = "/api/v1/workspaces/%s/projects/%s/issues/%s/comments/?%s" % (quote(self.workspace), quote(project_id), quote(item_id), urllib.parse.urlencode(query))
-            page = self.call("GET", path)
-            found.extend(c for c in self.results(page) if isinstance(c, dict))
-            cursor = page.get("next_cursor") if isinstance(page, dict) and page.get("next_page_results") else None
-            if not cursor or cursor in seen:
-                break
-            seen.add(cursor)
-        return sorted(found, key=lambda c: (str(c.get("created_at") or ""), str(c.get("id") or "")))
+        """Every comment of the item, oldest first."""
+        return sorted(self.pages(project_id, "issues/%s/comments" % quote(item_id)), key=lambda c: (str(c.get("created_at") or ""), str(c.get("id") or "")))
+
+    def add_item(self, project_id, fields):
+        return self.call("POST", "/api/v1/workspaces/%s/projects/%s/issues/" % (quote(self.workspace), quote(project_id)), fields)
 
     def add_comment(self, project_id, item_id, comment_html):
         self.call("POST", "/api/v1/workspaces/%s/projects/%s/issues/%s/comments/" % (quote(self.workspace), quote(project_id), quote(item_id)), {"comment_html": comment_html})
@@ -194,16 +196,110 @@ class Plane:
         self.call("PATCH", "/api/v1/workspaces/%s/projects/%s/issues/%s/" % (quote(self.workspace), quote(project_id), quote(item_id)), {"state": state_id})
 
 
-def transition(plane, item_ref, state_name, group=None):
+def family(plane, project_id, item_ref):
+    """The item, its state, its parent (or None) and its children; the last two as `show` prints them."""
+    prefix, sequence = ITEM.fullmatch(item_ref).groups()
+    states = {s.get("id"): s for s in plane.states(project_id)}
+    entries = list(plane.pages(project_id, "issues"))
+    item = plane.item(project_id, int(sequence), entries)
+
+    def brief(entry):
+        state = states.get(entry.get("state"), {})
+        return {"key": "%s-%s" % (prefix.upper(), entry.get("sequence_id")), "title": entry.get("name"), "state": state.get("name"), "group": state.get("group")}
+    parent = next((brief(e) for e in entries if e["id"] == item.get("parent")), None)
+    return item, states.get(item.get("state"), {}), parent, [brief(e) for e in entries if e.get("parent") == item["id"]]
+
+
+def json_lines(path):
+    """The rows of a log. A log that is not there has none, and a line that is not JSON is passed over."""
+    rows = []
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except FileNotFoundError:
+        return rows
+    except OSError as exc:
+        raise Failure("cannot read %s (%s)" % (path, type(exc).__name__))
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict):
+            rows.append(row)
+    return rows
+
+
+def unreported(item_ref):
+    """(repository, request file) of each merged request of this item without a final report. `land` logs what it sends (`sending`: each pull request, its commit and its item) and that the merge
+    went through. The review record of that pull request names the request that was reviewed on that commit. So a request that was replaced or never merged does not count.
+    Neither does one merged by the owner's override without a review: no record names it. `change closeout` closes a request with its line in the report log."""
+    state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+    rows = [row for row in json_lines(state / "coordinator/actions.jsonl") if row.get("action") == "land" and row.get("stage") == "merge"]
+    merged = {row.get("run") for row in rows if row.get("step") == "merge" and row.get("outcome") == "ok"}
+    closed = {row.get("run") for row in json_lines(Path(os.environ.get("AGENT_HARNESS_REPORT_LOG") or state / "agent-harness/agent-reports.jsonl")) if row.get("stage") == "closeout"}
+    found = {}
+    for row in rows:
+        for pin in row.get("pins") or [] if row.get("outcome") == "sending" and row.get("run") in merged else []:
+            if str(pin.get("plane")).upper() != item_ref.upper():
+                continue
+            folder = state / "coordinator/reviews" / ("%s-%s" % (row["repo"].replace("/", "-"), pin["pr"]))
+            entries = [entry for file in sorted(folder.glob("*.json"), key=lambda f: int(f.stem)) for entry in json_lines(file)]
+            requests = [entry["intent"] for entry in entries if entry.get("type") == "round" and entry.get("head") == pin["head"]]
+            if requests and requests[-1] not in closed:
+                found[requests[-1]] = (row["repo"], state / "coordinator/intents" / (requests[-1] + ".json"))
+    return list(found.values())
+
+
+def check_finished(item_ref, children, owner_has):
+    """Refuses Done until the owner has what they asked for."""
+    still = [child for child in children if child["group"] not in ("completed", "cancelled")]
+    if still:
+        raise Failure("%s is not done, because a part of it is open: %s" % (item_ref, "; ".join("%s %s (%s)" % (c["key"], c["title"], c["state"]) for c in still)),
+                      "a part is open: %s" % ", ".join(c["key"] for c in still))
+    owed = unreported(item_ref)
+    if owed:
+        raise Failure("%s is not done, because a merged request of it has no final report. Run from a checkout of its repository: %s" % (
+            item_ref, "; ".join("change closeout %s (%s)" % (file, repo) for repo, file in owed)), "%d merged requests have no final report" % len(owed))
+    if not (owner_has or "").strip():
+        raise Failure("%s is not done until you say what the owner now has. Read their words in the item, check them against what is there, and add --owner-has TEXT" % item_ref, "no --owner-has")
+
+
+def transition(plane, item_ref, state_name, group=None, owner_has=None):
     """Moves the item; returns `moved` or `unchanged`."""
     match = ITEM.fullmatch(item_ref)
     project_id = plane.project(match.group(1))
-    state_id = plane.state_id(project_id, state_name, group)
-    item = plane.item(project_id, int(match.group(2)))
-    if item.get("state") == state_id:
+    state = plane.state(project_id, state_name, group)
+    done = state.get("group") == "completed"
+    if owner_has is not None and not done:
+        raise Usage("--owner-has goes with a state that finishes the item, and %s does not" % state["name"])
+    if done:
+        item, _, _, children = family(plane, project_id, item_ref)
+    else:
+        item = plane.item(project_id, int(match.group(2)))
+    if item.get("state") == state["id"]:
         return "unchanged"
-    plane.set_state(project_id, item["id"], state_id)
+    if done:
+        check_finished(item_ref, children, owner_has)
+        plane.add_comment(project_id, item["id"], comment_to_html("What the owner now has, checked against their words: " + owner_has.strip()))
+    plane.set_state(project_id, item["id"], state["id"])
     return "moved"
+
+
+def add(plane, args):
+    """Puts a request on the board; returns the new item's key."""
+    parent = ITEM.fullmatch(args.parent) if args.parent else None
+    if args.parent and (not parent or parent.group(1).lower() != args.item.lower()):
+        raise Usage("--parent must be an item of %s, not %r" % (args.item, args.parent))
+    project_id = plane.project(args.item)
+    text = "%s\n\nSaid: %s\n\nFinished when: %s\n\nWho does it: %s" % (args.words, args.said, args.finished_when, args.who)
+    fields = {"name": args.title, "description_html": comment_to_html(text)}
+    if parent:
+        fields["parent"] = plane.item(project_id, int(parent.group(2)))["id"]
+    if args.state:
+        fields["state"] = plane.state(project_id, args.state)["id"]
+    if args.priority:
+        fields["priority"] = args.priority
+    return "%s-%s" % (args.item.upper(), plane.add_item(project_id, fields)["sequence_id"])
 
 
 def exists(plane, item_ref):
@@ -229,13 +325,11 @@ def comment_to_html(text):
 
 
 def show(plane, item_ref, with_comments=True):
-    """The item's state and group and (oldest first) its comments, as the JSON object `show` prints."""
-    match = ITEM.fullmatch(item_ref)
-    project_id = plane.project(match.group(1))
-    item = plane.item(project_id, int(match.group(2)))
-    state = next((s for s in plane.states(project_id) if s.get("id") == item.get("state")), {})
+    """The item's state and group, its parent and children and (oldest first) its comments, as the JSON object `show` prints."""
+    project_id = plane.project(ITEM.fullmatch(item_ref).group(1))
+    item, state, parent, children = family(plane, project_id, item_ref)
     comments = [{"id": str(c.get("id")), "created_at": str(c.get("created_at") or ""), "text": plain_text(c.get("comment_html"))} for c in plane.comments(project_id, item["id"])] if with_comments else []
-    return {"key": item_ref, "state": state.get("name"), "group": state.get("group"), "comments": comments}
+    return {"key": item_ref, "state": state.get("name"), "group": state.get("group"), "parent": parent, "children": children, "comments": comments}
 
 
 def comment(plane, item_ref, text):
@@ -271,10 +365,21 @@ def log(args, started, outcome, error):
 def parser():
     top = argparse.ArgumentParser(prog="plane-item", description=__doc__.split("\n\n")[0])
     sub = top.add_subparsers(dest="command", required=True)
+    p = sub.add_parser("add", help="put a request of the owner on the board")
+    p.add_argument("item", metavar="project", help="the project's identifier, for example WORK")
+    p.add_argument("--title", required=True, help="one line that says what the owner will have")
+    p.add_argument("--words", required=True, help="the owner's own words, copied, or - to read them from stdin")
+    p.add_argument("--said", required=True, help="where and when they said them")
+    p.add_argument("--finished-when", required=True, help="what the owner has when this is finished")
+    p.add_argument("--who", required=True, help="who does it")
+    p.add_argument("--parent", help="the goal it belongs to, an item of the same project")
+    p.add_argument("--state", help="a state's name; without it the project's own first state")
+    p.add_argument("--priority", choices=("urgent", "high", "medium", "low", "none"))
     p = sub.add_parser("transition")
     p.add_argument("item", help="PROJECT-SEQ, for example WORK-12")
     p.add_argument("--state", required=True, help='the state\'s name, for example "In Progress"')
     p.add_argument("--group", help="when no state has that name: the project's first state in this group (started, unstarted, completed, cancelled; unstarted falls back to backlog)")
+    p.add_argument("--owner-has", metavar="TEXT", help="needed for Done: what the owner now has, checked against their words; it becomes a comment")
     p = sub.add_parser("exists", help="exit 0 when PROJECT-SEQ is an item in Plane, 1 when it is not or Plane cannot be read")
     p.add_argument("item", help="PROJECT-SEQ, for example WORK-12")
     p = sub.add_parser("show", help="print the item's state, group and comments as JSON; exit 3 when the project or item is not there")
@@ -292,7 +397,13 @@ def main(argv=None):
     args = parser().parse_args(argv)
     started, error, logged = time.monotonic(), None, None
     try:
-        if not ITEM.fullmatch(args.item):
+        if args.command == "add":
+            if not re.fullmatch(PROJECT, args.item):
+                raise Usage("project must be an identifier such as WORK, not %r" % args.item)
+            args.words = sys.stdin.read() if args.words == "-" else args.words
+            if not all(text.strip() for text in (args.title, args.words, args.said, args.finished_when, args.who)):
+                raise Usage("the title, the words, where they were said, when it is finished and who does it must all say something")
+        elif not ITEM.fullmatch(args.item):
             raise Usage("item must look like PROJECT-12 (the project's identifier, a dash, the sequence number), not %r" % args.item)
         if args.command == "transition" and not args.state.strip():
             raise Usage("--state must name a state")
@@ -309,8 +420,11 @@ def main(argv=None):
                 raise Usage("the comment text is empty")
             outcome = comment(plane, args.item, text)
             print("%s %s" % (args.item, outcome))
+        elif args.command == "add":
+            args.item, outcome = add(plane, args), "added"
+            print("%s %s" % (args.item, outcome))
         else:
-            outcome = transition(plane, args.item, args.state, args.group)
+            outcome = transition(plane, args.item, args.state, args.group, args.owner_has)
             print("%s %s: %s" % (args.item, outcome, args.state))
         log(args, started, outcome, None)
         return 0

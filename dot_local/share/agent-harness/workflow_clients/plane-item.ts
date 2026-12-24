@@ -1,6 +1,6 @@
 // The T3 workflows' client for `plane-item transition` (dot_local/bin/executable_plane-item). Personal profile only, like the workflows that import it.
 //
-// A workflow that names a `planeItem` moves that Plane work item to a state: In Progress when the build starts, Done after the merge. This never throws and never rejects:
+// A workflow that names a `planeItem` moves that Plane work item to a state: In Progress when the build starts and after a merge, never Done. This never throws and never rejects:
 // a missing binary, a timeout or a non-zero exit comes back as { ok: false } and the caller decides.
 // The command runs through the caller's async runner (intent-check.ts `runCommand`, which wraps `execFile`), never the synchronous variant: T3 runs a workflow on the
 // server's single Node event loop, and a blocked loop stalls every run.
