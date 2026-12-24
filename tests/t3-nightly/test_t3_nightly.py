@@ -36,6 +36,7 @@ HOUR, CODE = "hour-that-must-stay-secret", "code-that-must-stay-secret"
 HERE = os.uname().nodename.split(".")[0]
 ROW = '  t3-nightly:\n    enabled: true\n    hosts: [%s]\n    approved_by: x\n    approved_at: "2026-12-24"\n  other:\n    enabled: true\n' % HERE
 OFF = ".config/agent-harness/t3-nightly.off"
+FOUR = ["agent-host", "homelab-steward", "spotify-steward", "omarchy"]   # the machines that are on as delivered
 
 
 class Case(unittest.TestCase):
@@ -206,9 +207,9 @@ class Nights(Case):
             (config / "schedule-approvals.yaml").write_text(text)
             self.assertEqual((len(self.night()), self.asked), (1, []))
 
-    def test_as_delivered_only_the_agent_host_is_updated(self):
+    def test_as_delivered_the_agent_host_the_stewards_and_then_this_computer_are_updated(self):
         shutil.copy(ROOT / CONFIG / "t3-nightly.json", self.home / ".config/agent-harness")
-        self.assertEqual(([line["machine"] for line in self.night()], self.asked), (["agent-host"], [("agent-host", NEW)]))
+        self.assertEqual(([line["machine"] for line in self.night()], self.asked), (FOUR, [(name, NEW) for name in FOUR]))
 
     @unittest.skipUnless(sys.platform == "linux" and shutil.which("chezmoi"), "a systemd timer, put there by chezmoi")
     def test_the_off_file_lasts_through_an_apply_that_starts_the_timer_again(self):
@@ -220,7 +221,7 @@ class Nights(Case):
         self.put(self.home / "chezmoi.json", json.dumps({"data": {"profile": "personal"}}))
         guide = (ROOT / "docs/t3-nightly.md").read_text()
         self.live_here()
-        for command, machines in (("touch ~/" + OFF, []), ("rm ~/" + OFF, ["agent-host"])):
+        for command, machines in (("touch ~/" + OFF, []), ("rm ~/" + OFF, FOUR)):
             self.assertIn("```sh\n%s\n```" % command, guide)
             subprocess.run(["sh", "-c", command], check=True)
             timer.unlink(missing_ok=True)   # somebody stopped it too

@@ -164,7 +164,7 @@ schedules:
     hosts: [omarchy]
     approved_by: michael
     approved_at: "2026-12-24"
-    notes: "Approved with 'Build it'. Has T3 update itself and the agent programs on the machines that are on in t3-nightly.json, one at a time (t3-nightly.timer; t3-nightly/t3_nightly.py; no model call; docs/t3-nightly.md). Off: touch ~/.config/agent-harness/t3-nightly.off."
+    notes: "Approved with 'Build it'. Has T3 update itself and the agent programs on the machines that are on in t3-nightly.json, one at a time (t3-nightly.timer; t3-nightly/t3_nightly.py; no model call; docs/t3-nightly.md). T3 on this computer restarts on nights with a new build, after the agent host and the stewards. Off: touch ~/.config/agent-harness/t3-nightly.off."
   pve-pool01-replicate:
     kind: systemd-timer
     schedule: "daily 04:15 PST"
