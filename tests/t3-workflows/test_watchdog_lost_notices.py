@@ -9,44 +9,31 @@ reset();
 process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
 fs.mkdirSync(opsDir, {recursive:true});
 setSendMode('ok');
-// T3 answers, holds no runs, and shows a Coordinator thread that never holds the watchdog's message.
+// T3 answers and holds no runs.
 const T3_WORKS = `case "$1:$2" in
-  thread:show) echo '{"thread":{"id":"coord-thread","status":"idle"},"messages":[{"id":"m0","role":"user","text":"hello"}]}' ;;
   workflow:*) : ;;
   *) echo '[]' ;;
 esac`;
 const t3 = (body = T3_WORKS) => { process.env.WATCHDOG_T3_BIN = fakeBin('t3-'+Math.random(), body); };
 t3();
 const stateFile = path.join(opsDir, 'watchdog-alerted.json');
-// Every notice sent so far is now older than the 30 minutes the watchdog waits for it to show up.
-const age = (minutes = 31) => {
-  const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
-  for (const d of state.deliveries) d.sentAt -= minutes * 60_000;
-  fs.writeFileSync(stateFile, JSON.stringify(state));
-};
-// One scan: the titles of the cards it opened, and the messages the Coordinator's thread got.
+const untold = () => JSON.parse(fs.readFileSync(stateFile, 'utf8')).untold;
+// One scan: the titles of the cards it opened, and the messages it sent to the Coordinator's thread, those that failed too.
 const scan = async () => {
   const [cards, sent] = [asks.length, sends().length];
   await runAsync(WD, {});
   return {cards: asks.slice(cards).map(a => a.opts.title), messages: sends().slice(sent).filter(s => s.args[2] === 'coord-thread').map(s => s.stdin)};
 };
-// The state file as it is while the scan runs, after the read-back. `stopHalfway` puts it back, as if the last scan had stopped there.
-const midScan = path.join(tmpRoot, 'mid-scan.json');
-const watchMidScan = () => {
-  process.env.WATCHDOG_T3_ENV_LIST_FILE = ''; // so the scan asks T3 for its links, which it does after the read-back
-  t3(T3_WORKS.replace('  workflow:*)', `  environment:*) cp '${stateFile}' '${midScan}'; echo '[]' ;;\n  workflow:*)`));
-};
-const stopHalfway = () => fs.copyFileSync(midScan, stateFile);
-// The same for a stop after the scan's last write and before anything it found was sent. Triage runs exactly there.
+// The state file as it is on disk while a message is being sent. `stopBeforeSend` puts it back, as if that run had stopped there. T3's record holds no such message.
 const beforeSend = path.join(tmpRoot, 'before-send.json');
-process.env.WATCHDOG_TRIAGE_BIN = fakeBin('triage-'+Math.random(), `cp '${stateFile}' '${beforeSend}'; cat >/dev/null; cat '${verdictFile}'`);
+process.env.ASK_OWNER_T3_BIN = fakeBin('t3-send', `cp '${stateFile}' '${beforeSend}'; exec '${t3Path}' "$@"`);
 const stopBeforeSend = () => { fs.copyFileSync(beforeSend, stateFile); fs.rmSync(beforeSend); };
 const quiet = async (what, scans = 3) => {
   for (let i = 1; i <= scans; i++) same(await scan(), {cards:[], messages:[]}, `${what}: scan ${i} after it says nothing`);
 };
 const has = (what, text, ...parts) => { for (const part of parts) if (!String(text).includes(part)) fail(`${what}: no ${JSON.stringify(part)} in ${JSON.stringify(text)}`); };
-const oneCard = (what, seen, ...parts) => { same(seen.cards.length, 1, `${what}: ${JSON.stringify(seen)}`); has(what, seen.cards[0], ...parts); };
 const oneMessage = (what, seen, ...parts) => { same([seen.cards.length, seen.messages.length], [0, 1], `${what}: ${JSON.stringify(seen)}`); has(what, seen.messages[0], ...parts); };
+const MAIN_FAULT = 'dotfiles: RED  1 unhandled red(s) on main';
 const failedRun = (id) => fs.appendFileSync(t3ListFile, `${id}  failed  change  change x\n`);
 """
 
@@ -57,102 +44,29 @@ def scenario(name, body):
 
 # The log holds the rows caller_limits.py writes when it cannot read T3's record.
 RECORD_UNREADABLE = r"""
-oneMessage('the record', await scan(), "- new T3 threads are refused tools on ", "cannot read T3's record", 'guard.jsonl');
+oneMessage('the record', await scan(), "Watchdog: new T3 threads are refused tools on ", "cannot read T3's record", 'guard.jsonl');
 await quiet('the same episode', 2);
 """
 
 
 class LostNotices(unittest.TestCase):
-    def test_an_unsent_notice_opens_one_card(self):
+    def test_an_unsent_message_is_sent_at_the_next_scan_with_what_is_new(self):
         scenario("lost-unsent", r"""
 failedRun('f0e1d2c3b4a5');
 setSendMode('fail');
-oneCard('not sent', await scan(), 'the Coordinator was not told: ', 'run change f0e1d2c3 is failed');
-await quiet('sends still fail');
+for (const at of ['first', 'second']) {
+  oneMessage(`${at} try`, await scan(), 'run change f0e1d2c3 is failed');
+  same([wdRows().at(-1).outcome, untold().stuck], ['notice-unsent', ['run change f0e1d2c3 is failed']], `${at} try: not told, and it says so`);
+}
+failedRun('aa11bb22cc33');
 setSendMode('ok');
-await quiet('sends work again');
-failedRun('aa11bb22cc33');
-oneMessage('a new failure, sent', await scan(), 'run change aa11bb22 is failed');
-setSendMode('fail');
-failedRun('dd44ee55ff66');
-oneCard('a new failure, not sent', await scan(), 'run change dd44ee55 is failed');
-""")
-
-    def test_an_unconfirmed_notice_is_sent_once_more_and_then_opens_one_card(self):
-        scenario("lost-unconfirmed", r"""
-failedRun('f0e1d2c3b4a5');
-oneMessage('sent', await scan(), 'run change f0e1d2c3 is failed');
-await quiet('inside the wait');
-age();
-const again = await scan();
-oneMessage('not confirmed', again, 'run change f0e1d2c3 is failed', 'not confirmed, so this may have cleared since');
-if (!/First sent \d{4}-\d\d-\d\dT[\d:.]+Z and not confirmed/.test(again.messages[0])) fail('the second message does not say when the first was sent: '+again.messages[0]);
-await quiet('inside the second wait');
-age();
-oneCard('not confirmed twice', await scan(), 'the Coordinator was not told: ', 'run change f0e1d2c3 is failed');
-age();
-await quiet('after the card');
-failedRun('aa11bb22cc33');
-oneMessage('another run', await scan(), 'run change aa11bb22 is failed');
-""")
-
-    def test_a_notice_that_waited_for_days_is_still_sent_again(self):
-        """The watchdog was down: the age of a notice about stopped work is no reason to drop it."""
-        scenario("lost-old", r"""
-failedRun('f0e1d2c3b4a5');
-await scan();
-age(3 * 24 * 60);
-oneMessage('three days later', await scan(), 'run change f0e1d2c3 is failed', 'First sent ');
-age(3 * 24 * 60);
-oneCard('and again', await scan(), 'run change f0e1d2c3 is failed');
-""")
-
-    def test_a_direct_notice_is_not_dropped_when_the_coordinator_moves_behind_a_relay(self):
-        scenario("lost-then-relay", r"""
-failedRun('f0e1d2c3b4a5');
-t3('exit 2'); // no boundary can be read before the send
-await scan();
-const kept = () => JSON.parse(fs.readFileSync(stateFile, 'utf8')).deliveries.filter(d => d.kind === 'stuck-work').map(d => [d.attempt, d.route, d.anchor, d.outcome]);
-same(kept(), [[1, 'direct', 'unknown', 'pending']], 'sent direct');
-fs.writeFileSync(path.join(opsDir, 'coordinator-thread-id'), 'coord-thread\n');
-fs.writeFileSync(path.join(opsDir, 'coordinator-relay-thread-id'), 'relay-thread\nenv-remote\n');
-age();
-await scan();
-same(kept()[0], [1, 'direct', 'unknown', 'readback-failed'], 'the first send is not forgotten');
-same(kept().length, 2, 'and is sent again');
-""")
-
-    def test_a_second_message_and_the_card_say_that_it_may_have_cleared(self):
-        scenario("lost-partly-cleared", r"""
-failedRun('f0e1d2c3b4a5');
-failedRun('aa11bb22cc33');
-oneMessage('sent', await scan(), 'run change f0e1d2c3', 'run change aa11bb22');
-fs.writeFileSync(t3ListFile, '');
-failedRun('aa11bb22cc33');
-age();
-oneMessage('sent again', await scan(), 'may have cleared since', 'run change f0e1d2c3', 'run change aa11bb22');
-age();
-oneCard('not confirmed twice', await scan(), 'sent and never seen, so it may have cleared since: ', 'run change f0e1d2c3', 'run change aa11bb22');
-""")
-
-    def test_a_scan_that_stops_halfway_loses_no_notice(self):
-        scenario("lost-halfway", r"""
-failedRun('f0e1d2c3b4a5');
-await scan();
-watchMidScan();
-age();
-oneMessage('the repeat', await scan(), 'run change f0e1d2c3 is failed');
-stopHalfway();
-await quiet('a stop after the repeat', 1);
-age();
-oneCard('the repeat is not seen', await scan(), 'run change f0e1d2c3 is failed');
-stopHalfway();
-oneCard('a stop before the card', await scan(), 'run change f0e1d2c3 is failed');
-await quiet('after the card');
+oneMessage('sends work again', await scan(), 'run change f0e1d2c3 is failed', 'run change aa11bb22 is failed');
+same([wdRows().at(-1).outcome, untold()], ['told', {main:[], stuck:[], marker:''}], 'told');
+await quiet('after it');
 """)
 
     def test_a_stop_between_the_save_and_the_send_loses_nothing(self):
-        """The scan has saved what it found, and the run ends before any message or card."""
+        """The scan has saved what it found, and the run ends before its message goes out."""
         scenario("handoff-stuck", r"""
 failedRun('f0e1d2c3b4a5');
 oneMessage('the lines', await scan(), 'run change f0e1d2c3 is failed');
@@ -162,58 +76,32 @@ const both = await scan();
 oneMessage('a stop before the message', both, 'run change f0e1d2c3 is failed', 'run change aa11bb22 is failed');
 await quiet('after it');
 """)
-        scenario("handoff-card", r"""
-failedRun('f0e1d2c3b4a5');
-await scan();
-age();
-await scan();
-age();
-oneCard('not confirmed twice', await scan(), 'run change f0e1d2c3 is failed');
-stopBeforeSend();
-oneCard('a stop before the card', await scan(), 'the Coordinator was not told: ', 'run change f0e1d2c3 is failed');
-await quiet('after the card');
-""")
-        scenario("handoff-unsent", r"""
-failedRun('f0e1d2c3b4a5');
-setSendMode('fail');
-oneCard('not sent', await scan(), 'run change f0e1d2c3 is failed');
-stopBeforeSend();
-oneCard('a stop before the card', await scan(), 'run change f0e1d2c3 is failed');
-await quiet('after the card');
-""")
 
-    def test_a_stop_before_the_card_of_a_main_fault_opens_it_at_the_next_scan(self):
+    def test_a_stop_before_a_main_fault_is_told_tells_it_at_the_next_scan(self):
         scenario("handoff-main", r"""
-const {scanCandidates, watchdogPaths, dropUntold, noteTold} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
+const {scanCandidates, watchdogPaths, markTold} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
 await scanCandidates(Date.now(), watchdogPaths(), async () => [MAIN_FAULT]); // a scan that finds a fault on main, and no more: nothing was sent
-oneCard('the next scan', await scan(), MAIN_FAULT);
-await quiet('after the card');
+oneMessage('the next scan', await scan(), MAIN_FAULT);
+await quiet('after it');
 // What was told goes, and only that.
-const untold = {main:['m1','m2'], stuck:['s1','s2'], lostNotices:['l1']};
-const saved = {untold: structuredClone(untold)};
-dropUntold(saved, {});
-same(saved.untold, untold, 'nothing told');
-dropUntold(saved, {main:['m1','other'], stuck:['s1']});
-same(saved.untold, {main:['m2'], stuck:['s2'], lostNotices:['l1']}, 'only the told lines go');
-fs.writeFileSync(stateFile, JSON.stringify({...JSON.parse(fs.readFileSync(stateFile, 'utf8')), untold}));
-noteTold({main:['m1'], stuck:['s1','s2'], lostNotices:[]});
-same(JSON.parse(fs.readFileSync(stateFile, 'utf8')).untold, {main:['m2'], stuck:[], lostNotices:['l1']}, 'and in the file');
+const saved = {untold: {main:['m1','m2'], stuck:['s1','s2'], marker:'one'}};
+markTold(saved, {main:['m1','other'], stuck:['s1']});
+same(saved.untold, {main:['m2'], stuck:['s2'], marker:''}, 'only the told lines go, and the rest gets a new marker');
 """)
 
     def test_a_scan_keeps_what_an_overlapping_scan_saved(self):
         """Both scans have read the state file. One saves what it found and stops, then the other saves, in either order."""
         overlap = r"""
-const {scanCandidates, watchdogPaths, noteTold} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
+const {scanCandidates, watchdogPaths, tellCoordinator} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
 const save = (mainCheck) => scanCandidates(Date.now(), watchdogPaths(), mainCheck); // one scan up to its save: it reads the file, asks about main, and sends nothing
-const overlap = (laterMain, meanwhile = () => {}) => save(async () => { await save(async () => laterMain); meanwhile(); return []; }); // the scan that started first saves last
-const untold = () => JSON.parse(fs.readFileSync(stateFile, 'utf8')).untold;
+const overlap = (laterMain, meanwhile = () => {}) => save(async () => { await save(async () => laterMain); await meanwhile(); return []; }); // the scan that started first saves last
 """
         with self.subTest("overlap-main"):
             scenario("overlap-main", overlap + r"""
 const earlier = await overlap([MAIN_FAULT]);
-same(earlier.mainAlerts, 0, 'the earlier scan did not find it');
-oneCard('the next scan', await scan(), MAIN_FAULT);
-await quiet('after the card');
+same(earlier.main, [], 'the earlier scan did not find it');
+oneMessage('the next scan', await scan(), MAIN_FAULT);
+await quiet('after it');
 """)
         with self.subTest("overlap-main-other-order"):
             scenario("overlap-main-other-order", overlap + r"""
@@ -222,24 +110,13 @@ const first = new Promise((done) => { firstSaved = done; });
 await save(async () => { second = save(async () => { await first; return []; }); return [MAIN_FAULT]; });
 same(untold().main, [MAIN_FAULT], 'the first scan saved it and stopped');
 firstSaved();
-same((await second).mainAlerts, 0, 'the second scan did not find it');
-oneCard('the next scan', await scan(), MAIN_FAULT);
-await quiet('after the card');
-""")
-        with self.subTest("overlap-notice"):
-            scenario("overlap-notice", overlap + r"""
-failedRun('f0e1d2c3b4a5');
-await scan();
-age();
-await scan();
-const earlier = await save(async () => { age(); await save(async () => []); return []; });
-same([earlier.lostNotices.length, untold().lostNotices.length], [0, 1], 'only the later scan gave up on the notice');
-oneCard('the next scan', await scan(), 'the Coordinator was not told: ', 'run change f0e1d2c3 is failed');
-await quiet('after the card');
+same((await second).main, [], 'the second scan did not find it');
+oneMessage('the next scan', await scan(), MAIN_FAULT);
+await quiet('after it');
 """)
         with self.subTest("overlap-told"):
             scenario("overlap-told", overlap + r"""
-await overlap([MAIN_FAULT], () => noteTold({main:[MAIN_FAULT], stuck:[], lostNotices:[]}));
+await overlap([MAIN_FAULT], () => tellCoordinator([MAIN_FAULT], []));
 same(untold().main, [], 'what the later scan told does not come back');
 await overlap([MAIN_FAULT]);
 await overlap([]);
@@ -262,7 +139,7 @@ for (const [what, row, change, alike] of [
 ]) same(failureKey(row) === failureKey({...row, ...change}), alike, what);
 """)
 
-    def test_a_watchdog_that_may_not_run_still_follows_up_its_own_notice(self):
+    def test_a_watchdog_that_may_not_run_still_sends_its_own_notice_again(self):
         scenario("lost-own-approval", r"""
 const cfgApprovalsFile = path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml');
 failedRun('f0e1d2c3b4a5');
@@ -271,14 +148,7 @@ fs.writeFileSync(cfgApprovalsFile, fs.readFileSync(runtimeApprovalsPath, 'utf8')
 oneMessage('sent', await scan(), 'approval incomplete: watchdog-hourly is enabled');
 stopBeforeSend();
 oneMessage('a stop before the message', await scan(), 'approval incomplete: watchdog-hourly is enabled');
-await quiet('inside the wait');
-age();
-oneMessage('not confirmed', await scan(), 'approval incomplete: watchdog-hourly is enabled');
-age();
-oneCard('not confirmed twice', await scan(), 'approval incomplete: watchdog-hourly is enabled');
-stopBeforeSend();
-oneCard('a stop before the card', await scan(), 'approval incomplete: watchdog-hourly is enabled');
-await quiet('after the card');
+await quiet('after it');
 fs.copyFileSync(runtimeApprovalsPath, cfgApprovalsFile);
 """)
 
@@ -293,51 +163,16 @@ fs.appendFileSync(wfLog, JSON.stringify(row('run-two', 'connection refused')) + 
 oneMessage('the second', await scan(), 'change run run-two');
 """)
 
-    def test_a_retry_that_cannot_be_sent_opens_the_card_at_once(self):
-        scenario("lost-retry", r"""
-failedRun('f0e1d2c3b4a5');
-await scan();
-age();
-setSendMode('fail');
-oneCard('the retry was not sent', await scan(), 'run change f0e1d2c3 is failed');
-age();
-await quiet('after the card');
-""")
-
-    def test_an_unconfirmed_card_notice_opens_nothing(self):
-        """A card about a card would loop."""
-        scenario("lost-card-notice", r"""
-await runWithMainFault();
-age();
-await quiet('the card notice was not confirmed');
-""")
-
-    def test_a_card_names_the_main_fault_first_and_the_unsent_lines_after(self):
-        scenario("lost-with-main", r"""
-setSendMode('fail');
-await runWithMainFault({stuck:['stalled thread one']});
-const {title} = asks.at(-1).opts;
-has('card', title, MAIN_FAULT, 'the Coordinator was not told: stalled thread one');
-same(title.indexOf(MAIN_FAULT) < title.indexOf('stalled thread one'), true, 'the main fault comes first');
-await runWithMainFault({mainAlerts:3, details:[1,2,3].map(n => `dotfiles: merge ${String(n).repeat(40)} has no review record`).join('\n'), stuck:['stalled thread two']});
-const long = asks.at(-1).opts.title;
-has('three merges', long, 'dotfiles: merge 1111', 'the Coordinator was not told: stalled thread two');
-same(long.length <= 280, true, 'it fits the card');
-""")
-
-    def test_a_card_title_keeps_whole_lines_and_counts_the_rest(self):
-        run_harness("first-lines", r"""
-runScenario(async () => {
-  const {firstLines, stuckNotice} = watchdogMod;
-  same(stuckNotice(['one', 'two']).split('\n').slice(1), ['- one', '- two'], 'the message has a line for each stuck thing');
-  for (const [lines, want] of [
-    [['one', 'two'], 'one; two'],
-    [['a'.repeat(100), 'b'.repeat(100), 'c'], 'a'.repeat(100) + '; and 2 more'],
-    [['a'.repeat(200)], 'a'.repeat(160)],
-    [['a'.repeat(200), 'b'], 'a'.repeat(160) + '; and 1 more'],
-  ]) same(firstLines(lines), want, lines.map(l => l.length).join('+'));
-  console.log(JSON.stringify({ok:true}));
-});
+    def test_a_steward_report_that_was_not_delivered_is_told_once_for_each_run(self):
+        scenario("lost-deliver-failed", r"""
+const row = (run, ago) => ({utc:iso(ago), workflow:'steward-retro', run, stage:'end', outcome:'deliver-failed', detail:'t3 exit 1'});
+writeJsonl(wfLog, [row('run-one', 1000)]);
+oneMessage('the first', await scan(), 'a notice was not delivered, so nobody knows what it said: steward-retro run run-one (deliver-failed)');
+fs.appendFileSync(wfLog, JSON.stringify(row('run-one', 500)) + '\n');
+await quiet('the same run again', 1);
+fs.appendFileSync(wfLog, JSON.stringify(row('run-two', 400)) + '\n');
+oneMessage('another run', await scan(), 'steward-retro run run-two (deliver-failed)');
+await quiet('after it');
 """)
 
 
@@ -414,13 +249,10 @@ case "$2" in
   *) echo '${testRun}' ;;
 esac
 `, {mode: 0o755});
-const triaged = path.join(tmpRoot, 'triaged');
-process.env.WATCHDOG_TRIAGE_BIN = fakeBin('triage', `touch '${triaged}'; cat >/dev/null; cat '${verdictFile}'`);
 const actionLog = path.join(tmpState, 'coordinator/actions.jsonl');
 fs.mkdirSync(path.dirname(actionLog), {recursive:true});
 const action = (action, repo, ts) => fs.appendFileSync(actionLog, JSON.stringify({ts, action, repo}) + '\n');
 action('land', 'cartwmic/dotfiles', ago(5));
-const noModel = () => { if (fs.existsSync(triaged)) fail('a model was asked about a gap between merges'); };
 const GAP = 'nothing has merged in dotfiles since ';
 """
 
@@ -446,7 +278,6 @@ github(9, ago(1));
 await quiet('a merge', 1);
 github(9, ago(3.05));
 oneMessage('the next gap', await scan(), GAP, 'and 9 pull requests');
-noModel();
 """)
 
     def test_the_two_settings_and_the_line(self):
@@ -460,27 +291,22 @@ has('the line', mergeGapLine({open: 5, lastMerge: '2026-12-22T08:30:00Z'}, at, '
   GAP + '2026-12-22 08:30 UTC (3.5 hours)', 'and 5 pull requests are open', 'attempt was at 2026-12-22 11:15 UTC');
 """)
 
-    def test_a_gap_is_one_more_line_in_the_stuck_work_message(self):
+    def test_a_gap_is_one_more_line_in_the_message(self):
         self.gap("merge-gap-joined", r"""
 github(3, ago(4));
 failedRun('f0e1d2c3b4a5');
 oneMessage('both', await scan(), 'run change f0e1d2c3 is failed', GAP);
-age();
-const again = await scan();
-oneMessage('the stuck run is not confirmed', again, 'run change f0e1d2c3 is failed');
-if (again.messages[0].includes(GAP)) fail('the gap was told twice');
+await quiet('the same gap and run');
 """)
 
-    def test_a_gap_never_reaches_the_owner(self):
+    def test_an_unsent_gap_is_sent_at_the_next_scan(self):
         self.gap("merge-gap-unsent", r"""
 github(3, ago(4));
 setSendMode('fail');
-same((await scan()).cards, [], 'not sent');
+oneMessage('not sent', await scan(), GAP);
 setSendMode('ok');
 oneMessage('sent at the next scan', await scan(), GAP);
-age();
-await quiet('not confirmed after 30 minutes');
-noModel();
+await quiet('after it');
 """)
 
     def test_github_that_cannot_be_read_is_a_log_row(self):
@@ -491,16 +317,6 @@ const rows = fs.readFileSync(wfLog, 'utf8').split('\n').filter(l => l.includes('
 same(rows.map(r => [r.outcome, r.detail]), [['unavailable', 'HTTP 502']], 'the row');
 github(3, ago(4));
 oneMessage('GitHub is back', await scan(), GAP);
-""")
-
-
-class MainFaultCard(unittest.TestCase):
-    def test_the_card_offers_its_three_choices(self):
-        scenario("main-fault-card", r"""
-await runWithMainFault();
-const {choices} = asks[0].opts;
-same(choices.map(c => c.value), ['ack', 'investigate', 'disable-all'], 'choices');
-same(choices.filter(c => c.requireReason === true).map(c => c.value), ['investigate'], 'investigate needs a reason');
 """)
 
 

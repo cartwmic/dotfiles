@@ -127,14 +127,10 @@ const replayStandIns = () => {
 // The model's reply in the Monday check: a verdict for each PR it was given but the `silent` ones, then `reply`. For a job without PRs it is `reply`.
 const verdicts = (opts, reply, silent = []) => [...[...opts.brief.matchAll(/^### (\S+#\d+)$/gm)].map((m) => m[1]).filter((pr) => !silent.includes(pr)).map((pr) => `Reviewed: ${pr}`), reply].join('\n');
 
-// watchdog-hourly reads the T3 server, its trace and agent-check, and calls the triage helper. Every scenario gets stand-ins for all of them,
+// watchdog-hourly reads the T3 server, its trace and agent-check. Every scenario gets stand-ins for all of them,
 // so no run touches the real `t3`, the real trace or OpenRouter. A scenario changes a stand-in by setting the env var again.
 const binDir = path.join(tmpRoot, 'bin');
 fs.mkdirSync(binDir, { recursive: true });
-const triageCalls = path.join(tmpRoot, 'triage-calls.log');
-const triageInput = path.join(tmpRoot, 'triage-input.json');
-const agentCheckCalls = path.join(tmpRoot, 'agent-check-calls.log');
-const verdictFile = path.join(tmpRoot, 'verdict.json');
 const t3ListFile = path.join(tmpRoot, 't3-list.txt');
 const tracePath = path.join(tmpRoot, 'server.trace.ndjson');
 function fakeBin(name, body) {
@@ -155,9 +151,6 @@ function heldCommand(name, after) {
   };
 }
 const loopTurns = async (n) => { for (let i = 0; i < n; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
-const okVerdict = { severity: 'warn', summary: 'TRIAGE-SUMMARY-SENTINEL', recommended_action: 'investigate' };
-fs.writeFileSync(verdictFile, JSON.stringify(okVerdict));
-const triageOk = () => fakeBin('triage', `echo "$@" >> '${triageCalls}'\ncat > '${triageInput}'\ncat '${verdictFile}'`);
 fs.writeFileSync(t3ListFile, '');
 process.env.WATCHDOG_T3_LIST_FILE = t3ListFile;
 process.env.WATCHDOG_T3_BIN = '/nonexistent/t3';
@@ -169,8 +162,6 @@ const openQuestionsFile = path.join(tmpRoot, 't3-questions.json');
 fs.writeFileSync(openQuestionsFile, '[]');
 process.env.WATCHDOG_T3_QUESTIONS_FILE = openQuestionsFile;
 process.env.WATCHDOG_TRACE_PATH = tracePath;
-process.env.WATCHDOG_TRIAGE_BIN = triageOk();
-process.env.WATCHDOG_AGENT_CHECK_BIN = fakeBin('agent-check', `echo "$@" >> '${agentCheckCalls}'`);
 // `t3 environment list --json` as the watchdog reads it (a file; no link is near its expiry unless a scenario writes one).
 const t3EnvListFile = path.join(tmpRoot, 't3-env-list.json');
 fs.writeFileSync(t3EnvListFile, '[]');
@@ -1564,10 +1555,10 @@ const loadModule = require(process.argv[3]).scenarioLoader(globals);
 const stewardsMod = loadScenarioTs(path.join(wfDir, 'stewards.ts'));
 const lookBack = loadScenarioTs(path.resolve(wfDir, '../../dot_local/share/agent-harness/workflow_clients/look-back.ts'));
 const watchdogMod = loadScenarioTs(path.join(wfDir, 'watchdog.ts'));
-// One scan whose lines all reached somebody, as after a full run, so the next scan does not carry them over.
+// One scan whose lines all reached the Coordinator, as after a full run, so the next scan does not carry them over.
 async function scanAndTell(now) {
   const found = await watchdogMod.scanCandidates(now);
-  globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts').noteTold({ main: found.details.slice(0, found.mainAlerts), stuck: found.stuck, lostNotices: found.lostNotices });
+  await globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts').tellCoordinator(found.main, found.stuck);
   return found;
 }
 loadScenarioTs(path.join(wfDir, 'vouch.ts'));
@@ -1755,7 +1746,7 @@ const defectFailure = { _tag: 'Failure', cause: 'TypeError: Cannot read properti
 const dieObject = { _tag: 'Failure', cause: { _tag: 'Die', defect: 'boom' } };
 
 function reset() {
-  for (const f of [wfLog, acLog, tracePath, triageCalls, triageInput, agentCheckCalls, path.join(opsDir, 'watchdog-alerted.json'), path.join(opsDir, 'plane-sync.jsonl'), path.join(opsDir, 'open-items.json'), path.join(opsDir, 'open-items.lock')]) fs.rmSync(f, { force: true });
+  for (const f of [wfLog, acLog, tracePath, path.join(opsDir, 'watchdog-alerted.json'), path.join(opsDir, 'plane-sync.jsonl'), path.join(opsDir, 'open-items.json'), path.join(opsDir, 'open-items.lock')]) fs.rmSync(f, { force: true });
   fs.writeFileSync(t3EnvListFile, '[]');
   process.env.WATCHDOG_T3_ENV_LIST_FILE = t3EnvListFile;
   fs.writeFileSync(t3ListFile, '');
@@ -1763,25 +1754,18 @@ function reset() {
   process.env.WATCHDOG_T3_BIN = '/nonexistent/t3';
   fs.writeFileSync(openPausedListFile, '[]');
   fs.writeFileSync(openQuestionsFile, '[]');
-  process.env.WATCHDOG_TRIAGE_BIN = triageOk();
-  fs.writeFileSync(verdictFile, JSON.stringify(okVerdict));
   timers.all.length = 0;
   asks.length = 0;
   script.answer = () => 'ack';
 }
-// A fault that is not about main is logged with its triage verdict and opens no card.
+// A fault with a line for the Coordinator ends `told`; one without is only logged. Neither opens a card.
 function logged(what, r) {
-  if (r.result.outcome !== 'info-logged' || r.result.candidateCount <= 0) fail(`${what}: expected a logged fault, got ${JSON.stringify(r.result)}`);
+  const { main = [], stuck = [] } = script.journal['scan-recent-logs'];
+  same(r.result.outcome, main.length + stuck.length > 0 ? 'told' : 'info-logged', `${what}: outcome`);
+  if (r.result.candidateCount <= 0) fail(`${what}: expected a logged fault, got ${JSON.stringify(r.result)}`);
   if (asks.length !== 0) fail(`${what}: opened a card: ${JSON.stringify(asks.map((a) => a.opts.title))}`);
 }
-// A run whose scan found a red main: the kind of fault that opens the owner's card. Its journal comes from a clean scan, so only the main fault is new.
-const MAIN_FAULT = 'dotfiles: RED tests failed on main';
-async function runWithMainFault(fields = {}) {
-  await runAsync(WD, {});
-  script.replayJournal = { 'scan-recent-logs': { ...script.journal['scan-recent-logs'], candidateCount: 1, mainAlerts: 1, details: MAIN_FAULT, ...fields } };
-  try { return await runAsync(WD, {}); } finally { script.replayJournal = null; }
-}
-// What the last scan found stuck, which the Coordinator gets as one message: exactly these lines, each known by a piece of its text.
+// What the last scan found stuck, which the Coordinator gets in one message: exactly these lines, each known by a piece of its text.
 function told(what, ...texts) {
   const lines = script.journal['scan-recent-logs'].stuck;
   same(lines.length, texts.length, `${what}: stuck lines ${JSON.stringify(lines)}`);
@@ -1802,8 +1786,8 @@ function neverHealthy(what, r) {
 
 """
 
-WATCHDOG_CRASH_AND_TRIAGE = r"""
-// 1. A quiet hour: the scan is logged, no model is called, no question is asked, and the outcome is healthy.
+WATCHDOG_CRASHES = r"""
+// 1. A quiet hour: the scan is logged, no question is asked, and the outcome is healthy.
 reset();
 writeJsonl(acLog, [1, 2, 3, 4].map(() => ({ utc: iso(60_000), action: 'stop', outcome: 'error-let-through' })));
 writeJsonl(wfLog, [
@@ -1814,8 +1798,7 @@ fs.writeFileSync(tracePath, span(defectFailure, 2 * HOUR) + span(okExit, 1000) +
 fs.writeFileSync(t3ListFile, ['a1  completed  change  change x', 'b2  running  watchdog-hourly  watchdog-hourly t', 'c3  waiting  steward-budget  steward-budget y', 'd4  cancelled  steward-email  steward-email z'].join('\n') + '\n');
 // (the error rows above are 4 recent agent-check errors: below the threshold of 5, and failures and trace errors older than the window)
 const quiet = await runAsync(WD, {});
-same(quiet.result, { outcome: 'healthy', errorsLastHour: 4, candidateCount: 0, triage: 'skipped' }, 'quiet hour result');
-same(calls(triageCalls), [], 'quiet hour model calls');
+same(quiet.result, { outcome: 'healthy', errorsLastHour: 4, candidateCount: 0 }, 'quiet hour result');
 same(asks.map((a) => a.name), [], 'quiet hour questions');
 same(quiet.calls.length, 0, 'quiet hour agent calls');
 const quietScan = scans();
@@ -1825,28 +1808,21 @@ if (!wdRows().some((r) => r.action === 'scheduled-run' && r.outcome === 'healthy
 // its own rows (the scan and the healthy line) never count as failures on the next run
 same((await runAsync(WD, {})).result.outcome, 'healthy', 'second quiet hour');
 
-// 2. A failed T3 run: the scan is on disk before triage runs, triage runs once, and the row carries its verdict. A paused run is an open item, not a crash (2b below).
+// 2. A failed T3 run: the scan is on disk before the message goes out. A paused run is an open item, not a crash (2b below).
 for (const status of ['failed']) {
   reset();
   fs.writeFileSync(t3ListFile, `a1b2c3d4e5f6  completed  change  change fine\nf0e1d2c3b4a5  ${status}  change  change f1-3-run  agent implement\n`);
   const r = await runAsync(WD, {});
   neverHealthy(`${status} run`, r);
   told(`${status} run`, `run change f0e1d2c3 is ${status}`);
-  same(wdRows().map((x) => x.outcome).slice(-3), ['candidates', 'sent', 'info-logged'], `${status}: the scan row is written before the message goes out and before the verdict row`);
-  same(calls(triageCalls), ['triage'], `${status}: triage calls`);
-  const sent = JSON.parse(fs.readFileSync(triageInput, 'utf8'));
-  same([sent.agentCheckErrors, sent.workflowFailures, sent.crashedRuns, sent.traceErrors], [0, 0, 1, 0], `${status}: counts sent to triage`);
-  if (!sent.details.some((d) => d.includes('f0e1d2c3') && d.includes(status))) fail(`${status}: triage got no detail naming the run: ${JSON.stringify(sent.details)}`);
-  same(r.result.triage, 'ok', `${status}: triage result`);
-  const done = wdRows().find((row) => row.outcome === 'info-logged');
-  if (!done || done.triageOk !== true || done.crashedRuns !== 1 || done.triageSeverity !== 'warn') fail(`${status}: logged row: ${JSON.stringify(done)}`);
+  same(wdRows().map((x) => x.outcome).slice(-3), ['candidates', 'sent', 'told'], `${status}: the scan row is written before the message goes out`);
 }
 
-// 2b. A paused run is not a crash: nothing is counted, triaged or asked here. Its owner is told by processOpenItems (stalled-items.ts), which test_watchdog_open_items.py covers.
+// 2b. A paused run is not a crash: nothing is counted or asked here. Its owner is told by processOpenItems (stalled-items.ts), which test_watchdog_open_items.py covers.
 reset();
 fs.writeFileSync(t3ListFile, 'f0e1d2c3b4a5  paused  change  change f1-3-run  agent implement\n');
 same((await runAsync(WD, {})).result.outcome, 'healthy', 'a paused run: healthy');
-same([scans()[0].crashedRuns, calls(triageCalls).length, asks.length], [0, 0, 0], 'a paused run: crashedRuns 0, no triage, no question');
+same([scans()[0].crashedRuns, asks.length], [0, 0], 'a paused run: crashedRuns 0, no question');
 
 // 3. `t3 workflow list` itself failing is a crash: fail closed, never healthy.
 for (const [what, bin] of Object.entries({ 'exits non-zero': fakeBin('t3-bad', 'echo boom >&2; exit 3'), 'is missing': '/nonexistent/t3' })) {
@@ -1857,7 +1833,6 @@ for (const [what, bin] of Object.entries({ 'exits non-zero': fakeBin('t3-bad', '
   neverHealthy(`t3 list ${what}`, r);
   told(`t3 list ${what}`, 'a watchdog check does not work: `t3 workflow list` failed');
   same(scans()[0].crashedRuns, 1, `t3 list ${what}: crashedRuns`);
-  same(calls(triageCalls), ['triage'], `t3 list ${what}: triage calls`);
 }
 // ...and the real command path works when it succeeds: the real arguments reach the binary, and a paused run in its output is found
 reset();
@@ -1972,23 +1947,6 @@ for (const [what, body] of Object.entries({ 'prints text that is not JSON': 'ech
   same(scans()[0].crashedRuns, 1, 't3 list timeout: crashedRuns');
   if (!scans()[0].detail.includes('timed out after 5000 ms')) fail(`t3 list timeout: not named as a timeout: ${scans()[0].detail}`);
 }
-// the triage helper that hangs past its 30 s timeout is killed too: the fault is logged without a verdict
-{
-  reset();
-  const sig = await standInSignal();
-  process.env.WATCHDOG_TRIAGE_BIN = fakeBin('triage-hang', `${sig.call}\nexec sleep 30`);
-  writeJsonl(wfLog, [{ utc: iso(1000), workflow: 'change', outcome: 'worktree-failed' }]);
-  const pending = runAsync(WD, {});
-  await sig.running(pending);
-  same(timers.all.map((t) => t.ms), [30000], 'the watchdog gives the triage helper 30 s');
-  fireTimer(30000);
-  const r = await pending;
-  sig.close();
-  neverHealthy('triage timeout', r);
-  same(r.result.triage, 'failed', 'triage timeout: triage result');
-  const done = wdRows().find((row) => row.outcome === 'info-logged');
-  if (!done || done.triageOk !== false || !done.triageError.includes('timed out after 30000 ms')) fail(`triage timeout: alert row: ${JSON.stringify(done)}`);
-}
 // the real clock kills a hung command too (not a test of the watchdog's 5 s: a short timeout, and only a hang can pass it)
 {
   const { runCommand } = watchdogMod;
@@ -2004,14 +1962,13 @@ process.env.WATCHDOG_T3_LIST_FILE = '';
 process.env.WATCHDOG_T3_BIN = fakeBin('t3-clean2', `[ "$1" = workflow ] && [ "$2" = list ] && [ "$3" = --json ] || exit 9\necho '${jsonList(['completed', 'vouch'], ['waiting', 'steward-budget'])}'`);
 same((await runAsync(WD, {})).result.outcome, 'healthy', 'a clean t3 list through the binary is healthy');
 
-// 4. Failures the workflows logged themselves, inside the window, each trigger triage and an alert.
+// 4. Failures the workflows logged themselves, inside the window, are each counted.
 for (const outcome of ['turn-failed', 'worktree-failed', 'config-failed', 'verify-failed', 'notify-failed', 'review-failed', 'threads-file-corrupt', 'refused-open-door', 'publish-failed: timeout', 'add-failed', 'repair-failed']) {
   reset();
   writeJsonl(wfLog, [{ utc: iso(10 * 60_000), workflow: 'steward-alert', outcome }]);
   const r = await runAsync(WD, {});
   neverHealthy(outcome, r);
   same([scans()[0].workflowFailures, scans()[0].candidateCount], [1, 1], `${outcome}: scan counts`);
-  same(calls(triageCalls), ['triage'], `${outcome}: triage calls`);
 }
 // 4b. The same failure is one alert, not one per retry: the key is workflow + stage + outcome + detail (no time, no run). A lost notice has its run and question in place of the detail: each run waits on its own, and T3 words the same refusal in more than one way. It is re-armed only after 2 hours with no sighting.
 {
@@ -2136,63 +2093,15 @@ fs.writeFileSync(tracePath, 'null\n"text"\n42\n[1]\n' + JSON.stringify({ type: '
 same((await runAsync(WD, {})).result.outcome, 'healthy', 'malformed trace rows');
 for (const f of [tracePath + '.1', tracePath + '.2']) fs.rmSync(f, { force: true });
 
-// 7. Triage that fails (non-zero exit, no JSON, unusable verdict) fails closed: the fault is logged as untriaged, never healthy, and a main fault still opens its card from the deterministic summary.
-for (const [what, body] of Object.entries({
-  'exits 1': `echo "$@" >> '${triageCalls}'\ncat > /dev/null\necho nope >&2\nexit 1`,
-  'prints invalid JSON': `echo "$@" >> '${triageCalls}'\ncat > /dev/null\necho '{not json'`,
-  'prints an unknown severity': `echo "$@" >> '${triageCalls}'\ncat > /dev/null\necho '{"severity":"fine","summary":"all good","recommended_action":"ack"}'`,
-  'prints an unknown action': `echo "$@" >> '${triageCalls}'\ncat > /dev/null\necho '{"severity":"info","summary":"s","recommended_action":"reboot"}'`,
-  'prints an empty summary': `echo "$@" >> '${triageCalls}'\ncat > /dev/null\necho '{"severity":"info","summary":" ","recommended_action":"ack"}'`,
-  'is missing': null,
-})) {
-  reset();
-  process.env.WATCHDOG_TRIAGE_BIN = body === null ? '/nonexistent/triage' : fakeBin('triage-bad', body);
-  writeJsonl(wfLog, [{ utc: iso(1000), workflow: 'change', outcome: 'worktree-failed' }]);
-  const r = await runAsync(WD, {});
-  neverHealthy(`triage ${what}`, r);
-  same(r.result.triage, 'failed', `triage ${what}: triage result`);
-  const done = wdRows().find((row) => row.outcome === 'info-logged');
-  if (!done || done.triageOk !== false || !done.triageError || !done.detail.includes('1 workflow failure in the latest watchdog scan')) fail(`triage ${what}: logged row: ${JSON.stringify(done)}`);
-  writeJsonl(wfLog, []);
-  const card = await runWithMainFault();
-  same([card.result.outcome, card.result.triage], ['alerted:ack', 'failed'], `triage ${what}: a main fault still opens its card`);
-  if (!asks[0].opts.title.includes(MAIN_FAULT) || !asks[0].opts.title.includes('triage unavailable')) fail(`triage ${what}: the question lost the deterministic summary: ${asks[0].opts.title}`);
-  const alerted = wdRows().find((row) => row.outcome === 'alerted:ack');
-  if (!alerted || alerted.triageOk !== false || !alerted.triageError) fail(`triage ${what}: alert row: ${JSON.stringify(alerted)}`);
-}
-// the fallback summary does not claim a window it did not use: agent-check errors are counted over an hour, the other signals over the latest scan
-reset();
-process.env.WATCHDOG_TRIAGE_BIN = '/nonexistent/triage';
-writeJsonl(acLog, [...Array(5)].map((_, i) => ({ utc: iso(40 * 60_000 + i), outcome: 'error' })));
-await runAsync(WD, {});
-const spikeRow = wdRows().find((x) => x.outcome === 'info-logged').detail;
-if (!spikeRow.includes('5 agent-check errors in the last hour') || /last 12 minutes/.test(spikeRow)) fail(`the fallback summary misstates the agent-check window: ${spikeRow}`);
-
-// 8. disable-all runs `agent-check mode all off`; if that fails the alert is still logged and says so
-reset();
-script.answer = () => 'disable-all';
-const off = await runWithMainFault();
-same(off.result.outcome, 'alerted:disable-all', 'disable-all outcome');
-same(calls(agentCheckCalls), ['mode all off'], 'disable-all runs agent-check mode all off');
-same(wdRows().find((row) => row.outcome === 'alerted:disable-all').disableOk, true, 'disable-all row');
-reset();
-script.answer = () => 'disable-all';
-process.env.WATCHDOG_AGENT_CHECK_BIN = '/nonexistent/agent-check';
-const offFail = await runWithMainFault();
-same(offFail.result.outcome, 'alerted:disable-all', 'a failed disable-all still ends as an alert');
-const offRow = wdRows().find((row) => row.outcome === 'alerted:disable-all');
-if (offRow.disableOk !== false || !offRow.detail.includes('disable-all failed')) fail(`failed disable-all not logged: ${JSON.stringify(offRow)}`);
-process.env.WATCHDOG_AGENT_CHECK_BIN = fakeBin('agent-check', `echo "$@" >> '${agentCheckCalls}'`);
-
-// 9. Switched off in schedule-approvals.yaml: no scan, no model call
+// 9. Switched off in schedule-approvals.yaml: no scan
 reset();
 fs.writeFileSync(path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml'), fs.readFileSync(runtimeApprovalsPath, 'utf8').replace(/(  watchdog-hourly:\n[\s\S]*?enabled:\s*)true/, '$1false'));
 writeJsonl(wfLog, [{ utc: iso(1000), workflow: 'change', outcome: 'turn-failed' }]);
 const disabled = await runAsync(WD, {});
 same(disabled.result.outcome, 'skipped-disabled', 'a disabled watchdog');
-same([scans().length, calls(triageCalls).length, asks.length], [0, 0, 0], 'a disabled watchdog scans, triages and asks nothing');
+same([scans().length, asks.length], [0, 0], 'a disabled watchdog scans and asks nothing');
 // 10. The watchdog never blocks the event loop. T3 runs it on the same Node event loop that serves `t3 workflow list` (an HTTP call back to the server),
-// so a blocking child process would deadlock: here the stand-in `t3` and the triage helper call back into this very process over HTTP before they answer.
+// so a blocking child process would deadlock: here the stand-in `t3` calls back into this very process over HTTP before it answers.
 {
   const http = require('node:http');
   fs.copyFileSync(runtimeApprovalsPath, path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml')); // section 9 switched the watchdog off
@@ -2200,27 +2109,24 @@ same([scans().length, calls(triageCalls).length, asks.length], [0, 0, 0], 'a dis
   const server = http.createServer((req, res) => {
     hits += 1;
     res.setHeader('content-type', 'application/json');
-    res.end(req.url === '/triage' ? JSON.stringify(okVerdict) : jsonList(['failed', 'vouch']));
+    res.end(jsonList(['failed', 'vouch']));
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const port = server.address().port;
   const callBack = (url) => `'${process.execPath}' -e "require('http').get('http://127.0.0.1:${port}${url}', { timeout: 60000 }, (r) => { let d = ''; r.on('data', (c) => d += c); r.on('end', () => process.stdout.write(d)); }).on('timeout', function () { this.destroy(); }).on('error', () => process.exit(5))"`;
   reset();
-  // Both commands are slow to start as far as the watchdog can tell: the test holds its 5 s and 30 s timers and never fires them here, so how long a
-  // stand-in takes to reach the server cannot decide the result. The run ends when both answered.
+  // The test holds the watchdog's 5 s timer and never fires it here, so how long the stand-in takes to reach the server cannot decide the result.
   process.env.WATCHDOG_T3_LIST_FILE = '';
   process.env.WATCHDOG_T3_BIN = fakeBin('t3-callback', `[ "$1" = workflow ] && [ "$2" = list ] && [ "$3" = --json ] || exit 9\ncat /dev/null\nexec ${callBack('/mcp')}`);
-  process.env.WATCHDOG_TRIAGE_BIN = fakeBin('triage-callback', `cat > /dev/null\nexec ${callBack('/triage')}`);
   const r = await runAsync(WD, {});
-  same(timers.all.map((t) => t.ms).sort((x, y) => x - y), [5000, 30000], 'the watchdog gives `t3 workflow list` 5 s and the triage helper 30 s');
+  same(timers.all.map((t) => t.ms), [5000], 'the watchdog gives `t3 workflow list` 5 s');
   same(timers.all.filter((t) => !t.cleared && !t.fired).length, 0, 'a command that answered leaves no timer armed');
   server.close();
-  same(hits, 2, 'the stand-in t3 and triage helper both reached the server while the watchdog waited on them');
+  same(hits, 1, 'the stand-in t3 reached the server while the watchdog waited on it');
   neverHealthy('t3 list that calls back into the event loop', r);
   same(scans()[0].crashedRuns, 1, 'the failed run came back from the HTTP answer, not from a timeout');
-  same(r.result.triage, 'ok', 'triage answered through the event loop');
-  // No clock check: a blocking call would deadlock the stand-ins until their timeouts killed them, so the failed run and the 'ok' triage above
-  // could not come back. Those are the condition. A 4000 ms bar failed a correct watchdog at 34486 ms in a loaded CI_OLD_SUITE=1 pod.
+  // No clock check: a blocking call would deadlock the stand-in until its timeout killed it, so the failed run above could not come back.
+  // That is the condition. A 4000 ms bar failed a correct watchdog at 34486 ms in a loaded CI_OLD_SUITE=1 pod.
 }
 
 // 9. Plane sync (github, ticktick): the sync's own `consecutive_failures` counts, read straight from plane-sync.jsonl. Only a host that runs the plane-sync timer (omarchy) reads the log.
@@ -2243,7 +2149,6 @@ neverHealthy('plane-sync github failed twice', pf);
 told('plane-sync github failed twice', 'plane-sync github failed 2 times');
 same([scans()[0].planeSyncFailures, scans()[0].planeSyncStale, scans()[0].candidateCount], [1, 0, 1], 'plane-sync github scan counts');
 if (!scans()[0].detail.includes('plane-sync github failed 2 times') || scans()[0].detail.includes('ticktick')) fail(`plane-sync detail: ${scans()[0].detail}`);
-same(JSON.parse(fs.readFileSync(triageInput, 'utf8')).planeSyncFailures, 1, 'plane-sync count reaches triage');
 // the same streak on the next hour does not alert again; a third failure in the streak does not either
 writeJsonl(planeLog, [planeAll(70 * 60_000, part('failed', 2), part('ok', 0)), planeAll(10 * 60_000, part('failed', 3), part('ok', 0))]);
 same((await runAsync(WD, {})).result.outcome, 'healthy', 'a streak already alerted on stays quiet');
@@ -2338,7 +2243,6 @@ neverHealthy('link 4 days from expiry', le);
 told('link 4 days from expiry', 'T3 link "omarchy link" (env-near) expires');
 same([scans()[0].linksExpiring, scans()[0].candidateCount], [1, 1], 'link expiry scan counts');
 if (!scans()[0].detail.includes('omarchy link') || !scans()[0].detail.includes('env-near') || scans()[0].detail.includes('far link')) fail(`link expiry detail: ${scans()[0].detail}`);
-same(JSON.parse(fs.readFileSync(triageInput, 'utf8')).linksExpiring, 1, 'link count reaches triage');
 // the same expiry does not alert again; a renewal (a later expiresAt) clears it and the next approach alerts again
 envList(['env-near', 4 * DAY - 1000, 'omarchy link']);
 envList(['env-near', 4 * DAY, 'omarchy link']);
@@ -2400,17 +2304,13 @@ told('a workflow with no row since it was first seen', 'missed wake: steward-boa
 const lastScan = scans().pop();
 same([lastScan.missedWakes, lastScan.candidateCount], [1, 1], 'never-logged miss scan counts');
 if (!lastScan.detail.includes('steward-board-grooming')) fail(`missed wake detail: ${lastScan.detail}`);
-same(JSON.parse(fs.readFileSync(triageInput, 'utf8')).missedWakes, 1, 'missed wake count reaches triage');
 // a miss alerts once; its row turning up clears it
 same((await runAsync(WD, {})).result.outcome, 'healthy', 'the same miss does not alert twice');
-// a daily workflow whose last row is 27 hours old: missed (limit is 26 hours); 25 hours old: on time
+// a daily workflow whose last row is 27 hours old: missed (test_watchdog_tells.py has the limits)
 reset();
 writeJsonl(wfLog, onTime().map((r) => (r.workflow === 'steward-board-grooming' ? { ...r, utc: iso(27 * HOUR) } : r)));
 neverHealthy('a daily steward silent for 27 hours', await runAsync(WD, {}));
 if (!scans()[0].detail.includes('missed wake: steward-board-grooming')) fail(`daily miss detail: ${scans()[0].detail}`);
-reset();
-writeJsonl(wfLog, onTime().map((r) => (r.workflow === 'steward-board-grooming' ? { ...r, utc: iso(25 * HOUR) } : r)));
-same((await runAsync(WD, {})).result.outcome, 'healthy', 'a daily steward 25 hours since its last row is on time');
 // an every-30-minutes steward: 40 minutes is fine, 50 is a miss (limit 45)
 reset();
 writeJsonl(wfLog, onTime().map((r) => (r.workflow === 'steward-token-burn-rate' ? { ...r, utc: iso(40 * 60_000) } : r)));
@@ -2472,7 +2372,6 @@ told('an enabled entry with no approver', 'approval incomplete: steward-board-gr
 const incompleteScan = scans().pop();
 same([incompleteScan.incompleteApprovals, incompleteScan.missedWakes, incompleteScan.candidateCount], [1, 0, 1], 'incomplete approval scan counts');
 if (!/approval incomplete: steward-board-grooming is enabled on agent-host but has no approved_by or approved_at/.test(incompleteScan.detail)) fail(`the alert must name the entry: ${incompleteScan.detail}`);
-same(JSON.parse(fs.readFileSync(triageInput, 'utf8')).incompleteApprovals, 1, 'the count reaches triage');
 same(approvalAlerts(), { 'steward-board-grooming': 'incomplete' }, 'the alert is remembered');
 same((await runAsync(WD, {})).result.outcome, 'healthy', 'the same incomplete entry does not alert twice');
 same(approvalAlerts(), { 'steward-board-grooming': 'incomplete' }, 'a still-incomplete entry stays remembered');
@@ -2513,18 +2412,14 @@ fs.writeFileSync(cfgApprovalsFile, withoutApproval(WD));
 alertsAgain('a watchdog with an incomplete approval', await runAsync(WD, {}));
 told('a watchdog with an incomplete approval', 'approval incomplete: watchdog-hourly is enabled');
 same(logRows().filter((r) => r.workflow === WD && r.outcome === 'skipped-disabled').pop().detail, 'approval incomplete: missing approved_by/approved_at', 'the watchdog skip row says why');
-const ownTriage = JSON.parse(fs.readFileSync(triageInput, 'utf8'));
-same(ownTriage.incompleteApprovals, 1, 'the watchdog alert count reaches triage');
-if (!/approval incomplete: watchdog-hourly is enabled on agent-host but has no approved_by or approved_at/.test(JSON.stringify(ownTriage))) fail(`the watchdog's own alert must name it: ${JSON.stringify(ownTriage)}`);
+if (!sends().at(-1).stdin.includes('approval incomplete: watchdog-hourly is enabled on agent-host but has no approved_by or approved_at')) fail(`the watchdog's own alert must name it: ${sends().at(-1).stdin}`);
 same(approvalAlerts(), { 'watchdog-hourly': 'incomplete' }, 'the watchdog alert is remembered');
 same((await runAsync(WD, {})).result.outcome, 'skipped-disabled', 'the same incomplete watchdog entry does not alert twice');
 fs.copyFileSync(runtimeApprovalsPath, cfgApprovalsFile);
 reset();
 fs.rmSync(alertedFile, { force: true });
 
-// 12. Whatever triage says, a fault that is not about main is logged and not asked: the verdict is on the row. Something that stopped is also told to the Coordinator, once.
-// An info verdict suggests `ack` unless a test says otherwise; the other severities keep the default `investigate`.
-const setSeverity = (sev, action = sev === 'info' ? 'ack' : 'investigate') => fs.writeFileSync(verdictFile, JSON.stringify({ ...okVerdict, severity: sev, recommended_action: action }));
+// 12. A failure that some workflow logged is counted and logged, and nobody is told. Something that stopped is told to the Coordinator, once.
 const routine = () => [
   { utc: iso(1000), workflow: 'change', run: 'r1', stage: 'end', outcome: 'review-failed' },
   { utc: iso(2000), workflow: 'change', run: 'r2', stage: 'end', outcome: 'worktree-failed' },
@@ -2532,58 +2427,36 @@ const routine = () => [
 ];
 const pausedList = (detail, status = 'paused') => fs.writeFileSync(t3ListFile, JSON.stringify([{ runId: 'abcd1234ef567890', workflow: 'change', status, detail, title: 'change x' }]));
 const infoStop = async (what, rows, prep = () => {}) => {
-  reset(); setSeverity('info'); writeJsonl(wfLog, rows); prep();
+  reset(); writeJsonl(wfLog, rows); prep();
   const r = await runAsync(WD, {});
   return { r, what };
 };
-// (a) only routine failures: logged as info-logged, no card, no agent, one triage call, and the row says what was seen
+// (a) only routine failures: logged as info-logged, no card, no agent, no message, and the row says what was seen
 {
   const sentBefore = sends().length;
   const { r } = await infoStop('routine failures', routine());
-  same([r.result.outcome, r.result.candidateCount > 0, r.result.triage], ['info-logged', true, 'ok'], 'info + routine failures: result');
-  same(asks.map((a) => a.name), [], 'info + routine failures: no card');
-  same(calls(triageCalls), ['triage'], 'info + routine failures: triage ran once');
+  same([r.result.outcome, r.result.candidateCount], ['info-logged', 3], 'routine failures: result');
+  same(asks.map((a) => a.name), [], 'routine failures: no card');
   const row = wdRows().find((x) => x.outcome === 'info-logged');
-  if (!row || row.workflowFailures !== 3 || row.crashedRuns !== 0 || row.triageSeverity !== 'info' || !String(row.detail).includes('3 workflow failures')) fail(`info-logged row: ${JSON.stringify(row)}`);
-  if (wdRows().some((x) => x.outcome === 'healthy' || String(x.outcome).startsWith('alerted:'))) fail('an info stop logged healthy or alerted');
-  if ('notifyFailures' in JSON.parse(fs.readFileSync(triageInput, 'utf8'))) fail('notifyFailures must not reach the triage helper (it takes the counts it knows)');
+  if (!row || row.candidateCount !== 3 || !String(row.detail).includes('change end review-failed')) fail(`info-logged row: ${JSON.stringify(row)}`);
   if (sends().slice(sentBefore).length) fail('an info stop notified the Coordinator thread');
   // the next hour does not count the info-logged row (or any wrapper row) as a failure
   same(scans().slice(-1)[0].workflowFailures, 3, 'the scan counted only the three routine rows');
 }
-// (b) a failed triage and a worse severity are logged too, with what triage said on the row
-{
-  const { r } = await infoStop('failed triage', routine(), () => { process.env.WATCHDOG_TRIAGE_BIN = fakeBin('triage-down', `echo "$@" >> '${triageCalls}'\ncat > /dev/null\necho nope >&2\nexit 1`); });
-  neverHealthy('failed triage', r);
-  same(wdRows().find((x) => x.outcome === 'info-logged').triageOk, false, 'the row says triage failed');
-  for (const sev of ['warn', 'critical']) {
-    reset(); setSeverity(sev); writeJsonl(wfLog, routine());
-    neverHealthy(`severity ${sev}`, await runAsync(WD, {}));
-    same(wdRows().find((x) => x.outcome === 'info-logged').triageSeverity, sev, `severity ${sev} is on the row`);
-  }
-}
-// (c) a paused or failed run no longer forces a card when the triage said info and suggested ack: the stop is logged with crashedRuns on the row, nothing is asked
+// (b) a paused run is no crash and a failed one is; neither asks anything
 {
   const { r } = await infoStop('crashed run', routine(), () => pausedList('Missing key\n  at ["value"]["x"]'));
-  same([r.result.outcome, scans().slice(-1)[0].crashedRuns], ['info-logged', 0], 'info + paused defect: logged, not a crash');
-  same(asks.map((a) => a.name), [], 'info + paused defect: no card');
-  const row = wdRows().find((x) => x.outcome === 'info-logged');
-  if (!row || row.crashedRuns !== 0 || row.triageAction !== 'ack') fail(`info-logged row must show the paused run as not a crash: ${JSON.stringify(row)}`);
+  same([r.result.outcome, scans().slice(-1)[0].crashedRuns], ['info-logged', 0], 'routine failures + paused defect: logged, not a crash');
+  same(asks.map((a) => a.name), [], 'routine failures + paused defect: no card');
   const f = await infoStop('failed run', routine(), () => pausedList('', 'failed'));
-  same([f.r.result.outcome, scans().slice(-1)[0].crashedRuns, asks.length], ['info-logged', 1, 0], 'info + a failed run: logged, no card');
-  // an info verdict that suggests more than an ack, crashed runs or not
-  reset(); setSeverity('info', 'investigate'); writeJsonl(wfLog, routine()); pausedList('Missing key');
-  neverHealthy('info + investigate', await runAsync(WD, {}));
-  // a worse severity with a paused run
-  reset(); setSeverity('warn'); writeJsonl(wfLog, routine()); pausedList('Missing key');
-  neverHealthy('warn + a paused run', await runAsync(WD, {}));
+  same([f.r.result.outcome, scans().slice(-1)[0].crashedRuns, asks.length], ['told', 1, 0], 'a failed run: told, no card');
 }
-// (d) a run paused on an ask the wrapper notified and nobody has answered is an expected wait: it is not a crash (crashedRuns 0), and the info stop is logged
+// (c) a run paused on an ask the wrapper notified and nobody has answered is an expected wait: it is not a crash (crashedRuns 0), and the info stop is logged
 {
   const asked = { utc: iso(5000), workflow: 'change', run: 'r9', stage: 'ask-owner', outcome: 'ask-notified', ask: 'approve-plan', notified: true };
   const { r } = await infoStop('paused on an ask', [...routine(), asked], () => pausedList('approve-plan'));
-  same([r.result.outcome, scans().slice(-1)[0].crashedRuns], ['info-logged', 0], 'info + a run paused on an unanswered ask: logged, not alerted');
-  same(asks.map((a) => a.name), [], 'info + a run paused on an unanswered ask: no card');
+  same([r.result.outcome, scans().slice(-1)[0].crashedRuns], ['info-logged', 0], 'routine failures + a run paused on an unanswered ask: logged, not alerted');
+  same(asks.map((a) => a.name), [], 'routine failures + a run paused on an unanswered ask: no card');
   // answered: the same paused run is no longer an expected wait, but it is still a paused run, so it is an open item and not a crash; the info stop is logged, nothing is asked
   const answered = { ...asked, utc: iso(4000), outcome: 'ask-answered', choice: 'approve' };
   const b = await infoStop('paused after the ask was answered', [...routine(), asked, answered], () => pausedList('approve-plan'));
@@ -2595,36 +2468,27 @@ const infoStop = async (what, rows, prep = () => {}) => {
   const w = await infoStop('waiting', routine(), () => pausedList('approve-plan', 'waiting'));
   same([w.r.result.outcome, scans().slice(-1)[0].crashedRuns], ['info-logged', 0], 'a waiting run is not a crash');
 }
-// (e) a notice that could not be delivered, or a run with no thread, is told to the Coordinator (a run may be waiting unseen); the watchdog's own notice rows are left out of the scan
+// (d) a notice that could not be delivered, or a run with no thread, is told to the Coordinator (a run may be waiting unseen); the watchdog's own notice rows are left out of the scan
 {
   const lost = { utc: iso(2000), workflow: 'change', run: 'r7', stage: 'ask-owner', outcome: 'notify-failed', detail: 't3 exit 1' };
   let before = sends().length;
-  const stuckSends = () => sends().slice(before).filter((x) => x.stdin.includes('looks stuck'));
+  const stuckSends = () => sends().slice(before).filter((x) => x.stdin.startsWith('Watchdog: '));
   const a = await infoStop('notify-failed', [...routine(), lost]);
   same([stuckSends().length, stuckSends()[0]?.stdin.includes('change run r7 (notify-failed)')], [1, true], 'the lost notice is told once, naming its run');
-  neverHealthy('info + a notice that could not be delivered', a.r);
+  neverHealthy('routine failures + a notice that could not be delivered', a.r);
   same(scans().slice(-1)[0].notifyFailures, 1, 'notifyFailures counts the lost notice');
   const noThread = { utc: iso(2000), workflow: 'change', run: 'r8', stage: 'end', outcome: 'notify-thread-failed' };
   before = sends().length;
-  neverHealthy('info + notify-thread-failed', (await infoStop('no thread', [...routine(), noThread])).r);
+  neverHealthy('routine failures + notify-thread-failed', (await infoStop('no thread', [...routine(), noThread])).r);
   same([stuckSends().length, stuckSends()[0]?.stdin.includes('change run r8 (notify-thread-failed)')], [1, true], 'a run with no thread is told once');
   // the old `notify` stage (an agent turn that timed out) is not a broken notifier
   const old = await infoStop('old notify stage', [...routine(), { utc: iso(2000), workflow: 'change', run: 'r6', stage: 'notify', outcome: 'notify-failed' }]);
   same([old.r.result.outcome, scans().slice(-1)[0].notifyFailures], ['info-logged', 0], 'the old notify stage is not counted as a broken notifier');
-  // a lost notice of the watchdog's own card must not become the next hour's alert: an hour of only those is quiet
+  // a notice row that an older watchdog wrote about its own card is not the next scan's fault
   const own = { utc: iso(2000), workflow: WD, run: WD, stage: 'ask-owner', outcome: 'notify-failed', detail: 't3 exit 1' };
-  reset(); setSeverity('info'); writeJsonl(wfLog, [own, { ...own, outcome: 'notify-skipped', utc: iso(1500) }]);
+  reset(); writeJsonl(wfLog, [own, { ...own, outcome: 'notify-skipped', utc: iso(1500) }]);
   const q = await runAsync(WD, {});
   same([q.result.outcome, scans().slice(-1)[0].workflowFailures, scans().slice(-1)[0].notifyFailures], ['healthy', 0, 0], 'the watchdog own notice rows do not feed the next scan');
-}
-// (f) a main fault is told to the Coordinator thread before the card: the notice carries the card's title
-{
-  reset(); setSeverity('warn');
-  const before = sends().length;
-  same((await runWithMainFault()).result.outcome, 'alerted:ack', 'a main fault opens a card');
-  const sent = sends().slice(before).filter((x) => x.stdin.includes('"watchdog-alert"'));
-  same(sent.length, 1, 'the alert was told to the Coordinator thread once');
-  if (!sent[0].stdin.includes(asks[0].opts.title)) fail(`the notice lacks the card's title: ${sent[0].stdin}`);
 }
 
 // 12. T3's own state and the Kubernetes stewards. Every row below is a scan of the real watchdog against a scratch sqlite database (read by the real sqlite3 program) and a stand-in kubectl and op.
@@ -2655,14 +2519,13 @@ const oneAlert = (what, r, expectDetail) => {
   told(what, expectDetail ?? '');
   if (expectDetail && !newestScan().detail.includes(expectDetail)) fail(`${what}: the scan detail lacks ${JSON.stringify(expectDetail)}: ${newestScan().detail}`);
 };
-const stillQuiet = async (what) => { const r = await runAsync(WD, {}); same([r.result.outcome, r.result.triage, r.result.candidateCount], ['healthy', 'skipped', 0], what); told(what); };
+const stillQuiet = async (what) => { const r = await runAsync(WD, {}); same([r.result.outcome, r.result.candidateCount], ['healthy', 0], what); told(what); };
 
 // 12a. A healthy host: no model call, no question, and the scan row names both checks and all four stewards.
 fresh12();
 {
   const r = await runAsync(WD, {});
-  same([r.result.outcome, r.result.triage, r.result.candidateCount], ['healthy', 'skipped', 0], 'a healthy tick with both new checks on');
-  same(calls(triageCalls), [], 'a healthy tick makes no model call');
+  same([r.result.outcome, r.result.candidateCount], ['healthy', 0], 'a healthy tick with both new checks on');
   same(asks.map((a) => a.name), [], 'a healthy tick asks nothing');
   const row = newestScan();
   if (!/^ok: 1 active non-workflow runs, oldest silent \d+ min; 0 stalled, 0 orphaned, 0 stale \(child idle\) \(limit 30 min\)$/.test(row.threads)) fail(`threads info: ${row.threads}`);
@@ -2676,7 +2539,7 @@ fresh12();
   for (const f of [wfLog, alertedFile]) if (fs.existsSync(f) && fs.readFileSync(f, 'utf8').includes(KUBECONFIG_SENTINEL)) fail(`the kubeconfig reached ${f}`);
 }
 
-// 12b. A stalled thread: alerted once, remembered, cleared when its run ends, alerted again on the next stall. The triage input carries the count and not the readiness lines.
+// 12b. A stalled thread: alerted once, remembered, cleared when its run ends, alerted again on the next stall.
 fresh12();
 {
   const rows = healthyDbRows();
@@ -2686,9 +2549,6 @@ fresh12();
   makeT3Db(t3DbFile, rows);
   oneAlert('a stalled thread', await runAsync(WD, {}), `stalled thread ${stuckId} "Stuck thread": run waiting with no update for 4`);
   if (newestScan().detail.length <= 240) fail(`the scan detail is not longer than the old 240-character cut: ${newestScan().detail.length}`);
-  const sent = JSON.parse(fs.readFileSync(triageInput, 'utf8'));
-  same([sent.stalledThreads, sent.orphanSubagents, sent.stewardFaults], [1, 0, 0], 'the thread count reaches triage');
-  if ('threadsInfo' in sent || 'stewardsInfo' in sent || JSON.stringify(sent).includes('homelab-steward=')) fail(`triage got the readiness bulk: ${JSON.stringify(sent)}`);
   same(Object.keys(alertedNow().threads), [`${stuckId}|r-stuck`], 'the stalled thread is remembered');
   await stillQuiet('the same stalled thread does not alert twice');
   same(newestScan().stalledThreads, 0, 'the repeat scan counts no new fault');
@@ -2809,8 +2669,6 @@ fresh12();
   same([alertedNow().threads, alertedNow().threadFailStreak], [{}, 1], 'one failed read is remembered and not alerted');
   oneAlert('the second failed read in a row', await runAsync(WD, {}), 'T3 thread check failed: no database at');
   same([newestScan().stalledThreads, newestScan().threadCheckFailures, newestScan().threadCheckStreak], [0, 1, 2], 'the second failure is a check failure, not a stalled thread');
-  const sent = JSON.parse(fs.readFileSync(triageInput, 'utf8'));
-  same([sent.stalledThreads, sent.threadCheckFailures, 'threadCheckStreak' in sent], [0, 1, false], 'triage gets the check failure and not the streak');
   same(Object.keys(alertedNow().threads), ['unavailable'], 'the unreadable state is remembered');
   await stillQuiet('a third failed read in a row does not alert again');
   same([newestScan().threadCheckFailures, newestScan().threadCheckStreak], [0, 3], 'the third failure counts no second alert');
@@ -2948,7 +2806,7 @@ fresh12();
   fs.writeFileSync(opMode, 'fail');
   oneAlert('op cannot fetch the kubeconfig', await runAsync(WD, {}), 'op read exited 1');
   if (!newestScan().stewards.includes('homelab-steward=unknown')) fail(`all four are not in the row: ${newestScan().stewards}`);
-  for (const f of [wfLog, alertedFile, triageInput]) if (fs.existsSync(f) && fs.readFileSync(f, 'utf8').includes(KUBECONFIG_SENTINEL)) fail(`op's output reached ${f}`);
+  for (const f of [wfLog, alertedFile, t3SendLog]) if (fs.existsSync(f) && fs.readFileSync(f, 'utf8').includes(KUBECONFIG_SENTINEL)) fail(`op's output reached ${f}`);
   fs.writeFileSync(opMode, 'ok');
   await stillQuiet('op works again');
   // absent: quiet
@@ -2999,7 +2857,7 @@ fresh12();
   await regFault('malformed JSON register', '{not-json', 'agents.json: invalid JSON');
 }
 
-// 12h. A manual proof run: the thread check only, against a scratch database and its own dedupe file under the temp folder; the real alerted file and triage stay untouched.
+// 12h. A manual proof run: the thread check only, against a scratch database and its own dedupe file under the temp folder; the real alerted file stays untouched.
 fresh12();
 {
   const proofDb = path.join(tmpRoot, 'proof.sqlite');
@@ -3012,8 +2870,7 @@ fresh12();
   makeT3Db(proofDb, rows);
   const before = fs.existsSync(alertedFile);
   const first = await runAsync(WD, { proof: { t3Db: proofDb, alertedPath: proofAlerted } });
-  same([first.result.outcome, first.result.candidateCount, first.result.triage], ['proof', 2, 'skipped'], 'a proof run finds the stall and the orphan');
-  same(calls(triageCalls), [], 'a proof run never calls triage');
+  same([first.result.outcome, first.result.candidateCount], ['proof', 2], 'a proof run finds the stall and the orphan');
   same(asks.map((a) => a.name), [], 'a proof run asks nothing');
   same(fs.existsSync(alertedFile), before, 'a proof run leaves the real alerted file alone');
   same(Object.keys(JSON.parse(fs.readFileSync(proofAlerted, 'utf8')).threads), ['chat-stuck|r-stuck'], 'the proof dedupe file holds the stall');
@@ -3340,7 +3197,7 @@ for (const [what, patch, reason] of [['settled', { payload: { settledAt: new Dat
   same([Object.keys(savedQuiet()).sort(), Object.keys(savedTries()).sort(), Object.values(savedTries()).map((t) => t.n)], [['q-m0', 'q-m1'], ['q-m2', 'q-m3'], [1, 1]], 'quiet: a partial batch saves the verdicts, counts one try for each failed thread, and leaves the unattempted alone');
 }
 
-// 5. The switch, the judge's failures, triage, the alerted file and message text.
+// 5. The switch, the judge's failures, the alerted file and message text.
 {
   qfresh([{ id: 'q-s', quiet: 70 }]);
   const before = qCallList().length;
@@ -3379,7 +3236,7 @@ for (const [what, patch, reason] of [['settled', { payload: { settledAt: new Dat
   same((await watchdogMod.scanCandidates(T0)).workflowFailures, 0, 'quiet: no quiet outcome name counts as a workflow failure');
 }
 {
-  // Triage gets no quiet field; the judge step's save keeps a key the scan wrote in the same tick; message text never leaves the judge path.
+  // The judge step's save keeps a key the scan wrote in the same tick; message text never leaves the judge path.
   const OWNER = 'OWNER-SENTINEL-4d1e', AGENT = 'AGENT-SENTINEL-77aa';
   qfresh([{ id: 'q-t', quiet: 70, messages: [{ role: 'user', createdBy: 'user', quiet: 90, text: `${OWNER} please hold` }, { role: 'assistant', quiet: 70, text: `${AGENT} holding until the lead says go` }] }], { verdicts: { 'q-t': 'handoff' } });
   const r = await runAsync(WD, {});
@@ -3389,7 +3246,6 @@ for (const [what, patch, reason] of [['settled', { payload: { settledAt: new Dat
   same([sent.inboundFrom, sent.lastMessageFrom, sent.agentText.includes(AGENT), sent.inboundText.includes(OWNER)], ['owner', 'agent', true, true], 'quiet: the judge is sent the owner message and the agent message');
   for (const f of [wfLog, acLog, alertedFile, t3SendLog]) if (fs.existsSync(f) && new RegExp(`${OWNER}|${AGENT}`).test(fs.readFileSync(f, 'utf8'))) fail(`quiet: message text reached ${f}`);
   if (new RegExp(`${OWNER}|${AGENT}`).test(JSON.stringify(script.journal))) fail('quiet: message text reached a step result');
-  same(calls(triageCalls), [], 'quiet: no triage call');
   const row = scans().pop();
   same([row.quietThreads, row.quietToJudge, /^ok: 1 quiet, 1 new to judge/.test(row.quiet)], [1, 1, true], 'quiet: the scan row carries the three fields');
   same(Object.keys(script.journal['scan-recent-logs']).includes('quietItems'), true, 'quiet: the step result carries the ids');
@@ -3398,14 +3254,12 @@ for (const [what, patch, reason] of [['settled', { payload: { settledAt: new Dat
   same([scans().pop().quietToJudge, qCallList().length, r2.stepNames ? r2.stepNames.includes('judge-quiet-threads') : 'n/a'], [0, 1, r2.stepNames ? false : 'n/a'], 'quiet: the next tick judges nothing and makes no model call');
 }
 {
-  // A hard fault plus a quiet thread: triage sees no quiet field. A key the scan wrote in the tick survives the judge's save.
+  // A hard fault plus a quiet thread. A key the scan wrote in the tick survives the judge's save.
   qfresh([{ id: 'q-t', quiet: 70 }]);
   const rows = healthyDbRows(); rows.threads.push({ id: 'chat-stuck', title: 'Stalled one', ago: 45 }); rows.runs.push({ id: 'r-stuck', thread: 'chat-stuck' });
   rows.messages = [{ id: 'm-q', thread: 'q-t', role: 'assistant', at: T0 - 70 * MIN, text: 'holding' }]; rows.threads.push({ id: 'q-t', title: 'Title q-t', ago: 1, seat: 'seat-lead' }); rows.runs.push({ id: 'r-q', thread: 'q-t', status: 'completed', done: true });
   makeT3Db(t3DbFile, rows);
   await runAsync(WD, {});
-  const input = JSON.parse(fs.readFileSync(triageInput, 'utf8'));
-  same(Object.keys(input).filter((k) => /quiet/i.test(k)), [], 'quiet: triage gets no quiet field');
   same(Object.keys(alertedNow().threads), ['chat-stuck|r-stuck'], 'quiet: the stalled-thread key survives the judge step\'s save');
   same(Object.keys(alertedNow().quiet), ['q-t'], 'quiet: and the quiet key is saved beside it');
 }
@@ -3535,7 +3389,7 @@ fresh12();
 
   setRuns([['wd-open-1', 'paused', 1]]);
   const first = await runAsync(WD, {});
-  same([first.result.outcome, first.result.triage, first.result.candidateCount], ['healthy', 'skipped', 0], 'a paused run is not a watchdog candidate (no crashedRuns, no triage)');
+  same([first.result.outcome, first.result.candidateCount], ['healthy', 0], 'a paused run is not a watchdog candidate (no crashedRuns)');
   const firstSent = leadSends();
   same(firstSent.length, 1, 'the first sight goes to the lead thread in the same scan');
   if (!firstSent[0].stdin.includes('Your run is paused.') || !firstSent[0].stdin.includes('t3 workflow resume wd-open-1')) fail(`the first sight lacks its text: ${firstSent[0].stdin}`);
@@ -3627,9 +3481,9 @@ console.log(JSON.stringify({ ok: true }));
 });
 """
 
-# The watchdog scenarios are composed from the pieces above, in order: WATCHDOG is the whole scenario (the crash, triage and plane-sync checks), and
+# The watchdog scenarios are composed from the pieces above, in order: WATCHDOG is the whole scenario (the crash and plane-sync checks), and
 # WATCHDOG_PLANE_LOG_ONLY is the setup, the plane-sync log and the real-CLI log check, and the ending, for the test that reads only that log. Each piece is written once.
-WATCHDOG = WATCHDOG_SETUP + WATCHDOG_CRASH_AND_TRIAGE + WATCHDOG_PLANE_LOG + WATCHDOG_PLANE_SYNC + WATCHDOG_REAL_PLANE_LOG + WATCHDOG_REST + WATCHDOG_END
+WATCHDOG = WATCHDOG_SETUP + WATCHDOG_CRASHES + WATCHDOG_PLANE_LOG + WATCHDOG_PLANE_SYNC + WATCHDOG_REAL_PLANE_LOG + WATCHDOG_REST + WATCHDOG_END
 WATCHDOG_PLANE_LOG_ONLY = WATCHDOG_SETUP + WATCHDOG_PLANE_LOG + WATCHDOG_REAL_PLANE_LOG + WATCHDOG_END
 
 
