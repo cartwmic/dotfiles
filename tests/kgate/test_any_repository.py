@@ -134,9 +134,9 @@ class Any(T.Black):
         done = self.kgate(*args, env={"KGATE_HOST_IP": "127.0.0.1" if port else "255.255.255.255", "KGATE_HOST_PORT": str(port or 443), **(env or {})})
         return done, self.records()[-1]
 
-    def sent(self):
+    def sent(self, name="sent"):
         """The worktree of a job of an unknown repository, unpacked from the archive that went to the pod."""
-        tar, to = self.tmp / "sent.tar", self.tmp / "sent"
+        tar, to = self.tmp / ("tar-of-" + name), self.tmp / ("unpacked-" + name if name != "sent" else name)
         done, rec = self.run_job("--", "true", env={"FAKE_KEEP_SENT": str(tar)})
         self.assertEqual((done.returncode, rec["code"]), (0, "unknown"), done.stdout)
         to.mkdir()
@@ -271,20 +271,22 @@ class Any(T.Black):
             self.assertEqual((done.returncode, self.made()), (69, []), repo)
             self.assertIn("is not read, also not with --profile", rec["reason"])
 
-    def test_a_partial_and_sparse_clone_runs(self):
+    def test_a_clone_that_lacks_files_or_folder_listings_runs(self):
+        old = T.gitout(self.repo, "rev-parse", "HEAD^{tree}")
         (self.repo / "docs").mkdir()
         (self.repo / "docs/big.txt").write_text("never downloaded")
         T.git(self.repo, "add", "docs", "tracked.txt")
         T.git(self.repo, "commit", "-q", "-m", "docs")
-        blob = T.gitout(self.repo, "rev-parse", "HEAD:docs/big.txt")
         T.git(self.repo, "config", "uploadpack.allowFilter", "true")
-        T.git(self.tmp, "clone", "-q", "--filter=blob:none", "--sparse", self.repo.as_uri(), "partial")
-        self.repo = self.tmp / "partial"
-        missing = lambda repo: blob not in T.gitout(repo, "cat-file", "--batch-all-objects", "--batch-check=%(objectname)").split()
-        self.assertTrue(missing(self.repo), "the clone is a partial one")
-        sent = self.sent()
-        self.assertEqual((missing(self.repo), missing(sent)), (True, True), "nothing was downloaded for it")
-        self.assertEqual((T.gitout(sent, "log", "--format=%s"), T.gitout(sent, "status", "--short")), ("docs\ninit", ""))
+        original = self.repo
+        for name, options, absent in (("blobless", ("--filter=blob:none", "--sparse"), T.gitout(original, "rev-parse", "HEAD:docs/big.txt")), ("treeless", ("--filter=tree:0",), old)):
+            T.git(self.tmp, "clone", "-q", *options, original.as_uri(), name)
+            self.repo = self.tmp / name
+            here = lambda repo: T.gitout(repo, "cat-file", "--batch-all-objects", "--batch-check=%(objectname)").split()
+            self.assertNotIn(absent, here(self.repo), "the clone is a partial one")
+            sent = self.sent(name)
+            self.assertNotIn(absent, here(self.repo) + here(sent), "nothing was downloaded for it")
+            self.assertEqual((T.gitout(sent, "log", "--format=%s"), T.gitout(sent, "status", "--short")), ("docs\ninit", ""))
 
     def test_another_cluster_is_refused_before_anything_asks_for_it(self):
         outside = self.tmp / "outside.toml"

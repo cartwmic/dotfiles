@@ -1861,15 +1861,18 @@ def git_folder(wt, common):
     head = os.fsencode(("ref: " + branch if branch else tip) + "\n")
     made = {"config": shipped_config(common), "HEAD": head, "packed-refs": refs, os.path.join(os.path.relpath(gitdir, common), "HEAD"): head}
     want = b"\n".join([r.split()[0] for r in refs.splitlines()] + staged + ([tip.encode()] if tip else [])) + b"\n"
-    # a partial clone lists files it never downloaded; the job's git downloads what it needs, as here
-    there = subprocess.run(["git", "-C", wt, "cat-file", "--batch-check=%(objectname)"], input=want, env={**os.environ, "GIT_NO_LAZY_FETCH": "1"}, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
+    # A partial clone names files and folders it never downloaded. Git lists what is there, and only that is packed; the job's git downloads what it needs, as here.
+    local = {**os.environ, "GIT_NO_LAZY_FETCH": "1"}
+    there = subprocess.run(["git", "-C", wt, "cat-file", "--batch-check=%(objectname)"], input=want, env=local, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
     want = b"".join(r + b"\n" for r in there.splitlines() if not r.endswith(b" missing"))
     with tempfile.TemporaryDirectory(prefix="kgate-git-") as tmp:
         # git writes a pack in the object folder first and moves it: with the temp folder as that one, nothing is written in the clone, which may be on another disk
-        env = {**os.environ, "GIT_OBJECT_DIRECTORY": tmp, "GIT_ALTERNATE_OBJECT_DIRECTORIES": os.path.join(common, "objects")}
-        done = subprocess.run(["git", "-C", wt, "pack-objects", "--revs", "--missing=allow-any", "--delta-base-offset", "-q", os.path.join(tmp, "pack")], input=want, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        if done.returncode:
-            raise Unavailable("git pack-objects failed: " + done.stderr.decode(errors="replace").strip())
+        packing = {**local, "GIT_OBJECT_DIRECTORY": tmp, "GIT_ALTERNATE_OBJECT_DIRECTORIES": os.path.join(common, "objects")}
+        for args, env in ((["rev-list", "--objects", "--missing=allow-any", "--stdin"], local), (["pack-objects", "--delta-base-offset", "-q", os.path.join(tmp, "pack")], packing)):
+            done = subprocess.run(["git", "-C", wt, *args], input=want, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            if done.returncode:
+                raise Unavailable("git %s failed: %s" % (args[0], done.stderr.decode(errors="replace").strip()))
+            want = done.stdout
         for name in os.listdir(tmp):
             if name.startswith("pack-"):
                 with open(os.path.join(tmp, name), "rb") as f:
