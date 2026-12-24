@@ -157,7 +157,25 @@ class Verb(Units):
                 self.refused("api", address + "/issues", "--frob", "-f", "body=" + TEXT, repo="x/y", says="a flag this wrapper does not know")
                 self.refused("-X", "POST", "api", address + "/issues", "-f", "body=" + TEXT, repo="x/y")
                 self.assertEqual(self.outcome("api", address + "/issues", repo="x/y"), ("as is",))      # a read
+        for lead in ([""], ["-X", "POST"], ["-i=true"]):
+            for address in ("repositories/1/issues", "repositories//1/issues", "https://api.github.com/repositories/1/issues"):
+                with self.subTest(lead=lead, address=address):
+                    self.refused(*lead, "api", address, "-f", "body=" + TEXT, repo="x/y")
+        self.assertEqual(self.outcome("-X", "GET", "api", "repositories/1/issues", repo="x/y"), ("as is",))
         self.refused("api", "repositories//1/issues", "-f", "body=" + TEXT, repo="x/y", says="numeric id")
+
+    def test_a_switch_with_a_value_in_an_api_call_is_read(self):
+        send = ["-f", "body=" + TEXT]
+        for switch in ("-i=true", "-i=false"):
+            for args in ([switch, COMMENTS, *send], [COMMENTS, switch, *send], [COMMENTS, *send, switch]):
+                with self.subTest(args):
+                    self.assertEqual(self.outcome("api", *args, repo="x/y"), ("read", "api"))
+            self.assertEqual(self.outcome("api", switch, "graphql", *MUTATION, repo="x/y"), ("read", "api graphql"))
+            self.assertEqual(self.outcome("api", switch, COMMENTS, repo="x/y"), ("as is",))
+            self.assertEqual(self.outcome("api", switch, "repos/x/y/issues", *send, repo="x/y"), ("as is",))
+        for args in ([COMMENTS, "--frob", *send], ["graphql", "--frob", *MUTATION]):
+            with self.subTest(args):
+                self.refused("api", *args, repo="x/y", says="a flag this wrapper does not know")
 
     def test_the_query_in_the_address_of_a_checked_write_is_read(self):
         for query in ("body=" + TEXT, "x=1&body=" + TEXT.replace(" ", "%20"), "body=" + TEXT.replace(" ", "+"), "body=%53" + TEXT[1:]):

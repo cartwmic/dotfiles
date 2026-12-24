@@ -469,7 +469,7 @@ def parse_flags(args, group, verb, switch_values=False):
     `-xvalue`, `-x=value`, clusters of switches (`-dw`), a value flag taking the next argument whatever it looks like, and `--` ending the flags.
     Returns ([(long name, value or None)], [positional arguments], unknown, missing): `unknown` is the position of the first flag the table does not
     list (parsing stops there, since nothing tells whether it takes a value), `missing` the position of a value flag with no value. A short switch with a
-    value (`-d=true`) is unknown unless `switch_values`: the leak-guard check refuses it; the layers and clear_read read it."""
+    value (`-d=true`) is unknown unless `switch_values`: the leak-guard check refuses it in a text command; `gh api` and the layers read it."""
     longs, shorts = flag_table(group, verb)
     flags, positionals, unknown, missing, i = [], [], None, None, 0
     while i < len(args) and unknown is None and missing is None:
@@ -596,7 +596,7 @@ def gather_text(found, texts):
 def parse_api(args):
     """(method, endpoint, [(typed, "key=value")], [input path], hostname, last help value, unknown flag position, missing value position) for `gh api`
     arguments, parsed with gh's own flag table for `gh api`. Reads nothing."""
-    return read_api(parse_flags(args, "api", ""))
+    return read_api(parse_flags(args, "api", "", True))
 
 
 def read_api(read):
@@ -710,6 +710,10 @@ def address_path(endpoint):
 
 def is_graphql(endpoint):
     return re.match(r"(api/v3/)?(api/)?graphql(/|$)", address_path(endpoint)) is not None
+
+
+def is_repository_id(endpoint):
+    return re.match(r"(api/v3/)?repositories/\d", address_path(endpoint)) is not None
 
 
 def clear_read(args):
@@ -842,7 +846,7 @@ def decide(args, repos, texts=None, real=None, depth=0):
         # gh accepts flags before the command group (`gh -R <repo> pr comment ...`), and the subcommand then parses the whole command line. Which command
         # that is cannot be told from here, so the any-target rule decides: refused when any target is guarded, run untouched when none is.
         words = [w for w in parse_flags(args, "api", "", True)[1] if w]      # with the flags of `api`, so the first word is `api` only when that is the command
-        misplaced = words[:1] == ["api"] and not clear_read(args) and any(is_graphql(w) or unclear_repository(w) for w in words[1:2])
+        misplaced = words[:1] == ["api"] and not clear_read(args) and any(is_graphql(w) or is_repository_id(w) or unclear_repository(w) for w in words[1:2])
         if misplaced or any(t in repos for t in raw_targets(args) + [r for a in args for r in api_targets(a)]):
             raise Refuse("the command words do not come first, so what gh runs cannot be told. Put the command group first, right after `gh`, "
                          "e.g. `gh pr comment ... -R ...`")
@@ -866,7 +870,7 @@ def decide(args, repos, texts=None, real=None, depth=0):
         if graphql:      # a mutation names objects by node id, never a repository: check every one
             query = gather_api(fields, inputs, texts, True)
             return ("api graphql", texts, []) if query is not None and is_mutation(query) else ("", texts, [])
-        if write and re.match(r"(api/v3/)?repositories/\d", address_path(endpoint)):
+        if write and is_repository_id(endpoint):
             raise Refuse("this `gh api` write names a repository by its numeric id, which this wrapper cannot map to a guarded repository. "
                          "Use the repos/<owner>/<repo>/... form of the endpoint")
         if write and any(t in repos for t in api_targets(endpoint, hostname) + context_targets()):
