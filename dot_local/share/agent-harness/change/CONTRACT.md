@@ -142,8 +142,9 @@ First whoever built the change checks the diff against each approved line and
 fixes what does not hold. If a helper built it, the lead then does the same.
 Nothing records or blocks on these checks.
 
-After that, and after the tests pass, run `change review 42` from the
-checkout, on the same machine as `land`. The PR must not be a draft. It
+After that, after the tests pass and after one run on a real case (or, when
+nothing real can run before the merge, with the reason in the PR body), run
+`change review 42` from the checkout, on the same machine as `land`. The PR must not be a draft. It
 starts the `review` workflow for that exact head. Before that it shows the
 owner's comments that no agent has marked as read. They do not stop a review;
 `land` does stop on them.
@@ -292,7 +293,8 @@ Every later brief lists the findings that were declined or left for a follow-up,
 whoever raised them, with the reason. A reviewer gives one again, under its ID, only
 if that answer is wrong or the new lines make it so.
 
-After a fix, run `change review 42` again. Reviewers that finished an
+Show a reported fault failing before you repair it. After a fix, run
+`change review 42` again. Reviewers that finished an
 earlier round under the same approved text read only the diff since then
 and the findings marked fixed. A reviewer that has never finished reads
 everything. If nothing changed since a reviewer last finished, as after a

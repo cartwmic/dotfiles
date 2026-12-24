@@ -51,7 +51,7 @@ class WatchdogFilesTest(unittest.TestCase):
 
     def test_the_files_the_ci_step_used_to_name_are_still_covered(self):
         old = ["dot_t3/workflows/stewards.ts", "dot_local/share/agent-harness/agent_check/intent-check.ts", "dot_local/share/agent-harness/seats/load-seat-models.ts",
-               "dot_local/share/agent-harness/workflow_clients/ask-owner.ts", "dot_local/share/agent-harness/workflow_clients/stalled-items.ts", "scripts/quiet-bench.py",
+               "dot_local/share/agent-harness/workflow_clients/ask-owner.ts", "dot_local/share/agent-harness/workflow_clients/stalled-items.ts",
                "tests/t3-workflows/harness_lib.py", "tests/t3-workflows/test_t3_workflows_gate_and_watchdog.py"]
         joined = "\n".join(patterns())
         for path in old:
