@@ -6,8 +6,7 @@
 <dict>
   <key>Label</key><string>local.t3-nightly</string>
   <key>ProgramArguments</key>
-  <!-- caffeinate: the Mac does not doze off between the copy, the download and the install. -->
-  <array><string>/usr/bin/caffeinate</string><string>-i</string><string>/usr/bin/python3</string><string>-I</string><string>{{ $home }}/.local/share/agent-harness/t3-nightly/t3_nightly.py</string><string>mac</string></array>
+  <array><string>/usr/bin/python3</string><string>-I</string><string>{{ $home }}/.local/share/agent-harness/t3-nightly/t3_nightly.py</string><string>mac</string></array>
   <!-- 03:00 in the Mac's local time. launchd starts a night missed in sleep when the Mac wakes; the job then leaves it out. -->
   <key>StartCalendarInterval</key>
   <dict>

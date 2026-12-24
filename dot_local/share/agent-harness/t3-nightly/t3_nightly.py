@@ -321,6 +321,11 @@ class Mac(World):
         at = time.localtime(self.now())
         return None if at.tm_hour == 3 else "it is not between 03:00 and 04:00"
 
+    def stay_awake(self):
+        """The Mac does not doze off between the copy and the install. Two hours at most, because the job may wait all day to tell a failure. Nothing waits for this program."""
+        with contextlib.suppress(OSError):   # without it the look at the clock still protects the working day
+            subprocess.Popen(["caffeinate", "-i", "-t", "7200", "-w", str(os.getpid())], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
     def too_late(self):
         """The Mac may have slept during the copy or the download. T3 does not restart in the working day."""
         return "it was 05:00 or later when the new build was ready" if time.localtime(self.now()).tm_hour >= 5 else None
@@ -350,7 +355,9 @@ def visit(world, row, newest, line):
             return line.update(result="skipped", why="T3 is not open")
         raise Failed("T3 does not answer")
     if number(newest) > number(line["before"]):
-        if app:   # before the request: its download is ready for five minutes only
+        if app:
+            world.stay_awake()
+            # before the request: its download is ready for five minutes only
             wrong = (world.call(row, "copy", seconds=3600) or {"failed": "no answer"})["failed"]
             if wrong:
                 raise Failed("there is no good copy of the chats (%s), so T3 was not updated" % wrong)

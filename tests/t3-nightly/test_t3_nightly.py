@@ -14,6 +14,7 @@ import json
 import os
 import plistlib
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -472,6 +473,7 @@ case "$1" in
 esac
 """ % LOGIN)
         self.put(self.home / "bin/osascript", '#!/bin/sh\n[ ! -e "$HOME/told" ] || exit 1\nfor last; do :; done\necho "$last" >> "$HOME/notices"\n')
+        self.put(self.home / "bin/caffeinate", '#!/bin/sh\necho "$$ $*" >> "$HOME/awake"\n')
         self.put(self.home / ".local/state/agent-ops/coordinator-thread-id", "the-coordinator\n")
         self.chats = self.base / "userdata/statev2.sqlite"
         with contextlib.closing(sqlite3.connect(self.chats)) as database:
@@ -552,6 +554,33 @@ esac
     def test_the_app_may_install_something_newer_than_asked(self):
         self.brings = "0.1.18-nightly.20261225.6733"
         self.assertEqual((self.night()["after"], self.left("told")), (self.brings, ""))
+
+    def awake(self):
+        """What the stand-in for caffeinate was asked, one line per start: its own process number first. Nobody waits for it, so it may write a little later."""
+        end = time.monotonic() + 20
+        while not self.left("awake").endswith("\n") and time.monotonic() < end:
+            time.sleep(0.02)
+        return self.left("awake").splitlines()
+
+    def test_the_mac_is_kept_awake_only_while_the_job_updates(self):
+        self.night(9)
+        self.assertEqual(self.night()["result"], "done")
+        self.night()   # nothing new
+        self.assertEqual([line.split()[1:] for line in self.awake()], [["-i", "-t", "7200", "-w", str(os.getpid())]])
+
+    def test_without_caffeinate_the_night_goes_on(self):
+        (self.home / "bin/caffeinate").write_text("no program")
+        self.assertEqual(self.night()["result"], "done")
+
+    def test_the_end_of_the_job_does_not_wait_for_caffeinate(self):
+        self.put(self.home / "bin/caffeinate", '#!/bin/sh\necho "$$ $*" >> "$HOME/awake"\nexec sleep 300\n')
+        job = subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); import t3_nightly; t3_nightly.Mac().stay_awake()", str(self.home)],
+                             capture_output=True, text=True, timeout=60)   # it also ends only when nobody holds its output any more
+        line, = self.awake()
+        pid = int(line.split()[0])
+        os.kill(pid, 0)   # still there after the job has ended
+        os.kill(pid, signal.SIGKILL)
+        self.assertEqual((job.returncode, job.stdout, job.stderr), (0, "", ""))
 
     def test_a_slow_download_gets_the_twenty_minutes_t3_allows(self):
         listens = []
@@ -669,7 +698,7 @@ class WorkComputerFiles(Case):
             with self.subTest(profile=profile, system=system):
                 self.assertEqual(set(self.chezmoi("managed", profile=profile, system=system).split()) & (agent | timer | scripts), wanted)
         plist = plistlib.loads(self.chezmoi("execute-template", text=(ROOT / "Library/LaunchAgents/local.t3-nightly.plist.tmpl").read_text()).encode())
-        self.assertEqual(plist["ProgramArguments"], ["/usr/bin/caffeinate", "-i", "/usr/bin/python3", "-I", str(self.home / ".local/share/agent-harness/t3-nightly/t3_nightly.py"), "mac"])
+        self.assertEqual(plist["ProgramArguments"], ["/usr/bin/python3", "-I", str(self.home / ".local/share/agent-harness/t3-nightly/t3_nightly.py"), "mac"])
         self.assertEqual((plist["StartCalendarInterval"], plist["RunAtLoad"]), ({"Hour": 3, "Minute": 0}, False))
         self.assertTrue(plist["EnvironmentVariables"]["PATH"].startswith(str(self.home / ".t3/bin") + ":"))
 
