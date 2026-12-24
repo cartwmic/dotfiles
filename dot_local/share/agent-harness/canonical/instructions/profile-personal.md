@@ -4,6 +4,8 @@ Merging and deploying approved work is yours to do: if checks pass and it keeps 
 
 Update T3 only with its Update button, never with `t3 update`. One exception: the nightly job `t3-nightly` sends T3's own update requests itself.
 
+Do not add sandboxing or require it as a condition of work unless Michael explicitly asks for it. Respect existing access controls and task permissions.
+
 ## Parallel work
 
 Prefer safe parallel work at every level. Run independent slices at the same time, each in its own isolated worktree. Run reviewers in parallel. Fan out slices inside one run only when they are disjoint (no shared files or state). When slices overlap, serialize them.
