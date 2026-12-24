@@ -1021,12 +1021,12 @@ esac
 
     # --- --wait-installed: the end of the command is the alarm -------------------------------------------------------------------------
 
-    def gh(self, state, commit=None, files=()):
+    def gh(self, state, commit=None):
         """A stub `gh` that gives a pull request as the real one does, and counts how often it was asked."""
-        self.install("gh", "#!/bin/sh\necho \"$*\" >> '%s'\necho '%s'\n" % (self.tmp / "gh.log", json.dumps({"state": state, "mergeCommit": commit and {"oid": commit}, "files": [{"path": name} for name in files]})))
+        self.install("gh", "#!/bin/sh\necho \"$*\" >> '%s'\necho '%s'\n" % (self.tmp / "gh.log", json.dumps({"state": state, "mergeCommit": commit and {"oid": commit}})))
 
-    def wait(self, change, *steps):
-        """What the wait returns, and the minutes it took on a clock that only its own sleeps move. At each sleep the next of `steps` runs."""
+    def wait(self, *steps):
+        """What the wait for pull request 12 returns, and the minutes it took on a clock that only its own sleeps move. At each sleep the next of `steps` runs."""
         loader = importlib.machinery.SourceFileLoader("dotfiles_apply_wait", str(SCRIPT))
         module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
         loader.exec_module(module)
@@ -1039,7 +1039,7 @@ esac
         saved = dict(os.environ)
         os.environ.update(self.env)
         try:
-            code = module.wait_installed(change, str(self.src), record, clock=lambda: now[0], sleep=sleep)
+            code = module.wait_installed("12", str(self.src), record, clock=lambda: now[0], sleep=sleep)
         except module.Stop as stop:
             code, record["outcome"] = stop.code, stop.outcome
         finally:
@@ -1047,63 +1047,81 @@ esac
             os.environ.update(saved)
         return code, record["outcome"], now[0] / 60
 
-    def change_a(self):
-        self.write("dot_a", "two\n")
+    def merged(self, **files):
+        """A pull request (12) that writes these files and is on main and tested; returns the commit it merged as."""
+        for name, text in files.items():
+            self.write("dot_" + name, text)
         change = self.commit("change")
         self.set_green(change)
+        self.gh("MERGED", change)
         return change
 
+    def ok(self, *args):
+        self.assertEqual(self.apply(*args).returncode, 0, args)
+
     def test_a_wait_for_a_change_that_is_installed_ends_at_once_and_applies_nothing(self):
-        change = self.change_a()
-        self.assertEqual(self.apply("--contains", change, ".a").returncode, 0)
-        r = self.apply("--wait-installed", change)
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("is installed here", r.stdout)
-        line = self.log()[-1]
-        self.assertEqual((line["action"], line["outcome"], line["asked"], line["commit"]), ("wait-installed", "installed", change, change))
-        self.gh("MERGED", change)
-        self.assertEqual(self.wait("#12"), (0, "installed", 0))
-        self.assertEqual(self.wait(self.base), (0, "installed", 0), "an older commit is in it")
+        change = self.merged(a="two\n")
+        self.ok("--contains", change, ".a")
+        for number in ("12", "#12"):
+            r = self.apply("--wait-installed", number)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("#12 is installed here", r.stdout)
+            line = self.log()[-1]
+            self.assertEqual((line["action"], line["outcome"], line["asked"], line["commit"]), ("wait-installed", "installed", number, change))
 
     def test_a_wait_ends_when_the_change_is_installed_and_not_at_a_dry_run_or_a_failed_or_other_apply(self):
-        self.assertEqual(self.apply("--contains", self.base).returncode, 0)
-        change = self.change_a()
+        self.ok("--contains", self.base)
+        change = self.merged(a="two\n")
         self.write("dot_b", "two\n")
         self.set_green(self.commit("later"))
-        steps = [lambda: self.assertEqual(self.apply("--contains", change, "--dry-run").returncode, 0),
+        steps = [lambda: self.ok("--contains", change, "--dry-run"),
                  lambda: self.assertEqual(self.apply("--contains", change, ".a").returncode, 1),
-                 lambda: self.assertEqual(self.apply("--contains", change, ".a", "--leave-pending", ".b").returncode, 0)]
-        self.assertEqual(self.wait(change, *steps), (0, "installed", 3))
+                 lambda: self.ok("--contains", change, ".a", "--leave-pending", ".b")]
+        self.assertEqual(self.wait(*steps), (0, "installed", 3))
         self.assertEqual([row["outcome"] for row in self.log()], ["nothing-to-do", "dry-run", "other-pending", "applied"])
 
-    def test_a_wait_for_a_pull_request_asks_github_every_five_minutes_until_it_is_merged(self):
-        change = self.change_a()
-        self.apply("--contains", change, ".a")
+    def test_a_wait_asks_github_every_five_minutes_until_the_pull_request_is_merged(self):
+        change = self.merged(a="two\n")
+        self.ok("--contains", change, ".a")
         self.gh("OPEN")
-        self.assertEqual(self.wait("12", *[lambda: None] * 6, lambda: self.gh("MERGED", change)), (0, "installed", 10))
-        self.assertEqual((self.tmp / "gh.log").read_text().splitlines(), ["pr view 12 --repo cartwmic/dotfiles --json state,mergeCommit,files"] * 3)
+        self.assertEqual(self.wait(*[lambda: None] * 6, lambda: self.gh("MERGED", change)), (0, "installed", 10))
+        self.assertEqual((self.tmp / "gh.log").read_text().splitlines(), ["pr view 12 --repo cartwmic/dotfiles --json state,mergeCommit"] * 3)
         self.gh("CLOSED")
-        self.assertEqual(self.wait("12"), (1, "closed", 0))
+        self.assertEqual(self.wait(), (1, "closed", 0))
 
     def test_a_wait_goes_on_while_a_file_of_the_change_is_left_for_later(self):
-        self.assertEqual(self.apply("--contains", self.base).returncode, 0)
-        change = self.change_a()
-        self.write("dot_b", "two\n")
-        later = self.commit("later")
-        self.set_green(later)
-        self.assertEqual(self.apply("--contains", later, ".b", "--leave-pending", ".a").returncode, 0)
-        self.assertEqual(self.wait(later), (0, "installed", 0), "the change that was installed whole")
-        self.gh("MERGED", later, ["dot_a"])
-        self.assertEqual(self.wait("12", lambda: None, lambda: self.assertEqual(self.apply("--contains", later, ".a").returncode, 0)), (0, "installed", 2))
+        change = self.merged(a="two\n", b="two\n")
+        self.ok("--contains", change, ".b", "--leave-pending", ".a")
+        self.assertEqual(self.wait(lambda: None, lambda: self.ok("--contains", change, ".a")), (0, "installed", 2))
+
+    def test_a_left_path_counts_too_when_the_change_reaches_it_through_another_file(self):
+        self.write(".chezmoidata.yaml", "tool: one\n")
+        self.merged(**{"a.tmpl": "{{ .tool }} in {{ .chezmoi.sourceDir }}\n"})
+        (self.author / "dot_a").unlink()
+        first = self.commit("a template")
+        self.set_green(first)
+        self.ok("--contains", first, ".a")
+        self.write(".chezmoidata.yaml", "tool: two\n")
+        change = self.merged(b="two\n")
+        self.ok("--contains", change, ".b", "--leave-pending", ".a")
+        self.assertEqual(self.wait(lambda: self.ok("--contains", change, ".a")), (0, "installed", 1))
+        later = self.merged(b="three\n")   # it does not touch .a, which is left all the same
+        self.write(".chezmoidata.yaml", "tool: three\n")
+        newest = self.commit("later")
+        self.set_green(newest)
+        self.ok("--contains", newest, ".b", "--leave-pending", ".a")
+        self.gh("MERGED", later)
+        self.assertEqual(self.wait(), (0, "installed", 0))
 
     def test_a_wait_for_a_change_that_is_installed_after_two_days_ends_then(self):
-        self.assertEqual(self.apply("--contains", self.base).returncode, 0)
-        change = self.change_a()
-        self.assertEqual(self.wait(change, *[lambda: None] * 2880, lambda: self.apply("--contains", change, ".a")), (0, "installed", 2881))
+        self.ok("--contains", self.base)
+        change = self.merged(a="two\n")
+        self.assertEqual(self.wait(*[lambda: None] * 2880, lambda: self.ok("--contains", change, ".a")), (0, "installed", 2881))
 
-    def test_a_wait_takes_one_change_and_nothing_else(self):
-        for args in (["--wait-installed", "main"], ["--wait-installed", self.base, ".a"], ["--wait-installed", self.base, "--dry-run"], ["--dry-run", "--wait-installed=" + self.base], ["--wait-installed", ""]):
-            self.assertEqual(self.apply(*args).returncode, 2, args)
+    def test_a_wait_takes_one_pull_request_and_nothing_else(self):
+        for args in (["main"], [""], [self.base], ["12", ".a"], ["12", "--dry-run"]):
+            self.assertEqual(self.apply("--wait-installed", *args).returncode, 2, args)
+        self.assertEqual(self.apply("--dry-run", "--wait-installed=12").returncode, 2)
 
     # --- open runs: a workflow file is not changed while a change, merge-gate or vouch run is open ------------------------------------
 
