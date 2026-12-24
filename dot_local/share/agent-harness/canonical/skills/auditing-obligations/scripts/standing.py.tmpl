@@ -311,29 +311,31 @@ def make_resolver(out):
 
 
 def watchdog_handoffs():
-    """The `watchdog-quiet` judged rows that sent a notice, as (utc datetime, set of threads called `handoff`). Read once per settle."""
+    """{{ if eq .profile "personal" }}When the watchdog told the Coordinator about a lead that stopped without an alarm, as (utc datetime, set of that one thread).{{ else }}The `watchdog-quiet` judged rows that sent a notice, as (utc datetime, set of threads called `handoff`).{{ end }} Read once per settle."""
     path = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state"), "agent-ops", "workflows.jsonl")
     found = []
     if not os.path.exists(path):
         return found
     with open(path, encoding="utf-8") as f:
         for line in f:
-            if "watchdog-quiet" not in line:
+            if "watchdog-{{ if eq .profile "personal" }}lead{{ else }}quiet{{ end }}" not in line:
                 continue
             try:
-                row = json.loads(line)
+                row = json.loads(line){{ if eq .profile "personal" }}
+                if row.get("action") == "watchdog-lead" and row.get("outcome") == "told-coordinator":
+                    found.append((parse(row["utc"]), {row["threadId"]})){{ else }}
                 if row.get("action") != "watchdog-quiet" or row.get("outcome") != "judged" or row.get("notice") != "sent":
                     continue
                 threads = {t.get("threadId") for t in row.get("threads") or [] if t.get("verdict") == "handoff"}
                 if threads:
-                    found.append((parse(row["utc"]), threads))
+                    found.append((parse(row["utc"]), threads)){{ end }}
             except (ValueError, KeyError, TypeError, AttributeError):
                 continue
     return found
 
 
 def noticed_since(handoffs, thread, since):
-    """Did a `watchdog-quiet` notice, at or after `since` (a datetime), call this thread `handoff`?"""
+    """{{ if eq .profile "personal" }}Did the watchdog tell the Coordinator about this thread at or after `since` (a datetime)?{{ else }}Did a `watchdog-quiet` notice, at or after `since` (a datetime), call this thread `handoff`?{{ end }}"""
     return any(utc >= since and thread in threads for utc, threads in handoffs)
 
 
@@ -500,27 +502,7 @@ def read_lines(path):
         return []
 
 
-# ---- ack, close ----{{ if eq .profile "personal" }}
-
-# The watchdog writes other rows since it asks no model any more. This takes the place of the function of the same name above.
-def watchdog_handoffs():
-    """When the watchdog told the Coordinator about a lead that stopped without an alarm, as (utc datetime, set of that one thread). Read once per settle."""
-    path = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state"), "agent-ops", "workflows.jsonl")
-    found = []
-    if not os.path.exists(path):
-        return found
-    with open(path, encoding="utf-8") as f:
-        for line in f:
-            if "watchdog-lead" not in line:
-                continue
-            try:
-                row = json.loads(line)
-                if row.get("action") == "watchdog-lead" and row.get("outcome") == "told-coordinator":
-                    found.append((parse(row["utc"]), {row["threadId"]}))
-            except (ValueError, KeyError, TypeError, AttributeError):
-                continue
-    return found
-#{{ end }}
+# ---- ack, close ----
 
 def cmd_ack(a, stats):
     with locked():

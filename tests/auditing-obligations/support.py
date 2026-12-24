@@ -5,6 +5,7 @@ Everything here is made up: the session record, the register and the inputs hold
 import atexit
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -24,10 +25,14 @@ sys.dont_write_bytecode = True
 atexit.register(shutil.rmtree, SCRATCH, True)
 
 SKILL = Path(__file__).resolve().parents[2] / "dot_local/share/agent-harness/canonical/skills/auditing-obligations"
-# The scripts under the names they are installed with. standing.py is a template: its markers stand in comments, so the file as it is runs as the personal copy does.
+# The scripts under the names they are installed with. standing.py is a template, and these are its personal copy: its only markers are
+# `{{ if eq .profile "personal" }}`, `{{ else }}` and `{{ end }}`, never one inside another.
 SCRIPTS = Path(shutil.copytree(SKILL / "scripts", os.path.join(SCRATCH, SKILL.name, "scripts"), ignore=shutil.ignore_patterns("__pycache__")))
 for _path in SCRIPTS.glob("*.tmpl"):
-    _path.rename(_path.with_suffix(""))
+    _text = re.sub(r'\{\{ if eq \.profile "personal" \}\}(.*?)(?:\{\{ else \}\}.*?)?\{\{ end \}\}', r"\1", _path.read_text(), flags=re.S)
+    _path.with_suffix("").write_text(_text)
+    shutil.copymode(_path, _path.with_suffix(""))
+    _path.unlink()
 
 
 def source(name):
