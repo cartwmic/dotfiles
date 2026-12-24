@@ -109,7 +109,7 @@ class Pod(unittest.TestCase):
         return K.pod_manifests("kgate-1-2", T.DIGEST, 2, "2Gi", None, {}, None, files=self.FILES, **kw)["items"][-1]
 
     def test_unknown_code_has_the_label_and_its_own_cache_and_is_otherwise_a_pod_of_ours(self):
-        ours, theirs = self.pod(), self.pod(unknown=True)
+        ours, theirs = self.pod(), self.pod(unknown=K.UNKNOWN_LABEL)
         self.assertEqual(theirs["metadata"]["labels"], {**ours["metadata"]["labels"], "kgate-code": "unknown"})
         self.assertNotIn("hostPath", json.dumps(theirs))
         cache = {who: [m for m in pod["spec"]["containers"][0]["volumeMounts"] if m["mountPath"] == "/cache"] for who, pod in (("ours", ours), ("theirs", theirs))}
@@ -125,12 +125,12 @@ class Pod(unittest.TestCase):
         self.assertEqual(ours, theirs)
 
     def test_with_its_files_on_disk_the_cache_is_still_not_the_machines(self):
-        pod = K.pod_manifests("kgate-1-2", T.DIGEST, 2, "2Gi", None, {}, None, unknown=True)["items"][-1]
+        pod = K.pod_manifests("kgate-1-2", T.DIGEST, 2, "2Gi", None, {}, None, unknown=K.UNKNOWN_LABEL)["items"][-1]
         self.assertIn({"name": "cache", "emptyDir": {}}, pod["spec"]["volumes"])
         self.assertNotIn("hostPath", json.dumps(pod))
 
     def test_no_job_carries_a_login_to_the_cluster(self):
-        self.assertEqual([self.pod(unknown=u)["spec"]["automountServiceAccountToken"] for u in (False, True)], [False, False])
+        self.assertEqual([self.pod(unknown=u)["spec"]["automountServiceAccountToken"] for u in (None, K.UNKNOWN_LABEL)], [False, False])
 
 
 class Any(T.Black):

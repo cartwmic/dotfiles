@@ -221,6 +221,8 @@ bin/**
 .local/bin/open-items
 # gate-park: the one command for a recommendation on an open gate (personal only; it reads open-items).
 .local/bin/gate-park
+# cluster-builder: hands a task to a helper in a throwaway container on the cluster (personal only: the work computer has no such cluster; docs/cluster-builder.md).
+.local/bin/cluster-builder
 # decision-close: withdraws the open decision cards about one item (gate-mover run B, B5; personal only, like decision-open).
 .local/bin/decision-close
 # plan-record: checks the record that comes with a plan sent for approval (personal only; decision-open runs it).
