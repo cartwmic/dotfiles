@@ -26,26 +26,19 @@ A night that has begun is not stopped by it. Stopping only the timer does not la
 
 ## Add a machine
 
-Put a row in `~/.config/agent-harness/t3-nightly.json` (source `dot_config/private_agent-harness/t3-nightly.json`), at its place in the order. `on: false` means it is never contacted. `pod` is what `kubectl exec` gets; the namespace is `name`, the container is `t3`, and the road is the hosts and the key of `kgate`. A row without `pod` is this computer, and one with `login` is a desktop app far away.
+Put a row in `~/.config/agent-harness/t3-nightly.json` (source `dot_config/private_agent-harness/t3-nightly.json`), at its place in the order. `on: false` means it is never contacted. `pod` is what `kubectl exec` gets; the namespace is `name`, the container is `t3`, and the road is the hosts and the key of `kgate`. A row without `pod` is this computer.
 
-## A desktop app far away
+## The work computer
 
-The work computer runs T3 as a desktop app, and the job reaches it over the internet address of the link that this computer's T3 has to it. The job goes there last. It asks the app to download the build, then to install it; the app opens again by itself. Done means that it answers on that build or a newer one.
+It runs T3 as a desktop app and updates itself. No other machine logs in there. `~/Library/LaunchAgents/local.t3-nightly.plist` starts the same script at 05:30 local time, and only T3 is updated.
 
-- **Asleep or offline:** a line `skipped` in the log and no message. After 5 skipped nights in a row, change the hour of the timer. A fault on this side, such as 1Password not answering or a link without an internet address, is a failure with a message.
-- **T3 says no,** for example because the company switched updates off: one message with T3's reason, and nothing else is tried.
-- **Only T3:** the job does not update the agent programs there, and its login has no right to. T3's own switch does that, once it is turned on: Settings → Providers → Advanced → **Automatically update provider CLIs**. It is off by default.
-- **No copy of the chats:** T3 makes none before it updates a desktop app, and it cannot go back by itself.
+1. If the Mac slept at 05:30, the job starts when it wakes and leaves the night out after 06:30: a line `skipped`. The same when T3 is not open, or when the app is not offered the new build yet.
+2. It copies the chats to `~/t3-copy/statev2.sqlite`, for that user only. T3 makes no copy before it updates a desktop app and cannot go back by itself. There is one copy, and a new one replaces it only when it is whole. No good copy, or less than 5 GB left beside it: no update.
+3. It asks T3 to download the build and then to install it. The app opens again by itself. Done means that it answers on that build or a newer one.
 
-**Once, by hand.** In T3 on that machine, make a pairing code (it works once, for 5 minutes) and save it to a file here. The link's name is the one T3 shows under Linked environments:
+After a failure a notice is on the screen at once. The message goes to that Mac's own Coordinator thread when T3 answers again. The job finds the thread in `~/.local/state/agent-ops/coordinator-thread-id`: one line with the thread's id. Without that file the message waits in `t3-nightly.unsent`. If the company switched updates off, T3 says no, and nothing else is tried that night.
 
-```sh
-node ~/.local/share/agent-harness/t3-nightly/t3_far.mjs pair t3-nightly-work-computer "NAME OF THE LINK" FILE
-```
-
-It prints `"stored"`, or what went wrong. Then delete the file, set the machine's row to `on: true` and apply.
-
-**The login** lies in 1Password, vault `developer`, item `t3-nightly-work-computer`. Whoever can read that item can update T3 there, change it between its nightly and stable versions, end processes that T3 started, and have T3 shrink its database, which can restart T3. It cannot read chats or files. It ends when the job has not used it for 30 days, which it does on nights with a new build. The message then says `T3 gave no login (401)`: pair again with the same command, which puts a new item in the place of the old one. To take it back at once, revoke `t3-nightly` on that machine under Settings → Sharing & access.
+The off file and the log are the same as here. What the job prints is in `~/Library/Logs/t3-nightly.log`.
 
 ## Where to look
 

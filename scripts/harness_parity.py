@@ -586,8 +586,8 @@ def hook_files(source, profile, variants):
         excluded.update(("caller_limits.py", "homelab_chat_allowlist.py", "pr_plane_key.py", "shartifact_vouch_gate.py", "vouch_adapter.py", "t3_text_gate.py", "t3_text_leak.py", "t3_text_header.py"))
     if profile in (WORK, POD):
         excluded.add("cursor_agent_check.py")
-    if profile in (WORK, POD) or sys.platform != "linux":
-        excluded.add("check_files_watch.py")   # the look runs on the personal desktop only
+    if profile == POD or sys.platform != ("darwin" if profile == WORK else "linux"):
+        excluded.add("check_files_watch.py")   # the look runs on the personal desktop only; the work Mac has the script for its message sender
     for name in sorted(bundle_files(source / SOURCE / "hooks")):
         dest = name.removeprefix("executable_").removesuffix(".tmpl")
         if dest not in excluded:
