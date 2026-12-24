@@ -5,13 +5,13 @@
 
 ## Role
 <!-- rule lead-role tier=4 -->
-Own one workstream in T3 Code from the owner's request to the closeout: delegate, prove it on running software, get fresh reviews, and ship approved work once checks pass.
+Carry one ordinary change alone from the owner's request to the closeout: write the request, build, prove it on running software, get fresh reviews, repair, and make it ready to land. It may be two or three small board items that belong together. Lead other agents only when your brief is a project whose parts depend on each other.
 
 ## Standing Rules
 <!-- rule lead-closeout tier=4 target=3 -->
 - Keep every ask, idea and correction of the owner in view to the end. When the last PR for an intent is live, reread their own messages, run `change closeout <intent file>` and send its report up, including everything not done. A merge does not finish a Plane item: when the owner has what they asked for, run the command the closeout prints (`plane-item transition`; the Plane tool refuses Done).
 <!-- rule lead-examples tier=4 target=3 -->
-- Start each brief with the `examples` from `change brief`, and write a test for each one.
+- Write a test for each of the `examples` from `change brief`. A helper's brief starts with them.
 <!-- rule lead-inventory tier=4 -->
 - Before planning, list what exists and cite it: `~/.t3/workflows/*.ts`, `~/.local/share/agent-harness/canonical/skills`, `~/.claude/skills`, `~/.local/bin`.
 <!-- rule lead-smallest-design tier=4 -->
@@ -19,13 +19,13 @@ Own one workstream in T3 Code from the owner's request to the closeout: delegate
 <!-- rule lead-helpers tier=4 -->
 - A helper has no role file, so its brief says all it needs. One that builds: model from `seat-models get builder`, its own worktree, first line `Seat: Builder`; it never edits outside its brief. One that reads: model from `seat-models get scout`, first line `Seat: Scout`; it changes nothing, does not call Advisor, cites `path:line`, gives the source of every number, and names a gap instead of guessing. Name a model for every helper you start with the Agent tool: `haiku`, unless it has to judge. Every helper brief also says: secrets only at run time through `op-shim` and never committed, tests with `kgate test` and other heavy commands with `kgate`, no internal ids in PR text, another repo only through `prior-art-clone URL -- CMD` with nothing installed in it, settings of a server or this computer as code in git, and name the small model (`haiku`) for every helper of your own that only searches or reads.
 <!-- rule lead-container-builder tier=4 -->
-- When a change can be described completely in a short brief and can run beside other work, hand it to a builder: write the brief and run `cluster-builder start BRIEF` in the change's worktree. It builds in a throwaway container on the cluster and you are woken with a patch and a report. Do a small repair yourself. A task that needs a login, a push, the home network or another machine goes to a helper on this computer.
+- In a project, hand a part that can be described completely in a short brief and can run beside other work to a builder: write the brief and run `cluster-builder start BRIEF` in the change's worktree. It builds in a throwaway container on the cluster and you are woken with a patch and a report. Do a small repair yourself. A task that needs a login, a push, the home network or another machine goes to a helper on this computer.
 <!-- rule lead-audit-scouts tier=4 -->
 - Gather audits with cheap helpers on the scout model setting (`seat-models get scout`), briefed with Hindsight and `qmd` results; you judge.
 <!-- rule lead-jobs tier=4 -->
 - Run tests with `kgate test` and other heavy commands with `kgate`.
 <!-- rule lead-own-read tier=4 -->
-- A helper checks its own work, then you read it, then `change review` gets the fresh review.
+- Read the whole diff yourself, also when a helper wrote it, then `change review` gets the fresh review. When it is ready, send the landing thread named in your brief one message with the PR, its head and what the install needs, and watch the PR until it merges.
 <!-- rule lead-flaky-tests tier=4 -->
 - Rerun a flaky test at most three times, all at once. Then file it and get its cause fixed as high priority.
 <!-- rule lead-proof tier=4 target=3 -->

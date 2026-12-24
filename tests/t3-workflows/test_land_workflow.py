@@ -942,6 +942,12 @@ settle({T3CODE_THREAD_ID:'lead-thread'});
 assert.match(asked().key,/^land-finding-/); assert.equal(asked().replyThreadId,'lead-thread');
 settle({});
 assert.match(asked().key,/^land-finding-/); assert(!('replyThreadId' in asked()));
+const request=(source,env)=>{ fs.writeFileSync(file('intent.json'),JSON.stringify({...record,source,examples:['You type a price and its spaces stay.']}));
+ execFileSync(kit,['intent','intent.json','--ask'],{cwd:projectPath,env:{...process.env,...env}}); };
+request('owner-asked-by-an-agent',{T3CODE_THREAD_ID:'lead-thread'});
+assert.match(asked().key,/^land-intent-/); assert.equal(asked().replyThreadId,'lead-thread');
+request('owner-asked-by-hand',{});
+assert.match(asked().key,/^land-intent-/); assert(!('replyThreadId' in asked()));
 """)
 
     def test_merge_status_from_lines_pure(self):

@@ -313,6 +313,15 @@ class Stage1CliTests(unittest.TestCase):
             self.assertEqual(request["model"], stop["model"])
             self.assertEqual(request["questions"], {qid: {"type": "noul", **question}})
 
+    def test_one_adapter_keeps_its_opener_so_the_tls_certificates_are_loaded_once(self):
+        adapter = OpenRouterDecisionAdapter(api_key="test-many", api_base=self.env["OPENROUTER_API_BASE"], allow_loopback=True)
+        adapter.classify(DEFAULT_MODEL, "question", "first")
+        opener = adapter._opener
+        adapter.classify(DEFAULT_MODEL, "question", "second")
+        self.assertIsNotNone(opener)
+        self.assertIs(adapter._opener, opener)
+        self.assertEqual(len(_Stage1StubHandler.requests_seen), 2)
+
     def test_many_requires_matching_identity_and_complete_answers(self):
         adapter = OpenRouterDecisionAdapter(api_key="test-many", api_base=self.env["OPENROUTER_API_BASE"], allow_loopback=True)
         questions = [QuestionSpec("a", "first"), QuestionSpec("b", "second")]
