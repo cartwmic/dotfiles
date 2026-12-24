@@ -46,7 +46,7 @@ class ClusterBuilder(T.Black):
         self.brief.write_text("Seat: Builder\nRepair the test.\n")
         self.stand_in("seat-models", "cat <<'S'\n%s\nS" % SEAT)
         self.stand_in("claude", "echo '9.8.7 (Claude Code)'")
-        self.stand_in("run-and-wake", 'shift; exec "$@"')
+        self.stand_in("run-and-wake", 'shift; "$@"; code=$?; ls . >/dev/null && echo "woken in $(/bin/pwd)"; exit $code')   # like the real one it goes on in its folder after the command, to send the message
         self.stand_in("kgate", 'exec %s "$@"' % shlex.join(map(str, self.launcher())))
         self.helper()
 
@@ -91,6 +91,7 @@ class ClusterBuilder(T.Black):
                          {"action": "end", "exit": 0, "files": 3, "trouble": None, "turns": 3, "cost_usd": 0.25, "error": False})
         self.assertEqual((self.folder() / "report.md").read_text(), RESULT["result"] + "\n")
         self.assertIn("cluster-builder mark %s usable|unusable" % end["id"], done.stdout)
+        self.assertIn("woken in %s" % self.folder().resolve(), done.stdout)
         T.git(self.repo, "checkout", "-q", "--", ".")
         subprocess.run(["git", "apply", "--3way", str(self.folder() / "change.patch")], cwd=self.repo, check=True)
         self.assertEqual([(self.repo / n).read_text() for n in ("tracked.txt", "one.txt", "two.txt")], ["fixed\n", "a\n", "b\n"])
@@ -131,12 +132,29 @@ class ClusterBuilder(T.Black):
         self.assertRegex(self.command("status").stdout, "2 tasks started, 1 judged, 0 usable")
         self.assertIn("1 of 1 judged", self.command("mark", end["id"], "usable", "nothing had to change").stdout)
 
+    def test_a_helper_stopped_before_its_report_leaves_its_last_words_and_its_key_stays_out_of_the_results(self):
+        (self.tmp / "helper").write_text("""#!/bin/sh
+echo fixed >tracked.txt
+printf '{"type":"assistant","message":{"content":[{"type":"text","text":"Two tests pass. key=%s"}]}}\\n' "$ANTHROPIC_API_KEY"
+exit 124
+""")
+        done, end = self.start(ANTHROPIC_API_KEY="a|b/c&d")
+        self.assertEqual((done.returncode, end["files"]), (124, 1), done.stdout)
+        self.assertRegex((self.folder() / "report.md").read_text(), r"(?s)stopped before its report.*Two tests pass\. key=\[key\]")
+        self.assertIn("key=[key]", (Path(end["results"]) / "session.jsonl").read_text())
+
+    def test_run_typed_again_by_hand_never_touches_the_folder_it_is_typed_in(self):
+        _, end = self.start()
+        self.refused(self.command("run", end["id"], "9.8.7", "m", "high"), "has no copy any more")
+        self.assertTrue((self.repo / "untracked.txt").exists())
+
     def test_without_the_network_rule_nothing_starts_and_the_end_says_why(self):
         done, end = self.start(FAKE_NO_BUILDER_RULE="1")
         self.assertEqual((done.returncode, end["exit"], end["files"]), (69, 69, 0), done.stdout)
         self.assertIn("the network rule for helpers that build was not found", end["trouble"])
         self.assertFalse(self.seen.exists())
         self.assertRegex(self.command("status").stdout, "1 tasks started, 0 judged, 0 usable\n.*did not start: it ended with exit code 69")   # it says nothing about helpers
+        self.refused(self.command("mark", end["id"], "usable", "x"), "never ran")
 
     def test_off_stops_new_helpers_and_on_starts_them_again(self):
         self.assertEqual(self.command("off").returncode, 0)
@@ -151,7 +169,11 @@ class ClusterBuilder(T.Black):
             log.write_text("".join(json.dumps(r) + "\n" for n in range(good + bad) for r in (
                 {"action": "start", "id": "t%d" % n, "repo": "r"}, {"action": "mark", "id": "t%d" % n, "usable": n < good, "why": "w"})))
         judged(4, 6)
-        self.refused(self.start()[0], "only 4 of 10 tasks were usable")
+        self.refused(self.start()[0], "at most 4 of 10 tasks were usable")
+        with log.open("a") as f:   # one more that came back and nobody has judged: at most 4 + 1 of 12
+            for row in ({"action": "mark", "id": "t0", "usable": False, "why": "w"}, {"action": "start", "id": "new", "repo": "r"}, {"action": "end", "id": "new", "ran": True, "files": 1, "trouble": None}):
+                f.write(json.dumps(row) + "\n")
+        self.refused(self.start()[0], "at most 4 of 11 tasks were usable")
         for enough in ((5, 5), (0, 9)):
             judged(*enough)
             self.assertEqual(self.start()[0].returncode, 0, enough)
@@ -170,19 +192,23 @@ class TheClass(T.Black):
 
     def outside(self, secrets, extra=""):
         path = self.tmp / "helper.toml"
-        path.write_text('priority_class = "kgate-builder"\n%s\n[secrets]\n%s' % (extra, "".join('%s = "op://a/b/%s"\n' % (s, s) for s in secrets)))
+        path.write_text('priority_class = "kgate-builder"\n%s\n[secrets]\n%s' % (extra, "".join('%s = "%s"\n' % one for one in secrets.items())))
         return str(path)
 
-    def test_only_a_copy_without_an_address_and_with_one_secret_gets_the_class(self):
-        for origin, names in (("https://github.com/cartwmic/repo.git", ["A"]), ("https://github.com/someone/repo.git", []), ("https://github.com/someone/repo.git", ["A", "B"])):
+    def test_only_a_copy_without_an_address_and_with_the_helpers_key_alone_gets_the_class(self):
+        key, other = K.BUILDER_SECRETS, {"ANTHROPIC_API_KEY": "op://a/b/c"}
+        for origin, names in (("https://github.com/cartwmic/repo.git", key), ("https://github.com/someone/repo.git", {}), ("https://github.com/someone/repo.git", other), ("https://github.com/someone/repo.git", {**key, "B": "op://a/b/c"})):
             T.git(self.repo, "config", "remote.origin.url", origin)
             done = self.kgate("--profile", self.outside(names), "--", "true")
             self.assertEqual(done.returncode, 69, done.stdout)
             self.assertIn("is for a helper that builds", self.records()[-1]["reason"])
 
+    def test_nothing_of_it_is_in_the_work_computers_kgate(self):
+        self.assertNotRegex(T.render_script("axon-work-computer"), r"(?i)builder")
+
     def test_the_environment_neither_gives_nor_takes_the_class(self):
         T.git(self.repo, "config", "--unset", "remote.origin.url")
-        for args, wanted in (((), "kgate-builder"), (("--profile", self.outside(["A"])), "kgate-first")):
+        for args, wanted in (((), "kgate-builder"), (("--profile", self.outside(K.BUILDER_SECRETS)), "kgate-first")):
             done = self.kgate(*args, "--", "true", env={"KGATE_PRIORITY_CLASS": wanted})
             self.assertEqual(done.returncode, 69, done.stdout)
             self.assertIn("cannot give or take the class", self.records()[-1]["reason"])

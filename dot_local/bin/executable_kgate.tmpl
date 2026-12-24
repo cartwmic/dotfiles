@@ -34,7 +34,7 @@ Contract
   files_in_memory (homelab, optional size, default 3Gi for each 4 CPUs booked: one memory-backed space holds the work tree, the shared git folder, /tmp (TMPDIR) and /var/tmp, so the job's files are not written to the node's disk; its size is added to the pod's memory request and limit. A job that fills it is 69 and names it. scratch_tmpfs and tmp_tmpfs then do nothing),
   files_on_disk (homelab, optional: the reason this job's files cannot be in memory; they are then on the node's disk, and scratch_tmpfs and tmp_tmpfs count again),
   shm (optional size, default 256Mi: /dev/shm is memory-backed at that size, not the container's 64 MiB; unlike the two above, its size is added to the pod's memory request and limit),
-  priority_class (homelab, optional: kgate, kgate-first or kgate-main, and kgate-builder for `cluster-builder`; env KGATE_PRIORITY_CLASS overrides it), the exact tool
+  priority_class (homelab, optional: kgate, kgate-first or kgate-main{{ if eq .profile "personal" }}, and kgate-builder for `cluster-builder`{{ end }}; env KGATE_PRIORITY_CLASS overrides it), the exact tool
   versions the gate needs, 1Password references for its secrets. The pod checks the versions before CMD; a mismatch
   fails the job with the tool, expected and found.
   services = ["docker"] (homelab, opt-in) with a [docker] table (image pinned by digest, cpu, cpu_limit, memory, memory_limit,
@@ -135,9 +135,14 @@ PRIORITY_CLASS = "kgate"
 # A profile may ask for `kgate-first` (homelab `k8s/kgate/priorityclass-first.yaml`, value -50, preemptionPolicy Never): the scheduler places the pod ahead of waiting `kgate` pods.
 # It never evicts a running job. Opt-in per profile (coordinator decision #2874); the default stays PRIORITY_CLASS.
 # `kgate-main` (homelab#440, value -40, preemptionPolicy Never) sits ahead of both: the coordinator's main run asks for it with KGATE_PRIORITY_CLASS (decision #3034).
+PRIORITY_CLASSES = (PRIORITY_CLASS, "kgate-first", "kgate-main")
+{{- if eq .profile "personal" }}
 # `kgate-builder` is for a helper that builds (docs/cluster-builder.md): the homelab's quota of the same name counts these jobs, and check_unknown says what they are.
 BUILDER_CLASS = "kgate-builder"
-PRIORITY_CLASSES = (PRIORITY_CLASS, "kgate-first", "kgate-main", BUILDER_CLASS)
+BUILDER_SECRETS = {"ANTHROPIC_API_KEY": "op://developer/CLIProxyAPI hub/kgate-builder"}   # the only secret such a job may have
+BUILDER_LABEL = {"kgate-code": "builder"}   # the homelab's network rule for it (k8s/kgate): the internet and the model proxy
+PRIORITY_CLASSES += (BUILDER_CLASS,)
+{{- end }}
 # What a kgate pod's own scheduling rules accept (pod_manifests and node_reason share these, so they cannot drift): arch amd64, and a
 # toleration for the homelab's optional taint only.
 POD_ARCH = "amd64"
@@ -155,7 +160,6 @@ STANDARD = None   # a repository needs its own kgate.toml, and nobody asks whose
 {{- end }}
 OWN_ACCOUNTS = (("github.com", "cartwmic"), ("gitea.internal.cartwmic.com", "cartwmic"))   # every other repository is unknown code
 UNKNOWN_LABEL = {"kgate-code": "unknown"}   # the homelab's network rule (k8s/kgate) selects on it: internet only
-BUILDER_LABEL = {"kgate-code": "builder"}   # ... and its rule for a helper that builds: the internet and the model proxy
 RULE_WAIT_S, RULE_TRY_S = 10, 1   # the rule may reach a new pod a moment after its start; how long one try waits for an answer
 # Languages: mise fetches them at the start of the job. The version and checksum of mise are those of scripts/ci-tool-pins.txt, so there is one place to change them.
 {{- $mise := splitList " " (regexReplaceAll " +" (regexFind "(?m)^mise +[^ ]+ +linux-amd64 .*$" (include "scripts/ci-tool-pins.txt")) " ") }}
@@ -203,7 +207,7 @@ DOCKER_SETTLE_S, DOCKER_SETTLE_POLL_S = 5, 1   # after a CMD that failed, how lo
 DOCKER_SETTLE_CLOCK = time
 # A quota that counts only some pods: its name -> the PriorityClass it counts. A job refused by one holds back only the jobs it counts (queued_behind); any other quota counts every pod.
 # The homelab repo's `k8s/kgate/resource-quota-docker.yaml` is the other end; its test (`k8s/kgate/test_kgate_quota.py`) pins the same name and scope. If the two drift, a Docker ticket holds back everyone, as before.
-SCOPED_QUOTAS = {DOCKER_CLASS: DOCKER_CLASS, BUILDER_CLASS: BUILDER_CLASS}
+SCOPED_QUOTAS = {DOCKER_CLASS: DOCKER_CLASS{{ if eq .profile "personal" }}, BUILDER_CLASS: BUILDER_CLASS{{ end }}}
 # A sidecar's own peak memory, read inside it after CMD ends: /sys/fs/cgroup is the sidecar's own cgroup, so its memory.peak counts everything in it (for dind, every container the job ran: see
 # DOCKER_SIDECAR_COMMAND). $1 is the cgroup mount, for the tests.
 SIDECAR_PEAK_SH = 'root=${1:-/sys/fs/cgroup}; cat "$root/memory.peak" 2>/dev/null || cat "$root/memory.current" 2>/dev/null'
@@ -255,7 +259,7 @@ NOT_SCHEDULED = 75  # EX_TEMPFAIL: the homelab pod stayed Unschedulable for the 
 WAIT_S = 3600   # how long a job waits for its turn (--wait)
 SCHED_WAIT_S = 1800  # default scheduling deadline (--sched-wait, KGATE_SCHED_WAIT)
 # The PriorityClass values (the homelab repo's k8s/kgate/priorityclass*.yaml), for a pod whose spec has no resolved `priority` yet and for this job's own pod.
-PRIORITY_VALUES = {"kgate": -100, DOCKER_CLASS: -100, BUILDER_CLASS: -100, "kgate-first": -50, "kgate-main": -40}
+PRIORITY_VALUES = {"kgate": -100, DOCKER_CLASS: -100, {{ if eq .profile "personal" }}BUILDER_CLASS: -100, {{ end }}"kgate-first": -50, "kgate-main": -40}
 QUEUE_POLL_S = 3      # a queued job looks at the local queue (and, when it is first in line, at the cluster) this often
 QUEUE_LOCAL_POLL_S = 0.3   # while only another client on this machine is ahead (a local file read, no cluster call)
 QUEUE_QUIET_S = 5     # a wait on a neighbour's placement is not reported until it lasts this long; a full cluster is reported at once
@@ -2800,8 +2804,12 @@ class Job:
             self.rec["standard"] = True
         if STANDARD:
             self.rec["code"] = "unknown" if self.unknown else "own"
+        self.code_label = UNKNOWN_LABEL if self.unknown else None
+{{- if eq .profile "personal" }}
         self.builder = prof["priority_class"] == BUILDER_CLASS
-        self.code_label = (BUILDER_LABEL if self.builder else UNKNOWN_LABEL) if self.unknown else None
+        if self.builder:
+            self.code_label = BUILDER_LABEL
+{{- end }}
         try:
             self.choose_languages(o.image or prof["image"])
         finally:   # also before a refusal
@@ -2840,8 +2848,10 @@ class Job:
             check_priority_class(env_class, prof["cluster"], "KGATE_PRIORITY_CLASS")
             if prof["docker"]:
                 raise docker_class_refused("KGATE_PRIORITY_CLASS")
+{{- if eq .profile "personal" }}
             if BUILDER_CLASS in (env_class, prof["priority_class"]):   # the class decides the network rule and the secret
                 raise Unavailable("KGATE_PRIORITY_CLASS cannot give or take the class %s: only a settings file names it" % BUILDER_CLASS)
+{{- end }}
             prof["priority_class"] = env_class
         if prof["docker"]:
             prof["priority_class"] = DOCKER_CLASS
@@ -2905,18 +2915,21 @@ class Job:
         if unread:
             said = ["its kgate.toml is not read, standard set-up"]
         if self.unknown:
-            said.append("a helper's copy: internet and model proxy only, empty home and cache, one secret" if self.builder else
-                        "unknown repository (its origin address is missing or not under your own name): internet only, empty home and cache, no secrets")
+            said.append({{ if eq .profile "personal" }}"a helper's copy: internet and model proxy only, empty home and cache, one secret" if self.builder else
+                        {{ end }}"unknown repository (its origin address is missing or not under your own name): internet only, empty home and cache, no secrets")
         if self.fetches:
             said.insert(1, "fetches " + ", ".join(self.fetches))
         if said:
             self.note("; ".join(said))
 
     def check_unknown(self, prof):
-        """Refuse what an unknown repository does not get. A helper that builds is one with the class BUILDER_CLASS: it gets one secret, its key for the model proxy, and its rule opens that proxy."""
-        if self.builder and not (self.unknown and len(prof["secrets"]) == 1):
-            raise Unavailable("the class %s is for a helper that builds: a copy without an origin address, with one secret. `cluster-builder start BRIEF` makes such a job" % BUILDER_CLASS)
-        if self.unknown and (prof["secrets"] and not self.builder or prof["docker"] or prof["cluster"] != "homelab"):
+        """Refuse what an unknown repository does not get."""
+{{- if eq .profile "personal" }}
+        # A helper that builds has the class BUILDER_CLASS: it gets its key for the model proxy, and its rule opens that proxy.
+        if self.builder and not (self.unknown and prof["secrets"] == BUILDER_SECRETS):
+            raise Unavailable("the class %s is for a helper that builds: a copy without an origin address, with the helpers' own key as its one secret. `cluster-builder start BRIEF` makes such a job" % BUILDER_CLASS)
+{{- end }}
+        if self.unknown and (prof["secrets"]{{ if eq .profile "personal" }} and not self.builder{{ end }} or prof["docker"] or prof["cluster"] != "homelab"):
             what = "secrets" if prof["secrets"] else "Docker" if prof["docker"] else "another cluster"
             raise Unavailable("an unknown repository does not get %s. Without a settings file it runs: %s" % (what, self.without_profile()))
 
@@ -3029,7 +3042,7 @@ class Job:
             rules = []
         if not any(r.get("podSelector") == {"matchLabels": self.code_label} and "Egress" in r.get("policyTypes", ()) for r in rules):
             raise Unavailable("the network rule for %s was not found on the cluster, so no pod was made. The rule is k8s/kgate in the homelab repository; "
-                              "with it this works as you typed it: %s" % ("helpers that build" if self.builder else "unknown code", self.again()))
+                              "with it this works as you typed it: %s" % ({{ if eq .profile "personal" }}"helpers that build" if self.builder else {{ end }}"unknown code", self.again()))
 
     def check_nodes(self):
         """Homelab: refuse a job no machine can take before its pod is made. A pod that matches no node is never scheduled: it sits Pending, holds its CPU in the quota and
