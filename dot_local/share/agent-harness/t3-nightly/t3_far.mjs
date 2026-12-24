@@ -13,7 +13,7 @@ import { DatabaseSync } from 'node:sqlite';
 
 const RIGHT = 'environment:maintain'; // the smallest that can update T3
 const MINUTE = Number(process.env.T3_FAR_MINUTE_MS ?? 60_000);
-const OP_MS = Number(process.env.T3_FAR_OP_MS ?? 20_000); // the job gives a look a minute in all, and 1Password's own reason has to come through
+const OP_MS = Number(process.env.T3_FAR_OP_MS ?? (process.argv[2] === 'pair' ? 60_000 : 20_000)); // the job gives a look a minute in all, and 1Password's own reason has to come through
 const PING_MS = Number(process.env.T3_FAR_PING_MS ?? 20_000); // a download is quiet for minutes, and Cloudflare ends a quiet link
 const NAME = { 'User-Agent': 't3-nightly' }; // and turns away a client without a name
 const TOKEN = 'urn:ietf:params:oauth:token-type:access_token';
@@ -39,7 +39,9 @@ function link(column, value) {
   const rows = database.prepare(`SELECT environment_id AS environment, urls_json AS urls FROM peer_environment_links WHERE ${column} = ?`).all(value);
   database.close();
   if (rows.length !== 1) throw new Error(`T3 here has ${rows.length} links to that machine, and one is needed`);
-  return { environment: rows[0].environment, urls: JSON.parse(rows[0].urls).filter((url) => url.startsWith('https://')).map((url) => url.replace(/\/$/, '')) };
+  const urls = JSON.parse(rows[0].urls).filter((url) => url.startsWith('https://'));
+  if (!urls.length) throw new Error('the link here has no internet address; make the link again');
+  return { environment: rows[0].environment, urls: urls.map((url) => url.replace(/\/$/, '')) };
 }
 
 async function web(url, headers = {}, form) {
@@ -140,7 +142,11 @@ async function pair(item, name, file) {
   const field = (label, type, value) => ({ id: label, label, type, value });
   const fields = [field('environment', 'STRING', machine.environment), field('key', 'CONCEALED', key), field('token', 'CONCEALED', given.access_token)];
   op(['create', '-', '--format', 'json'], JSON.stringify({ title: item, category: 'SECURE_NOTE', fields }));
-  if (old) op(['delete', old]);
+  try {
+    if (old) op(['delete', old]);
+  } catch (error) {
+    throw new Error(`The new login is stored, but the old item ${old} is still there. Delete it by hand, or the job cannot tell the two apart. ${error.message}`);
+  }
   return 'stored';
 }
 

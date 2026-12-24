@@ -8,7 +8,7 @@ For each machine:
 2. **T3.** It sends the request of T3's own Update button, once, and waits until T3 answers on the new version and its own record says `committed`. T3 makes a copy first and goes back by itself when the new version does not start. After 30 minutes the job reports and leaves T3 alone. A machine that has the newest build already skips this step.
 3. **The agent programs.** T3 updates each installation where it can. `mise upgrade` does it for the ones T3 cannot update. A program that agents are using waits for the next night: T3 says so for its programs, and for the others the job looks whether a process runs from their folder. A program that fails is told and does not stop the night.
 
-The first failure stops the night, and the Coordinator's thread gets one message. It also gets one when the same machine was skipped five nights in a row, for whatever reason, and again after five more: then the hour of the timer may be wrong. The job never puts an old copy back. Going back after an update costs the chats since the last backup.
+The first failure stops the night, and the Coordinator's thread gets one message. The job never puts an old copy back. Going back after an update costs the chats since the last backup.
 
 ## Switch it off
 
@@ -32,7 +32,7 @@ Put a row in `~/.config/agent-harness/t3-nightly.json` (source `dot_config/priva
 
 The work computer runs T3 as a desktop app, and the job reaches it over the internet address of the link that this computer's T3 has to it. The job goes there last. It asks the app to download the build, then to install it; the app opens again by itself. Done means that it answers on that build or a newer one.
 
-- **Asleep or offline:** a line `skipped` in the log and no message. A fault on this side, such as 1Password not answering, is a failure with a message.
+- **Asleep or offline:** a line `skipped` in the log and no message. When it did not answer five nights in a row, one message asks whether to change the hour of the timer, and another one after five more. Any other line for that machine starts the count again, also a night skipped for a backup. A fault on this side, such as 1Password not answering or a link without an internet address, is a failure with a message.
 - **T3 says no,** for example because the company switched updates off: one message with T3's reason, and nothing else is tried.
 - **Only T3:** the job does not update the agent programs there, and its login has no right to. T3's own switch does that, once it is turned on: Settings → Providers → Advanced → **Automatically update provider CLIs**. It is off by default.
 - **No copy of the chats:** T3 makes none before it updates a desktop app, and it cannot go back by itself.
@@ -43,7 +43,7 @@ The work computer runs T3 as a desktop app, and the job reaches it over the inte
 node ~/.local/share/agent-harness/t3-nightly/t3_far.mjs pair t3-nightly-work-computer "NAME OF THE LINK" FILE
 ```
 
-It prints `"stored"`, or why not. Then delete the file, set the machine's row to `on: true` and apply.
+It prints `"stored"`, or what went wrong. Then delete the file, set the machine's row to `on: true` and apply.
 
 **The login** lies in 1Password, vault `developer`, item `t3-nightly-work-computer`. Whoever can read that item can update T3 there, end processes that T3 started, and have T3 shrink its database, which can restart T3. It cannot read chats or files. It ends when the job has not used it for 30 days, which it does on nights with a new build. The message then says `T3 gave no login (401)`: pair again with the same command, which puts a new item in the place of the old one. To take it back at once, revoke `t3-nightly` on that machine under Settings → Sharing & access.
 

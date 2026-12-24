@@ -178,14 +178,14 @@ class Nights(Case):
         self.assertEqual((line["result"], line["why"], self.asked, self.told), ("skipped", "no whole copy on another machine: chats", [], []))
         self.assertEqual(self.slept, [])
 
-    def test_the_fifth_skipped_night_in_a_row_is_told_and_then_only_the_tenth(self):
+    def test_the_fifth_night_in_a_row_without_an_answer_is_told_and_then_only_the_tenth(self):
         told = []
-        for how in ["asleep"] * 4 + ["good"] + ["asleep"] * 11:
-            self.night({"work-computer": how})
+        for how in ["asleep"] * 4 + ["good"] + ["asleep"] * 4 + ["backup"] + ["asleep"] * 11 + ["backup"] * 6:   # a night left out for a backup is no sleep
+            self.night({"work-computer": how}, why=lambda asked, now: "a backup runs" if how == "backup" and asked == 4 else None)
             told.append(len(self.told))
             if self.told:
-                self.assertIn("work-computer was skipped %d nights in a row, this time because: it does not answer. Change the hour" % (5 * sum(told)), self.told[0])
-        self.assertEqual(told, [0] * 9 + [1] + [0] * 4 + [1, 0])
+                self.assertIn("work-computer did not answer %d nights in a row. Change the hour" % (5 * sum(told)), self.told[0])
+        self.assertEqual(told, [0] * 14 + [1] + [0] * 4 + [1] + [0] * 7)
 
     def test_the_checks_are_made_again_before_each_machine(self):
         lines = self.night(why=lambda asked, now: "a backup runs" if asked == 2 else None)
@@ -540,7 +540,7 @@ case "$1 $2" in
   "item get") set -- "$3" *.item; [ -e "$2" ] || { echo "[ERROR] \\"$1\\" isn't an item in the \\"developer\\" vault." >&2; exit 1; }
     [ $# = 2 ] || { echo "[ERROR] More than one item matches \\"$1\\"." >&2; exit 1; }; cat "$2" ;;
   "item create") id=id$(grep -c "^item create" "$HOME/op.calls"); sed "s/^{/{\\"id\\": \\"$id\\",/" > $id.item ;;
-  "item delete") rm "$3.item" ;;
+  "item delete") [ ! -e locked ] || { echo "[ERROR] not allowed" >&2; exit 1; }; rm "$3.item" ;;
 esac
 """ % self.vault)
         self.code = self.vault / "code"
@@ -637,6 +637,11 @@ esac
 
     def test_a_fault_on_this_side_never_looks_like_a_computer_that_sleeps(self):
         self.assertEqual(self.pair(), "stored")
+        with contextlib.closing(sqlite3.connect(self.links)) as database:
+            database.execute("UPDATE peer_environment_links SET urls_json = ?", (json.dumps(["http://192.0.2.1:3773"]),))
+            database.commit()
+        line = self.night()
+        self.assertEqual((line["result"], line["why"], len(self.told)), ("failed", "the link here has no internet address; make the link again", 1))
         op = self.home / ".local/share/op-shim/op"
         for script, why, limit in (("echo '[ERROR] not signed in' >&2; exit 1", "1Password: [ERROR] not signed in", "20000"), ("exec tail -f /dev/null", "1Password: no answer", "500")):
             os.environ["T3_FAR_OP_MS"] = limit
@@ -660,6 +665,10 @@ esac
         self.assertEqual(self.night("ready", "installs")["result"], "done")
         self.assertEqual([call for call in (self.home / "op.calls").read_text().splitlines() if " get " not in call],
                          ["item create - --format json --vault developer"] * 2 + ["item delete id1 --vault developer"])
+        self.app.key = None
+        (self.vault / "locked").touch()
+        self.assertEqual(self.pair()["failed"], "The new login is stored, but the old item id2 is still there. Delete it by hand, or the job cannot tell the two apart. 1Password: [ERROR] not allowed")
+        self.assertEqual(sorted(path.name for path in self.vault.glob("*.item")), ["id2.item", "id3.item"])
 
     def test_a_pairing_that_cannot_work_says_why_and_stores_nothing(self):
         wrong = self.vault / "wrong"
