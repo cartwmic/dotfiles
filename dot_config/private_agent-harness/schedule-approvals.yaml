@@ -79,12 +79,12 @@ schedules:
     notes: "Review-gaps disposition every third day (skipped within 3 days of a completed run), read-only."
   steward-obligations:
     kind: t3-workflow
-    schedule: "daily 04:00"
+    schedule: "every 8 hours (daily 04:00, 12:00, 20:00 America/Los_Angeles)"
     enabled: true
     hosts: [omarchy]
     approved_by: michael
-    approved_at: "2026-12-08"
-    notes: "Daily audit of dropped asks: reads the owner's messages in any thread, the answers to them and his shartifacts comments; PRs, Plane and the machines are read only to check whether a thing was done. A few Haiku helpers, lead-seat judge, unvouched findings to the Coordinator. Model-free skip when the owner wrote nothing and nothing is due."
+    approved_at: "2026-12-24"
+    notes: "Audit of dropped asks, asked for every 8 hours and with no cost limit on 2026-12-24 (once a day from 2026-12-08): reads the owner's messages in any thread, the answers to them and his shartifacts comments; PRs, Plane and the machines are read only to check whether a thing was done. A few Haiku helpers, lead-seat judge, unvouched findings to the Coordinator. Model-free skip when the owner wrote nothing and nothing is due."
   link-renew-daily:
     kind: t3-workflow
     schedule: "daily 05:15"
@@ -127,12 +127,12 @@ schedules:
     notes: "Hourly tick of the NAS backup (mac-backup.timer; `mac_backup.py run` backs up only when today's 03:00 run has not succeeded; no model call; docs/mac-backup.md). Michael approved on 2026-12-06 (ask 11, answer a)."
   mac-backup-restore-check:
     kind: systemd-user-timer
-    schedule: "monthly, 1st at 04:00"
+    schedule: "monthly, 1st at 06:30"
     enabled: true
     hosts: [omarchy]
     approved_by: michael
     approved_at: "2026-12-06"
-    notes: "Monthly restore check of the NAS backup (mac-backup-restore-check.timer; restores a random sample and compares it with the live files; no model call; docs/mac-backup.md). Michael approved on 2026-12-06 (ask 11, answer a)."
+    notes: "Monthly restore check of the NAS backup (mac-backup-restore-check.timer; restores a random sample and compares it with the live files, then brings every saved database back, one at a time, checks that it opens and is whole, and deletes that copy; no model call; cartwmic-homelab-v2 docs/mac-backup.md). Michael approved on 2026-12-06 (ask 11, answer a)."
   agent-events:
     kind: systemd-user-timer
     schedule: "every 2 minutes"
@@ -159,7 +159,7 @@ schedules:
     notes: "Ten-minute look at the files of the safety checks (check-files.timer; hooks/check_files_watch.py; no model call). `enabled: false` stops the timer at the next apply."
   t3-nightly:
     kind: systemd-user-timer
-    schedule: "daily 13:06 UTC"
+    schedule: "daily 13:30 UTC"
     enabled: true
     hosts: [omarchy]
     approved_by: michael
@@ -196,7 +196,7 @@ schedules:
     hosts: [homelab-cluster]
     approved_by: "michael (Syncthing plan, cartwmic-homelab-v2 issue #881)"
     approved_at: "2026-12-06"
-    notes: "Read-only watch CronJob in namespace seedbox-watch (cartwmic-homelab-v2 k8s/seedbox-watch): Syncthing link down over 1h, folder errors and missing .stfolder on both sides, completed downloads unimported over 7 days; posts to Alertmanager. Changes nothing. No model call."
+    notes: "Watch CronJob in namespace seedbox-watch (cartwmic-homelab-v2 k8s/seedbox-watch): Syncthing link down over 1h, folder errors and missing .stfolder on both sides, completed downloads unimported over 7 days; posts to Alertmanager. One step changes something: an e-book that Readarr imported in the last 48 hours under another title than the one asked for is moved to the asked title, through Readarr, when the title is clear, and a book which that import had replaced is put back from the recycle folder; it deletes nothing (approved by Michael on 2026-12-24). No model call."
   budget-steward-daily-pass:
     kind: t3-task
     schedule: "daily 06:00 (America/Los_Angeles)"

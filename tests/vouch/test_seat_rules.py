@@ -44,8 +44,16 @@ class SeatRules(unittest.TestCase):
         self.need("lead", SIGN_OFF + ("closeout", "only the owner can waive (`vouch --help`)"))
         self.need("coordinator", ("Follow `lead.md` for", "sign-off"))
 
+    def test_a_plan_the_owner_wants_checked_is_read_once_and_goes_out_as_a_draft(self):
+        self.need("lead", ("without a `vouch` check", "Only when he asks for a plan to be checked, run `vouch` on it once and repair what you agree with; a run that a reviewer did not finish does not count.",
+                           "Then publish the draft with every finding you did not repair listed on the page. There is no second reading."))
+        self.need("reviewer", ("Of a plan, ask first whether it gives the owner what they asked for, then whether there is a simpler way, then what could lose data or break something.",))
+
+    def test_a_page_is_repaired_by_cutting(self):
+        self.need("lead", ("Repair a page by cutting or correcting the sentence; add one only if the reader needs something that is missing.",))
+
     def test_reviewer_knows_how_to_be_a_vouch_reader(self):
-        self.need("reviewer", ("vouch", "never the writer", "file-sha256", "`hidden-risk`", "`misleads`", "`note`"))
+        self.need("reviewer", ("everything you can find in this one reading", "vouch", "never the writer", "file-sha256", "`hidden-risk`", "`misleads`", "`note`"))
 
     def test_main_keeps_its_model_its_plain_english_and_its_bounds(self):
         self.need("main", ("`seat-models get main`", "plain English", "without inferring missing permission"))
@@ -151,7 +159,8 @@ class SeatRules(unittest.TestCase):
         self.need("lead", ("If told a run is paused, resume it, cancel it, or say in one line why neither.",))
 
     def test_a_lead_carries_the_single_decision_answer_trust_rule(self):
-        self.need("lead", ("(answered by Main)", "`T3 Code client`", "REASON MISSING", "NOT A LISTED CHOICE", "is no answer: tell Main briefly and ask again"))
+        self.need("lead", ("(answered by Main)", "`T3 Code client`", "REASON MISSING", "NOT A LISTED CHOICE", "is no answer: tell the Coordinator and ask again",
+                           "Never write to Main: reports, results and card numbers go only to the Coordinator."))
         self.assertNotIn("REASON MISSING", rules("coordinator"), "coordinator.md points to lead.md instead of duplicating the trust paragraph")
 
     def test_the_coordinator_looks_once_a_day_for_requests_that_got_lost(self):

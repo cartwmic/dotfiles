@@ -653,6 +653,14 @@ class WrapperApi(Decisions):
         clean = ["api", self.EP, "-f", "body=" + CLEAN]
         self.assertRan(self.gh(*clean, cwd=self.other_cwd), *clean)
 
+    def test_a_rare_form_of_a_command_is_stopped_before_gh_runs(self):
+        rare = "https://API.GitHub.com:443/" + self.EP
+        self.assertBlocked(self.gh("api", rare, "-f", "body=" + PLANTED, cwd=self.other_cwd), "field 1:1: term 1")
+        self.reset()
+        self.assertBlocked(self.gh("api", "repos/%s/:repo/issues/1/comments" % GUARDED.split("/")[0], "-f", "body=" + PLANTED, cwd=self.other_cwd), "write the address as")
+        clean = ["api", rare, "-f", "body=" + CLEAN]
+        self.assertRan(self.gh(*clean, cwd=self.other_cwd), *clean)
+
     def test_every_field_flag_and_form_is_gathered(self):
         cases = [["-f", "body=" + PLANTED], ["-F", "body=" + PLANTED], ["--raw-field", "body=" + PLANTED], ["--field", "body=" + PLANTED],
                  ["--field=body=" + PLANTED], ["-fbody=" + PLANTED], ["-X", "POST", "-f", "body=" + PLANTED], ["-XPATCH", "-f", "body=" + PLANTED],
