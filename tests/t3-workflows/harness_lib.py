@@ -54,7 +54,7 @@ LOOKBACK_JOBS = {
 # stewards pinned to omarchy (the T3 database, the session records and the logs are there), not to agent-host: a scenario starts them with runHome or under STEWARD_HOSTNAME=omarchy
 OMARCHY_STEWARDS = {"steward-obligations": {"kind": "daily", "t": "04:00"}, **LOOKBACK_JOBS}
 EXPECTED_SCHEDULED = (*EXPECTED_STEWARDS, *OMARCHY_STEWARDS, *LINK_RENEW, "watchdog-hourly", "coordinator-clear")   # coordinator-clear: S5, every 12 hours, omarchy only (ask 1515, 2026-12-09)
-EXPECTED_USER_TIMERS = ("qmd-refresh", "plane-sync", "mac-backup", "mac-backup-restore-check", "agent-events", "main-audit", "check-files")   # approved schedules that are systemd user timers on omarchy (kind systemd-user-timer), not T3 workflows (no model runs)
+EXPECTED_USER_TIMERS = ("qmd-refresh", "plane-sync", "mac-backup", "mac-backup-restore-check", "agent-events", "main-audit", "check-files", "t3-nightly")   # approved schedules that are systemd user timers on omarchy (kind systemd-user-timer), not T3 workflows (no model runs)
 EXPECTED_SYSTEM_TIMERS = ("pve-pool01-replicate",)   # approved schedules that are system timers on another host (kind systemd-timer)
 EXPECTED_SYSTEMD_TIMERS = (*EXPECTED_USER_TIMERS, *EXPECTED_SYSTEM_TIMERS)
 EXPECTED_K8S_CRONJOBS = ("seedbox-sweeper", "syncthing-watch", "homelab-steward-renovate")   # approved schedules that are CronJobs in the homelab cluster (cartwmic-homelab-v2 k8s/seedbox-watch; no model runs)
@@ -3318,17 +3318,19 @@ for (const [what, patch, reason] of [['settled', { payload: { settledAt: new Dat
   same([logRows().filter((r) => r.action === 'watchdog-scan-proof').pop().quietToJudge, qCallList().length], [0, 1], 'replay: the second run has 0 new to judge and makes no call');
 }
 // An old journal: a `scan-recent-logs` result saved before the change decodes against the schema the code registered; the harness guard proves the decode can fail.
+// T3 drops a saved field the schema no longer names (it refuses one only in an agent's reply, which is what decodeReply models), so `saved` drops them first.
 {
   const schema = stepReturns['scan-recent-logs'];
   if (!schema) fail('quiet: the harness did not record scan-recent-logs returns');
   const old = { enabled: true, errorsLastHour: 0, workflowFailures: 0, crashedRuns: 0, notifyFailures: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, incompleteApprovals: 0, candidateCount: 0, details: '' };
-  decodeReply(schema, old, 'old journal');
+  const saved = (row) => Object.fromEntries(Object.entries(row).filter(([key]) => Object.hasOwn(schema, key)));
+  same(Object.keys(decodeReply(schema, saved(old), 'old journal')), ['enabled', 'errorsLastHour', 'candidateCount', 'details'], 'old journal: what the workflow gets of it');
   let threw = false;
-  try { decodeReply(schema, { ...old, details: undefined }, 'bad'); } catch { threw = true; }
+  try { decodeReply(schema, { ...saved(old), details: undefined }, 'bad'); } catch { threw = true; }
   same(threw, true, 'harness guard: decodeReply rejects a missing required key');
-  decodeReply(schema, { ...old, quietItems: [{ threadId: 'a', msgId: 'b', step: 60, quietMinutes: 61 }] }, 'new');
+  decodeReply(schema, { ...saved(old), quietItems: [{ threadId: 'a', msgId: 'b', step: 60, quietMinutes: 61 }] }, 'new');
   threw = false;
-  try { decodeReply(schema, { ...old, quietItems: [{ threadId: 'a' }] }, 'bad2'); } catch { threw = true; }
+  try { decodeReply(schema, { ...saved(old), quietItems: [{ threadId: 'a' }] }, 'bad2'); } catch { threw = true; }
   same(threw, true, 'harness guard: a present optional key is still checked');
 }
 

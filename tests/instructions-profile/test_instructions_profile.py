@@ -27,7 +27,8 @@ TEMPLATES = {
 }
 WORK = "Never merge or deploy without my explicit approval for that change."
 PERSONAL = "Merging and deploying approved work is yours to do: if checks pass and it keeps the product requirements, ship it and tell me after."
-T3_UPDATE = "Update T3 only with its Update button, never with `t3 update`."
+T3_UPDATE = ("Update T3 only with its Update button, never with `t3 update`. "
+             "One exception: the nightly job `t3-nightly` sends T3's own update requests itself.")
 SEAT_HEADING = "## Agent seats and models"
 SEAT_POINTER = "The seat models live in `~/.config/agent-harness/seat-models.json`."
 SEAT_ROWS = {

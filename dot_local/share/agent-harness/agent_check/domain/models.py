@@ -179,11 +179,7 @@ ALL_RULES: Dict[str, RuleSpec] = {
 }
 
 
-# `agent-check triage` (F1.3): the watchdog hands over what its deterministic scan found, and the decision model says how bad it is.
-# The decision model answers yes/no questions only, so severity and action come from a few of them. Triage is not a rule: it has no mode,
-# so `agent-check mode all off` never switches it off, and it fails closed (no verdict, non-zero exit) instead of letting anything through.
-TRIAGE_SEVERITIES: Tuple[str, ...] = ("info", "warn", "critical")
-TRIAGE_ACTIONS: Tuple[str, ...] = ("ack", "investigate", "disable-all", "upgrade-model")
+# The questions of the retired `agent-check triage`. Only the unused role in the routing file still names them (OPTIONAL_ROLES in routing.py).
 TRIAGE_Q_CRITICAL = (
     "Do these watchdog signals show a fault that is still actively breaking agent work "
     "and needs action now?"
@@ -194,97 +190,6 @@ TRIAGE_Q_MODEL = (
     "unavailable, rather than by workflows, infrastructure or the T3 server?"
 )
 TRIAGE_Q_CHECKS = "Would switching off all agent checks stop the harm these watchdog signals describe?"
-
-
-@dataclass(frozen=True)
-class WatchdogCandidates:
-    """What the watchdog's deterministic scan found in its latest scan (every 10 minutes; agent-check errors are counted over the last hour)."""
-
-    agent_check_errors: int
-    workflow_failures: int
-    crashed_runs: int
-    trace_errors: int
-    details: Tuple[str, ...]
-    # Added with the plane-sync, link-expiry and missed-wake checks. Optional in the input (an older watchdog omits them): absent means 0.
-    plane_sync_failures: int = 0
-    plane_sync_stale: int = 0
-    links_expiring: int = 0
-    missed_wakes: int = 0
-    # Added with the stalled-thread, orphaned-subagent and Kubernetes-steward checks. Optional in the input: absent means 0.
-    stalled_threads: int = 0
-    orphan_subagents: int = 0
-    steward_faults: int = 0
-    # Added with the workflow churn check (a vouch target that keeps ending without converging). Optional in the input: absent means 0.
-    churn_alerts: int = 0
-    # Added with the thread check's failed reads (a read that failed twice in a row; not a stalled thread). Optional in the input: absent means 0.
-    thread_check_failures: int = 0
-
-
-@dataclass(frozen=True)
-class TriageResult:
-    severity: str
-    summary: str
-    recommended_action: str
-
-
-def parse_candidates(obj: object) -> WatchdogCandidates:
-    """Parse the watchdog's JSON summary (already decoded). Anything malformed is a ValueError: triage never guesses."""
-    if not isinstance(obj, dict):
-        raise ValueError("triage: input must be a JSON object")
-    counts = {}
-    for key in ("agentCheckErrors", "workflowFailures", "crashedRuns", "traceErrors"):
-        val = obj.get(key)
-        if not isinstance(val, int) or isinstance(val, bool) or val < 0:
-            raise ValueError(f"triage: {key} must be a non-negative integer")
-        counts[key] = val
-    for key in ("planeSyncFailures", "planeSyncStale", "linksExpiring", "missedWakes", "stalledThreads", "threadCheckFailures", "orphanSubagents", "stewardFaults", "churnAlerts"):
-        val = obj.get(key, 0)
-        if not isinstance(val, int) or isinstance(val, bool) or val < 0:
-            raise ValueError(f"triage: {key} must be a non-negative integer")
-        counts[key] = val
-    details = obj.get("details", [])
-    if not isinstance(details, list) or not all(isinstance(d, str) for d in details):
-        raise ValueError("triage: details must be a list of strings")
-    return WatchdogCandidates(
-        agent_check_errors=counts["agentCheckErrors"],
-        workflow_failures=counts["workflowFailures"],
-        crashed_runs=counts["crashedRuns"],
-        trace_errors=counts["traceErrors"],
-        details=tuple(details),
-        plane_sync_failures=counts["planeSyncFailures"],
-        plane_sync_stale=counts["planeSyncStale"],
-        links_expiring=counts["linksExpiring"],
-        missed_wakes=counts["missedWakes"],
-        stalled_threads=counts["stalledThreads"],
-        orphan_subagents=counts["orphanSubagents"],
-        steward_faults=counts["stewardFaults"],
-        churn_alerts=counts["churnAlerts"],
-        thread_check_failures=counts["threadCheckFailures"],
-    )
-
-
-def summarize_candidates(c: WatchdogCandidates) -> str:
-    """One plain sentence built from the counts alone (mechanism, not judgment)."""
-    parts = [
-        f"{n} {label}"
-        for n, label in (
-            (c.agent_check_errors, "agent-check errors"),
-            (c.workflow_failures, "workflow failures"),
-            (c.crashed_runs, "paused or crashed runs"),
-            (c.trace_errors, "server trace errors"),
-            (c.plane_sync_failures, "plane-sync sources failing twice in a row"),
-            (c.plane_sync_stale, "stale plane-sync logs"),
-            (c.links_expiring, "T3 links within 5 days of expiry"),
-            (c.missed_wakes, "missed scheduled wakes"),
-            (c.stalled_threads, "stalled T3 threads"),
-            (c.thread_check_failures, "T3 thread check failures (the check could not read T3's state; not a stalled thread)"),
-            (c.orphan_subagents, "orphaned subagents"),
-            (c.steward_faults, "Kubernetes steward faults"),
-            (c.churn_alerts, "churning workflow targets"),
-        )
-        if n
-    ]
-    return (", ".join(parts) or "no signals") + " in the latest watchdog scan"
 
 
 # `agent-check quiet`: judge threads that ended their turn and have been quiet a while. The watchdog's collector picks the threads with SQL; this decides,

@@ -371,6 +371,8 @@ NEEDED_SCRIPTS = (
     ("98_check_files_systemd.sh", (            # starts the ten-minute look at the files of the safety checks
         ".local/share/agent-harness/hooks/check_files_watch.py", ".config/systemd/user/check-files.service", ".config/systemd/user/check-files.timer",
         ".config/agent-harness/schedule-approvals.yaml")),   # its row switches the look on and off
+    ("98_t3_nightly_systemd.sh", (             # the timer of the nightly T3 update
+        ".local/share/agent-harness/t3-nightly", ".config/systemd/user/t3-nightly.service", ".config/systemd/user/t3-nightly.timer", ".config/agent-harness/schedule-approvals.yaml")),
 )
 
 
