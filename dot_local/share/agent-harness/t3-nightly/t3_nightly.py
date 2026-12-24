@@ -125,7 +125,7 @@ def by_mise(tool):
     return {"result": "done", "after": subprocess.run(["mise", "current", tool], capture_output=True, text=True, timeout=60, cwd=HOME).stdout.strip()}
 
 
-def programs():
+def programs(sleep=time.sleep):
     """One row per installed program, not per account. T3's saved view says who can update it; whether there is something new, T3 and mise find out themselves."""
     accounts = json.loads((BASE / "userdata/settings.json").read_text()).get("providerInstances", {})
     for left in reversed(range(CHECKS)):   # after a start T3 saves a program first without its verdict, and adds that a little later
@@ -133,7 +133,7 @@ def programs():
         shown = [p for p in shown if p.get("enabled") and p.get("installed") and (p["instanceId"] in accounts or p["instanceId"] == p["driver"])]   # removed accounts leave their file there
         if not left or all(p.get("versionAdvisory") or p["driver"] in MISE for p in shown):
             break
-        time.sleep(3)
+        sleep(3)
     rows = {}
     for p in sorted(shown, key=lambda p: (p["instanceId"] != p["driver"], p["instanceId"])):
         verdict, name = p.get("versionAdvisory") or {}, p["driver"]
@@ -167,11 +167,14 @@ def number(version):
     return [int(n) for n in re.findall(r"\d+", version)]
 
 
-def bare(volumes, replicas, here):
-    """The volumes without a whole copy on a machine other than this computer: an update may cost the copy here."""
+def reason(jobs, volumes, replicas, here, backup):
+    """Why no machine may be updated now, or None: a backup runs, or a volume has no whole copy on a machine other than this computer, whose copy an update may cost."""
+    if backup or any(job["status"].get("active") for job in jobs):
+        return "a backup runs"
     whole = {r["spec"]["volumeName"] for r in replicas
              if r["spec"].get("nodeID") != here and r["status"].get("currentState") == "running" and r["spec"].get("healthyAt") and not r["spec"].get("failedAt")}
-    return [(v["status"].get("kubernetesStatus") or {}).get("pvcName") or v["metadata"]["name"] for v in volumes if v["metadata"]["name"] not in whole]
+    names = [(v["status"].get("kubernetesStatus") or {}).get("pvcName") or v["metadata"]["name"] for v in volumes if v["metadata"]["name"] not in whole]
+    return "no whole copy on another machine: " + ", ".join(names[:5]) if names or not volumes else None
 
 
 class World:
@@ -197,15 +200,11 @@ class World:
             return None
 
     def not_now(self):
-        """Why no machine may be updated now, or None."""
         try:
-            jobs, volumes, replicas = (json.loads(self.kubectl("-n", "longhorn-system", "get", kind, "-o", "json"))["items"] for kind in ("jobs", "volumes.longhorn.io", "replicas.longhorn.io"))
+            found = tuple(json.loads(self.kubectl("-n", "longhorn-system", "get", kind, "-o", "json"))["items"] for kind in ("jobs", "volumes.longhorn.io", "replicas.longhorn.io"))
         except (subprocess.TimeoutExpired, ValueError):
             return "the cluster does not answer"
-        if any(job["status"].get("active") for job in jobs) or run("systemctl", "--user", "is-active", "--quiet", "mac-backup.service").returncode == 0:
-            return "a backup runs"
-        names = bare(volumes, replicas, self.host)
-        return "no whole copy on another machine: " + ", ".join(names[:5]) if names or not volumes else None
+        return reason(*found, self.host, run("systemctl", "--user", "is-active", "--quiet", "mac-backup.service").returncode == 0)
 
     def newest(self):
         with urllib.request.urlopen("https://registry.npmjs.org/t3/nightly", timeout=30) as reply:
@@ -276,10 +275,10 @@ def log(line):
     print(json.dumps(line))
 
 
-def main(argv):
+def main(argv, world=None):
     if argv[:1] == ["there"]:
         return print(json.dumps({"look": look, "update": update, "programs": programs}[argv[1]](*argv[2:])))
-    world, config = World(), HOME / ".config/agent-harness"
+    world, config = world or World(), HOME / ".config/agent-harness"
     if not switched_on((config / "schedule-approvals.yaml").read_text(), world.host):
         return print("t3-nightly: off (its row in schedule-approvals.yaml)")
     LOGS.mkdir(parents=True, exist_ok=True)

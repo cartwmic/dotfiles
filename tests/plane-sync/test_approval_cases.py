@@ -41,12 +41,12 @@ class ShippedFileTest(unittest.TestCase):
         text = SHIPPED.read_text()
         names = re.findall(r"^  ([A-Za-z0-9_-]+):\s*$", text, re.M)
         self.assertGreaterEqual(len(names), 14)
-        # every row names who approved it and when, and every row is on except agent-events (retired 2026-12-22, docs/agent-kit-frozen.md).
+        # every row names who approved it and when, and every row is on except agent-events (retired 2026-12-22, docs/agent-kit-frozen.md) and t3-nightly (it waits for its first machine).
         for name in names:
             with self.subTest(entry=name):
                 entry = re.search(r"^  %s:\n((?:    .*\n|\n)*)" % re.escape(name), text, re.M).group(1)
                 host = re.search(r"hosts: \[([^\],]+)", entry).group(1).strip()
-                self.assertEqual(gate.approval(text, host, name), (False, "disabled") if name == "agent-events" else (True, "ok"))
+                self.assertEqual(gate.approval(text, host, name), (False, "disabled") if name in ("agent-events", "t3-nightly") else (True, "ok"))
                 entry_lines = entry.splitlines()
                 self.assertNotEqual(gate.entry_scalar(entry_lines, "approved_by"), "")
                 self.assertRegex(gate.entry_scalar(entry_lines, "approved_at"), gate.APPROVED_AT)

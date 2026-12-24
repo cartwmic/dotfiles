@@ -17,7 +17,6 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
-from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "dot_local/share/agent-harness/t3-nightly/t3_nightly.py"
@@ -31,10 +30,11 @@ class Case(unittest.TestCase):
     def setUp(self):
         self.home = Path(tempfile.mkdtemp(prefix="t3-nightly-"))
         self.addCleanup(shutil.rmtree, self.home, True)
-        with mock.patch.dict(os.environ, {"HOME": str(self.home), "XDG_STATE_HOME": "", "T3CODE_HOME": "", "T3CODE_PORT": "1"}):   # port 1: no mistake in a test reaches a real T3
-            spec = importlib.util.spec_from_file_location("t3_nightly", SCRIPT)
-            self.job = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(self.job)
+        spec = importlib.util.spec_from_file_location("t3_nightly", SCRIPT)
+        self.job = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.job)
+        self.job.HOME, self.job.BASE, self.job.LOGS = self.home, self.home / ".t3", self.home / ".local/state/agent-ops"
+        self.job.PORT = 1   # no mistake in a test reaches a real T3
         config = self.home / ".config/agent-harness"
         config.mkdir(parents=True)
         (config / "schedule-approvals.yaml").write_text(ROW)
@@ -82,8 +82,7 @@ class Nights(Case):
                     record["status"] = "rolled-back" if how == "goes back" else "committed"
                     case.versions[name] = OLD if how == "goes back" else NEW
                 return {"answers": None if record["status"] == "pending" else case.versions[name], **record}
-        with mock.patch.object(self.job, "World", World):
-            self.job.main([])
+        self.job.main([], World())
         log = self.home / ".local/state/agent-ops/t3-nightly.jsonl"
         return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
@@ -131,7 +130,7 @@ class Nights(Case):
     def test_nothing_is_sent_while_another_job_holds_the_lock_or_the_row_or_the_machine_is_off(self):
         lock = self.home / ".local/state/agent-ops/t3-nightly.lock"
         lock.parent.mkdir(parents=True)
-        with open(lock, "w") as other, mock.patch("time.sleep"):
+        with open(lock, "w") as other:
             fcntl.flock(other, fcntl.LOCK_EX)
             line, = self.night()
         self.assertEqual((line["result"], line["why"], self.asked), ("skipped", "another job holds t3-nightly.lock", []))
@@ -148,20 +147,18 @@ class Checks(Case):
     def test_a_backup_or_a_volume_with_its_only_whole_copy_here_says_no(self):
         def replica(node="other", **spec):
             return {"spec": {"volumeName": "v1", "nodeID": node, "healthyAt": "x", **spec}, "status": {"currentState": "running"}}
-        lists = {"jobs": [], "volumes.longhorn.io": [{"metadata": {"name": "v1"}, "status": {"kubernetesStatus": {"pvcName": "chats"}}}], "replicas.longhorn.io": [replica()]}
-        world, backup = self.job.World(), 3
-        world.host, world.kubectl = "here", lambda *args, **more: json.dumps({"items": lists[args[3]]})
-        with mock.patch.object(self.job, "run", lambda *args, **more: mock.Mock(returncode=backup)):
-            self.assertIsNone(world.not_now())
-            for replicas in ([replica("here")], [replica(failedAt="y")], [replica(healthyAt="")], []):
-                lists["replicas.longhorn.io"] = replicas
-                self.assertEqual(world.not_now(), "no whole copy on another machine: chats")
-            lists.update({"replicas.longhorn.io": [replica()], "jobs": [{"status": {"active": 1}}]})
-            self.assertEqual(world.not_now(), "a backup runs")
-            lists["jobs"], backup = [], 0
-            self.assertEqual(world.not_now(), "a backup runs")
-            world.kubectl = lambda *args, **more: ""
-            self.assertEqual(world.not_now(), "the cluster does not answer")
+        volumes, busy = [{"metadata": {"name": "v1"}, "status": {"kubernetesStatus": {"pvcName": "chats"}}}], [{"status": {"active": 1}}]
+        self.assertIsNone(self.job.reason([{"status": {}}], volumes, [replica()], "here", False))
+        for replicas in ([replica("here")], [replica(failedAt="y")], [replica(healthyAt="")], []):
+            self.assertEqual(self.job.reason([], volumes, replicas, "here", False), "no whole copy on another machine: chats")
+        self.assertIn("no whole copy", self.job.reason([], [], [], "here", False))   # a list without volumes is no yes
+        for jobs, backup in ((busy, False), ([], True)):
+            self.assertEqual(self.job.reason(jobs, volumes, [replica()], "here", backup), "a backup runs")
+
+    def test_a_cluster_that_does_not_answer_says_no(self):
+        world = self.job.World()
+        world.kubectl = lambda *args, **more: ""   # what it gives when no machine of the cluster can be reached
+        self.assertEqual(world.not_now(), "the cluster does not answer")
 
 
 class T3(http.server.BaseHTTPRequestHandler):
@@ -275,16 +272,16 @@ class Requests(Case):
 
     def test_after_a_start_it_waits_three_minutes_at_most_until_t3_has_said_who_can_update_a_program(self):
         shown = {"instanceId": "claudeAgent", "driver": "claudeAgent", "enabled": True, "installed": True}
-        for comes, result in ((2, "done"), (1000, "failed")):
+        for comes in (2, 1000):
             slept = []
 
             def sleep(seconds):
                 slept.append(seconds)
                 if len(slept) == comes:
-                    self.put(self.base / "caches/claudeAgent.json", json.dumps({**shown, "versionAdvisory": {"canUpdate": True}}))
+                    self.put(self.base / "caches/claudeAgent.json", json.dumps({**shown, "versionAdvisory": {"canUpdate": False}}))
             self.put(self.base / "caches/claudeAgent.json", json.dumps(shown))
-            with mock.patch("time.sleep", sleep), mock.patch.object(self.job, "by_t3", return_value={"result": "done"}):
-                self.assertEqual(([row["result"] for row in self.job.programs()], slept), ([result], [3] * min(comes, 59)))
+            row, = self.job.programs(sleep)
+            self.assertEqual((row["why"], slept), ("T3 cannot update it, and the job knows no other way", [3] * min(comes, 59)))
 
     def test_only_what_t3_cannot_update_goes_through_mise(self):
         rows = self.programs(("antigravity", "antigravity", {"canUpdate": False}), ("cursor", "cursor", None))
