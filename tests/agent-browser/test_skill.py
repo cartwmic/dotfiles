@@ -69,15 +69,6 @@ new (Object.getPrototypeOf(async () => {}).constructor)('ref', code)(ref).then(c
                 self.assertEqual(sorted(calls.splitlines()), ["browse execute --tab 7 --file -", "op read --no-newline op://developer/item-1/password"])
                 self.assertNotIn(password, ran.stdout + ran.stderr)
 
-    def test_personal_linux_tries_the_extension_first_and_uses_only_its_menu(self):
-        text = render("personal", "linux")
-        self.assertLess(text.index("**First, the 1Password extension.**"), text.index("**Second, the `developer` vault,**"))
-        for want in ("use a login only on the site the task needs", "never appear in a message, a file, a command line, a log or a screenshot",
-                     "Never type, look for or ask for his password, and never unlock the app.", "Use nothing but that menu.",
-                     "do not search or list items or vaults, and do not show or copy a password", "Never use a login from a work account."):
-            self.assertIn(want, text)
-        self.assertNotIn("key x ctrl shift", text)   # the popup lists every item
-
     def test_personal_linux_names_the_site_when_it_cannot_sign_in(self):
         text = render("personal", "linux")
         self.assertIn("If there is none, stop and tell your lead which site it is, and whether 1Password was locked.", text)

@@ -362,9 +362,6 @@ Library/LaunchAgents/local.heavy-gate-watchdog.plist
 .local/share/chromium-policies/**
 78_retire_agent_chrome.sh
 96_chromium_browse_policy_linux.sh
-# 1Password's extension in the same browser: the command and the script that runs it.
-.local/bin/browser-1password
-96_chromium_1password_linux.sh
 {{- end }}
 
 {{- if or (ne .chezmoi.os "linux") (not (stat (joinPath (toString .chezmoi.destDir) ".config/systemd/user/session-cost.timer"))) }}
@@ -417,6 +414,13 @@ Library/LaunchAgents/local.heavy-gate-watchdog.plist
 # agent-host-sync (docs/agent-host-sync.md): makes the agent host follow this computer. Only on omarchy, like the shared Plane copy above: not on a Mac, the work profile or the agent host itself.
 .local/bin/agent-host-sync
 .config/agent-harness/agent-host-follow
+{{- end }}
+
+{{- if not (includeTemplate "plane_shared" . | fromJson).host }}
+# 1Password's extension in the daily Chromium: the command, its policy and the script that runs it. Only on omarchy, as the owner approved it: no other computer, personal Linux or not.
+.local/bin/browser-1password
+.local/share/chromium-policies/1password-extension.json
+96_chromium_1password_linux.sh
 {{- end }}
 
 {{- /* main-audit on/off (the same logic is in run_onchange_after_97_main_audit_systemd.sh.tmpl; keep the two in step). chezmoi data mainAudit.enabled is "true" or "false". Default: true on the personal profile on Linux, false elsewhere.
@@ -787,7 +791,6 @@ Library/Preferences/pnpm/**
 .local/share/agent-desktop/**
 .local/share/chromium-policies
 .local/share/chromium-policies/**
-.local/bin/browser-1password
 # Copies desktop agent sessions to the pod, so it has no use inside it (its timer is already left out with .config/systemd).
 .local/bin/agent-session-copy
 .local/bin/agent-limits

@@ -133,8 +133,7 @@ class AgentBrowserRenderTest(unittest.TestCase):
                 # The managed Chromium policy and its install script are personal Linux only (/etc/chromium is Linux-only).
                 personal_linux = profile == "personal" and os_name == "linux"
                 self.assertEqual(".local/share/chromium-policies/browse-extension.json" in lines or ".local/share/chromium-policies" in lines, not personal_linux)
-                for only_there in ("96_chromium_browse_policy_linux.sh", "96_chromium_1password_linux.sh", ".local/bin/browser-1password"):
-                    self.assertEqual(only_there in lines, not personal_linux, only_there)
+                self.assertEqual("96_chromium_browse_policy_linux.sh" in lines, not personal_linux)
                 self.assertEqual("78_retire_agent_chrome.sh" in lines, not personal_linux)
         with self.subTest(profile="termux"):   # the phone host has no Chrome to drive, as before
             lines = ignored("termux", "linux")
@@ -142,7 +141,7 @@ class AgentBrowserRenderTest(unittest.TestCase):
                 self.assertIn(path, lines, path)
         with self.subTest(container=True):   # the agent host pod has no desktop: it still leaves Browse out
             lines = ignored("personal", "linux", container=True)
-            for path in [*BROWSE_IGNORED[:5], ".local/bin/browser-1password"]:
+            for path in BROWSE_IGNORED[:5]:
                 self.assertIn(path, lines, path)
 
     def test_entries_carry_no_secret_placeholder(self):

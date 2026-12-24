@@ -38,8 +38,11 @@ class Browser1Password(unittest.TestCase):
         self.assertEqual(done.returncode, code, done.stdout + done.stderr)
         return done.stdout + done.stderr
 
+    def records(self):
+        return [json.loads(line) for line in (self.home / ".local/state/agent-harness/browser-1password.jsonl").read_text().splitlines()]
+
     def outcomes(self):
-        return [json.loads(line)["outcome"] for line in (self.home / ".local/state/agent-harness/browser-1password.jsonl").read_text().splitlines()]
+        return [record["outcome"] for record in self.records()]
 
     def test_on_puts_both_files_in_place_and_a_second_run_changes_nothing(self):
         self.assertIn("off (", self.run_it("status", code=1))
@@ -57,7 +60,7 @@ class Browser1Password(unittest.TestCase):
         self.run_it("on")
         self.run_it("off")
         self.assertFalse(self.policy.exists() or self.allowed.exists())
-        self.assertIn("switched off", self.run_it("apply"))
+        self.assertIn("off: nothing to change", self.run_it("apply"))
         self.assertFalse(self.policy.exists() or self.allowed.exists())
         self.run_it("on")
         self.run_it("apply")
@@ -76,7 +79,13 @@ class Browser1Password(unittest.TestCase):
         self.assertEqual(self.outcomes(), ["error"])
         self.run_it("on")
         self.assertIn("needs sudo without a password", self.run_it("off", code=1, FAKE_SUDO_FAILS="1"))
-        self.assertTrue(self.policy.exists())
+        self.assertTrue(self.policy.exists() and self.allowed.exists())
+        last = self.records()[-1]
+        self.assertEqual((last["action"], last["outcome"], last["extension_file"], last["link"]), ("off", "error", True, True))
+        self.assertIn("could not remove", last["error"])
+        self.run_it("apply")   # the next apply finishes what `off` could not
+        self.assertFalse(self.policy.exists() or self.allowed.exists())
+        self.assertEqual([(r["action"], r["outcome"]) for r in self.records()][-1], ("apply", "off"))
 
     def test_half_in_place_is_said_and_repaired(self):
         self.run_it("on")
@@ -94,6 +103,16 @@ class Browser1Password(unittest.TestCase):
         done = subprocess.run(["sh"], input=chezmoi("personal", "execute-template", stdin=SCRIPT.read_text()), env=self.env, capture_output=True, text=True, timeout=60)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertTrue(self.policy.exists() and self.allowed.exists())
+
+    def test_only_omarchy_gets_it(self):
+        files = {".local/bin/browser-1password", ".local/share/chromium-policies/1password-extension.json", "96_chromium_1password_linux.sh"}
+        for profile, os_name, hostname, container, gets_it in (("personal", "linux", "omarchy", False, True), ("personal", "linux", "elsewhere", False, False),
+                                                               ("personal", "linux", "omarchy", True, False), ("personal", "darwin", "omarchy", False, False),
+                                                               ("axon-work-computer", "darwin", "omarchy", False, False)):
+            with self.subTest(profile=profile, os=os_name, hostname=hostname, container=container):
+                data = {"chezmoi": {"os": os_name, "hostname": hostname}, **({"container": {"enabled": True}} if container else {})}
+                ignored = set(chezmoi(profile, "execute-template", "--override-data", json.dumps(data), stdin=(ROOT / ".chezmoiignore").read_text()).splitlines())
+                self.assertEqual(files & ignored, set() if gets_it else files)
 
     def test_the_policy_names_only_the_1password_extension_and_no_key_of_the_browse_policy(self):
         policy = json.loads(SOURCE.read_text())
