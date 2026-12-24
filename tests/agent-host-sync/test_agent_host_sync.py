@@ -31,13 +31,25 @@ GIT = {"GIT_AUTHOR_NAME": "agent-host-sync tests", "GIT_AUTHOR_EMAIL": "agent-ho
        "GIT_COMMITTER_EMAIL": "agent-host-sync-tests@localhost", "GIT_CONFIG_NOSYSTEM": "1"}
 
 STUBS = {
-    "ci-main-status": '#!/bin/sh\necho "dotfiles: GREEN  run 777 passed on x, which contains x; commit $(git -C "$WORLD/remote.git" rev-parse main)"\n',
+    "ci-main-status": '#!/bin/sh\necho asked >> "$HOME/gate-asked"\n[ -e "$HOME/at-gate" ] && sh "$HOME/at-gate"\necho "dotfiles: GREEN  run 777 passed on x, which contains x; commit $(git -C "$WORLD/remote.git" rev-parse main)"\n',
     "dotfiles-apply": '#!/bin/sh\nexec python3 "%s" "$@"\n' % APPLY,
     "dotfiles-update": '#!/bin/sh\nexec python3 "%s" "$@"\n' % (BIN / "executable_dotfiles-update"),
     "gh": '#!/bin/sh\n[ -e "$HOME/no-gh" ] && exit 1\necho %s\n' % SECRET,
     "t3": '#!/bin/sh\n[ "$1 $2 $4" = "thread send -" ] || exit 2\n[ -e "$HOME/no-t3" ] && exit 1\n{ echo "to $3"; cat; echo; } >> "$WORLD/messages"\n',
+    "codex": """#!%s
+import json, os, sys
+for line in sys.stdin:
+    asked = json.loads(line)
+    if asked.get("method") == "hooks/list":
+        status = "untrusted" if os.path.exists(os.path.expanduser("~/codex-untrusted")) else "trusted"
+        answer = {"data": [{"hooks": [{"sourcePath": "/x/.codex/hooks.json", "trustStatus": "trusted"}, {"sourcePath": "/x/.codex/hooks.json", "trustStatus": status}]}]}
+    else:
+        answer = {}
+    if "id" in asked:
+        print(json.dumps({"id": asked["id"], "result": answer}), flush=True)
+""" % sys.executable,
     # after its own flags come the command and its arguments, as systemd-run takes them
-    "systemd-run": '#!/bin/sh\nwhile [ "${1#--}" != "$1" ]; do shift; done\necho x >> "$WORLD/starts"\nsetsid sh -c \'"$@"; echo > "$WORLD/ended"\' sh "$@" &\n',
+    "systemd-run": '#!/bin/sh\n[ -e "$HOME/no-systemd" ] && exit 1\nwhile [ "${1#--}" != "$1" ]; do shift; done\necho x >> "$WORLD/starts"\nsetsid sh -c \'"$@"; echo > "$WORLD/ended"\' sh "$@" &\n',
     # MODE (a file): "down" = no answer, "broken" = the connection ends after the start, "late" = the time limit there, "wait" = say `asked`, then hold until `go` (`asked`, `go` and `ended` are pipes)
     "ssh": '''#!/bin/sh
 for last in "$@"; do :; done
@@ -132,6 +144,8 @@ class World(unittest.TestCase):
         dump(home / ".claude/settings.json", {"apiKeyHelper": "echo " + SECRET})
         dump(home / ".claude.json", {"mcpServers": {"context7": {"token": SECRET}}})
         (home / ".claude/skills/council").mkdir(parents=True)
+        (home / ".local/user_scripts").mkdir(parents=True)
+        shutil.copy(ROOT / "dot_local/user_scripts/executable_codex_trust_hooks.py", home / ".local/user_scripts/codex_trust_hooks.py")
         (home / ".t3/workflows").mkdir()
         (home / ".t3/workflows/land.ts").write_text("land\n")
         (home / ".config/agent-harness/op-service-token").write_text(SECRET)
@@ -213,8 +227,8 @@ class World(unittest.TestCase):
 
 
 class Following(World):
-    def test_an_apply_here_brings_the_commit_and_the_four_settings_there(self):
-        chosen = {"defaultModelSelection": {"instanceId": "claudeAgent", "model": "m"}, "sidebarAutoSettleAfterDays": 5, "backgroundCompactionEnabled": False}
+    def test_an_apply_here_brings_the_commit_and_the_five_settings_there(self):
+        chosen = {"defaultModelSelection": {"instanceId": "claudeAgent", "model": "m"}, "sidebarAutoSettleAfterDays": 5, "backgroundCompactionEnabled": False, "sidebarAutoSettleKeepPullRequests": False}
         self.settings(self.here, **chosen)   # sidebarAutoSettleOnMerge is not set here: T3's default
         self.settings(self.there, autoResumeLimitedThreads=True, sidebarAutoSettleAfterDays=9, sidebarAutoSettleOnMerge=False)
         change = self.source({"dot_rules": "two\n", "run_onchange_after_10_mark.sh": '#!/bin/sh\necho ran >> "$HOME/script-ran"\n# two\n'})
@@ -234,7 +248,7 @@ class Following(World):
 
     def test_what_this_computer_left_pending_is_left_pending_there_too_files_and_scripts(self):
         change = self.source({"dot_rules": "two\n", "dot_other": "new\n", "dot_t3/private_userdata/modify_private_settings.json": SETTINGS_SCRIPT % ("300000", "on"),
-                              "run_onchange_after_10_mark.sh": '#!/bin/sh\necho ran >> "$HOME/script-ran"\n# two\n'})
+                              "run_onchange_after_10_mark.sh": '#!/bin/sh\necho ran >> "$HOME/script-ran"\n# two\n', "run_after_20_always.sh": '#!/bin/sh\necho x >> "$HOME/always-ran"\n'})
         done = self.apply("--contains", change, "--leave-pending", "~/.rules", "--leave-pending", "~/.t3/userdata/settings.json", "--leave-pending", "~/10_mark.sh", "~/.other")
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         row = self.followed()
@@ -242,6 +256,7 @@ class Following(World):
         for home in (self.here, self.there):
             self.assertEqual(((home / ".rules").read_text(), (home / ".other").read_text(), (home / "script-ran").read_text()), ("one\n", "new\n", "ran\n"))
             self.assertEqual(self.settings(home)["idleCompaction"], "off")
+        self.assertTrue((self.there / "always-ran").exists())   # a script that runs on every apply is not held back
         self.assertEqual(self.compare()[1]["different"], [])   # the same files are pending on both
         self.assertEqual(self.apply("--contains", change, "--whole-commit").returncode, 0)
         self.assertEqual(self.followed()["outcome"], "followed")
@@ -350,6 +365,30 @@ class Following(World):
         self.assertEqual(self.follow()["waiting"], [])
         self.assertEqual(self.settings(self.there)["providerInstances"]["claudeAgent"]["config"], {"autoCompactWindow": "300000"})
 
+    def test_a_chat_or_a_t3_update_that_starts_during_the_apply_there_is_seen_before_t3s_settings_are_written(self):
+        self.source({"dot_rules": "two\n", "dot_t3/private_userdata/modify_private_settings.json": SETTINGS_SCRIPT % ("300000", "on")})
+        self.move_here()
+        self.settings(self.here, sidebarAutoSettleAfterDays=5)
+        before, state = self.settings(self.there), self.there / ".t3/runtime/service-state.json"
+        (self.there / "at-gate").write_text("echo '{\"update\": {\"status\": \"pending\"}}' > \"$HOME/.t3/runtime/service-state.json\"\n")
+        row = self.follow()
+        self.assertEqual((row["outcome"], row["reason"], self.rules_there(), self.settings(self.there)), ("skipped", "T3 updates itself there", "two\n", before))
+        dump(state, {"update": {"status": "committed"}})
+        (self.there / "at-gate").write_text('mkdir "$WORLD/proc/77"\nprintf "claude\\0" > "$WORLD/proc/77/cmdline"\n')
+        self.assertEqual(self.follow()["waiting"], ["~/.t3/userdata/settings.json"])
+        self.assertEqual(self.settings(self.there)["providerInstances"], before["providerInstances"])
+        (self.there / "at-gate").unlink()
+        shutil.rmtree(self.w / "proc/77")
+        (self.there / "gate-asked").unlink()
+        self.assertEqual(self.follow()["waiting"], [])
+        self.assertEqual((self.settings(self.there)["idleCompaction"], (self.there / "gate-asked").read_text()), ("on", "asked\n"))   # one question for both writes
+
+    def test_a_process_that_cannot_be_started_is_one_line_and_no_failure(self):
+        (self.here / "no-systemd").touch()
+        done = self.apply("--contains", self.source({"dot_rules": "two\n"}), "--whole-commit")
+        self.assertEqual((done.returncode, done.stdout.count("the agent host was not told about this commit")), (0, 1), done.stdout + done.stderr)
+        self.assertFalse((self.w / "starts").exists())
+
     def test_a_chat_of_another_program_holds_nothing_back_and_a_waiting_change_is_named_by_the_comparison(self):
         self.source({"dot_t3/private_userdata/modify_private_settings.json": SETTINGS_SCRIPT % ("300000", "on")})
         self.move_here()
@@ -359,6 +398,10 @@ class Following(World):
         self.assertEqual(code, 1)
         self.assertIn("waits for a chat there to end: ~/.t3/userdata/settings.json", row["different"])
         self.assertNotIn("pending there, not here: ~/.t3/userdata/settings.json", row["different"])
+        applied = self.run_here("chezmoi", "--no-tty", "apply", "--force", HOME=str(self.there))   # as a restart there does
+        self.assertEqual((applied.returncode, self.compare()[0]), (0, 0), applied.stderr)   # the wait in the log is over
+        self.source({"dot_t3/private_userdata/modify_private_settings.json": SETTINGS_SCRIPT % ("200000", "on")})
+        self.move_here()
         shutil.rmtree(self.w / "proc/77")
         self.chat("codex")   # the change is to claudeAgent
         self.assertEqual(self.follow()["waiting"], [])
@@ -431,6 +474,7 @@ class Comparing(World):
         (self.there / ".t3/workflows/land.ts").write_text("changed\n")
         shutil.rmtree(self.there / "git/coordinator")
         (self.there / "no-gh").touch()
+        (self.there / "codex-untrusted").touch()
         dump(self.there / ".claude/settings.json", {})
         (self.there / ".config/agent-harness/op-service-token").unlink()
         (self.there / ".rules").write_text("by hand\n")
@@ -438,7 +482,7 @@ class Comparing(World):
         code, row = self.compare()
         self.assertEqual((code, row["equal"]), (1, False))
         self.assertEqual(set(row["different"]) - {"pending there, not here: ~/docs-draft"}, {
-            "setting sidebarAutoSettleOnMerge", "setting workflowsEnabled", "agent program codex", "tool server context7", "skill council", "workflow land.ts", "project coordinator",
+            "setting sidebarAutoSettleOnMerge", "setting workflowsEnabled", "agent program codex", "trust of the Codex hooks", "tool server context7", "skill council", "workflow land.ts", "project coordinator",
             "login GitHub", "login model hub", "login 1Password", "pending there, not here: ~/.rules", "checkout there has changes"})
 
     def test_a_path_pending_on_one_side_only_is_named_and_one_that_the_agent_host_does_not_have_is_not(self):
@@ -536,6 +580,12 @@ class Rendered(unittest.TestCase):
         name = "dot_config/private_agent-harness/agent-host-follow.tmpl"
         self.assertEqual([self.render(name, {"profile": "personal", "agentHostSync": {"follow": value}}).stdout for value in (True, False)], ["on\n", "off\n"])
         self.assertNotEqual(self.render(name, {"profile": "personal", "agentHostSync": {"follow": "yes"}}).returncode, 0)
+
+    def test_the_nightly_job_is_loaded_again_when_the_switch_changes(self):   # chezmoi runs the loader when its text changes
+        name = "run_onchange_after_97_main_audit_systemd.sh.tmpl"
+        on, off = (self.render(name, {"profile": "personal", "agentHostSync": {"follow": value}}) for value in (True, False))
+        self.assertEqual((on.returncode, off.returncode), (0, 0), on.stderr + off.stderr)
+        self.assertNotEqual(on.stdout, off.stdout)
 
     def test_the_nightly_check_compares_only_while_following_is_on_and_a_failure_of_either_step_fails_it(self):
         name = "dot_config/systemd/user/main-audit.service.tmpl"

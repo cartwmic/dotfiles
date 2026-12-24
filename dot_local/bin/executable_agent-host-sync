@@ -36,7 +36,7 @@ COMPARE_LIMIT = 60    # seconds for the whole comparison
 LATE = 60             # minutes the agent host may be behind before it counts: a run skipped for a T3 update is normal
 
 # T3 settings that change how a chat behaves. This computer's value counts; one that is not set here is T3's default, so it is removed there.
-CHOSEN_HERE = ("defaultModelSelection", "backgroundCompactionEnabled", "sidebarAutoSettleAfterDays", "sidebarAutoSettleOnMerge")
+CHOSEN_HERE = ("defaultModelSelection", "backgroundCompactionEnabled", "sidebarAutoSettleAfterDays", "sidebarAutoSettleOnMerge", "sidebarAutoSettleKeepPullRequests")
 WRITTEN_BY_DOTFILES = ("autoResumeLimitedThreads", "idleCompaction", "workflowsEnabled", "worktreesDirectory")
 PROGRAMS = {"claudeAgent": "claude", "codex": "codex", "antigravity": "agy", "pi": "pi", "cursor": "cursor-agent"}   # T3's driver, and the process of its chats
 SHARED_PROJECTS = ("agent-kit", "cartwmic-homelab-v2", "coordinator", "dotfiles", "loop-engine")
@@ -77,14 +77,25 @@ def pending(leave_out):
     return [line[3:] for line in run("chezmoi", "status", "--exclude=" + leave_out, check=True).stdout.splitlines()]
 
 
+def installed(name, path):
+    """An installed script of the dotfiles as a module, for the functions in it."""
+    spec = importlib.util.spec_from_file_location(name, os.path.join(HOME, path))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 # --- on the agent host ---------------------------------------------------------------------------------------------------------------------------------------
 
-def update_status():
-    """T3's own word for its last update, "none" without one, or None when it cannot be read."""
+def t3_updates():
+    """Why T3 must be left alone now, from its own word for its last update; None when nothing is going on."""
     try:
-        return (load(os.path.join(HOME, ".t3/runtime/service-state.json")).get("update") or {"status": "none"}).get("status")
+        status = (load(os.path.join(HOME, ".t3/runtime/service-state.json")).get("update") or {"status": "none"}).get("status")
     except (OSError, ValueError, AttributeError):
+        status = None
+    if status in ("none", "committed", "rolled-back", "failed"):
         return None
+    return "T3 updates itself there" if status == "pending" else "the state of T3's update cannot be read"
 
 
 def chat_runs(drivers):
@@ -138,23 +149,23 @@ def set_seats(text):
 
 def there_apply(commit, wanted, seats, held):
     """Take the commit without the paths in `held`, which are pending on the other computer too; T3's settings file last and only when that ends no chat: T3 ends the running chats of a program whose entry in `providerInstances` changes."""
-    source = source_dir()
-    result = {"was": head(source), "outcome": "skipped", "waiting": []}
-    status = update_status()
-    if status not in ("none", "committed", "rolled-back", "failed"):
-        return dict(result, reason="T3 updates itself there" if status == "pending" else "the state of T3's update cannot be read")
+    result = {"was": head(source_dir()), "outcome": "skipped", "waiting": []}
+    if reason := t3_updates():
+        return dict(result, reason=reason)
     leave = [word for path in held for word in ("--leave-pending", os.path.join(HOME, path))]
     word = apply_outcome("--contains", commit, "--whole-commit", "--leave-pending", SETTINGS, *leave)
-    if not word and os.path.relpath(SETTINGS, HOME) not in held:
-        live, new = load(SETTINGS), json.loads(run("chezmoi", "cat", SETTINGS, check=True).stdout)
-        old, entries = live.get("providerInstances") or {}, new.get("providerInstances") or {}
-        changed = {(old.get(name) or entries.get(name)).get("driver") for name in set(old) | set(entries) if old.get(name) != entries.get(name)}
-        if chat_runs(changed):
-            result["waiting"] = ["~/.t3/userdata/settings.json"]
-        elif new != live:
-            word = apply_outcome("--contains", commit, *leave, SETTINGS)
     if word:
         return dict(result, outcome="skipped" if word in ("open-runs", "stopped") else "failed", reason="dotfiles-apply there: " + word)
+    live, new = load(SETTINGS), json.loads(run("chezmoi", "cat", SETTINGS, check=True).stdout)
+    old, entries = live.get("providerInstances") or {}, new.get("providerInstances") or {}
+    changed = {(old.get(name) or entries.get(name)).get("driver") for name in set(old) | set(entries) if old.get(name) != entries.get(name)}
+    if reason := t3_updates():   # once more: the apply took a while
+        return dict(result, reason=reason)
+    if new != live and os.path.relpath(SETTINGS, HOME) not in held:
+        if chat_runs(changed):
+            result["waiting"] = ["~/.t3/userdata/settings.json"]
+        else:   # right after the look, from the commit the apply above has just put in place: no second question to the gate, which could answer with a newer commit
+            run("chezmoi", "--no-tty", "apply", "--exclude=scripts", SETTINGS, check=True)
     set_chosen(wanted)
     set_seats(seats)
     return dict(result, outcome="followed", reason=None)
@@ -163,6 +174,22 @@ def there_apply(commit, wanted, seats, held):
 def remote_address(name):
     """The address of a shared project's checkout without its scheme, or None."""
     return re.sub(r"^\w+://|\.git$", "", run("git", "-C", os.path.join(HOME, "git", name), "remote", "get-url", "origin").stdout.strip()) or None
+
+
+def codex_hooks_trusted():
+    """Whether Codex trusts every hook of our hooks.json: it skips an untrusted one without a word. Asked through the script that grants the trust."""
+    try:
+        trust = installed("codex_trust_hooks", ".local/user_scripts/codex_trust_hooks.py")
+        trust.WATCHDOG_SECONDS = 15
+        server = trust.Server(trust.codex_candidates()[0])
+        try:
+            answer = server.call("hooks/list", {"cwds": [HOME]})
+        finally:
+            server.close()
+    except Exception:   # no Codex, or one that does not answer
+        return False
+    ours = [hook for entry in answer.get("data", []) for hook in entry.get("hooks", []) if str(hook.get("sourcePath", "")).endswith("hooks.json")]
+    return bool(ours) and all(hook.get("trustStatus") in ("trusted", "managed") for hook in ours)
 
 
 def look():
@@ -191,6 +218,7 @@ def look():
             things["workflow " + os.path.basename(path)] = hashlib.sha256(handle.read()).hexdigest()
     for name in SHARED_PROJECTS:
         things["project " + name] = remote_address(name)
+    things["trust of the Codex hooks"] = codex_hooks_trusted()
     things["login GitHub"] = run("gh", "auth", "token").returncode == 0
     things["login model hub"] = bool(run("sh", "-c", claude.get("apiKeyHelper") or "false").stdout.strip())
     things["login 1Password"] = bool(os.environ.get("OP_SERVICE_ACCOUNT_TOKEN")) or os.path.exists(os.path.join(HOME, ".config/agent-harness/op-service-token"))
@@ -251,6 +279,12 @@ def log(began, action, **row):
     return row
 
 
+def held_here():
+    """What is pending here, files and setup scripts, without the scripts that run on every apply: those are always listed and hold nothing back."""
+    scripts = json.loads(run("chezmoi", "dump", "--format=json", "--include=scripts", check=True).stdout)
+    return [path for path in pending("externals") if path not in scripts or scripts[path].get("condition") in ("once", "onchange")]
+
+
 def seat_list():
     """This computer's seat list as text, or None when there is none or it is not JSON."""
     try:
@@ -275,7 +309,7 @@ def follow_once(commit, source):
             return "skipped", "a T3 update or another run has the lock", None, []
         wanted = {key: value for key, value in load(SETTINGS).items() if key in CHOSEN_HERE}
         try:
-            answer = on_agent_host(FOLLOW_LIMIT, "there-apply", commit, json.dumps([wanted, seat_list(), pending("externals")]))
+            answer = on_agent_host(FOLLOW_LIMIT, "there-apply", commit, json.dumps([wanted, seat_list(), held_here()]))
         except Unreachable as error:
             return "skipped", str(error), None, []
     return answer["outcome"], answer["reason"], minutes_behind(source, answer["was"]), answer["waiting"]
@@ -310,6 +344,7 @@ def differences(here, there, behind, waiting):
     late = behind is None or behind > LATE
     found = ["commit"] if late and here["commit"] != there["commit"] else []
     found += [name for name, side in (("checkout here has changes", here), ("checkout there has changes", there)) if side["dirty"]]
+    waiting = [path for path in waiting if path.removeprefix("~/") in there["pending"]]   # it may have been applied since
     found += ["waits for a chat there to end: " + path for path in waiting]
     found += ["pending there, not here: ~/" + path for path in there["pending"] if path not in here["pending"] and "~/" + path not in waiting]
     if late or here["commit"] == there["commit"]:
@@ -324,9 +359,7 @@ def differences(here, there, behind, waiting):
 
 def tell(row):
     """One message to the Coordinator thread, sent as the check-files job sends its own. Returns why it could not be sent, or None."""
-    spec = importlib.util.spec_from_file_location("check_files_watch", os.path.join(HOME, ".local/share/agent-harness/hooks/check_files_watch.py"))
-    watch = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(watch)
+    watch = installed("check_files_watch", ".local/share/agent-harness/hooks/check_files_watch.py")
     what = "could not compare them: %s" % row["error"] if row["equal"] is None else "these differ: %s" % ", ".join(row["different"])
     return watch.send(Path(HOME), "The nightly comparison of %s and the agent host: %s. Look again with `agent-host-sync compare` (docs/agent-host-sync.md in the dotfiles)." % (os.uname().nodename, what))
 
