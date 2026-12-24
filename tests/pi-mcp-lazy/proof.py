@@ -623,7 +623,7 @@ def failure_and_retry(root, port, idle):
 def six_servers(root, port, remote_port, idle):
     fakes = [Fake(Path(root), n) for n in ("alpha", "beta", "rea")]
     url = "http://127.0.0.1:%d/mcp" % remote_port
-    w = World(root, "six", idle, fakes, remotes=[("hindsight", url), ("context7", url), ("ticktick", url)])
+    w = World(root, "six", idle, fakes, remotes=[("hindsight", url), ("with-key", url), ("ticktick", url)])
     try:
         w.write_models(port)
         cfg = w.servers_config()
@@ -632,7 +632,7 @@ def six_servers(root, port, remote_port, idle):
         def rendering():
             for n in ("alpha", "beta", "rea"):
                 require(cfg[n]["command"] == STANDIN and cfg[n]["args"][:3] == [n, str(idle), "--"], cfg[n])
-            for n in ("hindsight", "context7", "ticktick"):
+            for n in ("hindsight", "with-key", "ticktick"):
                 require(cfg[n] == {"type": "http", "url": url}, cfg[n])
         rendering()
 
@@ -645,7 +645,7 @@ def six_servers(root, port, remote_port, idle):
             data = json.loads(r.stdout)
             rows = data if isinstance(data, list) else data.get("servers", data)
             names = {x.get("name") for x in rows} if isinstance(rows, list) else set(rows)
-            require(names >= {"alpha", "beta", "rea", "hindsight", "context7", "ticktick"}, names)
+            require(names >= {"alpha", "beta", "rea", "hindsight", "with-key", "ticktick"}, names)
             require('"connected"' in r.stdout and r.stdout.count('"connected"') >= 6, r.stdout[:600])
             for f in fakes:
                 require(f.procs() == [], "pi mcp list started %s" % f.name)
@@ -658,7 +658,7 @@ def six_servers(root, port, remote_port, idle):
             def session_mcp():
                 require(rpc.command("prompt", message="/mcp").get("disposition") == "handled", "/mcp not handled")
                 blob = json.dumps(rpc.events)
-                for n in ("alpha", "beta", "rea", "hindsight", "context7", "ticktick"):
+                for n in ("alpha", "beta", "rea", "hindsight", "with-key", "ticktick"):
                     require("%s: connected" % n in blob, "%s not listed as connected" % n)
                 out = rpc.prompt("remote")
                 require("RESULT:remote-echo:remote" in out, out[:300])

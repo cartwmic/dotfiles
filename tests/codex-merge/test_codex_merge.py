@@ -166,6 +166,27 @@ class CodexMergeTest(unittest.TestCase):
         text = self.cfg.read_text()
         self.assertGreater(text.index("[mcp_servers.legacy]"), text.index(END))
 
+    def test_a_retired_server_goes_wherever_it_stands_and_without_a_record(self):
+        old = '[mcp_servers.context7]\nurl = "https://x.test"\n\n[mcp_servers.context7.http_headers]\nK = "made-up"\n'
+        self.assertEqual(self.run_script().returncode, 0)
+        ours = self.cfg.read_text()
+        for place, text in (("before our block", 'model = "m"\n# mine\n' + old + ours), ("after it", ours + "\n" + old + '\n[mcp_servers.mine]\ncommand = "x"\n'),
+                            ("in a block from before the record", ours.replace("# harness-servers: alpha,beta\n", "").replace(END, old + END)),
+                            ("with no block", CONFIG.split("# BEGIN CHEZMOI")[0] + "\n" + old)):
+            with self.subTest(place=place):
+                self.assertIn("made-up", text)
+                self.cfg.write_text(text)
+                self.assertEqual(self.run_script().returncode, 0)
+                after = self.cfg.read_text()
+                self.assertNotIn("made-up", after)
+                servers = tomllib.loads(after)["mcp_servers"]
+                self.assertNotIn("context7", servers)
+                self.assertIn("alpha", servers)
+                if place == "after it":
+                    self.assertIn("mine", servers)
+                if place == "before our block":
+                    self.assertIn("# mine", after)
+
     def test_without_tomllib_merges_and_says_so(self):
         shim = Path(self.tmp.name) / "shim"
         shim.mkdir()

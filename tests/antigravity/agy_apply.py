@@ -80,6 +80,15 @@ class Apply:
         self.mcp = self.home / ".gemini/config/mcp_config.json"
         self.skills = self.home / ".gemini/config/skills"
 
+    def add_server_with_a_secret(self):
+        """The personal profile has no server whose key we fetch, so a made-up one stands in."""
+        for path, key, entry in ((self.tmp / "canonical/mcp/servers.json", "mcpServers", {"with-key": {"type": "http", "url": "https://mcp.example.test/mcp", "headers": {"X-Key": "${EXAMPLE_KEY}"}}}),
+                                 (self.tmp / "adapters/claude/mcp-secrets.json", "substitutions", {"EXAMPLE_KEY": {"op": "op://example/item/credential"}})):
+            data = json.loads(path.read_text())
+            data[key].update(entry)
+            path.write_text(json.dumps(data))
+        return self
+
     def run(self, harness="antigravity"):
         r = subprocess.run(["sh", str(self.script), harness], env=self.env, capture_output=True, text=True, timeout=120)
         assert r.returncode == 0, r.stderr
