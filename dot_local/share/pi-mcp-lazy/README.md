@@ -35,7 +35,7 @@ was Pi; it holds for Claude Code and Codex unless a line says otherwise.
 
 Which servers: `~/.local/share/pi-mcp-lazy/servers.list` (`rea` on both profiles; the source is `servers.list.tmpl`). One server per line,
 optionally followed by that server's idle seconds and the word `pi-only` (a `pi-only` server is wrapped for Pi and left as rendered
-for Claude Code and Codex; no current server uses it). A listed name that the profile does not render is skipped. The remote HTTP servers (`hindsight`, `context7`, `ticktick`, and the
+for Claude Code and Codex; no current server uses it). A listed name that the profile does not render is skipped. The remote HTTP servers (`hindsight`, `ticktick`, and the
 work servers) are not touched. On both profiles the browser server is `browse` (OpenCode Browse). It has no line in
 `servers.list`, so it is not wrapped: it starts at session start, as any server not listed does.
 
