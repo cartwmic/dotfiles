@@ -777,7 +777,7 @@ def catch_up_lines(needs, needs_count, talk, merged, now):
     out += ["", "# Said in this chat since then"]
     for message in talk["said"]:
         out += ["", "%s, %s:" % ("The owner" if message["owner"] else "You", clock(message["at"]))] + [("> " + line).rstrip() for line in message["text"].splitlines()]
-    return out + ["", "# Merged since then (merged does not mean installed)"] + (merged or ["Nothing."])
+    return out + ["", "# Merged since then (merged does not mean installed)"] + merged
 
 
 # ---- the thin shell: read the sources, save and print, write the log ------------------------------------------------------------
@@ -1216,10 +1216,11 @@ def catch_up(now, row):
     if talk_error:
         data["errors"]["talk"] = talk_error
     merged = merged_lines(data["merged"], talk["since"] or cutoff)
+    merged_text = ["Not known."] if "merged" in data["errors"] else merged or ["Nothing."]
     # What --more says afterwards is about the last day, like after every check-in.
     view = gather_view(dict(data, merged=[pr for pr in data["merged"] if (fs.parse_time(pr.get("closedAt")) or cutoff) >= cutoff]), now)
     needs = number_needs(view["needs"], len(view["needs"]))
-    lines = catch_up_lines(needs, number_text(view, "needs", len(needs)), talk, merged, now) + [""] + unread_line(view) + ["End of the material."]
+    lines = catch_up_lines(needs, number_text(view, "needs", len(needs)), talk, merged_text, now) + [""] + unread_line(view) + ["End of the material."]
     save_shot({"utc": fs.utc_stamp(now), "id": row["id"], "shown": len(needs), "needs": needs,
                "groups": hidden_groups(view, dict.fromkeys(view["parts"], 0)), "unread": unread_line(view)})
     print_lines(lines)

@@ -557,7 +557,7 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
 
 
 CATCH_UP = re.compile(r"\bcatch\s+me\s+up\b", re.I)
-SAME_MOMENT = timedelta(minutes=15)  # an owner's message this soon after "catch me up" is an addition to it, not the last thing they read
+SAME_MOMENT = timedelta(minutes=15)  # what the owner writes this soon after "catch me up" adds to it: it is no sign that they read what came before
 QUOTE = re.compile(r"\[Assistant quote\]\(t3-citation://[^)\s]*?[?&]text=([^&)\s]*)[^)\s]*\)")
 
 
@@ -605,7 +605,8 @@ def read_talk(db_path, thread_id, now, *, connect=connect_ro):
                     break
     finally:
         con.close()
-    asking = next((n for n, m in enumerate(owners) if owners[0]["at"] - m["at"] <= SAME_MOMENT and CATCH_UP.search(m["text"])), 0)
+    # The first "catch me up" of this moment is the question, also when they wrote it twice.
+    asking = max((n for n, m in enumerate(owners) if owners[0]["at"] - m["at"] <= SAME_MOMENT and CATCH_UP.search(m["text"])), default=0)
     since = owners[asking + 1]["at"] if len(owners) > asking + 1 else None
     return {"since": since, "said": [m for m in reversed(said) if m["text"] and (since is None or m["at"] >= since)]}
 

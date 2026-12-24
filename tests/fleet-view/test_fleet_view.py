@@ -775,7 +775,17 @@ The owner, 8 December 19:59:
         self.assertIn("8 December 09:00", text)
         self.assertIn("> The well is dry.", text)
 
-    def test_two_questions_in_a_row_repeat_the_answer_to_the_first(self):
+    def test_asking_twice_within_minutes_is_one_question(self):
+        self.say("09:00", "Water the beds.", "owner")
+        self.say("10:00", "The well is dry.")
+        self.say("19:50", "catch me up", "owner")
+        self.say("19:51", "Here is the list.")
+        self.say("19:54", "catch me up should also cover the well", "owner")
+        text = self.material()
+        self.assertIn("8 December 09:00", text)
+        self.assertIn("> The well is dry.", text)
+
+    def test_two_questions_hours_apart_repeat_the_answer_to_the_first(self):
         self.say("09:00", "Water the beds.", "owner")
         self.say("12:00", "catch me up", "owner")
         self.say("12:01", "The well is dry.")
@@ -838,6 +848,8 @@ The owner, 8 December 19:59:
         text = self.material()
         self.assertIn("# Waits for the owner: not known", text)
         self.assertIn("Could not be read: questions and requests.", text)
+        self.gh["merged"] = {"exit": 1, "stderr": "boom"}
+        self.assertIn("(merged does not mean installed)\nNot known.\n", self.material())
         self.assertRegex(self.view("--catch-up", FLEET_VIEW_T3_DB=str(self.dir / "none.sqlite")), r"Could not be read: .*what was said in this chat")
 
     def test_outside_a_chat_it_refuses(self):

@@ -297,9 +297,10 @@ class InstructionProfileTests(unittest.TestCase):
         rule, before = body[start : body.index('**"More"**')], body[:start]
         self.assertNotIn('"catch me up" and the like', before)
         for phrase in ("Run `fleet-view --catch-up` and write one message", "Do not post that output, nor the short `fleet-view` text", "`End of the material.`",
-                       "I have read nothing you wrote since my last message before this one", "every question to me has a card, so take none from the chat", "your recommendation",
+                       "I have read nothing you wrote since my last message before this one", "a question to me without a card and without my answer, put it last with the next number", '"Yes:" with what changes', '"No:" with what stays or stops', "your advice as a plain yes or no",
                        'which numbers a plain "yes to all" answers', "write only what is true now"):
             self.assertIn(phrase, rule)
+        self.assertIn('"Yes to all" after a "catch me up" means the numbers that this message named for it', body[body.index("**An answer by number") :])
 
     def test_every_other_check_in_question_has_one_answer_that_main_posts_unchanged(self):
         frontmatter, body = MAIN_SKILL.read_text(encoding="utf-8").split("\n---\n", 1)
