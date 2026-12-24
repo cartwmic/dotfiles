@@ -60,6 +60,12 @@ for (const writer of ['opus', 'gpt-6.3-astra', 'planner (opus 5.5)', 'an unknown
 }
 """)
 
+    def test_every_reviewer_is_asked_for_everything_in_one_reading(self):
+        self.replay(r"""
+const r = await submit();
+same(r.calls.map(c => c.opts.brief.split('\n').filter(line => line.startsWith('Report everything you can find in this one reading')).length), [1,1,1], 'asked');
+""")
+
     def test_only_the_claude_reviewer_leaves_plan_mode(self):
         self.replay(r"""
 script.fails = name => name === 'review-opus' ? "the agent's turn was cut short: lost" : null;

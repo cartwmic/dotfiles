@@ -84,6 +84,7 @@ class SkillTest(unittest.TestCase):
         section = " ".join(body[start:body.index("\n## ", start + 1)].split())
         for word in ("shartifact-publish", "--sign-off", "--draft", "update_artifact", "vouched-file", "Decisions:", "PR record"):
             self.assertIn(word, section)
+        self.assertIn("unless Michael asks for that. Then `vouch` reads it once, or twice if the plan can lose data or takes something of his away for a while, and the draft lists every finding you did not repair", section)
 
     def test_personal_has_no_retired_commands(self):
         _, body = parts("personal")

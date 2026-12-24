@@ -44,8 +44,16 @@ class SeatRules(unittest.TestCase):
         self.need("lead", SIGN_OFF + ("closeout", "only the owner can waive (`vouch --help`)"))
         self.need("coordinator", ("Follow `lead.md` for", "sign-off"))
 
+    def test_a_plan_the_owner_wants_checked_is_read_once_or_twice_and_goes_out_as_a_draft(self):
+        self.need("lead", ("without a `vouch` check", "Only when he asks for a plan to be checked, run `vouch` on it once and repair what you agree with.",
+                           "If the plan can lose data or takes something of his away for a while, run the check a second time and repair again, never a third time.",
+                           "Then publish the draft with every finding you did not repair listed on the page."))
+
+    def test_a_page_is_repaired_by_cutting(self):
+        self.need("lead", ("Repair a page by cutting or correcting the sentence; add one only if the reader needs something that is missing.",))
+
     def test_reviewer_knows_how_to_be_a_vouch_reader(self):
-        self.need("reviewer", ("vouch", "never the writer", "file-sha256", "`hidden-risk`", "`misleads`", "`note`"))
+        self.need("reviewer", ("everything you can find in this one reading", "vouch", "never the writer", "file-sha256", "`hidden-risk`", "`misleads`", "`note`"))
 
     def test_main_keeps_its_model_its_plain_english_and_its_bounds(self):
         self.need("main", ("`seat-models get main`", "plain English", "without inferring missing permission"))
