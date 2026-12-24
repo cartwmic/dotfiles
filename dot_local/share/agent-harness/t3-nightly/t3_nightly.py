@@ -197,9 +197,15 @@ def by_mise(tool):
 
 
 def at_home(command):
-    """Whether a program lies in the user's own home folder, links followed. T3's update command tells the place: its path, or npm's folder. mise has its own. Not sure is no."""
+    """Whether a program lies in the user's own home folder, links followed. T3's update command tells the place: its path, or npm's folder. Two commands
+    name none but have a known one: mise's folder, and the only file for which T3 offers `agy update`. Not sure is no."""
     words = shlex.split(command)
-    places = [HOME / ".local/share/mise/installs" / words[2] / "latest"] if words[:2] == ["mise", "upgrade"] and len(words) == 3 else [Path(word) for word in words if word.startswith("/")]
+    if words[:2] == ["mise", "upgrade"] and len(words) == 3:
+        places = [HOME / ".local/share/mise/installs" / words[2] / "latest"]
+    elif words == ["agy", "update"]:
+        places = [HOME / ".local/bin/agy"]
+    else:
+        places = [Path(word) for word in words if word.startswith("/")]
     return bool(places) and all(place.exists() and place.resolve().is_relative_to(HOME.resolve()) for place in places)
 
 

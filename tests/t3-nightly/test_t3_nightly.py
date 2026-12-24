@@ -605,6 +605,24 @@ esac
             self.assertEqual(self.t3.asked[asked_first:], [("server.updateProvider", {"provider": name, "instanceId": name}) for name in sorted(own)])
         self.assertEqual((line["result"], self.left("notices"), self.left("told")), ("done", "", ""))
 
+    def test_antigravity_is_updated_only_where_it_lies_in_the_home_folder(self):
+        """`agy update` names no place. T3 offers it for ~/.local/bin/agy alone."""
+        outside, agy = Path(tempfile.mkdtemp(prefix="t3-nightly-outside-")), self.home / ".local/bin/agy"
+        self.addCleanup(shutil.rmtree, outside, True)
+        self.program("antigravity", "agy update")
+        left = ("left", "not seen in the home folder, so perhaps the employer's")
+
+        def row():
+            return next((row["result"], row.get("after") or row["why"]) for row in self.night()["programs"] if row["program"] == "antigravity")
+        self.assertEqual(row(), left)   # not there
+        self.put(outside / "agy", "")
+        agy.parent.mkdir(parents=True, exist_ok=True)
+        agy.symlink_to(outside / "agy")
+        self.assertEqual((row(), "server.updateProvider" in self.asked()), (left, False))
+        agy.unlink()
+        self.put(agy, "")
+        self.assertEqual((row(), self.asked()[-1]), (("done", "1.1"), "server.updateProvider"))
+
     def own_program(self):
         self.put(self.home / "tool", "")
         self.program("codex", "%s/tool update" % self.home)
