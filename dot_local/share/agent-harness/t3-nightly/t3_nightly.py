@@ -188,9 +188,9 @@ def reason(jobs, volumes, replicas, here, backup):
     `backup` is systemd's word for this computer's backup. It is "activating" for the whole run, because the unit is a oneshot."""
     if backup not in ("inactive", "failed") or any(job["status"].get("active") for job in jobs):
         return "a backup runs"
-    unused = {v["metadata"]["name"] for v in volumes if v["status"].get("state") == "detached"}   # no app has it open, so its copies do not run; one that failed is still marked
+    closed = {v["metadata"]["name"] for v in volumes if v["status"].get("state") in ("detached", "attaching", "detaching")}   # its app is off or just restarts, so its copies need not run; one that failed is still marked
     whole = {r["spec"]["volumeName"] for r in replicas
-             if r["spec"].get("nodeID") != here and r["status"].get("currentState") in (("running", "stopped") if r["spec"]["volumeName"] in unused else ("running",))
+             if r["spec"].get("nodeID") != here and r["status"].get("currentState") in (("running", "stopped", "starting", "stopping") if r["spec"]["volumeName"] in closed else ("running",))
              and r["spec"].get("healthyAt") and not r["spec"].get("failedAt") and not r["metadata"].get("deletionTimestamp")}
     names = [(v["status"].get("kubernetesStatus") or {}).get("pvcName") or v["metadata"]["name"] for v in volumes if v["metadata"]["name"] not in whole]
     return "no whole copy on another machine: " + ", ".join(names[:5]) if names or not volumes else None
@@ -227,10 +227,10 @@ class World:
         """Whether this night began at the hour of the timer; asked once a night. systemd starts the job at once when an install moves the hour to one that has passed today:
         then the timer's file is newer than its hour. An hour is allowed for a computer that was asleep."""
         timer = run("systemctl", "--user", "show", "--property=TimersCalendar", "--value", "t3-nightly.timer").stdout
-        hour = re.search(r"OnCalendar=\*-\*-\* (\d\d):(\d\d):\d\d( UTC)? ;", timer)
+        hour = re.search(r"OnCalendar=\*-\*-\* (\d\d):(\d\d):\d\d ;", timer)
         if not hour:
-            raise Failed("the checks could not run, because the timer names no daily hour")
-        began = (time.gmtime if hour[3] else time.localtime)(self.began)
+            raise Failed("the checks could not run, because the timer names no daily hour in local time")
+        began = time.localtime(self.began)
         late = (began.tm_hour * 60 + began.tm_min - int(hour[1]) * 60 - int(hour[2])) % 1440
         return late < 60 and (HOME / ".config/systemd/user/t3-nightly.timer").stat().st_mtime < self.began // 60 * 60 - late * 60
 
