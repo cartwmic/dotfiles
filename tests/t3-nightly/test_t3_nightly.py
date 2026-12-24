@@ -14,6 +14,7 @@ import importlib.util
 import io
 import json
 import os
+import select
 import shutil
 import sqlite3
 import ssl
@@ -489,8 +490,10 @@ class App(http.server.BaseHTTPRequestHandler):
             self.write(b'{"_tag": "Pong"}')
             does = "ready"
         if does == "late":   # the app is there in the end, but reported nothing in T3's two minutes, which are four seconds here
-            s.version = s.brings
-            time.sleep(4)
+            s.version, end = s.brings, time.monotonic() + 4
+            while select.select([self.connection], [], [], max(0, end - time.monotonic()))[0]:
+                if not self.connection.recv(4096):
+                    return   # the job did not wait for that
             does = "The desktop app did not report an install result in time."
         if does in ("cut", "cut and asleep", "installs"):
             s.asleep = does == "cut and asleep"
@@ -635,7 +638,7 @@ esac
     def test_a_fault_on_this_side_never_looks_like_a_computer_that_sleeps(self):
         self.assertEqual(self.pair(), "stored")
         op = self.home / ".local/share/op-shim/op"
-        for script, why in (("echo '[ERROR] not signed in' >&2; exit 1", "1Password: [ERROR] not signed in"), ("exec sleep 100", "1Password: no answer")):
+        for script, why in (("echo '[ERROR] not signed in' >&2; exit 1", "1Password: [ERROR] not signed in"), ("exec tail -f /dev/null", "1Password: no answer")):
             os.environ["T3_FAR_MINUTE_MS"] = "3000"
             self.put(op, "#!/bin/sh\n" + script + "\n")
             line = self.night()
