@@ -132,7 +132,7 @@ schedules:
     hosts: [omarchy]
     approved_by: michael
     approved_at: "2026-12-06"
-    notes: "Monthly restore check of the NAS backup (mac-backup-restore-check.timer; brings every saved database back, one at a time, checks that it opens and is whole, and deletes that copy; then restores a random sample and compares it with the live files; no model call; cartwmic-homelab-v2 docs/mac-backup.md). Michael approved on 2026-12-06 (ask 11, answer a)."
+    notes: "Monthly restore check of the NAS backup (mac-backup-restore-check.timer; restores a random sample and compares it with the live files, then brings every saved database back, one at a time, checks that it opens and is whole, and deletes that copy; no model call; cartwmic-homelab-v2 docs/mac-backup.md). Michael approved on 2026-12-06 (ask 11, answer a)."
   agent-events:
     kind: systemd-user-timer
     schedule: "every 2 minutes"
@@ -196,7 +196,7 @@ schedules:
     hosts: [homelab-cluster]
     approved_by: "michael (Syncthing plan, cartwmic-homelab-v2 issue #881)"
     approved_at: "2026-12-06"
-    notes: "Watch CronJob in namespace seedbox-watch (cartwmic-homelab-v2 k8s/seedbox-watch): Syncthing link down over 1h, folder errors and missing .stfolder on both sides, completed downloads unimported over 7 days; posts to Alertmanager. One step changes something: an e-book downloaded in the last 48 hours that Readarr filed under another title than the one asked for is moved to the asked title, through Readarr, when the title is clear; it deletes nothing (approved by Michael on 2026-12-24). No model call."
+    notes: "Watch CronJob in namespace seedbox-watch (cartwmic-homelab-v2 k8s/seedbox-watch): Syncthing link down over 1h, folder errors and missing .stfolder on both sides, completed downloads unimported over 7 days; posts to Alertmanager. One step changes something: an e-book that Readarr imported in the last 48 hours under another title than the one asked for is moved to the asked title, through Readarr, when the title is clear, and a book which that import had replaced is put back from the recycle folder; it deletes nothing (approved by Michael on 2026-12-24). No model call."
   budget-steward-daily-pass:
     kind: t3-task
     schedule: "daily 06:00 (America/Los_Angeles)"
