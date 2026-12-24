@@ -17,6 +17,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -28,6 +29,7 @@ sys.dont_write_bytecode = True   # no compiled copy beside the safety checks, on
 HOME = os.path.expanduser("~")
 STATE = os.path.join(HOME, ".local/state/agent-ops")
 SETTINGS = os.path.join(HOME, ".t3/userdata/settings.json")
+SEATS = os.path.join(HOME, ".config/agent-harness/seat-models.json")   # which model each role runs on; chezmoi creates it once and never changes it
 PROC = os.environ.get("AGENT_HOST_SYNC_PROC", "/proc")   # the tests give a folder of their own
 FOLLOW_LIMIT = 900    # seconds for one apply there; the limit runs there, because one here would leave the apply running
 COMPARE_LIMIT = 60    # seconds for the whole comparison
@@ -102,19 +104,34 @@ def apply_outcome(*args):
         return json.loads(handle.readlines()[-1])["outcome"]
 
 
+def replace(path, text):
+    """Put `text` in the place of an existing file in one step, with that file's mode."""
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=os.path.dirname(path), delete=False) as handle:
+        handle.write(text)
+    shutil.copymode(path, handle.name)
+    os.replace(handle.name, path)
+
+
 def set_chosen(wanted):
     """Make the CHOSEN_HERE settings equal to `wanted` and touch no other key."""
     live = load(SETTINGS)
     new = {key: value for key, value in live.items() if key not in CHOSEN_HERE or key in wanted}
     new.update(wanted)
-    if new == live:
-        return
-    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=os.path.dirname(SETTINGS), delete=False) as handle:   # mode 0600, like the file it replaces
-        handle.write(json.dumps(new, indent=2, ensure_ascii=False) + "\n")
-    os.replace(handle.name, SETTINGS)
+    if new != live:
+        replace(SETTINGS, json.dumps(new, indent=2, ensure_ascii=False) + "\n")
 
 
-def there_apply(commit, wanted):
+def set_seats(text):
+    """Make the seat list say what `text` says; None (no readable list on the other computer) leaves it alone."""
+    try:
+        same = text is None or load(SEATS) == json.loads(text)
+    except ValueError:   # the list there is broken
+        same = False
+    if not same:
+        replace(SEATS, text)
+
+
+def there_apply(commit, wanted, seats):
     """Take the commit; T3's settings file last and only when that ends no chat: T3 ends the running chats of a program whose entry in `providerInstances` changes."""
     source = source_dir()
     result = {"was": head(source), "outcome": "skipped", "waiting": []}
@@ -133,6 +150,7 @@ def there_apply(commit, wanted):
     if word:
         return dict(result, outcome="skipped" if word in ("open-runs", "stopped") else "failed", reason="dotfiles-apply there: " + word)
     set_chosen(wanted)
+    set_seats(seats)
     return dict(result, outcome="followed", reason=None)
 
 
@@ -144,13 +162,13 @@ def remote_address(name):
 def look():
     """What the comparison needs from one computer: {name: value}. A value is compared and never shown, and none is a login."""
     source, settings = source_dir(), load(SETTINGS)
-    seats = json.dumps(load(os.path.join(HOME, ".config/agent-harness/seat-models.json")))
+    seats = load(SEATS)
     claude = load(os.path.join(HOME, ".claude/settings.json"))
-    things, versions = {}, {"t3": load(os.path.join(HOME, ".t3/runtime/service-state.json")).get("activeVersion")}
+    things, versions = {"setting seat-models.json": seats}, {"t3": load(os.path.join(HOME, ".t3/runtime/service-state.json")).get("activeVersion")}
     for key in CHOSEN_HERE + WRITTEN_BY_DOTFILES:
         value = settings.get(key)
         things["setting " + key] = value.replace(HOME, "~") if isinstance(value, str) else value
-    for name in sorted(set(re.findall(r'"instanceId": "([^"]+)"', seats))):
+    for name in sorted(set(re.findall(r'"instanceId": "([^"]+)"', json.dumps(seats)))):
         entry = (settings.get("providerInstances") or {}).get(name) or {}
         things["setting providerInstances." + name] = [entry.get("enabled", True) is not False, entry.get("config") or {}, sorted(e["name"] for e in entry.get("environment") or [])]
         try:
@@ -228,6 +246,17 @@ def log(began, action, **row):
     return row
 
 
+def seat_list():
+    """This computer's seat list as text, or None when there is none or it is not JSON."""
+    try:
+        with open(SEATS, encoding="utf-8") as handle:
+            text = handle.read()
+        json.loads(text)
+        return text
+    except (OSError, ValueError):
+        return None
+
+
 def follow_once(commit, source):
     """(outcome, reason, minutes behind, files left waiting) of one try. The lock is held until the apply there has ended: a T3 update must not meet it."""
     with open(os.path.join(HOME, ".config/agent-harness/agent-host-follow"), encoding="utf-8") as handle:
@@ -241,7 +270,7 @@ def follow_once(commit, source):
             return "skipped", "a T3 update or another run has the lock", None, []
         wanted = {key: value for key, value in load(SETTINGS).items() if key in CHOSEN_HERE}
         try:
-            answer = on_agent_host(FOLLOW_LIMIT, "there-apply", commit, json.dumps(wanted))
+            answer = on_agent_host(FOLLOW_LIMIT, "there-apply", commit, json.dumps(wanted), json.dumps(seat_list()))
         except Unreachable as error:
             return "skipped", str(error), None, []
     return answer["outcome"], answer["reason"], minutes_behind(source, answer["was"]), answer["waiting"]
@@ -329,7 +358,7 @@ def main(argv):
     if argv and argv[0] in ("there-apply", "there-look"):
         print("started", flush=True)
         try:
-            answer = there_apply(argv[1], json.loads(argv[2])) if argv[0] == "there-apply" else look()
+            answer = there_apply(argv[1], json.loads(argv[2]), json.loads(argv[3])) if argv[0] == "there-apply" else look()
         except Exception as error:   # its kind only: its text can quote a file
             answer = {"error": type(error).__name__}
         print(json.dumps(answer))

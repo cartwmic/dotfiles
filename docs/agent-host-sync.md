@@ -14,6 +14,7 @@ The agent host (the T3 server in the cluster, [container-mode.md](./container-mo
 4. It runs `dotfiles-apply --contains COMMIT --whole-commit` there, without T3's settings file.
 5. T3 ends the running chats of an agent program when that program's entry in the settings file changes. So the file is applied only when no program whose entry would change runs there; a Claude chat does not hold back a change to Codex. Otherwise it waits, the log and the comparison name it, and the next run tries again. The check comes a few seconds before the write, so a chat that starts in between can still be ended.
 6. It copies five T3 settings from here: `defaultModelSelection`, `backgroundCompactionEnabled`, `sidebarAutoSettleAfterDays`, `sidebarAutoSettleOnMerge` and `autoResumeLimitedThreads`. Change them in T3 on this computer. One that is not set here is removed there.
+7. It copies the seat list, `~/.config/agent-harness/seat-models.json`, when it differs, so each role runs on the same model there. Change it on this computer. If it is missing or not valid JSON here, the one there stays. A change by `seat-models set` alone goes there with the next apply here; until then the comparison names it.
 
 A skipped commit is not tried again by itself: the next apply here brings the newest one. A commit that came while a run was at work is taken right after it.
 
@@ -25,7 +26,7 @@ A file edited by hand on the agent host is never overwritten: the apply there en
 
 `agent-host-sync compare` reads both computers, changes nothing and prints one JSON line. Exit 0: equal. 1: different, and `different` names what. 2: it could not read one of them within a minute. The daily [main-audit](./main-audit.md) job runs it once a night as its last step (`compare --tell`) while following is on. On 1 or 2 it sends one message to the Coordinator thread, with what differs or why it could not read, and the job fails.
 
-It compares the commit, uncommitted changes in the dotfiles checkout, files changed by hand on the agent host, the five settings and those the dotfiles write, the agent programs that seats use (T3's own "ready"), tool servers, skills, workflows, the checkouts of the shared projects and their GitHub address, and which logins are present. It also names a change that waits for a chat to end. It prints names, never a value. It cannot see whether a project is registered in T3 there.
+It compares the commit, uncommitted changes in the dotfiles checkout, files changed by hand on the agent host, the five settings and those the dotfiles write, the seat list (`setting seat-models.json`), the agent programs that seats use (T3's own "ready"), tool servers, skills, workflows, the checkouts of the shared projects and their GitHub address, and which logins are present. It also names a change that waits for a chat to end. It prints names, never a value. It cannot see whether a project is registered in T3 there.
 
 - A commit that is behind counts after an hour. Until then, skills, tool servers and workflows do not count either.
 - Versions of T3 and of the agent programs are in the line and never count.

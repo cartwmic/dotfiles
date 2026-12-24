@@ -88,7 +88,7 @@ class World(unittest.TestCase):
             (cls.w / "bin" / name).chmod(0o755)
         subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(cls.w / "remote.git")], check=True)
         subprocess.run(["git", "clone", "-q", str(cls.w / "remote.git"), str(cls.w / "author")], check=True, capture_output=True)
-        cls.source({"dot_rules": "one\n", "dot_t3/private_userdata/modify_private_settings.json": SETTINGS_SCRIPT % ("500000", "off"),
+        cls.source({"dot_rules": "one\n", "dot_config/agent-harness/create_seat-models.json": "{}\n", "dot_t3/private_userdata/modify_private_settings.json": SETTINGS_SCRIPT % ("500000", "off"),
                     "run_onchange_after_10_mark.sh": '#!/bin/sh\necho ran >> "$HOME/script-ran"\n# one\n'})
         for name in ("here", "there"):
             cls.make_home(cls.w / name)
@@ -230,6 +230,26 @@ class Following(World):
         self.assertEqual((after["theme"], after["usageLimitSources"]["hub"]["managementKey"]), ("there", SECRET))   # no other key is touched
         self.assertEqual((self.there / ".t3/userdata/settings.json").stat().st_mode & 0o777, 0o600)
         self.assertRegex(self.ssh_calls()[0], r" -- timeout 900 python3 -I - there-apply %s " % change)   # the time limit is inside
+
+    def test_the_seat_list_follows_too_and_one_that_is_missing_or_broken_here_leaves_the_one_there_alone(self):
+        mine, theirs = (home / ".config/agent-harness/seat-models.json" for home in (self.here, self.there))
+        mine.write_text('{"lead": {"instanceId": "claudeAgent", "model": "new"},\n "reviewers": [{"instanceId": "codex"}]}\n')   # the owner's own layout is kept
+        self.assertEqual(self.compare()[1]["different"], ["setting seat-models.json"])
+        self.assertEqual(self.follow()["outcome"], "followed")
+        self.assertEqual((theirs.read_text(), theirs.stat().st_mode), (mine.read_text(), mine.stat().st_mode))
+        self.assertEqual(self.compare()[0], 0)
+        good, before = theirs.read_text(), theirs.stat().st_ino
+        self.follow()
+        self.assertEqual(theirs.stat().st_ino, before)   # the same list is not written again
+        for broken in ("{", None):
+            with self.subTest(broken):
+                mine.write_text(broken) if broken else mine.unlink()
+                self.assertEqual(self.follow()["outcome"], "followed")
+                self.assertEqual(theirs.read_text(), good)
+        mine.write_text(good)
+        theirs.write_text("{")
+        self.follow()
+        self.assertEqual(theirs.read_text(), good)
 
     def test_an_apply_by_path_does_too_and_a_dry_run_or_a_refused_one_does_not(self):
         change = self.source({"dot_rules": "two\n"})
