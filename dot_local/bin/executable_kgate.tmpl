@@ -3707,6 +3707,11 @@ def js_plan(path, files, name, root):
     return cwd, run + ["./" + os.path.relpath(path, cwd) if run[0] == "bun" else os.path.relpath(path, cwd)] + (["-t", text] if name else []), bool(name), None
 
 
+def by_hand(folder, cmd):
+    """What to type to run `cmd` on the cluster in `folder`."""
+    return ("" if folder == os.getcwd() else "cd %s && " % shlex.quote(os.path.relpath(folder))) + "run-and-wake -- kgate -- " + cmd
+
+
 def one_at_a_time(file):
     return "type one file at a time, for example `kgate test %s`, or %s" % (shlex.quote(os.path.relpath(file)), LOOK_UP)
 
@@ -3730,7 +3735,12 @@ def test_plan(args):
         if name:
             raise Refused("a test name needs its file: type `kgate test FILE NAME`")
         if python and js:
-            raise Refused("%s has Python and JavaScript tests: %s" % (asked, one_at_a_time(python[0])))
+            try:
+                at, cmd, _, _ = python_plan(path, python, "", root or folder)
+                half = "`%s` runs its Python tests; for the others " % by_hand(at, shlex.join(cmd))
+            except Refused:   # its Python tests are not in one place either
+                half = ""
+            raise Refused("%s has Python and JavaScript tests: %s%s" % (asked, half, one_at_a_time((js if half else python)[0])))
     else:
         python, js = ([path] if pattern.fullmatch(os.path.basename(path)) else [] for pattern in (PY_TEST, JS_TEST))
     if not python and not js:
@@ -3763,7 +3773,7 @@ def other_tests(path, root):
     cmd = marks[found[0]].replace("%s", shlex.quote("." if package == "." else "./" + package))
     if not names_image(root):
         cmd = with_language(cmd)
-    return "kgate runs these with `%srun-and-wake -- kgate -- %s`" % ("" if at == os.getcwd() else "cd %s && " % shlex.quote(os.path.relpath(at)), cmd)
+    return "kgate runs these with `%s`" % by_hand(at, cmd)
 
 
 def plain(text):
