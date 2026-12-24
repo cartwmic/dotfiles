@@ -10,9 +10,6 @@ from agent_check.domain.models import (
     INTENT_PLAN_QUESTION,
     INTENT_RULE,
     MODEL_LIMITS,
-    QUIET_Q_DONE,
-    QUIET_Q_HANDOFF,
-    QUIET_Q_WAIT,
     STOP_RULES,
     RELAY_INSTRUCTION,
     TRIAGE_Q_CHECKS,
@@ -26,18 +23,19 @@ from agent_check.domain.models import (
 
 
 SCHEMA_VERSION = 1
-ROLES: Tuple[str, ...] = ("stop", "churn", "quiet", "triage", "intent", "claim-check")
+ROLES: Tuple[str, ...] = ("stop", "churn", "triage", "intent", "claim-check")
 # A config may leave these out, and gets the built-in one: `churn` came later, and nothing uses `triage` since 2026-12-24. The previous version refuses a config without `triage`,
 # which stops every check, so the seed, the defaults and `prepare-rollback` keep it until no computer runs that version.
 OPTIONAL_ROLES = frozenset({"churn", "triage"})
-SERIAL_ROLLBACK_ROLES: Tuple[str, ...] = ("stop", "churn", "quiet", "triage")
+# Create-only configs keep this role of a deleted command; it is skipped. The seed keeps it too: a version from before 2026-12-24 refuses a config without it.
+RETIRED_ROLES = frozenset({"quiet"})
+SERIAL_ROLLBACK_ROLES: Tuple[str, ...] = ("stop", "churn", "triage")
 VALID_STATUSES: Tuple[str, ...] = ("active", "disabled")
 MAX_BATCH_LIMIT = 16
 
 REQUIRED_QUESTION_IDS: Dict[str, Tuple[str, ...]] = {
     "stop": tuple(STOP_RULES),
     "churn": ("repeat", "oscillate"),
-    "quiet": ("done", "wait", "handoff"),
     "triage": ("critical", "real", "model", "checks"),
     "intent": ("delivered", "plan", "requirement"),
     "claim-check": ("claim-check",),
@@ -191,7 +189,7 @@ def parse_routing_config(raw: object) -> RoutingConfig:
     has_model_limits = "model_limits" in raw
     overrides = _parse_model_limits_overrides(raw["model_limits"]) if has_model_limits else ()
     roles_obj = raw.get("roles")
-    if not isinstance(roles_obj, dict) or set(roles_obj) | OPTIONAL_ROLES != set(ROLES):
+    if not isinstance(roles_obj, dict) or (set(roles_obj) - RETIRED_ROLES) | OPTIONAL_ROLES != set(ROLES):
         raise ValueError(f"routing: roles must contain exact keys {', '.join(ROLES)}")
 
     role_keys = {"model", "status", "batch_limit", "max_latency_ms", "calibrator", "t_low", "t_high", "questions"}
@@ -303,17 +301,6 @@ def default_routing_config() -> RoutingConfig:
                 "the current round's diff reverses or undoes a change made in an earlier round",
                 "the current round's diff moves forward without reverting or undoing an earlier round's change"),
         }),
-        role("quiet", 3, {
-            "done": question(QUIET_Q_DONE,
-                "the agent's last message states its thread work is finished or handed over with nothing left to wait for or do",
-                "the agent's last message does not declare the thread finished and handed over"),
-            "wait": question(QUIET_Q_WAIT,
-                "the agent's last message says it is waiting for or holding until another agent, person, check, timer, or job",
-                "the agent's last message does not state that it is waiting or holding on anything"),
-            "handoff": question(QUIET_Q_HANDOFF,
-                "the awaited item is a reply, go-ahead, result, or lifted hold from another agent or thread rather than the owner or an automatic job",
-                "the awaited item is from the human owner, a timer, a job, a check, or not another agent/thread"),
-        }),
         role("triage", 4, {
             "critical": question(TRIAGE_Q_CRITICAL,
                 "the watchdog signals show an active fault breaking agent work that requires immediate action",
@@ -397,7 +384,7 @@ def routing_config_to_dict(config: RoutingConfig) -> Dict[str, object]:
 
 
 def with_serial_rollback_limits(config: RoutingConfig) -> RoutingConfig:
-    """Return a validated copy with only stop/churn/quiet/triage batch_limit set to 1."""
+    """Return a validated copy with only stop/churn/triage batch_limit set to 1."""
     raw = routing_config_to_dict(config)
     roles = raw["roles"]
     assert isinstance(roles, dict)
