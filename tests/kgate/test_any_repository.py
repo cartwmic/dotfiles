@@ -463,18 +463,14 @@ class Test(unittest.TestCase):
             said = self.project(typed, *([] if typed == "p" else [typed]), *files)
             self.assertTrue(said.endswith("runs no others: " + self.LOOK_UP), (typed, files, said))
 
-    def test_a_folder_with_tests_for_two_runners_names_what_to_type(self):
-        self.project("none", "x")   # empties the repository
+    def test_a_folder_with_tests_for_two_runners_names_a_file_to_type(self):
+        (self.repo / "test_y.py").unlink()
+        rest = "type one file at a time, for example `kgate test %s`, or " + self.LOOK_UP
         (self.repo / "a b.test.js").write_text('import "node:test"')
-        rest = "type one file at a time, for example `kgate test 'a b.test.js'`, or " + self.LOOK_UP
         (self.repo / "b.test.js").write_text('import "bun:test"')
-        self.assertTrue(self.told(".").endswith("has tests for bun:test and node:test: " + rest), self.told("."))
-        (self.repo / "b.test.js").unlink()
-        for settings, runner in ((None, "python3 -m unittest discover -s ."), ("pytest.ini", "python3 -m pytest .")):   # the command kgate itself would run for the Python half
-            (self.repo / "test_y.py").write_text("")
-            if settings:
-                (self.repo / settings).write_text("")
-            self.assertTrue(self.told(".").endswith("JavaScript tests: `run-and-wake -- kgate -- %s` runs its Python tests; for the others %s" % (runner, rest)), self.told("."))
+        self.assertTrue(self.told(".").endswith("has tests for bun:test and node:test: " + rest % "'a b.test.js'"), self.told("."))
+        (self.repo / "test_y.py").write_text("")
+        self.assertTrue(self.told(".").endswith("has Python and JavaScript tests: " + rest % "test_y.py"), self.told("."))
 
     def test_a_javascript_test_with_no_known_runner_gets_the_same_sentence(self):
         self.assertTrue(self.project("a.test.js", "a.test.js", "package.json").endswith("bun:test: " + self.LOOK_UP))
