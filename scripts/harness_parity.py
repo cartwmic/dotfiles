@@ -817,14 +817,9 @@ def alternatives(matcher):
     return set(text.split("|"))
 
 
-def fits(name, tool):
-    """Whether one alternative of a matcher lets a tool through. A piece that is no pattern by itself fits nothing, so it is reported."""
-    try:
-        return bool(re.fullmatch(name, tool))
-    except re.error:
-        return False
-
-
+# A matcher of ours holds plain tool names (T3's server in both spellings) or stands for every server. Any other pattern is reported: nobody can
+# read from it which tools it lets in.
+PLAIN, EVERY_SERVER = re.compile(r"(?:[\w:-]|\[-_\])+"), {"mcp__.*", "MCP:.*"}
 SHOWN = "it is shown {} here: name that tool in TOOLS, and its kind for this check in GUARDS"
 
 
@@ -838,10 +833,10 @@ def unnamed(harness, event, group):
                     for name in scripts - known if not {name, f"{action} {name}"} & set(NOT_GUARDS))
         tools = set().union(*(judged(guard, harness) for guard in guards))
         if tools and matcher not in (None, "", "*"):
-            # Anything but a plain name may only stand for every server: a pattern that fits a listed tool can also let in one that no list names.
-            every = tools & {TOOLS[harness]["server"][0]}
-            yield from ((in_command(guards[0], command)[0], SHOWN.format(name))
-                        for name in alternatives(matcher) - NO_TOOL.get(harness, set()) if not any(fits(name, tool) for tool in (tools if re.fullmatch(r"[\w:-]+", name.replace("[-_]", "-")) else every)))
+            yield from ((in_command(guards[0], command)[0], SHOWN.format(name)) for name in alternatives(matcher) - NO_TOOL.get(harness, set()) - EVERY_SERVER
+                        if not PLAIN.fullmatch(name) or not any(re.fullmatch(name, tool) for tool in tools))
+        yield from ((in_command(guard, command)[0], f"it runs on {matcher} here, and {guard} needs {GUARDS[guard][2]}")
+                    for guard in guards if isinstance(GUARDS[guard][2], str) and (matcher or "*") != GUARDS[guard][2])
 
 
 def check_wiring(home, profile, harness, script, scripts, guards, declared, ask_codex=codex_trust):

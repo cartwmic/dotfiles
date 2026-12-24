@@ -162,6 +162,9 @@ class Core(unittest.TestCase):
             ("claude", "PreToolUse", "Bash|Read", ours(vouch), {vouch}),                                          # a tool of another kind
             ("claude", "PreToolUse", "Bash|mcp__shartifacts__deploy_app", ours(vouch), {vouch}),                  # a tool in no list
             ("claude", "PreToolUse", r"Bash|mcp__shartifacts__\w+", ours(vouch), {vouch}),
+            ("claude", "PreToolUse", "Bash|mcp__[a-z-]+__[a-z_]+", ours("browse_only_hook.py"), {"browse_only_hook.py"}),
+            ("claude", "SessionStart", "compact", ours("caller_limits.py"), set()),
+            ("claude", "SessionStart", "compact|startup", ours("caller_limits.py"), {"caller_limits.py"}),        # also at another moment
             ("claude", "PreToolUse", "Bash|mcp__(?!plane|hindsight).*", ours("browse_only_hook.py"), {"browse_only_hook.py"}),   # cut in the middle: reported, no crash
             ("claude", "PreToolUse", "^mcp__t3[-_]code__(create_issue|comment_on_issue)$", ours("t3_text_gate.py"), set()),
             ("claude", "PreToolUse", "Bash|mcp__shartifacts__.*", ours(vouch), {vouch}),                          # a pattern can let in more than the list
@@ -1065,7 +1068,7 @@ class Installation(unittest.TestCase):
         fixture.install("skills")
         row = self.check_live(fixture, 1)
         self.assertEqual([(f["kind"], f["harness"], f["item"]) for f in row["failures"]],
-                         [("guard", "gemini", item) for item in sorted(sees("gemini", "browse-only", "protected-files", "shartifact-vouch", "caller-limits"))
+                         [("guard", "gemini", "caller_limits.py")] + [("guard", "gemini", item) for item in sorted(sees("gemini", "browse-only", "protected-files", "shartifact-vouch", "caller-limits"))
                           if not item.endswith("/run_command")])
 
     def test_a_new_check_in_one_harness_fails_until_it_is_named(self):
@@ -1092,7 +1095,7 @@ class Installation(unittest.TestCase):
         modifier.write_text(text.replace('matcher: "compact"', 'matcher: "startup"'))
         fixture = self.scratch_home(source=source)
         fixture.install("skills")
-        self.assertEqual([(f["kind"], f["harness"], f["item"]) for f in self.check_live(fixture, 1)["failures"]], [("guard", "claude", "role-reminder")])
+        self.assertEqual([(f["kind"], f["harness"], f["item"]) for f in self.check_live(fixture, 1)["failures"]], [("guard", "claude", "caller_limits.py"), ("guard", "claude", "role-reminder")])
 
     def test_a_skill_header_that_pi_cannot_read_fails(self):
         source = self.private_source("skill-header")
