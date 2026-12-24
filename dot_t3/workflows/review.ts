@@ -74,7 +74,7 @@ export function brief(p: Payload, item: Loaded, job: Job, all: string[], princip
     ...(job.answered?.length ? ["", "Already answered on this change, by the lead or the owner. Do not report one of these again, in other words either, unless its answer is wrong " +
       "or this diff makes it so. Then give its ID as the key, and say in breaks what the answer misses.",
       ...job.answered.map(({ id, where, breaks, mark, reason }) => id + ": " + where + " " + breaks + " Answer: " + mark + (reason ? ", " + reason : ""))] : []),
-    ...(job.refused?.length ? ["", "The owner said no to leaving these faults in. Report one that is still there or comes back, in other words or in another place too, and give its ID as the key.",
+    ...(job.refused?.length ? ["", "The owner said no to leaving these faults in. Report one that is still there or comes back, in other words or in another place too, and give its ID as the key. If one of them is why the work does not fit, start fitsReason with its ID and a colon.",
       ...job.refused.map(({ id, where, breaks }) => id + ": " + where + " " + breaks)] : []),
     "", ...asked,
     ...(job.kind === "full" && hints.length ? ["", "Hints from a small model. They may be wrong.", ...hints] : []),

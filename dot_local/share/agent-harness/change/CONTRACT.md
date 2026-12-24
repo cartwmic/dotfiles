@@ -268,11 +268,11 @@ Marking it `fixed` does not, because a fix is rechecked.
 The owner's no is about the fault, not about the ID. When a later round gives a
 fault he refused a new ID, `land` refuses the change until the new finding is fixed
 too, and `change settle --owner` does not ask him again. No answer is not a no.
-A finding is the same fault when it names the ID of the earlier one, when it says
-the same in the same words, or when both are doubts of one reviewer under the same
-approved text and it did not say in between that the work fits. So every later brief lists the faults the owner said no to and asks the
-reviewers to name the ID. If one words such a fault anew and names no ID, no code sees
-that it is the same.
+His newest answer about the fault counts, whichever ID he read it under.
+A finding is the same fault when it names the ID of the earlier one or says the same
+in the same words. A doubt names it at the start of its reason. So every later brief
+lists the faults the owner said no to and asks the reviewers to name the ID. If one
+words such a fault anew and names no ID, no code sees that it is the same.
 
 Every later brief lists the findings that were declined or left for a follow-up,
 whoever raised them, with the reason. A reviewer gives one again, under its ID, only

@@ -58,8 +58,7 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
     }
     // The owner's no is about the fault, whatever ID a later round gives it. So the fault has to be fixed.
     for (const { id, before, answeredAt } of await refusedBefore(record, key => evidence("answer", key))) {
-      const mark = record.marks[id];
-      if (mark?.mark === "fixed" || mark?.card || (override && Date.parse(answeredAt) < Date.parse(override.answeredAt!))) continue;
+      if (record.marks[id]?.mark === "fixed" || (override && Date.parse(answeredAt) < Date.parse(override.answeredAt!))) continue;
       reasons.push(id + " is " + before + " again, and the owner said no to this fault. Fix it");
     }
     // The lead settles the doubt of one reviewer, and every doubt on personal work.

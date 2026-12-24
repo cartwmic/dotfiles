@@ -1555,7 +1555,7 @@ cli('settle','7',later,'fixed'); fix('try-2',"print('a   b')\n");
 says=()=>({findings:[note({key:later,breaks:'It charges twice at night.',serious:true,already:true})]});
 // The third round no longer rechecks the first number, but it still hears of the no.
 const {brief}=(await review()).agents[0], no=brief.slice(brief.indexOf('The owner said no to leaving these faults in.'),brief.indexOf('This change was reviewed before.'));
-assert.equal(no.split('\n')[1],id+': price.py:1 '+why); assert(no.includes('give its ID as the key')); same(no.trim().split('\n').length,2);
+assert.equal(no.split('\n')[1],id+': price.py:1 '+why); assert(no.includes('give its ID as the key')); assert(no.includes('start fitsReason with its ID and a colon')); same(no.trim().split('\n').length,2);
 await refused(last+' is '+id+' again');
 // A real repair ends it, and so does his yes.
 cli('settle','7',last,'fixed'); fix('try-3',"print('a    b')\n"); says=()=>({}); await review();
@@ -2081,7 +2081,7 @@ assert.match(retry.sends[0].body,/by the owner's override\.$/); assert.equal(ret
 
     def test_a_run_that_ends_right_after_its_merge_says_so_once(self):
         self.journey(r"""
-const half=/ended: (cancelled|failed|refused)\.\nSummary: .*Merged, but the last steps did not all run\. Check the Plane item\. Tell the Coordinator .*, and Main .*, except a doubt that its reviewer took back\. /;
+const half=/ended: (cancelled|failed|refused)\.\nSummary: .*Merged, but the last steps did not all run\. Check the Plane item\. Tell the Coordinator .*, and Main .*, except a doubt that its reviewer took back or said again later\. /;
 const end=async(run,how='cancelled')=>{ t3Runs({[run.id]:ended}); await endOfRun('land',run.payload,how,run.id); };
 const fresh=()=>fs.rmSync(t3SendLog,{force:true});
 for(const at of ['serious-declined','plane-AGENT-467','tell-coordinator']) for(const how of ['cancelled','failed']){
@@ -2936,20 +2936,27 @@ const asked=marks(marks(round(empty,'a',[],no(a,'It drops line 2.'),no(b,'It add
 both(round(asked,'b',[],done(a),done(b)),['Findings for a follow-up:','#7 (serious): It drops line 2. (because)',count(1)],[]);
 const kept=marks(round(doubts,'b',[],no(a,'It still drops line 2.'),done(b)),'declined','card','2-astra-fits');
 both(kept,[left,held,count(2)],[left,held]);
-// A doubt repeats the last one of the same reviewer, so the answer to that one's card counts for it.
-const again=round(marks(doubts,'fixed','','1-nova-fits'),'b',[],no(a,'Line 2 is still not there.'),no(b,'It adds two pages.'));
-const card=marks(again,'declined','card','1-astra-fits');
-same(R.askedBefore(card),[{id:'2-astra-fits',before:['1-astra-fits']}]); same(R.askedBefore(again),[]);
-// Once the reviewer said that the work fits, its next doubt is a new one.
-const fitted=round(marks(doubts,'declined','card','1-astra-fits'),'b',[],done(a),done(b));
-same(R.askedBefore(round(fitted,'c',[],no(a,'It adds a report.'),done(b))),[]);
-// The newest answer counts, and a card without one does not hide the no before it.
-const twice=marks(card,'declined','card','2-astra-fits'), third=round(twice,'c',[],no(a,'Line 2 is missing.'),done(b));
-const answers=said=>key=>Promise.resolve(said[key.split('-').slice(3,4)[0]]??null);
-const refusals=async said=>(await R.refusedBefore(third,answers(said))).map(({id,before})=>id+' '+before);
-same(await refusals({1:{choice:'reject'}}),['2-astra-fits 1-astra-fits','3-astra-fits 1-astra-fits']);
-same(await refusals({1:{choice:'reject'},2:{choice:'approve'}}),['2-astra-fits 1-astra-fits']);
-same(await refusals({}),[]);
+""")
+
+    def test_which_finding_repeats_a_fault_the_owner_refused(self):
+        self.check(r"""
+const no=(seat,why)=>done(seat,{fits:false,fitsReason:why});
+const round=(record,head,found,...answers)=>answers.reduce((all,answer,i)=>R.addReview(all,all.rounds.length,answer,i?[]:found),R.newRound(record,at(head)));
+const card=(record,...ids)=>ids.reduce((all,id)=>R.addMark(all,id,mark('declined','because','card')),record);
+const one=card(round(empty,'a',[],no(a,'It drops line 2.')),'1-astra-fits');
+const next=why=>R.askedBefore(round(one,'b',[],no(a,why)));
+// The reviewer names the old doubt or says the same. Anything else it doubts is a new one, in the round that checks the repair too.
+same(next('1-astra-fits: line 2 is still not there.'),[{id:'2-astra-fits',before:['1-astra-fits']}]);
+same(next('It drops line 2.'),[{id:'2-astra-fits',before:['1-astra-fits']}]);
+same(next('Line 2 is back, but it adds a page.'),[]);
+// The owner's newest answer counts, whichever ID he read it under. A card without an answer hides no other one.
+const third=round(card(round(one,'b',[],no(a,'1-astra-fits: not there.')),'2-astra-fits'),'c',[],no(a,'2-astra-fits: missing.'));
+const refusals=async(...said)=>(await R.refusedBefore(third,key=>Promise.resolve(said.map(([choice,time],i)=>choice&&{id:i+1,choice,answeredAt:'2026-12-24T0'+time+':00:00Z'}).find(card=>card&&key===R.markKey(third,card.id+'-astra-fits'))??null))).map(({id,before})=>id+' '+before);
+same(await refusals(),[]);
+same(await refusals(['reject',1]),['2-astra-fits 1-astra-fits','3-astra-fits 1-astra-fits']);
+same(await refusals(['reject',2],['approve',1]),['2-astra-fits 1-astra-fits','3-astra-fits 1-astra-fits']);
+same(await refusals(['reject',1],['approve',2]),[]);
+same(await refusals(['approve',1],['reject',2]),['3-astra-fits 2-astra-fits']);
 """)
 
     def test_what_a_reviewer_is_told(self):

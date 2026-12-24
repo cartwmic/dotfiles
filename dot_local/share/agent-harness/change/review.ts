@@ -217,12 +217,10 @@ export function markQuestion(record: ReviewRecord, id: string, mark: Pick<Mark, 
     "Approve only if you accept this risk.");
 }
 
-// Every finding that repeats earlier ones with an owner card, newest first: the reviewer names the ID or says the same again.
-// A doubt is about the whole change, so under the same approved text a reviewer's next one repeats its last, unless it said in between that the work fits.
-export function askedBefore({ rounds, findings, marks }: ReviewRecord): { id: string; before: string[] }[] {
-  const fitted = ({ reviewer }: Finding, from: number, to: number) => rounds.slice(from, to).some(round => round.reviewers.some(({ name, fits }) => name === reviewer && fits));
-  const repeats = (item: Finding, old: Finding) => item.key === old.id || (item.key === old.key && item.where === old.where && item.breaks === old.breaks) ||
-    (isDoubt(item) && isDoubt(old) && item.reviewer === old.reviewer && rounds[item.round - 1].intent === rounds[old.round - 1].intent && !fitted(item, old.round, item.round - 1));
+// Every finding that repeats earlier ones with an owner card: its reviewer names the ID, a doubt at the start of the reason, or says the same again.
+export function askedBefore({ findings, marks }: ReviewRecord): { id: string; before: string[] }[] {
+  const repeats = (item: Finding, old: Finding) => item.key === old.id || (isDoubt(item) && item.breaks.startsWith(old.id + ":")) ||
+    (item.key === old.key && item.where === old.where && item.breaks === old.breaks);
   return findings.flatMap((item, i) => {
     const same = [item];
     for (const old of findings.slice(0, i).toReversed()) if (same.some(later => repeats(later, old))) same.push(old);
@@ -231,14 +229,12 @@ export function askedBefore({ rounds, findings, marks }: ReviewRecord): { id: st
   });
 }
 
-// The findings that repeat a fault the owner said no to, by the answer to the newest of them that has one. No answer is not a no.
+// The findings that repeat a fault the owner said no to, by his newest answer about it under any ID. No answer is not a no.
 export function refusedBefore(record: ReviewRecord, answer: (key: string) => Promise<{ choice: string; answeredAt: string } | null>) {
   return Promise.all(askedBefore(record).map(async ({ id, before }) => {
-    for (const old of before) {
-      const card = await answer(markKey(record, old));
-      if (card) return card.choice === "approve" ? [] : [{ id, before: old, answeredAt: card.answeredAt }];
-    }
-    return [];
+    const cards = await Promise.all([id, ...before].map(async from => ({ from, card: await answer(markKey(record, from)) })));
+    const [last] = cards.flatMap(({ from, card }) => card ? { from, ...card } : []).toSorted((a, b) => Date.parse(b.answeredAt) - Date.parse(a.answeredAt));
+    return last && last.choice !== "approve" && last.from !== id ? [{ id, before: last.from, answeredAt: last.answeredAt }] : [];
   })).then(found => found.flat());
 }
 
