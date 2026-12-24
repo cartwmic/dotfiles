@@ -4,8 +4,9 @@
     python3 tests/container-mode/codex_refusal_by_hand.py
 
 Needs Linux, bwrap, mise's Codex and the installed safety hooks (~/.local/share/agent-harness/hooks). Every case runs in a closed home: no network, no login, no other process. The only things
-changed in the rendered file are the address, which points to a stand-in model that asks for one command, and in the second case the hooks, which are cut out: that shows it is they that refuse.
-Exit 0 when all three cases are as expected. Run it again after a new Codex release line or a change to .chezmoitemplates/codex_hooks.
+changed in the rendered file are the address, which points to a stand-in model that asks for one command, and in the second case the hooks, which are cut out: that shows it is they that refuse. In the last
+one the folder with the scripts of the hooks is empty.
+Exit 0 when all four cases are as expected. Run it again after a new Codex release line or a change to .chezmoitemplates/codex_hooks.
 """
 import json
 import os
@@ -27,6 +28,7 @@ class Model(http.server.BaseHTTPRequestHandler):
     def do_GET(self): self.send_response(404); self.end_headers()
     def do_POST(self):
         raw = self.rfile.read(int(self.headers.get("content-length") or 0))
+        if not self.headers.get("authorization"): self.send_response(401); self.end_headers(); return   # as the model hub does
         if self.headers.get("content-encoding") == "zstd": raw = subprocess.run(["zstd", "-dc"], input=raw, capture_output=True).stdout
         body = json.loads(raw); seen.append((body, self.headers.get("authorization")))
         names = [t.get("name") or t.get("type") for t in body.get("tools", [])]
@@ -67,7 +69,7 @@ def rendered():
         return done.stdout.replace(t.URL, "http://127.0.0.1:8123"), t.KEY_FILE
 
 
-def closed_home(text, key_file):
+def closed_home(text, key_file, scripts=True):
     """What one `codex exec` did in a home that has only `text` as /etc/codex/config.toml, or no such folder."""
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
@@ -82,7 +84,7 @@ def closed_home(text, key_file):
         installs, checks = str(HOME / ".local/share/mise/installs"), str(HOME / ".local/share/agent-harness/hooks")
         done = subprocess.run(["bwrap", "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib", "/lib64", "--symlink", "usr/bin", "/sbin", "--proc", "/proc",
                                "--dev", "/dev", "--tmpfs", "/tmp", "--dir", "/etc", "--ro-bind", "/etc/passwd", "/etc/passwd", "--ro-bind", "/etc/ssl", "/etc/ssl", "--ro-bind-try", "/etc/ca-certificates", "/etc/ca-certificates",
-                               *mount, "--dir", "/var/empty", "--ro-bind", installs, installs, "--bind", str(tmp / "work"), "/work", "--ro-bind", checks, "/work/.local/share/agent-harness/hooks",
+                               *mount, "--dir", "/var/empty", "--ro-bind", installs, installs, "--bind", str(tmp / "work"), "/work", *(["--ro-bind", checks, "/work/.local/share/agent-harness/hooks"] if scripts else []),
                                "--ro-bind", str(tmp / "key"), key_file, "--ro-bind", str(tmp / "inside.py"), "/inside.py", "--unshare-net", "--unshare-pid", "--die-with-parent", "--clearenv",
                                "--setenv", "HOME", "/work", "--setenv", "CODEX_HOME", "/work/.codex", "--setenv", "PATH", "/usr/bin", "python3", "/inside.py", str(CODEX)], capture_output=True, text=True, timeout=120)
         try:
@@ -96,10 +98,11 @@ def main():
     print(subprocess.run([str(CODEX), "--version"], capture_output=True, text=True).stdout.strip())
     good, cases = True, (("the rendered file", text, lambda r: r["asked"] and not r["ran"] and r["told"] and r["hooks"] and all(h[1] for h in r["hooks"])),
                    ("the same file without its hooks", text[:text.index("[hooks]")] + text[text.index("[model_providers]"):], lambda r: r["asked"] and r["ran"]),
-                   ("no /etc/codex", None, lambda r: not r["asked"] and not r["ran"]))
+                   ("no /etc/codex", None, lambda r: not r["asked"] and not r["ran"]),
+                   ("no scripts of the hooks", text, lambda r: not r["ran"], False))
     with ThreadPoolExecutor() as pool:
-        results = list(pool.map(lambda case: closed_home(case[1], key_file), cases))
-    for (name, _, expected), result in zip(cases, results):
+        results = list(pool.map(lambda case: closed_home(case[1], key_file, *case[3:]), cases))
+    for (name, _, expected, *_), result in zip(cases, results):
         ok = bool(expected(result))
         good = good and ok
         print("%s  %s: %s" % ("AS EXPECTED" if ok else "WRONG", name, "the command ran" if result["ran"] else "the command did not run"))

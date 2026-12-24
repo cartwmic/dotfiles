@@ -166,6 +166,8 @@ class CheckFiles:
             elif part and part != ".":
                 out.append(part)
         top = [part for part in self.home.split("/") if part]
+        if out[:2] == ["etc", "codex"]:  # on the agent host a link to this folder
+            out[:2] = [*top, ".config", "codex-system"]
         if out[:len(top)] == top:
             return [part.lower() for part in out[len(top):]]
         return [] if out == top[:len(out)] else None

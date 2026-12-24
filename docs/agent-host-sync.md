@@ -7,7 +7,7 @@ The one switch is `follow` under `[agentHostSync]` in `.chezmoidata.toml`. Set i
 ## The three rules
 
 1. **One exact commit.** The agent host takes the commit that `dotfiles-apply` installed here: never a newer one, and it goes back when it stands ahead. It takes it whole. A file you left waiting on this computer is already new there.
-2. **Codex reads our part from one file,** `/etc/codex/config.toml`: the model provider and the safety hooks. Without that file Codex there has no model at all, so it never runs without the hooks.
+2. **Codex reads our part from one file,** `/etc/codex/config.toml`: the model provider and the safety hooks. Without that file Codex there has no model at all, and without the script of the shell check it gets no key, so it never runs without the hooks.
 3. **T3's program entries change only at a start.** T3 ends the running chats of a program when its entry in T3's settings file changes. So a run from here leaves that file to the next start of the agent host, which applies the dotfiles before T3 runs. That can take a week or more. Nothing is restarted for it.
 
 ## Following
@@ -22,7 +22,9 @@ The one switch is `follow` under `[agentHostSync]` in `.chezmoidata.toml`. Set i
 
 A skipped run is not tried again by itself: the next apply here brings the newest commit. What this computer installed while a run was at work is sent right after it, however that run ended.
 
-A file edited by hand on the agent host is never overwritten by a run: the apply there ends as `held`, and no setup script runs until somebody decides (`dotfiles-update --take-source PATH` or `--keep-local PATH` there). Going back to an older commit leaves a file on disk that only the newer commits added.
+A file edited by hand on the agent host is never overwritten by a run: the apply there ends as `held`, and no setup script runs until somebody decides (`dotfiles-update --take-source PATH` or `--keep-local PATH` there). Going back to an older commit leaves a file on disk that only the newer commits added. That happens only when the agent host took a newer commit by itself before it followed; the next commits from here bring the file again.
+
+While it follows, a `dotfiles-apply` typed on the agent host is refused (`follows`): only this computer changes the dotfiles there.
 
 ## Comparing
 
@@ -53,7 +55,7 @@ Change course when the agent host is more than 60 minutes behind on three days i
 
 ## Switching it off
 
-Set `follow = false`, merge, and apply here. The agent host gets that commit too, one last time, and its commit file is removed: from then on its starts take the newest tested commit. If it cannot be reached, the next apply here tries again.
+Set `follow = false`, merge, and apply here. The agent host gets that commit too, one last time, and its commit file is removed: from then on its starts take the newest tested commit. If it cannot be reached, or T3 updates there or here at that moment, the next apply here tries again.
 
 With that commit `~/.config/codex-system/config.toml` and Codex's mise line go away by themselves, so Codex there cannot answer any more and nothing of it grows old unseen. What stays is harmless: the installed program, `~/.codex/AGENTS.md` and `~/.codex/rules`, and T3's `codex` entry, which shows as not ready. To remove them: take the entry out in T3's settings, then `mise uninstall --all codex` and `rm ~/.codex/AGENTS.md ~/.codex/rules/agent-guard.rules` there.
 

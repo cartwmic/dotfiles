@@ -196,9 +196,19 @@ class AgentHost(Scratch):
         config = tomllib.loads(text)
         self.assertEqual(sorted(config), ["hooks", "model_provider", "model_providers"])   # both in one file, so there is no Codex without the hooks
         provider = config["model_providers"][config["model_provider"]]
-        self.assertEqual((provider["base_url"], provider["wire_api"], provider["auth"]), (URL + "/v1", "responses", {"command": "cat", "args": [KEY_FILE]}))   # the key's file, not the key
+        self.assertEqual((provider["base_url"], provider["wire_api"], provider["auth"]), (URL + "/v1", "responses", {"command": "sh", "args": ["-c", provider["auth"]["args"][1]]}))
+        self.assertIn(KEY_FILE, provider["auth"]["args"][1])   # the key's file, not the key
         self.assertNotIn("op://", text)
         self.assertFalse((self.home / ".codex/auth.json").exists())
+
+    def test_codex_gets_no_key_when_the_script_of_the_safety_check_is_missing(self):
+        key = self.tmp / "key"
+        key.write_text("a-key")
+        auth = next(iter(tomllib.loads((self.home / CODEX_FILE).read_text())["model_providers"].values()))["auth"]
+        get = lambda home: subprocess.run([auth["command"], *(word.replace(KEY_FILE, str(key)) for word in auth["args"])], capture_output=True, text=True, env={"HOME": str(home), "PATH": os.environ["PATH"]}, timeout=30)
+        self.assertEqual((get(self.home).returncode, get(self.home).stdout), (0, "a-key"))
+        without = get(self.tmp / "nobody")
+        self.assertEqual((without.returncode != 0, without.stdout), (True, ""))
 
     def test_codex_has_the_hooks_of_every_other_machine(self):
         installer = self.chezmoi("execute-template", (ROOT / "dot_codex/modify_hooks.json.tmpl").read_text())

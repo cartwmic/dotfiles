@@ -249,7 +249,7 @@ def to_send():
 
 def still_follows():
     """Whether the agent host may still keep a commit of ours: a run was sent with following on, and none got through since it was switched off."""
-    return next((row["following"] for row in rows(LOG) if row["action"] == "follow" and (row["following"] or row["outcome"] == "followed")), False)
+    return next((row.get("following") for row in rows(LOG) if row["action"] == "follow" and (row.get("following") or row["outcome"] == "followed")), False)
 
 
 def follow():
@@ -278,11 +278,22 @@ def follow():
             return int(row["outcome"] == "failed")
 
 
+def told(waits):
+    """Whether a message already named this change that waits, and nothing else was seen since: the same change can come again later."""
+    for row in rows(LOG):
+        if row["action"] == "compare" and row["equal"] is not None:
+            if row.get("waits") != waits:
+                return False
+            if row.get("not_told", "not sent") is None:
+                return True
+    return False
+
+
 def differences(here, there):
     """The names that differ, without those that differ on purpose. A change of T3's settings that waits for the next start counts until one message named it: that start can be a week away."""
     mine, theirs = here["things"], there["things"]
     found = [name for name in sorted(set(mine) | set(theirs)) if mine.get(name) != theirs.get(name) and name not in DIFFERENT_ON_PURPOSE] + there["wrong"]
-    if there["waits"] and not any(row.get("waits") == there["waits"] and row.get("not_told", "not sent") is None for row in rows(LOG)):
+    if there["waits"] and not told(there["waits"]):
         found.append("waits for the next start there: ~/" + T3_SETTINGS)
     return found
 
@@ -307,6 +318,7 @@ def compare(telling):
     try:
         there = on_agent_host(COMPARE_LIMIT - 15, "there-look")
         here = look()
+        here["things"]["commit"] = to_send()[0]   # what was installed; the checkout can be ahead of it
         row.update(different=differences(here, there), waits=there["waits"])
         row.update(equal=not row["different"], versions={"here": here["versions"], "there": there["versions"]})
     except Exception as error:   # an error's own text can quote what was read, so only our own words and its kind are shown
@@ -322,7 +334,7 @@ def compare(telling):
 
 
 def main(argv):
-    if argv == ["follow"]:
+    if argv[:1] == ["follow"]:   # the dotfiles-apply that installs this version still adds the commit
         return follow()
     if argv in (["compare"], ["compare", "--tell"]):
         return compare("--tell" in argv)

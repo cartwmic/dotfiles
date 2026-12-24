@@ -3,9 +3,10 @@ chezmoi deletes a file that renders empty. Codex takes the hooks of this file as
 {{- if eq (printf "%v" .agentHostSync.follow) "true" -}}
 {{- $container := includeTemplate "container" . | fromJson -}}
 # From the dotfiles: the model hub and the safety hooks of every machine (.chezmoitemplates/codex_hooks). The key is not here: Codex reads its file through the command below.
+# A hook whose script is missing lets a command through, so that command gives no key then, and Codex cannot answer.
 {{ dict
   "model_provider" "cliproxy"
   "model_providers" (dict "cliproxy" (dict "name" "CLIProxy hub" "base_url" (printf "%s/v1" $container.cliproxyUrl) "wire_api" "responses" "supports_websockets" true
-    "auth" (dict "command" "cat" "args" (list $container.cliproxyKeyFile))))
+    "auth" (dict "command" "sh" "args" (list "-c" (printf "test -r \"$HOME/.local/share/agent-harness/hooks/refuse_pattern_kill.py\" && cat %s" (includeTemplate "shquote" $container.cliproxyKeyFile))))))
   "hooks" (includeTemplate "codex_hooks" . | fromJson) | toToml }}
 {{- end -}}

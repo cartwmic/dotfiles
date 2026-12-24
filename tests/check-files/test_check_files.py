@@ -45,6 +45,12 @@ class Paths(unittest.TestCase):
             self.assertTrue(files.writes("/h/.claude/settings.json"))
             self.assertFalse(files.writes("/h/notes"))
 
+    def test_codexs_system_folder_is_the_folder_it_links_to_on_the_agent_host(self):
+        files = check_files.CheckFiles(HOME, [".config/codex-system/"])
+        for path in ("/etc/codex/config.toml", "/etc/codex/../codex/hooks.json", "/h/.config/codex-system/config.toml"):
+            self.assertTrue(files.writes(path), path)
+        self.assertEqual((files.removes("/etc/codex"), files.writes("/etc/codexes/a"), FILES.writes("/etc/codex/config.toml")), ("target", False, False))
+
     def test_the_built_in_list_is_part_of_the_real_one(self):
         rows = tomllib.loads((ROOT / ".chezmoidata.toml").read_text())["checkFiles"]["files"]
         real = check_files.CheckFiles(HOME, [row["path"] for row in rows])

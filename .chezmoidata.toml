@@ -52,7 +52,7 @@ files = [
   { path = ".claude/settings.local.json" },
   { path = ".codex/hooks.json" },
   { path = ".codex/config.toml" },
-  { path = ".config/codex-system/" },  # the same two in one file, on the agent host (/etc/codex)
+  { path = ".config/codex-system/", profile = "personal" },  # the same two in one file, on the agent host, where /etc/codex is a link to it
   { path = ".cursor/hooks.json" },
   { path = ".cursor/hooks/browse_only_guard.py" },
   { path = ".cursor/hooks/shell_guard.py" },

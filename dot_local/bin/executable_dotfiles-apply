@@ -57,7 +57,7 @@ Every run, a refused one too, appends one JSON line to ~/.local/state/dotfiles-a
 asked (the sha it was given or the checkout's base), commit (the tested commit), run (the CI run that tested it, "kgate receipts of #N, #M" for a curated apply, or "--kept-commit"), curated, prs, paths (what was applied), scripts (what a script said that this run started for a named or current file), requested (the paths named),
 left (the paths --leave-pending named), open_runs (the ids of the open runs it stopped on), allowed_runs (the ids of open runs overridden with --allow-open-run),
 whole, dry_run, caller (the T3, Codex or Claude session id when the environment gives one) and reason. Outcomes: applied, nothing-to-do (no file to apply; `scripts` says when a script still did something), dry-run; wrong usage: usage (exit 2);
-refused: untested, source-not-main, profile, hooks, stopped, source-dirty, source-not-behind, other-pending, open-runs, t3-updates; failed: gate-error, failed, held, still-pending, t3-error. "Was this applied from a tested
+refused: follows (this host takes only the commit another computer gives it), untested, source-not-main, profile, hooks, stopped, source-dirty, source-not-behind, other-pending, open-runs, t3-updates; failed: gate-error, failed, held, still-pending, t3-error. "Was this applied from a tested
 commit" is `grep '"outcome": "applied"'`; applies and refusals per day are counts of that file.
 
 Tests: tests/dotfiles-apply. Environment: DOTFILES_APPLY_CHEZMOI_ARGS adds global chezmoi flags (the tests use it for a scratch source and destination).
@@ -475,6 +475,8 @@ def apply(args, record, home, source, argv):
         if why:
             raise Stop("t3-updates", why)
 
+    if not args.kept_commit and os.path.exists(os.path.expanduser(KEPT_COMMIT)):
+        raise Stop("follows", "this host follows another computer (docs/agent-host-sync.md in the dotfiles): it has exactly what is installed there. Run dotfiles-apply on that computer; this host takes it right after.")
     git(source, "fetch", "--quiet", "origin")
     asked = kept_commit(source) if args.kept_commit else args.contains or git(source, "merge-base", "HEAD", "origin/main").stdout.strip()
     record["asked"] = asked

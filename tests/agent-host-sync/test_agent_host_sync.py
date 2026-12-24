@@ -454,6 +454,25 @@ print(s.set_chosen({"sidebarAutoSettleAfterDays": 5}))"""
         self.assertGreaterEqual(row["seconds"], 2)
 
 
+    def test_the_dotfiles_apply_from_before_this_version_starts_the_first_run(self):
+        self.run_here(sys.executable, SYNC, "follow", self.head(self.here))   # it still names the commit
+        self.assertEqual(self.log()[-1]["outcome"], "followed")
+
+    def test_an_older_log_line_without_the_switch_is_no_reason_to_send_anything(self):
+        (self.here / ".config/agent-harness/agent-host-follow").write_text("off\n")
+        (self.here / ".local/state/agent-ops/agent-host-sync.jsonl").write_text(json.dumps({"action": "follow", "outcome": "skipped"}) + "\n")
+        self.assertEqual((self.follow()["reason"], self.ssh_calls()), ("following is switched off", []))
+
+    def test_an_agent_there_cannot_install_anything_by_itself_while_it_follows(self):
+        self.follow()
+        mine = self.head(self.there)
+        newer = self.source({"dot_rules": "two\n"})
+        for words in ((), ("--contains", newer, "--whole-commit"), ("~/.rules",)):
+            done = self.run_here("dotfiles-apply", *words, HOME=str(self.there))
+            self.assertEqual((done.returncode, "follows another computer" in done.stdout + done.stderr), (1, True), done.stdout + done.stderr)
+        self.assertEqual((self.head(self.there), self.rules_there()), (mine, "one\n"))
+
+
 class Comparing(World):
     def test_two_equal_computers(self):
         code, row = self.compare()
@@ -485,6 +504,8 @@ class Comparing(World):
         self.follow()
         self.assertEqual(self.compare()[0], 0)   # a script that runs on every apply is always listed there and says nothing
         self.source({"dot_rules": "three\n"})
+        git(self.here / ".local/share/chezmoi", "pull", "-q", "--ff-only")   # the checkout here moved on, and nothing was installed from it
+        self.assertEqual(self.compare()[0], 0)
         git(self.there / ".local/share/chezmoi", "pull", "-q", "--ff-only")
         self.start_there()
         self.assertEqual(self.compare()[1]["different"], ["commit"])
@@ -509,6 +530,9 @@ class Comparing(World):
         self.assertEqual((self.w / "messages").read_text().count("to the-coordinator"), 2)
         self.start_there()
         self.assertIsNone(self.compare()[1]["waits"])
+        entry = {"claudeAgent": {"driver": "claudeAgent"}, "codex": {"driver": "codex"}}
+        self.settings(self.there, providerInstances=entry)   # the same change waits a second time
+        self.assertEqual(self.compare("--tell")[1]["different"], named)
 
     def test_a_tool_server_with_another_address_is_named(self):
         servers = json.loads((self.there / ".claude.json").read_text())
