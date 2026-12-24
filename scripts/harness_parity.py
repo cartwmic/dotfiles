@@ -817,7 +817,7 @@ def unnamed(harness, event, group):
     """(name, what to do) for a hook of ours that no list here names: then nobody has said which harnesses need it, or for which tools."""
     for action, command, matcher in commands(harness, event, group):
         guards = [guard for guard in GUARDS if GUARDS[guard][0] == action and in_command(guard, command)]
-        scripts = set(re.findall(r"[\w-]+\.(?:py|sh|ts|js|mjs)\b|(?<=/bin/)(?!python3\b)[\w-]+", command)) or {command[:60]}
+        scripts = set(re.findall(r"[\w-]+\.(?:py|sh|ts|js|mjs)\b|(?<=\w/bin/)(?<!/usr/bin/)[\w-]+", command)) or {command[:60]}
         known = {name for guard in guards for name in in_command(guard, command)}
         yield from ((name, "a new check: name it in GUARDS or NOT_GUARDS")
                     for name in scripts - known if not {name, f"{action} {name}"} & set(NOT_GUARDS))
