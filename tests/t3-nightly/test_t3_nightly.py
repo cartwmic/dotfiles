@@ -104,8 +104,6 @@ class Nights(Case):
 
             def call(self, row, what, *args, seconds=0):
                 name, how = row["name"], after.get(row["name"], "good")
-                if how == "asleep":
-                    return {"answers": None}
                 if what == "programs":
                     assert "login" not in row
                     return programs or [{"program": "claudeAgent", "result": "done"}]
@@ -177,15 +175,6 @@ class Nights(Case):
         line, = self.night(why=lambda asked, now: "no whole copy on another machine: chats")
         self.assertEqual((line["result"], line["why"], self.asked, self.told), ("skipped", "no whole copy on another machine: chats", [], []))
         self.assertEqual(self.slept, [])
-
-    def test_the_fifth_night_in_a_row_without_an_answer_is_told_and_then_only_the_tenth(self):
-        told = []
-        for how in ["asleep"] * 4 + ["good"] + ["asleep"] * 4 + ["backup"] + ["asleep"] * 11 + ["backup"] * 6:   # a night left out for a backup is no sleep
-            self.night({"work-computer": how}, why=lambda asked, now: "a backup runs" if how == "backup" and asked == 4 else None)
-            told.append(len(self.told))
-            if self.told:
-                self.assertIn("work-computer did not answer %d nights in a row. Change the hour" % (5 * sum(told)), self.told[0])
-        self.assertEqual(told, [0] * 14 + [1] + [0] * 4 + [1] + [0] * 7)
 
     def test_the_checks_are_made_again_before_each_machine(self):
         lines = self.night(why=lambda asked, now: "a backup runs" if asked == 2 else None)

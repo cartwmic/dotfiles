@@ -11,7 +11,6 @@ import datetime as dt
 import fcntl
 import http.client
 import importlib
-import itertools
 import json
 import os
 import re
@@ -246,14 +245,14 @@ def visit(world, row, newest, line):
     line["before"] = line["after"] = seen.get("answers")
     if not line["before"]:
         if app and asleep(seen):
-            return line.update(result="skipped", why="it does not answer", asleep=True)
+            return line.update(result="skipped", why="it does not answer")
         raise Failed(seen.get("failed") or ("the look at it ended without a word" if app else "T3 does not answer"))
     if number(newest) > number(line["before"]):
         begun = away = world.now()
         said = world.call(row, "update", newest, seconds=1800 if app else 700) or {}
         if said.get("lost"):   # before the install, so nothing was installed
             if asleep(world.call(row, "look") or {}):
-                return line.update(result="skipped", why="it stopped answering before the install", asleep=True)
+                return line.update(result="skipped", why="it stopped answering before the install")
             raise Failed("%s was not installed: %s" % (newest, said["lost"]))
         if said.get("refused"):
             raise Failed("T3 refused the update to %s: %s" % (newest, said["refused"]))
@@ -295,8 +294,6 @@ def night(world, machines):
             told.append("It stopped at %s: %s. Nothing more was updated that night." % (row["name"], line["why"]))
         told += ["%s could not be updated on %s: %s." % (p["program"], row["name"], p["why"]) for p in line.get("programs", []) if p["result"] == "failed"]
         log(line)
-        if line.get("asleep") and slept(row["name"]) % 5 == 0:
-            told.append("%s did not answer %d nights in a row. Change the hour of the timer?" % (row["name"], slept(row["name"])))
         if line["result"] != "done":
             break
     return "\n".join(["The nightly update of %s:" % date, *told, "Log: ~/.local/state/agent-ops/t3-nightly.jsonl"]) if told else None
@@ -321,12 +318,6 @@ def log(line):
     with open(LOGS / "t3-nightly.jsonl", "a") as handle:
         handle.write(json.dumps(line) + "\n")
     print(json.dumps(line))
-
-
-def slept(machine):
-    """How many of the machine's last lines in the log, in a row, say that it did not answer."""
-    lines = [line for line in (LOGS / "t3-nightly.jsonl").read_text().splitlines() if '"machine": "%s"' % machine in line]
-    return len(list(itertools.takewhile(lambda line: '"asleep": true' in line, reversed(lines))))
 
 
 def main(argv, world=None):

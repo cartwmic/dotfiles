@@ -32,7 +32,7 @@ Put a row in `~/.config/agent-harness/t3-nightly.json` (source `dot_config/priva
 
 The work computer runs T3 as a desktop app, and the job reaches it over the internet address of the link that this computer's T3 has to it. The job goes there last. It asks the app to download the build, then to install it; the app opens again by itself. Done means that it answers on that build or a newer one.
 
-- **Asleep or offline:** a line `skipped` in the log and no message. When it did not answer five nights in a row, one message asks whether to change the hour of the timer, and another one after five more. Any other line for that machine starts the count again, also a night skipped for a backup. A fault on this side, such as 1Password not answering or a link without an internet address, is a failure with a message.
+- **Asleep or offline:** a line `skipped` in the log and no message. After 5 skipped nights in a row, change the hour of the timer. A fault on this side, such as 1Password not answering or a link without an internet address, is a failure with a message.
 - **T3 says no,** for example because the company switched updates off: one message with T3's reason, and nothing else is tried.
 - **Only T3:** the job does not update the agent programs there, and its login has no right to. T3's own switch does that, once it is turned on: Settings → Providers → Advanced → **Automatically update provider CLIs**. It is off by default.
 - **No copy of the chats:** T3 makes none before it updates a desktop app, and it cannot go back by itself.
