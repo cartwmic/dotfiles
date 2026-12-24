@@ -3752,11 +3752,13 @@ def names_image(root):
 
 def other_tests(path, root):
     """What to type for tests that `kgate test` does not run: the usual command of each project whose own file is nearest, in that file's folder, else LOOK_UP. No file is read and nothing is
-    guessed: a Gemfile or a Gradle file does not say what runs the tests, and a Maven module below another one may need the one above."""
+    guessed: a Gemfile or a Gradle file does not say what runs the tests, also beside another project's file, and a Maven module below another one may need the one above."""
     folder = path if os.path.isdir(path) else os.path.dirname(path)
     marks = {mark: cmd for mark, ending, cmd in PROJECTS if folder == path or path.endswith(ending)}
     at = nearest(folder, root, *marks)
     package = os.path.normpath(os.path.join(os.path.relpath(folder, at or root), "..." if folder == path else "."))
+    if at and any(os.path.exists(os.path.join(at, name)) for name in marks if marks[name] is None and name not in ("package.json", "pyproject.toml")):   # those two stand in many projects of other kinds
+        return LOOK_UP
     cmds = [cmd.replace("%s", shlex.quote("." if package == "." else "./" + package)) for mark, cmd in marks.items() if cmd and at and os.path.exists(os.path.join(at, mark))
             and not (mark == "pom.xml" and at != root and nearest(os.path.dirname(at), root, mark))]
     if not cmds:
@@ -3948,6 +3950,8 @@ def test_main(args):
         say(note)
     # the cluster gets no ignored file, so no node_modules: the test's own packages are installed there first
     away = ["--", "sh", "-c", "npm ci && " + shlex.join(cmd)] if cmd[0] in ("npx", "node", "bun") and os.path.exists("package-lock.json") else ["--", *cmd]
+    if cmd[0] in NOT_ON_IMAGE and not names_image(nearest(cwd, "/", ".git") or cwd):   # uv: the standard image has it not, so the job fetches it first
+        away = ["--", *shlex.split(with_language(shlex.join(cmd)))]
     if settings and not one:
         say("on the cluster, in %s: %s" % (cwd, rec["cmd"]))
         return None, away

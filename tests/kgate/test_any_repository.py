@@ -3,6 +3,8 @@
 The client runs with the fake cluster of test_kgate, whose fake pod runs kgate's own pod side as a process. The agent of the machine, which an unknown job tries before anything
 else, is a port of this machine whose queue is full: a connection to it gets no answer, which is what the network rule looks like. One that answers is a cluster without the rule.
 """
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -452,7 +454,7 @@ class Test(unittest.TestCase):
         for typed, files, want in (
                 ("p/u/x_test.go", ["go.mod"], "mise exec go -- go test ./p/u'"), ("x_test.go", ["go.mod"], "mise exec go -- go test .'"), ("p", ["go.mod", "p/x_test.go"], "mise exec go -- go test ./p/...'"),
                 ("p/a.rs", ["Cargo.toml"], "kgate -- cargo test"), ("p/ATest.java", ["pom.xml"], "mise exec java maven -- mvn test'"),
-                ("p", ["go.mod", "package.json", "p/x"], "mise exec go -- go test ./p/...'"), ("p/ATest.java", ["pom.xml", "gradlew"], "mise exec java maven -- mvn test'"),
+                ("p", ["go.mod", "package.json", "p/x"], "mise exec go -- go test ./p/...'"),
                 ("x_test.go", ["go.mod", "Cargo.toml", "package.json"], "mise exec go -- go test .'")):   # a file's ending says which project it belongs to
             said = self.project(typed, *([] if typed == "p" else [typed]), *files)
             self.assertIn("runs no others: kgate runs these with `run-and-wake -- kgate -- ", said)
@@ -464,7 +466,7 @@ class Test(unittest.TestCase):
 
     def test_what_no_project_file_settles_gets_one_sentence_and_no_guess(self):
         for typed, *files in (("p/a_spec.rb", "Gemfile"), ("p/ATest.java", "build.gradle"), ("p/m/ATest.java", "pom.xml", "p/m/pom.xml"), ("p/a.zig", "go.mod"), ("p/x_test.go",),
-                              ("p", "go.mod", "p/package.json")):
+                              ("p", "go.mod", "p/package.json"), ("p", "Cargo.toml", "Gemfile", "p/x"), ("p/ATest.java", "pom.xml", "gradlew")):
             said = self.project(typed, *([] if typed == "p" else [typed]), *files)
             self.assertTrue(said.endswith("runs no others: " + self.LOOK_UP), (typed, files, said))
 
@@ -476,6 +478,17 @@ class Test(unittest.TestCase):
         self.assertTrue(self.told(".").endswith("has tests for bun:test and node:test: " + rest % "'a b.test.js'"), self.told("."))
         (self.repo / "test_y.py").write_text("")
         self.assertTrue(self.told(".").endswith("has Python and JavaScript tests: " + rest % "test_y.py"), self.told("."))
+
+    def test_a_python_test_that_needs_uv_goes_to_the_cluster_with_uv_fetched_unless_our_image_has_it(self):
+        for name in ("pytest.ini", "uv.lock"):
+            (self.repo / name).write_text("")
+        run = "uv run python3 -m pytest test_y.py"
+        for ours, settings, want in ((False, None, ["sh", "-c", K.FETCH % ("uv", run)]), (True, 'image = "%s"\n' % T.DIGEST, run.split())):
+            if ours:
+                T.git(self.repo, "config", "remote.origin.url", "https://github.com/cartwmic/x")
+                (self.repo / "kgate.toml").write_text(settings)
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(K.test_main(["test_y.py"]), (None, ["--", *want]))
 
     def test_a_javascript_test_with_no_known_runner_gets_the_same_sentence(self):
         self.assertTrue(self.project("a.test.js", "a.test.js", "package.json").endswith("bun:test: " + self.LOOK_UP))
