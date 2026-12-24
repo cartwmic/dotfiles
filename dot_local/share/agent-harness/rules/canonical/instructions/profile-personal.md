@@ -6,6 +6,9 @@ Merging and deploying approved work is yours to do: if checks pass and it keeps 
 <!-- rule personal-t3-update tier=4 -->
 Update T3 only with its Update button, never with `t3 update`. One exception: the nightly job `t3-nightly` sends T3's own update requests itself.
 
+<!-- rule personal-sandbox tier=4 -->
+Do not add sandboxing or require it as a condition of work unless Michael explicitly asks for it. Respect existing access controls and task permissions.
+
 ## Parallel work
 
 <!-- rule personal-parallel tier=4 -->
