@@ -125,6 +125,8 @@ OWNERSHIP = (
     "Ownership. A codebase you work in is yours: what it's for and how it's built are your call, and you'll keep "
     "building on it. Merge duplicate code and fix bugs you find nearby. The escalation rules below still hold."
 )
+NO_SANDBOX = ("Do not add sandboxing or require it as a condition of work unless Michael explicitly asks for it. "
+              "Respect existing access controls and task permissions.")
 SCHEDULE_HEADING = "## Scheduled work"
 SCHEDULE_RULE = (
     "A schedule is agent work if a run starts or messages a model. On personal hosts, standing agent schedules run "
@@ -326,6 +328,16 @@ class InstructionProfileTests(unittest.TestCase):
                     text = render(template, profile)
                     self.assertEqual(text.count(DOGFOOD), 1)
                     self.assertEqual(text.count("Dogfood, not trials."), 1)
+
+    def test_the_no_sandbox_rule_is_in_every_personal_render_once_and_in_no_other(self):
+        # Presence and count only. The work computer keeps its instructions as they are.
+        self.assertEqual(render(GEMINI, "personal").split("\n").count(NO_SANDBOX), 1)
+        for name, template in {**TEMPLATES, "cursor": CURSOR}.items():
+            for profile in ("personal", "axon-work-computer", "termux"):
+                with self.subTest(harness=name, profile=profile):
+                    text = render(template, profile)
+                    self.assertEqual(text.split("\n").count(NO_SANDBOX), int(profile == "personal"))
+                    self.assertEqual("sandbox" in text.lower(), profile == "personal")
 
     def test_personal_seat_section_points_at_the_file_and_has_no_table(self):
         for name, template in {**TEMPLATES, "cursor": CURSOR, "gemini": GEMINI, "worker": WORKER}.items():
