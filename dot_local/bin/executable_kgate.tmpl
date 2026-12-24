@@ -786,11 +786,40 @@ def project_text(path, root, sent=None):
         return ""
 
 
-GRADLE_FILES = ("build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts", "gradlew")
+GRADLE_FILES = ("settings.gradle", "settings.gradle.kts", "gradlew", "build.gradle", "build.gradle.kts")
+# (Java, the first Gradle that runs on it), newest first: docs.gradle.org/current/userguide/compatibility.html
+GRADLE_RUNS_ON = ((21, (8, 5)), (17, (7, 3)), (11, (5, 0)), (8, (2, 0)))
+GRADLE_DOWNLOADS = (7, 6)   # the first Gradle that takes a plugin for downloading Javas
+# Gradle's own start settings, in a folder of the job: with this plugin Gradle downloads every Java that a build asks for. A build with a plugin of its own for that keeps it: each brings jvm-toolchain-management
+GRADLE_INIT = """initscript {
+    repositories { gradlePluginPortal() }
+    dependencies { classpath "org.gradle.toolchains:foojay-resolver:1.0.0" }
+}
+settingsEvaluated { settings ->
+    if (org.gradle.util.GradleVersion.current().baseVersion >= org.gradle.util.GradleVersion.version("7.6") && !settings.pluginManager.hasPlugin("jvm-toolchain-management")) {
+        settings.pluginManager.apply(org.gradle.toolchains.foojay.FoojayToolchainsConventionPlugin)
+    }
+}
+"""
 
 
-def project_languages(cwd, root, sent=None):
-    """What the project files nearest to `cwd` ask for that the standard image does not have: [(tool, version, file)]. Node is on the image: `node_wish` is compared there, in the job."""
+def gradle_build(cwd, root, sent=None, program=None):
+    """The Gradle build at `cwd`: (the file that shows it, its folder, the version its wrapper names or None, has it a wrapper?, the Java it runs on), or None. Read are only two small files that Gradle writes itself: the wrapper's
+    settings, and the one that names the Java of its daemon. `program`: the one that was typed. A typed `gradlew` is the wrapper, wherever it stands, and with `gradle` there is none."""
+    top = nearest(cwd, root, "settings.gradle", "settings.gradle.kts") or nearest(cwd, root, "gradlew") or nearest(cwd, root, *GRADLE_FILES)
+    if not top:
+        return None
+    typed = os.path.basename(program or "")
+    wrapper = os.path.dirname(os.path.normpath(os.path.join(cwd, program))) if typed == "gradlew" else top if typed != "gradle" and os.path.exists(os.path.join(top, "gradlew")) else None
+    version = re.search(r"^distributionUrl=.*/gradle-(\d+)\.(\d+)", project_text(os.path.join(wrapper, "gradle/wrapper/gradle-wrapper.properties"), root, sent), re.M) if wrapper else None
+    version = tuple(map(int, version.groups())) if version else None
+    daemon = re.search(r"^toolchainVersion=(8|11|1[6-9]|[2-9]\d)\s*$", project_text(os.path.join(wrapper or top, "gradle/gradle-daemon-jvm.properties"), root, sent), re.M)
+    java = int(daemon[1]) if daemon else next((java for java, least in GRADLE_RUNS_ON if (version or (99, 0)) >= least), 8)
+    return next(name for name in GRADLE_FILES if os.path.exists(os.path.join(top, name))), top, version, bool(wrapper), java
+
+
+def project_languages(cwd, root, sent=None, program=None):
+    """What the project files nearest to `cwd` ask for that the standard image does not have: [(tool, version, file)]. `program`: the one that was typed. Node is on the image: `node_wish` is compared there, in the job."""
     found, at = [], lambda name: os.path.join(nearest(cwd, root, name) or "", name)
     read_text = lambda path: project_text(path, root, sent)
     here = lambda name: nearest(cwd, root, name) is not None
@@ -801,8 +830,15 @@ def project_languages(cwd, root, sent=None):
     if here("pom.xml"):
         named = first(r"<(?:maven\.compiler\.(?:release|source|target)|java\.version)>\s*(?:1\.)?(\d+)\s*<", read_text(at("pom.xml")))
         found += [("java", "temurin-%d" % max(21, int(named or 0)), "pom.xml"), ("maven", "3", "pom.xml")]   # Java 21 builds for every version from 8 on
-    elif nearest(cwd, root, *GRADLE_FILES):
-        found.append(("java", None, "Gradle"))   # which Java and which Gradle a build needs is in its code: the first line says what to type
+    build = gradle_build(cwd, root, sent, program)
+    if build:   # a Java to run Gradle on. The ones a build asks for are in its code: Gradle downloads those (GRADLE_INIT)
+        mark, top, version, wrapper, java = build
+        java = ("java", "temurin-%d" % java, "to run Gradle%s" % (" %d.%d" % version if version else ""))
+        typed = os.path.basename(program or "")
+        first = not here("pom.xml") or typed in ("gradle", "gradlew") or typed not in ("mvn", "mvnw") and len(top) > len(nearest(cwd, root, "pom.xml"))
+        if java[1] not in [f[1] for f in found]:
+            found = [java] + found if first else found[:1] + [java] + found[1:]   # the command runs on the first
+        found += [] if wrapper else [("gradle", "latest", mark)]
     if here("Gemfile"):
         named = first(r"^(?:ruby-)?(\d+(?:\.\d+)*)\s*$", read_text(os.path.join(os.path.dirname(at("Gemfile")), ".ruby-version")))
         found.append(("ruby", named or first(r"^\s*ruby +[\"'](\d+(?:\.\d+)*)[\"']", read_text(at("Gemfile"))) or "latest", "Gemfile"))
@@ -1812,6 +1848,17 @@ def fetch_languages(languages, node, mise, folder, env, as_user, out):
     return env, ["%s@%s" % (name.partition("@")[0], os.path.basename(at) or "?") for name, at in zip(languages, where)]
 
 
+def gradle_home(folder, as_user):
+    """A folder of this job alone for Gradle's own files, with GRADLE_INIT in it. The home folder can be shared with other jobs, which must not get it."""
+    home = os.path.join(folder, "gradle-home")
+    os.makedirs(os.path.join(home, "init.d"))
+    with open(os.path.join(home, "init.d", "kgate.gradle"), "w") as f:
+        f.write(GRADLE_INIT)
+    for path in (home, os.path.join(home, "init.d"), os.path.join(home, "init.d", "kgate.gradle")) if as_user else ():
+        os.chown(path, as_user["user"], as_user["group"])
+    return home
+
+
 def pod_main(jobfile):
     """Inside the pod: verify the tree hash, check the tool versions, run CMD, report peak memory and its exit code."""
     sys.dont_write_bytecode = True   # root's later imports add nothing to the bytecode folder that prepare_user hands to CMD's user
@@ -1850,6 +1897,8 @@ def pod_main(jobfile):
             out("kgate: languages FAILED %s\n" % json.dumps(str(e)[-600:]))
             return 73
         env.update(extra)
+        if job["gradle"]:
+            env["GRADLE_USER_HOME"] = gradle_home(os.path.dirname(os.path.abspath(jobfile)), as_user)
         out("kgate: languages %s %.1f\n" % (",".join(names) or "none", time.monotonic() - t0))
     for name, (version, cmd) in job["tools"].items():
         cmd = cmd or name + " --version"
@@ -2656,7 +2705,7 @@ class Job:
     def __init__(self, opts):
         self.o = opts
         self.t0 = time.time()
-        self.languages, self.node, self.fetches = [], [], []   # choose_languages
+        self.languages, self.node, self.fetches, self.gradle_downloads = [], [], [], False   # choose_languages
         self.hold_s = 0.0   # seconds held by the cluster's kgate-hold quota (QuotaWait): part of wait_deadline(), beside brake_s
         self.behind_hold = False
         self.id = "kgate-%d-%d" % (self.t0, os.getpid())
@@ -2770,7 +2819,7 @@ class Job:
         if STANDARD:
             self.rec["code"] = "unknown" if self.unknown else "own"
         try:
-            self.choose_languages(o.image or prof["image"])
+            self.choose_languages(o.image or prof["image"], prof["secrets"])
         finally:   # also before a refusal
             self.say_choice(STANDARD and there and not self.rec["profile"])
         self.check_unknown(prof)
@@ -2850,7 +2899,7 @@ class Job:
 
     def without_profile(self):
         """The command to type without a settings file: then with the standard set-up, which has only the languages that a project file names."""
-        there = {tool for tool, version, _ in project_languages(os.getcwd(), self.root, self.sent) if version} | {name.partition("@")[0] for name in self.o.languages}
+        there = {tool for tool, _, _ in project_languages(os.getcwd(), self.root, self.sent, self.o.command[0])} | {name.partition("@")[0] for name in self.o.languages}
         return self.again(*(self.lacking(there) if self.o.image in (None, STANDARD["image"]) else []), without=("--profile",))
 
     def fetch_advice(self, trouble):
@@ -2882,23 +2931,32 @@ class Job:
             what = "secrets" if prof["secrets"] else "Docker" if prof["docker"] else "another cluster"
             raise Unavailable("an unknown repository does not get %s. Without a settings file it runs: %s" % (what, self.without_profile()))
 
-    def choose_languages(self, image):
+    def choose_languages(self, image, secrets=None):
         """self.languages: [tool@version], what the job fetches before CMD. The standard set-up gets what the project files name; --with adds one or takes the place of what a file says."""
         asked = [w.partition("@")[::2] for w in self.o.languages]
         standard = STANDARD and image == STANDARD["image"] and self.rec.get("standard")
-        found = [f for f in (project_languages(os.getcwd(), self.root, self.sent) if standard else []) if f[0] not in {tool for tool, _ in asked}]
+        found = [f for f in (project_languages(os.getcwd(), self.root, self.sent, self.o.command[0]) if standard else []) if f[0] not in {tool for tool, _ in asked}]
         self.node = [wish for tool, wish, _ in found if tool == "node" and wish]   # compared with the image's own in the job
         self.languages = ["%s@%s" % (tool, version or "latest") for tool, version in asked] + ["%s@%s" % f[:2] for f in found if f[0] != "node" and f[1]]
         self.fetches = ["%s@%s (--with)" % (t, v or "latest") for t, v in asked]
         for tool, version, name in found:
-            if version is None and tool == "java":
-                text = "no java, as the one a %s build needs is not worked out (--with java@temurin-21 fetches that one)" % name
-            elif version is None:
+            if version is None:
                 text = "no node, as %s is not understood (--with node@22 fetches that one)" % name
             else:
                 text = "node %s (%s) unless the image's fits" % (version, name) if tool == "node" else "%s@%s (%s)" % (tool, version, name)
             if tool != "node" or not any(t.startswith(("node ", "no node")) for t in self.fetches):
                 self.fetches.append(text)
+        build = gradle_build(os.getcwd(), self.root, self.sent, self.o.command[0]) if standard else None
+        if build:
+            wanted = re.match(r"(\d+)(?:\.(\d+))?", dict(asked).get("gradle", ""))
+            version = (int(wanted[1]), int(wanted[2] or 99)) if wanted else build[2]
+            old = version and version < GRADLE_DOWNLOADS
+            self.gradle_downloads = not old and not secrets
+            if self.gradle_downloads:
+                self.fetches.append("and Gradle downloads any other Java that the build asks for")
+            elif "java" not in {tool for tool, _ in asked}:
+                self.fetches.append("no other java, as %s (for 17: %s --with java@temurin-17)" % ("Gradle %s cannot download one" % (wanted[0] if wanted else "%d.%d" % version) if old else "Gradle downloads none in a job with secrets",
+                                                                                              " ".join("--with " + name for name in self.languages if name.startswith("java@"))))
         lacking = self.lacking({name.partition("@")[0] for name in self.languages}) if standard else []
         if lacking:
             raise Unavailable("%s is not on the standard image, and no project file here names it. This fetches it: %s" % (self.o.command[0], self.again(*lacking)))
@@ -3447,7 +3505,7 @@ class Job:
         if self.unknown:
             job["rule"] = RULE_WAIT_S, RULE_TRY_S
         if self.languages or self.node:
-            job["languages"], job["node"], job["mise"] = self.languages, self.node, MISE
+            job["languages"], job["node"], job["mise"], job["gradle"] = self.languages, self.node, MISE, self.gradle_downloads
         memory_files = {"size": prof["files_in_memory"], "own": job["own"]} if prof["files_in_memory"] else None
         if memory_files:
             job["files_in_memory"] = memory_files["size"]
