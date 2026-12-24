@@ -491,9 +491,13 @@ const REPLY_RULE = "Report only what needs Michael, with exact names and sources
 const SCOUT_RULE = "Read-only: change nothing.";
 // The Monday intent replay publishes exactly one page on shartifacts (as the legacy retro lead did); everything else stays forbidden.
 const PUBLISH_PAGE_RULE = "Edit no repo or file, open no PR; the one page on shartifacts is the only thing you publish.";
-// Nobody can act on an archived repository: it is read-only. GitHub is asked each time, so no list of names has to be kept. (`gh repo list` gives 30 when no limit is named.)
+// Nobody can act on what is open in an archived repository: it is read-only. What was merged or closed there still counts. GitHub is asked each time, so no list of names has to be kept.
+// (`gh repo list` gives 30 when no limit is named.)
 const ARCHIVED_RULE =
-  "Leave out every repository that GitHub reports as archived (`gh repo list OWNER --limit 1000 --json nameWithOwner,isArchived`; with `gh search`, pass `--archived=false`), and every Plane item that mirrors something in one: do not list them, count them or ask about them. Ask GitHub on every run. The scripts you kept from earlier days must do the same.";
+  "An archived repository is read-only, so its open issues, its open pull requests and the open Plane items that mirror them are not open work: do not list them, count them or ask about them. " +
+  "Merged pull requests and closed items still count, from every repository, archived or not. " +
+  "Ask GitHub on every run which repositories are archived: `gh repo list OWNER --limit 1000 --json nameWithOwner,isArchived`. " +
+  "With `gh search`, pass `--archived=false` only in a search for open items. The scripts you kept from earlier days must do the same.";
 
 const STEWARDS: StewardSpec[] = [
   {
