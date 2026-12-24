@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 """Check the public text in T3's own pull request and issue tools before the call leaves this machine. Personal profile only.
 
-    t3_text_gate.py --harness claude|codex|cursor|pi        (the harness's hook payload on stdin)
+    t3_text_gate.py --harness claude|codex|cursor|antigravity|pi        (the harness's hook payload on stdin)
 
 T3's server posts these texts itself, so `pr-open`, `issue-open` and the Bash hook never see them. TEXT_TOOLS names the tools and the fields that hold text. A call
-to any other tool, or one with no text (only a label, only `resolved`), passes with nothing read. Antigravity is not covered yet: in version 1.6.1 its hooks
-see tool calls too, so it can be (issue #2155).
+to any other tool, or one with no text (only a label, only `resolved`), passes with nothing read.
 
 Checks. CHECKS lists them by name, each with the tools it reads, the log it writes to and, if it has one, its switch. The check NAME is the file t3_text_NAME.py beside this one, with one function:
 
@@ -19,7 +18,7 @@ Off switch: T3_TEXT_NAME_OFF="reason" in the environment the harness starts with
 Log: one row per check and call in the guard log (vouch_adapter.log_row), or for `header` in the gh wrapper's policy.jsonl (policy_row): {ts, action (allow|refuse|error|off), rule: "t3-text-NAME", tool, harness, cwd, duration_s,
 reason, ...details}. A call that cannot be read is one row with rule "t3-text-gate". No row and no refusal holds the text.
 
-Exit status: 10 the call may go; 2 refused, with the reason on stderr; for Cursor a refusal is its JSON answer with exit 0. Any other status, and for Cursor also
+Exit status: 10 the call may go; 2 refused, with the reason on stderr; for Cursor and Antigravity a refusal is their JSON answer with exit 0. Any other status, and for these two also
 the 2 of a run past DEADLINE_S, means this script did not finish, and the hook command (.chezmoitemplates/t3_text_gate_command) or the Pi extension then refuses the calls that carry text, each with
 one row: action "error", rule "t3-text-gate", reason "did not run".
 """
