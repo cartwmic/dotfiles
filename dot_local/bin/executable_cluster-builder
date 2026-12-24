@@ -30,6 +30,7 @@ RUNS = STATE / "cluster-builder"
 OFF = RUNS / "off"
 JUDGE_AFTER = 10   # tasks, before fewer than half usable stops new ones
 MACHINE = "ubuntu-server-k8s-r730xd-1"   # the homelab keeps helpers on this one: agent-4 records the cameras, and the G14 joins later
+KEEP_DAYS = 30     # briefs, reports, patches and conversations; the log stays
 QUEUE_S = 14400    # how long a helper waits for its turn: as long as another one may work
 # 2 cores and 8 GiB in all: kgate adds files_in_memory and /dev/shm (256 MiB) to the memory. The secret is read by kgate at the start of the job.
 PROFILE = """priority_class = "kgate-builder"
@@ -50,10 +51,10 @@ base=$(git rev-parse HEAD) || exit
 npm install --silent --no-audit --no-fund --prefix "$own" "@anthropic-ai/claude-code@$version" || { echo "cluster-builder: Claude Code $version could not be installed"; exit 70; }
 export ANTHROPIC_BASE_URL=http://cliproxyapi.cliproxyapi.svc.cluster.local DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
 timeout -k 60 12600 "$own/node_modules/.bin/claude" -p --model "$model" --effort "$effort" --permission-mode bypassPermissions \\
-  --no-session-persistence --output-format stream-json --verbose <"$own/task/brief.md" >"$KGATE_OUT/session.jsonl"
+  --no-session-persistence --output-format stream-json --verbose <"$own/task/brief.md" >"$own/session.jsonl"
 code=$?
 # What the helper printed is kept at home; its key is not.
-python3 -c 'import os, sys; from pathlib import Path; p = Path(sys.argv[1]); key = os.environ.get("ANTHROPIC_API_KEY", "").encode(); key and p.write_bytes(p.read_bytes().replace(key, b"[key]"))' "$KGATE_OUT/session.jsonl" || rm -f "$KGATE_OUT/session.jsonl"
+python3 -c 'import os, sys; from pathlib import Path; p = Path(sys.argv[1]); key = os.environ.get("ANTHROPIC_API_KEY", "").encode(); key and p.write_bytes(p.read_bytes().replace(key, b"[key]"))' "$own/session.jsonl" && cp "$own/session.jsonl" "$KGATE_OUT/"   # not before: a cancelled job brings back what is in KGATE_OUT
 git add -A && git diff --cached --binary "$base" >"$KGATE_OUT/change.patch" || exit
 exit $code
 """
@@ -95,6 +96,20 @@ def counts():
     return len(judged), sum(judged)
 
 
+def have_run():
+    return [t for t in tasks().values() if t["usable"] is not None or t["end"] and t["end"]["ran"]]
+
+
+def clear():
+    """Delete the texts of tasks that ended more than KEEP_DAYS ago."""
+    before = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - KEEP_DAYS * 86400))
+    for id, t in tasks().items():
+        if t["end"] and t["end"].get("utc", before) < before:
+            shutil.rmtree(RUNS / id, ignore_errors=True)
+            if t["end"].get("results"):
+                Path(t["end"]["results"], "session.jsonl").unlink(missing_ok=True)
+
+
 def out(*cmd, cwd=None):
     """What a command prints. A command that is missing or fails is a refusal that names it."""
     try:
@@ -109,7 +124,8 @@ def out(*cmd, cwd=None):
 def start(brief):
     if OFF.exists():
         raise Refused("helpers on the cluster are switched off. `cluster-builder on` switches them on")
-    ran = [t for t in tasks().values() if t["usable"] is not None or t["end"] and t["end"]["ran"]]
+    clear()
+    ran = have_run()
     hope = sum(t["usable"] is not False for t in ran)   # one that came back and is not judged yet may still be usable
     if len(ran) >= JUDGE_AFTER and hope * 2 < len(ran):
         raise Refused("at most %d of %d tasks were usable, fewer than half, so no new one starts. `cluster-builder status` says what broke" % (hope, len(ran)))
@@ -210,7 +226,7 @@ def mark(id, word, why):
 
 def status():
     judged, usable = counts()
-    print("helpers on the cluster are %s; %d tasks started, %d judged, %d usable" % ("OFF" if OFF.exists() else "on", len(tasks()), judged, usable))
+    print("helpers on the cluster are %s; %d tasks started, %d ran, %d judged, %d usable" % ("OFF" if OFF.exists() else "on", len(tasks()), len(have_run()), judged, usable))
     for id, t in tasks().items():
         said = "usable" if t["usable"] else "NOT usable" if t["usable"] is False else "did not start" if t["end"] and not t["end"]["ran"] else "came back, not judged yet" if t["end"] else "running, or its end was never written"
         print("  %s  %s  %s%s" % (id, t["repo"], said, ": " + t["why"] if t["why"] else ""))
