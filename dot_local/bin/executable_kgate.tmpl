@@ -3751,19 +3751,18 @@ def names_image(root):
 
 
 def other_tests(path, root):
-    """What to type for tests that `kgate test` does not run: the usual command, in the folder of the project's own file, where that file settles it, else LOOK_UP. No file is read and nothing
-    is guessed: two kinds of project in one folder, or a Maven module below another one, settle nothing."""
+    """What to type for tests that `kgate test` does not run: the usual command of each project whose own file is nearest, in that file's folder, else LOOK_UP. No file is read and nothing is
+    guessed: a Gemfile or a Gradle file does not say what runs the tests, and a Maven module below another one may need the one above."""
     folder = path if os.path.isdir(path) else os.path.dirname(path)
     marks = {mark: cmd for mark, ending, cmd in PROJECTS if folder == path or path.endswith(ending)}
     at = nearest(folder, root, *marks)
-    found = [mark for mark in marks if at and os.path.exists(os.path.join(at, mark))]
-    if len(found) != 1 or not marks[found[0]] or found == ["pom.xml"] and at != root and nearest(os.path.dirname(at), root, "pom.xml"):
+    package = os.path.normpath(os.path.join(os.path.relpath(folder, at or root), "..." if folder == path else "."))
+    cmds = [cmd.replace("%s", shlex.quote("." if package == "." else "./" + package)) for mark, cmd in marks.items() if cmd and at and os.path.exists(os.path.join(at, mark))
+            and not (mark == "pom.xml" and at != root and nearest(os.path.dirname(at), root, mark))]
+    if not cmds:
         return LOOK_UP
-    package = os.path.normpath(os.path.join(os.path.relpath(folder, at), "..." if folder == path else "."))
-    cmd = marks[found[0]].replace("%s", shlex.quote("." if package == "." else "./" + package))
-    if not names_image(root):
-        cmd = with_language(cmd)
-    return "kgate runs these with `%srun-and-wake -- kgate -- %s`" % ("" if at == os.getcwd() else "cd %s && " % shlex.quote(os.path.relpath(at)), cmd)
+    there = ("" if at == os.getcwd() else "cd %s && " % shlex.quote(os.path.relpath(at))) + "run-and-wake -- kgate -- "
+    return "kgate runs these with " + " and ".join("`%s%s`" % (there, cmd if names_image(root) else with_language(cmd)) for cmd in cmds)
 
 
 def plain(text):

@@ -452,14 +452,19 @@ class Test(unittest.TestCase):
         for typed, files, want in (
                 ("p/u/x_test.go", ["go.mod"], "mise exec go -- go test ./p/u'"), ("x_test.go", ["go.mod"], "mise exec go -- go test .'"), ("p", ["go.mod", "p/x_test.go"], "mise exec go -- go test ./p/...'"),
                 ("p/a.rs", ["Cargo.toml"], "kgate -- cargo test"), ("p/ATest.java", ["pom.xml"], "mise exec java maven -- mvn test'"),
+                ("p", ["go.mod", "package.json", "p/x"], "mise exec go -- go test ./p/...'"), ("p/ATest.java", ["pom.xml", "gradlew"], "mise exec java maven -- mvn test'"),
                 ("x_test.go", ["go.mod", "Cargo.toml", "package.json"], "mise exec go -- go test .'")):   # a file's ending says which project it belongs to
             said = self.project(typed, *([] if typed == "p" else [typed]), *files)
             self.assertIn("runs no others: kgate runs these with `run-and-wake -- kgate -- ", said)
             self.assertTrue(said.endswith(want + "`"), (typed, files, said))
 
+    def test_a_folder_with_two_kinds_of_project_gets_the_command_of_each(self):
+        said = self.project("p", "go.mod", "Cargo.toml", "p/x")
+        self.assertRegex(said, r"kgate runs these with `run-and-wake -- kgate -- sh -c '.*go test \./p/\.\.\.'` and `run-and-wake -- kgate -- cargo test`$")
+
     def test_what_no_project_file_settles_gets_one_sentence_and_no_guess(self):
-        for typed, *files in (("p/a_spec.rb", "Gemfile"), ("p/ATest.java", "build.gradle"), ("p/ATest.java", "pom.xml", "gradlew"), ("p/m/ATest.java", "pom.xml", "p/m/pom.xml"), ("p/a.zig", "go.mod"), ("p/x_test.go",),
-                              ("p", "go.mod", "Cargo.toml", "p/x"), ("p", "go.mod", "p/package.json"), ("p", "go.mod", "package.json", "p/x")):
+        for typed, *files in (("p/a_spec.rb", "Gemfile"), ("p/ATest.java", "build.gradle"), ("p/m/ATest.java", "pom.xml", "p/m/pom.xml"), ("p/a.zig", "go.mod"), ("p/x_test.go",),
+                              ("p", "go.mod", "p/package.json")):
             said = self.project(typed, *([] if typed == "p" else [typed]), *files)
             self.assertTrue(said.endswith("runs no others: " + self.LOOK_UP), (typed, files, said))
 
