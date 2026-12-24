@@ -213,13 +213,13 @@ A review needs the header on its main text, also when it has only line comments.
 
 ### The same rule for T3's own comment tools
 
-T3 posts `pull_request_respond`, `pull_request_review` and `comment_on_issue` itself, so they never pass the wrapper. In Claude Code, Codex, Cursor and Pi the hook that reads their text ([T3's own tools](./public-text-check.md#t3s-own-tools)) runs `hooks/t3_text_header.py` too. It uses this wrapper's header form, refusal words and switch.
+T3 posts `pull_request_respond`, `pull_request_review` and `comment_on_issue` itself, so they never pass the wrapper. In Claude Code, Codex, Cursor, Antigravity and Pi the hook that reads their text ([T3's own tools](./public-text-check.md#t3s-own-tools)) runs `hooks/t3_text_header.py` too. It uses this wrapper's header form, refusal words and switch.
 
 - Pull request text always needs the header, a review on its main text. The call does not say which host it goes to, so a GitLab merge request needs it too. A call without text passes.
 - An issue comment is checked on GitHub only, because the same tool writes to trackers whose comments a customer reads. `url` decides: github.com is checked and any other host passes. Without `url`, a key like `OPS-5` passes, and any other key, or none, is refused with a request for the link, also when the text has the header.
 - When the check breaks, text to these three tools is refused with the reason, and nothing else is. When the hook itself cannot run, every T3 call with public text is refused (that is the rule of the text check it is part of).
 
-**Not covered:** Antigravity (issue #2155), and text T3 posts for the owner from its own screens.
+**Not covered:** text T3 posts for the owner from its own screens.
 
 Its lines in the log below have the tool in `class`, and `harness` and `duration_s` as well. Two more reasons for an allowed call: `other-tracker` and `switched-off`. One more for a refused call: `no-link`. Here `failed` means that the call was refused because the check broke, and `off` that `T3_TEXT_HEADER_OFF="reason"` in the harness's environment let it through. Turn the rule off, as below, when it refuses one comment to a tracker other than GitHub.
 

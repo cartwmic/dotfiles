@@ -64,7 +64,18 @@ def shell_names(harness, tool, args):
     """The ways HARNESS names a T3 tool call, as (tool_name, tool_input)."""
     if harness == "cursor":
         return [("MCP:" + tool, args)] + [("CallDynamicTool", {"namespace": server, "toolName": tool, "arguments": form}) for server in ("t3-code", "t3_code") for form in (args, json.dumps(args))]
+    if harness == "antigravity":  # a server T3 hands to the session, that server's wrapper tool, and a server from the settings file
+        return [("mcp_t3-code_" + tool, args)] + [call for form in (args, json.dumps(args)) for call in (
+            ("mcp_t3-code_tool_call", {"name": tool, "arguments": form}), ("call_mcp_tool", {"ServerName": "t3-code", "ToolName": tool, "Arguments": form}),
+            ("call_mcp_tool", {"ServerName": "t3-code", "ToolName": "tool_call", "Arguments": {"name": tool, "arguments": form}}))]
     return [("mcp__%s__%s" % ("t3_code" if harness == "codex" else "t3-code", tool), args)]
+
+
+def payload_of(harness, name, args, cwd):
+    """The hook payload, as the harness writes it."""
+    if harness == "antigravity":
+        return {"hookEventName": "PreToolUse", "toolCall": {"name": name, "args": args}, "cwd": cwd, "lastUserInput": "Use create_issue of t3-code with a \"body\"."}
+    return {"tool_name": name, "tool_input": args, "cwd": cwd}
 
 
 def with_text(args, field, text):
@@ -80,9 +91,11 @@ def with_text(args, field, text):
 
 def installed(harness):
     """[(matcher, command, timeout)] of the gate, as the harness's personal installer writes it into an empty file."""
-    source = {"claude": "dot_claude/modify_settings.json.tmpl", "codex": "dot_codex/modify_hooks.json.tmpl", "cursor": "dot_cursor/modify_hooks.json.tmpl"}[harness]
+    source = {"claude": "dot_claude/modify_settings.json.tmpl", "codex": "dot_codex/modify_hooks.json.tmpl", "cursor": "dot_cursor/modify_hooks.json.tmpl",
+              "antigravity": "dot_gemini/config/modify_hooks.json.tmpl"}[harness]
     doc = json.loads(install(source, "{}"))
-    groups = doc["hooks"]["preToolUse" if harness == "cursor" else "PreToolUse"]
+    hooks = doc["agent-harness-shell-guard"] if harness == "antigravity" else doc["hooks"]
+    groups = hooks["preToolUse" if harness == "cursor" else "PreToolUse"]
     return [(g["matcher"], h["command"], h.get("timeout")) for g in groups for h in g.get("hooks", [g]) if "t3_text_gate.py" in h["command"]]
 
 
@@ -105,7 +118,7 @@ def install(source, existing):
 
 
 class Gate(unittest.TestCase):
-    HARNESSES = ("claude", "codex", "cursor", "pi")
+    HARNESSES = ("claude", "codex", "cursor", "antigravity", "pi")
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -116,6 +129,7 @@ class Gate(unittest.TestCase):
         for name in ("t3_text_gate.py", "t3_text_leak.py", "t3_text_header.py", "guard_deadline.py"):
             shutil.copy(HOOKS / name, self.hooks / name)
         shutil.copy(HOOKS / "executable_vouch_adapter.py", self.hooks / "vouch_adapter.py")
+        shutil.copy(HOOKS / "executable_browse_only_antigravity.py", self.hooks / "browse_only_antigravity.py")  # how Antigravity's calls are read
         (self.hooks.parent / "public-text-classes.json").write_text(public_text_table.render())
         self.lib = self.home / ".local/share/gh-wrapper/lib"
         shutil.copytree(ROOT / "scripts/gh-wrapper-lib", self.lib, ignore=shutil.ignore_patterns("__pycache__"))
@@ -134,12 +148,17 @@ class Gate(unittest.TestCase):
 
     def run_hook(self, harness, tool_name, tool_input, raw=None, **env):
         """(refusal text or None) as the harness would read the hook's answer. Pi's extension reads the gate's own exit codes."""
-        raw = raw if raw is not None else json.dumps({"tool_name": tool_name, "tool_input": tool_input, "cwd": str(self.work)})
+        raw = raw if raw is not None else json.dumps(payload_of(harness, tool_name, tool_input, str(self.work)))
         command = ["/usr/bin/python3", "-I", str(self.hooks / "t3_text_gate.py"), "--harness", "pi"] if harness == "pi" else ["sh", "-c", COMMANDS[harness]]
         base = {k: v for k, v in os.environ.items() if not k.startswith(("T3_TEXT_", "PUBLIC_TEXT_", "XDG_", "AGENT_HARNESS_"))}
         done = subprocess.run(command, input=raw, capture_output=True, text=True, timeout=90, cwd=self.home,
                               env={**base, "HOME": str(self.home), "PATH": "%s:%s" % (self.home / "bin", os.environ["PATH"]), **env})
         self.output = done.stdout + done.stderr
+        if harness == "antigravity":
+            self.assertEqual(done.returncode, 0, done.stderr)
+            answer = json.loads(done.stdout)
+            self.assertIn(answer.get("decision"), (None, "deny"))
+            return answer.get("reason")
         if harness == "cursor" and done.returncode == 0:
             answer = json.loads(done.stdout)
             self.assertEqual(answer["permission"], "deny")
@@ -220,16 +239,18 @@ class Untouched(Gate):
                 with self.subTest(harness=harness, tool=tool):
                     self.assertEqual(set(self.call(harness, tool, args)), {None})
             for name, args in (("mcp__t3-code__t3_thread_send", {"message": KEY}), ("mcp__github__create_issue", {"title": KEY}), ("Bash", {"command": "echo " + KEY})):
-                if harness != "cursor":
+                if harness not in ("cursor", "antigravity"):
                     self.assertIsNone(self.run_hook(harness, name, args))
         for raw_args in ({"namespace": "github", "toolName": "create_issue", "arguments": {"title": KEY}}, {"namespace": "x", "toolName": "y", "arguments": "{"}):
             self.assertIsNone(self.run_hook("cursor", "CallDynamicTool", raw_args))
+        for name, args in (("mcp_t3-code_t3_thread_send", {"message": KEY}), ("call_mcp_tool", {"ServerName": "github", "ToolName": "create_issue", "Arguments": {"title": KEY}})):
+            self.assertIsNone(self.run_hook("antigravity", name, args))
         self.assertEqual(self.rows(), [])
 
 
 class Broken(Gate):
     def refused_only_with_text(self, reason, **env):
-        for harness in ("claude", "codex", "cursor"):
+        for harness in ("claude", "codex", "cursor", "antigravity"):
             with self.subTest(harness=harness):
                 for refusal in self.call(harness, "pull_request_respond", {"body": CLEAN}, **env):
                     self.assertIn(reason, refusal)
@@ -261,7 +282,7 @@ class Broken(Gate):
     def test_a_refusal_without_the_gate_is_one_row_without_the_text_and_a_call_that_passes_is_none(self):
         (self.hooks / "t3_text_gate.py").unlink()
         log, other = self.home / ".local/state/agent-harness/guard.jsonl", self.home / "other/log.jsonl"
-        for harness in ("claude", "codex", "cursor"):
+        for harness in ("claude", "codex", "cursor", "antigravity"):
             want = {"action": "error", "rule": "t3-text-gate", "tool": None, "harness": harness, "cwd": None, "reason": "did not run"}
             for name, tool_input in shell_names(harness, "create_issue", {"title": KEY, "body": KEY}):
                 for path, env in ((log, {}), (other, {"AGENT_HARNESS_GUARD_LOG": str(other)})):
@@ -280,7 +301,7 @@ class Broken(Gate):
         for gate in ("there", "missing"):
             if gate == "missing":
                 (self.hooks / "t3_text_gate.py").unlink()
-            for harness in ("claude", "codex", "cursor"):
+            for harness in ("claude", "codex", "cursor", "antigravity"):
                 for name, tool_input in shell_names(harness, "pull_request_respond", {"body": ["not text"]}):
                     with self.subTest(gate=gate, harness=harness, name=name):
                         self.assertIsNotNone(self.run_hook(harness, name, tool_input))
@@ -303,7 +324,7 @@ class Broken(Gate):
             with self.subTest(harness=harness):
                 before = len(self.rows())
                 refusal = self.call(harness, "pull_request_respond", {"body": CLEAN})[0]
-                self.assertIn("did not run" if harness == "cursor" else "the T3 text check did not finish in 1 seconds", refusal)  # for Cursor the hook command answers
+                self.assertIn("did not run" if harness in ("cursor", "antigravity") else "the T3 text check did not finish in 1 seconds", refusal)  # for these two the hook command answers
                 self.assertEqual([self.rows()[before].get(key) for key in ("rule", "check", "timed_out_s")], ["timed-out", "T3 text check", 1])
 
     def test_a_checker_that_hangs_is_stopped_with_everything_it_started(self):
@@ -685,6 +706,10 @@ class Functions(unittest.TestCase):
             cls.addClassCleanup(sys.modules.pop, name, None)
             sys.modules[name] = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(sys.modules[name])
+        installed_names = tempfile.TemporaryDirectory()  # the adapter reads this file by its installed name
+        cls.addClassCleanup(installed_names.cleanup)
+        shutil.copy(HOOKS / "executable_browse_only_antigravity.py", Path(installed_names.name) / "browse_only_antigravity.py")
+        sys.modules["vouch_adapter"].HERE = installed_names.name
         cls.gate, cls.leak, cls.header = (sys.modules["t3_text_" + name] for name in ("gate", "leak", "header"))
 
     def setUp(self):
@@ -753,11 +778,12 @@ class Functions(unittest.TestCase):
         args = {"number": 5, "body": "b"}
         names = [(harness, server % tool, args, tool) for harness in ("claude", "codex", "pi") for server in ("mcp__t3-code__%s", "mcp__t3_code__%s") for tool in self.TOOLS]
         names += [("cursor", "MCP:" + tool, args, tool) for tool in self.TOOLS]
+        names += [("antigravity", name, tool_input, tool) for tool in self.TOOLS for name, tool_input in shell_names("antigravity", tool, args)]
         names += [("cursor", "CallDynamicTool", dynamic(server, tool, form), tool) for server in ("t3-code", "t3_code") for form in (args, json.dumps(args)) for tool in self.TOOLS]
         for harness, name, tool_input, tool in names:
             for cwd in ("/work", None):
                 with self.subTest(harness=harness, name=name, tool_input=tool_input, cwd=cwd):
-                    raw = json.dumps({"tool_name": name, "tool_input": tool_input, **({"cwd": cwd} if cwd else {})})
+                    raw = json.dumps({key: value for key, value in payload_of(harness, name, tool_input, cwd).items() if value is not None})
                     self.assertEqual(self.gate.read_call(harness, raw), self.gate.Call(harness, tool, [("body", "b")], args, cwd))
 
         def payload(name, tool_input):
@@ -773,6 +799,14 @@ class Functions(unittest.TestCase):
             ("MCP:t3_thread_send", {"body": "b"}), ("Shell", {"command": "echo MCP:create_issue"}), ("Read", {"path": "a"}), ("CallDynamicTool", dynamic("github", "create_issue", args)),
             ("CallDynamicTool", dynamic("t3-code", "t3_thread_send", args)), ("CallDynamicTool", dynamic("x", "y", "{")), ("MCP:comment_on_issue", {"key": "#5"}),
             ("CallDynamicTool", {"namespace": "t3-code", "toolName": "pull_request_respond"}))]
+        def agy(name, tool_input):
+            return json.dumps(payload_of("antigravity", name, tool_input, "/work"))
+        table += [("antigravity", agy(*call), None) for call in (
+            ("mcp_t3-code_t3_thread_send", {"body": "b"}), ("mcp_t3-code_tool_call", {"name": "t3_thread_send", "arguments": args}), ("mcp_github_create_issue", args),
+            ("call_mcp_tool", {"ServerName": "github", "ToolName": "create_issue", "Arguments": args}), ("run_command", {"CommandLine": "echo create_issue t3-code"}),
+            ("mcp_t3-code_comment_on_issue", {"key": "#5"}))]
+        table += [("antigravity", agy("mcp_t3-code_comment_on_issue", {"body": ["SECRET"]}), self.NOT_TEXT), ("antigravity", agy("mcp_t3-code_comment_on_issue", "SECRET"), self.NOT_JSON),
+                  ("antigravity", agy("mcp_t3-code_tool_call", {"name": "comment_on_issue", "arguments": '{"body": "SECRET'}), self.NOT_JSON)]
         for harness in ("claude", "codex", "cursor", "pi"):
             table += [(harness, raw, None) for raw in ("", "not json", '{"tool_name": "mcp__github__create_issue", "tool_input": {"title": "t')]  # unreadable, but not a call to T3
             table += [(harness, raw, self.NOT_JSON) for raw in (
@@ -989,14 +1023,17 @@ class Functions(unittest.TestCase):
 
 class Installers(unittest.TestCase):
     def test_every_harness_watches_exactly_the_tools_of_the_gate(self):
-        for harness, name in (("claude", "mcp__t3-code__%s"), ("claude", "mcp__t3_code__%s"), ("codex", "mcp__t3_code__%s"), ("codex", "mcp__t3-code__%s"), ("cursor", "MCP:%s")):
+        for harness, name in (("claude", "mcp__t3-code__%s"), ("claude", "mcp__t3_code__%s"), ("codex", "mcp__t3_code__%s"), ("codex", "mcp__t3-code__%s"), ("cursor", "MCP:%s"), ("antigravity", "mcp_t3-code_%s")):
             ((matcher, _, timeout),) = installed(harness)
             self.assertEqual(timeout, 60)
             self.assertEqual([t for t in TOOL_FIELDS if not re.search(matcher, name % t)], [], harness)
             self.assertEqual([t for t in ("pull_request_merge", "pull_request_read", "t3_create_issue", "create_issues") if re.search(matcher, name % t)], [], harness)
-            self.assertEqual(sorted(re.search(r"\(((?:[a-z_]+\|)+[a-z_]+)\)", matcher).group(1).split("|")), sorted(TOOL_FIELDS), harness)
+            self.assertEqual(sorted(re.search(r"\(((?:[a-z_]+\|)+[a-z_]+)\)", matcher).group(1).split("|")), sorted([*TOOL_FIELDS, *(["tool_call"] if harness == "antigravity" else [])]), harness)
         # Cursor names a deferred call by this one tool, for every server
         self.assertEqual([n for n in ("CallDynamicTool", "CallDynamicTools", "MyCallDynamicTool", "Shell") if re.search(installed("cursor")[0][0], n)], ["CallDynamicTool"])
+        # Antigravity names T3's wrapper tool, and one tool for every server from its settings file
+        self.assertEqual([n for n in ("mcp_t3-code_tool_call", "mcp_t3-code_tool_search", "call_mcp_tool", "run_command") if re.search(installed("antigravity")[0][0], n)],
+                         ["mcp_t3-code_tool_call", "call_mcp_tool"])
         pi = (ROOT / "dot_pi/private_agent/extensions/t3-text-gate/index.ts").read_text()
         self.assertEqual(sorted(re.search(r"__\(([a-z_|]+)\)\$/", pi).group(1).split("|")), sorted(TOOL_FIELDS))
         gate = (HOOKS / "t3_text_gate.py").read_text()
@@ -1015,8 +1052,8 @@ class Installers(unittest.TestCase):
             self.assertEqual(json.loads(once)["hooks"]["PreToolUse"], groups[:at] + [want, other] + groups[at + 1:])
             self.assertEqual(install(source, once), once)
 
-    def test_a_second_claude_or_cursor_install_changes_nothing(self):
-        for source in ("dot_claude/modify_settings.json.tmpl", "dot_cursor/modify_hooks.json.tmpl"):
+    def test_a_second_claude_cursor_or_antigravity_install_changes_nothing(self):
+        for source in ("dot_claude/modify_settings.json.tmpl", "dot_cursor/modify_hooks.json.tmpl", "dot_gemini/config/modify_hooks.json.tmpl"):
             once = install(source, "{}")
             self.assertEqual(install(source, once), once)
 
@@ -1033,7 +1070,7 @@ class Installers(unittest.TestCase):
             self.assertFalse("title" in surfaces and "commit" not in surfaces, row["name"])
 
 
-COMMANDS = {harness: installed(harness)[0][1] for harness in ("claude", "codex", "cursor")}
+COMMANDS = {harness: installed(harness)[0][1] for harness in ("claude", "codex", "cursor", "antigravity")}
 
 if __name__ == "__main__":
     unittest.main()
