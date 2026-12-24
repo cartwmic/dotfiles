@@ -194,6 +194,7 @@ interface RunRow {
   detail: string;
   pauses: string; // T3's count of pauses of this run: a run that resumes and pauses again has a higher one
   startedAt: number; // ms, NaN when the list does not say
+  scheduled: boolean; // its schedule started it, no person or agent
 }
 function parseRuns(text: string): RunRow[] {
   const rows: RunRow[] = [];
@@ -203,14 +204,14 @@ function parseRuns(text: string): RunRow[] {
     if (!Array.isArray(parsed)) throw new Error("`t3 workflow list --json` did not return an array");
     for (const run of parsed) {
       if (!run || typeof run !== "object") continue;
-      rows.push({ id: String(run.id ?? run.runId ?? ""), status: String(run.status ?? ""), name: String(run.workflow ?? run.name ?? "?"), detail: typeof run.detail === "string" ? run.detail : "", pauses: String(run.pauses ?? ""), startedAt: Date.parse(String(run.startedAt ?? "")) });
+      rows.push({ id: String(run.id ?? run.runId ?? ""), status: String(run.status ?? ""), name: String(run.workflow ?? run.name ?? "?"), detail: typeof run.detail === "string" ? run.detail : "", pauses: String(run.pauses ?? ""), startedAt: Date.parse(String(run.startedAt ?? "")), scheduled: String(run.title ?? "").startsWith(`${run.workflow} trigger:${run.workflow}/`) });
     }
   } else if (trimmed && trimmed.startsWith("{")) {
     throw new Error("`t3 workflow list --json` did not return an array");
   } else {
     for (const line of text.split("\n")) {
       const [id, status, name] = line.trim().split(/\s+/);
-      if (id) rows.push({ id, status: status ?? "", name: name ?? "?", detail: "", pauses: "", startedAt: NaN });
+      if (id) rows.push({ id, status: status ?? "", name: name ?? "?", detail: "", pauses: "", startedAt: NaN, scheduled: false });
     }
   }
   return rows;
@@ -616,14 +617,15 @@ export function lastDue(at: number, time: string): number {
   if (due.getTime() > at) due.setDate(due.getDate() - 1);
   return due.getTime();
 }
-// When each workflow's newest run in T3's list started. A run that T3 skipped is not in the list.
+// When the newest run that each workflow's schedule started did so. T3 titles such a run `<name> trigger:<name>/daily:17:30:all:<time>`; one started by hand has the key it was given there, and says nothing about
+// the schedule (a try-out writes no row and sends nothing). A run that T3 skipped is not in the list.
 function newestStarts(rows: RunRow[]): Map<string, number> {
   const starts = new Map<string, number>();
-  for (const { name, startedAt } of rows) if (startedAt > (starts.get(name) ?? 0)) starts.set(name, startedAt);
+  for (const { name, startedAt, scheduled } of rows) if (scheduled && startedAt > (starts.get(name) ?? 0)) starts.set(name, startedAt);
   return starts;
 }
 
-// "Any missed steward wake". Every schedule this host has approved and enabled (the approvals file says how often each fires) must show a sign of life: a row in workflows.jsonl or, for a daily one, a run that started
+// "Any missed steward wake". Every schedule this host has approved and enabled (the approvals file says how often each fires) must show a sign of life: a row in workflows.jsonl or, for a daily one, a run that its schedule started
 // (`starts`; the audit can run two hours before it writes its row). A daily one is missed 40 minutes after its time. When T3's list could not be read (`starts` undefined) it is missed 26 hours after its last row.
 // An `every` one is missed 1.5 periods after its last row. A weekday- or interval-gated steward logs a skip row every day, so its period is one day. A workflow with no row at all counts from
 // the first scan that saw it approved. A miss counts once per last row (so one miss is one alert) and clears when the workflow logs again.

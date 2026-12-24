@@ -496,9 +496,11 @@ jq -r 'select(.stage=="ask-owner" and .outcome=="ask-answered") | [.workflow,.as
 jq -s '[.[]|select(.stage=="ask-owner" and .outcome=="ask-notified" and (.notifyOff|not))] | {asks: length, notDelivered: ([.[]|select(.notified==false)]|length)}' ~/.local/state/agent-ops/workflows.jsonl
 # questions that stewards and the watchdog opened in the last 7 days on this computer (should be 0)
 jq -s '[.[] | select(.utc >= (now-7*86400|todate) and .stage=="ask-owner" and .outcome=="ask-notified" and (.workflow//""|test("^(steward|watchdog)")))] | length' ~/.local/state/agent-ops/workflows.jsonl
-# what they found in the last 7 days with no row that its message was sent (should print nothing: one line is enough to change course)
-jq -rs '([.[] | select(.outcome=="run-end-notified" or .outcome=="delivered") | .run // empty] | unique) as $sent | .[] | select(.utc >= (now-7*86400|todate)) | select((.workflow//""|startswith("steward")) and .outcome=="flagged" and (.run|IN($sent[])|not) or .outcome=="notice-unsent") | [.utc, .workflow, .run // "-", .outcome] | @tsv' ~/.local/state/agent-ops/workflows.jsonl
+# their messages of the last 7 days that were not sent, and findings with no row that they were (should print nothing: one line is enough to change course)
+jq -rs '([.[] | select(.outcome=="run-end-notified" or .outcome=="delivered") | .run // empty] | unique) as $sent | .[] | select(.utc >= (now-7*86400|todate) and (.workflow//""|test("^(steward|watchdog|link-renew)"))) | select((.outcome|IN("not-sent","notice-unsent","send-error","delivery-error","notify-failed","notify-skipped","deliver-failed")) or ((.outcome|IN("flagged","relay-queued-timeout")) and (.run|IN($sent[])|not))) | [.utc, .workflow, .kind // .action // .stage // "-", .run // "-", .outcome] | @tsv' ~/.local/state/agent-ops/workflows.jsonl
 ```
+
+The last command covers every message of the stewards, the link renewal and the watchdog. A steward's finding or failed run ends `notify-failed` or `deliver-failed` when it was not sent. Every message of the watchdog (`stuck-work`, `quiet`, `open-items`, `allowance`) has a `watchdog-delivery` row that says `not-sent`; with no Coordinator thread id, `quiet` has only `send-error` and `open-items` only `delivery-error`. One message can show on two lines. A message of the watchdog that was not sent is tried again at the next look (an allowance warning after an hour), and its line stays in the list. A look that stopped between its log row and the send shows nothing here: its lines are in `watchdog-alerted.json` and go out at the next look.
 
 {{ if eq .profile "personal" -}}
 ## Running jobs at the end of a turn

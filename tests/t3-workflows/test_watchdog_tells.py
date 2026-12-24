@@ -1,5 +1,8 @@
 """The watchdog tells the Coordinator what it finds and never asks. Every test here runs the whole workflow, as T3 does every ten minutes."""
+import json
 import re
+import subprocess
+import time
 import unittest
 
 from harness_lib import REPO, WATCHDOG_END, WATCHDOG_SETUP, WF_DIR, run_harness
@@ -190,8 +193,11 @@ const MINUTE = 60_000;
 // Its time of day was this long ago.
 const dueAgo = (minutes) => approve({[NAME]: [new Date(Date.now() - minutes * MINUTE)].map(d => [d.getHours(), d.getMinutes()].map(n => String(n).padStart(2, '0')).join(':'))[0]});
 const lastRow = (msAgo) => writeJsonl(wfLog, [{utc: iso(msAgo), workflow: NAME, action: 'scheduled-run', outcome: 'precheck-quiet'}]);
-// The runs in T3's list, by how long ago each started.
-const started = (...msAgo) => fs.writeFileSync(t3ListFile, JSON.stringify(msAgo.map((ms, i) => ({runId: `run-${i}`, workflow: NAME, status: 'running', startedAt: iso(ms)}))));
+// The runs in T3's list, with the titles T3 gives them, by how long ago each started.
+const byItsSchedule = (msAgo, status = 'running') => ({runId: `run-${msAgo}`, workflow: NAME, status, startedAt: iso(msAgo), title: `${NAME} trigger:${NAME}/daily:07:00:all:${iso(msAgo)}`});
+const byHand = (msAgo, status = 'running') => ({...byItsSchedule(msAgo, status), title: `${NAME} try-${msAgo}`});
+const inList = (...runs) => fs.writeFileSync(t3ListFile, JSON.stringify(runs));
+const started = (...msAgo) => inList(...msAgo.map(ms => byItsSchedule(ms)));
 // How a look ended, and the missed schedules in its message.
 const misses = async () => { const [outcome, ...texts] = await look(); return [outcome, ...texts.flatMap(t => t.match(/missed wake: [\w-]+/g) ?? [])]; };
 const MISSED = `missed wake: ${NAME}`;
@@ -224,6 +230,35 @@ started(2 * HOUR, 26 * HOUR);
 same(await misses(), ['healthy'], 'it started and has no row after two hours');
 started(26 * HOUR);
 same(await misses(), ['told', MISSED], 'only the run of yesterday is in the list');
+""")
+
+    def test_a_run_started_by_hand_does_not_hide_the_missed_one(self):
+        """A try-out writes no row in the log and sends nothing."""
+        scenario("tells-daily-try-out", DAILY + r"""
+dueAgo(45);
+lastRow(24 * HOUR);
+inList(byHand(30 * MINUTE), byItsSchedule(24 * HOUR, 'completed'));
+same(await misses(), ['told', MISSED], 'a try-out 15 minutes after the missed run');
+same(await misses(), ['healthy'], 'the same miss');
+""")
+
+    def test_a_scheduled_run_that_failed_and_is_repeated_by_hand_is_no_miss(self):
+        scenario("tells-daily-repeated", DAILY + r"""
+dueAgo(125);
+const rows = (...more) => writeJsonl(wfLog, [{utc: iso(26 * HOUR), workflow: NAME, action: 'scheduled-run', outcome: 'precheck-quiet'}, ...more]);
+const failed = [{utc: iso(110 * MINUTE), workflow: NAME, run: 'r1', action: 'scheduled-run', outcome: 'turn-failed'}, {utc: iso(109 * MINUTE), workflow: NAME, run: 'r1', stage: 'ask-owner', outcome: 'run-end-notified'}];
+const repeat = byHand(20 * MINUTE);
+rows(...failed);
+inList(repeat, byItsSchedule(2 * HOUR, 'completed'));
+same(await misses(), ['healthy'], 'it logged and told its failure, and the repeat runs');
+rows();
+inList(byItsSchedule(2 * HOUR, 'failed'));
+same(await misses(), ['told'], 'it failed before its first row: the failed run is told, and no miss');
+inList(repeat, byItsSchedule(2 * HOUR, 'failed'));
+same(await misses(), ['healthy'], 'the repeat runs');
+rows({utc: iso(MINUTE), workflow: NAME, action: 'scheduled-run', outcome: 'precheck-quiet'});
+inList({...repeat, status: 'completed'});
+same(await misses(), ['healthy'], 'the repeat logs');
 """)
 
     def test_a_schedule_that_starts_every_day_and_never_logs_is_told_on_the_second_day(self):
@@ -296,6 +331,32 @@ script.replayJournal = {
 };
 same(await look(), ['info-logged'], 'the run ends');
 """)
+
+
+class Measure(unittest.TestCase):
+    def test_the_command_in_the_readme_lists_every_kind_of_message_that_was_not_sent(self):
+        readme = (REPO / "dot_local/share/agent-harness/README.md.tmpl").read_text(encoding="utf-8")
+        program = re.search(r"^# their messages of the last 7 days that were not sent.*\njq -rs '(.+)' ~/\S+$", readme, re.M).group(1)
+
+        def row(workflow, outcome, run=None, days=0, **more):
+            return {"utc": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(time.time() - days * 86400)), "workflow": workflow, "outcome": outcome, **({"run": run} if run else {}), **more}
+
+        delivery = {"action": "watchdog-delivery"}
+        unsent = [
+            *(row("watchdog-hourly", "not-sent", kind=kind, **delivery) for kind in ("stuck-work", "quiet", "open-items", "allowance")),
+            row("watchdog-hourly", "notice-unsent", action="scheduled-run"), row("watchdog-hourly", "send-error", action="watchdog-quiet"),
+            row("watchdog-hourly", "delivery-error", stage="open-items", action="open-told"),
+            row("steward-a", "notify-failed", "lost"), row("steward-obligations", "deliver-failed", "undelivered"), row("link-renew-daily", "notify-failed", "links"),
+            row("steward-a", "flagged", "stopped"), row("steward-a", "flagged"), row("steward-a", "relay-queued-timeout", "open"),
+        ]
+        others = [
+            row("watchdog-hourly", "sent", kind="quiet", **delivery), row("watchdog-hourly", "told", action="scheduled-run"),
+            row("steward-a", "flagged", "sent"), row("steward-a", "run-end-notified", "sent"), row("steward-obligations", "flagged", "delivered"), row("steward-obligations", "delivered", "delivered"),
+            row("steward-a", "relay-queued-timeout", "late"), row("steward-a", "run-end-notified", "late"), row("steward-a", "healthy", "quiet"),
+            row("steward-a", "flagged", "old", days=8), row("land", "notify-failed", "land"), row("land", "run-end-notified"), {"outcome": "x"},
+        ]
+        done = subprocess.run(["jq", "-rs", program], input="\n".join(json.dumps(r) for r in others + unsent), capture_output=True, text=True, check=True)
+        self.assertEqual([(line.split("\t")[1], line.split("\t")[4]) for line in done.stdout.splitlines()], [(r["workflow"], r["outcome"]) for r in unsent])
 
 
 class SameThread(unittest.TestCase):
