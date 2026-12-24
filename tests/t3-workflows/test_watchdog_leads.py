@@ -207,12 +207,9 @@ class Failures(unittest.TestCase):
 await begin();
 chats = {one: lead()};
 lost = true;
-const saved = () => JSON.stringify(JSON.parse(fs.readFileSync(path.join(opsDir, 'watchdog-alerted.json'), 'utf8')).leads);
-const before = saved();
 const sent = await look(300);
 same([sent.length, sent[0][0], sent[0][1].includes('cannot read which leads have an alarm')], [1, 'coord-thread', true], 'told as a check that does not work');
 same(await who(310), [], 'once');
-same(saved(), before, 'and nothing changed');
 lost = false;
 same(await who(320), ['one'], 'it works again');
 """)

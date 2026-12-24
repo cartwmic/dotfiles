@@ -583,7 +583,7 @@ def wait_installed(change, source, record, clock=time.monotonic, sleep=time.slee
             (commit, files), ask_at = merged_as(change.lstrip("#")), clock() + ASK_GITHUB_S
         row = last_installed() if commit else None
         if row and row != seen and git(source, "merge-base", "--is-ancestor", commit, row["commit"], check=False).returncode == 0:
-            seen, files = row, files or git(source, "diff", "--name-only", commit + "^1", commit).stdout.splitlines()
+            seen, files = row, files or git(source, "show", "--first-parent", "--name-only", "--format=", commit).stdout.splitlines()
             if not still_left(row, files, source):
                 record.update(outcome="installed", commit=row["commit"])
                 print("dotfiles-apply: %s is installed here, with commit %s at %s" % (change, row["commit"][:12], row["ts"]))
