@@ -44,7 +44,7 @@ class SourceTest(unittest.TestCase):
     def test_nothing_in_the_source_can_turn_the_timer_back_on(self):
         # A source file that enables the old timer or reads the old setting would let an apply bring it back.
         # Only the retire script, this test and the docs and ignore lines that explain the retirement may name them.
-        allowed = {RETIRE.name, "test_retired.py", "profiles.md", "container-mode.md", ".chezmoiignore", "test_t3_pin_check.py"}
+        allowed = {RETIRE.name, "test_retired.py", "profiles.md", ".chezmoiignore"}
         hits = []
         for p in REPO.rglob("*"):
             if not p.is_file() or ".git" in p.parts or "fixtures" in p.parts or "golden-effects" in p.parts or p.suffix in {".jsonl", ".txt"}:

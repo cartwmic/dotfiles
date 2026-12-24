@@ -51,7 +51,6 @@ ALLOWLIST = {
     "dot_local/share/agent-harness/rules/seats/coordinator.md": "source of the personal playbook that names its own hand-over note",
     "dot_local/share/agent-harness/seats/coordinator.md": "the Coordinator's own seat playbook; it names the Coordinator's hand-over note in its workspace (S5), which is personal by design and off the work profile",
     "dot_t3/workflows/coordinator-clear.ts": "the personal Coordinator's scheduled context clear (S5); it runs on omarchy only and is kept off the work profile",
-    "dot_local/user_scripts/executable_t3_pin_check.py": "an explicit --coordinator-state or COORDINATOR_STATE_DIR only; no default folder",
     # other work owns these (the coordinator instance, claims and alerts, the T3/Claude/Cursor hook installers, the door)
     "dot_local/bin/executable_claims.tmpl": "work computer only; the personal render is empty, so the command is not installed",
     "dot_local/bin/executable_intent-review-check.tmpl": "work computer only; the personal render is empty, so the command is not installed",
@@ -212,12 +211,6 @@ class Tripwire(unittest.TestCase):
         self.assertEqual(paths[0], paths[1])
         self.assertEqual(paths[0], str(self.dir / "state/main-batch-run/measures.jsonl"))
         self.assertNotIn("coordinator", paths[0])
-
-    def test_t3_pin_check_names_no_inbox_and_connects_to_none(self):
-        module = load_script("t3_pin_check", REPO / "dot_local/user_scripts/executable_t3_pin_check.py")
-        said = module.notify_inbox("", "drift", "sig")
-        self.assertEqual(said, "not posted: no coordinator inbox is named (set COORDINATOR_STATE_DIR or --coordinator-state)")
-        self.assertEqual(self.tripped(), "")
 
     def test_ci_main_status_owner_approved_without_a_ledger_is_refused_and_runs_none(self):
         module = load_script("ci_main_status", REPO / "dot_local/bin/executable_ci-main-status")

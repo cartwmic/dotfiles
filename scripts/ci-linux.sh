@@ -539,6 +539,7 @@ python3 scripts/ci-par.py \
   tests/t3-workflows \
   tests/main-audit \
   tests/check-files \
+  tests/t3-nightly \
   tests/check-proof-shape \
   tests/rustdesk \
   tests/instances \
@@ -566,7 +567,6 @@ python3 scripts/ci-par.py \
   tests/plane-page \
   tests/antigravity \
   dot_local/share/agent-harness/canonical/skills/designing-the-smallest-version/scripts \
-  tests/t3-pin-check \
   tests/t3-settings-mode \
   tests/agent-kit \
   tests/vouch \

@@ -1,0 +1,9 @@
+# Starts t3-nightly.service once a night, after this computer's own backup. 98_t3_nightly_systemd.sh turns it on and off. Not Persistent: a missed night is only skipped.
+[Unit]
+Description=t3-nightly (new T3 and agent programs, every night)
+
+[Timer]
+OnCalendar=*-*-* 13:06:00 UTC
+
+[Install]
+WantedBy=timers.target

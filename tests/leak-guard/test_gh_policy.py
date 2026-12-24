@@ -172,7 +172,6 @@ class Policy(WrapperBase):
         ("release", "release/v0.71.1", "release: prepare v0.71.1"),
         ("loop-engine pin bump", "loop-engine-v0.71.2", "feat(loop-engine): bump pins to 0.71.2"),
         ("loop-engine pin bump", "loop-engine-v0.71.2", "feat(loop-engine): import v0.71.2 skills; bump pins to 0.71.2"),  # the title before 2026-12-05
-        ("t3 pin bump", "t3-pin/0.0.31", "t3 pin: 0.0.31"),
         ("revert", "revert-12-fix-the-thing", 'Revert "fix(area): the thing (#12)"'),
     )
 
@@ -196,7 +195,7 @@ class Policy(WrapperBase):
     def test_a_look_alike_made_by_hand_is_still_refused(self):
         for head, title, why in (("feature/x", "release: prepare v1.2.3", "the title alone"), ("release/v1.2.3", "add a thing", "the branch alone"),
                                  ("feature/x", 'Revert "something"', "a revert title on an ordinary branch"), ("revert-1-x", "undo it", "a revert branch with an ordinary title"),
-                                 ("agent-kit-v1.2.3", "chore: bump", "the branch alone"), ("my-t3-pin/1", "t3 pin: 1", "a prefix"),
+                                 ("agent-kit-v1.2.3", "chore: bump", "the branch alone"), ("my-release/v1.2.3", "release: prepare v1.2.3", "a prefix"),
                                  ("release/v1.2", "release: prepare v1.2", "a version with two parts"), ("loop-engine-v1.2.3", "feat(loop-engine): other work", "the branch alone")):
             with self.subTest(why, head=head, title=title):
                 self.refused(self.run_gh("pr", "create", "--head", head, "--title", title, "--body", "no link"), "not linked to an issue")
