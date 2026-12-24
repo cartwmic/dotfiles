@@ -4,7 +4,7 @@ Every night at 13:30 UTC, `t3-nightly` has T3 update itself to its newest nightl
 
 For each machine:
 
-1. **Two checks.** No volume backup and no backup of this computer runs. Every cluster volume has a whole copy on a machine other than this computer. If one says no, this machine and the ones after it wait for the next night, with a line in the log. When the cluster does not answer, the checks cannot run: that is a failure, with a message.
+1. **Two checks.** No volume backup and no backup of this computer runs. Every cluster volume has a whole copy on a machine other than this computer. If one says no, this machine and the ones after it wait for the next night, with a line in the log. When the checks cannot run, for example because the cluster does not answer, that is a failure, with a message.
 2. **T3.** It sends the request of T3's own Update button, once, and waits until T3 answers on the new version and its own record says `committed`. T3 makes a copy first and goes back by itself when the new version does not start. After 30 minutes the job reports and leaves T3 alone. A machine that has the newest build already skips this step.
 3. **The agent programs.** T3 updates each installation where it can. `mise upgrade` does it for the ones T3 cannot update. A program that agents are using waits for the next night: T3 says so for its programs, and for the others the job looks whether a process runs from their folder. A program that fails is told and does not stop the night.
 
@@ -24,7 +24,7 @@ rm ~/.config/agent-harness/t3-nightly.off
 
 A night that has begun is not stopped by it. Stopping only the timer does not last: the next apply starts it again. To take the job out for good, set `enabled: false` in the `t3-nightly` row of `schedule-approvals.yaml` and apply.
 
-**Another hour:** change it in `t3-nightly.timer` and apply. When the new hour has already passed today, systemd starts the job at once. The job then sees that it is not its hour, writes a line `skipped`, and updates nothing. `python3 -I ~/.local/share/agent-harness/t3-nightly/t3_nightly.py now` runs a night at any hour.
+**Another hour:** change it in `t3-nightly.timer` and apply. When the new hour has already passed today, systemd starts the job at once. The job then sees that it is not its hour, writes a line `skipped`, and updates nothing.
 
 ## Add a machine
 
