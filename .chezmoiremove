@@ -467,8 +467,7 @@ bin/herdr-jump
 {{ end -}}
 
 # Retired 2026-12-24: the lock on the files of the safety checks, on every computer that had it, the work computer too. The check-files units are not listed: script 85 stops the timer and
-# then removes them. The logs (browse-only.log, workflows.jsonl) stay. Prune once every machine has applied.
+# then removes them and its saved state. The logs (browse-only.log, workflows.jsonl) stay. Prune once every machine has applied.
 .local/share/agent-harness/hooks/check_files.py
 .local/share/agent-harness/hooks/check_files.json
 .local/share/agent-harness/hooks/check_files_watch.py
-.local/state/agent-harness/check-files.json

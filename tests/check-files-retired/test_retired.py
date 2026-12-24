@@ -23,7 +23,8 @@ from work_data import data_for  # noqa: E402
 RETIRE = REPO / "run_onchange_after_85_retire_check_files_timer.sh"
 UNITS = ("check-files.service", "check-files.timer")
 HOOKS = ".local/share/agent-harness/hooks/"
-RETIRED = (HOOKS + "check_files.py", HOOKS + "check_files.json", HOOKS + "check_files_watch.py", ".local/state/agent-harness/check-files.json")
+RETIRED = (HOOKS + "check_files.py", HOOKS + "check_files.json", HOOKS + "check_files_watch.py")
+SAVED = ".local/state/agent-harness/check-files.json"
 LOGS = (".local/state/agent-harness/browse-only.log", ".local/state/agent-ops/workflows.jsonl")
 
 
@@ -87,17 +88,20 @@ class RetireTest(unittest.TestCase):
                 (units / name).write_text("")
             for name in ("check_files.cpython-314.pyc", "check_files_watch.cpython-314.pyc", "other.cpython-314.pyc"):
                 (cache / name).write_text("")
+            (home / SAVED).parent.mkdir(parents=True)
+            (home / SAVED).write_text("{}")
             # The fake notes whether the units were still there at each call: the timer must stop before they go.
             (bin_ / "systemctl").write_text('#!/bin/sh\n[ -f "%s/check-files.timer" ] && had=units || had=none\necho "$had $*" >> "%s"\n[ "$2" = show-environment ] && [ "%s" = no ] && exit 1\n'
                                             '[ "$2" = is-active ] && [ "%s" = no ] && exit 3\nexit 0\n' % (units, log, "yes" if systemd else "no", "yes" if active else "no"))
             (bin_ / "systemctl").chmod(0o755)
             done = subprocess.run(["sh", str(RETIRE)], capture_output=True, text=True, env={"HOME": str(home), "PATH": "%s:/usr/bin:/bin" % bin_}, timeout=60)
+            self.saved = (home / SAVED).exists()
             self.compiled = sorted(p.name.split(".")[0] for p in cache.iterdir())
             return done, [c for c in log.read_text().splitlines() if "show-environment" not in c], sorted(p.name for p in units.iterdir())
 
-    def test_it_stops_the_timer_before_it_removes_the_units_and_the_compiled_copies(self):
+    def test_it_stops_the_timer_before_it_removes_the_units_and_what_the_look_left(self):
         done, calls, left = self.run_retire()
-        self.assertEqual((done.returncode, left, self.compiled), (0, [], ["other"]), done.stdout)
+        self.assertEqual((done.returncode, left, self.compiled, self.saved), (0, [], ["other"], False), done.stdout)
         self.assertEqual(calls, ["units --user disable --now check-files.timer", "units --user is-active --quiet check-files.timer", "none --user daemon-reload"])
 
     def test_it_is_harmless_where_the_units_never_were(self):

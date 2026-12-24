@@ -460,9 +460,10 @@ class BrowseOnlyInAntigravity(Home):
 
     def test_it_does_not_run_for_a_call_the_caller_may_not_make(self):
         self.hook("browse_only_hook.py", "import os; open(os.path.expanduser('~/ran'), 'w')")
-        self.assertEqual(self.ask(self.thread("s", "Seat: Scout"), *WRITES[0][2:], app="antigravity")[0], "deny")
+        plane = WRITES[4][2:]   # a file edit is not handed on to the browse-only check
+        self.assertEqual(self.ask(self.thread("s", "Seat: Scout"), *plane, app="antigravity")[0], "deny")
         self.assertFalse((self.home / "ran").exists())
-        self.ask(self.thread("t"), *WRITES[0][2:], app="antigravity")
+        self.ask(self.thread("t"), *plane, app="antigravity")
         self.assertTrue((self.home / "ran").exists())
 
     def test_a_normal_call_gets_the_answer_of_the_browse_only_check_alone(self):

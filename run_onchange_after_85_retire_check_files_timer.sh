@@ -1,6 +1,6 @@
 #!/bin/sh
 # Retires check-files.timer (retired 2026-12-24): nothing looks at the files of the safety checks every ten minutes any more. Stops and disables the timer, then removes
-# both units and the compiled copies of its code and reloads systemd, on a host that still has them. The code and its saved state go through .chezmoiremove; the logs stay.
+# both units, its saved state and the compiled copies of its code, and reloads systemd, on a host that still has them. The code goes through .chezmoiremove; the logs stay.
 # .chezmoiignore skips this script on a host with no check-files.timer left, so it does nothing there. Prune this script, its ignore line, its .chezmoiremove entries
 # and its test once every machine has applied.
 #
@@ -22,5 +22,5 @@ if systemctl --user is-active --quiet check-files.timer; then
 fi
 rm -f "$dir/check-files.service" "$dir/check-files.timer"
 systemctl --user daemon-reload
-rm -f "$HOME/.local/share/agent-harness/hooks/__pycache__"/check_files*.pyc   # .chezmoiignore hides these from .chezmoiremove
+rm -f "$HOME/.local/share/agent-harness/hooks/__pycache__"/check_files*.pyc "$HOME/.local/state/agent-harness/check-files.json"   # .chezmoiignore hides these from .chezmoiremove
 log INFO "check-files.timer is stopped and its units removed"
