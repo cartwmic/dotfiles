@@ -464,7 +464,7 @@ class WorkComputer(WithT3):
         self.live_here()
         os.environ.update(T3CODE_PORT="1", PATH="%s:%s" % (self.base / "bin", os.environ["PATH"]))   # only server-runtime.json knows the port
         self.put(self.base / "userdata/server-runtime.json", json.dumps({"port": self.t3.server_port}))
-        self.tool, self.brings, self.commit = self.base / "bin/t3", NEW, None
+        self.tool, self.brings, self.commit, self.download, self.limits = self.base / "bin/t3", NEW, None, 0, {}
         self.put(self.tool, """#!/bin/sh
 case "$1" in
   auth) echo %s ;;
@@ -504,6 +504,12 @@ esac
                 clock[0] += seconds * 10   # each look starts a program, so there are fewer of them
                 if clock[0] - start >= up_after:
                     up.touch()
+
+            def call(world, row, what, *args, seconds=60):
+                said = super().call(row, what, *args, seconds=seconds)
+                self.limits[what] = seconds
+                clock[0] += self.download if what == "update" else 0
+                return said
 
             def newest(world):
                 return NEW
@@ -546,6 +552,41 @@ esac
     def test_the_app_may_install_something_newer_than_asked(self):
         self.brings = "0.1.18-nightly.20261225.6733"
         self.assertEqual((self.night()["after"], self.left("told")), (self.brings, ""))
+
+    def test_a_slow_download_gets_the_twenty_minutes_t3_allows(self):
+        listens = []
+        self.job.ask = lambda tag, payload, right, seconds: listens.append(seconds)
+        self.job.update(NEW)
+        self.job.install("prepared-one")
+        self.assertEqual(listens, [21 * 60, 90])
+        self.night()
+        for what, seconds in zip(("update", "install"), listens):
+            self.assertGreaterEqual(self.limits[what], seconds + 120)   # it gets a login first
+        self.put(self.base / "runtime/service-state.json", json.dumps({"activeVersion": OLD}))
+        self.job.update(NEW)
+        self.assertEqual(listens[2], 600)   # a T3 that runs as a service keeps its time
+
+    def test_the_download_is_not_counted_as_time_away_or_as_waiting(self):
+        self.download = 20 * 60
+        self.assertLess(self.night()["minutes_away"], 5)
+        self.t3.version, self.brings = OLD, None
+        self.night()
+        self.assertGreater(self.clock[0], time.mktime((2026, 12, 24, 3, 50, 0, 0, 0, -1)))
+        self.failure("%s is not there after 30 minutes. T3 was left alone" % NEW)
+
+    def test_a_mac_that_slept_during_the_download_installs_nothing_in_the_working_day(self):
+        for hours in (6, 2):   # it is 09:00, or just 05:00
+            self.download = hours * 3600
+            line = self.night()
+            self.assertEqual((line["result"], line["why"], line["after"]), ("skipped", "it was 05:00 or later when the new build was ready", OLD))
+        self.assertEqual((self.asked(), self.left("notices"), self.left("told")), (["server.updateServer"] * 2, "", ""))
+        self.download -= 60
+        self.assertEqual(self.night()["result"], "done")
+
+    def test_a_download_without_an_answer_is_told_and_nothing_is_installed(self):
+        self.t3.answer = None
+        self.assertEqual((self.night()["result"], self.asked()), ("failed", ["server.updateServer"]))
+        self.failure("T3 did not say that %s is ready to install" % NEW)
 
     def test_a_night_missed_in_sleep_is_left_out(self):
         for hour, minute in ((9, 0), (4, 0), (2, 59)):
@@ -628,9 +669,14 @@ class WorkComputerFiles(Case):
             with self.subTest(profile=profile, system=system):
                 self.assertEqual(set(self.chezmoi("managed", profile=profile, system=system).split()) & (agent | timer | scripts), wanted)
         plist = plistlib.loads(self.chezmoi("execute-template", text=(ROOT / "Library/LaunchAgents/local.t3-nightly.plist.tmpl").read_text()).encode())
-        self.assertEqual(plist["ProgramArguments"], ["/usr/bin/python3", "-I", str(self.home / ".local/share/agent-harness/t3-nightly/t3_nightly.py"), "mac"])
+        self.assertEqual(plist["ProgramArguments"], ["/usr/bin/caffeinate", "-i", "/usr/bin/python3", "-I", str(self.home / ".local/share/agent-harness/t3-nightly/t3_nightly.py"), "mac"])
         self.assertEqual((plist["StartCalendarInterval"], plist["RunAtLoad"]), ({"Hour": 3, "Minute": 0}, False))
         self.assertTrue(plist["EnvironmentVariables"]["PATH"].startswith(str(self.home / ".t3/bin") + ":"))
+
+    def test_the_retired_remote_script_is_removed_from_personal_machines(self):
+        for profile, gone in (("personal", True), ("axon-work-computer", False)):
+            removed = self.chezmoi("execute-template", profile=profile, text=(ROOT / ".chezmoiremove").read_text()).splitlines()
+            self.assertEqual(".local/share/agent-harness/t3-nightly/t3_far.mjs" in removed, gone)
 
     def test_the_loader_loads_it_and_fails_the_apply_when_launchd_does_not_take_it(self):
         self.put(self.home / "loader", self.chezmoi("execute-template", text=(ROOT / "run_onchange_after_98_t3_nightly_launchd.sh.tmpl").read_text()))

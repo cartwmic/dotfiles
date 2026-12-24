@@ -4,7 +4,7 @@
 For a machine it checks that no backup runs and that every cluster volume has a whole copy elsewhere, sends the request of T3's own Update button once, and waits until T3 answers on the
 new version with its own record at `committed`. T3 makes the copy and goes back by itself. The first failure stops the night and is told to the Coordinator. Guide: docs/t3-nightly.md.
 
-    python3 -I - there look|copy|update VERSION|programs     the half that runs on the machine itself; this file is sent to it over standard input
+    python3 -I - there look|copy|update VERSION|install TOKEN|programs     the half that runs on the machine itself; this file is sent to it over standard input
     t3_nightly.py mac                                   the same night on the work computer, for its own T3 and nothing else (local.t3-nightly.plist)
 """
 import base64
@@ -148,16 +148,23 @@ def copy():
         new.unlink(missing_ok=True)
 
 
-def update(version):
+def sent(tag, payload, seconds):
+    """T3's answer to an update request, why it refused, or nothing: a restart may cut the link, and then only a look can tell."""
     try:
-        ready = ask("server.updateServer", {"targetVersion": version}, "environment:maintain", 600) or {}
-        if "desktopUpdateToken" in ready:   # the desktop app has the build now, and installs it when it is asked. After two minutes T3 calls a slow install failed; the job stops listening before that
-            ask("server.commitDesktopUpdate", {"requestId": ready["desktopUpdateToken"]}, "environment:maintain", 90)
+        return ask(tag, payload, "environment:maintain", seconds) or {}
     except Failed as error:
         return {"refused": str(error)}
-    except (OSError, ValueError):   # the restart may cut the link: only a look can tell
-        pass
-    return {}
+    except (OSError, ValueError):
+        return {}
+
+
+def update(version):
+    return sent("server.updateServer", {"targetVersion": version}, 600 if service() else 21 * 60)   # T3 gives the desktop app 20 minutes for its download
+
+
+def install(token):
+    """The desktop app has the build, and installs it when it is asked. After two minutes T3 calls a slow install failed; the job stops listening before that."""
+    return sent("server.commitDesktopUpdate", {"requestId": token}, 90)
 
 
 def by_t3(shown):
@@ -314,6 +321,10 @@ class Mac(World):
         at = time.localtime(self.now())
         return None if at.tm_hour == 3 else "it is not between 03:00 and 04:00"
 
+    def too_late(self):
+        """The Mac may have slept during the copy or the download. T3 does not restart in the working day."""
+        return "it was 05:00 or later when the new build was ready" if time.localtime(self.now()).tm_hour >= 5 else None
+
     def approved(self, config):
         return True, None   # schedule-approvals.yaml is on the personal machines only
 
@@ -344,7 +355,16 @@ def visit(world, row, newest, line):
             if wrong:
                 raise Failed("there is no good copy of the chats (%s), so T3 was not updated" % wrong)
         begun = away = world.now()
-        refused = (world.call(row, "update", newest, seconds=700) or {}).get("refused")
+        said = world.call(row, "update", newest, seconds=24 * 60 if app else 700) or {}
+        if app and "refused" not in said:   # that was only the download
+            if "desktopUpdateToken" not in said:
+                raise Failed("T3 did not say that %s is ready to install" % newest)
+            why = world.too_late()
+            if why:
+                return line.update(result="skipped", why=why)
+            begun = away = world.now()
+            said = world.call(row, "install", said["desktopUpdateToken"], seconds=4 * 60) or {}
+        refused = said.get("refused")
         if refused and app and re.search("already up to date|found no build of", refused):   # npm has a build before the app is offered it
             return line.update(result="skipped", why=refused)
         if refused:
@@ -413,7 +433,7 @@ def log(line):
 
 def main(argv, world=None):
     if argv[:1] == ["there"]:
-        return print(json.dumps({"look": look, "copy": copy, "update": update, "programs": programs}[argv[1]](*argv[2:])))
+        return print(json.dumps({"look": look, "copy": copy, "update": update, "install": install, "programs": programs}[argv[1]](*argv[2:])))
     world, config = world or (Mac() if argv == ["mac"] else World()), HOME / ".config/agent-harness"
     LOGS.mkdir(parents=True, exist_ok=True)
     until = world.now() + world.patience()

@@ -36,7 +36,7 @@ It runs T3 as a desktop app and updates itself. No other machine logs in there. 
 
 1. If the Mac slept at 03:00, the job starts when it wakes and leaves the night out after 04:00: a line `skipped`. The same when T3 is not open, or when the app is not offered the new build yet.
 2. It copies the chats to `~/t3-copy/statev2.sqlite`, for that user only. T3 makes no copy before it updates a desktop app and cannot go back by itself. There is one copy, and a new one replaces it only when it is whole. No good copy, or less than 5 GB left beside it: no update.
-3. It asks T3 to download the build and then to install it. The app opens again by itself. Done means that it answers on that build or a newer one.
+3. It asks T3 to download the build and then to install it. At 05:00 local time or later it does not ask for the install, and the night is `skipped`: the Mac may have slept in between, for example with its lid closed. The app opens again by itself. Done means that it answers on that build or a newer one.
 
 After a failure a notice is on the screen at once. The message goes to that Mac's own Coordinator thread when T3 answers again. The job finds the thread in `~/.local/state/agent-ops/coordinator-thread-id`: one line with the thread's id. Without that file the message waits in `t3-nightly.unsent`. If the company switched updates off, T3 says no, and nothing else is tried that night.
 
