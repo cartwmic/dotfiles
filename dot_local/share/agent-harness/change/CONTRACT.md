@@ -108,7 +108,6 @@ command again.
 | `test` | For each example shown working, `path::name` of its test on `origin/main` |
 | `proof` or `not_done` | On every row, exactly one: what was seen working, or why it was not done and where it went |
 | `friction` | One line on what slowed the work, or `none` |
-| `covers` | Optional: a list of older requests of the same Plane item, approved before 24 December 2026, that this one report answers too |
 
 The command does not run the tests, and the report says so for each one: `Test
 named, not run`. It looks for the name as plain text in the file on
@@ -135,8 +134,6 @@ report and the command that finishes the Plane item. That command,
 `plane-item transition <item> --state Done --owner-has <text>`, refuses while a
 part of the item, at any depth, is open or an approved or merged request of
 it has no closeout. An approved request that was replaced later needs a closeout that says so.
-Requests approved before 24 December 2026 need no closeout each: check once whether
-the owner has what the item promised, and name them in `covers` of one closeout.
 
 ## Review
 

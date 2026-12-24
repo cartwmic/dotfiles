@@ -179,29 +179,6 @@ class ChangeCloseout(unittest.TestCase):
         self.assertEqual([row["outcome"] for row in closed], ["ok", "ok", "refused"] * 2)
         self.assertEqual(closed[1]["not_done"], 1)
 
-    def test_one_closeout_answers_the_older_requests_it_names(self):
-        self.land()
-        shas = {}
-        for name, plane, day in (("old", "AGENT-1", "2026-12-20"), ("older", "AGENT-1", "2026-12-19"), ("other", "AGENT-2", "2026-12-20"), ("new", "AGENT-1", "2026-12-24")):
-            self.intent(source=name, plane="Plane: " + plane)
-            self.change("intent")
-            shas[name] = self.read("intent.json")["sha256"]
-            stored = self.state / "coordinator/intents" / (shas[name] + ".json")  # as --ask stores it
-            stored.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(self.repo / "intent.json", stored)
-            path = self.state / "agent-ops/workflows.jsonl"
-            path.parent.mkdir(exist_ok=True)
-            with path.open("a") as rows:
-                rows.write(json.dumps({"utc": day + "T10:00:00.000Z", "key": "land-intent-" + shas[name], "choice": "approve"}) + "\n")
-        out = self.closed_intent()
-        for covers, why in (([shas["other"]], "is not a request of AGENT-1"), ([shas["new"]], "needs its own closeout"), (["0" * 64], "no stored request"), ("x", "is a list")):
-            self.save(self.form(), {**out, "covers": covers})
-            self.assertIn(why, self.change("closeout", ok=False))
-            self.assertEqual(self.friction(), [], "a refused closeout closes nothing")
-        self.save(self.form(), {**out, "covers": [shas["old"], str(self.state / "coordinator/intents" / (shas["older"] + ".json"))]})
-        self.assertIn("Covers the older request " + shas["old"], self.change("closeout"))
-        self.assertEqual([run for run, *_ in self.friction()], [out["intent"], shas["old"], shas["older"]])
-
     @contextlib.contextmanager
     def pipe_for(self, log):
         """A pipe in place of this log. Opening one end waits for the other, so a closeout that opens it stands still there."""

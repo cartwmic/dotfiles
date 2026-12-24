@@ -338,17 +338,15 @@ class T(unittest.TestCase):
         self.assertEqual((s.returncode, new), (0, []))
         self.assertEqual(w.ledger()[0]["state"], "tracked")
         self.assertEqual(w.cycle(1, verdicts={"in work": "GATED"})[2], [])
-        for k in (4, 8):
-            self.assertFalse(w.inputs(k)["wake"], k)   # a tracked finding is never due and wakes nothing
-        self.assertEqual([r["reason"] for r in w.cycle(9)[2]], ["changed"])
+        self.assertEqual([r["reason"] for r in w.cycle(2, chat=False)[2]], ["changed"], "the owner wrote nothing more, and the check looks all the same")
 
-    def test_open_to_gated_clears_pending_and_the_next_quiet_day_wakes_nothing(self):
+    def test_open_to_gated_clears_pending_and_sends_nothing_more(self):
         w = self.w
         w.cycle(0, new=[("x", None)], ack=False)
         self.assertTrue(w.ledger()[0]["pending"])
         out, s, new = w.cycle(1, verdicts={"x": "GATED"})
         self.assertEqual((new, w.ledger()[0]["state"], w.ledger()[0]["pending"]), ([], "tracked", ""))
-        self.assertFalse(w.inputs(2)["wake"])
+        self.assertEqual(w.cycle(2, chat=False, verdicts={"x": "GATED"})[2], [])
 
     def test_an_unacknowledged_send_wakes_the_next_run_and_goes_out_again_until_acked(self):
         w = self.w
