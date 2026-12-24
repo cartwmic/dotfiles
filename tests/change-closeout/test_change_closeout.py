@@ -105,6 +105,14 @@ class ChangeCloseout(unittest.TestCase):
     def friction(self):
         return [(row["run"], row["stage"], row["message"]) for row in self.rows("agent-harness/agent-reports.jsonl")]
 
+    def test_asking_for_help_prints_the_commands_and_writes_no_file(self):
+        for words in (["intent", "--help"], ["intent", "-h"], ["closeout", "--help"], ["settle", "--help"]):
+            with self.subTest(words=words):
+                self.assertIn("change intent [file] [--ask]", self.change(*words))
+        self.assertIn("The file comes before the option", self.change("intent", "--ask", ok=False))
+        left = subprocess.run(["git", "status", "--porcelain"], cwd=self.repo, env=self.env, capture_output=True, text=True, timeout=30, check=True).stdout
+        self.assertEqual(left, "")
+
     def test_brief_opens_with_the_examples(self):
         self.intent()
         self.change("intent")
