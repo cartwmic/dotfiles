@@ -1346,10 +1346,11 @@ const told=(run,seat)=>/Last time you said it does not fit.*/.exec(run.agents.fi
 says=name=>unfit(name===first.name?'It drops line 2.':'It adds a page.');
 await review();
 assert.match(cli('settle','7'),new RegExp(doubt(first)+' \\| NOT MARKED \\| serious \\| fits \\| It drops line 2'));
-settle('declined',doubt(first),doubt(second));
+settle('declined',doubt(first)); cli('settle','7',doubt(second),'declined','The page was asked for.');
 await reject('',/reviewers said it does not fit what the owner approved\. Await owner decision fits,/,[7],'',{change:null});
 const ask=asked();
-assert.match(ask.decision,new RegExp(first.name+': It drops line 2\\. '+second.name+': It adds a page\\. A yes allows'));
+assert.equal(ask.recommendation,'The lead would merge it. The reason: Line 2 is in. The page was asked for.');
+assert.match(ask.decision,new RegExp('reviewer '+first.name+' says: It drops line 2\\. And reviewer '+second.name+' says: It adds a page\\. A yes allows'));
 // The card may have another wording, but the owner has to have read each open doubt on it.
 decision('fits',{...ask,decision:'2 reviewers have said it does not fit. '+first.name+': It drops line 2.'},'approve','yes');
 await reject('',/Owner decision fits does not match this request/,[7],'',{change:null});
