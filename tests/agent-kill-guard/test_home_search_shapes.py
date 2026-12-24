@@ -221,7 +221,7 @@ class Scratch:
         return {"HOME": str(self.home), "PATH": str(self.bin) + os.pathsep + os.environ.get("PATH", os.defpath), "LC_ALL": "C"}
 
     def context(self, cwd):
-        return bash_rules.Context(tool="Bash", profile="personal", env={"HOME": str(self.home)}, cwd=str(cwd), read_file=lambda path: None, origin_of=lambda directory: None)
+        return bash_rules.Context(profile="personal", env={"HOME": str(self.home)}, cwd=str(cwd), read_file=lambda path: None, origin_of=lambda directory: None)
 
     def run(self, text, cwd):
         """The output of `bash -c text` in cwd. The whole process group is killed after the timeout."""
@@ -258,7 +258,7 @@ class Verdicts(unittest.TestCase):
         extra = {"is_file": lambda path: path in self.FILES} if "is_file" in bash_rules.Context._fields else {}  # a rule without the field cannot tell a file from a name
         if "is_dir" in bash_rules.Context._fields:
             extra["is_dir"] = lambda path: path in self.DIRS
-        return bash_rules.Context(tool="Bash", profile="personal", env={"HOME": self.HOME}, cwd=cwd, read_file=lambda path: None, origin_of=lambda directory: None, **extra)
+        return bash_rules.Context(profile="personal", env={"HOME": self.HOME}, cwd=cwd, read_file=lambda path: None, origin_of=lambda directory: None, **extra)
 
     def test_every_generated_command_has_the_verdict_the_facts_give(self):
         total = wrong = 0

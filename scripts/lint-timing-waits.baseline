@@ -18,7 +18,6 @@
 1 tests/agent-desktop/test_pwsh_host.py
 3 tests/agent-desktop/test_windows_bridge.py
 3 tests/agent-desktop/windows_testlib.py
-6 tests/agent-kill-guard/test_bash_rules.py
 4 tests/agent-kill-guard/test_classifier.py
 2 tests/agent-kill-guard/test_kill_mine.py
 2 tests/agent-scratch/test_agent_scratch.py
@@ -30,8 +29,6 @@
 8 tests/cursor/test_cursor_agent_check.py
 5 tests/cursor/test_mcp_login.py
 1 tests/dotfiles-update/test_dotfiles_update.py
-# guard-deadline: a check that hangs is what these tests are about. apps.py: a check that is slow (5 s) or hangs, and a looked-up program that hangs; both end by themselves
-# after 60 s at the latest and are stopped after about a second by the limit under test. test_live.py (by hand only): waits for the real Antigravity to end, 90 s at most, then stops it.
 2 tests/guard-deadline/apps.py
 1 tests/guard-deadline/test_live.py
 3 tests/heavy-gate/heavy-gate-v69.sh
@@ -71,7 +68,6 @@
 2 tests/pi-op-shim/test_op_shim_connect_fallback.py
 8 tests/pi-op-shim/test_op_shim_reentry.py
 3 tests/plane-sync/test_plane_sync_runs.py
-# prior-art-clone: deliberate waits that reproduce a hang (a held lock plus a SIGTERM timer, and a mutant check where TimeoutExpired is the pass condition)
 3 tests/prior-art-clone/test_prior_art_clone.py
 3 tests/qmd/test_export.py
 6 tests/qmd/test_refresh.py

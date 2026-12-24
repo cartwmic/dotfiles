@@ -33,7 +33,7 @@ with `reviewing-prs`.
 Handle current checks and comments first. If required checks or gating bots
 are still pending, use `watch_pull_request` where available and end the turn.
 On seats without a native watcher, use `run-and-wake` or
-`gh run watch RUN_ID --exit-status --interval 60`. Never poll by hand.
+`gh run watch RUN_ID --exit-status --interval 60`.
 
 If a wake requires no action, end the turn silently. Never post “still waiting”.
 End an active watch with `unwatch_pull_request` before asking the owner a

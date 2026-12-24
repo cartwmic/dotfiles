@@ -75,7 +75,7 @@ class ProfileGate(unittest.TestCase):
         baseline = {
             ".zshenv": "9d937ce45b18f618172d9ff5d24eeefae96ecb1f736d13ca963c701a2a41b1d4",
             ".zprofile": "50402468bbb5000b0bed90aee00cc888f1852eaf128ffc6cbe1e16d7ad1eedd8",
-            ".local/share/agent-harness/README.md": "8b87a0c1ff9b023b1e3347ed4f141b9935564a8b5d76c045ab47a9be9ceaca13",
+            ".local/share/agent-harness/README.md": "c25b04a1003fae8713b30909341fc6018ac1643abe2b84b77d24f24c1149109e",
         }
         work = source_tree.ScratchChezmoi("axon-work-computer")
         for target, expected in baseline.items():

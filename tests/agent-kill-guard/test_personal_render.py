@@ -137,7 +137,7 @@ class PersonalRender(unittest.TestCase):
 
     def test_the_merge_refusal_ends_at_its_last_rule_with_no_hint_for_the_retired_bump(self):
         bash_rules = _load_personal_bash_rules()
-        said = bash_rules._merge_bare(bash_rules.Context(tool="Bash", profile="personal", env={"HOME": "/nonexistent"}, cwd="/work", read_file=lambda path: None,
+        said = bash_rules._merge_bare(bash_rules.Context(profile="personal", env={"HOME": "/nonexistent"}, cwd="/work", read_file=lambda path: None,
                                                          origin_of=lambda directory: None, platform="linux"))
         self.assertTrue(said.endswith("and a description with no Proven section)."), said[-200:])
         self.assertNotIn("loop_engine_bump", self.personal)
@@ -146,7 +146,7 @@ class PersonalRender(unittest.TestCase):
         bash_rules = _load_personal_bash_rules()
 
         def refusal(text):
-            ctx = bash_rules.Context(tool="Bash", profile="personal", env={"HOME": "/nonexistent"}, cwd="/work", read_file=lambda path: None, origin_of=lambda directory: None,
+            ctx = bash_rules.Context(profile="personal", env={"HOME": "/nonexistent"}, cwd="/work", read_file=lambda path: None, origin_of=lambda directory: None,
                                      platform="linux", visibility=lambda repo: "public")
             return str(bash_rules.refusal(text, ctx)[1])
         reply = refusal("gh pr comment 5 -R o/r --body hello")
@@ -167,11 +167,10 @@ class PersonalRender(unittest.TestCase):
             live = os.path.join(home, "git", "coordinator")
 
             def ctx(cwd="/work", raw=False, **kw):
-                return bash_rules.Context(tool="Bash", profile="personal", env={"HOME": home, "LAND_RAW_MERGE": "1" if raw else "0"}, cwd=cwd, read_file=lambda path: None,
+                return bash_rules.Context(profile="personal", env={"HOME": home, "LAND_RAW_MERGE": "1" if raw else "0"}, cwd=cwd, read_file=lambda path: None,
                                           origin_of=lambda directory: None, platform="linux", **kw)
 
             cases = [
-                ("poll", "until test -f /tmp/done; do sleep 2; done", {}),
                 ("heredoc", "cat > /tmp/x.md <<EOF\nnow `date`\nEOF", {}),
                 ("kube", "kubectl --context example-context get pods", {}),
                 ("rollout", "kubectl rollout restart deployment/agent-host -n agent-host", {}),

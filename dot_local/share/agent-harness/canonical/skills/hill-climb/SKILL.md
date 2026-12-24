@@ -78,8 +78,8 @@ clock. Where the time goes, in order: setup, slow checks, noisy checks,
 bars no step can reach, and retrying ideas. Each section below cuts one of
 them.
 
-- **Never wait with a sleep loop.** Run long commands in the background and
-  let the harness wake you when they finish. Plan the next step meanwhile.
+- **Don't sit and wait.** Run long commands in the background and let the
+  harness wake you when they finish. Plan the next step meanwhile.
 
 `CLIMB` below means the absolute path of `scripts/climb.py` next to this file.
 Write the full path into each command, because shell variables may not
@@ -348,7 +348,7 @@ Each step is one idea, one change, one `try`:
    it there instead of running the check again.
 4. While a long check runs, don't edit the tree. Read code and plan the next
    step. Run `try` in the background if the harness allows it, and wait for
-   its finish notice, not a sleep loop. Only one command that changes the
+   its finish notice. Only one command that changes the
    climb runs at a time. If one says another is still running, wait for it:
    an interrupted command can still be running.
 5. Every 5 steps, update `.hill-climb/<name>/notes.md` in a few lines: what
