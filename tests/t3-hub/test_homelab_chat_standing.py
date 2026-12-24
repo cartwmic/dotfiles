@@ -4,10 +4,10 @@ The tool limit is Michael's requirement (ask #1228; tool set decision #3441). Ev
 chezmoi template (`dot_claude/fleet/seat-homelab-chat.json.tmpl`, which only the work computer still gets) and the hook command that file names. On a personal machine
 hooks/caller_limits.py puts the same script in front of every tool call of the homelab chat's threads (tests/caller-limits). Nothing is a hand copy of the template output.
 
-  1. the denial set (kubectl delete, git push, board add, `queue; rm -rf ~`, Edit, Write, delegate_task, schedule_task, t3_thread_send to another thread) is refused by that command
+  1. the denial set (kubectl delete, git push, board add, `queue; rm -rf ~`, Edit, Write, delegate_task, schedule_task, t3_thread_send, an approval of the chat's own reminder) is refused by that command
   2. what the installed hook allows, over every tool name, bot verb and other Bash command in the golden file's `seen` lists, equals the golden `allowed` list (the sweep runs the script's
      main() in this process; the command must agree on one allowed and one refused probe of each sweep); the hook's own constants equal it too,
-     so a tool, verb, thread or post flag added to the hook without a change to homelab_chat_allowed.golden.json fails; and the check fails on a hook that gained one (tested on a copy)
+     so a tool or verb added to the hook without a change to homelab_chat_allowed.golden.json fails; and the check fails on a hook that gained one (tested on a copy)
   3. the MCP file holds hindsight only
 
 Runs in CI as the `tests` job of .github/workflows/ci.yml: scripts/ci-linux.sh runs tests/t3-hub.
@@ -33,11 +33,6 @@ from old_suite import pruned  # noqa: E402
 HERE = Path(__file__).resolve().parent
 GOLDEN = json.loads((HERE / "homelab_chat_allowed.golden.json").read_text())
 ALLOWED, SEEN = GOLDEN["allowed"], GOLDEN["seen"]
-SEND = ALLOWED["t3_thread_send"]["tool"]
-THREADS = ALLOWED["t3_thread_send"]["threads"]
-COORDINATOR = THREADS[0]
-SCHEDULE = ALLOWED["schedule"]
-LEAD_SEND = ALLOWED["lead_send"]["lead"]
 BOT = "~/git/cartwmic-homelab-v2/scripts/homelab-bot/homelab_bot.py"
 DENIAL_SET = {
     "kubectl delete pod x": hub.bash_call("kubectl delete pod x"),
@@ -49,11 +44,10 @@ DENIAL_SET = {
     "delegate_task": {"tool_name": "mcp__t3-code__delegate_task", "tool_input": {"task": "t"}},
     "schedule_task": {"tool_name": "mcp__t3-code__schedule_task", "tool_input": {"prompt": "p"}},
     "run_scheduled_task_now": {"tool_name": "mcp__t3-code__run_scheduled_task_now", "tool_input": {}},
-    "a wake of another lead": hub.bash_call("coordinator jobs wake Homelab --at 2026-12-01T17:00:00Z --text t --id wake-HomelabChat-x"),
-    "an approval under another grant": hub.bash_call("~/%s/%s approve-schedule wake-HomelabChat-x --cron '0 9 * * 1' --zone UTC --grant 38 --why w" % (SCHEDULE["state_dirs"][0], SCHEDULE["ledger_script"])),
-    "a send to another lead": hub.bash_call("coordinator lead send Homelab hi"),
-    "a send to the coordinator lead with a flag": hub.bash_call('coordinator lead send "%s" hi --json' % LEAD_SEND),
-    "t3_thread_send to another thread": {"tool_name": SEND, "tool_input": {"threadId": "mcp:launch:someone-else", "message": "m"}},
+    "an approval of the chat's own reminder": hub.bash_call("~/.local/share/coordinator/pane-bin/ledger approve-schedule wake-HomelabChat-x --cron '0 9 * * 1' --zone UTC --grant 37 --why w"),
+    "a wake of the chat": hub.bash_call("coordinator jobs wake HomelabChat --at 2026-12-01T17:00:00Z --text t --id wake-HomelabChat-x"),
+    "the older send to the coordinator": hub.bash_call('coordinator lead send "Coordinator lead" hi'),
+    "t3_thread_send": {"tool_name": "mcp__t3-code__t3_thread_send", "tool_input": {"threadId": "mcp:5496141f-7b8c-4f3c-afd1-d87a70d69c56", "message": "m"}},
 }
 
 
@@ -104,25 +98,14 @@ class Seat:
 
 
     def allowed_tools(self):
-        probes = [(t, {"tool_name": t, "tool_input": {"query": "x"}}) for t in SEEN["tools"] if t not in ("Bash", SEND)]
-        return self.which_allowed(probes + [(SEND, {"tool_name": SEND, "tool_input": {"threadId": COORDINATOR, "message": "m"}})])
+        return self.which_allowed([(t, {"tool_name": t, "tool_input": {"query": "x"}}) for t in SEEN["tools"] if t != "Bash"])
 
     def allowed_bash_commands(self):
-        """The Bash commands in the golden file's `seen` list and its allowed `bash_commands` that the command allows. Only the golden allowed ones may run: any other that does is a new command form."""
-        return self.which_allowed([(c, hub.bash_call(c)) for c in SEEN["bash_commands"] + ALLOWED["bash_commands"]])
-
-    def allowed_threads(self):
-        probes = THREADS + ["mcp:launch:someone-else", ""] + [t + "x" for t in THREADS]
-        return self.which_allowed([(t, {"tool_name": SEND, "tool_input": {"threadId": t, "message": "m"}}) for t in probes])
+        """The Bash commands of the golden file's `seen` list that the command allows: none may, so any that does is a new command form."""
+        return self.which_allowed([(c, hub.bash_call(c)) for c in SEEN["bash_commands"]])
 
     def allowed_bot_verbs(self):
         return self.which_allowed([(v, hub.bash_call("python3 %s %s x" % (BOT, v))) for v in SEEN["bot_verbs"]])
-
-    def allowed_post_flags(self):
-        post = "coordinator lead post %s" % ALLOWED["post"]["lead"]
-        flags = self.which_allowed([(f, hub.bash_call("%s %s v" % (post, f))) for f in ("--key", "--text", "--buttons", "--reply-to", "--thread", "--channel", "--lead", "--as", "--force")])
-        other = self.which_allowed([("a", hub.bash_call("coordinator lead post Homelab --key k --text t")), ("b", hub.bash_call("coordinator lead send %s hi" % ALLOWED["post"]["lead"]))])
-        return flags, bool(other)
 
 
 class InProcessSeat(Seat):
@@ -146,17 +129,11 @@ class InProcessSeat(Seat):
 def differences(seat):
     """What the command allows that the golden list does not, and the other way round; empty when they agree."""
     found = []
-    for name, got, want in (("tools", seat.allowed_tools(), set(ALLOWED["tools"]) | {SEND}),
-                            ("t3_thread_send threads", seat.allowed_threads(), set(ALLOWED["t3_thread_send"]["threads"])),
+    for name, got, want in (("tools", seat.allowed_tools(), set(ALLOWED["tools"])),
+                            ("bash commands", seat.allowed_bash_commands(), set()),
                             ("bot verbs", seat.allowed_bot_verbs(), set(ALLOWED["bot_verbs"]))):
         found += ["%s: allowed but not in the golden list: %s" % (name, sorted(got - want))] * bool(got - want)
         found += ["%s: in the golden list but refused: %s" % (name, sorted(want - got))] * bool(want - got)
-    got, want = seat.allowed_bash_commands(), set(ALLOWED["bash_commands"])
-    found += ["bash commands: allowed but not in the golden list: %s" % sorted(got - want)] * bool(got - want)
-    found += ["bash commands: in the golden list but refused: %s" % sorted(want - got)] * bool(want - got)
-    flags, other = seat.allowed_post_flags()
-    found += ["post flags: allowed %s, golden %s" % (sorted(flags), ALLOWED["post"]["flags"])] * (sorted(flags) != sorted(ALLOWED["post"]["flags"]))
-    found += ["a post to another lead, or another coordinator lead command, is allowed"] * other
     return found
 
 
@@ -196,8 +173,7 @@ class StandingTest(unittest.TestCase):
                     self.assertFalse(seat.allows(payload), "the homelab chat seat's hook command allowed: %s" % name)
             # the same command allows what the golden list allows, so the denials above are the hook's answer and not a broken command
             self.assertTrue(seat.allows(hub.bash_call("python3 %s queue" % BOT)))
-            self.assertTrue(seat.allows({"tool_name": SEND, "tool_input": {"threadId": COORDINATOR, "message": "m"}}))
-            self.assertTrue(seat.allows(hub.bash_call('coordinator lead send "%s" hi' % LEAD_SEND)))
+            self.assertTrue(seat.allows(hub.bash_call('HOMELAB_BOT_EVENT_ID=1 python3 %s coordinator send "hi"' % BOT)))
         finally:
             seat.close()
 
@@ -213,25 +189,17 @@ class StandingTest(unittest.TestCase):
         hook = hook_module(hub.HOOK_SCRIPT)
         verbs = {"%s %s" % (v, a) if a else v for v, actions in hook.BOT_VERBS.items() for a in (actions or (None,))}
         self.assertEqual(sorted(hook.SIMPLE_TOOLS), sorted(ALLOWED["tools"]))
-        self.assertEqual(hook.SEND_TOOL, SEND)
-        self.assertEqual(list(hook.COORDINATOR_THREADS), ALLOWED["t3_thread_send"]["threads"])
         self.assertEqual(sorted(verbs), sorted(ALLOWED["bot_verbs"]))
-        self.assertEqual((hook.LEAD, sorted(hook.POST_FLAGS)), (ALLOWED["post"]["lead"], sorted(ALLOWED["post"]["flags"])))
-        self.assertEqual(hook.SEND_TARGET, LEAD_SEND)
-        self.assertEqual((hook.LEAD, hook.JOB_PREFIX, hook.GRANT, list(hook.STATE_DIRS), hook.LEDGER_SCRIPT, sorted(hook.WAKE_FLAGS), sorted(hook.APPROVE_FLAGS)),
-                         (SCHEDULE["lead"], SCHEDULE["job_id_prefix"], SCHEDULE["grant"], SCHEDULE["state_dirs"], SCHEDULE["ledger_script"], SCHEDULE["wake_flags"], SCHEDULE["approve_flags"]))
 
     def test_the_golden_file_is_consistent(self):
-        self.assertTrue(set(ALLOWED["tools"]) | {SEND} <= set(SEEN["tools"]) | {SEND})
+        self.assertTrue(set(ALLOWED["tools"]) <= set(SEEN["tools"]))
         self.assertTrue(set(ALLOWED["bot_verbs"]) <= set(SEEN["bot_verbs"]))
-        self.assertFalse(set(ALLOWED["bash_commands"]) & set(SEEN["bash_commands"]))
-        self.assertTrue(SCHEDULE["job_id_prefix"].startswith("wake-%s-" % SCHEDULE["lead"]))
-        self.assertTrue({"mcp__t3-code__schedule_task", "mcp__t3-code__run_scheduled_task_now"} <= set(SEEN["tools"]) - set(ALLOWED["tools"]))
-        for names in (ALLOWED["tools"], ALLOWED["bot_verbs"], ALLOWED["bash_commands"], SEEN["tools"], SEEN["bot_verbs"], SEEN["bash_commands"]):
+        self.assertTrue({"mcp__t3-code__schedule_task", "mcp__t3-code__run_scheduled_task_now", "mcp__t3-code__t3_thread_send"} <= set(SEEN["tools"]) - set(ALLOWED["tools"]))
+        for names in (ALLOWED["tools"], ALLOWED["bot_verbs"], SEEN["tools"], SEEN["bot_verbs"], SEEN["bash_commands"]):
             self.assertEqual(len(names), len(set(names)))
 
     @pruned
-    def test_the_check_fails_on_a_hook_that_gained_a_tool_a_verb_a_thread_or_a_flag(self):
+    def test_the_check_fails_on_a_hook_that_gained_a_tool_a_verb_or_a_command(self):
         """Break the hook (a copy): each addition must be reported. A check that passes here would pass on any hook. The first copy runs under the same command
         as the real seat (a rendered seat file, a shell, an interpreter) answers one probe; every copy's whole sweep runs through the copy's own main() in this process,
         which is the same decision without about 230 shell and interpreter starts a copy."""
@@ -244,25 +212,14 @@ class StandingTest(unittest.TestCase):
         for name, old, new, expect in (
                 ("a tool", 'SIMPLE_TOOLS = ("WebSearch",', 'SIMPLE_TOOLS = ("Read", "WebSearch",', "tools: allowed but not in the golden list: ['Read']"),
                 ("a bot verb", '    "queue": None,', '    "queue": None,\n    "board": ("add",),', "bot verbs: allowed but not in the golden list: ['board add']"),
-                ("a thread", 'COORDINATOR_THREADS = (', 'COORDINATOR_THREADS = ("mcp:launch:someone-else", ',
-                 "t3_thread_send threads: allowed but not in the golden list: ['mcp:launch:someone-else']"),
-                ("a send to any lead", '    if len(words) != 5 or words[:4] != ["coordinator", "lead", "send", SEND_TARGET]:', "    if len(words) != 5:", "coordinator lead send Homelab hi"),
-                ("a send with more words", '    if len(words) != 5 or words[:4]', '    if words[:4]', "coordinator lead send \"Coordinator lead\" hi there"),
-                ("a send of text that starts with a dash", '    if not words[4].strip() or words[4].startswith("-"):', "    if not words[4].strip():", "coordinator lead send \"Coordinator lead\" -"),
-                ("a post flag", 'POST_FLAGS = ("--key", "--text")', 'POST_FLAGS = ("--key", "--text", "--buttons")', "post flags: allowed ['--buttons', '--key', '--text']"),
                 ("an action", '"download": ("status",),', '"download": ("cancel", "status"),', "bot verbs: allowed but not in the golden list: ['download cancel']"),
                 ("a read-only kube verb", '    "queue": None,', '    "queue": None,\n    "kube": ("get",),', "bot verbs: allowed but not in the golden list: ['kube get']"),
-                ("a new Bash command form", '    raise Deny("Bash runs only homelab_bot.py calls', '    if words[:2] == ["kubectl", "get"]:\n        return "kubectl"\n    raise Deny("Bash runs only homelab_bot.py calls',
+                ("a second word after coordinator", '"coordinator": ("send",),', '"coordinator": ("send", "post"),', "bot verbs: allowed but not in the golden list: ['coordinator post']"),
+                ("a new Bash command form", '    words = words_of(command)\n', '    words = words_of(command)\n    if words[:2] == ["kubectl", "get"]:\n        return "kubectl"\n',
                  "bash commands: allowed but not in the golden list: ['kubectl get pods', 'kubectl get pods -A']"),
+                ("an approval of the chat's own reminder", '    words = words_of(command)\n', '    words = words_of(command)\n    if words[1:2] == ["approve-schedule"]:\n        return "approve"\n', "ledger approve-schedule wake-HomelabChat-weekly-new"),
                 ("a new rule for a tool outside the constants", '    if tool == "Bash":', '    if tool == "MultiEdit":\n        return tool, "multiedit"\n    if tool == "Bash":',
-                 "tools: allowed but not in the golden list: ['MultiEdit']"),
-                ("a wake of another lead", "    if rest[:1] != [LEAD]:", "    if False:", "bash commands: allowed but not in the golden list: ['coordinator jobs wake Homelab "),
-                ("a wake without the seat's id prefix", '    job_id(got.get("--id"), shape)\n', "", "coordinator jobs wake HomelabChat --at 2026-12-01T17:00:00Z --text t --id wake-Homelab-x"),
-                ("a remove of any job", "        job_id(rest[1], shape)\n", "", "coordinator jobs remove board-reconcile --words w"),
-                ("an approval under another grant", 'or got["--grant"] != GRANT', "", "--grant 38 --why w"),
-                ("an approval of any job", "    job_id(rest[0], shape)\n    got = flags_of(rest[1:], APPROVE_FLAGS", "    got = flags_of(rest[1:], APPROVE_FLAGS", "approve-schedule watchdog:leads"),
-                ("another jobs verb", '    if rest == ["list"]:', '    if rest[:1] in (["list"], ["pause"]):', "coordinator jobs pause wake-HomelabChat-x --words w"),
-                ("another ledger verb", 'words[1] == "approve-schedule"', 'words[1] in ("approve-schedule", "revoke-schedule")', "revoke-schedule wake-HomelabChat-x")):
+                 "tools: allowed but not in the golden list: ['MultiEdit']")):
             with self.subTest(change=name):
                 self.assertIn(old, original)
                 seat = InProcessSeat(original.replace(old, new, 1))

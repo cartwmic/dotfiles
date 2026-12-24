@@ -21,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
 import source_tree  # noqa: E402
 import node_worker  # noqa: E402
 from harness_lib import full_seat  # noqa: E402
-from harness_lib import APPROVALS, OMARCHY_T3_RECURRING, OMARCHY_STEWARDS, EXPECTED_FILES, EXPECTED_K8S_CRONJOBS, EXPECTED_SCHEDULED, EXPECTED_STEWARDS, EXPECTED_SYSTEMD_TIMERS, EXPECTED_SYSTEM_TIMERS, EXPECTED_T3_REMINDERS, EXPECTED_T3_TASKS, EXPECTED_USER_TIMERS, LINK_RENEW, MODELS, REPO, SEAT_NAMES, WATCHDOG_PLANE_LOG_ONLY, run_harness, workflow_source  # noqa: E402
+from harness_lib import APPROVALS, OMARCHY_T3_RECURRING, OMARCHY_STEWARDS, EXPECTED_FILES, EXPECTED_K8S_CRONJOBS, EXPECTED_SCHEDULED, EXPECTED_STEWARDS, EXPECTED_SYSTEMD_TIMERS, EXPECTED_SYSTEM_TIMERS, EXPECTED_T3_REMINDERS, EXPECTED_T3_TASKS, EXPECTED_USER_TIMERS, LINK_RENEW, MODELS, REPO, SEAT_NAMES, WATCHDOG_END, WATCHDOG_PLANE_LOG_ONLY, WATCHDOG_SETUP, run_harness, workflow_source  # noqa: E402
 
 
 STEWARDS = r"""
@@ -219,6 +219,7 @@ for (const st of names.filter((n) => n.startsWith('steward-') && n !== 'steward-
     const r = await runHome(st);
     if (r.calls.length === 0) fail(`${st} did not wake the model: ${JSON.stringify(r.result)}`);
     const brief = r.calls.find((c) => c.name.startsWith('run-steward')).opts.brief;   // not the brief of a look-back job's helper on a linked computer
+    if (!/line 1 of your reply says in one plain sentence what you found, and line 2 what it needs from the Coordinator/.test(brief)) fail(`${st} must be told how a finding starts: ${brief}`);
     // The Monday intent replay publishes exactly one shartifacts page (legacy retro lead parity); every other steward is read-only.
     if (st === 'steward-retro-intent-replay') {
       if (!/shartifacts/.test(brief)) fail(`${st} must post its page on shartifacts: ${brief}`);
@@ -257,7 +258,7 @@ process.env.SEAT_MODELS_PATH = '/nonexistent/models.json';
 const noSeats = await runAsync('steward-token-efficiency', {});
 if (noSeats.result.outcome !== 'config-failed' || noSeats.calls.length !== 0) fail(`no seat file: ${JSON.stringify(noSeats)}`);
 const wd = await runAsync('watchdog-hourly', {});
-if (!['healthy', 'skipped-disabled', 'info-logged'].includes(wd.result.outcome) && !String(wd.result.outcome).startsWith('alerted')) fail(`watchdog broke without a seat file: ${JSON.stringify(wd.result)}`);
+if (!['healthy', 'skipped-disabled', 'info-logged', 'told'].includes(wd.result.outcome)) fail(`watchdog broke without a seat file: ${JSON.stringify(wd.result)}`);
 process.env.SEAT_MODELS_PATH = modelsPath;
 
 // a steward switched off in schedule-approvals.yaml starts nothing
@@ -311,7 +312,9 @@ REPORT = r"""
 runScenario(async () => {
 const row = (id, more = {}) => ({ id, first_seen: '2030-01-03', words: `words ${id}`, target: `target ${id}`, verdict: 'DROPPED', evidence: `found ${id}`, reason: 'new', ...more });
 const report = (rows, { notRead = [] } = {}) => stewardsMod.findingsMessage(rows, notRead, 'LEDGER');
-const head = (counts, notRead = 0) => `Findings: ${counts}. Not read: ${notRead}. Every open finding: LEDGER`;
+const NEEDS = 'It needs you to check each one against the live state, and to act on what is still open.';
+const found = (n) => (n === 1 ? '1 thing the owner asked for or was promised seems to be still open.' : `${n} things the owner asked for or was promised seem to be still open.`);
+const head = (counts, notRead = 0) => `${found(parseInt(counts, 10))}\n${NEEDS}\nFindings: ${counts}. Not read: ${notRead}. Every open finding: LEDGER`;
 const block = (id, verdict = 'DROPPED', reason = 'new') => `\n\n${id} ${reason}, ${verdict} since 2030-01-03: target ${id}\nasked: words ${id}\nfound: found ${id}`;
 
 same(report([row('A'), row('G', { verdict: 'PARTIAL' }), row('H')]), `${head('3 (3 new; 2 DROPPED, 1 PARTIAL)')}${block('A')}${block('G', 'PARTIAL')}${block('H')}`, 'every row, counted by verdict');
@@ -337,6 +340,9 @@ runScenario(async () => {
 process.env.STEWARD_HOSTNAME = 'omarchy';
 const NAME = 'steward-obligations';
 const HEADER = 'steward-obligations: unvouched leads, check live state before acting.';
+// the message starts as every finding does: what was found, what it needs; then the header and the counts
+const opening = (found) => `${found} to be still open.\nIt needs you to check each one against the live state, and to act on what is still open.\n${HEADER}\n`;
+const many = (n) => opening(`${n} things the owner asked for or was promised seem`);
 const rowsOf = (name) => logRows().filter((r) => r.workflow === name && r.stage !== 'ask-owner');
 const outcomes = () => rowsOf(NAME).map((r) => r.outcome);
 const clearAll = () => { fs.rmSync(path.join(tmpState, 'agent-ops', 'workflows.jsonl'), { force: true }); fs.rmSync(t3SendLog, { force: true }); fs.rmSync(standingLog, { force: true }); fs.rmSync(settleLog, { force: true }); asks.length = 0; setSendMode('ok'); setStandingAck('ok'); setReport([]); setSettle('ok'); };
@@ -366,6 +372,7 @@ const c = r.calls[0].opts;
 same([c.timeout, c.model], ['120 minutes', modelOf(seatModels.lead)], 'two hours on the lead seat model');
 if (!c.brief.startsWith(`Seat: Lead — ${seatModels.lead.label}\n`)) fail(`brief must open with the lead seat line: ${c.brief.slice(0, 80)}`);
 if (!c.brief.includes('OUT: /tmp/OUT-SENTINEL')) fail('the check text (it names the run folder) must reach the brief');
+if (/line 1 of your reply/.test(c.brief)) fail('its reply is not the report, so it is not told how a finding starts');
 if (c.brief.includes('--model')) fail('the brief must not contain --model');
 if (!c.brief.includes(`agent-report '${NAME}' 'run-steward' lead "one line"`)) fail(`a lead steward brief carries the report line with the lead seat word: ${c.brief}`);
 if (/\bvouch\b/i.test(c.brief.replace(/Do not vouch or publish a report\./, ''))) fail('the audit goes out unvouched: no vouch step in the brief');
@@ -386,9 +393,9 @@ same(sends()[0].args, ['thread', 'send', 'coord-thread', '-'], 'sent to the Coor
 const ledgerFile = path.join(path.dirname(settleLog), 'standing', 'open.tsv');
 // the message as sent, without the mark the shared sender puts on every notice
 const sentText = () => sends()[0].stdin.replace(/\n\n\[wd-coordinator-reply-[a-z0-9-]+\]$/, '');
-same(sentText(), `${HEADER}\n\nFindings: 1 (1 new; 1 DROPPED). Not read: 0. Every open finding: ${ledgerFile}\n\n${ONE}`, 'the message is exactly the header and the settled rows, never the reply');
+same(sentText(), `${opening('1 thing the owner asked for or was promised seems')}Findings: 1 (1 new; 1 DROPPED). Not read: 0. Every open finding: ${ledgerFile}\n\n${ONE}`, 'the message is exactly the header and the settled rows, never the reply');
 same(asks.length, 0, 'no card is opened');
-for (const want of ['flagged', 'delivered']) if (!outcomes().includes(want)) fail(`missing ${want} row: ${JSON.stringify(outcomes())}`);
+same(rowsOf(NAME).filter((x) => ['flagged', 'delivered'].includes(x.outcome)).map((x) => [x.outcome, x.run]), [['flagged', r.runId], ['delivered', r.runId]], 'the finding and its message have the run in common');
 same(ackCalls(), [`ack --run-id ${rowsOf(NAME)[0].run_id}`], 'the ack runs once with the run id');
 
 // the brief tells the steward to wait for its helpers: a progress note is not a finding
@@ -478,7 +485,7 @@ setReport([ROW, { ...ROW, id: 'F20300103-2', first_seen: '2029-12-31', verdict: 
 script.reply = () => 'SETTLED';
 r = await runAsync(NAME, {});
 same([r.result.outcome, sends().length, ackCalls().length], ['flagged', 1, 1], 'two findings, one message');
-same(sentText(), `${HEADER}\n\nFindings: 2 (1 new, 1 re-sent; 1 DROPPED, 1 PARTIAL). Not read: 1. Every open finding: ${ledgerFile}\n\n${ONE}\n\nF20300103-2 re-sent, PARTIAL since 2029-12-31: the import job\nasked: move the export first\nfound: no such job\n\nNot read:\none page: no access`, 'exactly the rows waiting for this run');
+same(sentText(), `${many(2)}Findings: 2 (1 new, 1 re-sent; 1 DROPPED, 1 PARTIAL). Not read: 1. Every open finding: ${ledgerFile}\n\n${ONE}\n\nF20300103-2 re-sent, PARTIAL since 2029-12-31: the import job\nasked: move the export first\nfound: no such job\n\nNot read:\none page: no access`, 'exactly the rows waiting for this run');
 const waiting = () => { const [, columns, ...rows] = fs.readFileSync(ledgerFile, 'utf8').trim().split('\n').map((l) => l.split('\t')); return rows.filter((l) => l[columns.indexOf('pending')]).map((l) => l[columns.indexOf('id')]); };
 same(waiting(), ['OTHER', 'LONGER', 'LONGER-AT-THE-START', 'SHORTER'], 'the ack cleared the rows that were sent and no other');
 // the run's list of reasons and its list of what was not read are both gone: the finding is still sent, and says that neither is known
@@ -509,39 +516,22 @@ if (!sentText().includes('Findings: 1 (1 reason not known; 1 DROPPED)') || !sent
   r = await runAsync(NAME, {});
   same([r.result.outcome, sends().length, ackCalls().length], ['flagged', 1, 1], 'a run settled by the real script');
   const said = (id, words, since, from = id) => `\n\n${id} ${words}, DROPPED since ${since}: target ${from}\nasked: words ${from}\nfound: found ${from}`;
-  same(sentText(), `${HEADER}\n\nFindings: 4 (1 changed, 1 re-sent, 1 redelivered, 1 new; 4 DROPPED). Not read: 0. Every open finding: ${ledgerFile}`
+  same(sentText(), `${many(4)}Findings: 4 (1 changed, 1 re-sent, 1 redelivered, 1 new; 4 DROPPED). Not read: 0. Every open finding: ${ledgerFile}`
     + said('CHANGED', 'changed', '2030-01-03') + said('OLD', 're-sent', '2029-12-31') + said('UNCONFIRMED', 'redelivered', '2030-01-02') + said('F20300103-1', 'new', '2030-01-03', 'O1'), 'what the real settle marked, each with its reason');
   same(waiting(), [], 'the real ack cleared what the real settle marked');
   script.reply = () => 'SETTLED';
 }
-// a message over the sender's 8,000 characters: the start is sent, with the total, and names a file that holds the exact whole. The rows alone are over the 8 MB at which the output of other commands is cut off
+// a very long report is sent whole. The rows alone are over the 8 MB at which the output of other commands is cut off
 clearAll();
 setStanding(woke);
-const many = Array.from({ length: 60_000 }, (_, i) => ({ ...ROW, id: `F20300103-${i + 1}` }));
-if (JSON.stringify(many).length <= 8 * 1024 * 1024) fail('the list must be over 8 MB');
-setReport(many);
+const list = Array.from({ length: 60_000 }, (_, i) => ({ ...ROW, id: `F20300103-${i + 1}` }));
+if (JSON.stringify(list).length <= 8 * 1024 * 1024) fail('the list must be over 8 MB');
+setReport(list);
 r = await runAsync(NAME, {});
 same([r.result.outcome, sends().length, ackCalls().length], ['flagged', 1, 1], 'a long report is one message');
-const whole = `${HEADER}\n\nFindings: 60000 (60000 new; 60000 DROPPED). Not read: 0. Every open finding: ${ledgerFile}\n\n${many.map((x) => ONE.replace('F20300103-1', x.id)).join('\n\n')}`;
-const [, start, length, savedAs] = /^([\s\S]*)\n\[cut: (\d+) characters; full text at (.+)\]$/.exec(sentText()) ?? [];
-same([sentText().split('\n')[2], Number(length)], [whole.split('\n')[2], whole.length], 'the total line is whole, and the cut line gives the full length');
-if (!start || !whole.startsWith(start)) fail(`the start of the exact text is sent, then the cut line: ${sentText().slice(-300)}`);
-same(fs.readFileSync(savedAs, 'utf8'), whole, 'the named file holds the exact whole text');
+const whole = `${many(60000)}Findings: 60000 (60000 new; 60000 DROPPED). Not read: 0. Every open finding: ${ledgerFile}\n\n${list.map((x) => ONE.replace('F20300103-1', x.id)).join('\n\n')}`;
+if (sentText() !== whole) fail(`the message is not the exact whole text: ${sentText().length} of ${whole.length} characters, ending ${sentText().slice(-200)}`);
 same(waiting(), [], 'the ack cleared every row of the long list');
-// the same message when that file cannot be saved: it says so and names no file, and no finding is marked delivered
-{
-  clearAll();
-  setStanding(woke);
-  setReport(many.slice(0, 200));  // enough to be cut
-  const notices = path.dirname(savedAs);
-  fs.rmSync(notices, { recursive: true });
-  fs.writeFileSync(notices, 'a file where the folder should be');
-  try { r = await runAsync(NAME, {}); } finally { fs.rmSync(notices); }
-  same([r.result.outcome, sends().length, ackCalls().length], ['flagged', 1, 0], 'the full text is lost: sent, not acked');
-  if (!/\n\[cut: \d+ characters; the full text could not be saved\]$/.test(sentText())) fail(`the cut line says the text is lost: ${sentText().slice(-200)}`);
-  const row = rowsOf(NAME).find((x) => x.outcome === 'ack-failed');
-  if (!row || row.run_id !== runIdOfRun() || !/could not be saved/.test(row.detail)) fail(`the log says why nothing was marked: ${JSON.stringify(row)}`);
-}
 // settled, but the ledger cannot be trusted (another run settled it, or standing.py's reader refuses it; that reader has its own test of what it refuses): one notice with the reason, no ack, and a failure row with the run id and the thread
 for (const [damage, why] of [
   [[['run_id=RUNID', 'run_id=1']], /was not last settled by run \d+/],
@@ -651,6 +641,8 @@ setSendMode('fail');
 r = await runAsync(NAME, {});
 same(r.result.outcome, 'deliver-failed', 'a failed send');
 same([sends().length, ackCalls().length, asks.length], [1, 0, 0], 'one attempt, no ack, no card');
+const lost = () => rowsOf(NAME).filter((x) => ['flagged', 'deliver-failed'].includes(x.outcome)).map((x) => [x.outcome, x.run]);
+same(lost(), [['flagged', r.runId], ['deliver-failed', r.runId]], 'the finding and its lost message have the run in common');
 if (!outcomes().includes('deliver-failed') || outcomes().some((o) => o === 'notify-failed' || o === 'run-end-notified')) fail(`deliver-failed must not trigger a second notice: ${JSON.stringify(outcomes())}`);
 // no Coordinator thread id: nothing is attempted
 clearAll();
@@ -660,6 +652,7 @@ delete process.env.AGENT_COORDINATOR_THREAD_ID;
 r = await runAsync(NAME, {});
 process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
 same([r.result.outcome, sends().length, ackCalls().length], ['deliver-failed', 0, 0], 'no Coordinator thread id');
+same(lost(), [['flagged', r.runId], ['deliver-failed', r.runId]], 'the same with no thread id');
 // a failed ack is logged and does not fail the run
 clearAll();
 setStanding(woke);
@@ -691,13 +684,13 @@ r = await runAsync(NAME, {});
 same([r.result.outcome, r.calls.length, standingCalls().length], ['skipped-disabled', 0, 0], 'agent-host');
 process.env.STEWARD_HOSTNAME = 'omarchy';
 
-// the option changes nothing else: a steward without `deliver` still tells the owner through askOwner (a card)
+// the option changes nothing else: a finding of a steward without `deliver` is the message of its run's end
 clearAll();
 process.env.STEWARD_HOSTNAME = 'agent-host';
 script.reply = () => 'pod x is down';
 r = await runAsync('steward-board-grooming', {});
 same(r.result.outcome, 'flagged', 'a steward without deliver');
-if (asks.length !== 1) fail(`a steward without deliver opens its card: ${JSON.stringify(asks)}`);
+same([asks.length, sends().length, rowsOf('steward-board-grooming').some((x) => x.outcome === 'delivered')], [0, 1, false], 'one message, no card');
 console.log(JSON.stringify({ ok: true }));
 });
 """
@@ -841,9 +834,11 @@ same((await runAsync('steward-board-gaps', {})).result.outcome, 'skipped-interva
 // a failed or skipped run does not reset the window
 writeRows([{ utc: ago(86_400_000), workflow: 'steward-board-gaps', action: 'scheduled-run', outcome: 'turn-failed' }, { utc: ago(80_000_000), workflow: 'steward-board-gaps', action: 'scheduled-run', outcome: 'skipped-interval' }, { utc: ago(70_000_000), workflow: 'steward-board-gaps', action: 'scheduled-run', outcome: 'precheck-failed' }]);
 same((await runAsync('steward-board-gaps', {})).calls.length, 1, 'board-gaps after only failed or skipped runs');
-// a flagged run is a completed run
-writeRows([{ utc: ago(86_400_000), workflow: 'steward-board-gaps', action: 'scheduled-run', outcome: 'flagged' }]);
-same((await runAsync('steward-board-gaps', {})).result.outcome, 'skipped-interval', 'board-gaps after a flagged run');
+// a flagged run is a completed run, and so is one from when a finding was a question
+for (const outcome of ['flagged', 'flag-timeout', 'flag-answered:investigate']) {
+  writeRows([{ utc: ago(86_400_000), workflow: 'steward-board-gaps', action: 'scheduled-run', outcome }]);
+  same((await runAsync('steward-board-gaps', {})).result.outcome, 'skipped-interval', `board-gaps after ${outcome}`);
+}
 
 // 6. thread families: stewards that share a family share one thread (never two turns at once, history kept); the rest have their own
 clearLog();
@@ -914,76 +909,91 @@ console.log(JSON.stringify({ ok: true }));
 """
 
 
-STEWARD_FLAG = r"""
-runScenario(async () => {
-const rowsOf = (wf) => logRows().filter((r) => r.workflow === wf && r.stage !== 'ask-owner').map((r) => r.outcome); // the wrapper's notice rows are asserted on their own
-script.reply = () => 'the list is unreachable since 03:00';
+STEWARD_FINDING = WATCHDOG_SETUP + r"""
+const K = 'steward-board-grooming';
+const findingRows = () => logRows().filter((r) => r.workflow === K && r.stage !== 'ask-owner' && r.outcome !== 'thread-saved');
+const noticeRows = () => logRows().filter((r) => r.workflow === K && r.stage === 'ask-owner').map((r) => [r.outcome, r.runOutcome, r.run]);
+const clear = () => { reset(); fs.rmSync(t3SendLog, { force: true }); setSendMode('ok'); };
+const run = async (reply) => { clear(); script.reply = () => reply; return runAsync(K, {}); };
+const FOUND = 'Twelve pull requests have been open for more than a week.';
+const NEED = 'Pick an owner for each, or close it.';
+// `n` characters that start with FOUND and NEED and end with the last sentence; no two lines are the same
+const LAST = 'This is the last sentence.';
+const long = (n) => { let body = ''; for (let i = 0; body.length < n; i += 1) body += `Line ${i}: a pull request.\n`; const top = `${FOUND}\n${NEED}\n`; return top + body.slice(0, n - top.length - LAST.length) + LAST; };
 
-// nobody answers the flag: the run logs `flagged` BEFORE it asks, waits at most 4 hours, then logs `flag-timeout` and finishes (no hang, no pause)
-let seenAtAsk = null;
-script.timeoutAsks.add('steward-flag');
-script.beforeAsk = (n) => { seenAtAsk = rowsOf('steward-board-grooming'); };
-const timedOut = (await runAsync('steward-board-grooming', {}));
-same(timedOut.result.outcome, 'flag-timeout', 'an unanswered flag finishes the run');
-same(asks.map((a) => a.name), ['steward-flag'], 'one flag question');
-same(asks[0].opts.timeout, '4 hours', 'the flag question must time out');
-same(seenAtAsk, ['thread-saved', 'flagged'], 'the thread is saved, then the flagged row is written, both before the question is asked');
-same(rowsOf('steward-board-grooming'), ['thread-saved', 'flagged', 'flag-timeout'], 'log rows of a timed-out flag');
-if (!timedOut.result.summary.includes('unreachable')) fail(`the summary keeps the finding: ${JSON.stringify(timedOut.result)}`);
+// a finding is told whole, once, with no question: what was found, what it needs, which run it is from, then the rest
+const text = long(3000);
+let r = await run(text);
+same([r.result.outcome, asks.length, sends().length], ['flagged', 0, 1], 'one message and no question');
+same(sends()[0].args, ['thread', 'send', 'coord-thread', '-'], 'to the Coordinator thread, on stdin');
+const rest = text.slice(`${FOUND}\n${NEED}\n`.length);
+same(sends()[0].stdin, `${FOUND}\n${NEED}\n[${K} · ${r.runId}]\n${rest}`, 'the message');
+same([text.length, sends()[0].stdin.endsWith(LAST)], [3000, true], 'the last sentence is there');
+same(findingRows().map((x) => [x.outcome, x.detail, x.run]), [['flagged', text, r.runId]], 'the log row holds it whole, and names the run');
+same(noticeRows(), [['run-end-notified', 'flagged', r.runId]], 'and the same run has the row of the sent message');
 
-// answered: the outcome stays `flagged` and the answer is logged
-script.timeoutAsks.clear();
-script.beforeAsk = null;
-asks.length = 0;
-script.answer = () => ({ choice: 'investigate', reason: 'look at it today' });
-const answered = (await runAsync('steward-board-grooming', {}));
-same(answered.result.outcome, 'flagged', 'an answered flag');
-same(rowsOf('steward-board-grooming').slice(3), ['flagged', 'flag-answered:investigate'], 'log rows of an answered flag (the thread was saved on the first run; this run continues it and saves nothing)');
+// a very long one is whole too
+r = await run(long(20_000));
+same([sends().length, sends()[0].stdin.replace(`[${K} · ${r.runId}]\n`, '') === long(20_000), sends()[0].stdin.endsWith(LAST)], [1, true, true], '20,000 characters are one whole message');
+same(findingRows()[0].detail === long(20_000), true, 'and one whole log row');
 
-// healthy: no question at all
-asks.length = 0;
-script.reply = () => 'HEALTHY';
-same((await runAsync('steward-board-grooming', {})).result.outcome, 'healthy', 'a healthy run');
-same(asks.length, 0, 'a healthy run asks nothing');
+// a reply of any other shape is sent as it is
+r = await run('the list is unreachable since 03:00');
+same(sends().map((x) => x.stdin), [`the list is unreachable since 03:00\n[${K} · ${r.runId}]`], 'one line');
+r = await run(`# Findings\n\n${FOUND}\n\n- first\n\n- last`);
+same(sends().map((x) => x.stdin), [`# Findings\n${FOUND}\n[${K} · ${r.runId}]\n\n- first\n\n- last`], 'headings and blank lines');
 
-// the Coordinator thread is told first: the notice for the card went out before the card, with the steward's name, once per ask
-script.reply = () => 'the list is unreachable since 03:00';
-script.answer = () => 'ack';
-asks.length = 0;
-const sentBefore = sends().length;
-script.beforeAsk = () => { script.noticesAtAsk = sends().slice(sentBefore).length; };
-await runAsync('steward-board-grooming', {});
-script.beforeAsk = null;
-same(script.noticesAtAsk, 1, 'one notice was already sent when the card opened');
-const askNotice = sends().slice(sentBefore)[0];
-if (!askNotice.stdin.includes('steward-board-grooming') || !askNotice.stdin.includes('"steward-flag"')) fail(`the ask notice: ${askNotice.stdin}`);
-same(askNotice.args, ['thread', 'send', 'coord-thread', '-'], 'the notice goes to the Coordinator thread, message on stdin');
+// nothing found: nobody gets a message
+r = await run('HEALTHY');
+same([r.result.outcome, asks.length, sends().length, noticeRows()], ['healthy', 0, 0, []], 'a healthy run');
 
-// a routine end sends nothing; a failed end is told once
-script.reply = () => 'HEALTHY';
-const quietBefore = sends().length;
-await runAsync('steward-board-grooming', {});
-same(sends().length, quietBefore, 'a healthy run notifies nobody');
-script.reply = () => 'the list is unreachable since 03:00';
+// a message that cannot be sent, and one with nobody to send it to: the finding is still in the log, and the watchdog reports it as lost
+for (const [what, before, after] of [
+  ['the send fails', () => setSendMode('fail'), () => setSendMode('ok')],
+  ['no Coordinator thread', () => { delete process.env.AGENT_COORDINATOR_THREAD_ID; }, () => { process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread'; }],
+]) {
+  clear();
+  script.reply = () => text;
+  before();
+  r = await runAsync(K, {});
+  after();
+  same([r.result.outcome, findingRows().filter((x) => x.outcome === 'flagged').map((x) => x.detail)], ['flagged', [text]], `${what}: the finding is in the log`);
+  same(noticeRows(), [['notify-failed', 'flagged', r.runId]], `${what}: the lost row`);
+  await runAsync(WD, {});
+  same(scans().pop().notifyFailures, 1, `${what}: counted by the watchdog`);
+}
+
+// a restart: after the finding was logged and before it is sent, it is sent once; after it was sent, not again. Neither writes a second `flagged` row.
+clear();
+script.reply = () => text;
+script.suspendStepAt = (name) => name === 'notify-run-end';
+const stopped = await runUntilSuspended(K, {});
+script.suspendStepAt = null;
+same([stopped.suspended, findingRows().length, sends().length], [true, 1, 0], 'stopped before the send');
+for (const what of ['before the send', 'after the send']) {
+  script.replayJournal = { ...script.replayJournal, ...script.journal };
+  r = await runAsync(K, {}, stopped.runId);
+  same([r.result.outcome, findingRows().length, sends().length, noticeRows().length], ['flagged', 1, 1, 1], `a restart ${what}`);
+}
+script.replayJournal = null;
+
+// a failed turn is told once, as before
+clear();
 script.fails = (name) => (name === 'run-steward' || name === 'run-steward-new-thread' ? 'the agent turn timed out' : null);
-const failBefore = sends().length;
-const failed = await runAsync('steward-board-grooming', {});
+r = await runAsync(K, {});
 script.fails = () => null;
-same(failed.result.outcome, 'failed', 'a failed turn ends failed');
-const failedNotices = sends().slice(failBefore).filter((x) => x.stdin.includes('ended: failed'));
-same(failedNotices.length, 1, 'a failed steward is told to the Coordinator thread once');
-// no thread id: the card still opens, marked NOT NOTIFIED, and nothing is sent
-const savedThread = process.env.AGENT_COORDINATOR_THREAD_ID;
+same([r.result.outcome, sends().length], ['failed', 1], 'a failed turn');
+if (!sends()[0].stdin.startsWith(`[${K} · ${r.runId}] ended: failed.`)) fail(`its message: ${sends()[0].stdin}`);
+same(new Set(logRows().filter((x) => x.workflow === K).map((x) => x.run)).size, 1, 'every row of the run has its id');
+// and with nobody to tell, it is a lost message too
+clear();
+script.fails = (name) => (name.startsWith('run-steward') ? 'the agent turn timed out' : null);
 delete process.env.AGENT_COORDINATOR_THREAD_ID;
-asks.length = 0;
-const noThreadBefore = sends().length;
-await runAsync('steward-board-grooming', {});
-process.env.AGENT_COORDINATOR_THREAD_ID = savedThread;
-same(sends().length, noThreadBefore, 'nothing is sent with no thread id');
-if (!asks[0].opts.title.startsWith('NOT NOTIFIED')) fail(`the card must say it was not notified: ${asks[0].opts.title}`);
-console.log(JSON.stringify({ ok: true }));
-});
-"""
+r = await runAsync(K, {});
+process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
+script.fails = () => null;
+same([r.result.outcome, sends().length, noticeRows()], ['failed', 0, [['notify-failed', 'failed', r.runId]]], 'a failed turn with no Coordinator thread');
+""" + WATCHDOG_END
 
 # S1 (D1): a steward's thread id is saved as soon as the thread exists, even when its first turn fails. One scenario per case, so each case fails alone; `process.argv[6]` names the case.
 STEWARD_FIRST_TURN = r"""
@@ -1079,7 +1089,7 @@ const cases = {
       return real.call(fs, file, data, ...rest);
     };
     try {
-      script.reply = () => 'the list is unreachable since 03:00'; // a flag: the run goes on to the owner ask after the save
+      script.reply = () => 'the list is unreachable since 03:00'; // a finding: the run goes on to its message after the save
       await runAsync(K, {});
       script.reply = () => 'HEALTHY';
       failFirst(true);
@@ -1088,12 +1098,12 @@ const cases = {
     } finally {
       fs.appendFileSync = real;
     }
-    if (writes.length < 8) fail(`expected at least 8 log row writes, saw ${writes.length}: ${JSON.stringify(writes.map((w) => w.outcome))}`);
+    if (writes.length < 6) fail(`expected at least 6 log row writes, saw ${writes.length}: ${JSON.stringify(writes.map((w) => w.outcome))}`);
     const outside = writes.filter((w) => !w.inStep);
     same(outside, [], 'a row written outside a journaled step');
     same(writes.filter((w) => w.outcome === 'thread-saved').map((w) => w.step), ['save-steward-thread', 'save-steward-thread'], 'thread-saved is written inside save-steward-thread, once per new thread');
     same(writes.filter((w) => w.outcome === 'turn-failed').map((w) => w.step), ['log-first-turn-failed'], 'turn-failed is written inside its own step');
-    same(writes.filter((w) => w.outcome === 'flagged').length, 1, 'the flagged run reached the owner ask');
+    same(writes.filter((w) => w.outcome === 'flagged').length, 1, 'the flagged run told its finding');
   },
 };
 if (!cases[which]) fail(`no case ${which}`);
@@ -1238,7 +1248,7 @@ class T3WorkflowsTests(unittest.TestCase):
             e.close()
 
     def test_watchdog_hardcodes_no_decision_model(self):
-        # The triage helper picks its own model (agent-check's default); the workflow names none and gives no --model.
+        # A check that asks a small model leaves the choice of it to agent-check; the workflow names none and gives no --model.
         source = workflow_source("stewards.ts")
         self.assertNotRegex(source, r"liquid/|nace-ai|baseten|--model")
 
@@ -1336,8 +1346,8 @@ class T3WorkflowsTests(unittest.TestCase):
         self.assertTrue(plane_sync_gate.is_enabled(text, "OMARCHY"))
         self.assertFalse(plane_sync_gate.is_enabled(text, "agent-host"))
 
-    def test_a_steward_flag_nobody_answers_times_out_logs_it_and_finishes_the_run(self):
-        run_harness("steward-flag", STEWARD_FLAG)
+    def test_a_finding_is_one_whole_message_with_no_question_and_a_lost_one_is_reported(self):
+        run_harness("steward-finding", STEWARD_FINDING)
 
     def test_work_profile_excludes_workflows_seat_models_and_schedule_approvals(self):
         if not shutil.which("chezmoi"):

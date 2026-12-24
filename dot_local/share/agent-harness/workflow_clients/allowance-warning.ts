@@ -28,9 +28,9 @@ async function warnAllowances(now: number, test = false): Promise<string> {
     if (!test) saveAllowanceState({ checkedAt: now, marks });
     let unsent = 0;
     for (const notice of notices) {
-      const sent = await deliverNotice("allowance", MAIN_THREAD_ID, notice.text, 1, {
+      const sent = await deliverNotice("allowance", MAIN_THREAD_ID, notice.text, {
         items: [notice.name],
-        // Saved together with the delivery record, so a stop between the two cannot send it again. A send that failed is tried again in an hour.
+        // A send that failed is tried again in an hour.
         told: (saved) => { if (!test && saved.allowances) saved.allowances.marks[notice.key] = notice.mark; },
       });
       if (!sent.ok) unsent += 1;

@@ -1,8 +1,8 @@
 // Open items (S1): every paused T3 run is listed in ~/.local/state/agent-ops/open-items.json with its age from first sight. Its owner is told at first sight and at each ladder step,
-// a pause count that rises is told at once, and at 12 hours exactly one decision card opens for Michael (key `stalled-<item key>`). The watchdog (`watchdog-hourly`, stewards.ts) runs
+// a pause count that rises is told at once, and from 12 hours the Coordinator is asked to decide: resume or cancel. The watchdog (`watchdog-hourly`, watchdog.ts) runs
 // `processOpenItems` once per scan. Gates and finished leads are later kinds of item on the same file and ladder (S2, S3).
 //
-// Pure functions first (no I/O): the ladder, the key format, the parsers and classifiers, and the message and card builders. `processOpenItems` is the one thin I/O layer, and every
+// Pure functions first (no I/O): the ladder, the key format, the parsers and classifiers, and the message builders. `processOpenItems` is the one thin I/O layer, and every
 // effect it needs is passed in (deps), so a test can run it with stand-ins. Written for tests/t3-workflows/ts_loader.js: imports only node:fs and node:path, every export is a plain
 // `export function` (an async one returns its promise from a plain function), and the names are listed at the bottom.
 //
@@ -19,7 +19,6 @@ const LADDER = { step1h: HOUR_MS, step4h: 4 * HOUR_MS, step12h: 12 * HOUR_MS, re
 const ENDED_STATUSES = ["completed", "failed", "cancelled", "stopped", "skipped"];
 const STEP_MAX = 64;
 const DETAIL_MAX = 240;
-const CARD_PREFIX = "stalled-";
 const LOG_ACTIONS = ["open-seen", "open-told", "open-carded", "open-cleared"];
 
 export interface OpenItem {
@@ -94,10 +93,6 @@ export interface OpenResult {
 
 // ---- the ladder: one pure function from age to step ----
 
-export function ladderConstants(): { step1h: number; step4h: number; step12h: number; repeatAfter12h: number } {
-  return { ...LADDER };
-}
-
 // `seen` under 1 h; `1h` under 4 h; `4h` under 12 h; `12h` under 24 h; then `day-N` (day-1 at 24 h, day-2 at 36 h, ...).
 export function ladderStep(ageMs: number): string {
   if (ageMs < LADDER.step1h) return "seen";
@@ -135,10 +130,6 @@ export function stepPartOfKey(key: string): string {
   return at < 0 ? "" : key.slice(at + 1);
 }
 
-export function stalledCardKey(itemKey: string): string {
-  return `${CARD_PREFIX}${itemKey}`;
-}
-
 // One line: the step, then the error line, with every break and tab turned into a space. At most 240 characters.
 export function oneLineDetail(stepName: string, errorLine: string): string {
   const head = String(stepName ?? "").replace(/\s+/g, " ").trim();
@@ -167,14 +158,13 @@ export function parsePausedRuns(text: string): PausedRun[] {
   return out;
 }
 
-// The open decision cards that name an item: by `request.data.item`, or by a `stalled-<item>` key for cards opened before the field existed.
+// The open decision cards that name an item (`request.data.item`).
 export function parseDecisionCards(text: string): Map<string, { runId: string; cardKey: string }> {
   const out = new Map<string, { runId: string; cardKey: string }>();
   for (const q of parseJsonArray(text, "t3 workflow questions --kind decision --json")) {
     const data = q?.request?.data ?? {};
     const cardKey = String(data.key ?? "");
-    let item = typeof data.item === "string" ? data.item.trim() : "";
-    if (item === "" && cardKey.startsWith(CARD_PREFIX)) item = cardKey.slice(CARD_PREFIX.length).trim();
+    const item = typeof data.item === "string" ? data.item.trim() : "";
     if (item === "") continue;
     out.set(item, { runId: String(q.runId ?? ""), cardKey });
   }
@@ -218,27 +208,19 @@ export function reconstructFromLog(rows: Array<Record<string, unknown>>): Map<st
       }
     } else if (action === "open-carded") {
       e.carded = true;
-      const ageMs = typeof row.ageMs === "number" ? row.ageMs : 0;
-      if (row.source === "ladder" || ageMs >= LADDER.step12h) {
-        const step = ladderStep(Math.max(LADDER.step12h, ageMs));
-        if (stepRank(step) > stepRank(e.lastStep)) {
-          e.lastStep = step;
-          e.lastStepAt = utc;
-        }
-      }
     }
   }
   for (const [key, e] of out) if (e.firstSeen === "") out.delete(key);
   return out;
 }
 
-// What the ladder says was told so far, counted from the items file alone (no log read): the owner at first sight, at 1 h and at 4 h; the Coordinator at 4 h; both at each day step.
+// What the ladder says was told so far, counted from the items file alone (no log read): the owner at every step; the Coordinator at every step from 4 h.
 // This is the count the reminders use. It is not a count of deliveries: a failed send and a repeat for a pause that rose are not in it. A run the Coordinator owns gets one
 // message per step, all to the Coordinator, so its count is all in `coordinator`, not counted twice.
 export function toldTally(item: { lastStep: string; toldPauseCount: number; owner: string }): { owner: number; coordinator: number } {
   const rank = stepRank(item.lastStep);
-  const toOwner = (item.toldPauseCount > 0 ? 1 : 0) + (rank >= 1 ? 1 : 0) + (rank >= 2 ? 1 : 0) + (rank >= 4 ? rank - 3 : 0);
-  const toCoordinator = (rank >= 2 ? 1 : 0) + (rank >= 4 ? rank - 3 : 0);
+  const toOwner = (item.toldPauseCount > 0 ? 1 : 0) + Math.max(0, rank);
+  const toCoordinator = Math.max(0, rank - 1);
   if (item.owner === "coordinator") return { owner: 0, coordinator: toOwner };
   return { owner: toOwner, coordinator: toCoordinator };
 }
@@ -291,25 +273,7 @@ export function extractPausedStep(showData: any, listDetail: string): { stepName
   return { stepName, attempts, errorLine, resolveThreadId };
 }
 
-// Whether `t3 workflow start decision` opened (or is already holding) a card. Failures are rejected first: exit 0 with status paused, status failed or outcome off-undelivered is not a card.
-export function classifyDecisionStart(res: CommandResult | null | undefined): { ok: boolean; detail: string } {
-  if (!res || res.code !== 0 || res.timedOut) return { ok: false, detail: firstLine(res?.stderr ?? "") || "t3 workflow start decision failed" };
-  let obj: any;
-  try {
-    obj = JSON.parse(String(res.stdout ?? "").trim());
-  } catch {
-    return { ok: false, detail: "t3 workflow start decision did not return JSON" };
-  }
-  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return { ok: false, detail: "t3 workflow start decision did not return a JSON object" };
-  const run = obj.run ?? obj;
-  const status = String(run.status ?? "");
-  const outcome = String(run.result?.outcome ?? "");
-  if (status === "paused" || status === "failed" || outcome === "off-undelivered") return { ok: false, detail: `decision run ${status || outcome}` };
-  const accepted = outcome === "off" || ((status === "running" || status === "waiting") && !run.endedAt) || ["completed", "cancelled", "stopped", "skipped"].includes(status);
-  return accepted ? { ok: true, detail: "" } : { ok: false, detail: `decision run status ${status || "unknown"}` };
-}
-
-// ---- messages and the card (pure builders) ----
+// ---- messages (pure builders) ----
 
 const hours = (ms: number): string => `${Math.floor(ms / HOUR_MS)} h ${Math.floor((ms % HOUR_MS) / 60_000)} min`;
 const times = (n: number): string => (n === 1 ? "time" : "times");
@@ -352,56 +316,11 @@ export function reminderMessage(
   }
   lines.push("What clears it: resume it, cancel it, or say why neither in one line:", commandLines(runId));
   if (opts.forCoordinator) {
+    if (stepRank(step) >= stepRank("12h")) lines.push("You decide: resume or cancel.");
     lines.push(item.owner === "coordinator" ? "This run has no lead thread, so you are its owner." : "The owner has been told.");
     lines.push(`Item: ${item.key} (paste this key into the card if you open one by hand: "item":"${item.key}").`);
   }
   return lines.join("\n");
-}
-
-// The card's count line, in plain words: the lead thread by its title, the Coordinator by name. No thread ids. A run the Coordinator owns is one total, since the items file
-// does not say which thread got each message.
-function toldLine(item: { owner: string }, counts: { owner: number; coordinator: number }, ownerTitle: string): string {
-  if (item.owner === "coordinator") {
-    const total = counts.owner + counts.coordinator;
-    return `Told so far: ${total} ${times(total)} in all. No lead thread is open, so the Coordinator is the owner now; earlier messages may have gone to the lead thread.`;
-  }
-  const lead = ownerTitle === "" ? "the lead thread" : `the lead thread "${ownerTitle}"`;
-  return `Told so far: ${lead} ${counts.owner} ${times(counts.owner)}, the Coordinator ${counts.coordinator} ${times(counts.coordinator)}.`;
-}
-
-// A card's "since": the first sight in UTC, to the minute, in words a reader scans (2026-12-09 12:00 UTC).
-const sinceText = (iso: string): string => {
-  const ms = Date.parse(iso);
-  return Number.isFinite(ms) ? `${new Date(ms).toISOString().slice(0, 16).replace("T", " ")} UTC` : iso;
-};
-
-// The card for Michael: what is stopped, since when, who was told and how often, and the choices. Resume once more, cancel, or other (needs a reason; decision.ts adds it).
-// No "leave it" of its own: decision.ts adds "dismissed" to every card. The "how often" is the ladder in the items file, read from the item alone (the log is not read at card time), so it counts what the ladder sent, not each delivery.
-// `ownerTitle` is the lead thread's title ("" when it has none, or the Coordinator owns the run). `replyThreadId` is the machine field decision.ts answers to: the owner's thread,
-// or the Coordinator's when the Coordinator owns the run, or "" when no Coordinator thread is known. An empty one is said on the card: decision.ts then gives the answer to Main.
-export function stalledCardPayload(
-  item: { workflow: string | null; runId: string | null; key: string; detail: string; firstSeen: string; owner: string },
-  ageMs: number,
-  counts: { owner: number; coordinator: number },
-  pauses: number,
-  ownerTitle: string,
-  replyThreadId: string,
-): { key: string; item: string; decision: string; recommendation: string; choices: Array<{ value: string; description: string }>; replyThreadId: string; urgent: boolean } {
-  return {
-    key: stalledCardKey(item.key),
-    item: item.key,
-    decision: `Paused run ${item.workflow ?? "?"} ${item.runId ?? ""} is stopped at ${item.detail}. Since ${sinceText(item.firstSeen)} (${hours(ageMs)} ago), it has paused ${pauses} ${times(pauses)}. ${toldLine(item, counts, ownerTitle)}`,
-    recommendation:
-      replyThreadId === ""
-        ? "Resume it once more, or cancel it. No Coordinator thread is known, so Main gets the answer and is asked to pass it on."
-        : "Resume it once more, or cancel it. The answer goes to the thread the run is reported to (the Coordinator when no owner is known).",
-    choices: [
-      { value: "resume", description: "Resume the run once more" },
-      { value: "cancel", description: "Cancel the run" },
-    ],
-    replyThreadId,
-    urgent: false,
-  };
 }
 
 // ---- the thin I/O layer ----
@@ -409,14 +328,13 @@ export function stalledCardPayload(
 // Which thread is told about a run. A clear answer is an owner: the run's `resolve-thread` thread when that is open, or "coordinator" when there is no
 // such thread, it is the Coordinator's own, it is settled, archived or deleted, or `t3 thread show` says it is gone. Any other answer (a timeout, a null
 // code, another non-zero exit, bad JSON, or no thread object) is an error: the caller keeps the item's owner and sends nothing for it this scan.
-// `title` is the owner thread's title, for the card's words ("" when the thread has none, or it is the Coordinator's own).
-export type OwnerLookup = { kind: "owner"; owner: string; title: string } | { kind: "error"; detail: string };
+export type OwnerLookup = { kind: "owner"; owner: string } | { kind: "error"; detail: string };
 const THREAD_GONE = /no longer available|not found/i;
 
 function ownerOf(resolveThreadId: string, coordinatorThreadId: string, deps: Pick<OpenDeps, "runCmd" | "t3Bin">): Promise<OwnerLookup> {
   return (async (): Promise<OwnerLookup> => {
     const bare = (id: string) => id.trim().replace(/^mcp:/, "");
-    if (resolveThreadId === "" || (coordinatorThreadId !== "" && bare(resolveThreadId) === bare(coordinatorThreadId))) return { kind: "owner", owner: "coordinator", title: "" };
+    if (resolveThreadId === "" || (coordinatorThreadId !== "" && bare(resolveThreadId) === bare(coordinatorThreadId))) return { kind: "owner", owner: "coordinator" };
     let res: CommandResult;
     try {
       res = await deps.runCmd(deps.t3Bin, ["thread", "show", resolveThreadId, "--messages", "0", "--json"], { timeout: 5000 });
@@ -427,7 +345,7 @@ function ownerOf(resolveThreadId: string, coordinatorThreadId: string, deps: Pic
     if (res.code === null) return { kind: "error", detail: "could not run t3 thread show" };
     if (res.code !== 0) {
       // The gone-thread text is on stderr ("Thread <id> is no longer available."); a transient failure has other text, and is an error.
-      if (THREAD_GONE.test(`${res.stderr ?? ""}\n${res.stdout ?? ""}`)) return { kind: "owner", owner: "coordinator", title: "" };
+      if (THREAD_GONE.test(`${res.stderr ?? ""}\n${res.stdout ?? ""}`)) return { kind: "owner", owner: "coordinator" };
       return { kind: "error", detail: `t3 thread show exit ${res.code}: ${firstLine(res.stderr)}` };
     }
     let thread: any;
@@ -438,8 +356,8 @@ function ownerOf(resolveThreadId: string, coordinatorThreadId: string, deps: Pic
       return { kind: "error", detail: "t3 thread show did not return JSON" };
     }
     if (!thread) return { kind: "error", detail: "t3 thread show returned no thread" };
-    if (thread.settled === true || thread.settledAt || thread.archived === true || thread.archivedAt || thread.deletedAt) return { kind: "owner", owner: "coordinator", title: "" };
-    return { kind: "owner", owner: resolveThreadId, title: String(thread.title ?? "").replace(/\s+/g, " ").trim() };
+    if (thread.settled === true || thread.settledAt || thread.archived === true || thread.archivedAt || thread.deletedAt) return { kind: "owner", owner: "coordinator" };
+    return { kind: "owner", owner: resolveThreadId };
   })();
 }
 
@@ -640,7 +558,7 @@ function scanItems(now: number, deps: OpenDeps): Promise<OpenResult> {
         }
       }
 
-      // 5. each live paused run: state, ladder, notices, card.
+      // 5. each live paused run: state, ladder, notices.
       for (const entry of live) {
         try {
         const { run, key, attempts, errorLine, resolveThreadId } = entry;
@@ -666,7 +584,7 @@ function scanItems(now: number, deps: OpenDeps): Promise<OpenResult> {
           }
           mine[key] = item;
         }
-        // An owner that could not be looked up: nothing is sent or carded for this item this scan.
+        // An owner that could not be looked up: nothing is sent for this item this scan.
         if (looked.kind === "error") continue;
         const ageMs = Math.max(0, now - Date.parse(item.firstSeen));
         const currentStep = ladderStep(ageMs);
@@ -690,7 +608,7 @@ function scanItems(now: number, deps: OpenDeps): Promise<OpenResult> {
           }
           continue;
         }
-        // The switch: STEWARD_WATCHDOG_OPEN=0 sends nothing and opens nothing; the list and the rows go on, and first sight stays untold for when it is switched back on.
+        // The switch: STEWARD_WATCHDOG_OPEN=0 sends nothing; the list and the rows go on, and first sight stays untold for when it is switched back on.
         if (deps.openDisabled) continue;
 
         const needsFirstSight = item.toldPauseCount === 0 && item.lastStep === "seen";
@@ -699,14 +617,14 @@ function scanItems(now: number, deps: OpenDeps): Promise<OpenResult> {
 
         // Sends one message to each target (one per thread: an owner that is the Coordinator is one target). Logs the delivered recipients and the failed ones on separate rows.
         // An empty Coordinator thread id is never sent to: it is a failed target with its reason, and the scan goes on.
-        const isOwner = (role: string): boolean => role === "owner" || item.owner === "coordinator";
+        // `reached`: the step counts as told. That is the owner's copy, and from 12 h the Coordinator's, who decides then. Without that one nobody else is told, so the retry at the next scan repeats nothing.
         // The recipient's role is "coordinator" for the Coordinator's copy, and for any copy to a run the Coordinator owns (one target, the Coordinator's copy with its Item line).
         const roleOf = (t: { role: string }): "owner" | "coordinator" => (t.role === "coordinator" || item.owner === "coordinator" ? "coordinator" : "owner");
-        const deliver = async (targets: Array<{ role: string; threadId: string }>, build: (forCoordinator: boolean) => string, reason: string, step: string): Promise<{ delivered: string[]; ownerDelivered: boolean }> => {
+        const deliver = async (targets: Array<{ role: string; threadId: string }>, build: (forCoordinator: boolean) => string, reason: string, step: string, needed = "owner"): Promise<{ reached: boolean }> => {
           const delivered: string[] = [];
           const deliveredRoles: string[] = [];
           const failed: Array<{ role: string; threadId: string; detail: string }> = [];
-          let ownerDelivered = false;
+          let reached = false;
           const unique = targets.filter((t, i) => targets.findIndex((u) => u.threadId === t.threadId) === i);
           for (const t of unique) {
             const role = roleOf(t);
@@ -718,54 +636,44 @@ function scanItems(now: number, deps: OpenDeps): Promise<OpenResult> {
             if (res.ok) {
               delivered.push(t.threadId);
               deliveredRoles.push(role);
-              if (isOwner(t.role)) ownerDelivered = true;
-            } else failed.push({ role, threadId: t.threadId, detail: res.detail });
+              if (t.role === needed || item.owner === "coordinator") reached = true;
+            } else {
+              failed.push({ role, threadId: t.threadId, detail: res.detail });
+              if (needed === "coordinator" && t.role === needed) break;
+            }
           }
           if (delivered.length > 0) log("open-told", "told", { key, kind: "paused-run", runId: item.runId, itemWorkflow: item.workflow, step, to: delivered, toRoles: deliveredRoles, reason, ageMs, delivered: true, pauses: run.pauses });
           if (failed.length > 0) log("open-told", "delivery-error", { key, kind: "paused-run", runId: item.runId, itemWorkflow: item.workflow, step, to: [], failedTo: failed, reason, ageMs, delivered: false });
           if (delivered.length > 0) result.sent += 1;
-          return { delivered, ownerDelivered };
+          return { reached };
         };
         const ownerTarget = { role: "owner", threadId: item.owner === "coordinator" ? coordinatorThreadId : item.owner };
         const coordinatorTarget = { role: "coordinator", threadId: coordinatorThreadId };
 
-        if (stepRank(currentStep) >= stepRank("12h") && !item.carded) {
-          // Branch 1: the 12 h card, opened once. A failed start is retried next scan. Its counts are the ladder in the items file (no log read at card time).
-          const payload = stalledCardPayload(item, ageMs, toldTally(item), run.pauses, looked.kind === "owner" ? looked.title : "", item.owner === "coordinator" ? coordinatorThreadId : item.owner);
-          const started = classifyDecisionStart(await deps.runCmd(deps.t3Bin, ["workflow", "start", "decision", "--key", stalledCardKey(key), "--json", "--input", JSON.stringify(payload)], { timeout: 15000 }));
-          if (started.ok) {
-            item.carded = true;
-            item.lastStep = currentStep;
-            item.lastStepAt = nowIso;
-            item.toldPauseCount = Math.max(item.toldPauseCount, run.pauses);
-            result.carded += 1;
-            log("open-carded", "carded", { key, kind: "paused-run", runId: item.runId, itemWorkflow: item.workflow, source: "ladder", cardKey: stalledCardKey(key), ageMs });
-          } else {
-            log("open-card-error", "retry-next-scan", { key, kind: "paused-run", runId: item.runId, itemWorkflow: item.workflow, detail: started.detail, ageMs });
-          }
-        } else if (needsFirstSight && currentStep === "seen") {
-          // Branch 2: first sight, to the owner only.
+        if (needsFirstSight && currentStep === "seen") {
+          // Branch 1: first sight, to the owner only.
           const sent = await deliver([ownerTarget], () => firstSightMessage(item, attempts, run.pauses, false, entry.stepName), "first-sight", "seen");
-          if (sent.ownerDelivered) {
+          if (sent.reached) {
             item.toldPauseCount = Math.max(1, run.pauses);
             item.lastStepAt = nowIso;
           }
         } else if (stepAdvanced) {
-          // Branch 3: a ladder step. 1 h to the owner; 4 h, 12 h (card closed) and day-N to the owner and the Coordinator. A pause that rose in the same scan is in the same message.
-          const targets = stepRank(currentStep) === 1 ? [ownerTarget] : [ownerTarget, coordinatorTarget];
+          // Branch 2: a ladder step. 1 h to the owner; 4 h, 12 h and day-N to the owner and the Coordinator. A pause that rose in the same scan is in the same message.
+          const decide = stepRank(currentStep) >= stepRank("12h") && coordinatorThreadId !== "";
+          const targets = stepRank(currentStep) === 1 ? [ownerTarget] : decide ? [coordinatorTarget, ownerTarget] : [ownerTarget, coordinatorTarget];
           const tally = toldTally(item);
           const pauseRose2 = pauseRose ? { attempts, pauses: run.pauses, errorLine } : undefined;
-          const sent = await deliver(targets, (forCoordinator) => reminderMessage(item, currentStep, ageMs, tally, { forCoordinator, pauseRose: pauseRose2 }), pauseRose ? "ladder+pause-count-rose" : "ladder", currentStep);
-          // The step counts as sent only once the owner has it. When the owner's copy fails, the step is sent again next scan (the Coordinator's copy repeats, and that is the price).
-          if (sent.ownerDelivered) {
+          const sent = await deliver(targets, (forCoordinator) => reminderMessage(item, currentStep, ageMs, tally, { forCoordinator, pauseRose: pauseRose2 }), pauseRose ? "ladder+pause-count-rose" : "ladder", currentStep, decide ? "coordinator" : "owner");
+          // When the owner's copy of a step under 12 h fails, the step is sent again next scan (the Coordinator's copy repeats, and that is the price).
+          if (sent.reached) {
             item.lastStep = currentStep;
             item.lastStepAt = nowIso;
             item.toldPauseCount = Math.max(item.toldPauseCount, run.pauses);
           }
         } else if (pauseRose) {
-          // Branch 4: the pause count rose, with no ladder step: the owner is told at once.
+          // Branch 3: the pause count rose, with no ladder step: the owner is told at once.
           const sent = await deliver([ownerTarget], () => firstSightMessage(item, attempts, run.pauses, true, entry.stepName), "pause-count-rose", item.lastStep);
-          if (sent.ownerDelivered) {
+          if (sent.reached) {
             item.toldPauseCount = run.pauses;
             item.lastStepAt = nowIso;
           }
@@ -810,8 +718,6 @@ export function processOpenItems(now: number, deps: OpenDeps): Promise<OpenResul
     }
   })();
 }
-
-export { LADDER as LADDER_MS };
 
 // ---- gate tracking (gate mover run B, step B1): record every open gate in open-items.json; send nothing ----
 // `open-items --json` lists the open gates (owner, agent, null and unknown movers). Each scan upserts them into open-items.json under the lock that

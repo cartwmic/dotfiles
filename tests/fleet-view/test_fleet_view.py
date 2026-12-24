@@ -271,7 +271,8 @@ class Text(unittest.TestCase):
         self.assertEqual(shown(request_entry("r", ["The beds are watered."], "Check the numbered lines and approve."))[2:], ("", False))
         self.assertEqual(shown(card_entry("r", "k: Stop alerts.", recommendation="Yes."))[1:], ("Stop alerts.", "Yes.", True))
         self.assertFalse(fleet_view.is_plain("Stop alerts.yml from running."))
-        self.assertEqual(shown(gate_entry("r", "watchdog-alert", "watchdog-hourly:abc", recommendation="Yes."))[:2], ("alert", ""))
+        # A card the watchdog opened before 24 December 2026 can still be open.
+        self.assertEqual(shown(gate_entry("r", "watchdog-alert", "Watchdog [warn]: main is red."))[:2], ("question", "Watchdog [warn]: main is red."))
         folded = gate_entry("r", "plan", "approve-plan-r3 `x`", folded=[{"runId": "r-c", "question": "k: Build the shed?"}])
         self.assertEqual(shown(folded)[1], "Build the shed?")
 
@@ -285,11 +286,11 @@ class Text(unittest.TestCase):
 
     def test_the_hidden_ones_are_one_line_per_kind_and_keep_their_numbers(self):
         plain = card_entry("r-1", "k: Start the pump?", recommendation="Yes: it is dry.")
-        entries = [gate_entry("r-9", "watchdog-alert", "x"), request_entry("r-2", ["`code`"]), request_entry("r-3", ["`code`"]),
+        entries = [gate_entry("r-9", "plan", "x"), request_entry("r-2", ["`code`"]), request_entry("r-3", ["`code`"]),
                    card_entry("r-4", "k: `code`?", recommendation="Yes: it is dry."), card_entry("r-5", "k: `code`?"), plain]
         lines, _, _ = screen(view_of(entries=entries))
-        self.assertEqual(lines[:6], ["**Needs you: 6**", "1. Start the pump?", "→ Yes: it is dry.", "2–3. 2 questions, 1 with a recommendation",
-                                     "4–5. 2 requests, no recommendation yet", "6. 1 alert, no plain description"])
+        self.assertEqual(lines[:6], ["**Needs you: 6**", "1. Start the pump?", "→ Yes: it is dry.", "2–4. 3 questions, 1 with a recommendation",
+                                     "5–6. 2 requests, no recommendation yet", ""])
 
     def test_any_check_in_fits_the_screen_and_its_numbers_add_up(self):
         dice = random.Random(517)
@@ -308,7 +309,7 @@ class Text(unittest.TestCase):
             texts = {("%x" % n) * 64: words(dice.randrange(1, 125)) for n in range(1, 16)}
             entries = some(lambda n: card_entry("c%d" % n, "k: " + words(dice.randrange(1, 130)), recommendation=dice.choice((None, words(dice.randrange(1, 130))))), most)
             entries += some(lambda n: request_entry("q%d" % n, [words(dice.randrange(1, 130))], dice.choice((None, "Yes: it is cheap."))), most)
-            entries += some(lambda n: gate_entry("g%d" % n, dice.choice(("watchdog-alert", "plan")), words(50), mover=dice.choice(("owner", None, "agent", "unknown")),
+            entries += some(lambda n: gate_entry("g%d" % n, "plan", words(50), mover=dice.choice(("owner", None, "agent", "unknown")),
                                                  asked=dice.choice((None, hours_ago(1), hours_ago(90)))), most)
             merged = some(lambda n: merged_pr(n, title=dice.choice(("Land #3", "fix: x")), body=dice.choice(
                 ("", "New for you: nothing new", "New for you: " + words(dice.randrange(1, 130))))), most)
@@ -640,7 +641,7 @@ Not shown: 11, 3 with no plain description. Say “more”.
         text = self.view()
         self.assertTrue(text.startswith("**Needs you: not known**\n1. 1 question, no recommendation yet\n"), text)
         self.assertIn("**Stuck: at least 0**", text)
-        self.assertIn("Could not be read: who must answer each alert.", text)
+        self.assertIn("Could not be read: who must answer each question.", text)
         self.assertEqual(self.rows()[0]["errors"], {"gate_table": "missing: /x"})
 
     def test_a_state_file_without_the_heading_for_notes_is_said(self):

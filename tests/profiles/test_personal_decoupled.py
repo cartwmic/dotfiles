@@ -57,7 +57,6 @@ ALLOWLIST = {
     "dot_local/bin/executable_intent-review-check.tmpl": "work computer only; the personal render is empty, so the command is not installed",
     "dot_local/share/agent-harness/coordinator-instance.tmpl": "work computer only; the personal render is empty, so the file is not installed",
     "dot_local/share/agent-harness/hooks/door.json.tmpl": "names the coordinator's hook.ts for the work profile; the personal render is empty (HookInstallers below)",
-    "dot_local/share/agent-harness/hooks/homelab_chat_allowlist.py": "OPEN DECISION for the owner: the #homelab chat seat's tool allowlist names the coordinator's ledger and lead commands; removing it changes what other people see",
     "dot_local/share/agent-harness/bin/executable_log-probe": "reads the coordinator's logs",
     "dot_local/share/agent-harness/public-text-classes.json.tmpl": "a private-detail pattern list, not a read",
     "dot_local/share/agent-harness/reviewer-brief.md.tmpl": "text for reviewers",

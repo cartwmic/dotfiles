@@ -18,7 +18,7 @@ ledger never hides a lead. Claude Code's own helpers (the Agent tool's subagents
 
 Arguments: --repo COORDINATOR_CHECKOUT --state COORDINATOR_STATE_DIR (the settings.json group renders both per profile). The session's COORDINATOR_STATE_DIR wins when set.
 Optional: --escalation native-t3 (rendered on `personal` only). The coordinator's refusal tells a lead to record its decision with `ledger open`, which is the work path; on personal a lead hands a decision up with `t3_thread_send`
-(P-24, `profile-personal.md`). With this flag the script rewrites each line of the refusal that names `ledger open` into that instruction before it goes out. No flag, no rewrite (`axon-work-computer`).
+("Escalation (native T3)" in `profile-personal.md`). With this flag the script rewrites each line of the refusal that names `ledger open` into that instruction before it goes out. No flag, no rewrite (`axon-work-computer`).
 Output: exit 2 and the refusal on stderr to keep the session going, else exit 0. It fails open. With no T3CODE_THREAD_ID, or no repo or state argument, the end is allowed and
 nothing is written (this is not a lead session, or it is not set up). Once a thread and both arguments are there, an end that is allowed because the check could not run (a missing
 checkout or state directory, a command that fails, times out or is missing, output it cannot read) writes one JSON line to <state>/t3-hook/turn-end-adapter.jsonl, as does an end
@@ -86,7 +86,7 @@ def started_by_a_shell(env):
     return any(w in ("-p", "--print") for w in words) and not any(w == "--input-format" or w.startswith("--input-format=") for w in words)
 
 
-# What a personal lead is told in place of the coordinator's "record the decision with `ledger open`" line (P-24).
+# What a personal lead is told in place of the coordinator's "record the decision with `ledger open`" line ("Escalation (native T3)" in profile-personal.md).
 NATIVE_ASK = "Ask: hand the decision up with `t3_thread_send` to the pinned Coordinator thread, one question in plain words with your recommendation (a lead never asks Michael itself), then stop."
 
 

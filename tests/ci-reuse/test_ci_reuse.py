@@ -52,7 +52,7 @@ def run_row(event="pull_request", conclusion="success", status="completed", path
 def jobs(tests="success", mise="success"):
     linux = [{"name": f"linux-{n}", "conclusion": tests} for n in range(1, 12)]
     mac = [{"name": "mise-tests", "conclusion": mise}]
-    checks = [{"name": name, "conclusion": "success"} for name in ("ci-ok", "pr-checks", "release-pins")]
+    checks = [{"name": name, "conclusion": "success"} for name in ("ci-ok", "pr-checks")]
     return {"jobs": linux + mac + checks}
 
 
@@ -265,7 +265,7 @@ class Workflow(unittest.TestCase):
         self.assertIn("if: ${{ always() }}", job)
         self.assertIn("NEEDS: ${{ toJSON(needs) }}", job)
         suite = ["tests", "mise-tests"]
-        names = ["plan", "pr-checks", *suite, "release-pins"]
+        names = ["plan", "pr-checks", *suite]
         self.assertCountEqual(job.split("needs: [")[1].split("]")[0].split(", "), names)
         check = textwrap.dedent(job.rsplit("        run: |\n", 1)[1])
 
@@ -300,7 +300,6 @@ class Workflow(unittest.TestCase):
         for name in names:
             verify("push", 1, "77", **{**skipped, name: "failure"})
         verify("push", 1, "77", **skipped, plan="skipped")
-        verify("push", 1, "77", **skipped, **{"release-pins": "skipped"})
         verify("workflow_dispatch", 1, "77", **skipped)
         verify("pull_request", 1, "77", **skipped)
         verify("push", 1, "77", ref="refs/heads/branch", **skipped)

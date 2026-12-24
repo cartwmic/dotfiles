@@ -14,15 +14,14 @@ ignored, list and quote marks and bold are stripped, `DEFERRED` and a lowercase 
 refuses as `defer-plane-key`, a Done or Cancelled item as `defer-closed`, a malformed line as `defer-malformed`, and Plane that cannot be read (any other exit) as `defer-unverified`: a
 deferral never passes on a key nobody could check.
 
-`Plane: none` (or no Plane line at all) is accepted for one thing only: a script-made pin or release PR, found by its title, its head branch and every changed file together, from the
-pull request itself (so only where a PR exists: the `REPO PR` forms). The four kinds are written below (PIN_KINDS); a normal PR with `Plane: none` is refused. Every use is logged as `exempt`.
+`Plane: none` is never accepted, and neither is a body with no Plane line.
 
 `degraded` is what `pr-body-check` runs on `personal` in the merge form after the gate (the coordinator's pr-body-check.ts and the legacy coordinator checkout are not used there): the head's own check
 runs must be complete and green (`gh pr view --json statusCheckRollup`: none, pending or red is a refusal, as nothing else then looks at the PR's head).
 Public-text and the review-thread checks are already native in the shim and run either way.
 
 Log: one JSON line per run in ${XDG_STATE_HOME:-~/.local/state}/agent-harness/pr-body-check.jsonl (PR_BODY_CHECK_LOG names another file): time, mode, form, repo, PR number, outcome
-(`ok`, `exempt`, `refused`, `degraded`), the reason, a kind for an exemption, the keys checked and the duration. Never a body, a title or a token.
+(`ok`, `refused`, `degraded`), the reason, the keys checked and the duration. Never a body, a title or a token.
 Environment (the tests use these): PR_BODY_CHECK_GH (the gh binary), PR_BODY_CHECK_PLANE_ITEM (the plane-item binary), PR_BODY_CHECK_REFUSE (the agent-refuse binary), PR_BODY_CHECK_TIMEOUT (seconds, default 90).
 Exit 0 passed, 1 refused, 2 arguments the gate cannot read, 127 a helper is missing.
 """
@@ -42,15 +41,6 @@ KEY = re.compile(r"[A-Za-z][A-Za-z0-9]*-[0-9]+")
 VALUE_FLAGS = {"body-file", "commits-file", "diff-file", "files-file", "head", "pr", "repo", "base", "title", "owner-approved"}
 TIMEOUT = int(os.environ.get("PR_BODY_CHECK_TIMEOUT") or 90)  # seconds for one gh or plane-item call; the tests shorten it
 DEFAULT_OWNER = "cartwmic"
-
-# The script-made kinds, as the coordinator's intent-review-check.ts lists them (title, head branch and every changed file together).
-LOOP_ENGINE_SKILLS = "dot_local/share/agent-harness/canonical/skills/"
-PIN_KINDS = (
-    {"kind": "loop-engine-pin", "repo": "cartwmic/dotfiles", "title": re.compile(r"feat\(loop-engine\): (?:import v\d[\w.-]* skills; )?bump pins to \d[\w.-]*"),
-     "branch": re.compile(r"loop-engine-v\d.*"), "files": lambda p: p == "dot_config/mise/config.toml" or p.startswith(LOOP_ENGINE_SKILLS)},
-    {"kind": "loop-engine-release-prep", "repo": "cartwmic/loop-engine", "title": re.compile(r"release: prepare v\d+\.\d+\.\d+"), "branch": None,
-     "files": lambda p: p in ("CHANGELOG.md", "Cargo.lock", "Cargo.toml")},
-)
 
 
 class Refuse(Exception):
@@ -118,31 +108,15 @@ def gh_json(args, fields):
     return data
 
 
-def read_body(args, pr_facts):
+def read_body(args):
     if args["body_file"]:
         try:
             return (sys.stdin.buffer.read() if args["body_file"] == "-" else Path(args["body_file"]).read_bytes()).decode("utf-8")
         except (OSError, UnicodeDecodeError) as exc:
             raise Refuse("body-unreadable", "cannot read the body file %s (%s): the Plane gate does not pass on an unread body" % (args["body_file"], type(exc).__name__))
     if args["pr"]:
-        return str(pr_facts().get("body") or "")
+        return str(gh_json(args, "body").get("body") or "")
     raise Refuse("no-body", "no body to check: give `REPO PR`, `--pr N [--repo R]` or `--body-file F`", 2)
-
-
-def script_kind(args, facts):
-    """The PIN_KINDS entry that this PR is, else None: repo, title, head branch and every changed file must all match, and every changed file must have been listed."""
-    files = facts.get("files")
-    if not isinstance(files, list) or not files or facts.get("changedFiles") != len(files) or not args["repo"]:
-        return None
-    names = [f.get("path") for f in files if isinstance(f, dict)]
-    if len(names) != len(files) or not all(isinstance(n, str) for n in names):
-        return None
-    title, branch = str(facts.get("title") or ""), str(facts.get("headRefName") or "")
-    for kind in PIN_KINDS:
-        if (kind["repo"].lower() == args["repo"].lower() and kind["title"].fullmatch(title) and (kind["branch"] is None or kind["branch"].fullmatch(branch))
-                and all(kind["files"](n) for n in names)):
-            return kind["kind"]
-    return None
 
 
 def plane_exists(key):
@@ -223,31 +197,18 @@ def check_deferrals(text):
 
 def gate(args):
     """Returns (outcome, extra log fields). Raises Refuse."""
-    cache = {}
-
-    def facts():
-        if "facts" not in cache:
-            cache["facts"] = gh_json(args, "body,title,headRefName,files,changedFiles")
-        return cache["facts"]
-
-    pr_bound = bool(args["pr"]) and not args["body_file"]
-    body = read_body(args, facts)
+    body = read_body(args)
     lines = [m.group(1) for m in KEY_LINE.finditer(body)]
     keys = [v for v in lines if KEY.fullmatch(v)]
     nones = [v for v in lines if v.lower() == "none" or v.lower().startswith("none ")]
     bad = [v for v in lines if v not in keys and v not in nones]
     if bad:
         raise Refuse("key-malformed", "the `Plane:` line must be `Plane: PROJ-N` (the project's identifier, a dash, the item's number), not `Plane: %s`" % bad[0][:40])
-    if nones or not keys:
-        kind = script_kind(args, facts()) if pr_bound else None
-        if kind and not keys:
-            return "exempt", {"kind": kind}
-        if nones and not kind:
-            raise Refuse("none-refused", "`Plane: none` is accepted only for a script-made pin or release PR (title, branch and files all matching: Loop Engine pin, Loop Engine release prep), "
-                         "and only where the PR exists (`pr-body-check REPO PR`). Name the Plane work item this PR is for: `Plane: PROJ-N`")
-        if not keys:
-            raise Refuse("key-missing", "the PR body has no `Plane: PROJ-N` line. Put the `Intent:` line that `change brief` prints in the body, and `pr-open` fills this line in from the approved request. "
-                         "Without a request, add the Plane work item this PR is for (create one in Plane if there is none), as its own line")
+    if nones:
+        raise Refuse("none-refused", "`Plane: none` is not accepted. Name the Plane work item this PR is for: `Plane: PROJ-N`")
+    if not keys:
+        raise Refuse("key-missing", "the PR body has no `Plane: PROJ-N` line. Put the `Intent:` line that `change brief` prints in the body, and `pr-open` fills this line in from the approved request. "
+                     "Without a request, add the Plane work item this PR is for (create one in Plane if there is none), as its own line")
     for key in keys:
         plane_exists(key)
     return "ok", {"keys": keys, "defer_keys": check_deferrals(body)}

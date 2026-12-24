@@ -1,4 +1,4 @@
-{{- /* Pin and bump scripts edit dot_config/mise/config.toml directly as literal TOML. Work deploys it verbatim. */ -}}
+{{- /* The pins are edited in dot_config/mise/config.toml, as literal TOML. Work deploys it verbatim. */ -}}
 {{- $config := include "dot_config/mise/config.toml" | fromToml -}}
 {{- with (dig "env" "_" dict $config) -}}
 {{-   $paths := without .path "{{ env.HOME }}/.local/share/agent-kit/bin" -}}
@@ -10,6 +10,12 @@
 {{-   else -}}
 {{-     $_ := unset . "path" -}}
 {{-     if not . -}}{{- $_ := unset $config.env "_" -}}{{- end -}}
+{{-   end -}}
+{{- end -}}
+{{- /* Loop Engine and its companions are not installed on personal machines; work keeps them. Leave them out here and never name them in `disable_tools`: a newer mise then drops every tool with the same alias source. */ -}}
+{{- range $table := list "tools" "tool_alias" -}}
+{{-   with $entries := get $config $table -}}
+{{-     range $name := list "loop-engine" "lean-change" "policy-document" "bookends-check" }}{{ $_ := unset $entries $name }}{{ end -}}
 {{-   end -}}
 {{- end -}}
 {{- $config | toToml -}}
