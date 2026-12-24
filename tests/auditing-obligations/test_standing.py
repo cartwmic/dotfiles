@@ -128,10 +128,10 @@ class World:
         cols = lines[1].split("\t")
         return [dict(zip(cols, l.split("\t"))) for l in lines[2:]]
 
-    def watchdog_row(self, utc, thread, verdict="handoff", action="watchdog-quiet", notice="sent", outcome="judged"):
+    def watchdog_row(self, utc, thread, action="watchdog-lead", outcome="told-coordinator"):
         self.log.parent.mkdir(parents=True, exist_ok=True)
         with open(self.log, "a") as f:
-            f.write(json.dumps({"utc": utc, "workflow": "watchdog-hourly", "action": action, "outcome": outcome, "notice": notice, "threads": [{"threadId": thread, "verdict": verdict}]}) + "\n")
+            f.write(json.dumps({"utc": utc, "workflow": "watchdog-hourly", "action": action, "outcome": outcome, "threadId": thread, "minutes": 95}) + "\n")
 
 
 class T(unittest.TestCase):
@@ -476,14 +476,14 @@ class T(unittest.TestCase):
     def test_a_thread_the_detector_reported_holds_its_finding_until_day_3(self):
         w = self.w
         w.watchdog_row("2030-01-02T00:00:00.000Z", "t-lead")
-        w.watchdog_row("2030-01-02T00:00:00.000Z", "t-lead", action="watchdog-quiet-proof")
+        w.watchdog_row("2030-01-02T00:00:00.000Z", "t-lead", outcome="reminded")
         out, s, new = w.cycle(0, new=[("the nightly export job", None)])
         self.assertEqual(new, [])
         self.assertEqual((w.ledger()[0]["noticed"], w.ledger()[0]["last_sent"]), ("1", ""))
         self.assertEqual(w.cycle(3, chat=False)[2][0]["reason"], "resend-3")
 
-    def test_only_a_sent_handoff_row_at_or_after_the_ask_marks_a_thread(self):
-        for kw in ({"action": "watchdog-quiet-proof"}, {"verdict": "waiting"}, {"notice": "send-error"}):
+    def test_only_a_line_to_the_coordinator_at_or_after_the_ask_marks_a_thread(self):
+        for kw in ({"action": "watchdog-delivery"}, {"outcome": "reminded"}):
             w = World()
             w.watchdog_row("2030-01-02T00:00:00.000Z", "t-lead", **kw)
             self.assertEqual(len(w.cycle(0, new=[("t", None)])[2]), 1, kw)
