@@ -6,6 +6,7 @@ has no always-pending script), the paths left out, the lean mise set, and the ho
 
     python3 -m unittest discover -s tests/container-mode -v
 """
+import hashlib
 import json
 import os
 import shutil
@@ -24,9 +25,10 @@ import source_tree  # noqa: E402  (the repo's source with its archive URLs point
 from work_data import WORK_DATA  # noqa: E402
 LEAN = {"node", "python", "gh", "jq", "chezmoi", "aqua:1password/cli"}
 SCRIPTS = {"05_container_tools.sh", "20_apply_harness_config.sh", "47_install-gh-wrapper.sh", "64_retire_rust_lean_change_skill.sh", "65_agent_kit_install.sh", "69_retire_research_mise_install.sh", "76_git_credential_linux.sh", "77_git_identity_linux.sh"}
+CODEX_PIN = ".config/mise/conf.d/agent-host-codex.toml"
 URL = "http://cliproxyapi.cliproxyapi.svc.cluster.local"
 KEY_FILE = "/run/secrets/cliproxy/api-key"
-LEFT_OUT = [".codex", ".config/systemd", ".config/hypr", ".config/udiskie", ".config/kitty", ".config/zellij", ".config/nvim", ".local/share/instances", ".ssh", "Library",
+LEFT_OUT = [".config/systemd", ".config/hypr", ".config/udiskie", ".config/kitty", ".config/zellij", ".config/nvim", ".local/share/instances", ".ssh", "Library",
             ".config/mise/config.toml", ".config/mise/conf.d/00-personal.toml", ".config/mise/conf.d/linux.toml", ".local/bin/agent-desktop", ".local/bin/agent-session-copy", ".local/share/chromium-policies",
             ".local/share/initramfs-ssh-unlock",
             ".config/mise/conf.d/browse.toml", ".local/bin/agent-download", ".local/share/agent-harness/canonical/skills/using-browse"]
@@ -35,10 +37,11 @@ HOOK = "console.log(process.argv.includes('--print-settings-json') ? %s : '');\n
 IMAGE_TOOLS = ("sh bash cat sed awk grep egrep tr head tail cut sort uniq dirname basename mktemp rm mkdir cp mv chmod ln wc tee uname env date sleep tar gzip find xargs "
                "readlink realpath expr test true false printf echo id whoami printenv diff cmp od sha256sum stat touch rmdir ls git curl jq unzip chezmoi mise").split()
 CONFIG = "data:\n  profile: %s\n  container:\n    enabled: true\n%s"
+FOLLOWS, FOLLOWS_NOT = ("  agentHostSync:\n    follow: %s\n" % value for value in ("true", "false"))   # docs/agent-host-sync.md; Codex comes with it
 
 
-def chezmoi(config, home, *args, path=None):
-    env = source_tree.chezmoi_env(home)
+def chezmoi(config, home, *args, path=None, steward=None):
+    env = source_tree.chezmoi_env(home, **({"STEWARD_HOSTNAME": steward} if steward else {}))
     env.pop("OP_SERVICE_ACCOUNT_TOKEN", None)   # no 1Password token: the hub key read fails and warns, as on a CI runner
     if path is not None:
         env["PATH"] = path
@@ -48,7 +51,10 @@ def chezmoi(config, home, *args, path=None):
 
 
 class Scratch(unittest.TestCase):
-    """One throwaway HOME with a stub coordinator checkout, applied once with container mode on."""
+    """One throwaway HOME with a stub coordinator checkout, applied once with container mode on: a steward's pod, or with STEWARD the agent host."""
+    STEWARD = None
+    MORE = ""   # more chezmoi data
+
     @classmethod
     def setUpClass(cls):
         cls.tmp = Path(tempfile.mkdtemp())
@@ -56,11 +62,15 @@ class Scratch(unittest.TestCase):
         (cls.home / "git/coordinator/src/t3-hook").mkdir(parents=True)
         (cls.home / "git/coordinator/src/t3-hook/hook.ts").write_text(HOOK)
         cls.config = cls.tmp / "chezmoi.yaml"
-        cls.config.write_text(CONFIG % ("personal", ""))
-        r = chezmoi(cls.config, cls.home, "apply", "--exclude=scripts,externals")
+        cls.config.write_text(CONFIG % ("personal", cls.MORE))
+        r = cls.chezmoi("apply", "--exclude=scripts,externals")
         assert r.returncode == 0, r.stderr
         cls.settings = json.loads((cls.home / ".claude/settings.json").read_text())
-        cls.managed = set(chezmoi(cls.config, cls.home, "managed").stdout.split())
+        cls.managed = set(cls.chezmoi("managed").stdout.split())
+
+    @classmethod
+    def chezmoi(cls, *args):
+        return chezmoi(cls.config, cls.home, *args, steward=cls.STEWARD)
 
     @classmethod
     def tearDownClass(cls):
@@ -102,7 +112,7 @@ class ContainerHome(Scratch):
     def test_desktop_systemd_launchd_and_unused_tool_files_are_left_out(self):
         for left in LEFT_OUT:
             self.assertFalse([p for p in self.managed if p == left or p.startswith(left + "/")], left)
-        self.assertNotIn(".local/bin/git-author-guard", self.managed)   # the pre-push author guard is personal Linux only; script 82 is not in the pod's nine
+        self.assertNotIn(".local/bin/git-author-guard", self.managed)   # the pre-push author guard is personal Linux only; script 82 is not among the pod's
 
     def test_the_steward_checks_are_in_the_pod(self):   # the pod runs the stewards, and they run these checks from ~/.local/share/steward-checks
         self.assertLessEqual({".local/share/steward-checks/burn-check.ts", ".local/share/steward-checks/package.json"}, self.managed)
@@ -123,9 +133,15 @@ class ContainerHome(Scratch):
 
     def test_one_claude_set_up_exists_with_its_window_on_a_pod_where_t3_has_not_written_its_settings_yet(self):   # playbook 05f37568
         instances = json.loads((self.home / ".t3/userdata/settings.json").read_text())["providerInstances"]
-        self.assertEqual(list(instances), ["claudeAgent"])   # Pi is not in the pod's tool set
+        self.assertNotIn("autoResumeLimitedThreads", json.loads((self.home / ".t3/userdata/settings.json").read_text()))   # the agent host only
+        self.assertEqual(sorted(instances), ["claudeAgent"])   # Pi is not in the pod's tool set
         self.assertEqual((instances["claudeAgent"]["driver"], instances["claudeAgent"]["enabled"], instances["claudeAgent"]["config"]), ("claudeAgent", True, {"autoCompactWindow": "500000"}))
         self.assertFalse((self.home / ".claude/fleet").exists())
+
+    def test_a_stewards_pod_has_nothing_of_codex(self):   # test_codex_is_all_that_the_agent_host_has_more compares it with the agent host
+        self.assertFalse([p for p in self.managed if p.split("/")[0] == ".codex" or p in (CODEX_PIN, "96_container_codex_hook_trust.sh")])
+        for name in ("run_onchange_after_05_container_tools.sh.tmpl", "dot_config/mise/conf.d/container.toml.tmpl"):
+            self.assertNotIn("codex", self.chezmoi("execute-template", (ROOT / name).read_text()).stdout.lower())
 
     def test_linked_environments_is_on_in_a_fresh_pods_t3_settings_with_no_script_run(self):   # a peer's `t3 environment link` fails while it is off
         self.assertIs(json.loads((self.home / ".t3/userdata/settings.json").read_text())["linkedEnvironmentsEnabled"], True)
@@ -156,6 +172,85 @@ class ContainerHome(Scratch):
         self.assertNotIn("hook.ts", json.dumps(self.settings["hooks"]))
 
 
+class AgentHost(Scratch):
+    """The agent host itself while it follows this computer: a container where STEWARD_HOSTNAME is agent-host. It has Codex, which no steward's pod has."""
+    STEWARD, MORE = "agent-host", FOLLOWS
+
+    def test_codex_is_all_that_the_agent_host_has_more(self):
+        steward = set(chezmoi(self.config, self.home, "managed").stdout.split())
+        more = self.managed - steward
+        self.assertEqual({p for p in more if not p.startswith(".codex")}, {CODEX_PIN, "95_agent_host_coordinator_thread_id.sh", "96_container_codex_hook_trust.sh"})
+        self.assertEqual(steward - self.managed, set())
+        # the agent host's home, read as a steward's: every file they share has the same content, T3's settings too (what only the agent host writes there is left alone)
+        same = chezmoi(self.config, self.home, "verify", "--exclude=scripts,externals")
+        self.assertEqual((same.returncode, same.stdout), (0, ""), same.stderr)
+
+    def test_a_chat_stopped_by_a_usage_limit_goes_on_by_itself(self):
+        self.assertIs(json.loads((self.home / ".t3/userdata/settings.json").read_text())["autoResumeLimitedThreads"], True)
+
+    def test_codex_runs_the_installed_program_through_the_hub_with_the_pods_key_file_and_no_login(self):
+        self.assertEqual(json.loads((self.home / ".t3/userdata/settings.json").read_text())["providerInstances"]["codex"],
+                         {"driver": "codex", "enabled": True, "config": {"setupMode": "existing"}, "displayName": "Codex"})
+        text = (self.home / ".codex/config.toml").read_text()
+        config = tomllib.loads(text)
+        self.assertEqual(config["model_provider"], "cliproxy")
+        provider = config["model_providers"]["cliproxy"]
+        self.assertEqual((provider["base_url"], provider["auth"]), (URL + "/v1", {"command": "cat", "args": [KEY_FILE]}))
+        self.assertNotIn("op://", text)
+        self.assertFalse((self.home / ".codex/auth.json").exists())
+        self.assertLessEqual({".codex/AGENTS.md", ".codex/hooks.json", ".codex/rules/agent-guard.rules"}, self.managed)   # the rules and guards of every other machine
+
+    def codex_home(self):
+        """A copy of this home, with stand-ins for mise and the two trust scripts: `no-codex` and `no-trust` make them fail. Returns it, a function that applies script 96 alone, and one that says whether it is due."""
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        home, config = tmp / "home", tmp / "chezmoi.yaml"
+        shutil.copytree(self.home, home, symlinks=True)
+        shutil.copy(self.config, config)
+        (home / ".local/bin/mise").write_text('#!/bin/sh\necho "$@" >> "$HOME/mise-ran"\n[ ! -e "$HOME/hangs" ] || exec cat "$HOME/hangs"\n[ ! -e "$HOME/no-codex" ]\n')
+        (home / ".local/bin/mise").chmod(0o755)
+        for name in ("codex_trust_hooks.py", "codex_trust_stop_hook.py"):
+            (home / ".local/user_scripts" / name).write_text("import os, sys\nsys.exit(os.path.exists(os.path.expanduser('~/no-trust')))\n")
+        script = str(home / "96_container_codex_hook_trust.sh")
+        return home, lambda: chezmoi(config, home, "apply", "--include=scripts", script, steward="agent-host"), lambda: bool(chezmoi(config, home, "status", "--include=scripts", script, steward="agent-host").stdout)
+
+    def test_a_codex_that_is_not_ready_is_loud_stops_nothing_and_is_tried_again_by_every_apply_until_it_is(self):
+        home, apply, due = self.codex_home()
+        failure = home / ".local/state/agent-ops/codex-last-failure"
+        for broken in ("no-codex", "no-trust"):
+            (home / broken).touch()
+            for _ in range(2):   # as the pod's start does
+                done = apply()
+                self.assertEqual((done.returncode, "[container_codex_hook_trust] ERROR" in done.stdout, failure.exists(), due()), (0, True, True, True), done.stdout + done.stderr)
+            (home / broken).unlink()
+        self.assertEqual((home / "mise-ran").read_text(), "install codex\n" * 4)
+        done = apply()
+        self.assertEqual((done.returncode, "ERROR" in done.stdout, due()), (0, False, False), done.stdout + done.stderr)   # it went well, so it is not due once more
+
+    def test_the_codex_script_runs_again_when_anything_in_its_hooks_changes_and_has_a_limit(self):
+        script, hooks = (self.chezmoi("execute-template", (ROOT / name).read_text()).stdout for name in ("run_onchange_after_96_container_codex_hook_trust.sh.tmpl", "dot_codex/modify_hooks.json.tmpl"))
+        self.assertIn("^mcp__t3", hooks)   # the tool names of .chezmoitemplates/t3_text_tools
+        self.assertIn(hashlib.sha256(hooks.encode()).hexdigest(), script)
+        home, _, _ = self.codex_home()
+        os.mkfifo(home / "hangs")   # nobody writes into it, so the install never ends by itself
+        self.assertEqual(script.count("timeout -k 5 120 "), 1)
+        done = subprocess.run(["sh", "-c", script.replace("timeout -k 5 120 ", "timeout -k 5 1 ")], capture_output=True, text=True, env={"HOME": str(home), "PATH": os.environ["PATH"]}, timeout=30)
+        self.assertEqual((done.returncode, (home / ".local/state/agent-ops/codex-last-failure").exists()), (0, True), done.stdout + done.stderr)
+
+
+class AgentHostThatDoesNotFollow(Scratch):
+    STEWARD, MORE = "agent-host", FOLLOWS_NOT
+
+    def test_it_has_nothing_of_codex_and_keeps_what_does_not_hang_on_the_switch(self):
+        self.assertEqual(self.managed - set(chezmoi(self.config, self.home, "managed").stdout.split()), {"95_agent_host_coordinator_thread_id.sh"})   # more than a steward's pod, which has no Codex
+        path = self.home / ".t3/userdata/settings.json"
+        settings = json.loads(path.read_text())
+        self.assertEqual((sorted(settings["providerInstances"]), settings["autoResumeLimitedThreads"]), (["claudeAgent"], True))
+        settings["providerInstances"]["codex"] = {"driver": "codex", "enabled": False, "config": {"setupMode": "managed"}, "displayName": "Codex"}   # T3's own entry
+        path.write_text(json.dumps(settings))
+        self.assertEqual(json.loads(self.chezmoi("cat", str(path)).stdout), settings)
+
+
 class FirstApplyHasNoNode(unittest.TestCase):
     """A fresh pod has no node and no python3 when chezmoi renders for the first time: the apply must succeed all the same."""
     def test_the_first_apply_succeeds_before_node_and_python_are_there(self):
@@ -168,10 +263,16 @@ class FirstApplyHasNoNode(unittest.TestCase):
             if shutil.which(tool) and not os.path.lexists(bare / tool):
                 (bare / tool).symlink_to(shutil.which(tool))
         config = tmp / "chezmoi.yaml"
-        config.write_text(CONFIG % ("personal", ""))
-        first = chezmoi(config, home, "apply", "--exclude=scripts,externals", path=str(bare))
+        config.write_text(CONFIG % ("personal", FOLLOWS))
+        first = chezmoi(config, home, "apply", "--exclude=scripts,externals", path=str(bare), steward="agent-host")
         self.assertEqual(first.returncode, 0, first.stderr)
         self.assertIn("hooks", json.loads((home / ".claude/settings.json").read_text()))
+        codex = {".codex/config.toml", ".codex/hooks.json", "96_container_codex_hook_trust.sh"}   # they need python3, so they come with the second apply, the trust not before the hooks
+        self.assertFalse(codex & set(chezmoi(config, home, "managed", path=str(bare), steward="agent-host").stdout.split()))
+        second = chezmoi(config, home, "apply", "--exclude=scripts,externals", steward="agent-host")
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertLessEqual(codex, set(chezmoi(config, home, "managed", steward="agent-host").stdout.split()))
+        self.assertTrue((home / ".codex/hooks.json").exists())
 
 
 class T3SettingsMerge(unittest.TestCase):
@@ -330,6 +431,7 @@ import os, sys, tomllib
 from pathlib import Path
 wanted = {t for f in Path.home().glob(".config/mise/conf.d/*.toml") for t in tomllib.loads(f.read_text()).get("tools", {})}
 installed = Path.home() / "installed"
+wanted.discard(os.environ.get("MISE_DISABLE_TOOLS"))
 if sys.argv[1:] == ["install"]:
     installed.write_text(" ".join(sorted(wanted - {os.environ.get("NOT_INSTALLED")})))
 elif sys.argv[1:] == ["ls", "--missing"]:
@@ -344,7 +446,7 @@ elif sys.argv[1:] != ["run", "install-claude"]:
             path.unlink(missing_ok=True)
             path.write_text(text)
             path.chmod(0o755)
-        script = chezmoi(self.config, self.home, "execute-template", (ROOT / "run_onchange_after_05_container_tools.sh.tmpl").read_text())
+        script = self.chezmoi("execute-template", (ROOT / "run_onchange_after_05_container_tools.sh.tmpl").read_text())
         self.assertEqual(script.returncode, 0, script.stderr)
         return subprocess.run(["sh", "-c", script.stdout], capture_output=True, text=True, env={"HOME": str(self.home), "PATH": os.environ["PATH"], **env}, timeout=60)
 
@@ -358,6 +460,11 @@ elif sys.argv[1:] != ["run", "install-claude"]:
         done = self.setup_script(NOT_INSTALLED="gh")
         self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
         self.assertIn("gh (missing)", done.stderr)
+
+
+class SetupScriptOnTheAgentHost(SetupScript):
+    """The same script where Codex belongs: the same tools and no complaint, because script 96 installs Codex."""
+    STEWARD, MORE = "agent-host", FOLLOWS
 
 
 class OffAndWrong(unittest.TestCase):

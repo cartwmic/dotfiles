@@ -29,6 +29,7 @@ Personal Linux is the only place the timer can run, so `true` anywhere else fail
 # timer: {{ include "dot_config/systemd/user/main-audit.timer" | sha256sum }}
 # setting: {{ $mainAudit }}
 # run: {{ $run }}
+# comparison with the agent host (its step is in the service): {{ .agentHostSync.follow }}
 #
 # Fails (and so fails the apply) when systemd does not end up with the timer active: chezmoi records a run_onchange script only when it succeeds,
 # so the next apply tries again. A host with no systemd user manager has nothing to load into: a notice and a clean exit.

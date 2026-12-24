@@ -1,6 +1,6 @@
 {{- $home := .chezmoi.homeDir | replace "%" "%%" -}}
 # main-audit: report when the files on this host drift from origin/main (`main-audit.py live-hash`). Read only, with a fetch of the remote-tracking ref and no model call.
-# Started daily by main-audit.timer. Exit 1 (drift) or 2 (could not finish) fails the unit, so `systemctl --user --failed` shows it. Nothing messages anyone: read the
+# Started daily by main-audit.timer. Exit 1 (drift) or 2 (could not finish) fails the unit, so `systemctl --user --failed` shows it. The drift check messages nobody: read the
 # last line of ~/.local/state/main-audit/live-hash.jsonl or `journalctl --user -u main-audit`. Personal Linux only (.chezmoiignore, mainAudit.enabled).
 [Unit]
 Description=main-audit live-hash (drift of this host's files from origin/main)
@@ -8,9 +8,15 @@ Description=main-audit live-hash (drift of this host's files from origin/main)
 [Service]
 Type=oneshot
 Nice=10
-TimeoutStartSec=300
+# The drift check ends within 240 s, the comparison within 60 s and its message within two sends of 30 s.
+TimeoutStartSec=390
 WorkingDirectory=%h
 Environment=GIT_TERMINAL_PROMPT=0
 # Same PATH as plane-sync: a user service has no shell PATH.
 Environment=PATH={{ $home }}/.local/share/gh-wrapper/bin:{{ $home }}/.local/share/op-shim:{{ $home }}/.local/share/mise/shims:{{ $home }}/.local/bin:/usr/local/bin:/usr/bin:/bin
+{{- if .agentHostSync.follow }}
+# Then the comparison with the agent host (docs/agent-host-sync.md), also after a drift. It messages the Coordinator thread itself; a failure of either fails the unit.
+ExecStart=/bin/sh -c 'result=0; /usr/bin/python3 -I "$HOME/.local/share/chezmoi/scripts/main-audit.py" live-hash || result=$?; "$HOME/.local/bin/agent-host-sync" compare --tell || result=$?; exit $result'
+{{- else }}
 ExecStart=/usr/bin/python3 -I %h/.local/share/chezmoi/scripts/main-audit.py live-hash
+{{- end }}
