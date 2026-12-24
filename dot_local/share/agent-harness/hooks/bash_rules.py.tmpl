@@ -513,7 +513,7 @@ class Walk:
         self.embedded = []  # Cmd: the commands found inside the arguments of a program that is not a searcher (`strace -f rg foo`, `tmux new "rg foo"`); only the home-search rule reads them  # what `~`, `$HOME` and `${HOME}` mean in a `cd` or `git -C` target
         self.notes = []   # (rule, matched, extra) for each use of a rule's way past; refusal() hands them to the caller when nothing in the command is refused
         self.cmds = []    # Cmd: words from the command position (wrappers unwrapped), the assignments before it,
-        self.scans = []   # under run-and-wake, the merge checks run earlier by && (a frozenset), working directory
+        self.scans = []   # under heavy-gate, the merge checks run earlier by && (a frozenset), working directory
         self.text = text
         self.mktemps = {}  # variable name -> the mktemp template of the last `VAR=$(mktemp TEMPLATE)` in the text (nested texts included)
         self._text(text, cwd, frozenset(), frozenset(), depth)
@@ -586,9 +586,7 @@ class Walk:
             self._nested(scan, lambda n, index=index: n == index, at, under, gated, depth)  # the cwd this command runs in
             opens_function = "function" in lead
             for word in lead:
-                if word in ("while", "until"):
-                    blocks.append(Block("loop", end))
-                elif word == "for":
+                if word in ("while", "until", "for"):
                     blocks.append(Block("loop", end))
                 elif word == "done":
                     block = Walk._close(blocks, "loop")
@@ -803,7 +801,7 @@ class Walk:
         if name in WRAPPERS:
             rest_argv, _, _, rest_tokens = _strip_redirects(rest)  # `timeout 5 </dev/null rg foo`: the redirect is the wrapper's, and the command it runs inherits it
             command, strings = unwrap(name, rest_argv)
-            inner_under = under | {name} if name == "run-and-wake" or (name == "heavy-gate" and "--" in rest_argv[:len(rest_argv) - len(command)]) else under
+            inner_under = under | {name} if name == "heavy-gate" and "--" in rest_argv[:len(rest_argv) - len(command)] else under
             for text in strings:
                 self._text(text, cwd, inner_under, gated, depth + 1)
             if name not in STDIN_PASSES:
