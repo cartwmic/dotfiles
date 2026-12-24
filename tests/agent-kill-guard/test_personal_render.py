@@ -105,8 +105,6 @@ class PersonalRender(unittest.TestCase):
             '    """ISSUE_OPEN, from gh_surface\'s verdict: an issue made by `gh issue create`, a REST POST on `issues` or the graphql `createIssue` has to go through `issue-open`. It waits until',
         '    checks the title and the body for private details."""':
             '    the coordinator checkout holds the claims command; the refusals of the table (an issue\'s text, `gh issue delete`) do not wait, since they name no tool to install."""',
-        '    "Run the job with `run-and-wake -- <cmd>` and end your turn: the end of the job wakes you."':
-            '    "Run the job with `run-and-wake -- <cmd>`: builders wait for it as run-and-wake says, and other seats end their turn."',
         '    if ctx.profile not in GATE_PROFILES:':
             '    if ctx.profile not in GATE_PROFILES or not _issue_open_armed(ctx):',
     }
@@ -217,7 +215,7 @@ class PersonalRender(unittest.TestCase):
                     self.assertIsNone(bash_rules.refusal(text, ctx(**kw)))
 
             active = [rule for rule in bash_rules.RULES if rule not in (bash_rules.shartifacts_link_rule, bash_rules.live_git_rule)]
-            self.assertEqual(len(active), 17)
+            self.assertEqual(len(active), 16)
             self.assertEqual(refused_by, {rule.__name__.replace("_rule", "") for rule in active})
             self.assertNotIn("ledger", (bash_rules.__doc__ or "").lower())
 
