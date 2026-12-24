@@ -131,6 +131,7 @@ class Nights(Case):
         self.assertEqual((self.asked, [line["result"] for line in lines]), ([("agent-host", NEW)], ["failed"]))   # accepted is no success, and it is sent once
         self.assertEqual(len(self.told), 1)
         self.assertIn("stopped at agent-host: %s is not there after 30 minutes" % NEW, self.told[0])
+        self.assertEqual(self.slept, [15] * 120)   # the 30 minutes
         self.assertFalse((self.job.LOGS / "t3-nightly.unsent").exists())
 
     def test_a_message_that_cannot_be_sent_never_holds_up_an_update(self):
