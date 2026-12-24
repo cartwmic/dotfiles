@@ -67,7 +67,8 @@ def shell_names(harness, tool, args):
     if harness == "antigravity":  # a server T3 hands to the session, that server's wrapper tool, and a server from the settings file
         return [("mcp_t3-code_" + tool, args)] + [call for form in (args, json.dumps(args)) for call in (
             ("mcp_t3-code_tool_call", {"name": tool, "arguments": form}), ("call_mcp_tool", {"ServerName": "t3-code", "ToolName": tool, "Arguments": form}),
-            ("call_mcp_tool", {"ServerName": "t3-code", "ToolName": "tool_call", "Arguments": {"name": tool, "arguments": form}}))]
+            ("call_mcp_tool", {"ServerName": "t3-code", "ToolName": "tool_call", "Arguments": {"name": tool, "arguments": form}}),
+            ("call_mcp_tool", {"ServerName": "t3-code", "ToolName": "tool_call", "Arguments": json.dumps({"name": tool, "arguments": form})}))]
     return [("mcp__%s__%s" % ("t3_code" if harness == "codex" else "t3-code", tool), args)]
 
 
@@ -157,8 +158,11 @@ class Gate(unittest.TestCase):
         if harness == "antigravity":
             self.assertEqual(done.returncode, 0, done.stderr)
             answer = json.loads(done.stdout)
-            self.assertIn(answer.get("decision"), (None, "deny"))
-            return answer.get("reason")
+            if not answer:
+                return None
+            self.assertEqual((set(answer), answer["decision"]), ({"decision", "reason"}, "deny"))
+            self.assertTrue(answer["reason"].strip())
+            return answer["reason"]
         if harness == "cursor" and done.returncode == 0:
             answer = json.loads(done.stdout)
             self.assertEqual(answer["permission"], "deny")
@@ -256,6 +260,10 @@ class Broken(Gate):
                     self.assertIn(reason, refusal)
                 for tool, args in NO_TEXT:
                     self.assertEqual(set(self.call(harness, tool, args, **env)), {None})
+        # A message to a thread that only talks about such a tool.
+        for call in (("mcp_t3-code_t3_thread_send", {"message": "Use pull_request_create with the existing body"}),
+                     ("mcp_t3-code_tool_call", {"name": "t3_thread_send", "arguments": json.dumps({"message": "Use pull_request_create with the existing body"})})):
+            self.assertIsNone(self.run_hook("antigravity", *call, **env))
 
     def test_a_missing_checker(self):
         self.checker.unlink()
