@@ -202,7 +202,7 @@ schedules:
     schedule: "Mondays to Saturdays 00:45 (America/Los_Angeles)"
     enabled: true
     hosts: [homelab-steward]
-    approved_by: "michael (2026-12-24: \"every night a few at a time is fine\", and that the homelab steward is allowed to fix things)"
+    approved_by: "michael (2026-12-24: 'every night a few at a time is fine')"
     approved_at: "2026-12-24"
     notes: "Nightly app updates, a scheduled task in the homelab-steward pod's own T3 (a model runs): at most two home apps a night, a fresh backup first, tried like a person would, back to the old state when a check fails. Way back: disable the task in that T3, or run scripts/homelab-steward/watch-only.sh in cartwmic-homelab-v2. Source: docs/app-updates.md there."
   budget-steward-daily-pass:
