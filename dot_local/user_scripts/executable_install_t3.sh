@@ -28,7 +28,7 @@ if [ "${1:-}" = --container ]; then
   named=$(exact "$(sed -n "2s|^exec '\{0,1\}$base/runtime/versions/\(.*\)/t3'\{0,1\} \"\$@\"\$|\1|p" "$command" 2>/dev/null)")
   version=$(exact "$([ ! -f "$note" ] || jq -rs '.[0].activeVersion | strings' "$note")")
   version=${version:-$named}
-  # What T3 answers is read, not only its exit code: sh runs an empty file without an error. `--version` answers without T3's libraries; `serve --help` loads them and starts nothing.
+  # What T3 answers is read, not only its exit code: sh runs an empty file without an error. `--version` answers without T3's libraries; `serve --help` loads some of them and starts nothing. A lost file it does not load: docs/container-mode.md, "T3 does not start".
   if [ -n "$version" ]; then
     folder=$base/runtime/versions/$version
     if [ "$(cat "$folder/.install-complete" 2>/dev/null) $("$folder/t3" --version 2>/dev/null)" = "$version t3 v$version" ] && "$folder/t3" serve --help >/dev/null 2>&1; then

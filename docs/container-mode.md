@@ -79,13 +79,17 @@ No T3 version is written in this repo. A pod starts with the T3 that last opened
 `05_container_tools.sh` runs `install_t3.sh --container`:
 
 1. The version is the one in the note. A machine whose note gives none (the stewards have no note yet) takes the version its own `~/.local/bin/t3` runs.
-2. There is a version: when its folder is complete, its T3 starts (`t3 serve --help` loads its libraries) and the `t3` command runs it, it does nothing and needs no network. Otherwise it runs T3's own installer for exactly that version; the installer points the `t3` command at a good folder and downloads only a missing or damaged one. This is what happens after a move to a computer with the other processor type, where the start clears the installed programs and keeps the note and the chats, and after an unclean stop that cut the folder short.
+2. There is a version: when its folder is complete, its T3 starts (`t3 serve --help` loads some of its libraries) and the `t3` command runs it, it does nothing and needs no network. Otherwise it runs T3's own installer for exactly that version; the installer points the `t3` command at a good folder and downloads only a missing or damaged one. This is what happens after a move to a computer with the other processor type, where the start clears the installed programs and keeps the note and the chats, and after an unclean stop that cut the folder short.
 3. There is none: when `t3 --version` answers, it does nothing. Otherwise, when there are chats (`~/.t3/userdata/statev2.sqlite` or `state.sqlite`), it stops, and the pod does not start. An older T3 may not open the chats, so it never guesses. The message says what to write into the note.
 4. Nothing is there: it installs the newest stable T3.
 
 A download that fails stops the start; no other version is tried. T3's installer checks each download against the checksum list its makers publish beside it. This repo keeps no checksum of its own, so a change to both the download and that list would not be noticed. Script 05 runs when its text changes, after a failed run, and after a move to the other processor type, not at every start.
 
-What it did is in the output of the apply, which the image's start script keeps on the volume (`~/.local/state/agent-host/chezmoi-*.log`); `t3-supervise.jsonl` beside it has one line per start with the version. A `refused` line there, or a start that stops with `T3 not installed`, is the sign that something is wrong. Undo: revert the commit and `dotfiles-apply`. `tests/t3-pin` runs the script through each case.
+What it did is in the output of the apply, which the image's start script keeps on the volume (`~/.local/state/agent-host/chezmoi-*.log`); `t3-supervise.jsonl` beside it has one line per start with the version. A `refused` line there, or a start that stops with `T3 not installed`, is the sign that something is wrong.
+
+**T3 does not start on a pod, and its log says `Cannot find module` or `Failed to load`:** a library file was lost in an unclean stop, and script 05 does not notice every such file. The container starts again by itself; while its apply runs, run in it `rm ~/.t3/runtime/versions/<activeVersion>/.install-complete && ~/.local/user_scripts/install_t3.sh --container`. It downloads the same version again and does not touch the chats. Do not delete the pod: that is how files get lost.
+
+Undo: revert the commit and `dotfiles-apply`. `tests/t3-pin` runs the script through each case.
 
 Two machines that are linked may run different T3 versions. A link works while the protocol number of both is the same: 66 calls between four builds, both ways, on 2026-12-24, and none failed. T3 can still answer "The linked environment's answer did not match this version". It checks the answer after the other machine has done the call, so look at the thread there and do not send again.
 
