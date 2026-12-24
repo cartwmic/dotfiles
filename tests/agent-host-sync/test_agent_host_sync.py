@@ -68,9 +68,9 @@ eval "exec ${last##* -- }"
 }
 # The dotfiles' script for Codex in short: when it fails it leaves a file whose content is part of its own text, so it is due again (tests/container-mode runs the real one).
 CODEX_SCRIPT = """#!/bin/sh
-# %s {{ $marker := joinPath (toString .chezmoi.destDir) "not-ready" }}{{ if stat $marker }}{{ include $marker }}{{ end }}
+# %s {{ $marker := joinPath (toString .chezmoi.destDir) "last-failure" }}{{ if stat $marker }}{{ include $marker }}{{ end }}
 echo x >> "$HOME/codex-tries"
-if [ -e "$HOME/no-trust" ]; then date +%%N > "$HOME/not-ready"; else rm -f "$HOME/not-ready" "$HOME/codex-untrusted"; fi
+if [ -e "$HOME/no-trust" ]; then date +%%N > "$HOME/last-failure"; else rm -f "$HOME/codex-untrusted"; fi
 """
 # The dotfiles' script for T3's settings: the window is part of the program's entry, idleCompaction is not.
 SETTINGS_SCRIPT = """#!/usr/bin/env python3
@@ -437,6 +437,7 @@ class Following(World):
         self.assertEqual(self.compare()[1]["different"], ["trust of the Codex hooks"])
         (self.there / "no-trust").unlink()
         self.assertEqual((self.follow()["codex"], tried(), self.compare()[0]), ("trusted", 4, 0))
+        self.assertEqual((self.follow()["codex"], tried()), ("trusted", 4))   # it went well, so it is not due again
 
     def test_a_path_taken_here_while_a_run_is_at_work_arrives_too_however_that_run_ends(self):
         for ending, outcome in (("", "followed"), ("down", "skipped"), ("late", "failed")):

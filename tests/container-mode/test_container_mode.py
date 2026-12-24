@@ -206,16 +206,16 @@ class AgentHost(Scratch):
 
     def test_a_codex_that_is_not_ready_is_loud_stops_nothing_and_is_tried_again_by_every_apply_until_it_is(self):
         home, apply, due = self.codex_home()
-        marker = home / ".local/state/agent-ops/codex-not-ready"
+        failure = home / ".local/state/agent-ops/codex-last-failure"
         for broken in ("no-codex", "no-trust"):
             (home / broken).touch()
             for _ in range(2):   # as the pod's start does
                 done = apply()
-                self.assertEqual((done.returncode, "[container_codex_hook_trust] ERROR" in done.stdout, marker.exists(), due()), (0, True, True, True), done.stdout + done.stderr)
+                self.assertEqual((done.returncode, "[container_codex_hook_trust] ERROR" in done.stdout, failure.exists(), due()), (0, True, True, True), done.stdout + done.stderr)
             (home / broken).unlink()
         self.assertEqual((home / "mise-ran").read_text(), "install codex\n" * 4)
-        self.assertEqual((apply().returncode, marker.exists(), due()), (0, False, True))   # the time is gone from the script's text, so it is due once more
-        self.assertEqual((apply().returncode, marker.exists(), due()), (0, False, False))
+        done = apply()
+        self.assertEqual((done.returncode, "ERROR" in done.stdout, due()), (0, False, False), done.stdout + done.stderr)   # it went well, so it is not due once more
 
     def test_the_codex_script_runs_again_when_anything_in_its_hooks_changes_and_has_a_limit(self):
         script, hooks = (self.chezmoi("execute-template", (ROOT / name).read_text()).stdout for name in ("run_onchange_after_96_container_codex_hook_trust.sh.tmpl", "dot_codex/modify_hooks.json.tmpl"))
@@ -225,7 +225,7 @@ class AgentHost(Scratch):
         (home / "hangs").touch()
         self.assertEqual(script.count("timeout -k 5 120 "), 1)
         done = subprocess.run(["sh", "-c", script.replace("timeout -k 5 120 ", "timeout -k 5 1 ")], capture_output=True, text=True, env={"HOME": str(home), "PATH": os.environ["PATH"]}, timeout=30)
-        self.assertEqual((done.returncode, (home / ".local/state/agent-ops/codex-not-ready").exists()), (0, True), done.stdout + done.stderr)
+        self.assertEqual((done.returncode, (home / ".local/state/agent-ops/codex-last-failure").exists()), (0, True), done.stdout + done.stderr)
 
 
 class FirstApplyHasNoNode(unittest.TestCase):
