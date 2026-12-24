@@ -68,6 +68,9 @@ class SetupScriptsRecordTest(unittest.TestCase):
         (self.root / "state.boltdb").unlink(missing_ok=True)  # a failed first apply writes none
         return before, self.apply()
 
+    def test_the_example_config_has_the_same_setting(self):
+        self.assertIn(SETTING.group(1), (REPO / "example.chezmoi.yaml").read_text())
+
     def test_the_real_mise_install_script_that_fails_leaves_its_name_and_reason(self):
         shutil.copy(REPO / "run_once_after_00_install_mise.sh", self.src)
         self.script("run_after_99_later.sh", "#!/bin/sh\necho later\n")

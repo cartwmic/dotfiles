@@ -138,3 +138,12 @@ hooks:
   read-source-state:
     pre:
       command: ".local/share/chezmoi/.install-password-manager.sh"
+
+# Each set-up script that fails leaves its name and last lines in ~/.local/state/mise-bootstrap/steps.jsonl (scripts/setup-step.sh). The same setting as in the README.
+interpreters:
+  sh:
+    command: sh
+    args:
+      - -c
+      - 's="$CHEZMOI_SOURCE_DIR/scripts/setup-step.sh"; [ ! -r "$s" ] || exec sh "$s" --script "$@"; exec "$@"'
+      - sh

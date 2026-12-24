@@ -25,6 +25,7 @@ without_secrets() {
     -e 's/([Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]["'\'']?[[:space:]]*[:=]).*/\1 [redacted]/' \
     -e 's/([Bb][Ee][Aa][Rr][Ee][Rr][[:space:]]+)[A-Za-z0-9._~+\/=-]+/\1[redacted]/g' \
     -e 's/([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^\/@[:space:]]+@/\1[redacted]@/g' \
+    -e 's/[^\/@:[:space:]]+:[^\/@[:space:]]+@/[redacted]@/g' \
     -e 's/(https?:\/\/[^?[:space:]]*\?)[^[:space:]]*/\1[redacted]/g' \
     -e "s/(${name}[\"']?[[:space:]]*[:=][[:space:]]*)$value/\1[redacted]/g" \
     -e "s/(--${name}[[:space:]]+)$value/\1[redacted]/g" \

@@ -117,6 +117,7 @@ class SetupRecordTest(unittest.TestCase):
             "plainvalue-of-the-token": "remote said plainvalue-of-the-token is bad",
             "gh" + "p_" + "a1B2" * 9: "bad credential gh" + "p_" + "a1B2" * 9,
             "proxyuser:proxypass@10.0.0.1:3128": "curl: (5) Could not resolve proxy: proxyuser:proxypass@10.0.0.1:3128",
+            "curlrcpass": "curl: (5) Unsupported proxy: someone:curlrcpass@10.0.0.2:99999",
             "hunter2hunter2": "DB_PASSWORD=hunter2hunter2",
             "two words": 'password: "two words"',
             "flagvalue99": "curl --token flagvalue99 x",
