@@ -1,6 +1,6 @@
 # The nightly update of T3 and the agent programs
 
-Every night at 13:30 UTC, `t3-nightly` has T3 update itself to its newest nightly build on the listed machines, one after the other, and then updates the agent programs there (Claude, Codex, Antigravity, Cursor, Pi). It uses no model. T3 on this computer, the personal desktop, restarts on nights with a new build, after the agent host and the stewards. One script here does it for all machines: `~/.local/share/agent-harness/t3-nightly/t3_nightly.py`. T3 cannot install its own updates unattended yet. When it can, this job goes away.
+Every night at 03:05 local time, `t3-nightly` has T3 update itself to its newest nightly build on the listed machines, one after the other, and then updates the agent programs there (Claude, Codex, Antigravity, Cursor, Pi). It uses no model. T3 on this computer, the personal desktop, restarts on nights with a new build, after the agent host and the stewards. One script here does it for all machines: `~/.local/share/agent-harness/t3-nightly/t3_nightly.py`. T3 cannot install its own updates unattended yet. When it can, this job goes away.
 
 For each machine:
 

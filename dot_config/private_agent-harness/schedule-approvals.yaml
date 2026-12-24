@@ -159,7 +159,7 @@ schedules:
     notes: "Ten-minute look at the files of the safety checks (check-files.timer; hooks/check_files_watch.py; no model call). `enabled: false` stops the timer at the next apply."
   t3-nightly:
     kind: systemd-user-timer
-    schedule: "daily 13:30 UTC"
+    schedule: "daily 03:05 (America/Los_Angeles)"
     enabled: true
     hosts: [omarchy]
     approved_by: michael
@@ -197,6 +197,14 @@ schedules:
     approved_by: "michael (Syncthing plan, cartwmic-homelab-v2 issue #881)"
     approved_at: "2026-12-06"
     notes: "Watch CronJob in namespace seedbox-watch (cartwmic-homelab-v2 k8s/seedbox-watch): Syncthing link down over 1h, folder errors and missing .stfolder on both sides, completed downloads unimported over 7 days; posts to Alertmanager. One step changes something: an e-book that Readarr imported in the last 48 hours under another title than the one asked for is moved to the asked title, through Readarr, when the title is clear, and a book which that import had replaced is put back from the recycle folder; it deletes nothing (approved by Michael on 2026-12-24). No model call."
+  homelab-steward-nightly-updates:
+    kind: t3-task
+    schedule: "Mondays to Saturdays 00:45 (America/Los_Angeles)"
+    enabled: true
+    hosts: [homelab-steward]
+    approved_by: "michael (2026-12-24: 'every night a few at a time is fine')"
+    approved_at: "2026-12-24"
+    notes: "Nightly app updates, a scheduled task in the homelab-steward pod's own T3 (a model runs): at most two home apps a night, a fresh backup first, tried like a person would, back to the old state when a check fails. Way back: disable the task in that T3, or run scripts/homelab-steward/watch-only.sh in cartwmic-homelab-v2. Source: docs/app-updates.md there."
   budget-steward-daily-pass:
     kind: t3-task
     schedule: "daily 06:00 (America/Los_Angeles)"

@@ -278,10 +278,10 @@ class World:
         """Whether this night began at the hour of the timer; asked once a night. systemd starts the job at once when an install moves the hour to one that has passed today:
         then the timer's file is newer than its hour. An hour is allowed for a computer that was asleep."""
         timer = run("systemctl", "--user", "show", "--property=TimersCalendar", "--value", "t3-nightly.timer").stdout
-        hour = re.search(r"OnCalendar=\*-\*-\* (\d\d):(\d\d):\d\d( UTC)? ;", timer)
+        hour = re.search(r"OnCalendar=\*-\*-\* (\d\d):(\d\d):\d\d ;", timer)
         if not hour:
-            raise Failed("the checks could not run, because the timer names no daily hour")
-        began = (time.gmtime if hour[3] else time.localtime)(self.began)
+            raise Failed("the checks could not run, because the timer names no daily hour in local time")
+        began = time.localtime(self.began)
         late = (began.tm_hour * 60 + began.tm_min - int(hour[1]) * 60 - int(hour[2])) % 1440
         return late < 60 and (HOME / ".config/systemd/user/t3-nightly.timer").stat().st_mtime < self.began // 60 * 60 - late * 60
 
