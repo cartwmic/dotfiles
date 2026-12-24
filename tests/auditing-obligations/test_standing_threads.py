@@ -155,6 +155,16 @@ class OwnerSide(unittest.TestCase):
         self.settled(0)
         self.assertEqual(self.words(1), ["in plain words please", "here is the list"])
 
+    def test_an_answer_is_read_when_the_notice_lands_in_a_run_that_an_agent_started(self):
+        self.owner(1, "sort the list", run="r-1")
+        self.agent(2, "is the build done?", run="r-2")
+        self.answer(3, "yes, it is", run="r-2")
+        self.notice(4, "r-2", "r-1")
+        self.answer(5, "here is the list", run="r-2")
+        self.notice(6, "r-3", "r-2")
+        self.answer(7, "and its summary", run="r-3")
+        self.assertEqual(self.words(), ["sort the list", "here is the list", "and its summary"])
+
     def test_a_notice_that_names_no_run_is_not_counted_when_an_agent_wrote_after_the_owner(self):
         self.owner(1, "sort the list", run="r-1")
         self.agent(2, "please watch the build", run="r-2")
