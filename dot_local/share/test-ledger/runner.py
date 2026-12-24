@@ -64,6 +64,7 @@ def git(cwd, *args):
 def fetch_commit(clone, remote, sha, pr=None):
     """Fetch main and the commit into `clone` (checked out at sha). With pr, the commit must be the PR's head now, or the head moved (exit 3)."""
     git(clone, "init", "-q")
+    git(clone, "config", "remote.origin.url", remote)   # kgate reads from it whose code this is; without it the suites run as unknown code (docs/kgate.md, "Any repository")
     git(clone, "fetch", "-q", remote, "refs/heads/main")
     main = git(clone, "rev-parse", "FETCH_HEAD")
     if pr is not None:
