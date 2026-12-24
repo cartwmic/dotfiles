@@ -81,10 +81,10 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/codex-merge/` | apply_harness_config.sh codex keeps what the Codex app wrote inside the harness markers. |
 | `tests/comment-sync/` | PR comment reader and acknowledgment, artifact gate adapters and hook migration. |
 | `tests/computer-use-seat/` | The work computer's settings and MCP file for its Computer use seat. |
-| `tests/check-files/` | Which file a command, a script or an edit writes, moves or deletes (`hooks/check_files.py`), and two kinds of script judged in all five apps: a speed test that only names a check runs, one that overwrites a check is refused. The ten-minute look at the files of the safety checks, with a stand-in `t3` and `systemctl`. |
 | `tests/t3-nightly/` | The nightly update of T3 and the agent programs (docs/t3-nightly.md): the order of the machines, the stop at the first failure, the two checks, and the requests themselves against a stand-in T3, also as the desktop app of the work computer. No test reaches a real T3. |
 | `tests/config-show/` | `config-show`: parses each config format and masks every value; nothing from the file leaks into an error. |
 | `tests/container-mode/` | Container mode (the agent host pod): which paths and tools are in the pod. |
+| `tests/check-files-retired/` | The retired lock on the files of the safety checks and its ten-minute timer: an apply takes their files off and leaves the logs, and a script stops the timer before its units go. |
 | `tests/coordinator-helper-gate/` | Render dot_pi/private_agent/extensions/coordinator-helper-gate/config.json.tmpl for both desktop profiles with the real chezmoi. |
 | `tests/coordinator-pull-main/` | The daily pull of the work coordinator checkout. |
 | `tests/cost-reports-retired/` | The retired `session-cost` command, timer and Monday token audit: a real apply takes their files off the desktop and the agent host and leaves the collected data, a script stops the timer before its units go, and no other file names them. |

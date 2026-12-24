@@ -143,7 +143,7 @@ drift. The second step below does send one. It is installed only on personal Lin
 the timer starts the first run.
 
 **Second step.** While the agent host follows this computer (`agentHostSync.follow`), the same service then runs `agent-host-sync compare` ([agent-host-sync.md](./agent-host-sync.md)), also after a
-drift. When the two differ, or the agent host could not be read, it sends one message to the Coordinator thread, the way the check-files job does. Exit 1 or 2 of either step fails the
+drift. When the two differ, or the agent host could not be read, it sends one message to the Coordinator thread. Exit 1 or 2 of either step fails the
 unit. The comparison takes at most a minute and has its own log.
 
 **Way back.** Set `enabled: false` on the `main-audit` row and run `dotfiles-apply` (the loader stops

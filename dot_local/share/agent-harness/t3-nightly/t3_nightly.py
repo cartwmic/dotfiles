@@ -310,7 +310,7 @@ class World:
 
     def tell(self, text):
         """Why T3 did not take it, or None. One try."""
-        return borrow("agent-harness/hooks/check_files_watch.py", "send")(HOME, text)
+        return borrow("agent-harness/tell_coordinator.py", "send")(HOME, text)
 
     def patience(self):
         return TELL_S

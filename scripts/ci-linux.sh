@@ -539,7 +539,6 @@ python3 scripts/ci-par.py \
   tests/t3-workflows \
   tests/main-audit \
   tests/agent-host-sync \
-  tests/check-files \
   tests/t3-nightly \
   tests/check-proof-shape \
   tests/rustdesk \
@@ -584,6 +583,7 @@ python3 scripts/ci-par.py \
   tests/ci-main-status-any-repo \
   tests/t3-pin \
   tests/cost-reports-retired \
+  tests/check-files-retired \
   tests/mac-backup \
   tests/agents-register \
   tests/designing-the-smallest-version \

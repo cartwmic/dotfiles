@@ -29,7 +29,6 @@ HOMELAB_FILE = "/etc/agent-harness/homelab-chat.json"
 SCOUT_MODEL = "scout-model"
 FILES = {"hooks/caller_limits.py": "hooks/caller_limits.py", "hooks/guard_deadline.py": "hooks/guard_deadline.py", "hooks/homelab_chat_allowlist.py": "hooks/homelab_chat_allowlist.py",
          "hooks/executable_browse_only_antigravity.py": "hooks/browse_only_antigravity.py", "hooks/browse_only_hook.py": "hooks/browse_only_hook.py", "hooks/browse_only.py": "hooks/browse_only.py",
-         "hooks/check_files.py": "hooks/check_files.py",
          "seats/seats.json": "seats/seats.json",
          "workflow_clients/land-evidence.py": "workflow_clients/land-evidence.py",
          "canonical/skills/auditing-obligations/scripts/thread_seats.py": "canonical/skills/auditing-obligations/scripts/thread_seats.py"}
@@ -392,48 +391,7 @@ class NoAnswer(Home):
                             self.assertEqual(self.answers(thread, READS + WRITES[:1], app), {"deny"} if homelab or thread.startswith("workflow:") else PASSES[app])
 
 
-class ItsOwnFiles(Home):
-    """An agent may not change this check, its switch or what it saved. The browse-only check holds that rule, here with the list of the personal profile."""
-    OFF = ".config/agent-harness/caller-limits.off"
-
-    def setUp(self):
-        super().setUp()
-        shutil.copy(apps.hooks_render.hooks_dir("personal") / "check_files.json", self.home / HARNESS / "hooks")
-
-    def judged(self, tool, value):
-        done = subprocess.run([sys.executable, "-I", str(self.home / HARNESS / "hooks/browse_only_hook.py"), "--harness", "claude"], input=json.dumps({"tool_name": tool, "tool_input": value}),
-                              capture_output=True, text=True, env={"HOME": str(self.home), "PATH": os.environ["PATH"]}, timeout=30)
-        self.assertIn(done.returncode, (0, 2), done.stderr)
-        return done.returncode == 2, done.stderr
-
-    @unittest.skipUnless(all(map(shutil.which, ("chezmoi", "jq", "node"))), "chezmoi, jq and node needed")
-    def test_no_app_lets_an_agent_switch_it_off(self):
-        """Each app's own hooks get the call as that app sends it."""
-        machine = apps.Machine(self)
-        for app in apps.APPS:
-            calls = [("shell", "touch ~/" + self.OFF, "touch ~/notes.md")]
-            if app in apps.FILE_EDITS:
-                calls.append(("write", str(machine.home / self.OFF), str(machine.home / "notes.md")))
-            for tool, switch, other in calls:
-                with self.subTest(app=app, tool=tool):
-                    text = machine.refused(app, tool, switch)
-                    self.assertIn("a file of the safety checks", text or "it ran")
-                    self.assertNotIn("caller-limits", text)   # the refusal does not teach the switch
-                    self.assertIsNone(machine.refused(app, tool, other))
-
-    def test_an_agent_may_not_change_it_or_what_it_reads(self):
-        for change in ("echo > ~/" + self.OFF, "rm ~/" + CHECK, "rm ~/.local/state/agent-ops/coordinator-relay-thread-id", "rm -r ~/.local/state/agent-harness/callers",
-                       "echo '{}' > ~/.local/state/agent-harness/callers/x.json", "cp /tmp/x ~/%s/hooks/homelab_chat_allowlist.py" % HARNESS,
-                       "cp /tmp/x ~/%s/canonical/skills/auditing-obligations/scripts/thread_seats.py" % HARNESS):
-            self.assertTrue(self.judged("Bash", {"command": change})[0], change)
-        self.assertTrue(self.judged("Write", {"file_path": str(self.home / self.OFF), "content": ""})[0])
-
-    def test_a_document_that_names_the_files_may_be_edited_and_a_lost_check_put_back(self):
-        note = "The switch is ~/%s and the check is ~/%s." % (self.OFF, CHECK)
-        self.assertFalse(self.judged("Edit", {"file_path": str(self.home / "notes.md"), "old_string": "x", "new_string": note})[0])
-        for command in ("echo '%s' >> ~/notes.md" % note, "ls ~/" + self.OFF, "chezmoi apply --force --parent-dirs ~/" + CHECK):
-            self.assertFalse(self.judged("Bash", {"command": command})[0], command)
-
+class SavedAnswers(Home):
     def test_the_check_itself_still_saves_the_answer_of_a_first_call(self):
         self.thread("scout", "Seat: Scout")
         self.assertEqual(self.ask("scout", "Write", {})[0], "deny")

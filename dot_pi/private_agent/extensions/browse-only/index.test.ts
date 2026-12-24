@@ -14,15 +14,13 @@ import extension, { guard, payload, refuse } from "./index.ts";
 const HOOKS = join(dirname(fileURLToPath(import.meta.url)), "../../../../dot_local/share/agent-harness/hooks");
 const INSTALLED = mkdtempSync(join(tmpdir(), "browse-only-hooks-"));
 const REAL = join(INSTALLED, "browse_only_hook.py");
-for (const name of ["browse_only_hook.py", "check_files.py"]) copyFileSync(join(HOOKS, name), join(INSTALLED, name));
+copyFileSync(join(HOOKS, "browse_only_hook.py"), REAL);
 writeFileSync(join(INSTALLED, "browse_only.py"), execFileSync("chezmoi", ["--source", mkdtempSync(join(tmpdir(), "browse-only-source-")), "execute-template", "--override-data", '{"profile": "personal"}'],
 	{ input: readFileSync(join(HOOKS, "browse_only.py.tmpl"), "utf8"), encoding: "utf8" }));
 
 test("Pi tool calls map to the payload the shared core's rule table speaks", () => {
 	assert.deepEqual(payload("bash", { command: "open -a 'Google Chrome'" }), { tool_name: "Bash", tool_input: { command: "open -a 'Google Chrome'" } });
 	assert.deepEqual(payload("powershell", { command: "curl 127.0.0.1:9333/json" }), { tool_name: "Bash", tool_input: { command: "curl 127.0.0.1:9333/json" } });
-	assert.deepEqual(payload("write", { path: "/tmp/x", content: "hi" }), { tool_name: "Write", tool_input: { file_path: "/tmp/x" } });
-	assert.deepEqual(payload("edit", { path: "/tmp/x", edits: [] }), { tool_name: "Edit", tool_input: { file_path: "/tmp/x" } });
 	assert.deepEqual(payload("read", { path: "/tmp/x" }), { tool_name: "Read", tool_input: { file_path: "/tmp/x" } });
 	assert.deepEqual(payload("mcp__t3-code__preview_open", { url: "http://x" }), { tool_name: "mcp__t3-code__preview_open", tool_input: { url: "http://x" } });
 	assert.deepEqual(payload("mcp__browse__browse", { url: "http://x" }), { tool_name: "mcp__browse__browse", tool_input: { url: "http://x" } });
@@ -37,7 +35,7 @@ test("Pi's own browser tools reach the hook as a browser MCP server and the real
 });
 
 test("tools the guard does not cover, and malformed input, map to nothing", () => {
-	for (const [name, input] of [["grep", { pattern: "x" }], ["find", { pattern: "x" }], ["ls", { path: "/" }], ["web_search", { query: "x" }], ["web_fetch", { url: "http://x" }], ["bash", {}], ["write", {}]] as const)
+	for (const [name, input] of [["grep", { pattern: "x" }], ["find", { pattern: "x" }], ["ls", { path: "/" }], ["web_search", { query: "x" }], ["web_fetch", { url: "http://x" }], ["bash", {}], ["write", { path: "/tmp/x", content: "hi" }], ["edit", { path: "/tmp/x", edits: [] }]] as const)
 		assert.equal(payload(name, input), undefined, name);
 	assert.equal(payload("bash", undefined), undefined);
 });

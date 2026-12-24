@@ -299,12 +299,12 @@ def differences(here, there):
 
 
 def tell(row):
-    """One message to the Coordinator thread, sent as the check-files job sends its own. Returns why it could not be sent, or None."""
-    spec = importlib.util.spec_from_file_location("check_files_watch", os.path.join(HOME, ".local/share/agent-harness/hooks/check_files_watch.py"))
-    watch = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(watch)
+    """One message to the Coordinator thread. Returns why it could not be sent, or None."""
+    spec = importlib.util.spec_from_file_location("tell_coordinator", os.path.join(HOME, ".local/share/agent-harness/tell_coordinator.py"))
+    teller = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(teller)
     what = "could not compare them: %s" % row["error"] if row["equal"] is None else "these differ: %s" % ", ".join(row["different"])
-    return watch.send(Path(HOME), "The nightly comparison of %s and the agent host: %s. Look again with `agent-host-sync compare` (docs/agent-host-sync.md in the dotfiles)." % (os.uname().nodename, what))
+    return teller.send(Path(HOME), "The nightly comparison of %s and the agent host: %s. Look again with `agent-host-sync compare` (docs/agent-host-sync.md in the dotfiles)." % (os.uname().nodename, what))
 
 
 def compare(telling):

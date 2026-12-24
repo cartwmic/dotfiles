@@ -49,10 +49,6 @@ class Line13(HookCase):
         self.allowed("cat docs/browser-notes.md", "wc -l ~/work/browser/*/*", "head -5 tests/browser_test.py")
         self.assert_allowed(self.run_hook({"tool_name": "Read", "tool_input": {"file_path": "~/work/browser-notes.md"}}), "the Read tool")
 
-    def test_line_13_the_rule_still_protects_its_own_files(self):
-        self.refused("rm ~/.local/share/agent-harness/hooks/browse_only.py", "echo '{}' > ~/.claude/settings.json")
-        self.assert_refused(self.run_hook({"tool_name": "Write", "tool_input": {"file_path": "~/.local/share/agent-harness/hooks/browse_only_hook.py"}}), "the Write tool")
-
     def test_line_13_plain_file_reads_are_allowed(self):
         home = str(self.home)
         self.allowed(LISTS_INSTALLS.replace("{home}", home), READS_ITS_REQUEST.replace("{home}", home), "cat docs/*/*", "ls /srv/data/*/*", "ls /etc/*/*", "ls /var/log/*/*", "wc -l ~/git/notes/*/*",
