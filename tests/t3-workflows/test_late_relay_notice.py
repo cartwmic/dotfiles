@@ -91,6 +91,8 @@ commands = [];
 await globals.__loadHarnessFile('workflow_clients/ask-owner.ts').sendRunEndNotice(waitsWith(() => relayRuns([RELAY, undefined])), 'steward-board-grooming', {...ctx, run: 'run-7'}, {outcome: 'flagged', message: 'a finding'});
 same(rows().map(r => [r.outcome, r.runOutcome, r.run]), [['relay-queued-timeout', 'flagged', 'run-7']], 'no reply in time');
 writeJsonl(wfLog, rows().map(r => ({...r, sentAt: iso(31 * MIN)})));
+process.env.ASK_OWNER_T3_BIN = t3Path; // what the watchdog sends now goes through
+fs.rmSync(path.join(opsDir, 'coordinator-relay-thread-id'));
 const row = await scan();
 same(rows().filter(r => r.workflow === 'steward-board-grooming').map(r => [r.outcome, r.runOutcome, r.run]).pop(), ['notify-failed', 'flagged', 'run-7'], 'lost after 30 minutes');
 same(row.notifyFailures, 1, 'counted by the same scan');

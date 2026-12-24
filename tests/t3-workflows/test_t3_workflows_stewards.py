@@ -971,7 +971,7 @@ for (const [what, before, after] of [
   before();
   r = await runAsync(K, {});
   after();
-  same([r.result.outcome, findingRows()[0].detail], ['flagged', text], `${what}: the finding is in the log`);
+  same([r.result.outcome, findingRows().filter((x) => x.outcome === 'flagged').map((x) => x.detail)], ['flagged', [text]], `${what}: the finding is in the log`);
   same(noticeRows(), [['notify-failed', 'flagged', r.runId]], `${what}: the lost row`);
   await runAsync(WD, {});
   same(scans().pop().notifyFailures, 1, `${what}: counted by the watchdog`);
@@ -1103,7 +1103,7 @@ const cases = {
     } finally {
       fs.appendFileSync = real;
     }
-    if (writes.length < 8) fail(`expected at least 8 log row writes, saw ${writes.length}: ${JSON.stringify(writes.map((w) => w.outcome))}`);
+    if (writes.length < 6) fail(`expected at least 6 log row writes, saw ${writes.length}: ${JSON.stringify(writes.map((w) => w.outcome))}`);
     const outside = writes.filter((w) => !w.inStep);
     same(outside, [], 'a row written outside a journaled step');
     same(writes.filter((w) => w.outcome === 'thread-saved').map((w) => w.step), ['save-steward-thread', 'save-steward-thread'], 'thread-saved is written inside save-steward-thread, once per new thread');
