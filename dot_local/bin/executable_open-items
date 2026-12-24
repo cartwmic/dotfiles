@@ -18,7 +18,7 @@
 
     open-items --measures --baseline [--days N] [--json]
         Adds the old figure from workflows.jsonl (ask-owner rows of the last N days, default 8). Asks pair first-in, first-out by (run, ask). An ask is closed by
-        an ask-answered row, or by a run-end row (run-end-notified, notify-failed, notify-skipped or relay-queued-timeout that carries runOutcome; a later row the
+        an ask-answered or ask-timeout row, or by a run-end row (run-end-notified, notify-failed, notify-skipped or relay-queued-timeout that carries runOutcome; a later row the
         watchdog wrote about the same notice, loggedBy "watchdog", closes nothing). A still-open ask is ended only when
         T3's status reads show a run whose title is "<workflow> <run>" that started before the ask (a PR-URL run has no name in its title, so only its run-end row closes it).
 
@@ -495,9 +495,9 @@ def ended_by_t3(row, ts, ended_rows):
 
 
 def baseline_measure(table, now, days, ended_rows, ended_failed, path):
-    """The old figure, read from workflows.jsonl (ask-owner rows in the last `days` days). Asks pair first-in, first-out by (run, ask): an ask-answered closes one; a
+    """The old figure, read from workflows.jsonl (ask-owner rows in the last `days` days). Asks pair first-in, first-out by (run, ask): an ask-answered or an ask-timeout closes one; a
     run-end row with runOutcome closes every ask of its run. An ask still open is one T3 does not report ended. A read failure keeps it open (flagged), never closes it.
-    Asks closed by a run end, or by T3's ended status, are reported apart as ended without answer."""
+    Asks closed by an ask-timeout, a run end or T3's ended status are reported apart as ended without answer."""
     cutoff = now - days * 86400
     rows, unmapped = [], 0
     try:
@@ -520,11 +520,14 @@ def baseline_measure(table, now, days, ended_rows, ended_failed, path):
         outcome, run = row.get("outcome"), row.get("run")
         if outcome == "ask-notified":
             pending.setdefault((run, row.get("ask")), []).append((ts, row))
-        elif outcome == "ask-answered":
+        elif outcome in ("ask-answered", "ask-timeout"):
             queue = pending.get((run, row.get("ask")))
             if queue:
-                queue.pop(0)
-                answered += 1
+                asked = queue.pop(0)
+                if outcome == "ask-answered":
+                    answered += 1
+                else:
+                    ended_log.append(asked)
                 if not queue:
                     del pending[(run, row.get("ask"))]
         elif outcome in RUN_END and "runOutcome" in row and row.get("loggedBy") != "watchdog":  # the watchdog settles a notice of an earlier end; a newer run can have the same name

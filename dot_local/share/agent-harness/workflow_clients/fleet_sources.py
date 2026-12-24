@@ -28,7 +28,7 @@ ROUTINE_OUTCOMES = frozenset({
     "skipped", "skipped-concurrent", "skipped-disabled", "skipped-interval", "skipped-transient", "skipped-weekday",
     # Found, and followed by a row of its own, an open card or a message to the Coordinator.
     "candidates", "info-logged", "judged", "seen", "told", "suppressed", "carded",
-    "ask-notified", "ask-answered", "open-carded", "warned",
+    "ask-notified", "ask-answered", "ask-timeout", "open-carded", "warned",
     # Over, delivered or saved.
     "cleared", "left", "open-cleared", "sent", "delivered", "run-end-notified", "relay-confirmed", "thread-saved",
     # The watchdog wrote these until 24 December 2026, one for nearly every message. They stay here until those rows are older than a check-in looks back.
