@@ -820,23 +820,29 @@ def gradle_languages(cwd, root, found, sent=None):
     wrapper, top = nearest(cwd, root, "gradlew"), nearest(cwd, root, "gradlew", "settings.gradle", "settings.gradle.kts") or nearest(cwd, root, mark)
     version = re.search(r"gradle-(\d+)\.(\d+)", project_text(os.path.join(wrapper, "gradle/wrapper/gradle-wrapper.properties"), root, sent)) if wrapper else None
     version = tuple(map(int, version.groups())) if version else (99, 0)   # no wrapper: the newest
-    named, other, values = {}, None, []   # Java versions, a file that names one in other words, and the numbers those words may stand for
+    named, calls, values = {}, [], {}   # {Java: file that names it}, the calls that use a name instead, and what the project's files say that names stand for
+    plain = lambda words: re.sub(r"[^a-z0-9]", "", words.lower())
     for base, folders, names in os.walk(top):
         folders[:] = sorted(d for d in folders if d not in ("node_modules", "build") and not d.startswith("."))
         for name in sorted(names):
             if not name.endswith((".gradle", ".gradle.kts", ".versions.toml")) and name not in ("gradle-daemon-jvm.properties", "gradle.properties"):
                 continue
             text = project_text(os.path.join(base, name), root, sent)
-            values += [(int(java), name) for java in re.findall(r"(?i)\b[\w.-]*(?:java|jdk|jvm|toolchain)[\w.-]*[ \t]*=[ \t]*[\"']?(?:1\.)?(\d\d?)[\"']?\s*$", text, re.M)]
+            for key, java in re.findall(r"^[ \t]*(?:[\w.]+[ \t]+)*([\w.-]+)[ \t]*(?::[ \t]*\w+[ \t]*)?=[ \t]*[\"']?(?:1\.)?(\d\d?)[\"']?[ \t]*$", text, re.M):
+                values.setdefault(plain(key), (int(java), name))
             for words in re.findall(r"(?:JavaLanguageVersion\.of|jvmToolchain)\(([^\n]*)|^toolchainVersion=(.*)", text, re.M):
                 java = re.match(r"\s*[\"']?(\d+)", "".join(words))
                 if java:
                     named.setdefault(int(java[1]), name)
                 elif not re.match(r"\s*\{?\s*$", "".join(words)):
-                    other = other or name
-    for java, name in values if other else []:   # kept in a variable, the version catalog or gradle.properties
-        if java >= 8:
-            named.setdefault(java, name)
+                    calls.append((plain("".join(words)), name))
+    other = None   # a file with a call whose name stands for nothing that is known
+    for words, name in calls:
+        keys = [key for key in values if key in words]   # libs.versions.java.get().toInt(): java
+        if keys:
+            named.setdefault(*values[max(keys, key=len)])
+        else:
+            other = other or name
     runs = [java for java, least in GRADLE_RUNS_ON if version >= least and (java >= 17 or version < (9, 0))]
     first = next((java for java in runs if java in named), next((java for java in runs if java <= 21), 21))
     maker = lambda java: ("temurin-%d" if java in (8, 11) or java >= 16 else "zulu-%d") % java   # Temurin has no 9, 10 and 12 to 15
@@ -846,7 +852,7 @@ def gradle_languages(cwd, root, found, sent=None):
         rest = [java for java in javas if java[1] != maven[1]]
         found = [f for f in found if f != maven]
         javas = javas + [maven] * (maven[1] not in [java[1] for java in javas]) if len(nearest(cwd, root, mark)) > len(nearest(cwd, root, "pom.xml")) else [maven] + rest
-    return javas + found + ([] if wrapper or maven else [("gradle", "latest", mark)]) + ([("java", None, other)] if other and not any(java >= 8 for java, _ in values) else [])
+    return javas + found + ([] if wrapper or maven else [("gradle", "latest", mark)]) + ([("java", None, other)] if other else [])
 
 
 def node_wish(cwd, root, sent=None):
@@ -2684,7 +2690,6 @@ def cluster_setup(argv):
 
 
 class Job:
-    plan = []         # what was decided before the job, for its first line
     typed_in = None   # the folder where the command was typed, when kgate went to another one
 
     def __init__(self, opts):
@@ -2907,7 +2912,6 @@ class Job:
             said.append("unknown repository (its origin address is missing or not under your own name): internet only, empty home and cache, no secrets")
         if self.fetches:
             said.insert(1, "fetches " + ", ".join(self.fetches))
-        said = self.plan + said
         if said:
             self.note("; ".join(said))
 
@@ -3905,29 +3909,16 @@ def js_plan(path, files, name, root):
     """The same for JavaScript and TypeScript. The name is matched as text, not as a pattern."""
     runners = sorted({js_runner(f, root) or "" for f in files})
     if "" in runners:
-        file = next(f for f in files if not js_runner(f, root))
-        home = nearest(os.path.dirname(file), root, "package.json")
-        own = home and re.search(r'"test"\s*:', project_text(os.path.join(home, "package.json"), root))
-        raise Refused("%s imports none of vitest, node:test and bun:test: run it with its own command, `%s`" % (os.path.relpath(file), to_type(home, ["sh", "-c", "npm install && npm test"]) if own else "run-and-wake -- kgate -- CMD"))
+        raise Refused("%s imports none of vitest, node:test and bun:test: run it with its own command, `run-and-wake -- kgate -- CMD`" % os.path.relpath(next(f for f in files if not js_runner(f, root))))
     if len(runners) > 1:
         raise Refused("%s has tests for %s: type one file at a time" % (os.path.relpath(path), " and ".join(runners)))
-    cwd = nearest(path if os.path.isdir(path) else os.path.dirname(path), root, "package.json")
-    if not cwd:   # a folder above the project, or above several
-        homes = sorted({nearest(os.path.dirname(f), root, "package.json") or root for f in files})
-        if len(homes) > 1:
-            raise Refused("%s has the JavaScript tests of several projects: %s" % (os.path.relpath(path), ", ".join("`kgate test %s`" % shlex.quote(os.path.relpath(home)) for home in homes)))
-        cwd = homes[0]
-        path = path if os.path.isfile(path) else cwd
+    cwd = nearest(path if os.path.isdir(path) else os.path.dirname(path), root, "package.json") or root
     text = re.sub(r"[\\^$.*+?()\[\]{}|/]", r"\\\g<0>", name)
     if runners == ["node:test"]:
         types = ["--experimental-strip-types"] if any(re.search(r"\.[cm]?tsx?$", f) for f in files) else []
         return cwd, ["node", *types, "--test", *(["--test-name-pattern", text] if name else []), *(os.path.relpath(f, cwd) for f in files)], bool(name), None
     run = ["npx", "vitest", "run"] if runners == ["vitest"] else ["bun", "test"]
     return cwd, run + ["./" + os.path.relpath(path, cwd) if run[0] == "bun" else os.path.relpath(path, cwd)] + (["-t", text] if name else []), bool(name), None
-
-
-def to_type(at, words):
-    return ("" if at == os.getcwd() else "cd %s && " % shlex.quote(os.path.relpath(at))) + "run-and-wake -- kgate -- " + shlex.join(words)
 
 
 def test_plan(args):
@@ -3948,92 +3939,29 @@ def test_plan(args):
         python, js = test_files(path, PY_TEST), test_files(path, JS_TEST)
         if name:
             raise Refused("a test name needs its file: type `kgate test FILE NAME`")
+        if python and js:
+            raise Refused("%s has Python and JavaScript tests: type one file at a time, or `run-and-wake -- kgate -- python3 -m unittest discover -s %s` for its Python tests" % (asked, shlex.quote(os.path.relpath(path, root or os.getcwd()))))
     else:
         python, js = ([path] if pattern.fullmatch(os.path.basename(path)) else [] for pattern in (PY_TEST, JS_TEST))
-    others = other_tests(path, root) if STANDARD and root and (folder == path or not python + js) else []
-    if not python and not js and not others:
-        raise Refused("%s has no test file (test_*.py, *_test.py, *.test.ts and the like): for any other command type `run-and-wake -- kgate -- CMD`" % asked)
-    if others and name:
-        raise Refused("a test name is for Python and JavaScript: `kgate test %s` runs %s" % (shlex.quote(asked), shlex.join(others[0][2])))
-    plans, each = [], []
-    for language, plan, files in (("Python", python_plan, python), ("JavaScript", js_plan, js)):
-        try:
-            if files:
-                cwd, cmd, one, note = plan(path, files, name, root or folder)
-                plans.append((language, cwd, with_packages(cwd, cmd), note))
-        except Refused as e:
-            if not others and not (python and js):
-                raise
-            each.append("%s: %s" % (language, e))
-    plans += others
-    if each or len(plans) > 1:   # one job cannot run them all, and a pass of some is no pass of the folder
-        each += ["%s: `%s`%s" % (language, to_type(at, words), " (%s)" % note if note else "") for language, at, words, note in plans]
-        raise Refused("%s has the tests of more than one project: type a command for each. %s" % (asked, "; ".join(each)))
-    if others:   # the job fetches the language
-        _, cwd, cmd, note = others[0]
-        return cwd, cmd, False, note, True
+    if not python and not js:
+        raise Refused("%s has no test file (test_*.py, *_test.py, *.test.ts and the like): for any other command type `%s`" % (asked, other_tests(path, root) if STANDARD and root else "run-and-wake -- kgate -- CMD"))
+    cwd, cmd, one, note = (python_plan if python else js_plan)(path, python or js, name, root or folder)
     if STANDARD and root:   # every repository has settings then, and strange code does not run on this computer
         return cwd, cmd, one and own_repository(root), note, True
     return cwd, cmd, one, note, bool(root) and os.path.exists(os.path.join(root, "kgate.toml"))
 
 
-OTHER_TESTS = (   # (language, a source file, a file with tests, what is in it, [(the project's own files, the usual command)])
-    ("Go", r"\.go$", r"_test\.go$", "", [(("go.mod",), ["go", "test"])]),
-    ("Rust", r"\.rs$", r"\.rs$", r"#\[(\w+::)*\w*test|^\s*//[/!]\s*```", [(("Cargo.toml",), ["cargo", "test"])]),
-    ("Java", r"\.(java|kt|groovy|scala)$", r"/(src/\w*[tT]est|test)/.*\.(java|kt|groovy|scala)$|(Test|Tests|IT|Spec)\.(java|kt|groovy|scala)$", "", [(("pom.xml",), ["mvn", "test"]), (GRADLE_FILES, ["gradle", "test"])]),
-    ("Ruby", r"\.rb$", r"/(test_\w*|\w*_test|\w*_spec)\.rb$", "", [(("Gemfile",), ["sh", "-c", "bundle install && bundle exec rake test"])]))   # a job starts with no gems
-
-
-def project_of(folder, root, kinds):
-    """(folder of the project that `folder` is in, its files, its command), or None. A part of a Gradle build belongs to the folder of the wrapper or the settings."""
-    at = nearest(folder, root, *(mark for marks, _ in kinds for mark in marks))
-    if not at:
-        return None
-    marks, cmd = next((marks, cmd) for marks, cmd in kinds if any(os.path.exists(os.path.join(at, mark)) for mark in marks))
-    if marks is GRADLE_FILES:
-        wrapper = nearest(at, root, "gradlew")
-        return (wrapper, marks, ["./gradlew", "test"]) if wrapper else (nearest(at, root, "settings.gradle", "settings.gradle.kts") or at, marks, cmd)
-    return at, marks, cmd
-
-
-def covered(at, marks, top, root):
-    """Do the tests of the project in `top` include those of the one in `at`, a folder below it? Go's never do; cargo's and Maven's do when the upper file names its parts."""
-    if "go.mod" in marks or "Gemfile" in marks or not any(os.path.exists(os.path.join(top, mark)) for mark in marks):
-        return False
-    if marks is GRADLE_FILES:   # a part without settings or wrapper of its own was already taken for the upper project
-        return False
-    text, part = project_text(os.path.join(top, marks[0]), root), os.path.relpath(at, top)
-    left_out = re.search(r"^exclude\s*=\s*\[([^\]]*)\]", text, re.M)
-    return ("[workspace" in text or "<module>" in text) and not (left_out and re.search(r"[\"']%s/?[\"']" % re.escape(part), left_out[1]))
-
-
-def with_packages(cwd, cmd):
-    """`cmd` for the cluster, which gets no ignored file, so no node_modules: the packages of a JavaScript test are installed first."""
-    return ["sh", "-c", "npm ci && " + shlex.join(cmd)] if cmd[0] in ("npx", "node", "bun") and os.path.exists(os.path.join(cwd, "package-lock.json")) else cmd
-
-
 def other_tests(path, root):
-    """[(language, folder of the project, usual command, what it leaves out)] for the tests in other languages of a file's folder, or of a folder and all below it."""
-    whole, found = os.path.isdir(path), []
-    folder = path if whole else os.path.dirname(path)
-    for language, source, tests, inside, kinds in OTHER_TESTS:
-        files = [f for f in test_files(path, re.compile(".*" + source)) if re.search(tests, f) and re.search(inside, project_text(f, root), re.M)] if whole else [path] if re.search(source, path) else []
-        if language == "Go":   # what Go itself passes over
-            files = [f for f in files if not whole or not re.search(r"/(testdata|vendor|_[^/]*)/", os.path.relpath(f, os.path.dirname(folder)))]
-        here = project_of(folder, root, kinds) if files else None
-        below = {p[0]: p for p in (project_of(at, folder, kinds) for at in sorted({os.path.dirname(f) for f in files})) if p and not (here and p[0] == here[0])}
-        tops = [here] if here else []
-        for at in sorted(below):   # an upper folder comes before those in it
-            if not any(at.startswith(top[0] + "/") and covered(at, below[at][1], top[0], root) for top in tops):
-                tops.append(below[at])
-        run, rest = ([here], tops[1:]) if here else (tops, [])
-        for at, _, words in run:
-            if language == "Go":
-                words = words + [("./" + os.path.relpath(folder if here else at, at) + ("/..." if whole else "")).replace("/./", "/")]
-            if language == "Ruby" and os.path.isdir(os.path.join(at, "spec")) and not os.path.isdir(os.path.join(at, "test")):
-                words = ["sh", "-c", "bundle install && bundle exec rspec"]
-            found.append((language, at, words, "not run, name them to run them: " + ", ".join(os.path.relpath(p[0]) for p in rest) if rest else None))
-    return found
+    """What to type for tests in another language, of a file's folder or of a folder and all below it: the usual command, in the folder that holds the project's own file. The job fetches the language."""
+    folder = path if os.path.isdir(path) else os.path.dirname(path)
+    for names, cmd in ((("go.mod",), "go test %s"), (("Cargo.toml",), "cargo test"), (("pom.xml",), "mvn test"), (("gradlew",), "./gradlew test"), (("settings.gradle", "settings.gradle.kts"), "gradle test"),
+                       (("build.gradle", "build.gradle.kts"), "gradle test"), (("Gemfile",), "sh -c 'bundle install && bundle exec rake test'")):   # a job starts with no gems
+        at = nearest(folder, root, *names)
+        if at:
+            package = "./" + os.path.relpath(folder, at) + ("/..." if folder == path else "")
+            cmd = cmd.replace("%s", shlex.quote(package.replace("/./", "/")))
+            return ("" if at == os.getcwd() else "cd %s && " % shlex.quote(os.path.relpath(at))) + "run-and-wake -- kgate -- " + cmd
+    return "run-and-wake -- kgate -- CMD"
 
 
 def plain(text):
@@ -4053,21 +3981,18 @@ def skipped_tests(text):
 
 
 def no_test_ran(text):
-    """Did node, vitest, go or cargo run no test at all? Both exit 0 when a name matches nothing (node counts the file itself as one that passed); unittest and pytest exit 5."""
+    """Did node or vitest run no test at all? Both exit 0 when a name matches nothing (node counts the file itself as one that passed); unittest and pytest exit 5."""
     text = plain(text)
-    go, rust = re.findall(r"^(ok|FAIL|\?) *\t\S+\t", text, re.M), re.findall(r"^running (\d+) tests?$", text, re.M)
-    if go or rust:   # both exit 0 when there is no test
-        return set(go) <= {"?"} and not any(map(int, rust))
     node, vitest = re.findall(r"^(?:#|\u2139) tests (\d+)$", text, re.M), re.findall(r"^ *Tests  +(.*)\(\d+\)$", text, re.M)
     if node:
         return len(re.findall(r"^(?:\u2714|ok \d+ -) \S+\.[cm]?[jt]sx?(?: \(.*\))?$", text, re.M)) >= int(node[-1])
     return bool(vitest) and not re.search("passed|failed", vitest[-1])
 
 
-def test_line(where, code, text, whole=None):
-    """The last line of a test that ran to its end. `text`: the end of its output, `whole`: all of it, when that was kept."""
+def test_line(where, code, text):
+    """The last line of a test that ran to its end."""
     skipped = skipped_tests(text)
-    return "ran %s, exit %d, %s%s" % (where, code, "skips unknown" if skipped is None else "%d skipped" % skipped, ". NO TEST RAN: check the name" if no_test_ran(whole or text) else "")
+    return "ran %s, exit %d, %s%s" % (where, code, "skips unknown" if skipped is None else "%d skipped" % skipped, ". NO TEST RAN: check the name" if no_test_ran(text) else "")
 
 
 def below(pid, pairs):
@@ -4219,12 +4144,13 @@ def test_main(args):
     rec = {"cwd": cwd, "cmd": shlex.join(cmd)}
     TestJob.typed_in = os.getcwd()
     os.chdir(cwd)
-    away = ["--", *with_packages(cwd, cmd)]
-    if settings and not one:
-        TestJob.plan = ["on the cluster, in %s: %s" % (cwd, rec["cmd"])] + ([note] if note else [])   # the job's first line
-        return None, away
     if note:
         say(note)
+    # the cluster gets no ignored file, so no node_modules: the test's own packages are installed there first
+    away = ["--", "sh", "-c", "npm ci && " + shlex.join(cmd)] if cmd[0] in ("npx", "node", "bun") and os.path.exists("package-lock.json") else ["--", *cmd]
+    if settings and not one:
+        say("on the cluster, in %s: %s" % (cwd, rec["cmd"]))
+        return None, away
     say("here, in %s: %s" % (cwd, rec["cmd"]))
     held, tail = [], [b""]
 
@@ -4299,11 +4225,10 @@ class TestJob(Job):
                 self.console = False
 
     def finish(self, code, reason):
-        whole = read_text(self.logpath)
-        text = whole[-TEST_TAIL:]
+        text = read_text(self.logpath)[-TEST_TAIL:]
         self.rec.update(test=self.ask, skipped=None if reason else skipped_tests(text))
         super().finish(code, reason)
-        self.note(no_result(reason, self.given, self.lost, self.ran_here) if reason else test_line("on the cluster", code, text, whole), head="")   # no "kgate: ": the last line starts with NEVER RAN, NO RESULT or ran
+        self.note(no_result(reason, self.given, self.lost, self.ran_here) if reason else test_line("on the cluster", code, text), head="")   # no "kgate: ": the last line starts with NEVER RAN, NO RESULT or ran
 
 
 AGENTS_SLICE = "/sys/fs/cgroup/user.slice/user-%d.slice/user@%d.service/app.slice/app-t3code.slice"   # the group every agent session of this computer is in

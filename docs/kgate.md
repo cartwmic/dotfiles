@@ -49,8 +49,7 @@ Which runner:
 2. Python runs with pytest when a `pytest.ini`, a `conftest.py` or a `pyproject.toml` with a `[tool.pytest` table is in its folder or above it, or the file imports pytest (through `uv run` when a `uv.lock` is beside those settings). Otherwise it runs with unittest.
 3. JavaScript runs with the runner the file imports: vitest, `node:test` or `bun:test`. With no such import, it is vitest when the nearest `package.json` names it.
 4. It runs from the folder of those pytest settings or of that `package.json`, otherwise from the repo root. The first line prints the folder and the command.
-5. Go, Rust, Java and Ruby tests run with the project's usual command, on the cluster (see "Any repository").
-6. Anything else is refused with exit 64 and one line that says what to type: a folder with tests for two runners, a file that does not exist, a flag.
+5. Anything else is refused with exit 64 and one line that says what to type: a folder with tests for two runners, a file that does not exist, a flag.
 
 Where it runs:
 
@@ -100,7 +99,7 @@ On the personal profile `kgate` takes any git repository. Two questions decide w
 
   `--with java@17` (may be repeated) adds a language or takes the place of what a file names. It works with any image on the homelab. A command such as `gradle` whose language no file names is refused at once, with the `--with` that fetches it. mise reads none of the project's own settings.
   A failed fetch ends the job as 69 before its command, and the message has the command to type next.
-  `kgate test` runs Go, Rust, Java and Ruby tests too, all on the cluster and without a test name (a folder with the tests of more than one language is refused, with a command for each; projects below that the command leaves out are named in the first line): `go test` for the file's folder or the folder and all below it, else the project's usual command (`cargo test`, `mvn test`, `./gradlew test` or `gradle test`, `bundle install && bundle exec rake test`, or `rspec` when there is only a `spec` folder).
+  `kgate test` refuses a Go, Rust, Java or Ruby test and names the usual command for it, in the folder of the project's own file.
 - **No job carries a login to the cluster**, ours or unknown.
 - **The way back** is one setting: `anyRepository = false` under `[kgate]` in `.chezmoidata.toml`, then apply. `kgate` then refuses a repository without a `kgate.toml`, and asks nobody whose it is.
 
