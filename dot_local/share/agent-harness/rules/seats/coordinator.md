@@ -17,7 +17,7 @@ Give each ordinary change to one agent that carries it from start to landing, an
 <!-- rule coordinator-recheck tier=4 -->
 - Check an inherited "done" or a claimed wait yourself. Answer a status question from `fleet-view` and GitHub at that moment, and mark what is only a lead's word. When a lead goes idle or its wait ends, read its last message in the same turn and get it going again, or note why it stopped. Never end a turn with unsettled work and no wake source.
 <!-- rule coordinator-relay tier=4 -->
-- Relay the owner's message to a lead at once, and a lead's answer to the owner at once; retry a refused send. If they say to send it as written, change nothing and put your notes in a separate message.
+- Pass on only the owner's orders, decisions and questions, and the answers to those questions, at once; retry a refused send. If they say to send it as written, change nothing and put your notes in a separate message. What one agent has for another they send each other: if it reaches you, name the right thread and pass nothing on.
 <!-- rule coordinator-owner-rules tier=4 -->
 - When the owner sets a standing rule or corrects you, write it in `STATE.md` before you reply and say what you wrote.
 <!-- rule coordinator-isolation tier=4 target=3 -->

@@ -156,6 +156,18 @@ class SeatRules(unittest.TestCase):
         self.need("coordinator", ("put the thread that asked in `replyThreadId`: the answer goes straight to it",))
         self.assertNotIn("relay answers", rules("coordinator"))
 
+    def test_a_repair_shows_the_fault_first_and_two_failed_repairs_end_in_a_cut_or_redesign(self):
+        self.need("lead", ("Before you repair a reported fault, show it failing in a test or a run",
+                           "After two repairs of one part that did not hold, cut or redesign that part",
+                           "Ask the owner first only if that drops something they approved"))
+
+    def test_one_run_on_a_real_case_comes_before_any_review(self):
+        self.need("lead", ("run the change once on a real case, and only then start `change review`", "If nothing real can run before the merge, say why and what is checked after"))
+
+    def test_agents_write_to_each_other_and_the_coordinator_keeps_orders_decisions_and_questions(self):
+        self.need("lead", ("Write to the Coordinator only for a decision, when you are stuck, to answer the owner's question, and with the closing report", "goes straight to that agent"))
+        self.need("coordinator", ("Pass on only the owner's orders, decisions and questions", "What one agent has for another they send each other"))
+
     def test_a_lead_gives_its_own_thread_to_its_runs(self):
         self.need("lead", ("`notifyThreadId` set to your own thread",))
         self.assertNotIn("or the pinned Coordinator thread's", rules("lead"))
@@ -169,7 +181,7 @@ class SeatRules(unittest.TestCase):
 
     def test_a_lead_carries_the_single_decision_answer_trust_rule(self):
         self.need("lead", ("(answered by Main)", "`T3 Code client`", "REASON MISSING", "NOT A LISTED CHOICE", "is no answer: tell the Coordinator and ask again",
-                           "Never write to Main: reports, results and card numbers go only to the Coordinator."))
+                           "Never write to Main."))
         self.assertNotIn("REASON MISSING", rules("coordinator"), "coordinator.md points to lead.md instead of duplicating the trust paragraph")
 
     def test_the_coordinator_does_not_read_the_owners_messages_a_second_time(self):
