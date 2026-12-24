@@ -353,15 +353,26 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual(self.run_script("transition", "WORK-2", "--state", "In Progress", *HAS).returncode, 2, "the text belongs to Done only")
 
     def records(self, closed=(), **requests):
-        """What `change intent`, the owner's card and `change closeout` leave: each request with its item and the answer on its card ("" when it is still open)."""
+        """What `change intent`, the owner's card, `land` and `change closeout` leave: each request with its item and the answer on its card ("" when it is still open, None without a card), and
+        for a request that was sent to be merged how that went."""
         state = Path(self.tmp.name) / "state"
         intents = state / "coordinator/intents"
         intents.mkdir(parents=True, exist_ok=True)
         rows = []
-        for request, (item, choice) in requests.items():
+        landed = []
+        for number, (request, (item, choice, *merge)) in enumerate(requests.items()):
             (intents / (request + ".json")).write_text(json.dumps({"repo": "owner/app", "plane": "Plane: " + item}))
+            if merge:
+                run = {"action": "land", "stage": "merge", "run": "land-%d" % number, "repo": "owner/app"}
+                pin = {"pr": number, "head": "c%d" % number, "plane": item}
+                landed += [{**run, "outcome": "sending", "pins": [pin, {"pr": 99, "head": "c99", "plane": "none"}]}, {**run, "step": "merge", "outcome": merge[0]}]
+                review = state / ("coordinator/reviews/owner-app-%d" % number)
+                review.mkdir(parents=True, exist_ok=True)
+                (review / "1.json").write_text("".join(json.dumps({"type": "round", "head": head, "intent": intent}) + "\n" for head, intent in (("old", "replaced"), (pin["head"], request))))
+            if choice is None:
+                continue
             rows.append({"workflow": "decision", "stage": "decision", "key": "land-intent-" + request, "outcome": "answered" if choice else "opened", **({"choice": choice} if choice else {})})
-        for name, lines in (("agent-ops/workflows.jsonl", rows), ("agent-harness/agent-reports.jsonl", [{"run": request, "stage": "closeout"} for request in closed])):
+        for name, lines in (("agent-ops/workflows.jsonl", rows), ("coordinator/actions.jsonl", landed), ("agent-harness/agent-reports.jsonl", [{"run": request, "stage": "closeout"} for request in closed])):
             (state / name).parent.mkdir(parents=True, exist_ok=True)
             (state / name).write_text("half a li\n" + "".join(json.dumps(line) + "\n" for line in lines))
         return {"XDG_STATE_HOME": str(state)}
@@ -378,6 +389,16 @@ class PlaneItemTests(unittest.TestCase):
         self.assertIn("unbuilt", self.rows()[-1]["error"], "the log names the request")
         self.assertEqual(self.run_script("transition", "WORK-2", "--state", "Done", *HAS, **env).returncode, 0, "another item is not held")
         env = self.records(closed=["built", "unbuilt"], **requests)
+        self.assertEqual(self.run_script("transition", "WORK-1", "--state", "Done", *HAS, **env).returncode, 0)
+
+    def test_done_is_refused_while_a_merged_request_without_a_card_has_no_final_report(self):
+        """Work of the personal bar needs a stored request and no card of the owner, so only the merge says that it went through."""
+        requests = {"nocard": ("WORK-1", None, "ok"), "both": ("WORK-1", "approve", "ok"), "notmerged": ("WORK-1", None, "refused"), "elsewhere": ("WORK-3", None, "ok")}
+        env = self.records(**requests)
+        r = self.run_script("transition", "WORK-1", "--state", "Done", *HAS, **env)
+        self.assertEqual((r.returncode, self.state["patches"]), (1, []), r.stdout + r.stderr)
+        self.assertEqual([r.stderr.count("intents/%s.json" % name) for name in ("nocard", "both", "notmerged", "elsewhere", "replaced")], [1, 1, 0, 0, 0], r.stderr)
+        env = self.records(closed=["nocard", "both"], **requests)
         self.assertEqual(self.run_script("transition", "WORK-1", "--state", "Done", *HAS, **env).returncode, 0)
 
     def test_done_is_refused_while_a_part_of_a_finished_part_is_open(self):

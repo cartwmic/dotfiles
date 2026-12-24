@@ -16,8 +16,8 @@ succeeds. `--group` (started, unstarted, completed, cancelled, ...) is the fallb
 does it. `--parent` is the goal it belongs to, an item of the same project. It prints the new item's key.
 
 A merge finishes nothing: `land` comments on the item and leaves it In Progress. An item is done when the owner has what they asked for. So a move to a state of the group `completed` is refused
-(exit 1) while a part of it, at any depth, is not completed or cancelled; without `--owner-has`, one text on what the owner now has, checked against their words, which becomes a comment; and while an approved request of
-the item has no final report (`change closeout`). An approved request that was replaced later is closed by a closeout that says so. Cancelled needs none of this.
+(exit 1) while a part of it, at any depth, is not completed or cancelled; without `--owner-has`, one text on what the owner now has, checked against their words, which becomes a comment; and while an approved or merged
+request of the item has no final report (`change closeout`). An approved request that was replaced later is closed by a closeout that says so. Cancelled needs none of this.
 
 `show` prints one JSON object, `{"key", "state", "group", "parent", "children", "comments": [{"id", "created_at", "text"}]}`, the parent (or null) and each child as `{"key", "title", "state", "group"}`, comments oldest first and read page by page (`--no-comments` skips them;
 `text` is Plane's comment HTML with tags removed). Exit 0 read it, 3 the project or the item is not there, 1 Plane could not be read. `comment` adds one comment (HTML-escaped
@@ -236,14 +236,24 @@ def json_lines(path):
 
 
 def unreported(item_ref):
-    """(repository, request file) of each request that names this item, that the owner approved (the `decision` workflow's row for its card) and that has no final report. `change closeout`
-    closes a request with its line in the report log."""
+    """(repository, request file) of each request that names this item, that the owner approved or that was merged, and that has no final report. The `decision` workflow's row for its card says
+    that it was approved. Work of the personal bar has no card, so `land`'s log says what was merged: what it sent (`sending`: each pull request, its commit and its item) and that the merge went
+    through; the review record of that pull request names the request that was reviewed on that commit. `change closeout` closes a request with its line in the report log."""
     state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
     approved = {str(row.get("key")).removeprefix("land-intent-") for row in json_lines(state / "agent-ops/workflows.jsonl") if row.get("choice") == "approve"}
+    rows = [row for row in json_lines(state / "coordinator/actions.jsonl") if row.get("action") == "land" and row.get("stage") == "merge"]
+    landed = {row.get("run") for row in rows if row.get("step") == "merge" and row.get("outcome") == "ok"}
+    merged = set()
+    for row in rows:
+        for pin in row.get("pins") or [] if row.get("outcome") == "sending" and row.get("run") in landed else []:
+            if str(pin.get("plane")).upper() == item_ref.upper():
+                folder = state / "coordinator/reviews" / ("%s-%s" % (row["repo"].replace("/", "-"), pin["pr"]))
+                rounds = [entry for file in sorted(folder.glob("*.json"), key=lambda f: int(f.stem)) for entry in json_lines(file) if entry.get("type") == "round"]
+                merged.update([entry["intent"] for entry in rounds if entry.get("head") == pin["head"]][-1:])
     closed = {row.get("run") for row in json_lines(Path(os.environ.get("AGENT_HARNESS_REPORT_LOG") or state / "agent-harness/agent-reports.jsonl")) if row.get("stage") == "closeout"}
     found = []
     for file in sorted((state / "coordinator/intents").glob("*.json")):
-        if file.stem in approved - closed:
+        if file.stem in (approved | merged) - closed:
             request = json.loads(file.read_text(encoding="utf-8"))
             if request["plane"].upper() == "PLANE: " + item_ref.upper():
                 found.append((request["repo"], file))
@@ -258,7 +268,7 @@ def check_finished(item_ref, parts, owner_has):
                       "a part is open: %s" % ", ".join(c["key"] for c in still))
     owed = unreported(item_ref)
     if owed:
-        raise Failure("%s is not done, because an approved request of it has no final report. Run from a checkout of its repository, and if a later request replaced it, say so in the closeout: %s" % (
+        raise Failure("%s is not done, because an approved or merged request of it has no final report. Run from a checkout of its repository, and if a later request replaced it, say so in the closeout: %s" % (
             item_ref, "; ".join("change closeout %s (%s)" % (file, repo) for repo, file in owed)), "no final report: %s" % ", ".join(file.stem for _, file in owed))
     if not (owner_has or "").strip():
         raise Failure("%s is not done until you say what the owner now has. Read their words in the item, check them against what is there, and add --owner-has TEXT" % item_ref, "no --owner-has")

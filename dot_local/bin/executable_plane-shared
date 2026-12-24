@@ -253,7 +253,7 @@ def turn_on():
 
 
 def version():
-    return hashlib.sha256(b"".join(path.read_bytes() for path in (*sorted(SHARE.iterdir()), HOME / ".local/bin/plane-mcp"))).hexdigest() + "\n"
+    return hashlib.sha256(b"".join(path.read_bytes() for path in (*sorted(SHARE.iterdir()), HOME / ".local/bin/plane-mcp", HOME / ".local/share/plane-mcp/done_rule.py"))).hexdigest() + "\n"
 
 
 def is_current():
@@ -310,7 +310,7 @@ def measure():
     for cmdline in Path("/proc").glob("[0-9]*/cmdline"):
         with contextlib.suppress(OSError):
             words = cmdline.read_text(errors="replace").split("\0")
-            private += len(words) > 2 and words[1].endswith("/plane-mcp-server") and words[2] == "stdio"
+            private += len(words) > 2 and words[2].endswith("/plane-mcp/done_rule.py")
     shared = None
     if group := systemctl("show", "-p", "ControlGroup", "--value", SERVICE):
         folder = Path("/sys/fs/cgroup" + group)

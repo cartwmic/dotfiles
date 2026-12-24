@@ -69,9 +69,9 @@ runScenario(async () => {
   same(C.checkStateFile(f, NOW).reason, 'stale', 'a note not newer than before the update is stale');
   put('', NOW + 5000);
   same(C.checkStateFile(f, NOW).reason, 'empty', 'an empty note is empty');
-  put(Array.from({ length: 61 }, (_, i) => `line ${i + 1}`).join('\n') + '\n', NOW + 5000);
+  put('## Thread ids\n' + 'a line\n'.repeat(60), NOW + 5000);
   same(C.checkStateFile(f, NOW).reason, 'too-long', 'a note of 61 lines is too long');
-  put(Array.from({ length: 60 }, (_, i) => `line ${i + 1}`).join('\n') + '\n', NOW + 5000);
+  put('## Thread ids\n' + 'a line\n'.repeat(59), NOW + 5000);
   same([C.checkStateFile(f, NOW).ok, C.checkStateFile(f, NOW).lines], [true, 60], 'a note of exactly 60 lines passes');
   // open work: only four parts may stand in the note, and the reason names the others and the board
   const partsOf = (...parts) => ['# Coordinator State (rewritten)', 'Last daily look: 2026-12-24T17:00Z', ...parts.flatMap((part) => [`## ${part}`, '- a line'])].join('\n') + '\n';
@@ -80,15 +80,30 @@ runScenario(async () => {
   for (const part of ['Conversations in flight', 'In flight', 'Later', 'Held threads and work in flight']) {
     put(partsOf('Standing instructions', part), NOW + 5000);
     const got = C.checkStateFile(f, NOW);
-    same([got.reason, got.detail], ['open-work', `${part}: Open work does not belong in the note. Put it on the board with plane-item, in the owner's words.`], `a note with the part "${part}" is refused`);
+    same([got.reason, got.detail], ['open-work', `## ${part}: Open work does not belong in the note. Put it on the board with plane-item, in the owner's words.`], `a note with the part "${part}" is refused`);
   }
-  for (const line of ['# In flight', '### In flight', '**In flight**', '**In flight:**', '**In flight**:', 'In flight:']) {
-    put(partsOf('Standing instructions') + line + '\n- a promise\n', NOW + 5000);
+  // outside those parts only the title, blank lines and the daily look may stand, whatever the loose text looks like
+  const top = '# Coordinator State\n\nLast daily look: 2026-12-24T17:00Z\n';
+  const parts = '## Standing instructions\n- **Rule:** text\nTHREADS: one, two\n**Bold label**\nHe said:\n- so it goes\n';
+  put(top + parts, NOW + 5000);
+  same(C.checkStateFile(f, NOW).ok, true, 'text inside an allowed part is not judged');
+  for (const [note, named] of [
+    [top + 'Conversations in flight: change 3 waits\n' + parts, 'Conversations in flight: change 3 waits'],
+    [top + '**In flight:** change 3\n' + parts, '**In flight:** change 3'],
+    [top + 'Conversations in flight\n- change 3\n' + parts, 'Conversations in flight, - change 3'],
+    ['# Conversations in flight\n- change 3 waits\n' + parts, '- change 3 waits'],
+    [top + '# In flight\n' + parts, '# In flight'],
+    [top + parts + '# In flight\n- change 3\n', '# In flight'],
+    [top + parts + '### In flight\n- change 3\n', '### In flight'],
+    [top, 'none of the four parts'],
+    ['- change 3\n', '- change 3'],
+    [top + 'a\nb\nc\nd\n' + parts, 'a, b, c'],
+    [top + 'x'.repeat(200) + '\n' + parts, 'x'.repeat(60)],
+  ]) {
+    put(note, NOW + 5000);
     const got = C.checkStateFile(f, NOW);
-    same([got.reason, (got.detail || '').startsWith('In flight: Open work')], ['open-work', true], `"${line}" is refused as a part`);
+    same([got.reason, got.detail], ['open-work', `${named}: Open work does not belong in the note. Put it on the board with plane-item, in the owner's words.`], `refused: ${named}`);
   }
-  put(partsOf('Standing instructions') + '- **Rule:** text\n- He said:\n  so it goes:\n1. Do this:\nPlain text: more.\n**Bold** and text\n', NOW + 5000);
-  same(C.checkStateFile(f, NOW).ok, true, 'normal text is no heading');
   same([C.countLines(''), C.countLines('a\nb\n'), C.countLines('a\nb')], [0, 2, 2], 'lines are counted with or without the last newline');
 
   // the scratch bypass: a scratch thread and note only, real paths compared, fails closed on an unknown real thread
@@ -251,8 +266,8 @@ runScenario(async () => {
     return { outcome: r.result.outcome, calls: r.calls, rows: rows.filter((x) => x.action !== 'notice-check'), notices, note: text(statePath), saved: text(savedPath), reads, runId: r.runId, journal: script.journal };
   }
 
-  const LINES = (n) => Array.from({ length: n }, (_, i) => `line ${i + 1}`).join('\n') + '\n';
-  const NOTE = '# Coordinator State\n- Michael: standing rule\n- None.\n';
+  const LINES = (n) => '## Thread ids\n' + 'a line\n'.repeat(n - 1);
+  const NOTE = '# Coordinator State\n## Standing instructions\n- Michael: standing rule\n- None.\n';
   const names = (r) => r.calls.map((x) => x.name);
   const outcomes = (r) => r.rows.map((x) => x.outcome);
   // why a run stopped: the reason on its first skip row, else the outcome of its first row (a failure, a config failure, a disabled run, a clear)
@@ -272,7 +287,7 @@ runScenario(async () => {
   same(ok.calls[1].opts.model, { instanceId: seatModels.builder.instanceId, model: seatModels.builder.model, options: seatModels.builder.options }, 'a clear: the helper runs on the builder seat with its options (effort xhigh)');
   same(outcomes(ok), ['coordinator-cleared'], 'a clear: one row');
   const row = ok.rows[0];
-  same([row.lines, row.runCount, row.run, row.freshRunId, row.turnsSinceLastClear], [3, 3, ok.runId, 'run-3', null], 'a clear: the row carries lines, run count, run, fresh run and turns since the last clear (none yet)');
+  same([row.lines, row.runCount, row.run, row.freshRunId, row.turnsSinceLastClear], [4, 3, ok.runId, 'run-3', null], 'a clear: the row carries lines, run count, run, fresh run and turns since the last clear (none yet)');
   same(typeof row.duration_ms, 'number', 'a clear: the row carries duration_ms');
 
   // 2. the note checks: each skip names its reason, and no fresh send follows

@@ -9,7 +9,7 @@ Own one workstream in T3 Code from the owner's request to the closeout: delegate
 
 ## Standing Rules
 <!-- rule lead-closeout tier=4 target=3 -->
-- Keep every ask, idea and correction of the owner in view to the end. When the last PR for an intent is live, reread their own messages, run `change closeout <intent file>` and send its report up, including everything not done. A merge does not finish a Plane item: when the owner has what they asked for, run the command the closeout prints.
+- Keep every ask, idea and correction of the owner in view to the end. When the last PR for an intent is live, reread their own messages, run `change closeout <intent file>` and send its report up, including everything not done. A merge does not finish a Plane item: when the owner has what they asked for, run the command the closeout prints (`plane-item transition`; the Plane tool refuses Done).
 <!-- rule lead-examples tier=4 target=3 -->
 - Start each brief with the `examples` from `change brief`, and write a test for each one.
 <!-- rule lead-inventory tier=4 -->
