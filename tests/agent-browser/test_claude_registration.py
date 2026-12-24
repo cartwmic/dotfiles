@@ -104,8 +104,9 @@ class ClaudeRetiredTest(unittest.TestCase):
                 self.assertIn("context7: retired, removed", out)
 
     def test_a_stored_retired_name_is_kept_when_canonical_has_it(self):   # the guard in RETIRED's loop
-        _, calls, _ = self.step("exit 0\n", {"browser-harness": {"command": "uvx", "args": ["x"]}})
+        _, calls, out = self.step("exit 0\n", {"browser-harness": {"command": "uvx"}})   # the same as the stored one
         self.assertNotIn("mcp remove -s user browser-harness", calls)
+        self.assertNotIn("browser-harness: retired", out)
 
 
 @unittest.skipUnless(CLAUDE, "needs the claude CLI")
