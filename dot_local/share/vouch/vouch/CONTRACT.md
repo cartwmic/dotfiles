@@ -37,8 +37,8 @@ An omission or missing input belongs to the whole report and points to line 1.
 
 Start the `vouch` workflow with `name`, absolute `file`, `writer`, T3 project ID
 in `project`, and `bar` (`personal` or `shared`). Supply the request in `scope`,
-the evidence paths in `sources` and optional `instructions`, `projectPath` (root)
-and `notifyThreadId`. Both `scope` and `sources` must be non-empty. Legacy `contextPaths` adds one file per line to the declared sources. Project ID
+the evidence paths in `sources` and optional `instructions`, `projectPath` (root),
+`notifyThreadId` and `plan` (`true` for a plan or a design: its rounds do not count as those of a final page). Both `scope` and `sources` must be non-empty. Legacy `contextPaths` adds one file per line to the declared sources. Project ID
 syntax is checked locally. T3 resolves the project when starting a reader.
 
 A page fails only for something misleading: a false claim, or a hidden risk or
@@ -184,6 +184,6 @@ and `round` (0 when no review counted). They also go to `workflows.jsonl`.
 
 Change course if one misleading page passes, or if checks take more than 3 rounds
 on average over 10 pages. The workflow says so in the summary of a page that passes, from the `round`
-of the last ten workflow rows since 25 December 2026 that passed, this page included.
+of the last ten workflow rows since 25 December 2026 that passed, this page included. A run with `plan` is not counted.
 
 To undo, revert the merge with `git revert -m 1 MERGE_COMMIT`.
