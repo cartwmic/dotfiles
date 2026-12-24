@@ -67,7 +67,7 @@ MORE = [
     ("user name", "USER=pat"), ("user name", "user=root"), ("user name", "(host h, user agent, cwd c)"),
     ("session folder", "~/.claude/projects/-home-pat-demo"), ("session folder", "~/.local/share/coordinator/state"), ("session folder", "workstreams/some-sweep"),
     ("ledger or rule id", "rule 0a1b2c3d says no"), ("ledger or rule id", "see Ask #4321"), ("ledger or rule id", "Retro #12"),
-    ("email address or secret reference", "write to pat@corp.test"), ("email address or secret reference", "pat@203.0.113.7"), ("email address or secret reference", "pat@1.23.corp.test"), ("email address or secret reference", "op://vault/item"),
+    ("email address or secret reference", "write to pat@corp.test"), ("email address or secret reference", "pat@203.0.113.7"), ("email address or secret reference", "pat@1.23.corp.test"), ("email address or secret reference", "pat@1.23über.test"), ("email address or secret reference", "op://vault/item"),
     *(("email address or secret reference", text) for text in ("Co-authored-by: Codex <someone@openai.com>", "It wrote as noreply@openai.com.", "The example Co-authored-by: Codex <noreply@openai.com> is old.", "Co-authored-by: Codex <noreply@openai.com> and more", "Co-authored-by: Codex <noreply@openai.com.corp.test>", "x.noreply@openai.com", "noreply@openai.com.corp.test", "noreply@mail.openai.com")),
     # Made-up keys, put together here so that no scanner sees one in the repository.
     *(("key or token", key) for key in (
@@ -203,7 +203,7 @@ class PublicTextCheck(unittest.TestCase):
     def test_the_work_render_is_the_table_without_the_key_class_the_codex_address_and_versions(self):
         work, personal = (json.loads(public_text_table.render(profile))["classes"] for profile in ("axon-work-computer", "personal"))
         codex = r"(?!(?<=^co-authored-by: codex <)noreply@openai\.com>\s*$)"
-        version = r"(?!\d+(?:\.\d+){1,2}(?!\.?[\w-]))"
+        version = r"(?!\d+(?:\.\d+){1,2}(?!\.?(?:[\w-]|[^\x00-\x7f])))"
         for only in (codex, version):
             self.assertEqual(sum(only in row["pattern"] for row in personal), 1)
         self.assertEqual(work, [{**row, "pattern": row["pattern"].replace(codex, "").replace(version, "")} for row in personal if row["name"] != "key or token"])
