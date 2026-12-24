@@ -78,6 +78,23 @@ function closeout(record) {
   try { lock.exec("BEGIN EXCLUSIVE"); } catch { throw Error("Another closeout is running. Run this again when it ends"); }
   try { return fillOrClose(record, path.join(dir, record.sha256 + ".json")); } finally { lock.close(); }
 }
+/** The older requests of the same Plane item that this closeout answers too. Only requests approved before every request got its own closeout may be answered this way. */
+function covered(record, names) {
+  if (!Array.isArray(names)) throw Error('"covers" is a list of stored requests');
+  const answers = path.join(path.dirname(state), "agent-ops/workflows.jsonl");
+  const rows = names.length && fs.existsSync(answers) ? fs.readFileSync(answers, "utf8").split("\n") : [];
+  return [...new Set(names.map(name => path.basename(String(name), ".json")))].map(sha256 => {
+    const stored = path.join(state, "intents", sha256 + ".json");
+    if (!fs.existsSync(stored)) throw Error("covers: no stored request " + sha256);
+    if (JSON.parse(fs.readFileSync(stored, "utf8")).plane !== record.plane) throw Error("covers: " + sha256 + " is not a request of " + record.plane.slice("Plane: ".length));
+    const old = rows.some(line => {
+      try { const row = JSON.parse(line); return row.key === "land-intent-" + sha256 && row.choice === "approve" && row.utc < "2026-12-24"; } catch { return false; }
+    });
+    if (!old) throw Error("covers: " + sha256 + " was not approved before 24 December 2026, so it needs its own closeout");
+    if (closed(sha256)) throw Error("covers: " + sha256 + " is already closed out");
+    return sha256;
+  });
+}
 function fillOrClose(record, file) {
   if (closed(record.sha256)) throw Error("This intent is already closed out: " + file);
   if (!fs.existsSync(file)) {
@@ -87,15 +104,17 @@ function fillOrClose(record, file) {
   }
   const input = JSON.parse(fs.readFileSync(file, "utf8"));
   const { notDone, notRun, report } = checkCloseout(record, input, file => git("cat-file", "blob", "origin/main:" + file));
+  const covers = covered(record, input.covers ?? []).filter(sha256 => sha256 !== record.sha256);
   const off = path.join(reports, "agent-report.off");
   if (fs.existsSync(off)) throw Error("The feedback log is switched off, so this is not closed. Remove " + off + " and run this again");
   const { T3CODE_THREAD_ID, CODEX_THREAD_ID, CLAUDE_CODE_SESSION_ID, COORDINATOR_SEAT } = process.env;
   fs.mkdirSync(path.dirname(log), { recursive: true });
   // The same fields as a line from agent-report.
-  fs.appendFileSync(log, JSON.stringify({ ts: new Date().toISOString().slice(0, 19) + "Z", run: record.sha256, stage: "closeout", seat: COORDINATOR_SEAT || "lead",
-    message: record.repo + ": " + input.friction.trim(), session: T3CODE_THREAD_ID || CODEX_THREAD_ID || CLAUDE_CODE_SESSION_ID || null }) + "\n");
+  const row = (sha256, message) => JSON.stringify({ ts: new Date().toISOString().slice(0, 19) + "Z", run: sha256, stage: "closeout", seat: COORDINATOR_SEAT || "lead",
+    message: record.repo + ": " + message, session: T3CODE_THREAD_ID || CODEX_THREAD_ID || CLAUDE_CODE_SESSION_ID || null }) + "\n";
+  fs.appendFileSync(log, row(record.sha256, input.friction.trim()) + covers.map(sha256 => row(sha256, "covered by the closeout of " + record.sha256)).join(""));
   if (!closed(record.sha256)) throw Error("The feedback log " + log + " did not keep the line, so this is not closed. Run this again");
-  console.log([...report, "Not done: " + notDone + ". Tests named, not run: " + notRun,
+  console.log([...report, ...covers.map(sha256 => "Covers the older request " + sha256), "Not done: " + notDone + ". Tests named, not run: " + notRun,
     "When the owner has everything they asked for, finish the item: plane-item transition " + record.plane.slice("Plane: ".length) +
       " --state Done --group completed --owner-has '<what the owner now has, checked against their words>'"].join("\n"));
   return { sha256: record.sha256, not_done: notDone, not_run: notRun };

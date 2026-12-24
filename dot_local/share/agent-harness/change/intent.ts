@@ -154,6 +154,8 @@ export type Closeout = {
   lines: (Result & { line: string })[];
   examples: (Result & { example: string; test: string })[];
   friction: string;
+  /** Older requests of the same Plane item that this closeout answers too: file names or paths of stored requests. */
+  covers?: string[];
 };
 
 export function closeoutTemplate(record: RecordFile): Closeout {

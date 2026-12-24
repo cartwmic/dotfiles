@@ -268,7 +268,7 @@ def check_finished(item_ref, parts, owner_has):
                       "a part is open: %s" % ", ".join(c["key"] for c in still))
     owed = unreported(item_ref)
     if owed:
-        raise Failure("%s is not done, because an approved or merged request of it has no final report. Run from a checkout of its repository, and if a later request replaced it, say so in the closeout: %s" % (
+        raise Failure("%s is not done, because an approved or merged request of it has no final report. Run from a checkout of its repository, and if a later request replaced it, say so in the closeout. One closeout can name others approved before 24 December 2026 in its `covers`: %s" % (
             item_ref, "; ".join("change closeout %s (%s)" % (file, repo) for repo, file in owed)), "no final report: %s" % ", ".join(file.stem for _, file in owed))
     if not (owner_has or "").strip():
         raise Failure("%s is not done until you say what the owner now has. Read their words in the item, check them against what is there, and add --owner-has TEXT" % item_ref, "no --owner-has")
