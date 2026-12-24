@@ -1,0 +1,299 @@
+"""Tests for a repository without settings and for unknown code (docs/kgate.md, "Any repository").
+
+The client runs with the fake cluster of test_kgate, whose fake pod runs kgate's own pod side as a process. The cluster's own address, which an unknown job tries before anything
+else, is a port of this machine: one nobody listens on is what the network rule looks like, one that answers is a cluster without the rule.
+"""
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import test_kgate as T  # noqa: E402
+from test_docker import DOCKER_TABLE  # noqa: E402
+
+K = T.K
+if T.SCRIPT_IS_SHARED:
+    SCRIPT = T.SCRIPT
+else:   # test_kgate removes its own copy when its module ends
+    _SCRIPT_DIR = tempfile.mkdtemp(prefix="kgate-any-script-")
+    SCRIPT = Path(_SCRIPT_DIR) / "kgate"
+    SCRIPT.write_text(T.render_script("personal"))
+    SCRIPT.chmod(0o755)
+STRANGER = "https://github.com/BurntSushi/ripgrep"
+TOKEN = "ghp_NotForStrangers"
+
+
+def setUpModule():
+    T.SCRIPT, setUpModule.before = SCRIPT, T.SCRIPT
+
+
+def tearDownModule():
+    T.SCRIPT = setUpModule.before
+    if not T.SCRIPT_IS_SHARED:
+        shutil.rmtree(_SCRIPT_DIR, True)
+
+
+class Whose(unittest.TestCase):
+    def test_both_address_forms_of_our_two_accounts_are_ours(self):
+        for url in ("https://github.com/cartwmic/dotfiles", "https://github.com/cartwmic/dotfiles.git", "https://github.com/Cartwmic/dotfiles/", "https://user:tok@github.com/cartwmic/x", "git@github.com:cartwmic/x.git",
+                    "ssh://git@github.com/cartwmic/x.git", "github.com:cartwmic/x", "https://gitea.internal.cartwmic.com/cartwmic/x.git", "ssh://git@gitea.internal.cartwmic.com:2222/cartwmic/x.git", "https://github.com/cartwmic/.github"):
+            self.assertTrue(K.is_own(url), url)
+
+    def test_everybody_elses_and_look_alikes_are_not(self):
+        for url in (STRANGER, "git@github.com:BurntSushi/ripgrep.git", "https://github.com.evil.example/cartwmic/x", "https://github.com@evil.example/cartwmic/x", "https://evil.example/github.com/cartwmic/x",
+                    "https://github.com/cartwmic-x/y", "https://github.com/x/cartwmic", "https://github.com/cartwmic/../evil", "https://github.com/cartwmic/..", "https://github.com/cartwmic/", "https://github.com/cartwmic", "https://github.com/cartwmic%2f../x",
+                    "git@evil.example:cartwmic/x", "git@evil.example:github.com/cartwmic/x", "http://github.com/cartwmic/x", "git://github.com/cartwmic/x", "/home/me/cartwmic/x", "file:///github.com/cartwmic/x", "https://[github.com/cartwmic/x", ""):
+            self.assertFalse(K.is_own(url), url)
+
+    def test_the_origin_says_whose_it_is_and_no_origin_or_a_second_strange_address_is_not_ours(self):
+        repo = Path(tempfile.mkdtemp(prefix="kt-any-"))
+        self.addCleanup(shutil.rmtree, repo, True)
+        T.git(repo, "init", "-q")
+        self.assertFalse(K.own_repository(str(repo)))
+        T.git(repo, "config", "remote.origin.url", "git@github.com:cartwmic/x.git")
+        self.assertTrue(K.own_repository(str(repo)))
+        T.git(repo, "config", "url.%s.insteadOf" % STRANGER, "git@github.com:cartwmic/x.git")
+        self.assertTrue(K.own_repository(str(repo)), "how this computer reaches a repository does not say whose it is")
+        T.git(repo, "config", "--add", "remote.origin.url", STRANGER)
+        self.assertFalse(K.own_repository(str(repo)))
+
+
+class Rule(unittest.TestCase):
+    """What an unknown job does before it touches the repository."""
+
+    def closed(self, answers):
+        clock, tries = T.inproc.Clock(), iter(answers)
+        clock.sleep = clock.advance
+
+        def connect(at, timeout):
+            self.assertEqual(at, ("10.0.0.1", 443))
+            if next(tries, answers[-1]):
+                return socket.socket()
+            raise TimeoutError
+        return K.home_is_closed(("10.0.0.1", 443), 10, connect, clock)
+
+    def test_it_waits_for_a_rule_that_comes_late_and_gives_up_on_one_that_does_not_come(self):
+        self.assertTrue(self.closed([False]))
+        self.assertTrue(self.closed([True, True, True, False]))
+        self.assertFalse(self.closed([True]))
+
+
+class Pod(unittest.TestCase):
+    FILES = {"size": "6Gi", "own": ["/home/me/x"]}
+
+    def pod(self, **kw):
+        return K.pod_manifests("kgate-1-2", T.DIGEST, 2, "2Gi", None, {}, None, files=self.FILES, **kw)["items"][-1]
+
+    def test_unknown_code_has_the_label_and_its_own_cache_and_is_otherwise_a_pod_of_ours(self):
+        ours, theirs = self.pod(), self.pod(unknown=True)
+        self.assertEqual(theirs["metadata"]["labels"], {**ours["metadata"]["labels"], "kgate-code": "unknown"})
+        self.assertNotIn("hostPath", json.dumps(theirs))
+        cache = {who: [m for m in pod["spec"]["containers"][0]["volumeMounts"] if m["mountPath"] == "/cache"] for who, pod in (("ours", ours), ("theirs", theirs))}
+        self.assertEqual(cache, {"ours": [{"name": "cache", "mountPath": "/cache"}], "theirs": [{"name": "files", "mountPath": "/cache", "subPath": "cache"}]})
+        for pod in (ours, theirs):   # the same but for those two
+            pod["metadata"].pop("labels")
+            pod["spec"]["volumes"] = [v for v in pod["spec"]["volumes"] if v["name"] != "cache"]
+            pod["spec"]["containers"][0]["volumeMounts"] = [m for m in pod["spec"]["containers"][0]["volumeMounts"] if m["mountPath"] != "/cache"]
+        self.assertEqual(ours, theirs)
+
+    def test_with_its_files_on_disk_the_cache_is_still_not_the_machines(self):
+        pod = K.pod_manifests("kgate-1-2", T.DIGEST, 2, "2Gi", None, {}, None, unknown=True)["items"][-1]
+        self.assertIn({"name": "cache", "emptyDir": {}}, pod["spec"]["volumes"])
+        self.assertNotIn("hostPath", json.dumps(pod))
+
+    def test_no_job_carries_a_login_to_the_cluster(self):
+        self.assertEqual([self.pod(unknown=u)["spec"]["automountServiceAccountToken"] for u in (False, True)], [False, False])
+
+
+class Any(T.Black):
+    """The whole way: the client, the fake cluster and the real pod side."""
+
+    @classmethod
+    def setUpClass(cls):
+        # nobody listens on a port that was just given back
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            cls.shut = s.getsockname()[1]
+
+    def setUp(self):
+        super().setUp()
+        self.origin(STRANGER)
+
+    def origin(self, url):
+        T.git(self.repo, "config", "remote.origin.url", url)
+
+    def run_job(self, *args, port=None, env=None):
+        done = self.kgate(*args, env={"KUBERNETES_SERVICE_HOST": "127.0.0.1", "KUBERNETES_SERVICE_PORT": str(port or self.shut), **(env or {})})
+        return done, self.records()[-1]
+
+    def sent(self):
+        """The worktree of a job of an unknown repository, unpacked from the archive that went to the pod."""
+        tar, to = self.tmp / "sent.tar", self.tmp / "sent"
+        done, rec = self.run_job("--", "true", env={"FAKE_KEEP_SENT": str(tar)})
+        self.assertEqual((done.returncode, rec["code"]), (0, "unknown"), done.stdout)
+        to.mkdir()
+        subprocess.run(["tar", "-xf", str(tar), "--no-same-owner", "-C", str(to)], check=True)
+        return to / str(self.repo.resolve()).lstrip("/")
+
+    def said(self, done):
+        return done.stdout.splitlines()[0]
+
+    def made(self):
+        return [c["manifest"]["items"] for c in self.calls() if "manifest" in c]
+
+    def test_a_strange_repository_without_settings_runs_with_the_standard_set_up_and_says_so_first(self):
+        (self.repo / "kgate.toml").unlink()
+        done, rec = self.run_job("--", "sh", "-c", "echo ran; cat tracked.txt")
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertIn("tracked and changed", done.stdout)
+        self.assertRegex(self.said(done), "^kgate: no settings file, standard set-up; unknown repository .*internet only, empty home and cache, no secrets$")
+        self.assertEqual({k: rec[k] for k in ("image", "cpu", "cpu_limit", "mem", "mem_limit", "files_in_memory", "code", "standard", "profile")},
+                         {"image": K.STANDARD["image"], "cpu": 2, "cpu_limit": 4, "mem": "2Gi", "mem_limit": "6Gi", "files_in_memory": "6Gi", "code": "unknown", "standard": True, "profile": None})
+        self.assertEqual(self.made()[-1][-1]["metadata"]["labels"]["kgate-code"], "unknown")
+
+    def test_the_standard_image_is_the_one_of_dotfiles_own_settings(self):
+        self.assertIn('"%s"' % K.STANDARD["image"], (T.ROOT / "kgate.toml").read_text())
+
+    def test_its_settings_file_is_not_read_so_a_password_it_names_is_never_asked_for(self):
+        self.profile(secrets='STOLEN = "op://developer/somebody/password"\n', extra='services = ["docker"]')
+        done, rec = self.run_job("--", "sh", "-c", 'echo "stolen=[$STOLEN]"')
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertIn("stolen=[]", done.stdout)
+        self.assertRegex(self.said(done), "its kgate.toml is not read")
+        self.assertNotIn("somebody", json.dumps(self.calls()) + "".join(p.read_text(errors="replace") for p in self.fake.glob("op*")))
+        self.assertEqual(rec["image"], K.STANDARD["image"])
+        self.assertNotIn("initContainers", self.made()[-1][-1]["spec"])
+
+    def test_a_settings_file_from_outside_counts_but_not_its_secrets_or_docker(self):
+        outside = self.tmp / "outside.toml"
+        outside.write_text('image = "%s"\nmemory = "9Gi"\n' % T.DIGEST)
+        done, rec = self.run_job("--profile", str(outside), "--", "true")
+        self.assertEqual((done.returncode, rec["image"], rec["mem"], rec["code"]), (0, T.DIGEST, "9Gi", "unknown"), done.stdout)
+        for extra, word in (('[secrets]\nX = "op://a/b/c"\n', "secrets"), ('services = ["docker"]\n' + DOCKER_TABLE, "Docker")):
+            outside.write_text('image = "%s"\n%s' % (T.DIGEST, extra))
+            pods = len(self.made())
+            done, rec = self.run_job("--profile", str(outside), "--", "make", "check")
+            self.assertEqual((done.returncode, rec["ran"], len(self.made())), (69, False, pods), done.stdout)
+            self.assertIn("an unknown repository gets no %s" % word, rec["reason"])
+            self.assertTrue(rec["reason"].endswith("kgate -- make check"), rec["reason"])
+
+    def launcher(self):
+        return T.stub_launcher(self.tmp, "kgate_launch.py", T.PLAIN_LAUNCH.replace("sys.exit(", "K.RULE_WAIT_S = 0.5\nsys.exit("))
+
+    def test_without_the_network_rule_nothing_of_the_repository_runs(self):
+        with socket.create_server(("127.0.0.1", 0)) as home:
+            done, rec = self.run_job("--", "sh", "-c", "echo RAN-ANYWAY > /dev/stderr", port=home.getsockname()[1])
+            self.assertEqual((done.returncode, rec["ran"]), (69, False), done.stdout)
+            self.assertIn("the network rule for unknown code is not in force", rec["reason"])
+            self.assertNotIn("hash ok", done.stdout)
+            self.origin("https://github.com/cartwmic/repo")
+            done, rec = self.run_job("--", "true", port=home.getsockname()[1])
+            self.assertEqual((done.returncode, rec["code"]), (0, "own"), "our own jobs reach the home network as before")
+
+    def test_no_login_or_command_of_the_clones_settings_reaches_the_job(self):
+        self.origin("https://me:%s@github.com/BurntSushi/ripgrep" % TOKEN)
+        for key, value in (("http.https://github.com/.extraHeader", "AUTHORIZATION: basic " + TOKEN), ("core.fsmonitor", "touch " + TOKEN), ("credential.helper", "!echo " + TOKEN)):
+            T.git(self.repo, "config", key, value)
+        sent = self.sent()
+        config = (sent / ".git/config").read_text()
+        self.assertNotIn(TOKEN, config)
+        self.assertNotRegex(config, "(?i)fsmonitor|helper|extraheader")
+        for command, answer in ((("remote", "get-url", "origin"), "https://github.com/BurntSushi/ripgrep"), (("log", "--format=%s"), "init"), (("rev-parse", "HEAD"), T.gitout(self.repo, "rev-parse", "HEAD"))):
+            self.assertEqual(T.gitout(sent, *command), answer)
+
+    def test_a_linked_worktree_of_a_strange_repository_is_strange_and_its_login_stays_here_too(self):
+        self.origin("https://me:%s@github.com/BurntSushi/ripgrep" % TOKEN)
+        main, self.repo = self.repo, self.tmp / "linked"
+        T.git(main, "worktree", "add", "-q", str(self.repo))
+        self.sent()
+        configs = list((self.tmp / "sent").rglob("config"))
+        self.assertEqual(len(configs), 1, "the shared git folder's")
+        self.assertIn(STRANGER, configs[0].read_text())
+        self.assertNotIn(TOKEN, configs[0].read_text())
+
+    def test_a_language_that_is_not_there_is_named_with_a_command_that_fetches_it(self):
+        (self.repo / "kgate.toml").unlink()
+        done, rec = self.run_job("--", "go", "test", "./...")
+        self.assertEqual((done.returncode, self.made()), (69, []), done.stdout)
+        self.assertRegex(rec["reason"], r"^Go is not on the standard image.* kgate -- sh -c '.*mise exec go -- go test \./\.\.\.'$")
+
+    def test_our_own_repository_without_settings_gets_the_standard_set_up_and_everything_else_as_before(self):
+        self.origin("git@github.com:cartwmic/repo.git")
+        (self.repo / "kgate.toml").unlink()
+        done, rec = self.run_job("--", "true")
+        self.assertEqual((done.returncode, rec["code"], rec["standard"], rec["image"]), (0, "own", True, K.STANDARD["image"]), done.stdout)
+        self.assertEqual(self.said(done), "kgate: no settings file, standard set-up")
+        pod = self.made()[-1][-1]
+        self.assertNotIn("kgate-code", pod["metadata"]["labels"])
+        self.assertIn("/var/lib/kgate/cache", json.dumps(pod))
+        done, rec = self.run_job("--image", T.DIGEST, "--", "true")
+        self.assertEqual((rec["mem"], rec["files_in_memory"], rec.get("standard")), ("4Gi", "3Gi", None), "with --image it worked before, and is as it was")
+
+    def test_our_own_repository_with_settings_says_nothing_new(self):
+        self.origin("https://github.com/cartwmic/repo")
+        done, rec = self.run_job("--", "true")
+        self.assertEqual((done.returncode, rec["code"], rec.get("standard")), (0, "own", None), done.stdout)
+        self.assertNotRegex(done.stdout, "standard set-up|unknown repository")
+
+
+# test_kgate's own journeys run in test_kgate
+for _name in [n for n in dir(T.Black) if n.startswith("test_") and n not in vars(Any)]:
+    setattr(Any, _name, None)
+
+
+class WayBack(unittest.TestCase):
+    """One setting (.chezmoidata.toml, [kgate] anyRepository), and the work computer, which never had it."""
+
+    def test_without_the_setting_a_repository_needs_its_own_settings_file_and_nobody_asks_whose_it_is(self):
+        text = T.TEMPLATE.read_text()
+        off = T._render_script("personal", text.replace(".kgate.anyRepository", "false"))
+        for script in (off, T.render_script("axon-work-computer")):
+            self.assertIn("\nSTANDARD = None ", script)
+        self.assertNotIn("\nSTANDARD = None ", T.render_script("personal"))
+        repo = Path(tempfile.mkdtemp(prefix="kt-off-")).resolve()
+        self.addCleanup(shutil.rmtree, repo, True)
+        (repo / "kgate").write_text(off)
+        T.git(repo, "init", "-q")
+        done = subprocess.run([sys.executable, "kgate", "--", "true"], cwd=repo, capture_output=True, text=True, timeout=60, env={**os.environ, "XDG_STATE_HOME": str(repo / "state"), "KGATE_SSH": ""})
+        self.assertEqual(done.returncode, 69, done.stdout)
+        self.assertIn("image must be pinned by digest", done.stdout)
+
+
+class Test(unittest.TestCase):
+    """`kgate test` in a repository without settings."""
+
+    def setUp(self):
+        self.repo = Path(tempfile.mkdtemp(prefix="kt-any-plan-")).resolve()
+        self.addCleanup(shutil.rmtree, self.repo, True)
+        T.git(self.repo, "init", "-q")
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.repo)
+        (self.repo / "test_y.py").write_text("import unittest\nclass C(unittest.TestCase):\n    def test_a(self):\n        pass\n")
+
+    def test_strange_code_never_runs_on_this_computer_and_one_named_test_of_ours_does(self):
+        for typed, ours, here in ((["test_y.py"], False, False), (["test_y.py", "C.test_a"], False, False), (["test_y.py"], True, False), (["test_y.py", "C.test_a"], True, True)):
+            T.git(self.repo, "config", "remote.origin.url", "https://github.com/cartwmic/x" if ours else STRANGER)
+            _, _, one, _, settings = K.test_plan(typed)
+            self.assertEqual((one, settings), (here, True), (typed, ours))
+
+    def test_a_test_in_another_language_is_refused_with_the_command_to_type(self):
+        for mark, want in (("go.mod", "kgate -- go test ./pkg/utils"), ("Cargo.toml", "kgate -- cargo test"), ("pom.xml", "kgate -- mvn test"), ("Gemfile", "kgate -- bundle exec rake test"), (None, "kgate -- CMD")):
+            (self.repo / "pkg/utils").mkdir(parents=True, exist_ok=True)
+            (self.repo / "pkg/utils/x_test.go").write_text("")
+            if mark:
+                (self.repo / mark).write_text("")
+            with self.assertRaises(K.Refused) as got:
+                K.test_plan(["pkg/utils/x_test.go"])
+            self.assertIn(want + "`", str(got.exception))
+            if mark:
+                (self.repo / mark).unlink()
+
+
+if __name__ == "__main__":
+    unittest.main()

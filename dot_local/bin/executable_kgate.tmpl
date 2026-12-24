@@ -22,6 +22,9 @@ Contract
 - Ships the git worktree of $PWD (tracked and untracked, non-ignored files, its .git file and the shared git
   folder) to one pod, unpacked at the same absolute paths, and runs CMD in the same $PWD. Ignored files stay here.
   (On a kubectl cluster no .git is shipped: the pod builds a one-commit repo from the files, and the Mac's HEAD is in $KGATE_HEAD.)
+{{- if and (eq .profile "personal") .kgate.anyRepository }}
+- Any repository: without a kgate.toml it gets a standard set-up, and one that is not under our own accounts reaches the internet only (docs/kgate.md, "Any repository").
+{{- end }}
 - Tree hash: the git tree hash of the shipped files is computed here and again in the pod after unpacking. A
   difference fails the job before CMD runs.
 - Profile (kgate.toml at the worktree root, or --profile FILE): image (pinned by digest), cpu (homelab: rounded up to whole 4-CPU slots, 1-3 -> 4, 6 -> 8, unless cpu_limit is set; the client says so when it does), memory (the request),
@@ -84,6 +87,7 @@ import select
 import shutil
 import shlex
 import signal
+import socket
 import stat
 import statistics
 import subprocess
@@ -93,6 +97,7 @@ import tempfile
 import threading
 import time
 import tomllib
+import urllib.parse
 
 NAMESPACE = "kgate"
 def parse_hosts(text):
@@ -138,6 +143,19 @@ PULL = {"ghcr.io": ("cartwmic", "op://developer/kgate-github-packages-read/passw
 # The API server's ResourceQuota admission: `Error from server (Forbidden): ... pods "x" is forbidden: exceeded quota: NAME, requested: ..., used: ..., limited: ...`.
 # A webhook denial or any other text that merely says "exceeded quota" does not match, and fails at once.
 QUOTA_REFUSAL = re.compile(r'^Error from server \(Forbidden\): (?:error when creating "[^"]*": )?pods "[^"]*" is forbidden: exceeded quota: [^\s,]+, requested: .+, used: .+, limited: .+$', re.M)
+{{- if and (eq .profile "personal") .kgate.anyRepository }}
+# Any repository (docs/kgate.md). STANDARD is what a repository without a settings file gets; the image is the one of dotfiles' own kgate.toml, so there is one place to change it.
+STANDARD = {"image": "{{ (include "kgate.toml" | fromToml).image }}", "cpu": 2, "cpu_limit": 4, "memory": "2Gi", "memory_limit": "6Gi", "files_in_memory": "6Gi"}
+{{- else }}
+STANDARD = None   # a repository needs its own kgate.toml, and nobody asks whose it is
+{{- end }}
+OWN_ACCOUNTS = (("github.com", "cartwmic"), ("gitea.internal.cartwmic.com", "cartwmic"))   # every other repository is unknown code
+UNKNOWN_LABEL = {"kgate-code": "unknown"}   # the homelab's network rule (k8s/kgate) selects on it: internet only
+RULE_WAIT_S = 10   # the rule may reach a new pod a moment after its start
+# Languages that are not on the standard image, by the command that needs them.
+FETCH = "curl -fsSL https://mise.run | sh && ~/.local/bin/mise exec %s -- %s"
+FETCHED = {"Go": ("go",), "Java": ("java",), "Java and Maven": ("java", "maven"), "Java and Gradle": ("java", "gradle"), "Ruby": ("ruby",), "uv": ("uv",)}   # mise's names
+NOT_ON_IMAGE = {"go": "Go", "java": "Java", "mvn": "Java and Maven", "gradle": "Java and Gradle", "ruby": "Ruby", "bundle": "Ruby", "rake": "Ruby", "rspec": "Ruby", "uv": "uv"}
 CACHE_BUSY_S = 10  # a cache_pvc pod Pending this long on the ReadWriteOncePod conflict runs without the cache
 HOLD_QUOTA = "kgate-hold"   # the homelab's `scripts/kgate/hold.sh` holds new jobs with a quota of this name; the wait for it does not count against --wait (Job.hold_s, Job.wait_deadline())
 QUOTA_FIRST_DELAY, QUOTA_MAX_DELAY = 5, 60  # seconds between create retries while the namespace quota is full: 5, 10, 20, 40, 60, 60, ...
@@ -784,12 +802,12 @@ def shm_resources(memory, memory_limit, shm, scratch_extra=None):
     return plus_mem(memory, extra), plus_mem(memory_limit or memory, extra)
 
 
-def pod_manifests(job, image, cpu, memory, node, secret_env, pull, uid=1000, memory_limit=None, ephemeral=EPHEMERAL_DEFAULT, ephemeral_limit=None, priority_class=PRIORITY_CLASS, cpu_limit=None, scratch=None, per_cpu=1, tmp=None, docker=None, shm=None, scratch_extra=None, files=None):
+def pod_manifests(job, image, cpu, memory, node, secret_env, pull, uid=1000, memory_limit=None, ephemeral=EPHEMERAL_DEFAULT, ephemeral_limit=None, priority_class=PRIORITY_CLASS, cpu_limit=None, scratch=None, per_cpu=1, tmp=None, docker=None, shm=None, scratch_extra=None, files=None, unknown=False):
     """The Secrets and the Pod for one job, as one List. job = the id (also the pod's name). `ephemeral` is the pod's ephemeral-storage request (with `docker`, the pod's total: the sidecar's share is taken out for the job container);
     `ephemeral_limit` is the limit (the kubelet evicts a pod that writes past it); unset, it is EPHEMERAL_LIMIT_DEFAULT, or the request when that is larger.
     `priority_class` is the pod's PriorityClass; `cpu_limit` is the CPU limit, default `cpu` (the request). `files` is {"size", "own"} for a profile's files_in_memory (files_volume). `docker` is the profile's [docker] table: the pod then has a
-    privileged dind sidecar and the job container finds its daemon (docker_container)."""
-    labels = {"app": "kgate", "kgate-job": job}
+    privileged dind sidecar and the job container finds its daemon (docker_container). `unknown`: strange code gets the label of the network rule and a /cache of its own instead of the machine's."""
+    labels = {"app": "kgate", "kgate-job": job, **(UNKNOWN_LABEL if unknown else {})}
     items = []
     if secret_env:
         items.append({"apiVersion": "v1", "kind": "Secret", "metadata": {"name": job + "-env", "labels": labels},
@@ -825,7 +843,7 @@ def pod_manifests(job, image, cpu, memory, node, secret_env, pull, uid=1000, mem
              {"key": NODE_LABEL, "operator": "In", "values": list(PINNABLE if node else ORDINARY)}]
     if node:
         match.append({"key": "kubernetes.io/hostname", "operator": "In", "values": [node]})
-    pod = {"restartPolicy": "Never", "terminationGracePeriodSeconds": 1, "activeDeadlineSeconds": MAX_RUN_S, "priorityClassName": priority_class,
+    pod = {"restartPolicy": "Never", "terminationGracePeriodSeconds": 1, "activeDeadlineSeconds": MAX_RUN_S, "priorityClassName": priority_class, "automountServiceAccountToken": False,
            "affinity": {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {
                "nodeSelectorTerms": [{"matchExpressions": match}]},
                "preferredDuringSchedulingIgnoredDuringExecution": [{"weight": 100, "preference": {"matchExpressions": [
@@ -844,6 +862,11 @@ def pod_manifests(job, image, cpu, memory, node, secret_env, pull, uid=1000, mem
         volume, mounts = files_volume(files["size"], files["own"])
         pod["volumes"].append(volume)
         container["volumeMounts"] += mounts
+    if unknown and files:   # in the job's own space, so it counts in the one size
+        pod["volumes"] = [v for v in pod["volumes"] if v["name"] != "cache"]
+        container["volumeMounts"][0] = {"name": "files", "mountPath": CACHE_ROOT, "subPath": "cache"}
+    elif unknown:
+        pod["volumes"][0] = {"name": "cache", "emptyDir": {}}
     if docker:
         pod["initContainers"] = [docker_container(docker)]
         pod["volumes"].append({"name": "docker-data", "emptyDir": {"sizeLimit": disk_limit}})   # the data root can never outgrow the pod's limit
@@ -1338,7 +1361,7 @@ exit "$code"
 """
 
 
-MARKER = r"kgate\[%s\]: (start|running|peak|cpu|disk|files|clock|end|hash|commit|image|preflight|install)\b(.*)"
+MARKER = r"kgate\[%s\]: (start|running|peak|cpu|disk|files|clock|end|hash|commit|image|network|preflight|install)\b(.*)"
 
 
 class Markers:
@@ -1633,6 +1656,18 @@ def install_result(result):
     return "%s %.1f" % ("miss" if any(r[0] == "miss" for r in rows) else "hit", sum(float(r[1]) for r in rows))
 
 
+def home_is_closed(at, wait_s, connect=socket.create_connection, clock=time):
+    """True as soon as `at`, the cluster's own address, does not answer from this pod: the network rule for unknown code is in force. Every pod without the rule reaches that address."""
+    end = clock.monotonic() + wait_s
+    while clock.monotonic() < end:
+        try:
+            connect(at, timeout=2).close()
+        except OSError:
+            return True
+        clock.sleep(0.2)
+    return False
+
+
 def pod_main(jobfile):
     """Inside the pod: verify the tree hash, check the tool versions, run CMD, report peak memory and its exit code."""
     sys.dont_write_bytecode = True   # root's later imports add nothing to the bytecode folder that prepare_user hands to CMD's user
@@ -1641,6 +1676,12 @@ def pod_main(jobfile):
     tag = "kgate[%s]" % job["id"]
     out = lambda text: (sys.stdout.write(text.replace("kgate:", tag + ":", 1)), sys.stdout.flush())
     out("kgate: start %d node=%s cpus=%d\n" % (time.time(), os.environ.get("KGATE_NODE", "?"), os.cpu_count() or 0))
+    if job.get("rule_wait_s"):   # unknown code. Before anything reads a file of the repository
+        if not home_is_closed((os.environ["KUBERNETES_SERVICE_HOST"], int(os.environ["KUBERNETES_SERVICE_PORT"])), job["rule_wait_s"]):
+            out("kgate: network OPEN\n")
+            return 72
+        for path in (jobfile, os.path.abspath(__file__)):   # not for strange code to read
+            os.chmod(path, 0o600)
     cgroup = os.environ.get("KGATE_CGROUP") or "/sys/fs/cgroup"
     files_line = lambda m: out("\nkgate: files %d %s %d\n" % (m.peak, "full" if m.full else "ok", read_oom_kills(cgroup)))
     space = SpaceMeter(TMP_PATH, files_line) if job.get("files_in_memory") else None   # one look at /tmp is a look at the whole space
@@ -1732,6 +1773,49 @@ def worktree(cwd, skipped=None):
     return wt, common, files
 
 
+def is_own(url):
+    """True when a repository address is under one of OWN_ACCOUNTS: https://HOST/OWNER/REPO, ssh://git@HOST/OWNER/REPO or git@HOST:OWNER/REPO."""
+    scp = re.fullmatch(r"(?:[^/@:]+@)?([^/@:]+):(?!//)(.+)", url)
+    if scp:
+        host, path = scp.groups()
+    else:
+        try:
+            parts = urllib.parse.urlsplit(url)
+            host, path = parts.hostname or "", parts.path
+        except ValueError:
+            return False
+        if parts.scheme not in ("https", "ssh"):
+            return False
+    owner, _, repo = path.lower().strip("/").partition("/")
+    return (host.lower(), owner) in OWN_ACCOUNTS and re.fullmatch(r"(?!\.\.?$)[a-z0-9._-]+", repo) is not None
+
+
+def own_repository(wt):
+    """True when every address of the origin is_own(). The address as it is written in the repository, before git's insteadOf rewrites it: a rewrite of this computer says how to reach a
+    repository, not whose it is. No origin is not ours."""
+    done = subprocess.run(["git", "-C", wt, "config", "--get-all", "remote.origin.url"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    urls = done.stdout.decode(errors="replace").split("\n")[:-1]
+    return bool(urls) and all(is_own(u) for u in urls)
+
+
+SHIPPED_CONFIG = re.compile(r"core\.(repositoryformatversion|bare|filemode|symlinks|ignorecase)|extensions\.[^.]+|remote\.origin\.(url|fetch|promisor|partialclonefilter)")
+
+
+def shipped_config(common):
+    """The config of an unknown repository's git folder as its job gets it: what git needs to read the folder, and the origin address without a login. A clone's config can hold a
+    token (in the address, in http.extraHeader) and commands git would run."""
+    rows = [r.partition("\n") for r in git(common, "config", "--file", os.path.join(common, "config"), "--no-includes", "--list", "-z").decode(errors="surrogateescape").split("\0") if r]
+    text = ""
+    for key, _, value in rows:
+        if SHIPPED_CONFIG.fullmatch(key):
+            section, _, name = key.rpartition(".")
+            head, _, sub = section.partition(".")
+            if name == "url":
+                value = re.sub(r"(?<=://)[^/]*@", "", value)
+            text += '[%s%s]\n\t%s = "%s"\n' % (head, ' "%s"' % sub if sub else "", name, value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n"))
+    return text.encode(errors="surrogateescape")
+
+
 def repo_name(wt, common):
     """The repo's name for the log: the last part of the origin remote's URL, minus `.git` (git@github.com:me/coordinator.git and
     https://github.com/me/coordinator/ both give coordinator), so a clone in any folder logs the name its repo has. With no origin
@@ -1812,10 +1896,11 @@ def add_git_dir(tar, path, arcname, keep):
                 add_git_dir(tar, os.path.join(path, name), arcname + "/" + name, keep)
 
 
-def archive(wt, common, files, extra, history=True, skipped=()):
+def archive(wt, common, files, extra, history=True, skipped=(), config=None):
     """The tar stream (bytes) of the worktree files, its .git and the shared git folder (not with history=False: a kubectl cluster rebuilds a one-commit repo in the pod), plus extra {name: bytes}.
     With history, each skipped submodule gets an empty directory, so the shipped .git and the tree agree (git status is clean in the pod), and its repository under modules/ stays out.
-    The shared git folder also leaves out rr-cache, the reflogs and the metadata of the other linked worktrees (see `lean`): about 190 of the 279 MB of a coordinator worktree's folder."""
+    The shared git folder also leaves out rr-cache, the reflogs and the metadata of the other linked worktrees (see `lean`): about 190 of the 279 MB of a coordinator worktree's folder.
+    `config`: the bytes that go in the place of the git folder's own config files (shipped_config)."""
     buf = io.BytesIO()
     root = lambda tarinfo: (setattr(tarinfo, "uid", 0), setattr(tarinfo, "gid", 0),
                             setattr(tarinfo, "uname", ""), setattr(tarinfo, "gname", ""), tarinfo)[-1]
@@ -1828,6 +1913,8 @@ def archive(wt, common, files, extra, history=True, skipped=()):
         def keep(tarinfo):
             parts = tarinfo.name[len(base):].strip("/").split("/")
             if parts[0] in ("modules", "rr-cache", "logs"):
+                return None
+            if config is not None and (parts in (["config"], ["config.worktree"]) or parts[0] == "worktrees" and parts[2:] == ["config.worktree"]):
                 return None
             if parts[0] == "worktrees" and len(parts) > 1 and (parts[1] != own or (len(parts) > 2 and parts[2] in ("modules", "logs"))):
                 return None
@@ -1851,6 +1938,8 @@ def archive(wt, common, files, extra, history=True, skipped=()):
             add_git_dir(tar, os.path.join(wt, ".git"), (wt + "/.git").lstrip("/"), lean((wt + "/.git").lstrip("/"), own))
             if os.path.realpath(common) != os.path.realpath(os.path.join(wt, ".git")):
                 add_git_dir(tar, common, common.lstrip("/"), lean(common.lstrip("/"), own))
+            if config is not None:
+                extra = {**extra, (common + "/config").lstrip("/"): config}
         for name, data in extra.items():
             info = tarfile.TarInfo(name)
             info.size, info.mode, info.mtime = len(data), 0o644, int(time.time())
@@ -2456,12 +2545,20 @@ class Job:
         path = o.profile or os.path.join(wt, "kgate.toml")
         prof = {"image": None, "cpu": None, "memory": None, "memory_limit": None, "user": "1000:1000", "prefer_nodes": True, "tools": {}, "secrets": {},
                 "services": [], "cluster": "homelab", "github_ci": None, "install": {"npm": False}, "ephemeral_storage": None, "ephemeral_storage_limit": None, "cpu_limit": None, "priority_class": None, "mssql": None, "docker": None, "image_volumes": [], "local_hostnames": [], "scratch_tmpfs": None, "tmp_tmpfs": None, "files_in_memory": None, "files_on_disk": None, "shm": None, "workers_per_cpu": 1}
-        if os.path.exists(path):
+        self.unknown = STANDARD is not None and not own_repository(wt)
+        there = os.path.exists(path)
+        if there and (o.profile or not self.unknown):
             with open(path) as f:
                 prof = parse_profile(f.read())
             self.rec["profile"] = path
         elif o.profile:
             raise Unavailable("profile %s not found" % path)
+        elif STANDARD and (self.unknown or not o.image):
+            prof.update(STANDARD)
+            self.rec["standard"] = True
+        if STANDARD:
+            self.rec["code"] = "unknown" if self.unknown else "own"
+            self.say_choice(there and not self.rec["profile"])
         self.kcfg = None
         if prof["cluster"] != "homelab":   # before any refusal, so the record names the cluster and cleanup never reaches for the homelab
             self.cluster = MissingCluster(prof["cluster"])
@@ -2472,6 +2569,7 @@ class Job:
             prof["user"] = prof["user"] or self.kcfg["user"]
             prof["cache_pvc"] = prof["cache_pvc"] or self.kcfg["cache_claim_default"]
         image = o.image or prof["image"]
+        self.check_unknown(prof, image)
         cpu = o.cpu if o.cpu is not None else (prof["cpu"] if prof["cpu"] is not None else 2)
         mem = o.mem or prof["memory"] or "4Gi"
         mem_limit = o.mem_limit or prof["memory_limit"] or mem
@@ -2518,6 +2616,26 @@ class Job:
             raise Unavailable("the gate needs %s, which kgate cannot provide; this gate cannot run on kgate" % ", ".join(unoffered))
         self.rec.update(image=image, cpu=cpu, mem=mem, mem_limit=mem_limit, scratch_tmpfs=prof["scratch_tmpfs"], files_in_memory=prof["files_in_memory"], files_on_disk=prof["files_on_disk"])
         return image, cpu, mem, mem_limit, prof
+
+    def say_choice(self, unread):
+        """The line that says what kgate chose, when it chose something."""
+        said = ["no settings file, standard set-up"] if self.rec.get("standard") else []
+        if unread:
+            said = ["its kgate.toml is not read, standard set-up"]
+        if self.unknown:
+            said.append("unknown repository (its origin is not under your own name): internet only, empty home and cache, no secrets")
+        if said:
+            self.note("; ".join(said))
+
+    def check_unknown(self, prof, image):
+        """Refuse what an unknown repository does not get, and a language the standard image does not have."""
+        if self.unknown and (prof["secrets"] or prof["docker"] or prof["cluster"] != "homelab"):
+            what = "secrets" if prof["secrets"] else "Docker" if prof["docker"] else "another cluster"
+            raise Unavailable("an unknown repository gets no %s. Without a settings file it runs: kgate -- %s" % (what, self.rec["cmd"]))
+        tool = os.path.basename(self.o.command[0])
+        if STANDARD and image == STANDARD["image"] and self.rec.get("standard") and tool in NOT_ON_IMAGE:
+            raise Unavailable("%s is not on the standard image, and kgate does not fetch it yet. This fetches it in the job: kgate -- sh -c %s"
+                              % (NOT_ON_IMAGE[tool], shlex.quote(FETCH % (" ".join(FETCHED[NOT_ON_IMAGE[tool]]), self.rec["cmd"]))))
 
     def github_receipt(self, wt, table):
         """Refuse a suite GitHub CI already ran green on this commit with a clean tree (playbook 83fbe006). Any gh trouble: say so and run."""
@@ -3036,19 +3154,21 @@ class Job:
         o = self.o
         skipped = []
         wt, common, files = worktree(os.getcwd(), skipped)
-        if skipped:
-            self.note("not shipping submodules: " + ", ".join(skipped))
         self.rec["repo"] = repo_name(wt, common)
         head = subprocess.run(["git", "-C", wt, "rev-parse", "HEAD"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         self.rec["head"] = head.stdout.decode().strip() or None
         image, cpu, mem, mem_limit, prof = self.settings(wt)
+        if skipped:
+            self.note("not shipping submodules: " + ", ".join(skipped))
         self.github_receipt(wt, prof["github_ci"])
         tree = self.rec["tree"] = tree_hash(wt, files)
         job = {"id": self.id, "root": wt, "cwd": os.getcwd(), "files": files, "tree": tree, "argv": o.command,
                "uid": int(prof["user"].split(":")[0]), "gid": int(prof["user"].split(":")[1]),
                "own": [wt] + ([common] if not common.startswith(wt + "/") else []),
                "head": self.rec["head"], "tools": {k: list(v) for k, v in prof["tools"].items()},
-               "cache": {"root": CACHE_ROOT, "cap": CACHE_CAP}}
+               "cache": None if self.unknown else {"root": CACHE_ROOT, "cap": CACHE_CAP}}   # an unknown repository's own cache is empty: nothing to trim or to share
+        if self.unknown:
+            job["rule_wait_s"] = RULE_WAIT_S
         memory_files = {"size": prof["files_in_memory"], "own": job["own"]} if prof["files_in_memory"] else None
         if memory_files:
             job["files_in_memory"] = memory_files["size"]
@@ -3067,7 +3187,7 @@ class Job:
                        "cache/%s/files.nul" % self.id: b"".join(os.fsencode(f) + b"\0" for f in files)}
         else:
             shipped = {"tmp/%s/job.json" % self.id: json.dumps(job).encode(), "tmp/%s/kgate.py" % self.id: open(os.path.realpath(__file__), "rb").read()}
-        tar_bytes = archive(wt, common, files, shipped, history=self.cluster.kind != "kubectl", skipped=skipped)
+        tar_bytes = archive(wt, common, files, shipped, history=self.cluster.kind != "kubectl", skipped=skipped, config=shipped_config(common) if self.unknown else None)
         self.note("%s %s tree %s, %d files, %.1f MB" % (self.rec["repo"], (self.rec["head"] or "no HEAD")[:12], tree[:12], len(files), len(tar_bytes) / 1e6))
         self.wait_for_brake()
         self.reachable()
@@ -3112,7 +3232,7 @@ class Job:
             manifests = pod_manifests(self.id, image, cpu, mem, o.node, secret_env, pull, job["uid"], memory_limit=mem_limit,
                                       ephemeral=prof["ephemeral_storage"] or EPHEMERAL_DEFAULT, ephemeral_limit=prof["ephemeral_storage_limit"],
                                       priority_class=prof["priority_class"] or PRIORITY_CLASS, cpu_limit=prof["cpu_limit"],
-                                      scratch=prof["scratch_tmpfs"], tmp=prof["tmp_tmpfs"], shm=prof["shm"], per_cpu=prof["workers_per_cpu"], docker=prof["docker"], scratch_extra=prof["scratch_extra"], files=memory_files)
+                                      scratch=prof["scratch_tmpfs"], tmp=prof["tmp_tmpfs"], shm=prof["shm"], per_cpu=prof["workers_per_cpu"], docker=prof["docker"], scratch_extra=prof["scratch_extra"], files=memory_files, unknown=self.unknown)
             if prof["docker"]:
                 self.sidecar = "dind"
                 self.rec["services"] = ["docker"]
@@ -3171,6 +3291,9 @@ class Job:
         got = re.fullmatch(r"(hit|miss|none) ([0-9.]+)", seen.get("install", ""))
         if got:   # what the cached npm ci did in the pod (INSTALL_SH): none when the command never ran it
             self.rec["install"], self.rec["install_s"] = got.group(1), float(got.group(2))
+        if seen.get("network", "").startswith("OPEN"):
+            raise Unavailable("the network rule for unknown code is not in force on %s: the job could reach the home network, so nothing of the repository ran. The rule is k8s/kgate in the homelab repository; "
+                              "with it this works as you typed it: kgate -- %s" % (self.rec["node"], self.rec["cmd"]))
         trouble = self.files_reason()
         if trouble and "running" not in seen:
             raise Unavailable(trouble + " (CMD not run)")
@@ -3501,9 +3624,17 @@ def test_plan(args):
     else:
         python, js = ([path] if pattern.fullmatch(os.path.basename(path)) else [] for pattern in (PY_TEST, JS_TEST))
     if not python and not js:
-        raise Refused("%s has no test file (test_*.py, *_test.py, *.test.ts and the like): for any other command type `run-and-wake -- kgate -- CMD`" % asked)
-    plan = (python_plan if python else js_plan)(path, python or js, name, root or folder)
-    return (*plan, bool(root) and os.path.exists(os.path.join(root, "kgate.toml")))
+        raise Refused("%s has no test file (test_*.py, *_test.py, *.test.ts and the like): for any other command type `run-and-wake -- kgate -- %s`" % (asked, other_tests(folder, root) if STANDARD and root else "CMD"))
+    cwd, cmd, one, note = (python_plan if python else js_plan)(path, python or js, name, root or folder)
+    if STANDARD and root:   # every repository has settings then, and strange code does not run on this computer
+        return cwd, cmd, one and own_repository(root), note, True
+    return cwd, cmd, one, note, bool(root) and os.path.exists(os.path.join(root, "kgate.toml"))
+
+
+def other_tests(folder, root):
+    """The usual test command of a repository in another language, for the folder that was asked, or CMD."""
+    here = shlex.quote("./" + os.path.relpath(folder, root))
+    return next((cmd for name, cmd in (("go.mod", "go test " + here), ("Cargo.toml", "cargo test"), ("pom.xml", "mvn test"), ("Gemfile", "bundle exec rake test")) if nearest(folder, root, name)), "CMD")
 
 
 def plain(text):
