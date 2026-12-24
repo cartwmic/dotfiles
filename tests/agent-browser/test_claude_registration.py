@@ -100,7 +100,7 @@ class ClaudeRetiredTest(unittest.TestCase):
                     self.assertIn(name + ": retired, removed", out)
 
     @unittest.skipUnless(CLAUDE, "needs the claude CLI")
-    def test_the_real_claude_removes_them(self):
+    def test_with_the_real_claude_none_is_left(self):
         data, _ = self.left("real")
         self.assertEqual(set(data["mcpServers"]), {"mine"})
 
