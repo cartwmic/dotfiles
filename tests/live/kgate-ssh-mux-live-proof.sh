@@ -13,6 +13,7 @@ repo=$(mktemp -d /tmp/kgate-ssh-mux-proof.XXXXXX)
 trap 'rm -rf "$repo"' EXIT
 cd "$repo"
 git init -q
+git config remote.origin.url https://github.com/cartwmic/dotfiles   # ours: an unknown repository gets the internet only (docs/kgate.md, "Any repository")
 printf 'image = "%s"\ncpu = 1\nmemory = "256Mi"\n' "$image" > kgate.toml
 git add kgate.toml
 git -c user.name=proof -c user.email=proof@example.invalid commit -q -m proof

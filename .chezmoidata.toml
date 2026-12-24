@@ -113,3 +113,8 @@ files = [
   { path = ".config/systemd/user/check-files.service", profile = "personal" },
   { path = ".config/systemd/user/check-files.timer", profile = "personal" },
 ]
+
+# kgate takes any repository on the personal profile: one without kgate.toml gets a standard set-up, and one that is not under our own accounts runs with the internet only
+# (docs/kgate.md, "Any repository"). Way back: false, then apply. kgate then refuses a repository without kgate.toml, as before.
+[kgate]
+anyRepository = true

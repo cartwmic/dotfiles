@@ -105,7 +105,7 @@ mkrepo() {
   mkdir -p "$d"
   cat > "$d/kgate.toml"
   cp "$work"/scripts/* "$d/"
-  ( cd "$d" && git init -q && git add -A && git -c user.name=proof -c user.email=proof@example.invalid commit -q -m proof )
+  ( cd "$d" && git init -q && git config remote.origin.url https://github.com/cartwmic/dotfiles && git add -A && git -c user.name=proof -c user.email=proof@example.invalid commit -q -m proof )
   printf '%s\n' "$d"
 }
 
