@@ -12,6 +12,7 @@
 .local/bin/obl
 .local/bin/owner-answers
 .local/share/agent-harness/agent_check/adapters/vouch.py
+.local/share/agent-harness/agent_check/usecases/triage.py
 .local/share/agent-harness/agent_check/gold/unlinked-report.jsonl
 .local/share/agent-harness/agent_check/gold/unvouched-artifact.jsonl
 .local/share/agent-harness/agent_check/gold/intent-preservation-plan.jsonl
