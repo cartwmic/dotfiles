@@ -1,0 +1,255 @@
+#!/usr/bin/env python3
+"""cluster-builder: hand a written task to a helper that builds in a throwaway container on the cluster. Doc: docs/cluster-builder.md.
+
+    cluster-builder start BRIEF                     start a helper on the last commit of this worktree; the calling thread is woken when it ends or dies
+    cluster-builder mark ID usable|unusable "WHY"   say whether the change could be used; the last word on a task counts
+    cluster-builder status                          how many tasks ran, how many were usable, what broke
+    cluster-builder off | on                        no new helper starts | they start again
+
+The helper gets the files of the last commit and BRIEF, and one secret, its key for the model proxy. It reaches the internet and that proxy, nothing else at home
+(kgate's class `kgate-builder`), and it cannot push. What comes back is change.patch and report.md. The model comes from `seat-models get builder`.
+The cluster's quota says how many run at once; one more waits in kgate's queue. After ten tasks with fewer than half usable, `start` refuses.
+
+Exit 0 ok, 1 refused or nothing came back, 2 a bad command line; `run`, which `start` puts under run-and-wake, ends with the helper's own exit code when that is not 0.
+Every command adds a JSON line to ~/.local/state/agent-harness/cluster-builder.jsonl (XDG_STATE_HOME moves the folder).
+"""
+import json
+import os
+import re
+import secrets
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+STATE = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+LOG = STATE / "agent-harness/cluster-builder.jsonl"
+RUNS = STATE / "cluster-builder"
+OFF = RUNS / "off"
+JUDGE_AFTER = 10   # tasks, before fewer than half usable stops new ones
+MACHINE = "ubuntu-server-k8s-r730xd-1"   # the homelab keeps helpers on this one: agent-4 records the cameras, and the G14 joins later
+QUEUE_S = 14400    # how long a helper waits for its turn: as long as another one may work
+# 2 cores and 8 GiB in all: kgate adds files_in_memory and /dev/shm (256 MiB) to the memory. The secret is read by kgate at the start of the job.
+PROFILE = """priority_class = "kgate-builder"
+cpu = 2
+cpu_limit = 2
+memory = "4Gi"
+memory_limit = "4Gi"
+files_in_memory = "3840Mi"
+
+[secrets]
+ANTHROPIC_API_KEY = "op://developer/CLIProxyAPI hub/kgate-builder"
+"""
+# What runs in the container. It moves the brief and itself away before the helper starts, so they are not in the patch; the helper's time ends half an hour before the container's (kgate's 4 hours).
+IN_THE_CONTAINER = """set -u
+version=$1 model=$2 effort=$3 own=$(mktemp -d) || exit
+mv .cluster-builder "$own/task"
+base=$(git rev-parse HEAD) || exit
+npm install --silent --no-audit --no-fund --prefix "$own" "@anthropic-ai/claude-code@$version" || { echo "cluster-builder: Claude Code $version could not be installed"; exit 70; }
+export ANTHROPIC_BASE_URL=http://cliproxyapi.cliproxyapi.svc.cluster.local DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+timeout -k 60 12600 "$own/node_modules/.bin/claude" -p --model "$model" --effort "$effort" --permission-mode bypassPermissions \\
+  --no-session-persistence --output-format stream-json --verbose <"$own/task/brief.md" >"$own/session.jsonl"
+code=$?
+# What the helper printed is kept at home; its key is not.
+python3 -c 'import os, sys; from pathlib import Path; p = Path(sys.argv[1]); key = os.environ.get("ANTHROPIC_API_KEY", "").encode(); key and p.write_bytes(p.read_bytes().replace(key, b"[key]"))' "$own/session.jsonl" && cp "$own/session.jsonl" "$KGATE_OUT/"   # not before: a cancelled job brings back what is in KGATE_OUT
+git add -A && git diff --cached --binary "$base" >"$KGATE_OUT/change.patch" || exit
+exit $code
+"""
+PREFACE = """You work in a throwaway container, on a copy of a repository at its last commit. You have no login and cannot push. Only what you change in this folder comes back, as one patch: leave your change in the files.
+Tools of the owner's computer that the repository's instructions name (kgate, change, gh and others) may be missing here: run the tests directly.
+Your last message is your report. Say what you changed, which commands you ran with their results, and what is not done or not tried.
+
+The task:
+
+"""
+
+
+class Refused(Exception):
+    pass
+
+
+def log(action, **more):
+    LOG.parent.mkdir(parents=True, exist_ok=True)
+    with LOG.open("a", encoding="utf-8") as f:
+        f.write(json.dumps({"utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "action": action, **more}, ensure_ascii=False) + "\n")
+
+
+def tasks():
+    """{id: what the log says about the task}, oldest first: repo, end (its end line), usable (None: nobody has said) and why. One that ran and brought no change back is not usable until someone says otherwise; one that never ran is not judged."""
+    found = {}
+    for line in LOG.read_text(encoding="utf-8").splitlines() if LOG.exists() else ():
+        row = json.loads(line)
+        if row["action"] == "start":
+            found[row["id"]] = {"repo": row["repo"], "end": None, "usable": None, "why": None}
+        elif row["action"] == "end":
+            found[row["id"]].update(end=row, why=None if row["files"] else row["trouble"], usable=False if row["ran"] and not row["files"] else None)
+        elif row["action"] == "mark":
+            found[row["id"]].update(usable=row["usable"], why=row["why"])
+    return found
+
+
+def counts():
+    judged = [t["usable"] for t in tasks().values() if t["usable"] is not None]
+    return len(judged), sum(judged)
+
+
+def have_run():
+    return [t for t in tasks().values() if t["end"] and t["end"]["ran"]]
+
+
+def out(*cmd, cwd=None):
+    """What a command prints. A command that is missing or fails is a refusal that names it."""
+    try:
+        done = subprocess.run(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    except OSError as e:
+        raise Refused("%s could not be run: %s" % (cmd[0], e.strerror))
+    if done.returncode:
+        raise Refused("`%s` failed: %s" % (" ".join(cmd[:4]), (done.stderr or done.stdout).strip()[:300]))
+    return done.stdout.strip()
+
+
+def start(brief):
+    if OFF.exists():
+        raise Refused("helpers on the cluster are switched off. `cluster-builder on` switches them on")
+    ran = have_run()
+    usable = sum(t["usable"] is True for t in ran)
+    if len(ran) >= JUDGE_AFTER and usable * 2 < len(ran):
+        raise Refused("only %d of the %d tasks that ran are marked usable, fewer than half, so no new one starts. `cluster-builder status` says what broke, and which ones nobody has judged yet" % (usable, len(ran)))
+    try:
+        task = Path(brief).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as e:
+        raise Refused("the brief %s cannot be read: %s" % (brief, e))
+    if not task.strip():
+        raise Refused("the brief %s is empty" % brief)
+    seat = dict(line.split("=", 1) for line in out("seat-models", "get", "builder").splitlines())
+    if seat.get("harness") != "claude-code" or seat.get("effort") in (None, "", "-"):
+        raise Refused("the builder seat is set to %s, and in a container only Claude Code with an effort works. Use a helper on this computer" % seat.get("label"))
+    version = re.match(r"\d+\.\d+\.\d+", out("claude", "--version"))
+    if not version:
+        raise Refused("`claude --version` names no version")
+    root = Path(out("git", "rev-parse", "--show-toplevel"))
+    head = out("git", "rev-parse", "HEAD")
+    left_here = len(out("git", "status", "--porcelain").splitlines())
+    id = "%s-%s" % (time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()), secrets.token_hex(3))
+    copy = RUNS / id / root.name
+    # A new repository with that one commit: no origin address, no other branch, no stash, no settings.
+    out("git", "init", "-q", "-b", "build", str(copy))
+    out("git", "fetch", "-q", "--depth", "1", root.as_uri(), "HEAD", cwd=copy)
+    out("git", "reset", "-q", "--hard", "FETCH_HEAD", cwd=copy)
+    (copy / ".cluster-builder").mkdir()
+    (copy / ".cluster-builder/brief.md").write_text(PREFACE + task, encoding="utf-8")
+    (copy / ".cluster-builder/run.sh").write_text(IN_THE_CONTAINER)
+    (RUNS / id / "profile.toml").write_text(PROFILE)
+    log("start", id=id, repo=root.name, head=head, brief=os.path.abspath(brief), model=seat["model"], effort=seat["effort"], version=version[0])
+    print("cluster-builder: task %s starts on commit %s%s. You are woken when it ends." % (id, head[:12], ", without %d changed files that are not committed" % left_here if left_here else ""), flush=True)
+    return subprocess.run(["run-and-wake", "--", os.path.abspath(__file__), "run", id, version[0], seat["model"], seat["effort"]], cwd=RUNS).returncode
+
+
+def report_of(session):
+    """The helper's last message, and what the run cost in turns and tokens' price, from Claude Code's own result line."""
+    last = ""
+    for line in reversed(session.read_text(encoding="utf-8", errors="replace").splitlines() if session.exists() else []):
+        try:
+            row = json.loads(line)
+        except ValueError:   # cut off when the time ran out
+            continue
+        if row.get("type") == "result":
+            return row.get("result") or "", {"turns": row.get("num_turns"), "cost_usd": row.get("total_cost_usd"), "error": bool(row.get("is_error"))}
+        said = [part.get("text", "") for part in ((row.get("message") or {}).get("content") or []) if isinstance(part, dict)] if row.get("type") == "assistant" else []
+        if not last and any(said):
+            last = "The helper was stopped before its report. Its last words:\n\n" + "\n".join(filter(None, said))
+    return last, {}
+
+
+def run(id, version, model, effort):
+    folder = RUNS / id
+    # Never the folder this was typed in, and no other one either: the copy is deleted at the end.
+    if id not in tasks() or tasks()[id]["end"] or not (folder / tasks()[id]["repo"]).is_dir():
+        raise Refused("there is no task %s that still waits to run. Start it again with `cluster-builder start BRIEF`" % id)
+    copy = folder / tasks()[id]["repo"]
+    began, results, last, ran = time.time(), None, "", False   # results: where kgate puts what comes back
+    env = {k: v for k, v in os.environ.items() if k != "KGATE_PRIORITY_CLASS"}
+    job = subprocess.Popen(["kgate", "--profile", str(folder / "profile.toml"), "--node", MACHINE, "--wait", str(QUEUE_S), "--", "sh", ".cluster-builder/run.sh", version, model, effort],
+                           cwd=copy, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+    signal.signal(signal.SIGTERM, lambda *_: job.terminate())   # kgate deletes the container and says so, and the end below is still written
+    for line in job.stdout:
+        print(line, end="", flush=True)
+        last = line.strip() or last
+        ran = ran or bool(re.match(r"kgate\[[^]]+\]: running ", line))
+        pod = re.match(r"kgate: pod (kgate-\d+-\d+) on ", line)
+        results = results or pod and STATE / "kgate" / (pod[1] + ".out")   # from kgate's own first lines: later ones may be the helper's
+    code = job.wait()
+    results = results if results and results.is_dir() else None
+    report, used, files = "", {}, 0
+    if results:   # everything of the task stays where kgate keeps what a job brought back, and goes with it
+        report, used = report_of(results / "session.jsonl")
+        (results / "report.md").write_text((report or "The helper wrote no report.") + "\n", encoding="utf-8")
+        patch = results / "change.patch"
+        files = len(re.findall(r"^diff --git ", patch.read_text(errors="replace"), re.M)) if patch.exists() else 0
+    trouble = None if code == 0 and files else "no change came back" if code == 0 else "it ended with exit code %d: %s" % (code, last)   # not the report: the logs quote none of it
+    log("end", id=id, ran=ran, exit=code, files=files, trouble=trouble, seconds=round(time.time() - began), results=str(results) if results else None, **used)
+    shutil.rmtree(folder)
+    print("\ncluster-builder: task %s: %s" % (id, "%d files changed" % files if files else "no change") + (". " + trouble if trouble and files else "; " + trouble if code else ""))
+    if results:
+        print("  report: %s" % (results / "report.md"))
+    if files:
+        print("  change: git apply --3way %s" % patch)
+    print('  then:   cluster-builder mark %s usable|unusable "WHY"' % id, flush=True)
+    return code if code else 0 if files else 1
+
+
+def mark(id, word, why):
+    known = tasks()
+    if id not in known:
+        raise Refused("there is no task %s" % id)
+    if not known[id]["end"] or not known[id]["end"]["ran"]:
+        raise Refused("task %s has not run to its end, so there is nothing to judge" % id)
+    if word not in ("usable", "unusable") or not why.strip():
+        raise Refused('say `cluster-builder mark %s usable|unusable "WHY"`' % id)
+    log("mark", id=id, usable=word == "usable", why=why)
+    print("cluster-builder: %d of %d judged tasks were usable" % counts()[::-1])
+    return 0
+
+
+def status():
+    judged, usable = counts()
+    print("helpers on the cluster are %s; %d tasks ran, %d judged, %d usable" % ("OFF" if OFF.exists() else "on", len(have_run()), judged, usable))
+    for id, t in tasks().items():
+        said = "usable" if t["usable"] else "NOT usable" if t["usable"] is False else "did not start" if t["end"] and not t["end"]["ran"] else "came back, not judged yet" if t["end"] else "running, or its end was never written"
+        print("  %s  %s  %s%s" % (id, t["repo"], said, ": " + t["why"] if t["why"] else ""))
+    return 0
+
+
+def switch(word):
+    if word == "off":
+        RUNS.mkdir(parents=True, exist_ok=True)
+        OFF.touch()
+    else:
+        OFF.unlink(missing_ok=True)
+    log(word)
+    print("cluster-builder: %s" % ("no new helper starts. One that runs or waits for its turn goes on; `kgate cancel --list` shows it with the ID that `kgate cancel ID` takes" if word == "off" else "helpers start again"))
+    return 0
+
+
+def main(argv):
+    shapes = {"start": (start, 1), "run": (run, 4), "mark": (mark, 3), "status": (status, 0)}
+    if argv in (["-h"], ["--help"]):
+        print(__doc__, end="")
+        return 0
+    try:
+        if argv in (["off"], ["on"]):
+            return switch(argv[0])
+        if not argv or argv[0] not in shapes or len(argv) - 1 != shapes[argv[0]][1]:
+            print(__doc__.split("\n\n")[1], file=sys.stderr)
+            return 2
+        return shapes[argv[0]][0](*argv[1:])
+    except Refused as e:
+        log("refused", command=argv[0], reason=str(e))
+        print("cluster-builder: %s" % e, file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

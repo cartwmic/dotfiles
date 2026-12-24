@@ -32,6 +32,16 @@ log_error() {
   echo "${LOG_PREFIX} ERROR: $*" >&2
 }
 
+# Leave one line for each installation step in ~/.local/state/mise-bootstrap/steps.jsonl, with the last lines of a step that failed (scripts/setup-step.sh).
+# mise starts every task of `mise run` through the same script, so Rust or the Zellij plugins are named, not only "bootstrap".
+setup_step={{ joinPath .chezmoi.sourceDir "scripts/setup-step.sh" | quote }}
+SETUP_RUN="$(date -u +%Y%m%dT%H%M%SZ)-$$"
+export SETUP_RUN
+
+run_tasks() {
+  MISE_UNIX_DEFAULT_INLINE_SHELL_ARGS="sh '$setup_step' --task" sh "$setup_step" mise run "$@"
+}
+
 # Ensure mise is in PATH
 if ! command -v mise >/dev/null 2>&1; then
   # Try to find mise in common locations
@@ -44,6 +54,7 @@ if ! command -v mise >/dev/null 2>&1; then
   else
     log_error "mise not found in PATH. Please ensure mise is installed first."
     log_error "Run: chezmoi apply to trigger run_once_after_00_install_mise.sh"
+    echo "mise not found in PATH" | sh "$setup_step" --failed "find mise"
     exit 1
   fi
 fi
@@ -124,21 +135,21 @@ log_info "mise version: $(mise --version)"
 # This ensures build-essential (C compiler) is available before mise tries
 # to compile Rust packages (cargo:just, cargo:rage)
 log_info "Setting up essential build tools..."
-mise run setup-ubuntu-essentials
+run_tasks setup-ubuntu-essentials
 
 log_info "Installing tools from mise config..."
 
 # Install all tools defined in [tools] section
-mise install
+sh "$setup_step" mise install
 
 log_info "Running mise bootstrap tasks..."
 
 # Run the bootstrap task which includes all custom installations
-mise run bootstrap
+run_tasks bootstrap
 {{- if and (eq .profile "personal") (eq .chezmoi.os "darwin") (eq .chezmoi.hostname "cartwmic-server") }}
 
 # Mac mini only (hostname cartwmic-server): the Spotify desktop app (conf.d/spotify.toml; .chezmoiignore leaves the file out elsewhere).
-mise run install-spotify
+run_tasks install-spotify
 {{- end }}
 
 log_info "mise bootstrap complete!"

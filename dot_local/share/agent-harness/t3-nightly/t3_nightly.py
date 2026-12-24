@@ -4,9 +4,11 @@
 For a machine it checks that no backup runs and that every cluster volume has a whole copy elsewhere, sends the request of T3's own Update button once, and waits until T3 answers on the
 new version with its own record at `committed`. T3 makes the copy and goes back by itself. The first failure stops the night and is told to the Coordinator. Guide: docs/t3-nightly.md.
 
-    python3 -I - there look|update VERSION|programs     the half that runs on the machine itself; this file is sent to it over standard input
+    python3 -I - there look|copy|update VERSION|install TOKEN|programs     the half that runs on the machine itself; this file is sent to it over standard input
+    t3_nightly.py mac                                   the same night on the work computer, for its own T3 and nothing else (local.t3-nightly.plist)
 """
 import base64
+import contextlib
 import datetime as dt
 import fcntl
 import functools
@@ -16,7 +18,9 @@ import json
 import os
 import re
 import shlex
+import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import time
@@ -27,7 +31,8 @@ HOME = Path.home()
 BASE = Path(os.environ.get("T3CODE_HOME") or HOME / ".t3")
 PORT = int(os.environ.get("T3CODE_PORT") or 3773)
 LOGS = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state") / "agent-ops"
-WAIT_S = 30 * 60   # past updates here took 4 to 15 minutes
+LOOKS = 120        # one every 15 seconds: 30 minutes. Past updates here took 4 to 15. Not the clock: a Mac that sleeps makes no looks
+ROOM = 5 * 10 ** 9   # stays free beside the copy, for the app's own download too
 TELL_S = 23 * 3600   # a message still waiting then stays for the next night, which must begin
 CHECKS = 60        # one every 3 seconds, for T3's view of the programs
 RUN = os.urandom(4).hex()   # one night
@@ -41,20 +46,35 @@ class Failed(Exception):
 
 # --- on the machine itself -----------------------------------------------------------------------------------------------
 
+def service():
+    """T3's own record of its background service. The desktop app has none."""
+    path = BASE / "runtime/service-state.json"
+    return json.loads(path.read_text()) if path.exists() else {}
+
+
+def port():
+    """Where T3 listens. The desktop app may take another port when it opens again."""
+    try:
+        return json.loads((BASE / "userdata/server-runtime.json").read_text())["port"]
+    except (OSError, ValueError, KeyError):
+        return PORT
+
+
 def ask(tag, payload, right, seconds):
-    """T3's answer to one request, sent once, the way its buttons send it. The login has one right, ends after 5 minutes, and is never printed or stored.
+    """T3's answer to one request, sent once, the way its buttons send it. The login has one right and is never printed or stored. It lasts a minute longer than the wait,
+    because T3 ends the link with it.
     Failed: T3 said no, or nothing was sent. OSError: it was sent, and no answer came."""
     try:
-        active = json.loads((BASE / "runtime/service-state.json").read_text())["activeVersion"]
-        login = subprocess.run([str(BASE / "runtime/versions" / active / "t3"), "auth", "session", "issue", "--base-dir", str(BASE), "--token-only", "--ttl", "5m", "--scope", right,
+        active, at = service().get("activeVersion"), port()
+        login = subprocess.run([str(BASE / "runtime/versions" / active / "t3") if active else "t3", "auth", "session", "issue", "--base-dir", str(BASE), "--token-only", "--ttl", "%dm" % ((seconds + 119) // 60), "--scope", right,
                                 "--label", "t3-nightly"], capture_output=True, text=True, timeout=60, check=True).stdout.strip()
-        web = http.client.HTTPConnection("127.0.0.1", PORT, timeout=20)
+        web = http.client.HTTPConnection("127.0.0.1", at, timeout=20)
         web.request("POST", "/api/auth/websocket-ticket", headers={"Authorization": "Bearer " + login})
         ticket = urllib.request.quote(json.loads(web.getresponse().read())["ticket"], safe="")
-        link = socket.create_connection(("127.0.0.1", PORT), timeout=20)
+        link = socket.create_connection(("127.0.0.1", at), timeout=20)
         stream = link.makefile("rb")
         link.sendall(("GET /ws?orchestrationProtocol=2&wsTicket=%s HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
-                      "Sec-WebSocket-Key: %s\r\n\r\n" % (ticket, PORT, base64.b64encode(os.urandom(16)).decode())).encode())
+                      "Sec-WebSocket-Key: %s\r\n\r\n" % (ticket, at, base64.b64encode(os.urandom(16)).decode())).encode())
         if b" 101 " not in stream.readline():
             raise ValueError
         while stream.readline().strip():
@@ -96,21 +116,56 @@ def ask(tag, payload, right, seconds):
 def look():
     """The version that answers, and T3's own record of its last update."""
     try:
-        with urllib.request.urlopen("http://127.0.0.1:%d/.well-known/t3/environment" % PORT, timeout=10) as reply:
+        direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))   # a Mac would ask its proxy for this address too
+        with direct.open("http://127.0.0.1:%d/.well-known/t3/environment" % port(), timeout=10) as reply:
             answers = json.load(reply)["serverVersion"]
     except (OSError, ValueError):
         answers = None
-    return {"answers": answers, **(json.loads((BASE / "runtime/service-state.json").read_text()).get("update") or {})}
+    return {"answers": answers, **(service().get("update") or {})}
+
+
+def copy():
+    """One good copy of the chats, before the desktop app installs: T3 makes none there. In one step, so that T3 may write meanwhile. The last copy goes only when the new one is whole."""
+    chats, folder = BASE / "userdata/statev2.sqlite", HOME / "t3-copy"
+    os.umask(0o077)
+    folder.mkdir(exist_ok=True)
+    folder.chmod(0o700)
+    new = folder / "new.sqlite"
+    new.unlink(missing_ok=True)
+    try:
+        size = sum(path.stat().st_size for path in chats.parent.glob("statev2.sqlite*"))
+        if shutil.disk_usage(folder).free < size + ROOM:
+            return {"failed": "not enough room"}
+        with contextlib.closing(sqlite3.connect(chats.as_uri() + "?mode=ro", uri=True)) as source, contextlib.closing(sqlite3.connect(new)) as target:
+            source.backup(target)
+            said = target.execute("pragma quick_check").fetchone()[0]
+        if said != "ok":
+            return {"failed": said}
+        new.replace(folder / chats.name)
+        return {"failed": None}
+    except (OSError, sqlite3.Error) as error:
+        return {"failed": "%s: %s" % (type(error).__name__, error)}
+    finally:
+        new.unlink(missing_ok=True)
+
+
+def sent(tag, payload, seconds):
+    """T3's answer to an update request, why it refused, or nothing: a restart may cut the link, and then only a look can tell."""
+    try:
+        return ask(tag, payload, "environment:maintain", seconds) or {}
+    except Failed as error:
+        return {"refused": str(error)}
+    except (OSError, ValueError):
+        return {}
 
 
 def update(version):
-    try:
-        ask("server.updateServer", {"targetVersion": version}, "environment:maintain", 600)
-    except Failed as error:
-        return {"refused": str(error)}
-    except (OSError, ValueError):   # the restart may cut the link: only a look can tell
-        pass
-    return {}
+    return sent("server.updateServer", {"targetVersion": version}, 600 if service() else 21 * 60)   # T3 gives the desktop app 20 minutes for its download
+
+
+def install(token):
+    """The desktop app has the build, and installs it when it is asked. After two minutes T3 calls a slow install failed; the job stops listening before that."""
+    return sent("server.commitDesktopUpdate", {"requestId": token}, 90)
 
 
 def by_t3(shown):
@@ -188,9 +243,9 @@ def reason(jobs, volumes, replicas, here, backup):
     `backup` is systemd's word for this computer's backup. It is "activating" for the whole run, because the unit is a oneshot."""
     if backup not in ("inactive", "failed") or any(job["status"].get("active") for job in jobs):
         return "a backup runs"
-    unused = {v["metadata"]["name"] for v in volumes if v["status"].get("state") == "detached"}   # no app has it open, so its copies do not run; one that failed is still marked
+    closed = {v["metadata"]["name"] for v in volumes if v["status"].get("state") in ("detached", "attaching", "detaching")}   # its app is off or just restarts, so its copies need not run; one that failed is still marked
     whole = {r["spec"]["volumeName"] for r in replicas
-             if r["spec"].get("nodeID") != here and r["status"].get("currentState") in (("running", "stopped") if r["spec"]["volumeName"] in unused else ("running",))
+             if r["spec"].get("nodeID") != here and r["status"].get("currentState") in (("running", "stopped", "starting", "stopping") if r["spec"]["volumeName"] in closed else ("running",))
              and r["spec"].get("healthyAt") and not r["spec"].get("failedAt") and not r["metadata"].get("deletionTimestamp")}
     names = [(v["status"].get("kubernetesStatus") or {}).get("pvcName") or v["metadata"]["name"] for v in volumes if v["metadata"]["name"] not in whole]
     return "no whole copy on another machine: " + ", ".join(names[:5]) if names or not volumes else None
@@ -212,10 +267,7 @@ class World:
 
     def call(self, row, *what, seconds=60):
         """What the other half says on that machine, or None."""
-        if "login" in row:   # a desktop app far away
-            command, text = ["node", str(Path(__file__).with_name("t3_far.mjs")), what[0], row["login"], *what[1:]], ""
-        else:
-            command, text = ["python3", "-I", "-", "there", *what], Path(__file__).read_text()
+        command, text = ["python3", "-I", "-", "there", *what], Path(__file__).read_text()
         try:
             said = self.kubectl("-n", row["name"], "exec", "-i", row["pod"], "-c", "t3", "--", *command, seconds=seconds, text=text) if "pod" in row else run(*command, seconds=seconds, text=text).stdout
             return json.loads(said)
@@ -227,10 +279,10 @@ class World:
         """Whether this night began at the hour of the timer; asked once a night. systemd starts the job at once when an install moves the hour to one that has passed today:
         then the timer's file is newer than its hour. An hour is allowed for a computer that was asleep."""
         timer = run("systemctl", "--user", "show", "--property=TimersCalendar", "--value", "t3-nightly.timer").stdout
-        hour = re.search(r"OnCalendar=\*-\*-\* (\d\d):(\d\d):\d\d( UTC)? ;", timer)
+        hour = re.search(r"OnCalendar=\*-\*-\* (\d\d):(\d\d):\d\d ;", timer)
         if not hour:
-            raise Failed("the checks could not run, because the timer names no daily hour")
-        began = (time.gmtime if hour[3] else time.localtime)(self.began)
+            raise Failed("the checks could not run, because the timer names no daily hour in local time")
+        began = time.localtime(self.began)
         late = (began.tm_hour * 60 + began.tm_min - int(hour[1]) * 60 - int(hour[2])) % 1440
         return late < 60 and (HOME / ".config/systemd/user/t3-nightly.timer").stat().st_mtime < self.began // 60 * 60 - late * 60
 
@@ -247,47 +299,97 @@ class World:
         with urllib.request.urlopen("https://registry.npmjs.org/t3/nightly", timeout=30) as reply:
             return json.load(reply)["version"]
 
+    def approved(self, config):
+        return borrow("plane-sync/plane_sync_gate.py", "approval")((config / "schedule-approvals.yaml").read_text(), self.host, "t3-nightly")
+
+    def machines(self, config):
+        return json.loads((config / "t3-nightly.json").read_text())["machines"]
+
+    def notice(self, text):
+        pass
+
     def tell(self, text):
         """Why T3 did not take it, or None. One try."""
         return borrow("agent-harness/hooks/check_files_watch.py", "send")(HOME, text)
 
+    def patience(self):
+        return TELL_S
 
-def asleep(seen):
-    """Whether t3_far.mjs itself says that the machine does not answer. No word from it is a fault here."""
-    return seen.get("answers", "") is None
+
+class Mac(World):
+    """The work computer. launchd starts a missed night when the Mac wakes, so the job looks at the clock."""
+    def not_now(self):
+        at = time.localtime(self.now())
+        return None if at.tm_hour == 3 else "it is not between 03:00 and 04:00"
+
+    def stay_awake(self):
+        """The Mac does not doze off between the copy and the install. Two hours at most, because the job may wait all day to tell a failure. Nothing waits for this program."""
+        with contextlib.suppress(OSError):   # without it the look at the clock still protects the working day
+            return subprocess.Popen(["caffeinate", "-i", "-t", "7200", "-w", str(os.getpid())], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def too_late(self):
+        """The Mac may have slept during the copy or the download. T3 does not restart in the working day."""
+        return "it was 05:00 or later before the install" if time.localtime(self.now()).tm_hour >= 5 else None
+
+    def approved(self, config):
+        return True, None   # schedule-approvals.yaml is on the personal machines only
+
+    def machines(self, config):
+        return [{"name": "work-computer", "on": True, "app": True}]
+
+    def notice(self, text):
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+            run("osascript", "-e", "on run argv", "-e", 'display notification (item 1 of argv) with title "T3 update"', "-e", "end run", text)
+
+    def patience(self):
+        """Until 01:30: launchd starts no night while this one still runs."""
+        at = time.localtime(self.now())
+        return (25 * 60 + 30 - at.tm_hour * 60 - at.tm_min) % (24 * 60) * 60
 
 
 def visit(world, row, newest, line):
     """One machine. Fills its log line."""
-    seen, app = world.call(row, "look") or {}, "login" in row   # a desktop app keeps no record, may install a newer build still, and sleeps with its machine
+    seen, app = world.call(row, "look") or {}, "app" in row   # the desktop app: it keeps no record, may install a newer build still, and only T3 is updated there
     line["before"] = line["after"] = seen.get("answers")
     if not line["before"]:
-        if app and asleep(seen):
-            return line.update(result="skipped", why="it does not answer")
-        raise Failed(seen.get("failed") or ("the look at it ended without a word" if app else "T3 does not answer"))
+        if app and seen:
+            return line.update(result="skipped", why="T3 is not open")
+        raise Failed("T3 does not answer")
     if number(newest) > number(line["before"]):
-        begun = away = world.now()
-        said = world.call(row, "update", newest, seconds=1800 if app else 700) or {}
-        if said.get("lost"):   # before the install, so nothing was installed
-            if asleep(world.call(row, "look") or {}):
-                return line.update(result="skipped", why="it stopped answering before the install")
-            raise Failed("%s was not installed: %s" % (newest, said["lost"]))
-        if said.get("refused"):
-            raise Failed("T3 refused the update to %s: %s" % (newest, said["refused"]))
-        if app:   # the download took its own time
-            begun = away = world.now()
-        earlier, seen = seen.get("id"), {}
+        if app:
+            world.stay_awake()
+            # before the request: its download is ready for five minutes only
+            wrong = (world.call(row, "copy", seconds=3600) or {"failed": "no answer"})["failed"]
+            if wrong:
+                raise Failed("there is no good copy of the chats (%s), so T3 was not updated" % wrong)
+        away = world.now()
+        said = world.call(row, "update", newest, seconds=24 * 60 if app else 700) or {}
+        why = world.too_late() if app else None
+        if why:   # whatever T3 said: after a sleep its answer may be missing
+            return line.update(result="skipped", why=why)
+        if app and "refused" not in said:   # that was only the download
+            if "desktopUpdateToken" not in said:
+                raise Failed("T3 did not say that %s is ready to install" % newest)
+            away = world.now()
+            said = world.call(row, "install", said["desktopUpdateToken"], seconds=4 * 60) or {}
+        refused = said.get("refused")
+        if refused and app and re.search("already up to date|found no build of", refused):   # npm has a build before the app is offered it
+            return line.update(result="skipped", why=refused)
+        if refused:
+            raise Failed("T3 refused the update to %s: %s" % (newest, refused))
+        earlier, seen, looks = seen.get("id"), {}, 0
         while number(seen.get("answers") or "") < number(newest) if app else (seen.get("answers"), seen.get("status")) != (newest, "committed"):   # "accepted" is no success; from here on the job only looks
             line["after"] = seen.get("answers")
             if seen.get("answers") and seen.get("id") != earlier and seen.get("status") in ("rolled-back", "failed"):
                 raise Failed("%s went back to %s by itself (%s)" % (newest, seen["answers"], seen.get("reason")))
-            if world.now() - begun > WAIT_S:
-                raise Failed("%s is not there after %d minutes. T3 was left alone" % (newest, WAIT_S // 60))
-            world.sleep(60 if app else 15)   # each look at an app reads its login
+            if looks == LOOKS:
+                raise Failed("%s is not there after %d minutes. T3 was left alone" % (newest, LOOKS // 4))
+            looks += 1
+            world.sleep(15)
             seen = world.call(row, "look") or {}
             away = world.now() if seen.get("answers") == line["before"] else away
         line.update(after=seen["answers"], minutes_away=round((world.now() - away) / 60, 1))
-    if not app:   # its login has no right to
+    if not app:
         line["programs"] = world.call(row, "programs", seconds=3600) or [{"program": "every program", "result": "failed", "why": "no answer"}]
 
 
@@ -340,14 +442,14 @@ def log(line):
 
 def main(argv, world=None):
     if argv[:1] == ["there"]:
-        return print(json.dumps({"look": look, "update": update, "programs": programs}[argv[1]](*argv[2:])))
-    world, config = world or World(), HOME / ".config/agent-harness"
+        return print(json.dumps({"look": look, "copy": copy, "update": update, "install": install, "programs": programs}[argv[1]](*argv[2:])))
+    world, config = world or (Mac() if argv == ["mac"] else World()), HOME / ".config/agent-harness"
     LOGS.mkdir(parents=True, exist_ok=True)
-    begun = world.now()
+    until = world.now() + world.patience()
     deliver(world)   # what an earlier night could not tell; it never holds up this one
     if (config / "t3-nightly.off").exists():
         return print("t3-nightly: off (%s is there)" % (config / "t3-nightly.off"))
-    approved, why = borrow("plane-sync/plane_sync_gate.py", "approval")((config / "schedule-approvals.yaml").read_text(), world.host, "t3-nightly")
+    approved, why = world.approved(config)
     if not approved:
         return print("t3-nightly: off (its row in schedule-approvals.yaml: %s)" % why)
     with open(LOGS / "t3-nightly.lock", "a") as lock:   # shared with the job that applies the dotfiles on the agent host
@@ -359,12 +461,13 @@ def main(argv, world=None):
                 if not left:
                     return log(entry(world, "all", result="skipped", why="another job holds t3-nightly.lock"))
                 world.sleep(60)
-        told = night(world, json.loads((config / "t3-nightly.json").read_text())["machines"])
+        told = night(world, world.machines(config))
         if told:
             with open(LOGS / "t3-nightly.unsent", "a") as unsent:   # behind what still waits there
                 unsent.write(told + "\n\n")
+            world.notice(told)
     while error := deliver(world):   # without the lock: this computer's own T3 may be the one that is down
-        if world.now() - begun > TELL_S:
+        if world.now() > until:
             sys.exit("t3-nightly: T3 did not take the message (%s); it stays in %s" % (error, LOGS / "t3-nightly.unsent"))
         world.sleep(60)
 

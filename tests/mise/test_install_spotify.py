@@ -89,7 +89,7 @@ class InstallSpotifyTests(unittest.TestCase):
                 ignored = self.render(".chezmoiignore", profile, os_name, hostname).splitlines()
                 self.assertEqual(".config/mise/conf.d/spotify.toml" in ignored, not gets)
                 script = self.render("run_onchange_after_10_mise_bootstrap.sh.tmpl", profile, os_name, hostname).splitlines()
-                self.assertEqual("mise run install-spotify" in script, gets)
+                self.assertEqual("run_tasks install-spotify" in script, gets)
                 self.assertEqual(any(line.startswith("# Hash (Mac mini Spotify task)") for line in script), gets)
 
     def test_not_in_the_shared_config(self):

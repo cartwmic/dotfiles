@@ -167,7 +167,7 @@ class Command(unittest.TestCase):
                 (output, "# Design principles", "<!-- rule leak tier=4 -->", "leaked"),
                 (hook, "def merge_rule(walk, ctx):", "def merge_rule(walk, ctx):\n    return None", "personal/merge"),
                 (samples, '    "merge": (', '    "unknown": (', "RULES and breach samples differ"),
-                (hook, "RULES = (poll_rule,", "RULES = (", "RULES and breach samples differ"),
+                (hook, "RULES = (heredoc_rule,", "RULES = (", "RULES and breach samples differ"),
             ):
                 with self.subTest(reason=reason):
                     saved = file.read_text()

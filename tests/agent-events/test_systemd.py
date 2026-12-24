@@ -109,8 +109,11 @@ class UnitTest(unittest.TestCase):
             d = Path(tmp)
             (d / "agent-events.service").write_text(render(SERVICE)[0].stdout)
             shutil.copy(TIMER, d / "agent-events.timer")
+            runtime = d / "run"
+            runtime.mkdir(mode=0o700)
             r = subprocess.run(["systemd-analyze", "verify", "--user", str(d / "agent-events.service"), str(d / "agent-events.timer")],
-                               capture_output=True, text=True, timeout=60, cwd=tmp)
+                               capture_output=True, text=True, timeout=60, cwd=tmp, env=dict(os.environ, XDG_RUNTIME_DIR=str(runtime)))
+        self.assertNotIn("Failed to initialize manager", r.stderr)   # then it has read no unit at all
         bad = [l for l in r.stderr.splitlines() if "agent-events" in l and "/bin/sh" not in l and "agent-events run" not in l]
         self.assertEqual(bad, [], r.stderr)
 

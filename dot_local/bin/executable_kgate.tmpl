@@ -34,7 +34,7 @@ Contract
   files_in_memory (homelab, optional size, default 3Gi for each 4 CPUs booked: one memory-backed space holds the work tree, the shared git folder, /tmp (TMPDIR) and /var/tmp, so the job's files are not written to the node's disk; its size is added to the pod's memory request and limit. A job that fills it is 69 and names it. scratch_tmpfs and tmp_tmpfs then do nothing),
   files_on_disk (homelab, optional: the reason this job's files cannot be in memory; they are then on the node's disk, and scratch_tmpfs and tmp_tmpfs count again),
   shm (optional size, default 256Mi: /dev/shm is memory-backed at that size, not the container's 64 MiB; unlike the two above, its size is added to the pod's memory request and limit),
-  priority_class (homelab, optional: kgate, kgate-first or kgate-main; env KGATE_PRIORITY_CLASS overrides it), the exact tool
+  priority_class (homelab, optional: kgate, kgate-first or kgate-main{{ if eq .profile "personal" }}, and kgate-builder for `cluster-builder`{{ end }}; env KGATE_PRIORITY_CLASS overrides it), the exact tool
   versions the gate needs, 1Password references for its secrets. The pod checks the versions before CMD; a mismatch
   fails the job with the tool, expected and found.
   services = ["docker"] (homelab, opt-in) with a [docker] table (image pinned by digest, cpu, cpu_limit, memory, memory_limit,
@@ -136,6 +136,13 @@ PRIORITY_CLASS = "kgate"
 # It never evicts a running job. Opt-in per profile (coordinator decision #2874); the default stays PRIORITY_CLASS.
 # `kgate-main` (homelab#440, value -40, preemptionPolicy Never) sits ahead of both: the coordinator's main run asks for it with KGATE_PRIORITY_CLASS (decision #3034).
 PRIORITY_CLASSES = (PRIORITY_CLASS, "kgate-first", "kgate-main")
+{{- if eq .profile "personal" }}
+# `kgate-builder` is for a helper that builds (docs/cluster-builder.md): the homelab's quota of the same name counts these jobs, and check_unknown says what they are.
+BUILDER_CLASS = "kgate-builder"
+BUILDER_SECRETS = {"ANTHROPIC_API_KEY": "op://developer/CLIProxyAPI hub/kgate-builder"}   # the only secret such a job may have
+BUILDER_LABEL = {"kgate-code": "builder"}   # the homelab's network rule for it (k8s/kgate): the internet and the model proxy
+PRIORITY_CLASSES += (BUILDER_CLASS,)
+{{- end }}
 # What a kgate pod's own scheduling rules accept (pod_manifests and node_reason share these, so they cannot drift): arch amd64, and a
 # toleration for the homelab's optional taint only.
 POD_ARCH = "amd64"
@@ -193,14 +200,14 @@ HOMELAB_SERVICES = ("docker",)   # ... and for the homelab: a privileged dind si
 DOCKER_CLASS = "kgate-docker"
 DOCKER_HOST = "tcp://127.0.0.1:2375"   # the daemon listens on the pod's loopback only: no socket file, no group, no TLS
 DOCKER_READY_S = 120         # how long the dind sidecar has to pass its startup probe (`docker info`) when the profile says nothing
-DOCKER_SIDECAR_DISK, DOCKER_SIDECAR_DISK_LIMIT = "512Mi", "1Gi"   # the sidecar's own ephemeral-storage request and limit (its writable layer and logs). Every container has both, set here and not left to the API server (it admits a pod with none, and the kubelet enforces a pod's disk only when every container has a limit). Its images and layers are in the data root, an emptyDir sized by the pod's limit. They come out of the profile's disk: the job container gets the rest
-# A Docker pod's disk in total, when the profile says nothing (the plan's campaign default): the request, and the limit that is also the data root's sizeLimit. A profile that sets only the request gets the larger of this limit and the request.
+DOCKER_SIDECAR_DISK, DOCKER_SIDECAR_DISK_LIMIT = "512Mi", "1Gi"   # the sidecar's own ephemeral-storage request and limit (its writable layer and logs). Every container has both, set here and not left to the API server (it admits a pod with none, and the kubelet enforces a pod's disk only when every container has a limit). Its images and layers are in the data root: in memory (DOCKER_DATA), or with data_on_disk an emptyDir sized by the pod's limit. They come out of the profile's disk: the job container gets the rest
+# A Docker pod's disk in total, when the profile says nothing (the plan's campaign default): the request, and the limit that is also the data root's sizeLimit when the data is on disk. A profile that sets only the request gets the larger of this limit and the request.
 DOCKER_EPHEMERAL, DOCKER_EPHEMERAL_LIMIT = "24Gi", "40Gi"
 DOCKER_SETTLE_S, DOCKER_SETTLE_POLL_S = 5, 1   # after a CMD that failed, how long the pod's status is read again for the daemon's end: a docker client is cut off the moment the daemon dies, and the kubelet shows it about a second later
 DOCKER_SETTLE_CLOCK = time
 # A quota that counts only some pods: its name -> the PriorityClass it counts. A job refused by one holds back only the jobs it counts (queued_behind); any other quota counts every pod.
 # The homelab repo's `k8s/kgate/resource-quota-docker.yaml` is the other end; its test (`k8s/kgate/test_kgate_quota.py`) pins the same name and scope. If the two drift, a Docker ticket holds back everyone, as before.
-SCOPED_QUOTAS = {DOCKER_CLASS: DOCKER_CLASS}
+SCOPED_QUOTAS = {DOCKER_CLASS: DOCKER_CLASS{{ if eq .profile "personal" }}, BUILDER_CLASS: BUILDER_CLASS{{ end }}}
 # A sidecar's own peak memory, read inside it after CMD ends: /sys/fs/cgroup is the sidecar's own cgroup, so its memory.peak counts everything in it (for dind, every container the job ran: see
 # DOCKER_SIDECAR_COMMAND). $1 is the cgroup mount, for the tests.
 SIDECAR_PEAK_SH = 'root=${1:-/sys/fs/cgroup}; cat "$root/memory.peak" 2>/dev/null || cat "$root/memory.current" 2>/dev/null'
@@ -252,7 +259,7 @@ NOT_SCHEDULED = 75  # EX_TEMPFAIL: the homelab pod stayed Unschedulable for the 
 WAIT_S = 3600   # how long a job waits for its turn (--wait)
 SCHED_WAIT_S = 1800  # default scheduling deadline (--sched-wait, KGATE_SCHED_WAIT)
 # The PriorityClass values (the homelab repo's k8s/kgate/priorityclass*.yaml), for a pod whose spec has no resolved `priority` yet and for this job's own pod.
-PRIORITY_VALUES = {"kgate": -100, DOCKER_CLASS: -100, "kgate-first": -50, "kgate-main": -40}
+PRIORITY_VALUES = {"kgate": -100, DOCKER_CLASS: -100, {{ if eq .profile "personal" }}BUILDER_CLASS: -100, {{ end }}"kgate-first": -50, "kgate-main": -40}
 QUEUE_POLL_S = 3      # a queued job looks at the local queue (and, when it is first in line, at the cluster) this often
 QUEUE_LOCAL_POLL_S = 0.3   # while only another client on this machine is ahead (a local file read, no cluster call)
 QUEUE_QUIET_S = 5     # a wait on a neighbour's placement is not reported until it lasts this long; a full cluster is reported at once
@@ -398,7 +405,7 @@ def parse_profile(text):
         request = ephemeral or (DOCKER_EPHEMERAL if docker_job else EPHEMERAL_DEFAULT)
         if mem_bytes(ephemeral_limit) < mem_bytes(request):
             raise Unavailable("profile ephemeral_storage_limit must be at least ephemeral_storage, got ephemeral_storage_limit=%r and ephemeral_storage=%r" % (ephemeral_limit, request))
-    if docker_job:   # a Docker pod always has a disk request and a limit the kubelet enforces (the data root's sizeLimit is the limit)
+    if docker_job:   # a Docker pod always has a disk request and a limit the kubelet enforces (with data_on_disk the data root's sizeLimit is the limit)
         ephemeral = ephemeral or DOCKER_EPHEMERAL
         ephemeral_limit = ephemeral_limit or max(DOCKER_EPHEMERAL_LIMIT, ephemeral, key=mem_bytes)
         if mem_bytes(ephemeral) <= mem_bytes(DOCKER_SIDECAR_DISK) or mem_bytes(ephemeral_limit) <= mem_bytes(DOCKER_SIDECAR_DISK_LIMIT):
@@ -906,12 +913,12 @@ def shm_resources(memory, memory_limit, shm, scratch_extra=None):
     return plus_mem(memory, extra), plus_mem(memory_limit or memory, extra)
 
 
-def pod_manifests(job, image, cpu, memory, node, secret_env, pull, uid=1000, memory_limit=None, ephemeral=EPHEMERAL_DEFAULT, ephemeral_limit=None, priority_class=PRIORITY_CLASS, cpu_limit=None, scratch=None, per_cpu=1, tmp=None, docker=None, shm=None, scratch_extra=None, files=None, unknown=False):
+def pod_manifests(job, image, cpu, memory, node, secret_env, pull, uid=1000, memory_limit=None, ephemeral=EPHEMERAL_DEFAULT, ephemeral_limit=None, priority_class=PRIORITY_CLASS, cpu_limit=None, scratch=None, per_cpu=1, tmp=None, docker=None, shm=None, scratch_extra=None, files=None, unknown=None):
     """The Secrets and the Pod for one job, as one List. job = the id (also the pod's name). `ephemeral` is the pod's ephemeral-storage request (with `docker`, the pod's total: the sidecar's share is taken out for the job container);
     `ephemeral_limit` is the limit (the kubelet evicts a pod that writes past it); unset, it is EPHEMERAL_LIMIT_DEFAULT, or the request when that is larger.
     `priority_class` is the pod's PriorityClass; `cpu_limit` is the CPU limit, default `cpu` (the request). `files` is {"size", "own"} for a profile's files_in_memory (files_volume). `docker` is the profile's [docker] table: the pod then has a
-    privileged dind sidecar and the job container finds its daemon (docker_container). `unknown`: strange code gets the label of the network rule and a /cache of its own instead of the machine's."""
-    labels = {"app": "kgate", "kgate-job": job, **(UNKNOWN_LABEL if unknown else {})}
+    privileged dind sidecar and the job container finds its daemon (docker_container). `unknown`: strange code gets this label, which its network rule selects on, and a /cache of its own instead of the machine's."""
+    labels = {"app": "kgate", "kgate-job": job, **(unknown or {})}
     items = []
     if secret_env:
         items.append({"apiVersion": "v1", "kind": "Secret", "metadata": {"name": job + "-env", "labels": labels},
@@ -2797,6 +2804,12 @@ class Job:
             self.rec["standard"] = True
         if STANDARD:
             self.rec["code"] = "unknown" if self.unknown else "own"
+        self.code_label = UNKNOWN_LABEL if self.unknown else None
+{{- if eq .profile "personal" }}
+        self.builder = prof["priority_class"] == BUILDER_CLASS
+        if self.builder:
+            self.code_label = BUILDER_LABEL
+{{- end }}
         try:
             self.choose_languages(o.image or prof["image"])
         finally:   # also before a refusal
@@ -2835,6 +2848,10 @@ class Job:
             check_priority_class(env_class, prof["cluster"], "KGATE_PRIORITY_CLASS")
             if prof["docker"]:
                 raise docker_class_refused("KGATE_PRIORITY_CLASS")
+{{- if eq .profile "personal" }}
+            if BUILDER_CLASS in (env_class, prof["priority_class"]):   # the class decides the network rule and the secret
+                raise Unavailable("KGATE_PRIORITY_CLASS cannot give or take the class %s: only a settings file names it" % BUILDER_CLASS)
+{{- end }}
             prof["priority_class"] = env_class
         if prof["docker"]:
             prof["priority_class"] = DOCKER_CLASS
@@ -2898,7 +2915,8 @@ class Job:
         if unread:
             said = ["its kgate.toml is not read, standard set-up"]
         if self.unknown:
-            said.append("unknown repository (its origin address is missing or not under your own name): internet only, empty home and cache, no secrets")
+            said.append({{ if eq .profile "personal" }}"a helper's copy: internet and model proxy only, empty home and cache, one secret" if self.builder else
+                        {{ end }}"unknown repository (its origin address is missing or not under your own name): internet only, empty home and cache, no secrets")
         if self.fetches:
             said.insert(1, "fetches " + ", ".join(self.fetches))
         if said:
@@ -2906,7 +2924,12 @@ class Job:
 
     def check_unknown(self, prof):
         """Refuse what an unknown repository does not get."""
-        if self.unknown and (prof["secrets"] or prof["docker"] or prof["cluster"] != "homelab"):
+{{- if eq .profile "personal" }}
+        # A helper that builds has the class BUILDER_CLASS: it gets its key for the model proxy, and its rule opens that proxy.
+        if self.builder and not (self.unknown and prof["secrets"] == BUILDER_SECRETS):
+            raise Unavailable("the class %s is for a helper that builds: a copy without an origin address, with the helpers' own key as its one secret. `cluster-builder start BRIEF` makes such a job" % BUILDER_CLASS)
+{{- end }}
+        if self.unknown and (prof["secrets"]{{ if eq .profile "personal" }} and not self.builder{{ end }} or prof["docker"] or prof["cluster"] != "homelab"):
             what = "secrets" if prof["secrets"] else "Docker" if prof["docker"] else "another cluster"
             raise Unavailable("an unknown repository does not get %s. Without a settings file it runs: %s" % (what, self.without_profile()))
 
@@ -3017,9 +3040,9 @@ class Job:
             rules = [r["spec"] for r in json.loads(done.stdout)["items"]]
         except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError):
             rules = []
-        if not any(r.get("podSelector") == {"matchLabels": UNKNOWN_LABEL} and "Egress" in r.get("policyTypes", ()) for r in rules):
-            raise Unavailable("the network rule for unknown code was not found on the cluster, so no pod was made. The rule is k8s/kgate in the homelab repository; "
-                              "with it this works as you typed it: %s" % self.again())
+        if not any(r.get("podSelector") == {"matchLabels": self.code_label} and "Egress" in r.get("policyTypes", ()) for r in rules):
+            raise Unavailable("the network rule for %s was not found on the cluster, so no pod was made. The rule is k8s/kgate in the homelab repository; "
+                              "with it this works as you typed it: %s" % ({{ if eq .profile "personal" }}"helpers that build" if self.builder else {{ end }}"unknown code", self.again()))
 
     def check_nodes(self):
         """Homelab: refuse a job no machine can take before its pod is made. A pod that matches no node is never scheduled: it sits Pending, holds its CPU in the quota and
@@ -3548,7 +3571,7 @@ class Job:
             manifests = pod_manifests(self.id, image, cpu, mem, o.node, secret_env, pull, job["uid"], memory_limit=mem_limit,
                                       ephemeral=prof["ephemeral_storage"] or EPHEMERAL_DEFAULT, ephemeral_limit=prof["ephemeral_storage_limit"],
                                       priority_class=prof["priority_class"] or PRIORITY_CLASS, cpu_limit=prof["cpu_limit"],
-                                      scratch=prof["scratch_tmpfs"], tmp=prof["tmp_tmpfs"], shm=prof["shm"], per_cpu=prof["workers_per_cpu"], docker=prof["docker"], scratch_extra=prof["scratch_extra"], files=memory_files, unknown=self.unknown)
+                                      scratch=prof["scratch_tmpfs"], tmp=prof["tmp_tmpfs"], shm=prof["shm"], per_cpu=prof["workers_per_cpu"], docker=prof["docker"], scratch_extra=prof["scratch_extra"], files=memory_files, unknown=self.code_label)
             if prof["docker"]:
                 self.sidecar = "dind"
                 self.rec["services"] = ["docker"]
@@ -3560,9 +3583,9 @@ class Job:
                 if self.cluster.kind != "kubectl":
                     gone = self.evicted()
                     if gone:   # read before cleanup deletes the pod; the result is still unknown (CMD may have had effects), so exit 69 and no rerun
-                        raise Unavailable("evicted: " + gone)
+                        raise Unavailable("; ".join(filter(None, ("evicted: " + gone, self.docker_data_reason()))))
                     why = self.end_reason_text()
-                    trouble = self.files_reason("OOMKilled" in why or "oom_kill" in why)
+                    trouble = "; ".join(filter(None, (self.docker_data_reason(), self.files_reason("OOMKilled" in why or "oom_kill" in why))))
                     if trouble:   # part of why the pod went, so the record's lost_pod says it too
                         self.rec["lost_pod"] = "; ".join(filter(None, (self.rec.get("lost_pod"), trouble)))
                         why = "; pod end reason: " + self.rec["lost_pod"]
@@ -3611,7 +3634,8 @@ class Job:
             raise Unavailable("the network rule for unknown code was not seen in force on %s: the job may reach the home network, so nothing of the repository ran. The rule is k8s/kgate in the homelab repository; "
                               "with it this works as you typed it: %s" % (self.rec["node"], self.again()))
         docker_full = self.docker_data_reason()
-        trouble = docker_full or self.files_reason()
+        own_files = self.files_reason()   # also when Docker's space is the reason: the record has both
+        trouble = docker_full or own_files
         if trouble and "running" not in seen:
             raise Unavailable(trouble + " (CMD not run)")
         if "hash" in seen and seen["hash"].startswith("MISMATCH"):
@@ -3839,6 +3863,10 @@ SUMMARIES = (   # the line each runner ends with: `count` is the number of skipp
     re.compile(r"^ *\d+ pass\n(?: *(?P<count>\d+) skip\n)?", re.M))                                                                          # bun test
 
 
+OTHER_TESTS = ("run it with the project's own test command from its own folder, for example `run-and-wake -- kgate -- go test ./...`, `run-and-wake -- kgate -- cargo test --workspace` "
+               "or `run-and-wake -- kgate -- mvn test`")   # the same for every folder: which command is right is written in the project, and a wrong one can look like a passed test
+
+
 class Refused(Exception):
     """`kgate test` cannot place what was typed. The message says what to type instead."""
 
@@ -3958,28 +3986,15 @@ def test_plan(args):
         if name:
             raise Refused("a test name needs its file: type `kgate test FILE NAME`")
         if python and js:
-            raise Refused("%s has Python and JavaScript tests: type one file at a time, or `run-and-wake -- kgate -- python3 -m unittest discover -s %s` for its Python tests" % (asked, shlex.quote(os.path.relpath(path, root or os.getcwd()))))
+            raise Refused("%s has Python and JavaScript tests: type one file at a time" % asked)
     else:
         python, js = ([path] if pattern.fullmatch(os.path.basename(path)) else [] for pattern in (PY_TEST, JS_TEST))
     if not python and not js:
-        raise Refused("%s has no test file (test_*.py, *_test.py, *.test.ts and the like): for any other command type `%s`" % (asked, other_tests(path, root) if STANDARD and root else "run-and-wake -- kgate -- CMD"))
+        raise Refused("%s has no Python or JavaScript test file (test_*.py, *_test.py, *.test.ts and the like), and `kgate test` runs no others: %s" % (asked, OTHER_TESTS))
     cwd, cmd, one, note = (python_plan if python else js_plan)(path, python or js, name, root or folder)
     if STANDARD and root:   # every repository has settings then, and strange code does not run on this computer
         return cwd, cmd, one and own_repository(root), note, True
     return cwd, cmd, one, note, bool(root) and os.path.exists(os.path.join(root, "kgate.toml"))
-
-
-def other_tests(path, root):
-    """What to type for tests in another language, of a file's folder or of a folder and all below it: the usual command, in the folder that holds the project's own file. The job
-    fetches the language."""
-    folder = path if os.path.isdir(path) else os.path.dirname(path)
-    for name, cmd in (("go.mod", "go test %s"), ("Cargo.toml", "cargo test"), ("pom.xml", "mvn test"), ("Gemfile", "sh -c 'bundle install && bundle exec rake test'")):
-        at = nearest(folder, root, name)
-        if at:
-            package = "./" + os.path.relpath(folder, at) + ("/..." if folder == path else "")
-            cmd = cmd.replace("%s", shlex.quote(package.replace("/./", "/")))
-            return ("" if at == os.getcwd() else "cd %s && " % shlex.quote(os.path.relpath(at))) + "run-and-wake -- kgate -- " + cmd
-    return "run-and-wake -- kgate -- CMD"
 
 
 def plain(text):

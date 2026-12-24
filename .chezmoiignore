@@ -219,6 +219,8 @@ bin/**
 .local/bin/open-items
 # gate-park: the one command for a recommendation on an open gate (personal only; it reads open-items).
 .local/bin/gate-park
+# cluster-builder: hands a task to a helper in a throwaway container on the cluster (personal only: the work computer has no such cluster; docs/cluster-builder.md).
+.local/bin/cluster-builder
 # decision-close: withdraws the open decision cards about one item (gate-mover run B, B5; personal only, like decision-open).
 .local/bin/decision-close
 # plan-record: checks the record that comes with a plan sent for approval (personal only; decision-open runs it).
@@ -416,6 +418,13 @@ Library/LaunchAgents/local.heavy-gate-watchdog.plist
 .config/agent-harness/agent-host-follow
 {{- end }}
 
+{{- if not (includeTemplate "plane_shared" . | fromJson).host }}
+# 1Password's extension in the daily Chromium: the command, its policy and the script that runs it. Only on omarchy, as the owner approved it: no other computer, personal Linux or not.
+.local/bin/browser-1password
+.local/share/chromium-policies/1password-extension.json
+96_chromium_1password_linux.sh
+{{- end }}
+
 {{- /* main-audit on/off (the same logic is in run_onchange_after_97_main_audit_systemd.sh.tmpl; keep the two in step). chezmoi data mainAudit.enabled is "true" or "false". Default: true on the personal profile on Linux, false elsewhere.
 Personal Linux is the only place the timer can run, so `true` anywhere else fails the render, and any other value fails too, so a typo applies nothing. It reads this host's own home, not agentHost.disableTimers. */ -}}
 {{- $mainAuditDefault := and (eq (printf "%v" (dig "profile" "" .)) "personal") (eq .chezmoi.os "linux") -}}
@@ -441,16 +450,19 @@ Personal Linux is the only place the timer can run, so `true` anywhere else fail
 {{- end }}
 {{- if or (ne .profile "personal") (ne .chezmoi.os "linux") (includeTemplate "container" . | fromJson).enabled }}
 # check-files (the ten-minute look at the files of the safety checks): the script, its timer units and the loader. Personal Linux only, not the pod (no systemd).
-.local/share/agent-harness/hooks/check_files_watch.py
 .config/systemd/user/check-files.service
 .config/systemd/user/check-files.timer
 98_check_files_systemd.sh
 # t3-nightly (the nightly update of T3 and the agent programs, docs/t3-nightly.md): the script, its settings, its timer units and the loader. It runs on the personal desktop and reaches the pods from there.
-.local/share/agent-harness/t3-nightly
 .config/agent-harness/t3-nightly.json
 .config/systemd/user/t3-nightly.service
 .config/systemd/user/t3-nightly.timer
 98_t3_nightly_systemd.sh
+{{-   if or (ne .profile "axon-work-computer") (ne .chezmoi.os "darwin") }}
+# Both scripts are on the work Mac too: its T3 updates itself with the first and sends its message with the second.
+.local/share/agent-harness/t3-nightly
+.local/share/agent-harness/hooks/check_files_watch.py
+{{-   end }}
 {{- end }}
 
 {{- if ne (includeTemplate "mac_backup_config" .) "true" }}
@@ -474,6 +486,9 @@ Personal Linux is the only place the timer can run, so `true` anywhere else fail
 # The daily pull of the work coordinator's checkout (cartwmic/coordinator#1083) and the script that loads it: work macOS only. Personal hosts upgrade through their own deploy path.
 Library/LaunchAgents/local.coordinator-pull-main.plist
 92_coordinator_pull_main_launchd.sh
+# The nightly T3 update of the work computer (docs/t3-nightly.md) and its loader: work macOS only.
+Library/LaunchAgents/local.t3-nightly.plist
+98_t3_nightly_launchd.sh
 {{- end }}
 
 {{- if ne .chezmoi.os "darwin" }}

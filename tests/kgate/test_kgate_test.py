@@ -113,7 +113,7 @@ class Plan(unittest.TestCase):
         self.refused("tests/test_nope.py")
         self.refused("deep/one", "C.test_a")
         self.assertIn("kgate test deep/one", self.refused("deep"))
-        self.assertIn("discover -s tests", self.refused("tests"))
+        self.assertIn("type one file at a time", self.refused("tests"))
         self.assertIn("vitest", self.refused("src/a.test.ts"))
 
     def test_a_folder_says_which_folders_below_it_do_not_run(self):

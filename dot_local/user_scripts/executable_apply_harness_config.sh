@@ -39,7 +39,10 @@ ensure_parent() {
 # The one owner-only writer. Every generated file that can hold a resolved value goes through it, and so do the Pi and Cursor
 # MCP files: a new file is created with the given mode (0600, or 0700 for the executable Claude script), and an existing
 # one is narrowed to it. Use it as: python_private FILE... <<'PY' ... PY, the Python on stdin; sys.argv[1:] are the arguments.
+# RETIRED_EVERYWHERE: servers taken out of every agent program. Each step below removes a stored entry of that name also when no record says this script wrote it
+# (an entry from before the records, or settings restored without them). A name canonical has is never removed. context7: documentation look-ups, removed on 24 Dec 2026.
 WRITE_PRIVATE_PY='import os, sys
+RETIRED_EVERYWHERE = ("context7",)
 def write_private(path, text, mode=0o600):
     # The file can hold a resolved value such as an API key, so only its owner may read it.
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
@@ -305,11 +308,6 @@ lines = [
     "  echo \"[apply_harness_config:claude:mcp] $1\"",
     "}",
     "",
-    "if ! command -v \"${CLAUDE_BIN:-claude}\" >/dev/null 2>&1; then",
-    "  log \"claude CLI not found; generated commands only\"",
-    "  exit 0",
-    "fi",
-    "",
     "# Claude's registration command skips a name that exists, so a changed canonical entry never reached Claude. Compare the stored user-scope",
     "# entry with the canonical one: missing -> add; same -> leave it alone (a server's stored sign-in survives); different -> remove, then add.",
     "stored_state() {",
@@ -328,6 +326,31 @@ lines = [
     "EOF",
     "}",
     "",
+    "is_stored() {",
+    "  state=0",
+    "  stored_state \"$1\" '{}' || state=$?",
+    "  [ \"$state\" -ne 10 ]",
+    "}",
+    "",
+    "# For a server of RETIRED_EVERYWHERE: Claude removes the entry itself, and where it is missing or fails, the entry is taken out of its file.",
+    "drop_retired() {",
+    "  is_stored \"$1\" || return 0",
+    "  \"${CLAUDE_BIN:-claude}\" mcp remove -s user \"$1\" >/dev/null 2>&1 || true",
+    "  if is_stored \"$1\"; then",
+    "    python3 - \"$1\" <<'EOF' || { log \"$1: retired, but it could not be removed\"; return 0; }",
+    "import json, os, sys, tempfile",
+    "path = os.path.realpath(os.path.join(os.environ.get('CLAUDE_CONFIG_DIR') or os.path.expanduser('~'), '.claude.json'))",
+    "data = json.load(open(path))",
+    "del data['mcpServers'][sys.argv[1]]",
+    "handle, part = tempfile.mkstemp(dir=os.path.dirname(path))",
+    "with os.fdopen(handle, 'w') as out:",
+    "    json.dump(data, out, indent=2)",
+    "os.replace(part, path)",
+    "EOF",
+    "  fi",
+    "  log \"$1: retired, removed\"",
+    "}",
+    "",
     "sync_server() {",
     "  name=$1; desired=$2; shift 2",
     "  state=0",
@@ -341,6 +364,16 @@ lines = [
     "    *) \"$@\" || true ;;",
     "  esac",
     "}",
+    "",
+]
+
+lines += [f"drop_retired {json.dumps(name)}" for name in RETIRED_EVERYWHERE if name not in servers]
+lines += [
+    "",
+    "if ! command -v \"${CLAUDE_BIN:-claude}\" >/dev/null 2>&1; then",
+    "  log \"claude CLI not found; generated commands only\"",
+    "  exit 0",
+    "fi",
     "",
 ]
 
@@ -526,6 +559,19 @@ def names(text):
 
 
 harness = names(block)  # rendered now
+retired = set(RETIRED_EVERYWHERE) - harness
+harness |= retired
+
+
+def without_retired(text):
+    """The text outside our block without the tables of a retired server; comments stay."""
+    kept, inside = [], False
+    for line in text.splitlines(keepends=True):
+        if header_re.match(line):
+            inside = server_name(line) in retired
+        if not inside or line.lstrip().startswith("#"):
+            kept.append(line)
+    return "".join(kept)
 
 
 top_keys, foreign_tables = [], []
@@ -553,6 +599,7 @@ if begin in content and end in content:
     prefix, suffix = content[:start], content[finish:].lstrip("\n")
 else:
     prefix, suffix = content, ""
+prefix, suffix = without_retired(prefix), without_retired(suffix)
 
 top_text = "\n".join(top_keys).strip("\n")
 tables_text = "\n".join(foreign_tables).strip("\n")
@@ -733,7 +780,7 @@ target_path = pathlib.Path(sys.argv[2])
 managed_path = pathlib.Path(sys.argv[3])
 
 # Harness-managed before the managed-names record existed, since removed from canonical.
-RETIRED = {"furi", "automation-mcp"}
+RETIRED = {"furi", "automation-mcp", *RETIRED_EVERYWHERE}
 
 harness = json.loads(harness_path.read_text())
 harness_servers = harness.get("mcpServers", {})
@@ -858,12 +905,12 @@ if target_path.exists() and target_path.read_text().strip():
         say(f"Cursor: {target_path} is not a JSON object with an mcpServers object; left as it is")
         sys.exit(0)
 
-previous = set()
+previous = set(RETIRED_EVERYWHERE)
 if managed_path.exists():
     try:
-        previous = set(json.loads(managed_path.read_text()))
+        previous |= set(json.loads(managed_path.read_text()))
     except (ValueError, TypeError):
-        pass  # unreadable record: prune nothing
+        pass  # unreadable record: prune only the retired names
 
 old_servers = existing.get("mcpServers", {})
 stale = sorted(n for n in previous if n in old_servers and n not in add)
@@ -1003,12 +1050,12 @@ if target_path.exists() and target_path.read_text().strip():
         flush()
         sys.exit(0)
 
-previous = set()
+previous = set(RETIRED_EVERYWHERE)
 if managed_path.exists():
     try:
-        previous = set(json.loads(managed_path.read_text()))
+        previous |= set(json.loads(managed_path.read_text()))
     except (ValueError, TypeError):
-        pass  # unreadable record: prune nothing
+        pass  # unreadable record: prune only the retired names
 
 old_servers = existing.get("mcpServers", {})
 stale = sorted(n for n in previous if n in old_servers and n not in add)

@@ -105,8 +105,6 @@ class PersonalRender(unittest.TestCase):
             '    """ISSUE_OPEN, from gh_surface\'s verdict: an issue made by `gh issue create`, a REST POST on `issues` or the graphql `createIssue` has to go through `issue-open`. It waits until',
         '    checks the title and the body for private details."""':
             '    the coordinator checkout holds the claims command; the refusals of the table (an issue\'s text, `gh issue delete`) do not wait, since they name no tool to install."""',
-        '    "Run the job with `run-and-wake -- <cmd>` and end your turn: the end of the job wakes you."':
-            '    "Run the job with `run-and-wake -- <cmd>`: builders wait for it as run-and-wake says, and other seats end their turn."',
         '    if ctx.profile not in GATE_PROFILES:':
             '    if ctx.profile not in GATE_PROFILES or not _issue_open_armed(ctx):',
     }
@@ -119,7 +117,7 @@ class PersonalRender(unittest.TestCase):
             self.assertIn(personal_line, personal)
             self.assertIn(work_line, work)
         lines = [self.REWORDED.get(l, l) for l in self.strip_switch(self.personal).splitlines()]
-        self.assertEqual([l for l in lines if l not in work and not l.startswith(("RULES = (", '"""Seventeen refusals'))], [])
+        self.assertEqual([l for l in lines if l not in work and not l.startswith(("RULES = (", '"""The refusals for'))], [])
 
     @staticmethod
     def strip_switch(text):
@@ -137,7 +135,7 @@ class PersonalRender(unittest.TestCase):
 
     def test_the_merge_refusal_ends_at_its_last_rule_with_no_hint_for_the_retired_bump(self):
         bash_rules = _load_personal_bash_rules()
-        said = bash_rules._merge_bare(bash_rules.Context(tool="Bash", profile="personal", env={"HOME": "/nonexistent"}, cwd="/work", read_file=lambda path: None,
+        said = bash_rules._merge_bare(bash_rules.Context(profile="personal", env={"HOME": "/nonexistent"}, cwd="/work", read_file=lambda path: None,
                                                          origin_of=lambda directory: None, platform="linux"))
         self.assertTrue(said.endswith("and a description with no Proven section)."), said[-200:])
         self.assertNotIn("loop_engine_bump", self.personal)
@@ -146,7 +144,7 @@ class PersonalRender(unittest.TestCase):
         bash_rules = _load_personal_bash_rules()
 
         def refusal(text):
-            ctx = bash_rules.Context(tool="Bash", profile="personal", env={"HOME": "/nonexistent"}, cwd="/work", read_file=lambda path: None, origin_of=lambda directory: None,
+            ctx = bash_rules.Context(profile="personal", env={"HOME": "/nonexistent"}, cwd="/work", read_file=lambda path: None, origin_of=lambda directory: None,
                                      platform="linux", visibility=lambda repo: "public")
             return str(bash_rules.refusal(text, ctx)[1])
         reply = refusal("gh pr comment 5 -R o/r --body hello")
@@ -167,11 +165,10 @@ class PersonalRender(unittest.TestCase):
             live = os.path.join(home, "git", "coordinator")
 
             def ctx(cwd="/work", raw=False, **kw):
-                return bash_rules.Context(tool="Bash", profile="personal", env={"HOME": home, "LAND_RAW_MERGE": "1" if raw else "0"}, cwd=cwd, read_file=lambda path: None,
+                return bash_rules.Context(profile="personal", env={"HOME": home, "LAND_RAW_MERGE": "1" if raw else "0"}, cwd=cwd, read_file=lambda path: None,
                                           origin_of=lambda directory: None, platform="linux", **kw)
 
             cases = [
-                ("poll", "until test -f /tmp/done; do sleep 2; done", {}),
                 ("heredoc", "cat > /tmp/x.md <<EOF\nnow `date`\nEOF", {}),
                 ("kube", "kubectl --context example-context get pods", {}),
                 ("rollout", "kubectl rollout restart deployment/agent-host -n agent-host", {}),
@@ -218,7 +215,7 @@ class PersonalRender(unittest.TestCase):
                     self.assertIsNone(bash_rules.refusal(text, ctx(**kw)))
 
             active = [rule for rule in bash_rules.RULES if rule not in (bash_rules.shartifacts_link_rule, bash_rules.live_git_rule)]
-            self.assertEqual(len(active), 17)
+            self.assertEqual(len(active), 16)
             self.assertEqual(refused_by, {rule.__name__.replace("_rule", "") for rule in active})
             self.assertNotIn("ledger", (bash_rules.__doc__ or "").lower())
 
