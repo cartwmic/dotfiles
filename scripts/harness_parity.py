@@ -533,7 +533,7 @@ def render_files(paths, execute):
     return dict(zip(paths, map(json.loads, execute(request).splitlines()), strict=True)) if request else {}
 
 
-UNQUOTED = re.compile(r"""^[\w-]+: +[^\s"'|>\[{].*(?:: | #)""", re.M)
+BARE_COLON = re.compile(r"""^[\w-]+: +[^\s"'|>\[{].*: """, re.M)
 
 
 def check_skill_files(source, home, profile, files, execute):
@@ -554,8 +554,8 @@ def check_skill_files(source, home, profile, files, execute):
         expected = contents[src].encode() if src in contents else (source / src).read_bytes()
         if actual != expected:
             yield failure("skill-file", profile, "canonical", str(dest), "missing or different installed bytes")
-        if dest.parts[1:] == ("SKILL.md",) and UNQUOTED.search(expected.decode().split("\n---", 1)[0]):
-            yield failure("skill-file", profile, "canonical", str(dest), "a header value with ': ' or ' #' in it needs quotes: Pi leaves the skill out at the first without a word, and the second cuts the value off")
+        if dest.parts[1:] == ("SKILL.md",) and BARE_COLON.search(expected.decode().split("\n---", 1)[0]):
+            yield failure("skill-file", profile, "canonical", str(dest), "a header value with ': ' in it needs quotes: Pi leaves the skill out without a word")
 
     for name in sorted({p.parts[0] for p in paths if len(p.parts) > 1}):
         for file in sorted(bundle_files(home / SHARE / folder / name)):

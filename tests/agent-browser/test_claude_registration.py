@@ -66,30 +66,47 @@ class ClaudeEnvTest(unittest.TestCase):
 
 
 class ClaudeRetiredTest(unittest.TestCase):
-    """browser-harness and context7 are retired on both profiles: the Claude step removes a stored entry when canonical lacks it, and leaves a name
-    alone when canonical has it. A fake claude records its calls."""
+    """browser-harness and context7 are retired on both profiles: after the Claude step no stored entry of theirs is left, also when the claude
+    program is missing or fails. A name canonical has, and every other entry and key of the file, stays."""
 
-    def calls(self, servers):
+    STORED = {"mcpServers": {"browser-harness": {"command": "uvx"}, "context7": {"url": "https://x.test", "headers": {"K": "made-up"}}, "mine": {"command": "m"}}, "other": 1}
+
+    def left(self, claude, servers=None):
         with tempfile.TemporaryDirectory() as t:
             tmp = Path(t)
-            script, home, env = generate_claude_script(tmp, json.dumps({"mcpServers": servers}))
-            log = tmp / "claude.log"
-            fake = tmp / "claude"
-            fake.write_text('#!/bin/sh\necho "$@" >> "$FAKE_LOG"\nexit 0\n')
-            fake.chmod(0o755)
-            r = subprocess.run(["sh", str(script)], env=dict(env, CLAUDE_BIN=str(fake), FAKE_LOG=str(log)), capture_output=True, text=True, timeout=60)
+            script, home, env = generate_claude_script(tmp, json.dumps({"mcpServers": servers or {}}))
+            stored = home / ".claude.json"
+            stored.write_text(json.dumps(self.STORED))
+            stored.chmod(0o600)
+            if claude is None:
+                env["CLAUDE_BIN"] = str(tmp / "no-claude")
+            elif claude != "real":
+                fake = tmp / "claude"
+                fake.write_text("#!/bin/sh\n" + claude)
+                fake.chmod(0o755)
+                env["CLAUDE_BIN"] = str(fake)
+            r = subprocess.run(["sh", str(script)], env=env, capture_output=True, text=True, timeout=60)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-            return log.read_text().splitlines(), r.stdout
+            self.assertNotIn("made-up", r.stdout + r.stderr)
+            self.assertEqual(stored.stat().st_mode & 0o777, 0o600)
+            return json.loads(stored.read_text()), r.stdout
 
-    def test_a_stored_retired_server_is_removed_when_canonical_lacks_it(self):
-        calls, out = self.calls({"browse": {"command": "/x/browse", "args": ["mcp"]}})
-        for name in ("browser-harness", "context7"):
-            self.assertIn("mcp remove -s user " + name, calls)
-            self.assertIn(name + ": retired, removed", out)
+    def test_no_stored_retired_server_is_left_when_claude_is_missing_fails_or_does_nothing(self):
+        for claude in (None, "exit 1\n", "exit 0\n"):
+            with self.subTest(claude=claude):
+                data, out = self.left(claude)
+                self.assertEqual((set(data["mcpServers"]), data["other"]), ({"mine"}, 1))
+                for name in ("browser-harness", "context7"):
+                    self.assertIn(name + ": retired, removed", out)
 
-    def test_a_stored_retired_name_is_kept_when_canonical_has_it(self):   # the guard in RETIRED's loop
-        calls, _ = self.calls({"browser-harness": {"command": "uvx", "args": ["x"]}})
-        self.assertNotIn("mcp remove -s user browser-harness", calls)
+    @unittest.skipUnless(CLAUDE, "needs the claude CLI")
+    def test_the_real_claude_removes_them(self):
+        data, _ = self.left("real")
+        self.assertEqual(set(data["mcpServers"]), {"mine"})
+
+    def test_a_stored_retired_name_is_kept_when_canonical_has_it(self):
+        data, _ = self.left("exit 1\n", {"browser-harness": {"command": "uvx", "args": ["x"]}})
+        self.assertEqual(set(data["mcpServers"]), {"browser-harness", "mine"})
 
 
 @unittest.skipUnless(CLAUDE, "needs the claude CLI")

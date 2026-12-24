@@ -318,12 +318,13 @@ class PruneTests(unittest.TestCase):
 
     def test_retired_names_from_before_the_record_are_pruned(self):
         w = self.world()
-        self.seed_pi(w, {"furi": {"command": "furi"}, "automation-mcp": {"command": "am"}, "mine": {"command": "m"}})
+        self.seed_pi(w, {"furi": {"command": "furi"}, "automation-mcp": {"command": "am"}, "context7": {"url": "https://x.test"}, "mine": {"command": "m"}})
         r = w.run("pi")
         self.assertEqual(r.returncode, 0, r.stderr)
         s = w.pi_servers()
         self.assertNotIn("furi", s)
         self.assertNotIn("automation-mcp", s)
+        self.assertNotIn("context7", s)
         self.assertIn("mine", s)
 
     def test_user_entry_never_in_canonical_survives_repeated_applies(self):

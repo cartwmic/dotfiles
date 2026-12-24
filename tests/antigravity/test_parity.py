@@ -109,6 +109,13 @@ class AntigravityParity(unittest.TestCase):
         self.assertNotIn("gone", a.servers())
         self.assertIn("mine", a.servers())
 
+    def test_a_retired_server_goes_without_a_record_of_it(self):
+        a = Apply(self)
+        a.mcp.write_text(json.dumps({"mcpServers": {"mine": {"command": "x"}, "context7": {"serverUrl": "https://x.test", "headers": {"K": "made-up"}}}}))
+        a.run()
+        self.assertNotIn("context7", a.servers())
+        self.assertIn("mine", a.servers())
+
     def test_a_file_that_is_not_json_is_left_alone(self):
         a = Apply(self)
         a.mcp.write_text("not json")

@@ -176,6 +176,13 @@ class ApplyCursor(unittest.TestCase):
         self.assertNotIn("ticktick", b.servers())
         self.assertIn("Pruned Cursor MCP server no longer in canonical: ticktick", r.stdout)
 
+    def test_a_retired_server_goes_without_a_record_of_it(self):
+        a = Apply(self, "personal")
+        a.mcp.write_text(json.dumps({"mcpServers": {"mine": FOREIGN, "context7": {"url": "https://x.test", "headers": {"K": "made-up"}}}}))
+        a.run()
+        self.assertNotIn("context7", a.servers())
+        self.assertEqual(a.servers()["mine"], FOREIGN)
+
     def test_a_server_dropped_from_canonical_is_pruned_but_a_foreign_one_stays(self):
         a = Apply(self, "personal")
         a.mcp.write_text(json.dumps({"mcpServers": {"mine": FOREIGN}}))
