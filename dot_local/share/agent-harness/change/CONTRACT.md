@@ -137,9 +137,9 @@ it has no closeout. An approved request that was replaced later needs a closeout
 
 ## Review
 
-First the builder checks the diff against each approved line and fixes
-what does not hold. Then the lead does the same. Nothing records or blocks
-on these two checks.
+First whoever built the change checks the diff against each approved line and
+fixes what does not hold. If a helper built it, the lead then does the same.
+Nothing records or blocks on these checks.
 
 After that, and after the tests pass, run `change review 42` from the
 checkout, on the same machine as `land`. The PR must not be a draft. It

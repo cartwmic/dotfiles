@@ -146,8 +146,17 @@ class SeatRules(unittest.TestCase):
         for seat in ("reviewer", "computer"):
             self.assertNotIn("t3_thread_organize", rules(seat), "only a lead and the Coordinator close a workstream")
 
-    def test_a_lead_starts_in_personal_hq_and_gives_its_own_thread_to_its_runs(self):
-        self.need("coordinator", ("start a new lead when nobody has it, as a top-level thread on the lead seat in `personal hq`",))
+    def test_an_ordinary_change_gets_one_agent_and_only_a_project_gets_a_lead(self):
+        self.need("coordinator", ("Start a new agent for each ordinary change, as a top-level thread on the lead seat in `personal hq`", "two or three small items when they belong together",
+                                  "a project whose parts depend on each other to a lead", "then the board item, the owner's exact words with the message they stand in"))
+        self.need("lead", ("Carry one ordinary change alone from the owner's request to the closeout", "Lead other agents only when your brief is a project whose parts depend on each other",
+                           "- In a project, hand a part", "send the landing thread named in your brief one message"))
+
+    def test_an_answer_to_a_card_goes_straight_to_the_thread_that_asked(self):
+        self.need("coordinator", ("put the thread that asked in `replyThreadId`: the answer goes straight to it",))
+        self.assertNotIn("relay answers", rules("coordinator"))
+
+    def test_a_lead_gives_its_own_thread_to_its_runs(self):
         self.need("lead", ("`notifyThreadId` set to your own thread",))
         self.assertNotIn("or the pinned Coordinator thread's", rules("lead"))
 
