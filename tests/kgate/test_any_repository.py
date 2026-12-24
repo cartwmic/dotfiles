@@ -1,7 +1,7 @@
 """Tests for a repository without settings and for unknown code (docs/kgate.md, "Any repository").
 
 The client runs with the fake cluster of test_kgate, whose fake pod runs kgate's own pod side as a process. The agent of the machine, which an unknown job tries before anything
-else, is the broadcast address here: no connection to it ever leaves, which is what the network rule looks like. A port of this machine that answers is a cluster without the rule.
+else, is a port of this machine whose queue is full: a connection to it gets no answer, which is what the network rule looks like. One that answers is a cluster without the rule.
 """
 import json
 import os
@@ -67,17 +67,17 @@ class Whose(unittest.TestCase):
 class Rule(unittest.TestCase):
     """What an unknown job does before it touches the repository."""
 
-    def closed(self, answers):
-        clock, tries = T.inproc.Clock(), iter(answers)
+    def closed(self, home, names=(True,)):
+        """home_is_closed, with what each try of the machine's agent and of the name server gives; the last one stays."""
+        clock, tries = T.inproc.Clock(), {("10.0.0.1", 10250): list(home), ("10.96.0.10", 53): list(names)}
         clock.sleep = clock.advance
 
         def connect(at, timeout):
-            self.assertEqual(at, ("10.0.0.1", 443))
-            answer = next(tries, answers[-1])
+            answer = tries[at].pop(0) if len(tries[at]) > 1 else tries[at][0]
             if answer is True:
                 return socket.socket()
             raise answer
-        return K.home_is_closed(("10.0.0.1", 443), 10, connect, clock)
+        return K.home_is_closed("10.0.0.1:10250", "10.96.0.10:53", 10, 1, connect, clock)
 
     def test_it_waits_for_a_rule_that_comes_late_and_gives_up_on_one_that_does_not_come(self):
         self.assertTrue(self.closed([TimeoutError]))
@@ -88,6 +88,13 @@ class Rule(unittest.TestCase):
         self.assertFalse(self.closed([TimeoutError, True]))
         self.assertFalse(self.closed([True, TimeoutError, TimeoutError, True]))
         self.assertFalse(self.closed([ConnectionRefusedError]))
+
+    def test_a_job_that_has_no_network_yet_does_not_take_that_for_the_rule(self):
+        no_route = OSError(101, "Network is unreachable")
+        self.assertFalse(self.closed([no_route, no_route, no_route, True]))
+        self.assertFalse(self.closed([no_route], [no_route]))
+        self.assertFalse(self.closed([TimeoutError], [TimeoutError]))
+        self.assertTrue(self.closed([no_route, TimeoutError], [TimeoutError, True]))
 
 
 class Pod(unittest.TestCase):
@@ -103,8 +110,9 @@ class Pod(unittest.TestCase):
         cache = {who: [m for m in pod["spec"]["containers"][0]["volumeMounts"] if m["mountPath"] == "/cache"] for who, pod in (("ours", ours), ("theirs", theirs))}
         self.assertEqual(cache, {"ours": [{"name": "cache", "mountPath": "/cache"}], "theirs": [{"name": "files", "mountPath": "/cache", "subPath": "cache"}]})
         env = theirs["spec"]["containers"][0]["env"]
-        self.assertEqual([e for e in env if e["name"].startswith("KGATE_HOST")], [{"name": "KGATE_HOST_IP", "valueFrom": {"fieldRef": {"fieldPath": "status.hostIP"}}}, {"name": "KGATE_HOST_PORT", "value": "10250"}])
-        theirs["spec"]["containers"][0]["env"] = [e for e in env if not e["name"].startswith("KGATE_HOST")]
+        only = [{"name": "KGATE_HOST_IP", "valueFrom": {"fieldRef": {"fieldPath": "status.hostIP"}}}, {"name": "KGATE_KUBELET", "value": "$(KGATE_HOST_IP):10250"}]
+        self.assertEqual([e for e in env if e in only], only)
+        theirs["spec"]["containers"][0]["env"] = [e for e in env if e not in only]
         for pod in (ours, theirs):   # the same but for those three
             pod["metadata"].pop("labels")
             pod["spec"]["volumes"] = [v for v in pod["spec"]["volumes"] if v["name"] != "cache"]
@@ -123,6 +131,19 @@ class Pod(unittest.TestCase):
 class Any(T.Black):
     """The whole way: the client, the fake cluster and the real pod side."""
 
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        names, silent = (socket.create_server(("127.0.0.1", 0), backlog=n) for n in (1000, 0))
+        cls.addClassCleanup(names.close)
+        cls.addClassCleanup(silent.close)
+        cls.names, cls.silent = names.getsockname()[1], silent.getsockname()[1]
+        try:
+            while True:   # nobody takes these, so the queue fills up
+                cls.addClassCleanup(socket.create_connection(("127.0.0.1", cls.silent), timeout=0.1).close)
+        except TimeoutError:
+            pass
+
     def setUp(self):
         super().setUp()
         self.origin(STRANGER)
@@ -131,7 +152,7 @@ class Any(T.Black):
         T.git(self.repo, "config", "remote.origin.url", url)
 
     def run_job(self, *args, port=None, env=None):
-        done = self.kgate(*args, env={"KGATE_HOST_IP": "127.0.0.1" if port else "255.255.255.255", "KGATE_HOST_PORT": str(port or 443), **(env or {})})
+        done = self.kgate(*args, env={"KGATE_KUBELET": "127.0.0.1:%d" % (port or self.silent), "KGATE_NAME_SERVER": "127.0.0.1:%d" % self.names, **(env or {})})
         return done, self.records()[-1]
 
     def sent(self, name="sent"):
@@ -186,13 +207,13 @@ class Any(T.Black):
             self.assertTrue(rec["reason"].endswith("kgate -- make check"), rec["reason"])
 
     def launcher(self):
-        return T.stub_launcher(self.tmp, "kgate_launch.py", T.PLAIN_LAUNCH.replace("sys.exit(", "K.RULE_WAIT_S = 0.5\nsys.exit("))
+        return T.stub_launcher(self.tmp, "kgate_launch.py", T.PLAIN_LAUNCH.replace("sys.exit(", "K.RULE_WAIT_S, K.RULE_TRY_S = 0.5, 0.05\nsys.exit("))
 
     def test_without_the_network_rule_nothing_of_the_repository_runs(self):
         with socket.create_server(("127.0.0.1", 0)) as home:
             done, rec = self.run_job("--", "sh", "-c", "echo RAN-ANYWAY > /dev/stderr", port=home.getsockname()[1])
             self.assertEqual((done.returncode, rec["ran"]), (69, False), done.stdout)
-            self.assertIn("the network rule for unknown code is not in force", rec["reason"])
+            self.assertIn("the network rule for unknown code was not seen in force", rec["reason"])
             self.assertNotIn("hash ok", done.stdout)
             pods = len(self.made())
             done, rec = self.run_job("--", "true", env={"FAKE_NO_RULE": "1"})
@@ -265,7 +286,8 @@ class Any(T.Black):
         T.git(self.tmp, "init", "-q", str(outer))
         T.git(outer, "-c", "protocol.file.allow=always", "submodule", "--quiet", "add", str(original), "inner")
         T.git(outer / "inner", "worktree", "add", "-q", str(self.tmp / "inner-linked"))
-        for repo, typed in ((self.repo, "kgate.toml"), (outer / "inner", "kgate.toml"), (self.tmp / "inner-linked", str(outer / "inner/kgate.toml"))):
+        T.git(self.repo, "worktree", "add", "-q", str(self.tmp / "elsewhere-linked"))
+        for repo, typed in ((self.repo, "kgate.toml"), (outer / "inner", "kgate.toml"), (self.tmp / "inner-linked", str(outer / "inner/kgate.toml")), (self.tmp / "elsewhere-linked", str(self.repo / "kgate.toml"))):
             self.repo = repo
             done, rec = self.run_job("--profile", typed, "--", "true")
             self.assertEqual((done.returncode, self.made()), (69, []), repo)

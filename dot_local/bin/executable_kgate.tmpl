@@ -151,8 +151,7 @@ STANDARD = None   # a repository needs its own kgate.toml, and nobody asks whose
 {{- end }}
 OWN_ACCOUNTS = (("github.com", "cartwmic"), ("gitea.internal.cartwmic.com", "cartwmic"))   # every other repository is unknown code
 UNKNOWN_LABEL = {"kgate-code": "unknown"}   # the homelab's network rule (k8s/kgate) selects on it: internet only
-KUBELET_PORT = "10250"
-RULE_WAIT_S = 10   # the rule may reach a new pod a moment after its start
+RULE_WAIT_S, RULE_TRY_S = 10, 1   # the rule may reach a new pod a moment after its start; how long one try waits for an answer
 # Languages that are not on the standard image, by the command that needs them.
 FETCH = "curl -fsSL https://mise.run | sh && ~/.local/bin/mise exec %s -- %s"
 FETCHED = {"Go": ("go",), "Java": ("java",), "Java and Maven": ("java", "maven"), "Java and Gradle": ("java", "gradle"), "Ruby": ("ruby",), "uv": ("uv",)}   # mise's names
@@ -835,7 +834,7 @@ def pod_manifests(job, image, cpu, memory, node, secret_env, pull, uid=1000, mem
            {"name": "CARGO_BUILD_JOBS", "value": str(usable)}, {"name": "RAYON_NUM_THREADS", "value": str(usable)},
            {"name": "MAKEFLAGS", "value": "-j%d" % usable}] + tuning_env(usable, per_cpu, scratch or files, taken=secret_env or (), scratch_at=TMP_PATH if files else SCRATCH_PATH)
     if unknown:   # what home_is_closed tries
-        env += [{"name": "KGATE_HOST_IP", "valueFrom": {"fieldRef": {"fieldPath": "status.hostIP"}}}, {"name": "KGATE_HOST_PORT", "value": KUBELET_PORT}]
+        env += [{"name": "KGATE_HOST_IP", "valueFrom": {"fieldRef": {"fieldPath": "status.hostIP"}}}, {"name": "KGATE_KUBELET", "value": "$(KGATE_HOST_IP):10250"}]
     if docker:
         env.append({"name": "DOCKER_HOST", "value": DOCKER_HOST})
     memory, memory_limit = shm_resources(memory, memory_limit, shm, files["size"] if files else scratch_extra)
@@ -1668,18 +1667,28 @@ def install_result(result):
     return "%s %.1f" % ("miss" if any(r[0] == "miss" for r in rows) else "hit", sum(float(r[1]) for r in rows))
 
 
-def home_is_closed(at, wait_s, connect=socket.create_connection, clock=time):
-    """True when `at`, the agent (kubelet) of the machine this pod runs on, was silent three times in a row: the network rule for unknown code is in force here. That agent has just started
-    this pod, so it is alive, and every pod without the rule reaches it straight, whatever else on the network is not ready yet. A refused connection is an answer. False when it still answers after wait_s."""
+def name_server():
+    """The cluster's name server, from the pod's own settings: the one address inside that the network rule leaves open."""
+    with open("/etc/resolv.conf") as f:
+        return next(line.split()[1] for line in f if line.startswith("nameserver ")) + ":53"
+
+
+def home_is_closed(home, open_at, wait_s, try_s, connect=socket.create_connection, clock=time):
+    """True when three times in a row `home` was silent and `open_at` answered: the network rule for unknown code is in force here. `home` is the agent (kubelet) of the machine this pod runs on. It
+    has just started this pod, so it is alive, and every pod without the rule reaches it straight. `open_at` is the name server, which the rule leaves open: it shows that the pod has its network.
+    Only no answer in time is silence: a refused connection is an answer, and without a route nothing is known. False when it has not come to that after wait_s."""
+    def answers(at):
+        host, _, port = at.rpartition(":")
+        try:
+            connect((host.strip("[]"), int(port)), timeout=try_s).close()
+        except TimeoutError:
+            return False
+        except OSError:
+            return None
+        return True
     end, silent = clock.monotonic() + wait_s, 0
     while silent < 3:
-        try:
-            connect(at, timeout=1).close()
-            silent = 0
-        except ConnectionRefusedError:
-            silent = 0
-        except OSError:
-            silent += 1
+        silent = silent + 1 if answers(home) is False and answers(open_at) else 0
         if not silent and clock.monotonic() >= end:
             return False
         clock.sleep(0.2)
@@ -1694,8 +1703,8 @@ def pod_main(jobfile):
     tag = "kgate[%s]" % job["id"]
     out = lambda text: (sys.stdout.write(text.replace("kgate:", tag + ":", 1)), sys.stdout.flush())
     out("kgate: start %d node=%s cpus=%d\n" % (time.time(), os.environ.get("KGATE_NODE", "?"), os.cpu_count() or 0))
-    if job.get("rule_wait_s"):   # unknown code. Before anything reads a file of the repository
-        if not home_is_closed((os.environ["KGATE_HOST_IP"], int(os.environ["KGATE_HOST_PORT"])), job["rule_wait_s"]):
+    if job.get("rule"):   # unknown code. Before anything reads a file of the repository
+        if not home_is_closed(os.environ["KGATE_KUBELET"], os.environ.get("KGATE_NAME_SERVER") or name_server(), *job["rule"]):
             out("kgate: network OPEN\n")
             return 72
         for path in (jobfile, os.path.abspath(__file__)):   # not for strange code to read
@@ -1817,14 +1826,16 @@ def own_repository(wt):
 
 
 def belongs_to(path, wt):
-    """Is the file in a checkout of the repository of `wt` (any of its worktrees), or in its shared git folder? A link counts for where it is and for where it leads."""
-    common = os.fsdecode(git(wt, "rev-parse", "--path-format=absolute", "--git-common-dir")).rstrip("\n")
-    places = [wt, common] + [os.fsdecode(r[9:]) for r in git(wt, "worktree", "list", "--porcelain").split(b"\n") if r.startswith(b"worktree ")]
-    # for a submodule, or a git folder kept elsewhere, the list names the git folder; the checkout is in its settings
-    main = subprocess.run(["git", "config", "--file", os.path.join(common, "config"), "core.worktree"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
-    places += [os.path.join(common, os.fsdecode(main).rstrip("\n"))] if main else []
-    folders = [os.path.realpath(os.path.dirname(os.path.abspath(p))) + "/" for p in (path, os.path.realpath(path))]
-    return any(f.startswith(os.path.realpath(place) + "/") for f in folders for place in places)
+    """Is the file in a checkout of the repository of `wt`, or in its shared git folder? Git says which repository a folder is in. A link counts for where it is and for where it leads."""
+    def git_folder_of(folder):
+        done = subprocess.run(["git", "-C", folder, "rev-parse", "--path-format=absolute", "--git-common-dir"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        return os.path.realpath(os.fsdecode(done.stdout).rstrip("\n")) + "/" if done.returncode == 0 else None
+    common = git_folder_of(wt)
+    for folder in {os.path.realpath(os.path.dirname(os.path.abspath(p))) for p in (path, os.path.realpath(path))}:
+        repository = git_folder_of(folder) or (common if nearest(folder, "/", ".git") else "")   # one that git refuses to read is not trusted either
+        if any(at.startswith((common, os.path.realpath(wt) + "/")) for at in (folder + "/", repository)):   # a submodule's git folder is inside the shared one
+            return True
+    return False
 
 
 SHIPPED_CONFIG = re.compile(r"core\.(repositoryformatversion|bare|filemode|symlinks|ignorecase)|extensions\.(?!refstorage$)[^.]+|remote\.origin\.(url|fetch|promisor|partialclonefilter)")
@@ -3252,7 +3263,7 @@ class Job:
                "head": self.rec["head"], "tools": {k: list(v) for k, v in prof["tools"].items()},
                "cache": None if self.unknown else {"root": CACHE_ROOT, "cap": CACHE_CAP}}   # an unknown repository's own cache is empty: nothing to trim or to share
         if self.unknown:
-            job["rule_wait_s"] = RULE_WAIT_S
+            job["rule"] = RULE_WAIT_S, RULE_TRY_S
         memory_files = {"size": prof["files_in_memory"], "own": job["own"]} if prof["files_in_memory"] else None
         if memory_files:
             job["files_in_memory"] = memory_files["size"]
@@ -3378,7 +3389,7 @@ class Job:
         if got:   # what the cached npm ci did in the pod (INSTALL_SH): none when the command never ran it
             self.rec["install"], self.rec["install_s"] = got.group(1), float(got.group(2))
         if seen.get("network", "").startswith("OPEN"):
-            raise Unavailable("the network rule for unknown code is not in force on %s: the job could reach the home network, so nothing of the repository ran. The rule is k8s/kgate in the homelab repository; "
+            raise Unavailable("the network rule for unknown code was not seen in force on %s: the job may reach the home network, so nothing of the repository ran. The rule is k8s/kgate in the homelab repository; "
                               "with it this works as you typed it: kgate -- %s" % (self.rec["node"], self.rec["cmd"]))
         trouble = self.files_reason()
         if trouble and "running" not in seen:
