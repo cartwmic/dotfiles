@@ -404,8 +404,10 @@ def cmd_settle(a, stats):
         stamp = re.sub(r"-", "", today)
         counter = max([int(m.group(1)) for r in ledger for m in [re.match(rf"^F{stamp}-(\d+)$", r["id"])] if m] or [0])
         win_start = parse(start)
-        # A new row joins a ledger row only as the same request: the same target and the same words. A closed row takes in only its own message (the same time too), so a request made again later is judged anew.
-        asked = {(r["target"], r["words"], *([] if r["state"] in ("open", "tracked") else [r["time"]])) for r in ledger}
+        # A new row joins a row that stays, only as the same request: the same target and words, and the same verdict in this run. So a request made again after the first was met is judged on its own.
+        # The row then stands for the latest time the owner asked. A message that is in the ledger already, open or closed, is not taken in twice.
+        known = {(r["target"], r["words"], r["time"]) for r in ledger}
+        stays = [(r, verdict_of[r["id"]]["verdict"]) for r in ledger if r["state"] in ("open", "tracked")]
         sent, c = [], {"new": 0, "changed": 0, "resend": 0, "redeliver": 0, "done": 0, "closed_midrun": 0, "unmapped": 0, "to_tracked": 0, "folded": 0}
         tally = {v: 0 for v in obligations.VERDICTS}
         kept = list(ledger)
@@ -459,12 +461,17 @@ def cmd_settle(a, stats):
                 numbers = [r["id"].removeprefix(f"F{stamp}-") for r in read_tsv(listed)] if os.path.isfile(listed) else []
                 counter = max([counter, *(int(n) for n in numbers if n.isdigit())])
             #{{ end }}
-            request = (r["target"], r["words"])
-            if request in asked or (*request, r["time"]) in asked:
-                c["folded"] += 1   # that row's own probe decides
+            if (r["target"], r["words"], r["time"]) in known:
+                c["folded"] += 1
                 continue
             if v["verdict"] == "DONE":
                 c["done"] += 1
+                continue
+            same = next((row for row, verdict in stays if (row["target"], row["words"], verdict) == (r["target"], r["words"], v["verdict"])), None)
+            if same:
+                c["folded"] += 1
+                if obligation_time(r["time"], win_start) > obligation_time(same["time"], win_start):
+                    same.update({k: r[k] for k in ("source", "ref", "time")})
                 continue
             counter += 1
             thread = resolve(r["source"])
@@ -474,7 +481,7 @@ def cmd_settle(a, stats):
             noticed = thread != "-" and noticed_since(handoffs, thread, when)
             row = {**{k: r[k] for k in obligations.COLUMNS}, "id": f"F{stamp}-{counter}", "state": "tracked" if v["verdict"] == "GATED" else "open", "first_seen": today, "last_sent": "", "resends": "0",
                    "pending": "", "noticed": "1" if noticed else "", "thread": thread, "verdict": v["verdict"], "evidence": v["evidence"], "why": ""}
-            asked.add(request)
+            stays.append((row, v["verdict"]))
             added.append(row)
             if noticed or row["state"] == "tracked":
                 continue   # held until the first re-send step, because the detector already told the Coordinator; or silent until its verdict changes, because somebody is still working on it

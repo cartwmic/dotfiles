@@ -93,7 +93,7 @@ class World:
             raise AssertionError(f"exit {r.returncode}: {r.stderr}")
 
     def cycle(self, k, new=(), verdicts=None, now=None, settle_args=(), merge_carry=True, chat=True, ack=True):
-        """One whole run: inputs, carry, a register of the carried rows plus `new` (target, source[, words[, time]]) rows, a verdict by words or target, settle. Returns (out, settle result, NEW rows)."""
+        """One whole run: inputs, carry, a register of the carried rows plus `new` (target, source[, words[, time]]) rows, a verdict by time, words or target, settle. Returns (out, settle result, NEW rows)."""
         if chat:
             self.chat(k)
         info = self.inputs(k)
@@ -119,7 +119,7 @@ class World:
         reg = tsv_rows(Path(out) / "OBLIGATIONS.tsv")
         lines = ["\t".join(obligations.VERDICT_COLUMNS)]
         for r in reg:
-            v = by_target.get(r["words"], by_target.get(r["target"], default))
+            v = by_target.get(r["time"], by_target.get(r["words"], by_target.get(r["target"], default)))
             lines.append("\t".join([r["id"], v, PROBE[0] if v in obligations.NEEDS_PROBE else "", PROBE[1] if v in obligations.NEEDS_PROBE else "", f"saw {v}"]))
         (Path(out) / "VERDICTS.tsv").write_text("\n".join(lines) + "\n")
 
@@ -254,6 +254,20 @@ class T(unittest.TestCase):
         self.assertEqual([(r["reason"], r["words"]) for r in new], [("new", "say what each line means")])
         self.assertEqual([r["words"] for r in w.ledger()], ["show it on one screen", "say what each line means"])
         self.assertEqual(w.cycle(2)[2], [], "nothing twice")
+
+    def test_a_request_made_again_is_judged_on_its_own_when_the_first_was_met(self):
+        w, ask, later = self.w, "catch me up", "2030-01-02T17:00:00Z"
+        w.cycle(0, new=[("the news", None, ask, "2030-01-02T11:59:00Z")], verdicts={ask: "GATED"})
+        _, s, new = w.cycle(1, new=[("the news", None, ask, later)], verdicts={"2030-01-02T11:59:00Z": "DONE"})
+        self.assertEqual(s.returncode, 0, s.stderr)
+        self.assertEqual([(r["reason"], r["words"]) for r in new], [("new", ask)])
+        self.assertEqual([(r["time"], r["state"]) for r in w.ledger()], [(later, "open")])
+
+    def test_a_plain_repeat_moves_the_finding_to_the_latest_time_the_owner_asked(self):
+        w, ask, later = self.w, "catch me up", "2030-01-02T17:00:00Z"
+        w.cycle(0, new=[("the news", None, ask, "2030-01-02T11:59:00Z")])
+        self.assertEqual(w.cycle(1, new=[("the news", None, ask, later)])[2], [])
+        self.assertEqual([r["time"] for r in w.ledger()], [later])
 
     def test_the_helpers_see_the_words_of_each_finding_and_whether_it_is_open(self):
         w = self.w
