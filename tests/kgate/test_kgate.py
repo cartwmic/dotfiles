@@ -1794,9 +1794,9 @@ class Black(unittest.TestCase):
             self.assertIn("kgate: --cpu %d: the job books %d cpu and may use %d\n" % (asked, booked, limit), done.stdout)
             self.assertNotIn("raised", done.stdout)
 
-    def test_the_cpu_flag_books_half_of_what_the_job_may_use(self):
+    def test_the_cpu_flag_books_half_of_the_number_typed(self):
         limit_4 = "cpu_limit = 4"
-        for extra, asked, booked, limit in (("", 8, 4, 8), ("", 16, 8, 16), ("", 2, 2, 4), ("", 5, 4, 8), (limit_4, 4, 2, 4), (limit_4, 1, 1, 4), (limit_4, 7, 4, 7), ("cpu_limit = 8", 2, 2, 8), ("cpu_limit = 2", 2, 1, 2)):
+        for extra, asked, booked, limit in (("", 8, 4, 8), ("", 16, 8, 16), ("", 1, 1, 4), ("", 2, 1, 4), ("", 5, 3, 8), (limit_4, 4, 2, 4), (limit_4, 2, 1, 4), (limit_4, 7, 4, 7), ("cpu_limit = 8", 2, 1, 8)):
             with self.subTest(extra=extra, asked=asked):
                 self.profile(extra=extra)   # cpu = 2 in the test profile
                 (self.fake / "calls.jsonl").unlink(missing_ok=True)
@@ -2167,7 +2167,7 @@ class Black(unittest.TestCase):
         manifest = next(c["manifest"] for c in self.calls() if "manifest" in c)
         c = manifest["items"][-1]["spec"]["containers"][0]
         self.assertEqual(c["resources"]["limits"], {"memory": self.on_top("2Gi", "2Gi"), "ephemeral-storage": "12Gi", "cpu": "4"})   # the profile's memory, the default /dev/shm and the space for the job's files
-        self.assertEqual(c["resources"]["requests"], {"cpu": "2", "memory": self.booked("2Gi"), "ephemeral-storage": "4Gi"})   # 3 is raised to the slot, and half of that is booked
+        self.assertEqual(c["resources"]["requests"], {"cpu": "2", "memory": self.booked("2Gi"), "ephemeral-storage": "4Gi"})   # half of 3, rounded up
 
     def on_top(self, size, limit):
         """`size` plus what the pod adds on top of the profile's memory: the default /dev/shm and the space for the job's files. `limit` (the memory limit) makes no difference."""
@@ -2283,7 +2283,7 @@ class Black(unittest.TestCase):
         self.assertEqual(self.sent_cpu()[0], "4")
         (self.fake / "calls.jsonl").unlink()
         self.assertEqual(self.kgate("--cpu", "2", "--", "true").returncode, 0)
-        self.assertEqual((self.sent_cpu()[0], self.pod_resources()["limits"]["cpu"]), ("2", "4"), "the flag's number is raised to the same 4, which is now what the job may use")
+        self.assertEqual((self.sent_cpu()[0], self.pod_resources()["limits"]["cpu"]), ("1", "4"), "half is booked, and the flag's number is raised to the same 4, which is now what the job may use")
 
     @pruned
     def test_a_cpu_limit_of_a_whole_slot_is_kept_and_the_request_is_not_raised_to_it(self):

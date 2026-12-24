@@ -236,16 +236,15 @@ On the homelab, nodes are split into slots of 4 CPUs (`SLOT_CPU` in the client; 
 
 **CPU limit.** The pod's CPU limit is its (rounded-up) request unless the profile sets `cpu_limit` or the job is given `--cpu`, so without those two a pod can never use more than the slots it booked. The limit is a CFS quota: a job that wants more cores than its limit is throttled, not killed, and runs longer. The build-parallelism variables follow the limit. Together with the `kgate-cpu` quota (20 CPUs of requests on 2026-12-22) this bounds what kgate can take from a node. The Docker sidecar (`[docker]`) is the exception: its `cpu_limit` is still unset unless the `[docker]` table sets one, so a Docker pod's sidecar can burst past its request (its `[docker] cpu` counts in the quota). Before 2026-12-03 a homelab pod had no CPU limit at all (the way back is to drop the `limits["cpu"]` line in `pod_manifests`).
 
-**`--cpu` books half.** Measured over a day, jobs that booked 8 CPUs used 3.5 on average and jobs that booked 4 used 1.8, so the quota was full while the machines were half idle. With `--cpu N` a homelab job may use N rounded up to whole slots, or, when the profile sets `cpu_limit`, the larger of that and N. That is its CPU limit. It books half of the limit, rounded up, and never more than it asked for:
+**`--cpu` books half.** Measured over a day, jobs that booked 8 CPUs used 3.5 on average and jobs that booked 4 used 1.8, so the quota was full while the machines were half idle. With `--cpu N` a homelab job may use N rounded up to whole slots, or, when the profile sets `cpu_limit`, the larger of that and N. That is its CPU limit. It books half of N, rounded up:
 
 | `--cpu` | profile | books | may use |
 | --- | --- | --- | --- |
-| 2 | no `cpu_limit` | 2 | 4 |
+| 2 | no `cpu_limit` | 1 | 4 |
 | 8 | no `cpu_limit` | 4 | 8 |
 | 16 | no `cpu_limit` | 8 | 16 |
 | 4 | `cpu = 2`, `cpu_limit = 4` | 2 | 4 |
 | 6 | `cpu = 2`, `cpu_limit = 4` | 3 | 6 |
-| 2 | `cpu = 2`, `cpu_limit = 8` | 2 | 8 |
 
 kgate says it in one line, `kgate: --cpu 8: the job books 4 cpu and may use 8`, in place of the line about a raised request. To book 8, ask for `--cpu 16`, or set `cpu = 8` in the profile. A job with a service container (the Docker sidecar) books all that `--cpu` asks for, as described below, and on a kubectl cluster nothing changes. The default space for files is not halved (see "Files in memory").
 
@@ -533,7 +532,7 @@ cpu_limit = 8                                    # optional, whole number, at le
 priority_class = "kgate-first"                   # homelab only, optional: "kgate" (default), "kgate-first" (ahead of waiting kgate pods) or "kgate-main"; env KGATE_PRIORITY_CLASS wins (see Priority)
 local_hostnames = ["db"]                         # kubectl clusters only: names that resolve to 127.0.0.1 in the pod
 workers_per_cpu = 2                              # optional, whole number, default 1: VITEST_MAX_WORKERS and CI_PAR_JOBS are the pod's CPUs times this (see "Pod environment")
-files_in_memory = "6Gi"                          # homelab only, optional: the size of the memory space every job's files are in; default 3Gi for each 4 CPUs the job books, with --cpu for each 4 it may use (see "Files in memory"). On top of memory and memory_limit
+files_in_memory = "6Gi"                          # homelab only, optional: the size of the memory space every job's files are in; default 3Gi for each 4 CPUs the job books, with --cpu N for each 4 of N (see "Files in memory"). On top of memory and memory_limit
 files_on_disk = "builds container images, 20 GiB"  # homelab only, optional: this repo's files go to the node's disk, and the value says why. Not together with files_in_memory
 scratch_tmpfs = "256Mi"                          # a memory-backed TMPDIR folder of this size (see "Pod environment"). Read only with files_on_disk or on a kubectl cluster; otherwise it still parses and does nothing
 tmp_tmpfs = "2Gi"                                # the same for /tmp itself, read only in the same two cases
