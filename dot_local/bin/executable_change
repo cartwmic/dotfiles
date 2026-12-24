@@ -234,7 +234,8 @@ async function settle() {
   console.log(open.length ? "Still open for " + last.head.slice(0, 9) + ": " + open.join("; ") : "The review of " + last.head.slice(0, 9) + " is complete.");
   return { repo, pr: record.pr, open: open.length, ...(id ? { finding: id, mark, reason, owner, trigger: !!record.findings.find(item => item.id === id).happens } : {}) };
 }
-const USAGE = `change intent [file] [--ask]          write a request, check it, and with --ask open the owner's card
+const USAGE = `change intent [file]                  write a request (intent.json when no file is named) or check it
+change intent <file> --ask            check a request and open the owner's card
 change brief <file>                   print what a builder needs
 change verify-intent <file>           check that an approved request is unchanged
 change closeout <file>                account for every line of a request
@@ -264,7 +265,7 @@ function main() {
   const file = arg || "intent.json";
   if (command === "intent") {
     if (file.startsWith("-")) throw Error("The file comes before the option: change intent <file> --ask");
-    if (rest.length && (rest.length !== 1 || rest[0] !== "--ask")) throw Error("Use change intent [file] [--ask]");
+    if (rest.length && (rest.length !== 1 || rest[0] !== "--ask")) throw Error("Use change intent [file] or change intent <file> --ask");
     if (!fs.existsSync(file)) {
       write(file, { repo: "", source: "", lines: ["1. "], exclusions: [], plane: "Plane: ", design: "design: ", exceptions: [], examples: [""], recommendation: "", planRecord: "" });
       console.log("Fill " + file + " with the verbatim owner lines, the key of the Plane item and, in examples, a few plain sentences on what the owner will be able to do. An empty repo becomes the one of the checkout you run this in. For --ask, put what you advise in recommendation. Run change intent " + file + " (add --ask for shared work).");

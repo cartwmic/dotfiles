@@ -29,7 +29,7 @@ CODEX_PIN, CODEX_FILE = ".config/mise/conf.d/agent-host-codex.toml", ".config/co
 URL = "http://cliproxyapi.cliproxyapi.svc.cluster.local"
 KEY_FILE = "/run/secrets/cliproxy/api-key"
 LEFT_OUT = [".config/systemd", ".config/hypr", ".config/udiskie", ".config/kitty", ".config/zellij", ".config/nvim", ".local/share/instances", ".ssh", "Library",
-            ".config/mise/config.toml", ".config/mise/conf.d/00-personal.toml", ".config/mise/conf.d/linux.toml", ".local/bin/agent-desktop", ".local/bin/agent-session-copy", ".local/share/chromium-policies",
+            ".config/mise/config.toml", ".config/mise/conf.d/00-personal.toml", ".config/mise/conf.d/linux.toml", ".local/bin/agent-desktop", ".local/bin/agent-session-copy", ".local/bin/browser-1password", ".local/share/chromium-policies",
             ".local/share/initramfs-ssh-unlock",
             ".config/mise/conf.d/browse.toml", ".local/bin/agent-download", ".local/share/agent-harness/canonical/skills/using-browse"]
 HOOK_PRINT = json.dumps({"schema": 1, "entries": [{"event": "PreToolUse", "matcher": "^AskUserQuestion$", "args": [], "failClosed": False, "t3Only": False}]})

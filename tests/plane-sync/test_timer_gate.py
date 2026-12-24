@@ -104,11 +104,12 @@ class RenderTest(unittest.TestCase):
             fake.mkdir(parents=True)
             (fake / "plane-sync").write_text("#!/bin/sh\n")
             (fake / "plane-sync").chmod(0o755)
-            r = subprocess.run(["systemd-analyze", "--user", "verify", str(service), str(Path(tmp) / "plane-sync.timer")], capture_output=True, text=True, env=dict(os.environ))
-            if r.returncode and "Failed to initialize manager" in r.stderr:
-                self.skipTest("no systemd user manager here (a kgate pod), so systemd-analyze cannot run")
+            runtime = Path(tmp) / "run"
+            runtime.mkdir(mode=0o700)
+            r = subprocess.run(["systemd-analyze", "--user", "verify", str(service), str(Path(tmp) / "plane-sync.timer")], capture_output=True, text=True, env=dict(os.environ, XDG_RUNTIME_DIR=str(runtime)))
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-            self.assertNotIn("plane-sync", "".join(l for l in (r.stdout + r.stderr).splitlines() if "Failed" in l or "error" in l.lower()))
+            # systemd exits 0 for a line it ignores (an unknown key, a bad value), so any line that names our units is a complaint.
+            self.assertEqual([l for l in (r.stdout + r.stderr).splitlines() if "plane-sync" in l], [])
 
 
 if __name__ == "__main__":
