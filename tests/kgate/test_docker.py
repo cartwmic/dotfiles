@@ -45,10 +45,15 @@ class Profile(unittest.TestCase):
     @pruned
     def test_a_docker_profile_has_a_pinned_image_and_sizes_of_its_own(self):
         d = K.parse_profile(docker_profile())["docker"]
-        self.assertEqual(d, {"image": DOCKER_IMG, "cpu": 2, "cpu_limit": None, "memory": "4Gi", "memory_limit": "4Gi", "ready_s": K.DOCKER_READY_S})
+        self.assertEqual(d, {"image": DOCKER_IMG, "cpu": 2, "cpu_limit": None, "memory": "4Gi", "memory_limit": "4Gi", "ready_s": K.DOCKER_READY_S, "data": K.DOCKER_DATA, "data_on_disk": None})
         d = K.parse_profile(docker_profile(table=DOCKER_TABLE + 'cpu = 4\ncpu_limit = 6\nmemory = "8Gi"\nmemory_limit = "16Gi"\nready_s = 30\n'))["docker"]
         self.assertEqual((d["cpu"], d["cpu_limit"], d["memory"], d["memory_limit"], d["ready_s"]), (4, 6, "8Gi", "16Gi", 30))
         self.assertIsNone(K.parse_profile("")["docker"])
+
+    def test_dockers_data_is_in_memory_with_a_size_of_its_own_or_on_disk_with_a_reason(self):
+        for line, want in (('data_in_memory = "20Gi"', ("20Gi", None)), ('data_on_disk = "a 30 GiB image"', (None, "a 30 GiB image"))):
+            d = K.parse_profile(docker_profile(table=DOCKER_TABLE + line + "\n"))["docker"]
+            self.assertEqual((d["data"], d["data_on_disk"]), want)
 
     def test_a_docker_profile_is_refused_when_it_is_incomplete_or_wrong(self):
         bad = {
@@ -63,6 +68,9 @@ class Profile(unittest.TestCase):
             "cpu zero": docker_profile(table=DOCKER_TABLE + "cpu = 0\n"),
             "cpu_limit below cpu": docker_profile(table=DOCKER_TABLE + "cpu = 4\ncpu_limit = 2\n"),
             "memory not a size": docker_profile(table=DOCKER_TABLE + 'memory = "8G"\n'),
+            "a data size that is none": docker_profile(table=DOCKER_TABLE + 'data_in_memory = "lots"\n'),
+            "data on disk with no reason": docker_profile(table=DOCKER_TABLE + 'data_on_disk = " "\n'),
+            "data in both places": docker_profile(table=DOCKER_TABLE + 'data_in_memory = "8Gi"\ndata_on_disk = "a reason"\n'),
             "memory_limit below memory": docker_profile(table=DOCKER_TABLE + 'memory = "8Gi"\nmemory_limit = "4Gi"\n'),
         }
         for why, text in bad.items():
@@ -108,7 +116,16 @@ class Profile(unittest.TestCase):
 
 
 class PodSpec(unittest.TestCase):
-    DOCKER = {"image": DOCKER_IMG, "cpu": 4, "cpu_limit": None, "memory": "8Gi", "memory_limit": "16Gi", "ready_s": 120}
+    DOCKER = {"image": DOCKER_IMG, "cpu": 4, "cpu_limit": None, "memory": "8Gi", "memory_limit": "16Gi", "ready_s": 120, "data": None}   # its data on disk
+
+    def test_data_in_memory_is_a_space_on_top_of_the_daemons_own_memory_that_the_job_container_can_only_look_at(self):
+        spec = self.pod(docker={**self.DOCKER, "data": "12Gi"})
+        (job,), (side,) = spec["containers"], spec["initContainers"]
+        self.assertEqual(next(v for v in spec["volumes"] if v["name"] == "docker-data")["emptyDir"], {"medium": "Memory", "sizeLimit": "12Gi"})
+        self.assertEqual((side["resources"]["requests"]["memory"], side["resources"]["limits"]["memory"]), ("20480Mi", "28672Mi"), "8Gi and 16Gi, and the 12Gi: the scheduler counts them")
+        self.assertEqual(side["volumeMounts"], [{"name": "docker-data", "mountPath": "/var/lib/docker"}])
+        self.assertEqual([m for m in job["volumeMounts"] if m["name"] == "docker-data"], [{"name": "docker-data", "mountPath": K.DOCKER_DATA_LOOK, "readOnly": True}])
+        self.assertEqual(job["resources"]["limits"]["memory"], "4Gi", "the job's own memory is as before")
 
     def pod(self, docker=DOCKER, **kw):
         manifests = K.pod_manifests("kgate-1-2", TK.DIGEST, 1, "2Gi", None, {}, None, memory_limit="4Gi", priority_class=K.DOCKER_CLASS, docker=docker, **kw)
@@ -208,7 +225,7 @@ class Shape(unittest.TestCase):
 
     @pruned
     def test_a_docker_pods_shape_is_the_job_container_and_its_sidecar_together(self):
-        spec = {"image": DOCKER_IMG, "cpu": 4, "cpu_limit": None, "memory": "8Gi", "memory_limit": "16Gi", "ready_s": 120}
+        spec = PodSpec.DOCKER
         pod = K.pod_manifests("kgate-1-2", TK.DIGEST, 1, "2Gi", None, {}, None, ephemeral="24Gi", priority_class=K.DOCKER_CLASS, docker=spec)["items"][-1]
         shape = K.pod_shape(pod)
         self.assertEqual((shape["cpu"], shape["mem"], shape["disk"]), (5, 10 * 2**30, 24 * 2**30), "the profile's disk is the pod's total, sidecar included")
@@ -297,11 +314,11 @@ class DockerJobs(unittest.TestCase):
         done = self.kgate("--", "sh", "-c", "echo ran-with-docker", env={"FAKE_DOCKER": "ready"})
         self.assertEqual(done.returncode, 0, done.stdout)
         self.assertIn("ran-with-docker", done.stdout)
-        spec = self.manifest()["items"][-1]["spec"]   # the job's own files are in memory; the daemon's data stays on disk and the log says why
+        spec = self.manifest()["items"][-1]["spec"]   # the job's own files are in one space in memory, the daemon's data in another
         self.assertEqual([m["mountPath"] for m in spec["containers"][0]["volumeMounts"] if m["name"] == "files"][:2], ["/tmp", "/var/tmp"])
         self.assertNotIn("files", [m["name"] for m in spec["initContainers"][0]["volumeMounts"]])
-        self.assertNotIn("medium", next(v for v in spec["volumes"] if v["name"] == "docker-data")["emptyDir"])
-        self.assertIn("in memory; the docker sidecar's data is on disk (images, layers and volumes are tens of GiB)", done.stdout)
+        self.assertEqual(next(v for v in spec["volumes"] if v["name"] == "docker-data")["emptyDir"], {"medium": "Memory", "sizeLimit": K.DOCKER_DATA})
+        self.assertIn("in memory; docker's images, layers and volumes: 12Gi in memory\n", done.stdout)
         self.assertRegex(done.stdout, r"docker ready after [0-9.]+s")
         self.assertIn("peak dind 734003200 cgroup", done.stdout)
         rec = self.records()[-1]
@@ -315,6 +332,35 @@ class DockerJobs(unittest.TestCase):
         self.assertEqual(len(peak), 1, "the sidecar's peak is read with the snippet that follows /proc/self/cgroup, once")
         spec = self.manifest()["items"][-1]["spec"]
         self.assertEqual((spec["priorityClassName"], [c["name"] for c in spec["containers"]], [c["name"] for c in spec["initContainers"]]), ("kgate-docker", ["job"], ["dind"]))
+
+    def space_job(self, table, cmd):
+        """A Docker job whose space for Docker's data has 12Gi in blocks of 4096, 1000 of them used until CMD rewrites the file."""
+        self.use_docker(table=DOCKER_TABLE + table)
+        space = self.tmp / "docker-space"
+        space.write_text("3145728 1000")
+        done = self.kgate("--", "sh", "-c", cmd, env={"FAKE_DOCKER": "ready", "FAKE_DOCKER_SPACE": str(space), "KGATE_DOCKER_DATA": str(self.tmp)})
+        return done, self.records()[-1]
+
+    def test_the_most_that_dockers_data_took_is_in_the_record(self):
+        done, rec = self.space_job("", "echo '3145728 262144' > \"$FAKE_DOCKER_SPACE\"")
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertEqual([rec.get("docker_data_" + k) for k in ("in_memory", "on_disk", "peak_bytes", "full")], ["12Gi", None, 1 << 30, False])
+
+    def test_a_job_that_filled_dockers_space_is_69_by_name_whatever_cmd_said(self):
+        for code in (1, 0):
+            done, rec = self.space_job("", "echo '3145728 3145728' > \"$FAKE_DOCKER_SPACE\"; exit %d" % code)
+            self.assertEqual((done.returncode, rec["exit"], rec["docker_data_full"]), (69, 69, True), done.stdout)
+            for part in ("docker's space is full: the 12Gi of memory for its images, layers and volumes ran out", "not a test failure", "in [docker] of kgate.toml set data_in_memory to more than 12Gi, or data_on_disk", "CMD itself exited %d" % code):
+                self.assertIn(part, rec["reason"])
+
+    def test_data_on_disk_is_as_it_was_and_the_reason_is_printed_and_recorded(self):
+        done, rec = self.space_job('data_on_disk = "a 30 GiB image"\n', "echo '3145728 3145728' > \"$FAKE_DOCKER_SPACE\"")
+        self.assertEqual((done.returncode, rec["docker_data_in_memory"], rec["docker_data_on_disk"]), (0, None, "a 30 GiB image"), done.stdout)
+        self.assertNotIn("docker_data_full", rec)
+        self.assertIn("docker's images, layers and volumes: on disk (a 30 GiB image)\n", done.stdout)
+        spec = self.manifest()["items"][-1]["spec"]
+        self.assertEqual(next(v for v in spec["volumes"] if v["name"] == "docker-data")["emptyDir"], {"sizeLimit": "40Gi"})
+        self.assertNotIn("docker-data", [m["name"] for m in spec["containers"][0]["volumeMounts"]])
 
     @pruned
     def test_the_sidecars_ready_wait_is_the_profiles(self):
