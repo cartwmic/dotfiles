@@ -190,7 +190,7 @@ function review() {
 async function settle() {
   const repo = here();
   const { loadSeatModels } = require(root + "/seats/load-seat-models.ts");
-  const { addMark, markQuestion, needsAnswer, openReasons } = require(root + "/change/review.ts");
+  const { addMark, markQuestion, needsAnswer, noted, openReasons } = require(root + "/change/review.ts");
   const { landIo, readRecord } = require(root + "/workflow_clients/land-io.ts");
   // Load before anything is saved, so a refusal in the log always means nothing changed.
   const { reviewers } = loadSeatModels();
@@ -212,14 +212,15 @@ async function settle() {
       console.log("Asked the owner: card " + given.card);
     }
     record = await addUnlessHeld(record.pr, checked);
-    if (!owner && mark !== "fixed" && record.findings.find(item => item.id === id).serious) {
+    const { serious, already } = record.findings.find(item => item.id === id);
+    if (!owner && mark !== "fixed" && serious && !already) {
       console.log("The reviewer called " + id + " serious. The reason must name what you checked: a code line, a test or a run. " +
         "If it can happen here and you want to leave it in, add --owner to ask the owner before the merge.");
     }
   } else {
     for (const item of record.findings) {
       const given = record.marks[item.id];
-      console.log([item.id, given ? given.mark + (given.reason ? " (" + given.reason + ")" : "") : needsAnswer(item) ? "NOT MARKED" : "no mark needed", ...(item.serious ? ["serious"] : []),
+      console.log([item.id, given ? given.mark + (given.reason ? " (" + given.reason + ")" : "") : needsAnswer(item) ? "NOT MARKED" : "no mark needed", noted(item),
         ...(given?.card ? ["owner card " + given.card] : []), item.key, item.where, item.breaks,
         item.happens && "occurs when: " + item.happens].filter(Boolean).join(" | "));
     }
