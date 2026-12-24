@@ -117,7 +117,7 @@ class ClusterBuilder(T.Black):
         spec = pod["spec"]
         self.assertEqual((pod["metadata"]["labels"]["kgate-code"], spec["priorityClassName"]), ("builder", "kgate-builder"))
         self.assertEqual(list(secret["data"]), ["ANTHROPIC_API_KEY"])
-        self.assertEqual(spec["containers"][0]["resources"]["limits"]["memory"], spec["containers"][0]["resources"]["requests"]["memory"])
+        self.assertEqual(spec["containers"][0]["resources"]["requests"]["memory"], "5632Mi")   # its 4 GiB, /dev/shm and a third of the space for its files
         self.assertEqual(K.mem_bytes(spec["containers"][0]["resources"]["limits"]["memory"]), 8 << 30)
         self.assertEqual([str(spec["containers"][0]["resources"][k]["cpu"]) for k in ("requests", "limits")], ["2", "2"])
         self.assertNotIn("hostPath", json.dumps(pod))
