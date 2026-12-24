@@ -2131,29 +2131,14 @@ class RepoSettingsLine(Fixture):
         self.assertTrue(last["repo_settings_error"])
 
 
-class PinFixCopiesMatchTheirSources(unittest.TestCase):
-    """The exception copies the pin step's name and the Loop Engine bump script's file lists; they must not drift apart."""
-
-    @staticmethod
-    def load(name, path):
-        import importlib.machinery, importlib.util
-        loader = importlib.machinery.SourceFileLoader(name, str(REPO / path))
-        spec = importlib.util.spec_from_loader(name, loader)
-        module = importlib.util.module_from_spec(spec)
-        loader.exec_module(module)
-        return module
-
-    def test_file_lists_and_step_name(self):
-        gate = self.load("gate_under_test", "dot_local/bin/executable_ci-main-status")
-        engine = self.load("loop_engine_bump_under_test", "dot_local/user_scripts/executable_loop_engine_bump.py")
-        self.assertEqual(gate.LOOP_ENGINE_MISE_CONFIG, engine.MISE_CONFIG)
-        self.assertEqual(gate.LOOP_ENGINE_SKILLS, engine.SKILLS + "/")
-        workflow = (REPO / ".github/workflows/ci.yml").read_text()
-        self.assertIn(f'name: "{PINS_STEP_FULL}"', workflow)
-        for name in (PINS_STEP_FULL, PINS_STEP_OLD):
-            self.assertTrue(name.startswith(gate.PINS_STEP), name)
-        self.assertIn("\n  release-pins:\n", workflow)   # the step lives in its own job, which `tests` does not wait for or depend on
-        self.assertNotIn(gate.PINS_STEP, workflow.split("\n  release-pins:\n")[0].split("\n  tests:\n")[1])
+def load_script(name, path):
+    """The repository's script at `path`, as a module called `name`."""
+    import importlib.machinery, importlib.util
+    loader = importlib.machinery.SourceFileLoader(name, str(REPO / path))
+    spec = importlib.util.spec_from_loader(name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
 
 
 class AllAndHomelab(Fixture):
@@ -3627,7 +3612,7 @@ class RecordedSamples(Fixture):
         row = self.gh_out("run", "list", "-R", "cartwmic/dotfiles", "--workflow", "ci.yml", "--json", self.RECORDED_FIELDS)[0]
         self.assertEqual(set(row), set(real["row"]), "the fake gives the fields asked for, as real gh does")
         self.assertEqual({k: type(v) for k, v in row.items()}, {k: type(real["row"][k]) for k in row})
-        gate = PinFixCopiesMatchTheirSources.load("gate_fields_under_test", "dot_local/bin/executable_ci-main-status")
+        gate = load_script("gate_fields_under_test", "dot_local/bin/executable_ci-main-status")
         self.assertLessEqual(set(gate.RUN_FIELDS.split(",")) - {"url"}, set(real["row"]), "the script asks for a field real gh does not have")
         self.assertIn("createdAt", gate.RUN_FIELDS.split(","), "the floor and the window are read from createdAt")
         first = self.gh_out("api", "repos/cartwmic/dotfiles/actions/runs/1/attempts/1")

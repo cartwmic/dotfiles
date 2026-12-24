@@ -217,9 +217,9 @@ export function markQuestion(record: ReviewRecord, id: string, mark: Pick<Mark, 
     "Approve only if you accept this risk.");
 }
 
-// Every finding that repeats earlier ones with an owner card: its reviewer names the ID, a doubt at the start of the reason, or says the same again.
+// Every finding that repeats earlier ones with an owner card: its reviewer names the ID, for a misfit in the reason, or says the same again.
 export function askedBefore({ findings, marks }: ReviewRecord): { id: string; before: string[] }[] {
-  const repeats = (item: Finding, old: Finding) => item.key === old.id || (isDoubt(item) && item.breaks.startsWith(old.id + ":")) ||
+  const repeats = (item: Finding, old: Finding) => item.key === old.id || (item.key === "fits" && (" " + item.breaks).includes(" " + old.id + ":")) ||
     (item.key === old.key && item.where === old.where && item.breaks === old.breaks);
   return findings.flatMap((item, i) => {
     const same = [item];

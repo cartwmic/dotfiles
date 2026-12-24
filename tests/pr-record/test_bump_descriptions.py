@@ -1,10 +1,6 @@
-"""The descriptions the two release-bump scripts write carry no agent bookkeeping, so they pass the coordinator's pr-body-check.
+"""The two descriptions `t3_pin_check.py --open-prs` writes (dotfiles and budget-steward) carry no agent bookkeeping, so they pass the coordinator's pr-body-check.
 
-The fixture is the real description of a merged public PR, written by the script before the cutover: cartwmic/dotfiles#654 (Loop Engine v0.58.0). It held
-a principles table and a `Decisions:` line, which the checker refuses in a description. The new code builds a description for the same release (from the
-import report inside #654's own fenced block), and that must pass.
-
-The structural tests always run. The checker tests run the real coordinator script and skip when it is not named: this repo's CI has no coordinator
+The record test always runs. The checker test runs the real coordinator script and skips when it is not named: this repo's CI has no coordinator
 checkout. Name it with PR_BODY_CHECK_TS=<coordinator checkout>/scripts/pr-body-check.ts (a checkout at or after the cutover change).
 
     python3 -m unittest discover -s tests/pr-record -v
@@ -22,7 +18,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS = ROOT / "dot_local/user_scripts"
-FIXTURES = Path(__file__).resolve().parent / "fixtures"
 CHECKER = os.environ.get("PR_BODY_CHECK_TS")
 
 
@@ -33,59 +28,12 @@ def load(name, file):
     return module
 
 
-_spec = importlib.util.spec_from_file_location("bump_pr_body", ROOT / "tests/support/bump_pr_body.py")
-_check = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(_check)
-BODY_PROBLEMS = _check.problems
-LOOP_ENGINE = load("loop_engine_bump", "executable_loop_engine_bump.py")
 T3_PIN = load("t3_pin_check", "executable_t3_pin_check.py")
-OLD_LOOP_ENGINE = (FIXTURES / "loop-engine-bump-654-body.md").read_text(encoding="utf-8")
-# The import tool's output as it was when #654 was made: the old description's one fenced block.
-LOOP_ENGINE_REPORT = re.search(r"```\n(.*?)```", OLD_LOOP_ENGINE, re.S).group(1)
-
-
-HEAD = "1cb71c062018f0786f7d858436a47b1b98946d73"  # a real-looking 40-hex head: the Proven section names it, and the checker must not take it for a job id
-DAY = "2026-11-20"
-
-
-def new_descriptions():
-    return {
-        "Loop Engine v0.58.0": LOOP_ENGINE.pr_body("v0.58.0", LOOP_ENGINE_REPORT, HEAD, DAY),
-    }
 
 
 class Structure(unittest.TestCase):
-    def test_the_fixture_is_the_old_shape(self):
-        self.assertIn("| # | Principle | Result | Evidence |", OLD_LOOP_ENGINE)
-        self.assertRegex(OLD_LOOP_ENGINE, r"(?m)^Decisions: none material$")
-
-    def test_a_new_description_has_no_table_no_decisions_line_and_no_ids(self):
-        for name, body in new_descriptions().items():
-            outside_fences = re.sub(r"```.*?```", "", body, flags=re.S)
-            self.assertNotIn("|", outside_fences, name)
-            self.assertNotIn("Decisions:", body, name)
-            self.assertNotRegex(body, r"(?i)\b(?:ask|decision|grant)s?\s+#\d+|rule [0-9a-f]{8}\b|\bPrinciples\b", name)
-            for heading in ("What changes", "Why", "How it was checked", "Proven", "Risk and rollback"):
-                self.assertIn("## " + heading, body, name)
-            self.assertEqual(BODY_PROBLEMS(body), [], name)  # the check tests/release-skills uses too
-            proven = body.split("## Proven\n", 1)[1].split("\n## ", 1)[0]
-            self.assertIn(HEAD, proven, name)
-            self.assertIn(DAY, proven, name)
-
-    def test_the_loop_engine_description_keeps_the_import_report_and_drops_the_scratch_paths(self):
-        body = new_descriptions()["Loop Engine v0.58.0"]
-        self.assertIn("using-lean-change-provider         +0 added  ~1 changed", body)
-        self.assertIn("pins: 0.57.0 -> 0.58.0 (dot_config/mise/config.toml)", body)
-        self.assertNotIn("applied to /tmp/", body)
-        self.assertNotIn("next: review git diff", body)
-
-    def test_the_loop_engine_record_points_at_a_proven_section_the_description_has(self):
-        row = next(line for line in LOOP_ENGINE.record_text().splitlines() if line.startswith("| 12 |"))
-        self.assertIn("the PR description's Proven section", row)
-        self.assertIn("\n## Proven\n", new_descriptions()["Loop Engine v0.58.0"])
-
     def test_the_record_holds_what_the_description_no_longer_does(self):
-        for text in (LOOP_ENGINE.record_text(), T3_PIN.record_text("#3685")):
+        for text in (T3_PIN.record_text("#3685"),):
             rows = re.findall(r"(?m)^\| (\d+) \| .+ \| (?:pass|fail|n/a) \| .+ \|$", text)
             self.assertEqual(rows, [str(n) for n in range(1, 17)])
             self.assertTrue(text.rstrip("\n").splitlines()[-1].startswith("Decisions: "))
@@ -100,17 +48,6 @@ class Checker(unittest.TestCase):
             # cwd is not a git work tree, so only the description itself is read.
             return subprocess.run(["node", "--experimental-strip-types", "--disable-warning=ExperimentalWarning", CHECKER, "--body-file", str(file)],
                                   cwd=scratch, capture_output=True, text=True, timeout=120)
-
-    def test_the_old_real_description_is_refused(self):
-        result = self.check(OLD_LOOP_ENGINE)
-        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertIn("principles table (18 lines)", result.stdout + result.stderr)
-        self.assertIn("Decisions: line", result.stdout + result.stderr)
-
-    def test_the_new_descriptions_for_the_same_releases_pass(self):
-        for name, body in new_descriptions().items():
-            result = self.check(body)
-            self.assertEqual(result.returncode, 0, name + result.stdout + result.stderr)
 
     def test_the_t3_pin_descriptions_pass(self):
         sums = {"x64": "a" * 64, "arm64": "b" * 64}

@@ -1111,6 +1111,75 @@ await reject('',new RegExp('#7: '+id+' is marked fixed but not rechecked\\. '),[
 assert.equal((await land('',[7],'',{change:withFinding()})).outcome,'merged');
 """)
 
+    def test_the_lead_hears_of_the_first_serious_finding_while_others_still_read(self):
+        self.journey(r"""
+process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=[first,second]);
+const early=/found 1 serious so far\. Read it with change settle 7 and start the repair\. The other reviewers still read [0-9a-f]{9}\. Mark nothing until/;
+const bodies=async(...rows)=>{ says=name=>({findings:name===first.name?rows:[]}); const {outcome,sends}=await review(7,{T3CODE_THREAD_ID:'lead-thread'}); assert.equal(outcome,'reviewed');
+ same([...new Set(sends.map(s=>s.thread))],['lead-thread']); return sends.map(s=>s.body); };
+const [one,end,...rest]=await bodies(note({serious:true}),note({breaks:'It is slow.'}));
+assert.match(one,early); assert(one.startsWith(repo+'#7: '+first.name)); assert.match(end,/ended: reviewed/); same(rest,[]);
+// Not for a small one, one that was there before, one that never happens, or when nobody else reads.
+data[7]=pin(commit('again',head,{'price.py':"print('a  b')\n"}));
+assert.equal((await bodies(note({breaks:'It is odd.'}),note({serious:true,already:true}),note({serious:true,happens:''}))).length,1);
+process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=[first]);
+data[7]=pin(commit('and-again',head,{'price.py':"print('a   b')\n"}));
+assert.equal((await bodies(note({serious:true}))).length,1);
+""")
+
+    def test_the_lead_reads_the_fault_while_another_reviewer_hangs(self):
+        self.journey(r"""
+process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=[first,second]);
+says=name=>({findings:name===first.name?[note({serious:true})]:[]});
+const early=()=>threadSends().filter(({body})=>/found 1 serious so far/.test(body)).length===1;
+let settled=''; const answer=script.reply; script.together=true;
+script.reply=(name,opts)=>{
+ if(name!=='review-'+second.name) return answer(name,opts);
+ // This one answers only after the lead was told and has read the fault.
+ let watch; const told=new Promise(done=>{ const look=()=>{ if(early()) done(); }; watch=fs.watch(path.dirname(t3SendLog),look); look(); });
+ return told.then(()=>{ watch.close(); settled=cli('settle','7'); return answer(name,opts); });
+};
+const seen=await review(7,{T3CODE_THREAD_ID:'lead-thread'});
+assert.equal(seen.outcome,'reviewed'); assert(settled.includes('1-'+first.name+'-1 | NOT MARKED'),settled); assert.equal(seen.sends.length,2);
+""")
+
+    def test_the_lead_hears_early_of_a_misfit_a_second_answer_and_a_repair_that_failed(self):
+        self.journey(r"""
+process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=[first,second]);
+let n=0;
+const early=async answers=>{ says=(name,brief,again)=>name===first.name?answers(again):{};
+ data[7]=pin(commit('price-'+(++n),data[7].head.sha,{'price.py':"print('a"+' '.repeat(n+1)+"b')\n"}));
+ const {sends}=await review(7,{T3CODE_THREAD_ID:'lead-thread'}); return sends.filter(({body})=>/found 1 serious so far/.test(body)).length; };
+assert.equal(await early(()=>({fits:false,fitsReason:'It misses line 2.'})),1);
+cli('settle','7',doubt(first),'declined','Line 2 is in price.py:1.');
+assert.equal(await early(()=>({findings:[note({serious:true})]})),1);
+cli('settle','7','2-'+first.name+'-1','fixed','Repaired.');
+assert.equal(await early(()=>({findings:[note({key:'2-'+first.name+'-1',breaks:'It is still so.',serious:false})]})),1);
+fs.rmSync(recordDir(7),{recursive:true});
+assert.equal(await early(again=>again?{findings:[note({serious:true})]}:{rows:[]}),1);
+""")
+
+    def test_the_diff_and_the_principles_come_with_the_brief(self):
+        self.journey(r"""
+const start='=== The diff.', left='Generated files in this change, not part of the text at the end. You can still read them: record.jsonl';
+const only=async()=>{ fs.rmSync(recordDir(7),{recursive:true,force:true}); return (await review()).agents[0].brief; };
+// Main says which files are generated. The branch and the folder do not have it.
+data.base=commit('main-marks',base,{'.gitattributes':'record.jsonl linguist-generated\n'}); git('switch','-q','price');
+data[7]=pin(commit('with-record',head,{'record.jsonl':'a long record\n'}));
+const brief=await only();
+assert(brief.includes(principlesText)); assert(brief.includes('(its text is at the end)'));
+assert(brief.slice(brief.indexOf(start)).includes("price.py")); assert(!brief.includes('a long record')); assert(brief.includes(left));
+// The whole comes near T3's limit for a message: the reviewer reads the diff itself.
+for(const words of [21000,30000]){
+ data[7]=pin(commit('long-'+words,head,{'record.jsonl':'a long record\n','long.txt':'word '.repeat(words)}));
+ const big=await only();
+ assert(big.length<110000,String(big.length)); assert(!big.includes(start)); assert(big.includes(left)); assert(big.includes(principlesText)); assert(big.includes('The diff: git -C '));
+}
+data[7]=pin(commit('old-letters',head,{'old.txt':Buffer.from([0x93,0x61,0x94,10])}));
+const old=await only();
+assert(!old.includes(start)); assert(old.includes(principlesText)); assert(old.includes('The diff: git -C '));
+""")
+
     def test_an_old_serious_fault_merges_and_the_coordinator_is_told(self):
         self.journey(r"""
 fs.rmSync(file('decision'),{force:true});
@@ -1174,7 +1243,29 @@ assert(!two[0].includes(doubt(first)+': '),'told once');
 next('price-three',"print('a   b')\n");
 const three=hears(await review());
 assert(three.length===1&&three[0].includes(doubt(first)+': ')&&three[0].includes('Answer: declined, '+answer),three[0]);
+// Another doubt of the same reviewer does not hide the answer to its first one.
+const reason='The second file was asked for.';
+next('price-four',"print('a    b')\n"); says=name=>name===first.name?{fits:false,fitsReason:'It adds a file.'}:{};
+await review();
+cli('settle','7','4-'+first.name+'-fits','declined',reason);
+next('price-five',"print('a     b')\n"); says=()=>({});
+const five=hears(await review());
+assert(five.length===1&&five[0].includes('The lead marked that declined ('+reason),five[0]);
+assert(five[0].includes(doubt(first)+': ')&&five[0].includes('Answer: declined, '+answer),five[0]);
 """)
+
+    def test_on_personal_work_a_reviewer_hears_the_answer_to_its_own_misfit(self):
+        self.journey(r"""
+process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=[first,second]);
+says=name=>name===first.name?{fits:false,fitsReason:'It misses line 2.'}:{};
+const round=async n=>{ flush(); return (await going('review',{project:'p',projectPath,repo,pr:7,change_id:'personal-'+n},'personal-'+n)).calls; };
+assert((await round(1)).length>1);
+const id='1-'+first.name+'-1';
+addEntry(repo,7,()=>({type:'mark',id,mark:mark('declined',{reason:'Line 2 is in price.py:1.'})}));
+data[7]=pin(commit('price-two',data[7].head.sha,{'price.py':"print('a  b')\n"})); says=()=>({});
+const {brief}=(await round(2)).find(({name})=>name==='review-'+first.name).opts;
+assert(brief.includes(id+': ')&&brief.includes('Answer: declined, Line 2 is in price.py:1.'),brief);
+""", repo="cartwmic/scratch")
 
     def test_a_declined_complaint_merges_and_the_coordinator_is_told_once(self):
         self.journey(r"""
@@ -1486,12 +1577,12 @@ says=(name,brief,again)=>name===first.name&&!again?{findings:[note({serious:true
 const one=await review(7,{T3CODE_THREAD_ID:'lead-thread'});
 assert.equal(one.outcome,'incomplete',JSON.stringify(one));
 assert.deepEqual(one.agents.map(c=>c.name).sort(),['review-'+first.name,'review-'+second.name].sort());
-assert.equal(one.sends.length,1); assert.equal(one.sends[0].thread,'lead-thread');
-assert.match(one.sends[0].body,new RegExp('1 findings to answer, 0 that stop nothing\\. Not finished: '+second.name+'\\. Another model ran for '+second.name+'\\. Run change review 7 again\\..*change settle 7 and mark each one that says NOT MARKED'));
+same(one.sends.map(s=>s.thread),['lead-thread','lead-thread']); assert.match(one.sends[0].body,/found 1 serious so far/);
+assert.match(one.sends[1].body,new RegExp('1 findings to answer, 0 that stop nothing\\. Not finished: '+second.name+'\\. Another model ran for '+second.name+'\\. Run change review 7 again\\..*change settle 7 and mark each one that says NOT MARKED'));
 same([recordDir(7),path.join(recordDir(7),'1.json')].map(name=>fs.statSync(name).mode&0o777),[0o700,0o600]);
 assert(fs.readdirSync(recordDir(7)).every(name=>/^\d+\.json$/.test(name)),'no temporary file is left');
 const brief=one.agents[0].brief;
-for(const text of ['replace those in your seat file and in the shared reviewer brief','line-2: 2. Include the second file.','exclusion-1: No renames.','diff '+base+' '+head,'It may break one of the owner']) assert(brief.includes(text),text);
+for(const text of ['These instructions are complete.','Open whatever else helps you judge the change.','line-2: 2. Include the second file.','exclusion-1: No renames.','diff '+base+' '+head,'It may break one of the owner']) assert(brief.includes(text),text);
 assert(brief.indexOf('what would break for a user')<brief.indexOf('what could be deleted')&&brief.indexOf('what could be deleted')<brief.indexOf('3. rows'));
 await reject('',new RegExp(second.name+' has not finished; 1-'+first.name+'-1 is not marked'),[7],'',{change:null});
 // Again: only the reviewer that did not finish.
@@ -2083,7 +2174,7 @@ assert.match(retry.sends[0].body,/by the owner's override\.$/); assert.equal(ret
 
     def test_a_run_that_ends_right_after_its_merge_says_so_once(self):
         self.journey(r"""
-const half=/ended: (cancelled|failed|refused)\.\nSummary: .*Merged, but the last steps did not all run\. Check the Plane item\. Tell the Coordinator .*, and Main .*, except a doubt that its reviewer took back or said again later\. /;
+const half=/ended: (cancelled|failed|refused)\.\nSummary: .*Merged, but the last steps did not all run\. Check the Plane item\. Tell the Coordinator what is left open and how many doubts are solved, and Main .*, except a doubt that its reviewer took back or said again later\. /;
 const end=async(run,how='cancelled')=>{ t3Runs({[run.id]:ended}); await endOfRun('land',run.payload,how,run.id); };
 const fresh=()=>fs.rmSync(t3SendLog,{force:true});
 for(const at of ['serious-declined','plane-AGENT-467','tell-coordinator']) for(const how of ['cancelled','failed']){
@@ -2951,6 +3042,10 @@ const next=why=>R.askedBefore(round(one,'b',[],no(a,why)));
 same(next('1-astra-fits: line 2 is still not there.'),[{id:'2-astra-fits',before:['1-astra-fits']}]);
 same(next('It drops line 2.'),[{id:'2-astra-fits',before:['1-astra-fits']}]);
 same(next('Line 2 is back, but it adds a page.'),[]);
+// On personal work the misfit is a finding with words of its own before the reason.
+const risky=R.addMark(round(empty,'a',[risk],done(a)),'1-astra-1',mark('declined','because','card'));
+const personal=why=>R.askedBefore(round(risky,'b',[{key:'fits',where:'',breaks:'It does not fit the approved request: '+why,serious:false}],no(a,why)));
+same(personal('1-astra-1: it still loses it.'),[{id:'2-astra-1',before:['1-astra-1']}]); same(personal('It adds a page.'),[]);
 // The owner's newest answer counts, whichever ID he read it under. A card without an answer hides no other one.
 const third=round(card(round(one,'b',[],no(a,'1-astra-fits: not there.')),'2-astra-fits'),'c',[],no(a,'2-astra-fits: missing.'));
 const refusals=async(...said)=>(await R.refusedBefore(third,key=>Promise.resolve(said.map(([choice,time],i)=>choice&&{id:i+1,choice,answeredAt:'2026-12-24T0'+time+':00:00Z'}).find(card=>card&&key===R.markKey(third,card.id+'-astra-fits'))??null))).map(({id,before})=>id+' '+before);

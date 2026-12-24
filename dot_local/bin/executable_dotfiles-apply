@@ -4,7 +4,7 @@
     dotfiles-apply [--contains SHA] [--whole-commit] [--dry-run] [--allow-open-run RUN_ID ...] [PATH ...]
 
 The rule is "deploy only a commit `ci-main-status --tip` approves". This is the one command every actor calls to follow it: a builder or lead
-after a merge, the pin bump tools, and (in a later change) the container start script. A bare `chezmoi apply` follows nothing.
+after a merge, and (in a later change) the container start script. A bare `chezmoi apply` follows nothing.
 
   1. It asks the gate: `ci-main-status --tip dotfiles --contains SHA`, for a tested main commit that contains the change you are deploying
      (SHA: the commit as it sits on main; after a squash merge, the merge commit). With no --contains it asks for the newest tested commit that

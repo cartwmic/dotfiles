@@ -271,7 +271,7 @@ def ids_run(output, planned):
 
 SHARD_DIR = "tests/t3-workflows"
 SHARD_CRASH_JOB = "tests/t3-workflows:test_t3_workflows_gate_and_watchdog.py#crash"
-CRASH_ID = "test_t3_workflows_gate_and_watchdog.T3WorkflowsTests.test_watchdog_is_crash_aware_logs_every_scan_first_and_triages_only_on_candidates"
+CRASH_ID = "test_t3_workflows_gate_and_watchdog.T3WorkflowsTests.test_watchdog_is_crash_aware_and_logs_every_scan_first"
 SHARD_GROUPS = 4
 # Measured local job durations (seconds, rounded to 3 decimals) from 418-evidence/bench/diagnose-base/jobs{1,2}.json
 # for the retained jobs. Checked in so sharding has no runtime

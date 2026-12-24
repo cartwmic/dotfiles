@@ -16,7 +16,7 @@ Two things use it:
 ## What stopped on 2026-12-22 on the personal profile
 
 - **The two-minute agent-events timer.** Its default is now off, and its files are removed. The Pi database it filled stays, and `agent-events status` still answers by hand. To run it on one machine again, see [Turning the timer on again](#turning-the-timer-on-again).
-- **The version bump script**, `agent_kit_bump.py`. `scripts/check-release-pins.py` now checks the Loop Engine pins only.
+- **The version bump script**, `agent_kit_bump.py`.
 - **The unused `workflows` command**, its link and its settings file. The catalog it wrote, `~/.local/share/workflows`, stays.
 
 ## The way back

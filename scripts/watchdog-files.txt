@@ -1,4 +1,4 @@
-# The files the watchdog scenario (test_watchdog_is_crash_aware_logs_every_scan_first_and_triages_only_on_candidates) reads. One extended regex per line, matched with
+# The files the watchdog scenario (test_watchdog_is_crash_aware_and_logs_every_scan_first) reads. One extended regex per line, matched with
 # `grep -E` against a changed path. The "Watchdog scenario" step in .github/workflows/ci.yml runs the 35 s test on a PR that changes any of them.
 # Found by running the one test with every file it reads or runs recorded (dotfiles#1960); the run of scripts/quiet-bench.py was found only by also recording child processes. tests/ci-coverage/test_watchdog_files.py fails on a line that matches no tracked file.
 # The workflow files and the clients they load:

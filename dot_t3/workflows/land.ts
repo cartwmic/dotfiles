@@ -193,7 +193,7 @@ async function notifyNonMerge(p: Payload, runId: string | undefined, outcome: st
     runCommand(bin, args, { ...opts, cwd: p.projectPath });
   const notify = readThreadId(p.notifyThreadId);
   const noticeStart = Date.now();
-  const nextLine = merged ? "Merged, but the last steps did not all run. Check the Plane item. Tell the Coordinator what is left open, and Main of each serious finding that was declined or not marked, except a doubt that its reviewer took back or said again later. Replay: change replay " + p.change_id : mergeState.status === "unknown"
+  const nextLine = merged ? "Merged, but the last steps did not all run. Check the Plane item. Tell the Coordinator what is left open and how many doubts are solved, and Main of each serious finding that was declined or not marked, except a doubt that its reviewer took back or said again later. Replay: change replay " + p.change_id : mergeState.status === "unknown"
     ? "Next: merge status unknown (" + mergeState.detail + ") — check GitHub before retrying land. Replay: change replay " + p.change_id
     : "Next: inspect refusal/error and retry land. Replay: change replay " + p.change_id;
   const summary = [
