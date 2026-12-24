@@ -98,9 +98,9 @@ class AntigravityGuard(unittest.TestCase):
         r = subprocess.run(["sh", "-c", self.command], input=payload(command), capture_output=True, text=True, timeout=30, env=env)
         self.assertEqual(json.loads(r.stdout), {"decision": "allow"})
 
-    def test_a_lone_sleep_passes_as_it_does_for_every_other_harness(self):
-        # bash_rules.py refuses a sleep inside a while/until loop only (tests/agent-kill-guard/test_bash_rules.py: "sleep 30; echo ok" is allowed).
-        self.assertEqual(self.guard(payload("sleep 30; ls")), {"decision": "allow"})
+    def test_a_sleep_passes_alone_and_in_a_waiting_loop(self):
+        for command in ("sleep 30; ls", "until test -f /tmp/done; do sleep 2; done"):
+            self.assertEqual(self.guard(payload(command)), {"decision": "allow"})
 
     def test_a_plain_command_is_allowed(self):
         self.assertEqual(self.guard(payload("ls")), {"decision": "allow"})

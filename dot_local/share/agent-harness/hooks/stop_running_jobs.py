@@ -146,13 +146,13 @@ def kgate_jobs(thread):
 def wait_hint(pid, platform=None):
     """How to wait for `pid` without polling. `tail --pid` is GNU only (BSD tail on macOS rejects it); macOS's `caffeinate -w <pid>` blocks until the pid exits."""
     command = "caffeinate -w %d" % pid if (platform or sys.platform) == "darwin" else "tail --pid=%d -f /dev/null" % pid
-    return "wait: run `%s` with Bash run_in_background, then t3_background_wait on its task id (no sleep loop)" % command
+    return "wait: run `%s` with Bash run_in_background, then t3_background_wait on its task id" % command
 
 
 def run_and_wake_wait_hint(job):
     """How to wait for a run-and-wake job: `run-and-wake --wait <job>` blocks until it ends and prints the result line, and the job's own wake message is then not sent
     (a second message after the result would be a no-news turn). The same text is in `wait_command` in dot_local/bin/executable_run-and-wake; tests/run-and-wake checks that the two agree."""
-    return "wait: run `run-and-wake --wait %s` with Bash run_in_background, then t3_background_wait on its task id (no sleep loop); it prints the result and exits with the job's status" % job
+    return "wait: run `run-and-wake --wait %s` with Bash run_in_background, then t3_background_wait on its task id; it prints the result and exits with the job's status" % job
 
 
 def reason(rw, kg):
