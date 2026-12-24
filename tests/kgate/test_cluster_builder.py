@@ -39,6 +39,9 @@ class ClusterBuilder(T.Black):
             waiting.setblocking(False)
             waiting.connect_ex(("127.0.0.1", cls.silent))
 
+    def launcher(self):   # the job's own look at the network rule waits a twentieth of a second for each silent answer, not a whole one
+        return T.stub_launcher(self.tmp, "kgate_launch.py", T.PLAIN_LAUNCH.replace("sys.exit(", "K.RULE_WAIT_S, K.RULE_TRY_S = 0.5, 0.05\nsys.exit("))
+
     def setUp(self):
         super().setUp()
         self.seen = self.tmp / "seen"
