@@ -27,8 +27,9 @@ from agent_check.domain.models import (
 
 SCHEMA_VERSION = 1
 ROLES: Tuple[str, ...] = ("stop", "churn", "quiet", "triage", "intent", "claim-check")
-# A config written while there was no churn check has no churn role, and gets the built-in one.
-OPTIONAL_ROLES = frozenset({"churn"})
+# A config may leave these out, and gets the built-in one: `churn` came later, and nothing uses `triage` since 2026-12-24. The previous version refuses a config without `triage`,
+# which stops every check, so the seed, the defaults and `prepare-rollback` keep it until no computer runs that version.
+OPTIONAL_ROLES = frozenset({"churn", "triage"})
 SERIAL_ROLLBACK_ROLES: Tuple[str, ...] = ("stop", "churn", "quiet", "triage")
 VALID_STATUSES: Tuple[str, ...] = ("active", "disabled")
 MAX_BATCH_LIMIT = 16
