@@ -63,8 +63,8 @@ HARNESS_MANIFEST = {
                    skill_roots=tuple(k for k in ROOTS if k != "gemini"),
                    excluded_skills=("main-inbox", "creating-formal-verification")),
         # Script 20 alone still links skills, including Pi's, even without the Pi binary.
-        POD: dict(variants=("claude-main", "gemini", "pi-agents", "pi-append"),
-                  skill_roots=("claude", "agents", "pi", "gemini"), excluded_skills=("using-browse",)),
+        POD: dict(variants=("claude-main", "codex", "gemini", "pi-agents", "pi-append"),
+                  skill_roots=("claude", "codex", "agents", "pi", "gemini"), excluded_skills=("using-browse",)),
     },
 }
 
@@ -324,8 +324,8 @@ def compare_t3_instances(profile, instances, models, *, linux):
     if linux and profile != POD:
         defaults.add("pi")
     check_bindings(check, models, instances, defaults)
-    # The pod installs neither Codex nor Cursor. A seat bound to one of them still needs it enabled.
-    for key in sorted(defaults - ({"codex", "cursor"} if profile == POD else set())):
+    # The pod does not install Cursor. A seat bound to it still needs it enabled.
+    for key in sorted(defaults - ({"cursor"} if profile == POD else set())):
         inst = instances.get(key)
         if inst is None:
             check(False, key, "providerInstances", "expected managed instance")
