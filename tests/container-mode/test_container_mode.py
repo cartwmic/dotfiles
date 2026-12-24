@@ -197,7 +197,7 @@ class AgentHost(Scratch):
         home, config = tmp / "home", tmp / "chezmoi.yaml"
         shutil.copytree(self.home, home, symlinks=True)
         shutil.copy(self.config, config)
-        (home / ".local/bin/mise").write_text('#!/bin/sh\necho "$@" >> "$HOME/mise-ran"\n[ ! -e "$HOME/hangs" ] || exec sleep 60\n[ ! -e "$HOME/no-codex" ]\n')
+        (home / ".local/bin/mise").write_text('#!/bin/sh\necho "$@" >> "$HOME/mise-ran"\n[ ! -e "$HOME/hangs" ] || exec cat "$HOME/hangs"\n[ ! -e "$HOME/no-codex" ]\n')
         (home / ".local/bin/mise").chmod(0o755)
         for name in ("codex_trust_hooks.py", "codex_trust_stop_hook.py"):
             (home / ".local/user_scripts" / name).write_text("import os, sys\nsys.exit(os.path.exists(os.path.expanduser('~/no-trust')))\n")
@@ -222,7 +222,7 @@ class AgentHost(Scratch):
         self.assertIn("^mcp__t3", hooks)   # the tool names of .chezmoitemplates/t3_text_tools
         self.assertIn(hashlib.sha256(hooks.encode()).hexdigest(), script)
         home, _, _ = self.codex_home()
-        (home / "hangs").touch()
+        os.mkfifo(home / "hangs")   # nobody writes into it, so the install never ends by itself
         self.assertEqual(script.count("timeout -k 5 120 "), 1)
         done = subprocess.run(["sh", "-c", script.replace("timeout -k 5 120 ", "timeout -k 5 1 ")], capture_output=True, text=True, env={"HOME": str(home), "PATH": os.environ["PATH"]}, timeout=30)
         self.assertEqual((done.returncode, (home / ".local/state/agent-ops/codex-last-failure").exists()), (0, True), done.stdout + done.stderr)
