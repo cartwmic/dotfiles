@@ -48,6 +48,13 @@ const server = require('node:http').createServer((req,res)=>{
 });
 await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
 process.env.OPENROUTER_API_BASE='http://127.0.0.1:'+server.address().port+'/api/v1/systemone';
+// The runs that this test stopped part way. The next test runs in this process too. A run left standing would end there, when
+// a time limit cuts its call off, and its end notice would take the place of the one that test expects. So each ends here.
+const standing=[];
+async function endStanding(){
+ process.env.MERGE_GATE_READBACK_MS='1'; fs.writeFileSync(file('over'),'');
+ await Promise.allSettled(standing);
+}
 try {
 const database=path.join(scratchHome,'.t3/userdata/statev2.sqlite');
 fs.mkdirSync(path.dirname(database),{recursive:true});
@@ -200,7 +207,7 @@ async function stopAt(name,workflow,prs=[7],extra={}){
   const payload={project:'p',projectPath,repo,change_id:id,notifyThreadId:'lead-thread',prs,heads:heads(prs),override:'',...(prs.length>1&&{ready:true}),...extra};
   fs.writeFileSync(file('calls'),''); fs.rmSync(file('held'),{force:true});
   fs.writeFileSync(file('cut'),JSON.stringify({id,text,count,after:!!after}));
-  const rest=going('land',payload,id);
+  const rest=going('land',payload,id); standing.push(rest);
   let watch;
   const reached=new Promise(done=>{ watch=fs.watch(path.dirname(file('held')),()=>{ if(fs.existsSync(file('held'))) done(true); }); });
   try { assert(await Promise.race([reached,rest.then(()=>fs.existsSync(file('held')))]),name+' was not reached'); } finally { watch.close(); }
@@ -248,7 +255,7 @@ const reject=async(fault,match,prs,override,extra)=>{
 """
 END = r"""
 console.log(JSON.stringify({ok:true}));
-} finally { server.close(); }
+} finally { await endStanding(); server.close(); }
 });
 """
 
