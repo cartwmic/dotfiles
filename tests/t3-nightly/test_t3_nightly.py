@@ -478,6 +478,10 @@ esac
             database.executescript("pragma journal_mode = wal; create table chats (text); insert into chats values ('hello');")
         self.copy = self.home / "t3-copy/statev2.sqlite"
         self.t3.answer = self.app
+        script, room = self.home / "t3_nightly.py", "\nROOM = 5 * 10 ** 9 "
+        self.assertEqual(SCRIPT.read_text().count(room), 1)
+        self.put(script, SCRIPT.read_text().replace(room, "\nROOM = 0 "))   # the free space of the computer that runs the tests is not what they are about
+        self.job.__file__ = str(script)
 
     def app(self, tag):
         """What the desktop app does: get the build ready, then install it, which ends the link."""
