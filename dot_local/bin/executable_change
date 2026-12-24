@@ -82,7 +82,7 @@ function fillOrClose(record, file) {
   if (closed(record.sha256)) throw Error("This intent is already closed out: " + file);
   if (!fs.existsSync(file)) {
     write(file, closeoutTemplate(record));
-    console.log("Source: " + record.source + "\nReread the owner's own messages, not a summary. Fill " + file + " and run the command again.");
+    console.log("Source: " + record.source + "\nReread the owner's own messages, not a summary. Fill " + file + " and run the command again.\nFor friction, none is the normal answer. Write one line only if something really cost time.");
     return { template: true, sha256: record.sha256 };
   }
   const input = JSON.parse(fs.readFileSync(file, "utf8"));
