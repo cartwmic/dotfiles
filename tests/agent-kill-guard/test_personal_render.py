@@ -3,7 +3,6 @@
 The work profile's render must stay byte-identical to the file before it became a template (the pull request that made it one shows the comparison).
     python3 tests/agent-kill-guard/test_personal_render.py
 """
-import ast
 import importlib.util
 import os
 import py_compile
@@ -110,8 +109,6 @@ class PersonalRender(unittest.TestCase):
             '    "Run the job with `run-and-wake -- <cmd>`: builders wait for it as run-and-wake says, and other seats end their turn."',
         '    if ctx.profile not in GATE_PROFILES:':
             '    if ctx.profile not in GATE_PROFILES or not _issue_open_armed(ctx):',
-        '        repo = (link.group(1) if link else None) or _posted_repo(walk, cmd, gh, ctx)  # a URL names the repository gh posts to, whatever the checkout is':
-            '        repo = (link.group(1) if link else None) or gh.argv.value("repo") or _repo_of((ctx.origin_of or origin_of)(cmd.cwd or ctx.cwd))  # a URL names the repository gh posts to, whatever the checkout is',
     }
 
     def test_every_line_of_the_personal_render_is_in_the_work_render(self):
@@ -126,15 +123,11 @@ class PersonalRender(unittest.TestCase):
 
     @staticmethod
     def strip_switch(text):
-        """The things the personal render adds: the shartifact-switch rule (the Bash side of the vouch kill-switch guard), its two header lines and its place in RULES,
-        the wording that names the agent-written header, and the check of the note of a close or reopening (its flag rows, its lines in public_comment_rule,
-        and the line of _and_listed that asks which checks still hold)."""
+        """The two things the personal render adds: the shartifact-switch rule (the Bash side of the vouch kill-switch guard), its two header lines and its place in RULES, and
+        the wording that names the agent-written header."""
         text = re.sub(r"# --- agent-header: personal only \(begin\) ---.*?# --- agent-header: personal only \(end\) ---\n", "", text, flags=re.S)
         text = re.sub(r"# --- shartifact-switch: personal only \(begin\) ---.*?# --- shartifact-switch: personal only \(end\) ---\n", "", text, flags=re.S)
         text = re.sub(r"  shartifact-switch \(personal only\).*\n.*\n", "", text)
-        text = re.sub(r'    \("(?:pr|issue)", "(?:close|reopen)"\): .*\n', "", text)
-        text = re.sub(r"        if \(gh.group, gh.verb\) in NOTE_VERBS:\n            body_file, inline = _note\(walk, cmd, gh\)\n", "", text).replace("COMMENT_VERBS + NOTE_VERBS", "COMMENT_VERBS")
-        text = text.replace("            passed = _still_checked(passed, scan.commands[at:last + 1])\n", "")
         return text.replace("shartifact_switch_rule, ", "")
 
     def test_the_personal_render_adds_only_the_shartifact_switch_rule(self):
@@ -148,14 +141,6 @@ class PersonalRender(unittest.TestCase):
                                                          origin_of=lambda directory: None, platform="linux"))
         self.assertTrue(said.endswith("and a description with no Proven section)."), said[-200:])
         self.assertNotIn("loop_engine_bump", self.personal)
-
-    def test_the_note_of_a_close_or_reopening_is_read_with_the_gh_wrappers_rows_and_on_personal_only(self):
-        wrapper = ast.literal_eval(re.search(r"^FLAGS = (\{.*?^\})", (hooks_render.REPO / "scripts/gh-wrapper").read_text(), re.M | re.S).group(1))
-        bash_rules = _load_personal_bash_rules()
-        self.assertEqual(len(bash_rules.NOTE_VERBS), 4)
-        for key in bash_rules.NOTE_VERBS:
-            self.assertEqual(bash_rules.FLAG_ROWS[key], wrapper[key])
-        self.assertNotIn("NOTE_VERBS", self.work)
 
     def test_the_comment_refusals_name_a_way_the_gh_wrapper_lets_through(self):
         bash_rules = _load_personal_bash_rules()

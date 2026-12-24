@@ -765,9 +765,6 @@ class Walk:
             negated = any(_negated(scan, k) for k in range(at, last + 1))
             checks = set() if negated else Walk._checks(_command_words(scan.commands[last]))
             passed = checks if joined is None else (passed | checks if joined == "&&" else set())
-{{- if eq .profile "personal" }}
-            passed = _still_checked(passed, scan.commands[at:last + 1])
-{{- end }}
             at = last + 1
         if first > start and _join(scan, first) != "&&":
             passed = set()  # this command is the right side of `||`: it runs when what is before it failed
@@ -946,12 +943,6 @@ FLAG_ROWS = {
     ("pr", "comment"): "attach=,b:body=,F:body-file=,create-if-none,delete-last,edit-last,e:editor,w:web,yes,h:help,R:repo=",
     ("pr", "review"): "a:approve,b:body=,F:body-file=,c:comment,r:request-changes,h:help,R:repo=",
     ("issue", "comment"): "attach=,b:body=,F:body-file=,create-if-none,delete-last,edit-last,e:editor,w:web,yes,h:help,R:repo=",
-{{- if eq .profile "personal" }}
-    ("pr", "close"): "c:comment=,d:delete-branch,h:help,R:repo=",
-    ("pr", "reopen"): "c:comment=,h:help,R:repo=",
-    ("issue", "close"): "c:comment=,duplicate-of=,r:reason=,h:help,R:repo=",
-    ("issue", "reopen"): "c:comment=,h:help,R:repo=",
-{{- end }}
     ("public-text-check", ""): "repo=,title=,file=,commits=,git-dir=,pr=,caller=,visibility,help",  # a python script: long flags only
     ("pr", "merge"): "admin,A:author-email=,auto,b:body=,F:body-file=,d:delete-branch,disable-auto,match-head-commit=,m:merge,r:rebase,s:squash,t:subject=,h:help,R:repo=",
     ("api", ""): "allow-escape-sequences,cache=,F:field=,H:header=,hostname=,i:include,input=,q:jq=,X:method=,paginate,p:preview=,f:raw-field=,silent,slurp,t:template=,verbose,h:help",
@@ -1618,58 +1609,11 @@ PR_COMMENT = (
 AGENT_HEADER = (
     " F has to start with the agent-written header, or the gh wrapper refuses it: the line `> [!NOTE]`, the line `> \U0001f916 Agent-assisted reply for @LOGIN` "
     "(`gh api user --jq .login` prints LOGIN), then a blank line.")
-NOTE_VERBS = (("pr", "close"), ("pr", "reopen"), ("issue", "close"), ("issue", "reopen"))  # gh takes their text only inline, as `--comment`
-
-
-def _note(walk, cmd, gh):
-    """(file, text) of the note a close or reopen posts, both None without one. Only a note that is `"$(cat FILE)"` and nothing else counts as a file: a check can have read that one.
-    Scan leaves a `$( )` in double quotes out of its word, so such a note reads as empty and its command stands in `nested`."""
-    if not gh.argv.has("comment"):
-        return None, None
-    text = gh.argv.value("comment")
-    inner = [Scan(part) for scan in walk.scans for at, part in zip(scan.nested_at, scan.nested)
-             if at < len(scan.commands) and tuple(_strip_redirects(scan.commands[at])[0][-len(cmd.argv):]) == cmd.argv]
-    if text == "" and len(inner) == 1 and not inner[0].nested and len(inner[0].commands) == 1:
-        name, *files = inner[0].commands[0]
-        if name == "cat" and len(files) == 1:
-            return files[0], None
-    return None, text or ""
-
-
-KEEPS_FILES = ("public-text-check", "gh", "echo", "printf", "true", ":", "test", "[")
-
-
-def _still_checked(passed, commands):
-    """The passed checks that still hold after these commands of one pipeline. A checked comment file counts as long as every step up to the post is one that changes no file, folder or
-    variable. After a change of folder only a file named from the root or the home still counts. After any other step the file may hold another text, so none does."""
-    for raw in commands:
-        name = _base((_command_words(raw) or [""])[0])
-        _, _, targets, tokens = _strip_redirects(raw)
-        writes = any(">" in t for t in tokens) and any(not re.fullmatch(r"&?[0-9-]|/dev/(?:null|stderr|stdout)", t) for t in targets)
-        if name in ("cd", "pushd", "popd") and not writes:
-            passed = {e for e in passed if not e.startswith(PUBLIC_FILE) or e.startswith(tuple(PUBLIC_FILE + root for root in ("/", "~/", "$HOME/")))}
-        elif name not in KEEPS_FILES or writes:
-            passed = {e for e in passed if not e.startswith(PUBLIC_FILE)}
-    return passed
-
-
-def _posted_repo(walk, cmd, gh, ctx):
-    """The repository gh posts to when no URL names it: --repo, GH_REPO in front of gh, GH_REPO set earlier in the command (None when that value cannot be read), the environment, the checkout."""
-    earlier = {w.partition("=")[2] for scan in walk.scans for raw in scan.commands if _base((_command_words(raw) or ["export"])[0]) in ("export", "declare", "typeset", "readonly")
-               for w in raw if w.startswith("GH_REPO=")}
-    if not earlier or gh.argv.value("repo") or any(a.startswith("GH_REPO=") for a in cmd.assigns):
-        return _merge_repo(gh, cmd, ctx)
-    found = re.fullmatch(r"(?:https?://)?(?:github[.]com/)?([\w.-]+/[\w.-]+?)(?:[.]git)?/?", earlier.pop(), re.I) if len(earlier) == 1 else None
-    return found and found[1]
 
 
 def _comment_refusal(gh, repo):
     if (gh.group, gh.verb) == ("pr", "comment") and not gh.argv.has("edit-last"):  # pr-thread-reply posts new text only
         return PR_COMMENT % (repo, repo)
-    if (gh.group, gh.verb) in NOTE_VERBS:  # the command as it was typed, with the note from the file
-        flags = ["--" + name + ("" if value is None else " " + shlex.quote(value)) for name, value, _ in gh.argv.flags if name not in ("repo", "comment")]
-        rest = " ".join([w if re.fullmatch(r"\$\w+", w) else shlex.quote(w) for w in gh.operands[:1]] + ["--repo " + repo] + flags + ['--comment "$(cat F)"'])
-        return (PUBLIC_COMMENT % (gh.group, gh.verb, repo, gh.group, gh.verb)).replace("... --body-file F", rest) + AGENT_HEADER
     return PUBLIC_COMMENT % (gh.group, gh.verb, repo, gh.group, gh.verb) + AGENT_HEADER
 # --- agent-header: personal only (end) ---
 {{- end }}
@@ -1698,25 +1642,17 @@ def public_comment_rule(walk, ctx):
         return None
     for cmd in walk.cmds:
         gh = gh_command(cmd.words[1:]) if _base(cmd.words[0]) == "gh" else None
-        if gh is None or (gh.group, gh.verb) not in COMMENT_VERBS{{ if eq .profile "personal" }} + NOTE_VERBS{{ end }}:
+        if gh is None or (gh.group, gh.verb) not in COMMENT_VERBS:
             continue
         command = "%s %s" % (gh.group, gh.verb)
         refused = _unknown_refusal("gh " + command, gh.argv, command)
         if refused:
             return refused
         body_file, inline = gh.argv.value("body-file"), gh.argv.value("body")
-{{- if eq .profile "personal" }}
-        if (gh.group, gh.verb) in NOTE_VERBS:
-            body_file, inline = _note(walk, cmd, gh)
-{{- end }}
         if body_file is None and inline is None:
             continue  # an approval, a reaction or an edit in an editor carries no text here
         link = re.match(r"https?://[^/]+/([^/\s]+/[^/\s]+)/(?:pull|issues)/\d+", gh.operands[0]) if gh.operands else None
-{{- if eq .profile "personal" }}
-        repo = (link.group(1) if link else None) or _posted_repo(walk, cmd, gh, ctx)  # a URL names the repository gh posts to, whatever the checkout is
-{{- else }}
         repo = (link.group(1) if link else None) or gh.argv.value("repo") or _repo_of((ctx.origin_of or origin_of)(cmd.cwd or ctx.cwd))  # a URL names the repository gh posts to, whatever the checkout is
-{{- end }}
         if repo and _visibility(ctx, repo) == "private":
             continue
         if body_file not in (None, "-") and inline is None and PUBLIC_FILE + body_file + "\0" + (repo or "").lower() in cmd.gated:
