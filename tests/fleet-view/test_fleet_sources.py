@@ -177,14 +177,13 @@ class FleetSourcesPure(unittest.TestCase):
     # Every outcome a watchdog or steward run writes that the digest shows. The words it leaves out are fs.ROUTINE_OUTCOMES.
     SHOWN_OUTCOMES = {
         # Somebody has to look, or an answer was given.
-        "alerted:${choice}", "alert-timeout", "flagged", "flag-timeout", "flag-answered:${choice}", "unmatched",
+        "flagged", "unmatched",
         # A notice or a card did not reach anybody, or nobody can tell.
-        "notify-failed", "notify-skipped", "not-sent", "notice-unsent", "send-error", "delivery-error", "readback-failed", "receipt-unconfirmed",
-        "retry-next-scan",
+        "notify-failed", "notify-skipped", "not-sent", "notice-unsent", "send-error", "delivery-error",
         # A check or a steward could not do its job, or a gate is not watched as it should be.
         "unavailable", "judge-error", "precheck-failed", "precheck-unavailable", "config-failed", "turn-failed", "thread-reuse-failed", "thread-model-not-set",
         "incomplete", "report-failed", "deliver-failed", "ack-failed", "threads-file-corrupt", "gate-movers-missing", "gates-untracked",
-        "gates-table-missing", "gate-duplicate", "gate-track-miss", "error",
+        "gates-table-missing", "gate-duplicate", "gate-track-miss",
     }
 
     def test_every_outcome_a_watchdog_or_steward_writes_is_shown_or_known_as_routine(self):
@@ -224,7 +223,7 @@ class FleetSourcesPure(unittest.TestCase):
         written |= set(re.findall(r'\["([^"]+)", \{', lost))
 
         self.assertEqual(written - fs.ROUTINE_OUTCOMES, self.SHOWN_OUTCOMES, "sort each new outcome: routine in fleet_sources.py, or shown here")
-        self.assertEqual(fs.ROUTINE_OUTCOMES - written, set(), "a routine outcome that nobody writes")
+        self.assertEqual(fs.ROUTINE_OUTCOMES - written, {"confirmed", "superseded"}, "a routine outcome that nobody writes")
 
     def test_a_late_notice_is_shown_only_when_it_was_lost(self):
         for settled, shown in (("run-end-notified", []), ("relay-confirmed", []), ("notify-failed", ["notify-failed"])):
@@ -234,15 +233,17 @@ class FleetSourcesPure(unittest.TestCase):
 
     def test_an_outcome_nobody_has_sorted_is_shown(self):
         rows = [{"utc": NOW_ISO, "workflow": "watchdog-hourly", "outcome": outcome} for outcome in
-                ("brand-new-word", "alert-timeout", "alerted:investigate", "alerted:disable-all", "flag-answered:investigate", None)]
+                ("brand-new-word", "alert-timeout", "receipt-unconfirmed", "alerted:investigate", "alerted:disable-all", "flag-answered:investigate", None)]
         rows += [{"utc": NOW_ISO, "workflow": "steward-x", "outcome": outcome} for outcome in ("flagged", "turn-failed", "deliver-failed")]
         shown = [a["outcome"] for a in fs.parse_workflow_alerts([json.dumps(row) for row in rows])]
         self.assertEqual(shown, [row["outcome"] or "no outcome" for row in rows])
 
-    def test_an_alert_keeps_its_whole_detail(self):
-        detail = "The check failed twice.\n\n" + "Nobody was told. " * 100
-        row = {"utc": NOW_ISO, "workflow": "watchdog-hourly", "outcome": "flagged", "detail": detail}
-        self.assertEqual([a["detail"] for a in fs.parse_workflow_alerts([json.dumps(row)])], [" ".join(detail.split())])
+    def test_an_alert_shows_the_first_240_characters_of_a_report_on_one_line(self):
+        report = ("The check failed twice.\n\n" + "Nobody was told. " * 200)[:3000]
+        for detail in (report, "The check failed twice.\n\nNobody was told."):
+            with self.subTest(length=len(detail)):
+                row = {"utc": NOW_ISO, "workflow": "steward-board-grooming", "outcome": "flagged", "detail": detail}
+                self.assertEqual([a["detail"] for a in fs.parse_workflow_alerts([json.dumps(row)])], [" ".join(detail.split())[:240]])
 
     def test_workflow_alerts_leave_out_routine_rows_and_other_workflows(self):
         cutoff = NOW - datetime.timedelta(hours=24)

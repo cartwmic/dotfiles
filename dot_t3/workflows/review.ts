@@ -18,9 +18,11 @@ const { workflow, agent } = T3;
 type Payload = { repo: string; project: string; projectPath: string; pr: number; change_id: string; notifyThreadId?: string };
 // What one reviewer reads in this round: the diff from `from` to the head, and the fixes to recheck.
 // `settled` says what became of its last doubt and when to say it again, if the lead or the owner answered it.
-type Job = { seat: Reviewer; kind: "full" | "fixes"; from: string; conflict: boolean; fixed: Finding[]; before?: Reviewed; settled?: string };
+type Job = { seat: Reviewer; kind: "full" | "fixes"; from: string; conflict: boolean; fixed: Finding[]; before?: Reviewed; settled?: string; answered?: Answered[] };
+// A finding the lead declined or left for later, whoever raised it.
+type Answered = Finding & { mark: string; reason?: string };
 const Answer = Schema.Struct({
-  findings: Schema.Array(Schema.Struct({ key: Schema.String, where: Schema.String, breaks: Schema.String, happens: Schema.String, serious: Schema.Boolean })),
+  findings: Schema.Array(Schema.Struct({ key: Schema.String, where: Schema.String, breaks: Schema.String, happens: Schema.String, serious: Schema.Boolean, already: Schema.Boolean })),
   rows: Schema.Array(Schema.Struct({ key: Schema.String, checked: Schema.String })), fits: Schema.Boolean, fitsReason: Schema.String,
 });
 
@@ -28,9 +30,13 @@ export function brief(p: Payload, item: Loaded, job: Job, all: string[], princip
   const git = "git -C " + JSON.stringify(p.projectPath);
   const { lines, exclusions, examples = [] } = item.intent;
   const wrong = "Each finding has: key (" + (job.kind === "fixes" ? "the ID of a listed finding that is not really fixed, otherwise " : "") +
-    "the line it breaks, or \"none\"), where (file:line), breaks (one plain sentence a user would understand), " +
+    "the line it breaks, or \"none\"), where (file:line, and every other place where the same cause does harm), breaks (one plain sentence a user would understand), " +
     "happens (what somebody does in normal use so that it occurs), " +
-    "serious (true only if it can lose data, leak something private, cost money or stop the main use, or if you cannot tell). " +
+    "serious (true only if it can lose data, leak something private, cost money or stop the main use, if you cannot tell, or if the fault was there " +
+    "before this change and either the owner would notice it in normal use or an approved line promises to repair it), " +
+    "already (true if the version before this change does just the same: check with " + git + " show " + item.fork + ":<path>. Such a finding is still reported, " +
+    "but does not hold this change up. False if an approved line promises to repair it, or if you did not check). " +
+    "Give one finding for one cause, not one for each example of it. " +
     "Leave happens empty if it occurs only when forced with stand-ins, needs a thing we do not have, or needs a reply nobody has seen. " +
     "Empty means dropped: nobody will act on that finding.";
   const fits = "A defect or a gap in the work is a finding, not a misfit. Set fits to false only if the work does something the owner did not approve, " +
@@ -46,8 +52,8 @@ export function brief(p: Payload, item: Loaded, job: Job, all: string[], princip
   ] : [
     "This change was reviewed before. " + (job.conflict ? "Main was merged in since then with a conflict, so read the whole diff" : "Judge only the fixes: this diff") + (job.fixed.length ? " and the findings below, which the author marked fixed." : "."),
     ...job.fixed.map(finding => finding.id + ": " + finding.where + " " + finding.breaks + (finding.serious ? " (serious)" : "") + (finding.happens ? " It occurs when: " + finding.happens : "")),
-    "1. findings: what is not really fixed, and anything this diff breaks. For one that is not really fixed, fill in happens again. " + wrong,
-    "2. rows: one for each finding ID listed here, saying what you checked. Skip none.",
+    "1. findings: what is not really fixed, and anything this diff breaks. For one that is not really fixed, fill in happens again and say in breaks what the repair has to cover, not one more example. " + wrong,
+    "2. rows: one for each finding the author marked fixed, with its ID as the key, saying what you checked. Skip none.",
     "3. " + fits,
   ];
   return [
@@ -65,6 +71,9 @@ export function brief(p: Payload, item: Loaded, job: Job, all: string[], princip
     ...(covers.length ? ["", "The author says this PR covers approved " + covers.map(line => "line-" + line).join(", ") + ". This is a claim, not a fact. Judge " +
       "those lines in full. For any other approved line, check only that the change does not break or contradict it: that this PR does not do it is " +
       "not a finding and not a reason to set fits to false. Report any change those lines do not explain. Every exclusion applies in full."] : []),
+    ...(job.answered?.length ? ["", "Already answered on this change, by the lead or the owner. Do not report one of these again, in other words either, unless its answer is wrong " +
+      "or this diff makes it so. Then give its ID as the key, and say in breaks what the answer misses.",
+      ...job.answered.map(({ id, where, breaks, mark, reason }) => id + ": " + where + " " + breaks + " Answer: " + mark + (reason ? ", " + reason : ""))] : []),
     "", ...asked,
     ...(job.kind === "full" && hints.length ? ["", "Hints from a small model. They may be wrong.", ...hints] : []),
   ].join("\n");
@@ -162,6 +171,9 @@ workflow("review", {
       if (answer && card.key === fitsQuestion(record)?.key) return "The owner approved it all the same. Say it again only if this diff adds a new misfit.";
       return "The lead marked that " + mark.mark + " (" + mark.reason + "). Say it again only if that is wrong or this diff adds a new misfit.";
     };
+    // A reviewer starts fresh each round, so it knows only what is told here. When its last answer was a doubt, `settled` tells what became of it.
+    const answered = (seat: Reviewer, before?: Reviewed): Answered[] => (["declined", "follow-up"] as const).flatMap(mark => withMark(record, mark).map(finding => ({ ...finding, mark })))
+      .filter(({ key, reviewer }) => key !== "fits" || reviewer !== seat.name || !before || before.fits);
     const jobs: Job[] = [];
     for (const seat of reviewers.filter(seat => !finished(record.rounds[round - 1], seat))) {
       const { since, before, fixed } = assignment(record, seat);
@@ -170,7 +182,7 @@ workflow("review", {
       if (before && same && !fixed.length) {
         await saveAnswer(io, p, run.id, at, round, { ...before, kind: "unchanged" }, []);
         log("review", "unchanged", start, { reviewer: seat.name, head: item.head, round, covers, fits: before.fits, reason: "nothing changed since this reviewer last finished" });
-      } else jobs.push({ seat, kind: since ? "fixes" : "full", from, conflict, fixed, before, settled: settled(seat) });
+      } else jobs.push({ seat, kind: since ? "fixes" : "full", from, conflict, fixed, before, settled: settled(seat), answered: answered(seat, before) });
     }
     return { item, at, round, jobs, start, all, reviewers, covers };
   });
@@ -286,12 +298,12 @@ workflow("review", {
     const waiting = reviewers.filter(seat => !asked || !finished(asked, seat)).map(seat => seat.name);
     const answers = open.filter(finding => needsAnswer(finding)).length;
     return { outcome: waiting.length ? "incomplete" : "reviewed", summary: [
-      "Review of " + item.head.slice(0, 9) + ": " + answers + " findings to answer, " + (open.length - answers) + " small ones that stop nothing.",
+      "Review of " + item.head.slice(0, 9) + ": " + answers + " findings to answer, " + (open.length - answers) + " that stop nothing.",
       ...(waiting.length ? ["Not finished: " + waiting.join(", ") + "."] : []),
       ...left.filter(Boolean).map(reason => reason + "."),
       ...(waiting.length ? ["Run change review " + p.pr + " again."] : []),
       ...(circles ? ["This looks like it is going in circles: " + circles + "."] : []),
-      ...(open.length ? ["Read them with change settle " + p.pr + (answers ? " and mark each one that is not small." : ".")] : []),
+      ...(open.length ? ["Read them with change settle " + p.pr + (answers ? " and mark each one that says NOT MARKED. Repair the cause in every place where it does harm, not only the example." : ".")] : []),
     ].join(" ") };
   });
 }));

@@ -73,8 +73,9 @@ Not covered by the config, on purpose: the work Mac's link (the "AM" link). Pair
 
 ## What the watchdog now alerts on
 
-Each of these is one message to the Coordinator thread, headed "this looks stuck". So is a check that does not work and a source that cannot be read, each once until it works again. Other failure counts are rows in `workflows.jsonl`.
-The owner gets a card for a fault on main (a merge with no record, a red main, or a main that cannot be read), and when a message about stopped work could not be sent, or was sent twice and not seen in the thread.
+The watchdog tells the Coordinator thread and never asks: it opens no card. Everything one scan finds is one message: the first line says what is wrong, the second what it needs, and every other line follows whole.
+It names a fault on main (a merge with no record, a red main, or a main that cannot be read), each point below, a check that does not work, a source that cannot be read, and a notice nobody got. Each is told once until it clears. Other failure counts are rows in `workflows.jsonl`.
+A message that was not sent goes out at the next scan, ten minutes later, after a restart too.
 
 All three run inside the 10-minute scan (`scanCandidates` in `watchdog-scan.ts`), count once per fault, and clear when it clears. State is in `~/.local/state/agent-ops/watchdog-alerted.json`.
 
@@ -82,7 +83,8 @@ All three run inside the 10-minute scan (`scanCandidates` in `watchdog-scan.ts`)
   whose newest row is older than 6 hours. Only on a host that runs the `plane-sync` timer (its approval row, today `omarchy`).
 - T3 links: any link in `t3 environment list --json` within 5 days of `expiresAt`, whatever `t3-links.json` says. It runs on every host that runs the watchdog.
 - T3's record: the check of what a thread may use (`caller_limits.py`) cannot read it (`record-read-failed`).
-- Missed wakes: a schedule approved and enabled on this host with no `workflows.jsonl` row for longer than its period plus slack (daily: 26 h, `every`: 1.5 periods).
+- Missed wakes: a schedule approved and enabled on this host that shows no sign of life. A daily one is missed 40 minutes after its time when it has no `workflows.jsonl` row and T3 lists no run that
+  its schedule started since then (one started by hand counts only through its row), so it is told within the hour. (With T3's list unreadable: 26 h after its last row.) An `every` one is missed 1.5 periods after its last row.
 
 Measures and where they are logged: `workflows.jsonl` (every steward, link and watchdog row), `plane-sync.jsonl`, `t3-link-renew.jsonl`, and the bridge's `/var/lib/bridge/bridge.jsonl`.
 Course-change thresholds: a plane-sync source at 2 failures in a row, any missed steward wake, any forward failure or dropped #homelab reply.
@@ -90,4 +92,4 @@ Course-change thresholds: a plane-sync source at 2 failures in a row, any missed
 ## What the retirement dropped
 
 - `schedules-check.timer` and its service are gone (`91_retire_schedules_check_timer.sh` removes them where they are still installed). Its `coordinator schedules check` has nothing left to check: every approved schedule is a T3 workflow or a systemd timer on the approvals file, and the watchdog's missed-wake rule reads that file.
-- The T3 pin check (`t3_pin_check.py --notify`) ran as that unit's `ExecStopPost`. It has no scheduler now; run `t3_pin_check.py` by hand after a `t3 update`. A scheduled replacement is a follow-up.
+- The T3 pin check (`t3_pin_check.py --notify`) ran as that unit's `ExecStopPost`. It has no scheduler now; run `t3_pin_check.py` by hand after a T3 update. A scheduled replacement is a follow-up.

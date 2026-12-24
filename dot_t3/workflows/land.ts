@@ -390,8 +390,8 @@ workflow("land", {
     yield* once("serious-declined", async () => {
       for (const { pr, head } of pins) {
         const record = readRecord(p.repo, pr, run.id);
-        for (const { id, reviewer, serious, breaks, reason } of record ? withMark(record, "declined") : []) {
-          if (serious) log("after-merge", "declined", Date.now(), { action: "serious-declined", pr, head, reviewer, finding: id, text: breaks, reason });
+        for (const { id, reviewer, serious, already, breaks, reason } of record ? withMark(record, "declined") : []) {
+          if (serious && !already) log("after-merge", "declined", Date.now(), { action: "serious-declined", pr, head, reviewer, finding: id, text: breaks, reason });
         }
       }
     });

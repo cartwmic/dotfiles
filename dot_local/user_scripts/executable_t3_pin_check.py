@@ -184,7 +184,7 @@ def assess(host, pins):
         problems.append("the pins name the same version with different sha256s (%s)" % ", ".join(same))
     if ahead:
         status = "ahead"
-        problems.append("a pin is newer than the T3 on this machine: no downgrade is made, update this machine's T3 (t3 update) instead")
+        problems.append("a pin is newer than the T3 on this machine: no downgrade is made, update this machine's T3 with its Update button instead")
     else:
         status = "drift" if problems else "in step"
     return {"status": status, "behind": behind, "ahead": ahead, "problems": problems, "lines": lines}
