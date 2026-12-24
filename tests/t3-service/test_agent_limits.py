@@ -568,7 +568,10 @@ class Mark(Scratch):
         (root / "bin/systemctl").write_text(MARK_SYSTEMCTL)
         self.units = {}
         self.env["UNITS"] = str(root / "units")
-        self.groups = root / "groups"
+        # In a kgate container only the folder for results is on a disk, and only a disk takes user attributes there.
+        groups = tempfile.TemporaryDirectory(dir=os.environ.get("KGATE_OUT"))
+        self.addCleanup(groups.cleanup)
+        self.groups = Path(groups.name)
         for unit in (self.T3, self.CODEX, self.CLAUDE, "app-t3code.slice"):
             self.add(unit)
 

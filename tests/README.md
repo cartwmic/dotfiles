@@ -52,13 +52,13 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 
 | Folder | What it covers |
 | --- | --- |
-| `tests/agent-browser/` | Browse render, skill and wrapper, `agent-download`, the retirement of agent-chrome (`test_retire_agent_chrome.py`) and the managed Chromium policy installer (`test_chromium_policy.py`). |
+| `tests/agent-browser/` | Browse render, skill and wrapper, `agent-download`, the retirement of agent-chrome (`test_retire_agent_chrome.py`) and the managed Chromium policy installer (`test_chromium_policy.py`) and `browser-1password` (`test_browser_1password.py`, Linux only). |
 | `tests/agent-check/` | Black-box and conformance tests for agent-check (M1/M2). |
 | `tests/agent-desktop/` | `agent-desktop` on every computer: the Linux command, the macOS script, install step and kitty relay, the Windows (G14) bridge and files, the shared bad-call contract, the doc and the live-run record check. Needs PowerShell 7.7 or newer. |
 | `tests/agent-docker/` | Black-box tests for the agent docker config (docs/agent-docker.md). |
 | `tests/agent-events/` | The agent-events exporter's chezmoi setting (off by default). |
 | `tests/agent-host/` | The `agentHost.disableTimers` and `agentHost.removeCoordinatorHook` settings. |
-| `tests/agent-kill-guard/` | The bash-engine rules in `bash_rules.py` that refuse `pkill`, sleep-poll loops and the other guarded commands. |
+| `tests/agent-kill-guard/` | The bash-engine rules in `bash_rules.py` that refuse `pkill` and the other guarded commands. |
 | `tests/agent-kit/` | The pinned agent-kit install. |
 | `tests/agent-kit-switch/` | The agent-kit `change` wrapper and its lib: managed on the personal profile only. The retired `workflows` command and bump script are removed there. |
 | `tests/agent-scratch/` | Black-box tests for agent scratch on the Workshop SSD (docs/agent-scratch.md). |
@@ -129,7 +129,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/main-batch-run/` | `main-batch-run`: starts a whole-suite CI run on main by hand and records its result. |
 | `tests/mcp-pins/` | MCP servers start from a pinned mise install, never through `npx` or `npm exec`. |
 | `tests/mcp-ticket-lookup/` | Black-box tests for dot_local/share/agent-harness/bin/executable_mcp-ticket-lookup. |
-| `tests/mise/` | The mise bootstrap and install tasks: the PATH an agent harness keeps from `zsh -ilc`, the chezmoi pin, the mise floor, the GitHub token, the install tasks (Rust, kubectl, Chrome, Pi, RustDesk, Spotify, uv tools), no tool switched off by name while a wanted one shares its source, no Loop Engine program on a personal machine, and the retired research install. |
+| `tests/mise/` | The mise bootstrap and install tasks: the PATH an agent harness keeps from `zsh -ilc`, the chezmoi pin, the mise floor, the GitHub token, the record of each set-up step and script, the install tasks (Rust, kubectl, Chrome, Pi, RustDesk, Spotify, uv tools), no tool switched off by name while a wanted one shares its source, no Loop Engine program on a personal machine, and the retired research install. |
 | `tests/mistakes-report/` | The mistakes-report's chezmoi gate (data mistakesReport.enabled, default on only on personal Linux) and the script that retires its old timer. `test_process_week.py`: the "How the process did" section on made-up rows in memory, from one machine and from two, and the installed command under a scratch home. `test_on_the_desktop.py`: the page on the desktop counts its own logs and names none as missing, and an apply removes the retired copy of the landing log and no data. |
 | `tests/native-mcp/` | Manual proof (`proof.py`) of the native MCP migration through a real Pi, with scripted model and MCP traffic. |
 | `tests/no-ai-slop/` | Behavioural runner (`run.py`) for the no-ai-slop skill: runs each case through `pi -p` and checks the output with fixed patterns. |

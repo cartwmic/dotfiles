@@ -318,7 +318,7 @@ PACKAGE_LEG = 7   # the one leg where ci.yml installs zsh, lsof, rsync, sshd and
 PACKAGE_SUITES = ("tests/agent-desktop", "tests/agent-browser", "tests/agent-docker", "tests/agent-host", "tests/agent-scratch", "tests/le-verify-clean",
                   "tests/omarchy-remote-unlock", "tests/ssh-probe", "tests/worktree-reap", "tests/zshenv-op-token")
 # Tests that skip without mise; scripts/ci-linux.sh installs it on the leg that has them. The Mac job runs the rest of tests/mise.
-MISE_SUITES = ("tests/mise:test_install_rust.py", "tests/mise:test_install_pi_mise_copy.py", "tests/agent-kit-switch", "tests/antigravity", "tests/container-mode")
+MISE_SUITES = ("tests/mise:test_install_rust.py", "tests/mise:test_install_pi_mise_copy.py", "tests/mise:test_setup_record_real_mise.py", "tests/agent-kit-switch", "tests/antigravity", "tests/container-mode")
 BROWSER_DIR = "tests/running-a-design-trial"
 DEDICATED = {
     2: ("tests/rules",),

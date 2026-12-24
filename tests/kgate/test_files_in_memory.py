@@ -93,7 +93,7 @@ class PodSpec(unittest.TestCase):
         mounts = [m for m in c["volumeMounts"] if m["name"] == "files"]
         self.assertEqual([m["mountPath"] for m in mounts], ["/tmp", "/var/tmp", "/home/u/wt", "/home/u/main/.git"])
         self.assertEqual(len({m["subPath"] for m in mounts}), 4, "each folder is a part of the one space of its own")
-        self.assertEqual((c["resources"]["requests"]["memory"], c["resources"]["limits"]["memory"]), ("3840Mi", "4352Mi"), "512Mi and 1Gi, plus 256Mi shm and 3Gi files")
+        self.assertEqual((c["resources"]["requests"]["memory"], c["resources"]["limits"]["memory"]), ("1792Mi", "4352Mi"), "512Mi and 1Gi, plus 256Mi shm, and of the 3Gi for files a third in the request and all in the limit")
         self.assertIn({"name": "TMPDIR", "value": "/tmp"}, c["env"], "scratch files are in the space")
 
     def test_a_test_about_a_real_disk_has_a_path_on_disk(self):
@@ -215,7 +215,7 @@ class Jobs(unittest.TestCase):
         self.assertIsNone(rec["scratch_tmpfs"], "the default TMPDIR folder is not added as well")
         mounts = [m["mountPath"] for m in self.pod()["volumeMounts"] if m["name"] == "files"]
         self.assertEqual(mounts[:2], ["/tmp", "/var/tmp"])
-        self.assertIn("4352Mi memory request", done.stdout, "1Gi, 256Mi shm and 3Gi of files")
+        self.assertIn("2304Mi memory request, 4352Mi limit", done.stdout, "1Gi, 256Mi shm, and a third or all of the 3Gi of files")
 
     def test_the_files_are_in_memory_with_no_key_set_and_with_an_old_profiles_keys(self):
         # what a repo's kgate.toml said before the files were in memory still parses, at every old commit, and changes nothing
@@ -231,8 +231,9 @@ class Jobs(unittest.TestCase):
     def test_the_standard_size_is_3gi_for_each_slot_the_job_books(self):
         self.assertEqual([(n, K.standard_files(n)) for n in (1, 2, 4, 5, 8, 12)], [(1, "3Gi"), (2, "3Gi"), (4, "3Gi"), (5, "6Gi"), (8, "6Gi"), (12, "9Gi")])
         burst = "cpu_limit = 4\n"
-        for extra, flags, booked, size in (("", ("--cpu", "3"), 4, "3Gi"), ("", ("--cpu", "5"), 8, "6Gi"), ("", ("--cpu", "12"), 12, "9Gi"), (burst, ("--cpu", "2"), 2, "3Gi"),
-                                           (FILES, ("--cpu", "12"), 12, "3Gi")):   # the last one: the profile's own size wins
+        for extra, flags, booked, size in (("", ("--cpu", "3"), 2, "3Gi"), ("", ("--cpu", "5"), 3, "6Gi"), ("", ("--cpu", "12"), 6, "9Gi"), (burst, ("--cpu", "2"), 1, "3Gi"),
+                                           ("", ("--cpu", "8"), 4, "6Gi"), ("cpu_limit = 8\n", ("--cpu", "2"), 1, "3Gi"),   # the size --cpu gave before it booked half
+                                           (FILES, ("--cpu", "12"), 6, "3Gi")):   # the last one: the profile's own size wins
             self.profile(extra=extra)
             done, rec = self.run_job(*flags, "--", "true")
             self.assertEqual((done.returncode, rec["cpu"], rec["files_in_memory"]), (0, booked, size), done.stdout)

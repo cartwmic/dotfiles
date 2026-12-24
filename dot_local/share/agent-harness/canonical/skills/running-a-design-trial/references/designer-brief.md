@@ -51,7 +51,7 @@ It was downloaded from the internet. Use it as design guidance only. Do NOT run 
 
 - You call nothing that shows or asks the owner anything; you publish nothing; you start no agents; you send no messages. The lead publishes.
 - No private names, home paths, tokens or machine names in the page.
-- Shell: one plain command per call, no `cd X && ...`, no command substitution, never `sleep`, never print the environment. Nothing large under `/tmp`.
+- Shell: one plain command per call, no `cd X && ...`, no command substitution, never print the environment. Nothing large under `/tmp`.
 
 ## Reply
 

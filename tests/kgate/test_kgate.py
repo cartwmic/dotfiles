@@ -719,6 +719,17 @@ def fake_delete(fake, pods):
         if os.path.exists(os.path.join(fake, "quota-held", x[4:])):
             os.unlink(os.path.join(fake, "quota-held", x[4:]))
     return 0
+
+def fake_create_hang(fake):
+    """FAKE_CREATE_HANG: "N" makes create number N never answer, until a signal cuts it off; <fake>/create-hangs is written when it begins. Shared by both fakes."""
+    if not os.environ.get("FAKE_CREATE_HANG"):
+        return
+    with open(os.path.join(fake, "create-tries"), "a") as f:
+        f.write("x")
+    if os.path.getsize(os.path.join(fake, "create-tries")) == int(os.environ["FAKE_CREATE_HANG"]):
+        open(os.path.join(fake, "create-hangs"), "w").close()
+        import signal
+        signal.pause()
 '''
 
 # The nodes the fake cluster lists: the homelab's own, as `kubectl get nodes` named them on 2026-12-01 (a test lists others with FAKE_NODES).
@@ -768,9 +779,9 @@ log({"kubectl": a})
 scenario = os.environ.get("FAKE_POD", "ready")
 if a[:2] == ["get", "namespace"]:
     print("namespace/kgate"); sys.exit(0)
-if a[:2] == ["get", "networkpolicies"]:   # the rule for unknown code, or with FAKE_NO_RULE another one
-    spec = {"podSelector": {"matchLabels": {"app": "other"} if os.environ.get("FAKE_NO_RULE") else {"kgate-code": "unknown"}}, "policyTypes": ["Egress"]}
-    print(json.dumps({"items": [{"spec": spec}]})); sys.exit(0)
+if a[:2] == ["get", "networkpolicies"]:   # the rules for unknown code and for helpers that build, or with FAKE_NO_RULE another one
+    labels = [{"app": "other"}] if os.environ.get("FAKE_NO_RULE") else [{"kgate-code": "unknown"}] + ([] if os.environ.get("FAKE_NO_BUILDER_RULE") else [{"kgate-code": "builder"}])
+    print(json.dumps({"items": [{"spec": {"podSelector": {"matchLabels": one}, "policyTypes": ["Egress"]}} for one in labels]})); sys.exit(0)
 if a[:2] == ["get", "nodes"]:   # the cluster's nodes (FAKE_NODES: a space-separated list instead; FAKE_NODES_FAIL: the read fails)
     if os.environ.get("FAKE_NODES_FAIL"):
         sys.stderr.write("Error from server (Forbidden): nodes is forbidden\n"); sys.exit(1)
@@ -803,6 +814,7 @@ if a[:2] == ["get", "pods"] and os.environ.get("FAKE_PODS") and os.path.exists(o
 if a[:2] == ["get", "pods"] or a[:2] == ["get", "secrets"]:
     print(json.dumps({"items": []})); sys.exit(0)
 if a[:2] == ["create", "-f"]:
+    fake_create_hang(fake)
     manifest = json.load(sys.stdin)
     log({"manifest": manifest})
     if os.environ.get("FAKE_QUOTA_CPU"):
@@ -1132,8 +1144,8 @@ class Black(unittest.TestCase):
         (self.repo / "tracked.txt").write_text("tracked and changed\n")
         (self.repo / "ignored.txt").write_text("stays here\n")
 
-    def profile(self, tools="", extra="", secrets="", memory="1Gi"):
-        (self.repo / "kgate.toml").write_text('image = "%s"\ncpu = 2\nmemory = "%s"\n%s\n[tools]\n%s\n[secrets]\n%s\n' % (DIGEST, memory, extra, tools, secrets))
+    def profile(self, tools="", extra="", secrets="", memory="1Gi", cpu=2):
+        (self.repo / "kgate.toml").write_text('image = "%s"\ncpu = %d\nmemory = "%s"\n%s\n[tools]\n%s\n[secrets]\n%s\n' % (DIGEST, cpu, memory, extra, tools, secrets))
 
     def op_env(self):
         """The 1Password token and HOME every test starts with: a stand-in token, and a HOME with no token file."""
@@ -1649,7 +1661,7 @@ class Black(unittest.TestCase):
         self.profile(extra='priority_class = "homelab-critical"')
         done = self.kgate("--", "true")
         self.assertEqual(done.returncode, 69, done.stdout)
-        self.assertIn("profile priority_class must be kgate or kgate-first or kgate-main", self.records()[-1]["reason"])
+        self.assertIn("profile priority_class must be kgate or kgate-first or kgate-main or kgate-builder", self.records()[-1]["reason"])
         self.assertFalse(any("manifest" in c for c in self.calls()))
 
     @pruned
@@ -1681,7 +1693,7 @@ class Black(unittest.TestCase):
         self.profile(extra='priority_class = "kgate-first"')
         done = self.kgate("--", "true", env={"KGATE_PRIORITY_CLASS": "homelab-critical"})
         self.assertEqual(done.returncode, 69, done.stdout)
-        self.assertIn("KGATE_PRIORITY_CLASS must be kgate or kgate-first or kgate-main, got 'homelab-critical'", self.records()[-1]["reason"])
+        self.assertIn("KGATE_PRIORITY_CLASS must be kgate or kgate-first or kgate-main or kgate-builder, got 'homelab-critical'", self.records()[-1]["reason"])
         self.assertFalse(any("manifest" in c for c in self.calls()))
 
     @pruned
@@ -1692,9 +1704,9 @@ class Black(unittest.TestCase):
         self.assertIn({"name": "shm", "emptyDir": {"medium": "Memory", "sizeLimit": K.DEFAULT_SHM}}, spec["volumes"])
         c = spec["containers"][0]
         self.assertIn({"name": "shm", "mountPath": "/dev/shm"}, c["volumeMounts"])
-        on_top = K.plus_mem(K.plus_mem("1Gi", K.DEFAULT_SHM), K.standard_files(4))   # the profile's memory is 1Gi; the space for the job's files rides on top too
-        self.assertEqual(c["resources"]["requests"]["memory"], on_top)
-        self.assertEqual(c["resources"]["limits"]["memory"], on_top)
+        on_top = K.plus_mem("1Gi", K.DEFAULT_SHM)   # the profile's memory is 1Gi; the space for the job's files rides on top too: a third in the request, all in the limit
+        self.assertEqual(c["resources"]["requests"]["memory"], K.plus_mem(on_top, K.files_booked(K.standard_files(4), None)))
+        self.assertEqual(c["resources"]["limits"]["memory"], K.plus_mem(on_top, K.standard_files(4)))
 
     def sent(self):
         (self.fake / "calls.jsonl").unlink(missing_ok=True)
@@ -1767,8 +1779,8 @@ class Black(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout)
         spec = self.pod_spec_sent()
         self.assertIn({"name": "shm", "emptyDir": {"medium": "Memory", "sizeLimit": "512Mi"}}, spec["volumes"])
-        self.assertEqual(spec["containers"][0]["resources"]["requests"]["memory"], self.on_top("1280Mi", "1Gi"), "1Gi + 512Mi shm (256Mi more than the default) + the space for the job's files")
-        self.assertIn("%s memory request" % self.on_top("1280Mi", "1Gi"), done.stdout)
+        self.assertEqual(spec["containers"][0]["resources"]["requests"]["memory"], self.booked("1280Mi"), "1Gi + 512Mi shm (256Mi more than the default) + a third of the space for the job's files")
+        self.assertIn("%s memory request" % self.booked("1280Mi"), done.stdout)
 
     def test_a_homelab_cpu_limit_sets_limits_cpu_and_none_defaults_it_to_the_request(self):
         done = self.kgate("--", "true")
@@ -1786,18 +1798,45 @@ class Black(unittest.TestCase):
 
     def test_the_cpu_flag_books_more_and_lifts_a_profile_cpu_limit_below_it(self):
         self.profile(extra="cpu_limit = 4")
-        for asked, limit in ((4, 4), (6, 6)):
+        for asked, booked, limit in ((4, 2, 4), (6, 3, 6)):
             done = self.kgate("--cpu", str(asked), "--", "true")
             self.assertEqual(done.returncode, 0, done.stdout)
             res = [c["manifest"] for c in self.calls() if "manifest" in c][-1]["items"][-1]["spec"]["containers"][0]["resources"]
-            self.assertEqual((res["requests"]["cpu"], res["limits"]["cpu"], self.records()[-1]["cpu_limit"]), (str(asked), str(limit), limit))
-            self.assertEqual("cpu limit raised from 4 to 6" in done.stdout, asked == 6, done.stdout)
+            self.assertEqual((res["requests"]["cpu"], res["limits"]["cpu"], self.records()[-1]["cpu_limit"]), (str(booked), str(limit), limit))
+            self.assertIn("kgate: --cpu %d: the job books %d cpu and may use %d\n" % (asked, booked, limit), done.stdout)
+            self.assertNotIn("raised", done.stdout)
+
+    def test_the_cpu_flag_books_half_of_the_number_typed(self):
+        limit_4 = "cpu_limit = 4"
+        for extra, asked, booked, limit in (("", 8, 4, 8), ("", 16, 8, 16), ("", 1, 1, 4), ("", 2, 1, 4), ("", 5, 3, 8), (limit_4, 4, 2, 4), (limit_4, 2, 1, 4), (limit_4, 7, 4, 7), ("cpu_limit = 8", 2, 1, 8)):
+            with self.subTest(extra=extra, asked=asked):
+                self.profile(extra=extra)   # cpu = 2 in the test profile
+                (self.fake / "calls.jsonl").unlink(missing_ok=True)
+                done = self.kgate("--cpu", str(asked), "--", "true")
+                self.assertEqual(done.returncode, 0, done.stdout)
+                self.assertEqual(self.sent_cpu(), (str(booked), (str(limit), str(limit), "-j%d" % limit)))
+                self.assertEqual(self.pod_resources()["limits"]["cpu"], str(limit))
+                self.assertEqual((self.records()[-1]["cpu"], self.records()[-1]["cpu_limit"]), (booked, limit))
+                self.assertEqual(done.stdout.count("kgate: --cpu %d: the job books %d cpu and may use %d\n" % (asked, booked, limit)), 1, done.stdout)
+                self.assertNotIn("raised", done.stdout)
+
+    def test_without_the_cpu_flag_a_job_books_what_its_profile_says(self):
+        for extra, booked, limit in (("", "4", "4"), ("cpu_limit = 8", "2", "8")):
+            with self.subTest(extra=extra):
+                self.profile(extra=extra)
+                (self.fake / "calls.jsonl").unlink(missing_ok=True)
+                done = self.kgate("--", "true")
+                self.assertEqual(done.returncode, 0, done.stdout)
+                res = self.pod_resources()
+                self.assertEqual((res["requests"]["cpu"], res["limits"]["cpu"]), (booked, limit))
+                self.assertEqual("kgate: cpu request raised from 2 to 4: a homelab pod takes whole 4-cpu slots\n" in done.stdout, not extra, done.stdout)
+                self.assertNotIn("the job books", done.stdout)
 
     @pruned
     def test_the_pod_line_and_the_record_name_the_priority_class_and_the_cpu_limit_when_set(self):
         done = self.kgate("--", "true")
         self.assertEqual(done.returncode, 0, done.stdout)
-        self.assertIn("memory request, priority class kgate\n", done.stdout)
+        self.assertIn("Mi limit, priority class kgate\n", done.stdout)
         self.assertNotIn("cpu limit", done.stdout)
         rec = self.records()[-1]
         self.assertEqual(rec["priority_class"], "kgate")
@@ -1805,7 +1844,7 @@ class Black(unittest.TestCase):
         self.profile(extra='priority_class = "kgate-first"\ncpu_limit = 5')
         done = self.kgate("--", "true")
         self.assertEqual(done.returncode, 0, done.stdout)
-        self.assertIn("memory request, 5 cpu limit, priority class kgate-first\n", done.stdout)
+        self.assertIn("Mi limit, 5 cpu limit, priority class kgate-first\n", done.stdout)
         rec = self.records()[-1]
         self.assertEqual((rec["priority_class"], rec["cpu_limit"]), ("kgate-first", 5))
 
@@ -2140,11 +2179,15 @@ class Black(unittest.TestCase):
         manifest = next(c["manifest"] for c in self.calls() if "manifest" in c)
         c = manifest["items"][-1]["spec"]["containers"][0]
         self.assertEqual(c["resources"]["limits"], {"memory": self.on_top("2Gi", "2Gi"), "ephemeral-storage": "12Gi", "cpu": "4"})   # the profile's memory, the default /dev/shm and the space for the job's files
-        self.assertEqual(c["resources"]["requests"], {"cpu": "4", "memory": self.on_top("2Gi", "2Gi"), "ephemeral-storage": "4Gi"})   # 3 is raised to the slot
+        self.assertEqual(c["resources"]["requests"], {"cpu": "2", "memory": self.booked("2Gi"), "ephemeral-storage": "4Gi"})   # half of 3, rounded up
 
     def on_top(self, size, limit):
         """`size` plus what the pod adds on top of the profile's memory: the default /dev/shm and the space for the job's files. `limit` (the memory limit) makes no difference."""
         return K.plus_mem(size, K.plus_mem(K.standard_files(4), K.DEFAULT_SHM))
+
+    def booked(self, size):
+        """The request: like on_top, with only the booked part of the space for the files."""
+        return K.plus_mem(size, K.plus_mem(K.files_booked(K.standard_files(4), None), K.DEFAULT_SHM))
 
     def pod_resources(self):
         manifest = next(c["manifest"] for c in self.calls() if "manifest" in c)
@@ -2155,19 +2198,19 @@ class Black(unittest.TestCase):
         self.profile(memory="256Mi", extra='memory_limit = "512Mi"')
         done = self.kgate("--", "true")
         self.assertEqual(done.returncode, 0, done.stdout)
-        self.assertEqual(self.pod_resources(), {"requests": {"cpu": "4", "memory": self.on_top("256Mi", "512Mi"), "ephemeral-storage": "4Gi"}, "limits": {"memory": self.on_top("512Mi", "512Mi"), "ephemeral-storage": "12Gi", "cpu": "4"}})
+        self.assertEqual(self.pod_resources(), {"requests": {"cpu": "4", "memory": self.booked("256Mi"), "ephemeral-storage": "4Gi"}, "limits": {"memory": self.on_top("512Mi", "512Mi"), "ephemeral-storage": "12Gi", "cpu": "4"}})
         rec = self.records()[-1]
         self.assertEqual((rec["mem"], rec["mem_limit"]), ("256Mi", "512Mi"), "the record keeps the profile's figures; the pod adds the /dev/shm and the space for the job's files")
-        self.assertIn("%s memory request, %s limit" % (self.on_top("256Mi", "512Mi"), self.on_top("512Mi", "512Mi")), done.stdout)
+        self.assertIn("%s memory request, %s limit" % (self.booked("256Mi"), self.on_top("512Mi", "512Mi")), done.stdout)
 
     @pruned
     def test_without_memory_limit_the_limit_is_the_request(self):
         done = self.kgate("--", "true")
         self.assertEqual(done.returncode, 0, done.stdout)
-        self.assertEqual(self.pod_resources(), {"requests": {"cpu": "4", "memory": self.on_top("1Gi", "1Gi"), "ephemeral-storage": "4Gi"}, "limits": {"memory": self.on_top("1Gi", "1Gi"), "ephemeral-storage": "12Gi", "cpu": "4"}})
+        self.assertEqual(self.pod_resources(), {"requests": {"cpu": "4", "memory": self.booked("1Gi"), "ephemeral-storage": "4Gi"}, "limits": {"memory": self.on_top("1Gi", "1Gi"), "ephemeral-storage": "12Gi", "cpu": "4"}})
         rec = self.records()[-1]
         self.assertEqual((rec["mem"], rec["mem_limit"]), ("1Gi", "1Gi"))
-        self.assertIn("%s memory request, priority class kgate\n" % self.on_top("1Gi", "1Gi"), done.stdout)
+        self.assertIn("%s memory request, %s limit, priority class kgate\n" % (self.booked("1Gi"), self.on_top("1Gi", "1Gi")), done.stdout)
 
     @pruned
     def test_limit_below_request_is_refused_before_anything_is_created(self):
@@ -2191,7 +2234,7 @@ class Black(unittest.TestCase):
     def test_mem_sets_the_request_and_the_profile_limit_stays(self):
         self.profile(memory="1Gi", extra='memory_limit = "2Gi"')
         self.assertEqual(self.kgate("--mem", "512Mi", "--", "true").returncode, 0)
-        self.assertEqual(self.pod_resources(), {"requests": {"cpu": "4", "memory": self.on_top("512Mi", "2Gi"), "ephemeral-storage": "4Gi"}, "limits": {"memory": self.on_top("2Gi", "2Gi"), "ephemeral-storage": "12Gi", "cpu": "4"}})
+        self.assertEqual(self.pod_resources(), {"requests": {"cpu": "4", "memory": self.booked("512Mi"), "ephemeral-storage": "4Gi"}, "limits": {"memory": self.on_top("2Gi", "2Gi"), "ephemeral-storage": "12Gi", "cpu": "4"}})
 
     @pruned
     def test_mem_above_the_profile_limit_is_refused(self):
@@ -2204,7 +2247,7 @@ class Black(unittest.TestCase):
     @pruned
     def test_mem_limit_flag_sets_the_limit(self):
         self.assertEqual(self.kgate("--mem-limit", "3Gi", "--", "true").returncode, 0)
-        self.assertEqual(self.pod_resources(), {"requests": {"cpu": "4", "memory": self.on_top("1Gi", "3Gi"), "ephemeral-storage": "4Gi"}, "limits": {"memory": self.on_top("3Gi", "3Gi"), "ephemeral-storage": "12Gi", "cpu": "4"}})
+        self.assertEqual(self.pod_resources(), {"requests": {"cpu": "4", "memory": self.booked("1Gi"), "ephemeral-storage": "4Gi"}, "limits": {"memory": self.on_top("3Gi", "3Gi"), "ephemeral-storage": "12Gi", "cpu": "4"}})
 
     # -- a homelab pod's CPU request is a whole number of 4-cpu slots (the nodes are split into slots that kgate pods and the pinned CI runners share)
 
@@ -2217,7 +2260,8 @@ class Black(unittest.TestCase):
     def test_a_request_below_a_slot_is_raised_to_four_and_the_build_parallelism_follows(self):
         for asked in (1, 2, 3):
             (self.fake / "calls.jsonl").unlink(missing_ok=True)
-            done = self.kgate("--cpu", str(asked), "--", "true")
+            self.profile(cpu=asked)
+            done = self.kgate("--", "true")
             self.assertEqual(done.returncode, 0, done.stdout)
             self.assertEqual(self.sent_cpu(), ("4", ("4", "4", "-j4")), "asked %d" % asked)
             self.assertEqual(self.records()[-1]["cpu"], 4)
@@ -2227,7 +2271,8 @@ class Black(unittest.TestCase):
 
     @pruned
     def test_a_request_of_exactly_a_slot_is_unchanged_and_says_nothing(self):
-        done = self.kgate("--cpu", "4", "--", "true")
+        self.profile(cpu=4)
+        done = self.kgate("--", "true")
         self.assertEqual(done.returncode, 0, done.stdout)
         self.assertEqual(self.sent_cpu(), ("4", ("4", "4", "-j4")))
         self.assertNotIn("raised", done.stdout)
@@ -2236,7 +2281,8 @@ class Black(unittest.TestCase):
     def test_a_request_above_a_slot_is_rounded_up_to_whole_slots(self):
         for asked, got in ((5, 8), (6, 8), (8, 8), (12, 12)):
             (self.fake / "calls.jsonl").unlink(missing_ok=True)
-            done = self.kgate("--cpu", str(asked), "--", "true")
+            self.profile(cpu=asked)
+            done = self.kgate("--", "true")
             self.assertEqual(done.returncode, 0, done.stdout)
             self.assertEqual(self.sent_cpu(), (str(got), (str(got), str(got), "-j%d" % got)), "asked %d" % asked)
             self.assertEqual(self.records()[-1]["cpu"], got)
@@ -2247,6 +2293,9 @@ class Black(unittest.TestCase):
         self.profile(extra="")   # cpu = 2 in the test profile
         self.assertEqual(self.kgate("--", "true").returncode, 0)
         self.assertEqual(self.sent_cpu()[0], "4")
+        (self.fake / "calls.jsonl").unlink()
+        self.assertEqual(self.kgate("--cpu", "2", "--", "true").returncode, 0)
+        self.assertEqual((self.sent_cpu()[0], self.pod_resources()["limits"]["cpu"]), ("1", "4"), "half is booked, and the flag's number is raised to the same 4, which is now what the job may use")
 
     @pruned
     def test_a_cpu_limit_of_a_whole_slot_is_kept_and_the_request_is_not_raised_to_it(self):
@@ -2766,6 +2815,7 @@ if a[:2] == ["get", "events"]:
         sys.stderr.write('Error from server (Forbidden): events is forbidden: User "x" cannot list resource "events"\n'); sys.exit(1)
     print(json.dumps({"items": [{"reason": event[0], "message": event[1]}] if event else []})); sys.exit(0)
 if a[:2] == ["create", "-f"]:
+    fake_create_hang(fake)
     creates = os.path.join(fake, "creates")
     n = int(open(creates).read()) + 1 if os.path.exists(creates) else 1
     open(creates, "w").write(str(n))
@@ -6508,7 +6558,8 @@ RACE_HOOK = ("import fcntl, os, shutil\n"
 
 class QuotaHomelab(OnThreads, unittest.TestCase):
     """The homelab's namespace can carry a ResourceQuota. A create it refuses is waited out in the local queue, with the flock let go while the job sleeps, so a job
-    that fits is not held up by one that does not. The fake cluster's quota is requests.cpu 12 (FAKE_QUOTA_CPU); <fake>/quota-full says how much other jobs use."""
+    that fits is not held up by one that does not. The fake cluster's quota is requests.cpu 12 (FAKE_QUOTA_CPU); <fake>/quota-full says how much other jobs use.
+    A job books half of its --cpu: --cpu 8 asks the quota for 4, --cpu 24 for 12."""
     for _name in ("kgate_popen", "records", "calls", "op_env", "profile"):
         locals()[_name] = getattr(Black, _name)
     for _name in ("read_until",):
@@ -6561,7 +6612,7 @@ class QuotaHomelab(OnThreads, unittest.TestCase):
     @pruned
     def test_a_job_the_quota_refuses_waits_in_the_queue_then_runs(self):
         env = self.full(used=12)
-        proc = self.start("--cpu", "4", "--", "sh", "-c", "echo ran-after-the-quota", env=env)
+        proc = self.start("--cpu", "8", "--", "sh", "-c", "echo ran-after-the-quota", env=env)
         seen = self.read_until(proc, "queued: waiting for quota: exceeded quota: scratch-cpu, requested: requests.cpu=4, used: requests.cpu=12, limited: requests.cpu=12")
         self.wait_until_secrets_are_taken_out(proc, 3)   # the first create and two retries (at 0.2 s and 0.4 s)
         self.assertEqual(self.created(), 0, "no pod")
@@ -6580,7 +6631,7 @@ class QuotaHomelab(OnThreads, unittest.TestCase):
 
     def refused_job(self, env, *args, wait="60"):
         """A job the quota refuses (it asks more than is free), started and waiting in the queue: the process, its ticket and what it said so far."""
-        proc = self.start("--wait", wait, "--cpu", "12", *args, "--", "sh", "-c", "echo large-ran", env=env)
+        proc = self.start("--wait", wait, "--cpu", "24", *args, "--", "sh", "-c", "echo large-ran", env=env)
         said = self.read_until(proc, "queued: waiting for quota")
         (path,) = (self.state / "kgate" / "queue").glob("kgate-*.json")
         return proc, path, said
@@ -6599,7 +6650,7 @@ class QuotaHomelab(OnThreads, unittest.TestCase):
         self.delays = (60, 60)   # the first job sleeps a minute between its tries: holding the flock that long would stop the job ahead of it from being placed
         env = self.full(used=4)   # 8 of the 12 are free: the first job asks 12
         first, _, said = self.refused_job(env)
-        second = self.kgate("--wait", "20", "--cpu", "4", "--", "sh", "-c", "echo second-ran", env={**env, "KGATE_PRIORITY_CLASS": "kgate-first"})   # a higher priority: ordered before the first
+        second = self.kgate("--wait", "20", "--cpu", "8", "--", "sh", "-c", "echo second-ran", env={**env, "KGATE_PRIORITY_CLASS": "kgate-first"})   # a higher priority: ordered before the first
         self.assertEqual(second.returncode, 0, second.stdout)
         self.assertIn("second-ran", second.stdout)
         self.assertNotIn("another job is being placed", second.stdout)
@@ -6615,7 +6666,7 @@ class QuotaHomelab(OnThreads, unittest.TestCase):
         # 4 of the 12 CPU are in use elsewhere. The large job (12) is refused; three small jobs (4) arrive after it and would each fit. They wait behind it.
         env = {**self.full(used=4), "FAKE_QUOTA_HOLD": "1"}
         large, ticket, _ = self.refused_job(env)
-        small = [self.start("--wait", "60", "--cpu", "4", "--", "sh", "-c", "echo small-ran", env=env) for _ in range(3)]
+        small = [self.start("--wait", "60", "--cpu", "8", "--", "sh", "-c", "echo small-ran", env=env) for _ in range(3)]
         seen = [self.read_until(p, "queued: behind %s, which the quota refused and was first" % ticket.stem) for p in small]
         self.assertEqual((self.created(), [p.poll() for p in small]), (0, [None] * 3), "no later job takes the quota the large job waits for")
         self.room()   # the other 4 CPU are freed: the large job fits at its next try
@@ -6643,11 +6694,11 @@ class QuotaHomelab(OnThreads, unittest.TestCase):
         env = {**self.full(used=0), "FAKE_QUOTA_HOLD": "1"}
 
         def small(gate):
-            return self.start("--wait", "300", "--cpu", "4", "--", "sh", "-c", "read hold < %s; echo small-ran" % gate, env=env)   # --wait only ends a job that hangs
+            return self.start("--wait", "300", "--cpu", "8", "--", "sh", "-c", "read hold < %s; echo small-ran" % gate, env=env)   # --wait only ends a job that hangs
 
         stream = [small(first_gate)]
         self.read_until(stream[0], "pod running")
-        large = self.start("--wait", "300", "--cpu", "12", "--", "sh", "-c", "echo large-ran", env=env)   # --wait only ends a job that hangs: a starved large job is seen below, when a small job is placed ahead of it
+        large = self.start("--wait", "300", "--cpu", "24", "--", "sh", "-c", "echo large-ran", env=env)   # --wait only ends a job that hangs: a starved large job is seen below, when a small job is placed ahead of it
         self.read_until(large, "queued: waiting for quota")
         for _ in range(12):
             stream.append(small(rest_gate))
@@ -6677,7 +6728,7 @@ class QuotaHomelab(OnThreads, unittest.TestCase):
         ident = K.proc_identity(holder.pid)
         (queue / "kgate-1-1.json").write_text(json.dumps({"id": "kgate-1-1", "pid": holder.pid, "start": ident[0], "pidns": K.pid_namespace(), "t": 1.0,
                                                           "shape": {"cpu": 12.0, "mem": float(1 << 30), "disk": float(4 << 30), "pin": None, "priority": -100}}))
-        done = self.kgate("--wait", "20", "--cpu", "4", "--", "sh", "-c", "echo small-ran", env=self.full(used=4))
+        done = self.kgate("--wait", "20", "--cpu", "8", "--", "sh", "-c", "echo small-ran", env=self.full(used=4))
         self.assertEqual(done.returncode, 0, done.stdout)
         self.assertNotIn("queued", done.stdout)
 
@@ -6691,7 +6742,7 @@ class QuotaHomelab(OnThreads, unittest.TestCase):
         race = self.tmp / "kgate-1-1.json"   # not in the queue yet: the stub moves it in when the client first asks for the flock
         race.write_text(json.dumps({"id": "kgate-1-1", "pid": holder.pid, "start": ident[0], "pidns": K.pid_namespace(), "t": 1.0, "quota": True,
                                     "shape": {"cpu": 12.0, "mem": float(1 << 30), "disk": float(4 << 30), "pin": None, "priority": -100}}))   # asks more than this job: only its mark holds this job back
-        proc = self.start("--wait", "60", "--cpu", "4", "--", "sh", "-c", "echo ran-after-it", env={**self.full(used=4), "FAKE_RACE_TICKET": str(race)})
+        proc = self.start("--wait", "60", "--cpu", "8", "--", "sh", "-c", "echo ran-after-it", env={**self.full(used=4), "FAKE_RACE_TICKET": str(race)})
         seen = self.read_until(proc, "queued: behind kgate-1-1, which the quota refused and was first")
         # The line above is what the look under the flock says when it sees the mark: a client without that look makes its pod and never says it. No pod, and still running.
         self.assertEqual((self.created(), proc.poll()), (0, None), "no pod is made ahead of the job the quota refused")
@@ -6708,7 +6759,7 @@ class QuotaHomelab(OnThreads, unittest.TestCase):
         large.kill()   # no cleanup: the ticket is left behind, marked
         large.wait()
         self.assertTrue(ticket.exists(), "the killed client could not remove its ticket")
-        done = self.kgate("--wait", "20", "--cpu", "4", "--", "sh", "-c", "echo small-ran", env=env)
+        done = self.kgate("--wait", "20", "--cpu", "8", "--", "sh", "-c", "echo small-ran", env=env)
         self.assertEqual(done.returncode, 0, done.stdout)
         self.assertIn("small-ran", done.stdout)
         self.assertFalse(ticket.exists(), "the dead client's ticket is cleared")
@@ -6716,16 +6767,16 @@ class QuotaHomelab(OnThreads, unittest.TestCase):
     @pruned
     def test_a_job_that_gives_up_leaves_its_place(self):
         env = self.full(used=4)
-        done = self.kgate("--wait", "2", "--cpu", "12", "--", "true", env=env)
+        done = self.kgate("--wait", "2", "--cpu", "24", "--", "true", env=env)
         self.assertEqual(done.returncode, 69, done.stdout)
         self.assertEqual(list((self.state / "kgate" / "queue").glob("kgate-*.json")), [])
-        after = self.kgate("--wait", "20", "--cpu", "4", "--", "sh", "-c", "echo small-ran", env=env)
+        after = self.kgate("--wait", "20", "--cpu", "8", "--", "sh", "-c", "echo small-ran", env=env)
         self.assertEqual(after.returncode, 0, after.stdout)
 
     def test_a_job_held_behind_a_refused_one_ends_at_its_wait_and_says_the_quota_is_why(self):
         env = self.full(used=4)
         large, _, _ = self.refused_job(env)
-        done = self.kgate("--wait", "2", "--cpu", "4", "--", "true", env=env)
+        done = self.kgate("--wait", "2", "--cpu", "8", "--", "true", env=env)
         self.assertEqual(done.returncode, 69, done.stdout)
         self.assertRegex(self.records()[-1]["reason"], r"^pod did not start within 2s: Unschedulable \(queued, behind kgate-[^,]+, which the quota refused and was first\)$")
         self.assertEqual(self.created(), 0)
@@ -6735,7 +6786,7 @@ class QuotaHomelab(OnThreads, unittest.TestCase):
 
     @pruned
     def test_a_cluster_hold_longer_than_wait_is_waited_out_not_counted_against_it(self):
-        proc = self.start("--wait", "3", "--cpu", "4", "--", "sh", "-c", "echo ran-after-the-hold", env=self.hold())
+        proc = self.start("--wait", "3", "--cpu", "8", "--", "sh", "-c", "echo ran-after-the-hold", env=self.hold())
         seen = self.read_until(proc, "a cluster hold: not counted against --wait")
         (path,) = (self.state / "kgate" / "queue").glob("kgate-*.json")
         before = json.loads(path.read_text())["deadline"]   # --wait 3 from the start, plus what the hold has taken so far
@@ -6754,7 +6805,7 @@ class QuotaHomelab(OnThreads, unittest.TestCase):
     @pruned
     def test_a_held_job_still_has_its_wait_for_a_pod_that_takes_several_polls(self):
         env = {**self.hold(), "FAKE_POD": "slow", "FAKE_READY_AFTER": "2"}   # the pod needs three reads, as a real pod does (ContainerCreating, image pull)
-        proc = self.start("--wait", "3", "--cpu", "4", "--", "sh", "-c", "echo ran-after-the-hold", env=env)
+        proc = self.start("--wait", "3", "--cpu", "8", "--", "sh", "-c", "echo ran-after-the-hold", env=env)
         seen = self.read_until(proc, "a cluster hold: not counted against --wait")
         self.clock.advance(5)   # past --wait 3
         self.room()
@@ -6768,9 +6819,9 @@ class QuotaHomelab(OnThreads, unittest.TestCase):
         self.clock.stuck_s = None   # the clock moves only when every client and this test are waiting: a slow look at the queue on a busy host cannot spend the second job's --wait
         self.polls, self.delays = (0.2, 1), (0.2, 4)   # 30 s of the virtual clock go by below: at the shortened looks (0.1 s, 0.4 s) that is 375 looks and 1.4 s of CPU, at these 40 and 0.4 s
         env = self.hold()
-        first = self.start("--wait", "20", "--cpu", "4", "--", "sh", "-c", "echo first-ran", env=env)
+        first = self.start("--wait", "20", "--cpu", "8", "--", "sh", "-c", "echo first-ran", env=env)
         seen_first = self.read_until(first, "a cluster hold: not counted against --wait")
-        second = self.start("--wait", "20", "--cpu", "1", "--", "sh", "-c", "echo second-ran", env=env)
+        second = self.start("--wait", "20", "--cpu", "8", "--", "sh", "-c", "echo second-ran", env=env)
         seen_second = self.read_until(second, "queued: behind ")
         self.clock.advance(30)   # past --wait 20, for both: the clock is virtual, and a --wait this long is more than any real stall of a busy host
         self.assertIsNone(first.poll())
@@ -6786,7 +6837,7 @@ class QuotaHomelab(OnThreads, unittest.TestCase):
 
     @pruned
     def test_a_request_above_the_quotas_own_limit_fails_at_once(self):
-        done = self.kgate("--wait", "600", "--cpu", "16", "--", "true", env={"FAKE_QUOTA_CPU": "12"})
+        done = self.kgate("--wait", "600", "--cpu", "32", "--", "true", env={"FAKE_QUOTA_CPU": "12"})
         self.assertEqual(done.returncode, 69, done.stdout)
         rec = self.records()[-1]
         self.assertRegex(rec["reason"], r"^request exceeds the namespace quota: exceeded quota: scratch-cpu, requested: requests.cpu=16, used: requests.cpu=0, limited: requests.cpu=12$")
@@ -6795,7 +6846,7 @@ class QuotaHomelab(OnThreads, unittest.TestCase):
 
     @pruned
     def test_a_quota_that_never_frees_ends_at_the_deadline_with_the_message(self):
-        done = self.kgate("--wait", "3", "--cpu", "4", "--", "true", env=self.full(used=12))
+        done = self.kgate("--wait", "3", "--cpu", "8", "--", "true", env=self.full(used=12))
         self.assertEqual(done.returncode, 69, done.stdout)
         rec = self.records()[-1]
         self.assertRegex(rec["reason"], r"^quota not available within 3s: exceeded quota: scratch-cpu, requested: requests.cpu=4, used: requests.cpu=12, limited: requests.cpu=12$")
@@ -6806,7 +6857,7 @@ class QuotaHomelab(OnThreads, unittest.TestCase):
     def test_the_quota_wait_is_never_longer_than_the_queue_wait_it_is_counted_in(self):
         # The pod's Secrets are deleted after the refusal. That delete takes 2 s here; the quota's clock starts at the refusal, so the queue's must too: quota_wait_s is
         # counted inside queue_wait_s (docs/kgate.md, "Record").
-        done = self.kgate("--wait", "4", "--cpu", "4", "--", "true", env={**self.full(used=12), "FAKE_DELETE_SLOW": "2"})
+        done = self.kgate("--wait", "4", "--cpu", "8", "--", "true", env={**self.full(used=12), "FAKE_DELETE_SLOW": "2"})
         self.assertEqual(done.returncode, 69, done.stdout)
         rec = self.records()[-1]
         self.assertGreater(rec["quota_wait_s"], 2, rec)   # the delete's 2 s are part of the wait for quota
@@ -6816,14 +6867,14 @@ class QuotaHomelab(OnThreads, unittest.TestCase):
     def test_any_other_refusal_stays_fatal_even_when_it_says_exceeded_quota(self):
         for text in ("Error from server (Forbidden): pods is forbidden: violates PodSecurity",
                      "error: the webhook said exceeded quota: please stop"):
-            done = self.kgate("--wait", "600", "--cpu", "4", "--", "true", env={"FAKE_QUOTA_CPU": "12", "FAKE_CREATE_ERROR": text})
+            done = self.kgate("--wait", "600", "--cpu", "8", "--", "true", env={"FAKE_QUOTA_CPU": "12", "FAKE_CREATE_ERROR": text})
             self.assertEqual(done.returncode, 69, done.stdout)
             self.assertEqual(self.records()[-1]["reason"], "could not create the pod: " + text)
             self.assertNotIn("queued", done.stdout)
 
     @pruned
     def test_a_job_stopped_while_it_waits_for_quota_ends_143_and_leaves_nothing(self):
-        proc = self.start("--cpu", "4", "--", "true", env=self.full(used=12))
+        proc = self.start("--cpu", "8", "--", "true", env=self.full(used=12))
         self.read_until(proc, "queued: waiting for quota")
         proc.send_signal(signal.SIGTERM)
         out, _ = proc.communicate(timeout=30)
@@ -6970,9 +7021,10 @@ class InterruptDeletesThePod:
     """A stop of the client while its pod is Pending/Unschedulable. On 2026-11-16 a stop that signals the whole process group reached the client twice (the
     group's signal, and run-and-wake forwarding it): the second one raised inside the cleanup, the client died with the delete unfinished, and its registry
     entry went with it. Run for both cluster kinds."""
+    launch = ORPHAN_LAUNCH
 
     def launcher(self):
-        return stub_launcher(self.tmp, "orphan_launch.py", ORPHAN_LAUNCH)
+        return stub_launcher(self.tmp, "orphan_launch.py", self.launch)
 
     def deleted(self):
         path = self.fake / "deleted-pods"
@@ -7009,6 +7061,33 @@ class InterruptDeletesThePod:
         self.assertEqual((rec["exit"], rec["reason"], rec["cleanup"]), (143, "interrupted (SIGTERM)", True))
         self.assertIn(rec["id"], self.deleted())
         self.assertFalse((self.active() / (rec["id"] + ".json")).exists())
+
+    def cancel_during_a_create(self):
+        """kgate cancel while the client waits for quota and its second create is in flight: that create answers nothing until the stop ends it."""
+        self.launch = PLAIN_LAUNCH.replace("sys.exit(", "K.QUOTA_FIRST_DELAY = 0.2\nsys.exit(")   # the deletes keep their full time: a fake that is a process starts slowly on a busy computer
+        (self.fake / "quota-full").write_text("12")
+        proc = self.job_popen("--", "true", env={"FAKE_QUOTA": "always", "FAKE_QUOTA_CPU": "12", "FAKE_CREATE_HANG": "2"})
+        self.addCleanup(lambda: (proc.poll() is None and os.killpg(proc.pid, 9), proc.wait(), proc.stdout.close()))
+        self.wait_for(self.fake / "create-hangs", secs=120)
+        job_id = next(self.active().glob("*.json")).stem
+        done = self.job("cancel", job_id)
+        self.assertEqual(done.returncode, 0, done.stdout)
+        out = proc.stdout.read()
+        self.assertEqual(proc.wait(timeout=60), 143, out)
+        self.assertIn("waiting for quota", out)
+        rec = self.records()[-1]
+        self.assertEqual((rec["id"], rec["exit"], rec["reason"], rec["cancelled"], rec["cleanup"]), (job_id, 143, "cancelled by kgate cancel", True, True))
+        self.assertIn(job_id, self.deleted())
+        self.assertEqual(list(self.active().glob("*.json")), [])
+
+    def test_kgate_cancel_during_a_create_ends_143(self):
+        self.cancel_during_a_create()
+
+    def test_kgate_cancel_during_a_create_that_is_a_process_ends_143(self):
+        for path in (self.bin / "ssh", self.bin / "kubectl"):
+            if path.exists():
+                path.write_text(path.read_text() + "# not the fake's own text any more, so the client starts it (inproc.fakes_in_process)\n")
+        self.cancel_during_a_create()
 
     def stop_twice(self, first, second):
         proc, seen = self.pending_client(env={"FAKE_DELETE_SLOW": "hang"})

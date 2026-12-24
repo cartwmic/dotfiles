@@ -219,6 +219,8 @@ bin/**
 .local/bin/open-items
 # gate-park: the one command for a recommendation on an open gate (personal only; it reads open-items).
 .local/bin/gate-park
+# cluster-builder: hands a task to a helper in a throwaway container on the cluster (personal only: the work computer has no such cluster; docs/cluster-builder.md).
+.local/bin/cluster-builder
 # decision-close: withdraws the open decision cards about one item (gate-mover run B, B5; personal only, like decision-open).
 .local/bin/decision-close
 # plan-record: checks the record that comes with a plan sent for approval (personal only; decision-open runs it).
@@ -419,6 +421,13 @@ Library/LaunchAgents/local.heavy-gate-watchdog.plist
 # agent-host-sync (docs/agent-host-sync.md): makes the agent host follow this computer. Only on omarchy, like the shared Plane copy above: not on a Mac, the work profile or the agent host itself.
 .local/bin/agent-host-sync
 .config/agent-harness/agent-host-follow
+{{- end }}
+
+{{- if not (includeTemplate "plane_shared" . | fromJson).host }}
+# 1Password's extension in the daily Chromium: the command, its policy and the script that runs it. Only on omarchy, as the owner approved it: no other computer, personal Linux or not.
+.local/bin/browser-1password
+.local/share/chromium-policies/1password-extension.json
+96_chromium_1password_linux.sh
 {{- end }}
 
 {{- /* main-audit on/off (the same logic is in run_onchange_after_97_main_audit_systemd.sh.tmpl; keep the two in step). chezmoi data mainAudit.enabled is "true" or "false". Default: true on the personal profile on Linux, false elsewhere.
