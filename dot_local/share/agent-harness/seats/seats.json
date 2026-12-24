@@ -53,13 +53,13 @@
     "t3_orchestration": { "description": "the T3 MCP server, which launches and messages threads, except the tool that hands back a result", "harnesses": { "claude": ["mcp__t3-code"] }, "except": "t3_submit_output" },
     "notify": { "description": "sends a push notification to the owner's device; changes no files", "harnesses": { "claude": ["PushNotification"] } }
   },
-  "session_default": { "personal": "opus-5-6-medium", "work": "opus-medium" },
+  "session_default": { "personal": "opus-5-6-high", "work": "opus-medium" },
   "models": {
-    "opus-5-6-medium": {
-      "label": "Opus 5.6 medium (via Claude Code)",
+    "opus-5-6-high": {
+      "label": "Opus 5.6 high (via Claude Code)",
       "harness": "claude",
       "model": "claude-opus-5-6",
-      "effort": "medium",
+      "effort": "high",
       "pi": { "providers": { "personal": "claude-compat" } }
     },
     "opus-medium": {
@@ -101,7 +101,7 @@
   "pi": {
     "subagentModel": { "personal": "haiku-xhigh" },
     "thinkingLevels": {
-      "personal": ["gpt-sol-high", "gpt-astra-high", "opus-5-6-medium", "opus-medium", "sonnet-high", "haiku-xhigh"],
+      "personal": ["gpt-sol-high", "gpt-astra-high", "opus-5-6-high", "opus-medium", "sonnet-high", "haiku-xhigh"],
       "work": ["opus-medium"]
     }
   },

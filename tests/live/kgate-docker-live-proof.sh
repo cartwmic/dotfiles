@@ -11,7 +11,8 @@
 #   RED controls, each one fails if the code is broken:
 #      (a) the same job, profile without the service: no daemon, the job fails.
 #      (b) ephemeral_storage_limit = 2Gi and a pull of an image bigger than that: exit 69, reason `evicted: ...` (the Docker root counts against the limit:
-#          its emptyDir has a sizeLimit equal to that limit, and every container has a disk limit, so the kubelet enforces it).
+#          its emptyDir has a sizeLimit equal to that limit, and every container has a disk limit, so the kubelet enforces it). The profile keeps Docker's data on disk (data_on_disk).
+#      (b2) the same pull with data_in_memory = "2Gi": exit 69, reason `docker's space is full: ...`.
 #      (c) the daemon is killed in the sidecar after CMD started: kgate's exit equals CMD's exit (/out/rc), is not 0 and not 69; the note is printed;
 #          the record has docker_sidecar.restarts >= 1 (the job waits after the failure so the kubelet's restart has happened). Control: the same job with no kill exits 0, no note, no docker_sidecar.
 #      (c2) the sidecar cannot start (the docker:29.9.3-cli image in its place): exit 69, the sidecar named, a log tail from the sidecar, CMD not run.
@@ -304,13 +305,20 @@ all_ids="$all_ids $(jobid a)"
 
 # ---- (b) eviction ----------------------------------------------------------------------------------------------------------------------------
 echo "=== (b) a pull larger than ephemeral_storage_limit"
-repob=$(docker_profile "" "" "" 'ephemeral_storage = "1Gi"
+repob=$(docker_profile "" 'data_on_disk = "the proof of the disk limit"' "" 'ephemeral_storage = "1Gi"
 ephemeral_storage_limit = "2Gi"' | mkrepo b)
 run b "$repob" --wait 1800 -- sh ./pull.sh "$BIG_IMAGE"
 idb=$(jobid b)
 reasonb=$(rec "$idb" reason)
 if [ "$(rc_of b)" = 69 ] && case $reasonb in '"evicted:'*) true;; *) false;; esac; then ok "(b) exit 69, reason $reasonb"; else bad "(b) expected exit 69 with reason 'evicted: ...', got exit $(rc_of b), reason $reasonb"; fi
 all_ids="$all_ids $idb"
+echo "=== (b2) the same pull into a space in memory that is too small"
+repob2=$(docker_profile "" 'data_in_memory = "2Gi"' | mkrepo b2)
+run b2 "$repob2" --wait 1800 -- sh ./pull.sh "$BIG_IMAGE"
+idb2=$(jobid b2)
+reasonb2=$(rec "$idb2" reason)
+if [ "$(rc_of b2)" = 69 ] && case $reasonb2 in *"docker's space is full"*) true;; *) false;; esac; then ok "(b2) exit 69, reason $reasonb2"; else bad "(b2) expected exit 69 and a full space, got exit $(rc_of b2), reason $reasonb2"; fi
+all_ids="$all_ids $idb2"
 
 # ---- (c) the daemon dies after CMD started ---------------------------------------------------------------------------------------------------
 repoc=$(docker_profile "" "" | mkrepo c)

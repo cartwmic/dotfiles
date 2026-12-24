@@ -1304,7 +1304,49 @@ console.log(JSON.stringify({ summary: run.result.summary }));
 """
 
 
+# The lead row is low here, as the owner may set it: the two jobs that run as a lead start on high all the same, on a new thread and on a continued one. A read-only job keeps its row.
+LEAD_JOBS_ON_HIGH = r"""
+runScenario(async () => {
+const data = JSON.parse(fs.readFileSync(modelsPath, 'utf8'));
+const row = (label, instanceId, model, id, value) => ({ label, instanceId, model, options: [{ id, value }] });
+data.scout = row('Haiku 5.5 low (via Claude Code)', 'claudeAgent', 'claude-haiku-5-5', 'effort', 'low');
+process.env.SEAT_MODELS_PATH = path.join(tmpState, 'lead-on-low.json');
+const useLead = (lead) => fs.writeFileSync(process.env.SEAT_MODELS_PATH, JSON.stringify({ ...data, lead }));
+Date.prototype.getDay = () => 1; // the merged-work check runs on Mondays
+setStanding({ wake: true, out: '/tmp/OUT-SENTINEL', text: 'OUT: /tmp/OUT-SENTINEL', counts: {} });
+script.reply = () => 'SETTLED';
+const firstLine = (call) => call.opts.brief.split('\n')[0];
+const configured = () => configures().at(-1).slice(3);
+const asArgs = (m) => ['--provider', m.instanceId, '--model', m.model, ...m.options.flatMap((o) => ['--option', `${o.id}=${o.value}`])];
+
+const opus = row('Opus 5.6 low (via Claude Code)', 'claudeAgent', 'claude-opus-5-6', 'effort', 'low');
+const opusHigh = { ...modelOf(opus), options: [{ id: 'effort', value: 'high' }] };
+for (const name of ['steward-obligations', 'steward-retro-intent-replay']) {
+  useLead(opus);
+  const fresh = (await runHome(name)).calls[0];
+  same([fresh.opts.thread, fresh.opts.model], [undefined, opusHigh], `${name}: a new thread starts on high`);
+  same(firstLine(fresh), 'Seat: Lead — Opus 5.6 high (via Claude Code)', `${name}: the brief says high too`);
+  const next = (await runHome(name)).calls[0];
+  if (!next.opts.thread?.threadId) fail(`${name}: the second run must continue the thread`);
+  same(configured(), asArgs(opusHigh), `${name}: a continued thread is set to high before its turn`);
+  same(firstLine(next), 'Seat: Lead — Opus 5.6 high (via Claude Code)', `${name}: the brief of a continued thread says high too`);
+  // another app names its effort differently, and a label need not name it at all
+  useLead(row('Neon', 'antigravity', 'gemini-4-neon', 'thought_level', 'low'));
+  const other = (await runHome(name)).calls[0];
+  same(configured(), ['--provider', 'antigravity', '--model', 'gemini-4-neon', '--option', 'thought_level=high'], `${name}: high through the app's own option`);
+  same(firstLine(other), 'Seat: Lead — Neon high', `${name}: a label without an effort gets it`);
+}
+const scout = (await runAsync('steward-board-grooming', {})).calls[0];
+same([scout.opts.model, firstLine(scout)], [modelOf(data.scout), `Seat: Scout — ${data.scout.label}`], 'a read-only job keeps its row');
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+
 class T3WorkflowsTests(unittest.TestCase):
+    def test_the_two_jobs_that_run_as_a_lead_start_on_high_whatever_the_lead_row_says(self):
+        run_harness("lead-jobs-on-high", LEAD_JOBS_ON_HIGH)
+
     def test_a_read_only_job_runs_only_in_an_app_with_the_check(self):
         """It dispatches on Antigravity and refuses Pi and Codex, where hooks/caller_limits.py does not run."""
         run_harness("steward-scout-dispatch", STEWARD_SCOUT_DISPATCH, extra=("claudeAgent",))

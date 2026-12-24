@@ -235,8 +235,10 @@ def reason(jobs, volumes, replicas, here, backup):
     `backup` is systemd's word for this computer's backup. It is "activating" for the whole run, because the unit is a oneshot."""
     if backup not in ("inactive", "failed") or any(job["status"].get("active") for job in jobs):
         return "a backup runs"
+    unused = {v["metadata"]["name"] for v in volumes if v["status"].get("state") == "detached"}   # no app has it open, so its copies do not run; one that failed is still marked
     whole = {r["spec"]["volumeName"] for r in replicas
-             if r["spec"].get("nodeID") != here and r["status"].get("currentState") == "running" and r["spec"].get("healthyAt") and not r["spec"].get("failedAt")}
+             if r["spec"].get("nodeID") != here and r["status"].get("currentState") in (("running", "stopped") if r["spec"]["volumeName"] in unused else ("running",))
+             and r["spec"].get("healthyAt") and not r["spec"].get("failedAt") and not r["metadata"].get("deletionTimestamp")}
     names = [(v["status"].get("kubernetesStatus") or {}).get("pvcName") or v["metadata"]["name"] for v in volumes if v["metadata"]["name"] not in whole]
     return "no whole copy on another machine: " + ", ".join(names[:5]) if names or not volumes else None
 

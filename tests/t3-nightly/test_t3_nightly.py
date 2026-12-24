@@ -237,12 +237,18 @@ class Nights(Case):
 class Checks(Case):
     def test_a_backup_or_a_volume_with_its_only_whole_copy_here_says_no(self):
         def replica(node="other", **spec):
-            return {"spec": {"volumeName": "v1", "nodeID": node, "healthyAt": "x", **spec}, "status": {"currentState": "running"}}
+            return {"metadata": {}, "spec": {"volumeName": "v1", "nodeID": node, "healthyAt": "x", **spec}, "status": {"currentState": "running"}}
         volumes, busy = [{"metadata": {"name": "v1"}, "status": {"kubernetesStatus": {"pvcName": "chats"}}}], [{"status": {"active": 1}}]
         self.assertIsNone(self.job.reason([{"status": {}}], volumes, [replica()], "here", "inactive"))
         for replicas in ([replica("here")], [replica(failedAt="y")], [replica(healthyAt="")], []):
             self.assertEqual(self.job.reason([], volumes, replicas, "here", "inactive"), "no whole copy on another machine: chats")
         self.assertIn("no whole copy", self.job.reason([], [], [], "here", "inactive"))   # a list without volumes is no yes
+        stopped, unused = {"status": {"currentState": "stopped"}}, [{"metadata": {"name": "v1"}, "status": {"state": "detached"}}]   # an app that is switched off
+        self.assertIsNone(self.job.reason([], unused, [{**replica(), **stopped}], "here", "inactive"))
+        for copies, of in (([{**replica(failedAt="y"), **stopped}], unused), ([{**replica("here"), **stopped}], unused), ([{**replica(), **stopped}], volumes),
+                           ([{**replica(), **stopped, "metadata": {"deletionTimestamp": "z"}}], unused), ([{**replica(), "metadata": {"deletionTimestamp": "z"}}], volumes),
+                           ([{**replica(), "status": {"currentState": "error"}}], unused), ([{**replica(), "status": {"currentState": "unknown"}}], unused)):
+            self.assertIn("no whole copy", self.job.reason([], of, copies, "here", "inactive"))
         self.assertIsNone(self.job.reason([], volumes, [replica()], "here", "failed"))
         for jobs, backup in ((busy, "inactive"), ([], "activating"), ([], "active"), ([], "deactivating"), ([], "")):   # no word from systemd is no yes
             self.assertEqual(self.job.reason(jobs, volumes, [replica()], "here", backup), "a backup runs")
@@ -253,7 +259,7 @@ class Checks(Case):
         world, tool = self.job.World(), self.home / "bin/systemctl"
         world.at_its_hour = True
         volumes = {"items": [{"metadata": {"name": "v1"}, "status": {}}]}
-        replicas = {"items": [{"spec": {"volumeName": "v1", "nodeID": "other", "healthyAt": "x"}, "status": {"currentState": "running"}}]}
+        replicas = {"items": [{"metadata": {}, "spec": {"volumeName": "v1", "nodeID": "other", "healthyAt": "x"}, "status": {"currentState": "running"}}]}
         world.kubectl = lambda *args, **more: json.dumps({"volumes.longhorn.io": volumes, "replicas.longhorn.io": replicas}.get(args[3], {"items": []}))
         self.live_here()
         for state, says in (("activating", "a backup runs"), ("inactive", None)):
