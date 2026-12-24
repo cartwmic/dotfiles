@@ -742,7 +742,7 @@ def slot_cpu(cpu, service_cpu=0):
 
 
 def standard_files(cpu):
-    """files_in_memory of a homelab job whose profile sets neither it nor files_on_disk (or that has no profile). `cpu` is what the whole pod books (with --cpu: before the booking is halved). A job that books more slots does
+    """files_in_memory of a homelab job whose profile sets neither it nor files_on_disk (or that has no profile). `cpu` is what the whole pod books, or with --cpu what was typed, in whole slots. A job that books more slots does
     more at once and writes more, and a machine then holds the same number of slots whichever jobs fill them. A part of a slot counts as one."""
     return "%dGi" % (-(-cpu // SLOT_CPU) * FILES_GIB_PER_SLOT)
 
