@@ -1,7 +1,7 @@
 """Shared fixtures for the shartifacts Lock 3 tests: a fake shartifacts server (real HTTP on 127.0.0.1) and a fake `vouch` command.
 
-The fake vouch passes a file at sign-off only when the sha256 of its bytes is in the file named by FAKE_VOUCHED (one hash per line), and prints the "let out at a lowered level"
-line (exit 0) for a hash in FAKE_LOWERED, as the real `vouch lower FILE read-only` does. Everything else exits 1, as the real one does.
+The fake vouch signs a file off only when the sha256 of its bytes is in the file named by FAKE_VOUCHED (one hash per line). For a hash in FAKE_UNSIGNED it exits 0
+without `sign_off`, so a caller that reads only the exit code is caught. Everything else exits 1, as the real one does.
 """
 import hashlib
 import json
@@ -24,8 +24,8 @@ if len(args) != 3 or args[:2] != ["verify", "--json"]:
 path = args[2]
 
 
-def answer(state, level, sign_off, code):
-    print(json.dumps({"file": path, "sha256": digest, "state": state, "level": level, "failed": [], "lacking": [], "sign_off": sign_off}))
+def answer(state, sign_off, code):
+    print(json.dumps({"file": path, "sha256": digest, "state": state, "failed": [], "lacking": [], "sign_off": sign_off}))
     sys.exit(code)
 
 
@@ -33,15 +33,15 @@ digest = None
 try:
     digest = hashlib.sha256(open(path, "rb").read()).hexdigest()
 except OSError:
-    answer("not-recorded", None, False, 1)
+    answer("not-recorded", False, 1)
 def listed(name):
     p = os.environ.get(name)
     return bool(p) and os.path.exists(p) and digest in open(p).read().split()
 if listed("FAKE_VOUCHED"):
-    answer("passed", "sign-off", True, 0)
-if listed("FAKE_LOWERED"):
-    answer("lowered", "read-only", False, 0)
-answer("failed", "sign-off", False, 1)
+    answer("passed", True, 0)
+if listed("FAKE_UNSIGNED"):
+    answer("failed", False, 0)
+answer("failed", False, 1)
 """
 
 
