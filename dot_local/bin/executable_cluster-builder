@@ -97,7 +97,7 @@ def counts():
 
 
 def have_run():
-    return [t for t in tasks().values() if t["usable"] is not None or t["end"] and t["end"]["ran"]]
+    return [t for t in tasks().values() if t["end"] and t["end"]["ran"]]
 
 
 def clear():
@@ -126,9 +126,9 @@ def start(brief):
         raise Refused("helpers on the cluster are switched off. `cluster-builder on` switches them on")
     clear()
     ran = have_run()
-    hope = sum(t["usable"] is not False for t in ran)   # one that came back and is not judged yet may still be usable
-    if len(ran) >= JUDGE_AFTER and hope * 2 < len(ran):
-        raise Refused("at most %d of %d tasks were usable, fewer than half, so no new one starts. `cluster-builder status` says what broke" % (hope, len(ran)))
+    usable = sum(t["usable"] is True for t in ran)
+    if len(ran) >= JUDGE_AFTER and usable * 2 < len(ran):
+        raise Refused("only %d of the %d tasks that ran are marked usable, fewer than half, so no new one starts. `cluster-builder status` says what broke, and which ones nobody has judged yet" % (usable, len(ran)))
     try:
         task = Path(brief).read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as e:
@@ -177,10 +177,10 @@ def report_of(session):
 
 def run(id, version, model, effort):
     folder = RUNS / id
-    copies = [p for p in folder.iterdir() if p.is_dir()] if folder.is_dir() else []   # never the folder this was typed in: the copy is deleted at the end
-    if not copies:
-        raise Refused("task %s has no copy any more. Start it again with `cluster-builder start BRIEF`" % id)
-    copy = copies[0]
+    # Never the folder this was typed in, and no other one either: the copy is deleted at the end.
+    if id not in tasks() or tasks()[id]["end"] or not (folder / tasks()[id]["repo"]).is_dir():
+        raise Refused("there is no task %s that still waits to run. Start it again with `cluster-builder start BRIEF`" % id)
+    copy = folder / tasks()[id]["repo"]
     began, results, last, ran = time.time(), None, "", False
     env = {k: v for k, v in os.environ.items() if k != "KGATE_PRIORITY_CLASS"}
     job = subprocess.Popen(["kgate", "--profile", str(folder / "profile.toml"), "--node", MACHINE, "--wait", str(QUEUE_S), "--", "sh", ".cluster-builder/run.sh", version, model, effort],
@@ -215,8 +215,8 @@ def mark(id, word, why):
     known = tasks()
     if id not in known:
         raise Refused("there is no task %s" % id)
-    if known[id]["end"] and not known[id]["end"]["ran"]:
-        raise Refused("task %s never ran, so there is nothing to judge" % id)
+    if not known[id]["end"] or not known[id]["end"]["ran"]:
+        raise Refused("task %s has not run to its end, so there is nothing to judge" % id)
     if word not in ("usable", "unusable") or not why.strip():
         raise Refused('say `cluster-builder mark %s usable|unusable "WHY"`' % id)
     log("mark", id=id, usable=word == "usable", why=why)

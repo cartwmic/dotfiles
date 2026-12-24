@@ -36,6 +36,6 @@ A task that needs a login, a push, the home network or another machine. A reposi
 
 Each command is one line in `~/.local/state/agent-harness/cluster-builder.jsonl`: `start`, `end` (exit code, files changed, seconds, turns and cost as Claude Code counts them, and what went wrong), `mark`, `refused`, `off`, `on`. A task that ran and brought no change back counts as not usable until someone marks it. One that never started (no network rule, no key, no room) is not counted.
 
-`status` shows how many tasks ran, how many were usable and what broke. When ten or more ran and fewer than half were usable, `start` refuses; one that nobody has judged yet counts as usable there. What a helper did and said stays in kgate's results folder, without the key. The next `start` deletes such texts, the report and the patch 30 days after a task's end; the log stays.
+`status` shows how many tasks ran, how many were usable and what broke. When ten or more ran and fewer than half of them are marked usable, `start` refuses, so judge each one when it comes back. What a helper did and said stays in kgate's results folder, without the key. The next `start` deletes such texts, the report and the patch 30 days after a task's end; the log stays.
 
 The way back is `cluster-builder off`: no new helper starts. `kgate cancel ID` stops one that runs. Helpers on this computer work as before.

@@ -156,7 +156,8 @@ exit 124
 
     def test_run_typed_again_by_hand_never_touches_the_folder_it_is_typed_in(self):
         _, end = self.start()
-        self.refused(self.command("run", end["id"], "9.8.7", "m", "high"), "has no copy any more")
+        self.refused(self.command("run", end["id"], "9.8.7", "m", "high"), "no task .* that still waits to run")
+        self.refused(self.command("run", str(self.repo), "9.8.7", "m", "high"), "no task .* that still waits to run")
         self.assertTrue((self.repo / "untracked.txt").exists())
 
     def test_without_the_network_rule_nothing_starts_and_the_end_says_why(self):
@@ -165,7 +166,7 @@ exit 124
         self.assertIn("the network rule for helpers that build was not found", end["trouble"])
         self.assertFalse(self.seen.exists())
         self.assertRegex(self.command("status").stdout, "1 tasks started, 0 ran, 0 judged, 0 usable\n.*did not start: it ended with exit code 69")   # it says nothing about helpers
-        self.refused(self.command("mark", end["id"], "usable", "x"), "never ran")
+        self.refused(self.command("mark", end["id"], "usable", "x"), "has not run to its end")
 
     def test_off_stops_new_helpers_and_on_starts_them_again(self):
         self.assertEqual(self.command("off").returncode, 0)
@@ -176,17 +177,17 @@ exit 124
     def test_fewer_than_half_usable_after_ten_stops_new_ones(self):
         log = self.state / "agent-harness/cluster-builder.jsonl"
         log.parent.mkdir(parents=True)
-        def judged(good, bad):
-            log.write_text("".join(json.dumps(r) + "\n" for n in range(good + bad) for r in (
-                {"action": "start", "id": "t%d" % n, "repo": "r"}, {"action": "mark", "id": "t%d" % n, "usable": n < good, "why": "w"})))
-        judged(4, 6)
-        self.refused(self.start()[0], "at most 4 of 10 tasks were usable")
-        with log.open("a") as f:   # one more that came back and nobody has judged: at most 4 + 1 of 12
-            for row in ({"action": "mark", "id": "t0", "usable": False, "why": "w"}, {"action": "start", "id": "new", "repo": "r"}, {"action": "end", "id": "new", "ran": True, "files": 1, "trouble": None}):
-                f.write(json.dumps(row) + "\n")
-        self.refused(self.start()[0], "at most 4 of 11 tasks were usable")
+        def ran(good, bad, unjudged=0):
+            rows = []
+            for n in range(good + bad + unjudged):
+                rows += [{"action": "start", "id": "t%d" % n, "repo": "r"}, {"action": "end", "id": "t%d" % n, "ran": True, "files": 1, "trouble": None}]
+                rows += [{"action": "mark", "id": "t%d" % n, "usable": n < good, "why": "w"}] if n < good + bad else []
+            log.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        for few in ((4, 6), (4, 5, 1)):
+            ran(*few)
+            self.refused(self.start()[0], "only 4 of the 10 tasks that ran are marked usable")
         for enough in ((5, 5), (0, 9)):
-            judged(*enough)
+            ran(*enough)
             self.assertEqual(self.start()[0].returncode, 0, enough)
 
     def test_another_program_than_claude_code_an_empty_brief_and_an_unknown_task_are_refused(self):
