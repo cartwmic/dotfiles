@@ -76,8 +76,10 @@ class AntigravityParity(unittest.TestCase):
         self.assertNotIn("X-Thread", a.servers()["hindsight"].get("headers", {}))
 
     def test_secrets_resolve_through_the_claude_adapters_references(self):
-        a = self._fresh_or_shared()
-        self.assertIn("read", a.calls.read_text() if a.calls.exists() else "", "no 1Password read happened, so a secret-bearing server could not resolve")
+        a = Apply(self).add_server_with_a_secret()
+        a.run()
+        self.assertIn("read op://example/item/credential", a.calls.read_text())
+        self.assertNotIn("${", a.servers()["with-key"]["headers"]["X-Key"])
 
     def test_every_canonical_skill_reaches_the_folder_agy_reads(self):
         a = self._fresh_or_shared()
@@ -151,12 +153,11 @@ class AntigravityParity(unittest.TestCase):
         self.assertTrue(left["hindsight"].startswith("excluded"), left)
 
     def test_a_server_whose_secret_cannot_be_resolved_is_left_out_and_recorded(self):
-        a = Apply(self, token=False)  # no 1Password token: every server that needs a secret is dropped by the shared render
+        a = Apply(self, token=False).add_server_with_a_secret()  # no 1Password token: every server that needs a secret is dropped by the shared render
         a.run()
         left = {r["server"]: r["detail"] for r in self.records(a) if r["action"] == "mcp-left-out"}
-        gone = sorted(set(access.servers("personal")) - exclusions() - set(a.servers()))
-        self.assertTrue(gone, "the fixture should drop at least one server")
-        self.assertEqual(sorted(n for n in left if left[n].startswith("secret-unavailable")), gone)
+        self.assertEqual([n for n in left if left[n].startswith("secret-unavailable")], ["with-key"])
+        self.assertEqual(set(a.servers()), set(access.servers("personal")) - exclusions())
 
     def test_the_instructions_carry_every_canonical_file_on_personal(self):
         def render(text):
