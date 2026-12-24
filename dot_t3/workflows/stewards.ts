@@ -880,8 +880,6 @@ for (const spec of STEWARDS) {
         const reused = yield* agent.try("run-steward", { thread: { threadId: loaded.threadId }, brief, returns: StewardResult, quiet, timeout: turnTimeout });
         if (reused.outcome === "done") {
           res = reused;
-        } else if (yield* settledAnyway(reused)) {
-          res = { value: NO_RESULT, thread: reused.thread };
         } else if (reused.thread?.threadId) {
           const reason = String(reused.reason ?? "turn failed");
           yield* step(
@@ -892,7 +890,8 @@ for (const spec of STEWARDS) {
               return { ok: true };
             }),
           );
-          return yield* end({ outcome: "failed", summary: reason.slice(0, 500) });
+          if (!(yield* settledAnyway())) return yield* end({ outcome: "failed", summary: reason.slice(0, 500) });
+          res = { value: NO_RESULT, thread: reused.thread };
         } else {
           yield* step(
             "log-thread-lost",
@@ -909,7 +908,6 @@ for (const spec of STEWARDS) {
         const started = yield* agent.try(loaded.threadId ? "run-steward-new-thread" : "run-steward", fresh);
         freshRes = started;
         if (started.outcome === "done") res = started;
-        else if (yield* settledAnyway(started)) res = { value: NO_RESULT, thread: started.thread };
       }
 
       const threadId = String((res ?? freshRes)?.thread?.threadId ?? "");
@@ -933,7 +931,8 @@ for (const spec of STEWARDS) {
             return { ok: true };
           }),
         );
-        return yield* end({ outcome: "failed", summary: reason.slice(0, 500) });
+        if (!threadId || !(yield* settledAnyway())) return yield* end({ outcome: "failed", summary: reason.slice(0, 500) });
+        res = { value: NO_RESULT, thread: freshRes?.thread };
       }
 
       let status = res.value.status;
@@ -1006,16 +1005,11 @@ for (const spec of STEWARDS) {
       );
       return { outcome: "healthy", summary: summaryOf(reply) };
 
-      // A turn that ended without a submitted result: one look, no wait, whether an audit settled its list in this run all the same. Then it is reported from that list, and why the turn gave no
-      // result has a row of its own: no failure, no result, and with its own `action`, so that nothing counts it as a run.
-      function* settledAnyway(turn: { reason?: unknown; thread?: { threadId?: string } }) {
-        const { ack, threadKey } = spec, threadId = turn.thread?.threadId;
-        if (!ack || !threadId) return false;
-        const look = Effect.gen(function* () {
-          const ok = settledThisRun(ack.skill, String(runExtra.run_id ?? ""));
-          if (ok) appendWorkflowLog(spec.name, "no-result-settled", String(turn.reason ?? "turn failed"), { ...runExtra, action: "no-result", threadKey, threadId });
-          return { ok };
-        });
+      // A turn that ended without a submitted result is logged as `turn-failed`. Then one look, no wait, whether an audit settled its list in this run all the same: if so, the run is reported from that list.
+      function* settledAnyway() {
+        if (!spec.ack) return false;
+        const skill = spec.ack.skill;
+        const look = Effect.gen(function* () { return { ok: settledThisRun(skill, String(runExtra.run_id ?? "")) }; });
         return (yield* step("check-settled-without-result", { returns: Schema.Struct({ ok: Schema.Boolean }) }, look)).ok;
       }
       // From here on: how a finding is logged and told. A function, because a check that found something for the owner and nothing for a model comes here without a turn.
