@@ -1,5 +1,5 @@
 #!/bin/sh
-# Container mode only (docs/container-mode.md): Codex skips a hook it does not trust, so trust ours, as script 90 does on a desktop. Script 90 runs on every apply, which would leave
+# The agent host only (docs/container-mode.md): Codex skips a hook it does not trust, so trust ours, as script 90 does on a desktop. Script 90 runs on every apply, which would leave
 # `chezmoi verify` never clean in the pod, so this one runs its text when something it depends on changes. A failure is loud and does not fail the apply: the pod would not start.
 # hooks: {{ include "dot_codex/modify_hooks.json.tmpl" | sha256sum }}
 # trust: {{ include "dot_local/user_scripts/executable_codex_trust_hooks.py" | sha256sum }} {{ include "dot_local/user_scripts/executable_codex_trust_stop_hook.py" | sha256sum }}

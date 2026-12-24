@@ -26,7 +26,7 @@
 #               Off removes the source if its kind, label and url are ours (the key is not compared: T3 may have replaced it).
 #               Shape: pingdotgg/t3code packages/contracts/src/settings.ts (UsageLimitSourceConfig) and
 #               docs/user/usage.md "Connect a CLIProxyAPI hub".
-#   in container mode the codex instance is the `codex` on PATH ("existing"), which ~/.codex/config.toml sends through the hub (docs/container-mode.md).
+#   on the agent host the codex instance is the `codex` on PATH ("existing"), which ~/.codex/config.toml sends through the hub (docs/container-mode.md).
 # linkedEnvironmentsEnabled (container mode only): true. T3's Settings -> Labs "Linked environments" switch; a peer's `t3 environment link` to the pod's T3 fails while it is off
 #   (the coordinator on omarchy reaches the pod this way). Set on every apply, so a fresh pod has it before anyone opens T3. The work profile has no agent host, and its work mode (below) writes no instance.
 # workflowsEnabled: true (personal profile on every host that applies this file: the desktops and the agent host pod in container mode). T3's Settings -> Labs "Workflows" switch: the native
@@ -412,6 +412,8 @@ out=$(printf %s "$input" | MGMT_KEY=$MGMT_KEY jq --argjson want "$WANT" --argjso
   def upsert($id): if $want[$id] then .[$id] = ($want[$id] + keep(.[$id])) else del(.[$id]) end;
 {{- if (includeTemplate "container" . | fromJson).enabled }}
   .providerInstances.claudeAgent //= {driver: "claudeAgent", enabled: true} |
+{{- end }}
+{{- if (includeTemplate "container" . | fromJson).agentHost }}
   .providerInstances.codex = ({driver: "codex", enabled: true, config: {setupMode: "existing"}} + keep(.providerInstances.codex)) |
 {{- end }}
   (.providerInstances // {}) as $before

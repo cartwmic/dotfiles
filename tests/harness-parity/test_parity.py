@@ -642,19 +642,19 @@ class Providers(unittest.TestCase):
         self.models["main"]["instanceId"] = "codex"
         self.assertEqual(self.compare(linux=False), [])
 
-    def test_the_pod_needs_a_codex_instance_and_no_cursor_one(self):
+    def test_the_pod_needs_no_codex_or_cursor_instance(self):
         del self.providers["pi"], self.providers["cursor"]
         for key in ("builder", "computer"):
             self.models[key]["instanceId"] = "antigravity"
         self.models["reviewers"].pop()
-        self.assertEqual(self.compare(POD), [])
-        self.assertIn(("cursor", "providerInstances"), self.compare(linux=False))
         self.providers["codex"]["enabled"] = False
-        self.assertEqual(self.compare(POD), [("codex", "enabled")])
+        self.assertEqual(self.compare(POD), [])
         del self.providers["codex"]
-        self.assertEqual(self.compare(POD), [("codex", "providerInstances")])
+        self.assertEqual(self.compare(POD), [])
+        self.assertIn(("codex", "providerInstances"), self.compare(linux=False))
+        self.assertIn(("cursor", "providerInstances"), self.compare(linux=False))
         self.models["builder"]["instanceId"] = "codex"  # a seat still needs the instance it names
-        self.assertIn(("seat-models", "builder"), self.compare(POD))
+        self.assertEqual(self.compare(POD), [("seat-models", "builder")])
         del self.providers["antigravity"]
         self.assertIn(("antigravity", "providerInstances"), self.compare(POD))
 
@@ -731,9 +731,10 @@ class Installation(unittest.TestCase):
             if profile == WORK:
                 self.assertFalse(any(p == ".gemini" or p.startswith(".gemini/") for p in paths))
             if profile == POD:
-                self.assertFalse(any(p.split("/")[0] == ".cursor" for p in paths))
+                self.assertFalse(any(p.split("/")[0] in {".codex", ".cursor"} for p in paths))
                 self.assertFalse(any("/canonical/skills/using-browse" in p for p in paths))
-            self.assertIn(".codex/AGENTS.md", paths)
+            else:
+                self.assertIn(".codex/AGENTS.md", paths)
         with ThreadPoolExecutor(3) as pool:
             list(pool.map(managed, M["profiles"]))
 
@@ -905,9 +906,7 @@ class Installation(unittest.TestCase):
             home = self.homes[pair]
             return [(f["kind"], f["harness"], f["item"]) for f in hp.check_hooks(home.source, home.home, home.profile, variants or home.spec["variants"], home.execute)]
 
-        self.addCleanup(os.environ.pop, "CODEX_BIN", None)
-        os.environ["CODEX_BIN"] = str(self.homes[POD, "all"].env["CODEX_BIN"])   # the stand-in that trusted the hooks
-        self.assertEqual(check((POD, "all")), [])  # the pod has no Cursor hooks file, and none is asked for
+        self.assertEqual(check((POD, "all")), [])  # the pod has no Codex or Cursor hooks file, and none is asked for
         pair = ("personal", "all")
         root = self.homes[pair].home
         extension, script = ".pi/agent/extensions/browse-only/index.ts", ".cursor/hooks/browse_only_guard.py"

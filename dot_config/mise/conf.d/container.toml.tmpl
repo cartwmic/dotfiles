@@ -10,8 +10,6 @@ lists only the tools the pod uses. It is computed from config.toml: the pins sta
 {{- end -}}
 {{- /* 1Password CLI: the agent tools read secrets with `op`. Desktops install it another way, so the pin lives here. */ -}}
 {{- $_ := set $tools "aqua:1password/cli" "2.42.0" -}}
-{{- /* Codex: the desktop has it from its system's mise file, with these options (conf.d/antigravity.toml says why a plain "latest" would not move). */ -}}
-{{- $_ := set $tools "codex" (dict "version" "latest" "auto_update" "4h" "minimum_release_age" "0s") -}}
 {{- $aliases := dict -}}
 {{- range $name := $lean -}}
 {{-   if hasKey $full.tool_alias $name -}}{{- $_ := set $aliases $name (get $full.tool_alias $name) -}}{{- end -}}
