@@ -37,8 +37,8 @@ STUBS = {
     "gh": '#!/bin/sh\n[ -e "$HOME/no-gh" ] && exit 1\necho %s\n' % SECRET,
     "t3": '#!/bin/sh\n[ "$1 $2 $4" = "thread send -" ] || exit 2\n[ -e "$HOME/no-t3" ] && exit 1\n{ echo "to $3"; cat; echo; } >> "$WORLD/messages"\n',
     # after its own flags come the command and its arguments, as systemd-run takes them
-    "systemd-run": '#!/bin/sh\nwhile [ "${1#--}" != "$1" ]; do shift; done\nsetsid "$@" &\n',
-    # MODE (a file): "down" = no answer, "broken" = the connection ends after the start, "late" = the time limit there, "wait" = hold until the file `go` exists
+    "systemd-run": '#!/bin/sh\nwhile [ "${1#--}" != "$1" ]; do shift; done\necho x >> "$WORLD/starts"\nsetsid sh -c \'"$@"; echo > "$WORLD/ended"\' sh "$@" &\n',
+    # MODE (a file): "down" = no answer, "broken" = the connection ends after the start, "late" = the time limit there, "wait" = say `asked`, then hold until `go` (`asked`, `go` and `ended` are pipes)
     "ssh": '''#!/bin/sh
 for last in "$@"; do :; done
 echo "$last" >> "$WORLD/ssh.log"
@@ -46,7 +46,7 @@ case "$(cat "$WORLD/mode" 2>/dev/null)" in
   down) exit 255 ;;
   broken) echo started; exit 255 ;;
   late) echo started; exit 124 ;;
-  wait) while [ ! -e "$WORLD/go" ]; do sleep 0.05; done ;;
+  wait) echo > "$WORLD/asked"; read -r _ < "$WORLD/go" ;;
 esac
 HOME="$WORLD/there"; export HOME
 cd "$HOME" || exit 1
@@ -150,9 +150,11 @@ class World(unittest.TestCase):
         shutil.rmtree(self.w)
         shutil.copytree(self.root / "saved", self.w, symlinks=True)
         self.here, self.there = self.w / "here", self.w / "there"
+        for name in ("asked", "go", "ended"):
+            os.mkfifo(self.w / name)
 
-    def tearDown(self):
-        (self.w / "go").touch()   # nothing a failed test left behind waits for ever
+    def wait_for(self, name):
+        subprocess.run(["cat", str(self.w / name)], check=True, capture_output=True, timeout=60)
 
     def run_here(self, *command, **env):
         return subprocess.run([str(word) for word in command], stdin=subprocess.DEVNULL, capture_output=True, text=True, env={**self.env, **env}, timeout=90)
@@ -170,16 +172,16 @@ class World(unittest.TestCase):
         self.assertNotIn(SECRET, done.stdout + done.stderr)
         return done.returncode, json.loads(done.stdout)
 
-    def log(self, count=0):
-        """The log's rows; with a count, wait for that many."""
-        path, until = self.here / ".local/state/agent-ops/agent-host-sync.jsonl", time.time() + 60
-        while True:
-            rows = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
-            if len(rows) >= count:
-                self.assertNotIn(SECRET, json.dumps(rows))
-                return rows
-            self.assertLess(time.time(), until, "the log never got its row")
-            time.sleep(0.05)
+    def log(self):
+        path = self.here / ".local/state/agent-ops/agent-host-sync.jsonl"
+        rows = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+        self.assertNotIn(SECRET, json.dumps(rows))
+        return rows
+
+    def followed(self):
+        """The log's last row, once the run that dotfiles-apply started has ended."""
+        self.wait_for("ended")
+        return self.log()[-1]
 
     def head(self, home):
         return git(home / ".local/share/chezmoi", "rev-parse", "HEAD")
@@ -218,7 +220,7 @@ class Following(World):
         change = self.source({"dot_rules": "two\n", "run_onchange_after_10_mark.sh": '#!/bin/sh\necho ran >> "$HOME/script-ran"\n# two\n'})
         done = self.apply("--contains", change, "--whole-commit")
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
-        row = self.log(1)[0]
+        row = self.followed()
         self.assertEqual((row["action"], row["commit"], row["outcome"], row["reason"], row["minutes_behind"], row["waiting"]), ("follow", change, "followed", None, 0, []))
         self.assertIn("seconds", row)
         self.assertEqual((self.rules_there(), self.head(self.there), (self.there / "script-ran").read_text()), ("two\n", change, "ran\nran\n"))
@@ -234,34 +236,33 @@ class Following(World):
         self.assertEqual(self.apply("--dry-run").returncode, 0)
         self.assertEqual(self.apply("--contains", change, "--nonsense").returncode, 2)
         self.assertEqual(self.apply("--contains", change, "~/.rules").returncode, 0)
-        self.assertEqual([row["commit"] for row in self.log(1)], [change])
+        self.followed()
+        self.assertEqual(([row["commit"] for row in self.log()], (self.w / "starts").read_text()), ([change], "x\n"))
         self.assertEqual(self.rules_there(), "two\n")
 
     def test_the_apply_here_waits_for_nothing_and_the_lock_is_held_until_the_apply_there_ended(self):
         (self.w / "mode").write_text("wait")
         done = self.apply("--contains", self.source({"dot_rules": "two\n"}), "--whole-commit")   # it ends while the agent host still hangs
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
-        until = time.time() + 60
-        while not self.ssh_calls():
-            self.assertLess(time.time(), until, "the agent host was never asked")
-            time.sleep(0.05)
+        self.wait_for("asked")
         self.assertEqual(self.log(), [])
         with open(self.here / ".local/state/agent-ops/t3-nightly.lock", "a") as lock:
             with self.assertRaises(BlockingIOError):
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            (self.w / "go").touch()
-            self.log(1)
+            subprocess.run(["sh", "-c", 'echo > "$1"', "sh", str(self.w / "go")], check=True, timeout=60)
+            self.assertEqual(self.followed()["outcome"], "followed")
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)   # free again
 
     def test_an_agent_host_that_cannot_be_reached_is_skipped_and_catches_up_the_next_time(self):
         (self.w / "mode").write_text("down")
         done = self.apply("--contains", self.source({"dot_rules": "two\n"}), "--whole-commit")
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
-        self.assertEqual((self.log(1)[0]["outcome"], self.log()[0]["reason"]), ("skipped", "the agent host cannot be reached"))
+        row = self.followed()
+        self.assertEqual((row["outcome"], row["reason"]), ("skipped", "the agent host cannot be reached"))
         self.assertEqual(self.rules_there(), "one\n")
         (self.w / "mode").unlink()
         self.apply("--contains", self.source({"dot_other": "new\n"}), "--whole-commit")
-        self.assertEqual(self.log(2)[1]["outcome"], "followed")
+        self.assertEqual(self.followed()["outcome"], "followed")
         self.assertEqual((self.rules_there(), (self.there / ".other").read_text()), ("two\n", "new\n"))
 
     def test_minutes_behind_count_from_the_first_commit_the_agent_host_missed(self):
@@ -330,7 +331,8 @@ class Following(World):
     def test_the_switch_turns_it_off(self):
         (self.here / ".config/agent-harness/agent-host-follow").write_text("off\n")
         self.apply("--contains", self.source({"dot_rules": "two\n"}), "--whole-commit")
-        self.assertEqual((self.log(1)[0]["outcome"], self.log()[0]["reason"], self.ssh_calls()), ("skipped", "following is switched off", []))
+        row = self.followed()
+        self.assertEqual((row["outcome"], row["reason"], self.ssh_calls()), ("skipped", "following is switched off", []))
 
     def test_a_commit_that_came_while_it_was_at_work_is_taken_too(self):
         first = self.source({"dot_rules": "two\n"})
@@ -351,7 +353,7 @@ class Following(World):
     def test_the_time_limit_there_and_a_broken_connection_are_failures(self):
         (self.w / "mode").write_text("late")
         row = self.follow()
-        self.assertEqual((row["outcome"], row["reason"]), ("failed", "it did not end within 15 minutes"))
+        self.assertEqual((row["outcome"], row["reason"]), ("failed", "it did not end within 900 seconds"))
         (self.w / "mode").write_text("broken")
         short = self.w / "short-limit"   # the lock stays taken until the limit there has passed: 2 seconds in this copy
         short.write_text(SYNC.read_text().replace("FOLLOW_LIMIT = 900", "FOLLOW_LIMIT = 2"))
@@ -376,7 +378,7 @@ class Comparing(World):
         code, row = self.compare()
         self.assertEqual((code, row["equal"], row["different"], row["minutes_behind"]), (0, True, [], 0))
         self.assertEqual(row["versions"]["there"], {"t3": "1.0", "claudeAgent": "1", "codex": "1"})
-        self.assertEqual(self.log(1)[-1]["action"], "compare")
+        self.assertEqual(self.log()[-1]["action"], "compare")
 
     def test_every_planted_difference_is_named(self):
         self.settings(self.there, sidebarAutoSettleOnMerge=True, workflowsEnabled=False)
@@ -417,7 +419,7 @@ class Comparing(World):
                 self.assertEqual((exit_code, row["minutes_behind"], row["different"]), (code, minutes, different))
 
     def test_what_cannot_be_read_is_2(self):
-        for mode, error in (("down", "the agent host cannot be reached"), ("late", "it did not end within 0 minutes")):
+        for mode, error in (("down", "the agent host cannot be reached"), ("late", "it did not end within 45 seconds")):
             (self.w / "mode").write_text(mode)
             code, row = self.compare()
             self.assertEqual((code, row["equal"], row["error"]), (2, None, error))

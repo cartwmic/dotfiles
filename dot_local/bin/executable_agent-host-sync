@@ -200,7 +200,7 @@ def on_agent_host(limit, *args):
                 raise RuntimeError("the step there failed: " + answer["error"])
             return answer
         if lines and done.returncode == 124:
-            raise RuntimeError("it did not end within %d minutes" % (limit // 60))
+            raise RuntimeError("it did not end within %d seconds" % limit)
         if lines:   # it started and the connection broke: it may be at work there until its limit, so whoever holds the lock keeps it that long
             time.sleep(max(0, began + limit - time.time()))
             raise RuntimeError("the connection broke")
