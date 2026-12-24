@@ -848,7 +848,7 @@ def gather(now):
     with ThreadPoolExecutor(max_workers=4) as pool:
         entries = pool.submit(read_entries)
         merged = pool.submit(prs, "merged", "--merged", "--merged-at", ">=" + since, "--json", "number,title,repository,body,closedAt")
-        opened = pool.submit(prs, "opened", "--state", "open", "--json", "number,title,repository,body,isDraft,updatedAt")
+        opened = pool.submit(prs, "opened", "--state", "open", "--archived=false", "--json", "number,title,repository,body,isDraft,updatedAt")
         db = pool.submit(read_t3, now, errors)
     read = entries.result()
     if read["entries"] is None:

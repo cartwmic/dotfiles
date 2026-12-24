@@ -19,6 +19,7 @@ renewed, and what to watch.
 | `watchdog-hourly` | every 10 minutes (the name is from when it ran hourly) | omarchy and pod | scans for failures (see below) |
 
 `steward-board-grooming` checks each issue's GitHub labels and does not list an issue labelled `parked`, or its Plane mirror, until the label is removed. The lead or Michael adds and removes the label.
+Both board stewards leave out every repository that GitHub reports as archived, and the Plane items that mirror something in one.
 
 Stewards that share a family share one T3 thread (`steward-board-grooming` family), so two turns never
 run on one thread at once. Every other steward has its own.

@@ -1581,6 +1581,15 @@ class BoardGroomingParkedRule(unittest.TestCase):
                 self.assertNotEqual(mutated, self.grooming, "the mutation must change the brief, or the test passes for the wrong reason")
                 self.assertNotEqual(problems(mutated, self.gaps), [], f"a {label} rule must fail the check")
 
+    def test_both_briefs_leave_out_archived_repositories_by_what_github_says(self):
+        for name, brief in (("grooming", self.grooming), ("gaps", self.gaps)):
+            with self.subTest(brief=name):
+                listing = re.search(r"`gh repo list [^`]*`", brief)
+                self.assertIsNotNone(listing, "the brief must say how to ask GitHub which repositories are archived")
+                self.assertIn("isArchived", listing[0])
+                self.assertIn("--limit 1000", listing[0], "gh lists 30 repositories when no limit is given")
+                self.assertIn("`--archived=false`", brief)
+
 
 def tearDownModule():
     node_worker.close()

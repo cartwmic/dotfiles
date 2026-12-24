@@ -615,7 +615,7 @@ Not shown: 11, 3 with no plain description. Say “more”.
         self.view()
         self.assertEqual(sorted(self.calls("gh")), [
             "search prs --owner @me --limit 1000 --merged --merged-at >=2026-12-07T20:00:00Z --json number,title,repository,body,closedAt",
-            "search prs --owner @me --limit 1000 --state open --json number,title,repository,body,isDraft,updatedAt"])
+            "search prs --owner @me --limit 1000 --state open --archived=false --json number,title,repository,body,isDraft,updatedAt"])
 
     def test_every_source_that_fails_is_said_and_the_others_still_show(self):
         self.busy_day()
