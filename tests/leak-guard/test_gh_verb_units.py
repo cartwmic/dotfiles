@@ -127,7 +127,7 @@ class Verb(Units):
             with self.subTest(args):
                 self.refused(*args, "--body", TEXT, repo="x/y")
 
-    def test_a_graphql_mutation_is_read_in_every_form_of_its_address(self):
+    def test_a_rare_form_of_a_mutation_is_read(self):
         for address in ("graphql", *GRAPHQL):
             with self.subTest(address):
                 self.assertEqual(self.outcome("api", address, *MUTATION, repo="x/y"), ("read", "api graphql"))
@@ -135,7 +135,7 @@ class Verb(Units):
                 self.assertEqual(self.outcome("api", address, *MUTATION, "--help", repo="x/y"), ("help", ["api", "--help"]))
                 self.refused("api", address, "--frob", *MUTATION, repo="x/y", says="a flag this wrapper does not know")
 
-    def test_a_graphql_call_that_can_write_is_refused_when_api_is_not_first(self):
+    def test_a_rare_form_of_a_call_is_refused(self):
         for lead in ([""], ["-X", "POST"], ["-XPOST"], ["--method=POST"], ["-i=true"], ["", "", "-X", "POST"], ["-f", "x=y"]):
             for address in ("graphql", *GRAPHQL):
                 with self.subTest(lead=lead, address=address):
@@ -144,7 +144,7 @@ class Verb(Units):
             with self.subTest(args):
                 self.assertEqual(self.outcome(*args, repo="x/y"), ("as is",))
 
-    def test_the_repository_in_the_address_of_a_write_is_read_or_the_write_is_refused(self):
+    def test_a_rare_form_of_a_write_is_read_or_refused(self):
         for address in SAME_REPOSITORY:
             with self.subTest(address):
                 self.assertEqual(self.outcome("api", address + "/issues", "-f", "body=" + TEXT, repo="x/y"), ("read", "api"))
@@ -177,7 +177,7 @@ class Verb(Units):
             with self.subTest(args):
                 self.refused("api", *args, repo="x/y", says="a flag this wrapper does not know")
 
-    def test_the_query_in_the_address_of_a_checked_write_is_read(self):
+    def test_a_rare_form_of_a_checked_write_is_read(self):
         for query in ("body=" + TEXT, "x=1&body=" + TEXT.replace(" ", "%20"), "body=" + TEXT.replace(" ", "+"), "body=%53" + TEXT[1:]):
             with self.subTest(query), self.home(GH_REPO="x/y", GH_HOST="github.com"):
                 for args in (["-X", "POST", COMMENTS + "?" + query], ["-X", "POST", "graphql?query=mutation{x}&" + query]):
