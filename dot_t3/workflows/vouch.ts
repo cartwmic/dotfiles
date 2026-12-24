@@ -196,11 +196,11 @@ workflow("vouch", {
   const outcome = passed ? "passed" : rounds ? "blocked" : incomplete.length ? "reviewer-failed" : "check-failed";
   const show = (f: Finding) => f.kind + (f.reviewer ? " (" + f.reviewer + ")" : "")
     + (f.line ? " at " + f.line + ":" + f.column : "") + " " + f.detail + (f.misleads ? " Misleads: " + f.misleads : "");
-  const summary = [passed ? "Signed off " + file : file + ": " + blocking.map(show).join("\n"),
+  const report = [passed ? "Signed off " + file : file + ": " + blocking.map(show).join("\n"),
     ...(notes.length ? ["Notes, which do not block:", ...notes.map(show)] : []),
     ...retried.map((t) => "Asked again: " + t.reviewer + ", " + t.reason + (t.thread ? " (first thread " + t.thread + ")" : ""))].join("\n");
   const cached = receipt?.cached ?? [];
-  yield* step("log", { returns: Schema.Boolean }, Effect.gen(function* () {
+  const tooMany = yield* step("log", { returns: Schema.String }, Effect.gen(function* () {
     const row = { workflow: "vouch", run: p.name, id: run.id, stage: "end", outcome, rounds, passed,
       duration_ms: Date.now() - start.started, file: path.basename(file), submission: receipt?.submission,
       checks: blocking.map((f) => f.kind), notes: notes.length, cached: cached.length, verify_exit: verifyExit,
@@ -209,9 +209,23 @@ workflow("vouch", {
     appendWorkflowRow(row);
     const log = process.env.VOUCH_LOG || path.join(path.dirname(workflowLogPath()), "vouch.jsonl");
     fs.mkdirSync(path.dirname(log), { recursive: true });
+    const before = fs.existsSync(log) ? fs.readFileSync(log, "utf8").split("\n") : [];
     fs.appendFileSync(log, JSON.stringify({ utc: new Date().toISOString(), action: "workflow", ...row }) + "\n");
-    return true;
+    if (!passed) return "";
+    // The round of a page that passed is how many reviews it took since its last sign-off.
+    const last = [...before.flatMap((line) => {
+      try {
+        const r = JSON.parse(line);
+        return r?.action === "workflow" && r.passed === true && r.round > 0 ? [r.round as number] : [];
+      } catch {
+        return [];
+      }
+    }), round].slice(-10);
+    const sum = last.reduce((a, b) => a + b, 0);
+    return last.length === 10 && sum > 30
+      ? "The last ten signed-off pages took " + sum / 10 + " rounds on average, more than 3: tell the owner through the coordinator, with a proposal.\n" : "";
   }));
+  const summary = tooMany + report;
   yield* notifyRunEnd(owner, { outcome, summary: summary.slice(0, 500) });
   return { name: p.name, file, outcome, passed, rounds, verifyExit, summary, findings, cached };
 }));

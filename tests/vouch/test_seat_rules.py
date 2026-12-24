@@ -45,7 +45,7 @@ class SeatRules(unittest.TestCase):
         self.need("coordinator", ("Follow `lead.md` for", "sign-off"))
 
     def test_a_plan_the_owner_wants_checked_is_read_once_or_twice_and_goes_out_as_a_draft(self):
-        self.need("lead", ("without a `vouch` check", "Only when he asks for a plan to be checked, run `vouch` on it once and repair what you agree with.",
+        self.need("lead", ("without a `vouch` check", "Only when he asks for a plan to be checked, run `vouch` on it once and repair what you agree with; a run that a reviewer did not finish does not count.",
                            "If the plan can lose data or takes something of his away for a while, run the check a second time and repair again, never a third time.",
                            "Then publish the draft with every finding you did not repair listed on the page."))
 

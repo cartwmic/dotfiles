@@ -47,7 +47,8 @@ says is a note. Notes are listed and never block. Designs and plans go out as
 drafts and do not come here, unless the owner asks for a plan to be checked. Then it is
 read once. A plan that can lose data, or that takes something of the owner's away for a while,
 is repaired and read a second time, never a third. Either way it goes out as a draft, which lists
-every finding its writer did not repair. A run that stopped before any reader started is not a reading.
+every finding its writer did not repair. Only a run that every reviewer finished
+is a reading: one with a `reviewer-failed` finding, or one that stopped before any reader started, is not.
 
 1. The workflow adds `--by WRITER` to the check. The check itself takes every
    reviewer from the seat table, whoever wrote the page; a caller cannot choose them.
@@ -182,6 +183,7 @@ finding kinds, `notes`, reused section count, `reviewers`, `failures` (`reviewer
 and `round` (0 when no review counted). They also go to `workflows.jsonl`.
 
 Change course if one misleading page passes, or if checks take more than 3 rounds
-on average over 10 pages.
+on average over 10 pages. The workflow says so in the summary of a page that passes, from the `round`
+of the last ten workflow rows that passed, this page included.
 
 To undo, revert the merge with `git revert -m 1 MERGE_COMMIT`.

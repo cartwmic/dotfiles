@@ -225,6 +225,31 @@ script.reply = name => name === 'review-neon' ? pass({...clumsy, section:' '}) :
 same((await submit()).result.outcome, 'blocked', 'stopped by a reply nobody can read');
 """)
 
+    def test_ten_signed_off_pages_with_too_many_rounds_are_reported(self):
+        self.replay(r"""
+fs.mkdirSync(path.dirname(log), {recursive: true});
+const row = (round, passed = true) => JSON.stringify({action: 'workflow', passed, round});
+const three = Array(8).fill(3);
+const noise = [row(9, false), row(0), 'not json', 'null', JSON.stringify({action: 'verify', outcome: 'pass'})];
+const pages = [
+  [[...three, 6], true, 'ten pages, 31 rounds'],
+  [[...three, 5], false, 'ten pages, 30 rounds'],
+  [[...three.slice(1), 20], false, 'nine pages'],
+  [[50, ...three, 5], false, 'an older page does not count'],
+];
+for (const [rounds, says, what] of pages) {
+  fs.writeFileSync(log, [...rounds.map(n => row(n)), ...noise].join('\n') + '\n');
+  const {result} = await submit();
+  same([result.passed, JSON.parse(fs.readFileSync(log, 'utf8').trim().split('\n').at(-1)).round], [true, 1], what);
+  const line = 'The last ten signed-off pages took 3.1 rounds on average, more than 3: tell the owner through the coordinator, with a proposal.\n';
+  same(result.summary, (says ? line : '') + 'Signed off ' + file, what);
+  same(sends().at(-1).stdin.includes(line.trim()), says, 'sent to the lead: ' + what);
+}
+fs.writeFileSync(log, Array(10).fill(row(9)).join('\n') + '\n');
+script.reply = () => pass(risk);
+same((await submit({scope: 'other'})).result.summary.startsWith(file), true, 'a page that did not pass says nothing');
+""")
+
     def test_source_and_scope_invalidate_all_sections(self):
         self.replay(r"""
 same((await submit()).result.passed, true, 'initial');

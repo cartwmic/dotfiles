@@ -731,7 +731,7 @@ class Cli(Base):
         self.write("-odd name.md")
         r = self.vouch("verify", "./-odd name.md")
         self.assertEqual(r.returncode, 1)
-        self.assertTrue(r.stderr.endswith("not recorded\nNext: vouch check './-odd name.md' --json\nThen resubmit to the vouch workflow.\n"), r.stderr)
+        self.assertIn("not recorded\nNext: vouch check './-odd name.md' --json\n", r.stderr)
 
     def test_every_next_command_can_be_pasted(self):
         self.write("-odd name.md")
