@@ -1,0 +1,3 @@
+{{- /* on_agent_host: "true" in the agent host's T3 container, else "false": container mode, and STEWARD_HOSTNAME is agent-host, which tells it from the stewards' pods. Only it has Codex.
+Not a key of the `container` helper: main-audit does not check a file whose template reads the environment, and many files use that helper. Read this only in .chezmoiignore, scripts and modify_ files. */ -}}
+{{- and (includeTemplate "container" . | fromJson).enabled (eq (env "STEWARD_HOSTNAME") "agent-host") -}}

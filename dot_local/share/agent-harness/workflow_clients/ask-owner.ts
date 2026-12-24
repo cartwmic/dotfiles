@@ -468,8 +468,7 @@ export function stripPrivateReasons(text: string): string {
 /**
  * The text of an ask notice: what is asked, the links, which workflow run it belongs to and the choices.
  * An owner gate (mover "owner", or null: no table row or no table, which counts as owner) gets the same content on one line
- * (newlines flattened), then the gate-park command for a recommendation. The Coordinator needs the title (the watchdog's
- * triage summary is the only place it reads what an alert is about). An agent or card mover, and a caller that passes
+ * (newlines flattened), then the gate-park command for a recommendation. An agent or card mover, and a caller that passes
  * no mover (`mover` undefined), keep the multi-line notice.
  */
 export function askNoticeText(workflow: string, run: string, name: string, opts: { title?: string; links?: Array<{ label: string; url: string }>; choices?: unknown; mover?: string | null }): string {

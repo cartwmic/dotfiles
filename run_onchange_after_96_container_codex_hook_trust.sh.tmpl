@@ -1,0 +1,17 @@
+{{- $marker := joinPath (toString .chezmoi.destDir) ".local/state/agent-ops/codex-last-failure" -}}
+#!/bin/sh
+# The agent host only (docs/container-mode.md): install Codex and trust our hooks, as script 90 does on a desktop, because Codex skips a hook it does not trust. Script 90 runs on every
+# apply, which would leave `chezmoi verify` never clean in the pod, so this one runs when its text changes. A failure is loud and does not fail the apply: the pod would not start.
+# It writes the time to a file instead. That time is part of this text, so the next apply runs the script again, until it went well. The file stays then: without it the text would change once more.
+# last failure: {{ if stat $marker }}{{ include $marker | trim }}{{ end }}
+# program: {{ include "dot_config/mise/conf.d/agent-host-codex.toml" | sha256sum }}
+# hooks: {{ includeTemplate "dot_codex/modify_hooks.json.tmpl" . | sha256sum }}
+# trust: {{ include "dot_local/user_scripts/executable_codex_trust_hooks.py" | sha256sum }} {{ include "dot_local/user_scripts/executable_codex_trust_stop_hook.py" | sha256sum }}
+export PATH="$HOME/.local/bin:$HOME/.local/share/mise/shims:$PATH"
+timeout -k 5 120 mise install codex && (
+{{ includeTemplate "run_after_90_codex_hook_trust.sh.tmpl" . }}
+) || {
+  echo "[container_codex_hook_trust] ERROR: Codex is missing here, or runs without some of our hooks (above). The next apply tries again"
+  mkdir -p "$HOME/.local/state/agent-ops"
+  date -u +%Y-%m-%dT%H:%M:%S.%NZ >"$HOME/.local/state/agent-ops/codex-last-failure"
+}

@@ -538,6 +538,7 @@ python3 scripts/ci-par.py \
   tests/run-and-wake \
   tests/t3-workflows \
   tests/main-audit \
+  tests/agent-host-sync \
   tests/check-files \
   tests/t3-nightly \
   tests/check-proof-shape \

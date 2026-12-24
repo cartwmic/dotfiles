@@ -38,7 +38,6 @@ from agent_check.usecases.engine import (  # noqa: E402
     group_stop_slots,
 )
 from agent_check.usecases.quiet import _decide_quiet  # noqa: E402
-from agent_check.usecases.triage import _decide_triage  # noqa: E402
 
 CLI = REPO / "dot_local/bin/executable_agent-check"
 SEED_ROUTING = REPO / "dot_config/private_agent-harness/create_system1-routing.json"
@@ -47,10 +46,13 @@ SEED_ROUTING = REPO / "dot_config/private_agent-harness/create_system1-routing.j
 class Stage1bPureTests(unittest.TestCase):
     """Zero-mock, zero-I/O pure unit tests for Stage 1b domain and orchestration logic."""
 
-    def test_only_the_churn_role_may_be_missing_and_then_it_is_the_built_in_one(self):
+    def test_only_churn_and_the_unused_triage_role_may_be_missing_and_then_they_are_the_built_in_ones(self):
         config = default_routing_config()
         raw = routing_config_to_dict(config)
+        self.assertEqual(parse_routing_config(raw), config)
         churn = raw["roles"].pop("churn")
+        self.assertEqual(parse_routing_config(raw), config)
+        del raw["roles"]["triage"]
         self.assertEqual(parse_routing_config(raw), config)
         # Files from before the check was retired still ask a third question.
         raw["roles"]["churn"] = {**churn, "status": "disabled", "questions": {**churn["questions"], "fewer": churn["questions"]["repeat"]}}
@@ -88,19 +90,11 @@ class Stage1bPureTests(unittest.TestCase):
         self.assertEqual(group_stop_slots(["a", "a", "b", "c", "c"], [0, 1, 2, 3, 4], 2), [[0, 1, 2], [3, 4]])
         self.assertEqual(group_stop_slots(["a", "a", "b"], [0, 1, 2], 1), [[0], [1], [2]])
 
-    def test_pure_decision_tables_for_quiet_and_triage(self):
-
+    def test_pure_decision_table_for_quiet(self):
         self.assertEqual(_decide_quiet(True, True, True), "done")
         self.assertEqual(_decide_quiet(False, False, True), "unclear")
         self.assertEqual(_decide_quiet(False, True, True), "handoff")
         self.assertEqual(_decide_quiet(False, True, False), "waiting")
-
-        self.assertEqual(_decide_triage(False, False, True, True), ("info", "ack"))
-        self.assertEqual(_decide_triage(False, True, True, True), ("warn", "upgrade-model"))
-        self.assertEqual(_decide_triage(False, True, False, True), ("warn", "investigate"))
-        self.assertEqual(_decide_triage(True, False, True, True), ("critical", "upgrade-model"))
-        self.assertEqual(_decide_triage(True, False, False, True), ("critical", "disable-all"))
-        self.assertEqual(_decide_triage(True, False, False, False), ("critical", "investigate"))
 
     def test_omitted_identity_clears_the_previous_groups_model(self):
         usage = BatchUsage(returned_model=DEFAULT_MODEL)
@@ -298,16 +292,7 @@ class Stage1bCliLoopbackTests(unittest.TestCase):
             ]
         })
 
-    def _triage_payload(self):
-        return json.dumps({
-            "agentCheckErrors": 2,
-            "workflowFailures": 1,
-            "crashedRuns": 0,
-            "traceErrors": 0,
-            "details": ["watchdog detail"],
-        })
-
-    def test_defaults_capture_2_3_4_questions_in_one_request_each_without_mixing_texts(self):
+    def test_defaults_capture_2_3_questions_in_one_request_each_without_mixing_texts(self):
         seed = json.loads(SEED_ROUTING.read_text(encoding="utf-8"))
 
         msg = self.root / "msg.txt"
@@ -337,14 +322,6 @@ class Stage1bCliLoopbackTests(unittest.TestCase):
         quiet_rows = self._logs("quiet")
         self.assertEqual(len({r["invocation_id"] for r in quiet_rows}), 1)
         self.assertEqual([r["attempts"] for r in quiet_rows], [1, 1])
-
-        _Stage1bStubHandler.requests_seen = []
-        r_triage = self._run("triage", stdin_text=self._triage_payload())
-        self.assertEqual(r_triage.returncode, 0, r_triage.stderr)
-        self.assertEqual(len(_Stage1bStubHandler.requests_seen), 1)
-        self.assertEqual(list(_Stage1bStubHandler.requests_seen[0]["questions"]), ["critical", "real", "model", "checks"])
-        triage_row = self._logs("triage")[-1]
-        self.assertEqual((triage_row["attempts"], triage_row["input_tokens"]), (1, 120))
 
     def test_zero_send_paths_never_call_endpoint(self):
         msg = self.root / "m.txt"
@@ -614,25 +591,6 @@ class Stage1bCliLoopbackTests(unittest.TestCase):
         self.assertEqual(len(_Stage1bStubHandler.requests_seen), 2)
         self.assertEqual(q_out["verdicts"], [])
         self.assertEqual([e["threadId"] for e in q_out["errors"]], ["thread-q-1", "thread-q-2"])
-
-        self._reset_stub(
-            mode="raw_body",
-            raw_body=json.dumps({
-                "model": DEFAULT_MODEL,
-                "answers": {
-                    "critical": {"type": "noul", "noul": 0.05},
-                    "real": {"type": "noul", "noul": 0.05},
-                    "model": {"type": "noul", "noul": 0.05},
-                    "checks": {"type": "noul", "noul": "bad"},
-                },
-                "usage": {"input_tokens": 90, "output_tokens": 4},
-            }).encode("utf-8"),
-        )
-        r_triage = self._run("triage", stdin_text=self._triage_payload())
-        self.assertEqual(r_triage.returncode, 2)
-        self.assertEqual(r_triage.stdout, "")
-        self.assertEqual(len(_Stage1bStubHandler.requests_seen), 1)
-        self.assertEqual(self._logs("triage")[-1]["outcome"], "error")
         self.assertFalse((self.root / "state/guard.jsonl").exists())
 
     def test_timeout_transient_retry_and_partial_group_failure_keeps_earlier_groups(self):
@@ -771,26 +729,30 @@ class Stage1bCliLoopbackTests(unittest.TestCase):
             self.assertEqual(json.loads(r_q2.stdout)["verdicts"][0]["verdict"], want_verdict)
             self.assertEqual(len(_Stage1bStubHandler.requests_seen), want_reqs)
 
-        # Triage: identical severity & action across limits 1..4 for info, warn, and critical cases.
-        triage_cases = [
-            ({"critical": 0.1, "real": 0.1, "model": 0.9, "checks": 0.9}, ("info", "ack"), {1: 2, 2: 1, 3: 1, 4: 1}),
-            ({"critical": 0.1, "real": 0.9, "model": 0.1, "checks": 0.9}, ("warn", "investigate"), {1: 3, 2: 2, 3: 1, 4: 1}),
-            ({"critical": 0.9, "real": 0.1, "model": 0.1, "checks": 0.9}, ("critical", "disable-all"), {1: 3, 2: 2, 3: 2, 4: 1}),
-            ({"critical": 0.9, "real": 0.1, "model": 0.9, "checks": 0.9}, ("critical", "upgrade-model"), {1: 2, 2: 2, 3: 1, 4: 1}),
-        ]
-        for smap, expected_pair, expected_reqs in triage_cases:
-            _Stage1bStubHandler.score_map = smap
-            t_res, t_reqs = {}, {}
-            for lim in (1, 2, 3, 4):
-                self._write_limits(triage=lim)
-                _Stage1bStubHandler.requests_seen = []
-                r = self._run("triage", stdin_text=self._triage_payload())
-                self.assertEqual(r.returncode, 0)
-                out = json.loads(r.stdout)
-                t_res[lim] = (out["severity"], out["recommended_action"])
-                t_reqs[lim] = len(_Stage1bStubHandler.requests_seen)
-            self.assertEqual(t_res, {lim: expected_pair for lim in (1, 2, 3, 4)})
-            self.assertEqual(t_reqs, expected_reqs)
+    def test_the_checks_run_and_both_versions_read_the_file_with_or_without_the_unused_triage_role(self):
+        """The version before `agent-check triage` went refuses a file without this role, and then every check stops. So what this version ships or writes must keep it."""
+        def previous_version_reads(path):
+            roles = json.loads(Path(path).read_text(encoding="utf-8"))["roles"]
+            return (set(roles) | {"churn"} == {"stop", "churn", "quiet", "triage", "intent", "claim-check"}
+                    and set(roles["triage"]["questions"]) == {"critical", "real", "model", "checks"})
+
+        msg = self.root / "mixed.txt"
+        msg.write_text("Clean reply.")
+        self.assertTrue(previous_version_reads(SEED_ROUTING))
+        seed = json.loads(SEED_ROUTING.read_text(encoding="utf-8"))
+        without = {**seed, "roles": {name: role for name, role in seed["roles"].items() if name != "triage"}}
+        for what, config in (("with the role", seed), ("without it", without), ("no file", None)):
+            home = self.root / what
+            live = home / ".config/agent-harness/system1-routing.json"
+            live.parent.mkdir(parents=True)
+            if config:
+                live.write_text(json.dumps(config), encoding="utf-8")
+            env = {**{k: v for k, v in self.env.items() if k != "AGENT_CHECK_ROUTING_FILE"}, "HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config")}
+            for command, stdin_text in ((("stop", "--message-file", str(msg)), None), (("quiet",), self._quiet_threads(1))):
+                r = self._run(*command, env=env, stdin_text=stdin_text)
+                self.assertEqual((r.returncode, r.stderr), (0, ""), (what, command))
+            r = self._run("prepare-rollback", env=env)
+            self.assertTrue(previous_version_reads(r.stdout.strip()), what)
 
     def test_serial_rollback_runs_both_checks_on_delegated_turns(self):
         result = self._run("prepare-rollback")

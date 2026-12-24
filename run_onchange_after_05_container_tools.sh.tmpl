@@ -1,3 +1,4 @@
+{{ $agentHost := eq (includeTemplate "on_agent_host" .) "true" -}}
 #!/bin/sh
 # Container mode only (.chezmoiignore leaves this script out everywhere else; docs/container-mode.md): install the pod's tools.
 #   1. mise install: the lean set in ~/.config/mise/conf.d/container.toml (node, python, gh, jq, chezmoi, op) and, from ~/.config/mise/conf.d/antigravity.toml, `agy`;
@@ -16,6 +17,10 @@ log() { printf '[container_tools] %s: %s\n' "$1" "$2"; }
 export PATH="$HOME/.local/bin:$HOME/.local/share/mise/shims:$PATH"
 command -v mise >/dev/null 2>&1 || { log ERROR "mise is not on PATH; the image installs it"; exit 1; }
 
+{{ if $agentHost -}}
+# Script 96 installs Codex (conf.d/agent-host-codex.toml), because the agent host must start without it too.
+export MISE_DISABLE_TOOLS=codex
+{{ end -}}
 log INFO "mise install"
 mise install || { log ERROR "mise install failed"; exit 1; }
 log INFO "mise run install-claude"
