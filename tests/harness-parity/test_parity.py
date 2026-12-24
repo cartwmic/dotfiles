@@ -162,6 +162,7 @@ class Core(unittest.TestCase):
             ("claude", "PreToolUse", "Bash|Read", ours(vouch), {vouch}),                                          # a tool of another kind
             ("claude", "PreToolUse", "Bash|mcp__shartifacts__deploy_app", ours(vouch), {vouch}),                  # a tool in no list
             ("claude", "PreToolUse", r"Bash|mcp__shartifacts__\w+", ours(vouch), {vouch}),
+            ("claude", "PreToolUse", "Bash|mcp__.*", ours(vouch), {vouch}),                                       # every server is for the browser check
             ("claude", "PreToolUse", "Bash|mcp__[a-z-]+__[a-z_]+", ours("browse_only_hook.py"), {"browse_only_hook.py"}),
             ("claude", "SessionStart", "compact", ours("caller_limits.py"), set()),
             ("claude", "SessionStart", "compact|startup", ours("caller_limits.py"), {"caller_limits.py"}),        # also at another moment
@@ -1081,10 +1082,12 @@ class Installation(unittest.TestCase):
         extension.mkdir()
         (extension / "index.ts").write_text("")
         vouch = source / hp.PI_EXTENSIONS / "shartifact-vouch/index.ts"
-        vouch.write_text(vouch.read_text() + 'const more = "mcp__shartifacts__deploy_app";\n')
+        vouch.write_text(vouch.read_text() + 'const more = ["mcp__shartifacts__", \'read\'];\n')
         fixture = self.scratch_home(source=source)
         fixture.install("skills")
-        found = {(f["harness"], f["item"]) for f in self.check_live(fixture, 1)["failures"] if f["kind"] == "guard"}
+        failures = [f for f in self.check_live(fixture, 1)["failures"] if f["kind"] == "guard"]
+        found = {(f["harness"], f["item"]) for f in failures}
+        self.assertEqual([f["detail"].split()[3] for f in failures if f["item"] == "shartifact-vouch"], ["mcp__shartifacts__", "read"])
         self.assertEqual(found, {("gemini", "new_check.py"), ("gemini", "refuse-pattern-kill/run_command"), ("pi", "new-extension"), ("pi", "shartifact-vouch")})
 
     def test_a_check_that_only_one_harness_has_is_missed_when_it_breaks(self):

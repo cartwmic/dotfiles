@@ -610,6 +610,7 @@ TOOLS = {
     "pi": {"shell": ('"bash"',), "read": ('"read"',), "edit": ('"write"', '"edit"'), **server_tools("mcp__{}__{}"), "server": ('"mcp__"',),
            "public-text": tuple(tool for _, tool in SERVER_TOOLS["public-text"])},
 }
+PI_TOOLS = {name for names in TOOLS["pi"].values() for name in names}
 # Names in our matchers for a tool the harness does not have (any more).
 NO_TOOL = {"claude": {"MultiEdit"}, "cursor": {"Edit"}}
 # What a harness lacks today, and why. An entry for something it has fails too, so the list cannot go stale.
@@ -833,7 +834,8 @@ def unnamed(harness, event, group):
                     for name in scripts - known if not {name, f"{action} {name}"} & set(NOT_GUARDS))
         tools = set().union(*(judged(guard, harness) for guard in guards))
         if tools and matcher not in (None, "", "*"):
-            yield from ((in_command(guards[0], command)[0], SHOWN.format(name)) for name in alternatives(matcher) - NO_TOOL.get(harness, set()) - EVERY_SERVER
+            allowed = NO_TOOL.get(harness, set()) | (EVERY_SERVER if any("server" in GUARDS[guard][2] for guard in guards) else set())
+            yield from ((in_command(guards[0], command)[0], SHOWN.format(name)) for name in alternatives(matcher) - allowed
                         if not PLAIN.fullmatch(name) or not any(re.fullmatch(name, tool) for tool in tools))
         yield from ((in_command(guard, command)[0], f"it runs on {matcher} here, and {guard} needs {GUARDS[guard][2]}")
                     for guard in guards if isinstance(GUARDS[guard][2], str) and (matcher or "*") != GUARDS[guard][2])
@@ -911,9 +913,12 @@ def check_hooks(source, home, profile, variants, execute):
                           str(dest), "missing, changed or not executable")
         elif PI_EXTENSIONS in src.parents and src.parent.name in GUARDS:
             code = expected.decode()
-            for name in sorted(set(re.findall(r'"(mcp__[\w-]+?__\w+)"', code)) - set().union(*TOOLS["pi"].values())):
+            ours = (src.parent.name, *(["protected-files"] if src.parent.name == "browse-only" else []))
+            tools = {name.strip('"') for guard in ours for name in judged(guard, "pi")}
+            named = set(re.findall(r"""["'](mcp__[\w-]*)["']""", code)) | {word for word in re.findall(r"""["'](\w+)["']""", code) if f'"{word}"' in PI_TOOLS}
+            for name in sorted(named - tools if tools else ()):
                 yield failure("guard", profile, "pi", src.parent.name, SHOWN.format(name))
-            for guard in (src.parent.name, *(["protected-files"] if src.parent.name == "browse-only" else [])):
+            for guard in ours:
                 table["pi"] |= {guard} if isinstance(GUARDS[guard][2], str) else items(guard, [name for name in judged(guard, "pi") if name in code])
             if pi_switched_off(home, home / dest):
                 yield failure("guard", profile, "pi", src.parent.name, "switched off by the extensions list in Pi's settings")
