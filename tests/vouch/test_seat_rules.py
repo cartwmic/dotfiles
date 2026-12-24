@@ -107,7 +107,7 @@ class SeatRules(unittest.TestCase):
         for words in ("never edits outside its brief", "changes nothing", "gives the source of every number", "names a gap instead of guessing"):
             self.assertIn(words, bullet)
         every_brief = bullet.partition("Every helper brief also says:")[2]  # what every helper is told, so a rule elsewhere in the file does not count
-        for words in ("`op-shim`", "never committed", "`kgate test`", "`prior-art-clone URL -- CMD` with nothing installed in it", "settings of a server or this computer as code in git"):
+        for words in ("`op-shim`", "a repair first shows the reported fault failing", "after two it stops and reports to you", "never committed", "`kgate test`", "`prior-art-clone URL -- CMD` with nothing installed in it", "settings of a server or this computer as code in git"):
             self.assertIn(words, every_brief)
         [pointer] = [line for line in rules("coordinator").splitlines() if line.startswith("- Follow `lead.md` for")]
         self.assertIn("what every helper brief says", pointer)  # the coordinator briefs helpers too
@@ -162,11 +162,11 @@ class SeatRules(unittest.TestCase):
                            "Ask the owner first only if that drops something they approved"))
 
     def test_one_run_on_a_real_case_comes_before_any_review(self):
-        self.need("lead", ("run the change once on a real case, and only then start `change review`", "If nothing real can run before the merge, say why and what is checked after"))
+        self.need("lead", ("run the change once on a real case, and only then start `change review`", "If nothing real can run before the merge, start the review without it and say under \"Proven\" why and what is checked after"))
 
     def test_agents_write_to_each_other_and_the_coordinator_keeps_orders_decisions_and_questions(self):
         self.need("lead", ("Write to the Coordinator only for a decision, when you are stuck, to answer the owner's question, and with the closing report", "goes straight to that agent"))
-        self.need("coordinator", ("Pass on only the owner's orders, decisions and questions", "What one agent has for another they send each other"))
+        self.need("coordinator", ("Pass on the owner's orders, decisions and questions", "Alerts and merge messages from programs you still give to whoever has the subject", "What one agent has for another they send each other"))
 
     def test_a_lead_gives_its_own_thread_to_its_runs(self):
         self.need("lead", ("`notifyThreadId` set to your own thread",))
