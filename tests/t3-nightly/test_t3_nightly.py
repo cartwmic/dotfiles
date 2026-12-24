@@ -481,9 +481,11 @@ esac
         return path.read_text() if path.exists() else ""
 
     def failure(self, why):
-        """Told once on the screen and once to the Coordinator."""
-        for text in (self.left("notices"), self.left("told")):
-            self.assertEqual(text.count("It stopped at work-computer: " + why), 1, text)
+        """Told once on the screen and once to the Coordinator. Forgotten here, for the next night of a test."""
+        for name in ("notices", "told"):
+            text = self.left(name)
+            self.assertEqual((text.count("It stopped at "), text.count("It stopped at work-computer: " + why)), (1, 1), text)
+            (self.home / name).unlink()
 
     def asked(self):
         return [tag for tag, _ in self.t3.asked]
@@ -544,14 +546,17 @@ esac
         self.put(self.copy, "the last good one")
         self.job.ROOM = 10 ** 18
         self.assertEqual(self.job.copy(), {"failed": "not enough room"})
-        whole = self.chats.read_bytes()
-        self.chats.write_bytes(whole[:4096] + b"x" * (len(whole) - 4096) if len(whole) > 4096 else b"x" * 8192)
-        for name in ("-wal", "-shm"):
-            Path(str(self.chats) + name).unlink(missing_ok=True)
+        with contextlib.closing(sqlite3.connect(self.chats)) as database:   # it opens and can be copied, but it is not whole
+            database.executescript("insert into chats values (null); pragma writable_schema = on; update sqlite_master set sql = 'CREATE TABLE chats (text not null)';")
+        for why in ("NULL value in chats.text", "DatabaseError: "):
+            self.assertEqual((self.night()["result"], self.t3.asked), ("failed", []))
+            self.failure("there is no good copy of the chats (" + why)
+            self.assertEqual([(path.name, path.read_text()) for path in self.copy.parent.iterdir()], [("statev2.sqlite", "the last good one")])
+            self.chats.write_bytes(b"x" * 8192)
+        shutil.rmtree(self.copy.parent)
+        self.put(self.copy.parent, "a file in the way")   # the step ends without a word
         self.assertEqual((self.night()["result"], self.t3.asked), ("failed", []))
-        self.failure("there is no good copy of the chats (")
-        self.assertEqual([path.name for path in self.copy.parent.iterdir()], ["statev2.sqlite"])
-        self.assertEqual(self.copy.read_text(), "the last good one")
+        self.failure("there is no good copy of the chats (no answer)")
 
     def test_the_off_file_works_there_too(self):
         self.put(self.home / OFF, "")
