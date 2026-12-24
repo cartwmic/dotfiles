@@ -6,10 +6,9 @@ harness marker is set: WrapperBase.env drops all of them, so the answers are the
 """
 import json
 import os
+import subprocess
 import sys
 import unittest
-from types import SimpleNamespace
-from unittest import mock
 
 from test_gh_wrapper import HARNESS_MARKERS, LIB, ROOT, WrapperBase
 
@@ -147,11 +146,11 @@ class CommandLine(Comments):
         self.passed(self.run_gh("issue", "reopen", "5"), ["issue", "reopen", "5"])
 
     def test_a_note_that_cannot_be_saved_for_the_check_is_refused(self):
-        call = SimpleNamespace(klass="pr close", parsed=([("comment", GOOD)], ["close", "5"]), real="gh")
-        with mock.patch.dict(os.environ, HOME=str(self.home), XDG_STATE_HOME=""), mock.patch.object(K.gh_policy, "read_json", return_value=({"url": "https://github.com/o/r/pull/5"}, None)), \
-                mock.patch.object(K.tempfile, "NamedTemporaryFile", side_effect=OSError(28, "No space left on device")), self.assertRaises(K.Stop) as stopped:
-            K.before(call, "agent-header", AGENT)
-        self.assertIn("public-text-check did not run (OSError)", str(stopped.exception) + str(vars(stopped.exception)))
+        """The wrapper runs as a process that may write no byte to any file, as on a full disk."""
+        done = subprocess.run(["sh", "-c", 'ulimit -f 0; exec "$@"', "sh", str(self.wbin / "gh"), "issue", "reopen", "5", "-c", GOOD], cwd=self.other_cwd, env=self.env(AGENT),
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+        self.refused(done, "public-text-check did not run (FileNotFoundError)")
+        self.assertEqual(done.stdout, "")
 
     def test_the_close_rule_still_decides_first_and_the_header_does_not_open_it(self):
         for text in (BARE, GOOD):
