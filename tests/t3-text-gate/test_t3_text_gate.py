@@ -260,6 +260,9 @@ class Broken(Gate):
                     self.assertIn(reason, refusal)
                 for tool, args in NO_TEXT:
                     self.assertEqual(set(self.call(harness, tool, args, **env)), {None})
+        # Valid JSON as somebody may write it by hand.
+        spaced = '{"name" : "pull_request_respond" , "arguments" : {"body" : "%s"}}' % CLEAN
+        self.assertIn(reason, self.run_hook("antigravity", "call_mcp_tool", {"ServerName": "t3-code", "ToolName": "tool_call", "Arguments": spaced}, **env))
         # A message or a brief that only talks about such a tool, also with a title of its own.
         talk = "Use pull_request_create with the existing body"
         quoted = 'Use pull_request_create with {"body": "Ready for review"} and the "title" field'
