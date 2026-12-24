@@ -555,10 +555,12 @@ class Comparing(World):
 
     def test_an_edit_there_to_a_file_that_is_only_pending_here_is_named(self):
         self.source({"dot_rules": "two\n"})
+        self.move_here()
+        self.source({"dot_rules": "three\n"})
         for home in (self.here, self.there):
             git(home / ".local/share/chezmoi", "pull", "-q", "--ff-only")
-        (self.there / ".rules").write_text("one\n")
-        self.assertEqual(self.compare()[0], 0)   # an older version on both
+        self.assertEqual(((self.here / ".rules").read_text(), self.rules_there()), ("two\n", "one\n"))
+        self.assertEqual(self.compare()[0], 0)   # two older versions, nobody's edit
         (self.there / ".rules").write_text("by hand\n")
         self.assertEqual(self.compare()[1]["different"], ["changed by hand there: ~/.rules"])
 
