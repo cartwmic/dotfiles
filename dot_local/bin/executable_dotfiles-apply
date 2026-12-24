@@ -24,10 +24,13 @@ after a merge, and (in a later change) the container start script. A bare `chezm
      new one. It stops, applying nothing, when anything else is pending that you did not name, and lists it: name it too, or pass
      --whole-commit to take everything pending (the work is then done by `dotfiles-update --no-pull`, which holds back a path edited here and
      lists it). A script you name is run through chezmoi, so chezmoi records its run. With no PATH it takes the whole commit.
-     --leave-pending PATH (repeatable) says a pending path is for a later run of this command, so it does not stop this one and is not applied.
+     --leave-pending PATH (repeatable) says a pending path is for a later run of this command, so it does not stop this one and is not applied; it works with --whole-commit too.
   4. It checks again and exits 1 unless nothing it was asked to apply is still pending.
 
 --dry-run asks the gate and says what it would do, and moves and applies nothing.
+
+After a run that ended well, the agent host is made to take the same commit, by `agent-host-sync follow` in a process of its own: this command does not wait for it and
+does not fail with it (docs/agent-host-sync.md). That command is installed on one computer only.
 
 Open runs. A change to a workflow file (~/.t3/workflows/*.ts, from dot_t3/workflows/ in the source) is refused while a change, merge-gate or vouch run is open
 on this host: running, waiting or paused, read with `t3 workflow list --status STATUS --json` (read only: nothing is started or changed in T3). The check runs
@@ -410,25 +413,27 @@ def apply_paths(named, entries, home, leave=(), guard=None):
     return parents + todo
 
 
-def apply_whole(entries, guard=None):
-    """Everything pending, by `dotfiles-update --no-pull`: it applies what loses nothing, runs the scripts last, and holds back a path edited here. `guard` is
-    called with the pending paths before anything is shown or applied."""
-    if not entries:
+def apply_whole(entries, leave=(), guard=None):
+    """Everything pending but the paths in `leave`, by `dotfiles-update --no-pull`: it applies what loses nothing, runs the scripts last, and holds back a path edited
+    here. `guard` is called with the paths about to be applied, before anything is shown or applied."""
+    todo = [path for _, path in entries if path not in leave]
+    if not todo:
         return []
     if guard:
-        guard([path for _, path in entries])
+        guard(todo)
     print(chezmoi("diff", "--no-pager", "--exclude=scripts", check=False).stdout, end="")
     check_stop_file()
     env = dict(os.environ, DOTFILES_UPDATE_CHEZMOI_ARGS=os.environ.get("DOTFILES_APPLY_CHEZMOI_ARGS", ""))
     try:
-        update = subprocess.run(["dotfiles-update", "--no-pull"], stdin=subprocess.DEVNULL, env=env)
+        kept = [word for _, path in entries if path in leave for word in ("--keep-local", path)]
+        update = subprocess.run(["dotfiles-update", "--no-pull", *kept], stdin=subprocess.DEVNULL, env=env)
     except OSError as error:
         raise Stop("failed", "cannot run dotfiles-update: %s" % error)
     if update.returncode == 3:
         raise Stop("held", "dotfiles-update held paths back (above): decide each with `dotfiles-update --take-source PATH` or `--keep-local PATH`, then run this again.")
     if update.returncode != 0:
         raise Stop("failed", "dotfiles-update exited %d (above)" % update.returncode)
-    return [path for _, path in entries]
+    return todo
 
 
 def apply(args, record, home, source, argv):
@@ -462,7 +467,7 @@ def apply(args, record, home, source, argv):
         if not checked and workflow_paths_from_pending(dests, home):
             check_open_runs(args.allow_open_run, argv, record)
 
-    applied = apply_whole(entries, guard) if record["whole"] else apply_paths(named, entries, home, leave, guard)
+    applied = apply_whole(entries, leave, guard) if record["whole"] else apply_paths(named, entries, home, leave, guard)
     record["paths"] = [path.replace(home, "~", 1) if path.startswith(home + os.sep) else path for path in applied]
     said = []
     if not record["whole"]:
@@ -475,12 +480,24 @@ def apply(args, record, home, source, argv):
         record["outcome"] = "nothing-to-do"
         print("dotfiles-apply: " + ("no file to apply, and a script ran (see above)" if said else "nothing to do") + ": tested commit %s (%s) is in place and everything asked for is already current" % (commit[:12], run))
         return 0
-    left = [path for _, path in pending() if record["whole"] or path in applied]
+    left = [path for _, path in pending() if path in applied or (record["whole"] and path not in leave)]
     if left:
         raise Stop("still-pending", "still pending after the apply:\n  %s" % "\n  ".join(left))
     record["outcome"] = "applied"
     print("dotfiles-apply: applied %d path(s) from tested commit %s (%s)" % (len(applied), commit[:12], run))
     return 0
+
+
+def follow_agent_host(commit):
+    """Start `agent-host-sync follow COMMIT` as a unit of its own: this command may run inside an agent's session, whose processes end with it. The unit is not waited for."""
+    follower = os.path.expanduser("~/.local/bin/agent-host-sync")
+    if not os.path.exists(follower):   # every computer but the one the agent host follows (.chezmoiignore)
+        return
+    try:
+        subprocess.Popen(["systemd-run", "--user", "--quiet", "--collect", "--setenv=PATH", follower, "follow", commit], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError as error:
+        print("dotfiles-apply: the agent host was not told about this commit: %s" % error)
 
 
 def is_personal():
@@ -565,8 +582,6 @@ def main(argv):
         record.update(requested=args.paths, left=args.leave_pending, whole=args.whole_commit or not args.paths, dry_run=args.dry_run)
         if args.contains and not SHA.fullmatch(args.contains):
             raise Usage("--contains takes a commit sha of 7 to 40 hex digits")
-        if args.leave_pending and record["whole"]:
-            raise Usage("--leave-pending goes with named paths; a whole-commit run takes everything pending")
         if any(not run_id.strip() for run_id in args.allow_open_run):
             raise Usage("--allow-open-run takes a run id, not an empty value")
         args.allow_open_run = [run_id.strip() for run_id in args.allow_open_run]
@@ -591,6 +606,8 @@ def main(argv):
     for key in ("curated_used", "curated_refused_pr"):
         record.pop(key, None)
     write_record(record)
+    if code == 0 and not record["dry_run"]:
+        follow_agent_host(record["commit"])
     return code
 
 

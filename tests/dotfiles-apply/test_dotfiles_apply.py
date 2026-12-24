@@ -459,10 +459,20 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
         self.assertEqual((self.log()[-1]["outcome"], self.log()[-1]["exit"]), ("usage", 2))
         self.assertEqual(self.gate_calls(), [])
 
-    def test_leave_pending_with_the_whole_commit_is_wrong_usage(self):
-        r = self.apply("--whole-commit", "--leave-pending", "~/x")
-        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
-        self.assertEqual(self.log()[-1]["outcome"], "usage")
+    def test_a_whole_commit_without_a_path_left_for_a_later_run(self):
+        self.write("dot_a", "two\n")
+        self.write("dot_b", "two\n")
+        self.write("run_onchange_after_10_mark.sh", "#!/bin/sh\necho ran >> \"$HOME/script-ran\"\n# v2\n")
+        change = self.commit("change")
+        self.set_green(change)
+        r = self.apply("--contains", change, "--whole-commit", "--leave-pending", "~/.b")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual((self.read(".a"), self.read(".b"), self.read("script-ran")), ("two\n", "one\n", "ran\n"))
+        self.assertEqual((self.log()[-1]["outcome"], self.log()[-1]["left"]), ("applied", ["~/.b"]))
+        r = self.apply("--contains", change, "--whole-commit", "--leave-pending", "~/.b")   # only the left path is pending
+        self.assertEqual((r.returncode, self.read(".b")), (0, "one\n"), r.stdout + r.stderr)
+        r = self.apply("--contains", change, "--whole-commit")
+        self.assertEqual((r.returncode, self.read(".b")), (0, "two\n"), r.stdout + r.stderr)
 
     def test_a_gate_that_could_not_read_main_is_gate_error_and_not_untested(self):
         self.install("ci-main-status", "#!/bin/sh\necho 'dotfiles: ERROR  cannot read main: rate limited'\nexit 1\n")

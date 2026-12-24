@@ -1,0 +1,501 @@
+"""agent-host-sync: the agent host follows this computer, and the comparison names what differs (docs/agent-host-sync.md).
+
+The real commands on both sides (dotfiles-apply, dotfiles-update, agent-host-sync, chezmoi, git, flock), with two scratch homes: `here` and `there`. Stand-ins only for what is
+outside: `ssh` runs the command it was given with the other home instead of on the cluster, `systemd-run` starts a detached process, and the gate, `gh` and T3's files are canned.
+
+    python3 -m unittest discover -s tests/agent-host-sync -v
+"""
+import fcntl
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests/support"))
+import source_slice  # noqa: E402
+import source_tree  # noqa: E402
+from work_data import WORK_DATA  # noqa: E402
+
+BIN = ROOT / "dot_local/bin"
+SYNC = Path(os.environ.get("AGENT_HOST_SYNC_SCRIPT") or BIN / "executable_agent-host-sync")   # a red control runs these tests against another copy
+APPLY = Path(os.environ.get("DOTFILES_APPLY_SCRIPT") or BIN / "executable_dotfiles-apply")
+SECRET = "cpa_not-a-real-key"
+FILES = {".local/bin/agent-host-sync", ".config/agent-harness/agent-host-follow"}
+GIT = {"GIT_AUTHOR_NAME": "agent-host-sync tests", "GIT_AUTHOR_EMAIL": "agent-host-sync-tests@localhost", "GIT_COMMITTER_NAME": "agent-host-sync tests",
+       "GIT_COMMITTER_EMAIL": "agent-host-sync-tests@localhost", "GIT_CONFIG_NOSYSTEM": "1"}
+
+STUBS = {
+    "ci-main-status": '#!/bin/sh\necho "dotfiles: GREEN  run 777 passed on x, which contains x; commit $(git -C "$WORLD/remote.git" rev-parse main)"\n',
+    "dotfiles-apply": '#!/bin/sh\nexec python3 "%s" "$@"\n' % APPLY,
+    "dotfiles-update": '#!/bin/sh\nexec python3 "%s" "$@"\n' % (BIN / "executable_dotfiles-update"),
+    "gh": '#!/bin/sh\n[ -e "$HOME/no-gh" ] && exit 1\necho %s\n' % SECRET,
+    "t3": '#!/bin/sh\n[ "$1 $2 $4" = "thread send -" ] || exit 2\n[ -e "$HOME/no-t3" ] && exit 1\n{ echo "to $3"; cat; echo; } >> "$WORLD/messages"\n',
+    # after its own flags come the command and its arguments, as systemd-run takes them
+    "systemd-run": '#!/bin/sh\nwhile [ "${1#--}" != "$1" ]; do shift; done\nsetsid "$@" &\n',
+    # MODE (a file): "down" = no answer, "broken" = the connection ends after the start, "late" = the time limit there, "wait" = hold until the file `go` exists
+    "ssh": '''#!/bin/sh
+for last in "$@"; do :; done
+echo "$last" >> "$WORLD/ssh.log"
+case "$(cat "$WORLD/mode" 2>/dev/null)" in
+  down) exit 255 ;;
+  broken) echo started; exit 255 ;;
+  late) echo started; exit 124 ;;
+  wait) while [ ! -e "$WORLD/go" ]; do sleep 0.05; done ;;
+esac
+HOME="$WORLD/there"; export HOME
+cd "$HOME" || exit 1
+eval "exec ${last##* -- }"
+''',
+}
+# The dotfiles' script for T3's settings: the window is part of the program's entry, idleCompaction is not.
+SETTINGS_SCRIPT = """#!/usr/bin/env python3
+import json, sys
+s = json.load(sys.stdin)
+s["providerInstances"]["claudeAgent"]["config"] = {"autoCompactWindow": "%s"}
+s["idleCompaction"] = "%s"
+print(json.dumps(s, indent=2))
+"""
+
+
+def git(folder, *args, **env):
+    return subprocess.run(["git", "-C", str(folder), *args], capture_output=True, text=True, check=True, env={**os.environ, **GIT, **env}).stdout.strip()
+
+
+def dump(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(value, indent=2) + "\n")
+
+
+@unittest.skipUnless(shutil.which("chezmoi") and shutil.which("git"), "chezmoi and git needed")
+class World(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.root = Path(tempfile.mkdtemp(prefix="agent-host-sync-"))
+        cls.w = cls.root / "world"
+        cls.w.mkdir()
+        cls.env = {k: v for k, v in os.environ.items() if not k.startswith(("XDG_", "T3CODE", "CODEX", "CLAUDE", "OP_"))}
+        cls.env.update(GIT, HOME=str(cls.w / "here"), WORLD=str(cls.w), PATH="%s:%s" % (cls.w / "bin", os.environ["PATH"]), AGENT_HOST_SYNC_PROC=str(cls.w / "proc"))
+        (cls.w / "bin").mkdir()
+        (cls.w / "proc").mkdir()
+        for name, text in STUBS.items():
+            (cls.w / "bin" / name).write_text(text)
+            (cls.w / "bin" / name).chmod(0o755)
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(cls.w / "remote.git")], check=True)
+        subprocess.run(["git", "clone", "-q", str(cls.w / "remote.git"), str(cls.w / "author")], check=True, capture_output=True)
+        cls.source({"dot_rules": "one\n", "dot_t3/private_userdata/modify_private_settings.json": SETTINGS_SCRIPT % ("500000", "off"),
+                    "run_onchange_after_10_mark.sh": '#!/bin/sh\necho ran >> "$HOME/script-ran"\n# one\n'})
+        for name in ("here", "there"):
+            cls.make_home(cls.w / name)
+        here = cls.w / "here"
+        (here / ".local/bin").mkdir(parents=True)
+        (here / ".local/bin/agent-host-sync").write_text(SYNC.read_text())
+        (here / ".local/bin/agent-host-sync").chmod(0o755)
+        (here / ".config/kgate").mkdir(parents=True)
+        (here / ".config/kgate/host").write_text("# hosts\nuser@control-plane\n")
+        (here / ".config/agent-harness/agent-host-follow").write_text("on\n")
+        (here / ".local/share/agent-harness/hooks").mkdir(parents=True)
+        shutil.copy(ROOT / "dot_local/share/agent-harness/hooks/check_files_watch.py", here / ".local/share/agent-harness/hooks/check_files_watch.py")
+        (here / ".local/state/agent-ops").mkdir(parents=True, exist_ok=True)
+        (here / ".local/state/agent-ops/coordinator-thread-id").write_text("the-coordinator\n")
+        shutil.copytree(cls.w, cls.root / "saved", symlinks=True)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.root, ignore_errors=True)
+
+    @classmethod
+    def source(cls, files):
+        """Commit these source files on main; returns the commit."""
+        for name, text in files.items():
+            path = cls.w / "author" / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        git(cls.w / "author", "add", "-A")
+        git(cls.w / "author", "commit", "-qm", "change")
+        git(cls.w / "author", "push", "-q", "origin", "HEAD:main")
+        return git(cls.w / "author", "rev-parse", "HEAD")
+
+    @classmethod
+    def make_home(cls, home):
+        dump(home / ".t3/userdata/settings.json", {"providerInstances": {"claudeAgent": {"driver": "claudeAgent"}, "codex": {"driver": "codex"}},
+                                                   "usageLimitSources": {"hub": {"managementKey": SECRET}}, "theme": home.name})
+        dump(home / ".t3/runtime/service-state.json", {"activeVersion": "1.0", "update": {"status": "committed"}})
+        for name in ("claudeAgent", "codex"):
+            dump(home / ".t3/caches" / (name + ".json"), {"status": "ready", "version": "1"})
+        dump(home / ".config/agent-harness/seat-models.json", {"lead": {"instanceId": "claudeAgent"}, "reviewers": [{"instanceId": "codex"}]})
+        dump(home / ".claude/settings.json", {"apiKeyHelper": "echo " + SECRET})
+        dump(home / ".claude.json", {"mcpServers": {"context7": {"token": SECRET}}})
+        (home / ".claude/skills/council").mkdir(parents=True)
+        (home / ".t3/workflows").mkdir()
+        (home / ".t3/workflows/land.ts").write_text("land\n")
+        (home / ".config/agent-harness/op-service-token").write_text(SECRET)
+        for name in ("agent-kit", "cartwmic-homelab-v2", "coordinator", "dotfiles", "loop-engine"):
+            subprocess.run(["git", "init", "-q", str(home / "git" / name)], check=True)
+            git(home / "git" / name, "remote", "add", "origin", "https://github.com/owner/%s.git" % name)
+        source = home / ".local/share/chezmoi"
+        subprocess.run(["git", "clone", "-q", str(cls.w / "remote.git"), str(source)], check=True, capture_output=True)
+        dump(home / ".config/chezmoi/chezmoi.json", {"data": {"profile": "personal"}})
+        subprocess.run(["chezmoi", "--no-tty", "apply", "--force"], check=True, capture_output=True, env={**cls.env, "HOME": str(home)}, stdin=subprocess.DEVNULL)
+
+    def setUp(self):
+        self.fresh_world()
+
+    def fresh_world(self):
+        shutil.rmtree(self.w)
+        shutil.copytree(self.root / "saved", self.w, symlinks=True)
+        self.here, self.there = self.w / "here", self.w / "there"
+
+    def tearDown(self):
+        (self.w / "go").touch()   # nothing a failed test left behind waits for ever
+
+    def run_here(self, *command, **env):
+        return subprocess.run([str(word) for word in command], stdin=subprocess.DEVNULL, capture_output=True, text=True, env={**self.env, **env}, timeout=90)
+
+    def apply(self, *args):
+        return self.run_here("dotfiles-apply", *args)
+
+    def follow(self):
+        self.run_here(sys.executable, SYNC, "follow", self.head(self.here))
+        return self.log()[-1]
+
+    def compare(self, *more):
+        done = self.run_here(sys.executable, SYNC, "compare", *more)
+        self.assertEqual(len(done.stdout.splitlines()), 1, done.stdout + done.stderr)
+        self.assertNotIn(SECRET, done.stdout + done.stderr)
+        return done.returncode, json.loads(done.stdout)
+
+    def log(self, count=0):
+        """The log's rows; with a count, wait for that many."""
+        path, until = self.here / ".local/state/agent-ops/agent-host-sync.jsonl", time.time() + 60
+        while True:
+            rows = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+            if len(rows) >= count:
+                self.assertNotIn(SECRET, json.dumps(rows))
+                return rows
+            self.assertLess(time.time(), until, "the log never got its row")
+            time.sleep(0.05)
+
+    def head(self, home):
+        return git(home / ".local/share/chezmoi", "rev-parse", "HEAD")
+
+    def settings(self, home, **change):
+        path = home / ".t3/userdata/settings.json"
+        value = {**json.loads(path.read_text()), **change}
+        if change:
+            dump(path, value)
+        return value
+
+    def move_here(self, minutes_ago=0):
+        """This computer took the newest commit that long ago."""
+        moved = self.run_here("git", "-C", self.here / ".local/share/chezmoi", "pull", "-q", "--ff-only", GIT_COMMITTER_DATE="@%d +0000" % (time.time() - 60 * minutes_ago))
+        self.assertEqual(moved.returncode, 0, moved.stderr)
+        applied = self.run_here("chezmoi", "--no-tty", "apply", "--force")
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+
+    def chat(self, program="claude"):
+        (self.w / "proc/77").mkdir()
+        (self.w / "proc/77/cmdline").write_bytes(b"/opt/%s\0--flag\0" % program.encode())
+
+    def rules_there(self):
+        return (self.there / ".rules").read_text()
+
+    def ssh_calls(self):
+        path = self.w / "ssh.log"
+        return path.read_text().splitlines() if path.exists() else []
+
+
+class Following(World):
+    def test_an_apply_here_brings_the_commit_and_the_five_settings_there(self):
+        chosen = {"defaultModelSelection": {"instanceId": "claudeAgent", "model": "m"}, "sidebarAutoSettleAfterDays": 5, "sidebarAutoSettleOnMerge": False, "backgroundCompactionEnabled": False}
+        self.settings(self.here, **chosen)
+        self.settings(self.there, autoResumeLimitedThreads=True, sidebarAutoSettleAfterDays=9)   # the first is not set here: T3's default
+        change = self.source({"dot_rules": "two\n", "run_onchange_after_10_mark.sh": '#!/bin/sh\necho ran >> "$HOME/script-ran"\n# two\n'})
+        done = self.apply("--contains", change, "--whole-commit")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        row = self.log(1)[0]
+        self.assertEqual((row["action"], row["commit"], row["outcome"], row["reason"], row["minutes_behind"], row["waiting"]), ("follow", change, "followed", None, 0, []))
+        self.assertIn("seconds", row)
+        self.assertEqual((self.rules_there(), self.head(self.there), (self.there / "script-ran").read_text()), ("two\n", change, "ran\nran\n"))
+        after = self.settings(self.there)
+        self.assertEqual({key: after[key] for key in chosen}, chosen)
+        self.assertNotIn("autoResumeLimitedThreads", after)
+        self.assertEqual((after["theme"], after["usageLimitSources"]["hub"]["managementKey"]), ("there", SECRET))   # no other key is touched
+        self.assertEqual((self.there / ".t3/userdata/settings.json").stat().st_mode & 0o777, 0o600)
+        self.assertRegex(self.ssh_calls()[0], r" -- timeout 900 python3 -I - there-apply %s " % change)   # the time limit is inside
+
+    def test_an_apply_by_path_does_too_and_a_dry_run_or_a_refused_one_does_not(self):
+        change = self.source({"dot_rules": "two\n"})
+        self.assertEqual(self.apply("--dry-run").returncode, 0)
+        self.assertEqual(self.apply("--contains", change, "--nonsense").returncode, 2)
+        self.assertEqual(self.apply("--contains", change, "~/.rules").returncode, 0)
+        self.assertEqual([row["commit"] for row in self.log(1)], [change])
+        self.assertEqual(self.rules_there(), "two\n")
+
+    def test_the_apply_here_waits_for_nothing_and_the_lock_is_held_until_the_apply_there_ended(self):
+        (self.w / "mode").write_text("wait")
+        done = self.apply("--contains", self.source({"dot_rules": "two\n"}), "--whole-commit")   # it ends while the agent host still hangs
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        until = time.time() + 60
+        while not self.ssh_calls():
+            self.assertLess(time.time(), until, "the agent host was never asked")
+            time.sleep(0.05)
+        self.assertEqual(self.log(), [])
+        with open(self.here / ".local/state/agent-ops/t3-nightly.lock", "a") as lock:
+            with self.assertRaises(BlockingIOError):
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            (self.w / "go").touch()
+            self.log(1)
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)   # free again
+
+    def test_an_agent_host_that_cannot_be_reached_is_skipped_and_catches_up_the_next_time(self):
+        (self.w / "mode").write_text("down")
+        done = self.apply("--contains", self.source({"dot_rules": "two\n"}), "--whole-commit")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual((self.log(1)[0]["outcome"], self.log()[0]["reason"]), ("skipped", "the agent host cannot be reached"))
+        self.assertEqual(self.rules_there(), "one\n")
+        (self.w / "mode").unlink()
+        self.apply("--contains", self.source({"dot_other": "new\n"}), "--whole-commit")
+        self.assertEqual(self.log(2)[1]["outcome"], "followed")
+        self.assertEqual((self.rules_there(), (self.there / ".other").read_text()), ("two\n", "new\n"))
+
+    def test_minutes_behind_count_from_the_first_commit_the_agent_host_missed(self):
+        self.source({"dot_rules": "two\n"})
+        self.move_here(minutes_ago=130)
+        self.source({"dot_rules": "three\n"})
+        self.move_here(minutes_ago=5)
+        self.assertEqual(self.follow()["minutes_behind"], 130)
+
+    def test_nothing_is_done_while_the_lock_is_taken(self):
+        self.source({"dot_rules": "two\n"})
+        self.move_here()
+        (self.here / ".local/state/agent-ops").mkdir(parents=True, exist_ok=True)
+        with open(self.here / ".local/state/agent-ops/t3-nightly.lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            row = self.follow()
+        self.assertEqual((row["outcome"], row["reason"], self.ssh_calls()), ("skipped", "a T3 update or another run has the lock", []))
+
+    def test_nothing_is_done_while_t3_updates_there_or_when_that_cannot_be_read(self):
+        self.source({"dot_rules": "two\n"})
+        self.move_here()
+        state, unreadable = self.there / ".t3/runtime/service-state.json", "the state of T3's update cannot be read"
+        for text, reason in ((json.dumps({"update": {"status": "pending"}}), "T3 updates itself there"), ("{", unreadable), (json.dumps({"update": {"status": "a new word"}}), unreadable), (None, unreadable)):
+            with self.subTest(text):
+                state.write_text(text) if text else state.unlink()
+                row = self.follow()
+                self.assertEqual((row["outcome"], row["reason"], self.rules_there()), ("skipped", reason, "one\n"))
+        dump(state, {"activeVersion": "1.0"})   # no update at all
+        self.assertEqual(self.follow()["outcome"], "followed")
+
+    def test_a_change_that_would_end_a_running_chat_waits_and_the_next_run_takes_it(self):
+        self.source({"dot_rules": "two\n", "dot_t3/private_userdata/modify_private_settings.json": SETTINGS_SCRIPT % ("300000", "on")})
+        self.move_here()
+        self.settings(self.here, sidebarAutoSettleAfterDays=5)
+        self.chat()
+        row = self.follow()
+        self.assertEqual((row["outcome"], row["waiting"]), ("followed", ["~/.t3/userdata/settings.json"]))
+        after = self.settings(self.there)
+        self.assertEqual((after["providerInstances"]["claudeAgent"]["config"], after["idleCompaction"], after["sidebarAutoSettleAfterDays"]), ({"autoCompactWindow": "500000"}, "off", 5))
+        self.assertEqual(self.rules_there(), "two\n")   # everything else went through
+        shutil.rmtree(self.w / "proc/77")
+        self.assertEqual(self.follow()["waiting"], [])
+        self.assertEqual(self.settings(self.there)["providerInstances"]["claudeAgent"]["config"], {"autoCompactWindow": "300000"})
+
+    def test_a_chat_of_another_program_holds_nothing_back_and_a_waiting_change_is_named_by_the_comparison(self):
+        self.source({"dot_t3/private_userdata/modify_private_settings.json": SETTINGS_SCRIPT % ("300000", "on")})
+        self.move_here()
+        self.chat("claude")
+        self.follow()
+        code, row = self.compare()
+        self.assertEqual(code, 1)
+        self.assertIn("waits for a chat there to end: ~/.t3/userdata/settings.json", row["different"])
+        self.assertNotIn("changed there: ~/.t3/userdata/settings.json", row["different"])
+        shutil.rmtree(self.w / "proc/77")
+        self.chat("codex")   # the change is to claudeAgent
+        self.assertEqual(self.follow()["waiting"], [])
+        self.assertEqual(self.compare()[0], 0)
+
+    def test_a_running_chat_does_not_hold_back_a_settings_change_that_leaves_its_program_alone(self):
+        self.source({"dot_t3/private_userdata/modify_private_settings.json": SETTINGS_SCRIPT % ("500000", "on")})
+        self.move_here()
+        self.chat()
+        self.assertEqual(self.follow()["waiting"], [])
+        self.assertEqual(self.settings(self.there)["idleCompaction"], "on")
+
+    def test_the_switch_turns_it_off(self):
+        (self.here / ".config/agent-harness/agent-host-follow").write_text("off\n")
+        self.apply("--contains", self.source({"dot_rules": "two\n"}), "--whole-commit")
+        self.assertEqual((self.log(1)[0]["outcome"], self.log()[0]["reason"], self.ssh_calls()), ("skipped", "following is switched off", []))
+
+    def test_a_commit_that_came_while_it_was_at_work_is_taken_too(self):
+        first = self.source({"dot_rules": "two\n"})
+        self.move_here()
+        second = self.source({"dot_rules": "three\n"})
+        self.move_here()
+        self.run_here(sys.executable, SYNC, "follow", first)
+        self.assertEqual([row["commit"] for row in self.log()], [first, second])
+
+    def test_a_file_edited_there_is_kept_and_the_run_is_a_failure(self):
+        self.source({"dot_rules": "two\n"})
+        self.move_here()
+        (self.there / ".rules").write_text("edited by hand\n")
+        row = self.follow()
+        self.assertEqual((row["outcome"], row["reason"]), ("failed", "dotfiles-apply there: held"))
+        self.assertEqual(self.rules_there(), "edited by hand\n")
+
+    def test_the_time_limit_there_and_a_broken_connection_are_failures(self):
+        (self.w / "mode").write_text("late")
+        row = self.follow()
+        self.assertEqual((row["outcome"], row["reason"]), ("failed", "it did not end within 15 minutes"))
+        (self.w / "mode").write_text("broken")
+        short = self.w / "short-limit"   # the lock stays taken until the limit there has passed: 2 seconds in this copy
+        short.write_text(SYNC.read_text().replace("FOLLOW_LIMIT = 900", "FOLLOW_LIMIT = 2"))
+        self.run_here(sys.executable, short, "follow", self.head(self.here))
+        row = self.log()[-1]
+        self.assertEqual((row["outcome"], row["reason"]), ("failed", "the connection broke"))
+        self.assertGreaterEqual(row["seconds"], 2)
+
+    def test_a_program_at_work_is_seen_in_the_real_process_list(self):
+        chat = subprocess.Popen(["claude", "60"], executable=shutil.which("sleep"))
+        try:
+            code = "import importlib.machinery as m, types; s = types.ModuleType('s'); m.SourceFileLoader('s', %r).exec_module(s); print(s.chat_runs(['claudeAgent']), s.chat_runs(['a new driver']))" % str(SYNC)
+            done = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True, env={k: v for k, v in self.env.items() if k != "AGENT_HOST_SYNC_PROC"}, timeout=30)
+        finally:
+            chat.kill()
+            chat.wait()
+        self.assertEqual(done.stdout.strip(), "True True", done.stderr)
+
+
+class Comparing(World):
+    def test_two_equal_computers(self):
+        code, row = self.compare()
+        self.assertEqual((code, row["equal"], row["different"], row["minutes_behind"]), (0, True, [], 0))
+        self.assertEqual(row["versions"]["there"], {"t3": "1.0", "claudeAgent": "1", "codex": "1"})
+        self.assertEqual(self.log(1)[-1]["action"], "compare")
+
+    def test_every_planted_difference_is_named(self):
+        self.settings(self.there, sidebarAutoSettleOnMerge=True, workflowsEnabled=False)
+        dump(self.there / ".t3/caches/codex.json", {"status": "error", "version": None})
+        dump(self.there / ".claude.json", {"mcpServers": {}})
+        shutil.rmtree(self.there / ".claude/skills/council")
+        (self.there / ".t3/workflows/land.ts").write_text("changed\n")
+        shutil.rmtree(self.there / "git/coordinator")
+        (self.there / "no-gh").touch()
+        dump(self.there / ".claude/settings.json", {})
+        (self.there / ".config/agent-harness/op-service-token").unlink()
+        (self.there / ".rules").write_text("by hand\n")
+        (self.there / ".local/share/chezmoi/docs-draft").touch()
+        code, row = self.compare()
+        self.assertEqual((code, row["equal"]), (1, False))
+        self.assertEqual(set(row["different"]) - {"changed there: ~/docs-draft"}, {
+            "setting sidebarAutoSettleOnMerge", "setting workflowsEnabled", "agent program codex", "tool server context7", "skill council", "workflow land.ts", "project coordinator",
+            "login GitHub", "login model hub", "login 1Password", "changed there: ~/.rules", "checkout there has changes"})
+
+    def test_a_program_entry_that_differs_is_named(self):
+        self.settings(self.there, providerInstances={"claudeAgent": {"driver": "claudeAgent", "config": {"autoCompactWindow": "1"}}, "codex": {"driver": "codex"}})
+        self.assertIn("setting providerInstances.claudeAgent", self.compare()[1]["different"])
+
+    def test_versions_and_what_needs_a_screen_never_count(self):
+        dump(self.there / ".t3/runtime/service-state.json", {"activeVersion": "2.0"})
+        (self.here / ".claude/skills/using-browse").mkdir()
+        dump(self.here / ".claude.json", {"mcpServers": {"context7": {}, "browse": {}}})
+        self.assertEqual(self.compare()[0], 0)
+
+    def test_a_commit_behind_counts_only_after_an_hour_and_so_does_what_follows_from_it(self):
+        for minutes, code, different in ((20, 0, []), (90, 1, ["commit", "workflow land.ts"])):
+            with self.subTest(minutes):
+                self.fresh_world()
+                self.source({"dot_rules": "two\n"})
+                self.move_here(minutes_ago=minutes)
+                (self.here / ".t3/workflows/land.ts").write_text("newer\n")
+                exit_code, row = self.compare()
+                self.assertEqual((exit_code, row["minutes_behind"], row["different"]), (code, minutes, different))
+
+    def test_what_cannot_be_read_is_2(self):
+        for mode, error in (("down", "the agent host cannot be reached"), ("late", "it did not end within 0 minutes")):
+            (self.w / "mode").write_text(mode)
+            code, row = self.compare()
+            self.assertEqual((code, row["equal"], row["error"]), (2, None, error))
+        (self.w / "mode").unlink()
+        (self.there / ".t3/userdata/settings.json").write_text(SECRET)
+        code, row = self.compare()
+        self.assertEqual((code, row["error"]), (2, "the step there failed: JSONDecodeError"))
+
+    def test_the_nightly_run_sends_one_message_when_they_differ_or_cannot_be_read_and_none_when_equal(self):
+        messages = self.w / "messages"
+        self.assertEqual(self.compare("--tell")[0], 0)
+        self.assertFalse(messages.exists())
+        self.settings(self.there, sidebarAutoSettleOnMerge=True, workflowsEnabled=False)
+        self.assertEqual(self.compare()[0], 1)   # by hand: no message
+        self.assertFalse(messages.exists())
+        code, row = self.compare("--tell")
+        self.assertEqual((code, row["not_told"]), (1, None))
+        said = messages.read_text()
+        self.assertEqual(said.count("to the-coordinator"), 1)
+        self.assertIn("these differ: setting sidebarAutoSettleOnMerge, setting workflowsEnabled.", said)
+        (self.w / "mode").write_text("down")
+        self.assertEqual(self.compare("--tell")[0], 2)
+        self.assertIn("could not compare them: the agent host cannot be reached.", messages.read_text())
+        self.assertNotIn(SECRET, messages.read_text())
+        (self.here / "no-t3").touch()
+        code, row = self.compare("--tell")   # a message that was not sent is in the log, and the job still fails
+        self.assertEqual((code, bool(row["not_told"])), (2, True))
+
+    def test_it_has_its_own_time_limit(self):
+        (self.w / "mode").write_text("wait")
+        short = self.w / "short-limit"
+        short.write_text(SYNC.read_text().replace("COMPARE_LIMIT = 60", "COMPARE_LIMIT = 1"))
+        done = self.run_here(sys.executable, short, "compare")
+        self.assertEqual((done.returncode, json.loads(done.stdout)["error"]), (2, "TimeoutError"))
+
+
+@unittest.skipUnless(shutil.which("chezmoi"), "chezmoi needed")
+class Rendered(unittest.TestCase):
+    """What the dotfiles install where: the real templates with the real chezmoi."""
+    def render(self, name, data, os_name="linux", hostname="omarchy"):
+        text = (ROOT / name).read_text()
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            home.mkdir()
+            (Path(tmp) / "c.yaml").write_text(json.dumps({"data": data}))
+            return subprocess.run(["chezmoi", "--source", str(source_slice.source_for(text)), "--config", str(Path(tmp) / "c.yaml"), "--config-format", "yaml", "--destination", str(home),
+                                   "execute-template", "--override-data", json.dumps({"chezmoi": {"os": os_name, "hostname": hostname}})], input=text, capture_output=True, text=True,
+                                  env=source_tree.chezmoi_env(home), timeout=120)
+
+    def test_only_this_computer_has_the_command_so_no_other_one_can_start_it(self):
+        mine = self.render(".chezmoiignore", {"profile": "personal"})
+        self.assertEqual((mine.returncode, FILES & set(mine.stdout.splitlines())), (0, set()), mine.stderr)
+        for name, args in {"a Mac": ({"profile": "personal"}, "darwin", "mac"), "another Linux computer": ({"profile": "personal"}, "linux", "other"),
+                           "the agent host": ({"profile": "personal", "container": {"enabled": True}}, "linux", "omarchy"),
+                           "the work profile": ({"profile": "axon-work-computer", **WORK_DATA}, "darwin", "omarchy")}.items():
+            with self.subTest(name):
+                self.assertLessEqual(FILES, set(self.render(".chezmoiignore", *args).stdout.splitlines()))
+
+    def test_the_switch_file_says_on_or_off_and_a_typo_applies_nothing(self):
+        name = "dot_config/private_agent-harness/agent-host-follow.tmpl"
+        self.assertEqual([self.render(name, {"profile": "personal", "agentHostSync": {"follow": value}}).stdout for value in (True, False)], ["on\n", "off\n"])
+        self.assertNotEqual(self.render(name, {"profile": "personal", "agentHostSync": {"follow": "yes"}}).returncode, 0)
+
+    def test_the_nightly_check_compares_only_while_following_is_on_and_a_failure_of_either_step_fails_it(self):
+        name = "dot_config/systemd/user/main-audit.service.tmpl"
+        start = {on: [line for line in self.render(name, {"profile": "personal", "agentHostSync": {"follow": on}}).stdout.splitlines() if line.startswith("ExecStart=")] for on in (True, False)}
+        self.assertEqual((len(start[True]), len(start[False])), (1, 1))
+        self.assertNotIn("agent-host-sync", start[False][0])
+        script = start[True][0].removeprefix("ExecStart=/bin/sh -c '").removesuffix("'")
+        for drift, differs, expected in ((0, 0, 0), (1, 0, 1), (0, 2, 2), (1, 2, 2)):
+            with self.subTest((drift, differs)), tempfile.TemporaryDirectory() as tmp:
+                for path, code in ((".local/share/chezmoi/scripts/main-audit.py", "import sys\nsys.exit(%d)\n" % drift), (".local/bin/agent-host-sync", "#!/bin/sh\ntouch \"$HOME/compared\"\nexit %d\n" % differs)):
+                    (Path(tmp) / path).parent.mkdir(parents=True)
+                    (Path(tmp) / path).write_text(code)
+                    (Path(tmp) / path).chmod(0o755)
+                self.assertEqual(subprocess.run(["/bin/sh", "-c", script], env={**os.environ, "HOME": tmp}, timeout=30).returncode, expected)
+                self.assertTrue((Path(tmp) / "compared").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

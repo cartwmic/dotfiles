@@ -408,6 +408,12 @@ Library/LaunchAgents/local.heavy-gate-watchdog.plist
 95_plane_shared.sh
 {{- end }}
 
+{{- if not (includeTemplate "plane_shared" . | fromJson).host }}
+# agent-host-sync (docs/agent-host-sync.md): makes the agent host follow this computer. Only on omarchy, like the shared Plane copy above: not on a Mac, the work profile or the agent host itself.
+.local/bin/agent-host-sync
+.config/agent-harness/agent-host-follow
+{{- end }}
+
 {{- /* main-audit on/off (the same logic is in run_onchange_after_97_main_audit_systemd.sh.tmpl; keep the two in step). chezmoi data mainAudit.enabled is "true" or "false". Default: true on the personal profile on Linux, false elsewhere.
 Personal Linux is the only place the timer can run, so `true` anywhere else fails the render, and any other value fails too, so a typo applies nothing. It reads this host's own home, not agentHost.disableTimers. */ -}}
 {{- $mainAuditDefault := and (eq (printf "%v" (dig "profile" "" .)) "personal") (eq .chezmoi.os "linux") -}}
