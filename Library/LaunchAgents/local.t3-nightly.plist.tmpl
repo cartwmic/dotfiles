@@ -1,0 +1,26 @@
+{{- $home := .chezmoi.homeDir | html -}}
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- t3-nightly on the work computer (docs/t3-nightly.md, "The work computer"): T3 there updates itself, once a night. No model. Work profile on macOS only (docs/profiles.md). -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>local.t3-nightly</string>
+  <key>ProgramArguments</key>
+  <array><string>/usr/bin/python3</string><string>-I</string><string>{{ $home }}/.local/share/agent-harness/t3-nightly/t3_nightly.py</string><string>mac</string></array>
+  <!-- 03:00 in the Mac's local time. launchd starts a night missed in sleep when the Mac wakes; the job then leaves it out. -->
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key><integer>3</integer>
+    <key>Minute</key><integer>0</integer>
+  </dict>
+  <key>RunAtLoad</key><false/>
+  <key>Nice</key><integer>10</integer>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <!-- T3's desktop app writes its own t3 command, in its own version, to ~/.t3/bin. -->
+    <key>PATH</key><string>{{ $home }}/.t3/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>StandardOutPath</key><string>{{ $home }}/Library/Logs/t3-nightly.log</string>
+  <key>StandardErrorPath</key><string>{{ $home }}/Library/Logs/t3-nightly.log</string>
+</dict>
+</plist>
