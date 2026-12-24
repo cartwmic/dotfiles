@@ -117,30 +117,14 @@ and hook check the path in the first-line marker and the exact SHA-256 of the
 body against the verifier. A draft uses `--draft FILE` and visibly starts with
 `[UNVOUCHED] `. Removing the prefix requires sign-off.
 
-## Other levels and commands
-
-```
-vouch add FILE --by WHO --level LEVEL [--dir DIR]
-vouch run CHECK FILE [--by WHO] [--dir DIR] -- COMMAND...
-vouch lower FILE LEVEL --by WHO --reason TEXT [--dir DIR]
-```
-
-`add` records a writer and the initial level of the bytes. `run` substitutes
-`{file}`, records the command exit and keeps the last 16384 bytes of output.
-It refuses a writer of these bytes (trimmed, case-insensitive) or changed bytes.
-Command checks can satisfy precision at `answer` level. They cannot grant
-`sign-off`, which needs mechanical, precision and recall for one submission.
-`lower` requires a reason and refuses failures. Only lowering can reach
-`read-only`. Neither lighter level permits final delivery.
-
 ## Owner waiver
 
-`waive` lets the owner accept the failed checks of one file at level `sign-off`, without changing any record that failed.
+`waive` lets the owner accept the failed checks of one file, without changing any record that failed.
 
 `vouch waive FILE --by owner --decision ASK_ID --reason "..."` appends one `waive` record: `{"t":"waive","fp","submission","decision","reason","answer_sha","by":"owner","at"}`.
 It is refused (exit 1, or 2 for a missing `--decision`/`--reason`, nothing written) when:
 - `--by` is not `owner`, or names a writer of the bytes;
-- the file has no `sign-off` content record for its current bytes, or any of its checks has not run on those bytes;
+- the file has no content record for its current bytes, or any of its checks has not run on those bytes;
 - the ask does not hold Michael's own answer (`ownerAnswerFault` in the coordinator's `04-owner-answer.ts`, with an absent or null `answered_by` refused too): its state is not `answered`, `relayed` or `decided`, it has no answer time or words, `answered_by` is not exactly `michael` (or, for a native 32-hex T3 decision card, not `Main` or `owner`), or `closed_by` starts with `t3:`;
 - the owner's answer itself does not contain the file's full SHA-256 (or, for a native T3 decision card, a bounded 32–64 hex prefix of it in the picked choice slug, such as `waive-<34-hex>`): the option he picked (its title or consequence), his Other text, or his answer. The question, the summary or an option he did not pick naming it is not enough, so a "no" to a question that names the SHA-256 does not waive;
 - the owner's choice is a refusal: the picked option's title, his Other text or his answer starts with a negative key (`no`, `reject`, `deny`, `stop`, `hold` or `cancel`; the first word, lower-cased, punctuation removed; for native T3 choice slugs, the segment before the first `-` is read, so authors must name choice keys plainly), even when it names the SHA-256. The picked option's consequence is not read for this;
@@ -150,7 +134,7 @@ It is refused (exit 1, or 2 for a missing `--decision`/`--reason`, nothing writt
 
 `answer_sha` is the SHA-256 of the answer words (the picked option, the Other text, the answer, and any native T3 `reason` stored as `detail` — which is bound against tampering without affecting choice matching or `other_affirmed`), each written as its UTF-8 byte length, a colon, the bytes and a newline.
 
-`verify` counts a `waive` record only for the current submission with unchanged evidence when every one of these holds at each verify: its `fp` is the file's current SHA-256; the level is `sign-off`; `by` is `owner` and no writer is the owner; every check the level needs has run on these bytes; and a fresh read of the ask passes the same owner-answer rule, is not a negative answer, names the SHA-256 in an affirmative choice, has Other text (if any) that starts with an affirmative key, and gives the same `answer_sha`.
+`verify` counts a `waive` record only for the current submission with unchanged evidence when every one of these holds at each verify: its `fp` is the file's current SHA-256; `by` is `owner` and no writer is the owner; every check has run on these bytes; and a fresh read of the ask passes the same owner-answer rule, is not a negative answer, names the SHA-256 in an affirmative choice, has Other text (if any) that starts with an affirmative key, and gives the same `answer_sha`.
 Otherwise the file is not signed off. A waived file lists its failed checks as before. Changing one byte makes the file `bytes-changed`.
 
 ### Ledger port
@@ -164,17 +148,18 @@ The ledgers are never written. Any read, decode, payload, or log-corroboration f
 ### States and `verify --json`
 
 `verify --json FILE` prints one JSON object on stdout for every state and exit code; hints go to stderr:
-`{"file","sha256","level","state","failed","lacking","waive","sign_off"}`.
-- `state`: `passed`, `waived`, `lowered`, `failed`, `not-recorded` or `bytes-changed`.
+`{"file","sha256","state","failed","lacking","waive","sign_off"}`.
+- `state`: `passed`, `waived`, `failed`, `not-recorded` or `bytes-changed`.
 - `failed`: checks whose latest record for these bytes failed. `lacking`: checks that never ran on these bytes. A name is in at most one list.
 - `waive`: the waive record, or null.
-- `sign_off`: true only for `passed` or `waived` at level `sign-off`. This is the one sign-off rule; every caller reads it and nothing else.
-- Exit 0 for `passed`, `waived` and `lowered`; 1 for the rest.
+- `sign_off`: true only for `passed` or `waived`. This is the one sign-off rule; every caller reads it and nothing else.
+- Exit 0 for `passed` and `waived`; 1 for the rest.
 
 ## Records and measures
 
-The append-only `<dir>/.vouch/records.jsonl` defaults to the report folder. One command writes to it at a time.
-Content, command and lowering records retain the kit format. Mechanical checks
+The append-only `.vouch/records.jsonl` is in the report folder. One command writes to it at a time.
+A content record names the writer of the exact bytes; its `level` is always `sign-off` and nothing reads it.
+Records of kinds that no longer exist (`lower` lines, checks of kind `command`) are ignored. Mechanical checks
 record evidence and scope hashes, section hashes, errors and the submission ID.
 `judge` appends one `precision` record, failed by any false claim, and one `recall`
 record, failed by any hidden risk. An unreadable reply or an incomplete review fails both.

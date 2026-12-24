@@ -1,5 +1,5 @@
 #!/bin/sh
-# check-vouch-pass-string.sh [--root DIR]: fail when code outside vouch names vouch's pass text, "passed at level".
+# check-vouch-pass-string.sh [--root DIR]: fail when code outside vouch names vouch's pass text, "signed off by vouch".
 #
 # Sign-off is `vouch verify --json` and its `sign_off` field, read through workflow_clients/vouch-sign-off.ts (the TypeScript workflows) or
 # hooks/shartifact_vouch_gate.py (the Python hook and the publisher). Comparing the text is the bug that let a waiver go unseen: a constant holding the
@@ -23,7 +23,7 @@ scan() {
     case "$file" in
       */executable_vouch|dot_local/share/vouch/*) continue ;;
     esac
-    if hits=$(grep -n 'passed at level' "$file" 2>/dev/null); then
+    if hits=$(grep -n 'signed off by vouch' "$file" 2>/dev/null); then
       printf '%s\n' "$hits" | while IFS= read -r hit; do
         printf 'check-vouch-pass-string: %s:%s: the pass text is compared in code; %s\n' "$file" "${hit%%:*}" "$replacement"
       done

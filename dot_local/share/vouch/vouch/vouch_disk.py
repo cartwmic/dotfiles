@@ -1,4 +1,4 @@
-"""The adapters: the record log as a JSON-lines file, the file's bytes from disk, the system clock, a command runner, and the owner's ledger (vouch_ledger).
+"""The adapters: the record log as a JSON-lines file, the file's bytes from disk, the system clock, and the owner's ledger (vouch_ledger).
 
 The log is `<dir>/.vouch/records.jsonl`, one record per line, appended. A torn tail (a crash mid-append leaves a last line with no newline
 that is not JSON) is skipped when reading, with one warning, and removed by the next append. Any other line that is not JSON fails.
@@ -10,12 +10,11 @@ import contextlib
 import fcntl
 import json
 import os
-import subprocess
 from datetime import datetime, timezone
-from typing import Callable, Iterator, List, Optional, Sequence
+from typing import Callable, Iterator, List, Optional
 
-from vouch.vouch_rules import OUTPUT_LIMIT, Record, VouchError
-from vouch.vouch_actions import Ports, RunResult
+from vouch.vouch_rules import Record, VouchError
+from vouch.vouch_actions import Ports
 from vouch.vouch_ledger import OwnerLedger
 
 
@@ -32,7 +31,7 @@ def _is_json(text: bytes) -> bool:
 
 
 def dumps(record: Record) -> str:
-    """One record as the kit's `JSON.stringify` writes it: no spaces, non-ASCII kept as it is."""
+    """One record as a line: no spaces, non-ASCII kept as it is."""
     return json.dumps(record, separators=(",", ":"), ensure_ascii=False)
 
 
@@ -98,7 +97,7 @@ class FileStore:
                     self._warn_torn("it is ignored")
                     continue
                 raise VouchError(f"{self.path} line {index + 1} is not JSON")
-            if isinstance(value, dict):  # a line that is JSON but not a record matches nothing, as in the kit
+            if isinstance(value, dict):  # a line that is JSON but not a record matches nothing
                 out.append(value)
         return out
 
@@ -114,40 +113,11 @@ class DiskFiles:
 
 class SystemClock:
     def now(self) -> str:
-        """ISO 8601 UTC to the millisecond with a Z, as the kit's `toISOString` writes it."""
+        """ISO 8601 UTC to the millisecond with a Z."""
         t = datetime.now(timezone.utc)
         return t.strftime("%Y-%m-%dT%H:%M:%S.") + f"{t.microsecond // 1000:03d}Z"
 
 
-class SubprocessRunner:
-    """Runs a command with standard input closed and stdout and stderr merged in the order they arrive. Only the end of the output is kept."""
-
-    def run(self, argv: Sequence[str]) -> RunResult:
-        program = argv[0] if argv else ""
-        try:
-            proc = subprocess.Popen(list(argv), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        except FileNotFoundError:
-            return RunResult(127, f"spawn {program} ENOENT")
-        except OSError as exc:
-            return RunResult(127, f"spawn {program} {exc.strerror or exc}")
-        kept = b""
-        cut = 0
-        assert proc.stdout is not None
-        while True:
-            chunk = proc.stdout.read1(65536)  # type: ignore[attr-defined]
-            if not chunk:
-                break
-            kept += chunk
-            if len(kept) > OUTPUT_LIMIT:
-                cut += len(kept) - OUTPUT_LIMIT
-                kept = kept[len(kept) - OUTPUT_LIMIT:]
-        code = proc.wait()
-        if code < 0:
-            code = 128 + (-code)
-        return RunResult(code, kept.decode("utf-8", errors="replace"), cut)
-
-
-def ports_for(path: str, directory: Optional[str] = None, warn: Optional[Callable[[str], None]] = None) -> Ports:
-    """The real ports for one file: the log in the folder the caller names (default: the file's own folder)."""
-    folder = directory if directory is not None else (os.path.dirname(path) or ".")
-    return Ports(store=FileStore(folder, warn), files=DiskFiles(), clock=SystemClock(), runner=SubprocessRunner(), ledger=OwnerLedger())
+def ports_for(path: str, warn: Optional[Callable[[str], None]] = None) -> Ports:
+    """The real ports for one file: the log in the file's own folder."""
+    return Ports(store=FileStore(os.path.dirname(path) or ".", warn), files=DiskFiles(), clock=SystemClock(), ledger=OwnerLedger())
