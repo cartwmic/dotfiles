@@ -539,6 +539,7 @@ python3 scripts/ci-par.py \
   tests/t3-workflows \
   tests/main-audit \
   tests/check-files \
+  tests/t3-nightly \
   tests/check-proof-shape \
   tests/rustdesk \
   tests/instances \
