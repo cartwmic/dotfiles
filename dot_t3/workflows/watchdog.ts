@@ -159,15 +159,6 @@ workflow(
         returns: Schema.Struct({
           enabled: Schema.Boolean,
           errorsLastHour: Schema.Number,
-          workflowFailures: Schema.Number,
-          crashedRuns: Schema.Number,
-          notifyFailures: Schema.Number,
-          traceErrors: Schema.Number,
-          planeSyncFailures: Schema.Number,
-          planeSyncStale: Schema.Number,
-          linksExpiring: Schema.Number,
-          missedWakes: Schema.Number,
-          incompleteApprovals: Schema.Number,
           candidateCount: Schema.Number,
           details: Schema.String,
           // The lines the Coordinator is told. Optional, so a run journaled before them still replays.
@@ -188,15 +179,15 @@ workflow(
           // An incomplete approval of the watchdog itself is alerted (once), because no other workflow watches it.
           const own = watchdogApproval.reason === "approval-incomplete" ? scanOwnIncompleteApproval() : undefined;
           if (own && candidateCountOf(own) > 0) {
-            return { enabled: true, errorsLastHour: 0, workflowFailures: 0, crashedRuns: 0, notifyFailures: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, incompleteApprovals: own.incompleteApprovals, candidateCount: candidateCountOf(own), details: [...own.main, ...own.details].join("\n"), main: own.main, stuck: own.stuck };
+            return { enabled: true, errorsLastHour: 0, candidateCount: candidateCountOf(own), details: [...own.main, ...own.details].join("\n"), main: own.main, stuck: own.stuck };
           }
-          return { enabled: false, errorsLastHour: 0, workflowFailures: 0, crashedRuns: 0, notifyFailures: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, incompleteApprovals: 0, candidateCount: 0, details: "" };
+          return { enabled: false, errorsLastHour: 0, candidateCount: 0, details: "" };
         }
         if (payload?.proof) {
           const proofFound = yield* Effect.promise(() => scanThreadsProof(payload.proof!));
           const proofCount = candidateCountOf(proofFound);
           appendWorkflowLog("watchdog-hourly", "proof", proofFound.details.join("; "), { action: "watchdog-scan-proof", threads: proofFound.threadsInfo, stalledThreads: proofFound.stalledThreads, threadCheckFailures: proofFound.threadCheckFailures, threadCheckStreak: proofFound.threadCheckStreak, orphanSubagents: proofFound.orphanSubagents, quiet: proofFound.quietInfo, quietThreads: proofFound.quietThreads, quietToJudge: proofFound.quietToJudge, candidateCount: proofCount  }, SCAN_DETAIL_MAX);
-          return { enabled: true, errorsLastHour: 0, workflowFailures: 0, crashedRuns: 0, notifyFailures: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, incompleteApprovals: 0, candidateCount: proofCount, details: proofFound.details.join("\n"), quietItems: proofFound.quietItems, proof: true };
+          return { enabled: true, errorsLastHour: 0, candidateCount: proofCount, details: proofFound.details.join("\n"), quietItems: proofFound.quietItems, proof: true };
         }
         // Gate tracking (B1) runs after the proof return above, so a proof run never touches the real open-items.json.
         const gatesTracked = yield* Effect.promise(() => trackGatesNow());
@@ -239,15 +230,6 @@ workflow(
         return {
           enabled: true,
           errorsLastHour: found.agentCheckErrors,
-          workflowFailures: found.workflowFailures,
-          crashedRuns: found.crashedRuns,
-          notifyFailures: found.notifyFailures,
-          traceErrors: found.traceErrors,
-          planeSyncFailures: found.planeSyncFailures,
-          planeSyncStale: found.planeSyncStale,
-          linksExpiring: found.linksExpiring,
-          missedWakes: found.missedWakes,
-          incompleteApprovals: found.incompleteApprovals,
           candidateCount,
           details: details.join("\n"),
           main: found.main,
