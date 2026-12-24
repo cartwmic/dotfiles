@@ -312,7 +312,7 @@ class Mac(World):
     """The work computer. launchd starts a missed night when the Mac wakes, so the job looks at the clock."""
     def not_now(self):
         at = time.localtime(self.now())
-        return None if (5, 30) <= (at.tm_hour, at.tm_min) < (6, 30) else "it is not between 05:30 and 06:30"
+        return None if at.tm_hour == 3 else "it is not between 03:00 and 04:00"
 
     def approved(self, config):
         return True, None   # schedule-approvals.yaml is on the personal machines only
@@ -325,9 +325,9 @@ class Mac(World):
             run("osascript", "-e", "on run argv", "-e", 'display notification (item 1 of argv) with title "T3 update"', "-e", "end run", text)
 
     def patience(self):
-        """Until 04:00: launchd starts no night while this one still runs."""
+        """Until 01:30: launchd starts no night while this one still runs."""
         at = time.localtime(self.now())
-        return (28 * 60 - at.tm_hour * 60 - at.tm_min) % (24 * 60) * 60
+        return (25 * 60 + 30 - at.tm_hour * 60 - at.tm_min) % (24 * 60) * 60
 
 
 def visit(world, row, newest, line):

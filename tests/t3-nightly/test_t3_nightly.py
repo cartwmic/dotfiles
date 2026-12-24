@@ -491,7 +491,7 @@ esac
             self.t3.version = self.brings
         return self.commit
 
-    def night(self, hour=5, minute=30, up_after=0, **world):
+    def night(self, hour=3, minute=0, up_after=0, **world):
         """The last line of the log. T3 takes messages `up_after` seconds after the start."""
         start = time.mktime((2026, 12, 24, hour, minute, 0, 0, 0, -1))
         self.clock = clock = [start]
@@ -548,11 +548,11 @@ esac
         self.assertEqual((self.night()["after"], self.left("told")), (self.brings, ""))
 
     def test_a_night_missed_in_sleep_is_left_out(self):
-        for hour, minute in ((9, 0), (6, 30), (5, 29)):
+        for hour, minute in ((9, 0), (4, 0), (2, 59)):
             line = self.night(hour, minute)
-            self.assertEqual((line["result"], line["why"]), ("skipped", "it is not between 05:30 and 06:30"))
+            self.assertEqual((line["result"], line["why"]), ("skipped", "it is not between 03:00 and 04:00"))
         self.assertEqual((self.t3.asked, self.copy.exists(), self.left("told"), self.left("notices")), ([], False, "", ""))
-        self.assertEqual(self.night(6, 29)["result"], "done")
+        self.assertEqual(self.night(3, 59)["result"], "done")
 
     def test_updates_switched_off_by_the_company_are_told_once_and_not_tried_again(self):
         self.t3.answer = {"_tag": "Failure", "cause": [{"_tag": "Fail", "error": {"reason": "Updates are switched off by your organization."}}]}
@@ -604,10 +604,10 @@ esac
 
     def test_a_message_that_nobody_takes_ends_before_the_next_night(self):
         self.t3.answer = {"_tag": "Failure", "cause": [{"_tag": "Fail", "error": {"reason": "No."}}]}
-        for hour, minute in ((5, 30), (9, 0)):
+        for hour, minute in ((3, 0), (9, 0)):
             with self.assertRaisesRegex(SystemExit, "T3 did not take the message"):
                 self.night(hour, minute, up_after=10 ** 9)
-            self.assertEqual(time.localtime(self.clock[0])[2:4], (25, 4))
+            self.assertEqual(time.localtime(self.clock[0])[2:4], (25, 1))
 
 
 @unittest.skipUnless(shutil.which("chezmoi"), "chezmoi renders the files")
@@ -620,7 +620,7 @@ class WorkComputerFiles(Case):
         self.assertEqual(done.returncode, 0, done.stderr)
         return done.stdout
 
-    def test_only_the_work_mac_gets_the_launch_agent_and_it_starts_the_job_at_half_past_five(self):
+    def test_only_the_work_mac_gets_the_launch_agent_and_it_starts_the_job_at_three(self):
         agent = {"Library/LaunchAgents/local.t3-nightly.plist", "98_t3_nightly_launchd.sh"}
         timer = {".config/systemd/user/t3-nightly.timer", ".config/agent-harness/t3-nightly.json", "98_t3_nightly_systemd.sh"}
         scripts = {".local/share/agent-harness/t3-nightly/t3_nightly.py", ".local/share/agent-harness/hooks/check_files_watch.py"}
@@ -629,7 +629,7 @@ class WorkComputerFiles(Case):
                 self.assertEqual(set(self.chezmoi("managed", profile=profile, system=system).split()) & (agent | timer | scripts), wanted)
         plist = plistlib.loads(self.chezmoi("execute-template", text=(ROOT / "Library/LaunchAgents/local.t3-nightly.plist.tmpl").read_text()).encode())
         self.assertEqual(plist["ProgramArguments"], ["/usr/bin/python3", "-I", str(self.home / ".local/share/agent-harness/t3-nightly/t3_nightly.py"), "mac"])
-        self.assertEqual((plist["StartCalendarInterval"], plist["RunAtLoad"]), ({"Hour": 5, "Minute": 30}, False))
+        self.assertEqual((plist["StartCalendarInterval"], plist["RunAtLoad"]), ({"Hour": 3, "Minute": 0}, False))
         self.assertTrue(plist["EnvironmentVariables"]["PATH"].startswith(str(self.home / ".t3/bin") + ":"))
 
     def test_the_loader_loads_it_and_fails_the_apply_when_launchd_does_not_take_it(self):

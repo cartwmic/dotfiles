@@ -32,9 +32,9 @@ Put a row in `~/.config/agent-harness/t3-nightly.json` (source `dot_config/priva
 
 ## The work computer
 
-It runs T3 as a desktop app and updates itself. No other machine logs in there. `~/Library/LaunchAgents/local.t3-nightly.plist` starts the same script at 05:30 local time, and only T3 is updated.
+It runs T3 as a desktop app and updates itself. No other machine logs in there. `~/Library/LaunchAgents/local.t3-nightly.plist` starts the same script at 03:00 local time, and only T3 is updated.
 
-1. If the Mac slept at 05:30, the job starts when it wakes and leaves the night out after 06:30: a line `skipped`. The same when T3 is not open, or when the app is not offered the new build yet.
+1. If the Mac slept at 03:00, the job starts when it wakes and leaves the night out after 04:00: a line `skipped`. The same when T3 is not open, or when the app is not offered the new build yet.
 2. It copies the chats to `~/t3-copy/statev2.sqlite`, for that user only. T3 makes no copy before it updates a desktop app and cannot go back by itself. There is one copy, and a new one replaces it only when it is whole. No good copy, or less than 5 GB left beside it: no update.
 3. It asks T3 to download the build and then to install it. The app opens again by itself. Done means that it answers on that build or a newer one.
 
