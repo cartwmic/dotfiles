@@ -1256,7 +1256,7 @@ class T3WorkflowsTests(unittest.TestCase):
         text = APPROVALS.read_text(encoding="utf-8")
         names = re.findall(r"^  ([a-z0-9-]+):\s*$", text, re.M)
         self.assertEqual(sorted(names), sorted((*EXPECTED_SCHEDULED, *EXPECTED_SYSTEMD_TIMERS, *EXPECTED_K8S_CRONJOBS, *EXPECTED_T3_TASKS, *EXPECTED_T3_REMINDERS, *OMARCHY_T3_RECURRING)))
-        # every row is on except agent-events, whose timer was retired on 2026-12-22 (docs/agent-kit-frozen.md), and t3-nightly, which waits for the owner's answer
+        # every row is on except agent-events, whose timer was retired on 2026-12-22 (docs/agent-kit-frozen.md), and t3-nightly, which waits for its first machine
         off = ("agent-events", "t3-nightly")
         self.assertEqual(text.count("    enabled: false\n"), len(off))
         self.assertEqual(text.count("    enabled: true\n"), len(names) - len(off))
@@ -1300,9 +1300,6 @@ class T3WorkflowsTests(unittest.TestCase):
         self.assertIn('    schedule: "daily 08:00"\n    enabled: true\n    hosts: [agent-host]\n    approved_by: michael\n    approved_at: "2026-12-03"\n', entry)
         for name in EXPECTED_SYSTEMD_TIMERS:
             entry = re.search(r"^  %s:\n((?:    .*\n)+)" % name, text, re.M).group(1)
-            if name == "t3-nightly":   # off, and not approved yet: no approval is written down that was not given
-                self.assertIn("    approved_by: \"not yet: the owner's answer is open\"\n", entry)
-                continue
             self.assertRegex(entry, r'    approved_by: michael\n    approved_at: "\d{4}-\d{2}-\d{2}"\n')
         # the budget steward's two scheduled tasks (its own pod's T3, a model runs) were kept by Michael's decision on 2026-12-07
         for name, schedule in (("budget-steward-daily-pass", "daily 06:00 (America/Los_Angeles)"), ("budget-steward-weekly-report", "Mondays 06:30 (America/Los_Angeles)")):

@@ -162,9 +162,9 @@ schedules:
     schedule: "daily 13:06 UTC"
     enabled: false
     hosts: [omarchy]
-    approved_by: "not yet: the owner's answer is open"
-    approved_at: ""
-    notes: "Has T3 update itself and the agent programs on the listed machines, one at a time (t3-nightly.timer; t3-nightly/t3_nightly.py; no model call; docs/t3-nightly.md). The job reads this row at every start."
+    approved_by: michael
+    approved_at: "2026-12-24"
+    notes: "Approved with 'Build it'; off until the first machine is switched on. Has T3 update itself and the agent programs on the listed machines, one at a time (t3-nightly.timer; t3-nightly/t3_nightly.py; no model call; docs/t3-nightly.md). The job reads this row at every start."
   pve-pool01-replicate:
     kind: systemd-timer
     schedule: "daily 04:15 PST"

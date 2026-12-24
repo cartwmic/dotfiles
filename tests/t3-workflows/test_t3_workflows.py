@@ -26,7 +26,7 @@ const userTimers = JSON.parse(process.argv[8]);
 const t3Tasks = JSON.parse(process.argv[9]);
 const omarchySchedules = JSON.parse(process.argv[10]);
 const hostsOf = (n) => (n === 'watchdog-hourly' ? ['omarchy', 'agent-host'] : n === 'coordinator-clear' ? ['omarchy'] : ['steward-obligations', 'steward-retro', 'steward-retro-mistakes-report', 'steward-retro-intent-replay'].includes(n) ? ['omarchy'] : userTimers.includes(n) ? ['omarchy'] : ['seedbox-sweeper', 'syncthing-watch', 'homelab-steward-renovate'].includes(n) ? ['homelab-cluster'] : n === 'pve-pool01-replicate' ? ['pve'] : omarchySchedules.includes(n) ? ['omarchy'] : t3Tasks.includes(n) ? ['budget-steward'] : ['agent-host']);
-// every row is on except agent-events (retired 2026-12-22, docs/agent-kit-frozen.md) and t3-nightly (it waits for the owner's answer)
+// every row is on except agent-events (retired 2026-12-22, docs/agent-kit-frozen.md) and t3-nightly (it waits for its first machine)
 const isOn = (n) => !['agent-events', 't3-nightly'].includes(n);
 for (const name of scheduled) {
   const host = hostsOf(name)[0];
