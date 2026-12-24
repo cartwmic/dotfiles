@@ -63,7 +63,7 @@ class OwnerSide(unittest.TestCase):
         self.answer(6, "I pass it on", run="r-3")
         self.owner(7, "a notice", run="r-4", payload={"notification": {"source": {"kind": "monitor"}}})
         self.answer(8, "the notice is read", run="r-4")
-        self.assertEqual(self.read(self.w.inputs(0)), {"t-main": [("owner", "what is open?"), ("answer to the owner", "two things"), ("answer to the owner", "the notice is read")]})
+        self.assertEqual(self.read(self.w.inputs(0)), {"t-main": [("owner", "what is open?"), ("answer to the owner", "two things")]})
 
     def test_the_owners_outside_sign_in_is_the_owner_and_any_other_sign_in_is_not(self):
         self.agent(1, "from the voice assistant", run="r-1", sender="message:mcp:client%3Aowner-1:")
@@ -144,6 +144,33 @@ class OwnerSide(unittest.TestCase):
         self.assertEqual(self.words(0), ["late in the day", "done the next day"])
         self.settled(0)
         self.assertEqual(self.words(1), ["one more thing", "that too"])
+
+    def test_an_answer_is_read_with_each_of_two_questions_in_the_run_that_started_the_helper(self):
+        day = 24 * 60
+        self.owner(day - 1, "sort the list", run="r-1")
+        self.owner(day + 1, "in plain words please", run="r-1")
+        self.notice(day + 2, "r-2", "r-1")
+        self.answer(day + 3, "here is the list", run="r-2")
+        self.assertEqual(self.words(0), ["sort the list", "here is the list"])
+        self.settled(0)
+        self.assertEqual(self.words(1), ["in plain words please", "here is the list"])
+
+    def test_an_answer_is_read_when_the_notice_lands_in_a_run_that_an_agent_started(self):
+        self.owner(1, "sort the list", run="r-1")
+        self.agent(2, "is the build done?", run="r-2")
+        self.answer(3, "yes, it is", run="r-2")
+        self.notice(4, "r-2", "r-1")
+        self.answer(5, "here is the list", run="r-2")
+        self.notice(6, "r-3", "r-2")
+        self.answer(7, "and its summary", run="r-3")
+        self.assertEqual(self.words(), ["sort the list", "here is the list", "and its summary"])
+
+    def test_a_notice_that_names_no_run_is_not_counted_when_an_agent_wrote_after_the_owner(self):
+        self.owner(1, "sort the list", run="r-1")
+        self.agent(2, "please watch the build", run="r-2")
+        self.notice(3, "r-3")
+        self.answer(4, "the build is done", run="r-3")
+        self.assertEqual(self.words(), ["sort the list"])
 
     def test_no_words_of_the_owner_wakes_nothing_however_much_the_agents_wrote(self):
         for n in range(50):
