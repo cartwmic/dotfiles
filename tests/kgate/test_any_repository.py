@@ -14,7 +14,6 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_kgate as T  # noqa: E402
@@ -399,10 +398,15 @@ class WayBack(unittest.TestCase):
         (repo / "kgate").write_text(off)
         T.git(repo, "init", "-q")
         (repo / "test_y.py").write_text("import unittest\nclass C(unittest.TestCase):\n    def test_a(self):\n        pass\n")
+        env = {**os.environ, "XDG_STATE_HOME": str(repo / "state"), "KGATE_SSH": "", "HOME": str(repo / "no-home")}   # a home without a cluster address
         for typed, code, says in ((("--", "true"), 69, "image must be pinned by digest"), (("test", "test_y.py"), 0, "ran here, exit 0")):
-            done = subprocess.run([sys.executable, "kgate", *typed], cwd=repo, capture_output=True, text=True, timeout=60, env={**os.environ, "XDG_STATE_HOME": str(repo / "state"), "KGATE_SSH": ""})
+            done = subprocess.run([sys.executable, "kgate", *typed], cwd=repo, capture_output=True, text=True, timeout=60, env=env)
             self.assertEqual(done.returncode, code, done.stdout + done.stderr)
             self.assertIn(says, done.stdout + done.stderr)
+        for name, text in (("kgate.toml", 'image = "%s"\n' % T.DIGEST), ("pytest.ini", ""), ("uv.lock", "")):   # its own image brings uv: the job gets the command as it is, with no fetch in front
+            (repo / name).write_text(text)
+        subprocess.run([sys.executable, "kgate", "test", "test_y.py"], cwd=repo, capture_output=True, timeout=60, env=env)
+        self.assertEqual(json.loads((repo / "state/kgate/log.jsonl").read_text().splitlines()[-1])["cmd"], "uv run python3 -m pytest test_y.py")
 
 
 class Test(unittest.TestCase):
@@ -488,9 +492,6 @@ class Test(unittest.TestCase):
                 (self.repo / "kgate.toml").write_text(settings)
             with contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(K.test_main(["test_y.py"]), (None, ["--", *want]))
-        T.git(self.repo, "config", "--unset", "remote.origin.url")
-        with mock.patch.object(K, "STANDARD", None), contextlib.redirect_stderr(io.StringIO()):   # the way back is on: nobody asks whose it is, and nothing is fetched
-            self.assertEqual(K.test_main(["test_y.py"]), (None, ["--", *run.split()]))
 
     def test_a_javascript_test_with_no_known_runner_gets_the_same_sentence(self):
         self.assertTrue(self.project("a.test.js", "a.test.js", "package.json").endswith("bun:test: " + self.LOOK_UP))
