@@ -182,7 +182,7 @@ The `change` workflow once handed a *plan* to `intent` as "DELIVERED DIFF STAT" 
 `modes.json` is written atomically (temp file in the same directory, `chmod 0644`, `os.replace`), so a reader never sees a half-written file and a failed write leaves the old one and no temp file. `tests/agent-check` has a test that races a reader against 300 writes.
 
 ## Bench Promotion Gate
-- Each Stop rule ships a balanced gold set (40 positive and 40 negative examples). The intent set has 50 of each. Run `agent-check bench --rule <rule> --gold <path>`.
+- Each Stop rule ships a balanced gold set (40 positive and 40 negative examples). The intent set (50 of each) is kept outside this repository; name it with `--gold`. Run `agent-check bench --rule <rule> --gold <path>`.
 - Gold JSONL rows: `{"text": "...", "expected": true|false}`.
 - For every new bench, eligible iff `positives >= 40`, `negatives >= 40`, `precision = tp / (tp + fp) >= 0.90` and `recall = tp / positives >= 0.90`.
 - Does not mutate modes unless `--promote` is passed (which promotes the rule to `once`).
