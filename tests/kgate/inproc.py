@@ -241,9 +241,9 @@ class OsWith:
         return self.cwd if self.cwd is not None else os.getcwd()
 
     def statvfs(self, path):
-        """The space at `path`: in blocks of 4096, the size and the use that the file FAKE_SPACE names holds, when a test sets it (CMD can rewrite the file).
+        """The space at `path`: in blocks of 4096, the size and the use that the file FAKE_SPACE names holds, when a test sets it (CMD can rewrite the file); FAKE_DOCKER_SPACE is the same for the space of Docker's data.
         When FAKE_SPACE names a folder, the space is the real one that folder is on."""
-        fake = self.environ.get("FAKE_SPACE")
+        fake = self.environ.get("FAKE_DOCKER_SPACE" if path == self.environ.get("KGATE_DOCKER_DATA") else "FAKE_SPACE")
         if not fake or os.path.isdir(fake):
             return os.statvfs(fake or path)
         with open(fake) as f:
