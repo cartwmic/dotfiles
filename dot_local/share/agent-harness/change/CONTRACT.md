@@ -179,7 +179,7 @@ its request has one, the same holds.
    An answer counts only for the head and approved text it
    was asked about. If the record no longer has that round, the answer is
    dropped, and the log and the notice say so. The end notice says how many
-   findings are left to mark, and how many small ones need no mark.
+   findings are left to mark, and how many need no mark.
 
 One run at a time has a PR. `review` and `land` each take it with an entry in
 the same folder, and `land` takes every PR of its batch before it reads their
@@ -204,9 +204,22 @@ finding saved before the field existed is kept, and so is one the tool adds.
 
 The reviewer says of each finding whether it is `serious`: it can lose data, leak
 something private, cost money or stop the main use, or the reviewer cannot tell.
+A fault from before the change is also serious when the owner would notice it in
+normal use, or when an approved line promises to repair it.
 A finding whose record does not say `false` is serious. Any other finding is
 small. It is stored, `change settle` shows it, and the message to the Coordinator
 after the merge names it, but it needs no mark and stops nothing.
+
+The reviewer also says in `already` whether the version before the change does
+just the same. Such a finding needs no mark and stops nothing either, even when it
+is serious. The message to the Coordinator after the merge names it as
+`already so before`, and asks for somebody to repair each serious one. It is `false` when an approved
+line promises to repair the fault, or when the reviewer did not check, and then the
+finding counts like any other. T3 turns back an answer that lacks the field. A
+finding saved before the field existed counts as one of this change.
+
+One finding is for one cause, and `where` names every place where it does harm.
+A repair is for the cause too, not only for the place or the example that is named.
 
 A finding stays serious once any reviewer called it serious. A repeat of it
 counts as serious, and so does a recheck's finding that it, or a repeat of it,
@@ -238,7 +251,8 @@ follow-up says it is real and stays for now, so a finding the reviewer
 called serious needs `--owner` for that mark. Declining a serious finding
 needs no card, but the reason must name what was checked: a code line, a
 test or a run. A serious finding that can happen here and that the lead wants
-to leave in goes to the owner with `--owner`. The code checks only that a
+to leave in goes to the owner with `--owner`. One that says `already so before`
+needs neither. The code checks only that a
 reason is there.
 
 A serious risk the lead finds itself, which no reviewer reported, also
@@ -250,6 +264,10 @@ something the owner approved. It opens an owner card, and `land` waits for
 its approval. From then on that finding is not small, and
 declining it or leaving it for a follow-up always needs `--owner`.
 Marking it `fixed` does not, because a fix is rechecked.
+
+Every later brief lists the findings that were declined or left for a follow-up,
+whoever raised them, with the reason. A reviewer gives one again, under its ID, only
+if that answer is wrong or the new lines make it so.
 
 After a fix, run `change review 42` again. Reviewers that finished an
 earlier round under the same approved text read only the diff since then
