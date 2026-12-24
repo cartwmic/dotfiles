@@ -43,7 +43,7 @@ class Model(http.server.BaseHTTPRequestHandler):
 server = http.server.ThreadingHTTPServer(("127.0.0.1", 8123), Model); threading.Thread(target=server.serve_forever, daemon=True).start()
 def hooks():
     if not seen: return []   # it did not even start a turn
-    p = subprocess.Popen([sys.argv[1], "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True); threading.Timer(25, p.kill).start()
+    p = subprocess.Popen([sys.argv[1], "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)   # the 120 seconds of the closed home end this too
     for n, (method, params) in enumerate((("initialize", {"clientInfo": {"name": "x", "version": "1"}, "capabilities": {}}), ("hooks/list", {"cwds": ["/work"]}))):
         p.stdin.write(json.dumps({"id": n, "method": method, "params": params}) + "\n"); p.stdin.flush()
         answer = next((a for a in map(json.loads, p.stdout) if a.get("id") == n), {})
