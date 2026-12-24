@@ -977,25 +977,24 @@ for (const spec of STEWARDS) {
         if (spec.deliver === "coordinator") {
           const sent = yield* step(
             "deliver-coordinator",
-            { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String, whole: Schema.Boolean }) },
+            { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String }) },
             Effect.gen(function* () {
               const coordinator = readThreadId().threadId;
               if (!coordinator) {
                 appendWorkflowLog(spec.name, "deliver-failed", "no Coordinator thread id; nothing was sent", runExtra);
-                return { ok: false, detail: "no Coordinator thread id; nothing was sent", whole: false };
+                return { ok: false, detail: "no Coordinator thread id; nothing was sent" };
               }
               const res = yield* Effect.promise(() => deliverNotice("coordinator-reply", coordinator, `${spec.deliverHeader ?? `${spec.name}:`}\n\n${reply}`));
               if (!res.ok) {
                 appendWorkflowLog(spec.name, "deliver-failed", res.detail, { ...runExtra, route: res.route });
-                return { ok: false, detail: res.detail, whole: false };
+                return { ok: false, detail: res.detail };
               }
               appendWorkflowLog(spec.name, "delivered", `sent to the Coordinator thread (${res.route})`, { ...runExtra, route: res.route });
-              if (spec.ack && res.textLost) appendWorkflowLog(spec.name, "ack-failed", "the message was cut and its full text could not be saved; no finding was marked delivered", runExtra);
-              return { ok: true, detail: "", whole: !res.textLost };
+              return { ok: true, detail: "" };
             }),
           );
           if (!sent.ok) return { outcome: "deliver-failed", summary: sent.detail.slice(0, 500) };
-          if (spec.ack && sent.whole) {
+          if (spec.ack) {
             const ack = spec.ack;
             yield* step(
               "ack-coordinator",

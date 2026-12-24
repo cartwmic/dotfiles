@@ -27,12 +27,14 @@ ROUTINE_OUTCOMES = frozenset({
     "ok", "healthy", "quiet", "proof", "precheck-quiet",
     "skipped", "skipped-concurrent", "skipped-disabled", "skipped-interval", "skipped-transient", "skipped-weekday",
     # Found, and followed by a row of its own, an open card or a message to the Coordinator.
-    "candidates", "info-logged", "deduped", "judged", "seen", "told", "suppressed", "carded",
+    "candidates", "info-logged", "judged", "seen", "told", "suppressed", "carded",
     "ask-notified", "ask-answered", "open-carded", "warned",
     # Over, delivered or saved.
-    "cleared", "left", "open-cleared", "sent", "confirmed", "superseded", "delivered", "run-end-notified", "relay-confirmed", "thread-saved",
-    # A lookup failed and the step went on without it: the card still opens and the gate is still tracked.
-    "dedup-skip-untagged", "dedup-unavailable", "owner-lookup-error",
+    "cleared", "left", "open-cleared", "sent", "delivered", "run-end-notified", "relay-confirmed", "thread-saved",
+    # The watchdog wrote these until 24 December 2026, one for nearly every message. They stay here until those rows are older than a check-in looks back.
+    "confirmed", "superseded",
+    # A lookup failed and the step went on without it: the gate is still tracked.
+    "owner-lookup-error",
     # Somebody switched the allowance warning off.
     "off",
     # The relay's reply could not be read this time: the next scan reads again, and the watchdog reports the fault itself when it lasts.

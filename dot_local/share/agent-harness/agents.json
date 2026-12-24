@@ -251,7 +251,7 @@
     {
       "kind": "approval-row",
       "id": "watchdog-hourly",
-      "reason": "Runs a triage model only when it finds candidates; no durable thread or pod of its own."
+      "reason": "Deterministic check; it asks a small model only about threads that went quiet. No durable thread or pod of its own."
     },
     {
       "kind": "approval-row",
