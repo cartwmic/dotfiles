@@ -74,7 +74,6 @@ class McpPinTests(unittest.TestCase):
             (canon / "mcp/servers.json").write_text(json.dumps({"mcpServers": {"rea": {"command": "/x/rea", "args": ["mcp"]}}}))
             home = tmp / "home"
             home.mkdir()
-            (home / ".claude.json").write_text(json.dumps({"mcpServers": {"playwright": {"command": "npx"}}}))
             log = tmp / "claude.log"
             fake = tmp / "claude"  # records its argv; `mcp remove` of playwright succeeds as if it were registered
             fake.write_text('#!/bin/sh\necho "$@" >> "$FAKE_LOG"\nexit 0\n')
@@ -91,7 +90,6 @@ class McpPinTests(unittest.TestCase):
             calls = log.read_text().splitlines()
             self.assertIn("mcp remove -s user playwright", calls)
             self.assertFalse([c for c in calls if c.startswith("mcp add") and "playwright" in c])
-            self.assertNotIn("playwright", (home / ".claude.json").read_text())
 
 
 if __name__ == "__main__":

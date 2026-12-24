@@ -332,7 +332,7 @@ lines = [
     "  [ \"$state\" -ne 10 ]",
     "}",
     "",
-    "# Claude removes the entry itself. Where it is missing or fails, the entry is taken out of its file, so an install never ends with it still there.",
+    "# For a server of RETIRED_EVERYWHERE: Claude removes the entry itself, and where it is missing or fails, the entry is taken out of its file.",
     "drop_retired() {",
     "  is_stored \"$1\" || return 0",
     "  \"${CLAUDE_BIN:-claude}\" mcp remove -s user \"$1\" >/dev/null 2>&1 || true",
@@ -367,9 +367,7 @@ lines = [
     "",
 ]
 
-# Servers dropped from canonical: Claude keeps a stored entry until it is removed. A name canonical has is left alone.
-# playwright: the Playwright MCP server (Michael, ask #1040). browser-harness: Browse replaced it on both profiles (ask 1192 on personal, ask 1215 on the work Mac).
-lines += [f"drop_retired {json.dumps(name)}" for name in ("playwright", "browser-harness", *RETIRED_EVERYWHERE) if name not in servers]
+lines += [f"drop_retired {json.dumps(name)}" for name in RETIRED_EVERYWHERE if name not in servers]
 lines += [
     "",
     "if ! command -v \"${CLAUDE_BIN:-claude}\" >/dev/null 2>&1; then",
@@ -418,6 +416,13 @@ for name, cfg in servers.items():
             lines.append(command)
     else:
         lines.append(f"log {json.dumps(f'Skipping unsupported MCP server shape for {name}')}")
+
+# Servers dropped from canonical: Claude keeps a stored entry until it is removed, so remove it here (a no-op once it is gone).
+# browser-harness is retired on both profiles (Browse replaced it: ask 1192 on personal, ask 1215 on the work Mac); the check below skips a name canonical has.
+RETIRED = ("playwright", "browser-harness")  # playwright: the Playwright MCP server, retired (Michael, ask #1040)
+for name in RETIRED:
+    if name not in servers:
+        lines.append(f"if \"${{CLAUDE_BIN:-claude}}\" mcp remove -s user {json.dumps(name)} >/dev/null 2>&1; then log {json.dumps(name + ': retired, removed')}; fi")
 
 write_private(out_file, "\n".join(lines) + "\n", 0o700)
 PY
