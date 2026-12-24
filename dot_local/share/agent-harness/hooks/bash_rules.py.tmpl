@@ -765,6 +765,10 @@ class Walk:
             negated = any(_negated(scan, k) for k in range(at, last + 1))
             checks = set() if negated else Walk._checks(_command_words(scan.commands[last]))
             passed = checks if joined is None else (passed | checks if joined == "&&" else set())
+{{- if eq .profile "personal" }}
+            if _base((_command_words(scan.commands[last]) or [""])[0]) in ("cd", "pushd", "popd"):  # the same relative path is another file from here on
+                passed = {e for e in passed if not e.startswith(PUBLIC_FILE) or e.startswith((PUBLIC_FILE + "/", PUBLIC_FILE + "~", PUBLIC_FILE + "$"))}
+{{- end }}
             at = last + 1
         if first > start and _join(scan, first) != "&&":
             passed = set()  # this command is the right side of `||`: it runs when what is before it failed
@@ -1638,7 +1642,7 @@ def _comment_refusal(gh, repo):
         return PR_COMMENT % (repo, repo)
     if (gh.group, gh.verb) in NOTE_VERBS:  # the command as it was typed, with the note from the file
         flags = ["--" + name + ("" if value is None else " " + shlex.quote(value)) for name, value, _ in gh.argv.flags if name not in ("repo", "comment")]
-        rest = " ".join([shlex.quote(w) for w in gh.operands[:1]] + ["--repo " + repo] + flags + ['--comment "$(cat F)"'])
+        rest = " ".join([w if re.fullmatch(r"\$\w+", w) else shlex.quote(w) for w in gh.operands[:1]] + ["--repo " + repo] + flags + ['--comment "$(cat F)"'])
         return (PUBLIC_COMMENT % (gh.group, gh.verb, repo, gh.group, gh.verb)).replace("... --body-file F", rest) + AGENT_HEADER
     return PUBLIC_COMMENT % (gh.group, gh.verb, repo, gh.group, gh.verb) + AGENT_HEADER
 # --- agent-header: personal only (end) ---
@@ -1682,7 +1686,11 @@ def public_comment_rule(walk, ctx):
         if body_file is None and inline is None:
             continue  # an approval, a reaction or an edit in an editor carries no text here
         link = re.match(r"https?://[^/]+/([^/\s]+/[^/\s]+)/(?:pull|issues)/\d+", gh.operands[0]) if gh.operands else None
+{{- if eq .profile "personal" }}
+        repo = (link.group(1) if link else None) or _merge_repo(gh, cmd, ctx)  # a URL names the repository gh posts to, then --repo, then GH_REPO, then the checkout
+{{- else }}
         repo = (link.group(1) if link else None) or gh.argv.value("repo") or _repo_of((ctx.origin_of or origin_of)(cmd.cwd or ctx.cwd))  # a URL names the repository gh posts to, whatever the checkout is
+{{- end }}
         if repo and _visibility(ctx, repo) == "private":
             continue
         if body_file not in (None, "-") and inline is None and PUBLIC_FILE + body_file + "\0" + (repo or "").lower() in cmd.gated:

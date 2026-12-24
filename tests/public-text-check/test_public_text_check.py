@@ -68,7 +68,7 @@ MORE = [
     ("session folder", "~/.claude/projects/-home-pat-demo"), ("session folder", "~/.local/share/coordinator/state"), ("session folder", "workstreams/some-sweep"),
     ("ledger or rule id", "rule 0a1b2c3d says no"), ("ledger or rule id", "see Ask #4321"), ("ledger or rule id", "Retro #12"),
     ("email address or secret reference", "write to pat@corp.test"), ("email address or secret reference", "op://vault/item"),
-    *(("email address or secret reference", text) for text in ("Co-authored-by: Codex <someone@openai.com>", "x.noreply@openai.com", "noreply@openai.com.corp.test", "noreply@mail.openai.com")),
+    *(("email address or secret reference", text) for text in ("Co-authored-by: Codex <someone@openai.com>", "It wrote as noreply@openai.com.", "Co-authored-by: Codex <noreply@openai.com.corp.test>", "x.noreply@openai.com", "noreply@openai.com.corp.test", "noreply@mail.openai.com")),
     # Made-up keys, put together here so that no scanner sees one in the repository.
     *(("key or token", key) for key in (
         *("gh%s_" % kind + "aB3" * 12 for kind in "opusr"), "github_pat_" + "aB3_" * 20,
@@ -200,7 +200,7 @@ class PublicTextCheck(unittest.TestCase):
 
     def test_the_work_render_is_the_table_without_the_key_class_and_the_codex_address(self):
         work, personal = (json.loads(public_text_table.render(profile))["classes"] for profile in ("axon-work-computer", "personal"))
-        codex = r"(?!noreply@openai\.com(?!\.?[\w-]))"
+        codex = r"(?!(?<=co-authored-by: codex <)noreply@openai\.com>)"
         self.assertEqual(sum(codex in row["pattern"] for row in personal), 1)
         self.assertEqual(work, [{**row, "pattern": row["pattern"].replace(codex, "")} for row in personal if row["name"] != "key or token"])
         self.assertEqual(len(work), len(personal) - 1)
@@ -224,7 +224,7 @@ class PublicTextCheck(unittest.TestCase):
 
     def test_the_standard_co_author_lines_of_claude_and_codex_pass(self):
         self.pr.write_text(json.dumps({"title": "A clean title", "body": "ok\n", "commits": [
-            "one\n\nCo-Authored-By: Claude <noreply@anthropic.com>", "two\n\nCo-authored-by: Codex <noreply@openai.com>", "It wrote as noreply@openai.com."]}))
+            "one\n\nCo-Authored-By: Claude <noreply@anthropic.com>", "two\n\nCo-authored-by: Codex <noreply@openai.com>"]}))
         result = self.run_check("--pr", "5")
         self.assertEqual(result.returncode, 0, result.stderr)
 

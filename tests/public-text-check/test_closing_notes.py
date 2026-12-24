@@ -12,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/support"))
@@ -112,6 +113,27 @@ class ClosingNotes(unittest.TestCase):
             with self.subTest(joined):
                 self.assertIn("nothing has checked", self.hook(joined % tuple(check.split(" && ")) + '--comment "$(cat /tmp/n)"') or "")
         self.assertIn("nothing has checked", self.hook(check.replace("o/r", "o/other", 1) + '--comment "$(cat /tmp/n)"') or "")
+
+    def test_a_number_in_a_variable_stays_a_variable_in_the_command_of_the_refusal(self):
+        self.assertIn('&& gh issue close $n --repo o/r --comment "$(cat F)"', self.hook("for n in 5 6; do gh issue close $n --repo o/r --comment hi; done") or "")
+
+    def test_a_relative_file_counts_only_in_the_folder_it_was_checked_in(self):
+        check, close = "public-text-check --repo o/r --file comment=%s", 'gh issue close 5 --repo o/r --comment "$(cat %s)"'
+        for good in (check + " && " + close, "cd /tmp && " + check + " && " + close):
+            with self.subTest(good):
+                self.assertIsNone(self.hook(good % ("n", "n")))
+        self.assertIsNone(self.hook((check + " && cd /tmp && " + close) % ("/tmp/n", "/tmp/n")))
+        for step in ("cd /tmp", "pushd /tmp"):
+            with self.subTest(step):
+                self.assertIn("nothing has checked", self.hook((check + " && " + step + " && " + close) % ("n", "n")) or "")
+
+    def test_the_repository_is_the_one_gh_posts_to(self):
+        for command in ("GH_REPO=o/r gh issue reopen 5 -c hi", "GH_REPO=github.com/o/r gh issue comment 5 --body hi"):
+            with self.subTest(command):
+                self.assertIn("--repo o/r ", self.hook(command) or "")
+        self.assertIsNone(self.hook("GH_REPO=o/hidden gh issue reopen 5 -c hi"))
+        with mock.patch.dict(self.env, GH_REPO="o/r"):
+            self.assertIn("--repo o/r ", self.hook("gh issue reopen 5 -c hi") or "")
 
     def test_a_refusal_is_one_row_in_the_guard_log_without_the_note(self):
         log = self.home / ".local/state/agent-harness/guard.jsonl"
