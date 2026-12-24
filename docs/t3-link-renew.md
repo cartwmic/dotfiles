@@ -91,4 +91,4 @@ Course-change thresholds: a plane-sync source at 2 failures in a row, any missed
 ## What the retirement dropped
 
 - `schedules-check.timer` and its service are gone (`91_retire_schedules_check_timer.sh` removes them where they are still installed). Its `coordinator schedules check` has nothing left to check: every approved schedule is a T3 workflow or a systemd timer on the approvals file, and the watchdog's missed-wake rule reads that file.
-- The T3 pin check (`t3_pin_check.py --notify`) ran as that unit's `ExecStopPost`. It has no scheduler now; run `t3_pin_check.py` by hand after a `t3 update`. A scheduled replacement is a follow-up.
+- The T3 pin check (`t3_pin_check.py --notify`) ran as that unit's `ExecStopPost`. It has no scheduler now; run `t3_pin_check.py` by hand after a T3 update. A scheduled replacement is a follow-up.
