@@ -30,6 +30,7 @@ WAIT_S = 30 * 60   # past updates here took 4 to 15 minutes
 TELL_S = 23 * 3600   # a message still waiting then stays for the next night, which must begin
 CHECKS = 60        # one every 3 seconds, for T3's view of the programs
 RUN = os.urandom(4).hex()   # one night
+SAID = []   # why the first try to send a message failed
 MISE = {"antigravity": "antigravity-cli", "cursor": "cursor-agent"}   # the programs T3 cannot update, and mise's names for them
 
 
@@ -207,7 +208,10 @@ class World:
 
     def call(self, row, *what, seconds=60):
         """What the other half says on that machine, or None."""
-        command, text = ["python3", "-I", "-", "there", *what], Path(__file__).read_text()
+        if "login" in row:   # a desktop app far away
+            command, text = ["node", str(Path(__file__).with_name("t3_far.mjs")), what[0], row["login"], *what[1:]], ""
+        else:
+            command, text = ["python3", "-I", "-", "there", *what], Path(__file__).read_text()
         try:
             said = self.kubectl("-n", row["name"], "exec", "-i", row["pod"], "-c", "t3", "--", *command, seconds=seconds, text=text) if "pod" in row else run(*command, seconds=seconds, text=text).stdout
             return json.loads(said)
@@ -230,29 +234,43 @@ class World:
         return borrow("agent-harness/hooks/check_files_watch.py", "send")(HOME, text)
 
 
+def asleep(seen):
+    """Whether t3_far.mjs itself says that the machine does not answer. No word from it is a fault here."""
+    return seen.get("answers", "") is None
+
+
 def visit(world, row, newest, line):
     """One machine. Fills its log line."""
-    seen = world.call(row, "look") or {}
+    seen, app = world.call(row, "look") or {}, "login" in row   # a desktop app keeps no record, may install a newer build still, and sleeps with its machine
     line["before"] = line["after"] = seen.get("answers")
     if not line["before"]:
-        raise Failed("T3 does not answer")
+        if app and asleep(seen):
+            return line.update(result="skipped", why="it does not answer")
+        raise Failed(seen.get("failed") or ("the look at it ended without a word" if app else "T3 does not answer"))
     if number(newest) > number(line["before"]):
         begun = away = world.now()
-        refused = (world.call(row, "update", newest, seconds=700) or {}).get("refused")
-        if refused:
-            raise Failed("T3 refused the update to %s: %s" % (newest, refused))
+        said = world.call(row, "update", newest, seconds=1800 if app else 700) or {}
+        if said.get("lost"):   # before the install, so nothing was installed
+            if asleep(world.call(row, "look") or {}):
+                return line.update(result="skipped", why="it stopped answering before the install")
+            raise Failed("%s was not installed: %s" % (newest, said["lost"]))
+        if said.get("refused"):
+            raise Failed("T3 refused the update to %s: %s" % (newest, said["refused"]))
+        if app:   # the download took its own time
+            begun = away = world.now()
         earlier, seen = seen.get("id"), {}
-        while (seen.get("answers"), seen.get("status")) != (newest, "committed"):   # "accepted" is no success; from here on the job only looks
+        while number(seen.get("answers") or "") < number(newest) if app else (seen.get("answers"), seen.get("status")) != (newest, "committed"):   # "accepted" is no success; from here on the job only looks
             line["after"] = seen.get("answers")
             if seen.get("answers") and seen.get("id") != earlier and seen.get("status") in ("rolled-back", "failed"):
                 raise Failed("%s went back to %s by itself (%s)" % (newest, seen["answers"], seen.get("reason")))
             if world.now() - begun > WAIT_S:
                 raise Failed("%s is not there after %d minutes. T3 was left alone" % (newest, WAIT_S // 60))
-            world.sleep(15)
+            world.sleep(60 if app else 15)   # each look at an app reads its login
             seen = world.call(row, "look") or {}
             away = world.now() if seen.get("answers") == line["before"] else away
-        line.update(after=newest, minutes_away=round((world.now() - away) / 60, 1))
-    line["programs"] = world.call(row, "programs", seconds=3600) or [{"program": "every program", "result": "failed", "why": "no answer"}]
+        line.update(after=seen["answers"], minutes_away=round((world.now() - away) / 60, 1))
+    if not app:   # its login has no right to
+        line["programs"] = world.call(row, "programs", seconds=3600) or [{"program": "every program", "result": "failed", "why": "no answer"}]
 
 
 def entry(world, machine, **more):
@@ -288,9 +306,12 @@ def deliver(world):
         error = world.tell(unsent.read_text()) if unsent.exists() else None
         if not error:
             unsent.unlink(missing_ok=True)
-        return error
     except Exception as broken:   # nothing about a message may stop a night
-        return "%s: %s" % (type(broken).__name__, broken)
+        error = "%s: %s" % (type(broken).__name__, broken)
+    if error and not SAID:   # once a run
+        SAID.append(error)
+        print("t3-nightly: T3 did not take the message (%s); it waits in %s" % (error, unsent), flush=True)
+    return error
 
 
 def log(line):
