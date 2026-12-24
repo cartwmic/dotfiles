@@ -48,6 +48,7 @@ for line in sys.stdin:
     if "id" in asked:
         print(json.dumps({"id": asked["id"], "result": answer}), flush=True)
 """ % sys.executable,
+    "mise": '#!/bin/sh\necho "$@" >> "$HOME/mise-ran"\n',
     # after its own flags come the command and its arguments, as systemd-run takes them
     "systemd-run": '#!/bin/sh\n[ -e "$HOME/no-systemd" ] && exit 1\nwhile [ "${1#--}" != "$1" ]; do shift; done\necho x >> "$WORLD/starts"\nsetsid sh -c \'"$@"; echo > "$WORLD/ended"\' sh "$@" &\n',
     # MODE (a file): "down" = no answer, "broken" = the connection ends after the start, "late" = the time limit there, "wait" = say `asked`, then hold until `go` (`asked`, `go` and `ended` are pipes)
@@ -67,8 +68,11 @@ eval "exec ${last##* -- }"
 }
 # The dotfiles' script for T3's settings: the window is part of the program's entry, idleCompaction is not.
 SETTINGS_SCRIPT = """#!/usr/bin/env python3
-import json, sys
+import json, os, subprocess, sys
 s = json.load(sys.stdin)
+hook = os.path.expanduser("~/at-render")   # a test's own step while the file is rendered; $1 is the chezmoi command
+if os.path.exists(hook):
+    subprocess.run(["sh", hook, open("/proc/%%d/cmdline" %% os.getppid()).read().replace("\\0", " ")])
 s["providerInstances"]["claudeAgent"]["config"] = {"autoCompactWindow": "%s"}
 s["idleCompaction"] = "%s"
 print(json.dumps(s, indent=2))
@@ -101,7 +105,8 @@ class World(unittest.TestCase):
         subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(cls.w / "remote.git")], check=True)
         subprocess.run(["git", "clone", "-q", str(cls.w / "remote.git"), str(cls.w / "author")], check=True, capture_output=True)
         cls.source({"dot_rules": "one\n", ".chezmoiignore": '{{ dig "without" "" . }}\n', "dot_config/agent-harness/create_seat-models.json": "{}\n", "dot_t3/private_userdata/modify_private_settings.json": SETTINGS_SCRIPT % ("500000", "off"),
-                    "run_onchange_after_10_mark.sh": '#!/bin/sh\necho ran >> "$HOME/script-ran"\n# one\n'})
+                    "run_onchange_after_10_mark.sh": '#!/bin/sh\necho ran >> "$HOME/script-ran"\n# one\n',
+                    "run_onchange_after_96_container_codex_hook_trust.sh": '#!/bin/sh\n[ -e "$HOME/no-trust" ] || rm -f "$HOME/codex-untrusted"\n'})
         for name in ("here", "there"):
             cls.make_home(cls.w / name)
         here = cls.w / "here"
@@ -383,6 +388,56 @@ class Following(World):
         self.assertEqual(self.follow()["waiting"], [])
         self.assertEqual((self.settings(self.there)["idleCompaction"], (self.there / "gate-asked").read_text()), ("on", "asked\n"))   # one question for both writes
 
+    def test_t3s_settings_are_rendered_before_the_look_and_never_after_it(self):
+        self.source({"dot_t3/private_userdata/modify_private_settings.json": SETTINGS_SCRIPT % ("300000", "on")})
+        self.move_here()
+        (self.there / "at-render").write_text('echo "$1" >> "$HOME/renders"\n')
+        self.settings(self.here, sidebarAutoSettleAfterDays=5)
+        self.assertEqual(self.follow()["outcome"], "followed")
+        renders = (self.there / "renders").read_text().splitlines()
+        self.assertIn(" cat ", renders[-1])
+        self.assertFalse([line for line in renders if " apply " in line])
+        after = self.settings(self.there)
+        self.assertEqual((after["idleCompaction"], after["sidebarAutoSettleAfterDays"]), ("on", 5))
+        status = self.run_here("chezmoi", "status", HOME=str(self.there))
+        self.assertEqual((status.returncode, status.stdout), (0, ""), status.stderr)
+
+    def test_what_t3_writes_while_its_settings_are_rendered_is_kept(self):
+        self.source({"dot_t3/private_userdata/modify_private_settings.json": SETTINGS_SCRIPT % ("300000", "on")})
+        self.move_here()
+        write = 'case "$1" in *" cat "*) %s sed -i "s/\\"theme\\": \\"[a-z]*/&x/" "$HOME/.t3/userdata/settings.json" ;; esac\n'
+        (self.there / "at-render").write_text(write % "")   # at every render: it gives up and leaves the file to the next run
+        row = self.follow()
+        self.assertEqual((row["outcome"], row["reason"]), ("skipped", "T3 kept writing its settings file there"))
+        self.assertEqual((self.settings(self.there)["theme"], self.settings(self.there)["idleCompaction"]), ("therexxx", "off"))
+        (self.there / "at-render").write_text(write % 'mkdir "$HOME/wrote" 2>/dev/null &&')   # once
+        self.assertEqual(self.follow()["outcome"], "followed")
+        self.assertEqual((self.settings(self.there)["theme"], self.settings(self.there)["idleCompaction"]), ("therexxxx", "on"))
+
+    def test_a_codex_without_trust_in_our_hooks_gets_one_more_try_and_never_fails_the_run(self):
+        self.assertEqual(self.follow()["codex"], "trusted")
+        self.assertFalse((self.there / "mise-ran").exists())
+        (self.there / "codex-untrusted").touch()
+        (self.there / "no-trust").touch()   # the trust step fails again
+        row = self.follow()
+        self.assertEqual((row["outcome"], row["codex"]), ("followed", "untrusted"))
+        self.assertEqual(self.compare()[1]["different"], ["trust of the Codex hooks"])
+        (self.there / "no-trust").unlink()
+        self.assertEqual((self.follow()["codex"], (self.there / "mise-ran").read_text()), ("repaired", "install codex\n" * 2))
+        self.assertEqual(self.compare()[0], 0)
+
+    def test_a_path_taken_here_from_the_same_commit_while_a_run_is_at_work_arrives_too(self):
+        change = self.source({"dot_rules": "two\n", "dot_other": "new\n"})
+        (self.w / "mode").write_text("wait")
+        self.assertEqual(self.apply("--contains", change, "--leave-pending", "~/.rules", "~/.other").returncode, 0)
+        self.wait_for("asked")
+        (self.w / "mode").unlink()
+        self.assertEqual(self.apply("--contains", change, "~/.rules").returncode, 0)
+        self.assertEqual(self.followed()["reason"], "a T3 update or another run has the lock")
+        subprocess.run(["sh", "-c", 'echo > "$1"', "sh", str(self.w / "go")], check=True, timeout=60)
+        self.assertEqual(self.followed()["outcome"], "followed")
+        self.assertEqual((self.rules_there(), [row["outcome"] for row in self.log()]), ("two\n", ["skipped", "followed", "followed"]))
+
     def test_a_process_that_cannot_be_started_is_one_line_and_no_failure(self):
         (self.here / "no-systemd").touch()
         done = self.apply("--contains", self.source({"dot_rules": "two\n"}), "--whole-commit")
@@ -489,12 +544,23 @@ class Comparing(World):
         (self.here / ".rules").write_text("by hand\n")
         self.assertEqual(self.compare()[1]["different"], ["pending here, not there: ~/.rules"])
         (self.there / ".rules").write_text("by hand there\n")
+        self.assertEqual(self.compare()[1]["different"], ["changed by hand there: ~/.rules"])
+        (self.there / ".rules").write_text("by hand\n")   # the same edit on both
         self.assertEqual(self.compare()[0], 0)
         (self.here / ".rules").write_text("one\n")
         self.assertEqual(self.compare()[1]["different"], ["pending there, not here: ~/.rules"])
         (self.here / ".rules").write_text("by hand\n")
         dump(self.there / ".config/chezmoi/chezmoi.json", {"data": {"profile": "personal", "without": ".rules"}})
         self.assertEqual(self.compare()[0], 0)
+
+    def test_an_edit_there_to_a_file_that_is_only_pending_here_is_named(self):
+        self.source({"dot_rules": "two\n"})
+        for home in (self.here, self.there):
+            git(home / ".local/share/chezmoi", "pull", "-q", "--ff-only")
+        (self.there / ".rules").write_text("one\n")
+        self.assertEqual(self.compare()[0], 0)   # an older version on both
+        (self.there / ".rules").write_text("by hand\n")
+        self.assertEqual(self.compare()[1]["different"], ["changed by hand there: ~/.rules"])
 
     def test_a_program_entry_that_differs_is_named(self):
         self.settings(self.there, providerInstances={"claudeAgent": {"driver": "claudeAgent", "config": {"autoCompactWindow": "1"}}, "codex": {"driver": "codex"}})

@@ -28,7 +28,8 @@ from pathlib import Path
 sys.dont_write_bytecode = True   # no compiled copy beside the safety checks, one of which --tell loads
 HOME = os.path.expanduser("~")
 STATE = os.path.join(HOME, ".local/state/agent-ops")
-SETTINGS = os.path.join(HOME, ".t3/userdata/settings.json")
+T3_SETTINGS = ".t3/userdata/settings.json"
+SETTINGS = os.path.join(HOME, T3_SETTINGS)
 SEATS = os.path.join(HOME, ".config/agent-harness/seat-models.json")   # which model each role runs on; chezmoi creates it once and never changes it
 PROC = os.environ.get("AGENT_HOST_SYNC_PROC", "/proc")   # the tests give a folder of their own
 FOLLOW_LIMIT = 900    # seconds for one apply there; the limit runs there, because one here would leave the apply running
@@ -75,6 +76,16 @@ def head(source):
 def pending(leave_out):
     """The paths, seen from the home folder, that this computer has not taken from its checkout, or that were changed on it by hand."""
     return [line[3:] for line in run("chezmoi", "status", "--exclude=" + leave_out, check=True).stdout.splitlines()]
+
+
+def edited():
+    """{path: a hash of its content} of the pending files that were changed since chezmoi last wrote them (the first column of `chezmoi status`), without T3's settings file: T3 writes it all the time."""
+    found = {}
+    for line in run("chezmoi", "status", "--exclude=scripts,externals", check=True).stdout.splitlines():
+        path = os.path.join(HOME, line[3:])
+        if line[0] != " " and line[3:] != T3_SETTINGS:
+            found[line[3:]] = hashlib.sha256(Path(path).read_bytes()).hexdigest() if os.path.isfile(path) else None
+    return found
 
 
 def installed(name, path):
@@ -128,13 +139,27 @@ def replace(path, text):
     os.replace(handle.name, path)
 
 
-def set_chosen(wanted):
-    """Make the CHOSEN_HERE settings equal to `wanted` and touch no other key."""
-    live = load(SETTINGS)
-    new = {key: value for key, value in live.items() if key not in CHOSEN_HERE or key in wanted}
-    new.update(wanted)
-    if new != live:
-        replace(SETTINGS, json.dumps(new, indent=2, ensure_ascii=False) + "\n")
+def take_settings(wanted, held):
+    """Bring T3's settings file to the commit in place, with the CHOSEN_HERE settings equal to `wanted`, in one write that is ready before the look at T3 and its chats: T3 ends the running chats of a program whose entry in
+    `providerInstances` changes. While such a chat runs, or the file is pending on the other computer too, only the chosen settings are written. Returns (why nothing was written, the files left waiting)."""
+    for _ in range(3):
+        with open(SETTINGS, encoding="utf-8") as handle:
+            before = handle.read()
+        live = json.loads(before)
+        new = live if T3_SETTINGS in held else json.loads(run("chezmoi", "cat", SETTINGS, check=True).stdout)
+        old, entries = live.get("providerInstances") or {}, new.get("providerInstances") or {}
+        changed = {(old.get(name) or entries.get(name)).get("driver") for name in set(old) | set(entries) if old.get(name) != entries.get(name)}
+        if reason := t3_updates():
+            return reason, []
+        waits = chat_runs(changed)
+        result = {**{key: value for key, value in (live if waits else new).items() if key not in CHOSEN_HERE}, **wanted}
+        with open(SETTINGS, encoding="utf-8") as handle:
+            if handle.read() != before:   # T3 wrote it meanwhile: start again from what it wrote
+                continue
+        if result != live:
+            replace(SETTINGS, json.dumps(result, indent=2, ensure_ascii=False) + "\n")
+        return None, ["~/" + T3_SETTINGS] if waits else []
+    return "T3 kept writing its settings file there", []
 
 
 def set_seats(text):
@@ -145,35 +170,6 @@ def set_seats(text):
         same = False
     if not same:
         replace(SEATS, text)
-
-
-def there_apply(commit, wanted, seats, held):
-    """Take the commit without the paths in `held`, which are pending on the other computer too; T3's settings file last and only when that ends no chat: T3 ends the running chats of a program whose entry in `providerInstances` changes."""
-    result = {"was": head(source_dir()), "outcome": "skipped", "waiting": []}
-    if reason := t3_updates():
-        return dict(result, reason=reason)
-    leave = [word for path in held for word in ("--leave-pending", os.path.join(HOME, path))]
-    word = apply_outcome("--contains", commit, "--whole-commit", "--leave-pending", SETTINGS, *leave)
-    if word:
-        return dict(result, outcome="skipped" if word in ("open-runs", "stopped") else "failed", reason="dotfiles-apply there: " + word)
-    live, new = load(SETTINGS), json.loads(run("chezmoi", "cat", SETTINGS, check=True).stdout)
-    old, entries = live.get("providerInstances") or {}, new.get("providerInstances") or {}
-    changed = {(old.get(name) or entries.get(name)).get("driver") for name in set(old) | set(entries) if old.get(name) != entries.get(name)}
-    if reason := t3_updates():   # once more: the apply took a while
-        return dict(result, reason=reason)
-    if new != live and os.path.relpath(SETTINGS, HOME) not in held:
-        if chat_runs(changed):
-            result["waiting"] = ["~/.t3/userdata/settings.json"]
-        else:   # right after the look, from the commit the apply above has just put in place: no second question to the gate, which could answer with a newer commit
-            run("chezmoi", "--no-tty", "apply", "--exclude=scripts", SETTINGS, check=True)
-    set_chosen(wanted)
-    set_seats(seats)
-    return dict(result, outcome="followed", reason=None)
-
-
-def remote_address(name):
-    """The address of a shared project's checkout without its scheme, or None."""
-    return re.sub(r"^\w+://|\.git$", "", run("git", "-C", os.path.join(HOME, "git", name), "remote", "get-url", "origin").stdout.strip()) or None
 
 
 def codex_hooks_trusted():
@@ -190,6 +186,36 @@ def codex_hooks_trusted():
         return False
     ours = [hook for entry in answer.get("data", []) for hook in entry.get("hooks", []) if str(hook.get("sourcePath", "")).endswith("hooks.json")]
     return bool(ours) and all(hook.get("trustStatus") in ("trusted", "managed") for hook in ours)
+
+
+def trust_codex():
+    """One word on Codex's trust in our hooks. The install and the trust step end well when they fail, so that the pod starts, and chezmoi does not run them again: they get one more try here. No failure goes further than the word."""
+    if codex_hooks_trusted():
+        return "trusted"
+    run("timeout", "120", "mise", "install", "codex")
+    run("timeout", "120", "sh", "-c", run("chezmoi", "cat", os.path.join(HOME, "96_container_codex_hook_trust.sh")).stdout)
+    return "repaired" if codex_hooks_trusted() else "untrusted"
+
+
+def there_apply(commit, wanted, seats, held):
+    """Take the commit without the paths in `held`, which are pending on the other computer too; then the seat list, T3's settings file and Codex's trust."""
+    result = {"was": head(source_dir()), "outcome": "skipped", "waiting": []}
+    if reason := t3_updates():
+        return dict(result, reason=reason)
+    leave = [word for path in held for word in ("--leave-pending", os.path.join(HOME, path))]
+    word = apply_outcome("--contains", commit, "--whole-commit", "--leave-pending", SETTINGS, *leave)
+    if word:
+        return dict(result, outcome="skipped" if word in ("open-runs", "stopped") else "failed", reason="dotfiles-apply there: " + word)
+    set_seats(seats)
+    reason, waiting = take_settings(wanted, held)
+    if reason:
+        return dict(result, reason=reason)
+    return dict(result, outcome="followed", reason=None, waiting=waiting, codex=trust_codex())
+
+
+def remote_address(name):
+    """The address of a shared project's checkout without its scheme, or None."""
+    return re.sub(r"^\w+://|\.git$", "", run("git", "-C", os.path.join(HOME, "git", name), "remote", "get-url", "origin").stdout.strip()) or None
 
 
 def look():
@@ -223,7 +249,7 @@ def look():
     things["login model hub"] = bool(run("sh", "-c", claude.get("apiKeyHelper") or "false").stdout.strip())
     things["login 1Password"] = bool(os.environ.get("OP_SERVICE_ACCOUNT_TOKEN")) or os.path.exists(os.path.join(HOME, ".config/agent-harness/op-service-token"))
     return {"commit": head(source), "dirty": bool(run("git", "-C", source, "status", "--porcelain", check=True).stdout.strip()), "things": things, "versions": versions,
-            "pending": pending("scripts,externals"), "managed": run("chezmoi", "managed", "--exclude=scripts,externals", check=True).stdout.splitlines()}
+            "pending": pending("scripts,externals"), "edited": edited(), "managed": run("chezmoi", "managed", "--exclude=scripts,externals", check=True).stdout.splitlines()}
 
 
 # --- on this computer ----------------------------------------------------------------------------------------------------------------------------------------
@@ -296,37 +322,49 @@ def seat_list():
         return None
 
 
-def follow_once(commit, source):
-    """(outcome, reason, minutes behind, files left waiting) of one try. The lock is held until the apply there has ended: a T3 update must not meet it."""
+def to_send(commit):
+    """What a run makes the agent host equal to: the commit, the chosen settings, the seat list and what is pending here."""
+    return [commit, {key: value for key, value in load(SETTINGS).items() if key in CHOSEN_HERE}, seat_list(), held_here()]
+
+
+def follow_once(commit, row):
+    """One try, its result written into `row`. Returns what was sent. The lock is held until the apply there has ended: a T3 update must not meet it."""
     with open(os.path.join(HOME, ".config/agent-harness/agent-host-follow"), encoding="utf-8") as handle:
         if handle.read().strip() != "on":
-            return "skipped", "following is switched off", None, []
+            row.update(outcome="skipped", reason="following is switched off")
+            return None
     os.makedirs(STATE, exist_ok=True)
     with open(os.path.join(STATE, "t3-nightly.lock"), "a", encoding="utf-8") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            return "skipped", "a T3 update or another run has the lock", None, []
-        wanted = {key: value for key, value in load(SETTINGS).items() if key in CHOSEN_HERE}
+            row.update(outcome="skipped", reason="a T3 update or another run has the lock")
+            return None
+        sent = to_send(commit)
         try:
-            answer = on_agent_host(FOLLOW_LIMIT, "there-apply", commit, json.dumps([wanted, seat_list(), held_here()]))
+            answer = on_agent_host(FOLLOW_LIMIT, "there-apply", commit, json.dumps(sent[1:]))
         except Unreachable as error:
-            return "skipped", str(error), None, []
-    return answer["outcome"], answer["reason"], minutes_behind(source, answer["was"]), answer["waiting"]
+            row.update(outcome="skipped", reason=str(error))
+            return None
+    row.update(outcome=answer["outcome"], reason=answer["reason"], minutes_behind=minutes_behind(source_dir(), answer["was"]), waiting=answer["waiting"], codex=answer.get("codex"))
+    return sent
 
 
 def follow(commit):
     while True:
-        began = time.time()
+        began, sent = time.time(), None
+        row = {"commit": commit, "outcome": "failed", "reason": None, "minutes_behind": None, "waiting": [], "codex": None}
         try:
-            source = source_dir()
-            outcome, reason, behind, waiting = follow_once(commit, source)
+            sent = follow_once(commit, row)
         except Exception as error:   # nobody watches this process: the log line is all there is
-            outcome, reason, behind, waiting = "failed", str(error) if type(error) is RuntimeError else type(error).__name__, None, []
-        log(began, "follow", commit=commit, outcome=outcome, reason=reason, minutes_behind=behind, waiting=waiting)
-        if outcome != "followed" or head(source) == commit:
-            return 0 if outcome != "failed" else 1
-        commit = head(source)   # this computer moved on meanwhile, and that run found the lock taken
+            row["reason"] = str(error) if type(error) is RuntimeError else type(error).__name__
+        log(began, "follow", **row)
+        if row["outcome"] != "followed":
+            return 0 if row["outcome"] == "skipped" else 1
+        now = to_send(head(source_dir()))
+        if now == sent:
+            return 0
+        commit = now[0]   # this computer moved on meanwhile, and the run of that apply found the lock taken
 
 
 def left_waiting():
@@ -349,6 +387,7 @@ def differences(here, there, behind, waiting):
     found += ["pending there, not here: ~/" + path for path in there["pending"] if path not in here["pending"] and "~/" + path not in waiting]
     if late or here["commit"] == there["commit"]:
         found += ["pending here, not there: ~/" + path for path in here["pending"] if path not in there["pending"] and path in there["managed"]]
+    found += ["changed by hand there: ~/" + path for path, content in there["edited"].items() if path in here["pending"] and here["edited"].get(path, "not edited") != content]
     mine, theirs = here["things"], there["things"]
     for name in sorted(set(mine) | set(theirs)):
         on_its_way = here["commit"] != there["commit"] and not late and name.startswith(FROM_THE_COMMIT)
