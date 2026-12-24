@@ -1346,10 +1346,11 @@ const told=(run,seat)=>/Last time you said it does not fit.*/.exec(run.agents.fi
 says=name=>unfit(name===first.name?'It drops line 2.':'It adds a page.');
 await review();
 assert.match(cli('settle','7'),new RegExp(doubt(first)+' \\| NOT MARKED \\| serious \\| fits \\| It drops line 2'));
-settle('declined',doubt(first),doubt(second));
+settle('declined',doubt(first)); cli('settle','7',doubt(second),'declined','The page was asked for.');
 await reject('',/reviewers said it does not fit what the owner approved\. Await owner decision fits,/,[7],'',{change:null});
 const ask=asked();
-assert.match(ask.decision,new RegExp(first.name+': It drops line 2\\. '+second.name+': It adds a page\\. A yes allows'));
+assert.equal(ask.recommendation,'The lead would merge it. The reason: Line 2 is in. The page was asked for.');
+assert.match(ask.decision,new RegExp('reviewer '+first.name+' says: It drops line 2\\. And reviewer '+second.name+' says: It adds a page\\. A yes allows'));
 // The card may have another wording, but the owner has to have read each open doubt on it.
 decision('fits',{...ask,decision:'2 reviewers have said it does not fit. '+first.name+': It drops line 2.'},'approve','yes');
 await reject('',/Owner decision fits does not match this request/,[7],'',{change:null});
@@ -3168,8 +3169,8 @@ assert.match(ask.decision,/It loses a space\. The lead says: because/);
 assert.notEqual(ask.key,R.markQuestion(record,'1-astra-1',{...mark('declined'),at:'2026-12-22T00:00:01Z'}).key,'asking again is a new card');
 const fits=R.fitsQuestion(record);
 assert.equal(fits.key,R.fitsKey(record)+'1-astra-fits-1-nova-fits');
-assert.equal(fits.decision,'Merge cartwmic/scratch#7 although a reviewer says it does not fit what you approved? '+
- 'astra: It drops line 2. nova: It adds a page. A yes allows the merge as it is. A no stops it until this is solved.');
+assert.equal(fits.decision,'Merge change 7 although a reviewer says it does not fit what you approved? In cartwmic/scratch, '+
+ 'reviewer astra says: It drops line 2. And reviewer nova says: It adds a page. A yes allows the merge as it is. A no stops it until this is solved.');
 // A round later one reviewer took its doubt back and the other gave a new one. The owner reads that one and the lead's reason.
 record=R.newRound(record,at('b'));
 record=R.addReview(record,2,done(a,{fits:false,fitsReason:'It drops line 3.'}),[]);
@@ -3177,9 +3178,9 @@ record=R.addReview(record,2,done(b),[]);
 record=R.addMark(record,'2-astra-fits',mark('declined','Line 3 is in the next change.'));
 const later=R.fitsQuestion(record);
 assert.equal(later.key,R.fitsKey(record)+'1-astra-fits-1-nova-fits-2-astra-fits');
-assert.equal(later.decision,'Merge cartwmic/scratch#7 although a reviewer says it does not fit what you approved? '+
- 'astra: It drops line 3. Other doubts, solved, no longer raised or asked on their own card: 2. A yes allows the merge as it is. A no stops it until this is solved.');
-assert.equal(later.recommendation,'The lead would merge it: Line 3 is in the next change.');
+assert.equal(later.decision,'Merge change 7 although a reviewer says it does not fit what you approved? In cartwmic/scratch, '+
+ 'reviewer astra says: It drops line 3. Other doubts, solved, no longer raised or asked on their own card: 2. A yes allows the merge as it is. A no stops it until this is solved.');
+assert.equal(later.recommendation,'The lead would merge it. The reason: Line 3 is in the next change.');
 """)
 
 

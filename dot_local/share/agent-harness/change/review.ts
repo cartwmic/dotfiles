@@ -262,16 +262,17 @@ export function shownDoubts(record: ReviewRecord): Finding[] {
 
 // The owner is asked when a doubt is open and two reviewers raised one. The key names every doubt raised, not the head or
 // what is still open, so the answer holds until there is a new doubt. The advice is why the lead would merge all the same.
+// The question and the advice each start with one short sentence: the check-in shows only that (workflow_clients/plain_sentence.py).
 export function fitsQuestion(record: ReviewRecord) {
   const { raised } = doubts(record), last = shownDoubts(record);
   if (!last.length || new Set(raised.map(item => item.reviewer)).size < 2) return;
   const others = raised.length - last.length;
   return ownerQuestion(fitsKey(record) + raised.map(item => item.id).join("-"),
-    "Merge " + record.repo + "#" + record.pr + " although a reviewer says it does not fit what you approved? " +
-      last.map(item => item.reviewer + ": " + item.breaks).join(" ") +
+    "Merge change " + record.pr + " although a reviewer says it does not fit what you approved? In " + record.repo + ", " +
+      last.map(item => "reviewer " + item.reviewer + " says: " + item.breaks).join(" And ") +
       (others ? " Other doubts, solved, no longer raised or asked on their own card: " + others + "." : "") +
       " A yes allows the merge as it is. A no stops it until this is solved.",
-    "The lead would merge it: " + last.map(item => record.marks[item.id]?.reason).join(" "));
+    "The lead would merge it. The reason: " + last.map(item => record.marks[item.id]?.reason).join(" "));
 }
 
 // The findings the lead gave this mark, with the reason. Without a mark, the ones nobody marked.
