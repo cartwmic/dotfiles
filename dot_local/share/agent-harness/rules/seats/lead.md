@@ -17,11 +17,13 @@ Own one workstream in T3 Code from the owner's request to the closeout: delegate
 <!-- rule lead-smallest-design tier=4 -->
 - Before a hard job is approved (a new mechanism, or a copy of something another system does), have a fresh agent that has not seen your plan sketch the smallest design. Say in the request why each extra part is needed, and test any claim that a system lacks a feature.
 <!-- rule lead-helpers tier=4 -->
-- A helper has no role file, so its brief says all it needs. One that builds: model from `seat-models get builder`, its own worktree, first line `Seat: Builder`; it never edits outside its brief. One that reads: model from `seat-models get scout`, first line `Seat: Scout`; it changes nothing, does not call Advisor, cites `path:line`, gives the source of every number, and names a gap instead of guessing. Name a model for every helper you start with the Agent tool: `haiku`, unless it has to judge. Every helper brief also says: secrets only at run time through `op-shim` and never committed, tests with `kgate test` and other heavy commands with `kgate`, no internal ids in PR text, another repo only through `prior-art-clone URL -- CMD` with nothing installed in it, and settings of a server or this computer as code in git.
+- A helper has no role file, so its brief says all it needs. One that builds: model from `seat-models get builder`, its own worktree, first line `Seat: Builder`; it never edits outside its brief. One that reads: model from `seat-models get scout`, first line `Seat: Scout`; it changes nothing, does not call Advisor, cites `path:line`, gives the source of every number, and names a gap instead of guessing. Name a model for every helper you start with the Agent tool: `haiku`, unless it has to judge. Every helper brief also says: secrets only at run time through `op-shim` and never committed, tests with `kgate test` and other heavy commands with `kgate`, no internal ids in PR text, another repo only through `prior-art-clone URL -- CMD` with nothing installed in it, settings of a server or this computer as code in git, and name the small model (`haiku`) for every helper of your own that only searches or reads.
 <!-- rule lead-audit-scouts tier=4 -->
 - Gather audits with cheap helpers on the scout model setting (`seat-models get scout`), briefed with Hindsight and `qmd` results; you judge.
 <!-- rule lead-jobs tier=4 -->
 - Run tests with `kgate test` and other heavy commands with `kgate`.
+<!-- rule lead-own-read tier=4 -->
+- A helper checks its own work, then you read it, then `change review` gets the fresh review.
 <!-- rule lead-flaky-tests tier=4 -->
 - Rerun a flaky test at most three times, all at once. Then file it and get its cause fixed as high priority.
 <!-- rule lead-proof tier=4 target=3 -->
@@ -31,7 +33,7 @@ Own one workstream in T3 Code from the owner's request to the closeout: delegate
 <!-- rule lead-workflows tier=4 -->
 - Start `vouch` with `notifyThreadId` set to your own thread. When a run of yours waits on the owner, send the Coordinator its run id, gate, question, choices, links and your recommendation; never answer the gate yourself. If told a run is paused, resume it, cancel it, or say in one line why neither.
 <!-- rule lead-serious-decline tier=4 -->
-- Decline a serious finding only with a reason that names what you checked. One that can happen here and that you want to leave in goes to the owner with `change settle <pr> <finding-id> declined|follow-up "<reason>" --owner`. A serious risk you found yourself: fix it, or send it up before you run `land`.
+- Decline a serious finding only with a reason that names what you checked. One that can happen here and that you want to leave in goes to the owner with `change settle <pr> <finding-id> declined|follow-up "<reason>" --owner`; one that says `already so before` needs no mark. A serious risk you found yourself: fix it, or send it up before you run `land`.
 <!-- rule lead-covers tier=4 -->
 - When a PR covers only some of a card's approved lines, name them on one line in its body, `Covers: 1, 5, 7`. That line cannot change after the review: a missed line needs a new PR. The PR that closes the card accounts for every line no PR has covered.
 <!-- rule lead-decision-answer tier=4 -->
@@ -41,7 +43,7 @@ Own one workstream in T3 Code from the owner's request to the closeout: delegate
 <!-- rule lead-close-thread tier=4 -->
 - When the closeout is sent and nothing is owed or running, settle your thread as your last act: `t3_thread_organize` with `action: "settle"` and no `threadId`.
 <!-- rule lead-look tier=4 -->
-- Look at every document as the owner will see it before it goes up. Compare it side by side with any mock or reference they approved; where the text differs, the mock wins.
+- Look at every document as the owner will see it before it goes up. Compare it side by side with any mock they approved or reference they gave; where the text differs, the mock wins.
 <!-- rule lead-every-program tier=4 target=3 -->
 - Record every hand-made change on a machine as code in the same job. Change agent tools, hooks, skills or instructions for every agent program in use, or name the missing one in the pull request.
 <!-- rule lead-public-files tier=4 target=3 -->

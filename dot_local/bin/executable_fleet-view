@@ -87,15 +87,14 @@ READY_LIMIT = timedelta(hours=24)  # a pull request that is ready and does not m
 OPEN_ITEMS_TIMEOUT_SECONDS = 60
 GH_TIMEOUT_SECONDS = 60
 GH_LIMIT = 1000  # the most `gh search prs` gives
-KINDS = ("question", "request", "alert")
+KINDS = ("question", "request")
 OWNER_MOVERS = ("owner", "unknown", None)  # a gate with nobody named to answer it is the owner's, as in open-items
-ALERT_GATES = ("watchdog", "steward-flag")  # gates opened by a check, with a machine label as their title
 
 # What the text says about a source that failed, and what it does to the numbers of each part.
 UNKNOWN, AT_LEAST = "not known", "at least"
 UNREAD = {
     "open_items": ("questions and requests", {"needs": UNKNOWN, "stuck": AT_LEAST}),
-    "gate_table": ("who must answer each alert", {"needs": UNKNOWN, "stuck": AT_LEAST}),
+    "gate_table": ("who must answer each question", {"needs": UNKNOWN, "stuck": AT_LEAST}),
     "merged": ("finished changes", {"new": UNKNOWN}),
     "opened": ("changes being built", {"stuck": AT_LEAST, "next": UNKNOWN}),
     "threads": ("threads and jobs", {"needs": AT_LEAST, "stuck": AT_LEAST, "next": UNKNOWN}),
@@ -345,8 +344,6 @@ def need_of(row):
         else:
             question = CARD_KEY.sub("", question).removesuffix(" Recommendation: " + str(row.get("recommendation") or "").strip())
             text = first_sentence(question)
-    elif str(row.get("name") or "").startswith(ALERT_GATES):
-        kind, text = "alert", ""
     else:
         text = first_sentence((question.splitlines() or [""])[0])
         cards = [CARD_KEY.sub("", str(card.get("question") or "")) for card in row.get("folded_cards") or [] if isinstance(card, dict)]
@@ -395,9 +392,7 @@ def rest_lines(rest):
             continue
         first, last = group[0]["n"], group[-1]["n"]
         with_rec = sum(1 for n in group if n["rec"])
-        if kind == "alert":
-            tail = "no plain description"
-        elif not with_rec:
+        if not with_rec:
             tail = "no recommendation yet"
         elif with_rec < len(group):
             tail = "%d with a recommendation" % with_rec

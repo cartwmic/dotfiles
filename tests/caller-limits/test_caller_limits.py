@@ -31,6 +31,7 @@ FILES = {"hooks/caller_limits.py": "hooks/caller_limits.py", "hooks/guard_deadli
          "hooks/executable_browse_only_antigravity.py": "hooks/browse_only_antigravity.py", "hooks/browse_only_hook.py": "hooks/browse_only_hook.py", "hooks/browse_only.py": "hooks/browse_only.py",
          "hooks/check_files.py": "hooks/check_files.py",
          "seats/seats.json": "seats/seats.json",
+         "workflow_clients/land-evidence.py": "workflow_clients/land-evidence.py",
          "canonical/skills/auditing-obligations/scripts/thread_seats.py": "canonical/skills/auditing-obligations/scripts/thread_seats.py"}
 BOT = {"command": "python3 ~/git/cartwmic-homelab-v2/scripts/homelab-bot/homelab_bot.py queue"}
 # (Claude's tool, its input, Antigravity's name for it, its arguments there)
@@ -527,6 +528,13 @@ class BrowseOnlyInAntigravity(Home):
 
 
 class Reminder(Home):
+    def setUp(self):
+        super().setUp()
+        decision = self.home / ".t3/workflows/decision.ts"  # names Main
+        decision.parent.mkdir()
+        shutil.copy(ROOT / "dot_t3/workflows/decision.ts", decision)
+        self.main_id = re.search(r'^const MAIN_THREAD_ID = "(.+)";$', decision.read_text(), re.M)[1]
+
     def remind(self, brief):
         self.thread("t", brief)
         (self.home / HARNESS / "seats/coordinator.md").write_text("x")
@@ -540,38 +548,41 @@ class Reminder(Home):
         self.assertIn(str(self.home / HARNESS / "seats/coordinator.md"), said)
         self.assertNotIn("Fourth", said)
 
+    def test_only_the_coordinator_is_also_sent_to_its_notes(self):
+        notes = ", and ~/.local/share/coordinator-workspace/STATE.md."
+        self.assertTrue(self.remind("Seat: Coordinator · a model").endswith(notes))
+        self.assertNotIn("STATE.md", self.remind("Seat: Lead · a model"))
+
     def test_it_says_nothing_without_a_role(self):
         self.assertEqual(self.remind("Hello."), "")
 
+    def test_main_whose_first_message_names_no_role_is_sent_to_its_role_file(self):
+        """An ordinary chat of the owner, with the same first message, gets nothing."""
+        said = {}
+        for thread_id in (self.main_id, "another-chat"):
+            self.thread(thread_id, "Hello.", made_by="user")
+            said[thread_id] = self.run_command(command("claude", "SessionStart"), thread_id, "{}").stdout.strip()
+        playbook = self.home / HARNESS / "seats/main.md"
+        self.assertEqual(said, {self.main_id: "Your history was just shortened. You are Main. Before you do anything else, read again, in full: %s." % playbook, "another-chat": ""})
+        self.assertEqual(self.lines("agent-harness/guard.jsonl"), [])
 
-class StopWithRunningJobs(Home):
-    """The shared Stop hook, with a job of thread `t` that really runs."""
-    def setUp(self):
-        super().setUp()
+
+class EndOfTurn(Home):
+    def test_a_building_helper_ends_its_turn_while_its_job_runs(self):
+        """No Stop hook of the shared settings holds it. The job is one that the job counter sees."""
         shutil.copy(SOURCE / "hooks/stop_running_jobs.py", self.home / HARNESS / "hooks/stop_running_jobs.py")
         job = subprocess.Popen(["sleep", "120"], env={**os.environ, "RUN_AND_WAKE_JOB": "job-1"})
         self.addCleanup(job.wait)
         self.addCleanup(job.kill)
         self.write(".local/state/run-and-wake/log.jsonl", {"event": "start", "job": "job-1", "thread": "t", "pid": job.pid, "cmd": ["sleep", "120"]})
-        self.stop = next(h["command"] for g in apps.rendered("claude")["hooks"]["Stop"] for h in g["hooks"] if "stop_running_jobs.py" in h["command"])
-
-    def stops(self, brief):
-        self.thread("t", brief)
-        done = self.run_command(self.stop, "t", "{}")
-        return done.returncode, "job-1" in done.stderr
-
-    def test_a_building_helper_is_held(self):
-        self.assertEqual(self.stops("Seat: Builder · a model\nDo this."), (2, True))
-
-    def test_a_lead_ends(self):
-        self.assertEqual(self.stops("Seat: Lead · a model\nDo this."), (0, False))
-
-    def test_a_brief_that_names_no_seat_ends(self):
-        self.assertEqual(self.stops("Do this."), (0, False))
-
-    def test_a_building_helper_whose_record_cannot_be_read_ends(self):
-        self.hide_record()
-        self.assertEqual(self.run_command(self.stop, "t", "{}").returncode, 0)
+        self.thread("t", "Seat: Builder · a model\nDo this.")
+        self.assertEqual(self.run_command('python3 "$HOME/%s/hooks/stop_running_jobs.py" --count' % HARNESS, "t").stdout.strip(), "1")
+        stops = [h["command"] for g in apps.rendered("claude")["hooks"]["Stop"] for h in g["hooks"]]
+        self.assertTrue(stops)
+        for stop in stops:
+            with self.subTest(stop=stop):
+                done = self.run_command(stop, "t", "{}")
+                self.assertEqual((done.returncode, done.stderr), (0, ""))
 
 
 class Wiring(unittest.TestCase):
@@ -580,13 +591,12 @@ class Wiring(unittest.TestCase):
         group = next(g for g in settings["hooks"]["PreToolUse"] if "caller_limits.py" in g["hooks"][0]["command"])
         self.assertEqual((group["matcher"], group["hooks"][0]["onFailure"], group["hooks"][0]["timeout"]), ("*", "block", 30))
         self.assertEqual([g["matcher"] for g in settings["hooks"]["SessionStart"]], ["compact"])
-        self.assertTrue(any("stop_running_jobs.py" in h["command"] for g in settings["hooks"]["Stop"] for h in g["hooks"]))
         self.assertEqual(settings["permissions"]["deny"], ["Artifact", "ListAgents", "ReportFindings", "ScheduleWakeup", "Workflow"])
         self.assertEqual(settings["env"]["CLAUDE_CODE_DISABLE_ADVISOR_TOOL"], "1")
         every = next(g for g in apps.rendered("antigravity")["agent-harness-shell-guard"]["PreToolUse"] if g["matcher"] == "*")
         self.assertEqual(["caller_limits.py" in h["command"] for h in every["hooks"] if "browse_only_antigravity.py" in h["command"]], [True])  # one entry for both
 
-    def test_the_switch_takes_out_all_five_and_nothing_else(self):
+    def test_the_switch_takes_out_all_four_and_nothing_else(self):
         """The way out before a revert: the script of before knows none of these entries and would leave them. Switched off, it leaves what a computer that never had them gets."""
         on = apps.access.chezmoi("personal", "execute-template", stdin=(ROOT / apps.TEMPLATES["claude"]).read_text())
         switch = "\nCALLER_LIMITS=%s\n"
@@ -598,11 +608,22 @@ class Wiring(unittest.TestCase):
             with self.subTest(start=start):
                 added, never = apply(on, start), apply(off, start)
                 self.assertEqual(apply(off, added), never)
-                for ours in ("caller_limits.py", "stop_running_jobs.py", "CLAUDE_CODE_DISABLE_ADVISOR_TOOL", "Artifact", "Workflow"):
+                for ours in ("caller_limits.py", "CLAUDE_CODE_DISABLE_ADVISOR_TOOL", "Artifact", "Workflow"):
                     self.assertIn(ours, json.dumps(added))
                     self.assertNotIn(ours, json.dumps(never))
         self.assertEqual((never["permissions"], never["env"]["MINE"]), (start["permissions"], "1"))
         self.assertEqual([group in never["hooks"][event] for event, group in mine.items()], [True] * 3)
+
+    def test_an_apply_takes_out_the_stop_hook_that_held_a_building_helper(self):
+        script = apps.access.chezmoi("personal", "execute-template", stdin=(ROOT / apps.TEMPLATES["claude"]).read_text())
+        apply = lambda settings: json.loads(subprocess.run(["sh", "-c", script], input=json.dumps(settings), capture_output=True, text=True, check=True, timeout=30).stdout)
+        mine, retired = ({"type": "command", "command": command} for command in ("mine", 'python3 "$HOME/%s/hooks/stop_running_jobs.py"; [ $? -eq 2 ] && exit 2; exit 0' % HARNESS))
+        never = apply({"hooks": {"Stop": [{"hooks": [mine]}]}})
+        self.assertIn({"hooks": [mine]}, never["hooks"]["Stop"])
+        self.assertNotIn("stop_running_jobs.py", json.dumps(never))
+        for name, stop in {"a group of its own": [{"hooks": [mine]}, {"hooks": [retired]}], "in the owner's group": [{"hooks": [mine, retired]}]}.items():
+            with self.subTest(name):
+                self.assertEqual(apply({"hooks": {"Stop": stop}}), never)
 
     def test_the_work_profile_has_none_of_it(self):
         settings = apps.rendered("claude", "axon-work-computer")

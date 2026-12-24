@@ -540,7 +540,6 @@ python3 scripts/ci-par.py \
   tests/pr-open \
   tests/container-mode \
   tests/agent-events \
-  tests/release-pins \
   tests/disposition-check \
   tests/lead-turn-end \
   termux/tests \
@@ -593,7 +592,6 @@ python3 scripts/ci-par.py \
   tests/plane-sync \
   tests/shartifact-vouch \
   tests/t3-link-renew \
-  tests/coordinatord-keeper \
   tests/auditing-obligations \
   tests/mistakes-report \
   dot_local/share/agent-harness/canonical/skills/minimizing-prompt-compat-edits/tests \
@@ -635,7 +633,6 @@ python3 scripts/ci-par.py \
   tests/pr-record \
   tests/intent-review-check \
   tests/zshenv-op-token \
-  tests/loop-engine-bump \
   tests/agent-docker \
   tests/hypr-screen-share \
   tests/warm-chromium \

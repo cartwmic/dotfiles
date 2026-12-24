@@ -124,7 +124,8 @@ export function sha(text: string): string {
 
 export function field(body: string, label: string): string {
   const matches = body.split(/\r?\n/).filter(line => line.startsWith(label + ": "));
-  if (matches.length !== 1) throw Error("Use change brief and include one " + label + " line");
+  if (matches.length !== 1) throw Error("Use change brief and include one " + label + " line" +
+    (label === "Plane" ? ". pr-open --edit adds it from the request" : ""));
   return matches[0].slice(label.length + 2);
 }
 
@@ -178,25 +179,23 @@ export function landIo(p: { repo: string; projectPath: string }) {
     run("python3", ["-IB", path.join(harness, "workflow_clients/land-" + name + ".py"), ...args], JSON.stringify(input)).then(JSON.parse);
   const evidence = (...args: string[]) => helper("evidence", args);
   const current = async () => sha((await api("commits/main")).sha);
-  const pin = async (pr: number): Promise<Pin> => {
-    const info = await api("pulls/" + pr);
-    if (info.state !== "open" || info.draft || info.base.ref !== "main" || info.head.repo.full_name !== p.repo) {
+  // A PR as GitHub describes it.
+  const toPin = (info: any): Pin => {
+    if (info.draft) throw Error("It is a draft. Expected an open same-repo PR to main");
+    if (info.state !== "open" || info.base.ref !== "main" || info.head.repo?.full_name !== p.repo) {
       throw Error("Expected an open same-repo PR to main");
     }
-    return { pr, head: sha(info.head.sha), branch: info.head.ref || "", title: info.title, body: info.body || "" };
+    return { pr: info.number, head: sha(info.head.sha), branch: info.head.ref || "", title: info.title, body: info.body || "" };
   };
-  // Pin the PRs and main, and have their commits here.
-  const pinAll = async (prs: number[]) => {
-    if (!prs.length || prs.some(n => !Number.isSafeInteger(n) || n <= 0) || new Set(prs).size !== prs.length) {
-      throw Error("Use land --batch with distinct PR numbers");
-    }
+  const pin = async (pr: number): Promise<Pin> => toPin({ ...await api("pulls/" + pr), number: pr });
+  // Have the commits of these PRs and of main here, and return main.
+  const fetchAll = async (pins: Pin[]): Promise<string> => {
     if (!/^[\w-]+\/[\w.-]+$/.test(p.repo) || normalizeRemote(await git("config", "--get", "remote.origin.url")) !== "github.com/" + p.repo.toLowerCase()) {
       throw Error("Repository mismatch");
     }
-    const pins = await Promise.all(prs.map(pr => pin(pr)));
     const base = await current();
     await git("fetch", "--no-tags", "origin", base, ...pins.map(item => item.head));
-    return { pins, base };
+    return base;
   };
   // The request, the bar and the owner's approval of that request. Personal work needs one only if the owner was asked.
   // A review may start before the owner answers. A "no" stops it, and a yes is checked as for a merge.
@@ -242,11 +241,16 @@ export function landIo(p: { repo: string; projectPath: string }) {
     await mustGo(self);
     for (const pr of prs) mustHold(readRecord(p.repo, pr), pr, self);
   };
+  // Refuses while another run has the PR.
+  const free = async (pr: number, self = ""): Promise<string | undefined> => {
+    const holder = readRecord(p.repo, pr)?.lock;
+    if (holder && holder !== self && await going(holder)) throw Error("Run " + holder + " has #" + pr + ". Try again when it ends: t3 workflow show " + holder);
+    return holder;
+  };
   // Add an entry unless another run has the PR.
   const addUnlessHeld = async (pr: number, next: (record: ReviewRecord) => Entry | null, self = ""): Promise<ReviewRecord> => {
     for (;;) {
-      const holder = readRecord(p.repo, pr)?.lock;
-      if (holder && holder !== self && await going(holder)) throw Error("Run " + holder + " has #" + pr + ". Try again when it ends: t3 workflow show " + holder);
+      const holder = await free(pr, self);
       // Another run can take the PR while T3 answers. Then ask again, about that run.
       let taken = false;
       const record = addEntry(p.repo, pr, now => {
@@ -262,7 +266,7 @@ export function landIo(p: { repo: string; projectPath: string }) {
     mustHold(now, pr, self);
     return null;
   }, self);
-  return { home, harness, run, git, api, helper, evidence, current, pin, pinAll, load, diffSince, mustGo, mustHave, addUnlessHeld, take };
+  return { home, harness, run, git, api, helper, evidence, current, toPin, pin, fetchAll, load, diffSince, mustGo, mustHave, free, addUnlessHeld, take };
 }
 
 type Log = (stage: string, outcome: string, start: number, extra?: object) => void;

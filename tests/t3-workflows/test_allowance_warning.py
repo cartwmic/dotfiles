@@ -18,10 +18,7 @@ process.env.STEWARD_CHECKS_DIR = path.join(repoRoot, 'dot_local/share/steward-ch
 const approvals = path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml');
 fs.writeFileSync(approvals, 'version: 1\nschedules:\n' + /^  watchdog-hourly:\n(?:    .*\n)+/m.exec(fs.readFileSync(approvals, 'utf8'))[0]);
 const reply = path.join(tmpRoot, 'usage.json');
-// `t3 thread show` gives back what was sent, as T3 does, so the watchdog's receipt check finds each message. `lost` hides them.
-let lost = false;
-const shown = path.join(tmpRoot, 'shown.json');
-const t3Usage = (body) => { process.env.WATCHDOG_T3_BIN = fakeBin('t3-usage', `[ "$1 $2" = "thread show" ] && exec cat '${shown}'\n[ "$1 $2" = "usage limits" ] || exit 1\n${body}`); };
+const t3Usage = (body) => { process.env.WATCHDOG_T3_BIN = fakeBin('t3-usage', `[ "$1 $2" = "usage limits" ] || exit 1\n${body}`); };
 const START = Date.parse('2026-12-20T12:00:00.000Z');
 let hour = 0;
 const at = (h) => new Date(START + h * HOUR).toISOString();
@@ -34,11 +31,10 @@ const show = (...all) => {
 };
 const sends = () => calls(t3SendLog).map((l) => JSON.parse(l)).filter((s) => s.args.includes('send'));
 const row = () => logRows().filter((r) => r.action === 'allowances').at(-1);
-// One run at `hour`; gives the messages it sent, without the receipt mark.
+// One run at `hour`; gives the messages it sent, without the mark at its end.
 async function scan(input = {}) {
   process.env.WATCHDOG_NOW = String(START + hour * HOUR);
   const before = sends().length;
-  fs.writeFileSync(shown, JSON.stringify({ messages: lost ? [] : sends().map((s, i) => ({ role: 'user', runId: `run-${i}`, text: s.stdin })) }));
   const { result } = await runAsync(WD, input);
   const sent = sends().slice(before);
   for (const s of sent) if (!s.args.includes(MAIN_THREAD_ID)) fail(`sent to another thread: ${JSON.stringify(s)}`);
@@ -142,11 +138,8 @@ same((await scan()).texts, [], 'once');
 hour = 20;
 show({ driver: 'codex', used: 100, reset: 100 });
 same((await scan()).texts.length, 1, 'used up');
-lost = true;
 hour = 21;
-same((await scan()).texts, ["Codex's weekly allowance is used up. It comes back on Thursday 24 December at 16:00."], 'a message that never showed up in Main is sent a second time, as every watchdog notice is');
-hour = 22;
-same((await scan()).texts, [], 'and not a third');
+same((await scan()).texts, [], 'and that once');
 """)
 
     def test_the_forced_test_is_marked_and_hides_no_real_warning(self):

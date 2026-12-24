@@ -428,8 +428,9 @@ export function lostNotice(res: { detail: string; queued?: QueuedRelay; early?: 
 /**
  * The run-end notice, as a plain promise with no T3 step in it: the body of `notifyRunEnd`'s journaled step, and the one a workflow's `onEnd` calls directly (T3 runs `onEnd` as its own reserved step,
  * outside the run's context, so `T3.step` cannot be called there). Writes the same rows either way (`run-end-notified`, `notify-failed`, `relay-queued-timeout`, `notify-skipped`, with `runOutcome`). Never throws or rejects.
+ * `result.message`: the whole text to send, instead of the standard one with its cut summary.
  */
-export function sendRunEndNotice(run: OwnerRunner, workflow: string, ctx: OwnerCtx, result: { outcome: string; summary?: string; branch?: string; worktreePath?: string }): Promise<{ ok: boolean; route?: "relay" | "direct"; detail?: string }> {
+export function sendRunEndNotice(run: OwnerRunner, workflow: string, ctx: OwnerCtx, result: { outcome: string; summary?: string; branch?: string; worktreePath?: string; message?: string }): Promise<{ ok: boolean; route?: "relay" | "direct"; detail?: string }> {
   return (async () => {
     const row = (outcome: string, extra: Record<string, unknown>) =>
       safeWorkflowRow({ workflow, run: ctx.run, stage: "ask-owner", outcome, ...extra });
@@ -437,7 +438,7 @@ export function sendRunEndNotice(run: OwnerRunner, workflow: string, ctx: OwnerC
       row("notify-skipped", { detail: "no Coordinator thread id", runOutcome: result.outcome });
       return { ok: false, detail: "no Coordinator thread id" };
     }
-    const res = await sendToThread(run, ctx.threadId, runEndNoticeText(workflow, ctx.run, result));
+    const res = await sendToThread(run, ctx.threadId, result.message ?? runEndNoticeText(workflow, ctx.run, result));
     if (res.ok) row("run-end-notified", { runOutcome: result.outcome, threadId: ctx.threadId, threadIdSource: ctx.threadSource, ...retryFields(res), ...res.early });
     else {
       const [outcome, extra] = lostNotice(res);
@@ -646,7 +647,7 @@ export function makeAskOwner(T3: any, deps: { Effect: any; Schema: any; runComma
       return answer;
     });
 
-  const notifyRunEnd = (ctx: OwnerCtx, result: { outcome: string; summary?: string; branch?: string; worktreePath?: string }) =>
+  const notifyRunEnd = (ctx: OwnerCtx, result: { outcome: string; summary?: string; branch?: string; worktreePath?: string; message?: string }) =>
     step(
       "notify-run-end",
       { returns: Schema.Struct({ ok: Schema.Boolean }) },

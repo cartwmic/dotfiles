@@ -16,7 +16,6 @@ import hashlib
 import json
 import os
 import re
-import shlex
 import subprocess
 import sys
 import tempfile
@@ -59,12 +58,12 @@ HARNESS_MANIFEST = {
                      "profile-work.md", "axon-playbook.md.tmpl"),
     "exempt_seats": ("homelab-chat",),
     "profiles": {
-        "personal": dict(variants=tuple(OUTPUTS), skill_roots=tuple(ROOTS), excluded_skills=()),
+        "personal": dict(variants=tuple(k for k in OUTPUTS if k != "claude-worker"), skill_roots=tuple(ROOTS), excluded_skills=()),
         WORK: dict(variants=tuple(k for k in OUTPUTS if k != "gemini"),
                    skill_roots=tuple(k for k in ROOTS if k != "gemini"),
                    excluded_skills=("main-inbox", "creating-formal-verification")),
         # Script 20 alone still links skills, including Pi's, even without the Pi binary.
-        POD: dict(variants=("claude-main", "claude-worker", "gemini", "pi-agents", "pi-append"),
+        POD: dict(variants=("claude-main", "gemini", "pi-agents", "pi-append"),
                   skill_roots=("claude", "agents", "pi", "gemini"), excluded_skills=("using-browse",)),
     },
 }
@@ -237,75 +236,54 @@ def compare_parity(manifest, profile, expected, actual, skills, seats):
     return failures
 
 
-CLAUDE = "claudeAgent"
-CHAT = "seat-homelab-chat"
-SCOUT = "seat-scout"
-JUDGE = "claude-judge"
-FIZZY = "CLAUDE_CODE_FIZZY_GROVE"
-ADVISOR_OFF = "CLAUDE_CODE_DISABLE_ADVISOR_TOOL"
+CLAUDE = "claudeAgent"  # the one Claude set-up in T3
 PROVIDERS = ".t3/userdata/settings.json"
 MODELS = ".config/agent-harness/seat-models.json"
-# `coordinator t3 setup` writes this file and the instance that names it, so a computer without the file needs no such instance.
-COORDINATOR = ".local/share/coordinator/t3/settings.json"
-RETIRED = {"seat-lead", "seat-builder", "seat-reviewer", "seat-computer",
-           "seat-planner", "seat-lead-codex", "seat-builder-codex"}
-ADAPTERS = ("agy-seat-", "pi-seat-", "codex-seat-", "cursor-seat-")
+FLEET = Path(".claude/fleet")  # settings files of the separate Claude set-ups; only the work computer still has them
+FIZZY = "CLAUDE_CODE_FIZZY_GROVE"
+OLD_SET_UP = re.compile(r"coordinator|claude-judge|pi-lead|(?:(?:agy|pi|codex|cursor)-)?seat-.*")
 
 
 def mapping(value):
     return value if isinstance(value, dict) else {}
 
 
-def launch_options(args):
-    """Group flag values, preserving duplicate/empty arguments as mismatches."""
-    options = {}
-    current = None
-    for token in args:
-        if token.startswith("--"):
-            current, sep, value = token.partition("=")
-            if current in options:
-                options[current].append(None)
-            else:
-                options[current] = []
-            if sep:
-                options[current].append(value)
-        elif token.startswith("-"):
-            current = None
-        elif current:
-            options[current].append(token)
-    return options
-
-
 def provider_snapshot(provider):
     config = mapping(provider.get("config"))
-    launch = config.get("launchArgs")
-    try:
-        args = shlex.split(launch) if isinstance(launch, str) else []
-    except ValueError:
-        args = []
     env = provider.get("environment")
     entries = env if isinstance(env, list) else []
     names = {entry["name"] for entry in entries if isinstance(mapping(entry).get("name"), str)}
-    return dict(driver=provider.get("driver"), enabled=provider.get("enabled"), name=provider.get("displayName"),
-                window=config.get("autoCompactWindow"), setup_mode=config.get("setupMode"), args=args, env=names)
+    return dict(driver=provider.get("driver"), enabled=provider.get("enabled"),
+                window=config.get("autoCompactWindow"), setup_mode=config.get("setupMode"), env=names)
 
 
-def check_bindings(check, models, instances, defaults, coordinated):
+def separate_set_ups(instances):
+    """The names of the set-ups that must not exist: every Claude one besides the shared one, and the old ones of any harness."""
+    return [name for name, inst in sorted(instances.items())
+            if name != CLAUDE and (OLD_SET_UP.fullmatch(name) or inst["driver"] == CLAUDE)]
+
+
+def set_up_failures(profile, instances):
+    """Name each one, so a person can find it. An odd name could hold anything, so it is not copied into the record."""
+    for name in separate_set_ups(instances):
+        label = name if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name) else "a set-up with an unusual name"
+        yield failure("t3", profile, label, "separate set-up", "T3 has one Claude set-up, claudeAgent; take this one out")
+
+
+def fleet_failures(profile, paths):
+    """`paths`: what chezmoi would install (the pull request check), or our files found in a home (--live)."""
+    for path in sorted(paths):
+        if Path(path).is_relative_to(FLEET):
+            yield failure("fleet-file", profile, "claude", str(path), "a settings file of a separate Claude set-up; only the work computer has these")
+
+
+def check_bindings(check, models, instances, defaults):
     def binding(label, entry):
         target = mapping(entry).get("instanceId")
-        if label == target == "coordinator" and not coordinated:
-            return
         target = target if isinstance(target, str) else None
         instance = instances.get(target, {})
-        if label in ("coordinator", "scout"):
-            required = SCOUT if label == "scout" else "coordinator"
-            valid = target == required and instance.get("driver") == CLAUDE
-            detail = f"expected the enabled {required} instance"
-        else:
-            valid = target in defaults and instance.get("driver") == target
-            detail = "expected an enabled default instance matching its driver"
-        check(valid and instance.get("enabled") is True, "seat-models", label, detail)
-        check(target != JUDGE, JUDGE, "binding", "judge must remain unbound")
+        check(target in defaults and instance.get("driver") == target and instance.get("enabled") is True,
+              "seat-models", label, "expected an enabled default set-up matching its driver")
 
     # Builder and scout stay as model settings even when the roster has no playbook for them.
     required = {"main", "lead", "computer", "coordinator", "builder", "scout"}
@@ -332,17 +310,8 @@ def check_bindings(check, models, instances, defaults, coordinated):
         binding(label, entry)
 
 
-def check_homelab(check, fleet, instance, servers):
-    flags = launch_options(instance["args"])
-    check(ADVISOR_OFF in instance["env"], CHAT, ADVISOR_OFF)
-    check(flags.get("--settings") == [str(fleet / "seat-homelab-chat.json")], CHAT, "--settings")
-    check(flags.get("--strict-mcp-config") == [], CHAT, "--strict-mcp-config")
-    check(flags.get("--mcp-config") == [str(fleet / "mcp-homelab-chat.json")], CHAT, "--mcp-config")
-    check(set(servers) == {"hindsight"}, CHAT, "mcpServers", "expected only hindsight")
-
-
-def compare_t3_instances(profile, home, instances, models, coordinator, installed, expected, servers, *, linux, coordinated):
-    """Compare installed snapshots only. Diagnostics use fixed names, never observed values."""
+def compare_t3_instances(profile, instances, models, *, linux):
+    """Compare installed snapshots only."""
     failures = []
     if profile == WORK:
         return failures
@@ -351,59 +320,25 @@ def compare_t3_instances(profile, home, instances, models, coordinator, installe
         if not ok:
             failures.append(failure("t3", profile, instance, item, detail))
 
-    desktop_linux = linux and profile != POD
     defaults = {CLAUDE, "codex", "antigravity", "cursor"}
-    if desktop_linux:
+    if linux and profile != POD:
         defaults.add("pi")
-    coordinated = coordinated or "coordinator" in instances
-    check_bindings(check, models, instances, defaults, coordinated)
+    check_bindings(check, models, instances, defaults)
     # The pod installs neither Codex nor Cursor. A seat bound to one of them still needs it enabled.
-    required = {name: name for name in sorted(defaults - ({"codex", "cursor"} if profile == POD else set()))}
-    if coordinated:
-        required["coordinator"] = CLAUDE
-    required[SCOUT] = CLAUDE
-    if linux:
-        required[CHAT] = CLAUDE
-    if desktop_linux:
-        required[JUDGE] = CLAUDE
-    for key in sorted(instances):
-        if key in required:
-            continue
-        if key.startswith(("seat-", *ADAPTERS)) or key == JUDGE or key == "pi-lead":
-            label = key if key in RETIRED | {CHAT, JUDGE, "pi-lead"} else "seat or adapter"
-            check(False, label, "retired", "instance must be absent in this mode")
-
-    fleet = home / ".claude/fleet"
-    for key, driver in required.items():
+    for key in sorted(defaults - ({"codex", "cursor"} if profile == POD else set())):
         inst = instances.get(key)
         if inst is None:
             check(False, key, "providerInstances", "expected managed instance")
             continue
         check(inst["enabled"] is True, key, "enabled")
-        check(inst["driver"] == driver, key, "driver")
-        if key in ("coordinator", CHAT):
+        check(inst["driver"] == key, key, "driver")
+        if key == CLAUDE:
             check(inst["window"] == "500000", key, "autoCompactWindow")
             check(FIZZY in inst["env"], key, FIZZY)
-        if key == "codex":
+        elif key == "codex":
             # T3 uses the existing home when setupMode is omitted.
             check(inst["setup_mode"] != "managed", key, "setupMode", "managed Codex ignores ~/.codex")
-        elif key == "coordinator":
-            check(inst["name"] == "Claude (coordinator)", key, "displayName")
-            check(coordinator is not None, key, "--settings", "expected one readable settings file")
-        elif key == SCOUT:
-            paths = launch_options(inst["args"]).get("--settings")
-            if paths != [str(fleet / "seat-scout.json")] or installed[SCOUT] is None:
-                check(False, SCOUT, "--settings", "expected the installed seat-scout.json")
-                continue
-        elif key == CHAT:
-            check_homelab(check, fleet, inst, servers)
-        elif key == JUDGE:
-            args = ["--bare", "--settings", str(fleet / "judge.json"), "--tools", "NoTools",
-                    "--disallowedTools", "mcp__t3-code", "--strict-mcp-config", "--mcp-config",
-                    str(fleet / "mcp-scout.json"), "--disable-slash-commands"]
-            check(inst["args"] == args, key, "launchArgs")
-        if key in (SCOUT, CHAT):
-            check(installed[key] == expected[key], key, "settings", "installed policy differs from source")
+    failures.extend(set_up_failures(profile, instances))
     return failures
 
 
@@ -550,16 +485,6 @@ def json_object(path):
         return None
 
 
-def coordinator_settings(instances):
-    flags = launch_options(instances.get("coordinator", {}).get("args", []))
-    paths = flags.get("--settings", [])
-    if len(paths) == 1 and paths[0]:
-        path = Path(paths[0])
-        if path.is_absolute() and path.is_file():
-            return json_object(path)
-    return None
-
-
 def antigravity_links(home, profile):
     # T3 sets GEMINI_HOME to the instance directory. Check only the bridge links.
     instance = hashlib.sha256(b"antigravity").hexdigest()
@@ -571,7 +496,7 @@ def antigravity_links(home, profile):
             yield failure("t3", profile, "antigravity", "config/" + name, f"expected a link to ~/.gemini/config/{name}")
 
 
-def inspect_t3(home, profile, deployment, required, row, execute):
+def inspect_t3(home, profile, deployment, required, row):
     if profile == WORK or deployment["profile"] == WORK:
         return
     paths = (home / PROVIDERS, home / MODELS)
@@ -585,19 +510,22 @@ def inspect_t3(home, profile, deployment, required, row, execute):
                                        "T3 settings or seat-models missing, unreadable or invalid"))
         return
     instances = {key: provider_snapshot(mapping(value)) for key, value in providers.items()}
-    linux = deployment["os"] == "linux"
-    fleet = home / ".claude/fleet"
-    mcp = mapping(json_object(fleet / "mcp-homelab-chat.json")) if linux else {}
     row["t3_checked"] = True
     if instances.get("antigravity", {}).get("enabled") is True:
         row["failures"].extend(antigravity_links(home, profile))
-    seats = (SCOUT, CHAT) if linux else (SCOUT,)
-    installed = {key: json_object(fleet / f"{key}.json") for key in seats}
-    paths = {f"dot_claude/fleet/{key}.json.tmpl": key for key in seats}
-    expected = {paths[path]: json.loads(text) for path, text in render_files(paths, execute).items()}
-    row["failures"].extend(compare_t3_instances(profile, home, instances, models, coordinator_settings(instances),
-                                               installed, expected, mapping(mcp.get("mcpServers")), linux=linux,
-                                               coordinated=(home / COORDINATOR).is_file()))
+    row["failures"].extend(compare_t3_instances(profile, instances, models, linux=deployment["os"] == "linux"))
+
+
+def written_set_ups(script):
+    """The set-ups this checkout's T3 settings script writes into a new settings file."""
+    providers = mapping(modify_json(script, {"providerInstances": {CLAUDE: {"driver": CLAUDE}}}).get("providerInstances"))
+    return {key: provider_snapshot(mapping(value)) for key, value in providers.items()}
+
+
+def left_fleet_files(source, home):
+    """Our files still in ~/.claude/fleet. A file of someone else's there is theirs."""
+    ours = {name.removesuffix(".tmpl") for name in bundle_files(source / "dot_claude/fleet")} | {"judge.json"}
+    return [FLEET / name for name in ours if (home / FLEET / name).exists()]
 
 
 def render_files(paths, execute):
@@ -655,7 +583,7 @@ def hook_files(source, profile, variants):
     if "gemini" not in variants:
         excluded.update(("antigravity_guard.py", "browse_only_antigravity.py", "antigravity_agent_check.py"))
     if profile == WORK:
-        excluded.update(("caller_limits.py", "pr_plane_key.py", "shartifact_vouch_gate.py", "vouch_adapter.py", "t3_text_gate.py", "t3_text_leak.py"))
+        excluded.update(("caller_limits.py", "homelab_chat_allowlist.py", "pr_plane_key.py", "shartifact_vouch_gate.py", "vouch_adapter.py", "t3_text_gate.py", "t3_text_leak.py", "t3_text_header.py"))
     if profile in (WORK, POD):
         excluded.add("cursor_agent_check.py")
     if profile in (WORK, POD) or sys.platform != "linux":
@@ -691,7 +619,7 @@ def pi_switched_off(home, path):
     return any(fnmatch.fnmatchcase(str(name), pattern) for pattern in patterns for name in (path, path.relative_to(base), path.name))
 
 
-def modify_hooks(script, installed):
+def modify_json(script, installed):
     """Run only the repository's JSON transformer in scratch space. Never run installed commands."""
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "modify.sh"
@@ -778,12 +706,12 @@ def check_wiring(home, profile, harness, script, scripts, guards, ask_codex=code
     # entries catches obsolete hooks removed by the installer, while preserving user additions.
     hooks = doc if harness == "gemini" else {"hooks": doc.get("hooks", {})}
     with step("run the hook installer", HOOK_MODIFIERS[harness][0]):
-        expected = hook_groups(harness, modify_hooks(script, {}))
+        expected = hook_groups(harness, modify_json(script, {}))
     if not expected:
         raise ValueError("empty hook render")
     actual = hook_groups(harness, hooks)
     try:
-        updated = hook_groups(harness, modify_hooks(script, hooks))
+        updated = hook_groups(harness, modify_json(script, hooks))
     except subprocess.CalledProcessError:
         yield failure("hooks", profile, harness, "wiring", "invalid installed hooks")
         return
@@ -892,8 +820,11 @@ def inspect_installation(args, row):
         row["failures"].extend(check_skill_files(source, home, profile, listings["skill_files"], execute))
     with step("check the hooks", str(SOURCE / "hooks")):
         row["failures"].extend(check_hooks(source, home, profile, variants, execute))
+    with step("look for old settings files", str(FLEET)):
+        if profile != WORK:
+            row["failures"].extend(fleet_failures(profile, left_fleet_files(source, home)))
     with step("check T3", PROVIDERS):
-        inspect_t3(home, profile, deployment, args.require_t3, row, execute)
+        inspect_t3(home, profile, deployment, args.require_t3, row)
 
 
 def fault(profile, exc):

@@ -22,7 +22,7 @@ To re-run it by hand: `chezmoi execute-template < "$(chezmoi source-path)/run_on
 
 `~/.local/share/gh-wrapper/bin` must come before every other `gh`. Three pieces do it, as they did for leak-guard: the mise file (mise puts `_.path` entries ahead of the real gh, and is the load-bearing one wherever mise is active), `dot_zshenv` (plain `zsh -c`) and `dot_zprofile` (login shells, after `/etc/zprofile`'s `path_helper`). `tests/leak-guard/test_gh_path.py` runs fresh `zsh -c`, `-lc`, `-ic` and `-lic` on a work install and on a personal install with no data, and checks each prints the wrapper. One host thing breaks it: a `gh` in `~/.local/share/mise/command-wrappers/bin`, which mise puts ahead of `_.path` (the Omarchy-owned directory). Remove a `gh` file there.
 
-Service unit PATHs (t3code, coordinatord) are separate changes. In container mode there is no systemd. The installer writes the link `~/.local/bin/gh` to the wrapper, and the pod image's `ENV PATH` starts with `~/.local/bin`, so the T3 server, its sessions and the coordinator daemon find the wrapper first ([container-mode.md](./container-mode.md)).
+The service unit's PATH (t3code) is a separate change. In container mode there is no systemd. The installer writes the link `~/.local/bin/gh` to the wrapper, and the pod image's `ENV PATH` starts with `~/.local/bin`, so the T3 server and its sessions find the wrapper first ([container-mode.md](./container-mode.md)).
 
 ## What a call goes through
 
@@ -98,7 +98,7 @@ Over-use of `GH_URGENT=1` on reads shows up as `urgent:"env"` in the log.
 
 **Invariants.** It fails open: if the rate read fails, takes over 3 seconds, or returns something unexpected, the call goes on. It never refuses a write, an urgent call, `free` or `search`. It never changes the call's arguments. The floor is an estimate; read the log and set `GH_BUDGET_FLOOR` to what the numbers say.
 
-**Who sets `GH_URGENT=1`.** `ci-main-status --merge-gate` and `--tip` (the cache-and-tags change, PR1). `loop_engine_bump.py`, `intent-review-check` (work computer only), `pr-record` and the `pr-body-check` shim set it for every gh call they make (dotfiles #537), and `merge-pr.sh` sets it too (coordinator#882, merged as ba086d75), so the reads on their merge paths are not refused under the floor. Plain `ci-main-status` stays non-urgent, so a refusal there reads as `ERROR cannot read state: ... gh-wrapper: core budget low ...`.
+**Who sets `GH_URGENT=1`.** `ci-main-status --merge-gate` and `--tip` (the cache-and-tags change, PR1). `intent-review-check` (work computer only), `pr-record` and the `pr-body-check` shim set it for every gh call they make (dotfiles #537), and `merge-pr.sh` sets it too (coordinator#882, merged as ba086d75), so the reads on their merge paths are not refused under the floor. Plain `ci-main-status` stays non-urgent, so a refusal there reads as `ERROR cannot read state: ... gh-wrapper: core budget low ...`.
 
 ## The budget file
 
@@ -143,13 +143,13 @@ jq -sr 'map(select(.event=="exit")) | group_by(.class,.who) | map({class:.[0].cl
 
 ## The work rules (`gh_policy.py`)
 
-Four refusals that keep issues and pull requests in the one agreed form. The layer sits in the wrapper because every `gh` call passes it: an agent's command, `pr-open`, `issue-open`, the bump scripts, a coordinator script, whatever harness started them. The Bash hook's tables decide which route an agent may use (`pr-open`, `issue-open`, the merge gates); this layer decides what that route may send, so no rule is written twice.
+Refusals that keep issues and pull requests in the one agreed form. An issue needs no form on `personal`: the installer takes the `issue create` rule out of the installed `gh_policy.py` there, and the work computer, where the switch is off, keeps the file as it is in the source. An agent still opens it with `issue-open`, which reads the title and the body for private details: the Bash hook refuses the direct route. The layer sits in the wrapper because every `gh` call passes it: an agent's command, `pr-open`, `issue-open`, the bump scripts, a coordinator script, whatever harness started them. The Bash hook's tables decide which route an agent may use (`pr-open`, `issue-open`, the merge gates); this layer decides what that route may send, so no rule is written twice.
 
 | Call | Refused unless | Run instead |
 |---|---|---|
 | `gh pr create` (`pr new`) | the first line of the body is `Closes #N` or `Refs #N`, and N is an open issue of that repository (not a pull request) | `issue-open`, then `pr-open` |
 | `gh pr merge` | no `--merge`, `-m`, `--rebase` or `-r`: every pull request lands as one squash commit | `--squash` |
-| `gh issue create` (`issue new`) | the body has the three parts Problem, Wanted and Done when (each a heading line: `## Problem`, `**Problem.**`, `Problem:`), and `--label` holds exactly one of bug, change, flaky test, docs, question (other labels do not count) | `issue-open` |
+| `gh issue create` (`issue new`) | the body has the three parts Problem, Wanted and Done when (each a heading line: `## Problem`, `**Problem.**`, `Problem:`), and `--label` holds exactly one of bug, change, flaky test, docs, question (other labels do not count). Not on `personal`, see above | `issue-open` |
 | `gh issue close` | a merged pull request is linked to the issue (GitHub's own `closedByPullRequestsReferences`), or the call has `--reason "not planned"` and a non-empty `--comment`, or the call has `--reason completed` and a `--comment` that cites a merged pull request of the same repository that mentions the issue | close from the pull request, or say why, or cite the merged pull request |
 
 gh reads a flag that stands before the group, or between the group and its verb, at the command, so `gh -R owner/repo pr merge 5` and `gh --help=false pr merge 5` are `pr merge`: the wrapper puts the command words first (`words_first`) before it judges the call. A bare `--flag value` there cannot be placed, and gh skips an empty word, so with either the command cannot be told. One rule covers every such call (`layer_command`): when its words hold the group of a command these rules or the header rule judge, and later that command's verb, it is that command and is refused, also when it would have done something harmless (`gh pr --body ready comment 5`). Put the command words first, right after `gh`, and the flags after them. A `--help=false` is not a help request, since gh runs the command. A body file must be a regular file: `/dev/stdin`, a pipe or `<(...)` would be read here and leave gh an empty body, so they are refused. `--duplicate-of` is not another way to close: a duplicate closes as "not planned" with a comment. `gh pr merge` with no method flag is not refused here (gh asks which method on a terminal); the repository's own merge settings are the other half of the squash-only rule.
@@ -167,7 +167,7 @@ The body must be given as text or a file (`--body`, `--body-file FILE`): a body 
 | Kind | Branch | Title | Set by |
 |---|---|---|---|
 | release | `release/vX.Y.Z` | `release: prepare vX.Y.Z` | Loop Engine's `release-after-merge.sh` |
-| loop-engine pin bump | `loop-engine-vX.Y.Z` | `feat(loop-engine): bump pins to <version>` (the older `feat(loop-engine): import vX.Y.Z skills; bump pins to <version>` also passes) | `loop_engine_bump.py` |
+| loop-engine pin bump | `loop-engine-vX.Y.Z` | `feat(loop-engine): bump pins to <version>` (the older `feat(loop-engine): import vX.Y.Z skills; bump pins to <version>` also passes) | none any more: the bump script is retired. The row stays because the work computer gets this file word for word |
 | t3 pin bump | `t3-pin/<version>` | `t3 pin: <version>` | `t3_pin_check.py` |
 | revert | `revert-<number>[-<branch>]` | `Revert "<original title>"` | GitHub's Revert button |
 
@@ -208,9 +208,21 @@ A review needs the header on its main text, also when it has only line comments.
 
 **The refusal says what to do.** For a new pull request comment or reply it names `pr-thread-reply`. That tool cannot send edits, issue comments, reviews or closing notes, so for those the refusal prints the header, how to read the login (`gh api user --jq .login`) and the flag to give the text with.
 
-**Its own part.** `gh_comment.py` runs after `gh_policy.py` and loads the check, `gh_comment_check.py`, inside the call. When the check fails (an exception, a file that does not parse, a missing file), gh runs after one warning line, and the issue, merge and close rules have already had their say. The header's form is in `gh_agent_header.py`, the markers in `gh_policy.py`. `loop_engine_bump.py` and `check-release-pins.py` use that file too, so their closing notes carry the header when an agent runs them and are unchanged in CI. The close rule above judges those notes first, and the header does not change its answer.
+**Its own part.** `gh_comment.py` runs after `gh_policy.py` and loads the check, `gh_comment_check.py`, inside the call. When the check fails (an exception, a file that does not parse, a missing file), gh runs after one warning line, and the issue, merge and close rules have already had their say. The header's form is in `gh_agent_header.py`, the markers in `gh_policy.py`.
 
-**Not covered:** T3's own comment tools, which are not shell commands; the real gh by its full path, and `curl`; a gh alias or extension; the message of a dismissed review; comments on commits, discussions and deployments. The check does not know whether the owner approved the text.
+**Not covered:** the real gh by its full path, and `curl`; a gh alias or extension; the message of a dismissed review; comments on commits, discussions and deployments. The check does not know whether the owner approved the text.
+
+### The same rule for T3's own comment tools
+
+T3 posts `pull_request_respond`, `pull_request_review` and `comment_on_issue` itself, so they never pass the wrapper. In Claude Code, Codex, Cursor and Pi the hook that reads their text ([T3's own tools](./public-text-check.md#t3s-own-tools)) runs `hooks/t3_text_header.py` too. It uses this wrapper's header form, refusal words and switch.
+
+- Pull request text always needs the header, a review on its main text. The call does not say which host it goes to, so a GitLab merge request needs it too. A call without text passes.
+- An issue comment is checked on GitHub only, because the same tool writes to trackers whose comments a customer reads. `url` decides: github.com is checked and any other host passes. Without `url`, a key like `OPS-5` passes, and any other key, or none, is refused with a request for the link, also when the text has the header.
+- When the check breaks, text to these three tools is refused with the reason, and nothing else is. When the hook itself cannot run, every T3 call with public text is refused (that is the rule of the text check it is part of).
+
+**Not covered:** Antigravity (issue #2155), and text T3 posts for the owner from its own screens.
+
+Its lines in the log below have the tool in `class`, and `harness` and `duration_s` as well. Two more reasons for an allowed call: `other-tracker` and `switched-off`. One more for a refused call: `no-link`. Here `failed` means that the call was refused because the check broke, and `off` that `T3_TEXT_HEADER_OFF="reason"` in the harness's environment let it through. Turn the rule off, as below, when it refuses one comment to a tracker other than GitHub.
 
 **Log.** Every covered call is one line in `policy.jsonl` with `rule` `agent-header`: `outcome` (`allowed`, `refused`, or `failed` when the check broke and gh ran), `reason` and `marker`, next to the fields above. Reasons: `header` and `no-marker` for an allowed call; `no-header`, `unreadable-text` and `unreadable-call` for a refused one; the exception's type for a failure. Never the text. The log cannot show that an agent's call was missed, so look into a reported miss and add its marker.
 

@@ -26,7 +26,7 @@ Chain both merge checks before a direct merge.
 Submit pull request text through the checked file route.
 
 <!-- rule source-issues tier=3 proof=bash.issue_body -->
-Open an issue with `issue-open`. The hook refuses the direct route only while the machine has the old coordinator checkout, and never on a personal desktop.
+Open an issue with `issue-open`. It reads the text for private details. The hook refuses the direct route on every personal machine, and on the work computer while it has its coordinator checkout.
 
 <!-- rule protect-commit-status tier=3 proof=bash.status_write -->
 Agents cannot write commit statuses.
@@ -44,7 +44,7 @@ Send heavy suites from personal Linux to the cluster.
 Leave the shared stash list unchanged.
 
 <!-- rule protect-live-checkout tier=3 proof=bash.live_git -->
-Leave the running coordinator’s checkout unchanged.
+On the work computer, leave the running coordinator’s checkout unchanged.
 
 <!-- rule work-link-access tier=3 proof=bash.shartifacts_link -->
 Keep internal artifact links out of work issue and pull request text.
@@ -85,7 +85,7 @@ Refuse a claim flagged as unsupported by its evidence.
 
 ## Claude seat permissions
 
-The seat policy defines class membership and the settings that deny each class. On personal, only the builder, scout and homelab chat settings deny any. These proofs check the rendered deny lists.
+The seat policy defines class membership. On the work computer each seat's settings file denies its classes, and these proofs check the rendered deny lists. Everywhere else there is one Claude set-up: the check of the caller refuses a read-only thread every class, and these proofs ask it.
 
 <!-- rule deny-artifacts tier=3 proof=seat.artifact -->
 Deny the built-in artifact tool.
@@ -118,4 +118,4 @@ Deny design synchronization.
 Deny every T3 tool but the one that hands back a result.
 
 <!-- rule deny-notifications tier=3 proof=seat.notify -->
-Deny push notifications on the personal scout seat.
+Deny push notifications to a read-only thread.

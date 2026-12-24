@@ -1,4 +1,4 @@
-"""The Computer use seat's T3 instance (`seat-computer`), its seat file and its MCP file. The instance exists only on the personal profile, outside container mode; the seat and MCP files render on both profiles.
+"""Only the work computer keeps the computer-use settings files. Personal T3 removes the retired instance.
 
 The real chezmoi renders the real source into a throwaway HOME. A missing chezmoi fails the test (it does not skip).
 
@@ -20,9 +20,6 @@ import source_tree  # noqa: E402  (the repo's source with its archive URLs point
 SETTINGS = REPO / "dot_t3/private_userdata/modify_private_settings.json.tmpl"
 WORK_DATA = {"workGitHost": "git.example.test", "workGlmBaseUrl": "https://gateway.test", "workGlmKeyRef": "op://test/gateway",
              "workGlmModelId": "test-model", "workAwsProfile": "test-aws", "workDevportalMcpUrlRef": "op://test/devportal"}
-FIZZY = {"name": "CLAUDE_CODE_FIZZY_GROVE", "sensitive": False, "value": "1"}
-WORKER_ENV = {"name": "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD", "sensitive": False, "value": "1"}
-ADVISOR_OFF = {"name": "CLAUDE_CODE_DISABLE_ADVISOR_TOOL", "sensitive": False, "value": "1"}
 KEEP = {"using-computer", "using-browse"}
 
 
@@ -71,45 +68,16 @@ class SeatComputerInstanceTest(unittest.TestCase):
     def test_chezmoi_is_installed(self):
         self.assertIsNotNone(shutil.which("chezmoi"), "chezmoi is needed to render the source")
 
-    def test_personal_linux_and_mac_write_the_instance_exactly(self):
-        for os_name in ("linux", "darwin"):
-            h = Home()
-            try:
-                want, owned = h.settings(os_name)
-                fleet = "%s/.claude/fleet" % h.home
-                self.assertEqual(want["seat-computer"], {
-                    "config": {"autoCompactWindow": "500000",
-                               "launchArgs": "--settings %s/seat-computer.json --add-dir %s/worker --strict-mcp-config --mcp-config %s/mcp-computer.json" % (fleet, fleet, fleet)},
-                    "displayName": "Claude (computer)", "driver": "claudeAgent", "enabled": True,
-                    "environment": [ADVISOR_OFF, FIZZY, WORKER_ENV]}, os_name)
-                self.assertIn("seat-computer", owned, os_name)
-                # the other three seats are unchanged: still on mcp.json
-                for seat in ("lead", "builder", "reviewer"):
-                    self.assertTrue(want["seat-" + seat]["config"]["launchArgs"].endswith("--mcp-config %s/mcp.json" % fleet), (os_name, seat))
-            finally:
-                h.close()
-
-    def test_the_instance_sets_no_model_endpoint_so_it_routes_like_the_other_seats(self):
-        h = Home()
-        try:
-            want, _ = h.settings("linux")
-            names = {e["name"] for e in want["seat-computer"]["environment"]}
-            self.assertFalse({n for n in names if n.startswith("ANTHROPIC_")}, names)
-            # the builder also sets the helper model (CLAUDE_CODE_SUBAGENT_MODEL); the computer seat does not
-            self.assertEqual({e["name"] for e in want["seat-builder"]["environment"]} - {"CLAUDE_CODE_DISABLE_ADVISOR_TOOL", "CLAUDE_CODE_SUBAGENT_MODEL"}, names - {"CLAUDE_CODE_DISABLE_ADVISOR_TOOL"})
-            self.assertEqual(want["seat-computer"]["driver"], want["seat-builder"]["driver"])
-        finally:
-            h.close()
-
-    def test_container_mode_has_no_such_instance(self):
-        h = Home(container=True)
-        try:
-            want, owned = h.settings("linux")
-            self.assertNotIn("seat-computer", want)
-            self.assertNotIn("seat-computer", owned)
-            self.assertEqual({k for k in want if k.startswith("seat-")}, {"seat-lead", "seat-builder", "seat-reviewer", "seat-scout", "seat-homelab-chat"})
-        finally:
-            h.close()
+    def test_personal_desktops_and_container_remove_the_old_instance(self):
+        for os_name, container in (("linux", False), ("darwin", False), ("linux", True)):
+            with self.subTest(os=os_name, container=container):
+                h = Home(container=container)
+                try:
+                    want, owned = h.settings(os_name)
+                    self.assertNotIn("seat-computer", want)
+                    self.assertIn("seat-computer", owned)
+                finally:
+                    h.close()
 
     def test_the_work_profile_gets_only_the_restricted_t3_settings_file_and_no_instance(self):
         h = Home(profile="axon-work-computer")
@@ -125,28 +93,20 @@ class SeatComputerInstanceTest(unittest.TestCase):
 
 
 class SeatComputerFilesTest(unittest.TestCase):
-    def test_mcp_file_has_browse_on_both_profiles(self):
-        for profile, os_name, browser in (("personal", "linux", "browse"), ("personal", "darwin", "browse"), ("axon-work-computer", "darwin", "browse")):
-            h = Home(profile=profile)
-            try:
-                servers = json.loads(h.render("dot_claude/fleet/mcp-computer.json.tmpl", os_name))["mcpServers"]
-                self.assertEqual(set(servers), {"hindsight", "shartifacts", browser}, (profile, os_name))
-                shared = json.loads(h.render("dot_claude/fleet/mcp.json.tmpl", os_name))["mcpServers"]
-                self.assertEqual(set(shared), {"hindsight", "shartifacts"} | ({"plane"} if profile == "personal" else set()), "the shared MCP file keeps its servers, plus plane on personal")
-                for name in ("hindsight", "shartifacts"):
-                    self.assertEqual(servers[name], shared[name])
-            finally:
-                h.close()
-
-    def test_mcp_file_has_no_browser_tool_in_container_mode(self):
-        h = Home(container=True)
+    def test_mcp_file_has_browse(self):
+        h = Home(profile="axon-work-computer")
         try:
-            self.assertEqual(set(json.loads(h.render("dot_claude/fleet/mcp-computer.json.tmpl", "linux"))["mcpServers"]), {"hindsight", "shartifacts"})
+            servers = json.loads(h.render("dot_claude/fleet/mcp-computer.json.tmpl", "darwin"))["mcpServers"]
+            self.assertEqual(set(servers), {"hindsight", "shartifacts", "browse"})
+            shared = json.loads(h.render("dot_claude/fleet/mcp.json.tmpl", "darwin"))["mcpServers"]
+            self.assertEqual(set(shared), {"hindsight", "shartifacts"})
+            for name in ("hindsight", "shartifacts"):
+                self.assertEqual(servers[name], shared[name])
         finally:
             h.close()
 
     def test_seat_file_keeps_the_two_skills_and_turns_every_other_off(self):
-        for profile in ("personal", "axon-work-computer"):
+        for profile in ("axon-work-computer",):
             h = Home(profile=profile)
             try:
                 f = json.loads(h.render("dot_claude/fleet/seat-computer.json.tmpl"))
@@ -154,7 +114,7 @@ class SeatComputerFilesTest(unittest.TestCase):
                 self.assertEqual(set(off.values()), {"off"}, profile)
                 self.assertFalse(KEEP & set(off), profile)
                 self.assertTrue({"no-ai-slop", "hill-climb", "omarchy"} <= set(off), profile)
-                self.assertEqual(f["permissions"], {"deny": [] if profile == "personal" else ["Artifact", "ListAgents", "ReportFindings", "ScheduleWakeup", "Workflow"]}, profile)
+                self.assertEqual(f["permissions"], {"deny": ["Artifact", "ListAgents", "ReportFindings", "ScheduleWakeup", "Workflow"]}, profile)
                 self.assertEqual(f["claudeMdExcludes"], ["%s/.claude/CLAUDE.md" % h.home], profile)
                 hooks = f["hooks"]["SessionStart"]
                 self.assertEqual(len(hooks), 1, profile)
@@ -164,12 +124,13 @@ class SeatComputerFilesTest(unittest.TestCase):
             finally:
                 h.close()
 
-    def test_both_files_deploy_on_both_profiles(self):
+    def test_both_files_deploy_only_on_the_work_computer(self):
         for profile in ("personal", "axon-work-computer"):
             h = Home(profile=profile)
             try:
                 managed = set(h.chezmoi("managed", "--include=files").split())
-                self.assertTrue({".claude/fleet/seat-computer.json", ".claude/fleet/mcp-computer.json"} <= managed, profile)
+                files = {".claude/fleet/seat-computer.json", ".claude/fleet/mcp-computer.json"}
+                self.assertEqual(files & managed, files if profile == "axon-work-computer" else set(), profile)
             finally:
                 h.close()
 

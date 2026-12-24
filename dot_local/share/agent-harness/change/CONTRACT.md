@@ -1,6 +1,6 @@
 # Change and land
 
-On `personal`, the `raw_merge` Bash rule requires `land <pr>` when the
+On `personal`, the `raw_merge` Bash rule requires `land` when the
 target repository requires `land/reviewed` on main. The hook queries GitHub
 only for merges. If protection is absent, unreadable or does not require
 that status, the existing merge checks apply. Set `LAND_RAW_MERGE=1` in the
@@ -18,10 +18,11 @@ fields in order as compact UTF-8 JSON with SHA-256.
 
 | Field | Required value |
 | --- | --- |
-| `repo`, `source` | GitHub owner/repo and original owner ask or message ID |
+| `repo` | GitHub owner/repo. A name or a URL will do, and an empty one becomes that of the checkout you are in |
+| `source` | Original owner ask or message ID |
 | `lines` | Verbatim strings starting with `1. `, `2. ` and so on |
 | `exclusions` | One string per exclusion, or `[]` |
-| `plane` | `Plane: PROJ-N` |
+| `plane` | `Plane: PROJ-N`. The key or the link of the item will do |
 | `design` | `design: reviewed <id>` or `design: skipped <one reversible sentence>` |
 | `exceptions` | Any of `spend`, `protected-paths`, `one-way-door`, `work-machine`, or `[]` |
 | `examples` | A few plain sentences on what the owner will be able to do. Each one becomes a test |
@@ -59,16 +60,17 @@ sent in Main from mobile or web, or by the outside sign-in whose id is in
 `~/.config/agent-harness/owner-sign-in` (the owner's voice assistant). T3
 writes the sign-in into the message ID. Without that private file, or once it
 is deleted, no outside sign-in counts. Main interprets natural language and T3
-inline quotes. One message can answer several cards if it arrived after
-each card opened and before each answer. The gate checks the recorded
+inline quotes. One message can answer several cards, also cards that opened
+after it, if it arrived before each answer. The gate checks the recorded
 choice for each card. Shared work requires fresh approval after any change
 to a hashed field.
 
 `change verify-intent intent.json` and `change brief intent.json` verify
 the hash and any card and store the record under `coordinator/intents/<sha256>.json`
 in the state directory. `change intent --ask` stores it there as soon as the card
-is open, so a stored record is not an approval. Copy the brief's Plane, Builder and Intent lines
-to each PR. The builder supplies its own model ID. The gate checks the
+is open, so a stored record is not an approval. Copy the brief's Builder and Intent lines
+to each PR. `pr-open` adds the Plane line from the request, and takes the
+repository from it when you give none. The builder supplies its own model ID. The gate checks the
 reviewer's requested model against the seat and its executed model against
 the completed T3 provider turn. A missing execution record blocks review.
 The owner and reviewer check fidelity to the original request and any
@@ -143,7 +145,7 @@ owner's comments that no agent has marked as read. They do not stop a review;
 `land` does stop on them.
 
 A review may start as soon as the owner's card is open, before the answer. Until the yes, put the `Intent:` line that `change intent --ask`
-prints in the PR body, with the Plane and Builder lines. A "no" refuses the
+prints in the PR body, with the Builder line. A "no" refuses the
 review, and so does a request that has no card. `land` still needs the yes, and
 then uses the review that is there. A request that is changed after the review
 has another hash, so it needs a new review. Personal work needs no card, but if
@@ -166,6 +168,15 @@ its request has one, the same holds.
    keys, and `change review` runs it again. This checks only that there is
    a row for the key, never what the row says. The model that ran comes
    from T3's own record.
+   The brief says that it is complete, and that a reviewer may open whatever
+   else helps. It ends with the text of the design principles and of the diff, so
+   nobody has to fetch them in pieces. T3 takes 120,000 characters in a message:
+   when the brief would come near that, or the diff is not UTF-8, the diff is
+   not in it and the reviewer reads it with git. Files that `.gitattributes` on
+   main marks `linguist-generated` are always named and their text is left out.
+   When the record gets a serious finding of this change from one reviewer while
+   another one still reads, the lead's thread hears of it at once, one time in each run. The lead can
+   start the repair. Marks wait for the end of the review.
 3. The record is a folder, `coordinator/reviews/<owner>-<repo>-<pr>/` in the
    state directory. Each opened round, each answer and each mark is a file of
    its own, `1.json`, `2.json` and so on, and none is ever overwritten. Two
@@ -177,7 +188,7 @@ its request has one, the same holds.
    An answer counts only for the head and approved text it
    was asked about. If the record no longer has that round, the answer is
    dropped, and the log and the notice say so. The end notice says how many
-   findings are left to mark, and how many small ones need no mark.
+   findings are left to mark, and how many need no mark.
 
 One run at a time has a PR. `review` and `land` each take it with an entry in
 the same folder, and `land` takes every PR of its batch before it reads their
@@ -202,9 +213,22 @@ finding saved before the field existed is kept, and so is one the tool adds.
 
 The reviewer says of each finding whether it is `serious`: it can lose data, leak
 something private, cost money or stop the main use, or the reviewer cannot tell.
+A fault from before the change is also serious when the owner would notice it in
+normal use, or when an approved line promises to repair it.
 A finding whose record does not say `false` is serious. Any other finding is
 small. It is stored, `change settle` shows it, and the message to the Coordinator
 after the merge names it, but it needs no mark and stops nothing.
+
+The reviewer also says in `already` whether the version before the change does
+just the same. Such a finding needs no mark and stops nothing either, even when it
+is serious. The message to the Coordinator after the merge names it as
+`already so before`, and asks for somebody to repair each serious one. It is `false` when an approved
+line promises to repair the fault, or when the reviewer did not check, and then the
+finding counts like any other. T3 turns back an answer that lacks the field. A
+finding saved before the field existed counts as one of this change.
+
+One finding is for one cause, and `where` names every place where it does harm.
+A repair is for the cause too, not only for the place or the example that is named.
 
 A finding stays serious once any reviewer called it serious. A repeat of it
 counts as serious, and so does a recheck's finding that it, or a repeat of it,
@@ -236,7 +260,8 @@ follow-up says it is real and stays for now, so a finding the reviewer
 called serious needs `--owner` for that mark. Declining a serious finding
 needs no card, but the reason must name what was checked: a code line, a
 test or a run. A serious finding that can happen here and that the lead wants
-to leave in goes to the owner with `--owner`. The code checks only that a
+to leave in goes to the owner with `--owner`. One that says `already so before`
+needs neither. The code checks only that a
 reason is there.
 
 A serious risk the lead finds itself, which no reviewer reported, also
@@ -248,6 +273,10 @@ something the owner approved. It opens an owner card, and `land` waits for
 its approval. From then on that finding is not small, and
 declining it or leaving it for a follow-up always needs `--owner`.
 Marking it `fixed` does not, because a fix is rechecked.
+
+Every later brief lists the findings that were declined or left for a follow-up,
+whoever raised them, with the reason. A reviewer gives one again, under its ID, only
+if that answer is wrong or the new lines make it so.
 
 After a fix, run `change review 42` again. Reviewers that finished an
 earlier round under the same approved text read only the diff since then
@@ -270,8 +299,39 @@ small is marked, and every fix of one was rechecked in a later round.
 
 ## Landing
 
-Run `land 42` or `land --batch 42 43` from the checkout. The launcher
-prints the workflow and change IDs. Read the run with
+Run `land` from the checkout, without a number. It looks at every open PR of the
+repository, prints a `Ready:` line for each one it takes and a `Left out:` line
+with the reason for each other one, and starts one run that merges the ready ones
+together. A PR is ready when all of this holds:
+
+- It is open, not a draft, from this repository and goes to main.
+- The owner said yes to its request, the owner's comments are answered and its
+  review is complete, as steps 1 and 2 below say.
+- The required checks on its own head have passed. Checks that still run leave it out.
+- No other run has it.
+- It merges into main without a conflict, together with the ready PRs that have a
+  lower number.
+
+This form never opens a question for the owner. A question that has no answer yet
+leaves the PR out, and the reason names `land 42`, the form that asks it. A PR
+that should wait stays a GitHub draft. There is no other way to hold one.
+
+`land --look` prints the same lines and stops there. Nothing is merged and no run
+starts.
+
+`land 42` takes one PR alone. It is for an exception, such as to ask a question
+that needs the owner. It waits for that PR's checks and can open a card.
+
+A PR that breaks the batch comes out and the rest merge. It comes out when a check
+in the steps below refuses it by its number. When the tests fail on the combined
+commit, `land` tests the first half of the PRs, and halves again until it knows
+with which PR the failure starts. That one comes out and the rest is composed and
+tested again. When no job failed and GitHub only cancelled one, no PR is to blame
+and the run is refused.
+Each PR that comes out has a `compose` row with step `left-out`, its number and the
+reason. The message after the merge and the run's result name them too.
+
+The launcher prints the workflow and change IDs. Read the run with
 `t3 workflow show <run-id>` and use `change replay <id>` to print that
 change's log records in append order. `land` starts no model and judges
 no finding.
@@ -316,7 +376,7 @@ happens in two rare cases:
    raised and no head, so its answer holds for later versions until a reviewer
    raises a new doubt. A yes counts only if the card shows the text of every
    doubt that is open now. After an owner
-   card is approved, run `land` again.
+   card is approved, run `land` again. Only `land 42` opens these cards.
 3. Compose against current main. A single PR up to date with main can use
    its own head on dotfiles or with strict protection. Other protected
    repositories with missing or false `strict` always use an integration
@@ -339,7 +399,7 @@ happens in two rare cases:
    has each PR's number, head, title, Plane item and `Remaining:` text, and the
    override. If it cannot be written, no merge is sent.
    Read back the first parent and tree. A mismatch opens an urgent
-   fix-forward card. Record a merge receipt only after successful readback.
+   fix-forward card, or without a number the run is refused with that text. Record a merge receipt only after successful readback.
 5. After the merge, comment on each cited Plane item and move it to Done,
    or to In Progress when a PR body has a `Remaining: <what is left>` line.
    Log what each repair says of its fault as one `caused-by` row, and copy a
@@ -425,7 +485,7 @@ and usage against known runs. A single missed fault fails the check.
 For these commands only `stage=result` is terminal. Count once per
 `(change_id, action)` by terminal outcome in a UTC interval including
 the start and excluding the end. Keep refusals separate from successes.
-A `change-land` result counts a launch. The workflow result counts a
+A `change-land` result `ok` counts a launch, and `looked` a `land` that started none; its `look` is true for `land --look`. The workflow result counts a
 landing attempt. Intermediate rows such as `load`, `hint`, `review`,
 `circles`, `compose`, `merge` and `after-merge` never add usage. A missing or
 duplicate terminal row needs investigation. A confirmed merge has

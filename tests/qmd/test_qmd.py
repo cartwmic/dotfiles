@@ -183,7 +183,8 @@ class IndexTemplateTest(unittest.TestCase):
             self.assertTrue(ctx.strip(), name)
 
     def test_repo_collections_exist_only_for_checkouts_present(self):
-        for name in ("coordinator", "retro", "loop-engine", "cartwmic-homelab-v2", "budget-steward"):
+        self.assertNotIn("repo-coordinator", self.out)   # retired on personal, although the folder stays on disk
+        for name in ("retro", "loop-engine", "cartwmic-homelab-v2", "budget-steward"):
             present = Path("/Volumes/Workshop/macbook/git", name).exists()
             self.assertEqual("  repo-%s:\n" % name in self.out, present, name)
 

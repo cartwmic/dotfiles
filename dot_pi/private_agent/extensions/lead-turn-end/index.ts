@@ -10,11 +10,11 @@ export interface TurnEndConfig {
 	coordinatorRepo?: string;
 	stateDir?: string;
 	jobsHook?: string;
-	/** "native-t3" (rendered on personal only): the refusal's `ledger open` line is rewritten to the native T3 way to ask (P-24). Absent on axon-work-computer, where `ledger open` is right. */
+	/** "native-t3" (rendered on personal only): the refusal's `ledger open` line is rewritten to the native T3 way to ask ("Escalation (native T3)" in profile-personal.md). Absent on axon-work-computer, where `ledger open` is right. */
 	escalation?: string;
 }
 
-/** What a personal lead is told in place of the coordinator's "record the decision with `ledger open`" line (P-24). */
+/** What a personal lead is told in place of the coordinator's "record the decision with `ledger open`" line ("Escalation (native T3)" in profile-personal.md). */
 export const NATIVE_ASK =
 	"Ask: hand the decision up with `t3_thread_send` to the pinned Coordinator thread, one question in plain words with your recommendation (a lead never asks Michael itself), then stop.";
 

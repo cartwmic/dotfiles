@@ -107,112 +107,6 @@
       ]
     },
     {
-      "name": "lead-board",
-      "host": "agent-host",
-      "brain": "thread:lead-board",
-      "seat": "lead",
-      "owner_repo": "cartwmic/coordinator",
-      "triggers": [
-        {
-          "trigger": "keeper:board/daily",
-          "schedule": "cron 0 7 * * * America/Los_Angeles",
-          "approval_row": "none",
-          "note": "ledger-approved, no schedule-approvals.yaml row (F-3)"
-        }
-      ],
-      "lead_types": [
-        "board"
-      ],
-      "note": "Suspected overlap (F-7) with the workflow rows; unchanged, so the later check can flag it."
-    },
-    {
-      "name": "lead-retro",
-      "host": "agent-host",
-      "brain": "thread:lead-retro",
-      "seat": "lead",
-      "owner_repo": "cartwmic/coordinator",
-      "triggers": [
-        {
-          "trigger": "keeper:retro/daily",
-          "schedule": "cron 30 17 * * * America/Los_Angeles",
-          "approval_row": "none",
-          "note": "ledger-approved, no schedule-approvals.yaml row (F-3)"
-        },
-        {
-          "trigger": "keeper:retro/mistakes-weekly",
-          "schedule": "cron 30 7 * * 1 America/Los_Angeles",
-          "approval_row": "none",
-          "note": "ledger-approved, no schedule-approvals.yaml row (F-3)"
-        },
-        {
-          "trigger": "keeper:retro/token-audit-weekly",
-          "schedule": "cron 0 7 * * 1 America/Los_Angeles",
-          "approval_row": "none",
-          "note": "ledger-approved, no schedule-approvals.yaml row (F-3)"
-        },
-        {
-          "trigger": "keeper:retro/intent-replay-weekly",
-          "schedule": "cron 0 8 * * 1 America/Los_Angeles",
-          "approval_row": "none",
-          "note": "ledger-approved, no schedule-approvals.yaml row (F-3)"
-        }
-      ],
-      "lead_types": [
-        "retro"
-      ],
-      "note": "Suspected overlap (F-7) with the workflow rows; unchanged, so the later check can flag it."
-    },
-    {
-      "name": "lead-token-efficiency",
-      "host": "agent-host",
-      "brain": "thread:lead-token-efficiency",
-      "seat": "lead",
-      "owner_repo": "cartwmic/coordinator",
-      "triggers": [
-        {
-          "trigger": "keeper:token-efficiency/burn-rate",
-          "schedule": "cron */30 * * * * America/Los_Angeles",
-          "approval_row": "none",
-          "note": "ledger-approved, no schedule-approvals.yaml row (F-3)"
-        },
-        {
-          "trigger": "keeper:token-efficiency/burn-daily",
-          "schedule": "cron 0 8 * * * America/Los_Angeles",
-          "approval_row": "none",
-          "note": "ledger-approved, no schedule-approvals.yaml row (F-3)"
-        },
-        {
-          "trigger": "keeper:token-efficiency/lead-upgrade",
-          "schedule": "cron 0 * * * * America/Los_Angeles",
-          "approval_row": "none",
-          "note": "ledger-approved, no schedule-approvals.yaml row (F-3)"
-        }
-      ],
-      "lead_types": [
-        "token-efficiency"
-      ],
-      "note": "Suspected overlap (F-7) with the workflow rows; unchanged, so the later check can flag it."
-    },
-    {
-      "name": "lead-homelab",
-      "host": "agent-host",
-      "brain": "thread:lead-homelab",
-      "seat": "lead",
-      "owner_repo": "cartwmic/coordinator",
-      "triggers": [
-        {
-          "trigger": "keeper:homelab/none",
-          "schedule": "none",
-          "approval_row": "none",
-          "note": "Woken by messages only: the type file has no schedules."
-        }
-      ],
-      "lead_types": [
-        "homelab"
-      ],
-      "note": "The homelab lead on agent-host, not the homelab-steward pod."
-    },
-    {
       "name": "budget-steward",
       "host": "own-pod:budget-steward",
       "brain": "pod:budget-steward",
@@ -357,7 +251,7 @@
     {
       "kind": "approval-row",
       "id": "watchdog-hourly",
-      "reason": "Runs a triage model only when it finds candidates; no durable thread or pod of its own."
+      "reason": "Deterministic check; it asks a small model only about threads that went quiet. No durable thread or pod of its own."
     },
     {
       "kind": "approval-row",
@@ -428,6 +322,26 @@
       "kind": "approval-row",
       "id": "t3-task-59e2f323-b96c-41ac-b6c7-75932fdf2080",
       "reason": "Weekly Stop-hook utility check on omarchy (agent-check utility-sample); runs a model call without a durable thread or pod of its own."
+    },
+    {
+      "kind": "lead-type",
+      "id": "board",
+      "reason": "Ran under the coordinator repository's program, retired 2026-12-23."
+    },
+    {
+      "kind": "lead-type",
+      "id": "homelab",
+      "reason": "Ran under the coordinator repository's program, retired 2026-12-23."
+    },
+    {
+      "kind": "lead-type",
+      "id": "retro",
+      "reason": "Ran under the coordinator repository's program, retired 2026-12-23."
+    },
+    {
+      "kind": "lead-type",
+      "id": "token-efficiency",
+      "reason": "Ran under the coordinator repository's program, retired 2026-12-23."
     }
   ]
 }

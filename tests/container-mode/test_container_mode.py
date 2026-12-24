@@ -22,7 +22,7 @@ from old_suite import pruned  # noqa: E402
 import source_slice  # noqa: E402
 import source_tree  # noqa: E402  (the repo's source with its archive URLs pointed at local stand-ins: chezmoi downloads nothing)
 from work_data import WORK_DATA  # noqa: E402
-LEAN = {"node", "python", "gh", "jq", "chezmoi", "loop-engine", "bookends-check", "policy-document", "aqua:1password/cli"}
+LEAN = {"node", "python", "gh", "jq", "chezmoi", "aqua:1password/cli"}
 SCRIPTS = {"05_container_tools.sh", "06_t3_pin_log.sh", "20_apply_harness_config.sh", "47_install-gh-wrapper.sh", "64_retire_rust_lean_change_skill.sh", "65_agent_kit_install.sh", "69_retire_research_mise_install.sh", "76_git_credential_linux.sh", "77_git_identity_linux.sh"}
 URL = "http://cliproxyapi.cliproxyapi.svc.cluster.local"
 KEY_FILE = "/run/secrets/cliproxy/api-key"
@@ -113,25 +113,11 @@ class ContainerHome(Scratch):
         status = chezmoi(self.config, self.home, "status", "--exclude=externals").stdout.split("\n")
         self.assertEqual({line.split()[-1] for line in status if line}, SCRIPTS)   # exactly the kept scripts are still to run
 
-    def test_the_five_seat_instances_exist_on_a_pod_where_t3_has_not_written_its_settings_yet(self):   # playbook 05f37568
+    def test_one_claude_set_up_exists_with_its_window_on_a_pod_where_t3_has_not_written_its_settings_yet(self):   # playbook 05f37568
         instances = json.loads((self.home / ".t3/userdata/settings.json").read_text())["providerInstances"]
-        self.assertEqual({k for k in instances if k.startswith("seat-")}, {"seat-lead", "seat-builder", "seat-reviewer", "seat-scout", "seat-homelab-chat"})
-        self.assertFalse({"pi", "pi-lead"} & set(instances))   # Pi is not in the pod's tool set
-        for seat in ("lead", "builder", "reviewer", "scout"):
-            self.assertIn("--settings %s/.claude/fleet/seat-%s.json" % (self.home, seat), instances["seat-" + seat]["config"]["launchArgs"])
-            self.assertTrue((self.home / ".claude/fleet" / ("seat-%s.json" % seat)).exists())
-
-    def test_the_homelab_chat_seat_instance_is_on_the_pod_with_its_settings_file_mcp_file_and_hook(self):   # dotfiles#719: the pod's T3 hosts the #homelab lead
-        instance = json.loads((self.home / ".t3/userdata/settings.json").read_text())["providerInstances"]["seat-homelab-chat"]
-        fleet = self.home / ".claude/fleet"
-        self.assertEqual((instance["driver"], instance["enabled"]), ("claudeAgent", True))
-        self.assertEqual(instance["config"]["launchArgs"], "--settings %s/seat-homelab-chat.json --strict-mcp-config --mcp-config %s/mcp-homelab-chat.json" % (fleet, fleet))
-        self.assertEqual(sorted(json.loads((fleet / "mcp-homelab-chat.json").read_text())["mcpServers"]), ["hindsight"])
-        hook = self.home / ".local/share/agent-harness/hooks/homelab_chat_allowlist.py"
-        self.assertTrue(hook.exists(), "the hook script the settings file names is in the pod's home")
-        groups = json.loads((fleet / "seat-homelab-chat.json").read_text())["hooks"]["PreToolUse"]
-        self.assertEqual([g["matcher"] for g in groups], ["*"])
-        self.assertIn(str(hook), groups[0]["hooks"][0]["command"])
+        self.assertEqual(list(instances), ["claudeAgent"])   # Pi is not in the pod's tool set
+        self.assertEqual((instances["claudeAgent"]["driver"], instances["claudeAgent"]["enabled"], instances["claudeAgent"]["config"]), ("claudeAgent", True, {"autoCompactWindow": "500000"}))
+        self.assertFalse((self.home / ".claude/fleet").exists())
 
     def test_linked_environments_is_on_in_a_fresh_pods_t3_settings_with_no_script_run(self):   # a peer's `t3 environment link` fails while it is off
         self.assertIs(json.loads((self.home / ".t3/userdata/settings.json").read_text())["linkedEnvironmentsEnabled"], True)
@@ -157,35 +143,27 @@ class ContainerHome(Scratch):
         run = subprocess.run([sys.executable, str(self.home / ".local/share/agent-harness/hooks/refuse_pattern_kill.py")], input=payload, capture_output=True, text=True, env=env)
         self.assertEqual(run.returncode, 0, run.stderr)
 
-    def test_hook_entries_are_installed_when_node_is_there(self):
-        self.assertEqual([g["matcher"] for g in self.settings["hooks"]["PreToolUse"] if "hook.ts" in json.dumps(g)], ["^AskUserQuestion$"])
+    def test_the_coordinators_hook_entries_are_not_installed_although_a_checkout_is_there(self):
+        self.assertTrue((self.home / "git/coordinator/src/t3-hook/hook.ts").is_file())
+        self.assertNotIn("hook.ts", json.dumps(self.settings["hooks"]))
 
 
-@unittest.skipUnless(shutil.which("node"), "node is needed to print the hook entries")
 class FirstApplyHasNoNode(unittest.TestCase):
-    """The pod has no node when chezmoi renders settings.json on its first apply: the hook entries are skipped with a warning and the second apply adds them."""
-    def test_the_second_apply_installs_the_hook_entries_the_first_could_not_print(self):
+    """A fresh pod has no node and no python3 when chezmoi renders for the first time: the apply must succeed all the same."""
+    def test_the_first_apply_succeeds_before_node_and_python_are_there(self):
         tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, tmp, True)
         home, bare = tmp / "home", tmp / "bin"
-        (home / "git/coordinator/src/t3-hook").mkdir(parents=True)
-        (home / "git/coordinator/src/t3-hook/hook.ts").write_text(HOOK)
+        home.mkdir()
         bare.mkdir()
-        for tool in IMAGE_TOOLS:   # what the first apply's PATH has here: shell, coreutils, git, curl, jq, unzip, chezmoi, mise. No node, no python3 (the PATH leaves them out so the test shows the no-node first apply).
+        for tool in IMAGE_TOOLS:   # what the first apply's PATH has here: shell, coreutils, git, curl, jq, unzip, chezmoi, mise. No node, no python3.
             if shutil.which(tool) and not os.path.lexists(bare / tool):
                 (bare / tool).symlink_to(shutil.which(tool))
         config = tmp / "chezmoi.yaml"
         config.write_text(CONFIG % ("personal", ""))
         first = chezmoi(config, home, "apply", "--exclude=scripts,externals", path=str(bare))
         self.assertEqual(first.returncode, 0, first.stderr)
-        self.assertIn("did not print its settings entries", first.stderr)
-        self.assertNotIn("hooks", {k for k in json.loads((home / ".claude/settings.json").read_text()) if "hook.ts" in json.dumps(json.loads((home / ".claude/settings.json").read_text())[k])})
-        node_dir = tmp / "node-bin"
-        node_dir.mkdir()
-        (node_dir / "node").symlink_to(shutil.which("node"))
-        second = chezmoi(config, home, "apply", "--exclude=scripts,externals", path="%s:%s" % (bare, node_dir))
-        self.assertEqual(second.returncode, 0, second.stderr)
-        self.assertIn("hook.ts", (home / ".claude/settings.json").read_text())
+        self.assertIn("hooks", json.loads((home / ".claude/settings.json").read_text()))
 
 
 class T3SettingsMerge(unittest.TestCase):
@@ -335,6 +313,43 @@ class LeanMiseSet(Scratch):
         rows = [line.split(None, 1) for line in r.stdout.splitlines() if line.strip() and not line.startswith("mise ")]
         self.assertEqual([row[0] for row in rows], ["~/.config/mise/conf.d/container.toml"], r.stdout + r.stderr)
         self.assertEqual({t.strip() for t in rows[0][1].split(",")}, LEAN)
+
+
+class SetupScript(Scratch):
+    """Script 05 from start to end, as the agent host and the homelab steward run it at their start (one image, one container mode). Stand-ins for mise and the T3 installer download nothing."""
+    MISE = """#!%s
+import os, sys, tomllib
+from pathlib import Path
+wanted = {t for f in Path.home().glob(".config/mise/conf.d/*.toml") for t in tomllib.loads(f.read_text()).get("tools", {})}
+installed = Path.home() / "installed"
+if sys.argv[1:] == ["install"]:
+    installed.write_text(" ".join(sorted(wanted - {os.environ.get("NOT_INSTALLED")})))
+elif sys.argv[1:] == ["ls", "--missing"]:
+    print("".join(t + " (missing)\\n" for t in sorted(wanted - set(installed.read_text().split()))), end="")
+elif sys.argv[1:] != ["run", "install-claude"]:
+    sys.exit("unexpected: %%s" %% sys.argv[1:])
+""" % sys.executable
+
+    def setup_script(self, **env):
+        for rel, text in ((".local/bin/mise", self.MISE), (".local/user_scripts/install_t3.sh", '#!/bin/sh\n[ -n "$T3_PIN_VERSION" ]\n')):
+            path = self.home / rel
+            path.unlink(missing_ok=True)
+            path.write_text(text)
+            path.chmod(0o755)
+        script = chezmoi(self.config, self.home, "execute-template", (ROOT / "run_onchange_after_05_container_tools.sh.tmpl").read_text())
+        self.assertEqual(script.returncode, 0, script.stderr)
+        return subprocess.run(["sh", "-c", script.stdout], capture_output=True, text=True, env={"HOME": str(self.home), "PATH": os.environ["PATH"], **env}, timeout=60)
+
+    def test_the_setup_ends_well_with_exactly_the_lean_tools(self):
+        done = self.setup_script()
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn("[container_tools] INFO: done", done.stdout)
+        self.assertEqual(set((self.home / "installed").read_text().split()), LEAN | {"antigravity-cli"})
+
+    def test_a_listed_tool_that_did_not_install_stops_the_setup(self):
+        done = self.setup_script(NOT_INSTALLED="gh")
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn("gh (missing)", done.stderr)
 
 
 class OffAndWrong(unittest.TestCase):

@@ -542,6 +542,8 @@ Tests: `python3 -m unittest discover -s tests/hub -v` (the real-apply tests run 
 
 ## Instances (Coordinator daemon)
 
+Work computer only. The personal coordinator is retired: on a personal Mac an apply stops a daemon that dotfiles started and removes its unit, whatever the local data says.
+
 One opt-in flag per instance in the local `~/.config/chezmoi/chezmoi.yaml` (not in git). Applying does everything: directories, first-time config, the LaunchAgent, and the start. Removing the flag stops the daemon. Design: the coordinator's `DESIGN.md` addendum (decisions G1 to G5); procedure of record: the coordinator's `docs/deploy.md`. Retro is no longer an instance: it runs as a durable lead of the coordinator (cartwmic/retro#22, cartwmic/coordinator#497), so there is no `instances.retro` flag, unit or reconcile branch.
 
 ```yaml
@@ -549,19 +551,19 @@ data:
   instances:
     coordinator:
       enabled: true               # absent or false: off
-      repo: /path/to/coordinator  # default: /Volumes/Workshop/macbook/git/coordinator (personal), ~/coordinator-work (work profile)
+      repo: /path/to/coordinator  # default: ~/coordinator-work
 ```
 
 How it works:
 
-- The units are `local.coordinatord` (LaunchAgent) on the personal Mac and `local.coordinatord.work` (the Matrix coordinator) on the `axon-work-computer` Mac. Dotfiles never clones. The checkout must exist at `repo`; otherwise the instance is NOT READY and the apply says what is missing.
+- The unit is `local.coordinatord.work` (a LaunchAgent; the Matrix coordinator). Dotfiles never clones. The checkout must exist at `repo`; otherwise the instance is NOT READY and the apply says what is missing.
 - chezmoi manages each unit only as an inert copy in `~/.local/share/instances/launchd/`. `~/.local/user_scripts/instances_reconcile.sh` (run by `run_after_75_instances_reconcile.sh.tmpl` on every apply) copies it into `~/Library/LaunchAgents` only when the instance is ready, then starts it. A file there would be loaded at next login, so a half-configured instance never gets one.
 - Every apply prints one status line per instance and the script always exits 0: `READY (started | running | adopted | reloaded)`, `NOT READY: <what>`, `STOP FAILED`, `RELOAD FAILED`. A not-ready instance is retried by the next apply. The last status of an opted-in instance is also kept in `~/.local/state/instances/<name>.status`; an instance that never opted in writes no state, and opt-out removes it.
-- On **both desktop profiles**, when `<repo>/src/t3-hook/hook.ts` exists at apply time, `~/.claude/settings.json` also gets the coordinator's T3 hook (`dot_claude/modify_settings.json.tmpl`). The entries come from the hook itself: the template runs `node --experimental-strip-types src/t3-hook/hook.ts --print-settings-json` in the coordinator checkout at render time and installs each printed entry, in printed order, one group per entry (the printed shape is in the coordinator's `src/t3-hook/README.md`, "Settings"). A change to what the hook needs therefore reaches both profiles with no edit here. Each profile runs its own coordinator: **personal** uses `instances.coordinator.repo` (else the personal default) with `COORDINATOR_STATE_DIR=$HOME/.local/share/coordinator`; **axon-work-computer** uses `instances.coordinator.repo` (else `$HOME/coordinator-work`) with `$HOME/.local/share/coordinator-work`. The `enabled` flag is not read, so a daemon installed outside the flag gets the hook without chezmoi managing its unit. Each entry's command runs the hook with `COORDINATOR_STATE_DIR` set and the entry's args; a failClosed entry ends `|| exit 2`, and a t3Only entry starts with the `T3CODE_THREAD_ID` guard. If the file is missing, or on termux, an apply removes exactly those entries and leaves other hooks alone. A checkout that cannot print its entries (an older hook without `--print-settings-json`, output that is not schema 1 JSON, or a run that fails at apply time) keeps the entries already installed: nothing is added or removed, and one `[modify_settings] WARN` line goes to stderr. Every hook command starts with the words in `.chezmoitemplates/node_hook_launcher` (the Claude and Cursor installs share it). On the personal profile they are Node's own compile cache, `NODE_COMPILE_CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/node-compile-cache"`, then `node --experimental-strip-types ...`; the work profile keeps the plain `node ...` words, so nothing changes there until Michael applies there. Each hook call is a fresh Node process, and the cache lets it read hook.ts and its imports compiled from disk instead of compiling them again: a warm start uses much less CPU than a cold one (measure it with `scripts/hook-compile-cache-bench.py bench`). The folder is on the home volume, never under `/tmp`; Node makes it when it is missing, goes on without it when it cannot write there (same exit code, no output), and keeps one entry per source file, so there is no cleanup job. `scripts/hook-compile-cache-bench.py` measures the saving and counts hook runs. Applying on the work Mac needs Michael's own confirmation. Tests: `python3 -m unittest discover -s tests/t3-hook -v`; with `T3_HOOK_REPO=<coordinator checkout>` the suite also installs the entries that checkout really prints.
+- When `<repo>/src/t3-hook/hook.ts` exists at apply time, `~/.claude/settings.json` also gets the coordinator's T3 hook (`dot_claude/modify_settings.json.tmpl`). The entries come from the hook itself: the template runs `node --experimental-strip-types src/t3-hook/hook.ts --print-settings-json` in the coordinator checkout at render time and installs each printed entry, in printed order, one group per entry (the printed shape is in the coordinator's `src/t3-hook/README.md`, "Settings"). A change to what the hook needs therefore needs no edit here. The checkout is `instances.coordinator.repo` (else `$HOME/coordinator-work`), with `COORDINATOR_STATE_DIR=$HOME/.local/share/coordinator-work`. The `enabled` flag is not read, so a daemon installed outside the flag gets the hook without chezmoi managing its unit. Each entry's command runs the hook with `COORDINATOR_STATE_DIR` set and the entry's args; a failClosed entry ends `|| exit 2`, and a t3Only entry starts with the `T3CODE_THREAD_ID` guard. If the file is missing, or on termux, an apply removes exactly those entries and leaves other hooks alone. A checkout that cannot print its entries (an older hook without `--print-settings-json`, output that is not schema 1 JSON, or a run that fails at apply time) keeps the entries already installed: nothing is added or removed, and one `[modify_settings] WARN` line goes to stderr. Every hook command starts with the words in `.chezmoitemplates/node_hook_launcher` (the Claude and Cursor installs share it). Applying on the work Mac needs Michael's own confirmation. Tests: `python3 -m unittest discover -s tests/t3-hook -v`; with `T3_HOOK_REPO=<coordinator checkout>` the suite also installs the entries that checkout really prints.
 - On the **personal** profile, on macOS and Linux, the CLIProxy hub is the default of Claude Code and Codex; see [CLIProxy hub as the default](#cliproxy-hub-as-the-default-personal-profile).
 - First-time config runs when the instance has no config yet (and again if an earlier run did not finish), from the repo's own script (exit 0 ready, exit 3 with `NOT-READY: <what>` not ready yet). Nothing secret is read or stored by dotfiles.
 - **An apply never restarts a loaded service.** The only `launchctl` calls are: `print` (read-only, once per enabled or started instance), `bootstrap` of an instance that is not loaded, `bootout` on opt-out or a reload you asked for (a reload also polls `print` until launchd has dropped the job, then retries a failed `bootstrap`; see `~/.local/share/launchd-reload/launchd_reload.sh`, the one helper that scripts 71, 72 and this one share). A changed unit on a running daemon is reported ("NOT restarted"); reload on purpose with `INSTANCES_RELOAD=coordinator chezmoi apply` (or `all`).
-- **The coordinator upgrades itself after a pull.** Both profiles run the same coordinator code. When a pull of its checkout changes `src/`, `package.json` or `package-lock.json`, the daemon runs `npm ci` if the lockfile changed, backs up the ledger before a schema change, and exits 75; launchd restarts it (`KeepAlive` on a non-zero exit). An apply still never restarts a loaded service, and the launchd unit does not change. `coordinator config set self_restart off` turns the self-restart off. Dotfiles does not pull the checkout.
+- **The coordinator upgrades itself after a pull.** When a pull of its checkout changes `src/`, `package.json` or `package-lock.json`, the daemon runs `npm ci` if the lockfile changed, backs up the ledger before a schema change, and exits 75; launchd restarts it (`KeepAlive` on a non-zero exit). An apply still never restarts a loaded service, and the launchd unit does not change. `coordinator config set self_restart off` turns the self-restart off. Dotfiles does not pull the checkout.
 - A service that is already running when you first set `enabled: true` (this Mac's coordinator) is adopted: one `print`, the daemon is not touched, and the installed unit is only rewritten if it differs from the managed one (then reported, not reloaded). With no flag on a Mac that never opted in, an apply makes no `launchctl` call at all.
 - Opt-out (flag false or removed) acts only on an instance dotfiles started or adopted (ownership is recorded before the unit is installed, so a failed start is cleaned up too). It boots the daemon out and removes the unit file; state, config, tokens, playbooks and logs are kept. The Pi pane keeps running (change `PANE_NOTE` and the opt-out branch in the script if that should change).
 
@@ -588,7 +590,7 @@ Tests: `python3 -m unittest discover -s tests/instances -v` (renders against gol
 
 ## Linux on Arch (Omarchy)
 
-The personal profile runs on an Omarchy box (Arch Linux ARM on Asahi, systemd). The legacy coordinator daemon is retired there: its systemd unit, PATH drop-in and reconcile script are removed from the source, and `.chezmoiremove` takes the deployed copies off on the next apply (the hand-written installed unit stays until it is disabled by hand). Nothing here changes what macOS renders (`python3 tests/profiles/render_diff.py --base <main checkout>` compares both profiles as darwin).
+The personal profile runs on an Omarchy box (Arch Linux ARM on Asahi, systemd). The legacy coordinator daemon is retired there: its systemd unit, PATH drop-in and reconcile script are removed from the source, and `.chezmoiremove` takes the deployed copies off on the next apply (the hand-written installed unit stays; it is disabled). Nothing here changes what macOS renders (`python3 tests/profiles/render_diff.py --base <main checkout>` compares both profiles as darwin).
 
 **What the dotfiles need from the machine.** `git`, `curl`, `zsh` installed (the `setup-ubuntu-essentials` task only checks for `cc make curl git zsh unzip zip perl` on a host without `apt-get` and prints the `pacman` line for what is missing; it installs nothing and never runs `chsh`; the login shell is set by the fresh-install block above, `sudo chsh -s /usr/bin/zsh "$USER"`). zsh is the login shell on Linux too, because two things only reach shells that read `~/.zshenv`: the 1Password service-account token and the `op` shim in `PATH` (`dot_zshenv`). A bash login shell (Omarchy's default) never reads that file, so anything started from bash (a T3 terminal, `claude`, `pi`) would run `op` without the token. On an existing Omarchy box that is already installed, run the `chsh` line once and log in again.
 
@@ -758,7 +760,7 @@ Tests: `tests/dotfiles-update` (real chezmoi, scratch repository and HOME; the r
 
 `dotfiles-apply` (personal profile only: it refuses on any other, and is not deployed there) is the one command that puts dotfiles on an agent machine. The rule it
 follows is "deploy only a commit `ci-main-status --tip` approves": a merge is not a deploy, and a bare `chezmoi apply` after a merge installs a commit whose tests may
-not have finished (and may be half of a change). Builders, leads and the Loop Engine bump tool call it; nothing else should apply on a shared machine.
+not have finished (and may be half of a change). Builders and leads call it; nothing else should apply on a shared machine.
 
     dotfiles-apply --contains <merge commit> <destination path>...    # a change: only its own paths
     dotfiles-apply --contains <merge commit> --whole-commit           # everything pending in the tested commit
@@ -770,12 +772,11 @@ not have finished (and may be half of a change). Builders, leads and the Loop En
   the checkout's base). The gate says no until the main run that covers your merge has passed (a run cancelled by a newer push is covered by the next one). Then nothing is
   applied and the command exits 1: wait, and run it again.
   Every pull request runs the full suite across 11 Linux runners and one macOS runner. The required `ci-ok` job checks that all 12 runners passed,
-  along with `release-pins` and `pr-checks`. The `pr-checks` job runs preflight and checks rule rekey trailers, proof shape,
+  along with `pr-checks`. The `pr-checks` job runs preflight and checks rule rekey trailers, proof shape,
   the refusal baseline and test coverage. Each runner verifies its own results, so you can rerun just the failed jobs.
 
   On a push to main, `plan` looks for a successful pull request run on the exact same Git tree. It checks every required job before reusing that run.
   A different tree or missing evidence triggers the full suite. Manual runs always run the full suite and can pass only on main.
-  `release-pins` runs even when the suite is reused and keeps the `pin-lag` issue up to date on main.
 
   The `ci-ok` summary shows elapsed time from run creation, including runner queues. The two-minute target is advisory.
   If the median across ten pull requests exceeds two minutes, use the runner logs to find and rebalance the slowest suites.
@@ -786,9 +787,7 @@ not have finished (and may be half of a change). Builders, leads and the Loop En
   `dotfiles-apply` deploys the newest main commit that has a green run, a manual run included (`ci-main-status --tip dotfiles --contains` reads `push` and `workflow_dispatch` runs).
   When no green run contains the merge it says `untested`, then tries the curated route below, and refuses naming the pull request that has no receipt.
   The change-course number is read from the measures file: a main red found later, by a run started on demand, that a merged pull request's curated set missed, more than twice in the
-  first 10 merges (the queries are in `main-batch-run`'s help). The pin bump tool does not start a main run. Before it merges, it runs the suites its pull request touches on kgate,
-  one job each, from a clean worktree of the PR head (`RECEIPT_SUITES` in loop_engine_bump.py: `tests/release-skills` and `tests/loop-engine-bump`);
-  kgate's log of them is the receipt, and its apply takes the same route as any other: a green main run, or receipts.
+  first 10 merges (the queries are in `main-batch-run`'s help).
   **Curated.** When no green run contains your change, `dotfiles-apply` asks the gate once more (`ci-main-status --tip dotfiles --contains SHA --curated`).
   Main's head is applied when every pull request merged since the newest green main commit has a green kgate receipt for its merged head (every
   command kgate ran on that head and tree, each one's newest run exiting 0). A green main run still wins. If one pull request has none (nothing ran, the newest run failed,
@@ -804,7 +803,7 @@ not have finished (and may be half of a change). Builders, leads and the Loop En
 - With paths it applies those paths only (each as itself, and a named directory also stands for the pending paths under it; the directories above a new one first; a script, named by the path `chezmoi status` shows,
   through chezmoi so its run is recorded). It stops, applying nothing, when anything else is pending that you did not name, and lists it. `--whole-commit` (or no paths)
   takes everything pending, by `dotfiles-update --no-pull`, which holds back a path edited on the machine and says so. `--leave-pending PATH` (repeatable) names a path
-  that a later run applies, so it does not stop this one; the Loop Engine bump tool uses it for the scripts a bump leaves for a full apply.
+  that a later run applies, so it does not stop this one.
 - A change that is already on the machine is "nothing to do" and exit 0, and the line names the tested commit and the run that tested it (the log has both).
 - It shows `chezmoi diff`, applies, then exits 1 unless nothing it applied is still pending.
 - A change to a workflow file (`~/.t3/workflows/*.ts`, from `dot_t3/workflows/` in the source) is refused while a `change`, `merge-gate` or `vouch` run is open on the host
@@ -821,8 +820,7 @@ not have finished (and may be half of a change). Builders, leads and the Loop En
   been green, the wait on main's run is the problem to fix, not the gate.
 - The pod start script that applies at every container start does not call it yet (it lives in the homelab repository). The hook rule that refuses a bare `chezmoi apply` in an agent session is a separate change.
 
-Tests: `tests/dotfiles-apply` (real chezmoi and git against a scratch source and HOME, and a stub gate that answers like the real one; `test_the_bad_day` is the past case),
-`tests/loop-engine-bump` (its apply step goes through the command).
+Tests: `tests/dotfiles-apply` (real chezmoi and git against a scratch source and HOME, and a stub gate that answers like the real one; `test_the_bad_day` is the past case).
 
 ## Renaming numbered videos (`video-rename`)
 

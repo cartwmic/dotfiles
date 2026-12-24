@@ -1,6 +1,6 @@
-"""dot_claude/modify_settings.json.tmpl installs the coordinator's T3 hook on both desktop profiles (personal and axon-work-computer;
+"""dot_claude/modify_settings.json.tmpl installs the coordinator's T3 hook on the work profile (axon-work-computer, when
 <repo>/src/t3-hook/hook.ts exists at apply time) from the entries the hook prints (`hook.ts --print-settings-json`), and removes them
-otherwise. A checkout that cannot print its entries keeps the ones already installed.
+otherwise. Every personal machine is without them, whatever its local data says (.chezmoitemplates/coordinator_hook_off). A checkout that cannot print its entries keeps the ones already installed.
 
 Renders the template with the real chezmoi for each profile against fixture coordinator checkouts: a hook that prints entries (plain,
 new, prompt), an older hook that exits 1 for the flag, a hook that prints junk or another schema, and a checkout with no hook file.
@@ -31,11 +31,9 @@ MATCHER = "^mcp__t3-code__(t3_thread_send|t3_thread_send_attachments|delegate_ta
 ASK = "^AskUserQuestion$"
 GUARD = '[ -n "$T3CODE_THREAD_ID" ] || exit 0; '
 MARK = "src/t3-hook/hook.ts"
-# The words that start the hook (.chezmoitemplates/node_hook_launcher): node and its flags, and on the personal profile Node's compile cache under the XDG cache folder in front.
-PLAIN_LAUNCH = "node --experimental-strip-types --disable-warning=ExperimentalWarning"
-LAUNCH = 'NODE_COMPILE_CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/node-compile-cache" ' + PLAIN_LAUNCH
-LAUNCHER = {"personal": LAUNCH, "axon-work-computer": PLAIN_LAUNCH}
-STATE = {PERSONAL: "$HOME/.local/share/coordinator", WORK: "$HOME/.local/share/coordinator-work"}
+# The words that start the hook (.chezmoitemplates/node_hook_launcher).
+LAUNCH = "node --experimental-strip-types --disable-warning=ExperimentalWarning"
+STATE = "$HOME/.local/share/coordinator-work"
 
 # The entries the hook prints (src/t3-hook/settings-entries.ts): the shape of each hook checkout the fixtures stand for.
 
@@ -100,14 +98,14 @@ def sq(text):
     return "'" + text.replace("'", "'\\''") + "'"
 
 
-def base(repo, profile):
+def base(repo):
     """The hook command without any args, the fail-closed part or the guard."""
-    return 'COORDINATOR_STATE_DIR="%s" %s %s' % (STATE[profile], LAUNCHER[profile], sq(repo + "/src/t3-hook/hook.ts"))
+    return 'COORDINATOR_STATE_DIR="%s" %s %s' % (STATE, LAUNCH, sq(repo + "/src/t3-hook/hook.ts"))
 
 
-def command_for(repo, profile, entry):
+def command_for(repo, entry):
     """What one printed entry installs: the hook with its args, "|| exit 2" when failClosed, the guard in front when t3Only."""
-    cmd = base(repo, profile)
+    cmd = base(repo)
     if entry["args"]:
         cmd += " " + " ".join(entry["args"])
     if entry["failClosed"]:
@@ -115,9 +113,9 @@ def command_for(repo, profile, entry):
     return GUARD + cmd if entry["t3Only"] else cmd
 
 
-def expected(repo, profile, printed_settings):
+def expected(repo, printed_settings):
     """The (event, matcher, command) entries one install must hold, in printed order."""
-    return [(e["event"], e.get("matcher"), command_for(repo, profile, e)) for e in printed_settings["entries"]]
+    return [(e["event"], e.get("matcher"), command_for(repo, e)) for e in printed_settings["entries"]]
 
 
 def render(data, prepare=None):
@@ -142,26 +140,25 @@ def tearDownModule():
 
 
 CASES = {
-    "on": {"profile": PERSONAL, "instances": {"coordinator": {"repo": PLAIN}}},  # the enabled flag is not read
-    "flag_off": {"profile": PERSONAL, "instances": {"coordinator": {"enabled": False, "repo": PLAIN}}},
-    "missing": {"profile": PERSONAL, "instances": {"coordinator": {"repo": MISSING}}},
-    "older": {"profile": PERSONAL, "instances": {"coordinator": {"repo": OLDER}}},
-    "junk": {"profile": PERSONAL, "instances": {"coordinator": {"repo": JUNK}}},
-    "schema2": {"profile": PERSONAL, "instances": {"coordinator": {"repo": SCHEMA2}}},
-    "new": {"profile": PERSONAL, "instances": {"coordinator": {"repo": NEW}}},
-    "prompt": {"profile": PERSONAL, "instances": {"coordinator": {"repo": PROMPT}}},
-    "custom": {"profile": PERSONAL, "instances": {"coordinator": {"repo": ODD}}},
-    "work_on": {"profile": WORK, "instances": {"coordinator": {"enabled": True, "repo": PLAIN}}},
-    "work_missing": {"profile": WORK, "instances": {"coordinator": {"repo": MISSING}}},
-    "work_older": {"profile": WORK, "instances": {"coordinator": {"repo": OLDER}}},
-    "work_new": {"profile": WORK, "instances": {"coordinator": {"repo": NEW}}},
-    "work_prompt": {"profile": WORK, "instances": {"coordinator": {"repo": PROMPT}}},
+    "on": {"profile": WORK, "instances": {"coordinator": {"enabled": True, "repo": PLAIN}}},
+    "flag_off": {"profile": WORK, "instances": {"coordinator": {"enabled": False, "repo": PLAIN}}},  # the enabled flag is not read
+    "missing": {"profile": WORK, "instances": {"coordinator": {"repo": MISSING}}},
+    "older": {"profile": WORK, "instances": {"coordinator": {"repo": OLDER}}},
+    "junk": {"profile": WORK, "instances": {"coordinator": {"repo": JUNK}}},
+    "schema2": {"profile": WORK, "instances": {"coordinator": {"repo": SCHEMA2}}},
+    "new": {"profile": WORK, "instances": {"coordinator": {"repo": NEW}}},
+    "prompt": {"profile": WORK, "instances": {"coordinator": {"repo": PROMPT}}},
+    "custom": {"profile": WORK, "instances": {"coordinator": {"repo": ODD}}},
     "termux": {"profile": "termux", "instances": {"coordinator": {"repo": NEW}}},
-    # agentHost.removeCoordinatorHook (omarchy's cutover switch, tests/agent-host): hook present, so only the switch can explain the removal.
-    "switch_on": {"profile": PERSONAL, "instances": {"coordinator": {"repo": NEW}}, "agentHost": {"removeCoordinatorHook": True}},
-    "switch_on_older": {"profile": PERSONAL, "instances": {"coordinator": {"repo": OLDER}}, "agentHost": {"removeCoordinatorHook": True}},
-    "switch_off": {"profile": PERSONAL, "instances": {"coordinator": {"repo": NEW}}, "agentHost": {"removeCoordinatorHook": False}},
+    # A personal machine whose local data still names a checkout that prints (or cannot print) its entries, the agent host included: the entries go all the same.
+    "personal": {"profile": PERSONAL, "instances": {"coordinator": {"repo": NEW}}},
+    "personal_older": {"profile": PERSONAL, "instances": {"coordinator": {"repo": OLDER}}},
+    "personal_switch_off": {"profile": PERSONAL, "instances": {"coordinator": {"repo": NEW}}, "agentHost": {"removeCoordinatorHook": False}},
+    "personal_missing": {"profile": PERSONAL, "instances": {"coordinator": {"repo": MISSING}}},
 }
+if sys.platform.startswith("linux"):  # container mode is Linux only
+    CASES["agent_host"] = {"profile": PERSONAL, "container": {"enabled": True}, "instances": {"coordinator": {"repo": NEW}}}
+PERSONAL_CASES = [name for name, data in CASES.items() if data["profile"] == PERSONAL]
 OPUS_MEDIUM = {"claude-opus-5-6": {"effortLevel": "medium"}}  # the personal default; the work profile stays on Opus 5.5
 USER_HOOK = {"matcher": "Bash", "hooks": [{"type": "command", "command": "echo user"}]}
 USER = {
@@ -218,9 +215,9 @@ class T3HookSettingsTest(unittest.TestCase):
             self.assertEqual([x for x in got if x[0] == event], [x for x in want if x[0] == event], msg + " " + event)
 
     def test_plain_hook_has_exactly_the_four_entries_and_keeps_everything_else(self):
-        for case, profile in (("on", PERSONAL), ("work_on", WORK)):
+        for case in ("on",):
             s = self.modify(case, stale())
-            self.assertSameEntries(t3(s), expected(PLAIN, profile, PLAIN_PRINTED), case)
+            self.assertSameEntries(t3(s), expected(PLAIN, PLAIN_PRINTED), case)
             self.assertEqual((s["theme"], s["cleanupPeriodDays"]), ("dark", 365), case)
             self.assertEqual(s["hooks"]["PreToolUse"][0], USER_HOOK, case)
             self.assertEqual(s["hooks"]["Stop"], USER["hooks"]["Stop"], case)
@@ -238,10 +235,10 @@ class T3HookSettingsTest(unittest.TestCase):
             self.assertEqual(s["cleanupPeriodDays"], 365)
             self.assertEqual(self.modify("on", s), s)
 
-    def test_new_hook_gets_the_ask_entry_and_three_rules_pages_on_each_profile(self):
-        for case, profile in (("new", PERSONAL), ("work_new", WORK)):
+    def test_new_hook_gets_the_ask_entry_and_three_rules_pages(self):
+        for case in ("new",):
             s = self.modify(case, stale())
-            want = expected(NEW, profile, NEW_PRINTED)
+            want = expected(NEW, NEW_PRINTED)
             self.assertSameEntries(t3(s), want, case)
             self.assertEqual(len(want), 8, case)  # three gated events, ask, default SessionStart, three rules pages
             ask = [x for x in t3(s) if x[1] == ASK]
@@ -257,12 +254,8 @@ class T3HookSettingsTest(unittest.TestCase):
             self.assertIn("echo mixed", [h["command"] for g in s["hooks"]["SessionStart"] for h in g["hooks"]], case)
             self.assertEqual(self.modify(case, s), s, case)  # idempotent
 
-    def test_plain_hook_gets_neither_rules_nor_ask_on_each_profile(self):
-        for case, profile in (("on", PERSONAL), ("work_on", WORK)):
-            self.assertSameEntries(self.ours(case), expected(PLAIN, profile, PLAIN_PRINTED), case)
-
     def test_no_hook_file_removes_ours_and_keeps_the_rest_on_each_profile(self):
-        for case in ("missing", "work_missing", "termux"):
+        for case in ("missing", "termux"):
             s = self.modify(case, stale())
             self.assertEqual(t3(s), [], case)
             self.assertEqual(s["hooks"]["PreToolUse"], [USER_HOOK], case)
@@ -274,11 +267,11 @@ class T3HookSettingsTest(unittest.TestCase):
     def test_file_gone_after_on_restores_the_original(self):
         original = self.modify("missing", USER)
         self.assertEqual(self.modify("missing", self.modify("on", original)), original)
-        self.assertEqual(self.modify("missing", ""), {"cleanupPeriodDays": 365, "model": "claude-opus-5-6", "promptCacheTtl": "1h", "advisorModel": "claude-fable-5-2", "modelSettings": OPUS_MEDIUM})
+        self.assertEqual(self.modify("personal_missing", ""), {"cleanupPeriodDays": 365, "model": "claude-opus-5-6", "promptCacheTtl": "1h", "advisorModel": "claude-fable-5-2", "modelSettings": OPUS_MEDIUM})
 
     def test_default_model_is_opus_at_medium_on_both_profiles_and_a_saved_level_is_kept(self):
         # Claude Code ignores a top-level effortLevel for these models; the level it reads lives under modelSettings.
-        for case, model in (("on", "claude-opus-5-6"), ("work_on", "claude-opus-5-5")):
+        for case, model in (("personal", "claude-opus-5-6"), ("on", "claude-opus-5-5")):
             s = self.modify(case, {"model": "sonnet", "modelSettings": {"claude-sonnet-5-5": {"effortLevel": "high"}}})
             self.assertEqual(s["model"], model, case)
             self.assertEqual(s["modelSettings"][model], {"effortLevel": "medium"}, case)
@@ -287,26 +280,21 @@ class T3HookSettingsTest(unittest.TestCase):
             saved = {"modelSettings": {model: {"effortLevel": "high"}}}
             self.assertEqual(self.modify(case, saved)["modelSettings"], saved["modelSettings"], case)  # a later pick wins
 
-    def test_switch_on_removes_the_entries_even_with_a_printing_hook_and_keeps_the_rest(self):
-        for case in ("switch_on", "switch_on_older"):  # the older hook would otherwise be the "keep" mode: the switch must not land there
-            s = self.modify(case, stale())
-            self.assertEqual(t3(s), [], case)
-            self.assertEqual(s["hooks"]["PreToolUse"], [USER_HOOK], case)
-            self.assertEqual(s["hooks"]["Stop"], USER["hooks"]["Stop"], case)
-            self.assertNotIn("PostToolUse", s["hooks"], case)
-            self.assertIn("echo mixed", [h["command"] for g in s["hooks"]["SessionStart"] for h in g["hooks"]], case)
-            self.assertEqual((s["theme"], s["cleanupPeriodDays"]), ("dark", 365), case)
-            self.assertEqual(self.modify(case, s), s, case)  # idempotent
+    def test_every_personal_machine_loses_the_entries_even_with_a_printing_hook_and_keeps_the_rest(self):
+        for case in PERSONAL_CASES:  # an older hook would otherwise be the "keep" mode: a personal machine must not land there
+            for start in (stale(), self.modify("new", stale())):  # an old command, and the entries as the work profile installs them
+                s = self.modify(case, start)
+                self.assertEqual(t3(s), [], case)
+                self.assertEqual(s["hooks"]["PreToolUse"], [USER_HOOK], case)
+                self.assertEqual(s["hooks"]["Stop"], USER["hooks"]["Stop"], case)
+                self.assertNotIn("PostToolUse", s["hooks"], case)
+                self.assertIn("echo mixed", [h["command"] for g in s["hooks"]["SessionStart"] for h in g["hooks"]], case)
+                self.assertEqual((s["theme"], s["cleanupPeriodDays"]), ("dark", 365), case)
+                self.assertEqual(self.modify(case, s), s, case)  # idempotent
 
-    def test_switch_on_does_not_run_the_hook(self):
-        self.assertNotIn("hook.ts", self.scripts["switch_on"].read_text().split("T3_PRINTED=", 1)[1].split("\n", 1)[0])
-
-    def test_switch_off_is_the_default_and_flipping_it_back_restores_the_entries(self):
-        original = self.modify("new", USER)
-        self.assertEqual(self.modify("switch_off", USER), original)
-        removed = self.modify("switch_on", original)
-        self.assertEqual(t3(removed), [])
-        self.assertEqual(self.modify("switch_off", removed), original)
+    def test_a_personal_render_does_not_run_the_hook(self):
+        for case in PERSONAL_CASES:
+            self.assertNotIn("hook.ts", self.scripts[case].read_text().split("T3_PRINTED=", 1)[1].split("\n", 1)[0], case)
 
     def test_flag_is_not_read(self):
         self.assertEqual(len(self.ours("flag_off")), 4)
@@ -322,7 +310,7 @@ class T3HookSettingsTest(unittest.TestCase):
         (repo / "src/t3-hook").mkdir(parents=True)
         (repo / "src/t3-hook/hook.ts").write_text(printing_hook(PLAIN_PRINTED))  # present at render time; removed before the commands run
         script = self.tmp / "modify-run"
-        script.write_text(render({"profile": PERSONAL, "instances": {"coordinator": {"repo": str(repo)}}}))
+        script.write_text(render({"profile": WORK, "instances": {"coordinator": {"repo": str(repo)}}}))
         s = json.loads(subprocess.run(["sh", str(script)], input="{}", capture_output=True, text=True, timeout=30).stdout)
         entries = {e: c for e, _, c in t3(s)}
         (repo / "src/t3-hook/hook.ts").unlink()
@@ -342,7 +330,7 @@ class T3HookSettingsTest(unittest.TestCase):
         (repo / "src/t3-hook").mkdir(parents=True)
         (repo / "src/t3-hook/hook.ts").write_text(printing_hook(NEW_PRINTED))
         script = self.tmp / "modify-rules-run"
-        script.write_text(render({"profile": PERSONAL, "instances": {"coordinator": {"repo": str(repo)}}}))
+        script.write_text(render({"profile": WORK, "instances": {"coordinator": {"repo": str(repo)}}}))
         s = json.loads(subprocess.run(["sh", str(script)], input="{}", capture_output=True, text=True, timeout=30).stdout)
         rules = [c for e, _, c in t3(s) if e == "SessionStart" and "--part rules" in c][0]
         ask = [c for e, m, c in t3(s) if m == ASK][0]
@@ -357,48 +345,33 @@ class T3HookSettingsTest(unittest.TestCase):
                            timeout=30, stdin=subprocess.DEVNULL)
         self.assertNotEqual(r.returncode, 2)  # the ask entry never blocks: a missing hook lets the question tool run
 
-    # --- h2-c1: the entries come from the hook's printed output, for both profiles ---
+    # --- h2-c1: the entries come from the hook's printed output ---
 
-    def test_print_settings_h2c1_each_profile_installs_the_printed_entries_in_order(self):
-        cases = (("new", PERSONAL, NEW, NEW_PRINTED), ("work_new", WORK, NEW, NEW_PRINTED),
-                 ("prompt", PERSONAL, PROMPT, PROMPT_PRINTED), ("work_prompt", WORK, PROMPT, PROMPT_PRINTED),
-                 ("on", PERSONAL, PLAIN, PLAIN_PRINTED), ("work_on", WORK, PLAIN, PLAIN_PRINTED))
-        for case, profile, repo, printed_settings in cases:
+    def test_print_settings_h2c1_installs_the_printed_entries_in_order(self):
+        for case, repo, printed_settings in (("new", NEW, NEW_PRINTED), ("prompt", PROMPT, PROMPT_PRINTED), ("on", PLAIN, PLAIN_PRINTED)):
             s = self.modify(case, stale())
-            self.assertSameEntries(t3(s), expected(repo, profile, printed_settings), case)
+            self.assertSameEntries(t3(s), expected(repo, printed_settings), case)
             self.assertEqual(self.modify(case, s), s, case)  # idempotent
             self.assertEqual(s["hooks"]["PreToolUse"][0], USER_HOOK, case)  # user hooks are kept, in place
 
     def test_print_settings_h2c1_commands_are_the_exact_contract_strings(self):
         s = self.modify("new", "{}")
-        self.assertIn(("PreToolUse", MATCHER, "COORDINATOR_STATE_DIR=\"$HOME/.local/share/coordinator\" " + LAUNCH
-                       + " '%s/src/t3-hook/hook.ts' || exit 2" % NEW), t3(s))
-        self.assertIn(("PreToolUse", ASK, "COORDINATOR_STATE_DIR=\"$HOME/.local/share/coordinator\" " + LAUNCH
-                       + " '%s/src/t3-hook/hook.ts'" % NEW), t3(s))
-        self.assertIn(("SessionStart", None, "[ -n \"$T3CODE_THREAD_ID\" ] || exit 0; COORDINATOR_STATE_DIR=\"$HOME/.local/share/coordinator\" "
-                       + LAUNCH + " '%s/src/t3-hook/hook.ts' || exit 2" % NEW), t3(s))
-        self.assertIn(("SessionStart", None, "[ -n \"$T3CODE_THREAD_ID\" ] || exit 0; COORDINATOR_STATE_DIR=\"$HOME/.local/share/coordinator\" "
-                       + LAUNCH + " '%s/src/t3-hook/hook.ts' --part rules --page 2 --of 3 || exit 2" % NEW), t3(s))
-        w = self.modify("work_new", "{}")
-        # The work profile keeps the commands it had before the compile cache: no cache variable, byte for byte.
-        self.assertIn(("PreToolUse", MATCHER, "COORDINATOR_STATE_DIR=\"$HOME/.local/share/coordinator-work\" node --experimental-strip-types "
-                       "--disable-warning=ExperimentalWarning '%s/src/t3-hook/hook.ts' || exit 2" % NEW), t3(w))
-        self.assertFalse(any("NODE_COMPILE_CACHE" in c for _, _, c in t3(w)))
-        self.assertTrue(all(c.startswith(GUARD + 'COORDINATOR_STATE_DIR="$HOME/.local/share/coordinator-work" ')
-                            for e, _, c in t3(w) if e == "SessionStart"))
-        self.assertTrue(all(c.startswith('COORDINATOR_STATE_DIR="$HOME/.local/share/coordinator-work" ')
-                            for e, _, c in t3(w) if e != "SessionStart"))
+        run = ("COORDINATOR_STATE_DIR=\"$HOME/.local/share/coordinator-work\" node --experimental-strip-types "
+               "--disable-warning=ExperimentalWarning '%s/src/t3-hook/hook.ts'" % NEW)
+        guard = "[ -n \"$T3CODE_THREAD_ID\" ] || exit 0; "
+        self.assertIn(("PreToolUse", MATCHER, run + " || exit 2"), t3(s))
+        self.assertIn(("PreToolUse", ASK, run), t3(s))
+        self.assertIn(("SessionStart", None, guard + run + " || exit 2"), t3(s))
+        self.assertIn(("SessionStart", None, guard + run + " --part rules --page 2 --of 3 || exit 2"), t3(s))
 
-    def test_print_settings_h2c1_prompt_check_reaches_both_profiles_without_a_template_edit(self):
-        for case, profile in (("prompt", PERSONAL), ("work_prompt", WORK)):
-            s = self.modify(case, "{}")
-            prompt = [(e, m, c) for e, m, c in t3(s) if e == "UserPromptSubmit"]
-            self.assertEqual(prompt, [("UserPromptSubmit", None, GUARD + base(PROMPT, profile))], case)
-            self.assertNotIn("exit 2", prompt[0][2], case)  # a failing check must not block a prompt
+    def test_print_settings_h2c1_prompt_check_arrives_without_a_template_edit(self):
+        prompt = [(e, m, c) for e, m, c in t3(self.modify("prompt", "{}")) if e == "UserPromptSubmit"]
+        self.assertEqual(prompt, [("UserPromptSubmit", None, GUARD + base(PROMPT))])
+        self.assertNotIn("exit 2", prompt[0][2])  # a failing check must not block a prompt
 
     def test_print_settings_h2c1_custom_checkout_path_with_a_quote_is_quoted(self):
         s = self.modify("custom", "{}")
-        self.assertSameEntries(t3(s), expected(ODD, PERSONAL, PLAIN_PRINTED), "custom")
+        self.assertSameEntries(t3(s), expected(ODD, PLAIN_PRINTED), "custom")
 
     def test_print_settings_h2c1_work_profile_uses_its_own_state_dir_and_repo_default(self):
         # Without an instances.coordinator.repo override the work repo is $HOME/coordinator-work (docs/work-instance-handoff.md).
@@ -423,14 +396,10 @@ class T3HookSettingsTest(unittest.TestCase):
                               input=unit_text,
                               capture_output=True, text=True, timeout=120, env=dict(os.environ, HOME=home)).stdout
         self.assertIn("<key>WorkingDirectory</key><string>%s</string>" % repo, unit)
-        # Personal and work never share a state dir.
-        for c in (c for _, _, c in t3(self.modify("new", "{}"))):
-            self.assertIn('COORDINATOR_STATE_DIR="$HOME/.local/share/coordinator"', c)
-            self.assertNotIn("coordinator-work", c)
 
     @unittest.skipUnless(os.environ.get("T3_HOOK_REPO"), "T3_HOOK_REPO names a coordinator checkout to run the real hook from")
     def test_print_settings_h2c1_real_hook_installs_the_entries_that_checkout_prints(self):
-        # The coordinator checkout named by T3_HOOK_REPO, run for real: the install must hold exactly what it prints, on both profiles.
+        # The coordinator checkout named by T3_HOOK_REPO, run for real: the install must hold exactly what it prints.
         repo = str(Path(os.environ["T3_HOOK_REPO"]).resolve())
         r = subprocess.run(["node", "--experimental-strip-types", "--disable-warning=ExperimentalWarning", repo + "/src/t3-hook/hook.ts",
                             "--print-settings-json"], capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
@@ -438,14 +407,13 @@ class T3HookSettingsTest(unittest.TestCase):
         real = json.loads(r.stdout)
         self.assertEqual(real["schema"], 1)
         self.assertTrue(real["entries"])
-        for profile in (PERSONAL, WORK):
-            script = self.tmp / ("real-" + profile)
-            script.write_text(render({"profile": profile, "instances": {"coordinator": {"repo": repo}}}))
-            r = subprocess.run(["sh", str(script)], input="{}", capture_output=True, text=True, timeout=30)
-            self.assertEqual((r.returncode, r.stderr), (0, ""), profile)
-            s = without_guard(json.loads(r.stdout))
-            self.assertSameEntries(t3(s), expected(repo, profile, real), profile)
-            self.assertEqual(s["cleanupPeriodDays"], 365, profile)
+        script = self.tmp / "real"
+        script.write_text(render({"profile": WORK, "instances": {"coordinator": {"repo": repo}}}))
+        r = subprocess.run(["sh", str(script)], input="{}", capture_output=True, text=True, timeout=30)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        s = without_guard(json.loads(r.stdout))
+        self.assertSameEntries(t3(s), expected(repo, real))
+        self.assertEqual(s["cleanupPeriodDays"], 365)
 
     # --- h2-c2: a second apply changes no bytes; a checkout that cannot print its entries keeps them ---
 
@@ -458,7 +426,7 @@ class T3HookSettingsTest(unittest.TestCase):
                 self.assertEqual(second.stdout, first.stdout, case)  # identical bytes
 
     def test_print_settings_h2c2_older_hook_keeps_its_entries_and_says_why_once_on_stderr(self):
-        for case in ("older", "work_older"):
+        for case in ("older",):
             before = stale()
             r = self.run_modify(case, json.dumps(before))
             self.assertEqual(r.returncode, 0, r.stderr)
@@ -481,20 +449,19 @@ class T3HookSettingsTest(unittest.TestCase):
 
     def test_print_settings_h2c2_checkout_moving_between_versions_converges(self):
         # new -> older -> prompt -> plain -> none -> new: an older checkout keeps what is there; the removal leaves nothing behind.
-        for profile, prefix in ((PERSONAL, ""), (WORK, "work_")):
-            original = self.modify(prefix + "missing", USER)
-            s = self.modify(prefix + "new", original)
-            self.assertSameEntries(t3(s), expected(NEW, profile, NEW_PRINTED), prefix + "new")
-            r = self.run_modify(prefix + "older", json.dumps(s))
-            self.assertEqual(r.returncode, 0, r.stderr)
-            kept = without_guard(json.loads(r.stdout))
-            self.assertEqual(t3(kept), t3(s), prefix + "older")
-            s = self.modify(prefix + "prompt", kept)
-            self.assertSameEntries(t3(s), expected(PROMPT, profile, PROMPT_PRINTED), prefix + "prompt")
-            s = self.modify(prefix + "on", s)
-            self.assertSameEntries(t3(s), expected(PLAIN, profile, PLAIN_PRINTED), prefix + "on")
-            self.assertEqual(self.modify(prefix + "missing", s), original, prefix + "missing")
-            self.assertSameEntries(t3(self.modify(prefix + "new", original)), expected(NEW, profile, NEW_PRINTED), prefix + "new")
+        original = self.modify("missing", USER)
+        s = self.modify("new", original)
+        self.assertSameEntries(t3(s), expected(NEW, NEW_PRINTED), "new")
+        r = self.run_modify("older", json.dumps(s))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        kept = without_guard(json.loads(r.stdout))
+        self.assertEqual(t3(kept), t3(s), "older")
+        s = self.modify("prompt", kept)
+        self.assertSameEntries(t3(s), expected(PROMPT, PROMPT_PRINTED), "prompt")
+        s = self.modify("on", s)
+        self.assertSameEntries(t3(s), expected(PLAIN, PLAIN_PRINTED), "on")
+        self.assertEqual(self.modify("missing", s), original, "missing")
+        self.assertSameEntries(t3(self.modify("new", original)), expected(NEW, NEW_PRINTED), "new")
 
 
 if __name__ == "__main__":
