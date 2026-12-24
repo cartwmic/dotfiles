@@ -835,6 +835,20 @@ esac
         self.assertEqual(self.read(".a"), "one\n")
         self.assertEqual(self.log()[-1]["outcome"], "stopped")
 
+    def test_a_t3_update_that_starts_while_the_diff_is_shown_holds_the_apply_only_when_asked(self):
+        self.write("dot_a", "two\n")
+        change = self.commit("change")
+        self.set_green(change)
+        state = self.home / ".t3/runtime/service-state.json"
+        state.parent.mkdir(parents=True)
+        for paths in ([".a"], ["--whole-commit"]):
+            with self.subTest(paths):
+                state.write_text("{}")   # no update; the shim empties the file, so its state cannot be read
+                r = self.apply("--contains", change, "--not-while-t3-updates", *paths, SHIM_STOP_ON_DIFF=str(state))
+                self.assertEqual((r.returncode, self.read(".a"), self.log()[-1]["outcome"]), (1, "one\n", "t3-updates"), r.stdout + r.stderr)
+        r = self.apply("--contains", change, "--whole-commit", SHIM_STOP_ON_DIFF=str(state))
+        self.assertEqual((r.returncode, self.read(".a")), (0, "two\n"), r.stdout + r.stderr)
+
     def test_it_refuses_on_the_work_profile_before_asking_the_gate(self):
         self.config(profile="axon-work-computer")
         self.write("dot_a", "two\n")

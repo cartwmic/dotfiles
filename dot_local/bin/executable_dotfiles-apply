@@ -48,12 +48,13 @@ this command reads the source, after the checkout has moved to the tested commit
 
 A stop file holds a run: while ~/.local/state/dotfiles-apply/stop exists (its text is shown), a run stops before it moves or applies anything.
 Create it to hold an apply that a tool is about to make; remove it to let runs go on.
+--not-while-t3-updates holds a run the same way, at the same moments, while T3 on this host updates itself (agent-host-sync passes it).
 
 Every run, a refused one too, appends one JSON line to ~/.local/state/dotfiles-apply/log.jsonl: ts, duration_ms, action "apply", outcome, exit,
 asked (the sha it was given or the checkout's base), commit (the tested commit), run (the CI run that tested it, or "kgate receipts of #N, #M" for a curated apply), curated, prs, paths (what was applied), scripts (what a script said that this run started for a named or current file), requested (the paths named),
 left (the paths --leave-pending named), open_runs (the ids of the open runs it stopped on), allowed_runs (the ids of open runs overridden with --allow-open-run),
 whole, dry_run, caller (the T3, Codex or Claude session id when the environment gives one) and reason. Outcomes: applied, nothing-to-do (no file to apply; `scripts` says when a script still did something), dry-run; wrong usage: usage (exit 2);
-refused: untested, source-not-main, profile, hooks, stopped, source-dirty, source-not-behind, other-pending, open-runs; failed: gate-error, failed, held, still-pending, t3-error. "Was this applied from a tested
+refused: untested, source-not-main, profile, hooks, stopped, source-dirty, source-not-behind, other-pending, open-runs, t3-updates; failed: gate-error, failed, held, still-pending, t3-error. "Was this applied from a tested
 commit" is `grep '"outcome": "applied"'`; applies and refusals per day are counts of that file.
 
 Tests: tests/dotfiles-apply. Environment: DOTFILES_APPLY_CHEZMOI_ARGS adds global chezmoi flags (the tests use it for a scratch source and destination).
@@ -150,6 +151,18 @@ def check_stop_file():
         except OSError:
             why = ""
         raise Stop("stopped", "the stop file %s is present%s: nothing was moved or applied. Remove it to let runs go on." % (path, " (" + why + ")" if why else ""))
+
+
+def t3_update():
+    """Why T3 must be left alone now, from its own word for its last update; None when nothing is going on. agent-host-sync uses it too."""
+    try:
+        with open(os.path.expanduser("~/.t3/runtime/service-state.json"), encoding="utf-8") as handle:
+            status = (json.load(handle).get("update") or {"status": "none"}).get("status")
+    except (OSError, ValueError, AttributeError):
+        status = None
+    if status in ("none", "committed", "rolled-back", "failed"):
+        return None
+    return "T3 updates itself" if status == "pending" else "the state of T3's update cannot be read"
 
 
 def ask_curated(asked):
@@ -383,9 +396,9 @@ def run_needed_scripts(named, applied, home):
     return said
 
 
-def apply_paths(named, entries, home, leave=(), guard=None):
+def apply_paths(named, entries, home, leave=(), guard=None, may_write=check_stop_file):
     """Apply the named paths that are pending, each as itself (a named directory also stands for the pending paths under it, unless --leave-pending names them), with the pending directories above them first; scripts through
-    chezmoi so it records their run. Stops, applying nothing, when anything else is pending. `guard` is called with the paths about to be applied, before anything is shown or applied. Returns the paths applied (none: all were current)."""
+    chezmoi so it records their run. Stops, applying nothing, when anything else is pending. `guard` is called with the paths about to be applied, before anything is shown or applied, and `may_write` directly before the writes. Returns the paths applied (none: all were current)."""
     listed = {path: code for code, path in entries}
     todo = []
     for path in named:
@@ -406,7 +419,7 @@ def apply_paths(named, entries, home, leave=(), guard=None):
     files = parents + [path for path in todo if path not in scripts]
     if files:
         print(chezmoi("diff", "--no-pager", "--exclude=scripts", "--recursive=false", *files, check=False).stdout, end="")
-    check_stop_file()
+    may_write()
     if files:
         chezmoi("apply", "--recursive=false", "--exclude=scripts", *files)
     for path in scripts:
@@ -414,16 +427,16 @@ def apply_paths(named, entries, home, leave=(), guard=None):
     return parents + todo
 
 
-def apply_whole(entries, leave=(), guard=None):
+def apply_whole(entries, leave=(), guard=None, may_write=check_stop_file):
     """Everything pending but the paths in `leave`, by `dotfiles-update --no-pull`: it applies what loses nothing, runs the scripts last, and holds back a path edited
-    here. `guard` is called with the paths about to be applied, before anything is shown or applied."""
+    here. `guard` and `may_write` as in apply_paths."""
     todo = [path for _, path in entries if path not in leave]
     if not todo:
         return []
     if guard:
         guard(todo)
     print(chezmoi("diff", "--no-pager", "--exclude=scripts", check=False).stdout, end="")
-    check_stop_file()
+    may_write()
     env = dict(os.environ, DOTFILES_UPDATE_CHEZMOI_ARGS=os.environ.get("DOTFILES_APPLY_CHEZMOI_ARGS", ""))
     try:
         kept = [word for _, path in entries if path in leave for word in ("--keep-local", path)]
@@ -438,13 +451,19 @@ def apply_whole(entries, leave=(), guard=None):
 
 
 def apply(args, record, home, source, argv):
+    def may_write():
+        check_stop_file()
+        why = t3_update() if args.not_while_t3_updates else None
+        if why:
+            raise Stop("t3-updates", why)
+
     git(source, "fetch", "--quiet", "origin")
     asked = args.contains or git(source, "merge-base", "HEAD", "origin/main").stdout.strip()
     record["asked"] = asked
     commit, run = ask_gate(asked, record)
     record.update(commit=commit, run=run)
     if not args.dry_run:
-        check_stop_file()
+        may_write()
     here = validate_checkout(source, commit)
     named = [normalize(path, home) for path in args.paths]
     leave = [normalize(path, home) for path in args.leave_pending]
@@ -468,7 +487,7 @@ def apply(args, record, home, source, argv):
         if not checked and workflow_paths_from_pending(dests, home):
             check_open_runs(args.allow_open_run, argv, record)
 
-    applied = apply_whole(entries, leave, guard) if record["whole"] else apply_paths(named, entries, home, leave, guard)
+    applied = apply_whole(entries, leave, guard, may_write) if record["whole"] else apply_paths(named, entries, home, leave, guard, may_write)
     record["paths"] = [path.replace(home, "~", 1) if path.startswith(home + os.sep) else path for path in applied]
     said = []
     if not record["whole"]:
@@ -568,6 +587,7 @@ def main(argv):
     parser.add_argument("--dry-run", action="store_true", help="ask the gate and say what it would do; move and apply nothing")
     parser.add_argument("--leave-pending", action="append", default=[], metavar="PATH",
                         help="a path that may stay pending in this run because a later run of this command applies it (repeatable); nothing else may")
+    parser.add_argument("--not-while-t3-updates", action="store_true", help="stop, with nothing written, while T3 on this host updates itself or the state of its update cannot be read")
     parser.add_argument("--allow-open-run", action="append", default=[], metavar="RUN_ID",
                         help="go ahead with a workflow-file change although this open change, merge-gate or vouch run is open (repeatable: one per run; the stop names the ids)")
     parser.add_argument("paths", nargs="*", metavar="PATH", help="destination paths to apply (default: the whole commit)")
