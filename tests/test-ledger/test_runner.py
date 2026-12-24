@@ -426,6 +426,12 @@ class RunCommand(unittest.TestCase):
         self.assertEqual(summary["nodes_done"], ["a"])
         self.assertIn("run_id=%s" % doc["run_id"], proc.stderr)
 
+    def test_the_clone_says_where_its_code_comes_from(self):
+        clone = tempfile.mkdtemp(prefix="run-clone-")
+        self.addCleanup(shutil.rmtree, clone, True)
+        runner.fetch_commit(clone, self.remote, self.sha)
+        self.assertEqual(git(clone, "config", "remote.origin.url"), self.remote, "kgate runs a folder without an origin as unknown code")
+
     def test_a_pr_that_cannot_be_fetched_is_refused_with_exit_3(self):
         proc, out = self.run_cmd("--commit", "0" * 40, "--pr", "1")
         self.assertEqual(proc.returncode, 3, proc.stderr)

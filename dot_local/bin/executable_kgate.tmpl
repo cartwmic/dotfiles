@@ -693,7 +693,7 @@ def check_settings(image, cpu, memory, memory_limit=None):
     if not isinstance(memory_limit, str) or not re.fullmatch(MEM_SIZE, memory_limit):
         raise Unavailable("memory_limit must look like 4Gi or 512Mi, got %r" % (memory_limit,))
     if mem_bytes(memory_limit) < mem_bytes(memory):
-        raise Unavailable("memory_limit must be at least memory, got memory_limit=%r and memory=%r" % (memory_limit, memory))
+        raise Unavailable("memory_limit must be at least memory, got memory_limit=%r and memory=%r: --mem-limit raises the limit" % (memory_limit, memory))
 
 
 def version_found(text, expected):
@@ -771,14 +771,23 @@ def files_volume(size, own):
             [{"name": "files", "mountPath": path, "subPath": name} for name, path in mounts])
 
 
-def files_trouble(size, memory_limit, full, killed, peak=None):
+def with_language(cmd):
+    """`cmd` as the standard image can run it: a language that is not on it is fetched first, inside the job."""
+    language = NOT_ON_IMAGE.get(os.path.basename(shlex.split(cmd)[0]))
+    return "sh -c " + shlex.quote(FETCH % (" ".join(FETCHED[language]), cmd)) if language else cmd
+
+
+def files_trouble(size, memory_limit, full, killed, peak=None, settings="kgate.toml"):
     """What went wrong with a job whose files are in memory, or None: the space of `size` was `full` at some moment, or the kernel `killed` a process because the pod reached its
-    `memory_limit`. Tests report either as a failure of their own (a missing file, a cut-off output), so the text says it is not one."""
+    `memory_limit`. Tests report either as a failure of their own (a missing file, a cut-off output), so the text says it is not one. `settings`: the file that sets both, None for the standard set-up."""
     if full:
-        return ("files_in_memory is full: the %s of memory for the work tree, the git folder, /tmp and /var/tmp ran out. This is not a test failure: set files_in_memory in kgate.toml to more than %s" % (size, size))
+        return ("files_in_memory is full: the %s of memory for the work tree, the git folder, /tmp and /var/tmp ran out. This is not a test failure: " % size
+                + ("set files_in_memory in %s to more than %s" % (settings, size) if settings else
+                   "type kgate --profile FILE -- CMD, where FILE is outside the repository and has the line files_in_memory = \"%dMi\"" % (mem_bytes(size) >> 19)))
     if killed:
         used = "" if peak is None else ", %.2f GiB used at most" % (peak / 2**30)
-        return ("out of memory: the kernel killed a process at the pod's memory limit of %s, which includes files_in_memory (%s%s). This is not a test failure: raise memory_limit in kgate.toml" % (memory_limit, size, used))
+        return ("out of memory: the kernel killed a process at the pod's memory limit of %s, which includes files_in_memory (%s%s). This is not a test failure: " % (memory_limit, size, used)
+                + ("raise memory_limit in %s" % settings if settings else "type kgate --mem-limit SIZE -- CMD with more than the standard %s" % STANDARD["memory_limit"]))
     return None
 
 
@@ -2551,6 +2560,9 @@ class Job:
             with open(path) as f:
                 prof = parse_profile(f.read())
             self.rec["profile"] = path
+            if STANDARD and not (prof["image"] or o.image) and prof["cluster"] == "homelab":   # a file that names no image changes only what it sets
+                prof.update({k: v for k, v in STANDARD.items() if prof[k] is None and not (k == "files_in_memory" and prof["files_on_disk"])})
+                self.rec["standard"] = True
         elif o.profile:
             raise Unavailable("profile %s not found" % path)
         elif STANDARD and (self.unknown or not o.image):
@@ -2619,11 +2631,11 @@ class Job:
 
     def say_choice(self, unread):
         """The line that says what kgate chose, when it chose something."""
-        said = ["no settings file, standard set-up"] if self.rec.get("standard") else []
+        said = [("standard set-up, changed by %s" % self.rec["profile"]) if self.rec["profile"] else "no settings file, standard set-up"] if self.rec.get("standard") else []
         if unread:
             said = ["its kgate.toml is not read, standard set-up"]
         if self.unknown:
-            said.append("unknown repository (its origin is not under your own name): internet only, empty home and cache, no secrets")
+            said.append("unknown repository (its origin address is missing or not under your own name): internet only, empty home and cache, no secrets")
         if said:
             self.note("; ".join(said))
 
@@ -2634,8 +2646,7 @@ class Job:
             raise Unavailable("an unknown repository gets no %s. Without a settings file it runs: kgate -- %s" % (what, self.rec["cmd"]))
         tool = os.path.basename(self.o.command[0])
         if STANDARD and image == STANDARD["image"] and self.rec.get("standard") and tool in NOT_ON_IMAGE:
-            raise Unavailable("%s is not on the standard image, and kgate does not fetch it yet. This fetches it in the job: kgate -- sh -c %s"
-                              % (NOT_ON_IMAGE[tool], shlex.quote(FETCH % (" ".join(FETCHED[NOT_ON_IMAGE[tool]]), self.rec["cmd"]))))
+            raise Unavailable("%s is not on the standard image, and kgate does not fetch it yet. This fetches it in the job: kgate -- %s" % (NOT_ON_IMAGE[tool], with_language(self.rec["cmd"])))
 
     def github_receipt(self, wt, table):
         """Refuse a suite GitHub CI already ran green on this commit with a clean tree (playbook 83fbe006). Any gh trouble: say so and run."""
@@ -3331,7 +3342,8 @@ class Job:
             killed = killed or int(mark.group(3)) > 0
         elif not self.seen and "No space left on device" in getattr(self, "exec_tail", ""):
             self.rec["files_full"] = True
-        return files_trouble(size, self.pod_memory, self.rec["files_full"], killed, self.rec["files_peak_bytes"])
+        return files_trouble(size, self.pod_memory, self.rec["files_full"], killed, self.rec["files_peak_bytes"],
+                             None if self.rec.get("standard") else self.o.profile or "kgate.toml")
 
     def end_reason_text(self):
         """"; pod end reason: ..." for a pod that was lost, or "" when nothing could be read. Read from the cluster before the pod is deleted: the pod's status and the
@@ -3624,7 +3636,7 @@ def test_plan(args):
     else:
         python, js = ([path] if pattern.fullmatch(os.path.basename(path)) else [] for pattern in (PY_TEST, JS_TEST))
     if not python and not js:
-        raise Refused("%s has no test file (test_*.py, *_test.py, *.test.ts and the like): for any other command type `run-and-wake -- kgate -- %s`" % (asked, other_tests(folder, root) if STANDARD and root else "CMD"))
+        raise Refused("%s has no test file (test_*.py, *_test.py, *.test.ts and the like): for any other command type `%s`" % (asked, other_tests(folder, root) if STANDARD and root else "run-and-wake -- kgate -- CMD"))
     cwd, cmd, one, note = (python_plan if python else js_plan)(path, python or js, name, root or folder)
     if STANDARD and root:   # every repository has settings then, and strange code does not run on this computer
         return cwd, cmd, one and own_repository(root), note, True
@@ -3632,9 +3644,15 @@ def test_plan(args):
 
 
 def other_tests(folder, root):
-    """The usual test command of a repository in another language, for the folder that was asked, or CMD."""
-    here = shlex.quote("./" + os.path.relpath(folder, root))
-    return next((cmd for name, cmd in (("go.mod", "go test " + here), ("Cargo.toml", "cargo test"), ("pom.xml", "mvn test"), ("Gemfile", "bundle exec rake test")) if nearest(folder, root, name)), "CMD")
+    """What to type for the tests of a folder in another language: the usual command, in the folder that holds the project's own file, with the language when the standard image has it not."""
+    for name, cmd in (("go.mod", "go test %s"), ("Cargo.toml", "cargo test"), ("pom.xml", "mvn test"), ("Gemfile", "bundle exec rake test")):
+        at = nearest(folder, root, name)
+        if at:
+            cmd = cmd.replace("%s", shlex.quote("./" + os.path.relpath(folder, at)))
+            if not (os.path.exists(os.path.join(root, "kgate.toml")) and own_repository(root)):
+                cmd = with_language(cmd)
+            return ("" if at == os.getcwd() else "cd %s && " % shlex.quote(os.path.relpath(at))) + "run-and-wake -- kgate -- " + cmd
+    return "run-and-wake -- kgate -- CMD"
 
 
 def plain(text):

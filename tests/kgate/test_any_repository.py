@@ -217,6 +217,21 @@ class Any(T.Black):
         self.assertIn(STRANGER, configs[0].read_text())
         self.assertNotIn(TOKEN, configs[0].read_text())
 
+    def test_a_settings_file_without_an_image_changes_only_what_it_sets(self):
+        outside = self.tmp / "outside.toml"
+        outside.write_text('files_in_memory = "12Gi"\n')
+        done, rec = self.run_job("--profile", str(outside), "--", "true")
+        self.assertEqual({k: rec[k] for k in ("exit", "image", "cpu_limit", "mem_limit", "files_in_memory", "code", "standard")},
+                         {"exit": 0, "image": K.STANDARD["image"], "cpu_limit": 4, "mem_limit": "6Gi", "files_in_memory": "12Gi", "code": "unknown", "standard": True}, done.stdout)
+        self.assertRegex(self.said(done), "^kgate: standard set-up, changed by .*outside.toml; unknown repository ")
+
+    def test_when_the_standard_set_up_is_too_small_the_words_to_type_do_not_name_a_file_that_is_not_read(self):
+        full, killed = (K.files_trouble("6Gi", "12544Mi", full=f, killed=not f, settings=None) for f in (True, False))
+        self.assertIn('kgate --profile FILE -- CMD, where FILE is outside the repository and has the line files_in_memory = "12288Mi"', full)
+        self.assertIn("kgate --mem-limit SIZE -- CMD with more than the standard 6Gi", killed)
+        done, _ = self.run_job("--mem", "8Gi", "--", "true")
+        self.assertIn("--mem-limit raises the limit", done.stdout)
+
     def test_a_language_that_is_not_there_is_named_with_a_command_that_fetches_it(self):
         (self.repo / "kgate.toml").unlink()
         done, rec = self.run_job("--", "go", "test", "./...")
@@ -285,7 +300,7 @@ class Test(unittest.TestCase):
             self.assertEqual((one, settings), (here, True), (typed, ours))
 
     def test_a_test_in_another_language_is_refused_with_the_command_to_type(self):
-        for mark, want in (("go.mod", "kgate -- go test ./pkg/utils"), ("Cargo.toml", "kgate -- cargo test"), ("pom.xml", "kgate -- mvn test"), ("Gemfile", "kgate -- bundle exec rake test"), (None, "kgate -- CMD")):
+        for mark, want in (("go.mod", "mise exec go -- go test ./pkg/utils'"), ("Cargo.toml", "kgate -- cargo test"), ("pom.xml", "mise exec java maven -- mvn test'"), ("Gemfile", "mise exec ruby -- bundle exec rake test'"), (None, "kgate -- CMD")):
             (self.repo / "pkg/utils").mkdir(parents=True, exist_ok=True)
             (self.repo / "pkg/utils/x_test.go").write_text("")
             if mark:
@@ -295,6 +310,23 @@ class Test(unittest.TestCase):
             self.assertIn(want + "`", str(got.exception))
             if mark:
                 (self.repo / mark).unlink()
+
+    def test_the_command_to_type_runs_in_the_projects_own_folder_and_a_settings_file_of_ours_is_trusted_to_have_the_language(self):
+        (self.repo / "go/pkg").mkdir(parents=True)
+        (self.repo / "go/go.mod").write_text("")
+        (self.repo / "go/pkg/x_test.go").write_text("")
+
+        def told(typed):
+            with self.assertRaises(K.Refused) as got:
+                K.test_plan([typed])
+            return str(got.exception)
+        self.assertRegex(told("go/pkg/x_test.go"), r"type `cd go && run-and-wake -- kgate -- sh -c '.*mise exec go -- go test \./pkg'`$")
+        os.chdir(self.repo / "go/pkg")
+        self.assertIn("type `cd .. && run-and-wake -- kgate -- sh -c ", told("x_test.go"))
+        T.git(self.repo, "config", "remote.origin.url", "https://github.com/cartwmic/x")
+        (self.repo / "kgate.toml").write_text("")
+        os.chdir(self.repo / "go")
+        self.assertIn("type `run-and-wake -- kgate -- go test ./pkg`", told("pkg/x_test.go"))
 
 
 if __name__ == "__main__":

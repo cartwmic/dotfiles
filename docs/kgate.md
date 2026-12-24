@@ -69,9 +69,9 @@ Each run answered here is one line in `${XDG_STATE_HOME:-~/.local/state}/kgate/h
 
 On the personal profile `kgate` takes any git repository. Two questions decide what a job gets, and `kgate` says the answers in its first line.
 
-**Does it have a settings file?** One without a `kgate.toml` gets the standard set-up: the image of dotfiles' own `kgate.toml`, 2 CPUs booked and up to 4 used, 2Gi of memory with a 6Gi limit, and 6Gi for its files in memory. The command's own flags still win. For more, write a settings file outside the repository and give it with `--profile FILE`.
+**Does it have a settings file?** One without a `kgate.toml` gets the standard set-up: the image of dotfiles' own `kgate.toml`, 2 CPUs booked and up to 4 used, 2Gi of memory with a 6Gi limit, and 6Gi for its files in memory. The command's own flags still win. For more, write a settings file outside the repository and give it with `--profile FILE`. A settings file that names no `image` changes only what it sets, so one line such as `files_in_memory = "12Gi"` is enough.
 
-**Is it ours?** Ours is a repository whose `origin` address is under our own account on GitHub or on our Gitea, in the `https://`, `ssh://` or `git@` form. Every other one is unknown code, also a folder with no origin or with a local path as its origin. The address counts as it is written in the repository; git's `insteadOf` changes nothing. A copy of somebody's project under our own account counts as ours.
+**Is it ours?** Ours is a repository whose `origin` address is under our own account on GitHub or on our Gitea, in the `https://`, `ssh://` or `git@` form. Every other one is unknown code, also a folder with no origin or with a local path as its origin. So a tool of ours that makes a fresh folder with `git init` and needs our network, caches or secrets sets `remote.origin.url` to the repository the files come from, as `test-ledger run` does. The address counts as it is written in the repository; git's `insteadOf` changes nothing. A copy of somebody's project under our own account counts as ours.
 
 | | Ours | Unknown |
 |---|---|---|
@@ -323,7 +323,7 @@ One JSON line per job in `${XDG_STATE_HOME:-~/.local/state}/kgate/log.jsonl`; th
 | `start`, `end`, `duration_s` | UTC times and seconds. `duration_s` is the whole job on the Mac: queue, pod start, unpack, CMD and copy-back |
 | `files_in_memory`, `files_on_disk`, `files_peak_bytes`, `files_full` | the size of the memory space the job's files were in, or null; the profile's reason for files on disk, or null; the most of that space the job used at one moment; whether it was full at any moment (see "Files in memory"). The last two are null with files on disk, and when the pod said nothing about them |
 | `run_s` | seconds CMD itself ran in the pod, from just before it started (the `running` line) to its exit. Two readings of a clock in the pod, so it leaves out queue, `pod_start_s`, unpack, tree hash and tool checks, and always lies below `duration_s`. Null when the pod never ran CMD |
-| `code`, `standard` | `code`: `own` or `unknown`, whose repository it is. `standard`: true when the repository had no settings file and got the standard set-up, absent otherwise. See "Any repository" |
+| `code`, `standard` | `code`: `own` or `unknown`, whose repository it is. `standard`: true when the job got the standard set-up (no settings file was read, or one that names no image), absent otherwise. See "Any repository" |
 | `repo`, `cwd`, `head` | repo name (the last part of the `origin` remote's URL without `.git`, so a clone in any folder logs its repo's name; the folder that holds `.git` when there is no origin), working directory, Mac HEAD |
 | `tree` | the tree hash of what was shipped |
 | `node`, `image`, `profile`, `cpu`, `mem`, `mem_limit` | where and how it ran; `cpu` is the CPU request the pod asked for (on the homelab, after the round-up to whole slots, see "CPU slots"); `mem` is the memory request and `mem_limit` the limit |
