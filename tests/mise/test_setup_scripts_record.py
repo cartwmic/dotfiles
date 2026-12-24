@@ -4,6 +4,7 @@ Real chezmoi applies a small source in a throwaway HOME with its own state file:
 mise and curl are stand-ins, so nothing is installed. The setting is read from README.md. Run: python3 -m unittest discover -s tests/mise
 """
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -15,6 +16,9 @@ from test_setup_record import link_tools
 
 REPO = Path(__file__).resolve().parents[2]
 CHEZMOI = shutil.which("chezmoi")
+# GitHub puts a chezmoi that refuses connections first; with the short PATH below it cannot find the real one by itself (scripts/ci-offline/chezmoi).
+REAL_CHEZMOI = os.environ.get("CI_OFFLINE_REAL_CHEZMOI") or shutil.which(
+    "chezmoi", path=os.pathsep.join(d for d in os.environ["PATH"].split(os.pathsep) if not d.rstrip("/").endswith("scripts/ci-offline"))) or ""
 SETTING = re.search(r"<<'EOF'\n(interpreters:\n.*?)EOF\n", (REPO / "README.md").read_text(), re.S)
 MISE_SCRIPT = "run_onchange_after_10_mise_bootstrap.sh.tmpl"
 MISE_FILES = ["dot_config/mise/config.toml"] + ["dot_config/mise/conf.d/%s.toml" % n for n in ("qmd", "browse", "linux", "spotify")]
@@ -47,7 +51,7 @@ class SetupScriptsRecordTest(unittest.TestCase):
         (self.bin / name).chmod(0o755)
 
     def env(self):
-        return {"HOME": str(self.home), "PATH": str(self.bin), "GITHUB_TOKEN": "stand-in-value"}
+        return {"HOME": str(self.home), "PATH": str(self.bin), "GITHUB_TOKEN": "stand-in-value", "CI_OFFLINE_REAL_CHEZMOI": REAL_CHEZMOI}
 
     def apply(self, setting=True):
         config = self.root / "chezmoi.yaml"

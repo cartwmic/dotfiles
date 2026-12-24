@@ -9,6 +9,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -94,6 +95,18 @@ class SetupRecordTest(unittest.TestCase):
                 self.assertEqual([(s["result"], s["status"]) for s in failed], [("failed", 7)])
                 self.assertEqual(sorted(failed[0]["last_lines"].splitlines()), ['Installing "rustup"...', "curl: (6) Could not resolve host"])
                 self.assertNotIn("bootstrap", [s["step"] for s in records])
+
+    def test_every_real_task_goes_through_the_record(self):
+        """mise starts a task that names its own shell, or begins with #!, without the record; and Rust must still be part of the bootstrap."""
+        tasks = tomllib.loads((REPO / "dot_config/mise/config.toml").read_text())["tasks"]
+        self.assertEqual([n for n, t in tasks.items() if "shell" in t or "file" in t or str(t.get("run", "")).lstrip().startswith("#!")], [])
+        reached, todo = set(), ["bootstrap"]
+        while todo:
+            name = todo.pop()
+            if name not in reached:
+                reached.add(name)
+                todo += tasks.get(name, {}).get("depends", [])  # a name with * is a pattern
+        self.assertIn("install-rust", reached)
 
     def test_a_command_that_fails_inside_a_step_still_stops_that_step(self):
         r, records = self.run_script(rust="false; echo went on")
