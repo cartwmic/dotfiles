@@ -768,9 +768,9 @@ log({"kubectl": a})
 scenario = os.environ.get("FAKE_POD", "ready")
 if a[:2] == ["get", "namespace"]:
     print("namespace/kgate"); sys.exit(0)
-if a[:2] == ["get", "networkpolicies"]:   # the rule for unknown code, or with FAKE_NO_RULE another one
-    spec = {"podSelector": {"matchLabels": {"app": "other"} if os.environ.get("FAKE_NO_RULE") else {"kgate-code": "unknown"}}, "policyTypes": ["Egress"]}
-    print(json.dumps({"items": [{"spec": spec}]})); sys.exit(0)
+if a[:2] == ["get", "networkpolicies"]:   # the rules for unknown code and for helpers that build, or with FAKE_NO_RULE another one
+    labels = [{"app": "other"}] if os.environ.get("FAKE_NO_RULE") else [{"kgate-code": "unknown"}] + ([] if os.environ.get("FAKE_NO_BUILDER_RULE") else [{"kgate-code": "builder"}])
+    print(json.dumps({"items": [{"spec": {"podSelector": {"matchLabels": one}, "policyTypes": ["Egress"]}} for one in labels]})); sys.exit(0)
 if a[:2] == ["get", "nodes"]:   # the cluster's nodes (FAKE_NODES: a space-separated list instead; FAKE_NODES_FAIL: the read fails)
     if os.environ.get("FAKE_NODES_FAIL"):
         sys.stderr.write("Error from server (Forbidden): nodes is forbidden\n"); sys.exit(1)
@@ -1649,7 +1649,7 @@ class Black(unittest.TestCase):
         self.profile(extra='priority_class = "homelab-critical"')
         done = self.kgate("--", "true")
         self.assertEqual(done.returncode, 69, done.stdout)
-        self.assertIn("profile priority_class must be kgate or kgate-first or kgate-main", self.records()[-1]["reason"])
+        self.assertIn("profile priority_class must be kgate or kgate-first or kgate-main or kgate-builder", self.records()[-1]["reason"])
         self.assertFalse(any("manifest" in c for c in self.calls()))
 
     @pruned
@@ -1681,7 +1681,7 @@ class Black(unittest.TestCase):
         self.profile(extra='priority_class = "kgate-first"')
         done = self.kgate("--", "true", env={"KGATE_PRIORITY_CLASS": "homelab-critical"})
         self.assertEqual(done.returncode, 69, done.stdout)
-        self.assertIn("KGATE_PRIORITY_CLASS must be kgate or kgate-first or kgate-main, got 'homelab-critical'", self.records()[-1]["reason"])
+        self.assertIn("KGATE_PRIORITY_CLASS must be kgate or kgate-first or kgate-main or kgate-builder, got 'homelab-critical'", self.records()[-1]["reason"])
         self.assertFalse(any("manifest" in c for c in self.calls()))
 
     @pruned
