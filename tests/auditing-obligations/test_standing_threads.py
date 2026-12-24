@@ -98,6 +98,50 @@ class OwnerSide(unittest.TestCase):
         self.settled(0)
         self.assertEqual([t for _, t in self.read(self.w.inputs(1))["t-main"]], ["one more thing", "that too"])
 
+    def notice(self, minutes, run, kind="delegatedCompletion"):
+        """T3's own message that a helper or a background job is done; it starts a run."""
+        self.agent(minutes, "T3: it finished", run=run, payload={kind: {"outcome": "completed"}})
+
+    def test_an_answer_given_after_a_helper_finished_is_read_once(self):
+        for kind in ("delegatedCompletion", "notification"):
+            with self.subTest(kind):
+                self.setUp()
+                self.owner(1, "sort the list", run="r-1")
+                self.answer(2, "a helper does it", run="r-1")
+                self.notice(7, "r-2", kind)
+                self.answer(8, "here is the list", run="r-2")
+                self.notice(9, "r-3", kind)
+                self.answer(10, "and its summary", run="r-3")
+                self.assertEqual(self.read(self.w.inputs(0)), {"t-main": [("owner", "sort the list"), ("answer to the owner", "a helper does it"), ("answer to the owner", "here is the list"),
+                                                                         ("answer to the owner", "and its summary")]})
+
+    def test_a_helper_that_failed_and_of_which_nobody_told_the_owner_leaves_no_answer(self):
+        self.owner(1, "sort the list", run="r-1")
+        self.agent(7, "T3: it failed", run="r-2", payload={"delegatedCompletion": {"outcome": "failed"}})
+        self.assertEqual(self.read(self.w.inputs(0)), {"t-main": [("owner", "sort the list")]})
+
+    def test_what_follows_an_agents_message_is_not_read_also_after_a_notice(self):
+        self.owner(1, "sort the list", run="r-1")
+        self.agent(2, "the build is done", run="r-2")
+        self.answer(3, "noted, the build is done", run="r-2")
+        self.notice(4, "r-3")
+        self.answer(5, "the build is checked", run="r-3")
+        self.owner(6, "steered in", run="r-3")
+        self.answer(7, "to the owner", run="r-3")
+        self.assertEqual([t for _, t in self.read(self.w.inputs(0))["t-main"]], ["sort the list", "steered in", "to the owner"])
+
+    def test_an_answer_after_a_notice_is_in_the_window_of_the_owners_message(self):
+        day = 24 * 60
+        self.owner(day - 1, "late in the day", run="r-1")
+        self.notice(day + 1, "r-2")
+        self.answer(day + 2, "done the next day", run="r-2")
+        self.owner(day + 3, "one more thing", run="r-3")
+        self.notice(day + 4, "r-4")
+        self.answer(day + 5, "that too", run="r-4")
+        self.assertEqual([t for _, t in self.read(self.w.inputs(0))["t-main"]], ["late in the day", "done the next day"])
+        self.settled(0)
+        self.assertEqual([t for _, t in self.read(self.w.inputs(1))["t-main"]], ["one more thing", "that too"])
+
     def test_no_words_of_the_owner_wakes_nothing_however_much_the_agents_wrote(self):
         for n in range(50):
             self.agent(n, f"report {n}", run=f"r-{n}")

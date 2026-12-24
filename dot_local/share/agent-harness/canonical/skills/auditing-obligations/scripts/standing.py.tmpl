@@ -165,7 +165,16 @@ def read_tsv(path):
     return [dict(zip(cols, l.split("\t"))) for l in lines[1:]]
 
 
-# ---- the T3 store ----
+# ---- the T3 store ----{{ if eq .profile "personal" }}
+
+# T3 itself starts a run when a helper or a background job has finished: the run's first message is T3's notice. An answer in such a run goes with the owner's message too, when that is the
+# last real message anybody wrote in the thread before the notice. When an agent wrote in between, the answer may be to that agent, and it is not read.
+NOTICE_TIME_SQL = """SELECT CASE WHEN json_type(n.payload_json,'$.notification') IS NOT NULL OR json_type(n.payload_json,'$.delegatedCompletion') IS NOT NULL THEN n.created_at END
+  FROM orchestration_v2_projection_messages n WHERE n.run_id = m.run_id AND n.role = 'user' ORDER BY n.created_at, n.message_id LIMIT 1"""
+BEFORE_NOTICE_SQL = """SELECT b.message_id FROM orchestration_v2_projection_messages b
+  WHERE b.thread_id = m.thread_id AND b.created_at >= :start AND b.created_at <= (%s) AND b.role = 'user' AND %s ORDER BY b.created_at DESC, b.message_id DESC LIMIT 1""" % (NOTICE_TIME_SQL, REAL.format(a="b"))
+MESSAGES_SQL = MESSAGES_SQL.replace("o.run_id = m.run_id", f"(o.run_id = m.run_id OR o.message_id = ({BEFORE_NOTICE_SQL}))")
+#{{ end }}
 
 def open_store(t3_home):
     path = os.path.join(authors.t3_home(t3_home), *authors.STORE)
