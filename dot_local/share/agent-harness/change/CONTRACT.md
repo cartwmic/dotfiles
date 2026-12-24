@@ -53,7 +53,8 @@ corrected record is refused while the card with the older one is open. The
 message says how to withdraw that card and ask again.
 
 The file gains `sha256` and, with `--ask`, `card` (the decision run ID). No vouch round
-rewrites the owner's words. The card shows the exact record. The owner can
+rewrites the owner's words. The card shows the exact record, and the
+answer goes to the thread that ran `--ask`. The owner can
 answer directly on desktop or mobile. Main can relay a listed choice with
 `decision-answer send --owner-message <id>` using a nonblank user message
 sent in Main from mobile or web, or by the outside sign-in whose id is in
@@ -130,13 +131,16 @@ closes the intent, so a log that is switched off or cannot be written leaves
 the intent open. The command writes it itself, while it holds a lock, so no
 helper can write it later. If it is stopped at any point, run it again. Two closeouts at
 the same moment cannot both log: the second is refused. Last, it prints the
-report.
+report and the command that finishes the Plane item. That command,
+`plane-item transition <item> --state Done --owner-has <text>`, refuses while a
+part of the item, at any depth, is open or an approved or merged request of
+it has no closeout. An approved request that was replaced later needs a closeout that says so.
 
 ## Review
 
-First the builder checks the diff against each approved line and fixes
-what does not hold. Then the lead does the same. Nothing records or blocks
-on these two checks.
+First whoever built the change checks the diff against each approved line and
+fixes what does not hold. If a helper built it, the lead then does the same.
+Nothing records or blocks on these checks.
 
 After that, and after the tests pass, run `change review 42` from the
 checkout, on the same machine as `land`. The PR must not be a draft. It
@@ -416,8 +420,9 @@ happens in two rare cases:
    override. If it cannot be written, no merge is sent.
    Read back the first parent and tree. A mismatch opens an urgent
    fix-forward card, or without a number the run is refused with that text. Record a merge receipt only after successful readback.
-5. After the merge, comment on each cited Plane item and move it to Done,
-   or to In Progress when a PR body has a `Remaining: <what is left>` line.
+5. After the merge, comment on each cited Plane item what was merged and what a
+   `Remaining: <what is left>` line in a PR body says, and move the item to
+   In Progress. A merge never moves it to Done (see "Closing out").
    Log what each repair says of its fault as one `caused-by` row, and copy a
    fault with a number into the review log.
    Send the Coordinator's thread one message that names every finding that was

@@ -146,8 +146,17 @@ class SeatRules(unittest.TestCase):
         for seat in ("reviewer", "computer"):
             self.assertNotIn("t3_thread_organize", rules(seat), "only a lead and the Coordinator close a workstream")
 
-    def test_a_lead_starts_in_personal_hq_and_gives_its_own_thread_to_its_runs(self):
-        self.need("coordinator", ("start a new lead when nobody has it, as a top-level thread on the lead seat in `personal hq`",))
+    def test_an_ordinary_change_gets_one_agent_and_only_a_project_gets_a_lead(self):
+        self.need("coordinator", ("Start a new agent for each ordinary change, as a top-level thread on the lead seat in `personal hq`", "two or three small items when they belong together",
+                                  "a project whose parts depend on each other to a lead", "then the board item, the owner's exact words with the message they stand in"))
+        self.need("lead", ("Carry one ordinary change alone from the owner's request to the closeout", "Lead other agents only when your brief is a project whose parts depend on each other",
+                           "- In a project, hand a part", "send the landing thread named in your brief one message"))
+
+    def test_an_answer_to_a_card_goes_straight_to_the_thread_that_asked(self):
+        self.need("coordinator", ("put the thread that asked in `replyThreadId`: the answer goes straight to it",))
+        self.assertNotIn("relay answers", rules("coordinator"))
+
+    def test_a_lead_gives_its_own_thread_to_its_runs(self):
         self.need("lead", ("`notifyThreadId` set to your own thread",))
         self.assertNotIn("or the pinned Coordinator thread's", rules("lead"))
 
@@ -163,12 +172,10 @@ class SeatRules(unittest.TestCase):
                            "Never write to Main: reports, results and card numbers go only to the Coordinator."))
         self.assertNotIn("REASON MISSING", rules("coordinator"), "coordinator.md points to lead.md instead of duplicating the trust paragraph")
 
-    def test_the_coordinator_looks_once_a_day_for_requests_that_got_lost(self):
-        self.need("coordinator", (
-            "Once a day, at the first fresh start of the day, read the owner's own messages", "`Last daily look: <date and time you began reading>`",
-            "standing instructions, the `Last daily look:` line,",  # the rewrite of the note keeps the line, or the look runs twice
-            "On a fresh context or after a shortened history, read this file",
-        ))
+    def test_the_coordinator_does_not_read_the_owners_messages_a_second_time(self):
+        self.need("coordinator", ("standing instructions, held threads, thread ids", "On a fresh context or after a shortened history, read this file"))
+        for text in (rules("coordinator"), (SEATS.parent / "rules/seats/coordinator.md").read_text(encoding="utf-8")):
+            self.assertNotRegex(text, r"(?i)daily.look|read the owner's own messages")
 
     def test_main_leaves_leads_to_the_coordinator_and_keeps_false_alarms_and_quiet_wakes_from_the_owner(self):
         self.need("main", (

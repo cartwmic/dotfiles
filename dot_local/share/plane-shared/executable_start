@@ -3,7 +3,7 @@
 # and its own start record. plane-mcp lets its caller name the two programs it runs: the key helper and uvx. This file is both, told apart by the first argument:
 #   (none)                  systemd's start: run plane-mcp with this file as its helper and its uvx
 #   op://...                plane-mcp asks for the key: read it from 1Password now, not from the 12-hour store, so one restart is enough after a key change
-#   plane-mcp-server==X     plane-mcp starts the server: the same program at the same version, served on the socket instead of on stdin
+#   --from plane-mcp-server==X ...   plane-mcp starts the server: the same program at the same version, served on the socket instead of on stdin
 set -eu
 case "${1:-}" in
 "")
@@ -12,7 +12,7 @@ case "${1:-}" in
 	exec "$HOME/.local/bin/plane-mcp"
 	;;
 op://*) exec "$HOME/.local/user_scripts/op_read_cached.sh" --refresh "$1" ;;
-plane-mcp-server==*) exec uvx --from "$1" python -I "$HOME/.local/share/plane-shared/server.py" ;;
+--from) exec uvx --from "$2" python -I "$HOME/.local/share/plane-shared/server.py" ;;
 *)
 	echo "plane-shared start: unknown argument" >&2
 	exit 2

@@ -225,11 +225,12 @@ NODE_AUTH_TOKEN = "op://developer/item/password"
         self.assertEqual((p["ephemeral_storage"], p["ephemeral_storage_limit"]), ("8Gi", "12Gi"))
         p = K.parse_profile("")
         self.assertEqual((p["ephemeral_storage"], p["ephemeral_storage_limit"]), (None, None))
-        K.parse_profile('ephemeral_storage_limit = "4Gi"')   # equal to the default request is allowed
+        K.parse_profile('ephemeral_storage_limit = "1Gi"')   # equal to the default request is allowed
 
     def test_bad_homelab_ephemeral_storage_is_refused(self):
         for bad in ('ephemeral_storage = "20G"', 'ephemeral_storage = 20', 'ephemeral_storage_limit = "20G"', 'ephemeral_storage_limit = 1',
-                    'ephemeral_storage_limit = "2Gi"',                                  # below the default request
+                    'ephemeral_storage_limit = "512Mi"',                                # below the default request
+                    'files_on_disk = "a reason"\nephemeral_storage_limit = "2Gi"',      # below the default request of a job with its files on disk
                     'ephemeral_storage = "8Gi"\nephemeral_storage_limit = "4Gi"',       # below the request
                     'cluster = "example"\nephemeral_storage_limit = "20Gi"'):           # a kubectl cluster's limit is its request
             with self.assertRaises(K.Unavailable, msg=bad):
@@ -1629,7 +1630,7 @@ class Black(unittest.TestCase):
         done = self.kgate("--", "true")
         self.assertEqual(done.returncode, 0, done.stdout)
         res = next(c["manifest"] for c in self.calls() if "manifest" in c)["items"][-1]["spec"]["containers"][0]["resources"]
-        self.assertEqual((res["requests"]["ephemeral-storage"], res["limits"]["ephemeral-storage"]), ("4Gi", "12Gi"))
+        self.assertEqual((res["requests"]["ephemeral-storage"], res["limits"]["ephemeral-storage"]), ("1Gi", "12Gi"))
         self.profile(extra='ephemeral_storage = "20Gi"')
         (self.fake / "calls.jsonl").unlink()
         done = self.kgate("--", "true")
@@ -2179,7 +2180,7 @@ class Black(unittest.TestCase):
         manifest = next(c["manifest"] for c in self.calls() if "manifest" in c)
         c = manifest["items"][-1]["spec"]["containers"][0]
         self.assertEqual(c["resources"]["limits"], {"memory": self.on_top("2Gi", "2Gi"), "ephemeral-storage": "12Gi", "cpu": "4"})   # the profile's memory, the default /dev/shm and the space for the job's files
-        self.assertEqual(c["resources"]["requests"], {"cpu": "2", "memory": self.booked("2Gi"), "ephemeral-storage": "4Gi"})   # half of 3, rounded up
+        self.assertEqual(c["resources"]["requests"], {"cpu": "2", "memory": self.booked("2Gi"), "ephemeral-storage": "1Gi"})   # half of 3, rounded up
 
     def on_top(self, size, limit):
         """`size` plus what the pod adds on top of the profile's memory: the default /dev/shm and the space for the job's files. `limit` (the memory limit) makes no difference."""
@@ -2198,7 +2199,7 @@ class Black(unittest.TestCase):
         self.profile(memory="256Mi", extra='memory_limit = "512Mi"')
         done = self.kgate("--", "true")
         self.assertEqual(done.returncode, 0, done.stdout)
-        self.assertEqual(self.pod_resources(), {"requests": {"cpu": "4", "memory": self.booked("256Mi"), "ephemeral-storage": "4Gi"}, "limits": {"memory": self.on_top("512Mi", "512Mi"), "ephemeral-storage": "12Gi", "cpu": "4"}})
+        self.assertEqual(self.pod_resources(), {"requests": {"cpu": "4", "memory": self.booked("256Mi"), "ephemeral-storage": "1Gi"}, "limits": {"memory": self.on_top("512Mi", "512Mi"), "ephemeral-storage": "12Gi", "cpu": "4"}})
         rec = self.records()[-1]
         self.assertEqual((rec["mem"], rec["mem_limit"]), ("256Mi", "512Mi"), "the record keeps the profile's figures; the pod adds the /dev/shm and the space for the job's files")
         self.assertIn("%s memory request, %s limit" % (self.booked("256Mi"), self.on_top("512Mi", "512Mi")), done.stdout)
@@ -2207,7 +2208,7 @@ class Black(unittest.TestCase):
     def test_without_memory_limit_the_limit_is_the_request(self):
         done = self.kgate("--", "true")
         self.assertEqual(done.returncode, 0, done.stdout)
-        self.assertEqual(self.pod_resources(), {"requests": {"cpu": "4", "memory": self.booked("1Gi"), "ephemeral-storage": "4Gi"}, "limits": {"memory": self.on_top("1Gi", "1Gi"), "ephemeral-storage": "12Gi", "cpu": "4"}})
+        self.assertEqual(self.pod_resources(), {"requests": {"cpu": "4", "memory": self.booked("1Gi"), "ephemeral-storage": "1Gi"}, "limits": {"memory": self.on_top("1Gi", "1Gi"), "ephemeral-storage": "12Gi", "cpu": "4"}})
         rec = self.records()[-1]
         self.assertEqual((rec["mem"], rec["mem_limit"]), ("1Gi", "1Gi"))
         self.assertIn("%s memory request, %s limit, priority class kgate\n" % (self.booked("1Gi"), self.on_top("1Gi", "1Gi")), done.stdout)
@@ -2234,7 +2235,7 @@ class Black(unittest.TestCase):
     def test_mem_sets_the_request_and_the_profile_limit_stays(self):
         self.profile(memory="1Gi", extra='memory_limit = "2Gi"')
         self.assertEqual(self.kgate("--mem", "512Mi", "--", "true").returncode, 0)
-        self.assertEqual(self.pod_resources(), {"requests": {"cpu": "4", "memory": self.booked("512Mi"), "ephemeral-storage": "4Gi"}, "limits": {"memory": self.on_top("2Gi", "2Gi"), "ephemeral-storage": "12Gi", "cpu": "4"}})
+        self.assertEqual(self.pod_resources(), {"requests": {"cpu": "4", "memory": self.booked("512Mi"), "ephemeral-storage": "1Gi"}, "limits": {"memory": self.on_top("2Gi", "2Gi"), "ephemeral-storage": "12Gi", "cpu": "4"}})
 
     @pruned
     def test_mem_above_the_profile_limit_is_refused(self):
@@ -2247,7 +2248,7 @@ class Black(unittest.TestCase):
     @pruned
     def test_mem_limit_flag_sets_the_limit(self):
         self.assertEqual(self.kgate("--mem-limit", "3Gi", "--", "true").returncode, 0)
-        self.assertEqual(self.pod_resources(), {"requests": {"cpu": "4", "memory": self.booked("1Gi"), "ephemeral-storage": "4Gi"}, "limits": {"memory": self.on_top("3Gi", "3Gi"), "ephemeral-storage": "12Gi", "cpu": "4"}})
+        self.assertEqual(self.pod_resources(), {"requests": {"cpu": "4", "memory": self.booked("1Gi"), "ephemeral-storage": "1Gi"}, "limits": {"memory": self.on_top("3Gi", "3Gi"), "ephemeral-storage": "12Gi", "cpu": "4"}})
 
     # -- a homelab pod's CPU request is a whole number of 4-cpu slots (the nodes are split into slots that kgate pods and the pinned CI runners share)
 
@@ -6257,7 +6258,7 @@ QUEUE_LAUNCH = ("import importlib.machinery, importlib.util, sys\n"
 
 
 class QueueHomelab(OnThreads, unittest.TestCase):
-    """The job profile asks 2 cpu, 1Gi and the default 4Gi of disk. A pod that waits for room and asks no more than that, and is at least as urgent, means the
+    """The job profile asks 2 cpu, 1Gi and the default 1Gi of disk. A pod that waits for room and asks no more than that, and is at least as urgent, means the
     cluster has no room for this job either, so the job queues instead of creating a pod that would sit Unschedulable until --sched-wait gives 75."""
     for _name in ("kgate_popen", "records", "calls", "op_env", "profile"):
         locals()[_name] = getattr(Black, _name)
@@ -6271,7 +6272,7 @@ class QueueHomelab(OnThreads, unittest.TestCase):
     def launcher(self):
         return stub_launcher(self.tmp, "queue_launch.py", self.stub_text())
 
-    def waiting(self, name="other", cpu="2", memory="1Gi", disk="4Gi", cls="kgate", pin=None, message="0/7 nodes are available: 7 Insufficient cpu."):
+    def waiting(self, name="other", cpu="2", memory="1Gi", disk="1Gi", cls="kgate", pin=None, message="0/7 nodes are available: 7 Insufficient cpu."):
         required = [{"key": "kubernetes.io/hostname", "operator": "In", "values": [pin]}] if pin else [{"key": "kubernetes.io/arch", "operator": "In", "values": ["amd64"]}]
         return {"metadata": {"name": name, "creationTimestamp": "2026-11-16T12:00:00Z"},
                 "spec": {"priorityClassName": cls, "affinity": {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": [{"matchExpressions": required}]}}},
@@ -6409,7 +6410,7 @@ class QueueHomelab(OnThreads, unittest.TestCase):
         queue.mkdir(parents=True, exist_ok=True)
         ident = K.proc_identity(pid)
         (queue / (name + ".json")).write_text(json.dumps({"id": name, "pid": pid, "start": ident[0] if ident else "gone", "pidns": K.pid_namespace(), "t": t,
-                                                         "shape": {"cpu": 2.0, "mem": float(1 << 30), "disk": float(4 << 30), "pin": None, "priority": priority}}))
+                                                         "shape": {"cpu": 2.0, "mem": float(1 << 30), "disk": float(1 << 30), "pin": None, "priority": priority}}))
         return queue / (name + ".json")
 
     @pruned

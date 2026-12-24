@@ -942,6 +942,12 @@ settle({T3CODE_THREAD_ID:'lead-thread'});
 assert.match(asked().key,/^land-finding-/); assert.equal(asked().replyThreadId,'lead-thread');
 settle({});
 assert.match(asked().key,/^land-finding-/); assert(!('replyThreadId' in asked()));
+const request=(source,env)=>{ fs.writeFileSync(file('intent.json'),JSON.stringify({...record,source,examples:['You type a price and its spaces stay.']}));
+ execFileSync(kit,['intent','intent.json','--ask'],{cwd:projectPath,env:{...process.env,...env}}); };
+request('owner-asked-by-an-agent',{T3CODE_THREAD_ID:'lead-thread'});
+assert.match(asked().key,/^land-intent-/); assert.equal(asked().replyThreadId,'lead-thread');
+request('owner-asked-by-hand',{});
+assert.match(asked().key,/^land-intent-/); assert(!('replyThreadId' in asked()));
 """)
 
     def test_merge_status_from_lines_pure(self):
@@ -1490,12 +1496,12 @@ assert.equal(await tried(),'merged');
         self.journey(r"""
 assert.equal((await land()).outcome,'merged');
 const [comment,move]=plane();
-assert.match(comment.at(-1),/^Merged https:.*\/pull\/7 as [0-9a-f]{40}\.$/);
-assert.deepEqual(move.slice(0,6),['transition','AGENT-467','--state','Done','--group','completed']);
+assert.match(comment.at(-1),/^Merged https:.*\/pull\/7 as [0-9a-f]{40}\. Nothing remains in this change\. The item stays open\.$/);
+assert.deepEqual(move.slice(0,6),['transition','AGENT-467','--state','In Progress','--group','started']);
 data[8].body+='\nRemaining: the second half';
 assert.equal((await land('',[7,8])).outcome,'merged');
 assert.equal(plane().length,2,'one item gets one comment for the whole batch');
-assert.match(plane()[0].at(-1),/pull\/7, .*pull\/8 as .* Remaining: the second half$/);
+assert.match(plane()[0].at(-1),/pull\/7, .*pull\/8 as .* Remaining: the second half\. The item stays open\.$/);
 assert.equal(plane()[1][3],'In Progress');
 const down=await land('plane-down');
 assert.equal(down.outcome,'merged',JSON.stringify(down));

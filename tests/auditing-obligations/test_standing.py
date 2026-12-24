@@ -72,8 +72,8 @@ class World:
         return iso(N0 + k * DAY, "000").replace(".000Z", "Z")
 
     def window(self, k):
-        """The window of run k when the runs are consecutive from run 0: [N0-48h+k d, N0-24h+k d)."""
-        return N0 - 2 * DAY + k * DAY, N0 - DAY + k * DAY
+        """The window of run k when the runs are consecutive from run 0: [N0-24h+k d, N0+k d)."""
+        return N0 - DAY + k * DAY, N0 + k * DAY
 
     def chat(self, k, thread="t-lead"):
         """One real message inside the window of run k."""
@@ -93,7 +93,7 @@ class World:
             raise AssertionError(f"exit {r.returncode}: {r.stderr}")
 
     def cycle(self, k, new=(), verdicts=None, now=None, settle_args=(), merge_carry=True, chat=True, ack=True):
-        """One whole run: inputs, carry, a register of the carried rows plus `new` (target, source) pairs, a verdict by target, settle. Returns (out, settle result, NEW rows)."""
+        """One whole run: inputs, carry, a register of the carried rows plus `new` (target, source[, words[, time]]) rows, a verdict by time, words or target, settle. Returns (out, settle result, NEW rows)."""
         if chat:
             self.chat(k)
         info = self.inputs(k)
@@ -102,7 +102,7 @@ class World:
         r = stand("carry", "--out", out)
         self.assertion_ok(r)
         extract = Path(out) / "extract.tsv"
-        rows = [["", src or f"{out}/threads/t-lead.json", "L1", "2030-01-01T05:00:00Z", "ask", "explicit", f"Do: {t}", t, "read the live state"] for t, src in new]
+        rows = [["", src or f"{out}/threads/t-lead.json", "L1", said[1] if said[1:] else "2030-01-01T05:00:00Z", "ask", "explicit", said[0] if said else f"Do: {t}", t, "read the live state"] for t, src, *said in new]
         extract.write_text("\t".join(obligations.COLUMNS) + "\n" + "".join("\t".join(r_) + "\n" for r_ in rows))
         files = ([str(Path(out) / "carry.tsv")] if merge_carry else []) + [str(extract)]
         m = subprocess.run([sys.executable, "-I", str(support.SCRIPTS / "merge_obligations.py"), *files, "--out", str(Path(out) / "OBLIGATIONS.tsv")], capture_output=True, text=True)
@@ -119,7 +119,7 @@ class World:
         reg = tsv_rows(Path(out) / "OBLIGATIONS.tsv")
         lines = ["\t".join(obligations.VERDICT_COLUMNS)]
         for r in reg:
-            v = by_target.get(r["target"], default)
+            v = by_target.get(r["time"], by_target.get(r["words"], by_target.get(r["target"], default)))
             lines.append("\t".join([r["id"], v, PROBE[0] if v in obligations.NEEDS_PROBE else "", PROBE[1] if v in obligations.NEEDS_PROBE else "", f"saw {v}"]))
         (Path(out) / "VERDICTS.tsv").write_text("\n".join(lines) + "\n")
 
@@ -237,15 +237,33 @@ class T(unittest.TestCase):
                     standing.read_ledger()
                 self.assertEqual(path.read_text(), damaged)
 
-    def test_a_restated_ask_folds_only_on_the_exact_target_text(self):
-        w = self.w
-        w.cycle(0, new=[("the nightly export job", None)])
-        out, s, new = w.cycle(1, new=[("the nightly export job", None), ("The Nightly  Export Job", None)])
+    def test_a_request_made_at_noon_that_nobody_answers_is_found_the_same_day(self):
+        w, evening = self.w, 20 / 24
+        w.msg("2030-01-03T12:00:00.250Z", text="send me the list")
+        out, s, new = w.cycle(evening, new=[("the list", None)], chat=False)
         self.assertEqual(s.returncode, 0, s.stderr)
-        self.assertEqual([r["target"] for r in new], ["The Nightly  Export Job"])
-        self.assertEqual(len(w.ledger()), 2)
+        self.assertIn("send me the list", Path(out, "threads", "t-lead.json").read_text())
+        self.assertEqual([(r["reason"], r["target"], r["verdict"]) for r in new], [("new", "the list", "DROPPED")])
 
-    def test_close_false_declines_a_finding_and_keeps_a_restated_ask_out(self):
+    def test_every_request_is_judged_on_its_own_also_when_it_repeats_an_earlier_one(self):
+        w, thing = self.w, "the summary"
+        w.cycle(0, new=[(thing, None, "show it on one screen")])
+        out, s, new = w.cycle(1, new=[(thing, None, "say what each line means"), (thing, None, "show it on one screen", "2030-01-02T05:00:00Z"), (thing, None, "and send it at nine")], verdicts={"and send it at nine": "DONE"})
+        self.assertEqual(s.returncode, 0, s.stderr)
+        self.assertEqual([r["words"] for r in tsv_rows(Path(out) / "OBLIGATIONS.tsv")], ["show it on one screen", "say what each line means", "show it on one screen", "and send it at nine"])
+        self.assertEqual([(r["reason"], r["words"]) for r in new], [("new", "say what each line means"), ("new", "show it on one screen")])
+        self.assertEqual([r["words"] for r in w.ledger()], ["show it on one screen", "say what each line means", "show it on one screen"])
+        self.assertEqual(w.cycle(2)[2], [], "nothing twice")
+
+    def test_a_request_made_again_is_judged_on_its_own_when_the_first_was_met(self):
+        w, ask, later = self.w, "catch me up", "2030-01-02T17:00:00Z"
+        w.cycle(0, new=[("the news", None, ask, "2030-01-02T11:59:00Z")], verdicts={ask: "GATED"})
+        _, s, new = w.cycle(1, new=[("the news", None, ask, later)], verdicts={"2030-01-02T11:59:00Z": "DONE"})
+        self.assertEqual(s.returncode, 0, s.stderr)
+        self.assertEqual([(r["reason"], r["words"]) for r in new], [("new", ask)])
+        self.assertEqual([(r["time"], r["state"]) for r in w.ledger()], [(later, "open")])
+
+    def test_close_false_keeps_the_same_message_out_and_a_later_request_in_the_same_words_is_judged_anew(self):
         w = self.w
         w.cycle(0, new=[("the nightly export job", None)])
         self.assertEqual(stand("close", "F20300103-1", "--why", "never real", "--false").returncode, 0)
@@ -255,6 +273,8 @@ class T(unittest.TestCase):
         out, s, new = w.cycle(1, new=[("the nightly export job", None)])
         self.assertEqual((s.returncode, new), (0, []))
         self.assertEqual(tsv_rows(Path(out) / "carry.tsv"), [])
+        again = ("the nightly export job", None, "Do: the nightly export job", "2030-01-04T05:00:00Z")
+        self.assertEqual([r["reason"] for r in w.cycle(2, new=[again])[2]], ["new"])
         self.assertEqual(stand("close", "NOPE", "--why", "x").returncode, 2)
         self.assertEqual((log_rows("standing-close")[-1]["id"], log_rows("standing-close")[-1]["reason"]), ("NOPE", "unknown id"))
         self.assertEqual(stand("close", "NOPE2", "--why", "found by hand", "--miss").returncode, 0)
@@ -299,22 +319,21 @@ class T(unittest.TestCase):
         self.assertEqual([r["target"] for r in w.ledger()], ["b"])
         self.assertEqual(log_rows("standing-settle")[-1]["done"], 1)
 
-    def test_a_first_sight_gated_row_is_sent_once_then_stays_silent(self):
+    def test_a_request_somebody_still_works_on_is_not_sent_until_the_work_stops(self):
         w = self.w
-        out, s, new = w.cycle(0, new=[("waits on a plane item", None)], verdicts={"waits on a plane item": "GATED"})
-        self.assertEqual([r["reason"] for r in new], ["new"])
+        out, s, new = w.cycle(0, new=[("in work", None)], verdicts={"in work": "GATED"})
+        self.assertEqual((s.returncode, new), (0, []))
         self.assertEqual(w.ledger()[0]["state"], "tracked")
-        self.assertEqual(w.cycle(1, verdicts={"waits on a plane item": "GATED"})[2], [])
-        for k in (4, 8):
-            self.assertFalse(w.inputs(k)["wake"], k)   # a tracked finding is never due and wakes nothing
+        self.assertEqual(w.cycle(1, verdicts={"in work": "GATED"})[2], [])
+        self.assertEqual([r["reason"] for r in w.cycle(2, chat=False)[2]], ["changed"], "the owner wrote nothing more, and the check looks all the same")
 
-    def test_open_to_gated_clears_pending_and_the_next_quiet_day_wakes_nothing(self):
+    def test_open_to_gated_clears_pending_and_sends_nothing_more(self):
         w = self.w
         w.cycle(0, new=[("x", None)], ack=False)
         self.assertTrue(w.ledger()[0]["pending"])
         out, s, new = w.cycle(1, verdicts={"x": "GATED"})
         self.assertEqual((new, w.ledger()[0]["state"], w.ledger()[0]["pending"]), ([], "tracked", ""))
-        self.assertFalse(w.inputs(2)["wake"])
+        self.assertEqual(w.cycle(2, chat=False, verdicts={"x": "GATED"})[2], [])
 
     def test_an_unacknowledged_send_wakes_the_next_run_and_goes_out_again_until_acked(self):
         w = self.w
@@ -340,8 +359,8 @@ class T(unittest.TestCase):
     def test_three_runs_a_day_read_every_message_once_also_after_a_skipped_and_a_failed_run(self):
         w, hour = self.w, datetime.timedelta(hours=1)
         for n in range(80):   # one message an hour, from the start of the first window to after the end of the last
-            w.msg(iso(N0 - 2 * DAY + n * hour), text=f"note {n}.")
-        ends, read = [iso(N0 - 2 * DAY)], []
+            w.msg(iso(N0 - DAY + n * hour), text=f"note {n}.")
+        ends, read = [iso(N0 - DAY)], []
         for run in (0, 1, 2, 4, 5, 6):   # eight hours apart; run 3 never started
             if run == 5:
                 self.assertTrue(w.inputs(run / 3)["wake"])   # started, and never settled
@@ -349,7 +368,7 @@ class T(unittest.TestCase):
             out, s, _ = w.cycle(run / 3, new=[("the nightly export job", None)], chat=False)
             self.assertEqual(s.returncode, 0, s.stderr)
             win = json.loads((Path(out) / "standing-window.json").read_text())
-            self.assertEqual((win["start"], win["end"]), (ends[-1], iso(N0 - DAY + run * 8 * hour)))
+            self.assertEqual((win["start"], win["end"]), (ends[-1], iso(N0 + run * 8 * hour)))
             ends.append(win["end"])
             read += [m["text"] for m in json.loads((Path(out) / "threads" / "t-lead.json").read_text())["messages"]]
         self.assertEqual(read, [f"note {n}." for n in range(24 + 6 * 8)])
@@ -358,7 +377,7 @@ class T(unittest.TestCase):
         w, sent = self.w, {}
         for day in (0, 1, 3, 7, 8):
             for run in range(day * 3, day * 3 + 3):
-                w.msg(iso(N0 + run * DAY / 3 - DAY - datetime.timedelta(hours=1)))   # so that every run wakes and checks the finding
+                w.msg(iso(N0 + run * DAY / 3 - datetime.timedelta(hours=1)))   # so that every run wakes and checks the finding
                 out, s, new = w.cycle(run / 3, new=[("the nightly export job", None)], chat=False)
                 self.assertEqual(s.returncode, 0, s.stderr)
                 sent.update({run: [r["reason"] for r in new]} if new else {})
@@ -367,7 +386,7 @@ class T(unittest.TestCase):
     def test_ids_of_one_day_do_not_repeat_when_an_earlier_finding_was_closed(self):
         w = self.w
         for run, target in enumerate(("one", "two", "three")):
-            w.msg(iso(N0 + run * DAY / 3 - DAY - datetime.timedelta(hours=1)))
+            w.msg(iso(N0 + run * DAY / 3 - datetime.timedelta(hours=1)))
             out, s, new = w.cycle(run / 3, new=[(target, None)], chat=False)
             self.assertEqual([(r["id"], r["target"]) for r in new], [(f"F20300103-{run + 1}", target)])
             self.assertEqual(stand("close", new[0]["id"], "--why", "no").returncode, 0)
@@ -375,9 +394,9 @@ class T(unittest.TestCase):
     def test_an_id_is_not_given_again_on_the_day_its_finding_was_done(self):
         w = self.w
         w.cycle(0, new=[("one", None)])
-        w.msg(iso(N0 + DAY / 3 - DAY - datetime.timedelta(hours=1)))
+        w.msg(iso(N0 + DAY / 3 - datetime.timedelta(hours=1)))
         w.cycle(1 / 3, verdicts={"one": "DONE"}, chat=False)   # done: it leaves the ledger
-        w.msg(iso(N0 + 2 * DAY / 3 - DAY - datetime.timedelta(hours=1)))
+        w.msg(iso(N0 + 2 * DAY / 3 - datetime.timedelta(hours=1)))
         _, _, new = w.cycle(2 / 3, new=[("two", None)], chat=False)
         self.assertEqual([(r["id"], r["target"]) for r in new], [("F20300103-2", "two")])
 
@@ -385,9 +404,9 @@ class T(unittest.TestCase):
         w = self.w
         w.watchdog_row("2030-01-02T00:00:00.000Z", "t-lead")
         self.assertEqual(w.cycle(0, new=[("one", None)])[2], [])   # held: in the list, in no message
-        w.msg(iso(N0 + DAY / 3 - DAY - datetime.timedelta(hours=1)))
+        w.msg(iso(N0 + DAY / 3 - datetime.timedelta(hours=1)))
         w.cycle(1 / 3, verdicts={"one": "DONE"}, chat=False)
-        w.msg(iso(N0 + 2 * DAY / 3 - DAY - datetime.timedelta(hours=1)))
+        w.msg(iso(N0 + 2 * DAY / 3 - datetime.timedelta(hours=1)))
         w.cycle(2 / 3, new=[("two", None)], chat=False)
         self.assertEqual([(r["id"], r["target"]) for r in w.ledger()], [("F20300103-2", "two")])
 
