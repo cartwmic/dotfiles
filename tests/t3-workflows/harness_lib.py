@@ -778,6 +778,8 @@ const Effect = {
   // A promise result (an effect that awaits a child process) is waited on before the next effect starts, so the final value is the plain array in order, as on T3. With no promise it stays synchronous.
   all: (effects, opts) => {
     allCalls.push({ n: effects.length, concurrency: opts && opts.concurrency });
+    // A scenario that needs one effect to wait while another one goes on sets script.together. Then they run at the same time, as on T3.
+    if (script.together && opts?.concurrency === 'unbounded') return mkYieldable(() => Promise.all(effects.map(async (effect) => (await runEffectSync(effect)))));
     return mkYieldable(() => {
       const out = [];
       const step = (i) => {
@@ -996,7 +998,12 @@ function runAgent(name, opts) {
   agentCalls[agentCalls.length - 1].worktreePath = worktreePath;
   // The plan file the planner names in the planner's brief (`Plan file: <path>`); '' when the brief has none (before #1581).
   const planFile = ((/^Plan file: (.+)$/m.exec(String(opts.brief || ''))) || [])[1] || '';
-  let value = opts.environment ? script.computer(name, opts) : script.reply(name, opts, { worktreePath, planFile });
+  const value = opts.environment ? script.computer(name, opts) : script.reply(name, opts, { worktreePath, planFile });
+  // An agent that takes its time: the scenario gives a promise.
+  const finish = (reply) => finishAgent(name, opts, ws, worktreePath, planFile, reply);
+  return value && typeof value.then === 'function' ? value.then(finish) : finish(value);
+}
+function finishAgent(name, opts, ws, worktreePath, planFile, value) {
   // The planner's plan lives in the plan file (#1581). Unless a scenario writes it itself (script.manualPlanFile), the harness writes the reply there, as the planner would: a revise reply of 'VERDICT: PASS' becomes a distinct revised plan.
   if (!script.manualPlanFile && planFile && (name === 'explore-and-plan' || name.startsWith('revise-plan-')) && typeof value === 'string') {
     // A revise that answers with the default pass writes its own distinct plan (a summary and a body that names the turn), so the file changes and the revise is not `failed:unchanged`.
