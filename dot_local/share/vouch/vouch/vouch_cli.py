@@ -31,16 +31,17 @@ def file_word(path: str) -> str:
     return shell_word("./" + path if path.startswith("-") else path)
 
 
+CHECK_AGAIN = "check {file} --json\nThen resubmit to the vouch workflow."
 NEXT = {
-    "check": "check {file} --json and resubmit to the vouch workflow",
-    "judge": "check {file} --json and resubmit to the vouch workflow",
+    "check": CHECK_AGAIN,
+    "judge": CHECK_AGAIN,
     "verify": "verify {file}",
     "waive": "waive {file} --by owner --decision ASK_ID --reason TEXT",
 }
 
 
 def next_line(program: str, name: str, positionals: Sequence[str]) -> str:
-    """What to type next, with the file that was typed."""
+    """What to type next, with the file that was typed. The first line is the whole command; what is not to be typed goes on a line below it."""
     return f"{program} {NEXT[name].format(file=file_word(positionals[0]) if positionals else 'FILE')}"
 
 
@@ -284,10 +285,16 @@ def cmd_judge(call: Call) -> int:
 
 def cmd_verify(call: Call) -> int:
     path = _one_file("verify", call.positionals)
-    result = u.verify_file(_ports(call, path), os.path.abspath(path))
+    as_json = "json" in call.values
+    try:
+        result = u.verify_file(_ports(call, path), os.path.abspath(path))
+    except (VouchError, OSError) as error:
+        if as_json:
+            call.out(json.dumps({"file": path, "sha256": None, "state": "unreadable", "failed": [], "lacking": [], "waive": None,
+                                 "sign_off": False, "reason": str(error)}, separators=(",", ":"), ensure_ascii=False))
+        raise
     signed = result.state in ("passed", "waived")
     not_run = [c for c in result.lacking if c not in result.failed]
-    as_json = "json" in call.values
     _note(call, path, result.fp, state=result.state)
     if as_json:
         call.out(json.dumps({"file": path, "sha256": result.fp, "state": result.state, "failed": result.failed, "lacking": not_run,

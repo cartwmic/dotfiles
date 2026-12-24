@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -62,6 +63,16 @@ def write_program(path, text):
     return path
 
 
+def sees(harness, *guards):
+    """What these checks hold in the table when the harness shows them every tool."""
+    return set().union(*(hp.required(guard, harness) for guard in guards))
+
+
+def browse(harness):
+    return sees(harness, "browse-only", "protected-files")
+
+
+
 class Core(unittest.TestCase):
     def fixture(self, profile="personal"):
         self.profile = profile
@@ -110,12 +121,84 @@ class Core(unittest.TestCase):
         self.actual["claude-main"] += RULE
         self.fault("instruction", "claude-main")
 
+    def everything(self):
+        """What each harness has when it lacks only what its list says."""
+        return {name: sees(name, *hp.GUARDS) - set(hp.LACKS.get(name, {})) for name in hp.TOOLS}
+
     def test_only_guards_wired_somewhere_are_required_everywhere(self):
-        table = {"claude": set(), "pi": set()}
-        self.assertEqual(list(hp.guard_failures(WORK, table)), [])
-        table["pi"].add("browse-only")
-        self.assertEqual([(f["harness"], f["item"]) for f in hp.guard_failures(WORK, table)],
-                         [("claude", "browse-only")])
+        self.assertEqual(list(hp.guard_failures(WORK, {"claude": set(), "pi": set()})), [])
+        found = hp.guard_failures(WORK, {"claude": set(), "pi": {"agent-check"}})
+        self.assertEqual([(f["harness"], f["item"]) for f in found], [("claude", "agent-check")])
+
+    def test_a_missing_check_needs_a_reason_and_a_reason_needs_a_missing_check(self):
+        table = self.everything()
+        self.assertEqual(list(hp.guard_failures("personal", table)), [])
+        for harness in table:
+            with self.subTest(harness=harness):
+                lost, stale = sorted(table[harness])[0], sorted(hp.LACKS.get(harness, {}))[:1]
+                found = hp.guard_failures("personal", {**table, harness: table[harness] - {lost} | set(stale)})
+                self.assertEqual([(f["harness"], f["item"]) for f in found], [(harness, item) for item in (lost, *stale)])
+        self.assertTrue(all(reason.strip() for lacks in hp.LACKS.values() for reason in lacks.values()))
+        for harness, lacks in hp.LACKS.items():
+            self.assertEqual(set(lacks) - sees(harness, *hp.GUARDS), set(), harness)   # a reason for a check or tool that is gone, or misspelled
+
+    def test_a_tool_only_one_harness_has_is_asked_of_that_harness(self):
+        """No other harness has a tool that deletes, so no comparison between them would show that Cursor's is not looked at."""
+        for harness, item in (("cursor", "protected-files/Delete"), ("codex", "protected-files/apply_patch")):
+            with self.subTest(harness=harness):
+                listed = {**hp.LACKS, harness: {k: v for k, v in hp.LACKS[harness].items() if k != item}}
+                self.assertEqual([(f["harness"], f["item"]) for f in hp.guard_failures("personal", self.everything(), listed=listed)], [(harness, item)])
+
+    def test_a_hook_that_no_list_names_is_reported(self):
+        def names(harness, event, matcher, command):
+            return {name for name, _ in hp.unnamed(harness, event, {"matcher": matcher, "hooks": [{"command": command}]})}
+
+        def ours(script):
+            return f'python3 "$HOME/.local/share/agent-harness/hooks/{script}"'
+
+        vouch = "shartifact_vouch_gate.py"
+        for harness, event, matcher, command, expected in (
+            ("claude", "PreToolUse", "Bash|Write", ours(vouch), set()),
+            ("claude", "PreToolUse", "Bash|Read", ours(vouch), {vouch}),                                          # a tool of another kind
+            ("claude", "PreToolUse", "Bash|mcp__shartifacts__deploy_app", ours(vouch), {vouch}),                  # a tool in no list
+            ("claude", "PreToolUse", r"Bash|mcp__shartifacts__\w+", ours(vouch), {vouch}),
+            ("claude", "PreToolUse", "Bash|mcp__.*", ours(vouch), {vouch}),                                       # every server is for the browser check
+            ("claude", "PreToolUse", "Bash|mcp__[a-z-]+__[a-z_]+", ours("browse_only_hook.py"), {"browse_only_hook.py"}),
+            ("claude", "SessionStart", "compact", ours("caller_limits.py"), set()),
+            ("claude", "SessionStart", "compact|startup", ours("caller_limits.py"), {"caller_limits.py"}),        # also at another moment
+            ("claude", "PreToolUse", "Bash|mcp__(?!plane|hindsight).*", ours("browse_only_hook.py"), {"browse_only_hook.py"}),   # cut in the middle: reported, no crash
+            ("claude", "PreToolUse", "^mcp__t3[-_]code__(create_issue|comment_on_issue)$", ours("t3_text_gate.py"), set()),
+            ("claude", "PreToolUse", "Bash|mcp__shartifacts__.*", ours(vouch), {vouch}),                          # a pattern can let in more than the list
+            ("claude", "PreToolUse", "Bash", 'COORDINATOR_STATE_DIR="/s" node "/c/src/t3-hook/hook.ts" pre', set()),   # the coordinator's own
+            ("cursor", "preToolUse", "^(Shell|MCP:(page|deploy_app)|CallDynamicTool)$", ours("vouch_adapter.py"), {"vouch_adapter.py"}),
+            ("claude", "PreToolUse", "Bash|Monitor|Write|Edit|MultiEdit|NotebookEdit|Read|mcp__.*", ours("browse_only_hook.py"), set()),
+            ("cursor", "preToolUse", "^(?:Shell|Read|Write|Edit|MCP:.*|CallDynamicTool)$", ours("browse_only_guard.py"), set()),
+            ("claude", "PreToolUse", "*", ours("caller_limits.py"), set()),
+            ("claude", "UserPromptSubmit", None, ours("caller_limits.py"), {"caller_limits.py"}),                 # a known script on another event
+            ("claude", "Stop", None, '"$HOME/.local/bin/agent-check" stop', set()),
+            ("claude", "UserPromptSubmit", None, '"$HOME/.local/bin/agent-check" stop', {"agent-check"}),
+            ("cursor", "afterAgentResponse", None, ours("cursor_agent_check.py"), set()),
+            ("claude", "PreToolUse", "Bash", 'python3 "$HOME/.claude/hooks/other.py"', {"other.py"}),             # another folder
+            ("claude", "PreToolUse", "Bash", "jq -e .tool_input", {"a pretooluse hook without a script"}),                         # no script at all
+            ("claude", "PreToolUse", "Bash|Write", ours(vouch) + " && " + ours("second.py"), {"second.py"}),
+        ):
+            with self.subTest(harness=harness, event=event, matcher=matcher, command=command):
+                self.assertEqual(names(harness, event, matcher, command), expected)
+
+    def test_a_check_is_counted_for_each_tool_it_is_shown(self):
+        def wired(harness, event, matcher, script):
+            group = {"matcher": matcher, "hooks": [{"command": f"/hooks/{script}"}]}
+            return set(hp.wired_guards(harness, event, group, {script}))
+
+        vouch = "shartifact_vouch_gate.py"
+        self.assertEqual(wired("claude", "PreToolUse", "Bash", vouch) | wired("claude", "PreToolUse", "Monitor", vouch), {"shartifact-vouch/Bash", "shartifact-vouch/Monitor"})
+        self.assertEqual(wired("codex", "PreToolUse", "^mcp__t3[-_]code__create_issue$", "t3_text_gate.py"), {"t3-text-gate/mcp__t3_code__create_issue"})   # one of six
+        for harness, event, matcher, script, expected in (
+            ("claude", "PreToolUse", "*", "caller_limits.py", {"caller-limits"}), ("claude", "PreToolUse", "Bash", "caller_limits.py", set()),
+            ("claude", "SessionStart", "compact", "caller_limits.py", {"role-reminder"}), ("claude", "SessionStart", "startup", "caller_limits.py", set()),
+        ):
+            with self.subTest(event=event, matcher=matcher):
+                self.assertEqual(wired(harness, event, matcher, script), expected)
 
     def test_which_guards_an_installed_group_counts_for(self):
         def group(matcher, *names):
@@ -124,9 +207,9 @@ class Core(unittest.TestCase):
 
         both = ("browse_only_antigravity.py", "vouch_adapter.py")
         for harness, matcher, installed, enabled, expected in (
-            ("gemini", "*", both, True, {"browse-only", "shartifact-vouch"}),
-            ("gemini", "run_command", both, True, set()),
-            ("gemini", "*", both[:1], True, {"browse-only"}),
+            ("gemini", "*", both, True, browse("gemini") | sees("gemini", "shartifact-vouch")),
+            ("gemini", "run_command", both, True, {"browse-only/run_command", "protected-files/run_command", "shartifact-vouch/run_command"}),
+            ("gemini", "*", both[:1], True, browse("gemini")),
             ("gemini", "*", both, False, set()),
         ):
             with self.subTest(matcher=matcher, installed=installed, enabled=enabled):
@@ -466,7 +549,7 @@ def t3_inputs():
 
 class Wiring(unittest.TestCase):
     """How installed hooks are judged, with small installers in jq like the real ones."""
-    OURS = {"hooks": [{"command": "/hooks/browse_only_hook.py"}, {"command": "second"}]}
+    OURS = {"hooks": [{"command": "/hooks/browse_only_hook.py"}, {"command": "/hooks/lead_turn_end.py"}]}
     USERS = {"hooks": [{"command": "a user's own"}]}
 
     def setUp(self):
@@ -483,7 +566,7 @@ class Wiring(unittest.TestCase):
         path.parent.mkdir(exist_ok=True)
         path.write_text(json.dumps(dict(settings, hooks={"PreToolUse": groups})))
         guards = set()
-        found = list(hp.check_wiring(self.home, "personal", harness, script or self.installs(), {"browse_only_hook.py"}, guards, lambda home: codex))
+        found = list(hp.check_wiring(self.home, "personal", harness, script or self.installs(), {"browse_only_hook.py"}, guards, set(), lambda home: codex))
         return [(f["kind"], f["item"], f["detail"]) for f in found], guards
 
     def test_each_managed_group_must_be_installed_exactly_once(self):
@@ -491,7 +574,7 @@ class Wiring(unittest.TestCase):
         for groups, expected, counted in (([self.OURS], [], True), ([self.USERS, self.OURS], [], True), ([self.USERS], drift, False),
                                           ([self.OURS, self.OURS], drift, False), (None, drift, False)):
             with self.subTest(groups=groups):
-                self.assertEqual(self.check(groups), (expected, {"browse-only"} if counted else set()))
+                self.assertEqual(self.check(groups), (expected, browse("claude") if counted else set()))
 
     def test_a_group_the_installer_would_remove_or_cannot_read_is_a_fault(self):
         self.assertEqual(self.check([self.USERS, self.OURS], self.installs("{hooks: {PreToolUse: [$ours]}}"))[0],
@@ -504,10 +587,10 @@ class Wiring(unittest.TestCase):
     def test_hooks_switched_off_or_unreadable_count_for_nothing(self):
         off = [("hooks", "wiring", "missing, unreadable or disabled")]
         self.assertEqual(self.check([self.OURS], disableAllHooks=True), (off, set()))
-        self.assertEqual(self.check([self.OURS], disableAllHooks=False), ([], {"browse-only"}))
+        self.assertEqual(self.check([self.OURS], disableAllHooks=False), ([], browse("claude")))
         (self.home / hp.HOOK_MODIFIERS["claude"][1]).write_text("{")
         guards = set()
-        found = list(hp.check_wiring(self.home, "personal", "claude", self.installs(), set(), guards))
+        found = list(hp.check_wiring(self.home, "personal", "claude", self.installs(), set(), guards, set()))
         self.assertEqual(([f["detail"] for f in found], guards), ([off[0][2]], set()))
 
     def test_codex_must_trust_every_handler_at_its_installed_position(self):
@@ -516,7 +599,7 @@ class Wiring(unittest.TestCase):
         for trusted, expected in (({"1:0", "1:1"}, []), ({"0:0", "0:1"}, [untrusted] * 2), ({"1:0"}, [untrusted]), (set(), [untrusted] * 2)):
             answer = {key + place: place in trusted for place in ("0:0", "0:1", "1:0", "1:1")}
             with self.subTest(trusted=trusted):
-                self.assertEqual(self.check([self.USERS, self.OURS], harness="codex", codex=answer), (expected, {"browse-only"}))
+                self.assertEqual(self.check([self.USERS, self.OURS], harness="codex", codex=answer), (expected, browse("codex")))
                 self.assertEqual(self.check([self.USERS, self.OURS], codex=answer)[0], [])  # no other harness has a trust record
         self.assertEqual(self.check([self.OURS], harness="codex", codex=None)[0],
                          [("hook-trust", "trust", "could not be confirmed: no Codex program answered")])
@@ -688,7 +771,7 @@ class Installation(unittest.TestCase):
         root = cls.root / name
         for directory in (".chezmoitemplates", hp.SOURCE / "canonical", hp.SOURCE / "seats",
                           hp.SOURCE / "hooks", "dot_cursor/hooks",
-                          *(hp.PI_EXTENSIONS / name for name in (*hp.GUARDS, "lead-turn-end"))):
+                          hp.PI_EXTENSIONS):
             shutil.copytree(cls.offline / directory, root / directory)
         for file in (*WRAPPERS.values(), ".chezmoidata.toml", source_tree.EXTERNALS,
                      *(src for src, _ in hp.HOOK_MODIFIERS.values()), "dot_local/bin/executable_agent-check",
@@ -915,11 +998,11 @@ class Installation(unittest.TestCase):
         content = path.read_bytes()
         self.addCleanup(path.write_bytes, content)
         path.write_text("changed")
-        self.assertEqual(check(pair, "cursor"), [("hook-file", "pi", extension), ("guard", "pi", "browse-only")])
+        self.assertEqual(check(pair, "cursor"), [("hook-file", "pi", extension), *(("guard", "pi", item) for item in sorted(browse("pi")))])
         path.write_bytes(content)
         self.addCleanup((root / script).chmod, 0o700)
         (root / script).chmod(0o600)
-        self.assertEqual(check(pair, "cursor"), [("hook-file", "hooks", script), ("guard", "cursor", "browse-only")])
+        self.assertEqual(check(pair, "cursor"), [("hook-file", "hooks", script), *(("guard", "cursor", item) for item in sorted(browse("cursor") - set(hp.LACKS["cursor"])))])
         (root / script).chmod(0o700)
         settings = root / ".pi/agent/settings.json"
         self.addCleanup(settings.unlink)
@@ -974,7 +1057,7 @@ class Installation(unittest.TestCase):
         fixture.install("skills")
         row = self.check_live(fixture, 1)
         self.assertEqual([(f["kind"], f["harness"], f["item"]) for f in row["failures"]],
-                         [("guard", "cursor", "browse-only")])
+                         [("guard", "cursor", item) for item in sorted(browse("cursor") - set(hp.LACKS["cursor"]))])
 
     def test_antigravity_guards_must_see_every_tool_even_when_installer_agrees(self):
         source = self.private_source("one-tool")
@@ -986,7 +1069,45 @@ class Installation(unittest.TestCase):
         fixture.install("skills")
         row = self.check_live(fixture, 1)
         self.assertEqual([(f["kind"], f["harness"], f["item"]) for f in row["failures"]],
-                         [("guard", "gemini", "browse-only"), ("guard", "gemini", "shartifact-vouch")])
+                         [("guard", "gemini", "caller_limits.py")] + [("guard", "gemini", item) for item in sorted(sees("gemini", "browse-only", "protected-files", "shartifact-vouch", "caller-limits"))
+                          if not item.endswith("/run_command")])
+
+    def test_a_new_check_in_one_harness_fails_until_it_is_named(self):
+        source = self.private_source("new-check")
+        modifier = source / "dot_gemini/config/modify_hooks.json.tmpl"
+        text = modifier.read_text()
+        self.assertIn("hooks/antigravity_guard.py", text)
+        modifier.write_text(text.replace("hooks/antigravity_guard.py", "hooks/new_check.py"))
+        extension = source / hp.PI_EXTENSIONS / "new-extension"
+        extension.mkdir()
+        (extension / "index.ts").write_text("")
+        vouch = source / hp.PI_EXTENSIONS / "shartifact-vouch/index.ts"
+        vouch.write_text(vouch.read_text() + 'const more = ["mcp__shartifacts__", \'read\'];\n')
+        fixture = self.scratch_home(source=source)
+        fixture.install("skills")
+        failures = [f for f in self.check_live(fixture, 1)["failures"] if f["kind"] == "guard"]
+        found = {(f["harness"], f["item"]) for f in failures}
+        self.assertEqual([f["detail"].split()[3] for f in failures if f["item"] == "shartifact-vouch"], ["mcp__shartifacts__", "read"])
+        self.assertEqual(found, {("gemini", "new_check.py"), ("gemini", "refuse-pattern-kill/run_command"), ("pi", "new-extension"), ("pi", "shartifact-vouch")})
+
+    def test_a_check_that_only_one_harness_has_is_missed_when_it_breaks(self):
+        source = self.private_source("reminder")
+        modifier = source / "dot_claude/modify_settings.json.tmpl"
+        text = modifier.read_text()
+        self.assertEqual(text.count('matcher: "compact"'), 1)
+        modifier.write_text(text.replace('matcher: "compact"', 'matcher: "startup"'))
+        fixture = self.scratch_home(source=source)
+        fixture.install("skills")
+        self.assertEqual([(f["kind"], f["harness"], f["item"]) for f in self.check_live(fixture, 1)["failures"]], [("guard", "claude", "caller_limits.py"), ("guard", "claude", "role-reminder")])
+
+    def test_a_skill_header_that_pi_cannot_read_fails(self):
+        source = self.private_source("skill-header")
+        path = source / hp.SOURCE / "canonical/skills/hill-climb/SKILL.md"
+        text = path.read_text()
+        path.write_text(re.sub(r"(?m)^description: .*$", "description: Use this: now", text, count=1))
+        fixture = self.scratch_home(source=source)
+        fixture.install("skills")
+        self.assertEqual([(f["kind"], f["item"]) for f in self.check_live(fixture, 1)["failures"]], [("skill-file", "hill-climb/SKILL.md")])
 
     def test_user_hooks_are_preserved_without_running_them(self):
         home = self.homes["personal", "skills"]
@@ -1033,14 +1154,14 @@ class Installation(unittest.TestCase):
         row = self.check_live(home, 1)
         self.assertNotIn("hidden-", json.dumps(row))
         self.assertEqual({f["item"] for f in row["failures"] if f["kind"] == "hook-file"}, set(files))
-        self.assertIn(("pi", "browse-only"), [(f["harness"], f["item"]) for f in row["failures"]])
+        self.assertIn(("pi", "browse-only/bash"), [(f["harness"], f["item"]) for f in row["failures"]])
 
     def test_codex_user_prompt_submit_requires_its_own_trust_record(self):
         source = self.private_source("prompt-hook")
         home = self.scratch_home(source=source)
         home.install("skills")
         modifier = source / "dot_codex/modify_hooks.json.tmpl"
-        extra = '.hooks.UserPromptSubmit = [{hooks: [{type: "command", command: "true"}]}]'
+        extra = '.hooks.UserPromptSubmit = [{hooks: [{type: "command", command: "true lead_turn_end.py"}]}]'  # a script the list names
         modifier.write_text(f"(\n{modifier.read_text()}\n) | jq '{extra}'\n")
         path = home.home / ".codex/hooks.json"
         path.write_text(home.run(["jq", extra], path.read_text()))

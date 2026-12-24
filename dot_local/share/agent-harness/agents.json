@@ -101,7 +101,7 @@
       "triggers": [
         {
           "trigger": "workflow:steward-obligations",
-          "schedule": "daily 04:00",
+          "schedule": "every 8 hours (daily 04:00, 12:00, 20:00 America/Los_Angeles)",
           "approval_row": "steward-obligations"
         }
       ]
@@ -311,7 +311,7 @@
     {
       "kind": "approval-row",
       "id": "syncthing-watch",
-      "reason": "Read-only watch CronJob; the row says no model call."
+      "reason": "Watch CronJob for the seedbox downloads; the row says no model call."
     },
     {
       "kind": "approval-row",

@@ -52,7 +52,7 @@ LOOKBACK_JOBS = {
     "steward-retro-intent-replay": {"kind": "daily", "t": "08:00"},
 }
 # stewards pinned to omarchy (the T3 database, the session records and the logs are there), not to agent-host: a scenario starts them with runHome or under STEWARD_HOSTNAME=omarchy
-OMARCHY_STEWARDS = {"steward-obligations": {"kind": "daily", "t": "04:00"}, **LOOKBACK_JOBS}
+OMARCHY_STEWARDS = {"steward-obligations": [{"kind": "daily", "t": t} for t in ("04:00", "12:00", "20:00")], **LOOKBACK_JOBS}
 EXPECTED_SCHEDULED = (*EXPECTED_STEWARDS, *OMARCHY_STEWARDS, *LINK_RENEW, "watchdog-hourly", "coordinator-clear")   # coordinator-clear: S5, every 12 hours, omarchy only (ask 1515, 2026-12-09)
 EXPECTED_USER_TIMERS = ("qmd-refresh", "plane-sync", "mac-backup", "mac-backup-restore-check", "agent-events", "main-audit", "check-files", "t3-nightly")   # approved schedules that are systemd user timers on omarchy (kind systemd-user-timer), not T3 workflows (no model runs)
 EXPECTED_SYSTEM_TIMERS = ("pve-pool01-replicate",)   # approved schedules that are system timers on another host (kind systemd-timer)
@@ -345,7 +345,10 @@ const standingReport = path.join(tmpRoot, 'standing-report.mode');
 // The settle-mode file says which: `ok` (default), `refused` (an outcome `refused` row), or `none` (no row).
 const standingSettle = path.join(tmpRoot, 'standing-settle.mode');
 const settleLog = path.join(tmpState, 'auditing-obligations', 'log.jsonl');
-const realStanding = path.resolve(path.dirname(process.argv[3]), '../..', 'dot_local/share/agent-harness/canonical/skills/auditing-obligations/scripts');
+// The real scripts under the names they are installed with: standing.py is a template whose markers stand in comments, so the file as it is runs as the personal copy does.
+const realStanding = path.join(tmpRoot, 'real', 'auditing-obligations', 'scripts');
+fs.cpSync(path.resolve(path.dirname(process.argv[3]), '../..', 'dot_local/share/agent-harness/canonical/skills/auditing-obligations/scripts'), realStanding, { recursive: true });
+fs.renameSync(path.join(realStanding, 'standing.py.tmpl'), path.join(realStanding, 'standing.py'));
 const standingStandIn = path.join(standingScripts, 'stand_in.py');
 fs.writeFileSync(path.join(standingScripts, 'standing.py'), `import os, runpy, sys
 sys.dont_write_bytecode = True
@@ -2345,11 +2348,16 @@ same((await runAsync(WD, {})).result.outcome, 'healthy', 'the pod stewards are n
 reset();
 writeJsonl(wfLog, omarchyRows().map((r) => (r.workflow === 'steward-retro-mistakes-report' ? { ...r, outcome: 'skipped-weekday' } : r)));
 same((await runAsync(WD, {})).result.outcome, 'healthy', 'a weekday skip row is a wake');
+// steward-obligations runs every 8 hours: the pause between two runs is no miss, a run that did not come is told on the same day
+const obligationsRow = (hours) => ({ utc: iso(hours * HOUR), workflow: 'steward-obligations', action: 'scheduled-run', outcome: 'healthy' });
 reset();
-writeJsonl(wfLog, omarchyRows('steward-obligations'));
-seenLongAgo(['steward-obligations'], 27 * HOUR);
-alertsNow('steward-obligations silent for 27 hours on omarchy', await runAsync(WD, {}));
-told('steward-obligations silent for 27 hours on omarchy', 'missed wake: steward-obligations has not logged');
+writeJsonl(wfLog, [...omarchyRows('steward-obligations'), obligationsRow(11)]);
+same((await runAsync(WD, {})).result.outcome, 'healthy', 'steward-obligations silent for 11 hours, a long run after a quiet one');
+reset();
+writeJsonl(wfLog, [...omarchyRows('steward-obligations'), obligationsRow(13)]);
+alertsNow('steward-obligations silent for 13 hours on omarchy', await runAsync(WD, {}));
+told('steward-obligations silent for 13 hours on omarchy', 'missed wake: steward-obligations has not logged');
+told('the 8 hours in the alert', '(expected every 480 minutes)');
 // the desktop was off at 08:00 on a Monday: Sunday's skip row is the last one, and the watchdog says so when the desktop is back at noon
 reset();
 writeJsonl(wfLog, [...omarchyRows('steward-retro-intent-replay'), { utc: iso(28 * HOUR), workflow: 'steward-retro-intent-replay', action: 'scheduled-run', outcome: 'skipped-weekday' }]);

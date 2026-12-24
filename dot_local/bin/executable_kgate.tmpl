@@ -38,11 +38,12 @@ Contract
   versions the gate needs, 1Password references for its secrets. The pod checks the versions before CMD; a mismatch
   fails the job with the tool, expected and found.
   services = ["docker"] (homelab, opt-in) with a [docker] table (image pinned by digest, cpu, cpu_limit, memory, memory_limit,
-  ready_s: an integer of at least 30): the pod gets a privileged docker-in-docker native sidecar (emptyDir data root, no hostPath,
-  no host socket; every container has a disk request and limit, and the data root's sizeLimit is the job's ephemeral_storage_limit, default 24Gi/40Gi with docker) and the job container, which stays unprivileged and keeps /cache, gets DOCKER_HOST. The pod runs in the
+  ready_s: an integer of at least 30, and data_in_memory, default 12Gi: the space in memory for images, layers and volumes, added to the sidecar's memory; or data_on_disk, the reason
+  why that data is on the node's disk): the pod gets a privileged docker-in-docker native sidecar (emptyDir data root, no hostPath,
+  no host socket; every container has a disk request and limit, default 24Gi/40Gi with docker; with data_on_disk the limit is also the size of the data root) and the job container, which stays unprivileged and keeps /cache, gets DOCKER_HOST. The pod runs in the
   `kgate-docker` PriorityClass and counts against the `kgate-docker` quota; priority_class together with docker is refused.
   A sidecar that does not become ready is exit 69 with its log tail and CMD not run. A sidecar that dies after CMD started
-  leaves CMD's exit code alone, prints a note and records `docker_sidecar`; `docker_peak` is its peak memory, `docker_disk_write_bytes` what it wrote to disk. Docs: "Docker jobs".
+  leaves CMD's exit code alone, prints a note and records `docker_sidecar`; `docker_peak` is its peak memory, `docker_disk_write_bytes` what it wrote to disk, `docker_data_peak_bytes` the most its data took in memory; a space that was ever full is 69 and named. Docs: "Docker jobs".
 - Exit status: CMD's own exit code when CMD ran to its end. 64 for a bad command line, or a CMD element that names a local file outside the worktree (the pod would not have it; nothing is submitted). 69 when the job could not
   start or finish on the cluster: unreachable, bad or missing profile, secret unreadable, pod never started, tree hash
   differs, tool version differs, the connection to a started pod was lost. 75 when the pod was still Unschedulable (PodScheduled=False)
@@ -447,14 +448,9 @@ def parse_profile(text):
     github_ci = parse_github_ci(raw.get("github_ci"))
     scratch = False if raw.get("scratch_tmpfs") is False else tmpfs_size(raw, "scratch_tmpfs")   # false opts out of the default TMPDIR folder; unset (None) takes it
     tmp = tmpfs_size(raw, "tmp_tmpfs")
-    files = tmpfs_size(raw, "files_in_memory")
-    on_disk = raw.get("files_on_disk")
+    files, on_disk = memory_or_reason(raw, "files_in_memory", "files_on_disk")
     if cluster != "homelab" and (files or on_disk is not None):
         raise Unavailable("profile files_in_memory and files_on_disk are for the homelab only")
-    if on_disk is not None and (not isinstance(on_disk, str) or not on_disk.strip()):
-        raise Unavailable('profile files_on_disk must say why the job cannot keep its files in memory, such as "builds container images, 20 GiB", got %r' % (on_disk,))
-    if files and on_disk:
-        raise Unavailable("profile sets both files_in_memory and files_on_disk: a job's files are in one place, so keep one of them")
     shm = tmpfs_size(raw, "shm")
     per_cpu = raw.get("workers_per_cpu", 1)
     if not isinstance(per_cpu, int) or isinstance(per_cpu, bool) or per_cpu < 1:
@@ -465,6 +461,16 @@ def parse_profile(text):
             "tools": tools, "secrets": secrets, "services": services, "cluster": cluster, "ephemeral_storage": ephemeral, "ephemeral_storage_limit": ephemeral_limit, "cpu_limit": cpu_limit, "priority_class": priority_class, "cache_pvc": cache_pvc,
             "mssql": mssql, "docker": docker, "image_volumes": volumes, "local_hostnames": hostnames}
 
+
+
+def memory_or_reason(table, in_memory, on_disk):
+    """(the size a profile gives a space in memory, or the reason why it is on disk instead); each is None when unset."""
+    size, reason = tmpfs_size(table, in_memory), table.get(on_disk)
+    if reason is not None and (not isinstance(reason, str) or not reason.strip()):
+        raise Unavailable('profile %s must say why the job cannot keep this in memory, such as "builds container images, 20 GiB", got %r' % (on_disk, reason))
+    if size and reason:
+        raise Unavailable("profile sets both %s and %s: the data is in one place, so keep one of them" % (in_memory, on_disk))
+    return size, reason
 
 
 def tmpfs_size(raw, key):
@@ -592,10 +598,11 @@ def parse_mssql(table, services, cluster, away):
 
 def parse_docker(table, services):
     """The [docker] table of a homelab profile: the dind sidecar's image (pinned by digest) and the CPU and memory its builds and containers use, which are the sidecar's, not the job
-    container's. Its disk is the pod's: the data root is an emptyDir, counted toward the job's ephemeral_storage_limit."""
+    container's. Its data (images, layers, volumes) is in memory, in a space of `data` on top of that memory, or with a reason in `data_on_disk` on the pod's disk, counted toward the
+    job's ephemeral_storage_limit."""
     if "docker" not in services or not isinstance(table, dict):
         raise Unavailable("profile [docker] needs services = [\"docker\"], and services = [\"docker\"] needs a [docker] table with an image")
-    known = {"image", "cpu", "cpu_limit", "memory", "memory_limit", "ready_s"}
+    known = {"image", "cpu", "cpu_limit", "memory", "memory_limit", "ready_s", "data_in_memory", "data_on_disk"}
     if set(table) - known:
         raise Unavailable("profile [docker] has unknown keys: " + ", ".join(sorted(set(table) - known)))
     image = table.get("image")
@@ -606,7 +613,8 @@ def parse_docker(table, services):
     memory_limit = table.get("memory_limit", memory)
     ready = table.get("ready_s", DOCKER_READY_S)
     check_sidecar_sizes("docker", cpu, cpu_limit, memory, memory_limit, ready)
-    return {"image": image, "cpu": cpu, "cpu_limit": cpu_limit, "memory": memory, "memory_limit": memory_limit, "ready_s": ready}
+    data, on_disk = memory_or_reason(table, "data_in_memory", "data_on_disk")
+    return {"image": image, "cpu": cpu, "cpu_limit": cpu_limit, "memory": memory, "memory_limit": memory_limit, "ready_s": ready, "data": None if on_disk else data or DOCKER_DATA, "data_on_disk": on_disk}
 
 
 def docker_class_refused(source):
@@ -737,7 +745,8 @@ TMP_PATH = "/tmp"                 # where a profile's tmp_tmpfs is mounted; TMPD
 VAR_TMP_PATH = "/var/tmp"         # in memory only with files_in_memory: the compile caches below are here
 SHM_PATH = "/dev/shm"             # where a profile's shm is mounted: the container default is 64 MiB, and tests that keep their scratch here fill it (ENOSPC)
 FILES_GIB_PER_SLOT = 3            # the space for a job's files, for each slot of CPUs it books (standard_files)
-DOCKER_DATA_ON_DISK = "images, layers and volumes are tens of GiB"   # why the docker sidecar's data root stays on disk while the job's own files are in memory
+DOCKER_DATA = "12Gi"              # the space in memory for a Docker job's images, layers and volumes when its profile sets neither data_in_memory nor data_on_disk
+DOCKER_DATA_LOOK = "/kgate-docker-data"   # where the job container sees that space, read-only: SpaceMeter there watches it as it watches the job's own files
 DEFAULT_SHM = "256Mi"             # the /dev/shm size of a profile that sets no shm
 DEFAULT_SCRATCH_MIN, DEFAULT_SCRATCH_MAX = "256Mi", "1Gi"   # the TMPDIR folder of a profile that sets neither scratch_tmpfs nor tmp_tmpfs: a quarter of the memory limit, between these
 PYCACHE_DIR = "/var/tmp/kgate-pycache"       # the compile caches are on the pod's disk on purpose (large), and /var/tmp is not /tmp, which tmp_tmpfs can put in memory
@@ -807,7 +816,9 @@ def project_languages(cwd, root, sent=None):
     go = "go.work" if here("go.work") else "go.mod"   # a workspace says it for its modules
     if here(go):
         text = read_text(at(go))
-        found.append(("go", first(r"^\s*toolchain\s+go(\d[\w.]*)", text) or first(r"^\s*go\s+(\d[\w.]*)", text) or "latest", go))
+        named = first(r"^\s*toolchain\s+go(\d[\w.]*)", text) or first(r"^\s*go\s+(\d[\w.]*)", text) or "1"
+        old = re.match(r"1(?:\.(?:\d|1\d|20)(?!\d)|$)", named)   # before Go 1.21 the line was advice that nothing checked, and the tests may need a newer one
+        found.append(("go", "latest" if old else named, go))
     if here("pom.xml"):   # a module takes the Java of the ones above it, unless it names its own
         named = [int(n) for d in folders("pom.xml") for n in re.findall(r"<(?:maven\.compiler\.(?:release|source|target)|java\.version|release|source|target)>\s*(?:1\.)?(\d+)\s*<", read_text(os.path.join(d, "pom.xml")))]
         found += [("java", "temurin-%d" % max([21, *named]), "pom.xml"), ("maven", "3", "pom.xml")]   # Java 21 builds for every version from 8 on
@@ -964,7 +975,10 @@ def pod_manifests(job, image, cpu, memory, node, secret_env, pull, uid=1000, mem
         pod["volumes"][0] = {"name": "cache", "emptyDir": {}}
     if docker:
         pod["initContainers"] = [docker_container(docker)]
-        pod["volumes"].append({"name": "docker-data", "emptyDir": {"sizeLimit": disk_limit}})   # the data root can never outgrow the pod's limit
+        data = docker["data"]   # None: on the pod's disk, where the data root can never outgrow the pod's limit
+        pod["volumes"].append({"name": "docker-data", "emptyDir": {"medium": "Memory", "sizeLimit": data} if data else {"sizeLimit": disk_limit}})
+        if data:
+            container["volumeMounts"].append({"name": "docker-data", "mountPath": DOCKER_DATA_LOOK, "readOnly": True})
     if pull:
         pod["imagePullSecrets"] = [{"name": job + "-pull"}]
     items.append({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": job, "labels": labels}, "spec": pod})
@@ -973,10 +987,10 @@ def pod_manifests(job, image, cpu, memory, node, secret_env, pull, uid=1000, mem
 
 def docker_container(svc):
     """The Docker daemon for a job, a native sidecar (an init container that keeps running): the job container starts only once its startup probe (`docker info`) passes. It is
-    the pod's one privileged container. It listens on the pod's loopback, and its data root /var/lib/docker is an emptyDir only it mounts, so the layers count toward the pod's
-    ephemeral-storage limit and go with the pod. It has no hostPath and no socket. The image's own entrypoint (`dockerd-entrypoint.sh`, started by DOCKER_SIDECAR_COMMAND) starts the daemon from `args`, as the ARC runners' dind does; DOCKER_SIDECAR_COMMAND
+    the pod's one privileged container. It listens on the pod's loopback, and its data root /var/lib/docker is an emptyDir only it can write to. In memory, its size is added to the memory request and limit, so the daemon and
+    its containers keep all of their own; on disk (`data_on_disk`) the layers count toward the pod's ephemeral-storage limit. Either way they go with the pod. It has no hostPath and no socket. The image's own entrypoint (`dockerd-entrypoint.sh`, started by DOCKER_SIDECAR_COMMAND) starts the daemon from `args`, as the ARC runners' dind does; DOCKER_SIDECAR_COMMAND
     puts the containers it runs under this container's own cgroup."""
-    limits = {"memory": svc["memory_limit"], "ephemeral-storage": DOCKER_SIDECAR_DISK_LIMIT}
+    limits = {"memory": plus_mem(svc["memory_limit"], svc["data"]), "ephemeral-storage": DOCKER_SIDECAR_DISK_LIMIT}
     if svc["cpu_limit"] is not None:
         limits["cpu"] = str(svc["cpu_limit"])
     return {"name": "dind", "image": svc["image"], "imagePullPolicy": "IfNotPresent", "restartPolicy": "Always",
@@ -984,7 +998,7 @@ def docker_container(svc):
             "env": [{"name": "DOCKER_TLS_CERTDIR", "value": ""}, {"name": "DOCKER_HOST", "value": DOCKER_HOST}],
             "securityContext": {"privileged": True},
             "startupProbe": {"exec": {"command": ["docker", "info"]}, "periodSeconds": 5, "timeoutSeconds": 5, "failureThreshold": max(1, svc["ready_s"] // 5)},
-            "resources": {"requests": {"cpu": str(svc["cpu"]), "memory": svc["memory"], "ephemeral-storage": DOCKER_SIDECAR_DISK}, "limits": limits},
+            "resources": {"requests": {"cpu": str(svc["cpu"]), "memory": plus_mem(svc["memory"], svc["data"]), "ephemeral-storage": DOCKER_SIDECAR_DISK}, "limits": limits},
             "volumeMounts": [{"name": "docker-data", "mountPath": "/var/lib/docker"}]}
 
 
@@ -1456,7 +1470,7 @@ exit "$code"
 """
 
 
-MARKER = r"kgate\[%s\]: (start|running|peak|cpu|disk|files|clock|end|hash|commit|image|network|languages|preflight|install)\b(.*)"
+MARKER = r"kgate\[%s\]: (start|running|peak|cpu|disk|files|docker-data|clock|end|hash|commit|image|network|languages|preflight|install)\b(.*)"
 
 
 class Markers:
@@ -1839,9 +1853,11 @@ def pod_main(jobfile):
             os.chmod(path, 0o600)
     cgroup = os.environ.get("KGATE_CGROUP") or "/sys/fs/cgroup"
     files_line = lambda m: out("\nkgate: files %d %s %d\n" % (m.peak, "full" if m.full else "ok", read_oom_kills(cgroup)))
+    docker_line = lambda m: out("\nkgate: docker-data %d %s\n" % (m.peak, "full" if m.full else "ok"))
     space = SpaceMeter(TMP_PATH, files_line) if job.get("files_in_memory") else None   # one look at /tmp is a look at the whole space
-    if space:
-        space.start()
+    docker_space = SpaceMeter(os.environ.get("KGATE_DOCKER_DATA") or DOCKER_DATA_LOOK, docker_line) if job.get("docker_data") else None   # KGATE_DOCKER_DATA: the tests only
+    for watched in filter(None, (space, docker_space)):
+        watched.start()
     found = tree_hash(job["root"], job["files"])
     if found != job["tree"]:
         out("kgate: hash MISMATCH expected=%s found=%s\n" % (job["tree"], found))
@@ -1891,9 +1907,10 @@ def pod_main(jobfile):
     out("\nkgate: peak %s %s\n" % (peak if peak is not None else "unknown", source))
     out("kgate: cpu %s\n" % (cpu if cpu is not None else "unknown"))
     out("kgate: disk %s\n" % (disk if disk is not None else "unknown"))
-    if space:
-        space.stop()
-        files_line(space)
+    for watched, line in ((space, files_line), (docker_space, docker_line)):
+        if watched:
+            watched.stop()
+            line(watched)
     out("kgate: clock %.3f %.3f\n" % (t0, t1))
     out("kgate: install %s\n" % install_result(result))
     out("kgate: end %d exit %d\n" % (time.time(), code if code >= 0 else 128 - code))
@@ -3466,6 +3483,9 @@ class Job:
         memory_files = {"size": prof["files_in_memory"], "own": job["own"]} if prof["files_in_memory"] else None
         if memory_files:
             job["files_in_memory"] = memory_files["size"]
+        if prof["docker"]:
+            self.rec.update(docker_data_in_memory=prof["docker"]["data"], docker_data_on_disk=prof["docker"]["data_on_disk"])
+            job["docker_data"] = bool(prof["docker"]["data"])
         install_repo = re.sub(r"[^A-Za-z0-9._-]", "_", self.rec["repo"] or "repo").lstrip(".") or "repo"   # one cache folder per repo, the same for every clone of it
         if prof["install"]["npm"] and self.cluster.kind != "kubectl":
             job["install"] = {"repo": install_repo}
@@ -3504,8 +3524,8 @@ class Job:
             limit += ", priority class %s" % self.rec["priority_class"]
         self.note("pod %s on %s: image %s, %d cpu, %s memory request%s" % (self.id, o.node or "any node", image.split("@")[0], cpu, req, limit))
         if self.cluster.kind != "kubectl":
-            self.note("files: %s%s" % ("%s in memory" % prof["files_in_memory"] if prof["files_in_memory"] else "on disk (%s)" % prof["files_on_disk"],
-                                       "; the docker sidecar's data is on disk (%s)" % DOCKER_DATA_ON_DISK if prof["docker"] else ""))
+            where = lambda size, reason: "%s in memory" % size if size else "on disk (%s)" % reason
+            self.note("files: %s%s" % (where(prof["files_in_memory"], prof["files_on_disk"]), "; docker's images, layers and volumes: " + where(prof["docker"]["data"], prof["docker"]["data_on_disk"]) if prof["docker"] else ""))
         cold = make = None
         if self.cluster.kind == "kubectl":
             args = (self.kcfg, self.id, image, cpu, mem, mem_limit, prof["ephemeral_storage"] or "10Gi", job["uid"], job["gid"], tree_roots_for(self.kcfg, wt), prof["cpu_limit"])
@@ -3590,7 +3610,8 @@ class Job:
         if seen.get("network", "").startswith("OPEN"):
             raise Unavailable("the network rule for unknown code was not seen in force on %s: the job may reach the home network, so nothing of the repository ran. The rule is k8s/kgate in the homelab repository; "
                               "with it this works as you typed it: %s" % (self.rec["node"], self.again()))
-        trouble = self.files_reason()
+        docker_full = self.docker_data_reason()
+        trouble = docker_full or self.files_reason()
         if trouble and "running" not in seen:
             raise Unavailable(trouble + " (CMD not run)")
         if "hash" in seen and seen["hash"].startswith("MISMATCH"):
@@ -3615,11 +3636,23 @@ class Job:
         code = int(m.group(1))
         if transport != code and not self.cut:   # a cut stream ends with kubectl terminated: CMD's own end line is the result
             raise Unavailable("kubectl exited %d but CMD reported %d; not trusted" % (transport, code))
-        if trouble and (code != 0 or self.rec["files_full"]):   # a full space fails the job even when CMD passed: something it wrote is missing, so its green is not to be trusted
+        if trouble and (code != 0 or docker_full or self.rec["files_full"]):   # a full space fails the job even when CMD passed: something it wrote is missing, so its green is not to be trusted
             raise Unavailable("%s; CMD itself exited %d" % (trouble, code))
         if trouble:
             self.note(trouble + "; CMD itself exited 0, so the job passes")
         return code
+
+    def docker_data_reason(self):
+        """What to say when the space for Docker's data was ever full, or None. What the pod said about the space goes into the record."""
+        mark = re.fullmatch(r"(\d+) (full|ok)", self.seen.get("docker-data", ""))
+        if not mark:
+            return None
+        self.rec["docker_data_peak_bytes"], self.rec["docker_data_full"] = int(mark.group(1)), mark.group(2) == "full"
+        if not self.rec["docker_data_full"]:
+            return None
+        size, settings = self.rec["docker_data_in_memory"], self.o.profile or "kgate.toml"
+        return ("docker's space is full: the %s of memory for its images, layers and volumes ran out. This is not a test failure: in [docker] of %s set data_in_memory to more than %s, "
+                                                 "or data_on_disk to the reason why it needs the disk" % (size, settings, size))
 
     def files_reason(self, killed=False):
         """files_trouble for this job, with what the pod said about the space put in the record; None without files_in_memory. `killed`: the pod's end already names a memory kill.

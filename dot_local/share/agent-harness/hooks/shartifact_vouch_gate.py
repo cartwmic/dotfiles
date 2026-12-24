@@ -93,6 +93,8 @@ def check_content(content):
         raise TimedOut("vouch verify did not answer in %g s" % timeout_s())
     except (OSError, ValueError, subprocess.SubprocessError):
         return False, "vouch verify did not return a usable result"
+    if isinstance(answer, dict) and answer.get("reason"):  # vouch gives one only when it could not read the page or its records
+        return False, "vouch verify: %s" % answer["reason"]
     if result.returncode or not isinstance(answer, dict) or answer.get("file") != path or answer.get("sign_off") is not True:
         return False, "vouch verify --json did not report sign_off for the marked file"
     if answer.get("sha256") != hashlib.sha256(body.encode()).hexdigest():

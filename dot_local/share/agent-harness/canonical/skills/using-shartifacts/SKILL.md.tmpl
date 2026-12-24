@@ -43,7 +43,8 @@ command `shx-note-image`.
 {{- else -}}
 - A lead's plan page, the page that shows Michael the plan's choices, goes out as a draft, like
   every design and plan: `shartifact-publish --draft FILE` (see "Publish a large page"). It is not
-  put through the `vouch` check. Never POST or PUT it by hand.
+  put through the `vouch` check, unless Michael asks for that. Then `vouch` reads it once, and the
+  draft lists every finding you did not repair. Never POST or PUT it by hand.
 - Audits, closeouts and other final pages need `--sign-off FILE` with `sign_off` true from
   `vouch verify --json FILE`.
 - A later version goes through `update_artifact` (read `base_version` with `get_artifact`). A

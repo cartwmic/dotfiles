@@ -59,6 +59,7 @@ class SkillFolderTest(unittest.TestCase):
                            for name in ("SKILL.md", "references/checks.md", "references/repair.md"))
         self.assertNotIn("{{", personal)
         self.assertIn("Every configured reviewer returns findings to you", personal)
+        self.assertIn("correct the report by cutting or correcting the sentence; add one only if the reader needs something that is missing.", personal)
         self.assertNotRegex(personal, r"(?i)two (independent|read-only)|both (readers|reviewers|sets)|resolve all findings|addresses findings")
 
     def test_the_old_skill_is_gone_and_no_script_or_reference_depends_on_the_retired_ledger(self):
