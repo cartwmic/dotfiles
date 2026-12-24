@@ -95,7 +95,7 @@ class Seats:
     installed: dict[str, bytes]
 
 
-FAULTS = (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, RecursionError, subprocess.SubprocessError)
+FAULTS = (OSError, ValueError, re.error, KeyError, IndexError, TypeError, AttributeError, RecursionError, subprocess.SubprocessError)
 
 
 @contextmanager
@@ -817,6 +817,14 @@ def alternatives(matcher):
     return set(text.split("|"))
 
 
+def fits(name, tool):
+    """Whether one alternative of a matcher lets a tool through. A piece that is no pattern by itself fits nothing, so it is reported."""
+    try:
+        return bool(re.fullmatch(name, tool))
+    except re.error:
+        return False
+
+
 SHOWN = "it is shown {} here: name that tool in TOOLS, and its kind for this check in GUARDS"
 
 
@@ -830,10 +838,10 @@ def unnamed(harness, event, group):
                     for name in scripts - known if not {name, f"{action} {name}"} & set(NOT_GUARDS))
         tools = set().union(*(judged(guard, harness) for guard in guards))
         if tools and matcher not in (None, "", "*"):
-            # A pattern may only stand for every server: one that fits a listed tool can also let in a tool that no list names.
+            # Anything but a plain name may only stand for every server: a pattern that fits a listed tool can also let in one that no list names.
             every = tools & {TOOLS[harness]["server"][0]}
             yield from ((in_command(guards[0], command)[0], SHOWN.format(name))
-                        for name in alternatives(matcher) - NO_TOOL.get(harness, set()) if not any(re.fullmatch(name, tool) for tool in (every if "*" in name else tools)))
+                        for name in alternatives(matcher) - NO_TOOL.get(harness, set()) if not any(fits(name, tool) for tool in (tools if re.fullmatch(r"[\w:-]+", name.replace("[-_]", "-")) else every)))
 
 
 def check_wiring(home, profile, harness, script, scripts, guards, declared, ask_codex=codex_trust):

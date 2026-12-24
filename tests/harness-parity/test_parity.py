@@ -161,6 +161,9 @@ class Core(unittest.TestCase):
             ("claude", "PreToolUse", "Bash|Write", ours(vouch), set()),
             ("claude", "PreToolUse", "Bash|Read", ours(vouch), {vouch}),                                          # a tool of another kind
             ("claude", "PreToolUse", "Bash|mcp__shartifacts__deploy_app", ours(vouch), {vouch}),                  # a tool in no list
+            ("claude", "PreToolUse", r"Bash|mcp__shartifacts__\w+", ours(vouch), {vouch}),
+            ("claude", "PreToolUse", "Bash|mcp__(?!plane|hindsight).*", ours("browse_only_hook.py"), {"browse_only_hook.py"}),   # cut in the middle: reported, no crash
+            ("claude", "PreToolUse", "^mcp__t3[-_]code__(create_issue|comment_on_issue)$", ours("t3_text_gate.py"), set()),
             ("claude", "PreToolUse", "Bash|mcp__shartifacts__.*", ours(vouch), {vouch}),                          # a pattern can let in more than the list
             ("claude", "PreToolUse", "Bash", 'COORDINATOR_STATE_DIR="/s" node "/c/src/t3-hook/hook.ts" pre', set()),   # the coordinator's own
             ("cursor", "preToolUse", "^(Shell|MCP:(page|deploy_app)|CallDynamicTool)$", ours("vouch_adapter.py"), {"vouch_adapter.py"}),
