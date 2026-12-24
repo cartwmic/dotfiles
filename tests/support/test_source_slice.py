@@ -113,7 +113,6 @@ RENDERED = [
     "run_onchange_after_47_install-gh-wrapper.sh.tmpl",
     # tests/t3-pin
     "run_onchange_after_05_container_tools.sh.tmpl",
-    "run_onchange_after_06_t3_pin_log.sh.tmpl",
     # tests/heavy-gate
     "Library/LaunchAgents/local.heavy-gate-watchdog.plist.tmpl",
     "run_onchange_after_72_heavy_gate_watchdog_launchd.sh.tmpl",

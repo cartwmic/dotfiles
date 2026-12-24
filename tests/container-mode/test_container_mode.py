@@ -24,7 +24,7 @@ import source_slice  # noqa: E402
 import source_tree  # noqa: E402  (the repo's source with its archive URLs pointed at local stand-ins: chezmoi downloads nothing)
 from work_data import WORK_DATA  # noqa: E402
 LEAN = {"node", "python", "gh", "jq", "chezmoi", "aqua:1password/cli"}
-SCRIPTS = {"05_container_tools.sh", "06_t3_pin_log.sh", "20_apply_harness_config.sh", "47_install-gh-wrapper.sh", "64_retire_rust_lean_change_skill.sh", "65_agent_kit_install.sh", "69_retire_research_mise_install.sh", "76_git_credential_linux.sh", "77_git_identity_linux.sh"}
+SCRIPTS = {"05_container_tools.sh", "20_apply_harness_config.sh", "47_install-gh-wrapper.sh", "64_retire_rust_lean_change_skill.sh", "65_agent_kit_install.sh", "69_retire_research_mise_install.sh", "76_git_credential_linux.sh", "77_git_identity_linux.sh"}
 CODEX_PIN = ".config/mise/conf.d/agent-host-codex.toml"
 URL = "http://cliproxyapi.cliproxyapi.svc.cluster.local"
 KEY_FILE = "/run/secrets/cliproxy/api-key"
@@ -89,7 +89,15 @@ class ContainerHome(Scratch):
         for rel in ("seat_policy.py", "seat_guard.py", "seat_stop.py", "mappers/claude.py", "mappers/cursor.py"):
             self.assertFalse((self.home / ".local/share/agent-harness/seats" / rel).exists(), rel)
 
-    def test_only_the_nine_run_scripts_stay_and_none_runs_on_every_apply(self):   # c6: plain `chezmoi verify` has no always-pending script
+    def test_the_retired_t3_next_key_changes_nothing(self):
+        for value in ("true", "false", "junk"):
+            with self.subTest(t3Next=value):
+                config = self.tmp / "t3next.yaml"
+                config.write_text(CONFIG % ("personal", "    t3Next: %s\n" % value))
+                r = chezmoi(config, self.home, "managed")
+                self.assertEqual((r.returncode, set(r.stdout.split())), (0, self.managed), r.stderr)
+
+    def test_only_the_eight_run_scripts_stay_and_none_runs_on_every_apply(self):   # c6: plain `chezmoi verify` has no always-pending script
         scripts = {p for p in self.managed if p[:2].isdigit() and p.endswith(".sh") and "/" not in p}
         self.assertEqual(scripts, SCRIPTS)
         for name in SCRIPTS:   # run_onchange or run_once: recorded after the first success, so `chezmoi verify` is clean after it
@@ -433,7 +441,7 @@ elif sys.argv[1:] != ["run", "install-claude"]:
 """ % sys.executable
 
     def setup_script(self, **env):
-        for rel, text in ((".local/bin/mise", self.MISE), (".local/user_scripts/install_t3.sh", '#!/bin/sh\n[ -n "$T3_PIN_VERSION" ]\n')):
+        for rel, text in ((".local/bin/mise", self.MISE), (".local/user_scripts/install_t3.sh", '#!/bin/sh\n[ "$*" = --container ]\n')):
             path = self.home / rel
             path.unlink(missing_ok=True)
             path.write_text(text)

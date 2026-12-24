@@ -20,6 +20,8 @@ Agents publish artifacts only on shartifacts; Plane is Work Items & Boards only.
 
 A lead hands a decision up by sending it, with its recommendation, to the pinned Coordinator thread with `t3_thread_send`, one question in plain words. The coordinator opens each decision for me as a `decision` T3 question card (T3's Workflows page, "Questions waiting on you", or "what's open?" in Main) and keeps FYIs in its own thread. It does not use a question tool, because that tool holds its pane. A worker still goes to its lead.
 
+A message to a thread on another machine that ends with "The linked environment's answer did not match this version" has arrived there: look at that thread, and do not send it again.
+
 ## Main: what's open and what happened
 
 In Main (the Antigravity chat thread), for any inbox, status or check-in question (for example "anything new?", "what's up?", "status?", "what's open?", "what needs my focus?", "what's happened?", "what's moving?", "catch me up"), answering open cards or approve gates, or forwarding inbox-off decisions, load the `main-inbox` skill.

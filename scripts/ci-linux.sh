@@ -567,7 +567,6 @@ python3 scripts/ci-par.py \
   tests/plane-page \
   tests/antigravity \
   dot_local/share/agent-harness/canonical/skills/designing-the-smallest-version/scripts \
-  tests/t3-pin-check \
   tests/t3-settings-mode \
   tests/agent-kit \
   tests/vouch \

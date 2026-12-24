@@ -46,7 +46,7 @@ same(savedRows('steward-board-grooming').map((r) => r.threadId), [id1], 'the fir
 // second run: continues that thread, with thread only
 const second = (await runAsync('steward-board-grooming', {}));
 const c2 = second.calls[0].opts;
-same(Object.keys(c2).sort(), ['brief', 'thread', 'timeout'], 'second run options (thread only)');
+same(Object.keys(c2).sort(), ['brief', 'quiet', 'returns', 'thread', 'timeout'], 'second run options (nothing that shapes a new thread)');
 same(c2.thread, { threadId: id1 }, 'second run continues the saved thread');
 same(saved()['steward-board-grooming'], id1, 'the saved id is unchanged when the thread is continued');
 same(savedRows('steward-board-grooming').length, 1, 'continuing a saved thread logs no thread-saved row');
@@ -76,7 +76,7 @@ same(logRows().filter((r) => r.outcome === 'thread-model-not-set').map((r) => [r
 const effRun = await runAsync('steward-token-efficiency', {});
 const idBudget = saved()['steward-token-efficiency'];
 if (!idBudget || idBudget === id1) fail(`each steward needs its own thread: ${JSON.stringify(saved())}`);
-same(effRun.calls[0].opts.timeout, '30 minutes', 'steward-token-efficiency gets a 30-minute turn, not the 10-minute default');
+same(effRun.calls[0].opts.timeout, '30 minutes', 'steward-token-efficiency gets a 30-minute turn, not the default');
 same(saved()['steward-board-grooming'], id1, 'a second steward leaves the first one\'s thread alone');
 
 // the saved thread is gone: start a new one, save its id, keep going
@@ -92,7 +92,7 @@ same(savedRows('steward-board-grooming').map((r) => r.threadId), [id1, id2], 're
 const after = (await runAsync('steward-board-grooming', {}));
 same(after.calls[0].opts.thread, { threadId: id2 }, 'the run after recovery continues the new thread');
 
-// a turn failure (e.g. 10-minute timeout) on a live thread keeps the saved threadId and never spawns a second thread
+// a turn failure (e.g. a timeout) on a live thread keeps the saved threadId and never spawns a second thread
 script.fails = (n) => (n === 'run-steward' ? 'turn timed out after 10 minutes' : null);
 const timedOut = (await runAsync('steward-board-grooming', {}));
 script.fails = () => null;
@@ -120,7 +120,7 @@ same(leftovers, [], 'temp files left beside steward-threads.json');
 fs.writeFileSync(threadsFile, '{not json');
 const healed = (await runAsync('steward-board-grooming', {}));
 if (healed.calls[0].opts.thread !== undefined || !saved()['steward-board-grooming']) fail('a damaged steward-threads.json must lead to a new thread and a rewritten file');
-same(healed.calls[0].opts.timeout, '10 minutes', 'a steward with no timeout of its own keeps the 10-minute default');
+same(healed.calls[0].opts.timeout, '19 minutes', 'a steward with no timeout of its own keeps the default');
 
 // a damaged thread file is set aside, not dropped: one copy named by the hash of its bytes, the new thread saved to a clean file
 const threadsDir = path.dirname(threadsFile);
@@ -191,34 +191,21 @@ if (!corruptRows().slice(rowsBeforeWrite).some((r) => /could not write the threa
 same(logRows().filter((r) => r.outcome === 'thread-saved').length, savedRowsBeforeWrite, 'a save that failed writes no thread-saved row');
 clearAside();
 
-// a stored reply that is not HEALTHY/NONE is flagged
-script.reply = () => 'pod x is in CrashLoopBackOff';
-if ((await runAsync('steward-board-grooming', {})).result.outcome !== 'flagged') fail('a real finding was not flagged');
-script.reply = () => 'HEALTHY';
-if ((await runAsync('steward-board-grooming', {})).result.outcome !== 'healthy') fail('HEALTHY was flagged');
-// the exact token rule, through a real run: a wrapped bare token is healthy; words after it are a report, logged as a HEALTHY-prefixed flag
-script.reply = () => '**HEALTHY**';
-same((await runAsync('steward-board-grooming', {})).result.outcome, 'healthy', 'a wrapped HEALTHY is healthy');
-script.reply = () => 'HEALTHY but the PR queue is stuck';
-same((await runAsync('steward-board-grooming', {})).result.outcome, 'flagged', 'HEALTHY followed by a report is flagged');
-const prefixed = logRows().filter((r) => r.workflow === 'steward-board-grooming' && r.outcome === 'flagged').pop();
-same(prefixed.healthyPrefix, true, 'the flagged row says the reply began with HEALTHY (the false-flag measure)');
-script.reply = () => 'pod x is down';
-await runAsync('steward-board-grooming', {});
-same(logRows().filter((r) => r.workflow === 'steward-board-grooming' && r.outcome === 'flagged').pop().healthyPrefix, undefined, 'a real finding carries no healthyPrefix');
-script.reply = () => 'NOT HEALTHY';
-same((await runAsync('steward-board-grooming', {})).result.outcome, 'flagged', 'NOT HEALTHY is flagged');
 script.reply = () => 'HEALTHY';
 
 // the steward briefs: every steward that wakes a model says it is read-only and never tells the scout to run the retired coordinator or ledger commands
 const WEEKDAY = { 'steward-retro-intent-replay': 1 };
+const reads = [];
+const stewardCall = (r) => r.calls.find((c) => c.name.startsWith('run-steward'));   // not a look-back job's helper on a linked computer
 const origDay = Date.prototype.getDay;
 for (const st of names.filter((n) => n.startsWith('steward-') && n !== 'steward-retro-mistakes-report' && n !== 'steward-obligations')) {   // steward-obligations is pinned to omarchy and has its own scenario
   Date.prototype.getDay = () => (st in WEEKDAY ? WEEKDAY[st] : 3);
   try {
     const r = await runHome(st);
     if (r.calls.length === 0) fail(`${st} did not wake the model: ${JSON.stringify(r.result)}`);
-    const brief = r.calls.find((c) => c.name.startsWith('run-steward')).opts.brief;   // not the brief of a look-back job's helper on a linked computer
+    const { opts } = stewardCall(r);
+    const brief = opts.brief;
+    reads.push({ st, opts, thread: script.agentOutcomes['run-steward'].thread.threadId, at: registered.find((w) => w.name === st).opts.triggers[0].t });
     if (!/line 1 of your reply says in one plain sentence what you found, and line 2 what it needs from the Coordinator/.test(brief)) fail(`${st} must be told how a finding starts: ${brief}`);
     // The Monday intent replay publishes exactly one shartifacts page (legacy retro lead parity); every other steward is read-only.
     if (st === 'steward-retro-intent-replay') {
@@ -230,7 +217,7 @@ for (const st of names.filter((n) => n.startsWith('steward-') && n !== 'steward-
     for (const rule of [/read your earlier turns first and report only what changed/, /Give the source of every number/]) if (brief.startsWith('Seat: Scout') !== rule.test(brief)) fail(`${st}: the daily-read rule ${rule} belongs in scout briefs only: ${brief}`);
     // The two limit warnings report the burn-rate reading and nothing about cost; the daily one must say so when there is no reading.
     if (st.startsWith('steward-token-') && /spend|cost|cache|per seat|workstream/i.test(brief.replace(/^Seat: .*$/gm, '').split('Check output:')[0])) fail(`${st} must not ask for cost, spend, cache ratios or workstreams: ${brief}`);
-    if (st === 'steward-token-efficiency' && !(/reading is missing/.test(brief) && /Never reply HEALTHY then/.test(brief))) fail(`${st} must say plainly that the reading is missing, never HEALTHY: ${brief}`);
+    if (st === 'steward-token-efficiency' && !(/reading is missing/.test(brief) && /a `finding`, never `healthy`/.test(brief))) fail(`${st} must say plainly that the reading is missing, never HEALTHY: ${brief}`);
     if (st === 'steward-retro-intent-replay' && !(/do not run `review-intent` yourself/.test(brief) && /fresh Opus reviewer/.test(brief) && /merged head/.test(brief))) fail(`${st} must run a fresh Opus reviewer on the merged head, against the block it is given: ${brief}`);
     // the report line: the steward's own name, stage run-steward and its seat word (never the model label)
     const rep = brief.match(/agent-report '([^']*)' 'run-steward' (\w+) "one line"/);
@@ -240,6 +227,26 @@ for (const st of names.filter((n) => n.startsWith('steward-') && n !== 'steward-
     Date.prototype.getDay = origDay;
   }
 }
+// T3 waits for a result that a later turn submits only when it is asked for one (`returns`) and told how long to wait (`quiet`), and never past the time limit.
+if (reads.length < 6) fail(`too few stewards were read: ${reads.map((r) => r.st)}`);
+for (const { st, opts } of reads) checkResultOptions(st, opts);
+// The same on a thread that has earlier turns, where the brief also says to report only what changed. The log goes first, or the every-third-day read would be skipped.
+for (const { st } of reads) {
+  fs.rmSync(path.join(tmpState, 'agent-ops', 'workflows.jsonl'), { force: true });
+  Date.prototype.getDay = () => (st in WEEKDAY ? WEEKDAY[st] : 3);
+  try {
+    const { opts } = stewardCall(await runHome(st));
+    if (!opts.thread) fail(`${st}: the second read must continue its thread`);
+    checkResultOptions(`${st}, continued`, opts);
+  } finally {
+    Date.prototype.getDay = origDay;
+  }
+}
+// Two stewards on one thread: the earlier one's limit ends before the later one starts, or a result could go to the wrong run.
+const minutesOf = (t) => Number(t.slice(0, 2)) * 60 + Number(t.slice(3));
+const pairs = reads.flatMap((a) => reads.filter((b) => a.at && b.at && a.thread === b.thread && a.at < b.at).map((b) => [a, b]));
+if (!pairs.some(([a, b]) => a.st === 'steward-board-grooming' && b.st === 'steward-board-gaps')) fail(`the board stewards share a thread: ${JSON.stringify(pairs.map(([a, b]) => [a.st, b.st]))}`);
+for (const [a, b] of pairs) if (minutesOf(a.at) + spanMs(a.opts.timeout) / 60_000 >= minutesOf(b.at)) fail(`${a.st} (${a.at}, ${a.opts.timeout}) may still run when ${b.st} starts on the same thread at ${b.at}`);
 // the Monday retro: deterministically exercise both Monday (getDay=1) and non-Monday (getDay=2)
 const origGetDay = Date.prototype.getDay;
 try {
@@ -370,6 +377,7 @@ r = await runAsync(NAME, {});
 same(r.calls.map((c) => c.name), ['run-steward'], 'one audit turn, and no second turn: no model writes the report');
 const c = r.calls[0].opts;
 same([c.timeout, c.model], ['120 minutes', modelOf(seatModels.lead)], 'two hours on the lead seat model');
+checkResultOptions(NAME, c);
 if (!c.brief.startsWith(`Seat: Lead — ${seatModels.lead.label}\n`)) fail(`brief must open with the lead seat line: ${c.brief.slice(0, 80)}`);
 if (!c.brief.includes('OUT: /tmp/OUT-SENTINEL')) fail('the check text (it names the run folder) must reach the brief');
 if (/line 1 of your reply/.test(c.brief)) fail('its reply is not the report, so it is not told how a finding starts');
@@ -455,8 +463,8 @@ for (const [rows, want] of [[[ROW], ['flagged', 1, 1]], [[], ['healthy', 0, 0]]]
   same([r.result.outcome, sends().length, ackCalls().length], want, `a late settle, ${rows.length} rows`);
   if (rows.length && (!sends()[0].stdin.includes(ONE) || sends()[0].stdin.includes(PROGRESS))) fail(`the report is sent, not the progress note: ${sends()[0].stdin}`);
 }
-// no first reply counts as an all-clear: an audit that says HEALTHY, or says nothing, and never settles is incomplete; settled, the saved rows are what counts
-for (const first of ['HEALTHY', '']) {
+// what the audit submits decides nothing: HEALTHY, nothing or could-not-finish, an audit that never settles is incomplete; settled, the saved rows are what counts
+for (const first of ['HEALTHY', '', { status: 'could-not-finish', text: PROGRESS }]) {
   clearAll();
   setStanding(woke);
   setSettle('none');
@@ -853,7 +861,7 @@ same(Object.keys(t).sort(), ['steward-retro', 'steward-retro-lead'], 'daily retr
 day(1);
 const second = await runHome('steward-retro-intent-replay');
 Date.prototype.getDay = realGetDay;
-same(Object.keys(second.calls[0].opts).sort(), ['brief', 'thread', 'timeout'], 'a family member continues the shared thread');
+same(Object.keys(second.calls[0].opts).sort(), ['brief', 'quiet', 'returns', 'thread', 'timeout'], 'a family member continues the shared thread');
 await runAsync('steward-board-grooming', {});
 await runAsync('steward-board-gaps', {}); // shares the thread of steward-board-grooming
 await runAsync('steward-token-burn-rate', {});
@@ -995,6 +1003,79 @@ script.fails = () => null;
 same([r.result.outcome, sends().length, noticeRows()], ['failed', 0, [['notify-failed', 'failed', r.runId]]], 'a failed turn with no Coordinator thread');
 """ + WATCHDOG_END
 
+# A turn that ends while its script still runs, and what the run makes of the later turn. The times and the note are those of the steward-board-grooming run of 2026-12-23, whose note was asked about as if it
+# were the report. `process.argv[6]` is the case; each runs on a new thread and on a continued one.
+STEWARD_LATE_RESULT = r"""
+runScenario(async () => {
+const NOTE = 'Waiting for `plane_links.py` to finish checking completed Plane items against GitHub links.', REPORT = 'Two merged PRs have no review on record.';
+const BETTER = 'HEALTHY\n\nFrom the 16:00Z Dec 23 check output, `example-account` is no longer projected to run out before its reset:\n- **Changed since Dec 22:** the pace went down.';
+const at = (t) => Date.parse(`2026-12-23T${t}Z`);
+const note = { startedAt: at('15:00:00'), endedAt: at('15:02:54'), said: NOTE };
+const later = (submitted, extra = {}) => ({ startedAt: at('15:05:16'), endedAt: at('15:05:34'), said: 'Done.', submitted, ...extra });
+const cases = {
+  'later-all-clear': { turns: [note, later({ status: 'healthy', text: 'Nothing is open.' })], outcome: 'healthy', row: ['healthy', 'Nothing is open.'] },
+  'later-finding': { turns: [note, later({ status: 'finding', text: REPORT })], outcome: 'flagged', row: ['flagged', REPORT] },
+  'longest-gap': { turns: [note, later({ status: 'finding', text: REPORT }, { startedAt: note.endedAt + 644_000, endedAt: note.endedAt + 660_000 })], outcome: 'flagged', row: ['flagged', REPORT] },
+  'status-not-words': { turns: [{ ...note, submitted: { status: 'finding', text: 'HEALTHY but the queue is stuck' } }], outcome: 'flagged', row: ['flagged', 'HEALTHY but the queue is stuck'] },
+  'finding-without-words': { turns: [{ ...note, submitted: { status: 'finding', text: 'None.' } }], outcome: 'flagged', row: ['flagged', 'The steward says that it found something, and not what.\nIt needs you to find out why, '] },
+  // steward-token-efficiency, 2026-12-23 16:00Z: an all-clear that says what got better was asked about, for the words after HEALTHY (the account's name is made up)
+  'good-news': { name: 'steward-token-efficiency', turns: [{ ...note, said: BETTER, submitted: { status: 'healthy', text: BETTER } }], outcome: 'healthy', row: ['healthy', BETTER] },
+  'nothing-submitted': { turns: [note], outcome: 'failed', row: ['turn-failed', 'the agent did not return a result: its turn ended with none accepted'] },
+  'past-the-limit': { turns: [note, later({ status: 'finding', text: REPORT }, { endedAt: at('15:30:00') })], outcome: 'failed', row: ['turn-failed', "the agent's turn was stopped: it was not done after 19 minutes"] },
+  'could-not-finish': { turns: [note, later({ status: 'could-not-finish', text: 'Plane did not answer.' })], outcome: 'incomplete', row: ['incomplete', 'Plane did not answer.'] },
+};
+const want = cases[process.argv[6]];
+const NAME = want.name ?? 'steward-board-gaps';   // the every-third-day read shows whether a run counts as completed
+const COMPLETED = ['healthy', 'flagged'];
+const rows = () => logRows().filter((r) => r.workflow === NAME && r.action === 'scheduled-run' && !['thread-saved', 'precheck-unavailable'].includes(r.outcome));
+script.turns = () => want.turns;
+for (const thread of ['new', 'continued']) {
+  fs.rmSync(path.join(tmpState, 'agent-ops', 'workflows.jsonl'), { force: true });
+  asks.length = 0;
+  const sentBefore = sends().length;
+  const run = await runAsync(NAME, {});
+  const messages = sends().slice(sentBefore).map((m) => m.stdin);
+  same([asks.length, messages.length], [0, want.outcome === 'healthy' ? 0 : 1], `${thread}: no question, and one message unless all is clear`);
+  if (want.outcome === 'flagged' && !messages[0].startsWith(want.row[1])) fail(`${thread}: the message starts with the finding: ${messages[0]}`);
+  same(Boolean(run.calls[0].opts.thread), thread === 'continued', `${thread}: the thread`);
+  same(run.result.outcome, want.outcome, `${thread}: the outcome`);
+  same(rows().map((r) => r.outcome), [want.row[0]], `${thread}: one row for the read`);
+  if (!rows()[0].detail.startsWith(want.row[1])) fail(`${thread}: the row holds ${JSON.stringify(rows()[0].detail)}, not ${JSON.stringify(want.row[1])}`);
+  if (JSON.stringify([logRows(), run.result, messages]).includes('Waiting for')) fail(`${thread}: the note reached the log or a message`);
+  // a run that did not finish does not count as done: the every-third-day read tries again the next day
+  if (!want.name) same((await runAsync(NAME, {})).result.outcome === 'skipped-interval', COMPLETED.includes(want.outcome), `${thread}: does it count as a completed run`);
+}
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+# The recorded run of 2026-12-24 (fixtures/steward-late-result.json: the real model on a real T3) played again through this code. The stand-in's rule for later turns gives what T3 gave, and the run writes the rows and
+# returns the result that were recorded. `process.argv[6]` is the fixture.
+STEWARD_RECORDED = r"""
+runScenario(async () => {
+const recorded = JSON.parse(fs.readFileSync(process.argv[6], 'utf8'));
+const inTurn = (t, when) => Date.parse(when) >= Date.parse(t.startedAt) && Date.parse(when) <= Date.parse(t.endedAt);
+delete process.env.AGENT_COORDINATOR_THREAD_ID;   // the private T3 had none
+setCheck('burn-check.ts', { wake: true, text: 'The reading is not ready yet.' });
+for (const c of recorded.cases) {
+  const { value, submittedAt } = c.turns[0].output;
+  const turns = c.turns.map((t) => ({ startedAt: Date.parse(t.startedAt), endedAt: Date.parse(t.endedAt), said: t.said, ...(inTurn(t, submittedAt) ? { submitted: value } : {}) }));
+  same([turns.map((t) => 'submitted' in t), inTurn(c.turns[0], c.job.start), turns[0].endedAt < Date.parse(c.job.end)], [[false, true], true, true], `${c.case}: the first turn ended while its job ran, and the later one submitted`);
+  same(settleTurns(turns, { returns: true, quiet: recorded.quiet, timeout: recorded.timeout }), { value: c.result }, `${c.case}: the stand-in gives what T3 gave`);
+  if (c.workflow === 'probe') continue;
+  script.turns = () => turns;
+  fs.rmSync(path.join(tmpState, 'agent-ops', 'workflows.jsonl'), { force: true });
+  const run = await runAsync(c.workflow, {});
+  same(Boolean(run.calls[0].opts.thread), c.thread === 'continued', `${c.case}: the thread`);
+  const rows = logRows().filter((r) => r.workflow === c.workflow);
+  same(rows.map((r, i) => Object.fromEntries(Object.keys(c.rows[i] ?? { outcome: 1, detail: 1 }).map((k) => [k, r[k]]))), c.rows, `${c.case}: the rows`);
+  same([run.result, asks.length, sends().length], [c.runResult, c.questions, 0], `${c.case}: the result, no question, nothing sent`);
+}
+console.log(JSON.stringify({ ok: true, cases: recorded.cases.length }));
+});
+"""
+
+
 # S1 (D1): a steward's thread id is saved as soon as the thread exists, even when its first turn fails. One scenario per case, so each case fails alone; `process.argv[6]` names the case.
 STEWARD_FIRST_TURN = r"""
 runScenario(async () => {
@@ -1023,7 +1104,7 @@ const cases = {
     same(failedNotices(before).length, 1, 'one failure notice for the run');
     const run2 = await runAsync(K, {});
     same(run2.calls.map((c) => c.name), ['run-steward'], 'the next run asks the saved thread');
-    same(Object.keys(run2.calls[0].opts).sort(), ['brief', 'thread', 'timeout'], 'the next run continues the thread (thread only)');
+    same(Object.keys(run2.calls[0].opts).sort(), ['brief', 'quiet', 'returns', 'thread', 'timeout'], 'the next run continues the thread (thread only)');
     same(run2.calls[0].opts.thread, { threadId: id }, 'the next run continues the thread the failed turn left');
     same(saved()[K], id, 'the saved id is unchanged');
     same(rowsOf('thread-saved', K).length, 1, 'continuing logs no second thread-saved row');
@@ -1345,6 +1426,31 @@ class T3WorkflowsTests(unittest.TestCase):
         self.assertTrue(plane_sync_gate.is_enabled(text, "omarchy"))
         self.assertTrue(plane_sync_gate.is_enabled(text, "OMARCHY"))
         self.assertFalse(plane_sync_gate.is_enabled(text, "agent-host"))
+
+    def late_result(self, *cases):
+        for case in cases:
+            with self.subTest(case=case):
+                run_harness("steward-late-result", STEWARD_LATE_RESULT, extra=(case,))
+
+    def test_a_note_that_a_script_still_runs_is_not_the_report_the_later_turn_is(self):
+        self.late_result("later-all-clear", "later-finding", "longest-gap")
+
+    def test_the_recorded_run_of_the_real_model_gives_the_later_turns_result_again(self):
+        fixture = REPO / "tests/t3-workflows/fixtures/steward-late-result.json"
+        self.assertEqual(run_harness("steward-recorded", STEWARD_RECORDED, extra=(str(fixture),))["cases"], 4)
+
+    def test_the_status_decides_and_a_finding_is_one_message(self):
+        self.late_result("status-not-words", "finding-without-words")
+
+    def test_an_all_clear_that_says_what_got_better_tells_nobody(self):
+        self.late_result("good-news")
+
+    def test_a_read_with_no_result_by_the_limit_is_a_failed_turn_and_no_finding(self):
+        self.late_result("nothing-submitted", "past-the-limit")
+
+    def test_a_read_that_could_not_finish_is_incomplete_and_no_finding(self):
+        self.late_result("could-not-finish")
+
 
     def test_a_finding_is_one_whole_message_with_no_question_and_a_lost_one_is_reported(self):
         run_harness("steward-finding", STEWARD_FINDING)

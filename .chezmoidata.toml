@@ -22,24 +22,6 @@ enabled = true
 version = "1.64.1"
 build = "1248"
 
-# The T3 release that container mode (the agent host pods) installs: `05_container_tools.sh` passes it to install_t3.sh, which reinstalls when
-# `t3 --version` differs. T3 refuses a link between two T3s whose versions differ, so keep it equal to the T3 on the machine that links to the pods
-# (omarchy's `t3 --version`) and to the pin in the budget-steward Dockerfile. sha256: the linux lines of
-# https://github.com/pingdotgg/t3code/releases/download/v<version>/SHA256SUMS. Changing any value reruns script 05 on the next pod start; a wrong
-# sha256 fails that apply, and the pod does not start. Host installs (script 74) ignore this table.
-# A pod whose local chezmoi data sets `container.t3Next: true` installs [t3PinNext] instead, so one pod can move to a new build ahead of the others;
-# it holds the build such a pod moves to, and a test in tests/t3-pin-check fails when [t3PinNext] is older than [t3Pin].
-[t3Pin]
-version = "0.1.17-nightly.20261215.6288"
-sha256X64 = "c9ff6276d3c63f1d46afe30ac00fc054976e2b086d24d795a6c0e752547edd59"
-sha256Arm64 = "d08178ba504f2dff4913c44d4ceb925a6971e2562157a02f254ab0dc0becaaf2"
-
-# Equal to [t3Pin] until a newer build is wanted ahead of it (the test allows equal, not older).
-[t3PinNext]
-version = "0.1.17-nightly.20261215.6288"
-sha256X64 = "c9ff6276d3c63f1d46afe30ac00fc054976e2b086d24d795a6c0e752547edd59"
-sha256Arm64 = "d08178ba504f2dff4913c44d4ceb925a6971e2562157a02f254ab0dc0becaaf2"
-
 # The Coordinator thread the stewards on the agent host pod notify. `run_onchange_after_95_agent_host_coordinator_thread_id.sh.tmpl` writes it to
 # ~/.local/state/agent-ops/coordinator-thread-id, which `workflow_clients/ask-owner.ts` (`readThreadId`) reads, so a steward ask there reaches this thread
 # instead of ending `NOT NOTIFIED`. Only container mode with STEWARD_HOSTNAME=agent-host runs it (docs/container-mode.md). A replaced Coordinator thread is a one-line
@@ -117,3 +99,8 @@ files = [
   { path = ".config/systemd/user/check-files.service", profile = "personal" },
   { path = ".config/systemd/user/check-files.timer", profile = "personal" },
 ]
+
+# kgate takes any repository on the personal profile: one without kgate.toml gets a standard set-up, and one that is not under our own accounts runs with the internet only
+# (docs/kgate.md, "Any repository"). Way back: false, then apply. kgate then refuses a repository without kgate.toml, as before.
+[kgate]
+anyRepository = true

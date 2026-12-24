@@ -89,6 +89,11 @@ PERSONAL_ESCALATION = (
     '"Questions waiting on you", or "what\'s open?" in Main) and keeps FYIs in its own thread. It does not use a question tool, '
     "because that tool holds its pane. A worker still goes to its lead."
 )
+# Personal only: a sender that sees T3's error for a differing version must not send twice, because the other machine has already done the call.
+SENT_ALREADY = (
+    "A message to a thread on another machine that ends with \"The linked environment's answer did not match this version\" has arrived there: "
+    "look at that thread, and do not send it again."
+)
 # Personal only. profile-personal.md keeps one pointer to the on-demand skill canonical/skills/main-inbox/SKILL.md, which holds the Main inbox
 # rules. The commands are the contract: a phone has no Workflows page.
 MAIN_INBOX_HEADING = "## Main: what's open and what happened"
@@ -248,6 +253,7 @@ class InstructionProfileTests(unittest.TestCase):
                 with self.subTest(harness=name, profile=profile):
                     text = render(template, profile)
                     self.assertEqual(text.count(PERSONAL_ESCALATION), int(profile == "personal"))
+                    self.assertEqual(text.count(SENT_ALREADY), int(profile == "personal"))
                     self.assertEqual(text.count(PERSONAL_ESCALATION_HEADING), int(profile == "personal"))
                     self.assertEqual(text.count(MAIN_INBOX_HEADING), int(profile == "personal"))
                     for token in MAIN_INBOX_TOKENS:
