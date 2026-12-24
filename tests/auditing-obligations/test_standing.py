@@ -381,6 +381,16 @@ class T(unittest.TestCase):
         _, _, new = w.cycle(2 / 3, new=[("two", None)], chat=False)
         self.assertEqual([(r["id"], r["target"]) for r in new], [("F20300103-2", "two")])
 
+    def test_an_id_seen_only_in_the_open_list_is_not_given_again_either(self):
+        w = self.w
+        w.watchdog_row("2030-01-02T00:00:00.000Z", "t-lead")
+        self.assertEqual(w.cycle(0, new=[("one", None)])[2], [])   # held: in the list, in no message
+        w.msg(iso(N0 + DAY / 3 - DAY - datetime.timedelta(hours=1)))
+        w.cycle(1 / 3, verdicts={"one": "DONE"}, chat=False)
+        w.msg(iso(N0 + 2 * DAY / 3 - DAY - datetime.timedelta(hours=1)))
+        w.cycle(2 / 3, new=[("two", None)], chat=False)
+        self.assertEqual([(r["id"], r["target"]) for r in w.ledger()], [("F20300103-2", "two")])
+
     # ---- settle refuses ----
     def test_settle_refuses_a_register_that_leaves_out_a_carried_finding_and_changes_nothing(self):
         w = self.w
