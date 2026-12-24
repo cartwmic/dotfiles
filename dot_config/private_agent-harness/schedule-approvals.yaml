@@ -199,12 +199,20 @@ schedules:
     notes: "Watch CronJob in namespace seedbox-watch (cartwmic-homelab-v2 k8s/seedbox-watch): Syncthing link down over 1h, folder errors and missing .stfolder on both sides, completed downloads unimported over 7 days; posts to Alertmanager. One step changes something: an e-book that Readarr imported in the last 48 hours under another title than the one asked for is moved to the asked title, through Readarr, when the title is clear, and a book which that import had replaced is put back from the recycle folder; it deletes nothing (approved by Michael on 2026-12-24). No model call."
   homelab-steward-nightly-updates:
     kind: t3-task
-    schedule: "Mondays to Saturdays 00:45 (America/Los_Angeles)"
+    schedule: "daily 03:30 (America/Los_Angeles)"
     enabled: true
     hosts: [homelab-steward]
-    approved_by: "michael (2026-12-24: 'every night a few at a time is fine')"
+    approved_by: "michael (2026-12-24: 'every night a few at a time is fine'; the hour: 'every day', 'all updates should happen at 3 a.m.')"
     approved_at: "2026-12-24"
     notes: "Nightly app updates, a scheduled task in the homelab-steward pod's own T3 (a model runs): at most two home apps a night, a fresh backup first, tried like a person would, back to the old state when a check fails. Way back: disable the task in that T3, or run scripts/homelab-steward/watch-only.sh in cartwmic-homelab-v2. Source: docs/app-updates.md there."
+  homelab-steward-weekly-alert-review:
+    kind: t3-task
+    schedule: "Mondays 07:00 (America/Los_Angeles)"
+    enabled: true
+    hosts: [homelab-steward]
+    approved_by: "michael (ask 1204: 'the steward weekly review and digest are approved at their current times')"
+    approved_at: "2026-11-16"
+    notes: "Weekly alert review, a scheduled task in the homelab-steward pod's own T3 (a model runs): what runs in the cluster against the alert rules, the week's noisy alerts, the steward's own repairs; one page and a summary in its thread. Way back: disable the task in that T3. Source: k8s/homelab-steward/brief.md in cartwmic-homelab-v2."
   budget-steward-daily-pass:
     kind: t3-task
     schedule: "daily 06:00 (America/Los_Angeles)"
