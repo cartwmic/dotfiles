@@ -260,10 +260,13 @@ class Broken(Gate):
                     self.assertIn(reason, refusal)
                 for tool, args in NO_TEXT:
                     self.assertEqual(set(self.call(harness, tool, args, **env)), {None})
-        # A message to a thread that only talks about such a tool.
-        for call in (("mcp_t3-code_t3_thread_send", {"message": "Use pull_request_create with the existing body"}),
-                     ("mcp_t3-code_tool_call", {"name": "t3_thread_send", "arguments": json.dumps({"message": "Use pull_request_create with the existing body"})})):
-            self.assertIsNone(self.run_hook("antigravity", *call, **env))
+        # A message or a brief that only talks about such a tool, also with a title of its own.
+        talk = "Use pull_request_create with the existing body"
+        quoted = 'Use pull_request_create with {"body": "Ready for review"} and the "title" field'
+        for tool, args in (("t3_thread_send", {"message": talk}), ("t3_thread_send", {"message": quoted}), ("t3_thread_launch", {"title": "Open it", "message": talk})):
+            for name, tool_input in shell_names("antigravity", tool, args):
+                with self.subTest(harness="antigravity", name=name, tool=tool, tool_input=tool_input):
+                    self.assertIsNone(self.run_hook("antigravity", name, tool_input, **env))
 
     def test_a_missing_checker(self):
         self.checker.unlink()
