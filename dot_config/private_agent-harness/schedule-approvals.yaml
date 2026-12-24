@@ -159,7 +159,7 @@ schedules:
     notes: "Ten-minute look at the files of the safety checks (check-files.timer; hooks/check_files_watch.py; no model call). `enabled: false` stops the timer at the next apply."
   t3-nightly:
     kind: systemd-user-timer
-    schedule: "daily 13:30 UTC"
+    schedule: "daily 03:05 (America/Los_Angeles)"
     enabled: true
     hosts: [omarchy]
     approved_by: michael

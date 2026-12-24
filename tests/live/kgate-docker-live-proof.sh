@@ -18,10 +18,10 @@
 #      (c2) the sidecar cannot start (the docker:29.9.3-cli image in its place): exit 69, the sidecar named, a log tail from the sidecar, CMD not run.
 #           Control: the real dind image runs CMD and exits 0. Needs the P2 client: on an older client the service is refused before any pod exists.
 #      (d) after pass, fail, cancel and eviction the job's pod and Secrets are gone; the scoped quota reads back 0 only after ALL jobs have ended.
-#      (e) three Docker jobs whose requests exceed the scoped quota: the third queues, refused by the scoped quota (`queued: waiting for quota: exceeded quota:
+#      (e) the scoped quota takes one Docker job at a time: while one runs, the second queues, refused by the scoped quota (`queued: waiting for quota: exceeded quota:
 #          kgate-docker`; a refusal by the general quota proves nothing, so that attempt is cancelled and retried); an ordinary job submitted after it starts
-#          without being queued behind that third job (it may still wait for other work); a fourth Docker job waits behind the third. After the first two are
-#          cancelled (exit 143) the third and fourth run and end 0. The scoped quota's `used` is exactly the Docker job's CPU while an ordinary job runs beside it.
+#          without being queued behind that second job (it may still wait for other work); a third Docker job waits behind the second. After the first is
+#          cancelled (exit 143) the second and third run and end 0. The scoped quota's `used` is exactly the Docker job's CPU while an ordinary job runs beside it.
 #      (f) the pod spec of a running Docker job: only the sidecar is privileged; it has no hostPath and no docker.sock; the job container has /cache
 #          and is not privileged.
 #   Note (n7): while (e) runs, some ordinary kgate jobs on this cluster may wait for namespace quota. The cluster is shared, so (f) and (e) wait for room on
@@ -424,75 +424,65 @@ fi
 
 # ---- (e) the queue rule ------------------------------------------------------------------------------------------------------------------------
 echo "=== (e) quota wait and the queue rule"
-hard=$(kc get resourcequota kgate-docker -o json 2>/dev/null | pyj 'import json,sys; h=json.load(sys.stdin)["status"]["hard"]; print(h.get("requests.cpu") or h.get("cpu") or "")')
-case $hard in ''|*[!0-9]*) bad "(e) cannot read the quota's CPU limit ('$hard'): size the jobs by hand"; hard="";; esac
-if [ -n "$hard" ]; then
-  # sizes sound under the slot rounding: the pod asks for a whole number of 4-CPU slots (sidecar cpu + job cpu, rounded up as one), so choose that
-  # total P with 2P <= hard < 3P. job cpu = 1, so the sidecar gets P-1 and the total is exactly P.
-  P=4
-  while [ $((3 * P)) -le "$hard" ]; do P=$((P + 4)); done
-  if [ $((2 * P)) -gt "$hard" ]; then
-    bad "(e) the quota's CPU ($hard) cannot hold two pods of whole slots with a third refused; size the proof by hand"
-  else
-    side=$((P - 1))
-    # small disk, to be kind to the nodes' root disks (the quota counts pods, CPU and memory, not disk)
-    repoE=$(docker_profile "" "" "" 'ephemeral_storage = "2Gi"
-ephemeral_storage_limit = "4Gi"' | sed "s/^cpu    = 3/cpu    = $side/" | mkrepo E)
-    echo "    quota requests.cpu $hard; each Docker job asks $P cpu (job 1 + sidecar $side)"
-    # The third job must be refused by the SCOPED quota: a refusal by the general kgate-cpu quota (other work fills it) says nothing about the scoped one, and
-    # the queue rule cannot be seen then. The cluster is shared, so this is careful with it:
-    #  - an attempt starts only when the general quota has room for all three Docker jobs (3P CPU) and the scoped quota is idle;
-    #  - at most one attempt every KGATE_PROOF_E_GAP seconds (default 1800);
-    #  - the first two jobs hold their pods for five minutes at most, and are cancelled as soon as the checks that need them are done, or when the third
-    #    job was not refused by the scoped quota, and by the script's trap on any way out.
-    scoped=no; try=0; last=0
-    while [ "$try" -lt "${KGATE_PROOF_E_TRIES:-3}" ]; do
-      wait_for=$((last + ${KGATE_PROOF_E_GAP:-1800} - $(date +%s)))
-      [ "$wait_for" -gt 0 ] && nap "$wait_for"
-      quiet 0 $((GENERAL_CPU - 3 * P)) || break
-      try=$((try + 1)); last=$(date +%s)
-      start e1 "$repoE" --wait 3600 -- sh ./sleep.sh 300
-      start e2 "$repoE" --wait 3600 -- sh ./sleep.sh 300
-      if ! { wait_running e1 3700 && wait_running e2 3700; }; then
-        echo "    attempt $try: the first two Docker jobs did not start (cluster busy)"
-      else
-        start e3 "$repoE" --wait 900 -- sh ./ran.sh
-        n=0; until grep -q 'queued: waiting for quota' "$work/e3.out" 2>/dev/null || running e3 || [ -f "$work/e3.rc" ] || [ "$n" -ge 120 ]; do nap 2; n=$((n + 2)); done
-        if grep -q 'queued: waiting for quota: exceeded quota: kgate-docker' "$work/e3.out"; then scoped=yes; break; fi
-        echo "    attempt $try: the third Docker job was not refused by the scoped quota ($(grep -m1 'queued: waiting for quota' "$work/e3.out" | cut -c1-140))"
-      fi
-      for j in e3 e1 e2; do [ -f "$work/$j.out" ] && { kgate cancel "$(jobid $j)" >/dev/null 2>&1; wait_job "$j"; all_ids="$all_ids $(jobid $j)"; }; done
-      rm -f "$work"/e[123].out "$work"/e[123].rc
-    done
-    if [ "$scoped" = yes ]; then ok "(e) the third Docker job queued on the scoped quota: $(grep -m1 'queued: waiting for quota' "$work/e3.out" | cut -c1-160)"; else bad "(e) the third Docker job was never refused by the kgate-docker quota in $try attempts (the cluster was too busy; run it when it is quiet)"; fi
-    if [ "$scoped" = yes ]; then
-    # an ordinary job submitted after it: starts at once, no 'behind' line, and it ends while e3 is still waiting
-    start eN "$repoN" --wait 900 -- sh ./sleep.sh 5
-    wait_running eN 150 || { bad "(e) the ordinary job did not start within 150 s (see $work/eN.out)"; kgate cancel "$(jobid eN)" >/dev/null 2>&1; }
-    if running e3; then e3_waiting=no; else e3_waiting=yes; fi   # read when the ordinary job starts: it must not have had to wait for the third Docker job
-    # a fourth Docker job submitted after the third waits behind it
-    start e4 "$repoE" --wait 900 -- sh ./ran.sh
-    n=0; until grep -q "queued: behind $(jobid e3)" "$work/e4.out" 2>/dev/null || [ "$n" -ge 60 ]; do nap 2; n=$((n + 2)); done
-    if grep -q "queued: behind $(jobid e3)" "$work/e4.out"; then ok "(e) the fourth Docker job waits behind the third: $(grep -m1 "queued: behind $(jobid e3)" "$work/e4.out" | cut -c1-160)"; else bad "(e) the fourth Docker job did not queue behind the third"; fi
-    wait_job eN
-    rcN=$(rc_of eN)
-    if [ "$rcN" = 0 ] && ! grep -q "queued: behind $(jobid e3)" "$work/eN.out" && [ "$e3_waiting" = yes ]; then ok "(e) the ordinary job ran while the third Docker job waited, and was not queued behind it"; else bad "(e) ordinary job: exit $rcN, behind-line '$(grep "queued: behind $(jobid e3)" "$work/eN.out" | head -1)', third Docker job still waiting when it started: $e3_waiting (see $work/eN.out)"; fi
-    # the first two end (cancelled), which frees the scoped quota: the queued jobs then run, in order, and end 0
-    kgate cancel "$(jobid e1)" >/dev/null 2>&1
-    kgate cancel "$(jobid e2)" >/dev/null 2>&1
-    for j in e1 e2; do
-      wait_job "$j"
-      if [ "$(rc_of "$j")" = 143 ]; then ok "(e) $j cancelled: exit 143"; else bad "(e) $j exit $(rc_of "$j"), want 143"; fi
-      all_ids="$all_ids $(jobid $j)"
-    done
-    for j in e3 e4; do
-      wait_job "$j"
-      rcj=$(rc_of "$j")
-      if [ "$rcj" = 0 ]; then ok "(e) $j ended 0 (a queued job runs, it does not fail)"; else bad "(e) $j exit $rcj"; fi
-      all_ids="$all_ids $(jobid $j)"
-    done
-    all_ids="$all_ids $(jobid eN)"
+pods=$(kc get resourcequota kgate-docker -o json 2>/dev/null | pyj 'import json,sys; print(json.load(sys.stdin)["status"]["hard"].get("pods") or "")')
+if [ "$pods" != 1 ]; then
+  bad "(e) the scoped quota takes '$pods' Docker jobs at once, and this part is written for one"
+else
+  # small disk, to be kind to the nodes' root disks (the quota counts pods, CPU and memory, not disk)
+  repoE=$(docker_profile "" "" "" 'ephemeral_storage = "2Gi"
+ephemeral_storage_limit = "4Gi"' | mkrepo E)
+  echo "    the scoped quota takes one Docker job; each asks 4 cpu (job 1 + sidecar 3)"
+  # The second job must be refused by the SCOPED quota: a refusal by the general kgate-cpu quota (other work fills it) says nothing about the scoped one, and
+  # the queue rule cannot be seen then. The cluster is shared, so this is careful with it:
+  #  - an attempt starts only when the general quota has room for a Docker job, the ordinary one and one more (12 CPU) and the scoped quota is idle;
+  #  - at most one attempt every KGATE_PROOF_E_GAP seconds (default 1800);
+  #  - the first job holds its pod for five minutes at most, and is cancelled as soon as the checks that need it are done, or when the second
+  #    job was not refused by the scoped quota, and by the script's trap on any way out.
+  scoped=no; try=0; last=0
+  while [ "$try" -lt "${KGATE_PROOF_E_TRIES:-3}" ]; do
+    wait_for=$((last + ${KGATE_PROOF_E_GAP:-1800} - $(date +%s)))
+    [ "$wait_for" -gt 0 ] && nap "$wait_for"
+    quiet 0 $((GENERAL_CPU - 12)) || break
+    try=$((try + 1)); last=$(date +%s)
+    start e1 "$repoE" --wait 3600 -- sh ./sleep.sh 300
+    if ! wait_running e1 3700; then
+      echo "    attempt $try: the first Docker job did not start (cluster busy)"
+    else
+      start e2 "$repoE" --wait 900 -- sh ./ran.sh
+      n=0; until grep -q 'queued: waiting for quota' "$work/e2.out" 2>/dev/null || running e2 || [ -f "$work/e2.rc" ] || [ "$n" -ge 120 ]; do nap 2; n=$((n + 2)); done
+      if grep -q 'queued: waiting for quota: exceeded quota: kgate-docker' "$work/e2.out"; then scoped=yes; break; fi
+      echo "    attempt $try: the second Docker job was not refused by the scoped quota ($(grep -m1 'queued: waiting for quota' "$work/e2.out" | cut -c1-140))"
     fi
+    for j in e2 e1; do [ -f "$work/$j.out" ] && { kgate cancel "$(jobid $j)" >/dev/null 2>&1; wait_job "$j"; all_ids="$all_ids $(jobid $j)"; }; done
+    rm -f "$work"/e[12].out "$work"/e[12].rc
+  done
+  if [ "$scoped" = yes ]; then ok "(e) the second Docker job queued on the scoped quota: $(grep -m1 'queued: waiting for quota' "$work/e2.out" | cut -c1-160)"; else bad "(e) the second Docker job was never refused by the kgate-docker quota in $try attempts (the cluster was too busy; run it when it is quiet)"; fi
+  if [ "$scoped" = yes ]; then
+  # an ordinary job submitted after it: starts at once, no 'behind' line, and it ends while e2 is still waiting
+  start eN "$repoN" --wait 900 -- sh ./sleep.sh 5
+  wait_running eN 150 || { bad "(e) the ordinary job did not start within 150 s (see $work/eN.out)"; kgate cancel "$(jobid eN)" >/dev/null 2>&1; }
+  if running e2; then e2_waiting=no; else e2_waiting=yes; fi   # read when the ordinary job starts: it must not have had to wait for the second Docker job
+  # a third Docker job submitted after the second waits behind it
+  start e3 "$repoE" --wait 900 -- sh ./ran.sh
+  n=0; until grep -q "queued: behind $(jobid e2)" "$work/e3.out" 2>/dev/null || [ "$n" -ge 60 ]; do nap 2; n=$((n + 2)); done
+  if grep -q "queued: behind $(jobid e2)" "$work/e3.out"; then ok "(e) the third Docker job waits behind the second: $(grep -m1 "queued: behind $(jobid e2)" "$work/e3.out" | cut -c1-160)"; else bad "(e) the third Docker job did not queue behind the second"; fi
+  wait_job eN
+  rcN=$(rc_of eN)
+  if [ "$rcN" = 0 ] && ! grep -q "queued: behind $(jobid e2)" "$work/eN.out" && [ "$e2_waiting" = yes ]; then ok "(e) the ordinary job ran while the second Docker job waited, and was not queued behind it"; else bad "(e) ordinary job: exit $rcN, behind-line '$(grep "queued: behind $(jobid e2)" "$work/eN.out" | head -1)', second Docker job still waiting when it started: $e2_waiting (see $work/eN.out)"; fi
+  # the first ends (cancelled), which frees the scoped quota: the queued jobs then run, in order, and end 0
+  kgate cancel "$(jobid e1)" >/dev/null 2>&1
+  for j in e1; do
+    wait_job "$j"
+    if [ "$(rc_of "$j")" = 143 ]; then ok "(e) $j cancelled: exit 143"; else bad "(e) $j exit $(rc_of "$j"), want 143"; fi
+    all_ids="$all_ids $(jobid $j)"
+  done
+  for j in e2 e3; do
+    wait_job "$j"
+    rcj=$(rc_of "$j")
+    if [ "$rcj" = 0 ]; then ok "(e) $j ended 0 (a queued job runs, it does not fail)"; else bad "(e) $j exit $rcj"; fi
+    all_ids="$all_ids $(jobid $j)"
+  done
+  all_ids="$all_ids $(jobid eN)"
   fi
 fi
 

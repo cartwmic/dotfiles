@@ -37,7 +37,7 @@
     },
     {
       "name": "email address or secret reference",
-      "pattern": "\\bop://[A-Za-z0-9_-]+/\\S|\\b(?!git@){{ if eq .profile "personal" }}(?!(?<=^co-authored-by: codex <)noreply@openai\\.com>\\s*$){{ end }}[\\w.+-]+@(?!address\\b|example\\.|users\\.noreply\\.github\\.com\\b|anthropic\\.com\\b)[\\w-]+\\.[\\w.-]+\\b"
+      "pattern": "\\bop://[A-Za-z0-9_-]+/\\S|\\b(?!git@){{ if eq .profile "personal" }}(?!(?<=^co-authored-by: codex <)noreply@openai\\.com>\\s*$){{ end }}[\\w.+-]+@{{ if eq .profile "personal" }}(?!\\d+(?:\\.\\d+){1,2}(?!\\.?(?:[\\w-]|[^\\x00-\\x7f]))){{ end }}(?!address\\b|example\\.|users\\.noreply\\.github\\.com\\b|anthropic\\.com\\b)[\\w-]+\\.[\\w.-]+\\b"
     }{{ if eq .profile "personal" }},
     {
       "name": "key or token",
