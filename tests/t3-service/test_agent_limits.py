@@ -557,28 +557,10 @@ class Command(Scratch):
         self.assertEqual([rows[2][k]["memory"] for k in ("live", "saved", "at_reload")], ["11G", "11G", "13G"])
 
 
-def place_for_attributes():
-    """The temporary folder, or /out where that takes no user attributes: in a kgate container only /out is on a disk that does. Fails when neither does."""
-    refused = []
-    for place in (tempfile.gettempdir(), "/out"):
-        try:
-            with tempfile.TemporaryDirectory(dir=place) as folder:
-                os.setxattr(folder, "user.oomd_avoid", b"1")
-            return place
-        except OSError as error:
-            refused.append("%s: %s" % (place, error.strerror))
-    raise AssertionError("no place here takes user attributes, so nothing can be checked: " + "; ".join(refused))
-
-
 @unittest.skipUnless(hasattr(os, "setxattr"), "the mark is a Linux file attribute")
 class Mark(Scratch):
     """`agent-limits mark` on scratch folders that stand for the groups; the attribute is a real one."""
     T3, CODEX, CLAUDE = "t3code.service", "t3code-codex-1a2b3c4d.scope", "t3code-claude-1a2b3c4d.scope"
-
-    @classmethod
-    def setUpClass(cls):
-        super().setUpClass()
-        cls.place = place_for_attributes()
 
     def setUp(self):
         super().setUp()
@@ -586,7 +568,8 @@ class Mark(Scratch):
         (root / "bin/systemctl").write_text(MARK_SYSTEMCTL)
         self.units = {}
         self.env["UNITS"] = str(root / "units")
-        groups = tempfile.TemporaryDirectory(dir=self.place)
+        # In a kgate container only the folder for results is on a disk, and only a disk takes user attributes there.
+        groups = tempfile.TemporaryDirectory(dir=os.environ.get("KGATE_OUT"))
         self.addCleanup(groups.cleanup)
         self.groups = Path(groups.name)
         for unit in (self.T3, self.CODEX, self.CLAUDE, "app-t3code.slice"):
