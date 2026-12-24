@@ -7,13 +7,15 @@ import unittest
 from pathlib import Path
 
 from test_chromium_policy import STUB_ID, STUB_SUDO, STUB_UNAME
-from test_render import ROOT, chezmoi
+from test_render import LINUX, ROOT, chezmoi
 
 COMMAND = ROOT / "dot_local/bin/executable_browser-1password"
+REFUSE = ROOT / "dot_local/bin/executable_agent-refuse"
 SOURCE = ROOT / "dot_local/share/chromium-policies/1password-extension.json"
 SCRIPT = ROOT / "run_onchange_after_96_chromium_1password_linux.sh.tmpl"
 
 
+@unittest.skipUnless(LINUX, "browser-1password is only on omarchy, a Linux computer")
 class Browser1Password(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -24,8 +26,9 @@ class Browser1Password(unittest.TestCase):
             folder.mkdir(parents=True)
         (self.home / ".local/share/chromium-policies/1password-extension.json").write_bytes(SOURCE.read_bytes())
         self.command = self.home / ".local/bin/browser-1password"
-        self.command.write_bytes(COMMAND.read_bytes())
-        self.command.chmod(0o755)
+        for source, installed in ((COMMAND, self.command), (REFUSE, self.command.with_name("agent-refuse"))):
+            installed.write_bytes(source.read_bytes())
+            installed.chmod(0o755)
         for name, body in (("uname", STUB_UNAME), ("id", STUB_ID), ("sudo", STUB_SUDO)):
             (stubs / name).write_text(body)
             (stubs / name).chmod(0o755)
