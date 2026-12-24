@@ -1104,10 +1104,12 @@ class Installation(unittest.TestCase):
         source = self.private_source("skill-header")
         path = source / hp.SOURCE / "canonical/skills/hill-climb/SKILL.md"
         text = path.read_text()
-        path.write_text(re.sub(r"(?m)^description: .*$", "description: Use this: now", text, count=1))
-        fixture = self.scratch_home(source=source)
-        fixture.install("skills")
-        self.assertEqual([(f["kind"], f["item"]) for f in self.check_live(fixture, 1)["failures"]], [("skill-file", "hill-climb/SKILL.md")])
+        for header in ("Use this: now", "Use this #now"):
+            with self.subTest(header=header):
+                path.write_text(re.sub(r"(?m)^description: .*$", "description: " + header, text, count=1))
+                fixture = self.scratch_home(source=source)
+                fixture.install("skills")
+                self.assertEqual([(f["kind"], f["item"]) for f in self.check_live(fixture, 1)["failures"]], [("skill-file", "hill-climb/SKILL.md")])
 
     def test_user_hooks_are_preserved_without_running_them(self):
         home = self.homes["personal", "skills"]
