@@ -108,7 +108,9 @@ class ChangeCloseout(unittest.TestCase):
     def test_asking_for_help_prints_the_commands_and_writes_no_file(self):
         for words in (["intent", "--help"], ["intent", "-h"], ["closeout", "--help"], ["settle", "--help"]):
             with self.subTest(words=words):
-                self.assertIn("change intent [file] [--ask]", self.change(*words))
+                help_text = self.change(*words)
+                self.assertIn("change intent <file> --ask", help_text)
+                self.assertNotIn("[--ask]", help_text)
         self.assertIn("The file comes before the option", self.change("intent", "--ask", ok=False))
         left = subprocess.run(["git", "status", "--porcelain"], cwd=self.repo, env=self.env, capture_output=True, text=True, timeout=30, check=True).stdout
         self.assertEqual(left, "")

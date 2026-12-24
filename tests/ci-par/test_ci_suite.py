@@ -103,10 +103,14 @@ class TestCiSuiteRun(unittest.TestCase):
         self.assertTrue(seen["cache"])
 
     def test_missing_chezmoi_refuses(self):
-        env = dict(os.environ, PATH="/nonexistent")
-        got = subprocess.run(["/bin/sh", str(self.root / "scripts/ci-suite"), "x"], cwd=self.root, env=env, capture_output=True, text=True)
-        self.assertNotEqual(got.returncode, 0)
-        self.assertIn("ci-suite] ERROR", got.stderr)
+        with tempfile.TemporaryDirectory() as runtime:
+            for name, extra in (("unset", {}), ("set", {"XDG_RUNTIME_DIR": runtime})):
+                with self.subTest(XDG_RUNTIME_DIR=name):
+                    env = {k: v for k, v in os.environ.items() if k != "XDG_RUNTIME_DIR"}
+                    env.update(extra, PATH="/nonexistent")
+                    got = subprocess.run(["/bin/sh", str(self.root / "scripts/ci-suite"), "x"], cwd=self.root, env=env, capture_output=True, text=True)
+                    self.assertNotEqual(got.returncode, 0)
+                    self.assertEqual(got.stderr, "[ci-suite] ERROR: chezmoi is not on PATH\n")
 
 
 if __name__ == "__main__":

@@ -75,16 +75,16 @@ class AntigravityGuard(unittest.TestCase):
     def test_a_refusal_is_logged_with_the_tool_run_command_so_it_is_told_apart_from_claudes_bash(self):
         log = Path(tempfile.mkdtemp()) / "guard.jsonl"
         self.addCleanup(shutil.rmtree, log.parent, True)
-        r = subprocess.run(["sh", "-c", self.command], input=payload("while ! test -f /tmp/done; do sleep 5; done"), capture_output=True, text=True, timeout=30,
+        r = subprocess.run(["sh", "-c", self.command], input=payload("cat <<EOF\n`date`\nEOF"), capture_output=True, text=True, timeout=30,
                            env=dict(os.environ, HOME=str(self.home), AGENT_HARNESS_GUARD_LOG=str(log)))
         self.assertEqual(json.loads(r.stdout)["decision"], "deny")
         lines = [json.loads(x) for x in log.read_text().splitlines()]
         self.assertEqual([x["tool"] for x in lines], ["run_command"])
 
-    def test_a_poll_sleep_is_denied_by_the_bash_rules(self):
-        out = self.guard(payload("while ! test -f /tmp/done; do sleep 5; done"))
+    def test_a_heredoc_with_a_backtick_is_denied_by_the_bash_rules(self):
+        out = self.guard(payload("cat <<EOF\n`date`\nEOF"))
         self.assertEqual(out["decision"], "deny")
-        self.assertIn("sleep", out["reason"])
+        self.assertIn("heredoc", out["reason"])
 
     def test_a_rollout_restart_of_agent_host_is_denied_on_personal_and_passes_on_work(self):
         # the same rule as Claude Code, Codex, Cursor and Pi: Antigravity's run_command goes through the same classifier (AGENT_HARNESS_PROFILE sets the profile)
@@ -98,9 +98,9 @@ class AntigravityGuard(unittest.TestCase):
         r = subprocess.run(["sh", "-c", self.command], input=payload(command), capture_output=True, text=True, timeout=30, env=env)
         self.assertEqual(json.loads(r.stdout), {"decision": "allow"})
 
-    def test_a_lone_sleep_passes_as_it_does_for_every_other_harness(self):
-        # bash_rules.py refuses a sleep inside a while/until loop only (tests/agent-kill-guard/test_bash_rules.py: "sleep 30; echo ok" is allowed).
-        self.assertEqual(self.guard(payload("sleep 30; ls")), {"decision": "allow"})
+    def test_a_sleep_passes_alone_and_in_a_waiting_loop(self):
+        for command in ("sleep 30; ls", "until test -f /tmp/done; do sleep 2; done"):
+            self.assertEqual(self.guard(payload(command)), {"decision": "allow"})
 
     def test_a_plain_command_is_allowed(self):
         self.assertEqual(self.guard(payload("ls")), {"decision": "allow"})

@@ -86,10 +86,10 @@ class CursorShellGuard(unittest.TestCase):
             with self.subTest(profile=profile):
                 self.assertDenied(profile, shell("pkill -f x"), "pkill is refused in agent sessions")
 
-    def test_a_sleep_poll_loop_is_denied(self):
+    def test_a_bash_rule_is_denied_with_its_message(self):
         for profile in PROFILES:
             with self.subTest(profile=profile):
-                self.assertDenied(profile, shell("until test -f /tmp/done; do sleep 2; done"), "sleep-poll loop is refused in agent sessions")
+                self.assertDenied(profile, shell("cat <<EOF\n`date`\nEOF"), "unquoted heredoc with a backtick is refused in agent sessions")
 
     def test_a_harmless_command_another_tool_and_garbage_are_let_through(self):
         for profile in PROFILES:
