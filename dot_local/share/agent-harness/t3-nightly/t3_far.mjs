@@ -13,6 +13,7 @@ import { DatabaseSync } from 'node:sqlite';
 
 const RIGHT = 'environment:maintain'; // the smallest that can update T3
 const MINUTE = Number(process.env.T3_FAR_MINUTE_MS ?? 60_000);
+const OP_MS = Number(process.env.T3_FAR_OP_MS ?? 20_000); // the job gives a look a minute in all, and 1Password's own reason has to come through
 const PING_MS = Number(process.env.T3_FAR_PING_MS ?? 20_000); // a download is quiet for minutes, and Cloudflare ends a quiet link
 const NAME = { 'User-Agent': 't3-nightly' }; // and turns away a client without a name
 const TOKEN = 'urn:ietf:params:oauth:token-type:access_token';
@@ -21,7 +22,7 @@ class Refused extends Error {} // T3 took the request and said no
 
 function op(args, input = '') {
   try {
-    return execFileSync(join(homedir(), '.local/share/op-shim/op'), ['item', ...args, '--vault', 'developer'], { input, encoding: 'utf8', timeout: MINUTE / 3, stdio: 'pipe' }); // the job gives a look a minute in all
+    return execFileSync(join(homedir(), '.local/share/op-shim/op'), ['item', ...args, '--vault', 'developer'], { input, encoding: 'utf8', timeout: OP_MS, stdio: 'pipe' });
   } catch (error) {
     throw new Error(`1Password: ${String(error.stderr ?? '').trim().split('\n').at(-1).slice(0, 200) || 'no answer'}`);
   }

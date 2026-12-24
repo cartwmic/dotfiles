@@ -638,8 +638,8 @@ esac
     def test_a_fault_on_this_side_never_looks_like_a_computer_that_sleeps(self):
         self.assertEqual(self.pair(), "stored")
         op = self.home / ".local/share/op-shim/op"
-        for script, why in (("echo '[ERROR] not signed in' >&2; exit 1", "1Password: [ERROR] not signed in"), ("exec tail -f /dev/null", "1Password: no answer")):
-            os.environ["T3_FAR_MINUTE_MS"] = "3000"
+        for script, why, limit in (("echo '[ERROR] not signed in' >&2; exit 1", "1Password: [ERROR] not signed in", "20000"), ("exec tail -f /dev/null", "1Password: no answer", "500")):
+            os.environ["T3_FAR_OP_MS"] = limit
             self.put(op, "#!/bin/sh\n" + script + "\n")
             line = self.night()
             self.assertEqual((line["result"], line["why"], len(self.told)), ("failed", why, 1))
