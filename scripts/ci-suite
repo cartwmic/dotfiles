@@ -6,14 +6,6 @@
 # Usage: scripts/ci-suite tests/agent-events   (from any directory; it cd's to the repo root). Exit is ci-par.py's.
 set -eu
 
-# First, so a missing tool gives this message and not a failure of dirname or id.
-for tool in chezmoi python3; do
-  if ! command -v "$tool" >/dev/null 2>&1; then
-    echo "[ci-suite] ERROR: $tool is not on PATH" >&2
-    exit 1
-  fi
-done
-
 cd "$(dirname "$0")/.."
 export PYTHONPYCACHEPREFIX="${PYTHONPYCACHEPREFIX:-${TMPDIR:-/tmp}/ci-pycache}"
 
@@ -23,6 +15,13 @@ if [ -z "${XDG_RUNTIME_DIR:-}" ] || [ ! -d "$XDG_RUNTIME_DIR" ]; then
   chmod 0700 "$XDG_RUNTIME_DIR"
   export XDG_RUNTIME_DIR
 fi
+
+for tool in chezmoi python3; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    echo "[ci-suite] ERROR: $tool is not on PATH" >&2
+    exit 1
+  fi
+done
 
 CI_OFFLINE_REAL_CHEZMOI="$(command -v chezmoi)"
 PATH="$(pwd)/scripts/ci-offline:$PATH"

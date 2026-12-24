@@ -754,13 +754,6 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
 
     def test_a_call_to_a_system_package_is_recorded_whatever_the_callers_path_and_fails_the_check(self):
         """A test that would skip without the command, ignores the failure, has its own PATH, or names the command by its full path is still recorded, with its suite and without its arguments."""
-        # The stand-in looks for the suite in the stdout of every process above it. Inside another ci-par run this process's stdout names the outer suite.
-        sys.stdout.flush()
-        stdout = os.dup(1)
-        self.addCleanup(os.close, stdout)
-        self.addCleanup(os.dup2, stdout, 1)
-        with open(os.devnull, "w") as null:
-            os.dup2(null.fileno(), 1)
         self.assertEqual(self.stand_ins("install", github="")[0], 2)
         self.assertFalse((self.root / "usr").exists())
         self.assertEqual(self.stand_ins("install"), (0, ""))
