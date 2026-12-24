@@ -5,6 +5,8 @@ load script runs as a real process against a fake systemctl; the service's runne
 Nothing here calls the real systemctl, qmd or heavy-gate.
 """
 import json
+import os
+import re
 import shutil
 import subprocess
 import sys
@@ -108,10 +110,13 @@ class UnitTest(unittest.TestCase):
             d = Path(tmp)
             (d / "qmd-refresh.service").write_text(self.service())
             (d / "qmd-refresh.timer").write_text(self.timer())
+            runtime = d / "runtime"
+            runtime.mkdir(mode=0o700)
             r = subprocess.run(["systemd-analyze", "--user", "verify", str(d / "qmd-refresh.timer"), str(d / "qmd-refresh.service")],
-                               capture_output=True, text=True, timeout=60)
-            # The scripts the service names are not installed in a scratch HOME; any other complaint is a real one.
-            bad = [l for l in r.stderr.splitlines() if l.strip() and "Command" not in l and "not executable" not in l and "No such file" not in l]
+                               capture_output=True, text=True, timeout=60, env=dict(os.environ, XDG_RUNTIME_DIR=str(runtime)))
+            # The runner may not be installed on this machine; any other complaint is a real one.
+            missing = r"qmd-refresh\.service: Command .+/\.local/bin/qmd-refresh-scheduled is not executable: "
+            bad = [l for l in r.stderr.splitlines() if l.strip() and not re.match(missing, l)]
             self.assertEqual(bad, [], r.stderr)
 
 
