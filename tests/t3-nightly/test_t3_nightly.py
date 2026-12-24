@@ -5,17 +5,25 @@ No test reaches a real T3, npm or cluster.
 
     python3 -m unittest discover -s tests/t3-nightly
 """
+import base64
+import contextlib
 import fcntl
+import hashlib
 import http.server
 import importlib.util
+import io
 import json
 import os
 import shutil
+import sqlite3
+import ssl
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
+import urllib.parse
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -23,6 +31,7 @@ SCRIPT = ROOT / "dot_local/share/agent-harness/t3-nightly/t3_nightly.py"
 CONFIG = "dot_config/private_agent-harness/"
 OLD, NEW = "0.1.18-nightly.20261223.6701", "0.1.18-nightly.20261224.6720"
 LOGIN, TICKET = "login-that-must-stay-secret", "ticket-that-must-stay-secret"
+HOUR, CODE = "hour-that-must-stay-secret", "code-that-must-stay-secret"
 HERE = os.uname().nodename.split(".")[0]
 ROW = '  t3-nightly:\n    enabled: true\n    hosts: [%s]\n    approved_by: x\n    approved_at: "2026-12-24"\n  other:\n    enabled: true\n' % HERE
 OFF = ".config/agent-harness/t3-nightly.off"
@@ -45,8 +54,8 @@ class Case(unittest.TestCase):
         config.mkdir(parents=True)
         (config / "schedule-approvals.yaml").write_text(ROW)
         machines = json.loads((ROOT / CONFIG / "t3-nightly.json").read_text())["machines"]
-        (config / "t3-nightly.json").write_text(json.dumps({"machines": [{**row, "on": True} for row in machines]}))
-        self.names = [row["name"] for row in machines]
+        (config / "t3-nightly.json").write_text(json.dumps({"machines": [{**row, "on": True} for row in machines if "login" not in row]}))
+        self.names = [row["name"] for row in machines if "login" not in row]
 
 
     def put(self, path, text):
@@ -137,8 +146,9 @@ class Nights(Case):
         self.assertTrue(23 * 3600 < self.clock[0] < 24 * 3600 - 60)   # the next night begins
 
     def test_the_messages_of_two_nights_both_arrive_and_say_which_night(self):
-        with self.assertRaises(SystemExit):
+        with self.assertRaises(SystemExit), contextlib.redirect_stdout(io.StringIO()) as journal:
             self.night({"agent-host": "refused"}, takes=lambda now: "T3 is down")
+        self.assertEqual(journal.getvalue().count("T3 did not take the message (T3 is down); it waits in"), 1)
         self.night({"agent-host": "refused"}, begins=86400.0, takes=lambda now: None if now > 86400 + 5 * 3600 else "T3 is down")
         self.assertEqual(self.told[0].count("It stopped at agent-host: T3 refused the update"), 2)
         self.assertLess(self.told[0].index("The nightly update of 1 January 1970:"), self.told[0].index("The nightly update of 2 January 1970:"))
@@ -405,6 +415,207 @@ class Requests(Case):
             self.assertNotIn("upgrade " + tool, (self.home / "mise.calls").read_text())
             row, = self.programs(shown)
             self.assertNotEqual(row["result"], "left")
+
+
+class App(http.server.BaseHTTPRequestHandler):
+    """The stand-in for T3 as a desktop app behind an https address. It checks every proof the way T3 does, with openssl. `server.script` says what the next two requests get."""
+    protocol_version = "HTTP/1.1"
+    log_message, reply, read, write = T3.log_message, T3.reply, T3.read, T3.write
+
+    def proven(self, token=None):
+        """The key that signed this request, or None."""
+        proof = self.headers["DPoP"] or dict(urllib.parse.parse_qsl(self.path)).get("dpop", "..")
+        head, claims, signature = proof.split(".")
+        raw = [base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)) for part in (head, claims, signature)]
+        head, claims, jwk = json.loads(raw[0]), json.loads(raw[1]), json.loads(raw[0])["jwk"]
+        point = b"".join(base64.urlsafe_b64decode(jwk[axis] + "=") for axis in "xy")
+        whole = [b"\x02%c%s" % (len(n), n) for n in (int.from_bytes(raw[2][at:at + 32], "big").to_bytes(33, "big").lstrip(b"\0") for at in (0, 32)) for n in [b"\0" + n if n[0] > 127 else n]]
+        folder = Path(tempfile.mkdtemp(dir=self.server.home))
+        (folder / "pub").write_bytes(bytes.fromhex("3059301306072a8648ce3d020106082a8648ce3d03010703420004") + point)
+        (folder / "sig").write_bytes(b"\x30%c%s" % (len(b"".join(whole)), b"".join(whole)))
+        good = subprocess.run(["openssl", "dgst", "-sha256", "-keyform", "DER", "-verify", folder / "pub", "-signature", folder / "sig"], input=proof.rsplit(".", 1)[0].encode(), capture_output=True).returncode == 0
+        want = {"htm": self.command, "htu": self.server.url + self.path.split("?")[0]}
+        if token:
+            want["ath"] = base64.urlsafe_b64encode(hashlib.sha256(token.encode()).digest()).rstrip(b"=").decode()
+        fresh = claims["jti"] not in self.server.proofs and abs(claims["iat"] - time.time()) < 300
+        self.server.proofs.append(claims["jti"])
+        return jwk["x"] if good and fresh and head["alg"] == "ES256" and {name: claims.get(name) for name in want} == want else None
+
+    def do_POST(self):
+        assert self.headers["User-Agent"] == "t3-nightly"
+        s, form = self.server, dict(urllib.parse.parse_qsl(self.rfile.read(int(self.headers["Content-Length"] or 0)).decode()))
+        if self.path == "/api/auth/websocket-ticket":
+            good = self.headers["Authorization"] == "DPoP " + HOUR and self.proven(HOUR) == s.key
+            return self.reply(200 if good else 401, {"ticket": TICKET} if good else {})
+        assert self.path == "/oauth/token"
+        signer, kind = self.proven(), form["subject_token_type"].rsplit(":", 1)[1]
+        if kind == "environment-bootstrap" and signer and form["subject_token"] == CODE and form["scope"] == "environment:maintain" and not s.key:
+            s.key = signer
+            return self.reply(200, {"access_token": LOGIN, "token_type": "DPoP", "scope": s.scope})
+        good = kind == "access_token" and signer == s.key and form["subject_token"] == LOGIN and "scope" not in form   # T3 renews even one that has ended
+        self.reply(200 if good else 401, {"access_token": HOUR, "token_type": "DPoP", "scope": "environment:maintain"} if good else {})
+
+    def do_GET(self):
+        s = self.server
+        assert self.headers["User-Agent"] == "t3-nightly"
+        if self.path == "/.well-known/t3/environment":
+            return self.reply(*((503, {}) if s.asleep else (200, {"serverVersion": s.version, "environmentId": s.environment})))
+        if not self.path.startswith("/ws?orchestrationProtocol=2&wsTicket=%s&dpop=" % TICKET) or self.proven(TICKET) != s.key:
+            return self.reply(401, {})
+        self.send_response(101)
+        self.send_header("Upgrade", "websocket")
+        self.send_header("Connection", "Upgrade")
+        self.send_header("Sec-WebSocket-Accept", base64.b64encode(hashlib.sha1((self.headers["Sec-WebSocket-Key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode())
+        self.end_headers()
+        self.close_connection = True
+        asked = json.loads(self.read()[1])
+        s.asked.append((asked["tag"], asked["payload"]))
+        does = s.script.pop(0)
+        if does == "quiet":   # a long download: the client has to keep the link alive
+            assert self.read() == (1, b'{"_tag":"Ping"}')
+            self.write(b'{"_tag": "Pong"}')
+            does = "ready"
+        if does in ("cut", "cut and asleep", "installs"):
+            s.asleep = does == "cut and asleep"
+            s.version = s.brings if does == "installs" else s.version
+            return
+        answer = {"_tag": "Success", "value": {"targetVersion": NEW, "method": "desktop-app", "desktopUpdateToken": "prepared-one"}} if does == "ready" else \
+            {"_tag": "Failure", "cause": [{"_tag": "Fail", "error": {"reason": does}}]}
+        self.write(json.dumps({"_tag": "Exit", "requestId": "1", "exit": answer}).encode())
+
+
+@unittest.skipUnless(sys.platform == "linux" and shutil.which("node") and shutil.which("openssl"), "node makes the requests, openssl checks them")
+class DesktopApp(Case):
+    """The work computer: T3 as a desktop app, over https, with stand-ins for it and for 1Password."""
+
+    def setUp(self):
+        super().setUp()
+        self.live_here()
+        self.put(self.home / "cert.cnf", "[req]\ndistinguished_name=n\nx509_extensions=e\nprompt=no\n[n]\nCN=localhost\n[e]\nsubjectAltName=DNS:localhost\nbasicConstraints=critical,CA:TRUE\n")
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-days", "2", "-config", self.home / "cert.cnf", "-keyout", self.home / "cert.key",
+                        "-out", self.home / "cert.pem"], capture_output=True, check=True)
+        os.environ.update(NODE_EXTRA_CA_CERTS=str(self.home / "cert.pem"), T3_FAR_PING_MS="200")
+        self.app = app = http.server.ThreadingHTTPServer(("localhost", 0), App)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(self.home / "cert.pem", self.home / "cert.key")
+        app.socket = context.wrap_socket(app.socket, server_side=True)
+        app.home, app.url, app.environment, app.scope, app.version, app.brings = self.home, "https://localhost:%d" % app.server_port, "that-machine", "environment:maintain", OLD, NEW
+        app.daemon_threads, app.key, app.asleep, app.asked, app.proofs, app.script = True, None, False, [], [], []
+        threading.Thread(target=app.serve_forever, daemon=True).start()
+        self.addCleanup(app.server_close)
+        self.addCleanup(app.shutdown)
+        self.links = self.home / ".t3/userdata/statev2.sqlite"
+        self.links.parent.mkdir(parents=True)
+        with contextlib.closing(sqlite3.connect(self.links)) as database:
+            database.execute("CREATE TABLE peer_environment_links (environment_id, label, urls_json)")
+            database.execute("INSERT INTO peer_environment_links VALUES (?, ?, ?)", ("that-machine", "Its name", json.dumps([app.url])))
+            database.commit()
+        # 1Password: one item in a file outside this home's search for secrets
+        self.vault = Path(tempfile.mkdtemp(prefix="t3-nightly-vault-"))
+        self.addCleanup(shutil.rmtree, self.vault, True)
+        self.put(self.home / ".local/share/op-shim/op", '#!/bin/sh\necho "$*" >> "$HOME/op.calls"\ncase "$2" in\n  get) [ -s "%s/item" ] || { echo "[ERROR] \\"$3\\" isn\'t an item in the \\"developer\\" vault." >&2; exit 1; }; cat "%s/item" ;;\n  create) sed "s/^{/{\\"id\\": \\"new\\",/" > "%s/item" ;;\nesac\n' % ((self.vault,) * 3))
+        self.code = self.vault / "code"
+        self.code.write_text(CODE + "\n")
+        self.said = io.StringIO()
+
+    def tearDown(self):   # no secret in what it says, logs, tells or hands to another program
+        left = "".join(path.read_text(errors="replace") for path in self.home.rglob("*") if path.is_file() and path.suffix != ".pem")
+        self.assertNotIn("must-stay-secret", self.said.getvalue() + left)
+
+    def pair(self, link="Its name", file=None):
+        done = subprocess.run(["node", SCRIPT.with_name("t3_far.mjs"), "pair", "the-item", link, file or self.code], capture_output=True, text=True, timeout=60)
+        self.said.write(done.stdout + done.stderr)
+        return json.loads(done.stdout)
+
+    def night(self, *script, **app):
+        """One night with only this machine on."""
+        self.app.script = list(script)
+        for name, value in app.items():
+            setattr(self.app, name, value)
+        (self.home / ".config/agent-harness/t3-nightly.json").write_text(json.dumps({"machines": [{"name": "work-computer", "on": True, "login": "the-item"}]}))
+        clock, self.told = [0.0], []
+
+        class World(self.job.World):
+            now = staticmethod(lambda: clock[0])
+
+            def sleep(world, seconds):
+                clock[0] += seconds
+
+            def not_now(world):
+                return None
+
+            def newest(world):
+                return NEW
+
+            def tell(world, text):
+                self.told.append(text)
+        with contextlib.redirect_stdout(self.said), contextlib.redirect_stderr(self.said):
+            self.job.main([], World())
+        return json.loads((self.job.LOGS / "t3-nightly.jsonl").read_text().splitlines()[-1])
+
+    def test_it_downloads_then_installs_and_the_new_version_is_the_proof(self):
+        self.assertEqual(self.pair(), "stored")
+        line = self.night("quiet", "installs")
+        self.assertEqual(self.app.asked, [("server.updateServer", {"targetVersion": NEW}), ("server.commitDesktopUpdate", {"requestId": "prepared-one"})])
+        self.assertEqual((line["result"], line["before"], line["after"], self.told), ("done", OLD, NEW, []))
+        self.assertNotIn("programs", line)
+        self.assertEqual((self.night()["result"], len(self.app.asked)), ("done", 2))   # nothing newer: nothing is asked
+
+    def test_the_app_may_install_something_newer_than_asked(self):
+        self.assertEqual(self.pair(), "stored")
+        newer = "0.1.18-nightly.20261225.6733"
+        self.assertEqual(self.night("ready", "installs", brings=newer)["after"], newer)
+
+    def test_a_machine_that_is_asleep_is_skipped_without_a_message(self):
+        self.assertEqual(self.pair(), "stored")
+        for other in ({"asleep": True}, {"asleep": False, "environment": "another machine at its address"}):
+            line = self.night(**other)
+            self.assertEqual((line["result"], line["why"], self.told, self.app.asked), ("skipped", "it does not answer", [], []))
+
+    def test_what_t3_refuses_is_told_with_its_reason(self):
+        self.assertEqual(self.pair(), "stored")
+        for script in (["Updates are switched off by your organization."], ["ready", "The app could not install it."]):
+            line = self.night(*script)
+            self.assertEqual((line["result"], line["why"]), ("failed", "T3 refused the update to %s: %s" % (NEW, script[-1])))
+            self.assertEqual(len(self.told), 1)
+        self.assertEqual([tag for tag, _ in self.app.asked], ["server.updateServer", "server.updateServer", "server.commitDesktopUpdate"])
+
+    def test_a_link_lost_before_the_install(self):
+        self.assertEqual(self.pair(), "stored")
+        line = self.night("cut")
+        self.assertEqual((line["result"], len(self.told)), ("failed", 1))
+        self.assertIn("was not installed: the link ended", line["why"])
+        line = self.night("cut and asleep")
+        self.assertEqual((line["result"], self.told), ("skipped", []))
+        self.assertEqual([tag for tag, _ in self.app.asked], ["server.updateServer"] * 2)
+
+    def test_a_link_lost_after_the_install_was_asked_is_only_looked_at(self):
+        self.assertEqual(self.pair(), "stored")
+        for end in ("cut", "cut and asleep"):
+            self.app.asked.clear()
+            line = self.night("ready", end, asleep=False)
+            self.assertEqual((line["result"], line["why"], len(self.told)), ("failed", "%s is not there after 30 minutes. T3 was left alone" % NEW, 1))
+            self.assertEqual([tag for tag, _ in self.app.asked], ["server.updateServer", "server.commitDesktopUpdate"])
+
+    def test_a_login_that_has_ended_is_told_and_a_new_pairing_replaces_it(self):
+        self.assertEqual(self.pair(), "stored")
+        line = self.night(key="revoked")
+        self.assertEqual((line["why"], self.app.asked), ("%s was not installed: T3 gave no login (401)" % NEW, []))
+        self.app.key = None
+        self.assertEqual(self.pair(), "stored")
+        self.assertEqual(self.night("ready", "installs")["result"], "done")
+        self.assertEqual([call for call in (self.home / "op.calls").read_text().splitlines() if " get " not in call],
+                         ["item create - --format json --vault developer"] * 2 + ["item delete new --vault developer"])
+
+    def test_a_pairing_that_cannot_work_says_why_and_stores_nothing(self):
+        wrong = self.vault / "wrong"
+        wrong.write_text("another-code")
+        for change, link, file, why in (({}, "No such name", self.code, "has 0 links"), ({"asleep": True}, "Its name", self.code, "the code was not used"), ({"asleep": False}, "Its name", wrong, "no login (401)"),
+                                        ({"scope": "environment:maintain terminal:operate"}, "Its name", self.code, "another login than asked for")):
+            for name, value in change.items():
+                setattr(self.app, name, value)
+            self.assertIn(why, self.pair(link, file)["failed"])
+            self.assertFalse((self.vault / "item").exists())
 
 
 if __name__ == "__main__":
