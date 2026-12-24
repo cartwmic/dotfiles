@@ -462,11 +462,11 @@ class Any(T.Black):
         (self.repo / "kgate.toml").unlink()
         self.with_mise('echo "{}"\n')
         (self.repo / "gradlew").write_text("")
-        (self.repo / "build.gradle.kts").write_text("kotlin { jvmToolchain(Versions.JDK) }")
+        (self.repo / "build.gradle.kts").write_text("kotlin { jvmToolchain(Versions.JDK) }\njava { languageVersion = JavaLanguageVersion.of(11) }")
         said = self.said(self.run_job("--", "true")[0])
         advice = re.search(r"\(for 17: (.*?)\)", said)[1]
         done, rec = self.run_job(*shlex.split(advice), "--", "true", env={"KGATE_JVM_DIR": str(self.tmp / "jvm")})
-        self.assertEqual(rec["languages"], ["java@temurin-21", "java@temurin-17"], done.stdout)
+        self.assertEqual(rec["languages"], ["java@temurin-21", "java@temurin-11", "java@temurin-17"], done.stdout)
 
     def test_a_command_whose_language_nothing_names_is_refused_with_one_that_fetches_it(self):
         (self.repo / "kgate.toml").unlink()
@@ -664,6 +664,28 @@ class Test(unittest.TestCase):
             if mark:
                 (self.repo / mark).unlink()
 
+    def test_the_nearest_project_names_the_command(self):
+        for name in ("gradlew", "settings.gradle", "pom.xml", "app/build.gradle", "examples/settings.gradle", "rust/Cargo.toml", "g/build.gradle", "g/settings.gradle"):
+            (self.repo / name).parent.mkdir(exist_ok=True)
+            (self.repo / name).write_text("")
+        (self.repo / "docs").mkdir()
+        for typed, want in (("app", "./gradlew test"), ("examples", "cd examples && run-and-wake -- kgate -- ../gradlew test"), ("rust", "cd rust && run-and-wake -- kgate -- cargo test"), ("docs", "kgate -- mvn test")):
+            self.assertIn(want + "`", self.told(typed))
+        (self.repo / "r/spec").mkdir(parents=True)
+        (self.repo / "r/Gemfile").write_text("")
+        self.assertIn("cd r && run-and-wake -- kgate -- sh -c 'bundle install && bundle exec rspec'`", self.told("r/spec"))
+        (self.repo / "gradlew").unlink()
+        self.assertIn("cd g && run-and-wake -- kgate -- gradle test`", self.told("g"))
+
+    def test_the_command_for_the_python_part_of_a_mixed_folder_and_for_another_runner(self):
+        (self.repo / "sub").mkdir()
+        (self.repo / "sub/test_p.py").write_text("import pytest\n")
+        (self.repo / "sub/a.test.js").write_text("")
+        (self.repo / "package.json").write_text('{"scripts": {"test": "jest"}}')
+        os.chdir(self.repo / "sub")
+        self.assertIn("or `cd .. && run-and-wake -- kgate -- python3 -m pytest sub` for its Python tests", self.told("."))
+        self.assertIn("own command, `cd .. && run-and-wake -- kgate -- sh -c 'npm install && npm test'`", self.told("a.test.js"))
+
     def test_the_command_to_type_runs_in_the_projects_own_folder(self):
         (self.repo / "go/pkg").mkdir(parents=True)
         (self.repo / "go/go.mod").write_text("")
@@ -726,12 +748,19 @@ class Languages(unittest.TestCase):
         self.assertEqual(found(), [("java", "temurin-21", "build.gradle.kts"), ("java", None, "build.gradle.kts")])
         (folder / "gradle/libs.versions.toml").write_text('[versions]\njavax-inject = "1"\njavafx = "20.0.1"\njava = "17"\n')
         self.assertEqual(found(), [("java", "temurin-17", "libs.versions.toml")])
+        (folder / "build.gradle.kts").write_text('version = "12"\nkotlin { jvmToolchain(libs.versions.java.lang.get().toInt()) }\n')   # not the project's own version
+        self.assertEqual(found(), [("java", "temurin-21", "build.gradle.kts"), ("java", None, "build.gradle.kts")])
+        (folder / "gradle/libs.versions.toml").write_text('[versions]\njava-lang = "17"\njava = "11"\n')
+        self.assertEqual(found(), [("java", "temurin-17", "libs.versions.toml")])
         (folder / "gradle/libs.versions.toml").unlink()
         (folder / "build.gradle.kts").write_text('val target = "17"\nlanguageVersion = JavaLanguageVersion.of(property("javaVersion").toString())\njvmTarget = "8"\n')
         (folder / "gradle.properties").write_text("java=8\njavaVersion=11\norg.gradle.jvmargs=-Xmx2g\n")
         self.assertEqual(found(), [("java", "temurin-21", "build.gradle.kts"), ("java", "temurin-11", "gradle.properties")])
         (folder / "build.gradle.kts").write_text('kotlin { jvmToolchain(Versions.JDK) }\nkotlinOptions { jvmTarget = "11" }\n')   # kept in buildSrc, which is code
+        (folder / "gradle.properties").write_text("jdk=11\n")   # another jdk than the one of Versions
         self.assertEqual(found(), [("java", "temurin-21", "build.gradle.kts"), ("java", None, "build.gradle.kts")])
+        (folder / "build.gradle.kts").write_text('JavaLanguageVersion.of(Integer.parseInt(String.valueOf(project.property("jdk"))))')
+        self.assertEqual(found(), [("java", "temurin-21", "build.gradle.kts"), ("java", "temurin-11", "gradle.properties")])
 
     def test_a_gradle_build_inside_a_maven_one_keeps_its_own_java_first(self):
         folder = Path(self.root, "m")
@@ -740,6 +769,9 @@ class Languages(unittest.TestCase):
         (folder / "g/build.gradle").write_text("languageVersion = JavaLanguageVersion.of(17)")
         self.assertEqual([f[1] for f in K.project_languages(str(folder / "g"), str(folder))], ["temurin-17", "temurin-21", "3", "latest"])   # Java for Gradle, Java for Maven, Maven, Gradle
         self.assertEqual([f[1] for f in K.project_languages(str(folder), str(folder))], ["temurin-21", "3"])
+        (folder / "g/build.gradle").rename(folder / "g/build.gradle.kts")
+        (folder.parent / "build.gradle").write_text("")   # a build further up does not hide the nearest one
+        self.assertIn(("gradle", "latest", "build.gradle.kts"), K.project_languages(str(folder / "g"), str(folder.parent)))
 
     def test_the_file_nearest_to_the_command_counts_and_none_above_the_repository(self):
         inner = Path(self.root, "repo/sub")
