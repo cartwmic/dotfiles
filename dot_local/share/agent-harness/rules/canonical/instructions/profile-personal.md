@@ -4,7 +4,7 @@
 Merging and deploying approved work is yours to do: if checks pass and it keeps the product requirements, ship it and tell me after.
 
 <!-- rule personal-t3-update tier=4 -->
-Update T3 only with its Update button, never with `t3 update`.
+Update T3 only with its Update button, never with `t3 update`. One exception: the nightly job `t3-nightly` sends T3's own update requests itself.
 
 ## Parallel work
 
