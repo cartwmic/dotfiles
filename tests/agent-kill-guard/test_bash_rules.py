@@ -199,6 +199,20 @@ class Poll(unittest.TestCase):
             with self.subTest(profile=profile):
                 self.assertTrue(check(text, profile=profile))
 
+    def test_an_endless_wait_is_refused_everywhere(self):
+        for text in ("read -t 5 < /dev/zero", "read -t 0.5 x </dev/zero 2>/dev/null || true", "until test -s f; do read -t 1 < /dev/zero; done",
+                     "for i in 1 2 3; do test -s f && break; read -rt 10 _ < /dev/zero; done", "timeout 20 bash -c 'until ok; do read -t 1 < /dev/zero; done'",
+                     "run-and-wake -- zsh -c 'read -t 5 < /dev/zero'"):
+            for tool in ("Bash", "Monitor", None):
+                with self.subTest(text=text, tool=tool):
+                    message = check(text, tool=tool) or ""
+                    self.assertIn("fills the memory", message)
+                    self.assertIn("run-and-wake -- <cmd>", message)
+        for text in ("read -t 5 answer", "read -t 5 line < notes.txt", "read -t 0.2 < <(:)", "head -c 200 /dev/zero > dump.bin", "dd if=/dev/zero of=big bs=1M count=3",
+                     "echo 'never read -t 5 < /dev/zero'", "git commit -m 'read -t 1 < /dev/zero is refused'", "cat > note.md <<'EOF'\nread -t 5 < /dev/zero\nEOF"):
+            with self.subTest(text=text):
+                self.assertIsNone(check(text))
+
     def test_the_monitor_tool_is_exempt(self):
         self.assertIsNone(check("until ok; do sleep 2; done", tool="Monitor"))
         self.assertTrue(check("until ok; do sleep 2; done", tool="Bash"))

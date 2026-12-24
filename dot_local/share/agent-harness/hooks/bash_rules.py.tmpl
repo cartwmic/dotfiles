@@ -5,6 +5,7 @@
   live-git checks. The personal profile permits links to the owner's own network and omits the retired Loop Engine workflow.
   The personal profile refuses a plain `gh issue create` everywhere: `issue-open` reads the text for private details. */}}  sleep-poll  (both profiles)  a `while` or `until` loop whose body runs `sleep`: use `run-and-wake -- <cmd>`. Not refused: anything under
               `run-and-wake`, `for` loops, `while read` loops (they walk items), a lone sleep. Skipped for Claude's Monitor tool.
+              Also `read -t N < /dev/zero`, in a loop or not and for every tool: in zsh it never times out and fills the memory.
   heredoc     (both profiles)  an unquoted heredoc delimiter with an unescaped backtick in the body: quote it (`<<'EOF'`). Any command,
               also inside `$( )`.
   kube        (personal only)  kubectl, helm, k9s, kubectx on a context other than the homelab's: a context flag, `kubectl config
@@ -192,14 +193,15 @@ GIT_BRANCH_CHANGES = {"delete", "D", "move", "M", "copy", "C", "force", "set-ups
 GIT_BRANCH_LISTS = {"list", "contains", "no-contains", "merged", "no-merged", "points-at"}
 SHA = re.compile(r"[0-9a-fA-F]{7,40}")
 
-POLL = (
-    "A sleep-poll loop is refused in agent sessions: it holds the pane while it waits. "
+WAIT_FOR = (
 {{- if eq .profile "personal" }}
     "Run the job with `run-and-wake -- <cmd>` and end your turn: the end of the job wakes you."
 {{- else }}
     "Run the job with `run-and-wake -- <cmd>`: builders wait for it as run-and-wake says, and other seats end their turn."
 {{- end }}
 )
+POLL = "A sleep-poll loop is refused in agent sessions: it holds the pane while it waits. " + WAIT_FOR
+ENDLESS_WAIT = "`read -t` on /dev/zero is refused in agent sessions: in zsh it never times out and fills the memory. " + WAIT_FOR
 HEREDOC = (
     "An unquoted heredoc with a backtick is refused in agent sessions: the shell runs the backticked text as a command. "
     "Quote the delimiter (`<<'EOF'`), or escape each backtick."
@@ -1230,6 +1232,9 @@ def _unescaped_backtick(body):
 
 
 def poll_rule(walk, ctx):
+    for cmd in walk.cmds:
+        if cmd.stdin == ("file", "/dev/zero") and _base(cmd.words[0]) == "read" and any(re.match("-[A-Za-z]*t", word) for word in cmd.words[1:]):
+            return ENDLESS_WAIT
     if ctx.tool == "Monitor":
         return None
     for cmd in walk.cmds:
