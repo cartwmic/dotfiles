@@ -130,11 +130,14 @@ class NotMovedTest(unittest.TestCase):
         return rarer.first_lines(b, NO_AGENTS)
 
     def test_a_top_failure_that_is_not_rarer_is_named_first(self):
-        self.assertEqual(self.lines(3, 2), ["The most frequent failure has not moved for a week: “Agents wait in a loop” happened 3 times this week and 2 times the week before, and nobody is working on it."])
+        self.assertEqual(self.lines(3, 2), ["The failure at the top of the list has not moved for a week: “Agents wait in a loop” happened 3 times this week and 2 times the week before, and nobody is working on it."])
         self.assertEqual(len(self.lines(2, 2)), 1)
 
     def test_nothing_is_said_when_it_got_rarer_is_worked_on_or_did_not_happen(self):
         self.assertEqual([self.lines(1, 2), self.lines(3, 2, "started"), self.lines(0, 0)], [[], [], []])
+
+    def test_a_failure_that_is_new_this_week_is_not_called_unmoved(self):
+        self.assertEqual(self.lines(3, 0), [])
 
     def test_a_failure_with_no_count_does_not_hide_it(self):
         self.assertEqual(len(self.lines(3, 2, extra=[item("no count", (3, "Counted by: guard nothing. Harm: high"))])), 1)
@@ -396,7 +399,7 @@ class CommandTest(unittest.TestCase):
         self.write(pw.CLOCK, [{**r, "utc": self.ago(9 - n)} for n in range(1, 8) for r in run("lead", "v%d" % n, 0, a="right")] + [{"utc": self.ago(0), "workflow": "hourly"}])
         self.gh('case "$1" in pr) echo \'[{"number": 5, "title": "t", "body": "", "deletions": 0}]\';; *) echo \'[[{"filename": "tests/a.py", "status": "added"}]]\';; esac\n')
         text, record = self.run_command()
-        self.assertTrue(text.startswith("The most frequent failure has not moved for a week: “Agents <wait> in a loop” happened 2 times this week and once the week before, and nobody is working on it. "
+        self.assertTrue(text.startswith("The failure at the top of the list has not moved for a week: “Agents <wait> in a loop” happened 2 times this week and once the week before, and nobody is working on it. "
                                         "The newest 5 changes to agents made no difference to any case. The owner decides whether this goes on. "
                                         "Failures that have a case and came back: 1 (“Agents <wait> in a loop”). The owner decides whether this goes on. Weekly report"), text[:600])
         self.assertLess(text.index("Do failures get rarer?"), text.index("How the process did"))

@@ -157,7 +157,7 @@ def board(items, logs, wins, now):
     ranked = sorted((r for r in rows if r[0].group != "completed"), key=lambda r: (not r[0].harm, bool(r[1]["this"]["gap"]), -count(r[1]), r[0].title))
     again = [r for r in rows if r[0].group == "completed" and count(r[1])]
     top = next((r for r in ranked if count(r[1])), None)
-    stuck = top and not top[1]["last"]["gap"] and count(top[1]) >= count(top[1], "last") and top[0].group != "started"
+    stuck = top and 0 < count(top[1], "last") <= count(top[1]) and top[0].group != "started"
     cased = [(f, tally(f, logs, rails, f.case, spans[f.case])) for f in failures if f.case and spans[f.case]]
     return {"ranked": ranked, "back": [r for r in again if r[0].done and r[0].done >= now - FINISHED], "undated": [f.title for f, _ in again if not f.done], "stuck": top if stuck else None,
             "returned": [f.title for f, c in cased if c["value"]], "unknown": [f.title for f, c in cased if c["gap"]] + [f.title for f in failures if f.bad is None], "bad": sum(f.bad or 0 for f in failures)}
@@ -279,7 +279,7 @@ def first_lines(b, a):
     out = []
     if b and b["stuck"]:
         f, cells = b["stuck"]
-        out.append("The most frequent failure has not moved for a week: “%s” happened %s this week and %s the week before, and nobody is working on it." % (f.title, times(cells["this"]["value"]), times(cells["last"]["value"])))
+        out.append("The failure at the top of the list has not moved for a week: “%s” happened %s this week and %s the week before, and nobody is working on it." % (f.title, times(cells["this"]["value"]), times(cells["last"]["value"])))
     if a["same"]:
         out.append("The newest %d changes to agents made no difference to any case. %s" % (SAME, DECIDES))
     if b and b["returned"]:

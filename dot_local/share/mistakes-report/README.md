@@ -18,7 +18,7 @@ Personal profile, Linux only (`docs/profiles.md`). Nothing is read on the work M
 
 ## Do failures get rarer?
 
-The first section (`rarer.py`). No model. Up to three sentences from it stand before everything else on the page: the most frequent failure has not moved, five changes to agents made no difference, and a failure that has a case came back.
+The first section (`rarer.py`). No model. Up to three sentences from it stand before everything else on the page: the failure at the top of the list has not moved, five changes to agents made no difference, and a failure that has a case came back.
 
 **Set it up.** Put the key of the board item whose children are the failures in the local chezmoi data and apply:
 
@@ -44,7 +44,7 @@ The newest `Counted by:` line counts. A failure with none is "not counted yet". 
 | Number | Meaning |
 |---|---|
 | Order | High harm first, then this week's count; what has no count comes last in its group. Only items that are not finished are ranked. |
-| "Has not moved for a week" | The first failure in that order that happened this week happened at least as often as the week before, and its state is not of the group `started`. Nothing is said when the week before was not measured. |
+| "Has not moved for a week" | The first failure in that order that happened this week happened at least as often as the week before, and its state is not of the group `started`. Nothing is said when it did not happen or was not measured the week before: a failure that is new this week had no week to move in. |
 | "Came back" (a finished item) | It was finished in the last 28 days and has a count this week, also when that was before it was finished. The date is that of the comment `plane-item transition` writes when it finishes an item. An item finished by hand in Plane has none: the page then lists it apart. |
 | Right answers of each agent | From the rows of `agent-ops/workflows.jsonl` with the workflow `agent-cases` and the action `case`. Runs that were `right`, of those that were `right` or `wrong`, in the newest version that was run in that time. A version is as new as its first run. Control cases count like the others. |
 | Changes to agents | A version in which a case has another `key` than in the version before it. Of a case that was run several times the newest answer counts. A version with no answered run is passed over. When no case was answered both before and after, the change is counted and the page says that it cannot tell; the newest five are then not "all the same". |
