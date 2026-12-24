@@ -2306,14 +2306,11 @@ same([lastScan.missedWakes, lastScan.candidateCount], [1, 1], 'never-logged miss
 if (!lastScan.detail.includes('steward-board-grooming')) fail(`missed wake detail: ${lastScan.detail}`);
 // a miss alerts once; its row turning up clears it
 same((await runAsync(WD, {})).result.outcome, 'healthy', 'the same miss does not alert twice');
-// a daily workflow whose last row is 27 hours old: missed (limit is 26 hours); 25 hours old: on time
+// a daily workflow whose last row is 27 hours old: missed (test_watchdog_tells.py has the limits)
 reset();
 writeJsonl(wfLog, onTime().map((r) => (r.workflow === 'steward-board-grooming' ? { ...r, utc: iso(27 * HOUR) } : r)));
 neverHealthy('a daily steward silent for 27 hours', await runAsync(WD, {}));
 if (!scans()[0].detail.includes('missed wake: steward-board-grooming')) fail(`daily miss detail: ${scans()[0].detail}`);
-reset();
-writeJsonl(wfLog, onTime().map((r) => (r.workflow === 'steward-board-grooming' ? { ...r, utc: iso(25 * HOUR) } : r)));
-same((await runAsync(WD, {})).result.outcome, 'healthy', 'a daily steward 25 hours since its last row is on time');
 // an every-30-minutes steward: 40 minutes is fine, 50 is a miss (limit 45)
 reset();
 writeJsonl(wfLog, onTime().map((r) => (r.workflow === 'steward-token-burn-rate' ? { ...r, utc: iso(40 * 60_000) } : r)));

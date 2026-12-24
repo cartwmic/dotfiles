@@ -74,6 +74,8 @@ export function mainFault(output: string): string {
   if (!line || line.startsWith("dotfiles: ERROR")) return "cannot read dotfiles main status";
   return line.startsWith("dotfiles: RED") ? line : "";
 }
+// What is told about that fault: under the first line of a red main stand the failed commits and what to do about them.
+const mainReport = (output: string, fault: string): string => (fault.startsWith("dotfiles: RED") ? output.slice(output.indexOf(fault)).trimEnd() : fault);
 
 async function scanMain(now: number, state: Record<string, string>): Promise<string[]> {
   const fresh: string[] = [];
@@ -82,7 +84,7 @@ async function scanMain(now: number, state: Record<string, string>): Promise<str
   if (stewardHostname() === "omarchy" && fs.existsSync(bin)) {
     const result = await runCommandResult(bin, ["dotfiles"], { timeout: 60_000, env: { ...process.env, PATH: checkPath() } });
     const fault = mainFault(result.stdout);
-    if (fault && fault !== state.fault) fresh.push(fault);
+    if (fault && fault !== state.fault) fresh.push(mainReport(result.stdout, fault));
     state.fault = fault;
   }
   return fresh.concat(await scanMainMerges(now, state));
@@ -200,7 +202,7 @@ workflow(
         const gatesTracked = yield* Effect.promise(() => trackGatesNow());
         const found = yield* Effect.promise(() => scanCandidates(watchdogNow()));
         const candidateCount = candidateCountOf(found);
-        const details = [...found.main, ...found.details];
+        const details = [...found.main.map((fault) => fault.split("\n")[0]), ...found.details];
         // Logged here, inside the scan, so a run that later pauses has still left its record.
         appendWorkflowLog("watchdog-hourly", candidateCount > 0 ? "candidates" : "quiet", details.join("; "), {
           action: "watchdog-scan",

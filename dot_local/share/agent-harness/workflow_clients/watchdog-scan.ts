@@ -193,6 +193,7 @@ interface RunRow {
   name: string;
   detail: string;
   pauses: string; // T3's count of pauses of this run: a run that resumes and pauses again has a higher one
+  startedAt: number; // ms, NaN when the list does not say
 }
 function parseRuns(text: string): RunRow[] {
   const rows: RunRow[] = [];
@@ -202,14 +203,14 @@ function parseRuns(text: string): RunRow[] {
     if (!Array.isArray(parsed)) throw new Error("`t3 workflow list --json` did not return an array");
     for (const run of parsed) {
       if (!run || typeof run !== "object") continue;
-      rows.push({ id: String(run.id ?? run.runId ?? ""), status: String(run.status ?? ""), name: String(run.workflow ?? run.name ?? "?"), detail: typeof run.detail === "string" ? run.detail : "", pauses: String(run.pauses ?? "") });
+      rows.push({ id: String(run.id ?? run.runId ?? ""), status: String(run.status ?? ""), name: String(run.workflow ?? run.name ?? "?"), detail: typeof run.detail === "string" ? run.detail : "", pauses: String(run.pauses ?? ""), startedAt: Date.parse(String(run.startedAt ?? "")) });
     }
   } else if (trimmed && trimmed.startsWith("{")) {
     throw new Error("`t3 workflow list --json` did not return an array");
   } else {
     for (const line of text.split("\n")) {
       const [id, status, name] = line.trim().split(/\s+/);
-      if (id) rows.push({ id, status: status ?? "", name: name ?? "?", detail: "", pauses: "" });
+      if (id) rows.push({ id, status: status ?? "", name: name ?? "?", detail: "", pauses: "", startedAt: NaN });
     }
   }
   return rows;
@@ -468,14 +469,15 @@ export function markMergeGapTold(saved: Alerted, gap: MergeGap): void {
   saved.main.mergeGapTold = gap.lastMerge;
 }
 
-// The one message about everything a scan found that needs somebody: what is wrong, what it needs, then every other line whole.
+// The one message about everything a scan found that needs somebody: what is wrong, what it needs, then every other line whole. A red main has more than one line: its first is what is wrong.
 export function faultNotice(main: string[], stuck: string[]): string {
-  const [first, ...rest] = [...main, ...stuck];
+  const [first = "", ...rest] = [...main, ...stuck];
+  const [wrong, ...more] = first.split("\n");
   const needs = [
     ...(main.length > 0 ? ["look at main before the next merge: fix or revert what broke it, or find out why it has no record or cannot be read"] : []),
     ...(stuck.length > 0 ? ["fix, restart or end what stopped"] : []),
   ];
-  return [`Watchdog: ${first}`, `What it needs: ${needs.join("; ")}. The watchdog changed nothing.`, ...rest.map((line) => `- ${line}`)].join("\n");
+  return [`Watchdog: ${wrong}`, `What it needs: ${needs.join("; ")}. The watchdog changed nothing.`, ...more, ...rest.map((line) => `- ${line}`)].join("\n");
 }
 
 // Sends that message. Its lines go from the state file only when it was delivered, so any other end leaves them for the next scan.
@@ -592,21 +594,40 @@ async function scanLinkExpiry(p: ReturnType<typeof watchdogPaths>, now: number, 
 
 // Read the approved cadence even if a workflow has gone missing entirely.
 export function wakePeriods(raw: string) {
-  const periods = new Map<string, { everyMs?: number; dailyMs: number }>();
+  const periods = new Map<string, { everyMs?: number; dailyMs: number; dailyAt?: string }>();
   for (const entry of raw.split(/^  (?=[\w-]+:\s*$)/m)) {
     const name = /^([\w-]+):/.exec(entry)?.[1];
     if (!name || name === "watchdog-hourly" || !/^    kind: t3-workflow\s*$/m.test(entry)) continue;
     const interval = /^    schedule:\s*["']?every (\d+) (minutes|hours)\b/m.exec(entry);
     const everyMs = interval ? Number(interval[1]) * (interval[2] === "hours" ? 3_600_000 : 60_000) : undefined;
-    periods.set(name, { everyMs, dailyMs: DAY_MS });
+    const dailyAt = /^    schedule:\s*["']?daily (\d\d:\d\d)["']?\s*$/m.exec(entry)?.[1];
+    periods.set(name, { everyMs, dailyMs: DAY_MS, dailyAt });
   }
   return periods;
 }
 
-// "Any missed steward wake". Every schedule this host has approved and enabled (the approvals file says how often each fires) must have a workflows.jsonl row newer than its period plus slack
-// (a daily one: 26 hours; an `every` one: 1.5 periods). A weekday- or interval-gated steward logs a skip row every day, so its period is one day. A workflow with no row at all gets the same grace from
-// the first scan that saw it approved. A miss counts once per last row (so one miss is one alert) and clears when the workflow is on time again.
-function scanMissedWakes(now: number, alerted: Alerted, found: Candidates): void {
+// A daily schedule that shows no sign of life this long after its time was missed. The scan comes every 10 minutes, so it is told within the hour. (T3 skips a daily run it cannot start within 10 minutes.)
+const DAILY_LATE_MS = 40 * 60_000;
+// The last time the clock of this computer showed `HH:MM`, at or before `at`. T3 counts `daily` by the same clock.
+export function lastDue(at: number, time: string): number {
+  const [hour, minute] = time.split(":").map(Number);
+  const due = new Date(at);
+  due.setHours(hour, minute, 0, 0);
+  if (due.getTime() > at) due.setDate(due.getDate() - 1);
+  return due.getTime();
+}
+// When each workflow's newest run in T3's list started. A run that T3 skipped is not in the list.
+function newestStarts(rows: RunRow[]): Map<string, number> {
+  const starts = new Map<string, number>();
+  for (const { name, startedAt } of rows) if (startedAt > (starts.get(name) ?? 0)) starts.set(name, startedAt);
+  return starts;
+}
+
+// "Any missed steward wake". Every schedule this host has approved and enabled (the approvals file says how often each fires) must show a sign of life: a row in workflows.jsonl or, for a daily one, a run that started
+// (`starts`; the audit can run two hours before it writes its row). A daily one is missed 40 minutes after its time. When T3's list could not be read (`starts` undefined) it is missed 26 hours after its last row.
+// An `every` one is missed 1.5 periods after its last row. A weekday- or interval-gated steward logs a skip row every day, so its period is one day. A workflow with no row at all counts from
+// the first scan that saw it approved. A miss counts once per last row (so one miss is one alert) and clears when the workflow logs again.
+function scanMissedWakes(now: number, alerted: Alerted, found: Candidates, starts?: Map<string, number>): void {
   let raw: string;
   try {
     raw = fs.readFileSync(approvalsPath(), "utf8");
@@ -632,19 +653,31 @@ function scanMissedWakes(now: number, alerted: Alerted, found: Candidates): void
       }
     }
   }
-  for (const name of Object.keys(alerted.seen)) if (!names.includes(name)) delete alerted.seen[name];
+  for (const name of Object.keys(alerted.seen)) {
+    if (names.includes(name)) continue;
+    delete alerted.seen[name];
+    delete alerted.wake[name];
+  }
   for (const name of names) {
     const period = periods.get(name)!;
     const limit = period.everyMs ? Math.round(period.everyMs * 1.5) : period.dailyMs + DAILY_SLACK_MS;
     const lastAt = last[name];
     if (lastAt === undefined) alerted.seen[name] ??= new Date(now).toISOString();
     const since = lastAt ?? Date.parse(alerted.seen[name]);
-    if (now - since <= limit) {
-      delete alerted.wake[name];
+    const key = lastAt === undefined ? "never" : new Date(lastAt).toISOString();
+    let missed = now - since > limit;
+    if (period.dailyAt && starts) {
+      const due = lastDue(now - DAILY_LATE_MS, period.dailyAt);
+      // A start counts only while the day before has a row: a schedule that starts every day and never logs is told on the second day.
+      const started = since >= lastDue(due - 1, period.dailyAt) ? (starts.get(name) ?? 0) : 0;
+      missed = Math.max(since, started) < due;
+    }
+    if (!missed) {
+      // The same last row as the miss that was told: a run is going, or the list could not be read. That miss is not over.
+      if (alerted.wake[name] !== key) delete alerted.wake[name];
       if (lastAt !== undefined) delete alerted.seen[name];
       continue;
     }
-    const key = lastAt === undefined ? "never" : new Date(lastAt).toISOString();
     if (alerted.wake[name] === key) continue;
     alerted.wake[name] = key;
     found.missedWakes += 1;
@@ -1522,8 +1555,10 @@ async function scanCandidates(now: number, p: ReturnType<typeof watchdogPaths>, 
   }
 
   // 3. live T3 workflow runs: a failed run is stuck and counted here. A paused run is an open item (processOpenItems), not counted here. If the list itself cannot be had, that is a crash.
+  let starts: Map<string, number> | undefined;
   try {
     const text = p.t3ListFile ? fs.readFileSync(p.t3ListFile, "utf8") : await runText(p.t3Bin, ["workflow", "list", "--json"], { timeout: 5_000 });
+    starts = newestStarts(parseRuns(text));
     newStuckRuns(stuckRuns(text), alerted, found);
   } catch (err) {
     crash("`t3 workflow list` failed", err);
@@ -1566,7 +1601,7 @@ async function scanCandidates(now: number, p: ReturnType<typeof watchdogPaths>, 
 
   // 7. scheduled workflows that stopped waking
   try {
-    scanMissedWakes(now, alerted, found);
+    scanMissedWakes(now, alerted, found, starts);
   } catch (err) {
     crash("cannot check the scheduled wakes", err);
   }

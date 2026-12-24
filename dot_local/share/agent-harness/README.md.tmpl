@@ -494,8 +494,10 @@ jq -r 'select(.stage=="ask-owner" and .outcome=="ask-notified") | [.workflow,.ru
 jq -r 'select(.stage=="ask-owner" and .outcome=="ask-answered") | [.workflow,.ask,.choice,.waitMs] | @tsv' ~/.local/state/agent-ops/workflows.jsonl
 # notices that failed, and the share that were not delivered
 jq -s '[.[]|select(.stage=="ask-owner" and .outcome=="ask-notified" and (.notifyOff|not))] | {asks: length, notDelivered: ([.[]|select(.notified==false)]|length)}' ~/.local/state/agent-ops/workflows.jsonl
-# looks of the watchdog whose message was not sent (each one goes out at the next look: change course when two in a row are here)
-jq -r 'select(.workflow=="watchdog-hourly" and .outcome=="notice-unsent") | .utc' ~/.local/state/agent-ops/workflows.jsonl
+# questions that stewards and the watchdog opened in the last 7 days on this computer (should be 0)
+jq -s '[.[] | select(.utc >= (now-7*86400|todate) and .stage=="ask-owner" and .outcome=="ask-notified" and (.workflow//""|test("^(steward|watchdog)")))] | length' ~/.local/state/agent-ops/workflows.jsonl
+# what they found in the last 7 days with no row that its message was sent (should print nothing: one line is enough to change course)
+jq -rs '([.[] | select(.outcome=="run-end-notified" or .outcome=="delivered") | .run // empty] | unique) as $sent | .[] | select(.utc >= (now-7*86400|todate)) | select((.workflow//""|startswith("steward")) and .outcome=="flagged" and (.run|IN($sent[])|not) or .outcome=="notice-unsent") | [.utc, .workflow, .run // "-", .outcome] | @tsv' ~/.local/state/agent-ops/workflows.jsonl
 ```
 
 {{ if eq .profile "personal" -}}
