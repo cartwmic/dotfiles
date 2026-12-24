@@ -104,7 +104,8 @@ class ApplyCursor(unittest.TestCase):
                     self.assertNotIn("${T3CODE_THREAD_ID:-}", json.dumps(entry))  # the shell form is never written
                 self.assertEqual(got["shartifacts"]["headers"]["X-Thread"], "${env:T3CODE_THREAD_ID}")
                 self.assertEqual(got["shartifacts"]["headers"]["X-Origin"], "work" if profile == "axon-work-computer" else "personal")
-                self.assertEqual(got["context7"]["headers"]["CONTEXT7_API_KEY"], dummy(CONTEXT7_REF))
+                # Cursor cannot fetch a key when it connects, so on personal the service is used without one.
+                self.assertEqual(got["context7"].get("headers"), {"CONTEXT7_API_KEY": dummy(CONTEXT7_REF)} if profile == "axon-work-computer" else None)
                 self.assertTrue(got["rea"]["command"].endswith("/.local/share/mise/shims/rea"))
                 self.assertEqual(got["rea"]["args"], ["mcp"])
 

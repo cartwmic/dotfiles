@@ -75,9 +75,19 @@ class AntigravityParity(unittest.TestCase):
         self.assertIn("hindsight", a.servers())
         self.assertNotIn("X-Thread", a.servers()["hindsight"].get("headers", {}))
 
+    def with_a_secret_url(self, a):
+        """Adds a server whose URL is a secret: the personal profile has none of its own that is read at the apply."""
+        for path, key, entry in ((a.tmp / "canonical/mcp/servers.json", "mcpServers", {"secret-url": {"type": "http", "url": "${SECRET_URL}"}}),
+                                 (a.tmp / "adapters/claude/mcp-secrets.json", "substitutions", {"SECRET_URL": {"op": "op://test/secret/url"}})):
+            data = json.loads(path.read_text())
+            data[key].update(entry)
+            path.write_text(json.dumps(data))
+        return a
+
     def test_secrets_resolve_through_the_claude_adapters_references(self):
-        a = self._fresh_or_shared()
-        self.assertIn("read", a.calls.read_text() if a.calls.exists() else "", "no 1Password read happened, so a secret-bearing server could not resolve")
+        a = self.with_a_secret_url(Apply(self))
+        a.run()
+        self.assertEqual(a.servers()["secret-url"]["serverUrl"], "https://secret.example.test/op---test-secret-url")
 
     def test_every_canonical_skill_reaches_the_folder_agy_reads(self):
         a = self._fresh_or_shared()
@@ -151,12 +161,11 @@ class AntigravityParity(unittest.TestCase):
         self.assertTrue(left["hindsight"].startswith("excluded"), left)
 
     def test_a_server_whose_secret_cannot_be_resolved_is_left_out_and_recorded(self):
-        a = Apply(self, token=False)  # no 1Password token: every server that needs a secret is dropped by the shared render
+        a = self.with_a_secret_url(Apply(self, token=False))  # no 1Password token: every server that needs a secret is dropped by the shared render
         a.run()
         left = {r["server"]: r["detail"] for r in self.records(a) if r["action"] == "mcp-left-out"}
-        gone = sorted(set(access.servers("personal")) - exclusions() - set(a.servers()))
-        self.assertTrue(gone, "the fixture should drop at least one server")
-        self.assertEqual(sorted(n for n in left if left[n].startswith("secret-unavailable")), gone)
+        self.assertNotIn("secret-url", a.servers())
+        self.assertEqual([n for n in left if left[n].startswith("secret-unavailable")], ["secret-url"])
 
     def test_the_instructions_carry_every_canonical_file_on_personal(self):
         def render(text):

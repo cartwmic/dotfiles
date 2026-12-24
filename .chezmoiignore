@@ -180,6 +180,11 @@ bin/**
 {{- end }}
 
 {{- if ne .profile "personal" }}
+# mcp_key_header.sh: Claude Code and Codex run it to fetch an MCP server's key when they connect. The work computer's settings keep the key as before, so nothing there calls it.
+.local/user_scripts/mcp_key_header.sh
+{{- end }}
+
+{{- if ne .profile "personal" }}
 # The Gitea credential helper names the homelab Gitea host and a 1Password item: personal infrastructure, kept off the work machine (script 76 is what points git at it).
 .local/bin/git-credential-gitea-op
 {{- end }}

@@ -765,6 +765,23 @@ The apply script:
    harnesses do not need the variable at runtime.
 4. If a managed placeholder cannot be resolved from 1Password or the existing
    environment, it omits only the affected server from that render.
+{{- if eq .profile "personal" }}
+
+To keep a header's key out of the settings, add `"fetch": "on-connect"` to its
+mapping (Context7 has it). The header's canonical value must be exactly
+`${NAME}`. The script then never reads the key. Each program fetches it through
+`op_read_cached.sh` when it connects:
+
+| Program | What is written | When the key cannot be read |
+|---|---|---|
+| Claude Code | `headersHelper`: `mcp_key_header.sh HEADER op://...` | connects without the header |
+| Codex | `http_headers_helper`: the same command | connects without the header |
+| Pi | the header as `!op_read_cached.sh op://...` | starts, and marks that one server failed |
+| Cursor, Antigravity | no header: neither can run a command for one | always connects without it |
+
+`mcp_key_header.sh` adds a `header-left-out` line (never a value) to
+`~/.local/state/agent-harness/op-read-cached.jsonl` each time it finds no key.
+{{- end }}
 
 Guidelines:
 

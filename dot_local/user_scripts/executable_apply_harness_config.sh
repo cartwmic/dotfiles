@@ -39,7 +39,15 @@ ensure_parent() {
 # The one owner-only writer. Every generated file that can hold a resolved value goes through it, and so do the Pi and Cursor
 # MCP files: a new file is created with the given mode (0600, or 0700 for the executable Claude script), and an existing
 # one is narrowed to it. Use it as: python_private FILE... <<'PY' ... PY, the Python on stdin; sys.argv[1:] are the arguments.
-WRITE_PRIVATE_PY='import os, sys
+# fetch_header is here because the Claude and Codex writers share it.
+WRITE_PRIVATE_PY='import os, shlex, sys
+def fetch_header(server):
+    # The command that prints a server header kept in 1Password (its headerRefs) as a JSON object, or None. One header per server.
+    if not server.get("headerRefs"):
+        return None
+    [(header, ref)] = server["headerRefs"].items()
+    return shlex.join([os.path.expanduser("~/.local/user_scripts/mcp_key_header.sh"), header, ref])
+
 def write_private(path, text, mode=0o600):
     # The file can hold a resolved value such as an API key, so only its owner may read it.
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
@@ -87,6 +95,9 @@ resolve_secret() {
 #   first:  write the canonical servers to OUT_FILE; with a secrets file, print its (placeholder, op reference) pairs for the shell
 #           to resolve; without one there is nothing to resolve first, so the inline pass follows in the same process.
 #   inline: the inline pass alone, after the shell exported the resolved secrets (it reads OUT_FILE back, as it always did).
+# A secret whose adapter entry says "fetch": "on-connect" is never read here. A header that is exactly its placeholder moves from the
+# "headers" of the server to "headerRefs" ({header: op reference}), and each writer below turns that into its own program way to fetch it.
+# Anywhere else such a placeholder stays unresolved, so the inline pass leaves that server out.
 RENDER_MCP_PY='import json
 import os
 import pathlib
@@ -141,13 +152,26 @@ if phase == "inline":
     inline_pass()
 else:
     canonical = json.loads(pathlib.Path(mcp_file).read_text())
-    write_private(pathlib.Path(out_file), json.dumps(canonical, indent=2) + "\n")
+    refs = {}  # placeholder -> op reference
+    on_connect = {}  # "${placeholder}" -> op reference, for the ones the program fetches itself
     if secrets_arg:
         data = json.loads(pathlib.Path(secrets_arg).read_text())
         for placeholder, mapping in data.get("substitutions", {}).items():
             op_ref = mapping.get("op") if isinstance(mapping, dict) else None
-            if op_ref:
-                print(f"{placeholder}\t{op_ref}")
+            if op_ref and mapping.get("fetch") == "on-connect":
+                on_connect["${" + placeholder + "}"] = op_ref
+            elif op_ref:
+                refs[placeholder] = op_ref
+    for server in canonical.get("mcpServers", {}).values():
+        headers = server.get("headers") or {}
+        moved = {name: on_connect[value] for name, value in headers.items() if value in on_connect}
+        if moved:
+            server["headerRefs"] = moved
+            server["headers"] = {name: value for name, value in headers.items() if name not in moved}
+    write_private(pathlib.Path(out_file), json.dumps(canonical, indent=2) + "\n")
+    if secrets_arg:
+        for placeholder, op_ref in refs.items():
+            print(f"{placeholder}\t{op_ref}")
     elif inline == "1":
         inline_pass()
 '
@@ -296,6 +320,8 @@ data = json.loads(mcp_file.read_text())
 servers = data.get("mcpServers", {})
 
 env_ref_re = re.compile(r"\$\{([A-Z_][A-Z0-9_]*)\}")
+# Compared only when a server here has a helper, so the script of a profile without one keeps its bytes.
+compare_helper = ", 'headersHelper': e.get('headersHelper')" if any(cfg.get("headerRefs") for cfg in servers.values()) else ""
 
 lines = [
     "#!/bin/sh",
@@ -323,7 +349,7 @@ lines = [
     "    stored = None",
     "def norm(e):",
     "    return {'type': e.get('type', 'stdio'), 'command': e.get('command'), 'url': e.get('url'), 'args': e.get('args') or [],",
-    "            'env': e.get('env') or {}, 'headers': e.get('headers') or {}}",
+    "            'env': e.get('env') or {}, 'headers': e.get('headers') or {}" + compare_helper + "}",
     "sys.exit(10 if stored is None else (0 if norm(stored) == norm(desired) else 11))",
     "EOF",
     "}",
@@ -356,6 +382,11 @@ for name, cfg in servers.items():
             f"sync_server {json.dumps(name)} {shlex.quote(json.dumps(desired))} \"${{CLAUDE_BIN:-claude}}\" mcp add -s user {json.dumps(name)}{env_opts} -- {cmd}"
             + (f" {args}" if args else "")
         )
+    elif cfg.get("headerRefs"):
+        # `mcp add` has no option for a headersHelper, so this entry goes in as JSON.
+        desired = {"type": "http", "url": cfg["url"], "headers": cfg.get("headers") or {}, "headersHelper": fetch_header(cfg)}
+        entry = shlex.quote(json.dumps(desired))
+        lines.append(f"sync_server {json.dumps(name)} {entry} \"${{CLAUDE_BIN:-claude}}\" mcp add-json -s user {json.dumps(name)} {entry}")
     elif cfg.get("type") == "http" or "url" in cfg:
         parts = [f"\"${{CLAUDE_BIN:-claude}}\" mcp add -s user --transport http {json.dumps(name)} {json.dumps(cfg['url'])}"]
         required_env_names = []
@@ -469,6 +500,8 @@ for name, cfg in servers.items():
                 + ", ".join(f"{json.dumps(k)} = {json.dumps(v)}" for k, v in from_env.items())
                 + " }"
             )
+        if fetch_header(cfg):
+            lines.append(f"http_headers_helper = {json.dumps(fetch_header(cfg))}")
         lines.append("")
     else:
         lines.append(f"# Skipped {name}: unsupported MCP shape")
@@ -746,6 +779,9 @@ for server in harness_servers.values():
         m = re.fullmatch(r"\$\{([A-Z_][A-Z0-9_]*):-\}", value) if isinstance(value, str) else None
         if m:
             headers[key] = '!printf %s "${' + m.group(1) + ':-none}"'
+    # A header kept in 1Password: Pi runs the command when it connects. When it fails, Pi starts without that one server.
+    for key, ref in server.pop("headerRefs", {}).items():
+        server["headers"][key] = "!" + shlex.join([os.path.expanduser("~/.local/user_scripts/op_read_cached.sh"), ref])
 
 if target_path.exists():
     existing = json.loads(target_path.read_text())
@@ -793,7 +829,8 @@ apply_pi() {
 # Cursor's own form: a remote server is {"url", "headers"}, a local one {"command", "args", "env"}, and an environment
 # variable read at run time is ${env:NAME} (the canonical ${NAME} and ${NAME:-} become that). Secrets resolve as they do for Claude
 # (the claude adapter's 1Password references are reused, so a secret added for Claude reaches Cursor with no second list), and a
-# server whose secret is unavailable is left out. Servers this script wrote on an earlier apply and that are no longer rendered
+# server whose secret is unavailable is left out. Cursor cannot run a command for a header, so a header the other programs fetch when they
+# connect (headerRefs) is left out and the server is used without it. Servers this script wrote on an earlier apply and that are no longer rendered
 # are pruned (the record is generated/cursor/mcp-managed.json); entries it never wrote, and every other key, are kept. A file
 # that is not a JSON object is left as it is. The file is kept 0600 (owner only), whether this run rewrites it or finds it current.
 # Nothing prints a URL or key.
@@ -898,7 +935,7 @@ apply_cursor() {
 # agy's form: {"mcpServers": {name: {"command", "args", "env", "disabled": false} | {"serverUrl", "headers", "disabled": false}}}. Secrets resolve as they do for
 # Claude (its 1Password references are reused); a server whose secret is unavailable is left out. agy has no documented syntax for an environment variable
 # read at run time, so a header or env value that holds a ${NAME} reference is dropped (the X-Thread header of hindsight), and a server whose command, args or
-# URL holds one is left out; no literal ${ ever reaches the file. Local servers named in the pi-mcp-lazy list are wrapped, as for Claude and Codex. Servers this
+# URL holds one is left out; no literal ${ ever reaches the file. It cannot run a command for a header either, so headerRefs are left out, as for Cursor. Local servers named in the pi-mcp-lazy list are wrapped, as for Claude and Codex. Servers this
 # script wrote on an earlier apply and that are no longer rendered are pruned (record: generated/antigravity/mcp-managed.json); entries it never wrote, and every
 # other key, are kept. A file that is not a JSON object is left as it is. The file is kept 0600. Nothing prints a URL or key.
 merge_antigravity_mcp() {

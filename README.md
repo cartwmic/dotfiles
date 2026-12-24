@@ -331,7 +331,7 @@ Behavior:
 Notes:
 
 - Harness-specific MCP secrets can be mapped in adapter metadata under `~/.local/share/agent-harness/adapters/<harness>/mcp-secrets.json`.
-- Secret-backed adapter metadata is resolved through the 1Password CLI via `op read`.
+- Secret-backed adapter metadata is resolved through the 1Password CLI via `op read`. On personal machines a header marked `"fetch": "on-connect"` is not: Claude Code, Codex and Pi fetch it when they connect ([agent-harness README](./dot_local/share/agent-harness/README.md.tmpl#add-harness-specific-mcp-secrets)).
 - Harness instruction files are hand-maintained and split: repo [AGENTS.md](./AGENTS.md) (chezmoi source, not deployed), Pi-global [dot_pi/private_agent/literal_AGENTS.md.tmpl](./dot_pi/private_agent/literal_AGENTS.md.tmpl) (`~/.pi/agent/AGENTS.md`). Claude still uses `~/.claude/CLAUDE.md`; Codex still uses `~/.codex/AGENTS.md`.
 
 ## Pi settings (`~/.pi/agent/settings.json`)

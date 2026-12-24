@@ -136,7 +136,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/node-no-leak/` | `scripts/node-test-leak-guard.mjs`, which fails a node test that leaves state changed. |
 | `tests/omarchy-remote-unlock/` | scripts/omarchy-remote-unlock.sh against throwaway local sshd servers with a fake password agent. |
 | `tests/op-install/` | The password manager install step, as chezmoi runs it. |
-| `tests/op-token/` | `resolve_secret` in `apply_harness_config.sh`. |
+| `tests/op-token/` | `resolve_secret` in `apply_harness_config.sh`; the key Claude Code, Codex and Pi fetch when they connect (`test_mcp_key_header.py`, and by hand with the installed programs `proof_mcp_key.py`). |
 | `tests/pi-agents-render/` | Render dot_pi/private_agent/literal_AGENTS.md.tmpl for both desktop profiles with the real chezmoi. |
 | `tests/pi-idle-rss/` | `pi_idle_rss.py`: idle memory use of disposable interactive Pi sessions. |
 | `tests/pi-mcp-lazy/` | Lazy start of MCP servers in Pi, with a fake idle clock. |
