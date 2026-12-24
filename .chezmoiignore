@@ -416,6 +416,13 @@ Library/LaunchAgents/local.heavy-gate-watchdog.plist
 .config/agent-harness/agent-host-follow
 {{- end }}
 
+{{- if not (includeTemplate "plane_shared" . | fromJson).host }}
+# 1Password's extension in the daily Chromium: the command, its policy and the script that runs it. Only on omarchy, as the owner approved it: no other computer, personal Linux or not.
+.local/bin/browser-1password
+.local/share/chromium-policies/1password-extension.json
+96_chromium_1password_linux.sh
+{{- end }}
+
 {{- /* main-audit on/off (the same logic is in run_onchange_after_97_main_audit_systemd.sh.tmpl; keep the two in step). chezmoi data mainAudit.enabled is "true" or "false". Default: true on the personal profile on Linux, false elsewhere.
 Personal Linux is the only place the timer can run, so `true` anywhere else fails the render, and any other value fails too, so a typo applies nothing. It reads this host's own home, not agentHost.disableTimers. */ -}}
 {{- $mainAuditDefault := and (eq (printf "%v" (dig "profile" "" .)) "personal") (eq .chezmoi.os "linux") -}}

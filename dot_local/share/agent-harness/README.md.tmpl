@@ -539,6 +539,9 @@ Agents drive one browser: Michael's daily browser, through the **OpenCode Browse
 | Setup | `run_onchange_after_91_browse_setup.sh.tmpl` | runs on apply when the pin changes: `browse update --mode off` |
 | Download helper | `dot_local/bin/executable_agent-download` | `~/.local/bin/agent-download` |
 | Managed Chromium policy (personal Linux) | `dot_local/share/chromium-policies/browse-extension.json` and `run_onchange_after_96_chromium_browse_policy_linux.sh.tmpl` | `/etc/chromium/policies/managed/browse-extension.json` (force-installs the extension) |
+{{- if and (eq .profile "personal") (eq .chezmoi.os "linux") }}
+| 1Password's extension (only on omarchy) | `dot_local/bin/executable_browser-1password`, `dot_local/share/chromium-policies/1password-extension.json` and `run_onchange_after_96_chromium_1password_linux.sh.tmpl` | `/etc/chromium/policies/managed/1password-extension.json` (installs the extension) and the line `chromium` in `/etc/1password/custom_allowed_browsers` (lets the 1Password app talk to it) |
+{{- end }}
 | Retirement (personal Linux) | `run_once_after_78_retire_agent_chrome.sh` | stops, disables and removes `agent-chrome.service`; never touches `~/.local/share/agent-chrome-profile` |
 | Skill | `canonical/skills/using-browse/SKILL.md.tmpl` (one file; the start step, the retry rule and the outside-the-page steps) | every harness |
 
@@ -555,7 +558,9 @@ How it works: `browse mcp` is a stdio proxy that starts a relay (`127.0.0.1:1998
 **Downloads: `agent-download`.** Browse has no download tool. The daily browser puts a click's download in its download folder, and `agent-download` watches that folder: `mark`, then `wait --mark` returns the new file's path.
 
 {{ if and (eq .profile "personal") (eq .chezmoi.os "linux") -}}
-**Sign-in.** Chromium on personal Linux has no 1Password extension: it was in the separate agent Chrome, retired on 10 December 2026. Agents read a password from the `developer` vault with `op` and pipe it through Browse into the password field; agents may use a passkey, but this browser has none for them yet. The steps are in the `using-browse` skill.
+**Sign-in.** Chromium on omarchy, and on no other computer, has 1Password's extension, linked to the 1Password app: it is open while the owner has the app unlocked. The owner unlocks it; no agent types, sees or stores that password. Agents use only the menu the extension shows under a sign-in field, for the site the task needs, and no work login unless the owner asked for exactly that. When 1Password is locked or has no login there, they read the password from the `developer` vault with `op` and pipe it through Browse into the password field. The steps are in the `using-browse` skill.
+
+`browser-1password off` takes the extension and the link out, and later applies keep them out; `browser-1password on` puts them back; `browser-1password status` says which. After `on` for the first time, quit the 1Password app, open it again and unlock it: it reads the list of allowed browsers when it starts. The owner can also switch the extension off on `chrome://extensions`. How long it stays open is a setting of the app (Settings, Security).
 {{- else -}}
 **The 1Password popup: `agent-desktop`.** Browse cannot see it. `agent-desktop focus chromium` (Linux) or `agent-desktop focus "Google Chrome"` (Mac) raises the daily browser's window first; then `agent-desktop key x ctrl shift` (Linux) or `agent-desktop key x cmd shift` (Mac) opens the popup. See [agent-desktop](../../../docs/agent-desktop.md).
 {{- end }}
