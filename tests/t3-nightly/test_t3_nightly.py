@@ -472,6 +472,7 @@ class App(http.server.BaseHTTPRequestHandler):
         s.asked.append((asked["tag"], asked["payload"]))
         does = s.script.pop(0)
         if does == "quiet":   # a long download: the client has to keep the link alive
+            self.connection.settimeout(10)
             assert self.read() == (1, b'{"_tag":"Ping"}')
             self.write(b'{"_tag": "Pong"}')
             does = "ready"
@@ -564,7 +565,8 @@ class DesktopApp(Case):
     def test_the_app_may_install_something_newer_than_asked(self):
         self.assertEqual(self.pair(), "stored")
         newer = "0.1.18-nightly.20261225.6733"
-        self.assertEqual(self.night("ready", "installs", brings=newer)["after"], newer)
+        line = self.night("ready", "installs", brings=newer)
+        self.assertEqual((line["result"], line["after"], self.told), ("done", newer, []))
 
     def test_a_machine_that_is_asleep_is_skipped_without_a_message(self):
         self.assertEqual(self.pair(), "stored")
