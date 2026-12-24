@@ -495,7 +495,7 @@ class LinuxPoolsTest(unittest.TestCase):
     def test_the_package_leg_is_the_one_that_installs_and_checks_them(self):
         mod = load_runner()
         workflow = (REPO / ".github/workflows/ci.yml").read_text()
-        steps = workflow.split("\n  tests:\n")[1].split("\n  release-pins:\n")[0].split("\n      - ")
+        steps = workflow.split("\n  tests:\n")[1].split("\n  mise-tests:\n")[0].split("\n      - ")
         where = lambda command: next(i for i, step in enumerate(steps) if f"\n        run: {command}\n" in f"{step}\n")
         put, tests, check = (where(command) for command in ("scripts/ci-package-stand-ins.sh install",
                              "mkdir -p /dev/shm/ci-tmp && TMPDIR=/dev/shm/ci-tmp scripts/ci-linux.sh", "scripts/ci-package-stand-ins.sh check"))
@@ -544,7 +544,7 @@ class LinuxPoolsTest(unittest.TestCase):
     def test_every_pool_has_a_required_matrix_job_and_timing_is_advisory(self):
         mod = load_runner()
         workflow = (REPO / ".github/workflows/ci.yml").read_text()
-        linux = workflow.split("\n  tests:\n")[1].split("\n  release-pins:\n")[0]
+        linux = workflow.split("\n  tests:\n")[1].split("\n  mise-tests:\n")[0]
         self.assertIn(f"shard: {list(range(1, mod.LINUX_LEGS + 1))}", linux)
         self.assertIn("CI_POOL_SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}", linux)
         self.assertIn("fail-fast: false", linux)

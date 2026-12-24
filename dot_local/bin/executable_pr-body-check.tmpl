@@ -28,8 +28,8 @@ if [ -n "${1:-}" ] && [ "${1#-}" = "$1" ]; then
 fi
 {{- if eq .profile "personal" }}
 # Personal profile only (this block is rendered by chezmoi on `personal`; the work render holds none of it): the Plane key gate. Every PR body must hold a `Plane: PROJ-N` line naming a work item
-# that exists in the personal Plane, checked with `plane-item exists` by ~/.local/share/agent-harness/hooks/pr_plane_key.py. A script-made pin or release PR (title, branch and files all matching) may
-# carry `Plane: none` or no line, in the forms that name a PR. A missing key, a key Plane does not have and any Plane error is a refusal, never a pass. The gate runs first, before the
+# that exists in the personal Plane, checked with `plane-item exists` by ~/.local/share/agent-harness/hooks/pr_plane_key.py. `Plane: none`,
+# a missing key, a key Plane does not have and any Plane error is a refusal, never a pass. The gate runs first, before the
 # public-text and coordinator work, in the merge form and in the --body-file form alike.
 # The profile is also read at run time: a missing, unreadable or other value is a refusal (agent-refuse rule profile-unknown), never a fall back to the work behaviour.
 pbc_profile=$(cat "$HOME/.local/share/agent-harness/hooks/profile" 2>/dev/null) || pbc_profile=

@@ -8,6 +8,10 @@
 # $XDG_STATE_HOME/agent-harness/retire-rust-lean-change.jsonl.
 # chezmoi records a run_once script only when it succeeds, so a failed removal fails the apply and the next apply runs this again. This file changed
 # when the skill retired (2026-12-05), so chezmoi runs it once more on every machine that has the kit; that run is harmless when both files are gone.
+{{- if eq .profile "personal" }}
+# On the personal profile it also removes the Loop Engine importer (2026-12-24). .chezmoiremove cannot: the work computer still gets that file, and chezmoi
+# skips a removal it also ignores. The work text of this script stays as it was, so the script does not run there again.
+{{- end }}
 set -eu
 log() { printf '[retire_rust_lean_change] %s: %s\n' "$1" "$2"; }
 
@@ -15,7 +19,7 @@ wrapper="$HOME/.local/share/agent-kit/bin/lean-change"
 shim="${MISE_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/mise}/shims/lean-change"
 removed=
 
-for file in "$wrapper" "$shim"; do
+for file in "$wrapper" "$shim"{{ if eq .profile "personal" }} "$HOME/.local/user_scripts/import_release_skills.py"{{ end }}; do
   if [ -e "$file" ] || [ -L "$file" ]; then
     rm -f "$file"
     removed="$removed $file"

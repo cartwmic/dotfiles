@@ -612,51 +612,27 @@ class PinsOnlyTests(Fixture):
                 self.assertIn("pins: 0.9.0 -> 1.0.0", result.stdout)
                 self.assertIn("dry run: nothing written", result.stdout)
 
-    def test_manual_pin_preview_and_apply_follow_the_managed_file(self):
-        guide = source_tree.ScratchChezmoi()
-        mise = self.source / "dot_config/mise"
-        (mise / "conf.d").mkdir()
-        shutil.copy(ROOT / "dot_config/mise/.chezmoiignore", mise)
-        shutil.copy(ROOT / "dot_config/mise/conf.d/00-personal.toml.tmpl", mise / "conf.d")
-        (mise / "conf.d/container.toml.tmpl").write_text('{{ include "dot_config/mise/config.toml" }}')
-        (self.source / ".chezmoiignore").write_text(
-            '{{ if (includeTemplate "container" . | fromJson).enabled }}\n.config/mise/config.toml\n'
-            '{{ else }}\n.config/mise/conf.d/container.toml\n{{ end }}\n')
-        shutil.copytree(ROOT / ".chezmoitemplates", self.source / ".chezmoitemplates")
-        for profile, pod, target in (("personal", False, "conf.d/00-personal.toml"),
-                                     ("personal", True, "conf.d/container.toml"),
-                                     ("axon-work-computer", False, "config.toml")):
-            if pod and sys.platform != "linux":
-                continue
-            with self.subTest(profile=profile, pod=pod):
-                home = self.dir / (profile + str(pod))
-                (home / ".config/mise/conf.d").mkdir(parents=True)
-                (home / ".local/share/agent-harness/canonical/skills").mkdir(parents=True)
-                config = home / ".config/chezmoi/chezmoi.json"
-                config.parent.mkdir(parents=True)
-                config.write_text(json.dumps({"data": {"profile": profile, "container": {"enabled": pod}}}))
-                env = {"HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config"), "PATH": str(self.bin) + os.pathsep + os.environ["PATH"]}
-                result = self.run_tool("import", "v1.0.0", "--source", str(self.source), "--pins", "--apply", **env)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                if profile == "personal":
-                    data = json.dumps({"container": {"enabled": pod}})
-                    readme = guide.run("cat", "--override-data", data, guide.home / ".local/share/agent-harness/README.md", text=True, check=True)
-                    preview, = [line.strip() for line in readme.stdout.splitlines()
-                                if line.strip().startswith("chezmoi ") and "~/.config/mise/" in line
-                                and {"apply", "--dry-run"} <= set(line.split())]
-                    env["REPO"] = str(self.source)
-                else:
-                    preview = next(line for line in result.stdout.splitlines() if {"apply", "--dry-run"} <= set(line.split()))
-                    preview = preview.split("; ")[1].removesuffix(",")
-                dest = home / ".config/mise" / target
-                for command in (preview, preview.replace(" --dry-run", "").replace(" --verbose", "")):
-                    done = subprocess.run(["sh", "-ec", command], env=env, capture_output=True, text=True, timeout=60)
-                    self.assertEqual(done.returncode, 0, done.stderr)
-                    if command == preview:
-                        self.assertIn(".config/mise/" + target, done.stdout)
-                        self.assertFalse(dest.exists())
-                self.assertIn("1.0.0", dest.read_text())
-                self.assertEqual(list((home / ".config/mise").rglob("*.toml")), [dest])
+    def test_the_previewed_pin_apply_on_the_work_computer_writes_the_shared_mise_file(self):
+        """The importer is on the work computer only (.chezmoiignore); the preview command it prints there names the file chezmoi manages."""
+        home = self.dir / "work"
+        (home / ".config/mise").mkdir(parents=True)
+        (home / ".local/share/agent-harness/canonical/skills").mkdir(parents=True)
+        config = home / ".config/chezmoi/chezmoi.json"
+        config.parent.mkdir(parents=True)
+        config.write_text(json.dumps({"data": {"profile": "axon-work-computer"}}))
+        env = {"HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config"), "PATH": str(self.bin) + os.pathsep + os.environ["PATH"]}
+        result = self.run_tool("import", "v1.0.0", "--source", str(self.source), "--pins", "--apply", **env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        preview = next(line for line in result.stdout.splitlines() if {"apply", "--dry-run"} <= set(line.split()))
+        preview = preview.split("; ")[1].removesuffix(",")
+        dest = home / ".config/mise/config.toml"
+        for command in (preview, preview.replace(" --dry-run", "").replace(" --verbose", "")):
+            done = subprocess.run(["sh", "-ec", command], env=env, capture_output=True, text=True, timeout=60)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            if command == preview:
+                self.assertIn(".config/mise/config.toml", done.stdout)
+                self.assertFalse(dest.exists())
+        self.assertIn("1.0.0", dest.read_text())
 
     def release_repo(self, files):
         repo = self.dir / "release-repo"

@@ -785,7 +785,7 @@ class HiddenRed(base.Fixture):
         self.assertEqual({l["repo"] for l in self.log_lines()}, {"cartwmic/dotfiles", "cartwmic/loop-engine", "cartwmic/alert-steward", "cartwmic/retro"})
 
     def test_the_since_table_gives_every_gated_workflow_repo_a_full_sha_and_the_journal_none(self):
-        gate = base.PinFixCopiesMatchTheirSources.load("gate_since_under_test", "dot_local/bin/executable_ci-main-status")
+        gate = base.load_script("gate_since_under_test", "dot_local/bin/executable_ci-main-status")
         for name, spec in gate.REPOS.items():
             if spec and "workflow" in spec:
                 self.assertRegex(spec.get("since", ""), r"^[0-9a-f]{40}$", name)

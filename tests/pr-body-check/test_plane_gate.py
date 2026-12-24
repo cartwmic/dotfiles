@@ -87,8 +87,8 @@ exit 0
 '''
 
 
-def pr(title="feat: x", branch="feature/x", files=("a.py",), body="", changed=None):
-    return {"title": title, "headRefName": branch, "files": [{"path": p} for p in files], "changedFiles": len(files) if changed is None else changed, "body": body}
+def pr(title="feat: x", branch="feature/x", files=("a.py",), body=""):
+    return {"title": title, "headRefName": branch, "files": [{"path": p} for p in files], "changedFiles": len(files), "body": body}
 
 
 def green():
@@ -252,7 +252,7 @@ class PlaneKey(Gate):
         result = self.run_shim("cartwmic/dotfiles", "12")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.lines("plane"), ["exists AGENT-12"])
-        self.assertIn("pr view 12 --json body,title,headRefName,files,changedFiles --repo cartwmic/dotfiles", self.lines("gh")[0])
+        self.assertIn("pr view 12 --json body --repo cartwmic/dotfiles", self.lines("gh")[0])
         order = self.lines("order")
         self.assertTrue(order[0].startswith("public-text-check "), "the gate ran first and passed; public-text-check is next")
         self.assertEqual([x for x in order if x.startswith("node")], [], "personal never starts the coordinator check")
@@ -329,34 +329,25 @@ class PlaneKey(Gate):
         self.assertNotIn("secret", self.pbc_log.read_text())
 
 
-class PlaneNoneExemption(Gate):
-    PINS = {
-        "loop-engine-pin": ("cartwmic/dotfiles", "feat(loop-engine): bump pins to 0.9.0", "loop-engine-v0.9.0",
-                            ["dot_config/mise/config.toml", "dot_local/share/agent-harness/canonical/skills/x/SKILL.md"]),
-        "loop-engine-release-prep": ("cartwmic/loop-engine", "release: prepare v0.9.0", "release/0.9.0", ["CHANGELOG.md", "Cargo.toml", "Cargo.lock"]),
-    }
-
+class PlaneNoneIsRefused(Gate):
     KIT_PIN = ["dot_local/share/agent-kit/package.json", "dot_local/share/agent-kit/package-lock.json"]
-    RETIRED = {   # what the two agent-kit version scripts made: retired, so each is a pull request like any other (docs/agent-kit-frozen.md)
+    RETIRED = {   # what the retired version scripts made: each is a pull request like any other
         "agent-kit pin": ("cartwmic/dotfiles", "chore(agent-kit): pin @cartwmic/agent-kit 1.2.3", "agent-kit-v1.2.3", KIT_PIN),
         "agent-kit release": ("cartwmic/agent-kit", "release: v1.2.3", "release/1.2.3", ["package.json", "package-lock.json"]),
-        "a loop-engine pin that also moves the agent-kit pin": ("cartwmic/dotfiles", "feat(loop-engine): bump pins to 0.9.0", "loop-engine-v0.9.0", ["dot_config/mise/config.toml", *KIT_PIN]),
+        "loop-engine pin": ("cartwmic/dotfiles", "feat(loop-engine): bump pins to 0.9.0", "loop-engine-v0.9.0", ["dot_config/mise/config.toml"]),
+        "loop-engine release": ("cartwmic/loop-engine", "release: prepare v0.9.0", "release/0.9.0", ["CHANGELOG.md", "Cargo.toml", "Cargo.lock"]),
     }
 
     def merge(self, repo, **kw):
         self.set_pr(pr(**kw))
         return self.run_shim(repo, "12")
 
-    def test_an_agent_kit_version_pr_needs_a_work_item_like_any_other_and_passes_with_one(self):
+    def test_a_version_pr_of_a_retired_script_needs_a_work_item_like_any_other_and_passes_with_one(self):
         for label, (repo, title, branch, files) in self.RETIRED.items():
             made = dict(title=title, branch=branch, files=files)
             for body in ("", "Plane: none (script-made)\n"):
                 with self.subTest(label=label, body=body):
-                    self.pbc_log.unlink(missing_ok=True)
-                    refused = self.merge(repo, body=body, **made)
-                    self.refused(refused, 1)
-                    self.assertNotIn("agent-kit pin", refused.stderr)   # the list of script-made kinds in the refusal
-                    self.assertNotIn("exempt", [row["outcome"] for row in self.rows()])
+                    self.refused(self.merge(repo, body=body, **made), 1)
             with self.subTest(label=label, body="a real key"):
                 self.assertEqual(self.merge(repo, body="Plane: AGENT-12\n", **made).returncode, 0)
 
@@ -365,39 +356,6 @@ class PlaneNoneExemption(Gate):
             with self.subTest(body=body):
                 self.refused(self.merge("cartwmic/dotfiles", body=body), 1)
         self.assertEqual(self.lines("plane"), [])
-
-    def test_each_script_made_kind_passes_with_none_or_no_line_and_the_use_is_logged(self):
-        for kind, (repo, title, branch, files) in self.PINS.items():
-            for body in ("", "Plane: none\n", "Plane: none (script-made)\n"):
-                with self.subTest(kind=kind, body=body):
-                    self.pbc_log.unlink(missing_ok=True)
-                    result = self.merge(repo, title=title, branch=branch, files=files, body=body)
-                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                    row = self.rows()[0]
-                    self.assertEqual((row["outcome"], row["kind"], row["pr"], row["repo"]), ("exempt", kind, "12", repo))
-        self.assertEqual(self.lines("plane"), [], "an exempt PR needs no Plane call")
-
-    def test_a_pin_pr_that_does_carry_a_real_key_is_checked_like_any_other(self):
-        repo, title, branch, files = self.PINS["loop-engine-pin"]
-        self.assertEqual(self.merge(repo, title=title, branch=branch, files=files, body="Plane: AGENT-12\n").returncode, 0)
-        self.assertEqual(self.lines("plane"), ["exists AGENT-12"])
-
-    def test_the_right_title_with_a_wrong_file_branch_repo_or_unlisted_file_is_refused(self):
-        repo, title, branch, files = self.PINS["loop-engine-pin"]
-        for label, kw in (("extra file", dict(files=files + ["dot_local/bin/executable_gh"])), ("only a foreign file", dict(files=["README.md"])), ("wrong branch", dict(branch="feature/x")),
-                          ("wrong title", dict(title="feat(loop-engine): something else")), ("no files", dict(files=[])), ("truncated list", dict(changed=len(files) + 1)),
-                          ("repo", dict(repo="cartwmic/other"))):
-            with self.subTest(label=label):
-                args = dict(title=title, branch=branch, files=files, body="Plane: none\n")
-                repo_used = args.pop("repo", repo)
-                args.update({k: v for k, v in kw.items() if k != "repo"})
-                self.refused(self.merge(kw.get("repo", repo), **args), 1)
-
-    def test_none_is_never_accepted_where_no_pr_exists_yet(self):
-        repo, title, branch, files = self.PINS["loop-engine-pin"]
-        self.set_pr(pr(title=title, branch=branch, files=files))
-        for body in ("Plane: none\n", ""):
-            self.refused(self.run_shim("--body-file", self.body_file(body), "--repo", repo, "--title", title), 1)
 
 
 class ProfileFailsClosed(Gate):

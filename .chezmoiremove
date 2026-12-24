@@ -448,3 +448,9 @@ bin/herdr-jump
 .config/systemd/user/landing-log-copy.timer
 .local/share/mistakes-report/copy_landing_log.py
 {{ end -}}
+
+# Retired 2026-12-24: Loop Engine on personal machines. conf.d/00-personal.toml leaves its four programs out. The bump script goes with them. The installed copies, the run records and the database
+# (~/.local/share/loop-engine) stay. The importer still ships to the work computer, so run script 64 removes it here. Prune once every personal machine has applied.
+{{ if eq .profile "personal" -}}
+.local/user_scripts/loop_engine_bump.py
+{{ end -}}
