@@ -271,6 +271,15 @@ class T(unittest.TestCase):
         self.assertEqual(w.cycle(1, new=[("the news", "threads/t-chat.json", ask, later)])[2], [])
         self.assertEqual([(r["time"], r["thread"], r["source"]) for r in w.ledger()], [(later, "t-chat", "threads/t-chat.json")], "the thread goes with the message")
 
+    def test_a_finding_whose_work_stopped_is_sent_with_the_thread_of_the_latest_repeat(self):
+        w, ask, later = self.w, "catch me up", "2030-01-02T17:00:00Z"
+        w.cycle(0, new=[("the news", None, ask, "2030-01-02T11:59:00Z")], verdicts={ask: "GATED"})
+        w.thread("t-chat", "A chat")
+        w.chat(1, thread="t-chat")
+        _, _, new = w.cycle(1, new=[("the news", "threads/t-chat.json", ask, later)])
+        self.assertEqual([(r["reason"], r["thread"]) for r in new], [("changed", "t-chat")])
+        self.assertEqual([(r["thread"], r["time"]) for r in w.ledger()], [("t-chat", later)])
+
     def test_the_helpers_see_the_words_of_each_finding_and_whether_it_is_open(self):
         w = self.w
         w.cycle(0, new=[("one", None), ("two", None)])

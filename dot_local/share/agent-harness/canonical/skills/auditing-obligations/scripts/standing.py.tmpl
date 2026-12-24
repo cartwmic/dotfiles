@@ -419,7 +419,7 @@ def cmd_settle(a, stats):
             row["last_sent"], row["pending"] = today, run_id
 
         dropped = set()
-        for r in reg:
+        for r in sorted(reg, key=lambda r: r["id"] in by_id):   # the new rows first: a ledger row is then sent with the message, thread and evidence of its latest repeat
             v = verdict_of[r["id"]]
             tally[v["verdict"]] += 1
             led = by_id.get(r["id"])
@@ -473,6 +473,7 @@ def cmd_settle(a, stats):
                 c["folded"] += 1
                 if obligation_time(r["time"], win_start) > obligation_time(same["time"], win_start):
                     same.update({k: r[k] for k in obligations.COLUMNS if k != "id"}, thread=resolve(r["source"]), evidence=v["evidence"])
+                    verdict_of[same["id"]] = v
                 continue
             counter += 1
             thread = resolve(r["source"])
