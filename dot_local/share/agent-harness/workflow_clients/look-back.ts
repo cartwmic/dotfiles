@@ -125,8 +125,8 @@ export function readingOf(name: string, result: { outcome: string; value?: Helpe
 
 const listed = (rows: string[], none: string) => (rows.length ? rows.join("; ") : none);
 
-// What code writes into the report: `top`, which computers were read and which were not; `rest`, what the counts say by themselves. It is a `finding` when something that is there was not read. A log that does not exist is only named.
-export function computersReport(here: string, readings: Reading[]): { top: string; rest: string; finding: boolean } {
+// What code writes into the report: `top`, which computers were read and which were not; `rest`, what the counts say by themselves. `finding`: one sentence when something that is there was not read, else "". A log that does not exist is only named.
+export function computersReport(here: string, readings: Reading[]): { top: string; rest: string; finding: string } {
   const read = readings.filter((r) => r.counts);
   const notRead = readings.filter((r) => !r.counts);
   const each = (say: (c: Counts) => string) => read.map((r) => [r.name, say(r.counts!)]).filter(([, said]) => said);
@@ -148,7 +148,8 @@ export function computersReport(here: string, readings: Reading[]): { top: strin
     ...(skipped.length ? [`Log rows that could not be read: ${skipped.join("; ")}.`] : []),
     ...(missing.length ? [`Not on that computer: ${missing.join("; ")}.`] : []),
   ].join("\n");
-  return { top, rest, finding: notRead.length > 0 || failed.length > 0 };
+  const gaps = [...notRead.map((r) => r.name), ...read.filter((r) => Object.keys(r.counts!.failed).length > 0).map((r) => `logs on ${r.name}`)];
+  return { top, rest, finding: gaps.length ? `This look back is not complete: ${gaps.join(", ")} could not be read.` : "" };
 }
 
 // The same first line for the check of merged pull requests, which starts no helper. `github`: whether GitHub gave its list.
