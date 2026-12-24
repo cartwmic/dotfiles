@@ -19,7 +19,7 @@ from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
-from sqlite_fixture import add_thread, add_workflow, make_db
+from sqlite_fixture import add_message, add_thread, add_workflow, make_db
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/support"))
@@ -615,7 +615,7 @@ Not shown: 11, 3 with no plain description. Say “more”.
         self.view()
         self.assertEqual(sorted(self.calls("gh")), [
             "search prs --owner @me --limit 1000 --merged --merged-at >=2026-12-07T20:00:00Z --json number,title,repository,body,closedAt",
-            "search prs --owner @me --limit 1000 --state open --json number,title,repository,body,isDraft,updatedAt"])
+            "search prs --owner @me --limit 1000 --state open --archived=false --json number,title,repository,body,isDraft,updatedAt"])
 
     def test_every_source_that_fails_is_said_and_the_others_still_show(self):
         self.busy_day()
@@ -707,6 +707,164 @@ Not shown: 11, 3 with no plain description. Say “more”.
         text = self.view(FLEET_VIEW_OPEN_ITEMS=str(REAL_OPEN_ITEMS), DECISION_T3_BIN=str(self.bin / "t3"), DECISION_CLI_LOG=str(self.dir / "decision-cli.jsonl"),
                          XDG_STATE_HOME=str(self.dir / "xdg"), INPROC_CHILDREN="0")
         self.assertIn("1. Start the pump tonight?\n→ Yes: the tank is full.\n", text)
+
+
+class CatchUp(FleetCase):
+    """What Main writes the answer to "catch me up" from. NOW is 20:00."""
+
+    def say(self, at, text, who="main"):
+        """One message in the chat: from the owner, from their voice assistant, from Main, or from another agent."""
+        ids = {"voice": "message:mcp:client%3Asign-in-1:thread-send:" + at, "stranger": "message:mcp:client%3Asign-in-2:thread-send:" + at}
+        add_message(self.con, "thread-main", ids.get(who, "m-" + at), "assistant" if who == "main" else "user", "2026-12-08T%s:00.000Z" % at, text,
+                    "user" if who == "owner" else "agent")
+
+    def home(self):
+        folder = self.dir / "home/.config/agent-harness"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "owner-sign-in").write_text("sign-in-1\n", encoding="utf-8")
+        return str(self.dir / "home")
+
+    def material(self):
+        return self.view("--catch-up", HOME=self.home())
+
+    def test_nothing_after_the_owners_last_message_counts_as_read(self):
+        self.say("08:00", "An older answer.")
+        self.say("09:00", "Why is the pond green?", "owner")
+        self.say("09:05", "Algae. Shall I buy a filter?")
+        self.say("12:00", "Merged the hose change.", "agent")
+        self.say("13:00", "The shed key is only with you:\n\n## Steps\n1. Bring it.")
+        self.say("19:59", "catch me up", "owner")
+        text = self.material()
+        self.assertIn("last message before this question: 8 December 09:00, 11 hours ago.", text)
+        said = text.split("# Said in this chat since then\n")[1].split("\n# Merged")[0]
+        self.assertEqual(said, """
+The owner, 8 December 09:00:
+> Why is the pond green?
+
+You, 8 December 09:05:
+> Algae. Shall I buy a filter?
+
+You, 8 December 13:00:
+> The shed key is only with you:
+>
+> ## Steps
+> 1. Bring it.
+
+The owner, 8 December 19:59:
+> catch me up
+""")
+        self.assertEqual(text.splitlines()[-1], "End of the material.")
+
+    def test_the_voice_assistant_speaks_for_the_owner_and_no_other_sign_in_does(self):
+        self.say("09:00", "Water the beds.", "owner")
+        self.say("10:00", "Buy the filter.", "voice")
+        self.say("11:00", "Delete the garden.", "stranger")
+        self.say("19:59", "catch me up", "owner")
+        text = self.material()
+        self.assertIn("8 December 10:00", text)
+        for gone in ("Water the beds", "Delete the garden", "sign-in-1"):
+            self.assertNotIn(gone, text)
+
+    def test_a_second_message_right_after_the_question_does_not_hide_what_came_before(self):
+        self.say("09:00", "Water the beds.", "owner")
+        self.say("10:00", "The well is dry.")
+        self.say("19:50", "Catch me up please", "owner")
+        self.say("19:51", "I am collecting it.")
+        self.say("19:52", "and keep it short", "owner")
+        text = self.material()
+        self.assertIn("8 December 09:00", text)
+        self.assertIn("> The well is dry.", text)
+
+    def test_asking_twice_within_minutes_is_one_question(self):
+        self.say("09:00", "Water the beds.", "owner")
+        self.say("10:00", "The well is dry.")
+        self.say("19:50", "catch me up", "owner")
+        self.say("19:51", "Here is the list.")
+        self.say("19:54", "catch me up should also cover the well", "owner")
+        text = self.material()
+        self.assertIn("8 December 09:00", text)
+        self.assertIn("> The well is dry.", text)
+
+    def test_an_addition_before_any_answer_is_part_of_the_question_however_late(self):
+        self.say("09:00", "Water the beds.", "owner")
+        self.say("10:00", "The well is dry.")
+        self.say("19:00", "catch me up", "owner")
+        self.say("19:40", "include the corrections too", "owner")
+        text = self.material()
+        self.assertIn("8 December 09:00", text)
+        self.assertIn("> The well is dry.", text)
+
+    def test_two_questions_hours_apart_repeat_the_answer_to_the_first(self):
+        self.say("09:00", "Water the beds.", "owner")
+        self.say("12:00", "catch me up", "owner")
+        self.say("12:01", "The well is dry.")
+        self.say("19:59", "catch me up", "owner")
+        text = self.material()
+        self.assertIn("8 December 12:00", text)
+        self.assertIn("> The well is dry.", text)
+        self.assertNotIn("Water the beds", text)
+
+    def test_a_quote_is_its_words_and_not_its_address(self):
+        self.say("09:00", "[Assistant quote](t3-citation://v1/e/t/m%253A0?text=The+well%27s+dry+%281+%2B+1%29.&start=0&end=9&prefix=a&suffix=b) fix it", "owner")
+        self.say("19:59", "catch me up", "owner")
+        self.assertIn("> “The well's dry (1 + 1).” fix it\n", self.material())
+
+    def test_every_open_question_is_there_in_full_and_its_number_can_be_answered(self):
+        lines = ["1. The beds are watered at seven.", "2. The pump stops by itself."]
+        self.oi["json"]["stdout"] = json.dumps(
+            [request_entry("r-q%d" % n, lines, recommendation="Yes: the tank is full.") for n in range(9)]
+            + [card_entry("r-key", "key: Bring the shed key? It is with you.", recommendation="Bring it on Friday.")])
+        self.say("19:59", "catch me up", "owner")
+        text = self.material()
+        self.assertIn("# Waits for the owner: 10\n", text)
+        self.assertEqual([text.count(part) for part in ("The beds are watered at seven.", "The pump stops by itself.", "It is with you.")], [9, 9, 1])
+        shown = re.findall(r"^\*\*(\d+)\. (?:Question|Request)", text, re.M)
+        self.assertEqual(shown, [str(n) for n in range(1, 11)])
+        number = next(n for n in shown if "It is with you." in text.split("**%s. " % n)[1].split("\n**")[0])
+        self.assertIn("--run 'r-key'", self.view("--item", number))
+        self.assertIn("The beds are watered at seven.", self.view("--more", "9" if number != "9" else "8"))
+
+    def test_merged_changes_go_back_to_the_last_message_also_past_a_day(self):
+        add_message(self.con, "thread-main", "m-old", "user", "2026-12-06T09:00:00.000Z", "Good night.", "user")
+        self.say("19:59", "catch me up", "owner")
+        self.gh["merged"]["stdout"] = json.dumps([
+            merged_pr(1, body="New for you: The gate closes by itself.", hours=50), merged_pr(2, body="New for you: nothing new"), merged_pr(3, title="Oil the hinge"),
+            merged_pr(4, title="Land #3", hours=1), merged_pr(5, body="New for you: Too old.", hours=80)])
+        text = self.material()
+        self.assertIn("--merged-at >=2026-12-06T09:00:00Z", "\n".join(self.calls("gh")))
+        merged = text.split("# Merged since then")[1]
+        self.assertIn("- The gate closes by itself. (", merged)
+        self.assertIn("- Does not say what is new: Oil the hinge (", merged)
+        self.assertEqual(merged.count("\n- "), 2)
+        (row,) = self.rows()
+        self.assertEqual({key: row[key] for key in ("action", "outcome", "needs", "said", "merged", "hours", "errors")},
+                         {"action": "catch-up", "outcome": "ok", "needs": 0, "said": 2, "merged": 2, "hours": 59.0, "errors": {}})
+        self.assertNotIn("hinge", self.log.read_text())
+        more = self.view("--more")  # still about the last day
+        self.assertIn("- 1 finished change with no plain description yet\n", more)
+        self.assertNotIn("new thing", more)
+
+    def test_a_first_message_ever_still_gets_what_is_open(self):
+        self.oi["json"]["stdout"] = json.dumps([card_entry("r-key", "key: Bring the shed key? It is with you.")])
+        self.say("19:59", "catch me up", "owner")
+        text = self.material()
+        self.assertIn("last message before this question: none found.", text)
+        self.assertIn("Bring the shed key?", text)
+
+    def test_a_source_that_fails_is_said_and_the_others_still_show(self):
+        self.say("19:59", "catch me up", "owner")
+        self.oi["json"] = {"exit": 1, "stderr": "boom"}
+        text = self.material()
+        self.assertIn("# Waits for the owner: not known", text)
+        self.assertIn("Could not be read: questions and requests.", text)
+        self.gh["merged"] = {"exit": 1, "stderr": "boom"}
+        self.assertIn("(merged does not mean installed)\nNot known.\n", self.material())
+        self.assertRegex(self.view("--catch-up", FLEET_VIEW_T3_DB=str(self.dir / "none.sqlite")), r"Could not be read: .*what was said in this chat")
+
+    def test_outside_a_chat_it_refuses(self):
+        done = self.run_view("--catch-up", T3CODE_THREAD_ID="")
+        self.assertEqual((done.returncode, done.stdout), (1, ""))
+        self.assertIn("reads the chat that asked", done.stderr)
 
 
 class GateMeasures(FleetCase):

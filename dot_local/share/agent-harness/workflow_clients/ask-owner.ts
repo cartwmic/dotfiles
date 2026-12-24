@@ -9,7 +9,7 @@
 // and the watchdog settles it later (watchdog-scan.ts `settleQueuedRelays`).
 //
 // The log rows keep the schema every reader depends on: `utc`, `workflow`, `run`, `stage`, `outcome` (stewards.ts rowTime and the failure scan, test_vouch_workflow.py). The wrapper's own
-// rows use stage "ask-owner" and the outcomes ask-notified, ask-answered, notify-skipped, notify-failed, relay-queued-timeout and run-end-notified.
+// rows use stage "ask-owner" and the outcomes ask-notified, ask-answered, ask-timeout (nobody answered), notify-skipped, notify-failed, relay-queued-timeout and run-end-notified.
 //
 // Written so tests/t3-workflows/ts_loader.js can load it: every export is `export function`, an async export returns a promise from a plain function, and this file imports no other
 // harness file. The things it needs from the workflow (T3, Effect, Schema and an async command runner such as intent-check.ts `runCommand`) are passed to `makeAskOwner`.
@@ -468,8 +468,7 @@ export function stripPrivateReasons(text: string): string {
 /**
  * The text of an ask notice: what is asked, the links, which workflow run it belongs to and the choices.
  * An owner gate (mover "owner", or null: no table row or no table, which counts as owner) gets the same content on one line
- * (newlines flattened), then the gate-park command for a recommendation. The Coordinator needs the title (the watchdog's
- * triage summary is the only place it reads what an alert is about). An agent or card mover, and a caller that passes
+ * (newlines flattened), then the gate-park command for a recommendation. An agent or card mover, and a caller that passes
  * no mover (`mover` undefined), keep the multi-line notice.
  */
 export function askNoticeText(workflow: string, run: string, name: string, opts: { title?: string; links?: Array<{ label: string; url: string }>; choices?: unknown; mover?: string | null }): string {
@@ -638,8 +637,9 @@ export function makeAskOwner(T3: any, deps: { Effect: any; Schema: any; runComma
         `log-ask-${name}`,
         { returns: Schema.Struct({ ok: Schema.Boolean }) },
         Effect.gen(function* () {
-          const given = answer && answer._tag === "Some" ? String(answer.value?.choice ?? "") : "timeout";
-          row(ctx, "ask-answered", { ask: name, choice: given, waitMs: Math.max(0, Date.now() - notice.startedAtMs) });
+          const waitMs = Math.max(0, Date.now() - notice.startedAtMs);
+          if (answer && answer._tag === "Some") row(ctx, "ask-answered", { ask: name, choice: String(answer.value?.choice ?? ""), waitMs });
+          else row(ctx, "ask-timeout", { ask: name, waitMs });
           return { ok: true };
         }),
       );

@@ -69,17 +69,18 @@ class AntigravityVouchHooks(unittest.TestCase):
 
     def test_personal_runs_the_adapter_on_every_tool_with_the_exact_command(self):
         groups = self.personal[NAME]["PreToolUse"]
-        self.assertEqual([group["matcher"] for group in groups], ["run_command", "*"])
+        self.assertEqual([group["matcher"] for group in groups[:2]], ["run_command", "*"])
         self.assertEqual([h for h in groups[1]["hooks"] if "vouch_adapter.py" in h["command"]], [{"type": "command", "command": COMMAND, "timeout": 90}])
         self.assertEqual(adapter_commands(self.personal), [COMMAND])
 
     def test_the_adapter_comes_after_the_shell_and_browse_only_guards(self):
         got = commands(self.personal)
-        self.assertEqual(len(got), 3)
+        self.assertEqual(len(got), 4)
         self.assertIn("antigravity_guard.py", got[0])
         self.assertIn("caller_limits.py", got[1])
         self.assertIn("browse_only_antigravity.py", got[1])
         self.assertEqual(got[2], COMMAND)
+        self.assertIn("t3_text_gate.py", got[3])
 
     def test_there_is_no_inject_entry_and_no_other_event(self):
         self.assertNotIn("--event", COMMAND)

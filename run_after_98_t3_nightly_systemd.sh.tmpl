@@ -1,0 +1,28 @@
+{{- if and (eq (printf "%v" (dig "profile" "" .)) "personal") (eq .chezmoi.os "linux") -}}
+{{- $row := index (include "dot_config/private_agent-harness/schedule-approvals.yaml" | fromYaml).schedules "t3-nightly" -}}
+#!/bin/sh
+# Keep t3-nightly.timer (t3-nightly/t3_nightly.py) on or off, as the t3-nightly row of schedule-approvals.yaml says for this host. It runs at every full apply, not
+# only when its text changes, like 98_check_files_systemd.sh: a timer somebody stopped by hand runs again after it. The switch that lasts is the file t3-nightly.off, which the job reads (docs/t3-nightly.md, "Switch it off").
+# A host with no systemd user manager has nothing to load. Exit 1 when the timer does not end up active.
+set -eu
+timer=t3-nightly.timer
+log() { printf '[t3_nightly_systemd] %s: %s\n' "$1" "$2"; }
+if ! command -v systemctl >/dev/null 2>&1 || ! systemctl --user show-environment >/dev/null 2>&1; then
+  exit 0
+fi
+{{ if and $row.enabled (has .chezmoi.hostname $row.hosts) -}}
+if systemctl --user is-enabled --quiet $timer && systemctl --user is-active --quiet $timer; then
+  case $(systemctl --user show -p NeedDaemonReload --value $timer t3-nightly.service) in *yes*) ;; *) exit 0 ;; esac
+fi
+systemctl --user daemon-reload
+systemctl --user enable $timer >/dev/null 2>&1 || { log ERROR "could not enable $timer" >&2; exit 1; }
+systemctl --user restart $timer || { log ERROR "could not start $timer; see: journalctl --user -u $timer" >&2; exit 1; }
+systemctl --user is-active --quiet $timer || { log ERROR "$timer is not active after the restart" >&2; exit 1; }
+log INFO "loaded $timer (every night at 13:06 UTC; journalctl --user -u t3-nightly)"
+{{- else -}}
+# The row is off, or names another host.
+systemctl --user is-enabled --quiet $timer 2>/dev/null || exit 0
+systemctl --user disable --now $timer
+log INFO "$timer is stopped: its row in schedule-approvals.yaml is not enabled for this host"
+{{- end }}
+{{ end -}}

@@ -1,0 +1,354 @@
+#!/usr/bin/env python3
+"""agent-host-sync: keep the agent host (the T3 server in the cluster) the same as this computer. docs/agent-host-sync.md.
+
+    agent-host-sync follow          make the agent host take the commit this computer installed last. `dotfiles-apply` starts it; nothing waits for it.
+    agent-host-sync compare         read both and print one JSON line. Exit 0 equal, 1 different, 2 could not read. Changes nothing.
+    agent-host-sync compare --tell  the same, and on 1 or 2 one message to the Coordinator thread. main-audit.service runs it once a night.
+
+Both send this file to the agent host and run it there (`there-apply`, `there-look`), so nothing has to be installed there first. Each run is one JSON line in
+~/.local/state/agent-ops/agent-host-sync.jsonl. The one switch is `agentHostSync.follow` in .chezmoidata.toml, rendered to ~/.config/agent-harness/agent-host-follow.
+"""
+import datetime
+import fcntl
+import hashlib
+import importlib.util
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+sys.dont_write_bytecode = True   # no compiled copy beside the safety checks, one of which --tell loads
+HOME = os.path.expanduser("~")
+STATE = os.path.join(HOME, ".local/state/agent-ops")
+LOG = os.path.join(STATE, "agent-host-sync.jsonl")
+APPLY_LOG = os.path.join(HOME, ".local/state/dotfiles-apply/log.jsonl")
+KEPT_COMMIT = os.path.join(HOME, ".local/state/agent-host/dotfiles-commit")   # there: its start script and `dotfiles-apply --kept-commit` go to this commit
+T3_SETTINGS = ".t3/userdata/settings.json"
+SETTINGS = os.path.join(HOME, T3_SETTINGS)
+SEATS = os.path.join(HOME, ".config/agent-harness/seat-models.json")   # which model each role runs on; chezmoi creates it once and never changes it
+CODEX_CONFIG = os.environ.get("AGENT_HOST_SYNC_CODEX", "/etc/codex/config.toml")   # there: Codex's model provider and our safety hooks. The tests give a file of their own
+FOLLOW_LIMIT = 900    # seconds for one apply there; the limit runs there, because one here would leave the apply running
+COMPARE_LIMIT = 60    # seconds for the whole comparison
+
+# T3 settings that change how a chat behaves. This computer's value counts; one that is not set here is T3's default, so it is removed there.
+CHOSEN_HERE = ("defaultModelSelection", "backgroundCompactionEnabled", "sidebarAutoSettleAfterDays", "sidebarAutoSettleOnMerge", "sidebarAutoSettleKeepPullRequests")
+SHARED_PROJECTS = ("agent-kit", "cartwmic-homelab-v2", "coordinator", "dotfiles", "loop-engine")
+DIFFERENT_ON_PURPOSE = {
+    "tool server browse": "needs a screen",
+    "tool server plane": "the board is written from this computer",
+}
+
+
+def run(*command, **more):
+    """A finished command with its output kept in memory. No output is ever passed on: it can hold a key."""
+    return subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", **more)
+
+
+def load(path):
+    with open(path, encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+def rows(path):
+    """The lines of a JSON log, newest first."""
+    try:
+        with open(path, encoding="utf-8") as handle:
+            return [json.loads(line) for line in handle][::-1]
+    except FileNotFoundError:
+        return []
+
+
+def source_dir():
+    return run("chezmoi", "source-path", check=True).stdout.strip()
+
+
+def head(source):
+    return run("git", "-C", source, "rev-parse", "HEAD", check=True).stdout.strip()
+
+
+# --- on the agent host ---------------------------------------------------------------------------------------------------------------------------------------
+
+def replace(path, text):
+    """Write a file in one step; one that is there keeps its mode."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=os.path.dirname(path), delete=False) as handle:
+        handle.write(text)
+    if os.path.exists(path):
+        shutil.copymode(path, handle.name)
+    os.replace(handle.name, path)
+
+
+def set_chosen(wanted):
+    """Make the CHOSEN_HERE settings equal to `wanted` in T3's settings file, in one write. No other key changes: T3 ends the running chats of a program whose entry there changes. Returns why it was not done, or None."""
+    for _ in range(3):
+        with open(SETTINGS, encoding="utf-8") as handle:
+            before = handle.read()
+        live = json.loads(before)
+        result = {**{key: value for key, value in live.items() if key not in CHOSEN_HERE}, **wanted}
+        if result == live:
+            return None
+        text = json.dumps(result, indent=2, ensure_ascii=False) + "\n"
+        with open(SETTINGS, encoding="utf-8") as handle:
+            if handle.read() == before:   # else T3 wrote it meanwhile: start again from what it wrote
+                replace(SETTINGS, text)
+                return None
+    return "T3 kept writing its settings file there"
+
+
+def set_seats(text):
+    """Make the seat list say what `text` says; None (no readable list on the other computer) leaves it alone."""
+    try:
+        same = text is None or load(SEATS) == json.loads(text)
+    except (OSError, ValueError):   # the list there is missing or broken
+        same = False
+    if not same:
+        replace(SEATS, text)
+
+
+def there_apply(commit, following, wanted, seats):
+    """Keep the commit for this host's starts and take it whole, but for T3's settings file: the next start applies that one, before T3 runs. Then the chosen settings and the seat list. The last run, after following was
+    switched off, takes its commit the same way and forgets it, so the starts take the newest tested commit again."""
+    was = head(source_dir())
+    replace(KEPT_COMMIT, commit + "\n")
+    done = run("dotfiles-apply", "--kept-commit")
+    if not following:
+        os.remove(KEPT_COMMIT)
+    said = "dotfiles-apply there: " + rows(APPLY_LOG)[0]["outcome"] if done.returncode else None   # its own word for what happened
+    if said and said.endswith((": open-runs", ": stopped", ": t3-updates")):
+        return {"was": was, "outcome": "skipped", "reason": said}
+    set_seats(seats)
+    reason = set_chosen(wanted)
+    return {"was": was, "outcome": "failed" if said or reason else "followed", "reason": said or reason}
+
+
+def remote_address(name):
+    """The address of a shared project's checkout without its scheme, or None."""
+    return re.sub(r"^\w+://|\.git$", "", run("git", "-C", os.path.join(HOME, "git", name), "remote", "get-url", "origin").stdout.strip()) or None
+
+
+def look():
+    """What the comparison needs from both computers: {name: value}. A value is compared and never shown, and none is a login."""
+    settings, seats = load(SETTINGS), load(SEATS)
+    things = {"commit": head(source_dir()), "setting seat-models.json": seats, **{"setting " + key: settings.get(key) for key in CHOSEN_HERE}}
+    versions = {"t3": load(os.path.join(HOME, ".t3/runtime/service-state.json")).get("activeVersion")}
+    for name in sorted(set(re.findall(r'"instanceId": "([^"]+)"', json.dumps(seats)))):
+        try:
+            state = load(os.path.join(HOME, ".t3/caches", name + ".json"))   # T3's own verdict on the program
+        except OSError:
+            state = {}
+        things["agent program " + name], versions[name] = state.get("status") == "ready", state.get("version")
+    for name, server in (load(os.path.join(HOME, ".claude.json")).get("mcpServers") or {}).items():
+        things["tool server " + name] = (server.get("url") or "").split("?")[0]   # its address, or "" for a program; a header or a query can hold a key
+    for name in SHARED_PROJECTS:
+        things["project " + name] = remote_address(name)
+    things["login GitHub"] = run("gh", "auth", "token").returncode == 0
+    things["login model hub"] = bool(run("sh", "-c", load(os.path.join(HOME, ".claude/settings.json")).get("apiKeyHelper") or "false").stdout.strip())
+    things["login 1Password"] = bool(os.environ.get("OP_SERVICE_ACCOUNT_TOKEN")) or os.path.exists(os.path.join(HOME, ".config/agent-harness/op-service-token"))
+    return {"things": things, "versions": versions}
+
+
+def change(old, new):
+    """What `new` has different from `old`, down to the single value."""
+    if not (isinstance(old, dict) and isinstance(new, dict)):
+        return new
+    return {key: change(old.get(key), new.get(key)) for key in set(old) | set(new) if old.get(key) != new.get(key)}
+
+
+def there_look():
+    """The same, and what is only asked there: is every file of ours what the commit says, and does Codex have its file. `waits` is a mark of what T3's settings file gets at the next start."""
+    both = look()
+    status = run("chezmoi", "status", "--exclude=always,externals", check=True).stdout.splitlines()   # `always`: the scripts that run on every apply
+    wrong, waits = ["not what the commit says there: ~/" + line[3:] for line in status if line[3:] != T3_SETTINGS], None
+    if len(wrong) < len(status):
+        waits = hashlib.sha256(json.dumps(change(load(SETTINGS), json.loads(run("chezmoi", "cat", SETTINGS, check=True).stdout)), sort_keys=True).encode()).hexdigest()[:12]
+    if run("git", "-C", source_dir(), "status", "--porcelain", check=True).stdout.strip():
+        wrong.append("the dotfiles checkout there has changes")
+    if not os.path.isfile(CODEX_CONFIG):
+        wrong.append("Codex there cannot answer: %s is missing" % CODEX_CONFIG)
+    return {**both, "wrong": wrong, "waits": waits}
+
+
+# --- on this computer ----------------------------------------------------------------------------------------------------------------------------------------
+
+class NotNow(Exception):
+    """Nothing was started on the agent host, for this reason."""
+
+
+def on_agent_host(limit, *args):
+    """Run this file there with these arguments and return its JSON answer. kgate's hosts and key; the cluster login stays on the cluster's own host."""
+    with open(os.path.join(HOME, ".config/kgate/host"), encoding="utf-8") as handle:
+        hosts = [word for line in handle if not line.startswith("#") for word in line.replace(",", " ").split()]
+    with open(__file__, encoding="utf-8") as handle:
+        program = handle.read()
+    inside = ["timeout", str(limit), "python3", "-I", "-", *args]
+    command = ["sudo", "kubectl", "--kubeconfig", "/etc/kubernetes/admin.conf", "-n", "agent-host", "exec", "-i", "deploy/agent-host", "-c", "t3", "--", *inside]
+    for host in hosts:
+        began = time.time()
+        done = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=30",
+                               "-i", os.path.join(HOME, ".ssh/homelab"), host, shlex.join(command)], input=program, capture_output=True, text=True, errors="replace")
+        lines = done.stdout.splitlines()
+        if len(lines) > 1:
+            answer = json.loads(lines[-1])
+            if "error" in answer:
+                raise RuntimeError("the step there failed: " + answer["error"])
+            return answer
+        if lines and done.returncode == 124:
+            raise RuntimeError("it did not end within %d seconds" % limit)
+        if lines:   # it started and the connection broke: it may be at work there until its limit, so whoever holds the lock keeps it that long
+            time.sleep(max(0, began + limit - time.time()))
+            raise RuntimeError("the connection broke")
+    raise NotNow("the agent host cannot be reached")
+
+
+def minutes_behind(source, there):
+    """Minutes since this checkout first held a commit that `there` does not contain; 0 when it contains ours, None when we do not know that commit."""
+    if run("git", "-C", source, "cat-file", "-e", there + "^{commit}").returncode != 0:
+        return None
+    since = None
+    for line in run("git", "-C", source, "log", "-g", "--date=unix", "--format=%H %gd", "HEAD", check=True).stdout.splitlines():   # newest first
+        commit, moved = re.fullmatch(r"(\w+) .*@\{(\d+)\}", line).groups()
+        if run("git", "-C", source, "merge-base", "--is-ancestor", commit, there).returncode == 0:
+            break
+        since = int(moved)
+    return round((time.time() - since) / 60) if since else 0
+
+
+def log(began, action, **row):
+    row = {"ts": datetime.datetime.fromtimestamp(began, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "action": action, **row, "seconds": round(time.time() - began)}
+    os.makedirs(STATE, exist_ok=True)
+    with open(LOG, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps(row) + "\n")
+    return row
+
+
+def seat_list():
+    """This computer's seat list as text, or None when there is none or it is not JSON."""
+    try:
+        with open(SEATS, encoding="utf-8") as handle:
+            text = handle.read()
+        json.loads(text)
+        return text
+    except (OSError, ValueError):
+        return None
+
+
+def to_send():
+    """What a run makes the agent host equal to: the commit this computer installed last (its checkout can be ahead of that), whether to go on following, the chosen settings and the seat list."""
+    commit = next(row["commit"] for row in rows(APPLY_LOG) if row.get("exit") == 0 and not row.get("dry_run"))
+    with open(os.path.join(HOME, ".config/agent-harness/agent-host-follow"), encoding="utf-8") as handle:
+        following = handle.read().strip() == "on"
+    return [commit, following, {key: value for key, value in load(SETTINGS).items() if key in CHOSEN_HERE}, seat_list()]
+
+
+def still_follows():
+    """Whether the agent host may still keep a commit of ours: a run was sent with following on, and none got through since it was switched off."""
+    return next((row.get("following") for row in rows(LOG) if row["action"] == "follow" and (row.get("following") or row["outcome"] == "followed")), False)
+
+
+def follow():
+    """Make the agent host equal to this computer, again while this computer changes: the run of a change that came meanwhile found the lock taken. The lock is held until the apply there has ended: a T3 update must not meet it."""
+    os.makedirs(STATE, exist_ok=True)
+    while True:
+        began, sent = time.time(), None
+        row = {"commit": None, "following": None, "outcome": "failed", "reason": None, "minutes_behind": None}
+        try:
+            with open(os.path.join(STATE, "t3-nightly.lock"), "a", encoding="utf-8") as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    raise NotNow("a T3 update or another run has the lock") from None
+                now = to_send()
+                row.update(commit=now[0], following=now[1])
+                if not now[1] and not still_follows():
+                    raise NotNow("following is switched off")
+                sent = now
+                answer = on_agent_host(FOLLOW_LIMIT, "there-apply", json.dumps(sent))
+            row.update(minutes_behind=minutes_behind(source_dir(), answer.pop("was")), **answer)
+        except Exception as error:   # nobody watches this process: the log line is all there is
+            row.update(outcome="skipped" if type(error) is NotNow else "failed", reason=str(error) if type(error) in (NotNow, RuntimeError) else type(error).__name__)
+        log(began, "follow", **row)
+        if sent is None or to_send() == sent:
+            return int(row["outcome"] == "failed")
+
+
+def told(waits):
+    """Whether a message already named this change that waits, and nothing else was seen since: the same change can come again later."""
+    for row in rows(LOG):
+        if row["action"] == "compare" and row["equal"] is not None:
+            if row.get("waits") != waits:
+                return False
+            if row.get("not_told", "not sent") is None:
+                return True
+    return False
+
+
+def differences(here, there):
+    """The names that differ, without those that differ on purpose. A change of T3's settings that waits for the next start counts until one message named it: that start can be a week away."""
+    mine, theirs = here["things"], there["things"]
+    found = [name for name in sorted(set(mine) | set(theirs)) if mine.get(name) != theirs.get(name) and name not in DIFFERENT_ON_PURPOSE] + there["wrong"]
+    if there["waits"] and not told(there["waits"]):
+        found.append("waits for the next start there: ~/" + T3_SETTINGS)
+    return found
+
+
+def tell(row):
+    """One message to the Coordinator thread, sent as the check-files job sends its own. Returns why it could not be sent, or None."""
+    spec = importlib.util.spec_from_file_location("check_files_watch", os.path.join(HOME, ".local/share/agent-harness/hooks/check_files_watch.py"))
+    watch = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(watch)
+    what = "could not compare them: %s" % row["error"] if row["equal"] is None else "these differ: %s" % ", ".join(row["different"])
+    return watch.send(Path(HOME), "The nightly comparison of %s and the agent host: %s. Look again with `agent-host-sync compare` (docs/agent-host-sync.md in the dotfiles)." % (os.uname().nodename, what))
+
+
+def compare(telling):
+    began = time.time()
+
+    def too_long(*_):
+        raise TimeoutError
+    signal.signal(signal.SIGALRM, too_long)
+    signal.alarm(COMPARE_LIMIT)
+    row = {"equal": None, "different": [], "waits": None}
+    try:
+        there = on_agent_host(COMPARE_LIMIT - 15, "there-look")
+        here = look()
+        here["things"]["commit"] = to_send()[0]   # what was installed; the checkout can be ahead of it
+        row.update(different=differences(here, there), waits=there["waits"])
+        row.update(equal=not row["different"], versions={"here": here["versions"], "there": there["versions"]})
+    except Exception as error:   # an error's own text can quote what was read, so only our own words and its kind are shown
+        row["error"] = str(error) if type(error) in (RuntimeError, NotNow) else type(error).__name__
+    signal.alarm(0)
+    if telling and not row["equal"]:
+        try:
+            row["not_told"] = tell(row)
+        except Exception as error:
+            row["not_told"] = type(error).__name__
+    print(json.dumps(log(began, "compare", **row)))
+    return {True: 0, False: 1, None: 2}[row["equal"]]
+
+
+def main(argv):
+    if argv[:1] == ["follow"]:   # the dotfiles-apply that installs this version still adds the commit
+        return follow()
+    if argv in (["compare"], ["compare", "--tell"]):
+        return compare("--tell" in argv)
+    if argv and argv[0] in ("there-apply", "there-look"):
+        print("started", flush=True)
+        try:
+            answer = there_apply(*json.loads(argv[1])) if argv[0] == "there-apply" else there_look()
+        except Exception as error:   # its kind only: its text can quote a file
+            answer = {"error": type(error).__name__}
+        print(json.dumps(answer))
+        return 0
+    print(__doc__, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

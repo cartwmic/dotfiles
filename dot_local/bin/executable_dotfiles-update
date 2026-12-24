@@ -24,6 +24,7 @@ Decide each held path per path, no prompts:
     --take-source PATH   save your copy under ~/.local/state/dotfiles-update/<UTC time>/, then apply the source version of that path
     --keep-local PATH    leave it as it is; this run no longer holds it back (it is listed again next run until it is taken or adopted)
 PATH may be absolute, relative to $HOME, or start with ~. There is no "take everything" flag on purpose.
+On the agent host, while it follows another computer (docs/agent-host-sync.md), this is refused without --no-pull: `dotfiles-apply --kept-commit --take-source PATH` settles a held path there.
 To adopt a local edit into the source instead, use `chezmoi re-add PATH` (plain files) or edit the template.
 
 A machine whose files chezmoi never recorded (a fresh state, or paths applied before chezmoi tracked them) holds every pending path that
@@ -47,6 +48,7 @@ import sys
 import tempfile
 
 EXIT_CONFLICT = 3
+KEPT_COMMIT = ".local/state/agent-host/dotfiles-commit"   # below home; there while the agent host follows another computer (agent-host-sync)
 
 
 def chezmoi_cmd(*args):
@@ -364,6 +366,10 @@ def run(args, record):
     try:
         home = destination()
         record["home"] = home
+        if not (args.dry_run or args.no_pull) and os.path.exists(os.path.join(home, KEPT_COMMIT)):
+            print("dotfiles-update: this host follows another computer, which names its commit; nothing was pulled or applied. Settle a held path with `dotfiles-apply --kept-commit --take-source PATH`.")
+            record["error"] = "follows another computer"
+            return 1
         was = source_head()
         if not (args.dry_run or args.no_pull):
             pull = chezmoi("update", "--apply=false")
@@ -390,6 +396,11 @@ def run(args, record):
 
     keep = {normalize(p, home) for p in args.keep_local}
     take = {normalize(p, home) for p in args.take_source}
+    for path in [p for p in clean + changed_scripts if p in keep]:   # nothing holds it, and the caller still wants it left for a later run
+        for listed in (clean, scripts, changed_scripts):
+            if path in listed:
+                listed.remove(path)
+        conflicts.append(path)
     for path in sorted((keep | take) - set(conflicts)):
         print("note: %s is not held, so --keep-local/--take-source did nothing for it" % tilde(path, home))
     both = keep & take

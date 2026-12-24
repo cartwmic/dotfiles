@@ -1,0 +1,63 @@
+# The agent host follows this computer
+
+The agent host (the T3 server in the cluster, [container-mode.md](./container-mode.md)) has exactly the dotfiles commit that this computer installed last, so a chat behaves the same on both. One command does it, `agent-host-sync`, installed on one computer only (`.chezmoiignore`).
+
+The one switch is `follow` under `[agentHostSync]` in `.chezmoidata.toml`. Set it to `true` or `false` in a pull request and apply. Codex on the agent host comes and goes with it.
+
+## The three rules
+
+1. **One exact commit.** The agent host takes the commit that `dotfiles-apply` installed here: never a newer one, and it goes back when it stands ahead. It takes it whole. A file you left waiting on this computer is already new there.
+2. **Codex reads our part from one file,** `/etc/codex/config.toml`: the model provider and the safety hooks. Without that file Codex there has no model at all, and without the script of the shell check it gets no key, so it never runs without the hooks.
+3. **T3's program entries change only at a start.** T3 ends the running chats of a program when its entry in T3's settings file changes. So a run from here leaves that file to the next start of the agent host, which applies the dotfiles before T3 runs. That can take a week or more. Nothing is restarted for it.
+
+## Following
+
+`dotfiles-apply` starts `agent-host-sync follow` after every run that ended well (whole or by path, not a dry run). It runs as a systemd unit of its own: the apply here does not wait for it, does not fail with it, and prints one line when it cannot be started.
+
+1. It takes the lock `~/.local/state/agent-ops/t3-nightly.lock`, which the nightly T3 update takes too, and keeps it until the apply there has ended. Taken: it skips.
+2. It runs its own text on the agent host, over ssh to the first of kgate's hosts that answers (`~/.config/kgate/host`) and `kubectl exec`. The limit of 15 minutes runs there. If the connection breaks, it keeps the lock until that limit has passed, because the apply may still be going.
+3. There it writes the commit to `~/.local/state/agent-host/dotfiles-commit`, one line. The agent host's start script reads that file, so a start takes the same commit, also when this computer is off or the run stops below.
+4. It runs `dotfiles-apply --kept-commit` there. That goes to the commit in that file, forward or back, when `origin/main` holds it, and takes it whole but for T3's settings file. It does not ask the gate: this computer did. The other refusals hold: a stop file, an open workflow run, a checkout with changes. It stops with nothing written while T3 there updates itself. One gap stays: an update that somebody starts in the same few seconds.
+5. It copies the seat list (`~/.config/agent-harness/seat-models.json`, which model each role runs on) and five T3 settings: `defaultModelSelection`, `backgroundCompactionEnabled`, `sidebarAutoSettleAfterDays`, `sidebarAutoSettleOnMerge` and `sidebarAutoSettleKeepPullRequests`. Change them on this computer. A setting that is not set here is removed there. A seat list that is missing or not valid JSON here leaves the one there alone. When T3 writes its file in the same moment, it starts again from that, three times at most.
+
+A skipped run is not tried again by itself: the next apply here brings the newest commit. What this computer installed while a run was at work is sent right after it, however that run ended.
+
+A file edited by hand on the agent host is never overwritten by a run: the apply there ends as `held`, and no setup script runs until somebody decides (there: `dotfiles-apply --kept-commit --take-source PATH` saves the copy and takes ours, `--leave-pending PATH` leaves it). Going back to an older commit leaves a file on disk that only the newer commits added. That happens only when the agent host took a newer commit by itself before it followed; the next commits from here bring the file again.
+
+While it follows, a `dotfiles-apply` without `--kept-commit` and a `dotfiles-update` typed on the agent host are refused: only this computer changes the dotfiles there.
+
+## Comparing
+
+`agent-host-sync compare` reads both computers, changes nothing and prints one JSON line. Exit 0: equal. 1: different, and `different` names what. 2: it could not read one of them within a minute. The daily [main-audit](./main-audit.md) job runs it once a night as its last step (`compare --tell`) while following is on. On 1 or 2 it sends one message to the Coordinator thread, with what differs or why it could not read, and the job fails.
+
+Equal means:
+
+- the same commit, in both directions: an agent host that is ahead differs too;
+- there, every file and setup script is what that commit says (`chezmoi status`), and the dotfiles checkout has no changes;
+- the same five settings and the same seat list;
+- on both, the same agent programs of the seats are ready (T3's own verdict), and there `/etc/codex/config.toml` is present;
+- the same tool servers and addresses, the same GitHub address for each shared project's checkout, and the same logins present.
+
+It prints names, never a value. What waits in T3's settings file for the next start is named until one nightly message told it, once per change; `waits` in the line is a mark of that change. Versions of T3 and of the agent programs are in the line and never count. What differs on purpose is the list `DIFFERENT_ON_PURPOSE` in the command, with a reason for each. It cannot see whether a project is registered in T3 there.
+
+## Log and measures
+
+Each run is one line in `~/.local/state/agent-ops/agent-host-sync.jsonl`. `follow`: `commit`, `following` (the switch), `outcome` (`followed`, `skipped`, `failed`), `reason`, `seconds` and `minutes_behind` (when it started). `compare`: the line it printed; `not_told` says why a message could not be sent (`null`: it was sent).
+
+    jq -c 'select(.action=="follow") | [.ts, .outcome, .reason, .minutes_behind]' ~/.local/state/agent-ops/agent-host-sync.jsonl | tail
+
+Change course when the agent host is more than 60 minutes behind on three days in a week.
+
+## Switching it on
+
+1. The agent host's image must have the link `/etc/codex` to `~/.config/codex-system` and a start script that reads the commit file.
+2. Set `follow = true`, merge, and restart the agent host once: its start takes the merged commit, Codex and T3's `codex` entry too.
+3. Apply here. That starts the first run. Without the restart, an older `dotfiles-apply` there refuses `--kept-commit`: the run is `failed`, nothing is applied, and the next start takes the commit.
+
+## Switching it off
+
+Set `follow = false`, merge, and apply here. The agent host gets that commit too, one last time, and its commit file is removed: from then on its starts take the newest tested commit. If it cannot be reached, or T3 updates there or here at that moment, the next apply here tries again.
+
+With that commit `~/.config/codex-system/config.toml` and Codex's mise line go away by themselves, so Codex there cannot answer any more and nothing of it grows old unseen. What stays is harmless: the installed program, `~/.codex/AGENTS.md` and `~/.codex/rules`, and T3's `codex` entry, which shows as not ready. To remove them: take the entry out in T3's settings, then `mise uninstall --all codex` and `rm ~/.codex/AGENTS.md ~/.codex/rules/agent-guard.rules` there.
+
+Tests: `tests/agent-host-sync`.

@@ -8,8 +8,8 @@ renewed, and what to watch.
 
 | Schedule (`~/.config/agent-harness/schedule-approvals.yaml`) | When | Host | What it does |
 |---|---|---|---|
-| `steward-token-efficiency` | daily 08:00 PT | pod | weekly-limit warning from the `burn-daily` reading; when the limits hub does not answer it says the reading is missing |
-| `steward-token-burn-rate` | every 30 min | pod | wakes the scout only when the burn-rate check finds a new gap |
+| `steward-token-efficiency` | daily 08:00 PT | pod | weekly-limit warning from the `burn-daily` reading; when the limits hub does not answer it says the reading is missing. Off: [allowance-warning](./allowance-warning.md) took over |
+| `steward-token-burn-rate` | every 30 min | pod | wakes the scout only when the burn-rate check finds a new gap. Off, as above |
 | `steward-retro` | daily 17:30 (weekly retro Mondays) | omarchy | retro of recurring mistakes on this computer and on the linked ones of `look_back_computers` (below); reads `~/git/retro` |
 | `steward-retro-mistakes-report` | Mondays 07:30 | omarchy | runs `mistakes-report` on this computer's logs, with a small table for each linked computer of `look_back_computers` (below); logs the page URL. No model but the helpers there |
 | `steward-retro-intent-replay` | Mondays 08:00 | omarchy | check of the week's merged PRs against the approved requests they name: the newest 10 that name one |
@@ -19,6 +19,7 @@ renewed, and what to watch.
 | `watchdog-hourly` | every 10 minutes (the name is from when it ran hourly) | omarchy and pod | scans for failures (see below) |
 
 `steward-board-grooming` checks each issue's GitHub labels and does not list an issue labelled `parked`, or its Plane mirror, until the label is removed. The lead or Michael adds and removes the label.
+Both board stewards leave out the open issues and pull requests of a repository that GitHub reports as archived, and the open Plane items that mirror them. Merged pull requests and closed items still count, from every repository.
 
 Stewards that share a family share one T3 thread (`steward-board-grooming` family), so two turns never
 run on one thread at once. Every other steward has its own.
@@ -92,4 +93,4 @@ Course-change thresholds: a plane-sync source at 2 failures in a row, any missed
 ## What the retirement dropped
 
 - `schedules-check.timer` and its service are gone (`91_retire_schedules_check_timer.sh` removes them where they are still installed). Its `coordinator schedules check` has nothing left to check: every approved schedule is a T3 workflow or a systemd timer on the approvals file, and the watchdog's missed-wake rule reads that file.
-- The T3 pin check (`t3_pin_check.py --notify`) ran as that unit's `ExecStopPost`. It has no scheduler now; run `t3_pin_check.py` by hand after a T3 update. A scheduled replacement is a follow-up.
+- The check that compared pinned T3 versions ran as that unit's `ExecStopPost`. It is gone: no T3 version is pinned in this repo any more (container-mode.md, "T3 version").

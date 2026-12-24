@@ -120,6 +120,8 @@ class Env:
 
     def chezmoi(self, *args, stdin=None):
         source = source_slice.source_for(stdin) if args[0] == "execute-template" else source_tree.source()
+        if args == ("execute-template",):   # the same on every computer that runs this: one host has a setting of its own (LinuxSettingsTest)
+            args += ("--override-data", json.dumps({"chezmoi": {"hostname": "a-test-host"}}))
         r = subprocess.run(["chezmoi", "--source", str(source), "--config", str(self.cfg), "--config-format", "yaml",
                             "--destination", str(self.home), *args],
                            input=stdin, capture_output=True, text=True, env=source_tree.chezmoi_env(self.home), timeout=120)
@@ -447,12 +449,12 @@ class LinuxSettingsTest(unittest.TestCase):
 
     _rendered = {}
 
-    def render(self, chezmoi_os="linux", enabled=True, hub_enabled=False):
-        key = (chezmoi_os, enabled, hub_enabled)
+    def render(self, chezmoi_os="linux", enabled=True, hub_enabled=False, hostname="a-test-host"):
+        key = (chezmoi_os, enabled, hub_enabled, hostname)
         if key not in self._rendered:
             env = Env(codex_active=hub_enabled, enabled=enabled, hub_enabled=hub_enabled)
             try:
-                data = json.dumps({"chezmoi": {"os": chezmoi_os}})
+                data = json.dumps({"chezmoi": {"os": chezmoi_os, "hostname": hostname}})
                 home = str(env.home)
                 script = env.chezmoi("execute-template", "--override-data", data, stdin=(REPO / "dot_t3/private_userdata/modify_private_settings.json.tmpl").read_text())
             finally:
@@ -479,6 +481,14 @@ class LinuxSettingsTest(unittest.TestCase):
         off = json.loads(FIXTURE)
         off["workflowsEnabled"] = False
         self.assertIs(json.loads(run_script(script, json.dumps(off)))["workflowsEnabled"], True)
+
+    def test_a_chat_stopped_by_a_usage_limit_goes_on_by_itself_on_the_one_desktop_and_nowhere_else_here(self):   # the agent host and the stewards' pods: tests/container-mode
+        for host, chezmoi_os, expected in (("omarchy", "linux", True), ("a-test-host", "linux", None), ("omarchy", "darwin", None)):
+            with self.subTest((host, chezmoi_os)):
+                script, _ = self.render(chezmoi_os, hostname=host)
+                self.assertIs(json.loads(run_script(script, FIXTURE)).get("autoResumeLimitedThreads"), expected)
+                off = {**json.loads(FIXTURE), "autoResumeLimitedThreads": False}
+                self.assertIs(json.loads(run_script(script, json.dumps(off)))["autoResumeLimitedThreads"], bool(expected))
 
     def test_a_new_thread_starts_on_opus_5_6_unless_another_model_was_picked_in_t3(self):
         script, _ = self.render()

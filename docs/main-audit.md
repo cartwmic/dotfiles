@@ -126,7 +126,7 @@ and on any exit 1 that also had unreadable targets or a skipped template outside
 pure stages `unreadable`, `skipped` (a template outside the expected list) and `empty-expected`. `internal` is an unexpected Python error: the
 run still exits 2 (never Python's 1, which reads as drift), logs `internal`, and prints the traceback to
 stderr, which the journal keeps. A command that runs longer than 240 s fails its stage, so the run logs
-it before systemd's 300 s start limit kills the unit. If the log folder cannot be written, the run prints
+it before systemd's 390 s start limit kills the unit. If the log folder cannot be written, the run prints
 `live-hash: log:` to stderr and exits 2.
 Details are capped at 200 characters and never hold file contents or rendered output. Paths only, no
 contents.
@@ -136,11 +136,15 @@ contents.
 
 **Timer and host.** `main-audit.timer` runs `main-audit.service` daily at 09:00 UTC. The service runs
 `/usr/bin/python3 -I ~/.local/share/chezmoi/scripts/main-audit.py live-hash`. A failed run (exit 1 or 2)
-fails the unit, so `systemctl --user --failed` shows it. Nothing messages anyone: drift is read, not
-alerted. It is installed only on personal Linux (`mainAudit.enabled`, default on there). The loader
+fails the unit, so `systemctl --user --failed` shows it. Nobody gets a message about a
+drift. The second step below does send one. It is installed only on personal Linux (`mainAudit.enabled`, default on there). The loader
 (`run_onchange_after_97_main_audit_systemd.sh.tmpl`) enables the timer only when the `main-audit` row of
 `schedule-approvals.yaml` is enabled and lists this host. Applying the change does not run the check:
 the timer starts the first run.
+
+**Second step.** While the agent host follows this computer (`agentHostSync.follow`), the same service then runs `agent-host-sync compare` ([agent-host-sync.md](./agent-host-sync.md)), also after a
+drift. When the two differ, or the agent host could not be read, it sends one message to the Coordinator thread, the way the check-files job does. Exit 1 or 2 of either step fails the
+unit. The comparison takes at most a minute and has its own log.
 
 **Way back.** Set `enabled: false` on the `main-audit` row and run `dotfiles-apply` (the loader stops
 the timer), or revert the merge commit.

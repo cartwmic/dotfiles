@@ -2,6 +2,7 @@
 """dotfiles-apply: put dotfiles on this machine from a commit the gate has approved, and from no other.
 
     dotfiles-apply [--contains SHA] [--whole-commit] [--dry-run] [--allow-open-run RUN_ID ...] [PATH ...]
+    dotfiles-apply --kept-commit [--take-source PATH ...] [--dry-run] [--allow-open-run RUN_ID ...]
 
 The rule is "deploy only a commit `ci-main-status --tip` approves". This is the one command every actor calls to follow it: a builder or lead
 after a merge, and (in a later change) the container start script. A bare `chezmoi apply` follows nothing.
@@ -19,15 +20,24 @@ after a merge, and (in a later change) the container start script. A bare `chezm
      file main-batch-run writes (`curated` true or false, the pull requests and receipts it relied on, `refused_pr`); the log line below carries `curated` and `prs`.
   2. It moves the chezmoi source checkout to the tested commit it was given, by fast-forward only, and to no other. A checkout with
      uncommitted changes, or one that is not behind that commit, is left as it is and the run stops.
+     --kept-commit is for the agent host, which follows another computer (docs/agent-host-sync.md): it goes to exactly the commit in ~/.local/state/agent-host/dotfiles-commit, forward or
+     back, and asks no gate, because that computer has tested and installed it. The commit must be in origin/main. No other host has that file, so there this stops.
+     It takes the commit whole, but for T3's settings file, which waits for the next start: T3 ends the running chats of a program whose entry in it changes. It writes nothing while T3 updates itself.
+     A file edited there by hand is held; --take-source PATH saves that copy and takes ours (as in `dotfiles-update`), --leave-pending PATH leaves it.
+     Going back leaves a file on disk that only the newer commits added, as any revert does.
   3. It shows `chezmoi diff` and applies. With PATH arguments (destination paths: absolute, `~/...` or relative to your home; a script is named
      by the path `chezmoi status` shows for it) it applies those paths only (and then runs the script that a file among them needs: after a file under ~/.codex the one that makes Codex trust its hooks, because Codex skips a changed hook without a word; after a file of the check-files job the one that starts its timer; after a file of the shared Plane copy the one that turns it on), each one itself (a named directory also stands for the pending paths under it), plus the directories above a
      new one. It stops, applying nothing, when anything else is pending that you did not name, and lists it: name it too, or pass
      --whole-commit to take everything pending (the work is then done by `dotfiles-update --no-pull`, which holds back a path edited here and
      lists it). A script you name is run through chezmoi, so chezmoi records its run. With no PATH it takes the whole commit.
-     --leave-pending PATH (repeatable) says a pending path is for a later run of this command, so it does not stop this one and is not applied.
+     --leave-pending PATH (repeatable) says a pending path is for a later run of this command, so it does not stop this one and is not applied; it works with --whole-commit too, also for a setup script that
+     runs when it changed; one that runs on every apply cannot be left with --whole-commit, and naming it is wrong usage.
   4. It checks again and exits 1 unless nothing it was asked to apply is still pending.
 
 --dry-run asks the gate and says what it would do, and moves and applies nothing.
+
+After a run that ended well, the agent host is made to take the same commit, by `agent-host-sync follow` in a process of its own: this command does not wait for it and
+does not fail with it (docs/agent-host-sync.md). That command is installed on one computer only.
 
 Open runs. A change to a workflow file (~/.t3/workflows/*.ts, from dot_t3/workflows/ in the source) is refused while a change, merge-gate or vouch run is open
 on this host: running, waiting or paused, read with `t3 workflow list --status STATUS --json` (read only: nothing is started or changed in T3). The check runs
@@ -44,12 +54,13 @@ this command reads the source, after the checkout has moved to the tested commit
 
 A stop file holds a run: while ~/.local/state/dotfiles-apply/stop exists (its text is shown), a run stops before it moves or applies anything.
 Create it to hold an apply that a tool is about to make; remove it to let runs go on.
+With --kept-commit a T3 update on this host holds the run the same way, at the same moments.
 
 Every run, a refused one too, appends one JSON line to ~/.local/state/dotfiles-apply/log.jsonl: ts, duration_ms, action "apply", outcome, exit,
-asked (the sha it was given or the checkout's base), commit (the tested commit), run (the CI run that tested it, or "kgate receipts of #N, #M" for a curated apply), curated, prs, paths (what was applied), scripts (what a script said that this run started for a named or current file), requested (the paths named),
+asked (the sha it was given or the checkout's base), commit (the tested commit), run (the CI run that tested it, "kgate receipts of #N, #M" for a curated apply, or "--kept-commit"), curated, prs, paths (what was applied), scripts (what a script said that this run started for a named or current file), requested (the paths named),
 left (the paths --leave-pending named), open_runs (the ids of the open runs it stopped on), allowed_runs (the ids of open runs overridden with --allow-open-run),
 whole, dry_run, caller (the T3, Codex or Claude session id when the environment gives one) and reason. Outcomes: applied, nothing-to-do (no file to apply; `scripts` says when a script still did something), dry-run; wrong usage: usage (exit 2);
-refused: untested, source-not-main, profile, hooks, stopped, source-dirty, source-not-behind, other-pending, open-runs; failed: gate-error, failed, held, still-pending, t3-error. "Was this applied from a tested
+refused: follows (this host takes only the commit another computer gives it), untested, source-not-main, profile, hooks, stopped, source-dirty, source-not-behind, other-pending, open-runs, t3-updates; failed: gate-error, failed, held, still-pending, t3-error. "Was this applied from a tested
 commit" is `grep '"outcome": "applied"'`; applies and refusals per day are counts of that file.
 
 Tests: tests/dotfiles-apply. Environment: DOTFILES_APPLY_CHEZMOI_ARGS adds global chezmoi flags (the tests use it for a scratch source and destination).
@@ -66,6 +77,8 @@ import time
 
 INSTALL_STEP = ".install-password-manager.sh"
 SHA = re.compile(r"[0-9a-fA-F]{7,40}")
+T3_SETTINGS = "~/.t3/userdata/settings.json"
+KEPT_COMMIT = "~/.local/state/agent-host/dotfiles-commit"   # agent-host-sync writes it, the agent host's start script reads it too
 CURATED_LINE = re.compile(r"CURATED\s.*; commit (?P<commit>[0-9a-f]{40})$")
 REFUSED_PR = re.compile(r"\bPR #(\d+)\b")
 OLD_MEASURES = "~/.local/share/coordinator/workstreams/setup-design-sweep/fast-tests/m30/measures.jsonl"   # the file main-batch-run wrote before the personal profile left the coordinator
@@ -148,6 +161,18 @@ def check_stop_file():
         raise Stop("stopped", "the stop file %s is present%s: nothing was moved or applied. Remove it to let runs go on." % (path, " (" + why + ")" if why else ""))
 
 
+def t3_update():
+    """Why T3 must be left alone now, from its own word for its last update; None when nothing is going on. agent-host-sync uses it too."""
+    try:
+        with open(os.path.expanduser("~/.t3/runtime/service-state.json"), encoding="utf-8") as handle:
+            status = (json.load(handle).get("update") or {"status": "none"}).get("status")
+    except (OSError, ValueError, AttributeError):
+        status = None
+    if status in ("none", "committed", "rolled-back", "failed"):
+        return None
+    return "T3 updates itself" if status == "pending" else "the state of T3's update cannot be read"
+
+
 def ask_curated(asked):
     """The second question, asked only after the plain one said no: `ci-main-status --tip dotfiles --contains ASKED --curated`. Returns (main's head, the receipts
     it relied on, the gate's line) for a yes, or (None, None, the gate's line) for a no. Anything else is a gate error."""
@@ -198,9 +223,21 @@ def ask_gate(asked, record):
     raise Stop("gate-error", "ci-main-status exited %d: %s" % (gate.returncode, said[0]), code=2 if gate.returncode == 2 else 1)
 
 
-def validate_checkout(source, commit):
+def kept_commit(source):
+    """The commit another computer, which has tested it, gave this host. Stops when there is none, or origin/main does not hold it."""
+    try:
+        with open(os.path.expanduser(KEPT_COMMIT), encoding="utf-8") as handle:
+            commit = handle.read().strip()
+    except OSError:
+        commit = ""
+    if not re.fullmatch(r"[0-9a-f]{40}", commit) or git(source, "merge-base", "--is-ancestor", commit, "origin/main", check=False).returncode != 0:
+        raise Stop("untested", "%s does not name a commit of origin/main, so nothing was applied." % KEPT_COMMIT)
+    return commit
+
+
+def validate_checkout(source, commit, within=None):
     """Where the source checkout is now, once the checks that let it move to the tested commit pass: the commit exists, the checkout is on main, clean, and at
-    the commit or behind it. Moves nothing; stops (leaving the checkout alone) when a check fails."""
+    the commit or behind it (behind `within` when it may also go back). Moves nothing; stops (leaving the checkout alone) when a check fails."""
     git(source, "cat-file", "-e", commit + "^{commit}")
     branch = git(source, "symbolic-ref", "-q", "--short", "HEAD", check=False).stdout.strip()
     if branch != "main":
@@ -210,15 +247,15 @@ def validate_checkout(source, commit):
     if git(source, "status", "--porcelain").stdout.strip():  # at the tested commit or not: chezmoi applies an edited or new file of the source as it stands
         raise Stop("source-dirty", "the source checkout %s has uncommitted changes or files git does not track, so it was not moved and nothing was applied. "
                    "Commit or discard them (they are not tested)." % source)
-    if here != commit and git(source, "merge-base", "--is-ancestor", here, commit, check=False).returncode != 0:
+    if here != commit and git(source, "merge-base", "--is-ancestor", here, within or commit, check=False).returncode != 0:
         raise Stop("source-not-behind", "the source checkout %s is at %s, which is not behind the tested commit %s (it is ahead of it, or has its own commits), "
                    "so it was not moved and nothing was applied. Wait for a tested commit that contains it." % (source, here[:12], commit[:12]))
     return here
 
 
 def move_checkout(source, here, commit):
-    """Fast-forward the source checkout (at `here`, checked by validate_checkout) to the tested commit; say where it was."""
-    git(source, "merge", "--ff-only", "--quiet", commit)
+    """Move the source checkout (at `here`, checked by validate_checkout: clean, and with no commit of its own) to the tested commit; say where it was."""
+    git(source, "reset", "--keep", "--quiet", commit)
     print("dotfiles-apply: moved the source checkout from %s to %s" % (here[:12], commit[:12]))
 
 
@@ -240,11 +277,8 @@ def workflow_paths_from_pending(paths, home):
 
 
 def targets_workflow_files(wf_paths, whole, named, leave):
-    """The workflow files this run would change: all of them for a whole-commit run; else those named, or under a named directory, and not left pending."""
-    if whole:
-        return list(wf_paths)
-    skip = set(leave)
-    return [path for path in wf_paths if path not in skip and any(path == name or path.startswith(name + os.sep) for name in named)]
+    """The workflow files this run would change, without those left pending: all of them for a whole-commit run; else those named, or under a named directory."""
+    return [path for path in wf_paths if path not in leave and (whole or any(path == name or path.startswith(name + os.sep) for name in named))]
 
 
 def parse_t3_runs(raw, status):
@@ -341,6 +375,8 @@ NEEDED_SCRIPTS = (
     ("98_check_files_systemd.sh", (            # starts the ten-minute look at the files of the safety checks
         ".local/share/agent-harness/hooks/check_files_watch.py", ".config/systemd/user/check-files.service", ".config/systemd/user/check-files.timer",
         ".config/agent-harness/schedule-approvals.yaml")),   # its row switches the look on and off
+    ("98_t3_nightly_systemd.sh", (             # the timer of the nightly T3 update
+        ".local/share/agent-harness/t3-nightly", ".config/systemd/user/t3-nightly.service", ".config/systemd/user/t3-nightly.timer", ".config/agent-harness/schedule-approvals.yaml")),
 )
 
 
@@ -350,12 +386,15 @@ def always_runs(path):
     return os.path.basename(found.stdout.strip()).startswith(("run_after_", "run_before_")) if found.returncode == 0 else False
 
 
-def pending():
-    """[(status code, absolute path)] of what `chezmoi status` lists, without the scripts that run on every apply."""
+def pending(refuse=()):
+    """[(status code, absolute path)] of what `chezmoi status` lists, without the scripts that run on every apply. Such a script among `refuse` is wrong usage."""
     entries = []
     for line in chezmoi("status", "--path-style", "absolute").stdout.splitlines():
-        if len(line) > 3 and line[2] == " " and not (line[1] == "R" and always_runs(line[3:])):
-            entries.append((line[:2], line[3:]))
+        if len(line) > 3 and line[2] == " ":
+            if not (line[1] == "R" and always_runs(line[3:])):
+                entries.append((line[:2], line[3:]))
+            elif line[3:] in refuse:
+                raise Usage("--leave-pending cannot hold back %s: that script runs on every apply. Nothing was applied" % line[3:])
     return entries
 
 
@@ -379,9 +418,9 @@ def run_needed_scripts(named, applied, home):
     return said
 
 
-def apply_paths(named, entries, home, leave=(), guard=None):
+def apply_paths(named, entries, home, leave=(), guard=None, may_write=check_stop_file):
     """Apply the named paths that are pending, each as itself (a named directory also stands for the pending paths under it, unless --leave-pending names them), with the pending directories above them first; scripts through
-    chezmoi so it records their run. Stops, applying nothing, when anything else is pending. `guard` is called with the paths about to be applied, before anything is shown or applied. Returns the paths applied (none: all were current)."""
+    chezmoi so it records their run. Stops, applying nothing, when anything else is pending. `guard` is called with the paths about to be applied, before anything is shown or applied, and `may_write` directly before the writes. Returns the paths applied (none: all were current)."""
     listed = {path: code for code, path in entries}
     todo = []
     for path in named:
@@ -402,7 +441,7 @@ def apply_paths(named, entries, home, leave=(), guard=None):
     files = parents + [path for path in todo if path not in scripts]
     if files:
         print(chezmoi("diff", "--no-pager", "--exclude=scripts", "--recursive=false", *files, check=False).stdout, end="")
-    check_stop_file()
+    may_write()
     if files:
         chezmoi("apply", "--recursive=false", "--exclude=scripts", *files)
     for path in scripts:
@@ -410,36 +449,47 @@ def apply_paths(named, entries, home, leave=(), guard=None):
     return parents + todo
 
 
-def apply_whole(entries, guard=None):
-    """Everything pending, by `dotfiles-update --no-pull`: it applies what loses nothing, runs the scripts last, and holds back a path edited here. `guard` is
-    called with the pending paths before anything is shown or applied."""
-    if not entries:
+def apply_whole(entries, leave=(), guard=None, may_write=check_stop_file, take=()):
+    """Everything pending but the paths in `leave`, by `dotfiles-update --no-pull`: it applies what loses nothing, runs the scripts last, and holds back a path edited
+    here, unless it is in `take`: then that copy is saved and ours is applied. `guard` and `may_write` as in apply_paths."""
+    todo = [path for _, path in entries if path not in leave]
+    if not todo:
         return []
     if guard:
-        guard([path for _, path in entries])
+        guard(todo)
     print(chezmoi("diff", "--no-pager", "--exclude=scripts", check=False).stdout, end="")
-    check_stop_file()
+    may_write()
     env = dict(os.environ, DOTFILES_UPDATE_CHEZMOI_ARGS=os.environ.get("DOTFILES_APPLY_CHEZMOI_ARGS", ""))
     try:
-        update = subprocess.run(["dotfiles-update", "--no-pull"], stdin=subprocess.DEVNULL, env=env)
+        kept = [word for _, path in entries if path in leave for word in ("--keep-local", path)] + [word for path in take for word in ("--take-source", path)]
+        update = subprocess.run(["dotfiles-update", "--no-pull", *kept], stdin=subprocess.DEVNULL, env=env)
     except OSError as error:
         raise Stop("failed", "cannot run dotfiles-update: %s" % error)
     if update.returncode == 3:
-        raise Stop("held", "dotfiles-update held paths back (above): decide each with `dotfiles-update --take-source PATH` or `--keep-local PATH`, then run this again.")
+        raise Stop("held", "dotfiles-update held paths back (above): decide each with `dotfiles-update --take-source PATH` or `--keep-local PATH`, then run this again. "
+                   "On a host that follows another computer: `dotfiles-apply --kept-commit --take-source PATH` or `--leave-pending PATH`.")
     if update.returncode != 0:
         raise Stop("failed", "dotfiles-update exited %d (above)" % update.returncode)
-    return [path for _, path in entries]
+    return todo
 
 
 def apply(args, record, home, source, argv):
+    def may_write():
+        check_stop_file()
+        why = t3_update() if args.kept_commit else None
+        if why:
+            raise Stop("t3-updates", why)
+
+    if not args.kept_commit and os.path.exists(os.path.expanduser(KEPT_COMMIT)):
+        raise Stop("follows", "this host follows another computer (docs/agent-host-sync.md in the dotfiles): it has exactly what is installed there. Run dotfiles-apply on that computer; this host takes it right after.")
     git(source, "fetch", "--quiet", "origin")
-    asked = args.contains or git(source, "merge-base", "HEAD", "origin/main").stdout.strip()
+    asked = kept_commit(source) if args.kept_commit else args.contains or git(source, "merge-base", "HEAD", "origin/main").stdout.strip()
     record["asked"] = asked
-    commit, run = ask_gate(asked, record)
+    commit, run = (asked, "--kept-commit") if args.kept_commit else ask_gate(asked, record)
     record.update(commit=commit, run=run)
     if not args.dry_run:
-        check_stop_file()
-    here = validate_checkout(source, commit)
+        may_write()
+    here = validate_checkout(source, commit, "origin/main" if args.kept_commit else None)
     named = [normalize(path, home) for path in args.paths]
     leave = [normalize(path, home) for path in args.leave_pending]
     checked = False   # whether the open runs were already read before the checkout moves (then a later check would ask the same question)
@@ -456,13 +506,13 @@ def apply(args, record, home, source, argv):
         return 0
     if here != commit:
         move_checkout(source, here, commit)
-    entries = pending()
+    entries = pending(refuse=leave if record["whole"] else ())
 
     def guard(dests):   # a workflow file already pending (the checkout was at the tested commit, or it was left pending earlier) is checked too
         if not checked and workflow_paths_from_pending(dests, home):
             check_open_runs(args.allow_open_run, argv, record)
 
-    applied = apply_whole(entries, guard) if record["whole"] else apply_paths(named, entries, home, leave, guard)
+    applied = apply_whole(entries, leave, guard, may_write, [normalize(path, home) for path in args.take_source]) if record["whole"] else apply_paths(named, entries, home, leave, guard, may_write)
     record["paths"] = [path.replace(home, "~", 1) if path.startswith(home + os.sep) else path for path in applied]
     said = []
     if not record["whole"]:
@@ -475,12 +525,24 @@ def apply(args, record, home, source, argv):
         record["outcome"] = "nothing-to-do"
         print("dotfiles-apply: " + ("no file to apply, and a script ran (see above)" if said else "nothing to do") + ": tested commit %s (%s) is in place and everything asked for is already current" % (commit[:12], run))
         return 0
-    left = [path for _, path in pending() if record["whole"] or path in applied]
+    left = [path for _, path in pending() if path in applied or (record["whole"] and path not in leave)]
     if left:
         raise Stop("still-pending", "still pending after the apply:\n  %s" % "\n  ".join(left))
     record["outcome"] = "applied"
     print("dotfiles-apply: applied %d path(s) from tested commit %s (%s)" % (len(applied), commit[:12], run))
     return 0
+
+
+def follow_agent_host():
+    """Start `agent-host-sync follow` as a unit of its own; it reads this run in the log. This command may run inside an agent's session, whose processes end with it. The unit is not waited for."""
+    follower = os.path.expanduser("~/.local/bin/agent-host-sync")
+    if not os.path.exists(follower):   # every computer but the one the agent host follows (.chezmoiignore)
+        return
+    try:
+        subprocess.run(["systemd-run", "--user", "--quiet", "--collect", "--setenv=PATH", follower, "follow"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, check=True, timeout=10)   # it ends as soon as the unit has started
+    except (OSError, subprocess.SubprocessError) as error:
+        print("dotfiles-apply: the agent host was not told about this commit: %s" % error)
 
 
 def is_personal():
@@ -546,10 +608,12 @@ class Parser(argparse.ArgumentParser):
 def main(argv):
     parser = Parser(prog="dotfiles-apply", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--contains", metavar="SHA", help="the change being deployed, as a commit on main (7 to 40 hex digits); the gate must approve a tested commit containing it")
+    parser.add_argument("--kept-commit", action="store_true", help="go to exactly the commit in %s, forward or back, and ask no gate: the computer this host follows has tested it. Leaves T3's settings file for the next start, and stops while T3 updates itself" % KEPT_COMMIT)
     parser.add_argument("--whole-commit", action="store_true", help="take everything pending, not only the named paths")
     parser.add_argument("--dry-run", action="store_true", help="ask the gate and say what it would do; move and apply nothing")
     parser.add_argument("--leave-pending", action="append", default=[], metavar="PATH",
                         help="a path that may stay pending in this run because a later run of this command applies it (repeatable); nothing else may")
+    parser.add_argument("--take-source", action="append", default=[], metavar="PATH", help="with --kept-commit: a path edited here by hand; save that copy and take ours (repeatable)")
     parser.add_argument("--allow-open-run", action="append", default=[], metavar="RUN_ID",
                         help="go ahead with a workflow-file change although this open change, merge-gate or vouch run is open (repeatable: one per run; the stop names the ids)")
     parser.add_argument("paths", nargs="*", metavar="PATH", help="destination paths to apply (default: the whole commit)")
@@ -562,11 +626,15 @@ def main(argv):
             args = parser.parse_args(argv)
         except SystemExit:  # --help: argparse prints it and exits 0, and that is no run
             return 0
+        if args.kept_commit:
+            if args.contains or args.paths:
+                raise Usage("--kept-commit takes the kept commit whole: no --contains and no PATH")
+            args.leave_pending.append(T3_SETTINGS)
+        elif args.take_source:
+            raise Usage("--take-source goes with --kept-commit; elsewhere use `dotfiles-update --take-source PATH`")
         record.update(requested=args.paths, left=args.leave_pending, whole=args.whole_commit or not args.paths, dry_run=args.dry_run)
         if args.contains and not SHA.fullmatch(args.contains):
             raise Usage("--contains takes a commit sha of 7 to 40 hex digits")
-        if args.leave_pending and record["whole"]:
-            raise Usage("--leave-pending goes with named paths; a whole-commit run takes everything pending")
         if any(not run_id.strip() for run_id in args.allow_open_run):
             raise Usage("--allow-open-run takes a run id, not an empty value")
         args.allow_open_run = [run_id.strip() for run_id in args.allow_open_run]
@@ -591,6 +659,8 @@ def main(argv):
     for key in ("curated_used", "curated_refused_pr"):
         record.pop(key, None)
     write_record(record)
+    if code == 0 and not record["dry_run"]:
+        follow_agent_host()
     return code
 
 

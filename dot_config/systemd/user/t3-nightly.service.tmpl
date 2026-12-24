@@ -1,0 +1,15 @@
+{{- $home := .chezmoi.homeDir | replace "%" "%%" -}}
+# t3-nightly: update T3 and the agent programs on the machines of t3-nightly.json (docs/t3-nightly.md). No model. Started by t3-nightly.timer.
+# Personal Linux only (.chezmoiignore). Last lines: journalctl --user -u t3-nightly.
+[Unit]
+Description=t3-nightly (update T3 and the agent programs)
+
+[Service]
+Type=oneshot
+Nice=10
+# Every step of the script has its own limit, and stopping it in the middle of an update helps nobody.
+TimeoutStartSec=infinity
+WorkingDirectory=%h
+# Same PATH as main-audit: a user service has no shell PATH.
+Environment=PATH={{ $home }}/.local/share/gh-wrapper/bin:{{ $home }}/.local/share/op-shim:{{ $home }}/.local/share/mise/shims:{{ $home }}/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/python3 -I %h/.local/share/agent-harness/t3-nightly/t3_nightly.py

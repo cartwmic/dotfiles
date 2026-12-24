@@ -26,6 +26,7 @@
 #               Off removes the source if its kind, label and url are ours (the key is not compared: T3 may have replaced it).
 #               Shape: pingdotgg/t3code packages/contracts/src/settings.ts (UsageLimitSourceConfig) and
 #               docs/user/usage.md "Connect a CLIProxyAPI hub".
+#   on the agent host, while agentHostSync.follow is on, the codex instance is the `codex` on PATH ("existing"), which /etc/codex/config.toml sends through the hub (docs/container-mode.md).
 # linkedEnvironmentsEnabled (container mode only): true. T3's Settings -> Labs "Linked environments" switch; a peer's `t3 environment link` to the pod's T3 fails while it is off
 #   (the coordinator on omarchy reaches the pod this way). Set on every apply, so a fresh pod has it before anyone opens T3. The work profile has no agent host, and its work mode (below) writes no instance.
 # workflowsEnabled: true (personal profile on every host that applies this file: the desktops and the agent host pod in container mode). T3's Settings -> Labs "Workflows" switch: the native
@@ -48,6 +49,7 @@
 #   and threads that are archived, settled, snoozed, deleted or sub-agents; it fires once per finished run, so a big thread nobody returns to is still
 #   compacted once. Applies on every apply, hub switch on or off; to change it, edit IDLE_COMPACTION; '' leaves the key as T3 has it. Source of the
 #   values: T3's settings contract (IDLE_COMPACTION_MODES), checked in the installed 0.1.10 nightly.
+# autoResumeLimitedThreads: true on omarchy and on the agent host only: a chat that a usage limit stopped goes on by itself. Set on every apply; everywhere else the key stays as T3 has it.
 # Every Claude session runs on claudeAgent; what a session may do depends on what started it (hooks/caller_limits.py). The old separate set-ups stay owned
 #   (t3_adapter_seats) only so that an apply removes them from both T3 settings files. scripts/harness_parity.py fails when one comes back.
 # CLAUDE_CODE_FIZZY_GROVE=1 on claudeAgent and claude-hub (merged by name):
@@ -412,6 +414,9 @@ out=$(printf %s "$input" | MGMT_KEY=$MGMT_KEY jq --argjson want "$WANT" --argjso
 {{- if (includeTemplate "container" . | fromJson).enabled }}
   .providerInstances.claudeAgent //= {driver: "claudeAgent", enabled: true} |
 {{- end }}
+{{- if and (eq (includeTemplate "on_agent_host" .) "true") (eq (printf "%v" .agentHostSync.follow) "true") }}
+  .providerInstances.codex = ({driver: "codex", enabled: true, config: {setupMode: "existing"}} + keep(.providerInstances.codex)) |
+{{- end }}
   (.providerInstances // {}) as $before
   | ($before | reduce $owned[] as $id (.; upsert($id))) as $after
   | if ($after | length) == 0 and (.providerInstances | not) then . else .providerInstances = $after end
@@ -440,6 +445,9 @@ out=$(printf %s "$input" | MGMT_KEY=$MGMT_KEY jq --argjson want "$WANT" --argjso
     setCompact | setIdle | setEnvVars
   | .worktreesDirectory = $worktrees
   | .workflowsEnabled = true
+{{- if or (includeTemplate "plane_shared" . | fromJson).host (eq (includeTemplate "on_agent_host" .) "true") }}
+  | .autoResumeLimitedThreads = true
+{{- end }}
 {{- /* T3 passes its own default model to a new thread, so ~/.claude/settings.json does not decide there. Only the earlier default (Opus 5.5 on the
       ordinary Claude instance) moves to session_default; any other choice made in T3 is kept. */}}
 {{- $policy := include "dot_local/share/agent-harness/seats/seats.json" | fromJson }}

@@ -5,6 +5,7 @@ usage: fleet-view                      screen one: at most 30 lines of 40 charac
        fleet-view --more               screen two: the rest of what waits for you, and what the one number of screen one is made of
        fleet-view --more NAME          one group, one part (stuck, new, next, notes ...) or one numbered item (3, 3-8), in full
        fleet-view --item N             for Main: item N in full, its exact choices and the command that sends the answer
+       fleet-view --catch-up           for Main: what it writes the answer to "catch me up" from; never posted as it is
        fleet-view --gate-measures      the live counts about gates and cards (docs/gate-mover-run-b.md)
 
 The rules of the text
@@ -22,8 +23,12 @@ The rules of the text
   - Everything else is counted in "Not shown", which is the sum of the lines under it on screen two.
   - A source that cannot be read is named, and what depends on it says "not known" or "at least N", never 0.
 
-Each screen one is saved before it is printed, for the thread that asked (T3CODE_THREAD_ID, else `cli`). --more and --item read only that
-file, so a number always means the list that was shown. If it cannot be saved, nothing is printed.
+--catch-up assumes that the owner has read nothing since their last message before the one that asks. It prints every open question in full, what
+was said in the chat since that message (it and the answers, not what other agents wrote there), and what was merged since then. The owner's
+messages are those typed in T3 and those of the sign-in in ~/.config/agent-harness/owner-sign-in.
+
+Each screen one, and each --catch-up, is saved before it is printed, for the thread that asked (T3CODE_THREAD_ID, else `cli`). --more and --item
+read only that file, so a number always means the list that was shown. If it cannot be saved, nothing is printed.
 
 Sources: `open-items --json`; T3's statev2.sqlite, read-only; `gh search prs`; coordinator/actions.jsonl (refused merges) and intents/;
 agent-ops/workflows.jsonl (alerts) and open-items.json (how long a job has been paused); STATE.md (the Coordinator's notes, never changed here).
@@ -35,6 +40,7 @@ Log: one JSON line per call in agent-ops/fleet.jsonl, never with a title or a me
 source failed, `failed`, `usage-error`), duration_ms, and errors {source: why}.
   check-in       lines, needs, needs_no_recommendation, needs_no_plain, new, stuck, next, finished, finished_no_line, left_out, left_out_no_plain,
                  groups {key: count}, leads_outside_hq, db_ms
+  catch-up       needs, needs_no_recommendation, said (messages), merged, chars, hours (since the owner's last message; null when there is none), db_ms
   more           check_in (the id of the check-in it belongs to), name (null for screen two itself)
   item           check_in, item (the run of the question that the number meant)
   gate-measures  the gate_* counts below
@@ -104,6 +110,7 @@ UNREAD = {
     "workflows": ("alerts", {}),
     "notes": ("notes from the Coordinator", {}),
     "paused_since": ("how long jobs were paused", {}),
+    "talk": ("what was said in this chat", {}),
 }
 
 
@@ -744,6 +751,35 @@ def answer_lines(need, shot):
             "    decision-answer send --run %s --wait %s --id ans-%s-<n> --choice '<choice>'" % (quote_shell(need["runId"]), quote_shell(need["name"]), need["runId"])]
 
 
+def clock(when):
+    return when.astimezone().strftime("%-d %B %H:%M")
+
+
+def merged_lines(merged, since):
+    """What each pull request merged since then says is new for the owner, newest first; its title when it says nothing."""
+    out = []
+    for pr in sorted(merged, key=lambda p: p.get("closedAt") or "", reverse=True):
+        closed, said = fs.parse_time(pr.get("closedAt")), pr_field(pr["body"], "New for you")
+        if pr["title"].startswith("Land #") or closed is None or closed < since or said.lower().rstrip(".") in ("nothing new", "nothing yet"):
+            continue
+        out.append("- %s (%s)" % (flat(said) or "Does not say what is new: " + flat(pr["title"]), pr_link(pr)))
+    return out
+
+
+def catch_up_lines(needs, needs_count, talk, merged, now):
+    """The material for one answer to "catch me up". It is for Main to write from, so nothing is counted, shortened or left for a second screen."""
+    since = talk["since"]
+    out = ["# Material for one catch-up. Write from it, do not post it.", "",
+           "The owner's last message before this question: %s. Take nothing after it as read." % ("%s, %s ago" % (clock(since), ago(now - since)) if since else "none found")]
+    out += ["", "# Waits for the owner: %s" % needs_count]
+    for need in needs:
+        out += [""] + need_lines(need, now)
+    out += ["", "# Said in this chat since then"]
+    for message in talk["said"]:
+        out += ["", "%s, %s:" % ("The owner" if message["owner"] else "You", clock(message["at"]))] + [("> " + line).rstrip() for line in message["text"].splitlines()]
+    return out + ["", "# Merged since then (merged does not mean installed)"] + merged
+
+
 # ---- the thin shell: read the sources, save and print, write the log ------------------------------------------------------------
 
 
@@ -832,11 +868,12 @@ def leads_outside_hq(threads):
     return sum(1 for t in threads if t["workspaceRoot"] not in inside)
 
 
-def gather(now):
-    """Read every source of a check-in. The slow ones run side by side. What failed is in `errors`, by its key in UNREAD."""
+def gather(now, merged_since=None):
+    """Read every source of a check-in. The slow ones run side by side. What failed is in `errors`, by its key in UNREAD.
+    `merged_since` asks for merged pull requests from before the last day too."""
     errors = {}
     cutoff, until = last_day(now)
-    since = cutoff.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    since = min(cutoff, merged_since or cutoff).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     def prs(key, *query):
         try:
@@ -848,7 +885,7 @@ def gather(now):
     with ThreadPoolExecutor(max_workers=4) as pool:
         entries = pool.submit(read_entries)
         merged = pool.submit(prs, "merged", "--merged", "--merged-at", ">=" + since, "--json", "number,title,repository,body,closedAt")
-        opened = pool.submit(prs, "opened", "--state", "open", "--json", "number,title,repository,body,isDraft,updatedAt")
+        opened = pool.submit(prs, "opened", "--state", "open", "--archived=false", "--json", "number,title,repository,body,isDraft,updatedAt")
         db = pool.submit(read_t3, now, errors)
     read = entries.result()
     if read["entries"] is None:
@@ -1166,6 +1203,35 @@ def check_in(now, row):
     return 0
 
 
+def catch_up(now, row):
+    thread, talk, talk_error = asking_thread(), {"since": None, "said": []}, None
+    if thread == "cli":
+        raise Failure("--catch-up reads the chat that asked: run it there (T3CODE_THREAD_ID names no thread)")
+    try:
+        talk = fs.read_talk(Path(os.environ.get("FLEET_VIEW_T3_DB") or fs.DEFAULT_DB), thread, now)
+    except Exception as error:  # a missing file, a locked or changed database: all mean the same to the reader
+        talk_error = "statev2.sqlite: %s" % one_line(error, 200)
+    cutoff = last_day(now)[0]
+    data = gather(now, talk["since"])
+    if talk_error:
+        data["errors"]["talk"] = talk_error
+    merged = merged_lines(data["merged"], talk["since"] or cutoff)
+    merged_text = ["Not known."] if "merged" in data["errors"] else merged or ["Nothing."]
+    # What --more says afterwards is about the last day, like after every check-in.
+    view = gather_view(dict(data, merged=[pr for pr in data["merged"] if (fs.parse_time(pr.get("closedAt")) or cutoff) >= cutoff]), now)
+    needs = number_needs(view["needs"], len(view["needs"]))
+    lines = catch_up_lines(needs, number_text(view, "needs", len(needs)), talk, merged_text, now) + [""] + unread_line(view) + ["End of the material."]
+    save_shot({"utc": fs.utc_stamp(now), "id": row["id"], "shown": len(needs), "needs": needs,
+               "groups": hidden_groups(view, dict.fromkeys(view["parts"], 0)), "unread": unread_line(view)})
+    print_lines(lines)
+    row.update(
+        outcome="partial" if data["errors"] else "ok", needs=None if number_text(view, "needs", 0) == UNKNOWN else len(needs),
+        needs_no_recommendation=sum(1 for n in needs if not n["rec"]), said=None if talk_error else len(talk["said"]),
+        merged=None if "merged" in data["errors"] else len(merged), chars=len(markdown(lines)),
+        hours=round((now - talk["since"]).total_seconds() / 3600, 1) if talk["since"] else None, db_ms=data["db"]["elapsed_ms"], errors=data["errors"])
+    return 0
+
+
 def more(now, row, words):
     shot = load_shot()
     row.update(check_in=shot["id"], name=None)
@@ -1243,9 +1309,10 @@ def main(argv=None):
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--more", nargs="*", metavar="NAME", help="screen two; with a name or a number of the shown check-in, all of that")
     mode.add_argument("--item", type=int, metavar="N", help="item N of the shown check-in in full, with the command that answers it")
+    mode.add_argument("--catch-up", action="store_true", help="what Main writes the answer to \"catch me up\" from: everything open, and all since the owner's last message")
     mode.add_argument("--gate-measures", action="store_true", help="the live counts about gates and cards")
     args = parser.parse_args(argv)
-    row["action"] = "gate-measures" if args.gate_measures else "item" if args.item is not None else "more" if args.more is not None else "check-in"
+    row["action"] = "gate-measures" if args.gate_measures else "item" if args.item is not None else "more" if args.more is not None else "catch-up" if args.catch_up else "check-in"
     try:
         if fs is None:
             raise Failure("could not load fleet_sources: %s" % SOURCE_ERROR)
@@ -1258,6 +1325,8 @@ def main(argv=None):
             return finish(gate_measures(now, row))
         if args.item is not None:
             return finish(item(now, row, args.item))
+        if args.catch_up:
+            return finish(catch_up(now, row))
         return finish(more(now, row, args.more) if args.more is not None else check_in(now, row))
     except Failure as error:
         print("fleet-view: %s" % error, file=sys.stderr)

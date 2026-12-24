@@ -201,7 +201,7 @@ script.timeoutAsks = new Set(['steward-flag']);
 const answer = await probe(function* () { return yield* ao.askOwner('steward-flag', { title: 'Flag', choices: [] }, ctx); });
 same(answer._tag, 'None', 'T3.ask answered none');
 const last = wrapperRows().pop();
-same([last.outcome, last.choice], ['ask-answered', 'timeout'], 'logged as a timeout');
+same([last.outcome, last.ask, last.choice, typeof last.waitMs], ['ask-timeout', 'steward-flag', undefined, 'number'], 'logged as a timeout, not as an answer');
 """)
 
     def test_step_names_derive_from_the_ask_name_so_two_asks_in_one_run_never_collide(self):

@@ -3,7 +3,7 @@
 # `hosts:` pins an entry to the machines it may run on (hostname, or STEWARD_HOSTNAME), so two personal hosts never run one steward twice.
 # The link renewal and most stewards run on the agent-host pod ([agent-host]; the pod sets STEWARD_HOSTNAME=agent-host). Four stewards run on omarchy, because what they read is written there:
 # steward-obligations and, since 2026-12-23, the three look-back jobs (steward-retro, steward-retro-mistakes-report, steward-retro-intent-replay). watchdog-hourly runs on both machines, because the plane-sync log and each
-# machine's own T3 links are read where they are written. The user timers (qmd-refresh, plane-sync, mac-backup, mac-backup-restore-check, agent-events, main-audit, check-files) need systemd, which the pod has not, so they stay on omarchy.
+# machine's own T3 links are read where they are written. The user timers (qmd-refresh, plane-sync, mac-backup, mac-backup-restore-check, agent-events, main-audit, check-files, t3-nightly) need systemd, which the pod has not, so they stay on omarchy.
 # Michael approved the stewards on 2026-12-02 (token-efficiency on 2026-12-03); each runs on its own durable T3 thread. The alert steward folded into homelab-steward; the budget and homelab stewards run as their own pods (the budget steward's two scheduled tasks are the rows budget-steward-daily-pass and budget-steward-weekly-report; decision page: shartifacts 131bfdb42214f76340a3cc3e).
 # The rows with approved_at 2026-12-04 and "Phase 4 Intent" are the sub-schedules of the legacy token-efficiency, retro and board leads, ported to the pod under the Phase 4 Intent
 # (shartifacts ca78dc4c37b773e42e416476) Michael approved, with link-renew-daily, which replaces the coordinator's lead-renew.
@@ -24,11 +24,11 @@ schedules:
   steward-token-efficiency:
     kind: t3-workflow
     schedule: "daily 08:00"
-    enabled: true
+    enabled: false
     hosts: [agent-host]
     approved_by: michael
     approved_at: "2026-12-03"
-    notes: "Daily weekly-limit warning from the burn-rate reading (read-only); it says so when there is no reading. Narrowed 2026-12-22: it no longer reports token use or cost."
+    notes: "Daily weekly-limit warning from the burn-rate reading (read-only); it says so when there is no reading. Narrowed 2026-12-22: it no longer reports token use or cost. Off: the watchdog on omarchy warns in Main instead (docs/allowance-warning.md has the way back)."
   steward-retro:
     kind: t3-workflow
     schedule: "daily 17:30"
@@ -48,11 +48,11 @@ schedules:
   steward-token-burn-rate:
     kind: t3-workflow
     schedule: "every 30 minutes"
-    enabled: true
+    enabled: false
     hosts: [agent-host]
     approved_by: "michael (Phase 4 Intent, shartifacts ca78dc4c37b773e42e416476)"
     approved_at: "2026-12-04"
-    notes: "Weekly-limit burn-rate check every 30 minutes (model-free precheck; wakes a scout only on a new gap), read-only."
+    notes: "Weekly-limit burn-rate check every 30 minutes (model-free precheck; wakes a scout only on a new gap), read-only. Off: the watchdog on omarchy warns in Main instead (docs/allowance-warning.md has the way back)."
   steward-retro-mistakes-report:
     kind: t3-workflow
     schedule: "daily 07:30"
@@ -157,6 +157,14 @@ schedules:
     approved_by: michael
     approved_at: "2026-12-22"
     notes: "Ten-minute look at the files of the safety checks (check-files.timer; hooks/check_files_watch.py; no model call). `enabled: false` stops the timer at the next apply."
+  t3-nightly:
+    kind: systemd-user-timer
+    schedule: "daily 13:06 UTC"
+    enabled: true
+    hosts: [omarchy]
+    approved_by: michael
+    approved_at: "2026-12-24"
+    notes: "Approved with 'Build it'. Has T3 update itself and the agent programs on the machines that are on in t3-nightly.json, one at a time (t3-nightly.timer; t3-nightly/t3_nightly.py; no model call; docs/t3-nightly.md). T3 on this computer restarts on nights with a new build, after the agent host and the stewards. Off: touch ~/.config/agent-harness/t3-nightly.off."
   pve-pool01-replicate:
     kind: systemd-timer
     schedule: "daily 04:15 PST"

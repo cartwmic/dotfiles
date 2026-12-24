@@ -1,0 +1,11 @@
+{{- /* codex_hooks: our Codex hooks as JSON, {event: [group, ...]}. The one list: dot_codex/modify_hooks.json.tmpl adds them to ~/.codex/hooks.json, and on the agent host
+dot_config/codex-system/config.toml.tmpl holds them (docs/container-mode.md). The first one, the guard, is on every profile; the others are personal. */ -}}
+{{- $guard := dict "matcher" "^Bash$" "hooks" (list (dict "type" "command" "command" (includeTemplate "codex_guard_command" .) "timeout" 45 "onFailure" "block")) -}}
+{{- $hooks := dict "PreToolUse" (list $guard) -}}
+{{- if eq .profile "personal" -}}
+{{-   $vouch := dict "matcher" "^(Bash|mcp__shartifacts__create_artifact|mcp__shartifacts__update_artifact|mcp__plane__page)$" "hooks" (list (dict "type" "command" "command" (includeTemplate "codex_vouch_command" .) "timeout" 90 "onFailure" "block")) -}}
+{{-   $t3Text := dict "matcher" (printf "^mcp__t3[-_]code__(%s)$" (includeTemplate "t3_text_tools" .)) "hooks" (list (dict "type" "command" "command" (includeTemplate "t3_text_gate_command" (dict "harness" "codex")) "timeout" 60 "onFailure" "block")) -}}
+{{-   $stop := dict "hooks" (list (dict "type" "command" "command" (includeTemplate "codex_agent_check_stop_command" .) "timeout" 60)) -}}
+{{-   $hooks = dict "PreToolUse" (list $guard $vouch $t3Text) "Stop" (list $stop) -}}
+{{- end -}}
+{{- $hooks | toJson -}}

@@ -26,8 +26,8 @@ const userTimers = JSON.parse(process.argv[8]);
 const t3Tasks = JSON.parse(process.argv[9]);
 const omarchySchedules = JSON.parse(process.argv[10]);
 const hostsOf = (n) => (n === 'watchdog-hourly' ? ['omarchy', 'agent-host'] : n === 'coordinator-clear' ? ['omarchy'] : ['steward-obligations', 'steward-retro', 'steward-retro-mistakes-report', 'steward-retro-intent-replay'].includes(n) ? ['omarchy'] : userTimers.includes(n) ? ['omarchy'] : ['seedbox-sweeper', 'syncthing-watch', 'homelab-steward-renovate'].includes(n) ? ['homelab-cluster'] : n === 'pve-pool01-replicate' ? ['pve'] : omarchySchedules.includes(n) ? ['omarchy'] : t3Tasks.includes(n) ? ['budget-steward'] : ['agent-host']);
-// every row is on except agent-events (retired 2026-12-22, docs/agent-kit-frozen.md)
-const isOn = (n) => n !== 'agent-events';
+// every row is on except agent-events (retired 2026-12-22, docs/agent-kit-frozen.md) and the two old Claude checks (docs/allowance-warning.md)
+const isOn = (n) => !['agent-events', 'steward-token-efficiency', 'steward-token-burn-rate'].includes(n);
 for (const name of scheduled) {
   const host = hostsOf(name)[0];
   if (stewardsMod.isScheduleEnabledInText(approvalsRaw, name, host) !== isOn(name)) fail(`isScheduleEnabledInText returned ${!isOn(name)} for ${isOn(name) ? 'enabled' : 'disabled'} entry: ${name}`);
@@ -72,15 +72,6 @@ for (const c of caseTable) {
 }
 // the reasons come in a fixed order: not-found, disabled, host-mismatch, approval-incomplete
 same(stewardsMod.scheduleApproval(entry(['enabled: true', 'hosts: [omarchy]']), 'mine', undefined).reason, 'host-mismatch', 'hosts: with no hostname is a host mismatch, not an incomplete approval');
-// the HEALTHY reply rule: the bare token, in any case, with at most one wrapper and one closing . or !; extra words are a report
-for (const reply of ['HEALTHY', 'healthy', 'HEALTHY.', 'HEALTHY!', 'NONE', 'none', '**HEALTHY**', '`HEALTHY`', '__NONE__', '*healthy*', '**HEALTHY.**', '`HEALTHY`.', '  HEALTHY\n', '']) {
-  same(stewardsMod.isHealthyReply(reply), true, `a healthy reply: ${JSON.stringify(reply)}`);
-}
-for (const reply of ['HEALTHY but X', 'HEALTHY\nbut X', 'HEALTHY \u2014 nothing to report', 'NOT HEALTHY', 'UNHEALTHY', 'HEALTHY-ish', 'HEALTHY..', '**HEALTHY', 'HEALTHYX', 'NONE of the above', 'pod x is down']) {
-  same(stewardsMod.isHealthyReply(reply), false, `a flagged reply: ${JSON.stringify(reply)}`);
-}
-same(['HEALTHY but X', 'HEALTHY-ish', 'NONE of the above', '**HEALTHY**'].map(stewardsMod.startsWithAllClear), [true, true, true, true], 'replies that begin with the all-clear word');
-same(['NOT HEALTHY', 'UNHEALTHY', 'pod x is down'].map(stewardsMod.startsWithAllClear), [false, false, false], 'replies that do not');
 // the repo's own approvals file pins every entry: no entry leaves out `hosts:`; each steward and the link renewal runs on one machine (never on both); the systemd timers stay on omarchy; the watchdog is on both
 const shippedNames = [...approvalsRaw.matchAll(/^  ([A-Za-z0-9_-]+):\s*$/gm)].map((m) => m[1]);
 const shippedHosts = approvalsRaw.match(/^    hosts: \[[^\]]+\]\s*$/gm) || [];

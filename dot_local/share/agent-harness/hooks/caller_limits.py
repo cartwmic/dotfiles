@@ -2,7 +2,8 @@
 
     caller_limits.py --harness claude|antigravity   before every tool call (PreToolUse); the call is on stdin
     caller_limits.py --remind                       after a thread's history was shortened (SessionStart, `compact`): prints its role lines
-    caller_limits.py --check-record                 can this T3 version's record still be read? Exit 1 and the reason when not (t3_pin_check.py runs it)
+    caller_limits.py --check-record                 can this T3 version's record still be read? Exit 1 and the reason when not. By hand after a T3 update:
+                                                    python3 -I ~/.local/share/agent-harness/hooks/caller_limits.py --check-record
 
 T3 puts the thread's id in T3CODE_THREAD_ID; a helper inside the session and a `claude -p` it starts carry the same id, so they have the same limits.
 A session T3 did not start is not limited. The callers:

@@ -4,7 +4,6 @@
 # must never run again. Stops and disables schedules-check.timer and removes both units on a host that still has them, and reloads systemd.
 # .chezmoiignore skips this script on a host with no schedules-check.timer left, so it does nothing there. Prune this script, its ignore line
 # and its test once every machine has applied.
-# The T3 pin check (t3_pin_check.py --notify) used to run as this unit's ExecStopPost; it has no scheduler now (docs/t3-link-renew.md, "What the retirement dropped").
 #
 # Fails (and so fails the apply) when the timer will not stop: chezmoi records a run_onchange script only when it succeeds, so the next apply
 # tries again. A host with no systemd user manager (a container, WSL without systemd) has nothing loaded: a notice and a clean exit.

@@ -459,10 +459,34 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
         self.assertEqual((self.log()[-1]["outcome"], self.log()[-1]["exit"]), ("usage", 2))
         self.assertEqual(self.gate_calls(), [])
 
-    def test_leave_pending_with_the_whole_commit_is_wrong_usage(self):
-        r = self.apply("--whole-commit", "--leave-pending", "~/x")
-        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
-        self.assertEqual(self.log()[-1]["outcome"], "usage")
+    def test_a_whole_commit_without_a_path_left_for_a_later_run(self):
+        self.write("dot_a", "two\n")
+        self.write("dot_b", "two\n")
+        self.write("run_onchange_after_10_mark.sh", "#!/bin/sh\necho ran >> \"$HOME/script-ran\"\n# v2\n")
+        change = self.commit("change")
+        self.set_green(change)
+        r = self.apply("--contains", change, "--whole-commit", "--leave-pending", "~/.b")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual((self.read(".a"), self.read(".b"), self.read("script-ran")), ("two\n", "one\n", "ran\n"))
+        self.assertEqual((self.log()[-1]["outcome"], self.log()[-1]["left"]), ("applied", ["~/.b"]))
+        r = self.apply("--contains", change, "--whole-commit", "--leave-pending", "~/.b")   # only the left path is pending
+        self.assertEqual((r.returncode, self.read(".b")), (0, "one\n"), r.stdout + r.stderr)
+        r = self.apply("--contains", change, "--whole-commit")
+        self.assertEqual((r.returncode, self.read(".b")), (0, "two\n"), r.stdout + r.stderr)
+
+    def test_a_whole_commit_leaves_a_changed_script_and_refuses_to_leave_one_that_runs_on_every_apply(self):
+        self.write("dot_a", "two\n")
+        self.write("run_onchange_after_10_mark.sh", "#!/bin/sh\necho ran >> \"$HOME/script-ran\"\n# v2\n")
+        self.write("run_after_20_always.sh", "#!/bin/sh\necho x >> \"$HOME/always-ran\"\n")
+        change = self.commit("change")
+        self.set_green(change)
+        r = self.apply("--contains", change, "--whole-commit", "--leave-pending", "~/20_always.sh")
+        self.assertEqual((r.returncode, self.read(".a"), self.read_or_none("always-ran")), (2, "one\n", None), r.stdout + r.stderr)
+        self.assertIn("that script runs on every apply", r.stdout + r.stderr)
+        r = self.apply("--contains", change, "--whole-commit", "--leave-pending", "~/10_mark.sh")
+        self.assertEqual((r.returncode, self.read(".a"), self.read("always-ran"), self.read_or_none("script-ran")), (0, "two\n", "x\n", None), r.stdout + r.stderr)
+        self.assertEqual(self.apply("--contains", change, "--whole-commit").returncode, 0)
+        self.assertEqual(self.read("script-ran"), "ran\n")
 
     def test_a_gate_that_could_not_read_main_is_gate_error_and_not_untested(self):
         self.install("ci-main-status", "#!/bin/sh\necho 'dotfiles: ERROR  cannot read main: rate limited'\nexit 1\n")
@@ -785,6 +809,60 @@ esac
         self.assertEqual(self.checkout(), ahead)
         self.assertEqual(self.log()[-1]["outcome"], "source-not-behind")
 
+    # --- the commit another computer gave this host -----------------------------------------------------------------------------------------
+
+    def keep(self, commit):
+        """What the other computer leaves here, and T3's word that it is not updating itself."""
+        for name, text in ((".local/state/agent-host/dotfiles-commit", commit + "\n"), (".t3/runtime/service-state.json", "{}")):
+            path = self.home / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+
+    def test_the_kept_commit_is_taken_exactly_forward_and_back_and_no_gate_is_asked(self):
+        self.write("dot_a", "two\n")
+        change = self.commit("change")
+        self.write("dot_a", "three\n")
+        newer = self.commit("a newer one")
+        for commit, text in ((change, "two\n"), (newer, "three\n"), (change, "two\n"), (self.base, "one\n")):
+            with self.subTest(text):
+                self.keep(commit)
+                r = self.apply("--kept-commit")
+                self.assertEqual((r.returncode, self.checkout(), self.read(".a")), (0, commit, text), r.stdout + r.stderr)
+                self.assertEqual((self.log()[-1]["commit"], self.log()[-1]["run"]), (commit, "--kept-commit"))
+        self.assertEqual(self.gate_calls(), [])
+        self.assertEqual(subprocess.run(["git", "-C", str(self.src), "symbolic-ref", "--short", "HEAD"], capture_output=True, text=True).stdout, "main\n")
+
+    def test_a_kept_commit_that_is_missing_unreadable_or_not_in_main_applies_nothing(self):
+        self.write("dot_a", "two\n")
+        self.commit("change")
+        subprocess.run(["git", "-C", str(self.author), *GIT[1:], "commit", "-q", "--allow-empty", "-m", "never pushed to main"], check=True)
+        own = self.rev("HEAD", self.author)
+        subprocess.run(["git", "-C", str(self.author), "push", "-q", "origin", "HEAD:refs/heads/side"], check=True, capture_output=True)
+        for text in (None, "main", "f" * 40, own):
+            with self.subTest(text):
+                if text:
+                    self.keep(text)
+                r = self.apply("--kept-commit")
+                self.assertEqual((r.returncode, self.log()[-1]["outcome"], self.checkout(), self.read(".a")), (1, "untested", self.base, "one\n"), r.stdout + r.stderr)
+
+    def test_a_checkout_with_a_commit_or_an_edit_of_its_own_is_not_moved_to_a_kept_commit(self):
+        self.write("dot_a", "two\n")
+        self.keep(self.commit("change"))
+        (self.src / "dot_a").write_text("mine\n")
+        self.assertEqual((self.apply("--kept-commit").returncode, self.log()[-1]["outcome"]), (1, "source-dirty"))
+        subprocess.run(["git", "-C", str(self.src), *GIT[1:], "commit", "-qam", "a commit of its own"], check=True, capture_output=True)
+        self.assertEqual((self.apply("--kept-commit").returncode, self.log()[-1]["outcome"]), (1, "source-not-behind"))
+        for words in (("--kept-commit", "--contains", self.base), ("--kept-commit", ".a"), ("--take-source", ".a")):
+            self.assertEqual(self.apply(*words).returncode, 2)
+
+    def test_a_kept_commit_leaves_t3s_settings_file_for_the_next_start(self):
+        self.write("dot_a", "two\n")
+        (self.author / "dot_t3/userdata").mkdir(parents=True)
+        self.write("dot_t3/userdata/settings.json", "{}\n")
+        self.keep(self.commit("change"))
+        r = self.apply("--kept-commit")
+        self.assertEqual((r.returncode, self.read(".a"), self.read_or_none(".t3/userdata/settings.json")), (0, "two\n", None), r.stdout + r.stderr)
+
     # --- stop, profile, dry run, log --------------------------------------------------------------------------------------------------------
 
     def test_a_stop_file_holds_the_run_before_anything_moves(self):
@@ -810,6 +888,18 @@ esac
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertEqual(self.read(".a"), "one\n")
         self.assertEqual(self.log()[-1]["outcome"], "stopped")
+
+    def test_a_t3_update_that_starts_while_the_diff_is_shown_holds_the_apply_of_a_kept_commit_and_no_other(self):
+        self.write("dot_a", "two\n")
+        change = self.commit("change")
+        self.set_green(change)
+        state = self.home / ".t3/runtime/service-state.json"
+        self.keep(change)
+        r = self.apply("--kept-commit", SHIM_STOP_ON_DIFF=str(state))   # the shim empties the file, so its state cannot be read
+        self.assertEqual((r.returncode, self.read(".a"), self.log()[-1]["outcome"]), (1, "one\n", "t3-updates"), r.stdout + r.stderr)
+        (self.home / ".local/state/agent-host/dotfiles-commit").unlink()
+        r = self.apply("--contains", change, "--whole-commit", SHIM_STOP_ON_DIFF=str(state))
+        self.assertEqual((r.returncode, self.read(".a")), (0, "two\n"), r.stdout + r.stderr)
 
     def test_it_refuses_on_the_work_profile_before_asking_the_gate(self):
         self.config(profile="axon-work-computer")
@@ -995,6 +1085,15 @@ esac
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.read(self.WF), "v2\n")
         self.assertEqual(self.log()[-1]["allowed_runs"], ["scratch-1"])
+
+    def test_a_whole_commit_that_leaves_the_workflow_file_pending_is_not_stopped_by_an_open_run(self):
+        self.install_t3([("scratch-1", "change", "running", "scratch run")])
+        (self.author / "dot_t3/workflows").mkdir(parents=True, exist_ok=True)
+        self.write("dot_a", "two\n")
+        change = self.workflow_commit("change.ts")
+        r = self.apply("--contains", change, "--whole-commit", "--leave-pending", "~/" + self.WF)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual((self.read(".a"), self.read_or_none(self.WF)), ("two\n", None))
 
     def test_an_open_vouch_run_stops_a_workflow_apply_too(self):
         self.install_t3([("v1", "vouch", "waiting", "vouch run"), ("v2", "vouch", "paused", None)])   # a paused run with no title, as t3 prints one

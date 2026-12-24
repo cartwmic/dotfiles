@@ -54,6 +54,7 @@ class Plan(unittest.TestCase):
         self.repo = Path(tempfile.mkdtemp(prefix="kt-plan-")).resolve()
         self.addCleanup(shutil.rmtree, self.repo, True)
         subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
+        T.git(self.repo, "config", "remote.origin.url", "https://github.com/cartwmic/repo")   # ours: an unknown repository runs no test here (test_any_repository.py)
         self.addCleanup(os.chdir, os.getcwd())
         os.chdir(self.repo)
 
@@ -76,10 +77,7 @@ class Plan(unittest.TestCase):
             self.assertEqual(self.plan(*typed), (".", file + " -k *.C.test_a", True), typed)
         self.assertEqual(self.plan("tests/x/test_y.py", "C"), (".", file + " -k *.C.*", False), "a whole class is not one named test")
         self.assertEqual(self.plan("tests/x"), (".", UNITTEST + " -s tests/x", False))
-        self.assertFalse(self.settings)
-        write(self.repo, {"kgate.toml": ""})
-        self.plan("tests/x")
-        self.assertTrue(self.settings)
+        self.assertTrue(self.settings, "a repository of ours needs no settings file (without that rule: test_any_repository.WayBack)")
 
     def test_a_path_is_read_from_the_folder_it_was_typed_in(self):
         write(self.repo, {"tests/x/test_y.py": UNIT})
@@ -395,7 +393,16 @@ class Command(unittest.TestCase):
         self.assertRegex(self.last(err), r"^NEVER RAN on the cluster \(neither a pass nor a fail\): it got no place there; .* it ran here .* was stopped, .*: quota not available ")
         self.assertNothingLeft()
 
-    def test_without_cluster_settings_it_runs_here_with_no_limit(self):
+    def test_without_a_settings_file_a_repository_of_ours_follows_the_same_rules(self):
+        (self.repo / "kgate.toml").unlink()
+        for typed, where in ((["tests/x y"], "on the cluster"), (["tests/x y/test_b.py", "C.test_c"], "here")):
+            code, out, err = self.ask(*typed)
+            self.assertEqual(code, 1)
+            self.assertIn("BAD", out)
+            self.assertRegex(self.last(err), "^ran %s, exit 1, " % where)
+
+    def test_a_folder_that_is_in_no_repository_runs_here_with_no_limit(self):
+        shutil.rmtree(self.repo / ".git")
         (self.repo / "kgate.toml").unlink()
         self.limit = -1   # the time is up before it starts
         code, out, err = self.ask("tests/x y")

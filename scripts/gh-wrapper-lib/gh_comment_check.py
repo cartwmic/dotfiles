@@ -13,6 +13,10 @@ import json
 import os
 import posixpath
 import re
+# --- private-words: personal only (begin) ---
+import subprocess
+import tempfile
+# --- private-words: personal only (end) ---
 from collections import namedtuple
 from urllib.parse import parse_qsl, unquote
 
@@ -477,6 +481,32 @@ def advice(kind, api):
     return by_hand
 
 
+# --- private-words: personal only (begin) ---
+def private_words(call, rule, notes, environ):
+    """A closing or reopening note an agent sends is read by public-text-check first, as its other public texts are; a note that check does not pass is refused.
+    gh itself says which repository the call goes to, so --repo, GH_REPO, a URL and the checkout count as they do for the post. The check lets a private repository be. Unlike the header check, this one asks GitHub."""
+    group = call.klass.split(" ")[0]
+    flags, positionals = call.parsed      # the first positional is the verb itself
+    doc, _ = gh_policy.read_json(call, group, "view", *positionals[1:2], *gh_policy.repo_args(flags), "--json", "url")
+    named = re.match(r"https?://[^/\s]+/([^/\s]+/[^/\s]+)/", str((doc or {}).get("url")))
+    if not named:
+        reason, said = "repository-unknown", "gh does not say which repository it goes to"
+    else:
+        try:      # an error that left this function would let the note out unread, so a full disk or a text that cannot be written refuses it too
+            with tempfile.NamedTemporaryFile("w", prefix="gh-note-", encoding="utf-8") as f:
+                f.write("\n".join(notes))
+                f.flush()
+                done = subprocess.run(["public-text-check", "--repo", named[1], "--caller", "gh-wrapper", "--file", "comment=" + f.name], stdin=subprocess.DEVNULL,
+                                      capture_output=True, text=True, errors="replace", timeout=2 * gh_policy.READ_TIMEOUT)
+            reason, said = (None, None) if done.returncode == 0 else ("private-words", done.stderr.strip() or "public-text-check gave no reason")
+        except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+            reason, said = "check-not-run", "public-text-check did not run (%s)" % type(e).__name__
+    gh_policy.log(rule, "refused" if reason else "allowed", call.klass, environ=environ, reason=reason or "read")
+    if reason:
+        raise Stop(gh_policy.REFUSED, "gh-wrapper: refused `gh %s`: its note was not passed as free of private details, and it would be public.\n%s" % (call.klass, said))
+
+
+# --- private-words: personal only (end) ---
 def before(call, rule, environ=os.environ):
     marker = gh_policy.marked(environ)
     ruling = judge(call, marker)
@@ -486,3 +516,7 @@ def before(call, rule, environ=os.environ):
     if ruling.outcome == "refused":
         api = call.klass.startswith("api")
         raise Stop(gh_policy.REFUSED, "gh-wrapper: refused `gh %s`: %s. %s" % ("api" if api else call.klass, ruling.sentence, advice(ruling.kind, api)))
+# --- private-words: personal only (begin) ---
+    if marker and COMMANDS.get(call.klass, ("",))[0] == "note":
+        private_words(call, "private-words", [text for _, text in posts(call)], environ)
+# --- private-words: personal only (end) ---

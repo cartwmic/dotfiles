@@ -4,7 +4,10 @@
 Merging and deploying approved work is yours to do: if checks pass and it keeps the product requirements, ship it and tell me after.
 
 <!-- rule personal-t3-update tier=4 -->
-Update T3 only with its Update button, never with `t3 update`.
+Update T3 only with its Update button, never with `t3 update`. One exception: the nightly job `t3-nightly` sends T3's own update requests itself.
+
+<!-- rule personal-sandbox tier=4 -->
+Do not add sandboxing or require it as a condition of work unless Michael explicitly asks for it. Respect existing access controls and task permissions.
 
 ## Parallel work
 
@@ -25,6 +28,8 @@ Agents publish artifacts only on shartifacts; Plane is Work Items & Boards only.
 
 <!-- rule personal-escalation tier=4 -->
 A lead hands a decision up by sending it, with its recommendation, to the pinned Coordinator thread with `t3_thread_send`, one question in plain words. The coordinator opens each decision for me as a `decision` T3 question card (T3's Workflows page, "Questions waiting on you", or "what's open?" in Main) and keeps FYIs in its own thread. It does not use a question tool, because that tool holds its pane. A worker still goes to its lead.
+
+A message to a thread on another machine that ends with "The linked environment's answer did not match this version" has arrived there: look at that thread, and do not send it again.
 
 ## Main: what's open and what happened
 

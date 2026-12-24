@@ -10,6 +10,7 @@ repo=$(mktemp -d /tmp/kgate-record-keys-proof.XXXXXX)
 trap 'rm -rf "$repo"' EXIT
 cd "$repo"
 git init -q
+git config remote.origin.url https://github.com/cartwmic/dotfiles   # ours: an unknown repository gets the internet only (docs/kgate.md, "Any repository")
 cat > kgate.toml <<TOML
 image = "$image"
 cpu = 1

@@ -121,6 +121,11 @@ class Both:
             self.assertIn("carries private details", r.stderr)
             self.assertEqual(len([c for c in self.calls() if c.startswith("gh")]), before)  # nothing created, and a dry run refuses too
 
+    def test_the_check_reads_the_list_of_private_words_that_the_session_names(self):
+        (self.bin / "public-text-check").write_text('#!/bin/sh\necho "list: $PUBLIC_TEXT_TERMS_FILE" >&2\nexit 1\n')
+        r = self.run_it("--title", "t", "--body-file", str(self.body), "--repo", "cartwmic/scratch", env_extra={"PUBLIC_TEXT_TERMS_FILE": "/mounted/terms"})
+        self.assertIn("list: /mounted/terms", r.stderr)
+
     def test_a_public_text_check_that_cannot_run_creates_nothing(self):
         r = self.run_it("--title", "t", "--body-file", str(self.body), "--repo", "cartwmic/scratch", env_extra={"FAKE_PTC_EXIT": "2"})
         self.assertEqual(r.returncode, 2)

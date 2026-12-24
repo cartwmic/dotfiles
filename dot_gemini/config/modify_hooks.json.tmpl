@@ -5,9 +5,10 @@
 # (~/.local/share/agent-harness/hooks/browse_only_antigravity.py, which runs browse_only_hook.py --harness antigravity) in the same program, on every tool: agy shows a hook its file and MCP calls too, and a list of names would miss a renamed tool.
 # agy lets a call run when a timeout here runs out, so each is longer than the adapter's own limit, which refuses (README, "When a check runs out of time").
 # agy runs each command through `sh -c`, so $HOME expands. T3's antigravity instances link their profile's config/hooks.json to this file (dot_local/user_scripts/executable_antigravity_bridge.py).
-{{- /* The shartifacts vouch adapter (vouch_adapter.py --harness antigravity) follows the browse-only guard in the every-tool group, personal only, decided here so any other profile renders none of it. It only judges calls, so there is no inject entry. */}}
+{{- /* The shartifacts vouch adapter (vouch_adapter.py --harness antigravity) follows the browse-only guard in the every-tool group, personal only, decided here so any other profile renders none of it. It only judges calls, so there is no inject entry.
+The third group, personal only too, runs the check of public text in T3's own pull request and issue tools (hooks/t3_text_gate.py) on the names those calls can have, so that other tools do not start it. */}}
 set -eu
-exec jq -s '
+exec jq -s {{ if eq .profile "personal" }}--arg t3text {{ includeTemplate "shquote" (includeTemplate "t3_text_gate_command" (dict "harness" "antigravity")) }} {{ end }}'
   if length == 0 then {}
   elif length == 1 and (.[0] | type) == "object" then .[0]
   else error("~/.gemini/config/hooks.json must be a JSON object") end
@@ -24,7 +25,9 @@ exec jq -s '
 {{- if eq .profile "personal" }},
         {type: "command", command: "python3 -I \"$HOME/.local/share/agent-harness/hooks/vouch_adapter.py\" --harness antigravity", timeout: 90}
 {{- end }}
-      ]}]
+      ]}
+{{- if eq .profile "personal" }}, {matcher: "^(call_mcp_tool|mcp_t3-code_(tool_call|{{ includeTemplate "t3_text_tools" . }}))$", hooks: [{type: "command", command: $t3text, timeout: 60}]}
+{{- end }}]
     }
   | .["agent-check-stop"] = {
       enabled: true,

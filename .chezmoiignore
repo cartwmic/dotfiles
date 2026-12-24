@@ -75,9 +75,11 @@ scripts/
 {{- end }}
 !.claude/agents
 !.codex/AGENTS.md
-!.codex/config.toml
 !.codex/rules
+{{- if ne (includeTemplate "on_agent_host" .) "true" }}
+!.codex/config.toml
 !.codex/hooks.json
+{{- end }}
 # Retired staging tree: Termux is first-class via profile "termux"
 # (.termux/, bin/*-jump, .ssh). Keep the git `termux/` docs/helpers, but do
 # not deploy them to ~/termux on any profile.
@@ -408,6 +410,12 @@ Library/LaunchAgents/local.heavy-gate-watchdog.plist
 95_plane_shared.sh
 {{- end }}
 
+{{- if not (includeTemplate "plane_shared" . | fromJson).host }}
+# agent-host-sync (docs/agent-host-sync.md): makes the agent host follow this computer. Only on omarchy, like the shared Plane copy above: not on a Mac, the work profile or the agent host itself.
+.local/bin/agent-host-sync
+.config/agent-harness/agent-host-follow
+{{- end }}
+
 {{- /* main-audit on/off (the same logic is in run_onchange_after_97_main_audit_systemd.sh.tmpl; keep the two in step). chezmoi data mainAudit.enabled is "true" or "false". Default: true on the personal profile on Linux, false elsewhere.
 Personal Linux is the only place the timer can run, so `true` anywhere else fails the render, and any other value fails too, so a typo applies nothing. It reads this host's own home, not agentHost.disableTimers. */ -}}
 {{- $mainAuditDefault := and (eq (printf "%v" (dig "profile" "" .)) "personal") (eq .chezmoi.os "linux") -}}
@@ -437,6 +445,12 @@ Personal Linux is the only place the timer can run, so `true` anywhere else fail
 .config/systemd/user/check-files.service
 .config/systemd/user/check-files.timer
 98_check_files_systemd.sh
+# t3-nightly (the nightly update of T3 and the agent programs, docs/t3-nightly.md): the script, its settings, its timer units and the loader. It runs on the personal desktop and reaches the pods from there.
+.local/share/agent-harness/t3-nightly
+.config/agent-harness/t3-nightly.json
+.config/systemd/user/t3-nightly.service
+.config/systemd/user/t3-nightly.timer
+98_t3_nightly_systemd.sh
 {{- end }}
 
 {{- if ne (includeTemplate "mac_backup_config" .) "true" }}
@@ -588,8 +602,6 @@ Library/LaunchAgents/local.session-keepalive.plist
 .local/user_scripts/configure_rustdesk.sh
 # dotfiles-apply refuses on any profile but personal (no agent applies on the work Mac), so it is not deployed there (docs/profiles.md).
 .local/bin/dotfiles-apply
-# The T3 pin check reads the personal coordinator's inbox and the budget-steward checkout; run by hand now that the schedules-check unit is retired (docs/profiles.md).
-.local/user_scripts/t3_pin_check.py
 # kgate-split serves a work queue from this host's LAN address to pods on the personal homelab cluster: personal only (docs/profiles.md).
 .local/bin/kgate-split
 .pi/agent/extensions/openrouter-gate
@@ -735,12 +747,16 @@ Library/Preferences/pnpm/**
 {{- if (includeTemplate "container" . | fromJson).enabled }}
 # Container mode. Everything above that is not left out stays. This leaves out what needs a desktop, systemd or launchd, and the files of tools the container does not install
 # (the lean set is dot_config/mise/conf.d/container.toml.tmpl). A new path is in the pod unless it is listed here; tests/container-mode names the exact set that stays.
-# Run scripts: only the nine below run (the tools, the pin log, the harness config, agent-kit, the gh wrapper, the two git settings a pod needs to push and commit, and the removal of the retired research install a pod from before its retirement still holds). A script nobody listed is left out, so a new one never reaches the pod unseen, and plain `chezmoi verify` has no always-pending run_after
+# Run scripts: only the eight below run (the tools, the harness config, agent-kit, the gh wrapper, the two git settings a pod needs to push and commit, and the removal of the retired research install a pod from before its retirement still holds). A script nobody listed is left out, so a new one never reaches the pod unseen, and plain `chezmoi verify` has no always-pending run_after
 # script to fail on (c6). The list is computed, not written: every run_ script in the source root, minus these.
-{{- $keep := list "05_container_tools.sh" "06_t3_pin_log.sh" "20_apply_harness_config.sh" "47_install-gh-wrapper.sh" "64_retire_rust_lean_change_skill.sh" "65_agent_kit_install.sh" "76_git_credential_linux.sh" "69_retire_research_mise_install.sh" "77_git_identity_linux.sh" }}
-{{- /* The tenth script runs only where STEWARD_HOSTNAME is agent-host: the pod's T3 container. */}}
-{{- if eq (env "STEWARD_HOSTNAME") "agent-host" }}
+{{- $keep := list "05_container_tools.sh" "20_apply_harness_config.sh" "47_install-gh-wrapper.sh" "64_retire_rust_lean_change_skill.sh" "65_agent_kit_install.sh" "76_git_credential_linux.sh" "69_retire_research_mise_install.sh" "77_git_identity_linux.sh" }}
+{{- /* Two more run only on the agent host itself (its T3 container, not a steward's pod). The second installs Codex.
+     Nothing of Codex is there while the agent host does not follow this computer (agentHostSync.follow, docs/agent-host-sync.md). */}}
+{{- $agentHost := eq (includeTemplate "on_agent_host" .) "true" }}
+{{- $codex := and $agentHost (eq (printf "%v" .agentHostSync.follow) "true") }}
+{{- if $agentHost }}
 {{-   $keep = append $keep "95_agent_host_coordinator_thread_id.sh" }}
+{{-   if $codex }}{{ $keep = append $keep "96_container_codex.sh" }}{{ end }}
 {{- end }}
 {{- range $path := glob (joinPath .chezmoi.sourceDir "run_*") }}
 {{-   $name := regexReplaceAll "^run_(once_|onchange_)?(before_|after_)?" (base $path | trimSuffix ".tmpl") "" }}
@@ -781,9 +797,17 @@ Library/Preferences/pnpm/**
 # No sshd in the pod, and the jump-host aliases need local data the pod does not have.
 .ssh
 .ssh/**
-# Tools the container does not install (Codex too: there is no OpenAI model in the pod, so Codex is out of scope): their config and the pins that install them.
+# Tools the container does not install: their config and the pins that install them. Only the agent host has Codex. Its provider and hooks are in codex-system,
+# so ~/.codex/config.toml and hooks.json are not ours there (above). The script of ~/.codex/AGENTS.md needs python, which a fresh pod's first apply installs.
+{{- if not (and $codex (lookPath "python3")) }}
 .codex
 .codex/**
+{{- end }}
+{{- if not $agentHost }}
+.config/codex-system
+.config/codex-system/**
+.config/mise/conf.d/agent-host-codex.toml
+{{- end }}
 .cursor
 .cursor/**
 .local/share/agent-harness/hooks/cursor_agent_check.py
@@ -818,8 +842,11 @@ Library/Preferences/pnpm/**
 {{- else }}
 # Not container mode: the container-only files.
 .config/mise/conf.d/container.toml
+.config/codex-system
+.config/codex-system/**
+.config/mise/conf.d/agent-host-codex.toml
 05_container_tools.sh
-06_t3_pin_log.sh
+96_container_codex.sh
 # The agent host pod's Coordinator thread id (container mode and STEWARD_HOSTNAME=agent-host only): omarchy keeps its own coordinator-thread-id file.
 95_agent_host_coordinator_thread_id.sh
 {{- end }}

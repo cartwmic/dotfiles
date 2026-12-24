@@ -298,7 +298,7 @@ def take_lock(key, sig, wait_s, poll_s):
 def kgate_parser():
     """kgate's own flags (parse_args in the kgate script; a test compares the two)."""
     p = argparse.ArgumentParser(prog="kgate", add_help=False, exit_on_error=False)
-    for flag in ("--profile", "--wait", "--cpu", "--mem", "--mem-limit", "--image", "--node", "--sched-wait"):
+    for flag in ("--profile", "--wait", "--cpu", "--mem", "--mem-limit", "--image", "--node", "--sched-wait", "--with"):
         p.add_argument(flag)
     return p
 

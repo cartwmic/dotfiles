@@ -132,7 +132,7 @@ class AntigravityBrowseOnly(unittest.TestCase):
             return self._agy_mod.decide(raw)
 
     def test_the_guard_sees_every_tool_once_and_the_shell_guard_only_commands(self):
-        self.assertEqual(list(self.groups), ["run_command", "*"])
+        self.assertEqual(list(self.groups)[:2], ["run_command", "*"])
         self.assertEqual(len(self.groups["run_command"]), 1)
         self.assertIn("antigravity_guard.py", self.groups["run_command"][0])
         self.assertEqual([MARK in c for c in self.groups["*"]].count(True), 1)

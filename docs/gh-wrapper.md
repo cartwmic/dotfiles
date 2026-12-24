@@ -168,7 +168,6 @@ The body must be given as text or a file (`--body`, `--body-file FILE`): a body 
 |---|---|---|---|
 | release | `release/vX.Y.Z` | `release: prepare vX.Y.Z` | Loop Engine's `release-after-merge.sh` |
 | loop-engine pin bump | `loop-engine-vX.Y.Z` | `feat(loop-engine): bump pins to <version>` (the older `feat(loop-engine): import vX.Y.Z skills; bump pins to <version>` also passes) | none any more: the bump script is retired. The row stays because the work computer gets this file word for word |
-| t3 pin bump | `t3-pin/<version>` | `t3 pin: <version>` | `t3_pin_check.py` |
 | revert | `revert-<number>[-<branch>]` | `Revert "<original title>"` | GitHub's Revert button |
 
 `--merge` and `--rebase` have no exemption for any caller: the coordinator's `scripts/merge-pr.sh` merges with `--squash`, so a call that sets `GH_CALLER=merge-pr` is judged like every other.
@@ -193,7 +192,7 @@ An agent's comments go out under the owner's account, so each one starts with th
 The comment.
 ```
 
-`pr-thread-reply` writes that header, and its posts pass because of their text: no caller has an exemption. The check reads the form only and makes no network call. It has the same switch as the work rules, `~/.config/gh-wrapper/policy`, so it does nothing on the work profile.
+`pr-thread-reply` writes that header, and its posts pass because of their text: no caller has an exemption. The check of the header reads the form only and makes no network call; the word check of closing notes, below, does. It has the same switch as the work rules, `~/.config/gh-wrapper/policy`, so it does nothing on the work profile.
 
 **Whose call it is.** A call is an agent's when its harness's own marker is in the environment and not empty: `CLAUDECODE`, `CODEX_THREAD_ID`, `CURSOR_AGENT`, `PI_CODING_AGENT` or `ANTIGRAVITY_AGENT`. A call with no marker passes. A terminal says nothing: Antigravity always has one. This is a strong default, not proof of who wrote the text. A command the owner types inside a harness, or in a tmux server an agent started, counts as the agent's. An agent that runs gh through sudo, systemd or a cleaned environment passes.
 
@@ -208,19 +207,21 @@ A review needs the header on its main text, also when it has only line comments.
 
 **The refusal says what to do.** For a new pull request comment or reply it names `pr-thread-reply`. That tool cannot send edits, issue comments, reviews or closing notes, so for those the refusal prints the header, how to read the login (`gh api user --jq .login`) and the flag to give the text with.
 
+**Closing notes are read for private words (personal only).** `gh` takes the note of a close or a reopening only as `--comment`, so no tool reads it before. When an agent runs `gh pr close`, `gh pr reopen`, `gh issue close` or `gh issue reopen` with a note, the wrapper asks gh which repository the call goes to and gives the note to `public-text-check`. A note with a hit is refused with the class and the line, never the words; so is one that cannot be checked. A private repository, a call without an agent's marker and a close without a note pass. `PUBLIC_TEXT_SKIP="reason"` in front of the command lets a false hit pass, logged and counted. Each decision is a `private-words` line in `policy.jsonl`. The work computer's copy of `gh_comment_check.py` is written without this part.
+
 **Its own part.** `gh_comment.py` runs after `gh_policy.py` and loads the check, `gh_comment_check.py`, inside the call. When the check fails (an exception, a file that does not parse, a missing file), gh runs after one warning line, and the issue, merge and close rules have already had their say. The header's form is in `gh_agent_header.py`, the markers in `gh_policy.py`.
 
 **Not covered:** the real gh by its full path, and `curl`; a gh alias or extension; the message of a dismissed review; comments on commits, discussions and deployments. The check does not know whether the owner approved the text.
 
 ### The same rule for T3's own comment tools
 
-T3 posts `pull_request_respond`, `pull_request_review` and `comment_on_issue` itself, so they never pass the wrapper. In Claude Code, Codex, Cursor and Pi the hook that reads their text ([T3's own tools](./public-text-check.md#t3s-own-tools)) runs `hooks/t3_text_header.py` too. It uses this wrapper's header form, refusal words and switch.
+T3 posts `pull_request_respond`, `pull_request_review` and `comment_on_issue` itself, so they never pass the wrapper. In Claude Code, Codex, Cursor, Antigravity and Pi the hook that reads their text ([T3's own tools](./public-text-check.md#t3s-own-tools)) runs `hooks/t3_text_header.py` too. It uses this wrapper's header form, refusal words and switch.
 
 - Pull request text always needs the header, a review on its main text. The call does not say which host it goes to, so a GitLab merge request needs it too. A call without text passes.
 - An issue comment is checked on GitHub only, because the same tool writes to trackers whose comments a customer reads. `url` decides: github.com is checked and any other host passes. Without `url`, a key like `OPS-5` passes, and any other key, or none, is refused with a request for the link, also when the text has the header.
 - When the check breaks, text to these three tools is refused with the reason, and nothing else is. When the hook itself cannot run, every T3 call with public text is refused (that is the rule of the text check it is part of).
 
-**Not covered:** Antigravity (issue #2155), and text T3 posts for the owner from its own screens.
+**Not covered:** text T3 posts for the owner from its own screens.
 
 Its lines in the log below have the tool in `class`, and `harness` and `duration_s` as well. Two more reasons for an allowed call: `other-tracker` and `switched-off`. One more for a refused call: `no-link`. Here `failed` means that the call was refused because the check broke, and `off` that `T3_TEXT_HEADER_OFF="reason"` in the harness's environment let it through. Turn the rule off, as below, when it refuses one comment to a tracker other than GitHub.
 
