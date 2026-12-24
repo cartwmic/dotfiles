@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """mistakes-report: one weekly page on shartifacts: how the development process did, and the mistakes that repeat. Contract and state files: README.md.
 
-First section: review rounds, refusals, time to merge, and what each guardrail caught and cost (process_week.py). No model.
+First section: whether the failures on the board get rarer (rarer.py). No model.
+Then: review rounds, refusals, time to merge, and what each guardrail caught and cost (process_week.py). No model.
 Table A: blocking review findings and escapes (defects that got past review), each given one class by a small model.
 Table B: failed tool calls in the Claude Code session files, counted by tool and the first line of the error. No model.
 Standard library only. The model call and the page host are arguments, so the tests replace both.
@@ -30,6 +31,7 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))         # the command runs `python3 -I`, which leaves the script's own folder out
 import other_computers  # noqa: E402
 import process_week  # noqa: E402
+import rarer  # noqa: E402
 
 WEEK = timedelta(days=7)
 CALL_SECONDS = 600    # one model call
@@ -349,12 +351,14 @@ def render_page(m):
     h = escape
     out = ['<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
            "<title>%s</title><style>%s</style></head><body><main class=\"page\">" % (h(TITLE), CSS)]
-    out.append('<section><p class="eyebrow">Weekly report · made %s UTC</p><h1>%s</h1>' % (m["generated"], h(TITLE)))
+    out.append("<section>" + "".join("<p><strong>%s</strong></p>" % h(line) for line in m["first_lines"]))
+    out.append('<p class="eyebrow">Weekly report · made %s UTC</p><h1>%s</h1>' % (m["generated"], h(TITLE)))
     out.append("<p><strong>This week:</strong> %s (UTC). <strong>Last week:</strong> %s. %s</p></section>"
                % (fmt_range(*m["this"]), fmt_range(*m["last"]), h(m["last_source"])))
     if m["computers"]:
         out[-1] = out[-1].replace("</section>", "<p><strong>The detailed figures on this page are of %s only%s.</strong> %s</p></section>"
                                   % (h(m["counted"]), "; the other computers have a small table each" if m["others"] else "", h(m["computers"])))
+    out.append(m["failures_html"])
     out.append(m["process_html"])
     out.append(other_computers.render(m["others"]))
     out.append('<section><div class="card"><h2>How to read this</h2><ul>'
@@ -475,6 +479,14 @@ def publish(base, state_dir, html):
 
 # ---------- one run ----------
 
+def failures_section(key, where, wins, now):
+    """-> (the lines that stand first on the page, the html of "Do failures get rarer?", its part of the run record). If it fails, the page says so and keeps the rest."""
+    try:
+        return rarer.section(key, where, process_week.read_process(where, now), wins, now)
+    except Exception as e:      # any fault in this section, which reads what other tools write
+        return [], "<section><h2>Do failures get rarer?</h2><p>This section could not be made this week. The reason is in the report's run record.</p></section>", {"failures_error": "%s: %s" % (type(e).__name__, str(e)[:300])}
+
+
 def process_section(where, review, wins, now, others=()):
     """-> (the html of "How the process did", its part of the run record). A removal that another computer speaks against is not proposed. If it fails, the page says so and keeps its other tables."""
     try:
@@ -541,13 +553,14 @@ def run(a, model_fn=None, now=None):
             row["last"] = last.get(cid, 0)
     totals = week_totals({"findings": findings, "escapes": escapes}, items, review, wins, now, from_snapshot)
     process_html, process_record = process_section(where, review, wins, now, others)
+    first_lines, failures_html, failures_record = failures_section((read_json(HERE / "settings.json", None) or {}).get("board", ""), where, wins, now)
     partial = config.get("logs_partial_before") if wins["last"][0] < datetime.fromisoformat(config["logs_partial_before"]).replace(tzinfo=timezone.utc) else ""
     model = {"generated": now.strftime("%Y-%m-%d %H:%M"), "run_id": uuid.uuid4().hex[:12], "this": wins["this"][0:1] + (now,), "last": wins["last"],
              "last_source": last_source, "model": config["model"], "classes": config["classes"], "findings": findings, "escapes": escapes,
              "examples": {"finding": examples(items, labels, "finding", {"t": wins["this"], "l": wins["last"]}),
                           "escape": examples(items, labels, "escape", {})},
              "tools": tool_rows(this_rows, last_rows, failures), "exits": {"this": this_exits, "last": last_exits}, "partial_logs": partial,
-             "usage": usage, "cached": cached, "stats": stats, "totals": totals, "process_html": process_html,
+             "usage": usage, "cached": cached, "stats": stats, "totals": totals, "process_html": process_html, "failures_html": failures_html, "first_lines": first_lines,
              "computers": a.computers, "others": others, "counted": " and ".join(m.name for m in where), "sessions_from": where[0].name if len(where) > 1 else ""}
     html = render_page(model)
     Path(a.state_dir).mkdir(parents=True, exist_ok=True)
@@ -565,7 +578,7 @@ def run(a, model_fn=None, now=None):
               "page_id": result.get("page_id"), "version": result.get("version_after"), "classified": usage["classified"], "calls": usage["calls"],
               "input_tokens": usage["input_tokens"], "output_tokens": usage["output_tokens"], "cost_usd": round(usage["cost_usd"], 6),
               "blocking_this_week": sum(v["this"] for v in findings.values()), "escapes_all": sum(v["all"] for v in escapes.values()),
-              "tool_results": stats["results"], "tool_failed": stats["failed"], "last_week_from": "snapshot" if snap else "logs", **process_record}
+              "tool_results": stats["results"], "tool_failed": stats["failed"], "last_week_from": "snapshot" if snap else "logs", **process_record, **failures_record}
     with open(os.path.join(a.state_dir, "runs.jsonl"), "a") as fh:
         fh.write(json.dumps(record) + "\n")
     result["record"] = record

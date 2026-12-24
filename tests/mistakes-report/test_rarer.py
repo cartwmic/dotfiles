@@ -1,0 +1,434 @@
+"""The section "Do failures get rarer?": counting on made-up rows in memory, and the installed command with the real plane-item against a stand-in Plane and a stand-in gh.
+
+Run: python3 tests/mistakes-report/test_rarer.py
+"""
+import html as htmllib
+import http.server
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from urllib.parse import urlparse
+
+REPO = Path(__file__).resolve().parents[2]
+REPORT = REPO / "dot_local/share/mistakes-report"
+sys.path.insert(0, str(REPORT))
+import mistakes_report as mr  # noqa: E402
+import process_week as pw  # noqa: E402
+import rarer  # noqa: E402
+
+NOW = datetime(2026, 11, 15, 8, 0, 0, tzinfo=timezone.utc)
+WINS = mr.windows(NOW)
+HOME_REPO = rarer.REPO
+
+
+def at(days):
+    return (NOW - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def refusals(rule, *days):
+    return [{"ts": at(d), "action": "refuse", "rule": rule, "tool": "Bash"} for d in days]
+
+
+def checks(rule, outcome, *days):
+    return [{"utc": at(d), "action": "stop", "rule": rule, "outcome": outcome, "cost_usd": 0.01, "mode": "once"} for d in days]
+
+
+def landing(number, days, **extra):
+    return {"ts": at(days), "action": "land", "stage": "result", "outcome": "merged", "run": "r%d" % number, "change_id": "c%d" % number, "repo": HOME_REPO, "prs": [number], "duration_ms": 0, "merge_sha": "c" * 40, **extra}
+
+
+def read(rows, pick_all):
+    """pick_all(where, now, lines): one of the two readers, on rows in memory. rows: {file: its rows}; a string is a raw line."""
+    def lines(machine, name, tail=None):
+        if name not in rows:
+            raise FileNotFoundError(name)
+        return [r if isinstance(r, str) else json.dumps(r) for r in rows[name]]
+    return pick_all([pw.Machine("omarchy", "")], NOW, lines)
+
+
+def logs(**rows):
+    """The logs of process_week by their key. Each one that is given also has old rows, and one of now, so that it covers both weeks."""
+    old = {"guard": refusals("old-rule", 60, 0), "models": checks("old-check", "pass", 60, 0), "land": []}
+    return read({pw.CLOCK: [{"utc": at(0)}], **{pw.LOGS[k][0]: old[k] + sorted(v, key=lambda r: r if isinstance(r, str) else r.get("ts") or r["utc"]) for k, v in rows.items()}}, pw.read_process)
+
+
+def item(title, *comments, group="unstarted"):
+    """comments: (days ago, text)."""
+    return {"key": "WORK-9", "title": title, "group": group}, [{"id": "c", "created_at": at(d), "text": text} for d, text in comments]
+
+
+def board(items, **rows):
+    return rarer.board(items, logs(**{"guard": [], "models": [], **rows}), WINS, NOW)
+
+
+def shown(b):
+    """[(title, this week, the week before)], None for a number that is not there."""
+    return [(f.title, c["this"]["value"], c["last"]["value"]) for f, c in b["ranked"]]
+
+
+NO_AGENTS = {"table": [], "changes": 0, "differed": 0, "unknown": 0, "same": False, "gaps": []}
+
+
+def page(b, why="", a=NO_AGENTS, added=pw.cell(3)):
+    return " ".join(htmllib.unescape(re.sub(r"<[^>]+>", " ", rarer.render(b, why, a, added, ""))).split())
+
+
+class BoardTest(unittest.TestCase):
+    def test_each_failure_has_its_count_of_both_weeks_the_most_frequent_first(self):
+        b = board([item("few", (20, "Counted by: guard few-rule")), item("many", (20, "Counted by: agent-check many-check")),
+                   item("seen", (20, "Counted by: seen"), (1, "Seen again: here"), (2, "Seen again: there"), (3, "It was seen again."), (9, "Seen again: before"))],
+                  guard=refusals("few-rule", 1, 8, 9), models=checks("many-check", "refused", 1, 2, 3, 8) + checks("many-check", "pass", 1))
+        self.assertEqual(shown(b), [("many", 3, 1), ("seen", 2, 1), ("few", 1, 2)])
+        self.assertIn("many 3 1 seen 2 1 few 1 2", page(b))
+
+    def test_high_harm_comes_before_a_higher_count(self):
+        b = board([item("often", (20, "Counted by: guard often")), item("harm", (20, "Counted by: guard harm. Harm: high"))], guard=refusals("often", 1, 2, 3, 8) + refusals("harm", 1, 8))
+        self.assertEqual(shown(b), [("harm", 1, 1), ("often", 3, 1)])
+
+    def test_the_newest_line_says_how_it_is_counted_in_whatever_order_the_comments_come(self):
+        b = board([item("a", (5, "Why it changed.\nCounted by: guard new-rule"), (20, "Counted by: seen. Harm: high"))], guard=refusals("new-rule", 1, 8))
+        self.assertEqual((shown(b), b["ranked"][0][0].harm), ([("a", 1, 1)], False))
+
+    def test_a_failure_with_no_line_is_not_counted_yet_and_never_zero(self):
+        b = board([item("quiet", (20, "Counted by: seen")), item("new", (1, "I will say how later"))])
+        self.assertEqual(shown(b), [("quiet", 0, 0), ("new", None, None)])
+        self.assertIn("new not counted yet not counted yet", page(b))
+
+    def test_a_number_that_a_source_cannot_give_is_not_measured(self):
+        rule, seen = item("rule", (20, "Counted by: guard r")), item("seen", (20, "Counted by: seen"))
+        seen[1].append({"id": "x", "created_at": "never", "text": "Seen again: x"})
+        self.assertEqual(shown(board([rule])), [("rule", None, None)])                                        # no log names the rule: perhaps it is misspelled
+        self.assertEqual(shown(board([rule], guard=refusals("r", 1, 8) + ["{cut off"])), [("rule", 1, 1)])
+        self.assertEqual(shown(rarer.board([rule], logs(models=[]), WINS, NOW)), [("rule", None, None)])
+        b = board([seen, (item("gone")[0], None), item("typo", (1, "Counted by: gaurd r"))])
+        self.assertEqual(sorted(shown(b)), [("gone", None, None), ("seen", None, None), ("typo", None, None)])
+        text = page(b)
+        self.assertIn("gone not measured: its item on the board could not be read", text)
+        self.assertIn("Comments or lines on the board that could not be read: 2.", text)
+
+    def test_a_finished_failure_that_happens_again_came_back(self):
+        def finished(title, *more):
+            return item(title, (90, "Counted by: guard r"), *more, group="completed")
+        done = "What the owner now has, checked against their words: a check"
+        b = board([finished("recent", (20, done)), finished("long ago", (29, done)), finished("by hand")], guard=refusals("r", 1, 2))
+        self.assertEqual((shown(b), [f.title for f, _ in b["back"]], b["undated"]), ([], ["recent"], ["by hand"]))
+        self.assertIn("“recent” came back: 2 times this week. It was finished on 26 Oct.", page(b))
+        self.assertEqual(board([finished("recent", (20, done))], guard=refusals("r", 9))["back"], [])
+
+
+class NotMovedTest(unittest.TestCase):
+    def lines(self, this, last, group="unstarted", extra=()):
+        b = board([item("Agents wait in a loop", (20, "Counted by: guard r"), group=group), *extra], guard=refusals("r", 30, *[1] * this, *[8] * last))
+        return rarer.first_lines(b, NO_AGENTS)
+
+    def test_a_top_failure_that_is_not_rarer_is_named_first(self):
+        self.assertEqual(self.lines(3, 2), ["The most frequent failure has not moved for a week: “Agents wait in a loop” happened 3 times this week and 2 times the week before, and nobody is working on it."])
+        self.assertEqual(len(self.lines(2, 2)), 1)
+
+    def test_nothing_is_said_when_it_got_rarer_is_worked_on_or_did_not_happen(self):
+        self.assertEqual([self.lines(1, 2), self.lines(3, 2, "started"), self.lines(0, 0)], [[], [], []])
+
+    def test_a_failure_with_no_count_does_not_hide_it(self):
+        self.assertEqual(len(self.lines(3, 2, extra=[item("no count", (3, "Counted by: guard nothing. Harm: high"))])), 1)
+
+    def test_a_week_that_was_not_measured_is_not_compared(self):
+        b = board([item("new rule", (20, "Counted by: guard r"))], guard=refusals("r", 1, 2))
+        self.assertEqual((shown(b), rarer.first_lines(b, NO_AGENTS)), ([("new rule", 2, None)], []))
+
+
+class CaseCameBackTest(unittest.TestCase):
+    def returned(self, case_day, *days):
+        b = board([item("It lost a file", (90, "Counted by: guard r"), (case_day, "Has a case: lost-file"))], guard=refusals("r", *days))
+        return b["returned"], rarer.first_lines(b, NO_AGENTS)[-1:], page(b)
+
+    def test_a_failure_in_a_week_after_the_case_comes_back_to_the_owner(self):
+        titles, lines, text = self.returned(23, 60, 15)                                   # neither this week nor the one before
+        self.assertEqual((titles, lines), (["It lost a file"], ["Failures that have a case and came back: 1 (“It lost a file”). The owner decides whether this goes on."]))
+        self.assertIn("Failures that have a case and came back: 1 (“It lost a file”). The owner decides whether this goes on.", text)
+
+    def test_the_week_of_the_case_itself_does_not_count(self):
+        titles, lines, text = self.returned(23, 60, 22)
+        self.assertEqual((titles, lines), ([], []))
+        self.assertIn("Failures that have a case and came back: 0.", text)
+        self.assertEqual(self.returned(3, 60, 1)[0], [])
+        self.assertEqual([rarer.weeks_after(NOW - timedelta(days=d), NOW) for d in (3, 23)], [None, (NOW - timedelta(days=21), NOW + timedelta(seconds=1))])
+
+    def test_an_unknown_count_is_not_a_zero(self):
+        self.assertIn("Failures that have a case and came back: not measured. Not known for “It lost a file”.", self.returned(23)[2])
+
+
+def run(agent, version, day, **outcomes):
+    """One run of an agent's cases: case name -> outcome. Its key is that of the version."""
+    return [{"utc": at(day), "workflow": "agent-cases", "action": "case", "agent": agent, "case": c.replace("_", "-"), "control": False, "model": "made-up", "version": version, "key": "k-%s" % version, "outcome": o}
+            for c, o in outcomes.items()]
+
+
+def agents(*runs, raw=()):
+    rows = sorted((r for rows in runs for r in rows), key=lambda r: r["utc"])
+    return rarer.agents(read({pw.CLOCK: [{"utc": at(90), "workflow": "hourly"}, *rows, *raw]}, rarer.read_cases), WINS)
+
+
+class AgentsTest(unittest.TestCase):
+    def test_right_of_answered_in_the_newest_version_of_this_week_and_before(self):
+        a = agents(run("lead", "v1", 30, a="wrong", b="wrong"), run("lead", "v2", 9, a="right", b="wrong", c="no-answer"),
+                   run("lead", "v3", 3, a="wrong", b="wrong"), run("lead", "v4", 1, a="right", b="right", c="no-answer", d="no-grade"), run("scout", "v1", 9, a="right"))
+        self.assertEqual(a["table"], [("lead", "2 of 2; 1 with no answer; 1 not graded", "1 of 2; 1 with no answer"), ("scout", "not run this week", "1 of 1; 0 with no answer")])
+        self.assertIn("lead 2 of 2; 1 with no answer; 1 not graded 1 of 2; 1 with no answer", page(None, "Not set up.", a))
+
+    def test_no_rows_a_missing_log_and_a_wrong_row_are_three_things(self):
+        self.assertIn("No cases run yet.", page(None, "", agents()))
+        text = page(None, "", rarer.agents(read({}, rarer.read_cases), WINS))
+        self.assertIn("Not measured: the agents' case log is missing.", text)
+        self.assertIn("Changes to agents with cases since the start: not measured.", text)
+        good = run("lead", "v1", 1, a="right")
+        wrong = [{**good[0], "outcome": "maybe"}, {**good[0], "agent": None}, {**good[0], "key": 5}, '{"workflow": "agent-cases", "act']
+        self.assertIn("1 of 1; 0 with no answer not run before this week Each figure is of the newest version that was run in that time. Not in these figures: 4 rows of the agents' case log could not be read.",
+                      page(None, "", agents(good, raw=wrong)))
+        self.assertIn("Not measured: 4 rows", page(None, "", agents(raw=wrong)))
+
+    def test_five_changes_that_made_no_difference_come_back_to_the_owner(self):
+        same = [run("lead" if n % 2 else "scout", "v%d" % n, 40 - n, a="right", b="wrong") for n in range(1, 8)]        # 3 changes to each agent at most: 5 in all
+        a = agents(*same)
+        self.assertEqual((a["changes"], a["differed"], a["same"]), (5, 0, True))
+        self.assertEqual(rarer.first_lines(None, a), ["The newest 5 changes to agents made no difference to any case. The owner decides whether this goes on."])
+        self.assertIn("since the start: 5; in 0 of them a case came out differently. The newest 5 all came out the same. The owner decides", page(None, "", a))
+        self.assertFalse(agents(*same[:-1])["same"])
+        a = agents(*same, run("lead", "v8", 1, a="wrong", b="wrong"))
+        self.assertEqual((a["changes"], a["differed"], a["same"], rarer.first_lines(None, a)), (6, 1, False, []))
+
+    def test_what_is_a_change(self):
+        first = run("lead", "v1", 9, a="right")
+        same_key = [{**r, "key": "k-v1"} for r in run("lead", "v2", 8, a="right")]
+        self.assertEqual(agents(first, same_key)["changes"], 0)
+        self.assertEqual(agents(first, run("lead", "v2", 8, a="no-answer"))["changes"], 0)
+        a = agents(first, run("lead", "v2", 8, a="no-answer", b="right"))
+        self.assertEqual((a["changes"], a["differed"], a["unknown"]), (1, 0, 1))
+
+
+class FakeGitHub:
+    """prs: {number: (title, body, lines deleted, files)}."""
+
+    def __init__(self, prs):
+        self.prs, self.asked = prs, []
+
+    def __call__(self, cmd):
+        if cmd[1] == "pr":
+            return [{"number": n, "title": t, "body": b, "deletions": d} for n, (t, b, d, _) in sorted(self.prs.items(), reverse=True)]
+        n = int(re.search(r"pulls/(\d+)/files", cmd[-1])[1])
+        self.asked.append(n)
+        return [[{"filename": f, "status": s} for f, s in self.prs[n][3]]]
+
+
+def tests_only(title="t"):
+    return (title, "", 0, [("tests/a/test_x.py", "added"), ("tests/README.md", "modified")])
+
+
+class AddedTestsTest(unittest.TestCase):
+    def count(self, prs, extra=(), ask=None):
+        self.github = FakeGitHub(prs)
+        rows = [landing(n, 50 - n) for n in prs] + list(extra)
+        return rarer.added_tests(logs(land=rows)["land"], NOW, ask or self.github)
+
+    def test_only_changes_that_add_tests_are_in_the_row(self):
+        prs = {1: tests_only(), 2: tests_only(), 3: ("code", "", 0, [("tests/a.py", "added"), ("src/a.py", "modified")]), 4: ("cut", "", 2, [("tests/a.py", "modified")]),
+               5: ("moved", "", 0, [("tests/a.py", "renamed")]), 6: tests_only(), 7: ("other", "", 0, [("tests-old/a.py", "added")])}
+        cell, since, fault = self.count(prs)
+        self.assertEqual((cell["value"], since, fault), (3, "27 Sep", ""))
+        self.assertIn("none named as the cause of a fault: 3 10 in a row are needed before the owner is asked.", page(None, "", added=cell))
+
+    def test_a_reverted_one_ends_the_row(self):
+        for title, body in (("Revert #2", ""), ('Revert "two"', ""), ("Revert the second", "Reverts %s#2" % HOME_REPO)):
+            prs = {1: tests_only("one"), 2: tests_only("two"), 3: tests_only("three"), 4: (title, body, 9, [])}
+            self.assertEqual(self.count(prs)[0]["value"], 1, title)
+        for title, body in (("Revert #2 of another place", "Reverts other/repo#3"), ("Not a revert of #3", ""), ('Revert "Revert "three""', "")):
+            prs = {2: tests_only("two"), 3: tests_only("three"), 4: (title, body, 9, [])}
+            self.assertEqual(self.count(prs)[0]["value"], 1 if "#2" in title else 2, title)
+
+    def test_a_change_that_is_made_again_after_its_revert_is_not_the_reverted_one(self):
+        self.assertEqual(self.count({1: tests_only("two"), 2: ('Revert "two"', "", 9, []), 3: tests_only("two")})[0]["value"], 1)
+
+    def test_one_that_caused_a_fault_ends_the_row(self):
+        three = {1: tests_only(), 2: tests_only(), 3: tests_only()}
+        self.assertEqual(self.count({**three, 4: ("fix", "Words.\r\nCaused by: #2, it hid a fault. A reviewer had named it: no\r\n", 1, [])})[0]["value"], 1)
+        self.assertEqual(self.count({**three, 4: ("fix", "Caused by: other/repo#2, a fault", 1, [])})[0]["value"], 3)
+        logged = {**landing(8, 1), "repo": "o/app", "action": "caused-by", "stage": "after-merge", "outcome": "fault", "pr": 8, "cause": HOME_REPO + "#2", "named": None}
+        self.assertEqual(self.count(three, [logged])[0]["value"], 1)                       # a repair in another repository
+
+    def test_ten_are_enough_to_ask_and_no_more_are_read(self):
+        cell = self.count({n: tests_only() for n in range(1, 15)})[0]
+        self.assertEqual((cell["value"], len(self.github.asked)), (10, 10))
+        self.assertIn("at least 10 10 in a row are needed", page(None, "", added=cell))
+
+    def test_it_is_not_measured_when_a_source_cannot_be_read(self):
+        def broken(cmd):
+            raise rarer.Unread("gh exited 1: made-up reason")
+        cell, _, fault = self.count({1: tests_only()}, ask=broken)
+        self.assertEqual((cell["value"], cell["gap"], "made-up reason" in fault), (None, "GitHub could not be read", True))
+        self.assertNotIn("made-up reason", page(None, "", added=cell))
+        self.assertEqual(self.count({1: tests_only()}, ask=lambda cmd: [])[0]["gap"], "GitHub could not be read")
+        self.assertIn("is missing", rarer.added_tests(logs(guard=[])["land"], NOW, broken)[0]["gap"])
+
+
+class ReadBoardTest(unittest.TestCase):
+    CHILDREN = [{"key": "WORK-%d" % n, "title": "t%d" % n, "group": g} for n, g in ((1, "completed"), (2, "cancelled"), (3, "unstarted"), (4, "started"))]
+
+    def read(self, answers):
+        """answers: {key: the errors that come before its answer}."""
+        asked, pauses = [], []
+
+        def ask(cmd):
+            asked.append(cmd[2])
+            if answers.get(cmd[2]):
+                raise answers[cmd[2]].pop(0)
+            return {"children": self.CHILDREN} if cmd[2] == "WORK-0" else {"comments": []}
+        items, faults = rarer.read_board("WORK-0", ask, pauses.append)
+        return [(c["key"], comments) for c, comments in items], len(faults), asked, len(pauses)
+
+    def test_a_busy_board_is_asked_again_and_one_bad_item_leaves_the_rest(self):
+        busy = lambda n: [rarer.Unread("plane-item exited 1: GET /x answered 429") for _ in range(n)]  # noqa: E731
+        items, faults, asked, pauses = self.read({"WORK-3": busy(1), "WORK-4": [rarer.Unread("answered 500")]})
+        self.assertEqual((items, faults, pauses), ([("WORK-3", []), ("WORK-4", None), ("WORK-1", [])], 1, 1))        # the cancelled one is not read, the finished one last
+        self.assertEqual(asked, ["WORK-0", "WORK-3", "WORK-3", "WORK-4", "WORK-1"])
+        self.assertEqual(self.read({"WORK-3": busy(99)})[3], rarer.PAUSES)
+
+    def test_nothing_more_is_asked_after_a_call_that_hung(self):
+        hung = rarer.Unread("plane-item: TimeoutExpired")
+        hung.__cause__ = subprocess.TimeoutExpired("plane-item", 60)
+        items, _, asked, _ = self.read({"WORK-3": [hung]})
+        self.assertEqual((items, asked), ([("WORK-3", None), ("WORK-4", None), ("WORK-1", None)], ["WORK-0", "WORK-3"]))
+
+
+class Plane(http.server.BaseHTTPRequestHandler):
+    """The parts of Plane's API that plane-item uses. Project WORK: item 1 is the parent."""
+    STATES = [{"id": "todo", "name": "Todo", "group": "unstarted"}, {"id": "done", "name": "Done", "group": "completed"}]
+
+    def log_message(self, *args):
+        pass
+
+    def answer(self):
+        path, size = urlparse(self.path).path.split("/projects/")[1].strip("/").split("/"), int(self.headers.get("Content-Length") or 0)
+        body, items, comments = json.loads(self.rfile.read(size) or b"{}"), self.server.items, self.server.comments
+        if path == [""]:
+            out = [{"id": "p", "identifier": "WORK"}]
+        elif path[1] == "states":
+            out = self.STATES
+        elif len(path) == 2:
+            out = items
+        elif self.command == "POST":
+            comments[path[2]].append({"id": "new", "created_at": datetime.now(timezone.utc).isoformat(), **body})
+            out = {}
+        elif self.command == "PATCH":
+            next(i for i in items if i["id"] == path[2]).update(body)
+            out = {}
+        else:
+            out = comments[path[2]]
+        data = json.dumps(out).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    do_GET = do_POST = do_PATCH = answer
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "the report is installed on Linux only")
+class CommandTest(unittest.TestCase):
+    """The installed command under a scratch home, with the real plane-item."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home, self.now = Path(tmp.name), datetime.now(timezone.utc)
+        self.state, self.bin, share = self.home / ".local/state", self.home / ".local/bin", self.home / ".local/share"
+        self.bin.mkdir(parents=True)
+        for name in ("mistakes-report", "plane-item"):
+            shutil.copy(REPO / "dot_local/bin" / ("executable_" + name), self.bin / name)
+            (self.bin / name).chmod(0o755)
+        self.report = share / "mistakes-report"
+        shutil.copytree(REPORT, self.report, ignore=shutil.ignore_patterns("__pycache__"))
+        reader = share / "agent-harness/workflow_clients/fleet_sources.py"
+        reader.parent.mkdir(parents=True)
+        shutil.copy(REPO / "dot_local/share/agent-harness/workflow_clients/fleet_sources.py", reader)
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Plane)
+        self.server.items, self.server.comments = [{"id": "i1", "sequence_id": 1, "name": "parent", "state": "todo", "parent": None}], {"i1": []}
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.env = {"HOME": str(self.home), "PATH": "%s:%s" % (self.bin, os.environ["PATH"]), "STEWARD_HOSTNAME": "omarchy", "PLANE_API_KEY": "made-up", "PLANE_BASE_URL": "http://127.0.0.1:%d" % self.server.server_port}
+
+    def ago(self, days):
+        return (self.now - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def failure(self, n, title, *comments):
+        self.server.items.append({"id": "i%d" % n, "sequence_id": n, "name": title, "state": "todo", "parent": "i1"})
+        self.server.comments["i%d" % n] = [{"id": "c%d" % i, "created_at": self.ago(d), "comment_html": "<p>%s</p>" % text} for i, (d, text) in enumerate(comments)]
+
+    def write(self, name, rows):
+        (self.state / name).parent.mkdir(parents=True, exist_ok=True)
+        (self.state / name).write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+    def gh(self, script):
+        (self.bin / "gh").write_text("#!/bin/sh\n" + script)
+        (self.bin / "gh").chmod(0o755)
+
+    def run_command(self, key="WORK-1"):
+        (self.report / "settings.json").write_text(json.dumps({"enabled": True, "board": key}))
+        done = subprocess.run(["sh", str(self.bin / "mistakes-report"), "--no-publish"], env=self.env, capture_output=True, text=True, timeout=60)
+        self.assertEqual((done.returncode, done.stderr), (0, ""))
+        text = (self.state / "mistakes-report/page.html").read_text()
+        return " ".join(htmllib.unescape(re.sub(r"<[^>]+>", " ", text[text.index("<body>"):])).split()), json.loads((self.state / "mistakes-report/runs.jsonl").read_text().splitlines()[-1])
+
+    def test_the_page_with_every_source(self):
+        self.failure(2, "Agents <wait> in a loop", (40, "Counted by: guard poll"), (20, "Has a case: secret-case-name"))
+        self.failure(3, "Fixed & gone", (40, "Counted by: seen<br>More words."), (1, "Seen again: secret words"))
+        done = subprocess.run([str(self.bin / "plane-item"), "transition", "WORK-3", "--state", "Done", "--owner-has", "a check"], env=self.env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.write("agent-harness/guard.jsonl", [{"ts": self.ago(d), "action": "refuse", "rule": "poll", "tool": "Bash"} for d in (30, 9, 2, 1)])
+        self.write("coordinator/actions.jsonl", [{**landing(5, 0), "ts": self.ago(1)}])
+        self.write(pw.CLOCK, [{**r, "utc": self.ago(9 - n)} for n in range(1, 8) for r in run("lead", "v%d" % n, 0, a="right")] + [{"utc": self.ago(0), "workflow": "hourly"}])
+        self.gh('case "$1" in pr) echo \'[{"number": 5, "title": "t", "body": "", "deletions": 0}]\';; *) echo \'[[{"filename": "tests/a.py", "status": "added"}]]\';; esac\n')
+        text, record = self.run_command()
+        self.assertTrue(text.startswith("The most frequent failure has not moved for a week: “Agents <wait> in a loop” happened 2 times this week and once the week before, and nobody is working on it. "
+                                        "The newest 5 changes to agents made no difference to any case. The owner decides whether this goes on. "
+                                        "Failures that have a case and came back: 1 (“Agents <wait> in a loop”). The owner decides whether this goes on. Weekly report"), text[:600])
+        self.assertLess(text.index("Do failures get rarer?"), text.index("How the process did"))
+        for words in ("Agents <wait> in a loop 2 1 ", "“Fixed & gone” came back: once this week.", "lead 1 of 1; 0 with no answer 1 of 1; 0 with no answer", "the cause of a fault: 1 10 in a row are needed", "since the start: 6; in 0 of them"):
+            self.assertIn(words, text)
+        self.assertNotIn("secret", text)
+        self.assertEqual(record["failures"], {"board": "read", "open": 1, "came_back": 1, "agent_changes": 6, "added_tests": 1, "first_lines": 3, "faults": []})
+
+    def test_a_board_and_a_github_that_cannot_be_read_do_not_stop_the_page(self):
+        self.write("coordinator/actions.jsonl", [{**landing(5, 0), "ts": self.ago(1)}])
+        self.gh("echo made-up reason >&2; exit 1\n")
+        text, record = self.run_command("NONE-1")
+        self.assertIn("Failures on the board Not measured: the board could not be read.", text)
+        self.assertIn("the cause of a fault: not measured: GitHub could not be read 10 in a row", text)
+        self.assertIn("3. Tool calls that fail the same way", text)
+        self.assertNotIn("made-up reason", text)
+        self.assertEqual((record["failures"]["board"], len(record["failures"]["faults"])), ("not read", 2))
+
+    def test_an_empty_key_is_not_set_up_and_never_zero(self):
+        text, record = self.run_command("")
+        self.assertIn("Failures on the board Not set up.", text)
+        self.assertIn("Failures that have a case and came back: Not set up.", text)
+        self.assertEqual(record["failures"]["board"], "not set up")
+
+    def test_a_fault_in_the_section_leaves_the_rest_of_the_page(self):
+        with open(self.report / "rarer.py", "a") as fh:
+            fh.write("\ndef render(*args):\n    raise ZeroDivisionError('boom')\n")
+        text, record = self.run_command()
+        self.assertIn("Do failures get rarer? This section could not be made this week.", text)
+        self.assertIn("How the process did", text)
+        self.assertEqual(record["failures_error"], "ZeroDivisionError: boom")
+
+
+if __name__ == "__main__":
+    unittest.main()
