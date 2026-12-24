@@ -101,7 +101,7 @@
       "triggers": [
         {
           "trigger": "workflow:steward-obligations",
-          "schedule": "daily 04:00",
+          "schedule": "every 8 hours (daily 04:00, 12:00, 20:00 America/Los_Angeles)",
           "approval_row": "steward-obligations"
         }
       ]
@@ -305,13 +305,18 @@
     },
     {
       "kind": "approval-row",
+      "id": "homelab-steward-nightly-updates",
+      "reason": "The nightly app updates of the agent homelab-steward (listed above): a scheduled task in its own T3, which this register has no trigger kind for."
+    },
+    {
+      "kind": "approval-row",
       "id": "seedbox-sweeper",
       "reason": "CronJob; the row says no model call."
     },
     {
       "kind": "approval-row",
       "id": "syncthing-watch",
-      "reason": "Read-only watch CronJob; the row says no model call."
+      "reason": "Watch CronJob for the seedbox downloads; the row says no model call."
     },
     {
       "kind": "approval-row",

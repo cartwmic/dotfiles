@@ -1,6 +1,6 @@
 ---
 name: deriving-readable-docs
-description: Use when you need one plain-English guide to any repo, whether or not it has tests, docs, a PRD or any ids. The code is the source; the repo's own words and its tests, when it has them, are evidence. Produces one file, GUIDE.md, a snapshot, never maintained: Part 1 in plain English that a newcomer reads cold, then an appendix of surfaces, evidence and precise behaviours, each cited as `path:line` and checked by scripts and by fresh checker sessions. Feeds distilling-requirements and designing-the-smallest-version, which read it. Not for reviewing a PR (review-map).
+description: "Use when you need one plain-English guide to any repo, whether or not it has tests, docs, a PRD or any ids. The code is the source; the repo's own words and its tests, when it has them, are evidence. Produces one file, GUIDE.md, a snapshot, never maintained: Part 1 in plain English that a newcomer reads cold, then an appendix of surfaces, evidence and precise behaviours, each cited as `path:line` and checked by scripts and by fresh checker sessions. Feeds distilling-requirements and designing-the-smallest-version, which read it. Not for reviewing a PR (review-map)."
 ---
 
 # Deriving readable docs

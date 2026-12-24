@@ -54,7 +54,8 @@ set-up in T3. Both model readers check model and effort against `seats.json`
 under `harnesses` and refuse a row that names a removed set-up.
 What a session may do depends on the thread that started it:
 `hooks/caller_limits.py` asks T3's record. A scheduled job is read-only unless
-`lead_jobs` in `seats.json` names it.
+`lead_jobs` in `seats.json` names it. A job named there takes its model from the
+lead row and always starts on high effort, whatever effort the row has.
 
 Only the work computer still has a settings file per seat. `fleet_seat`
 renders them from `seats.json`: `deny_tool_classes` names what a seat may not

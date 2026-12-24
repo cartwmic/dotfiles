@@ -1,9 +1,10 @@
 #!/bin/sh
 # Own a few keys in ~/.claude/settings.json and keep everything else Claude Code writes there.
 # model + modelSettings (both desktop profiles): the default comes from session_default in seats/seats.json, the row Pi uses too: Opus 5.6 at
-# medium effort on personal, Opus 5.5 at medium effort on work. model is set on every apply.
+# high effort on personal, Opus 5.5 at medium effort on work. model is set on every apply.
 # Claude Code ignores a top-level effortLevel in user settings for these models (it reads modelSettings), so the effort is seeded under
 # modelSettings.<model>.effortLevel only when absent: a level picked later with /effort or /model is kept, and so is an older model's entry.
+# On personal a medium counts as absent: this script wrote it before 24 December 2026, when Michael chose high.
 # promptCacheTtl (both desktop profiles): "1h" keeps the main conversation's prompt cache for an hour instead of five minutes (Claude Code
 # v2.1.242+; settings-reference#promptcachettl). The hub routes through an API key, so Claude Code would otherwise use the 5 minute default.
 # 1 hour cache writes cost more than 5 minute writes. Set on every apply. CLAUDE_CODE_PROMPT_CACHE_TTL in the environment still wins.
@@ -330,7 +331,7 @@ exec jq -s --argjson session {{ includeTemplate "shquote" (dict "model" $session
   | .model = $session.model
   | .promptCacheTtl = "1h"
   | .advisorModel = "claude-fable-5-2"
-  | .modelSettings[$session.model].effortLevel //= $session.effort
+  | .modelSettings[$session.model].effortLevel |= (if . == null or ($personal and . == "medium") then $session.effort else . end)
   | ensure_hub  # before the hook defs: they delete and re-append .hooks, so anything added after it would reorder on the next apply
   | ensure_code_mode
   | (if $limits then .env.CLAUDE_CODE_DISABLE_ADVISOR_TOOL = "1" elif $personal then drop_env("CLAUDE_CODE_DISABLE_ADVISOR_TOOL") else . end)

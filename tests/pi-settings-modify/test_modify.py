@@ -72,7 +72,7 @@ class ModifyScript(unittest.TestCase):
                     self.assertIn("work-glm/test-model", s["enabledModels"])
                     self.assertEqual(s["modelThinkingLevels"], {"anthropic/claude-opus-5-5": "medium"})
                 else:
-                    self.assertEqual(s["modelThinkingLevels"][DEFAULT[profile]], "medium")
+                    self.assertEqual(s["modelThinkingLevels"][DEFAULT[profile]], "high")
                     self.assertIn(DEFAULT[profile], s["enabledModels"])
                     self.assertIn("claude-compat/claude-opus-5-5", s["enabledModels"])  # still there to pick
 
@@ -114,6 +114,12 @@ class ModifyScript(unittest.TestCase):
                 self.assertEqual(s["compaction"]["enabled"], False)
                 self.assertEqual(s["codemode"], {"mode": "only"})
                 self.assertEqual(s["modelThinkingLevels"][DEFAULT[profile]], "xhigh")
+
+    def test_the_medium_we_wrote_before_becomes_high_on_personal_only(self):
+        for profile, level in (("personal", "high"), ("axon-work-computer", "medium")):
+            with self.subTest(profile=profile):
+                s = self.modify(profile, {"modelThinkingLevels": {DEFAULT[profile]: "medium", "my/model": "medium"}})
+                self.assertEqual((s["modelThinkingLevels"][DEFAULT[profile]], s["modelThinkingLevels"]["my/model"]), (level, "medium"))
 
     def test_a_pin_bump_replaces_the_old_pin_and_a_missing_package_comes_back_in_our_order(self):
         live = {"packages": ["npm:mine", {"source": "git:github.com/cartwmic/pi-claude-request-compat@0000000000000000000000000000000000000000", "extensions": []},

@@ -9,6 +9,7 @@ new version with its own record at `committed`. T3 makes the copy and goes back 
 import base64
 import datetime as dt
 import fcntl
+import functools
 import http.client
 import importlib
 import json
@@ -187,8 +188,10 @@ def reason(jobs, volumes, replicas, here, backup):
     `backup` is systemd's word for this computer's backup. It is "activating" for the whole run, because the unit is a oneshot."""
     if backup not in ("inactive", "failed") or any(job["status"].get("active") for job in jobs):
         return "a backup runs"
+    unused = {v["metadata"]["name"] for v in volumes if v["status"].get("state") == "detached"}   # no app has it open, so its copies do not run; one that failed is still marked
     whole = {r["spec"]["volumeName"] for r in replicas
-             if r["spec"].get("nodeID") != here and r["status"].get("currentState") == "running" and r["spec"].get("healthyAt") and not r["spec"].get("failedAt")}
+             if r["spec"].get("nodeID") != here and r["status"].get("currentState") in (("running", "stopped") if r["spec"]["volumeName"] in unused else ("running",))
+             and r["spec"].get("healthyAt") and not r["spec"].get("failedAt") and not r["metadata"].get("deletionTimestamp")}
     names = [(v["status"].get("kubernetesStatus") or {}).get("pvcName") or v["metadata"]["name"] for v in volumes if v["metadata"]["name"] not in whole]
     return "no whole copy on another machine: " + ", ".join(names[:5]) if names or not volumes else None
 
@@ -197,6 +200,7 @@ class World:
     """What the night reaches outside itself."""
     host = os.uname().nodename.split(".")[0]
     now, sleep = staticmethod(time.time), staticmethod(time.sleep)
+    began = time.time()
 
     def kubectl(self, *args, **more):
         """The road of kgate: its hosts, in their order, and its key."""
@@ -218,11 +222,25 @@ class World:
         except (subprocess.TimeoutExpired, ValueError):
             return None
 
+    @functools.cached_property
+    def at_its_hour(self):
+        """Whether this night began at the hour of the timer; asked once a night. systemd starts the job at once when an install moves the hour to one that has passed today:
+        then the timer's file is newer than its hour. An hour is allowed for a computer that was asleep."""
+        timer = run("systemctl", "--user", "show", "--property=TimersCalendar", "--value", "t3-nightly.timer").stdout
+        hour = re.search(r"OnCalendar=\*-\*-\* (\d\d):(\d\d):\d\d( UTC)? ;", timer)
+        if not hour:
+            raise Failed("the checks could not run, because the timer names no daily hour")
+        began = (time.gmtime if hour[3] else time.localtime)(self.began)
+        late = (began.tm_hour * 60 + began.tm_min - int(hour[1]) * 60 - int(hour[2])) % 1440
+        return late < 60 and (HOME / ".config/systemd/user/t3-nightly.timer").stat().st_mtime < self.began // 60 * 60 - late * 60
+
     def not_now(self):
+        if not self.at_its_hour:
+            return "it was not started at the timer's hour"
         try:
             found = tuple(json.loads(self.kubectl("-n", "longhorn-system", "get", kind, "-o", "json"))["items"] for kind in ("jobs", "volumes.longhorn.io", "replicas.longhorn.io"))
         except (subprocess.TimeoutExpired, ValueError):
-            return "the cluster does not answer"
+            raise Failed("the checks could not run, because the cluster does not answer") from None
         return reason(*found, self.host, run("systemctl", "--user", "show", "--property=ActiveState", "--value", "mac-backup.service").stdout.strip())
 
     def newest(self):

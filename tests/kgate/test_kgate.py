@@ -954,7 +954,7 @@ if a[0] == "exec" and "-i" in a:
     if spec.get("cache"):
         spec["cache"]["root"] = os.path.join(fake, "no-node-cache")
         json.dump(spec, open(jobfile, "w"))
-    env = dict(os.environ, KGATE_OUT=os.path.join(fake, "out"), KGATE_NODE="fake-node", KGATE_CACHE_ROOT=cache_root)
+    env = dict(os.environ, KGATE_OUT=os.path.join(fake, "out"), KGATE_NODE="fake-node", KGATE_CACHE_ROOT=cache_root, KGATE_DOCKER_DATA=os.environ.get("KGATE_DOCKER_DATA") or fake)
     os.makedirs(env["KGATE_OUT"], exist_ok=True)
     proc = subprocess.Popen([sys.executable, "%s/tmp/%s/kgate.py" % (jobroot, job), "--pod", "%s/tmp/%s/job.json" % (jobroot, job)], env=env, stdout=subprocess.PIPE, start_new_session=bool(os.environ.get("FAKE_DIE")))
     for line in iter(proc.stdout.readline, b""):

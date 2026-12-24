@@ -7,7 +7,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as timers from "node:timers/promises";
 import { createHash } from "node:crypto";
-import { harnessOfInstance, isLeadJob, loadSeatModels, modelOf } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
+import { effortOptionOf, harnessOfInstance, isLeadJob, loadSeatModels, modelOf, withEffort } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
+import type { SeatModel } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import { runCommand as runIntentCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import { appendWorkflowRow, makeAskOwner, readThreadId, sendToThread, setThreadModel } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
@@ -339,7 +340,7 @@ interface StewardSpec {
   name: string;
   // The key in steward-threads.json. Schedules of one family share it (one durable thread), so they must fire at different times; a schedule that can fire alongside another gets its own.
   threadKey: string;
-  trigger: unknown;
+  trigger: unknown; // or a list, for more than one time a day
   project: string;
   task: string;
   // Added to the task on Mondays (a steward whose weekly run is the daily run plus more).
@@ -499,6 +500,16 @@ const ARCHIVED_RULE =
   "Ask GitHub on every run which repositories are archived: `gh repo list OWNER --limit 1000 --json nameWithOwner,isArchived`. " +
   "With `gh search`, pass `--archived=false` only in a search for open items. The scripts you kept from earlier days must do the same.";
 
+// The jobs that run as a lead take the lead row for their model and rights, but are nobody's lead: they start on high whatever effort the row has, and the label in their brief says so.
+// An app without an effort option keeps its row.
+function onHigh(row: SeatModel): SeatModel {
+  const option = effortOptionOf(harnessOfInstance(row.instanceId));
+  if (!option) return row;
+  const was = row.options.find((o) => o.id === option)?.value;
+  const words = row.label.split(" ").map((word) => (word === was ? "high" : word));
+  return { ...withEffort(row, "high"), label: (words.includes("high") ? words : [...words, "high"]).join(" ") };
+}
+
 const STEWARDS: StewardSpec[] = [
   {
     name: "steward-token-efficiency",
@@ -573,8 +584,8 @@ const STEWARDS: StewardSpec[] = [
   {
     name: "steward-obligations",
     threadKey: "steward-obligations",
-    trigger: daily("04:00"),
-    // A day of the owner's messages is a few reading and checking helpers; a run of more than an hour means the check reads too much.
+    trigger: [daily("04:00"), daily("12:00"), daily("20:00")],
+    // Eight hours of the owner's messages are a few reading and checking helpers; a run of more than an hour means the check reads too much.
     timeout: "120 minutes",
     project: SCRATCH_PROJECT,
     // standing.py inputs is the model-free check: it prints `wake: false` when the owner wrote nothing, nothing is due a re-send and nothing sent is unacknowledged. When it wakes it has already written the owner's messages and their answers.
@@ -587,7 +598,7 @@ const STEWARDS: StewardSpec[] = [
       args: ["ack"],
     },
     task:
-      "Daily audit of what the owner asked and was promised, with the auditing-obligations skill (its scripts are in ~/.local/share/agent-harness/canonical/skills/auditing-obligations/scripts/; read its SKILL.md, step list and `Standing audits` section first). " +
+      "Audit, every 8 hours, of what the owner asked and was promised, with the auditing-obligations skill (its scripts are in ~/.local/share/agent-harness/canonical/skills/auditing-obligations/scripts/; read its SKILL.md, step list and `Standing audits` section first). " +
       "Take OUT, the window and the counts from the check output below: standing.py inputs has already written the owner's messages and the answers to them, one file per thread, with ADAPT-ARGS.txt, THREADS.tsv, NOT-READ.txt and OPEN-TARGETS.tsv, into OUT. Read no other thread and no session record as a source. " +
       "1. Save, as JSON per references/inputs.md into OUT/extra/, the owner's shartifacts comments that changed in the window (the `comments` key alone, not the page). Pull requests and Plane items are no source: the helpers read them live in step 4 to see whether a thing was done. Name anything you could not fetch in OUT/NOT-READ.txt. " +
       "2. Run `python3 -I <skill>/scripts/standing.py carry --out OUT`. " +
@@ -717,7 +728,7 @@ for (const spec of STEWARDS) {
       // A record keeps the fields it does not know, so tryOutOf sees them; T3 drops them from a struct.
       payload: spec.tryOut ? Schema.Record(Schema.String, Schema.Unknown) : Schema.Struct({}),
       returns: Schema.Struct({ outcome: Schema.String, summary: Schema.String }),
-      triggers: [spec.trigger],
+      triggers: [spec.trigger].flat(),
     },
     Effect.fn(function* (payload: Record<string, unknown>, run: { id: string }) {
       let tryOut: TryOut | undefined;
@@ -835,7 +846,7 @@ for (const spec of STEWARDS) {
         { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String, scoutJson: Schema.String, label: Schema.String, threadId: Schema.String, monday: Schema.Boolean }) },
         Effect.gen(function* () {
           try {
-            const seatEntry = loadSeatModels()[seat];
+            const seatEntry = seat === "lead" ? onHigh(loadSeatModels().lead) : loadSeatModels().scout;
             // The check that keeps a job read-only (hooks/caller_limits.py) runs in these two apps only.
             if (seat === "scout" && !["claude", "antigravity"].includes(harnessOfInstance(seatEntry.instanceId) ?? "")) {
               throw new Error(`the model row for read-only jobs (scout) points to ${seatEntry.instanceId}, where nothing keeps a read-only job read-only: use a Claude or Antigravity instance`);
