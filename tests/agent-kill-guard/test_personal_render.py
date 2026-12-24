@@ -110,7 +110,7 @@ class PersonalRender(unittest.TestCase):
             '    "Run the job with `run-and-wake -- <cmd>`: builders wait for it as run-and-wake says, and other seats end their turn."',
         '    if ctx.profile not in GATE_PROFILES:':
             '    if ctx.profile not in GATE_PROFILES or not _issue_open_armed(ctx):',
-        '        repo = (link.group(1) if link else None) or _merge_repo(gh, cmd, ctx)  # a URL names the repository gh posts to, then --repo, then GH_REPO, then the checkout':
+        '        repo = (link.group(1) if link else None) or _posted_repo(walk, cmd, gh, ctx)  # a URL names the repository gh posts to, whatever the checkout is':
             '        repo = (link.group(1) if link else None) or gh.argv.value("repo") or _repo_of((ctx.origin_of or origin_of)(cmd.cwd or ctx.cwd))  # a URL names the repository gh posts to, whatever the checkout is',
     }
 
@@ -128,13 +128,13 @@ class PersonalRender(unittest.TestCase):
     def strip_switch(text):
         """The things the personal render adds: the shartifact-switch rule (the Bash side of the vouch kill-switch guard), its two header lines and its place in RULES,
         the wording that names the agent-written header, and the check of the note of a close or reopening (its flag rows, its lines in public_comment_rule,
-        and the two lines of _and_listed that drop a relative file after a change of folder)."""
+        and the line of _and_listed that asks which checks still hold)."""
         text = re.sub(r"# --- agent-header: personal only \(begin\) ---.*?# --- agent-header: personal only \(end\) ---\n", "", text, flags=re.S)
         text = re.sub(r"# --- shartifact-switch: personal only \(begin\) ---.*?# --- shartifact-switch: personal only \(end\) ---\n", "", text, flags=re.S)
         text = re.sub(r"  shartifact-switch \(personal only\).*\n.*\n", "", text)
         text = re.sub(r'    \("(?:pr|issue)", "(?:close|reopen)"\): .*\n', "", text)
         text = re.sub(r"        if \(gh.group, gh.verb\) in NOTE_VERBS:\n            body_file, inline = _note\(walk, cmd, gh\)\n", "", text).replace("COMMENT_VERBS + NOTE_VERBS", "COMMENT_VERBS")
-        text = re.sub(r'            if _base\(.*\) in \("cd", "pushd", "popd"\):  # the same relative path.*\n                passed = .*\n', "", text)
+        text = text.replace("            passed = _still_checked(passed, scan.commands[at:last + 1])\n", "")
         return text.replace("shartifact_switch_rule, ", "")
 
     def test_the_personal_render_adds_only_the_shartifact_switch_rule(self):

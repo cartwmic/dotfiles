@@ -123,15 +123,30 @@ class ClosingNotes(unittest.TestCase):
             with self.subTest(good):
                 self.assertIsNone(self.hook(good % ("n", "n")))
         self.assertIsNone(self.hook((check + " && cd /tmp && " + close) % ("/tmp/n", "/tmp/n")))
-        for step in ("cd /tmp", "pushd /tmp"):
+        for step, name in (("cd /tmp", "n"), ("pushd /tmp", "n"), ("cd /tmp", "$F")):
             with self.subTest(step):
-                self.assertIn("nothing has checked", self.hook((check + " && " + step + " && " + close) % ("n", "n")) or "")
+                self.assertIn("nothing has checked", self.hook((check + " && " + step + " && " + close) % (name, name)) or "")
+
+    def test_only_steps_that_change_nothing_may_stand_between_the_check_and_the_post(self):
+        for post in ('gh issue close 5 --repo o/r --comment "$(cat /tmp/n)"', "gh issue comment 5 --repo o/r --body-file /tmp/n"):
+            command = "public-text-check --repo o/r --file comment=/tmp/n && %s && " + post
+            for step in ("echo checked", "gh issue view 5 --repo o/r >/dev/null 2>&1", "public-text-check --repo o/r --file comment=/tmp/m", "gh issue comment 4 --repo o/r --body-file /tmp/n 2>&1"):
+                with self.subTest(step):
+                    self.assertIsNone(self.hook(command % step))
+            for step in ("echo more >> /tmp/n", "echo more | tee /tmp/n", "sed -i s/a/b/ /tmp/n", "cp /tmp/m /tmp/n", "F=/tmp/m", "gh issue view 5 --repo o/r > /tmp/n"):
+                with self.subTest(step):
+                    self.assertIn("nothing has checked", self.hook(command % step) or "")
 
     def test_the_repository_is_the_one_gh_posts_to(self):
         for command in ("GH_REPO=o/r gh issue reopen 5 -c hi", "GH_REPO=github.com/o/r gh issue comment 5 --body hi"):
             with self.subTest(command):
                 self.assertIn("--repo o/r ", self.hook(command) or "")
         self.assertIsNone(self.hook("GH_REPO=o/hidden gh issue reopen 5 -c hi"))
+        for setting in ("export GH_REPO=o/r && ", "export GH_REPO=o/r; ", "export GH_REPO=o/r\n", "GH_REPO=o/r; export GH_REPO; "):
+            with self.subTest(setting):
+                self.assertIn("--repo o/r ", self.hook(setting + "gh issue reopen 5 -c hi") or "")
+        self.assertIsNone(self.hook("export GH_REPO=o/hidden && gh issue reopen 5 -c hi"))
+        self.assertIn("--repo OWNER/REPO ", self.hook("export GH_REPO=$R && gh issue reopen 5 -c hi") or "")
         with mock.patch.dict(self.env, GH_REPO="o/r"):
             self.assertIn("--repo o/r ", self.hook("gh issue reopen 5 -c hi") or "")
 

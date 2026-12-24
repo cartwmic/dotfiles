@@ -766,8 +766,7 @@ class Walk:
             checks = set() if negated else Walk._checks(_command_words(scan.commands[last]))
             passed = checks if joined is None else (passed | checks if joined == "&&" else set())
 {{- if eq .profile "personal" }}
-            if _base((_command_words(scan.commands[last]) or [""])[0]) in ("cd", "pushd", "popd"):  # the same relative path is another file from here on
-                passed = {e for e in passed if not e.startswith(PUBLIC_FILE) or e.startswith((PUBLIC_FILE + "/", PUBLIC_FILE + "~", PUBLIC_FILE + "$"))}
+            passed = _still_checked(passed, scan.commands[at:last + 1])
 {{- end }}
             at = last + 1
         if first > start and _join(scan, first) != "&&":
@@ -1637,6 +1636,33 @@ def _note(walk, cmd, gh):
     return None, text or ""
 
 
+KEEPS_FILES = ("public-text-check", "gh", "echo", "printf", "true", ":", "test", "[")
+
+
+def _still_checked(passed, commands):
+    """The passed checks that still hold after these commands of one pipeline. A checked comment file counts as long as every step up to the post is one that changes no file, folder or
+    variable. After a change of folder only a file named from the root or the home still counts. After any other step the file may hold another text, so none does."""
+    for raw in commands:
+        name = _base((_command_words(raw) or [""])[0])
+        _, _, targets, tokens = _strip_redirects(raw)
+        writes = any(">" in t for t in tokens) and any(not re.fullmatch(r"&?[0-9-]|/dev/(?:null|stderr|stdout)", t) for t in targets)
+        if name in ("cd", "pushd", "popd") and not writes:
+            passed = {e for e in passed if not e.startswith(PUBLIC_FILE) or e.startswith(tuple(PUBLIC_FILE + root for root in ("/", "~/", "$HOME/")))}
+        elif name not in KEEPS_FILES or writes:
+            passed = {e for e in passed if not e.startswith(PUBLIC_FILE)}
+    return passed
+
+
+def _posted_repo(walk, cmd, gh, ctx):
+    """The repository gh posts to when no URL names it: --repo, GH_REPO in front of gh, GH_REPO set earlier in the command (None when that value cannot be read), the environment, the checkout."""
+    earlier = {w.partition("=")[2] for scan in walk.scans for raw in scan.commands if _base((_command_words(raw) or ["export"])[0]) in ("export", "declare", "typeset", "readonly")
+               for w in raw if w.startswith("GH_REPO=")}
+    if not earlier or gh.argv.value("repo") or any(a.startswith("GH_REPO=") for a in cmd.assigns):
+        return _merge_repo(gh, cmd, ctx)
+    found = re.fullmatch(r"(?:https?://)?(?:github[.]com/)?([\w.-]+/[\w.-]+?)(?:[.]git)?/?", earlier.pop(), re.I) if len(earlier) == 1 else None
+    return found and found[1]
+
+
 def _comment_refusal(gh, repo):
     if (gh.group, gh.verb) == ("pr", "comment") and not gh.argv.has("edit-last"):  # pr-thread-reply posts new text only
         return PR_COMMENT % (repo, repo)
@@ -1687,7 +1713,7 @@ def public_comment_rule(walk, ctx):
             continue  # an approval, a reaction or an edit in an editor carries no text here
         link = re.match(r"https?://[^/]+/([^/\s]+/[^/\s]+)/(?:pull|issues)/\d+", gh.operands[0]) if gh.operands else None
 {{- if eq .profile "personal" }}
-        repo = (link.group(1) if link else None) or _merge_repo(gh, cmd, ctx)  # a URL names the repository gh posts to, then --repo, then GH_REPO, then the checkout
+        repo = (link.group(1) if link else None) or _posted_repo(walk, cmd, gh, ctx)  # a URL names the repository gh posts to, whatever the checkout is
 {{- else }}
         repo = (link.group(1) if link else None) or gh.argv.value("repo") or _repo_of((ctx.origin_of or origin_of)(cmd.cwd or ctx.cwd))  # a URL names the repository gh posts to, whatever the checkout is
 {{- end }}
