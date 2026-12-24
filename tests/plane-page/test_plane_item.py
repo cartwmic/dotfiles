@@ -29,7 +29,9 @@ LOG_PROBE = ROOT / "dot_local/share/agent-harness/bin/executable_log-probe"
 KEY = "plane_api_NOT_A_REAL_KEY"
 PROJECT = "11111111-2222-3333-4444-555555555555"
 BASE = "/api/v1/workspaces/personal/projects/"
-STATES = [{"id": "s-todo", "name": "Todo", "group": "unstarted"}, {"id": "s-prog", "name": "In Progress", "group": "started"}, {"id": "s-done", "name": "Done", "group": "completed"}]
+STATES = [{"id": "s-todo", "name": "Todo", "group": "unstarted"}, {"id": "s-prog", "name": "In Progress", "group": "started"}, {"id": "s-done", "name": "Done", "group": "completed"},
+          {"id": "s-gone", "name": "Cancelled", "group": "cancelled"}]
+HAS = ("--owner-has", "Refunds by text work: a text got the money back.")
 
 
 def items(count, state="s-todo"):
@@ -64,6 +66,11 @@ class FakePlane(BaseHTTPRequestHandler):
             start = int((query.get("cursor") or ["0"])[0])
             more = start + size < len(everyone)
             return self.reply(200, {"results": everyone[start:start + size], "next_cursor": str(start + size), "next_page_results": more})
+        if parsed.path == BASE + PROJECT + "/issues/" and method == "POST":
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
+            new = len(state["items"]) + 1
+            state["items"].append({"id": "item-%d" % new, "sequence_id": new, "state": "s-todo", **body})
+            return self.reply(201, state["items"][-1])
         if parsed.path.startswith(BASE + PROJECT + "/issues/") and parsed.path.endswith("/comments/"):
             item_id = parsed.path[len(BASE + PROJECT + "/issues/"):].split("/")[0]
             mine = state["comments"].setdefault(item_id, [])
@@ -128,7 +135,7 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual(self.state["items"][0]["state"], "s-todo", "no other item is touched")
 
     def test_project_and_state_names_ignore_case(self):
-        r = self.run_script("transition", "work-1", "--state", "done")
+        r = self.run_script("transition", "work-1", "--state", "done", *HAS)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.state["patches"], [("item-1", {"state": "s-done"})])
 
@@ -141,7 +148,7 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual(self.rows()[-1]["outcome"], "unchanged")
 
     def test_unknown_state_project_and_item_fail_and_say_what_exists(self):
-        cases = (("WORK-1", "Blocked", "Todo, In Progress, Done"), ("NOPE-1", "Done", "WORK, OTH"), ("WORK-99", "Done", "no item with sequence number 99"))
+        cases = (("WORK-1", "Blocked", "Todo, In Progress, Done, Cancelled"), ("NOPE-1", "Done", "WORK, OTH"), ("WORK-99", "Done", "no item with sequence number 99"))
         for item, state, expected in cases:
             with self.subTest(item=item, state=state):
                 r = self.run_script("transition", item, "--state", state)
@@ -183,7 +190,7 @@ class PlaneItemTests(unittest.TestCase):
         helper.write_text('#!/bin/sh\n[ "$1" = "op://developer/Plane API token/credential" ] || exit 9\nprintf "%s\\n" "' + KEY + '"\n')
         helper.chmod(0o755)
         env = {k: v for k, v in self.env().items() if k != "PLANE_API_KEY"}
-        ok = inproc.run(SCRIPT, "transition", "WORK-1", "--state", "Done", timeout=60, env=dict(env, PLANE_ITEM_OP_HELPER=str(helper)))
+        ok = inproc.run(SCRIPT, "transition", "WORK-1", "--state", "In Progress", timeout=60, env=dict(env, PLANE_ITEM_OP_HELPER=str(helper)))
         self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
         helper.write_text("#!/bin/sh\nexit 1\n")
         bad = inproc.run(SCRIPT, "transition", "WORK-2", "--state", "Done", timeout=60, env=dict(env, PLANE_ITEM_OP_HELPER=str(helper)))
@@ -191,7 +198,7 @@ class PlaneItemTests(unittest.TestCase):
         self.assertIn("1Password", bad.stderr)
 
     def test_log_rows_name_the_action_and_outcome(self):
-        self.run_script("transition", "WORK-3", "--state", "Done")
+        self.run_script("transition", "WORK-3", "--state", "Done", *HAS)
         self.run_script("transition", "WORK-3", "--state", "Nope")
         moved, failed = self.rows()
         self.assertEqual((moved["command"], moved["item"], moved["state"], moved["outcome"]), ("transition", "WORK-3", "Done", "moved"))
@@ -283,18 +290,132 @@ class PlaneItemTests(unittest.TestCase):
             with self.subTest(name=name, group=group):
                 self.state["patches"].clear()
                 self.state["items"][0]["state"] = "s-other"
-                r = self.run_script("transition", "WORK-1", "--state", name, "--group", group)
+                r = self.run_script("transition", "WORK-1", "--state", name, "--group", group, *(HAS if want == "s-done" else ()))
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                 self.assertEqual(self.state["patches"], [("item-1", {"state": want})], "an exact name wins over the group")
-        r = self.run_script("transition", "WORK-1", "--state", "Nowhere", "--group", "cancelled")
+        r = self.run_script("transition", "WORK-1", "--state", "Nowhere", "--group", "backlog")
         self.assertEqual(r.returncode, 1, "no state of that name and none in the group")
         r = self.run_script("transition", "WORK-1", "--state", "Nowhere")
         self.assertEqual(r.returncode, 1, "without --group an unknown name still fails")
 
+    def add(self, *more, project="WORK"):
+        return self.run_script("add", project, "--title", "Refunds by text", "--words", "let me text <you> for a refund", "--said", "in the chat, 24 December",
+                               "--finished-when", "a text gets the money back", "--who", "the refund lead", *more)
+
+    def test_add_puts_a_request_on_the_board_that_starts_with_the_owners_words_under_its_goal(self):
+        r = self.add("--parent", "WORK-2", "--state", "In Progress", "--priority", "high")
+        self.assertEqual((r.returncode, r.stdout), (0, "WORK-6 added\n"), r.stdout + r.stderr)
+        new = self.state["items"][-1]
+        self.assertEqual((new["name"], new["parent"], new["state"], new["priority"]), ("Refunds by text", "item-2", "s-prog", "high"))
+        self.assertEqual(new["description_html"], "<p>let me text &lt;you&gt; for a refund</p><p>Said: in the chat, 24 December</p>"
+                                                  "<p>Finished when: a text gets the money back</p><p>Who does it: the refund lead</p>")
+        self.assertEqual((self.rows()[-1]["item"], self.rows()[-1]["outcome"]), ("WORK-6", "added"))
+        self.assertNotIn("refund", self.log.read_text(), "the log never holds an item's text")
+        child = json.loads(self.run_script("show", "WORK-6").stdout)
+        self.assertEqual(child["parent"], {"key": "WORK-2", "title": "secret item title 2", "state": "Todo", "group": "unstarted"})
+        goal = json.loads(self.run_script("show", "WORK-2").stdout)
+        self.assertEqual((goal["parent"], goal["children"]), (None, [{"key": "WORK-6", "title": "Refunds by text", "state": "In Progress", "group": "started"}]))
+
+    def test_add_without_options_sends_only_the_title_and_the_text_and_a_bad_request_writes_nothing(self):
+        self.assertEqual(self.add().returncode, 0)
+        self.assertEqual({"parent", "priority"} & set(self.state["items"][-1]), set())
+        self.assertEqual(self.add(project="WORK-1").returncode, 2)
+        self.assertEqual(self.add("--parent", "OTH-1").returncode, 2, "a goal in another project")
+        self.assertEqual(self.add("--parent", "WORK-99").returncode, 1)
+        self.assertEqual(self.add("--words", " ").returncode, 2, "no words of the owner")
+        self.assertEqual(self.add("--state", "Done").returncode, 2, "a new item is not finished")
+        self.assertEqual(len(self.state["items"]), 6)
+
+    def refused(self, *args, says):
+        self.state["patches"].clear()
+        r = self.run_script("transition", "WORK-1", "--state", *args)
+        self.assertEqual((r.returncode, self.state["patches"], self.state["comments"]), (1, [], {}), r.stdout + r.stderr)
+        for text in says:
+            self.assertIn(text, r.stderr)
+        self.assertNotIn("secret item title", self.log.read_text())
+
+    def test_done_is_refused_while_a_part_is_open_and_the_part_is_named(self):
+        parts = self.state["items"]
+        for n, state in ((1, "s-prog"), (2, "s-done"), (4, "s-gone")):
+            parts[n].update(parent="item-1", state=state)
+        self.refused("Done", *HAS, says=["WORK-2", "secret item title 2", "In Progress"])
+        self.refused("Finished", "--group", "completed", *HAS, says=["WORK-2"])
+        self.assertEqual(self.run_script("transition", "WORK-1", "--state", "Cancelled").returncode, 0, "Cancelled stays free")
+        parts[1]["state"] = "s-gone"
+        self.assertEqual(self.run_script("transition", "WORK-1", "--state", "Done", *HAS).returncode, 0)
+
+    def test_done_is_refused_without_what_the_owner_now_has_and_the_text_becomes_a_comment(self):
+        self.refused("Done", says=["--owner-has"])
+        self.refused("Done", "--owner-has", " ", says=["--owner-has"])
+        r = self.run_script("transition", "WORK-1", "--state", "Done", *HAS)
+        self.assertEqual((r.returncode, self.state["patches"]), (0, [("item-1", {"state": "s-done"})]), r.stderr)
+        self.assertEqual([c["comment_html"] for c in self.state["comments"]["item-1"]], ["<p>What the owner now has, checked against their words: %s</p>" % HAS[1]])
+        self.assertEqual(self.run_script("transition", "WORK-2", "--state", "In Progress", *HAS).returncode, 2, "the text belongs to Done only")
+
+    def records(self, closed=(), **requests):
+        """What `change intent`, the owner's card, `land` and `change closeout` leave: each request with its item and the answer on its card ("" when it is still open, None without a card), and
+        for a request that was sent to be merged how that went."""
+        state = Path(self.tmp.name) / "state"
+        intents = state / "coordinator/intents"
+        intents.mkdir(parents=True, exist_ok=True)
+        rows = []
+        landed = []
+        for number, (request, (item, choice, *merge)) in enumerate(requests.items()):
+            (intents / (request + ".json")).write_text(json.dumps({"repo": "owner/app", "plane": "Plane: " + item}))
+            if merge:
+                run = {"action": "land", "stage": "merge", "run": "land-%d" % number, "repo": "owner/app"}
+                pin = {"pr": number, "head": "c%d" % number, "plane": item}
+                landed += [{**run, "outcome": "sending", "pins": [pin, {"pr": 99, "head": "c99", "plane": "none"}]}, {**run, "step": "merge", "outcome": merge[0]}]
+                review = state / ("coordinator/reviews/owner-app-%d" % number)
+                review.mkdir(parents=True, exist_ok=True)
+                (review / "1.json").write_text("".join(json.dumps({"type": "round", "head": head, "intent": intent}) + "\n" for head, intent in (("old", "replaced"), (pin["head"], request))))
+            if choice is None:
+                continue
+            rows.append({"workflow": "decision", "stage": "decision", "key": "land-intent-" + request, "outcome": "answered" if choice else "opened", **({"choice": choice} if choice else {})})
+        for name, lines in (("agent-ops/workflows.jsonl", rows), ("coordinator/actions.jsonl", landed), ("agent-harness/agent-reports.jsonl", [{"run": request, "stage": "closeout"} for request in closed])):
+            (state / name).parent.mkdir(parents=True, exist_ok=True)
+            (state / name).write_text("half a li\n" + "".join(json.dumps(line) + "\n" for line in lines))
+        return {"XDG_STATE_HOME": str(state)}
+
+    def test_done_is_refused_while_an_approved_request_has_no_final_report(self):
+        requests = {"built": ("WORK-1", "approve"), "unbuilt": ("WORK-1", "approve"), "declined": ("WORK-1", "reject"), "waiting": ("WORK-1", ""), "elsewhere": ("WORK-3", "approve")}
+        env = self.records(closed=["built"], **requests)
+        r = self.run_script("transition", "WORK-1", "--state", "Done", *HAS, **env)
+        self.assertEqual((r.returncode, self.state["patches"]), (1, []), r.stdout + r.stderr)
+        for text in ("change closeout", "intents/unbuilt.json", "replaced"):
+            self.assertIn(text, r.stderr)
+        for other in ("built.json", "declined", "waiting", "elsewhere"):
+            self.assertNotIn("/" + other, r.stderr)
+        self.assertIn("unbuilt", self.rows()[-1]["error"], "the log names the request")
+        self.assertEqual(self.run_script("transition", "WORK-2", "--state", "Done", *HAS, **env).returncode, 0, "another item is not held")
+        env = self.records(closed=["built", "unbuilt"], **requests)
+        self.assertEqual(self.run_script("transition", "WORK-1", "--state", "Done", *HAS, **env).returncode, 0)
+
+    def test_done_is_refused_while_a_merged_request_without_a_card_has_no_final_report(self):
+        """Work of the personal bar needs a stored request and no card of the owner, so only the merge says that it went through."""
+        requests = {"nocard": ("WORK-1", None, "ok"), "both": ("WORK-1", "approve", "ok"), "notmerged": ("WORK-1", None, "refused"), "elsewhere": ("WORK-3", None, "ok")}
+        env = self.records(**requests)
+        r = self.run_script("transition", "WORK-1", "--state", "Done", *HAS, **env)
+        self.assertEqual((r.returncode, self.state["patches"]), (1, []), r.stdout + r.stderr)
+        self.assertEqual([r.stderr.count("intents/%s.json" % name) for name in ("nocard", "both", "notmerged", "elsewhere", "replaced")], [1, 1, 0, 0, 0], r.stderr)
+        env = self.records(closed=["nocard", "both"], **requests)
+        self.assertEqual(self.run_script("transition", "WORK-1", "--state", "Done", *HAS, **env).returncode, 0)
+
+    def test_done_is_refused_while_a_part_of_a_finished_part_is_open(self):
+        for n, parent, state in ((1, 1, "s-done"), (2, 2, "s-gone"), (3, 3, "s-prog")):
+            self.state["items"][n].update(parent="item-%d" % parent, state=state)
+        self.refused("Done", *HAS, says=["WORK-4", "secret item title 4"])
+        self.assertEqual([c["key"] for c in json.loads(self.run_script("show", "WORK-1").stdout)["children"]], ["WORK-2"], "show names the direct children")
+        self.state["items"][3]["state"] = "s-done"
+        self.state["items"][0]["parent"] = "item-4"  # a loop in Plane must end
+        self.state["requests"].clear()
+        self.assertEqual(self.run_script("transition", "WORK-1", "--state", "Done", *HAS).returncode, 0)
+        self.assertEqual(len([path for _, path in self.state["requests"] if path.endswith("/states/")]), 1, "the states are read once")
+
     def test_the_record_survives_the_terminal_per_log_probe(self):
         env = {k: v for k, v in self.env().items() if k != "PLANE_ITEM_LOG"}
         done = subprocess.run([sys.executable, str(LOG_PROBE), "--expect", '"script": "plane-item".*"outcome": "moved"', "--env", "PLANE_BASE_URL=" + env["PLANE_BASE_URL"],
-                               "--env", "PLANE_API_KEY=" + KEY, "--", sys.executable, "-I", str(SCRIPT), "transition", "WORK-4", "--state", "Done"],
+                               "--env", "PLANE_API_KEY=" + KEY, "--", sys.executable, "-I", str(SCRIPT), "transition", "WORK-4", "--state", "In Progress"],
                               capture_output=True, text=True, timeout=120, env=dict(env, XDG_STATE_HOME=str(Path(self.tmp.name) / "probe-state")))
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertIn("PASS", done.stdout)

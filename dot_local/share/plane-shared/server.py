@@ -1,4 +1,4 @@
-"""The one shared copy of the Plane tools: the official Plane MCP program (plane-mcp-server), served on the socket systemd hands over (docs/plane-shared.md).
+"""The one shared copy of the Plane tools: the official Plane MCP program (plane-mcp-server) with our rule for Done (../plane-mcp/done_rule.py), served on the socket systemd hands over (docs/plane-shared.md).
 
 `server.py` serves. `server.py stopped` is the service's ExecStopPost and only writes the log line of a stop or a failed start.
 Log: one JSON line per start, failed start, stop and refused caller in ~/.local/state/agent-harness/plane-shared.jsonl. Never what was sent, never the key.
@@ -126,7 +126,8 @@ def serve():
         sys.exit("Plane refused the key")
     import anyio.to_thread
     import uvicorn
-    from plane_mcp.server import get_stdio_mcp
+    sys.path.append(str(Path(__file__).resolve().parents[1] / "plane-mcp"))
+    from done_rule import plane_tools
 
     class Server(uvicorn.Server):
         async def startup(self, sockets=None):
@@ -139,7 +140,7 @@ def serve():
 
     async def run():
         listener = socket.socket(fileno=3)  # systemd's first socket
-        app = Guard(get_stdio_mcp().http_app(stateless_http=True), listener.getsockname()[1])
+        app = Guard(plane_tools().http_app(stateless_http=True), listener.getsockname()[1])
         await Server(web_server(app)).serve(sockets=[listener])
 
     asyncio.run(run())

@@ -292,7 +292,8 @@ class ChangeCloseout(unittest.TestCase):
         self.save(self.form(), out)
         report = self.change("closeout")
         self.assertIn("Read the reply\n  Test named, not run: test_refund.py::test_date\n  Found at line 2: def test_date(): ...", report)
-        self.assertEqual(report.splitlines()[-1], "Not done: 0. Tests named, not run: 2")
+        self.assertEqual(report.splitlines()[-2:], ["Not done: 0. Tests named, not run: 2",
+            "When the owner has everything they asked for, finish the item: plane-item transition AGENT-1 --state Done --group completed --owner-has '<what the owner now has, checked against their words>'"])
         self.assertEqual(self.rows("coordinator/actions.jsonl")[-1]["not_run"], 2)
 
     def test_a_closeout_that_logs_nothing_stays_open(self):
