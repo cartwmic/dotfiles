@@ -1,4 +1,7 @@
+{{- /* Empty while the agent host does not follow this computer: chezmoi deletes a file that renders empty. */ -}}
+{{- if eq (printf "%v" .agentHostSync.follow) "true" -}}
 # Codex on the agent host only (.chezmoiignore; docs/container-mode.md). A desktop has it from its system's mise file, with these options; antigravity.toml says why a plain "latest" would not move.
 # Its own file, so that the stewards' pods keep the lean set of container.toml. Script 96 installs it, and the agent host starts without it too.
 [tools]
 codex = { version = "latest", auto_update = "4h", minimum_release_age = "0s" }
+{{ end -}}

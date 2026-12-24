@@ -6,6 +6,7 @@ pages the earlier fixes wrongly failed.
 Run: python3 tests/running-a-design-trial/test_check_design.py
 """
 import support  # first: keeps the run out of the real logs
+import itertools
 import unittest
 
 from test_shoot import setup
@@ -240,8 +241,11 @@ class CheckDesignTest(unittest.TestCase):
         for n, (name, body) in enumerate(VALID_WHEN_RUN.items()):
             valid[name] = folder / f"valid-{n}.html"
             valid[name].write_text(page(body), encoding="utf-8")
-        r = support.run("check_design.py", *loads.values(), *valid.values(), "--idle-ms", "150", env=real)
-        lines = {line.split()[1]: line for line in r.stdout.splitlines() if line.startswith(("PASS", "FAIL", "UNCHECKED"))}
+        # Seven pages a call: each call has its own limit, and all of them in one call came close to it.
+        lines = {}
+        for pages in itertools.batched([*loads.values(), *valid.values()], 7):
+            r = support.run("check_design.py", *pages, "--idle-ms", "150", env=real)
+            lines |= {line.split()[1]: line for line in r.stdout.splitlines() if line.startswith(("PASS", "FAIL", "UNCHECKED"))}
         for name, path in loads.items():
             with self.subTest(f"fails: {name}"):
                 self.assertTrue(lines[str(path)].startswith("FAIL"), lines[str(path)])

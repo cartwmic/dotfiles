@@ -805,7 +805,7 @@ not have finished (and may be half of a change). Builders and leads call it; not
   through chezmoi so its run is recorded). It stops, applying nothing, when anything else is pending that you did not name, and lists it. `--whole-commit` (or no paths)
   takes everything pending, by `dotfiles-update --no-pull`, which holds back a path edited on the machine and says so. `--leave-pending PATH` (repeatable) names a path
   that a later run applies, so it does not stop this one; it works with `--whole-commit` too.
-- After a run that ended well, the agent host is made to take the same commit, in the background and from one computer only ([agent-host-sync](./docs/agent-host-sync.md); switched off for now).
+- After a run that ended well, the agent host is made to take the same commit, in the background and from one computer only ([agent-host-sync](./docs/agent-host-sync.md)).
 - A change that is already on the machine is "nothing to do" and exit 0, and the line names the tested commit and the run that tested it (the log has both).
 - It shows `chezmoi diff`, applies, then exits 1 unless nothing it applied is still pending.
 - A change to a workflow file (`~/.t3/workflows/*.ts`, from `dot_t3/workflows/` in the source) is refused while a `change`, `merge-gate` or `vouch` run is open on the host

@@ -11,14 +11,18 @@ args = sys.argv[1:]
 
 
 def hold():
-    """Never answer, unless the test names this stop in "go": T3 was killed while this command ran."""
+    """Never answer before the test is over, unless it names this stop in "go": T3 was killed while this command ran."""
     stop = json.loads(Path("cut").read_text())["id"]
     Path("cut").rename("held")
     parent = os.getppid()
     while not Path("go-" + stop).exists() and os.getppid() == parent:
+        if Path("over").exists():
+            sys.exit(1)
         time.sleep(0.02)
 
 
+if Path("over").exists():  # The test ended, and nothing answers any more.
+    sys.exit(1)
 with open("calls", "a") as out:
     print(json.dumps(args), file=out)
 if Path(sys.argv[0]).name in ("gh", "t3") and Path("cut").exists():
