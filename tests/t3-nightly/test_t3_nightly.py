@@ -247,6 +247,10 @@ class Checks(Case):
         for replicas in ([replica("here")], [replica(failedAt="y")], [replica(healthyAt="")], []):
             self.assertEqual(self.job.reason([], volumes, replicas, "here", "inactive"), "no whole copy on another machine: chats")
         self.assertIn("no whole copy", self.job.reason([], [], [], "here", "inactive"))   # a list without volumes is no yes
+        stopped, unused = {"status": {"currentState": "stopped"}}, [{"metadata": {"name": "v1"}, "status": {"state": "detached"}}]   # an app that is switched off
+        self.assertIsNone(self.job.reason([], unused, [{**replica(), **stopped}], "here", "inactive"))
+        for copies, of in (([{**replica(failedAt="y"), **stopped}], unused), ([{**replica("here"), **stopped}], unused), ([{**replica(), **stopped}], volumes)):
+            self.assertIn("no whole copy", self.job.reason([], of, copies, "here", "inactive"))
         self.assertIsNone(self.job.reason([], volumes, [replica()], "here", "failed"))
         for jobs, backup in ((busy, "inactive"), ([], "activating"), ([], "active"), ([], "deactivating"), ([], "")):   # no word from systemd is no yes
             self.assertEqual(self.job.reason(jobs, volumes, [replica()], "here", backup), "a backup runs")
