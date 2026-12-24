@@ -2803,7 +2803,8 @@ class Job:
                 prof = parse_profile(f.read())
             self.rec["profile"] = path
             if STANDARD and not (prof["image"] or o.image) and prof["cluster"] == "homelab":   # a file that names no image changes only what it sets
-                prof.update({k: v for k, v in STANDARD.items() if prof[k] is None and not (k == "files_in_memory" and prof["files_on_disk"])})
+                standard = {**STANDARD, "cpu": 2} if prof["services"] else STANDARD   # a Docker job books as much as before a normal one went to 1
+                prof.update({k: v for k, v in standard.items() if prof[k] is None and not (k == "files_in_memory" and prof["files_on_disk"])})
                 self.rec["standard"] = True
         elif o.profile:
             raise Unavailable("profile %s not found" % path)
