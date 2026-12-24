@@ -611,12 +611,13 @@ TOOLS = {
 # Names in our matchers for a tool the harness does not have (any more).
 NO_TOOL = {"claude": {"MultiEdit"}, "cursor": {"Edit"}}
 # What a harness lacks today, and why. An entry for something it has fails too, so the list cannot go stale.
-# "Open" is a gap that can be closed. Anything else is a gap we accept.
+# "Open" is a gap that can be closed. Anything else is a gap we accept. An entry goes when the check is shown the tool AND its script judges it:
+# this file sees only the first.
 NO_JOBS = "Read-only jobs never start here: the job starter takes only Claude Code and Antigravity for them."
 SEARCH = "Open, small. Its own search tool is not shown to the check, so a search over the whole home folder can slow the computer."
 LACKS = {
     "claude": {
-        "shartifact-vouch/Monitor": "Open, small. The Monitor tool also runs commands, and only the Bash tool is shown to the page check.",
+        "shartifact-vouch/Monitor": "Open, small. The Monitor tool also runs commands, and the page check is shown only the Bash tool. Its script skips Monitor too, so both need the change.",
     },
     "codex": {
         "protected-files/apply_patch": "Open, the first to close. Its edit tool can change the files of our checks; only its shell commands are looked at.",
@@ -650,6 +651,7 @@ NOT_GUARDS = {
     "coordinator-helper-gate": "the work computer's coordinator only",
     "axon-playbook": "the work computer's coordinator only",
     "playbook-context": "the same, in Claude Code",
+    "hook.ts": "the coordinator's own hooks, where its checkout is",
     "hindsight": "recalls memory by itself; elsewhere the agent calls the memory tools, as the instructions say",
     "openrouter-gate": "for a model service that only Pi uses",
     "claude-compat-guard": "for the way Pi reaches Claude models",
@@ -813,6 +815,9 @@ def alternatives(matcher):
     return set(text.split("|"))
 
 
+SHOWN = "it is shown {} here: name that tool in TOOLS, and its kind for this check in GUARDS"
+
+
 def unnamed(harness, event, group):
     """(name, what to do) for a hook of ours that no list here names: then nobody has said which harnesses need it, or for which tools."""
     for action, command, matcher in commands(harness, event, group):
@@ -823,8 +828,10 @@ def unnamed(harness, event, group):
                     for name in scripts - known if not {name, f"{action} {name}"} & set(NOT_GUARDS))
         tools = set().union(*(judged(guard, harness) for guard in guards))
         if tools and matcher not in (None, "", "*"):
-            yield from ((in_command(guards[0], command)[0], f"it is shown {name} here: name that tool in TOOLS, and its kind for this check in GUARDS")
-                        for name in alternatives(matcher) - NO_TOOL.get(harness, set()) if not any(re.fullmatch(name, tool) for tool in tools))
+            # A pattern may only stand for every server: one that fits a listed tool can also let in a tool that no list names.
+            every = tools & {TOOLS[harness]["server"][0]}
+            yield from ((in_command(guards[0], command)[0], SHOWN.format(name))
+                        for name in alternatives(matcher) - NO_TOOL.get(harness, set()) if not any(re.fullmatch(name, tool) for tool in (every if "*" in name else tools)))
 
 
 def check_wiring(home, profile, harness, script, scripts, guards, ask_codex=codex_trust):
@@ -896,6 +903,8 @@ def check_hooks(source, home, profile, variants, execute):
                           str(dest), "missing, changed or not executable")
         elif PI_EXTENSIONS in src.parents and src.parent.name in GUARDS:
             code = expected.decode()
+            for name in sorted(set(re.findall(r'"(mcp__[\w-]+?__\w+)"', code)) - set().union(*TOOLS["pi"].values())):
+                yield failure("guard", profile, "pi", src.parent.name, SHOWN.format(name))
             for guard in (src.parent.name, *(["protected-files"] if src.parent.name == "browse-only" else [])):
                 table["pi"] |= {guard} if isinstance(GUARDS[guard][2], str) else items(guard, [name for name in judged(guard, "pi") if name in code])
             if pi_switched_off(home, home / dest):

@@ -161,6 +161,8 @@ class Core(unittest.TestCase):
             ("claude", "PreToolUse", "Bash|Write", ours(vouch), set()),
             ("claude", "PreToolUse", "Bash|Read", ours(vouch), {vouch}),                                          # a tool of another kind
             ("claude", "PreToolUse", "Bash|mcp__shartifacts__deploy_app", ours(vouch), {vouch}),                  # a tool in no list
+            ("claude", "PreToolUse", "Bash|mcp__shartifacts__.*", ours(vouch), {vouch}),                          # a pattern can let in more than the list
+            ("claude", "PreToolUse", "Bash", 'COORDINATOR_STATE_DIR="/s" node "/c/src/t3-hook/hook.ts" pre', set()),   # the coordinator's own
             ("cursor", "preToolUse", "^(Shell|MCP:(page|deploy_app)|CallDynamicTool)$", ours("vouch_adapter.py"), {"vouch_adapter.py"}),
             ("claude", "PreToolUse", "Bash|Monitor|Write|Edit|MultiEdit|NotebookEdit|Read|mcp__.*", ours("browse_only_hook.py"), set()),
             ("claude", "PreToolUse", "*", ours("caller_limits.py"), set()),
@@ -1071,10 +1073,12 @@ class Installation(unittest.TestCase):
         extension = source / hp.PI_EXTENSIONS / "new-extension"
         extension.mkdir()
         (extension / "index.ts").write_text("")
+        vouch = source / hp.PI_EXTENSIONS / "shartifact-vouch/index.ts"
+        vouch.write_text(vouch.read_text() + 'const more = "mcp__shartifacts__deploy_app";\n')
         fixture = self.scratch_home(source=source)
         fixture.install("skills")
         found = {(f["harness"], f["item"]) for f in self.check_live(fixture, 1)["failures"] if f["kind"] == "guard"}
-        self.assertEqual(found, {("gemini", "new_check.py"), ("gemini", "refuse-pattern-kill/run_command"), ("pi", "new-extension")})
+        self.assertEqual(found, {("gemini", "new_check.py"), ("gemini", "refuse-pattern-kill/run_command"), ("pi", "new-extension"), ("pi", "shartifact-vouch")})
 
     def test_a_skill_header_that_pi_cannot_read_fails(self):
         source = self.private_source("skill-header")
