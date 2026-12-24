@@ -23,7 +23,7 @@ import re
 
 MINIMUM = (
     ".claude/settings.json", ".claude/settings.local.json",
-    ".codex/hooks.json", ".codex/config.toml",
+    ".codex/hooks.json", ".codex/config.toml", ".config/codex-system/",
     ".cursor/hooks.json", ".cursor/hooks/*_guard.py",
     ".gemini/config/hooks.json", ".t3/userdata/providers/antigravity/*/config/hooks.json",
     ".pi/agent/settings.json", ".pi/agent/extensions/browse-only/",
@@ -166,6 +166,8 @@ class CheckFiles:
             elif part and part != ".":
                 out.append(part)
         top = [part for part in self.home.split("/") if part]
+        if out[:2] == ["etc", "codex"]:  # on the agent host a link to this folder
+            out[:2] = [*top, ".config", "codex-system"]
         if out[:len(top)] == top:
             return [part.lower() for part in out[len(top):]]
         return [] if out == top[:len(out)] else None
