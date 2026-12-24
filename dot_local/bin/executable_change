@@ -190,7 +190,7 @@ function review() {
 async function settle() {
   const repo = here();
   const { loadSeatModels } = require(root + "/seats/load-seat-models.ts");
-  const { addMark, markQuestion, needsAnswer, noted, openReasons } = require(root + "/change/review.ts");
+  const { addMark, markQuestion, needsAnswer, noted, openReasons, refusedBefore } = require(root + "/change/review.ts");
   const { landIo, readRecord } = require(root + "/workflow_clients/land-io.ts");
   // Load before anything is saved, so a refusal in the log always means nothing changed.
   const { reviewers } = loadSeatModels();
@@ -202,10 +202,12 @@ async function settle() {
     if (extra.length || (owner && mark === "fixed")) throw Error('Use change settle <pr> <finding-id> fixed|declined|follow-up ["reason"] [--owner]');
     const given = { mark, reason, at: new Date().toISOString(), card: owner ? "asking" : "" };
     const checked = current => { addMark(current, id, given); return { type: "mark", id, mark: given }; };
-    const { addUnlessHeld } = landIo({ repo, projectPath: process.cwd() });
+    const { addUnlessHeld, evidence } = landIo({ repo, projectPath: process.cwd() });
     // Check the mark, and that no run has the PR, before a card opens for it.
     await addUnlessHeld(record.pr, current => checked(current) && null);
     if (owner) {
+      const again = (await refusedBefore(record, key => evidence("answer", key))).find(item => item.id === id);
+      if (again) throw Error(id + " is " + again.before + " again, and the owner said no to this fault. Fix it");
       const ask = markQuestion(record, id, given);
       // The answer goes to the thread that asked. Without one the Coordinator gets it.
       given.card = workflow("decision", ask.key, { ...ask, ...(thread ? { replyThreadId: thread } : {}) });
