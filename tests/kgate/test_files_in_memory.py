@@ -226,6 +226,7 @@ class Jobs(unittest.TestCase):
             self.assertEqual((rec["files_in_memory"], rec["files_on_disk"], rec["scratch_tmpfs"]), (K.standard_files(4), None, None), old)
             names = {m["name"] for m in self.pod()["volumeMounts"]}
             self.assertEqual((names & {"files", "scratch", "tmp"}), {"files"}, old)
+            self.assertEqual(self.pod()["resources"]["requests"]["ephemeral-storage"], "1Gi", old)
             self.assertIn("files: %s in memory\n" % K.standard_files(4), done.stdout)
 
     def test_the_standard_size_is_3gi_for_each_slot_the_job_books(self):
@@ -303,6 +304,7 @@ class Jobs(unittest.TestCase):
         self.assertEqual((rec["files_in_memory"], rec["files_peak_bytes"], rec["files_full"]), (None, None, None))
         self.assertNotIn("files_in_memory", self.job_file(rec))
         self.assertNotIn("files", [m["name"] for m in self.pod()["volumeMounts"]])
+        self.assertEqual(self.pod()["resources"]["requests"]["ephemeral-storage"], "4Gi")   # with the files in memory it books 1Gi
 
     def test_the_bytes_written_to_disk_are_recorded_with_no_key_set_and_null_without_the_file(self):
         _, rec = self.run_job("--", "true")
