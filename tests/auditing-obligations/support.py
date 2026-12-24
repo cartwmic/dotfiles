@@ -5,7 +5,6 @@ Everything here is made up: the session record, the register and the inputs hold
 import atexit
 import json
 import os
-import re
 import shutil
 import stat
 import subprocess
@@ -15,6 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
 import inproc  # noqa: E402
+import personal_copy  # noqa: E402
 
 SCRATCH = tempfile.mkdtemp(prefix="audit-skill-test-")
 STATE = os.path.join(SCRATCH, "state")
@@ -25,14 +25,9 @@ sys.dont_write_bytecode = True
 atexit.register(shutil.rmtree, SCRATCH, True)
 
 SKILL = Path(__file__).resolve().parents[2] / "dot_local/share/agent-harness/canonical/skills/auditing-obligations"
-# The scripts under the names they are installed with. standing.py is a template, and these are its personal copy: its only markers are
-# `{{ if eq .profile "personal" }}`, `{{ else }}` and `{{ end }}`, never one inside another.
+# The personal copy of the scripts, under the names they are installed with.
 SCRIPTS = Path(shutil.copytree(SKILL / "scripts", os.path.join(SCRATCH, SKILL.name, "scripts"), ignore=shutil.ignore_patterns("__pycache__")))
-for _path in SCRIPTS.glob("*.tmpl"):
-    _text = re.sub(r'\{\{ if eq \.profile "personal" \}\}(.*?)(?:\{\{ else \}\}.*?)?\{\{ end \}\}', r"\1", _path.read_text(), flags=re.S)
-    _path.with_suffix("").write_text(_text)
-    shutil.copymode(_path, _path.with_suffix(""))
-    _path.unlink()
+personal_copy.render(SCRIPTS)
 
 
 def source(name):
