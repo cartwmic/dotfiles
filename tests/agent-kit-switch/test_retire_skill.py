@@ -1,4 +1,4 @@
-"""Run script 64 removes the Rust `lean-change` kit wrapper and mise's shim where the agent kit is enabled, and nothing else; it records one JSON line when it removed something.
+"""Run script 64 removes the Rust `lean-change` kit wrapper, mise's shim and the Loop Engine importer where the agent kit is enabled, and nothing else; it records one JSON line when it removed something.
 
 The skill folder and its links are not script 64's job (.chezmoiremove and apply_harness_config.sh do them), so it must leave them alone.
 The real script runs in a throwaway HOME.
@@ -16,6 +16,7 @@ SCRIPT = Path(__file__).resolve().parents[2] / "run_once_after_64_retire_rust_le
 SKILL = ".local/share/agent-harness/canonical/skills/using-lean-change-provider"
 WRAPPER = ".local/share/agent-kit/bin/lean-change"
 SHIM = ".local/share/mise/shims/lean-change"
+IMPORTER = ".local/user_scripts/import_release_skills.py"
 OTHER_BIN = ".local/share/agent-kit/bin/change"
 OTHER_SKILL = ".local/share/agent-harness/canonical/skills/reviewing-prs"
 RECORD = ".local/state/agent-harness/retire-rust-lean-change.jsonl"
@@ -26,7 +27,7 @@ class RetireRustLeanChange(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.home = Path(tmp.name)
-        for rel in (WRAPPER, SHIM):
+        for rel in (WRAPPER, SHIM, IMPORTER):
             (self.home / rel).parent.mkdir(parents=True, exist_ok=True)
             (self.home / rel).write_text("old")
         (self.home / OTHER_BIN).write_text("kept")
@@ -38,17 +39,17 @@ class RetireRustLeanChange(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         return done.stdout
 
-    def test_removes_the_wrapper_and_the_shim_and_keeps_the_change_command(self):
+    def test_removes_the_wrapper_the_shim_and_the_importer_and_keeps_the_change_command(self):
         out = self.run_script()
-        for rel in (WRAPPER, SHIM):
+        for rel in (WRAPPER, SHIM, IMPORTER):
             self.assertFalse((self.home / rel).exists(), rel)
         self.assertEqual((self.home / OTHER_BIN).read_text(), "kept")
         self.assertEqual((self.home / OTHER_SKILL / "SKILL.md").read_text(), "kept")
         record = json.loads((self.home / RECORD).read_text().splitlines()[-1])
-        self.assertEqual((record["event"], record["count"]), ("rust-lean-change-retired", 2))
+        self.assertEqual((record["event"], record["count"]), ("rust-lean-change-retired", 3))
         self.assertIn("removed", out)
 
-    def test_a_rerun_with_the_wrapper_and_shim_already_gone_exits_0_and_changes_nothing(self):
+    def test_a_rerun_with_all_three_already_gone_exits_0_and_changes_nothing(self):
         self.run_script()
         record = self.home / RECORD
         before = record.read_text()
@@ -57,8 +58,8 @@ class RetireRustLeanChange(unittest.TestCase):
         self.assertEqual(record.read_text(), before)
         self.assertEqual(sorted(str(p.relative_to(self.home)) for p in self.home.rglob("*")), tree)
 
-    def test_a_machine_that_never_had_either_does_nothing_and_writes_no_record(self):
-        for rel in (WRAPPER, SHIM):
+    def test_a_machine_that_never_had_any_does_nothing_and_writes_no_record(self):
+        for rel in (WRAPPER, SHIM, IMPORTER):
             (self.home / rel).unlink()
         self.assertEqual(self.run_script(), "")
         self.assertFalse((self.home / RECORD).exists())

@@ -1,4 +1,4 @@
-"""The agent-kit files retired on 2026-12-22 (docs/agent-kit-frozen.md) leave a personal machine, and only a personal machine.
+"""The agent-kit files retired on 2026-12-22 (docs/agent-kit-frozen.md) and the Loop Engine files retired on 2026-12-24 leave a personal machine, and only a personal machine.
 
 The real chezmoi applies this repository's `.chezmoiremove` to a throwaway home that holds the files an earlier apply put there. No script runs.
 
@@ -12,11 +12,13 @@ import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
-RETIRED = (".local/bin/workflows", ".config/workflows/workflows.toml", ".local/share/agent-kit/bin/workflows", ".local/user_scripts/agent_kit_bump.py")
+RETIRED = (".local/bin/workflows", ".config/workflows/workflows.toml", ".local/share/agent-kit/bin/workflows", ".local/user_scripts/agent_kit_bump.py",
+           ".config/mise/conf.d/agent-kit.toml", ".local/user_scripts/loop_engine_bump.py")
 # The catalog `workflows` wrote, the Pi database, and what the review log commands and `change` still use. The timer's unit is here because its load
-# script must stop the timer before the unit goes (tests/agent-events).
+# script must stop the timer before the unit goes (tests/agent-events). The Loop Engine database is here because the nightly backup reads it.
 KEPT = (".local/share/workflows/catalog.db", ".local/share/agent-traces/pi/events.sqlite", ".local/share/agent-kit/bin/change",
-        ".local/share/agent-kit/package.json", ".local/bin/agent-traces", ".local/user_scripts/loop_engine_bump.py",
+        ".local/share/agent-kit/package.json", ".local/bin/agent-traces", ".local/share/loop-engine/loop.db",
+        ".local/share/mise/installs/loop-engine/0.72.3/loop-engine",
         ".config/systemd/user/agent-events.timer")
 
 

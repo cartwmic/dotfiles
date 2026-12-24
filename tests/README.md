@@ -125,11 +125,10 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/lint-timing-waits/` | `scripts/lint-timing-waits`: finds waits in test code that depend on the clock. |
 | `tests/live/` | Manual live proofs (shell scripts) that need a real cluster, a work Mac or a deployed harness; not a test suite. |
 | `tests/log-probe/` | Black-box test for dot_local/share/agent-harness/bin/executable_log-probe. |
-| `tests/loop-engine-bump/` | loop_engine_bump.py (dot_local/user_scripts/executable_loop_engine_bump.py). |
 | `tests/main-batch-run/` | `main-batch-run`: starts a whole-suite CI run on main by hand and records its result. |
 | `tests/mcp-pins/` | MCP servers start from a pinned mise install, never through `npx` or `npm exec`. |
 | `tests/mcp-ticket-lookup/` | Black-box tests for dot_local/share/agent-harness/bin/executable_mcp-ticket-lookup. |
-| `tests/mise/` | The mise bootstrap and install tasks: the PATH an agent harness keeps from `zsh -ilc`, the chezmoi pin, the mise floor, the GitHub token, the install tasks (Rust, kubectl, Chrome, Pi, RustDesk, Spotify, uv tools) and the retired research install. |
+| `tests/mise/` | The mise bootstrap and install tasks: the PATH an agent harness keeps from `zsh -ilc`, the chezmoi pin, the mise floor, the GitHub token, the install tasks (Rust, kubectl, Chrome, Pi, RustDesk, Spotify, uv tools), no tool switched off by name while a wanted one shares its source, no Loop Engine program on a personal machine, and the retired research install. |
 | `tests/mistakes-report/` | The mistakes-report's chezmoi gate (data mistakesReport.enabled, default on only on personal Linux) and the script that retires its old timer. `test_process_week.py`: the "How the process did" section on made-up rows in memory, from one machine and from two, and the installed command under a scratch home. `test_on_the_desktop.py`: the page on the desktop counts its own logs and names none as missing, and an apply removes the retired copy of the landing log and no data. |
 | `tests/native-mcp/` | Manual proof (`proof.py`) of the native MCP migration through a real Pi, with scripted model and MCP traffic. |
 | `tests/no-ai-slop/` | Behavioural runner (`run.py`) for the no-ai-slop skill: runs each case through `pi -p` and checks the output with fixed patterns. |
@@ -150,7 +149,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/pnpm-store/` | pnpm's store directory on the Workshop volume. |
 | `tests/pr-body-check/` | The Plane key gate in `pr-body-check` (personal profile only) and the run without a coordinator checkout. |
 | `tests/pr-open/` | Black-box test for dot_local/bin/executable_pr-open.tmpl. |
-| `tests/pr-record/` | The release-bump descriptions carry no agent bookkeeping, `pr-record` fills the PR record, and the reviewer brief reaches both desktop profiles. |
+| `tests/pr-record/` | `pr-record` fills the PR record, and the reviewer brief reaches both desktop profiles. |
 | `tests/pr-redact/` | Black-box test for dot_local/bin/executable_pr-redact. |
 | `tests/pr-thread-reply/` | `pr-thread-reply` checks, posts and verifies comments and resolves eligible bot threads. |
 | `tests/prior-art-clone/` | Black-box tests for dot_local/bin/executable_prior-art-clone: the folder is deleted on exit, error and signal, the size cap stops a run, and only its own folder is deleted. Red controls cut each protection out of a copy; `mutate.sh` does the same to the real file, in a kgate pod. |
@@ -161,7 +160,6 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/qmd/` | QMD: install and collections, `qmd-export`, `qmd-refresh` and its daily cleanup, the approval and collection-count check, and the macOS schedule and Linux timer. |
 | `tests/recap-proof/` | Drive proof.py's public scenario against a scripted external chezmoi. |
 | `tests/refusal-log/` | Black-box test for dot_local/bin/executable_agent-refuse, the one way a dotfiles shell command refuses. |
-| `tests/release-pins/` | `scripts/check-release-pins.py`, the release-pin check for the Loop Engine tools. |
 | `tests/release-skills/` | Black-box tests for dot_local/user_scripts/executable_import_release_skills.py. |
 | `tests/repo-settings-check/` | repo-settings-check, run as a person runs it, against a scripted `gh` that answers like GitHub does for a repository whose settings are all as expected. |
 | `tests/review-intent/` | Black-box test for dot_local/bin/executable_review-intent against a scripted ledger. |

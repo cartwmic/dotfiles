@@ -98,7 +98,7 @@ Over-use of `GH_URGENT=1` on reads shows up as `urgent:"env"` in the log.
 
 **Invariants.** It fails open: if the rate read fails, takes over 3 seconds, or returns something unexpected, the call goes on. It never refuses a write, an urgent call, `free` or `search`. It never changes the call's arguments. The floor is an estimate; read the log and set `GH_BUDGET_FLOOR` to what the numbers say.
 
-**Who sets `GH_URGENT=1`.** `ci-main-status --merge-gate` and `--tip` (the cache-and-tags change, PR1). `loop_engine_bump.py`, `intent-review-check` (work computer only), `pr-record` and the `pr-body-check` shim set it for every gh call they make (dotfiles #537), and `merge-pr.sh` sets it too (coordinator#882, merged as ba086d75), so the reads on their merge paths are not refused under the floor. Plain `ci-main-status` stays non-urgent, so a refusal there reads as `ERROR cannot read state: ... gh-wrapper: core budget low ...`.
+**Who sets `GH_URGENT=1`.** `ci-main-status --merge-gate` and `--tip` (the cache-and-tags change, PR1). `intent-review-check` (work computer only), `pr-record` and the `pr-body-check` shim set it for every gh call they make (dotfiles #537), and `merge-pr.sh` sets it too (coordinator#882, merged as ba086d75), so the reads on their merge paths are not refused under the floor. Plain `ci-main-status` stays non-urgent, so a refusal there reads as `ERROR cannot read state: ... gh-wrapper: core budget low ...`.
 
 ## The budget file
 
@@ -167,7 +167,7 @@ The body must be given as text or a file (`--body`, `--body-file FILE`): a body 
 | Kind | Branch | Title | Set by |
 |---|---|---|---|
 | release | `release/vX.Y.Z` | `release: prepare vX.Y.Z` | Loop Engine's `release-after-merge.sh` |
-| loop-engine pin bump | `loop-engine-vX.Y.Z` | `feat(loop-engine): bump pins to <version>` (the older `feat(loop-engine): import vX.Y.Z skills; bump pins to <version>` also passes) | `loop_engine_bump.py` |
+| loop-engine pin bump | `loop-engine-vX.Y.Z` | `feat(loop-engine): bump pins to <version>` (the older `feat(loop-engine): import vX.Y.Z skills; bump pins to <version>` also passes) | none any more: the bump script is retired. The row stays because the work computer gets this file word for word |
 | t3 pin bump | `t3-pin/<version>` | `t3 pin: <version>` | `t3_pin_check.py` |
 | revert | `revert-<number>[-<branch>]` | `Revert "<original title>"` | GitHub's Revert button |
 
@@ -208,7 +208,7 @@ A review needs the header on its main text, also when it has only line comments.
 
 **The refusal says what to do.** For a new pull request comment or reply it names `pr-thread-reply`. That tool cannot send edits, issue comments, reviews or closing notes, so for those the refusal prints the header, how to read the login (`gh api user --jq .login`) and the flag to give the text with.
 
-**Its own part.** `gh_comment.py` runs after `gh_policy.py` and loads the check, `gh_comment_check.py`, inside the call. When the check fails (an exception, a file that does not parse, a missing file), gh runs after one warning line, and the issue, merge and close rules have already had their say. The header's form is in `gh_agent_header.py`, the markers in `gh_policy.py`. `loop_engine_bump.py` and `check-release-pins.py` use that file too, so their closing notes carry the header when an agent runs them and are unchanged in CI. The close rule above judges those notes first, and the header does not change its answer.
+**Its own part.** `gh_comment.py` runs after `gh_policy.py` and loads the check, `gh_comment_check.py`, inside the call. When the check fails (an exception, a file that does not parse, a missing file), gh runs after one warning line, and the issue, merge and close rules have already had their say. The header's form is in `gh_agent_header.py`, the markers in `gh_policy.py`.
 
 **Not covered:** the real gh by its full path, and `curl`; a gh alias or extension; the message of a dismissed review; comments on commits, discussions and deployments. The check does not know whether the owner approved the text.
 

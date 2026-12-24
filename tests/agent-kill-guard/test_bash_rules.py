@@ -628,7 +628,6 @@ class Merge(unittest.TestCase):
             with self.subTest(text=text):
                 personal = (check(text, profile="personal", env={"LAND_RAW_MERGE": "0"}) or "").lower()
                 self.assertIn("ci-main-status --merge-gate", personal)
-                self.assertIn("loop_engine_bump.py", personal)
                 for gone in ("agent_kit_bump", "agent-kit", "coordinator", "playbook edit", "playbook/batch", "digest", "ledger", "owner-approved", "merge-pr.sh"):
                     self.assertNotIn(gone, personal)
                 work = check(text, profile="axon-work-computer") or ""
@@ -638,7 +637,7 @@ class Merge(unittest.TestCase):
     def test_the_gated_paths_are_not_gh_commands_the_hook_sees(self):
         for text in ["~/git/coordinator/scripts/merge-pr.sh 440",
                      "COORDINATOR_STATE_DIR=$HOME/.local/share/coordinator node --experimental-strip-types ~/git/coordinator/src/playbook/cli.ts retire fab9b713 --pr",
-                     "loop_engine_bump.py v0.49.1", "gh pr view 12", "gh pr list", "echo gh pr merge 12",
+                     "gh pr view 12", "gh pr list", "echo gh pr merge 12",
                      "git merge main"]:
             with self.subTest(text=text):
                 self.assertIsNone(check(text))

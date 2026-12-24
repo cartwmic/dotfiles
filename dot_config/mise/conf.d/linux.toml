@@ -3,7 +3,7 @@
 # mise-installed Pi. Disabling the tool keeps mise from reinstalling or updating Omarchy's copy; install-pi removes the copy that is there.
 [settings]
 # Rust: these dotfiles run rustup (task install-rust), never mise's rust. A mise rust leaves shims for cargo, rustc and rustup that shadow ~/.cargo/bin.
-disable_tools = ["pi", "rust"{{ if (includeTemplate "agent_kit_config" . | fromJson).enabled }}, "lean-change"{{ end }}]
+disable_tools = ["pi", "rust"]
 # Remove a version that an update replaced, at the first mise command 24 hours or more later. Omarchy's /etc/mise/conf.d/omarchy.toml sets this to false, so
 # every old version stays on the disk; this file wins. Node and Python are left alone, because other things can depend on their exact folder.
 # Way back: take both lines out and apply. Removals already waiting still happen unless ~/.local/state/mise/tool-purgatory.json is deleted too.

@@ -108,7 +108,7 @@ When the writer exists, the file is append-only and nothing prunes it. No code m
 - The suite-scope check. Until it is built, a full run refuses, and `gate` posts no `no-skip/passed` status.
 - The writer of the `realpath-drop` accept record (merge-gate).
 - The `no-skip/passed` status post (`post_status`) is built and unit-tested with a fake `gh`. It is behind the suite-scope refusal above, so no full run reaches it yet.
-- The merge-gate, bump script and `ci-main-status` steps.
+- The merge-gate and `ci-main-status` steps.
 - The proposed first approved list. It needs a cluster run.
 
 ## Run list and nodes (part 1)
