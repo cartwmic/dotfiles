@@ -791,8 +791,8 @@ GRADLE_FILES = ("build.gradle", "build.gradle.kts", "settings.gradle", "settings
 GRADLE_RUNS_ON = ((25, (9, 1)), (24, (8, 14)), (23, (8, 10)), (22, (8, 8)), (21, (8, 5)), (17, (7, 3)), (11, (5, 0)), (8, (2, 0)))
 
 
-def project_languages(cwd, root, sent=None):
-    """What the project files nearest to `cwd` ask for that the standard image does not have: [(tool, version, file)]. Node is on the image: `node_wish` is compared there, in the job."""
+def project_languages(cwd, root, sent=None, program=None):
+    """What the project files nearest to `cwd` ask for that the standard image does not have: [(tool, version, file)]. `program`: the one that was typed. Node is on the image: `node_wish` is compared there, in the job."""
     found, at = [], lambda name: os.path.join(nearest(cwd, root, name) or "", name)
     read_text = lambda path: project_text(path, root, sent)
     here = lambda name: nearest(cwd, root, name) is not None
@@ -804,7 +804,7 @@ def project_languages(cwd, root, sent=None):
         named = first(r"<(?:maven\.compiler\.(?:release|source|target)|java\.version)>\s*(?:1\.)?(\d+)\s*<", read_text(at("pom.xml")))
         found += [("java", "temurin-%d" % max(21, int(named or 0)), "pom.xml"), ("maven", "3", "pom.xml")]   # Java 21 builds for every version from 8 on
     if nearest(cwd, root, *GRADLE_FILES):
-        found = gradle_languages(cwd, root, found, sent)
+        found = gradle_languages(cwd, root, found, sent, program)
     if here("Gemfile"):
         named = first(r"^(?:ruby-)?(\d+(?:\.\d+)*)\s*$", read_text(os.path.join(os.path.dirname(at("Gemfile")), ".ruby-version")))
         found.append(("ruby", named or first(r"^\s*ruby +[\"'](\d+(?:\.\d+)*)[\"']", read_text(at("Gemfile"))) or "latest", "Gemfile"))
@@ -813,48 +813,26 @@ def project_languages(cwd, root, sent=None):
     return found + [("node", *wish) for wish in node_wish(cwd, root, sent)]
 
 
-def in_brackets(text, start):
-    """The text from `start` to the bracket that closes the one before it."""
-    depth = 1
-    for at in range(start, len(text)):
-        depth += {"(": 1, ")": -1}.get(text[at], 0)
-        if not depth:
-            return text[start:at]
-    return text[start:]
+# a toolchain with its number beside it, and any other way to ask for one: a name, a property, the catalog, code. Those are not worked out: the first line says so
+PLAIN_JAVA = re.compile(r"(?:\blanguageVersion\s*(?:=|\.set\s*\()\s*)?\b(?:JavaLanguageVersion\.of|jvmToolchain)\s*\(\s*[\"']?([89]|[1-9]\d)[\"']?\s*\)|^toolchainVersion=([89]|[1-9]\d)[ \t]*$", re.M)
+OTHER_JAVA = re.compile(r"^(?!\s*import\b).*(?:\bJavaLanguageVersion\b|\bjvmToolchain\b(?!\s*\{)|\blanguageVersion\s*(?:=|\.set\s*\()\s*(?!\s|[\"'\d]|(?:[\w.]+\.)?KotlinVersion\b))|^toolchainVersion=", re.M)
 
 
-def gradle_languages(cwd, root, found, sent=None):
-    """What a Gradle build needs beside `found`: a Java that its Gradle runs on, every other Java that a build file of the project names (its toolchains), and Gradle itself when the project has no wrapper."""
+def gradle_languages(cwd, root, found, sent=None, program=None):
+    """What a Gradle build needs beside `found`: a Java that its Gradle runs on, every other Java that a build file of the project names with a plain number (its toolchains), and Gradle itself when the project has no wrapper or `gradle` was typed."""
     mark = next(name for name in GRADLE_FILES if os.path.exists(os.path.join(nearest(cwd, root, *GRADLE_FILES), name)))   # of the nearest build
-    wrapper, top = nearest(cwd, root, "gradlew"), nearest(cwd, root, "gradlew", "settings.gradle", "settings.gradle.kts") or nearest(cwd, root, mark)
+    wrapper, top = None if program == "gradle" else nearest(cwd, root, "gradlew"), nearest(cwd, root, "gradlew", "settings.gradle", "settings.gradle.kts") or nearest(cwd, root, mark)
     version = re.search(r"gradle-(\d+)\.(\d+)", project_text(os.path.join(wrapper, "gradle/wrapper/gradle-wrapper.properties"), root, sent)) if wrapper else None
     version = tuple(map(int, version.groups())) if version else (99, 0)   # no wrapper: the newest
-    named, calls, values = {}, [], {}   # {Java: file that names it}, the calls that use a name instead, and the numbers that the project's files give to names
-    plain = lambda words: re.sub(r"[^a-z0-9]", "", words.lower())   # libs.versions.java.version is java-version in the catalog
+    named, other = {}, None   # {Java: the file that names it}, and a file that asks for one in another way than with a plain number
     for base, folders, names in os.walk(top):
         folders[:] = sorted(d for d in folders if d not in ("node_modules", "build") and not d.startswith("."))
         for name in sorted(names):
-            if not name.endswith((".gradle", ".gradle.kts", ".versions.toml")) and name not in ("gradle-daemon-jvm.properties", "gradle.properties"):
-                continue
-            text = project_text(os.path.join(base, name), root, sent)
-            for key, java in re.findall(r"^[ \t]*(?:[\w.]+[ \t]+)*([\w.-]+)[ \t]*(?::[ \t]*\w+[ \t]*)?=[ \t]*[\"']?(\d\d?)[\"']?[ \t]*$", text, re.M):
-                values.setdefault((name.endswith(".toml"), plain(key.rpartition("ext.")[2])), (int(java), name))
-            for words in [in_brackets(text, m.end()) for m in re.finditer(r"(?:JavaLanguageVersion\.of|jvmToolchain)\(", text)] + re.findall(r"^toolchainVersion=(.*)", text, re.M):
-                java = re.fullmatch(r"\s*[\"']?(\d+)[\"']?\s*", words)
-                if java:
-                    named.setdefault(int(java[1]), name)
-                elif words.strip():
-                    calls.append((words, name))
-    other = None   # a file with a call whose name stands for no Java version that is known
-    for words, name in calls:
-        catalog = re.search(r"\blibs\.versions\.([\w.]+?)(?:\.get\(\)|\.asProvider|\s*$)", words)
-        quoted = re.search(r"[\"']([\w.-]+)[\"']", words)   # property("javaVersion")
-        name_of = catalog or quoted or re.match(r"\s*((?:(?:project|rootProject|ext|extra)\.)*\w+)(?:\.to\w+\(\)|\s+as\s+\w+)?\s*$", words)   # Versions.JDK is code, which is not read
-        java, file = values.get((bool(catalog), plain(name_of[1] if catalog else name_of[1].rpartition(".")[2])), (0, "")) if name_of else (0, "")
-        if 8 <= java <= 99:
-            named.setdefault(java, file)
-        else:
-            other = other or name
+            if name.endswith((".gradle", ".gradle.kts")) or name == "gradle-daemon-jvm.properties":
+                text = project_text(os.path.join(base, name), root, sent)
+                for java in PLAIN_JAVA.finditer(text):
+                    named.setdefault(int(java[1] or java[2]), name)
+                other = other or (name if OTHER_JAVA.search(PLAIN_JAVA.sub("", text)) else None)
     runs = [java for java, least in GRADLE_RUNS_ON if version >= least and (java >= 17 or version < (9, 0))]
     first = next((java for java in runs if java in named), next((java for java in runs if java <= 21), 21))
     maker = lambda java: ("temurin-%d" if java in (8, 11) or java >= 16 else "zulu-%d") % java   # Temurin has no 9, 10 and 12 to 15
@@ -2907,7 +2885,7 @@ class Job:
 
     def without_profile(self):
         """The command to type without a settings file: then with the standard set-up, which has only the languages that a project file names."""
-        there = {tool for tool, _, _ in project_languages(os.getcwd(), self.root, self.sent)} | {name.partition("@")[0] for name in self.o.languages}
+        there = {tool for tool, _, _ in project_languages(os.getcwd(), self.root, self.sent, self.o.command[0])} | {name.partition("@")[0] for name in self.o.languages}
         return self.again(*(self.lacking(there) if self.o.image in (None, STANDARD["image"]) else []), without=("--profile",))
 
     def fetch_advice(self, trouble):
@@ -2943,14 +2921,14 @@ class Job:
         """self.languages: [tool@version], what the job fetches before CMD. The standard set-up gets what the project files name; --with adds one or takes the place of what a file says."""
         asked = [w.partition("@")[::2] for w in self.o.languages]
         standard = STANDARD and image == STANDARD["image"] and self.rec.get("standard")
-        found = [f for f in (project_languages(os.getcwd(), self.root, self.sent) if standard else []) if f[0] not in {tool for tool, _ in asked}]
+        found = [f for f in (project_languages(os.getcwd(), self.root, self.sent, self.o.command[0]) if standard else []) if f[0] not in {tool for tool, _ in asked}]
         self.node = [wish for tool, wish, _ in found if tool == "node" and wish]   # compared with the image's own in the job
         self.languages = ["%s@%s" % (tool, version or "latest") for tool, version in asked] + ["%s@%s" % f[:2] for f in found if f[0] != "node" and f[1]]
         javas = " ".join("--with " + name for name in self.languages if name.startswith("java@"))
         self.fetches = ["%s@%s (--with)" % (t, v or "latest") for t, v in asked]
         for tool, version, name in found:
             if version is None and tool == "java":   # --with takes the place of all that the files name, so those that were read have to be there too
-                text = "no other java, as the one in %s is not in plain words (for 17: %s --with java@temurin-17)" % (name, javas)
+                text = "no other java: %s asks for one without a plain number, which is not read (for 17: %s --with java@temurin-17)" % (name, javas)
             elif version is None:
                 text = "no node, as %s is not understood (--with node@22 fetches that one)" % name
             else:
@@ -3937,13 +3915,7 @@ def js_plan(path, files, name, root):
     """The same for JavaScript and TypeScript. The name is matched as text, not as a pattern."""
     runners = sorted({js_runner(f, root) or "" for f in files})
     if "" in runners:
-        file = next(f for f in files if not js_runner(f, root))
-        home = nearest(os.path.dirname(file), root, "package.json")
-        try:
-            own = "test" in json.loads(project_text(os.path.join(home, "package.json"), root))["scripts"] if home else False
-        except (ValueError, KeyError, TypeError):
-            own = False
-        raise Refused("%s imports none of vitest, node:test and bun:test: run it with its own command, `%s`" % (os.path.relpath(file), to_type(home, ["sh", "-c", "npm install && npm test"]) if own else "run-and-wake -- kgate -- CMD"))
+        raise Refused("%s imports none of vitest, node:test and bun:test: run it with its own command, `run-and-wake -- kgate -- CMD`" % os.path.relpath(next(f for f in files if not js_runner(f, root))))
     if len(runners) > 1:
         raise Refused("%s has tests for %s: type one file at a time" % (os.path.relpath(path), " and ".join(runners)))
     cwd = nearest(path if os.path.isdir(path) else os.path.dirname(path), root, "package.json") or root
@@ -3953,10 +3925,6 @@ def js_plan(path, files, name, root):
         return cwd, ["node", *types, "--test", *(["--test-name-pattern", text] if name else []), *(os.path.relpath(f, cwd) for f in files)], bool(name), None
     run = ["npx", "vitest", "run"] if runners == ["vitest"] else ["bun", "test"]
     return cwd, run + ["./" + os.path.relpath(path, cwd) if run[0] == "bun" else os.path.relpath(path, cwd)] + (["-t", text] if name else []), bool(name), None
-
-
-def to_type(at, cmd):
-    return ("" if at == os.getcwd() else "cd %s && " % shlex.quote(os.path.relpath(at))) + "run-and-wake -- kgate -- " + shlex.join(cmd)
 
 
 def test_plan(args):
@@ -3975,14 +3943,10 @@ def test_plan(args):
             raise Refused("git cannot read the repository of %s, so nobody can tell whose code it is and its tests run nowhere: type `git -C %s status` to see why" % (asked, shlex.quote(folder)))
     if folder == path:
         python, js = test_files(path, PY_TEST), test_files(path, JS_TEST)
-        if root:   # a file that Git ignores does not reach the cluster
-            sent = {os.path.join(root, os.fsdecode(f)) for f in git(root, "ls-files", "-co", "--exclude-standard", "-z").split(b"\0") if f}
-            python, js = ([f for f in files if f in sent] for files in (python, js))
         if name:
             raise Refused("a test name needs its file: type `kgate test FILE NAME`")
         if python and js:
-            at, cmd = python_plan(path, python, name, root or folder)[:2]
-            raise Refused("%s has Python and JavaScript tests: type one file at a time, or `%s` for its Python tests" % (asked, to_type(at, cmd)))
+            raise Refused("%s has Python and JavaScript tests: type one file at a time, or `run-and-wake -- kgate -- python3 -m unittest discover -s %s` for its Python tests" % (asked, shlex.quote(os.path.relpath(path, root or os.getcwd()))))
     else:
         python, js = ([path] if pattern.fullmatch(os.path.basename(path)) else [] for pattern in (PY_TEST, JS_TEST))
     if not python and not js:
@@ -3994,22 +3958,16 @@ def test_plan(args):
 
 
 def other_tests(path, root):
-    """What to type for tests in another language, of a file's folder or of a folder and all below it: the usual command of the nearest project, in its folder. The job fetches the language."""
+    """What to type for tests in another language, of a file's folder or of a folder and all below it: the usual command, in the folder that holds the project's own file. The job
+    fetches the language."""
     folder = path if os.path.isdir(path) else os.path.dirname(path)
-    found = [(at, i, cmd) for i, (marks, cmd) in enumerate(((("go.mod",), ["go", "test"]), (("Cargo.toml",), ["cargo", "test"]), (("pom.xml",), ["mvn", "test"]), (GRADLE_FILES, ["gradle", "test"]),
-                                                            (("Gemfile",), ["sh", "-c", "bundle install && bundle exec rake test"]))) for at in [nearest(folder, root, *marks)] if at]   # a Ruby job starts with no gems
-    if not found:
-        return "run-and-wake -- kgate -- CMD"
-    at, _, cmd = max(found, key=lambda f: (len(f[0]), -f[1]))
-    if cmd[0] == "go":
-        cmd = cmd + [("./" + os.path.relpath(folder, at) + ("/..." if folder == path else "")).replace("/./", "/")]
-    if cmd[0] == "sh" and os.path.isdir(os.path.join(at, "spec")) and not os.path.isdir(os.path.join(at, "test")):
-        cmd = ["sh", "-c", "bundle install && bundle exec rspec"]
-    if cmd[0] == "gradle":   # a part of a build is tested from the folder with the settings, with the wrapper that stands there or above
-        wrapper = nearest(at, root, "gradlew")
-        at = nearest(at, root, "settings.gradle", "settings.gradle.kts") or wrapper or at
-        cmd = [os.path.join(os.path.relpath(wrapper, at), "gradlew") if wrapper != at else "./gradlew", "test"] if wrapper else cmd
-    return to_type(at, cmd)
+    for name, cmd in (("go.mod", "go test %s"), ("Cargo.toml", "cargo test"), ("pom.xml", "mvn test"), ("Gemfile", "sh -c 'bundle install && bundle exec rake test'")):
+        at = nearest(folder, root, name)
+        if at:
+            package = "./" + os.path.relpath(folder, at) + ("/..." if folder == path else "")
+            cmd = cmd.replace("%s", shlex.quote(package.replace("/./", "/")))
+            return ("" if at == os.getcwd() else "cd %s && " % shlex.quote(os.path.relpath(at))) + "run-and-wake -- kgate -- " + cmd
+    return "run-and-wake -- kgate -- CMD"
 
 
 def plain(text):
