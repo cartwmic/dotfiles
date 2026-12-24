@@ -210,6 +210,7 @@ class Any(T.Black):
         for name in ("config.local", "credentials", "hooks/pre-commit", "info/login", "lfs/cache/x"):
             (self.repo / ".git" / name).parent.mkdir(parents=True, exist_ok=True)
             (self.repo / ".git" / name).write_text(TOKEN)
+        (self.repo / ".git/config.local").write_text('[http]\n\textraHeader = "AUTHORIZATION: basic %s"\n' % TOKEN)
         T.git(self.repo, "config", "include.path", "config.local")
         (self.repo / ".git/info/exclude").write_text("*.kept-out\n")
         sent = self.sent()
