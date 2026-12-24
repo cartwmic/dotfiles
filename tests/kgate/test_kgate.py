@@ -719,6 +719,17 @@ def fake_delete(fake, pods):
         if os.path.exists(os.path.join(fake, "quota-held", x[4:])):
             os.unlink(os.path.join(fake, "quota-held", x[4:]))
     return 0
+
+def fake_create_hang(fake):
+    """FAKE_CREATE_HANG: "N" makes create number N never answer, until a signal cuts it off; <fake>/create-hangs is written when it begins. Shared by both fakes."""
+    if not os.environ.get("FAKE_CREATE_HANG"):
+        return
+    with open(os.path.join(fake, "create-tries"), "a") as f:
+        f.write("x")
+    if os.path.getsize(os.path.join(fake, "create-tries")) == int(os.environ["FAKE_CREATE_HANG"]):
+        open(os.path.join(fake, "create-hangs"), "w").close()
+        import signal
+        signal.pause()
 '''
 
 # The nodes the fake cluster lists: the homelab's own, as `kubectl get nodes` named them on 2026-12-01 (a test lists others with FAKE_NODES).
@@ -803,6 +814,7 @@ if a[:2] == ["get", "pods"] and os.environ.get("FAKE_PODS") and os.path.exists(o
 if a[:2] == ["get", "pods"] or a[:2] == ["get", "secrets"]:
     print(json.dumps({"items": []})); sys.exit(0)
 if a[:2] == ["create", "-f"]:
+    fake_create_hang(fake)
     manifest = json.load(sys.stdin)
     log({"manifest": manifest})
     if os.environ.get("FAKE_QUOTA_CPU"):
@@ -2803,6 +2815,7 @@ if a[:2] == ["get", "events"]:
         sys.stderr.write('Error from server (Forbidden): events is forbidden: User "x" cannot list resource "events"\n'); sys.exit(1)
     print(json.dumps({"items": [{"reason": event[0], "message": event[1]}] if event else []})); sys.exit(0)
 if a[:2] == ["create", "-f"]:
+    fake_create_hang(fake)
     creates = os.path.join(fake, "creates")
     n = int(open(creates).read()) + 1 if os.path.exists(creates) else 1
     open(creates, "w").write(str(n))
@@ -7008,9 +7021,10 @@ class InterruptDeletesThePod:
     """A stop of the client while its pod is Pending/Unschedulable. On 2026-11-16 a stop that signals the whole process group reached the client twice (the
     group's signal, and run-and-wake forwarding it): the second one raised inside the cleanup, the client died with the delete unfinished, and its registry
     entry went with it. Run for both cluster kinds."""
+    launch = ORPHAN_LAUNCH
 
     def launcher(self):
-        return stub_launcher(self.tmp, "orphan_launch.py", ORPHAN_LAUNCH)
+        return stub_launcher(self.tmp, "orphan_launch.py", self.launch)
 
     def deleted(self):
         path = self.fake / "deleted-pods"
@@ -7047,6 +7061,33 @@ class InterruptDeletesThePod:
         self.assertEqual((rec["exit"], rec["reason"], rec["cleanup"]), (143, "interrupted (SIGTERM)", True))
         self.assertIn(rec["id"], self.deleted())
         self.assertFalse((self.active() / (rec["id"] + ".json")).exists())
+
+    def cancel_during_a_create(self):
+        """kgate cancel while the client waits for quota and its second create is in flight: that create answers nothing until the stop ends it."""
+        self.launch = PLAIN_LAUNCH.replace("sys.exit(", "K.QUOTA_FIRST_DELAY = 0.2\nsys.exit(")   # the deletes keep their full time: a fake that is a process starts slowly on a busy computer
+        (self.fake / "quota-full").write_text("12")
+        proc = self.job_popen("--", "true", env={"FAKE_QUOTA": "always", "FAKE_QUOTA_CPU": "12", "FAKE_CREATE_HANG": "2"})
+        self.addCleanup(lambda: (proc.poll() is None and os.killpg(proc.pid, 9), proc.wait(), proc.stdout.close()))
+        self.wait_for(self.fake / "create-hangs", secs=120)
+        job_id = next(self.active().glob("*.json")).stem
+        done = self.job("cancel", job_id)
+        self.assertEqual(done.returncode, 0, done.stdout)
+        out = proc.stdout.read()
+        self.assertEqual(proc.wait(timeout=60), 143, out)
+        self.assertIn("waiting for quota", out)
+        rec = self.records()[-1]
+        self.assertEqual((rec["id"], rec["exit"], rec["reason"], rec["cancelled"], rec["cleanup"]), (job_id, 143, "cancelled by kgate cancel", True, True))
+        self.assertIn(job_id, self.deleted())
+        self.assertEqual(list(self.active().glob("*.json")), [])
+
+    def test_kgate_cancel_during_a_create_ends_143(self):
+        self.cancel_during_a_create()
+
+    def test_kgate_cancel_during_a_create_that_is_a_process_ends_143(self):
+        for path in (self.bin / "ssh", self.bin / "kubectl"):
+            if path.exists():
+                path.write_text(path.read_text() + "# not the fake's own text any more, so the client starts it (inproc.fakes_in_process)\n")
+        self.cancel_during_a_create()
 
     def stop_twice(self, first, second):
         proc, seen = self.pending_client(env={"FAKE_DELETE_SLOW": "hang"})
