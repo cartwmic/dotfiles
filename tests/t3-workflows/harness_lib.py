@@ -3319,17 +3319,19 @@ for (const [what, patch, reason] of [['settled', { payload: { settledAt: new Dat
   same([logRows().filter((r) => r.action === 'watchdog-scan-proof').pop().quietToJudge, qCallList().length], [0, 1], 'replay: the second run has 0 new to judge and makes no call');
 }
 // An old journal: a `scan-recent-logs` result saved before the change decodes against the schema the code registered; the harness guard proves the decode can fail.
+// T3 drops a saved field the schema no longer names (it refuses one only in an agent's reply, which is what decodeReply models), so `saved` drops them first.
 {
   const schema = stepReturns['scan-recent-logs'];
   if (!schema) fail('quiet: the harness did not record scan-recent-logs returns');
   const old = { enabled: true, errorsLastHour: 0, workflowFailures: 0, crashedRuns: 0, notifyFailures: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, incompleteApprovals: 0, candidateCount: 0, details: '' };
-  decodeReply(schema, old, 'old journal');
+  const saved = (row) => Object.fromEntries(Object.entries(row).filter(([key]) => Object.hasOwn(schema, key)));
+  same(Object.keys(decodeReply(schema, saved(old), 'old journal')), ['enabled', 'errorsLastHour', 'candidateCount', 'details'], 'old journal: what the workflow gets of it');
   let threw = false;
-  try { decodeReply(schema, { ...old, details: undefined }, 'bad'); } catch { threw = true; }
+  try { decodeReply(schema, { ...saved(old), details: undefined }, 'bad'); } catch { threw = true; }
   same(threw, true, 'harness guard: decodeReply rejects a missing required key');
-  decodeReply(schema, { ...old, quietItems: [{ threadId: 'a', msgId: 'b', step: 60, quietMinutes: 61 }] }, 'new');
+  decodeReply(schema, { ...saved(old), quietItems: [{ threadId: 'a', msgId: 'b', step: 60, quietMinutes: 61 }] }, 'new');
   threw = false;
-  try { decodeReply(schema, { ...old, quietItems: [{ threadId: 'a' }] }, 'bad2'); } catch { threw = true; }
+  try { decodeReply(schema, { ...saved(old), quietItems: [{ threadId: 'a' }] }, 'bad2'); } catch { threw = true; }
   same(threw, true, 'harness guard: a present optional key is still checked');
 }
 
