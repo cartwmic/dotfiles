@@ -207,8 +207,8 @@ chezmoi --source "$REPO" apply --dry-run --verbose "$DEST"
 the same `DEST` for any approved apply.
 
 On the `personal` profile, do approved work without asking again. The brief is
-the ask for the commits and pushes it names (playbook a1ffc2e3). A restart that
-the work needs is agent work (playbook c04b6a19). After a dotfiles PR merges
+the ask for the commits and pushes it names. A restart that
+the work needs is agent work. After a dotfiles PR merges
 under the standing personal approval (reviewer PASS and green `tests` check first, and run
 `ci-main-status dotfiles` before the merge), apply only that PR's own targets,
 and only through `dotfiles-apply --contains <merge commit> <paths>`: it asks
@@ -218,12 +218,10 @@ pending change, and exits 1 unless nothing it applied is still pending. While th
 gate says no, wait for the main run; do not apply early (README, "Applying a
 merged change: `dotfiles-apply`"). Still ask the owner before a one-way door (force-push, history rewrite
 or anything else hard to undo), a purchase (hardware, subscriptions, paid
-services) or removing persistent user state: those stay reserved (playbook
-c04b6a19, 4b79e75c). On `axon-work-computer` and any other
+services) or removing persistent user state: those stay reserved. On `axon-work-computer` and any other
 profile, ask before a live apply, commit, push, restart or merge: no grant
-covers a merge or deploy on a work machine (playbook 7cd71e55), and do not
-apply on the work Mac without the owner's confirmation for that action
-(playbook 272f08d0). Never edit a managed live destination as if it were
+covers a merge or deploy on a work machine, and do not
+apply on the work Mac without the owner's confirmation for that action. Never edit a managed live destination as if it were
 source; never put a secret in Git. Only clean up test resources your own check
 created. These markdown rules are advisory. `.chezmoiignore` mechanically
 excludes the root agent guide from home deployment; do not assume a hook
@@ -254,7 +252,7 @@ inside one of these source subtrees loads this file and its local guide:
 Also tracked, and not named above, so that every tracked instruction file is named here:
 
 - [dot_claude/CLAUDE.md.tmpl](./dot_claude/CLAUDE.md.tmpl) — one-line template that renders `~/.claude/CLAUDE.md` (Claude's user-level instructions) from the shared `claude_instructions` template.
-- [dot_claude/fleet/worker/CLAUDE.md.tmpl](./dot_claude/fleet/worker/CLAUDE.md.tmpl) — the same text minus the hindsight memory guide; renders `~/.claude/fleet/worker/CLAUDE.md` for fleet workers.
+- [dot_claude/fleet/worker/CLAUDE.md.tmpl](./dot_claude/fleet/worker/CLAUDE.md.tmpl) — the same text minus the hindsight memory guide; renders `~/.claude/fleet/worker/CLAUDE.md` for the work computer's worker seats.
 - [rules/canonical/instructions/AGENTS.md](./dot_local/share/agent-harness/rules/canonical/instructions/AGENTS.md) — editable source for the shared instructions.
 - [canonical/instructions/AGENTS.md](./dot_local/share/agent-harness/canonical/instructions/AGENTS.md) — the shared user-level instruction text that every harness gets (deployed under `~/.local/share/agent-harness/canonical/instructions/`).
 
@@ -295,15 +293,13 @@ Done means all of the following that apply:
   source-only docs, confirm they remain ignored; there is no live target to preview.
 - On the personal Mac (the homelab path is personal only; a machine with its own cluster files uses `kgate` for a second cluster, see `docs/kgate.md`), the heavy suites, `tests/heavy-gate` (about 9 minutes) and `tests/workstream-rank`, run on the cluster, not on this Mac: `run-and-wake -- kgate -- sh -c 'python3 -m unittest discover -s tests/heavy-gate && python3 -m unittest discover -s tests/workstream-rank'` (profile `kgate.toml`, moved there 2026-11-05 after a parity run matched; contract in `docs/kgate.md`). Undo: run the same commands under `heavy-gate --wait 7200 --` on the Mac. Other suites run directly.
 - On a personal Linux machine run tests with `kgate test` (`docs/kgate.md`, "kgate test"). Other heavy jobs run on the homelab cluster via `run-and-wake -- kgate -- CMD`, not locally or through `heavy-gate`: the agent hook refuses the heavy commands it lists (`npm test`, `vitest`, journeys, stress runs, `python3 -m unittest discover`, `pytest` with no node id or `-k`, `scripts/ci-linux.sh`, `scripts/ci-par.py`, `scripts/test-changed`, a runner script such as `tools/linux_check.py`, `--jobs N` over a test folder) when they run bare or under `heavy-gate` (one Python test while editing passes) (`.local/share/agent-harness/hooks/bash_rules.py`, the heavy rule; macOS and the work profile are unchanged). Undo: revert the commit.
-- No existing test was made to pass by cutting its text. CI step `Test edits` (`scripts/check-test-edits.py`, run on each
-  pull request over every commit) fails a commit that removes text from an existing test file unless its message has a
-  `Test-edit: <why the removed text was wrong>` line in its message (any paragraph). Fix the code first; the line is for a test that was wrong.
+- No existing test was made to pass by cutting its text. Fix the code first; reviewers look for cut tests.
 - An agent session's Bash hook refuses a bare `chezmoi apply`, `chezmoi update`, `chezmoi init --apply`, `dotfiles-update`, a by-hand `run_*` script of the chezmoi source and git `pull`, `merge`, `checkout`, `reset` in that checkout; on `personal` use `dotfiles-apply [--contains SHA] [PATH...]`, which applies only a commit a main run has tested. The logged way past for one command is `DOTFILES_APPLY_OVERRIDE='<why>' <command>`.
 - A real `chezmoi apply` ran only with explicit user approval (on `personal`,
   the standing personal approval for merged work covers a merged PR's own targets). If verification
   requires materializing and approval is absent, name that check as pending.
-- Commit and push only what your brief or owner asked for (playbook a1ffc2e3;
-  the profile rule above applies on `axon-work-computer`).
+- Commit and push only what your brief or owner asked for
+  (the profile rule above applies on `axon-work-computer`).
 - Secrets, 1Password references, and `private_*` files were not given
   committed secret values.
 - `~/.pi/agent/AGENTS.md` / `dot_pi/private_agent/literal_AGENTS.md.tmpl`

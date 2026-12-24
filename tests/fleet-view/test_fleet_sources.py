@@ -192,7 +192,8 @@ class FleetSourcesPure(unittest.TestCase):
         # Where each file names its outcome: the call, and which argument it is. ask-owner.ts writes rows for whichever workflow uses it.
         writers = {flows / "watchdog.ts": {"appendWorkflowLog": 1}, flows / "stewards.ts": {"appendWorkflowLog": 1},
                    clients / "watchdog-scan.ts": {"appendWorkflowLog": 1, "log": 0},
-                   clients / "stalled-items.ts": {"openRow": 2, "log": 1, "row": 0}, clients / "ask-owner.ts": {"row": 0}}
+                   clients / "stalled-items.ts": {"openRow": 2, "log": 1, "row": 0}, clients / "ask-owner.ts": {"row": 0},
+                   clients / "allowance-warning.ts": {"row": 0}}
         # These write under a workflow name of their own, or only define the writer.
         others = {flows / name for name in ("coordinator-clear.ts", "decision.ts", "land.ts", "review.ts", "vouch.ts")} | {clients / "scheduled-runtime.ts"}
         calls = re.compile(r"\b(?:appendWorkflowLog|appendWorkflowRow|safeWorkflowRow|makeAskOwner)\(")
@@ -249,7 +250,7 @@ class FleetSourcesPure(unittest.TestCase):
             json.dumps({"utc": "2026-12-20T13:00:00Z", "workflow": "watchdog-hourly", "outcome": "quiet"}),
             json.dumps({"utc": "2026-12-20T13:00:00Z", "workflow": "watchdog-hourly", "outcome": "healthy"}),
             json.dumps({"utc": "2026-12-20T13:00:00Z", "workflow": "watchdog-hourly", "outcome": "Quiet"}),
-            json.dumps({"utc": "2026-12-20T13:00:00Z", "workflow": "steward-x-list", "outcome": "skipped-disabled"}),
+            json.dumps({"utc": "2026-12-20T13:00:00Z", "workflow": "steward-retro", "outcome": "skipped-disabled"}),
             json.dumps({"utc": "2026-12-20T13:00:00Z", "workflow": "decision", "outcome": "timeout"}),
             json.dumps({"utc": "2026-12-20T13:00:00Z", "workflow": "watchdog-hourly", "outcome": "alerted:ack", "detail": "2 faults"}),
         ]
@@ -258,7 +259,7 @@ class FleetSourcesPure(unittest.TestCase):
         self.assertEqual(alerts[0]["detail"], "2 faults")
 
     def test_only_possible_alert_lines_are_parsed(self):
-        for workflow, outcome, expected in (("watchdog-hourly", "Alerted:ACK", True), ("steward-x-list", "failed", True),
+        for workflow, outcome, expected in (("watchdog-hourly", "Alerted:ACK", True), ("steward-retro", "failed", True),
                                             ("watchdog-hourly", "quiet", False), ("change", "failed", False),
                                             ("watchdog-hourly", "brand-new-word", True), ("watchdog-hourly", None, True)):
             row = {"workflow": workflow, "outcome": outcome}

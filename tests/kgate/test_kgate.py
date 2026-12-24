@@ -2637,7 +2637,7 @@ class Black(unittest.TestCase):
         self.assertEqual(len(entries), 1)
         e = json.loads(entries[0].read_text())
         self.assertEqual((e["pid"], e["job"], e["node"], e["id"]), (proc.pid, "20261104T000000Z-abcdef", "fake-node", entries[0].stem))
-        self.assertEqual(e["thread"], "thread:test-1")   # the builder seat's Stop hook matches a running job to its thread by this
+        self.assertEqual(e["thread"], "thread:test-1")   # stop_running_jobs.py matches a running job to its thread by this
         proc.terminate()
         proc.stdout.read()
         self.assertEqual(proc.wait(timeout=30), 143)

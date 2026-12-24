@@ -19,11 +19,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
 from old_suite import pruned  # noqa: E402
 import source_slice  # noqa: E402  (execute-template reads a slice of the source: only the templates its text reaches)
 import source_tree  # noqa: E402  (the repo's source with its archive URLs pointed at local stand-ins: chezmoi downloads nothing)
-from landing_log_row import with_row  # noqa: E402
-UNITS = {".config/systemd/user/%s.%s" % (n, k) for n in ("landing-log-copy", "agent-events") for k in ("service", "timer")}
-LOADERS = {"77": "run_onchange_after_77_agent_events_systemd.sh.tmpl", "87": "run_onchange_after_87_landing_log_copy_systemd.sh.tmpl"}
-TIMERS = {"77": "agent-events", "87": "landing-log-copy"}
-HOST = "omarchy"
+UNITS = {".config/systemd/user/agent-events.%s" % k for k in ("service", "timer")}
+LOADERS = {"77": "run_onchange_after_77_agent_events_systemd.sh.tmpl"}
+TIMERS = {"77": "agent-events"}
 MISTAKES = {".local/bin/mistakes-report", ".local/share/mistakes-report/README.md", ".local/share/mistakes-report/classes.json", ".local/share/mistakes-report/mistakes_report.py"}   # no timer; the Retro keeper runs it
 
 
@@ -48,9 +46,7 @@ def template(profile, text, data=None):
 
 
 def loader(profile, key, data=None):
-    # As the desktop, with an approved row: the landing-log-copy loader starts its timer only then.
-    text = (REPO / LOADERS[key]).read_text()
-    r = chezmoi(profile, "execute-template", "--override-data", json.dumps({"chezmoi": {"hostname": HOST}}), data=data, stdin=with_row(text) if "$row" in text else text)
+    r = template(profile, (REPO / LOADERS[key]).read_text(), data)
     assert r.returncode == 0, r.stderr
     return r.stdout
 
@@ -65,7 +61,7 @@ def config(profile, data=None):
 class AgentHostSwitchTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):   # each chezmoi call takes a few seconds; run them side by side
-        events = {"agentEvents": {"enabled": True}}   # off by default (docs/agent-kit-frozen.md); on here so the switch has both timers to act on
+        events = {"agentEvents": {"enabled": True}}   # off by default (docs/agent-kit-frozen.md); on here so the switch has a timer to act on
         off = {**events, "agentHost": {"disableTimers": False, "removeCoordinatorHook": False}}
         on = {**events, "agentHost": {"disableTimers": True}}
         hook_only = {**events, "agentHost": {"removeCoordinatorHook": True}}
@@ -81,21 +77,21 @@ class AgentHostSwitchTest(unittest.TestCase):
                 **{"load_hookonly_" + k: pool.submit(loader, "personal", k, hook_only) for k in LOADERS})
             cls.got = {k: v.result() for k, v in jobs.items()}
 
-    def test_with_no_settings_only_the_landing_log_timer_is_installed(self):
-        self.assertEqual(UNITS & self.got["plain"], {u for u in UNITS if "landing-log-copy" in u})
+    def test_with_no_settings_the_timer_is_not_installed(self):
+        self.assertEqual(UNITS & self.got["plain"], set())
 
-    def test_switch_off_installs_the_two_timers(self):
+    def test_switch_off_installs_the_timer(self):
         self.assertLessEqual(UNITS, self.got["default"])
         self.assertEqual(self.got["default"], self.got["off"])  # explicit false is the same as no key
 
-    def test_default_loaders_start_the_timers(self):
+    def test_the_default_loader_starts_the_timer(self):
         for k, name in TIMERS.items():
             s = self.got["load_default_" + k]
             self.assertIn("systemctl --user enable %s.timer" % name, s)
             self.assertIn("systemctl --user restart %s.timer" % name, s)
             self.assertNotIn("disable --now", s)
 
-    def test_switch_on_stops_and_removes_both_timers(self):
+    def test_switch_on_stops_and_removes_the_timer(self):
         self.assertEqual(UNITS & self.got["on"], set())
         for k, name in TIMERS.items():
             s = self.got["load_on_" + k]
@@ -106,8 +102,8 @@ class AgentHostSwitchTest(unittest.TestCase):
     def test_switch_on_wins_over_the_timers_own_enabled_setting(self):
         self.assertEqual(UNITS & self.got["forced"], set())
 
-    def test_switch_on_drops_only_the_two_timers_and_their_loaders(self):
-        related = ("landing-log-copy", "agent-events", "77_agent_events", "87_landing_log_copy")
+    def test_switch_on_drops_only_the_timer_and_its_loader(self):
+        related = ("agent-events", "77_agent_events")
         dropped = self.got["default"] - self.got["on"]
         self.assertLessEqual(UNITS, dropped)
         self.assertEqual({p for p in dropped if not any(w in p for w in related)}, set())

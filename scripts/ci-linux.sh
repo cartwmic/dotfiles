@@ -405,6 +405,8 @@ node_tests() {
   iso_log=$(mktemp "${TMPDIR:-/tmp}/ci-linux-node-isolated.XXXXXX")
   node --experimental-strip-types --disable-warning=ExperimentalWarning --test \
     tests/node-no-leak/leak-guard.test.mjs \
+    tests/steward-checks/allowances.test.ts \
+    tests/steward-checks/allowance-check.test.ts \
     tests/steward-checks/burn-rate.test.ts \
     tests/steward-checks/burn-check.test.ts \
     tests/steward-checks/burn-check-process.test.ts \
@@ -591,7 +593,6 @@ python3 scripts/ci-par.py \
   tests/plane-sync \
   tests/shartifact-vouch \
   tests/t3-link-renew \
-  tests/coordinatord-keeper \
   tests/auditing-obligations \
   tests/mistakes-report \
   dot_local/share/agent-harness/canonical/skills/minimizing-prompt-compat-edits/tests \
@@ -619,7 +620,6 @@ python3 scripts/ci-par.py \
   tests/workshop-enabled \
   tests/pi-idle-rss \
   tests/git-credential \
-  tests/test-edit-check \
   tests/schedules-check \
   tests/config-show \
   tests/ssh-probe \

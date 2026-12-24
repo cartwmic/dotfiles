@@ -16,7 +16,9 @@ check-files-good (a file it told about is good again) and check-files-retired. S
 
 When this script or check_files.py is gone, the copy in the dotfiles folder does the look (check-files.service starts it), so their own loss is told like any other.
 
-It does not see a file chezmoi does not manage: a compiled copy (__pycache__), ~/.claude/settings.local.json. Nor a changed check in the dotfiles folder that was applied,
+It also looks whether the file that switches off the check of what each thread may use (OFF) is there, and tells about it in the same way, also when the owner made it and when chezmoi does not answer.
+
+It does not see any other file chezmoi does not manage: a compiled copy (__pycache__), ~/.claude/settings.local.json, that check's saved answers. Nor a changed check in the dotfiles folder that was applied,
 nor this script changed so that it ends without a look.
 Once chezmoi no longer manages this script (its change was reverted) it stops its own timer.
 """
@@ -37,6 +39,7 @@ SEND_S = 30
 ME = ".local/share/agent-harness/hooks/check_files_watch.py"
 SOURCE = ".local/share/chezmoi"
 TRUST = SOURCE + "/run_after_90_codex_hook_trust.sh.tmpl"   # an apply of a file runs no script, and Codex skips a hook that is not trusted
+OFF = ".config/agent-harness/caller-limits.off"
 UNREAD = "?"         # the key of "could not check" beside the files in the saved state
 
 
@@ -61,28 +64,33 @@ def lost(status, home):
     return names
 
 
-def judge(saved, found):
+def judge(saved, found, off=()):
     """(the state to save, the keys to tell about now, the keys that are good again after a message) from the last state and this look. `found` is the lost files, or None for
-    "could not check", which says nothing about the files: their counts stay."""
+    "could not check", which says nothing about the files: their counts stay. `off` is [OFF] when the switch is there; that is known in both cases."""
     now = dict(saved)
-    bad = [UNREAD] if found is None else found
+    bad = [*([UNREAD] if found is None else found), *off]
     for key in bad:
         old = saved.get(key, {})
         now[key] = {"looks": old.get("looks", 0) + 1, "told": old.get("told", False)}
-    good = [key for key in saved if key not in bad and (found is not None or key == UNREAD)]
+    good = [key for key in saved if key not in bad and (found is not None or key == OFF)]
     for key in good:
         del now[key]
     return now, [k for k, v in now.items() if k in bad and v["looks"] >= LOOKS and not v["told"]], [k for k in good if saved[k].get("told")]
 
 
 def message(keys, host, why):
-    files = sorted(k for k in keys if k != UNREAD)
-    if not files:
-        return ("The ten-minute look at the files of the safety checks on %s could not check them, twice in a row: %s. This is not a loss, but one would go unseen. "
-                "See for yourself with: python3 %s --show" % (host, why, Path(__file__).resolve()))
-    return ("%s of the safety checks on %s changed or went away, and did not come back in ten minutes: %s. If nobody did this on purpose, look at who did, and put %s back in a plain terminal with: "
-            "chezmoi apply --force --parent-dirs %s%s" % ("A file" if len(files) == 1 else "Files", host, ", ".join("~/" + f for f in files), "it" if len(files) == 1 else "them", " ".join("~/" + f for f in files),
-                                                " && chezmoi execute-template < ~/%s | sh" % TRUST if any(f.startswith(".codex/") for f in files) else ""))
+    files = sorted(k for k in keys if k not in (UNREAD, OFF))
+    parts = []
+    if OFF in keys:
+        parts.append("The check of what each thread may use is switched off on %s: ~/%s is there. If that is not on purpose, switch it on again in a plain terminal with: rm ~/%s" % (host, OFF, OFF))
+    if UNREAD in keys:
+        parts.append("The ten-minute look at the files of the safety checks on %s could not check them, twice in a row: %s. This is not a loss, but one would go unseen. "
+                     "See for yourself with: python3 %s --show" % (host, why, Path(__file__).resolve()))
+    if files:
+        parts.append("%s of the safety checks on %s changed or went away, and did not come back in ten minutes: %s. If nobody did this on purpose, look at who did, and put %s back in a plain terminal with: "
+                     "chezmoi apply --force --parent-dirs %s%s" % ("A file" if len(files) == 1 else "Files", host, ", ".join("~/" + f for f in files), "it" if len(files) == 1 else "them", " ".join("~/" + f for f in files),
+                                                         " && chezmoi execute-template < ~/%s | sh" % TRUST if any(f.startswith(".codex/") for f in files) else ""))
+    return "\n\n".join(parts)
 
 
 # --- the machine ---------------------------------------------------------------------------------------------------------
@@ -126,14 +134,15 @@ def listed(home, managed):
 
 
 def look(home):
-    """The lost files, or None once chezmoi no longer manages this script."""
+    """The lost files. None once chezmoi no longer manages this script."""
     managed = run("chezmoi", "--no-tty", "managed", "--include=files,symlinks", seconds=CHEZMOI_S).splitlines()
     if managed and ME not in managed:
         return None
     names = listed(home, managed)
     if not names:
         raise CouldNotCheck("chezmoi manages none of the listed files")
-    return lost(run("chezmoi", "--no-tty", "status", "--exclude=scripts", "--path-style=absolute", *(str(home / n) for n in names), seconds=CHEZMOI_S), home)
+    status = run("chezmoi", "--no-tty", "status", "--exclude=scripts", "--path-style=absolute", *(str(home / n) for n in names), seconds=CHEZMOI_S)
+    return lost(status, home)
 
 
 def send(home, text):
@@ -172,7 +181,7 @@ def main(argv):
         saved = {k: v for k, v in json.loads(path.read_text()).items() if isinstance(v, dict)}
     except (OSError, ValueError, AttributeError):
         saved = {}
-    why = ""
+    why, off = "", [OFF] * os.path.lexists(home / OFF)   # needs no chezmoi, so it counts when chezmoi does not answer too
     try:
         found = look(home)
         if found is None:
@@ -183,10 +192,11 @@ def main(argv):
             return 0
     except Exception as error:   # any fault of this look is "could not check"
         found, why = None, str(error) if isinstance(error, CouldNotCheck) else "%s: %s" % (type(error).__name__, error)
-    print("check-files: " + ("could not check: " + why if found is None else "changed since chezmoi wrote them: " + ", ".join(found) if found else "good"))
+    seen = ["could not check: " + why] if found is None else ["changed since chezmoi wrote them: " + ", ".join(found)] if found else []
+    print("check-files: " + ("; ".join(seen + ["switched off by ~/" + f for f in off]) or "good"))
     if "--show" in argv:
         return 0
-    now, tell, good = judge(saved, found)
+    now, tell, good = judge(saved, found, off)
     if tell:
         error = send(home, message(tell, os.uname().nodename, why))
         for key in tell:

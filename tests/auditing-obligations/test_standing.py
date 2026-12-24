@@ -1,4 +1,4 @@
-"""standing.py: the window, the ledger of open findings, what is new, and closing a finding. A made-up T3 store, made-up records, the real cut_window.py, adapt_inputs.py and merge_obligations.py.
+"""standing.py: the window, the ledger of open findings, what is new, and closing a finding. A made-up T3 store, the real adapt_inputs.py and merge_obligations.py. Which messages it reads is in test_standing_threads.py.
 
 Run: python3 tests/auditing-obligations/test_standing.py
 """
@@ -6,9 +6,8 @@ import support  # first: keeps every run out of the real log and the real HOME
 import datetime
 import json
 import os
+import shlex
 import shutil
-import sqlite3
-import weakref
 import subprocess
 import sys
 import tempfile
@@ -18,8 +17,10 @@ from pathlib import Path
 sys.path.insert(0, str(support.SCRIPTS))
 import obligations  # noqa: E402
 import standing  # noqa: E402
+import t3_store  # noqa: E402
 
 SCRIPT = support.SCRIPTS / "standing.py"
+TABLES = "orchestration_v2_projection_"
 STATE = Path(support.STATE) / "auditing-obligations"
 N0 = datetime.datetime(2030, 1, 3, 0, 0, 0, tzinfo=datetime.timezone.utc)
 DAY = datetime.timedelta(days=1)
@@ -50,34 +51,22 @@ class World:
 
     def __init__(self):
         shutil.rmtree(STATE / "standing", ignore_errors=True)
-        self.t3 = tempfile.mkdtemp(dir=support.SCRATCH)
-        (Path(self.t3) / "userdata").mkdir()
-        self.db = sqlite3.connect(Path(self.t3) / "userdata" / "statev2.sqlite")
-        weakref.finalize(self, self.db.close)
-        self.db.executescript("""
-            CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, title TEXT, provider_instance_id TEXT, archived_at TEXT, deleted_at TEXT, payload_json TEXT);
-            CREATE TABLE orchestration_v2_projection_messages (message_id TEXT PRIMARY KEY, thread_id TEXT, role TEXT, created_at TEXT, streaming INTEGER, payload_json TEXT);
-            CREATE TABLE orchestration_v2_projection_provider_threads (provider_thread_id TEXT PRIMARY KEY, thread_id TEXT, driver TEXT, payload_json TEXT);""")
+        self.t3 = Path(tempfile.mkdtemp(dir=support.SCRATCH))
         self.n = 0
-        self.thread("t-lead", "A lead thread", "seat-lead")
+        self.thread("t-lead", "A lead thread")
+        self.msg("2029-01-01T00:00:00.000Z", by="agent")   # long before every window: a store always has messages
         self.log = Path(support.STATE) / "agent-ops" / "workflows.jsonl"
         if self.log.exists():
             self.log.unlink()
 
-    def thread(self, tid, title, seat, payload="{}"):
-        self.db.execute("INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,NULL,NULL,?)", (tid, title, seat, payload))
-        self.db.commit()
+    def thread(self, tid, title, payload="{}", archived_at=None):
+        t3_store.add(self.t3, TABLES + "threads", thread_id=tid, title=title, archived_at=archived_at, deleted_at=None, payload_json=payload)
 
-    def msg(self, at, thread="t-lead", text="please move the export first", by="user", role="user", payload=None):
+    def msg(self, at, thread="t-lead", text="please move the export first", by="user", role="user", payload=None, run=None, sender=""):
+        """A message, by default the owner's. As in T3, every message has a run: `run`, or one of its own. `sender` is what T3 puts before the id of a message sent from outside."""
         self.n += 1
         p = {"createdBy": by, "text": text, **(payload or {})}
-        self.db.execute("INSERT INTO orchestration_v2_projection_messages VALUES (?,?,?,?,0,?)", (f"m{self.n}", thread, role, at, json.dumps(p)))
-        self.db.commit()
-
-    def record(self, thread, driver, native):
-        self.db.execute("INSERT INTO orchestration_v2_projection_provider_threads VALUES (?,?,?,?)", (f"p{self.n}{native}", thread, driver, json.dumps({"nativeThreadRef": {"nativeId": native}})))
-        self.n += 1
-        self.db.commit()
+        t3_store.add(self.t3, TABLES + "messages", message_id=f"{sender}m{self.n}", thread_id=thread, run_id=run or f"r{self.n}", role=role, created_at=at, streaming=0, payload_json=json.dumps(p))
 
     def day(self, k):
         return iso(N0 + k * DAY, "000").replace(".000Z", "Z")
@@ -113,7 +102,7 @@ class World:
         r = stand("carry", "--out", out)
         self.assertion_ok(r)
         extract = Path(out) / "extract.tsv"
-        rows = [["", src or f"{out}/threads/t-lead.md", "L1", "2030-01-01T05:00:00Z", "ask", "explicit", f"Do: {t}", t, "read the live state"] for t, src in new]
+        rows = [["", src or f"{out}/threads/t-lead.json", "L1", "2030-01-01T05:00:00Z", "ask", "explicit", f"Do: {t}", t, "read the live state"] for t, src in new]
         extract.write_text("\t".join(obligations.COLUMNS) + "\n" + "".join("\t".join(r_) + "\n" for r_ in rows))
         files = ([str(Path(out) / "carry.tsv")] if merge_carry else []) + [str(extract)]
         m = subprocess.run([sys.executable, "-I", str(support.SCRIPTS / "merge_obligations.py"), *files, "--out", str(Path(out) / "OBLIGATIONS.tsv")], capture_output=True, text=True)
@@ -196,18 +185,18 @@ class T(unittest.TestCase):
         s0, e0 = w.window(0)
         stamps = [iso(s0 - datetime.timedelta(milliseconds=1), "999"), iso(s0), iso(e0), iso(e0, "500"), iso(e0, "999")]
         for n, at in enumerate(stamps):
-            w.msg(at, text=f"message {n}")
+            w.msg(at, text=f"note {n}")
         first = w.inputs(0)
         self.assertEqual(tsv_rows(Path(first["out"]) / "THREADS.tsv")[0]["messages"], "1")
-        self.assertIn("message 1", Path(first["out"], "threads", "t-lead.md").read_text())
-        self.assertNotIn("message 0", Path(first["out"], "threads", "t-lead.md").read_text())
+        self.assertIn("note 1", Path(first["out"], "threads", "t-lead.json").read_text())
+        self.assertNotIn("note 0", Path(first["out"], "threads", "t-lead.json").read_text())
         w.cycle(0, chat=False)
         second = w.inputs(1)
         self.assertEqual(tsv_rows(Path(second["out"]) / "THREADS.tsv")[0]["messages"], "3")
-        body = Path(second["out"], "threads", "t-lead.md").read_text()
+        body = Path(second["out"], "threads", "t-lead.json").read_text()
         for n in (2, 3, 4):
-            self.assertIn(f"message {n}", body)
-        self.assertNotIn("message 1", body)
+            self.assertIn(f"note {n}", body)
+        self.assertNotIn("note 1", body)
         for line in (Path(first["out"]) / "standing-window.json", Path(second["out"]) / "standing-window.json"):
             win = json.loads(line.read_text())
             self.assertTrue(win["start"].endswith(".000Z") and win["end"].endswith(".000Z"))
@@ -429,56 +418,30 @@ class T(unittest.TestCase):
         row = ["", f"x", "L1", "no time", "ask", "explicit", "w", "t", "c"]
         w.chat(0)
         out = w.inputs(0)["out"]
-        row[1] = f"{out}/threads/t-lead.md"
+        row[1] = f"{out}/threads/t-lead.json"
         Path(out, "extract.tsv").write_text("\t".join(obligations.COLUMNS) + "\n" + "\t".join(row) + "\n")
         subprocess.run([sys.executable, "-I", str(support.SCRIPTS / "merge_obligations.py"), str(Path(out) / "extract.tsv"), "--out", str(Path(out) / "OBLIGATIONS.tsv")], check=True, capture_output=True)
         w.verdicts(out, {})
         self.assertEqual(stand("settle", "--out", out, "--now", w.day(0)).returncode, 0)
         self.assertEqual(len(tsv_rows(Path(out) / "NEW.tsv")), 1)
 
-    # ---- records, cuts, sources ----
-    def claude_world(self):
-        w = self.w
-        w.thread("t-claude", "A coordinator thread", "coordinator")
-        home = Path(os.environ["HOME"])
-        rec = home / ".claude" / "projects" / "proj" / "native-1.jsonl"
-        rec.parent.mkdir(parents=True, exist_ok=True)
-        support.session_record(rec)
-        w.record("t-claude", "claudeAgent", "native-1")
-        w.record("t-claude", "claudeAgent", "native-1")   # one record listed twice
-        w.msg("2030-01-01T10:00:00.250Z", thread="t-claude", text="Please make the nightly export run before the report job starts")
-        return w
-
-    def test_a_good_record_is_cut_and_a_record_listed_twice_is_one_row(self):
-        w = self.claude_world()
-        info = w.inputs(0)
-        rows = {r["thread_id"]: r for r in tsv_rows(Path(info["out"]) / "THREADS.tsv")}
-        self.assertEqual((rows["t-claude"]["via"], rows["t-claude"]["driver"]), ("cut", "claudeAgent"))
-        self.assertEqual(len([r for r in tsv_rows(Path(info["out"]) / "THREADS.tsv") if r["thread_id"] == "t-claude"]), 1)
-        self.assertNotIn("t-claude", (Path(info["out"]) / "NOT-READ.txt").read_text())
-        args = (Path(info["out"]) / "ADAPT-ARGS.txt").read_text()
-        self.assertIn(f"--transcript {rows['t-claude']['adapted']}", args)
-        self.assertTrue(Path(rows["t-claude"]["adapted"], "user-001.md").exists())
-
+    # ---- sources ----
     def test_every_source_spelling_maps_to_its_thread_and_an_unknown_one_is_unmapped(self):
-        w = self.claude_world()
+        w = self.w
+        w.thread("t-chat", "A chat")
         w.chat(0)
-        info = w.inputs(0)
-        out = info["out"]
-        import shlex
+        w.chat(0, "t-chat")
+        out = w.inputs(0)["out"]
         a = subprocess.run([sys.executable, "-I", str(support.SCRIPTS / "adapt_inputs.py"), out, *shlex.split((Path(out) / "ADAPT-ARGS.txt").read_text())], capture_output=True, text=True)
         self.assertEqual(a.returncode, 0, a.stderr)
         src = tsv_rows(Path(out) / "SOURCES.tsv")
         threads = {r["thread_id"]: r for r in tsv_rows(Path(out) / "THREADS.tsv")}
-        cut_file = next(r for r in src if r["origin"] == threads["t-claude"]["adapted"])
-        lead_file = next(r for r in src if r["origin"] == threads["t-lead"]["adapted"])
+        chat_file = next(r for r in src if r["origin"] == threads["t-chat"]["file"])
+        lead_file = next(r for r in src if r["origin"] == threads["t-lead"]["file"])
         resolve = standing.make_resolver(out)
         name = lambda r: os.path.basename(r["file"])
-        self.assertEqual(
-            [resolve(s) for s in (cut_file["file"], f"{out}/{cut_file['file']}", name(cut_file), cut_file["origin"], f"{cut_file['origin']}/user-001.md", "cut-1")],
-            ["t-claude"] * 4 + ["t-claude", "t-claude"])
-        self.assertEqual(
-            [resolve(s) for s in (lead_file["file"], f"{out}/{lead_file['file']}", name(lead_file), lead_file["origin"], "threads/t-lead.md")], ["t-lead"] * 5)
+        for thread, r in (("t-chat", chat_file), ("t-lead", lead_file)):
+            self.assertEqual([resolve(s) for s in (r["file"], f"{out}/{r['file']}", name(r), r["origin"], f"threads/{thread}.json")], [thread] * 5)
         self.assertEqual(resolve("https://shartifacts.internal.cartwmic.com/view/abc"), "-")
         self.assertEqual(resolve("sources/does-not-exist.md"), "-")
         # two files with one bare name: ambiguous, so no thread
@@ -488,8 +451,8 @@ class T(unittest.TestCase):
         Path(out, "SOURCES.tsv").write_text(text)
         self.assertEqual(standing.make_resolver(out)(os.path.basename(rows[0]["file"])), "-")
         # an origin written by a worker (not the sources/ file) is reported-thread aware: held as already noticed
-        w.watchdog_row("2030-01-02T00:00:00.000Z", "t-claude")
-        row = ["", cut_file["origin"], "L1", "2030-01-01T05:00:00Z", "ask", "explicit", "w", "t", "c"]
+        w.watchdog_row("2030-01-02T00:00:00.000Z", "t-chat")
+        row = ["", chat_file["origin"], "L1", "2030-01-01T05:00:00Z", "ask", "explicit", "w", "t", "c"]
         Path(out, "extract.tsv").write_text("\t".join(obligations.COLUMNS) + "\n" + "\t".join(row) + "\n" + "\t".join(["", "https://shartifacts.internal.cartwmic.com/view/abc", "c1", "no time", "ask", "explicit", "w2", "t2", "c"]) + "\n")
         subprocess.run([sys.executable, "-I", str(support.SCRIPTS / "merge_obligations.py"), str(Path(out) / "extract.tsv"), "--out", str(Path(out) / "OBLIGATIONS.tsv")], check=True, capture_output=True)
         w.verdicts(out, {})
@@ -497,23 +460,6 @@ class T(unittest.TestCase):
         self.assertEqual([r["target"] for r in tsv_rows(Path(out) / "NEW.tsv")], ["t2"])   # t is held as already noticed; the page-comment row is not
         self.assertEqual({r["target"]: r["noticed"] for r in w.ledger()}, {"t": "1", "t2": ""})
         self.assertEqual(log_rows("standing-settle")[-1]["unmapped"], 1)
-
-    def test_a_thread_whose_records_give_no_cut_falls_back_to_its_export_and_says_so(self):
-        w = self.claude_world()
-        stub = support.fake_executable(Path(support.SCRATCH) / "cut-stub", 'exit "${STANDING_TEST_RC:-0}"\n')
-        for rc, why in ((1, "all records empty"), (2, "reader refused rc 2")):
-            info = w.inputs(0, env={"STANDING_CUT_BIN": str(stub), "STANDING_TEST_RC": str(rc)})
-            rows = {r["thread_id"]: r for r in tsv_rows(Path(info["out"]) / "THREADS.tsv")}
-            self.assertEqual((rows["t-claude"]["via"], rows["t-claude"]["status"]), ("export", why))
-            self.assertIn(f"t-claude A coordinator thread: read from T3 export, not the record ({why})", (Path(info["out"]) / "NOT-READ.txt").read_text())
-            self.assertIn("--intent", (Path(info["out"]) / "ADAPT-ARGS.txt").read_text())
-            self.assertTrue(Path(rows["t-claude"]["adapted"]).exists())
-        slow = support.fake_executable(Path(support.SCRATCH) / "cut-slow", "exec tail -f /dev/null\n")
-        info = w.inputs(0, env={"STANDING_CUT_BIN": str(slow), "STANDING_CUT_SECONDS": "0.3"})
-        self.assertIn("timeout", (Path(info["out"]) / "NOT-READ.txt").read_text())
-        w.chat(0)
-        info = w.inputs(0)   # t-lead has no record at all
-        self.assertIn("t-lead A lead thread: read from T3 export, not the record (no record)", (Path(info["out"]) / "NOT-READ.txt").read_text())
 
     def test_the_daily_check_says_nothing_about_cost(self):
         w = self.w

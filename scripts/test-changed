@@ -36,7 +36,7 @@ USAGE = "usage: scripts/test-changed [--list] [--slow] [BASE]"
 GENERIC = {"index", "SKILL", "README", "main", "utils", "config", "setup", "init"}
 FULL = "scripts/ci-linux.sh"
 # Files every suite may lean on, or that decide how suites run: a change to one is never answered with a few suites.
-SHARED = ("tests/support/", "scripts/ci-", ".github/", "scripts/test-changed", ".chezmoi", "scripts/commit_range.py", "scripts/check-ci-coverage.py")
+SHARED = ("tests/support/", "scripts/ci-", ".github/", "scripts/test-changed", ".chezmoi", "scripts/check-ci-coverage.py")
 NODE_TEST = re.compile(r"\.test\.(?:m?[jt]s|tsx)$")
 
 

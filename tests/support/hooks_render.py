@@ -1,7 +1,7 @@
 """The agent-harness hooks folder as a profile renders it, for tests that import or copy the hook scripts.
 
 `bash_rules.py` is a template (`bash_rules.py.tmpl`): the personal profile's render leaves out the dead bash-engine rule and every other profile keeps it.
-So is `guard_deadline.py`: only the personal render notes a check that was slow.
+So is `guard_deadline.py`: only the personal render notes a check that was slow. And `browse_only.py`: the personal render refuses fewer wildcard paths.
 A test cannot import a template, so `hooks_dir()` copies the source folder to a temp folder, renders the templates there and returns the folder.
 `chezmoi execute-template` reads no `.chezmoiexternal.toml`, so it makes no network call.
 
@@ -24,6 +24,8 @@ SOURCE = REPO / "dot_local/share/agent-harness/hooks"
 TEMPLATE = "bash_rules.py.tmpl"
 LIST = "check_files.json.tmpl"   # the files of the checks
 DEADLINE = "guard_deadline.py.tmpl"   # the time limit of the checks
+BROWSE_ONLY = "browse_only.py.tmpl"   # the rules of the browse-only check
+TEMPLATES = (TEMPLATE, LIST, DEADLINE, BROWSE_ONLY)
 _made = {}
 _rendered = {}
 
@@ -50,8 +52,8 @@ def hooks_dir(profile=None):
         root = Path(tempfile.mkdtemp(prefix="hooks-render-"))
         atexit.register(shutil.rmtree, root, ignore_errors=True)
         out = root / "hooks"
-        shutil.copytree(SOURCE, out, ignore=shutil.ignore_patterns("__pycache__", TEMPLATE, LIST, DEADLINE))
-        for template in (TEMPLATE, LIST, DEADLINE):
+        shutil.copytree(SOURCE, out, ignore=shutil.ignore_patterns("__pycache__", *TEMPLATES))
+        for template in TEMPLATES:
             (out / template[:-len(".tmpl")]).write_text(render(profile, template))
         _made[profile] = out
     return _made[profile]

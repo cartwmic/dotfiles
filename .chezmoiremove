@@ -66,7 +66,7 @@
 
 # Retired 2026-12-07: the legacy coordinator daemon's systemd unit on personal Linux. The unit copy and its directory, the PATH drop-in and
 # the script that installed the unit are gone from the source; chezmoi does not delete a deployed copy by itself. The installed unit in
-# .config/systemd/user is hand-written, not from this source, so it is left in place (it is the way back: `systemctl --user enable` it).
+# .config/systemd/user is hand-written, not from this source, so it is left in place (disabled; it runs from the old checkout, which stays on disk).
 # Personal Linux only: the profile gate above and the OS gate here, so a personal Mac is never touched. Prune once the personal machines have applied.
 {{ if eq .chezmoi.os "linux" -}}
 .local/share/instances/systemd
@@ -284,6 +284,25 @@ bin/herdr-jump
 # here, and that line must come out again on any later re-land (tests/t3-hub fails while a canonical skill is also listed in this file).
 .claude/fleet/worker/.claude/skills/hindsight-memory
 
+# Retired 2026-12-22: the files of the separate Claude set-ups. Personal only: the work computer keeps its files (.chezmoiignore says why). One line for each file
+# we installed, never the folder: a file someone else put there stays. Prune once every personal machine has applied.
+{{ if eq .profile "personal" -}}
+.claude/fleet/judge.json
+.claude/fleet/mcp.json
+.claude/fleet/mcp-computer.json
+.claude/fleet/mcp-homelab-chat.json
+.claude/fleet/mcp-scout.json
+.claude/fleet/seat-builder.json
+.claude/fleet/seat-computer.json
+.claude/fleet/seat-coordinator.json
+.claude/fleet/seat-homelab-chat.json
+.claude/fleet/seat-lead.json
+.claude/fleet/seat-planner.json
+.claude/fleet/seat-reviewer.json
+.claude/fleet/seat-scout.json
+.claude/fleet/worker/CLAUDE.md
+{{ end -}}
+
 # Retired 2026-12-10: the agent Chrome (one browser now: the daily browser through Browse). Source deletion alone leaves the deployed files, and
 # .chezmoiremove runs before the run_once_after_78_retire_agent_chrome.sh step that stops and disables agent-chrome.service. The profile
 # ~/.local/share/agent-chrome-profile (sign-ins, cookies) is kept and is never listed here. Prune once every machine has applied.
@@ -375,6 +394,15 @@ bin/herdr-jump
 .local/bin/coordinator-digest
 {{ end -}}
 
+# Retired 2026-12-23 with the coordinator repository: its command on PATH (a link into the old state folder), the command that parked its container on the agent host,
+# and the inert LaunchAgent unit of the personal Mac (75_instances_reconcile.sh stops a daemon that still runs). Personal only, the only profile that had them; the
+# work computer keeps its own coordinator. The old state folder ~/.local/share/coordinator is data and stays. Prune once every personal machine has applied.
+{{ if eq .profile "personal" -}}
+.local/bin/coordinator
+.local/bin/coordinatord-keeper
+.local/share/instances/launchd/local.coordinatord.plist
+{{ end -}}
+
 # Retired 2026-12-22 (docs/agent-kit-frozen.md): the agent-kit version bump script, and the unused `workflows` command with its link and settings file. Personal is
 # the only profile that had them. The catalog it wrote (~/.local/share/workflows) stays. The agent-events units are not listed: scripts 70 and 77 stop the timer
 # and then remove them. Prune once every personal machine has applied.
@@ -411,4 +439,12 @@ bin/herdr-jump
 .local/share/steward-checks/audit-1116/D-instructions/fixed_cost_from_requests.py
 .local/share/steward-checks/audit-1116/D-instructions/instruction_load.py
 .local/share/steward-checks/audit-1116/D-instructions/session_start_cost.py
+{{ end -}}
+
+# Retired 2026-12-23: the daily copy of the landing log to the agent host. Nothing reads the copy there any more. The timer was never turned on, so no script has to stop it first.
+# Its run log (~/.local/state/agent-ops/landing-log-copy.jsonl) and the copy on the agent host are data and stay. Prune once every personal machine has applied.
+{{ if eq .profile "personal" -}}
+.config/systemd/user/landing-log-copy.service
+.config/systemd/user/landing-log-copy.timer
+.local/share/mistakes-report/copy_landing_log.py
 {{ end -}}

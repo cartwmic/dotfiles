@@ -1,6 +1,6 @@
 # Change and land
 
-On `personal`, the `raw_merge` Bash rule requires `land <pr>` when the
+On `personal`, the `raw_merge` Bash rule requires `land` when the
 target repository requires `land/reviewed` on main. The hook queries GitHub
 only for merges. If protection is absent, unreadable or does not require
 that status, the existing merge checks apply. Set `LAND_RAW_MERGE=1` in the
@@ -18,10 +18,11 @@ fields in order as compact UTF-8 JSON with SHA-256.
 
 | Field | Required value |
 | --- | --- |
-| `repo`, `source` | GitHub owner/repo and original owner ask or message ID |
+| `repo` | GitHub owner/repo. A name or a URL will do, and an empty one becomes that of the checkout you are in |
+| `source` | Original owner ask or message ID |
 | `lines` | Verbatim strings starting with `1. `, `2. ` and so on |
 | `exclusions` | One string per exclusion, or `[]` |
-| `plane` | `Plane: PROJ-N` |
+| `plane` | `Plane: PROJ-N`. The key or the link of the item will do |
 | `design` | `design: reviewed <id>` or `design: skipped <one reversible sentence>` |
 | `exceptions` | Any of `spend`, `protected-paths`, `one-way-door`, `work-machine`, or `[]` |
 | `examples` | A few plain sentences on what the owner will be able to do. Each one becomes a test |
@@ -59,16 +60,17 @@ sent in Main from mobile or web, or by the outside sign-in whose id is in
 `~/.config/agent-harness/owner-sign-in` (the owner's voice assistant). T3
 writes the sign-in into the message ID. Without that private file, or once it
 is deleted, no outside sign-in counts. Main interprets natural language and T3
-inline quotes. One message can answer several cards if it arrived after
-each card opened and before each answer. The gate checks the recorded
+inline quotes. One message can answer several cards, also cards that opened
+after it, if it arrived before each answer. The gate checks the recorded
 choice for each card. Shared work requires fresh approval after any change
 to a hashed field.
 
 `change verify-intent intent.json` and `change brief intent.json` verify
 the hash and any card and store the record under `coordinator/intents/<sha256>.json`
 in the state directory. `change intent --ask` stores it there as soon as the card
-is open, so a stored record is not an approval. Copy the brief's Plane, Builder and Intent lines
-to each PR. The builder supplies its own model ID. The gate checks the
+is open, so a stored record is not an approval. Copy the brief's Builder and Intent lines
+to each PR. `pr-open` adds the Plane line from the request, and takes the
+repository from it when you give none. The builder supplies its own model ID. The gate checks the
 reviewer's requested model against the seat and its executed model against
 the completed T3 provider turn. A missing execution record blocks review.
 The owner and reviewer check fidelity to the original request and any
@@ -80,6 +82,16 @@ nothing new`. The sentence has at most 120 characters and says what the owner
 gets from the change, as a fact, with no ids, paths or code. Write what the
 change gives, not "you can now", because merged is not installed. Nothing
 refuses or stops a PR without the line; fleet-view only counts it.
+
+### The fault a repair names
+
+The PR body of a repair has one line about the fault it repairs, in one of two
+forms: `Caused by: #<number>, <what went wrong>. A reviewer had named it: yes|no`,
+or `Caused by: not a recent change`. The number is the PR that brought the fault
+in, as `OWNER/REPO#N` in another repository. A merge is a repair when it has the
+line, or when its title or its branch starts with the word fix, repair or revert.
+Nothing refuses, asks or warns about a line that is missing or wrong. The Monday
+page counts it as a gap.
 
 ## Closing out
 
@@ -128,10 +140,12 @@ on these two checks.
 
 After that, and after the tests pass, run `change review 42` from the
 checkout, on the same machine as `land`. The PR must not be a draft. It
-starts the `review` workflow for that exact head.
+starts the `review` workflow for that exact head. Before that it shows the
+owner's comments that no agent has marked as read. They do not stop a review;
+`land` does stop on them.
 
 A review may start as soon as the owner's card is open, before the answer. Until the yes, put the `Intent:` line that `change intent --ask`
-prints in the PR body, with the Plane and Builder lines. A "no" refuses the
+prints in the PR body, with the Builder line. A "no" refuses the
 review, and so does a request that has no card. `land` still needs the yes, and
 then uses the review that is there. A request that is changed after the review
 has another hash, so it needs a new review. Personal work needs no card, but if
@@ -142,7 +156,10 @@ its request has one, the same holds.
    Both only add hints to the full review. They cannot block it, and a hint
    that fails or abstains is only logged.
 2. Every reviewer in `seat-models.json` reads the change in parallel, each
-   in a fresh plan-mode thread. Each answers what would break for a user,
+   in a fresh thread. Each runs in plan mode except the Claude reviewer:
+   in that mode Claude asks a person before it uses a connected tool that is
+   not marked read-only, and nobody answers. For Claude the brief alone says
+   to change nothing. Each answers what would break for a user,
    what could be deleted, what it checked for every line, exclusion and
    numbered design principle, and whether the work fits what the owner
    approved. A reviewer that skips a key is asked once more, in the
@@ -162,7 +179,7 @@ its request has one, the same holds.
    An answer counts only for the head and approved text it
    was asked about. If the record no longer has that round, the answer is
    dropped, and the log and the notice say so. The end notice says how many
-   findings are left to mark.
+   findings are left to mark, and how many small ones need no mark.
 
 One run at a time has a PR. `review` and `land` each take it with an entry in
 the same folder, and `land` takes every PR of its batch before it reads their
@@ -185,6 +202,12 @@ answer keeps it, and the review's log row counts it as `dropped`. T3 turns back
 an answer in which a finding lacks the field, so it never counts as dropped. A
 finding saved before the field existed is kept, and so is one the tool adds.
 
+The reviewer says of each finding whether it is `serious`: it can lose data, leak
+something private, cost money or stop the main use, or the reviewer cannot tell.
+A finding whose record does not say `false` is serious. Any other finding is
+small. It is stored, `change settle` shows it, and the message to the Coordinator
+after the merge names it, but it needs no mark and stops nothing.
+
 A finding stays serious once any reviewer called it serious. A repeat of it
 counts as serious, and so does a recheck's finding that it, or a repeat of it,
 is not really fixed. If a repeat is the first to call it serious, it is a finding of its
@@ -195,7 +218,7 @@ record gets a serious finding for it, with an ID that ends in `-fits`: a doubt.
 The lead fixes it, or declines it with a reason. The owner reads a declined one
 with its reason after the merge. The next time that reviewer reads the change,
 the brief says how its doubt was answered. On personal work it is a finding that
-is not serious.
+is not serious, but it is not small either: it needs a mark.
 
 A PR that covers only some of the approved lines can say so in its body, on
 one line of its own: `Covers: 1, 5, 7`. The brief shows this to the reviewers
@@ -208,7 +231,7 @@ after the review: `change review` on the same commit does not read the change
 again, so a line that was missed needs a new PR. The PR that closes out a
 card must account for every line no PR has covered. No code checks that.
 
-`change settle 42` lists the findings. Mark each one with
+`change settle 42` lists the findings. Mark each one that says `NOT MARKED` with
 `change settle 42 <finding-id> fixed`, or with `declined "<reason>"` or
 `follow-up "<reason>"`. Declined says the risk is not real, and why. A
 follow-up says it is real and stays for now, so a finding the reviewer
@@ -224,9 +247,9 @@ run. No code checks that.
 
 Also add `--owner` to any declined or follow-up finding that changes
 something the owner approved. It opens an owner card, and `land` waits for
-its approval. From then on, declining that finding or leaving it for a
-follow-up always needs `--owner`. Marking it `fixed` does not, because a
-fix is rechecked.
+its approval. From then on that finding is not small, and
+declining it or leaving it for a follow-up always needs `--owner`.
+Marking it `fixed` does not, because a fix is rechecked.
 
 After a fix, run `change review 42` again. Reviewers that finished an
 earlier round under the same approved text read only the diff since then
@@ -244,13 +267,44 @@ row is logged and the watchdog flags it to the Coordinator. It never blocks a
 review or a merge, and a check that fails is only logged.
 
 The review is complete when the last round is for the PR's head and its
-approved text, every configured reviewer finished it, every finding is
-marked, and every fix was rechecked in a later round.
+approved text, every configured reviewer finished it, every finding that is not
+small is marked, and every fix of one was rechecked in a later round.
 
 ## Landing
 
-Run `land 42` or `land --batch 42 43` from the checkout. The launcher
-prints the workflow and change IDs. Read the run with
+Run `land` from the checkout, without a number. It looks at every open PR of the
+repository, prints a `Ready:` line for each one it takes and a `Left out:` line
+with the reason for each other one, and starts one run that merges the ready ones
+together. A PR is ready when all of this holds:
+
+- It is open, not a draft, from this repository and goes to main.
+- The owner said yes to its request, the owner's comments are answered and its
+  review is complete, as steps 1 and 2 below say.
+- The required checks on its own head have passed. Checks that still run leave it out.
+- No other run has it.
+- It merges into main without a conflict, together with the ready PRs that have a
+  lower number.
+
+This form never opens a question for the owner. A question that has no answer yet
+leaves the PR out, and the reason names `land 42`, the form that asks it. A PR
+that should wait stays a GitHub draft. There is no other way to hold one.
+
+`land --look` prints the same lines and stops there. Nothing is merged and no run
+starts.
+
+`land 42` takes one PR alone. It is for an exception, such as to ask a question
+that needs the owner. It waits for that PR's checks and can open a card.
+
+A PR that breaks the batch comes out and the rest merge. It comes out when a check
+in the steps below refuses it by its number. When the tests fail on the combined
+commit, `land` tests the first half of the PRs, and halves again until it knows
+with which PR the failure starts. That one comes out and the rest is composed and
+tested again. When no job failed and GitHub only cancelled one, no PR is to blame
+and the run is refused.
+Each PR that comes out has a `compose` row with step `left-out`, its number and the
+reason. The message after the merge and the run's result name them too.
+
+The launcher prints the workflow and change IDs. Read the run with
 `t3 workflow show <run-id>` and use `change replay <id>` to print that
 change's log records in append order. `land` starts no model and judges
 no finding.
@@ -295,7 +349,7 @@ happens in two rare cases:
    raised and no head, so its answer holds for later versions until a reviewer
    raises a new doubt. A yes counts only if the card shows the text of every
    doubt that is open now. After an owner
-   card is approved, run `land` again.
+   card is approved, run `land` again. Only `land 42` opens these cards.
 3. Compose against current main. A single PR up to date with main can use
    its own head on dotfiles or with strict protection. Other protected
    repositories with missing or false `strict` always use an integration
@@ -318,17 +372,18 @@ happens in two rare cases:
    has each PR's number, head, title, Plane item and `Remaining:` text, and the
    override. If it cannot be written, no merge is sent.
    Read back the first parent and tree. A mismatch opens an urgent
-   fix-forward card. Record a merge receipt only after successful readback.
+   fix-forward card, or without a number the run is refused with that text. Record a merge receipt only after successful readback.
 5. After the merge, comment on each cited Plane item and move it to Done,
    or to In Progress when a PR body has a `Remaining: <what is left>` line.
-   Send the Coordinator's thread one message that names the declined and
-   follow-up findings. Those a reviewer called serious come first, whatever
+   Log what each repair says of its fault as one `caused-by` row, and copy a
+   fault with a number into the review log.
+   Send the Coordinator's thread one message that names every finding that was
+   not fixed. Those a reviewer called serious come first, whatever
    was decided about them, and are marked as serious. Main gets a message
    only when a serious finding was declined or, after an override, not
    marked. It names only those, with the reason. Log
    each declined serious finding as one `serious-declined` row. After an
-   override, the first message also names findings nobody marked. It says there
-   was no review only when the PR has no review record.
+   override, the first message says there was no review only when the PR has no review record.
    A failure here is logged and never changes the merge result. The messages
    and the rows use the marks as they were when `land` took the PR. After a
    restart, a part that the action log shows as done is not done again.
@@ -403,7 +458,7 @@ and usage against known runs. A single missed fault fails the check.
 For these commands only `stage=result` is terminal. Count once per
 `(change_id, action)` by terminal outcome in a UTC interval including
 the start and excluding the end. Keep refusals separate from successes.
-A `change-land` result counts a launch. The workflow result counts a
+A `change-land` result `ok` counts a launch, and `looked` a `land` that started none; its `look` is true for `land --look`. The workflow result counts a
 landing attempt. Intermediate rows such as `load`, `hint`, `review`,
 `circles`, `compose`, `merge` and `after-merge` never add usage. A missing or
 duplicate terminal row needs investigation. A confirmed merge has
@@ -418,6 +473,17 @@ that merged. It has `pr`, `head` (the PR's own head), `reviewer`,
 `finding` (the id `change settle` shows), `text` and `reason`. The rows
 count serious findings that were declined, not risks that turned out real.
 To find those, compare the rows with defects found later in the same code.
+
+`action=caused-by` is one repair that merged, with its `pr`. Its outcome is
+`fault`, `not-recent`, or `missing` when there is no line that can be read. A
+`fault` has `cause` (`OWNER/REPO#N`), and `named` (true or false) when the line
+says whether a reviewer had named it. The words are not in the row. They are in
+the review log, as an `escape` of the change that brought the fault in
+(`findings-contract.md`): `found_by` is the repair and `text` the line after the
+number. `head` and `round` are those of that change's last review on this
+machine, and are left out when there is none. One repair writes one of each,
+also when a run is carried on after a stop. The Monday page counts the rows and
+does not read the escape.
 
 Investigate any readback mismatch or missed seeded fault immediately.
 Change course if the receipts average more than two attempts per merge

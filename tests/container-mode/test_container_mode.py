@@ -26,7 +26,7 @@ LEAN = {"node", "python", "gh", "jq", "chezmoi", "loop-engine", "bookends-check"
 SCRIPTS = {"05_container_tools.sh", "06_t3_pin_log.sh", "20_apply_harness_config.sh", "47_install-gh-wrapper.sh", "64_retire_rust_lean_change_skill.sh", "65_agent_kit_install.sh", "69_retire_research_mise_install.sh", "76_git_credential_linux.sh", "77_git_identity_linux.sh"}
 URL = "http://cliproxyapi.cliproxyapi.svc.cluster.local"
 KEY_FILE = "/run/secrets/cliproxy/api-key"
-LEFT_OUT = [".codex", ".config/systemd", ".config/hypr", ".config/kitty", ".config/zellij", ".config/nvim", ".local/share/instances", ".ssh", "Library",
+LEFT_OUT = [".codex", ".config/systemd", ".config/hypr", ".config/udiskie", ".config/kitty", ".config/zellij", ".config/nvim", ".local/share/instances", ".ssh", "Library",
             ".config/mise/config.toml", ".config/mise/conf.d/00-personal.toml", ".config/mise/conf.d/linux.toml", ".local/bin/agent-desktop", ".local/bin/agent-session-copy", ".local/share/chromium-policies",
             ".local/share/initramfs-ssh-unlock",
             ".config/mise/conf.d/browse.toml", ".local/bin/agent-download", ".local/share/agent-harness/canonical/skills/using-browse"]
@@ -96,9 +96,6 @@ class ContainerHome(Scratch):
             self.assertFalse([p for p in self.managed if p == left or p.startswith(left + "/")], left)
         self.assertNotIn(".local/bin/git-author-guard", self.managed)   # the pre-push author guard is personal Linux only; script 82 is not in the pod's nine
 
-    def test_the_landing_log_copy_is_not_scheduled_in_the_pod(self):   # the desktop sends that copy to the pod, and the pod has no systemd
-        self.assertEqual({p for p in self.managed if "landing-log-copy" in p or "landing_log_copy_systemd" in p}, set())
-
     def test_the_steward_checks_are_in_the_pod(self):   # the pod runs the stewards, and they run these checks from ~/.local/share/steward-checks
         self.assertLessEqual({".local/share/steward-checks/burn-check.ts", ".local/share/steward-checks/package.json"}, self.managed)
 
@@ -116,25 +113,11 @@ class ContainerHome(Scratch):
         status = chezmoi(self.config, self.home, "status", "--exclude=externals").stdout.split("\n")
         self.assertEqual({line.split()[-1] for line in status if line}, SCRIPTS)   # exactly the kept scripts are still to run
 
-    def test_the_five_seat_instances_exist_on_a_pod_where_t3_has_not_written_its_settings_yet(self):   # playbook 05f37568
+    def test_one_claude_set_up_exists_with_its_window_on_a_pod_where_t3_has_not_written_its_settings_yet(self):   # playbook 05f37568
         instances = json.loads((self.home / ".t3/userdata/settings.json").read_text())["providerInstances"]
-        self.assertEqual({k for k in instances if k.startswith("seat-")}, {"seat-lead", "seat-builder", "seat-reviewer", "seat-scout", "seat-homelab-chat"})
-        self.assertFalse({"pi", "pi-lead"} & set(instances))   # Pi is not in the pod's tool set
-        for seat in ("lead", "builder", "reviewer", "scout"):
-            self.assertIn("--settings %s/.claude/fleet/seat-%s.json" % (self.home, seat), instances["seat-" + seat]["config"]["launchArgs"])
-            self.assertTrue((self.home / ".claude/fleet" / ("seat-%s.json" % seat)).exists())
-
-    def test_the_homelab_chat_seat_instance_is_on_the_pod_with_its_settings_file_mcp_file_and_hook(self):   # dotfiles#719: the pod's T3 hosts the #homelab lead
-        instance = json.loads((self.home / ".t3/userdata/settings.json").read_text())["providerInstances"]["seat-homelab-chat"]
-        fleet = self.home / ".claude/fleet"
-        self.assertEqual((instance["driver"], instance["enabled"]), ("claudeAgent", True))
-        self.assertEqual(instance["config"]["launchArgs"], "--settings %s/seat-homelab-chat.json --strict-mcp-config --mcp-config %s/mcp-homelab-chat.json" % (fleet, fleet))
-        self.assertEqual(sorted(json.loads((fleet / "mcp-homelab-chat.json").read_text())["mcpServers"]), ["hindsight"])
-        hook = self.home / ".local/share/agent-harness/hooks/homelab_chat_allowlist.py"
-        self.assertTrue(hook.exists(), "the hook script the settings file names is in the pod's home")
-        groups = json.loads((fleet / "seat-homelab-chat.json").read_text())["hooks"]["PreToolUse"]
-        self.assertEqual([g["matcher"] for g in groups], ["*"])
-        self.assertIn(str(hook), groups[0]["hooks"][0]["command"])
+        self.assertEqual(list(instances), ["claudeAgent"])   # Pi is not in the pod's tool set
+        self.assertEqual((instances["claudeAgent"]["driver"], instances["claudeAgent"]["enabled"], instances["claudeAgent"]["config"]), ("claudeAgent", True, {"autoCompactWindow": "500000"}))
+        self.assertFalse((self.home / ".claude/fleet").exists())
 
     def test_linked_environments_is_on_in_a_fresh_pods_t3_settings_with_no_script_run(self):   # a peer's `t3 environment link` fails while it is off
         self.assertIs(json.loads((self.home / ".t3/userdata/settings.json").read_text())["linkedEnvironmentsEnabled"], True)
@@ -160,35 +143,27 @@ class ContainerHome(Scratch):
         run = subprocess.run([sys.executable, str(self.home / ".local/share/agent-harness/hooks/refuse_pattern_kill.py")], input=payload, capture_output=True, text=True, env=env)
         self.assertEqual(run.returncode, 0, run.stderr)
 
-    def test_hook_entries_are_installed_when_node_is_there(self):
-        self.assertEqual([g["matcher"] for g in self.settings["hooks"]["PreToolUse"] if "hook.ts" in json.dumps(g)], ["^AskUserQuestion$"])
+    def test_the_coordinators_hook_entries_are_not_installed_although_a_checkout_is_there(self):
+        self.assertTrue((self.home / "git/coordinator/src/t3-hook/hook.ts").is_file())
+        self.assertNotIn("hook.ts", json.dumps(self.settings["hooks"]))
 
 
-@unittest.skipUnless(shutil.which("node"), "node is needed to print the hook entries")
 class FirstApplyHasNoNode(unittest.TestCase):
-    """The pod has no node when chezmoi renders settings.json on its first apply: the hook entries are skipped with a warning and the second apply adds them."""
-    def test_the_second_apply_installs_the_hook_entries_the_first_could_not_print(self):
+    """A fresh pod has no node and no python3 when chezmoi renders for the first time: the apply must succeed all the same."""
+    def test_the_first_apply_succeeds_before_node_and_python_are_there(self):
         tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, tmp, True)
         home, bare = tmp / "home", tmp / "bin"
-        (home / "git/coordinator/src/t3-hook").mkdir(parents=True)
-        (home / "git/coordinator/src/t3-hook/hook.ts").write_text(HOOK)
+        home.mkdir()
         bare.mkdir()
-        for tool in IMAGE_TOOLS:   # what the first apply's PATH has here: shell, coreutils, git, curl, jq, unzip, chezmoi, mise. No node, no python3 (the PATH leaves them out so the test shows the no-node first apply).
+        for tool in IMAGE_TOOLS:   # what the first apply's PATH has here: shell, coreutils, git, curl, jq, unzip, chezmoi, mise. No node, no python3.
             if shutil.which(tool) and not os.path.lexists(bare / tool):
                 (bare / tool).symlink_to(shutil.which(tool))
         config = tmp / "chezmoi.yaml"
         config.write_text(CONFIG % ("personal", ""))
         first = chezmoi(config, home, "apply", "--exclude=scripts,externals", path=str(bare))
         self.assertEqual(first.returncode, 0, first.stderr)
-        self.assertIn("did not print its settings entries", first.stderr)
-        self.assertNotIn("hooks", {k for k in json.loads((home / ".claude/settings.json").read_text()) if "hook.ts" in json.dumps(json.loads((home / ".claude/settings.json").read_text())[k])})
-        node_dir = tmp / "node-bin"
-        node_dir.mkdir()
-        (node_dir / "node").symlink_to(shutil.which("node"))
-        second = chezmoi(config, home, "apply", "--exclude=scripts,externals", path="%s:%s" % (bare, node_dir))
-        self.assertEqual(second.returncode, 0, second.stderr)
-        self.assertIn("hook.ts", (home / ".claude/settings.json").read_text())
+        self.assertIn("hooks", json.loads((home / ".claude/settings.json").read_text()))
 
 
 class T3SettingsMerge(unittest.TestCase):

@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Turn any mix of inputs into small readable files for the extraction workers. No judgment.
 
-Usage: adapt_inputs.py OUT_DIR [--intent FILE ...] [--shartifact FILE ...] [--workitem FILE ...] [--transcript CUT_DIR ...] [--kind-file KIND=PATH ...]
+Usage: adapt_inputs.py OUT_DIR [--intent FILE ...] [--shartifact FILE ...] [--workitem FILE ...] [--transcript CUT_DIR ...] [--thread FILE ...] [--kind-file KIND=PATH ...]
 Inputs are saved files, never live reads (a run can be repeated and its inputs kept with the audit); references/inputs.md gives the command that saves each kind.
   --intent       an approved intent or spec, a Markdown file
   --shartifact   a shartifacts page and its comment threads (JSON saved from get_artifact and artifact_comments)
   --workitem     a GitHub or Plane work item, or a list of them (JSON)
   --transcript   the folder cut_window.py wrote for one session record (Claude Code, Codex, Pi, Cursor or Antigravity)
+  --thread       the owner's side of one T3 thread (JSON written by standing.py inputs)
   --kind-file    the same for any adapter kind in adapters/__init__.py, so a new kind needs no new flag
 Each flag may be repeated, and any mix is read. Writes into OUT_DIR, first removing the files an earlier run left there:
   sources/NNN-<kind>-<name>.md   the units of one input, each under `## <ref> at <time> [written by: <who>]`, in files of about 45,000 characters, never split inside a unit larger than that
@@ -52,7 +53,7 @@ def cli(argv, stats):
         jobs.append((kind, path))
     if not jobs:
         stats["reason"] = "no input"
-        print("adapt_inputs.py: give at least one input (--intent, --shartifact, --workitem, --transcript)", file=sys.stderr)
+        print("adapt_inputs.py: give at least one input (--intent, --shartifact, --workitem, --transcript, --thread)", file=sys.stderr)
         return 2
     docs, failures = [], []
     for kind, path in jobs:

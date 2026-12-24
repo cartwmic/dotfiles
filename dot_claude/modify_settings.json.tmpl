@@ -1,14 +1,15 @@
 #!/bin/sh
 # Own a few keys in ~/.claude/settings.json and keep everything else Claude Code writes there.
-# model + modelSettings (both desktop profiles): the default is Opus 5.5 at medium effort, as in Pi. model is set on every apply.
-# Claude Code ignores a top-level effortLevel in user settings for Opus 5.5 (it reads modelSettings), so medium is seeded under
-# modelSettings.claude-opus-5-5.effortLevel only when absent: a level picked later with /effort or /model is kept.
+# model + modelSettings (both desktop profiles): the default comes from session_default in seats/seats.json, the row Pi uses too: Opus 5.6 at
+# medium effort on personal, Opus 5.5 at medium effort on work. model is set on every apply.
+# Claude Code ignores a top-level effortLevel in user settings for these models (it reads modelSettings), so the effort is seeded under
+# modelSettings.<model>.effortLevel only when absent: a level picked later with /effort or /model is kept, and so is an older model's entry.
 # promptCacheTtl (both desktop profiles): "1h" keeps the main conversation's prompt cache for an hour instead of five minutes (Claude Code
 # v2.1.242+; settings-reference#promptcachettl). The hub routes through an API key, so Claude Code would otherwise use the 5 minute default.
 # 1 hour cache writes cost more than 5 minute writes. Set on every apply. CLAUDE_CODE_PROMPT_CACHE_TTL in the environment still wins.
 # advisorModel (both desktop profiles): turns on Claude Code's experimental advisor tool (code.claude.com/docs/en/advisor) with Fable 5.2 as the
 # advisor. The id is the same form as model above (Anthropic ids, which CLIProxy also serves as claude-fable-5-2). Fable 5.2 is the only advisor
-# a Fable 5.2 main model accepts, and ranks above the Opus 5.5 default, so it is accepted for any main model here. Set on every apply.
+# a Fable 5.2 main model accepts, and ranks above the Opus defaults, so it is accepted for any main model here. Set on every apply.
 # Personal switches it off in every session (env.CLAUDE_CODE_DISABLE_ADVISOR_TOOL = "1", which wins over advisorModel, a seat file's too); set that value to "0" to have it back.
 # That value and four more things are one change with one switch, CALLER_LIMITS below: see there before you revert it.
 # The advisor needs the Anthropic API or Claude Platform on AWS: it is not available on Bedrock, Vertex or Foundry, where it is silently not attached.
@@ -22,31 +23,28 @@
 # SessionStart playbook hook (axon-work-computer only): runs the private playbook's bin/playbook-context so the session starts
 # with that repo's context; stdout becomes session context. It is silent when the playbook is not cloned. The entry is found by
 # the playbook path in its command: other profiles remove only that entry, and user-added hooks are never touched.
-# T3 hook (the work profile, the agent host pod and a personal machine whose local data sets instances.coordinator.repo; NOT the personal desktop by default: .chezmoitemplates/coordinator_hook_off, which also governs the lead turn-end Stop hook below; and only while <repo>/src/t3-hook/hook.ts exists at apply time): the coordinator's hook prints the
+# T3 hook (the work profile only: .chezmoitemplates/coordinator_hook_off, which also governs the lead turn-end Stop hook below; and only while <repo>/src/t3-hook/hook.ts exists at apply time): the coordinator's hook prints the
 # settings entries it needs (`hook.ts --print-settings-json`; src/t3-hook/settings-entries.ts and the "Settings" section of
 # src/t3-hook/README.md there). Each apply installs exactly those entries, in the order printed, one group per entry, so a change to
 # what the hook needs reaches every profile with no edit here. The template reads no hook source text. Each profile runs its own
 # coordinator, so it gets its own repo and state dir:
-#   personal            repo instances.coordinator.repo, else the personal default; state $HOME/.local/share/coordinator
 #   axon-work-computer  repo instances.coordinator.repo, else $HOME/coordinator-work (docs/work-instance-handoff.md there);
 #                       state $HOME/.local/share/coordinator-work (docs/work-instance.md there)
 # The instances.coordinator.enabled flag is not read, so chezmoi never has to manage the daemon's unit. Each command runs the hook with
 # COORDINATOR_STATE_DIR set (the $HOME in it expands when the hook runs, not here) and starts node with the words of .chezmoitemplates/node_hook_launcher
-# (the node flags, and on the personal profile Node's compile cache under the XDG cache folder in front; the Cursor install uses the same words), then the entry's args. failClosed ends the command
+# (the Cursor install uses the same words), then the entry's args. failClosed ends the command
 # with "|| exit 2" (a failing hook blocks the call). t3Only starts it with the T3CODE_THREAD_ID guard, so it does nothing outside a T3 session.
 # They are found by "src/t3-hook/hook.ts" in their command: each apply drops them from every event and appends the printed ones.
 # Off (no hook file, or termux), they are removed. A checkout that cannot print its entries (an older hook without the flag, output that
 # is not schema 1 JSON, or a run that fails here) keeps the entries it already has: nothing is added or removed, and one line goes to stderr.
 # An agent applies on the work Mac only with Michael's confirmation for that action.
-# agentHost.removeCoordinatorHook (personal profile only, local data, default false; .chezmoitemplates/agent_host_config): true puts the hook in the
-# Off state above without looking for a hook file or running it, so the entries are removed. It is the cutover switch for omarchy, once the
-# coordinator runs on the agent host. Flip it back to false and apply this file to bring the entries back. It changes only this file.
-# Lead turn-end Stop hook (both desktop profiles): one Stop group running hooks/lead_turn_end.py, which asks `coordinator t3 turn-end` when a lead thread ends a turn. It is
+# Every personal machine is in the Off state above (.chezmoitemplates/coordinator_hook_off): no hook file is looked for or run, and the entries are removed.
+# Lead turn-end Stop hook (the work profile only): one Stop group running hooks/lead_turn_end.py, which asks `coordinator t3 turn-end` when a lead thread ends a turn. It is
 # registered here, in the user-level settings every T3 provider instance reads, and not in a seat file: the default `claudeAgent` instance has no seat file, so a lead thread
 # there (the sweep lead) never ran it. Seat files carry no copy, so a thread on seat-lead gets it once. The script skips the seats that must not be asked (builder, planner,
 # reviewer, scout, computer, coordinator, homelab-chat: its COORDINATOR_SEAT), a session with no T3CODE_THREAD_ID, a session with no seat that the ledger does not name a lead workstream's
 # thread (one the owner opens), and a one-shot `claude -p` a lead's shell started (it inherits the lead's seat and thread). See the script's docstring. The checkout and state directory are this profile's own
-# coordinator, the places the Pi extension uses. agentHost.removeCoordinatorHook removes the group, as it removes the coordinator hook. It fails open: a missing script or python3 allows the stop.
+# coordinator, the places the Pi extension uses. On a personal machine the group is removed, as the coordinator hook is. It fails open: a missing script or python3 allows the stop.
 # Pattern-kill guard (both desktop profiles): a PreToolUse hook on Bash and Monitor (both run shell commands) that refuses pkill and killall, so an agent's pattern kill
 # cannot hit another agent's jobs (the script is dot_local/share/agent-harness/hooks/refuse_pattern_kill.py, agent-harness README,
 # "Pattern-kill guard"). The entry is found by that script's path in its command: each apply drops it and appends the current one.
@@ -80,17 +78,14 @@ HOOK_COMMAND='p="$HOME/.local/share/agent-harness/external-skills/axon-agents-pl
 HOOK_MARKER='axon-agents-playbook/bin/playbook-context'
 {{- $t3repo := "" }}
 {{- $t3state := "" }}
-{{- if eq .profile "personal" }}
-{{-   $t3repo = includeTemplate "instance_repo" (dict "root" . "name" "coordinator") }}
-{{-   $t3state = "$HOME/.local/share/coordinator" }}
-{{- else if eq .profile "axon-work-computer" }}
+{{- if eq .profile "axon-work-computer" }}
 {{-   $t3repo = includeTemplate "instance_repo" (dict "root" . "name" "coordinator") }}
 {{-   $t3state = "$HOME/.local/share/coordinator-work" }}
 {{- end }}
 {{ $t3hook := printf "%s/src/t3-hook/hook.ts" $t3repo }}
 {{- $t3printed := "" }}
 {{- if eq (includeTemplate "coordinator_hook_off" .) "true" }}
-{{- /* agentHost.removeCoordinatorHook: the coordinator runs elsewhere (the agent host). T3_WANT=false is mode off: the printed entries are neither looked for nor run, and the installed ones are removed. */ -}}
+{{- /* A personal machine: the coordinator repository is retired. T3_WANT=false is mode off: the printed entries are neither looked for nor run, and the installed ones are removed. */ -}}
 T3_WANT=false
 {{- else if and $t3repo (stat $t3hook) }}
 {{- /* Run at render time. A checkout that cannot print its entries gives "" here, and the modify script then keeps what is installed. */ -}}
@@ -108,10 +103,7 @@ T3_MARKER='src/t3-hook/hook.ts'
 {{- $leadRepo := includeTemplate "instance_repo" (dict "root" . "name" "coordinator") }}
 {{- $leadState := joinPath .chezmoi.homeDir ".local/share/coordinator" }}
 {{- if eq .profile "axon-work-computer" }}{{ $leadState = joinPath .chezmoi.homeDir ".local/share/coordinator-work" }}{{ end }}
-{{- /* Personal leads hand decisions up with t3_thread_send (P-24), so the refusal's `ledger open` line is rewritten there; the work profile keeps it. */ -}}
-{{- $leadEscalation := "" }}
-{{- if eq .profile "personal" }}{{ $leadEscalation = " --escalation native-t3" }}{{ end }}
-{{- $leadCommand := printf `g="$HOME/.local/share/agent-harness/hooks/lead_turn_end.py"; [ -r "$g" ] || exit 0; python3 "$g" --repo %s --state %s%s; [ $? -eq 2 ] && exit 2; exit 0` (includeTemplate "shquote" $leadRepo) (includeTemplate "shquote" $leadState) $leadEscalation }}
+{{- $leadCommand := printf `g="$HOME/.local/share/agent-harness/hooks/lead_turn_end.py"; [ -r "$g" ] || exit 0; python3 "$g" --repo %s --state %s; [ $? -eq 2 ] && exit 2; exit 0` (includeTemplate "shquote" $leadRepo) (includeTemplate "shquote" $leadState) }}
 {{- if eq (includeTemplate "coordinator_hook_off" .) "true" }}
 LEAD_STOP_WANT=false
 {{- else }}
@@ -144,14 +136,12 @@ SHARTIFACT_VOUCH_MARKER='hooks/shartifact_vouch_gate.py'
 T3_TEXT_COMMAND={{ includeTemplate "shquote" (includeTemplate "t3_text_gate_command" (dict "harness" "claude")) }}
 {{- end }}
 
-# Personal only: which T3 thread calls and what it may use (hooks/caller_limits.py), its role lines again after a shortened history, and no stop for a building helper (first line `Seat: Builder`) while its own jobs run.
-# One switch for these three, DENY_TOOLS and the advisor value. false takes all five out and leaves every other entry. To revert the change that brought them, set false and apply first: the script of before does not know them.
+# Personal only: which T3 thread calls and what it may use (hooks/caller_limits.py), and its role lines again after a shortened history.
+# One switch for these two, DENY_TOOLS and the advisor value. false takes all four out and leaves every other entry. To revert the change that brought them, set false and apply first: the script of before does not know them.
 CALLER_LIMITS={{ eq .profile "personal" }}
 CALLER_COMMAND={{ includeTemplate "shquote" (includeTemplate "caller_limits_command" "claude") }}
 CALLER_MARKER='hooks/caller_limits.py'
 REMIND_COMMAND='g="$HOME/.local/share/agent-harness/hooks/caller_limits.py"; [ -r "$g" ] || exit 0; /usr/bin/python3 -I "$g" --remind; exit 0'
-JOBS_STOP_COMMAND='h="$HOME/.local/share/agent-harness"; [ -r "$h/hooks/stop_running_jobs.py" ] || exit 0; /usr/bin/python3 -I "$h/hooks/caller_limits.py" --is-building-helper 2>/dev/null || exit 0; python3 "$h/hooks/stop_running_jobs.py"; [ $? -eq 2 ] && exit 2; exit 0'
-JOBS_STOP_MARKER='hooks/stop_running_jobs.py'
 # Personal only: tools no Claude session gets. To give one back, remove its line. Pages go on shartifacts, not Artifact; the other four were used once in three weeks.
 DENY_TOOLS='
 Artifact
@@ -199,7 +189,9 @@ if [ "$T3_WANT" = true ]; then
   fi
 fi
 
-exec jq -s --argjson want "$WANT" --argjson codemode "$CODE_MODE_WANT" --arg cmd "$HOOK_COMMAND" --arg marker "$HOOK_MARKER" \
+{{ $policy := include "dot_local/share/agent-harness/seats/seats.json" | fromJson -}}
+{{- $session := get $policy.models (get $policy.session_default (ternary "personal" "work" (eq .profile "personal"))) -}}
+exec jq -s --argjson session {{ includeTemplate "shquote" (dict "model" $session.model "effort" $session.effort | toJson) }} --argjson want "$WANT" --argjson codemode "$CODE_MODE_WANT" --arg cmd "$HOOK_COMMAND" --arg marker "$HOOK_MARKER" \
   --arg t3mode "$T3_MODE" --argjson t3printed "$T3_JSON" \
   --arg t3repo "$T3_REPO" --arg t3state "$T3_STATE" --arg t3node "$T3_NODE" --arg t3marker "$T3_MARKER" \
   --argjson hubwant "$HUB_WANT" --arg huburl "$HUB_URL" --arg hubhelper "$HUB_HELPER" \
@@ -208,7 +200,7 @@ exec jq -s --argjson want "$WANT" --argjson codemode "$CODE_MODE_WANT" --arg cmd
   --argjson leadwant "$LEAD_STOP_WANT" --arg leadcmd "$LEAD_STOP_COMMAND" --arg leadmarker "$LEAD_STOP_MARKER" \
   --argjson acwant "$AGENT_CHECK_STOP_WANT" --arg accmd "$AGENT_CHECK_STOP_COMMAND" --arg acmarker "$AGENT_CHECK_STOP_MARKER" \
   --argjson svwant "$VOUCH_WANT" --argjson personal {{ eq .profile "personal" }} --argjson limits "$CALLER_LIMITS" --arg denytools "$DENY_TOOLS" \
-  --arg callercmd "$CALLER_COMMAND" --arg callermarker "$CALLER_MARKER" --arg remindcmd "$REMIND_COMMAND" --arg jobscmd "$JOBS_STOP_COMMAND" --arg jobsmarker "$JOBS_STOP_MARKER" \
+  --arg callercmd "$CALLER_COMMAND" --arg callermarker "$CALLER_MARKER" --arg remindcmd "$REMIND_COMMAND" \
   --arg svmcpcmd "$SHARTIFACT_VOUCH_MCP_COMMAND" --arg svbashcmd "$SHARTIFACT_VOUCH_BASH_COMMAND" --arg svmarker "$SHARTIFACT_VOUCH_MARKER" {{ if eq .profile "personal" }}--arg t3textcmd "$T3_TEXT_COMMAND" {{ end }}'
   def ours: (.command? // "") | contains($marker);
   def count_ours: [.hooks.SessionStart[]?.hooks[]? | select(ours)] | length;
@@ -285,10 +277,9 @@ exec jq -s --argjson want "$WANT" --argjson codemode "$CODE_MODE_WANT" --arg cmd
   def ensure_browse:
     strip("PreToolUse"; (.command? // "") | startswith($browsemarker)) | check("Bash|Monitor|Write|Edit|MultiEdit|NotebookEdit|Read|mcp__.*"; $browsecmd; 30);
   def ensure_lead_stop:
-    strip("Stop"; holds($leadmarker) or holds($acmarker) or holds($jobsmarker))
+    strip("Stop"; holds($leadmarker) or holds($acmarker) or holds("hooks/stop_running_jobs.py"))  # the last one is retired
     | (if $leadwant then on_stop($leadcmd) else . end)
-    | (if $acwant then on_stop($accmd) else . end)
-    | (if $limits then on_stop($jobscmd) else . end);
+    | (if $acwant then on_stop($accmd) else . end);
   # First in the pipeline: an event that holds only ours must not keep its place while the hook entries below are re-added after it.
   def strip_first:
     def ours: holds($svmarker) or holds($callermarker){{ if eq .profile "personal" }} or holds("hooks/t3_text_gate.py"){{ end }} or ((.command? // "") | test("hooks/comment_sync_(gate|inject)[.]py"));  # the last two are retired
@@ -336,10 +327,10 @@ exec jq -s --argjson want "$WANT" --argjson codemode "$CODE_MODE_WANT" --arg cmd
     error("~/.claude/settings.json must be a JSON object")
   end
   | .cleanupPeriodDays = 365
-  | .model = "claude-opus-5-5"
+  | .model = $session.model
   | .promptCacheTtl = "1h"
   | .advisorModel = "claude-fable-5-2"
-  | .modelSettings["claude-opus-5-5"].effortLevel //= "medium"
+  | .modelSettings[$session.model].effortLevel //= $session.effort
   | ensure_hub  # before the hook defs: they delete and re-append .hooks, so anything added after it would reorder on the next apply
   | ensure_code_mode
   | (if $limits then .env.CLAUDE_CODE_DISABLE_ADVISOR_TOOL = "1" elif $personal then drop_env("CLAUDE_CODE_DISABLE_ADVISOR_TOOL") else . end)

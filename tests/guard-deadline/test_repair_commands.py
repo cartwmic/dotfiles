@@ -1,4 +1,4 @@
-"""The stop and repair commands of the README are for the owner's own terminal. Read word for word from the README, so a changed command has to be refused again before it can land."""
+"""The stop and put-back commands of the README are for the owner's own terminal. Read word for word from the README, so a changed command has to be refused again before it can land."""
 import re
 import shutil
 import sys
@@ -14,16 +14,14 @@ README = apps.ROOT / "dot_local/share/agent-harness/README.md.tmpl"
 def commands():
     """{what it does: the command} from the section "When a check runs out of time"."""
     section = README.read_text().split("\n### When a check runs out of time\n")[1].split("\n### ")[0]
-    repair, stop, put_back = (block.strip() for block in re.findall(r"```sh\n(.*?)```", section, re.S))
-    more = re.search(r"On a personal computer add `( [^`]+)`", section).group(1)
-    return {"repair": repair, "repair on a personal computer": repair + more, "stop": stop, "put back": put_back}
+    stop, put_back = (block.strip() for block in re.findall(r"```sh\n(.*?)```", section, re.S))
+    return {"stop": stop, "put back": put_back}
 
 
 @unittest.skipUnless(all(map(shutil.which, ("chezmoi", "jq", "node"))), "chezmoi, jq and node needed")
 class RepairCommands(unittest.TestCase):
     def test_the_section_holds_the_commands_it_describes(self):
         found = commands()
-        self.assertIn(" revert ", found["repair"])
         self.assertTrue(found["stop"].startswith("mv "), found["stop"])
         self.assertTrue(found["put back"].startswith("chezmoi apply --force "), found["put back"])
 

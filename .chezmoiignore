@@ -67,19 +67,17 @@ scripts/
 .codex/*
 !.claude/CLAUDE.md
 !.claude/settings.json
+{{- if eq .profile "axon-work-computer" }}
+# The settings files of the separate Claude set-ups, for the work computer only: it still runs on them, and its installed files do not change. Every other
+# machine has one Claude set-up, so .claude/* above keeps this folder out there and .chezmoiremove deletes the files an earlier apply installed.
+# scripts/harness_parity.py fails when another profile gets one of these files.
 !.claude/fleet
-{{- if ne .profile "axon-work-computer" }}
-.claude/fleet/seat-planner.json
 {{- end }}
 !.claude/agents
 !.codex/AGENTS.md
 !.codex/config.toml
 !.codex/rules
 !.codex/hooks.json
-# The isolated claude-judge settings: personal Linux only, not container mode, like the pi instance. No consumer; activation is a separate decision.
-{{- if or (ne .profile "personal") (ne .chezmoi.os "linux") (includeTemplate "container" . | fromJson).enabled }}
-.claude/fleet/judge.json
-{{- end }}
 # Retired staging tree: Termux is first-class via profile "termux"
 # (.termux/, bin/*-jump, .ssh). Keep the git `termux/` docs/helpers, but do
 # not deploy them to ~/termux on any profile.
@@ -142,6 +140,8 @@ bin/**
 {{- if ne .profile "personal" }}
 # fleet-view: the one-screen check-in Main posts from the personal T3 coordination stack (open questions, lead threads, runs, agent-ops state). The work profile has none of that stack (WORK-1), so it does not get the command.
 .local/bin/fleet-view
+# homelab-chat-live-check: it runs against the shared Claude set-up of the machine that hosts the homelab chat. A copy installed earlier on the work computer is left as it is.
+.local/bin/homelab-chat-live-check
 {{- end }}
 
 {{- if ne .profile "personal" }}
@@ -172,6 +172,7 @@ bin/**
 # The check of public text in T3's own pull request and issue tools (it reuses vouch_adapter.py).
 .local/share/agent-harness/hooks/t3_text_gate.py
 .local/share/agent-harness/hooks/t3_text_leak.py
+.local/share/agent-harness/hooks/t3_text_header.py
 .pi/agent/extensions/t3-text-gate
 .pi/agent/extensions/t3-text-gate/**
 {{- end }}
@@ -343,9 +344,11 @@ Library/LaunchAgents/local.heavy-gate-watchdog.plist
 {{- end }}
 
 {{- if not (and (eq .chezmoi.os "linux") (eq .profile "personal")) }}
-# 1Password windows in screen shares on the Omarchy box (Hyprland): personal Linux only. The work profile has no Linux desktop.
+# 1Password windows in screen shares on the Omarchy box (Hyprland), and the disk automounter's rule for disk images: personal Linux only. The work profile has no Linux desktop.
 .config/hypr
 .config/hypr/**
+.config/udiskie
+.config/udiskie/**
 {{- end }}
 
 {{- if not (and (eq .chezmoi.os "linux") (eq .profile "personal")) }}
@@ -360,17 +363,6 @@ Library/LaunchAgents/local.heavy-gate-watchdog.plist
 {{- if or (ne .chezmoi.os "linux") (not (stat (joinPath (toString .chezmoi.destDir) ".config/systemd/user/session-cost.timer"))) }}
 # Retires the daily session-cost timer (2026-12-22): runs only on a Linux host that still has session-cost.timer; it removes the timer, so later applies skip it.
 86_retire_session_cost_timer.sh
-{{- end }}
-
-{{- $landingLogCopy := and (eq .chezmoi.os "linux") (eq .profile "personal") (not (includeTemplate "agent_host_config" . | fromJson).disableTimers) }}
-{{- if not $landingLogCopy }}
-# landing-log-copy (once a day the desktop sends the agent host a cut-down copy of its landing log, for the weekly mistakes report): the timer units. Personal Linux only, and not
-# with agentHost.disableTimers; container mode leaves them out below. Off: chezmoi leaves the units alone; the load script stops the timer and removes them.
-.config/systemd/user/landing-log-copy.service
-.config/systemd/user/landing-log-copy.timer
-{{- end }}
-{{- if and (not $landingLogCopy) (not (stat (joinPath (toString .chezmoi.destDir) ".config/systemd/user/landing-log-copy.timer"))) }}
-87_landing_log_copy_systemd.sh
 {{- end }}
 
 {{- if or (ne .chezmoi.os "linux") (not (stat (joinPath (toString .chezmoi.destDir) ".config/systemd/user/schedules-check.timer"))) }}
@@ -454,14 +446,8 @@ Personal Linux is the only place the timer can run, so `true` anywhere else fail
 95_mac_backup_systemd.sh
 {{- end }}
 
-{{- if or (ne .profile "personal") (ne .chezmoi.os "darwin") }}
-# Coordinator LaunchAgent unit (cartwmic/coordinator): personal macOS.
-# They are inert copies; only the reconcile script puts a unit in ~/Library/LaunchAgents, and only for an opted-in instance.
-.local/share/instances/launchd/local.coordinatord.plist
-{{- end }}
-
 {{- if or (ne .profile "axon-work-computer") (ne .chezmoi.os "darwin") }}
-# The work coordinator's unit (Matrix; cartwmic/coordinator docs/work-instance.md): work macOS only, inert like the others.
+# The work coordinator's unit (Matrix; cartwmic/coordinator docs/work-instance.md): work macOS only. An inert copy: only the reconcile script puts a unit in ~/Library/LaunchAgents, and only for an opted-in instance.
 .local/share/instances/launchd/local.coordinatord.work.plist
 # Client-only RustDesk (control other machines, never reachable): work macOS only. Personal hosts run configure_rustdesk.sh instead.
 .local/user_scripts/configure_rustdesk_client.sh
@@ -599,8 +585,6 @@ Library/LaunchAgents/local.session-keepalive.plist
 .local/bin/dotfiles-apply
 # The T3 pin check reads the personal coordinator's inbox and the budget-steward checkout; run by hand now that the schedules-check unit is retired (docs/profiles.md).
 .local/user_scripts/t3_pin_check.py
-# The coordinator on PATH for the homelab chat seat's post (`coordinator lead post HomelabChat`): personal only (docs/profiles.md).
-.local/bin/coordinator
 # kgate-split serves a work queue from this host's LAN address to pods on the personal homelab cluster: personal only (docs/profiles.md).
 .local/bin/kgate-split
 .pi/agent/extensions/openrouter-gate
@@ -749,7 +733,7 @@ Library/Preferences/pnpm/**
 # Run scripts: only the nine below run (the tools, the pin log, the harness config, agent-kit, the gh wrapper, the two git settings a pod needs to push and commit, and the removal of the retired research install a pod from before its retirement still holds). A script nobody listed is left out, so a new one never reaches the pod unseen, and plain `chezmoi verify` has no always-pending run_after
 # script to fail on (c6). The list is computed, not written: every run_ script in the source root, minus these.
 {{- $keep := list "05_container_tools.sh" "06_t3_pin_log.sh" "20_apply_harness_config.sh" "47_install-gh-wrapper.sh" "64_retire_rust_lean_change_skill.sh" "65_agent_kit_install.sh" "76_git_credential_linux.sh" "69_retire_research_mise_install.sh" "77_git_identity_linux.sh" }}
-{{- /* The tenth script runs only where STEWARD_HOSTNAME is agent-host: the pod's T3 container. The coordinatord container (same home volume, no such env) leaves it out. */}}
+{{- /* The tenth script runs only where STEWARD_HOSTNAME is agent-host: the pod's T3 container. */}}
 {{- if eq (env "STEWARD_HOSTNAME") "agent-host" }}
 {{-   $keep = append $keep "95_agent_host_coordinator_thread_id.sh" }}
 {{- end }}
@@ -764,6 +748,8 @@ Library/Preferences/pnpm/**
 .config/systemd/**
 .config/hypr
 .config/hypr/**
+.config/udiskie
+.config/udiskie/**
 .config/kitty
 .config/kitty/**
 .config/zellij
@@ -786,7 +772,7 @@ Library/Preferences/pnpm/**
 .local/bin/git-author-guard
 .local/share/initramfs-ssh-unlock
 .local/share/initramfs-ssh-unlock/**
-# (mistakes-report stays: steward-retro-mistakes-report runs it on the pod, Mondays 07:30.)
+# (mistakes-report stays installed. steward-retro-mistakes-report ran it in the pod until 2026-12-23 and runs on the desktop since; if its approval row names the pod again, it needs the command here.)
 # No sshd in the pod, and the jump-host aliases need local data the pod does not have.
 .ssh
 .ssh/**
@@ -827,8 +813,6 @@ Library/Preferences/pnpm/**
 {{- else }}
 # Not container mode: the container-only files.
 .config/mise/conf.d/container.toml
-# The coordinatord keeper parks and unparks the coordinatord container beside the pod's T3 (docs/container-mode.md).
-.local/bin/coordinatord-keeper
 05_container_tools.sh
 06_t3_pin_log.sh
 # The agent host pod's Coordinator thread id (container mode and STEWARD_HOSTNAME=agent-host only): omarchy keeps its own coordinator-thread-id file.

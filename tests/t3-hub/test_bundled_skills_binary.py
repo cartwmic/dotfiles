@@ -1,5 +1,4 @@
-"""What the installed Claude Code lists to the model under each personal seat file: the only bundled skill is workflow-authoring, on the seats that have the Workflow tool, and the four roles
-have every tool that a run with no denials has, Artifact included, except Advisor on the three roles whose T3 instance turns it off.
+"""What the installed Claude Code offers the model: on a personal machine every tool but the six its settings switch off, and under the work computer's seat files no bundled skill.
 
 .chezmoitemplates/fleet_seat keeps Claude Code's bundled skills on (with disableBundledSkills true the Workflow tool carries its whole 20K-char
 authoring reference in every request) and turns every bundled skill but workflow-authoring off by name, because skillOverrides has no wildcard.
@@ -23,7 +22,7 @@ from pathlib import Path
 
 from test_fizzy_grove_binary import find_binary
 import test_t3_hub as hub  # a module import, so its test classes are not collected a second time here
-from test_t3_hub import EVERY_TOOL_SEATS, FIXTURE, UNUSED_TOOLS, denies_unused, fleet_env, run_script, seats_for
+from test_t3_hub import FIXTURE, KEEP, UNUSED_TOOLS, WORK, expected_deny, fleet_env, run_script
 
 # A login that exists nowhere, and the name T3 gives its sessions. Claude Code offers Artifact only to a session with both that also reaches Anthropic's own
 # address; an API key, a plain `claude -p` or another base URL never gets it.
@@ -96,10 +95,17 @@ def certificate(folder):
     return cert, context
 
 
-def first_request(binary, settings, login=False, extra_env=None):
+def user_settings(env):
+    """The user-level settings file that an apply writes on a new personal machine. Its hooks are left out: they are not under test and would run."""
+    settings = json.loads(run_script(env.render("dot_claude/modify_settings.json.tmpl"), "{}"))
+    settings.pop("hooks", None)
+    return settings
+
+
+def first_request(binary, settings, login=False, extra_env=None, user=None):
     """The model request with the most tools (the main one, not a title or quota call) from one `claude -p` under settings (a file or JSON text).
     With login it runs as a T3 session with the fake login and an advisor model switched on (Claude Code 2.1.355 offers the fake login no Advisor without both; a real login gets it), and the stand-in answers as
-    api.anthropic.com. extra_env is what the role's T3 instance adds to the environment."""
+    api.anthropic.com. extra_env is what the T3 set-up adds to the environment; user is the user-level settings, by default only an advisor model."""
     StandIn.bodies = []
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), StandIn)
     threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
@@ -111,7 +117,7 @@ def first_request(binary, settings, login=False, extra_env=None):
                 (Path(home) / ".claude").mkdir()
                 (Path(home) / ".claude/.credentials.json").write_text(json.dumps(FAKE_LOGIN))
                 (Path(home) / ".claude.json").write_text(json.dumps(FAKE_ACCOUNT))
-                (Path(home) / ".claude/settings.json").write_text('{"advisorModel": "claude-fable-5-2"}')
+                (Path(home) / ".claude/settings.json").write_text(json.dumps(user or {"advisorModel": "claude-fable-5-2"}))
                 cert, StandIn.tls = certificate(home)
                 env.update(CLAUDE_CODE_ENTRYPOINT="t3-code", HTTPS_PROXY=url, NODE_EXTRA_CA_CERTS=cert, CLAUDE_CODE_ENABLE_DEPRECATED_ADVISOR="1", **(extra_env or {}))
             else:
@@ -125,7 +131,7 @@ def first_request(binary, settings, login=False, extra_env=None):
 
 
 def listed_skills(request):
-    """The skill names in the listing block of the request, and the Workflow tool's description length (None when the tool is absent)."""
+    """The skill names in the listing block of the request."""
     names = []
     for message in request["messages"]:
         parts = message["content"] if isinstance(message["content"], list) else [{"text": message["content"]}]
@@ -133,8 +139,7 @@ def listed_skills(request):
             text = part.get("text", "")
             if LIST_HEAD in text:
                 names += re.findall(r"(?m)^- ([A-Za-z0-9:_-]+):", text.split(LIST_HEAD, 1)[1].split("<total_tokens>")[0])
-    workflow = [len(t["description"]) for t in request.get("tools", []) if t["name"] == "Workflow"]
-    return names, (workflow[0] if workflow else None)
+    return names
 
 
 def offered_tools(request):
@@ -145,59 +150,43 @@ def offered_tools(request):
 
 
 class BundledSkillsBinaryTest(unittest.TestCase):
-    def test_the_four_roles_have_every_tool_a_run_with_no_denials_has(self):
+    def test_the_one_claude_set_up_has_every_tool_but_the_six_switched_off(self):
         binary = find_binary()
         if binary is None:
             self.skipTest("no claude binary found (set CLAUDE_BINARY to check one)")
         everything = offered_tools(first_request(binary, "{}", login=True))
-        self.assertIn("Artifact", everything, "Claude Code %s no longer offers Artifact to a T3 session with a login, so this test cannot tell whether a role lost it" % binary)
+        self.assertIn("Artifact", everything, "Claude Code %s no longer offers Artifact to a T3 session with a login, so this test cannot tell whether a session lost it" % binary)
         self.assertIn("WebFetch", everything, "the list of tools ToolSearch loads later was not found in the request of Claude Code %s" % binary)
         # one tool sent whole and one only named: a denial of either must show, or the comparison below proves nothing
         denied = offered_tools(first_request(binary, '{"permissions": {"deny": ["Artifact", "WebFetch"]}}', login=True))
         self.assertEqual(everything - denied, {"Artifact", "WebFetch"})
-        self.assertIn("advisor", everything, "Claude Code %s offers no Advisor to a run with an advisor model, so this test cannot tell which role lost it" % binary)
+        self.assertIn("advisor", everything, "Claude Code %s offers no Advisor to a run with an advisor model, so this test cannot tell whether a session lost it" % binary)
         script, _ = hub.LinuxSettingsTest().render()
-        instances = json.loads(run_script(script, FIXTURE))["providerInstances"]
+        shared = json.loads(run_script(script, FIXTURE))["providerInstances"]["claudeAgent"]
+        self.assertNotIn("--settings", shared["config"].get("launchArgs", ""))
         env = fleet_env("personal")
         try:
-            for seat in sorted(EVERY_TOOL_SEATS):
-                with self.subTest(seat):
-                    seat_file = env.home / ("seat-%s.json" % seat)
-                    seat_file.write_text(env.render("dot_claude/fleet/seat-%s.json.tmpl" % seat))
-                    instance = instances["coordinator" if seat == "coordinator" else "seat-" + seat]
-                    offered = offered_tools(first_request(binary, seat_file, login=True, extra_env={e["name"]: e["value"] for e in instance["environment"]}))
-                    # Advisor stays off for the lead and reviewer (the owner's choice) and for the computer role (for now); any other missing tool fails
-                    self.assertEqual(sorted(everything - offered), [] if seat == "coordinator" else ["advisor"], "the %s role lost other tools than expected" % seat)
+            offered = offered_tools(first_request(binary, "{}", login=True, extra_env={e["name"]: e["value"] for e in shared["environment"]}, user=user_settings(env)))
         finally:
             env.close()
+        self.assertEqual(everything - offered, UNUSED_TOOLS | {"Artifact", "advisor"})
 
-    def test_every_bundled_skill_is_off_or_workflow_authoring(self):
+    def test_every_bundled_skill_is_off_in_every_seat_file(self):
         binary = find_binary()
         if binary is None:
             self.skipTest("no claude binary found (set CLAUDE_BINARY to check one)")
-        env = fleet_env("personal")
+        env = fleet_env(WORK)
         try:
-            for seat in sorted(seats_for("personal")):
+            for seat in sorted(KEEP):
                 seat_file = env.home / ("seat-%s.json" % seat)
                 seat_file.write_text(env.render("dot_claude/fleet/seat-%s.json.tmpl" % seat))
                 request = first_request(binary, seat_file)
-                names, workflow_chars = listed_skills(request)
                 # the throwaway HOME has no personal skills, so whatever is listed is a bundled (or built-in) skill
-                # a seat with the Workflow tool keeps workflow-authoring listed; a seat that denies the tool turns the skill off
-                allowed = set() if denies_unused(seat, "personal") else {"workflow-authoring"}
-                extra = sorted(set(names) - allowed)
+                extra = sorted(set(listed_skills(request)))
                 self.assertEqual(extra, [], "Claude Code %s lists %s to a %s seat. Add each to $bundledOff in .chezmoitemplates/fleet_seat and to BUNDLED_OFF in "
                                  "tests/t3-hub/test_t3_hub.py (a bundled skill nobody turned off is a listing in every request of every seat)." % (binary, extra, seat))
-                if not denies_unused(seat, "personal"):
-                    self.assertIn("workflow-authoring", names, "workflow-authoring must stay listed: without it the Workflow tool carries its whole 20K-char reference (seat %s)" % seat)
                 tools = {t["name"] for t in request["tools"]}
-                if denies_unused(seat, "personal"):
-                    self.assertEqual(sorted(tools & UNUSED_TOOLS), [], "seat %s still has tools nobody calls in the first request; the seat file denies them" % seat)
-                else:
-                    self.assertTrue(UNUSED_TOOLS <= tools, "seat %s lost %s" % (seat, sorted(UNUSED_TOOLS - tools)))
-                    self.assertTrue({"Agent", "Edit", "Read", "Skill", "Write"} <= tools, "seat %s has no %s" % (seat, sorted({"Agent", "Edit", "Read", "Skill", "Write"} - tools)))
-                    self.assertIsNotNone(workflow_chars, "no Workflow tool in the first request of seat %s: has Claude Code dropped it?" % seat)
-                    self.assertLess(workflow_chars, 6000, "the Workflow tool description is %d chars on seat %s: the authoring reference is inline again" % (workflow_chars, seat))
+                self.assertEqual(sorted(tools & set(expected_deny(seat))), [], "Claude Code %s offers seat %s tools that its file denies" % (binary, seat))
         finally:
             env.close()
 

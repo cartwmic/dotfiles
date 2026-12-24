@@ -234,8 +234,8 @@ class TestShape(Case):
         self.fails("agents[steward-retro].name: duplicate")
 
     def test_duplicate_brain(self):
-        self.agent("steward-retro")["brain"] = "thread:steward-x-list"
-        self.fails("agents[steward-retro].brain: duplicate of steward-x-list")
+        self.agent("steward-retro")["brain"] = "thread:steward-token-efficiency"
+        self.fails("agents[steward-retro].brain: duplicate of steward-token-efficiency")
 
     def test_bad_brain_prefix(self):
         self.agent("steward-retro")["brain"] = "vm:steward-retro"
@@ -256,8 +256,8 @@ class TestShape(Case):
         self.fails("agents[steward-retro-mistakes-report].seat: none needs a row note")
 
     def test_none_schedule_needs_a_trigger_note(self):
-        del self.agent("lead-homelab")["triggers"][0]["note"]
-        self.fails("agents[lead-homelab].triggers[keeper:homelab/none].note: needed")
+        self.agent("budget-steward")["triggers"].append({"trigger": "shim:budget-steward", "schedule": "none", "approval_row": "none"})
+        self.fails("agents[budget-steward].triggers[shim:budget-steward].note: needed")
 
     def test_unknown_trigger_prefix(self):
         self.agent("steward-retro")["triggers"][0]["trigger"] = "cron:steward-retro"
@@ -268,8 +268,8 @@ class TestShape(Case):
         self.fails("approval_row: 'steward-retro-x' is not a row in schedule-approvals.yaml")
 
     def test_duplicate_trigger(self):
-        self.agent("steward-retro")["triggers"].append(copy.deepcopy(self.agent("steward-x-list")["triggers"][0]))
-        self.fails("duplicate of steward-x-list")
+        self.agent("steward-retro")["triggers"].append(copy.deepcopy(self.agent("steward-token-efficiency")["triggers"][0]))
+        self.fails("duplicate of steward-token-efficiency")
 
     def test_schedule_differs_from_the_approval_row(self):
         self.agent("steward-retro")["triggers"][0]["schedule"] = "daily 03:00"
@@ -317,7 +317,7 @@ class TestShape(Case):
     def test_a_malformed_keeper_trigger(self):
         for trig in ("keeper:no-slash", "keeper:a/b/c", "keeper:/x", "keeper:x/"):
             reg = copy.deepcopy(self.reg)
-            next(a for a in reg["agents"] if a["name"] == "lead-board")["triggers"][0]["trigger"] = trig
+            next(a for a in reg["agents"] if a["name"] == "budget-steward")["triggers"][1]["trigger"] = trig
             self.fails("keeper triggers are keeper:<lead type>/<schedule id>", reg=reg)
 
     def test_a_ghost_bridge_or_shim_namespace(self):
@@ -363,9 +363,9 @@ class TestCoverage(Case):
         self.assertIn("stewards.ts spec steward-retro: no row has trigger workflow:steward-retro", out)
 
     def test_a_spec_trigger_on_the_wrong_row(self):
-        t = self.agent("steward-x-list")["triggers"].pop()  # steward-x-list-audit
+        t = self.agent("steward-board-grooming")["triggers"].pop()  # steward-board-gaps
         self.agent("steward-retro")["triggers"].append(t)
-        self.fails("agents[steward-retro].brain: spec steward-x-list-audit has threadKey steward-x-list")
+        self.fails("agents[steward-retro].brain: spec steward-board-gaps has threadKey steward-board-grooming")
 
     def test_a_ghost_workflow_trigger(self):
         self.agent("steward-retro")["triggers"].append({"trigger": "workflow:steward-ghost", "schedule": "daily 01:00", "approval_row": "steward-retro"})
@@ -414,8 +414,8 @@ class TestCoverage(Case):
         self.fails("agents: host own-pod:spotify-steward has no k8s/spotify-steward directory")
 
     def test_a_lead_type_removed_from_lead_types(self):
-        self.agent("lead-board")["lead_types"] = []
-        self.fails("coordinator lead type board: no row has it")
+        self.agent("budget-steward")["lead_types"] = []
+        self.fails("coordinator lead type steward: no row has it")
 
     def test_a_lead_type_with_no_row(self):
         self.pinned["lead_types"]["brand-new"] = []
@@ -426,15 +426,15 @@ class TestCoverage(Case):
         self.fails("not_agents lead-type gone: no such lead type")
 
     def test_a_keeper_id_not_in_the_type_file(self):
-        self.agent("lead-board")["triggers"][0]["trigger"] = "keeper:board/nightly"
-        self.fails("keeper:board/nightly]: nightly is not a schedule of lead type board")
+        self.agent("budget-steward")["triggers"][1]["trigger"] = "keeper:steward/nightly"
+        self.fails("keeper:steward/nightly]: nightly is not a schedule of lead type steward")
 
     def test_a_schedule_with_no_keeper_trigger(self):
-        self.agent("lead-retro")["triggers"].pop()
-        self.fails("lead type retro schedule intent-replay-weekly has no keeper:retro/intent-replay-weekly trigger")
+        self.agent("budget-steward")["triggers"].pop()
+        self.fails("lead type steward schedule weekly has no keeper:steward/weekly trigger")
 
     def test_a_keeper_trigger_on_the_wrong_lead_type(self):
-        self.agent("lead-board")["triggers"].append({"trigger": "keeper:retro/daily", "schedule": "x", "approval_row": "none", "note": "x"})
+        self.agent("budget-steward")["triggers"].append({"trigger": "keeper:retro/daily", "schedule": "x", "approval_row": "none", "note": "x"})
         self.fails("lead type retro is not in the row's lead_types")
 
 
@@ -450,11 +450,11 @@ class TestRunLog(Case):
         self.assertIsInstance(rec["duration_ms"], int)
 
     def test_a_failing_run_logs_the_problems(self):
-        self.agent("lead-retro")["triggers"].pop()
+        self.agent("budget-steward")["triggers"].pop()
         code, out = self.cli()
         (rec,) = self.log_lines()
         self.assertEqual((code, rec["outcome"], rec["exit"]), (1, "failed", 1))
-        self.assertTrue(any("intent-replay-weekly" in x for x in rec["problems"]))
+        self.assertTrue(any("keeper:steward/weekly" in x for x in rec["problems"]))
         self.assertEqual(rec["problem_count"], len(rec["problems"]))
 
     def test_bad_input_logs_refused_with_the_reason(self):
@@ -490,11 +490,11 @@ class TestThreadsFile(Case):
         return p
 
     def test_the_known_keys_pass(self):
-        code, out = self.cli(threads=self.write(["steward-board-grooming", "steward-x-list", "steward-token-efficiency", "steward-retro"]))
+        code, out = self.cli(threads=self.write(["steward-board-grooming", "steward-token-efficiency", "steward-retro"]))
         self.assertEqual(code, 0, out)
 
     def test_an_orphan_key_fails(self):
-        self.fails("steward-threads.json key steward-extra: no row has brain thread:steward-extra", threads=self.write(["steward-x-list", "steward-extra"]))
+        self.fails("steward-threads.json key steward-extra: no row has brain thread:steward-extra", threads=self.write(["steward-token-efficiency", "steward-extra"]))
 
     def test_bad_json_is_bad_input(self):
         p = self.tmp / "t.json"

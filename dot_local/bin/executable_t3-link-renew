@@ -14,7 +14,7 @@ Usage: t3-link-renew [--check] [--force] [--link NAME] [--json]
   --link    only this link (its name, or its environment id). Repeatable.
   --json    print one JSON object ({"results": [...]}) instead of text lines.
 Exit 0 when every chosen link is renewed or not due; 1 when any link failed or the config is missing or bad.
-Every run appends JSON lines to ~/.local/state/agent-ops/t3-link-renew.jsonl (a renewal row carries `forced`: coordinatord-keeper reads it). Pairing codes are replaced by [hidden] everywhere they could be printed or logged.
+Every run appends JSON lines to ~/.local/state/agent-ops/t3-link-renew.jsonl (a renewal row carries `forced`). Pairing codes are replaced by [hidden] everywhere they could be printed or logged.
 
 Config: {"links": [{"environment", "link_url", "host_exec": [...], "holder_exec": [...], "holder": "name", "host_timeout_ms": 60000}]} (a bare list works too).
 `host_exec` is the command prefix that reaches the pairing side (empty: this machine); `holder_exec` is the prefix that reaches the machine that holds the link (empty: this machine).

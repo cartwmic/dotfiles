@@ -118,6 +118,31 @@ class ChangeCloseout(unittest.TestCase):
         self.intent(examples=None)
         self.assertIn("Add examples to intent.json", self.change("intent", ok=False))
 
+    def test_the_repository_and_the_plane_item_are_written_in_their_one_form(self):
+        # gh knows the one repository, by name, by URL and as this checkout
+        (self.dir / "kit-bin/gh").write_text('#!/bin/sh\n[ "$1 $2" = "repo view" ] || exit 1\ncase $3 in --json|scratch|https://github.com/cartwmic/scratch) echo cartwmic/scratch ;; *) exit 1 ;; esac\n')
+        (self.dir / "kit-bin/gh").chmod(0o755)
+        self.intent()
+        self.assertNotIn("Filled in", self.change("intent"))
+        right = self.read("intent.json")["sha256"]
+        for repo, plane in (("", "AGENT-1"), (" ", "Plane: AGENT-1"), ("scratch", "agent-1"), ("https://github.com/cartwmic/scratch", "https://plane.example/personal/browse/AGENT-1/"), ("cartwmic/scratch", "Plane:AGENT-1")):
+            with self.subTest(repo=repo, plane=plane):
+                self.intent(repo=repo, plane=plane)
+                self.assertIn("Filled in: cartwmic/scratch, Plane: AGENT-1\n", self.change("intent"))
+                self.assertEqual(self.read("intent.json")["sha256"], right)
+        self.intent(repo="nobody-has-this")
+        self.assertIn('Put the repository in "repo" in intent.json: GitHub knows no nobody-has-this', self.change("intent", ok=False))
+        self.intent(plane="Plane: ")
+        self.assertIn("Expected Plane: PROJ-N", self.change("intent", ok=False))
+
+    def test_the_brief_asks_for_the_lines_only_a_person_can_say(self):
+        self.intent()
+        self.change("intent")
+        brief = self.change("brief").splitlines()
+        self.assertEqual(brief[-2:], ["Builder: <model>", "Intent: " + self.read("intent.json")["sha256"]])
+        self.assertNotIn("Plane: AGENT-1", brief)
+        self.assertTrue([line for line in brief if "pr-open adds 'Plane: AGENT-1' from the request" in line], brief)
+
     def test_an_intent_approved_without_examples_keeps_its_hash(self):
         self.intent(examples=None)
         record = self.read("intent.json")
