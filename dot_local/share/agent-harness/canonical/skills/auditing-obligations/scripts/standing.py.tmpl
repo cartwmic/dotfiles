@@ -405,8 +405,8 @@ def cmd_settle(a, stats):
         stamp = re.sub(r"-", "", today)
         counter = max([int(m.group(1)) for r in ledger for m in [re.match(rf"^F{stamp}-(\d+)$", r["id"])] if m] or [0])
         win_start = parse(start)
-        # A new row joins a row that stays, only as the same request: the same target and words, and the same verdict in this run. So a request made again after the first was met is judged on its own.
-        # The row then stands for the latest time the owner asked, with that message's thread and check. A message that is in the ledger already, open or closed, is not taken in twice.
+        # A new row joins a row that stays, only as the same request: the same target and words in the same thread, and the same verdict in this run. So a request made again after the first was met, or in another thread, is judged on its own.
+        # The row then stands for the latest time the owner asked. A message that is in the ledger already, open or closed, is not taken in twice.
         known = {(r["target"], r["words"], r["time"]) for r in ledger}
         stays = [(r, verdict_of[r["id"]]["verdict"]) for r in ledger if r["state"] in ("open", "tracked")]
         sent, c = [], {"new": 0, "changed": 0, "resend": 0, "redeliver": 0, "done": 0, "closed_midrun": 0, "unmapped": 0, "to_tracked": 0, "folded": 0}
@@ -419,7 +419,7 @@ def cmd_settle(a, stats):
             row["last_sent"], row["pending"] = today, run_id
 
         dropped = set()
-        for r in sorted(reg, key=lambda r: r["id"] in by_id):   # the new rows first: a ledger row is then sent with the message, thread and evidence of its latest repeat
+        for r in reg:
             v = verdict_of[r["id"]]
             tally[v["verdict"]] += 1
             led = by_id.get(r["id"])
@@ -468,15 +468,14 @@ def cmd_settle(a, stats):
             if v["verdict"] == "DONE":
                 c["done"] += 1
                 continue
-            same = next((row for row, verdict in stays if (row["target"], row["words"], verdict) == (r["target"], r["words"], v["verdict"])), None)
+            thread = resolve(r["source"])
+            same = next((row for row, verdict in stays if (row["thread"], row["target"], row["words"], verdict) == (thread, r["target"], r["words"], v["verdict"])), None)
             if same:
                 c["folded"] += 1
                 if obligation_time(r["time"], win_start) > obligation_time(same["time"], win_start):
-                    same.update({k: r[k] for k in obligations.COLUMNS if k != "id"}, thread=resolve(r["source"]), evidence=v["evidence"])
-                    verdict_of[same["id"]] = v
+                    same.update({k: r[k] for k in ("source", "ref", "time")})
                 continue
             counter += 1
-            thread = resolve(r["source"])
             if thread == "-":
                 c["unmapped"] += 1
             when = obligation_time(r["time"], win_start)

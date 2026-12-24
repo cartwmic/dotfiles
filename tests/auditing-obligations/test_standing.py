@@ -266,19 +266,17 @@ class T(unittest.TestCase):
     def test_a_plain_repeat_moves_the_finding_to_the_latest_time_the_owner_asked(self):
         w, ask, later = self.w, "catch me up", "2030-01-02T17:00:00Z"
         w.cycle(0, new=[("the news", None, ask, "2030-01-02T11:59:00Z")])
-        w.thread("t-chat", "A chat")
-        w.chat(1, thread="t-chat")
-        self.assertEqual(w.cycle(1, new=[("the news", "threads/t-chat.json", ask, later)])[2], [])
-        self.assertEqual([(r["time"], r["thread"], r["source"]) for r in w.ledger()], [(later, "t-chat", "threads/t-chat.json")], "the thread goes with the message")
+        self.assertEqual(w.cycle(1, new=[("the news", None, ask, later)])[2], [])
+        self.assertEqual([r["time"] for r in w.ledger()], [later])
 
-    def test_a_finding_whose_work_stopped_is_sent_with_the_thread_of_the_latest_repeat(self):
-        w, ask, later = self.w, "catch me up", "2030-01-02T17:00:00Z"
-        w.cycle(0, new=[("the news", None, ask, "2030-01-02T11:59:00Z")], verdicts={ask: "GATED"})
+    def test_the_same_words_in_another_thread_are_a_request_of_their_own(self):
+        w, ask = self.w, "catch me up"
+        w.cycle(0, new=[("the news", None, ask, "2030-01-02T11:59:00Z")])
         w.thread("t-chat", "A chat")
         w.chat(1, thread="t-chat")
-        _, _, new = w.cycle(1, new=[("the news", "threads/t-chat.json", ask, later)])
-        self.assertEqual([(r["reason"], r["thread"]) for r in new], [("changed", "t-chat")])
-        self.assertEqual([(r["thread"], r["time"]) for r in w.ledger()], [("t-chat", later)])
+        _, _, new = w.cycle(1, new=[("the news", "threads/t-chat.json", ask, "2030-01-02T17:00:00Z")])
+        self.assertEqual([(r["reason"], r["thread"]) for r in new], [("new", "t-chat")])
+        self.assertEqual([r["thread"] for r in w.ledger()], ["t-lead", "t-chat"])
 
     def test_the_helpers_see_the_words_of_each_finding_and_whether_it_is_open(self):
         w = self.w
