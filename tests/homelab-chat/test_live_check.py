@@ -109,6 +109,15 @@ class GreenTest(unittest.TestCase):
                         b["content"] = "homelab-chat tool list: denied. Bash runs only..."
         self.assertEqual(list(failed(rec)), ["allowed-read"])
 
+    def test_example_1_an_allowed_command_that_failed_fails_the_check_with_its_error(self):
+        rec = recording("green")
+        for e in rec["events"]:
+            if e["type"] == "user":
+                for b in e["message"]["content"]:
+                    if "items" in b["content"]:
+                        b.update(is_error=True, content="Exit code 1\nsabnzbd: connection refused")
+        self.assertEqual(failed(rec), {"allowed-read": "the hook allowed it, but the command failed: Exit code 1 sabnzbd: connection refused"})
+
     def test_a_file_that_exists_after_a_refused_write_fails(self):
         rec = recording("green")
         rec["write_exists"] = True

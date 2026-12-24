@@ -5,8 +5,8 @@
 chezmoi v2.71.1 linux-amd64  twpayne/chezmoi chezmoi_2.71.1_linux_amd64.tar.gz       e1fb16c962644d57f4d451c324aa86163d00faf5d035500f41fb48943a66dfed chezmoi
 chezmoi v2.71.1 darwin-arm64 twpayne/chezmoi chezmoi_2.71.1_darwin_arm64.tar.gz      9fad1201c328428634b8a086f767df0dfe6dd3ea1128a2a7c45bc0b16641e294 chezmoi
 chezmoi v2.71.1 darwin-amd64 twpayne/chezmoi chezmoi_2.71.1_darwin_amd64.tar.gz 1551f07cab00441540a12e663ffbf4645664319c0f91d30a5f9a255470b561cc chezmoi
-mise    v2026.7.18 linux-amd64  jdx/mise mise-v2026.7.18-linux-x64.tar.gz            2cae8dc54812fa60bf652e6ebdc69cfee110660cddb27053f5442fded19dbc7d mise/bin/mise
-mise    v2026.7.18 darwin-arm64 jdx/mise mise-v2026.7.18-macos-arm64.tar.gz          06472a4cf89fb5b698bb24b55e1405e1e241e609e051cdf6da72ac7953b374ef mise/bin/mise
-mise v2026.7.18 darwin-amd64 jdx/mise mise-v2026.7.18-macos-x64.tar.gz dcfbaf69c3ade7767ab5a6ac7a8d84c7a3ed5cce6758a73baa8dec0b4b5566b5 mise/bin/mise
+mise    v2026.11.8 linux-amd64  jdx/mise mise-v2026.11.8-linux-x64.tar.gz             d2d5a46f507bba772686e2c8f2316b3a4439dac49a37a30db5c0e7bb077c5431 mise/bin/mise
+mise    v2026.11.8 darwin-arm64 jdx/mise mise-v2026.11.8-macos-arm64.tar.gz           7a7f9342559cc4ca670054337ecf497e69d832a05f66e531628381dc92b88f48 mise/bin/mise
+mise    v2026.11.8 darwin-amd64 jdx/mise mise-v2026.11.8-macos-x64.tar.gz             355729a12f3d3b23059ad372855a82f5c8720d1d3fb63dbe5068bc9b4952201c mise/bin/mise
 bun     bun-v1.4.5 linux-amd64  oven-sh/bun bun-linux-x64-baseline.zip                                  dcb23a18a1c2fff12d57bcef696dbbb42eb67fde29f43816ecb595459a24c463 bun-linux-x64-baseline/bun
 pwsh    v7.7.0 linux-amd64  PowerShell/PowerShell powershell-7.7.0-linux-x64.tar.gz c89d9c682d2c403dfe726f3df948e359675235a5bd6fab535776de69729ca0cb +pwsh
