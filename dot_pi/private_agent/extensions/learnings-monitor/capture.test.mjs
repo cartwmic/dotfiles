@@ -118,11 +118,11 @@ async function temporaryStore(t) {
 }
 
 async function waitFor(predicate, message = "condition did not become true") {
-	for (let i = 0; i < 100; i++) {
-		if (await predicate()) return;
+	const deadline = Date.now() + HANG_GUARD_MS;
+	while (!await predicate()) {
+		if (Date.now() > deadline) assert.fail(message);
 		await new Promise((resolve) => setTimeout(resolve, 5));
 	}
-	assert.fail(message);
 }
 
 function deferred() {
