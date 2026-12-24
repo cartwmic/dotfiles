@@ -64,6 +64,8 @@ for (const writer of ['opus', 'gpt-6.3-astra', 'planner (opus 5.5)', 'an unknown
         self.replay(r"""
 const r = await submit();
 same(r.calls.map(c => c.opts.brief.split('\n').filter(line => line.startsWith('Report everything you can find in this one reading')).length), [1,1,1], 'asked');
+const plan = /plan or a design, ask these first, in this order: Does it give the owner what the request asks for[?] Is there a simpler way to the same result[?] What in it could lose data or break something[?]/;
+same(r.calls.map(c => plan.test(c.opts.brief)), [true,true,true], 'the questions for a plan');
 """)
 
     def test_only_the_claude_reviewer_leaves_plan_mode(self):

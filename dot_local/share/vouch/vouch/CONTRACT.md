@@ -45,9 +45,9 @@ A page fails only for something misleading: a false claim, or a hidden risk or
 omission that would change the reader's decision. Everything else a reviewer
 says is a note. Notes are listed and never block. Designs and plans go out as
 drafts and do not come here, unless the owner asks for a plan to be checked. Then it is
-read once. A plan that can lose data, or that takes something of the owner's away for a while,
-is repaired and read a second time, never a third. Either way it goes out as a draft, which lists
-every finding its writer did not repair. Only a run that every reviewer finished
+read once, never a second time, and goes out as a draft that lists every finding its writer did not repair.
+Its readers ask first whether it gives the owner what they asked for, then whether there is a simpler
+way, then what could lose data or break something. Only a run that every reviewer finished
 is a reading: one with a `reviewer-failed` finding, or one that stopped before any reader started, is not.
 
 1. The workflow adds `--by WRITER` to the check. The check itself takes every

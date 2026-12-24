@@ -44,10 +44,10 @@ class SeatRules(unittest.TestCase):
         self.need("lead", SIGN_OFF + ("closeout", "only the owner can waive (`vouch --help`)"))
         self.need("coordinator", ("Follow `lead.md` for", "sign-off"))
 
-    def test_a_plan_the_owner_wants_checked_is_read_once_or_twice_and_goes_out_as_a_draft(self):
+    def test_a_plan_the_owner_wants_checked_is_read_once_and_goes_out_as_a_draft(self):
         self.need("lead", ("without a `vouch` check", "Only when he asks for a plan to be checked, run `vouch` on it once and repair what you agree with; a run that a reviewer did not finish does not count.",
-                           "If the plan can lose data or takes something of his away for a while, run the check a second time and repair again, never a third time.",
-                           "Then publish the draft with every finding you did not repair listed on the page."))
+                           "Then publish the draft with every finding you did not repair listed on the page. There is no second reading."))
+        self.need("reviewer", ("Of a plan, ask first whether it gives the owner what they asked for, then whether there is a simpler way, then what could lose data or break something.",))
 
     def test_a_page_is_repaired_by_cutting(self):
         self.need("lead", ("Repair a page by cutting or correcting the sentence; add one only if the reader needs something that is missing.",))
