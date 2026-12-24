@@ -54,7 +54,7 @@ def parse_payload(harness, raw, server_of=SERVER_OF):
             raise ValueError("missing tool call")
         if call["name"] != "run_command":
             mapped = antigravity_payload(call["name"], call.get("args"), cwd)
-            if not mapped or mapped["tool_name"] not in ("Write", "Edit", "mcp__plane__page", *ARTIFACT_TOOLS):
+            if not mapped or mapped["tool_name"] not in ("Write", "Edit", *("mcp__%s__%s" % (server, tool) for tool, server in server_of.items())):
                 return None
             if not isinstance(mapped["tool_input"], dict):
                 raise ValueError("invalid tool arguments")
