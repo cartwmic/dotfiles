@@ -1,5 +1,5 @@
 {{ $pin := includeTemplate "t3pin" . | fromJson -}}
-{{ $agentHost := (includeTemplate "container" . | fromJson).agentHost -}}
+{{ $agentHost := eq (includeTemplate "on_agent_host" .) "true" -}}
 #!/bin/sh
 # Container mode only (.chezmoiignore leaves this script out everywhere else; docs/container-mode.md): install the pod's tools.
 #   1. mise install: the lean set in ~/.config/mise/conf.d/container.toml (node, python, gh, jq, chezmoi, op) and, from ~/.config/mise/conf.d/antigravity.toml, `agy`;

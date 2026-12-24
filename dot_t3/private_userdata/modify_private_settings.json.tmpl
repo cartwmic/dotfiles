@@ -414,7 +414,7 @@ out=$(printf %s "$input" | MGMT_KEY=$MGMT_KEY jq --argjson want "$WANT" --argjso
 {{- if (includeTemplate "container" . | fromJson).enabled }}
   .providerInstances.claudeAgent //= {driver: "claudeAgent", enabled: true} |
 {{- end }}
-{{- if (includeTemplate "container" . | fromJson).agentHost }}
+{{- if eq (includeTemplate "on_agent_host" .) "true" }}
   .providerInstances.codex = ({driver: "codex", enabled: true, config: {setupMode: "existing"}} + keep(.providerInstances.codex)) |
 {{- end }}
   (.providerInstances // {}) as $before
@@ -445,7 +445,7 @@ out=$(printf %s "$input" | MGMT_KEY=$MGMT_KEY jq --argjson want "$WANT" --argjso
     setCompact | setIdle | setEnvVars
   | .worktreesDirectory = $worktrees
   | .workflowsEnabled = true
-{{- if or (includeTemplate "plane_shared" . | fromJson).host (includeTemplate "container" . | fromJson).agentHost }}
+{{- if or (includeTemplate "plane_shared" . | fromJson).host (eq (includeTemplate "on_agent_host" .) "true") }}
   | .autoResumeLimitedThreads = true
 {{- end }}
 {{- /* T3 passes its own default model to a new thread, so ~/.claude/settings.json does not decide there. Only the earlier default (Opus 5.5 on the
