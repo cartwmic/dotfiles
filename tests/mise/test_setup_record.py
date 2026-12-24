@@ -1,0 +1,140 @@
+"""The mise bootstrap leaves one line for each installation step in steps.jsonl, and a failed step's line says why.
+
+The real script is rendered with chezmoi (both profiles) and run in a throwaway HOME with a stand-in mise first on PATH. Like the real one, the stand-in
+starts each task of `mise run` with MISE_UNIX_DEFAULT_INLINE_SHELL_ARGS and MISE_TASK_NAME, stops at the first task that fails, and copies its own errors
+to MISE_LOG_FILE. Run: python3 -m unittest discover -s tests/mise
+"""
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+SCRIPT = REPO / "run_onchange_after_10_mise_bootstrap.sh.tmpl"
+PROFILES = ("personal", "axon-work-computer")
+
+FAKE_MISE = r"""#!/bin/sh
+task() {
+  export MISE_TASK_NAME="$1"
+  eval "${MISE_UNIX_DEFAULT_INLINE_SHELL_ARGS:-sh -o errexit -c} \"\$2\"" || { s=$?; echo "[$1] ERROR task failed" >&2; exit $s; }
+}
+case "$*" in
+  --version) echo "2026.12.0 linux-x64 (2026-12-01)" ;;
+  install)
+    [ -z "$FAKE_INSTALL_ERROR" ] || { echo "$FAKE_INSTALL_ERROR" | tee -a "${MISE_LOG_FILE:-/dev/null}" >&2; exit 3; } ;;
+  "run bootstrap")
+    task install-uv 'trap "echo cleaned" EXIT; echo uv ready'
+    task install-rust "$FAKE_RUST"
+    task bootstrap 'echo all done' ;;
+  run\ *) task "$2" "echo $2" ;;
+esac
+"""
+
+
+class SetupRecordTest(unittest.TestCase):
+    def run_script(self, profile="personal", *, rust="echo rust ready", mise=True, **env_extra):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home, bin_dir, scratch = root / "home", root / "bin", root / "scratch"
+            for d in (home, bin_dir, scratch):
+                d.mkdir()
+            cfg = root / "chezmoi.yaml"
+            cfg.write_text("data:\n  profile: %s\n" % profile)
+            rendered = subprocess.run(["chezmoi", "--source", str(REPO), "--config", str(cfg), "--config-format", "yaml", "--destination", str(home),
+                                       "execute-template"], input=SCRIPT.read_text(), capture_output=True, text=True, env=dict(os.environ, HOME=str(home)), check=True).stdout
+            script = root / "script.sh"
+            script.write_text(rendered)
+            if mise:
+                (bin_dir / "mise").write_text(FAKE_MISE)
+                (bin_dir / "mise").chmod(0o755)
+            env = {"HOME": str(home), "PATH": "%s:/usr/bin:/bin" % bin_dir, "TMPDIR": str(scratch), "GITHUB_TOKEN": "plainvalue-of-the-token",
+                   "FAKE_RUST": rust, **env_extra}
+            r = subprocess.run(["sh", str(script)], capture_output=True, text=True, env=env, timeout=60)
+            log = home / ".local/state/mise-bootstrap/steps.jsonl"
+            self.text = log.read_text() if log.exists() else ""
+            self.assertEqual(list(scratch.iterdir()), [], "a temporary log was left behind")
+            return r, [json.loads(line) for line in self.text.splitlines()]
+
+    def test_a_setup_that_works_leaves_one_line_for_each_step_and_shows_nothing_new(self):
+        for profile in PROFILES:
+            with self.subTest(profile=profile):
+                r, records = self.run_script(profile)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual([(s["step"], s["result"]) for s in records],
+                                 [(n, "ok") for n in ("setup-ubuntu-essentials", "mise install", "install-uv", "install-rust", "bootstrap")])
+                self.assertEqual(len({s["run"] for s in records}), 1)
+                self.assertNotIn("last_lines", self.text)
+                self.assertEqual(r.stdout.splitlines(), ["setup-ubuntu-essentials", "uv ready", "cleaned", "rust ready", "all done"])
+                self.assertEqual([l for l in r.stderr.splitlines() if " INFO: " not in l], [])
+
+    def test_a_setup_that_stops_at_rust_names_the_step_and_the_reason(self):
+        for profile in PROFILES:
+            with self.subTest(profile=profile):
+                r, records = self.run_script(profile, rust='echo "Installing \\"rustup\\"..."; echo "curl: (6) Could not resolve host" >&2; exit 7; echo never')
+                self.assertEqual(r.returncode, 7)
+                self.assertIn('Installing "rustup"...', r.stdout)
+                self.assertIn("Could not resolve host", r.stderr)
+                failed = [s for s in records if s["step"] == "install-rust"]
+                self.assertEqual([(s["result"], s["status"]) for s in failed], [("failed", 7)])
+                self.assertEqual(sorted(failed[0]["last_lines"].splitlines()), ['Installing "rustup"...', "curl: (6) Could not resolve host"])
+                self.assertNotIn("bootstrap", [s["step"] for s in records])
+
+    def test_a_command_that_fails_inside_a_step_still_stops_that_step(self):
+        r, records = self.run_script(rust="false; echo went on")
+        self.assertEqual(r.returncode, 1)
+        self.assertNotIn("went on", r.stdout)
+        self.assertIn(("install-rust", "failed"), [(s["step"], s["result"]) for s in records])
+
+    def test_a_failed_tool_install_is_recorded_with_the_error_mise_gave(self):
+        r, records = self.run_script(FAKE_INSTALL_ERROR="mise ERROR Failed to install gh: 403")
+        self.assertEqual(r.returncode, 3)
+        self.assertEqual((records[-1]["step"], records[-1]["result"], records[-1]["last_lines"]), ("mise install", "failed", "mise ERROR Failed to install gh: 403"))
+
+    def test_only_the_last_lines_are_kept(self):
+        _, records = self.run_script(rust="i=0; while [ $i -lt 50 ]; do i=$((i+1)); echo line $i; done; exit 1")
+        (failed,) = [s for s in records if s["step"] == "install-rust"]
+        self.assertEqual(failed["last_lines"].splitlines(), ["line %d" % i for i in range(31, 51)])
+
+    def test_the_record_holds_no_password_token_or_key(self):
+        # Built from parts so that no scanner takes this file for a leak.
+        secrets = {
+            "plainvalue-of-the-token": "remote said plainvalue-of-the-token is bad",
+            "gh" + "p_" + "a1B2" * 9: "bad credential gh" + "p_" + "a1B2" * 9,
+            "hunter2hunter2": "DB_PASSWORD=hunter2hunter2",
+            "two words": 'password: "two words"',
+            "flagvalue99": "curl --token flagvalue99 x",
+            "abc.def-ghi": "Authorization: Bearer abc.def-ghi",
+            "dXNlcjpwYXNz": "authorization: Basic dXNlcjpwYXNz",
+            "urlpass": "fatal: https://someone:urlpass@example.com/x failed",
+            "signedpart": "GET https://example.com/f.tgz?X-Sig=signedpart 403",
+            "MIIEkeybody": "-----BEGIN RSA PRIVATE" + " KEY-----\nMIIEkeybody\n-----END RSA PRIVATE" + " KEY-----",
+        }
+        rust = "cat <<'TXT'\nreason before\n%s\nreason after\nTXT\nexit 1" % "\n".join(secrets.values())
+        r, records = self.run_script(rust=rust)
+        (failed,) = [s for s in records if s["step"] == "install-rust"]
+        for secret in secrets:
+            with self.subTest(secret=secret):
+                self.assertNotIn(secret, self.text)
+                self.assertIn(secret, r.stdout)  # the screen is unchanged
+        for kept in ("reason before", "reason after", "DB_PASSWORD=[redacted]", "example.com/f.tgz"):
+            self.assertIn(kept, failed["last_lines"])
+
+    def test_a_missing_mise_is_recorded(self):
+        r, records = self.run_script(mise=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual([(s["step"], s["result"]) for s in records], [("find mise", "failed")])
+        self.assertIn("mise not found", records[0]["last_lines"])
+
+    def test_an_unwritable_record_or_temp_folder_does_not_stop_the_setup(self):
+        for extra in ({"XDG_STATE_HOME": "/dev/null/state"}, {"TMPDIR": "/dev/null/tmp"}):
+            with self.subTest(extra=extra):
+                r, _ = self.run_script(**extra)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn("rust ready", r.stdout)
+                self.assertEqual([l for l in r.stderr.splitlines() if " INFO: " not in l], [])
+
+
+if __name__ == "__main__":
+    unittest.main()
