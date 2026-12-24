@@ -354,14 +354,22 @@ class DockerJobs(unittest.TestCase):
             for part in ("docker's space is full: the 12Gi of memory for its images, layers and volumes ran out", "not a test failure", "in [docker] of kgate.toml set data_in_memory to more than 12Gi, or data_on_disk", "CMD itself exited %d" % code):
                 self.assertIn(part, rec["reason"])
 
-    def test_a_job_that_filled_dockers_space_and_then_lost_its_pod_names_the_space_and_the_setting(self):
+    def lost_after_dockers_space_filled(self, **env):
         self.use_docker(table=DOCKER_TABLE)
         full = next(p for p in ("/proc", "/dev") if os.path.isdir(p) and os.statvfs(p).f_bfree == 0)   # Linux, macOS: a real place with nothing free, so the pod says so at once
-        done = self.kgate("--", "sh", "-c", "sleep infinity", env={"FAKE_DOCKER": "ready", "KGATE_DOCKER_DATA": full, "FAKE_DIE": "1"})
+        done = self.kgate("--", "sh", "-c", "sleep infinity", env={"FAKE_DOCKER": "ready", "KGATE_DOCKER_DATA": full, "FAKE_DIE": "1", **env})
         rec = self.records()[-1]
         self.assertEqual((done.returncode, rec["docker_data_full"]), (69, True), done.stdout)
+        return rec
+
+    def test_a_job_that_filled_dockers_space_and_then_lost_its_pod_names_the_space_and_the_setting(self):
+        rec = self.lost_after_dockers_space_filled()
         self.assertRegex(rec["reason"], r"^lost the pod before CMD finished.*docker's space is full: the 12Gi of memory.*set data_in_memory to more than 12Gi")
         self.assertIn("docker's space is full", rec["lost_pod"])
+
+    def test_a_job_that_filled_dockers_space_and_was_then_evicted_names_both(self):
+        rec = self.lost_after_dockers_space_filled(FAKE_EVICT="The node was low on resource: memory.")
+        self.assertRegex(rec["reason"], r"^evicted: The node was low on resource: memory\.; docker's space is full: the 12Gi of memory.*set data_in_memory to more than 12Gi")
 
     def test_data_on_disk_is_as_it_was_and_the_reason_is_printed_and_recorded(self):
         done, rec = self.space_job('data_on_disk = "a 30 GiB image"\n', "echo '3145728 3145728' > \"$FAKE_DOCKER_SPACE\"")

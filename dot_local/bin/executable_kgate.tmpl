@@ -3560,7 +3560,7 @@ class Job:
                 if self.cluster.kind != "kubectl":
                     gone = self.evicted()
                     if gone:   # read before cleanup deletes the pod; the result is still unknown (CMD may have had effects), so exit 69 and no rerun
-                        raise Unavailable("evicted: " + gone)
+                        raise Unavailable("; ".join(filter(None, ("evicted: " + gone, self.docker_data_reason()))))
                     why = self.end_reason_text()
                     trouble = "; ".join(filter(None, (self.docker_data_reason(), self.files_reason("OOMKilled" in why or "oom_kill" in why))))
                     if trouble:   # part of why the pod went, so the record's lost_pod says it too
