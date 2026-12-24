@@ -158,6 +158,8 @@ class SeatRules(unittest.TestCase):
         self.need("lead", ("A builder checks its own part against the brief before it hands it in", "Read the whole diff yourself, also what a builder wrote and checked"))
         printed = (REPO / "dot_local/bin/executable_change").read_text(encoding="utf-8")
         self.assertIn("The lead checks the whole change, also what a builder checked.", printed)
+        self.assertLess(printed.index("Then run the change once on a real case."), printed.index("Only then run change review <pr>."))
+        self.assertIn("Show a reported fault failing before you repair it", printed)
 
     def test_an_answer_to_a_card_goes_straight_to_the_thread_that_asked(self):
         self.need("coordinator", ("put the thread that asked in `replyThreadId`: the answer goes straight to it",))
@@ -169,7 +171,7 @@ class SeatRules(unittest.TestCase):
                            "Ask the owner first only if that drops something they approved"))
 
     def test_one_run_on_a_real_case_comes_before_any_review(self):
-        self.need("lead", ("run the change once on a real case, and only then start `change review`", "If nothing real can run before the merge, start the review without it and say under \"Proven\" why and what is checked after"))
+        self.need("lead", ("run the change once on a real case, and only then start `change review`", "If nothing real can run before the merge, start the review without it.", "If any proof must wait for the merge, say why and what is checked after"))
 
     def test_agents_write_to_each_other_and_the_coordinator_keeps_orders_decisions_and_questions(self):
         self.need("lead", ("Write to the Coordinator only for a decision, when you are stuck, to answer the owner's question, and with the closing report", "goes straight to that agent"))

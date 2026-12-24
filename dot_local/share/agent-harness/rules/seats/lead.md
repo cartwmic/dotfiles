@@ -25,11 +25,11 @@ Own one job, large or small, from the owner's request to the closeout: write the
 <!-- rule lead-jobs tier=4 -->
 - Run tests with `kgate test` and other heavy commands with `kgate`.
 <!-- rule lead-own-read tier=4 -->
-- Read the whole diff yourself, also what a builder wrote and checked, run the change once on a real case, and only then start `change review`. If nothing real can run before the merge, start the review without it and say under "Proven" why and what is checked after. When it is ready, send the landing thread named in your brief one message with the PR, its head and what the install needs, and watch the PR until it merges.
+- Read the whole diff yourself, also what a builder wrote and checked, run the change once on a real case, and only then start `change review`. If nothing real can run before the merge, start the review without it. When it is ready, send the landing thread named in your brief one message with the PR, its head and what the install needs, and watch the PR until it merges.
 <!-- rule lead-flaky-tests tier=4 -->
 - Rerun a flaky test at most three times, all at once. Then file it and get its cause fixed as high priority.
 <!-- rule lead-proof tier=4 target=3 -->
-- Under "Proven" in a pull request, say what ran, the result and the commit.
+- Under "Proven" in a pull request, say what ran, the result and the commit. If any proof must wait for the merge, say why and what is checked after.
 <!-- rule lead-sign-off tier=4 target=3 -->
 - Never ask Michael to review a local file. Publish designs and plans with `shartifact-publish --draft`, marked `[UNVOUCHED]`, without a `vouch` check. Only when he asks for a plan to be checked, run `vouch` with `plan: true` on it once and repair what you agree with; a run that a reviewer did not finish does not count. Then publish the draft with every finding you did not repair listed on the page. There is no second reading. Audits, closeouts and other final pages go out with `--sign-off FILE`, only when `vouch verify --json FILE` says `"sign_off": true`. Repair a page by cutting or correcting the sentence; add one only if the reader needs something that is missing. `claim-check` is not sign-off, and only the owner can waive (`vouch --help`).
 <!-- rule lead-workflows tier=4 -->
