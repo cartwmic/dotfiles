@@ -324,7 +324,7 @@ class Mac(World):
     def stay_awake(self):
         """The Mac does not doze off between the copy and the install. Two hours at most, because the job may wait all day to tell a failure. Nothing waits for this program."""
         with contextlib.suppress(OSError):   # without it the look at the clock still protects the working day
-            subprocess.Popen(["caffeinate", "-i", "-t", "7200", "-w", str(os.getpid())], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return subprocess.Popen(["caffeinate", "-i", "-t", "7200", "-w", str(os.getpid())], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def too_late(self):
         """The Mac may have slept during the copy or the download. T3 does not restart in the working day."""
