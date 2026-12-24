@@ -223,14 +223,15 @@ class World:
 
     @functools.cached_property
     def at_its_hour(self):
-        """Whether this night began at the hour of the timer; asked once a night. systemd starts the job at once when an install moves the hour to one that has passed today.
-        A true start comes within a minute: AccuracySec of the timer."""
+        """Whether this night began at the hour of the timer; asked once a night. systemd starts the job at once when an install moves the hour to one that has passed today:
+        then the timer's file is newer than its hour. An hour is allowed for a computer that was asleep."""
         timer = run("systemctl", "--user", "show", "--property=TimersCalendar", "--value", "t3-nightly.timer").stdout
         hour = re.search(r"OnCalendar=\*-\*-\* (\d\d):(\d\d):\d\d( UTC)? ;", timer)
         if not hour:
             raise Failed("the checks could not run, because the timer names no daily hour")
         began = (time.gmtime if hour[3] else time.localtime)(self.began)
-        return (began.tm_hour * 60 + began.tm_min - int(hour[1]) * 60 - int(hour[2])) % 1440 < 2
+        late = (began.tm_hour * 60 + began.tm_min - int(hour[1]) * 60 - int(hour[2])) % 1440
+        return late < 60 and (HOME / ".config/systemd/user/t3-nightly.timer").stat().st_mtime < self.began // 60 * 60 - late * 60
 
     def not_now(self):
         if not self.at_its_hour:
