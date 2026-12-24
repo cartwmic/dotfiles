@@ -526,20 +526,13 @@ class Any(T.Black):
             self.assertEqual((done.returncode, rec["ran"]), (0, True), words + "\n" + done.stdout)
             return done.stdout, rec
 
-        # `kgate test` of a test in another language: one file and a folder, at the top and from below
-        for mark, file, did in (("go.mod", "x_test.go", "go test ./pkg"), ("Cargo.toml", "x_test.rs", "cargo test"), ("pom.xml", "x_test.java", "mvn test")):
+        # `kgate test` of a test in another language names the usual commands as examples: each runs in its project's own folder
+        for mark, did in (("go.mod", "go test ./..."), ("Cargo.toml", "cargo test --workspace"), ("pom.xml", "mvn test")):
             project = root / ("sub-" + mark.split(".")[0])
-            (project / "pkg").mkdir(parents=True)
+            project.mkdir()
             (project / mark).write_text("")
-            (project / "pkg" / file).write_text("")
-            for cwd in (root, project, project / "pkg") if mark == "go.mod" else (root,):   # only Go's command names a folder
-                for path, below in ((project / "pkg" / file, ""), (project / "pkg", "/..." if mark == "go.mod" else "")):
-                    os.chdir(cwd)
-                    with self.assertRaises(K.Refused) as got:
-                        K.test_plan([os.path.relpath(path)])
-                    os.chdir(here)
-                    out, _ = typed(re.search("with `(.*)`$", str(got.exception))[1], cwd)
-                    self.assertIn("DID %s%s in %s\n" % (did, below, project.name), out)
+            out, _ = typed(next(c for c in re.findall("`(.*?)`", K.OTHER_TESTS) if did in c), project)
+            self.assertIn("DID %s in %s\n" % (did, project.name), out)
 
         # a refusal by the client: what was typed, and what the command it names has to do
         outside = self.tmp / "outside.toml"
@@ -672,63 +665,22 @@ class Test(unittest.TestCase):
         (self.repo / "test_shared.py").symlink_to("real/shared.py")
         self.assertEqual(K.test_plan(["test_shared.py"])[1], ["python3", "-m", "pytest", "test_shared.py"])
 
-    def test_a_folder_of_go_tests_is_asked_for_with_all_below_it(self):
-        (self.repo / "go.mod").write_text("")
+    def test_a_test_in_another_language_gets_the_same_line_whatever_the_folder_holds(self):
         (self.repo / "test_y.py").unlink()
-        (self.repo / "pkg").mkdir()
-        (self.repo / "pkg/x_test.go").write_text("")
-        for typed, want in ((".", "./..."), ("pkg", "./pkg/...")):
-            self.assertIn("-- go test %s`" % want, self.told(typed))
+        (self.repo / "p").mkdir()
+        said = set()
+        for mark, file in (("go.mod", "x_test.go"), ("Cargo.toml", "a.rs"), ("pom.xml", "ATest.java"), ("Gemfile", "a_spec.rb"), ("build.gradle", "BTest.java")):
+            (self.repo / mark).write_text("")
+            (self.repo / "p" / file).write_text("")
+            for typed in ("p/" + file, "p", "."):
+                said.add(self.told(typed).partition(", and `kgate test` runs no others: ")[2])
+        self.assertEqual(said, {K.OTHER_TESTS})
+        for cmd in ("go test ./...", "cargo test --workspace", "mvn test"):
+            self.assertIn("`run-and-wake -- kgate -- %s`" % cmd, K.OTHER_TESTS)
 
-    LOOK_UP = "look up the project's own test command and run it with `run-and-wake -- kgate -- CMD`"
-
-    def project(self, typed, *files):
-        """What is said for `typed` in a repository of these files and nothing else."""
-        for f in self.repo.iterdir():
-            if f.name != ".git":
-                shutil.rmtree(f) if f.is_dir() else f.unlink()
-        for f in files:
-            (self.repo / f).parent.mkdir(parents=True, exist_ok=True)
-            (self.repo / f).write_text("")
-        return self.told(typed)
-
-    def test_a_test_in_another_language_gets_its_command_where_the_project_file_settles_it(self):
-        for typed, files, want in (   # the ending of the files says which project they belong to
-                ("p/u/x_test.go", ["go.mod"], "kgate -- go test ./p/u"), ("x_test.go", ["go.mod", "Cargo.toml", "package.json"], "kgate -- go test ."),
-                ("p/a.rs", ["Cargo.toml"], "kgate -- cargo test"), ("p/ATest.java", ["pom.xml"], "kgate -- mvn test"),
-                ("p", ["go.mod", "package.json", "Gemfile", "p/x_test.go", "p/eslint.config.js"], "kgate -- go test ./p/..."), ("p", ["go.mod", "Cargo.toml", "cmd/a.go", "p/a.rs"], "kgate -- cargo test")):
-            said = self.project(typed, *([] if typed == "p" else [typed]), *files)
-            self.assertIn("runs no others: kgate runs these with `run-and-wake -- kgate -- ", said)
-            self.assertTrue(said.endswith(want + "`"), (typed, files, said))
-
-    def test_what_no_project_file_settles_gets_one_sentence_and_no_guess(self):
-        for typed, *files in (("p/a_spec.rb", "Gemfile"), ("p/ATest.java", "build.gradle"), ("p/ATest.java", "pom.xml", "gradlew"), ("p/m/ATest.java", "pom.xml", "p/m/pom.xml"), ("p/a.zig", "go.mod"), ("p/x_test.go",),
-                              ("p", "go.mod", "p/x"), ("p", "go.mod", "p/package.json", "p/a.js"), ("p", "Cargo.toml", "Gemfile", "p/a_spec.rb"), ("p", "pom.xml", "gradlew", "p/ATest.java"),
-                              ("p", "go.mod", "Cargo.toml", "p/a.rs", "p/b_test.go"), ("p/main.go", "go.mod"), ("p", "go.mod", "p/main.go"),   # tests of two kinds, and no test at all
-                              ("p", "go.mod", "p/in/go.mod", "p/in/x_test.go")):   # a module of its own further down, which `go test` from above leaves out
-            said = self.project(typed, *([] if typed == "p" else [typed]), *files)
-            self.assertTrue(said.endswith("runs no others: " + self.LOOK_UP), (typed, files, said))
-
-    def test_a_folder_with_tests_for_two_runners_names_a_file_to_type(self):
-        (self.repo / "test_y.py").unlink()
-        rest = "type one file at a time, for example `kgate test %s`, or " + self.LOOK_UP
-        (self.repo / "a b.test.js").write_text('import "node:test"')
-        (self.repo / "b.test.js").write_text('import "bun:test"')
-        self.assertTrue(self.told(".").endswith("has tests for bun:test and node:test: " + rest % "'a b.test.js'"), self.told("."))
-        (self.repo / "test_y.py").write_text("")
-        self.assertTrue(self.told(".").endswith("has Python and JavaScript tests: " + rest % "test_y.py"), self.told("."))
-
-    def test_a_javascript_test_with_no_known_runner_gets_the_same_sentence(self):
-        self.assertTrue(self.project("a.test.js", "a.test.js", "package.json").endswith("bun:test: " + self.LOOK_UP))
-
-    def test_the_command_to_type_runs_in_the_projects_own_folder(self):
-        (self.repo / "go/pkg").mkdir(parents=True)
-        (self.repo / "go/go.mod").write_text("")
-        (self.repo / "go/pkg/x_test.go").write_text("")
-
-        self.assertRegex(self.told("go/pkg/x_test.go"), r"with `cd go && run-and-wake -- kgate -- go test \./pkg`$")
-        os.chdir(self.repo / "go/pkg")
-        self.assertIn("with `cd .. && run-and-wake -- kgate -- go test ./pkg`", self.told("x_test.go"))
+    def test_a_folder_with_tests_for_two_runners_is_typed_one_file_at_a_time(self):
+        (self.repo / "a.test.js").write_text('import "node:test"')
+        self.assertTrue(self.told(".").endswith("has Python and JavaScript tests: type one file at a time"), self.told("."))
 
 
 class Languages(unittest.TestCase):

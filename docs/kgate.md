@@ -99,7 +99,7 @@ On the personal profile `kgate` takes any git repository. Two questions decide w
 
   `--with java@17` (may be repeated) adds a language or takes the place of what a file names. It works with any image on the homelab. A command such as `gradle` or `./gradlew` whose language no file names is refused at once, with the `--with` that fetches it. mise reads none of the project's own settings.
   A failed fetch ends the job as 69 before its command, and the message has the command to type next.
-  `kgate test` runs Python and JavaScript tests only and refuses the others. The ending of the typed file, or of the files in the typed folder, says which project file counts. Where the nearest one settles the command, the refusal names it, in that file's folder: `go test` for a `go.mod`, `cargo test` for a `Cargo.toml`, `mvn test` for a `pom.xml` with none above it. Everything else (Ruby, Gradle, a Maven module below another one, a folder with tests of two kinds or with a project of its own further down) gets one sentence: look up the project's own test command and run it with `run-and-wake -- kgate -- CMD`. It reads none of these files and does not say how much of the project a command tests.
+  `kgate test` runs Python and JavaScript tests only. For any other test it says one fixed line: run it with the project's own test command from its own folder, with the usual commands for Go, Rust and Maven as examples. It does not look at the folder, because which command is right is written in the project.
 - **No job carries a login to the cluster**, ours or unknown.
 - **The way back** is one setting: `anyRepository = false` under `[kgate]` in `.chezmoidata.toml`, then apply. `kgate` then refuses a repository without a `kgate.toml`, and asks nobody whose it is.
 
