@@ -77,10 +77,7 @@ class Plan(unittest.TestCase):
             self.assertEqual(self.plan(*typed), (".", file + " -k *.C.test_a", True), typed)
         self.assertEqual(self.plan("tests/x/test_y.py", "C"), (".", file + " -k *.C.*", False), "a whole class is not one named test")
         self.assertEqual(self.plan("tests/x"), (".", UNITTEST + " -s tests/x", False))
-        self.assertFalse(self.settings)
-        write(self.repo, {"kgate.toml": ""})
-        self.plan("tests/x")
-        self.assertTrue(self.settings)
+        self.assertTrue(self.settings, "a repository of ours needs no settings file (without that rule: test_any_repository.WayBack)")
 
     def test_a_path_is_read_from_the_folder_it_was_typed_in(self):
         write(self.repo, {"tests/x/test_y.py": UNIT})

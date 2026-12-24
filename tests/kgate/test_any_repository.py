@@ -260,9 +260,11 @@ class WayBack(unittest.TestCase):
         self.addCleanup(shutil.rmtree, repo, True)
         (repo / "kgate").write_text(off)
         T.git(repo, "init", "-q")
-        done = subprocess.run([sys.executable, "kgate", "--", "true"], cwd=repo, capture_output=True, text=True, timeout=60, env={**os.environ, "XDG_STATE_HOME": str(repo / "state"), "KGATE_SSH": ""})
-        self.assertEqual(done.returncode, 69, done.stdout)
-        self.assertIn("image must be pinned by digest", done.stdout)
+        (repo / "test_y.py").write_text("import unittest\nclass C(unittest.TestCase):\n    def test_a(self):\n        pass\n")
+        for typed, code, says in ((("--", "true"), 69, "image must be pinned by digest"), (("test", "test_y.py"), 0, "ran here, exit 0")):
+            done = subprocess.run([sys.executable, "kgate", *typed], cwd=repo, capture_output=True, text=True, timeout=60, env={**os.environ, "XDG_STATE_HOME": str(repo / "state"), "KGATE_SSH": ""})
+            self.assertEqual(done.returncode, code, done.stdout + done.stderr)
+            self.assertIn(says, done.stdout + done.stderr)
 
 
 class Test(unittest.TestCase):
