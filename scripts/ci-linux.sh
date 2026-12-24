@@ -20,6 +20,7 @@ ci_linux_cleanup() {
     "${bun_dir:-}" \
     "${sdk_dir:-}" \
     "${pwsh_dir:-}" \
+    "${mise_dir:-}" \
     "${ci_owned_source_dir:-}" \
     "${stdlib_pycache_dir:-}"; do
     if [ -n "$_ci_path" ]; then
@@ -182,6 +183,18 @@ ci_linux_ensure_pwsh() {
   echo "[ci-linux] pwsh ready: $_ci_pwsh_have at $_ci_pwsh_bin in $(( _ci_pwsh_end - _ci_pwsh_start ))s"
 }
 
+# The Linux install steps of tests/mise run real mise tasks and skip without mise, so a run without it must stop here, not pass with 18 tests skipped.
+ci_linux_ensure_mise() {
+  if ! command -v mise >/dev/null 2>&1; then
+    mise_dir=$(mktemp -d "${TMPDIR:-/tmp}/ci-linux-mise.XXXXXX")
+    scripts/ci-install-tool.sh mise "$mise_dir" || { echo "[ci-linux] ERROR: failed to install mise" >&2; exit 1; }
+    PATH="$mise_dir:$PATH"
+    export PATH
+  fi
+  _ci_mise_out=$(mise --version 2>/dev/null) || { echo "[ci-linux] ERROR: mise --version failed after setup" >&2; exit 1; }
+  echo "[ci-linux] mise ready: $_ci_mise_out"
+}
+
 ci_linux_needs_chromium() {
   _ci_pool=${1:-}
   case "$_ci_pool" in
@@ -249,6 +262,7 @@ esac
 bun_dir=
 sdk_dir=
 pwsh_dir=
+mise_dir=
 kgate_script_dir=
 stdlib_pycache_dir=
 ci_owned_source_dir=
@@ -296,6 +310,7 @@ ci_owned_source_dir=$DOTFILES_TEST_SOURCE_DIR
 export DOTFILES_TEST_SOURCE_DIR
 
 ci_linux_start_tools "$ci_pool_shard"
+case "$ci_pool_shard" in ""|7/*) ci_linux_ensure_mise ;; esac   # the leg of MISE_SUITES in scripts/ci-par.py
 
 # Pull requests run the base branch's checker in pr-checks.
 if [ "$is_secondary_pool" -eq 0 ] && [ "${GITHUB_EVENT_NAME:-}" != pull_request ]; then
@@ -531,6 +546,8 @@ python3 scripts/ci-par.py \
   tests/chromium-wrapper \
   tests/ci-main-status-gitea \
   tests/ci-install-tool \
+  tests/mise:test_install_rust.py \
+  tests/mise:test_install_pi_mise_copy.py \
   tests/ci-main-status-threads \
   'dot_local/share/session-recap:test_*.py' \
   tests/seat-models \
