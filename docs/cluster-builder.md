@@ -26,7 +26,7 @@ Run `start` inside the worktree the change is for. The thread that started it is
 
 It cannot push. Its change comes back as one patch, also when it failed or ran out of time.
 
-It is a [kgate](kgate.md) job in the class `kgate-builder`. The homelab repository has the rest (`k8s/kgate`): the class, a quota of two such jobs at once (a third waits in kgate's queue), and the network rule for the pod label `kgate-code: builder`. Without that rule no container is made, and before anything of the repository is read the job itself tries whether the home network is closed. The image is the standard one of kgate; Claude Code is installed at the start of each task, which took 10 seconds in a trial.
+It is a [kgate](kgate.md) job in the class `kgate-builder`. The homelab repository has the rest (`k8s/kgate`): the class, a quota of such jobs at once (one more waits in kgate's queue; it starts at two and goes up step by step), and the network rule for the pod label `kgate-code: builder`. Without that rule no container is made, and before anything of the repository is read the job itself tries whether the home network is closed. The image is the standard one of kgate; Claude Code is installed at the start of each task, which took 10 seconds in a trial.
 
 ## What cannot be handed over
 

@@ -8,7 +8,7 @@
 
 The helper gets the files of the last commit and BRIEF, and one secret, its key for the model proxy. It reaches the internet and that proxy, nothing else at home
 (kgate's class `kgate-builder`), and it cannot push. What comes back is change.patch and report.md. The model comes from `seat-models get builder`.
-More than two at a time wait in kgate's queue. After ten tasks with fewer than half usable, `start` refuses.
+The cluster's quota says how many run at once; one more waits in kgate's queue. After ten tasks with fewer than half usable, `start` refuses.
 
 Exit 0 ok, 1 refused or nothing came back, 2 a bad command line; `run`, which `start` puts under run-and-wake, ends with the helper's own exit code when that is not 0.
 Every command adds a JSON line to ~/.local/state/agent-harness/cluster-builder.jsonl (XDG_STATE_HOME moves the folder).
