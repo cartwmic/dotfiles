@@ -773,17 +773,27 @@ def files_volume(size, own):
             [{"name": "files", "mountPath": path, "subPath": name} for name, path in mounts])
 
 
-def read_text(path):
+def project_text(path, root):
+    """The text of a file of the project, or "". A link that leads out of the project is not followed: strange code would choose which file of this computer kgate reads, and shows."""
+    real, top = os.path.realpath(path), os.path.realpath(root)
+    if not real.startswith(top + "/") or not os.path.isfile(real):
+        return ""
     try:
-        with open(path, errors="replace") as f:
+        with open(real, errors="replace") as f:
             return f.read(1 << 20)
     except OSError:
         return ""
 
 
+GRADLE_FILES = ("build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts", "gradlew")
+# (Java, the first Gradle that runs on it), newest first: docs.gradle.org/current/userguide/compatibility.html. From Gradle 9 on it takes 17 or newer
+GRADLE_RUNS_ON = ((25, (9, 1)), (24, (8, 14)), (23, (8, 10)), (22, (8, 8)), (21, (8, 5)), (17, (7, 3)), (11, (5, 0)), (8, (2, 0)))
+
+
 def project_languages(cwd, root):
     """What the project files nearest to `cwd` ask for that the standard image does not have: [(tool, version, file)]. Node is on the image: `node_wish` is compared there, in the job."""
     found, at = [], lambda name: os.path.join(nearest(cwd, root, name) or "", name)
+    read_text = lambda path: project_text(path, root)
     here = lambda name: nearest(cwd, root, name) is not None
     first = lambda pattern, text: next((g for m in [re.search(pattern, text, re.M)] if m for g in m.groups() if g), None)
     if here("go.mod"):
@@ -792,6 +802,8 @@ def project_languages(cwd, root):
     if here("pom.xml"):
         named = first(r"<(?:maven\.compiler\.(?:release|source|target)|java\.version)>\s*(?:1\.)?(\d+)\s*<", read_text(at("pom.xml")))
         found += [("java", "temurin-%d" % max(21, int(named or 0)), "pom.xml"), ("maven", "3", "pom.xml")]   # Java 21 builds for every version from 8 on
+    if nearest(cwd, root, *GRADLE_FILES):
+        found += gradle_languages(cwd, root, found)
     if here("Gemfile"):
         named = first(r"^(?:ruby-)?(\d+(?:\.\d+)*)\s*$", read_text(os.path.join(os.path.dirname(at("Gemfile")), ".ruby-version")))
         found.append(("ruby", named or first(r"^\s*ruby +[\"'](\d+(?:\.\d+)*)[\"']", read_text(at("Gemfile"))) or "latest", "Gemfile"))
@@ -801,33 +813,45 @@ def project_languages(cwd, root):
     return found + ([("node", *wish)] if wish else [])
 
 
+def gradle_languages(cwd, root, found):
+    """What a Gradle build needs beside `found`: a Java that its Gradle runs on, the one the build names when there is a choice, and Gradle itself when the project has no wrapper."""
+    read_text = lambda path: project_text(path, root)
+    file = lambda *names: next((os.path.join(folder, name) for folder in [nearest(cwd, root, *names)] if folder for name in names if os.path.exists(os.path.join(folder, name))), "")
+    build, wrapper = file(*GRADLE_FILES), file("gradlew")
+    named = re.search(r"(?:JavaLanguageVersion\.of|jvmToolchain)\(\s*[\"']?(\d+)", read_text(file(*GRADLE_FILES[:2])))
+    version = re.search(r"gradle-(\d+)\.(\d+)", read_text(os.path.join(os.path.dirname(wrapper), "gradle/wrapper/gradle-wrapper.properties"))) if wrapper else None
+    version = tuple(map(int, version.groups())) if version else (99, 0)   # no wrapper: the newest
+    runs = [java for java, least in GRADLE_RUNS_ON if version >= least and (java >= 17 or version < (9, 0))]
+    java = next((j for j in runs if named and j == int(named[1])), next((j for j in runs if j <= 21), 21))
+    there = {tool for tool, _, _ in found}
+    return [f for f in (("java", "temurin-%d" % java, os.path.basename(build)), ("gradle", "latest", os.path.basename(build))) if f[0] not in there and (f[0] == "java" or not wrapper and "maven" not in there)]
+
+
 def node_wish(cwd, root):
     """(the Node versions the project allows, the file that says so), or None."""
     for name in (".nvmrc", ".node-version", "package.json"):
         folder = nearest(cwd, root, name)
-        text = read_text(os.path.join(folder, name)) if folder else ""
+        text = project_text(os.path.join(folder, name), root) if folder else ""
         if name == "package.json" and text:
             try:
                 data = json.loads(text)
                 text = (data.get("volta") or {}).get("node") or (data.get("engines") or {}).get("node") or ""
             except (ValueError, AttributeError):
                 text = ""
-        if isinstance(text, str) and re.search(r"\d", text):
+        if isinstance(text, str) and re.fullmatch(r"[\w.\s^~<>=|*-]{0,99}\d[\w.\s^~<>=|*-]{0,99}", text):   # nothing else is a version, and the first line shows it
             return " ".join(text.split()), name
     return None
 
 
 def node_to_fetch(wish, there):
-    """The major version of Node to fetch for `wish` (22, v22.1.0, >=18, ^20 || >=22, 18.x), or None when the one that is `there` is allowed. Only major versions are compared."""
-    have, majors = int(there), []
+    """The major version of Node to fetch for `wish` (22, v22.1.0, >=18, <22, ^20 || >=22, 18.x), the allowed one nearest to the one that is `there`, or None when that one is allowed. Only major versions are compared."""
+    have, allowed = int(there), set()
     for part in wish.split("||"):
-        rules = [(op, int(major)) for op, major in re.findall(r"(>=|<=|>|<|\^|~|=)?\s*v?(\d+)(?:\.[\dxX*]+)*(?:-[\w.]+)?", part)]
-        if not rules:
-            continue
-        if all(have >= n if op in (">=", ">") else have < n if op == "<" else have <= n if op == "<=" else have == n for op, n in rules):
-            return None
-        majors.append(rules[0][1])
-    return str(max(majors)) if majors else None
+        rules = [(op, int(major), bool(re.search("[1-9]", rest))) for op, major, rest in re.findall(r"(>=|<=|>|<|\^|~|=)?\s*v?(\d+)((?:\.[\dxX*]+)*)(?:-[\w.]+)?", part)]
+        # <22 leaves 22 out and <22.5 does not; >22 leaves 22 out and >22.5 does not
+        fits = lambda n: all(n >= m if op == ">=" else n <= m if op == "<=" else n < m + within if op == "<" else n > m - within if op == ">" else n == m for op, m, within in rules)
+        allowed |= {n for n in range(1, 100) if rules and fits(n)}
+    return None if have in allowed or not allowed else str(min(allowed, key=lambda n: (abs(n - have), n)))
 
 
 def files_trouble(size, memory_limit, full, killed, peak=None, settings="kgate.toml"):
@@ -1748,13 +1772,12 @@ def home_is_closed(home, open_at, wait_s, try_s, connect=socket.create_connectio
     return True
 
 
-def fetch_languages(languages, mise, folder, env, as_user):
+def fetch_languages(languages, node, mise, folder, env, as_user):
     """Download the pinned mise and let it fetch each tool@version as CMD's user: (the environment that has them, what was fetched). mise reads no settings of the project."""
-    node = next((name for name in languages if name.startswith("node@")), None)
-    if node:   # the image has one: fetch another only when the project does not allow it
+    if node:   # what a project file allows. The image has one: fetch another only when that one is not allowed
         there = subprocess.run(["node", "--version"], env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True).stdout.strip().lstrip("v").partition(".")[0]
-        wish = node_to_fetch(node.partition("@")[2], there) if there.isdigit() else None
-        languages = [name for name in languages if name != node] + (["node@" + wish] if wish else [])
+        wish = node_to_fetch(node, there) if there.isdigit() else None
+        languages = languages + (["node@" + wish] if wish else [])
     if not languages:
         return {}, []
     with urllib.request.urlopen(mise["url"], timeout=60) as answer:
@@ -1770,7 +1793,9 @@ def fetch_languages(languages, mise, folder, env, as_user):
         done = subprocess.run([program, *command, *languages], cwd="/", env={**env, **offline}, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", **as_user)
         if done.returncode:
             raise ValueError("mise: " + (" ".join(done.stderr.split()) or "exit %d" % done.returncode))
-    return {k: v for k, v in json.loads(done.stdout).items() if isinstance(v, str)}, languages
+    where = [subprocess.run([program, "where", name], cwd="/", env={**env, "MISE_OFFLINE": "1"}, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, **as_user).stdout.strip() for name in languages]
+    # .../installs/go/1.23.12: the version that go@1.23 became
+    return {k: v for k, v in json.loads(done.stdout).items() if isinstance(v, str)}, ["%s@%s" % (name.partition("@")[0], os.path.basename(at) or "?") for name, at in zip(languages, where)]
 
 
 def pod_main(jobfile):
@@ -1803,10 +1828,10 @@ def pod_main(jobfile):
         files_modes(job["own"])
     as_user, env_user = prepare_user(job)
     env = {**os.environ, **env_user}
-    if job.get("languages"):
+    if job.get("mise"):
         t0 = time.monotonic()
         try:
-            extra, names = fetch_languages(job["languages"], job["mise"], os.path.dirname(os.path.abspath(jobfile)), env, as_user)
+            extra, names = fetch_languages(job["languages"], job["node"], job["mise"], os.path.dirname(os.path.abspath(jobfile)), env, as_user)
         except (OSError, ValueError, subprocess.SubprocessError) as e:
             out("kgate: languages FAILED %s\n" % json.dumps(str(e)[-600:]))
             return 73
@@ -2711,7 +2736,7 @@ class Job:
         self.unknown = STANDARD is not None and not own_repository(wt)
         there = os.path.exists(path)
         if self.unknown and o.profile and belongs_to(path, wt):
-            raise Unavailable("the settings file of an unknown repository is not read, also not with --profile. Without it the job runs: kgate -- %s. For other settings name a file outside the repository" % self.rec["cmd"])
+            raise Unavailable("the settings file of an unknown repository is not read, also not with --profile. Without it the job runs: %s. For other settings name a file outside the repository" % self.again(without=("--profile",)))
         if there and (o.profile or not self.unknown):
             with open(path) as f:
                 prof = parse_profile(f.read())
@@ -2726,8 +2751,11 @@ class Job:
             self.rec["standard"] = True
         if STANDARD:
             self.rec["code"] = "unknown" if self.unknown else "own"
-            self.say_choice(there and not self.rec["profile"])
-            self.check_unknown(prof)
+        try:
+            self.choose_languages(o.image or prof["image"])
+        finally:   # also before a refusal
+            self.say_choice(STANDARD and there and not self.rec["profile"])
+        self.check_unknown(prof)
         self.kcfg = None
         if prof["cluster"] != "homelab":   # before any refusal, so the record names the cluster and cleanup never reaches for the homelab
             self.cluster = MissingCluster(prof["cluster"])
@@ -2738,7 +2766,8 @@ class Job:
             prof["user"] = prof["user"] or self.kcfg["user"]
             prof["cache_pvc"] = prof["cache_pvc"] or self.kcfg["cache_claim_default"]
         image = o.image or prof["image"]
-        self.choose_languages(image)
+        if o.languages and self.kcfg:
+            raise Unavailable("--with is for the homelab: a job on %s has what its image has. Without it: %s" % (self.kcfg["name"], self.again(without=("--with",))))
         cpu = o.cpu if o.cpu is not None else (prof["cpu"] if prof["cpu"] is not None else 2)
         mem = o.mem or prof["memory"] or "4Gi"
         mem_limit = o.mem_limit or prof["memory_limit"] or mem
@@ -2786,6 +2815,21 @@ class Job:
         self.rec.update(image=image, cpu=cpu, mem=mem, mem_limit=mem_limit, scratch_tmpfs=prof["scratch_tmpfs"], files_in_memory=prof["files_in_memory"], files_on_disk=prof["files_on_disk"])
         return image, cpu, mem, mem_limit, prof
 
+    def again(self, *more, without=()):
+        """The command to type instead: this one with its options, but `without` some, and with `more`."""
+        o = self.o
+        typed = [("--profile", o.profile), ("--cpu", o.cpu), ("--mem", o.mem), ("--mem-limit", o.mem_limit), ("--image", o.image), ("--node", o.node), *(("--with", name) for name in o.languages)]
+        return shlex.join(["kgate", *(str(word) for flag, value in typed if value is not None and flag not in without for word in (flag, value)), *more, "--", *o.command])
+
+    def fetch_advice(self, trouble):
+        """What to type after `trouble`: the newest of each language whose version was refused, else the same again."""
+        named = [name.partition("@") for name in self.languages if not name.endswith("@latest")]
+        named = [n for n in named if re.search(r"(?<![\w.])(%s@)?%s(?![\w.])" % (n[0], re.escape(n[2])) if len(n[2]) > 2 else r"\b%s@%s(?![\w.])" % (n[0], re.escape(n[2])), trouble)]
+        if not named:
+            return "Again: " + self.again()
+        kept = [word for name in self.o.languages if name.partition("@")[0] not in {tool for tool, _, _ in named} for word in ("--with", name)]
+        return "With the newest version: " + self.again(*kept, *(word for tool, _, _ in named for word in ("--with", tool)), without=("--with",))
+
     def say_choice(self, unread):
         """The line that says what kgate chose, when it chose something."""
         said = [("standard set-up, changed by %s" % self.rec["profile"]) if self.rec["profile"] else "no settings file, standard set-up"] if self.rec.get("standard") else []
@@ -2793,6 +2837,8 @@ class Job:
             said = ["its kgate.toml is not read, standard set-up"]
         if self.unknown:
             said.append("unknown repository (its origin address is missing or not under your own name): internet only, empty home and cache, no secrets")
+        if self.fetches:
+            said.insert(1, "fetches " + ", ".join(self.fetches))
         if said:
             self.note("; ".join(said))
 
@@ -2800,23 +2846,20 @@ class Job:
         """Refuse what an unknown repository does not get."""
         if self.unknown and (prof["secrets"] or prof["docker"] or prof["cluster"] != "homelab"):
             what = "secrets" if prof["secrets"] else "Docker" if prof["docker"] else "another cluster"
-            raise Unavailable("an unknown repository does not get %s. Without a settings file it runs: kgate -- %s" % (what, self.rec["cmd"]))
+            raise Unavailable("an unknown repository does not get %s. Without a settings file it runs: %s" % (what, self.again(without=("--profile",))))
 
     def choose_languages(self, image):
         """self.languages: [tool@version], what the job fetches before CMD. The standard set-up gets what the project files name; --with adds one or takes the place of what a file says."""
         asked = [w.partition("@")[::2] for w in self.o.languages]
-        if asked and self.kcfg:
-            raise Unavailable("--with is for the homelab: a job on %s has what its image has" % self.kcfg["name"])
         standard = STANDARD and image == STANDARD["image"] and self.rec.get("standard")
         found = [f for f in (project_languages(os.getcwd(), self.root) if standard else []) if f[0] not in {tool for tool, _ in asked}]
-        self.languages = ["%s@%s" % (tool, version or "latest") for tool, version in asked] + ["%s@%s" % f[:2] for f in found]
-        tool = self.o.command[0]   # a path (./bin/bundle) is the project's own program
-        if standard and tool in NOT_ON_IMAGE and NOT_ON_IMAGE[tool] not in {name.partition("@")[0] for name in self.languages}:
-            also = "--with java " if NOT_ON_IMAGE[tool] in ("maven", "gradle") else ""
-            raise Unavailable("%s is not on the standard image, and no project file here names it. This fetches it: kgate %s--with %s -- %s" % (tool, also, NOT_ON_IMAGE[tool], self.rec["cmd"]))
-        if self.languages:
-            self.rec["languages"] = self.languages
-            self.note("fetches " + ", ".join(["%s@%s (--with)" % (t, v or "latest") for t, v in asked] + ["%s@%s (%s)" % f if f[0] != "node" else "node %s (%s) unless the image's fits" % f[1:] for f in found]))
+        self.node = next((wish for tool, wish, _ in found if tool == "node"), None)   # compared with the image's own in the job
+        self.languages = ["%s@%s" % (tool, version or "latest") for tool, version in asked] + ["%s@%s" % f[:2] for f in found if f[0] != "node"]
+        self.fetches = ["%s@%s (--with)" % (t, v or "latest") for t, v in asked] + ["%s@%s (%s)" % f if f[0] != "node" else "node %s (%s) unless the image's fits" % f[1:] for f in found]
+        tool, there = self.o.command[0], {name.partition("@")[0] for name in self.languages}   # a path (./bin/bundle) is the project's own program
+        if standard and tool in NOT_ON_IMAGE and NOT_ON_IMAGE[tool] not in there:
+            also = ["--with", "java"] if NOT_ON_IMAGE[tool] in ("maven", "gradle") and "java" not in there else []
+            raise Unavailable("%s is not on the standard image, and no project file here names it. This fetches it: %s" % (tool, self.again(*also, "--with", NOT_ON_IMAGE[tool])))
 
     def github_receipt(self, wt, table):
         """Refuse a suite GitHub CI already ran green on this commit with a clean tree (playbook 83fbe006). Any gh trouble: say so and run."""
@@ -2902,7 +2945,7 @@ class Job:
             rules = []
         if not any(r.get("podSelector") == {"matchLabels": UNKNOWN_LABEL} and "Egress" in r.get("policyTypes", ()) for r in rules):
             raise Unavailable("the network rule for unknown code was not found on the cluster, so no pod was made. The rule is k8s/kgate in the homelab repository; "
-                              "with it this works as you typed it: kgate -- %s" % self.rec["cmd"])
+                              "with it this works as you typed it: %s" % self.again())
 
     def check_nodes(self):
         """Homelab: refuse a job no machine can take before its pod is made. A pod that matches no node is never scheduled: it sits Pending, holds its CPU in the quota and
@@ -3361,8 +3404,8 @@ class Job:
                "cache": None if self.unknown else {"root": CACHE_ROOT, "cap": CACHE_CAP}}   # an unknown repository's own cache is empty: nothing to trim or to share
         if self.unknown:
             job["rule"] = RULE_WAIT_S, RULE_TRY_S
-        if self.languages:
-            job["languages"], job["mise"] = self.languages, MISE
+        if self.languages or self.node:
+            job["languages"], job["node"], job["mise"] = self.languages, self.node, MISE
         memory_files = {"size": prof["files_in_memory"], "own": job["own"]} if prof["files_in_memory"] else None
         if memory_files:
             job["files_in_memory"] = memory_files["size"]
@@ -3489,7 +3532,7 @@ class Job:
             self.rec["install"], self.rec["install_s"] = got.group(1), float(got.group(2))
         if seen.get("network", "").startswith("OPEN"):
             raise Unavailable("the network rule for unknown code was not seen in force on %s: the job may reach the home network, so nothing of the repository ran. The rule is k8s/kgate in the homelab repository; "
-                              "with it this works as you typed it: kgate -- %s" % (self.rec["node"], self.rec["cmd"]))
+                              "with it this works as you typed it: %s" % (self.rec["node"], self.again()))
         trouble = self.files_reason()
         if trouble and "running" not in seen:
             raise Unavailable(trouble + " (CMD not run)")
@@ -3502,9 +3545,11 @@ class Job:
         if seen.get("commit", "").startswith("FAILED"):
             raise Unavailable(seen["commit"][len("FAILED"):].strip() + " (CMD not run)")
         if seen.get("languages", "").startswith("FAILED"):
-            raise Unavailable("a language could not be fetched: %s (CMD not run). Another version: kgate --with NAME@VERSION -- %s" % (seen["languages"][len("FAILED"):].strip(), self.rec["cmd"]))
+            trouble = seen["languages"][len("FAILED"):].strip()
+            raise Unavailable("a language could not be fetched: %s (CMD not run). %s" % (trouble, self.fetch_advice(trouble)))
         if "languages" in seen:
-            self.rec["languages_s"] = float(seen["languages"].split()[-1])
+            *names, took = seen["languages"].split()   # the versions that were really fetched
+            self.rec["languages"], self.rec["languages_s"] = [] if names == ["none"] else names[0].split(","), float(took)
         if seen.get("preflight", "").startswith("FAILED"):
             raise Unavailable("tool version differs: " + seen["preflight"][len("FAILED"):].strip() + " (CMD not run)")
         m = re.fullmatch(r"\d+ exit (\d+)", seen.get("end", ""))
@@ -3827,23 +3872,35 @@ def test_plan(args):
     else:
         python, js = ([path] if pattern.fullmatch(os.path.basename(path)) else [] for pattern in (PY_TEST, JS_TEST))
     if not python and not js:
-        raise Refused("%s has no test file (test_*.py, *_test.py, *.test.ts and the like): for any other command type `%s`" % (asked, other_tests(path, root) if STANDARD and root else "run-and-wake -- kgate -- CMD"))
+        other = other_tests(path, root) if STANDARD and root else None
+        if other and name:
+            raise Refused("a test name is for Python and JavaScript: `kgate test %s` runs %s" % (shlex.quote(asked), shlex.join(other[1])))
+        if other:   # the job fetches the language
+            return *other, False, None, True
+        raise Refused("%s has no test file (test_*.py, *_test.py, *.test.ts and the like): for any other command type `run-and-wake -- kgate -- CMD`" % asked)
     cwd, cmd, one, note = (python_plan if python else js_plan)(path, python or js, name, root or folder)
     if STANDARD and root:   # every repository has settings then, and strange code does not run on this computer
         return cwd, cmd, one and own_repository(root), note, True
     return cwd, cmd, one, note, bool(root) and os.path.exists(os.path.join(root, "kgate.toml"))
 
 
+OTHER_TESTS = (   # (the files of a language, the project's own file, the usual command)
+    (r"\.go", "go.mod", ["go", "test"]), (r"\.rs", "Cargo.toml", ["cargo", "test"]), (r"\.(java|kt|groovy|scala)", "pom.xml", ["mvn", "test"]), (r"\.(java|kt|groovy|scala)", "gradlew", ["./gradlew", "test"]),
+    (r"\.(java|kt|groovy|scala)", "build.gradle", ["gradle", "test"]), (r"\.(java|kt|groovy|scala)", "build.gradle.kts", ["gradle", "test"]), (r"\.rb", "Gemfile", ["sh", "-c", "bundle install && bundle exec rake test"]))   # a job starts with no gems
+
+
 def other_tests(path, root):
-    """What to type for tests in another language, of a file's folder or of a folder and all below it: the usual command, in the folder that holds the project's own file. The job fetches the language."""
+    """(folder that holds the project's own file, usual command) for the tests in another language of a file's folder, or of a folder and all below it; None when there are none."""
     folder = path if os.path.isdir(path) else os.path.dirname(path)
-    for name, cmd in (("go.mod", "go test %s"), ("Cargo.toml", "cargo test"), ("pom.xml", "mvn test"), ("Gemfile", "bundle exec rake test")):
-        at = nearest(folder, root, name)
-        if at:
-            package = "./" + os.path.relpath(folder, at) + ("/..." if folder == path else "")
-            cmd = cmd.replace("%s", shlex.quote(package.replace("/./", "/")))
-            return ("" if at == os.getcwd() else "cd %s && " % shlex.quote(os.path.relpath(at))) + "run-and-wake -- kgate -- " + cmd
-    return "run-and-wake -- kgate -- CMD"
+    for files, mark, cmd in OTHER_TESTS:
+        at = nearest(folder, root, mark)
+        if at and (re.search(files + "$", path) if folder != path else test_files(path, re.compile(".*" + files))):
+            if mark == "go.mod":
+                cmd = cmd + [("./" + os.path.relpath(folder, at) + ("/..." if folder == path else "")).replace("/./", "/")]
+            if mark == "Gemfile" and os.path.isdir(os.path.join(at, "spec")) and not os.path.isdir(os.path.join(at, "test")):
+                cmd = ["sh", "-c", "bundle install && bundle exec rspec"]
+            return at, cmd
+    return None
 
 
 def plain(text):
@@ -3863,8 +3920,11 @@ def skipped_tests(text):
 
 
 def no_test_ran(text):
-    """Did node or vitest run no test at all? Both exit 0 when a name matches nothing (node counts the file itself as one that passed); unittest and pytest exit 5."""
+    """Did node, vitest, go or cargo run no test at all? Both exit 0 when a name matches nothing (node counts the file itself as one that passed); unittest and pytest exit 5."""
     text = plain(text)
+    go, rust = re.findall(r"^(ok|FAIL|\?) *\t\S+\t", text, re.M), re.findall(r"^running (\d+) tests?$", text, re.M)
+    if go or rust:   # both exit 0 when there is no test
+        return set(go) <= {"?"} and not any(map(int, rust))
     node, vitest = re.findall(r"^(?:#|\u2139) tests (\d+)$", text, re.M), re.findall(r"^ *Tests  +(.*)\(\d+\)$", text, re.M)
     if node:
         return len(re.findall(r"^(?:\u2714|ok \d+ -) \S+\.[cm]?[jt]sx?(?: \(.*\))?$", text, re.M)) >= int(node[-1])

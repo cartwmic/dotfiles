@@ -49,7 +49,8 @@ Which runner:
 2. Python runs with pytest when a `pytest.ini`, a `conftest.py` or a `pyproject.toml` with a `[tool.pytest` table is in its folder or above it, or the file imports pytest (through `uv run` when a `uv.lock` is beside those settings). Otherwise it runs with unittest.
 3. JavaScript runs with the runner the file imports: vitest, `node:test` or `bun:test`. With no such import, it is vitest when the nearest `package.json` names it.
 4. It runs from the folder of those pytest settings or of that `package.json`, otherwise from the repo root. The first line prints the folder and the command.
-5. Anything else is refused with exit 64 and one line that says what to type: a folder with tests for two runners, a file that does not exist, a flag.
+5. Go, Rust, Java and Ruby tests run with the project's usual command, on the cluster (see "Any repository").
+6. Anything else is refused with exit 64 and one line that says what to type: a folder with tests for two runners, a file that does not exist, a flag.
 
 Where it runs:
 
@@ -90,12 +91,16 @@ On the personal profile `kgate` takes any git repository. Two questions decide w
   |---|---|
   | `go.mod` | Go, the version of its `toolchain` or `go` line |
   | `pom.xml` | Java 21, or the newer one it names, and Maven 3 |
+  | `build.gradle`, `settings.gradle` (also `.kts`), `gradlew` | Java: the version its toolchain names if the project's Gradle runs on that one, else 21, or an older one for a wrapper before Gradle 8.5. Gradle itself when there is no wrapper |
   | `Gemfile` | Ruby, the version of `.ruby-version` or its `ruby` line, else the newest |
   | `uv.lock`, or a `pyproject.toml` that uses uv | uv |
-  | `.nvmrc`, `.node-version`, `package.json` | Node, when they do not allow the image's major version |
+  | `.nvmrc`, `.node-version`, `package.json` | Node, when they do not allow the image's major version: the allowed one nearest to it |
+
+  The first line of output says what is fetched and which file asked for it. The line `languages` of the job then has the version that was installed (`go@1.23` became `go@1.23.12`), and so has the job log. A project file that is a link out of the project is not read.
 
   `--with java@17` (may be repeated) adds a language or takes the place of what a file names. It works with any image on the homelab. A command such as `gradle` whose language no file names is refused at once, with the `--with` that fetches it. mise reads none of the project's own settings.
-  A failed fetch ends the job as 69 before its command.
+  A failed fetch ends the job as 69 before its command, and the message has the command to type next.
+  `kgate test` runs Go, Rust, Java and Ruby tests too, all on the cluster and without a test name: `go test` for the file's folder or the folder and all below it, else the project's usual command (`cargo test`, `mvn test`, `./gradlew test` or `gradle test`, `bundle install && bundle exec rake test`, or `rspec` when there is only a `spec` folder).
 - **No job carries a login to the cluster**, ours or unknown.
 - **The way back** is one setting: `anyRepository = false` under `[kgate]` in `.chezmoidata.toml`, then apply. `kgate` then refuses a repository without a `kgate.toml`, and asks nobody whose it is.
 
@@ -336,7 +341,7 @@ One JSON line per job in `${XDG_STATE_HOME:-~/.local/state}/kgate/log.jsonl`; th
 | `files_in_memory`, `files_on_disk`, `files_peak_bytes`, `files_full` | the size of the memory space the job's files were in, or null; the profile's reason for files on disk, or null; the most of that space the job used at one moment; whether it was full at any moment (see "Files in memory"). The last two are null with files on disk, and when the pod said nothing about them |
 | `run_s` | seconds CMD itself ran in the pod, from just before it started (the `running` line) to its exit. Two readings of a clock in the pod, so it leaves out queue, `pod_start_s`, unpack, tree hash and tool checks, and always lies below `duration_s`. Null when the pod never ran CMD |
 | `code`, `standard` | `code`: `own` or `unknown`, whose repository it is. `standard`: true when the job got the standard set-up (no settings file was read, or one that names no image), absent otherwise. See "Any repository" |
-| `languages`, `languages_s` | what the job was to fetch before CMD, as `go@1.23.4`, and the seconds that took. Absent when it was nothing. See "Any repository", "Languages" |
+| `languages`, `languages_s` | what the job fetched before CMD, in the versions it got, as `go@1.23.12`, and the seconds that took. Absent when nothing was to be fetched. See "Any repository", "Languages" |
 | `repo`, `cwd`, `head` | repo name (the last part of the `origin` remote's URL without `.git`, so a clone in any folder logs its repo's name; the folder that holds `.git` when there is no origin), working directory, Mac HEAD |
 | `tree` | the tree hash of what was shipped |
 | `node`, `image`, `profile`, `cpu`, `mem`, `mem_limit` | where and how it ran; `cpu` is the CPU request the pod asked for (on the homelab, after the round-up to whole slots, see "CPU slots"); `mem` is the memory request and `mem_limit` the limit |
