@@ -100,7 +100,7 @@ A private repository is not checked. A public one is, and so is one whose visibi
 
 ## A false hit
 
-`PUBLIC_TEXT_SKIP="reason" public-text-check ...` passes a refusal, only when there were hits, and the record says `skipped` with the reason. The record never holds the text.
+`PUBLIC_TEXT_SKIP="reason" public-text-check ...` passes a refusal, only when there were hits, and the record says `skipped` with the reason. The record never holds the text. On the personal profile a version after an @, two or three numbers as in `go@1.23`, is no hit.
 
 ## Measure
 

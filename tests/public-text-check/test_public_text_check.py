@@ -67,7 +67,7 @@ MORE = [
     ("user name", "USER=pat"), ("user name", "user=root"), ("user name", "(host h, user agent, cwd c)"),
     ("session folder", "~/.claude/projects/-home-pat-demo"), ("session folder", "~/.local/share/coordinator/state"), ("session folder", "workstreams/some-sweep"),
     ("ledger or rule id", "rule 0a1b2c3d says no"), ("ledger or rule id", "see Ask #4321"), ("ledger or rule id", "Retro #12"),
-    ("email address or secret reference", "write to pat@corp.test"), ("email address or secret reference", "op://vault/item"),
+    ("email address or secret reference", "write to pat@corp.test"), ("email address or secret reference", "pat@203.0.113.7"), ("email address or secret reference", "pat@1.23.corp.test"), ("email address or secret reference", "op://vault/item"),
     *(("email address or secret reference", text) for text in ("Co-authored-by: Codex <someone@openai.com>", "It wrote as noreply@openai.com.", "The example Co-authored-by: Codex <noreply@openai.com> is old.", "Co-authored-by: Codex <noreply@openai.com> and more", "Co-authored-by: Codex <noreply@openai.com.corp.test>", "x.noreply@openai.com", "noreply@openai.com.corp.test", "noreply@mail.openai.com")),
     # Made-up keys, put together here so that no scanner sees one in the repository.
     *(("key or token", key) for key in (
@@ -86,6 +86,8 @@ NOT_KEYS = ["ghp_ is the prefix of a classic token", "github_pat_ tokens", "the 
             "ghs_ThisIsALongCamelCaseIdentifierForOneTest", "github_pat_" + "rotation_reminder_for_the_owner_" * 2,
             "sk-admin-dashboard-navigation-component-library-v2", "sk-" + "LongCamelCaseName" * 2 + "UsedByOneTest" + "x", "xoxb-token-rotation-for-the-bot-owners",
             "xapp-2-migration-guide-for-the-bot-owners", "aizawa-shouta-character-profile-and-history", "glpat-rotation-for-the-runner-group"]
+# A tool with its version: no address has a domain of two or three numbers.
+VERSIONS = ["it runs with go@1.23.", "`--with go@1.23` forces one", "node@24.14.0, then npm@11.2"]
 # Markdown emphasis and code names put an underscore right beside a key.
 MORE += [("key or token", mark + key + mark) for name, key in MORE if name == "key or token" for mark in ("_", "__", "**", "`")]
 # Words as long as an AWS key id, which is all capitals. In capitals they look the same as one: see the test of that limit.
@@ -147,7 +149,7 @@ class PublicTextCheck(unittest.TestCase):
         if node is None:
             self.skipTest("node is not installed")
         rows = json.loads(TABLE.read_text())["classes"]
-        lines = [t for _, t in MORE] + [t for n, t in SAMPLES.items() if n != "owner name"] + NOT_KEYS + AWS_LENGTH_WORDS + ["a clean line", "user agent strings", "Decision #1234", "alice at example.com"]
+        lines = [t for _, t in MORE] + [t for n, t in SAMPLES.items() if n != "owner name"] + NOT_KEYS + VERSIONS + AWS_LENGTH_WORDS + ["a clean line", "user agent strings", "Decision #1234", "alice at example.com"]
         lines = lines + [x.upper() for x in lines] + [x.lower() for x in lines]
         script = "const [p,l]=JSON.parse(process.argv[1]);console.log(JSON.stringify(l.map(x=>p.map(r=>new RegExp(r,'iu').test(x)))))"
         done = subprocess.run([node, "-e", script, json.dumps([[r["pattern"] for r in rows], lines])], capture_output=True, text=True)
@@ -198,15 +200,18 @@ class PublicTextCheck(unittest.TestCase):
             with self.subTest(prefix):
                 subprocess.run([sys.executable, "-c", code, pattern, prefix], check=True, timeout=10)
 
-    def test_the_work_render_is_the_table_without_the_key_class_and_the_codex_address(self):
+    def test_the_work_render_is_the_table_without_the_key_class_the_codex_address_and_versions(self):
         work, personal = (json.loads(public_text_table.render(profile))["classes"] for profile in ("axon-work-computer", "personal"))
         codex = r"(?!(?<=^co-authored-by: codex <)noreply@openai\.com>\s*$)"
-        self.assertEqual(sum(codex in row["pattern"] for row in personal), 1)
-        self.assertEqual(work, [{**row, "pattern": row["pattern"].replace(codex, "")} for row in personal if row["name"] != "key or token"])
+        version = r"(?!\d+(?:\.\d+){1,2}(?!\.?[\w-]))"
+        for only in (codex, version):
+            self.assertEqual(sum(only in row["pattern"] for row in personal), 1)
+        self.assertEqual(work, [{**row, "pattern": row["pattern"].replace(codex, "").replace(version, "")} for row in personal if row["name"] != "key or token"])
         self.assertEqual(len(work), len(personal) - 1)
 
     def test_clean_text_passes_and_a_runner_line_in_a_title_is_a_scope_prefix_not_a_hit(self):
         self.assertEqual(self.run_check(*self.body("Closes #12. Nothing private here.\n")).returncode, 0)
+        self.assertEqual(self.run_check(*self.body("\n".join(VERSIONS) + "\n")).returncode, 0)
         result = self.run_check("--title", "kgate: refuse a path outside the worktree")
         self.assertEqual(result.returncode, 0, result.stderr)
 
