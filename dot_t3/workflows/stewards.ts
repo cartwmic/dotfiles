@@ -99,11 +99,13 @@ function reasonWords(reason = ""): string {
 function countBy(words: string[]): string {
   return [...new Set(words)].map((w) => `${words.filter((x) => x === w).length} ${w}`).join(", ");
 }
-// The message for the rows a settled run has to send, or HEALTHY when there are none. `first_seen` is the day the finding got its verdict: standing.py moves it when the verdict changes. `notRead` is what the audit could not read; undefined means that is not known, which is not the same as none.
+// The message for the rows a settled run has to send, or HEALTHY when there are none. Like every finding it starts with what was found and what it needs; the counts and the rows follow. `first_seen` is the day the finding got its verdict: standing.py moves it when the verdict changes. `notRead` is what the audit could not read; undefined means that is not known, which is not the same as none.
 export function findingsMessage(send: LedgerRow[], notRead: string[] | undefined, ledgerFile: string): string {
   if (!send.length) return "HEALTHY";
   const counts = `${countBy(send.map((r) => reasonWords(r.reason)))}; ${countBy(send.map((r) => r.verdict))}`;
   return [
+    `${send.length} ${send.length === 1 ? "thing the owner asked for or was promised seems" : "things the owner asked for or was promised seem"} to be still open.`,
+    "It needs you to check each one against the live state, and to act on what is still open.",
     `Findings: ${send.length} (${counts}). Not read: ${notRead?.length ?? "not known"}. Every open finding: ${ledgerFile}`,
     ...send.map((r) => `\n${r.id} ${reasonWords(r.reason)}, ${r.verdict} since ${r.first_seen}: ${r.target}\nasked: ${r.words}\nfound: ${r.evidence}`),
     ...(notRead?.length ? [`\nNot read:\n${notRead.join("\n")}`] : []),
@@ -353,7 +355,7 @@ interface StewardSpec {
   reads?: "day" | "week";
   // It can be tried out (TryOut).
   tryOut?: true;
-  // `coordinator`: a finding is sent in a step of its own (`deliverNotice`), so that `ack` can follow it; every other steward's finding is the message of the run's end. `deliverHeader` starts the message (default `<name>:`).
+  // `coordinator`: a finding is sent in a step of its own (`deliverNotice`), so that `ack` can follow it; every other steward's finding is the message of the run's end. `deliverHeader` is the line below the first two of the message (default `<name>:`).
   deliver?: "coordinator";
   deliverHeader?: string;
   // Run once after a delivered message, in its own journaled step: `python3 -I <skills>/<skill>/scripts/<script> <args> --run-id <the precheck's run id>`. A failure logs `ack-failed` and does not fail the run. A message whose text was partly lost is not acked: the next run sends its findings again.
@@ -486,12 +488,10 @@ function firstTwoLines(text: string): { head: string; rest: string } {
   const end = second < 0 ? lines.length : second + 1;
   return { head: lines.slice(0, end).filter((line) => line.trim()).join("\n"), rest: lines.slice(end).join("\n") };
 }
-// The message of a finding: its first two lines, which run it is from, then the rest. A finding is whole up to FINDING_MAX characters; a longer one says where the whole text is.
-const FINDING_MAX = 8_000;
-export function findingMessage(name: string, runId: string, finding: string): string {
-  const cut = `\n[cut: ${finding.length} characters; the whole text is in the \`flagged\` row of this run in ${LOG_PATH} on ${stewardHostname()}]`;
-  const { head, rest } = firstTwoLines(finding.length > FINDING_MAX ? finding.slice(0, FINDING_MAX - cut.length) + cut : finding);
-  return [head, `[${name} · ${runId}]`, rest].filter(Boolean).join("\n");
+// The message of a finding: its first two lines, then `from` (which steward and run it is from), then the rest. Never cut: one that is too long to send is a lost message, and the log row has it whole.
+function findingMessage(from: string, finding: string): string {
+  const { head, rest } = firstTwoLines(finding);
+  return [head, from, rest].filter(Boolean).join("\n");
 }
 
 const REPLY_RULE = "Reply HEALTHY if there is nothing to report, otherwise report only what needs Michael, with exact names and sources.";
@@ -726,15 +726,30 @@ for (const spec of STEWARDS) {
       } catch (err) {
         return { outcome: "bad-input", summary: (err as Error).message };
       }
-      // Every row of this run goes through this name, so no row of a try-out can reach the real log.
-      const appendWorkflowLog = tryOut ? appendTryOutLog : appendRealLog;
+      // Every row of this run goes through this name, so no row of a try-out can reach the real log, and each row has the run's id: it matches a finding with the row of its message.
+      const log = tryOut ? appendTryOutLog : appendRealLog;
+      const appendWorkflowLog: typeof appendRealLog = (name, outcome, detail, extra, detailMax) => log(name, outcome, detail, { run: run.id, ...extra }, detailMax);
       const isMonday = () => (tryOut ? tryOut.monday : new Date().getDay() === 1);
       // Per run, never shared between runs: a thread id cached in the module would outlive a replaced id.
       const getOwner = ownerGetter(helpers, run.id);
       // Every way the run can end goes through here: a finding or a failure is told to the Coordinator thread, a routine end sends nothing. (Only `deliver: "coordinator"` sends its finding itself.)
       const end = (result: { outcome: string; summary: string }) =>
         Effect.gen(function* () {
-          if (!tryOut && isNoticeOutcome(result.outcome)) yield* helpers.notifyRunEnd(yield* getOwner(), result.outcome === "flagged" ? { ...result, message: findingMessage(spec.name, run.id, result.summary) } : result);
+          if (tryOut || !isNoticeOutcome(result.outcome)) return result;
+          const owner = yield* getOwner();
+          if (owner.threadId) {
+            yield* helpers.notifyRunEnd(owner, result.outcome === "flagged" ? { ...result, message: findingMessage(`[${spec.name} · ${run.id}]`, result.summary) } : result);
+          } else {
+            // Nobody to send it to. Other workflows log that as skipped; a steward opens no card that shows its result, so here it is a lost message.
+            yield* step(
+              "log-message-lost",
+              { returns: Schema.Struct({ ok: Schema.Boolean }) },
+              Effect.gen(function* () {
+                helpers.noteRow(owner, "notify-failed", { detail: "no Coordinator thread id", runOutcome: result.outcome });
+                return { ok: true };
+              }),
+            );
+          }
           return result;
         });
       const gate = yield* step(
@@ -997,7 +1012,7 @@ for (const spec of STEWARDS) {
           "log-flagged",
           { returns: Schema.Struct({ ok: Schema.Boolean }) },
           Effect.gen(function* () {
-            appendWorkflowLog(spec.name, "flagged", reply, { ...runExtra, run: run.id, ...(startsWithAllClear(reply) ? { healthyPrefix: true } : {}) }, Infinity);
+            appendWorkflowLog(spec.name, "flagged", reply, { ...runExtra, ...(startsWithAllClear(reply) ? { healthyPrefix: true } : {}) }, Infinity);
             return { ok: true };
           }),
         );
@@ -1014,7 +1029,7 @@ for (const spec of STEWARDS) {
                 appendWorkflowLog(spec.name, "deliver-failed", "no Coordinator thread id; nothing was sent", runExtra);
                 return { ok: false, detail: "no Coordinator thread id; nothing was sent", whole: false };
               }
-              const res = yield* Effect.promise(() => deliverNotice("coordinator-reply", coordinator, `${spec.deliverHeader ?? `${spec.name}:`}\n\n${reply}`));
+              const res = yield* Effect.promise(() => deliverNotice("coordinator-reply", coordinator, findingMessage(spec.deliverHeader ?? `${spec.name}:`, reply)));
               if (!res.ok) {
                 appendWorkflowLog(spec.name, "deliver-failed", res.detail, { ...runExtra, route: res.route });
                 return { ok: false, detail: res.detail, whole: false };

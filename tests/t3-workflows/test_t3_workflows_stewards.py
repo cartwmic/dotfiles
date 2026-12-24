@@ -312,7 +312,9 @@ REPORT = r"""
 runScenario(async () => {
 const row = (id, more = {}) => ({ id, first_seen: '2030-01-03', words: `words ${id}`, target: `target ${id}`, verdict: 'DROPPED', evidence: `found ${id}`, reason: 'new', ...more });
 const report = (rows, { notRead = [] } = {}) => stewardsMod.findingsMessage(rows, notRead, 'LEDGER');
-const head = (counts, notRead = 0) => `Findings: ${counts}. Not read: ${notRead}. Every open finding: LEDGER`;
+const NEEDS = 'It needs you to check each one against the live state, and to act on what is still open.';
+const found = (n) => (n === 1 ? '1 thing the owner asked for or was promised seems to be still open.' : `${n} things the owner asked for or was promised seem to be still open.`);
+const head = (counts, notRead = 0) => `${found(parseInt(counts, 10))}\n${NEEDS}\nFindings: ${counts}. Not read: ${notRead}. Every open finding: LEDGER`;
 const block = (id, verdict = 'DROPPED', reason = 'new') => `\n\n${id} ${reason}, ${verdict} since 2030-01-03: target ${id}\nasked: words ${id}\nfound: found ${id}`;
 
 same(report([row('A'), row('G', { verdict: 'PARTIAL' }), row('H')]), `${head('3 (3 new; 2 DROPPED, 1 PARTIAL)')}${block('A')}${block('G', 'PARTIAL')}${block('H')}`, 'every row, counted by verdict');
@@ -338,6 +340,9 @@ runScenario(async () => {
 process.env.STEWARD_HOSTNAME = 'omarchy';
 const NAME = 'steward-obligations';
 const HEADER = 'steward-obligations: unvouched leads, check live state before acting.';
+// the message starts as every finding does: what was found, what it needs; then the header and the counts
+const opening = (found) => `${found} to be still open.\nIt needs you to check each one against the live state, and to act on what is still open.\n${HEADER}\n`;
+const many = (n) => opening(`${n} things the owner asked for or was promised seem`);
 const rowsOf = (name) => logRows().filter((r) => r.workflow === name && r.stage !== 'ask-owner');
 const outcomes = () => rowsOf(NAME).map((r) => r.outcome);
 const clearAll = () => { fs.rmSync(path.join(tmpState, 'agent-ops', 'workflows.jsonl'), { force: true }); fs.rmSync(t3SendLog, { force: true }); fs.rmSync(standingLog, { force: true }); fs.rmSync(settleLog, { force: true }); asks.length = 0; setSendMode('ok'); setStandingAck('ok'); setReport([]); setSettle('ok'); };
@@ -388,9 +393,9 @@ same(sends()[0].args, ['thread', 'send', 'coord-thread', '-'], 'sent to the Coor
 const ledgerFile = path.join(path.dirname(settleLog), 'standing', 'open.tsv');
 // the message as sent, without the mark the shared sender puts on every notice
 const sentText = () => sends()[0].stdin.replace(/\n\n\[wd-coordinator-reply-[a-z0-9-]+\]$/, '');
-same(sentText(), `${HEADER}\n\nFindings: 1 (1 new; 1 DROPPED). Not read: 0. Every open finding: ${ledgerFile}\n\n${ONE}`, 'the message is exactly the header and the settled rows, never the reply');
+same(sentText(), `${opening('1 thing the owner asked for or was promised seems')}Findings: 1 (1 new; 1 DROPPED). Not read: 0. Every open finding: ${ledgerFile}\n\n${ONE}`, 'the message is exactly the header and the settled rows, never the reply');
 same(asks.length, 0, 'no card is opened');
-for (const want of ['flagged', 'delivered']) if (!outcomes().includes(want)) fail(`missing ${want} row: ${JSON.stringify(outcomes())}`);
+same(rowsOf(NAME).filter((x) => ['flagged', 'delivered'].includes(x.outcome)).map((x) => [x.outcome, x.run]), [['flagged', r.runId], ['delivered', r.runId]], 'the finding and its message have the run in common');
 same(ackCalls(), [`ack --run-id ${rowsOf(NAME)[0].run_id}`], 'the ack runs once with the run id');
 
 // the brief tells the steward to wait for its helpers: a progress note is not a finding
@@ -480,7 +485,7 @@ setReport([ROW, { ...ROW, id: 'F20300103-2', first_seen: '2029-12-31', verdict: 
 script.reply = () => 'SETTLED';
 r = await runAsync(NAME, {});
 same([r.result.outcome, sends().length, ackCalls().length], ['flagged', 1, 1], 'two findings, one message');
-same(sentText(), `${HEADER}\n\nFindings: 2 (1 new, 1 re-sent; 1 DROPPED, 1 PARTIAL). Not read: 1. Every open finding: ${ledgerFile}\n\n${ONE}\n\nF20300103-2 re-sent, PARTIAL since 2029-12-31: the import job\nasked: move the export first\nfound: no such job\n\nNot read:\none page: no access`, 'exactly the rows waiting for this run');
+same(sentText(), `${many(2)}Findings: 2 (1 new, 1 re-sent; 1 DROPPED, 1 PARTIAL). Not read: 1. Every open finding: ${ledgerFile}\n\n${ONE}\n\nF20300103-2 re-sent, PARTIAL since 2029-12-31: the import job\nasked: move the export first\nfound: no such job\n\nNot read:\none page: no access`, 'exactly the rows waiting for this run');
 const waiting = () => { const [, columns, ...rows] = fs.readFileSync(ledgerFile, 'utf8').trim().split('\n').map((l) => l.split('\t')); return rows.filter((l) => l[columns.indexOf('pending')]).map((l) => l[columns.indexOf('id')]); };
 same(waiting(), ['OTHER', 'LONGER', 'LONGER-AT-THE-START', 'SHORTER'], 'the ack cleared the rows that were sent and no other');
 // the run's list of reasons and its list of what was not read are both gone: the finding is still sent, and says that neither is known
@@ -511,7 +516,7 @@ if (!sentText().includes('Findings: 1 (1 reason not known; 1 DROPPED)') || !sent
   r = await runAsync(NAME, {});
   same([r.result.outcome, sends().length, ackCalls().length], ['flagged', 1, 1], 'a run settled by the real script');
   const said = (id, words, since, from = id) => `\n\n${id} ${words}, DROPPED since ${since}: target ${from}\nasked: words ${from}\nfound: found ${from}`;
-  same(sentText(), `${HEADER}\n\nFindings: 4 (1 changed, 1 re-sent, 1 redelivered, 1 new; 4 DROPPED). Not read: 0. Every open finding: ${ledgerFile}`
+  same(sentText(), `${many(4)}Findings: 4 (1 changed, 1 re-sent, 1 redelivered, 1 new; 4 DROPPED). Not read: 0. Every open finding: ${ledgerFile}`
     + said('CHANGED', 'changed', '2030-01-03') + said('OLD', 're-sent', '2029-12-31') + said('UNCONFIRMED', 'redelivered', '2030-01-02') + said('F20300103-1', 'new', '2030-01-03', 'O1'), 'what the real settle marked, each with its reason');
   same(waiting(), [], 'the real ack cleared what the real settle marked');
   script.reply = () => 'SETTLED';
@@ -519,14 +524,14 @@ if (!sentText().includes('Findings: 1 (1 reason not known; 1 DROPPED)') || !sent
 // a message over the sender's 8,000 characters: the start is sent, with the total, and names a file that holds the exact whole. The rows alone are over the 8 MB at which the output of other commands is cut off
 clearAll();
 setStanding(woke);
-const many = Array.from({ length: 60_000 }, (_, i) => ({ ...ROW, id: `F20300103-${i + 1}` }));
-if (JSON.stringify(many).length <= 8 * 1024 * 1024) fail('the list must be over 8 MB');
-setReport(many);
+const list = Array.from({ length: 60_000 }, (_, i) => ({ ...ROW, id: `F20300103-${i + 1}` }));
+if (JSON.stringify(list).length <= 8 * 1024 * 1024) fail('the list must be over 8 MB');
+setReport(list);
 r = await runAsync(NAME, {});
 same([r.result.outcome, sends().length, ackCalls().length], ['flagged', 1, 1], 'a long report is one message');
-const whole = `${HEADER}\n\nFindings: 60000 (60000 new; 60000 DROPPED). Not read: 0. Every open finding: ${ledgerFile}\n\n${many.map((x) => ONE.replace('F20300103-1', x.id)).join('\n\n')}`;
+const whole = `${many(60000)}Findings: 60000 (60000 new; 60000 DROPPED). Not read: 0. Every open finding: ${ledgerFile}\n\n${list.map((x) => ONE.replace('F20300103-1', x.id)).join('\n\n')}`;
 const [, start, length, savedAs] = /^([\s\S]*)\n\[cut: (\d+) characters; full text at (.+)\]$/.exec(sentText()) ?? [];
-same([sentText().split('\n')[2], Number(length)], [whole.split('\n')[2], whole.length], 'the total line is whole, and the cut line gives the full length');
+same([sentText().split('\n').slice(0, 4), Number(length)], [whole.split('\n').slice(0, 4), whole.length], 'the first two lines, the header and the total line are whole, and the cut line gives the full length');
 if (!start || !whole.startsWith(start)) fail(`the start of the exact text is sent, then the cut line: ${sentText().slice(-300)}`);
 same(fs.readFileSync(savedAs, 'utf8'), whole, 'the named file holds the exact whole text');
 same(waiting(), [], 'the ack cleared every row of the long list');
@@ -534,7 +539,7 @@ same(waiting(), [], 'the ack cleared every row of the long list');
 {
   clearAll();
   setStanding(woke);
-  setReport(many.slice(0, 200));  // enough to be cut
+  setReport(list.slice(0, 200));  // enough to be cut
   const notices = path.dirname(savedAs);
   fs.rmSync(notices, { recursive: true });
   fs.writeFileSync(notices, 'a file where the folder should be');
@@ -653,6 +658,8 @@ setSendMode('fail');
 r = await runAsync(NAME, {});
 same(r.result.outcome, 'deliver-failed', 'a failed send');
 same([sends().length, ackCalls().length, asks.length], [1, 0, 0], 'one attempt, no ack, no card');
+const lost = () => rowsOf(NAME).filter((x) => ['flagged', 'deliver-failed'].includes(x.outcome)).map((x) => [x.outcome, x.run]);
+same(lost(), [['flagged', r.runId], ['deliver-failed', r.runId]], 'the finding and its lost message have the run in common');
 if (!outcomes().includes('deliver-failed') || outcomes().some((o) => o === 'notify-failed' || o === 'run-end-notified')) fail(`deliver-failed must not trigger a second notice: ${JSON.stringify(outcomes())}`);
 // no Coordinator thread id: nothing is attempted
 clearAll();
@@ -662,6 +669,7 @@ delete process.env.AGENT_COORDINATOR_THREAD_ID;
 r = await runAsync(NAME, {});
 process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
 same([r.result.outcome, sends().length, ackCalls().length], ['deliver-failed', 0, 0], 'no Coordinator thread id');
+same(lost(), [['flagged', r.runId], ['deliver-failed', r.runId]], 'the same with no thread id');
 // a failed ack is logged and does not fail the run
 clearAll();
 setStanding(woke);
@@ -941,15 +949,10 @@ same([text.length, sends()[0].stdin.endsWith(LAST)], [3000, true], 'the last sen
 same(findingRows().map((x) => [x.outcome, x.detail, x.run]), [['flagged', text, r.runId]], 'the log row holds it whole, and names the run');
 same(noticeRows(), [['run-end-notified', 'flagged', r.runId]], 'and the same run has the row of the sent message');
 
-// 8,000 characters are whole. One more is cut, and the message says so and where the whole text is
-r = await run(long(8000));
-if (sends()[0].stdin.includes('[cut:') || !sends()[0].stdin.endsWith(LAST)) fail('8,000 characters are whole');
-r = await run(long(8001));
-const cut = sends()[0].stdin;
-same([sends().length, cut.split('\n').slice(0, 2), cut.includes(LAST)], [1, [FOUND, NEED], false], 'a longer one is one message, cut');
-same(cut.split('\n').pop(), `[cut: 8001 characters; the whole text is in the \`flagged\` row of this run in ${wfLog} on agent-host]`, 'its last line');
-same(cut.replace(`[${K} · ${r.runId}]\n`, '').length, 8000, 'the cut one fills the 8,000 characters');
-same(findingRows()[0].detail, long(8001), 'the log row is whole');
+// a very long one is whole too
+r = await run(long(20_000));
+same([sends().length, sends()[0].stdin.replace(`[${K} · ${r.runId}]\n`, '') === long(20_000), sends()[0].stdin.endsWith(LAST)], [1, true, true], '20,000 characters are one whole message');
+same(findingRows()[0].detail === long(20_000), true, 'and one whole log row');
 
 // a reply of any other shape is sent as it is
 r = await run('the list is unreachable since 03:00');
@@ -998,6 +1001,15 @@ r = await runAsync(K, {});
 script.fails = () => null;
 same([r.result.outcome, sends().length], ['failed', 1], 'a failed turn');
 if (!sends()[0].stdin.startsWith(`[${K} · ${r.runId}] ended: failed.`)) fail(`its message: ${sends()[0].stdin}`);
+same(new Set(logRows().filter((x) => x.workflow === K).map((x) => x.run)).size, 1, 'every row of the run has its id');
+// and with nobody to tell, it is a lost message too
+clear();
+script.fails = (name) => (name.startsWith('run-steward') ? 'the agent turn timed out' : null);
+delete process.env.AGENT_COORDINATOR_THREAD_ID;
+r = await runAsync(K, {});
+process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
+script.fails = () => null;
+same([r.result.outcome, sends().length, noticeRows()], ['failed', 0, [['notify-failed', 'failed', r.runId]]], 'a failed turn with no Coordinator thread');
 """ + WATCHDOG_END
 
 # S1 (D1): a steward's thread id is saved as soon as the thread exists, even when its first turn fails. One scenario per case, so each case fails alone; `process.argv[6]` names the case.
