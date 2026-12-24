@@ -1,12 +1,8 @@
 {
-  "channel": "stable",
-  "compare_command": "",
   "machines": [
-    {"name": "agent-host", "on": false, "reach": "pod", "at": ["07:06", "07:36", "08:06"]},
-    {"name": "homelab-steward", "on": false, "reach": "pod", "at": ["08:36", "09:06", "09:36"]},
-    {"name": "spotify-steward", "on": false, "reach": "pod", "deploy": "agent-pod", "at": ["08:36", "09:06", "09:36"]},
-    {"name": "budget-steward", "on": false, "reach": "pod", "at": ["08:36", "09:06", "09:36"]},
-    {"name": "omarchy", "on": false, "reach": "here", "at": ["13:06", "13:36", "14:06"]},
-    {"name": "work-computer", "on": false, "reach": "none", "at": ["13:06", "13:36", "14:06"]}
+    {"name": "agent-host", "on": false, "pod": "deploy/agent-host"},
+    {"name": "homelab-steward", "on": false, "pod": "deploy/homelab-steward"},
+    {"name": "spotify-steward", "on": false, "pod": "deploy/agent-pod"},
+    {"name": "omarchy", "on": false}
   ]
 }

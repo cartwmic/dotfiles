@@ -7,8 +7,8 @@ Description=t3-nightly (update T3 and the agent programs)
 [Service]
 Type=oneshot
 Nice=10
-# Every step has its own limit. The longest night is one hour or two of joining the database file, then an update.
-TimeoutStartSec=6h
+# Every step of the script has its own limit, and stopping it in the middle of an update helps nobody.
+TimeoutStartSec=infinity
 WorkingDirectory=%h
 # Same PATH as main-audit: a user service has no shell PATH.
 Environment=PATH={{ $home }}/.local/share/gh-wrapper/bin:{{ $home }}/.local/share/op-shim:{{ $home }}/.local/share/mise/shims:{{ $home }}/.local/bin:/usr/local/bin:/usr/bin:/bin
