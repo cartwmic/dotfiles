@@ -67,8 +67,9 @@ class Case(unittest.TestCase):
 class Nights(Case):
     """`after` says what an update does on a machine: good, never comes back, goes back, or refused."""
 
-    def night(self, after=None, versions=None, why=None, programs=None, tells=True):
-        after, clock, self.asked, self.told, self.slept = after or {}, [0.0], [], [], []
+    def night(self, after=None, versions=None, why=None, programs=None, takes=lambda now: None, begins=0.0):
+        after, clock, self.asked, self.told, self.slept = after or {}, [begins], [], [], []
+        self.clock = clock
         self.versions = {**dict.fromkeys(self.names, OLD), **(versions or {})}
         records, case = {name: {"id": "earlier", "status": "committed"} for name in self.names}, self
 
@@ -86,10 +87,10 @@ class Nights(Case):
                 return NEW
 
             def tell(self, text):
-                if not tells:
-                    raise KeyboardInterrupt
-                case.told.append(text)
-                return True
+                error = takes(clock[0])
+                if not error:
+                    case.told.append(text)
+                return error
 
             def call(self, row, what, *args, seconds=0):
                 name, how = row["name"], after.get(row["name"], "good")
@@ -123,13 +124,31 @@ class Nights(Case):
         self.assertIn("stopped at agent-host: %s is not there after 30 minutes" % NEW, self.told[0])
         self.assertFalse((self.job.LOGS / "t3-nightly.unsent").exists())
 
-    def test_what_an_earlier_night_could_not_tell_goes_first_and_then_the_night_goes_on(self):
-        self.put(self.job.LOGS / "t3-nightly.unsent", "from the night before")
-        self.assertEqual(([line["result"] for line in self.night()], self.told), (["done"] * 4, ["from the night before"]))
+    def test_a_message_that_cannot_be_sent_never_holds_up_an_update(self):
+        unsent = self.job.LOGS / "t3-nightly.unsent"
+        self.put(unsent, "from the night before\n")
+        def broken(now):
+            raise ImportError("no sender")
+        for takes, why in ((lambda now: "no such thread", "no such thread"), (broken, "ImportError: no sender")):
+            with self.assertRaisesRegex(SystemExit, "T3 did not take the message .%s.; it stays in " % why):
+                self.night(takes=takes)
+            self.assertEqual([name for name, _ in self.asked], self.names)
+        self.assertEqual(unsent.read_text(), "from the night before\n")
+        self.assertTrue(23 * 3600 < self.clock[0] < 24 * 3600 - 60)   # the next night begins
+
+    def test_the_messages_of_two_nights_both_arrive_and_say_which_night(self):
+        with self.assertRaises(SystemExit):
+            self.night({"agent-host": "refused"}, takes=lambda now: "T3 is down")
+        self.night({"agent-host": "refused"}, begins=86400.0, takes=lambda now: None if now > 86400 + 5 * 3600 else "T3 is down")
+        self.assertEqual(self.told[0].count("It stopped at agent-host: T3 refused the update"), 2)
+        self.assertLess(self.told[0].index("The nightly update of 1 January 1970:"), self.told[0].index("The nightly update of 2 January 1970:"))
+        self.assertEqual((len(self.told), (self.job.LOGS / "t3-nightly.unsent").exists()), (1, False))
 
     def test_a_run_that_is_ended_while_it_tells_leaves_the_message(self):
+        def ended(now):
+            raise KeyboardInterrupt
         with self.assertRaises(KeyboardInterrupt):
-            self.night({"agent-host": "refused"}, tells=False)
+            self.night({"agent-host": "refused"}, takes=ended)
         self.assertIn("T3 refused the update", (self.job.LOGS / "t3-nightly.unsent").read_text())
 
     def test_going_back_by_itself_and_a_refusal_are_failures(self):
@@ -224,33 +243,20 @@ class Checks(Case):
             self.put(tool, "#!/bin/sh\ncase \"$*\" in *is-active*) exit 3;; *ActiveState*mac-backup.service*) echo %s;; esac\n" % state)
             self.assertEqual(world.not_now(), says)
 
-    def test_a_message_waits_for_this_computers_t3_and_outlives_the_run(self):
-        """The real sending, with a stand-in for the `t3` command. The job is off here: the message goes first all the same."""
-        class Ended(BaseException):
-            pass
-        world, slept, up = self.job.World(), [], self.home / "t3.is.up"
-        unsent, log = self.job.LOGS / "t3-nightly.unsent", self.job.LOGS / "t3-nightly.jsonl"
-
-        def sleep(seconds):
-            slept.append(seconds)
-            if len(slept) == 200:   # more than three hours
-                raise Ended
-            if len(slept) == 202:
-                up.touch()
-        world.sleep = sleep
+    def test_the_real_sending_takes_the_file_away_only_when_t3_took_it(self):
+        """With a stand-in for the `t3` command. The job is off here: a waiting message is tried once all the same."""
+        up, unsent = self.home / "t3.is.up", self.job.LOGS / "t3-nightly.unsent"
         self.put(self.home / "bin/t3", '#!/bin/sh\n[ -e "$HOME/t3.is.up" ] || { echo "T3 is not running" >&2; exit 1; }\necho "$*" >> "$HOME/sent"\ncat >> "$HOME/sent"\n')
         self.put(self.home / ".local/state/agent-ops/coordinator-thread-id", "the-coordinator\n")
         self.put(unsent, "The nightly update stopped.\n")
         self.put(self.home / OFF, "")
         self.live_here()
-        with self.assertRaises(Ended):   # as when the computer is restarted
-            self.job.main([], world)
-        self.assertEqual((unsent.read_text(), slept), ("The nightly update stopped.\n", [60] * 200))
-        self.job.main([], world)
-        self.assertEqual(((self.home / "sent").read_text(), unsent.exists(), len(slept)), ("thread send the-coordinator -\nThe nightly update stopped.\n", False, 202))
-        self.assertEqual([json.loads(line)["why"] for line in log.read_text().splitlines()], ["an earlier message had to wait for T3"])   # and nothing is updated
-        self.job.main([], world)
-        self.assertEqual((self.home / "sent").read_text().count("stopped"), 1)
+        self.job.main([])
+        self.assertEqual(unsent.read_text(), "The nightly update stopped.\n")
+        up.touch()
+        self.job.main([])
+        self.job.main([])
+        self.assertEqual(((self.home / "sent").read_text(), unsent.exists()), ("thread send the-coordinator -\nThe nightly update stopped.\n", False))
 
     def test_a_cluster_that_does_not_answer_says_no(self):
         world = self.job.World()

@@ -27,6 +27,7 @@ BASE = Path(os.environ.get("T3CODE_HOME") or HOME / ".t3")
 PORT = int(os.environ.get("T3CODE_PORT") or 3773)
 LOGS = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state") / "agent-ops"
 WAIT_S = 30 * 60   # past updates here took 4 to 15 minutes
+TELL_S = 23 * 3600   # a message still waiting then stays for the next night, which must begin
 CHECKS = 60        # one every 3 seconds, for T3's view of the programs
 RUN = os.urandom(4).hex()   # one night
 MISE = {"antigravity": "antigravity-cli", "cursor": "cursor-agent"}   # the programs T3 cannot update, and mise's names for them
@@ -225,14 +226,8 @@ class World:
             return json.load(reply)["version"]
 
     def tell(self, text):
-        """Until T3 takes it, once a minute: this computer's own T3 may be the one that is down. True when the first try was enough."""
-        send, first = borrow("agent-harness/hooks/check_files_watch.py", "send"), True
-        while error := send(HOME, text):
-            if first:
-                print("t3-nightly: the message is not sent yet (%s): %s" % (error, text), flush=True)
-            first = False
-            self.sleep(60)
-        return first
+        """Why T3 did not take it, or None. One try."""
+        return borrow("agent-harness/hooks/check_files_watch.py", "send")(HOME, text)
 
 
 def visit(world, row, newest, line):
@@ -266,7 +261,7 @@ def entry(world, machine, **more):
 
 def night(world, machines):
     """All machines, one after the other. What the Coordinator has to know, or nothing."""
-    told, newest = [], None
+    told, newest, date = [], None, dt.datetime.fromtimestamp(world.now(), dt.timezone.utc).strftime("%-d %B %Y")   # it may be read a day later
     for row in [row for row in machines if row["on"]]:
         line = entry(world, row["name"], result="done")
         try:
@@ -278,22 +273,24 @@ def night(world, machines):
                 visit(world, row, newest, line)
         except Exception as error:
             line.update(result="failed", why=str(error) if isinstance(error, Failed) else "%s: %s" % (type(error).__name__, error))
-            told.append("The nightly update stopped at %s: %s. Nothing more is updated tonight." % (row["name"], line["why"]))
+            told.append("It stopped at %s: %s. Nothing more was updated that night." % (row["name"], line["why"]))
         told += ["%s could not be updated on %s: %s." % (p["program"], row["name"], p["why"]) for p in line.get("programs", []) if p["result"] == "failed"]
         log(line)
         if line["result"] != "done":
             break
-    return "\n".join([*told, "Log: ~/.local/state/agent-ops/t3-nightly.jsonl"]) if told else None
+    return "\n".join(["The nightly update of %s:" % date, *told, "Log: ~/.local/state/agent-ops/t3-nightly.jsonl"]) if told else None
 
 
 def deliver(world):
-    """Tells what a night left in the file. The file goes only when T3 has the message, so it outlives a restart of this computer."""
+    """One try to tell what lies in the file; why it failed, or None. The file goes only when T3 has the message, so it outlives a restart of this computer."""
     unsent = LOGS / "t3-nightly.unsent"
-    if not unsent.exists():
-        return True
-    first = world.tell(unsent.read_text())
-    unsent.unlink()
-    return first
+    try:
+        error = world.tell(unsent.read_text()) if unsent.exists() else None
+        if not error:
+            unsent.unlink(missing_ok=True)
+        return error
+    except Exception as broken:   # nothing about a message may stop a night
+        return "%s: %s" % (type(broken).__name__, broken)
 
 
 def log(line):
@@ -307,8 +304,8 @@ def main(argv, world=None):
         return print(json.dumps({"look": look, "update": update, "programs": programs}[argv[1]](*argv[2:])))
     world, config = world or World(), HOME / ".config/agent-harness"
     LOGS.mkdir(parents=True, exist_ok=True)
-    if not deliver(world):   # T3 was down until now
-        return log(entry(world, "all", result="skipped", why="an earlier message had to wait for T3"))
+    begun = world.now()
+    deliver(world)   # what an earlier night could not tell; it never holds up this one
     if (config / "t3-nightly.off").exists():
         return print("t3-nightly: off (%s is there)" % (config / "t3-nightly.off"))
     approved, why = borrow("plane-sync/plane_sync_gate.py", "approval")((config / "schedule-approvals.yaml").read_text(), world.host, "t3-nightly")
@@ -325,8 +322,12 @@ def main(argv, world=None):
                 world.sleep(60)
         told = night(world, json.loads((config / "t3-nightly.json").read_text())["machines"])
         if told:
-            (LOGS / "t3-nightly.unsent").write_text(told)
-    deliver(world)   # without the lock: this can take hours
+            with open(LOGS / "t3-nightly.unsent", "a") as unsent:   # behind what still waits there
+                unsent.write(told + "\n\n")
+    while error := deliver(world):   # without the lock: this computer's own T3 may be the one that is down
+        if world.now() - begun > TELL_S:
+            sys.exit("t3-nightly: T3 did not take the message (%s); it stays in %s" % (error, LOGS / "t3-nightly.unsent"))
+        world.sleep(60)
 
 
 if __name__ == "__main__":
