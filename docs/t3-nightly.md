@@ -31,5 +31,5 @@ Put a row in `~/.config/agent-harness/t3-nightly.json` (source `dot_config/priva
 ## Where to look
 
 - `~/.local/state/agent-ops/t3-nightly.jsonl`: one line per machine and night (`run` is the same for one night): `done`, `skipped` or `failed` with the reason, the versions before and after, the minutes away, and each program (`done`, `left` for the next night, or `failed`).
-- `journalctl --user -u t3-nightly`. When this computer's own T3 is down, the job tries to send the message again every minute for three hours. After that the message is only there, and the unit counts as failed.
+- `journalctl --user -u t3-nightly`. When this computer's own T3 is down, the message is there and in `~/.local/state/agent-ops/t3-nightly.unsent`. The job tries every minute until T3 takes it, also after a restart of this computer: then from the next night on, before anything else, also when the off file is there. While it waits, nothing is updated.
 - `~/.local/state/agent-ops/t3-nightly.lock` is held during a run. A job that touches the same machines takes the same lock. The nightly job waits a few minutes for it, then leaves the night out.

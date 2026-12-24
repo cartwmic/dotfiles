@@ -28,7 +28,6 @@ PORT = int(os.environ.get("T3CODE_PORT") or 3773)
 LOGS = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state") / "agent-ops"
 WAIT_S = 30 * 60   # past updates here took 4 to 15 minutes
 CHECKS = 60        # one every 3 seconds, for T3's view of the programs
-TELLS = 3 * 60     # one a minute: this computer's own T3 may be the one that is down
 RUN = os.urandom(4).hex()   # one night
 MISE = {"antigravity": "antigravity-cli", "cursor": "cursor-agent"}   # the programs T3 cannot update, and mise's names for them
 
@@ -226,14 +225,14 @@ class World:
             return json.load(reply)["version"]
 
     def tell(self, text):
-        send = borrow("agent-harness/hooks/check_files_watch.py", "send")
-        for left in reversed(range(TELLS)):
-            error = send(HOME, text)
-            if not error:
-                return
-            if left:
-                self.sleep(60)
-        sys.exit("t3-nightly: the message was not sent (%s): %s" % (error, text))
+        """Until T3 takes it, once a minute: this computer's own T3 may be the one that is down. True when the first try was enough."""
+        send, first = borrow("agent-harness/hooks/check_files_watch.py", "send"), True
+        while error := send(HOME, text):
+            if first:
+                print("t3-nightly: the message is not sent yet (%s): %s" % (error, text), flush=True)
+            first = False
+            self.sleep(60)
+        return first
 
 
 def visit(world, row, newest, line):
@@ -287,6 +286,16 @@ def night(world, machines):
     return "\n".join([*told, "Log: ~/.local/state/agent-ops/t3-nightly.jsonl"]) if told else None
 
 
+def deliver(world):
+    """Tells what a night left in the file. The file goes only when T3 has the message, so it outlives a restart of this computer."""
+    unsent = LOGS / "t3-nightly.unsent"
+    if not unsent.exists():
+        return True
+    first = world.tell(unsent.read_text())
+    unsent.unlink()
+    return first
+
+
 def log(line):
     with open(LOGS / "t3-nightly.jsonl", "a") as handle:
         handle.write(json.dumps(line) + "\n")
@@ -297,12 +306,14 @@ def main(argv, world=None):
     if argv[:1] == ["there"]:
         return print(json.dumps({"look": look, "update": update, "programs": programs}[argv[1]](*argv[2:])))
     world, config = world or World(), HOME / ".config/agent-harness"
+    LOGS.mkdir(parents=True, exist_ok=True)
+    if not deliver(world):   # T3 was down until now
+        return log(entry(world, "all", result="skipped", why="an earlier message had to wait for T3"))
     if (config / "t3-nightly.off").exists():
         return print("t3-nightly: off (%s is there)" % (config / "t3-nightly.off"))
     approved, why = borrow("plane-sync/plane_sync_gate.py", "approval")((config / "schedule-approvals.yaml").read_text(), world.host, "t3-nightly")
     if not approved:
         return print("t3-nightly: off (its row in schedule-approvals.yaml: %s)" % why)
-    LOGS.mkdir(parents=True, exist_ok=True)
     with open(LOGS / "t3-nightly.lock", "a") as lock:   # shared with the job that applies the dotfiles on the agent host
         for left in reversed(range(5)):
             try:
@@ -313,8 +324,9 @@ def main(argv, world=None):
                     return log(entry(world, "all", result="skipped", why="another job holds t3-nightly.lock"))
                 world.sleep(60)
         told = night(world, json.loads((config / "t3-nightly.json").read_text())["machines"])
-    if told:   # without the lock: this can take hours
-        world.tell(told)
+        if told:
+            (LOGS / "t3-nightly.unsent").write_text(told)
+    deliver(world)   # without the lock: this can take hours
 
 
 if __name__ == "__main__":

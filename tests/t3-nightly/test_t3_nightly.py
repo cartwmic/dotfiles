@@ -67,7 +67,7 @@ class Case(unittest.TestCase):
 class Nights(Case):
     """`after` says what an update does on a machine: good, never comes back, goes back, or refused."""
 
-    def night(self, after=None, versions=None, why=None, programs=None):
+    def night(self, after=None, versions=None, why=None, programs=None, tells=True):
         after, clock, self.asked, self.told, self.slept = after or {}, [0.0], [], [], []
         self.versions = {**dict.fromkeys(self.names, OLD), **(versions or {})}
         records, case = {name: {"id": "earlier", "status": "committed"} for name in self.names}, self
@@ -86,7 +86,10 @@ class Nights(Case):
                 return NEW
 
             def tell(self, text):
+                if not tells:
+                    raise KeyboardInterrupt
                 case.told.append(text)
+                return True
 
             def call(self, row, what, *args, seconds=0):
                 name, how = row["name"], after.get(row["name"], "good")
@@ -118,6 +121,16 @@ class Nights(Case):
         self.assertEqual((self.asked, [line["result"] for line in lines]), ([("agent-host", NEW)], ["failed"]))   # accepted is no success, and it is sent once
         self.assertEqual(len(self.told), 1)
         self.assertIn("stopped at agent-host: %s is not there after 30 minutes" % NEW, self.told[0])
+        self.assertFalse((self.job.LOGS / "t3-nightly.unsent").exists())
+
+    def test_what_an_earlier_night_could_not_tell_goes_first_and_then_the_night_goes_on(self):
+        self.put(self.job.LOGS / "t3-nightly.unsent", "from the night before")
+        self.assertEqual(([line["result"] for line in self.night()], self.told), (["done"] * 4, ["from the night before"]))
+
+    def test_a_run_that_is_ended_while_it_tells_leaves_the_message(self):
+        with self.assertRaises(KeyboardInterrupt):
+            self.night({"agent-host": "refused"}, tells=False)
+        self.assertIn("T3 refused the update", (self.job.LOGS / "t3-nightly.unsent").read_text())
 
     def test_going_back_by_itself_and_a_refusal_are_failures(self):
         for how, why in (("goes back", "%s went back to %s by itself" % (NEW, OLD)), ("refused", "T3 refused the update to %s: no room" % NEW)):
@@ -166,7 +179,7 @@ class Nights(Case):
         shutil.copy(ROOT / CONFIG / "t3-nightly.json", self.home / ".config/agent-harness")
         self.assertEqual(([line["machine"] for line in self.night()], self.asked), (["agent-host"], [("agent-host", NEW)]))
 
-    @unittest.skipUnless(shutil.which("chezmoi"), "chezmoi needed")
+    @unittest.skipUnless(sys.platform == "linux" and shutil.which("chezmoi"), "a systemd timer, put there by chezmoi")
     def test_the_off_file_lasts_through_an_apply_that_starts_the_timer_again(self):
         source, timer = self.home / "source", self.home / "timer.on"
         self.put(self.home / "bin/systemctl", '#!/bin/sh\ncase "$*" in *is-enabled*|*is-active*) [ -e "$HOME/timer.on" ] ;; *restart*) touch "$HOME/timer.on" ;; esac\n')
@@ -211,20 +224,33 @@ class Checks(Case):
             self.put(tool, "#!/bin/sh\ncase \"$*\" in *is-active*) exit 3;; *ActiveState*mac-backup.service*) echo %s;; esac\n" % state)
             self.assertEqual(world.not_now(), says)
 
-    def test_the_message_goes_out_when_this_computers_t3_is_back(self):
-        """The real sending, with a stand-in for the `t3` command that is down for the first two tries."""
-        self.put(self.home / "bin/t3", '#!/bin/sh\necho x >> "$HOME/tries"\n[ "$(wc -l < "$HOME/tries")" -gt 2 ] || { echo "T3 is not running" >&2; exit 1; }\necho "$*" > "$HOME/sent"\ncat >> "$HOME/sent"\n')
+    def test_a_message_waits_for_this_computers_t3_and_outlives_the_run(self):
+        """The real sending, with a stand-in for the `t3` command. The job is off here: the message goes first all the same."""
+        class Ended(BaseException):
+            pass
+        world, slept, up = self.job.World(), [], self.home / "t3.is.up"
+        unsent, log = self.job.LOGS / "t3-nightly.unsent", self.job.LOGS / "t3-nightly.jsonl"
+
+        def sleep(seconds):
+            slept.append(seconds)
+            if len(slept) == 200:   # more than three hours
+                raise Ended
+            if len(slept) == 202:
+                up.touch()
+        world.sleep = sleep
+        self.put(self.home / "bin/t3", '#!/bin/sh\n[ -e "$HOME/t3.is.up" ] || { echo "T3 is not running" >&2; exit 1; }\necho "$*" >> "$HOME/sent"\ncat >> "$HOME/sent"\n')
         self.put(self.home / ".local/state/agent-ops/coordinator-thread-id", "the-coordinator\n")
+        self.put(unsent, "The nightly update stopped.\n")
+        self.put(self.home / OFF, "")
         self.live_here()
-        world, slept = self.job.World(), []
-        world.sleep = slept.append
-        world.tell("The nightly update stopped.")
-        self.assertEqual(((self.home / "sent").read_text(), slept), ("thread send the-coordinator -\nThe nightly update stopped.", [60, 60]))
-        self.put(self.home / "bin/t3", "#!/bin/sh\necho T3 is not running >&2\nexit 1\n")
-        slept.clear()
-        with self.assertRaisesRegex(SystemExit, "the message was not sent .*T3 is not running.*: The nightly update stopped."):
-            world.tell("The nightly update stopped.")
-        self.assertEqual(slept, [60] * 179)   # three hours
+        with self.assertRaises(Ended):   # as when the computer is restarted
+            self.job.main([], world)
+        self.assertEqual((unsent.read_text(), slept), ("The nightly update stopped.\n", [60] * 200))
+        self.job.main([], world)
+        self.assertEqual(((self.home / "sent").read_text(), unsent.exists(), len(slept)), ("thread send the-coordinator -\nThe nightly update stopped.\n", False, 202))
+        self.assertEqual([json.loads(line)["why"] for line in log.read_text().splitlines()], ["an earlier message had to wait for T3"])   # and nothing is updated
+        self.job.main([], world)
+        self.assertEqual((self.home / "sent").read_text().count("stopped"), 1)
 
     def test_a_cluster_that_does_not_answer_says_no(self):
         world = self.job.World()
@@ -355,6 +381,7 @@ class Requests(Case):
                                 {"program": "cursor", "before": "1.0", "result": "failed", "why": "mise upgrade cursor-agent: broken"}])
         self.assertEqual(((self.home / "mise.calls").read_text().splitlines()[:2], self.t3.asked), (["where antigravity-cli", "upgrade antigravity-cli"], []))
 
+    @unittest.skipUnless(sys.platform == "linux", "it reads /proc")
     def test_a_program_that_only_mise_can_update_is_left_while_a_process_runs_from_its_folder(self):
         """Also from an older version, because mise deletes that one."""
         for shown, tool in ((("antigravity", "antigravity", {"canUpdate": False}), "antigravity-cli"), (("cursor", "cursor", None), "cursor-agent")):
