@@ -6,6 +6,7 @@ invented ("fooco-dev/guarded" is a pretend guarded repository, "fooco" a pretend
 import functools
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -91,6 +92,10 @@ class GhInstaller(unittest.TestCase):
                         source = source.replace("`issue-open` (Problem, Wanted, Done when, one kind label)", "`issue-open`")
                         self.assertNotIn('"issue-form"', source)
                         self.assertNotIn("one kind label)", source)
+                    if name == "gh_comment_check.py" and profile != "personal":      # the word check of closing notes is personal only
+                        source, cuts = re.subn(r"# --- private-words: personal only \(begin\) ---\n.*?# --- private-words: personal only \(end\) ---\n", "", source, flags=re.S)
+                        self.assertEqual(cuts, 3)
+                        self.assertNotIn("private_words", source)
                     self.assertEqual((self.base / "lib" / name).read_text(), source)
                 conf = self.conf.read_text()
                 self.assertIn("[env]", conf)

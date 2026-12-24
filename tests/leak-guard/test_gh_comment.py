@@ -12,6 +12,8 @@ import unittest
 from test_gh_wrapper import HARNESS_MARKERS, LIB, ROOT, WrapperBase
 
 sys.path.insert(0, str(LIB))
+sys.path.append(str(ROOT / "tests/support"))
+import public_text_table      # noqa: E402
 import gh_agent_header as H      # noqa: E402
 import gh_comment_check as K      # noqa: E402
 
@@ -20,6 +22,15 @@ GOOD, BARE = HEAD + "Fixed in the last push.", "Fixed in the last push. SECRETWO
 AGENT = {"CLAUDECODE": "1"}
 TOOL, HAND = "pr-thread-reply --repo", "> 🤖 Agent-assisted reply for @LOGIN"
 ISSUE_COMMENTS = "repos/o/r/issues/5/comments"
+LOOKUPS = """import json, os, sys
+if sys.argv[2:3] == ["view"] and sys.argv[-2:] == ["--json", "url"]:
+    said = sys.argv[sys.argv.index("-R") + 1] if "-R" in sys.argv else os.environ.get("GH_REPO") or "someone/other"
+    print(json.dumps({"url": "https://github.com/%s/issues/5" % said}) if said != "o/gone" else "")
+    sys.exit(0)
+if sys.argv[1:2] == ["api"] and sys.argv[2:3] in (["repos/o/hidden"], ["repos/o/r"], ["repos/someone/other"]):
+    print("true" if sys.argv[2] == "repos/o/hidden" else "false")
+    sys.exit(0)
+"""
 
 
 def mutation(name, fields='body: "%s"', args=None):
@@ -30,6 +41,14 @@ class Comments(WrapperBase):
     def setUp(self):
         super().setUp()
         self.switch("on")
+        gh = self.realbin / "gh"      # what the word check of a closing note asks: which repository the call goes to, and whether it is private. Not part of the call under test
+        gh.write_text(gh.read_text().replace("import json, os, sys\n", LOOKUPS, 1))
+        self.checker('#!/bin/sh\nexit 0\n')
+
+    def checker(self, text):
+        path = self.cbin / "public-text-check"
+        path.write_text(text)
+        path.chmod(0o755)
 
     def switch(self, value):
         d = self.home / ".config" / "gh-wrapper"
@@ -91,6 +110,35 @@ class CommandLine(Comments):
         for args in (["pr", "close", "5"], ["issue", "reopen", "5"], ["pr", "close", "5", "--comment", ""]):
             with self.subTest(args):
                 self.passed(self.run_gh(*args), args)
+
+    def test_a_closing_note_with_a_private_word_is_refused_and_a_clean_one_is_posted(self):
+        self.checker((ROOT / "dot_local/bin/executable_public-text-check").read_text())
+        classes, terms = self.body(public_text_table.render()), self.body("zebra-host\n")
+        env = dict(AGENT, PUBLIC_TEXT_CLASSES_FILE=classes, PUBLIC_TEXT_TERMS_FILE=terms)
+        secret = GOOD.replace("the last push", "zebra-host")
+        for args in (["pr", "close", "5"], ["pr", "reopen", "5"], ["issue", "reopen", "5"], ["issue", "close", "5", "--reason", "not planned"]):
+            with self.subTest(args):
+                done = self.run_gh(*args, "-c", secret, env=env)
+                self.refused(done, "its note was not passed", "comment:4: private term")
+                self.assertNotIn("zebra", done.stderr)
+                self.passed(self.run_gh(*args, "-c", GOOD, env=env), [*args, "-c", GOOD])
+        hidden = ["issue", "reopen", "5", "-R", "o/hidden", "-c", secret]
+        self.passed(self.run_gh(*hidden, env=env), hidden)
+        reopen = ["issue", "reopen", "5", "-c", secret]
+        self.passed(self.run_gh(*reopen, env=dict(env, GH_REPO="o/hidden")), reopen)
+        self.refused(self.run_gh(*reopen, env=dict(env, GH_REPO="o/r")), "for o/r")
+        self.passed(self.run_gh(*reopen, env=dict(env, PUBLIC_TEXT_SKIP="a made-up word")), reopen)
+        self.passed(self.run_gh(*reopen, env={k: v for k, v in env.items() if k not in AGENT}), reopen)      # a person types it
+        self.assertNotIn("zebra", json.dumps(self.policy_log()))
+
+    def test_a_note_that_cannot_be_checked_is_refused(self):
+        reopen = ["issue", "reopen", "5", "-c", GOOD]
+        self.refused(self.run_gh(*reopen, "-R", "o/gone"), "gh does not say which repository")
+        self.assertEqual(self.last(), ("private-words", "refused", "repository-unknown", True))
+        (self.cbin / "public-text-check").unlink()
+        self.refused(self.run_gh(*reopen), "public-text-check did not run (FileNotFoundError)")
+        self.assertEqual(self.last(), ("private-words", "refused", "check-not-run", True))
+        self.passed(self.run_gh("issue", "reopen", "5"), ["issue", "reopen", "5"])
 
     def test_the_close_rule_still_decides_first_and_the_header_does_not_open_it(self):
         for text in (BARE, GOOD):
