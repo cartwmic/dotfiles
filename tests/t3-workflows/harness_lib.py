@@ -667,9 +667,8 @@ process.env.MERGE_GATE_SETTLE_MS = '0';
 process.env.MERGE_GATE_WAIT_MS = '300';
 process.env.MERGE_GATE_MERGE_RETRY_MS = '0';
 
-// `comment-sync` and `vouch` stand-ins for change and merge-gate. Each records its arguments (one call per line); the mode file says how it answers.
+// A `comment-sync` stand-in for change and merge-gate. It records its arguments (one call per line); the mode file says how it answers.
 // comment-sync: clean (exit 0), unread (lists one comment, exit 1), bad (exit 2), unreadable (exit 3), unavailable (exit 4: a transient outage), ackfail (check passes, ack exits 1); ack otherwise exits 0.
-// vouch verify: ok (`<file>: passed at level sign-off`), lowered (exit 0 but `let out at a lowered level`), answer (passed at a lighter level), fail (exit 1).
 const csMode = path.join(tmpRoot, 'cs-mode');
 const csCallsFile = path.join(tmpRoot, 'cs-calls.log');
 const csWatchDirsFile = path.join(tmpRoot, 'cs-watch-dirs.log');
@@ -682,20 +681,7 @@ const csBin = fakeBin('comment-sync', [
   `if [ "$1" = ack ]; then [ "$mode" = ackfail ] && exit 1; exit 0; fi`,
   `case "$mode" in unread) echo "comment-sync: 1 unread comment(s) on pr:o/r#7"; echo "  issue:5  owner  now  please read"; exit 1;; bad) exit 2;; unreadable) exit 3;; unavailable) echo "comment-sync: gh api failed: HTTP 503" >&2; exit 4;; esac`, `exit 0`,
 ].join('\n'));
-const vouchMode = path.join(tmpRoot, 'vouch-mode');
-const vouchCallsFile = path.join(tmpRoot, 'vouch-calls.log');
-fs.writeFileSync(vouchMode, 'ok');
-const setVouch = (mode) => fs.writeFileSync(vouchMode, mode);
-const vouchCalls = () => (fs.existsSync(vouchCallsFile) ? fs.readFileSync(vouchCallsFile, 'utf8').trim().split('\n') : []);
-const vouchBinFake = fakeBin('vouch', [
-  `echo "$*" | sed 's/ --json//' >> '${vouchCallsFile}'`, `mode=$(cat '${vouchMode}')`, `[ "$1" = verify ] || exit 2`,
-  `file=""; json=""; for a in "$@"; do file="$a"; [ "$a" = --json ] && json=1; done`,
-  `if [ -n "$json" ]; then case "$mode" in ok) printf '{"file":"%s","state":"passed","level":"sign-off","failed":[],"lacking":[],"sign_off":true}\\n' "$file"; exit 0;; lowered) printf '{"file":"%s","state":"lowered","level":"read-only","failed":[],"lacking":[],"sign_off":false}\\n' "$file"; exit 0;; answer) printf '{"file":"%s","state":"passed","level":"answer","failed":[],"lacking":[],"sign_off":false}\\n' "$file"; exit 0;; esac; printf '{"file":"%s","state":"failed","level":"sign-off","failed":[],"lacking":[],"sign_off":false}\\n' "$file"; exit 1; fi`,
-  `case "$mode" in ok) echo "$2: passed at level sign-off"; exit 0;; lowered) echo "$2: let out at a lowered level read-only (from sign-off) by x: y"; exit 0;; answer) echo "$2: passed at level answer"; exit 0;; esac`,
-  `echo "vouch: not passed" >&2; exit 1`,
-].join('\n'));
 for (const v of ['CHANGE_COMMENT_SYNC_BIN', 'MERGE_GATE_COMMENT_SYNC_BIN']) process.env[v] = csBin;
-for (const v of ['CHANGE_VOUCH_BIN', 'MERGE_GATE_VOUCH_BIN']) process.env[v] = vouchBinFake;
 const sha256 = (t) => require('node:crypto').createHash('sha256').update(t).digest('hex');
 // A change record as `change` writes it, for merge-gate scenarios: valid by default, changed by `over`.
 function writeRecord(over = {}) {
@@ -1373,26 +1359,6 @@ function _wrappedExecFile(bin, args, opts, cb) {
         if (mode === 'unreadable') return { code: 3, stdout: '', stderr: '' };
         if (mode === 'unavailable') return { code: 4, stdout: '', stderr: 'comment-sync: gh api failed: HTTP 503\n' };
         return { code: 0, stdout: '', stderr: '' };
-      });
-    }
-    if (bin === vouchBinFake) {
-      if (!_inprocState.vouch) { _inprocState.vouch = true; return _realChildProcess.execFile(bin, args, opts, cb); }
-      return _asyncReply(cb, () => {
-        fs.appendFileSync(vouchCallsFile, args.filter((a) => a !== '--json').join(' ') + '\n');
-        const mode = fs.readFileSync(vouchMode, 'utf8').trim();
-        if (args[0] !== 'verify') return { code: 2, stdout: '', stderr: '' };
-        if (args.includes('--json')) {
-          const file = args[args.length - 1];
-          const answer = (state, level, signOff, code) => ({ code, stdout: JSON.stringify({ file, state, level, failed: [], lacking: [], sign_off: signOff }) + '\n', stderr: '' });
-          if (mode === 'ok') return answer('passed', 'sign-off', true, 0);
-          if (mode === 'lowered') return answer('lowered', 'read-only', false, 0);
-          if (mode === 'answer') return answer('passed', 'answer', false, 0);
-          return { ...answer('failed', 'sign-off', false, 1), stderr: 'vouch: not passed\n' };
-        }
-        if (mode === 'ok') return { code: 0, stdout: `${args[1]}: passed at level sign-off\n`, stderr: '' };
-        if (mode === 'lowered') return { code: 0, stdout: `${args[1]}: let out at a lowered level read-only (from sign-off) by x: y\n`, stderr: '' };
-        if (mode === 'answer') return { code: 0, stdout: `${args[1]}: passed at level answer\n`, stderr: '' };
-        return { code: 1, stdout: '', stderr: 'vouch: not passed\n' };
       });
     }
     if (bin === intentBin && args[0] === 'pragmatism') return _realChildProcess.execFile(bin, args, opts, cb);

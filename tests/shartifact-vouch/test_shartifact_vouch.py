@@ -47,7 +47,7 @@ class Base(unittest.TestCase):
         self.home = self.dir / "home"
         self.home.mkdir()
         self.vouch = write_fake_vouch(self.dir)
-        self.vouched, self.lowered = self.dir / "vouched.txt", self.dir / "lowered.txt"
+        self.vouched, self.unsigned = self.dir / "vouched.txt", self.dir / "unsigned.txt"
         self.guard = self.dir / "guard.jsonl"
         self.publish_log = self.dir / "publish.jsonl"
         self.server.artifacts.clear()
@@ -63,7 +63,7 @@ class Base(unittest.TestCase):
 
     def env(self, **extra):
         env = {"PATH": os.environ["PATH"], "HOME": str(self.home), "SHARTIFACT_API_URL": self.server.url, "SHARTIFACT_VOUCH_BIN": str(self.vouch),
-               "FAKE_VOUCHED": str(self.vouched), "FAKE_LOWERED": str(self.lowered), "AGENT_HARNESS_GUARD_LOG": str(self.guard), "SHARTIFACT_PUBLISH_LOG": str(self.dir / "publish.jsonl"), "SHARTIFACT_VOUCH_TIMEOUT": "10"}
+               "FAKE_VOUCHED": str(self.vouched), "FAKE_UNSIGNED": str(self.unsigned), "AGENT_HARNESS_GUARD_LOG": str(self.guard), "SHARTIFACT_PUBLISH_LOG": str(self.dir / "publish.jsonl"), "SHARTIFACT_VOUCH_TIMEOUT": "10"}
         env.update(extra)
         return env
 
@@ -112,10 +112,10 @@ class CreateGate(Base):
         self.doc.write_text(PLAN_TEXT + "late edit\n")
         self.assertEqual(self.gate(CREATE, {"title": "Closeout", "kind": "markdown", "content": content}).returncode, 2)
 
-    def test_a_lowered_pass_is_not_a_pass(self):
+    def test_an_exit_0_without_sign_off_is_not_a_pass(self):
         other = self.dir / "other.md"
-        other.write_text("# lowered\n")
-        self.lowered.write_text(sha(other.read_bytes()) + "\n")
+        other.write_text("# not signed off\n")
+        self.unsigned.write_text(sha(other.read_bytes()) + "\n")
         r = self.gate(CREATE, {"title": "Closeout", "kind": "markdown", "content": self.marked(other)})
         self.assertEqual(r.returncode, 2, r.stderr)
         self.assertIn("sign_off", r.stderr)  # Test-edit: the refusal now names sign_off from vouch verify --json, not the pass text
@@ -370,10 +370,10 @@ class Publisher(Base):
         self.assertEqual(self.server.posts, [])
         self.assertIn("sign_off", r.stderr)  # Test-edit: the refusal now names sign_off from vouch verify --json, not the pass text
 
-    def test_a_lowered_pass_publishes_nothing(self):
-        other = self.dir / "lowered.md"
-        other.write_text("# lowered\n")
-        self.lowered.write_text(sha(other.read_bytes()) + "\n")
+    def test_an_exit_0_without_sign_off_publishes_nothing(self):
+        other = self.dir / "other.md"
+        other.write_text("# not signed off\n")
+        self.unsigned.write_text(sha(other.read_bytes()) + "\n")
         self.assertEqual(self.run_publish("--title", "Closeout", "--sign-off", str(other)).returncode, 2)
         self.assertEqual(self.server.posts, [])
 

@@ -106,6 +106,7 @@ class Black(unittest.TestCase):
         self.repo = self.tmp / "repo"
         self.repo.mkdir()
         TK.git(self.repo, "init", "-q")
+        TK.git(self.repo, "config", "remote.origin.url", "https://github.com/cartwmic/repo")   # ours: the settings file of an unknown one is not read
         self.profile()
         (self.repo / "tracked.txt").write_text("tracked\n")
         TK.git(self.repo, "add", "-A")
