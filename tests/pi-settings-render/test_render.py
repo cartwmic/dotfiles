@@ -79,7 +79,7 @@ class SettingsRenderTests(unittest.TestCase):
         expected = {
             "personal": {
                 "openai-codex/gpt-6.1-sol": "high", "openai-codex/gpt-6-astra": "high",
-                "claude-compat/claude-opus-5-6": "medium", "claude-compat/claude-opus-5-5": "medium", "claude-compat/claude-sonnet-5-5": "high",
+                "claude-compat/claude-opus-5-6": "high", "claude-compat/claude-opus-5-5": "medium", "claude-compat/claude-sonnet-5-5": "high",
                 "claude-compat/claude-haiku-5-5": "xhigh",
             },
             "axon-work-computer": {"anthropic/claude-opus-5-5": "medium"},

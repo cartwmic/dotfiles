@@ -72,7 +72,7 @@ class ModifyScript(unittest.TestCase):
                     self.assertIn("work-glm/test-model", s["enabledModels"])
                     self.assertEqual(s["modelThinkingLevels"], {"anthropic/claude-opus-5-5": "medium"})
                 else:
-                    self.assertEqual(s["modelThinkingLevels"][DEFAULT[profile]], "medium")
+                    self.assertEqual(s["modelThinkingLevels"][DEFAULT[profile]], "high")
                     self.assertIn(DEFAULT[profile], s["enabledModels"])
                     self.assertIn("claude-compat/claude-opus-5-5", s["enabledModels"])  # still there to pick
 
