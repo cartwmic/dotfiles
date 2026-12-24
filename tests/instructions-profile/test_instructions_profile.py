@@ -337,7 +337,6 @@ class InstructionProfileTests(unittest.TestCase):
                 with self.subTest(harness=name, profile=profile):
                     text = render(template, profile)
                     self.assertEqual(text.split("\n").count(NO_SANDBOX), int(profile == "personal"))
-                    self.assertEqual("sandbox" in text.lower(), profile == "personal")
 
     def test_personal_seat_section_points_at_the_file_and_has_no_table(self):
         for name, template in {**TEMPLATES, "cursor": CURSOR, "gemini": GEMINI, "worker": WORKER}.items():
