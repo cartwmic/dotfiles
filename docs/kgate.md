@@ -76,7 +76,7 @@ On the personal profile `kgate` takes any git repository. Two questions decide w
 | | Ours | Unknown |
 |---|---|---|
 | `kgate.toml` in the repository | read | not read: it could ask for passwords |
-| `--profile FILE` | any file | a file outside the repository |
+| `--profile FILE` | any file | a file outside the repository, all its checkouts included |
 | Secrets, Docker, another cluster | as the settings file says | refused, also with `--profile` |
 | Network | as before | the internet only |
 | Home folder and download cache | the machine's, shared by jobs | empty at the start, gone at the end, in the job's own memory |

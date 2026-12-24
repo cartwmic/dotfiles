@@ -1813,6 +1813,14 @@ def own_repository(wt):
     return bool(urls) and all(is_own(u) for u in urls)
 
 
+def belongs_to(path, wt):
+    """Is the file in a checkout of the repository of `wt` (any of its worktrees), or in its shared git folder? A link counts for where it is and for where it leads."""
+    places = [os.fsdecode(r[9:]) for r in git(wt, "worktree", "list", "--porcelain").split(b"\n") if r.startswith(b"worktree ")]
+    places.append(os.fsdecode(git(wt, "rev-parse", "--path-format=absolute", "--git-common-dir")).rstrip("\n"))
+    folders = [os.path.realpath(os.path.dirname(os.path.abspath(p))) + "/" for p in (path, os.path.realpath(path))]
+    return any(f.startswith(os.path.realpath(place) + "/") for f in folders for place in places)
+
+
 SHIPPED_CONFIG = re.compile(r"core\.(repositoryformatversion|bare|filemode|symlinks|ignorecase)|extensions\.[^.]+|remote\.origin\.(url|fetch|promisor|partialclonefilter)")
 
 
@@ -2566,7 +2574,7 @@ class Job:
                 "services": [], "cluster": "homelab", "github_ci": None, "install": {"npm": False}, "ephemeral_storage": None, "ephemeral_storage_limit": None, "cpu_limit": None, "priority_class": None, "mssql": None, "docker": None, "image_volumes": [], "local_hostnames": [], "scratch_tmpfs": None, "tmp_tmpfs": None, "files_in_memory": None, "files_on_disk": None, "shm": None, "workers_per_cpu": 1}
         self.unknown = STANDARD is not None and not own_repository(wt)
         there = os.path.exists(path)
-        if self.unknown and o.profile and any(p.startswith(os.path.realpath(wt) + "/") for p in (os.path.realpath(path), os.path.join(os.path.realpath(os.path.dirname(path)), "x"))):
+        if self.unknown and o.profile and belongs_to(path, wt):
             raise Unavailable("the settings file of an unknown repository is not read, also not with --profile. Without it the job runs: kgate -- %s. For other settings name a file outside the repository" % self.rec["cmd"])
         if there and (o.profile or not self.unknown):
             with open(path) as f:

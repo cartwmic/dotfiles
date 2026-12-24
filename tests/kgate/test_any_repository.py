@@ -223,7 +223,10 @@ class Any(T.Black):
         link = self.tmp / "looks-outside.toml"
         link.symlink_to(self.repo / "kgate.toml")
         (self.repo / "to-outside.toml").symlink_to("/dev/null")
-        for typed in ("kgate.toml", str(link), "to-outside.toml"):
+        (self.repo / ".git/settings.toml").write_text((self.repo / "kgate.toml").read_text())
+        main, self.repo = self.repo, self.tmp / "linked"
+        T.git(main, "worktree", "add", "-q", str(self.repo))
+        for typed in ("kgate.toml", str(link), str(main / "to-outside.toml"), str(main / "kgate.toml"), str(main / ".git/settings.toml")):
             done, rec = self.run_job("--profile", typed, "--", "make", "check")
             self.assertEqual((done.returncode, rec["ran"], self.made()), (69, False, []), typed)
             self.assertRegex(rec["reason"], r"is not read, also not with --profile.* kgate -- make check\. ")
