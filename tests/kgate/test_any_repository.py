@@ -14,6 +14,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_kgate as T  # noqa: E402
@@ -463,7 +464,8 @@ class Test(unittest.TestCase):
     def test_what_no_project_file_settles_gets_one_sentence_and_no_guess(self):
         for typed, *files in (("p/a_spec.rb", "Gemfile"), ("p/ATest.java", "build.gradle"), ("p/ATest.java", "pom.xml", "gradlew"), ("p/m/ATest.java", "pom.xml", "p/m/pom.xml"), ("p/a.zig", "go.mod"), ("p/x_test.go",),
                               ("p", "go.mod", "p/x"), ("p", "go.mod", "p/package.json", "p/a.js"), ("p", "Cargo.toml", "Gemfile", "p/a_spec.rb"), ("p", "pom.xml", "gradlew", "p/ATest.java"),
-                              ("p", "go.mod", "Cargo.toml", "p/a.rs", "p/b_test.go"), ("p/main.go", "go.mod"), ("p", "go.mod", "p/main.go")):   # tests of two kinds, and no test at all
+                              ("p", "go.mod", "Cargo.toml", "p/a.rs", "p/b_test.go"), ("p/main.go", "go.mod"), ("p", "go.mod", "p/main.go"),   # tests of two kinds, and no test at all
+                              ("p", "go.mod", "p/in/go.mod", "p/in/x_test.go")):   # a module of its own further down, which `go test` from above leaves out
             said = self.project(typed, *([] if typed == "p" else [typed]), *files)
             self.assertTrue(said.endswith("runs no others: " + self.LOOK_UP), (typed, files, said))
 
@@ -486,6 +488,9 @@ class Test(unittest.TestCase):
                 (self.repo / "kgate.toml").write_text(settings)
             with contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(K.test_main(["test_y.py"]), (None, ["--", *want]))
+        T.git(self.repo, "config", "--unset", "remote.origin.url")
+        with mock.patch.object(K, "STANDARD", None), contextlib.redirect_stderr(io.StringIO()):   # the way back is on: nobody asks whose it is, and nothing is fetched
+            self.assertEqual(K.test_main(["test_y.py"]), (None, ["--", *run.split()]))
 
     def test_a_javascript_test_with_no_known_runner_gets_the_same_sentence(self):
         self.assertTrue(self.project("a.test.js", "a.test.js", "package.json").endswith("bun:test: " + self.LOOK_UP))

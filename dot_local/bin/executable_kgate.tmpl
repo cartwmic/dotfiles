@@ -3752,14 +3752,16 @@ def names_image(root):
 
 def other_tests(path, root):
     """What to type for tests that `kgate test` does not run. The endings of the typed file, or of the files in the typed folder, say which languages they are in; the nearest project file of one
-    of these gives the usual command, in its own folder. None is read and nothing is guessed: files of two projects, a Gemfile, a Gradle file and a Maven module below another one do not settle
-    the command. That is LOOK_UP."""
+    of these gives the usual command, in its own folder. None is read and nothing is guessed: files of two projects, a Gemfile, a Gradle file and a project inside another one (a module, a
+    workspace) do not settle the command. That is LOOK_UP."""
     folder = path if os.path.isdir(path) else os.path.dirname(path)
     files = test_files(path, re.compile(r".+\.\w+")) if folder == path else [path]
     marks = {mark: cmd for mark, ending, cmd in PROJECTS if any(f.endswith(ending) for f in files)}
     at = nearest(folder, root, *marks)
     found = [mark for mark in marks if at and os.path.exists(os.path.join(at, mark))]
     if len(found) != 1 or not marks[found[0]] or found == ["pom.xml"] and at != root and nearest(os.path.dirname(at), root, "pom.xml"):
+        return LOOK_UP
+    if any(os.path.basename(f) == found[0] and os.path.dirname(f) != at for f in files):   # a project of its own further down: the command here may leave it out
         return LOOK_UP
     package = os.path.normpath(os.path.join(os.path.relpath(folder, at), "..." if folder == path else "."))
     cmd = marks[found[0]].replace("%s", shlex.quote("." if package == "." else "./" + package))
@@ -3951,7 +3953,7 @@ def test_main(args):
         say(note)
     # the cluster gets no ignored file, so no node_modules: the test's own packages are installed there first
     away = ["--", "sh", "-c", "npm ci && " + shlex.join(cmd)] if cmd[0] in ("npx", "node", "bun") and os.path.exists("package-lock.json") else ["--", *cmd]
-    if cmd[0] in NOT_ON_IMAGE and not names_image(nearest(cwd, "/", ".git") or cwd):   # uv: the standard image has it not, so the job fetches it first
+    if STANDARD and cmd[0] in NOT_ON_IMAGE and not names_image(nearest(cwd, "/", ".git") or cwd):   # uv: the standard image has it not, so the job fetches it first
         away = ["--", *shlex.split(with_language(shlex.join(cmd)))]
     if settings and not one:
         say("on the cluster, in %s: %s" % (cwd, rec["cmd"]))
