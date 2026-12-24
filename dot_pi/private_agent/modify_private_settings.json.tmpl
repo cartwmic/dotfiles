@@ -50,6 +50,10 @@ out=$(printf '%s' "$input" | jq -s --argjson want "$WANT" '
   | .theme //= "dark"
   | .hideThinkingBlock //= false
   | .lastChangelogVersion //= "0.70.2"
+{{- if eq .profile "personal" }}
+  # A medium for Opus 5.6 is what this script wrote before 24 December 2026, when Michael chose high: it counts as absent.
+  | del(.modelThinkingLevels["claude-compat/claude-opus-5-6"]? | select(. == "medium"))
+{{- end }}
   | .modelThinkingLevels = ($want.modelThinkingLevels + (.modelThinkingLevels // {}))
   | .enabledModels = ((.enabledModels // []) | union_by($want.enabledModels; .))
   | .packages = ((.packages // []) | . as $live | ($want.packages | map(pkgid)) as $ids
