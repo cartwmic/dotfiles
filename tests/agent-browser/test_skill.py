@@ -71,13 +71,13 @@ new (Object.getPrototypeOf(async () => {}).constructor)('ref', code)(ref).then(c
 
     def test_personal_linux_names_the_site_when_it_cannot_sign_in(self):
         text = render("personal", "linux")
-        self.assertIn("If there is none, stop and tell your lead which site it is.", text)
-        self.assertIn("If there is only the passkey or a backup code, stop and tell your lead which site it is.", text)
+        self.assertIn("If there is none, stop and tell your lead which site it is, and whether 1Password was locked.", text)
+        self.assertIn("If there is only a passkey you cannot use or a backup code, stop and tell your lead which site it is.", text)
 
     def test_personal_macos_focuses_chrome_and_keeps_the_personal_text(self):
         text = render("personal", "darwin")
         for want in ('agent-desktop focus "Google Chrome"', "agent-desktop key x cmd shift", "~/Downloads",
-                     "Personal accounts only; never the work Mac.", "## 1Password rules", "read it from Gmail or Beeper"):
+                     "No work site and no work login unless Michael asked for exactly that; never the work Mac.", "## 1Password rules", "read it from Gmail or Beeper"):
             self.assertIn(want, text)
 
     def test_the_agent_harness_readme_popup_command_keeps_its_modifiers(self):
@@ -97,7 +97,7 @@ new (Object.getPrototypeOf(async () => {}).constructor)('ref', code)(ref).then(c
         rest = text.replace(WORK_INTRO, "")
         for word in ("Gmail", "Beeper", "1Password", "1password"):
             self.assertNotIn(word, rest)
-        for gone in ("ctrl shift", "key x ", "Personal accounts only", "## 1Password rules", "do not ask Michael first"):
+        for gone in ("ctrl shift", "key x ", "no work login unless", "## 1Password rules", "do not ask Michael first"):
             self.assertNotIn(gone, text)
 
     def test_every_profile_names_one_browser_and_no_retired_helper(self):
