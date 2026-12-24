@@ -1,6 +1,6 @@
 ---
 name: using-browse
-description: Use for any task in a web page, as Michael: open or read a site, sign in, fill a form, click, scrape, download a file, or check how a page looks. Browse (the browse MCP server) is the default browser tool; agent-desktop handles what is outside the page. Use it without being told to; do not start another browser or browser tool.
+description: "Use for any task in a web page, as Michael: open or read a site, sign in, fill a form, click, scrape, download a file, or check how a page looks. Browse (the browse MCP server) is the default browser tool; agent-desktop handles what is outside the page. Use it without being told to; do not start another browser or browser tool."
 ---
 
 # Using Browse
