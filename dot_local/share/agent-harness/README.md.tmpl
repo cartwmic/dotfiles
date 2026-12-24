@@ -491,7 +491,7 @@ Measures are in `~/.local/state/agent-ops/workflows.jsonl`.
 ```sh
 # asks per run, and how long the owner took
 jq -r 'select(.stage=="ask-owner" and .outcome=="ask-notified") | [.workflow,.run,.ask] | @tsv' ~/.local/state/agent-ops/workflows.jsonl | sort | uniq -c
-jq -r 'select(.stage=="ask-owner" and .outcome=="ask-answered") | [.workflow,.ask,.choice,.waitMs] | @tsv' ~/.local/state/agent-ops/workflows.jsonl
+jq -r 'select(.stage=="ask-owner" and (.outcome=="ask-answered" or .outcome=="ask-timeout")) | [.workflow,.ask,.outcome,.choice,.waitMs] | @tsv' ~/.local/state/agent-ops/workflows.jsonl
 # notices that failed, and the share that were not delivered
 jq -s '[.[]|select(.stage=="ask-owner" and .outcome=="ask-notified" and (.notifyOff|not))] | {asks: length, notDelivered: ([.[]|select(.notified==false)]|length)}' ~/.local/state/agent-ops/workflows.jsonl
 # questions that stewards and the watchdog opened in the last 7 days on this computer (should be 0)

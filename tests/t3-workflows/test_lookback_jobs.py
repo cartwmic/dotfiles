@@ -45,7 +45,7 @@ const run = async (host) => {
   }
   return out;
 };
-script.reply = (_name, opts) => verdicts(opts, 'NONE');
+script.reply = (_name, opts) => verdicts(opts, allClear());
 const RAN = { 'steward-retro': ['healthy', 1], 'steward-retro-mistakes-report': ['precheck-quiet', 0], 'steward-retro-intent-replay': ['healthy', 1] };
 const SKIPPED = Object.fromEntries(moved.map((n) => [n, ['skipped-disabled', 0]]));
 same([await run('omarchy'), await run('agent-host')], [RAN, SKIPPED], 'each job runs on the desktop and is skipped on the cluster host');
@@ -109,7 +109,7 @@ const NAME = 'steward-retro-intent-replay';
 replayStandIns();
 const NEEDS = 'It needs you to find out why, and to get the missing part checked or accept the gap.';
 const READ = 'Read: omarchy (this computer) and GitHub, which has the pull requests from every computer. No other computer is read for this check.';
-const run = async (reply = 'NONE', silent = []) => {
+const run = async (reply = allClear(), silent = []) => {
   for (const f of [path.join(tmpState, 'agent-ops', 'workflows.jsonl'), t3SendLog]) fs.rmSync(f, { force: true });
   asks.length = 0;
   script.reply = (_name, opts) => verdicts(opts, reply, silent);
@@ -121,7 +121,7 @@ const run = async (reply = 'NONE', silent = []) => {
   same([asks.length, messages.length], [0, r.result.outcome === 'healthy' ? 0 : 1], 'no card, and one message unless all is clear');
   // the message is the report, with the name of the run below its first two lines
   if (r.result.outcome === 'flagged') same(messages[0].split('\n').filter((line) => line !== `[${NAME} · ${r.runId}]`).join('\n'), r.result.summary, 'the whole report is in the message');
-  return { ...r.result, brief: r.calls[0]?.opts.brief, turns: r.calls.length, rows, messages };
+  return { ...r.result, opts: r.calls[0]?.opts, brief: r.calls[0]?.opts.brief, turns: r.calls.length, rows, messages };
 };
 const outcomes = (r) => r.rows.map((x) => x.outcome);
 
@@ -136,6 +136,7 @@ same([r.summary.split('\n').slice(0, 2), numbers(r.summary)], [[READ, '10 checke
 same(r.rows[0].detail, r.summary, 'the whole report is in the log row');
 for (const n of [3, 12]) if (!r.brief.includes(`### o/a#${n}\n## Owner intent of o/a#${n}`)) fail(`the model gets the block of PR ${n}: ${r.brief}`);
 same([...r.brief.matchAll(/^### /gm)].length, 10, 'the model gets the ten picked PRs and no other');
+same([r.opts.quiet, r.opts.timeout], ['30 minutes', '60 minutes'], 'one slow reviewer does not end the wait for the report');
 // The page is the model's own: it is told to start it with the very line that starts the report. When GitHub cannot be read no model starts (below), so there is no page.
 same([/Start the page with the first line of the check output, word for word/.test(r.brief), r.brief.split('Check output:\n')[1].split('\n')[0]], [true, r.summary.split('\n')[0]], 'the page starts with what was read');
 
@@ -145,18 +146,25 @@ same([r.outcome, outcomes(r)], ['flagged', ['flagged']], 'a departure is a findi
 same([r.summary.split('\n').slice(0, 5), numbers(r.summary)], [['PR o/a#5 departs.', 'Decide whether to revert it.', READ, '10 checked.', 'PAGE-LINK'], [...notChecked, 5].sort((a, b) => a - b)], 'the finding, what was read, the count, the rest, then the other numbers');
 same(r.rows[0].detail, r.summary, 'the whole report is in the row of a finding too');
 
-// a reviewer that gave no verdict, and a turn that ended before its reviewers: named by code, no all-clear
-r = await run('NONE', ['o/a#5']);
+// a reviewer that gave no verdict, and a turn that ended before its reviewers: named by code, and a finding whatever status the model gives
+r = await run(allClear('NONE'), ['o/a#5']);
 same([r.outcome, r.summary.split('\n').slice(0, 4), /NONE/.test(r.summary)], ['flagged', ['1 of 10 merged PRs could not be checked against their approved request.', NEEDS, READ, '9 checked. Picked but not checked (1): o/a#5 (its reviewer gave no verdict).'], false], 'one reviewer fails');
-for (const [early, head] of [['', `10 of 10 merged PRs could not be checked against their approved request.\n${NEEDS}`], ['The reviewers are running; I will report when they end.', 'The reviewers are running; I will report when they end.']]) {
-  r = await run(early, Array.from({ length: 12 }, (_, i) => `o/a#${i + 1}`));
-  same([r.outcome, r.summary.startsWith(`${head}\n${READ}\n0 checked. Picked but not checked (10): o/a#12 (its reviewer gave no verdict); `)], ['flagged', true], `the turn ends early: ${early}`);
+const OWN = `10 of 10 merged PRs could not be checked against their approved request.\n${NEEDS}`;
+const COUNT = '0 checked. Picked but not checked (10): o/a#12 (its reviewer gave no verdict); ';
+for (const status of ['healthy', 'finding', 'could-not-finish']) {
+  for (const text of ['', 'The reviewers are running; I will report when they end.']) {
+    r = await run({ status, text }, Array.from({ length: 12 }, (_, i) => `o/a#${i + 1}`));
+    // the model's words come first only when it says that they are a finding
+    same([r.outcome, r.summary.startsWith(`${status === 'finding' && text ? text : OWN}\n${READ}\n${COUNT}`), r.summary.includes(text)], ['flagged', true, true], `the turn ends early: ${status} ${text}`);
+  }
 }
+r = await run({ status: 'could-not-finish', text: 'shartifacts does not answer' });
+same([r.outcome, outcomes(r), r.summary.split('\n').slice(0, 3)], ['incomplete', ['incomplete'], [READ, '10 checked.', 'shartifacts does not answer']], 'every verdict is there, and the page is not');
 
 // one of the ten cannot be checked: named with the reason, no all-clear, and the model gets only the nine others
 standIn('review-intent', 'case "$2" in o/a#7) echo "review-intent: a warning first" >&2; echo "review-intent: the request is gone" >&2; exit 2;; esac; echo "## Owner intent of $2"');
 r = await run();
-same([r.outcome, r.summary.split('\n').slice(0, 4), /NONE/.test(r.summary)], ['flagged', ['1 of 10 merged PRs could not be checked against their approved request.', NEEDS, READ, '9 checked. Picked but not checked (1): o/a#7 (exit 2: review-intent: a warning first review-intent: the request is gone).'], false], 'one of ten fails');
+same([r.outcome, r.summary.split('\n').slice(0, 4)], ['flagged', ['1 of 10 merged PRs could not be checked against their approved request.', NEEDS, READ, '9 checked. Picked but not checked (1): o/a#7 (exit 2: review-intent: a warning first review-intent: the request is gone).']], 'one of ten fails: a finding, though the model found nothing');
 if (r.brief.includes('### o/a#7') || !r.messages[0].includes('o/a#7')) fail(`PR 7 goes to the coordinator, not to the model: ${r.messages[0]}`);
 r = await run('PR o/a#5 departs');
 same([r.summary.split('\n')[0], r.summary.includes('o/a#7 (exit 2')], ['PR o/a#5 departs', true], 'a departure of another one stands first, and the gap is still told');
@@ -236,7 +244,7 @@ const shipped = fs.readFileSync(cfg, 'utf8');
 const setList = (text) => fs.writeFileSync(cfg, shipped.replace(/look_back_computers:\n(  - .*\n)+/, text));
 const day = (n) => { Date.prototype.getDay = () => n; };
 day(2);
-const run = async (reply = 'NONE') => {
+const run = async (reply = allClear()) => {
   for (const f of [path.join(tmpState, 'agent-ops', 'workflows.jsonl'), t3SendLog]) fs.rmSync(f, { force: true });
   asks.length = 0;
   script.reply = () => reply;
@@ -254,7 +262,7 @@ const ALL_READ = 'Read: omarchy (this computer), agent-host, budget-steward, hom
 
 // everything read, nothing found
 let r = await run();
-same([r.outcome, r.summary, r.messages.length, r.turns], ['healthy', `${ALL_READ}\nNONE`, 0, 1], 'all five read');
+same([r.outcome, r.summary, r.messages.length, r.turns], ['healthy', `${ALL_READ}\nNothing new.`, 0, 1], 'all five read');
 same(r.rows.map((x) => [x.outcome, x.detail, x.read, x.not_read]), [['healthy', r.summary, ['omarchy', ...FOUR], []]], 'one row names the computers');
 same(r.helpers.map((c) => [c.name, c.opts.environment]), lookBack.linkedComputers(shipped).map((c) => [`read-${c.name}`, c.id]), 'one helper on each computer of the list and nowhere else');
 same([...new Set(r.helpers.map((c) => c.opts.timeout))], ['10 minutes'], 'the time limit is T3\'s');
@@ -276,10 +284,10 @@ if (!r.brief.includes('"failed":70') || !r.brief.includes('- pattern 6 (4 times;
 // a log that is not there is named, and is no finding; one that is there and cannot be read is
 answer({ 'read-budget-steward': (o) => computerRead(o, { missing: ['refused actions', 'landings'], logs: { 'scheduled runs': { rows: 5, last: '', skipped: 2 }, x: { rows: 1, last: '', skipped: 0 } } }) });
 r = await run();
-same([r.outcome, r.summary], ['healthy', `${ALL_READ}\nNONE\nLog rows that could not be read: budget-steward (2 in scheduled runs).\nNot on that computer: budget-steward (refused actions, landings).`], 'a missing log');
+same([r.outcome, r.summary], ['healthy', `${ALL_READ}\nNothing new.\nLog rows that could not be read: budget-steward (2 in scheduled runs).\nNot on that computer: budget-steward (refused actions, landings).`], 'a missing log');
 answer({ 'read-agent-host': (o) => computerRead(o, { failed: { 'T3 runs': 'DatabaseError' } }) });
 r = await run();
-same([r.outcome, r.summary], ['flagged', `This look back is not complete: logs on agent-host could not be read.\n${NEEDS}\n${ALL_READ}\nThere, but could not be read: agent-host (T3 runs: DatabaseError).`], 'a log that cannot be read');
+same([r.outcome, r.summary], ['flagged', `This look back is not complete: logs on agent-host could not be read.\n${NEEDS}\n${ALL_READ}\nNothing new.\nThere, but could not be read: agent-host (T3 runs: DatabaseError).`], 'a log that cannot be read');
 
 // one computer is not read, in every way that can happen: named with the reason, no all clear, a message; the others still count
 const changed = (change) => (o) => { const v = computerRead(o); return { ...v, ...change(v) }; };
@@ -292,18 +300,43 @@ const wrong = {
   'its helper could not read it: there is no python': changed(() => ({ status: 'not-read', why: 'there is no python.' })),
 };
 const notRead = async (why) => {
-  r = await run('HEALTHY');
+  r = await run(allClear('HEALTHY'));
   same([r.outcome, r.summary, r.messages.length], ['flagged', `This look back is not complete: spotify-steward could not be read.\n${NEEDS}\nRead: omarchy (this computer), agent-host, budget-steward, homelab-steward. Not read: spotify-steward (${why}).`, 1], `not read: ${why}`);
   same([r.rows[0].read, r.rows[0].not_read], [['omarchy', ...FOUR.slice(0, 3)], ['spotify-steward']], 'the row');
   if (!r.messages[0].includes(`spotify-steward (${why})`) || !r.brief.includes(`### spotify-steward\nNot read: ${why}.`)) fail(`the message and the brief say it: ${r.messages[0]}`);
 };
 for (const [why, reply] of Object.entries(wrong)) { answer({ 'read-spotify-steward': reply }); await notRead(why.trim()); }
+// a text that is only an all-clear word is left out of a finding, and nothing else is
+answer({ 'read-spotify-steward': changed(() => ({ status: 'not-read', why: 'x' })) });
+for (const [text, kept] of [['HEALTHY', false], ['**None.**', false], ['Nothing to report.', false], ['', false], ['None of the failures repeat.', true], ['Healthy, and the queue is empty again.', true]]) {
+  for (const status of ['healthy', 'finding']) {
+    r = await run({ status, text });
+    // the model's own finding stands first, any other text below this file's
+    const [first, ...below] = r.summary.split('\n').filter((line) => !line.startsWith('Read: ') && line !== NEEDS);
+    same([first, below], kept && status === 'finding' ? [text, []] : ['This look back is not complete: spotify-steward could not be read.', kept ? [text] : []], `${status}: ${text}`);
+  }
+}
 answer({});
+same((await run(allClear('NONE'))).summary, `${ALL_READ}\nNONE`, 'an all-clear keeps its word');
 script.fails = (name) => (name === 'read-spotify-steward' ? 'the agent could not be started: it does not answer' : null);
 await notRead('the agent could not be started: it does not answer');
 same(top(await run('a pattern')), top(r), 'and is still said under a finding of the model');
 if (!(await run('a pattern')).summary.startsWith('a pattern\n')) fail('and is told first');
 script.fails = () => null;
+
+// the model could not do its work: no all-clear; the row and the notice still say which computers were read
+answer({ 'read-agent-host': (o) => computerRead(o, { failed: { 'T3 runs': 'DatabaseError' } }) });
+r = await run({ status: 'could-not-finish', text: 'The session records are gone.' });
+same([r.outcome, r.summary, r.messages.length, r.rows.map((x) => [x.outcome, x.detail])], ['incomplete', `${ALL_READ}\nThe session records are gone.\nThere, but could not be read: agent-host (T3 runs: DatabaseError).`, 1, [['incomplete', r.summary]]], 'could not finish');
+if (!r.messages[0].includes('ended: incomplete') || !r.messages[0].includes(ALL_READ)) fail(`the coordinator is told: ${r.messages[0]}`);
+
+// the turn ends while its script still runs: the report of the later turn is the message, with the lines of this workflow
+answer({});
+const minute = (n) => n * 60_000;
+script.turns = () => [{ startedAt: 0, endedAt: minute(3), said: 'Still running.' }, { startedAt: minute(13), endedAt: minute(15), said: 'done', submitted: { status: 'finding', text: 'a pattern\nrepair it' } }];
+r = await run();
+same([r.outcome, r.summary, r.messages.length, r.messages[0].startsWith('a pattern\nrepair it\n[')], ['flagged', `a pattern\nrepair it\n${ALL_READ}`, 1, true], 'the later report');
+script.turns = null;
 
 // the list decides
 setList('look_back_computers:\n  - {"id": "one", "name": "only-one", "folder": "/f"}\n');
@@ -362,7 +395,7 @@ const ownLog = path.join(own, 'runs.jsonl');
 const threads = process.env.STEWARD_THREADS_PATH;
 fs.writeFileSync(threads, '{"steward-retro":"daily","steward-retro-lead":"lead"}');
 const read = (file) => (fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '');
-const run = async (name, payload, reply = 'NONE') => {
+const run = async (name, payload, reply = allClear()) => {
   for (const f of [realLog, ownLog, t3SendLog]) fs.rmSync(f, { force: true });
   asks.length = 0;
   script.reply = (_name, opts) => verdicts(opts, reply);
@@ -383,8 +416,9 @@ const days = (r) => [...new Set(r.calls.filter((c) => c.opts.environment).map((c
 let r = await tryOut(RETRO, 'a pattern');
 same([r.outcome, r.rows[0].detail, r.rows[0].read.length, r.calls.length, days(r), r.model.brief.includes('It is Monday'), r.model.brief.includes('a check keeps you read-only')], ['flagged', r.summary, 5, 5, '1', false, true], 'a finding');
 same((await tryOut(RETRO)).outcome, 'healthy', 'an all-clear');
-r = await tryOut(RETRO, 'NONE', { tryOut: true, monday: true });
+r = await tryOut(RETRO, allClear(), { tryOut: true, monday: true });
 same([days(r), r.model.brief.includes('It is Monday')], ['7', true], 'the Monday version, on a Wednesday');
+same((await tryOut(RETRO, { status: 'could-not-finish', text: 'no records' })).outcome, 'incomplete', 'a try-out that could not finish');
 day(1);
 same(days(await tryOut(RETRO)), '1', 'on a Monday too, only when it is asked for');
 day(3);
@@ -469,7 +503,7 @@ script.computer = (_name, opts) => {
   const [json, check] = execFileSync('python3', ['-I', file, /count_days\.py (\d+)`/.exec(opts.brief)[1]], { encoding: 'utf8', env: { HOME: home, PATH: '/usr/local/bin:/usr/bin:/bin' } }).trim().split('\n');
   return { status: 'read', json, check: check.replace('CHECK ', ''), mistakes: [], why: '' };
 };
-script.reply = (_name, opts) => verdicts(opts, 'NONE');
+script.reply = (_name, opts) => verdicts(opts, allClear());
 const { result, calls } = await runAsync('steward-retro', {});
 if (result.outcome !== 'healthy' || !result.summary.includes('Not read: none.') || !result.summary.includes('Not on that computer: agent-host (small-model checks, scheduled runs, landings, public-text checks, T3 runs, Claude session files)')) fail(JSON.stringify(result));
 const brief = calls.find((c) => c.name === 'run-steward').opts.brief;
@@ -489,14 +523,14 @@ process.env.STEWARD_HOSTNAME = 'omarchy';
 process.env.AGENT_HARNESS_PROFILE = 'personal';
 process.env.PATH = `${path.dirname(process.execPath)}:/usr/local/bin:/usr/bin:/bin`;
 Date.prototype.getDay = () => 1;
-script.reply = (_name, opts) => verdicts(opts, 'NONE');
+script.reply = (_name, opts) => verdicts(opts, allClear());
 standIn('review-intent', `exec python3 '${repo}/dot_local/bin/executable_review-intent' "$@"`);
 const digests = [digest, 'b'.repeat(64)];
 digests.forEach((d, i) => fs.writeFileSync(path.join(tmpRoot, `body-${i + 1}`), `What it does.\n\nPlane: ABC-12\nIntent: ${d}\n`));
 standIn('gh', `[ "$1" = api ] && exec cat '${mergedPrsFile}'\nexec cat '${tmpRoot}'/body-"$3"`);
 writeMergedPrs(mergedPr('cartwmic/dotfiles', 1, `Intent: ${digest}`, 5), mergedPr('cartwmic/dotfiles', 9, 'no request', 1));
 let r = await runAsync('steward-retro-intent-replay', {});
-same([r.result.outcome, r.result.summary], ['healthy', 'Read: omarchy (this computer) and GitHub, which has the pull requests from every computer. No other computer is read for this check.\n1 checked.\nNONE\nOther PRs merged in the last 7 days, not checked: 1.\nThey name no approved request (1): cartwmic/dotfiles #9.'], 'the request is found');
+same([r.result.outcome, r.result.summary], ['healthy', 'Read: omarchy (this computer) and GitHub, which has the pull requests from every computer. No other computer is read for this check.\n1 checked.\nNothing new.\nOther PRs merged in the last 7 days, not checked: 1.\nThey name no approved request (1): cartwmic/dotfiles #9.'], 'the request is found');
 if (!r.calls[0].opts.brief.includes('### cartwmic/dotfiles#1\n## Owner intent') || !r.calls[0].opts.brief.includes('> 1. Keep the tea warm.')) fail(`the model gets the owner's words: ${r.calls[0].opts.brief}`);
 writeMergedPrs(...digests.map((d, i) => mergedPr('cartwmic/dotfiles', i + 1, `Intent: ${d}`, 5 + i)));
 r = await runAsync('steward-retro-intent-replay', {});

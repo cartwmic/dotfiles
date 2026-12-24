@@ -241,7 +241,7 @@ function pendingAsks(): Map<string, number> {
       if (row.stage !== "ask-owner" || typeof named !== "string") continue;
       const key = `${row.workflow}|${named}`;
       if (row.outcome === "ask-notified") pending.set(key, (pending.get(key) ?? 0) + 1);
-      else if (row.outcome === "ask-answered") pending.set(key, Math.max(0, (pending.get(key) ?? 0) - 1));
+      else if (row.outcome === "ask-answered" || row.outcome === "ask-timeout") pending.set(key, Math.max(0, (pending.get(key) ?? 0) - 1));
     } catch {
       // a damaged line (or the first, cut one) is skipped
     }
