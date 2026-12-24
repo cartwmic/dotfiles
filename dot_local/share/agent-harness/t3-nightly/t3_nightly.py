@@ -168,8 +168,9 @@ def number(version):
 
 
 def reason(jobs, volumes, replicas, here, backup):
-    """Why no machine may be updated now, or None: a backup runs, or a volume has no whole copy on a machine other than this computer, whose copy an update may cost."""
-    if backup or any(job["status"].get("active") for job in jobs):
+    """Why no machine may be updated now, or None: a backup runs, or a volume has no whole copy on a machine other than this computer, whose copy an update may cost.
+    `backup` is systemd's word for this computer's backup. It is "activating" for the whole run, because the unit is a oneshot."""
+    if backup not in ("inactive", "failed") or any(job["status"].get("active") for job in jobs):
         return "a backup runs"
     whole = {r["spec"]["volumeName"] for r in replicas
              if r["spec"].get("nodeID") != here and r["status"].get("currentState") == "running" and r["spec"].get("healthyAt") and not r["spec"].get("failedAt")}
@@ -204,7 +205,7 @@ class World:
             found = tuple(json.loads(self.kubectl("-n", "longhorn-system", "get", kind, "-o", "json"))["items"] for kind in ("jobs", "volumes.longhorn.io", "replicas.longhorn.io"))
         except (subprocess.TimeoutExpired, ValueError):
             return "the cluster does not answer"
-        return reason(*found, self.host, run("systemctl", "--user", "is-active", "--quiet", "mac-backup.service").returncode == 0)
+        return reason(*found, self.host, run("systemctl", "--user", "show", "--property=ActiveState", "--value", "mac-backup.service").stdout.strip())
 
     def newest(self):
         with urllib.request.urlopen("https://registry.npmjs.org/t3/nightly", timeout=30) as reply:

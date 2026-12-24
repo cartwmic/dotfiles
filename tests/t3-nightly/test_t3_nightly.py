@@ -148,12 +148,29 @@ class Checks(Case):
         def replica(node="other", **spec):
             return {"spec": {"volumeName": "v1", "nodeID": node, "healthyAt": "x", **spec}, "status": {"currentState": "running"}}
         volumes, busy = [{"metadata": {"name": "v1"}, "status": {"kubernetesStatus": {"pvcName": "chats"}}}], [{"status": {"active": 1}}]
-        self.assertIsNone(self.job.reason([{"status": {}}], volumes, [replica()], "here", False))
+        self.assertIsNone(self.job.reason([{"status": {}}], volumes, [replica()], "here", "inactive"))
         for replicas in ([replica("here")], [replica(failedAt="y")], [replica(healthyAt="")], []):
-            self.assertEqual(self.job.reason([], volumes, replicas, "here", False), "no whole copy on another machine: chats")
-        self.assertIn("no whole copy", self.job.reason([], [], [], "here", False))   # a list without volumes is no yes
-        for jobs, backup in ((busy, False), ([], True)):
+            self.assertEqual(self.job.reason([], volumes, replicas, "here", "inactive"), "no whole copy on another machine: chats")
+        self.assertIn("no whole copy", self.job.reason([], [], [], "here", "inactive"))   # a list without volumes is no yes
+        self.assertIsNone(self.job.reason([], volumes, [replica()], "here", "failed"))
+        for jobs, backup in ((busy, "inactive"), ([], "activating"), ([], "active"), ([], "deactivating"), ([], "")):   # no word from systemd is no yes
             self.assertEqual(self.job.reason(jobs, volumes, [replica()], "here", backup), "a backup runs")
+
+    def test_a_running_backup_of_this_computer_is_seen(self):
+        """The real question to systemd, for the real unit. A oneshot unit is "activating" while it runs, and `is-active` calls that no."""
+        self.assertIn("Type=oneshot", (ROOT / "dot_config/systemd/user/mac-backup.service").read_text())
+        world, tool = self.job.World(), self.home / "bin/systemctl"
+        volumes = {"items": [{"metadata": {"name": "v1"}, "status": {}}]}
+        replicas = {"items": [{"spec": {"volumeName": "v1", "nodeID": "other", "healthyAt": "x"}, "status": {"currentState": "running"}}]}
+        world.kubectl = lambda *args, **more: json.dumps({"volumes.longhorn.io": volumes, "replicas.longhorn.io": replicas}.get(args[3], {"items": []}))
+        tool.parent.mkdir()
+        path = os.environ["PATH"]
+        self.addCleanup(os.environ.__setitem__, "PATH", path)
+        os.environ["PATH"] = "%s:%s" % (tool.parent, path)
+        for state, says in (("activating", "a backup runs"), ("inactive", None)):
+            tool.write_text("#!/bin/sh\ncase \"$*\" in *is-active*) exit 3;; *ActiveState*mac-backup.service*) echo %s;; esac\n" % state)
+            tool.chmod(0o755)
+            self.assertEqual(world.not_now(), says)
 
     def test_a_cluster_that_does_not_answer_says_no(self):
         world = self.job.World()
