@@ -606,7 +606,6 @@ LACKS = {
         "role-reminder": "Cursor's hook for a shortened history shows the user a message; its text never reaches the agent.",
     },
     "gemini": {
-        "t3-text-gate": "Open. Pull request 2462 adds it.",
         "role-reminder": "Antigravity documents no hook that says a history was shortened.",
     },
     "pi": {
