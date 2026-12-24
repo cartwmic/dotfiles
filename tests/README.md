@@ -157,7 +157,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/role-cost/` | `role-cost`, run as a person runs it, with a made-up T3 database and a stand-in `t3`: the shares, the roles, and each reason to stop. |
 | `tests/rules/` | Rulebook syntax, render drift and seeded proof failures. |
 | `tests/profiles/` | Profile gating: the test record of the work-profile scripts lists only what a run itself changed, and the compare names a listed file that the run did not change, every one-profile path has a row in docs/profiles.md, no Python bytecode is managed, the personal profile is decoupled from the coordinator, and the Cursor, formal-verification, shared-text and Windows rows hold. |
-| `tests/public-text-check/` | Black-box test for dot_local/bin/executable_public-text-check. |
+| `tests/public-text-check/` | Black-box test for dot_local/bin/executable_public-text-check, and the list of private words from the chezmoi data to a refusal. |
 | `tests/qmd/` | QMD: install and collections, `qmd-export`, `qmd-refresh` and its daily cleanup, the approval and collection-count check, and the macOS schedule and Linux timer. |
 | `tests/recap-proof/` | Drive proof.py's public scenario against a scripted external chezmoi. |
 | `tests/refusal-log/` | Black-box test for dot_local/bin/executable_agent-refuse, the one way a dotfiles shell command refuses. |
