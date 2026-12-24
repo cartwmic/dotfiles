@@ -2,8 +2,8 @@
 
     caller_limits.py --harness claude|antigravity   before every tool call (PreToolUse); the call is on stdin
     caller_limits.py --remind                       after a thread's history was shortened (SessionStart, `compact`): prints its role lines
-    caller_limits.py --is-building-helper          exit 0 when the thread's first message has the line `Seat: Builder`: only then does the Stop hook hold it while its jobs run
-    caller_limits.py --check-record                 can this T3 version's record still be read? Exit 1 and the reason when not (t3_pin_check.py runs it)
+    caller_limits.py --check-record                 can this T3 version's record still be read? Exit 1 and the reason when not. By hand after a T3 update:
+                                                    python3 -I ~/.local/share/agent-harness/hooks/caller_limits.py --check-record
 
 T3 puts the thread's id in T3CODE_THREAD_ID; a helper inside the session and a `claude -p` it starts carry the same id, so they have the same limits.
 A session T3 did not start is not limited. The callers:
@@ -255,25 +255,22 @@ def answer(harness, kind, why, raw):
     return json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny" if why else "allow", "permissionDecisionReason": why or "on the homelab chat's list"}})
 
 
-def role(thread_id):
-    """The thread's first message, and the seat it names near its top or ''."""
+def remind(thread_id):
+    """The top of the thread's first message, which names its seat and its files. Main's names no seat, so its thread id tells. '' for any other thread that names none."""
     seats = seat_reader()
     db = open_record()
     try:
         brief = seats.Seats(db).thread(thread_id).brief
     finally:
         db.close()
-    return brief, next(filter(None, map(seats.named_seat, brief[:BRIEF_TOP].splitlines())), "")
-
-
-def remind(thread_id):
-    """The top of the thread's first message, which names its seat and its files, or '' for a thread that names no seat."""
-    brief, name = role(thread_id)
+    name = next(filter(None, map(seats.named_seat, brief[:BRIEF_TOP].splitlines())), "")
     if not name:
-        return ""
+        if thread_id != load("land-evidence", os.path.join(HARNESS, "workflow_clients")).main_thread_id():
+            return ""
+        return "Your history was just shortened. You are Main. Before you do anything else, read again, in full: %s." % os.path.join(HARNESS, "seats/main.md")
     lines = [line.strip()[:BRIEF_TOP] for line in brief.splitlines() if line.strip()][:3]
     playbook = os.path.join(HARNESS, "seats", re.split(r"[ /-]+", name)[0] + ".md")
-    files = "every file named there" + (", and " + playbook if os.path.exists(playbook) else "")
+    files = "every file named there" + (", and " + playbook if os.path.exists(playbook) else "") + (", and ~/.local/share/coordinator-workspace/STATE.md" if name == "coordinator" else "")
     return "Your history was just shortened. Your first message began:\n\n%s\n\nThat is still your role. Before you do anything else, read again, in full: %s." % ("\n".join(lines), files)
 
 
@@ -306,11 +303,6 @@ def main(argv):
             except Exception as err:
                 log("no-reminder", thread=thread_id, reason=type(err).__name__)
         return 0
-    if argv == ["--is-building-helper"]:
-        try:
-            return int(role(thread_id)[1] != "builder")
-        except Exception:
-            return 1  # nobody is held because the record cannot be read
     harness = argv[1]
     load("guard_deadline").arm("caller check", DEADLINE_S)
     kind = NORMAL

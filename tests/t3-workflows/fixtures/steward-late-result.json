@@ -1,0 +1,184 @@
+{
+ "_note": "Recorded on 2026-12-24 from a private T3 with the real model: a turn starts a job of 100 seconds and ends while it runs; the job's end starts a later turn. Cases a and b ask T3 itself (a small workflow with the stewards' own quiet and timeout), c and d run the real stewards.ts of commit bc1283d9b on one thread; the account readings were made up. T3 keeps the submitted result as `output` on the turn the step started, whichever turn submitted it. Ids are left out, and the folder's path is replaced by one of the same length.",
+ "t3": "0.1.18-nightly.20261221.6587",
+ "model": {
+  "instanceId": "antigravity",
+  "model": "gemini-4-hydrogen",
+  "options": [
+   {
+    "id": "thought_level",
+    "value": "medium"
+   }
+  ]
+ },
+ "quiet": "12 minutes",
+ "timeout": "19 minutes",
+ "cases": [
+  {
+   "case": "a",
+   "workflow": "probe",
+   "thread": "new",
+   "job": {
+    "start": "2026-12-24T09:04:13.555Z",
+    "end": "2026-12-24T09:05:53.561Z"
+   },
+   "turns": [
+    {
+     "startedAt": "2026-12-24T09:04:06.791Z",
+     "endedAt": "2026-12-24T09:04:25.923Z",
+     "said": "The background command is still running.",
+     "output": {
+      "value": {
+       "status": "finding",
+       "text": "AMBER-41"
+      },
+      "submittedAt": "2026-12-24T09:06:04.289Z"
+     }
+    },
+    {
+     "startedAt": "2026-12-24T09:05:53.721Z",
+     "endedAt": "2026-12-24T09:06:11.282Z",
+     "said": "\n\nThe background command finished and printed `AMBER-41`; submitted status `finding` with `AMBER-41`.",
+     "output": null
+    }
+   ],
+   "result": {
+    "status": "finding",
+    "text": "AMBER-41"
+   }
+  },
+  {
+   "case": "b",
+   "workflow": "probe",
+   "thread": "continued",
+   "job": {
+    "start": "2026-12-24T09:06:19.148Z",
+    "end": "2026-12-24T09:07:59.153Z"
+   },
+   "turns": [
+    {
+     "startedAt": "2026-12-24T09:06:11.510Z",
+     "endedAt": "2026-12-24T09:06:31.328Z",
+     "said": "The background command is still running.",
+     "output": {
+      "value": {
+       "status": "finding",
+       "text": "COBALT-77"
+      },
+      "submittedAt": "2026-12-24T09:08:02.019Z"
+     }
+    },
+    {
+     "startedAt": "2026-12-24T09:07:59.286Z",
+     "endedAt": "2026-12-24T09:08:07.593Z",
+     "said": "\n\nThe background command finished and printed `COBALT-77`; submitted status `finding` with `COBALT-77`.",
+     "output": null
+    }
+   ],
+   "result": {
+    "status": "finding",
+    "text": "COBALT-77"
+   }
+  },
+  {
+   "case": "c",
+   "workflow": "steward-token-efficiency",
+   "thread": "new",
+   "job": {
+    "start": "2026-12-24T09:04:13.094Z",
+    "end": "2026-12-24T09:05:53.101Z"
+   },
+   "turns": [
+    {
+     "startedAt": "2026-12-24T09:04:06.923Z",
+     "endedAt": "2026-12-24T09:04:27.709Z",
+     "said": "The `reading-1` job is still running in the background.",
+     "output": {
+      "value": {
+       "status": "finding",
+       "text": "Account A will run out of its weekly limit 26 hours before its reset at the current pace.\nCoordinator action needed: shift load off Account A or throttle usage before 25 December 06:00 UTC.\n\nSource: reading-1 check output (/example/private-folder-of-the-recorded-proof/checks/reading-1.txt).\n- Account A: 78% used; at the current pace it runs out on 25 December 06:00 UTC, 26 hours before its reset on 26 December 08:00 UTC."
+      },
+      "submittedAt": "2026-12-24T09:06:01.424Z"
+     }
+    },
+    {
+     "startedAt": "2026-12-24T09:05:53.350Z",
+     "endedAt": "2026-12-24T09:06:06.709Z",
+     "said": "\n\nAccount A will run out of its weekly limit 26 hours before its reset at the current pace.\nCoordinator action needed: shift load off Account A or throttle usage before 25 December 06:00 UTC.\n\nSource: `reading-1` check output ([reading-1.txt](file:///example/private-folder-of-the-recorded-proof/checks/reading-1.txt)).\n- Account A: 78% used; at the current pace it runs out on 25 December 06:00 UTC, 26 hours before its reset on 26 December 08:00 UTC.",
+     "output": null
+    }
+   ],
+   "result": {
+    "status": "finding",
+    "text": "Account A will run out of its weekly limit 26 hours before its reset at the current pace.\nCoordinator action needed: shift load off Account A or throttle usage before 25 December 06:00 UTC.\n\nSource: reading-1 check output (/example/private-folder-of-the-recorded-proof/checks/reading-1.txt).\n- Account A: 78% used; at the current pace it runs out on 25 December 06:00 UTC, 26 hours before its reset on 26 December 08:00 UTC."
+   },
+   "runResult": {
+    "outcome": "flagged",
+    "summary": "Account A will run out of its weekly limit 26 hours before its reset at the current pace.\nCoordinator action needed: shift load off Account A or throttle usage before 25 December 06:00 UTC.\n\nSource: reading-1 check output (/example/private-folder-of-the-recorded-proof/checks/reading-1.txt).\n- Account A: 78% used; at the current pace it runs out on 25 December 06:00 UTC, 26 hours before its reset on 26 December 08:00 UTC."
+   },
+   "questions": 0,
+   "rows": [
+    {
+     "action": "scheduled-run",
+     "outcome": "thread-saved"
+    },
+    {
+     "action": "scheduled-run",
+     "outcome": "flagged",
+     "detail": "Account A will run out of its weekly limit 26 hours before its reset at the current pace.\nCoordinator action needed: shift load off Account A or throttle usage before 25 December 06:00 UTC.\n\nSource: reading-1 check output (/example/private-folder-of-the-recorded-proof/checks/reading-1.txt).\n- Account A: 78% used; at the current pace it runs out on 25 December 06:00 UTC, 26 hours before its reset on 26 December 08:00 UTC."
+    },
+    {
+     "stage": "ask-owner",
+     "outcome": "notify-failed",
+     "detail": "no Coordinator thread id",
+     "runOutcome": "flagged"
+    }
+   ]
+  },
+  {
+   "case": "d",
+   "workflow": "steward-token-efficiency",
+   "thread": "continued",
+   "job": {
+    "start": "2026-12-24T09:06:13.377Z",
+    "end": "2026-12-24T09:07:53.381Z"
+   },
+   "turns": [
+    {
+     "startedAt": "2026-12-24T09:06:08.948Z",
+     "endedAt": "2026-12-24T09:06:25.437Z",
+     "said": "The `reading-2` job is still running in the background.",
+     "output": {
+      "value": {
+       "status": "healthy",
+       "text": "Account A's pace has dropped and both accounts now last past their weekly resets.\n\nWhat changed (source: reading-2 check output at /example/private-folder-of-the-recorded-proof/checks/reading-2.txt, compared with reading-1 at /example/private-folder-of-the-recorded-proof/checks/reading-1.txt):\n- Account A: now at 79% used (was 78% in reading-1); pace dropped and at this pace it lasts past its reset on 26 December 08:00 UTC with 9% left (previously projected to run out 26 hours before reset).\n- Account B: now at 32% used (was 31% in reading-1); continues to last past its reset on 27 December 08:00 UTC."
+      },
+      "submittedAt": "2026-12-24T09:07:58.108Z"
+     }
+    },
+    {
+     "startedAt": "2026-12-24T09:07:53.645Z",
+     "endedAt": "2026-12-24T09:08:03.980Z",
+     "said": "\n\nAccount A's pace has dropped and both accounts now last past their weekly resets.\n\nWhat changed (source: `reading-2` check output at [reading-2.txt](file:///example/private-folder-of-the-recorded-proof/checks/reading-2.txt), compared with `reading-1` at [reading-1.txt](file:///example/private-folder-of-the-recorded-proof/checks/reading-1.txt)):\n- Account A: now at 79% used (was 78% in `reading-1`); pace dropped and at this pace it lasts past its reset on 26 December 08:00 UTC with 9% left.\n- Account B: now at 32% used (was 31% in `reading-1`); continues to last past its reset on 27 December 08:00 UTC.",
+     "output": null
+    }
+   ],
+   "result": {
+    "status": "healthy",
+    "text": "Account A's pace has dropped and both accounts now last past their weekly resets.\n\nWhat changed (source: reading-2 check output at /example/private-folder-of-the-recorded-proof/checks/reading-2.txt, compared with reading-1 at /example/private-folder-of-the-recorded-proof/checks/reading-1.txt):\n- Account A: now at 79% used (was 78% in reading-1); pace dropped and at this pace it lasts past its reset on 26 December 08:00 UTC with 9% left (previously projected to run out 26 hours before reset).\n- Account B: now at 32% used (was 31% in reading-1); continues to last past its reset on 27 December 08:00 UTC."
+   },
+   "runResult": {
+    "outcome": "healthy",
+    "summary": "Account A's pace has dropped and both accounts now last past their weekly resets.\n\nWhat changed (source: reading-2 check output at /example/private-folder-of-the-recorded-proof/checks/reading-2.txt, compared with reading-1 at /example/private-folder-of-the-recorded-proof/checks/reading-1.txt):\n- Account A: now at 79% used (was 78% in reading-1); pace dropped and at this pace it lasts past its reset on 26 December 08:00 UTC with 9% left (previously projected to run out 26 hours before reset).\n- A"
+   },
+   "questions": 0,
+   "rows": [
+    {
+     "action": "scheduled-run",
+     "outcome": "healthy",
+     "detail": "Account A's pace has dropped and both accounts now last past their weekly resets.\n\nWhat changed (source: reading-2 check output at /example/private-folder-of-the-recorded-proof/checks/reading-2.txt, compared with reading-1 at /example/priva"
+    }
+   ]
+  }
+ ]
+}

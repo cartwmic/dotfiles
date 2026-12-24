@@ -4,7 +4,8 @@ Every test file here runs python3 -I browse_only_hook.py --harness <name> with a
 and XDG_STATE_HOME, so nothing under the real home is touched and the refusal log lands in the
 scratch state dir. cases.json is the shared conformance data (a JSON list of
 {"name", "tool_name", "tool_input", "expect": "refuse"|"allow", "rule"} entries that every
-adapter test replays); "rule" names the rule-table row the case exercises. Cases that need a
+adapter test replays); "rule" names the rule-table row the case exercises, and "profile", when
+set, the one profile the case is for. Cases that need a
 file on disk (script files the guard reads through read_text) are not in cases.json: the test
 files here create those in the scratch home, because an adapter test cannot.
 """
@@ -21,29 +22,34 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/support"))
+import hooks_render  # noqa: E402  (browse_only.py is a template)
 import old_suite  # noqa: E402
 
-HOOK = ROOT / "dot_local/share/agent-harness/hooks/browse_only_hook.py"
-CORE = ROOT / "dot_local/share/agent-harness/hooks/browse_only.py"
+WORK = "axon-work-computer"
+HOOK = hooks_render.hooks_dir("personal") / "browse_only_hook.py"
+CORE = HOOK.with_name("browse_only.py")
 CASES = ROOT / "tests/browse-only/cases.json"
 
-_HOOK_MOD = None
+_HOOK_MODS = {}
 _CONTRACT_RAN = False
 
 
-def _load_hook():
-    global _HOOK_MOD
-    if _HOOK_MOD is None:
-        spec = importlib.util.spec_from_file_location("_browse_only_hook_inproc", HOOK)
+def hook_of(profile):
+    return hooks_render.hooks_dir(profile) / HOOK.name
+
+
+def _load_hook(profile):
+    if profile not in _HOOK_MODS:
+        spec = importlib.util.spec_from_file_location("_browse_only_hook_inproc", hook_of(profile))
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
-        _HOOK_MOD = mod
-    return _HOOK_MOD
+        _HOOK_MODS[profile] = mod
+    return _HOOK_MODS[profile]
 
 
-def run_hook_inproc(raw_input, harness="claude", home=None, state=None, cwd=None):
+def run_hook_inproc(raw_input, harness="claude", home=None, state=None, cwd=None, profile="personal"):
     """Run browse_only_hook.main in-process with isolated stdin/stdout/stderr, HOME, XDG_STATE_HOME, and optional cwd."""
-    mod = _load_hook()
+    mod = _load_hook(profile)
     old_in, old_out, old_err = sys.stdin, sys.stdout, sys.stderr
     old_home = os.environ.get("HOME")
     old_state = os.environ.get("XDG_STATE_HOME")
@@ -78,9 +84,9 @@ def run_hook_inproc(raw_input, harness="claude", home=None, state=None, cwd=None
         sys.stdin, sys.stdout, sys.stderr = old_in, old_out, old_err
 
 
-def cases(rule=None, expect=None):
-    """The shared cases, optionally filtered by rule-table row and/or expectation."""
-    out = json.loads(CASES.read_text())
+def cases(rule=None, expect=None, profile="personal"):
+    """The shared cases of a profile, optionally filtered by rule-table row and/or expectation. A case with a "profile" is only for that one."""
+    out = [c for c in json.loads(CASES.read_text()) if c.get("profile", profile) == profile]
     if rule:
         out = [c for c in out if c.get("rule") == rule]
     if expect:
@@ -89,7 +95,8 @@ def cases(rule=None, expect=None):
 
 
 class HookCase(unittest.TestCase):
-    """A test that drives the real hook CLI with a scratch HOME and XDG_STATE_HOME."""
+    """A test that drives the real hook CLI of a profile with a scratch HOME and XDG_STATE_HOME."""
+    profile = "personal"
 
     def setUp(self):
         self._tmp = Path(tempfile.mkdtemp(prefix="browse-only-test-"))
@@ -108,10 +115,10 @@ class HookCase(unittest.TestCase):
             if hook is None:
                 _CONTRACT_RAN = True
             env = dict(os.environ, HOME=str(self.home), XDG_STATE_HOME=str(self.state))
-            return subprocess.run([sys.executable, "-I", str(hook or HOOK), "--harness", harness],
+            return subprocess.run([sys.executable, "-I", str(hook or hook_of(self.profile)), "--harness", harness],
                                   input=raw, capture_output=True, text=True,
                                   timeout=60, env=env, cwd=str(cwd) if cwd else None)
-        return run_hook_inproc(raw, harness=harness, home=self.home, state=self.state, cwd=cwd)
+        return run_hook_inproc(raw, harness=harness, home=self.home, state=self.state, cwd=cwd, profile=self.profile)
 
     def run_command(self, command, harness="claude", tool="Bash", cwd=None):
         return self.run_hook({"tool_name": tool, "tool_input": {"command": command}},

@@ -22,24 +22,6 @@ enabled = true
 version = "1.64.1"
 build = "1248"
 
-# The T3 release that container mode (the agent host pods) installs: `05_container_tools.sh` passes it to install_t3.sh, which reinstalls when
-# `t3 --version` differs. T3 refuses a link between two T3s whose versions differ, so keep it equal to the T3 on the machine that links to the pods
-# (omarchy's `t3 --version`) and to the pin in the budget-steward Dockerfile. sha256: the linux lines of
-# https://github.com/pingdotgg/t3code/releases/download/v<version>/SHA256SUMS. Changing any value reruns script 05 on the next pod start; a wrong
-# sha256 fails that apply, and the pod does not start. Host installs (script 74) ignore this table.
-# A pod whose local chezmoi data sets `container.t3Next: true` installs [t3PinNext] instead, so one pod can move to a new build ahead of the others;
-# it holds the build such a pod moves to, and a test in tests/t3-pin-check fails when [t3PinNext] is older than [t3Pin].
-[t3Pin]
-version = "0.1.17-nightly.20261215.6288"
-sha256X64 = "c9ff6276d3c63f1d46afe30ac00fc054976e2b086d24d795a6c0e752547edd59"
-sha256Arm64 = "d08178ba504f2dff4913c44d4ceb925a6971e2562157a02f254ab0dc0becaaf2"
-
-# Equal to [t3Pin] until a newer build is wanted ahead of it (the test allows equal, not older).
-[t3PinNext]
-version = "0.1.17-nightly.20261215.6288"
-sha256X64 = "c9ff6276d3c63f1d46afe30ac00fc054976e2b086d24d795a6c0e752547edd59"
-sha256Arm64 = "d08178ba504f2dff4913c44d4ceb925a6971e2562157a02f254ab0dc0becaaf2"
-
 # The Coordinator thread the stewards on the agent host pod notify. `run_onchange_after_95_agent_host_coordinator_thread_id.sh.tmpl` writes it to
 # ~/.local/state/agent-ops/coordinator-thread-id, which `workflow_clients/ask-owner.ts` (`readThreadId`) reads, so a steward ask there reaches this thread
 # instead of ending `NOT NOTIFIED`. Only container mode with STEWARD_HOSTNAME=agent-host runs it (docs/container-mode.md). A replaced Coordinator thread is a one-line
@@ -54,7 +36,11 @@ threadId = "mcp:73124055-f673-4d34-b32d-76e7b74320f2"
 relayThreadId = "mcp:launch:659ae83d179f65f4b03b0cd6a6bd48bd5beb90fe8be94a98a5b5b38790f202be"
 environmentId = "3a092d17-5b57-48c1-9a89-c3334a253ca7"
 
-# The installed files of the three safety checks (dangerous shell commands, browse-only, published pages), the settings that start them, this list and the job
+# Whether the agent host takes each dotfiles commit right after this computer did (docs/agent-host-sync.md). false turns that off, and the nightly comparison with it.
+[agentHostSync]
+follow = false
+
+# The installed files of the safety checks (dangerous shell commands, browse-only, published pages; on the personal profile also what each thread may use), the settings that start them, this list and the job
 # that watches them. An agent must not write, move or delete one. Read by hooks/browse_only_hook.py (from the rendered hooks/check_files.json),
 # scripts/harness_parity.py and the check-files job.
 # path: below the home folder. `*` is any text inside one name; a last `/` is the folder and all in it, also a file that is not there yet.
@@ -82,7 +68,7 @@ files = [
   { path = ".local/share/agent-harness/hooks/check_files.json" },
   { path = ".local/share/agent-harness/hooks/check_files_watch.py" },
   { path = ".local/share/agent-harness/hooks/container" },
-  { path = ".local/share/agent-harness/hooks/door.json" },
+  { path = ".local/share/agent-harness/hooks/door.json", profile = "axon-work-computer" },
   { path = ".local/share/agent-harness/hooks/gh_surface.py" },
   { path = ".local/share/agent-harness/hooks/guard_deadline.py" },
   { path = ".local/share/agent-harness/hooks/profile" },
@@ -100,6 +86,21 @@ files = [
   { path = ".local/share/agent-harness/hooks/__pycache__/refuse_pattern_kill.*.pyc" },
   { path = ".local/share/agent-harness/hooks/__pycache__/shartifact_vouch_gate.*.pyc" },
   { path = ".local/share/agent-harness/hooks/__pycache__/vouch_adapter.*.pyc" },
+  # What each T3 thread may use: the check and what it loads, the file that switches it off, the thread it does not limit, and its saved answers
+  { path = ".local/share/agent-harness/hooks/caller_limits.py", profile = "personal" },
+  { path = ".local/share/agent-harness/hooks/homelab_chat_allowlist.py", profile = "personal" },
+  { path = ".local/share/agent-harness/canonical/skills/auditing-obligations/scripts/thread_seats.py", profile = "personal" },
+  { path = ".local/share/agent-harness/hooks/__pycache__/caller_limits.*.pyc", profile = "personal" },
+  { path = ".local/share/agent-harness/hooks/__pycache__/homelab_chat_allowlist.*.pyc", profile = "personal" },
+  { path = ".local/share/agent-harness/canonical/skills/auditing-obligations/scripts/__pycache__/thread_seats.*.pyc", profile = "personal" },
+  { path = ".config/agent-harness/caller-limits.off", profile = "personal" },
+  { path = ".local/state/agent-ops/coordinator-relay-thread-id", profile = "personal" },
+  { path = ".local/state/agent-harness/callers/", profile = "personal" },
   { path = ".config/systemd/user/check-files.service", profile = "personal" },
   { path = ".config/systemd/user/check-files.timer", profile = "personal" },
 ]
+
+# kgate takes any repository on the personal profile: one without kgate.toml gets a standard set-up, and one that is not under our own accounts runs with the internet only
+# (docs/kgate.md, "Any repository"). Way back: false, then apply. kgate then refuses a repository without kgate.toml, as before.
+[kgate]
+anyRepository = true

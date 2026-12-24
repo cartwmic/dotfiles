@@ -1,7 +1,7 @@
 // The weekly and monthly allowances T3 shows, and which of them need a warning. Pure: no I/O, no clock. allowance-check.ts gives it the readings, the kept history and what was already told.
 //
 // - A reading counts while it is at most 2 hours old and its reset has not passed. Five-hour allowances are left out: they come back by themselves.
-// - An allowance is "low" when it would run out before its reset at the pace of the last day (burn-rate.ts), or has less than 10% left with more than a day to go. It is "used up" at 0%, rounded as T3 shows it.
+// - An allowance is "low" when it would run out before its reset at the pace of the last day (burn-rate.ts), or has less than 10% left with more than a day to go. It is "used up" at 0%. Both go by the exact number; only the number in the text is rounded.
 // - One message per allowance until its reset, and one more when it is used up. A reset can come early (a free one was used): then the used share falls. That starts a new period, with no pace across the fall and no memory of the old message.
 import { createHash } from "node:crypto";
 import { burnRate, sameReset } from "./burn-rate.ts";
@@ -168,14 +168,15 @@ export function judge({ now, t3, hub = [], history, marks, test = false }: Judge
     const owner = ownerOf(a, usable);
     const thing = [a.kind, a.scope, "allowance"].filter(Boolean).join(" ");
     const burn = burnRate({ now: new Date(a.at), accounts: [a.key], readings: [{ name: a.key, usedPercent: a.usedPercent, resetsAt: a.resetsAt }], history, ...PACE }).accounts[0]!;
-    const left = Math.max(0, Math.round(100 - a.usedPercent)); // as T3 shows it
+    const rest = Math.max(0, 100 - a.usedPercent);
+    const left = rest === 0 ? 0 : Math.max(1, Math.round(rest)); // for the text: 0% only when nothing is left
     const early = burn.shortByHours !== null;
     // With no reset time there is no "before its reset" and no "until its reset", so there is nothing to say.
-    const state: Judged["state"] = a.resetsAt === null ? "ok" : left === 0 ? "used up" : early || (left < LOW_PERCENT && Date.parse(a.resetsAt) - now > 24 * HOUR_MS) ? "low" : "ok";
+    const state: Judged["state"] = a.resetsAt === null ? "ok" : rest === 0 ? "used up" : early || (rest < LOW_PERCENT && Date.parse(a.resetsAt) - now > 24 * HOUR_MS) ? "low" : "ok";
     const log: Judged = { name: `${owner} ${thing}`, state, left, perDay: burn.rate === null ? null : Number((burn.rate * 24).toFixed(2)), runsOutAt: burn.runOutAt, resetsAt: a.resetsAt, ageMinutes: Math.round((now - a.at) / 60_000), source: a.source };
     const name = `${owner}'s ${thing}`.replace(/^one /, "One ");
     const amount = `${name} has ${left}% left${a.resetsAt === null ? "" : ` and resets on ${day(a.resetsAt)}`}.`;
-    const text = left === 0 ? `${name} is used up. It comes back on ${day(a.resetsAt ?? now)}.`
+    const text = rest === 0 ? `${name} is used up. It comes back on ${day(a.resetsAt ?? now)}.`
       : early ? `At the pace of the last day, ${name.replace(/^One /, "one ")} runs out on ${day(burn.runOutAt!)}, before it resets on ${day(a.resetsAt!)}. It has ${left}% left.`
       : `${amount} ${burn.rate === null ? "How long it will last is not known yet." : "At the pace of the last day it lasts until then."}`;
     return { a, log, text, amount };
@@ -192,9 +193,9 @@ export function judge({ now, t3, hub = [], history, marks, test = false }: Judge
     }
   }
 
-  // Cursor shows one allowance under two names while they are equal: the plain one speaks for both.
-  const equal = (x: Allowance, y: Allowance): boolean => x.driver === y.driver && x.account === y.account && x.kind === y.kind && x.usedPercent === y.usedPercent && x.resetsAt === y.resetsAt;
-  const speaks = judged.filter(({ a }) => !judged.some(({ a: b }) => b !== a && equal(a, b) && (b.scope === "" ? a.scope !== "" : a.scope !== "" && b.scope < a.scope)));
+  // Cursor shows one allowance under two names while they are equal: the plain one speaks for both, unless only one of them needs a warning.
+  const equal = (x: Allowance, y: Allowance): boolean => x.driver === "cursor" && y.driver === "cursor" && x.account === y.account && x.kind === y.kind && x.usedPercent === y.usedPercent && x.resetsAt === y.resetsAt;
+  const speaks = judged.filter(({ a, log }) => !judged.some(({ a: b, log: other }) => b !== a && equal(a, b) && log.state === other.state && (b.scope === "" ? a.scope !== "" : a.scope !== "" && b.scope < a.scope)));
   const notices = speaks
     .filter(({ a, log }) => (log.state === "low" && kept[a.key] === undefined) || (log.state === "used up" && kept[a.key]?.stage !== "used up"))
     .map(({ a, log, text }): Notice => ({ key: a.key, name: log.name, text, mark: { stage: log.state as Mark["stage"], resetsAt: a.resetsAt!, usedPercent: a.usedPercent } }));

@@ -77,7 +77,7 @@ class GuardSettingsTest(unittest.TestCase):
                 once = self.modify(profile, start)
                 self.assertEqual(once["theme"], "dark")
                 self.assertIn(USER_HOOK, once["hooks"]["PreToolUse"])
-                self.assertEqual([g for g in once["hooks"]["Stop"] if "lead_turn_end.py" not in json.dumps(g) and "bin/agent-check" not in json.dumps(g) and "stop_running_jobs.py" not in json.dumps(g)], start["hooks"]["Stop"])   # these three are owned by their own tests
+                self.assertEqual([g for g in once["hooks"]["Stop"] if "lead_turn_end.py" not in json.dumps(g) and "bin/agent-check" not in json.dumps(g)], start["hooks"]["Stop"])   # these two are owned by their own tests
                 self.assertEqual(guards(once), [("Bash|Monitor|Glob|Grep", COMMAND)])
                 self.assertEqual(self.modify(profile, once), once)
 

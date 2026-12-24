@@ -19,12 +19,7 @@ BOT = "~/git/cartwmic-homelab-v2/scripts/homelab-bot/homelab_bot.py"
 BOT_ABS = "/home/agent/git/cartwmic-homelab-v2/scripts/homelab-bot/homelab_bot.py"  # the agent-host pod: HOME is /home/agent
 BOT_OMARCHY = "/home/user/git/cartwmic-homelab-v2/scripts/homelab-bot/homelab_bot.py"  # omarchy: HOME is /home/user
 BOT_TMP = "/tmp/x/git/cartwmic-homelab-v2/scripts/homelab-bot/homelab_bot.py"
-COORDINATOR = "mcp:5496141f-7b8c-4f3c-afd1-d87a70d69c56"  # the omarchy coordinator thread
-DEAD_COORDINATOR = "mcp:00000000-0000-0000-0000-000000000000"  # a coordinator thread that was switched off and left the list: refused like any other thread
-LEAD = '"Coordinator lead"'  # the one lead `coordinator lead send` may name; the shell quotes keep its two words as one
-LEDGER = "~/.local/share/coordinator/pane-bin/ledger"
-LEDGER_ABS = "/home/agent/.local/share/coordinator/pane-bin/ledger"
-ID = "wake-HomelabChat-weekly-new-shows"
+THREAD = "mcp:5496141f-7b8c-4f3c-afd1-d87a70d69c56"  # an archived coordinator thread the chat could once send to
 MULTILINE = "Done: added it.\nPrice was $5 \\o/ & more; (ok) > fine"  # a chat reply: newline, $, backslash, & ; ( ) >
 
 
@@ -69,7 +64,7 @@ class BashTest(HookCase):
                  "yamtrack lookup --type book --query 'Slaughterhouse-Five'", "yamtrack add --type book --source hardcover --id 122240 --status Planning", "yamtrack status --type book --source hardcover --id 122240",
                  "queue", "download status", "download status Dune", "jellyfin search Dune", "discord history", "seedbox status", "discord history --limit 50 --before 1578940016455979171",
                  "readarr add --kind ebook --foreign-book-id 1 --for krcartwright", "readarr kindle --book-id 3474 --for krcartwright",
-                 "readarr replace --kind ebook --book-id 3474", "readarr replace --kind audiobook --book-id 3474", "radarr replace --movie-id 12", "sonarr replace --episode-id 345"]
+                 "readarr replace --kind ebook --book-id 3474", "readarr replace --kind audiobook --book-id 3474", "radarr replace --movie-id 12", "sonarr replace --episode-id 345", "coordinator send hi"]
         for path in (BOT, BOT_ABS):
             for verb in verbs:
                 with self.subTest(path=path, verb=verb):
@@ -167,24 +162,6 @@ class BashTest(HookCase):
         self.denied(bash("python3 %s sonarr lookup 'x'$(id)'y'" % BOT))
         self.denied(bash("python3 %s sonarr lookup 'x' ; id" % BOT))
 
-    def test_coordinator_lead_post(self):
-        for command in ("coordinator lead post HomelabChat --key k --text hi", "coordinator lead post HomelabChat --key k --text=hi", "coordinator lead post HomelabChat --key=k --text='two words'",
-                        "coordinator lead post HomelabChat --text hi --key k", "coordinator lead post HomelabChat --key k --text '%s'" % MULTILINE, "coordinator lead post HomelabChat --key k --text=\"Tom & Jerry\"",
-                        "COORDINATOR_EVENT_ID=ev-123:abc coordinator lead post HomelabChat --key k --text hi", "coordinator lead post HomelabChat --key k"):
-            with self.subTest(command=command):
-                self.allowed(bash(command))
-
-    def test_coordinator_lead_post_refusals(self):
-        for command in ("coordinator lead post HomelabChat --key k --text hi --buttons 'A,B'", "coordinator lead post HomelabChat --key k --text hi --reply-to x", "coordinator lead post Homelab --key k --text hi",
-                        "coordinator lead post homelabchat --key k --text hi", "coordinator lead post Board --key k --text hi", "coordinator lead post HomelabChat --key k --key j --text hi",
-                        "coordinator lead post HomelabChat --key", "coordinator lead post HomelabChat k hi", "coordinator lead post HomelabChat --key k --text \"$HOME\"", "coordinator lead post HomelabChat --key k --text \"%s\"" % MULTILINE,
-                        "coordinator lead post HomelabChat --key k --text hi; coordinator lead send Board x", "coordinator lead post HomelabChat --key k --text hi && id", "coordinator lead post HomelabChat --key k --text `id`",
-                        "COORDINATOR_EVENT_ID= coordinator lead post HomelabChat --key k --text hi", "COORDINATOR_EVENT_ID=a;b coordinator lead post HomelabChat --key k --text hi",
-                        "HOMELAB_BOT_EVENT_ID=1 coordinator lead post HomelabChat --key k --text hi", "COORDINATOR_EVENT_ID=1 python3 %s queue" % BOT, "coordinator lead", "coordinator lead post",
-                        "/usr/bin/coordinator lead post HomelabChat --key k --text hi", "coordinator lead status HomelabChat"):
-            with self.subTest(command=command):
-                self.denied(bash(command))
-
     def test_bash_without_a_command_is_refused(self):
         self.denied(call("Bash"))
         self.denied(call("Bash", command=["queue"]))
@@ -192,156 +169,31 @@ class BashTest(HookCase):
         self.denied(bash("   "))
 
 
-class LeadSendTest(HookCase):
-    """`coordinator lead send "Coordinator lead" <text>`: the one send this seat has (the owner's approval, 30 Nov 2026), and nothing near it."""
+class CoordinatorTest(HookCase):
+    """The chat asks the coordinator with the bot's `coordinator send`, and has no other way to it: the older programs left the agent host on 23 Dec 2026 and are refused."""
 
-    def test_a_send_to_the_coordinator_lead_passes(self):
-        for command in ("coordinator lead send %s hi" % LEAD, "coordinator lead send %s 'Please look at the sonarr queue: it is stuck'" % LEAD, "coordinator lead send %s \"Tom & Jerry; (1999) > 2000\"" % LEAD,
-                        "coordinator lead send %s '%s'" % (LEAD, MULTILINE), "coordinator lead send 'Coordinator lead' hi"):
+    def test_example_1_a_request_the_chat_cannot_do_may_be_sent_to_the_coordinator(self):
+        for text in ('"Ben asks: please restart the printer & tell him"', "'Kelsey asks for a reminder on Friday 18:00 (bins); it is \"urgent\"'"):
+            with self.subTest(text=text):
+                self.allowed(bash("HOMELAB_BOT_EVENT_ID=123456 python3 %s coordinator send %s" % (BOT, text)))
+
+    def test_example_2_the_chat_cannot_approve_its_own_reminder(self):
+        for ledger in ("~/.local/share/coordinator/pane-bin/ledger", "/home/agent/.local/share/coordinator/pane-bin/ledger", "~/.local/share/coordinator-work/pane-bin/ledger", "ledger"):
+            with self.subTest(ledger=ledger):
+                self.denied(bash("%s approve-schedule wake-HomelabChat-bins --cron '0 9 * * 1' --zone America/Los_Angeles --grant 37 --why 'Sam asked in message 123'" % ledger), home="/home/agent")
+
+    def test_the_older_commands_are_refused(self):
+        for command in ("coordinator lead post HomelabChat --key k --text hi", "COORDINATOR_EVENT_ID=ev-1 coordinator lead post HomelabChat --key k --text hi", "coordinator lead send 'Coordinator lead' hi",
+                        "coordinator jobs list", "coordinator jobs wake HomelabChat --at 2026-12-01T17:00:00Z --text t --id wake-HomelabChat-x",
+                        "coordinator jobs wake HomelabChat --cron '0 9 * * 1' --zone UTC --text t --id wake-HomelabChat-x", "coordinator jobs remove wake-HomelabChat-x --words w",
+                        "coordinator send hi", "HOMELAB_BOT_EVENT_ID=1 coordinator send hi"):
             with self.subTest(command=command):
-                self.allowed(bash(command))
+                self.denied(bash(command), why="Bash runs only homelab_bot.py calls")
 
-    def test_another_lead_or_a_near_spelling_of_the_name_is_refused(self):
-        for name in ("Homelab", "HomelabChat", "Board", "Retro", "coordinator", "Coordinator", "coordinator lead", "'Coordinator Lead'", "'Coordinator lead '", "' Coordinator lead'", "Coordinator-lead",
-                     "'Coordinator lead x'", "mcp:launch:abc", "mcp:00000000-0000-0000-0000-000000000000", "36", "'--help'"):
-            with self.subTest(name=name):
-                self.denied(bash("coordinator lead send %s hi" % name))
-
-    def test_a_send_with_no_name_no_text_or_a_blank_text_is_refused(self):
-        for command in ("coordinator lead send", "coordinator lead send %s" % LEAD, "coordinator lead send hi", "coordinator lead send %s ''" % LEAD, "coordinator lead send %s '   '" % LEAD,
-                        "coordinator lead send %s -" % LEAD, "coordinator lead send %s -x" % LEAD, "coordinator lead send %s '- a list item'" % LEAD, "coordinator lead send %s --help" % LEAD):
-            with self.subTest(command=command):
-                self.denied(bash(command))
-
-    def test_extra_words_and_flags_are_refused(self):
-        for command in ("coordinator lead send %s hi there" % LEAD, "coordinator lead send %s hi --json" % LEAD, "coordinator lead send %s --key k --text hi" % LEAD, "coordinator lead send %s hi --lead Board" % LEAD,
-                        "coordinator lead send --lead Board %s hi" % LEAD, "coordinator lead send %s Coordinator lead hi" % "Coordinator lead", "coordinator lead --json send %s hi" % LEAD,
-                        "coordinator lead send %s hi %s" % (LEAD, LEAD)):
-            with self.subTest(command=command):
-                self.denied(bash(command))
-
-    def test_a_second_command_chained_on_is_refused(self):
-        for tail in ("; id", ";id", " && id", " || id", " | tee /tmp/x", " & id", " > /tmp/x", "\nid", " `id`", " $(id)", " $HOME"):
-            with self.subTest(tail=tail):
-                self.denied(bash("coordinator lead send %s hi%s" % (LEAD, tail)))
-        self.denied(bash("coordinator lead send %s hi; coordinator lead send Board x" % LEAD))
-        self.denied(bash("coordinator lead post HomelabChat --key k --text hi; coordinator lead send %s hi" % LEAD))
-        self.denied(bash("coordinator lead send %s \"$HOME\"" % LEAD))
-        self.denied(bash("coordinator lead send %s \"%s\"" % (LEAD, MULTILINE)))
-        self.denied(bash("coordinator lead send %s 'x'$(id)'y'" % LEAD))
-
-    def test_posting_or_other_lead_commands_to_the_coordinator_lead_stay_refused(self):
-        for command in ("coordinator lead post %s --key k --text hi" % LEAD, "coordinator lead post Homelab --key k --text hi", "coordinator lead status %s" % LEAD, "coordinator lead run %s" % LEAD,
-                        "coordinator lead", "coordinator lead list", "COORDINATOR_EVENT_ID=ev-1 coordinator lead send %s hi" % LEAD, "HOMELAB_BOT_EVENT_ID=1 coordinator lead send %s hi" % LEAD,
-                        "/usr/bin/coordinator lead send %s hi" % LEAD, "sudo coordinator lead send %s hi" % LEAD, "coordinator lead send HomelabChat hi", "coordinator Lead send %s hi" % LEAD):
-            with self.subTest(command=command):
-                self.denied(bash(command))
-
-    def test_a_refused_bash_command_lists_the_send_among_what_is_allowed(self):
-        self.denied(bash("ls"), why="`coordinator lead send 'Coordinator lead'`")
-
-    def test_the_log_names_the_rule_and_never_the_text(self):
-        secret = "S3CRET-TOKEN-xyz"
-        self.allowed(bash("coordinator lead send %s '%s'" % (LEAD, secret)))
-        self.denied(bash("coordinator lead send Board '%s'" % secret))
-        text = self.log.read_text()
-        self.assertNotIn(secret, text)
-        lines = [json.loads(l) for l in text.splitlines()]
-        self.assertEqual([(l["decision"], l["reason"]) for l in lines][0], ("allowed", "lead-send:Coordinator lead"))
-        self.assertEqual(lines[1]["decision"], "denied")
-
-
-class ScheduleTest(HookCase):
-    """The seat's own schedules (ledger grant 37, ask #1115): wakes of HomelabChat made with the coordinator CLI, and nothing wider."""
-
-    def test_the_allowed_shapes_pass(self):
-        for command in ("coordinator jobs wake HomelabChat --at 2026-12-01T17:00:00Z --text 'Remind Sam: renew the domain' --id wake-HomelabChat-sam-domain",
-                        "coordinator jobs wake HomelabChat --at=2026-12-01T17:00:00Z --text=hi --id=wake-HomelabChat-1764608400 --words 'Sam, 2026-11-23: reminder'",
-                        "coordinator jobs wake HomelabChat --cron '0 9 * * 1' --zone America/Los_Angeles --text 'Weekly: what is new' --id wake-HomelabChat-weekly-new",
-                        "coordinator jobs wake HomelabChat --id wake-HomelabChat-a --zone UTC --text t --cron '*/5 * * * *'",
-                        "coordinator jobs list",
-                        "coordinator jobs remove %s --words 'Sam, 2026-11-23: no longer needed'" % ID,
-                        "%s approve-schedule %s --cron '0 9 * * 1' --zone America/Los_Angeles --grant 37 --why 'Sam asked in message 123'" % (LEDGER, ID),
-                        "%s approve-schedule %s --cron once:2026-12-01T17:00:00Z --zone UTC --grant=37 --why w" % (LEDGER, ID)):
-            with self.subTest(command=command):
-                self.allowed(bash(command), home="/home/agent")
-        self.allowed(bash("%s approve-schedule %s --cron c --zone UTC --grant 37 --why w" % (LEDGER_ABS, ID)), home="/home/agent")
-        self.denied(bash("%s approve-schedule %s --cron c --zone UTC --grant 37 --why w" % (LEDGER_ABS, ID)), home="/home/user")  # the absolute form is the real home directory's
-        self.allowed(bash("~/.local/share/coordinator-work/pane-bin/ledger approve-schedule %s --cron c --zone UTC --grant 37 --why w" % ID))  # the work Mac's state dir; this file lands on both profiles
-
-    def test_a_wake_of_anything_but_this_lead_is_refused(self):
-        for target in ("Homelab", "homelabchat", "homelab-chat", "HomelabChatx", "Retro", "36", "mcp:5496141f-7b8c-4f3c-afd1-d87a70d69c56", "mcp:launch:abc", "--at"):
-            with self.subTest(target=target):
-                self.denied(bash("coordinator jobs wake %s --at 2026-12-01T17:00:00Z --text t --id %s" % (target, ID)), why="the wake target must be exactly HomelabChat")
-        self.denied(bash("coordinator jobs wake --at 2026-12-01T17:00:00Z --text t --id %s" % ID))
-
-    def test_a_wake_needs_the_exact_shape(self):
-        at = "--at 2026-12-01T17:00:00Z"
-        for command in ("coordinator jobs wake HomelabChat %s --text t" % at,  # no --id
-                        "coordinator jobs wake HomelabChat %s --id %s" % (at, ID),  # no --text
-                        "coordinator jobs wake HomelabChat --text t --id %s" % ID,  # no time
-                        "coordinator jobs wake HomelabChat --cron '0 9 * * 1' --text t --id %s" % ID,  # cron without zone
-                        "coordinator jobs wake HomelabChat --zone UTC --at 2026-12-01T17:00:00Z --text t --id %s" % ID,  # zone with --at
-                        "coordinator jobs wake HomelabChat %s --cron '0 9 * * 1' --zone UTC --text t --id %s" % (at, ID),  # both
-                        "coordinator jobs wake HomelabChat %s --text t --id wake-Homelab-x" % at,  # the Homelab lead's ids
-                        "coordinator jobs wake HomelabChat %s --text t --id watchdog:leads" % at,
-                        "coordinator jobs wake HomelabChat %s --text t --id wake-HomelabChat-" % at,
-                        "coordinator jobs wake HomelabChat %s --text t --id wake-HomelabChat-a/b" % at,
-                        "coordinator jobs wake HomelabChat %s --text t --id %s --id %s" % (at, ID, ID),
-                        "coordinator jobs wake HomelabChat %s --text t --id %s --ask 1" % (at, ID),
-                        "coordinator jobs wake HomelabChat %s --text t --id %s --db /tmp/x" % (at, ID),
-                        "coordinator jobs wake HomelabChat %s --text t --id %s extra" % (at, ID),
-                        "coordinator jobs wake HomelabChat %s --text t --id %s --help" % (at, ID),
-                        "coordinator jobs wake HomelabChat %s --text t --id" % at,
-                        "coordinator jobs wake HomelabChat %s --text t --id %s; coordinator jobs list" % (at, ID),
-                        "coordinator jobs wake HomelabChat %s --text \"$HOME\" --id %s" % (at, ID)):
-            with self.subTest(command=command):
-                self.denied(bash(command))
-
-    def test_a_flag_followed_by_another_flag_has_no_value(self):
-        """`--text --id --id wake-HomelabChat-x` must not read `--id` as text; the CLIs refuse such a value too, so the hook says it for itself."""
-        at = "--at 2026-12-01T17:00:00Z"
-        for command in ("coordinator jobs wake HomelabChat %s --text --id --id %s" % (at, ID),
-                        "coordinator jobs wake HomelabChat --cron --native --zone UTC --text t --id %s" % ID,
-                        "coordinator jobs wake HomelabChat %s --text t --id %s --words --db" % (at, ID),
-                        "coordinator jobs remove %s --words --db" % ID,
-                        "coordinator jobs remove %s --words '- not a flag value either'" % ID,
-                        "%s approve-schedule %s --cron c --zone UTC --grant 37 --why --by=x" % (LEDGER, ID),
-                        "coordinator lead post HomelabChat --key k --text --help",
-                        "coordinator lead post HomelabChat --key k --text '- a list item'"):
-            with self.subTest(command=command):
-                self.denied(bash(command), why="has no value")
-        self.allowed(bash("coordinator jobs wake HomelabChat %s --text=-5 --id %s" % (at, ID)), home="/home/agent")  # `--flag=value` is how a value that starts with - is written
-        self.allowed(bash("coordinator jobs wake HomelabChat %s --text - --id %s" % (at, ID)), home="/home/agent")  # a lone - is a value
-
-    def test_the_other_jobs_verbs_are_refused(self):
-        for command in ("coordinator jobs", "coordinator jobs list --db /tmp/x", "coordinator jobs list x", "coordinator jobs runs", "coordinator jobs run %s" % ID, "coordinator jobs pause %s --words w" % ID,
-                        "coordinator jobs resume %s --words w" % ID, "coordinator jobs change %s --words w" % ID, "coordinator jobs add %s --once 2026-12-01T17:00:00Z --kind k --words w" % ID,
-                        "coordinator jobs remove", "coordinator jobs remove --words w", "coordinator jobs remove %s" % ID, "coordinator jobs remove board-reconcile --words w", "coordinator jobs remove wake-Homelab-x --words w",
-                        "coordinator jobs remove %s --words w --force" % ID, "coordinator jobs remove %s %s --words w" % (ID, ID)):
-            with self.subTest(command=command):
-                self.denied(bash(command))
-
-    def test_an_approval_needs_grant_37_and_this_seats_job_id(self):
-        base = "%s approve-schedule" % LEDGER
-        for command in ("%s %s --cron c --zone UTC --grant 38 --why w" % (base, ID), "%s %s --cron c --zone UTC --grant 370 --why w" % (base, ID), "%s %s --cron c --zone UTC --ask 1115 --why w" % (base, ID),
-                        "%s %s --cron c --zone UTC --why w" % (base, ID), "%s %s --cron c --zone UTC --grant 37" % (base, ID), "%s %s --zone UTC --grant 37 --why w" % (base, ID),
-                        "%s %s --cron c --zone UTC --grant 37 --grant 37 --why w" % (base, ID), "%s %s --cron c --zone UTC --grant 37 --ask 1 --why w" % (base, ID),
-                        "%s %s --cron c --zone UTC --grant 37 --why w --by x" % (base, ID), "%s %s --native hourly --grant 37 --why w" % (base, ID),
-                        "%s watchdog:leads --cron c --zone UTC --grant 37 --why w" % base, "%s wake-Homelab-x --cron c --zone UTC --grant 37 --why w" % base, "%s omarchy/mac-backup --native hourly --grant 37 --why w" % base,
-                        "%s --cron c --zone UTC --grant 37 --why w" % base, base, "%s %s --cron c --zone UTC --grant 37 --why w; id" % (base, ID)):
-            with self.subTest(command=command):
-                self.denied(bash(command))
-
-    def test_the_rest_of_the_ledger_and_other_paths_are_refused(self):
-        for command in ("%s list asks" % LEDGER, "%s open x" % LEDGER, "%s revoke-schedule 1 --why w" % LEDGER, "%s schedule-approvals" % LEDGER, "%s grant x --why w" % LEDGER,
-                        "ledger approve-schedule %s --cron c --zone UTC --grant 37 --why w" % ID, "/tmp/ledger approve-schedule %s --cron c --zone UTC --grant 37 --why w" % ID,
-                        "~/.local/share/coordinator/pane-bin/coordinator jobs list", "sh %s approve-schedule %s --cron c --zone UTC --grant 37 --why w" % (LEDGER, ID),
-                        "%s/../pane-bin/ledger approve-schedule %s --cron c --zone UTC --grant 37 --why w" % (LEDGER.rsplit("/", 1)[0], ID),
-                        "%s approve-schedule %s --cron c --zone UTC --grant 37 --why w" % ("/home/other/.local/share/coordinator/pane-bin/ledger", ID),
-                        "COORDINATOR_EVENT_ID=1 coordinator jobs list", "HOMELAB_BOT_EVENT_ID=1 coordinator jobs list"):
-            with self.subTest(command=command):
-                self.denied(bash(command), home="/home/agent")
+    def test_send_is_the_only_word_after_coordinator(self):
+        for verb in ("coordinator", "coordinator post hi", "coordinator lead send x", "coordinator jobs list", "coordinator --to x send hi", "coordinator Send hi"):
+            with self.subTest(verb=verb):
+                self.denied(bash("python3 %s %s" % (BOT, verb)))
 
     def test_the_t3_and_claude_schedulers_stay_refused(self):
         for tool in ("mcp__t3-code__schedule_task", "mcp__t3-code__run_scheduled_task_now", "mcp__t3-code__list_scheduled_tasks", "mcp__t3-code__delete_scheduled_task", "CronCreate", "CronDelete", "CronList", "ScheduleWakeup"):
@@ -356,23 +208,18 @@ class OtherToolsTest(HookCase):
             with self.subTest(tool=tool):
                 self.allowed(call(tool, **args))
 
-    def test_t3_thread_send_passes_only_to_the_coordinator_thread(self):
+    def test_t3_thread_send_is_refused_to_every_thread(self):
         send = "mcp__t3-code__t3_thread_send"
-        self.allowed(call(send, threadId=COORDINATOR, message="m"))
-        self.allowed(call(send, threadId=COORDINATOR, message="m", mode="steer", clientRequestId="c"))
-        self.denied(call(send, threadId=DEAD_COORDINATOR, message="m"), why="t3_thread_send goes to the coordinator thread only")
-        for args in ({"threadId": "mcp:launch:other", "message": "m"}, {"threadId": COORDINATOR + "x", "message": "m"}, {"message": "m"}, {"threadId": None, "message": "m"}, {"threadId": [COORDINATOR], "message": "m"},
-                     {"threadId": COORDINATOR, "message": "m", "environmentId": "other-machine"},
-                     {"threadId": COORDINATOR, "message": "m", "mode": "restart"}, {"threadId": COORDINATOR, "message": "m", "freshContext": True}):
+        for args in ({"threadId": THREAD, "message": "m"}, {"threadId": "mcp:launch:other", "message": "m", "environmentId": "other-machine"}, {"message": "m"}):
             with self.subTest(args=args):
-                self.denied(call(send, **args))
+                self.denied(call(send, **args), why="not on the homelab-chat tool list")
 
     def test_everything_else_is_refused(self):
         for tool, args in (("Edit", {"file_path": "/x", "old_string": "a", "new_string": "b"}), ("Write", {"file_path": "/x", "content": "c"}), ("Read", {"file_path": "/etc/passwd"}),
                            ("Read", {"file_path": "/home/user/git/coordinator/leads/homelab-chat.md"}), ("Agent", {"prompt": "p"}), ("Grep", {"pattern": "x"}), ("Glob", {"pattern": "*"}),
                            ("Skill", {"skill": "x"}), ("NotebookEdit", {}), ("TodoWrite", {}), ("Monitor", {}), ("Workflow", {}), ("AskUserQuestion", {}), ("SomethingNew", {}),
                            ("mcp__t3-code__delegate_task", {"task": "t"}), ("mcp__t3-code__schedule_task", {}), ("mcp__t3-code__t3_thread_launch", {}), ("mcp__t3-code__create_threads", {}),
-                           ("mcp__t3-code__t3_thread_read", {"threadId": COORDINATOR}), ("mcp__t3-code__t3_thread_list", {}), ("mcp__t3-code__task_cancel", {}),
+                           ("mcp__t3-code__t3_thread_read", {"threadId": THREAD}), ("mcp__t3-code__t3_thread_list", {}), ("mcp__t3-code__task_cancel", {}),
                            ("mcp__hindsight__delete_bank", {}), ("mcp__hindsight__clear_memories", {}), ("mcp__hindsight__sync_retain", {}), ("mcp__shartifacts__create_artifact", {}),
                            ("bash", {"command": "ls"}), ("WebFetchX", {})):
             with self.subTest(tool=tool):
@@ -406,8 +253,7 @@ class LogTest(HookCase):
         self.allowed(bash("python3 %s sonarr lookup '%s'" % (BOT, secret)))
         self.denied(bash("python3 %s queue; echo %s" % (BOT, secret)))
         self.denied(bash("python3 %s board add %s" % (BOT, secret)))
-        self.allowed(bash("coordinator lead post HomelabChat --key k --text '%s'" % secret))
-        self.allowed(call("mcp__t3-code__t3_thread_send", threadId=COORDINATOR, message=secret))
+        self.allowed(bash("python3 %s coordinator send '%s'" % (BOT, secret)))
         self.denied(call("mcp__t3-code__t3_thread_send", threadId=secret, message=secret))
         self.denied(call("Edit", file_path=secret, command=secret))
         self.assertNotIn(secret, self.log.read_text())
@@ -433,8 +279,8 @@ class PayloadsTest(unittest.TestCase):
     def test_the_recorded_payloads_do_what_their_names_say(self):
         r = subprocess.run([sys.executable, "-I", str(Path(__file__).parent / "check_payloads.py")], capture_output=True, text=True, timeout=120)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(r.stdout.count("REFUSED"), 6)
-        self.assertEqual(r.stdout.count(" allowed "), 4)
+        self.assertEqual(r.stdout.count("REFUSED"), 8)
+        self.assertEqual(r.stdout.count(" allowed "), 2)
 
 
 if __name__ == "__main__":

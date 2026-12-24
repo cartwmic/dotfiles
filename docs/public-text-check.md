@@ -6,7 +6,7 @@
 
 | Door | What it checks | File |
 |---|---|---|
-| `pr-open` create | title, rendered description, messages of the branch's commits, before the push | `dot_local/bin/executable_pr-open` |
+| `pr-open` create | title, description, messages of the branch's commits, before the push | `dot_local/bin/executable_pr-open.tmpl` |
 | `pr-open --edit` | title (when given) and the description about to be patched | same |
 | `issue-open` (also `--dry-run`) | title and description as posted | `dot_local/bin/executable_issue-open.tmpl` |
 | `pr-body-check REPO PR` (the merge form) | the description, title and commit messages of the PR as it stands | `dot_local/bin/executable_pr-body-check.tmpl` |
@@ -36,13 +36,13 @@ A reply in a review thread and a line comment go out as a plain comment, with th
 
 Log: one row per call in `~/.local/state/agent-harness/guard.jsonl` with rule `t3-text-leak`, action `allow`, `refuse`, `error` or `override` (the off switch), and how long it took. A call refused because it could not be read, or because the hook did not run (reason `did not run`), is one row with rule `t3-text-gate` and action `error`; when the hook did not run in Claude Code, Codex or Cursor, that row cannot name the tool or the folder. These rows hold the refusals, right or wrong, unless the log cannot be written: that never changes the answer. The false ones are counted in the log of `public-text-check` itself (Measure, below): the agent posts the text with the command in the refusal, and that row says `skipped`. Count a second try of the same text once. Two false refusals are the number that changes course: fix the pattern, or switch the check off.
 
-To add another check of the same text, write `hooks/t3_text_NAME.py` and add NAME to `CHECKS` in `t3_text_gate.py`, whose header has the contract.
+The same hook also checks that a comment starts with the agent-written header ([gh-wrapper.md](./gh-wrapper.md#the-same-rule-for-t3s-own-comment-tools)). To add another check of the same text, write `hooks/t3_text_NAME.py` and add NAME, with its tools and its log, to `CHECKS` in `t3_text_gate.py`, whose header has the contract.
 
 Not covered: Antigravity, not yet (a test on version 1.6.1 shows that its hooks see tool calls too, so it can be covered; issue #2155 tracks it); the messages of the commits that `pull_request_create` pushes; T3's feedback tool; a call made by T3 itself or from its own screens.
 
 ### Way back
 
-To stop only this check, set `CHECKS = ()` in `hooks/t3_text_gate.py` and apply. The hook still runs and still refuses a call it cannot read, and the `key or token` class stays on at the other doors.
+To stop only this check, take the `leak` line out of `CHECKS` in `hooks/t3_text_gate.py` and apply. The hook still runs and still refuses a call it cannot read, and the `key or token` class stays on at the other doors.
 
 To take all of it back, revert the pull request that added it and run `dotfiles-update` on each personal machine. That stops this check there and takes the key class out of the other doors. What stays is harmless: the hook's registration, three files, and one start of the script for each call to these tools. The script sees the older `vouch_adapter.py` beside it and lets every call go.
 
@@ -72,7 +72,7 @@ done
 ```sh
 grep -l 'hooks/t3_text_gate.py' ~/.claude/settings.json ~/.codex/hooks.json ~/.cursor/hooks.json
 if [ $? -eq 1 ]; then
-  rm -r ~/.pi/agent/extensions/t3-text-gate ~/.local/share/agent-harness/hooks/t3_text_gate.py ~/.local/share/agent-harness/hooks/t3_text_leak.py
+  rm -r ~/.pi/agent/extensions/t3-text-gate ~/.local/share/agent-harness/hooks/t3_text_gate.py ~/.local/share/agent-harness/hooks/t3_text_leak.py ~/.local/share/agent-harness/hooks/t3_text_header.py
 else
   echo "Nothing deleted. Do step 2 again, then this step."
 fi

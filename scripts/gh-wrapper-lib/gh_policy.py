@@ -44,12 +44,11 @@ MARKERS = ("CLAUDECODE", "CODEX_THREAD_ID", "CURSOR_AGENT", "PI_CODING_AGENT", "
 # (kind, head regex, title regex). A pull request is exempt only when BOTH its branch and its title have the form the opening tool gives them, so an ordinary
 # pull request with "release" in its title is still refused. Every pattern is the one the tool sets: scripts/release-after-merge.sh in Loop Engine
 # (release/vX.Y.Z, "release: prepare ..."), executable_loop_engine_bump.py (loop-engine-vX.Y.Z),
-# executable_t3_pin_check.py (t3-pin/<version>), and GitHub's own Revert button (revert-<number>-<branch>, Revert "<title>").
+# and GitHub's own Revert button (revert-<number>-<branch>, Revert "<title>").
 _VERSION = r"v\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?"
 PR_WITHOUT_ISSUE = (
     ("release", r"^release/%s$" % _VERSION, r"^release: prepare %s$" % _VERSION),
     ("loop-engine pin bump", r"^loop-engine-%s$" % _VERSION, r"^feat\(loop-engine\): (?:import %s skills; )?bump pins to \S+$" % _VERSION),
-    ("t3 pin bump", r"^t3-pin/\S+$", r"^t3 pin: \S+$"),
     ("revert", r"^revert-\d+(?:-\S+)?$", r'^Revert ".+"$'),
 )
 

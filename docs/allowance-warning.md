@@ -42,7 +42,7 @@ Switch the old checks off only after both show something. A pace needs 18 hours 
 - `steward-checks/allowance-check.ts` reads `t3 usage limits` and keeps the readings in `~/.local/state/steward-checks/allowances/history.jsonl` (14 days, no account names). `allowances.ts` holds the rules; the pace is the one of the old check (`burn-rate.ts`) over 24 hours.
 - T3 refreshes its numbers only while somebody has it open. A number older than two hours, or from before its reset, is not used. Claude and Codex then come from our own account hub; the others are `not known` in the log.
 - A reset can come early, when a free one is used. The used share falls, and that starts a new period: no pace across the fall, and the next warning comes again.
-- Each message ends with the mark every watchdog message has. If Main does not show the message within 30 minutes, it is sent once more.
+- Each message ends with the mark every watchdog message has. A message that could not be sent is tried again an hour later.
 
 ## What gets worse
 

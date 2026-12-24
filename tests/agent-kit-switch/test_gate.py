@@ -20,7 +20,6 @@ SKILLS = ".local/share/agent-harness/canonical/skills"
 # The eight skills retired on 2026-12-05, on every profile: no file of any of them is managed (.chezmoiremove takes the deployed folders away).
 RETIRED_SKILLS = ("status-page", "catching-up-the-owner", "coordinating-loop-engine", "using-loop-engine", "using-change", "using-lean-change-provider",
                   "using-policy-document-provider", "desloppify")
-MISE_OFF = ".config/mise/conf.d/agent-kit.toml"   # the file that tells mise not to install the Rust lean-change: personal only
 WORK_DATA = {"workGitHost": "git.example.test", "workGlmBaseUrl": "https://gateway.test", "workGlmKeyRef": "op://test/gateway",
              "workGlmModelId": "test-model", "workAwsProfile": "test-aws", "workDevportalMcpUrlRef": "op://test/devportal"}
 
@@ -42,10 +41,8 @@ class ProfileGate(unittest.TestCase):
     def test_personal_manages_the_two_files(self):
         self.assertEqual(KIT_FILES - managed("personal"), set())
 
-    def test_personal_gets_the_mise_file_and_not_the_old_wrapper(self):
-        files = managed("personal")
-        self.assertIn(MISE_OFF, files)
-        self.assertNotIn(".local/share/agent-kit/bin/lean-change", files)
+    def test_personal_does_not_get_the_old_wrapper(self):
+        self.assertNotIn(".local/share/agent-kit/bin/lean-change", managed("personal"))
 
     def test_none_of_the_eight_retired_skills_has_a_managed_file_on_any_profile(self):
         for profile, extra in (("personal", ""), ("axon-work-computer", "".join("  %s: %s\n" % kv for kv in WORK_DATA.items())), ("termux", "")):
@@ -74,11 +71,11 @@ class ProfileGate(unittest.TestCase):
                 self.assertNotIn("using-lean-change-provider", run.stdout)
 
     def test_work_mise_shells_and_guide_match_the_pre_split_bytes(self):
-        # SHA-256 of the literal work files at be668c77a; the README's is from after the agent-kit version script left its text. The test also runs in archives without .git.
+        # SHA-256 of the literal work files at be668c77a; the README's is from after its rule numbers became section names. The test also runs in archives without .git.
         baseline = {
             ".zshenv": "9d937ce45b18f618172d9ff5d24eeefae96ecb1f736d13ca963c701a2a41b1d4",
             ".zprofile": "50402468bbb5000b0bed90aee00cc888f1852eaf128ffc6cbe1e16d7ad1eedd8",
-            ".local/share/agent-harness/README.md": "df54927ffa4692c2a217e3c8c65f98182b050ba567cd38b35794881ad67cb4bc",
+            ".local/share/agent-harness/README.md": "8b87a0c1ff9b023b1e3347ed4f141b9935564a8b5d76c045ab47a9be9ceaca13",
         }
         work = source_tree.ScratchChezmoi("axon-work-computer")
         for target, expected in baseline.items():
@@ -105,13 +102,16 @@ class ProfileGate(unittest.TestCase):
                                         work.home / ".config/mise/config.toml", check=True).stdout
                     self.assertEqual(rendered, expected)
 
-    def test_the_work_profile_has_no_kit_so_it_keeps_the_shared_rust_pin_and_gets_no_mise_file(self):
+    def test_the_work_profile_has_no_kit_so_it_keeps_the_shared_rust_pin(self):
         """The work profile has no kit: the new tool is installed on the personal profile only, so work keeps the Rust `lean-change` and the shared pin."""
-        files = managed("axon-work-computer", "".join("  %s: %s\n" % kv for kv in WORK_DATA.items()))
-        self.assertNotIn(MISE_OFF, files)
         pins = (REPO / "dot_config/mise/config.toml").read_text()
         self.assertIn('lean-change = "github:cartwmic/loop-engine"', pins)
         self.assertNotIn("disable_tools", pins)   # the shared config is not where lean-change is switched off
+
+    def test_the_loop_engine_importer_is_on_the_work_computer_only(self):
+        importer = ".local/user_scripts/import_release_skills.py"
+        self.assertNotIn(importer, managed("personal"))
+        self.assertIn(importer, managed("axon-work-computer", "".join("  %s: %s\n" % kv for kv in WORK_DATA.items())))
 
     def test_the_retirement_script_runs_on_personal_and_not_on_the_work_profile(self):
         script = "64_retire_rust_lean_change_skill.sh"

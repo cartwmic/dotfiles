@@ -1,4 +1,4 @@
-"""Black-box test for dot_local/bin/executable_pr-open: the one command that checks a PR description and opens (or edits) the PR.
+"""Black-box test for dot_local/bin/executable_pr-open.tmpl: the one command that checks a PR description and opens (or edits) the PR.
 
 Nothing reaches GitHub. The repo is a scratch git repository with a bare local `origin`. `gh`, `pr-body-check` and `pr-record` are stand-ins on PATH that
 write their arguments to a log; the fake check refuses a body that holds the word REFUSEME and says so on stdout, as the real one does.
@@ -17,11 +17,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/support"))
+import bin_render  # noqa: E402
 import gitcopy  # noqa: E402
 import old_suite  # noqa: E402
 import public_text_table  # noqa: E402
-SCRIPT = ROOT / "dot_local/bin/executable_pr-open"
-LIMITS_CHECK = ROOT / "dot_local/share/agent-harness/bin/executable_known-limits-check"  # the real check, not a stand-in
+SCRIPT, WORK_SCRIPT = (bin_render.script("pr-open", profile) for profile in (bin_render.PERSONAL, bin_render.WORK))
+LIMITS_CHECK = bin_render.script("known-limits-check", bin_render.WORK, bin_render.HARNESS_BIN)  # the real check, not a stand-in
 
 FAKE_GH = r'''#!/bin/sh
 printf 'gh' >> "$FAKE_LOG"; for a in "$@"; do printf ' [%s]' "$a" >> "$FAKE_LOG"; done; printf '\n' >> "$FAKE_LOG"
@@ -67,7 +68,12 @@ echo "${FAKE_RECORD_DIR:-/records}/$2.md"
 '''
 
 
-class PrOpen(unittest.TestCase):
+LABELLED = "What changed.\n\nLimits: the font has no emoji.\n\nProven: ran it.\n"  # the past mistake: a limit outside "## Known limits"
+PERMANENT = "What changed.\n\n## Known limits\n- The font has no emoji, accepted as permanent.\n\n## Proven\nran it.\n"
+
+
+class Base(unittest.TestCase):
+    SCRIPT = SCRIPT
     _seed_tmp = None
     _seed_origin = None
     _seed_repo = None
@@ -140,10 +146,10 @@ class PrOpen(unittest.TestCase):
 
     def run_open(self, *args, stdin=None, extra_env=None):
         env = {"PATH": "%s:%s" % (self.bin, os.environ["PATH"]), "HOME": str(self.dir), "FAKE_LOG": str(self.log), "FAKE_POSTED": str(self.posted),
-               "KNOWN_LIMITS_CHECK": str(LIMITS_CHECK)}
+               **({"KNOWN_LIMITS_CHECK": str(LIMITS_CHECK)} if self.SCRIPT is WORK_SCRIPT else {})}  # on the personal profile there is none
         env.setdefault("FAKE_SRC_DIR", str(self.dir / "srcs"))
         env.update(extra_env or {})
-        return subprocess.run(["sh", str(SCRIPT), *args], cwd=self.repo, env=env, input=stdin, capture_output=True, text=True, timeout=60)
+        return subprocess.run(["sh", str(self.SCRIPT), *args], cwd=self.repo, env=env, input=stdin, capture_output=True, text=True, timeout=60)
 
     def calls(self):
         return self.log.read_text().splitlines() if self.log.exists() else []
@@ -154,6 +160,8 @@ class PrOpen(unittest.TestCase):
     def remote_branches(self):
         return self.git(self.origin, "branch", "--list").split()
 
+
+class PrOpen(Base):
     def test_create_from_another_repos_checkout_is_refused_before_anything_is_checked_or_pushed(self):
         """homelab#676: pr-open ran from the coordinator checkout with --repo for homelab pushed the branch to the coordinator."""
         result = self.run_open("--title", "T", "--body-file", str(self.body), "--repo", "cartwmic/other")
@@ -186,11 +194,11 @@ class PrOpen(unittest.TestCase):
         log = self.dir / "ptc.log"
         return log.read_text().splitlines() if log.exists() else []
 
-    def test_create_reads_the_title_the_rendered_body_and_the_branch_commits_before_pushing(self):
+    def test_create_reads_the_title_the_body_and_the_branch_commits_before_pushing(self):
         result = self.run_open("--title", "A title", "--body-file", str(self.body), extra_env={"FAKE_PTC_LOG": str(self.dir / "ptc.log")})
         self.assertEqual(result.returncode, 0, result.stderr)
         (call,) = self.ptc_calls()
-        self.assertRegex(call, r"^public-text-check \[--repo\] \[cartwmic/scratch\] \[--caller\] \[pr-open\] \[--title\] \[A title\] \[--file\] \[body=[^\]]*pr-open-rendered[^\]]*\] \[--commits\] \[origin/main\.\.HEAD\]$")
+        self.assertRegex(call, r"^public-text-check \[--repo\] \[cartwmic/scratch\] \[--caller\] \[pr-open\] \[--title\] \[A title\] \[--file\] \[body=[^\]]*pr-open-body[^\]]*\] \[--commits\] \[origin/main\.\.HEAD\]$")
 
     def test_create_with_private_text_in_the_title_or_the_description_pushes_and_creates_nothing(self):
         for title, text in (("PRIVATEME title", "clean\n"), ("T", "PRIVATEME in the body\n")):
@@ -247,11 +255,10 @@ class PrOpen(unittest.TestCase):
         result = self.run_open("--title", "A title", "--body-file", str(self.body))
         self.assertEqual(result.returncode, 0, result.stderr)
         lines = result.stdout.splitlines()
-        self.assertTrue(lines[0].startswith("known-limits:"))  # the limits check runs first
-        self.assertTrue(lines[1].startswith("pr-body-check: OK"))  # then the body check's own pass line
-        self.assertEqual(lines[2], "https://github.com/cartwmic/scratch/pull/42")
-        self.assertIn("/records/cartwmic/scratch#42.md", lines[3])  # where the agent record goes
-        self.assertIn("pr-body-check cartwmic/scratch 42 --skip-intent-review", lines[4])  # the form that reads the record; the --body-file form does not
+        self.assertTrue(lines[0].startswith("pr-body-check: OK"))  # the body check's own pass line
+        self.assertEqual(lines[1], "https://github.com/cartwmic/scratch/pull/42")
+        self.assertIn("/records/cartwmic/scratch#42.md", lines[2])  # where the agent record goes
+        self.assertIn("pr-body-check cartwmic/scratch 42 --skip-intent-review", lines[3])  # the form that reads the record; the --body-file form does not
         self.assertIn("feature", self.remote_branches())
         calls = self.calls()
         self.assertTrue(calls[0].startswith("pr-body-check [--repo] [cartwmic/scratch] [--body-file] ["), calls)  # the repository is always passed: with none the check treats the target as public
@@ -262,17 +269,14 @@ class PrOpen(unittest.TestCase):
         self.assertNotIn("--draft", create)
         self.assertEqual(self.posted.read_text(), self.body.read_text())
 
-    def test_the_check_reads_a_private_copy_and_the_post_is_the_file_the_check_expanded_it_into(self):
+    def test_the_check_reads_a_private_copy_and_the_post_is_that_copy(self):
         self.run_open("--title", "T", "--body-file", str(self.body))
         calls = self.calls()
         checked = calls[0].split("[--body-file] [")[1].split("]")[0]
-        expanded = calls[0].split("[--claims-out] [")[1].split("]")[0]
         posted = calls[1].split("[--body-file] [")[1].split("]")[0]
-        self.assertEqual(expanded, posted)  # what gh posts is what the check wrote, never the source
+        self.assertEqual(checked, posted)
         self.assertNotEqual(checked, str(self.body))
-        self.assertNotEqual(checked, posted)
-        self.assertFalse(Path(checked).exists())  # both removed when the command ends
-        self.assertFalse(Path(posted).exists())
+        self.assertFalse(Path(checked).exists())  # removed when the command ends
 
     def test_draft_is_passed_through(self):
         self.assertEqual(self.run_open("--title", "T", "--body-file", str(self.body), "--draft").returncode, 0)
@@ -409,79 +413,136 @@ class PrOpen(unittest.TestCase):
     def test_edit_works_outside_a_git_repo_with_repo_named(self):
         elsewhere = self.dir / "elsewhere"
         elsewhere.mkdir()
-        env = {"PATH": "%s:%s" % (self.bin, os.environ["PATH"]), "HOME": str(self.dir), "FAKE_LOG": str(self.log), "FAKE_POSTED": str(self.posted),
-               "KNOWN_LIMITS_CHECK": str(LIMITS_CHECK)}
+        env = {"PATH": "%s:%s" % (self.bin, os.environ["PATH"]), "HOME": str(self.dir), "FAKE_LOG": str(self.log), "FAKE_POSTED": str(self.posted)}
         result = subprocess.run(["sh", str(SCRIPT), "--edit", "7", "--repo", "cartwmic/other", "--body-file", str(self.body)],
                                 cwd=elsewhere, env=env, capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("repos/cartwmic/other/pulls/7", self.patches()[0])
 
-    # -- known-limits-check runs on the body at create and at edit, before anything else ------------------------------------------------
+    # -- the approved request: its Plane item and repository are filled in from it ---------------------------------------------------------
 
-    LABELLED = "What changed.\n\nLimits: the font has no emoji.\n\nProven: ran it.\n"  # the past mistake: a limit outside "## Known limits"
-    PERMANENT = "What changed.\n\n## Known limits\n- The font has no emoji, accepted as permanent.\n\n## Proven\nran it.\n"
+    def approve(self, repo="cartwmic/scratch"):
+        """Stores a request as `change` does. Returns its `Intent:` line."""
+        digest = "ab" * 32
+        folder = self.dir / ".local/state/coordinator/intents"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / (digest + ".json")).write_text(json.dumps({"repo": repo, "source": "the owner's own words", "plane": "Plane: AGENT-7", "sha256": digest}, indent=2))
+        return "Intent: %s\n" % digest
 
-    def test_a_limit_outside_the_section_is_refused_on_create_before_anything_runs(self):
-        self.body.write_text(self.LABELLED)
+    def test_the_plane_line_and_the_repository_come_from_the_approved_request(self):
+        intent = self.approve()
+        elsewhere = self.dir / "elsewhere"
+        elsewhere.mkdir()
+        for name, typed in (("no Plane line", ""), ("an empty one", "Plane:\n"), ("another item", "Plane: AGENT-8\n"), ("another spelling", "PLANE: TBD\n"), ("the right one", "Plane: AGENT-7\n")):
+            for mode, args in (("create", ("--title", "T")), ("edit", ("--edit", "7"))):
+                with self.subTest(name, mode=mode):
+                    result = self.run_open(*args, "--body-file", "-", stdin="What changed.\n\n" + typed + "Builder: m\n" + intent)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(self.posted.read_text(), "What changed.\n\nBuilder: m\nPlane: AGENT-7\n" + intent)
+                    self.assertIn("repo cartwmic/scratch: taken from the approved request", result.stderr)
+        self.body.write_text(intent)
+        env = {"PATH": "%s:%s" % (self.bin, os.environ["PATH"]), "HOME": str(self.dir), "FAKE_LOG": str(self.log), "FAKE_POSTED": str(self.posted)}
+        result = subprocess.run(["sh", str(SCRIPT), "--edit", "7", "--body-file", str(self.body)], cwd=elsewhere, env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("repos/cartwmic/scratch/pulls/7", self.patches()[-1])
+
+    def test_a_request_of_another_repository_never_changes_a_pull_request_of_this_one(self):
+        self.body.write_text(self.approve("cartwmic/other"))
         result = self.run_open("--title", "T", "--body-file", str(self.body))
-        self.assertEqual(result.returncode, 1)
-        self.assertIn('"Limits" written as a label', result.stderr)  # the check's own line says which line to fix
-        last = result.stderr.strip().splitlines()[-1]
-        self.assertIn("[pr-open] ERROR", last)
-        self.assertIn("'## Known limits'", last)
-        self.assertIn("nothing was created", last)
-        self.assertEqual(self.calls(), [])  # not even pr-body-check ran
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("this directory's origin is cartwmic/scratch, not cartwmic/other", result.stderr)
+        for args, given in (((), "this directory's origin is cartwmic/scratch"), (("--repo", "cartwmic/scratch"), "--repo is cartwmic/scratch")):
+            with self.subTest(args):
+                result = self.run_open("--edit", "7", "--body-file", str(self.body), *args)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("the approved request in the Intent line is for cartwmic/other, but " + given, result.stderr)
+        self.assertEqual(self.patches(), [])
+        self.assertEqual(self.run_open("--edit", "7", "--body-file", str(self.body), "--repo", "Cartwmic/Other").returncode, 0)
+        self.assertIn("/pulls/7", self.patches()[-1])
+
+    def test_a_body_without_a_request_this_machine_knows_is_posted_as_typed(self):
+        self.approve()
+        for text in ("Plane: AGENT-8\nIntent: %s\n" % ("cd" * 32), "Plane: AGENT-8\nIntent: make it simple\n", "What changed.\n"):
+            with self.subTest(text):
+                self.body.write_text(text)
+                self.assertEqual(self.run_open("--title", "T", "--body-file", str(self.body)).returncode, 0)
+                self.assertEqual(self.posted.read_text(), text)
+
+    # -- the known limits: two fields, and pr-open writes the section -----------------------------------------------------------------------
+
+    def limited(self, *args, mode="create"):
+        head = ("--title", "T") if mode == "create" else ("--edit", "7")
+        return self.run_open(*head, "--body-file", str(self.body), *args)
+
+    def test_each_limit_and_what_comes_next_is_written_into_the_section_on_create_and_on_edit(self):
+        section = "\n## Known limits\n\n- Limit: The font has no emoji.\n  Next: whatever, maybe never\n- Limit: It is slow (see Known limits).\n  Next: nothing\n"
+        for mode in ("create", "edit"):
+            with self.subTest(mode):
+                result = self.limited("--limit", "The font has no emoji.", "--next", "whatever, maybe never", "--limit=It is slow\n(see Known limits).", "--next=nothing", mode=mode)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.posted.read_text(), self.body.read_text() + section)
+        self.assertTrue(self.calls()[0].startswith("pr-body-check"))
+
+    def test_an_empty_or_missing_field_is_refused_by_name_before_anything_runs(self):
+        cases = ((("--limit", "No emoji.", "--next", ""), "what comes next (--next) is empty"), (("--limit", "No emoji.", "--next", " \n"), "what comes next (--next) is empty"),
+                 (("--limit", "No emoji.", "--next"), "what comes next (--next) is empty"), (("--limit", "No emoji."), "what comes next (--next) is missing after a --limit"),
+                 (("--limit", "No emoji.", "--limit", "Slow.", "--next", "x"), "what comes next (--next) is missing after a --limit"),
+                 (("--limit=", "--next", "x"), "the limit (--limit) is empty"), (("--limit", "--next", "No emoji."), "the limit (--limit) is empty"),
+                 (("--limit", "x", "--next", "--title", "No emoji."), "what comes next (--next) is empty"), (("--limit", "x", "--next", "--title=No emoji."), "what comes next (--next) is empty"),
+                 (("--limit", "x", "--next", "--draft"), "what comes next (--next) is empty"), (("--next", "x"), "the limit (--limit) is missing before a --next"))
+        for mode in ("create", "edit"):
+            for args, sentence in cases:
+                with self.subTest(mode, args=args):
+                    result = self.limited(*args, mode=mode)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn("[pr-open] ERROR: " + sentence, result.stderr.strip().splitlines()[-1])
+                    self.assertEqual((self.run_rows()[-1]["outcome"], sentence in self.run_rows()[-1]["reason"]), ("refused", True))
+                    self.assertNotIn("emoji", result.stderr + self.run_rows()[-1]["reason"], "nobody has checked the words yet, and the log keeps them")
+        self.assertEqual(self.calls(), [])
         self.assertNotIn("feature", self.remote_branches())
 
-    def test_a_limit_outside_the_section_is_refused_on_edit_before_the_pr_is_read(self):
-        self.body.write_text(self.LABELLED)
-        result = self.run_open("--edit", "7", "--body-file", str(self.body))
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("nothing was changed", result.stderr)
-        self.assertEqual(self.calls(), [])  # no pr-body-check, no state read, no PATCH
+    def test_text_written_by_hand_is_posted_as_it_is_whatever_it_says(self):
+        for body in (LABELLED, PERMANENT, "What.\n\n## Known limits\n- A gap (decision #4), later.\n"):
+            for mode in ("create", "edit"):
+                with self.subTest(body, mode=mode):
+                    self.body.write_text(body)
+                    result = self.limited(mode=mode)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(self.posted.read_text(), body)
 
-    def test_the_phrase_outside_the_section_is_refused(self):
-        self.body.write_text("What changed.\n\nZero change on the runner (see Known limits).\n\n## Known limits\nNone\n")
-        result = self.run_open("--title", "T", "--body-file", str(self.body))
-        self.assertEqual(result.returncode, 1)
-        self.assertIn('"known limit" appears outside', result.stderr)
+    def test_a_text_that_starts_with_a_flag_goes_through_after_an_equals_sign(self):
+        self.assertEqual(self.limited("--limit", "--slow is not there.", "--next=--limit=50 until fixed").returncode, 0)
+        self.assertIn("- Limit: --slow is not there.\n  Next: --limit=50 until fixed\n", self.posted.read_text())
 
-    def test_a_decision_id_in_a_limit_is_refused(self):
-        self.body.write_text("What.\n\n## Known limits\n- A gap, accepted as permanent (decision #4).\n")
-        result = self.run_open("--title", "T", "--body-file", str(self.body))
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("Permanent limits: #ID", result.stderr)
+    def test_a_pair_joins_the_section_the_body_has(self):
+        self.body.write_text("What.\n\n## Known limits\n\n- An old one.\n\n## Proven\nran it.")
+        self.assertEqual(self.limited("--limit", "New.", "--next", "Later.").returncode, 0)
+        self.assertEqual(self.posted.read_text(), "What.\n\n## Known limits\n\n- Limit: New.\n  Next: Later.\n\n- An old one.\n\n## Proven\nran it.\n")
 
-    def test_a_permanent_limit_opens_the_pr_with_the_record_pending(self):
-        self.body.write_text(self.PERMANENT)
-        result = self.run_open("--title", "T", "--body-file", str(self.body))
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("record not checked (pending)", result.stdout)
-        self.assertEqual(self.posted.read_text(), self.PERMANENT)
-
-    def test_a_body_with_no_limits_section_passes_the_check(self):
-        result = self.run_open("--title", "T", "--body-file", str(self.body))
-        self.assertEqual(result.returncode, 0, result.stderr)
-
-    # -- the claims form (coordinator rule proof-rendered): the body file is a source with claim tokens; the posted body is its expansion ----
-
-    SOURCE = "What changed.\n\n## Proven\n\n- {{claim:0123456789abcdef}}\n"
+    # -- the body is posted as written, and a copy is kept beside the PR's agent record for disposition-check --------------------------------
 
     def src_file(self, number):
         return self.dir / "srcs" / "cartwmic" / ("scratch#%s.src.md" % number)
 
-    def test_create_posts_the_expansion_and_keeps_the_source_beside_the_record(self):
-        self.body.write_text(self.SOURCE)
-        result = self.run_open("--title", "T", "--body-file", str(self.body))
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("[--claims-out]", self.calls()[0])
-        self.assertEqual(self.posted.read_text(), "What changed.\n\n## Proven\n\n- EXPANDED\n")  # no token reaches GitHub
-        self.assertEqual(self.src_file(42).read_text(), self.SOURCE)  # the source, once the PR has a number
+    def test_the_body_is_posted_as_written_and_a_copy_is_kept_beside_the_record(self):
+        text = "What changed.\n\n## Proven\n\n{{claim:0123456789abcdef}} is plain text here.\n"
+        self.body.write_text(text)
+        self.assertEqual(self.run_open("--title", "T", "--body-file", str(self.body)).returncode, 0)
+        self.assertEqual((self.posted.read_text(), self.src_file(42).read_text()), (text, text))
+        self.body.write_text(text + "More.\n")
+        self.assertEqual(self.run_open("--edit", "42", "--body-file", str(self.body)).returncode, 0)
+        self.assertEqual((self.posted.read_text(), self.src_file(42).read_text()), (text + "More.\n", text + "More.\n"))
+        self.assertNotIn("--claims-out", self.log.read_text())
+        self.assertNotIn("[--head]", [c for c in self.calls() if c.startswith("pr-body-check")][1])
 
-    def test_a_refused_create_writes_no_source(self):
-        self.body.write_text("REFUSEME {{claim:0123456789abcdef}}\n")
-        self.assertEqual(self.run_open("--title", "T", "--body-file", str(self.body)).returncode, 1)
+    def test_an_edit_of_a_pr_with_no_copy_makes_none_and_a_refused_one_leaves_it_alone(self):
+        self.assertEqual(self.run_open("--edit", "7", "--body-file", str(self.body)).returncode, 0)
         self.assertFalse((self.dir / "srcs").exists())
+        self.src_file(7).parent.mkdir(parents=True)
+        self.src_file(7).write_text("the earlier source\n")
+        self.body.write_text("REFUSEME\n")
+        self.assertEqual(self.run_open("--edit", "7", "--body-file", str(self.body)).returncode, 1)
+        self.assertEqual(self.src_file(7).read_text(), "the earlier source\n")
 
     def test_a_source_that_cannot_be_written_after_the_pr_is_opened_is_a_failure_that_says_so(self):
         (self.dir / "blocker").write_text("a file where the folder should be\n")
@@ -493,8 +554,7 @@ class PrOpen(unittest.TestCase):
         self.assertTrue([c for c in self.calls() if "[pr] [create]" in c])  # the PR does exist
 
     def test_a_create_with_no_pr_record_or_no_source_path_keeps_the_pr_and_says_no_source_was_kept(self):
-        """Personal no longer needs the legacy coordinator checkout, so pr-record may be absent or name no source path: the PR is open, its URL is printed, the run exits 0."""
-        self.body.write_text(self.SOURCE)
+        """pr-record may be absent or name no path: the PR is open, its URL is printed, the run exits 0."""
         stubs = {"pr-record absent": None, "src-path exits non-zero": "#!/bin/sh\n[ \"$1\" != src-path ] || exit 3\necho /records/$2.md\n",
                  "src-path prints nothing": "#!/bin/sh\n[ \"$1\" != src-path ] || exit 0\necho /records/$2.md\n"}
         for label, text in stubs.items():
@@ -510,150 +570,14 @@ class PrOpen(unittest.TestCase):
                 self.assertIn("/pull/42", result.stdout)
                 self.assertIn("no description source was kept", result.stderr)
                 self.assertTrue([c for c in self.calls() if "[pr] [create]" in c])
-                self.assertEqual(self.posted.read_text(), "What changed.\n\n## Proven\n\n- EXPANDED\n")
+                self.assertEqual(self.posted.read_text(), self.body.read_text())
                 self.assertFalse((self.dir / "srcs").exists())
 
-    def test_on_the_personal_profile_the_real_pr_record_keeps_the_source_and_a_later_edit_takes_the_claims_form(self):
-        """pr-record now answers `path` and `src-path` on personal with no coordinator checkout, so create keeps body.src.md and the edit that follows
-        takes the claims form (the source exists). The real pr-record runs here, not the stand-in."""
-        real = ROOT / "dot_local/bin/executable_pr-record"
-        (self.bin / "pr-record").write_text('#!/bin/sh\nexec sh %s "$@"\n' % real)
-        (self.bin / "pr-record").chmod(0o755)
-        (self.bin / "agent-refuse").symlink_to(ROOT / "dot_local/bin/executable_agent-refuse")
-        hooks = self.dir / ".local/share/agent-harness/hooks"
-        hooks.mkdir(parents=True)
-        (hooks / "profile").write_text("personal\n")
-        traces = self.dir / "traces"
-        env = {"AGENT_TRACES_DIR": str(traces) + "/", "AGENT_HARNESS_GUARD_LOG": str(self.dir / "guard.jsonl")}
-        self.body.write_text(self.SOURCE)
-        created = self.run_open("--title", "T", "--body-file", str(self.body), extra_env=env)
-        self.assertEqual(created.returncode, 0, created.stderr)
-        source = traces / "emitted/review/scratch#42/body.src.md"
-        self.assertEqual(source.read_text(), self.SOURCE)
-        self.assertNotIn("no description source was kept", created.stderr)
-        self.log.unlink()
-        edited = self.run_open("--edit", "42", "--body-file", str(self.body),
-                               extra_env=dict(env, FAKE_PR_INFO="open false cafef00dcafef00dcafef00dcafef00dcafef00d"))
-        self.assertEqual(edited.returncode, 0, edited.stderr)
-        check = [c for c in self.calls() if c.startswith("pr-body-check")][0]
-        self.assertIn("[--claims-out]", check)
-        self.assertIn("[--head] [cafef00dcafef00dcafef00dcafef00dcafef00d]", check)
-
-    def test_edit_of_a_pr_that_has_a_source_uses_the_claims_form_at_the_prs_head(self):
-        self.src_file(7).parent.mkdir(parents=True)
-        self.src_file(7).write_text("the earlier source\n")
-        self.body.write_text(self.SOURCE)
-        result = self.run_open("--edit", "7", "--body-file", str(self.body), extra_env={"FAKE_PR_INFO": "open false cafef00dcafef00dcafef00dcafef00dcafef00d"})
-        self.assertEqual(result.returncode, 0, result.stderr)
-        check = [c for c in self.calls() if c.startswith("pr-body-check")][0]
-        self.assertIn("[--claims-out]", check)
-        self.assertIn("[--head] [cafef00dcafef00dcafef00dcafef00dcafef00d]", check)  # the claims are held to the PR's head, not this directory's
-        self.assertEqual(self.posted.read_text(), "What changed.\n\n## Proven\n\n- EXPANDED\n")
-        self.assertEqual(self.src_file(7).read_text(), self.SOURCE)  # replaced
-
-    def test_edit_that_brings_a_claim_token_opts_a_pr_with_no_source_into_the_claims_form(self):
-        self.body.write_text(self.SOURCE)
-        result = self.run_open("--edit", "7", "--body-file", str(self.body), extra_env={"FAKE_PR_INFO": "open false cafef00dcafef00dcafef00dcafef00dcafef00d"})
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.src_file(7).read_text(), self.SOURCE)
-
-    def test_edit_of_a_pr_with_no_source_and_no_token_is_the_plain_check_and_writes_no_source(self):
-        """The cut-over: a PR opened before the claims form is not held to it by an edit."""
-        result = self.run_open("--edit", "7", "--body-file", str(self.body))
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertNotIn("--claims-out", self.calls()[0])
-        self.assertNotIn("[--head]", self.calls()[0])
-        self.assertEqual(self.posted.read_text(), self.body.read_text())
-        self.assertFalse((self.dir / "srcs").exists())
-
-    def test_claims_edit_of_a_merged_pr_is_refused_before_the_check_and_not_patched(self):
-        self.body.write_text(self.SOURCE)
-        result = self.run_open("--edit", "7", "--body-file", str(self.body), extra_env={"FAKE_PR_INFO": "closed true cafef00dcafef00dcafef00dcafef00dcafef00d"})
-        self.assertEqual(result.returncode, 2)
-        self.assertIn("cartwmic/scratch#7 is merged", result.stderr)
-        self.assertEqual(self.patches(), [])
-        self.assertFalse([c for c in self.calls() if c.startswith("pr-body-check")])
-
-    def test_claims_edit_that_cannot_read_the_head_is_a_failure(self):
-        self.body.write_text(self.SOURCE)
-        result = self.run_open("--edit", "7", "--body-file", str(self.body))  # the fake state is "open false": no head
-        self.assertEqual(result.returncode, 2)
-        self.assertIn("could not read the head commit of cartwmic/scratch#7", result.stderr)
-        self.assertEqual(self.patches(), [])
-
-    def test_a_refused_claims_edit_is_not_patched_and_leaves_the_source_alone(self):
-        self.src_file(7).parent.mkdir(parents=True)
-        self.src_file(7).write_text("the earlier source\n")
-        self.body.write_text("REFUSEME {{claim:0123456789abcdef}}\n")
-        result = self.run_open("--edit", "7", "--body-file", str(self.body), extra_env={"FAKE_PR_INFO": "open false cafef00dcafef00dcafef00dcafef00dcafef00d"})
-        self.assertEqual(result.returncode, 1)
-        self.assertEqual(self.patches(), [])
-        self.assertEqual(self.src_file(7).read_text(), "the earlier source\n")
-
-    def record_dir(self, text):
-        records = self.dir / "records"
-        records.mkdir(exist_ok=True)
-        if text is not None:
-            (records / "cartwmic" ).mkdir(exist_ok=True)
-            (records / "cartwmic/scratch#7.md").write_text(text)
-        return {"FAKE_RECORD_DIR": str(records)}
-
-    def test_edit_reads_the_record_when_it_exists(self):
-        self.body.write_text(self.PERMANENT)
-        env = self.record_dir("Permanent limits: #5989\nDecisions: #5989\n")
-        result = self.run_open("--edit", "7", "--body-file", str(self.body), extra_env=env)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("backed by the record", result.stdout)
-        self.assertEqual(len(self.patches()), 1)
-
-    def test_edit_refuses_a_record_that_lacks_the_permanent_line(self):
-        self.body.write_text(self.PERMANENT)
-        env = self.record_dir("Decisions: #5989\n")
-        result = self.run_open("--edit", "7", "--body-file", str(self.body), extra_env=env)
-        self.assertEqual(result.returncode, 1)
-        self.assertIn('no "Permanent limits: #ID" line', result.stderr)
-        self.assertEqual(self.patches(), [])
-
-    def test_edit_with_no_record_file_yet_passes_with_it_pending(self):
-        self.body.write_text(self.PERMANENT)
-        env = self.record_dir(None)
-        result = self.run_open("--edit", "7", "--body-file", str(self.body), extra_env=env)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("record not checked (pending)", result.stdout)
-
-    def limits_log(self):
-        log = self.dir / ".local/state/known-limits-check/log.jsonl"  # the check's own log; HOME is the scratch directory
-        return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
-
-    def test_a_refusal_log_line_says_why_and_on_create_which_branch(self):
-        self.body.write_text(self.LABELLED)
-        self.run_open("--title", "T", "--body-file", str(self.body))
-        (record,) = self.limits_log()
-        self.assertEqual(record["outcome"], "refused")
-        self.assertEqual(record["context"], {"caller": "pr-open", "mode": "create", "repo": "cartwmic/scratch", "head": "feature"})
-        (problem,) = record["problems"]
-        self.assertEqual((problem["rule"], problem["line"]), ("label", 3))
-        self.assertIn('"Limits" written as a label', problem["message"])
-
-    def test_an_edit_log_line_carries_the_pr_and_the_record_mode(self):
-        self.body.write_text(self.LABELLED)
-        self.run_open("--edit", "7", "--body-file", str(self.body))
-        self.body.write_text(self.PERMANENT)
-        self.run_open("--edit", "7", "--body-file", str(self.body))
-        refused, ok = self.limits_log()
-        self.assertEqual((refused["outcome"], refused["context"]["pr"], refused["context"]["mode"], "head" in refused["context"]), ("refused", "7", "edit", False))
-        self.assertEqual((ok["outcome"], ok["record"], ok["permanent"], ok["problems"]), ("ok", "pending", 1, []))
 
     def test_an_unwritable_log_never_changes_the_outcome(self):
         (self.dir / ".local").write_text("a file where the state directory would be\n")
         result = self.run_open("--title", "T", "--body-file", str(self.body))
         self.assertEqual(result.returncode, 0, result.stderr)
-
-    def test_a_missing_known_limits_check_is_a_could_not_run_error(self):
-        result = self.run_open("--title", "T", "--body-file", str(self.body), extra_env={"KNOWN_LIMITS_CHECK": str(self.dir / "absent")})
-        self.assertEqual(result.returncode, 2)
-        self.assertIn("known-limits-check is not at", result.stderr)
-        self.assertEqual(self.calls(), [])
 
     # -- pr-open's own run log: one line per run, written from the EXIT trap, whatever way the run ends ---------------------------------
 
@@ -725,12 +649,192 @@ class PrOpen(unittest.TestCase):
         self.assertEqual(text.count("\ntrap finish EXIT\n"), 1)
         mutant = self.dir / "pr-open-no-trap"
         mutant.write_text(text.replace("\ntrap finish EXIT\n", "\n"))
-        env = {"PATH": "%s:%s" % (self.bin, os.environ["PATH"]), "HOME": str(self.dir), "FAKE_LOG": str(self.log), "FAKE_POSTED": str(self.posted),
-               "KNOWN_LIMITS_CHECK": str(LIMITS_CHECK)}
+        env = {"PATH": "%s:%s" % (self.bin, os.environ["PATH"]), "HOME": str(self.dir), "FAKE_LOG": str(self.log), "FAKE_POSTED": str(self.posted)}
         result = subprocess.run(["sh", str(mutant), "--title", "T", "--body-file", str(self.body), "--repo", "cartwmic/other"],
                                 cwd=self.repo, env=env, capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 2)
         self.assertEqual(self.run_rows(), [])
+
+
+class ClaimsOnTheWorkComputer(Base):
+    """There the body file is a source with claim tokens (coordinator rule proof-rendered), and the posted body is its expansion."""
+    SCRIPT = WORK_SCRIPT
+
+    SOURCE = "What changed.\n\n## Proven\n\n- {{claim:0123456789abcdef}}\n"
+
+    def src_file(self, number):
+        return self.dir / "srcs" / "cartwmic" / ("scratch#%s.src.md" % number)
+
+    def test_create_posts_the_expansion_and_keeps_the_source_beside_the_record(self):
+        self.body.write_text(self.SOURCE)
+        result = self.run_open("--title", "T", "--body-file", str(self.body))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("[--claims-out]", self.calls()[0])
+        self.assertEqual(self.posted.read_text(), "What changed.\n\n## Proven\n\n- EXPANDED\n")  # no token reaches GitHub
+        self.assertEqual(self.src_file(42).read_text(), self.SOURCE)  # the source, once the PR has a number
+
+    def test_a_refused_create_writes_no_source(self):
+        self.body.write_text("REFUSEME {{claim:0123456789abcdef}}\n")
+        self.assertEqual(self.run_open("--title", "T", "--body-file", str(self.body)).returncode, 1)
+        self.assertFalse((self.dir / "srcs").exists())
+
+    def test_edit_of_a_pr_that_has_a_source_uses_the_claims_form_at_the_prs_head(self):
+        self.src_file(7).parent.mkdir(parents=True)
+        self.src_file(7).write_text("the earlier source\n")
+        self.body.write_text(self.SOURCE)
+        result = self.run_open("--edit", "7", "--body-file", str(self.body), extra_env={"FAKE_PR_INFO": "open false cafef00dcafef00dcafef00dcafef00dcafef00d"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        check = [c for c in self.calls() if c.startswith("pr-body-check")][0]
+        self.assertIn("[--claims-out]", check)
+        self.assertIn("[--head] [cafef00dcafef00dcafef00dcafef00dcafef00d]", check)  # the claims are held to the PR's head, not this directory's
+        self.assertEqual(self.posted.read_text(), "What changed.\n\n## Proven\n\n- EXPANDED\n")
+        self.assertEqual(self.src_file(7).read_text(), self.SOURCE)  # replaced
+
+    def test_edit_that_brings_a_claim_token_opts_a_pr_with_no_source_into_the_claims_form(self):
+        self.body.write_text(self.SOURCE)
+        result = self.run_open("--edit", "7", "--body-file", str(self.body), extra_env={"FAKE_PR_INFO": "open false cafef00dcafef00dcafef00dcafef00dcafef00d"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.src_file(7).read_text(), self.SOURCE)
+
+    def test_edit_of_a_pr_with_no_source_and_no_token_is_the_plain_check_and_writes_no_source(self):
+        """The cut-over: a PR opened before the claims form is not held to it by an edit."""
+        result = self.run_open("--edit", "7", "--body-file", str(self.body))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("--claims-out", self.calls()[0])
+        self.assertNotIn("[--head]", self.calls()[0])
+        self.assertEqual(self.posted.read_text(), self.body.read_text())
+        self.assertFalse((self.dir / "srcs").exists())
+
+    def test_claims_edit_of_a_merged_pr_is_refused_before_the_check_and_not_patched(self):
+        self.body.write_text(self.SOURCE)
+        result = self.run_open("--edit", "7", "--body-file", str(self.body), extra_env={"FAKE_PR_INFO": "closed true cafef00dcafef00dcafef00dcafef00dcafef00d"})
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("cartwmic/scratch#7 is merged", result.stderr)
+        self.assertEqual(self.patches(), [])
+        self.assertFalse([c for c in self.calls() if c.startswith("pr-body-check")])
+
+    def test_claims_edit_that_cannot_read_the_head_is_a_failure(self):
+        self.body.write_text(self.SOURCE)
+        result = self.run_open("--edit", "7", "--body-file", str(self.body))  # the fake state is "open false": no head
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("could not read the head commit of cartwmic/scratch#7", result.stderr)
+        self.assertEqual(self.patches(), [])
+
+    def test_a_refused_claims_edit_is_not_patched_and_leaves_the_source_alone(self):
+        self.src_file(7).parent.mkdir(parents=True)
+        self.src_file(7).write_text("the earlier source\n")
+        self.body.write_text("REFUSEME {{claim:0123456789abcdef}}\n")
+        result = self.run_open("--edit", "7", "--body-file", str(self.body), extra_env={"FAKE_PR_INFO": "open false cafef00dcafef00dcafef00dcafef00dcafef00d"})
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(self.patches(), [])
+        self.assertEqual(self.src_file(7).read_text(), "the earlier source\n")
+
+
+class LimitsOnTheWorkComputer(Base):
+    """There known-limits-check still judges the body at create and at edit, before anything else."""
+    SCRIPT = WORK_SCRIPT
+
+    def test_a_limit_outside_the_section_is_refused_on_create_before_anything_runs(self):
+        self.body.write_text(LABELLED)
+        result = self.run_open("--title", "T", "--body-file", str(self.body))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('"Limits" written as a label', result.stderr)  # the check's own line says which line to fix
+        last = result.stderr.strip().splitlines()[-1]
+        self.assertIn("[pr-open] ERROR", last)
+        self.assertIn("'## Known limits'", last)
+        self.assertIn("nothing was created", last)
+        self.assertEqual(self.calls(), [])  # not even pr-body-check ran
+        self.assertNotIn("feature", self.remote_branches())
+
+    def test_a_limit_outside_the_section_is_refused_on_edit_before_the_pr_is_read(self):
+        self.body.write_text(LABELLED)
+        result = self.run_open("--edit", "7", "--body-file", str(self.body))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("nothing was changed", result.stderr)
+        self.assertEqual(self.calls(), [])  # no pr-body-check, no state read, no PATCH
+
+    def test_the_phrase_outside_the_section_is_refused(self):
+        self.body.write_text("What changed.\n\nZero change on the runner (see Known limits).\n\n## Known limits\nNone\n")
+        result = self.run_open("--title", "T", "--body-file", str(self.body))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('"known limit" appears outside', result.stderr)
+
+    def test_a_decision_id_in_a_limit_is_refused(self):
+        self.body.write_text("What.\n\n## Known limits\n- A gap, accepted as permanent (decision #4).\n")
+        result = self.run_open("--title", "T", "--body-file", str(self.body))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Permanent limits: #ID", result.stderr)
+
+    def test_a_permanent_limit_opens_the_pr_with_the_record_pending(self):
+        self.body.write_text(PERMANENT)
+        result = self.run_open("--title", "T", "--body-file", str(self.body))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("record not checked (pending)", result.stdout)
+        self.assertEqual(self.posted.read_text(), PERMANENT)
+
+    def test_a_body_with_no_limits_section_passes_the_check(self):
+        result = self.run_open("--title", "T", "--body-file", str(self.body))
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def record_dir(self, text):
+        records = self.dir / "records"
+        records.mkdir(exist_ok=True)
+        if text is not None:
+            (records / "cartwmic" ).mkdir(exist_ok=True)
+            (records / "cartwmic/scratch#7.md").write_text(text)
+        return {"FAKE_RECORD_DIR": str(records)}
+
+    def test_edit_reads_the_record_when_it_exists(self):
+        self.body.write_text(PERMANENT)
+        env = self.record_dir("Permanent limits: #5989\nDecisions: #5989\n")
+        result = self.run_open("--edit", "7", "--body-file", str(self.body), extra_env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("backed by the record", result.stdout)
+        self.assertEqual(len(self.patches()), 1)
+
+    def test_edit_refuses_a_record_that_lacks_the_permanent_line(self):
+        self.body.write_text(PERMANENT)
+        env = self.record_dir("Decisions: #5989\n")
+        result = self.run_open("--edit", "7", "--body-file", str(self.body), extra_env=env)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('no "Permanent limits: #ID" line', result.stderr)
+        self.assertEqual(self.patches(), [])
+
+    def test_edit_with_no_record_file_yet_passes_with_it_pending(self):
+        self.body.write_text(PERMANENT)
+        env = self.record_dir(None)
+        result = self.run_open("--edit", "7", "--body-file", str(self.body), extra_env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("record not checked (pending)", result.stdout)
+
+    def limits_log(self):
+        log = self.dir / ".local/state/known-limits-check/log.jsonl"  # the check's own log; HOME is the scratch directory
+        return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+    def test_a_refusal_log_line_says_why_and_on_create_which_branch(self):
+        self.body.write_text(LABELLED)
+        self.run_open("--title", "T", "--body-file", str(self.body))
+        (record,) = self.limits_log()
+        self.assertEqual(record["outcome"], "refused")
+        self.assertEqual(record["context"], {"caller": "pr-open", "mode": "create", "repo": "cartwmic/scratch", "head": "feature"})
+        (problem,) = record["problems"]
+        self.assertEqual((problem["rule"], problem["line"]), ("label", 3))
+        self.assertIn('"Limits" written as a label', problem["message"])
+
+    def test_an_edit_log_line_carries_the_pr_and_the_record_mode(self):
+        self.body.write_text(LABELLED)
+        self.run_open("--edit", "7", "--body-file", str(self.body))
+        self.body.write_text(PERMANENT)
+        self.run_open("--edit", "7", "--body-file", str(self.body))
+        refused, ok = self.limits_log()
+        self.assertEqual((refused["outcome"], refused["context"]["pr"], refused["context"]["mode"], "head" in refused["context"]), ("refused", "7", "edit", False))
+        self.assertEqual((ok["outcome"], ok["record"], ok["permanent"], ok["problems"]), ("ok", "pending", 1, []))
+
+    def test_a_missing_known_limits_check_is_a_could_not_run_error(self):
+        result = self.run_open("--title", "T", "--body-file", str(self.body), extra_env={"KNOWN_LIMITS_CHECK": str(self.dir / "absent")})
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("known-limits-check is not at", result.stderr)
+        self.assertEqual(self.calls(), [])
 
 
 if __name__ == "__main__":

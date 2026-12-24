@@ -9,7 +9,7 @@
 // and the watchdog settles it later (watchdog-scan.ts `settleQueuedRelays`).
 //
 // The log rows keep the schema every reader depends on: `utc`, `workflow`, `run`, `stage`, `outcome` (stewards.ts rowTime and the failure scan, test_vouch_workflow.py). The wrapper's own
-// rows use stage "ask-owner" and the outcomes ask-notified, ask-answered, notify-skipped, notify-failed, relay-queued-timeout and run-end-notified.
+// rows use stage "ask-owner" and the outcomes ask-notified, ask-answered, ask-timeout (nobody answered), notify-skipped, notify-failed, relay-queued-timeout and run-end-notified.
 //
 // Written so tests/t3-workflows/ts_loader.js can load it: every export is `export function`, an async export returns a promise from a plain function, and this file imports no other
 // harness file. The things it needs from the workflow (T3, Effect, Schema and an async command runner such as intent-check.ts `runCommand`) are passed to `makeAskOwner`.
@@ -428,8 +428,9 @@ export function lostNotice(res: { detail: string; queued?: QueuedRelay; early?: 
 /**
  * The run-end notice, as a plain promise with no T3 step in it: the body of `notifyRunEnd`'s journaled step, and the one a workflow's `onEnd` calls directly (T3 runs `onEnd` as its own reserved step,
  * outside the run's context, so `T3.step` cannot be called there). Writes the same rows either way (`run-end-notified`, `notify-failed`, `relay-queued-timeout`, `notify-skipped`, with `runOutcome`). Never throws or rejects.
+ * `result.message`: the whole text to send, instead of the standard one with its cut summary.
  */
-export function sendRunEndNotice(run: OwnerRunner, workflow: string, ctx: OwnerCtx, result: { outcome: string; summary?: string; branch?: string; worktreePath?: string }): Promise<{ ok: boolean; route?: "relay" | "direct"; detail?: string }> {
+export function sendRunEndNotice(run: OwnerRunner, workflow: string, ctx: OwnerCtx, result: { outcome: string; summary?: string; branch?: string; worktreePath?: string; message?: string }): Promise<{ ok: boolean; route?: "relay" | "direct"; detail?: string }> {
   return (async () => {
     const row = (outcome: string, extra: Record<string, unknown>) =>
       safeWorkflowRow({ workflow, run: ctx.run, stage: "ask-owner", outcome, ...extra });
@@ -437,7 +438,7 @@ export function sendRunEndNotice(run: OwnerRunner, workflow: string, ctx: OwnerC
       row("notify-skipped", { detail: "no Coordinator thread id", runOutcome: result.outcome });
       return { ok: false, detail: "no Coordinator thread id" };
     }
-    const res = await sendToThread(run, ctx.threadId, runEndNoticeText(workflow, ctx.run, result));
+    const res = await sendToThread(run, ctx.threadId, result.message ?? runEndNoticeText(workflow, ctx.run, result));
     if (res.ok) row("run-end-notified", { runOutcome: result.outcome, threadId: ctx.threadId, threadIdSource: ctx.threadSource, ...retryFields(res), ...res.early });
     else {
       const [outcome, extra] = lostNotice(res);
@@ -467,8 +468,7 @@ export function stripPrivateReasons(text: string): string {
 /**
  * The text of an ask notice: what is asked, the links, which workflow run it belongs to and the choices.
  * An owner gate (mover "owner", or null: no table row or no table, which counts as owner) gets the same content on one line
- * (newlines flattened), then the gate-park command for a recommendation. The Coordinator needs the title (the watchdog's
- * triage summary is the only place it reads what an alert is about). An agent or card mover, and a caller that passes
+ * (newlines flattened), then the gate-park command for a recommendation. An agent or card mover, and a caller that passes
  * no mover (`mover` undefined), keep the multi-line notice.
  */
 export function askNoticeText(workflow: string, run: string, name: string, opts: { title?: string; links?: Array<{ label: string; url: string }>; choices?: unknown; mover?: string | null }): string {
@@ -637,15 +637,16 @@ export function makeAskOwner(T3: any, deps: { Effect: any; Schema: any; runComma
         `log-ask-${name}`,
         { returns: Schema.Struct({ ok: Schema.Boolean }) },
         Effect.gen(function* () {
-          const given = answer && answer._tag === "Some" ? String(answer.value?.choice ?? "") : "timeout";
-          row(ctx, "ask-answered", { ask: name, choice: given, waitMs: Math.max(0, Date.now() - notice.startedAtMs) });
+          const waitMs = Math.max(0, Date.now() - notice.startedAtMs);
+          if (answer && answer._tag === "Some") row(ctx, "ask-answered", { ask: name, choice: String(answer.value?.choice ?? ""), waitMs });
+          else row(ctx, "ask-timeout", { ask: name, waitMs });
           return { ok: true };
         }),
       );
       return answer;
     });
 
-  const notifyRunEnd = (ctx: OwnerCtx, result: { outcome: string; summary?: string; branch?: string; worktreePath?: string }) =>
+  const notifyRunEnd = (ctx: OwnerCtx, result: { outcome: string; summary?: string; branch?: string; worktreePath?: string; message?: string }) =>
     step(
       "notify-run-end",
       { returns: Schema.Struct({ ok: Schema.Boolean }) },

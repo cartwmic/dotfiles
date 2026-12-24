@@ -3,7 +3,7 @@
 # It is enabled, not started: it runs at the next login, after a host restart, which is the only time it has anything to send. Start it by hand to
 # run it now: systemctl --user start run-and-wake-recover (nothing is sent twice).
 # unit: {{ include "dot_config/systemd/user/run-and-wake-recover.service" | sha256sum }}
-# command: {{ include "dot_local/bin/executable_run-and-wake" | sha256sum }}
+# command: {{ include "dot_local/bin/executable_run-and-wake.tmpl" | sha256sum }}
 #
 # Fails (and so fails the apply) when systemd does not end up with the unit enabled: chezmoi records a run_onchange script only when it succeeds,
 # so the next apply tries again. A host with no systemd user manager (a container, WSL without systemd) has nothing to load into: a notice and a clean exit.

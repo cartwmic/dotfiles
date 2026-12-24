@@ -10,6 +10,8 @@ export type Finding = {
   id: string; round: number; reviewer: string; key: string; where: string; breaks: string; serious: boolean;
   // What somebody does in normal use so that it occurs. Findings from before this field, and those the tool adds, have none.
   happens?: string;
+  // The version before the change does just the same. It is reported, but it does not hold this change up.
+  already?: boolean;
 };
 // `skipped` holds the keys it gave no row for, also after it was asked again. With any, it has not finished.
 export type Reviewed = {
@@ -137,7 +139,7 @@ export function addReview(record: ReviewRecord, number: number, result: Reviewed
   const copy = (old: Found, item: Found) => same(old, item) || record.findings.some(named => named.id === item.key && same(old, named));
   const added = found.filter(item => !madeUp(item))
     .map(item => ({ ...item, serious: item.serious !== false || record.findings.some(old => (old.serious || record.marks[old.id]?.card) && copy(old, item)) }))
-    .filter(item => !mine.some(old => same(old, item) && old.serious === item.serious));
+    .filter(item => !mine.some(old => same(old, item) && old.serious === item.serious && !!old.already === !!item.already));
   const next = {
     ...record,
     rounds: record.rounds.with(number - 1, { ...round, reviewers: [...round.reviewers.filter(item => item !== before), entry] }),
@@ -158,7 +160,7 @@ export function addMark(record: ReviewRecord, id: string, mark: Omit<Mark, "roun
   const asked = record.marks[id]?.card;
   if (asked && !mark.card && mark.mark !== "fixed") throw Error("The owner was asked about " + id + ". Mark it fixed, or add --owner to ask again");
   // A follow-up leaves a real risk in place. Declined says the risk is not real, and the owner reads that after the merge.
-  if (finding.serious && !mark.card && mark.mark === "follow-up") {
+  if (finding.serious && !finding.already && !mark.card && mark.mark === "follow-up") {
     throw Error("The reviewer called " + id + " serious. Add --owner to leave it for a follow-up, so the owner sees the risk before the merge");
   }
   return putMark(record, id, mark);
@@ -169,10 +171,10 @@ function putMark(record: ReviewRecord, id: string, mark: Omit<Mark, "round">): R
   return { ...record, marks: { ...record.marks, [id]: { ...mark, card: mark.card || record.marks[id]?.card || "", round: record.rounds.length } } };
 }
 
-// A small finding stops nothing. One the owner was asked about is not small, nor is work that does not fit the request:
-// on personal work review.ts calls that not serious, but no reviewer said so.
-export function needsAnswer({ serious, key }: Finding, mark?: Mark): boolean {
-  return serious || key === "fits" || !!mark?.card;
+// A small finding stops nothing, nor does a fault that was already there. One the owner was asked about does, and so does work
+// that does not fit the request: on personal work review.ts calls that not serious, but no reviewer said so.
+export function needsAnswer({ serious, key, already }: Finding, mark?: Mark): boolean {
+  return (serious && !already) || key === "fits" || !!mark?.card;
 }
 
 // Every reason the review is not complete for this head. What the reviewers thought of the work is not one.
@@ -202,12 +204,38 @@ function ownerQuestion(key: string, decision: string, recommendation: string) {
   return { key, decision: decision.replace(/\s+/g, " "), recommendation, choices: ["approve", "reject"] };
 }
 
+// What the key of every question about this finding starts with, whenever the lead marked it. Without the time it finds the newest answer.
+export function markKey(record: ReviewRecord, id: string): string {
+  return ["land-finding", record.repo + "#" + record.pr, id, ""].join("-");
+}
+
 export function markQuestion(record: ReviewRecord, id: string, mark: Pick<Mark, "mark" | "reason" | "at">) {
   const finding = record.findings.find(item => item.id === id)!;
-  return ownerQuestion(["land-finding", record.repo + "#" + record.pr, id, mark.at].join("-"),
+  return ownerQuestion(markKey(record, id) + mark.at,
     "Merge " + record.repo + "#" + record.pr + " with this risk " + (mark.mark === "declined" ? "left as it is" : "left for a follow-up") +
       "? The reviewer says: " + finding.breaks + " The lead says: " + mark.reason,
     "Approve only if you accept this risk.");
+}
+
+// Every finding that repeats earlier ones with an owner card: its reviewer names the ID, for a misfit in the reason, or says the same again.
+export function askedBefore({ findings, marks }: ReviewRecord): { id: string; before: string[] }[] {
+  const repeats = (item: Finding, old: Finding) => item.key === old.id || (item.key === "fits" && (" " + item.breaks).includes(" " + old.id + ":")) ||
+    (item.key === old.key && item.where === old.where && item.breaks === old.breaks);
+  return findings.flatMap((item, i) => {
+    const same = [item];
+    for (const old of findings.slice(0, i).toReversed()) if (same.some(later => repeats(later, old))) same.push(old);
+    const before = same.slice(1).map(({ id }) => id).filter(id => marks[id]?.card);
+    return before.length ? [{ id: item.id, before }] : [];
+  });
+}
+
+// The findings that repeat a fault the owner said no to, by his newest answer about it under any ID. No answer is not a no.
+export function refusedBefore(record: ReviewRecord, answer: (key: string) => Promise<{ choice: string; answeredAt: string } | null>) {
+  return Promise.all(askedBefore(record).map(async ({ id, before }) => {
+    const cards = await Promise.all([id, ...before].map(async from => ({ from, card: await answer(markKey(record, from)) })));
+    const [last] = cards.flatMap(({ from, card }) => card ? { from, ...card } : []).toSorted((a, b) => Date.parse(b.answeredAt) - Date.parse(a.answeredAt));
+    return last && last.choice !== "approve" && last.from !== id ? [{ id, before: last.from, answeredAt: last.answeredAt }] : [];
+  })).then(found => found.flat());
 }
 
 // The doubts raised under the approved text of the last round. One is open until it is marked fixed, its reviewer says
@@ -234,16 +262,17 @@ export function shownDoubts(record: ReviewRecord): Finding[] {
 
 // The owner is asked when a doubt is open and two reviewers raised one. The key names every doubt raised, not the head or
 // what is still open, so the answer holds until there is a new doubt. The advice is why the lead would merge all the same.
+// The question and the advice each start with one short sentence: the check-in shows only that (workflow_clients/plain_sentence.py).
 export function fitsQuestion(record: ReviewRecord) {
   const { raised } = doubts(record), last = shownDoubts(record);
   if (!last.length || new Set(raised.map(item => item.reviewer)).size < 2) return;
   const others = raised.length - last.length;
   return ownerQuestion(fitsKey(record) + raised.map(item => item.id).join("-"),
-    "Merge " + record.repo + "#" + record.pr + " although a reviewer says it does not fit what you approved? " +
-      last.map(item => item.reviewer + ": " + item.breaks).join(" ") +
+    "Merge change " + record.pr + " although a reviewer says it does not fit what you approved? In " + record.repo + ", " +
+      last.map(item => "reviewer " + item.reviewer + " says: " + item.breaks).join(" And ") +
       (others ? " Other doubts, solved, no longer raised or asked on their own card: " + others + "." : "") +
       " A yes allows the merge as it is. A no stops it until this is solved.",
-    "The lead would merge it: " + last.map(item => record.marks[item.id]?.reason).join(" "));
+    "The lead would merge it. The reason: " + last.map(item => record.marks[item.id]?.reason).join(" "));
 }
 
 // The findings the lead gave this mark, with the reason. Without a mark, the ones nobody marked.
@@ -251,15 +280,33 @@ export function withMark({ pr, findings, marks }: ReviewRecord, mark?: Marking) 
   return findings.filter(({ id }) => marks[id]?.mark === mark).map(finding => ({ ...finding, pr, reason: marks[finding.id]?.reason }));
 }
 
-// What the Coordinator reads after the merge: every finding that was not fixed, all serious ones first.
-// The owner reads only the serious ones that were declined or that nobody marked.
+// What a reviewer said of a finding, for a list.
+export function noted({ serious, already }: Pick<Finding, "serious" | "already">): string {
+  return [serious && "serious", already && "already so before"].filter(Boolean).join(", ");
+}
+
+const OLD_FAULTS = "Faults from before this change. Give each one to somebody to repair:";
+
+// The declined doubts that their reviewer took back, or said again in a later round.
+function solvedDoubts(record: ReviewRecord): Finding[] {
+  const answers = record.rounds.flatMap(round => round.reviewers);
+  return withMark(record, "declined").filter(item => isDoubt(item) && (answers.findLast(({ name }) => name === item.reviewer)!.fits ||
+    item.id !== record.findings.findLast(other => isDoubt(other) && other.reviewer === item.reviewer)!.id));
+}
+
+// What the Coordinator reads after the merge: every finding that was not fixed, all serious ones first. Of the solved doubts it reads only how many.
+// The owner reads only the serious ones of this change that were declined or that nobody marked. The Coordinator is asked to find somebody for an old one.
 export function leftOpen(records: ReviewRecord[], toOwner = false): string[] {
   const titles: [string, Marking?][] = [["Findings left as they are:", "declined"], ["Findings for a follow-up:", "follow-up"], ["Findings nobody marked:"]];
-  return titles.flatMap(([title, mark]) => records.flatMap(record => withMark(record, mark)).map(finding => ({ ...finding, mark, title })))
-    .filter(({ serious, mark }) => !toOwner || (serious && mark !== "follow-up"))
+  const solved = records.map(record => ({ pr: record.pr, ids: solvedDoubts(record).map(({ id }) => id) }));
+  return [...titles.flatMap(([title, mark]) => records.flatMap((record, i) => withMark(record, mark).filter(({ id }) => !solved[i].ids.includes(id)))
+    .map(finding => ({ ...finding, mark, title: finding.serious && finding.already && mark !== "declined" ? OLD_FAULTS : title })))
+    .filter(({ serious, already, mark }) => !toOwner || (serious && !already && mark !== "follow-up"))
     .toSorted((a, b) => Number(b.serious) - Number(a.serious))
-    .flatMap(({ title, pr, serious, breaks, reason }, i, all) => [...(all[i - 1]?.title === title ? [] : [title]),
-      "#" + pr + (serious ? " (serious)" : "") + ": " + breaks + (reason ? " (" + reason + ")" : "")]);
+    .flatMap(({ title, pr, serious, already, breaks, reason }, i, all) => [...(all[i - 1]?.title === title ? [] : [title]),
+      "#" + pr + (serious || already ? " (" + noted({ serious, already }) + ")" : "") + ": " + breaks + (reason ? " (" + reason + ")" : "")]),
+    ...(toOwner ? [] : solved.filter(({ ids }) => ids.length).map(({ pr, ids }) => "#" + pr + ": " + ids.length + " solved doubt" + (ids.length > 1 ? "s" : "") +
+      " about the fit left out. Read with: change settle " + pr))];
 }
 
 // Antigravity reports the selected effort as a suffix on Gemini model IDs.

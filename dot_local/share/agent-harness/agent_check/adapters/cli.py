@@ -34,7 +34,6 @@ from agent_check.domain.models import (
     CheckMode,
     DEFAULT_MODEL,
     INTENT_KINDS,
-    parse_candidates,
     parse_quiet_input,
     validate_model,
 )
@@ -50,7 +49,6 @@ from agent_check.usecases.engine import (
 from agent_check.usecases.utility_sample import WINDOW_DAYS, sample_rule
 from agent_check.usecases.churn import parse_churn_input, run_churn
 from agent_check.usecases.quiet import run_quiet
-from agent_check.usecases.triage import run_watchdog_triage
 
 
 def _utc_now() -> str:
@@ -118,7 +116,7 @@ def _load_gold_jsonl(path: Path) -> List[Tuple[str, bool]]:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="agent-check",
-        description="System One OpenRouter decision-model checks (stop, intent, claim-check, triage, churn, quiet, mode, bench, utility-sample, prepare-rollback).",
+        description="System One OpenRouter decision-model checks (stop, intent, claim-check, churn, quiet, mode, bench, utility-sample, prepare-rollback).",
     )
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -158,10 +156,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_claim.add_argument("--model", default=None, help="Approved OpenRouter decision model (default from routing).")
     p_claim.add_argument("--turn-key", default="", help="Refuse-once turn key (default: hash of claim + evidence).")
     p_claim.add_argument("--timeout", type=float, default=None, help=f"HTTP timeout seconds (default {DEFAULT_TIMEOUT_S:g} from routing).")
-
-    p_triage = sub.add_parser("triage", help="Triage the watchdog's candidates (JSON on stdin) into severity and action; prints JSON.")
-    p_triage.add_argument("--model", default=None, help="Approved OpenRouter decision model (default from routing).")
-    p_triage.add_argument("--timeout", type=float, default=None, help=f"HTTP timeout seconds (default {DEFAULT_TIMEOUT_S:g} from routing).")
 
     pragmatism = sub.add_parser("pragmatism", help="Check intent against a cumulative diff summary on stdin. Prints clear or reassess.")
     pragmatism.add_argument("--timeout", type=float, default=None, help=f"HTTP timeout seconds (default {DEFAULT_TIMEOUT_S:g}).")
@@ -500,29 +494,6 @@ def main(argv: Optional[List[str]] = None) -> int:
                 print(outcome.message, file=sys.stderr)
                 return outcome.exit_code
             print(f"claim-check: {outcome.outcome}")
-            return 0
-
-        if args.cmd == "triage":
-            try:
-                candidates = parse_candidates(json.loads(sys.stdin.read()))
-            except json.JSONDecodeError as exc:
-                raise ValueError(f"triage: stdin is not JSON: {exc}") from exc
-            result = run_watchdog_triage(
-                candidates=candidates,
-                model=args.model,
-                session=session,
-                classifier=OpenRouterDecisionAdapter(timeout_s=args.timeout, **adapter_limits_kw),
-                log=log,
-                now_utc=_utc_now,
-                now_ms=_ms_now,
-                new_id=_new_id,
-                route=route,
-            )
-            print(
-                json.dumps(
-                    {"severity": result.severity, "summary": result.summary, "recommended_action": result.recommended_action}
-                )
-            )
             return 0
 
         if args.cmd == "bench":

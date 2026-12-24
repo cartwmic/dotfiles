@@ -15,7 +15,7 @@ reasons a run was chosen, the tree, the repository, and the attempt, run and eve
 A run qualifies when all of these hold, each read from GitHub here:
   1. the artifact is not expired and belongs to a run of this repository itself, not a fork's;
   2. that run is a pull_request run of .github/workflows/ci.yml, finished, whose conclusion is success on its latest attempt;
-  3. each Linux shard, the macOS job, pr-checks, release-pins and ci-ok ended `success` (a skipped job proves nothing), so a run that was itself a reuse never vouches for the next one.
+  3. each Linux shard, the macOS job, pr-checks and ci-ok ended `success` (a skipped job proves nothing), so a run that was itself a reuse never vouches for the next one.
 The artifact identifies the tree. It cannot prove success by itself.
 """
 import argparse
@@ -28,7 +28,7 @@ from pathlib import Path
 
 WORKFLOW_PATH = ".github/workflows/ci.yml"
 ARTIFACT_PREFIX = "tested-tree-"
-REQUIRED_JOBS = ("pr-checks", "release-pins", "ci-ok", "mise-tests",
+REQUIRED_JOBS = ("pr-checks", "ci-ok", "mise-tests",
                  *(f"linux-{n}" for n in range(1, 12)))
 
 

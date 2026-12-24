@@ -271,7 +271,7 @@ def ids_run(output, planned):
 
 SHARD_DIR = "tests/t3-workflows"
 SHARD_CRASH_JOB = "tests/t3-workflows:test_t3_workflows_gate_and_watchdog.py#crash"
-CRASH_ID = "test_t3_workflows_gate_and_watchdog.T3WorkflowsTests.test_watchdog_is_crash_aware_logs_every_scan_first_and_triages_only_on_candidates"
+CRASH_ID = "test_t3_workflows_gate_and_watchdog.T3WorkflowsTests.test_watchdog_is_crash_aware_and_logs_every_scan_first"
 SHARD_GROUPS = 4
 # Measured local job durations (seconds, rounded to 3 decimals) from 418-evidence/bench/diagnose-base/jobs{1,2}.json
 # for the retained jobs. Checked in so sharding has no runtime
@@ -310,13 +310,15 @@ SHARD_JOB_SECONDS = {
 
 # Spread the seat-models tests across the existing fork pool.
 # Leg 1 has Node/Bun and the explicit --split, --shards and --per-test work.
-# Leg 3 warms Chromium for shx. Leg 7 installs PowerShell for agent-desktop, and the system packages.
+# Leg 3 warms Chromium for shx. Leg 7 installs PowerShell for agent-desktop, mise for MISE_SUITES, and the system packages.
 # The count is written here, in ci.yml's matrix, in ci-reuse.py and in README.md; tests/ci-par fails when they differ.
 LINUX_LEGS = 11
 WORKFLOW_LEGS = {4: 1, 2: 2}
 PACKAGE_LEG = 7   # the one leg where ci.yml installs zsh, lsof, rsync, sshd and bwrap. A call on another leg fails it (scripts/ci-package-stand-ins.sh)
 PACKAGE_SUITES = ("tests/agent-desktop", "tests/agent-browser", "tests/agent-docker", "tests/agent-host", "tests/agent-scratch", "tests/le-verify-clean",
                   "tests/omarchy-remote-unlock", "tests/ssh-probe", "tests/worktree-reap", "tests/zshenv-op-token")
+# Tests that skip without mise; scripts/ci-linux.sh installs it on the leg that has them. The Mac job runs the rest of tests/mise.
+MISE_SUITES = ("tests/mise:test_install_rust.py", "tests/mise:test_install_pi_mise_copy.py", "tests/agent-kit-switch", "tests/antigravity", "tests/container-mode")
 BROWSER_DIR = "tests/running-a-design-trial"
 DEDICATED = {
     2: ("tests/rules",),
@@ -324,7 +326,7 @@ DEDICATED = {
     4: ("tests/release-skills",),
     5: ("tests/run-and-wake", "tests/agent-check"),
     6: ("tests/seat-models", "tests/ci-par", "tests/t3-hook"),
-    PACKAGE_LEG: (*PACKAGE_SUITES, "tests/agent-kill-guard"),
+    PACKAGE_LEG: (*PACKAGE_SUITES, "tests/agent-kill-guard", *MISE_SUITES),
     8: (BROWSER_DIR, "tests/fleet-view"),
 }
 # Leg -> (parts, directory, the parts this leg runs). The page loads are part 1 of BROWSER_DIR (fresh_parts), the longest job of the run, so leg 8

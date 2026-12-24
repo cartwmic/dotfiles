@@ -1,0 +1,8 @@
+{{- /* For a work computer with the agent kit on; .chezmoiignore leaves it out where the kit is off. On personal machines the text is empty, so an apply removes the file:
+no personal machine lists the four Loop Engine programs, and mise 2026.11.8 drops every tool that shares its source with a name in `disable_tools`. */ -}}
+{{- if ne .profile "personal" -}}
+# Personal only (where the agent kit is enabled; .chezmoiignore): the Rust `lean-change` is not installed or shimmed here. The kit's `change` is the command.
+# The shared pin in config.toml stays for the work profile, which has no kit. Copies already installed stay on disk.
+[settings]
+disable_tools = ["lean-change"]
+{{ end -}}

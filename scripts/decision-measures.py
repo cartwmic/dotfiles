@@ -8,7 +8,7 @@ M2  share of answers that are `other` (a listed `other`, not a bad choice): the 
 M3  answers by `answeredBy` (the TITLE of the signalling thread, stamped by T3: the page user's name versus the chat thread's title; the first real card must show that the two doors read differently, DESIGN.md section 8). 0 page answers of the first 20: drop the page from the instructions.
 M6  bad answers that got past T3: `answered` rows with choiceValid:false or reasonMissing:true. 0 is expected by design: T3 refuses a choice that is not on the card and a choice that needs a reason with none
     at signal time (exit 1, nothing reaches the workflow; proved on T3 0.1.16), so the workflow's own checks only see an answer that got past that.
-    What was probed: a bad choice, a missing required reason, a non-JSON value. That T3 refuses a bare string, null or array answer is an ASSUMPTION, not probed. A quiet M6 is therefore not a sign that P-26 is followed
+    What was probed: a bad choice, a missing required reason, a non-JSON value. That T3 refuses a bare string, null or array answer is an ASSUMPTION, not probed. A quiet M6 is therefore not a sign that the main-inbox skill is followed
     (a refused signal leaves no row); there is no change-course number for it, and any non-zero count means T3's check changed: look at that row.
 M7  cards the owner merely dismissed: `answered` rows with the choice `dismissed`. A card that expired or that an agent withdrew is not one. Above 1 in 5 of the answered cards: change course.
 M8  lost answers: a failed reply (`reply-undelivered`, `reply-unconfirmed`) or a failed forward to a gate (`card-answer-forward-failed`) more than an hour old, whose thread is in T3's record without the answer. One is enough to change course.

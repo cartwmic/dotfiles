@@ -148,6 +148,11 @@ class ClassifyTest(Base):
         self.assertIn("1 of 1", html)       # the escapes' all-records column
         self.assertIn("4 new items sorted in 1 call, 400 input tokens and 10 output tokens, list-price cost $0.0010", html)
 
+    def test_table_1_says_which_reviews_it_does_not_count(self):
+        html = Path(self.run_at(NOW)["page_html"]).read_text()
+        self.assertIn("only reviews that someone recorded there with <code>agent-traces review add</code>. The reviews that <code>change review</code> runs, and those that <code>land</code> ran before, "
+                      "are not in it, so a lower number here does not mean fewer findings.", html)
+
     def test_a_rerun_costs_nothing(self):
         self.run_at(NOW)
         self.assertEqual(FAKE.calls, [4])
@@ -295,41 +300,36 @@ class MissingReviewLogTest(Base):
         self.assertIn("counted again from the review log", html)
 
 
-class OneCountOfEscapesTest(Base):
-    """The first section and table 2 give the same number of escaped bugs, whatever last week was counted from."""
+class EscapesTest(Base):
+    """What table 2 says of a week, whatever last week was counted from."""
 
-    def both(self, now=NOW):
+    def totals(self, now=NOW):
         text = htmllib.unescape(re.sub(r"<[^>]+>", "|", Path(self.run_at(now)["page_html"]).read_text()))
-        row = re.search(r"Escaped bugs\|+[^|]*\|+([^|]*)\|+([^|]*)\|", text)
-        return row.groups(), re.search(r"Escapes this week: (.*?)\. Last week: (.*?)\.\|", text).groups()
+        return re.search(r"Escapes this week: (.*?)\. Last week: (.*?)\.\|", text).groups()
 
-    def test_last_week_from_a_snapshot_is_the_same_in_both(self):
+    def test_last_week_from_a_snapshot(self):
         self.run_at(NOW)
         log = self.review / "x#1/findings.jsonl"
         log.write_text("".join(line for line in log.read_text().splitlines(True) if '"escape"' not in line)
                        + json.dumps({"event": "escape", "item": "x#1", "head": "h", "text": "late journey", "at": ISO(NOW + 6 * DAY)}) + "\n")
-        self.assertEqual(self.both(NOW + 7 * DAY), (("1", "1"), ("1", "1")))                    # last week's is only in the snapshot
+        self.assertEqual(self.totals(NOW + 7 * DAY), ("1", "1"))                    # last week's is only in the snapshot
         log.unlink()
-        first, table = self.both(NOW + 7 * DAY)
-        self.assertEqual((first[1], table[1]), ("1", "1"))                                      # still counted, although today's log is gone
-        self.assertIn("the review log is missing on this machine", first[0])
+        this, last = self.totals(NOW + 7 * DAY)
+        self.assertEqual(last, "1")                                                              # still counted, although today's log is gone
+        self.assertIn("the review log is missing on this machine", this)
 
-    def test_a_long_silence_is_not_measured_in_both(self):
+    def test_a_long_silence_is_not_measured(self):
         log = self.review / "x#1/findings.jsonl"
         log.write_text("".join(line for line in log.read_text().splitlines(True) if '"escape"' not in line))
-        first, table = self.both()
-        self.assertEqual(first, ("not measured: nobody has recorded one in the review log",) * 2)
-        self.assertEqual(table, ("not measured (nobody has recorded one in the review log)",) * 2)
+        self.assertEqual(self.totals(), ("not measured (nobody has recorded one in the review log)",) * 2)
 
-    def test_a_cut_off_review_log_is_said_in_both_and_a_zero_is_not_shown(self):
+    def test_a_cut_off_review_log_is_said_and_a_zero_is_not_shown(self):
         log = self.review / "x#1/findings.jsonl"
         log.write_text("".join(line for line in log.read_text().splitlines(True)) + '{"event": "esc')
-        first, table = self.both()
-        self.assertEqual((first[0], table[0]), ("1", "1 (1 row of the review log could not be read)"))
+        self.assertEqual(self.totals()[0], "1 (1 row of the review log could not be read)")
         with open(log, "a") as fh:
             fh.write("\n" + json.dumps({"event": "round", "round": 9, "at": ISO(NOW + 13 * DAY)}) + '\n{"event": "esc')
-        first, table = self.both(NOW + 14 * DAY)
-        self.assertEqual((first[0], table[0]), ("not measured: nothing found, but 2 rows of the review log could not be read", "not measured (nothing found, but 2 rows of the review log could not be read)"))
+        self.assertEqual(self.totals(NOW + 14 * DAY)[0], "not measured (nothing found, but 2 rows of the review log could not be read)")
 
 
 class PublishTest(Base):

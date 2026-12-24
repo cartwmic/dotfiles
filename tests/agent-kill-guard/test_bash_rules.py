@@ -87,7 +87,7 @@ class RawMerge(unittest.TestCase):
             name, message, _ = bash_rules.refusal(raw, context)
             self.assertEqual(name, "raw_merge")
             self.assertIn("refused in agent sessions", message)
-            self.assertIn("land <pr>", message)
+            self.assertIn("Use land, which merges every change that is ready", message)
             self.assertIn("land --override <card-id>", message)
         for repo in ("cartwmic/homelab", "cartwmic/pi-response-visibility"):
             self.assertIsNone(bash_rules.check(self.GATED + " -R " + repo, context))
@@ -137,7 +137,7 @@ esac
                 result = invoke(self.GATED + " -R o/" + repo)
                 self.assertEqual(result.returncode, code, result.stderr)
                 if code:
-                    self.assertIn("land <pr>", result.stderr)
+                    self.assertIn("Use land, which merges every change that is ready", result.stderr)
             self.assertEqual((Path(home) / "requests").read_text().splitlines(),
                              ["api repos/o/%s/branches/main/protection/required_status_checks" % r for r in ("required", "nested", "other", "missing")])
 
@@ -628,7 +628,6 @@ class Merge(unittest.TestCase):
             with self.subTest(text=text):
                 personal = (check(text, profile="personal", env={"LAND_RAW_MERGE": "0"}) or "").lower()
                 self.assertIn("ci-main-status --merge-gate", personal)
-                self.assertIn("loop_engine_bump.py", personal)
                 for gone in ("agent_kit_bump", "agent-kit", "coordinator", "playbook edit", "playbook/batch", "digest", "ledger", "owner-approved", "merge-pr.sh"):
                     self.assertNotIn(gone, personal)
                 work = check(text, profile="axon-work-computer") or ""
@@ -638,7 +637,7 @@ class Merge(unittest.TestCase):
     def test_the_gated_paths_are_not_gh_commands_the_hook_sees(self):
         for text in ["~/git/coordinator/scripts/merge-pr.sh 440",
                      "COORDINATOR_STATE_DIR=$HOME/.local/share/coordinator node --experimental-strip-types ~/git/coordinator/src/playbook/cli.ts retire fab9b713 --pr",
-                     "loop_engine_bump.py v0.49.1", "gh pr view 12", "gh pr list", "echo gh pr merge 12",
+                     "gh pr view 12", "gh pr list", "echo gh pr merge 12",
                      "git merge main"]:
             with self.subTest(text=text):
                 self.assertIsNone(check(text))
@@ -801,7 +800,7 @@ class PrBodyNamesPrOpen(unittest.TestCase):
 
 @on_work
 class IssueBody(unittest.TestCase):
-    """`gh issue create` is refused and names `issue-open`, where the profile's coordinator checkout holds src/claims/cli.ts."""
+    """`gh issue create` is refused and names `issue-open`: on the work profile where its coordinator checkout holds src/claims/cli.ts, on personal everywhere."""
     REFUSED = ["gh issue create --title t --body x", "gh issue create -t t -F body.md", "gh issue new --title t", "gh -R cartwmic/x issue create --title t", "gh issue -R cartwmic/x create",
                "gh issue create --repo cartwmic/x --title t --body-file /tmp/b.md --label bug", "cd /tmp && gh issue create --title t", "echo x | gh issue create --title t --body-file -",
                "sh -c 'gh issue create --title t'", "sudo gh issue create --title t", "gh api repos/cartwmic/x/issues -f title=t -f body=b", "gh api -X POST repos/cartwmic/x/issues --input /tmp/i.json",
@@ -841,18 +840,27 @@ class IssueBody(unittest.TestCase):
         if PERSONAL_RENDER:  # that profile has no `claims` command, and its issue-open refuses a raw token
             self.assertNotIn("claim", message)
 
+    @unittest.skipUnless(PERSONAL_RENDER, "the personal render's rule")
+    def test_personal_refuses_it_everywhere_and_looks_for_no_checkout(self):
+        for repo in (self.repo, str(Path(self.repo) / "missing")):
+            for container in (True, False):
+                self.assertIn("issue-open", self.issue_check("gh issue create --title t", profile="personal", container=container, coordinator_repo=repo) or "")
+
+    @unittest.skipIf(PERSONAL_RENDER, "the personal render asks for no checkout")
     def test_the_work_profile_runs_it_and_personal_termux_and_no_profile_do_not(self):
         """The personal profile reads no coordinator checkout, so it never arms the rule."""
         self.assertIsNotNone(self.issue_check("gh issue create --title t", profile="axon-work-computer"))
         for profile in ("personal", "termux", None):
             self.assertIsNone(self.issue_check("gh issue create --title t", profile=profile))
 
+    @unittest.skipIf(PERSONAL_RENDER, "the personal render asks for no checkout")
     def test_it_waits_until_the_claims_file_is_in_the_checkout(self):
         (Path(self.repo) / "src/claims/cli.ts").unlink()
         for text in ("gh issue create --title t", "gh api repos/cartwmic/x/issues -f title=t"):
             self.assertIsNone(self.issue_check(text))
         self.assertIsNone(self.issue_check("gh issue create --title t", coordinator_repo=str(Path(self.repo) / "missing")))
 
+    @unittest.skipIf(PERSONAL_RENDER, "the personal render asks for no checkout")
     def test_with_no_instance_file_it_looks_in_git_coordinator_under_home(self):
         home = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, home, ignore_errors=True)
@@ -1060,7 +1068,7 @@ class IssueBodyRealHook(unittest.TestCase):
 
     def run_hook(self, command, repo=None):
         env = {k: v for k, v in os.environ.items() if k not in ("AGENT_HARNESS_CONTAINER", "AGENT_HARNESS_PROFILE", "AGENT_HARNESS_COORDINATOR_REPO")}
-        env.update(AGENT_HARNESS_GUARD_LOG=str(self.log), AGENT_HARNESS_COORDINATOR_REPO=str(repo or self.repo))
+        env.update(AGENT_HARNESS_GUARD_LOG=str(self.log), AGENT_HARNESS_COORDINATOR_REPO=str(repo or self.repo), AGENT_HARNESS_CONTAINER="false")
         payload = {"tool_name": "Bash", "cwd": self.tmp, "tool_input": {"command": command}}
         return _run_hook_proc(self.hooks / "refuse_pattern_kill.py", input=json.dumps(payload), env=env)
 
@@ -1081,6 +1089,7 @@ class IssueBodyRealHook(unittest.TestCase):
         lines = [json.loads(line) for line in self.log.read_text().splitlines()]
         self.assertEqual([(l["rule"], l["matched"]) for l in lines], [("issue_body", "gh issue create")])
 
+    @unittest.skipIf(PERSONAL_RENDER, "the personal render asks for no checkout")
     def test_it_passes_while_the_checkout_has_no_claims_command(self):
         self.assertEqual(self.run_hook("gh issue create --title t", repo=Path(self.tmp) / "none").returncode, 0)
 
@@ -1877,24 +1886,18 @@ class LiveGit(unittest.TestCase):
 
     def test_the_work_profile_and_no_profile_run_it_and_personal_does_not(self):
         self.assertIsNone(self.live("cd ~/git/coordinator && git merge origin/main", profile="personal"))
-        self.assertTrue(self.live("cd ~/git/coordinator && git merge origin/main", profile="personal", container=True))
+        if PERSONAL_RENDER:  # the agent host pod included: no personal machine has a daemon checkout to protect
+            self.assertIsNone(self.live("cd ~/git/coordinator && git merge origin/main", profile="personal", container=True))
         for profile in ("axon-work-computer", None):
             with self.subTest(profile=profile):
                 self.assertTrue(self.live("cd ~/git/coordinator && git merge origin/main", profile=profile))
                 self.assertIsNone(self.live("cd ~/git/coordinator && git merge --ff-only " + self.SHA, profile=profile))
 
-    def test_the_agent_host_pod_keeps_coordinator_merge_and_issue_guards_on_personal(self):
+    @unittest.skipUnless(PERSONAL_RENDER, "the personal render's rule")
+    def test_no_personal_machine_sends_a_merge_to_the_coordinators_merge_script(self):
         merge_cmd = "pr-body-check cartwmic/coordinator 1 && ci-main-status --merge-gate cartwmic/coordinator --pr 1 && gh pr merge 1 -R cartwmic/coordinator"
-        self.assertIsNone(check(merge_cmd, profile="personal", env={"LAND_RAW_MERGE": "0"}, container=False))
-        pod_merge = check(merge_cmd, profile="personal", env={"LAND_RAW_MERGE": "0"}, container=True)
-        self.assertIsNotNone(pod_merge)
-        self.assertIn("merge-pr", pod_merge)
-        with tempfile.TemporaryDirectory() as tmp:
-            cli = Path(tmp) / "src" / "claims" / "cli.ts"
-            cli.parent.mkdir(parents=True)
-            cli.write_text("")
-            self.assertFalse(bash_rules._issue_open_armed(ctx(profile="personal", container=False, coordinator_repo=tmp)))
-            self.assertTrue(bash_rules._issue_open_armed(ctx(profile="personal", container=True, coordinator_repo=tmp)))
+        for container in (False, True):
+            self.assertIsNone(check(merge_cmd, profile="personal", env={"LAND_RAW_MERGE": "0"}, container=container))
 
     def test_home_comes_from_the_context_not_the_test_machine(self):
         text = "cd ~/git/coordinator && git merge origin/main"
@@ -2075,6 +2078,7 @@ class Credential(unittest.TestCase):
         self.assertIsNone(check("cat peers/1.toml", cwd="/home/u/git/app"))
 
 
+@unittest.skipIf(PERSONAL_RENDER, "the rule is on the work computer only")
 class DoorDelivery(unittest.TestCase):
     """Rule `door`: a command named by a playbook rule's `At:` line is refused once with the rule text, by asking the coordinator's renderer (here a stub script).
     The real script and `bash_rules.py` are copied beside a `door.json` that points at the stub and an index of the prefixes the renderer answers for."""
@@ -2269,31 +2273,17 @@ class DoorDelivery(unittest.TestCase):
         run = subprocess.run(["chezmoi", "--source", str(ROOT), "--config", str(config), "--config-format", "yaml", "--destination", str(home), "execute-template"],
                              input=(HOOKS / "door.json.tmpl").read_text(), capture_output=True, text=True, env=dict(os.environ, HOME=str(home)), timeout=60)
         self.assertEqual(run.returncode, 0, run.stderr)
-        return home, json.loads(run.stdout)
+        return home, run.stdout
 
     @unittest.skipUnless(shutil.which("chezmoi"), "chezmoi is not installed")
-    def test_the_rendered_file_names_each_profiles_own_renderer_and_state_directory(self):
-        home, personal = self.render("personal")
-        self.assertEqual(personal["state"], str(home / ".local/share/coordinator"))
-        self.assertEqual(personal["command"][-2:], [str(home / "git/coordinator/src/t3-hook/hook.ts"), "--door"])
-        home, work = self.render("axon-work-computer")
+    def test_the_rendered_file_names_the_work_renderer_and_state_directory_and_is_empty_on_personal(self):
+        home, text = self.render("axon-work-computer")
+        work = json.loads(text)
         self.assertEqual(work["state"], str(home / ".local/share/coordinator-work"))
         self.assertEqual(work["command"][-2:], [str(home / "coordinator-work/src/t3-hook/hook.ts"), "--door"])
         self.assertIs(work["enabled"], True)
-        self.assertIs(personal["enabled"], False)   # the personal desktop installs none of the coordinator's hooks by default (coordinator_hook_off)
-        _, named = self.render("personal", "  instances:\n    coordinator:\n      repo: /srv/coordinator\n")
-        self.assertIs(named["enabled"], True)   # on when local data names a checkout on purpose
-
-    @unittest.skipUnless(shutil.which("chezmoi"), "chezmoi is not installed")
-    def test_remove_coordinator_hook_renders_the_door_off(self):
-        _, off = self.render("personal", "  agentHost:\n    removeCoordinatorHook: true\n")
-        self.assertIs(off["enabled"], False)
-        _, on = self.render("personal", "  agentHost:\n    removeCoordinatorHook: false\n  instances:\n    coordinator:\n      repo: /srv/coordinator\n")
-        self.assertIs(on["enabled"], True)
-        _, wins = self.render("personal", "  agentHost:\n    removeCoordinatorHook: true\n  instances:\n    coordinator:\n      repo: /srv/coordinator\n")
-        self.assertIs(wins["enabled"], False)
-        _, work = self.render("axon-work-computer", "  agentHost:\n    removeCoordinatorHook: false\n")
-        self.assertIs(work["enabled"], True)
+        self.assertEqual(self.render("personal")[1], "")
+        self.assertEqual(self.render("personal", "  instances:\n    coordinator:\n      repo: /srv/coordinator\n")[1], "")
 
     def test_a_renderer_that_tells_once_per_run_lets_the_same_command_pass_the_second_time(self):
         told = Path(self.tmp) / "told.json"

@@ -459,10 +459,34 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
         self.assertEqual((self.log()[-1]["outcome"], self.log()[-1]["exit"]), ("usage", 2))
         self.assertEqual(self.gate_calls(), [])
 
-    def test_leave_pending_with_the_whole_commit_is_wrong_usage(self):
-        r = self.apply("--whole-commit", "--leave-pending", "~/x")
-        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
-        self.assertEqual(self.log()[-1]["outcome"], "usage")
+    def test_a_whole_commit_without_a_path_left_for_a_later_run(self):
+        self.write("dot_a", "two\n")
+        self.write("dot_b", "two\n")
+        self.write("run_onchange_after_10_mark.sh", "#!/bin/sh\necho ran >> \"$HOME/script-ran\"\n# v2\n")
+        change = self.commit("change")
+        self.set_green(change)
+        r = self.apply("--contains", change, "--whole-commit", "--leave-pending", "~/.b")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual((self.read(".a"), self.read(".b"), self.read("script-ran")), ("two\n", "one\n", "ran\n"))
+        self.assertEqual((self.log()[-1]["outcome"], self.log()[-1]["left"]), ("applied", ["~/.b"]))
+        r = self.apply("--contains", change, "--whole-commit", "--leave-pending", "~/.b")   # only the left path is pending
+        self.assertEqual((r.returncode, self.read(".b")), (0, "one\n"), r.stdout + r.stderr)
+        r = self.apply("--contains", change, "--whole-commit")
+        self.assertEqual((r.returncode, self.read(".b")), (0, "two\n"), r.stdout + r.stderr)
+
+    def test_a_whole_commit_leaves_a_changed_script_and_refuses_to_leave_one_that_runs_on_every_apply(self):
+        self.write("dot_a", "two\n")
+        self.write("run_onchange_after_10_mark.sh", "#!/bin/sh\necho ran >> \"$HOME/script-ran\"\n# v2\n")
+        self.write("run_after_20_always.sh", "#!/bin/sh\necho x >> \"$HOME/always-ran\"\n")
+        change = self.commit("change")
+        self.set_green(change)
+        r = self.apply("--contains", change, "--whole-commit", "--leave-pending", "~/20_always.sh")
+        self.assertEqual((r.returncode, self.read(".a"), self.read_or_none("always-ran")), (2, "one\n", None), r.stdout + r.stderr)
+        self.assertIn("that script runs on every apply", r.stdout + r.stderr)
+        r = self.apply("--contains", change, "--whole-commit", "--leave-pending", "~/10_mark.sh")
+        self.assertEqual((r.returncode, self.read(".a"), self.read("always-ran"), self.read_or_none("script-ran")), (0, "two\n", "x\n", None), r.stdout + r.stderr)
+        self.assertEqual(self.apply("--contains", change, "--whole-commit").returncode, 0)
+        self.assertEqual(self.read("script-ran"), "ran\n")
 
     def test_a_gate_that_could_not_read_main_is_gate_error_and_not_untested(self):
         self.install("ci-main-status", "#!/bin/sh\necho 'dotfiles: ERROR  cannot read main: rate limited'\nexit 1\n")
@@ -588,6 +612,7 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.read("trust-ran"), "trusted\n" * 6)
 
+    @unittest.skipUnless(sys.platform == "linux", "the script is empty off Linux")
     def test_a_file_of_the_check_files_job_also_starts_its_timer(self):
         """The real script 98, with a systemctl whose timer is a file."""
         self.install("systemctl", """#!/bin/sh
@@ -595,6 +620,7 @@ echo "$*" >> "$HOME/systemctl.calls"
 case $2 in
   is-enabled|is-active) [ -e "$HOME/timer.on" ] ;;
   restart) [ -e "$HOME/timer.broken" ] || touch "$HOME/timer.on" ;;
+  disable) rm "$HOME/timer.on" ;;
 esac
 """)
         root = Path(__file__).resolve().parents[2]
@@ -625,11 +651,28 @@ esac
             self.assertIn("check-files.timer is not active after the restart", r.stdout + r.stderr)
             self.assertEqual(self.log()[-1]["outcome"], "failed")
         (self.home / "timer.broken").unlink()
-        for named in ([".local/share/agent-harness/hooks/check_files_watch.py"], [".local/share/agent-harness/hooks"], [".config/systemd/user/check-files.timer"], ["--whole-commit"]):
+        for named in ([".local/share/agent-harness/hooks/check_files_watch.py"], [".local/share/agent-harness/hooks"], [".config/systemd/user/check-files.timer"], ["--whole-commit"],
+                      [".config/agent-harness/schedule-approvals.yaml"]):
             on.unlink(missing_ok=True)
             r = self.apply("--contains", change, *named)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertTrue(on.exists(), named)
+            r2 = self.apply("--contains", change, *named)   # the timer runs by then
+            self.assertIn("nothing to do", r2.stdout)
+            started, nothing = self.log()[-2:]
+            self.assertIn("loaded check-files.timer", r.stdout)
+            self.assertIn("loaded check-files.timer", " ".join(started["scripts"]))
+            self.assertNotIn("scripts", nothing)
+        self.assertIn("no file to apply, and a script ran (see above)", r.stdout)   # a repeat install that starts the timer
+        self.write(rows, texts[rows].replace("[%s]" % os.uname().nodename.split(".")[0], "[another-host]"))
+        change = self.commit("this host leaves the row")
+        self.set_green(change)
+        self.assertTrue(on.exists())
+        r = self.apply("--contains", change, ".config/agent-harness/schedule-approvals.yaml")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse(on.exists())
+        self.assertIn("check-files.timer is stopped", r.stdout)
+        self.assertIn("check-files.timer is stopped", " ".join(self.log()[-1]["scripts"]))
 
     def test_a_file_of_the_shared_plane_copy_also_turns_it_on(self):
         """The real script 95, with a `plane-shared` that notes what it is asked."""
@@ -791,6 +834,20 @@ esac
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertEqual(self.read(".a"), "one\n")
         self.assertEqual(self.log()[-1]["outcome"], "stopped")
+
+    def test_a_t3_update_that_starts_while_the_diff_is_shown_holds_the_apply_only_when_asked(self):
+        self.write("dot_a", "two\n")
+        change = self.commit("change")
+        self.set_green(change)
+        state = self.home / ".t3/runtime/service-state.json"
+        state.parent.mkdir(parents=True)
+        for paths in ([".a"], ["--whole-commit"]):
+            with self.subTest(paths):
+                state.write_text("{}")   # no update; the shim empties the file, so its state cannot be read
+                r = self.apply("--contains", change, "--not-while-t3-updates", *paths, SHIM_STOP_ON_DIFF=str(state))
+                self.assertEqual((r.returncode, self.read(".a"), self.log()[-1]["outcome"]), (1, "one\n", "t3-updates"), r.stdout + r.stderr)
+        r = self.apply("--contains", change, "--whole-commit", SHIM_STOP_ON_DIFF=str(state))
+        self.assertEqual((r.returncode, self.read(".a")), (0, "two\n"), r.stdout + r.stderr)
 
     def test_it_refuses_on_the_work_profile_before_asking_the_gate(self):
         self.config(profile="axon-work-computer")
@@ -976,6 +1033,15 @@ esac
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.read(self.WF), "v2\n")
         self.assertEqual(self.log()[-1]["allowed_runs"], ["scratch-1"])
+
+    def test_a_whole_commit_that_leaves_the_workflow_file_pending_is_not_stopped_by_an_open_run(self):
+        self.install_t3([("scratch-1", "change", "running", "scratch run")])
+        (self.author / "dot_t3/workflows").mkdir(parents=True, exist_ok=True)
+        self.write("dot_a", "two\n")
+        change = self.workflow_commit("change.ts")
+        r = self.apply("--contains", change, "--whole-commit", "--leave-pending", "~/" + self.WF)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual((self.read(".a"), self.read_or_none(self.WF)), ("two\n", None))
 
     def test_an_open_vouch_run_stops_a_workflow_apply_too(self):
         self.install_t3([("v1", "vouch", "waiting", "vouch run"), ("v2", "vouch", "paused", None)])   # a paused run with no title, as t3 prints one

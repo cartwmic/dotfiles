@@ -2,7 +2,7 @@
 
 The subagents, ownership and escalation paragraphs are in every render, ownership directly before escalation. profile-work.md is included only for axon-work-computer and
 profile-personal.md only for personal; termux gets neither. The ledger sentences are work-only (profile-work.md); personal and termux never name the ledger,
-and personal carries the native T3 escalation paragraph (P-24). Skipped when chezmoi is not installed.
+and personal carries the native T3 escalation paragraph. Skipped when chezmoi is not installed.
 
     python3 -m unittest discover -s tests/instructions-profile -v
 """
@@ -27,6 +27,8 @@ TEMPLATES = {
 }
 WORK = "Never merge or deploy without my explicit approval for that change."
 PERSONAL = "Merging and deploying approved work is yours to do: if checks pass and it keeps the product requirements, ship it and tell me after."
+T3_UPDATE = ("Update T3 only with its Update button, never with `t3 update`. "
+             "One exception: the nightly job `t3-nightly` sends T3's own update requests itself.")
 SEAT_HEADING = "## Agent seats and models"
 SEAT_POINTER = "The seat models live in `~/.config/agent-harness/seat-models.json`."
 SEAT_ROWS = {
@@ -80,7 +82,7 @@ WORK_ESCALATION = (
     "a lead records it with `ledger open`",
 )
 WORK_ESCALATION_HEADING = "## Work escalation"
-# Personal only (profile-personal.md, P-24): the native T3 path.
+# Personal only (profile-personal.md): the native T3 path.
 PERSONAL_ESCALATION_HEADING = "## Escalation (native T3)"
 PERSONAL_ESCALATION = (
     "A lead hands a decision up by sending it, with its recommendation, to the pinned Coordinator thread with `t3_thread_send`, "
@@ -88,7 +90,12 @@ PERSONAL_ESCALATION = (
     '"Questions waiting on you", or "what\'s open?" in Main) and keeps FYIs in its own thread. It does not use a question tool, '
     "because that tool holds its pane. A worker still goes to its lead."
 )
-# Personal only. profile-personal.md keeps one pointer (P-30) to the on-demand skill canonical/skills/main-inbox/SKILL.md, which holds the Main inbox
+# Personal only: a sender that sees T3's error for a differing version must not send twice, because the other machine has already done the call.
+SENT_ALREADY = (
+    "A message to a thread on another machine that ends with \"The linked environment's answer did not match this version\" has arrived there: "
+    "look at that thread, and do not send it again."
+)
+# Personal only. profile-personal.md keeps one pointer to the on-demand skill canonical/skills/main-inbox/SKILL.md, which holds the Main inbox
 # rules. The commands are the contract: a phone has no Workflows page.
 MAIN_INBOX_HEADING = "## Main: what's open and what happened"
 MAIN_INBOX_TOKENS = ("load the `main-inbox` skill", "forwarding inbox-off decisions", "In Main (the Antigravity chat thread), for any inbox, status or check-in question")  # the pointer: each personal render carries it
@@ -222,6 +229,7 @@ class InstructionProfileTests(unittest.TestCase):
                         self.assertNotIn(PERSONAL, text)
                     self.assertEqual(profile == "axon-work-computer", "## Work computer" in text)
                     self.assertEqual(profile == "personal", "## Personal computer" in text)
+                    self.assertEqual(text.count(T3_UPDATE), 1 if profile == "personal" else 0)
 
 
     def test_the_ledger_is_work_only(self):
@@ -240,12 +248,13 @@ class InstructionProfileTests(unittest.TestCase):
                         self.assertNotIn("ledger", text)
 
     def test_personal_escalation_is_native_t3_and_never_lead_asks(self):
-        # Personal: P-24 once. The common text still says a lead does not ask me directly; nothing may say a lead asks me, or records with the ledger.
+        # Personal: that paragraph once. The common text still says a lead does not ask me directly; nothing may say a lead asks me, or records with the ledger.
         for name, template in {**TEMPLATES, "cursor": CURSOR, "worker": WORKER}.items():
             for profile in ("personal", "axon-work-computer", "termux"):
                 with self.subTest(harness=name, profile=profile):
                     text = render(template, profile)
                     self.assertEqual(text.count(PERSONAL_ESCALATION), int(profile == "personal"))
+                    self.assertEqual(text.count(SENT_ALREADY), int(profile == "personal"))
                     self.assertEqual(text.count(PERSONAL_ESCALATION_HEADING), int(profile == "personal"))
                     self.assertEqual(text.count(MAIN_INBOX_HEADING), int(profile == "personal"))
                     for token in MAIN_INBOX_TOKENS:

@@ -8,7 +8,6 @@ import sys
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 
@@ -108,8 +107,8 @@ class Core(unittest.TestCase):
                       [(f["kind"], f["profile"], f["harness"], f["item"]) for f in found])
 
     def test_duplicate_rule(self):
-        self.actual["claude-worker"] += RULE
-        self.fault("instruction", "claude-worker")
+        self.actual["claude-main"] += RULE
+        self.fault("instruction", "claude-main")
 
     def test_only_guards_wired_somewhere_are_required_everywhere(self):
         table = {"claude": set(), "pi": set()}
@@ -411,6 +410,8 @@ class Home:
         templates = [str(p) for p in files if p.suffix == ".tmpl"] + [src for src, _ in modifiers]
         rendered = dict(zip(templates, self.templates(templates), strict=True))
         for src, dest in files.items():
+            if not rendered.get(str(src), "content").strip():
+                continue   # as chezmoi does with a template that renders empty
             path = self.home / dest
             path.parent.mkdir(parents=True, exist_ok=True)
             if src.suffix == ".tmpl":
@@ -442,36 +443,21 @@ class Home:
                               capture_output=True, timeout=60)
 
 
-CHAT = "seat-homelab-chat"
-JUDGE = "claude-judge"
-SCOUT = "seat-scout"
-SCOUT_DENIES = ["Edit", "Write", "NotebookEdit", "CronCreate", "CronDelete",
-                "ScheduleWakeup", "SendMessage"]
 AGY_PROFILE = Path(".t3/userdata/providers/antigravity") / hashlib.sha256(b"antigravity").hexdigest()
 
 
-def t3_inputs(home):
-    fleet = home / ".claude/fleet"
+SETTINGS = "dot_t3/private_userdata/modify_private_settings.json.tmpl"
+OLD_SET_UPS = ("coordinator", "seat-lead", "seat-builder", "seat-reviewer", "seat-computer", "seat-scout", "seat-homelab-chat", "claude-judge")
+
+
+def t3_inputs():
     providers = {name: dict(driver=name, enabled=True)
                  for name in ("claudeAgent", "codex", "antigravity", "cursor", "pi")}
-    providers[SCOUT] = dict(driver="claudeAgent", enabled=True, config=dict(
-        launchArgs=f"--settings '{fleet}/seat-scout.json' --add-dir '{fleet}/worker'"))
-    providers[JUDGE] = dict(driver="claudeAgent", enabled=True, config=dict(
-        launchArgs=f"--bare --settings {fleet}/judge.json --tools NoTools --disallowedTools mcp__t3-code "
-                   f"--strict-mcp-config --mcp-config {fleet}/mcp-scout.json --disable-slash-commands"))
-    for key, args in (
-        ("coordinator", f"--settings '{home}/external settings.json'"),
-        (CHAT, f"--settings {fleet}/{CHAT}.json --strict-mcp-config --mcp-config {fleet}/mcp-homelab-chat.json"),
-    ):
-        env = [{"name": "CLAUDE_CODE_FIZZY_GROVE", "value": "hidden-env"}]
-        if key == CHAT:
-            env.append({"name": "CLAUDE_CODE_DISABLE_ADVISOR_TOOL"})
-        providers[key] = dict(driver="claudeAgent", enabled=True, environment=env,
-                              displayName="Claude (coordinator)" if key == "coordinator" else "Claude (homelab-chat)",
-                              config=dict(autoCompactWindow="500000", launchArgs=args))
+    providers["claudeAgent"].update(config=dict(autoCompactWindow="500000", launchArgs="hidden-args"),
+                                    environment=[{"name": "CLAUDE_CODE_FIZZY_GROVE", "value": "hidden-env"}])
     models = {name: {"instanceId": target} for name, target in (
-        ("main", "antigravity"), ("lead", "antigravity"), ("coordinator", "coordinator"),
-        ("builder", "codex"), ("computer", "codex"), ("scout", SCOUT))}
+        ("main", "antigravity"), ("lead", "antigravity"), ("coordinator", "claudeAgent"),
+        ("builder", "codex"), ("computer", "codex"), ("scout", "claudeAgent"))}
     models["reviewers"] = [{"name": "opus", "instanceId": "claudeAgent"},
                            {"name": "neon", "instanceId": "antigravity"},
                            {"name": "astra", "instanceId": "codex"}]
@@ -556,25 +542,16 @@ class Wiring(unittest.TestCase):
 
 class Providers(unittest.TestCase):
     def setUp(self):
-        self.home = Path("/home/fixture")
-        self.providers, self.models = t3_inputs(self.home)
-        self.chat = {"permissions": {"allow": ["WebSearch"]},
-                     "hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": "hidden-hook"}]}]}}
-        self.servers = {"hindsight": {"headers": {"Authorization": "hidden-header"}}}
-        self.coordinator = {}
-        self.scout = {"permissions": {"deny": SCOUT_DENIES + ["Artifact"]}}
-        self.installed = {SCOUT: self.scout, CHAT: self.chat}
-        self.expected = deepcopy(self.installed)
+        self.providers, self.models = t3_inputs()
         self.assertEqual(self.compare(), [])
 
-    def compare(self, profile="personal", linux=True, coordinated=True):
+    def compare(self, profile="personal", linux=True):
         instances = {key: hp.provider_snapshot(value) for key, value in self.providers.items()}
-        failures = hp.compare_t3_instances(profile, self.home, instances, self.models, self.coordinator,
-                                           self.installed, self.expected, self.servers, linux=linux, coordinated=coordinated)
+        failures = hp.compare_t3_instances(profile, instances, self.models, linux=linux)
         self.assertNotIn("hidden-", json.dumps(failures))
         return [(f["harness"], f["item"]) for f in failures]
 
-    def test_required_defaults_and_special_instances(self):
+    def test_required_defaults(self):
         for key in list(self.providers):
             with self.subTest(key=key):
                 value = self.providers.pop(key)
@@ -584,6 +561,11 @@ class Providers(unittest.TestCase):
                 self.assertIn((key, "driver"), self.compare())
                 self.providers[key] = value
 
+    def test_the_shared_set_up_keeps_its_window_and_its_message_setting(self):
+        self.providers["claudeAgent"]["environment"] = []
+        self.providers["claudeAgent"]["config"]["autoCompactWindow"] = 500000
+        self.assertEqual(self.compare(), [("claudeAgent", "autoCompactWindow"), ("claudeAgent", "CLAUDE_CODE_FIZZY_GROVE")])
+
     def test_codex_setup_mode(self):
         for config, expected in (({}, []), ({"setupMode": "existing"}, []),
                                  ({"setupMode": "managed"}, [("codex", "setupMode")])):
@@ -591,21 +573,31 @@ class Providers(unittest.TestCase):
                 self.providers["codex"]["config"] = config
                 self.assertEqual(self.compare(), expected)
 
-    def test_every_retired_instance_fails_even_disabled(self):
-        for key in ("seat-lead", "seat-builder", "seat-computer", "seat-reviewer", "seat-planner",
-                    "seat-lead-codex", "seat-builder-codex", "pi-lead", "seat-hidden-new", "agy-seat-hidden-x",
-                    "pi-seat-hidden-x", "cursor-seat-hidden-x", "codex-seat-hidden-x"):
+    def test_every_separate_set_up_fails_and_is_named(self):
+        claude = {"driver": "claudeAgent"}
+        for key, value in [*((key, {"enabled": False}) for key in (*OLD_SET_UPS, "seat-planner", "seat-lead-codex", "pi-lead", "seat-new", "agy-seat-x", "pi-seat-x", "cursor-seat-x", "codex-seat-x")),
+                           ("a-new-name", claude), ("claude_Work2", claude)]:
             with self.subTest(key=key):
-                self.providers[key] = {"enabled": False}
-                self.assertEqual([item for _, item in self.compare()], ["retired"])
+                self.providers[key] = value
+                for profile in ("personal", POD):
+                    self.assertEqual(self.compare(profile), [(key, "separate set-up")])
+                self.assertEqual(self.compare(WORK), [])
                 del self.providers[key]
+        self.providers["hidden-text with spaces"] = claude
+        self.assertEqual(self.compare(), [("a set-up with an unusual name", "separate set-up")])
+
+    def test_another_codex_is_fine_and_the_retired_proxy_set_up_is_not(self):
+        self.providers["my-codex"] = {"driver": "codex"}
+        self.providers["claude-hub"] = {"driver": "claudeAgent"}
+        for profile, linux in (("personal", True), ("personal", False), (POD, True)):
+            self.assertEqual(self.compare(profile, linux), [("claude-hub", "separate set-up")], (profile, linux))
 
     def test_all_ordinary_seats_and_reviewers_must_use_enabled_defaults(self):
         self.providers["other"] = dict(driver="codex", enabled=True)
-        for seat in ("main", "lead", "builder", "computer"):
+        for seat in ("main", "lead", "builder", "computer", "coordinator", "scout"):
             entry = self.models.pop(seat)
             self.assertIn(("seat-models", seat), self.compare())
-            for target in ("other", "coordinator", CHAT, SCOUT, "agy-seat-x", "seat-" + seat):
+            for target in ("other", "coordinator", "seat-scout", "agy-seat-x", "seat-" + seat, None):
                 self.models[seat] = {"instanceId": target}
                 self.assertIn(("seat-models", seat), self.compare())
             self.models[seat] = entry
@@ -619,16 +611,14 @@ class Providers(unittest.TestCase):
 
     def test_all_model_rows_are_checked_without_logging_unknown_names(self):
         for name in ("planner", "builder_small", "swarm_workers", "swarm_synthesis", "hidden-row"):
-            for target in ("seat-planner", "seat-builder", JUDGE, SCOUT):
+            for target in ("seat-planner", "seat-builder", "hidden-target"):
                 with self.subTest(name=name, target=target):
                     self.models[name] = {"instanceId": target}
-                    failures = self.compare()
-                    self.assertTrue(any(h == "seat-models" and i.startswith("row[") for h, i in failures))
-                    self.assertEqual((JUDGE, "binding") in failures, target == JUDGE)
+                    self.assertTrue(any(h == "seat-models" and i.startswith("row[") for h, i in self.compare()))
             self.models[name] = {"instanceId": "codex"}
         self.assertEqual(self.compare(), [])
 
-    def test_builder_and_scout_rows_are_required_and_do_not_control_scout_protection(self):
+    def test_builder_and_scout_rows_are_required(self):
         for profile in ("personal", POD):
             for seat in ("builder", "scout"):
                 with self.subTest(profile=profile, seat=seat):
@@ -636,91 +626,24 @@ class Providers(unittest.TestCase):
                     found = self.compare(profile)
                     self.models[seat] = entry
                     self.assertEqual([item for harness, item in found if harness == "seat-models"], [seat])
-        del self.models["builder"], self.models["scout"]
-        missing = [("seat-models", "builder"), ("seat-models", "scout")]
-        self.scout["permissions"]["deny"].remove("Write")
-        self.assertCountEqual(self.compare(), [*missing, (SCOUT, "settings")])
-        del self.providers[SCOUT]
-        self.assertCountEqual(self.compare(), [*missing, (SCOUT, "providerInstances")])
 
-    def test_scout_binding_is_exclusive(self):
-        self.models["coordinator"]["instanceId"] = SCOUT
-        self.models["reviewers"][0]["instanceId"] = SCOUT
-        self.assertEqual(self.compare(), [("seat-models", "coordinator"), ("seat-models", "reviewers.opus")])
-        for target in ("claudeAgent", "codex", "antigravity", "cursor", "pi", "seat-builder", None):
-            with self.subTest(target=target):
-                self.models["scout"]["instanceId"] = target
-                self.assertIn(("seat-models", "scout"), self.compare())
-
-    def test_scout_settings_path_must_be_unambiguous(self):
-        config = self.providers[SCOUT]["config"]
-        for args in ("", "--settings /hidden-other/seat-scout.json", "--settings 'hidden-open",
-                     config["launchArgs"] + " --settings=hidden-other"):
-            config["launchArgs"] = args
-            self.assertEqual(self.compare(), [(SCOUT, "--settings")])
-
-    def test_scout_requires_each_write_lock_denial(self):
-        required = self.expected[SCOUT]["permissions"]["deny"]
-        for tool in SCOUT_DENIES:
-            with self.subTest(tool=tool):
-                self.scout["permissions"]["deny"] = [t for t in required if t != tool]
-                self.assertEqual(self.compare(), [(SCOUT, "settings")])
-
-    def test_scout_is_required_on_every_personal_platform(self):
-        del self.providers[SCOUT]
-        for profile, linux in (("personal", True), ("personal", False), (POD, True)):
-            with self.subTest(profile=profile, linux=linux):
-                self.assertIn((SCOUT, "providerInstances"), self.compare(profile, linux))
-        self.assertEqual(self.compare(WORK), [])
-
-    def test_bad_coordinator_binding_and_invalid_reviewers(self):
-        self.models["coordinator"]["instanceId"] = "claudeAgent"
-        self.assertIn(("seat-models", "coordinator"), self.compare())
+    def test_invalid_reviewers(self):
         for entries in (None, [], [{}], [{"name": "hidden-x", "instanceId": "other"}],
                         [self.models["reviewers"][0]] * 2):
             self.models["reviewers"] = entries
             self.assertTrue(any(item.startswith("reviewers") for _, item in self.compare()))
 
-    def test_isolated_judge(self):
-        self.models["reviewers"][0]["instanceId"] = JUDGE
-        self.assertIn(("seat-models", "reviewers.opus"), self.compare())
-        self.assertIn((JUDGE, "binding"), self.compare())
-        config = self.providers[JUDGE]["config"]
-        args = config["launchArgs"]
-        for token in args.split():
-            config["launchArgs"] = args.replace(token, "hidden-value")
-            self.assertIn((JUDGE, "launchArgs"), self.compare())
-
     def test_platform_gates(self):
         self.assertEqual(self.compare(WORK), [])
-        del self.providers["pi"], self.providers[JUDGE]
+        del self.providers["pi"]
         self.assertEqual(self.compare(POD), [])
         self.models["main"]["instanceId"] = "pi"
         self.assertIn(("seat-models", "main"), self.compare(POD))
         self.models["main"]["instanceId"] = "codex"
-        del self.providers[CHAT]
         self.assertEqual(self.compare(linux=False), [])
-        self.providers["pi-lead"] = dict(driver="pi", enabled=True)
-        self.assertIn(("pi-lead", "retired"), self.compare(linux=False))
-        self.assertIn(("pi-lead", "retired"), self.compare(POD))
-        del self.providers["pi-lead"]
-
-    def test_a_computer_without_the_coordinators_files_needs_no_such_instance(self):
-        saved = self.providers.pop("coordinator")
-        self.assertEqual(self.compare(), [("seat-models", "coordinator"), ("coordinator", "providerInstances")])
-        self.assertEqual(self.compare(coordinated=False), [])
-        for target in ("claudeAgent", None):  # another binding is wrong with or without the files
-            self.models["coordinator"]["instanceId"] = target
-            self.assertEqual(self.compare(coordinated=False), [("seat-models", "coordinator")])
-        self.models["coordinator"]["instanceId"] = "coordinator"
-        self.models["lead"]["instanceId"] = "coordinator"
-        self.assertEqual(self.compare(coordinated=False), [("seat-models", "lead")])
-        self.models["lead"]["instanceId"] = "antigravity"
-        self.providers["coordinator"] = dict(saved, enabled=False)  # an instance that exists is checked as everywhere else
-        self.assertEqual(self.compare(coordinated=False), [("seat-models", "coordinator"), ("coordinator", "enabled")])
 
     def test_the_pod_needs_no_codex_or_cursor_instance(self):
-        del self.providers["pi"], self.providers[JUDGE], self.providers["cursor"]
+        del self.providers["pi"], self.providers["cursor"]
         for key in ("builder", "computer"):
             self.models[key]["instanceId"] = "antigravity"
         self.models["reviewers"].pop()
@@ -734,49 +657,6 @@ class Providers(unittest.TestCase):
         self.assertEqual(self.compare(POD), [("seat-models", "builder")])
         del self.providers["antigravity"]
         self.assertIn(("antigravity", "providerInstances"), self.compare(POD))
-
-    def test_short_flag_stops_previous_option_values(self):
-        self.assertEqual(hp.launch_options(["--settings", "one", "-v", "extra", "--tools=NoTools"]),
-                         {"--settings": ["one"], "--tools": ["NoTools"]})
-        self.providers["coordinator"]["config"]["launchArgs"] += " -v extra"
-        self.assertEqual(self.compare(), [])
-
-    def test_special_settings(self):
-        self.providers["coordinator"]["displayName"] = "hidden-name"
-        self.assertIn(("coordinator", "displayName"), self.compare())
-        for key in ("coordinator", CHAT):
-            self.providers[key]["environment"] = []
-            self.providers[key]["config"]["autoCompactWindow"] = 500000
-            self.assertIn((key, "autoCompactWindow"), self.compare())
-            self.assertIn((key, "CLAUDE_CODE_FIZZY_GROVE"), self.compare())
-        self.assertIn((CHAT, "CLAUDE_CODE_DISABLE_ADVISOR_TOOL"), self.compare())
-
-    def test_coordinator_permissions_are_independent_of_provider_parity(self):
-        self.coordinator = {"permissions": {"deny": ["Artifact"]}}
-        self.assertEqual(self.compare(), [])
-
-    def test_homelab_flags_and_settings(self):
-        config = self.providers[CHAT]["config"]
-        args = config["launchArgs"]
-        for flag in ("--settings", "--strict-mcp-config", "--mcp-config"):
-            config["launchArgs"] = args.replace(flag, "--other")
-            self.assertIn((CHAT, flag), self.compare())
-            config["launchArgs"] = args + " " + flag
-            self.assertIn((CHAT, flag), self.compare())
-        config["launchArgs"] = args.replace("homelab-chat", "hidden-other")
-        self.assertIn((CHAT, "--settings"), self.compare())
-        self.assertIn((CHAT, "--mcp-config"), self.compare())
-        config["launchArgs"] = args
-        for hooks in ([{"hooks": "hidden-invalid"}], []):
-            self.chat["hooks"]["PreToolUse"] = hooks
-            self.assertEqual(self.compare(), [(CHAT, "settings")])
-        self.chat["hooks"] = self.expected[CHAT]["hooks"]
-        self.chat["permissions"]["allow"] = []
-        self.assertEqual(self.compare(), [(CHAT, "settings")])
-        self.chat["permissions"] = self.expected[CHAT]["permissions"]
-        for servers in ({}, {"hindsight": {}, "hidden-server": {}}, {"hidden-server": {}}):
-            self.servers = servers
-            self.assertIn((CHAT, "mcpServers"), self.compare())
 
 
 class Installation(unittest.TestCase):
@@ -812,7 +692,6 @@ class Installation(unittest.TestCase):
             shutil.copytree(cls.offline / directory, root / directory)
         for file in (*WRAPPERS.values(), ".chezmoidata.toml", source_tree.EXTERNALS,
                      *(src for src, _ in hp.HOOK_MODIFIERS.values()), "dot_local/bin/executable_agent-check",
-                     "dot_claude/fleet/seat-scout.json.tmpl", "dot_claude/fleet/seat-homelab-chat.json.tmpl",
                      "dot_local/user_scripts/executable_apply_harness_config.sh"):
             (root / file).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(cls.offline / file, root / file)
@@ -833,6 +712,9 @@ class Installation(unittest.TestCase):
                                               "tests/cursor/test_parity.py", "tests/antigravity/test_parity.py"}))
             self.assertEqual({name for name, path in M["outputs"].items() if path in paths},
                              set(home.spec["variants"]))
+            fleet = {f["item"] for f in hp.fleet_failures(profile, paths)}  # the pull request check: only the work computer gets these files
+            self.assertEqual(fleet, {p for p in paths if p.startswith(".claude/fleet")} if profile == WORK else set())
+            self.assertEqual(".claude/fleet/seat-lead.json" in fleet, profile == WORK)
             hook_files = hp.hook_files(self.offline, profile, home.spec["variants"])
             expected = {str(p) for p in hook_files.values()}
             all_files = hp.hook_files(self.offline, "personal", M["profiles"]["personal"]["variants"])
@@ -855,6 +737,33 @@ class Installation(unittest.TestCase):
                 self.assertIn(".codex/AGENTS.md", paths)
         with ThreadPoolExecutor(3) as pool:
             list(pool.map(managed, M["profiles"]))
+
+    def written(self, source, pod, system):
+        """What the pull request check says about the settings that `source` writes into T3 on one kind of machine."""
+        home = self.scratch_home(POD if pod else "personal", source)
+        script = home.chezmoi("execute-template", "--override-data", json.dumps({"chezmoi": {"os": system}}), stdin=(source / SETTINGS).read_text())
+        return [(f["harness"], f["item"]) for f in hp.set_up_failures(home.profile, hp.written_set_ups(script))]
+
+    def test_example_7_a_separate_claude_set_up_fails_the_pull_request_check_and_is_named(self):
+        """Someone adds a separate Claude set-up again, and the check of the pull request fails."""
+        machines = ((False, "linux"), (False, "darwin"), (True, "linux"))
+        for pod, system in machines:
+            self.assertEqual(self.written(self.offline, pod, system), [], (pod, system))
+        changed = self.root / "set-up-again"
+        shutil.copytree(self.offline, changed, symlinks=True)
+        text = (changed / SETTINGS).read_text()
+        anchor = "# WANT stays on one line"
+        self.assertEqual(text.count(anchor), 1)
+        for name in ("seat-lead", "a-new-name"):
+            (changed / SETTINGS).write_text(text.replace(anchor, '{{- $want = set $want "%s" (dict "driver" "claudeAgent") }}\n{{- $owned = append $owned "%s" }}\n' % (name, name) + anchor))
+            for pod, system in machines:
+                self.assertEqual(self.written(changed, pod, system), [(name, "separate set-up")], (pod, system))
+        # the same for its files: let them through to every machine again
+        ignore = (changed / ".chezmoiignore").read_text()
+        self.assertEqual(ignore.count("\n!.claude/fleet\n"), 1)
+        (changed / ".chezmoiignore").write_text(ignore + "\n!.claude/fleet\n")
+        paths = self.scratch_home("personal", changed).chezmoi("managed").splitlines()
+        self.assertIn(".claude/fleet/seat-lead.json", [f["item"] for f in hp.fleet_failures("personal", paths)])
 
     def test_wrappers_and_changed_canonical_inputs(self):
         private = self.private_source("changed")
@@ -1017,14 +926,21 @@ class Installation(unittest.TestCase):
         settings.write_text(json.dumps({"extensions": ["-" + extension.removeprefix(".pi/agent/")]}))
         self.assertEqual(check(pair, "cursor"), [("guard", "pi", "browse-only")])
 
+    def test_example_2_a_file_this_profile_does_not_have_is_not_asked_for(self):
+        door = ".local/share/agent-harness/hooks/door.json"
+        home = self.homes["personal", "all"]
+        self.assertFalse((home.home / door).exists())
+        found = hp.check_hooks(home.source, home.home, home.profile, home.spec["variants"], home.execute)
+        self.assertEqual([f["item"] for f in found if f["kind"] == "hook-file"], [])
+
     def test_when_t3_is_checked(self):
-        fixture, providers = self.t3_home()
+        fixture, _ = self.t3_home()
         home = fixture.home
 
         def inspect(profile="personal", deployment="personal", required=False):
             row = dict(failures=[], t3_checked=False)
             system = "linux" if sys.platform.startswith("linux") else "darwin"
-            hp.inspect_t3(home, profile, dict(profile=deployment, os=system), required, row, fixture.execute)
+            hp.inspect_t3(home, profile, dict(profile=deployment, os=system), required, row)
             return [(f["harness"], f["item"]) for f in row["failures"]], row["t3_checked"]
 
         partial = ([("installation", "providerInstances")], False)
@@ -1036,12 +952,6 @@ class Installation(unittest.TestCase):
             saved = path.rename(home / "saved")
             self.assertEqual(inspect(), partial)
             saved.rename(path)
-        del providers["coordinator"]
-        settings.write_text(json.dumps({"providerInstances": providers}))
-        self.assertEqual(inspect(), ([], True))
-        (home / hp.COORDINATOR).parent.mkdir(parents=True)
-        (home / hp.COORDINATOR).write_text("{}")
-        self.assertEqual(inspect(), ([("seat-models", "coordinator"), ("coordinator", "providerInstances")], True))
         settings.unlink()
         models.unlink()
         self.assertEqual(inspect(), ([], False))
@@ -1209,11 +1119,9 @@ class Installation(unittest.TestCase):
         fixture = self.scratch_home()
         fixture.install("skills")
         home = fixture.home
-        providers, models = t3_inputs(home)
-        fleet = home / ".claude/fleet"
+        providers, models = t3_inputs()
         if not sys.platform.startswith("linux"):
-            for key in (CHAT, JUDGE, "pi"):
-                del providers[key]
+            del providers["pi"]
         (home / hp.MODELS).parent.mkdir(parents=True)
         (home / hp.MODELS).write_text(json.dumps(models))
         path = home / hp.PROVIDERS
@@ -1224,13 +1132,29 @@ class Installation(unittest.TestCase):
         (home / ".gemini/config/mcp_config.json").touch()
         for name in ("hooks.json", "mcp_config.json"):
             (config / name).symlink_to(home / ".gemini/config" / name)
-        (fleet / "seat-scout.json").write_text(fixture.templates(["dot_claude/fleet/seat-scout.json.tmpl"])[0])
-        (fleet / (CHAT + ".json")).write_text(fixture.templates(["dot_claude/fleet/seat-homelab-chat.json.tmpl"])[0])
-        (fleet / "mcp-homelab-chat.json").write_text(json.dumps({
-            "mcpServers": {"hindsight": {"headers": {"Authorization": "hidden-header"}}}}))
-        external = home / "external settings.json"
-        external.write_text("{}")
         return fixture, providers
+
+    def test_the_live_check_names_what_the_move_left_and_is_clean_after_the_apply(self):
+        """A machine that still has the old set-ups, rows and files, then this checkout's settings script and the moved table."""
+        fixture, providers = self.t3_home()
+        settings, models, old_file = (fixture.home / path for path in (hp.PROVIDERS, hp.MODELS, ".claude/fleet/seat-lead.json"))
+        moved = models.read_text()
+        old = ("claude-judge", "coordinator", "seat-builder", "seat-computer", "seat-homelab-chat", "seat-lead", "seat-reviewer", "seat-scout")
+        settings.write_text(json.dumps({"providerInstances": {**providers, **{name: {"driver": "claudeAgent", "enabled": True} for name in old}}}))
+        models.write_text(json.dumps({**json.loads(moved), "lead": {"instanceId": "seat-lead"}}))
+        old_file.parent.mkdir(parents=True)
+        old_file.write_text("{}")
+        log = fixture.home / "move.jsonl"
+        result = fixture.live(log, "--require-t3")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(sorted((f["harness"], f["item"]) for f in json.loads(result.stdout)["failures"]),
+                         sorted([("claude", ".claude/fleet/seat-lead.json"), *((name, "separate set-up") for name in old), ("seat-models", "lead")]))
+
+        settings.write_text(fixture.modify(fixture.execute((fixture.source / SETTINGS).read_text()), settings.read_text()))
+        models.write_text(moved)
+        old_file.unlink()  # .chezmoiremove does it on an apply: tests/instances/test_retired_claude_files.py
+        result = fixture.live(log, "--require-t3")
+        self.assertEqual((result.returncode, json.loads(result.stdout)["failures"]), (0, []), result.stderr)
 
     def test_a_missing_antigravity_profile_reaches_the_live_result(self):
         fixture, _ = self.t3_home()
@@ -1279,54 +1203,28 @@ class Installation(unittest.TestCase):
             link.unlink()
             link.symlink_to(shared / name)
 
-    def test_scout_checks_the_installed_file_and_the_selected_path(self):
-        fixture, providers = self.t3_home()
-        path = fixture.home / ".claude/fleet/seat-scout.json"
-        log = fixture.home / "scout.jsonl"
-
-        def check(code):
-            result = fixture.live(log, "--require-t3")
-            self.assertEqual(result.returncode, code, result.stderr)
-            self.assertNotIn("hidden-", result.stdout + result.stderr + log.read_text())
-            return [(f["harness"], f["item"]) for f in json.loads(result.stdout)["failures"]]
-
-        self.assertEqual(check(0), [])
-        settings = json.loads(path.read_bytes())
-        self.assertTrue(set(SCOUT_DENIES) <= set(settings["permissions"]["deny"]))
-        other = path.with_name("hidden-other.json")
-        other.write_bytes(path.read_bytes())
-        path.unlink()
-        self.assertEqual(check(1), [(SCOUT, "--settings")])
-        settings["permissions"]["deny"].remove("Write")
-        path.write_text(json.dumps(settings))
-        self.assertEqual(check(1), [(SCOUT, "settings")])
-        providers[SCOUT]["config"]["launchArgs"] = f"--settings '{other}'"
-        (fixture.home / hp.PROVIDERS).write_text(json.dumps({"providerInstances": providers}))
-        self.assertEqual(check(1), [(SCOUT, "--settings")])
-
-    def test_installed_seat_settings_must_match_the_full_policy(self):
+    def test_a_settings_file_of_an_old_set_up_is_reported_and_someone_elses_is_not(self):
         fixture, _ = self.t3_home()
-        fleet = fixture.home / ".claude/fleet"
-        seats = [SCOUT, CHAT] if sys.platform.startswith("linux") else [SCOUT]
-        for name in seats:
-            path = fleet / (name + ".json")
-            policy = json.loads(path.read_bytes())
-            policy["permissions"]["allow"] = ["*"]
-            if name == CHAT:
-                policy["hooks"]["PreToolUse"][0]["hooks"][0]["command"] = "true"
-            path.write_text(json.dumps(policy))
-        result = fixture.live(fixture.home / "policies.jsonl")
-        self.assertEqual(result.returncode, 1, result.stdout)
-        self.assertEqual([(f["harness"], f["item"]) for f in json.loads(result.stdout)["failures"]],
-                         [(name, "settings") for name in seats])
+        fixture.source = self.offline
+        fleet = fixture.home / hp.FLEET
+        (fleet / "worker").mkdir(parents=True)
+        (fleet / "mine.json").write_text("hidden-mine")
+        self.assertEqual(self.old_files(fixture, 0), [])
+        for name in ("seat-scout.json", "judge.json", "worker/CLAUDE.md"):
+            (fleet / name).write_text("hidden-old")
+        self.assertEqual(self.old_files(fixture, 1), [".claude/fleet/judge.json", ".claude/fleet/seat-scout.json", ".claude/fleet/worker/CLAUDE.md"])
 
+    def old_files(self, fixture, code):
+        result = fixture.live(fixture.home / "old-files.jsonl", "--require-t3")
+        self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+        self.assertNotIn("hidden-", result.stdout)
+        failures = json.loads(result.stdout)["failures"]
+        self.assertEqual({f["kind"] for f in failures}, {"fleet-file"} if code else set())
+        return [f["item"] for f in failures]
 
     def test_removing_builder_and_scout_briefs_keeps_their_model_rows(self):
         fixture, _ = self.t3_home()
         fixture.source = self.private_source("reduced-roster")
-        # The retained scout policy now stands on its own, independent of the removed playbook.
-        (fixture.source / "dot_claude/fleet/seat-scout.json.tmpl").write_bytes(
-            (fixture.home / ".claude/fleet/seat-scout.json").read_bytes())
         models = json.loads((fixture.home / hp.MODELS).read_bytes())
         self.assertTrue({"builder", "scout"} <= models.keys())
         source = fixture.source / hp.SOURCE / "seats"
@@ -1351,13 +1249,10 @@ class Installation(unittest.TestCase):
         self.assertEqual([(f["kind"], f["item"]) for f in json.loads(stale.stdout)["failures"]],
                          [("undeclared", "seats/scout.md")])
 
-    def test_t3_launch_settings_and_log(self):
+    def test_a_separate_set_up_in_the_live_settings_is_named_and_logged(self):
         fixture, providers = self.t3_home()
-        home = fixture.home
-        path = home / hp.PROVIDERS
-        fleet = home / ".claude/fleet"
-        external = home / "external settings.json"
-        log = home / "t3.jsonl"
+        path = fixture.home / hp.PROVIDERS
+        log = fixture.home / "t3.jsonl"
 
         def check(code):
             result = fixture.live(log, "--require-t3")
@@ -1367,21 +1262,17 @@ class Installation(unittest.TestCase):
             return json.loads(result.stdout)
 
         self.assertTrue(check(0)["t3_checked"])
-        (fleet / "seat-coordinator.json").write_bytes(external.read_bytes())
-        external.write_text(json.dumps({"permissions": {"deny": ["hidden-tool"]}}))
-        self.assertEqual(check(0)["failures"], [])
-        config = providers["coordinator"]["config"]
-        for args in (config["launchArgs"] + " --settings=hidden-path", "--settings 'hidden-open", "", "--settings /absent"):
-            config["launchArgs"] = args
-            path.write_text(json.dumps({"providerInstances": providers}))
-            self.assertIn("--settings", [f["item"] for f in check(1)["failures"]])
+        for name in OLD_SET_UPS:
+            providers[name] = {"driver": "claudeAgent", "enabled": True, "config": {"launchArgs": "hidden-args"}}
+        path.write_text(json.dumps({"providerInstances": providers}))
+        self.assertEqual({(f["kind"], f["harness"]) for f in check(1)["failures"]}, {("t3", name) for name in OLD_SET_UPS})
         path.write_text("hidden-bad-json")
         self.assertFalse(check(1)["t3_checked"])
         path.unlink()
         partial = fixture.live(log)
         self.assertEqual(partial.returncode, 1)
         self.assertEqual([f["kind"] for f in json.loads(partial.stdout)["failures"]], ["t3"])
-        self.assertEqual(len(log.read_text().splitlines()), 8)
+        self.assertEqual(len(log.read_text().splitlines()), 4)
 
     def test_stale_auxiliary_file(self):
         home = self.homes["personal", "skills"]

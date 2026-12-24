@@ -1,25 +1,26 @@
 # Approved recurring schedules for personal hosts. Five kinds: `t3-workflow` (~/.t3/workflows/), `systemd-user-timer` (a user timer under ~/.config/systemd/user/), `systemd-timer` (a system timer on another host, e.g. pve), `k8s-cronjob` (a CronJob in the homelab cluster), and `t3-task` (a scheduled task in a steward pod's own T3; a model runs).
 # Set `enabled: false` on any entry to pause it immediately without editing workflow code. A durable pause is this file in the repo, then `dotfiles-apply`: every pod start re-applies it.
 # `hosts:` pins an entry to the machines it may run on (hostname, or STEWARD_HOSTNAME), so two personal hosts never run one steward twice.
-# The stewards and the link renewal run on the agent-host pod ([agent-host]; the pod sets STEWARD_HOSTNAME=agent-host). watchdog-hourly runs on both machines, because the plane-sync log and each
-# machine's own T3 links are read where they are written. The user timers (qmd-refresh, plane-sync, mac-backup, mac-backup-restore-check, agent-events, landing-log-copy, main-audit, check-files) need systemd, which the pod has not, so they stay on omarchy.
+# The link renewal and most stewards run on the agent-host pod ([agent-host]; the pod sets STEWARD_HOSTNAME=agent-host). Four stewards run on omarchy, because what they read is written there:
+# steward-obligations and, since 2026-12-23, the three look-back jobs (steward-retro, steward-retro-mistakes-report, steward-retro-intent-replay). watchdog-hourly runs on both machines, because the plane-sync log and each
+# machine's own T3 links are read where they are written. The user timers (qmd-refresh, plane-sync, mac-backup, mac-backup-restore-check, agent-events, main-audit, check-files, t3-nightly) need systemd, which the pod has not, so they stay on omarchy.
 # Michael approved the stewards on 2026-12-02 (token-efficiency on 2026-12-03); each runs on its own durable T3 thread. The alert steward folded into homelab-steward; the budget and homelab stewards run as their own pods (the budget steward's two scheduled tasks are the rows budget-steward-daily-pass and budget-steward-weekly-report; decision page: shartifacts 131bfdb42214f76340a3cc3e).
-# The rows with approved_at 2026-12-04 and "Phase 4 Intent" are the sub-schedules of the legacy x-list, token-efficiency, retro and board leads, ported to the pod under the Phase 4 Intent
+# The rows with approved_at 2026-12-04 and "Phase 4 Intent" are the sub-schedules of the legacy token-efficiency, retro and board leads, ported to the pod under the Phase 4 Intent
 # (shartifacts ca78dc4c37b773e42e416476) Michael approved, with link-renew-daily, which replaces the coordinator's lead-renew.
 # The qmd-refresh timer's ExecCondition (qmd_refresh_check.py enabled) reads its `enabled:` and `hosts:` here: `enabled: false` skips every run at once, no apply.
 # `plane-sync` is a systemd user timer, not a T3 workflow: no model runs (docs/plane-sync.md). Its `plane-sync all --scheduled` reads this row on every start.
 # `t3-task` rows record T3 schedules, including one-off reminders and recurring agent tasks. Pause them in the host's T3.
 # Where present, `task_id` is the exact T3 id. The key omits its colon. Nothing here reads `task_id` or `enabled` for these rows.
 version: 1
+# Which other linked T3 computers the look-back jobs read (steward-retro and steward-retro-mistakes-report): the one setting for it, read when a job starts. An empty list, or none, means only the computer the job runs on.
+# A computer that is linked and not listed is never read. One row a line, as JSON: `id` (`t3 environment list`), `name` for the reports, `folder` where the helper's thread opens there (an existing one, by its full path),
+# and `model` for a computer without the app of this machine's scout model. The parser is linkedComputers in workflow_clients/look-back.ts: a list it cannot read stops the job and is reported.
+look_back_computers:
+  - {"id": "7ad32af8-9b48-4bfa-b26c-11941e5aadac", "name": "agent-host", "folder": "/home/agent/.t3/scratch"}
+  - {"id": "20ae0de8-5e82-4a28-8a23-04297a811dd2", "name": "budget-steward", "folder": "/data/agent/work", "model": {"instanceId": "pi", "model": "steward-hub/claude-sonnet-5-5"}}
+  - {"id": "b02c9d78-14e1-42cf-8bdf-6212a10bb917", "name": "homelab-steward", "folder": "/home/agent/.t3/scratch"}
+  - {"id": "03a02725-381c-482f-8342-759723cd7110", "name": "spotify-steward", "folder": "/home/agent/spotify-steward"}
 schedules:
-  steward-x-list:
-    kind: t3-workflow
-    schedule: "daily 06:00"
-    enabled: false
-    hosts: [agent-host]
-    approved_by: michael
-    approved_at: "2026-12-02"
-    notes: "Daily X list scan for blocklist and bot-phrase candidates (read-only)."
   steward-token-efficiency:
     kind: t3-workflow
     schedule: "daily 08:00"
@@ -32,10 +33,10 @@ schedules:
     kind: t3-workflow
     schedule: "daily 17:30"
     enabled: true
-    hosts: [agent-host]
+    hosts: [omarchy]
     approved_by: michael
     approved_at: "2026-12-02"
-    notes: "Daily retro of recurring mistakes and friction, plus the weekly retro on Mondays (read-only)."
+    notes: "Daily retro of recurring mistakes and friction, plus the weekly retro on Mondays (read-only). A read-only helper on each computer of look_back_computers counts what happened there. On omarchy since 2026-12-23 (before that on agent-host): the work and its logs are there."
   steward-board-grooming:
     kind: t3-workflow
     schedule: "daily 07:00"
@@ -44,14 +45,6 @@ schedules:
     approved_by: michael
     approved_at: "2026-12-02"
     notes: "Daily GitHub and Plane board hygiene and stale PR/issue check (read-only)."
-  steward-x-list-audit:
-    kind: t3-workflow
-    schedule: "daily 12:00"
-    enabled: false
-    hosts: [agent-host]
-    approved_by: "michael (Phase 4 Intent, shartifacts ca78dc4c37b773e42e416476)"
-    approved_at: "2026-12-04"
-    notes: "Sunday X blocklist audit: runs on Sundays only (the other days log a skip), read-only."
   steward-token-burn-rate:
     kind: t3-workflow
     schedule: "every 30 minutes"
@@ -64,18 +57,18 @@ schedules:
     kind: t3-workflow
     schedule: "daily 07:30"
     enabled: true
-    hosts: [agent-host]
+    hosts: [omarchy]
     approved_by: "michael (Phase 4 Intent, shartifacts ca78dc4c37b773e42e416476)"
     approved_at: "2026-12-04"
-    notes: "Monday weekly mistakes report (model-free; logs the page URL, never wakes a model); other days log a skip."
+    notes: "Monday weekly mistakes report (logs the page URL; the only model is a read-only helper on each computer of look_back_computers, which counts what happened there); other days log a skip. On omarchy since 2026-12-23 (before that on agent-host): the logs it counts are there."
   steward-retro-intent-replay:
     kind: t3-workflow
     schedule: "daily 08:00"
     enabled: true
-    hosts: [agent-host]
+    hosts: [omarchy]
     approved_by: "michael (Phase 4 Intent, shartifacts ca78dc4c37b773e42e416476)"
     approved_at: "2026-12-04"
-    notes: "Monday weekly intent replay of merged PRs, read-only; other days log a skip."
+    notes: "Monday check of the week's merged PRs against the requests they name: the newest 10 that name one, picked by code. Read-only; other days log a skip. On omarchy since 2026-12-23 (before that on agent-host): the approved requests it checks against are there."
   steward-board-gaps:
     kind: t3-workflow
     schedule: "daily 07:20"
@@ -148,14 +141,6 @@ schedules:
     approved_by: michael
     approved_at: "2026-12-06"
     notes: "agent-events exporter (agent-events.timer; starts 5 seconds after load, then every 2 minutes; no model call). Michael approved on 2026-12-06 (ask 11, answer a). Off since 2026-12-22: the timer is retired and its units are removed; the database it filled stays. Way back: agentEvents.enabled: true in the chezmoi data, enabled: true here, then dotfiles-update with a --take-source for each of the two units (docs/agent-kit-frozen.md, Turning the timer on again): a plain run holds them as files you deleted."
-  landing-log-copy:
-    kind: systemd-user-timer
-    schedule: "daily 08:00 UTC"
-    enabled: false
-    hosts: [omarchy]
-    approved_by: ""
-    approved_at: ""
-    notes: "Not approved yet, so the timer stays off. Daily copy of the cut-down landing log to the agent host (landing-log-copy.timer; mistakes-report/copy_landing_log.py; no model call). From 2026-12-22 the copy was the last step of the daily cost snapshot, which is retired; a timer of its own is a new schedule and needs the owner's yes. After the yes: fill in approved_by and approved_at, set enabled: true, then dotfiles-apply. enabled: false stops it at the next apply, not at once."
   main-audit:
     kind: systemd-user-timer
     schedule: "daily 09:00 UTC"
@@ -172,6 +157,14 @@ schedules:
     approved_by: michael
     approved_at: "2026-12-22"
     notes: "Ten-minute look at the files of the safety checks (check-files.timer; hooks/check_files_watch.py; no model call). `enabled: false` stops the timer at the next apply."
+  t3-nightly:
+    kind: systemd-user-timer
+    schedule: "daily 13:06 UTC"
+    enabled: true
+    hosts: [omarchy]
+    approved_by: michael
+    approved_at: "2026-12-24"
+    notes: "Approved with 'Build it'. Has T3 update itself and the agent programs on the machines that are on in t3-nightly.json, one at a time (t3-nightly.timer; t3-nightly/t3_nightly.py; no model call; docs/t3-nightly.md). T3 on this computer restarts on nights with a new build, after the agent host and the stewards. Off: touch ~/.config/agent-harness/t3-nightly.off."
   pve-pool01-replicate:
     kind: systemd-timer
     schedule: "daily 04:15 PST"

@@ -41,17 +41,13 @@ class ShippedFileTest(unittest.TestCase):
         text = SHIPPED.read_text()
         names = re.findall(r"^  ([A-Za-z0-9_-]+):\s*$", text, re.M)
         self.assertGreaterEqual(len(names), 14)
-        # every row names who approved it and when, and every row is on except agent-events (retired 2026-12-22, docs/agent-kit-frozen.md) the two x-list schedules (stopped 2026-12-23) and the two old Claude checks (docs/allowance-warning.md).
-        # landing-log-copy waits for the owner's yes: it is off and names nobody.
+        # every row names who approved it and when, and every row is on except agent-events (retired 2026-12-22, docs/agent-kit-frozen.md) and the two old Claude checks (docs/allowance-warning.md).
         for name in names:
             with self.subTest(entry=name):
                 entry = re.search(r"^  %s:\n((?:    .*\n|\n)*)" % re.escape(name), text, re.M).group(1)
                 host = re.search(r"hosts: \[([^\],]+)", entry).group(1).strip()
-                self.assertEqual(gate.approval(text, host, name), (False, "disabled") if name in ("agent-events", "landing-log-copy", "steward-x-list", "steward-x-list-audit", "steward-token-efficiency", "steward-token-burn-rate") else (True, "ok"))
+                self.assertEqual(gate.approval(text, host, name), (False, "disabled") if name in ("agent-events", "steward-token-efficiency", "steward-token-burn-rate") else (True, "ok"))
                 entry_lines = entry.splitlines()
-                if name == "landing-log-copy":
-                    self.assertEqual((gate.entry_scalar(entry_lines, "approved_by"), gate.entry_scalar(entry_lines, "approved_at")), ("", ""))
-                    continue
                 self.assertNotEqual(gate.entry_scalar(entry_lines, "approved_by"), "")
                 self.assertRegex(gate.entry_scalar(entry_lines, "approved_at"), gate.APPROVED_AT)
 

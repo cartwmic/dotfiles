@@ -144,7 +144,7 @@ class Gate(unittest.TestCase):
     def test_not_managed_where_the_gate_is_closed(self):
         cases = [("personal Linux, no container, no env", dict(container=False), None),
                  ("omarchy with a stray STEWARD_HOSTNAME=agent-host", dict(container=False), "agent-host"),
-                 ("the coordinatord container (container mode, no env)", dict(), None),
+                 ("another container (container mode, no env)", dict(), None),
                  ("container mode, another host name", dict(), "omarchy"),
                  ("axon-work-computer with the env", dict(profile="axon-work-computer", container=False, data=WORK), "agent-host"),
                  ("termux with the env", dict(profile="termux", container=False, data=TERMUX), "agent-host")]
@@ -155,7 +155,7 @@ class Gate(unittest.TestCase):
     def test_the_default_container_script_set_is_unchanged_by_the_new_script(self):
         scripts = {p for p in Box(self).managed() if p[:2].isdigit() and p.endswith(".sh") and "/" not in p}
         self.assertNotIn(SCRIPT, scripts)
-        self.assertEqual(len(scripts), 9)
+        self.assertEqual(len(scripts), 8)
 
 
 class Write(unittest.TestCase):

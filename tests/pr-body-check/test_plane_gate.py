@@ -87,8 +87,8 @@ exit 0
 '''
 
 
-def pr(title="feat: x", branch="feature/x", files=("a.py",), body="", changed=None):
-    return {"title": title, "headRefName": branch, "files": [{"path": p} for p in files], "changedFiles": len(files) if changed is None else changed, "body": body}
+def pr(title="feat: x", branch="feature/x", files=("a.py",), body=""):
+    return {"title": title, "headRefName": branch, "files": [{"path": p} for p in files], "changedFiles": len(files), "body": body}
 
 
 def green():
@@ -240,7 +240,7 @@ class PlaneKey(Gate):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.lines("plane"), ["exists AGENT-12"])
         self.assertEqual(self.lines("order"), [], "personal never starts node: no coordinator check, no thread check for a body-only form")
-        self.assertEqual([(r["mode"], r["outcome"]) for r in self.rows()], [("gate", "ok"), ("degraded", "degraded")])
+        self.assertEqual([(r["mode"], r["outcome"]) for r in self.rows()], [("gate", "ok")])
 
     def test_crlf_pr_body_from_github_json_passes(self):
         self.set_pr(pr(body="Summary.\r\n\r\nPlane: AGENT-12\r\n"))
@@ -252,7 +252,7 @@ class PlaneKey(Gate):
         result = self.run_shim("cartwmic/dotfiles", "12")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.lines("plane"), ["exists AGENT-12"])
-        self.assertIn("pr view 12 --json body,title,headRefName,files,changedFiles --repo cartwmic/dotfiles", self.lines("gh")[0])
+        self.assertIn("pr view 12 --json body --repo cartwmic/dotfiles", self.lines("gh")[0])
         order = self.lines("order")
         self.assertTrue(order[0].startswith("public-text-check "), "the gate ran first and passed; public-text-check is next")
         self.assertEqual([x for x in order if x.startswith("node")], [], "personal never starts the coordinator check")
@@ -269,6 +269,7 @@ class PlaneKey(Gate):
             with self.subTest(body=body):
                 self.assertEqual(self.run_shim("--body-file", self.body_file(body)).returncode, 1)
         self.refused(self.run_shim("--body-file", self.body_file("No key here.\n")), 1, "key-missing")
+        self.assertIn("`pr-open` fills this line in", self.run_shim("--body-file", self.body_file("No key here.\n")).stderr)
         self.assertEqual(self.lines("plane"), [], "no Plane call without a key")
 
     def test_a_malformed_key_is_refused_before_any_plane_call(self):
@@ -308,16 +309,12 @@ class PlaneKey(Gate):
         self.assertEqual(self.lines("plane"), ["exists AGENT-12", "exists AGENT-13"])
         self.refused(self.run_shim("--body-file", self.body_file("Plane: AGENT-12\nPlane: AGENT-99\n")), 1, "plane-key")
 
-    def test_stdin_body_is_buffered_once_and_both_the_gate_and_the_native_body_rules_read_it(self):
-        out = self.dir / "claims-out.md"
-        result = self.run_shim("--body-file", "-", "--title", "T", "--claims-out", str(out), stdin="Body.\n\nPlane: AGENT-12\n")
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self.lines("plane"), ["exists AGENT-12"])
-        self.assertEqual(out.read_text(), "Body.\n\nPlane: AGENT-12\n", "the second reader (the native rules, which copy the body to --claims-out) got the whole buffered body, not an emptied stdin")
-        self.assertEqual(self.lines("order"), [], "no coordinator check started")
-        self.assertEqual([p for p in os.listdir(tempfile.gettempdir()) if p.startswith("pr-body-check-stdin.") and (Path(tempfile.gettempdir()) / p).stat().st_mtime > self.dir.stat().st_mtime - 5], [],
-                         "the buffer is removed")
-        self.refused(self.run_shim("--body-file=-", stdin="Body.\n"), 1, "key-missing")
+    def test_the_body_can_come_from_stdin(self):
+        for form in (("--body-file", "-"), ("--body-file=-",)):
+            result = self.run_shim(*form, "--title", "T", stdin="Body.\n\nPlane: AGENT-12\n")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual((self.lines("plane"), self.lines("order")), (["exists AGENT-12"], []), "no coordinator check started")
+            self.refused(self.run_shim(*form, stdin="Body.\n"), 1, "key-missing")
 
     def test_the_gate_runs_before_public_text_and_the_coordinator_check(self):
         self.set_pr(pr(body="no key"))
@@ -332,34 +329,25 @@ class PlaneKey(Gate):
         self.assertNotIn("secret", self.pbc_log.read_text())
 
 
-class PlaneNoneExemption(Gate):
-    PINS = {
-        "loop-engine-pin": ("cartwmic/dotfiles", "feat(loop-engine): bump pins to 0.9.0", "loop-engine-v0.9.0",
-                            ["dot_config/mise/config.toml", "dot_local/share/agent-harness/canonical/skills/x/SKILL.md"]),
-        "loop-engine-release-prep": ("cartwmic/loop-engine", "release: prepare v0.9.0", "release/0.9.0", ["CHANGELOG.md", "Cargo.toml", "Cargo.lock"]),
-    }
-
+class PlaneNoneIsRefused(Gate):
     KIT_PIN = ["dot_local/share/agent-kit/package.json", "dot_local/share/agent-kit/package-lock.json"]
-    RETIRED = {   # what the two agent-kit version scripts made: retired, so each is a pull request like any other (docs/agent-kit-frozen.md)
+    RETIRED = {   # what the retired version scripts made: each is a pull request like any other
         "agent-kit pin": ("cartwmic/dotfiles", "chore(agent-kit): pin @cartwmic/agent-kit 1.2.3", "agent-kit-v1.2.3", KIT_PIN),
         "agent-kit release": ("cartwmic/agent-kit", "release: v1.2.3", "release/1.2.3", ["package.json", "package-lock.json"]),
-        "a loop-engine pin that also moves the agent-kit pin": ("cartwmic/dotfiles", "feat(loop-engine): bump pins to 0.9.0", "loop-engine-v0.9.0", ["dot_config/mise/config.toml", *KIT_PIN]),
+        "loop-engine pin": ("cartwmic/dotfiles", "feat(loop-engine): bump pins to 0.9.0", "loop-engine-v0.9.0", ["dot_config/mise/config.toml"]),
+        "loop-engine release": ("cartwmic/loop-engine", "release: prepare v0.9.0", "release/0.9.0", ["CHANGELOG.md", "Cargo.toml", "Cargo.lock"]),
     }
 
     def merge(self, repo, **kw):
         self.set_pr(pr(**kw))
         return self.run_shim(repo, "12")
 
-    def test_an_agent_kit_version_pr_needs_a_work_item_like_any_other_and_passes_with_one(self):
+    def test_a_version_pr_of_a_retired_script_needs_a_work_item_like_any_other_and_passes_with_one(self):
         for label, (repo, title, branch, files) in self.RETIRED.items():
             made = dict(title=title, branch=branch, files=files)
             for body in ("", "Plane: none (script-made)\n"):
                 with self.subTest(label=label, body=body):
-                    self.pbc_log.unlink(missing_ok=True)
-                    refused = self.merge(repo, body=body, **made)
-                    self.refused(refused, 1)
-                    self.assertNotIn("agent-kit pin", refused.stderr)   # the list of script-made kinds in the refusal
-                    self.assertNotIn("exempt", [row["outcome"] for row in self.rows()])
+                    self.refused(self.merge(repo, body=body, **made), 1)
             with self.subTest(label=label, body="a real key"):
                 self.assertEqual(self.merge(repo, body="Plane: AGENT-12\n", **made).returncode, 0)
 
@@ -368,39 +356,6 @@ class PlaneNoneExemption(Gate):
             with self.subTest(body=body):
                 self.refused(self.merge("cartwmic/dotfiles", body=body), 1)
         self.assertEqual(self.lines("plane"), [])
-
-    def test_each_script_made_kind_passes_with_none_or_no_line_and_the_use_is_logged(self):
-        for kind, (repo, title, branch, files) in self.PINS.items():
-            for body in ("", "Plane: none\n", "Plane: none (script-made)\n"):
-                with self.subTest(kind=kind, body=body):
-                    self.pbc_log.unlink(missing_ok=True)
-                    result = self.merge(repo, title=title, branch=branch, files=files, body=body)
-                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                    row = self.rows()[0]
-                    self.assertEqual((row["outcome"], row["kind"], row["pr"], row["repo"]), ("exempt", kind, "12", repo))
-        self.assertEqual(self.lines("plane"), [], "an exempt PR needs no Plane call")
-
-    def test_a_pin_pr_that_does_carry_a_real_key_is_checked_like_any_other(self):
-        repo, title, branch, files = self.PINS["loop-engine-pin"]
-        self.assertEqual(self.merge(repo, title=title, branch=branch, files=files, body="Plane: AGENT-12\n").returncode, 0)
-        self.assertEqual(self.lines("plane"), ["exists AGENT-12"])
-
-    def test_the_right_title_with_a_wrong_file_branch_repo_or_unlisted_file_is_refused(self):
-        repo, title, branch, files = self.PINS["loop-engine-pin"]
-        for label, kw in (("extra file", dict(files=files + ["dot_local/bin/executable_gh"])), ("only a foreign file", dict(files=["README.md"])), ("wrong branch", dict(branch="feature/x")),
-                          ("wrong title", dict(title="feat(loop-engine): something else")), ("no files", dict(files=[])), ("truncated list", dict(changed=len(files) + 1)),
-                          ("repo", dict(repo="cartwmic/other"))):
-            with self.subTest(label=label):
-                args = dict(title=title, branch=branch, files=files, body="Plane: none\n")
-                repo_used = args.pop("repo", repo)
-                args.update({k: v for k, v in kw.items() if k != "repo"})
-                self.refused(self.merge(kw.get("repo", repo), **args), 1)
-
-    def test_none_is_never_accepted_where_no_pr_exists_yet(self):
-        repo, title, branch, files = self.PINS["loop-engine-pin"]
-        self.set_pr(pr(title=title, branch=branch, files=files))
-        for body in ("Plane: none\n", ""):
-            self.refused(self.run_shim("--body-file", self.body_file(body), "--repo", repo, "--title", title), 1)
 
 
 class ProfileFailsClosed(Gate):
@@ -444,17 +399,12 @@ class CoordinatorAbsent(Gate):
         self.set_pr(pr(body="Plane: AGENT-12\n"), rollup)
         return self.run_shim("cartwmic/dotfiles", "12", *args, **kw)
 
-    def test_the_merge_form_runs_the_native_rules_names_the_ones_it_did_not_run_and_still_reads_threads(self):
+    def test_the_merge_form_checks_the_heads_runs_and_then_reads_threads(self):
         result = self.merge()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("native rules only", result.stderr)
-        self.assertIn("rules not run", result.stderr)
-        self.assertIn("known-limits-record", result.stderr)
-        self.assertNotIn("ledger", result.stderr)
         self.assertEqual([x for x in self.lines("order") if x.startswith("node")], [])
         self.assertEqual(self.lines("order")[-1], "ci-main-status --threads cartwmic/dotfiles 12", "the thread check still runs last")
-        degraded = [r for r in self.rows() if r["mode"] == "degraded"]
-        self.assertEqual((degraded[0]["outcome"], degraded[0]["lost"] > 0), ("degraded", True))
+        self.assertEqual([(r["mode"], r["outcome"]) for r in self.rows()], [("gate", "ok"), ("degraded", "degraded")])
 
     def test_real_retry_through_the_shared_cli_and_missing_id_refusal(self):
         api = json.loads((ROOT / "tests/t3-workflows/fixtures/ci-retry.json").read_text())
@@ -544,19 +494,6 @@ class CoordinatorAbsent(Gate):
         self.set_pr(pr(body="Plane: AGENT-12\n"), [])
         self.assertEqual(self.run_shim("cartwmic/dotfiles", "12", "--skip-intent-review").returncode, 0)
         self.assertEqual(self.run_shim("--body-file", self.body_file("Plane: AGENT-12\n")).returncode, 0)
-
-    def test_claims_out_for_pr_open_gets_the_body_and_a_raw_claim_token_is_refused(self):
-        out = self.dir / "rendered.md"
-        body = self.body_file("Body text.\n\nPlane: AGENT-12\n")
-        self.assertEqual(self.run_shim("--body-file", body, "--claims-out", str(out), "--repo", "cartwmic/dotfiles").returncode, 0)
-        self.assertEqual(out.read_text(), "Body text.\n\nPlane: AGENT-12\n")
-        token = "{" + "{claim:ran-1}" + "}"
-        result = self.run_shim("--body-file", self.body_file("Plane: AGENT-12\nProof: %s\n" % token), "--claims-out", str(self.dir / "o2.md"))
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("claim token", result.stderr)
-        self.assertIn("Write the evidence in plain text", result.stderr)
-        self.assertNotIn("git/coordinator", result.stderr, "the refusal no longer sends the writer to restore the legacy checkout")
-        self.assertFalse((self.dir / "o2.md").exists())
 
     def test_an_explicit_coordinator_repo_is_not_read_on_personal(self):
         result = self.run_shim("cartwmic/dotfiles", "12", env_extra={"COORDINATOR_REPO": str(self.dir / "nope")})

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 
-"""Watchdog crash, triage and journal compatibility checks.
+"""Watchdog crash, routing and journal compatibility checks.
 """
 from __future__ import annotations
 
@@ -11,40 +11,14 @@ import node_worker  # noqa: E402
 from harness_lib import WATCHDOG, WATCHDOG_SETUP, WATCHDOG_END, run_harness, workflow_source  # noqa: E402
 
 
-WATCHDOG_FAILURE_IDS = WATCHDOG_SETUP + r"""
-reset();
-const {summarizeCandidates} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
-const now = Date.now();
-const scan = () => scanAndTell(now);
-function distinctFailures(counter, ...ticks) {
-  for (const tick of ticks) same([tick[counter],tick.details.length], [1,1], counter+' counted once');
-  distinctIdentities(counter, ...ticks);
-}
-function distinctIdentities(counter, ...ticks) {
-  const summary = summarizeCandidates(ticks[0]);
-  const ids = new Set(), fingerprints = new Set();
-  for (const tick of ticks) {
-    same(tick.failureIds?.length, 1, counter+' one failure ID');
-    same(summarizeCandidates(tick), summary, counter+' identical summary');
-    same(tick.details, ticks[0].details, counter+' identical public evidence');
-    ids.add(tick.failureIds[0]);
-    fingerprints.add(watchdogMod.alertFingerprint(summary, tick.details, tick.failureIds));
-  }
-  same(ids.size, ticks.length, counter+' distinct failure IDs');
-  same(fingerprints.size, ticks.length, counter+' distinct fingerprints');
-  same(JSON.stringify([ticks,logRows(),sends()]).includes('private-'), false, counter+' keeps hidden evidence private');
-}
-"""
-
-
 class T3WorkflowsTests(unittest.TestCase):
     # 35 s alone, one Node run of the whole watchdog scenario. CI's fast job sets FAST_LANE_SKIP_WATCHDOG=1 and skips it (dotfiles#1941); the full lane (scripts/ci-par.py, CRASH_ID) and a
     # direct run leave it unset and run it, and a PR that changes the watchdog's files runs it in its own ci.yml step.
     @unittest.skipIf(os.environ.get("FAST_LANE_SKIP_WATCHDOG") == "1", "runs in the full lane and on a PR that changes the watchdog's files, not in the fast job")
-    def test_watchdog_is_crash_aware_logs_every_scan_first_and_triages_only_on_candidates(self):
+    def test_watchdog_is_crash_aware_and_logs_every_scan_first(self):
         run_harness("watchdog", WATCHDOG)
 
-    def test_clean_scan_and_replayed_standing_counts_never_send_or_ask(self):
+    def test_a_clean_scan_never_sends_or_asks(self):
         run_harness("watchdog-silence", WATCHDOG_SETUP + r"""
 reset();
 setSendMode('ok');
@@ -53,114 +27,31 @@ const before = sends().length;
 for (const host of ['omarchy', 'agent-host', 'agent-host']) {
   process.env.STEWARD_HOSTNAME = host;
   const {result} = await runAsync(WD, {});
-  same([result.outcome, result.candidateCount, result.triage], ['healthy', 0, 'skipped'], host);
+  same([result.outcome, result.candidateCount], ['healthy', 0], host);
 }
-const clean = script.journal['scan-recent-logs'];
-script.replayJournal = {'scan-recent-logs': {...clean, candidateCount: 1, planRepeatFlagged: 1}};
-same((await runAsync(WD, {})).result.outcome, 'healthy', 'a replay with only standing flags');
-same([asks.length, sends().length - before, calls(triageCalls).length], [0, 0, 0], 'no cards, Coordinator wakes or triage');
+same([asks.length, sends().length - before], [0, 0], 'no cards and no Coordinator wakes');
 same(wdRows().filter(r => r.action === 'watchdog-delivery').length, 0, 'no attempted delivery');
 """ + WATCHDOG_END)
-
-    def test_alert_fingerprint_uses_only_the_scan_summary_and_unordered_details(self):
-        run_harness("watchdog-fingerprint", r"""
-const key = watchdogMod.alertFingerprint;
-const original = key('2 source errors', ['a','b']);
-same(key('2 source errors', ['b','a']), original, 'order does not identify a fault');
-same(key('2 workflow failures', ['a','b']) === original, false, 'different signals');
-same(key('2 source errors', ['a','c']) === original, false, 'different evidence');
-same(key('2 source errors', ['a','b'], []), original, 'empty failure IDs preserve old fingerprints');
-same(key('two failures', [], ['x','y']), key('two failures', [], ['y','x']), 'failure order is irrelevant');
-same(key('one failure', ['a'], ['x']) === key('one failure', ['a'], ['y']), false, 'different failure ID');
-same(key('one failure', ['a'], ['x']) === key('one failure', ['a'], []), false, 'missing failure ID');
-console.log(JSON.stringify({ok:true}));
-""")
-
-    def test_failed_runs_with_the_same_id_prefix_have_distinct_stable_fingerprints(self):
-        run_harness("watchdog-run-id-prefix", r"""
-const {newStuckRuns} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
-const identify = id => {
-  const found = {crashedRuns:0, details:[], stuck:[]};
-  newStuckRuns([{id,name:'change',status:'failed',pauses:'1',detail:'same failure'}], {runs:{}}, found);
-  return {details:found.details, id:found.failureIds[0], fingerprint:watchdogMod.alertFingerprint('one failed run', found.details, found.failureIds)};
-};
-const a = identify('aa11bb22-1111'), b = identify('aa11bb22-2222');
-same(a.details, b.details, 'same public description');
-same(a.id === b.id, false, 'full run IDs distinguish failures');
-same(a.fingerprint === b.fingerprint, false, 'different cards');
-same(identify('aa11bb22-1111'), a, 'same failure ID and fingerprint on repeat');
-console.log(JSON.stringify({ok:true}));
-""")
 
     def test_raise_faults_reports_only_new_or_rearmed_keys(self):
         run_harness("watchdog-raise-faults", r"""
 const {raiseFaults} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
 const alerted = {}, a = 'chat|run-a', b = 'chat|run-b';
-const observe = (...keys) => {
-  const fresh = [];
-  const details = raiseFaults(alerted, new Map(keys.map(key => [key,'stalled'])), key => fresh.push(key));
-  return [details,fresh];
-};
-same(observe(a), [['stalled'],[a]], 'new key');
-same(observe(a), [[],[]], 'unchanged key skips the callback');
-same(observe(a,b), [['stalled'],[b]], 'different run with the same description');
-same(observe(b), [[],[]], 'clearing a key raises nothing');
-same(observe(a,b), [['stalled'],[a]], 'only the cleared key fires again');
+const observe = (...keys) => raiseFaults(alerted, new Map(keys.map(key => [key,'stalled '+key])));
+same(observe(a), ['stalled '+a], 'new key');
+same(observe(a), [], 'unchanged key');
+same(observe(a,b), ['stalled '+b], 'another run on the same thread');
+same(observe(b), [], 'clearing a key raises nothing');
+same(observe(a,b), ['stalled '+a], 'only the cleared key fires again');
 console.log(JSON.stringify({ok:true}));
 """)
-
-    def test_stalled_thread_failure_ids_distinguish_runs_on_the_same_thread(self):
-        run_harness("watchdog-stalled-run-ids", WATCHDOG_SETUP + r"""
-reset();
-makeT3Db(t3DbFile, {threads:[{id:'chat-stuck',ago:45.5}],
-  runs:['private-run-a','private-run-b'].map(id => ({id,thread:'chat-stuck'}))});
-const tick = await watchdogMod.scanCandidates(Date.now());
-same([tick.stalledThreads,new Set(tick.failureIds).size], [2,2], 'one distinct ID per stalled run');
-same(JSON.stringify([tick,logRows(),sends()]).includes('private-'), false, 'run IDs stay private');
-""" + WATCHDOG_END)
-
-    def test_trace_failure_ids_distinguish_span_and_time_for_the_same_name(self):
-        run_harness("watchdog-trace-ids", WATCHDOG_FAILURE_IDS + r"""
-const crash = (spanId, at) => {
-  fs.writeFileSync(tracePath, span(defectFailure, 1000, {spanId,endTimeUnixNano:String(BigInt(at)*1000000n)}));
-  return scan();
-};
-distinctFailures('traceErrors', await crash('private-a',now-1000),
-  await crash('private-b',now-1000), await crash('private-b',now-500));
-""" + WATCHDOG_END)
-
-    def test_unconfirmed_deliveries_have_distinct_ids_without_exposing_the_body(self):
-        run_harness("watchdog-readback-ids", WATCHDOG_FAILURE_IDS + r"""
-fs.mkdirSync(opsDir, {recursive:true});
-const failed = async (kind, dest, marker) => {
-  const delivery = {kind,dest,marker,sentAt:now-HOUR,attempt:2,anchor:'unknown',outcome:'pending',body:'private-'+marker};
-  fs.writeFileSync(path.join(opsDir,'watchdog-alerted.json'), JSON.stringify({deliveries:[delivery]}));
-  const tick = await scan();
-  same([tick.readbackFailures,tick.cardReadbackFailures,tick.details], [1,0,[]], 'one non-card receipt missing');
-  return tick;
-};
-distinctIdentities('readbackFailures',
-  await failed('quiet','coord-a','first'),
-  await failed('open-items','coord-a','first'),
-  await failed('quiet','coord-b','first'),
-  await failed('quiet','coord-a','second'));
-""" + WATCHDOG_END)
-
-    def test_scan_command_failures_distinguish_private_stderr_after_the_first_line(self):
-        run_harness("watchdog-scan-command-ids", WATCHDOG_FAILURE_IDS + r"""
-delete process.env.WATCHDOG_T3_LIST_FILE;
-process.env.WATCHDOG_T3_BIN = fakeBin('broken-list', 'echo "$TEST_REASON" >&2; exit 1');
-const failed = reason => {
-  process.env.TEST_REASON = reason;
-  return scan();
-};
-distinctFailures('crashedRuns', await failed('private-a'), await failed('private-b'));
-""" + WATCHDOG_END)
 
     def test_a_lasting_read_error_is_told_once_until_a_good_read(self):
         run_harness("watchdog-source-errors", r"""
 runScenario(async () => {
   const {watchdogPaths} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
+  process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
+  setSendMode('ok');
   process.env.COORDINATOR_STATE_FILE = path.join(tmpRoot, 'STATE.md');
   const paths = watchdogPaths('');
   fs.mkdirSync(path.dirname(paths.openItemsPath), {recursive:true});
@@ -185,75 +76,6 @@ runScenario(async () => {
 });
 """)
 
-    def test_agent_check_spikes_distinguish_errors_beyond_the_first_example(self):
-        run_harness("watchdog-agent-check-ids", WATCHDOG_FAILURE_IDS + r"""
-const row = {utc:iso(1000),action:'stop',outcome:'error'};
-const spike = async rule => {
-  writeJsonl(acLog, [...Array(4).fill(row), {...row,rule}]);
-  const tick = await scan();
-  same(tick.agentCheckErrors, 5, 'new episode');
-  return tick;
-};
-const first = await spike('private-a');
-writeJsonl(acLog, []);
-await scan();
-distinctIdentities('agentCheckErrors', first, await spike('private-b'));
-""" + WATCHDOG_END)
-
-    def test_only_a_main_fault_opens_a_card_and_only_a_stuck_line_wakes_the_coordinator(self):
-        run_harness("watchdog-routing", WATCHDOG_SETUP + r"""
-reset();
-setSendMode('ok');
-process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
-await runAsync(WD, {});
-const clean = script.journal['scan-recent-logs'];
-same(clean.stuck, [], 'a clean scan journals an empty stuck list');
-const tick = async (fields, severity='critical', action='investigate') => {
-  const sent = sends().length, opened = asks.length, rows = wdRows().length;
-  script.replayJournal = {'scan-recent-logs': {...clean, candidateCount:1, ...fields}};
-  fs.writeFileSync(verdictFile, JSON.stringify({...okVerdict, severity, recommended_action:action}));
-  const {result} = await runAsync(WD, {});
-  return {outcome:result.outcome, cards:asks.length-opened, sent:sends().slice(sent), row:wdRows().slice(rows).at(-1)};
-};
-// Vague signals: a row with the verdict on it, however bad triage thinks it is.
-const vague = {workflowFailures:1, crashedRuns:1, traceErrors:1, errorsLastHour:9, sourceErrors:1, readbackFailures:1};
-for (const [field, count] of Object.entries(vague)) for (const severity of ['info','warn','critical']) {
-  const t = await tick({[field]:count, details:field+' fault'}, severity);
-  same([t.outcome,t.cards,t.sent.length], ['info-logged',0,0], field+' '+severity);
-  same([t.row.outcome,t.row.triageSeverity,t.row.triageAction], ['info-logged',severity,'investigate'], field+' row');
-}
-// A failed triage changes nothing: the row says so, and no card opens.
-fs.writeFileSync(verdictFile, 'no verdict');
-script.replayJournal = {'scan-recent-logs': {...clean, candidateCount:1, sourceErrors:1, details:'source-error open-gates: failed'}};
-const [untriagedCards, untriagedSends] = [asks.length, sends().length];
-same((await runAsync(WD, {})).result, {outcome:'info-logged', errorsLastHour:0, candidateCount:1, triage:'failed'}, 'failed triage');
-same([asks.length-untriagedCards, sends().length-untriagedSends, wdRows().at(-1).triageOk], [0,0,false], 'failed triage is a row');
-// A main fault: one card, one notice. This is the alert for a merge with no record.
-const main = await tick({mainAlerts:1, details:'dotfiles: merge abc123 has no review record'});
-same([main.outcome,main.cards,main.sent.map(s => s.args[2])], ['alerted:ack',1,['coord-thread']], 'main fault');
-// A run from before the stuck lines keeps its older rule: an "info, acknowledge" verdict on soft signals opened no card. Anything else did.
-const old = async (fields, ...verdict) => { const t = await tick({stuck:undefined, ...fields}, ...verdict); return [t.outcome, t.cards]; };
-for (const [what, fields, verdict, want] of [
-  ['soft, acknowledged', {workflowFailures:1}, ['info','ack'], ['info-logged',0]],
-  ['soft, worse', {workflowFailures:1}, ['warn','ack'], ['alerted:ack',1]],
-  ['soft, to look into', {workflowFailures:1}, ['info','investigate'], ['alerted:ack',1]],
-  ['a source error', {sourceErrors:1}, ['info','ack'], ['alerted:ack',1]],
-]) same(await old({details:what, ...fields}, ...verdict), want, 'an old run: '+what);
-// Stuck work: one message with every line, no card, and it says nothing was changed.
-const lines = ['stalled thread one', 'missed wake: steward-x'];
-const stuck = await tick({stalledThreads:1, missedWakes:1, candidateCount:2, details:lines.join('\n'), stuck:lines});
-same([stuck.outcome,stuck.cards,stuck.sent.length,stuck.sent[0].args[2],stuck.row.stuck], ['info-logged',0,1,'coord-thread',2], 'stuck work');
-for (const text of [...lines, 'Nothing was changed']) if (!stuck.sent[0].stdin.includes(text)) fail('stuck message lacks '+text);
-// Both at once: the card and the message each go out once.
-const both = await tick({mainAlerts:1, stalledThreads:1, candidateCount:2, details:'dotfiles: RED\nstalled thread one', stuck:['stalled thread one']});
-same([both.outcome,both.cards,both.sent.length], ['alerted:ack',1,2], 'main fault with stuck work');
-// A stuck message that could not be sent opens the card, so the work is not lost.
-setSendMode('fail');
-const unsent = await tick({stalledThreads:1, details:'stalled thread one', stuck:['stalled thread one']});
-same([unsent.outcome,unsent.cards], ['alerted:ack',1], 'unsent stuck work');
-setSendMode('ok');
-""" + WATCHDOG_END)
-
     def test_a_review_going_in_circles_is_flagged_once(self):
         run_harness("watchdog-circles", WATCHDOG_SETUP + r"""
 reset();
@@ -264,40 +86,10 @@ writeJsonl(path.join(tmpState, 'coordinator/actions.jsonl'), [row, {...row, run:
 const {result} = await runAsync(WD, {});
 const line = 'going in circles: o/r#7, review round 3: the findings repeat';
 same(script.journal['scan-recent-logs'].stuck, [line], 'one line for the one fresh row');
-same([result.outcome, asks.length, scans().pop().churnAlerts], ['info-logged', 0, 1], 'no card');
+same([result.outcome, asks.length, scans().pop().churnAlerts], ['told', 0, 1], 'no card');
 same(sends().filter(s => s.stdin.includes(line)).map(s => s.args[2]), ['coord-thread'], 'one message');
 await runAsync(WD, {});
 same([sends().filter(s => s.stdin.includes(line)).length, scans().pop().churnAlerts], [1, 0], 'not flagged again');
-""" + WATCHDOG_END)
-
-    def test_a_card_opened_before_the_routing_change_still_takes_its_answer(self):
-        run_harness("watchdog-old-card", WATCHDOG_SETUP + r"""
-reset();
-setSendMode('ok');
-process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
-// What the workflow before this change (main at 7bfc41f48) recorded for one failed turn, up to its open card. Recorded by running that code on this same bench.
-const zero = Object.fromEntries(['errorsLastHour','crashedRuns','notifyFailures','traceErrors','planeSyncFailures','planeSyncStale','linksExpiring','missedWakes','incompleteApprovals','stalledThreads','threadCheckFailures','orphanSubagents',
-  'stewardFaults','mainAlerts','sourceErrors','ledgerTimeouts','livenessSources','livenessItems','livenessFlagged','readbackFailures','cardReadbackFailures','cardNoticeFailures','noticeCut'].map(k => [k, 0]));
-script.replayJournal = {
-  'scan-recent-logs': {...zero, enabled:true, workflowFailures:1, candidateCount:1, sourceStatus:'ledger=missing', details:'change end turn-failed',
-    failureIds:['6637cc58ab32e8f79b0c73de5d2a3ef1a51a1e0524a7c296b6a5fe1dcba4ecd4'], quietItems:[], gates:{ran:true, ok:false, trackedAt:'2026-12-22T15:45:10.770Z', waitingThreads:[]}},
-  'process-open-items': {ok:true, detail:'', tracked:0, sent:0, carded:0, cleared:0},
-  'semantic-triage': {ok:true, severity:'warn', summary:'1 workflow failure in the latest watchdog scan', action:'investigate', detail:''},
-  'resolve-thread': {ok:true, threadId:'coord-thread', source:'env'},
-  'notify-coordinator-card': {ok:true},
-  'notify-watchdog-alert': {notified:false, startedAtMs:1797954310914, reason:'', mover:'owner'},
-};
-const sent = sends().length;
-script.suspendAt = name => name === 'watchdog-alert';
-const waiting = await runUntilSuspended(WD, {});
-same(waiting.suspended, true, 'the old card is open');
-const card = script.openCards[0];
-same([card.opts.title, card.opts.data.fingerprint], ['Watchdog [warn, suggests investigate]: 1 workflow failure in the latest watchdog scan', '604299d8a737886cd666c3127da6850e734c59cf84cfec956304d4eb3f882dad'], 'the same card as before the change');
-same(card.opts.choices.map(c => c.value), ['ack','investigate','disable-all'], 'the answers a waiting card was opened with');
-script.suspendAt = null;
-const {result} = await runAsync(WD, {}, waiting.runId);
-same(result.outcome, 'alerted:ack', 'the answer still ends the run');
-same(sends().length-sent, 0, 'nothing is sent again');
 """ + WATCHDOG_END)
 
     def test_distinct_private_failure_details_are_two_logged_faults(self):
@@ -315,17 +107,15 @@ same((await runAsync(WD, {})).result.outcome, 'info-logged', 'a different failur
 same(scans().map(r => r.workflowFailures), [1,1], 'each failure counted once');
 same([asks.length,sends().length-before], [0,0], 'no card and no notice');
 const scan = script.journal['scan-recent-logs'];
-same([firstScan.failureIds.length,scan.failureIds.length], [1,1], 'one ID per counted failure');
-same(firstScan.failureIds[0] === scan.failureIds[0], false, 'different details have different IDs');
 const output = [firstScan,scan,logRows().filter(r => r.workflow === WD),sends().slice(before)];
 same(JSON.stringify(output).includes('private-'), false, 'watchdog output excludes private details');
 
 const later = Date.now() + 3*HOUR;
 fs.appendFileSync(wfLog, JSON.stringify({...failure,utc:new Date(later).toISOString(),detail:'private-second'})+'\n');
-same((await watchdogMod.scanCandidates(later)).failureIds, scan.failureIds, 'same ID after the failure re-arms');
+same((await watchdogMod.scanCandidates(later)).workflowFailures, 1, 'the failure counts again after it re-arms');
 """ + WATCHDOG_END)
 
-    def test_changed_failed_run_is_logged_again_without_exposing_detail(self):
+    def test_changed_failed_run_is_told_again_without_exposing_detail(self):
         run_harness("watchdog-changed-run", WATCHDOG_SETUP + r"""
 reset();
 setSendMode('ok');
@@ -333,147 +123,14 @@ process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
 const before = sends().length;
 const tick = async detail => {
   fs.writeFileSync(t3ListFile, JSON.stringify([{runId:'aa11bb22cc33',workflow:'change',status:'failed',pauses:1,detail}]));
-  same((await runAsync(WD, {})).result.outcome, 'info-logged', 'new run state is logged');
+  same((await runAsync(WD, {})).result.outcome, 'told', 'new run state is told');
   return script.journal['scan-recent-logs'];
 };
 const a = await tick('private-first'), b = await tick('private-second');
 same([a.details,b.details], Array(2).fill('run change aa11bb22 is failed'), 'identical public evidence');
-same(a.failureIds[0] === b.failureIds[0], false, 'distinct states');
 same([a.stuck,b.stuck], Array(2).fill(['run change aa11bb22 is failed']), 'each state is told');
 same([asks.length,sends().length-before], [0,2], 'one message per state and no card');
 same(JSON.stringify([a,b,logRows(),sends().slice(before)]).includes('private-'), false, 'private details stay local');
-""" + WATCHDOG_END)
-
-    def test_waiting_alert_suppresses_only_matching_wake_and_card_until_expiry(self):
-        run_harness("waiting-watchdog-alert", WATCHDOG_SETUP + r"""
-reset();
-setSendMode('ok');
-process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
-await runAsync(WD, {});
-const scan = {...script.journal['scan-recent-logs'], candidateCount:1, mainAlerts:1, failureIds:['one'], details:'dotfiles: RED tests failed'};
-script.replayJournal = {'scan-recent-logs':scan};
-const before = sends().length;
-script.suspendAt = name => name === 'watchdog-alert';
-const first = await runUntilSuspended(WD, {});
-same(first.suspended, true, 'waiting');
-const journal = {...script.replayJournal, ...script.journal};
-const card = script.openCards[0];
-same(card.opts.timeout, '4 hours', 'bounded wait');
-script.suspendAt = null;
-fs.writeFileSync(openQuestionsFile, JSON.stringify([{runId:first.runId, name:card.name, request:card.opts}]));
-const verdict = journal['semantic-triage'];
-for (const change of [{}, {summary:'Reworded'}, {severity:'critical'}, {action:'ack'},
-                      {ok:false,detail:'triage timed out'}, {ok:false,detail:'triage returned an unusable verdict'}]) {
-  script.replayJournal = {'scan-recent-logs':scan, 'semantic-triage':{...verdict,...change}};
-  same((await runAsync(WD, {})).result.outcome, 'deduped', 'same evidence despite '+JSON.stringify(change));
-  const row = wdRows().at(-1);
-  same([row.outcome,row.matchedRunId,row.fingerprint], ['deduped',first.runId,card.opts.data.fingerprint], 'matching card logged');
-}
-same([asks.length, sends().length-before], [0,1], 'no repeated card or wake');
-script.replayJournal = {'scan-recent-logs':{...scan,details:'dotfiles: merge abc123 has no review record'}};
-same((await runAsync(WD, {})).result.outcome, 'alerted:ack', 'different failure with identical counts');
-script.replayJournal = {'scan-recent-logs':{...scan,workflowFailures:1,candidateCount:2}};
-same((await runAsync(WD, {})).result.outcome, 'alerted:ack', 'different counts with identical details');
-script.replayJournal = {'scan-recent-logs':{...scan,failureIds:['two']}};
-same((await runAsync(WD, {})).result.outcome, 'alerted:ack', 'the same words about a different failure');
-same([asks.length, sends().length-before], [3,4], 'each distinct fault opens a card and sends a notice');
-fs.writeFileSync(openQuestionsFile, '[]');
-script.replayJournal = journal;
-script.timeoutAsks.add(card.name);
-same((await runAsync(WD, {}, first.runId)).result.outcome, 'alert-timeout', 'expiry');
-same(wdRows().at(-1).outcome, 'alert-timeout', 'expiry logged');
-same(sends().length-before, 4, 'resuming does not resend');
-script.timeoutAsks.clear();
-fs.writeFileSync(verdictFile, JSON.stringify(okVerdict));
-script.replayJournal = {'scan-recent-logs':scan};
-same((await runAsync(WD, {})).result.outcome, 'alerted:ack', 'expired alert no longer blocks');
-same((await runAsync(WD, {})).result.outcome, 'alerted:ack', 'answered alert no longer blocks');
-fs.writeFileSync(openQuestionsFile, 'unavailable');
-same((await runAsync(WD, {})).result.outcome, 'alerted:ack', 'an unreadable list cannot silence an alert');
-const unavailable = () => wdRows().filter(r => r.outcome==='dedup-unavailable').at(-1).detail;
-same(/SyntaxError|JSON/.test(unavailable()), true, 'malformed question list diagnosed');
-fs.rmSync(openQuestionsFile);
-same((await runAsync(WD, {})).result.outcome, 'alerted:ack', 'missing list cannot silence an alert');
-same(/ENOENT/.test(unavailable()), true, 'file error distinguished from malformed JSON');
-""" + WATCHDOG_END)
-
-    def test_open_alerts_validate_the_entire_list_before_accepting_a_match(self):
-        run_harness("watchdog-open-alerts", r"""
-const assert = require('node:assert/strict');
-const match = questions => watchdogMod.matchOpenAlerts(questions, 'key');
-const name = 'watchdog-alert', runId = 'first', request = {data:{fingerprint:'key'}};
-const matching = {name,runId,request};
-const untagged = [{name,runId:'old',request:{}}, {name,runId:'empty-data',request:{data:{}}}];
-same(match([{name:'other'},...untagged,matching]), {matchedRunId:runId,untaggedRunIds:['old','empty-data']}, 'valid list');
-same(match([{name,runId,request:{data:{fingerprint:'other'}}}]).matchedRunId, undefined, 'different evidence');
-assert.throws(() => match({}));
-for (const bad of [42,null,[],{},{name:null},{name:1}]) {
-  assert.throws(() => match([bad,matching]));
-}
-assert.throws(() => match([matching,42]));
-for (const id of [undefined,null,'','  ',42]) {
-  assert.throws(() => match([{name,runId:id,request},matching]));
-}
-for (const value of [undefined,null,[],42,'text']) {
-  assert.throws(() => match([{name,runId,request:value},matching]));
-}
-for (const data of [null,[],42,'text']) {
-  assert.throws(() => match([{name,runId,request:{data}},matching]));
-}
-for (const fingerprint of [null,[],{},42,false,'','   ']) {
-  const bad = {name,runId:'bad',request:{data:{fingerprint}}};
-  assert.throws(() => match([bad]));
-  assert.throws(() => match([bad,matching]));
-  assert.throws(() => match([matching,bad]));
-}
-console.log(JSON.stringify({ok:true}));
-""")
-
-    def test_unreadable_alert_lookup_never_suppresses_a_card_or_coordinator_notice(self):
-        run_harness("watchdog-unreadable-alert", WATCHDOG_SETUP + r"""
-reset();
-setSendMode('ok');
-process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
-await runAsync(WD, {});
-const scan = {...script.journal['scan-recent-logs'], candidateCount:1, mainAlerts:1, failureIds:['one'], details:'dotfiles: RED tests failed'};
-script.replayJournal = {'scan-recent-logs':scan};
-await runAsync(WD, {});
-const {name,opts} = asks[0];
-const untagged = {name,runId:'old',request:{title:opts.title}};
-delete process.env.WATCHDOG_T3_QUESTIONS_FILE;
-process.env.WATCHDOG_T3_BIN = fakeBin('lookup', `[ "$*" = "workflow questions --json" ] || exit 1
-cat '${openQuestionsFile}'`);
-const check = async (label, questions, category) => {
-  fs.writeFileSync(openQuestionsFile, JSON.stringify(questions));
-  const rows = wdRows().length, sent = sends().length, opened = asks.length;
-  same((await runAsync(WD, {})).result.outcome, 'alerted:ack', label);
-  const diagnostics = wdRows().slice(rows).filter(r => r.outcome.startsWith('dedup'));
-  same(diagnostics.map(r => r.outcome), ['dedup-unavailable'], label+' logged');
-  same(diagnostics[0].detail.includes(category), true, label+' identifies '+category);
-  same(asks.slice(opened).map(a => a.name), ['watchdog-alert'], label+' card');
-  same(sends().slice(sent).map(s => s.args[2]), ['coord-thread'], label+' Coordinator notice');
-};
-const matching = {name,runId:'matching',request:opts};
-fs.writeFileSync(openQuestionsFile, JSON.stringify([untagged,matching]));
-const skipIds = () => wdRows().filter(r => r.outcome==='dedup-skip-untagged').map(r => r.untaggedRunId);
-same((await runAsync(WD, {})).result.outcome, 'deduped', 'valid match through the CLI');
-same(wdRows().at(-1).matchedRunId, 'matching', 'matching run logged');
-same(skipIds(), ['old'], 'untagged card logged alongside a match');
-fs.writeFileSync(openQuestionsFile, JSON.stringify([untagged]));
-same((await runAsync(WD, {})).result.outcome, 'alerted:ack', 'same title without a fingerprint cannot suppress an alert');
-same(skipIds(), ['old','old'], 'untagged card logged when no match exists');
-await check('invalid list', {}, 'array');
-await check('malformed question before a match', [42,matching], 'name');
-await check('missing run ID', [{name,request:opts},matching], 'runId');
-await check('invalid request', [{name,runId:'bad',request:'PRIVATE_REQUEST_TEXT'},matching], 'request');
-await check('invalid data', [{name,runId:'bad',request:{data:null}},matching], 'data');
-await check('blank fingerprint after a match', [untagged,matching,{name,runId:'bad',request:{data:{fingerprint:'   '}}}], 'fingerprint');
-same(fs.readFileSync(wfLog,'utf8').includes('PRIVATE_REQUEST_TEXT'), false, 'validation logs exclude request contents');
-process.env.WATCHDOG_T3_BIN = fakeBin('failed-lookup', `[ "$*" = "workflow questions --json" ] || exit 1
-echo SECRET_STDERR_TOKEN >&2
-exit 23`);
-await check('failed lookup command', [matching], '23');
-same(fs.readFileSync(wfLog,'utf8').includes('SECRET_STDERR_TOKEN'), false, 'private stderr stays out of the workflow log');
 """ + WATCHDOG_END)
 
     def test_retired_signals_are_silent(self):
@@ -488,31 +145,7 @@ writeJsonl(wfLog, [
   ...Array.from({length:7}, () => ({workflow:'vouch', run:'old', stage:'round', outcome:'not-passed', utc:iso(HOUR-1)})),
 ]);
 same((await runAsync(WD, {})).result.outcome, 'healthy', 'expired failures and repair rounds');
-const clean = script.journal['scan-recent-logs'];
-for (const fields of [{planRepeatNew:1}, {waiverNew:1}, {mainAlerts:1, details:'  '}, {errorsLastHour:4}]) {
-  script.replayJournal = {'scan-recent-logs': {...clean, candidateCount:1, ...fields}};
-  same((await runAsync(WD, {})).result.outcome, 'healthy', 'retired or empty replay');
-}
-same([asks.length, sends().length-before, calls(triageCalls).length], [0,0,0], 'no card, wake or triage');
-""" + WATCHDOG_END)
-
-    def test_old_deliveries_cannot_wake_a_quiet_coordinator(self):
-        run_harness("stale-notices", WATCHDOG_SETUP + r"""
-reset();
-setSendMode('ok');
-const before = sends().length;
-const deliveries = ['watchdog-alert', 'plan-repeat', 'liveness', 'quiet'].map(kind => ({
-  kind, marker:kind, dest:'coord-thread', attempt:1, anchor:'unknown', outcome:'pending',
-  sentAt:Date.now() - (kind === 'quiet' ? 25 : 1)*HOUR, body:'stale', items:['ledger:closed']
-}));
-fs.mkdirSync(opsDir, {recursive:true});
-fs.writeFileSync(path.join(opsDir,'watchdog-alerted.json'), JSON.stringify({deliveries}));
-const {result} = await runAsync(WD, {});
-same([result.outcome, result.candidateCount], ['receipt-unconfirmed',0], 'only the card diagnostic remains');
-const {details,failureIds} = script.journal['scan-recent-logs'];
-const fingerprint = watchdogMod.alertFingerprint;
-same(fingerprint('', details ? details.split('\n') : [], failureIds), fingerprint('', []), 'a card receipt cannot change the alert fingerprint');
-same([asks.length, sends().length-before, calls(triageCalls).length], [0,0,0], 'no stale retry or follow-up card');
+same([asks.length, sends().length-before], [0,0], 'no card and no wake');
 """ + WATCHDOG_END)
 
     def test_state_saved_by_the_ledger_watchdog_loads_and_nothing_is_missed(self):
@@ -537,13 +170,13 @@ makeT3Db(t3DbFile, {threads:[{id:'chat-stuck', ago:45.5}], runs:[{id:'run-a', th
 fs.writeFileSync(t3ListFile, 'f0e1d2c3b4a5  failed  change  change x\n');
 const before = sends().length;
 const {result} = await runAsync(WD, {});
-same([result.outcome, result.candidateCount, asks.length], ['info-logged', 2, 0], 'the scan runs to its end');
+same([result.outcome, result.candidateCount, asks.length], ['told', 2, 0], 'the scan runs to its end');
 const sent = sends().slice(before);
 same(sent.length, 1, 'one message');
 for (const text of ['run change f0e1d2c3 is failed', 'chat-stuck']) if (!sent[0].stdin.includes(text)) fail('not told: '+text+' in '+sent[0].stdin);
 const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
 same([saved.sourceErrors, saved.holdAnchor], [{}, {'state:chat-held':String(now-HOUR)}], 'the ledger errors and holds are gone, the STATE.md hold keeps its clock');
-same(saved.deliveries.filter(d => old.some(o => o.marker === d.marker)).map(d => d.outcome), ['superseded','superseded'], 'the old notices are settled, not sent again');
+same('deliveries' in saved, false, 'the old notices are gone, not sent again');
 if (/ledger|liveness/.test(JSON.stringify(scans().pop()))) fail('the scan row still names the ledger');
 """ + WATCHDOG_END)
 
@@ -669,48 +302,11 @@ same(missingReceipts(['A','B','C','D'], [
 console.log(JSON.stringify({ok:true}));
 """)
 
-    def test_red_main_only_card_and_wake_keep_the_fault_when_triage_sees_no_signals(self):
-        run_harness("red-main-only", WATCHDOG_SETUP + r"""
-reset();
-setSendMode('ok');
-process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
-await runAsync(WD, {});
-const clean = script.journal['scan-recent-logs'];
-const fault = watchdogMod.mainFault('dotfiles: RED  tests failed on main');
-script.replayJournal = {'scan-recent-logs': {...clean, candidateCount:1, mainAlerts:1, details:fault}};
-fs.writeFileSync(verdictFile, JSON.stringify({severity:'info',summary:'no signals',recommended_action:'ack'}));
-const before = sends().length;
-await runAsync(WD, {});
-const sent = sends().slice(before).filter(row => row.stdin.includes('"watchdog-alert"'));
-same([calls(triageCalls).length,asks.length,sent.length], [1,1,1], 'one triage, card and wake');
-for (const text of [asks[0].opts.title, sent[0].stdin]) {
-  if (!text.includes(fault) || text.includes('no signals')) fail('red main detail lost: '+text);
-}
-""" + WATCHDOG_END)
-
-    def test_mixed_card_and_wake_use_only_fired_signals(self):
-        run_harness("mixed-alert", WATCHDOG_SETUP + r"""
-reset();
-setSendMode('ok');
-process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
-await runAsync(WD, {});
-const clean = script.journal['scan-recent-logs'];
-const before = sends().length;
-script.replayJournal = {'scan-recent-logs': {...clean, mainAlerts:1, sourceErrors:1, candidateCount:2,
-  errorsLastHour:4, readbackFailures:1, cardReadbackFailures:1, details:'dotfiles: RED tests failed\nsource-error open-gates'}};
-fs.writeFileSync(verdictFile, JSON.stringify({severity:'warn',summary:'no signals',recommended_action:'investigate'}));
-await runAsync(WD, {});
-const sent = sends().slice(before);
-same([asks.length,sent.length],[1,1],'one card and one wake');
-same(script.journal['semantic-triage'].summary, 'dotfiles: RED tests failed, 1 source error in the latest watchdog scan', 'journal summary');
-for (const text of [asks[0].opts.title, sent[0].stdin]) {
-  if (!text.includes('dotfiles: RED') || !text.includes('1 source error') || /no signals|unconfirmed|agent-check/.test(text)) fail(text);
-}
-""" + WATCHDOG_END)
-
     def test_hourly_merge_audit_against_a_local_remote(self):
         run_harness("watchdog-main-git", WATCHDOG_SETUP + r"""
 reset();
+setSendMode('ok');
+process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
 const upstream = newRepo();
 const repo = path.join(tmpRoot, 'audit-repo');
 execFileSync('git', ['clone', '-q', upstream, repo]);
@@ -726,31 +322,32 @@ same(audits().length, 0, 'audit defaults off');
 process.env.WATCHDOG_MAIN_MERGE_AUDIT = '1';
 const start = git('rev-parse','HEAD');
 git('commit','-q','--allow-empty','-m','before activation');
-same((await watchdogMod.scanCandidates(now)).mainAlerts, 0, 'unrecorded pre-cutover merge is excluded');
+same((await watchdogMod.scanCandidates(now)).main.length, 0, 'unrecorded pre-cutover merge is excluded');
 same(audits()[0].checked, 0, 'first tick pins the current tip');
 process.env.WATCHDOG_MAIN_MERGE_AUDIT_SINCE = start; // ignored after activation
 git('commit','-q','--allow-empty','-m','unrecorded');
-same((await watchdogMod.scanCandidates(now+HOUR-1)).mainAlerts, 0, 'not due');
+same((await watchdogMod.scanCandidates(now+HOUR-1)).main.length, 0, 'not due');
 same(audits().length, 1, 'one audit per hour');
 process.env.WATCHDOG_NOW = String(now+HOUR);
-let scansAtAsk;
-script.answer = () => { scansAtAsk = scans().map(r => r.mainAlerts); return 'ack'; };
-const result = await runAsync(WD, {});
-same([scans().pop().mainAlerts, asks.length], [1,1], 'unmatched commit opens one card');
-same(scansAtAsk, [1], 'the scan that found it is on disk before the card opens');
+const sentBefore = sends().length;
+const {result} = await runAsync(WD, {});
+const notices = sends().slice(sentBefore).map(s => s.stdin);
+same([result.outcome, scans().pop().mainAlerts, asks.length, notices.length], ['told', 1, 0, 1], 'an unmatched commit is one message and no card');
+if (!notices[0].startsWith('Watchdog: main commit '+git('rev-parse','HEAD')+' has no land or owner override record')) fail(notices[0]);
+same(wdRows().filter(r => ['candidates','sent'].includes(r.outcome)).map(r => r.outcome), ['candidates','sent'], 'the scan that found it is on disk before the message goes out');
 same(audits().pop().missing, [git('rev-parse','HEAD')], 'full commit logged');
-same((await watchdogMod.scanCandidates(now+2*HOUR)).mainAlerts, 0, 'same head never repeats');
+same((await watchdogMod.scanCandidates(now+2*HOUR)).main.length, 0, 'same head never repeats');
 reset();
-same((await watchdogMod.scanCandidates(now)).mainAlerts, 2, 'explicit SHA is exclusive');
+same((await watchdogMod.scanCandidates(now)).main.length, 2, 'explicit SHA is exclusive');
 reset();
 delete process.env.WATCHDOG_MAIN_MERGE_AUDIT_SINCE;
 fs.writeFileSync(path.join(tmpCfg,'agent-harness/watchdog.env'), 'WATCHDOG_MAIN_MERGE_AUDIT_SINCE='+iso(HOUR)+'\n');
-same((await watchdogMod.scanCandidates(now)).mainAlerts, 2, 'date includes the covered root and two uncovered commits');
+same((await watchdogMod.scanCandidates(now)).main.length, 2, 'date includes the covered root and two uncovered commits');
 same(audits().pop().checked, 3, 'ISO from watchdog.env');
 """ + WATCHDOG_END)
 
     def test_scan_step_returns_keep_every_new_field_optional_and_the_quiet_text_out(self):
-        """A run saved before a change must still resume: every key of `scan-recent-logs` `returns` after the 13 old required ones is wrapped in Schema.optionalKey.
+        """A run saved before a change must still resume: every key of `scan-recent-logs` `returns` after the required ones is wrapped in Schema.optionalKey.
         Generic on purpose: a future unwrapped field fails it too. Only the ids of the quiet threads are journaled."""
         import re
 
@@ -767,8 +364,8 @@ same(audits().pop().checked, 3, 'ISO from watchdog.env');
                 break
         body = block[len("returns: Schema.Struct(") : end]
         keys = re.findall(r"^          (\w+): (.*?),?$", body, flags=re.M)
-        old = ["enabled", "errorsLastHour", "workflowFailures", "crashedRuns", "notifyFailures", "traceErrors", "planeSyncFailures", "planeSyncStale", "linksExpiring", "missedWakes", "incompleteApprovals", "candidateCount", "details"]
-        self.assertEqual([k for k, _ in keys[: len(old)]], old, "the 13 required keys are the fixed old ones")
+        old = ["enabled", "errorsLastHour", "candidateCount", "details"]
+        self.assertEqual([k for k, _ in keys[: len(old)]], old, "the required keys are ones that every older saved run has")
         for name, value in keys[len(old) :]:
             self.assertTrue(value.startswith("Schema.optionalKey("), f"{name} must be Schema.optionalKey(...) so an older saved run still decodes")
         names = [k for k, _ in keys]

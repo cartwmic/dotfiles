@@ -26,8 +26,10 @@ You review one change in fresh context. You do not edit it. The task gives you o
   - On the work profile, look each id up with `COORDINATOR_STATE_DIR=<state dir> <state dir>/pane-bin/ledger show decision <id> --json` (it is not on PATH); the state dir is `~/.local/share/coordinator-work` on the work Mac. A record has non-null `question`, `options`, `chose`, `source` and `seat`. On the personal profile there is no id to look up: read the words against the diff.
   - A handoff, or a PR whose agent record has no `Decisions:` line (or has no record, where the machine has `pr-record`: both desktop profiles; elsewhere, a handoff with none), is itself a blocking finding with the `decision log:` prefix, unless the diff makes no material choice.
   - On the work profile, skip this check only where that lookup cannot answer: the file is missing, it fails, or its JSON has no `question` key (a coordinator older than ledger schema 6). Say in the review that you skipped it and why. Both profiles get this text; the work profile uses its state dir, the personal profile reads the record.
+{{- if ne .profile "personal" }}
 
 - Run the known-limits check on the body as filed: `~/.local/share/agent-harness/bin/known-limits-check --body-file <body file> --record <the PR's agent record, pr-record path <repo>#<pr>>`, with the profile's tracker lookup configured (`--tracker-cmd` or `KNOWN_LIMITS_TRACKER_CMD`) so every ticket reference is confirmed; exit 1 is a blocking finding, and `--no-lookup` is never passed here. A limit accepted as permanent is written in the description as "accepted as permanent" with no decision id; the id goes on the record's `Permanent limits: #id` line, and the check reads it there. A decision id in the description is a finding too (it fails the check). On a machine with no agent records (neither desktop profile, such as Termux) pass `--record-pending` instead of `--record`: a permanent item there is not backed by a decision, so a limit that matters gets a ticket Follow-up instead.
+{{- end }}
 
 ## 2. Inputs
 

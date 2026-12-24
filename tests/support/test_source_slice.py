@@ -98,14 +98,12 @@ RENDERED = [
     "dot_pi/private_agent/private_models.json.tmpl",
     "dot_local/bin/private_executable_pi.tmpl",
     # tests/instances
-    "dot_local/share/instances/launchd/local.coordinatord.plist.tmpl",
     "run_after_75_instances_reconcile.sh.tmpl",
     # tests/mistakes-report
     ".chezmoitemplates/mistakes_report_config",
     # tests/agent-desktop
     "run_onchange_after_66_agent_desktop_macos.sh.tmpl",
     # tests/agent-host
-    "run_onchange_after_87_landing_log_copy_systemd.sh.tmpl",
     "private_dot_ssh/modify_private_authorized_keys.tmpl",
     # tests/agent-kill-guard and tests/profiles
     "dot_codex/modify_hooks.json.tmpl",
@@ -115,7 +113,6 @@ RENDERED = [
     "run_onchange_after_47_install-gh-wrapper.sh.tmpl",
     # tests/t3-pin
     "run_onchange_after_05_container_tools.sh.tmpl",
-    "run_onchange_after_06_t3_pin_log.sh.tmpl",
     # tests/heavy-gate
     "Library/LaunchAgents/local.heavy-gate-watchdog.plist.tmpl",
     "run_onchange_after_72_heavy_gate_watchdog_launchd.sh.tmpl",

@@ -27,12 +27,14 @@ ROUTINE_OUTCOMES = frozenset({
     "ok", "healthy", "quiet", "proof", "precheck-quiet",
     "skipped", "skipped-concurrent", "skipped-disabled", "skipped-interval", "skipped-transient", "skipped-weekday",
     # Found, and followed by a row of its own, an open card or a message to the Coordinator.
-    "candidates", "info-logged", "deduped", "judged", "seen", "told", "suppressed", "carded",
-    "ask-notified", "ask-answered", "open-carded", "warned",
+    "candidates", "info-logged", "judged", "seen", "told", "suppressed", "carded",
+    "ask-notified", "ask-answered", "ask-timeout", "open-carded", "warned",
     # Over, delivered or saved.
-    "cleared", "left", "open-cleared", "sent", "confirmed", "superseded", "delivered", "run-end-notified", "relay-confirmed", "thread-saved",
-    # A lookup failed and the step went on without it: the card still opens and the gate is still tracked.
-    "dedup-skip-untagged", "dedup-unavailable", "owner-lookup-error",
+    "cleared", "left", "open-cleared", "sent", "delivered", "run-end-notified", "relay-confirmed", "thread-saved",
+    # The watchdog wrote these until 24 December 2026, one for nearly every message. They stay here until those rows are older than a check-in looks back.
+    "confirmed", "superseded",
+    # A lookup failed and the step went on without it: the gate is still tracked.
+    "owner-lookup-error",
     # Somebody switched the allowance warning off.
     "off",
     # The relay's reply could not be read this time: the next scan reads again, and the watchdog reports the fault itself when it lasts.
@@ -40,6 +42,7 @@ ROUTINE_OUTCOMES = frozenset({
     # The relay had not answered in time. The watchdog settles the notice later: a lost one then gets its own row, which is shown.
     "relay-queued-timeout",
 })
+ALERT_DETAIL_MAX = 240  # characters of a row's text that an alert shows
 EMPTY_STATE = ["# Coordinator State", "None."]  # STATE.md with nothing to say: these two lines and no others
 
 
@@ -273,7 +276,7 @@ def may_hold_alert(line):
 
 
 def parse_workflow_alerts(lines, cutoff=None, until=None):
-    """The watchdog and steward rows in the window whose outcome is not routine, newest first."""
+    """The watchdog and steward rows in the window whose outcome is not routine, newest first. A detail is cut to ALERT_DETAIL_MAX: a `flagged` row holds a whole report."""
     alerts = []
     for line in lines:
         if not isinstance(line, str) or not may_hold_alert(line):
@@ -299,7 +302,7 @@ def parse_workflow_alerts(lines, cutoff=None, until=None):
             "workflow": workflow,
             "action": str(row.get("action") or row.get("stage") or ""),
             "outcome": outcome,
-            "detail": " ".join(str(row.get("detail") or row.get("reason") or row.get("summary") or "").split()),
+            "detail": " ".join(str(row.get("detail") or row.get("reason") or row.get("summary") or "").split())[:ALERT_DETAIL_MAX],
         })
     alerts.sort(key=lambda r: r["dt"], reverse=True)
     return alerts

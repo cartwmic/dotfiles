@@ -38,6 +38,7 @@ TOOL_FIELDS = {  # the tool, a call that fills every field that carries text, th
 }
 NO_TEXT = [("pull_request_update", {"number": 5, "ready": True, "addLabels": ["bug"]}), ("pull_request_respond", {"reviewThreadId": "t", "resolved": True}),
            ("pull_request_review", {"verdict": "approve", "expectedHeadSha": "abc", "comments": []})]
+AFTER_CHECKS = "\n# tool: a TEXT_TOOLS name."  # the line of the gate that follows CHECKS
 # A stand-in for GitHub: repos/acme/private is private, repos/acme/public is public, anything else is not found. It writes down what it was asked.
 FAKE_GH = """#!/bin/sh
 echo "$2" >> "$HOME/gh-asked"
@@ -112,10 +113,12 @@ class Gate(unittest.TestCase):
         self.home = Path(tmp.name)
         self.hooks = self.home / ".local/share/agent-harness/hooks"
         self.hooks.mkdir(parents=True)
-        for name in ("t3_text_gate.py", "t3_text_leak.py", "guard_deadline.py"):
+        for name in ("t3_text_gate.py", "t3_text_leak.py", "t3_text_header.py", "guard_deadline.py"):
             shutil.copy(HOOKS / name, self.hooks / name)
         shutil.copy(HOOKS / "executable_vouch_adapter.py", self.hooks / "vouch_adapter.py")
         (self.hooks.parent / "public-text-classes.json").write_text(public_text_table.render())
+        self.lib = self.home / ".local/share/gh-wrapper/lib"
+        shutil.copytree(ROOT / "scripts/gh-wrapper-lib", self.lib, ignore=shutil.ignore_patterns("__pycache__"))
         self.checker = self.home / ".local/bin/public-text-check"
         self.checker.parent.mkdir(parents=True)
         shutil.copy(ROOT / "dot_local/bin/executable_public-text-check", self.checker)
@@ -151,6 +154,16 @@ class Gate(unittest.TestCase):
 
     def rows(self):
         path = self.home / ".local/state/agent-harness/guard.jsonl"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def switch(self, word):
+        """What the gh wrapper's installer writes: `on` turns the header rule on. No file, as in the other classes, is off."""
+        path = self.home / ".config/gh-wrapper/policy"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(word + "\n")
+
+    def policy_rows(self):
+        path = self.home / ".local/state/gh-wrapper/policy.jsonl"
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
     def assert_text_kept_out(self, text):
@@ -319,7 +332,8 @@ class OffSwitch(Gate):
 
     def test_an_empty_list_of_checks_lets_every_harness_send(self):
         gate = self.hooks / "t3_text_gate.py"
-        gate.write_text(gate.read_text().replace('CHECKS = ("leak",)', "CHECKS = ()"))
+        self.assertIn(AFTER_CHECKS, gate.read_text())
+        gate.write_text(gate.read_text().replace(AFTER_CHECKS, "CHECKS = {}\n" + AFTER_CHECKS))
         for harness in self.HARNESSES:
             tool_name, args = shell_names(harness, "pull_request_respond", {"number": 5, "body": KEY})[0]
             with self.subTest(harness=harness):
@@ -335,13 +349,122 @@ class OffSwitch(Gate):
 
     def test_a_second_check_is_a_file_and_one_name_with_its_own_switch_and_rows(self):
         gate = self.hooks / "t3_text_gate.py"
-        gate.write_text(gate.read_text().replace('CHECKS = ("leak",)', 'CHECKS = ("leak", "header")'))
-        (self.hooks / "t3_text_header.py").write_text("def check(call):\n    return ('Add the header.' if call.tool == 'create_issue' else None), {'fields': len(call.texts)}\n")
-        self.assertIn("t3-text-header: create_issue was not sent. Add the header.", self.call("claude", "create_issue", {"title": CLEAN})[0])
-        self.assertEqual([(r["rule"], r["action"]) for r in self.rows()], [("t3-text-leak", "allow"), ("t3-text-header", "refuse")])
-        self.assertEqual(self.call("claude", "create_issue", {"title": CLEAN}, T3_TEXT_HEADER_OFF="x"), [None])
+        self.assertIn(AFTER_CHECKS, gate.read_text())
+        gate.write_text(gate.read_text().replace(AFTER_CHECKS, 'CHECKS["other"] = Check(("create_issue",), vouch_adapter.log_row)\n' + AFTER_CHECKS))
+        (self.hooks / "t3_text_other.py").write_text("def check(call):\n    return 'Say why.', {'fields': len(call.texts)}\n")
+        self.assertIn("t3-text-other: create_issue was not sent. Say why.", self.call("claude", "create_issue", {"title": CLEAN})[0])
+        self.assertEqual([(r["rule"], r["action"]) for r in self.rows()], [("t3-text-leak", "allow"), ("t3-text-other", "refuse")])
+        self.assertEqual(self.call("claude", "create_issue", {"title": CLEAN}, T3_TEXT_OTHER_OFF="x"), [None])
         both = self.call("claude", "create_issue", {"title": KEY})[0]
-        self.assertTrue("t3-text-leak" in both and "t3-text-header" in both)
+        self.assertTrue("t3-text-leak" in both and "t3-text-other" in both)
+        self.assertEqual(set(self.call("claude", "comment_on_issue", {"key": "#5", "body": CLEAN})), {None})  # not one of its tools
+
+
+class Header(Gate):
+    """The `header` check: a comment an agent sends with T3's own tools starts with the agent-written header."""
+
+    HEADED = "> [!NOTE]\n> \U0001f916 Agent-assisted reply for @someone\n\n" + CLEAN
+    GITHUB, JIRA = "https://github.com/acme/public/issues/5", "https://acme.atlassian.net/browse/OPS-5"
+
+    def setUp(self):
+        super().setUp()
+        self.switch("on")
+
+    def assert_rows(self, want):
+        self.assertEqual([(r["outcome"], r["reason"]) for r in self.policy_rows()], want)
+        (self.home / ".local/state/gh-wrapper/policy.jsonl").unlink(missing_ok=True)
+
+    def test_a_comment_without_the_header_is_stopped_and_with_it_goes_out_in_every_harness(self):
+        line = [{"path": "a", "line": 1, "body": self.HEADED}]
+        table = [  # the tool, a call without the header, the same call with it, what the refusal says to do
+            ("pull_request_respond", {"number": 5, "body": CLEAN}, {"number": 5, "body": self.HEADED}, "pr-thread-reply --repo OWNER/REPO --pr N"),
+            ("pull_request_review", {"verdict": "comment", "body": CLEAN}, {"verdict": "comment", "body": self.HEADED}, "> [!NOTE]\n> \U0001f916 Agent-assisted reply for @LOGIN\n"),
+            ("pull_request_review", {"verdict": "comment", "comments": line}, {"verdict": "comment", "body": self.HEADED, "comments": [{**line[0], "body": CLEAN}]}, "only line comments"),
+            ("comment_on_issue", {"url": self.GITHUB, "body": CLEAN}, {"url": self.GITHUB, "body": self.HEADED}, "`gh api user --jq .login`")]
+        for harness in self.HARNESSES:
+            for tool, without, with_header, says in table:
+                with self.subTest(harness=harness, tool=tool, without=without):
+                    refusals = self.call(harness, tool, without)
+                    for refusal in refusals:
+                        self.assertIn("t3-text-header: %s was not sent. Its text does not start with the agent-written header." % tool, refusal)
+                        self.assertIn(says, refusal)
+                    row = self.policy_rows()[-1]
+                    self.assertEqual((row["rule"], row["class"], row["harness"], row["marker"]), ("agent-header", tool, harness, True))
+                    self.assertGreater(row["duration_s"], 0)
+                    self.assertRegex(row["utc"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+                    self.assert_text_kept_out(CLEAN)
+                    self.assert_rows([("refused", "no-header")] * len(refusals))
+                    passed = self.call(harness, tool, with_header)
+                    self.assertEqual(set(passed), {None})
+                    self.assert_rows([("allowed", "header")] * len(passed))
+
+    def test_the_other_t3_tools_and_calls_without_text_are_not_asked_for_it(self):
+        for harness in self.HARNESSES:
+            for tool, args in [(tool, TOOL_FIELDS[tool][0]) for tool in ("pull_request_create", "pull_request_update", "create_issue")] + NO_TEXT:
+                with self.subTest(harness=harness, tool=tool):
+                    self.assertEqual(set(self.call(harness, tool, args)), {None})
+        self.assertEqual(self.policy_rows(), [])
+
+    def test_an_issue_comment_is_checked_on_github_and_asks_for_the_link_when_the_tracker_is_not_told(self):
+        for where, body, reason in (({"url": self.JIRA}, CLEAN, "other-tracker"), ({"url": self.GITHUB}, CLEAN, "no-header"), ({"key": "#5"}, CLEAN, "no-link"),
+                                    ({"key": "#5"}, self.HEADED, "no-link"), ({"url": self.GITHUB, "key": "#5"}, self.HEADED, "header")):
+            with self.subTest(where=where, reason=reason):
+                (refusal,) = self.call("claude", "comment_on_issue", {**where, "body": body})
+                self.assertEqual(refusal is None, reason in ("other-tracker", "header"))
+                if reason == "no-link":
+                    self.assertIn("Send it again with the issue's link in `url`", refusal)
+                self.assert_rows([("refused" if refusal else "allowed", reason)])
+
+    def test_the_wrappers_switch_and_the_checks_own_switch_turn_it_off(self):
+        args = {"number": 5, "body": CLEAN}
+        self.assertEqual(self.call("claude", "pull_request_respond", args, T3_TEXT_HEADER_OFF="a wrong refusal"), [None])
+        self.assert_rows([("off", "a wrong refusal")])
+        self.switch("off")
+        self.assertEqual(self.call("claude", "pull_request_respond", args), [None])
+        self.assert_rows([("allowed", "switched-off")])
+        self.assertIn("t3-text-leak", self.call("claude", "pull_request_respond", {"number": 5, "body": KEY})[0])
+
+    def test_a_check_that_breaks_stops_only_the_three_comment_tools(self):
+        def the_lib():
+            shutil.rmtree(self.lib)
+            return "the gh wrapper is missing (apply the dotfiles)"
+
+        def the_header_form():
+            (self.lib / "gh_agent_header.py").write_text("def broken(:\n")
+            return "SyntaxError"
+
+        def the_check():
+            (self.hooks / "t3_text_header.py").unlink()
+            return "ModuleNotFoundError"
+        for damage in (the_header_form, the_lib, the_check):
+            why = damage()
+            for tool in ("pull_request_respond", "pull_request_review", "comment_on_issue"):
+                with self.subTest(damage=damage.__name__, tool=tool):
+                    (refusal,) = self.call("claude", tool, {"url": self.GITHUB, "body": self.HEADED})
+                    self.assertIn("because the check broke: " + why, refusal)
+                    self.assert_rows([("failed", why)])
+            for tool in ("pull_request_create", "pull_request_update", "create_issue"):
+                self.assertEqual(self.call("claude", tool, TOOL_FIELDS[tool][0]), [None])
+            for tool, args in NO_TEXT:
+                self.assertEqual(self.call("claude", tool, args), [None])
+        self.assertEqual(self.policy_rows(), [])
+
+    def test_the_wrappers_switch_works_when_the_check_or_the_wrapper_is_gone(self):
+        args = {"number": 5, "body": CLEAN}
+        self.switch("off")
+        for gone in (self.hooks / "t3_text_header.py", self.lib / "gh_agent_header.py"):
+            gone.unlink()
+            self.assertEqual(self.call("claude", "pull_request_respond", args), [None])
+            self.assert_rows([("allowed", "switched-off")])
+        self.switch("on")
+        self.assertIn("because the check broke", self.call("claude", "pull_request_respond", args)[0])
+
+    def test_a_log_that_cannot_be_written_changes_no_answer(self):
+        state = self.home / ".local/state/gh-wrapper"
+        state.parent.mkdir(parents=True)
+        state.write_text("a file where the folder belongs")
+        self.assertEqual(self.call("claude", "pull_request_respond", {"body": self.HEADED}), [None])
+        self.assertIn("does not start with", self.call("claude", "pull_request_respond", {"body": CLEAN})[0])
 
 
 # A stand-in for GitHub that writes down each post: the words of the command, with the text of a file in place of its name. pr-open and issue-open post through it too.
@@ -383,12 +506,12 @@ class Retry(Gate):
         git("update-ref", "refs/remotes/origin/main", "HEAD")
         git("checkout", "-q", "-b", "topic")
         git("commit", "-q", "--allow-empty", "-m", "topic")
-        for name, text in (("gh", POSTING_GH), ("known-limits-check", "#!/bin/sh\nexit 0\n"),
+        for name, text in (("gh", POSTING_GH),
                            ("plane-item", '#!/bin/sh\n[ "$*" = "exists ABC-7" ]\n'),
-                           ("pr-body-check", '#!/bin/sh\npython3 "{0}" gate "$@" && python3 "{0}" degraded "$@"\n'.format(HOOKS / "pr_plane_key.py"))):  # the two steps of the real one
+                           ("pr-body-check", '#!/bin/sh\npython3 "%s" gate "$@"\n' % (HOOKS / "pr_plane_key.py"))):  # the step of the real one that reads a body
             (self.home / "bin" / name).write_text(text)
             (self.home / "bin" / name).chmod(0o755)
-        shutil.copy(ROOT / "dot_local/bin/executable_pr-open", self.home / "bin/pr-open")
+        shutil.copy(bin_render.script("pr-open", "personal"), self.home / "bin/pr-open")
         shutil.copy(bin_render.script("issue-open", "personal"), self.home / "bin/issue-open")
         shutil.copy(self.checker, self.home / "bin/public-text-check")
         self.rules = self.home / "shell-hooks"
@@ -398,7 +521,7 @@ class Retry(Gate):
         (self.home / "coordinator/src/claims").mkdir(parents=True)
         (self.home / "coordinator/src/claims/cli.ts").write_text("")
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(("T3_TEXT_", "PUBLIC_TEXT_", "XDG_", "AGENT_HARNESS_", "GH_", "LAND_"))}
-        self.env.update(HOME=str(self.home), PATH="%s:%s" % (self.home / "bin", os.environ["PATH"]), KNOWN_LIMITS_CHECK=str(self.home / "bin/known-limits-check"),
+        self.env.update(HOME=str(self.home), PATH="%s:%s" % (self.home / "bin", os.environ["PATH"]),
                         AGENT_HARNESS_COORDINATOR_REPO=str(self.home / "coordinator"), PR_BODY_CHECK_PLANE_ITEM=str(self.home / "bin/plane-item"))
 
     def shell_refusal(self, command):
@@ -557,12 +680,12 @@ class Functions(unittest.TestCase):
         for name, value in (("path", list(sys.path)), ("dont_write_bytecode", sys.dont_write_bytecode)):
             cls.addClassCleanup(setattr, sys, name, value)
         sys.dont_write_bytecode = True
-        for name, file in (("vouch_adapter", "executable_vouch_adapter.py"), ("t3_text_gate", "t3_text_gate.py"), ("t3_text_leak", "t3_text_leak.py")):
+        for name, file in (("vouch_adapter", "executable_vouch_adapter.py"), ("t3_text_gate", "t3_text_gate.py"), ("t3_text_leak", "t3_text_leak.py"), ("t3_text_header", "t3_text_header.py")):
             spec = importlib.util.spec_from_file_location(name, HOOKS / file)
             cls.addClassCleanup(sys.modules.pop, name, None)
             sys.modules[name] = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(sys.modules[name])
-        cls.gate, cls.leak = sys.modules["t3_text_gate"], sys.modules["t3_text_leak"]
+        cls.gate, cls.leak, cls.header = (sys.modules["t3_text_" + name] for name in ("gate", "leak", "header"))
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -671,6 +794,15 @@ class Functions(unittest.TestCase):
         ("github.com/acme/private", "acme/private"), ("https://github.com/acme/app.v2.git\n", "acme/app.v2"), ("https://git.example.test/acme/private.git", UNKNOWN),
         ("https://notgithub.com/acme/private", UNKNOWN), ("https://github.com.example.test/acme/private", UNKNOWN), ("https://github.com@example.test/acme/private", UNKNOWN),
         ("https://example.test/github.com/acme/private", UNKNOWN), ("https://github.com/acme", UNKNOWN), ("../acme/private", UNKNOWN)]
+
+    def test_tracker(self):
+        table = [("other", {"url": Header.JIRA}), ("other", {"url": "gitlab.com/acme/app/-/issues/5"}), ("other", {"url": "https://github.example.com/acme/app/issues/5"}),
+                 ("other", {"key": "OPS-5"}), ("other", {"url": Header.JIRA, "key": "#5"}), ("github", {"url": Header.GITHUB}), ("github", {"url": "github.com/acme/public/issues/5"}),
+                 ("github", {"url": "https://GitHub.com/acme/public/issues/5", "key": "OPS-5"}), (None, {"key": "#5"}), (None, {"key": "acme/public#5"}),
+                 (None, {"key": "5", "projectId": "p"}), (None, {}), (None, {"url": "  "}), (None, {"url": "https://["}), (None, {"url": 7})]
+        for want, args in table:
+            with self.subTest(args=args):
+                self.assertEqual(self.header.tracker(args), want)
 
     def test_slug_of(self):
         for address, want in self.ADDRESSES + [

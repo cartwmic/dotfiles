@@ -495,7 +495,7 @@ class LinuxPoolsTest(unittest.TestCase):
     def test_the_package_leg_is_the_one_that_installs_and_checks_them(self):
         mod = load_runner()
         workflow = (REPO / ".github/workflows/ci.yml").read_text()
-        steps = workflow.split("\n  tests:\n")[1].split("\n  release-pins:\n")[0].split("\n      - ")
+        steps = workflow.split("\n  tests:\n")[1].split("\n  mise-tests:\n")[0].split("\n      - ")
         where = lambda command: next(i for i, step in enumerate(steps) if f"\n        run: {command}\n" in f"{step}\n")
         put, tests, check = (where(command) for command in ("scripts/ci-package-stand-ins.sh install",
                              "mkdir -p /dev/shm/ci-tmp && TMPDIR=/dev/shm/ci-tmp scripts/ci-linux.sh", "scripts/ci-package-stand-ins.sh check"))
@@ -538,13 +538,20 @@ class LinuxPoolsTest(unittest.TestCase):
         self.assertTrue(all(pools[n] for n in pools if n != 1))
         self.assertIn("tests/shx", pools[3])
         self.assertIn("tests/agent-desktop", pools[7])
+        # A test that looks for mise skips without it, and only the leg of MISE_SUITES has it.
+        # These three need more than mise itself: a gh or a Claude Code that mise installed.
+        elsewhere = [s for n, group in pools.items() if n != mod.PACKAGE_LEG for s in group] + flagged
+        looks = {f for s in elsewhere for d, _, pattern in [s.partition(":")] for f in coverage.discover(repo, d, pattern or "test*.py")
+                 if re.search(r"""which\(["']mise["']\)""", (repo / f).read_text(encoding="utf-8"))}
+        self.assertEqual(looks, {"tests/leak-guard/test_gh_path.py", "tests/shx/test_thread_header.py", "tests/t3-hub/test_fizzy_grove_binary.py"})
+        self.assertLessEqual(set(mod.MISE_SUITES), set(pools[mod.PACKAGE_LEG]))
         self.assertLess(ordinary.index("dot_local/share/agent-alert/tests:test_core.py"),
                         ordinary.index("dot_local/share/agent-alert/tests:test_doorbell.py"))
 
     def test_every_pool_has_a_required_matrix_job_and_timing_is_advisory(self):
         mod = load_runner()
         workflow = (REPO / ".github/workflows/ci.yml").read_text()
-        linux = workflow.split("\n  tests:\n")[1].split("\n  release-pins:\n")[0]
+        linux = workflow.split("\n  tests:\n")[1].split("\n  mise-tests:\n")[0]
         self.assertIn(f"shard: {list(range(1, mod.LINUX_LEGS + 1))}", linux)
         self.assertIn("CI_POOL_SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}", linux)
         self.assertIn("fail-fast: false", linux)
@@ -584,7 +591,7 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
             f"""\
             import unittest
             class T3WorkflowsTests(unittest.TestCase):
-                def test_watchdog_is_crash_aware_logs_every_scan_first_and_triages_only_on_candidates(self):
+                def test_watchdog_is_crash_aware_and_logs_every_scan_first(self):
                     {wf_body_crash}
                 def test_gate_other(self):
                     pass
@@ -594,13 +601,14 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
                           "import unittest\nclass VouchWorkflow(unittest.TestCase):\n    def test_vouch_ok(self): pass\n")
         self._write_suite("tests/t3-workflows", "test_bars.py", "import unittest\nclass B(unittest.TestCase):\n    def test_b(self): pass\n")
         for name in ("ord1", "ord2", "ord3", "ord4", *self.pinned):
-            test_file = f"test_{Path(name).name.replace('-', '_')}.py"
+            folder, _, one_file = name.partition(":")   # FOLDER:FILE runs only that file
+            test_file = one_file or f"test_{Path(name).name.replace('-', '_')}.py"
             if name == ord_empty:
-                self._write_suite(name, test_file, "import unittest\n")
+                self._write_suite(folder, test_file, "import unittest\n")
             else:
                 fail_line = f"self.fail('marker-{name}-fail')" if name == ord_fail else "pass"
                 self._write_suite(
-                    name,
+                    folder,
                     test_file,
                     f"""\
                     import os, unittest
@@ -724,7 +732,7 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
             if n in self.mod.WORKFLOW_LEGS:
                 self.assertIn("ids verified", out)
         marks = self.marks.read_text().splitlines()
-        self.assertCountEqual([row.split(":")[1] for row in marks], [
+        self.assertCountEqual([row.split(":", 1)[1] for row in marks], [
             *self.pinned, "page-load", "ord1", "ord2", "ord3", "ord4",
             "sp_pt_x", "sp_pt_y", "sp_split_1", "sp_split_2", "sp_shards_a", "sp_shards_b", "sp_shards_c"])
         self.assertTrue(all(row.startswith("1:") for row in marks if ":sp_" in row))
@@ -1245,6 +1253,25 @@ class CiLinuxSetupAndToolReadinessTest(unittest.TestCase):
                     proc.stderr.close()
                 self.assertEqual(rc, -sig)
                 self.assertFalse(Path(scratch).exists(), f"{sig.name} trap must clean up {scratch}")
+
+    def test_mise_is_used_from_path_or_installed_and_a_run_without_it_stops(self):
+        """The tests of MISE_SUITES skip without mise, so a set-up that cannot provide it must fail the run."""
+        pins = self.root / "no_pins.txt"
+        pins.write_text("# empty\n", encoding="utf-8")
+        tools = self.root / "mise_tools"
+        tools.mkdir()
+        for name in ("sh", "dirname", "awk", "uname", "mktemp", "rm", "cat"):
+            (tools / name).symlink_to(shutil.which(name))
+        env = {"PATH": str(tools), "TMPDIR": str(self.root), "CI_TOOL_PINS": str(pins)}
+        r = self._run_header_sh("ci_linux_register_traps\nmise_dir=\nci_linux_ensure_mise\necho WENT_ON\n", cwd=REPO, env=env)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("no pin for mise", r.stderr)
+        self.assertNotIn("WENT_ON", r.stdout)
+        self.assertEqual(list(self.root.glob("ci-linux-mise.*")), [])
+        (tools / "mise").write_text("#!/bin/sh\necho 2026.11.8\n", encoding="utf-8")
+        (tools / "mise").chmod(0o755)
+        r = self._run_header_sh("ci_linux_register_traps\nmise_dir=\nci_linux_ensure_mise\n", cwd=REPO, env=env)
+        self.assertEqual((r.returncode, r.stdout), (0, "[ci-linux] mise ready: 2026.11.8\n"), r.stderr)
 
     def test_tool_selection_pwsh_version_parser_and_real_helpers(self):
         for pool_shard, ci_shard, want_rc in (

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Open items (S1): processOpenItems in dot_local/share/agent-harness/workflow_clients/stalled-items.ts, run on a fake clock.
 
-A paused T3 run is told to its owner at first sight and at each ladder step, its pause count is told when it rises, and at 12 h exactly one
-decision card opens for Michael. The real module is loaded through tests/t3-workflows/ts_loader.js. A Node driver (written to a temp folder,
-not the repo) runs every scenario once, in one process, and prints what happened: the scans, the messages sent, the decision starts, the
+A paused T3 run is told to its owner at first sight and at each ladder step, its pause count is told when it rises, and from 12 h the
+Coordinator is asked to decide. No card opens. The real module is loaded through tests/t3-workflows/ts_loader.js. A Node driver (written to a temp folder,
+not the repo) runs every scenario once, in one process, and prints what happened: the scans, the messages sent, the workflow starts, the
 items file and the log rows. `t3`, the thread sends and the log are stand-ins; the log is a real file, so the recovery path reads real bytes.
 
     python3 tests/t3-workflows/test_watchdog_open_items.py -v
@@ -106,7 +106,7 @@ function sendToThread(threadId, message) {
   return Promise.resolve(ok ? { ok: true, detail: '' } : { ok: false, detail: 'send refused' });
 }
 
-// The `t3` stand-in: `workflow show`, `thread show` and `workflow start decision`. Paused lists and cards come from files, as in production tests.
+// The `t3` stand-in: `workflow show`, `thread show` and `workflow questions`. A `workflow start` is recorded, and no scenario may have one. Paused lists and cards come from files, as in production tests.
 async function runCmd(bin, args) {
   if (W.runCmdThrows) throw new Error('runCmd exploded');
   if (W.onCmd) W.onCmd(args);
@@ -123,16 +123,12 @@ async function runCmd(bin, args) {
     if (mode === 'timeout') return { code: null, stdout: '', stderr: '', timedOut: true };
     if (mode === 'transient') return { code: 1, stdout: '', stderr: 'transient: connection reset' };
     if (mode === 'gone') return { code: 1, stdout: '', stderr: `Thread ${args[2]} is no longer available. Thread ids belong to one environment.` };
-    // The title is what the card names the lead by: a stand-in title, so the card test can see it.
     const t = W.threads[args[2]] ?? {};
-    return { code: 0, stdout: JSON.stringify({ thread: { threadId: args[2], title: t.title ?? 'Scratch lead', settled: t.settled === true, archived: false } }), stderr: '' };
+    return { code: 0, stdout: JSON.stringify({ thread: { threadId: args[2], settled: t.settled === true, archived: false } }), stderr: '' };
   }
   if (a === 'workflow' && b === 'start') {
-    const key = args[args.indexOf('--key') + 1];
-    const payload = JSON.parse(args[args.indexOf('--input') + 1]);
-    W.starts.push({ key, payload });
-    if (W.startResult) return W.startResult;
-    return { code: 0, stdout: JSON.stringify({ run: { status: 'waiting', endedAt: null, result: { outcome: 'opened' } } }), stderr: '' };
+    W.starts.push(args);
+    return { code: 0, stdout: '{}', stderr: '' };
   }
   if (a === 'workflow' && b === 'questions') return W.questionsReply ?? { code: 0, stdout: JSON.stringify(W.cards), stderr: '' };
   return { code: 2, stdout: '', stderr: `unexpected: ${args.join(' ')}` };
@@ -163,7 +159,7 @@ async function scan(at, o = {}) {
 
 const scenarios = {};
 
-// The lead is told at first sight, then settles before 1 h: the 1 h message goes to the Coordinator, and the card says the lead was told once before it settled.
+// The lead is told at first sight, then settles before 1 h: the 1 h message goes to the Coordinator, and so does the 12 h one.
 scenarios.leadSettlesLater = async () => {
   fresh('lead-settles');
   pause('r60', { owner: 'lead-60' });
@@ -266,8 +262,8 @@ scenarios.settledOwner = async () => {
   return out;
 };
 
-// The card's counts are the ladder in the items file, and the log is never read at card time: five misleading delivered rows for this key are put in the log before the card,
-// and the card must not count them. The Coordinator's 4 h copy failed; it is counted anyway (the ladder says it was sent). A pause that rose is not in the ladder count.
+// A reminder's counts are the ladder in the items file, and the log is not read for them: five misleading delivered rows for this key are put in the log before the 12 h step,
+// and it must not count them. The Coordinator's 4 h copy failed; it is counted anyway (the ladder says it was sent). A pause that rose is not in the ladder count.
 scenarios.deliveryCounts = async () => {
   fresh('counts');
   pause('r21', { owner: 'lead-21' });
@@ -322,7 +318,7 @@ scenarios.partialDelivery = async () => {
   return out;
 };
 
-// A lookup that times out during a blip: the item keeps its owner, nothing is sent or carded for it, and the 1 h step waits for the next clean lookup.
+// A lookup that times out during a blip: the item keeps its owner, nothing is sent for it, and the 1 h step waits for the next clean lookup.
 scenarios.ownerLookupBlip = async () => {
   fresh('owner-blip');
   pause('r40', { owner: 'lead-40' });
@@ -375,14 +371,26 @@ scenarios.emptyCoordinator = async () => {
   return out;
 };
 
-scenarios.cardText = async () => {
-  fresh('card-text');
-  pause('r10', { pauses: 2 });
+// At 12 h the Coordinator's copy fails: the lead is not told either, the step does not count, and the next scan sends it to both.
+scenarios.decideRefused = async () => {
+  fresh('decide-refused');
+  pause('r10');
+  const out = { first: await scan(T0) };
+  W.failSend.add('coord-1');
+  out.refused = await scan(T0 + 12 * H + 5 * MIN);
+  out.itemsAfterRefusal = items();
+  W.failSend.delete('coord-1');
+  out.retried = await scan(T0 + 12 * H + 15 * MIN);
+  out.later = await scan(T0 + 12 * H + 25 * MIN);
+  return out;
+};
+
+// The lead is there and no Coordinator thread is known: the lead gets the 12 h step once, not at every scan.
+scenarios.decideWithoutCoordinator = async () => {
+  fresh('decide-no-coord', '');
+  pause('r12');
   await scan(T0);
-  await scan(T0 + 65 * MIN);
-  await scan(T0 + 4 * H + 5 * MIN);
-  const card = await scan(T0 + 12 * H + 5 * MIN);
-  return { starts: card.starts, sends: card.sends };
+  return { twelveHours: await scan(T0 + 12 * H + 5 * MIN), later: await scan(T0 + 12 * H + 15 * MIN) };
 };
 
 scenarios.handCard = async () => {
@@ -391,20 +399,6 @@ scenarios.handCard = async () => {
   const out = { first: await scan(T0) };
   W.cards = [{ runId: 'hand-1', request: { data: { key: 'manual-card', item: 'r11:agent-implement' } } }];
   out.fiveHours = await scan(T0 + 5 * H);
-  out.items = items();
-  out.rows = openRows();
-  return out;
-};
-
-scenarios.cardStartRejected = async () => {
-  fresh('reject');
-  pause('r12');
-  const out = { first: await scan(T0) };
-  W.startResult = { code: 0, stdout: JSON.stringify({ run: { status: 'paused' } }), stderr: '' };
-  out.rejected = await scan(T0 + 12 * H + 5 * MIN);
-  out.afterRejected = items();
-  W.startResult = null;
-  out.retried = await scan(T0 + 12 * H + 10 * MIN);
   out.items = items();
   out.rows = openRows();
   return out;
@@ -494,7 +488,7 @@ scenarios.recoverPast16MB = async () => {
   return out;
 };
 
-// The items file is kept, the log is deleted after first sight: the 1 h and 4 h messages and the card text come from the file alone.
+// The items file is kept, the log is deleted after first sight: the later messages come from the file alone.
 scenarios.logGone = async () => {
   fresh('log-gone');
   pause('r20', { pauses: 2 });
@@ -502,7 +496,7 @@ scenarios.logGone = async () => {
   fs.rmSync(W.logPath, { force: true });
   out.oneHour = await scan(T0 + 65 * MIN);
   out.fourHours = await scan(T0 + 4 * H + 5 * MIN);
-  out.card = await scan(T0 + 12 * H + 5 * MIN);
+  out.twelveHours = await scan(T0 + 12 * H + 5 * MIN);
   out.items = items();
   return out;
 };
@@ -640,65 +634,52 @@ class OpenItemScenarios(unittest.TestCase):
         coordinator_copy = [s["message"] for s in four["sends"] if s["to"] == "coord-1"][0]
         self.assertIn('"item":"r1:agent-implement"', coordinator_copy)
 
-    def test_twelve_hour_card_opens_once_and_day_n_follows_without_a_second_card(self):
+    def test_from_twelve_hours_the_coordinator_is_asked_to_decide_and_no_card_opens(self):
         life = self.out["lifecycle"]
-        twelve = life["twelveHours"]
-        self.assertEqual(len(twelve["starts"]), 1)
-        start = twelve["starts"][0]
-        self.assertEqual(start["key"], "stalled-r1:agent-implement")
-        self.assertEqual(start["payload"]["item"], "r1:agent-implement")
-        self.assertIs(start["payload"]["urgent"], False)
-        self.assertEqual([c["value"] for c in start["payload"]["choices"]], ["resume", "cancel"])
-        self.assertEqual(twelve["sends"], [], "the card step sends no owner message")
-        self.assertEqual(life["cardOpen"]["starts"], [], "a second card while one is open")
+        for step, scan in (("12h", "twelveHours"), ("day-1", "dayOne"), ("day-2", "dayTwo")):
+            with self.subTest(step):
+                self.assertEqual([s["to"] for s in life[scan]["sends"]], ["coord-1", "lead-1"])
+                coordinator, lead = [s["message"] for s in life[scan]["sends"]]
+                for text in (f"Still open at {step}", "decide: resume or cancel", "t3 workflow resume r1", "t3 workflow cancel r1"):
+                    self.assertIn(text, coordinator)
+                self.assertNotIn("decide:", lead, "only the Coordinator decides")
+        self.assertNotIn("decide:", sends_to(life["fourHours"], "coord-1")[0], "too early to decide")
+        # A card that names the run, an old one of the watchdog's or one opened by hand, stops the messages while it is open.
         self.assertEqual(life["cardOpen"]["sends"], [], "owner or Coordinator told while the card is open")
-        day_one = life["dayOne"]
-        self.assertEqual(day_one["starts"], [], "no second card at day 1")
-        self.assertEqual(sorted(s["to"] for s in day_one["sends"]), ["coord-1", "lead-1"])
-        for s in day_one["sends"]:
-            self.assertIn("Still open at day-1", s["message"])
-        self.assertIn("Still open at day-2", life["dayTwo"]["sends"][0]["message"])
-        self.assertEqual(life["items"]["r1:agent-implement"]["carded"], True)
+        starts = [(name, value["starts"]) for name, scenario in self.out.items() for value in scenario.values() if isinstance(value, dict) and value.get("starts")]
+        self.assertEqual(starts, [], "a workflow was started")
 
-    def test_card_text_states_what_is_stopped_since_when_who_was_told_and_how_often(self):
-        card = self.out["cardText"]
-        self.assertEqual(len(card["starts"]), 1)
-        decision = card["starts"][0]["payload"]["decision"]
-        # What is stopped, since when, how often it paused, and who was told and how often. The lead is named by its title; no thread id is in the text.
-        for text in ["Paused run change r10", "agent implement: Missing key", "Since 2026-12-09 12:00 UTC (12 h 5 min ago), it has paused 2 times.", 'Told so far: the lead thread "Scratch lead" 3 times, the Coordinator 1 time.']:
-            self.assertIn(text, decision)
-        for text in ["mcp:", "lead-1", "coord-1", "(thread ", "delivery count", "The counts are the ladder"]:
-            self.assertNotIn(text, decision, f"the card text shows {text!r}")
+    def test_a_refused_twelve_hour_step_is_sent_again_and_tells_nobody_twice(self):
+        decide = self.out["decideRefused"]
+        self.assertEqual([(s["to"], s["ok"]) for s in decide["refused"]["sends"]], [("coord-1", False)])
+        self.assertEqual(decide["itemsAfterRefusal"]["r10:agent-implement"]["lastStep"], "seen", "a step the Coordinator did not get was counted as sent")
+        self.assertEqual([(s["to"], s["ok"]) for s in decide["retried"]["sends"]], [("coord-1", True), ("lead-1", True)])
+        self.assertEqual(decide["later"]["sends"], [])
+        alone = self.out["decideWithoutCoordinator"]
+        self.assertEqual([[s["to"] for s in alone[scan]["sends"]] for scan in ("twelveHours", "later")], [["lead-1"], []])
 
-    def test_a_card_for_a_run_the_coordinator_owns_counts_the_coordinator_once(self):
+    def test_a_run_the_coordinator_owns_is_one_message_per_step(self):
         settled = self.out["settledOwner"]
         self.assertEqual([s["to"] for s in settled["fourHours"]["sends"]], ["coord-1"], "the Coordinator was told twice at 4 h")
         four = settled["fourHours"]["sends"][0]["message"]
         self.assertIn('"item":"r7:agent-implement"', four, "the Coordinator's copy at 4 h lost its Item line")
         self.assertIn("Item: r7:agent-implement", four)
         self.assertIn("This run has no lead thread, so you are its owner.", four)
+        self.assertEqual([s["to"] for s in settled["twelveHours"]["sends"]], ["coord-1"])
+        self.assertIn("the Coordinator 3 times", settled["twelveHours"]["sends"][0]["message"])
         told = acts(settled["rows"], "open-told", "ladder")
-        self.assertEqual([(r["step"], r["to"], r["toRoles"]) for r in told], [("1h", ["coord-1"], ["coordinator"]), ("4h", ["coord-1"], ["coordinator"])], told)
-        starts = settled["twelveHours"]["starts"]
-        self.assertEqual(len(starts), 1)
-        self.assertIn("Told so far: 3 times in all. No lead thread is open, so the Coordinator is the owner now;", starts[0]["payload"]["decision"])
-        self.assertEqual(starts[0]["payload"]["replyThreadId"], "coord-1")
+        self.assertEqual([(r["step"], r["to"], r["toRoles"]) for r in told], [(step, ["coord-1"], ["coordinator"]) for step in ("1h", "4h", "12h")], told)
 
-    def test_the_card_counts_the_ladder_and_ignores_misleading_log_rows(self):
+    def test_a_reminder_counts_the_ladder_and_ignores_misleading_log_rows(self):
         counts = self.out["deliveryCounts"]
         self.assertEqual({s["to"]: s["ok"] for s in counts["fourHours"]["sends"]}, {"lead-21": True, "coord-1": False})
         self.assertEqual([(s["to"], s["ok"]) for s in counts["rose"]["sends"]], [("lead-21", True)])
         self.assertIn("Your paused run paused again (pause 2).", counts["rose"]["sends"][0]["message"])
         delivery_error = [r for r in counts["rows"] if r["action"] == "open-told" and r["outcome"] == "delivery-error"]
         self.assertEqual([r["failedTo"][0]["role"] for r in delivery_error], ["coordinator"])
-        start = counts["twelveHours"]["starts"][0]["payload"]["decision"]
         # The ladder: first sight, 1 h and 4 h to the owner (3), and 4 h to the Coordinator (1), whether or not that copy failed. The five misleading log rows are not read.
-        self.assertIn('Told so far: the lead thread "Scratch lead" 3 times, the Coordinator 1 time.', start)
-        self.assertIn("paused 2 times", start)
-        self.assertNotIn("The counts are the ladder", start, "the card still carries the caveat about its counts")
-        self.assertEqual(counts["twelveHours"]["starts"][0]["payload"]["item"], "r21:agent-implement")
-        self.assertEqual([counts["cardOpenLater"]["starts"], counts["cardOpenLater"]["sends"]], [[], []], "a second card or a message while the card is open")
-        self.assertEqual([counts["cardOpenLater2"]["starts"], counts["cardOpenLater2"]["sends"]], [[], []], "a second card or a message while the card is open")
+        self.assertIn("the owner 3 times, the Coordinator 1 time.", counts["twelveHours"]["sends"][0]["message"])
+        self.assertEqual([counts[scan]["sends"] for scan in ("cardOpenLater", "cardOpenLater2")], [[], []], "a message while a card is open")
         self.assertEqual(counts["items"]["r21:agent-implement"]["carded"], True)
 
     def test_a_run_that_resumes_and_still_runs_keeps_its_first_sight_and_is_not_sent_about(self):
@@ -707,7 +688,6 @@ class OpenItemScenarios(unittest.TestCase):
         firstSeen = resumed["afterRunning"]["r22:agent-implement"]["firstSeen"]
         self.assertEqual(firstSeen, "2026-12-09T12:00:00.000Z")
         self.assertEqual(resumed["running"]["sends"], [], "a running resumed run was sent about")
-        self.assertEqual(resumed["running"]["starts"], [])
         self.assertEqual(acts(resumed["rowsRunning"], "open-cleared"), [], "a running resumed run was cleared")
         self.assertEqual(len(acts(resumed["rowsRunning"], "open-seen")), 1)
         again = resumed["again"]["sends"]
@@ -749,13 +729,9 @@ class OpenItemScenarios(unittest.TestCase):
         self.assertEqual(missing["items"], {})
         self.assertEqual(len(acts(missing["rows"], "open-cleared", "run-missing")), 1)
 
-    def test_a_card_says_when_the_lead_was_told_before_its_thread_settled(self):
+    def test_a_lead_that_settles_after_the_first_sight_is_not_told_again(self):
         later = self.out["leadSettlesLater"]
-        self.assertEqual([s["to"] for s in later["first"]["sends"]], ["lead-60"])
-        self.assertEqual([s["to"] for s in later["oneHour"]["sends"]], ["coord-1"], "the 1 h message after the settle went to the lead")
-        self.assertEqual(len(later["twelveHours"]["starts"]), 1)
-        # The lead was told at first sight and the Coordinator at 1 h: two messages in all, one total for a run the Coordinator owns now.
-        self.assertIn("Told so far: 2 times in all. No lead thread is open, so the Coordinator is the owner now; earlier messages may have gone to the lead thread.", later["twelveHours"]["starts"][0]["payload"]["decision"])
+        self.assertEqual([[s["to"] for s in later[scan]["sends"]] for scan in ("first", "oneHour", "twelveHours")], [["lead-60"], ["coord-1"], ["coord-1"]])
 
     def test_a_settled_owner_thread_falls_back_to_the_coordinator(self):
         settled = self.out["settledOwner"]
@@ -777,7 +753,6 @@ class OpenItemScenarios(unittest.TestCase):
     def test_an_owner_lookup_error_sends_nothing_and_keeps_the_owner(self):
         blip = self.out["ownerLookupBlip"]
         self.assertEqual(blip["blip"]["sends"], [], "a timed-out owner lookup sent a message")
-        self.assertEqual(blip["blip"]["starts"], [])
         self.assertEqual(blip["afterBlip"]["r40:agent-implement"]["owner"], "lead-40", "the owner was overwritten by a lookup error")
         self.assertEqual(blip["afterBlip"]["r40:agent-implement"]["lastStep"], "seen", "the 1 h step was counted during a lookup error")
         self.assertEqual(len(acts(blip["blipRows"], "open-owner-error")), 1)
@@ -810,30 +785,15 @@ class OpenItemScenarios(unittest.TestCase):
         failed = [r for r in empty["rows"] if r["action"] == "open-told" and r["outcome"] == "delivery-error"]
         self.assertTrue(failed, empty["rows"])
         self.assertEqual(failed[0]["failedTo"][0]["detail"], "no Coordinator thread id")
-        start = empty["twelveHours"]["starts"][0]["payload"]
-        self.assertEqual(start["replyThreadId"], "")
-        self.assertIn("No Coordinator thread is known, so Main gets the answer", start["recommendation"])
-        self.assertNotIn("thread ,", start["decision"], "an empty thread id leaked into the card text")
-        self.assertNotIn("mcp:", start["decision"], "a thread id leaked into the card text")
+        self.assertEqual(empty["twelveHours"]["sends"], [])
 
     def test_a_card_opened_by_hand_with_an_item_stops_the_ladder(self):
         hand = self.out["handCard"]
         self.assertEqual(hand["fiveHours"]["sends"], [])
-        self.assertEqual(hand["fiveHours"]["starts"], [])
         item = hand["items"]["r11:agent-implement"]
         self.assertEqual([item["carded"], item["lastStep"]], [True, "4h"])
         carded = acts(hand["rows"], "open-carded")
         self.assertEqual([r["source"] for r in carded], ["external"])
-
-    def test_a_rejected_card_start_is_retried_on_the_next_scan(self):
-        rej = self.out["cardStartRejected"]
-        self.assertEqual(len(rej["rejected"]["starts"]), 1)
-        self.assertEqual(rej["rejected"]["result"]["carded"], 0)
-        self.assertEqual(rej["afterRejected"]["r12:agent-implement"]["carded"], False)
-        retries = [r for r in rej["rows"] if r["action"] == "open-card-error" and r["outcome"] == "retry-next-scan"]
-        self.assertEqual(len(retries), 1, rej["rows"])
-        self.assertEqual(len(rej["retried"]["starts"]), 1)
-        self.assertEqual(rej["items"]["r12:agent-implement"]["carded"], True)
 
     def test_a_refused_first_sight_is_sent_again_on_the_next_scan(self):
         retry = self.out["firstSightRetry"]
@@ -843,13 +803,13 @@ class OpenItemScenarios(unittest.TestCase):
         self.assertIn("Your run is paused.", retry["retried"]["sends"][0]["message"])
         self.assertEqual(retry["items"]["r13:agent-implement"]["toldPauseCount"], 1)
 
-    def test_the_kill_switch_sends_and_opens_nothing_and_is_undone_by_switching_back_on(self):
+    def test_the_kill_switch_sends_nothing_and_is_undone_by_switching_back_on(self):
         kill = self.out["killSwitch"]
-        self.assertEqual([kill["off"]["sends"], kill["off"]["starts"]], [[], []])
+        self.assertEqual(kill["off"]["sends"], [])
         self.assertEqual(kill["itemsWhileOff"]["r14:agent-implement"]["toldPauseCount"], 0)
         self.assertEqual([s["to"] for s in kill["on"]["sends"]], ["lead-1"], "first sight goes once the switch is back on")
-        self.assertEqual([kill["offAtTwelve"]["sends"], kill["offAtTwelve"]["starts"]], [[], []])
-        self.assertEqual([s["key"] for s in kill["onAtTwelve"]["starts"]], ["stalled-r14:agent-implement"])
+        self.assertEqual(kill["offAtTwelve"]["sends"], [])
+        self.assertEqual([s["to"] for s in kill["onAtTwelve"]["sends"]], ["coord-1", "lead-1"])
 
     def test_a_transient_show_error_keeps_the_item(self):
         transient = self.out["transientShow"]
@@ -874,7 +834,7 @@ class OpenItemScenarios(unittest.TestCase):
         self.assertEqual(pending["sends"], [])
         self.assertEqual(pending["items"], {})
 
-    def test_the_items_file_alone_drives_the_reminders_and_the_card_once_the_log_is_gone(self):
+    def test_the_items_file_alone_drives_the_reminders_once_the_log_is_gone(self):
         gone = self.out["logGone"]
         self.assertEqual([s["to"] for s in gone["first"]["sends"]], ["lead-1"])
         self.assertEqual([s["to"] for s in gone["oneHour"]["sends"]], ["lead-1"])
@@ -883,10 +843,7 @@ class OpenItemScenarios(unittest.TestCase):
         self.assertIn("Still open at 4h", gone["fourHours"]["sends"][0]["message"])
         # A reminder counts what was told before it: the 4 h message follows the first sight and the 1 h message, so the owner has been told twice.
         self.assertIn("Told so far (first sight and ladder steps): the owner 2 times, the Coordinator 0 times.", gone["fourHours"]["sends"][0]["message"])
-        self.assertEqual(len(gone["card"]["starts"]), 1)
-        # The card's count is the ladder in the items file, the same with or without the log.
-        self.assertIn('Told so far: the lead thread "Scratch lead" 3 times, the Coordinator 1 time.', gone["card"]["starts"][0]["payload"]["decision"])
-        self.assertEqual(gone["items"]["r20:agent-implement"]["carded"], True)
+        self.assertIn("the owner 3 times, the Coordinator 1 time.", gone["twelveHours"]["sends"][0]["message"])
 
     def test_recovery_keeps_the_exact_first_sight_time_when_the_writer_clock_differs(self):
         rec = self.out["recoverExact"]
@@ -901,7 +858,6 @@ class OpenItemScenarios(unittest.TestCase):
         self.assertTrue(lock["result"]["ok"], "a busy scan is not a failure of the watchdog step")
         self.assertIn("skipped", lock["result"]["detail"])
         self.assertEqual(lock["sends"], [])
-        self.assertEqual(lock["starts"], [])
         self.assertFalse(lock["itemsFileWritten"], "a scan that holds no lock wrote open-items.json")
         self.assertTrue(lock["lockStillThere"], "a scan removed a lock it did not take")
         self.assertEqual([r["action"] for r in lock["rows"]], ["open-lock-busy"])
@@ -922,8 +878,7 @@ class OpenItemScenarios(unittest.TestCase):
         rec = self.out["recoverPast16MB"]
         self.assertGreater(rec["logBytes"], 16 * 1024 * 1024)
         self.assertEqual(len([r for r in rec["rows"] if r["action"] == "open-seen"]), 1, "recovery wrote a second open-seen row (only the seeded one may exist)")
-        self.assertEqual(len(rec["scan"]["starts"]), 1, "a card opens for the recovered item at 20 h")
-        self.assertIn("Since 2026-12-08 16:00 UTC", rec["scan"]["starts"][0]["payload"]["decision"])
+        self.assertIn("has been paused for 20 h 0 min", rec["scan"]["sends"][0]["message"], "the recovered item is 20 h old")
         self.assertEqual(rec["items"]["r19:agent-implement"]["firstSeen"], "2026-12-08T16:00:00.000Z")
 
     def test_a_failed_or_timed_out_questions_call_is_an_error_row_and_changes_nothing(self):
@@ -933,7 +888,6 @@ class OpenItemScenarios(unittest.TestCase):
                 self.assertTrue(c["first"]["result"]["ok"], "the first scan, with cards read fine, should send")
                 self.assertFalse(c["during"]["result"]["ok"])
                 self.assertEqual(c["during"]["sends"], [], "a message went out on a failed cards read")
-                self.assertEqual(c["during"]["starts"], [], "a card opened on a failed cards read")
                 self.assertTrue(c["unchanged"], "the items file changed on a failed cards read")
                 errors = acts(c["rows"], "open-questions-error")
                 self.assertEqual(len(errors), 1, c["rows"])

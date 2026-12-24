@@ -1,0 +1,2 @@
+# GitHub folds these in a diff, and `change review` names them to the reviewers without showing their text.
+tests/golden-effects/*.jsonl linguist-generated

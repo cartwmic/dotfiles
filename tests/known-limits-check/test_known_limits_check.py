@@ -1,4 +1,4 @@
-"""Black-box tests for dot_local/share/agent-harness/bin/executable_known-limits-check.
+"""Black-box tests for dot_local/share/agent-harness/bin/executable_known-limits-check.tmpl, which only the work computer gets.
 
 The fixture is the past mistake, written generically: a PR description accepted a known limit on the
 condition that a follow-up ticket be filed, named no ticket, and nothing failed until a reviewer
@@ -24,13 +24,15 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-SCRIPT = ROOT / "dot_local/share/agent-harness/bin/executable_known-limits-check"
 sys.path.insert(0, str(ROOT / "tests/support"))
+import bin_render  # noqa: E402
 import inproc  # noqa: E402  the first run of the script is a real start, later runs in this process (tests/support/inproc.py)
 import sys as _sys
 from pathlib import Path as _Path
 _sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
 from old_suite import pruned  # noqa: E402
+
+SCRIPT = bin_render.script("known-limits-check", bin_render.WORK, bin_render.HARNESS_BIN)
 
 PAST_MISTAKE = (
     "# PR\n\n"

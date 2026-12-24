@@ -67,19 +67,17 @@ scripts/
 .codex/*
 !.claude/CLAUDE.md
 !.claude/settings.json
+{{- if eq .profile "axon-work-computer" }}
+# The settings files of the separate Claude set-ups, for the work computer only: it still runs on them, and its installed files do not change. Every other
+# machine has one Claude set-up, so .claude/* above keeps this folder out there and .chezmoiremove deletes the files an earlier apply installed.
+# scripts/harness_parity.py fails when another profile gets one of these files.
 !.claude/fleet
-{{- if ne .profile "axon-work-computer" }}
-.claude/fleet/seat-planner.json
 {{- end }}
 !.claude/agents
 !.codex/AGENTS.md
 !.codex/config.toml
 !.codex/rules
 !.codex/hooks.json
-# The isolated claude-judge settings: personal Linux only, not container mode, like the pi instance. No consumer; activation is a separate decision.
-{{- if or (ne .profile "personal") (ne .chezmoi.os "linux") (includeTemplate "container" . | fromJson).enabled }}
-.claude/fleet/judge.json
-{{- end }}
 # Retired staging tree: Termux is first-class via profile "termux"
 # (.termux/, bin/*-jump, .ssh). Keep the git `termux/` docs/helpers, but do
 # not deploy them to ~/termux on any profile.
@@ -142,6 +140,10 @@ bin/**
 {{- if ne .profile "personal" }}
 # fleet-view: the one-screen check-in Main posts from the personal T3 coordination stack (open questions, lead threads, runs, agent-ops state). The work profile has none of that stack (WORK-1), so it does not get the command.
 .local/bin/fleet-view
+# homelab-chat-live-check: it runs against the shared Claude set-up of the machine that hosts the homelab chat. A copy installed earlier on the work computer is left as it is.
+.local/bin/homelab-chat-live-check
+# homelab_chat_allowlist.py: what the homelab chat may do. Only personal hosts run the chat. The copy installed earlier on the work computer is left as it is.
+.local/share/agent-harness/hooks/homelab_chat_allowlist.py
 {{- end }}
 
 {{- if ne .profile "personal" }}
@@ -172,6 +174,7 @@ bin/**
 # The check of public text in T3's own pull request and issue tools (it reuses vouch_adapter.py).
 .local/share/agent-harness/hooks/t3_text_gate.py
 .local/share/agent-harness/hooks/t3_text_leak.py
+.local/share/agent-harness/hooks/t3_text_header.py
 .pi/agent/extensions/t3-text-gate
 .pi/agent/extensions/t3-text-gate/**
 {{- end }}
@@ -343,9 +346,11 @@ Library/LaunchAgents/local.heavy-gate-watchdog.plist
 {{- end }}
 
 {{- if not (and (eq .chezmoi.os "linux") (eq .profile "personal")) }}
-# 1Password windows in screen shares on the Omarchy box (Hyprland): personal Linux only. The work profile has no Linux desktop.
+# 1Password windows in screen shares on the Omarchy box (Hyprland), and the disk automounter's rule for disk images: personal Linux only. The work profile has no Linux desktop.
 .config/hypr
 .config/hypr/**
+.config/udiskie
+.config/udiskie/**
 {{- end }}
 
 {{- if not (and (eq .chezmoi.os "linux") (eq .profile "personal")) }}
@@ -360,17 +365,6 @@ Library/LaunchAgents/local.heavy-gate-watchdog.plist
 {{- if or (ne .chezmoi.os "linux") (not (stat (joinPath (toString .chezmoi.destDir) ".config/systemd/user/session-cost.timer"))) }}
 # Retires the daily session-cost timer (2026-12-22): runs only on a Linux host that still has session-cost.timer; it removes the timer, so later applies skip it.
 86_retire_session_cost_timer.sh
-{{- end }}
-
-{{- $landingLogCopy := and (eq .chezmoi.os "linux") (eq .profile "personal") (not (includeTemplate "agent_host_config" . | fromJson).disableTimers) }}
-{{- if not $landingLogCopy }}
-# landing-log-copy (once a day the desktop sends the agent host a cut-down copy of its landing log, for the weekly mistakes report): the timer units. Personal Linux only, and not
-# with agentHost.disableTimers; container mode leaves them out below. Off: chezmoi leaves the units alone; the load script stops the timer and removes them.
-.config/systemd/user/landing-log-copy.service
-.config/systemd/user/landing-log-copy.timer
-{{- end }}
-{{- if and (not $landingLogCopy) (not (stat (joinPath (toString .chezmoi.destDir) ".config/systemd/user/landing-log-copy.timer"))) }}
-87_landing_log_copy_systemd.sh
 {{- end }}
 
 {{- if or (ne .chezmoi.os "linux") (not (stat (joinPath (toString .chezmoi.destDir) ".config/systemd/user/schedules-check.timer"))) }}
@@ -414,6 +408,12 @@ Library/LaunchAgents/local.heavy-gate-watchdog.plist
 95_plane_shared.sh
 {{- end }}
 
+{{- if not (includeTemplate "plane_shared" . | fromJson).host }}
+# agent-host-sync (docs/agent-host-sync.md): makes the agent host follow this computer. Only on omarchy, like the shared Plane copy above: not on a Mac, the work profile or the agent host itself.
+.local/bin/agent-host-sync
+.config/agent-harness/agent-host-follow
+{{- end }}
+
 {{- /* main-audit on/off (the same logic is in run_onchange_after_97_main_audit_systemd.sh.tmpl; keep the two in step). chezmoi data mainAudit.enabled is "true" or "false". Default: true on the personal profile on Linux, false elsewhere.
 Personal Linux is the only place the timer can run, so `true` anywhere else fails the render, and any other value fails too, so a typo applies nothing. It reads this host's own home, not agentHost.disableTimers. */ -}}
 {{- $mainAuditDefault := and (eq (printf "%v" (dig "profile" "" .)) "personal") (eq .chezmoi.os "linux") -}}
@@ -443,6 +443,12 @@ Personal Linux is the only place the timer can run, so `true` anywhere else fail
 .config/systemd/user/check-files.service
 .config/systemd/user/check-files.timer
 98_check_files_systemd.sh
+# t3-nightly (the nightly update of T3 and the agent programs, docs/t3-nightly.md): the script, its settings, its timer units and the loader. It runs on the personal desktop and reaches the pods from there.
+.local/share/agent-harness/t3-nightly
+.config/agent-harness/t3-nightly.json
+.config/systemd/user/t3-nightly.service
+.config/systemd/user/t3-nightly.timer
+98_t3_nightly_systemd.sh
 {{- end }}
 
 {{- if ne (includeTemplate "mac_backup_config" .) "true" }}
@@ -454,14 +460,8 @@ Personal Linux is the only place the timer can run, so `true` anywhere else fail
 95_mac_backup_systemd.sh
 {{- end }}
 
-{{- if or (ne .profile "personal") (ne .chezmoi.os "darwin") }}
-# Coordinator LaunchAgent unit (cartwmic/coordinator): personal macOS.
-# They are inert copies; only the reconcile script puts a unit in ~/Library/LaunchAgents, and only for an opted-in instance.
-.local/share/instances/launchd/local.coordinatord.plist
-{{- end }}
-
 {{- if or (ne .profile "axon-work-computer") (ne .chezmoi.os "darwin") }}
-# The work coordinator's unit (Matrix; cartwmic/coordinator docs/work-instance.md): work macOS only, inert like the others.
+# The work coordinator's unit (Matrix; cartwmic/coordinator docs/work-instance.md): work macOS only. An inert copy: only the reconcile script puts a unit in ~/Library/LaunchAgents, and only for an opted-in instance.
 .local/share/instances/launchd/local.coordinatord.work.plist
 # Client-only RustDesk (control other machines, never reachable): work macOS only. Personal hosts run configure_rustdesk.sh instead.
 .local/user_scripts/configure_rustdesk_client.sh
@@ -587,20 +587,19 @@ Library/LaunchAgents/local.session-keepalive.plist
 .local/bin/claims
 {{- end }}
 
+{{- if eq .profile "personal" }}
+# The Loop Engine importer stays on the work computer only, with the programs it is for (docs/profiles.md). Run script 64 removes a copy an earlier apply left.
+.local/user_scripts/import_release_skills.py
+{{- end }}
+
 {{- if ne .profile "personal" }}
 # The T3 link renewal renews the personal pod's T3 environment links; the work profile holds none (docs/profiles.md).
 .local/bin/t3-link-renew
 # The homelab Connect token seed (agents' op reads through the homelab 1Password Connect server): personal only (docs/profiles.md).
 .local/user_scripts/seed_op_connect_token.sh
 .local/user_scripts/configure_rustdesk.sh
-# The Loop Engine bump applies on this machine without asking; an agent applies on the work Mac only with Michael's confirmation for that action (docs/profiles.md).
-.local/user_scripts/loop_engine_bump.py
-# dotfiles-apply refuses on any profile but personal (no agent applies on the work Mac), so it is not deployed there; the bump tools above call it (docs/profiles.md).
+# dotfiles-apply refuses on any profile but personal (no agent applies on the work Mac), so it is not deployed there (docs/profiles.md).
 .local/bin/dotfiles-apply
-# The T3 pin check reads the personal coordinator's inbox and the budget-steward checkout; run by hand now that the schedules-check unit is retired (docs/profiles.md).
-.local/user_scripts/t3_pin_check.py
-# The coordinator on PATH for the homelab chat seat's post (`coordinator lead post HomelabChat`): personal only (docs/profiles.md).
-.local/bin/coordinator
 # kgate-split serves a work queue from this host's LAN address to pods on the personal homelab cluster: personal only (docs/profiles.md).
 .local/bin/kgate-split
 .pi/agent/extensions/openrouter-gate
@@ -746,12 +745,16 @@ Library/Preferences/pnpm/**
 {{- if (includeTemplate "container" . | fromJson).enabled }}
 # Container mode. Everything above that is not left out stays. This leaves out what needs a desktop, systemd or launchd, and the files of tools the container does not install
 # (the lean set is dot_config/mise/conf.d/container.toml.tmpl). A new path is in the pod unless it is listed here; tests/container-mode names the exact set that stays.
-# Run scripts: only the nine below run (the tools, the pin log, the harness config, agent-kit, the gh wrapper, the two git settings a pod needs to push and commit, and the removal of the retired research install a pod from before its retirement still holds). A script nobody listed is left out, so a new one never reaches the pod unseen, and plain `chezmoi verify` has no always-pending run_after
+# Run scripts: only the eight below run (the tools, the harness config, agent-kit, the gh wrapper, the two git settings a pod needs to push and commit, and the removal of the retired research install a pod from before its retirement still holds). A script nobody listed is left out, so a new one never reaches the pod unseen, and plain `chezmoi verify` has no always-pending run_after
 # script to fail on (c6). The list is computed, not written: every run_ script in the source root, minus these.
-{{- $keep := list "05_container_tools.sh" "06_t3_pin_log.sh" "20_apply_harness_config.sh" "47_install-gh-wrapper.sh" "64_retire_rust_lean_change_skill.sh" "65_agent_kit_install.sh" "76_git_credential_linux.sh" "69_retire_research_mise_install.sh" "77_git_identity_linux.sh" }}
-{{- /* The tenth script runs only where STEWARD_HOSTNAME is agent-host: the pod's T3 container. The coordinatord container (same home volume, no such env) leaves it out. */}}
-{{- if eq (env "STEWARD_HOSTNAME") "agent-host" }}
+{{- $keep := list "05_container_tools.sh" "20_apply_harness_config.sh" "47_install-gh-wrapper.sh" "64_retire_rust_lean_change_skill.sh" "65_agent_kit_install.sh" "76_git_credential_linux.sh" "69_retire_research_mise_install.sh" "77_git_identity_linux.sh" }}
+{{- /* Two more run only on the agent host itself (its T3 container, not a steward's pod). Codex and the trust of its hooks come with Codex's files, whose scripts need python: a fresh pod's first apply installs that.
+     Nothing of Codex is there while the agent host does not follow this computer (agentHostSync.follow, docs/agent-host-sync.md). */}}
+{{- $agentHost := eq (includeTemplate "on_agent_host" .) "true" }}
+{{- $codex := and $agentHost (eq (printf "%v" .agentHostSync.follow) "true") }}
+{{- if $agentHost }}
 {{-   $keep = append $keep "95_agent_host_coordinator_thread_id.sh" }}
+{{-   if and $codex (lookPath "python3") }}{{ $keep = append $keep "96_container_codex_hook_trust.sh" }}{{ end }}
 {{- end }}
 {{- range $path := glob (joinPath .chezmoi.sourceDir "run_*") }}
 {{-   $name := regexReplaceAll "^run_(once_|onchange_)?(before_|after_)?" (base $path | trimSuffix ".tmpl") "" }}
@@ -764,6 +767,8 @@ Library/Preferences/pnpm/**
 .config/systemd/**
 .config/hypr
 .config/hypr/**
+.config/udiskie
+.config/udiskie/**
 .config/kitty
 .config/kitty/**
 .config/zellij
@@ -786,13 +791,18 @@ Library/Preferences/pnpm/**
 .local/bin/git-author-guard
 .local/share/initramfs-ssh-unlock
 .local/share/initramfs-ssh-unlock/**
-# (mistakes-report stays: steward-retro-mistakes-report runs it on the pod, Mondays 07:30.)
+# (mistakes-report stays installed. steward-retro-mistakes-report ran it in the pod until 2026-12-23 and runs on the desktop since; if its approval row names the pod again, it needs the command here.)
 # No sshd in the pod, and the jump-host aliases need local data the pod does not have.
 .ssh
 .ssh/**
-# Tools the container does not install (Codex too: there is no OpenAI model in the pod, so Codex is out of scope): their config and the pins that install them.
+# Tools the container does not install: their config and the pins that install them. Only the agent host has Codex, from its second apply on (docs/container-mode.md, "Two applies").
+{{- if not (has "96_container_codex_hook_trust.sh" $keep) }}
 .codex
 .codex/**
+{{- end }}
+{{- if not $codex }}
+.config/mise/conf.d/agent-host-codex.toml
+{{- end }}
 .cursor
 .cursor/**
 .local/share/agent-harness/hooks/cursor_agent_check.py
@@ -827,10 +837,9 @@ Library/Preferences/pnpm/**
 {{- else }}
 # Not container mode: the container-only files.
 .config/mise/conf.d/container.toml
-# The coordinatord keeper parks and unparks the coordinatord container beside the pod's T3 (docs/container-mode.md).
-.local/bin/coordinatord-keeper
+.config/mise/conf.d/agent-host-codex.toml
 05_container_tools.sh
-06_t3_pin_log.sh
+96_container_codex_hook_trust.sh
 # The agent host pod's Coordinator thread id (container mode and STEWARD_HOSTNAME=agent-host only): omarchy keeps its own coordinator-thread-id file.
 95_agent_host_coordinator_thread_id.sh
 {{- end }}

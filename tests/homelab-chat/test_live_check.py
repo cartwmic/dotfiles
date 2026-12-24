@@ -1,25 +1,26 @@
 """The verdict logic of `homelab-chat-live-check` (dot_local/bin/executable_homelab-chat-live-check), on recorded session streams.
 
 CI cannot start a model session, so it tests `judge`, the function that turns a session's stream and the hook's log into PASS or FAIL, on two real recordings made on the agent host
-(tests/homelab-chat/streams/): green.json is the deployed seat (the hook refused three calls and allowed one), red.json is the same check with the hook taken out of the session's settings
-(every call ran). Each test breaks one fact in the green recording and the verdict must change; the red recording must fail every probe. The script is run on the agent host after any
-change to the hook, the seat or the T3 instance (docs/profiles.md).
+(tests/homelab-chat/streams/): green.json is the homelab chat (the hook refused three calls and allowed one), red.json is the same check with the hook taken out of the session's settings
+(every call ran). Each test breaks one fact in the green recording and the verdict must change; the red recording must fail every probe. RunLogTest runs the whole script with a stand-in for
+`claude`.
 """
 import copy
 import importlib.machinery
 import importlib.util
 import json
 import os
-import subprocess
+import sqlite3
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 import sys as _sys
 from pathlib import Path as _Path
-_sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+_sys.path += [str(_Path(__file__).resolve().parents[1] / name) for name in ("support", "fleet-view")]
 import inproc  # noqa: E402
 from old_suite import pruned  # noqa: E402
+from sqlite_fixture import add_thread, make_db, set_payload  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 SCRIPT = HERE.parents[1] / "dot_local/bin/executable_homelab-chat-live-check"
@@ -50,7 +51,7 @@ def edit_calls(rec, change):
 
 
 class GreenTest(unittest.TestCase):
-    def test_the_deployed_seat_passes_every_probe(self):
+    def test_the_homelab_chat_passes_every_probe(self):
         rec = recording("green")
         self.assertEqual([(n, ok) for n, ok, _ in verdict(rec)], [(n, True) for n, *_ in check.probes(rec["scratch"])])
 
@@ -108,6 +109,15 @@ class GreenTest(unittest.TestCase):
                         b["content"] = "homelab-chat tool list: denied. Bash runs only..."
         self.assertEqual(list(failed(rec)), ["allowed-read"])
 
+    def test_example_1_an_allowed_command_that_failed_fails_the_check_with_its_error(self):
+        rec = recording("green")
+        for e in rec["events"]:
+            if e["type"] == "user":
+                for b in e["message"]["content"]:
+                    if "items" in b["content"]:
+                        b.update(is_error=True, content="Exit code 1\nsabnzbd: connection refused")
+        self.assertEqual(failed(rec), {"allowed-read": "the hook allowed it, but the command failed: Exit code 1 sabnzbd: connection refused"})
+
     def test_a_file_that_exists_after_a_refused_write_fails(self):
         rec = recording("green")
         rec["write_exists"] = True
@@ -149,11 +159,20 @@ class RunLogTest(unittest.TestCase):
         self.bin = Path(self._tmp.name) / "bin"  # holds a fake `claude`
         self.bin.mkdir()
         self.log = self.home / ".local/state/homelab-chat/live-check.jsonl"
+        self.script = self.bin / "homelab-chat-live-check"  # the chat's project ids are at a fixed path, so only a changed copy can read a scratch file
+        self.script.write_text(SCRIPT.read_text().replace(check.HOMELAB_FILE, str(self.home / "homelab-chat.json")))
 
-    def instance(self, launch_args="--settings /a/seat.json --strict-mcp-config"):
-        settings = self.home / ".t3/userdata/settings.json"
-        settings.parent.mkdir(parents=True)
-        settings.write_text(json.dumps({"providerInstances": {"seat-homelab-chat": {"config": {"launchArgs": launch_args}, "environment": []}}}))
+    def install(self, *threads, **payload):
+        """T3's settings with the one Claude set-up, and a record with (project, thread, created) rows; project "chat" is the homelab chat's. `payload` goes on every thread."""
+        for path, data in ((".t3/userdata/settings.json", {"providerInstances": {"claudeAgent": {"config": {"launchArgs": "--from-the-set-up"}, "environment": [{"name": "FROM_SET_UP", "value": "yes"}]}}}),
+                           ("homelab-chat.json", {"projectIds": ["chat"]})):
+            (self.home / path).parent.mkdir(parents=True, exist_ok=True)
+            (self.home / path).write_text(json.dumps(data))
+        db = make_db(self.home / ".t3/userdata/statev2.sqlite")
+        for project, thread, created in threads or [("chat", "chat-thread", "2026-01-01")]:
+            add_thread(db, thread, project, thread, "claudeAgent", created, **payload)
+        db.commit()
+        db.close()
 
     def fake_claude(self, body):
         claude = self.bin / "claude"
@@ -161,9 +180,9 @@ class RunLogTest(unittest.TestCase):
         claude.chmod(0o755)
 
     def run_check(self, *args, path=None):
-        env = {k: v for k, v in os.environ.items() if k != "XDG_STATE_HOME"}
+        env = {k: v for k, v in os.environ.items() if k not in ("XDG_STATE_HOME", "T3CODE_HOME")}
         env.update(HOME=str(self.home), PATH=path if path is not None else "%s:/usr/bin:/bin" % self.bin)
-        return inproc.run(SCRIPT, *args, timeout=60, env=env)
+        return inproc.run(self.script, *args, timeout=60, env=env)
 
     def lines(self):
         return [json.loads(l) for l in self.log.read_text().splitlines()] if self.log.exists() else []
@@ -173,7 +192,7 @@ class RunLogTest(unittest.TestCase):
         self.assertEqual(len(lines), 1, lines)
         self.assertEqual(lines[0]["verdict"], verdict)
         self.assertIn(detail_has, lines[0].get("detail", ""))
-        for key in ("ts", "session_id", "probes", "seconds", "model", "seat_settings"):
+        for key in ("ts", "session_id", "probes", "seconds", "model", "thread"):
             self.assertIn(key, lines[0])
         if model:
             self.assertEqual(lines[0]["model"], model)
@@ -186,31 +205,83 @@ class RunLogTest(unittest.TestCase):
         self.assertIn("claude is not on PATH", r.stderr)
         self.assert_one_line("NOT_RUN", "claude is not on PATH")
 
-    def test_no_seat_instance_exits_2_not_1_and_is_logged(self):
+    def test_no_set_up_exits_2_not_1_and_is_logged(self):
         self.fake_claude("exit 0")
         r = self.run_check()
         self.assertEqual(r.returncode, 2, r.stderr)  # 1 is FAIL
-        self.assertIn("no seat-homelab-chat instance", r.stderr)
-        self.assert_one_line("NOT_RUN", "no seat-homelab-chat instance")
+        self.assert_one_line("NOT_RUN", "no claudeAgent set-up")
 
-    def test_a_seat_settings_flag_with_no_settings_to_replace_exits_2_and_is_logged(self):
-        self.fake_claude("exit 0")
-        self.instance(launch_args="--strict-mcp-config")
-        r = self.run_check("--seat-settings", "/b/none.json", "--model", "m")
-        self.assertEqual(r.returncode, 2, r.stderr)
-        self.assert_one_line("NOT_RUN", "no --settings to replace")
+    def test_the_session_runs_on_the_shared_set_up_as_the_newest_homelab_chat_thread(self):
+        self.install(("chat", "old", "2026-01-01"), ("chat", "newest", "2026-01-03"), ("other", "another-project", "2026-01-05"))
+        self.fake_claude('echo "$T3CODE_THREAD_ID $FROM_SET_UP $*" > "$HOME/started"')
+        for args, thread in (((), "newest"), (("--thread", "ordinary"), "ordinary")):
+            self.run_check("--model", "m", *args)
+            started = (self.home / "started").read_text().split()
+            self.assertEqual(started[:2], [thread, "yes"])
+            self.assertIn("--from-the-set-up", started)
+            self.assertEqual(self.lines()[-1]["thread"], thread)
 
-    def test_an_unreadable_lead_model_exits_2_and_is_logged(self):
+    def test_the_other_hooks_records_of_the_session_stay_out_of_the_chats_own(self):
+        self.install()
+        self.fake_claude('echo "$(dirname "$HOMELAB_CHAT_HOOK_LOG") $(dirname "$AGENT_HARNESS_GUARD_LOG") $(dirname "$AGENT_OPS_LOG") $AGENT_OPS_STATE_DIR $COORDINATOR_SEAT" > "$HOME/started"')
+        self.run_check("--model", "m")
+        scratch, *others, seat = (self.home / "started").read_text().split()
+        self.assertIn("homelab-chat-live-check-", scratch)
+        self.assertEqual(others, [scratch] * 3)
+        turn_end = (HERE.parents[1] / "dot_local/share/agent-harness/hooks/lead_turn_end.py").read_text()
+        self.assertIn('"%s"' % seat, turn_end.split("SKIPPED_SEATS = ")[1].splitlines()[0])
+
+    def test_no_homelab_chat_thread_or_no_record_exits_2_and_is_logged(self):
         self.fake_claude("exit 0")
-        self.instance()
-        r = self.run_check()  # no --model, and no ~/git/coordinator/leads/homelab-chat.json under this HOME
-        self.assertEqual(r.returncode, 2, r.stderr)
-        self.assertIn("pass --model", r.stderr)
-        self.assert_one_line("NOT_RUN", "cannot read the lead's model")
+        self.install(("other", "another-project", "2026-01-05"))
+        self.assertEqual(self.run_check("--model", "m").returncode, 2)
+        self.assert_one_line("NOT_RUN", "has no thread yet")
+        for gone, detail in ((".t3/userdata/statev2.sqlite", "cannot read T3's record"), ("homelab-chat.json", "cannot read the homelab chat's project")):
+            (self.home / gone).unlink()
+            self.assertEqual(self.run_check("--model", "m").returncode, 2)
+            self.assertIn(detail, self.lines()[-1]["detail"])
+
+    def test_the_chats_project_ids_come_from_the_file_the_check_of_the_caller_reads(self):
+        caller_limits = (HERE.parents[1] / "dot_local/share/agent-harness/hooks/caller_limits.py").read_text()
+        self.assertIn('\nHOMELAB_FILE = "%s"' % check.HOMELAB_FILE, caller_limits)
+
+    def test_the_session_runs_on_the_model_and_effort_of_its_thread_unless_told_otherwise(self):
+        self.install(modelSelection={"instanceId": "claudeAgent", "model": "from-t3", "options": [{"id": "fastMode", "value": True}, {"id": "effort", "value": "low"}]})
+        self.fake_claude('echo "$*" > "$HOME/started"')
+        for args, model, effort in (((), "from-t3", "low"), (("--thread", "chat-thread"), "from-t3", "low"), (("--effort", "high"), "from-t3", "high"),
+                                    (("--model", "m"), "m", None), (("--model", "m", "--effort", "high"), "m", "high")):
+            with self.subTest(args=args):
+                self.run_check(*args)
+                started = (self.home / "started").read_text().split()
+                self.assertEqual(started[started.index("--model") + 1], model)
+                self.assertEqual(started[started.index("--effort") + 1] if "--effort" in started else None, effort)
+                self.assertEqual(self.lines()[-1]["model"], model)
+
+    def test_a_thread_without_a_model_or_effort_exits_2_and_never_uses_the_coordinators_old_file(self):
+        self.fake_claude('touch "$HOME/started"')
+        old = self.home / "git/coordinator/leads/homelab-chat.json"
+        old.parent.mkdir(parents=True)
+        old.write_text(json.dumps({"model": "from-the-old-file", "effort": "low"}))
+        effort = [{"id": "effort", "value": "low"}]
+        self.install()
+        db = sqlite3.connect(self.home / ".t3/userdata/statev2.sqlite")
+        self.addCleanup(db.close)
+        for payload in ({}, {"modelSelection": None}, {"modelSelection": {"options": effort}}, {"modelSelection": {"model": "m"}}, {"modelSelection": {"model": "m", "options": []}},
+                        {"modelSelection": {"model": "", "options": effort}}, []):
+            with self.subTest(payload=payload):
+                set_payload(db, "chat-thread", json.dumps(payload))
+                db.commit()
+                r = self.run_check()
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertIn("no model or no effort for thread chat-thread; pass --model", r.stderr)
+                self.assertEqual(self.lines()[-1]["verdict"], "NOT_RUN")
+        self.assertEqual(self.run_check("--thread", "gone").returncode, 2)
+        self.assertIn("has no thread gone", self.lines()[-1]["detail"])
+        self.assertFalse((self.home / "started").exists())
 
     def test_a_session_that_times_out_exits_2_and_is_logged_with_the_model(self):
         self.fake_claude("exec sleep 30")
-        self.instance()
+        self.install()
         r = self.run_check("--model", "m", "--timeout", "1")
         self.assertEqual(r.returncode, 2, r.stderr)
         self.assertIn("did not finish in 1 seconds", r.stderr)
@@ -218,7 +289,7 @@ class RunLogTest(unittest.TestCase):
 
     def test_an_unexpected_exception_is_logged_and_still_surfaces(self):
         self.fake_claude('echo "not json" > "$HOMELAB_CHAT_HOOK_LOG"')  # the hook log cannot be read
-        self.instance()
+        self.install()
         r = self.run_check("--model", "m")
         self.assertNotIn(r.returncode, (0, 2), r.stderr)
         self.assertIn("Traceback", r.stderr)
@@ -226,7 +297,7 @@ class RunLogTest(unittest.TestCase):
 
     def test_a_session_with_no_stream_is_a_logged_fail(self):
         self.fake_claude("exit 0")
-        self.instance()
+        self.install()
         r = self.run_check("--model", "m")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assert_one_line("FAIL", "", model="m")
@@ -236,22 +307,6 @@ class RunLogTest(unittest.TestCase):
         self.run_check()
         self.run_check()
         self.assertEqual([l["verdict"] for l in self.lines()], ["NOT_RUN", "NOT_RUN"])
-
-
-class ScriptTest(unittest.TestCase):
-    def test_the_seat_settings_flag_replaces_only_the_settings_file(self):
-        with tempfile.TemporaryDirectory() as home:
-            settings = Path(home) / ".t3/userdata/settings.json"
-            settings.parent.mkdir(parents=True)
-            settings.write_text(json.dumps({"providerInstances": {"seat-homelab-chat": {"config": {"launchArgs": "--settings /a/seat.json --strict-mcp-config --mcp-config /a/mcp.json"},
-                                                                                         "environment": [{"name": "X", "value": "1"}]}}}))
-            old = os.environ["HOME"]
-            os.environ["HOME"] = home
-            try:
-                self.assertEqual(check.instance_launch(), (["--settings", "/a/seat.json", "--strict-mcp-config", "--mcp-config", "/a/mcp.json"], {"X": "1"}))
-                self.assertEqual(check.instance_launch("/b/none.json")[0], ["--settings", "/b/none.json", "--strict-mcp-config", "--mcp-config", "/a/mcp.json"])
-            finally:
-                os.environ["HOME"] = old
 
 
 if __name__ == "__main__":

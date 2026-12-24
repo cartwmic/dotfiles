@@ -28,6 +28,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))         # the command runs `python3 -I`, which leaves the script's own folder out
+import other_computers  # noqa: E402
 import process_week  # noqa: E402
 
 WEEK = timedelta(days=7)
@@ -351,7 +352,11 @@ def render_page(m):
     out.append('<section><p class="eyebrow">Weekly report · made %s UTC</p><h1>%s</h1>' % (m["generated"], h(TITLE)))
     out.append("<p><strong>This week:</strong> %s (UTC). <strong>Last week:</strong> %s. %s</p></section>"
                % (fmt_range(*m["this"]), fmt_range(*m["last"]), h(m["last_source"])))
+    if m["computers"]:
+        out[-1] = out[-1].replace("</section>", "<p><strong>The detailed figures on this page are of %s only%s.</strong> %s</p></section>"
+                                  % (h(m["counted"]), "; the other computers have a small table each" if m["others"] else "", h(m["computers"])))
     out.append(m["process_html"])
+    out.append(other_computers.render(m["others"]))
     out.append('<section><div class="card"><h2>How to read this</h2><ul>'
                "<li>Your agents keep making some mistakes more than once. This page counts them so you can fix the biggest one at its root (a check or a test) instead of patching each case.</li>"
                "<li><strong>Tables 1 and 2</strong> use the review log. A <em>blocking finding</em> is a reviewer saying a change must not merge as it is. An <em>escape</em> is a defect found after review passed it. "
@@ -362,7 +367,7 @@ def render_page(m):
     names = {c["id"]: c for c in m["classes"]}
 
     def exs(lst):
-        return "".join('<p class="ex small"><code>%s</code> round %s: “%s”</p>' % (h(e["item"]), h(str(e["round"])), h(e["quote"])) for e in lst) or "<span class=\"small\">none</span>"
+        return "".join('<p class="ex small"><code>%s</code>%s: “%s”</p>' % (h(e["item"]), "" if e["round"] is None else " round %s" % h(str(e["round"])), h(e["quote"])) for e in lst) or "<span class=\"small\">none</span>"
 
     def total(table, week):
         c = m["totals"][table][week]
@@ -371,7 +376,7 @@ def render_page(m):
     def count(table, row, week):
         return "not measured" if m["totals"][table][week]["gap"] else "%d" % row[week]
 
-    out.append('<section><h2>1. Blocking review findings, by kind</h2><p class="small">From the review log. Reviews that run inside <code>land</code> are not in that log.</p><div class="wrap"><table><tr><th>Kind</th><th>This week</th><th>Last week</th><th>Two examples</th></tr>')
+    out.append('<section><h2>1. Blocking review findings, by kind</h2><p class="small">From the review log: only reviews that someone recorded there with <code>agent-traces review add</code>. The reviews that <code>change review</code> runs, and those that <code>land</code> ran before, are not in it, so a lower number here does not mean fewer findings.</p><div class="wrap"><table><tr><th>Kind</th><th>This week</th><th>Last week</th><th>Two examples</th></tr>')
     rows = sorted(m["findings"].items(), key=lambda kv: (-(kv[1]["this"] + kv[1]["last"]), kv[0]))
     for cid, c in rows:
         if c["this"] + c["last"] == 0:
@@ -470,10 +475,13 @@ def publish(base, state_dir, html):
 
 # ---------- one run ----------
 
-def process_section(where, review, escapes, wins, now):
-    """-> (the html of "How the process did", its part of the run record). If it fails, the page says so and keeps its other tables."""
+def process_section(where, review, wins, now, others=()):
+    """-> (the html of "How the process did", its part of the run record). A removal that another computer speaks against is not proposed. If it fails, the page says so and keeps its other tables."""
     try:
-        p = process_week.build(process_week.read_process(where, now), review, escapes, wins, now)
+        p = process_week.build(process_week.read_process(where, now), review, wins, now)
+        said = [(name, why, other_computers.against(name, others)) for name, why in p["proposed"]]
+        p["proposed"] = [(name, why) for name, why, no in said if not no]
+        p["thin"] += ["%s: %s" % (name, no) for name, _, no in said if no]
         return process_week.render(p), {"logs_missing": p["missing"], "logs_old": [text for text, alarm in p["clocks"] if alarm], "rows_skipped": p["bad"],
                                         "removal_proposals": [n for n, _ in p["proposed"]]}
     except Exception as e:      # any fault in this section, which reads five logs other tools write
@@ -490,9 +498,10 @@ def run(a, model_fn=None, now=None):
         raise RuntimeError("cannot read the class list: %s" % a.classes)
     chash = classes_hash(config)
     wins = windows(now)
+    others = json.loads(a.others)
 
     where = process_week.machines(a.logs_root, a.copy_root)
-    items, review = read_review_log(a.review_dir, "both machines" if len(where) > 1 else where[0].name, now)     # omarchy's records are copied into the pod's own folder
+    items, review = read_review_log(a.review_dir, "both machines" if len(where) > 1 else where[0].name, now)     # on the pod, omarchy's records are copied into its own folder
     items = [it for it in items if it["kind"] == "escape" or it["at"] >= wins["last"][0]]
     cache_path = os.path.join(a.state_dir, "classifications.json")
     cache = read_json(cache_path, {})
@@ -531,7 +540,7 @@ def run(a, model_fn=None, now=None):
         for cid, row in table.items():
             row["last"] = last.get(cid, 0)
     totals = week_totals({"findings": findings, "escapes": escapes}, items, review, wins, now, from_snapshot)
-    process_html, process_record = process_section(where, review, totals["escapes"], wins, now)
+    process_html, process_record = process_section(where, review, wins, now, others)
     partial = config.get("logs_partial_before") if wins["last"][0] < datetime.fromisoformat(config["logs_partial_before"]).replace(tzinfo=timezone.utc) else ""
     model = {"generated": now.strftime("%Y-%m-%d %H:%M"), "run_id": uuid.uuid4().hex[:12], "this": wins["this"][0:1] + (now,), "last": wins["last"],
              "last_source": last_source, "model": config["model"], "classes": config["classes"], "findings": findings, "escapes": escapes,
@@ -539,7 +548,7 @@ def run(a, model_fn=None, now=None):
                           "escape": examples(items, labels, "escape", {})},
              "tools": tool_rows(this_rows, last_rows, failures), "exits": {"this": this_exits, "last": last_exits}, "partial_logs": partial,
              "usage": usage, "cached": cached, "stats": stats, "totals": totals, "process_html": process_html,
-             "sessions_from": where[0].name if len(where) > 1 else ""}
+             "computers": a.computers, "others": others, "counted": " and ".join(m.name for m in where), "sessions_from": where[0].name if len(where) > 1 else ""}
     html = render_page(model)
     Path(a.state_dir).mkdir(parents=True, exist_ok=True)
     Path(a.state_dir, "page.html").write_text(html)
@@ -571,6 +580,8 @@ def parser():
     p.add_argument("--sessions-dir", default=os.path.expanduser("~/.claude/projects"))
     p.add_argument("--logs-root", default=state, help="the folder that holds coordinator/, agent-harness/, agent-ops/ and public-text-check/")
     p.add_argument("--copy-root", help="the copy of omarchy's logs, laid out like --logs-root (default ~/omarchy-state; on omarchy itself, none)")
+    p.add_argument("--computers", default="", help="a sentence for the top of the page: which computers were read, and which were not and why")
+    p.add_argument("--others", default="[]", help="JSON: the counts of the other computers, or why one was not read (other_computers.py)")
     p.add_argument("--state-dir", default=os.path.join(state, "mistakes-report"))
     p.add_argument("--classes", default=str(HERE / "classes.json"))
     p.add_argument("--shartifacts", default=os.environ.get("SHARTIFACTS_URL") or "https://shartifacts.internal.cartwmic.com")

@@ -1,4 +1,4 @@
-"""The four things vouch does, against ports it is handed: a store, the file's bytes, a clock and a command runner.
+"""What vouch does, against ports it is handed: a store, the file's bytes, a clock and the owner's ledger.
 
 Nothing here touches the disk, the clock or a process; `vouch_disk.py` supplies those. A refusal raises Usage (typed wrong) or VouchError.
 """
@@ -10,14 +10,7 @@ from dataclasses import dataclass, field
 from typing import Any, ContextManager, Dict, List, Optional, Protocol, Sequence, Tuple
 
 from vouch import vouch_rules as d
-from vouch.vouch_rules import LedgerError, LowerRefused, Record, SelfVouch, Usage, VouchError, WaiveRefused
-
-
-@dataclass
-class RunResult:
-    exit: int
-    out: str
-    cut: int = 0
+from vouch.vouch_rules import LedgerError, Record, Usage, VouchError, WaiveRefused
 
 
 class Store(Protocol):
@@ -32,10 +25,6 @@ class Files(Protocol):
 
 class Clock(Protocol):
     def now(self) -> str: ...
-
-
-class Runner(Protocol):
-    def run(self, argv: Sequence[str]) -> RunResult: ...
 
 
 @dataclass
@@ -71,92 +60,29 @@ class Ports:
     store: Store
     files: Files
     clock: Clock
-    runner: Optional[Runner] = None
     ledger: Optional[Ledger] = None
 
 
 @dataclass
-class Added:
-    fp: str
-    name: str
-    level: str
-    appended: bool
-
-
-@dataclass
-class Ran:
-    ran: bool
-    bytes_changed: bool = False
-    passed: bool = False
-    exit: int = 0
-    reason: str = ""
-    fp: str = ""
-
-
-@dataclass
 class Verdict:
-    passed: bool
-    says: str
+    state: str  # passed, waived, failed, not-recorded or bytes-changed
     fp: str
-    level: Optional[str]
     lacking: List[str] = field(default_factory=list)
-    failed: List[Dict[str, Any]] = field(default_factory=list)
-    lowered: Optional[Record] = None
-    state: str = "failed"  # one of vouch_rules.STATES
+    failed: List[str] = field(default_factory=list)
     waive: Optional[Record] = None
     waive_fault: Optional[str] = None
     waive_decision: Optional[str] = None
 
 
-def add_file(ports: Ports, path: str, by: str, level: str) -> Added:
-    """Record the file's exact bytes, who recorded it, when, and its level. The level is recorded once: the same bytes under the same name
-    again change nothing, whatever level it names. A record with no level, or one this release does not know, does not count."""
+def record_page(ports: Ports, path: str, by: str) -> str:
+    """Record the file's exact bytes and who wrote them, and return their fingerprint. The same bytes under the same name are recorded once."""
     if by.strip() == "":
         raise Usage("name who recorded it (by)")
-    levels = d.choosable_levels()
-    if level not in levels:
-        what = "name a level" if level == "" else f'level "{level}" cannot be chosen'
-        raise Usage(f"{what} (levels: {', '.join(levels)})")
     fp = d.fingerprint(ports.files.read(path))
     name = d.name_of(path)
-    before = ports.store.records()
-    known = any(r.get("fp") == fp and r.get("name") == name and d.has_level(r) for r in d.contents(before))
-    added: Record = {"t": "content", "fp": fp, "name": name, "by": by.strip(), "at": ports.clock.now(), "level": level}
-    if not known:
-        ports.store.append(added)
-    return Added(fp, name, d.level_of(before if known else [*before, added], fp) or level, not known)
-
-
-def lower_file(ports: Ports, path: str, level: str, by: str, reason: str) -> Record:
-    """Record that this file's level is lowered to `level`. Refused when any check's latest record for these bytes did not pass: only work
-    that could not be checked may go out lighter. The level must need strictly fewer checks than the one that governs now."""
-    if by.strip() == "":
-        raise Usage("name who lowered it (by)")
-    if reason.strip() == "":
-        raise Usage("a reason is required to lower a level")
-    fp = d.fingerprint(ports.files.read(path))
-    records = ports.store.records()
-    name = d.name_of(path)
-    if not any(r.get("fp") == fp for r in d.contents(records)):
-        changed = any(r.get("name") == name for r in d.contents(records))
-        raise LowerRefused(f"{path}: {'not recorded (its bytes changed)' if changed else 'not recorded'}; only a recorded file can be lowered", "not-recorded")
-    current = d.level_of(records, fp)
-    if current is None:
-        raise LowerRefused(f"{path}: recorded with no level this release knows; record it with a level first", "no-level")
-    failed = d.failed_checks(records, fp)
-    if failed:
-        raise LowerRefused(
-            f"{path}: a check ran and found faults ({', '.join(failed)}). Only work that could not be checked may go out lighter; "
-            "the failed check comes to the file's owner", "faults")
-    lighter = d.lighter_than(current)
-    if not lighter:
-        raise LowerRefused(f"{path}: already at the lightest level ({current}); no level is lighter", "lightest")
-    if level not in lighter:
-        what = "name a level" if level == "" else f'level "{level}" is not lighter than "{current}"'
-        raise LowerRefused(f"{what} (lighter levels: {', '.join(lighter)})", "not-lighter")
-    lowered: Record = {"t": "lower", "fp": fp, "level": level, "from": current, "by": by.strip(), "reason": reason.strip(), "at": ports.clock.now()}
-    ports.store.append(lowered)
-    return lowered
+    if not any(r.get("fp") == fp and r.get("name") == name for r in d.contents(ports.store.records())):
+        ports.store.append({"t": "content", "fp": fp, "name": name, "by": by.strip(), "at": ports.clock.now(), "level": "sign-off"})
+    return fp
 
 
 def _filled(value: Any) -> bool:
@@ -290,8 +216,8 @@ def _ask_or_none(ports: Ports, decision: str) -> Optional[AskRow]:
 
 def waive_file(ports: Ports, path: str, by: str, decision: str, reason: str) -> Record:
     """Record the owner's waiver of this file's failed checks: one `waive` record, appended to the file's vouch records. Every failed check
-    stays where it is. Refused, and nothing written, unless `by` is `owner` and not a writer of the bytes, the file is at level sign-off with
-    every check run on these bytes, and the ask `decision` holds Michael's own answer, not a refusal, whose
+    stays where it is. Refused, and nothing written, unless `by` is `owner` and not a writer of the bytes, every check has run on
+    these bytes, and the ask `decision` holds Michael's own answer, not a refusal, whose
     affirmative choice (starting waive, yes, accept or approve) names the file's full SHA-256."""
     if by != "owner":
         raise WaiveRefused(f"{path}: only the owner can waive a failed check (--by owner), not {by.strip() or 'nobody'}", "by")
@@ -302,14 +228,12 @@ def waive_file(ports: Ports, path: str, by: str, decision: str, reason: str) -> 
     fp = d.fingerprint(ports.files.read(path))
     records = ports.store.records()
     if not any(r.get("fp") == fp for r in d.contents(records)):
-        raise WaiveRefused(f"{path}: not recorded; record it at level sign-off and run its checks first", "not-recorded")
+        raise WaiveRefused(f"{path}: not recorded; run its checks first", "not-recorded")
     if d.same_person(by) in d.writers(records, fp):
         raise WaiveRefused(f"{path}: {by} wrote this file and cannot waive it", "self-vouch")
-    if d.level_of(records, fp) != d.SIGN_OFF_LEVEL:
-        raise WaiveRefused(f"{path}: only a file recorded at level {d.SIGN_OFF_LEVEL} can be waived", "not-sign-off")
     records = signed_records(ports, path, records, fp)
     ran = d.checks_run(d.independent_checks(records, fp), fp)
-    missing = [c for c in d.needs_of(d.SIGN_OFF_LEVEL) if c not in ran]
+    missing = [c for c in d.CHECKS if c not in ran]
     if missing:
         raise WaiveRefused(f"{path}: these checks have not run on these bytes: {', '.join(missing)}", "not-run")
     try:
@@ -336,7 +260,7 @@ def waive_file(ports: Ports, path: str, by: str, decision: str, reason: str) -> 
     return record
 
 
-def _waiver(ports: Ports, stored: Sequence[Record], records: Sequence[Record], fp: str, level: str) -> Tuple[Optional[Record], Optional[str], Optional[str]]:
+def _waiver(ports: Ports, stored: Sequence[Record], records: Sequence[Record], fp: str) -> Tuple[Optional[Record], Optional[str], Optional[str]]:
     """The last waive record for these bytes, when it still counts, plus a safe rejection cause and decision id when a waive record is rejected."""
     waives = [r for r in stored if r.get("t") == "waive" and r.get("fp") == fp]
     if not waives:
@@ -344,12 +268,10 @@ def _waiver(ports: Ports, stored: Sequence[Record], records: Sequence[Record], f
     waive = waives[-1]
     parsed_id = d.parse_decision_id(waive.get("decision"))
     decision_id = parsed_id[1] if parsed_id is not None else None
-    if level != d.SIGN_OFF_LEVEL:
-        return None, "wrong-level", decision_id
     if waive.get("by") != "owner" or d.same_person("owner") in d.writers(stored, fp):
         return None, "self-vouch", decision_id
     ran = d.checks_run(records, fp)
-    if any(c not in ran for c in d.needs_of(d.SIGN_OFF_LEVEL)):
+    if any(c not in ran for c in d.CHECKS):
         return None, "checks-missing", decision_id
     try:
         row = _ask_or_none(ports, str(waive.get("decision", "")))
@@ -371,76 +293,23 @@ def _waiver(ports: Ports, stored: Sequence[Record], records: Sequence[Record], f
     return waive, None, decision_id
 
 
-def run_check(ports: Ports, path: str, check: str, by: str, argv: Sequence[str], how: str) -> Ran:
-    """Run `argv` with `{file}` in any argument replaced by `path`, and record the result as the check `check` for exactly this file's
-    bytes: a clean exit is a pass, anything else a fail. The file must be recorded, or nothing runs. Whoever recorded these bytes (any content
-    record's `by`, compared trimmed and lower-cased) cannot run a check for them: SelfVouch, and nothing runs or is appended. A file that
-    changes while the command runs is refused: the result would not be for the bytes that were recorded."""
-    if check.strip() == "":
-        raise Usage("name the check (CHECK)")
-    if by.strip() == "":
-        raise Usage("name who ran it (by)")
-    if len(argv) == 0 or argv[0] == "":
-        raise Usage("no command given after --")
-    assert ports.runner is not None
-    fp = d.fingerprint(ports.files.read(path))
-    files = d.contents(ports.store.records())
-    if not any(r.get("fp") == fp for r in files):
-        return Ran(ran=False, bytes_changed=any(r.get("name") == d.name_of(path) for r in files))
-    if d.same_person(by) in d.writers(files, fp):
-        raise SelfVouch(f"{path}: {by.strip()} wrote this file and cannot vouch for it", fp)
-    result = ports.runner.run([word.replace(d.FILE_WORD, path) for word in argv])
-    if d.fingerprint(ports.files.read(path)) != fp:
-        raise VouchError(f"{path} changed while the command ran, so no result was recorded")
-    record: Record = {
-        "t": "check", "fp": fp, "check": check.strip(), "passed": result.exit == 0, "by": by.strip(), "at": ports.clock.now(),
-        "kind": "command", "how": how, "exit": result.exit, "out": (d.cut_marker(result.cut) if result.cut > 0 else "") + result.out,
-    }
-    ports.store.append(record)
-    last = next((line.strip() for line in reversed(result.out.split("\n")) if line.strip() != ""), "")
-    return Ran(ran=True, passed=record["passed"], exit=result.exit, reason=last, fp=fp)
-
-
-def _failed_of(records: Sequence[Record], fp: str, checks: Sequence[str]) -> List[Dict[str, Any]]:
-    out: List[Dict[str, Any]] = []
-    for check in checks:
-        latest = d.latest_check(records, fp, check)
-        if latest is None or latest.get("passed") is True:
-            continue
-        out.append({"check": check, "how": latest.get("how"), "exit": latest.get("exit")} if d.is_command_check(latest) else {"check": check})
-    return out
-
-
 def verify_file(ports: Ports, path: str) -> Verdict:
-    """Has this exact text been checked at the level recorded for it? The recorded level governs; the caller names none. A check made by
-    a writer of these bytes does not count. A level that needs no check is a pass only when it was reached by lowering. A lowered file is not a pass while any check ran and found faults.
-    A failed file is waived when the owner's waive record still counts (`_waiver`); a passed file never opens the ledger."""
+    """Is this exact text signed off? A check made by a writer of these bytes does not count. A failed file is waived when the owner's waive
+    record still counts (`_waiver`); a passed file never opens the ledger."""
     fp = d.fingerprint(ports.files.read(path))
     stored = ports.store.records()
     files = d.contents(stored)
+    if not any(r.get("fp") == fp for r in files):
+        return Verdict("bytes-changed" if any(r.get("name") == d.name_of(path) for r in files) else "not-recorded", fp)
+    stored = signed_records(ports, path, stored, fp)
     records = d.independent_checks(stored, fp)
-    if any(r.get("fp") == fp for r in files):
-        level = d.level_of(records, fp)
-        if level is None:
-            return Verdict(False, d.NOT_PASSED, fp, None, state="failed")
-        if level == d.SIGN_OFF_LEVEL:
-            stored = signed_records(ports, path, stored, fp)
-            records = d.independent_checks(stored, fp)
-        needs = d.needs_of(level)
-        missing = d.lacking(records, fp, needs)
-        low = d.lowering(records, fp)
-        failed = _failed_of(records, fp, missing if low is None else d.checks_run(records, fp))
-        passed = (len(needs) > 0 or low is not None) and len(missing) == 0 and (low is None or len(failed) == 0)
-        if passed:
-            return Verdict(True, d.PASSED, fp, level, missing, failed, low, state="lowered" if low is not None else "passed")
-        waive, waive_fault, waive_decision = _waiver(ports, stored, records, fp, level)
-        if waive is not None:
-            return Verdict(True, d.WAIVED, fp, level, missing, failed, None, state="waived", waive=waive)
-        return Verdict(False, d.NOT_PASSED, fp, level, missing, failed, low, state="failed",
-                       waive_fault=waive_fault, waive_decision=waive_decision)
-    name = d.name_of(path)
-    changed = any(r.get("name") == name for r in files)
-    return Verdict(False, d.BYTES_CHANGED if changed else d.NOT_RECORDED, fp, None, state="bytes-changed" if changed else "not-recorded")
+    missing = d.lacking(records, fp)
+    if not missing:
+        return Verdict("passed", fp)
+    ran = d.checks_run(records, fp)
+    failed = [check for check in missing if check in ran]
+    waive, waive_fault, waive_decision = _waiver(ports, stored, records, fp)
+    return Verdict("failed" if waive is None else "waived", fp, missing, failed, waive, waive_fault, waive_decision)
 
 
 def latest_submission(records, path):
@@ -462,7 +331,7 @@ def next_round(records, path):
 
 def signs(ports, path, stored, fp):
     """Do these records sign this text off, with no waiver?"""
-    return not d.lacking(d.independent_checks(signed_records(ports, path, stored, fp), fp), fp, d.needs_of(d.SIGN_OFF_LEVEL))
+    return not d.lacking(d.independent_checks(signed_records(ports, path, stored, fp), fp), fp)
 
 
 def inputs_current(ports, receipt, path):
@@ -484,6 +353,6 @@ def signed_records(ports, path, stored, fp):
         return other + [dict(review, passed=False)]
     own = [r for r in stored if r.get("submission") == review["submission"]
            and not (r.get("incomplete") or any(f.get("kind") == d.UNREADABLE for f in r.get("findings", ())))]
-    if any(c not in d.checks_run(own, fp) for c in d.needs_of(d.SIGN_OFF_LEVEL)):
+    if any(c not in d.checks_run(own, fp) for c in d.CHECKS):
         return other + own
     return other + own + d.standing(stored, fp, review["sources"])  # last, so they are the latest word on their check
