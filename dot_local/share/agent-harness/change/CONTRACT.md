@@ -238,7 +238,7 @@ own that needs its own mark.
 When a reviewer says that shared work does not fit what the owner approved, the
 record gets a serious finding for it, with an ID that ends in `-fits`: a doubt.
 The lead fixes it, or declines it with a reason. The owner reads a declined one
-with its reason after the merge. The next time that reviewer reads the change,
+with its reason after the merge, if its reviewer still holds it. The next time that reviewer reads the change,
 the brief says how its doubt was answered. On personal work it is a finding that
 is not serious, but it is not small either: it needs a mark.
 
@@ -273,6 +273,16 @@ something the owner approved. It opens an owner card, and `land` waits for
 its approval. From then on that finding is not small, and
 declining it or leaving it for a follow-up always needs `--owner`.
 Marking it `fixed` does not, because a fix is rechecked.
+
+The owner's no is about the fault, not about the ID. When a later round gives a
+fault he refused a new ID, `land` refuses the change until the new finding is fixed
+too, and `change settle --owner` does not ask him again. No answer is not a no.
+His newest answer about the fault counts, whichever ID he read it under.
+A finding is the same fault when it names the ID of the earlier one or says the same
+in the same words. A doubt names it at the start of its reason. So every later brief
+lists the faults the owner said no to and asks the reviewers to name the ID. If one
+words such a fault anew and names no ID, no code sees that it is the same. So the end
+notice asks the lead to check that by eye.
 
 Every later brief lists the findings that were declined or left for a follow-up,
 whoever raised them, with the reason. A reviewer gives one again, under its ID, only
@@ -328,6 +338,12 @@ commit, `land` tests the first half of the PRs, and halves again until it knows
 with which PR the failure starts. That one comes out and the rest is composed and
 tested again. When no job failed and GitHub only cancelled one, no PR is to blame
 and the run is refused.
+
+Before it looks for that PR, `land` tests main alone, as an empty commit on the same
+temporary branch, once for each commit of main. If that fails too, the run is refused
+with "Main is red": nothing is merged and no PR comes out. Main's own `ci-ok` does not
+show this, because a push to main reuses the result of the PR that was merged. A batch with the repair of main in it passes and merges.
+
 Each PR that comes out has a `compose` row with step `left-out`, its number and the
 reason. The message after the merge and the run's result name them too.
 
@@ -406,7 +422,9 @@ happens in two rare cases:
    fault with a number into the review log.
    Send the Coordinator's thread one message that names every finding that was
    not fixed. Those a reviewer called serious come first, whatever
-   was decided about them, and are marked as serious. Main gets a message
+   was decided about them, and are marked as serious. A declined doubt that its
+   reviewer took back or said again later is only
+   counted, in one line for each PR. Main gets no such line. Main gets a message
    only when a serious finding was declined or, after an override, not
    marked. It names only those, with the reason. Log
    each declined serious finding as one `serious-declined` row. After an
