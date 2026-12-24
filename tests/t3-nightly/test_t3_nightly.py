@@ -189,14 +189,6 @@ class Nights(Case):
         self.assertEqual([(line["machine"], line["result"]) for line in lines], [("agent-host", "done"), ("homelab-steward", "done"), ("spotify-steward", "skipped")])
         self.assertEqual(({line["run"] for line in lines}, self.told), ({self.job.RUN}, []))
 
-    def test_a_night_waits_an_hour_at_most_for_a_backup_to_end(self):
-        lines = self.night(why=lambda asked, now: "a backup runs" if now < 1800 else None)   # the backup's own timer ticks every full hour, so also at 03:00
-        self.assertEqual(([line["result"] for line in lines], lines[0]["utc"], self.slept[:30]), (["done"] * len(self.names), "1970-01-01T00:00:00Z", [60] * 30))
-        lines = self.night(why=lambda asked, now: "a backup runs")[len(lines):]
-        self.assertEqual(([(line["machine"], line["result"], line["why"]) for line in lines], self.asked, self.told, sum(self.slept)), ([("agent-host", "skipped", "a backup runs")], [], [], 3600))
-        self.night(why=lambda asked, now: "no whole copy on another machine: chats")
-        self.assertEqual(self.slept, [])   # nothing else is waited for
-
     def test_a_machine_with_the_newest_build_gets_only_its_programs(self):
         lines = self.night(versions={"agent-host": NEW, "homelab-steward": "0.1.19-nightly.20261225.6800"})
         self.assertEqual([name for name, _ in self.asked], ["spotify-steward", "omarchy", "work-computer"])
@@ -301,14 +293,14 @@ class Checks(Case):
             world.not_now()
 
     def test_a_night_counts_only_when_it_begins_at_the_hour_of_the_timer(self):
-        """With systemd's own words: the timer as delivered, and one with a local time. Not when an install after the hour made systemd start it."""
+        """With systemd's own words: the timer as delivered, and one with another hour. Not when an install after the hour made systemd start it."""
         timer = self.home / ".config/systemd/user/t3-nightly.timer"
         self.put(timer, "")
         delivered = next(line for line in (ROOT / "dot_config/systemd/user/t3-nightly.timer").read_text().splitlines() if line.startswith("OnCalendar="))
         self.live_here()
-        for hour, clock in ((delivered, time.gmtime), ("OnCalendar=*-*-* 05:30:00", time.localtime)):
+        for hour in (delivered, "OnCalendar=*-*-* 05:30:00"):
             self.put(self.home / "bin/systemctl", "#!/bin/sh\ncase \"$*\" in *TimersCalendar*t3-nightly.timer*) echo '{ %s ; next_elapse=Fri 2026-12-25 05:30:00 PST }' ;; esac\n" % hour)
-            at = next(t for t in range(0, 172800, 60) if time.strftime("%H:%M:%S", clock(t)) in hour)
+            at = next(t for t in range(0, 172800, 60) if time.strftime("%H:%M:%S", time.localtime(t)) in hour)
             for installed, after, counts in ((-3600, 0, True), (-3600, 90, True), (-3600, 1800, True), (-3600, 4 * 3600, False), (-7200, -60, False), (30, 60, False), (900, 900, False)):
                 os.utime(timer, (at + installed, at + installed))
                 world = self.job.World()

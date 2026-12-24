@@ -29,7 +29,6 @@ PORT = int(os.environ.get("T3CODE_PORT") or 3773)
 LOGS = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state") / "agent-ops"
 WAIT_S = 30 * 60   # past updates here took 4 to 15 minutes
 TELL_S = 23 * 3600   # a message still waiting then stays for the next night, which must begin
-BACKUP_S = 3600   # how long a night waits for a backup to end
 CHECKS = 60        # one every 3 seconds, for T3's view of the programs
 RUN = os.urandom(4).hex()   # one night
 SAID = []   # why the first try to send a message failed
@@ -228,10 +227,10 @@ class World:
         """Whether this night began at the hour of the timer; asked once a night. systemd starts the job at once when an install moves the hour to one that has passed today:
         then the timer's file is newer than its hour. An hour is allowed for a computer that was asleep."""
         timer = run("systemctl", "--user", "show", "--property=TimersCalendar", "--value", "t3-nightly.timer").stdout
-        hour = re.search(r"OnCalendar=\*-\*-\* (\d\d):(\d\d):\d\d( UTC)? ;", timer)
+        hour = re.search(r"OnCalendar=\*-\*-\* (\d\d):(\d\d):\d\d ;", timer)
         if not hour:
-            raise Failed("the checks could not run, because the timer names no daily hour")
-        began = (time.gmtime if hour[3] else time.localtime)(self.began)
+            raise Failed("the checks could not run, because the timer names no daily hour in local time")
+        began = time.localtime(self.began)
         late = (began.tm_hour * 60 + began.tm_min - int(hour[1]) * 60 - int(hour[2])) % 1440
         return late < 60 and (HOME / ".config/systemd/user/t3-nightly.timer").stat().st_mtime < self.began // 60 * 60 - late * 60
 
@@ -298,12 +297,11 @@ def entry(world, machine, **more):
 
 def night(world, machines):
     """All machines, one after the other. What the Coordinator has to know, or nothing."""
-    begun, told, newest, date = world.now(), [], None, dt.datetime.fromtimestamp(world.now(), dt.timezone.utc).strftime("%-d %B %Y")   # it may be read a day later
+    told, newest, date = [], None, dt.datetime.fromtimestamp(world.now(), dt.timezone.utc).strftime("%-d %B %Y")   # it may be read a day later
     for row in [row for row in machines if row["on"]]:
         line = entry(world, row["name"], result="done")
         try:
-            while (why := world.not_now()) == "a backup runs" and world.now() - begun < BACKUP_S:
-                world.sleep(60)
+            why = world.not_now()
             if why:
                 line.update(result="skipped", why=why)
             else:
