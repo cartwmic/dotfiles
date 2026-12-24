@@ -190,7 +190,8 @@ def reason(jobs, volumes, replicas, here, backup):
         return "a backup runs"
     unused = {v["metadata"]["name"] for v in volumes if v["status"].get("state") == "detached"}   # no app has it open, so its copies do not run; one that failed is still marked
     whole = {r["spec"]["volumeName"] for r in replicas
-             if r["spec"].get("nodeID") != here and (r["status"].get("currentState") == "running" or r["spec"]["volumeName"] in unused) and r["spec"].get("healthyAt") and not r["spec"].get("failedAt")}
+             if r["spec"].get("nodeID") != here and r["status"].get("currentState") in (("running", "stopped") if r["spec"]["volumeName"] in unused else ("running",))
+             and r["spec"].get("healthyAt") and not r["spec"].get("failedAt") and not r["metadata"].get("deletionTimestamp")}
     names = [(v["status"].get("kubernetesStatus") or {}).get("pvcName") or v["metadata"]["name"] for v in volumes if v["metadata"]["name"] not in whole]
     return "no whole copy on another machine: " + ", ".join(names[:5]) if names or not volumes else None
 
