@@ -492,15 +492,15 @@ def private_words(call, rule, notes, environ):
     if not named:
         reason, said = "repository-unknown", "gh does not say which repository it goes to"
     else:
-        with tempfile.NamedTemporaryFile("w", prefix="gh-note-", encoding="utf-8") as f:
-            f.write("\n".join(notes))
-            f.flush()
-            try:
+        try:      # an error that left this function would let the note out unread, so a full disk or a text that cannot be written refuses it too
+            with tempfile.NamedTemporaryFile("w", prefix="gh-note-", encoding="utf-8") as f:
+                f.write("\n".join(notes))
+                f.flush()
                 done = subprocess.run(["public-text-check", "--repo", named[1], "--caller", "gh-wrapper", "--file", "comment=" + f.name], stdin=subprocess.DEVNULL,
-                                      capture_output=True, text=True, timeout=2 * gh_policy.READ_TIMEOUT)
-                reason, said = (None, None) if done.returncode == 0 else ("private-words", done.stderr.strip() or "public-text-check gave no reason")
-            except (OSError, subprocess.TimeoutExpired) as e:
-                reason, said = "check-not-run", "public-text-check did not run (%s)" % type(e).__name__
+                                      capture_output=True, text=True, errors="replace", timeout=2 * gh_policy.READ_TIMEOUT)
+            reason, said = (None, None) if done.returncode == 0 else ("private-words", done.stderr.strip() or "public-text-check gave no reason")
+        except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+            reason, said = "check-not-run", "public-text-check did not run (%s)" % type(e).__name__
     gh_policy.log(rule, "refused" if reason else "allowed", call.klass, environ=environ, reason=reason or "read")
     if reason:
         raise Stop(gh_policy.REFUSED, "gh-wrapper: refused `gh %s`: its note was not passed as free of private details, and it would be public.\n%s" % (call.klass, said))

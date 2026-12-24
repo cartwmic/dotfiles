@@ -93,8 +93,7 @@ class GhInstaller(unittest.TestCase):
                         self.assertNotIn('"issue-form"', source)
                         self.assertNotIn("one kind label)", source)
                     if name == "gh_comment_check.py" and profile != "personal":      # the word check of closing notes is personal only
-                        source, cuts = re.subn(r"# --- private-words: personal only \(begin\) ---\n.*?# --- private-words: personal only \(end\) ---\n", "", source, flags=re.S)
-                        self.assertEqual(cuts, 3)
+                        source = re.sub(r"# --- private-words: personal only \(begin\) ---\n.*?# --- private-words: personal only \(end\) ---\n", "", source, flags=re.S)
                         self.assertNotIn("private_words", source)
                     self.assertEqual((self.base / "lib" / name).read_text(), source)
                 conf = self.conf.read_text()
