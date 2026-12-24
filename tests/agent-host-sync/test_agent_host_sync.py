@@ -443,7 +443,10 @@ print(s.set_chosen({"sidebarAutoSettleAfterDays": 5}))"""
         mine = self.head(self.there)
         self.source({"dot_rules": "three\n"})   # main moves on; what somebody types there must not take that
         dump(self.there / ".t3/userdata/settings.json", before := {**self.settings(self.there), "providerInstances": {"claudeAgent": {"driver": "claudeAgent"}}})   # a change that waits for the next start
-        done = self.run_here("dotfiles-update", "--take-source", "~/.rules", HOME=str(self.there))
+        refused = self.run_here("dotfiles-update", "--take-source", "~/.rules", HOME=str(self.there))
+        self.assertEqual((refused.returncode, self.rules_there(), self.head(self.there)), (1, "edited by hand\n", mine), refused.stdout + refused.stderr)
+        self.assertIn("dotfiles-apply --kept-commit --take-source PATH", refused.stdout)
+        done = self.run_here("dotfiles-apply", "--kept-commit", "--take-source", "~/.rules", HOME=str(self.there))
         self.assertEqual((done.returncode, self.rules_there(), self.head(self.there), self.settings(self.there)), (0, "two\n", mine, before), done.stdout + done.stderr)
 
     def test_the_time_limit_there_and_a_broken_connection_are_failures(self):

@@ -2,7 +2,7 @@
 """dotfiles-apply: put dotfiles on this machine from a commit the gate has approved, and from no other.
 
     dotfiles-apply [--contains SHA] [--whole-commit] [--dry-run] [--allow-open-run RUN_ID ...] [PATH ...]
-    dotfiles-apply --kept-commit [--dry-run] [--allow-open-run RUN_ID ...]
+    dotfiles-apply --kept-commit [--take-source PATH ...] [--dry-run] [--allow-open-run RUN_ID ...]
 
 The rule is "deploy only a commit `ci-main-status --tip` approves". This is the one command every actor calls to follow it: a builder or lead
 after a merge, and (in a later change) the container start script. A bare `chezmoi apply` follows nothing.
@@ -23,6 +23,7 @@ after a merge, and (in a later change) the container start script. A bare `chezm
      --kept-commit is for the agent host, which follows another computer (docs/agent-host-sync.md): it goes to exactly the commit in ~/.local/state/agent-host/dotfiles-commit, forward or
      back, and asks no gate, because that computer has tested and installed it. The commit must be in origin/main. No other host has that file, so there this stops.
      It takes the commit whole, but for T3's settings file, which waits for the next start: T3 ends the running chats of a program whose entry in it changes. It writes nothing while T3 updates itself.
+     A file edited there by hand is held; --take-source PATH saves that copy and takes ours (as in `dotfiles-update`), --leave-pending PATH leaves it.
      Going back leaves a file on disk that only the newer commits added, as any revert does.
   3. It shows `chezmoi diff` and applies. With PATH arguments (destination paths: absolute, `~/...` or relative to your home; a script is named
      by the path `chezmoi status` shows for it) it applies those paths only (and then runs the script that a file among them needs: after a file under ~/.codex the one that makes Codex trust its hooks, because Codex skips a changed hook without a word; after a file of the check-files job the one that starts its timer; after a file of the shared Plane copy the one that turns it on), each one itself (a named directory also stands for the pending paths under it), plus the directories above a
@@ -448,9 +449,9 @@ def apply_paths(named, entries, home, leave=(), guard=None, may_write=check_stop
     return parents + todo
 
 
-def apply_whole(entries, leave=(), guard=None, may_write=check_stop_file):
+def apply_whole(entries, leave=(), guard=None, may_write=check_stop_file, take=()):
     """Everything pending but the paths in `leave`, by `dotfiles-update --no-pull`: it applies what loses nothing, runs the scripts last, and holds back a path edited
-    here. `guard` and `may_write` as in apply_paths."""
+    here, unless it is in `take`: then that copy is saved and ours is applied. `guard` and `may_write` as in apply_paths."""
     todo = [path for _, path in entries if path not in leave]
     if not todo:
         return []
@@ -460,12 +461,13 @@ def apply_whole(entries, leave=(), guard=None, may_write=check_stop_file):
     may_write()
     env = dict(os.environ, DOTFILES_UPDATE_CHEZMOI_ARGS=os.environ.get("DOTFILES_APPLY_CHEZMOI_ARGS", ""))
     try:
-        kept = [word for _, path in entries if path in leave for word in ("--keep-local", path)]
+        kept = [word for _, path in entries if path in leave for word in ("--keep-local", path)] + [word for path in take for word in ("--take-source", path)]
         update = subprocess.run(["dotfiles-update", "--no-pull", *kept], stdin=subprocess.DEVNULL, env=env)
     except OSError as error:
         raise Stop("failed", "cannot run dotfiles-update: %s" % error)
     if update.returncode == 3:
-        raise Stop("held", "dotfiles-update held paths back (above): decide each with `dotfiles-update --take-source PATH` or `--keep-local PATH`, then run this again.")
+        raise Stop("held", "dotfiles-update held paths back (above): decide each with `dotfiles-update --take-source PATH` or `--keep-local PATH`, then run this again. "
+                   "On a host that follows another computer: `dotfiles-apply --kept-commit --take-source PATH` or `--leave-pending PATH`.")
     if update.returncode != 0:
         raise Stop("failed", "dotfiles-update exited %d (above)" % update.returncode)
     return todo
@@ -510,7 +512,7 @@ def apply(args, record, home, source, argv):
         if not checked and workflow_paths_from_pending(dests, home):
             check_open_runs(args.allow_open_run, argv, record)
 
-    applied = apply_whole(entries, leave, guard, may_write) if record["whole"] else apply_paths(named, entries, home, leave, guard, may_write)
+    applied = apply_whole(entries, leave, guard, may_write, [normalize(path, home) for path in args.take_source]) if record["whole"] else apply_paths(named, entries, home, leave, guard, may_write)
     record["paths"] = [path.replace(home, "~", 1) if path.startswith(home + os.sep) else path for path in applied]
     said = []
     if not record["whole"]:
@@ -611,6 +613,7 @@ def main(argv):
     parser.add_argument("--dry-run", action="store_true", help="ask the gate and say what it would do; move and apply nothing")
     parser.add_argument("--leave-pending", action="append", default=[], metavar="PATH",
                         help="a path that may stay pending in this run because a later run of this command applies it (repeatable); nothing else may")
+    parser.add_argument("--take-source", action="append", default=[], metavar="PATH", help="with --kept-commit: a path edited here by hand; save that copy and take ours (repeatable)")
     parser.add_argument("--allow-open-run", action="append", default=[], metavar="RUN_ID",
                         help="go ahead with a workflow-file change although this open change, merge-gate or vouch run is open (repeatable: one per run; the stop names the ids)")
     parser.add_argument("paths", nargs="*", metavar="PATH", help="destination paths to apply (default: the whole commit)")
@@ -627,6 +630,8 @@ def main(argv):
             if args.contains or args.paths:
                 raise Usage("--kept-commit takes the kept commit whole: no --contains and no PATH")
             args.leave_pending.append(T3_SETTINGS)
+        elif args.take_source:
+            raise Usage("--take-source goes with --kept-commit; elsewhere use `dotfiles-update --take-source PATH`")
         record.update(requested=args.paths, left=args.leave_pending, whole=args.whole_commit or not args.paths, dry_run=args.dry_run)
         if args.contains and not SHA.fullmatch(args.contains):
             raise Usage("--contains takes a commit sha of 7 to 40 hex digits")

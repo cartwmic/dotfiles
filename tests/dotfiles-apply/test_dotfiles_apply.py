@@ -852,8 +852,8 @@ esac
         self.assertEqual((self.apply("--kept-commit").returncode, self.log()[-1]["outcome"]), (1, "source-dirty"))
         subprocess.run(["git", "-C", str(self.src), *GIT[1:], "commit", "-qam", "a commit of its own"], check=True, capture_output=True)
         self.assertEqual((self.apply("--kept-commit").returncode, self.log()[-1]["outcome"]), (1, "source-not-behind"))
-        for more in (("--contains", self.base), (".a",)):
-            self.assertEqual(self.apply("--kept-commit", *more).returncode, 2)
+        for words in (("--kept-commit", "--contains", self.base), ("--kept-commit", ".a"), ("--take-source", ".a")):
+            self.assertEqual(self.apply(*words).returncode, 2)
 
     def test_a_kept_commit_leaves_t3s_settings_file_for_the_next_start(self):
         self.write("dot_a", "two\n")
