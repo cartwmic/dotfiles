@@ -151,6 +151,7 @@ STANDARD = None   # a repository needs its own kgate.toml, and nobody asks whose
 {{- end }}
 OWN_ACCOUNTS = (("github.com", "cartwmic"), ("gitea.internal.cartwmic.com", "cartwmic"))   # every other repository is unknown code
 UNKNOWN_LABEL = {"kgate-code": "unknown"}   # the homelab's network rule (k8s/kgate) selects on it: internet only
+KUBELET_PORT = "10250"
 RULE_WAIT_S = 10   # the rule may reach a new pod a moment after its start
 # Languages that are not on the standard image, by the command that needs them.
 FETCH = "curl -fsSL https://mise.run | sh && ~/.local/bin/mise exec %s -- %s"
@@ -833,6 +834,8 @@ def pod_manifests(job, image, cpu, memory, node, secret_env, pull, uid=1000, mem
            {"name": "KGATE_NODE", "valueFrom": {"fieldRef": {"fieldPath": "spec.nodeName"}}},
            {"name": "CARGO_BUILD_JOBS", "value": str(usable)}, {"name": "RAYON_NUM_THREADS", "value": str(usable)},
            {"name": "MAKEFLAGS", "value": "-j%d" % usable}] + tuning_env(usable, per_cpu, scratch or files, taken=secret_env or (), scratch_at=TMP_PATH if files else SCRATCH_PATH)
+    if unknown:   # what home_is_closed tries
+        env += [{"name": "KGATE_HOST_IP", "valueFrom": {"fieldRef": {"fieldPath": "status.hostIP"}}}, {"name": "KGATE_HOST_PORT", "value": KUBELET_PORT}]
     if docker:
         env.append({"name": "DOCKER_HOST", "value": DOCKER_HOST})
     memory, memory_limit = shm_resources(memory, memory_limit, shm, files["size"] if files else scratch_extra)
@@ -1666,8 +1669,8 @@ def install_result(result):
 
 
 def home_is_closed(at, wait_s, connect=socket.create_connection, clock=time):
-    """True when `at`, the cluster's own address, was silent three times in a row: the network rule for unknown code is in force. Every pod without the rule reaches that address,
-    but one lost connection may be the cluster's own trouble, and a refused one is an answer. False when it still answers after wait_s."""
+    """True when `at`, the agent (kubelet) of the machine this pod runs on, was silent three times in a row: the network rule for unknown code is in force here. That agent has just started
+    this pod, so it is alive, and every pod without the rule reaches it straight, whatever else on the network is not ready yet. A refused connection is an answer. False when it still answers after wait_s."""
     end, silent = clock.monotonic() + wait_s, 0
     while silent < 3:
         try:
@@ -1692,7 +1695,7 @@ def pod_main(jobfile):
     out = lambda text: (sys.stdout.write(text.replace("kgate:", tag + ":", 1)), sys.stdout.flush())
     out("kgate: start %d node=%s cpus=%d\n" % (time.time(), os.environ.get("KGATE_NODE", "?"), os.cpu_count() or 0))
     if job.get("rule_wait_s"):   # unknown code. Before anything reads a file of the repository
-        if not home_is_closed((os.environ["KUBERNETES_SERVICE_HOST"], int(os.environ["KUBERNETES_SERVICE_PORT"])), job["rule_wait_s"]):
+        if not home_is_closed((os.environ["KGATE_HOST_IP"], int(os.environ["KGATE_HOST_PORT"])), job["rule_wait_s"]):
             out("kgate: network OPEN\n")
             return 72
         for path in (jobfile, os.path.abspath(__file__)):   # not for strange code to read
@@ -1848,11 +1851,12 @@ def shipped_config(common):
 
 def git_folder(wt, common):
     """The part of an unknown repository's git folder that is made anew for its job, {path in the shared git folder: bytes}: the settings (shipped_config), HEAD, and one pack with the history of
-    what is checked out, the files of the index, the tags and origin's branches. Other local branches, stashes and lost objects can hold private files, so they stay here."""
+    what is checked out, the files of the index, the tags in that history and origin's branches. Other local branches and tags, stashes and lost objects can hold private files, so they stay here."""
     gitdir = os.fsdecode(git(wt, "rev-parse", "--path-format=absolute", "--git-dir")).rstrip("\n")
     ask = lambda *args: subprocess.run(["git", "-C", wt, *args], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout.decode(errors="surrogateescape").strip()
     branch, tip = ask("symbolic-ref", "-q", "HEAD"), ask("rev-parse", "-q", "--verify", "HEAD^{commit}")
-    refs = git(wt, "for-each-ref", "--format=%(objectname) %(refname)", "refs/tags", "refs/remotes/origin", *([branch] if branch else []))
+    refs = git(wt, "for-each-ref", "--format=%(objectname) %(refname)", "refs/remotes/origin", *([branch] if branch else []))
+    refs += git(wt, "for-each-ref", "--format=%(objectname) %(refname)", "--merged=" + tip, "refs/tags") if tip else b""   # another tag can lead to a commit of the user's own
     staged = [r.split()[1] for r in git(wt, "ls-files", "-s", "-z").split(b"\0") if r and not r.startswith(b"160000 ")]
     head = os.fsencode(("ref: " + branch if branch else tip) + "\n")
     made = {"config": shipped_config(common), "HEAD": head, "packed-refs": refs, os.path.join(os.path.relpath(gitdir, common), "HEAD"): head}

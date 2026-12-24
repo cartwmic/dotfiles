@@ -1,6 +1,6 @@
 """Tests for a repository without settings and for unknown code (docs/kgate.md, "Any repository").
 
-The client runs with the fake cluster of test_kgate, whose fake pod runs kgate's own pod side as a process. The cluster's own address, which an unknown job tries before anything
+The client runs with the fake cluster of test_kgate, whose fake pod runs kgate's own pod side as a process. The agent of the machine, which an unknown job tries before anything
 else, is the broadcast address here: no connection to it ever leaves, which is what the network rule looks like. A port of this machine that answers is a cluster without the rule.
 """
 import json
@@ -102,7 +102,10 @@ class Pod(unittest.TestCase):
         self.assertNotIn("hostPath", json.dumps(theirs))
         cache = {who: [m for m in pod["spec"]["containers"][0]["volumeMounts"] if m["mountPath"] == "/cache"] for who, pod in (("ours", ours), ("theirs", theirs))}
         self.assertEqual(cache, {"ours": [{"name": "cache", "mountPath": "/cache"}], "theirs": [{"name": "files", "mountPath": "/cache", "subPath": "cache"}]})
-        for pod in (ours, theirs):   # the same but for those two
+        env = theirs["spec"]["containers"][0]["env"]
+        self.assertEqual([e for e in env if e["name"].startswith("KGATE_HOST")], [{"name": "KGATE_HOST_IP", "valueFrom": {"fieldRef": {"fieldPath": "status.hostIP"}}}, {"name": "KGATE_HOST_PORT", "value": "10250"}])
+        theirs["spec"]["containers"][0]["env"] = [e for e in env if not e["name"].startswith("KGATE_HOST")]
+        for pod in (ours, theirs):   # the same but for those three
             pod["metadata"].pop("labels")
             pod["spec"]["volumes"] = [v for v in pod["spec"]["volumes"] if v["name"] != "cache"]
             pod["spec"]["containers"][0]["volumeMounts"] = [m for m in pod["spec"]["containers"][0]["volumeMounts"] if m["mountPath"] != "/cache"]
@@ -128,7 +131,7 @@ class Any(T.Black):
         T.git(self.repo, "config", "remote.origin.url", url)
 
     def run_job(self, *args, port=None, env=None):
-        done = self.kgate(*args, env={"KUBERNETES_SERVICE_HOST": "127.0.0.1" if port else "255.255.255.255", "KUBERNETES_SERVICE_PORT": str(port or 443), **(env or {})})
+        done = self.kgate(*args, env={"KGATE_HOST_IP": "127.0.0.1" if port else "255.255.255.255", "KGATE_HOST_PORT": str(port or 443), **(env or {})})
         return done, self.records()[-1]
 
     def sent(self):
@@ -222,6 +225,7 @@ class Any(T.Black):
         T.git(self.repo, "checkout", "-q", "-b", "private")
         (self.repo / "tracked.txt").write_text("on a branch of my own")
         T.git(self.repo, "commit", "-q", "-am", "mine")
+        T.git(self.repo, "tag", "backup")
         T.git(self.repo, "checkout", "-q", "-")
         (self.repo / ".env").write_text(TOKEN)
         (self.repo / "tracked.txt").write_text("staged and stashed")
