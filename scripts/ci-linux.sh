@@ -183,7 +183,7 @@ ci_linux_ensure_pwsh() {
   echo "[ci-linux] pwsh ready: $_ci_pwsh_have at $_ci_pwsh_bin in $(( _ci_pwsh_end - _ci_pwsh_start ))s"
 }
 
-# The Linux install steps of tests/mise run real mise tasks and skip without mise, so a run without it must stop here, not pass with 18 tests skipped.
+# 45 tests in MISE_SUITES (scripts/ci-par.py) run the real mise and skip without it, so a run without it must stop here, not pass with them skipped.
 ci_linux_ensure_mise() {
   if ! command -v mise >/dev/null 2>&1; then
     mise_dir=$(mktemp -d "${TMPDIR:-/tmp}/ci-linux-mise.XXXXXX")

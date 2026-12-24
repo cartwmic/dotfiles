@@ -310,15 +310,15 @@ SHARD_JOB_SECONDS = {
 
 # Spread the seat-models tests across the existing fork pool.
 # Leg 1 has Node/Bun and the explicit --split, --shards and --per-test work.
-# Leg 3 warms Chromium for shx. Leg 7 installs PowerShell for agent-desktop, mise for tests/mise, and the system packages.
+# Leg 3 warms Chromium for shx. Leg 7 installs PowerShell for agent-desktop, mise for MISE_SUITES, and the system packages.
 # The count is written here, in ci.yml's matrix, in ci-reuse.py and in README.md; tests/ci-par fails when they differ.
 LINUX_LEGS = 11
 WORKFLOW_LEGS = {4: 1, 2: 2}
 PACKAGE_LEG = 7   # the one leg where ci.yml installs zsh, lsof, rsync, sshd and bwrap. A call on another leg fails it (scripts/ci-package-stand-ins.sh)
 PACKAGE_SUITES = ("tests/agent-desktop", "tests/agent-browser", "tests/agent-docker", "tests/agent-host", "tests/agent-scratch", "tests/le-verify-clean",
                   "tests/omarchy-remote-unlock", "tests/ssh-probe", "tests/worktree-reap", "tests/zshenv-op-token")
-# The Linux half of tests/mise (the Mac job runs the rest): scripts/ci-linux.sh installs mise on the leg that has them.
-MISE_SUITES = ("tests/mise:test_install_rust.py", "tests/mise:test_install_pi_mise_copy.py")
+# Tests that skip without mise; scripts/ci-linux.sh installs it on the leg that has them. The Mac job runs the rest of tests/mise.
+MISE_SUITES = ("tests/mise:test_install_rust.py", "tests/mise:test_install_pi_mise_copy.py", "tests/agent-kit-switch", "tests/antigravity", "tests/container-mode")
 BROWSER_DIR = "tests/running-a-design-trial"
 DEDICATED = {
     2: ("tests/rules",),

@@ -538,6 +538,13 @@ class LinuxPoolsTest(unittest.TestCase):
         self.assertTrue(all(pools[n] for n in pools if n != 1))
         self.assertIn("tests/shx", pools[3])
         self.assertIn("tests/agent-desktop", pools[7])
+        # A test that looks for mise skips without it, and only the leg of MISE_SUITES has it.
+        # These three need more than mise itself: a gh or a Claude Code that mise installed.
+        elsewhere = [s for n, group in pools.items() if n != mod.PACKAGE_LEG for s in group] + flagged
+        looks = {f for s in elsewhere for d, _, pattern in [s.partition(":")] for f in coverage.discover(repo, d, pattern or "test*.py")
+                 if re.search(r"""which\(["']mise["']\)""", (repo / f).read_text(encoding="utf-8"))}
+        self.assertEqual(looks, {"tests/leak-guard/test_gh_path.py", "tests/shx/test_thread_header.py", "tests/t3-hub/test_fizzy_grove_binary.py"})
+        self.assertLessEqual(set(mod.MISE_SUITES), set(pools[mod.PACKAGE_LEG]))
         self.assertLess(ordinary.index("dot_local/share/agent-alert/tests:test_core.py"),
                         ordinary.index("dot_local/share/agent-alert/tests:test_doorbell.py"))
 
@@ -1248,7 +1255,7 @@ class CiLinuxSetupAndToolReadinessTest(unittest.TestCase):
                 self.assertFalse(Path(scratch).exists(), f"{sig.name} trap must clean up {scratch}")
 
     def test_mise_is_used_from_path_or_installed_and_a_run_without_it_stops(self):
-        """tests/mise skips without mise, so a set-up that cannot provide it must fail the run."""
+        """The tests of MISE_SUITES skip without mise, so a set-up that cannot provide it must fail the run."""
         pins = self.root / "no_pins.txt"
         pins.write_text("# empty\n", encoding="utf-8")
         tools = self.root / "mise_tools"
