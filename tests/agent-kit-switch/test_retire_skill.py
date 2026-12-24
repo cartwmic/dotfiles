@@ -5,6 +5,7 @@ The real script, as chezmoi renders it for a profile, runs in a throwaway HOME.
 
     python3 -m unittest discover -s tests/agent-kit-switch -v
 """
+import hashlib
 import json
 import os
 import shutil
@@ -36,9 +37,11 @@ class RetireRustLeanChange(unittest.TestCase):
         (self.home / OTHER_SKILL).mkdir(parents=True)
         (self.home / OTHER_SKILL / "SKILL.md").write_text("kept")
 
+    def script(self, profile):
+        return subprocess.run(["chezmoi", "execute-template", "--override-data", json.dumps({"profile": profile})], input=SCRIPT, capture_output=True, text=True, timeout=60, check=True).stdout
+
     def run_script(self, profile="personal"):
-        script = subprocess.run(["chezmoi", "execute-template", "--override-data", json.dumps({"profile": profile})], input=SCRIPT, capture_output=True, text=True, timeout=60, check=True).stdout
-        done = subprocess.run(["sh", "-c", script], capture_output=True, text=True, env={"HOME": str(self.home), "PATH": os.environ["PATH"]}, timeout=30)
+        done = subprocess.run(["sh", "-c", self.script(profile)], capture_output=True, text=True, env={"HOME": str(self.home), "PATH": os.environ["PATH"]}, timeout=30)
         self.assertEqual(done.returncode, 0, done.stderr)
         return done.stdout
 
@@ -56,6 +59,10 @@ class RetireRustLeanChange(unittest.TestCase):
         self.run_script("axon-work-computer")
         self.assertFalse((self.home / WRAPPER).exists())
         self.assertEqual((self.home / IMPORTER).read_text(), "old")
+
+    def test_the_work_text_is_the_one_from_before_so_a_work_computer_does_not_run_it_again(self):
+        # SHA-256 of the script at caba1b500, before the importer was added for personal machines.
+        self.assertEqual(hashlib.sha256(self.script("axon-work-computer").encode()).hexdigest(), "7f3146928731b9cb0ef0183e87bac3b6584de5e4525c7834fdd8bf4d5c15decd")
 
     def test_a_rerun_with_all_three_already_gone_exits_0_and_changes_nothing(self):
         self.run_script()
