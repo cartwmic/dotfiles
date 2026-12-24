@@ -44,6 +44,8 @@ names=""
 {{-   $text := include (printf "scripts/gh-wrapper-lib/%s" (base $f)) }}
 {{- /* On personal an issue needs no form (docs/gh-wrapper.md). The work computer, where these rules are off, keeps the file as it is. */}}
 {{-   if and (eq $.profile "personal") (eq (base $f) "gh_policy.py") }}{{ $text = $text | replace `"issue create": "issue-form", "issue new": "issue-form", ` "" | replace "`issue-open` (Problem, Wanted, Done when, one kind label)" "`issue-open`" }}{{ end }}
+{{- /* The word check of closing notes is personal only: the work computer keeps the file as it is without that part. */}}
+{{-   if and (ne $.profile "personal") (eq (base $f) "gh_comment_check.py") }}{{ $text = regexReplaceAllLiteral `(?s)# --- private-words: personal only \(begin\) ---\n.*?# --- private-words: personal only \(end\) ---\n` $text "" }}{{ end }}
 printf '%s' {{ $text | b64enc | quote }} | base64 -d > "$lib/{{ base $f }}.tmp"
 chmod 644 "$lib/{{ base $f }}.tmp"
 mv "$lib/{{ base $f }}.tmp" "$lib/{{ base $f }}"

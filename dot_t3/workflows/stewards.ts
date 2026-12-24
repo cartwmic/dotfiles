@@ -491,6 +491,13 @@ const REPLY_RULE = "Report only what needs Michael, with exact names and sources
 const SCOUT_RULE = "Read-only: change nothing.";
 // The Monday intent replay publishes exactly one page on shartifacts (as the legacy retro lead did); everything else stays forbidden.
 const PUBLISH_PAGE_RULE = "Edit no repo or file, open no PR; the one page on shartifacts is the only thing you publish.";
+// Nobody can act on what is open in an archived repository: it is read-only. What was merged or closed there still counts. GitHub is asked each time, so no list of names has to be kept.
+// (`gh repo list` gives 30 when no limit is named.)
+const ARCHIVED_RULE =
+  "An archived repository is read-only, so its open issues, its open pull requests and the open Plane items that mirror them are not open work: do not list them, count them or ask about them. " +
+  "Merged pull requests and closed items still count, from every repository, archived or not. " +
+  "Ask GitHub on every run which repositories are archived: `gh repo list OWNER --limit 1000 --json nameWithOwner,isArchived`. " +
+  "With `gh search`, pass `--archived=false` only in a search for open items. The scripts you kept from earlier days must do the same.";
 
 const STEWARDS: StewardSpec[] = [
   {
@@ -597,7 +604,7 @@ const STEWARDS: StewardSpec[] = [
     project: SCRATCH_PROJECT,
     task:
       "Daily board hygiene on GitHub and Plane: stale PRs and issues, items with no owner or no next step, and drift between a PR and its issue. Before you list a GitHub issue, or a Plane item that mirrors one, read the issue's GitHub label names; if it is labelled parked, do not list it until the label is removed. " +
-      `${SCOUT_RULE} If you keep your own notes, as before, save them with the shell in your working folder: you have no file tool. List each item with its link. ${REPLY_RULE}`,
+      `${ARCHIVED_RULE} ${SCOUT_RULE} If you keep your own notes, as before, save them with the shell in your working folder: you have no file tool. List each item with its link. ${REPLY_RULE}`,
   },
   {
     name: "steward-board-gaps",
@@ -607,7 +614,7 @@ const STEWARDS: StewardSpec[] = [
     project: SCRATCH_PROJECT,
     task:
       "Review gaps, every third day: find work that is done (a merged PR or a closed Plane item) but has no review and no follow-up ask recorded, and say for each whether a review is needed or why none is. " +
-      `${SCOUT_RULE} If you keep your own notes, as before, save them with the shell in your working folder: you have no file tool. List each item with its link. ${REPLY_RULE}`,
+      `${ARCHIVED_RULE} ${SCOUT_RULE} If you keep your own notes, as before, save them with the shell in your working folder: you have no file tool. List each item with its link. ${REPLY_RULE}`,
   },
 ];
 

@@ -215,7 +215,12 @@ class PrOpen(Base):
         (self.bin / "public-text-check").chmod(0o755)
         table = self.dir / "classes.json"
         table.write_text(public_text_table.render())
-        env = {"PUBLIC_TEXT_CLASSES_FILE": str(table)}
+        terms = self.dir / "terms"  # the list of private words the session names (PUBLIC_TEXT_TERMS_FILE) reaches the check
+        terms.write_text("zebra-host\n")
+        env = {"PUBLIC_TEXT_CLASSES_FILE": str(table), "PUBLIC_TEXT_TERMS_FILE": str(terms)}
+        result = self.run_open("--title", "It ran on zebra-host", "--body-file", str(self.body), extra_env=env)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("title:1: private term", result.stderr)
         key = "ghp_" + "aB3" * 12
         self.git(self.repo, "commit", "-q", "--allow-empty", "-m", "third\n\nthe token is " + key)
         result = self.run_open("--title", "T", "--body-file", str(self.body), extra_env=env)

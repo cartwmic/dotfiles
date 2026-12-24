@@ -153,6 +153,10 @@ class ShimThreadCheck(ShimGhEnvironment):
             self.shim(*args, env_extra=env)
             self.assertFalse(log.exists(), args)  # only the merge form reads the PR's commits and title
 
+    def test_the_private_detail_check_reads_the_list_of_words_that_the_session_names(self):
+        (self.bin / "public-text-check").write_text('#!/bin/sh\necho "list: $PUBLIC_TEXT_TERMS_FILE" >&2\nexit 1\n')
+        self.assertIn("list: /mounted/terms", self.shim("cartwmic/dotfiles", "12", env_extra={"PUBLIC_TEXT_TERMS_FILE": "/mounted/terms"}).stderr)
+
     def test_a_refusal_or_a_failure_of_the_private_detail_check_stops_the_merge_check_and_a_missing_one_is_127(self):
         for code in (1, 2):
             self.order_log.unlink(missing_ok=True)

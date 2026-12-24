@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """kgate: run a heavy gate on the homelab Kubernetes cluster instead of this Mac. Full doc: docs/kgate.md.
 
-    kgate [--profile FILE] [--wait SECONDS] [--cpu N] [--mem SIZE] [--mem-limit SIZE] [--image REF] [--node NODE] [--sched-wait SECONDS] -- CMD [ARGS...]
+    kgate [--profile FILE] [--wait SECONDS] [--cpu N] [--mem SIZE] [--mem-limit SIZE] [--image REF] [--with LANGUAGE[@VERSION]] [--node NODE] [--sched-wait SECONDS] -- CMD [ARGS...]
 
 heavy-gate's command line (`--wait SECONDS -- CMD`) plus the profile and a few overrides. Run it under
 `run-and-wake -- kgate -- CMD` and the pane is woken when the job ends.
@@ -99,6 +99,7 @@ import threading
 import time
 import tomllib
 import urllib.parse
+import urllib.request
 
 NAMESPACE = "kgate"
 def parse_hosts(text):
@@ -153,10 +154,11 @@ STANDARD = None   # a repository needs its own kgate.toml, and nobody asks whose
 OWN_ACCOUNTS = (("github.com", "cartwmic"), ("gitea.internal.cartwmic.com", "cartwmic"))   # every other repository is unknown code
 UNKNOWN_LABEL = {"kgate-code": "unknown"}   # the homelab's network rule (k8s/kgate) selects on it: internet only
 RULE_WAIT_S, RULE_TRY_S = 10, 1   # the rule may reach a new pod a moment after its start; how long one try waits for an answer
-# Languages that are not on the standard image, by the command that needs them.
-FETCH = "curl -fsSL https://mise.run | sh && ~/.local/bin/mise exec %s -- %s"
-FETCHED = {"Go": ("go",), "Java": ("java",), "Java and Maven": ("java", "maven"), "Java and Gradle": ("java", "gradle"), "Ruby": ("ruby",), "uv": ("uv",)}   # mise's names
-NOT_ON_IMAGE = {"go": "Go", "java": "Java", "mvn": "Java and Maven", "gradle": "Java and Gradle", "ruby": "Ruby", "bundle": "Ruby", "rake": "Ruby", "rspec": "Ruby", "uv": "uv"}
+# Languages: mise fetches them at the start of the job. The version and checksum of mise are those of scripts/ci-tool-pins.txt, so there is one place to change them.
+{{- $mise := splitList " " (regexReplaceAll " +" (regexFind "(?m)^mise +[^ ]+ +linux-amd64 .*$" (include "scripts/ci-tool-pins.txt")) " ") }}
+MISE = {"url": "https://github.com/{{ index $mise 3 }}/releases/download/{{ index $mise 1 }}/{{ index $mise 4 }}", "sha256": "{{ index $mise 5 }}", "member": "{{ index $mise 6 }}"}
+LANGUAGE = re.compile(r"[a-z][a-z0-9_-]*(@[A-Za-z0-9][A-Za-z0-9._+-]*)?")   # what --with takes: a name mise knows, and a version
+NOT_ON_IMAGE = {"go": "go", "java": "java", "mvn": "maven", "gradle": "gradle", "ruby": "ruby", "bundle": "ruby", "rake": "ruby", "rspec": "ruby", "uv": "uv"}   # by the command that needs it
 CACHE_BUSY_S = 10  # a cache_pvc pod Pending this long on the ReadWriteOncePod conflict runs without the cache
 HOLD_QUOTA = "kgate-hold"   # the homelab's `scripts/kgate/hold.sh` holds new jobs with a quota of this name; the wait for it does not count against --wait (Job.hold_s, Job.wait_deadline())
 QUOTA_FIRST_DELAY, QUOTA_MAX_DELAY = 5, 60  # seconds between create retries while the namespace quota is full: 5, 10, 20, 40, 60, 60, ...
@@ -247,6 +249,7 @@ MAX_RUN_S = 4 * 3600  # the homelab pod ends itself at this age: the hard bound 
 UNAVAILABLE = 69
 USAGE = 64
 NOT_SCHEDULED = 75  # EX_TEMPFAIL: the homelab pod stayed Unschedulable for the whole scheduling deadline. Nothing else in kgate uses 75.
+WAIT_S = 3600   # how long a job waits for its turn (--wait)
 SCHED_WAIT_S = 1800  # default scheduling deadline (--sched-wait, KGATE_SCHED_WAIT)
 # The PriorityClass values (the homelab repo's k8s/kgate/priorityclass*.yaml), for a pod whose spec has no resolved `priority` yet and for this job's own pod.
 PRIORITY_VALUES = {"kgate": -100, DOCKER_CLASS: -100, "kgate-first": -50, "kgate-main": -40}
@@ -701,7 +704,7 @@ def check_settings(image, cpu, memory, memory_limit=None):
     if not isinstance(memory_limit, str) or not re.fullmatch(MEM_SIZE, memory_limit):
         raise Unavailable("memory_limit must look like 4Gi or 512Mi, got %r" % (memory_limit,))
     if mem_bytes(memory_limit) < mem_bytes(memory):
-        raise Unavailable("memory_limit must be at least memory, got memory_limit=%r and memory=%r: --mem-limit raises the limit" % (memory_limit, memory))
+        raise Unavailable("memory_limit must be at least memory, got memory_limit=%r and memory=%r: add --mem-limit %s" % (memory_limit, memory, memory))
 
 
 def version_found(text, expected):
@@ -780,10 +783,91 @@ def files_volume(size, own):
             [{"name": "files", "mountPath": path, "subPath": name} for name, path in mounts])
 
 
-def with_language(cmd):
-    """`cmd` as the standard image can run it: a language that is not on it is fetched first, inside the job."""
-    language = NOT_ON_IMAGE.get(shlex.split(cmd)[0])
-    return "sh -c " + shlex.quote(FETCH % (" ".join(FETCHED[language]), cmd)) if language else cmd
+def project_text(path, root, sent=None):
+    """The text of a file of the project, or "". `sent`: the files that go to the job, when that is known; another one is not read. A link is followed to another file of the project and no
+    further: strange code would choose which file of this computer, or which ignored file of the checkout, kgate reads and shows."""
+    base, real = os.path.realpath(root), os.path.realpath(path)
+    if not real.startswith(base + os.sep) or not os.path.isfile(real) or sent is not None and not {os.path.relpath(path, root), os.path.relpath(real, base)} <= set(sent):
+        return ""
+    try:
+        with open(real, errors="replace") as f:
+            return f.read(1 << 20)
+    except OSError:
+        return ""
+
+
+def project_folders(cwd, root, sent, *names):
+    """The folders from `cwd` up to root that hold one of the names, the nearest first. A file that does not go to the job (`sent`, when that is known) does not count."""
+    there = lambda path: os.path.exists(path) and (sent is None or os.path.relpath(path, root) in sent)
+    return [d for d in up_from(cwd, root) if any(there(os.path.join(d, name)) for name in names)]
+
+
+GRADLE_JAVA = "--with java@temurin-21"   # what kgate names for a Gradle build
+GRADLE_FILES = ("build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts", "gradlew")
+
+
+def project_languages(cwd, root, sent=None):
+    """What the project files nearest to `cwd` ask for that the standard image does not have: [(tool, version, file)]. Node is on the image: `node_wish` is compared there, in the job."""
+    found, folders = [], lambda *names: project_folders(cwd, root, sent, *names)
+    at = lambda name: os.path.join((folders(name) or [""])[0], name)
+    read_text = lambda path: project_text(path, root, sent)
+    here = lambda name: bool(folders(name))
+    first = lambda pattern, text: next((g for m in [re.search(pattern, text, re.M)] if m for g in m.groups() if g), None)
+    go = "go.work" if here("go.work") else "go.mod"   # a workspace says it for its modules
+    if here(go):
+        text = read_text(at(go))
+        found.append(("go", first(r"^\s*toolchain\s+go(\d[\w.]*)", text) or first(r"^\s*go\s+(\d[\w.]*)", text) or "latest", go))
+    if here("pom.xml"):   # a module takes the Java of the ones above it, unless it names its own
+        named = [int(n) for d in folders("pom.xml") for n in re.findall(r"<(?:maven\.compiler\.(?:release|source|target)|java\.version|release|source|target)>\s*(?:1\.)?(\d+)\s*<", read_text(os.path.join(d, "pom.xml")))]
+        found += [("java", "temurin-%d" % max([21, *named]), "pom.xml"), ("maven", "3", "pom.xml")]   # Java 21 builds for every version from 8 on
+    if folders(*GRADLE_FILES):   # also beside a pom.xml, whose Java is Maven's
+        found.append(("gradle build", None, ""))   # which Java and which Gradle a build needs is in its code: the first line says what to type
+    if here("Gemfile"):
+        named = first(r"^(?:ruby-)?(\d+(?:\.\d+)*)\s*$", read_text(os.path.join(os.path.dirname(at("Gemfile")), ".ruby-version")))
+        like = first(r"^\s*ruby[\s(]+[\"']~>\s*(\d+(?:\.\d+)*)[\"']", read_text(at("Gemfile")))   # "~> 3.3" is the newest 3, "~> 3.3.1" the newest 3.3
+        found.append(("ruby", named or first(r"^\s*ruby[\s(]+[\"'](\d+(?:\.\d+)*)[\"']", read_text(at("Gemfile"))) or like and (like.rpartition(".")[0] or like) or "latest", "Gemfile"))
+    if here("uv.lock") or re.search(r"^\[tool\.uv\b|\buv_build\b|\btox-uv\b", read_text(at("pyproject.toml")) if here("pyproject.toml") else "", re.M):
+        found.append(("uv", "latest", "uv.lock" if here("uv.lock") else "pyproject.toml"))
+    return found + [("node", *wish) for wish in node_wish(cwd, root, sent)]
+
+
+def node_wish(cwd, root, sent=None):
+    """[(the Node versions the project allows, in its own words, the file that says so)], the nearest file first. The words are None when no file has words for a version."""
+    wishes, unread = [], None
+    places = [(name, next(iter(project_folders(cwd, root, sent, name)), None)) for name in (".nvmrc", ".node-version", "package.json")]
+    for name, folder in sorted(places, key=lambda place: -len(place[1] or "")):   # the nearest folder first
+        text = project_text(os.path.join(folder, name), root, sent) if folder else ""
+        if name == "package.json" and text:
+            try:
+                data = json.loads(text)
+                text = (data.get("volta") or {}).get("node") or (data.get("engines") or {}).get("node") or ""
+            except (ValueError, AttributeError):
+                text = ""
+        elif folder:   # one version, and perhaps a comment. A link is not read
+            text = next((line for line in (line.partition("#")[0].strip() for line in text.splitlines()) if line), "?")
+        text = " ".join(str(text).split())
+        if re.fullmatch(r"[*xX]|[\w. ^~<>=|*-]{0,99}\d[\w. ^~<>=|*-]{0,99}", text):   # nothing else is a version, and the first line shows it
+            wishes.append((text, name))
+        elif text:
+            unread = unread or name
+    return wishes or ([(None, unread)] if unread else [])
+
+
+# prints "there" when this node fits, "?" when the words are no range, else the newest of the given versions that fits, or "none". npm brings semver, which defines these words;
+# its folder is found from the npm program, or, where that is a small script elsewhere, from `npm root -g`
+NODE_PICK = """const [npm, root, wish, ...all] = process.argv.slice(1), from = (file) => { try { return require("module").createRequire(file)("semver") } catch { return null } };
+const s = from(npm) || from(root + "/npm/package.json");
+if (!s) throw new Error("npm brings no semver");
+console.log(!s.validRange(wish) ? "?" : s.satisfies(process.version, wish) ? "there" : s.maxSatisfying(all, wish) || "none")"""
+
+
+def pick_node(wish, versions, env, as_user):
+    npm = os.path.realpath(shutil.which("npm", path=env["PATH"]) or "/npm")   # .../npm/bin/npm-cli.js
+    root = subprocess.run(["npm", "root", "-g"], cwd="/", env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, **as_user).stdout.strip()
+    done = subprocess.run(["node", "-e", NODE_PICK, npm, root, wish, *versions], cwd="/", env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", **as_user)
+    if done.returncode:
+        raise ValueError("node: " + " ".join(done.stderr.split())[-300:])
+    return done.stdout.strip()
 
 
 def files_trouble(size, memory_limit, full, killed, peak=None, settings="kgate.toml"):
@@ -1384,7 +1468,7 @@ exit "$code"
 """
 
 
-MARKER = r"kgate\[%s\]: (start|running|peak|cpu|disk|files|docker-data|clock|end|hash|commit|image|network|preflight|install)\b(.*)"
+MARKER = r"kgate\[%s\]: (start|running|peak|cpu|disk|files|docker-data|clock|end|hash|commit|image|network|languages|preflight|install)\b(.*)"
 
 
 class Markers:
@@ -1703,8 +1787,52 @@ def home_is_closed(home, open_at, wait_s, try_s, connect=socket.create_connectio
         silent = silent + 1 if answers(home) is False and answers(open_at) else 0
         if not silent and clock.monotonic() >= end:
             return False
-        clock.sleep(0.2)
+        clock.sleep(try_s / 5)
     return True
+
+
+def fetch_languages(languages, node, mise, folder, env, as_user, out):
+    """Download the pinned mise and let it fetch each tool@version as CMD's user: (the environment that has them, what was fetched). `node`: what a project file says of Node. mise reads no settings of the project."""
+    picked = "there"   # the image has one
+    for i, words in enumerate(node):
+        picked = pick_node(words, [], env, as_user)
+        if picked != "?":
+            node = words
+            break
+        out("kgate: node: %s is not understood, so %s. This fetches another: --with node@22\n" % (words, "%s counts" % node[i + 1] if node[i + 1:] else "the image's runs"))
+    if not languages and picked != "none":
+        return {}, []
+    with urllib.request.urlopen(mise["url"], timeout=60) as answer:
+        data = answer.read()
+    if hashlib.sha256(data).hexdigest() != mise["sha256"]:
+        raise ValueError("the download of mise does not have the checksum it should have")
+    program = os.path.join(folder, "mise")
+    with tarfile.open(fileobj=io.BytesIO(data)) as tar, open(program, "wb") as f:
+        f.write(tar.extractfile(mise["member"]).read())
+    os.chmod(program, 0o755)
+    env = {**env, "MISE_YES": "1", "MISE_NO_CONFIG": "1", "MISE_RUBY_COMPILE": "false"}   # a Ruby that is already built; building one takes minutes
+    if picked == "none":
+        listed = subprocess.run([program, "ls-remote", "node"], cwd="/", env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", **as_user)
+        picked = pick_node(node, listed.stdout.split(), env, as_user)
+        if picked == "none":
+            raise ValueError("no version of node fits %s %s" % (node, " ".join(listed.stderr.split())))
+        languages = languages + ["node@" + picked]
+    for command, offline in (("install",), {}), (("env", "--json"), {"MISE_OFFLINE": "1"}):   # `env` installs too, but ends with 0 when it could not look up "latest" within 3 s
+        done = subprocess.run([program, *command, *languages], cwd="/", env={**env, **offline}, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", **as_user)
+        if done.returncode:
+            raise ValueError("mise: " + (" ".join(done.stderr.split()) or "exit %d" % done.returncode))
+    where = [subprocess.run([program, "where", name], cwd="/", env={**env, "MISE_OFFLINE": "1"}, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, **as_user).stdout.strip() for name in languages]
+    env = {k: v for k, v in json.loads(done.stdout).items() if isinstance(v, str)}
+    javas = [at for name, at in zip(languages, where) if name.startswith("java@") and at]
+    if len(javas) > 1:   # Gradle runs on the first, and looks for the others in this folder, which is the pod's own
+        folder = os.environ.get("KGATE_JVM_DIR") or "/usr/lib/jvm"   # the variable is for the tests only
+        os.makedirs(folder, exist_ok=True)
+        for at in javas:
+            link = os.path.join(folder, "kgate-" + os.path.basename(at))
+            if not os.path.lexists(link):
+                os.symlink(at, link)
+    # .../installs/go/1.23.12: the version that go@1.23 became
+    return env, ["%s@%s" % (name.partition("@")[0], os.path.basename(at) or "?") for name, at in zip(languages, where)]
 
 
 def pod_main(jobfile):
@@ -1739,6 +1867,15 @@ def pod_main(jobfile):
         files_modes(job["own"])
     as_user, env_user = prepare_user(job)
     env = {**os.environ, **env_user}
+    if job.get("mise"):
+        t0 = time.monotonic()
+        try:
+            extra, names = fetch_languages(job["languages"], job["node"], job["mise"], os.path.dirname(os.path.abspath(jobfile)), env, as_user, out)
+        except (OSError, ValueError, subprocess.SubprocessError) as e:
+            out("kgate: languages FAILED %s\n" % json.dumps(str(e)[-600:]))
+            return 73
+        env.update(extra)
+        out("kgate: languages %s %.1f\n" % (",".join(names) or "none", time.monotonic() - t0))
     for name, (version, cmd) in job["tools"].items():
         cmd = cmd or name + " --version"
         run = subprocess.run(cmd, shell=True, cwd=job["cwd"], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", **as_user)
@@ -2540,9 +2677,12 @@ def cluster_setup(argv):
 
 
 class Job:
+    typed_in = None   # the folder where the command was typed, when kgate went to another one
+
     def __init__(self, opts):
         self.o = opts
         self.t0 = time.time()
+        self.languages, self.node, self.fetches = [], [], []   # choose_languages
         self.hold_s = 0.0   # seconds held by the cluster's kgate-hold quota (QuotaWait): part of wait_deadline(), beside brake_s
         self.behind_hold = False
         self.id = "kgate-%d-%d" % (self.t0, os.getpid())
@@ -2631,15 +2771,16 @@ class Job:
 
     # -- steps
 
-    def settings(self, wt):
-        o = self.o
+    def settings(self, wt, files):
+        self.sent = {os.fsdecode(f) for f in files}
+        o, self.root = self.o, os.path.realpath(wt)
         path = o.profile or os.path.join(wt, "kgate.toml")
         prof = {"image": None, "cpu": None, "memory": None, "memory_limit": None, "user": "1000:1000", "prefer_nodes": True, "tools": {}, "secrets": {},
                 "services": [], "cluster": "homelab", "github_ci": None, "install": {"npm": False}, "ephemeral_storage": None, "ephemeral_storage_limit": None, "cpu_limit": None, "priority_class": None, "mssql": None, "docker": None, "image_volumes": [], "local_hostnames": [], "scratch_tmpfs": None, "tmp_tmpfs": None, "files_in_memory": None, "files_on_disk": None, "shm": None, "workers_per_cpu": 1}
         self.unknown = STANDARD is not None and not own_repository(wt)
         there = os.path.exists(path)
         if self.unknown and o.profile and belongs_to(path, wt):
-            raise Unavailable("the settings file of an unknown repository is not read, also not with --profile. Without it the job runs: kgate -- %s. For other settings name a file outside the repository" % with_language(self.rec["cmd"]))
+            raise Unavailable("the settings file of an unknown repository is not read, also not with --profile. Without it the job runs: %s. For other settings name a file outside the repository" % self.without_profile())
         if there and (o.profile or not self.unknown):
             with open(path) as f:
                 prof = parse_profile(f.read())
@@ -2654,8 +2795,11 @@ class Job:
             self.rec["standard"] = True
         if STANDARD:
             self.rec["code"] = "unknown" if self.unknown else "own"
-            self.say_choice(there and not self.rec["profile"])
-            self.check_unknown(prof)
+        try:
+            self.choose_languages(o.image or prof["image"])
+        finally:   # also before a refusal
+            self.say_choice(STANDARD and there and not self.rec["profile"])
+        self.check_unknown(prof)
         self.kcfg = None
         if prof["cluster"] != "homelab":   # before any refusal, so the record names the cluster and cleanup never reaches for the homelab
             self.cluster = MissingCluster(prof["cluster"])
@@ -2666,7 +2810,8 @@ class Job:
             prof["user"] = prof["user"] or self.kcfg["user"]
             prof["cache_pvc"] = prof["cache_pvc"] or self.kcfg["cache_claim_default"]
         image = o.image or prof["image"]
-        self.check_language(image)
+        if o.languages and self.kcfg:
+            raise Unavailable("--with is for the homelab: a job on %s has what its image has. Without it: %s" % (self.kcfg["name"], self.again(without=("--with",))))
         cpu = o.cpu if o.cpu is not None else (prof["cpu"] if prof["cpu"] is not None else 2)
         mem = o.mem or prof["memory"] or "4Gi"
         mem_limit = o.mem_limit or prof["memory_limit"] or mem
@@ -2714,6 +2859,37 @@ class Job:
         self.rec.update(image=image, cpu=cpu, mem=mem, mem_limit=mem_limit, scratch_tmpfs=prof["scratch_tmpfs"], files_in_memory=prof["files_in_memory"], files_on_disk=prof["files_on_disk"])
         return image, cpu, mem, mem_limit, prof
 
+    def again(self, *more, without=()):
+        """The command to type instead: this one with its options, but `without` some, and with `more`; with a `cd` when it was typed in another folder."""
+        o = self.o
+        typed = [("--profile", o.profile), ("--wait", o.wait if o.wait != WAIT_S else None), ("--cpu", o.cpu), ("--mem", o.mem), ("--mem-limit", o.mem_limit), ("--image", o.image), ("--node", o.node),
+                 ("--sched-wait", o.typed_sched_wait), *(("--with", name) for name in o.languages)]
+        words = [str(word) for flag, value in typed if value is not None and flag not in without for word in (flag, value)]
+        return ("cd %s && " % shlex.quote(os.path.relpath(os.getcwd(), self.typed_in)) if self.typed_in not in (None, os.getcwd()) else "") + shlex.join(["kgate", *words, *more, "--", *o.command])
+
+    def lacking(self, there):
+        """The --with for a command whose language is not on the standard image and not among `there`."""
+        gradlew = os.path.basename(self.o.command[0]) == "gradlew"
+        tool = None if gradlew else NOT_ON_IMAGE.get(self.o.command[0])   # another path (./bin/bundle) is the project's own program
+        java = [] if "java" in there else GRADLE_JAVA.split() if gradlew or tool == "gradle" else ["--with", "java"] if tool == "maven" else []
+        return java + (["--with", tool] if tool and tool not in there else [])
+
+    def without_profile(self):
+        """The command to type without a settings file: then with the standard set-up, which has only the languages that a project file names."""
+        there = {tool for tool, version, _ in project_languages(os.getcwd(), self.root, self.sent) if version} | {name.partition("@")[0] for name in self.o.languages}
+        return self.again(*(self.lacking(there) if self.o.image in (None, STANDARD["image"]) else []), without=("--profile",))
+
+    def fetch_advice(self, trouble):
+        """What to type after `trouble`: the newest of each language whose version was refused, else the same again."""
+        named = [name.partition("@") for name in self.languages if not name.endswith("@latest")]
+        named = [n[0] for n in named if re.search(r"(?<![\w.])(%s@)?%s(?![\w.])" % (n[0], re.escape(n[2])) if len(n[2]) > 2 else r"\b%s@%s(?![\w.])" % (n[0], re.escape(n[2])), trouble)]
+        if self.node and re.search(r"\bnode\b", trouble):
+            named.append("node")
+        if not named:
+            return "Again: " + self.again()
+        kept = [word for name in self.o.languages if name.partition("@")[0] not in named for word in ("--with", name)]
+        return "With the newest version: " + self.again(*kept, *(word for tool in dict.fromkeys(named) for word in ("--with", tool)), without=("--with",))
+
     def say_choice(self, unread):
         """The line that says what kgate chose, when it chose something."""
         said = [("standard set-up, changed by %s" % self.rec["profile"]) if self.rec["profile"] else "no settings file, standard set-up"] if self.rec.get("standard") else []
@@ -2721,6 +2897,8 @@ class Job:
             said = ["its kgate.toml is not read, standard set-up"]
         if self.unknown:
             said.append("unknown repository (its origin address is missing or not under your own name): internet only, empty home and cache, no secrets")
+        if self.fetches:
+            said.insert(1, "fetches " + ", ".join(self.fetches))
         if said:
             self.note("; ".join(said))
 
@@ -2728,13 +2906,32 @@ class Job:
         """Refuse what an unknown repository does not get."""
         if self.unknown and (prof["secrets"] or prof["docker"] or prof["cluster"] != "homelab"):
             what = "secrets" if prof["secrets"] else "Docker" if prof["docker"] else "another cluster"
-            raise Unavailable("an unknown repository does not get %s. Without a settings file it runs: kgate -- %s" % (what, with_language(self.rec["cmd"])))
+            raise Unavailable("an unknown repository does not get %s. Without a settings file it runs: %s" % (what, self.without_profile()))
 
-    def check_language(self, image):
-        """Refuse a language the standard image does not have. A path (./bin/bundle) is the project's own program."""
-        tool = self.o.command[0]
-        if STANDARD and image == STANDARD["image"] and self.rec.get("standard") and tool in NOT_ON_IMAGE:
-            raise Unavailable("%s is not on the standard image, and kgate does not fetch it yet. This fetches it in the job: kgate -- %s" % (NOT_ON_IMAGE[tool], with_language(self.rec["cmd"])))
+    def choose_languages(self, image):
+        """self.languages: [tool@version], what the job fetches before CMD. The standard set-up gets what the project files name; --with adds one or takes the place of what a file says."""
+        asked = [w.partition("@")[::2] for w in self.o.languages]
+        standard = STANDARD and image == STANDARD["image"] and self.rec.get("standard")
+        found = [f for f in (project_languages(os.getcwd(), self.root, self.sent) if standard else []) if f[0] not in {tool for tool, _ in asked}]
+        if os.path.basename(self.o.command[0]) in ("gradle", "gradlew"):   # Maven's Java beside it is no answer for a Gradle build
+            found = [f for f in found if f[2] != "pom.xml"]
+        self.node = [wish for tool, wish, _ in found if tool == "node" and wish]   # compared with the image's own in the job
+        self.languages = ["%s@%s" % (tool, version or "latest") for tool, version in asked] + ["%s@%s" % f[:2] for f in found if f[0] != "node" and f[1]]
+        self.fetches = ["%s@%s (--with)" % (t, v or "latest") for t, v in asked]
+        for tool, version, name in found:
+            if tool == "gradle build":
+                if "java" in dict(asked):   # somebody knows
+                    continue
+                text = "nothing for the Gradle build here: type %s, or another version that it needs, and --with gradle too when it has no gradlew" % GRADLE_JAVA
+            elif version is None:
+                text = "no node, as %s is not understood (--with node@22 fetches that one)" % name
+            else:
+                text = "node %s (%s) unless the image's fits" % (version, name) if tool == "node" else "%s@%s (%s)" % (tool, version, name)
+            if tool != "node" or not any(t.startswith(("node ", "no node")) for t in self.fetches):
+                self.fetches.append(text)
+        lacking = self.lacking({name.partition("@")[0] for name in self.languages}) if standard else []
+        if lacking:
+            raise Unavailable("%s needs what is not on the standard image, and no project file here names it. This fetches it: %s" % (self.o.command[0], self.again(*lacking)))
 
     def github_receipt(self, wt, table):
         """Refuse a suite GitHub CI already ran green on this commit with a clean tree (playbook 83fbe006). Any gh trouble: say so and run."""
@@ -2820,7 +3017,7 @@ class Job:
             rules = []
         if not any(r.get("podSelector") == {"matchLabels": UNKNOWN_LABEL} and "Egress" in r.get("policyTypes", ()) for r in rules):
             raise Unavailable("the network rule for unknown code was not found on the cluster, so no pod was made. The rule is k8s/kgate in the homelab repository; "
-                              "with it this works as you typed it: kgate -- %s" % self.rec["cmd"])
+                              "with it this works as you typed it: %s" % self.again())
 
     def check_nodes(self):
         """Homelab: refuse a job no machine can take before its pod is made. A pod that matches no node is never scheduled: it sits Pending, holds its CPU in the quota and
@@ -3267,7 +3464,7 @@ class Job:
         self.rec["repo"] = repo_name(wt, common)
         head = subprocess.run(["git", "-C", wt, "rev-parse", "HEAD"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         self.rec["head"] = head.stdout.decode().strip() or None
-        image, cpu, mem, mem_limit, prof = self.settings(wt)
+        image, cpu, mem, mem_limit, prof = self.settings(wt, files)
         if skipped:
             self.note("not shipping submodules: " + ", ".join(skipped))
         self.github_receipt(wt, prof["github_ci"])
@@ -3279,6 +3476,8 @@ class Job:
                "cache": None if self.unknown else {"root": CACHE_ROOT, "cap": CACHE_CAP}}   # an unknown repository's own cache is empty: nothing to trim or to share
         if self.unknown:
             job["rule"] = RULE_WAIT_S, RULE_TRY_S
+        if self.languages or self.node:
+            job["languages"], job["node"], job["mise"] = self.languages, self.node, MISE
         memory_files = {"size": prof["files_in_memory"], "own": job["own"]} if prof["files_in_memory"] else None
         if memory_files:
             job["files_in_memory"] = memory_files["size"]
@@ -3408,7 +3607,7 @@ class Job:
             self.rec["install"], self.rec["install_s"] = got.group(1), float(got.group(2))
         if seen.get("network", "").startswith("OPEN"):
             raise Unavailable("the network rule for unknown code was not seen in force on %s: the job may reach the home network, so nothing of the repository ran. The rule is k8s/kgate in the homelab repository; "
-                              "with it this works as you typed it: kgate -- %s" % (self.rec["node"], self.rec["cmd"]))
+                              "with it this works as you typed it: %s" % (self.rec["node"], self.again()))
         docker_full = self.docker_data_reason()
         trouble = docker_full or self.files_reason()
         if trouble and "running" not in seen:
@@ -3421,6 +3620,12 @@ class Job:
             raise Unavailable("image lacks sh; kgate's pod side needs git, tar and sh (CMD not run)")
         if seen.get("commit", "").startswith("FAILED"):
             raise Unavailable(seen["commit"][len("FAILED"):].strip() + " (CMD not run)")
+        if seen.get("languages", "").startswith("FAILED"):
+            trouble = seen["languages"][len("FAILED"):].strip()
+            raise Unavailable("a language could not be fetched: %s (CMD not run). %s" % (trouble, self.fetch_advice(trouble)))
+        if "languages" in seen:
+            *names, took = seen["languages"].split()   # the versions that were really fetched
+            self.rec["languages"], self.rec["languages_s"] = [] if names == ["none"] else names[0].split(","), float(took)
         if seen.get("preflight", "").startswith("FAILED"):
             raise Unavailable("tool version differs: " + seen["preflight"][len("FAILED"):].strip() + " (CMD not run)")
         m = re.fullmatch(r"\d+ exit (\d+)", seen.get("end", ""))
@@ -3689,8 +3894,8 @@ def python_plan(path, files, name, root):
         parts = parts[1:]
     one = bool(parts) and parts[-1].startswith("test")
     param = (got[2] or "") if got else ""
-    setup = next((d for d in up_from(folder, root) if os.path.exists(os.path.join(d, "pytest.ini")) or "[tool.pytest" in read_text(os.path.join(d, "pyproject.toml"))), None)
-    if setup or nearest(folder, root, "conftest.py") or any(USES_PYTEST.search(read_text(f)) for f in files):
+    setup = next((d for d in up_from(folder, root) if os.path.exists(os.path.join(d, "pytest.ini")) or "[tool.pytest" in project_text(os.path.join(d, "pyproject.toml"), root)), None)
+    if setup or nearest(folder, root, "conftest.py") or any(USES_PYTEST.search(project_text(f, root)) for f in files):
         cwd = setup or root
         uv = ["uv", "run"] if os.path.exists(os.path.join(cwd, "uv.lock")) else []
         return cwd, uv + ["python3", "-m", "pytest", "::".join([os.path.relpath(path, cwd)] + parts) + param], one, None
@@ -3709,11 +3914,11 @@ def python_plan(path, files, name, root):
 
 def js_runner(path, root):
     """The runner the test file imports, else vitest when the nearest package.json names it, else None."""
-    got = JS_RUNNER.search(read_text(path))
+    got = JS_RUNNER.search(project_text(path, root))
     if got:
         return got[1]
     home = nearest(os.path.dirname(path), root, "package.json")
-    return "vitest" if home and '"vitest"' in read_text(os.path.join(home, "package.json")) else None
+    return "vitest" if home and '"vitest"' in project_text(os.path.join(home, "package.json"), root) else None
 
 
 def js_plan(path, files, name, root):
@@ -3762,26 +3967,15 @@ def test_plan(args):
     return cwd, cmd, one, note, bool(root) and os.path.exists(os.path.join(root, "kgate.toml"))
 
 
-def names_image(root):
-    """Does a repository of ours name an image in its own settings file? Without one its jobs get the standard image."""
-    try:
-        with open(os.path.join(root, "kgate.toml"), "rb") as f:
-            return own_repository(root) and bool(tomllib.load(f).get("image"))
-    except (OSError, ValueError):
-        return False
-
-
 def other_tests(path, root):
-    """What to type for tests in another language, of a file's folder or of a folder and all below it: the usual command, in the folder that holds the project's own file, with the language when the
-    image has it not."""
+    """What to type for tests in another language, of a file's folder or of a folder and all below it: the usual command, in the folder that holds the project's own file. The job
+    fetches the language."""
     folder = path if os.path.isdir(path) else os.path.dirname(path)
-    for name, cmd in (("go.mod", "go test %s"), ("Cargo.toml", "cargo test"), ("pom.xml", "mvn test"), ("Gemfile", "bundle exec rake test")):
+    for name, cmd in (("go.mod", "go test %s"), ("Cargo.toml", "cargo test"), ("pom.xml", "mvn test"), ("Gemfile", "sh -c 'bundle install && bundle exec rake test'")):
         at = nearest(folder, root, name)
         if at:
             package = "./" + os.path.relpath(folder, at) + ("/..." if folder == path else "")
             cmd = cmd.replace("%s", shlex.quote(package.replace("/./", "/")))
-            if not names_image(root):
-                cmd = with_language(cmd)
             return ("" if at == os.getcwd() else "cd %s && " % shlex.quote(os.path.relpath(at))) + "run-and-wake -- kgate -- " + cmd
     return "run-and-wake -- kgate -- CMD"
 
@@ -3964,6 +4158,7 @@ def test_main(args):
         say("refused: %s" % e)
         return done("refused", USAGE, reason=str(e))
     rec = {"cwd": cwd, "cmd": shlex.join(cmd)}
+    TestJob.typed_in = os.getcwd()
     os.chdir(cwd)
     if note:
         say(note)
@@ -4073,18 +4268,20 @@ def parse_args(argv):
     cut = argv.index("--")
     p = argparse.ArgumentParser(prog="kgate", add_help=False)
     p.add_argument("--profile")
-    p.add_argument("--wait", type=int, default=3600)
+    p.add_argument("--wait", type=int, default=WAIT_S)
     p.add_argument("--cpu", type=int)
     p.add_argument("--mem")
     p.add_argument("--mem-limit")
     p.add_argument("--image")
     p.add_argument("--node")
+    p.add_argument("--with", dest="languages", action="append", default=[])
     p.add_argument("--sched-wait", type=int)
     try:
         opts = p.parse_args(argv[:cut])
+        opts.typed_sched_wait = opts.sched_wait
         if opts.sched_wait is None:   # the flag wins over the environment
             opts.sched_wait = int(os.environ.get("KGATE_SCHED_WAIT") or SCHED_WAIT_S)
-        if opts.sched_wait < 1:
+        if opts.sched_wait < 1 or not all(LANGUAGE.fullmatch(name) for name in opts.languages):
             raise ValueError
     except (SystemExit, ValueError):
         raise SystemExit(USAGE_TEXT)
@@ -4094,7 +4291,7 @@ def parse_args(argv):
     return opts
 
 
-USAGE_TEXT = "usage: kgate [--profile FILE] [--wait SECONDS] [--cpu N] [--mem SIZE] [--mem-limit SIZE] [--image REF] [--node NODE] [--sched-wait SECONDS] -- CMD [ARGS...]\n" \
+USAGE_TEXT = "usage: kgate [--profile FILE] [--wait SECONDS] [--cpu N] [--mem SIZE] [--mem-limit SIZE] [--image REF] [--with LANGUAGE[@VERSION]] [--node NODE] [--sched-wait SECONDS] -- CMD [ARGS...]\n" \
              "       kgate cancel [--wait SECONDS] JOB_ID     stop that one job (kgate's id or the run-and-wake id); exit 0 once it ended, 69 if it did not in time\n" \
              "       kgate cancel --list                      the jobs running now\n" \
              "       kgate cluster-setup NAME --from-context CTX [--namespace NS]   write a one-context kubeconfig and a cluster-file skeleton (profiles with cluster = NAME)\n" \

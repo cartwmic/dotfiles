@@ -18,7 +18,7 @@ The two switches are not linked: they are on two computers. Turning the new warn
 # on omarchy: the new warning off (=1 is on again; the last line in the file counts)
 echo STEWARD_WATCHDOG_ALLOWANCES=0 >> ~/.config/agent-harness/watchdog.env
 
-# on the agent host: the two old Claude checks on again (the half-hourly one and the one at 08:00)
+# on the agent host: the two old Claude checks, off since this warning took over, on again (the half-hourly one and the one at 08:00)
 sed -i -E '/^  steward-token-(burn-rate|efficiency):/,/enabled:/s/enabled: false/enabled: true/' ~/.config/agent-harness/schedule-approvals.yaml
 ```
 

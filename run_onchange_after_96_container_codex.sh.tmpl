@@ -1,0 +1,12 @@
+{{- $failure := joinPath (toString .chezmoi.destDir) ".local/state/agent-ops/codex-last-failure" -}}
+#!/bin/sh
+# The agent host only, while it follows (docs/container-mode.md): install Codex. A failure is loud and does not fail the apply: the pod would not start. It writes the time to a file instead.
+# That time is part of this text, so the next apply runs the script again, until it went well.
+# last failure: {{ if stat $failure }}{{ include $failure | trim }}{{ end }}
+# program: {{ include "dot_config/mise/conf.d/agent-host-codex.toml.tmpl" | sha256sum }}
+export PATH="$HOME/.local/bin:$PATH"
+timeout -k 5 120 mise install codex || {
+  echo "[container_codex] ERROR: Codex did not install. The next apply tries again"
+  mkdir -p "$HOME/.local/state/agent-ops"
+  date -u +%Y-%m-%dT%H:%M:%S.%NZ >"$HOME/.local/state/agent-ops/codex-last-failure"
+}
