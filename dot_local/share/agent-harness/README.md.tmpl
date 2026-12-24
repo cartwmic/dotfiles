@@ -436,6 +436,12 @@ jq -r '[.run,.stage,.seat]|@tsv' ~/.local/state/agent-harness/agent-reports.json
 jq -c 'select(.ts >= "2026-12-08T00:00:00Z")' ~/.local/state/agent-harness/agent-reports.jsonl
 ```
 
+{{ if eq .profile "personal" -}}
+### Comments say that an agent wrote them
+
+A comment an agent sends starts with the agent-written header, through `gh` (the gh wrapper) and through T3's own comment tools (`hooks/t3_text_header.py`). Both are in [docs/gh-wrapper.md](../../../docs/gh-wrapper.md#the-agent-written-header-gh_commentpy). Gaps: Antigravity, whose hook for T3's tools is not built yet (issue #2155), and text T3 posts from its own screens.
+
+{{ end -}}
 ### Config reader
 
 `config-show FILE [--format toml|ini|json|yaml|env] [--show KEY ...]` (source `bin/executable_config-show`, deployed to `~/.local/share/agent-harness/bin/config-show`, on both profiles) parses a config file and prints one `key.path = <masked>` line per leaf, every value masked whole (a list of plain values is one `<masked list>` line). It is what the credential rule's refusal points to. `--show` names a key known to be safe: a dotted path (`options.view_style`) or a bare key name; its value, or everything under a table, prints. The format comes from the file name (`.toml`, `.json`, `.yaml`/`.yml`, `.ini`/`.conf`/`.cfg`, otherwise KEY=VALUE) or `--format`. Parse errors give the line and never the text. Python 3 only; without PyYAML it reads YAML keys by indentation, and without `tomllib` (Python before 3.11) it reads TOML keys line by line, masking the same way. Tests: `tests/config-show`, and the refusals in `tests/agent-kill-guard/test_bash_rules.py` (`Credential`, and the recorded RustDesk commands in `fixtures/credential-*.json`).
