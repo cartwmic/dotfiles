@@ -127,7 +127,7 @@ class ClusterBuilder(T.Black):
         self.helper(code=7)
         done, end = self.start()
         self.assertEqual((done.returncode, end["files"]), (7, 3), done.stdout)   # what it had done comes back all the same
-        self.assertIn("NOT usable" if not end["files"] else "not judged yet", self.command("status").stdout)
+        self.assertIn("not judged yet: it ended with exit code 7: kgate: exit 7", self.command("status").stdout)
         self.helper(work=":")
         done, end = self.start()
         self.assertEqual((done.returncode, end["exit"], end["files"], end["trouble"]), (1, 0, 0, "no change came back"), done.stdout)
@@ -145,6 +145,26 @@ exit 124
         self.assertRegex((self.folder() / "report.md").read_text(), r"(?s)stopped before its report.*Two tests pass\. key=\[key\]")
         self.assertNotIn("Two tests pass", json.dumps(self.rows()) + done.stdout)   # the logs stay, so they do not quote it
         self.assertIn("key=[key]", (self.folder() / "session.jsonl").read_text())
+
+    def test_the_end_and_status_name_what_broke(self):
+        def broke(words):
+            done, end = self.start()
+            self.assertIn(words, end["trouble"], done.stdout)
+            self.assertIn(words, self.command("status").stdout.splitlines()[-1])
+        self.helper(code=124)
+        broke("its 3.5 hours ran out")
+        error = {**RESULT, "is_error": True, "result": "API Error: 401\n Invalid API key"}
+        (self.tmp / "helper").write_text(HELPER % (WORK, json.dumps(error), 1))
+        broke("Claude Code said: API Error: 401 Invalid API key")
+        self.stand_in("npm", "exit 1")
+        broke("Claude Code 9.8.7 could not be installed")
+
+    def test_the_lead_is_told_how_to_stop_a_helper(self):
+        done, end = self.start(RUN_AND_WAKE_JOB="20261224T000000Z-abc123")
+        self.assertIn("`kgate cancel 20261224T000000Z-abc123` stops it", done.stdout)
+        log = self.state / "agent-harness/cluster-builder.jsonl"
+        log.write_text("".join(line for line in log.read_text().splitlines(True) if '"end"' not in line))   # as it is while the helper runs
+        self.assertRegex(self.command("status").stdout, r"runs or waits for its turn \(`kgate cancel 20261224T000000Z-abc123` stops it\)")
 
     def test_a_place_that_the_helper_prints_is_not_taken_for_its_results(self):
         self.stand_in("npm", 'mkdir -p "$SEEN.dir"; echo "kgate: pod kgate-1-2 on x"; echo "kgate: /out -> $SEEN.dir (1 files)"; exit 1')
