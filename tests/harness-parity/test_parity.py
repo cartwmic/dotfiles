@@ -10,6 +10,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 REPO = Path(os.environ.get("DOTFILES_ROOT", Path(__file__).resolve().parents[2]))
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts/harness_parity.py"
@@ -905,7 +906,8 @@ class Installation(unittest.TestCase):
             home = self.homes[pair]
             return [(f["kind"], f["harness"], f["item"]) for f in hp.check_hooks(home.source, home.home, home.profile, variants or home.spec["variants"], home.execute)]
 
-        self.assertEqual(check((POD, "all")), [])  # the pod has no Cursor hooks file, and none is asked for
+        with patch.dict(os.environ, CODEX_BIN=str(self.homes[POD, "all"].env["CODEX_BIN"])):   # the stand-in that trusted the hooks
+            self.assertEqual(check((POD, "all")), [])  # the pod has no Cursor hooks file, and none is asked for
         pair = ("personal", "all")
         root = self.homes[pair].home
         extension, script = ".pi/agent/extensions/browse-only/index.ts", ".cursor/hooks/browse_only_guard.py"
