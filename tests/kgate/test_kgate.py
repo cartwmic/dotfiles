@@ -1693,7 +1693,7 @@ class Black(unittest.TestCase):
         c = spec["containers"][0]
         self.assertIn({"name": "shm", "mountPath": "/dev/shm"}, c["volumeMounts"])
         on_top = K.plus_mem("1Gi", K.DEFAULT_SHM)   # the profile's memory is 1Gi; the space for the job's files rides on top too: a third in the request, all in the limit
-        self.assertEqual(c["resources"]["requests"]["memory"], K.plus_mem(on_top, K.files_booked(K.standard_files(4))))
+        self.assertEqual(c["resources"]["requests"]["memory"], K.plus_mem(on_top, K.files_booked(K.standard_files(4), None)))
         self.assertEqual(c["resources"]["limits"]["memory"], K.plus_mem(on_top, K.standard_files(4)))
 
     def sent(self):
@@ -1796,7 +1796,7 @@ class Black(unittest.TestCase):
 
     def test_the_cpu_flag_books_half_of_what_the_job_may_use(self):
         limit_4 = "cpu_limit = 4"
-        for extra, asked, booked, limit in (("", 8, 4, 8), ("", 16, 8, 16), ("", 2, 2, 4), ("", 5, 4, 8), (limit_4, 4, 2, 4), (limit_4, 1, 2, 4), (limit_4, 7, 4, 7), ("cpu_limit = 3", 1, 2, 3), ("cpu_limit = 2", 2, 2, 2)):
+        for extra, asked, booked, limit in (("", 8, 4, 8), ("", 16, 8, 16), ("", 2, 2, 4), ("", 5, 4, 8), (limit_4, 4, 2, 4), (limit_4, 1, 1, 4), (limit_4, 7, 4, 7), ("cpu_limit = 8", 2, 2, 8), ("cpu_limit = 2", 2, 1, 2)):
             with self.subTest(extra=extra, asked=asked):
                 self.profile(extra=extra)   # cpu = 2 in the test profile
                 (self.fake / "calls.jsonl").unlink(missing_ok=True)
@@ -1824,7 +1824,7 @@ class Black(unittest.TestCase):
     def test_the_pod_line_and_the_record_name_the_priority_class_and_the_cpu_limit_when_set(self):
         done = self.kgate("--", "true")
         self.assertEqual(done.returncode, 0, done.stdout)
-        self.assertIn("memory request, priority class kgate\n", done.stdout)
+        self.assertIn("Mi limit, priority class kgate\n", done.stdout)
         self.assertNotIn("cpu limit", done.stdout)
         rec = self.records()[-1]
         self.assertEqual(rec["priority_class"], "kgate")
@@ -1832,7 +1832,7 @@ class Black(unittest.TestCase):
         self.profile(extra='priority_class = "kgate-first"\ncpu_limit = 5')
         done = self.kgate("--", "true")
         self.assertEqual(done.returncode, 0, done.stdout)
-        self.assertIn("memory request, 5 cpu limit, priority class kgate-first\n", done.stdout)
+        self.assertIn("Mi limit, 5 cpu limit, priority class kgate-first\n", done.stdout)
         rec = self.records()[-1]
         self.assertEqual((rec["priority_class"], rec["cpu_limit"]), ("kgate-first", 5))
 
@@ -2175,7 +2175,7 @@ class Black(unittest.TestCase):
 
     def booked(self, size):
         """The request: like on_top, with only the booked part of the space for the files."""
-        return K.plus_mem(size, K.plus_mem(K.files_booked(K.standard_files(4)), K.DEFAULT_SHM))
+        return K.plus_mem(size, K.plus_mem(K.files_booked(K.standard_files(4), None), K.DEFAULT_SHM))
 
     def pod_resources(self):
         manifest = next(c["manifest"] for c in self.calls() if "manifest" in c)

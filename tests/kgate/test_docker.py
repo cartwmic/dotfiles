@@ -346,6 +346,7 @@ class DockerJobs(unittest.TestCase):
                 rec = self.records()[-1]
                 self.assertEqual((res["requests"]["cpu"], res["limits"]["cpu"], rec["cpu"], rec["cpu_limit"], rec["files_in_memory"]), (str(booked), str(limit), booked, limit, files))
                 self.assertNotIn("the job books", done.stdout)
+                self.assertEqual(res["requests"]["memory"], K.plus_mem(rec["mem"], K.plus_mem(files, K.DEFAULT_SHM)), "all of the space for its files, as before")
                 self.assertEqual("raised" in done.stdout, said is not None, done.stdout)
                 self.assertIn(said or "", done.stdout)
 

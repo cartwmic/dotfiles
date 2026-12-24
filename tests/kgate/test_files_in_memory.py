@@ -232,7 +232,7 @@ class Jobs(unittest.TestCase):
         self.assertEqual([(n, K.standard_files(n)) for n in (1, 2, 4, 5, 8, 12)], [(1, "3Gi"), (2, "3Gi"), (4, "3Gi"), (5, "6Gi"), (8, "6Gi"), (12, "9Gi")])
         burst = "cpu_limit = 4\n"
         for extra, flags, booked, size in (("", ("--cpu", "3"), 2, "3Gi"), ("", ("--cpu", "5"), 4, "6Gi"), ("", ("--cpu", "12"), 6, "9Gi"), (burst, ("--cpu", "2"), 2, "3Gi"),
-                                           ("", ("--cpu", "8"), 4, "6Gi"), ("cpu_limit = 8\n", ("--cpu", "2"), 4, "3Gi"),   # the size --cpu gave before it booked half
+                                           ("", ("--cpu", "8"), 4, "6Gi"), ("cpu_limit = 8\n", ("--cpu", "2"), 2, "3Gi"),   # the size --cpu gave before it booked half
                                            (FILES, ("--cpu", "12"), 6, "3Gi")):   # the last one: the profile's own size wins
             self.profile(extra=extra)
             done, rec = self.run_job(*flags, "--", "true")

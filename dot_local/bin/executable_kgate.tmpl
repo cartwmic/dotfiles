@@ -27,8 +27,8 @@ Contract
 {{- end }}
 - Tree hash: the git tree hash of the shipped files is computed here and again in the pod after unpacking. A
   difference fails the job before CMD runs.
-- Profile (kgate.toml at the worktree root, or --profile FILE): image (pinned by digest), cpu (homelab: rounded up to whole 4-CPU slots, 1-3 -> 4, 6 -> 8, unless cpu_limit is set; the client says so when it does. --cpu N on the homelab: the job may use N, in whole slots, or cpu_limit if that is set and larger, and books half of it, not less than the profile's cpu beside a cpu_limit), memory (the request),
-  memory_limit (optional: the limit, default equal to memory), ephemeral_storage (the disk request, default 4Gi; ephemeral_storage_limit optional, default 12Gi or the request if larger), cpu_limit (optional, at least cpu; the pod's CPU limit, default cpu: a pod never uses more than the slot it booked. Set, a homelab pod books exactly cpu and may use up to cpu_limit when the node has CPU free; the worker counts follow cpu_limit),
+- Profile (kgate.toml at the worktree root, or --profile FILE): image (pinned by digest), cpu (homelab: rounded up to whole 4-CPU slots, 1-3 -> 4, 6 -> 8, unless cpu_limit is set; the client says so when it does. --cpu N on the homelab: the job may use N, in whole slots, or cpu_limit if that is set and larger, and books half of it, never more than N), memory (the request),
+  memory_limit (optional: the limit, default equal to memory), ephemeral_storage (the disk request, default 4Gi; ephemeral_storage_limit optional, default 12Gi or the request if larger), cpu_limit (optional, at least cpu; the pod's CPU limit, default cpu. Set, a homelab pod books exactly cpu and may use up to cpu_limit when the node has CPU free; the worker counts follow cpu_limit),
   workers_per_cpu (default 1: VITEST_MAX_WORKERS and CI_PAR_JOBS are the pod's CPUs times this), scratch_tmpfs (read only with files_on_disk or on a kubectl cluster; optional size, e.g. 256Mi: a memory-backed folder, TMPDIR points at it; counts toward the memory limit; unset with files_on_disk, a quarter of the limit between 256Mi and 1Gi is added on top of the memory; false: none),
   tmp_tmpfs (read in the same two cases; optional size, e.g. 2Gi: /tmp itself is memory-backed, for a suite that names /tmp in code; counts toward the memory limit),
   files_in_memory (homelab, optional size, default 3Gi for each 4 CPUs booked: one memory-backed space holds the work tree, the shared git folder, /tmp (TMPDIR) and /var/tmp, so the job's files are not written to the node's disk; its size is added to the pod's memory limit and a third of it to the request, all of it for a Docker job. A job that fills it is 69 and names it. scratch_tmpfs and tmp_tmpfs then do nothing),
@@ -734,13 +734,11 @@ def slot_cpu(cpu, service_cpu=0):
     return -(-total // SLOT_CPU) * SLOT_CPU - service_cpu
 
 
-def flag_cpu(prof, cpu):
+def flag_cpu(cpu, cpu_limit):
     """What a homelab job with --cpu books and what it may use. `cpu` is the number asked for, in whole slots when the profile sets no cpu_limit. Jobs with --cpu used under half of what they
-    booked, so half is booked, but not less than the profile books by its own `cpu` beside a cpu_limit."""
-    if prof["cpu_limit"] is None:
-        return -(-cpu // 2), cpu
-    limit = max(cpu, prof["cpu_limit"])
-    return max(-(-limit // 2), prof["cpu"] or 0), limit
+    booked, so half of what the job may use is booked, and never more than it asked for."""
+    limit = max(cpu, cpu_limit or 0)
+    return min(cpu, -(-limit // 2)), limit
 
 
 def standard_files(cpu):
@@ -908,9 +906,10 @@ def plus_mem(size, extra):
     return size if not extra else "%dMi" % ((mem_bytes(size) + mem_bytes(extra)) >> 20)
 
 
-def files_booked(size):
-    """What a job books of its files_in_memory space: a third. The limit keeps the whole size. Of 907 test jobs in a day 99 of 100 stayed under 1.1 GiB with their files, and each booked 3.75."""
-    return "%dMi" % -(-mem_bytes(size) // (3 << 20))
+def files_booked(size, docker):
+    """What a job books of its files_in_memory space (None without one): a third, or for a Docker job all. The limit keeps the whole size. Of 907 test jobs in a day 99 of 100 stayed under 1.1 GiB
+    with their files, and each booked 3.75."""
+    return size if docker or not size else "%dMi" % -(-mem_bytes(size) // (3 << 20))
 
 
 def shm_resources(memory, memory_limit, shm, scratch_extra=None, booked=None):
@@ -947,7 +946,7 @@ def pod_manifests(job, image, cpu, memory, node, secret_env, pull, uid=1000, mem
         env += [{"name": "KGATE_HOST_IP", "valueFrom": {"fieldRef": {"fieldPath": "status.hostIP"}}}, {"name": "KGATE_KUBELET", "value": "$(KGATE_HOST_IP):10250"}]
     if docker:
         env.append({"name": "DOCKER_HOST", "value": DOCKER_HOST})
-    memory, memory_limit = shm_resources(memory, memory_limit, shm, files["size"] if files else scratch_extra, files_booked(files["size"]) if files and not docker else None)
+    memory, memory_limit = shm_resources(memory, memory_limit, shm, files["size"] if files else scratch_extra, files_booked(files["size"], docker) if files else None)
     limits = {"memory": memory_limit}
     limits["ephemeral-storage"] = disk_limit = ephemeral_limit or max(EPHEMERAL_LIMIT_DEFAULT, ephemeral, key=mem_bytes)
     if docker:   # the profile's disk is the pod's total: the sidecar's share comes out of it, and the job container gets the rest
@@ -2862,7 +2861,7 @@ class Job:
                 cpu = slot_cpu(cpu, sidecar_cpu)
             files_cpu = cpu + sidecar_cpu   # before --cpu halves the booking: the space for the files stays that of the cores the job was sized for
             if o.cpu is not None and not prof["services"]:
-                cpu, prof["cpu_limit"] = flag_cpu(prof, cpu)
+                cpu, prof["cpu_limit"] = flag_cpu(cpu, prof["cpu_limit"])
                 self.note("--cpu %d: the job books %d cpu and may use %d" % (asked, cpu, prof["cpu_limit"]))
             elif prof["cpu_limit"] is None:
                 if cpu != asked:
@@ -3536,7 +3535,7 @@ class Job:
         if host in PULL and self.cluster.kind != "kubectl":
             pull = (host, PULL[host][0], op_read(PULL[host][1]))
         req, req_limit = shm_resources(mem, mem_limit, prof["shm"], prof["files_in_memory"] or prof["scratch_extra"],
-                                       files_booked(prof["files_in_memory"]) if prof["files_in_memory"] and not prof["docker"] else None)   # what the pod asks for: the profile's memory, /dev/shm and the default TMPDIR folder or files_in_memory
+                                       files_booked(prof["files_in_memory"], prof["docker"]))   # what the pod asks for: the profile's memory, /dev/shm and the default TMPDIR folder or files_in_memory
         self.pod_memory = req_limit
         limit = "" if req_limit == req else ", %s limit" % req_limit
         if prof["cpu_limit"] is not None:
