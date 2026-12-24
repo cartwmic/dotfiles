@@ -152,7 +152,8 @@ The ledgers are never written. Any read, decode, payload, or log-corroboration f
 
 `verify --json FILE` prints one JSON object on stdout for every state and exit code; hints go to stderr:
 `{"file","sha256","state","failed","lacking","waive","sign_off"}`.
-- `state`: `passed`, `waived`, `failed`, `not-recorded` or `bytes-changed`.
+- `state`: `passed`, `waived`, `failed`, `not-recorded`, `bytes-changed` or `unreadable`.
+  `unreadable`: the file or its records cannot be read. Then `sha256` is null and one more field, `reason`, says why.
 - `failed`: checks whose latest record for these bytes failed. `lacking`: checks that never ran on these bytes. A name is in at most one list.
 - `waive`: the waive record, or null.
 - `sign_off`: true only for `passed` or `waived`. This is the one sign-off rule; every caller reads it and nothing else.

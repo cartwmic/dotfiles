@@ -10,6 +10,7 @@ import fcntl
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -92,6 +93,7 @@ class Base(unittest.TestCase):
 
 
 sys.path.insert(0, str(PKG.parent))
+from vouch import vouch_cli  # noqa: E402
 
 
 class Mechanical(Base):
@@ -729,7 +731,29 @@ class Cli(Base):
         self.write("-odd name.md")
         r = self.vouch("verify", "./-odd name.md")
         self.assertEqual(r.returncode, 1)
-        self.assertIn("not recorded\nNext: vouch check './-odd name.md' --json", r.stderr)
+        self.assertTrue(r.stderr.endswith("not recorded\nNext: vouch check './-odd name.md' --json\nThen resubmit to the vouch workflow.\n"), r.stderr)
+
+    def test_every_next_command_can_be_pasted(self):
+        self.write("-odd name.md")
+        for verb in vouch_cli.COMMANDS:
+            line = vouch_cli.next_line("vouch", verb, ["-odd name.md"]).splitlines()[0]
+            _, word, *rest = shlex.split(line)
+            self.assertEqual(vouch_cli.scan(rest, vouch_cli.OPTIONS[word], strict=True).positionals, ["./-odd name.md"], line)
+        [line] = [x for x in self.vouch("verify", "./-odd name.md").stderr.splitlines() if x.startswith("Next: ")]
+        r = self.vouch(*shlex.split(line)[2:])
+        self.assertEqual((r.returncode, json.loads(r.stdout)["verdict"]), (0, "pass"), r.stderr)
+
+    def test_verify_json_answers_when_the_page_or_its_records_cannot_be_read(self):
+        gone, page = str(self.work / "gone.md"), self.write("r.md")
+        (self.work / ".vouch").mkdir()
+        (self.work / ".vouch/records.jsonl").write_text("not json\n{}\n")
+        for f, why in ((gone, f"cannot read {gone}: No such file or directory"), (str(self.work), f"cannot read {self.work}: Is a directory"), (page, "records.jsonl line 1 is not JSON")):
+            r = self.vouch("verify", "--json", f)
+            answer = json.loads(r.stdout)  # one object and nothing else
+            self.assertEqual((r.returncode, answer["file"], answer["state"], answer["sign_off"]), (1, f, "unreadable", False))
+            self.assertIn(why, answer["reason"])
+            self.assertIn(why, r.stderr)
+            self.assertEqual((self.log_rows()[-1]["action"], self.log_rows()[-1]["outcome"]), ("verify", "error"))
 
     def test_every_run_leaves_one_json_line_without_file_text_or_findings(self):
         f = self.write("r.md", "SECRET-TEXT-IN-THE-FILE\n")
