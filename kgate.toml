@@ -4,8 +4,8 @@
 # On top of the base: Playwright Chromium at /usr/bin/chromium, its apt libraries and fonts, and PLAYWRIGHT_BROWSERS_PATH=/opt/playwright-browsers.
 # tests/running-a-design-trial and the render tests in tests/shx run a real browser and fail where none is found, so every node needs one.
 image  = "ghcr.io/cartwmic/kgate@sha256:69405d4d344272d158db4f0d5de94d58ef8dfb9101d776c03aab9148e8afe09b"
-# Books 2 CPUs and may use 4 while the machine has them free: the suites mostly wait, and the workers follow the 4 (docs/kgate.md "A booking that bursts").
-cpu    = 2
+# Books 1 CPU and may use 4 while the machine has them free: the suites mostly wait, and the workers follow the 4 (docs/kgate.md "A booking that bursts").
+cpu    = 1
 cpu_limit = 4
 memory = "512Mi"
 memory_limit = "1Gi"
