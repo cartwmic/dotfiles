@@ -1766,9 +1766,10 @@ def fetch_languages(languages, mise, folder, env, as_user):
         f.write(tar.extractfile(mise["member"]).read())
     os.chmod(program, 0o755)
     env = {**env, "MISE_YES": "1", "MISE_NO_CONFIG": "1", "MISE_RUBY_COMPILE": "false"}   # a Ruby that is already built; building one takes minutes
-    done = subprocess.run([program, "env", "--json", *languages], cwd="/", env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", **as_user)
-    if done.returncode:
-        raise ValueError("mise: " + (" ".join(done.stderr.split()) or "exit %d" % done.returncode))
+    for command, offline in (("install",), {}), (("env", "--json"), {"MISE_OFFLINE": "1"}):   # `env` installs too, but ends with 0 when it could not look up "latest" within 3 s
+        done = subprocess.run([program, *command, *languages], cwd="/", env={**env, **offline}, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", **as_user)
+        if done.returncode:
+            raise ValueError("mise: " + (" ".join(done.stderr.split()) or "exit %d" % done.returncode))
     return {k: v for k, v in json.loads(done.stdout).items() if isinstance(v, str)}, languages
 
 

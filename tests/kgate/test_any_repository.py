@@ -348,8 +348,9 @@ class Any(T.Black):
         self.assertIn('kgate --profile FILE -- CMD, where FILE is outside the repository and has the line files_in_memory = "12288Mi"', full)
         self.assertIn("kgate --mem-limit SIZE -- CMD with more than the standard 6Gi", killed)
 
-    def with_mise(self, script):
-        """A stand-in for the mise that a job downloads: `script` is what it does."""
+    def with_mise(self, script, install="exit 0"):
+        """A stand-in for the mise that a job downloads: `script` is what `mise env` does once `mise install` was asked for the same. Before that, `mise env` complains and ends with 0, as the real one can."""
+        script = '#!/bin/sh\nasked=%s\ncase $1 in install) shift; echo "$*" > $asked; %s;; esac\n[ "$(cat $asked 2>&1)" = "${*#env --json }" ] || { echo "mise ERROR $* not installed" >&2; echo "{}"; exit 0; }\n%s' % (self.tmp / "asked", install, script)
         archive = self.tmp / "mise.tar.gz"
         with tarfile.open(archive, "w:gz") as tar:
             info = tarfile.TarInfo("mise/bin/mise")
@@ -365,7 +366,7 @@ class Any(T.Black):
         fetched.mkdir()
         (fetched / "go").write_text("#!/bin/sh\necho fake go, asked for $FETCHED, in $PWD\n")
         (fetched / "go").chmod(0o755)
-        self.with_mise('#!/bin/sh\necho "{\\"PATH\\": \\"%s:$PATH\\", \\"FETCHED\\": \\"$* with no settings: $MISE_NO_CONFIG, from $PWD\\"}"\n' % fetched)
+        self.with_mise('echo "{\\"PATH\\": \\"%s:$PATH\\", \\"FETCHED\\": \\"$* with no settings: $MISE_NO_CONFIG, from $PWD\\"}"\n' % fetched)
         done, rec = self.run_job("--", "go", "test", "./...")
         self.assertEqual((done.returncode, rec["languages"]), (0, ["go@1.23.4"]), done.stdout)
         self.assertIn("kgate: fetches go@1.23.4 (go.mod)", done.stdout)
@@ -375,7 +376,7 @@ class Any(T.Black):
     def test_a_language_asked_for_takes_the_place_of_the_projects(self):
         (self.repo / "kgate.toml").unlink()
         (self.repo / "pom.xml").write_text("<project/>")
-        self.with_mise('#!/bin/sh\necho "{\\"FETCHED\\": \\"$*\\"}"\n')
+        self.with_mise('echo "{\\"FETCHED\\": \\"$*\\"}"\n')
         done, rec = self.run_job("--with", "java@17", "--with", "uv", "--", "sh", "-c", "echo $FETCHED")
         self.assertEqual((done.returncode, rec["languages"]), (0, ["java@17", "uv@latest", "maven@3"]), done.stdout)
         self.assertIn("\nenv --json java@17 uv@latest maven@3\n", done.stdout)
@@ -385,7 +386,7 @@ class Any(T.Black):
     def test_a_language_that_cannot_be_fetched_ends_the_job_before_its_command(self):
         (self.repo / "kgate.toml").unlink()
         (self.repo / "go.mod").write_text("go 9.99\n")
-        self.with_mise("#!/bin/sh\necho 'mise ERROR no version 9.99' >&2\nexit 1\n")
+        self.with_mise("", install="echo 'mise ERROR no version 9.99' >&2; exit 1")   # `mise env` would still end with 0
         done, rec = self.run_job("--", "echo", "ran anyway")
         self.assertEqual((done.returncode, rec["ran"]), (69, False), done.stdout)
         self.assertRegex(rec["reason"], "could not be fetched: .*no version 9.99.* kgate --with NAME@VERSION -- echo 'ran anyway'$")
@@ -408,7 +409,7 @@ class Any(T.Black):
         for name in ("go", "mvn", "bundle", "cargo", "java", "rake", "make"):
             (tools / name).write_text('#!/bin/sh\necho "DID $(basename "$0") $* in $(basename "$PWD")"\n')
             (tools / name).chmod(0o755)
-        self.with_mise('#!/bin/sh\necho "{}"\n')
+        self.with_mise('echo "{}"\n')
         root, here = self.repo.resolve(), os.getcwd()
         self.addCleanup(os.chdir, here)
 
