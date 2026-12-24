@@ -51,7 +51,7 @@ Browse cannot see passkey prompts or browser dialogs. Use the screen tool (docs/
 Keep screen input short: every agent on the desktop shares it.
 
 ## Sign in
-Open the page first: it may be signed in already. If it asks for a sign-in, use a login only on the site the task needs. His 1Password holds personal and work logins together: open no work site and use no work login unless Michael asked for exactly that. Try these two ways in this order. A password goes into its field and must never appear in a message, a file, a command line, a log or a screenshot.
+Open the page first: it may be signed in already. If it asks for a sign-in, use a login only on the site the task needs. Open no work site and use no work login unless Michael asked for exactly that. Try these two ways in this order. A password goes into its field and must never appear in a message, a file, a command line, a log or a screenshot.
 
 **First, the 1Password extension.** If `browser-1password status` does not print `on`, skip this way. The extension is open only while Michael has his 1Password app unlocked. Never type, look for or ask for his password, and never unlock the app.
 1. Raise the window as above, then click the username field with Browse.
