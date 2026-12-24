@@ -1,10 +1,10 @@
 # The nightly update of T3 and the agent programs
 
-Every night at 13:06 UTC, `t3-nightly` has T3 update itself to its newest nightly build on the listed machines, one after the other, and then updates the agent programs there (Claude, Codex, Antigravity, Cursor, Pi). It uses no model. T3 on this computer, the personal desktop, restarts every night, after the agent host and the stewards. One script here does it for all machines: `~/.local/share/agent-harness/t3-nightly/t3_nightly.py`. T3 cannot install its own updates unattended yet. When it can, this job goes away.
+Every night at 13:06 UTC, `t3-nightly` has T3 update itself to its newest nightly build on the listed machines, one after the other, and then updates the agent programs there (Claude, Codex, Antigravity, Cursor, Pi). It uses no model. T3 on this computer, the personal desktop, restarts on nights with a new build, after the agent host and the stewards. One script here does it for all machines: `~/.local/share/agent-harness/t3-nightly/t3_nightly.py`. T3 cannot install its own updates unattended yet. When it can, this job goes away.
 
 For each machine:
 
-1. **Two checks.** No volume backup and no backup of this computer runs. Every cluster volume has a whole copy on a machine other than this computer. If one says no, this machine and the ones after it wait for the next night, with a line in the log. This computer has one more: while a workflow named `steward-...` runs in its T3, a restart would cut that daily check off, so this computer alone is left out that night. So it is when T3 does not say what runs.
+1. **Two checks.** No volume backup and no backup of this computer runs. Every cluster volume has a whole copy on a machine other than this computer. If one says no, this machine and the ones after it wait for the next night, with a line in the log.
 2. **T3.** It sends the request of T3's own Update button, once, and waits until T3 answers on the new version and its own record says `committed`. T3 makes a copy first and goes back by itself when the new version does not start. After 30 minutes the job reports and leaves T3 alone. A machine that has the newest build already skips this step.
 3. **The agent programs.** T3 updates each installation where it can. `mise upgrade` does it for the ones T3 cannot update. A program that agents are using waits for the next night: T3 says so for its programs, and for the others the job looks whether a process runs from their folder. A program that fails is told and does not stop the night.
 
@@ -22,9 +22,7 @@ While this file is there, nothing is updated. No apply removes it. A message of 
 rm ~/.config/agent-harness/t3-nightly.off
 ```
 
-For one machine only, put its name in the file's name: `touch ~/.config/agent-harness/t3-nightly.omarchy.off`. The others go on. The job looks for it when that machine's turn comes.
-
-A night that has begun is not stopped by `t3-nightly.off`. Stopping only the timer does not last: the next apply starts it again. To take the job out for good, set `enabled: false` in the `t3-nightly` row of `schedule-approvals.yaml` and apply.
+A night that has begun is not stopped by it. Stopping only the timer does not last: the next apply starts it again. To take the job out for good, set `enabled: false` in the `t3-nightly` row of `schedule-approvals.yaml` and apply.
 
 ## Add a machine
 
