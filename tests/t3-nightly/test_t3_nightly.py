@@ -592,7 +592,7 @@ esac
             (self.home / link).symlink_to(target)
         own = {"native": "%s/.local/bin/tool update" % self.home, "quoted": "'%s/own programs/tool' update" % self.home, "npm": "npm install -g --prefix %s/npm @a/tool@latest" % self.home, "mise": "mise upgrade codex"}
         theirs = {"linked": "%s/.local/bin/theirs update" % self.home, "brew": "%s/bin/brew upgrade --cask tool" % outside, "npm-theirs": "npm install -g --prefix %s tool@latest" % outside,
-                  "mise-linked": "mise upgrade theirs", "mise-elsewhere": "mise upgrade nowhere", "gone": "%s/gone update" % self.home, "bare": "brew upgrade tool"}
+                  "mise-linked": "mise upgrade theirs", "mise-elsewhere": "mise upgrade nowhere", "gone": "%s/gone update" % self.home, "bare": "brew upgrade tool", "half": "%s/.local/bin/tool %s/bin/tool update" % (self.home, outside)}
         for name, command in {**own, **theirs}.items():
             self.program(name, command)
         self.program("manual", "sudo port upgrade tool", can=False)
