@@ -1049,6 +1049,32 @@ console.log(JSON.stringify({ ok: true }));
 });
 """
 
+# The recorded run of 2026-12-24 (fixtures/steward-late-result.json: the real model on a real T3) played again through this code. The stand-in's rule for later turns gives what T3 gave, and the run writes the rows and
+# returns the result that were recorded. `process.argv[6]` is the fixture.
+STEWARD_RECORDED = r"""
+runScenario(async () => {
+const recorded = JSON.parse(fs.readFileSync(process.argv[6], 'utf8'));
+const inTurn = (t, when) => Date.parse(when) >= Date.parse(t.startedAt) && Date.parse(when) <= Date.parse(t.endedAt);
+delete process.env.AGENT_COORDINATOR_THREAD_ID;   // the private T3 had none
+setCheck('burn-check.ts', { wake: true, text: 'The reading is not ready yet.' });
+for (const c of recorded.cases) {
+  const { value, submittedAt } = c.turns[0].output;
+  const turns = c.turns.map((t) => ({ startedAt: Date.parse(t.startedAt), endedAt: Date.parse(t.endedAt), said: t.said, ...(inTurn(t, submittedAt) ? { submitted: value } : {}) }));
+  same([turns.map((t) => 'submitted' in t), inTurn(c.turns[0], c.job.start), turns[0].endedAt < Date.parse(c.job.end)], [[false, true], true, true], `${c.case}: the first turn ended while its job ran, and the later one submitted`);
+  same(settleTurns(turns, { returns: true, quiet: recorded.quiet, timeout: recorded.timeout }), { value: c.result }, `${c.case}: the stand-in gives what T3 gave`);
+  if (c.workflow === 'probe') continue;
+  script.turns = () => turns;
+  fs.rmSync(path.join(tmpState, 'agent-ops', 'workflows.jsonl'), { force: true });
+  const run = await runAsync(c.workflow, {});
+  same(Boolean(run.calls[0].opts.thread), c.thread === 'continued', `${c.case}: the thread`);
+  const rows = logRows().filter((r) => r.workflow === c.workflow);
+  same(rows.map((r, i) => Object.fromEntries(Object.keys(c.rows[i] ?? { outcome: 1, detail: 1 }).map((k) => [k, r[k]]))), c.rows, `${c.case}: the rows`);
+  same([run.result, asks.length, sends().length], [c.runResult, c.questions, 0], `${c.case}: the result, no question, nothing sent`);
+}
+console.log(JSON.stringify({ ok: true, cases: recorded.cases.length }));
+});
+"""
+
 
 # S1 (D1): a steward's thread id is saved as soon as the thread exists, even when its first turn fails. One scenario per case, so each case fails alone; `process.argv[6]` names the case.
 STEWARD_FIRST_TURN = r"""
@@ -1408,6 +1434,10 @@ class T3WorkflowsTests(unittest.TestCase):
 
     def test_a_note_that_a_script_still_runs_is_not_the_report_the_later_turn_is(self):
         self.late_result("later-all-clear", "later-finding", "longest-gap")
+
+    def test_the_recorded_run_of_the_real_model_gives_the_later_turns_result_again(self):
+        fixture = REPO / "tests/t3-workflows/fixtures/steward-late-result.json"
+        self.assertEqual(run_harness("steward-recorded", STEWARD_RECORDED, extra=(str(fixture),))["cases"], 4)
 
     def test_the_status_decides_and_a_finding_is_one_message(self):
         self.late_result("status-not-words", "finding-without-words")
