@@ -44,7 +44,7 @@ def read_input(name):
         with open(os.path.expanduser(name), "rb") as handle:
             return handle.read()
     except OSError as exc:
-        raise Refused("%s cannot be read (%s)" % (name, type(exc).__name__))
+        raise Refused("cannot read %s: %s" % (name, exc.strerror or exc))
 
 
 def kind_for(name, wanted):

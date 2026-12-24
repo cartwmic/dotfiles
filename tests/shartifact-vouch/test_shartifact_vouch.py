@@ -362,6 +362,17 @@ class Publisher(Base):
         self.assertEqual(self.run_publish("--title", "Notes", "--sign-off", str(self.doc)).returncode, 2)
         self.assertEqual(len(self.server.posts), 1)
 
+    def test_every_refusal_of_a_missing_page_names_it_and_says_why(self):
+        self.vouch = Path(__file__).resolve().parents[2] / "dot_local/bin/executable_vouch"  # the real one
+        content, why = self.marked(), "cannot read %s: No such file or directory" % self.doc
+        art = self.server.add("Closeout", content)
+        self.doc.unlink()
+        for r, code in ((self.run_publish("--title", "Closeout", "--sign-off", str(self.doc)), 2), (self.run_publish("--check", art), 1),
+                        (self.gate(CREATE, {"title": "Closeout", "kind": "markdown", "content": content}), 2)):
+            self.assertEqual(r.returncode, code)
+            self.assertIn(why, r.stdout + r.stderr)
+        self.assertEqual(self.server.posts, [])
+
     def test_an_unvouched_file_publishes_nothing(self):
         other = self.dir / "unvouched.md"
         other.write_text("# not vouched\n")
