@@ -461,18 +461,31 @@ class Any(T.Black):
     def test_a_gradle_project_gets_the_words_to_type_and_no_guess(self):
         (self.repo / "kgate.toml").unlink()
         self.with_mise('echo "{}"\n')
-        (self.repo / "gradlew").write_text("")
+        (self.repo / "gradlew").write_text("#!/bin/sh\necho DID gradlew $*\n")
+        (self.repo / "gradlew").chmod(0o755)
+        notice = "nothing for the Gradle build here: type --with java@temurin-21, or another version that it needs, and --with gradle too when it has no gradlew"
         done, rec = self.run_job("--", "true")
-        said = self.said(done)
-        self.assertIn("no java, as the one a Gradle build needs is not worked out", said)
+        self.assertIn(notice, self.said(done))
         self.assertFalse(rec.get("languages"), done.stdout)
-        advice = re.search(r"\((--with .*?) fetches that one\)", said)[1]
-        done, rec = self.run_job(*shlex.split(advice), "--", "true")
-        self.assertEqual(rec["languages"], ["java@temurin-21"], done.stdout)
-        self.assertNotIn("not worked out", done.stdout)
-        done, rec = self.run_job("--", "gradle", "test")   # refused, with both that it needs
-        self.assertEqual((done.returncode, rec["ran"]), (69, False), done.stdout)
-        self.assertIn("kgate --with java --with gradle -- gradle test", rec["reason"])
+        done, rec = self.run_job("--with", "java@temurin-21", "--with", "gradle", "--", "true")
+        self.assertEqual(rec["languages"], ["java@temurin-21", "gradle@9.9"], done.stdout)
+        self.assertNotIn(notice, done.stdout)
+
+        for command, words in ((("./gradlew", "test"), "--with java@temurin-21"), (("gradle", "test"), "--with java@temurin-21 --with gradle"), (("--with", "gradle", "--", "gradle", "test"), "--with gradle --with java@temurin-21")):   # refused at once, with what it needs
+            done, rec = self.run_job(*(command if "--" in command else ("--", *command)))
+            self.assertEqual((done.returncode, rec["ran"]), (69, False), done.stdout)
+            self.assertIn(notice, self.said(done))
+            self.assertTrue(rec["reason"].endswith("kgate %s -- %s" % (words, " ".join(command[-2:]))), rec["reason"])
+        done, rec = self.run_job(*shlex.split("--with java@temurin-21 -- ./gradlew test"))
+        self.assertIn("DID gradlew test", done.stdout)
+
+        (self.repo / "pom.xml").write_text("<project/>")   # Maven's Java is not taken for an answer
+        done, rec = self.run_job("--", "./gradlew", "test")
+        self.assertIn(notice, self.said(done))
+        self.assertIn("DID gradlew test", done.stdout)
+        self.assertEqual(rec["languages"], ["java@temurin-21", "maven@3"])
+        done, rec = self.run_job("--", "gradle", "test")
+        self.assertTrue(rec["reason"].endswith("kgate --with gradle -- gradle test"), rec["reason"])
 
     def test_a_command_whose_language_nothing_names_is_refused_with_one_that_fetches_it(self):
         (self.repo / "kgate.toml").unlink()
@@ -692,7 +705,7 @@ class Languages(unittest.TestCase):
                 ({"go__mod": "module x\n\ngo 1.24.0\n"}, [("go", "1.24.0")]), ({"go__mod": "go 1.24\ntoolchain go1.25.1\n"}, [("go", "1.25.1")]), ({"go__mod": "module x\n"}, [("go", "latest")]),
                 ({"pom__xml": "<project/>"}, [("java", "temurin-21"), ("maven", "3")]), ({"pom__xml": "<maven.compiler.release>8</maven.compiler.release>"}, [("java", "temurin-21"), ("maven", "3")]),
                 ({"pom__xml": "<java.version>25</java.version>"}, [("java", "temurin-25"), ("maven", "3")]),
-                ({"build__gradle": ""}, [("java", None)]), ({"settings__gradle__kts": "", "gradlew": ""}, [("java", None)]), ({"build__gradle": "", "pom__xml": ""}, [("java", "temurin-21"), ("maven", "3")]),
+                ({"build__gradle": ""}, [("gradle build", None)]), ({"settings__gradle__kts": "", "gradlew": ""}, [("gradle build", None)]), ({"build__gradle": "", "pom__xml": ""}, [("java", "temurin-21"), ("maven", "3"), ("gradle build", None)]),
                 ({"Gemfile": "source 'x'\n"}, [("ruby", "latest")]), ({"Gemfile": "ruby '3.3.1'\n"}, [("ruby", "3.3.1")]), ({"Gemfile": "ruby '~> 3.2'\n", "__ruby-version": "ruby-3.4.2\n"}, [("ruby", "3.4.2")]),
                 ({"uv__lock": ""}, [("uv", "latest")]), ({"pyproject__toml": "[tool.uv]\n"}, [("uv", "latest")]), ({"pyproject__toml": "[tool.black]\n"}, []), ({"Cargo__toml": ""}, []),
                 ({"package__json": '{"engines": {"node": ">= 22"}}'}, [("node", ">= 22")]), ({"package__json": '{"engines": {"node": ">=22"}}', "__nvmrc": "v20\n"}, [("node", "v20"), ("node", ">=22")]),

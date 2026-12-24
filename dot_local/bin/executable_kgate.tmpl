@@ -786,6 +786,7 @@ def project_text(path, root, sent=None):
         return ""
 
 
+GRADLE_JAVA = "--with java@temurin-21"   # what kgate names for a Gradle build
 GRADLE_FILES = ("build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts", "gradlew")
 
 
@@ -801,8 +802,8 @@ def project_languages(cwd, root, sent=None):
     if here("pom.xml"):
         named = first(r"<(?:maven\.compiler\.(?:release|source|target)|java\.version)>\s*(?:1\.)?(\d+)\s*<", read_text(at("pom.xml")))
         found += [("java", "temurin-%d" % max(21, int(named or 0)), "pom.xml"), ("maven", "3", "pom.xml")]   # Java 21 builds for every version from 8 on
-    elif nearest(cwd, root, *GRADLE_FILES):
-        found.append(("java", None, "Gradle"))   # which Java and which Gradle a build needs is in its code: the first line says what to type
+    if nearest(cwd, root, *GRADLE_FILES):   # also beside a pom.xml, whose Java is Maven's
+        found.append(("gradle build", None, ""))   # which Java and which Gradle a build needs is in its code: the first line says what to type
     if here("Gemfile"):
         named = first(r"^(?:ruby-)?(\d+(?:\.\d+)*)\s*$", read_text(os.path.join(os.path.dirname(at("Gemfile")), ".ruby-version")))
         found.append(("ruby", named or first(r"^\s*ruby +[\"'](\d+(?:\.\d+)*)[\"']", read_text(at("Gemfile"))) or "latest", "Gemfile"))
@@ -2843,10 +2844,10 @@ class Job:
 
     def lacking(self, there):
         """The --with for a command whose language is not on the standard image and not among `there`."""
-        tool = NOT_ON_IMAGE.get(self.o.command[0])   # a path (./bin/bundle) is the project's own program
-        if not tool or tool in there:
-            return []
-        return (["--with", "java"] if tool in ("maven", "gradle") and "java" not in there else []) + ["--with", tool]
+        gradlew = os.path.basename(self.o.command[0]) == "gradlew"
+        tool = None if gradlew else NOT_ON_IMAGE.get(self.o.command[0])   # another path (./bin/bundle) is the project's own program
+        java = [] if "java" in there else GRADLE_JAVA.split() if gradlew or tool == "gradle" else ["--with", "java"] if tool == "maven" else []
+        return java + (["--with", tool] if tool and tool not in there else [])
 
     def without_profile(self):
         """The command to type without a settings file: then with the standard set-up, which has only the languages that a project file names."""
@@ -2891,8 +2892,10 @@ class Job:
         self.languages = ["%s@%s" % (tool, version or "latest") for tool, version in asked] + ["%s@%s" % f[:2] for f in found if f[0] != "node" and f[1]]
         self.fetches = ["%s@%s (--with)" % (t, v or "latest") for t, v in asked]
         for tool, version, name in found:
-            if version is None and tool == "java":
-                text = "no java, as the one a %s build needs is not worked out (--with java@temurin-21 fetches that one)" % name
+            if tool == "gradle build":
+                if "java" in dict(asked):   # somebody knows
+                    continue
+                text = "nothing for the Gradle build here: type %s, or another version that it needs, and --with gradle too when it has no gradlew" % GRADLE_JAVA
             elif version is None:
                 text = "no node, as %s is not understood (--with node@22 fetches that one)" % name
             else:
@@ -2901,7 +2904,7 @@ class Job:
                 self.fetches.append(text)
         lacking = self.lacking({name.partition("@")[0] for name in self.languages}) if standard else []
         if lacking:
-            raise Unavailable("%s is not on the standard image, and no project file here names it. This fetches it: %s" % (self.o.command[0], self.again(*lacking)))
+            raise Unavailable("%s needs what is not on the standard image, and no project file here names it. This fetches it: %s" % (self.o.command[0], self.again(*lacking)))
 
     def github_receipt(self, wt, table):
         """Refuse a suite GitHub CI already ran green on this commit with a clean tree (playbook 83fbe006). Any gh trouble: say so and run."""
