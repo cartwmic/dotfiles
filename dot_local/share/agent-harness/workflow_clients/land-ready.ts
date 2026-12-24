@@ -4,7 +4,7 @@ import * as path from "node:path";
 import * as timers from "node:timers/promises";
 import { answered, reservedQuestion } from "../change/intent.ts";
 import type { overrideTarget } from "../change/override.ts";
-import { askedBefore, fitsKey, fitsQuestion, markKey, markQuestion, openReasons, shownDoubts } from "../change/review.ts";
+import { fitsKey, fitsQuestion, markKey, markQuestion, openReasons, refusedBefore, shownDoubts } from "../change/review.ts";
 import { loadSeatModels } from "../seats/load-seat-models.ts";
 import { landIo, readRecord, sha } from "./land-io.ts";
 import type { Loaded, Pin } from "./land-io.ts";
@@ -56,13 +56,11 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
     for (const [id, mark] of Object.entries(record.marks)) if ((mark.card || override) && mark.mark !== "fixed") {
       await (override ? laterNo(markKey(record, id), override) : approved(mark.card, markQuestion(record, id, mark))).catch(error => reasons.push(id + ": " + error.message));
     }
-    // The owner's answer is about the fault, whatever ID a later round gives it. So one he refused has to be fixed.
-    for (const { id, before } of askedBefore(record)) {
-      const key = markKey(record, before);
-      await (override ? laterNo(key, override) : evidence("answer", key).then(card => {
-        if (card?.choice !== "approve") throw Error("the owner " + (card ? "said no to" : "has not answered about") + " this fault. Fix it");
-        answered(card, card.id, card.key, "approve");
-      })).catch(error => reasons.push(id + " is " + before + " again: " + error.message));
+    // The owner's no is about the fault, whatever ID a later round gives it. So the fault has to be fixed.
+    for (const { id, before, answeredAt } of await refusedBefore(record, key => evidence("answer", key))) {
+      const mark = record.marks[id];
+      if (mark?.mark === "fixed" || mark?.card || (override && Date.parse(answeredAt) < Date.parse(override.answeredAt!))) continue;
+      reasons.push(id + " is " + before + " again, and the owner said no to this fault. Fix it");
     }
     // The lead settles the doubt of one reviewer, and every doubt on personal work.
     const request = item.bar === "shared" && fitsQuestion(record);

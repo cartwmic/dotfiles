@@ -217,21 +217,29 @@ export function markQuestion(record: ReviewRecord, id: string, mark: Pick<Mark, 
     "Approve only if you accept this risk.");
 }
 
-// Every finding that is not fixed and has no owner card, but repeats one that has: the reviewer names its ID or says the same
-// again. A doubt is about the whole change, so under the same approved text a reviewer's next one repeats its last.
-export function askedBefore({ rounds, findings, marks }: ReviewRecord): { id: string; before: string }[] {
+// Every finding that repeats earlier ones with an owner card, newest first: the reviewer names the ID or says the same again.
+// A doubt is about the whole change, so under the same approved text a reviewer's next one repeats its last, unless it said in between that the work fits.
+export function askedBefore({ rounds, findings, marks }: ReviewRecord): { id: string; before: string[] }[] {
+  const fitted = ({ reviewer }: Finding, from: number, to: number) => rounds.slice(from, to).some(round => round.reviewers.some(({ name, fits }) => name === reviewer && fits));
   const repeats = (item: Finding, old: Finding) => item.key === old.id || (item.key === old.key && item.where === old.where && item.breaks === old.breaks) ||
-    (isDoubt(item) && isDoubt(old) && item.reviewer === old.reviewer && rounds[item.round - 1].intent === rounds[old.round - 1].intent);
+    (isDoubt(item) && isDoubt(old) && item.reviewer === old.reviewer && rounds[item.round - 1].intent === rounds[old.round - 1].intent && !fitted(item, old.round, item.round - 1));
   return findings.flatMap((item, i) => {
-    if (marks[item.id]?.mark === "fixed" || marks[item.id]?.card) return [];
-    // Newest first, so the last answer about this fault counts.
     const same = [item];
-    for (const old of findings.slice(0, i).toReversed()) if (same.some(later => repeats(later, old))) {
-      if (marks[old.id]?.card) return { id: item.id, before: old.id };
-      same.push(old);
+    for (const old of findings.slice(0, i).toReversed()) if (same.some(later => repeats(later, old))) same.push(old);
+    const before = same.slice(1).map(({ id }) => id).filter(id => marks[id]?.card);
+    return before.length ? [{ id: item.id, before }] : [];
+  });
+}
+
+// The findings that repeat a fault the owner said no to, by the answer to the newest of them that has one. No answer is not a no.
+export function refusedBefore(record: ReviewRecord, answer: (key: string) => Promise<{ choice: string; answeredAt: string } | null>) {
+  return Promise.all(askedBefore(record).map(async ({ id, before }) => {
+    for (const old of before) {
+      const card = await answer(markKey(record, old));
+      if (card) return card.choice === "approve" ? [] : [{ id, before: old, answeredAt: card.answeredAt }];
     }
     return [];
-  });
+  })).then(found => found.flat());
 }
 
 // The doubts raised under the approved text of the last round. One is open until it is marked fixed, its reviewer says
@@ -282,10 +290,11 @@ export function noted({ serious, already }: Pick<Finding, "serious" | "already">
 
 const OLD_FAULTS = "Faults from before this change. Give each one to somebody to repair:";
 
-// The declined doubts that no reviewer holds any more, or that it said again in a later round. The owner was not asked about them.
+// The declined doubts that their reviewer took back, or said again in a later round.
 function solvedDoubts(record: ReviewRecord): Finding[] {
-  const held = shownDoubts(record);
-  return withMark(record, "declined").filter(item => isDoubt(item) && !record.marks[item.id].card && !held.some(({ id }) => id === item.id));
+  const answers = record.rounds.flatMap(round => round.reviewers);
+  return withMark(record, "declined").filter(item => isDoubt(item) && (answers.findLast(({ name }) => name === item.reviewer)!.fits ||
+    item.id !== record.findings.findLast(other => isDoubt(other) && other.reviewer === item.reviewer)!.id));
 }
 
 // What the Coordinator reads after the merge: every finding that was not fixed, all serious ones first. Of the solved doubts it reads only how many.

@@ -770,7 +770,7 @@ const odd=await land('race',all,'',{change:null}); assert.equal(odd.outcome,'ref
 
     def test_when_main_is_red_no_change_is_blamed(self):
         self.journey(self.PLAIN + r"""
-const f=pr=>'file-'+pr, made=()=>calls().filter(args=>args[1]==='create').map(args=>args[args.indexOf('--title')+1]);
+const made=()=>calls().filter(args=>args[1]==='create').map(args=>args[args.indexOf('--title')+1]);
 delete data[8]; add(8); add(10);
 const all=[7,8,10], start=async()=>{ for(const pr of all) if(data[pr].state==='open') reviewed(pr); plain(); return run(); };
 const stopped=out=>{
@@ -782,12 +782,18 @@ const stopped=out=>{
 // A file that is on main already fails the tests.
 data.base=commit('red-main',base,{broken:'x\n'}); data.breaks=['broken'];
 stopped(await start()); same(made(),['Land #7, #8, #10','Test main alone']);
+// All three stay ready: the look finds them with the reviews they had.
+const looked=command(path.join(bin,'land'),'--look'); for(const pr of all) assert(looked.includes('Ready: #'+pr+' '),looked);
 for(const pr of [8,10]) data[pr].state='closed';
 stopped(await start()); same(made(),['Land #7','Test main alone']);
+// Somebody repairs main while the tests of the batch run. That blames nobody either: the next run tests on the new main.
+const repair=name=>{ git('switch','-q','-c',name,data.base); git('rm','-q','broken'); git('commit','-qm',name); git('push','-q','origin',name); return git('rev-parse','HEAD'); };
+data.repaired=repair('repaired-main');
+const met=await start(); assert.equal(met.outcome,'refused',JSON.stringify(met)); assert.match(met.summary,/^main moved\. Restart land/); assert(!met.trace.some(r=>r.step==='left-out'));
+same(made(),['Land #7']); delete data.repaired;
 // The change that repairs main merges, and the others with it.
 for(const pr of [8,10]) data[pr].state='open';
-git('switch','-q','-c','repair',data.base); git('rm','-q','broken'); git('commit','-qm','repair'); git('push','-q','origin','repair');
-data[10]=pin(git('rev-parse','HEAD'));
+data[10]=pin(repair('repair'));
 const repaired=await start(); assert.equal(repaired.outcome,'merged',JSON.stringify(repaired)); same(repaired.trace.at(-1).prs,all);
 // Main is green: it is tested once, and each change that breaks comes out, as before.
 for(const pr of all) Object.assign(data[pr],{state:'open',merged:false}); data.base=base; add(11); data[10]=data[11]; delete data[11];
@@ -1243,7 +1249,7 @@ const asked=()=>JSON.parse(fs.readFileSync(file('decision')));
 const settle=(kind,...ids)=>{ for(const id of ids) cli('settle','7',id,kind,...(kind==='fixed'?[]:['Line 2 is in.'])); };
 const push=name=>{ git('push','-q','origin','price'); data[7]=pin(git('rev-parse','HEAD')); };
 const change=text=>{ git('switch','-q','price'); fs.writeFileSync(file('price.py'),text); git('commit','-qam',text); push(); };
-const merges=async()=>{ fs.rmSync(file('decision'),{force:true}); const got=await land('',[7],'',{change:null}); assert.equal(got.outcome,'merged',JSON.stringify(got)); };
+const merges=async()=>{ fs.rmSync(file('decision'),{force:true}); const got=await land('',[7],'',{change:null}); assert.equal(got.outcome,'merged',JSON.stringify(got)); return got; };
 const unfit=why=>({fits:false,fitsReason:why});
 const told=(run,seat)=>/Last time you said it does not fit.*/.exec(run.agents.find(c=>c.name==='review-'+seat.name).brief)?.[0];
 says=name=>unfit(name===first.name?'It drops line 2.':'It adds a page.');
@@ -1292,7 +1298,9 @@ settle('declined','5-'+second.name+'-fits');
 says=()=>({});
 change("print('a     b')\n");
 assert.equal(told(await review(),second),no);
-await merges(); assert(!fs.existsSync(file('decision')));
+const last=await merges(); assert(!fs.existsSync(file('decision')));
+// Both took their doubts back: Main hears nothing, and the Coordinator only how many the lead had declined.
+same(last.sends.map(s=>s.thread),['coord-thread']); assert.match(last.sends[0].body,/pull\/7\.\n#7: 3 solved doubts about the fit left out\. Read with: change settle 7$/);
 """)
 
     def test_what_closes_a_doubt_without_the_question(self):
@@ -1535,22 +1543,26 @@ const asked=ask();
 cli('settle','7',id,'fixed'); fix('try-1',"print('a  b')\n");
 says=()=>({findings:[note({key:id,breaks:'It still charges twice.',serious:true})]});
 await review(); cli('settle','7',later,'declined','price.py:1 charges once.');
-const refused=async(as,said)=>{ const out=await tried(); assert.equal(out.outcome,'refused',JSON.stringify(out)); assert(out.summary.includes(as+': the owner '+said+' this fault. Fix it'),out.summary); assert(!fs.existsSync(file('decision')),'he is not asked again'); };
-await refused(later+' is '+id+' again','has not answered about');
-decision('risk',asked,'reject','no'); await refused(later+' is '+id+' again','said no to');
+const refused=async as=>{ const out=await tried(); assert.equal(out.outcome,'refused',JSON.stringify(out)); assert(out.summary.includes(as+', and the owner said no to this fault. Fix it'),out.summary); assert(!fs.existsSync(file('decision')),'he is not asked again'); };
+// Without an answer it merges as before: only a no holds.
+assert.equal((await tried()).outcome,'merged'); Object.assign(data[7],{state:'open',merged:false});
+decision('risk',asked,'reject','no'); await refused(later+' is '+id+' again');
+// The lead cannot ask him again under the new number, whatever mark it has.
+for(const kind of ['declined','follow-up']) assert.throws(()=>cli('settle','7',later,kind,'It is rare.','--owner'),new RegExp(later+' is '+id+' again, and the owner said no to this fault\\. Fix it'));
+assert(!fs.existsSync(file('decision')));
 // A third number, and one that nobody has to mark because the fault is older than the change.
 cli('settle','7',later,'fixed'); fix('try-2',"print('a   b')\n");
 says=()=>({findings:[note({key:later,breaks:'It charges twice at night.',serious:true,already:true})]});
 // The third round no longer rechecks the first number, but it still hears of the no.
 const {brief}=(await review()).agents[0], no=brief.slice(brief.indexOf('The owner said no to leaving these faults in.'),brief.indexOf('This change was reviewed before.'));
 assert.equal(no.split('\n')[1],id+': price.py:1 '+why); assert(no.includes('give its ID as the key')); same(no.trim().split('\n').length,2);
-await refused(last+' is '+id+' again','said no to');
+await refused(last+' is '+id+' again');
 // A real repair ends it, and so does his yes.
 cli('settle','7',last,'fixed'); fix('try-3',"print('a    b')\n"); says=()=>({}); await review();
 assert.equal((await tried()).outcome,'merged');
 Object.assign(data[7],{state:'open',merged:false});
 fix('try-4',"print('a     b')\n"); says=()=>({findings:[note({key:id,breaks:'It charges twice again.',serious:true})]}); await review(); cli('settle','7','5-'+first.name+'-1','declined','It is meant to.');
-await refused('5-'+first.name+'-1 is '+id+' again','said no to');
+await refused('5-'+first.name+'-1 is '+id+' again');
 forget(); decision('risk',asked,'approve','yes'); assert.equal((await tried()).outcome,'merged');
 """)
 
@@ -2069,7 +2081,7 @@ assert.match(retry.sends[0].body,/by the owner's override\.$/); assert.equal(ret
 
     def test_a_run_that_ends_right_after_its_merge_says_so_once(self):
         self.journey(r"""
-const half=/ended: (cancelled|failed|refused)\.\nSummary: .*Merged, but the last steps did not all run\. Check the Plane item\. Tell the Coordinator .*, and Main /;
+const half=/ended: (cancelled|failed|refused)\.\nSummary: .*Merged, but the last steps did not all run\. Check the Plane item\. Tell the Coordinator .*, and Main .*, except a doubt that its reviewer took back\. /;
 const end=async(run,how='cancelled')=>{ t3Runs({[run.id]:ended}); await endOfRun('land',run.payload,how,run.id); };
 const fresh=()=>fs.rmSync(t3SendLog,{force:true});
 for(const at of ['serious-declined','plane-AGENT-467','tell-coordinator']) for(const how of ['cancelled','failed']){
@@ -2919,13 +2931,25 @@ both(two,[left,real,held,count(2)],[left,real,held]);
 // All are solved: Main gets nothing, and the Coordinator the number.
 const doubts=marks(round(empty,'a',[],no(a,'It drops line 2.'),no(b,'It adds a page.')),'declined','','1-astra-fits','1-nova-fits');
 both(round(doubts,'b',[],done(a),done(b)),[count(2)],[]);
-// One left for later, and one the owner had a card for, stay.
+// One left for later stays. A card of its own changes nothing: taken back is solved, and still held is not.
 const asked=marks(marks(round(empty,'a',[],no(a,'It drops line 2.'),no(b,'It adds a page.')),'follow-up','card','1-astra-fits'),'declined','card','1-nova-fits');
-both(round(asked,'b',[],done(a),done(b)),[left,'#7 (serious): It adds a page. (because)','Findings for a follow-up:','#7 (serious): It drops line 2. (because)'],[left,'#7 (serious): It adds a page. (because)']);
+both(round(asked,'b',[],done(a),done(b)),['Findings for a follow-up:','#7 (serious): It drops line 2. (because)',count(1)],[]);
+const kept=marks(round(doubts,'b',[],no(a,'It still drops line 2.'),done(b)),'declined','card','2-astra-fits');
+both(kept,[left,held,count(2)],[left,held]);
 // A doubt repeats the last one of the same reviewer, so the answer to that one's card counts for it.
 const again=round(marks(doubts,'fixed','','1-nova-fits'),'b',[],no(a,'Line 2 is still not there.'),no(b,'It adds two pages.'));
 const card=marks(again,'declined','card','1-astra-fits');
-same(R.askedBefore(card),[{id:'2-astra-fits',before:'1-astra-fits'}]); same(R.askedBefore(again),[]);
+same(R.askedBefore(card),[{id:'2-astra-fits',before:['1-astra-fits']}]); same(R.askedBefore(again),[]);
+// Once the reviewer said that the work fits, its next doubt is a new one.
+const fitted=round(marks(doubts,'declined','card','1-astra-fits'),'b',[],done(a),done(b));
+same(R.askedBefore(round(fitted,'c',[],no(a,'It adds a report.'),done(b))),[]);
+// The newest answer counts, and a card without one does not hide the no before it.
+const twice=marks(card,'declined','card','2-astra-fits'), third=round(twice,'c',[],no(a,'Line 2 is missing.'),done(b));
+const answers=said=>key=>Promise.resolve(said[key.split('-').slice(3,4)[0]]??null);
+const refusals=async said=>(await R.refusedBefore(third,answers(said))).map(({id,before})=>id+' '+before);
+same(await refusals({1:{choice:'reject'}}),['2-astra-fits 1-astra-fits','3-astra-fits 1-astra-fits']);
+same(await refusals({1:{choice:'reject'},2:{choice:'approve'}}),['2-astra-fits 1-astra-fits']);
+same(await refusals({}),[]);
 """)
 
     def test_what_a_reviewer_is_told(self):

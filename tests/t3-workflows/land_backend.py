@@ -209,6 +209,9 @@ if args[0] == "api":
             # "breaks" is a file that fails the tests in a combined commit, and "checks" says what a head's own tests gave.
             combined = "9" in data and data["9"]["head"]["sha"] == head
             broken = combined and data.get("breaks") and git("ls-tree", "--name-only", head, *data["breaks"])
+            if broken and "repaired" in data:  # Another change repairs main while these tests run.
+                data["base"] = data.pop("repaired")
+                save()
             own = data.get("checks", {}).get(head)
             delayed = data["fault"] in ("delayed", "unprotected-registering")
             if delayed and reads == 0:
