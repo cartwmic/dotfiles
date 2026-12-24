@@ -169,14 +169,15 @@ def read_tsv(path):
 
 # T3 itself starts a run when a helper or a background job has finished: the run's first message is T3's notice. An answer in such a run goes with the owner's message in the run
 # that started the helper, which the notice names (`parentRunId`); that run may itself have begun with a notice, so the way back is walked. A helper that an agent's run started
-# leads to no owner's message, and its answer is not read. A notice that names no run goes with the owner's last message in the thread before it.
+# leads to no owner's message, and its answer is not read. A notice that names no run counts only when the owner wrote the last message in the thread before it.
+# The owner can ask twice on that way back, and nothing says to which question the answer belongs. It is read with each, so in two windows when a window ends between them.
 STARTED_BY_SQL = """WITH RECURSIVE back(run_id) AS (SELECT m.run_id UNION SELECT json_extract(n.payload_json,'$.delegatedCompletion.parentRunId') FROM back JOIN orchestration_v2_projection_messages n
   ON n.message_id = (SELECT f.message_id FROM orchestration_v2_projection_messages f WHERE f.run_id = back.run_id AND f.role = 'user' ORDER BY f.created_at, f.message_id LIMIT 1)) SELECT run_id FROM back"""
-UNNAMED_SQL = """SELECT (SELECT b.message_id FROM orchestration_v2_projection_messages b WHERE b.thread_id = m.thread_id AND b.created_at >= :start AND b.created_at <= n.created_at AND %s
+UNNAMED_SQL = """SELECT (SELECT b.message_id FROM orchestration_v2_projection_messages b WHERE b.thread_id = m.thread_id AND b.created_at >= :start AND b.created_at <= n.created_at AND b.role = 'user' AND %s
     ORDER BY b.created_at DESC, b.message_id DESC LIMIT 1)
   FROM orchestration_v2_projection_messages n WHERE n.run_id IN (%s) AND n.role = 'user' AND json_type(n.payload_json,'$.notification') IS NOT NULL
-    AND n.message_id = (SELECT f.message_id FROM orchestration_v2_projection_messages f WHERE f.run_id = n.run_id AND f.role = 'user' ORDER BY f.created_at, f.message_id LIMIT 1)""" % (OWNER.format(a="b"), STARTED_BY_SQL)
-MESSAGES_SQL = MESSAGES_SQL.replace("o.run_id = m.run_id", f"(o.run_id IN ({STARTED_BY_SQL}) OR o.message_id IN ({UNNAMED_SQL}))")
+    AND n.message_id = (SELECT f.message_id FROM orchestration_v2_projection_messages f WHERE f.run_id = n.run_id AND f.role = 'user' ORDER BY f.created_at, f.message_id LIMIT 1)""" % (REAL.format(a="b"), STARTED_BY_SQL)
+MESSAGES_SQL = MESSAGES_SQL.replace("o.run_id = m.run_id", f"(o.run_id IN ({STARTED_BY_SQL}) OR o.message_id IN ({UNNAMED_SQL}))").replace("o.created_at <= m.created_at", "o.created_at <= m.created_at AND (o.run_id = m.run_id OR o.created_at < :end)")
 #{{ end }}
 
 def open_store(t3_home):
