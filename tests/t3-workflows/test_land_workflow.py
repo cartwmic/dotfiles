@@ -564,7 +564,7 @@ const originalBody=data[7].body;
 data[7].body=originalBody.replace(record.plane,'');
 await reject('',/one Plane line\. pr-open --edit adds it from the request/);
 data[7].body=originalBody;
-await reject('red',/ci-ok/,[7,8]);
+await reject('red',/^Main is red: /,[7,8]);
 assert.equal(git('ls-remote','origin','refs/heads/land/*'),'');
 assert(!calls().some(a=>a.includes('context=land/reviewed')));
 """)
@@ -644,7 +644,7 @@ await reject('',/owner's comments.*#7 .*Resolve any thread/);
 
     def test_combined_tree(self):
         self.journey(r"""
-await reject('red',/ci-ok/,[7,8]);
+await reject('red',/^Main is red: /,[7,8]);
 await reject('race',/Fix-forward/);
 assert.match(JSON.parse(fs.readFileSync(file('decision'))).key,/^land-fix-/);
 const failed=await reject('race',/Fix forward/,[7,8]);
