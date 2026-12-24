@@ -1815,8 +1815,11 @@ def own_repository(wt):
 
 def belongs_to(path, wt):
     """Is the file in a checkout of the repository of `wt` (any of its worktrees), or in its shared git folder? A link counts for where it is and for where it leads."""
-    places = [os.fsdecode(r[9:]) for r in git(wt, "worktree", "list", "--porcelain").split(b"\n") if r.startswith(b"worktree ")]
-    places.append(os.fsdecode(git(wt, "rev-parse", "--path-format=absolute", "--git-common-dir")).rstrip("\n"))
+    common = os.fsdecode(git(wt, "rev-parse", "--path-format=absolute", "--git-common-dir")).rstrip("\n")
+    places = [wt, common] + [os.fsdecode(r[9:]) for r in git(wt, "worktree", "list", "--porcelain").split(b"\n") if r.startswith(b"worktree ")]
+    # for a submodule, or a git folder kept elsewhere, the list names the git folder; the checkout is in its settings
+    main = subprocess.run(["git", "config", "--file", os.path.join(common, "config"), "core.worktree"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
+    places += [os.path.join(common, os.fsdecode(main).rstrip("\n"))] if main else []
     folders = [os.path.realpath(os.path.dirname(os.path.abspath(p))) + "/" for p in (path, os.path.realpath(path))]
     return any(f.startswith(os.path.realpath(place) + "/") for f in folders for place in places)
 
@@ -1853,8 +1856,11 @@ def git_folder(wt, common):
     staged = [r.split()[1] for r in git(wt, "ls-files", "-s", "-z").split(b"\0") if r and not r.startswith(b"160000 ")]
     head = os.fsencode(("ref: " + branch if branch else tip) + "\n")
     made = {"config": shipped_config(common), "HEAD": head, "packed-refs": refs, os.path.join(os.path.relpath(gitdir, common), "HEAD"): head}
+    want = b"\n".join([r.split()[0] for r in refs.splitlines()] + staged + ([tip.encode()] if tip else [])) + b"\n"
+    # a partial clone lists files it never downloaded; the job's git downloads what it needs, as here
+    there = subprocess.run(["git", "-C", wt, "cat-file", "--batch-check=%(objectname)"], input=want, env={**os.environ, "GIT_NO_LAZY_FETCH": "1"}, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
+    want = b"".join(r + b"\n" for r in there.splitlines() if not r.endswith(b" missing"))
     with tempfile.TemporaryDirectory(prefix="kgate-git-") as tmp:
-        want = b"\n".join([r.split()[0] for r in refs.splitlines()] + staged + ([tip.encode()] if tip else [])) + b"\n"
         # git writes a pack in the object folder first and moves it: with the temp folder as that one, nothing is written in the clone, which may be on another disk
         env = {**os.environ, "GIT_OBJECT_DIRECTORY": tmp, "GIT_ALTERNATE_OBJECT_DIRECTORIES": os.path.join(common, "objects")}
         done = subprocess.run(["git", "-C", wt, "pack-objects", "--revs", "--missing=allow-any", "--delta-base-offset", "-q", os.path.join(tmp, "pack")], input=want, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)

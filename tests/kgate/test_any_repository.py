@@ -254,6 +254,34 @@ class Any(T.Black):
             self.assertEqual((done.returncode, rec["ran"], self.made()), (69, False, []), typed)
             self.assertRegex(rec["reason"], r"is not read, also not with --profile.* kgate -- make check\. ")
 
+    def test_a_submodule_and_a_git_folder_kept_elsewhere_do_not_name_their_settings_either(self):
+        self.repo, original = self.tmp / "elsewhere", self.repo
+        T.git(self.tmp, "clone", "-q", "--separate-git-dir", str(self.tmp / "kept.git"), str(original), str(self.repo))
+        outer = self.tmp / "outer"
+        T.git(self.tmp, "init", "-q", str(outer))
+        T.git(outer, "-c", "protocol.file.allow=always", "submodule", "--quiet", "add", str(original), "inner")
+        T.git(outer / "inner", "worktree", "add", "-q", str(self.tmp / "inner-linked"))
+        for repo, typed in ((self.repo, "kgate.toml"), (outer / "inner", "kgate.toml"), (self.tmp / "inner-linked", str(outer / "inner/kgate.toml"))):
+            self.repo = repo
+            done, rec = self.run_job("--profile", typed, "--", "true")
+            self.assertEqual((done.returncode, self.made()), (69, []), repo)
+            self.assertIn("is not read, also not with --profile", rec["reason"])
+
+    def test_a_partial_and_sparse_clone_runs(self):
+        (self.repo / "docs").mkdir()
+        (self.repo / "docs/big.txt").write_text("never downloaded")
+        T.git(self.repo, "add", "docs", "tracked.txt")
+        T.git(self.repo, "commit", "-q", "-m", "docs")
+        blob = T.gitout(self.repo, "rev-parse", "HEAD:docs/big.txt")
+        T.git(self.repo, "config", "uploadpack.allowFilter", "true")
+        T.git(self.tmp, "clone", "-q", "--filter=blob:none", "--sparse", self.repo.as_uri(), "partial")
+        self.repo = self.tmp / "partial"
+        missing = lambda repo: blob not in T.gitout(repo, "cat-file", "--batch-all-objects", "--batch-check=%(objectname)").split()
+        self.assertTrue(missing(self.repo), "the clone is a partial one")
+        sent = self.sent()
+        self.assertEqual((missing(self.repo), missing(sent)), (True, True), "nothing was downloaded for it")
+        self.assertEqual((T.gitout(sent, "log", "--format=%s"), T.gitout(sent, "status", "--short")), ("docs\ninit", ""))
+
     def test_another_cluster_is_refused_before_anything_asks_for_it(self):
         outside = self.tmp / "outside.toml"
         outside.write_text('image = "%s"\ncluster = "elsewhere"\n' % T.DIGEST)
