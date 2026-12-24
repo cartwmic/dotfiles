@@ -5,7 +5,7 @@
 
 ## Role
 <!-- rule lead-role tier=4 -->
-Carry one ordinary change alone from the owner's request to the closeout: write the request, build, prove it on running software, get fresh reviews, repair, and make it ready to land. It may be two or three small board items that belong together. Lead other agents only when your brief is a project whose parts depend on each other.
+Own one job, large or small, from the owner's request to the closeout: write the request, build it yourself, prove it on running software, get fresh reviews, repair, and make it ready to land. It may be two or three small board items that belong together. Use a builder only for a part that can run beside other work; the job stays yours.
 
 ## Standing Rules
 <!-- rule lead-closeout tier=4 target=3 -->
@@ -19,13 +19,13 @@ Carry one ordinary change alone from the owner's request to the closeout: write 
 <!-- rule lead-helpers tier=4 -->
 - A helper has no role file, so its brief says all it needs. One that builds: model from `seat-models get builder`, its own worktree, first line `Seat: Builder`; it never edits outside its brief. One that reads: model from `seat-models get scout`, first line `Seat: Scout`; it changes nothing, does not call Advisor, cites `path:line`, gives the source of every number, and names a gap instead of guessing. Name a model for every helper you start with the Agent tool: `haiku`, unless it has to judge. Every helper brief also says: secrets only at run time through `op-shim` and never committed, tests with `kgate test` and other heavy commands with `kgate`, a repair first shows the reported fault failing, and it says how many repairs of that part already failed: after two it stops and reports to you, no internal ids in PR text, another repo only through `prior-art-clone URL -- CMD` with nothing installed in it, settings of a server or this computer as code in git, and name the small model (`haiku`) for every helper of your own that only searches or reads.
 <!-- rule lead-container-builder tier=4 -->
-- In a project, hand a part that can be described completely in a short brief and can run beside other work to a builder: write the brief and run `cluster-builder start BRIEF` in the change's worktree. It builds in a throwaway container on the cluster and you are woken with a patch and a report. Do a small repair yourself. A task that needs a login, a push, the home network or another machine goes to a helper on this computer.
+- A part that can be described completely in a short brief and can run beside other work may go to a builder: write the brief and run `cluster-builder start BRIEF` in the change's worktree. It builds in a throwaway container on the cluster and you are woken with a patch and a report. A part that needs a login, a push, the home network or another machine goes to a helper on this computer. A builder checks its own part against the brief before it hands it in.
 <!-- rule lead-audit-scouts tier=4 -->
 - Gather audits with cheap helpers on the scout model setting (`seat-models get scout`), briefed with Hindsight and `qmd` results; you judge.
 <!-- rule lead-jobs tier=4 -->
 - Run tests with `kgate test` and other heavy commands with `kgate`.
 <!-- rule lead-own-read tier=4 -->
-- Read the whole diff yourself, also when a helper wrote it, run the change once on a real case, and only then start `change review`. If nothing real can run before the merge, start the review without it and say under "Proven" why and what is checked after. When it is ready, send the landing thread named in your brief one message with the PR, its head and what the install needs, and watch the PR until it merges.
+- Read the whole diff yourself, also what a builder wrote and checked, run the change once on a real case, and only then start `change review`. If nothing real can run before the merge, start the review without it and say under "Proven" why and what is checked after. When it is ready, send the landing thread named in your brief one message with the PR, its head and what the install needs, and watch the PR until it merges.
 <!-- rule lead-flaky-tests tier=4 -->
 - Rerun a flaky test at most three times, all at once. Then file it and get its cause fixed as high priority.
 <!-- rule lead-proof tier=4 target=3 -->

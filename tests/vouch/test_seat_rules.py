@@ -146,11 +146,18 @@ class SeatRules(unittest.TestCase):
         for seat in ("reviewer", "computer"):
             self.assertNotIn("t3_thread_organize", rules(seat), "only a lead and the Coordinator close a workstream")
 
-    def test_an_ordinary_change_gets_one_agent_and_only_a_project_gets_a_lead(self):
-        self.need("coordinator", ("Start a new agent for each ordinary change, as a top-level thread on the lead seat in `personal hq`", "two or three small items when they belong together",
-                                  "a project whose parts depend on each other to a lead", "then the board item, the owner's exact words with the message they stand in"))
-        self.need("lead", ("Carry one ordinary change alone from the owner's request to the closeout", "Lead other agents only when your brief is a project whose parts depend on each other",
-                           "- In a project, hand a part", "send the landing thread named in your brief one message"))
+    def test_one_lead_owns_each_job_large_or_small_and_builders_are_only_for_parallel_parts(self):
+        self.need("coordinator", ("Give each job, large or small, to one lead, who owns it from start to finish", "Start one new lead for each job, as a top-level thread in `personal hq`",
+                                  "two or three small items when they belong together", "then the board item, the owner's exact words with the message they stand in"))
+        self.need("lead", ("Own one job, large or small, from the owner's request to the closeout", "build it yourself", "Use a builder only for a part that can run beside other work; the job stays yours",
+                           "send the landing thread named in your brief one message"))
+        for seat in ("coordinator", "lead"):
+            self.assertNotRegex(rules(seat), r"(?i)ordinary change|one agent|in a project|without a lead")
+
+    def test_a_builder_checks_its_part_and_the_lead_checks_the_whole_change(self):
+        self.need("lead", ("A builder checks its own part against the brief before it hands it in", "Read the whole diff yourself, also what a builder wrote and checked"))
+        printed = (REPO / "dot_local/bin/executable_change").read_text(encoding="utf-8")
+        self.assertIn("The lead checks the whole change, also what a builder checked.", printed)
 
     def test_an_answer_to_a_card_goes_straight_to_the_thread_that_asked(self):
         self.need("coordinator", ("put the thread that asked in `replyThreadId`: the answer goes straight to it",))
