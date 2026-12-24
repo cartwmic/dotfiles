@@ -348,9 +348,9 @@ class Any(T.Black):
         self.assertIn('kgate --profile FILE -- CMD, where FILE is outside the repository and has the line files_in_memory = "12288Mi"', full)
         self.assertIn("kgate --mem-limit SIZE -- CMD with more than the standard 6Gi", killed)
 
-    def with_mise(self, script, install="exit 0"):
+    def with_mise(self, script, install="exit 0", listed=""):
         """A stand-in for the mise that a job downloads: `script` is what `mise env` does once `mise install` was asked for the same. Before that, `mise env` complains and ends with 0, as the real one can."""
-        script = '#!/bin/sh\nasked=%s\ncase $1 in install) shift; echo "$*" > $asked; %s;; where) case $2 in *@1.23) echo /installs/go/1.23.12;; *@latest) echo /installs/x/9.9;; *) echo "/installs/x/${2#*@}";; esac; exit 0;; esac\n[ "$(cat $asked 2>&1)" = "${*#env --json }" ] || { echo "mise ERROR $* not installed" >&2; echo "{}"; exit 0; }\n%s' % (self.tmp / "asked", install, script)
+        script = '#!/bin/sh\nasked=%s all=$*\ncase $1 in install) shift; echo "$*" > $asked; %s;; where) case $2 in *@1.23) echo /installs/go/1.23.12;; *@latest) echo /installs/x/9.9;; *) echo "/installs/x/${2#*@}";; esac; exit 0;; ls-remote) echo %s; exit 0;; esac\n[ "$(cat $asked 2>&1)" = "${all#env --json }" ] || { echo "mise ERROR $* not installed" >&2; echo "{}"; exit 0; }\n%s' % (self.tmp / "asked", install, listed, script)
         archive = self.tmp / "mise.tar.gz"
         with tarfile.open(archive, "w:gz") as tar:
             info = tarfile.TarInfo("mise/bin/mise")
@@ -408,14 +408,45 @@ class Any(T.Black):
     def test_a_link_in_strange_code_shows_nothing_of_this_computer(self):
         (self.repo / "kgate.toml").unlink()
         (self.tmp / "private").write_text("22 letters\n")
-        for name in (".nvmrc", ".node-version"):
-            (self.repo / name).symlink_to(self.tmp / "private")
-        done, rec = self.run_job("--", "true")
-        self.assertEqual((done.returncode, rec.get("languages")), (0, None), done.stdout)
-        self.assertNotIn("letters", done.stdout)
-        (self.repo / ".nvmrc").unlink()
+        (self.repo / "ignored").write_text("22 letters\n")
+        (self.repo / ".gitignore").write_text("ignored\n")
+        for target in (self.tmp / "private", "ignored"):
+            (self.repo / ".nvmrc").symlink_to(target)
+            done, rec = self.run_job("--", "true")
+            self.assertEqual((done.returncode, rec.get("languages")), (0, None), done.stdout)
+            self.assertIn("fetches no node, as .nvmrc is not understood (--with node@22 fetches that one)", self.said(done))
+            self.assertNotIn("letters", done.stdout)
+            (self.repo / ".nvmrc").unlink()
         (self.repo / ".nvmrc").write_text("22 is; not a version\n")
-        self.assertNotIn("fetches", self.run_job("--", "true")[0].stdout)
+        self.assertIn("fetches no node", self.said(self.run_job("--", "true")[0]))
+
+    def test_gradle_finds_the_second_java_where_it_looks(self):
+        (self.repo / "kgate.toml").unlink()
+        self.with_mise('echo "{}"\n')
+        folder = self.tmp / "jvm"
+        for javas, want in ((("java@21",), []), (("java@21", "java@17"), ["kgate-17", "kgate-21"])):
+            self.run_job(*(word for java in javas for word in ("--with", java)), "--", "true", env={"KGATE_JVM_DIR": str(folder)})
+            self.assertEqual(sorted(os.listdir(folder)) if folder.exists() else [], want)
+        self.assertEqual(os.readlink(folder / "kgate-17"), "/installs/x/17")
+
+    @unittest.skipUnless(shutil.which("npm"), "npm's semver reads the versions")
+    def test_the_images_node_stays_only_when_the_project_allows_it(self):
+        (self.repo / "kgate.toml").unlink()
+        have = subprocess.run(["node", "-p", "process.versions.node"], stdout=subprocess.PIPE, text=True).stdout.strip()
+        major = int(have.split(".")[0])
+        self.with_mise('echo "{\\"FETCHED\\": \\"$3\\"}"\n', listed="16.0.0 18.1.0 18.20.8 22.3.0 22.4.9 22.5.0 22.24.0 99.0.1")
+        for wish, want in ((">=16", None), (have, None), (">=22 <22.5", "22.4.9"), ("16 - 18", "18.20.8"), ("^18.12 || ^16", "18.20.8"), (">22.0.0 <22.4 || 18.1.0", "22.3.0"), (">%d" % major, "99.0.1"), ("v18.1.0", "18.1.0")):
+            (self.repo / "package.json").write_text(json.dumps({"engines": {"node": wish}}))
+            done, rec = self.run_job("--", "sh", "-c", "echo got $FETCHED")
+            self.assertIn("\ngot%s\n" % (" node@" + want if want else ""), done.stdout, wish)
+            self.assertEqual(rec["languages"], ["node@" + want] if want else [], wish)
+        (self.repo / "package.json").unlink()
+        (self.repo / ".nvmrc").write_text("lts/jod\n")
+        done, _ = self.run_job("--", "true")
+        self.assertIn("]: node: lts/jod is not understood, so the image's runs. This fetches another: --with node@22\n", done.stdout)
+        (self.repo / ".nvmrc").write_text("77\n")
+        done, rec = self.run_job("--", "true")
+        self.assertRegex(rec["reason"], "could not be fetched: .no version of node fits 77.* With the newest version: kgate --with node -- true$")
 
     def test_a_command_whose_language_nothing_names_is_refused_with_one_that_fetches_it(self):
         (self.repo / "kgate.toml").unlink()
@@ -471,6 +502,21 @@ class Any(T.Black):
             self.assertEqual(K.test_plan(again[2:])[0], str(project))
             os.chdir(here)
 
+        # a folder with tests in three languages: each command it names runs its part
+        for name in ("test_y.py", "Cargo.toml", "pkg/lib.rs"):
+            (root / "sub-go" / name).write_text("")
+        (tools / "python3").write_text('#!/bin/sh\n[ "$2" != unittest ] || exec echo "DID $*"\nexec %s "$@"\n' % sys.executable)
+        (tools / "python3").chmod(0o755)
+        os.chdir(root)
+        with self.assertRaises(K.Refused) as got:
+            K.test_plan(["sub-go"])
+        os.chdir(here)
+        each = re.findall("`(.*?)`", str(got.exception))
+        self.assertEqual(len(each), 3, each)
+        for command, want in zip(each, ("DID -m unittest discover -s sub-go", "DID go test ./... in sub-go\n", "DID cargo test in sub-go\n")):
+            self.assertIn(want, typed(command, root)[0])
+        (tools / "python3").unlink()
+
         # a refusal by the client: what was typed, and what the command it names has to do
         outside = self.tmp / "outside.toml"
         (root / "kgate.toml").write_text('image = "%s"\n' % T.DIGEST)
@@ -487,6 +533,10 @@ class Any(T.Black):
 
         done, rec = self.run_job("--profile", "kgate.toml", "--with", "go", "--cpu", "2", "--", "go", "version")   # what was typed stays
         self.assertIn(" runs: kgate --cpu 2 --with go -- go version. For ", rec["reason"])
+        done, rec = self.run_job("--profile", "kgate.toml", "--wait", "60", "--sched-wait", "30", "--", "go", "version")   # and what the command needs comes with it
+        self.assertIn(" runs: kgate --wait 60 --sched-wait 30 --with go -- go version. For ", rec["reason"])
+        out, _ = typed(re.search("runs: (kgate .*?)\\. For ", rec["reason"])[1], root)
+        self.assertIn("DID go version", out)
 
         # too little space or memory: the job then has more of it
         full, killed = (K.files_trouble("6Gi", "12544Mi", full=f, killed=not f, settings=None) for f in (True, False))
@@ -602,11 +652,16 @@ class Test(unittest.TestCase):
                 self.assertIn("run-and-wake -- kgate -- CMD", self.told(typed))
         os.chdir(self.repo)
         self.assertEqual(K.test_plan(["p-go.mod"])[1], ["go", "test", "./..."])
+        (self.repo / "g/app").mkdir(parents=True)
+        for name in ("settings.gradle.kts", "app/build.gradle.kts", "app/X.kt"):
+            (self.repo / "g" / name).write_text("")
+        self.assertEqual(K.test_plan(["g"])[:2], (str(self.repo / "g"), ["gradle", "test"]))
+        self.assertRegex(self.told("."), "more than one project: .*Go: `cd p-go.mod && .*Rust: `cd p-Cargo.toml && .*Java: .*Ruby: ")   # each project below
         (self.repo / "p-Gemfile/spec").mkdir()
         self.assertEqual(K.test_plan(["p-Gemfile"])[1][-1], "bundle install && bundle exec rspec")
 
     def test_a_go_or_rust_run_without_a_test_is_said(self):
-        for text, none in (("?   \tx/a\t[no test files]\n", True), ("?   \tx/a\t[no test files]\nok  \tx/b\t0.9s\n", False), ("FAIL\tx/b\t0.9s\n", False), ("running 0 tests\n\nrunning 0 tests\n", True), ("running 0 tests\nrunning 1 test\n", False)):
+        for text, none in (("?   \tx/a\t[no test files]\n", True), ("?   \tx/a\t[no test files]\nok  \tx/b\t0.9s\n", False), ("FAIL\tx/b\t0.9s\n", False), ("running 0 tests\n\nrunning 0 tests\n", True), ("running 0 tests\nrunning 1 test\n", False), ("test a::b ... ok\ntest result: ok. 2000 passed\n\nrunning 0 tests\n", False)):
             self.assertEqual("NO TEST RAN" in K.test_line("on the cluster", 0, text), none, text)
 
 
@@ -629,10 +684,11 @@ class Languages(unittest.TestCase):
                 ({"pom__xml": "<project/>"}, [("java", "temurin-21"), ("maven", "3")]), ({"pom__xml": "<maven.compiler.release>8</maven.compiler.release>"}, [("java", "temurin-21"), ("maven", "3")]),
                 ({"pom__xml": "<java.version>25</java.version>"}, [("java", "temurin-25"), ("maven", "3")]),
                 ({"build__gradle": ""}, [("java", "temurin-21"), ("gradle", "latest")]), ({"settings__gradle__kts": "", "gradlew": ""}, [("java", "temurin-21")]), ({"build__gradle": "", "pom__xml": ""}, [("java", "temurin-21"), ("maven", "3")]),
-                ({"build__gradle__kts": "java { toolchain { languageVersion = JavaLanguageVersion.of(17) } }", "gradlew": ""}, [("java", "temurin-17")]), ({"build__gradle__kts": "kotlin { jvmToolchain(8) }", "gradlew": ""}, [("java", "temurin-21")]),
+                ({"build__gradle__kts": "java { toolchain { languageVersion = JavaLanguageVersion.of(17) } }", "gradlew": ""}, [("java", "temurin-17")]), ({"build__gradle__kts": "kotlin { jvmToolchain(8) }", "gradlew": ""}, [("java", "temurin-21"), ("java", "temurin-8")]),
                 ({"Gemfile": "source 'x'\n"}, [("ruby", "latest")]), ({"Gemfile": "ruby '3.3.1'\n"}, [("ruby", "3.3.1")]), ({"Gemfile": "ruby '~> 3.2'\n", "__ruby-version": "ruby-3.4.2\n"}, [("ruby", "3.4.2")]),
                 ({"uv__lock": ""}, [("uv", "latest")]), ({"pyproject__toml": "[tool.uv]\n"}, [("uv", "latest")]), ({"pyproject__toml": "[tool.black]\n"}, []), ({"Cargo__toml": ""}, []),
                 ({"package__json": '{"engines": {"node": ">= 22"}}'}, [("node", ">= 22")]), ({"package__json": '{"engines": {"node": ">=22"}}', "__nvmrc": "v20\n"}, [("node", "v20")]),
+                ({"__nvmrc": "\n22 # LTS\n"}, [("node", "22")]), ({"__nvmrc": "22; not a version\n"}, [("node", None)]), ({"package__json": '{"engines": {"node": "*"}}'}, [("node", "*")]),
                 ({"package__json": "{}"}, []), ({"package__json": "[1]"}, []), ({"package__json": "not json 1"}, [])):
             self.assertEqual(self.found(**files), want, files)
 
@@ -640,10 +696,16 @@ class Languages(unittest.TestCase):
         folder = Path(self.root, "g")
         (folder / "gradle/wrapper").mkdir(parents=True)
         (folder / "gradlew").write_text("")
-        for version, named, want in (("9.1.0", "", 21), ("8.5", "", 21), ("8.4", "", 17), ("7.2", "", 11), ("4.10.2", "", 8), ("9.1.0", "25", 25), ("8.14", "11", 11), ("9.0.0", "11", 21), ("8.0", "21", 17)):
+        for version, named, want in (("9.1.0", "", [21]), ("8.5", "", [21]), ("8.4", "", [17]), ("7.2", "", [11]), ("4.10.2", "", [8]), ("9.1.0", "25", [25]), ("8.14", "11", [11]), ("9.0.0", "11", [21, 11]), ("8.0", "21", [17, 21]), ("8.5", "12", [21])):
             (folder / "gradle/wrapper/gradle-wrapper.properties").write_text("distributionUrl=https\\://services.gradle.org/distributions/gradle-%s-bin.zip\n" % version)
             (folder / "build.gradle").write_text("languageVersion = JavaLanguageVersion.of(%s)\n" % named if named else "")
-            self.assertEqual(K.project_languages(str(folder), str(folder)), [("java", "temurin-%d" % want, "build.gradle")], (version, named))
+            self.assertEqual(K.project_languages(str(folder), str(folder)), [("java", "temurin-%d" % java, "build.gradle") for java in want], (version, named))
+        (folder / "build.gradle").write_text("")
+        for name, text in (("app", "jvmToolchain(17)"), ("lib", "jvmToolchain(11)")):   # each part of the project has its own
+            (folder / name).mkdir()
+            (folder / name / (name + ".gradle.kts")).write_text(text)
+        for at in (folder, folder / "app"):
+            self.assertEqual(K.project_languages(str(at), str(folder)), [("java", "temurin-17", "app.gradle.kts"), ("java", "temurin-11", "lib.gradle.kts")])
 
     def test_the_file_nearest_to_the_command_counts_and_none_above_the_repository(self):
         inner = Path(self.root, "repo/sub")
@@ -652,10 +714,6 @@ class Languages(unittest.TestCase):
         self.assertEqual(K.project_languages(str(inner), str(inner.parent)), [])
         (inner.parent / "go.mod").write_text("go 1.2\n")
         self.assertEqual(K.project_languages(str(inner), str(inner.parent)), [("go", "1.2", "go.mod")])
-
-    def test_another_node_is_fetched_only_when_the_images_is_not_allowed(self):
-        for wish, want in (("22", "22"), ("v22.1.0", "22"), (">=18", None), ("^20 || >=22", None), ("18.x", "18"), ("^18.12 || ^20.9", "20"), (">=18 <21", "20"), ("lts/*", None), ("24.1.0", None), ("*", None), ("<22", "21"), ("<22.5", "22"), ("<=22", "22"), (">24", "25"), (">24.1", None), (">=26", "26"), ("<24.0.0", "23")):
-            self.assertEqual(K.node_to_fetch(wish, "24"), want, wish)
 
 
 if __name__ == "__main__":

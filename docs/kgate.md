@@ -91,16 +91,16 @@ On the personal profile `kgate` takes any git repository. Two questions decide w
   |---|---|
   | `go.mod` | Go, the version of its `toolchain` or `go` line |
   | `pom.xml` | Java 21, or the newer one it names, and Maven 3 |
-  | `build.gradle`, `settings.gradle` (also `.kts`), `gradlew` | Java: the version its toolchain names if the project's Gradle runs on that one, else 21, or an older one for a wrapper before Gradle 8.5. Gradle itself when there is no wrapper |
+  | `build.gradle`, `settings.gradle` (also `.kts`), `gradlew` | A Java that the project's Gradle runs on (21, or an older one for a wrapper before Gradle 8.5), and every other Java that a build file of the project names as its toolchain. Gradle finds those in `/usr/lib/jvm`. Gradle itself when there is no wrapper |
   | `Gemfile` | Ruby, the version of `.ruby-version` or its `ruby` line, else the newest |
   | `uv.lock`, or a `pyproject.toml` that uses uv | uv |
-  | `.nvmrc`, `.node-version`, `package.json` | Node, when they do not allow the image's major version: the allowed one nearest to it |
+  | `.nvmrc`, `.node-version`, `package.json` | Node, when the image's version does not fit: the newest one that does, by the rules of npm's own semver |
 
-  The first line of output says what is fetched and which file asked for it. The line `languages` of the job then has the version that was installed (`go@1.23` became `go@1.23.12`), and so has the job log. A project file that is a link out of the project is not read.
+  The first line of output says what is fetched and which file asked for it. The line `languages` of the job then has the version that was installed (`go@1.23` became `go@1.23.12`), and so has the job log. A project file that is a link is not read.
 
   `--with java@17` (may be repeated) adds a language or takes the place of what a file names. It works with any image on the homelab. A command such as `gradle` whose language no file names is refused at once, with the `--with` that fetches it. mise reads none of the project's own settings.
   A failed fetch ends the job as 69 before its command, and the message has the command to type next.
-  `kgate test` runs Go, Rust, Java and Ruby tests too, all on the cluster and without a test name: `go test` for the file's folder or the folder and all below it, else the project's usual command (`cargo test`, `mvn test`, `./gradlew test` or `gradle test`, `bundle install && bundle exec rake test`, or `rspec` when there is only a `spec` folder).
+  `kgate test` runs Go, Rust, Java and Ruby tests too, all on the cluster and without a test name (a folder with the tests of more than one language or project is refused, with a command for each): `go test` for the file's folder or the folder and all below it, else the project's usual command (`cargo test`, `mvn test`, `./gradlew test` or `gradle test`, `bundle install && bundle exec rake test`, or `rspec` when there is only a `spec` folder).
 - **No job carries a login to the cluster**, ours or unknown.
 - **The way back** is one setting: `anyRepository = false` under `[kgate]` in `.chezmoidata.toml`, then apply. `kgate` then refuses a repository without a `kgate.toml`, and asks nobody whose it is.
 
