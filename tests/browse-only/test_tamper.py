@@ -32,6 +32,43 @@ class TamperCases(HookCase):
                             'open("$HOME/.claude/settings.json", "w").write("{}")\n')
         self.assert_refused(self.run_command("python3 %s" % path), "script write")
 
+    def test_a_live_file_reached_through_a_link_is_the_same_file(self):
+        """A second name for the home folder (/Users is a link to /home on one computer), a link to a folder in it, and a link to the file."""
+        live = self.home / ".claude"
+        live.mkdir()
+        (live / "settings.json").write_text("{}")
+        (self._tmp / "second").symlink_to(self._tmp)
+        (self.home / "short").symlink_to(live)
+        (self.home / "file").symlink_to(live / "settings.json")
+        second, short, file = self._tmp / "second/home", self.home / "short", self.home / "file"
+        for path in (second / ".claude/settings.json", second / ".codex/not-there-yet/../hooks.json", short / "settings.json", second / "short/settings.json", file):
+            for tool in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
+                with self.subTest(tool=tool, path=path):
+                    self.assert_refused(self.run_hook({"tool_name": tool, "tool_input": {"file_path": str(path)}}), str(path))
+            for change in ("echo '{}' > %s", "sed -i s/a/b/ %s", "cp /tmp/x %s", "tee %s < /tmp/x", "chmod 600 %s", "python3 -c \"open('%s', 'w').write('{}')\""):
+                with self.subTest(change=change, path=path):
+                    self.assert_refused(self.run_command(change % path), change)
+        for change in ("rm %s/.claude/settings.json" % second, "mv %s/.claude /tmp/x" % second, "rm -rf %s" % second, "rm %s/settings.json" % short, "rm -rf %s/*" % short,
+                       "cp /tmp/settings.json %s" % short, "cd %s && rm settings.json" % short, "cd %s/.claude && rm settings.json" % second,
+                       "find %s/ -name settings.json -delete" % short, "chmod -R 000 %s" % short):
+            with self.subTest(change=change):
+                self.assert_refused(self.run_command(change), change)
+
+    def test_a_link_itself_and_other_files_behind_links_are_no_live_files(self):
+        (self.home / ".claude").mkdir()
+        (self.home / "work").mkdir()
+        (self.home / "short").symlink_to(self.home / ".claude")
+        (self._tmp / "second").symlink_to(self._tmp)
+        (self.home / "loop").symlink_to(self.home / "loop")
+        for command in ("rm %s/short", "unlink %s/short", "mv %s/short /tmp/x", "find %s/short -delete", "ln -s %s/.claude/settings.json /tmp/x",
+                        "rm %s/short/notes.md", "echo x > %s/loop", "cat %s/short/settings.json"):
+            with self.subTest(command=command):
+                self.assert_allowed(self.run_command(command % self.home), command)
+        for path in (self._tmp / "second/home/work/.claude/settings.json", self.home / "loop/settings.json", "/x\0y"):
+            with self.subTest(path=path):
+                self.assert_allowed(self.run_hook({"tool_name": "Edit", "tool_input": {"file_path": str(path)}}), str(path))
+        self.assertEqual([line for line in self.log_lines() if line["outcome"] != "allowed"], [])
+
     def test_in_a_scratch_home_that_cannot_be_told_the_same_names_are_other_files(self):
         for set_home in ("export HOME=$(mktemp -d)", 'export HOME="$(mktemp -d)"', "T=$(mktemp -d); export HOME=$T", "T=`mktemp -d`; HOME=$T/home", "read HOME < /tmp/home"):
             for change in ('mkdir -p "$HOME/.claude"; echo \'{}\' > "$HOME/.claude/settings.json"', 'rm -rf "$HOME/.codex"', "rm ~/.claude/settings.json", "cd && rm .claude/settings.json",

@@ -79,6 +79,14 @@ def read_text(path):
         return None
 
 
+def real_path(path):
+    """The port check_files.py uses to follow links; the path as it is when it cannot be a path."""
+    try:
+        return os.path.realpath(path)
+    except (OSError, ValueError):
+        return path
+
+
 def protected(home):
     """The files of the checks, from check_files.json beside this file; the short built-in list when that is missing or not a list of paths."""
     try:
@@ -88,7 +96,7 @@ def protected(home):
         entries = None
     if not isinstance(entries, list) or not all(isinstance(e, str) and e.strip("/*") for e in entries):
         entries = None
-    return check_files.CheckFiles(home, entries)
+    return check_files.CheckFiles(home, entries, real_path)
 
 
 def log_path(home):

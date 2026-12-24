@@ -17,7 +17,11 @@ a file that is not there yet. MINIMUM is used when the list cannot be read.
 Followed: ~ and $HOME, cd, a variable set in the same command, a `for` loop over plain words, and in a program the
 usual ways to build a path (a variable, + and /, os.path.join, Path, expanduser, f-strings, sys.argv).
 
-Pure, like the core: it opens nothing, reads no environment and imports only re.
+A path is judged twice: as it is written, and as the real one behind its links (/Users/me is a link to /home/me on one of the
+computers). What removes or moves a link takes the link itself, so there the last name is not followed. A link that the same command
+makes is not there yet and is not seen.
+
+Pure, like the core: it opens nothing, reads no environment and imports only re. Who calls it hands in `real`, which follows links.
 """
 import re
 
@@ -143,29 +147,38 @@ _FIND_ACTIONS = frozenset({"-delete", "-exec", "-execdir", "-ok", "-okdir"})
 
 
 class CheckFiles:
-    def __init__(self, home, entries=None):
+    def __init__(self, home, entries=None, real=None):
         self.home = home
+        self.real = real or (lambda path: path)
         self.entries = []  # (names of the path in lower case, whether it is a whole folder)
         for entry in entries or MINIMUM:
             self.entries.append(([part for part in entry.lower().split("/") if part], entry.endswith("/")))
 
-    def names(self, path, place=None):
-        """The names of a path below home in lower case; [] for home itself and what is above it; None for any other path,
-        and for a relative one when the folder (place) is not known."""
+    def readings(self, path, place=None, follow=True):
+        """The names of a path below home in lower case, as it is written and as the real path; [] for home itself and what is above it.
+        No reading for any other path, and for a relative one when the folder (place) is not known."""
         if path == "~" or path.startswith("~/"):
             path = self.home + path[1:]
         path = path.replace("${HOME}", self.home).replace("$HOME", self.home)
         if not path.startswith("/"):
             if not place or not path or path[0] in "~$":
-                return None
+                return []
             path = place + "/" + path
+        above, last = path.rsplit("/", 1)
+        whole = follow or last in ("", ".", "..")
+        real = self.real(path) if whole else self.real(above or "/") + "/" + last
+        found = [self._below(path, self.home), self._below(real, self.real(self.home))]
+        return [names for i, names in enumerate(found) if names is not None and names not in found[:i]]
+
+    @staticmethod
+    def _below(path, home):
         out = []
         for part in path.split("/"):
             if part == "..":
                 del out[-1:]
             elif part and part != ".":
                 out.append(part)
-        top = [part for part in self.home.split("/") if part]
+        top = [part for part in home.split("/") if part]
         if out[:2] == ["etc", "codex"]:  # on the agent host a link to this folder
             out[:2] = [*top, ".config", "codex-system"]
         if out[:len(top)] == top:
@@ -174,19 +187,24 @@ class CheckFiles:
 
     def writes(self, path, place=None):
         """The path is one of the files, or is in one of the folders."""
-        names = self.names(path, place)
-        return bool(names) and any(
-            _named(entry, names) and (len(names) >= len(entry) if folder else len(names) == len(entry))
-            for entry, folder in self.entries)
+        return self._listed(self.readings(path, place))
 
-    def removes(self, path, place=None):
+    def _listed(self, readings):
+        return any(names and _named(entry, names) and (len(names) >= len(entry) if folder else len(names) == len(entry))
+                   for names in readings for entry, folder in self.entries)
+
+    def removes(self, path, place=None, follow=False):
         """"target" when the path is one of the files, "folder" when it is a folder above one, else None."""
-        if self.writes(path, place):
+        readings = self.readings(path, place, follow)
+        if self._listed(readings):
             return "target"
-        names = self.names(path, place)
-        if names is not None and any(len(names) < len(entry) and _named(entry, names) for entry, _ in self.entries):
+        if any(len(names) < len(entry) and _named(entry, names) for names in readings for entry, _ in self.entries):
             return "folder"
         return None
+
+    def alters(self, path, place=None):
+        """chmod and its like change what a link points to."""
+        return self.removes(path, place, follow=True)
 
     def lands(self, source, dest, place=None):
         """A copy, a move or a link of source to dest: dest itself, or dest as the folder it lands in."""
@@ -206,7 +224,7 @@ class CheckFiles:
         """What a command with these words does to the files."""
         plain = [a for a in args if not a.startswith("-")]
         if exe in _REMOVERS or exe in _ATTRIBUTES:
-            return self._first(plain, self.removes, place)
+            return self._first(plain, self.removes if exe in _REMOVERS else self.alters, place)
         if exe in _WRITERS:
             return self._first(plain, self.writes, place)
         if exe in _COPIERS:
@@ -288,10 +306,7 @@ class CheckFiles:
             elif test not in ("-mindepth", "-type"):
                 return None
             i += 2
-        for folder in folders:
-            top = self.names(folder, place)
-            if top is None or not actions:
-                continue
+        for folder, top in ((folder, top) for folder in folders if actions for top in self.readings(folder, place, follow=False)):
             for entry, whole in self.entries:
                 below = len(entry) - len(top)
                 if not _named(entry, top) or below < 0 and not whole or depth is not None and below > depth:
