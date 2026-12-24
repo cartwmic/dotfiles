@@ -785,6 +785,15 @@ The owner, 8 December 19:59:
         self.assertIn("8 December 09:00", text)
         self.assertIn("> The well is dry.", text)
 
+    def test_an_addition_before_any_answer_is_part_of_the_question_however_late(self):
+        self.say("09:00", "Water the beds.", "owner")
+        self.say("10:00", "The well is dry.")
+        self.say("19:00", "catch me up", "owner")
+        self.say("19:40", "include the corrections too", "owner")
+        text = self.material()
+        self.assertIn("8 December 09:00", text)
+        self.assertIn("> The well is dry.", text)
+
     def test_two_questions_hours_apart_repeat_the_answer_to_the_first(self):
         self.say("09:00", "Water the beds.", "owner")
         self.say("12:00", "catch me up", "owner")

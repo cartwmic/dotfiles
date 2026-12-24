@@ -580,7 +580,7 @@ def read_talk(db_path, thread_id, now, *, connect=connect_ro):
     prefix = owner_message_prefix()
     con = connect(db_path)
     try:
-        said, owners = [], []
+        said, owners, answered, moment = [], [], False, 0
         for message_id, role, created_at, raw in con.execute(
             """
             SELECT message_id, role, created_at, payload_json
@@ -601,12 +601,15 @@ def read_talk(db_path, thread_id, now, *, connect=connect_ro):
             said.append(message)
             if owner:
                 owners.append(message)
-                if len(owners) > 1 and owners[0]["at"] - at > SAME_MOMENT:
+                # Messages with no answer between them are one moment too, however long the answer takes.
+                if answered and owners[0]["at"] - at > SAME_MOMENT:
                     break
+                moment = len(owners)
+            answered = not owner
     finally:
         con.close()
     # The first "catch me up" of this moment is the question, also when they wrote it twice.
-    asking = max((n for n, m in enumerate(owners) if owners[0]["at"] - m["at"] <= SAME_MOMENT and CATCH_UP.search(m["text"])), default=0)
+    asking = max((n for n, m in enumerate(owners[:moment]) if CATCH_UP.search(m["text"])), default=0)
     since = owners[asking + 1]["at"] if len(owners) > asking + 1 else None
     return {"since": since, "said": [m for m in reversed(said) if m["text"] and (since is None or m["at"] >= since)]}
 
