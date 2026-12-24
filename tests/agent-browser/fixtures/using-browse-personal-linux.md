@@ -27,7 +27,7 @@ Wait a few seconds, then retry that call once. The extension reconnects by itsel
 - `return await page.screenshot()` to look at the page when text is not enough.
 - Browse does not clear cookies or storage and refuses other extensions' pages and `file:` URLs. A bot check or captcha is reported to you: do not retry-loop it.
 - Menu popups (a right-click or dropdown menu) are missing from `snapshot()`. A Playwright text selector still finds them: `browse click --tab 12 --selector 'text=Rename'` (the same `--selector` works in `execute` and the other tools).
-- `handoff()` and `demonstrate()` ask Michael to act. Do not use them until you have tried the sign-in steps below and his Beeper and Gmail for login codes. A passkey is always his step.
+- `handoff()` and `demonstrate()` ask Michael to act. Do not use them until you have tried the sign-in steps below and his Beeper and Gmail for login codes. A passkey prompt cannot work for you here yet: see Sign in.
 
 ## The `browse` command line
 `browse status` shows the pairing in a shell. Its `Setup: not installed. Run browse install` and `Updates: not installed in a way that updates` lines can appear, and they are expected: this machine never runs `browse install` (it would write a self-updating copy over the pinned one) and Browse's own updates are off on purpose. Do not act on them. `Extension: connected` is the line that matters.
@@ -59,7 +59,7 @@ This Chromium has no 1Password extension, so there is no 1Password popup. Do not
 5. Take no screenshot and do not press "show password" until the page has moved on. Ask the page only whether the field is filled, never for its value. Submit with Browse, then `snapshot` to confirm you are signed in. If the browser offers to save the password, decline.
 If the site wants a code by email or text, read it from Gmail or Beeper; do not ask Michael first.
 
-**A passkey is Michael's step.** You cannot use his passkeys here. Close the prompt with Escape and look for another method on the page. If there is only the passkey or a backup code, stop and tell your lead which site it is. Never use a backup code without his yes.
+**Passkeys.** You may use one, but this browser has none for agents yet, so a passkey prompt cannot work for you. Close the prompt with Escape and look for another method on the page. If there is only the passkey or a backup code, stop and tell your lead which site it is. Never use a backup code without his yes.
 
 ## 1Password rules
 - 1Password personal account only. Never print or log a password, code or token.

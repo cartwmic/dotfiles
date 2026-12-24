@@ -545,7 +545,7 @@ How it works: `browse mcp` is a stdio proxy that starts a relay (`127.0.0.1:1998
 **Downloads: `agent-download`.** Browse has no download tool. The daily browser puts a click's download in its download folder, and `agent-download` watches that folder: `mark`, then `wait --mark` returns the new file's path.
 
 {{ if and (eq .profile "personal") (eq .chezmoi.os "linux") -}}
-**Sign-in.** Chromium on personal Linux has no 1Password extension: it was in the separate agent Chrome, retired on 10 December 2026. Agents read a password from the `developer` vault with `op` and type it into the focused field; a passkey is Michael's step. The steps are in the `using-browse` skill.
+**Sign-in.** Chromium on personal Linux has no 1Password extension: it was in the separate agent Chrome, retired on 10 December 2026. Agents read a password from the `developer` vault with `op` and type it into the focused field; agents may use a passkey, but this browser has none for them yet. The steps are in the `using-browse` skill.
 {{- else -}}
 **The 1Password popup: `agent-desktop`.** Browse cannot see it. `agent-desktop focus chromium` (Linux) or `agent-desktop focus "Google Chrome"` (Mac) raises the daily browser's window first; then `agent-desktop key x ctrl shift` (Linux) or `agent-desktop key x cmd shift` (Mac) opens the popup. See [agent-desktop](../../../docs/agent-desktop.md).
 {{- end }}
