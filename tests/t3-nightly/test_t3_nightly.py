@@ -249,6 +249,10 @@ class Checks(Case):
         self.assertIn("no whole copy", self.job.reason([], [], [], "here", "inactive"))   # a list without volumes is no yes
         stopped, unused = {"status": {"currentState": "stopped"}}, [{"metadata": {"name": "v1"}, "status": {"state": "detached"}}]   # an app that is switched off
         self.assertIsNone(self.job.reason([], unused, [{**replica(), **stopped}], "here", "inactive"))
+        for state, copy in (("detaching", "stopping"), ("detached", "stopped"), ("attaching", "stopped"), ("attaching", "starting")):   # an app that restarts, step by step
+            restarts, at = [{"metadata": {"name": "v1"}, "status": {"state": state}}], {"status": {"currentState": copy}}
+            self.assertIsNone(self.job.reason([], restarts, [{**replica(), **at}], "here", "inactive"))
+            self.assertIn("no whole copy", self.job.reason([], restarts, [{**replica("here"), **at}], "here", "inactive"))
         for copies, of in (([{**replica(failedAt="y"), **stopped}], unused), ([{**replica("here"), **stopped}], unused), ([{**replica(), **stopped}], volumes),
                            ([{**replica(), **stopped, "metadata": {"deletionTimestamp": "z"}}], unused), ([{**replica(), "metadata": {"deletionTimestamp": "z"}}], volumes),
                            ([{**replica(), "status": {"currentState": "error"}}], unused), ([{**replica(), "status": {"currentState": "unknown"}}], unused)):
