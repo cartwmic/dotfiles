@@ -4,6 +4,7 @@ The first apply on the Linux box hit two things: a mise shim named rustup hid th
 `rustup default stable` ran a half-installed toolchain), and a bash-run apply found no cargo because only ~/.zshenv puts ~/.cargo/bin on PATH."""
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -65,8 +66,9 @@ class RustTasks(unittest.TestCase):
             (self.shims / n).chmod(0o755)
         self.tasks = tomllib.loads((ROOT / "dot_config/mise/config.toml").read_text())["tasks"]
 
-    def run_task(self, name, path_head, behind_shims=True):
-        (self.project / "mise.toml").write_text(f"[tasks.t]\nrun = {json.dumps(self.tasks[name]['run'])}\n")
+    def run_task(self, name, path_head, behind_shims=True, shell=None):
+        named = f"shell = {json.dumps(shell)}\n" if shell else ""   # no shell named, as in the config: mise uses sh
+        (self.project / "mise.toml").write_text(f"[tasks.t]\n{named}run = {json.dumps(self.tasks[name]['run'])}\n")
         env = {"HOME": str(self.home), "T": str(self.t), "TMPDIR": str(self.t), "PATH": f"{path_head}:{self.mock}:/usr/bin:/bin" + (f":{self.home}/.cargo/bin" if behind_shims else ""),   # as on the box: ~/.cargo/bin behind the shims
                "XDG_CONFIG_HOME": str(self.t / "config"), "MISE_DATA_DIR": str(self.t / "mise-data"), "MISE_CACHE_DIR": str(self.t / "cache"),
                "MISE_TRUSTED_CONFIG_PATHS": str(self.project), "MISE_YES": "1", "MISE_SYSTEM_CONFIG_DIR": str(self.t / "etc")}
@@ -84,10 +86,19 @@ class RustTasks(unittest.TestCase):
     def test_RED_control_the_old_task_hits_the_shim(self):
         # The task text on main before this change, byte for byte (install-rust-before-322.sh).
         self.tasks["install-rust"]["run"] = (Path(__file__).parent / "install-rust-before-322.sh").read_text()
-        done, calls = self.run_task("install-rust", self.shims)
+        done, calls = self.run_task("install-rust", self.shims, shell="bash -c")   # it says pipefail, which sh does not have everywhere
         self.assertNotEqual(done.returncode, 0)
         self.assertIn("SHIM rustup default stable", calls)
         self.assertFalse((self.home / ".cargo/bin/rustup").exists())
+
+    def test_a_failed_download_of_the_installer_stops_the_step_and_says_so(self):
+        (self.mock / "curl").write_text("#!/bin/sh\nexit 22\n")
+        (self.mock / "rustup").write_text(RUSTUP)   # another rustup further along PATH must not make the step look finished
+        (self.mock / "rustup").chmod(0o755)
+        done, calls = self.run_task("install-rust", self.mock)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("rustup was not installed", done.stderr)
+        self.assertFalse([c for c in calls if c.startswith("REAL")], calls)
 
     def test_an_installed_rustup_is_not_reinstalled(self):
         (self.home / ".cargo/bin").mkdir(parents=True)
@@ -160,6 +171,14 @@ class RustTasks(unittest.TestCase):
         done, _ = self.run_task("install-cargo-tools", str(self.t / "empty"), behind_shims=False)
         self.assertNotEqual(done.returncode, 0)
         self.assertIn("cargo not found", done.stdout + done.stderr)
+
+
+class StepsRunWithPlainSh(unittest.TestCase):
+    def test_no_step_that_mise_runs_with_sh_asks_for_pipefail(self):
+        """Debian's and Ubuntu's sh refuses `set -o pipefail`, and the step ends there."""
+        steps = tomllib.loads((ROOT / "dot_config/mise/config.toml").read_text())["tasks"]
+        self.assertEqual([n for n, s in steps.items() if "shell" not in s and not str(s.get("run")).startswith("#!")
+                          and "pipefail" in re.sub(r"(?m)^\s*#.*$", "", str(s.get("run")))], [])
 
 
 if __name__ == "__main__":
