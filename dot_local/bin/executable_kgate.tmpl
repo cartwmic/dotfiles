@@ -3751,20 +3751,24 @@ def names_image(root):
 
 
 def other_tests(path, root):
-    """What to type for tests that `kgate test` does not run: the usual command of each project whose own file is nearest, in that file's folder, else LOOK_UP. No file is read and nothing is
-    guessed: a Gemfile or a Gradle file does not say what runs the tests, also beside another project's file, and a Maven module below another one may need the one above."""
+    """What to type for tests that `kgate test` does not run. The endings of the typed file, or of the files in the typed folder, say which languages they are in; the nearest project file of one
+    of these gives the usual command, in its own folder. None is read and nothing is guessed: a Gemfile or a Gradle file does not say what runs the tests, and a Maven module below another one
+    may need the one above. That is LOOK_UP. A folder with two kinds of project gets a file to type, one that has a command."""
     folder = path if os.path.isdir(path) else os.path.dirname(path)
-    marks = {mark: cmd for mark, ending, cmd in PROJECTS if folder == path or path.endswith(ending)}
+    files = test_files(path, re.compile(r".+\.\w+")) if folder == path else [path]
+    marks = {mark: cmd for mark, ending, cmd in PROJECTS if any(f.endswith(ending) for f in files)}
     at = nearest(folder, root, *marks)
-    package = os.path.normpath(os.path.join(os.path.relpath(folder, at or root), "..." if folder == path else "."))
-    if at and any(os.path.exists(os.path.join(at, name)) for name in marks if marks[name] is None and name not in ("package.json", "pyproject.toml")):   # those two stand in many projects of other kinds
+    found = [mark for mark in marks if at and os.path.exists(os.path.join(at, mark))]
+    if len(found) > 1 and folder == path:
+        one = next((f for f in files if other_tests(f, root) != LOOK_UP), None)
+        return one_at_a_time(one) if one else LOOK_UP
+    if len(found) != 1 or not marks[found[0]] or found == ["pom.xml"] and at != root and nearest(os.path.dirname(at), root, "pom.xml"):
         return LOOK_UP
-    cmds = [cmd.replace("%s", shlex.quote("." if package == "." else "./" + package)) for mark, cmd in marks.items() if cmd and at and os.path.exists(os.path.join(at, mark))
-            and not (mark == "pom.xml" and at != root and nearest(os.path.dirname(at), root, mark))]
-    if not cmds:
-        return LOOK_UP
-    there = ("" if at == os.getcwd() else "cd %s && " % shlex.quote(os.path.relpath(at))) + "run-and-wake -- kgate -- "
-    return "kgate runs these with " + " and ".join("`%s%s`" % (there, cmd if names_image(root) else with_language(cmd)) for cmd in cmds)
+    package = os.path.normpath(os.path.join(os.path.relpath(folder, at), "..." if folder == path else "."))
+    cmd = marks[found[0]].replace("%s", shlex.quote("." if package == "." else "./" + package))
+    if not names_image(root):
+        cmd = with_language(cmd)
+    return "kgate runs these with `%srun-and-wake -- kgate -- %s`" % ("" if at == os.getcwd() else "cd %s && " % shlex.quote(os.path.relpath(at)), cmd)
 
 
 def plain(text):
