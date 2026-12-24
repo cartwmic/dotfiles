@@ -51,12 +51,15 @@ Browse cannot see passkey prompts or browser dialogs. Use the screen tool (docs/
 Keep screen input short: every agent on the desktop shares it.
 
 ## Sign in
-This Chromium has no 1Password extension, so there is no 1Password popup. Do not install the extension, and do not unlock the 1Password app. Open the page first: it may be signed in already. If it asks for a sign-in, use the `developer` vault, the only one agents can read. The password goes from the vault into the field and must never appear in a message, a command line, a log or a screenshot. Step 4 is the only command that does this:
-1. Find the login by its address, without showing a password: `op item list --vault developer --categories Login --format json`. Its host must be exactly the page's host. If there is none, stop and tell your lead.
-2. Type the username with Browse.
-3. The next step types into whatever has the keyboard, and your page is often in a second Chromium window, where `agent-desktop focus chromium` can pick the wrong one. So click the password field on the screen: `agent-desktop save`, `agent-desktop shot /tmp/x.png`, read where the field is, `agent-desktop click X Y`. Go on only if `hyprctl activewindow` shows this page's title and `await page.evaluate(() => document.activeElement.type)` returns `password`.
-4. `set -o pipefail; op read --no-newline "op://developer/<item id>/password" | wtype -`. The command names only the item; the password itself goes through the pipe. Never print it, and never use `$(op read ...)`, a variable, a file, `agent-desktop type`, `browse fill` or a Browse call for it: those put it in a command line or in your session's record.
-5. Take no screenshot and do not press "show password" until the page has moved on. Ask the page only whether the field is filled, never for its value. Submit with Browse, then `snapshot` to confirm you are signed in. If the browser offers to save the password, decline. End with `agent-desktop restore`.
+This Chromium has no 1Password extension, so there is no 1Password popup. Do not install the extension, and do not unlock the 1Password app. Open the page first: it may be signed in already. If it asks for a sign-in, use the `developer` vault, the only one agents can read. The password goes from the vault into the field and must never appear in a message, a command line, a log or a screenshot. The command in step 3 is the only one that does this:
+1. Find the login by its address, without showing a password: `op item list --vault developer --categories Login --format json`. Its host must be exactly the page's host. If there is none, stop and tell your lead which site it is.
+2. Type the username with Browse. Then take a `snapshot()` and note the ref of the password field.
+3. Put your item id, the ref, the host and the tab into this command and run it in the shell:
+```
+set -o pipefail; op read --no-newline "op://developer/ITEM_ID/password" | jq -Rsr '"const v = " + tojson + "; const f = ref(\"REF\"); if (!v || await f.evaluate(e => location.host + \" \" + e.type) !== \"HOST password\") return \"stopped: no password, or another site or field\"; await f.fill(v); return \"filled\""' | browse execute --tab TAB --file -
+```
+4. It prints `filled`, or why it stopped. The password goes through the pipe into that one field, and only if it is a password field on that host. Change nothing else in the command. Never print the password, and never use `$(op read ...)`, a variable, a file, `agent-desktop type` or `browse fill` for it: those put it in a command line, in your session's record or in another window.
+5. Take no screenshot and do not press "show password" until the page has moved on, and never ask the page for the value. Submit with Browse, then `snapshot` to confirm you are signed in. If the browser offers to save the password, decline.
 If the site wants a code by email or text, read it from Gmail or Beeper; do not ask Michael first.
 
 **Passkeys.** You may use one, but this browser has none for agents yet, so a passkey prompt cannot work for you. Close the prompt with Escape and look for another method on the page. If there is only the passkey or a backup code, stop and tell your lead which site it is. Never use a backup code without his yes.
