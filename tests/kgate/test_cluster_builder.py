@@ -74,7 +74,8 @@ class ClusterBuilder(T.Black):
         return T.read_jsonl(self.state / "agent-harness/cluster-builder.jsonl")
 
     def folder(self):
-        return self.state / "cluster-builder" / self.rows()[-1]["id"]
+        """Where kgate keeps what the last task brought back."""
+        return Path(self.rows()[-1]["results"])
 
     def pod(self):
         return [c["manifest"]["items"] for c in self.calls() if "manifest" in c][-1]
@@ -91,11 +92,12 @@ class ClusterBuilder(T.Black):
                          {"action": "end", "exit": 0, "files": 3, "trouble": None, "turns": 3, "cost_usd": 0.25, "error": False})
         self.assertEqual((self.folder() / "report.md").read_text(), RESULT["result"] + "\n")
         self.assertIn("cluster-builder mark %s usable|unusable" % end["id"], done.stdout)
-        self.assertIn("woken in %s" % self.folder().resolve(), done.stdout)
+        self.assertIn("woken in %s" % (self.state / "cluster-builder").resolve(), done.stdout)
         T.git(self.repo, "checkout", "-q", "--", ".")
         subprocess.run(["git", "apply", "--3way", str(self.folder() / "change.patch")], cwd=self.repo, check=True)
         self.assertEqual([(self.repo / n).read_text() for n in ("tracked.txt", "one.txt", "two.txt")], ["fixed\n", "a\n", "b\n"])
-        self.assertEqual(sorted(p.name for p in self.folder().iterdir()), ["change.patch", "profile.toml", "report.md"])   # the copy is gone
+        self.assertEqual(sorted(p.name for p in self.folder().iterdir()), ["change.patch", "report.md", "session.jsonl"])
+        self.assertEqual(list((self.state / "cluster-builder").iterdir()), [])   # the copy and the brief are gone
 
     def test_the_helper_gets_the_brief_the_last_commit_the_seats_model_and_nothing_else(self):
         T.git(self.repo, "branch", "private-work")
@@ -142,25 +144,7 @@ exit 124
         self.assertEqual((done.returncode, end["files"]), (124, 1), done.stdout)
         self.assertRegex((self.folder() / "report.md").read_text(), r"(?s)stopped before its report.*Two tests pass\. key=\[key\]")
         self.assertNotIn("Two tests pass", json.dumps(self.rows()) + done.stdout)   # the logs stay, so they do not quote it
-        self.assertIn("key=[key]", (Path(end["results"]) / "session.jsonl").read_text())
-
-    def test_the_texts_of_a_task_go_after_30_days_and_its_line_in_the_log_stays(self):
-        _, end = self.start()
-        log, runs = self.state / "agent-harness/cluster-builder.jsonl", self.state / "cluster-builder"
-        self.command("off")
-        self.assertTrue(self.folder_of(end).exists() and Path(end["results"]).exists())
-        old, lost = "20260101T000000Z-abc123", "20260101T000000Z-def456"   # the second one's end was never written
-        log.write_text(log.read_text().replace(end["id"], old) + json.dumps({"action": "start", "id": lost, "repo": "r"}) + "\n")
-        (runs / end["id"]).rename(runs / old)
-        (runs / lost / "r").mkdir(parents=True)
-        (runs / old / "notes").write_text("mine")   # not ours, so it stays
-        shown = self.command("status").stdout   # helpers are switched off: it clears all the same
-        self.assertEqual([p.name for p in (runs / old).iterdir()], ["notes"])
-        self.assertFalse((runs / lost).exists() or Path(end["results"]).exists())
-        self.assertIn(old, shown)
-
-    def folder_of(self, end):
-        return self.state / "cluster-builder" / end["id"]
+        self.assertIn("key=[key]", (self.folder() / "session.jsonl").read_text())
 
     def test_run_typed_again_by_hand_never_touches_the_folder_it_is_typed_in(self):
         _, end = self.start()

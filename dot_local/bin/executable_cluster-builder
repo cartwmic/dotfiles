@@ -30,7 +30,6 @@ RUNS = STATE / "cluster-builder"
 OFF = RUNS / "off"
 JUDGE_AFTER = 10   # tasks, before fewer than half usable stops new ones
 MACHINE = "ubuntu-server-k8s-r730xd-1"   # the homelab keeps helpers on this one: agent-4 records the cameras, and the G14 joins later
-KEEP_DAYS = 30     # briefs, reports, patches and conversations; the log stays
 QUEUE_S = 14400    # how long a helper waits for its turn: as long as another one may work
 # 2 cores and 8 GiB in all: kgate adds files_in_memory and /dev/shm (256 MiB) to the memory. The secret is read by kgate at the start of the job.
 PROFILE = """priority_class = "kgate-builder"
@@ -100,23 +99,6 @@ def have_run():
     return [t for t in tasks().values() if t["end"] and t["end"]["ran"]]
 
 
-def clear():
-    """Delete the texts of the tasks that started more than KEEP_DAYS ago (an id begins with its start), whether or not their end was written; nothing else that lies in their folders."""
-    before = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(time.time() - KEEP_DAYS * 86400))
-    for id, t in tasks().items():
-        folder = RUNS / id
-        if id >= before or not folder.is_dir():
-            continue
-        if not t["end"]:
-            shutil.rmtree(folder / t["repo"], ignore_errors=True)   # its copy, with the brief
-        elif t["end"].get("results"):
-            shutil.rmtree(t["end"]["results"], ignore_errors=True)
-        for name in ("report.md", "change.patch", "profile.toml"):
-            (folder / name).unlink(missing_ok=True)
-        if not any(folder.iterdir()):
-            folder.rmdir()
-
-
 def out(*cmd, cwd=None):
     """What a command prints. A command that is missing or fails is a refusal that names it."""
     try:
@@ -162,7 +144,7 @@ def start(brief):
     (RUNS / id / "profile.toml").write_text(PROFILE)
     log("start", id=id, repo=root.name, head=head, brief=os.path.abspath(brief), model=seat["model"], effort=seat["effort"], version=version[0])
     print("cluster-builder: task %s starts on commit %s%s. You are woken when it ends." % (id, head[:12], ", without %d changed files that are not committed" % left_here if left_here else ""), flush=True)
-    return subprocess.run(["run-and-wake", "--", os.path.abspath(__file__), "run", id, version[0], seat["model"], seat["effort"]], cwd=copy.parent).returncode
+    return subprocess.run(["run-and-wake", "--", os.path.abspath(__file__), "run", id, version[0], seat["model"], seat["effort"]], cwd=RUNS).returncode
 
 
 def report_of(session):
@@ -199,20 +181,20 @@ def run(id, version, model, effort):
         back = re.match(r"kgate: /out -> (.+) \(\d+ files\)$", line)
         results = Path(back[1]) if back else results
     code = job.wait()
-    report, used = report_of(results / "session.jsonl") if results else ("", {})
-    patch = results / "change.patch" if results else None
-    files = 0
-    if patch and patch.exists():
-        shutil.copy(patch, folder / "change.patch")
-        files = len(re.findall(r"^diff --git ", patch.read_text(errors="replace"), re.M))
-    (folder / "report.md").write_text((report or "The helper wrote no report.") + "\n", encoding="utf-8")
-    trouble = None if code == 0 and files else "no change came back" if code == 0 else "it ended with exit code %d: %s" % (code, last)   # not the report: its text has an age limit, the logs do not
+    report, used, files = "", {}, 0
+    if results:   # everything of the task stays where kgate keeps what a job brought back, and goes with it
+        report, used = report_of(results / "session.jsonl")
+        (results / "report.md").write_text((report or "The helper wrote no report.") + "\n", encoding="utf-8")
+        patch = results / "change.patch"
+        files = len(re.findall(r"^diff --git ", patch.read_text(errors="replace"), re.M)) if patch.exists() else 0
+    trouble = None if code == 0 and files else "no change came back" if code == 0 else "it ended with exit code %d: %s" % (code, last)   # not the report: the logs quote none of it
     log("end", id=id, ran=ran, exit=code, files=files, trouble=trouble, seconds=round(time.time() - began), results=str(results) if results else None, **used)
-    shutil.rmtree(copy)
+    shutil.rmtree(folder)
     print("\ncluster-builder: task %s: %s" % (id, "%d files changed" % files if files else "no change") + (". " + trouble if trouble and files else "; " + trouble if code else ""))
-    print("  report: %s" % (folder / "report.md"))
+    if results:
+        print("  report: %s" % (results / "report.md"))
     if files:
-        print("  change: git apply --3way %s" % (folder / "change.patch"))
+        print("  change: git apply --3way %s" % patch)
     print('  then:   cluster-builder mark %s usable|unusable "WHY"' % id, flush=True)
     return code if code else 0 if files else 1
 
@@ -255,7 +237,6 @@ def main(argv):
     if argv in (["-h"], ["--help"]):
         print(__doc__, end="")
         return 0
-    clear()
     try:
         if argv in (["off"], ["on"]):
             return switch(argv[0])
