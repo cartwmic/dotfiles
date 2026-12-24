@@ -390,6 +390,9 @@ def run(args, record):
 
     keep = {normalize(p, home) for p in args.keep_local}
     take = {normalize(p, home) for p in args.take_source}
+    for path in [p for p in clean if p in keep]:   # nothing holds it, and the caller still wants it left for a later run
+        clean.remove(path)
+        conflicts.append(path)
     for path in sorted((keep | take) - set(conflicts)):
         print("note: %s is not held, so --keep-local/--take-source did nothing for it" % tilde(path, home))
     both = keep & take

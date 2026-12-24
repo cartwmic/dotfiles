@@ -247,6 +247,14 @@ class DotfilesUpdate(unittest.TestCase):
         self.assertEqual(r.returncode, 3, r.stdout)
         self.assertIn("~/.lua   edited here; apply would add 3 and remove 1 line(s)", r.stdout)
 
+    def test_keep_local_leaves_a_path_that_nothing_holds(self):
+        self.write("dot_a", "two\n")
+        self.commit("change")
+        r = self.update("--keep-local", ".a")
+        self.assertEqual((r.returncode, self.read(".a")), (0, "one\n"), r.stdout + r.stderr)
+        self.assertIn("kept your local version of ~/.a", r.stdout)
+        self.assertEqual((self.update().returncode, self.read(".a")), (0, "two\n"))
+
     def test_take_source_on_a_file_deleted_here_says_there_was_no_copy(self):
         self.conflict_state()
         (self.home / ".a").unlink()
