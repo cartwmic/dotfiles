@@ -350,6 +350,7 @@ into whatever is on disk, and never collides:
 | untouched | everything else, including `deviceId` and any key a newer Pi adds |
 
 To change a seeded default on a machine that already has it, change it in Pi (or edit the file); the source value only reaches a machine that has none.
+One exception, on personal machines: a `medium` for Opus 5.6 becomes `high` with every apply, in Pi and in Claude Code (`modelSettings`). Any other level you pick for it stays.
 A package or model removed from the source stays on machines that already have it (remove it in Pi), and a package written under another form of the same address (`git:github.com/x/y` and `https://github.com/x/y`) counts as a different entry.
 Tests: `tests/pi-settings-modify` and `tests/pi-settings-render` (the desired-state template).
 

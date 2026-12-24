@@ -73,7 +73,7 @@ class SettingsRenderTests(unittest.TestCase):
         self.assertEqual(model["cost"], {"input": 4, "output": 20, "cacheRead": 0.2, "cacheWrite": 5})
         self.assertEqual({k for k, v in model["thinkingLevelMap"].items() if v}, {"low", "medium", "high", "xhigh", "max"})
 
-    def test_opus_is_medium_and_every_other_model_keeps_its_level(self):
+    def test_opus_5_6_is_high_and_every_other_model_keeps_its_level(self):
         # Models with no modelThinkingLevels entry (other providers, /model switches, resumes) follow defaultThinkingLevel,
         # so only the Opus routes move and the global default stays high.
         expected = {
