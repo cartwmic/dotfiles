@@ -4,7 +4,7 @@ import * as path from "node:path";
 import * as timers from "node:timers/promises";
 import { answered, reservedQuestion } from "../change/intent.ts";
 import type { overrideTarget } from "../change/override.ts";
-import { fitsKey, fitsQuestion, markQuestion, openReasons, shownDoubts } from "../change/review.ts";
+import { askedBefore, fitsKey, fitsQuestion, markKey, markQuestion, openReasons, shownDoubts } from "../change/review.ts";
 import { loadSeatModels } from "../seats/load-seat-models.ts";
 import { landIo, readRecord, sha } from "./land-io.ts";
 import type { Loaded, Pin } from "./land-io.ts";
@@ -54,8 +54,15 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
     const reasons = override ? [] : openReasons(record, item.head, item.intent.sha256, loadSeatModels().reviewers);
     if (!record) return reasons;
     for (const [id, mark] of Object.entries(record.marks)) if ((mark.card || override) && mark.mark !== "fixed") {
-      // The key ends with the time of the mark. Without it, it finds the answer given before the lead marked it again.
-      await (override ? laterNo(markQuestion(record, id, { ...mark, at: "" }).key, override) : approved(mark.card, markQuestion(record, id, mark))).catch(error => reasons.push(id + ": " + error.message));
+      await (override ? laterNo(markKey(record, id), override) : approved(mark.card, markQuestion(record, id, mark))).catch(error => reasons.push(id + ": " + error.message));
+    }
+    // The owner's answer is about the fault, whatever ID a later round gives it. So one he refused has to be fixed.
+    for (const { id, before } of askedBefore(record)) {
+      const key = markKey(record, before);
+      await (override ? laterNo(key, override) : evidence("answer", key).then(card => {
+        if (card?.choice !== "approve") throw Error("the owner " + (card ? "said no to" : "has not answered about") + " this fault. Fix it");
+        answered(card, card.id, card.key, "approve");
+      })).catch(error => reasons.push(id + " is " + before + " again: " + error.message));
     }
     // The lead settles the doubt of one reviewer, and every doubt on personal work.
     const request = item.bar === "shared" && fitsQuestion(record);
@@ -189,6 +196,8 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
       }
     }
     const tree = sha(await git("rev-parse", head + "^{tree}"));
+    // Main alone. GitHub opens no PR without a commit, so it gets an empty one.
+    if (!pins.length) head = sha(await git("commit-tree", tree, "-p", base, "-m", "Test main alone"));
     if (required?.strict === false && pins.length === 1 && head === pins[0].head) {
       if (overrideBase) throw Error("Non-strict protection requires integration. An override cannot authorize a new head.");
       head = sha(await git("commit-tree", tree, "-p", base, "-p", head, "-m", "Compose #" + pins[0].pr));

@@ -768,6 +768,34 @@ for(const pr of all) reviewed(pr);
 const odd=await land('race',all,'',{change:null}); assert.equal(odd.outcome,'refused'); assert.match(odd.summary,/^Merge readback mismatch\. Fix forward /); assert(!fs.existsSync(file('decision')));
 """)
 
+    def test_when_main_is_red_no_change_is_blamed(self):
+        self.journey(self.PLAIN + r"""
+const f=pr=>'file-'+pr, made=()=>calls().filter(args=>args[1]==='create').map(args=>args[args.indexOf('--title')+1]);
+delete data[8]; add(8); add(10);
+const all=[7,8,10], start=async()=>{ for(const pr of all) if(data[pr].state==='open') reviewed(pr); plain(); return run(); };
+const stopped=out=>{
+ assert.equal(out.outcome,'refused',JSON.stringify(out));
+ assert.equal(out.summary,'Main is red: its tests fail without any of these changes too. Nothing was merged and no change is to blame. Repair main first');
+ assert(!out.trace.some(r=>r.step==='left-out')); assert.equal(out.trace.filter(r=>r.stage==='result').length,1);
+ assert.equal(git('ls-remote','origin','refs/heads/land/*'),''); assert(!fs.existsSync(file('decision')));
+};
+// A file that is on main already fails the tests.
+data.base=commit('red-main',base,{broken:'x\n'}); data.breaks=['broken'];
+stopped(await start()); same(made(),['Land #7, #8, #10','Test main alone']);
+for(const pr of [8,10]) data[pr].state='closed';
+stopped(await start()); same(made(),['Land #7','Test main alone']);
+// The change that repairs main merges, and the others with it.
+for(const pr of [8,10]) data[pr].state='open';
+git('switch','-q','-c','repair',data.base); git('rm','-q','broken'); git('commit','-qm','repair'); git('push','-q','origin','repair');
+data[10]=pin(git('rev-parse','HEAD'));
+const repaired=await start(); assert.equal(repaired.outcome,'merged',JSON.stringify(repaired)); same(repaired.trace.at(-1).prs,all);
+// Main is green: it is tested once, and each change that breaks comes out, as before.
+for(const pr of all) Object.assign(data[pr],{state:'open',merged:false}); data.base=base; add(11); data[10]=data[11]; delete data[11];
+data.breaks=['file-8','file-11'];
+const found=await start(); assert.equal(found.outcome,'merged',JSON.stringify(found)); same(found.trace.at(-1).prs,[7]);
+same(found.trace.filter(r=>r.step==='left-out').map(r=>r.pr),[8,10]); assert.equal(made().filter(title=>title==='Test main alone').length,1);
+""")
+
     def test_override(self):
         self.journey(r"""
 const target=repo+'#7@'+head;
@@ -1492,6 +1520,38 @@ await reject('',/answered owner card/,[7],'',{change:null});
 sql("DELETE FROM transcript WHERE event->>'$.id'='risk'");
 decision('risk',ask,'approve','yes');
 assert.equal((await land('',[7],'',{change:null})).outcome,'merged');
+""")
+
+    def test_the_owners_no_holds_when_a_later_round_gives_the_fault_a_new_number(self):
+        self.journey(r"""
+const id='1-'+first.name+'-1', later='2-'+first.name+'-1', last='3-'+first.name+'-1', why='It charges twice.';
+const ask=()=>JSON.parse(fs.readFileSync(file('decision')));
+const forget=()=>sql("DELETE FROM transcript WHERE event->>'$.id'='risk'");
+const fix=(name,text)=>{ data[7]=pin(commit(name,data[7].head.sha,{'price.py':text})); };
+const tried=()=>{ fs.rmSync(file('decision'),{force:true}); return land('',[7],'',{change:null}); };
+says=()=>({findings:[note({breaks:why,serious:true})]});
+await review(); cli('settle','7',id,'follow-up','Later.','--owner');
+const asked=ask();
+cli('settle','7',id,'fixed'); fix('try-1',"print('a  b')\n");
+says=()=>({findings:[note({key:id,breaks:'It still charges twice.',serious:true})]});
+await review(); cli('settle','7',later,'declined','price.py:1 charges once.');
+const refused=async(as,said)=>{ const out=await tried(); assert.equal(out.outcome,'refused',JSON.stringify(out)); assert(out.summary.includes(as+': the owner '+said+' this fault. Fix it'),out.summary); assert(!fs.existsSync(file('decision')),'he is not asked again'); };
+await refused(later+' is '+id+' again','has not answered about');
+decision('risk',asked,'reject','no'); await refused(later+' is '+id+' again','said no to');
+// A third number, and one that nobody has to mark because the fault is older than the change.
+cli('settle','7',later,'fixed'); fix('try-2',"print('a   b')\n");
+says=()=>({findings:[note({key:later,breaks:'It charges twice at night.',serious:true,already:true})]});
+// The third round no longer rechecks the first number, but it still hears of the no.
+const {brief}=(await review()).agents[0], no=brief.slice(brief.indexOf('The owner said no to leaving these faults in.'),brief.indexOf('This change was reviewed before.'));
+assert.equal(no.split('\n')[1],id+': price.py:1 '+why); assert(no.includes('give its ID as the key')); same(no.trim().split('\n').length,2);
+await refused(last+' is '+id+' again','said no to');
+// A real repair ends it, and so does his yes.
+cli('settle','7',last,'fixed'); fix('try-3',"print('a    b')\n"); says=()=>({}); await review();
+assert.equal((await tried()).outcome,'merged');
+Object.assign(data[7],{state:'open',merged:false});
+fix('try-4',"print('a     b')\n"); says=()=>({findings:[note({key:id,breaks:'It charges twice again.',serious:true})]}); await review(); cli('settle','7','5-'+first.name+'-1','declined','It is meant to.');
+await refused('5-'+first.name+'-1 is '+id+' again','said no to');
+forget(); decision('risk',asked,'approve','yes'); assert.equal((await tried()).outcome,'merged');
 """)
 
     def test_only_the_claude_reviewer_leaves_plan_mode(self):
@@ -2842,6 +2902,30 @@ same(R.leftOpen(both),[
  'Findings for a follow-up:','#8: Typo. (next)',
  'Findings nobody marked:','#7: Unread.',
 ]);
+""")
+
+    def test_a_solved_doubt_is_only_counted_after_a_merge(self):
+        self.check(r"""
+const no=(seat,why)=>done(seat,{fits:false,fitsReason:why});
+const round=(record,head,found,...answers)=>answers.reduce((all,answer,i)=>R.addReview(all,all.rounds.length,answer,i?[]:found),R.newRound(record,at(head)));
+const marks=(record,kind,card,...ids)=>ids.reduce((all,id)=>R.addMark(all,id,mark(kind,'because',card)),record);
+const left='Findings left as they are:', count=n=>'#7: '+n+' solved doubt'+(n>1?'s':'')+' about the fit left out. Read with: change settle 7';
+const both=(record,coordinator,main)=>{ same(R.leftOpen([record]),coordinator); same(R.leftOpen([record],true),main); };
+// astra holds its doubt over two rounds and nova takes its own back. A finding that is no doubt stays.
+const one=marks(round(empty,'a',[risk],no(a,'It drops line 2.'),no(b,'It adds a page.')),'declined','','1-astra-1','1-astra-fits','1-nova-fits');
+const two=marks(round(one,'b',[],no(a,'It still drops line 2.'),done(b)),'declined','','2-astra-fits');
+const real='#7 (serious): '+risk.breaks+' (because)', held='#7 (serious): It still drops line 2. (because)';
+both(two,[left,real,held,count(2)],[left,real,held]);
+// All are solved: Main gets nothing, and the Coordinator the number.
+const doubts=marks(round(empty,'a',[],no(a,'It drops line 2.'),no(b,'It adds a page.')),'declined','','1-astra-fits','1-nova-fits');
+both(round(doubts,'b',[],done(a),done(b)),[count(2)],[]);
+// One left for later, and one the owner had a card for, stay.
+const asked=marks(marks(round(empty,'a',[],no(a,'It drops line 2.'),no(b,'It adds a page.')),'follow-up','card','1-astra-fits'),'declined','card','1-nova-fits');
+both(round(asked,'b',[],done(a),done(b)),[left,'#7 (serious): It adds a page. (because)','Findings for a follow-up:','#7 (serious): It drops line 2. (because)'],[left,'#7 (serious): It adds a page. (because)']);
+// A doubt repeats the last one of the same reviewer, so the answer to that one's card counts for it.
+const again=round(marks(doubts,'fixed','','1-nova-fits'),'b',[],no(a,'Line 2 is still not there.'),no(b,'It adds two pages.'));
+const card=marks(again,'declined','card','1-astra-fits');
+same(R.askedBefore(card),[{id:'2-astra-fits',before:'1-astra-fits'}]); same(R.askedBefore(again),[]);
 """)
 
     def test_what_a_reviewer_is_told(self):

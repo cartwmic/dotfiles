@@ -4,7 +4,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { appendAction } from "../../.local/share/agent-harness/change/actionlog.ts";
 import { intentBody } from "../../.local/share/agent-harness/change/intent.ts";
-import { askedRound, assignment, claimedLines, doubts, finished, fitsKey, fitsQuestion, lineKeys, madeUp, matchesExecution, mustHold, needsAnswer, newRound, withMark } from "../../.local/share/agent-harness/change/review.ts";
+import { askedRound, assignment, claimedLines, doubts, finished, fitsKey, fitsQuestion, lineKeys, madeUp, markKey, matchesExecution, mustHold, needsAnswer, newRound, withMark } from "../../.local/share/agent-harness/change/review.ts";
 import type { Finding, Reviewed } from "../../.local/share/agent-harness/change/review.ts";
 import { chunks, hunks, unitText } from "../../.local/share/agent-harness/change/units.ts";
 import { harnessOfInstance, loadSeatModels, modelOf } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
@@ -18,7 +18,7 @@ const { workflow, agent } = T3;
 type Payload = { repo: string; project: string; projectPath: string; pr: number; change_id: string; notifyThreadId?: string };
 // What one reviewer reads in this round: the diff from `from` to the head, and the fixes to recheck.
 // `settled` says what became of its last doubt and when to say it again, if the lead or the owner answered it.
-type Job = { seat: Reviewer; kind: "full" | "fixes"; from: string; conflict: boolean; fixed: Finding[]; before?: Reviewed; settled?: string; answered?: Answered[] };
+type Job = { seat: Reviewer; kind: "full" | "fixes"; from: string; conflict: boolean; fixed: Finding[]; before?: Reviewed; settled?: string; answered?: Answered[]; refused?: Finding[] };
 // A finding the lead declined or left for later, whoever raised it.
 type Answered = Finding & { mark: string; reason?: string };
 const Answer = Schema.Struct({
@@ -74,6 +74,8 @@ export function brief(p: Payload, item: Loaded, job: Job, all: string[], princip
     ...(job.answered?.length ? ["", "Already answered on this change, by the lead or the owner. Do not report one of these again, in other words either, unless its answer is wrong " +
       "or this diff makes it so. Then give its ID as the key, and say in breaks what the answer misses.",
       ...job.answered.map(({ id, where, breaks, mark, reason }) => id + ": " + where + " " + breaks + " Answer: " + mark + (reason ? ", " + reason : ""))] : []),
+    ...(job.refused?.length ? ["", "The owner said no to leaving these faults in. Report one that is still there or comes back, in other words or in another place too, and give its ID as the key.",
+      ...job.refused.map(({ id, where, breaks }) => id + ": " + where + " " + breaks)] : []),
     "", ...asked,
     ...(job.kind === "full" && hints.length ? ["", "Hints from a small model. They may be wrong.", ...hints] : []),
   ].join("\n");
@@ -171,8 +173,15 @@ workflow("review", {
       if (answer && card.key === fitsQuestion(record)?.key) return "The owner approved it all the same. Say it again only if this diff adds a new misfit.";
       return "The lead marked that " + mark.mark + " (" + mark.reason + "). Say it again only if that is wrong or this diff adds a new misfit.";
     };
+    // `land` holds a fault to the owner's no by its ID, so every later round has to name it.
+    const refused: Finding[] = [];
+    for (const item of record.findings) if (record.marks[item.id]?.card) {
+      const { choice = "approve" } = await io.evidence("answer", markKey(record, item.id)) ?? {};
+      if (choice !== "approve") refused.push(item);
+    }
     // A reviewer starts fresh each round, so it knows only what is told here. When its last answer was a doubt, `settled` tells what became of it.
     const answered = (seat: Reviewer, before?: Reviewed): Answered[] => (["declined", "follow-up"] as const).flatMap(mark => withMark(record, mark).map(finding => ({ ...finding, mark })))
+      .filter(({ id }) => !refused.some(item => item.id === id))
       .filter(({ key, reviewer }) => key !== "fits" || reviewer !== seat.name || !before || before.fits);
     const jobs: Job[] = [];
     for (const seat of reviewers.filter(seat => !finished(record.rounds[round - 1], seat))) {
@@ -182,7 +191,7 @@ workflow("review", {
       if (before && same && !fixed.length) {
         await saveAnswer(io, p, run.id, at, round, { ...before, kind: "unchanged" }, []);
         log("review", "unchanged", start, { reviewer: seat.name, head: item.head, round, covers, fits: before.fits, reason: "nothing changed since this reviewer last finished" });
-      } else jobs.push({ seat, kind: since ? "fixes" : "full", from, conflict, fixed, before, settled: settled(seat), answered: answered(seat, before) });
+      } else jobs.push({ seat, kind: since ? "fixes" : "full", from, conflict, fixed, before, settled: settled(seat), answered: answered(seat, before), refused });
     }
     return { item, at, round, jobs, start, all, reviewers, covers };
   });

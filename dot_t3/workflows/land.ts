@@ -57,10 +57,10 @@ function clients(p: Payload) {
     } finally {
       await git("update-ref", "-d", privateRef, combined.head);
     }
-    const body = pins.map(item => "Integrates #" + item.pr + " at " + item.head).join("\n") +
-      "\n\n" + [...new Set(pins.map(item => "Plane: " + field(item.body, "Plane")))].join("\n");
-    const url = await gh("pr", "create", "--base", "main", "--head", branch, "--title", "Land " +
-      pins.map(item => "#" + item.pr).join(", "), "--body", body);
+    const body = pins.length ? pins.map(item => "Integrates #" + item.pr + " at " + item.head).join("\n") +
+      "\n\n" + [...new Set(pins.map(item => "Plane: " + field(item.body, "Plane")))].join("\n") : "Runs the tests on main without any change. It is never merged.";
+    const url = await gh("pr", "create", "--base", "main", "--head", branch, "--title",
+      pins.length ? "Land " + pins.map(item => "#" + item.pr).join(", ") : "Test main alone", "--body", body);
     const number = Number(url.match(/\/pull\/(\d+)$/)?.[1]);
     if (!number) throw Error("Could not identify integration PR");
     const target = await pin(number);
@@ -307,16 +307,24 @@ workflow("land", {
       });
       return await then(target, combined);
     } finally {
-      if (pins.length > 1 || combined.head !== pins[0].head) await cleanup(combined.head);
+      if (combined.head !== pins[0]?.head) await cleanup(combined.head);
     }
   };
   // The tests fail with all of these PRs. Halve them until it is known with which one that starts: the PRs before it pass without it.
+  // First main alone: when that is red, no PR is to blame. The checks on main's own commit do not tell, because they reuse the result
+  // of the PR that was merged. Nor does a PR that is up to date with main: its tests ran earlier.
+  let green = "";
   const culprit = async (pins: Pin[], required: Protection, base: string): Promise<number> => {
+    const start = Date.now();
+    const passes = (count: number) => tested(pins.slice(0, count), required, null, base, async () => true).catch(error => { if (error.red) return false; throw error; });
+    if (green !== base && !await passes(0)) {
+      throw Object.assign(Error("Main is red: its tests fail without any of these changes too. Nothing was merged and no change is to blame. Repair main first"), { stage: "compose", start });
+    }
+    green = base;
     let good = 0, bad = pins.length;
     while (bad - good > 1) {
       const middle = (good + bad) >> 1;
-      const passes = await tested(pins.slice(0, middle), required, null, base, async () => true).catch(error => { if (error.red) return false; throw error; });
-      if (passes) good = middle; else bad = middle;
+      if (await passes(middle)) good = middle; else bad = middle;
     }
     return pins[bad - 1].pr;
   };
@@ -348,8 +356,7 @@ workflow("land", {
       return { merged, pins: pins.map(item => noteOf(p.repo, item)), override, start };
     }).catch(async error => {
       if (!p.ready || !error.red) throw error;
-      if (pins.length === 1) throw Object.assign(error, { pr: pins[0].pr });
-      throw Object.assign(error, { pr: await culprit(pins, required, base), message: "The tests fail when it is added to the others. " + error.message });
+      throw Object.assign(error, { pr: await culprit(pins, required, base), message: (pins.length > 1 ? "The tests fail when it is added to the others. " : "") + error.message });
     });
   };
   const land = async () => {
