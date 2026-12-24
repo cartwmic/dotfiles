@@ -410,6 +410,8 @@ class Home:
         templates = [str(p) for p in files if p.suffix == ".tmpl"] + [src for src, _ in modifiers]
         rendered = dict(zip(templates, self.templates(templates), strict=True))
         for src, dest in files.items():
+            if not rendered.get(str(src), "content").strip():
+                continue   # as chezmoi does with a template that renders empty
             path = self.home / dest
             path.parent.mkdir(parents=True, exist_ok=True)
             if src.suffix == ".tmpl":
@@ -922,6 +924,13 @@ class Installation(unittest.TestCase):
         self.addCleanup(settings.unlink)
         settings.write_text(json.dumps({"extensions": ["-" + extension.removeprefix(".pi/agent/")]}))
         self.assertEqual(check(pair, "cursor"), [("guard", "pi", "browse-only")])
+
+    def test_example_2_a_file_this_profile_does_not_have_is_not_asked_for(self):
+        door = ".local/share/agent-harness/hooks/door.json"
+        home = self.homes["personal", "all"]
+        self.assertFalse((home.home / door).exists())
+        found = hp.check_hooks(home.source, home.home, home.profile, home.spec["variants"], home.execute)
+        self.assertEqual([f["item"] for f in found if f["kind"] == "hook-file"], [])
 
     def test_when_t3_is_checked(self):
         fixture, _ = self.t3_home()

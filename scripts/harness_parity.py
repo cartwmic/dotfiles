@@ -751,6 +751,8 @@ def check_hooks(source, home, profile, variants, execute):
     scripts = set()
     for src, dest in files.items():
         expected = rendered[src].encode() if src in rendered else (source / src).read_bytes()
+        if src in rendered and not expected.strip():
+            continue   # chezmoi installs no file for a template that renders empty: this profile does not have it
         executable = src.name.startswith("executable_")
         if read_bytes(home / dest) != expected or (executable and not os.access(home / dest, os.X_OK)):
             yield failure("hook-file", profile, "pi" if PI_EXTENSIONS in src.parents else "hooks",
