@@ -37,8 +37,8 @@ after a merge, and (in a later change) the container start script. A bare `chezm
 
 --wait-installed applies nothing. It ends with exit 0 as soon as this machine has the change: a commit of main, or a pull request number (then the commit it merged as). Under run-and-wake it wakes a
 T3 thread, and no model runs meanwhile: `run-and-wake -- dotfiles-apply --wait-installed 2549`. The change is installed when the newest run in the log below that ended well holds it and left
-(`left`) no path that a file of the change makes; a file that is only included in another one is not seen. It reads the log every minute, and asks GitHub every five minutes until the pull request is merged.
-Exit 1: the pull request was closed, or 24 hours are over.
+(`left`) no path that a file of the change makes; a file that is only included in another one is not seen. A script that runs on every apply is never pending, so it does not count. It reads the log every minute, and asks GitHub every five minutes until the pull request is merged.
+Exit 1: the pull request was closed.
 
 --dry-run asks the gate and says what it would do, and moves and applies nothing.
 
@@ -62,7 +62,7 @@ A stop file holds a run: while ~/.local/state/dotfiles-apply/stop exists (its te
 Create it to hold an apply that a tool is about to make; remove it to let runs go on.
 With --kept-commit a T3 update on this host holds the run the same way, at the same moments.
 
-Every run, a refused one too, appends one JSON line to ~/.local/state/dotfiles-apply/log.jsonl: ts, duration_ms, action "apply" ("wait-installed" for a wait, whose outcomes are installed, closed and gave-up), outcome, exit,
+Every run, a refused one too, appends one JSON line to ~/.local/state/dotfiles-apply/log.jsonl: ts, duration_ms, action "apply" ("wait-installed" for a wait, whose outcomes are installed and closed), outcome, exit,
 asked (the sha it was given or the checkout's base), commit (the tested commit), run (the CI run that tested it, "kgate receipts of #N, #M" for a curated apply, or "--kept-commit"), curated, prs, paths (what was applied), scripts (what a script said that this run started for a named or current file), requested (the paths named),
 left (the paths --leave-pending named), open_runs (the ids of the open runs it stopped on), allowed_runs (the ids of open runs overridden with --allow-open-run),
 whole, dry_run, caller (the T3, Codex or Claude session id when the environment gives one) and reason. Outcomes: applied, nothing-to-do (no file to apply; `scripts` says when a script still did something), dry-run; wrong usage: usage (exit 2);
@@ -93,7 +93,7 @@ CALLER_VARIABLES = (("t3", "T3CODE_THREAD_ID"), ("codex", "CODEX_THREAD_ID"), ("
 OPEN_RUN_WORKFLOWS = ("change", "merge-gate", "vouch")   # the runs a change to a workflow file must not break: their saved steps may not load under new workflow code
 OPEN_RUN_STATUSES = ("running", "waiting", "paused")
 REPO = "cartwmic/dotfiles"
-READ_LOG_S, ASK_GITHUB_S, WAIT_LIMIT_S = 60, 300, 24 * 3600   # --wait-installed
+READ_LOG_S, ASK_GITHUB_S = 60, 300   # --wait-installed
 WORKFLOW_SOURCE = "dot_t3/workflows/"   # where the workflow files sit in the source checkout
 
 
@@ -569,31 +569,26 @@ def still_left(row, files, source):
     for path in row["left"]:
         made_by = chezmoi("source-path", normalize(path, home), check=False).stdout.strip()
         made_by = made_by and os.path.relpath(made_by, source)
-        if made_by and any((name + "/").startswith(made_by + "/") for name in files):
+        if made_by and not always_runs(normalize(path, home)) and any((name + "/").startswith(made_by + "/") for name in files):
             found.append(path)
     return found
 
 
 def wait_installed(change, source, record, clock=time.monotonic, sleep=time.sleep):
-    """Return 0 once the commit or pull request `change` is installed here; stop when it was closed or the time is over."""
-    commit, files, seen, held = None, [], None, []
-    if SHA.fullmatch(change):
-        commit, files = change, git(source, "diff", "--name-only", change + "^1", change, check=False).stdout.splitlines()
-    end = clock() + WAIT_LIMIT_S
+    """Return 0 once the commit or pull request `change` is installed here; stop when it was closed."""
+    commit, files, seen = change if SHA.fullmatch(change) else None, [], None
     ask_at = clock()
-    while clock() < end:
+    while True:
         if not commit and clock() >= ask_at:
             (commit, files), ask_at = merged_as(change.lstrip("#")), clock() + ASK_GITHUB_S
         row = last_installed() if commit else None
         if row and row != seen and git(source, "merge-base", "--is-ancestor", commit, row["commit"], check=False).returncode == 0:
-            seen, held = row, still_left(row, files, source)
-            if not held:
+            seen, files = row, files or git(source, "diff", "--name-only", commit + "^1", commit).stdout.splitlines()
+            if not still_left(row, files, source):
                 record.update(outcome="installed", commit=row["commit"])
                 print("dotfiles-apply: %s is installed here, with commit %s at %s" % (change, row["commit"][:12], row["ts"]))
                 return 0
         sleep(READ_LOG_S)
-    raise Stop("gave-up", "%s was not installed here within %d hours%s. Find out why, or start the wait again." % (
-        change, WAIT_LIMIT_S // 3600, "; these paths of it were left for later: " + ", ".join(held) if held else ""))
 
 
 def follow_agent_host():
@@ -679,7 +674,7 @@ def main(argv):
     parser.add_argument("--take-source", action="append", default=[], metavar="PATH", help="with --kept-commit: a path edited here by hand; save that copy and take ours (repeatable)")
     parser.add_argument("--allow-open-run", action="append", default=[], metavar="RUN_ID",
                         help="go ahead with a workflow-file change although this open change, merge-gate or vouch run is open (repeatable: one per run; the stop names the ids)")
-    parser.add_argument("--wait-installed", metavar="SHA|PR", help="apply nothing: end once this commit of main, or this pull request, is installed here (24 hours at most)")
+    parser.add_argument("--wait-installed", metavar="SHA|PR", help="apply nothing: end once this commit of main, or this pull request, is installed here")
     parser.add_argument("paths", nargs="*", metavar="PATH", help="destination paths to apply (default: the whole commit)")
     started = time.time()
     record = {"ts": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "action": "apply", "asked": None, "commit": None, "run": None,
@@ -690,7 +685,7 @@ def main(argv):
             args = parser.parse_args(argv)
         except SystemExit:  # --help: argparse prints it and exits 0, and that is no run
             return 0
-        if args.wait_installed:
+        if args.wait_installed is not None:
             record.update(action="wait-installed", asked=args.wait_installed, dry_run=False)
             if vars(args) != vars(parser.parse_args(["--wait-installed", args.wait_installed])) or not re.fullmatch(r"#?\d{1,6}|" + SHA.pattern, args.wait_installed):
                 raise Usage("--wait-installed takes one commit sha of 7 to 40 hex digits or one pull request number, and nothing else")
@@ -707,7 +702,7 @@ def main(argv):
             raise Usage("--allow-open-run takes a run id, not an empty value")
         args.allow_open_run = [run_id.strip() for run_id in args.allow_open_run]
         home, source = check_profile()
-        code = wait_installed(args.wait_installed, source, record) if args.wait_installed else apply(args, record, home, source, argv)
+        code = wait_installed(args.wait_installed, source, record) if args.wait_installed is not None else apply(args, record, home, source, argv)
     except Usage as usage:
         record.update(outcome="usage", reason=str(usage)[:300])
         print("dotfiles-apply: wrong usage: %s (see --help)" % usage, file=sys.stderr)

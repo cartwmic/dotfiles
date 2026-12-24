@@ -388,9 +388,8 @@ interface Alerted {
   orphans: Record<string, string>;
   stewards: Record<string, string>;
   failures: Record<string, string>;
-  // Leads that were reminded (thread id -> the stop), and the time of the first scan that looked for them, in ms.
+  // Leads that were reminded (thread id -> the stop).
   leads: Record<string, LeadMark>;
-  leadsSince: number;
   // Hold id -> first seen in ms.
   // released:state:<id> -> last observed release in ms, retained across later parks.
   holdAnchor: Record<string, string>;
@@ -401,7 +400,7 @@ interface Alerted {
 export interface AllowanceState { checkedAt: number; marks: Record<string, unknown> }
 
 function readAlerted(file: string): Alerted {
-  const empty: Alerted = { sourceErrors: {}, crashes: {}, main: {}, holdAnchor: {}, plane: {}, planeStale: "", wake: {}, link: {}, seen: {}, approval: {}, runs: {}, rows: {}, agentCheck: "", threads: {}, threadFailStreak: 0, orphans: {}, stewards: {}, failures: {}, leads: {}, leadsSince: 0, untold: { main: [], stuck: [], marker: "" } };
+  const empty: Alerted = { sourceErrors: {}, crashes: {}, main: {}, holdAnchor: {}, plane: {}, planeStale: "", wake: {}, link: {}, seen: {}, approval: {}, runs: {}, rows: {}, agentCheck: "", threads: {}, threadFailStreak: 0, orphans: {}, stewards: {}, failures: {}, leads: {}, untold: { main: [], stuck: [], marker: "" } };
   try {
     const raw = JSON.parse(fs.readFileSync(file, "utf8"));
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return empty;
@@ -413,7 +412,7 @@ function readAlerted(file: string): Alerted {
     const lines = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x) => typeof x === "string") : []);
     // A state file from before 2026-12-24 can hold untold lines under `lostNotices` too. Only the keys named here are kept, so what an older version saved beside them drops out.
     const untold = { main: lines(raw.untold?.main), stuck: [...lines(raw.untold?.stuck), ...lines(raw.untold?.lostNotices)], marker: typeof raw.untold?.marker === "string" ? raw.untold.marker : "" };
-    return { ...(raw.allowances ? { allowances: raw.allowances } : {}), untold, sourceErrors: map(raw.sourceErrors), crashes: map(raw.crashes), main: map(raw.main), holdAnchor: map(raw.holdAnchor), plane: map(raw.plane), planeStale: typeof raw.planeStale === "string" ? raw.planeStale : "", wake: map(raw.wake), link: map(raw.link), seen: map(raw.seen), approval: map(raw.approval), runs: map(raw.runs), rows: map(raw.rows), agentCheck: typeof raw.agentCheck === "string" ? raw.agentCheck : "", threads: map(raw.threads), threadFailStreak: Number.isInteger(raw.threadFailStreak) && raw.threadFailStreak >= 0 ? raw.threadFailStreak : 0, orphans: map(raw.orphans), stewards: map(raw.stewards), failures: map(raw.failures), leads: leadMarks(raw.leads), leadsSince: Number(raw.leadsSince) || 0 };
+    return { ...(raw.allowances ? { allowances: raw.allowances } : {}), untold, sourceErrors: map(raw.sourceErrors), crashes: map(raw.crashes), main: map(raw.main), holdAnchor: map(raw.holdAnchor), plane: map(raw.plane), planeStale: typeof raw.planeStale === "string" ? raw.planeStale : "", wake: map(raw.wake), link: map(raw.link), seen: map(raw.seen), approval: map(raw.approval), runs: map(raw.runs), rows: map(raw.rows), agentCheck: typeof raw.agentCheck === "string" ? raw.agentCheck : "", threads: map(raw.threads), threadFailStreak: Number.isInteger(raw.threadFailStreak) && raw.threadFailStreak >= 0 ? raw.threadFailStreak : 0, orphans: map(raw.orphans), stewards: map(raw.stewards), failures: map(raw.failures), leads: leadMarks(raw.leads)};
   } catch {
     return empty; // no file yet, or a damaged one: nothing is remembered, so the worst case is one repeated alert
   }
@@ -1060,15 +1059,14 @@ WHERE t.archived_at IS NULL AND t.deleted_at IS NULL AND t.thread_id NOT LIKE 'w
   AND json_extract(t.payload_json,'$.handoff.state') IS NOT 'departed'
   AND (SELECT json_extract(m.payload_json,'$.text') FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id AND m.role = 'user' ORDER BY m.created_at LIMIT 1) LIKE 'Seat: Lead%';`;
 
-// The leads to remind and the ones the Coordinator is told about. It forgets the leads that are not open any more. Only a stop after the first scan (`since`) counts, so the chats that were open before this check
-// existed are left alone.
-export function dueLeads(rows: LeadRow[], marks: Record<string, LeadMark>, since: number, now: number): { remind: LeadStop[]; tell: LeadStop[] } {
+// The leads to remind and the ones the Coordinator is told about. It forgets the leads that are not open any more.
+export function dueLeads(rows: LeadRow[], marks: Record<string, LeadMark>, now: number): { remind: LeadStop[]; tell: LeadStop[] } {
   const open = new Set(rows.map((r) => r.thread_id));
   for (const id of Object.keys(marks)) if (!open.has(id)) delete marks[id];
   const due: { remind: LeadStop[]; tell: LeadStop[] } = { remind: [], tell: [] };
   for (const { thread_id: threadId, stop, ended, excused } of rows) {
     const at = Date.parse(ended);
-    if (excused || !(at > since)) continue;
+    if (excused || !at) continue;
     const mark = marks[threadId]?.stop === stop ? marks[threadId] : undefined;
     if (mark?.told || now - Math.max(at, mark?.remindedAt ?? 0) < LEAD_WAIT_MS) continue;
     due[mark ? "tell" : "remind"].push({ threadId, stop, minutes: Math.floor((now - at) / 60_000) });
@@ -1098,8 +1096,7 @@ function threadsWithJobs(): Set<unknown> {
 async function scanLeads(now: number, dbPath: string, sqliteBin: string, alerted: Alerted, found: Candidates, held: Set<string>): Promise<LeadStop[]> {
   const rows = (await sqliteRows(sqliteBin, dbPath, LEADS_SQL(new Date(now).toISOString(), new Date(now - LEAD_WAIT_MS).toISOString()))) as unknown as LeadRow[];
   const working = rows.some((r) => !r.excused) ? threadsWithJobs() : new Set();
-  alerted.leadsSince ||= now;
-  const due = dueLeads(rows.map((r) => ({ ...r, excused: r.excused || held.has(r.thread_id) || working.has(r.thread_id) ? 1 : 0 })), alerted.leads, alerted.leadsSince, now);
+  const due = dueLeads(rows.map((r) => ({ ...r, excused: r.excused || held.has(r.thread_id) || working.has(r.thread_id) ? 1 : 0 })), alerted.leads, now);
   found.leadsToRemind = due.remind;
   for (const { threadId, minutes } of due.tell) {
     alerted.leads[threadId].told = true;

@@ -136,15 +136,14 @@ fs.rmSync(note);
 same(await who(310), ['held'], 'no longer held');
 """)
 
-    def test_leads_that_were_open_before_the_first_scan_are_left_alone(self):
+    def test_a_lead_that_stopped_before_the_first_scan_is_reminded_too(self):
         scenario("lead-first-scan", r"""
 fs.mkdirSync(opsDir, {recursive: true});
 const file = path.join(opsDir, 'watchdog-alerted.json');
 fs.writeFileSync(file, JSON.stringify({quiet: {old: {key: 'm|60', msgId: 'm', verdict: 'handoff'}}, quietTries: {old: {key: 'm|60', msgId: 'm', n: 1, attempts: 1, retryAfter: 1}}}));
 chats = {old: lead()};
-same(await who(1), [], 'the first scan, after the stop');
+same(await who(300), ['old'], 'the first scan, hours after the stop');
 same(Object.keys(JSON.parse(fs.readFileSync(file, 'utf8'))).filter((k) => k.startsWith('quiet')), [], 'what the old check saved is dropped');
-same(await who(300), [], 'a stop from before');
 """)
 
 
@@ -185,18 +184,18 @@ class Rule(unittest.TestCase):
 const {dueLeads} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
 const MIN = 60_000, at = (m) => new Date(m * MIN).toISOString();
 const row = (over = {}) => ({thread_id: 'one', title: 'One', stop: at(1), ended: at(10), excused: 0, ...over});
-const due = (now, mark, over, since = 0) => { const d = dueLeads([row(over)], mark ? {one: mark} : {}, since * MIN, now * MIN); return [d.remind.length, d.tell.length]; };
+const due = (now, mark, over) => { const d = dueLeads([row(over)], mark ? {one: mark} : {}, now * MIN); return [d.remind.length, d.tell.length]; };
 const mark = (remindedAt, over = {}) => ({stop: at(1), remindedAt: remindedAt * MIN, told: false, ...over});
 for (const [what, got, expected] of [
   ['44 minutes after the stop', due(54), [0, 0]], ['45 minutes after it', due(55), [1, 0]], ['with an alarm', due(55, undefined, {excused: 1}), [0, 0]],
-  ['a stop before the first scan', due(55, undefined, {}, 10), [0, 0]], ['no run has ended', due(55, undefined, {ended: null}), [0, 0]],
+  ['no run has ended', due(55, undefined, {ended: null}), [0, 0]],
   ['44 minutes after a reminder that started no turn', due(99, mark(55)), [0, 0]], ['45 minutes after it', due(100, mark(55)), [0, 1]],
   ['44 minutes after the turn of the reminder', due(104, mark(55), {ended: at(60)}), [0, 0]], ['45 minutes after it', due(105, mark(55), {ended: at(60)}), [0, 1]],
   ['told', due(5000, mark(55, {told: true})), [0, 0]], ['44 minutes after the next stop', due(244, mark(55, {told: true}), {stop: at(190), ended: at(200)}), [0, 0]],
   ['45 minutes after it', due(245, mark(55, {told: true}), {stop: at(190), ended: at(200)}), [1, 0]],
 ]) same(got, expected, what);
 const marks = {one: mark(1), closed: mark(1)};
-dueLeads([row()], marks, 0, 0);
+dueLeads([row()], marks, 0);
 same(Object.keys(marks), ['one'], 'a chat that is not open any more is forgotten');
 console.log(JSON.stringify({ok: true}));
 """)
@@ -208,11 +207,12 @@ class Failures(unittest.TestCase):
 await begin();
 chats = {one: lead()};
 lost = true;
-const before = JSON.parse(fs.readFileSync(path.join(opsDir, 'watchdog-alerted.json'), 'utf8')).leadsSince;
+const saved = () => JSON.stringify(JSON.parse(fs.readFileSync(path.join(opsDir, 'watchdog-alerted.json'), 'utf8')).leads);
+const before = saved();
 const sent = await look(300);
 same([sent.length, sent[0][0], sent[0][1].includes('cannot read which leads have an alarm')], [1, 'coord-thread', true], 'told as a check that does not work');
 same(await who(310), [], 'once');
-same(JSON.parse(fs.readFileSync(path.join(opsDir, 'watchdog-alerted.json'), 'utf8')).leadsSince, before, 'and nothing changed');
+same(saved(), before, 'and nothing changed');
 lost = false;
 same(await who(320), ['one'], 'it works again');
 """)

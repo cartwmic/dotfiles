@@ -1092,16 +1092,17 @@ esac
         later = self.commit("later")
         self.set_green(later)
         self.assertEqual(self.apply("--contains", later, ".b", "--leave-pending", ".a").returncode, 0)
-        self.assertEqual(self.wait(change), (1, "gave-up", 24 * 60))
         self.assertEqual(self.wait(later), (0, "installed", 0), "the change that was installed whole")
         self.gh("MERGED", later, ["dot_a"])
         self.assertEqual(self.wait("12", lambda: None, lambda: self.assertEqual(self.apply("--contains", later, ".a").returncode, 0)), (0, "installed", 2))
 
-    def test_a_wait_gives_up_after_24_hours(self):
-        self.assertEqual(self.wait(self.change_a()), (1, "gave-up", 24 * 60))
+    def test_a_wait_for_a_change_that_is_installed_after_two_days_ends_then(self):
+        self.assertEqual(self.apply("--contains", self.base).returncode, 0)
+        change = self.change_a()
+        self.assertEqual(self.wait(change, *[lambda: None] * 2880, lambda: self.apply("--contains", change, ".a")), (0, "installed", 2881))
 
     def test_a_wait_takes_one_change_and_nothing_else(self):
-        for args in (["--wait-installed", "main"], ["--wait-installed", self.base, ".a"], ["--wait-installed", self.base, "--dry-run"], ["--dry-run", "--wait-installed=" + self.base]):
+        for args in (["--wait-installed", "main"], ["--wait-installed", self.base, ".a"], ["--wait-installed", self.base, "--dry-run"], ["--dry-run", "--wait-installed=" + self.base], ["--wait-installed", ""]):
             self.assertEqual(self.apply(*args).returncode, 2, args)
 
     # --- open runs: a workflow file is not changed while a change, merge-gate or vouch run is open ------------------------------------
