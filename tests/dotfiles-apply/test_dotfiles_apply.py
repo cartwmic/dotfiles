@@ -1021,9 +1021,9 @@ esac
 
     # --- --wait-installed: the end of the command is the alarm -------------------------------------------------------------------------
 
-    def gh(self, state, commit=None):
+    def gh(self, state, commit=None, files=()):
         """A stub `gh` that gives a pull request as the real one does, and counts how often it was asked."""
-        self.install("gh", "#!/bin/sh\necho \"$*\" >> '%s'\necho '%s'\n" % (self.tmp / "gh.log", json.dumps({"state": state, "mergeCommit": commit and {"oid": commit}})))
+        self.install("gh", "#!/bin/sh\necho \"$*\" >> '%s'\necho '%s'\n" % (self.tmp / "gh.log", json.dumps({"state": state, "mergeCommit": commit and {"oid": commit}, "files": [{"path": name} for name in files]})))
 
     def wait(self, change, *steps):
         """What the wait returns, and the minutes it took on a clock that only its own sleeps move. At each sleep the next of `steps` runs."""
@@ -1081,15 +1081,27 @@ esac
         self.apply("--contains", change, ".a")
         self.gh("OPEN")
         self.assertEqual(self.wait("12", *[lambda: None] * 6, lambda: self.gh("MERGED", change)), (0, "installed", 10))
-        self.assertEqual((self.tmp / "gh.log").read_text().splitlines(), ["pr view 12 --repo cartwmic/dotfiles --json state,mergeCommit"] * 3)
+        self.assertEqual((self.tmp / "gh.log").read_text().splitlines(), ["pr view 12 --repo cartwmic/dotfiles --json state,mergeCommit,files"] * 3)
         self.gh("CLOSED")
         self.assertEqual(self.wait("12"), (1, "closed", 0))
+
+    def test_a_wait_goes_on_while_a_file_of_the_change_is_left_for_later(self):
+        self.assertEqual(self.apply("--contains", self.base).returncode, 0)
+        change = self.change_a()
+        self.write("dot_b", "two\n")
+        later = self.commit("later")
+        self.set_green(later)
+        self.assertEqual(self.apply("--contains", later, ".b", "--leave-pending", ".a").returncode, 0)
+        self.assertEqual(self.wait(change), (1, "gave-up", 24 * 60))
+        self.assertEqual(self.wait(later), (0, "installed", 0), "the change that was installed whole")
+        self.gh("MERGED", later, ["dot_a"])
+        self.assertEqual(self.wait("12", lambda: None, lambda: self.assertEqual(self.apply("--contains", later, ".a").returncode, 0)), (0, "installed", 2))
 
     def test_a_wait_gives_up_after_24_hours(self):
         self.assertEqual(self.wait(self.change_a()), (1, "gave-up", 24 * 60))
 
     def test_a_wait_takes_one_change_and_nothing_else(self):
-        for args in (["--wait-installed", "main"], ["--wait-installed", self.base, ".a"], ["--wait-installed", self.base, "--dry-run"]):
+        for args in (["--wait-installed", "main"], ["--wait-installed", self.base, ".a"], ["--wait-installed", self.base, "--dry-run"], ["--dry-run", "--wait-installed=" + self.base]):
             self.assertEqual(self.apply(*args).returncode, 2, args)
 
     # --- open runs: a workflow file is not changed while a change, merge-gate or vouch run is open ------------------------------------

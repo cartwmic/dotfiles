@@ -36,8 +36,8 @@ after a merge, and (in a later change) the container start script. A bare `chezm
   4. It checks again and exits 1 unless nothing it was asked to apply is still pending.
 
 --wait-installed applies nothing. It ends with exit 0 as soon as this machine has the change: a commit of main, or a pull request number (then the commit it merged as). Under run-and-wake it wakes a
-T3 thread, and no model runs meanwhile: `run-and-wake -- dotfiles-apply --wait-installed 2549`. The change is installed when the newest run in the log below that ended well holds it. Such a run has
-applied everything pending but the paths it was told to leave (`left`), and those are printed. It reads the log every minute, and asks GitHub every five minutes until the pull request is merged.
+T3 thread, and no model runs meanwhile: `run-and-wake -- dotfiles-apply --wait-installed 2549`. The change is installed when the newest run in the log below that ended well holds it and left
+(`left`) no path that a file of the change makes; a file that is only included in another one is not seen. It reads the log every minute, and asks GitHub every five minutes until the pull request is merged.
 Exit 1: the pull request was closed, or 24 hours are over.
 
 --dry-run asks the gate and says what it would do, and moves and applies nothing.
@@ -552,32 +552,48 @@ def last_installed():
 
 
 def merged_as(number):
-    """The commit on main that a pull request merged as, or None while it is open or GitHub does not answer. Stops when it was closed."""
+    """The commit on main that a pull request merged as, and the files it changed. (None, []) while it is open or GitHub does not answer. Stops when it was closed."""
     try:
-        got = subprocess.run(["gh", "pr", "view", number, "--repo", REPO, "--json", "state,mergeCommit"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+        got = subprocess.run(["gh", "pr", "view", number, "--repo", REPO, "--json", "state,mergeCommit,files"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
         found = json.loads(got.stdout)
     except (OSError, ValueError, subprocess.TimeoutExpired):
-        return None
+        return None, []
     if found["state"] == "CLOSED":
         raise Stop("closed", "pull request #%s was closed and not merged, so it will not be installed." % number)
-    return (found["mergeCommit"] or {}).get("oid")
+    return (found["mergeCommit"] or {}).get("oid"), [entry["path"] for entry in found["files"]]
+
+
+def still_left(row, files, source):
+    """The paths that the run in this log line left for later and that these files of the repository make."""
+    home, found = os.path.expanduser("~"), []
+    for path in row["left"]:
+        made_by = chezmoi("source-path", normalize(path, home), check=False).stdout.strip()
+        made_by = made_by and os.path.relpath(made_by, source)
+        if made_by and any((name + "/").startswith(made_by + "/") for name in files):
+            found.append(path)
+    return found
 
 
 def wait_installed(change, source, record, clock=time.monotonic, sleep=time.sleep):
     """Return 0 once the commit or pull request `change` is installed here; stop when it was closed or the time is over."""
-    commit = change if SHA.fullmatch(change) else None
+    commit, files, seen, held = None, [], None, []
+    if SHA.fullmatch(change):
+        commit, files = change, git(source, "diff", "--name-only", change + "^1", change, check=False).stdout.splitlines()
     end = clock() + WAIT_LIMIT_S
     ask_at = clock()
     while clock() < end:
         if not commit and clock() >= ask_at:
-            commit, ask_at = merged_as(change.lstrip("#")), clock() + ASK_GITHUB_S
+            (commit, files), ask_at = merged_as(change.lstrip("#")), clock() + ASK_GITHUB_S
         row = last_installed() if commit else None
-        if row and git(source, "merge-base", "--is-ancestor", commit, row["commit"], check=False).returncode == 0:
-            record.update(outcome="installed", commit=row["commit"])
-            print("dotfiles-apply: %s is installed here, with commit %s at %s%s" % (change, row["commit"][:12], row["ts"], "; left for a later run: " + ", ".join(row["left"]) if row["left"] else ""))
-            return 0
+        if row and row != seen and git(source, "merge-base", "--is-ancestor", commit, row["commit"], check=False).returncode == 0:
+            seen, held = row, still_left(row, files, source)
+            if not held:
+                record.update(outcome="installed", commit=row["commit"])
+                print("dotfiles-apply: %s is installed here, with commit %s at %s" % (change, row["commit"][:12], row["ts"]))
+                return 0
         sleep(READ_LOG_S)
-    raise Stop("gave-up", "%s was not installed here within %d hours. Find out why, or start the wait again." % (change, WAIT_LIMIT_S // 3600))
+    raise Stop("gave-up", "%s was not installed here within %d hours%s. Find out why, or start the wait again." % (
+        change, WAIT_LIMIT_S // 3600, "; these paths of it were left for later: " + ", ".join(held) if held else ""))
 
 
 def follow_agent_host():
@@ -676,7 +692,7 @@ def main(argv):
             return 0
         if args.wait_installed:
             record.update(action="wait-installed", asked=args.wait_installed, dry_run=False)
-            if len(argv) > (1 if "=" in argv[0] else 2) or not re.fullmatch(r"#?\d{1,6}|" + SHA.pattern, args.wait_installed):
+            if vars(args) != vars(parser.parse_args(["--wait-installed", args.wait_installed])) or not re.fullmatch(r"#?\d{1,6}|" + SHA.pattern, args.wait_installed):
                 raise Usage("--wait-installed takes one commit sha of 7 to 40 hex digits or one pull request number, and nothing else")
         if args.kept_commit:
             if args.contains or args.paths:

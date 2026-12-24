@@ -294,7 +294,32 @@ def make_resolver(out):
         if hits:
             cand = hits[0]["origin"]
         return next((thread_of[p] for p in real(cand) if p in thread_of), "-")
-    return resolve
+    return resolve{{ if eq .profile "personal" }}
+
+
+def watchdog_handoffs():
+    """When the watchdog told the Coordinator about a lead that stopped without an alarm, as (utc datetime, set of that one thread). Read once per settle."""
+    path = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state"), "agent-ops", "workflows.jsonl")
+    found = []
+    if not os.path.exists(path):
+        return found
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            if "watchdog-lead" not in line:
+                continue
+            try:
+                row = json.loads(line)
+                if row.get("action") == "watchdog-lead" and row.get("outcome") == "told-coordinator":
+                    found.append((parse(row["utc"]), {row["threadId"]}))
+            except (ValueError, KeyError, TypeError, AttributeError):
+                continue
+    return found
+
+
+def noticed_since(handoffs, thread, since):
+    """Did the watchdog tell the Coordinator about this thread at or after `since` (a datetime)?"""
+    return any(utc >= since and thread in threads for utc, threads in handoffs)
+#{{ else }}
 
 
 def watchdog_handoffs():
@@ -321,7 +346,7 @@ def watchdog_handoffs():
 
 def noticed_since(handoffs, thread, since):
     """Did a `watchdog-quiet` notice, at or after `since` (a datetime), call this thread `handoff`?"""
-    return any(utc >= since and thread in threads for utc, threads in handoffs)
+    return any(utc >= since and thread in threads for utc, threads in handoffs){{ end }}
 
 
 def obligation_time(value, fallback):
