@@ -55,7 +55,7 @@ Where it runs:
 
 - **One named test runs here**, at low priority, one at a time (the lock `/tmp/omarchy-tests.lock`). It has one minute from the moment you ask, the wait for the lock included. Not done by then: it is stopped with every process it started, one line says so, and it runs on the cluster. Nothing the stopped run printed is shown; only the cluster's result counts. Because of that, a named test's output comes when the test ends, not while it runs. Files the stopped run wrote in the checkout stay, and the cluster gets them with the rest of the tree.
 - **Everything else runs on the cluster from the start**, with the repo's `kgate.toml` and the same queue, record and exit codes as `kgate -- CMD`. A JavaScript test in a folder with a `package-lock.json` gets `npm ci` first, since `node_modules` is not sent.
-- **A repo with no `kgate.toml`** follows the same rules with the standard set-up. An unknown repository runs nothing here, not even one named test (see "Any repository"). A folder that is in no git repository runs here, one at a time through the same lock, with no limit.
+- **A repo with no `kgate.toml`** follows the same rules with the standard set-up. An unknown repository runs nothing here, not even one named test (see "Any repository"). A folder that is in no git repository runs here, one at a time through the same lock, with no limit. A repository that git refuses to read (one of another user) runs nowhere.
 - **A full cluster means waiting**, and it says so. If the job never gets a place the last line starts `NEVER RAN`. Nothing falls back to this computer.
 - **A run that kgate ended itself is neither a pass nor a fail**, and the last line says which of two it was. `NEVER RAN`: kgate had not begun to start the test here or to hand it to a pod. `NO RESULT`: it had, so the test may have run, in part or whole. That covers a stop, a lost connection and a wrong tool version. In doubt it is NO RESULT. A named test that was stopped here after its minute and then got no place on the cluster says both: `NEVER RAN on the cluster`, and that it ran here and was stopped.
 
@@ -76,13 +76,14 @@ On the personal profile `kgate` takes any git repository. Two questions decide w
 | | Ours | Unknown |
 |---|---|---|
 | `kgate.toml` in the repository | read | not read: it could ask for passwords |
+| `--profile FILE` | any file | a file outside the repository |
 | Secrets, Docker, another cluster | as the settings file says | refused, also with `--profile` |
 | Network | as before | the internet only |
 | Home folder and download cache | the machine's, shared by jobs | empty at the start, gone at the end, in the job's own memory |
-| The clone's git settings | sent | only what git needs to read the folder, and the origin address without a login |
+| The clone's git folder | sent, as in "What it does" | only what git needs to read it: no hooks, no included files, and the settings without any login or command |
 | `kgate test` | one named test here, the rest on the cluster | everything on the cluster |
 
-- **The network rule** is in the homelab repository (`k8s/kgate`). It selects the pod label `kgate-code: unknown`, which `kgate` puts on every such job. Before the job reads a file of the repository, it tries the cluster's own address. While that answers, the rule is not in force there: the job tries for 10 seconds, then ends as 69 and nothing has run.
+- **The network rule** is in the homelab repository (`k8s/kgate`). It selects the pod label `kgate-code: unknown`, which `kgate` puts on every such job. Before the job reads a file of the repository, it tries the cluster's own address. While that answers, the rule is not in force there: the job tries for 10 seconds, then ends as 69 and nothing has run. It goes on after three tries in a row without an answer; a refused connection counts as an answer.
 - **Languages.** Rust, Python, Node and Bun are on the standard image. A command that starts with `go`, `java`, `mvn`, `gradle`, `ruby`, `bundle`, `rake`, `rspec` or `uv` is refused at once, and the message has the command that fetches the language inside the job.
 - **No job carries a login to the cluster**, ours or unknown.
 - **The way back** is one setting: `anyRepository = false` under `[kgate]` in `.chezmoidata.toml`, then apply. `kgate` then refuses a repository without a `kgate.toml`, and asks nobody whose it is.

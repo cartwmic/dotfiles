@@ -1,7 +1,7 @@
 """Tests for a repository without settings and for unknown code (docs/kgate.md, "Any repository").
 
 The client runs with the fake cluster of test_kgate, whose fake pod runs kgate's own pod side as a process. The cluster's own address, which an unknown job tries before anything
-else, is a port of this machine: one nobody listens on is what the network rule looks like, one that answers is a cluster without the rule.
+else, is the broadcast address here: no connection to it ever leaves, which is what the network rule looks like. A port of this machine that answers is a cluster without the rule.
 """
 import json
 import os
@@ -73,15 +73,21 @@ class Rule(unittest.TestCase):
 
         def connect(at, timeout):
             self.assertEqual(at, ("10.0.0.1", 443))
-            if next(tries, answers[-1]):
+            answer = next(tries, answers[-1])
+            if answer is True:
                 return socket.socket()
-            raise TimeoutError
+            raise answer
         return K.home_is_closed(("10.0.0.1", 443), 10, connect, clock)
 
     def test_it_waits_for_a_rule_that_comes_late_and_gives_up_on_one_that_does_not_come(self):
-        self.assertTrue(self.closed([False]))
-        self.assertTrue(self.closed([True, True, True, False]))
+        self.assertTrue(self.closed([TimeoutError]))
+        self.assertTrue(self.closed([True, True, True, TimeoutError]))
         self.assertFalse(self.closed([True]))
+
+    def test_one_lost_connection_and_a_refused_one_do_not_prove_the_rule(self):
+        self.assertFalse(self.closed([TimeoutError, True]))
+        self.assertFalse(self.closed([True, TimeoutError, TimeoutError, True]))
+        self.assertFalse(self.closed([ConnectionRefusedError]))
 
 
 class Pod(unittest.TestCase):
@@ -114,13 +120,6 @@ class Pod(unittest.TestCase):
 class Any(T.Black):
     """The whole way: the client, the fake cluster and the real pod side."""
 
-    @classmethod
-    def setUpClass(cls):
-        # nobody listens on a port that was just given back
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            cls.shut = s.getsockname()[1]
-
     def setUp(self):
         super().setUp()
         self.origin(STRANGER)
@@ -129,7 +128,7 @@ class Any(T.Black):
         T.git(self.repo, "config", "remote.origin.url", url)
 
     def run_job(self, *args, port=None, env=None):
-        done = self.kgate(*args, env={"KUBERNETES_SERVICE_HOST": "127.0.0.1", "KUBERNETES_SERVICE_PORT": str(port or self.shut), **(env or {})})
+        done = self.kgate(*args, env={"KUBERNETES_SERVICE_HOST": "127.0.0.1" if port else "255.255.255.255", "KUBERNETES_SERVICE_PORT": str(port or 443), **(env or {})})
         return done, self.records()[-1]
 
     def sent(self):
@@ -180,7 +179,7 @@ class Any(T.Black):
             pods = len(self.made())
             done, rec = self.run_job("--profile", str(outside), "--", "make", "check")
             self.assertEqual((done.returncode, rec["ran"], len(self.made())), (69, False, pods), done.stdout)
-            self.assertIn("an unknown repository gets no %s" % word, rec["reason"])
+            self.assertIn("an unknown repository does not get %s" % word, rec["reason"])
             self.assertTrue(rec["reason"].endswith("kgate -- make check"), rec["reason"])
 
     def launcher(self):
@@ -206,6 +205,34 @@ class Any(T.Black):
         self.assertNotRegex(config, "(?i)fsmonitor|helper|extraheader")
         for command, answer in ((("remote", "get-url", "origin"), "https://github.com/BurntSushi/ripgrep"), (("log", "--format=%s"), "init"), (("rev-parse", "HEAD"), T.gitout(self.repo, "rev-parse", "HEAD"))):
             self.assertEqual(T.gitout(sent, *command), answer)
+
+    def test_of_the_git_folder_only_what_git_needs_goes(self):
+        for name in ("config.local", "credentials", "hooks/pre-commit", "info/login", "lfs/cache/x"):
+            (self.repo / ".git" / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.repo / ".git" / name).write_text(TOKEN)
+        T.git(self.repo, "config", "include.path", "config.local")
+        (self.repo / ".git/info/exclude").write_text("*.kept-out\n")
+        sent = self.sent()
+        self.assertEqual([str(p) for p in sent.rglob("*") if p.is_file() and TOKEN.encode() in p.read_bytes()], [])
+        self.assertEqual((sent / ".git/info/exclude").read_text(), "*.kept-out\n")
+        self.assertEqual(T.gitout(sent, "fsck", "--no-dangling"), "")
+        self.assertEqual(T.gitout(sent, "status", "--short").split(), T.gitout(self.repo, "status", "--short").split())
+
+    def test_its_own_settings_file_is_not_read_under_another_name_either(self):
+        link = self.tmp / "looks-outside.toml"
+        link.symlink_to(self.repo / "kgate.toml")
+        (self.repo / "to-outside.toml").symlink_to("/dev/null")
+        for typed in ("kgate.toml", str(link), "to-outside.toml"):
+            done, rec = self.run_job("--profile", typed, "--", "make", "check")
+            self.assertEqual((done.returncode, rec["ran"], self.made()), (69, False, []), typed)
+            self.assertRegex(rec["reason"], r"is not read, also not with --profile.* kgate -- make check\. ")
+
+    def test_another_cluster_is_refused_before_anything_asks_for_it(self):
+        outside = self.tmp / "outside.toml"
+        outside.write_text('image = "%s"\ncluster = "elsewhere"\n' % T.DIGEST)
+        done, rec = self.run_job("--profile", str(outside), "--", "make", "check")
+        self.assertEqual((done.returncode, rec["cluster"]), (69, "homelab"), done.stdout)
+        self.assertIn("an unknown repository does not get another cluster", rec["reason"])
 
     def test_a_linked_worktree_of_a_strange_repository_is_strange_and_its_login_stays_here_too(self):
         self.origin("https://me:%s@github.com/BurntSushi/ripgrep" % TOKEN)
@@ -237,6 +264,14 @@ class Any(T.Black):
         done, rec = self.run_job("--", "go", "test", "./...")
         self.assertEqual((done.returncode, self.made()), (69, []), done.stdout)
         self.assertRegex(rec["reason"], r"^Go is not on the standard image.* kgate -- sh -c '.*mise exec go -- go test \./\.\.\.'$")
+
+    def test_a_program_of_the_project_is_not_taken_for_a_missing_language(self):
+        (self.repo / "bundle").write_text("#!/bin/sh\necho own launcher\n")
+        (self.repo / "bundle").chmod(0o755)
+        (self.repo / "kgate.toml").unlink()
+        done, _ = self.run_job("--", "./bundle", "exec", "rake")
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertIn("own launcher", done.stdout)
 
     def test_our_own_repository_without_settings_gets_the_standard_set_up_and_everything_else_as_before(self):
         self.origin("git@github.com:cartwmic/repo.git")
@@ -298,6 +333,11 @@ class Test(unittest.TestCase):
             T.git(self.repo, "config", "remote.origin.url", "https://github.com/cartwmic/x" if ours else STRANGER)
             _, _, one, _, settings = K.test_plan(typed)
             self.assertEqual((one, settings), (here, True), (typed, ours))
+
+    def test_a_repository_git_cannot_read_runs_nowhere(self):
+        (self.repo / ".git/HEAD").unlink()   # like a folder of another user: git refuses it, and the .git is there
+        with self.assertRaisesRegex(K.Refused, "nobody can tell whose code it is and its tests run nowhere: type `git -C "):
+            K.test_plan(["test_y.py"])
 
     def test_a_test_in_another_language_is_refused_with_the_command_to_type(self):
         for mark, want in (("go.mod", "mise exec go -- go test ./pkg/utils'"), ("Cargo.toml", "kgate -- cargo test"), ("pom.xml", "mise exec java maven -- mvn test'"), ("Gemfile", "mise exec ruby -- bundle exec rake test'"), (None, "kgate -- CMD")):

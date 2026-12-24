@@ -773,7 +773,7 @@ def files_volume(size, own):
 
 def with_language(cmd):
     """`cmd` as the standard image can run it: a language that is not on it is fetched first, inside the job."""
-    language = NOT_ON_IMAGE.get(os.path.basename(shlex.split(cmd)[0]))
+    language = NOT_ON_IMAGE.get(shlex.split(cmd)[0])
     return "sh -c " + shlex.quote(FETCH % (" ".join(FETCHED[language]), cmd)) if language else cmd
 
 
@@ -1666,15 +1666,21 @@ def install_result(result):
 
 
 def home_is_closed(at, wait_s, connect=socket.create_connection, clock=time):
-    """True as soon as `at`, the cluster's own address, does not answer from this pod: the network rule for unknown code is in force. Every pod without the rule reaches that address."""
-    end = clock.monotonic() + wait_s
-    while clock.monotonic() < end:
+    """True when `at`, the cluster's own address, was silent three times in a row: the network rule for unknown code is in force. Every pod without the rule reaches that address,
+    but one lost connection may be the cluster's own trouble, and a refused one is an answer. False when it still answers after wait_s."""
+    end, silent = clock.monotonic() + wait_s, 0
+    while silent < 3:
         try:
-            connect(at, timeout=2).close()
+            connect(at, timeout=1).close()
+            silent = 0
+        except ConnectionRefusedError:
+            silent = 0
         except OSError:
-            return True
+            silent += 1
+        if not silent and clock.monotonic() >= end:
+            return False
         clock.sleep(0.2)
-    return False
+    return True
 
 
 def pod_main(jobfile):
@@ -1810,6 +1816,10 @@ def own_repository(wt):
 SHIPPED_CONFIG = re.compile(r"core\.(repositoryformatversion|bare|filemode|symlinks|ignorecase)|extensions\.[^.]+|remote\.origin\.(url|fetch|promisor|partialclonefilter)")
 
 
+# What git needs to read a folder. A clone's git folder can hold more: files its config includes, stored logins, hooks.
+SHIPPED_GIT = re.compile(r"|worktrees(/[^/]+)?|(worktrees/[^/]+/)?(HEAD|index|sharedindex\.[0-9a-f]+|commondir|gitdir|shallow|packed-refs|info(/(exclude|attributes|sparse-checkout|grafts))?|(objects|refs|reftable)(/.*)?)")
+
+
 def shipped_config(common):
     """The config of an unknown repository's git folder as its job gets it: what git needs to read the folder, and the origin address without a login. A clone's config can hold a
     token (in the address, in http.extraHeader) and commands git would run."""
@@ -1909,7 +1919,7 @@ def archive(wt, common, files, extra, history=True, skipped=(), config=None):
     """The tar stream (bytes) of the worktree files, its .git and the shared git folder (not with history=False: a kubectl cluster rebuilds a one-commit repo in the pod), plus extra {name: bytes}.
     With history, each skipped submodule gets an empty directory, so the shipped .git and the tree agree (git status is clean in the pod), and its repository under modules/ stays out.
     The shared git folder also leaves out rr-cache, the reflogs and the metadata of the other linked worktrees (see `lean`): about 190 of the 279 MB of a coordinator worktree's folder.
-    `config`: the bytes that go in the place of the git folder's own config files (shipped_config)."""
+    `config`: the bytes that go in the place of the git folder's own config files (shipped_config); of the rest only SHIPPED_GIT goes then."""
     buf = io.BytesIO()
     root = lambda tarinfo: (setattr(tarinfo, "uid", 0), setattr(tarinfo, "gid", 0),
                             setattr(tarinfo, "uname", ""), setattr(tarinfo, "gname", ""), tarinfo)[-1]
@@ -1923,7 +1933,7 @@ def archive(wt, common, files, extra, history=True, skipped=(), config=None):
             parts = tarinfo.name[len(base):].strip("/").split("/")
             if parts[0] in ("modules", "rr-cache", "logs"):
                 return None
-            if config is not None and (parts in (["config"], ["config.worktree"]) or parts[0] == "worktrees" and parts[2:] == ["config.worktree"]):
+            if config is not None and not SHIPPED_GIT.fullmatch("/".join(parts)):
                 return None
             if parts[0] == "worktrees" and len(parts) > 1 and (parts[1] != own or (len(parts) > 2 and parts[2] in ("modules", "logs"))):
                 return None
@@ -2556,6 +2566,8 @@ class Job:
                 "services": [], "cluster": "homelab", "github_ci": None, "install": {"npm": False}, "ephemeral_storage": None, "ephemeral_storage_limit": None, "cpu_limit": None, "priority_class": None, "mssql": None, "docker": None, "image_volumes": [], "local_hostnames": [], "scratch_tmpfs": None, "tmp_tmpfs": None, "files_in_memory": None, "files_on_disk": None, "shm": None, "workers_per_cpu": 1}
         self.unknown = STANDARD is not None and not own_repository(wt)
         there = os.path.exists(path)
+        if self.unknown and o.profile and any(p.startswith(os.path.realpath(wt) + "/") for p in (os.path.realpath(path), os.path.join(os.path.realpath(os.path.dirname(path)), "x"))):
+            raise Unavailable("the settings file of an unknown repository is not read, also not with --profile. Without it the job runs: kgate -- %s. For other settings name a file outside the repository" % self.rec["cmd"])
         if there and (o.profile or not self.unknown):
             with open(path) as f:
                 prof = parse_profile(f.read())
@@ -2571,6 +2583,7 @@ class Job:
         if STANDARD:
             self.rec["code"] = "unknown" if self.unknown else "own"
             self.say_choice(there and not self.rec["profile"])
+            self.check_unknown(prof)
         self.kcfg = None
         if prof["cluster"] != "homelab":   # before any refusal, so the record names the cluster and cleanup never reaches for the homelab
             self.cluster = MissingCluster(prof["cluster"])
@@ -2581,7 +2594,7 @@ class Job:
             prof["user"] = prof["user"] or self.kcfg["user"]
             prof["cache_pvc"] = prof["cache_pvc"] or self.kcfg["cache_claim_default"]
         image = o.image or prof["image"]
-        self.check_unknown(prof, image)
+        self.check_language(image)
         cpu = o.cpu if o.cpu is not None else (prof["cpu"] if prof["cpu"] is not None else 2)
         mem = o.mem or prof["memory"] or "4Gi"
         mem_limit = o.mem_limit or prof["memory_limit"] or mem
@@ -2639,12 +2652,15 @@ class Job:
         if said:
             self.note("; ".join(said))
 
-    def check_unknown(self, prof, image):
-        """Refuse what an unknown repository does not get, and a language the standard image does not have."""
+    def check_unknown(self, prof):
+        """Refuse what an unknown repository does not get."""
         if self.unknown and (prof["secrets"] or prof["docker"] or prof["cluster"] != "homelab"):
             what = "secrets" if prof["secrets"] else "Docker" if prof["docker"] else "another cluster"
-            raise Unavailable("an unknown repository gets no %s. Without a settings file it runs: kgate -- %s" % (what, self.rec["cmd"]))
-        tool = os.path.basename(self.o.command[0])
+            raise Unavailable("an unknown repository does not get %s. Without a settings file it runs: kgate -- %s" % (what, self.rec["cmd"]))
+
+    def check_language(self, image):
+        """Refuse a language the standard image does not have. A path (./bin/bundle) is the project's own program."""
+        tool = self.o.command[0]
         if STANDARD and image == STANDARD["image"] and self.rec.get("standard") and tool in NOT_ON_IMAGE:
             raise Unavailable("%s is not on the standard image, and kgate does not fetch it yet. This fetches it in the job: kgate -- %s" % (NOT_ON_IMAGE[tool], with_language(self.rec["cmd"])))
 
@@ -3627,6 +3643,8 @@ def test_plan(args):
         root = os.path.realpath(git(folder, "rev-parse", "--show-toplevel").decode().strip())
     except Unavailable:
         root = None
+        if STANDARD and nearest(folder, "/", ".git"):   # git refuses a folder of another user, for one
+            raise Refused("git cannot read the repository of %s, so nobody can tell whose code it is and its tests run nowhere: type `git -C %s status` to see why" % (asked, shlex.quote(folder)))
     if folder == path:
         python, js = test_files(path, PY_TEST), test_files(path, JS_TEST)
         if name:

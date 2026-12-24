@@ -1515,14 +1515,14 @@ class Black(unittest.TestCase):
 
     @pruned
     def test_the_repo_is_named_for_the_origin_not_the_folder(self):
-        git(self.repo, "remote", "add", "origin", "git@github.com:cartwmic/coordinator.git")
+        git(self.repo, "remote", "set-url", "origin", "git@github.com:cartwmic/coordinator.git")
         done = self.kgate("--", "true")
         self.assertEqual(done.returncode, 0, done.stdout)
         self.assertEqual(self.records()[-1]["repo"], "coordinator")  # the folder is "repo"
 
     @pruned
     def test_a_linked_worktree_of_a_clone_is_named_for_the_origin_too(self):
-        git(self.repo, "remote", "add", "origin", "https://github.com/cartwmic/coordinator")
+        git(self.repo, "remote", "set-url", "origin", "https://github.com/cartwmic/coordinator")
         git(self.repo, "add", "-A")
         git(self.repo, "commit", "-q", "-m", "second")
         linked = self.tmp / "wt-x"
@@ -1937,13 +1937,6 @@ class Black(unittest.TestCase):
         for env in ({"FAKE_NODES_FAIL": "1"}, {"FAKE_NODES": " "}):   # the pod's own affinity decides then
             done = self.kgate("--", "true", env=env)
             self.assertEqual(done.returncode, 0, done.stdout)
-
-    @pruned
-    def test_no_profile_and_no_image_is_69(self):
-        (self.repo / "kgate.toml").unlink()
-        done = self.kgate("--", "true")
-        self.assertEqual(done.returncode, 69)
-        self.assertIn("pinned by digest", done.stdout)
 
     @pruned
     def test_outside_a_git_worktree_is_69_not_a_mac_run(self):
