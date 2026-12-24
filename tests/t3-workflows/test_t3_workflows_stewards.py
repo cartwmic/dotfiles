@@ -258,7 +258,7 @@ process.env.SEAT_MODELS_PATH = '/nonexistent/models.json';
 const noSeats = await runAsync('steward-token-efficiency', {});
 if (noSeats.result.outcome !== 'config-failed' || noSeats.calls.length !== 0) fail(`no seat file: ${JSON.stringify(noSeats)}`);
 const wd = await runAsync('watchdog-hourly', {});
-if (!['healthy', 'skipped-disabled', 'info-logged'].includes(wd.result.outcome) && !String(wd.result.outcome).startsWith('alerted')) fail(`watchdog broke without a seat file: ${JSON.stringify(wd.result)}`);
+if (!['healthy', 'skipped-disabled', 'info-logged', 'told'].includes(wd.result.outcome)) fail(`watchdog broke without a seat file: ${JSON.stringify(wd.result)}`);
 process.env.SEAT_MODELS_PATH = modelsPath;
 
 // a steward switched off in schedule-approvals.yaml starts nothing
@@ -521,7 +521,7 @@ if (!sentText().includes('Findings: 1 (1 reason not known; 1 DROPPED)') || !sent
   same(waiting(), [], 'the real ack cleared what the real settle marked');
   script.reply = () => 'SETTLED';
 }
-// a message over the sender's 8,000 characters: the start is sent, with the total, and names a file that holds the exact whole. The rows alone are over the 8 MB at which the output of other commands is cut off
+// a very long report is sent whole. The rows alone are over the 8 MB at which the output of other commands is cut off
 clearAll();
 setStanding(woke);
 const list = Array.from({ length: 60_000 }, (_, i) => ({ ...ROW, id: `F20300103-${i + 1}` }));
@@ -530,25 +530,8 @@ setReport(list);
 r = await runAsync(NAME, {});
 same([r.result.outcome, sends().length, ackCalls().length], ['flagged', 1, 1], 'a long report is one message');
 const whole = `${many(60000)}Findings: 60000 (60000 new; 60000 DROPPED). Not read: 0. Every open finding: ${ledgerFile}\n\n${list.map((x) => ONE.replace('F20300103-1', x.id)).join('\n\n')}`;
-const [, start, length, savedAs] = /^([\s\S]*)\n\[cut: (\d+) characters; full text at (.+)\]$/.exec(sentText()) ?? [];
-same([sentText().split('\n').slice(0, 4), Number(length)], [whole.split('\n').slice(0, 4), whole.length], 'the first two lines, the header and the total line are whole, and the cut line gives the full length');
-if (!start || !whole.startsWith(start)) fail(`the start of the exact text is sent, then the cut line: ${sentText().slice(-300)}`);
-same(fs.readFileSync(savedAs, 'utf8'), whole, 'the named file holds the exact whole text');
+if (sentText() !== whole) fail(`the message is not the exact whole text: ${sentText().length} of ${whole.length} characters, ending ${sentText().slice(-200)}`);
 same(waiting(), [], 'the ack cleared every row of the long list');
-// the same message when that file cannot be saved: it says so and names no file, and no finding is marked delivered
-{
-  clearAll();
-  setStanding(woke);
-  setReport(list.slice(0, 200));  // enough to be cut
-  const notices = path.dirname(savedAs);
-  fs.rmSync(notices, { recursive: true });
-  fs.writeFileSync(notices, 'a file where the folder should be');
-  try { r = await runAsync(NAME, {}); } finally { fs.rmSync(notices); }
-  same([r.result.outcome, sends().length, ackCalls().length], ['flagged', 1, 0], 'the full text is lost: sent, not acked');
-  if (!/\n\[cut: \d+ characters; the full text could not be saved\]$/.test(sentText())) fail(`the cut line says the text is lost: ${sentText().slice(-200)}`);
-  const row = rowsOf(NAME).find((x) => x.outcome === 'ack-failed');
-  if (!row || row.run_id !== runIdOfRun() || !/could not be saved/.test(row.detail)) fail(`the log says why nothing was marked: ${JSON.stringify(row)}`);
-}
 // settled, but the ledger cannot be trusted (another run settled it, or standing.py's reader refuses it; that reader has its own test of what it refuses): one notice with the reason, no ack, and a failure row with the run id and the thread
 for (const [damage, why] of [
   [[['run_id=RUNID', 'run_id=1']], /was not last settled by run \d+/],
@@ -1265,7 +1248,7 @@ class T3WorkflowsTests(unittest.TestCase):
             e.close()
 
     def test_watchdog_hardcodes_no_decision_model(self):
-        # The triage helper picks its own model (agent-check's default); the workflow names none and gives no --model.
+        # A check that asks a small model leaves the choice of it to agent-check; the workflow names none and gives no --model.
         source = workflow_source("stewards.ts")
         self.assertNotRegex(source, r"liquid/|nace-ai|baseten|--model")
 

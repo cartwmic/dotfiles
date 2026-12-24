@@ -358,7 +358,7 @@ interface StewardSpec {
   // `coordinator`: a finding is sent in a step of its own (`deliverNotice`), so that `ack` can follow it; every other steward's finding is the message of the run's end. `deliverHeader` is the line below the first two of the message (default `<name>:`).
   deliver?: "coordinator";
   deliverHeader?: string;
-  // Run once after a delivered message, in its own journaled step: `python3 -I <skills>/<skill>/scripts/<script> <args> --run-id <the precheck's run id>`. A failure logs `ack-failed` and does not fail the run. A message whose text was partly lost is not acked: the next run sends its findings again.
+  // Run once after a delivered message, in its own journaled step: `python3 -I <skills>/<skill>/scripts/<script> <args> --run-id <the precheck's run id>`. A failure logs `ack-failed` and does not fail the run.
   // The message is settledReport's, never the reply of the turn; the script acks it once it is delivered.
   ack?: { skill: string; script: string; args: string[] };
 }
@@ -1007,7 +1007,7 @@ for (const spec of STEWARDS) {
       function* tellFinding(found: string) {
         const { head, rest } = firstTwoLines(found);
         const reply = ownReport ? [head, ownReport.top, rest, ownReport.rest].filter(Boolean).join("\n") : found;
-        // The finding is logged whole, in its own step BEFORE it is sent: a message that is lost or cut must still leave its record.
+        // The finding is logged whole, in its own step BEFORE it is sent: a message that is lost must still leave its record.
         yield* step(
           "log-flagged",
           { returns: Schema.Struct({ ok: Schema.Boolean }) },
@@ -1022,25 +1022,24 @@ for (const spec of STEWARDS) {
         if (spec.deliver === "coordinator") {
           const sent = yield* step(
             "deliver-coordinator",
-            { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String, whole: Schema.Boolean }) },
+            { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String }) },
             Effect.gen(function* () {
               const coordinator = readThreadId().threadId;
               if (!coordinator) {
                 appendWorkflowLog(spec.name, "deliver-failed", "no Coordinator thread id; nothing was sent", runExtra);
-                return { ok: false, detail: "no Coordinator thread id; nothing was sent", whole: false };
+                return { ok: false, detail: "no Coordinator thread id; nothing was sent" };
               }
               const res = yield* Effect.promise(() => deliverNotice("coordinator-reply", coordinator, findingMessage(spec.deliverHeader ?? `${spec.name}:`, reply)));
               if (!res.ok) {
                 appendWorkflowLog(spec.name, "deliver-failed", res.detail, { ...runExtra, route: res.route });
-                return { ok: false, detail: res.detail, whole: false };
+                return { ok: false, detail: res.detail };
               }
               appendWorkflowLog(spec.name, "delivered", `sent to the Coordinator thread (${res.route})`, { ...runExtra, route: res.route });
-              if (spec.ack && res.textLost) appendWorkflowLog(spec.name, "ack-failed", "the message was cut and its full text could not be saved; no finding was marked delivered", runExtra);
-              return { ok: true, detail: "", whole: !res.textLost };
+              return { ok: true, detail: "" };
             }),
           );
           if (!sent.ok) return { outcome: "deliver-failed", summary: sent.detail.slice(0, 500) };
-          if (spec.ack && sent.whole) {
+          if (spec.ack) {
             const ack = spec.ack;
             yield* step(
               "ack-coordinator",

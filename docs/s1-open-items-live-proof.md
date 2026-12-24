@@ -2,12 +2,12 @@
 
 The lead runs this by hand after the S1 change is merged and applied. It proves, on the real `watchdog-hourly`, that a paused run reaches its lead at first sight, at the 1 h and 4 h steps, and again when its pause count rises, and that it clears.
 
-It stops before the 12 h card. No live card reaches Michael from this runbook. Where each part is proved:
+It stops before the 12 h step. From there the Coordinator is asked to decide: resume or cancel. No card opens. Where each part is proved:
 
-- **The 12 h card, on real T3 (isolated `t3 serve`, code `8dfc35071`):** `docs/s1-open-items-outside-proof/README.md`. The real `decision` workflow opened one card at 12 h 5 min; `decision-answer list` showed it; two more scans left it at one; the card's key, its `item` field and the item's clear all went through real T3. No live card was started.
+- **The 12 h card, which was removed on 24 December 2026, on real T3 (isolated `t3 serve`, code `8dfc35071`):** `docs/s1-open-items-outside-proof/README.md`. The real `decision` workflow opened one card at 12 h 5 min; `decision-answer list` showed it; two more scans left it at one; the card's key, its `item` field and the item's clear all went through real T3. No live card was started.
 - **Arrival at real threads, on live T3 (test copy, shortened clock):** the same record's earlier run at `f4ce897`, in commit `4e7c3e9f0`. First sight, the 1 h and 4 h steps, a pause rise and the clear reached scratch threads. That run predates the thread-title change in `4e7c3e9f`. The isolated server has no threads, so the change to thread delivery is not proved on real T3 at `8dfc35071`. The steps below prove it.
 - **Logic:** `tests/t3-workflows/test_watchdog_open_items.py` runs the scenarios with stand-in `t3` binaries. It is not a proof against real T3.
-- **The real watchdog:** the steps below, after the deploy. They stop before the 12 h card.
+- **The real watchdog:** the steps below, after the deploy. They stop before the 12 h step.
 
 ## Before you start
 
@@ -39,8 +39,8 @@ Every row is in `~/.local/state/agent-ops/workflows.jsonl`, with `workflow: "wat
 
 ## The number that changes course
 
-- Any `open-cleared` with `ageMs` over 43,200,000 (12 h) and `carded: false`. That is a bug in the 12 h card path. Stop and fix it before the next scan.
+- Any `open-cleared` with `ageMs` over 43,200,000 (12 h) and no earlier `open-told` row with `step: 12h` for its item. The Coordinator was not asked to decide. Stop and fix it before the next scan.
 
 ## The way back
 
-Add this line to `~/.config/agent-harness/watchdog.env`: `STEWARD_WATCHDOG_OPEN=0`. The next scan stops every message and card. The list and the log keep running.
+Add this line to `~/.config/agent-harness/watchdog.env`: `STEWARD_WATCHDOG_OPEN=0`. The next scan stops every message. The list and the log keep running.

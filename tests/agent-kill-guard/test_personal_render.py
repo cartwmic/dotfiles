@@ -63,6 +63,12 @@ class PersonalRender(unittest.TestCase):
 
     # The lines the personal render rewords (the template guards on them): personal text -> the work line it has. The work render keeps each work line exactly.
     REWORDED = {
+        "              form lacks). The playbook CLI runs gh as a child process the hook never sees, so it passes.":
+            "              form lacks). The playbook CLI and loop_engine_bump.py run gh as a child process",
+        "    + MERGE_BARE_PLAYBOOK":
+            "    + MERGE_BARE_PINS + MERGE_BARE_PLAYBOOK",
+        '        for old, new in ((MERGE_BARE_COORDINATOR, "Run "), ("; " + MERGE_BARE_ADMIN + MERGE_BARE_PLAYBOOK, ".")):':
+            '        for old, new in ((MERGE_BARE_COORDINATOR, "Run "), (MERGE_BARE_ADMIN, ""), (MERGE_BARE_PINS + MERGE_BARE_PLAYBOOK, "pin bumps use loop_engine_bump.py.")):',
         "  issue-body  (personal: everywhere)  `gh issue create` (`gh issue new`, a `-R` before the verb) and a `gh api` POST on `repos/<o>/<r>/issues` (or the graphql `createIssue`): use":
             "  issue-body  (work only: the personal profile reads no coordinator checkout)  `gh issue create` (`gh issue new`, a `-R` before the verb) and a `gh api` POST on `repos/<o>/<r>/issues` (or the graphql `createIssue`): use",
         '    """True on every personal machine: the coordinator repository is retired there."""':
@@ -128,6 +134,13 @@ class PersonalRender(unittest.TestCase):
         self.assertIn("def shartifact_switch_rule", self.personal)
         self.assertNotIn("shartifact_switch_rule", self.work)
         self.assertNotIn("disable-shartifact-vouch", self.work, "the work render names nothing of the personal kill switch")
+
+    def test_the_merge_refusal_ends_at_its_last_rule_with_no_hint_for_the_retired_bump(self):
+        bash_rules = _load_personal_bash_rules()
+        said = bash_rules._merge_bare(bash_rules.Context(tool="Bash", profile="personal", env={"HOME": "/nonexistent"}, cwd="/work", read_file=lambda path: None,
+                                                         origin_of=lambda directory: None, platform="linux"))
+        self.assertTrue(said.endswith("and a description with no Proven section)."), said[-200:])
+        self.assertNotIn("loop_engine_bump", self.personal)
 
     def test_the_comment_refusals_name_a_way_the_gh_wrapper_lets_through(self):
         bash_rules = _load_personal_bash_rules()

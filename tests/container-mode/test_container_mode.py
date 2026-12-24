@@ -22,7 +22,7 @@ from old_suite import pruned  # noqa: E402
 import source_slice  # noqa: E402
 import source_tree  # noqa: E402  (the repo's source with its archive URLs pointed at local stand-ins: chezmoi downloads nothing)
 from work_data import WORK_DATA  # noqa: E402
-LEAN = {"node", "python", "gh", "jq", "chezmoi", "loop-engine", "bookends-check", "policy-document", "aqua:1password/cli"}
+LEAN = {"node", "python", "gh", "jq", "chezmoi", "aqua:1password/cli"}
 SCRIPTS = {"05_container_tools.sh", "06_t3_pin_log.sh", "20_apply_harness_config.sh", "47_install-gh-wrapper.sh", "64_retire_rust_lean_change_skill.sh", "65_agent_kit_install.sh", "69_retire_research_mise_install.sh", "76_git_credential_linux.sh", "77_git_identity_linux.sh"}
 URL = "http://cliproxyapi.cliproxyapi.svc.cluster.local"
 KEY_FILE = "/run/secrets/cliproxy/api-key"
@@ -313,6 +313,43 @@ class LeanMiseSet(Scratch):
         rows = [line.split(None, 1) for line in r.stdout.splitlines() if line.strip() and not line.startswith("mise ")]
         self.assertEqual([row[0] for row in rows], ["~/.config/mise/conf.d/container.toml"], r.stdout + r.stderr)
         self.assertEqual({t.strip() for t in rows[0][1].split(",")}, LEAN)
+
+
+class SetupScript(Scratch):
+    """Script 05 from start to end, as the agent host and the homelab steward run it at their start (one image, one container mode). Stand-ins for mise and the T3 installer download nothing."""
+    MISE = """#!%s
+import os, sys, tomllib
+from pathlib import Path
+wanted = {t for f in Path.home().glob(".config/mise/conf.d/*.toml") for t in tomllib.loads(f.read_text()).get("tools", {})}
+installed = Path.home() / "installed"
+if sys.argv[1:] == ["install"]:
+    installed.write_text(" ".join(sorted(wanted - {os.environ.get("NOT_INSTALLED")})))
+elif sys.argv[1:] == ["ls", "--missing"]:
+    print("".join(t + " (missing)\\n" for t in sorted(wanted - set(installed.read_text().split()))), end="")
+elif sys.argv[1:] != ["run", "install-claude"]:
+    sys.exit("unexpected: %%s" %% sys.argv[1:])
+""" % sys.executable
+
+    def setup_script(self, **env):
+        for rel, text in ((".local/bin/mise", self.MISE), (".local/user_scripts/install_t3.sh", '#!/bin/sh\n[ -n "$T3_PIN_VERSION" ]\n')):
+            path = self.home / rel
+            path.unlink(missing_ok=True)
+            path.write_text(text)
+            path.chmod(0o755)
+        script = chezmoi(self.config, self.home, "execute-template", (ROOT / "run_onchange_after_05_container_tools.sh.tmpl").read_text())
+        self.assertEqual(script.returncode, 0, script.stderr)
+        return subprocess.run(["sh", "-c", script.stdout], capture_output=True, text=True, env={"HOME": str(self.home), "PATH": os.environ["PATH"], **env}, timeout=60)
+
+    def test_the_setup_ends_well_with_exactly_the_lean_tools(self):
+        done = self.setup_script()
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn("[container_tools] INFO: done", done.stdout)
+        self.assertEqual(set((self.home / "installed").read_text().split()), LEAN | {"antigravity-cli"})
+
+    def test_a_listed_tool_that_did_not_install_stops_the_setup(self):
+        done = self.setup_script(NOT_INSTALLED="gh")
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn("gh (missing)", done.stderr)
 
 
 class OffAndWrong(unittest.TestCase):
