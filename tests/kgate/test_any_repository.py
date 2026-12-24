@@ -424,7 +424,7 @@ class Any(T.Black):
             args = shlex.split(command)
             self.assertEqual(args[0], "kgate", words)
             self.repo = Path(cwd)
-            done, rec = self.run_job(*args[1:], env={"PATH": "%s:%s" % (tools, os.environ["PATH"])})
+            done, rec = self.run_job(*args[1:], env={"PATH": "%s:%s:%s" % (tools, self.bin, os.environ["PATH"])})
             self.repo = root
             self.assertEqual((done.returncode, rec["ran"]), (0, True), words + "\n" + done.stdout)
             return done.stdout, rec
