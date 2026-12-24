@@ -500,7 +500,27 @@ def read_lines(path):
         return []
 
 
-# ---- ack, close ----
+# ---- ack, close ----{{ if eq .profile "personal" }}
+
+# The watchdog writes other rows since it asks no model any more. This takes the place of the function of the same name above.
+def watchdog_handoffs():
+    """When the watchdog told the Coordinator about a lead that stopped without an alarm, as (utc datetime, set of that one thread). Read once per settle."""
+    path = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state"), "agent-ops", "workflows.jsonl")
+    found = []
+    if not os.path.exists(path):
+        return found
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            if "watchdog-lead" not in line:
+                continue
+            try:
+                row = json.loads(line)
+                if row.get("action") == "watchdog-lead" and row.get("outcome") == "told-coordinator":
+                    found.append((parse(row["utc"]), {row["threadId"]}))
+            except (ValueError, KeyError, TypeError, AttributeError):
+                continue
+    return found
+#{{ end }}
 
 def cmd_ack(a, stats):
     with locked():
