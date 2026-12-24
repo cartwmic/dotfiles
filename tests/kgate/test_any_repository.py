@@ -479,13 +479,14 @@ class Any(T.Black):
         done, rec = self.run_job(*shlex.split("--with java@temurin-21 -- ./gradlew test"))
         self.assertIn("DID gradlew test", done.stdout)
 
-        (self.repo / "pom.xml").write_text("<project/>")   # Maven's Java is not taken for an answer
-        done, rec = self.run_job("--", "./gradlew", "test")
-        self.assertIn(notice, self.said(done))
-        self.assertIn("DID gradlew test", done.stdout)
+        (self.repo / "pom.xml").write_text("<project/>")   # Maven's Java is not taken for an answer, and Maven still gets it
+        for command, words in ((("./gradlew", "test"), "--with java@temurin-21"), (("gradle", "test"), "--with java@temurin-21 --with gradle")):
+            done, rec = self.run_job("--", *command)
+            self.assertEqual((done.returncode, rec["ran"]), (69, False), done.stdout)
+            self.assertIn(notice, self.said(done))
+            self.assertTrue(rec["reason"].endswith("kgate %s -- %s" % (words, " ".join(command))), rec["reason"])
+        done, rec = self.run_job("--", "true")
         self.assertEqual(rec["languages"], ["java@temurin-21", "maven@3"])
-        done, rec = self.run_job("--", "gradle", "test")
-        self.assertTrue(rec["reason"].endswith("kgate --with gradle -- gradle test"), rec["reason"])
 
     def test_a_command_whose_language_nothing_names_is_refused_with_one_that_fetches_it(self):
         (self.repo / "kgate.toml").unlink()
@@ -658,6 +659,12 @@ class Test(unittest.TestCase):
         with self.assertRaisesRegex(K.Refused, "nobody can tell whose code it is and its tests run nowhere: type `git -C "):
             K.test_plan(["test_y.py"])
 
+    def test_a_link_to_a_test_of_the_same_checkout_is_read_for_its_runner(self):
+        (self.repo / "real").mkdir()
+        (self.repo / "real/shared.py").write_text("import pytest\n")
+        (self.repo / "test_shared.py").symlink_to("real/shared.py")
+        self.assertEqual(K.test_plan(["test_shared.py"])[1], ["python3", "-m", "pytest", "test_shared.py"])
+
     def test_a_folder_of_go_tests_is_asked_for_with_all_below_it(self):
         (self.repo / "go.mod").write_text("")
         (self.repo / "test_y.py").unlink()
@@ -702,16 +709,26 @@ class Languages(unittest.TestCase):
 
     def test_each_project_file_names_its_language_and_version(self):
         for files, want in (
-                ({"go__mod": "module x\n\ngo 1.24.0\n"}, [("go", "1.24.0")]), ({"go__mod": "go 1.24\ntoolchain go1.25.1\n"}, [("go", "1.25.1")]), ({"go__mod": "module x\n"}, [("go", "latest")]),
+                ({"go__mod": "module x\n\ngo 1.24.0\n"}, [("go", "1.24.0")]), ({"go__mod": "go 1.24\ntoolchain go1.25.1\n"}, [("go", "1.25.1")]), ({"go__mod": "module x\n"}, [("go", "latest")]), ({"go__mod": "\tgo 1.24\ntoolchain\tgo1.25.1\n"}, [("go", "1.25.1")]), ({"go__mod": "go 1.24\n", "go__work": "go 1.26.0\n"}, [("go", "1.26.0")]),
                 ({"pom__xml": "<project/>"}, [("java", "temurin-21"), ("maven", "3")]), ({"pom__xml": "<maven.compiler.release>8</maven.compiler.release>"}, [("java", "temurin-21"), ("maven", "3")]),
-                ({"pom__xml": "<java.version>25</java.version>"}, [("java", "temurin-25"), ("maven", "3")]),
+                ({"pom__xml": "<java.version>25</java.version>"}, [("java", "temurin-25"), ("maven", "3")]), ({"pom__xml": "<source>1.8</source><release>25</release>"}, [("java", "temurin-25"), ("maven", "3")]),
                 ({"build__gradle": ""}, [("gradle build", None)]), ({"settings__gradle__kts": "", "gradlew": ""}, [("gradle build", None)]), ({"build__gradle": "", "pom__xml": ""}, [("java", "temurin-21"), ("maven", "3"), ("gradle build", None)]),
-                ({"Gemfile": "source 'x'\n"}, [("ruby", "latest")]), ({"Gemfile": "ruby '3.3.1'\n"}, [("ruby", "3.3.1")]), ({"Gemfile": "ruby '~> 3.2'\n", "__ruby-version": "ruby-3.4.2\n"}, [("ruby", "3.4.2")]),
+                ({"Gemfile": "source 'x'\n"}, [("ruby", "latest")]), ({"Gemfile": "ruby '3.3.1'\n"}, [("ruby", "3.3.1")]), ({"Gemfile": 'ruby("3.3.1")\n'}, [("ruby", "3.3.1")]), ({"Gemfile": "ruby '~> 3.3'\n"}, [("ruby", "3")]), ({"Gemfile": "ruby '~> 3.3.1'\n"}, [("ruby", "3.3")]), ({"Gemfile": "ruby '~> 3.2'\n", "__ruby-version": "ruby-3.4.2\n"}, [("ruby", "3.4.2")]),
                 ({"uv__lock": ""}, [("uv", "latest")]), ({"pyproject__toml": "[tool.uv]\n"}, [("uv", "latest")]), ({"pyproject__toml": "[tool.black]\n"}, []), ({"Cargo__toml": ""}, []),
                 ({"package__json": '{"engines": {"node": ">= 22"}}'}, [("node", ">= 22")]), ({"package__json": '{"engines": {"node": ">=22"}}', "__nvmrc": "v20\n"}, [("node", "v20"), ("node", ">=22")]),
                 ({"__nvmrc": "\n22 # LTS\n"}, [("node", "22")]), ({"__nvmrc": "22; not a version\n"}, [("node", None)]), ({"__nvmrc": "lts/jod\n"}, [("node", None)]), ({"__nvmrc": "lts/jod\n", "package__json": '{"engines": {"node": "22"}}'}, [("node", "22")]), ({"package__json": '{"engines": {"node": "*"}}'}, [("node", "*")]),
                 ({"package__json": "{}"}, []), ({"package__json": "[1]"}, []), ({"package__json": "not json 1"}, [])):
             self.assertEqual(self.found(**files), want, files)
+
+    def test_a_module_takes_the_java_of_the_one_above_and_a_package_its_own_node(self):
+        inner = Path(self.root, "repo/in")
+        inner.mkdir(parents=True)
+        for name, above, own in (("pom.xml", "<java.version>25</java.version>", "<parent/>"), ("package.json", "", '{"engines": {"node": "22"}}'), (".nvmrc", "20\n", "")):
+            for folder, text in ((inner.parent, above), (inner, own)):
+                if text:
+                    (folder / name).write_text(text)
+        self.assertEqual([f[:2] for f in K.project_languages(str(inner), str(inner.parent))], [("java", "temurin-25"), ("maven", "3"), ("node", "22"), ("node", "20")])
+        self.assertEqual(K.project_languages(str(inner), str(inner.parent), ["in/pom.xml"])[0][1], "temurin-21", "a file that does not go to the job says nothing")
 
     def test_the_file_nearest_to_the_command_counts_and_none_above_the_repository(self):
         inner = Path(self.root, "repo/sub")

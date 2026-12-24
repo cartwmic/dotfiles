@@ -775,9 +775,10 @@ def files_volume(size, own):
 
 
 def project_text(path, root, sent=None):
-    """The text of a file of the project, or "". `sent`: the files that go to the job, when that is known; another one is not read. Links are not followed: strange code would choose which file of this computer, or which ignored file of the checkout, kgate reads and shows."""
-    real = os.path.join(os.path.realpath(root), os.path.relpath(path, root))
-    if os.path.realpath(path) != real or not os.path.isfile(real) or sent is not None and os.path.relpath(path, root) not in sent:
+    """The text of a file of the project, or "". `sent`: the files that go to the job, when that is known; another one is not read. A link is followed to another file of the project and no
+    further: strange code would choose which file of this computer, or which ignored file of the checkout, kgate reads and shows."""
+    base, real = os.path.realpath(root), os.path.realpath(path)
+    if not real.startswith(base + os.sep) or not os.path.isfile(real) or sent is not None and not {os.path.relpath(path, root), os.path.relpath(real, base)} <= set(sent):
         return ""
     try:
         with open(real, errors="replace") as f:
@@ -786,27 +787,36 @@ def project_text(path, root, sent=None):
         return ""
 
 
+def project_folders(cwd, root, sent, *names):
+    """The folders from `cwd` up to root that hold one of the names, the nearest first. A file that does not go to the job (`sent`, when that is known) does not count."""
+    there = lambda path: os.path.exists(path) and (sent is None or os.path.relpath(path, root) in sent)
+    return [d for d in up_from(cwd, root) if any(there(os.path.join(d, name)) for name in names)]
+
+
 GRADLE_JAVA = "--with java@temurin-21"   # what kgate names for a Gradle build
 GRADLE_FILES = ("build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts", "gradlew")
 
 
 def project_languages(cwd, root, sent=None):
     """What the project files nearest to `cwd` ask for that the standard image does not have: [(tool, version, file)]. Node is on the image: `node_wish` is compared there, in the job."""
-    found, at = [], lambda name: os.path.join(nearest(cwd, root, name) or "", name)
+    found, folders = [], lambda *names: project_folders(cwd, root, sent, *names)
+    at = lambda name: os.path.join((folders(name) or [""])[0], name)
     read_text = lambda path: project_text(path, root, sent)
-    here = lambda name: nearest(cwd, root, name) is not None
+    here = lambda name: bool(folders(name))
     first = lambda pattern, text: next((g for m in [re.search(pattern, text, re.M)] if m for g in m.groups() if g), None)
-    if here("go.mod"):
-        text = read_text(at("go.mod"))
-        found.append(("go", first(r"^toolchain +go(\d[\w.]*)", text) or first(r"^go +(\d[\w.]*)", text) or "latest", "go.mod"))
-    if here("pom.xml"):
-        named = first(r"<(?:maven\.compiler\.(?:release|source|target)|java\.version)>\s*(?:1\.)?(\d+)\s*<", read_text(at("pom.xml")))
-        found += [("java", "temurin-%d" % max(21, int(named or 0)), "pom.xml"), ("maven", "3", "pom.xml")]   # Java 21 builds for every version from 8 on
-    if nearest(cwd, root, *GRADLE_FILES):   # also beside a pom.xml, whose Java is Maven's
+    go = "go.work" if here("go.work") else "go.mod"   # a workspace says it for its modules
+    if here(go):
+        text = read_text(at(go))
+        found.append(("go", first(r"^\s*toolchain\s+go(\d[\w.]*)", text) or first(r"^\s*go\s+(\d[\w.]*)", text) or "latest", go))
+    if here("pom.xml"):   # a module takes the Java of the ones above it, unless it names its own
+        named = [int(n) for d in folders("pom.xml") for n in re.findall(r"<(?:maven\.compiler\.(?:release|source|target)|java\.version|release|source|target)>\s*(?:1\.)?(\d+)\s*<", read_text(os.path.join(d, "pom.xml")))]
+        found += [("java", "temurin-%d" % max([21, *named]), "pom.xml"), ("maven", "3", "pom.xml")]   # Java 21 builds for every version from 8 on
+    if folders(*GRADLE_FILES):   # also beside a pom.xml, whose Java is Maven's
         found.append(("gradle build", None, ""))   # which Java and which Gradle a build needs is in its code: the first line says what to type
     if here("Gemfile"):
         named = first(r"^(?:ruby-)?(\d+(?:\.\d+)*)\s*$", read_text(os.path.join(os.path.dirname(at("Gemfile")), ".ruby-version")))
-        found.append(("ruby", named or first(r"^\s*ruby +[\"'](\d+(?:\.\d+)*)[\"']", read_text(at("Gemfile"))) or "latest", "Gemfile"))
+        like = first(r"^\s*ruby[\s(]+[\"']~>\s*(\d+(?:\.\d+)*)[\"']", read_text(at("Gemfile")))   # "~> 3.3" is the newest 3, "~> 3.3.1" the newest 3.3
+        found.append(("ruby", named or first(r"^\s*ruby[\s(]+[\"'](\d+(?:\.\d+)*)[\"']", read_text(at("Gemfile"))) or like and (like.rpartition(".")[0] or like) or "latest", "Gemfile"))
     if here("uv.lock") or re.search(r"^\[tool\.uv\b|\buv_build\b|\btox-uv\b", read_text(at("pyproject.toml")) if here("pyproject.toml") else "", re.M):
         found.append(("uv", "latest", "uv.lock" if here("uv.lock") else "pyproject.toml"))
     return found + [("node", *wish) for wish in node_wish(cwd, root, sent)]
@@ -815,8 +825,8 @@ def project_languages(cwd, root, sent=None):
 def node_wish(cwd, root, sent=None):
     """[(the Node versions the project allows, in its own words, the file that says so)], the nearest file first. The words are None when no file has words for a version."""
     wishes, unread = [], None
-    for name in (".nvmrc", ".node-version", "package.json"):
-        folder = nearest(cwd, root, name)
+    places = [(name, next(iter(project_folders(cwd, root, sent, name)), None)) for name in (".nvmrc", ".node-version", "package.json")]
+    for name, folder in sorted(places, key=lambda place: -len(place[1] or "")):   # the nearest folder first
         text = project_text(os.path.join(folder, name), root, sent) if folder else ""
         if name == "package.json" and text:
             try:
@@ -2888,6 +2898,8 @@ class Job:
         asked = [w.partition("@")[::2] for w in self.o.languages]
         standard = STANDARD and image == STANDARD["image"] and self.rec.get("standard")
         found = [f for f in (project_languages(os.getcwd(), self.root, self.sent) if standard else []) if f[0] not in {tool for tool, _ in asked}]
+        if os.path.basename(self.o.command[0]) in ("gradle", "gradlew"):   # Maven's Java beside it is no answer for a Gradle build
+            found = [f for f in found if f[2] != "pom.xml"]
         self.node = [wish for tool, wish, _ in found if tool == "node" and wish]   # compared with the image's own in the job
         self.languages = ["%s@%s" % (tool, version or "latest") for tool, version in asked] + ["%s@%s" % f[:2] for f in found if f[0] != "node" and f[1]]
         self.fetches = ["%s@%s (--with)" % (t, v or "latest") for t, v in asked]
