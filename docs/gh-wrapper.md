@@ -168,7 +168,6 @@ The body must be given as text or a file (`--body`, `--body-file FILE`): a body 
 |---|---|---|---|
 | release | `release/vX.Y.Z` | `release: prepare vX.Y.Z` | Loop Engine's `release-after-merge.sh` |
 | loop-engine pin bump | `loop-engine-vX.Y.Z` | `feat(loop-engine): bump pins to <version>` (the older `feat(loop-engine): import vX.Y.Z skills; bump pins to <version>` also passes) | none any more: the bump script is retired. The row stays because the work computer gets this file word for word |
-| t3 pin bump | `t3-pin/<version>` | `t3 pin: <version>` | `t3_pin_check.py` |
 | revert | `revert-<number>[-<branch>]` | `Revert "<original title>"` | GitHub's Revert button |
 
 `--merge` and `--rebase` have no exemption for any caller: the coordinator's `scripts/merge-pr.sh` merges with `--squash`, so a call that sets `GH_CALLER=merge-pr` is judged like every other.

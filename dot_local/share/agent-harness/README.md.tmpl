@@ -260,7 +260,7 @@ A helper inside a thread, or a `claude -p` it starts, has the thread's limits. T
 
 A thread that was taken for read-only by mistake: start a new one whose brief says what it is on the first line (`Seat: Builder`). The answer is fixed at a thread's first call and saved in `~/.local/state/agent-harness/callers`. A change of `seats.json` (add a job that has to write to `lead_jobs`) or of `/etc/agent-harness/homelab-chat.json` reaches a running thread at its next call; when T3's record cannot be read then, the saved answer stands.
 
-After T3 shortens a thread's history, the same script prints the top of its first message again and tells it to read its role file (`--remind`). Main's first message names no role, so Main is known by its thread id, the one in `decision.ts`. `t3_pin_check.py` runs `--check-record` before it proposes a new T3 version.
+After T3 shortens a thread's history, the same script prints the top of its first message again and tells it to read its role file (`--remind`). Main's first message names no role, so Main is known by its thread id, the one in `decision.ts`. After a T3 update, run `caller_limits.py --check-record` by hand: it says whether the check can still read T3's record.
 
 **Measure.** Refusals per kind and tool: `jq -r 'select(.rule == "caller-limits") | [.action, .caller, .tool] | @tsv' ~/.local/state/agent-harness/guard.jsonl | sort | uniq -c`. A `record-unreadable` line means a thread nobody knows yet met a record that cannot be read. The watchdog tells the Coordinator within ten minutes, once for as long as it lasts, on the machines its row in `schedule-approvals.yaml` names.
 
