@@ -1171,6 +1171,15 @@ assert(!two[0].includes(doubt(first)+': '),'told once');
 next('price-three',"print('a   b')\n");
 const three=hears(await review());
 assert(three.length===1&&three[0].includes(doubt(first)+': ')&&three[0].includes('Answer: declined, '+answer),three[0]);
+// Another doubt of the same reviewer does not hide the answer to its first one.
+const reason='The second file was asked for.';
+next('price-four',"print('a    b')\n"); says=name=>name===first.name?{fits:false,fitsReason:'It adds a file.'}:{};
+await review();
+cli('settle','7','4-'+first.name+'-fits','declined',reason);
+next('price-five',"print('a     b')\n"); says=()=>({});
+const five=hears(await review());
+assert(five.length===1&&five[0].includes('The lead marked that declined ('+reason),five[0]);
+assert(five[0].includes(doubt(first)+': ')&&five[0].includes('Answer: declined, '+answer),five[0]);
 """)
 
     def test_on_personal_work_a_reviewer_hears_the_answer_to_its_own_misfit(self):
