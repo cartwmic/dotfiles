@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -187,7 +188,8 @@ class Any(T.Black):
         self.assertEqual(self.made()[-1][-1]["metadata"]["labels"]["kgate-code"], "unknown")
 
     def test_the_standard_image_is_the_one_of_dotfiles_own_settings(self):
-        self.assertIn('"%s"' % K.STANDARD["image"], (T.ROOT / "kgate.toml").read_text())
+        ours = tomllib.loads((T.ROOT / "kgate.toml").read_text())
+        self.assertEqual([ours[k] for k in ("image", "cpu", "cpu_limit")], [K.STANDARD["image"], 1, 4])   # and it books 1 core
 
     def test_its_settings_file_is_not_read_so_a_password_it_names_is_never_asked_for(self):
         self.profile(secrets='STOLEN = "op://developer/somebody/password"\n', extra='services = ["docker"]')

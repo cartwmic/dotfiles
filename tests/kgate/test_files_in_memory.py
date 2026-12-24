@@ -226,6 +226,7 @@ class Jobs(unittest.TestCase):
             self.assertEqual((rec["files_in_memory"], rec["files_on_disk"], rec["scratch_tmpfs"]), (K.standard_files(4), None, None), old)
             names = {m["name"] for m in self.pod()["volumeMounts"]}
             self.assertEqual((names & {"files", "scratch", "tmp"}), {"files"}, old)
+            self.assertEqual(self.pod()["resources"]["requests"]["ephemeral-storage"], "1Gi", old)
             self.assertIn("files: %s in memory\n" % K.standard_files(4), done.stdout)
 
     def test_the_standard_size_is_3gi_for_each_slot_the_job_books(self):

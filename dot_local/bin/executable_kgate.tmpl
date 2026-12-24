@@ -403,7 +403,7 @@ def parse_profile(text):
             raise Unavailable("profile ephemeral_storage_limit is for the homelab only (a kubectl cluster's limit equals ephemeral_storage)")
         if not isinstance(ephemeral_limit, str) or not re.fullmatch(MEM_SIZE, ephemeral_limit):
             raise Unavailable("profile ephemeral_storage_limit must look like 20Gi, got %r" % (ephemeral_limit,))
-        request = ephemeral or (DOCKER_EPHEMERAL if docker_job else EPHEMERAL_DEFAULT)
+        request = ephemeral or (DOCKER_EPHEMERAL if docker_job else EPHEMERAL_DEFAULT if raw.get("files_on_disk") else EPHEMERAL_IN_MEMORY)
         if mem_bytes(ephemeral_limit) < mem_bytes(request):
             raise Unavailable("profile ephemeral_storage_limit must be at least ephemeral_storage, got ephemeral_storage_limit=%r and ephemeral_storage=%r" % (ephemeral_limit, request))
     if docker_job:   # a Docker pod always has a disk request and a limit the kubelet enforces (with data_on_disk the data root's sizeLimit is the limit)
@@ -735,7 +735,7 @@ def check_cpu_limit(prof, cpu):
 
 
 def slot_cpu(cpu, service_cpu=0):
-    """The job container's CPU on the homelab in whole slots. A job without --cpu and a Docker job book this; a job with --cpu may use it and books half of the number typed. The pod's total is rounded up to a whole number of SLOT_CPU slots (1 to 3 -> 4, 4 -> 4, 6 -> 8, 12 -> 12), so no CPU is left stranded.
+    """The job container's CPU on the homelab in whole slots: the pod's total is rounded up to a whole number of SLOT_CPU slots (1 to 3 -> 4, 4 -> 4, 6 -> 8, 12 -> 12), so no CPU is left stranded.
     `cpu` is what the profile or --cpu asks for, `service_cpu` the service containers' requests, which stay as they are: the job container takes the rise
     (a Docker job's `[docker] cpu`: its sidecar's request is part of the pod's, so the pod rounds up as a whole)."""
     total = cpu + service_cpu

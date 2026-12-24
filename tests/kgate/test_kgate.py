@@ -225,11 +225,12 @@ NODE_AUTH_TOKEN = "op://developer/item/password"
         self.assertEqual((p["ephemeral_storage"], p["ephemeral_storage_limit"]), ("8Gi", "12Gi"))
         p = K.parse_profile("")
         self.assertEqual((p["ephemeral_storage"], p["ephemeral_storage_limit"]), (None, None))
-        K.parse_profile('ephemeral_storage_limit = "4Gi"')   # equal to the default request is allowed
+        K.parse_profile('ephemeral_storage_limit = "1Gi"')   # equal to the default request is allowed
 
     def test_bad_homelab_ephemeral_storage_is_refused(self):
         for bad in ('ephemeral_storage = "20G"', 'ephemeral_storage = 20', 'ephemeral_storage_limit = "20G"', 'ephemeral_storage_limit = 1',
-                    'ephemeral_storage_limit = "2Gi"',                                  # below the default request
+                    'ephemeral_storage_limit = "512Mi"',                                # below the default request
+                    'files_on_disk = "a reason"\nephemeral_storage_limit = "2Gi"',      # below the default request of a job with its files on disk
                     'ephemeral_storage = "8Gi"\nephemeral_storage_limit = "4Gi"',       # below the request
                     'cluster = "example"\nephemeral_storage_limit = "20Gi"'):           # a kubectl cluster's limit is its request
             with self.assertRaises(K.Unavailable, msg=bad):
