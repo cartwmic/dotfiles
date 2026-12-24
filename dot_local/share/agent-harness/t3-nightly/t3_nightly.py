@@ -31,7 +31,7 @@ HOME = Path.home()
 BASE = Path(os.environ.get("T3CODE_HOME") or HOME / ".t3")
 PORT = int(os.environ.get("T3CODE_PORT") or 3773)
 LOGS = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state") / "agent-ops"
-WAIT_S = 30 * 60   # past updates here took 4 to 15 minutes
+LOOKS = 120        # one every 15 seconds: 30 minutes. Past updates here took 4 to 15. Not the clock: a Mac that sleeps makes no looks
 ROOM = 5 * 10 ** 9   # stays free beside the copy, for the app's own download too
 TELL_S = 23 * 3600   # a message still waiting then stays for the next night, which must begin
 CHECKS = 60        # one every 3 seconds, for T3's view of the programs
@@ -61,11 +61,12 @@ def port():
 
 
 def ask(tag, payload, right, seconds):
-    """T3's answer to one request, sent once, the way its buttons send it. The login has one right, ends after 5 minutes, and is never printed or stored.
+    """T3's answer to one request, sent once, the way its buttons send it. The login has one right and is never printed or stored. It lasts a minute longer than the wait,
+    because T3 ends the link with it.
     Failed: T3 said no, or nothing was sent. OSError: it was sent, and no answer came."""
     try:
         active, at = service().get("activeVersion"), port()
-        login = subprocess.run([str(BASE / "runtime/versions" / active / "t3") if active else "t3", "auth", "session", "issue", "--base-dir", str(BASE), "--token-only", "--ttl", "5m", "--scope", right,
+        login = subprocess.run([str(BASE / "runtime/versions" / active / "t3") if active else "t3", "auth", "session", "issue", "--base-dir", str(BASE), "--token-only", "--ttl", "%dm" % ((seconds + 119) // 60), "--scope", right,
                                 "--label", "t3-nightly"], capture_output=True, text=True, timeout=60, check=True).stdout.strip()
         web = http.client.HTTPConnection("127.0.0.1", at, timeout=20)
         web.request("POST", "/api/auth/websocket-ticket", headers={"Authorization": "Bearer " + login})
@@ -328,7 +329,7 @@ class Mac(World):
 
     def too_late(self):
         """The Mac may have slept during the copy or the download. T3 does not restart in the working day."""
-        return "it was 05:00 or later when the new build was ready" if time.localtime(self.now()).tm_hour >= 5 else None
+        return "it was 05:00 or later before the install" if time.localtime(self.now()).tm_hour >= 5 else None
 
     def approved(self, config):
         return True, None   # schedule-approvals.yaml is on the personal machines only
@@ -361,28 +362,29 @@ def visit(world, row, newest, line):
             wrong = (world.call(row, "copy", seconds=3600) or {"failed": "no answer"})["failed"]
             if wrong:
                 raise Failed("there is no good copy of the chats (%s), so T3 was not updated" % wrong)
-        begun = away = world.now()
+        away = world.now()
         said = world.call(row, "update", newest, seconds=24 * 60 if app else 700) or {}
+        why = world.too_late() if app else None
+        if why:   # whatever T3 said: after a sleep its answer may be missing
+            return line.update(result="skipped", why=why)
         if app and "refused" not in said:   # that was only the download
             if "desktopUpdateToken" not in said:
                 raise Failed("T3 did not say that %s is ready to install" % newest)
-            why = world.too_late()
-            if why:
-                return line.update(result="skipped", why=why)
-            begun = away = world.now()
+            away = world.now()
             said = world.call(row, "install", said["desktopUpdateToken"], seconds=4 * 60) or {}
         refused = said.get("refused")
         if refused and app and re.search("already up to date|found no build of", refused):   # npm has a build before the app is offered it
             return line.update(result="skipped", why=refused)
         if refused:
             raise Failed("T3 refused the update to %s: %s" % (newest, refused))
-        earlier, seen = seen.get("id"), {}
+        earlier, seen, looks = seen.get("id"), {}, 0
         while number(seen.get("answers") or "") < number(newest) if app else (seen.get("answers"), seen.get("status")) != (newest, "committed"):   # "accepted" is no success; from here on the job only looks
             line["after"] = seen.get("answers")
             if seen.get("answers") and seen.get("id") != earlier and seen.get("status") in ("rolled-back", "failed"):
                 raise Failed("%s went back to %s by itself (%s)" % (newest, seen["answers"], seen.get("reason")))
-            if world.now() - begun > WAIT_S:
-                raise Failed("%s is not there after %d minutes. T3 was left alone" % (newest, WAIT_S // 60))
+            if looks == LOOKS:
+                raise Failed("%s is not there after %d minutes. T3 was left alone" % (newest, LOOKS // 4))
+            looks += 1
             world.sleep(15)
             seen = world.call(row, "look") or {}
             away = world.now() if seen.get("answers") == line["before"] else away

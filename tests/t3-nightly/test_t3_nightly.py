@@ -396,7 +396,7 @@ class Requests(WithT3):
         self.t3.answer = {"_tag": "Success", "value": {}}
         self.assertEqual(self.there("update", NEW), {})
         self.assertEqual(self.t3.asked, [("server.updateServer", {"targetVersion": NEW})])
-        self.assertEqual((self.home / "t3.calls").read_text(), "auth session issue --base-dir %s --token-only --ttl 5m --scope environment:maintain --label t3-nightly\n" % self.base)
+        self.assertEqual((self.home / "t3.calls").read_text(), "auth session issue --base-dir %s --token-only --ttl 11m --scope environment:maintain --label t3-nightly\n" % self.base)
         self.t3.answer = {"_tag": "Failure", "cause": [{"_tag": "Fail", "error": {"reason": "This database has changes."}}]}
         self.assertEqual(self.there("update", NEW), {"refused": "This database has changes."})
         self.t3.answer = None   # the restart cuts the link: only a look can tell
@@ -465,10 +465,11 @@ class WorkComputer(WithT3):
         self.live_here()
         os.environ.update(T3CODE_PORT="1", PATH="%s:%s" % (self.base / "bin", os.environ["PATH"]))   # only server-runtime.json knows the port
         self.put(self.base / "userdata/server-runtime.json", json.dumps({"port": self.t3.server_port}))
-        self.tool, self.brings, self.commit, self.download, self.limits = self.base / "bin/t3", NEW, None, 0, {}
+        self.tool, self.brings, self.commit, self.takes, self.limits = self.base / "bin/t3", NEW, None, {}, {}
+        self.opens, self.job.LOOKS = 0, 12   # each look starts a program, so there are fewer of them
         self.put(self.tool, """#!/bin/sh
 case "$1" in
-  auth) echo %s ;;
+  auth) echo "$*" >> "$HOME/logins"; echo %s ;;
   *) [ -e "$HOME/t3.is.up" ] || { echo "T3 is not running" >&2; exit 1; }; cat >> "$HOME/told" ;;
 esac
 """ % LOGIN)
@@ -486,8 +487,11 @@ esac
         self.job.__file__ = str(script)
 
     def app(self, tag):
-        """What the desktop app does: get the build ready, then install it, which ends the link."""
+        """What the desktop app does: get the build ready, then install it, which ends the link. The link also ends when the login does."""
         if tag == "server.updateServer":
+            login = self.left("logins").splitlines()[-1]
+            if self.takes.get("update", 0) >= 60 * int(login.split("--ttl ")[1].split("m ")[0]):
+                return None
             return {"_tag": "Success", "value": {"targetVersion": NEW, "method": "desktop-app", "desktopUpdateToken": "prepared-one"}}
         if not self.commit:
             self.t3.version = self.brings
@@ -503,14 +507,17 @@ esac
             now = staticmethod(lambda: clock[0])
 
             def sleep(world, seconds):
-                clock[0] += seconds * 10   # each look starts a program, so there are fewer of them
+                clock[0] += seconds * 10
+                self.opens -= 1
+                if not self.opens:
+                    self.t3.version = NEW
                 if clock[0] - start >= up_after:
                     up.touch()
 
             def call(world, row, what, *args, seconds=60):
                 said = super().call(row, what, *args, seconds=seconds)
                 self.limits[what] = seconds
-                clock[0] += self.download if what == "update" else 0
+                clock[0] += self.takes.get(what, 0)
                 return said
 
             def stay_awake(world):
@@ -590,22 +597,25 @@ esac
         self.job.update(NEW)
         self.assertEqual(listens[2], 600)   # a T3 that runs as a service keeps its time
 
-    def test_the_download_is_not_counted_as_time_away_or_as_waiting(self):
-        self.download = 20 * 60
-        self.assertLess(self.night()["minutes_away"], 5)
-        self.t3.version, self.brings = OLD, None
-        self.night()
-        self.assertGreater(self.clock[0], time.mktime((2026, 12, 24, 3, 50, 0, 0, 0, -1)))
-        self.failure("%s is not there after 30 minutes. T3 was left alone" % NEW)
-
-    def test_a_mac_that_slept_during_the_download_installs_nothing_in_the_working_day(self):
-        for hours in (6, 2):   # it is 09:00, or just 05:00
-            self.download = hours * 3600
+    def test_the_login_lasts_through_a_long_download_which_is_no_time_away(self):
+        for minutes in (12, 20):
+            self.t3.version, self.takes = OLD, {"update": minutes * 60}
             line = self.night()
-            self.assertEqual((line["result"], line["why"], line["after"]), ("skipped", "it was 05:00 or later when the new build was ready", OLD))
-        self.assertEqual((self.asked(), self.left("notices"), self.left("told")), (["server.updateServer"] * 2, "", ""))
-        self.download -= 60
+            self.assertEqual((line["result"], line["after"]), ("done", NEW))
+            self.assertLess(line["minutes_away"], 5)
+
+    def test_a_mac_that_slept_before_the_install_leaves_t3_alone_in_the_working_day(self):
+        for takes in ({"update": 6 * 3600}, {"copy": 6 * 3600}, {"copy": 2 * 3600}):   # it is 09:00, or just 05:00
+            self.takes = takes
+            line = self.night()
+            self.assertEqual((line["result"], line["why"], line["after"]), ("skipped", "it was 05:00 or later before the install", OLD))
+        self.assertEqual((self.asked(), self.left("notices"), self.left("told")), (["server.updateServer"] * 3, "", ""))
+        self.takes = {"copy": 2 * 3600 - 60}
         self.assertEqual(self.night()["result"], "done")
+
+    def test_a_sleep_while_t3_opens_again_does_not_use_up_the_waiting(self):
+        self.brings, self.opens, self.takes = None, 3, {"install": 6 * 3600}
+        self.assertEqual((self.night()["result"], self.left("told")), ("done", ""))
 
     def test_a_download_without_an_answer_is_told_and_nothing_is_installed(self):
         self.t3.answer = None
@@ -630,7 +640,7 @@ esac
         self.brings = None
         line = self.night(up_after=3 * 3600)
         self.assertEqual((line["result"], self.asked()), ("failed", ["server.updateServer", "server.commitDesktopUpdate"]))
-        self.failure("%s is not there after 30 minutes. T3 was left alone" % NEW)
+        self.failure("%s is not there after 3 minutes. T3 was left alone" % NEW)
 
     def test_an_install_that_fails_is_told(self):
         self.commit = {"_tag": "Failure", "cause": [{"_tag": "Fail", "error": {"reason": "The app could not install it."}}]}
