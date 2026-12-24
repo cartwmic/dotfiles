@@ -196,9 +196,26 @@ def by_mise(tool):
     return {"result": "done", "after": mise("current", tool)}
 
 
+def at_home(command):
+    """Whether a program lies in the user's own home folder, links followed. T3's update command tells the place: its path, or npm's folder. mise has its own. Not sure is no."""
+    words = shlex.split(command)
+    places = [HOME / ".local/share/mise/installs" / words[2] / "latest"] if words[:2] == ["mise", "upgrade"] and len(words) == 3 else [Path(word) for word in words if word.startswith("/")]
+    return bool(places) and all(place.exists() and place.resolve().is_relative_to(HOME.resolve()) for place in places)
+
+
+def by_desktop(shown, verdict):
+    """On the work computer only T3 updates programs, and none that the employer may have installed. What is left alone is in the log, without a message."""
+    if not verdict.get("canUpdate"):
+        return {"result": "left", "why": "T3 does not say that it can update it"}
+    if not at_home(verdict.get("updateCommand") or ""):
+        return {"result": "left", "why": "not seen in the home folder, so perhaps the employer's"}
+    return by_t3(shown)
+
+
 def programs(sleep=time.sleep):
     """One row per installed program, not per account. T3's saved view says who can update it; whether there is something new, T3 and mise find out themselves."""
-    accounts = json.loads((BASE / "userdata/settings.json").read_text()).get("providerInstances", {})
+    settings = BASE / "userdata/settings.json"
+    accounts = json.loads(settings.read_text()).get("providerInstances", {}) if settings.exists() else {}   # the desktop app may have none yet
     for left in reversed(range(CHECKS)):   # after a start T3 saves a program first without its verdict, and adds that a little later
         shown = [json.loads(path.read_text()) for path in (BASE / "caches").glob("*.json")]
         shown = [p for p in shown if p.get("enabled") and p.get("installed") and (p["instanceId"] in accounts or p["instanceId"] == p["driver"])]   # removed accounts leave their file there
@@ -213,6 +230,9 @@ def programs(sleep=time.sleep):
             continue
         rows[key] = {"program": name, "before": p.get("version")}
         try:
+            if not service():
+                rows[key].update(by_desktop(p, verdict))
+                continue
             if not verdict.get("canUpdate") and name not in MISE:
                 raise Failed("T3 cannot update it, and the job knows no other way")
             rows[key].update(by_t3(p) if verdict.get("canUpdate") else by_mise(MISE[name]))
@@ -323,7 +343,7 @@ class Mac(World):
         return None if at.tm_hour == 3 else "it is not between 03:00 and 04:00"
 
     def stay_awake(self):
-        """The Mac does not doze off between the copy and the install. Two hours at most, because the job may wait all day to tell a failure. Nothing waits for this program."""
+        """The Mac does not doze off during the updates. Two hours at most, because the job may wait all day to tell a failure. Nothing waits for this program."""
         with contextlib.suppress(OSError):   # without it the look at the clock still protects the working day
             return subprocess.Popen(["caffeinate", "-i", "-t", "7200", "-w", str(os.getpid())], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
@@ -349,16 +369,16 @@ class Mac(World):
 
 def visit(world, row, newest, line):
     """One machine. Fills its log line."""
-    seen, app = world.call(row, "look") or {}, "app" in row   # the desktop app: it keeps no record, may install a newer build still, and only T3 is updated there
+    seen, app = world.call(row, "look") or {}, "app" in row   # the desktop app: it keeps no record, and may install a newer build still
     line["before"] = line["after"] = seen.get("answers")
     if not line["before"]:
         if app and seen:
             return line.update(result="skipped", why="T3 is not open")
         raise Failed("T3 does not answer")
+    if app:
+        world.stay_awake()
     if number(newest) > number(line["before"]):
-        if app:
-            world.stay_awake()
-            # before the request: its download is ready for five minutes only
+        if app:   # before the request: its download is ready for five minutes only
             wrong = (world.call(row, "copy", seconds=3600) or {"failed": "no answer"})["failed"]
             if wrong:
                 raise Failed("there is no good copy of the chats (%s), so T3 was not updated" % wrong)
@@ -373,24 +393,24 @@ def visit(world, row, newest, line):
             away = world.now()
             said = world.call(row, "install", said["desktopUpdateToken"], seconds=4 * 60) or {}
         refused = said.get("refused")
-        if refused and app and re.search("already up to date|found no build of", refused):   # npm has a build before the app is offered it
-            return line.update(result="skipped", why=refused)
-        if refused:
+        if refused and app and re.search("already up to date|found no build of", refused):   # npm has a build before the app is offered it: T3 is as new as it can be, and its programs are next
+            line.update(result="skipped", why=refused)
+        elif refused:
             raise Failed("T3 refused the update to %s: %s" % (newest, refused))
-        earlier, seen, looks = seen.get("id"), {}, 0
-        while number(seen.get("answers") or "") < number(newest) if app else (seen.get("answers"), seen.get("status")) != (newest, "committed"):   # "accepted" is no success; from here on the job only looks
-            line["after"] = seen.get("answers")
-            if seen.get("answers") and seen.get("id") != earlier and seen.get("status") in ("rolled-back", "failed"):
-                raise Failed("%s went back to %s by itself (%s)" % (newest, seen["answers"], seen.get("reason")))
-            if looks == LOOKS:
-                raise Failed("%s is not there after %d minutes. T3 was left alone" % (newest, LOOKS // 4))
-            looks += 1
-            world.sleep(15)
-            seen = world.call(row, "look") or {}
-            away = world.now() if seen.get("answers") == line["before"] else away
-        line.update(after=seen["answers"], minutes_away=round((world.now() - away) / 60, 1))
-    if not app:
-        line["programs"] = world.call(row, "programs", seconds=3600) or [{"program": "every program", "result": "failed", "why": "no answer"}]
+        else:
+            earlier, seen, looks = seen.get("id"), {}, 0
+            while number(seen.get("answers") or "") < number(newest) if app else (seen.get("answers"), seen.get("status")) != (newest, "committed"):   # "accepted" is no success; from here on the job only looks
+                line["after"] = seen.get("answers")
+                if seen.get("answers") and seen.get("id") != earlier and seen.get("status") in ("rolled-back", "failed"):
+                    raise Failed("%s went back to %s by itself (%s)" % (newest, seen["answers"], seen.get("reason")))
+                if looks == LOOKS:
+                    raise Failed("%s is not there after %d minutes. T3 was left alone" % (newest, LOOKS // 4))
+                looks += 1
+                world.sleep(15)
+                seen = world.call(row, "look") or {}
+                away = world.now() if seen.get("answers") == line["before"] else away
+            line.update(after=seen["answers"], minutes_away=round((world.now() - away) / 60, 1))
+    line["programs"] = world.call(row, "programs", seconds=3600) or [{"program": "every program", "result": "failed", "why": "no answer"}]
 
 
 def entry(world, machine, **more):
