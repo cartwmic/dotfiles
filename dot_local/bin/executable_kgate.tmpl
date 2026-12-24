@@ -1855,12 +1855,15 @@ def git_folder(wt, common):
     made = {"config": shipped_config(common), "HEAD": head, "packed-refs": refs, os.path.join(os.path.relpath(gitdir, common), "HEAD"): head}
     with tempfile.TemporaryDirectory(prefix="kgate-git-") as tmp:
         want = b"\n".join([r.split()[0] for r in refs.splitlines()] + staged + ([tip.encode()] if tip else [])) + b"\n"
-        done = subprocess.run(["git", "-C", wt, "pack-objects", "--revs", "--missing=allow-any", "--delta-base-offset", "-q", os.path.join(tmp, "pack")], input=want, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        # git writes a pack in the object folder first and moves it: with the temp folder as that one, nothing is written in the clone, which may be on another disk
+        env = {**os.environ, "GIT_OBJECT_DIRECTORY": tmp, "GIT_ALTERNATE_OBJECT_DIRECTORIES": os.path.join(common, "objects")}
+        done = subprocess.run(["git", "-C", wt, "pack-objects", "--revs", "--missing=allow-any", "--delta-base-offset", "-q", os.path.join(tmp, "pack")], input=want, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         if done.returncode:
             raise Unavailable("git pack-objects failed: " + done.stderr.decode(errors="replace").strip())
         for name in os.listdir(tmp):
-            with open(os.path.join(tmp, name), "rb") as f:
-                made["objects/pack/" + name] = f.read()
+            if name.startswith("pack-"):
+                with open(os.path.join(tmp, name), "rb") as f:
+                    made["objects/pack/" + name] = f.read()
     return {os.path.normpath(name): data for name, data in made.items()}
 
 
@@ -1964,6 +1967,8 @@ def archive(wt, common, files, extra, history=True, skipped=(), made=None):
                 return None
             if made is not None and not SHIPPED_GIT.fullmatch("/".join(parts)):
                 return None
+            if made is not None and tarinfo.isdir():
+                tarinfo.mode = 0o755   # files made anew go into it, whatever the clone's folder allows
             if parts[0] == "worktrees" and len(parts) > 1 and (parts[1] != own or (len(parts) > 2 and parts[2] in ("modules", "logs"))):
                 return None
             return root(tarinfo)

@@ -229,6 +229,9 @@ class Any(T.Black):
         secrets = [T.gitout(self.repo, "rev-parse", name) for name in ("private", "stash", "stash^3:.env")]
         (self.repo / "tracked.txt").write_text("staged only")
         T.git(self.repo, "add", "tracked.txt")
+        for folder in ("objects", "objects/pack"):   # nothing is written in the clone: git cannot move a pack from it to a temp folder on another disk
+            self.addCleanup((self.repo / ".git" / folder).chmod, 0o755)
+            (self.repo / ".git" / folder).chmod(0o555)
         sent = self.sent()
         objects = T.gitout(sent, "cat-file", "--batch-all-objects", "--batch-check=%(objectname)").split()
         self.assertEqual([s for s in secrets if s in objects], [], "a branch of my own, a stash and the login in it")
