@@ -32,7 +32,7 @@ const ProjectId = Schema.middlewareEncoding((effect: any) =>
 type Payload = {
   name: string; file: string; writer: string; project: string; bar: string;
   projectPath?: string; notifyThreadId?: string; contextPaths?: string;
-  sources: string[]; scope: string; instructions?: string;
+  sources: string[]; scope: string; instructions?: string; plan?: boolean;
 };
 type Finding = {
   kind: string; reviewer?: string; section: string; line: number; column: number; detail: string; misleads?: string;
@@ -101,7 +101,7 @@ workflow("vouch", {
     bar: Schema.Literals(["personal", "shared"]), projectPath: Schema.optionalKey(Schema.String),
     contextPaths: Schema.optionalKey(Schema.String), sources: Schema.Array(Schema.String),
     scope: Schema.String, instructions: Schema.optionalKey(Schema.String),
-    notifyThreadId: Schema.optionalKey(Schema.String),
+    notifyThreadId: Schema.optionalKey(Schema.String), plan: Schema.optionalKey(Schema.Boolean),
   }),
   returns: Schema.Struct({
     name: Schema.String, file: Schema.String, outcome: Schema.String, passed: Schema.Boolean,
@@ -202,7 +202,7 @@ workflow("vouch", {
     ...retried.map((t) => "Asked again: " + t.reviewer + ", " + t.reason + (t.thread ? " (first thread " + t.thread + ")" : ""))].join("\n");
   const cached = receipt?.cached ?? [];
   const tooMany = yield* step("log", { returns: Schema.String }, Effect.gen(function* () {
-    const row = { workflow: "vouch", run: p.name, id: run.id, stage: "end", outcome, rounds, passed,
+    const row = { workflow: "vouch", run: p.name, id: run.id, stage: "end", outcome, rounds, passed, plan: p.plan === true,
       duration_ms: Date.now() - start.started, file: path.basename(file), submission: receipt?.submission,
       checks: blocking.map((f) => f.kind), notes: notes.length, cached: cached.length, verify_exit: verifyExit,
       page: createHash("sha256").update(file).digest("hex").slice(0, 12), round, reviewers: seats.length,
@@ -212,13 +212,13 @@ workflow("vouch", {
     fs.mkdirSync(path.dirname(log), { recursive: true });
     const before = fs.existsSync(log) ? fs.readFileSync(log, "utf8").split("\n") : [];
     fs.appendFileSync(log, JSON.stringify({ utc: new Date().toISOString(), action: "workflow", ...row }) + "\n");
-    if (!passed) return "";
+    if (!passed || p.plan) return "";
     // The round of a page that passed is how many reviews it took since its last sign-off. Older rows hold plans that were read until nothing was found; a plan is now read once.
     const countFrom = "2026-12-25";
     const last = [...before.flatMap((line) => {
       try {
         const r = JSON.parse(line);
-        return r?.action === "workflow" && r.passed === true && r.round > 0 && r.utc >= countFrom ? [r.round as number] : [];
+        return r?.action === "workflow" && r.passed === true && !r.plan && r.round > 0 && r.utc >= countFrom ? [r.round as number] : [];
       } catch {
         return [];
       }

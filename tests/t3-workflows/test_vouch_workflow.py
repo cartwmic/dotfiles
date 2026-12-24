@@ -239,8 +239,9 @@ const pages = [
   [[...three.slice(1), 20], false, 'nine pages'],
   [[50, ...three, 5], false, 'an older page does not count'],
 ];
+const plans = Array(3).fill(JSON.stringify({utc: '2026-12-25T09:00:00.000Z', action: 'workflow', passed: true, plan: true, round: 1}));
 for (const [rounds, says, what] of pages) {
-  fs.writeFileSync(log, [...rounds.map(n => row(n)), ...noise].join('\n') + '\n');
+  fs.writeFileSync(log, [...rounds.map(n => row(n)), ...plans, ...noise].join('\n') + '\n');
   const {result} = await submit();
   same([result.passed, JSON.parse(fs.readFileSync(log, 'utf8').trim().split('\n').at(-1)).round], [true, 1], what);
   const line = 'The last ten signed-off pages took 3.1 rounds on average, more than 3: tell the owner through the coordinator, with a proposal.\n';
@@ -248,6 +249,8 @@ for (const [rounds, says, what] of pages) {
   same(sends().at(-1).stdin.includes(line.trim()), says, 'sent to the lead: ' + what);
 }
 fs.writeFileSync(log, Array(10).fill(row(9)).join('\n') + '\n');
+same((await submit({plan: true})).result.summary, 'Signed off ' + file, 'a plan says nothing about the average');
+same(logged().plan, true, 'the log tells a plan from a page');
 script.reply = () => pass(risk);
 same((await submit({scope: 'other'})).result.summary.startsWith(file), true, 'a page that did not pass says nothing');
 """)
