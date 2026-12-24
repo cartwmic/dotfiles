@@ -4,10 +4,10 @@
 # install_t3.sh (the Linux T3 service script, 74): when `t3` is on PATH, do nothing; otherwise install the newest stable release.
 #
 # install_t3.sh --container (the container tools script, 05): the machine keeps the T3 version that last opened its chats (docs/container-mode.md, "T3 version").
-#   1. `t3 --version` answers: do nothing.
-#   2. Else install the version in $T3CODE_HOME/runtime/service-state.json, the note T3 itself writes after each update.
-#   3. Else, when there are chats: stop. A wrong guess could be a T3 that cannot open them.
-#   4. Else (an empty machine): install the newest stable release.
+#   1. The version is the one in $T3CODE_HOME/runtime/service-state.json, the note T3 itself writes after each update; without one there, the one our own `t3` command runs.
+#   2. There is a version: do nothing when its folder is complete and its T3 answers, otherwise install exactly that version.
+#   3. There is none: do nothing when `t3 --version` answers. Else, when there are chats, stop: a wrong guess could be a T3 that cannot open them.
+#   4. An empty machine: install the newest stable release.
 #
 # Exit 0: t3 is there. Exit 1: a message says why.
 # Test hook: T3_INSTALL_URL.
@@ -17,27 +17,35 @@ log() { printf '[install_t3] %s: %s\n' "$1" "$2"; }
 export PATH="$HOME/.local/bin:$PATH"
 version=
 if [ "${1:-}" = --container ]; then
-  # The answer is read, not only the exit code: sh runs an empty file without an error.
-  case "$(t3 --version 2>/dev/null)" in 't3 v'[0-9]*) exit 0 ;; esac
   base=${T3CODE_HOME:-$HOME/.t3}
   note=$base/runtime/service-state.json
-  # The pattern is T3's own rule for an exact version.
-  [ ! -f "$note" ] || version=$(jq -er '"(0|[1-9][0-9]*)" as $n | "(\($n)|[0-9]*[A-Za-z-][0-9A-Za-z-]*)" as $p | .activeVersion | strings
-    | select(test("\\A\($n)\\.\($n)\\.\($n)(-\($p)(\\.\($p))*)?(\\+[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?\\z"))' "$note") || version=
+  command=$HOME/.local/bin/t3
+  # Prints $1 when it is an exact version by T3's own rule, otherwise nothing.
+  exact() {
+    jq -nr --arg v "$1" '"(0|[1-9][0-9]*)" as $n | "(\($n)|[0-9]*[A-Za-z-][0-9A-Za-z-]*)" as $p
+      | $v | select(test("\\A\($n)\\.\($n)\\.\($n)(-\($p)(\\.\($p))*)?(\\+[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?\\z"))'
+  }
+  named=$(exact "$(sed -n "2s|^exec '\{0,1\}$base/runtime/versions/\(.*\)/t3'\{0,1\} \"\$@\"\$|\1|p" "$command" 2>/dev/null)")
+  version=$(exact "$([ ! -f "$note" ] || jq -rs '.[0].activeVersion | strings' "$note")")
+  version=${version:-$named}
+  # What T3 answers is read, not only its exit code: sh runs an empty file without an error.
   if [ -n "$version" ]; then
-    export T3CODE_VERSION="$version"
-    # The installer trusts a folder that is marked complete. An unclean stop can leave the mark on a folder that was cut short: without the mark it is downloaded again.
     folder=$base/runtime/versions/$version
-    [ "$("$folder/t3" --version 2>/dev/null)" = "t3 v$version" ] || rm -f "$folder/.install-complete"
+    if [ "$(cat "$folder/.install-complete" 2>/dev/null) $("$folder/t3" --version 2>/dev/null)" = "$version t3 v$version" ]; then
+      # A command that runs another version is put right by the homelab's start script.
+      if command -v t3 >/dev/null 2>&1; then exit 0; fi
+    else
+      rm -f "$folder/.install-complete"   # the installer trusts this mark, and an unclean stop can leave it on a folder that was cut short
+    fi
+    export T3CODE_VERSION="$version"
+  elif t3 --version 2>/dev/null | grep -q '^t3 v[0-9]'; then
+    exit 0
   elif [ -e "$base/userdata/statev2.sqlite" ] || [ -e "$base/userdata/state.sqlite" ]; then
-    log ERROR "T3 not installed: there are chats in $base/userdata, but $note is missing or names no T3 version. Write {\"protocol\":4,\"activeVersion\":\"<the version that last opened them>\"} to it and start again"
+    log ERROR "T3 not installed: there are chats in $base/userdata, but neither $note nor $command names a T3 version. Write {\"protocol\":4,\"activeVersion\":\"<the version that last opened them>\"} to $note and start again"
     exit 1
   fi
-  # The homelab's start script writes the `t3` command without quotes, and the installer replaces only the form it writes itself. This one does not run, so it can go.
-  case "$(cat "$HOME/.local/bin/t3" 2>/dev/null)" in
-    "#!/bin/sh
-exec $base/runtime/versions/"*'/t3 "$@"') rm -f "$HOME/.local/bin/t3" ;;
-  esac
+  # The homelab's start script writes the command without quotes, and the installer replaces only its own quoted form. Not deleted: it can be the only place that names the version.
+  [ -z "$named" ] || sed -i "2s/^exec \([^' ]*\) /exec '\1' /" "$command"
 elif command -v t3 >/dev/null 2>&1; then
   exit 0
 fi

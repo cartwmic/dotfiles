@@ -12,10 +12,11 @@ class Real(Machine):
     def runTest(self):
         self.note(VERSION)
         self.chats()
-        for state in ("cleared volume", "folder cut short, unquoted command"):
+        for state in ("cleared volume", "folder cut short, an unquoted command that still runs an older version"):
             program = self.versions / VERSION / "t3"
             if program.exists():
-                self.unquoted(VERSION)
+                self.good_folder("0.1.9")
+                self.unquoted("0.1.9")
                 program.write_bytes(program.read_bytes()[:4096])
             done = self.start(T3_INSTALL_URL="https://t3.codes/install.sh")
             self.assertEqual((done.returncode, self.version()), (0, f"t3 v{VERSION}"), done.stdout + done.stderr)

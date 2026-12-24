@@ -74,8 +74,14 @@ class Machine(unittest.TestCase):
         write_exec(self.versions / version / "t3", t3)
         (self.versions / version / ".install-complete").write_text(version + "\n")
 
+    def good_folder(self, version):
+        self.folder(version, f'#!/bin/sh\necho "t3 v{version}"\n')
+
     def unquoted(self, version):
         write_exec(self.command, f'#!/bin/sh\nexec {self.versions / version / "t3"} "$@"\n')   # as the homelab's start script writes it
+
+    def quoted(self, version):
+        write_exec(self.command, f"#!/bin/sh\nexec '{self.versions / version / 't3'}' \"$@\"\n")   # as T3 and its installer write it
 
     def run_script(self, *args, **extra):
         env = {"PATH": f"{self.root / 'bin'}:/usr/bin:/bin", "HOME": str(self.home), "TMPDIR": str(self.root), "CALLS": str(self.calls),
@@ -102,20 +108,69 @@ class Machine(unittest.TestCase):
 
 
 class Container(Machine):
-    def test_a_t3_that_answers_is_left_alone(self):
-        # Whatever the note says: the homelab's start script reads it next.
-        for noted in (None, NOTED, "0.1.9"):
-            with self.subTest(noted=noted):
-                self.reset()
-                self.chats()
-                if noted:
-                    self.note(noted)
-                self.folder("0.1.9", '#!/bin/sh\necho "t3 v0.1.9"\n')
-                self.unquoted("0.1.9")
-                before = self.command.read_text()
-                done = self.start(T3_INSTALL_URL="file:///nonexistent")
-                self.assertEqual((done.returncode, done.stdout, done.stderr), (0, "", ""))
-                self.assertEqual((self.installed(), self.command.read_text()), ([], before))
+    def assert_nothing_to_do(self):
+        before = self.command.read_text()
+        done = self.start(T3_INSTALL_URL="file:///nonexistent")
+        self.assertEqual((done.returncode, done.stdout, done.stderr), (0, "", ""))
+        self.assertEqual((self.installed(), self.command.read_text()), ([], before))
+
+    def test_a_complete_noted_version_is_left_alone_whatever_the_command_runs(self):
+        # The homelab's start script points a stale command at the noted version itself.
+        for write in (self.unquoted, self.quoted):
+            for runs in (NOTED, "0.1.9"):
+                with self.subTest(write=write.__name__, runs=runs):
+                    self.reset()
+                    self.note()
+                    self.chats()
+                    self.good_folder(NOTED)
+                    self.good_folder("0.1.9")
+                    write(runs)
+                    self.assert_nothing_to_do()
+
+    def test_the_note_wins_over_a_command_that_still_runs_an_older_version(self):
+        for state in ("missing", "without its mark", "marked for another version", "cut short"):
+            for write in (self.unquoted, self.quoted):
+                with self.subTest(folder=state, write=write.__name__):
+                    self.reset()
+                    self.note()
+                    self.chats()
+                    self.good_folder("0.1.9")
+                    write("0.1.9")
+                    if state != "missing":
+                        self.good_folder(NOTED)
+                    mark = self.versions / NOTED / ".install-complete"
+                    if state == "without its mark":
+                        mark.unlink()
+                    elif state == "marked for another version":
+                        mark.write_text("0.1.9\n")
+                    elif state == "cut short":
+                        (self.versions / NOTED / "t3").write_text("")
+                    self.assert_runs(self.start(), NOTED)
+                    self.assertEqual(mark.read_text(), NOTED + "\n")
+
+    def test_without_a_note_the_command_names_the_version(self):
+        for write in (self.unquoted, self.quoted):
+            for state, t3 in (("good", None), *self.DAMAGE.items()):
+                with self.subTest(write=write.__name__, folder=state):
+                    self.reset()
+                    self.chats()
+                    write(NOTED)
+                    if t3 is None:
+                        self.good_folder(NOTED)
+                        self.assert_nothing_to_do()
+                        continue
+                    self.folder(NOTED, t3)
+                    # A download that fails must not lose the only place that names the version.
+                    self.assert_stopped(self.start(NO_DOWNLOAD="1"), "could not download")
+                    self.calls.write_text("")
+                    self.assert_runs(self.start(), NOTED)
+
+    def test_without_any_version_a_t3_that_answers_is_left_alone(self):
+        self.chats()
+        write_exec(self.command, '#!/bin/sh\necho "t3 v0.1.9"\n')
+        self.assert_nothing_to_do()
+        write_exec(self.command, "")   # sh runs an empty file without an error, but it is no T3
+        self.assert_stopped(self.start(), "there are chats")
 
     def test_a_cleared_volume_gets_exactly_the_noted_version_on_both_processor_types(self):
         for cpu in ("x86_64", "aarch64"):
@@ -138,12 +193,13 @@ class Container(Machine):
     def test_a_note_without_an_exact_version_counts_as_no_version(self):
         texts = ["", "not json", "[]", "{}"] + [json.dumps({"activeVersion": v}) for v in (
             None, 18, ["0.1.18"], "", "latest", "0.1", "v0.1.18", "01.1.18", "0.1.18 ", "0.1.18\n0.1.19", "0.1.18-", "0.1.18/../../x", "../0.1.18", "0.1.18;id", "$(id)")]
+        texts.append('{"activeVersion": "0.1.18"} and more')
         for text in texts:
             with self.subTest(text=text):
                 self.reset()
                 self.note(text=text)
                 self.chats()
-                self.assert_stopped(self.start(), "names no T3 version")
+                self.assert_stopped(self.start(), "names a T3 version")
                 self.assertEqual(self.installed(), [])
 
     def test_every_form_of_an_exact_version_is_taken(self):
@@ -189,11 +245,11 @@ class Container(Machine):
     def test_a_good_folder_is_used_without_a_download(self):
         self.note()
         self.chats()
-        self.folder(NOTED, f'#!/bin/sh\necho "t3 v{NOTED}"\n')
+        self.good_folder(NOTED)
         self.assert_runs(self.start(NO_DOWNLOAD="1"), NOTED)
 
     def test_somebody_elses_command_is_left_alone_and_the_start_stops(self):
-        for text in ("#!/bin/sh\nexit 1\n", '#!/bin/sh\nexec /opt/other/t3 "$@"\n'):
+        for text in ("#!/bin/sh\nexit 1\n", '#!/bin/sh\nexec /opt/other/t3 "$@"\n', f'#!/bin/sh\nexec {self.versions}/../0.1.9/t3 "$@"\n'):
             with self.subTest(text=text):
                 self.reset()
                 self.note()

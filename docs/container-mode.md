@@ -76,11 +76,11 @@ Put the thread's id in `relayThreadId` in a PR and apply. The file this writes i
 
 No T3 version is written in this repo. A pod starts with the T3 that last opened its chats. T3 is installed on the pod's volume (`~/.local/bin/t3`, the files under `~/.t3/runtime/versions/<version>`), not in the image, and T3 itself writes the version it runs into `~/.t3/runtime/service-state.json` (`activeVersion`) after every update. So an update with T3's own Update button needs no change here.
 
-`05_container_tools.sh` runs `install_t3.sh --container`, which takes the first of these that fits:
+`05_container_tools.sh` runs `install_t3.sh --container`:
 
-1. `t3 --version` answers: it does nothing. The homelab's start script `t3-supervise` then runs the version in the note.
-2. The note names a version: it runs T3's own installer for exactly that version. This is what happens after a move to a computer with the other processor type, where the start clears the installed programs and keeps the note and the chats. A folder of that version that does not run (cut short by an unclean stop) is downloaded again.
-3. There are chats (`~/.t3/userdata/statev2.sqlite` or `state.sqlite`) but no usable note: it stops, and the pod does not start. An older T3 may not open the chats, so it never guesses. The message says what to write into the note.
+1. The version is the one in the note. A machine whose note gives none (the stewards have no note yet) takes the version its own `~/.local/bin/t3` runs.
+2. There is a version: when its folder is complete and its T3 answers, it does nothing and needs no network. The homelab's start script `t3-supervise` points the `t3` command at that version if it runs another one. Otherwise it runs T3's own installer for exactly that version. This is what happens after a move to a computer with the other processor type, where the start clears the installed programs and keeps the note and the chats, and after an unclean stop that cut the folder short.
+3. There is none: when `t3 --version` answers, it does nothing. Otherwise, when there are chats (`~/.t3/userdata/statev2.sqlite` or `state.sqlite`), it stops, and the pod does not start. An older T3 may not open the chats, so it never guesses. The message says what to write into the note.
 4. Nothing is there: it installs the newest stable T3.
 
 A download that fails stops the start; no other version is tried. T3's installer checks each download against the checksum list its makers publish beside it. This repo keeps no checksum of its own, so a change to both the download and that list would not be noticed. Script 05 runs when its text changes, after a failed run, and after a move to the other processor type, not at every start.
