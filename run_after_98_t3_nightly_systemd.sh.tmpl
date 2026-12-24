@@ -18,7 +18,7 @@ systemctl --user daemon-reload
 systemctl --user enable $timer >/dev/null 2>&1 || { log ERROR "could not enable $timer" >&2; exit 1; }
 systemctl --user restart $timer || { log ERROR "could not start $timer; see: journalctl --user -u $timer" >&2; exit 1; }
 systemctl --user is-active --quiet $timer || { log ERROR "$timer is not active after the restart" >&2; exit 1; }
-log INFO "loaded $timer (every night at 13:30 UTC; journalctl --user -u t3-nightly)"
+log INFO "loaded $timer (every night at 03:00 local time; journalctl --user -u t3-nightly)"
 {{- else -}}
 # The row is off, or names another host.
 systemctl --user is-enabled --quiet $timer 2>/dev/null || exit 0

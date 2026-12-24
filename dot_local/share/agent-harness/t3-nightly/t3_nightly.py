@@ -29,6 +29,7 @@ PORT = int(os.environ.get("T3CODE_PORT") or 3773)
 LOGS = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state") / "agent-ops"
 WAIT_S = 30 * 60   # past updates here took 4 to 15 minutes
 TELL_S = 23 * 3600   # a message still waiting then stays for the next night, which must begin
+BACKUP_S = 3600   # how long a night waits for a backup to end
 CHECKS = 60        # one every 3 seconds, for T3's view of the programs
 RUN = os.urandom(4).hex()   # one night
 SAID = []   # why the first try to send a message failed
@@ -297,11 +298,12 @@ def entry(world, machine, **more):
 
 def night(world, machines):
     """All machines, one after the other. What the Coordinator has to know, or nothing."""
-    told, newest, date = [], None, dt.datetime.fromtimestamp(world.now(), dt.timezone.utc).strftime("%-d %B %Y")   # it may be read a day later
+    begun, told, newest, date = world.now(), [], None, dt.datetime.fromtimestamp(world.now(), dt.timezone.utc).strftime("%-d %B %Y")   # it may be read a day later
     for row in [row for row in machines if row["on"]]:
         line = entry(world, row["name"], result="done")
         try:
-            why = world.not_now()
+            while (why := world.not_now()) == "a backup runs" and world.now() - begun < BACKUP_S:
+                world.sleep(60)
             if why:
                 line.update(result="skipped", why=why)
             else:
