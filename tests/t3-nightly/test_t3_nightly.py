@@ -34,7 +34,7 @@ LOGIN, TICKET = "login-that-must-stay-secret", "ticket-that-must-stay-secret"
 HERE = os.uname().nodename.split(".")[0]
 ROW = '  t3-nightly:\n    enabled: true\n    hosts: [%s]\n    approved_by: x\n    approved_at: "2026-12-24"\n  other:\n    enabled: true\n' % HERE
 OFF = ".config/agent-harness/t3-nightly.off"
-FOUR = ["agent-host", "homelab-steward", "spotify-steward", "omarchy"]   # the machines that are on as delivered
+ALL = ["agent-host", "homelab-steward", "spotify-steward", "omarchy", "budget-steward"]   # the machines that are on as delivered
 
 
 class Case(unittest.TestCase):
@@ -122,8 +122,8 @@ class Nights(Case):
 
     def test_a_new_build_reaches_every_machine_in_order_the_same_night(self):
         lines = self.night()
-        self.assertEqual(self.asked, [(name, NEW) for name in FOUR])
-        self.assertEqual([(line["result"], line["before"], line["after"], line["minutes_away"]) for line in lines], [("done", OLD, NEW, 4.0)] * 4)
+        self.assertEqual(self.asked, [(name, NEW) for name in ALL])
+        self.assertEqual([(line["result"], line["before"], line["after"], line["minutes_away"]) for line in lines], [("done", OLD, NEW, 4.0)] * 5)
         self.assertEqual(self.told, [])
 
     def test_an_agent_host_that_does_not_come_back_stops_the_night_and_is_told(self):
@@ -189,12 +189,12 @@ class Nights(Case):
 
     def test_a_machine_with_the_newest_build_gets_only_its_programs(self):
         lines = self.night(versions={"agent-host": NEW, "homelab-steward": "0.1.19-nightly.20261225.6800"})
-        self.assertEqual([name for name, _ in self.asked], ["spotify-steward", "omarchy"])
-        self.assertEqual([len(line["programs"]) for line in lines], [1] * 4)
+        self.assertEqual([name for name, _ in self.asked], ["spotify-steward", "omarchy", "budget-steward"])
+        self.assertEqual([len(line.get("programs", [])) for line in lines], [1, 1, 1, 1, 0])   # the last one's programs are part of its image
 
     def test_a_program_that_fails_is_told_and_does_not_stop_the_order(self):
         lines = self.night(programs=[{"program": "claudeAgent", "result": "left", "why": "Active turns"}, {"program": "pi", "result": "failed", "why": "exit 1"}])
-        self.assertEqual([line["result"] for line in lines], ["done"] * 4)
+        self.assertEqual([line["result"] for line in lines], ["done"] * 5)
         self.assertEqual(len(self.told), 1)
         self.assertIn("pi could not be updated on omarchy: exit 1.", self.told[0])
         self.assertNotIn("claudeAgent", self.told[0])
@@ -214,7 +214,7 @@ class Nights(Case):
 
     def test_as_delivered_the_agent_host_the_stewards_and_then_this_computer_are_updated(self):
         shutil.copy(ROOT / CONFIG / "t3-nightly.json", self.home / ".config/agent-harness")
-        self.assertEqual(([line["machine"] for line in self.night()], self.asked), (FOUR, [(name, NEW) for name in FOUR]))
+        self.assertEqual(([line["machine"] for line in self.night()], self.asked), (ALL, [(name, NEW) for name in ALL]))
 
     @unittest.skipUnless(sys.platform == "linux" and shutil.which("chezmoi"), "a systemd timer, put there by chezmoi")
     def test_the_off_file_lasts_through_an_apply_that_starts_the_timer_again(self):
@@ -226,7 +226,7 @@ class Nights(Case):
         self.put(self.home / "chezmoi.json", json.dumps({"data": {"profile": "personal"}}))
         guide = (ROOT / "docs/t3-nightly.md").read_text()
         self.live_here()
-        for command, machines in (("touch ~/" + OFF, []), ("rm ~/" + OFF, FOUR)):
+        for command, machines in (("touch ~/" + OFF, []), ("rm ~/" + OFF, ALL)):
             self.assertIn("```sh\n%s\n```" % command, guide)
             subprocess.run(["sh", "-c", command], check=True)
             timer.unlink(missing_ok=True)   # somebody stopped it too

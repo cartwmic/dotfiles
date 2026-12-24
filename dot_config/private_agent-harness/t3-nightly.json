@@ -3,6 +3,7 @@
     {"name": "agent-host", "on": true, "pod": "deploy/agent-host"},
     {"name": "homelab-steward", "on": true, "pod": "deploy/homelab-steward"},
     {"name": "spotify-steward", "on": true, "pod": "deploy/agent-pod"},
-    {"name": "omarchy", "on": true}
+    {"name": "omarchy", "on": true},
+    {"name": "budget-steward", "on": true, "pod": "deploy/budget-steward", "programs": false}
   ]
 }
