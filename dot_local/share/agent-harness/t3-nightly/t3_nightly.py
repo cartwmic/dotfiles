@@ -11,6 +11,7 @@ import datetime as dt
 import fcntl
 import http.client
 import importlib
+import itertools
 import json
 import os
 import re
@@ -208,9 +209,10 @@ class World:
 
     def call(self, row, *what, seconds=60):
         """What the other half says on that machine, or None."""
-        command, text = ["python3", "-I", "-", "there", *what], Path(__file__).read_text()
         if "login" in row:   # a desktop app far away
             command, text = ["node", str(Path(__file__).with_name("t3_far.mjs")), what[0], row["login"], *what[1:]], ""
+        else:
+            command, text = ["python3", "-I", "-", "there", *what], Path(__file__).read_text()
         try:
             said = self.kubectl("-n", row["name"], "exec", "-i", row["pod"], "-c", "t3", "--", *command, seconds=seconds, text=text) if "pod" in row else run(*command, seconds=seconds, text=text).stdout
             return json.loads(said)
@@ -233,21 +235,26 @@ class World:
         return borrow("agent-harness/hooks/check_files_watch.py", "send")(HOME, text)
 
 
+def asleep(seen):
+    """Whether t3_far.mjs itself says that the machine does not answer. No word from it is a fault here."""
+    return seen.get("answers", "") is None
+
+
 def visit(world, row, newest, line):
     """One machine. Fills its log line."""
     seen, app = world.call(row, "look") or {}, "login" in row   # a desktop app keeps no record, may install a newer build still, and sleeps with its machine
     line["before"] = line["after"] = seen.get("answers")
     if not line["before"]:
-        if app and not seen.get("failed"):
+        if app and asleep(seen):
             return line.update(result="skipped", why="it does not answer")
-        raise Failed(seen.get("failed") or "T3 does not answer")
+        raise Failed(seen.get("failed") or ("the look at it ended without a word" if app else "T3 does not answer"))
     if number(newest) > number(line["before"]):
         begun = away = world.now()
         said = world.call(row, "update", newest, seconds=1800 if app else 700) or {}
         if said.get("lost"):   # before the install, so nothing was installed
-            if (world.call(row, "look") or {}).get("answers"):
-                raise Failed("%s was not installed: %s" % (newest, said["lost"]))
-            return line.update(result="skipped", why="it stopped answering before the install")
+            if asleep(world.call(row, "look") or {}):
+                return line.update(result="skipped", why="it stopped answering before the install")
+            raise Failed("%s was not installed: %s" % (newest, said["lost"]))
         if said.get("refused"):
             raise Failed("T3 refused the update to %s: %s" % (newest, said["refused"]))
         if app:   # the download took its own time
@@ -288,6 +295,9 @@ def night(world, machines):
             told.append("It stopped at %s: %s. Nothing more was updated that night." % (row["name"], line["why"]))
         told += ["%s could not be updated on %s: %s." % (p["program"], row["name"], p["why"]) for p in line.get("programs", []) if p["result"] == "failed"]
         log(line)
+        nights = skipped(row["name"])
+        if nights and nights % 5 == 0:
+            told.append("%s was skipped %d nights in a row, this time because: %s. Change the hour of the timer?" % (row["name"], nights, line["why"]))
         if line["result"] != "done":
             break
     return "\n".join(["The nightly update of %s:" % date, *told, "Log: ~/.local/state/agent-ops/t3-nightly.jsonl"]) if told else None
@@ -312,6 +322,12 @@ def log(line):
     with open(LOGS / "t3-nightly.jsonl", "a") as handle:
         handle.write(json.dumps(line) + "\n")
     print(json.dumps(line))
+
+
+def skipped(machine):
+    """How many times in a row the log now has this machine as skipped."""
+    lines = [line for line in (LOGS / "t3-nightly.jsonl").read_text().splitlines() if '"machine": "%s"' % machine in line]
+    return len(list(itertools.takewhile(lambda line: '"result": "skipped"' in line, reversed(lines))))
 
 
 def main(argv, world=None):

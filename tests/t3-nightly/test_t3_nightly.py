@@ -54,8 +54,8 @@ class Case(unittest.TestCase):
         config.mkdir(parents=True)
         (config / "schedule-approvals.yaml").write_text(ROW)
         machines = json.loads((ROOT / CONFIG / "t3-nightly.json").read_text())["machines"]
-        (config / "t3-nightly.json").write_text(json.dumps({"machines": [{**row, "on": True} for row in machines if "login" not in row]}))
-        self.names = [row["name"] for row in machines if "login" not in row]
+        (config / "t3-nightly.json").write_text(json.dumps({"machines": [{**row, "on": True} for row in machines]}))
+        self.names = [row["name"] for row in machines]
 
 
     def put(self, path, text):
@@ -103,7 +103,10 @@ class Nights(Case):
 
             def call(self, row, what, *args, seconds=0):
                 name, how = row["name"], after.get(row["name"], "good")
+                if how == "asleep":
+                    return {"answers": None}
                 if what == "programs":
+                    assert "login" not in row
                     return programs or [{"program": "claudeAgent", "result": "done"}]
                 if what == "update":
                     case.asked.append((name, *args))
@@ -122,8 +125,8 @@ class Nights(Case):
 
     def test_a_new_build_reaches_every_machine_in_order_the_same_night(self):
         lines = self.night()
-        self.assertEqual(self.asked, [(name, NEW) for name in ("agent-host", "homelab-steward", "spotify-steward", "omarchy")])
-        self.assertEqual([(line["result"], line["before"], line["after"], line["minutes_away"]) for line in lines], [("done", OLD, NEW, 4.0)] * 4)
+        self.assertEqual(self.asked, [(name, NEW) for name in ("agent-host", "homelab-steward", "spotify-steward", "omarchy", "work-computer")])
+        self.assertEqual([(line["result"], line["before"], line["after"], line["minutes_away"]) for line in lines], [("done", OLD, NEW, 4.0)] * 5)
         self.assertEqual(self.told, [])
 
     def test_an_agent_host_that_does_not_come_back_stops_the_night_and_is_told(self):
@@ -174,6 +177,15 @@ class Nights(Case):
         self.assertEqual((line["result"], line["why"], self.asked, self.told), ("skipped", "no whole copy on another machine: chats", [], []))
         self.assertEqual(self.slept, [])
 
+    def test_the_fifth_skipped_night_in_a_row_is_told_and_then_only_the_tenth(self):
+        told = []
+        for how in ["asleep"] * 4 + ["good"] + ["asleep"] * 11:
+            self.night({"work-computer": how})
+            told.append(len(self.told))
+            if self.told:
+                self.assertIn("work-computer was skipped %d nights in a row, this time because: it does not answer. Change the hour" % (5 * sum(told)), self.told[0])
+        self.assertEqual(told, [0] * 9 + [1] + [0] * 4 + [1, 0])
+
     def test_the_checks_are_made_again_before_each_machine(self):
         lines = self.night(why=lambda asked, now: "a backup runs" if asked == 2 else None)
         self.assertEqual([(line["machine"], line["result"]) for line in lines], [("agent-host", "done"), ("homelab-steward", "done"), ("spotify-steward", "skipped")])
@@ -181,12 +193,12 @@ class Nights(Case):
 
     def test_a_machine_with_the_newest_build_gets_only_its_programs(self):
         lines = self.night(versions={"agent-host": NEW, "homelab-steward": "0.1.19-nightly.20261225.6800"})
-        self.assertEqual([name for name, _ in self.asked], ["spotify-steward", "omarchy"])
-        self.assertEqual([len(line["programs"]) for line in lines], [1] * 4)
+        self.assertEqual([name for name, _ in self.asked], ["spotify-steward", "omarchy", "work-computer"])
+        self.assertEqual([len(line.get("programs", [])) for line in lines], [1] * 4 + [0])   # the last one is a desktop app
 
     def test_a_program_that_fails_is_told_and_does_not_stop_the_order(self):
         lines = self.night(programs=[{"program": "claudeAgent", "result": "left", "why": "Active turns"}, {"program": "pi", "result": "failed", "why": "exit 1"}])
-        self.assertEqual([line["result"] for line in lines], ["done"] * 4)
+        self.assertEqual([line["result"] for line in lines], ["done"] * 5)
         self.assertEqual(len(self.told), 1)
         self.assertIn("pi could not be updated on omarchy: exit 1.", self.told[0])
         self.assertNotIn("claudeAgent", self.told[0])
@@ -476,6 +488,10 @@ class App(http.server.BaseHTTPRequestHandler):
             assert self.read() == (1, b'{"_tag":"Ping"}')
             self.write(b'{"_tag": "Pong"}')
             does = "ready"
+        if does == "late":   # the app is there in the end, but reported nothing in T3's two minutes, which are four seconds here
+            s.version = s.brings
+            time.sleep(4)
+            does = "The desktop app did not report an install result in time."
         if does in ("cut", "cut and asleep", "installs"):
             s.asleep = does == "cut and asleep"
             s.version = s.brings if does == "installs" else s.version
@@ -514,7 +530,16 @@ class DesktopApp(Case):
         # 1Password: one item in a file outside this home's search for secrets
         self.vault = Path(tempfile.mkdtemp(prefix="t3-nightly-vault-"))
         self.addCleanup(shutil.rmtree, self.vault, True)
-        self.put(self.home / ".local/share/op-shim/op", '#!/bin/sh\necho "$*" >> "$HOME/op.calls"\ncase "$2" in\n  get) [ -s "%s/item" ] || { echo "[ERROR] \\"$3\\" isn\'t an item in the \\"developer\\" vault." >&2; exit 1; }; cat "%s/item" ;;\n  create) sed "s/^{/{\\"id\\": \\"new\\",/" > "%s/item" ;;\nesac\n' % ((self.vault,) * 3))
+        self.put(self.home / ".local/share/op-shim/op", """#!/bin/sh
+echo "$*" >> "$HOME/op.calls"
+cd %s
+case "$1 $2" in
+  "item get") set -- "$3" *.item; [ -e "$2" ] || { echo "[ERROR] \\"$1\\" isn't an item in the \\"developer\\" vault." >&2; exit 1; }
+    [ $# = 2 ] || { echo "[ERROR] More than one item matches \\"$1\\"." >&2; exit 1; }; cat "$2" ;;
+  "item create") id=id$(grep -c "^item create" "$HOME/op.calls"); sed "s/^{/{\\"id\\": \\"$id\\",/" > $id.item ;;
+  "item delete") rm "$3.item" ;;
+esac
+""" % self.vault)
         self.code = self.vault / "code"
         self.code.write_text(CODE + "\n")
         self.said = io.StringIO()
@@ -601,6 +626,28 @@ class DesktopApp(Case):
             self.assertTrue(30 * 60 < self.clock[0] <= 40 * 60)
             self.assertEqual([tag for tag, _ in self.app.asked], ["server.updateServer", "server.commitDesktopUpdate"])
 
+    def test_an_app_that_reports_nothing_in_time_is_looked_at_and_not_taken_for_a_refusal(self):
+        self.assertEqual(self.pair(), "stored")
+        os.environ["T3_FAR_MINUTE_MS"] = "2000"
+        line = self.night("ready", "late")
+        self.assertEqual((line["result"], line["after"], self.told), ("done", NEW, []))
+
+    def test_a_fault_on_this_side_never_looks_like_a_computer_that_sleeps(self):
+        self.assertEqual(self.pair(), "stored")
+        op = self.home / ".local/share/op-shim/op"
+        for script, why in (("echo '[ERROR] not signed in' >&2; exit 1", "1Password: [ERROR] not signed in"), ("exec sleep 100", "1Password: no answer")):
+            os.environ["T3_FAR_MINUTE_MS"] = "3000"
+            self.put(op, "#!/bin/sh\n" + script + "\n")
+            line = self.night()
+            self.assertEqual((line["result"], line["why"], len(self.told)), ("failed", why, 1))
+        for words, why in (([""], "the look at it ended without a word"), (["{"], "the look at it ended without a word"),
+                           ([json.dumps({"answers": OLD}), json.dumps({"lost": "the link ended"}), ""], NEW + " was not installed: the link ended")):
+            (self.home / "words").write_text("\n".join(words) + "\n")
+            self.put(self.home / "bin/node", '#!/bin/sh\nhead -n 1 "$HOME/words"\nsed -i 1d "$HOME/words"\n')
+            line = self.night()
+            self.assertEqual((line["result"], line["why"], len(self.told)), ("failed", why, 1))
+        self.assertEqual(self.app.asked, [])
+
     def test_a_login_that_has_ended_is_told_and_a_new_pairing_replaces_it(self):
         self.assertEqual(self.pair(), "stored")
         line = self.night(key="revoked")
@@ -609,7 +656,7 @@ class DesktopApp(Case):
         self.assertEqual(self.pair(), "stored")
         self.assertEqual(self.night("ready", "installs")["result"], "done")
         self.assertEqual([call for call in (self.home / "op.calls").read_text().splitlines() if " get " not in call],
-                         ["item create - --format json --vault developer"] * 2 + ["item delete new --vault developer"])
+                         ["item create - --format json --vault developer"] * 2 + ["item delete id1 --vault developer"])
 
     def test_a_pairing_that_cannot_work_says_why_and_stores_nothing(self):
         wrong = self.vault / "wrong"
@@ -619,7 +666,7 @@ class DesktopApp(Case):
             for name, value in change.items():
                 setattr(self.app, name, value)
             self.assertIn(why, self.pair(link, file)["failed"])
-            self.assertFalse((self.vault / "item").exists())
+            self.assertEqual(list(self.vault.glob("*.item")), [])
 
 
 if __name__ == "__main__":

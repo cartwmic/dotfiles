@@ -12,6 +12,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 const RIGHT = 'environment:maintain'; // the smallest that can update T3
+const MINUTE = Number(process.env.T3_FAR_MINUTE_MS ?? 60_000);
 const PING_MS = Number(process.env.T3_FAR_PING_MS ?? 20_000); // a download is quiet for minutes, and Cloudflare ends a quiet link
 const NAME = { 'User-Agent': 't3-nightly' }; // and turns away a client without a name
 const TOKEN = 'urn:ietf:params:oauth:token-type:access_token';
@@ -20,7 +21,7 @@ class Refused extends Error {} // T3 took the request and said no
 
 function op(args, input = '') {
   try {
-    return execFileSync(join(homedir(), '.local/share/op-shim/op'), ['item', ...args, '--vault', 'developer'], { input, encoding: 'utf8', timeout: 60_000, stdio: 'pipe' });
+    return execFileSync(join(homedir(), '.local/share/op-shim/op'), ['item', ...args, '--vault', 'developer'], { input, encoding: 'utf8', timeout: MINUTE / 3, stdio: 'pipe' }); // the job gives a look a minute in all
   } catch (error) {
     throw new Error(`1Password: ${String(error.stderr ?? '').trim().split('\n').at(-1).slice(0, 200) || 'no answer'}`);
   }
@@ -41,7 +42,7 @@ function link(column, value) {
 }
 
 async function web(url, headers = {}, form) {
-  const answer = await fetch(url, { method: url.endsWith('/environment') ? 'GET' : 'POST', headers: { ...NAME, ...headers }, body: form && new URLSearchParams(form), redirect: 'error', signal: AbortSignal.timeout(20_000) });
+  const answer = await fetch(url, { method: url.endsWith('/environment') ? 'GET' : 'POST', headers: { ...NAME, ...headers }, body: form && new URLSearchParams(form), redirect: 'error', signal: AbortSignal.timeout(15_000) });
   if (!answer.ok) throw new Error(`T3 gave no login (${answer.status})`);
   return answer.json();
 }
@@ -77,7 +78,7 @@ async function ask(url, { key, token }, tag, payload, minutes) {
   const { promise, resolve, reject } = Promise.withResolvers();
   let sent = false;
   const lost = (why) => () => reject(Object.assign(new Error(why), { sent }));
-  const timers = [setInterval(() => sent && socket.send('{"_tag":"Ping"}'), PING_MS), setTimeout(lost('no answer'), minutes * 60_000)];
+  const timers = [setInterval(() => sent && socket.send('{"_tag":"Ping"}'), PING_MS), setTimeout(lost('no answer'), minutes * MINUTE)];
   socket.onopen = () => {
     sent = true;
     socket.send(JSON.stringify({ _tag: 'Request', id: '1', tag, payload, headers: [] }));
@@ -112,7 +113,7 @@ async function update(item, targetVersion) {
     const { desktopUpdateToken: requestId } = await ask(url, mine, 'server.updateServer', { targetVersion }, 21); // T3 itself gives up after 20 minutes
     if (!requestId) return { lost: 'T3 offered nothing to install' };
     installing = true;
-    await ask(url, mine, 'server.commitDesktopUpdate', { requestId }, 2.5);
+    await ask(url, mine, 'server.commitDesktopUpdate', { requestId }, 1.5); // after 2 minutes T3 says that the app did not report in time, which is no refusal
   } catch (error) {
     if (error instanceof Refused) return { refused: error.message };
     if (!installing || !error.sent) return { lost: error.message };
