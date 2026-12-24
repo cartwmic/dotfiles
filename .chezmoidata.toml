@@ -38,7 +38,7 @@ environmentId = "3a092d17-5b57-48c1-9a89-c3334a253ca7"
 
 # Whether the agent host takes the dotfiles commit of this computer, right after it was installed here, and has Codex (docs/agent-host-sync.md). false turns both off, and the nightly comparison.
 [agentHostSync]
-follow = false
+follow = true
 
 # The installed files of the safety checks (dangerous shell commands, browse-only, published pages; on the personal profile also what each thread may use), the settings that start them, this list and the job
 # that watches them. An agent must not write, move or delete one. Read by hooks/browse_only_hook.py (from the rendered hooks/check_files.json),
