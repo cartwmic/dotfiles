@@ -474,13 +474,16 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
         r = self.apply("--contains", change, "--whole-commit")
         self.assertEqual((r.returncode, self.read(".b")), (0, "two\n"), r.stdout + r.stderr)
 
-    def test_a_whole_commit_leaves_a_changed_script_and_still_runs_one_that_runs_on_every_apply(self):
+    def test_a_whole_commit_leaves_a_changed_script_and_refuses_to_leave_one_that_runs_on_every_apply(self):
         self.write("dot_a", "two\n")
         self.write("run_onchange_after_10_mark.sh", "#!/bin/sh\necho ran >> \"$HOME/script-ran\"\n# v2\n")
         self.write("run_after_20_always.sh", "#!/bin/sh\necho x >> \"$HOME/always-ran\"\n")
         change = self.commit("change")
         self.set_green(change)
-        r = self.apply("--contains", change, "--whole-commit", "--leave-pending", "~/10_mark.sh", "--leave-pending", "~/20_always.sh")
+        r = self.apply("--contains", change, "--whole-commit", "--leave-pending", "~/20_always.sh")
+        self.assertEqual((r.returncode, self.read(".a"), self.read_or_none("always-ran")), (2, "one\n", None), r.stdout + r.stderr)
+        self.assertIn("that script runs on every apply", r.stdout + r.stderr)
+        r = self.apply("--contains", change, "--whole-commit", "--leave-pending", "~/10_mark.sh")
         self.assertEqual((r.returncode, self.read(".a"), self.read("always-ran"), self.read_or_none("script-ran")), (0, "two\n", "x\n", None), r.stdout + r.stderr)
         self.assertEqual(self.apply("--contains", change, "--whole-commit").returncode, 0)
         self.assertEqual(self.read("script-ran"), "ran\n")

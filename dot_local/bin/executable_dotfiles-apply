@@ -28,7 +28,7 @@ after a merge, and (in a later change) the container start script. A bare `chezm
      --whole-commit to take everything pending (the work is then done by `dotfiles-update --no-pull`, which holds back a path edited here and
      lists it). A script you name is run through chezmoi, so chezmoi records its run. With no PATH it takes the whole commit.
      --leave-pending PATH (repeatable) says a pending path is for a later run of this command, so it does not stop this one and is not applied; it works with --whole-commit too, also for a setup script that
-     runs when it changed; one that runs on every apply still runs then.
+     runs when it changed; one that runs on every apply cannot be left with --whole-commit, and naming it is wrong usage.
   4. It checks again and exits 1 unless nothing it was asked to apply is still pending.
 
 --dry-run asks the gate and says what it would do, and moves and applies nothing.
@@ -382,12 +382,15 @@ def always_runs(path):
     return os.path.basename(found.stdout.strip()).startswith(("run_after_", "run_before_")) if found.returncode == 0 else False
 
 
-def pending():
-    """[(status code, absolute path)] of what `chezmoi status` lists, without the scripts that run on every apply."""
+def pending(refuse=()):
+    """[(status code, absolute path)] of what `chezmoi status` lists, without the scripts that run on every apply. Such a script among `refuse` is wrong usage."""
     entries = []
     for line in chezmoi("status", "--path-style", "absolute").stdout.splitlines():
-        if len(line) > 3 and line[2] == " " and not (line[1] == "R" and always_runs(line[3:])):
-            entries.append((line[:2], line[3:]))
+        if len(line) > 3 and line[2] == " ":
+            if not (line[1] == "R" and always_runs(line[3:])):
+                entries.append((line[:2], line[3:]))
+            elif line[3:] in refuse:
+                raise Usage("--leave-pending cannot hold back %s: that script runs on every apply. Nothing was applied" % line[3:])
     return entries
 
 
@@ -496,7 +499,7 @@ def apply(args, record, home, source, argv):
         return 0
     if here != commit:
         move_checkout(source, here, commit)
-    entries = pending()
+    entries = pending(refuse=leave if record["whole"] else ())
 
     def guard(dests):   # a workflow file already pending (the checkout was at the tested commit, or it was left pending earlier) is checked too
         if not checked and workflow_paths_from_pending(dests, home):
