@@ -24,7 +24,7 @@ rm ~/.config/agent-harness/t3-nightly.off
 
 A night that has begun is not stopped by it. Stopping only the timer does not last: the next apply starts it again. To take the job out for good, set `enabled: false` in the `t3-nightly` row of `schedule-approvals.yaml` and apply.
 
-**Another hour:** change it in `t3-nightly.timer` and apply. When the new hour has already passed today, systemd starts the job at once. The job then sees that it is not its hour, writes a line `skipped`, and updates nothing.
+**Another hour:** change it in `t3-nightly.timer` and apply. When the new hour has already passed today, systemd starts the job at once. The job then sees that it is more than two minutes past its hour, writes a line `skipped`, and updates nothing.
 
 ## Add a machine
 

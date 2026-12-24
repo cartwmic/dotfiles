@@ -255,7 +255,7 @@ class Checks(Case):
         """The real question to systemd, for the real unit. A oneshot unit is "activating" while it runs, and `is-active` calls that no."""
         self.assertIn("Type=oneshot", (ROOT / "dot_config/systemd/user/mac-backup.service").read_text())
         world, tool = self.job.World(), self.home / "bin/systemctl"
-        world.at_its_hour = lambda: True
+        world.at_its_hour = True
         volumes = {"items": [{"metadata": {"name": "v1"}, "status": {}}]}
         replicas = {"items": [{"spec": {"volumeName": "v1", "nodeID": "other", "healthyAt": "x"}, "status": {"currentState": "running"}}]}
         world.kubectl = lambda *args, **more: json.dumps({"volumes.longhorn.io": volumes, "replicas.longhorn.io": replicas}.get(args[3], {"items": []}))
@@ -282,26 +282,26 @@ class Checks(Case):
     def test_a_cluster_that_does_not_answer_says_no(self):
         world = self.job.World()
         world.kubectl = lambda *args, **more: ""   # what it gives when no machine of the cluster can be reached
-        world.at_its_hour = lambda: True
+        world.at_its_hour = True
         with self.assertRaisesRegex(self.job.Failed, "the cluster does not answer"):
             world.not_now()
 
     def test_a_night_counts_only_when_it_begins_at_the_hour_of_the_timer(self):
         """With systemd's own words: the timer as delivered, and one with a local time."""
         delivered = next(line for line in (ROOT / "dot_config/systemd/user/t3-nightly.timer").read_text().splitlines() if line.startswith("OnCalendar="))
-        world = self.job.World()
-        world.kubectl = lambda *args, **more: self.fail("it asked the cluster")
         self.live_here()
         for hour, clock in ((delivered, time.gmtime), ("OnCalendar=*-*-* 05:30:00", time.localtime)):
             self.put(self.home / "bin/systemctl", "#!/bin/sh\ncase \"$*\" in *TimersCalendar*t3-nightly.timer*) echo '{ %s ; next_elapse=Fri 2026-12-25 05:30:00 PST }' ;; esac\n" % hour)
             at = next(t for t in range(0, 172800, 60) if time.strftime("%H:%M:%S", clock(t)) in hour)
-            for after, counts in ((0, True), (240, True), (900, False), (4 * 3600, False), (-60, False)):
-                world.began = at + after
-                self.assertEqual(world.at_its_hour(), counts, (hour, after))
+            for after, counts in ((0, True), (90, True), (240, False), (4 * 3600, False), (-60, False)):
+                world = self.job.World()
+                world.kubectl, world.began = (lambda *args, **more: self.fail("it asked the cluster")), at + after
+                self.assertEqual(world.at_its_hour, counts, (hour, after))
             self.assertEqual(world.not_now(), "it was not started at the timer's hour")
         self.put(self.home / "bin/systemctl", "#!/bin/sh\n")
+        self.assertEqual(world.not_now(), "it was not started at the timer's hour")   # asked once: an hour changed during the night does not cut it short
         with self.assertRaisesRegex(self.job.Failed, "no daily hour"):
-            world.not_now()
+            self.job.World().not_now()
 
 
 class T3(http.server.BaseHTTPRequestHandler):
