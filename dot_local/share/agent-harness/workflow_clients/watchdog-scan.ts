@@ -81,6 +81,7 @@ export interface Candidates {
 
 // The watchdog tells the Coordinator when this many pull requests are open and not drafts, and nothing has merged for this many hours. Both settings are here.
 const MERGE_GAP = { hours: 3, openPullRequests: 3 };
+const CIRCLES_FIRST_ROUND = 5;
 export interface MergeGap { line: string; lastMerge: string }
 export interface MergeFacts { open: number; lastMerge: string }
 // `told` is the last merge before the gap that was told last. The same gap is told once; a later merge starts a new one.
@@ -1022,7 +1023,7 @@ async function scanStewards(opBin: string, kubectlBin: string, registerPath: str
 // ---- Quiet threads: a thread that ended its turn and has been quiet a while (the stalled-run check only sees open runs) ----
 // The collector (collectQuiet) is SQL only, no model. The judge step (judgeQuiet) asks `agent-check quiet` about each thread that is new at its (message id, step) and sends one notice to the Coordinator for a `handoff`.
 // On by default; `STEWARD_WATCHDOG_QUIET=0` (env or watchdog.env, read at every scan) turns it off. `WATCHDOG_QUIET_MINUTES` sets the first step (default 60, 30 or more; anything else falls back to 60); the later steps are
-// fixed at 120, 240, 720 and 1440 minutes. (One number read by the same helper as WATCHDOG_STALL_MINUTES is simpler than a list setting.)
+// fixed at 240, 720 and 1440 minutes. (One number read by the same helper as WATCHDOG_STALL_MINUTES is simpler than a list setting.)
 // Message text is read only by judgeQuiet and goes only to `agent-check quiet` on stdin: never to a log row, a step result or the notice.
 interface QuietEntry { key: string; msgId: string; verdict: string }
 interface QuietTries { key: string; msgId: string; n: number; attempts: number; retryAfter: number }
@@ -1048,7 +1049,7 @@ function triesMap(v: unknown): Record<string, QuietTries> {
 
 const QUIET_FIRST_DEFAULT = 60;
 const QUIET_FIRST_MIN = 30;
-const QUIET_LATER_STEPS = [120, 240, 720, 1440];
+const QUIET_LATER_STEPS = [240, 720, 1440];
 // A thread whose own judge call fails is tried again after 30, then 60, 120 and 240 minutes (then every 240). The delay is per thread and is kept across a step change while its message is unchanged, so a step boundary
 // never causes a quick second try. One lone failing thread therefore writes at most 2 error rows in any 62 minutes. Fixed on purpose: a knob here could break that bound.
 const QUIET_RETRY_MINUTES = [30, 60, 120, 240];
@@ -1063,9 +1064,9 @@ const quietSteps = (first: number): number[] => [first, ...QUIET_LATER_STEPS.fil
 // The largest step the thread has reached; 0 when it is quieter than the first step.
 const quietStepOf = (minutes: number, steps: number[]): number => steps.filter((s) => s <= minutes).pop() ?? 0;
 
-const REAL_MESSAGE_SQL = (a: string) => `${a}.streaming = 0 AND json_type(${a}.payload_json,'$.notification') IS NULL AND json_type(${a}.payload_json,'$.delegatedCompletion') IS NULL AND COALESCE(json_extract(${a}.payload_json,'$.text'),'') <> ''`;
+const REAL_MESSAGE_SQL = (a: string) => `${a}.streaming = 0 AND json_type(${a}.payload_json,'$.notification') IS NULL AND json_type(${a}.payload_json,'$.delegatedCompletion') IS NULL AND json_type(${a}.payload_json,'$.idleCompaction') IS NULL AND COALESCE(json_extract(${a}.payload_json,'$.text'),'') <> ''`;
 const NEWEST_REAL_MESSAGE_SQL = `(SELECT m2.rowid FROM orchestration_v2_projection_messages m2 WHERE m2.thread_id = t.thread_id AND ${REAL_MESSAGE_SQL("m2")} ORDER BY m2.created_at DESC, m2.message_id DESC LIMIT 1)`;
-// The thread's facts as of its newest real message (not a notification, not a child's delegated result, not streaming, with text). An open PR is one whose snapshot says `open`: no snapshot, or a null state, is not open.
+// The thread's facts as of its newest real message (not a notification, not a child's delegated result, not T3's own note when it shortens an idle chat, not streaming, with text). An open PR is one whose snapshot says `open`: no snapshot, or a null state, is not open.
 const quietSelect = (where: string) => `SELECT t.thread_id, substr(t.title,1,80) AS title, COALESCE(t.provider_instance_id,'') AS seat, m.message_id, m.role, m.created_at AS msg_at, COALESCE(json_extract(m.payload_json,'$.createdBy'),'') AS created_by,
   COALESCE((SELECT r.status FROM orchestration_v2_projection_runs r WHERE r.thread_id = t.thread_id ORDER BY r.ordinal DESC LIMIT 1),'') AS last_run,
   EXISTS(SELECT 1 FROM orchestration_v2_projection_runtime_requests q WHERE q.thread_id = t.thread_id AND q.status = 'pending') AS pending_ask,
@@ -1542,12 +1543,12 @@ async function scanCandidates(now: number, p: ReturnType<typeof watchdogPaths>, 
     crash("cannot read workflows.jsonl", err);
   }
 
-  // Reviews that are going in circles, from the review workflow's own rows in the action log.
+  // Reviews that are going in circles, from the review workflow's own rows in the action log. Earlier rounds are told only to the lead, by the review itself.
   try {
     const log = path.join(path.dirname(LOG_PATH), "../coordinator/actions.jsonl");
     for (const row of fs.existsSync(log) ? readJsonlRows(log, ACTION_LOG_TAIL_BYTES) : []) {
       const at = Date.parse(String(row.ts));
-      if (row.action !== "review" || row.stage !== "circles" || row.outcome !== "churn" || !(at >= cutoff)) continue;
+      if (row.action !== "review" || row.stage !== "circles" || row.outcome !== "churn" || !(Number(row.round) >= CIRCLES_FIRST_ROUND) || !(at >= cutoff)) continue;
       if (!firstSight(alerted, `circles|${row.run}`, at)) continue;
       found.churnAlerts += 1;
       noteStuck(found, `going in circles: ${row.repo}#${row.pr}, review round ${row.round}: ${row.reason}`);

@@ -2936,14 +2936,14 @@ const toStr = (v) => JSON.stringify(v);
     ['snoozed', { payload: { snoozedUntil: new Date(T0 + 600 * MIN).toISOString() } }], ['open run', { runStatus: 'running' }], ['workflow id', { id: 'workflow:abc' }],
     ['subagent', { payload: { lineage: { relationshipToParent: 'subagent' } } }], ['delegated', { payload: { delegatedFrom: { threadId: 'x' } } }], ['side chat', { payload: { lineage: { sideChat: 1 } } }],
     ['workflow step', { payload: { lineage: { workflowStep: 1 } } }], ['departed handoff', { payload: { handoff: { state: 'departed' } } }], ['too young', { quiet: 59 }],
-    ['only notices', { messages: [{ quiet: 200, text: 'old real' }, { quiet: 30, extra: { notification: { kind: 'x' } } }, { quiet: 20, extra: { delegatedCompletion: { x: 1 } } }] }],
+    ['only notices', { messages: [{ quiet: 200, text: 'old real' }, { quiet: 30, extra: { notification: { kind: 'x' } } }, { quiet: 20, extra: { delegatedCompletion: { x: 1 } } }, { quiet: 10, role: 'user', createdBy: 'agent', extra: { idleCompaction: 'beforeCacheExpires' } }] }],
   ];
   for (const [what, over] of cases) {
     qfresh([{ id: over.id ?? 'q-x', quiet: 70, ...over }]);
     const { found } = await tick(0);
     // "only notices": the newest REAL message is 200 minutes old, so that one IS quiet; the notices must not reset the clock
     same(found.quietItems.length, what === 'only notices' ? 1 : 0, `quiet: exclusion ${what}`);
-    if (what === 'only notices') same(found.quietItems[0].quietMinutes, 200, 'quiet: a notification and a delegated result do not reset the quiet clock');
+    if (what === 'only notices') same(found.quietItems[0].quietMinutes, 200, 'quiet: a notification, a delegated result and T3 shortening an idle chat do not reset the quiet clock');
   }
   qfresh([{ id: 'q-snooze', quiet: 70, payload: { snoozedUntil: new Date(T0 - 5 * MIN).toISOString() } }]);
   same((await tick(0)).found.quietItems.length, 1, 'quiet: a snooze in the past does not exclude');
@@ -2958,7 +2958,7 @@ const toStr = (v) => JSON.stringify(v);
   process.env.WATCHDOG_QUIET_MINUTES = '29';
   same((await tick(0)).found.quietInfo.includes('first step 60 min'), true, 'quiet: 29 falls back to 60');
   delete process.env.WATCHDOG_QUIET_MINUTES;
-  same(toStr(watchdogMod.quietSteps(60)), '[60,120,240,720,1440]', 'quiet: default steps');
+  same(toStr(watchdogMod.quietSteps(60)), '[60,240,720,1440]', 'quiet: default steps');
   same(toStr(watchdogMod.quietSteps(120)), '[120,240,720,1440]', 'quiet: a first step of 120 gives four steps');
   same(toStr(watchdogMod.quietSteps(2000)), '[2000]', 'quiet: above 1440 there is one step');
 }
@@ -2971,7 +2971,7 @@ const toStr = (v) => JSON.stringify(v);
   same(blob.openPrs, [{ repo: 'o/open', number: 1, watched: false }, { repo: 'o/watched', number: 6, watched: true }], 'quiet: the judge gets only open PRs, and whether T3 watches them');
 }
 
-// 2. Verdicts and steps. Only a handoff sends; the key is `<message id>|<step>`; a new step re-arms; a thread is judged at most five times for one message.
+// 2. Verdicts and steps. Only a handoff sends; the key is `<message id>|<step>`; a new step re-arms; a thread is judged at most four times for one message.
 for (const v of ['done', 'waiting', 'unclear']) {
   qfresh([{ id: 'q-v', quiet: 70 }], { default: v });
   const before = qSent();
@@ -2988,8 +2988,8 @@ for (const v of ['done', 'waiting', 'unclear']) {
     const t = await tick(m);
     noticed.push([m, qSent() - sentBefore, t.found.quietToJudge]);
   }
-  same(noticed, [[50, 0, 0], [60, 1, 1], [70, 0, 0], [120, 1, 1], [240, 1, 1], [241, 0, 0], [720, 1, 1], [1440, 1, 1], [2000, 0, 0]], 'quiet: one notice at each of the five steps and none between or after');
-  same(qSent() - before, 5, 'quiet: exactly five notices for one unanswered message');
+  same(noticed, [[50, 0, 0], [60, 1, 1], [70, 0, 0], [120, 0, 0], [240, 1, 1], [241, 0, 0], [720, 1, 1], [1440, 1, 1], [2000, 0, 0]], 'quiet: one notice at each of the four steps and none between or after');
+  same(qSent() - before, 4, 'quiet: exactly four notices for one unanswered message');
   const note = sends().slice(-1)[0];
   same([note.args.includes('coord-thread'), note.stdin.includes('"Title q-h" (q-h)'), /quiet 1440 min/.test(note.stdin)], [true, true, true], 'quiet: the notice goes to the Coordinator thread and names the thread');
   const row = quietRows().filter((r) => r.outcome === 'judged').pop();
@@ -3108,7 +3108,7 @@ for (const [what, patch, reason] of [['settled', { payload: { settledAt: new Dat
   qfresh([{ id: 'q-p', quiet: 95 }], { fail: ['q-p'] }); process.env.WATCHDOG_QUIET_MINUTES = '90';
   for (let k = 0; k <= 30; k++) await tick(k * 10);
   delete process.env.WATCHDOG_QUIET_MINUTES;
-  same(maxIn(acQuiet().filter((r) => r.outcome === 'error'), W62) <= 2, true, 'quiet: and across the 90 to 120 step boundary');
+  same(maxIn(acQuiet().filter((r) => r.outcome === 'error'), W62) <= 2, true, 'quiet: and across the 90 to 240 step boundary');
   // Another command's own error rows plus a poison thread stay under the shared threshold of 5 (the poison thread uses at most 2 of it)
   qfresh([{ id: 'q-p', quiet: 70 }], { fail: ['q-p'] });
   writeJsonl(acLog, [0, 1].map((i) => ({ utc: new Date(T0 + 5 * MIN + i).toISOString(), action: 'triage', outcome: 'error' })));

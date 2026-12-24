@@ -35,7 +35,7 @@ FIRST_STEP_MIN = 60
 REPLAY_AGE_MIN = 65
 THREAD_ID_RE = re.compile(r"^[A-Za-z0-9:_.-]+$")
 ISO_RE = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z")
-REAL_MESSAGE = ("streaming = 0 AND json_type(payload_json,'$.notification') IS NULL AND json_type(payload_json,'$.delegatedCompletion') IS NULL "
+REAL_MESSAGE = ("streaming = 0 AND json_type(payload_json,'$.notification') IS NULL AND json_type(payload_json,'$.delegatedCompletion') IS NULL AND json_type(payload_json,'$.idleCompaction') IS NULL "
                 "AND COALESCE(json_extract(payload_json,'$.text'),'') <> ''")
 TABLES = ("orchestration_v2_projection_threads", "orchestration_v2_projection_runs", "orchestration_v2_projection_messages", "orchestration_v2_projection_runtime_requests",
           "orchestration_v2_projection_subagents", "orchestration_v2_projection_provider_threads", "orchestration_v2_projection_turn_items", "scheduled_tasks")
@@ -235,14 +235,14 @@ def cmd_replay_db(args):
 
 
 def is_real_message(r):
-    """The collector's clock: not streaming, not a notification or a delegated completion, and with text."""
+    """The collector's clock: not streaming, not a notification, a delegated completion or T3's note about an idle chat, and with text."""
     if r.get("streaming"):
         return False
     try:
         p = json.loads(r.get("payload_json") or "{}")
     except ValueError:
         return False
-    return bool(p.get("text")) and p.get("notification") is None and p.get("delegatedCompletion") is None
+    return bool(p.get("text")) and p.get("notification") is None and p.get("delegatedCompletion") is None and p.get("idleCompaction") is None
 
 
 def replay_into(args, src, dst, cutoff):
