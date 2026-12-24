@@ -173,7 +173,7 @@ class SeatRules(unittest.TestCase):
 
     def test_agents_write_to_each_other_and_the_coordinator_keeps_orders_decisions_and_questions(self):
         self.need("lead", ("Write to the Coordinator only for a decision, when you are stuck, to answer the owner's question, and with the closing report", "goes straight to that agent"))
-        self.need("coordinator", ("Pass on the owner's orders, decisions and questions", "Alerts and merge messages from programs you still give to whoever has the subject", "What one agent has for another they send each other"))
+        self.need("coordinator", ("Pass on the owner's orders, decisions and questions", "Alerts and merge messages from programs you still give to whoever has the subject", "What leads and stewards have for each other they send each other"))
 
     def test_a_lead_gives_its_own_thread_to_its_runs(self):
         self.need("lead", ("`notifyThreadId` set to your own thread",))
