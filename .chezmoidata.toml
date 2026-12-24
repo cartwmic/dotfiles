@@ -34,11 +34,14 @@ version = "0.1.17-nightly.20261215.6288"
 sha256X64 = "c9ff6276d3c63f1d46afe30ac00fc054976e2b086d24d795a6c0e752547edd59"
 sha256Arm64 = "d08178ba504f2dff4913c44d4ceb925a6971e2562157a02f254ab0dc0becaaf2"
 
-# Equal to [t3Pin] until a newer build is wanted ahead of it (the test allows equal, not older).
+# The agent host's build: that pod updates its own T3 with the Update button, so this follows it. Set it to the version the pod runs, AFTER an update there
+# has proved good. An older pin breaks a move to a machine with the other CPU: the start clears the T3 folders and installs the pin, and an older T3 cannot
+# open the newer database. A newer pin is an update without T3's own copy of the database: the next pod start moves T3 to it.
+# Equal to [t3Pin] or newer (a test checks it).
 [t3PinNext]
-version = "0.1.17-nightly.20261215.6288"
-sha256X64 = "c9ff6276d3c63f1d46afe30ac00fc054976e2b086d24d795a6c0e752547edd59"
-sha256Arm64 = "d08178ba504f2dff4913c44d4ceb925a6971e2562157a02f254ab0dc0becaaf2"
+version = "0.1.18-nightly.20261221.6587"
+sha256X64 = "13fb615bc77590e072089157e19210fbcd435c7dd559644d6486003236c06347"
+sha256Arm64 = "5d51bce62ea0e9f9a5c7a4398f0c2906c9f917f6b93d0cd78d12cd6844e5eebe"
 
 # The Coordinator thread the stewards on the agent host pod notify. `run_onchange_after_95_agent_host_coordinator_thread_id.sh.tmpl` writes it to
 # ~/.local/state/agent-ops/coordinator-thread-id, which `workflow_clients/ask-owner.ts` (`readThreadId`) reads, so a steward ask there reaches this thread
