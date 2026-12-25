@@ -1,0 +1,6 @@
+/// Shared helpers for dotfiles Blood CLIs: UTC timestamps, JSON string/pretty helpers, and JSONL run logging.
+Package {
+    name: "common"
+    version: "0.1.0"
+    src: "."
+}

@@ -1,0 +1,3 @@
+Workspace {
+    members: ["common", "design-matrix", "lead-next"]
+}
