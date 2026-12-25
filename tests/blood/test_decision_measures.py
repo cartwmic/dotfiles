@@ -3,7 +3,7 @@
 
 Runs against the compiled Blood `decision-measures` binary when Blood + Clang 16+ are available (the CI `blood` job and personal machines).
 
-    python3 -m unittest discover -s tests/blood -p test_decision_measures.py -v
+    python3 tests/blood/test_decision_measures.py
 """
 from __future__ import annotations
 
