@@ -80,7 +80,10 @@ class SkillFolderTest(unittest.TestCase):
 
     def test_probe_helpers_get_the_log_location_before_they_search(self):
         question = MD.split("**The question.**", 1)[1].split("{{ else }}", 1)[0]
-        self.assertIn("agent-ops/workflows.jsonl", question)
+        self.assertIn("~/git", question)
+        self.assertIn("~/.local/share/chezmoi", question)
+        self.assertIn("~/.local/state/agent-ops/workflows.jsonl", question)
+        self.assertIn("XDG_STATE_HOME", question)
         self.assertIn("whole home", question)
 
     def test_an_explanation_does_not_answer_a_complaint_and_a_study_of_the_subject_does_not_hold_it(self):

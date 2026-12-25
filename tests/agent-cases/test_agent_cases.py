@@ -165,13 +165,6 @@ class ReviewBrief(unittest.TestCase):
         change = {"repo": "o/n", "pr": 7, "head": "h1", "fork": "f1", "bar": "shared", "lines": ["1. Keep spaces."], "exclusions": ["No renames."]}
         return subprocess.run(["node", "--permission", "--allow-fs-read=%s" % ROOT, ROOT / "scripts/render-review-brief"], input=json.dumps({**change, **given}), capture_output=True, text=True, check=True, cwd="/").stdout
 
-    def test_reviewers_can_locate_installed_tools_without_searching_home(self):
-        for job in ({"kind": "full"}, {"kind": "fixes"}):
-            brief = self.render(job=job).split("=== The design principles ===")[0]
-            self.assertIn("command -v", brief)
-            self.assertIn('git -C "{{repo}}" ls-tree -r --name-only h1', brief)
-            self.assertIn("whole home", brief)
-
     def test_it_prints_what_a_reviewer_of_that_change_is_told(self):
         first = self.render(examples=["You see the price."], covers=[1])
         for part in ("Bar: o/n = shared", "What the owner will be able to do.", "You see the price.", "o/n#7 at h1.", 'git -C "{{repo}}" diff f1 h1', "line-1: 1. Keep spaces.",
@@ -181,6 +174,11 @@ class ReviewBrief(unittest.TestCase):
         self.assertIn('git -C "{{repo}}" diff g1 h1', fixes)
         self.assertIn("This change was reviewed before.", fixes)
         self.assertIn("1-x-1: a.py:1 It is slow.", fixes)
+        for text in (first, fixes):
+            brief = text.split("=== The design principles ===")[0]
+            self.assertIn("command -v when permitted", brief)
+            self.assertIn('git -C "{{repo}}" show h1:<folder>/', brief)
+            self.assertIn("whole home", brief)
 
 
 class Rules(unittest.TestCase):
