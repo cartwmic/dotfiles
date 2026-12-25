@@ -1,0 +1,41 @@
+#!/bin/sh
+# Shared dispatcher for Blood rewrites with a Python fallback.
+# Usage: blood-exec <name> <fallback-cmd> [fallback-arg ...] -- [user-arg ...]
+# Runs ${BLOOD_INSTALL_BIN:-$HOME/.local/share/blood/bin}/<name> whenever it exists and is executable,
+# regardless of PATH order (bash -c, bash -lc, Claude Code, Codex, Antigravity, Cursor, Pi, zsh).
+# Falls back to <fallback-cmd> [fallback-arg ...] [user-arg ...] only when the Blood binary is absent.
+set -eu
+
+[ "$#" -ge 3 ] || { echo "blood-exec: usage: blood-exec <name> <fallback...> -- [args...]" >&2; exit 2; }
+name=$1
+case "$name" in ""|*/*|.|..) echo "blood-exec: invalid program name: $name" >&2; exit 2 ;; esac
+shift
+
+fb_n=0
+found=0
+for arg in "$@"; do
+  if [ "$arg" = "--" ]; then
+    found=1
+    break
+  fi
+  fb_n=$((fb_n + 1))
+done
+[ "$found" -eq 1 ] && [ "$fb_n" -ge 1 ] || { echo "blood-exec: missing fallback command or -- separator" >&2; exit 2; }
+
+dir=${BLOOD_INSTALL_BIN:-${HOME:+${HOME}/.local/share/blood/bin}}
+if [ -n "$dir" ] && [ -f "$dir/$name" ] && [ -x "$dir/$name" ]; then
+  shift $((fb_n + 1))
+  exec "$dir/$name" "$@"
+fi
+
+total=$#
+i=0
+while [ "$i" -lt "$total" ]; do
+  a=$1
+  shift
+  if [ "$i" -ne "$fb_n" ]; then
+    set -- "$@" "$a"
+  fi
+  i=$((i + 1))
+done
+exec "$@"

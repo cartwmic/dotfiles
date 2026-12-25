@@ -330,16 +330,25 @@ class DesignMatrixProfileIsolation(unittest.TestCase):
             else:
                 self.assertNotIn(shim_rel, managed, label)
 
-        # Fallback shim runs design_matrix.py cleanly when no Blood binary is built.
+        # Wrapper runs design_matrix.py cleanly when no Blood binary is built, and dispatches to Blood when present.
         shim = REPO / "dot_local/bin/executable_design-matrix"
+        blood_exec = REPO / "dot_local/bin/executable_blood-exec"
         self.assertTrue(shim.is_file() and os.access(shim, os.X_OK))
-        r_fb = subprocess.run(
-            [str(shim), "--help"],
-            capture_output=True, text=True, timeout=60,
-            env={**os.environ, "DESIGN_MATRIX_SCRIPT": str(SKILL_DIR / "scripts/design_matrix.py")},
-        )
-        self.assertEqual(r_fb.returncode, 0, r_fb.stderr)
-        self.assertIn("design_matrix", r_fb.stdout)
+        self.assertTrue(blood_exec.is_file() and os.access(blood_exec, os.X_OK))
+        with tempfile.TemporaryDirectory(prefix="dmat-fb-") as td:
+            empty_blood = Path(td) / "no-blood"
+            r_fb = subprocess.run(
+                [str(shim), "--help"],
+                capture_output=True, text=True, timeout=60,
+                env={
+                    **os.environ,
+                    "BLOOD_EXEC": str(blood_exec),
+                    "BLOOD_INSTALL_BIN": str(empty_blood),
+                    "DESIGN_MATRIX_SCRIPT": str(SKILL_DIR / "scripts/design_matrix.py"),
+                },
+            )
+            self.assertEqual(r_fb.returncode, 0, r_fb.stderr)
+            self.assertIn("design_matrix", r_fb.stdout)
 
 
 if __name__ == "__main__":
