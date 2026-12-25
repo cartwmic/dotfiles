@@ -46,7 +46,8 @@ test("a recommendation is on the card and changes neither the hash nor the text 
 test("question uses readable plain text with full terms and authorize accepts both plain and legacy JSON cards", () => {
   const full: Intent = {
     ...INTENT,
-    exclusions: ["No auto-refunds."],
+    lines: ["1. Refunds by text.", "2. Confirmation arrives within one minute."],
+    exclusions: ["No auto-refunds", "No foreign cards"],
     exceptions: ["spend"],
     recommendation: "Yes: one revert undoes it.",
   };
@@ -54,9 +55,9 @@ test("question uses readable plain text with full terms and authorize accepts bo
   const ask = question(record);
   assert.equal(ask.decision.includes("{"), false);
   assert.equal(ask.decision.includes(record.sha256), false);
-  assert.match(ask.decision, /^1\. Refunds by text\./);
-  assert.match(ask.decision, /Not included: No auto-refunds\./);
-  assert.match(ask.decision, /Examples: You can ask for a refund by text\./);
+  assert.match(ask.decision, /^1\. Refunds by text\.\n2\. Confirmation arrives within one minute\./);
+  assert.match(ask.decision, /Not included:\n- No auto-refunds\n- No foreign cards/);
+  assert.match(ask.decision, /Examples:\n- You can ask for a refund by text\.\n- You see the refund date\./);
   assert.match(ask.decision, /Needs your yes for: spend/);
   assert.match(ask.decision, /Repository: cartwmic\/scratch \(Plane: AGENT-1\)\./);
   assert.deepEqual(ask.intent, JSON.parse(intentBody(record)));
@@ -80,8 +81,11 @@ test("reservedQuestion skips work-machine and protected-paths while keeping spen
   assert.equal(reservedQuestion(withExceptions(["work-machine"]), 7, head), undefined);
   assert.equal(reservedQuestion(withExceptions(["protected-paths"]), 7, head), undefined);
   assert.equal(reservedQuestion(withExceptions(["work-machine", "protected-paths"]), 7, head), undefined);
-  const spendAsk = reservedQuestion(withExceptions(["spend"]), 7, head)!;
-  assert.match(spendAsk.decision, /^Approve spend for /);
+  const spendRec = withExceptions(["spend"]);
+  const spendAsk = reservedQuestion(spendRec, 7, head)!;
+  assert.match(spendAsk.decision, /^Approve spend for cartwmic\/scratch#7 \(commit aaaaaaaa, intent [0-9a-f]{8}\)\?$/);
+  assert.equal(spendAsk.decision.includes(head), false);
+  assert.equal(spendAsk.decision.includes(spendRec.sha256), false);
   assert.match(spendAsk.recommendation, /^Check spend on cartwmic\/scratch#7 before approving;/);
   assert.match(reservedQuestion(withExceptions(["one-way-door"]), 7, head)!.decision, /^Approve one-way-door for /);
   assert.match(reservedQuestion(withExceptions(["protected-paths", "spend"]), 7, head)!.decision, /^Approve spend for /);

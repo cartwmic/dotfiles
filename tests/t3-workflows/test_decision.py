@@ -935,6 +935,13 @@ const q2 = sim.questions('decision')[0];
 if ('missing' in q2.request.data) fail('clean card must not carry missing');
 if (q2.request.title.includes('Missing:')) fail(`clean title had Missing: ${q2.request.title}`);
 if (newCards('coord-thread')[0].stdin.includes('Missing:')) fail(`clean newCardText had Missing: ${newCards('coord-thread')[0].stdin}`);
+// structured intent card keeps readable plain title and carries intent in request.data
+fresh();
+const sampleIntent = { repo: 'example/repo', lines: ['1. First line.', '2. Second line.'], exclusions: ['No extra hooks'], examples: ['First example.', 'Second example.'], exceptions: [] };
+await sim.start('land-intent-' + 'a'.repeat(64), base({ key: 'land-intent-' + 'a'.repeat(64), decision: '1. First line.\n2. Second line.\nNot included:\n- No extra hooks\nExamples:\n- First example.\n- Second example.', intent: sampleIntent }));
+const qi = sim.questions('decision')[0];
+if (qi.request.title.includes('{') || qi.request.title.includes('a'.repeat(64))) fail(`intent title leaked machine data: ${qi.request.title}`);
+same(qi.request.data.intent, sampleIntent, 'structured intent stored in request.data');
 """)
 
     def test_a_failed_reply_is_a_separate_row_and_no_outcome_ends_in_failed(self):

@@ -183,6 +183,10 @@ class PhoneNoticeTests(unittest.TestCase):
         r2 = self.f.run("check", "--json", now_ms=t_later)
         self.assertEqual(r2.returncode, 0)
         self.assertEqual(self.f.ntfy.requests[1]["body"], "Urgent: replace the battery?")
+        r3 = self.f.run("check", "--json", "--urgent", "--key", "r5:decision",
+                        "--question", "Homelab: delete the old backups? Recommendation: Yes.", now_ms=t_later + 60_000)
+        self.assertEqual(r3.returncode, 0)
+        self.assertEqual(self.f.ntfy.requests[2]["body"], "Homelab: delete the old backups?")
 
     # Example 3: An old question already notified is never repeated.
     def test_already_notified_old_question_is_never_repeated(self):

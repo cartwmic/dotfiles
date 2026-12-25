@@ -104,12 +104,11 @@ export function checkAsk(intent: Intent): void {
   }
 }
 
-export function intentSummary(intent: Intent): string {
-  intentBody(intent);
+function intentSummary(intent: Intent): string {
   return [
     ...intent.lines,
-    ...(intent.exclusions.length ? ["Not included: " + intent.exclusions.join(" ")] : []),
-    ...(intent.examples?.length ? ["Examples: " + intent.examples.join(" ")] : []),
+    ...(intent.exclusions.length ? ["Not included:\n" + intent.exclusions.map(line => "- " + line).join("\n")] : []),
+    ...(intent.examples?.length ? ["Examples:\n" + intent.examples.map(line => "- " + line).join("\n")] : []),
     ...(intent.exceptions.length ? ["Needs your yes for: " + intent.exceptions.join(", ")] : []),
     "Repository: " + intent.repo + " (" + intent.plane + ").",
   ].join("\n");
@@ -117,7 +116,7 @@ export function intentSummary(intent: Intent): string {
 
 export function question(intent: Intent) {
   const body = intentBody(intent);
-  const key = "land-intent-" + hashIntent(intent);
+  const key = "land-intent-" + createHash("sha256").update(body).digest("hex");
   return {
     key,
     decision: intentSummary(intent),
@@ -127,6 +126,13 @@ export function question(intent: Intent) {
   };
 }
 
+export function legacyReservedDecision(intent: RecordFile, pr: number, head: string): string | undefined {
+  const reserved = intent.exceptions.filter(action => action !== "work-machine" && action !== "protected-paths");
+  if (!reserved.length) return;
+  return "Approve " + reserved.join(", ") + " for " + intent.repo + "#" + pr +
+    "@" + head + " under intent " + intent.sha256 + "?";
+}
+
 export function reservedQuestion(intent: RecordFile, pr: number, head: string) {
   const reserved = intent.exceptions.filter(action => action !== "work-machine" && action !== "protected-paths");
   if (!reserved.length) return;
@@ -134,7 +140,7 @@ export function reservedQuestion(intent: RecordFile, pr: number, head: string) {
   return {
     key: "land-intent-reserved-" + intent.sha256 + "-" + pr + "-" + head,
     decision: "Approve " + actions + " for " + intent.repo + "#" + pr +
-      "@" + head + " under intent " + intent.sha256 + "?",
+      " (commit " + head.slice(0, 8) + ", intent " + intent.sha256.slice(0, 8) + ")?",
     recommendation: "Check " + actions + " on " + intent.repo + "#" + pr + " before approving; independent review still applies.",
     choices: ["approve", "reject"],
   };

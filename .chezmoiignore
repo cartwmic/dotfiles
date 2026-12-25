@@ -200,6 +200,7 @@ bin/**
 
 {{- if ne .profile "personal" }}
 # Minimal T3-native coordination stack (per-seat playbooks, System One agent-check CLI, standalone vouch CLI, native T3 workflows, and schedule approvals): personal only (docs/profiles.md; WORK-1 keeps all new coordination tooling off axon-work-computer).
+.local/share/agent-harness/canonical/instructions/profile-personal.md
 .local/share/agent-harness/seats
 .local/share/agent-harness/seats/**
 .local/share/agent-harness/agents.json

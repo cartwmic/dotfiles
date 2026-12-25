@@ -286,6 +286,11 @@ class Text(unittest.TestCase):
             "card_key": "battery-20261225-1",
         }
         self.assertEqual(shown(colon_card)[:3], ("question", "Urgent: replace the battery?", "Yes: it is low."))
+        folded_colon = gate_entry("r-fc", "plan", "approve-plan-r4 `x`", folded=[{"runId": "r-c2", "question": "Payroll: approve rollback?"}])
+        self.assertEqual(fleet_view.strip_card_key("Payroll: approve rollback?"), "Payroll: approve rollback?")
+        self.assertNotEqual(fleet_view.need_of(folded_colon)["text"], "approve rollback?")
+        folded_plain = gate_entry("r-fp", "plan", "approve-plan-r5 `x`", folded=[{"runId": "r-c3", "question": "Catch me up on a phone: approve rollback?"}])
+        self.assertEqual(fleet_view.need_of(folded_plain)["text"], "Catch me up on a phone: approve rollback?")
 
     def test_a_request_that_does_not_read_is_still_counted(self):
         for question in ("land-intent-%s: Approve this intent? {bad" % SHA_C, "land-intent-%s: Approve this intent? {}" % SHA_C,
