@@ -108,7 +108,7 @@ def read_cases(where, now, lines=pw.file_lines):
 # ---------- the board (pure) ----------
 
 Failure = namedtuple("Failure", "key title group how harm seen case given done low signed bad")
-# how: (kind, rule), or None. seen: the times of `Seen again:`, a time stands as often as its comment says. case: when the newest case was named. given: when it was last given to an agent. done: when it was last finished. low: its count in that week. signed: the owner closed it. bad: lines and comments that could not be read; None: the item itself
+# how: (kind, rule), or None. seen: the times of `Seen again:`, a time stands as often as its comment says. case: when the newest case was named. given: when it was last given to an agent. done: when it was last finished. low: its count in that week. signed: the owner finished it when it was last finished. bad: lines and comments that could not be read; None: the item itself
 
 
 def pick_failure(child, comments):
@@ -119,7 +119,7 @@ def pick_failure(child, comments):
         except (TypeError, KeyError, ValueError, AttributeError):
             bad += 1
     for t, text in sorted(rows):
-        done = t if text.startswith(DONE) else done
+        done, signed = (t, SIGNED in text) if text.startswith(DONE) else (done, signed)
         for line in map(str.strip, text.splitlines()):
             m = SEEN.match(line)
             seen += [t] * int(m[1] or 1) if m else []
@@ -132,7 +132,6 @@ def pick_failure(child, comments):
             case = t if HAS_CASE.fullmatch(line) else case
             m = FINISHED_AT.fullmatch(line)
             low = int(m[1]) if m else low
-            signed |= line.startswith(SIGNED)
     return Failure(child["key"], str(child["title"]), child["group"], how, harm, seen, case, given, done, low, signed, None if comments is None else bad + odd)
 
 
@@ -176,16 +175,17 @@ def in_work(f, this, before, now):
 def board(items, logs, wins, now):
     """items: as read_board() gives them."""
     failures = [pick_failure(*item) for item in items]
-    # Cancelling closes no counted failure: only the owner does (plane-item --signed-off). One that was cancelled in another way stands here as one that nobody has.
-    failures = [f if f.group != "cancelled" else f._replace(group="unstarted") for f in failures if f.group != "cancelled" or f.how and not f.signed]
+    # Cancelling closes no counted failure: it stands here as one that nobody has.
+    failures = [f if f.group != "cancelled" else f._replace(group="unstarted") for f in failures if f.group != "cancelled" or f.how]
     since = {f.done: (max(f.done, wins["this"][0]), now + timedelta(seconds=1)) for f in failures if f.done and f.group == "completed"}
-    windows = {**wins, **{("given", f.given): (f.given - pw.WEEK, f.given) for f in failures if f.given}, **{("done", t): w for t, w in since.items()}}
+    windows = {**wins, **{("given", f.given): (f.given - pw.WEEK, f.given) for f in failures if f.given}, **{("done", t): w for t, w in since.items()}, **{("before", t): (t - pw.WEEK, t) for t in since}}
     kinds = {id(logs["guard"]): "guard", id(logs["models"]): "agent-check"}
     rails = {(kinds[id(r["logs"][0])], r["name"]): r["caught"] for r in pw.guardrails(logs, windows)[0] if id(r["logs"][0]) in kinds}
     rows = [(f, {week: tally(f, logs, rails, week, w) for week, w in wins.items()}) for f in failures]
     count = lambda cells, week="this": cells[week]["value"] or 0  # noqa: E731
     back = [(f, tally(f, logs, rails, ("done", f.done), since[f.done])) for f in failures if f.done in since]
-    back = [(f, c) for f, c in back if (c["value"] or 0) > f.low]
+    low = lambda f: f.low if not f.signed else tally(f, logs, rails, ("before", f.done), (f.done - pw.WEEK, f.done))["value"] or 0  # noqa: E731  the owner's own closing has no count
+    back = [(f, c) for f, c in back if (c["value"] or 0) > low(f)]
     open_again = [f for f, _ in back]
     ranked = sorted((r for r in rows if r[0].group != "completed" or r[0] in open_again), key=lambda r: (not count(r[1]), not r[0].harm, bool(r[1]["this"]["gap"]), -count(r[1]), r[0].title))
     most = [r for r in ranked if count(r[1]) == max(count(c) for _, c in ranked)]          # the first of the list can be a rare one with high harm: it does not hide the most frequent one

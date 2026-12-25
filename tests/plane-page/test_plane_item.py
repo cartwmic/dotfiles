@@ -373,25 +373,13 @@ class PlaneItemTests(unittest.TestCase):
 
     def test_a_counted_failure_that_was_not_measured_closes_only_by_the_owners_word(self):
         self.assertEqual(self.run_script("comment", "WORK-1", "--text", "Counted by: seen").returncode, 0)
-        for state in (("Done", *HAS), ("Cancelled",)):
-            r = self.run_script("transition", "WORK-1", "--state", *state)
-            self.assertEqual((r.returncode, "--signed-off" in r.stderr, self.state["patches"]), (1, True, []), state)
-        self.assertEqual(self.run_script("transition", "WORK-1", "--state", "Done", *HAS, "--signed-off", " ").returncode, 2)
-        card = "close-work-1-20261225-1"
-        self.assertEqual(self.run_script("transition", "WORK-1", "--state", "In Progress", "--signed-off", card).returncode, 2)
-        log = Path(self.tmp.name) / ".local/state/agent-ops/workflows.jsonl"
-        log.parent.mkdir(parents=True, exist_ok=True)
-        answered = {"workflow": "decision", "stage": "decision", "key": card, "outcome": "answered", "choice": "yes"}
-        for row in ({}, {**answered, "choice": "no"}, {**answered, "outcome": "opened"}, {**answered, "key": "close-work-2-20261225-1"}):
-            log.write_text(json.dumps(row) + "\n")
-            for said in (card, row.get("key", "he said yes")):
-                self.assertEqual(self.run_script("transition", "WORK-1", "--state", "Cancelled", "--signed-off", said).returncode, 1, (row, said))
+        done = lambda *more: self.run_script("transition", "WORK-1", "--state", "Done", *HAS, *more)  # noqa: E731
+        r = done()
+        self.assertEqual((r.returncode, "--signed-off" in r.stderr), (1, True))
+        self.assertEqual((done("--signed-off", " ").returncode, self.run_script("transition", "WORK-1", "--state", "In Progress", "--signed-off", "x").returncode), (2, 2))
         self.assertEqual(self.state["patches"], [])
-        log.write_text(json.dumps(answered) + "\n")
-        self.assertEqual(self.run_script("transition", "WORK-1", "--state", "Cancelled", "--signed-off", card).returncode, 0)
-        self.assertIn("Closed by the owner: card " + card, self.state["comments"]["item-1"][-1]["comment_html"])
-        self.assertEqual(self.run_script("transition", "WORK-2", "--state", "Cancelled").returncode, 0, "an ordinary item")
-        self.assertFalse(self.state["comments"].get("item-2"))
+        self.assertEqual(done("--signed-off", "let it be, message 7").returncode, 0)
+        self.assertTrue(self.state["comments"]["item-1"][-1]["comment_html"].endswith("<br>Closed by the owner: let it be, message 7</p>"))
 
     def records(self, closed=(), **requests):
         """What `change intent`, the owner's card, `land` and `change closeout` leave: each request with its item and the answer on its card ("" when it is still open, None without a card), and

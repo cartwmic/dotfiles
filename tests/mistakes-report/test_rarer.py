@@ -158,10 +158,14 @@ class BoardTest(unittest.TestCase):
         self.assertIn("no “Given to:” line", self.work(case)[0])
         self.assertEqual(self.work(given, (3, "Has a case: x"), before=(21, 22, 23), this=(1,))[1], None, "live for three days only")
 
-    def test_a_cancelled_failure_is_gone_only_when_the_owner_closed_it(self):
-        counted = (20, "Counted by: guard r")
-        left = board([item("hidden", counted, group="cancelled"), item("signed", counted, (1, "Closed by the owner: card close-work-9-20261225-1"), group="cancelled"), item("no failure", group="cancelled")], guard=refusals("r", 1))
+    def test_a_cancelled_failure_stays_on_the_page(self):
+        left = board([item("hidden", (20, "Counted by: guard r"), group="cancelled"), item("no failure", group="cancelled")], guard=refusals("r", 1))
         self.assertEqual((shown(left), left["todo"]), ([("hidden", 1, None)], ["The first that nobody has: “hidden” (WORK-9), once this week."]))
+
+    def test_one_that_the_owner_closed_comes_back_only_when_it_happens_more_often(self):
+        closed = item("rare", (40, "Counted by: guard r"), (3, "What the owner now has, checked against their words: enough\nClosed by the owner: let it be"), group="completed")
+        back = lambda *days: [f.title for f, _ in board([closed], guard=refusals("r", *days))["back"]]  # noqa: E731
+        self.assertEqual((back(4, 5, 1), back(4, 1, 2)), ([], ["rare"]))
 
     def test_a_week_that_is_not_measured_is_not_a_quiet_one(self):
         b = board([item("mine", (60, "Counted by: agent-check q"), (20, "Given to: a"), (12, "Has a case: x"), group="started")], models=checks("q", "refused", 21, 22))
