@@ -277,20 +277,68 @@ def check_words(call, item, urls, send_with_missing):
 
 
 def open_card_for_key(key):
-    """The open decision card with this exact key, or None (also when `t3 workflow questions` cannot be read)."""
+    """(open decision card for `key` or None, error_code or None). Fails closed when `t3 workflow questions` cannot be read."""
     code, out, _ = run_t3(["workflow", "questions", "--kind", "decision", "--json"])
     if code != 0:
-        return None
+        return None, "open-cards-unreadable"
     cards = parse_object(out)
     if not isinstance(cards, list):
-        return None
+        return None, "open-cards-unreadable"
     for card in cards:
         if not isinstance(card, dict):
             continue
         data = card.get("request", {}).get("data") if isinstance(card.get("request"), dict) else None
         if isinstance(data, dict) and data.get("key") == key:
-            return card
-    return None
+            return card, None
+    return None, None
+
+
+def displayable_links(links):
+    """Normalized displayable [(label, url), ...] matching decision.ts `usableLinks`."""
+    out = []
+    for link in links if isinstance(links, list) else []:
+        if not isinstance(link, dict):
+            continue
+        label, url = link.get("label"), link.get("url")
+        if not isinstance(label, str) or not label.strip() or not isinstance(url, str):
+            continue
+        raw = url.strip()
+        if words_check.valid_http_url(raw) is not None:
+            out.append((label.strip(), raw))
+    return out
+
+
+def choice_signature(choices):
+    """Normalized owner-visible choices list for comparing a resent card against an open card (drops the auto-appended `other` if needed)."""
+    out = []
+    for choice in choices if isinstance(choices, list) else []:
+        if isinstance(choice, str):
+            val = choice.strip()
+            if val:
+                out.append((val, "", False))
+        elif isinstance(choice, dict):
+            val = str(choice.get("value") or "").strip()
+            if val:
+                desc = str(choice.get("description") or "").strip()
+                req = bool(choice.get("requireReason"))
+                out.append((val, desc, req))
+    if out and out[-1][0] == "other":
+        out = out[:-1]
+    return out
+
+
+def card_matches_open(existing, payload, missing):
+    """True when an already-open card shows the exact same decision, recommendation, missing, item, links, and choices."""
+    req = existing.get("request") if isinstance(existing.get("request"), dict) else {}
+    data = req.get("data") if isinstance(req.get("data"), dict) else {}
+    return (
+        str(data.get("decision") or "").strip() == str(payload.get("decision") or "").strip()
+        and str(data.get("recommendation") or "").strip() == str(payload.get("recommendation") or "").strip()
+        and str(data.get("missing") or "").strip() == str(missing or "").strip()
+        and str(data.get("item") or "").strip() == str(payload.get("item") or "").strip()
+        and displayable_links(req.get("links")) == displayable_links(payload.get("links"))
+        and choice_signature(data.get("choices")) == choice_signature(payload.get("choices"))
+    )
 
 
 def run_of(obj):
@@ -396,19 +444,20 @@ def do_open(call, separate=False, send_with_missing=False):
         if fail_code is not None:
             print("%s: %s" % (PROG, fail_msg), file=sys.stderr)
             return call.finish(fail_code, fail_outcome)
-        existing = open_card_for_key(key)
-        if existing is not None:
-            data = existing.get("request", {}).get("data") if isinstance(existing.get("request"), dict) else {}
-            existing_missing = str(data.get("missing") or "").strip() if isinstance(data, dict) else ""
-            if existing_missing != missing:
-                run_id = existing.get("runId") or "unknown"
-                print(
-                    "%s: an open card for key %s (run %s) already shows a different Missing state than this check: "
-                    "bump n (and withdraw the old card with `t3 workflow withdraw --run %s --wait decision --reason 'updated check'`) before asking again."
-                    % (PROG, key, run_id, run_id),
-                    file=sys.stderr,
-                )
-                return call.finish(EXIT_USAGE, "refused-stale-card")
+        existing, open_err = open_card_for_key(key)
+        if open_err is not None:
+            call.rec["error"] = open_err
+            print("%s: could not read open cards to check whether key %s is already open (fail closed); not opened." % (PROG, key), file=sys.stderr)
+            return call.finish(EXIT_ERROR, "cli-error")
+        if existing is not None and not card_matches_open(existing, payload, missing):
+            run_id = existing.get("runId") or "unknown"
+            print(
+                "%s: an open card for key %s (run %s) already shows different content (links, item, decision, recommendation, choices, or Missing) than this check: "
+                "bump n (and withdraw the old card with `t3 workflow withdraw --run %s --wait decision --reason 'updated check'`) before asking again."
+                % (PROG, key, run_id, run_id),
+                file=sys.stderr,
+            )
+            return call.finish(EXIT_USAGE, "refused-stale-card")
         if missing:
             payload["missing"] = missing
         else:

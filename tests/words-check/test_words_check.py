@@ -41,6 +41,7 @@ STATES = [{"id": "s-todo", "name": "Todo", "group": "unstarted"}, {"id": "s-prog
 class PureWordsCheckTests(unittest.TestCase):
     def test_extract_shartifact_id_matches_known_hosts_only(self):
         self.assertEqual(words_check.extract_shartifact_id("https://shartifacts.internal.cartwmic.com/view/abc_123-XYZ"), "abc_123-XYZ")
+        self.assertEqual(words_check.extract_shartifact_id("https://shartifacts.internal.cartwmic.com/view/plan#Off switch"), "plan")
         self.assertEqual(words_check.extract_shartifact_id("https://shartifacts.example.test/a/art-1/"), "art-1")
         self.assertEqual(words_check.extract_shartifact_id("http://127.0.0.1:9999/view/art-2", api_url="http://127.0.0.1:9999/api/artifacts"), "art-2")
         for nope in ("", None, "https://github.com/org/repo/pull/12", "https://example.com/view/art-1", "https://shartifacts.example.test/other/art-1",
@@ -54,18 +55,23 @@ class PureWordsCheckTests(unittest.TestCase):
         raw = f"[Assistant quote](t3-citation://v1/env/t1/m1?{q}) and log cost"
         self.assertEqual(words_check.readable_quotes(raw), " [on: Drop the timer?] no keep the one-command switch  and log cost")
 
-    def test_visible_text_strips_html_comments_scripts_and_hidden_elements(self):
+    def test_visible_text_strips_html_comments_scripts_and_hidden_elements_while_keeping_clickable_panels(self):
         html_doc = (
-            "<html><head><style>.x{}</style><title>Hidden</title></head>"
+            "<html><head><style>.x{} .old{display:none} #legacy{visibility:hidden}</style><title>Hidden</title></head>"
             "<body><!-- secret --><h1>Plan</h1><p>Keep <b>off</b>_switch.</p>"
             "<p hidden>Dropped old promise</p>"
+            "<div class='old'>Old CSS hidden promise</div>"
+            "<div id='legacy'>Legacy visibility hidden</div>"
             "<div style='color:red; display: none'><span>Nested hidden</span></div>"
             "<span style='visibility:hidden'>Ghost</span>"
+            "<button role='tab' aria-controls='panel-b'>Option B</button>"
+            "<div id='panel-b' role='tabpanel' hidden>Clickable tab text.</div>"
             "<script>bad()</script></body></html>"
         )
-        self.assertEqual(words_check.visible_text(html_doc, "html"), "Plan Keep off_switch.")
+        self.assertEqual(words_check.visible_text(html_doc, "html"), "Plan Keep off_switch. Option B Clickable tab text.")
+        self.assertEqual(words_check.visible_text("<style>.old{display:none}</style><div class='old'>Keep the off switch</div><script>draw()</script>", "html"), "")
         self.assertEqual(words_check.visible_text("<p hidden>Only hidden</p><div style='display:none'>Also hidden</div>", "html"), "")
-        self.assertEqual(words_check.visible_text("# Plan\n<!-- hidden -->\nKeep off switch.", "markdown"), "# Plan\n\nKeep off switch.")
+        self.assertEqual(words_check.visible_text("# Plan\n<!-- hidden -->\n<script>bad()</script>\n<style>.x{}</style>\nKeep off switch.", "markdown"), "# Plan\n\n\n\nKeep off switch.")
 
     def test_format_owner_messages_includes_deduped_context(self):
         t0 = datetime.datetime(2030, 1, 1, 9, 59, tzinfo=datetime.timezone.utc)
@@ -175,6 +181,7 @@ class WordsCheckJourneyTests(unittest.TestCase):
                 "mockup": {"title": "Mockup", "kind": "markdown", "content": "# Mockup\nButton layout.\n"},
                 "script-only": {"title": "Empty HTML", "kind": "html", "content": "<script>render()</script>"},
                 "hidden-only": {"title": "Hidden Panel", "kind": "html", "content": "<div hidden>Keep the one-command off switch.</div><p style='display:none'>Old promise</p>"},
+                "css-hidden-only": {"title": "CSS Hidden Panel", "kind": "html", "content": "<style>.old{display:none}</style><div class='old'>Keep the one-command off switch.</div><script>draw()</script>"},
             },
         }
         threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
@@ -402,7 +409,7 @@ class WordsCheckJourneyTests(unittest.TestCase):
         self.assertEqual((r2.returncode, json.loads(r2.stdout)["status"]), (0, "sent_with_missing"), r2.stderr)
 
         # Script-only or hidden-only HTML pages with empty visible text fail closed even when paired with a second link.
-        for empty_id in ("script-only", "hidden-only"):
+        for empty_id in ("script-only", "hidden-only", "css-hidden-only"):
             with self.subTest(page=empty_id):
                 empty_pair = self.run_check(
                     "--item", "WORK-1", "--caller", "test-empty-html-pair",

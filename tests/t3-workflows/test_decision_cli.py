@@ -547,9 +547,14 @@ class WordsCheckOnTheCard(Base):
             "WORDS_CHECK_RUNNER": f"{sys.executable} {runner}",
         })
 
-    def open(self, card, args=(), real=False, **fields):
-        opened = self.replies(json.dumps({"id": "run-1", "status": "waiting", "endedAt": None}))
-        return self.run_cmd(OPEN, list(args), stdin=json.dumps({**card, **fields}), env=opened, real=real)
+    def open(self, card, args=(), real=False, open_cards=(), **fields):
+        dispatch = self.fake_t3(DISPATCH)
+        env = {
+            "DECISION_T3_BIN": str(dispatch),
+            "FAKE_START": json.dumps({"id": "run-1", "status": "waiting", "endedAt": None}),
+            "FAKE_QUESTIONS": json.dumps(list(open_cards)),
+        }
+        return self.run_cmd(OPEN, list(args), stdin=json.dumps({**card, **fields}), env=env, real=real)
 
     def sent(self):
         call, = (call for call in self.t3_calls() if call["argv"][1] != "questions")
@@ -647,21 +652,44 @@ class WordsCheckOnTheCard(Base):
                 self.assertEqual((r.returncode, self.t3_calls()), (64, []), r.stderr)
                 self.assertEqual(self.last()["outcome"], "refused-missing-item")
 
-    def test_resending_open_card_key_refuses_when_missing_state_changed_and_allows_when_unchanged(self):
+        # A shartifacts link with a space in #fragment is accepted by Node URL.parse, so decision-open must still check it and require item.
+        frag_no_item = {k: v for k, v in self.PLAN.items() if k != "item"}
+        frag_no_item["links"] = [{"label": "Plan", "url": f"{self.api_base}/view/plan-gap#Off switch"}]
+        self.calls.unlink(missing_ok=True)
+        r_frag = self.open(frag_no_item)
+        self.assertEqual((r_frag.returncode, self.t3_calls()), (64, []), r_frag.stderr)
+        self.assertEqual(self.last()["outcome"], "refused-missing-item")
+
+    def test_resending_open_card_key_verifies_full_card_and_fails_closed_when_open_cards_unreadable(self):
         dispatch = self.fake_t3(DISPATCH)
         env = {"DECISION_T3_BIN": str(dispatch), "FAKE_START": json.dumps({"id": "run-1", "status": "waiting", "endedAt": None})}
+        card_ok = {**self.PLAN, "links": [{"label": "Plan", "url": f"{self.api_base}/view/plan-ok"}]}
         card_gap = {**self.PLAN, "links": [{"label": "Plan", "url": f"{self.api_base}/view/plan-gap"}]}
         # See refusal first so --send-with-missing is unlocked.
         self.assertEqual(self.run_cmd(OPEN, stdin=json.dumps(card_gap), env={**env, "FAKE_QUESTIONS": "[]"}).returncode, 64)
-        # Open clean card exists for same key -> resending with a new Missing line must refuse (exit 64, refused-stale-card).
-        open_clean = json.dumps([{"runId": "run-open-1", "name": "decision", "request": {"title": "k1", "data": {"key": self.PLAN["key"]}}}])
+        base_open_data = {
+            "key": self.PLAN["key"], "decision": self.PLAN["decision"], "recommendation": self.PLAN["recommendation"],
+            "item": self.PLAN["item"], "choices": [{"value": "approve"}, {"value": "reject"}, {"value": "other", "requireReason": True}],
+        }
+        # 1. Open clean card exists for same key -> resending with a new Missing line refuses (refused-stale-card).
+        open_clean = json.dumps([{"runId": "run-open-1", "name": "decision", "request": {"title": "k1", "links": card_gap["links"], "data": base_open_data}}])
         self.calls.unlink(missing_ok=True)
         stale = self.run_cmd(OPEN, ["--send-with-missing"], stdin=json.dumps(card_gap), env={**env, "FAKE_QUESTIONS": open_clean})
         self.assertEqual((stale.returncode, self.last()["outcome"]), (64, "refused-stale-card"), stale.stderr)
         self.assertIn("bump n", stale.stderr)
         self.assertEqual([c["argv"][1] for c in self.t3_calls()], ["questions"])
-        # Same Missing line on open card -> allowed.
-        open_same = json.dumps([{"runId": "run-open-1", "name": "decision", "request": {"title": "k1", "data": {"key": self.PLAN["key"], "missing": "Drops the off switch."}}}])
+        # 2. Open clean card linked the older plan-gap -> resending clean plan-ok with a new link refuses (refused-stale-card).
+        self.calls.unlink(missing_ok=True)
+        stale_link = self.run_cmd(OPEN, stdin=json.dumps(card_ok), env={**env, "FAKE_QUESTIONS": open_clean})
+        self.assertEqual((stale_link.returncode, self.last()["outcome"]), (64, "refused-stale-card"), stale_link.stderr)
+        # 3. Unreadable open-cards list fails closed (exit 1, cli-error) instead of skipping the check.
+        self.calls.unlink(missing_ok=True)
+        unreadable = self.run_cmd(OPEN, stdin=json.dumps(card_ok), env={**env, "FAKE_QUESTIONS": "not-json"})
+        self.assertEqual((unreadable.returncode, self.last()["outcome"], self.last()["error"]), (1, "cli-error", "open-cards-unreadable"), unreadable.stderr)
+        # 4. Exact match on decision, recommendation, item, links, choices, and missing -> allowed.
+        open_same = json.dumps([{"runId": "run-open-1", "name": "decision", "request": {
+            "title": "k1", "links": card_gap["links"], "data": {**base_open_data, "missing": "Drops the off switch."},
+        }}])
         self.calls.unlink(missing_ok=True)
         same = self.run_cmd(OPEN, ["--send-with-missing"], stdin=json.dumps(card_gap), env={**env, "FAKE_QUESTIONS": open_same})
         self.assertEqual(same.returncode, 0, same.stderr)

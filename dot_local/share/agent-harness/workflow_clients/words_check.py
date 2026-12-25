@@ -55,7 +55,11 @@ PLANE_SECONDS = 60
 MISSING_MAX = 120
 ITEM_KEY = re.compile(r"^[A-Z][A-Z0-9]*-[1-9]\d*$")
 QUOTE_LINK = re.compile(r"\[[^\]\n]*\]\(t3-citation://[^)?\n]*\?([^)\n]*)\)")
-HTML_COMMENT = re.compile(r"<!--.*?-->", re.S)
+UNSEEN = re.compile(r"<!--.*?-->|<(script|style|title|template|noscript)\b.*?</\1\s*>", re.S | re.I)
+STYLE_BLOCK = re.compile(r"<style\b[^>]*>(.*?)</style\s*>", re.S | re.I)
+CSS_COMMENT = re.compile(r"/\*.*?\*/", re.S)
+CSS_RULE = re.compile(r"([^{}@]+)\{([^{}]+)\}")
+SIMPLE_SELECTOR = re.compile(r"^(?:(?P<tag>[a-z][a-z0-9-]*))?(?P<rest>(?:[.#][A-Za-z_-][A-Za-z0-9_-]*)+)$", re.I)
 HIDDEN_STYLE = re.compile(r"(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\s*(?:!important\s*)?(?:;|$)", re.I)
 HIDDEN_TAGS = frozenset({"script", "style", "title", "template", "noscript"})
 VOID_TAGS = frozenset({"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"})
@@ -125,31 +129,105 @@ def readable_quotes(text):
     return QUOTE_LINK.sub(written, str(text or ""))
 
 
-class _VisibleHTMLParser(html.parser.HTMLParser):
-    """Extract only reader-visible HTML text, skipping script/style/title/template/noscript and hidden or display:none/visibility:hidden subtrees."""
+def _extract_css_hidden_selectors(raw_html):
+    """Return list of (tag_or_None, id_or_None, frozenset_of_classes) hidden by `<style>` display:none / visibility:hidden rules."""
+    rules = []
+    for block in STYLE_BLOCK.findall(raw_html):
+        cleaned = CSS_COMMENT.sub("", block)
+        for sel_list, decls in CSS_RULE.findall(cleaned):
+            if not HIDDEN_STYLE.search(decls):
+                continue
+            for sel in sel_list.split(","):
+                m = SIMPLE_SELECTOR.fullmatch(sel.strip())
+                if not m:
+                    continue
+                tag = m.group("tag").lower() if m.group("tag") else None
+                classes, elem_id = set(), None
+                for token in re.findall(r"[.#][A-Za-z_-][A-Za-z0-9_-]*", m.group("rest")):
+                    if token.startswith("."):
+                        classes.add(token[1:])
+                    else:
+                        elem_id = token[1:]
+                rules.append((tag, elem_id, frozenset(classes)))
+    return rules
+
+
+class _InteractiveIDCollector(html.parser.HTMLParser):
+    """Collect element IDs targeted by on-page controls (tabs, buttons, anchor links) so revealable panels stay readable."""
 
     def __init__(self):
         super().__init__(convert_charrefs=True)
+        self.ids = set()
+
+    def handle_starttag(self, tag, attrs):
+        attr_map = {(k or "").lower(): (v or "") for k, v in attrs}
+        for key in ("aria-controls", "aria-owns"):
+            for tok in attr_map.get(key, "").split():
+                if tok:
+                    self.ids.add(tok)
+        for key in ("data-target", "data-tab", "data-panel", "data-controls"):
+            val = attr_map.get(key, "").strip().lstrip("#")
+            if val:
+                self.ids.add(val)
+        href = attr_map.get("href", "").strip()
+        if href.startswith("#") and len(href) > 1:
+            self.ids.add(href[1:])
+
+
+class _VisibleHTMLParser(html.parser.HTMLParser):
+    """Extract reader-visible HTML text, skipping script/style/title/template/noscript and hidden or display:none/visibility:hidden
+    elements (inline or CSS-rule), while preserving interactive panels a user can click open (tabpanel, details, control targets)."""
+
+    def __init__(self, css_hidden, interactive_ids):
+        super().__init__(convert_charrefs=True)
+        self.css_hidden = css_hidden
+        self.interactive_ids = interactive_ids
         self.parts = []
         self.hidden_stack = []
+        self.details_depth = 0
 
-    @staticmethod
-    def _is_hidden(tag, attrs):
+    def _is_interactive_panel(self, attr_map):
+        if self.details_depth > 0:
+            return True
+        if attr_map.get("role", "").strip().lower() == "tabpanel":
+            return True
+        elem_id = attr_map.get("id", "").strip()
+        return bool(elem_id and elem_id in self.interactive_ids)
+
+    def _matches_css_hidden(self, tag, attr_map):
+        if not self.css_hidden:
+            return False
+        elem_id = attr_map.get("id", "").strip() or None
+        classes = frozenset(attr_map.get("class", "").split())
+        for r_tag, r_id, r_classes in self.css_hidden:
+            if r_tag is not None and r_tag != tag:
+                continue
+            if r_id is not None and r_id != elem_id:
+                continue
+            if r_classes and not r_classes.issubset(classes):
+                continue
+            return True
+        return False
+
+    def _is_hidden(self, tag, attrs):
         if tag in HIDDEN_TAGS:
             return True
-        for name, value in attrs:
-            key = (name or "").lower()
-            if key == "hidden":
-                return True
-            if key == "style" and value and HIDDEN_STYLE.search(value):
-                return True
-        return False
+        attr_map = {(k or "").lower(): ("" if v is None else str(v)) for k, v in attrs}
+        if self._is_interactive_panel(attr_map):
+            return False
+        if "hidden" in attr_map:
+            return True
+        if attr_map.get("style") and HIDDEN_STYLE.search(attr_map["style"]):
+            return True
+        return self._matches_css_hidden(tag, attr_map)
 
     def handle_starttag(self, tag, attrs):
         t = tag.lower()
         hidden_here = self._is_hidden(t, attrs)
         if not self.hidden_stack and not hidden_here and t not in INLINE_TAGS:
             self.parts.append(" ")
+        if t == "details" and not self.hidden_stack and not hidden_here:
+            self.details_depth += 1
         if t not in VOID_TAGS:
             if hidden_here or self.hidden_stack:
                 self.hidden_stack.append(t)
@@ -167,6 +245,8 @@ class _VisibleHTMLParser(html.parser.HTMLParser):
                     if self.hidden_stack.pop() == t:
                         break
             return
+        if t == "details" and self.details_depth > 0:
+            self.details_depth -= 1
         if t not in INLINE_TAGS:
             self.parts.append(" ")
 
@@ -176,22 +256,26 @@ class _VisibleHTMLParser(html.parser.HTMLParser):
 
 
 def visible_text(content, kind="markdown"):
-    """Extract reader-visible text from Markdown or HTML (excluding comments, scripts/styles, and hidden HTML elements)."""
+    """Extract reader-visible text from Markdown or HTML (excluding comments, scripts/styles, and non-interactive hidden HTML)."""
     raw = str(content or "")
     if str(kind or "").lower() == "html":
-        parser = _VisibleHTMLParser()
+        css_hidden = _extract_css_hidden_selectors(raw)
+        collector = _InteractiveIDCollector()
+        collector.feed(raw)
+        collector.close()
+        parser = _VisibleHTMLParser(css_hidden, collector.ids)
         parser.feed(raw)
         parser.close()
         return flat("".join(parser.parts))
-    return HTML_COMMENT.sub("", raw).strip()
+    return UNSEEN.sub("", raw).strip()
 
 
-def extract_shartifact_id(url, api_url=None):
-    """Return the shartifact id if `url` is a valid http/https shartifacts view/a link (matching Node URL.parse port/host checks), else None."""
-    if not isinstance(url, str) or not url.strip():
+def valid_http_url(url):
+    """Parse an http/https URL matching Node WHATWG `URL.parse()` (tabs/newlines stripped, valid port/host, spaces allowed in query/fragment)."""
+    if not isinstance(url, str):
         return None
-    raw = url.strip()
-    if any(ch.isspace() or ord(ch) < 32 for ch in raw):
+    raw = url.strip().replace("\t", "").replace("\r", "").replace("\n", "")
+    if not raw:
         return None
     try:
         parsed = urllib.parse.urlparse(raw)
@@ -200,14 +284,25 @@ def extract_shartifact_id(url, api_url=None):
         return None
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         return None
-    if port is not None and not (1 <= port <= 65535):
+    if any(ch.isspace() or ord(ch) < 32 for ch in parsed.netloc):
+        return None
+    if port is not None and not (0 <= port <= 65535):
         return None
     host = (parsed.hostname or "").lower()
     if not host or not VALID_HOST.fullmatch(host):
         return None
+    return parsed
+
+
+def extract_shartifact_id(url, api_url=None):
+    """Return the shartifact id if `url` is a valid http/https shartifacts view/a link (matching Node URL.parse), else None."""
+    parsed = valid_http_url(url)
+    if parsed is None:
+        return None
     match = SHARTIFACT_PATH.match(parsed.path or "")
     if not match:
         return None
+    host = (parsed.hostname or "").lower()
     allowed_hosts = {"shartifacts.internal.cartwmic.com"}
     if api_url:
         api_host = (urllib.parse.urlparse(api_url).hostname or "").lower()

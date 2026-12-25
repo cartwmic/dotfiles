@@ -759,7 +759,7 @@ Library/Preferences/pnpm/**
 # (the lean set is dot_config/mise/conf.d/container.toml.tmpl). A new path is in the pod unless it is listed here; tests/container-mode names the exact set that stays.
 # Run scripts: only the eight below run (the tools, the harness config, agent-kit, the gh wrapper, the two git settings a pod needs to push and commit, and the removal of the retired research install a pod from before its retirement still holds). A script nobody listed is left out, so a new one never reaches the pod unseen, and plain `chezmoi verify` has no always-pending run_after
 # script to fail on (c6). The list is computed, not written: every run_ script in the source root, minus these.
-{{- $keep := list "05_container_tools.sh" "20_apply_harness_config.sh" "47_install-gh-wrapper.sh" "64_retire_rust_lean_change_skill.sh" "65_agent_kit_install.sh" "76_git_credential_linux.sh" "69_retire_research_mise_install.sh" "77_git_identity_linux.sh" }}
+{{- $keep := list "05_container_tools.sh" "20_apply_harness_config.sh" "47_install-gh-wrapper.sh" "64_retire_rust_lean_change_skill.sh" "65_agent_kit_install.sh" "76_git_credential_linux.sh" "69_retire_research_mise_install.sh" "77_git_identity_linux.sh" "82_seed_words_reader_seat.sh" }}
 {{- /* Two more run only on the agent host itself (its T3 container, not a steward's pod). The second installs Codex.
      Nothing of Codex is there while the agent host does not follow this computer (agentHostSync.follow, docs/agent-host-sync.md). */}}
 {{- $agentHost := eq (includeTemplate "on_agent_host" .) "true" }}
