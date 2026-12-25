@@ -276,13 +276,14 @@ class WeeklyTest(Base):
     def test_a_run_that_paid_and_made_no_page_leaves_its_cost(self):
         old, mr.publish = mr.publish, lambda *a: (_ for _ in ()).throw(OSError("the page server is down"))
         self.addCleanup(setattr, mr, "publish", old)
-        with self.assertRaises(OSError):
-            self.run_at(NOW)
+        for hour in (0, 1):
+            with self.assertRaises(OSError):
+                self.run_at(NOW + timedelta(hours=hour), fake_model, "--others", json.dumps([{"name": "b", "notRead": "it is off"}] * hour))
         mr.publish = old
-        self.run_at(NOW + timedelta(hours=1), fake_model, "--others", json.dumps([{"name": "a", "notRead": "it is off"}]))
+        self.run_at(NOW + timedelta(hours=2), fake_model, "--others", json.dumps([{"name": "a", "notRead": "it is off"}]))
         rows = [json.loads(l) for l in (self.state / "runs.jsonl").read_text().splitlines()]
-        self.assertEqual([(r["published"], r["calls"], r["input_tokens"]) for r in rows], [(False, 1, 400), (True, 0, 0)])
-        self.assertEqual((rows[0]["error"], rows[1]["helpers"]), ("OSError", ["a"]))
+        self.assertEqual([(r["published"], r["calls"], r["input_tokens"]) for r in rows], [(False, 1, 400), (False, 0, 0), (True, 0, 0)])
+        self.assertEqual((rows[0]["error"], [(r["helpers"], r.get("helpers_cost")) for r in rows]), ("OSError", [([], None), (["b"], "not known"), (["a"], "not known")]), "a sum of the costs never looks complete when it is not")
 
     def test_a_run_record_is_appended(self):
         self.run_at(NOW)

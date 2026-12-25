@@ -508,14 +508,21 @@ def log_run(a, record):
         fh.write(json.dumps(record) + "\n")
 
 
+def helpers(others):
+    """The computers on which the daily job started a small helper for this run. T3 does not say what one costs, so a sum of `cost_usd` is never the whole."""
+    return {"helpers": [o["name"] for o in others], **({"helpers_cost": "not known"} if others else {})}
+
+
 def run(a, model_fn=None, now=None):
     paid = {}
     try:
         return make(a, model_fn, now, paid)
     except Exception as e:          # what it cost stands in the log also when no page came of it: the paid answers are kept, and the next run does not pay for them
-        if paid.get("calls"):
+        others = json.loads(a.others)
+        if paid.get("calls") or others:
+            paid = {"classified": 0, "calls": 0, "input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0, **paid}
             log_run(a, {"run_id": uuid.uuid4().hex[:12], "at": stamp(now or datetime.now(timezone.utc)), "published": False, "error": type(e).__name__, "classified": paid["classified"], "calls": paid["calls"],
-                        "input_tokens": paid["input_tokens"], "output_tokens": paid["output_tokens"], "cost_usd": round(paid["cost_usd"], 6)})
+                        "input_tokens": paid["input_tokens"], "output_tokens": paid["output_tokens"], "cost_usd": round(paid["cost_usd"], 6), **helpers(others)})
         raise
 
 
@@ -595,7 +602,7 @@ def make(a, model_fn, now, paid):
         write_json(os.path.join(a.state_dir, "snapshots", now.strftime("%Y-%m-%d") + ".json"), snapshot)
     record = {"run_id": model["run_id"], "at": stamp(now), "duration_s": round(time.monotonic() - started, 1), "published": not a.no_publish,
               "page_id": result.get("page_id"), "version": result.get("version_after"), "classified": usage["classified"], "calls": usage["calls"],
-              "input_tokens": usage["input_tokens"], "output_tokens": usage["output_tokens"], "cost_usd": round(usage["cost_usd"], 6), "helpers": [o["name"] for o in others],
+              "input_tokens": usage["input_tokens"], "output_tokens": usage["output_tokens"], "cost_usd": round(usage["cost_usd"], 6), **helpers(others),
               "blocking_this_week": sum(v["this"] for v in findings.values()), "escapes_all": sum(v["all"] for v in escapes.values()),
               "tool_results": stats["results"], "tool_failed": stats["failed"], "last_week_from": "snapshot" if snap else "logs", **process_record, **failures_record}
     log_run(a, record)

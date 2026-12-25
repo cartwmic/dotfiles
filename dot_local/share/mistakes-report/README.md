@@ -151,7 +151,7 @@ This week is the 7 days up to the run; last week the 7 days before. After each r
 | `page-id` | The shartifacts page id. Delete it to publish a new page. |
 | `classifications.json` | `{"classes_hash", "labels": {"<item>\|<finding id>": "<class id>"}}`. Escape keys are `<folder>\|escape\|<sha1 of item, head, text>`. |
 | `snapshots/YYYY-MM-DD.json` | `{start, end, classes_hash, findings: {class: n}, escapes: {class: n}, tool_errors: [[tool, key, n]], command_exits, review_gap}` for the week ending at the run. |
-| `runs.jsonl` | One line per run: run id, UTC time, duration, items classified, calls, tokens, list-price cost (`cost_usd`: the model calls of the report itself, also when it then failed; `helpers`: the computers on which the job started a small helper, whose cost T3 does not say), counts, page id and version, where last week came from, `logs_missing`, `logs_old`, `rows_skipped` and `removal_proposals`, or `process_error`; `failures`, or `failures_error`. |
+| `runs.jsonl` | One line per run: run id, UTC time, duration, items classified, calls, tokens, list-price cost (`cost_usd`: the model calls of the report itself, also when it then failed; `helpers`: the computers on which the job started a small helper, and `helpers_cost` says that T3 does not know what they cost), counts, page id and version, where last week came from, `logs_missing`, `logs_old`, `rows_skipped` and `removal_proposals`, or `process_error`; `failures`, or `failures_error`. |
 | `page.html` | The last page built. |
 
 ## Run it
