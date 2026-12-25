@@ -506,7 +506,7 @@ sessions and recaps; nothing is copied between machines).
   the session's custom title, else its AI title, else the first prompt. Sub-agent transcripts (`<id>/subagents/agent-*.jsonl`)
   are included; their frontmatter `session` is the parent's id. Claude has no header line, so the id and day come from the
   first entry that has a `sessionId` and `timestamp`.
-- **T3 context** (`claude-sessions`, `cursor-sessions` and `antigravity-sessions`, for a session T3 ran): the T3 thread's title heads the file (the title above is the fallback),
+- **T3 context** (`claude-sessions`, `codex-sessions`, `cursor-sessions` and `antigravity-sessions`, for a session T3 ran): the T3 thread's title heads the file (the title above is the fallback),
   and the frontmatter gets `t3_thread`, `t3_title`, `t3_project` and, for a fork or a sub-agent thread, `t3_parent` and
   `t3_parent_title`. Each user turn that T3 matches is headed `## ownerturn` (Michael typed it) or `## agentturn` (a coordinator or a lead
   talking); the other user turns stay `## user`. A turn is matched by its text, then by its place in T3's order and its time, with
@@ -514,10 +514,13 @@ sessions and recaps; nothing is copied between machines).
   T3's state db (`~/.t3/userdata/statev2.sqlite`; `QMD_EXPORT_T3_DB` overrides it, for tests) is opened read-only, once per run, and
   never written or copied. (A read-only open of a WAL db can create its `-wal` and `-shm` side files if they are absent; the db file itself is not written.) A missing db, an unreadable one or one from another T3 version adds nothing and says nothing, so the output
   is what it is without T3. The change is inert on every profile where there is no T3 db.
-  **Only what Michael typed:** `qmd search "ownerturn <words>" -c claude-sessions -c cursor-sessions -c antigravity-sessions` narrows topic searches in those T3-backed collections to sessions with an owner turn (Codex sessions carry no `ownerturn` mark: search `-c codex-sessions` without `ownerturn`; the work profile keeps its existing `SKILL.md` unchanged). `ownerturn` is not ordinary text, so the search itself filters out automated agent threads. `qmd get --no-line-numbers "#docid" | awk '/^## /{p = /^## ownerturn /} p'` prints only those turns.
+  **Only what Michael typed:** `qmd search "ownerturn <words>" -c claude-sessions -c codex-sessions -c cursor-sessions -c antigravity-sessions` narrows topic searches in those T3-backed collections to sessions with an owner turn (the work profile keeps its existing `SKILL.md` unchanged). `ownerturn` is not ordinary text, so the search itself filters out automated agent threads. `qmd get --no-line-numbers "#docid" | awk '/^## /{p = /^## ownerturn /} p'` prints only those turns.
 - **Codex** (`codex-sessions`): user and assistant `response_item` messages and `compacted` summaries. Developer messages,
   reasoning, tool calls and output and the duplicate `event_msg` copies stay out. The id, cwd and day come from the first
-  line (`session_meta`).
+  line (`session_meta`). When a Codex session belongs to a T3 thread (personal machines with T3), `qmd-export` attaches T3
+  metadata and `ownerturn`/`agentturn` marks and splits multi-day or long threads by UTC day and ~4 KB user-turn chunks
+  (`<day>/<session-id>-p01.md`, ...) so decisions in long threads such as Main stay competitive in BM25; non-T3 Codex
+  sessions stay single-file unchanged.
 - **Cursor** (`cursor-sessions`, personal `index.yml` only): user and assistant `text` blocks from `.jsonl` agent transcripts.
   Tool calls (`tool_use`), tool results (`tool_result`), `thinking`, non-user/assistant roles and harness envelopes
   (`<timestamp>`, `<user_query>`, `<t3_code_orchestration_instructions>`, `<user_request>`) stay out. Non-`.jsonl` files

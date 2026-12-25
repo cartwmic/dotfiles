@@ -1044,14 +1044,73 @@ class T3Test(Base):
         self.assertNotIn("t3_", self.claude_out())
         self.assertIn("## user 2026-10-20T10:00:00.050Z", self.claude_out())
 
-    def test_a_codex_thread_is_not_a_claude_session_and_is_not_exported_twice(self):
+    def test_a_codex_thread_carries_t3_context_in_codex_sessions_and_is_not_exported_twice(self):
         f = self.f
-        f.cx([cx_meta("cx1"), cx_msg("user", "plan the work")])
+        f.cx([cx_meta("cx1"), cx_msg("user", "plan the work", ts="2026-10-20T10:00:00.050Z")])
         self.use([{"id": "C1", "title": "Codex thread", "codex": "cx1", "messages": [(ts_at(0), "plan the work", "user")]}])
         f.run()
         self.assertEqual(f.files("codex-sessions"), ["codex-sessions/2026-10-20/cx1.md"])
-        self.assertNotIn("t3_", (f.out / "codex-sessions/2026-10-20/cx1.md").read_text())
+        out = (f.out / "codex-sessions/2026-10-20/cx1.md").read_text()
+        self.assertIn('t3_title: "Codex thread"\n', out)
+        self.assertIn("\n# Codex thread\n", out)
+        self.assertIn("## ownerturn 2026-10-20T10:00:00.050Z\n\nplan the work", out)
         self.assertEqual(f.files("claude-sessions"), [])
+
+    def test_t3_codex_splits_long_and_multi_day_threads_while_non_t3_stays_single_file(self):
+        f = self.f
+        rows = [
+            {"timestamp": "2026-12-12T05:08:35.000Z", "type": "session_meta",
+             "payload": {"id": "cx-main", "timestamp": "2026-12-12T05:08:35.000Z", "cwd": "/w"}},
+        ]
+        for turn in range(6):
+            if turn == 2:
+                u = "sandboxing in general is an antipattern we should avoid unless asked"
+                a = "Recorded sandboxing antipattern rule."
+            elif turn == 4:
+                u = "it is token usage we need to balance against, not running time"
+                a = "Will balance against token usage."
+            else:
+                u = "codex dec 12 routine %d " % turn + ("chatter " * 300)
+                a = "codex dec 12 reply %d " % turn + ("details " * 300)
+            rows.append(cx_msg("user", u, ts="2026-12-12T18:%02d:00.000Z" % turn))
+            rows.append(cx_msg("assistant", a, ts="2026-12-12T18:%02d:20.000Z" % turn))
+        rows.append(cx_msg("user", "dec 13 follow-up check", ts="2026-12-13T14:00:00.000Z"))
+        rows.append(cx_msg("assistant", "dec 13 ok", ts="2026-12-13T14:00:10.000Z"))
+        f.cx(rows, rel="2026/12/11/rollout-2026-12-11T21-08-35-cx-main.jsonl")
+
+        # 1. Without a T3 db (e.g. work computer): single unsplit file with no t3_ fields.
+        f.run()
+        self.assertEqual(f.files("codex-sessions"), ["codex-sessions/2026-12-12/cx-main.md"])
+        plain = (f.out / "codex-sessions/2026-12-12/cx-main.md").read_text()
+        self.assertNotIn("t3_", plain)
+        self.assertNotIn("ownerturn", plain)
+
+        # 2. With a T3 db: re-renders automatically into UTC day + ~4 KB chunks, prunes old single file, marks owner/agent.
+        self.use([{"id": "T-MAIN", "title": "Main", "codex": "cx-main", "messages": [
+            ("2026-12-12T18:00:00.000Z", "codex dec 12 routine 0 " + ("chatter " * 300), "agent"),
+            ("2026-12-12T18:02:00.000Z", "sandboxing in general is an antipattern we should avoid unless asked", "user"),
+            ("2026-12-12T18:04:00.000Z", "it is token usage we need to balance against, not running time", "user"),
+            ("2026-12-13T14:00:00.000Z", "dec 13 follow-up check", "agent"),
+        ]}])
+        r2 = f.run()
+        files = f.files("codex-sessions")
+        self.assertNotIn("codex-sessions/2026-12-12/cx-main.md", files)
+        self.assertIn("codex-sessions/2026-12-13/cx-main.md", files)
+        dec12 = [p for p in files if p.startswith("codex-sessions/2026-12-12/cx-main-p")]
+        self.assertGreaterEqual(len(dec12), 4, files)
+        self.assertIn("1 pruned", r2.stdout)
+        sand = [p for p in dec12 if "antipattern" in (f.out / p).read_text()]
+        self.assertEqual(len(sand), 1, dec12)
+        sand_md = (f.out / sand[0]).read_text()
+        self.assertIn('t3_title: "Main"\n', sand_md)
+        self.assertIn("# Main — sandboxing in general is an antipattern", sand_md)
+        self.assertIn("## ownerturn 2026-12-12T18:02:00.000Z\n\nsandboxing in general is an antipattern", sand_md)
+        self.assertIn("## agentturn 2026-12-13T14:00:00.000Z\n\ndec 13 follow-up check",
+                      (f.out / "codex-sessions/2026-12-13/cx-main.md").read_text())
+
+        # 3. Incremental run with unchanged T3 db skips every chunk.
+        r3 = f.run()
+        self.assertIn("codex-sessions: 0 written, %d unchanged" % len(files), r3.stdout)
 
     def test_antigravity_main_early_december_and_cursor_threads_carry_t3_context_and_marks(self):
         f = self.f
@@ -1199,7 +1258,7 @@ class EndToEndSearchJourneyTest(unittest.TestCase):
         om = re.search(r'"ownerturn <words>" ((?:-c [a-z-]+\s*)+)`', skill_md)
         self.assertIsNotNone(om, skill_md)
         owner_c_flags = om.group(1).split()
-        self.assertEqual(owner_c_flags, ["-c", "claude-sessions", "-c", "cursor-sessions", "-c", "antigravity-sessions"])
+        self.assertEqual(owner_c_flags, ["-c", "claude-sessions", "-c", "codex-sessions", "-c", "cursor-sessions", "-c", "antigravity-sessions"])
 
         # Busy multi-day Main thread: Dec 7 has early-December decisions alongside 8 noisy turns (>30 KB without chunking),
         # plus 10 more days, plus 15 competing Claude chats discussing the same topic ("decision inbox"): 10 carry ownerturn
@@ -1232,13 +1291,35 @@ class EndToEndSearchJourneyTest(unittest.TestCase):
         ag_path.parent.mkdir(parents=True)
         ag_path.write_text(jl(*main_rows))
 
-        t3_threads = [{"id": "T-MAIN", "title": "Main", "antigravity": "main-dec",
-                       "messages": [("2026-12-07T10:03:00.000Z",
-                                     "decision inbox and chromium policy: enforce managed chromium policy and decision inbox", "user")]}]
+        # Busy Dec 12-13 Main Codex stretch (>30 KB without chunking), competing against 10 ownerturn Claude chats on "sandboxing antipattern".
+        cx_rows = [{"timestamp": "2026-12-12T05:08:35.000Z", "type": "session_meta",
+                    "payload": {"id": "main-cx", "timestamp": "2026-12-12T05:08:35.000Z", "cwd": "/w"}}]
+        for turn in range(8):
+            if turn == 3:
+                u = "sandboxing in general is an antipattern we should avoid: sandboxing antipattern rule"
+                a = "Agreed: sandboxing antipattern rule recorded on Dec 12."
+            else:
+                u = "dec 12 codex chatter %d " % turn + ("status " * 300)
+                a = "dec 12 codex reply %d " % turn + ("notes " * 300)
+            cx_rows.append(cx_msg("user", u, ts="2026-12-12T18:%02d:00.000Z" % turn))
+            cx_rows.append(cx_msg("assistant", a, ts="2026-12-12T18:%02d:30.000Z" % turn))
+        cx_rows.append(cx_msg("user", "dec 13 codex check", ts="2026-12-13T14:00:00.000Z"))
+        cx_rows.append(cx_msg("assistant", "ok", ts="2026-12-13T14:00:05.000Z"))
+        cx_path = home / ".codex/sessions/2026/12/11/rollout-2026-12-11T21-08-35-main-cx.jsonl"
+        cx_path.parent.mkdir(parents=True)
+        cx_path.write_text(jl(*cx_rows))
+
+        t3_threads = [{"id": "T-MAIN", "title": "Main", "antigravity": "main-dec", "codex": "main-cx",
+                       "messages": [
+                           ("2026-12-07T10:03:00.000Z",
+                            "decision inbox and chromium policy: enforce managed chromium policy and decision inbox", "user"),
+                           ("2026-12-12T18:03:00.000Z",
+                            "sandboxing in general is an antipattern we should avoid: sandboxing antipattern rule", "user"),
+                       ]}]
         for i in range(15):
             cp = home / (".claude/projects/-w/comp-%d.jsonl" % i)
             cp.parent.mkdir(parents=True, exist_ok=True)
-            msg = "decision inbox worker %d: decision inbox update for main branch decision inbox" % i
+            msg = "decision inbox worker %d: decision inbox update for main branch decision inbox and sandboxing antipattern" % i
             if i < 10:
                 # Realistic active ownerturn Claude session (~6 KB): matches "ownerturn decision inbox", beating an unsplit
                 # 35 KB Main day file in BM25 while losing to Main's focused ~4 KB chunk.
@@ -1304,6 +1385,12 @@ class EndToEndSearchJourneyTest(unittest.TestCase):
             hits2 = [r[0] for r in db.execute(
                 "SELECT filepath FROM docs WHERE docs MATCH 'zebra' ORDER BY bm25(docs, 1.5, 4.0, 1.0) LIMIT 5").fetchall()]
             self.assertIn("cursor-sessions/2026-12-22/agent-cur99.md", hits2)
+            # Example 3 (AGENT-644): ownerturn search finds Main's Dec 12 Codex chunk at #1 ahead of 10 ownerturn Claude competitors
+            hits3 = [r[0] for r in db.execute(
+                "SELECT filepath FROM docs WHERE docs MATCH 'ownerturn sandboxing antipattern' ORDER BY bm25(docs, 1.5, 4.0, 1.0) LIMIT 5").fetchall()]
+            self.assertEqual(len(hits3), 5, hits3)
+            self.assertTrue(hits3[0].startswith("codex-sessions/2026-12-12/main-cx-p"), hits3)
+            self.assertTrue(all(h.startswith("claude-sessions/2026-12-10/comp-") for h in hits3[1:]), hits3)
             db.close()
             # Work profile contract check (runs in CI even without qmd binary): every -c collection named in rendered work SKILL.md exists in work index.yml
             whome = root / "work-home-check"
@@ -1334,6 +1421,12 @@ class EndToEndSearchJourneyTest(unittest.TestCase):
                                 env=qenv, capture_output=True, text=True, check=True)
             files2 = [x.get("file") for x in json.loads(s2.stdout)]
             self.assertIn("qmd://cursor-sessions/2026-12-22/agent-cur99.md", files2)
+            s3 = subprocess.run([qmd, "search", "ownerturn sandboxing antipattern", *owner_c_flags, "-n", "5", "--format", "json"],
+                                env=qenv, capture_output=True, text=True, check=True)
+            files3 = [x.get("file") for x in json.loads(s3.stdout)]
+            self.assertEqual(len(files3), 5, files3)
+            self.assertTrue((files3[0] or "").startswith("qmd://codex-sessions/2026-12-12/main-cx-p"), files3)
+            self.assertTrue(all((f or "").startswith("qmd://claude-sessions/2026-12-10/comp-") for f in files3[1:]), files3)
 
             # Work profile: rendered work skill's commands succeed against rendered work index.yml
             whome = root / "work-home"
