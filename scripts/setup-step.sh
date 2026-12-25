@@ -67,20 +67,18 @@ run_recorded() {
   exec 3<>"$tmp/out" 4<"$tmp/out" 5>"$tmp/out" 3>&-
   exec 3<>"$tmp/err" 6<"$tmp/err" 7>"$tmp/err" 3>&-
   rm -f "$tmp/out" "$tmp/err"
-  tee -a "$tmp/log" <&4 4<&- 5>&- 6<&- 7>&- &
-  p1=$!
-  tee -a "$tmp/log" <&6 >&2 6<&- 4<&- 5>&- 7>&- &
-  p2=$!
+  { tee -a "$tmp/log" <&4 4<&-; [ ! -d "$tmp" ] || : > "$tmp/d1"; } 5>&- 6<&- 7>&- &
+  { tee -a "$tmp/log" <&6 >&2 6<&-; [ ! -d "$tmp" ] || : > "$tmp/d2"; } 4<&- 5>&- 7>&- &
   exec 4<&- 6<&-
   if [ -t 1 ] && [ -t 2 ]; then exec 7>&5; fi # one pipe on a terminal so stdout and stderr keep their order
   { "$@" >&5 2>&7 5>&- 7>&-; } 2>/dev/null || status=$? # the outer 2> hides bash's own "Terminated" line
   exec 5>&- 7>&-
   # Up to 5 seconds for the last lines: a service the step started may keep the pipe open for good.
-  { s=""; trap '[ -z "$s" ] || kill "$s" 2>/dev/null; exit 0' TERM; sleep 5 & s=$!; wait "$s"; kill "$p1" "$p2" 2>/dev/null; } >/dev/null 2>&1 &
-  watchdog=$!
-  { wait "$p1" "$p2"; } 2>/dev/null || true
-  kill "$watchdog" 2>/dev/null || true
-  { wait "$watchdog"; } 2>/dev/null || true
+  tries=0
+  until { [ -e "$tmp/d1" ] && [ -e "$tmp/d2" ]; } || [ "$tries" -ge 50 ]; do
+    tries=$((tries + 1))
+    sleep 0.1
+  done
   if [ "$status" -ne 0 ] || [ "$only_failures" = no ]; then record "$name" "$status" "$tmp/log"; fi
 }
 

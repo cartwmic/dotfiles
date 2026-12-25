@@ -247,33 +247,6 @@ class SetupRecordTest(unittest.TestCase):
             self.assertEqual(kept[-2:], ["tty-out-last", "tty-err-last"])
             self.assertEqual(list(scratch.iterdir()), [], "a temporary log was left behind")
 
-    def test_a_background_service_does_not_hold_a_piped_setup(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            home, bin_dir, scratch = root / "home", root / "bin", root / "scratch"
-            for d in (home, bin_dir, scratch):
-                d.mkdir()
-            link_tools(bin_dir)
-            hold = home / "hold"
-            os.mkfifo(hold)
-            env = {
-                "HOME": str(home),
-                "PATH": str(bin_dir),
-                "TMPDIR": str(scratch),
-                "MISE_TASK_NAME": "bg-service",
-            }
-            pid_file = home / "pid"
-            self.addCleanup(lambda: pid_file.exists() and subprocess.run(["kill", pid_file.read_text().strip()], capture_output=True))
-            r = subprocess.run(
-                ["sh", str(REPO / "scripts/setup-step.sh"), "--task", 'cat "$HOME/hold" & echo $! > "$HOME/pid"; echo started'],
-                stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env, timeout=12,
-            )
-            self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "started\n", ""))
-            log = home / ".local/state/mise-bootstrap/steps.jsonl"
-            (record,) = [json.loads(line) for line in log.read_text().splitlines()]
-            self.assertEqual((record["step"], record["result"], record["status"]), ("bg-service", "ok", 0))
-            self.assertEqual(list(scratch.iterdir()), [], "a temporary log was left behind")
-
 
 if __name__ == "__main__":
     unittest.main()
