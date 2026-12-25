@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """plane-item: put a request on the board of the personal Plane (https://plane.internal.cartwmic.com), and read, comment on and finish it.
 
-usage: plane-item add PROJECT --title TITLE (--words WORDS | --words -) --said WHERE --finished-when WHEN --who WHO [--parent PROJECT-SEQ] [--state STATE] [--priority PRIORITY]
+usage: plane-item add PROJECT --title TITLE (--words WORDS | --words -) --said REF [--said REF ...] --finished-when WHEN --who WHO [--parent PROJECT-SEQ] [--state STATE] [--priority PRIORITY]
        plane-item transition PROJECT-SEQ --state STATE [--group GROUP] [--owner-has TEXT] [--signed-off WORDS]
        plane-item exists PROJECT-SEQ
        plane-item show PROJECT-SEQ [--no-comments]
@@ -12,15 +12,15 @@ name of one of that project's states ("In Progress", "Done"; the match ignores c
 succeeds. `--group` (started, unstarted, completed, cancelled, ...) is the fallback when no state has that exact name: the project's first state in that group
 (`unstarted` falls back to `backlog`), so a project that calls its states something else still moves.
 
-`add` makes an item for something the owner asked for. Its text starts with the owner's own words (`--words -` reads them from stdin), then where they said them, when it is finished and who
-does it. `--parent` is the goal it belongs to, an item of the same project. It prints the new item's key.
+`add` makes an item for something the owner asked for. Its text starts with the owner's own words (`--words -` reads them from stdin), then where they said them (`--said`, repeatable: one or more `t3:<thread_id>/<message_id>` pointers, or `off-t3: <where>` for an ask outside T3), when it is finished and who
+does it. `--parent` is the goal it belongs to, an item of the same project. It prints the new item's key. Follow-up owner messages attach to an existing item with `plane-item comment PROJ-N --text "Said: t3:<thread_id>/<message_id>"`.
 
 A merge finishes nothing: `land` comments on the item and leaves it In Progress. An item is done when the owner has what they asked for. So a move to a state of the group `completed` is refused
 (exit 1) while a part of it, at any depth, is not completed or cancelled; without `--owner-has`, one text on what the owner now has, checked against their words, which becomes a comment; and while an approved or merged
 request of the item has no final report (`change closeout`). An approved request that was replaced later is closed by a closeout that says so. A counted failure (a comment `Counted by:`) is also
 refused until the newest page "Failures that repeat" has seen it fall since its case (mistakes-report/README.md). The owner alone can finish one without that: `--signed-off` takes their words and the id of their message, which become a line of the comment. Cancelled needs none of this.
 
-`show` prints one JSON object, `{"key", "title", "text", "state", "group", "parent", "children", "comments": [{"id", "created_at", "text"}]}`, the item's own text with its "Finished when", the parent (or null) and each child as `{"key", "title", "state", "group"}`, comments oldest first and read page by page (`--no-comments` skips them;
+`show` prints one JSON object, `{"key", "title", "text", "description", "state", "group", "parent", "children", "messages": [{"thread_id", "message_id"}], "off_t3", "comments": [{"id", "created_at", "text"}]}`, the item's own text (`text` / `description`, with its "Finished when"), the parent (or null) and each child as `{"key", "title", "state", "group"}`, `messages` as the ordered unique `t3:<thread_id>/<message_id>` pointers from `Said:` lines in the description and comments, `off_t3` true when `messages` is empty and a `Said:` line starts with `off-t3:`, comments oldest first and read page by page (`--no-comments` skips them;
 `text` is Plane's comment HTML with tags removed). Exit 0 read it, 3 the project or the item is not there, 1 Plane could not be read. `comment` adds one comment (HTML-escaped
 paragraphs, `http(s)://` links made clickable); `--text -` reads stdin and `--text-file` a file, so text that starts with `-` or is long never meets argv.
 
@@ -60,8 +60,56 @@ DEFAULT_OP_HELPER = "~/.local/user_scripts/op_read_cached.sh"
 OP_KEY_REF = "op://developer/Plane API token/credential"
 PROJECT = r"[A-Za-z][A-Za-z0-9]*"
 ITEM = re.compile("(%s)-([0-9]+)" % PROJECT)
+MESSAGE_PTR = re.compile(r"(?<![A-Za-z0-9._:/-])t3:([A-Za-z0-9._:-]{1,200})/([A-Za-z0-9._:%-]+)")
+SAID_LINE = re.compile(r"(?im)^said:[ \t]*(.*)$")
+OFF_T3 = re.compile(r"^off-t3:\s*(\S.*)$", re.I | re.S)
 TIMEOUT_SECONDS = 30
 PAGE_SIZE = 100
+
+
+def parse_message_pointers(text):
+    """Unique (thread_id, message_id) pairs in order from `t3:<thread_id>/<message_id>` tokens in `text`."""
+    out, seen = [], set()
+    for match in MESSAGE_PTR.finditer(str(text or "")):
+        thread_id = match.group(1)
+        message_id = match.group(2).rstrip(".,;:")
+        if not message_id:
+            continue
+        pair = (thread_id, message_id)
+        if pair not in seen:
+            seen.add(pair)
+            out.append(pair)
+    return out
+
+
+def normalize_said(values):
+    """Validate and join repeatable `--said` values onto one line. Requires at least one `t3:<thread_id>/<message_id>` pointer, or `off-t3: <where>`."""
+    parts = [" ".join(v.split()) for v in (values if isinstance(values, (list, tuple)) else [values]) if isinstance(v, str) and v.strip()]
+    if not parts:
+        raise Usage("--said must name at least one T3 message pointer as t3:<thread_id>/<message_id>, or 'off-t3: <where>' for an ask outside T3")
+    joined = ", ".join(parts)
+    if parse_message_pointers(joined):
+        return joined
+    if len(parts) == 1 and OFF_T3.match(parts[0]):
+        return parts[0]
+    raise Usage("--said must include at least one T3 message pointer as t3:<thread_id>/<message_id> (repeatable), or start with 'off-t3: <where>' for an ask outside T3")
+
+
+def extract_said_messages(description, comments=()):
+    """Extract ordered unique message pointers and `off_t3` flag from `Said:` lines in `description` and `comments`."""
+    pointers, seen, has_off_t3 = [], set(), False
+    sources = [str(description or "")] + [str(c.get("text") if isinstance(c, dict) else c or "") for c in comments]
+    for src in sources:
+        for match in SAID_LINE.finditer(src):
+            val = match.group(1).strip()
+            found = parse_message_pointers(val)
+            for pair in found:
+                if pair not in seen:
+                    seen.add(pair)
+                    pointers.append({"thread_id": pair[0], "message_id": pair[1]})
+            if not found and OFF_T3.match(val):
+                has_off_t3 = True
+    return pointers, (has_off_t3 and not pointers)
 
 
 class Failure(Exception):
@@ -383,11 +431,15 @@ def comment_to_html(text):
 
 
 def show(plane, item_ref, with_comments=True):
-    """The item's title, text, state and group, its parent and children and (oldest first) its comments, as the JSON object `show` prints."""
+    """The item's title, text/description, state, group, parent, children, extracted message pointers, off_t3 flag and (oldest first) its comments, as the JSON object `show` prints."""
     project_id = plane.project(ITEM.fullmatch(item_ref).group(1))
     item, state, parent, children, _ = family(plane, project_id, item_ref, plane.states(project_id))
+    description = plain_text(item.get("description_html"))
     comments = [{"id": str(c.get("id")), "created_at": str(c.get("created_at") or ""), "text": plain_text(c.get("comment_html"))} for c in plane.comments(project_id, item["id"])] if with_comments else []
-    return {"key": item_ref, "title": item.get("name"), "text": plain_text(item.get("description_html")), "state": state.get("name"), "group": state.get("group"), "parent": parent, "children": children, "comments": comments}
+    messages, off_t3 = extract_said_messages(description, comments)
+    return {"key": item_ref, "title": str(item.get("name") or ""), "text": description, "description": description,
+            "state": state.get("name"), "group": state.get("group"), "parent": parent, "children": children,
+            "messages": messages, "off_t3": off_t3, "comments": comments}
 
 
 def comment(plane, item_ref, text):
@@ -427,7 +479,7 @@ def parser():
     p.add_argument("item", metavar="project", help="the project's identifier, for example WORK")
     p.add_argument("--title", required=True, help="one line that says what the owner will have")
     p.add_argument("--words", required=True, help="the owner's own words, copied, or - to read them from stdin")
-    p.add_argument("--said", required=True, help="where and when they said them")
+    p.add_argument("--said", required=True, action="append", help="T3 message pointer t3:<thread_id>/<message_id> (repeatable), or 'off-t3: <where>' for an ask outside T3")
     p.add_argument("--finished-when", required=True, help="what the owner has when this is finished")
     p.add_argument("--who", required=True, help="who does it")
     p.add_argument("--parent", help="the goal it belongs to, an item of the same project")
@@ -460,6 +512,7 @@ def main(argv=None):
             if not re.fullmatch(PROJECT, args.item):
                 raise Usage("project must be an identifier such as WORK, not %r" % args.item)
             args.words = sys.stdin.read() if args.words == "-" else args.words
+            args.said = normalize_said(args.said)
             if not all(text.strip() for text in (args.title, args.words, args.said, args.finished_when, args.who)):
                 raise Usage("the title, the words, where they were said, when it is finished and who does it must all say something")
         elif not ITEM.fullmatch(args.item):

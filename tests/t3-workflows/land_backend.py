@@ -135,6 +135,8 @@ def dispatch(prog_name, args, cwd, stdin_text, client_pid=None, server_ppid=None
             if args[:2] == ["repo", "view"]:
                 out_buf.write("cartwmic/dotfiles\n")
                 raise _Done(0)
+            if prog_name == "plane-item" and args[:1] == ["show"]:
+                emit({"key": args[1], "title": args[1], "messages": [], "off_t3": True, "comments": []})
             data = json.loads((cwd / "snapshot").read_text())
             if prog_name == "gh":
                 # "failRead" is the one GitHub call that fails, counted from the start.

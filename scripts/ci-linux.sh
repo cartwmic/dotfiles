@@ -632,7 +632,7 @@ python3 scripts/ci-par.py \
   tests/t3-text-gate \
   tests/repo-settings-check \
   tests/decisions-scan \
-  tests/plan-record \
+  tests/words-check \
   tests/recap-proof \
   tests/role-cost \
   tests/agent-cases \

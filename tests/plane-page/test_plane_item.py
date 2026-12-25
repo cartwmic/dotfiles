@@ -311,7 +311,7 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual(r.returncode, 1, "without --group an unknown name still fails")
 
     def add(self, *more, project="WORK"):
-        return self.run_script("add", project, "--title", "Refunds by text", "--words", "let me text <you> for a refund", "--said", "in the chat, 24 December",
+        return self.run_script("add", project, "--title", "Refunds by text", "--words", "let me text <you> for a refund", "--said", "t3:thread-1/msg-1",
                                "--finished-when", "a text gets the money back", "--who", "the refund lead", *more)
 
     def test_add_puts_a_request_on_the_board_that_starts_with_the_owners_words_under_its_goal(self):
@@ -319,16 +319,47 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual((r.returncode, r.stdout), (0, "WORK-6 added\n"), r.stdout + r.stderr)
         new = self.state["items"][-1]
         self.assertEqual((new["name"], new["parent"], new["state"], new["priority"]), ("Refunds by text", "item-2", "s-prog", "high"))
-        self.assertEqual(new["description_html"], "<p>let me text &lt;you&gt; for a refund</p><p>Said: in the chat, 24 December</p>"
+        self.assertEqual(new["description_html"], "<p>let me text &lt;you&gt; for a refund</p><p>Said: t3:thread-1/msg-1</p>"
                                                   "<p>Finished when: a text gets the money back</p><p>Who does it: the refund lead</p>")
         self.assertEqual((self.rows()[-1]["item"], self.rows()[-1]["outcome"]), ("WORK-6", "added"))
         self.assertNotIn("refund", self.log.read_text(), "the log never holds an item's text")
+        self.assertEqual(self.run_script("comment", "WORK-6", "--text", "Said: t3:thread-1/msg-2, t3:thread-1/msg-1").returncode, 0)
         child = json.loads(self.run_script("show", "WORK-6").stdout)
-        self.assertEqual((child["title"], child["text"]), ("Refunds by text", "let me text <you> for a refund\nSaid: in the chat, 24 December\n"
+        self.assertEqual((child["title"], child["text"]), ("Refunds by text", "let me text <you> for a refund\nSaid: t3:thread-1/msg-1\n"
                                                            "Finished when: a text gets the money back\nWho does it: the refund lead"), "a reader sees what the item covers")
         self.assertEqual(child["parent"], {"key": "WORK-2", "title": "secret item title 2", "state": "Todo", "group": "unstarted"})
+        self.assertEqual(child["messages"], [{"thread_id": "thread-1", "message_id": "msg-1"}, {"thread_id": "thread-1", "message_id": "msg-2"}])
+        self.assertFalse(child["off_t3"])
+        self.assertIn("let me text <you> for a refund", child["description"])
         goal = json.loads(self.run_script("show", "WORK-2").stdout)
-        self.assertEqual((goal["parent"], goal["children"]), (None, [{"key": "WORK-6", "title": "Refunds by text", "state": "In Progress", "group": "started"}]))
+        self.assertEqual((goal["parent"], goal["children"], goal["messages"], goal["off_t3"]), (None, [{"key": "WORK-6", "title": "Refunds by text", "state": "In Progress", "group": "started"}], [], False))
+
+    def test_add_said_requires_t3_pointer_or_off_t3_and_supports_repeatable_flags(self):
+        r = self.run_script("add", "WORK", "--title", "Two pointers", "--words", "do both", "--said", "Main: t3:t-1/m-1.", "--said", "t3:t-2/m-2",
+                            "--finished-when", "both work", "--who", "lead")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        shown = json.loads(self.run_script("show", "WORK-6").stdout)
+        self.assertEqual(shown["messages"], [{"thread_id": "t-1", "message_id": "m-1"}, {"thread_id": "t-2", "message_id": "m-2"}])
+        self.assertFalse(shown["off_t3"])
+
+        off = self.run_script("add", "WORK", "--title", "External", "--words", "fix bug", "--said", "off-t3: GitHub issue #12",
+                              "--finished-when", "bug fixed", "--who", "lead")
+        self.assertEqual(off.returncode, 0, off.stderr)
+        shown_off = json.loads(self.run_script("show", "WORK-7").stdout)
+        self.assertEqual((shown_off["messages"], shown_off["off_t3"]), ([], True))
+
+        # A multiline pasted --said value keeps every pointer on the Said: line instead of dropping line 2+.
+        multiline = self.run_script("add", "WORK", "--title", "Multiline", "--words", "do both", "--said", "t3:t-1/m-1\nt3:t-2/m-2",
+                                    "--finished-when", "both work", "--who", "lead")
+        self.assertEqual(multiline.returncode, 0, multiline.stderr)
+        shown_multi = json.loads(self.run_script("show", "WORK-8").stdout)
+        self.assertEqual(shown_multi["messages"], [{"thread_id": "t-1", "message_id": "m-1"}, {"thread_id": "t-2", "message_id": "m-2"}])
+
+        bad = self.run_script("add", "WORK", "--title", "Bad said", "--words", "do thing", "--said", "in the chat, 24 December",
+                              "--finished-when", "done", "--who", "lead")
+        self.assertEqual(bad.returncode, 2)
+        self.assertIn("t3:<thread_id>/<message_id>", bad.stderr)
+        self.assertIn("off-t3:", bad.stderr)
 
     def test_add_without_options_sends_only_the_title_and_the_text_and_a_bad_request_writes_nothing(self):
         self.assertEqual(self.add().returncode, 0)
