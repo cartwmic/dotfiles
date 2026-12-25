@@ -381,10 +381,10 @@ const told = 'Failures that repeat: “A” (WORK-1) fell. Next to repair: “B�
 same([r.outcome, r.messages, r.calls.length, r.summary.startsWith(told), r.summary.includes(URL_LINE)], ['flagged', 1, 4, true, true], 'what to do with the failures is told, and no other model runs');
 if (!sends().at(-1).stdin.startsWith(told)) fail(`the Coordinator reads it first: ${sends().at(-1).stdin}`);
 same(r.rows.map((x) => [x.outcome, x.detail])[0], ['precheck-quiet', URL_LINE], 'the row with the page address stays');
-same(fs.readFileSync(casesRan, 'utf8'), 'run\nrun\n', 'each Monday starts the cases that have no answer yet');
+same(fs.readFileSync(casesRan, 'utf8'), 'run --all-models\nrun --all-models\n', 'each Monday starts the cases that have no answer yet');
 day(2);
 r = await report();
-same([r.outcome, fs.readFileSync(casesRan, 'utf8')], ['flagged', 'run\nrun\n'], 'on another day the page comes and starts no case');
+same([r.outcome, fs.readFileSync(casesRan, 'utf8')], ['flagged', 'run --all-models\nrun --all-models\n'], 'on another day the page comes and starts no case');
 day(1);
 const goodCases = process.env.STEWARD_AGENT_CASES_BIN;
 process.env.STEWARD_AGENT_CASES_BIN = fakeBin('agent-cases-broken', 'echo "Not tried: lead" >&2; exit 1');
@@ -393,7 +393,7 @@ same([r.outcome, r.summary.startsWith(told) && r.summary.includes("\nSome agents
 process.env.STEWARD_AGENT_CASES_BIN = goodCases;
 fs.writeFileSync(path.join(tmpState, 'agent-ops', 'agent-cases-off'), '');
 r = await report();
-same([r.outcome, r.summary, r.messages, fs.readFileSync(casesRan, 'utf8')], ['precheck-quiet', URL_LINE, 0, 'run\nrun\n'], 'switched off: the page alone');
+same([r.outcome, r.summary, r.messages, fs.readFileSync(casesRan, 'utf8')], ['precheck-quiet', URL_LINE, 0, 'run --all-models\nrun --all-models\n'], 'switched off: the page alone');
 fs.rmSync(path.join(tmpState, 'agent-ops', 'agent-cases-off'));
 process.env.STEWARD_MISTAKES_REPORT_BIN = plainBin;
 script.fails = (name) => (name === 'read-spotify-steward' ? 'it is off' : null);

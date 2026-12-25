@@ -648,7 +648,7 @@ interface PrecheckResult {
 // -> a sentence when they could not start; the page is made all the same.
 async function startAgentCases(): Promise<string> {
   const bin = process.env.STEWARD_AGENT_CASES_BIN || path.join(os.homedir(), ".local/bin/agent-cases");
-  const r = await runCommandResult(bin, ["run"], { timeout: 5 * 60_000, cwd: path.join(os.homedir(), ".local/share/chezmoi"), env: { ...process.env, PATH: checkPath() } });
+  const r = await runCommandResult(bin, ["run", "--all-models"], { timeout: 5 * 60_000, cwd: path.join(os.homedir(), ".local/share/chezmoi"), env: { ...process.env, PATH: checkPath() } });
   return r.code === 0 ? "" : `Some agents' cases were not tried: ${lastLineOf(r.stderr) || `agent-cases exited ${r.code}`}`;
 }
 
