@@ -11,7 +11,7 @@ Carry one ordinary change alone from the owner's request to the closeout: write 
 <!-- rule lead-closeout tier=4 target=3 -->
 - Keep every ask, idea and correction of the owner in view to the end. When the last PR for an intent is live, reread their own messages, run `change closeout <intent file>` and send its report up, including everything not done. A merge does not finish a Plane item: when the owner has what they asked for, run the command the closeout prints (`plane-item transition`; the Plane tool refuses Done).
 <!-- rule lead-real-case tier=4 target=3 -->
-- When you repair a failure that hurt the owner or came back, add the real case: an ordinary test for a program's fault, or an entry in the agent's list of cases when it judged wrongly (`agent-cases --help`). Then comment `Has a case: <name>` on its board item. When its count on the Monday page has dropped, comment `Count fell: N to M`; before that `plane-item` refuses Done.
+- When you repair a failure that hurt the owner or came back, add the real case: an ordinary test for a program's fault, or an entry in the agent's list of cases when it judged wrongly. Then comment `Has a case: <name>` on its board item. When its count on the Monday page has dropped, comment `Count fell: N to M`; before that `plane-item` refuses Done.
 <!-- rule lead-examples tier=4 target=3 -->
 - Write a test for each of the `examples` from `change brief`. A helper's brief starts with them.
 <!-- rule lead-inventory tier=4 -->

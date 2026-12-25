@@ -20,10 +20,12 @@ NEEDED = 10                   # changes in a row that only added tests, before t
 SAME = 5                      # changes to agents in a row that made no difference, before the owner is asked
 LISTED = 1000                 # merged PRs that are asked of GitHub, newest first
 CALL_SECONDS = 60             # one call of plane-item or gh
+BOARD_SECONDS = 300           # after this no further item is read: the whole report has 15 minutes
 BUSY_SECONDS, PAUSES = 61, 5  # Plane answers 60 requests a minute and reading one item takes several: wait a minute when it says so, this many times in one run
 CASES = (pw.CLOCK, "the agents' case log", "how agents did on their cases")
 
 COUNTED = re.compile(r"Counted by: (?:(guard|agent-check) (\S+?)|(seen))(\. Harm: high)?\.?")
+FELL = re.compile(r"Count fell: \d+ to (\d+)\b.*")
 HAS_CASE = re.compile(r"Has a case: \S.*")
 SEEN = re.compile(r"Seen again(?: \((\d{1,4})\))?:")
 DONE = "What the owner now has, checked against their words:"      # plane-item writes this comment when it finishes an item; `show` gives no other date for that
@@ -50,9 +52,9 @@ def call(cmd):
         raise Unread("%s printed no JSON" % cmd[0]) from None
 
 
-def read_board(key, ask=call, pause=time.sleep):
-    """-> [(child, its comments, or None when they could not be read)] without the cancelled ones, open ones first, and what went wrong. Raises Unread when the parent cannot be read."""
-    pauses, hung, faults = PAUSES, False, []
+def read_board(key, ask=call, pause=time.sleep, clock=time.monotonic):
+    """-> [(child, its comments, or None when they could not be read)] without the cancelled ones, open ones first, then the newest finished ones, and what went wrong. Raises Unread when the parent cannot be read."""
+    pauses, hung, faults, stop = PAUSES, False, [], clock() + BOARD_SECONDS
 
     def show(*args):
         nonlocal pauses
@@ -71,8 +73,12 @@ def read_board(key, ask=call, pause=time.sleep):
     except (TypeError, KeyError) as e:
         raise Unread("plane-item printed something else than an item") from e
     out = []
-    for child in sorted(children, key=lambda c: c["group"] == "completed"):
+    number = lambda c: int(c["key"].rsplit("-", 1)[1])  # noqa: E731
+    for child in sorted(children, key=lambda c: (1, -number(c)) if c["group"] == "completed" else (0, number(c))):
         comments = None
+        if not hung and clock() > stop:
+            faults.append("the board took longer than %d seconds" % BOARD_SECONDS)
+            hung = True
         if not hung:                        # after one that hung, the others would only take the time the page needs
             try:
                 comments = show(child["key"])["comments"]
@@ -99,12 +105,12 @@ def read_cases(where, now, lines=pw.file_lines):
 
 # ---------- the board (pure) ----------
 
-Failure = namedtuple("Failure", "title group how harm seen case done bad")
-# how: (kind, rule), or None. seen: the times of `Seen again:`, a time stands as often as its comment says. case: when the first case was named. done: when it was last finished. bad: lines and comments that could not be read; None: the item itself
+Failure = namedtuple("Failure", "title group how harm seen case done low bad")
+# how: (kind, rule), or None. seen: the times of `Seen again:`, a time stands as often as its comment says. case: when the first case was named. done: when it was last finished. low: the lower count that its repair reached. bad: lines and comments that could not be read; None: the item itself
 
 
 def pick_failure(child, comments):
-    how, harm, seen, cases, done, bad, rows = None, False, [], [], None, 0, []
+    how, harm, seen, cases, done, low, bad, rows = None, False, [], [], None, 0, 0, []
     for c in comments or ():
         try:
             rows.append((pw.when(c["created_at"]), c["text"].strip()))
@@ -120,13 +126,9 @@ def pick_failure(child, comments):
                 how, harm = (m[1] or m[3], m[2] or ""), bool(m[4])
             bad += line.startswith("Counted by:") and not m
             cases += [t] if HAS_CASE.fullmatch(line) else []
-    return Failure(str(child["title"]), child["group"], how, harm, seen, min(cases, default=None), done, None if comments is None else bad)
-
-
-def weeks_after(t, now):
-    """The time from the end of the week that holds t up to now, or None when that week is this one."""
-    n = (now - t) // pw.WEEK
-    return (now - n * pw.WEEK, now + timedelta(seconds=1)) if n > 0 else None
+            m = FELL.fullmatch(line)
+            low = int(m[1]) if m else low
+    return Failure(str(child["title"]), child["group"], how, harm, seen, min(cases, default=None), done, low, None if comments is None else bad)
 
 
 def tally(f, logs, rails, name, w):
@@ -149,24 +151,25 @@ def tally(f, logs, rails, name, w):
 def board(items, logs, wins, now):
     """items: as read_board() gives them."""
     failures = [pick_failure(*item) for item in items]
-    spans = {f.case: weeks_after(f.case, now) for f in failures if f.case}
+    before = {f.case: (f.case - pw.WEEK, f.case) for f in failures if f.case and f.case < wins["this"][0]}
     since = {f.done: (max(f.done, wins["this"][0]), now + timedelta(seconds=1)) for f in failures if f.done and f.group == "completed"}
-    windows = {**wins, **{("case", t): w for t, w in spans.items() if w}, **{("done", t): w for t, w in since.items()}}
+    windows = {**wins, **{("case", t): w for t, w in before.items()}, **{("done", t): w for t, w in since.items()}}
     kinds = {id(logs["guard"]): "guard", id(logs["models"]): "agent-check"}
     rails = {(kinds[id(r["logs"][0])], r["name"]): r["caught"] for r in pw.guardrails(logs, windows)[0] if id(r["logs"][0]) in kinds}
     rows = [(f, {week: tally(f, logs, rails, week, w) for week, w in wins.items()}) for f in failures]
     count = lambda cells, week="this": cells[week]["value"] or 0  # noqa: E731
     back = [(f, tally(f, logs, rails, ("done", f.done), since[f.done])) for f in failures if f.done in since]
-    back = [(f, c) for f, c in back if c["value"]]
+    back = [(f, c) for f, c in back if (c["value"] or 0) > f.low]
     open_again = [f for f, _ in back]
     ranked = sorted((r for r in rows if r[0].group != "completed" or r[0] in open_again), key=lambda r: (not count(r[1]), not r[0].harm, bool(r[1]["this"]["gap"]), -count(r[1]), r[0].title))
     top = next((r for r in ranked if count(r[1])), None)
     stuck = top and 0 < count(top[1], "last") <= count(top[1])
     repaired = [f.title for f, _ in ranked if f.group == "started"]
-    cased = [(f, tally(f, logs, rails, ("case", f.case), spans[f.case])) for f in failures if f.case and spans[f.case]]
+    cased = [(f, cells["this"], tally(f, logs, rails, ("case", f.case), before[f.case])) for f, cells in rows if f.case in before]
     return {"ranked": ranked, "back": back, "undated": [f.title for f, c in rows if f.group == "completed" and not f.done and count(c)], "stuck": top if stuck else None,
             "repaired": repaired, "next": top[0].title if top and not repaired else None,
-            "returned": [f.title for f, c in cased if c["value"]], "unknown": [f.title for f, c in cased if c["gap"]] + [f.title for f in failures if f.bad is None], "bad": sum(f.bad or 0 for f in failures)}
+            "returned": [f.title for f, c, was in cased if not was["gap"] and (c["value"] or 0) >= max(1, was["value"])],
+            "unknown": [f.title for f, c, was in cased if c["gap"] or was["gap"] and c["value"]] + [f.title for f in failures if f.bad is None], "bad": sum(f.bad or 0 for f in failures)}
 
 
 # ---------- the agents (pure) ----------

@@ -170,21 +170,28 @@ class NotMovedTest(unittest.TestCase):
 
 
 class CaseCameBackTest(unittest.TestCase):
-    def returned(self, case_day, *days):
-        b = board([item("It lost a file", (90, "Counted by: guard r"), (case_day, "Has a case: lost-file"))], guard=refusals("r", *days))
+    def returned(self, case_day, *days, more=()):
+        b = board([item("It lost a file", (90, "Counted by: guard r"), (case_day, "Has a case: lost-file"), *more)], guard=refusals("r", *days))
         return b["returned"], rarer.first_lines(b, NO_AGENTS)[-1:], page(b)
 
-    def test_a_failure_in_a_week_after_the_case_comes_back_to_the_owner(self):
-        titles, lines, text = self.returned(23, 60, 15)                                   # neither this week nor the one before
+    def test_as_often_as_before_the_case_comes_back_to_the_owner(self):
+        titles, lines, text = self.returned(23, 60, 24, 25, 1, 2)
         self.assertEqual((titles, lines), (["It lost a file"], ["Failures that have a case and came back: 1 (“It lost a file”). The owner decides whether this goes on."]))
         self.assertIn("Failures that have a case and came back: 1 (“It lost a file”). The owner decides whether this goes on.", text)
+        self.assertEqual(self.returned(40, 60, 1)[0], ["It lost a file"], "a rare one: it did not happen in the week before its case")
 
-    def test_the_week_of_the_case_itself_does_not_count(self):
-        titles, lines, text = self.returned(23, 60, 22)
+    def test_a_failure_that_got_rarer_but_still_happens_did_not_come_back(self):
+        titles, lines, text = self.returned(23, 60, 24, 25, 26, 1, 2)
         self.assertEqual((titles, lines), ([], []))
         self.assertIn("Failures that have a case and came back: 0.", text)
-        self.assertEqual(self.returned(3, 60, 1)[0], [])
-        self.assertEqual([rarer.weeks_after(NOW - timedelta(days=d), NOW) for d in (3, 23)], [None, (NOW - timedelta(days=21), NOW + timedelta(seconds=1))])
+
+    def test_the_first_week_after_the_case_does_not_count(self):
+        self.assertEqual(self.returned(3, 60, 4, 1, 2)[0], [])
+
+    def test_a_finished_one_came_back_when_it_happens_more_often_than_the_count_it_was_finished_with(self):
+        for n, came in ((3, []), (4, ["a"])):
+            b = board([item("a", (90, "Counted by: guard r"), (20, "Count fell: 40 to 3"), (19, "What the owner now has, checked against their words: x"), group="completed")], guard=refusals("r", *[1] * n))
+            self.assertEqual([f.title for f, _ in b["back"]], came)
 
     def test_an_unknown_count_is_not_a_zero(self):
         self.assertIn("Failures that have a case and came back: not measured. Not known for “It lost a file”.", self.returned(23)[2])
@@ -331,6 +338,11 @@ class ReadBoardTest(unittest.TestCase):
         self.assertEqual(asked, ["WORK-0", "WORK-3", "WORK-3", "WORK-4", "WORK-1"])
         self.assertEqual(self.read({"WORK-3": busy(99)})[3], rarer.PAUSES)
 
+    def test_a_slow_board_does_not_hold_the_page(self):
+        clock = iter([0, 10, rarer.BOARD_SECONDS + 1])
+        items, faults = rarer.read_board("WORK-0", lambda cmd: {"children": self.CHILDREN} if cmd[2] == "WORK-0" else {"comments": []}, None, lambda: next(clock))
+        self.assertEqual(([(c["key"], comments) for c, comments in items], len(faults)), ([("WORK-3", []), ("WORK-4", None), ("WORK-1", None)], 1))
+
     def test_nothing_more_is_asked_after_a_call_that_hung(self):
         hung = rarer.Unread("plane-item: TimeoutExpired")
         hung.__cause__ = subprocess.TimeoutExpired("plane-item", 60)
@@ -423,7 +435,7 @@ class CommandTest(unittest.TestCase):
         self.failure(3, "Fixed & gone", (40, "Counted by: seen<br>More words."), (1, "Seen again: secret words"))
         finish = [str(self.bin / "plane-item"), "transition", "WORK-3", "--state", "Done", "--owner-has", "a check"]
         self.assertIn("Has a case", subprocess.run(finish, env=self.env, capture_output=True, text=True, timeout=60).stderr)
-        self.server.comments["i3"].append({"id": "d", "created_at": self.ago(1), "comment_html": "<p>Has a case: x<br>Count fell: 4 to 1</p>"})
+        self.server.comments["i3"].append({"id": "d", "created_at": self.ago(1), "comment_html": "<p>Has a case: x<br>Count fell: 4 to 0</p>"})
         done = subprocess.run(finish, env=self.env, capture_output=True, text=True, timeout=60)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.server.comments["i3"].append({"id": "e", "created_at": datetime.now(timezone.utc).isoformat(), "comment_html": "<p>Seen again: secret words</p>"})
