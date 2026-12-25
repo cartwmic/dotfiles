@@ -42,7 +42,7 @@ The Monday job runs `agent-cases run` before it makes its page: every agent whos
 | `render` | Instead of `instructions`: a script of `repo` for node, run in an export at the wanted commit with the case as JSON on stdin. What it prints is the prompt. `given` is then whatever the script reads. |
 | `model` | A seat that `seat-models` knows (`lead`, `reviewers.opus`), or `{"instanceId", "model"}`. With a seat, a change of model runs the cases again by itself. |
 | `allModels` | Optional: other models, for `--all-models`. |
-| `tools` | `none`: one answer of `claude -p` without any tools, so nothing can be changed. Claude models only, at most 4 minutes. `read`: at most 20 minutes in a copy of `repo` that ends at `at`; `{{repo}}` is its folder. A Claude model has only the tools that read files; another model runs as a T3 agent in plan mode. |
+| `tools` | `none`: one answer of `claude -p` without any tools, so nothing can be changed. Claude models only, at most 4 minutes. `read`: at most 20 minutes in a copy of `repo` that ends at `at`; `{{repo}}` is its folder. A Claude model can read files and call `git diff`, `git show` and `git log`, and every other command is denied; another model runs as a T3 agent in plan mode. |
 | `at` | A full commit SHA. Needed with `read`: the commit before the repair, so that the agent cannot read the repair. |
 | `right` | One sentence that is true of a right answer. `agent-check claim-check` compares the answer with it. |
 
