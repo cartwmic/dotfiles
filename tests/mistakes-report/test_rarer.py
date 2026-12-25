@@ -211,6 +211,11 @@ class NotMovedTest(unittest.TestCase):
     def test_a_repair_that_takes_long_does_not_hide_it(self):
         self.assertTrue(self.lines(3, 2, "started")[0].endswith("2 times the week before, and its repair is not finished."))
 
+    def test_one_that_was_only_reopened_has_nobody_working_on_it(self):
+        back = item("mine", (60, "Counted by: guard r"), (40, "Given to: a"), (20, "What the owner now has, checked against their words: x"), group="started")
+        b = board([back], guard=refusals("r", 70, 1, 2, 8))
+        self.assertTrue(rarer.first_lines(b, NO_AGENTS)[0].endswith("and nobody is working on it."))
+
     def test_a_failure_that_is_new_this_week_is_not_called_unmoved(self):
         self.assertEqual(self.lines(3, 0), [])
 

@@ -317,7 +317,7 @@ def first_lines(b, a):
     if b and b["stuck"]:
         f, cells = b["stuck"]
         out.append("The %s has not moved for a week: “%s” happened %s this week and %s the week before, and %s." % (
-            "most frequent failure" if b["most"] else "failure at the top of the list", f.title, times(cells["this"]["value"]), times(cells["last"]["value"]), "its repair is not finished" if f.group == "started" else "nobody is working on it"))
+            "most frequent failure" if b["most"] else "failure at the top of the list", f.title, times(cells["this"]["value"]), times(cells["last"]["value"]), "its repair is not finished" if taken(f) else "nobody is working on it"))
     if a["same"]:
         out.append("The newest %d changes to agents made no difference to any case. %s" % (SAME, DECIDES))
     if b and b["returned"]:
