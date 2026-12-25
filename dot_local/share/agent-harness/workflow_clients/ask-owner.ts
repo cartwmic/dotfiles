@@ -543,6 +543,19 @@ export function loadGateMovers(file: string): Record<string, GateMoverRow> | nul
   }
 }
 
+/** The phone-notice command: PHONE_NOTICE_BIN (a test's stand-in), else ~/.local/bin/phone-notice. */
+export function phoneNoticeBin(): string {
+  const override = process.env.PHONE_NOTICE_BIN;
+  if (override) return override;
+  const home = process.env.HOME || os.homedir();
+  return path.join(home, ".local/bin/phone-notice");
+}
+
+/** True when an ask is owner-facing and should arm a phone notice; agent gates never arm one. */
+export function shouldArmPhoneNotice(kind: string | undefined, mover: string | null | undefined): boolean {
+  return kind === "decision" || mover !== "agent";
+}
+
 /**
  * The mover of one ask name: the single table key whose stem + suffix fully matches the name (`^(?:stem suffix)$`). Null when the table is missing, no key matches, or two do.
  * ask_ban.py and open-items apply the same rule; tests/t3-workflows/gate_mover_cases.json runs against all three. Pure.
@@ -626,6 +639,17 @@ export function makeAskOwner(T3: any, deps: { Effect: any; Schema: any; runComma
             ...retried,
             ...early,
           });
+          // Best-effort phone notice arming inside this journaled step (so replayed waiting runs never re-arm). Never blocks or pauses the ask.
+          if (shouldArmPhoneNotice(askBase.kind, found ? found.mover : null)) {
+            const pbin = phoneNoticeBin();
+            if (fs.existsSync(pbin)) {
+              const urgent = Boolean((askBase.data as Record<string, unknown> | undefined)?.urgent === true);
+              const armArgs = ["arm", ...(urgent ? ["--urgent"] : []), "--run", ctx.run];
+              yield* Effect.promise(() =>
+                runCommand(pbin, armArgs, { timeout: 10_000 }).catch(() => ({ code: null, stdout: "", stderr: "" })),
+              );
+            }
+          }
           return { notified, startedAtMs, reason, ...(found ? { mover: found.mover } : {}) };
         }),
       );
