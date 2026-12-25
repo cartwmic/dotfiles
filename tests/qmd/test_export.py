@@ -74,6 +74,7 @@ class Fx:
         self.antigravity = self.root / "antigravity"
         self.out = self.root / "corpus"
         self.t3db = self.root / "no-t3.sqlite"          # the T3 db the exporter reads; missing unless a test sets one
+        self.qmd_cfg = self.root / "no-qmd-cfg"         # missing index.yml by default unless a test sets one
         for d in (self.sessions, self.recaps, self.claude, self.codex, self.cursor, self.antigravity):
             d.mkdir()
 
@@ -117,7 +118,7 @@ class Fx:
         if "--antigravity-root" not in args:
             argv += ["--antigravity-root", str(self.antigravity)]
         argv += list(args)
-        env = dict(os.environ, QMD_EXPORT_T3_DB=str(self.t3db), QMD_CONFIG_DIR=str(self.root / "no-qmd-cfg"))
+        env = dict(os.environ, QMD_EXPORT_T3_DB=str(self.t3db), QMD_CONFIG_DIR=str(self.qmd_cfg))
         if real:
             p = subprocess.run([sys.executable, str(SCRIPT), *argv], capture_output=True, text=True, timeout=120, env=env)
         else:
@@ -1044,14 +1045,118 @@ class T3Test(Base):
         self.assertNotIn("t3_", self.claude_out())
         self.assertIn("## user 2026-10-20T10:00:00.050Z", self.claude_out())
 
-    def test_a_codex_thread_is_not_a_claude_session_and_is_not_exported_twice(self):
+    def test_a_codex_thread_carries_t3_context_in_codex_sessions_and_is_not_exported_twice(self):
         f = self.f
-        f.cx([cx_meta("cx1"), cx_msg("user", "plan the work")])
+        cfg = f.root / "personal-qmd"
+        cfg.mkdir()
+        (cfg / "index.yml").write_text("collections:\n  cursor-sessions:\n    path: /tmp/c\n  antigravity-sessions:\n    path: /tmp/a\n")
+        f.qmd_cfg = cfg
+        f.cx([cx_meta("cx1"), cx_msg("user", "plan the work", ts="2026-10-20T10:00:00.050Z")])
         self.use([{"id": "C1", "title": "Codex thread", "codex": "cx1", "messages": [(ts_at(0), "plan the work", "user")]}])
         f.run()
         self.assertEqual(f.files("codex-sessions"), ["codex-sessions/2026-10-20/cx1.md"])
-        self.assertNotIn("t3_", (f.out / "codex-sessions/2026-10-20/cx1.md").read_text())
+        out = (f.out / "codex-sessions/2026-10-20/cx1.md").read_text()
+        self.assertIn('t3_title: "Codex thread"\n', out)
+        self.assertIn("\n# Codex thread\n", out)
+        self.assertIn("## ownerturn 2026-10-20T10:00:00.050Z\n\nplan the work", out)
         self.assertEqual(f.files("claude-sessions"), [])
+
+    def test_t3_codex_splits_long_and_multi_day_threads_while_non_t3_stays_single_file(self):
+        f = self.f
+        rows = [
+            {"timestamp": "2026-12-12T05:08:35.000Z", "type": "session_meta",
+             "payload": {"id": "cx-main", "timestamp": "2026-12-12T05:08:35.000Z", "cwd": "/w"}},
+        ]
+        for turn in range(6):
+            if turn == 2:
+                u = "sandboxing in general is an antipattern we should avoid unless asked"
+                a = "Recorded sandboxing antipattern rule."
+            elif turn == 4:
+                u = "it is token usage we need to balance against, not running time"
+                a = "Will balance against token usage."
+            else:
+                u = "codex dec 12 routine %d " % turn + ("chatter " * 300)
+                a = "codex dec 12 reply %d " % turn + ("details " * 300)
+            rows.append(cx_msg("user", u, ts="2026-12-12T18:%02d:00.000Z" % turn))
+            rows.append(cx_msg("assistant", a, ts="2026-12-12T18:%02d:20.000Z" % turn))
+        rows.append(cx_msg("user", "dec 13 follow-up check", ts="2026-12-13T14:00:00.000Z"))
+        rows.append(cx_msg("assistant", "dec 13 ok", ts="2026-12-13T14:00:10.000Z"))
+        f.cx(rows, rel="2026/12/11/rollout-2026-12-11T21-08-35-cx-main.jsonl")
+
+        # 1. Without a T3 db (e.g. work computer): single unsplit file with no t3_ fields.
+        f.run()
+        self.assertEqual(f.files("codex-sessions"), ["codex-sessions/2026-12-12/cx-main.md"])
+        plain = (f.out / "codex-sessions/2026-12-12/cx-main.md").read_text()
+        self.assertNotIn("t3_", plain)
+        self.assertNotIn("ownerturn", plain)
+
+        # 2. With a T3 db and personal index.yml: re-renders automatically into UTC day + ~4 KB chunks, prunes old single file, marks owner/agent.
+        cfg = f.root / "personal-qmd"
+        cfg.mkdir()
+        (cfg / "index.yml").write_text("collections:\n  cursor-sessions:\n    path: /tmp/c\n  antigravity-sessions:\n    path: /tmp/a\n")
+        f.qmd_cfg = cfg
+        self.use([{"id": "T-MAIN", "title": "Main", "codex": "cx-main", "messages": [
+            ("2026-12-12T18:00:00.000Z", "codex dec 12 routine 0 " + ("chatter " * 300), "agent"),
+            ("2026-12-12T18:02:00.000Z", "sandboxing in general is an antipattern we should avoid unless asked", "user"),
+            ("2026-12-12T18:04:00.000Z", "it is token usage we need to balance against, not running time", "user"),
+            ("2026-12-13T14:00:00.000Z", "dec 13 follow-up check", "agent"),
+        ]}])
+        r2 = f.run()
+        files = f.files("codex-sessions")
+        self.assertNotIn("codex-sessions/2026-12-12/cx-main.md", files)
+        self.assertIn("codex-sessions/2026-12-13/cx-main.md", files)
+        dec12 = [p for p in files if p.startswith("codex-sessions/2026-12-12/cx-main-p")]
+        self.assertGreaterEqual(len(dec12), 4, files)
+        self.assertIn("1 pruned", r2.stdout)
+        sand = [p for p in dec12 if "antipattern" in (f.out / p).read_text()]
+        self.assertEqual(len(sand), 1, dec12)
+        sand_md = (f.out / sand[0]).read_text()
+        self.assertIn('t3_title: "Main"\n', sand_md)
+        self.assertIn("# Main — sandboxing in general is an antipattern", sand_md)
+        self.assertIn("## ownerturn 2026-12-12T18:02:00.000Z\n\nsandboxing in general is an antipattern", sand_md)
+        tok = [p for p in dec12 if "token usage" in (f.out / p).read_text()]
+        self.assertEqual(len(tok), 1, dec12)
+        self.assertIn("## ownerturn 2026-12-12T18:04:00.000Z\n\nit is token usage we need to balance against",
+                      (f.out / tok[0]).read_text())
+        self.assertIn("## agentturn 2026-12-13T14:00:00.000Z\n\ndec 13 follow-up check",
+                      (f.out / "codex-sessions/2026-12-13/cx-main.md").read_text())
+
+        # 3. Incremental run with unchanged T3 db skips every chunk.
+        r3 = f.run()
+        self.assertIn("codex-sessions: 0 written, %d unchanged" % len(files), r3.stdout)
+
+    def test_work_profile_with_t3_db_keeps_codex_single_file_and_unmarked(self):
+        # Even if the work computer runs T3 with a matching Codex thread, work index.yml leaves codex-sessions untouched.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            (home / ".config/qmd").mkdir(parents=True)
+            (home / ".config/qmd/index.yml").write_text(
+                "collections:\n  sessions:\n    path: %s\n  claude-sessions:\n    path: %s\n  codex-sessions:\n    path: %s\n"
+                % (home / ".local/share/qmd-corpus/sessions", home / ".local/share/qmd-corpus/claude-sessions",
+                   home / ".local/share/qmd-corpus/codex-sessions"))
+            cxp = home / ".codex/sessions/2026/12/12/rollout-2026-12-12T10-00-00-wcx1.jsonl"
+            cxp.parent.mkdir(parents=True)
+            rows = [{"timestamp": "2026-12-12T10:00:00.000Z", "type": "session_meta",
+                     "payload": {"id": "wcx1", "timestamp": "2026-12-12T10:00:00.000Z", "cwd": "/w"}}]
+            for i in range(4):
+                rows.append(cx_msg("user", "work turn %d " % i + ("note " * 300), ts="2026-12-12T10:%02d:00.000Z" % i))
+                rows.append(cx_msg("assistant", "reply %d " % i + ("info " * 300), ts="2026-12-12T10:%02d:10.000Z" % i))
+            cxp.write_text(jl(*rows))
+            t3db = root / "statev2.sqlite"
+            t3_db(t3db, [{"id": "TW1", "title": "Work T3 Codex", "codex": "wcx1",
+                          "messages": [("2026-12-12T10:00:00.000Z", "work turn 0 " + ("note " * 300), "user")]}])
+            env = dict(os.environ, HOME=str(home), QMD_CONFIG_DIR=str(home / ".config/qmd"), QMD_EXPORT_T3_DB=str(t3db))
+            # Even when --cursor-root / --antigravity-root are passed on a work index.yml, codex-sessions stays single-file and unmarked.
+            p = subprocess.run([sys.executable, str(SCRIPT), "--cursor-root", str(root / "c"), "--antigravity-root", str(root / "a")],
+                               env=env, capture_output=True, text=True)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            out_dir = home / ".local/share/qmd-corpus/codex-sessions"
+            produced = sorted(str(x.relative_to(out_dir)) for x in out_dir.rglob("*.md"))
+            self.assertEqual(produced, ["2026-12-12/wcx1.md"])
+            body = (out_dir / "2026-12-12/wcx1.md").read_text()
+            self.assertNotIn("t3_", body)
+            self.assertNotIn("ownerturn", body)
 
     def test_antigravity_main_early_december_and_cursor_threads_carry_t3_context_and_marks(self):
         f = self.f
@@ -1161,6 +1266,30 @@ class ParseHelpersTest(unittest.TestCase):
         self.assertIsNone(self.m.cursor_timestamp("no timestamp here"))
         self.assertIsNone(self.m.cursor_timestamp("<timestamp>not a date</timestamp>"))
 
+    def test_chunk_entries_preserves_every_marked_turn_across_size_and_midnight_boundaries(self):
+        entries = [
+            ("2026-12-12", "2026-12-12T23:50:00Z", "user", "turn-one " + ("x " * 120),
+             self.m.message("ownerturn", "2026-12-12T23:50:00Z", "turn-one " + ("x " * 120))),
+            ("2026-12-12", "2026-12-12T23:50:10Z", "assistant", "",
+             self.m.message("assistant", "2026-12-12T23:50:10Z", "reply-one " + ("y " * 120))),
+            ("2026-12-12", "2026-12-12T23:55:00Z", "user", "turn-two",
+             self.m.message("agentturn", "2026-12-12T23:55:00Z", "turn-two")),
+            ("2026-12-12", "2026-12-12T23:55:10Z", "assistant", "",
+             self.m.message("assistant", "2026-12-12T23:55:10Z", "reply-two")),
+            ("2026-12-13", "2026-12-13T00:05:00Z", "user", "turn-three",
+             self.m.message("ownerturn", "2026-12-13T00:05:00Z", "turn-three")),
+            ("2026-12-13", "2026-12-13T00:05:10Z", "assistant", "",
+             self.m.message("assistant", "2026-12-13T00:05:10Z", "reply-three")),
+        ]
+        parts = [p for _, _, _, _, p in entries]
+        chunks = self.m.chunk_entries("s1", "/w", "2026-12-12T23:50:00Z", "turn-one", entries, parts, "Main", (), chunk_chars=300)
+        self.assertEqual([(d, suf) for d, suf, _ in chunks], [("2026-12-12", "-p01"), ("2026-12-12", "-p02"), ("2026-12-13", "")])
+        joined = "\n".join(body for _, _, body in chunks)
+        for marker in ("## ownerturn 2026-12-12T23:50:00Z\n\nturn-one", "## assistant 2026-12-12T23:50:10Z\n\nreply-one",
+                       "## agentturn 2026-12-12T23:55:00Z\n\nturn-two", "## assistant 2026-12-12T23:55:10Z\n\nreply-two",
+                       "## ownerturn 2026-12-13T00:05:00Z\n\nturn-three", "## assistant 2026-12-13T00:05:10Z\n\nreply-three"):
+            self.assertEqual(joined.count(marker), 1, marker)
+
 
 def find_qmd():
     """Locate the real qmd executable, preferring the mise shim over ~/.local/bin/qmd so a scratch HOME does not hide mise."""
@@ -1199,7 +1328,7 @@ class EndToEndSearchJourneyTest(unittest.TestCase):
         om = re.search(r'"ownerturn <words>" ((?:-c [a-z-]+\s*)+)`', skill_md)
         self.assertIsNotNone(om, skill_md)
         owner_c_flags = om.group(1).split()
-        self.assertEqual(owner_c_flags, ["-c", "claude-sessions", "-c", "cursor-sessions", "-c", "antigravity-sessions"])
+        self.assertEqual(owner_c_flags, ["-c", "claude-sessions", "-c", "codex-sessions", "-c", "cursor-sessions", "-c", "antigravity-sessions"])
 
         # Busy multi-day Main thread: Dec 7 has early-December decisions alongside 8 noisy turns (>30 KB without chunking),
         # plus 10 more days, plus 15 competing Claude chats discussing the same topic ("decision inbox"): 10 carry ownerturn
@@ -1232,13 +1361,41 @@ class EndToEndSearchJourneyTest(unittest.TestCase):
         ag_path.parent.mkdir(parents=True)
         ag_path.write_text(jl(*main_rows))
 
-        t3_threads = [{"id": "T-MAIN", "title": "Main", "antigravity": "main-dec",
-                       "messages": [("2026-12-07T10:03:00.000Z",
-                                     "decision inbox and chromium policy: enforce managed chromium policy and decision inbox", "user")]}]
+        # Busy Dec 12-13 Main Codex stretch (>30 KB without chunking), competing against 10 ownerturn Claude chats on both
+        # 12 December decision queries ("sandboxing antipattern" and "token usage balance").
+        cx_rows = [{"timestamp": "2026-12-12T05:08:35.000Z", "type": "session_meta",
+                    "payload": {"id": "main-cx", "timestamp": "2026-12-12T05:08:35.000Z", "cwd": "/w"}}]
+        for turn in range(8):
+            if turn == 3:
+                u = "sandboxing in general is an antipattern we should avoid: sandboxing antipattern rule"
+                a = "Agreed: sandboxing antipattern rule recorded on Dec 12."
+            elif turn == 5:
+                u = "it is token usage we need to balance against, not running time: token usage balance"
+                a = "Agreed: balance against token usage recorded on Dec 12."
+            else:
+                u = "dec 12 codex chatter %d " % turn + ("status " * 300)
+                a = "dec 12 codex reply %d " % turn + ("notes " * 300)
+            cx_rows.append(cx_msg("user", u, ts="2026-12-12T18:%02d:00.000Z" % turn))
+            cx_rows.append(cx_msg("assistant", a, ts="2026-12-12T18:%02d:30.000Z" % turn))
+        cx_rows.append(cx_msg("user", "dec 13 codex check", ts="2026-12-13T14:00:00.000Z"))
+        cx_rows.append(cx_msg("assistant", "ok", ts="2026-12-13T14:00:05.000Z"))
+        cx_path = home / ".codex/sessions/2026/12/11/rollout-2026-12-11T21-08-35-main-cx.jsonl"
+        cx_path.parent.mkdir(parents=True)
+        cx_path.write_text(jl(*cx_rows))
+
+        t3_threads = [{"id": "T-MAIN", "title": "Main", "antigravity": "main-dec", "codex": "main-cx",
+                       "messages": [
+                           ("2026-12-07T10:03:00.000Z",
+                            "decision inbox and chromium policy: enforce managed chromium policy and decision inbox", "user"),
+                           ("2026-12-12T18:03:00.000Z",
+                            "sandboxing in general is an antipattern we should avoid: sandboxing antipattern rule", "user"),
+                           ("2026-12-12T18:05:00.000Z",
+                            "it is token usage we need to balance against, not running time: token usage balance", "user"),
+                       ]}]
         for i in range(15):
             cp = home / (".claude/projects/-w/comp-%d.jsonl" % i)
             cp.parent.mkdir(parents=True, exist_ok=True)
-            msg = "decision inbox worker %d: decision inbox update for main branch decision inbox" % i
+            msg = "decision inbox worker %d: decision inbox update, sandboxing antipattern, and token usage balance" % i
             if i < 10:
                 # Realistic active ownerturn Claude session (~6 KB): matches "ownerturn decision inbox", beating an unsplit
                 # 35 KB Main day file in BM25 while losing to Main's focused ~4 KB chunk.
@@ -1304,6 +1461,14 @@ class EndToEndSearchJourneyTest(unittest.TestCase):
             hits2 = [r[0] for r in db.execute(
                 "SELECT filepath FROM docs WHERE docs MATCH 'zebra' ORDER BY bm25(docs, 1.5, 4.0, 1.0) LIMIT 5").fetchall()]
             self.assertIn("cursor-sessions/2026-12-22/agent-cur99.md", hits2)
+            # Example 3 (AGENT-644): ownerturn searches find both of Main's Dec 12 Codex decision chunks in the top 5
+            # alongside competing ownerturn Claude sessions.
+            for query in ("ownerturn sandboxing antipattern", "ownerturn token usage balance"):
+                hits_cx = [r[0] for r in db.execute(
+                    "SELECT filepath FROM docs WHERE docs MATCH ? ORDER BY bm25(docs, 1.5, 4.0, 1.0) LIMIT 5", (query,)).fetchall()]
+                self.assertEqual(len(hits_cx), 5, (query, hits_cx))
+                self.assertTrue(any(h.startswith("codex-sessions/2026-12-12/main-cx-p") for h in hits_cx), (query, hits_cx))
+                self.assertTrue(any(h.startswith("claude-sessions/2026-12-10/comp-") for h in hits_cx), (query, hits_cx))
             db.close()
             # Work profile contract check (runs in CI even without qmd binary): every -c collection named in rendered work SKILL.md exists in work index.yml
             whome = root / "work-home-check"
@@ -1334,6 +1499,13 @@ class EndToEndSearchJourneyTest(unittest.TestCase):
                                 env=qenv, capture_output=True, text=True, check=True)
             files2 = [x.get("file") for x in json.loads(s2.stdout)]
             self.assertIn("qmd://cursor-sessions/2026-12-22/agent-cur99.md", files2)
+            for query in ("ownerturn sandboxing antipattern", "ownerturn token usage balance"):
+                sc = subprocess.run([qmd, "search", query, *owner_c_flags, "-n", "5", "--format", "json"],
+                                    env=qenv, capture_output=True, text=True, check=True)
+                files_cx = [x.get("file") for x in json.loads(sc.stdout)]
+                self.assertEqual(len(files_cx), 5, (query, files_cx))
+                self.assertTrue(any((f or "").startswith("qmd://codex-sessions/2026-12-12/main-cx-p") for f in files_cx), (query, files_cx))
+                self.assertTrue(any((f or "").startswith("qmd://claude-sessions/2026-12-10/comp-") for f in files_cx), (query, files_cx))
 
             # Work profile: rendered work skill's commands succeed against rendered work index.yml
             whome = root / "work-home"
