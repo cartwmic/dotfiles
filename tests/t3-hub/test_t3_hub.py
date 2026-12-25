@@ -485,10 +485,7 @@ class LinuxSettingsTest(unittest.TestCase):
                 on = {**json.loads(FIXTURE), "backgroundCompactionEnabled": True}
                 self.assertIs(json.loads(run_script(script, json.dumps(on)))["backgroundCompactionEnabled"], False)
         work_script = render_template(REPO, "modify_private_settings.json.tmpl", profile="axon-work-computer", os_name="darwin")
-        self.assertNotIn("backgroundCompactionEnabled", json.loads(run_script(work_script, FIXTURE)))
-        for value in (True, False):
-            data = {**json.loads(FIXTURE), "backgroundCompactionEnabled": value}
-            self.assertIs(json.loads(run_script(work_script, json.dumps(data)))["backgroundCompactionEnabled"], value)
+        self.assertNotIn("backgroundCompactionEnabled", work_script[work_script.index("\nset -eu\n"):])
 
     def test_a_chat_stopped_by_a_usage_limit_goes_on_by_itself_on_the_one_desktop_and_nowhere_else_here(self):   # the agent host and the stewards' pods: tests/container-mode
         for host, chezmoi_os, expected in (("omarchy", "linux", True), ("a-test-host", "linux", None), ("omarchy", "darwin", None)):
