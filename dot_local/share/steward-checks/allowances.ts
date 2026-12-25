@@ -1,6 +1,6 @@
 // The weekly and monthly allowances T3 shows, and which of them need a warning. Pure: no I/O, no clock. allowance-check.ts gives it the readings, the kept history and what was already told.
 //
-// - A reading counts while it is at most 2 hours old and its reset has not passed. Five-hour allowances are left out: they come back by themselves.
+// - A reading counts while it is at most 2 hours old, its reset has not passed, and (past 10 minutes) its checkedAt has not already been recorded. For Claude and Codex, T3 copies older than 10 minutes ask the account hub first, falling back to T3 if the hub does not answer. Five-hour allowances are left out: they come back by themselves.
 // - An allowance is "low" when it would run out before its reset at its recent pace (from two hours of readings after a reset, up to the last day, via burn-rate.ts), or has less than 10% left with more than a day to go. It is "used up" at 0%. Both go by the exact number; only the number in the text is rounded.
 // - One message per allowance until its reset, and one more when it is used up. A reset can come early (a free one was used): then the used share falls. That starts a new period, with no pace across the fall and no memory of the old message.
 import { createHash } from "node:crypto";
@@ -10,6 +10,8 @@ import type { AccountLimits } from "./limits-hub.ts";
 
 const HOUR_MS = 3_600_000;
 const MAX_AGE_MS = 2 * HOUR_MS;
+/** Past this age, ask the account hub for Claude and Codex and do not count a repeated `checkedAt` as a new reading. */
+const HUB_REFRESH_AGE_MS = 10 * 60_000;
 const LOW_PERCENT = 10;
 /** A fall in the used share larger than this is a reset. A smaller one is rounding or jitter. */
 const RESET_FALL = 1;
@@ -133,17 +135,24 @@ function repeated(all: readonly Allowance[]): Set<string> {
 }
 
 /** Why a reading cannot be used now, or empty when it can. */
-function outdated(a: Allowance, now: number): string {
+function outdated(a: Allowance, now: number, latestAt?: ReadonlyMap<string, number>): string {
   if (a.resetsAt !== null && Date.parse(a.resetsAt) <= now) return "it has reset since the reading";
-  return now - a.at > MAX_AGE_MS ? `the reading is ${((now - a.at) / HOUR_MS).toFixed(1)} hours old` : "";
+  if (now - a.at > MAX_AGE_MS) return `the reading is ${((now - a.at) / HOUR_MS).toFixed(1)} hours old`;
+  const last = latestAt?.get(a.key);
+  if (last !== undefined && now - a.at > HUB_REFRESH_AGE_MS && a.at <= last) {
+    return `same reading as before (${((now - a.at) / HOUR_MS).toFixed(1)} hours old)`;
+  }
+  return "";
 }
+
+const staleForHub = (a: Allowance, now: number): boolean => outdated(a, now) !== "" || now - a.at > HUB_REFRESH_AGE_MS;
 
 type T3Reading = ReturnType<typeof fromT3>;
 
-/** Whether the hub has to be asked: T3 gave nothing, or gave no usable number for a Claude or Codex account. */
+/** Whether the hub has to be asked: T3 gave nothing, or gave an unread or >10-minute-old Claude or Codex reading. */
 export function needsHub(t3: T3Reading, now: number): boolean {
   const onHub = (x: { driver: string }): boolean => Object.values(HUB_DRIVERS).includes(x.driver);
-  return t3 === undefined || t3.unread.some(onHub) || t3.allowances.some((a) => onHub(a) && outdated(a, now) !== "");
+  return t3 === undefined || t3.unread.some(onHub) || t3.allowances.some((a) => onHub(a) && staleForHub(a, now));
 }
 
 const day = (iso: string | number): string => {
@@ -177,11 +186,23 @@ export interface JudgeInput {
 export interface JudgeResult { allowances: Judged[]; notices: Notice[]; marks: Marks; keep: HistoryLine[] }
 
 export function judge({ now, t3, hub = [], history, marks, test = false }: JudgeInput): JudgeResult {
+  const seen = new Set(history.map((h) => `${h.account} ${Date.parse(h.at)}`));
+  const latestAt = new Map<string, number>();
+  for (const h of history) {
+    const t = Date.parse(h.at);
+    if (!Number.isNaN(t) && t > (latestAt.get(h.account) ?? -Infinity)) latestAt.set(h.account, t);
+  }
+  const repeatAt = test ? undefined : latestAt;
   const fromT3Now = t3?.allowances ?? [];
-  const usable = fromT3Now.filter((a) => outdated(a, now) === "");
   const plans = new Map(fromT3Now.map((a) => [a.key, a.plan]));
-  const have = new Set(usable.map((a) => a.key));
-  usable.push(...hub.filter((a) => !have.has(a.key) && outdated(a, now) === "").map((a) => ({ ...a, plan: plans.get(a.key) ?? "" })));
+  const freshHub = new Map(hub.filter((a) => outdated(a, now) === "").map((a) => [a.key, { ...a, plan: plans.get(a.key) ?? "" }]));
+  const usable: Allowance[] = [];
+  const have = new Set<string>();
+  for (const a of fromT3Now) {
+    const picked = staleForHub(a, now) && freshHub.has(a.key) ? freshHub.get(a.key)! : outdated(a, now, repeatAt) === "" ? a : undefined;
+    if (picked) { usable.push(picked); have.add(picked.key); }
+  }
+  for (const [key, a] of freshHub) if (!have.has(key)) { usable.push(a); have.add(key); }
   const known = new Set(usable.map((a) => a.key));
 
   const judged = usable.map((a) => {
@@ -259,16 +280,15 @@ export function judge({ now, t3, hub = [], history, marks, test = false }: Judge
   const nullRates = { perDay: null, perHour: null, mayUsePerHour: null, headroomPerHour: null } as const;
   const unknown: Judged[] = [
     ...(t3 === undefined ? [{ name: "what only T3 shows", state: "not known" as const, why: "T3 could not be read", ...nullRates }] : []),
-    ...fromT3Now.filter((a) => !known.has(a.key)).map((a): Judged => ({ name: `${ownerOf(a, fromT3Now)} ${[a.kind, a.scope, "allowance"].filter(Boolean).join(" ")}`, state: "not known", why: outdated(a, now), ...nullRates })),
+    ...fromT3Now.filter((a) => !known.has(a.key)).map((a): Judged => ({ name: `${ownerOf(a, fromT3Now)} ${[a.kind, a.scope, "allowance"].filter(Boolean).join(" ")}`, state: "not known", why: outdated(a, now, repeatAt), ...nullRates })),
     ...(t3?.unread ?? []).filter((u) => !hub.some((h) => h.driver === u.driver)).map((u): Judged => ({ name: u.provider, state: "not known", why: "T3 has no reading", ...nullRates })),
   ];
   const least = [...speaks].sort((x, y) => x.log.left! - y.log.left!)[0];
   const testNotice: Notice = { key: "", name: "test", mark: { stage: "low", resetsAt: "", usedPercent: 0 }, text: `TEST: nothing is wrong, this only shows that allowance warnings arrive here. ${least?.amount ?? "No allowance could be read just now."}` };
-  const seen = new Set(history.map((h) => `${h.account} ${h.at}`));
   return {
     allowances: [...judged.map((j) => j.log), ...unknown],
     notices: test ? [testNotice] : notices,
     marks: kept,
-    keep: usable.map((a): HistoryLine => ({ at: new Date(a.at).toISOString(), account: a.key, usedPercent: a.usedPercent, resetsAt: a.resetsAt })).filter((h) => !seen.has(`${h.account} ${h.at}`)),
+    keep: test ? [] : usable.map((a): HistoryLine => ({ at: new Date(a.at).toISOString(), account: a.key, usedPercent: a.usedPercent, resetsAt: a.resetsAt })).filter((h) => !seen.has(`${h.account} ${Date.parse(h.at)}`)),
   };
 }

@@ -197,7 +197,42 @@ describe("which reading is used", () => {
         assert.equal(needsHub(reading, NOW), driver === "claudeAgent" || driver === "codex", driver);
       }
     }
-    assert.equal(needsHub(t3(account("codex", [{ used: 1 }], { checkedAt: at(-2) })), NOW), false, "two hours is still good");
+    assert.equal(needsHub(t3(account("codex", [{ used: 1 }], { checkedAt: at(-10 / 60) })), NOW), false, "ten minutes is still fresh");
+    assert.equal(needsHub(t3(account("codex", [{ used: 1 }], { checkedAt: at(-11 / 60) })), NOW), true, "past ten minutes asks the hub");
+    assert.equal(needsHub(t3(account("antigravity", [{ used: 1 }], { checkedAt: at(-1) })), NOW), false, "Antigravity is not on the hub");
+  });
+
+  it("past ten minutes: hub wins when it answers, T3 fallback stays up to two hours, and a repeated old checkedAt is not counted as new", () => {
+    const staleT3 = t3(account("claudeAgent", [{ used: 83 }], { checkedAt: at(-52 / 60) }), account("codex", [{ used: 80 }], { checkedAt: at(-52 / 60) }));
+    const hub = fromHub([
+      { name: "claudeAgent@example.test", provider: "claude", failure: null, windows: [{ label: "Weekly", usedPercent: 84, resetsAt: RESET }] },
+      { name: "codex@example.test", provider: "codex", failure: null, windows: [{ label: "Weekly", usedPercent: 83, resetsAt: RESET }] },
+    ], NOW);
+    assert.equal(needsHub(staleT3, NOW), true);
+    const withHub = run(staleT3, { hub });
+    assert.deepEqual(withHub.allowances.map((a) => [a.name, a.source, a.left, a.ageMinutes]), [
+      ["Claude weekly allowance", "hub", 16, 0],
+      ["Codex weekly allowance", "hub", 17, 0],
+    ]);
+    // If the hub does not answer, a first-seen reading under two hours still falls back to T3.
+    const noHubFirst = run(staleT3);
+    assert.deepEqual(noHubFirst.allowances.map((a) => [a.name, a.source, a.left, a.ageMinutes]), [
+      ["Claude weekly allowance", "t3", 17, 52],
+      ["Codex weekly allowance", "t3", 20, 52],
+    ]);
+    // On a later scan with the exact same old checkedAt already in history and no hub reply, it is not counted as a new reading.
+    const repeated = run(staleT3, { now: NOW + 46 * 60_000, history: noHubFirst.keep });
+    assert.deepEqual(repeated.allowances.map((a) => [a.name, a.state, a.why]), [
+      ["Claude weekly allowance", "not known", "same reading as before (1.6 hours old)"],
+      ["Codex weekly allowance", "not known", "same reading as before (1.6 hours old)"],
+    ]);
+    assert.deepEqual(repeated.keep, []);
+    // Likewise, if a newer hub reading was already recorded and the hub is later down, the older T3 copy is not counted as new.
+    const afterHub = run(staleT3, { now: NOW + 46 * 60_000, history: withHub.keep });
+    assert.deepEqual(afterHub.allowances.map((a) => [a.name, a.state]), [
+      ["Claude weekly allowance", "not known"],
+      ["Codex weekly allowance", "not known"],
+    ]);
   });
 
   it("the hub's number goes on with the history and the mark of T3's", () => {
