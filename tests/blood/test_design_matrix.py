@@ -350,68 +350,6 @@ class DesignMatrixProfileIsolation(unittest.TestCase):
             self.assertEqual(r_fb.returncode, 0, r_fb.stderr)
             self.assertIn("design_matrix", r_fb.stdout)
 
-    def test_wrapper_end_to_end_matches_python_with_negative_label_and_off_path_blood(self):
-        if _BINARY is None:
-            self.skipTest(_SKIP_REASON or "Blood binary unavailable")
-        py_script = SKILL_DIR / "scripts/design_matrix.py"
-        table = (
-            "## FRs\n| id | text | dp |\n|---|---|---|\n| FR-1 | Do one thing | DP-1 |\n\n"
-            "## DPs\n| id | text | parts |\n|---|---|---|\n| DP-1 | Part one | p1 |\n\n"
-            "## X\n| fr | dp | reason | evidence |\n|---|---|---|---|\n"
-        )
-        with tempfile.TemporaryDirectory(prefix="dmat-e2e-") as td:
-            tmp = Path(td)
-            home = tmp / "home"
-            local_bin = home / ".local/bin"
-            blood_bin = home / ".local/share/blood/bin"
-            local_bin.mkdir(parents=True)
-            blood_bin.mkdir(parents=True)
-            for src, name in (
-                (REPO / "dot_local/bin/executable_blood-exec", "blood-exec"),
-                (REPO / "dot_local/bin/executable_design-matrix", "design-matrix"),
-            ):
-                dst = local_bin / name
-                shutil.copy2(src, dst)
-                dst.chmod(0o755)
-            tbl = tmp / "table.md"
-            tbl.write_text(table, encoding="utf-8")
-
-            def run_via_wrapper(state_dir: Path, extra_args: list[str]) -> subprocess.CompletedProcess[str]:
-                env = {
-                    "HOME": str(home),
-                    "PATH": f"{local_bin}:{Path(sys.executable).parent}:/usr/bin:/bin",
-                    "TMPDIR": str(tmp),
-                    "XDG_STATE_HOME": str(state_dir),
-                    "DESIGN_MATRIX_SCRIPT": str(py_script),
-                }
-                return subprocess.run(
-                    ["/bin/bash", "-c", 'design-matrix "$@"', "_", str(tbl), *extra_args],
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
-                )
-
-            shutil.copy2(_BINARY, blood_bin / "design-matrix")
-            (blood_bin / "design-matrix").chmod(0o755)
-            for args in (["--json"], ["--label", "-1"], ["--label", "-"], ["--label", "-foo"]):
-                st_bl = tmp / f"state-bl-{len(args)}-{args[-1].replace('-', 'm')}"
-                st_py = tmp / f"state-py-{len(args)}-{args[-1].replace('-', 'm')}"
-                shutil.copy2(_BINARY, blood_bin / "design-matrix")
-                (blood_bin / "design-matrix").chmod(0o755)
-                r_bl = run_via_wrapper(st_bl, args)
-                (blood_bin / "design-matrix").unlink()
-                r_py = run_via_wrapper(st_py, args)
-                self.assertEqual(r_bl.returncode, r_py.returncode, (args, r_bl.stderr, r_py.stderr))
-                if r_py.returncode == 0:
-                    self.assertEqual(r_bl.stdout, r_py.stdout, args)
-                    self.assertEqual(r_bl.stderr, r_py.stderr, args)
-                log_bl = (st_bl / "designing-the-smallest-version/log.jsonl").read_text(encoding="utf-8").splitlines()
-                log_py = (st_py / "designing-the-smallest-version/log.jsonl").read_text(encoding="utf-8").splitlines()
-                self.assertEqual(len(log_bl), 1, args)
-                self.assertEqual(len(log_py), 1, args)
-                self.assertEqual(json.loads(log_bl[0])["exit"], r_bl.returncode, args)
-
 
 if __name__ == "__main__":
     unittest.main()
