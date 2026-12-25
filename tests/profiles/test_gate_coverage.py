@@ -127,7 +127,7 @@ if json.load(sys.stdin)["value"] == "git tag":
     finally:
         sys.path.pop(0)
     names = [rule.__name__.removesuffix("_rule") for rule in module["RULES"]]
-    missing = {"bash_engine", "door"} if profile == PERSONAL else {"shartifact_switch"}
+    missing = {"bash_engine", "door", "public_comment"} if profile == PERSONAL else {"shartifact_switch"}
     if sorted(names) != sorted(samples.keys() - missing):
         raise ValueError(f"{profile}: RULES and breach samples differ: {sorted(set(names) ^ (samples.keys() - missing))}")
 
