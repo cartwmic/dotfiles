@@ -328,11 +328,11 @@ def _in_cwd(path, cwd):
 def _bare_glob(path):
     """No component of the path carries a literal character (each is only * and ?)."""
     return not any(c.replace("*", "").replace("?", "") for c in path.split("/") if c)
+{{- if eq .profile "personal" }}
 
 
 _CTRL_OPEN = frozenset({"if", "while", "until", "case"})
 _CTRL_CLOSE = frozenset({"fi", "done", "esac"})
-{{- if eq .profile "personal" }}
 
 
 # Folders that hold no homes, so a wildcard inside one reaches no profile. Every other folder may hold one: a mounted disk, /var/lib, another spelling of /Users.
@@ -545,8 +545,10 @@ def _scan_shell(text):
     word = []
     pending = []  # redirect op waiting for its target word
     body_ends = {}  # index of the newline that ends a heredoc's line -> index after that heredoc's body
+{{- if eq .profile "personal" }}
     sep_before = ""
-    depth, brace_depth, ctrl_depth = 0, 0, 0
+    group_depth, brace_depth, ctrl_depth = 0, 0, 0
+{{- end }}
 
     def end_word():
         if word:
@@ -561,10 +563,13 @@ def _scan_shell(text):
             else:
                 words.append(w)
 
-    def end_command(sep_after=""):
+    def end_command({{ if eq .profile "personal" }}sep_after=""{{ end }}):
+{{- if eq .profile "personal" }}
         nonlocal sep_before, brace_depth, ctrl_depth
+{{- end }}
         end_word()
         if words or redirects or heredocs:
+{{- if eq .profile "personal" }}
             for w in words:
                 if w == "{":
                     brace_depth += 1
@@ -576,16 +581,19 @@ def _scan_shell(text):
                     ctrl_depth = max(0, ctrl_depth - 1)
                 elif not _ASSIGN.match(w) and w not in _SHELL_KEYWORDS:
                     break
-            uncond = (depth == 0 and brace_depth == 0 and ctrl_depth == 0
+            uncond = (group_depth == 0 and brace_depth == 0 and ctrl_depth == 0
                       and sep_before in ("", ";", "\n") and sep_after not in ("|", "&"))
+{{- end }}
             commands.append({"words": list(words), "redirects": list(redirects),
-                             "heredocs": list(heredocs), "left_out": bool(left_out), "uncond": uncond})
+                             "heredocs": list(heredocs), "left_out": bool(left_out){{ if eq .profile "personal" }}, "uncond": uncond{{ end }}})
         del left_out[:]
         del words[:]
         del redirects[:]
         del heredocs[:]
+{{- if eq .profile "personal" }}
         if sep_after:
             sep_before = sep_after
+{{- end }}
 
     def flush_nested(inner):
         end_word()
@@ -759,15 +767,15 @@ def _scan_shell(text):
             i += 1
             continue
         if c == "\n" and i in body_ends:
-            end_command("\n")
+            end_command({{ if eq .profile "personal" }}"\n"{{ end }})
             i = body_ends.pop(i)
             continue
         if c == "\n" or c == ";":
-            end_command(c)
+            end_command({{ if eq .profile "personal" }}c{{ end }})
             i += 1
             continue
         if text[i:i + 2] in ("&&", "||"):
-            end_command(text[i:i + 2])
+            end_command({{ if eq .profile "personal" }}text[i:i + 2]{{ end }})
             i += 2
             continue
         if c in "<>" or (c == "&" and text[i:i + 2] == "&>"):
@@ -792,26 +800,28 @@ def _scan_shell(text):
                 del pending[:]
                 i = j
                 continue
-            end_command(c)
+            end_command({{ if eq .profile "personal" }}c{{ end }})
             i += 1
             continue
         if c == "(" and text[i:i + 2] == "((" and not word and not words and not pending:
-            depth_arith, j = 2, i + 2
-            while j < n and depth_arith:
-                depth_arith += 1 if text[j] == "(" else -1 if text[j] == ")" else 0
+            depth, j = 2, i + 2
+            while j < n and depth:
+                depth += 1 if text[j] == "(" else -1 if text[j] == ")" else 0
                 j += 1
             inner = text[i + 2:j - 2]
-            if depth_arith == 0 and text[j - 2:j] == "))" and ";" not in inner:
+            if depth == 0 and text[j - 2:j] == "))" and ";" not in inner:
                 nested.extend(_expansions(inner))  # an arithmetic command runs only the substitutions inside it
                 i = j
                 continue
         if c in "()":
             end_word()
-            end_command(c)
+            end_command({{ if eq .profile "personal" }}c{{ end }})
+{{- if eq .profile "personal" }}
             if c == "(":
-                depth += 1
+                group_depth += 1
             else:
-                depth = max(0, depth - 1)
+                group_depth = max(0, group_depth - 1)
+{{- end }}
             i += 1
             continue
         word.append(c)
@@ -1195,7 +1205,9 @@ def _decide_shell(text, read_text, home, cwd=None):
                 if r:
                     return r
         exe, args, fullword = _resolve_exe(words)
+{{- if eq .profile "personal" }}
         written = cmd["words"]
+{{- end }}
         if exe is None:
 {{- if eq .profile "personal" }}
             _update_vars(env_vars, written, None, (), cmd["left_out"], cmd["uncond"], lost, home)

@@ -143,6 +143,9 @@ class WhatAWildcardReaches(HookCase):
 
     def test_the_work_computer_answers_the_marked_cases_the_old_way(self):
         core = load(hook_of(WORK).with_name("browse_only.py"))
+        commands, _ = core._scan_shell("N=/tmp; ls $N")
+        self.assertTrue(commands)
+        self.assertTrue(all("uncond" not in command for command in commands))
         marked = [case for case in cases() if case.get("profile")]
         self.assertTrue(marked)
         for case in marked:
