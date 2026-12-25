@@ -278,7 +278,8 @@ def default_routing_config() -> RoutingConfig:
 
     def role(name: str, limit: int, questions: Dict[str, QuestionRoute]) -> Tuple[str, RoleRoute]:
         return name, RoleRoute(
-            role=name, model=DEFAULT_MODEL, status="active", batch_limit=limit,
+            role=name, model="typesafe/jev-1.16-20261216" if name == "stop" else DEFAULT_MODEL,
+            status="active", batch_limit=limit,
             max_latency_ms=8000 if name == "stop" else 5000,
             calibrator=CalibratorSpec(), t_low=0.5, t_high=0.5,
             questions=tuple(questions.items()),

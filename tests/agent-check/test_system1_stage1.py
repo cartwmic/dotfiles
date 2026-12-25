@@ -147,7 +147,8 @@ class PureRoutingAndBenchTests(unittest.TestCase):
         cfg = parse_routing_config(raw)
         self.assertEqual(cfg, default_routing_config())
         for role_name, route in cfg.roles:
-            self.assertEqual(route.model, "liquid/d1.3-ultra-20261130", role_name)
+            expected = "typesafe/jev-1.16-20261216" if role_name == "stop" else "liquid/d1.3-ultra-20261130"
+            self.assertEqual(route.model, expected, role_name)
             self.assertEqual(route.calibrator.type, "identity")
             self.assertEqual((route.t_low, route.t_high), (0.5, 0.5))
             for qid, q in route.questions:
