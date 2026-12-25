@@ -52,7 +52,7 @@ def run(name, body):
 
 
 class AllowanceWarning(unittest.TestCase):
-    def test_a_pace_that_ends_before_the_reset_is_told_once_then_when_used_up_and_again_after_the_reset(self):
+    def test_a_pace_that_ends_before_the_reset_warns_on_pace_below_ten_percent_used_up_and_after_reset(self):
         run("pace", r"""
 const messages = [];
 const coordMessages = [];
@@ -65,12 +65,15 @@ for (; hour <= 41; hour += 1) {   // 40% used at the start and 1.5 points an hou
 }
 const expected = [
   [2, "At the pace of the last 2 hours, Claude's weekly allowance runs out on Tuesday 22 December at 04:00, before it resets on Wednesday 23 December at 00:00. It has 57% left; uses 1.5 points an hour, may use 1.0."],
+  [34, "At the pace of the last day, Claude's weekly allowance runs out on Tuesday 22 December at 04:00, before it resets on Wednesday 23 December at 00:00. It has 9% left; uses 1.5 points an hour, may use 0.3."],
   [40, "Claude's weekly allowance is used up. It comes back on Wednesday 23 December at 00:00."],
 ];
-same(messages, expected, 'one message from two hours after start, then one when it is used up');
+same(messages, expected, 'one pace message from two hours, one when below 10% with >24h left, then one when used up');
 same(coordMessages, expected, 'the Coordinator receives the exact same warnings');
 const warnedRow = logRows().filter((r) => r.action === 'allowances' && r.outcome === 'warned')[0];
-same([warnedRow.allowances[0].perHour, warnedRow.allowances[0].mayUsePerHour, warnedRow.allowances[0].headroomPerHour], [1.5, 0.98, -0.52], 'hourly pace, budget and headroom are logged on the watchdog row');
+same([warnedRow.allowances[0].perHour, warnedRow.allowances[0].mayUsePerHour, warnedRow.allowances[0].headroomPerHour], [1.5, 0.98, -0.52], 'hourly pace, budget and headroom are logged on the warned row');
+const quietRow = logRows().filter((r) => r.action === 'allowances' && r.outcome === 'ok')[2];
+same([quietRow.allowances[0].perHour, quietRow.allowances[0].mayUsePerHour, quietRow.allowances[0].headroomPerHour], [1.5, 0.97, -0.53], 'hourly pace, budget and headroom are logged on non-warned hours too');
 hour = 100;
 show({ driver: 'claudeAgent', used: 95, reset: 60 + 168 });
 const afterReset = await scan();
@@ -87,6 +90,29 @@ hour = 0.5;
 const rows = logRows().filter((r) => r.action === 'allowances').length;
 await scan();
 same(logRows().filter((r) => r.action === 'allowances').length, rows, 'one reading an hour, though the watchdog runs every ten minutes');
+""")
+
+    def test_quiet_hours_log_all_three_rates_for_claude_antigravity_and_codex(self):
+        run("quiet-rates", r"""
+for (; hour <= 2; hour += 1) {
+  show(
+    { driver: 'claudeAgent', used: 10 + 0.5 * hour, reset: 100 },
+    { driver: 'antigravity', used: 20 + 0.25 * hour, reset: 100 },
+    { driver: 'codex', used: 30 + 0.2 * hour, reset: 100 },
+  );
+  const { texts, coord } = await scan();
+  same([texts, coord], [[], []], `quiet hour ${hour}`);
+}
+same(row().outcome, 'ok', 'quiet hour logs ok');
+same(
+  row().allowances.map((a) => [a.name, a.state, a.perHour, a.mayUsePerHour, a.headroomPerHour]),
+  [
+    ['Claude weekly allowance', 'ok', 0.5, 0.91, 0.41],
+    ['Antigravity weekly allowance', 'ok', 0.25, 0.81, 0.56],
+    ['Codex weekly allowance', 'ok', 0.2, 0.71, 0.51],
+  ],
+  'quiet hour retains pace, budget and headroom for Claude, Antigravity and Codex',
+);
 """)
 
     def test_an_early_reset_starts_a_new_period(self):
