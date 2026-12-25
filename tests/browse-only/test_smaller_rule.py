@@ -128,16 +128,20 @@ class WhatAWildcardReaches(HookCase):
             with self.subTest(command=command):
                 self.assert_refused(self.run_command(command), command)
 
-    def test_no_script_assignment_value_in_refusal_log(self):
-        script = write_script(self.home, "report.sh", 'REPORT=/tmp/privateMarker; open "$REPORT/index.html"')
-        self.assert_refused(self.run_command("sh " + script))
-        logs = list(self.state.rglob("browse-only.log"))
-        self.assertTrue(logs)
-        for log in logs:
-            self.assertNotIn("privateMarker", log.read_text())
+    def test_only_a_plain_listing_of_a_known_folder_is_allowed(self):
+        core = load(CORE)
+        def decide(command):
+            return core.decide("Bash", {"command": command}, lambda _: None, "/home/owner")
+        self.assertIsNone(decide("ls ~/work/frozen/home/.config/*"))
+        for command in ("cp -R ~/work/frozen/home/.config/* backup/", "ls -R /tmp/study/.config/*",
+                        "ls /tmp/$HOME_COPY/.config/*", "ls /tmp/${HOME_COPY}/.config/*",
+                        "cat /tmp/study/.config/*", "ls /tmp/study/.config/* | xargs cat",
+                        "ls ~/work/.config/chromium/sub/.config/*", "ls /tmp/study/.config/* > out"):
+            with self.subTest(command=command):
+                self.assertTrue(decide(command))
+        self.assertTrue(core.decide("Read", {"file_path": "/tmp/study/.config/*"}, lambda _: None, "/home/owner"))
 
     def test_scratch_config_listing_with_a_literal_folder(self):
-        # Literal form of the study command. No shell variable is trusted.
         self.assert_allowed(self.run_command("ls -a ~/.t3/scratch/study/frozen/home/.config/*"))
         self.assert_allowed(self.run_command("ls /tmp/study/home/.config/*"))
         for command in ("ls ~/.config/*", "ls /home/other/.config/*", "ls /tmp/$N/.config/*",

@@ -357,6 +357,17 @@ def _can_be_a_home(folder, home):
             or not {"..", "home", "users", "root", home.rsplit("/", 1)[-1]}.isdisjoint(parts))
 
 
+def _plain_scratch_listing(command, home):
+    match = re.fullmatch(r"ls[ \t]+(?:-[aAl1d]+[ \t]+)?(?:--[ \t]+)?(~?/[\w./@+-]+)/\.config/\*", command.strip(" \t\n"))
+    if not match or ".." in match[1].split("/"):
+        return False
+    folder = _normalize(_expand(match[1], home)).lower()
+    return (folder.startswith(tuple(root + "/" for root in (home.lower(), "/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp")))
+            and not _can_be_a_home(folder, home.lower())
+            and not _BROWSER_WORDS.search(folder)
+            and not _reaches_profile(folder, home))
+
+
 def _reaches_profile(word, home, cwd=None):
     """Whether a word names a browser profile, or is a wildcard path that can reach one. The profile dir may sit at the start (under home) or after a
     folder (another user's home). `*/*` alone fits a profile dir anywhere, so it counts only after a folder that can be a home."""
@@ -369,11 +380,7 @@ def _reaches_profile(word, home, cwd=None):
         for offset in range(len(comps) - len(dcomps) + 1):
             part = comps[offset:offset + len(dcomps)]
             if all(map(_comp_glob_matches, part, dcomps)):
-                # A listing of a scratch .config directory still needs the home and browser checks below.
-                listing = (part == [".config", "*"] and offset + len(part) == len(comps)
-                           and word.startswith("/") and re.fullmatch(r"/[\w./@+-]+/\.config/\*", word)
-                           and ".." not in word.split("/"))
-                if not listing and not _bare_glob("/".join(part)):
+                if not _bare_glob("/".join(part)):
                     return True
                 before.append(("/" if path.startswith("/") else "") + "/".join(comps[:offset]))
     if before and _BROWSER_WORDS.search(path):
@@ -1310,7 +1317,9 @@ def decide(tool_name, tool_input, read_text, home):
     if tool_name in ("Bash", "Monitor"):
         command = tool_input.get("command")
         if isinstance(command, str) and command.strip():
-            if is_profile_count(tool_name, tool_input):
+{{ if eq .profile "personal" }}            if tool_name == "Bash" and _plain_scratch_listing(command, home):
+                return None
+{{ end }}            if is_profile_count(tool_name, tool_input):
                 return None
             return _decide_shell(command, read_text, home)
         return None
