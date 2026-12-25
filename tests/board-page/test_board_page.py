@@ -17,7 +17,6 @@ ROOT = Path(__file__).resolve().parents[2]
 BIN = ROOT / "dot_local/bin/executable_board-page"
 PLANE_SYNC_LIB = ROOT / "dot_local/share/plane-sync"
 MAIN_SKILL = ROOT / "dot_local/share/agent-harness/canonical/skills/main-inbox/SKILL.md"
-PROFILE_PERSONAL = ROOT / "dot_local/share/agent-harness/canonical/instructions/profile-personal.md"
 CHEZMOIIGNORE = ROOT / ".chezmoiignore"
 
 
@@ -383,8 +382,9 @@ class PureCoreTests(unittest.TestCase):
         self.assertNotRegex(src, r"\.internal\.")
         self.assertNotIn("op://", src)
         self.assertIn(".local/bin/board-page", CHEZMOIIGNORE.read_text(encoding="utf-8"))
-        self.assertIn("board-page", MAIN_SKILL.read_text(encoding="utf-8"))
-        self.assertIn("show me the board", PROFILE_PERSONAL.read_text(encoding="utf-8"))
+        skill_text = MAIN_SKILL.read_text(encoding="utf-8")
+        self.assertIn("board-page", skill_text)
+        self.assertIn("show me the board", skill_text)
 
 
 class ScriptedTrackers:
@@ -682,8 +682,9 @@ class JourneyTests(unittest.TestCase):
         self.assertIn("due 2026-10-14", by_id["TT-4"]["w"])
         self.assertIn("repeats", by_id["TT-4"]["w"])
         self.assertEqual(storage_key, data["key"])
-        self.assertIn("show me the board", PROFILE_PERSONAL.read_text(encoding="utf-8"))
-        self.assertIn("board-page apply", MAIN_SKILL.read_text(encoding="utf-8"))
+        skill_text = MAIN_SKILL.read_text(encoding="utf-8")
+        self.assertIn("show me the board", skill_text)
+        self.assertIn("board-page apply", skill_text)
 
     def test_apply_writes_plane_skips_changed_archived_and_preserves_upstream(self):
         pub = self.run_cmd("publish")
