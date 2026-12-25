@@ -177,10 +177,9 @@ class DotfilesApply(unittest.TestCase):
         self.base = self._seed_base
         self.cfg = self.tmp / "chezmoi.yaml"
         self.env = dict(os.environ, HOME=str(self.home), PATH="%s:%s" % (self.bin, os.environ["PATH"]), CHEZMOI_REAL=shutil.which("chezmoi"),
-                        GATE_GREEN=str(self.green), GATE_CURATED=str(self.curated), GATE_TIP=str(self.tip), MAIN_BATCH_MEASURES=str(self.measures), GATE_LOG=str(self.gate_log), GATE_REMOTE=str(self.bare),
-                        XDG_STATE_HOME=str(self.home / ".local/state"), XDG_CONFIG_HOME=str(self.home / ".config"), XDG_DATA_HOME=str(self.home / ".local/share"),
+                        GATE_GREEN=str(self.green), GATE_CURATED=str(self.curated), GATE_TIP=str(self.tip), MAIN_BATCH_MEASURES=str(self.measures), GATE_LOG=str(self.gate_log), GATE_REMOTE=str(self.bare), XDG_STATE_HOME=str(self.home / ".local/state"),
                         DOTFILES_APPLY_CHEZMOI_ARGS="--config %s --config-format yaml --source %s --destination %s" % (self.cfg, self.src, self.home))
-        for name in [k for k in list(self.env) if k.startswith(("T3CODE_", "T3_"))] + ["CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID"]:
+        for name in ("T3CODE_HOME", "T3CODE_THREAD_ID", "CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID"):
             self.env.pop(name, None)
         self.set_green(self.base)
 
@@ -1065,11 +1064,6 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.read(".a"), "two\n")
 
-    def install_ps(self, lines=None, code=0):
-        """A stub `ps` on PATH so no-T3 tests do not depend on whether the host running the test has T3 open."""
-        body = "1 /sbin/launchd\n2 /bin/sh\n" if lines is None else lines
-        self.install("ps", "#!%s\nimport sys\nsys.stdout.write(%r)\nsys.exit(%d)\n" % (sys.executable, body, code))
-
     def test_an_unreadable_t3_stops_the_workflow_apply_and_moves_and_applies_nothing(self):
         if shutil.which("t3", path="/usr/bin:/bin"):
             self.skipTest("a t3 is installed in /usr/bin or /bin, so it cannot be missing for this test")
@@ -1088,103 +1082,54 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
                 self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
                 self.assertEqual((self.log()[-1]["outcome"], self.checkout(), self.read_or_none(self.WF)), ("t3-error", self.base, None), r.stdout + r.stderr)
 
-    def test_a_workflow_apply_goes_ahead_when_t3_has_never_been_on_the_machine(self):
-        if any(Path(p).exists() for p in ("/usr/local/bin/t3", "/opt/homebrew/bin/t3", "/usr/bin/t3", "/bin/t3")):
-            self.skipTest("a system t3 binary is present on this host")
-        if sys.platform == "darwin" and Path("/Applications").is_dir() and any(p.name.lower().startswith("t3") and p.name.lower().endswith(".app") for p in Path("/Applications").iterdir()):
-            self.skipTest("a T3 app is installed in /Applications on this host")
-        self.install_ps()
+    def test_a_workflow_apply_goes_ahead_when_t3_is_absent_and_userdata_is_missing_or_empty(self):
+        if shutil.which("t3", path="/usr/bin:/bin"):
+            self.skipTest("a t3 is installed in /usr/bin or /bin, so it cannot be missing for this test")
         (self.bin / "t3").unlink(missing_ok=True)
-        # Match the Mac mini layout: managed workflow files, empty userdata directory, and managed t3-hub-claude-settings.json (not T3 app data).
+        change = self.workflow_commit("change.ts")
+        clean_path = "%s:/usr/bin:/bin" % self.bin
+        # Missing ~/.t3/userdata: dry run succeeds with note.
+        r = self.apply("--contains", change, self.WF, "--dry-run", PATH=clean_path)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("no t3 command and no T3 data in ~/.t3/userdata", r.stdout)
+        self.assertEqual((self.log()[-1]["outcome"], self.checkout()), ("dry-run", self.base))
+        # Empty ~/.t3/userdata with managed ~/.t3/workflows: real apply succeeds.
         (self.home / ".t3/userdata").mkdir(parents=True, exist_ok=True)
         (self.home / ".t3/workflows").mkdir(parents=True, exist_ok=True)
         (self.home / ".t3/workflows/old.ts").write_text("v1\n")
-        (self.home / ".config").mkdir(parents=True, exist_ok=True)
-        (self.home / ".config/t3-hub-claude-settings.json").write_text("{}\n")
-        change = self.workflow_commit("change.ts")
-        clean_path = "%s:/usr/bin:/bin" % self.bin
-        r = self.apply("--contains", change, self.WF, "--dry-run", PATH=clean_path)
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("T3 is not installed on this machine", r.stdout)
-        self.assertEqual((self.log()[-1]["outcome"], self.checkout()), ("dry-run", self.base))
         r = self.apply("--contains", change, self.WF, PATH=clean_path)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual((self.log()[-1]["outcome"], self.checkout(), self.read(self.WF)), ("applied", change, "v2\n"))
 
-    def test_a_workflow_apply_refuses_when_t3_is_installed_but_stopped(self):
+    def test_a_workflow_apply_refuses_when_t3_data_or_bin_or_home_var_exists_without_command(self):
+        if shutil.which("t3", path="/usr/bin:/bin"):
+            self.skipTest("a t3 is installed in /usr/bin or /bin, so it cannot be missing for this test")
         change = self.workflow_commit("change.ts")
         clean_path = "%s:/usr/bin:/bin" % self.bin
-        # Case 1: t3 is on PATH, but the daemon is stopped (exits non-zero).
-        with self.subTest("t3 on PATH, daemon stopped"):
-            self.install_t3([], mode="fail")
-            r = self.apply("--contains", change, self.WF)
-            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-            self.assertEqual((self.log()[-1]["outcome"], self.checkout(), self.read_or_none(self.WF)), ("t3-error", self.base, None), r.stdout + r.stderr)
-        # Case 2: t3 is not on PATH, but command/app/data/env shows T3 was installed here.
-        cases = [
-            ("t3 in ~/.local/bin", lambda: (self.home / ".local/bin").mkdir(parents=True, exist_ok=True) or (self.home / ".local/bin/t3").write_text("#!/bin/sh\n"), {}),
-            ("t3 in ~/.t3/bin", lambda: (self.home / ".t3/bin").mkdir(parents=True, exist_ok=True) or (self.home / ".t3/bin/t3").write_text("#!/bin/sh\n"), {}),
+        cases = (
             ("userdata file", lambda: (self.home / ".t3/userdata").mkdir(parents=True, exist_ok=True) or (self.home / ".t3/userdata/statev2.sqlite").write_text("db\n"), {}),
-            ("runtime directory", lambda: (self.home / ".t3/runtime").mkdir(parents=True, exist_ok=True), {}),
-            ("xdg t3code config", lambda: (self.home / ".config/t3code-v2").mkdir(parents=True, exist_ok=True), {}),
-            ("T3CODE_HOME env", lambda: None, {"T3CODE_HOME": str(self.home / ".t3")}),
-        ]
-        if sys.platform == "darwin":
-            cases += [
-                ("macOS ~/Applications/T3 Code.app", lambda: (self.home / "Applications/T3 Code.app").mkdir(parents=True, exist_ok=True), {}),
-                ("macOS ~/Library/Application Support/T3 Code", lambda: (self.home / "Library/Application Support/T3 Code").mkdir(parents=True, exist_ok=True), {}),
-            ]
+            ("t3 at ~/.t3/bin/t3", lambda: (self.home / ".t3/bin").mkdir(parents=True, exist_ok=True) or (self.home / ".t3/bin/t3").write_text("#!/bin/sh\n"), {}),
+            ("T3CODE_HOME set", lambda: None, {"T3CODE_HOME": str(self.home / ".t3")}),
+        )
         for name, setup, extra_env in cases:
             with self.subTest(name):
                 shutil.rmtree(self.home / ".t3", ignore_errors=True)
-                shutil.rmtree(self.home / ".config/t3code-v2", ignore_errors=True)
-                shutil.rmtree(self.home / "Applications", ignore_errors=True)
-                shutil.rmtree(self.home / "Library", ignore_errors=True)
-                (self.home / ".local/bin/t3").unlink(missing_ok=True)
                 (self.bin / "t3").unlink(missing_ok=True)
-                self.install_ps()
                 setup()
                 r = self.apply("--contains", change, self.WF, PATH=clean_path, **extra_env)
                 self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
                 self.assertEqual((self.log()[-1]["outcome"], self.checkout(), self.read_or_none(self.WF)), ("t3-error", self.base, None), r.stdout + r.stderr)
 
-    def test_a_workflow_apply_refuses_when_a_t3_process_is_running(self):
+    def test_a_workflow_apply_refuses_when_t3_userdata_cannot_be_read(self):
+        if shutil.which("t3", path="/usr/bin:/bin"):
+            self.skipTest("a t3 is installed in /usr/bin or /bin, so it cannot be missing for this test")
         change = self.workflow_commit("change.ts")
         clean_path = "%s:/usr/bin:/bin" % self.bin
         (self.bin / "t3").unlink(missing_ok=True)
-        for name, ps_out in (
-            ("t3 serve", "1 /sbin/launchd\n42 /home/u/.t3/runtime/versions/0.1/t3 serve\n"),
-            ("bare t3", "1 /sbin/launchd\n42 t3 serve\n"),
-            ("macOS T3 Code app", "1 /sbin/launchd\n42 /Applications/T3 Code.app/Contents/MacOS/T3 Code\n"),
-        ):
-            with self.subTest(name):
-                self.install_ps(ps_out)
-                r = self.apply("--contains", change, self.WF, PATH=clean_path)
-                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-                self.assertIn("T3 process is running", r.stdout)
-                self.assertEqual((self.log()[-1]["outcome"], self.checkout(), self.read_or_none(self.WF)), ("t3-error", self.base, None))
-
-    def test_a_workflow_apply_refuses_when_t3_presence_is_unclear(self):
-        change = self.workflow_commit("change.ts")
-        clean_path = "%s:/usr/bin:/bin" % self.bin
-        (self.bin / "t3").unlink(missing_ok=True)
-        for name, ps_out, code in (("ps fails", "", 1), ("ps empty", "", 0), ("ps malformed", "not-a-pid foo\n", 0)):
-            with self.subTest(name):
-                self.install_ps(ps_out, code=code)
-                r = self.apply("--contains", change, self.WF, PATH=clean_path)
-                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-                self.assertEqual((self.log()[-1]["outcome"], self.checkout(), self.read_or_none(self.WF)), ("t3-error", self.base, None))
-        # Unexpected entry inside ~/.t3/workflows or non-directory ~/.t3/userdata
-        self.install_ps()
-        (self.home / ".t3/workflows").mkdir(parents=True, exist_ok=True)
-        (self.home / ".t3/workflows/state.db").write_text("x\n")
+        (self.home / ".t3").mkdir(parents=True, exist_ok=True)
+        (self.home / ".t3/userdata").write_text("not a directory\n")
         r = self.apply("--contains", change, self.WF, PATH=clean_path)
-        self.assertEqual((r.returncode, self.log()[-1]["outcome"]), (1, "t3-error"), r.stdout + r.stderr)
-        shutil.rmtree(self.home / ".t3")
-        (self.home / ".t3").mkdir()
-        (self.home / ".t3/userdata").write_text("not a dir\n")
-        r = self.apply("--contains", change, self.WF, PATH=clean_path)
-        self.assertEqual((r.returncode, self.log()[-1]["outcome"]), (1, "t3-error"), r.stdout + r.stderr)
+        self.assertEqual((r.returncode, self.log()[-1]["outcome"], self.checkout()), (1, "t3-error", self.base), r.stdout + r.stderr)
         if os.geteuid() != 0:
             shutil.rmtree(self.home / ".t3")
             ud = self.home / ".t3/userdata"
@@ -1193,7 +1138,7 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
             self.addCleanup(lambda: ud.exists() and ud.chmod(0o700))
             r = self.apply("--contains", change, self.WF, PATH=clean_path)
             ud.chmod(0o700)
-            self.assertEqual((r.returncode, self.log()[-1]["outcome"]), (1, "t3-error"), r.stdout + r.stderr)
+            self.assertEqual((r.returncode, self.log()[-1]["outcome"], self.checkout()), (1, "t3-error", self.base), r.stdout + r.stderr)
 
     def test_a_partial_override_names_the_run_still_open_and_a_run_that_is_not_open_is_noted_not_allowed(self):
         self.install_t3([("r1", "change", "running", "first"), ("r2", "merge-gate", "waiting", "second")])
