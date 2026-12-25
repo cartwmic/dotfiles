@@ -15,6 +15,8 @@ The result comes as one message to the thread that started it: a line for each a
 
 `change review` starts the same comparison by itself, once for each head, when the pull request changes what an agent with a list is told. It runs only the model each list names, also when the change is to a text that all reviewers get. Use `--all-models` by hand for the others.
 
+The Monday job runs `agent-cases run` before it makes its page: every agent whose instructions or model changed without a run gets its answers. The result comes to the Coordinator.
+
 ## Give an agent a list, in one sitting
 
 1. Add `agent-cases/NAME.json` to a repository that `~/.config/agent-harness/agent-cases.json` names (source: `dot_config/private_agent-harness/agent-cases.json`). The lists are read from main there.
@@ -71,6 +73,6 @@ jq -s '[.[] | select(.workflow=="agent-cases" and .action=="case")] | group_by(.
 
 ## The way back
 
-`agent-cases off` stops the whole loop: nothing starts a case, by hand or by a review. `agent-cases on` starts it again. The logs, the lists, the results and the tests stay.
+`agent-cases off` stops the whole loop: nothing starts a case, by hand, by a review or on Monday, and the Monday job hands out no failure (its page still comes). `agent-cases on` starts it again. The logs, the lists, the results and the tests stay.
 
 To remove it, revert the commit and apply. Nothing else reads the results. `~/.cache/agent-cases` holds bare clones and can be deleted at any time.
