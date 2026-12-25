@@ -142,7 +142,10 @@ function checkWords(record, sendWithMissing) {
   if (status === 0) {
     let parsed;
     try { parsed = JSON.parse(String(stdout || "")); } catch { parsed = null; }
-    if (parsed && typeof parsed.missing === "string") return parsed.missing.trim();
+    if (parsed && typeof parsed.missing === "string") {
+      if (parsed.status === "reader_error" && String(stderr || "").trim()) console.error(String(stderr).trim());
+      return parsed.missing.trim();
+    }
     throw Error("Fresh reader returned an unreadable result, so no card opens.");
   }
   const detail = String(stderr || error?.message || "").trim();

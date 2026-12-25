@@ -56,8 +56,8 @@ class PureWordsCheckTests(unittest.TestCase):
         self.assertEqual(words_check.readable_quotes(raw), " [on: Drop the timer?] no keep the one-command switch  and log cost")
 
     def test_visible_text_strips_html_tags_and_keeps_markdown_verbatim(self):
-        html_doc = "<html><head><style>.x{}</style><title>Hidden</title></head><body><!-- secret --><h1>Plan</h1><p>Keep <b>off</b> switch.</p><script>bad()</script></body></html>"
-        self.assertEqual(words_check.visible_text(html_doc, "html"), "Plan Keep off switch.")
+        html_doc = "<html><head><style>.x{}</style><title>Hidden</title></head><body><!-- secret --><h1>Plan</h1><p>Keep latency < 20 ms and <b>off</b> switch.</p><script>bad()</script></body></html>"
+        self.assertEqual(words_check.visible_text(html_doc, "html"), "Plan Keep latency < 20 ms and off switch.")
         self.assertEqual(words_check.visible_text("# Plan\nUse `<title>Weekly</title>` and keep off switch.", "markdown"), "# Plan\nUse `<title>Weekly</title>` and keep off switch.")
 
     def test_format_owner_messages_includes_deduped_context(self):
@@ -316,12 +316,25 @@ class WordsCheckJourneyTests(unittest.TestCase):
 
         # Reader timeout (>timeout) logs outcome=reader-error with code=reader-timeout and exits 0 so the card still opens.
         slow = self.root / "slow-runner.py"
-        slow.write_text("#!/usr/bin/env python3\nimport time\ntime.sleep(5)\n", encoding="utf-8")
+        slow.write_text("#!/usr/bin/env python3\nimport threading\nthreading.Event().wait()\n", encoding="utf-8")
         slow.chmod(0o755)
         timed = self.run_check("--item", "WORK-1", "--caller", "test-timeout", "--text-stdin", stdin_text="Keep off switch.",
                                WORDS_CHECK_RUNNER=f"{sys.executable} {slow}", WORDS_CHECK_TIMEOUT="0.2")
         self.assertEqual((timed.returncode, json.loads(timed.stdout)), (0, {"status": "reader_error", "missing": ""}))
         self.assertEqual((self.log_rows()[-1]["outcome"], self.log_rows()[-1]["error"]), ("reader-error", "reader-timeout"))
+
+        # After a prior refusal, if --send-with-missing hits a reader error, keep a short fallback Missing warning instead of clearing it.
+        bad_text = "1. Log cost per run."
+        self.assertEqual(self.run_check("--item", "WORK-1", "--caller", "test-pre-fail", "--text-stdin", stdin_text=bad_text).returncode, 1)
+        fail_override = self.run_check("--item", "WORK-1", "--caller", "test-override-fail", "--send-with-missing", "--text-stdin", stdin_text=bad_text, RUNNER_FAIL="1")
+        self.assertEqual(fail_override.returncode, 0, fail_override.stderr)
+        out = json.loads(fail_override.stdout)
+        self.assertEqual(out["status"], "reader_error")
+        self.assertIn("Earlier check found missing owner content", out["missing"])
+
+        # off-t3 board item skips shartifact fetch too (even when a linked page is script-only or absent).
+        off_shart = self.run_check("--item", "WORK-2", "--caller", "test-off-shart", "--shartifact-url", f"{self.base_url}/view/script-only")
+        self.assertEqual((off_shart.returncode, json.loads(off_shart.stdout)), (0, {"status": "off_t3", "missing": ""}), off_shart.stderr)
 
     def test_trusted_voice_sign_in_message_is_accepted_and_untrusted_agent_message_fails_without_leaking_id(self):
         secret = "voice-secret-token-99"
@@ -455,6 +468,7 @@ class WordsCheckJourneyTests(unittest.TestCase):
             ("m-owner", "t-1", "user", "2030-01-01T10:00:00.000Z", {"createdBy": "user", "text": "Yes ship it."}),
             ("m-unmarked", "t-1", "user", "2030-01-01T10:01:00.000Z", {"text": "Older message."}),
             ("m-agent", "t-1", "user", "2030-01-01T10:02:00.000Z", {"createdBy": "agent", "text": "Agent summary."}),
+            ("m-system", "t-1", "user", "2030-01-01T10:02:30.000Z", {"createdBy": "system", "text": "Automatic handoff."}),
             (voice_prev, "t-2", "user", "2030-01-01T10:03:00.000Z", {"createdBy": "agent", "text": "First spoken ask."}),
             (voice_cur, "t-2", "user", "2030-01-01T10:04:00.000Z", {"createdBy": "agent", "text": "Second spoken ask."}),
         ])
@@ -464,6 +478,8 @@ class WordsCheckJourneyTests(unittest.TestCase):
             ("m-unmarked", "cannot_tell", "Older message."),
             (voice_cur, "owner", "Second spoken ask."),
         ])
+        formatted = words_check.format_owner_messages(msgs)
+        self.assertIn("user (unverified)]\nOlder message.", formatted)
         self.assertEqual(msgs[0]["context"]["text"], "Ready?")
         self.assertEqual(msgs[2]["context"]["who"], "owner")
 
@@ -473,6 +489,7 @@ class WordsCheckJourneyTests(unittest.TestCase):
             ("wrong thread", [("t-other", "m-owner")], "message-wrong-thread"),
             ("assistant role", [("t-1", "m-prev")], "message-wrong-role"),
             ("untrusted agent", [("t-1", "m-agent")], "agent-authored-message"),
+            ("system message", [("t-1", "m-system")], "system-authored-message"),
         ):
             with self.subTest(label=label):
                 with self.assertRaises(words_check.CheckError) as ctx:

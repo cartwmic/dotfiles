@@ -609,6 +609,15 @@ class WordsCheckOnTheCard(Base):
         self.assertEqual(r2.returncode, 0, r2.stderr)
         self.assertEqual(self.sent()["missing"], "Drops the off switch.")
 
+    def test_blank_labelled_shartifact_link_is_not_credited_by_the_reader(self):
+        card = {**self.PLAN, "links": [
+            {"label": "Plan", "url": f"{self.api_base}/view/plan-gap"},
+            {"label": "   ", "url": f"{self.api_base}/view/plan-ok"},
+        ]}
+        r = self.open(card)
+        self.assertEqual((r.returncode, self.t3_calls()), (64, []), r.stderr)
+        self.assertIn("Drops the off switch.", r.stderr)
+
     def test_decision_open_normalizes_plane_prefix_suffix_and_url_with_fragment(self):
         for ref in (
             "Plane: SHOP-7",
@@ -637,6 +646,8 @@ class WordsCheckOnTheCard(Base):
         finally:
             self.env["WORDS_CHECK_RUNNER"] = old
         self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.last()["words_check"], "reader_error")
+        self.assertIn("card still opens", r.stderr)
         self.assertEqual(self.checks()[-1]["outcome"], "reader-error")
         self.assertEqual(self.checks()[-1]["error"], "reader-failed")
         self.assertNotIn("private-secret-stderr-detail", self.log.read_text(encoding="utf-8"))

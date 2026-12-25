@@ -20,14 +20,14 @@ When `item` is a Plane item key (`PROJ-N`) and `links` contains one or more shar
 compares each page against the owner's T3 messages linked on that board item before opening the card. What the reader finds goes to
 the author first (exit 64, `refused-missing-words`) so they can repair the page. If the author re-runs with `--send-with-missing`
 after seeing that refusal and something is still missing, the card opens with one short `missing` line; when nothing is missing,
-nothing is added. On any check failure (missing message pointers on the item, unreadable store/page, missing `words_reader` model),
-no card opens (exit 1, `cli-error`).
+nothing is added. If the fresh reader fails or takes over 60 seconds, the card still opens and the log records `reader_error`; on
+missing message pointers or an unreadable item/page/store, no card opens (exit 1, `cli-error`).
 
 Opening a card never withdraws other open cards that share the same `item`: two different questions on one board item both stay open. Use
 `decision-close ITEM --reason '...'` or `t3 workflow withdraw` when an older card is obsolete.
 
 Exit codes: 0 ok (the card is open) or off (the decision inbox is off, so decision sent the question to Main),
-1 cli-error (fail closed: t3 or the fresh reader failed, or the run is paused or in a status this does not know), 2 already-ended (the key was used
+1 cli-error (fail closed: t3 failed, board item pointers/page could not be read, or the run is paused or in a status this does not know), 2 already-ended (the key was used
 before: bump n and open a new card), 3 refused-duplicate (the gate already has its line in Main: use gate-park --recommend, or --separate),
 64 usage-error, refused-question (no recommendation, or the first sentence of decision is over 120 characters), or refused-missing-words (fresh reader found missing owner content; repair or pass --send-with-missing).
 t3 is DECISION_T3_BIN, else T3CODE_CLI_PATH, else `t3` on PATH. Each call appends one JSON line to DECISION_CLI_LOG (default: the
@@ -218,14 +218,16 @@ def parse_object(text):
 
 
 def shartifact_urls(payload):
-    """Unique shartifacts page URLs listed in `payload["links"]`, in order."""
+    """Unique displayable shartifacts page URLs listed in `payload["links"]` (non-blank label), in order."""
     links = payload.get("links") if isinstance(payload.get("links"), list) else []
     api_url = os.environ.get("SHARTIFACT_API_URL")
     urls, seen = [], set()
     for link in links:
         if not isinstance(link, dict):
             continue
-        url = link.get("url")
+        label, url = link.get("label"), link.get("url")
+        if not isinstance(label, str) or not label.strip():
+            continue
         if isinstance(url, str) and url.strip() and words_check.extract_shartifact_id(url, api_url=api_url):
             clean = url.strip()
             if clean not in seen:
@@ -264,7 +266,10 @@ def check_words(call, item, urls, send_with_missing):
             call.rec["error"] = "words-check-bad-json"
             return None, EXIT_ERROR, "cli-error", "fresh reader returned unreadable output, so no card is opened."
         missing = parsed["missing"].strip()
-        call.rec["words_check"] = "sent_with_missing" if missing else "clean"
+        status = parsed.get("status") if isinstance(parsed.get("status"), str) and parsed.get("status") else ("sent_with_missing" if missing else "clean")
+        call.rec["words_check"] = status
+        if status == "reader_error" and err.strip():
+            print("%s: %s" % (PROG, words_check.mask_sign_in(err.strip())), file=sys.stderr)
         return (words_check.format_missing_line(missing) if missing else ""), None, None, None
     if code == 1:
         call.rec["words_check"] = "refused-unseen" if "without --send-with-missing" in err else "refused"
