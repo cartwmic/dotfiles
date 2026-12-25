@@ -105,6 +105,11 @@ class ChangeCloseout(unittest.TestCase):
     def friction(self):
         return [(row["run"], row["stage"], row["message"]) for row in self.rows("agent-harness/agent-reports.jsonl")]
 
+    def test_the_form_says_that_none_is_the_normal_answer_for_friction(self):
+        self.intent()
+        self.change("intent")
+        self.assertIn("For friction, none is the normal answer.", self.change("closeout"))
+
     def test_asking_for_help_prints_the_commands_and_writes_no_file(self):
         for words in (["intent", "--help"], ["intent", "-h"], ["closeout", "--help"], ["settle", "--help"]):
             with self.subTest(words=words):

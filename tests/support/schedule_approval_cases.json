@@ -1,6 +1,22 @@
 {
- "about": "One table of schedule-approval cases. Each reader of schedule-approvals.yaml (stewards.ts scheduleApproval, plane_sync_gate.approval, qmd_refresh_check.approval_outcome) runs every row and must give the same answer. `yaml` is the file, one line per item; `reason` is one of ok, not-found, disabled, host-mismatch, approval-incomplete. Every row has a `hosts:` inline list because qmd_refresh_check requires one; rows for the readers' own differences (no hosts: key, case, block lists) stay in each reader's own tests.",
+ "about": "One table of schedule-approval cases. Each reader of schedule-approvals.yaml (stewards.ts scheduleApproval, plane_sync_gate.approval, qmd_refresh_check.approval_outcome) runs every row and must give the same answer. `yaml` is the file, one line per item; `reason` is one of ok, not-found, host-mismatch, disabled, approval-incomplete. Every row has a `hosts:` inline list because qmd_refresh_check requires one; rows for the readers' own differences (no hosts: key, case, block lists) stay in each reader's own tests.",
  "cases": [
+  {
+   "id": "another-host-wins-over-disabled",
+   "yaml": [
+    "version: 1",
+    "schedules:",
+    "  mine:",
+    "    enabled: false",
+    "    hosts: [agent-host]",
+    "    approved_by: michael",
+    "    approved_at: \"2026-12-02\""
+   ],
+   "name": "mine",
+   "host": "omarchy",
+   "ok": false,
+   "reason": "host-mismatch"
+  },
   {
    "id": "complete-quoted-date",
    "yaml": [
