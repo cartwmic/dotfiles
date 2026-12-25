@@ -27,6 +27,7 @@
 .pi/agent/extensions/browse-only/*.test.*
 .pi/agent/extensions/shartifact-vouch/*.test.*
 .pi/agent/extensions/t3-text-gate/*.test.*
+.pi/agent/extensions/role-reminder/*.test.*
 .local/share/passage-review/__pycache__
 .local/share/passage-review/__pycache__/**
 # Python bytecode caches that tests and the CLIs leave inside the source packages: never deployed, never prompted on at apply.
@@ -233,6 +234,8 @@ bin/**
 .pi/agent/extensions/agent-check/**
 .pi/agent/extensions/shartifact-vouch
 .pi/agent/extensions/shartifact-vouch/**
+.pi/agent/extensions/role-reminder
+.pi/agent/extensions/role-reminder/**
 .local/user_scripts/codex_trust_stop_hook.py
 .t3/workflows
 .t3/workflows/**
