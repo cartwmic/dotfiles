@@ -92,6 +92,29 @@ await scan();
 same(logRows().filter((r) => r.action === 'allowances').length, rows, 'one reading an hour, though the watchdog runs every ten minutes');
 """)
 
+    def test_quiet_hours_log_all_three_rates_for_claude_antigravity_and_codex(self):
+        run("quiet-rates", r"""
+for (; hour <= 2; hour += 1) {
+  show(
+    { driver: 'claudeAgent', used: 10 + 0.5 * hour, reset: 100 },
+    { driver: 'antigravity', used: 20 + 0.25 * hour, reset: 100 },
+    { driver: 'codex', used: 30 + 0.2 * hour, reset: 100 },
+  );
+  const { texts, coord } = await scan();
+  same([texts, coord], [[], []], `quiet hour ${hour}`);
+}
+same(row().outcome, 'ok', 'quiet hour logs ok');
+same(
+  row().allowances.map((a) => [a.name, a.state, a.perHour, a.mayUsePerHour, a.headroomPerHour]),
+  [
+    ['Claude weekly allowance', 'ok', 0.5, 0.91, 0.41],
+    ['Antigravity weekly allowance', 'ok', 0.25, 0.81, 0.56],
+    ['Codex weekly allowance', 'ok', 0.2, 0.71, 0.51],
+  ],
+  'quiet hour retains pace, budget and headroom for Claude, Antigravity and Codex',
+);
+""")
+
     def test_an_early_reset_starts_a_new_period(self):
         run("early-reset", r"""
 show({ driver: 'codex', used: 95, reset: 100 });

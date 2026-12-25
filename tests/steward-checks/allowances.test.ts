@@ -144,18 +144,28 @@ describe("one message until the reset", () => {
       history: [{ at: at(-24), account: key, usedPercent: 90, resetsAt: at(58) }],
     });
     assert.equal(below10.notices.length, 1);
-    assert.equal(below10.notices[0]!.mark.stage, "low");
+    assert.equal(below10.notices[0]!.mark.stage, "below-10");
     assert.match(texts(below10)[0]!, /has 8% left/);
     assert.deepEqual(texts(run(t3(account("claudeAgent", [{ used: 95, resetsAt: at(58) }])), { marks: marksOf(below10) })), []);
     // Exhaustion still warns once.
     assert.equal(texts(run(t3(account("claudeAgent", [{ used: 100, resetsAt: at(58) }])), { marks: marksOf(below10) })).length, 1);
-    // A legacy "low" mark saved at <=90% used (from before "pace" existed) still lets the below-10% warning fire.
+    // A small downward wobble across 90% after a below-10% warning (e.g. Antigravity 90.4 -> 89.9 -> 90.4) never repeats the warning.
+    const wobbleFirst = run(t3(account("antigravity", [{ used: 90.4, resetsAt: at(58) }])));
+    assert.equal(wobbleFirst.notices[0]!.mark.stage, "below-10");
+    const wobbleDip = run(t3(account("antigravity", [{ used: 89.9, resetsAt: at(58) }])), { marks: marksOf(wobbleFirst) });
+    assert.deepEqual(texts(wobbleDip), []);
+    assert.deepEqual(texts(run(t3(account("antigravity", [{ used: 90.4, resetsAt: at(58) }])), { marks: marksOf(wobbleDip) })), []);
+    // A legacy "low" mark saved at <=90% used (from before "pace" existed) still lets the below-10% warning fire;
+    // a legacy "low" mark saved above 90% upgrades to "below-10" and also survives a dip across 90%.
     const legacyMarks: Marks = { [key]: { stage: "low", resetsAt: at(58), usedPercent: 80 } };
     const upgraded = run(t3(account("claudeAgent", [{ used: 92, resetsAt: at(58) }])), { marks: legacyMarks });
     assert.equal(upgraded.notices.length, 1);
-    assert.equal(upgraded.notices[0]!.mark.stage, "low");
-    // A pending below-10% retry uses fresh run-out forecast text even once <24h remain (stage shifts from "low" to "pace").
-    const pendingLow: Marks = { [key]: { stage: "low", resetsAt: at(23), usedPercent: 92, pending: ["coordinator"], pendingText: "old reassurance", pendingName: "Claude weekly allowance" } };
+    assert.equal(upgraded.notices[0]!.mark.stage, "below-10");
+    const legacyBelow10: Marks = { [key]: { stage: "low", resetsAt: at(58), usedPercent: 90.4 } };
+    const legacyDip = run(t3(account("claudeAgent", [{ used: 89.9, resetsAt: at(58) }])), { marks: legacyBelow10 });
+    assert.deepEqual(texts(run(t3(account("claudeAgent", [{ used: 90.4, resetsAt: at(58) }])), { marks: marksOf(legacyDip) })), []);
+    // A pending below-10% retry uses fresh run-out forecast text even once <24h remain (stage shifts from "below-10" to "pace").
+    const pendingLow: Marks = { [key]: { stage: "below-10", resetsAt: at(23), usedPercent: 92, pending: ["coordinator"], pendingText: "old reassurance", pendingName: "Claude weekly allowance" } };
     const retried = run(t3(account("claudeAgent", [{ used: 96, resetsAt: at(23) }])), {
       marks: pendingLow,
       history: [{ at: at(-2), account: key, usedPercent: 92, resetsAt: at(23) }],

@@ -41,11 +41,13 @@ export interface Allowance {
 }
 export type NoticeRole = "main" | "coordinator";
 /** Warning escalation within one reset period: pace-only run-out, below-10% shortage, then exhausted. */
-export type WarningStage = "pace" | "low" | "used up";
-const STAGE_RANK: Record<WarningStage, number> = { pace: 1, low: 2, "used up": 3 };
+export type WarningStage = "pace" | "below-10" | "used up";
+/** Legacy marks written before `"pace"` and `"below-10"` existed stored both as `"low"`. */
+export type SavedWarningStage = WarningStage | "low";
+const STAGE_RANK: Record<WarningStage, number> = { pace: 1, "below-10": 2, "used up": 3 };
 /** One warning that was sent (or still pending for some roles after a partial send). `usedPercent` follows the readings, so a fall shows. */
 export interface Mark {
-  stage: WarningStage;
+  stage: SavedWarningStage;
   resetsAt: string;
   usedPercent: number;
   /** Roles still waiting for this notice after a failed send; omitted once every target received it. */
@@ -220,7 +222,7 @@ export function judge({ now, t3, hub = [], history, marks, test = false }: Judge
     const early = burn.shortByHours !== null;
     const belowTen = a.resetsAt !== null && rest > 0 && rest < LOW_PERCENT && Date.parse(a.resetsAt) - now > 24 * HOUR_MS;
     // With no reset time there is no "before its reset" and no "until its reset", so there is nothing to say.
-    const stage: WarningStage | undefined = a.resetsAt === null ? undefined : rest === 0 ? "used up" : belowTen ? "low" : early ? "pace" : undefined;
+    const stage: WarningStage | undefined = a.resetsAt === null ? undefined : rest === 0 ? "used up" : belowTen ? "below-10" : early ? "pace" : undefined;
     const state: Judged["state"] = stage === undefined ? "ok" : stage === "used up" ? "used up" : "low";
     const log: Judged = {
       name: `${owner} ${thing}`, state, left,
@@ -241,10 +243,11 @@ export function judge({ now, t3, hub = [], history, marks, test = false }: Judge
   });
 
   // A mark holds until the allowance's reset. A reading that is missing now changes nothing; a moved reset or a fall in use ends it.
-  // A legacy `"low"` mark saved at `<= 90%` used came from a pace warning before `"pace"` existed; treat it as `"pace"` so `< 10%` still warns.
-  const kept: Marks = {};
+  // A legacy `"low"` mark (from before `"pace"` and `"below-10"` existed) upgrades once by its saved share, so later dips on a `"below-10"` mark can never downgrade it.
+  const kept: Record<string, Mark & { stage: WarningStage }> = {};
   for (const [key, rawMark] of Object.entries(marks)) {
-    const mark: Mark = rawMark.stage === "low" && rawMark.usedPercent <= 100 - LOW_PERCENT ? { ...rawMark, stage: "pace" } : rawMark;
+    const stage: WarningStage = rawMark.stage === "low" ? (rawMark.usedPercent <= 100 - LOW_PERCENT ? "pace" : "below-10") : rawMark.stage;
+    const mark: Mark & { stage: WarningStage } = { ...rawMark, stage };
     const a = usable.find((u) => u.key === key);
     if (a === undefined) {
       if (Date.parse(mark.resetsAt) > now) kept[key] = mark;
@@ -291,7 +294,7 @@ export function judge({ now, t3, hub = [], history, marks, test = false }: Judge
     ...(t3?.unread ?? []).filter((u) => !hub.some((h) => h.driver === u.driver)).map((u): Judged => ({ name: u.provider, state: "not known", why: "T3 has no reading", ...nullRates })),
   ];
   const least = [...speaks].sort((x, y) => x.log.left! - y.log.left!)[0];
-  const testNotice: Notice = { key: "", name: "test", mark: { stage: "low", resetsAt: "", usedPercent: 0 }, text: `TEST: nothing is wrong, this only shows that allowance warnings arrive here. ${least?.amount ?? "No allowance could be read just now."}` };
+  const testNotice: Notice = { key: "", name: "test", mark: { stage: "below-10", resetsAt: "", usedPercent: 0 }, text: `TEST: nothing is wrong, this only shows that allowance warnings arrive here. ${least?.amount ?? "No allowance could be read just now."}` };
   return {
     allowances: [...judged.map((j) => j.log), ...unknown],
     notices: test ? [testNotice] : notices,
