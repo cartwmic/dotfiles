@@ -286,7 +286,7 @@ Library/LaunchAgents/local.agent-events.plist
 {{- $mistakes := includeTemplate "mistakes_report_config" . | fromJson }}
 {{- if or (ne .chezmoi.os "linux") (not $mistakes.enabled) }}
 # Repeated-mistakes report (mistakes-report): Linux with chezmoi data mistakesReport.enabled, default true on personal only. Nothing is read on the work Mac.
-# The coordinator's Retro lead keeper runs the command weekly (schedule mistakes-weekly); there is no timer. A bad mistakesReport value fails this render.
+# The T3 workflow steward-retro-mistakes-report runs the command every day; there is no timer. A bad mistakesReport value fails this render.
 .local/bin/mistakes-report
 .local/share/mistakes-report
 .local/share/mistakes-report/**

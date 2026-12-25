@@ -360,6 +360,13 @@ class NewMergeToolTest(unittest.TestCase):
         p, html = section({"land": [*self.OLD, *rows, *circles]})
         self.assertEqual((p["bad"], html), ([], section({"land": [*self.OLD, *rows]})[1]))
 
+    def test_every_step_that_the_review_writes_is_known(self):
+        """A new one made hundreds of rows of the landing log unreadable for the page, on 24 December 2026."""
+        source = (Path(__file__).resolve().parents[2] / "dot_t3/workflows/review.ts").read_text()
+        stages = set(re.findall(r'attempt\([^,]*, *"([a-z-]+)"', source))
+        self.assertLessEqual({"load", "review", "notice"}, stages)
+        self.assertEqual({s for s in stages if not set(pw.STEP) <= set(pw.LANDED.get("review/" + s, ()))}, set())
+
     def test_a_reviewer_that_is_asked_again_is_still_one_round(self):
         """What it said is saved first, so one round gets `incomplete` and then `recorded` from the same reviewer."""
         asked = [review(at(3, 5), "incomplete", "v1", 7, 1), review(at(3, 6), "ok", "v1", 7, step="check-astra-again"), review(at(3, 6), "recorded", "v1", 7, 1), review(at(3, 6), "ok", "v1", 7, step="record-astra-again")]

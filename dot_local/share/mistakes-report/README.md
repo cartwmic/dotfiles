@@ -1,6 +1,6 @@
 # mistakes-report
 
-One script, run weekly by the coordinator's Retro lead keeper (schedule `mistakes-weekly`; since 2026-11-16 there is no systemd timer), that publishes one page on shartifacts: whether failures get rarer, how the development process did, then the mistakes that repeat. No new service, no join to T3. The design is the "smallest first step" in the agent-traces audit (shartifacts page 05b4024e55201cca4768a408, section 5; insights 1 and 2).
+One script, run every day by the job `steward-retro-mistakes-report` (docs/t3-link-renew.md), that keeps one page on shartifacts up to date, "Failures that repeat", always the last 7 days beside the 7 before: whether failures get rarer, how the development process did, then the mistakes that repeat. No new service, no join to T3. The design is the "smallest first step" in the agent-traces audit (shartifacts page 05b4024e55201cca4768a408, section 5; insights 1 and 2).
 
 Personal profile, Linux only (`docs/profiles.md`). Nothing is read on the work Mac.
 
@@ -35,7 +35,7 @@ It is empty by default, and then the page says "not set up". The template `mista
 |---|---|
 | `Counted by: guard RULE` | The refusals of that rule in `guard.jsonl`: the number that the guardrail tables show. |
 | `Counted by: agent-check CHECK` | The refusals of that small-model check, likewise. |
-| `Counted by: seen` | The lines that start with `Seen again:`, by the time of the comment. `Seen again (3):` counts as three. |
+| `Counted by: seen` | The lines that start with `Seen again:`, by the time of the comment. `Seen again (3):` counts as three. Before the first such line nobody counted, so that time reads "not counted yet", not 0. |
 | `. Harm: high` after any of these | The failure is ranked before the others that happened this week. |
 | `Given to: THREAD` | An agent repairs it from now on. The newest one counts. |
 | `Has a case: NAME` | An agent case tests for this failure. The name does not reach the page. |
@@ -47,7 +47,7 @@ The newest `Counted by:` line counts, and it corrects a wrong one before it. A f
 |---|---|
 | Order | What happened this week comes before what did not; then high harm, then this week's count. A finished item is ranked only when it came back. |
 | Can be finished | The case of an item in work was named when it was given out or later, and at least a week ago (whoever repairs it writes that line when the repair is live, also for a second repair), and it happened less often this week than in the 7 days before it was given out. A failure that was quiet in both weeks stays open, until it is measured or the owner says that it may close (`plane-item transition --signed-off`). Once its repair is live, an open one does not hold up the next repair. A week that was not measured is no drop: when the counting began with the repair, a new `Given to:` line a week later, and a new `Has a case:` line, give it a week to compare with. |
-| The first that nobody has | The first in that order that happened this week and is not of the group `started`. One that was finished and only reopened, with no new `Given to:` line, is one that nobody has. The page says this, and the two counts of each item in work; the Coordinator decides what to do. The Monday job (`stewards.ts`) sends these sentences, which the command prints as `todo:` lines, to the Coordinator. |
+| The first that nobody has | The first in that order that happened this week and is not of the group `started`. One that was finished and only reopened, with no new `Given to:` line, is one that nobody has. The page says this, and the two counts of each item in work; the Coordinator decides what to do. The daily job (`stewards.ts`) sends these sentences, which the command prints as `todo:` lines, to the Coordinator, but only when a step is another than in its last message that was sent (`told` in its row of `workflows.jsonl`). The steps are in the line `state:`: for each item in work `no date`, `no case`, `live` (its week of measuring runs), `can be finished`, `not rarer` or `no week to compare` (the week before it was given out was not measured) or `not measured` (this week has no number), and the first that nobody has. `?` could not be read this time, and that is no change. |
 | "Has not moved for a week" | The most frequent failure, or else the first in that order, happened at least as often this week as the week before, also while it is being repaired. Nothing is said when it did not happen or was not measured the week before: a failure that is new this week had no week to move in. |
 | "Came back" (a finished item) | It happened this week after it was finished, more often than in the week it was finished (in the 7 days before, when the owner closed it). The date is that of the comment `plane-item transition` writes when it finishes an item. An item finished by hand in Plane has none: the page then lists it apart. |
 | Right answers of each agent | From the rows of `agent-ops/workflows.jsonl` with the workflow `agent-cases` and the action `case`. Runs that were `right`, of those that were `right` or `wrong`, in the newest version that was run in that time, and what all those runs cost for each right one (`cost_usd`). A version is as new as its first run. Control cases count like the others. |
@@ -138,11 +138,11 @@ Counted: blocking findings by their log time, this week against last; escapes th
 
 ## Table 3: failed tool calls
 
-No model. The session files are those of the machine the report runs on, and the page says so. A file last written more than 36 hours before the two weeks began is not opened: it cannot hold a result from them or from a saved last week, and reading every old session can take longer than the job may run. A result counts once per `tool_use_id` (the files repeat records per content block and hold copies of resumed sessions). Rows group by tool name and the first 100 characters of the first line of the error text, with `<tool_use_error>` tags removed. When the second line is an `at [...]` pointer (which argument a check complained about) it is added to the text. Every `Invalid parameters for tool 'X'` failure of one tool is one group, whatever argument it names; the row shows the commonest wording and how many other wordings it covers. A first line that is exactly `Exit code N` is a command's own exit status: counted in one summary line under the table, not as rows. Top ten by the larger of the two weeks.
+No model. The session files are those of the machine the report runs on, and the page says so. A file last written more than an hour before the two weeks began is not opened: it cannot hold a result from them or from a saved last week, and reading every old session can take longer than the job may run. A result counts once per `tool_use_id` (the files repeat records per content block and hold copies of resumed sessions). Rows group by tool name and the first 100 characters of the first line of the error text, with `<tool_use_error>` tags removed. When the second line is an `at [...]` pointer (which argument a check complained about) it is added to the text. Every `Invalid parameters for tool 'X'` failure of one tool is one group, whatever argument it names; the row shows the commonest wording and how many other wordings it covers. A first line that is exactly `Exit code N` is a command's own exit status: counted in one summary line under the table, not as rows. Top ten by the larger of the two weeks.
 
 ## Weeks and snapshots
 
-This week is the 7 days up to the run; last week the 7 days before. After each run `snapshots/YYYY-MM-DD.json` keeps this week's counts. A later run takes as last week the snapshot whose week ended within 36 hours of its own week start and which was made with the same class list; otherwise (the first run, a missed week, a changed class list) it counts last week from the logs and says so on the page. A snapshot from a run that could not read the review log for its week is used for the tool table only: findings and escapes are then counted again from the log. A same-day rerun therefore never takes its own snapshot as last week.
+This week is the 7 days up to the run; last week the 7 days before. After each run `snapshots/YYYY-MM-DD.json` keeps this week's counts. A later run takes as last week the snapshot whose week ended within an hour of its own week start and which was made with the same class list; (the hour allows for a run that took longer: a failure of those minutes can count in both weeks or in none); otherwise (the first run, a missed day, a page made at another hour, a changed class list) it counts last week from the logs and says so on the page. A snapshot from a run that could not read the review log for its week is used for the tool table only: findings and escapes are then counted again from the log. A same-day rerun therefore never takes its own snapshot as last week.
 
 ## State files (`${XDG_STATE_HOME:-~/.local/state}/mistakes-report/`)
 
@@ -151,7 +151,7 @@ This week is the 7 days up to the run; last week the 7 days before. After each r
 | `page-id` | The shartifacts page id. Delete it to publish a new page. |
 | `classifications.json` | `{"classes_hash", "labels": {"<item>\|<finding id>": "<class id>"}}`. Escape keys are `<folder>\|escape\|<sha1 of item, head, text>`. |
 | `snapshots/YYYY-MM-DD.json` | `{start, end, classes_hash, findings: {class: n}, escapes: {class: n}, tool_errors: [[tool, key, n]], command_exits, review_gap}` for the week ending at the run. |
-| `runs.jsonl` | One line per run: run id, UTC time, duration, items classified, calls, tokens, list-price cost, counts, page id and version, where last week came from, `logs_missing`, `logs_old`, `rows_skipped` and `removal_proposals`, or `process_error`; `failures`, or `failures_error`. |
+| `runs.jsonl` | One line per run: run id, UTC time, duration, items classified, calls, tokens, list-price cost (`cost_usd`: the model calls of the report itself, also when it then failed; `helpers`: the computers on which the job started a small helper, and `helpers_cost` says that T3 does not know what they cost), counts, page id and version, where last week came from, `logs_missing`, `logs_old`, `rows_skipped` and `removal_proposals`, or `process_error`; `failures`, or `failures_error`. |
 | `page.html` | The last page built. |
 
 ## Run it
@@ -167,8 +167,8 @@ Tests: `python3 -m unittest discover -s tests/mistakes-report` (the model and sh
 
 ## Turning it off
 
-Set `mistakesReport.enabled: false` in the local chezmoi data and apply: chezmoi stops managing the command and its code (they stay on disk). The keeper's schedule lives in the coordinator, not here.
+Set `mistakesReport.enabled: false` in the local chezmoi data and apply: chezmoi stops managing the command and its code (they stay on disk). Switch the schedule of `steward-retro-mistakes-report` off too, because the command that stays on disk would go on.
 
 ## The retired timer
 
-`mistakes-report.timer` and `mistakes-report.service` (Mondays 07:30) are gone. One apply on a host that still has them runs `run_onchange_after_78_retire_mistakes_report_timer.sh`: it runs `systemctl --user disable --now mistakes-report.timer`, removes both unit files and reloads systemd. `~/.local/state/mistakes-report/` and the published page stay. Prune that script, its `.chezmoiignore` lines and its test once every machine has applied.
+`mistakes-report.timer` and `mistakes-report.service` (once a week) are gone. One apply on a host that still has them runs `run_onchange_after_78_retire_mistakes_report_timer.sh`: it runs `systemctl --user disable --now mistakes-report.timer`, removes both unit files and reloads systemd. `~/.local/state/mistakes-report/` and the published page stay. Prune that script, its `.chezmoiignore` lines and its test once every machine has applied.

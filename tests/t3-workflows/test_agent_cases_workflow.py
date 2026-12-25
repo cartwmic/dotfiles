@@ -251,7 +251,7 @@ has(last().text, '[agent-cases, main] cancelled', 'cancelled by the owner');
         self.scenario(r"""
 const render = { instructions: null, render: 'render.cjs' };
 const base = commit('o/rules', { 'render.cjs': 'console.log("Say carry on")', 'other.txt': 'compare' });
-const head = commit('o/rules', { 'render.cjs': 'const fs = require("fs"); if (fs.existsSync(".git")) process.exit(1); if (Object.keys(process.env).some(name => name !== "PATH" && name !== "PWD")) process.exit(2); console.log("Say " + fs.readFileSync("other.txt", "utf8")); process.stdout.write(fs.readFileSync(0))' });
+const head = commit('o/rules', { 'render.cjs': 'const fs = require("fs"); if (fs.existsSync(".git")) process.exit(1); if (!process.env.HOME || Object.keys(process.env).some(name => !["PATH", "HOME", "PWD"].includes(name))) process.exit(2); console.log("Say " + fs.readFileSync("other.txt", "utf8")); process.stdout.write(fs.readFileSync(0))' });
 const cases = list().cases.map(item => ({ ...item, given: { pr: 7 } }));
 commit('o/lists', { 'agent-cases/lead.json': list({ ...render, cases }) });
 const { jobs } = await planCases({ repo: 'o/rules', base, head });

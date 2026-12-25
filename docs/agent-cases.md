@@ -16,7 +16,7 @@ The result comes as one message to the thread that started it: a line for each a
 
 `change review` starts the same comparison by itself, once for each head, when the pull request changes what an agent with a list is told. The models in `allModels` get the same text, so they run too: a changed reviewer's brief is tried on all three reviewers. On Mondays each of them runs that has no result for today's text and its own model.
 
-The Monday job runs `agent-cases run --all-models` before it makes its page: every agent whose instructions or model changed without a run gets its answers. The result comes to the Coordinator.
+On Mondays the job that makes the page of repeated failures runs `agent-cases run --all-models` first: every agent whose instructions or model changed without a run gets its answers. The result comes to the Coordinator.
 
 ## Give an agent a list, in one sitting
 
@@ -85,6 +85,6 @@ agent-cases compare building-alone-low building-builder-low    # any two agents 
 
 ## The way back
 
-`agent-cases off` stops the whole loop: nothing starts a case, by hand, by a review or on Monday, and the Monday job hands out no failure (its page still comes). `agent-cases on` starts it again. The logs, the lists, the results and the tests stay.
+`agent-cases off` stops the whole loop: nothing starts a case, by hand, by a review or on Monday, and no failure is handed out (the page still comes). `agent-cases on` starts it again. The logs, the lists, the results and the tests stay.
 
 To remove it, revert the commit and apply. Nothing else reads the results. `~/.cache/agent-cases` holds bare clones and can be deleted at any time.
