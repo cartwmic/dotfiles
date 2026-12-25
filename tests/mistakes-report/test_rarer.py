@@ -460,7 +460,7 @@ class CommandTest(unittest.TestCase):
         finish = [str(self.bin / "plane-item"), "transition", "WORK-3", "--state", "Done", "--owner-has", "a check"]
         self.assertIn("does not say that it can be finished", subprocess.run(finish, env=self.env, capture_output=True, text=True, timeout=60).stderr)
         self.server.comments["i3"].append({"id": "d", "created_at": self.ago(1), "comment_html": "<p>Has a case: x</p>"})
-        self.write("mistakes-report/runs.jsonl", [{"published": True, "failures": {"fell": {"WORK-3": [4, 0]}}}])
+        self.write("mistakes-report/runs.jsonl", [{"published": True, "at": self.ago(0), "failures": {"fell": {"WORK-3": [4, 0]}}}])
         done = subprocess.run(finish, env=self.env, capture_output=True, text=True, timeout=60)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.server.comments["i3"].append({"id": "e", "created_at": datetime.now(timezone.utc).isoformat(), "comment_html": "<p>Seen again: secret words</p>"})
