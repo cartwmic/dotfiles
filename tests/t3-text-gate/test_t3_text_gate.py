@@ -395,16 +395,19 @@ class Untouched(Gate):
 
 
 class Broken(Gate):
-    def refused_only_with_text(self, reason, **env):
-        for harness in ("claude", "codex", "cursor", "antigravity"):
+    def _refused_only_with_text_harnesses(self, reason, harnesses, **env):
+        for harness in harnesses:
             with self.subTest(harness=harness):
                 for refusal in self.call(harness, "pull_request_respond", {"body": CLEAN}, **env):
                     self.assertIn(reason, refusal)
                 for tool, args in NO_TEXT:
                     self.assertEqual(set(self.call(harness, tool, args, **env)), {None})
-        # Valid JSON as somebody may write it by hand.
-        spaced = '{"name" : "pull_request_respond" , "arguments" : {"body" : "%s"}}' % CLEAN
-        self.assertIn(reason, self.run_hook("antigravity", "call_mcp_tool", {"ServerName": "t3-code", "ToolName": "tool_call", "Arguments": spaced}, **env))
+        if "antigravity" in harnesses:
+            # Valid JSON as somebody may write it by hand.
+            spaced = '{"name" : "pull_request_respond" , "arguments" : {"body" : "%s"}}' % CLEAN
+            self.assertIn(reason, self.run_hook("antigravity", "call_mcp_tool", {"ServerName": "t3-code", "ToolName": "tool_call", "Arguments": spaced}, **env))
+
+    def _refused_only_with_text_talk(self, **env):
         # A message or a brief that only talks about such a tool, also with a title of its own.
         talk = "Use pull_request_create with the existing body"
         quoted = 'Use pull_request_create with {"body": "Ready for review"} and the "title" field'
@@ -412,6 +415,10 @@ class Broken(Gate):
             for name, tool_input in shell_names("antigravity", tool, args):
                 with self.subTest(harness="antigravity", name=name, tool=tool, tool_input=tool_input):
                     self.assertIsNone(self.run_hook("antigravity", name, tool_input, **env))
+
+    def refused_only_with_text(self, reason, **env):
+        self._refused_only_with_text_harnesses(reason, ("claude", "codex", "cursor", "antigravity"), **env)
+        self._refused_only_with_text_talk(**env)
 
     def test_a_missing_checker(self):
         self.checker.unlink()
@@ -479,20 +486,44 @@ class Broken(Gate):
                             self.assertIsNotNone(self.run_hook(harness, name, tool_input, AGENT_HARNESS_GUARD_LOG=str(log)))
                             self.assertEqual(self.output, written)
 
-    def _assert_broken_adapter(self, text):
+    def _assert_broken_adapter(self, text, slice_name):
         self.force_subprocess = True
         adapter = self.hooks / "vouch_adapter.py"
         adapter.unlink() if text is None else adapter.write_text(text)
-        self.refused_only_with_text("the check of its public text did not run")
+        reason = "the check of its public text did not run"
+        if slice_name == "other":
+            self._refused_only_with_text_harnesses(reason, ("claude", "codex", "cursor"))
+        elif slice_name == "antigravity":
+            self._refused_only_with_text_harnesses(reason, ("antigravity",))
+        else:
+            self._refused_only_with_text_talk()
 
-    def test_a_missing_adapter(self):
-        self._assert_broken_adapter(None)
+    def test_a_missing_adapter_other_harnesses(self):
+        self._assert_broken_adapter(None, "other")
 
-    def test_an_empty_adapter(self):
-        self._assert_broken_adapter("")
+    def test_a_missing_adapter_antigravity_calls(self):
+        self._assert_broken_adapter(None, "antigravity")
 
-    def test_a_crashing_adapter(self):
-        self._assert_broken_adapter("raise ImportError('broken')")
+    def test_a_missing_adapter_antigravity_talk(self):
+        self._assert_broken_adapter(None, "talk")
+
+    def test_an_empty_adapter_other_harnesses(self):
+        self._assert_broken_adapter("", "other")
+
+    def test_an_empty_adapter_antigravity_calls(self):
+        self._assert_broken_adapter("", "antigravity")
+
+    def test_an_empty_adapter_antigravity_talk(self):
+        self._assert_broken_adapter("", "talk")
+
+    def test_a_crashing_adapter_other_harnesses(self):
+        self._assert_broken_adapter("raise ImportError('broken')", "other")
+
+    def test_a_crashing_adapter_antigravity_calls(self):
+        self._assert_broken_adapter("raise ImportError('broken')", "antigravity")
+
+    def test_a_crashing_adapter_antigravity_talk(self):
+        self._assert_broken_adapter("raise ImportError('broken')", "talk")
 
     def test_a_gate_still_running_at_its_limit_refuses_in_every_harness(self):
         self.force_subprocess = True
