@@ -61,6 +61,10 @@ if Path(sys.argv[0]).name == "t3":
     if args[:3] in (["workflow", "start", "land"], ["workflow", "start", "review"]):
         Path("launch").write_text(args[args.index("--input") + 1])
         emit({"runId": "landing"})
+    if args[:3] == ["workflow", "start", "agent-cases"]:
+        with open("cases", "a") as out:
+            print(json.dumps([args[args.index("--key") + 1], json.loads(args[args.index("--input") + 1])]), file=out)
+        sys.exit(1) if Path("no-cases").exists() else emit({"runId": "cases-run"})
     # A run no test listed in "runs" has ended. None is a run T3 does not know.
     if args[:2] == ["workflow", "show"]:
         data = json.loads(Path("snapshot").read_text())

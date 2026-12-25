@@ -6,6 +6,7 @@ Status: `current` means a tracked file outside `docs/` refers to the doc by name
 
 | Doc | What it covers | Status |
 |---|---|---|
+| [agent-cases.md](./agent-cases.md) | `agent-cases` tries an agent's instructions on real situations it once got wrong, before and after a change | current |
 | [agent-desktop.md](./agent-desktop.md) | One command, `agent-desktop`, lets an agent see and drive the screen. | current |
 | [agent-docker.md](./agent-docker.md) | Why agents on a personal Mac get a docker config without the credential helper, and which files deploy it | current |
 | [agent-kit-frozen.md](./agent-kit-frozen.md) | Why the installed agent-kit stays at 0.94.0, what still uses it, and what would let it go | current |

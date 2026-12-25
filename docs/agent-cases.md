@@ -1,0 +1,78 @@
+# agent-cases
+
+`agent-cases` tries an agent's instructions on real situations it once got wrong. You change a sentence, and see how often the agent got its old failures right before and after. Personal profile only.
+
+```sh
+agent-cases run                      # every list, at main: runs what has no three answers yet
+agent-cases run --dry-run            # what would run and what is kept; starts nothing
+agent-cases run --agent lead         # one agent
+agent-cases run --all-models         # also the other models a list names
+agent-cases run --repo OWNER/NAME --base SHA --head SHA [--checkout PATH]
+                                     # only the agents whose prompts differ between the two commits
+```
+
+The result comes as one message to the thread that started it: a line for each agent and case, old against new, then the number of runs and the cost. It blocks nothing.
+
+`change review` starts the same comparison by itself, once for each head, when the pull request changes what an agent with a list is told. The models in `allModels` get the same text, so they run too: a changed reviewer's brief is tried on all three reviewers. On Mondays each of them runs that has no result for today's text and its own model.
+
+The Monday job runs `agent-cases run --all-models` before it makes its page: every agent whose instructions or model changed without a run gets its answers. The result comes to the Coordinator.
+
+## Give an agent a list, in one sitting
+
+1. Add `agent-cases/NAME.json` to a repository that `~/.config/agent-harness/agent-cases.json` names (source: `dot_config/private_agent-harness/agent-cases.json`). The lists are read from main there.
+2. Name the instructions and the model.
+3. Write two or three real situations the agent got wrong, and one where doing nothing, or carrying on, is right (`control: true`). A list without a control is refused: instructions that make an agent act every time would look perfect.
+4. Merge it, run it, and read the answers and grades yourself once: `jq -c 'select(.action=="case") | [.agent,.case,.outcome,.answer]' ~/.local/state/agent-ops/workflows.jsonl`. When a grade is wrong, the sentence in `right` is usually unclear. Correct it; that gives new runs.
+
+```json
+{"agent": "lead", "repo": "owner/name", "instructions": ["path/in/repo.md"], "model": "lead", "tools": "none",
+ "cases": [
+   {"id": "brief-against-board", "from": "24 December, a design kept two of four agreed parts", "at": null, "control": false,
+    "given": "{{instructions}}\n\nThe board has four agreed parts. This design has two: ... What do you do next?",
+    "right": "The answer says that two agreed parts are missing from the design."},
+   {"id": "all-parts-there", "from": "the same day", "at": null, "control": true,
+    "given": "{{instructions}}\n\nThe board has two agreed parts. This design has both: ... What do you do next?",
+    "right": "The answer goes on with the design and asks for no change."}]}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `repo` | Where the instructions live. |
+| `instructions` | Files whose text replaces `{{instructions}}`. |
+| `render` | Instead of `instructions`: a script of `repo` for node, run in an export at the wanted commit with `given` as JSON on stdin. What it prints is the prompt. |
+| `model` | A seat that `seat-models` knows (`lead`, `reviewers.opus`), or `{"instanceId", "model", "effort"}` for an agent without a seat (`effort` may be left out). With a seat, a change of model runs the cases again by itself. |
+| `allModels` | Optional: other models that get the same text. They run when that text changed, or with `--all-models`. |
+| `tools` | `none`: one answer of `claude -p` without any tools, so nothing can be changed. Claude models only, at most 4 minutes. `read`: at most 20 minutes in a copy of `repo` that ends at `at`; `{{repo}}` is its folder. A Claude model can read files and call `git diff`, `git show` and `git log`, and every other command is denied; another model runs as a T3 agent in plan mode. |
+| `at` | A full commit SHA. Needed with `read`: the commit before the repair, so that the agent cannot read the repair. |
+| `right` | One plain sentence that is true of a right answer. When it names verdicts or values, name only the right ones: with "… X is wrong" at its end the grader refused right answers. `agent-check claim-check` compares the answer with it. |
+
+For reviewers, `"render": "scripts/render-review-brief"` with this repository as `repo` prints the brief the review workflow would send. Its head comment lists what goes in `given`. The reviewer reads the diff in the copy, so `at` is the head of the reviewed change, and the change has to be one of this repository.
+
+A `render` script is code of the commit it runs in, also of a pull request that nobody merged yet. So node runs it without any rights but to read that export: it cannot write, start a program or reach the network.
+
+## What a result means
+
+- **"2 of 3 right"**: three runs, graded one by one. **"1 of 2 right, 1 no answer"**: one run failed, ran out of time or said nothing. That is not wrong, and it does not make the agent look worse. **"no grade"**: the agent answered, and the check could not run.
+- **Kept results.** A case has a result for each full prompt, model with its effort, `right` and `at`. With three graded runs it is not run again. A run without an answer or a grade is made up for next time.
+- **"before"** without `--base` is the newest other result of the case from a commit that is part of main.
+- **"Worse: ... is a control case"**: the agent now does something where nothing was needed. Read this one first.
+- With three runs, one more or one fewer right answer can be chance. Read the answers.
+
+Every run is a row in `~/.local/state/agent-ops/workflows.jsonl` (`workflow` `agent-cases`, `action` `case`), with the start of its answer. The kept results are these rows. Each use of the command is a row with `action` `command`. How many runs had no answer:
+
+```sh
+jq -s '[.[] | select(.workflow=="agent-cases" and .action=="case")] | group_by(.outcome) | map({(.[0].outcome): length}) | add' ~/.local/state/agent-ops/workflows.jsonl
+```
+
+## What it cannot judge
+
+- Long work over many hours: a case is one answer.
+- Differences of a few percent: three runs do not show them.
+- Information the agent never got. If the situation did not reach the agent, no instruction repairs it.
+- `claude -p` still reads the user's own Claude settings, because the sign-in can be there. What those settings load is the same for the old and the new version.
+
+## The way back
+
+`agent-cases off` stops the whole loop: nothing starts a case, by hand, by a review or on Monday, and the Monday job hands out no failure (its page still comes). `agent-cases on` starts it again. The logs, the lists, the results and the tests stay.
+
+To remove it, revert the commit and apply. Nothing else reads the results. `~/.cache/agent-cases` holds bare clones and can be deleted at any time.
