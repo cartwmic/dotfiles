@@ -90,7 +90,7 @@ class SkillFolderTest(unittest.TestCase):
         """A request for several things was lost, because an item quoted all of it and was finished when one of them was done."""
         personal = MD.split("**The question.**", 1)[1].split("{{ else }}", 1)[0]
         self.assertIn("One missing in an item that quotes them: `PARTIAL`", personal)
-        self.assertIn("Words that ask to do, try, show or change something are not answered by telling", personal)
+        self.assertIn("Words that ask to do, try or change something are not answered by telling", personal)
         self.assertIn("when a completed one is about the same subject, name it in the evidence, so that it can be opened again", personal)
 
     def test_a_request_that_stands_on_the_board_is_not_raised_because_its_work_is_not_finished(self):

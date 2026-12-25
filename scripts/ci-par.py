@@ -616,7 +616,7 @@ def main():
             return 2
         return run_change_shard(int(argv[1][0]))
     ap = arg_parser()
-    args = ap.parse_args()
+    args = ap.parse_intermixed_args()   # test-changed puts suites after a flag too
     if len(args.shards) > 1:
         ap.error(f"--shards takes one folder, not {len(args.shards)}: {' '.join(d for _, d in args.shards)}")
     flagged = flagged_suites(args)

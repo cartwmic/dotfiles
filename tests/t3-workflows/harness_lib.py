@@ -717,18 +717,17 @@ fs.writeFileSync(t3SendMode, 'ok');
 const setSendMode = (mode) => fs.writeFileSync(t3SendMode, mode);
 const t3Dir = path.join(tmpRoot, 't3-bin');
 fs.mkdirSync(t3Dir);
-// What `t3 workflow list` and `t3 usage limits` answer: { list: [...], limits: {...} }, or a missing key to fail.
+// What `t3 workflow list` answers: { list: [...] }, or no list to fail.
 const t3Answers = path.join(tmpRoot, 't3-answers.json');
 const setT3Answers = (answers) => fs.writeFileSync(t3Answers, JSON.stringify(answers));
-setT3Answers({ list: [], limits: { accounts: [] } });
+setT3Answers({ list: [] });
 const t3Text = `#!${process.execPath}
 const fs = require('fs');
-const asked = { 'workflow list': 'list', 'usage limits': 'limits' }[process.argv.slice(2, 4).join(' ')];
-if (asked) {
-  const answer = JSON.parse(fs.readFileSync(${JSON.stringify(t3Answers)}, 'utf8'))[asked];
-  if (answer) console.log(JSON.stringify(answer));
-  else console.error('no ' + asked);
-  process.exit(answer ? 0 : 1);
+if (process.argv.slice(2, 4).join(' ') === 'workflow list') {
+  const { list } = JSON.parse(fs.readFileSync(${JSON.stringify(t3Answers)}, 'utf8'));
+  if (list) console.log(JSON.stringify(list));
+  else console.error('no list');
+  process.exit(list ? 0 : 1);
 }
 let inp = '';
 process.stdin.on('data', (d) => { inp += d; }).on('end', () => {
