@@ -79,12 +79,12 @@ schedules:
     notes: "Review-gaps disposition every third day (skipped within 3 days of a completed run), read-only."
   steward-obligations:
     kind: t3-workflow
-    schedule: "every 8 hours (daily 04:00, 12:00, 20:00 America/Los_Angeles)"
+    schedule: "every 60 minutes"
     enabled: true
     hosts: [omarchy]
     approved_by: michael
     approved_at: "2026-12-24"
-    notes: "Audit of dropped asks, asked for every 8 hours and with no cost limit on 2026-12-24 (once a day from 2026-12-08): reads the owner's messages in any thread, the answers to them and his shartifacts comments; PRs, Plane and the machines are read only to check whether a thing was done. A few Haiku helpers, lead-seat judge, unvouched findings to the Coordinator. Model-free skip when the owner wrote nothing and nothing is due."
+    notes: "Audit of dropped asks, asked for hourly on 2026-12-24 (his message in Main), with no cost limit (each run logs what it cost): reads the owner's messages in any thread, the answers to them and his shartifacts comments; PRs, Plane and the machines are read only to check whether a thing was done. A few Haiku helpers, lead-seat judge, unvouched findings to the Coordinator. Model-free skip when the owner wrote nothing and nothing is due, and when an earlier run is still going."
   link-renew-daily:
     kind: t3-workflow
     schedule: "daily 05:15"

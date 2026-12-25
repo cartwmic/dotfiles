@@ -153,7 +153,8 @@ class T(unittest.TestCase):
         self.assertEqual([len(log_rows("standing-settle")) - settled0, len(log_rows("standing-settle-repeat")) - repeat0], [1, 2])
         run_id = json.loads((Path(out) / "standing-window.json").read_text())["run_id"]
         self.assertEqual([log_rows("standing-settle")[-1]["run_id"], log_rows("standing-settle-repeat")[-1]["run_id"]], [run_id, run_id])
-        out2, s2, new2 = w.cycle(1, verdicts={})
+        w.msg(iso(N0 + datetime.timedelta(minutes=30)))
+        out2, s2, new2 = w.cycle(1 / 24, new=[("an answered question", None)], verdicts={"an answered question": "DONE"}, chat=False)
         self.assertEqual((s2.returncode, new2), (0, []))
         self.assertEqual((Path(out2) / "NEW.tsv").read_text().strip(), "\t".join(standing.NEW_COLUMNS))
         self.assertEqual([r["id"] for r in w.ledger()], ["F20300103-1"])
@@ -251,9 +252,9 @@ class T(unittest.TestCase):
         out, s, new = w.cycle(1, new=[(thing, None, "say what each line means"), (thing, None, "show it on one screen", "2030-01-02T05:00:00Z"), (thing, None, "and send it at nine")], verdicts={"and send it at nine": "DONE"})
         self.assertEqual(s.returncode, 0, s.stderr)
         self.assertEqual([r["words"] for r in tsv_rows(Path(out) / "OBLIGATIONS.tsv")], ["show it on one screen", "say what each line means", "show it on one screen", "and send it at nine"])
-        self.assertEqual([(r["reason"], r["words"]) for r in new], [("new", "say what each line means"), ("new", "show it on one screen")])
+        self.assertEqual([(r["reason"], r["words"]) for r in new], [("standing", "show it on one screen"), ("new", "say what each line means"), ("new", "show it on one screen")])
         self.assertEqual([r["words"] for r in w.ledger()], ["show it on one screen", "say what each line means", "show it on one screen"])
-        self.assertEqual(w.cycle(2)[2], [], "nothing twice")
+        self.assertEqual([r["reason"] for r in w.cycle(2)[2]], ["standing"] * 3, "each stays one line")
 
     def test_a_request_made_again_is_judged_on_its_own_when_the_first_was_met(self):
         w, ask, later = self.w, "catch me up", "2030-01-02T17:00:00Z"
@@ -281,43 +282,36 @@ class T(unittest.TestCase):
         last = log_rows("standing-close")[-1]
         self.assertEqual((last["id"], last["state"], last["miss"]), ("NOPE2", "miss", True))
 
-    def test_an_open_finding_is_sent_again_at_day_3_and_day_7_and_not_between(self):
+    def test_a_told_finding_stands_in_one_line_a_day_until_it_is_done(self):
         w = self.w
         w.cycle(0, new=[("the nightly export job", None)])
-        seen = {}
-        for k in (1, 2):
-            self.assertFalse(w.inputs(k)["wake"], k)   # nothing new, nothing due: no model
-        for k in (3, 4, 5, 6, 7, 8):
-            info = w.inputs(k)
-            if not info["wake"]:
-                seen[k] = []
-                continue
+        self.assertFalse(w.inputs(1 / 24)["wake"], "nothing new and told today: no model")
+        for k in (1, 2, 3, 9):   # after the skipped days one line, not six
             out, s, new = w.cycle(k, chat=False)
-            self.assertEqual(s.returncode, 0, s.stderr)
-            seen[k] = [r["reason"] for r in new]
-        self.assertEqual(seen, {3: ["resend-3"], 4: [], 5: [], 6: [], 7: ["resend-7"], 8: []})
+            self.assertEqual(([r["reason"] for r in new], w.ledger()[0]["first_seen"]), (["standing"], "2030-01-03"), k)
+            self.assertFalse(w.inputs(k + 1 / 24)["wake"], k)
+        self.assertEqual(w.cycle(10, chat=False, verdicts={"the nightly export job": "DONE"})[2], [])
+        self.assertEqual(w.ledger(), [])
+        self.assertFalse(w.inputs(11)["wake"])
 
-    def test_a_skipped_day_3_sends_once_on_day_4_and_a_skipped_week_sends_one_resend_7(self):
+    def test_a_told_finding_is_not_judged_between_its_daily_lines(self):
         w = self.w
         w.cycle(0, new=[("the nightly export job", None)])
-        self.assertEqual([r["reason"] for r in w.cycle(4, chat=False)[2]], ["resend-3"])
-        self.assertFalse(w.inputs(5)["wake"])
-        w2 = World()
-        w2.cycle(0, new=[("the nightly export job", None)])
-        self.assertEqual([r["reason"] for r in w2.cycle(8, chat=False)[2]], ["resend-7"])
-        self.assertFalse(w2.inputs(9)["wake"])
+        w.msg(iso(N0 + datetime.timedelta(minutes=30)))
+        out, s, new = w.cycle(1 / 24, new=[("another", None)], chat=False)
+        self.assertEqual((s.returncode, [(r["target"], r["reason"]) for r in new]), (0, [("another", "new")]))
+        self.assertEqual(tsv_rows(Path(out) / "carry.tsv"), [])
+        self.assertEqual([r["target"] for r in w.ledger()], ["the nightly export job", "another"])
 
-    def test_a_changed_verdict_is_sent_the_same_one_is_not_and_gated_goes_quiet(self):
+    def test_a_verdict_that_moves_to_and_fro_sends_nothing_more_that_day(self):
         w = self.w
-        w.cycle(0, new=[("a", None), ("b", None)])
-        out, s, new = w.cycle(1, verdicts={"a": "PARTIAL", "b": "GATED"})
-        self.assertEqual([(r["target"], r["reason"]) for r in new], [("a", "changed")])
-        self.assertEqual({r["target"]: r["state"] for r in w.ledger()}, {"a": "open", "b": "tracked"})
-        self.assertEqual(w.cycle(2, verdicts={"a": "PARTIAL", "b": "GATED"})[2], [])
-        out, s, new = w.cycle(3, verdicts={"a": "DONE", "b": "DROPPED"})
-        self.assertEqual([(r["target"], r["reason"]) for r in new], [("b", "changed")])
-        self.assertEqual([r["target"] for r in w.ledger()], ["b"])
-        self.assertEqual(log_rows("standing-settle")[-1]["done"], 1)
+        w.cycle(0, new=[("a", None)])
+        sent = []
+        for k, v in ((1, "GATED"), (1 + 1 / 24, "PARTIAL"), (1 + 2 / 24, "DROPPED"), (2, "PARTIAL")):
+            w.msg(iso(N0 + k * DAY - datetime.timedelta(minutes=30)))
+            sent.append([(r["reason"], r["verdict"]) for r in w.cycle(k, verdicts={"a": v}, chat=False)[2]])
+        self.assertEqual(sent, [[], [("standing", "PARTIAL")], [], [("standing", "PARTIAL")]])
+        self.assertEqual(w.ledger()[0]["first_seen"], "2030-01-03")
 
     def test_a_request_somebody_still_works_on_is_not_sent_until_the_work_stops(self):
         w = self.w
@@ -347,7 +341,7 @@ class T(unittest.TestCase):
         self.assertTrue(w.ledger()[0]["pending"])
         stand("ack", "--run-id", json.loads((Path(out) / "standing-window.json").read_text())["run_id"])
         self.assertEqual(w.ledger()[0]["pending"], "")
-        self.assertFalse(w.inputs(2)["wake"])
+        self.assertFalse(w.inputs(1 + 1 / 24)["wake"])
 
     def test_close_clears_pending_so_a_closed_finding_wakes_nothing(self):
         w = self.w
@@ -355,33 +349,34 @@ class T(unittest.TestCase):
         stand("close", "F20300103-1", "--why", "no")
         self.assertFalse(w.inputs(1)["wake"])
 
-    # ---- three runs a day ----
-    def test_three_runs_a_day_read_every_message_once_also_after_a_skipped_and_a_failed_run(self):
+    # ---- a run every hour ----
+    def test_hourly_runs_read_every_message_once_also_after_a_skipped_and_a_failed_run(self):
         w, hour = self.w, datetime.timedelta(hours=1)
-        for n in range(80):   # one message an hour, from the start of the first window to after the end of the last
+        for n in range(24 + 8):   # one message an hour, from the start of the first window to after the end of the last
             w.msg(iso(N0 - DAY + n * hour), text=f"note {n}.")
         ends, read = [iso(N0 - DAY)], []
-        for run in (0, 1, 2, 4, 5, 6):   # eight hours apart; run 3 never started
+        for run in (0, 1, 2, 4, 5, 6):   # run 3 was skipped, because run 2 was still going
             if run == 5:
-                self.assertTrue(w.inputs(run / 3)["wake"])   # started, and never settled
+                self.assertTrue(w.inputs(run / 24)["wake"])   # started, and never settled
                 continue
-            out, s, _ = w.cycle(run / 3, new=[("the nightly export job", None)], chat=False)
+            out, s, _ = w.cycle(run / 24, new=[("the nightly export job", None)], chat=False)
             self.assertEqual(s.returncode, 0, s.stderr)
             win = json.loads((Path(out) / "standing-window.json").read_text())
-            self.assertEqual((win["start"], win["end"]), (ends[-1], iso(N0 + run * 8 * hour)))
+            self.assertEqual((win["start"], win["end"]), (ends[-1], iso(N0 + run * hour)))
             ends.append(win["end"])
             read += [m["text"] for m in json.loads((Path(out) / "threads" / "t-lead.json").read_text())["messages"]]
-        self.assertEqual(read, [f"note {n}." for n in range(24 + 6 * 8)])
+        self.assertEqual(read, [f"note {n}." for n in range(24 + 6)])
 
-    def test_three_runs_a_day_send_a_finding_once_and_each_reminder_once(self):
+    def test_hourly_runs_send_a_finding_once_and_then_one_line_a_day(self):
         w, sent = self.w, {}
-        for day in (0, 1, 3, 7, 8):
-            for run in range(day * 3, day * 3 + 3):
-                w.msg(iso(N0 + run * DAY / 3 - datetime.timedelta(hours=1)))   # so that every run wakes and checks the finding
-                out, s, new = w.cycle(run / 3, new=[("the nightly export job", None)], chat=False)
-                self.assertEqual(s.returncode, 0, s.stderr)
-                sent.update({run: [r["reason"] for r in new]} if new else {})
-        self.assertEqual(sent, {0: ["new"], 9: ["resend-3"], 21: ["resend-7"]})
+        for run in range(0, 60, 3):
+            w.msg(iso(N0 + run * DAY / 24 - datetime.timedelta(minutes=30)))   # so that every run wakes
+            out, s, new = w.cycle(run / 24, new=[("the nightly export job", None)], chat=False)
+            self.assertEqual(s.returncode, 0, s.stderr)
+            sent.update({run: [r["reason"] for r in new]} if new else {})
+        days = {k // 24 for k in sent}
+        self.assertEqual(([v for v in sent.values()], len(days) >= 2), ([["new"]] + [["standing"]] * (len(sent) - 1), True))
+        self.assertLessEqual(len(sent), 4)
 
     def test_ids_of_one_day_do_not_repeat_when_an_earlier_finding_was_closed(self):
         w = self.w
@@ -402,8 +397,7 @@ class T(unittest.TestCase):
 
     def test_an_id_seen_only_in_the_open_list_is_not_given_again_either(self):
         w = self.w
-        w.watchdog_row("2030-01-02T00:00:00.000Z", "t-lead")
-        self.assertEqual(w.cycle(0, new=[("one", None)])[2], [])   # held: in the list, in no message
+        self.assertEqual(w.cycle(0, new=[("one", None)], verdicts={"one": "GATED"})[2], [])   # in work: in the list, in no message
         w.msg(iso(N0 + DAY / 3 - datetime.timedelta(hours=1)))
         w.cycle(1 / 3, verdicts={"one": "DONE"}, chat=False)
         w.msg(iso(N0 + 2 * DAY / 3 - datetime.timedelta(hours=1)))
@@ -480,7 +474,7 @@ class T(unittest.TestCase):
         out, s, new = w.cycle(0, new=[("the nightly export job", None)])
         self.assertEqual(new, [])
         self.assertEqual((w.ledger()[0]["noticed"], w.ledger()[0]["last_sent"]), ("1", ""))
-        self.assertEqual(w.cycle(3, chat=False)[2][0]["reason"], "resend-3")
+        self.assertEqual(w.cycle(3, chat=False)[2][0]["reason"], "standing")
 
     def test_only_a_line_to_the_coordinator_at_or_after_the_ask_marks_a_thread(self):
         for kw in ({"action": "watchdog-delivery"}, {"outcome": "reminded"}):
@@ -540,8 +534,8 @@ class T(unittest.TestCase):
         w.cycle(0, new=[("x", None)])
         reader = support.fake_executable(Path(support.SCRATCH) / "session-cost", 'echo "$*" >> "$0.calls"\necho "window: list \\$12.50"\n')   # one left on PATH is not run
         for wakes in (False, True):
-            w.chat(1) if wakes else None
-            info = w.inputs(1, env={"PATH": "%s:%s" % (reader.parent, os.environ["PATH"])})
+            w.msg(iso(N0 + datetime.timedelta(minutes=30))) if wakes else None
+            info = w.inputs(1 / 24, env={"PATH": "%s:%s" % (reader.parent, os.environ["PATH"])})
             self.assertEqual(info["wake"], wakes)
             self.assertNotIn("cost", json.dumps(info))
         self.assertFalse(Path(str(reader) + ".calls").exists())

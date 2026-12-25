@@ -81,9 +81,17 @@ class SkillFolderTest(unittest.TestCase):
     def test_an_explanation_does_not_answer_a_complaint_and_a_study_of_the_subject_does_not_hold_it(self):
         """A request was lost because the reasons he was given counted as the answer, and an item that studied the subject as its place on the board."""
         personal = MD.split("**The question.**", 1)[1].split("{{ else }}", 1)[0]
-        self.assertIn("has only two ways to a yes, unless the owner took it back: an open item that quotes it, or live. Reasons, figures or a plan are no answer to it, and neither work under way nor an open card makes it `GATED`.", personal)
-        self.assertIn("An item that does not quote them and only studies the subject, or holds another request about it, is no yes.", personal)
+        self.assertIn("has only two ways to a yes, unless the owner took it back: an open item that quotes it and whose \"Finished when\" covers it, or live. Reasons, figures or a plan are no answer to it.", personal)
+        self.assertIn("With no yes, a complaint is `PARTIAL` or `DROPPED`, never `GATED`", personal)
+        self.assertIn("one that leaves a part out, only studies the subject, or holds another request about it, is no yes.", personal)
         self.assertIn("a study of the subject is neither", personal)
+
+    def test_an_item_holds_a_request_only_as_far_as_its_finish_line_covers_it(self):
+        """A request for several things was lost, because an item quoted all of it and was finished when one of them was done."""
+        personal = MD.split("**The question.**", 1)[1].split("{{ else }}", 1)[0]
+        self.assertIn("One missing in an item that quotes them: `PARTIAL`", personal)
+        self.assertIn("Words that ask to do, try, show or change something are not answered by telling", personal)
+        self.assertIn("when a completed one is about the same subject, name it in the evidence, so that it can be opened again", personal)
 
     def test_a_request_that_stands_on_the_board_is_not_raised_because_its_work_is_not_finished(self):
         personal = MD.split("**The question.**", 1)[1].split("{{ else }}", 1)[0]

@@ -316,6 +316,15 @@ class RoleCost(unittest.TestCase):
         self.cost(bucket("claude", "claude-a", 1, 1, 1, 1))
         self.stops("no turn", DAY)
 
+    def test_one_thread_costs_what_its_own_turns_since_a_time_cost(self):
+        self.turn("Seat: Lead", "claudeAgent", "claudeAgent", dict(usage(1, 1, 1, 1, "claude-a"), otherUsage={"inputTokens": 40, "outputTokens": 2}))   # t2, 12:00
+        self.turn("Seat: Lead", "claudeAgent", "claudeAgent", usage(3, 3, 3, 3, "claude-a"))
+        self.cost(bucket("claude", "claude-a", 4, 8, 12, 16))
+        for more, dollars, turns, helpers in (((), 10.0, 1, 42), (("--after", DAY + "T12:00:00Z"), 10.0, 1, 42), (("--after", DAY + "T12:00:01Z"), 0, 0, 0)):
+            result = self.run_it("--thread", "t2", "--since", DAY, *more)
+            self.assertEqual((result.returncode, json.loads(result.stdout)), (0, {"dollars": dollars, "turns": turns, "helperTokens": helpers, "turnsWithoutTokens": 0}), result.stderr)
+        self.assertEqual(self.run_it("--after", DAY + "T12:00:00Z").returncode, 2)
+
     def test_refuses_days_it_cannot_read(self):
         for args in (("--since", "yesterday"), ("--since", "2026-12-22", "--until", "2026-12-21")):
             with self.subTest(args):

@@ -7,7 +7,9 @@ every model of its provider. Cost with no matching turn is "not placed", so the 
 T3's `otherUsage` (helper work inside a turn) names no model or kind of token, so it is not used.
 A thread's role is the `Seat:` line at the top of its first user message, else the T3 instance it ran on.
 
-It runs only when somebody asks, reads T3's database without writing to it, and shows no message text. Exit 0: done, or T3 has no cost for those days. Exit 1: T3 is
+role-cost --thread ID [--after TIME]: one line of JSON, what one thread cost, for a job that logs its own runs. With TIME, only turns that finished at or after it count. `dollars` is the thread's own turns. `helperTokens` is T3's `otherUsage` of the same turns: helper work, for which T3 names no model, so it has no price here.
+
+It reads T3's database without writing to it, and shows no message text. Exit 0: done, or T3 has no cost for those days. Exit 1: T3 is
 missing or keeps its records in another way; it says what is missing and prints no figure. Exit 2: a day it cannot read.
 """
 import argparse
@@ -30,7 +32,7 @@ SAME_MODEL = {"gemini-helium": "gemini-4-helium"}   # what turns call it: what t
 # Turns have no index on time, and reading them all takes over 10 seconds when the disk is cold. So this starts from the threads (cross join keeps that order): T3 updates
 # a thread whenever one of its turns finishes, so a thread last updated before the first day has no turn in it.
 TURNS = """
-    select t.thread_id, substr(t.completed_at, 1, 10), json_extract(t.payload_json, '$.turnTokenUsage'), p.driver, p.provider_instance_id
+    select t.thread_id, substr(t.completed_at, 1, 10), json_extract(t.payload_json, '$.turnTokenUsage'), p.driver, p.provider_instance_id, t.completed_at
     from orchestration_v2_projection_provider_threads p cross join orchestration_v2_projection_provider_turns t on t.provider_thread_id = p.provider_thread_id
     where p.updated_at >= ? and t.completed_at >= ? and t.completed_at < ?"""
 FIRST_MESSAGE = """
@@ -91,8 +93,9 @@ def role_of(db, thread, driver, instance):
     return ("no role named" if instance in (None, driver) else instance.removeprefix("seat-")), bool(row)
 
 
-def read_turns(since, until):
-    """{(day, provider): {model or None: {role: {kind: tokens}}}}, the number of finished turns, and how many of them have no token count."""
+def read_turns(since, until, one=None):
+    """{(day, provider): {model or None: {role: {kind: tokens}}}}, the number of finished turns, and how many of them have no token count.
+    With `one` (a Counter with a thread and a time) that thread's turns since then have the role "this", every other turn "others", and it counts them and the tokens of their helpers."""
     path = os.path.join(os.environ.get("T3CODE_HOME") or os.path.expanduser("~/.t3"), "userdata", "statev2.sqlite")
     if not os.path.isfile(path):
         raise Stop("T3's database is not at %s" % path)
@@ -102,8 +105,13 @@ def read_turns(since, until):
     try:
         db = sqlite3.connect("file:%s?mode=ro" % path.replace("%", "%25").replace("?", "%3f").replace("#", "%23"), uri=True)
         turns = db.execute(TURNS, (since.isoformat(), since.isoformat(), (until + datetime.timedelta(days=1)).isoformat())).fetchall()
-        for thread, day, usage, driver, instance in turns:
+        for thread, day, usage, driver, instance, done in turns:
             usage = json.loads(usage) if usage else None
+            this = one and thread == one["thread"] and done >= one["after"]
+            if this:
+                one["turns"] += 1
+                one["turnsWithoutTokens"] += usage is None or usage.get("usageStatus") == "unavailable"
+                one["helperTokens"] += sum(((usage or {}).get("otherUsage") or {}).values())
             if usage is None or need(usage, "usageStatus", where) == "unavailable":
                 empty += 1
                 continue
@@ -115,7 +123,7 @@ def read_turns(since, until):
                 roles[thread], has_message = role_of(db, thread, driver, instance)
                 found = found or has_message
             for model in usage.get("models") or [None]:
-                tokens[day, provider][model][roles[thread]].update(input=max(0, total - cached - written), cacheRead=cached, cacheWrite=written, output=output)
+                tokens[day, provider][model][("this" if this else "others") if one else roles[thread]].update(input=max(0, total - cached - written), cacheRead=cached, cacheWrite=written, output=output)
         db.close()
     except sqlite3.Error as error:
         raise Stop("T3's database cannot be read as before: %s" % error)
@@ -199,7 +207,17 @@ def main():
     parser = argparse.ArgumentParser(prog="role-cost", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     for name, text in (("--since", "first UTC day"), ("--until", "last UTC day")):
         parser.add_argument(name, metavar="DAY", type=datetime.date.fromisoformat, default=today(), help=text + ", YYYY-MM-DD (default: today)")
+    parser.add_argument("--thread", metavar="ID", help="only this thread, as one line of JSON")
+    parser.add_argument("--after", metavar="TIME", type=datetime.datetime.fromisoformat, help="with --thread: only turns that finished at or after TIME")
     days = parser.parse_args()
+    one = None
+    if days.after and not (days.thread and days.after.tzinfo):
+        parser.error("--after needs --thread, and a time with its zone")
+    if days.thread:
+        after = days.after and days.after.astimezone(datetime.timezone.utc)
+        days.since = after.date() if after else days.since
+        one = collections.Counter(turns=0, helperTokens=0, turnsWithoutTokens=0)
+        one["thread"], one["after"] = days.thread, after.strftime("%Y-%m-%dT%H:%M:%S") if after else str(days.since)
     if days.since > days.until:
         parser.error("--since %s is after --until %s" % (days.since, days.until))
     t3 = None
@@ -209,8 +227,12 @@ def main():
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         except OSError as error:
             raise Stop("t3 cannot be started: %s" % ("command not found" if isinstance(error, FileNotFoundError) else error.strerror))
-        turns = read_turns(days.since, days.until)
-        report(days.since, days.until, *read_cost(t3), *turns)
+        turns = read_turns(days.since, days.until, one)
+        if one:
+            dollars = round(share(read_cost(t3)[1], turns[0])["this"], 2)
+            print(json.dumps({"dollars": dollars, **{key: one[key] for key in ("turns", "helperTokens", "turnsWithoutTokens")}}))
+        else:
+            report(days.since, days.until, *read_cost(t3), *turns)
     except Stop as stop:
         print("role-cost: %s." % stop, file=sys.stderr)
         return 1
