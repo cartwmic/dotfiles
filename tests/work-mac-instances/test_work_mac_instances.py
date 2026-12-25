@@ -5,6 +5,7 @@ import atexit
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -14,6 +15,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
 import golden_effects  # noqa: E402  (records each run of the script when GOLDEN_EFFECTS_DIR is set; tests/support/golden_effects.py)
+import old_suite  # noqa: E402
+import source_tree  # noqa: E402
 golden_effects.install()
 
 HERE = Path(__file__).resolve().parent
@@ -58,12 +61,23 @@ def write_exec(path, text):
 _PROTO = []
 
 
-def prototype():
-    """Build the seed repository, its bare remote and a clone of it once; every test copies them (see make_source)."""
-    if _PROTO:
-        return _PROTO[0]
-    base = Path(os.path.realpath(tempfile.mkdtemp(prefix="wmi-proto.")))
-    atexit.register(shutil.rmtree, base, True)
+def _needed_templates(seed):
+    """The .chezmoitemplates files reachable from `seed` (transitively), so chezmoi parses only templates the seed can call."""
+    tmpl_dir = DOTFILES / ".chezmoitemplates"
+    all_names = {p.name for p in tmpl_dir.iterdir() if p.is_file()}
+    roots = [seed / "run_after_75_instances_reconcile.sh.tmpl", seed / ".chezmoiignore",
+             *(p for p in (seed / "dot_local/share/instances/launchd").rglob("*") if p.is_file())]
+    needed, queue = set(), [p.read_text(errors="replace") for p in roots]
+    while queue:
+        text = queue.pop()
+        for name in all_names - needed:
+            if re.search(r"[\"'`]" + re.escape(name) + r"[\"'`]", text):
+                needed.add(name)
+                queue.append((tmpl_dir / name).read_text(errors="replace"))
+    return sorted(needed)
+
+
+def _build_prototype(base, final):
     (base / "gitconfig").write_text("")
     env = dict(os.environ, GIT_CONFIG_GLOBAL=str(base / "gitconfig"), GIT_CONFIG_NOSYSTEM="1", GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com",
                GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com", GIT_TERMINAL_PROMPT="0")
@@ -73,15 +87,23 @@ def prototype():
     seed = base / "seed"
     (seed / "dot_local/share/instances").mkdir(parents=True)
     shutil.copytree(DOTFILES / "dot_local/share/instances/launchd", seed / "dot_local/share/instances/launchd")
-    shutil.copytree(DOTFILES / ".chezmoitemplates", seed / ".chezmoitemplates")
     shutil.copytree(DOTFILES / ".texts", seed / ".texts")
     (seed / "dot_local/user_scripts").mkdir(parents=True)
     shutil.copy(DOTFILES / "dot_local/user_scripts/executable_instances_reconcile.sh", seed / "dot_local/user_scripts/")
-    # The seat policy the seat templates (.chezmoitemplates/fleet_seat, pi_settings_desired) `include` by this source path: without it they fail to render on work-mac.
-    (seed / "dot_local/share/agent-harness/seats").mkdir(parents=True)
-    shutil.copy(DOTFILES / "dot_local/share/agent-harness/seats/seats.json", seed / "dot_local/share/agent-harness/seats/")
     shutil.copy(DOTFILES / "run_after_75_instances_reconcile.sh.tmpl", seed)
     shutil.copy(DOTFILES / ".chezmoiignore", seed)
+    if old_suite.OLD:
+        shutil.copytree(DOTFILES / ".chezmoitemplates", seed / ".chezmoitemplates")
+        # The seat policy the seat templates (.chezmoitemplates/fleet_seat, pi_settings_desired) `include` by this source path: without it they fail to render on work-mac.
+        (seed / "dot_local/share/agent-harness/seats").mkdir(parents=True)
+        shutil.copy(DOTFILES / "dot_local/share/agent-harness/seats/seats.json", seed / "dot_local/share/agent-harness/seats/")
+    else:
+        (seed / ".chezmoitemplates").mkdir()
+        for name in _needed_templates(seed):
+            shutil.copy(DOTFILES / ".chezmoitemplates" / name, seed / ".chezmoitemplates" / name)
+        if any("seats.json" in (seed / ".chezmoitemplates" / name).read_text(errors="replace") for name in os.listdir(seed / ".chezmoitemplates")):
+            (seed / "dot_local/share/agent-harness/seats").mkdir(parents=True)
+            shutil.copy(DOTFILES / "dot_local/share/agent-harness/seats/seats.json", seed / "dot_local/share/agent-harness/seats/")
     (seed / "dot_decoy").write_text("decoy\n")  # a file that a full apply would create; the script must never apply it
     write_exec(seed / "run_after_99_decoy.sh", '#!/bin/sh\necho ran > "$HOME/DECOY_RAN"\n')
     write_exec(seed / ".install-password-manager.sh", '#!/bin/sh\npwd > "$STUB_DIR/HOOK_PWD"\n')
@@ -92,6 +114,23 @@ def prototype():
     git("init", "-q", "--bare", "-b", "main", str(base / "remote.git"), cwd=base)
     git("push", "-q", str(base / "remote.git"), "main", cwd=seed)
     git("clone", "-q", str(base / "remote.git"), str(base / "source"), cwd=base)
+    if base != final:
+        cfg = base / "source/.git/config"
+        cfg.write_text(cfg.read_text().replace(str(base / "remote.git"), str(final / "remote.git")))
+
+
+def prototype():
+    """Build the seed repository, its bare remote and a clone of it once (shared across processes via DOTFILES_TEST_SOURCE_DIR when set); every test copies them (see make_source)."""
+    if _PROTO:
+        return _PROTO[0]
+    shared = source_tree.shared_root()
+    if shared is not None and not old_suite.OLD:
+        key = hashlib.sha256(os.path.realpath(str(DOTFILES)).encode()).hexdigest()[:16]
+        base = source_tree.build_once(Path(os.path.realpath(str(shared))) / ("wmi-proto-" + key), _build_prototype)
+    else:
+        base = Path(os.path.realpath(tempfile.mkdtemp(prefix="wmi-proto.")))
+        atexit.register(shutil.rmtree, base, True)
+        _build_prototype(base, base)
     _PROTO.append(base)
     return base
 
