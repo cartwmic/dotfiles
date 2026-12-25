@@ -2436,12 +2436,6 @@ class KubectlCluster(Cluster):
     def argv(self, kargs):
         return ["kubectl", "--kubeconfig", self.cfg["kubeconfig"], "--context", self.cfg["context"], "-n", self.cfg["namespace"], *kargs]
 
-    def run(self, kargs, stdin=b"", timeout=None):
-        return subprocess.run(self.argv(kargs), input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
-
-    def popen(self, kargs, stdin, stdout):
-        return subprocess.Popen(self.argv(kargs), stdin=stdin, stdout=stdout, stderr=subprocess.STDOUT)
-
     def configured(self):
         return os.path.exists(self.cfg["kubeconfig"])
 
