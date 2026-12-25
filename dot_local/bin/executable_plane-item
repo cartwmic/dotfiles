@@ -518,10 +518,12 @@ def read_text(args):
     return sys.stdin.read() if args.text == "-" else args.text
 
 
-def log(args, started, outcome, error):
+def log(args, started, outcome, error, count=None):
     path = Path(os.environ.get("PLANE_ITEM_LOG") or Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "agent-harness/plane-item.jsonl")
     record = {"ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "script": "plane-item", "command": args.command, "item": args.item,
               "state": getattr(args, "state", None), "outcome": outcome, "duration_ms": round((time.monotonic() - started) * 1000), "error": error}
+    if count is not None:
+        record["count"] = count
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a") as handle:
@@ -568,7 +570,7 @@ def parser():
 
 def main(argv=None):
     args = parser().parse_args(argv)
-    started, error, logged = time.monotonic(), None, None
+    started, error, logged, count = time.monotonic(), None, None, None
     try:
         if args.command == "add":
             if not re.fullmatch(PROJECT, args.item):
@@ -595,7 +597,7 @@ def main(argv=None):
             print(json.dumps(show(plane, args.item, not args.no_comments)))
         elif args.command == "list":
             rows = list_items(plane, args.item, args.state)
-            args.item, outcome = args.item.upper(), "listed"
+            args.item, outcome, count = args.item.upper(), "listed", len(rows)
             if args.json:
                 print(json.dumps(rows))
             else:
@@ -613,7 +615,7 @@ def main(argv=None):
         else:
             outcome = transition(plane, args.item, args.state, args.group, args.owner_has, args.signed_off)
             print("%s %s: %s" % (args.item, outcome, args.state))
-        log(args, started, outcome, None)
+        log(args, started, outcome, None, count)
         return 0
     except Usage as exc:
         error, code = str(exc), 2

@@ -1360,18 +1360,43 @@ for (const [answer, model, effort] of [
   if (!logRows().filter((x) => x.outcome === 'model-chosen').at(-1).detail.startsWith(`${model}. `)) fail('the choice is logged with its reason');
 }
 same(roomiest([neon], 'not json', 0).seat.model, neon.model, 'an answer that is no JSON');
-// Logged burn-rate headroom overrides raw remainingPercent/hours and respects the 15% 5h floor.
+// Logged burn-rate headroom overrides raw remainingPercent/hours and respects live & logged 15% 5h floors, total reading age, and weekly resets.
 const leadRow = seatModels.lead;
+const nowMs = Date.now();
+const futureReset = new Date(nowMs + 3600_000).toISOString();
+const pastReset = new Date(nowMs - 60_000).toISOString();
 const loggedHeadroom = [
-  { driver: 'claudeAgent', kind: 'weekly', scope: '', state: 'low', left: 50, headroomPerHour: -1.5, mayUsePerHour: 1.0, sessionLeft: 80 },
-  { driver: 'antigravity', kind: 'weekly', scope: '', state: 'ok', left: 30, headroomPerHour: 0.74, mayUsePerHour: 1.39, sessionLeft: 50 },
+  { driver: 'claudeAgent', kind: 'weekly', scope: '', state: 'low', left: 50, headroomPerHour: -1.5, mayUsePerHour: 1.0, sessionLeft: 80, resetsAt: futureReset, ageMinutes: 5 },
+  { driver: 'antigravity', kind: 'weekly', scope: '', state: 'ok', left: 30, headroomPerHour: 0.74, mayUsePerHour: 1.39, sessionLeft: 50, resetsAt: futureReset, ageMinutes: 5 },
 ];
-same(roomiest([leadRow, neon], JSON.stringify(limits(50, 30)), Date.now(), loggedHeadroom).seat.model, neon.model, 'recent headroom beats raw remaining%');
-const loggedShortBlocked = [
-  { driver: 'claudeAgent', kind: 'weekly', scope: '', state: 'ok', left: 50, headroomPerHour: 0.2, mayUsePerHour: 1.0, sessionLeft: 80 },
-  { driver: 'antigravity', kind: 'weekly', scope: '', state: 'ok', left: 30, headroomPerHour: 0.9, mayUsePerHour: 1.39, sessionLeft: 7, sessionResetsAt: new Date(Date.now() + 3600_000).toISOString() },
+same(roomiest([leadRow, neon], JSON.stringify(limits(50, 30)), nowMs, { scanAt: nowMs - 10 * 60_000, allowances: loggedHeadroom }).seat.model, neon.model, 'recent headroom beats raw remaining%');
+// Live 5h floor blocks Neon even when the hourly log row still showed 50% session left.
+same(roomiest([leadRow, neon], JSON.stringify(limits(50, 30, 5)), nowMs, { scanAt: nowMs - 10 * 60_000, allowances: loggedHeadroom }).seat.model, leadRow.model, 'live 5h session <15% overrides stale logged 5h share');
+// A reading whose pre-scan ageMinutes pushes total age past 2h, or whose weekly resetsAt has passed, is skipped.
+const expiredLogged = [
+  { driver: 'claudeAgent', kind: 'weekly', scope: '', state: 'ok', left: 50, headroomPerHour: 0.2, mayUsePerHour: 1.0, sessionLeft: 80, resetsAt: futureReset, ageMinutes: 10 },
+  { driver: 'antigravity', kind: 'weekly', scope: '', state: 'ok', left: 30, headroomPerHour: 0.9, mayUsePerHour: 1.39, sessionLeft: 80, resetsAt: futureReset, ageMinutes: 70 },
 ];
-same(roomiest([leadRow, neon], JSON.stringify(limits(50, 90, 7)), Date.now(), loggedShortBlocked).seat.model, leadRow.model, '5h session <15% blocks logged pick');
+same(roomiest([leadRow, neon], JSON.stringify(limits(50, 90)), nowMs, { scanAt: nowMs - 60 * 60_000, allowances: expiredLogged }).seat.model, leadRow.model, 'reading age >2h (scanAge + ageMinutes) is ignored');
+const resetLogged = [
+  { driver: 'claudeAgent', kind: 'weekly', scope: '', state: 'ok', left: 50, headroomPerHour: 0.2, mayUsePerHour: 1.0, sessionLeft: 80, resetsAt: futureReset, ageMinutes: 0 },
+  { driver: 'antigravity', kind: 'weekly', scope: '', state: 'ok', left: 30, headroomPerHour: 0.9, mayUsePerHour: 1.39, sessionLeft: 80, resetsAt: pastReset, ageMinutes: 0 },
+];
+same(roomiest([leadRow, neon], JSON.stringify(limits(50, 90)), nowMs, { scanAt: nowMs - 5 * 60_000, allowances: resetLogged }).seat.model, leadRow.model, 'weekly resetsAt in the past is ignored');
+// End-to-end: writing an allowances row to workflows.jsonl actually drives steward-obligations model selection, ignoring test rows and respecting the live 5h floor.
+const wfLogPath = path.join(tmpState, 'agent-ops', 'workflows.jsonl');
+fs.mkdirSync(path.dirname(wfLogPath), { recursive: true });
+fs.appendFileSync(wfLogPath, JSON.stringify({ utc: new Date(nowMs - 10 * 60_000).toISOString(), workflow: 'watchdog-hourly', action: 'allowances', outcome: 'ok', allowances: loggedHeadroom }) + '\n');
+fs.appendFileSync(wfLogPath, JSON.stringify({ utc: new Date(nowMs - 2 * 60_000).toISOString(), workflow: 'watchdog-hourly', action: 'allowances', test: true, outcome: 'warned', allowances: [{ driver: 'claudeAgent', kind: 'weekly', scope: '', state: 'ok', left: 99, headroomPerHour: 9.9 }] }) + '\n');
+setStanding(woke);
+setT3Answers({ list: [], limits: limits(90, 10, 80) }); // raw limits favor Claude (90% vs 10%), but logged headroom favors Neon (+0.74 vs -1.5)
+r = await runAsync(NAME, {});
+same([r.result.outcome, r.calls[0].opts.model.model], ['healthy', neon.model], 'steward-obligations reads workflows.jsonl headroom and ignores test rows');
+if (!logRows().filter((x) => x.outcome === 'model-chosen').at(-1).detail.includes('pts/h headroom (recent pace)')) fail('model-chosen log reflects recent-pace headroom');
+setStanding(woke);
+setT3Answers({ list: [], limits: limits(90, 10, 5) }); // live 5h session on Neon dropped to 5% -> falls back to Claude
+r = await runAsync(NAME, {});
+same([r.result.outcome, r.calls[0].opts.model.model], ['healthy', lead], 'steward-obligations enforces live 5h floor over logged row');
 
 // what the run cost stands in its log, and a cost nobody can tell stops nothing
 const cost = () => logRows().filter((x) => x.outcome === 'run-cost').at(-1).detail;

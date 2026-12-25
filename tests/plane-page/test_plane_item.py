@@ -532,10 +532,12 @@ class PlaneItemTests(unittest.TestCase):
             "created_at": "2026-12-24T01:00:00Z", "updated_at": "2026-12-25T02:00:00Z",
         })
         self.assertEqual((rows[1]["state"], rows[1]["start_date"], rows[1]["labels"]), ("In Progress", "2026-12-30", ["ops"]))
-        # Case-insensitive --state filter returns only matching items across pages.
+        # Case-insensitive --state filter returns full item fields across pages and logs result count without titles.
         todo_r = self.run_script("list", "WORK", "--state", "todo", "--json")
         self.assertEqual(todo_r.returncode, 0, todo_r.stderr)
-        self.assertEqual([r["key"] for r in json.loads(todo_r.stdout)], ["WORK-1", "WORK-3", "WORK-4", "WORK-5"])
+        todo_rows = json.loads(todo_r.stdout)
+        self.assertEqual([r["key"] for r in todo_rows], ["WORK-1", "WORK-3", "WORK-4", "WORK-5"])
+        self.assertEqual(todo_rows[0], rows[0])
         # Plain text output without --json.
         plain = self.run_script("list", "WORK", "--state", "In Progress")
         self.assertEqual((plain.returncode, plain.stdout.strip()), (0, "WORK-2 [In Progress] secret item title 2"))
@@ -544,10 +546,11 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual(self.run_script("list", "NOPE", "--json").returncode, 1)
         self.assertEqual(self.run_script("list", "WORK-1", "--json").returncode, 2)
         self.assertEqual(self.run_script("list", "WORK", "--state", " ", "--json").returncode, 2)
-        # Log records command and outcome without titles.
+        # Log records command, outcome, and item count without titles.
         listed_rows = [r for r in self.rows() if r["command"] == "list" and r["outcome"] == "listed"]
         self.assertEqual(len(listed_rows), 3)
-        self.assertEqual((listed_rows[1]["item"], listed_rows[1]["state"]), ("WORK", "todo"))
+        self.assertEqual((listed_rows[1]["item"], listed_rows[1]["state"], listed_rows[1]["count"]), ("WORK", "todo", 4))
+        self.assertEqual(listed_rows[2]["count"], 1)
         self.assertNotIn("secret item title", self.log.read_text())
 
     def test_the_record_survives_the_terminal_per_log_probe(self):

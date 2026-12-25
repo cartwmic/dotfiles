@@ -14,7 +14,7 @@ with this command. chezmoi creates the file once, when it is missing, and never 
     seat-models check                             the same rules the workflow loader applies; exit 1 with the reason
     seat-models undo                              swap the file with its .bak
 
-SEAT is a top-level seat (coordinator, lead, ...) or reviewers.NAME.
+SEAT is a top-level seat (coordinator, lead, ...), reviewers.NAME, or lead_rotation.NAME.
 SEAT_MODELS_PATH points the command at another file (tests do). Exit 0 ok, 1 the file or the change is refused, 2 a bad command line.
 
 Every command adds one JSON line to the log (design principle 14): id, utc, action, seat, from, to, outcome, reason, exit, duration_ms.
@@ -190,44 +190,32 @@ def validate(raw, policy):
             check_instance(seat, raw[seat]["instanceId"], seat)
             check_effort(seat, raw[seat], policy)
             check_model(seat, raw[seat], policy)
-    reviewers = raw.get("reviewers")
-    if not isinstance(reviewers, list) or not reviewers:
-        raise ValueError("reviewers must list at least one reviewer")
-    seen = set()
-    for i, r in enumerate(reviewers):
-        _check_seat("reviewers[%d]" % i, r)
-        check_instance("reviewers[%d]" % i, r["instanceId"], None)
-        check_effort("reviewers[%d]" % i, r, policy)
-        check_model("reviewers[%d]" % i, r, policy)
-        name = r.get("name")
-        if not _text(name) or not re.fullmatch(r"[a-z0-9-]+", name):
-            raise ValueError("reviewers[%d].name must be lowercase letters, digits or dashes" % i)
-        if name in seen:
-            raise ValueError("reviewers[%d].name %s is used twice" % (i, name))
-        seen.add(name)
-    if "lead_rotation" in raw:
-        rotation = raw.get("lead_rotation")
-        if not isinstance(rotation, list) or not rotation:
-            raise ValueError("lead_rotation must list at least one entry")
-        seen_rotation = set()
-        for i, r in enumerate(rotation):
-            _check_seat("lead_rotation[%d]" % i, r)
-            check_instance("lead_rotation[%d]" % i, r["instanceId"], None)
-            check_effort("lead_rotation[%d]" % i, r, policy)
-            check_model("lead_rotation[%d]" % i, r, policy)
+    def check_named_list(key, entries, empty_msg, allow_tags):
+        if not isinstance(entries, list) or not entries:
+            raise ValueError(empty_msg)
+        seen = set()
+        for i, r in enumerate(entries):
+            _check_seat("%s[%d]" % (key, i), r)
+            check_instance("%s[%d]" % (key, i), r["instanceId"], None)
+            check_effort("%s[%d]" % (key, i), r, policy)
+            check_model("%s[%d]" % (key, i), r, policy)
             name = r.get("name")
             if not _text(name) or not re.fullmatch(r"[a-z0-9-]+", name):
-                raise ValueError("lead_rotation[%d].name must be lowercase letters, digits or dashes" % i)
-            if name in seen_rotation:
-                raise ValueError("lead_rotation[%d].name %s is used twice" % (i, name))
-            seen_rotation.add(name)
-            if "tags" in r:
+                raise ValueError("%s[%d].name must be lowercase letters, digits or dashes" % (key, i))
+            if name in seen:
+                raise ValueError("%s[%d].name %s is used twice" % (key, i, name))
+            seen.add(name)
+            if allow_tags and "tags" in r:
                 tags = r["tags"]
                 if not isinstance(tags, list):
-                    raise ValueError("lead_rotation[%d].tags must be an array of tags" % i)
+                    raise ValueError("%s[%d].tags must be an array of tags" % (key, i))
                 for tag in tags:
                     if not _text(tag) or not re.fullmatch(r"[a-z0-9-]+", tag):
-                        raise ValueError("lead_rotation[%d].tags entry must be lowercase letters, digits or dashes" % i)
+                        raise ValueError("%s[%d].tags entry must be lowercase letters, digits or dashes" % (key, i))
+
+    check_named_list("reviewers", raw.get("reviewers"), "reviewers must list at least one reviewer", False)
+    if "lead_rotation" in raw:
+        check_named_list("lead_rotation", raw.get("lead_rotation"), "lead_rotation must list at least one entry", True)
 
 
 def parse_unique(text):

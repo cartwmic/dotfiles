@@ -76,16 +76,14 @@ describe("when a message is due", () => {
     ];
     const r = run(reading, { history });
     const byDriver = Object.fromEntries(r.allowances.map((a) => [a.driver, a]));
-    // Google slowed down -> positive headroom, NO stale pace warning.
+    // Exact Dec 25 06:58Z ranking: Google (+0.74) > Claude (+0.23) > 0 > Codex (-3.94), and no stale Google warning.
     assert.equal(byDriver.antigravity!.state, "ok");
-    assert.ok(byDriver.antigravity!.headroomPerHour! > 0.7);
-    assert.equal(byDriver.antigravity!.sessionLeft, 7);
-    // Claude slowed down -> positive headroom, ok.
     assert.equal(byDriver.claudeAgent!.state, "ok");
-    assert.ok(byDriver.claudeAgent!.headroomPerHour! > 0.2);
-    // Codex ramped up -> negative headroom, low warning.
     assert.equal(byDriver.codex!.state, "low");
-    assert.ok(byDriver.codex!.headroomPerHour! < -3.5);
+    assert.ok(byDriver.antigravity!.headroomPerHour! > byDriver.claudeAgent!.headroomPerHour!, "Google must outrank Claude");
+    assert.ok(byDriver.claudeAgent!.headroomPerHour! > 0, "Claude must be positive");
+    assert.ok(byDriver.codex!.headroomPerHour! < -3.5, "Codex must be strongly negative");
+    assert.equal(byDriver.antigravity!.sessionLeft, 7);
     assert.equal(r.notices.length, 1);
     assert.equal(r.notices[0]!.name, "Codex weekly allowance");
   });

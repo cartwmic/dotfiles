@@ -1334,7 +1334,9 @@ def allowances_lines(entry, now):
         if is_num(item.get("mayUsePerHour")):
             parts.append("may use %.2f/h" % item["mayUsePerHour"])
         if is_num(item.get("sessionLeft")) and item["sessionLeft"] < 15:
-            parts.append("5h: %g%% left" % item["sessionLeft"])
+            session_reset = fs.parse_time(item.get("sessionResetsAt"))
+            if session_reset is None or session_reset > now:
+                parts.append("5h: %g%% left" % item["sessionLeft"])
         resets = item.get("resetsAt")
         if isinstance(resets, str) and len(resets) >= 16:
             parts.append("resets %sZ" % resets[:16].replace("T", " "))

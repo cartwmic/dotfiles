@@ -366,7 +366,7 @@ interface StewardSpec {
   deliver?: "coordinator";
   // A run that finds an earlier one of this job still going starts nothing (`skipped-concurrent`): T3 has no such setting.
   oneAtATime?: true;
-  // The lead's model or the `neon` reviewer's, on high: the one with more of its week left for each hour until the reset (roomiest).
+  // The lead's model or the `neon` reviewer's, on high: the one with more recent burn-rate headroom from the hourly allowance log (falling back to raw week left per hour), respecting the live 15% five-hour floor (roomiest).
   sharesAllowance?: true;
   // Every run has a new thread: a continued one copies its tools and its question from its earlier runs, and reads all of them again each hour.
   newThread?: true;
@@ -542,21 +542,40 @@ interface LoggedAllowance {
   headroomPerHour?: number | null;
   sessionLeft?: number | null;
   sessionResetsAt?: string | null;
+  resetsAt?: string | null;
+  ageMinutes?: number;
+}
+interface AllowancesSnapshot {
+  scanAt: number;
+  allowances: readonly LoggedAllowance[];
 }
 const SHORT_WINDOW_FLOOR = 15; // percent of the few-hours window: with less left, a run could stop half way
 const ALLOWANCE_FRESH_MS = 2 * 3_600_000;
 const ALLOWANCE_LOG_TAIL_BYTES = 2 * 1024 * 1024;
 // Newest non-test `action: "allowances"` row in workflows.jsonl within 2h, or undefined when absent or stale.
-function latestAllowancesRow(now: number): LoggedAllowance[] | undefined {
+function latestAllowancesRow(now: number): AllowancesSnapshot | undefined {
   if (!fs.existsSync(LOG_PATH)) return undefined;
   const rows = readJsonlRows(LOG_PATH, ALLOWANCE_LOG_TAIL_BYTES);
   for (let i = rows.length - 1; i >= 0; i--) {
     const r = rows[i];
     if (r.action !== "allowances" || r.test || !Array.isArray(r.allowances)) continue;
     const at = Date.parse(typeof r.utc === "string" ? r.utc : "");
-    return Number.isFinite(at) && now - at <= ALLOWANCE_FRESH_MS ? (r.allowances as LoggedAllowance[]) : undefined;
+    return Number.isFinite(at) && now - at <= ALLOWANCE_FRESH_MS ? { scanAt: at, allowances: r.allowances as LoggedAllowance[] } : undefined;
   }
   return undefined;
+}
+// True when live `t3 usage limits` explicitly reports all accounts of `driver` below the 15% five-hour floor (and not yet reset).
+function liveShortBlocked(answer: { accounts?: { driver?: string; limits?: { windows?: LimitWindow[] } }[] }, driver: string, now: number): boolean {
+  const accounts = (answer.accounts ?? []).filter((a) => a.driver === driver);
+  const sessions = accounts
+    .map((a) => (a.limits?.windows ?? []).find((w) => w.kind === "session" && w.label === "Session"))
+    .filter((w): w is LimitWindow => w !== undefined && typeof w.remainingPercent === "number");
+  if (sessions.length === 0) return false;
+  return sessions.every((w) => {
+    const resetAt = Date.parse(w.resetsAt ?? "");
+    const alreadyReset = Number.isFinite(resetAt) && resetAt <= now;
+    return !alreadyReset && w.remainingPercent! < SHORT_WINDOW_FLOOR;
+  });
 }
 // What `t3 usage limits` says of one app's own models: percent of the week left for each hour until its reset. undefined: no reading, or its short window is nearly used up.
 function weekRoom(answer: { accounts?: { driver?: string; limits?: { windows?: LimitWindow[] } }[] }, driver: string, now: number): number | undefined {
@@ -575,12 +594,27 @@ function weekRoom(answer: { accounts?: { driver?: string; limits?: { windows?: L
   return best;
 }
 // Recent burn-rate headroom from the latest hourly allowance scan (mayUsePerHour - perHour, or cold-start mayUsePerHour).
-function loggedRoom(allowances: readonly LoggedAllowance[] | undefined, driver: string, now: number): { room: number; unit: string } | undefined {
-  if (!allowances?.length) return undefined;
+// Enforces reading freshness (including pre-scan ageMinutes), weekly reset expiry, and both logged and live 15% five-hour floors.
+function loggedRoom(
+  allowances: readonly LoggedAllowance[] | undefined,
+  scanAt: number | undefined,
+  driver: string,
+  now: number,
+  liveAnswer: { accounts?: { driver?: string; limits?: { windows?: LimitWindow[] } }[] },
+): { room: number; unit: string } | undefined {
+  if (!allowances?.length || liveShortBlocked(liveAnswer, driver, now)) return undefined;
   let best: { room: number; unit: string } | undefined;
   for (const a of allowances) {
     if (!a || a.driver !== driver || a.kind !== "weekly" || (a.scope ?? "") !== "") continue;
     if (a.state === "not known" || typeof a.left !== "number" || a.left <= 0) continue;
+    if (typeof a.resetsAt === "string") {
+      const resetAt = Date.parse(a.resetsAt);
+      if (Number.isFinite(resetAt) && resetAt <= now) continue;
+    }
+    if (scanAt !== undefined && typeof a.ageMinutes === "number" && Number.isFinite(a.ageMinutes)) {
+      const readingAt = scanAt - Math.max(0, a.ageMinutes) * 60_000;
+      if (now - readingAt > ALLOWANCE_FRESH_MS) continue;
+    }
     const sessionReset = typeof a.sessionResetsAt === "string" && Date.parse(a.sessionResetsAt) <= now;
     if (!sessionReset && typeof a.sessionLeft === "number" && a.sessionLeft < SHORT_WINDOW_FLOOR) continue;
     const score = typeof a.headroomPerHour === "number" ? a.headroomPerHour : typeof a.mayUsePerHour === "number" ? a.mayUsePerHour : undefined;
@@ -590,22 +624,27 @@ function loggedRoom(allowances: readonly LoggedAllowance[] | undefined, driver: 
   }
   return best;
 }
-// The one of these seats with the most room, and the reason in words. Prefers fresh logged burn-rate headroom when available (never mixing headroom with raw remaining%/hours), else falls back to raw `t3 usage limits`. The first one when no app has a reading.
-export function roomiest(seats: SeatModel[], limitsJson: string, now: number, loggedAllowances?: readonly LoggedAllowance[]): { seat: SeatModel; why: string } {
-  const drivers = new Set(seats.map((s) => s.instanceId));
-  const useLogged = Boolean(loggedAllowances?.some((a) => a && typeof a.driver === "string" && drivers.has(a.driver) && a.kind === "weekly" && (a.scope ?? "") === "" && a.state !== "not known"));
-  let answer = {};
-  if (!useLogged) {
-    try {
-      answer = JSON.parse(limitsJson) ?? {};
-    } catch {
-      // no reading
-    }
+// The one of these seats with the most room, and the reason in words. Prefers fresh logged burn-rate headroom when available (never mixing headroom with raw remaining%/hours, while still enforcing the live 5h floor from limitsJson), else falls back to raw `t3 usage limits`. The first one when no app has a reading.
+export function roomiest(
+  seats: SeatModel[],
+  limitsJson: string,
+  now: number,
+  logged?: readonly LoggedAllowance[] | AllowancesSnapshot,
+): { seat: SeatModel; why: string } {
+  const allowances = Array.isArray(logged) ? logged : logged?.allowances;
+  const scanAt = Array.isArray(logged) ? undefined : logged?.scanAt;
+  let answer: { accounts?: { driver?: string; limits?: { windows?: LimitWindow[] } }[] } = {};
+  try {
+    answer = JSON.parse(limitsJson) ?? {};
+  } catch {
+    // no reading
   }
-  const scored = seats.map((seat) => {
+  const loggedScores = seats.map((seat) => loggedRoom(allowances, scanAt, seat.instanceId, now, answer));
+  const useLogged = loggedScores.some((s) => s !== undefined);
+  const scored = seats.map((seat, i) => {
     if (useLogged) {
-      const logged = loggedRoom(loggedAllowances, seat.instanceId, now);
-      return { seat, room: logged?.room, text: logged ? `${logged.room >= 0 ? "+" : ""}${logged.room.toFixed(2)} ${logged.unit}` : "no reading, or nearly used up" };
+      const hit = loggedScores[i];
+      return { seat, room: hit?.room, text: hit ? `${hit.room >= 0 ? "+" : ""}${hit.room.toFixed(2)} ${hit.unit}` : "no reading, or nearly used up" };
     }
     const raw = weekRoom(answer, seat.instanceId, now);
     return { seat, room: raw, text: raw === undefined ? "no reading, or nearly used up" : `${raw.toFixed(2)}% of the week left for each hour until the reset` };
