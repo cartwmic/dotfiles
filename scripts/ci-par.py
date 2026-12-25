@@ -352,7 +352,7 @@ PACKAGE_SUITES = ("tests/agent-desktop", "tests/agent-browser", "tests/agent-doc
 MISE_SUITES = ("tests/mise:test_install_rust.py", "tests/mise:test_install_pi_mise_copy.py", "tests/mise:test_setup_record_real_mise.py", "tests/agent-kit-switch", "tests/antigravity", "tests/container-mode")
 BROWSER_DIR = "tests/running-a-design-trial"
 TEXT_GATE_DIR = "tests/t3-text-gate"
-TEXT_GATE_PARTS = 6
+TEXT_GATE_PARTS = 12
 DEDICATED = {
     2: ("tests/rules",),
     3: ("tests/shx",),
@@ -373,9 +373,9 @@ SHARDED = {
 }
 # Suites split round-robin into N --ids jobs at the front of the one suite pool (ci-par-suites.py), so their parts share the pool's CPU cap
 # with ordinary suites instead of starting a second CPU-bound pool. Each entry is (total parts, {leg: (1-based parts for that leg)});
-# unsharded runs run all N parts. TEXT_GATE_DIR spreads 2 parts each across legs 5 (heaviest two, lightest leg), 10 (middle two), and 9 (lightest two, heaviest ordinary pool).
+# unsharded runs run all N parts. TEXT_GATE_DIR spreads 4 parts each across legs 5 (heaviest four, lightest leg), 10 (middle four), and 9 (lightest four, heaviest ordinary pool).
 POOLED_SHARDS = {
-    TEXT_GATE_DIR: (TEXT_GATE_PARTS, {5: (1, 3), 9: (4, 5), 10: (2, 6)}),
+    TEXT_GATE_DIR: (TEXT_GATE_PARTS, {5: (1, 7, 9, 12), 9: (5, 6, 10, 11), 10: (2, 3, 4, 8)}),
 }
 HOSTED_PARTS = {"tests/seat-models": 4}
 PAGE_LOAD_TEST = ("test_check_design.CheckDesignTest."

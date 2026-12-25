@@ -884,7 +884,7 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
                           "import unittest\nclass T(unittest.TestCase):\n    def test_a_ok(self): pass\n    def test_b_boom(self): self.fail('marker-text-gate-fail')\n")
         rc_fail, out_fail = self._run_ci_par([self.mod.TEXT_GATE_DIR], {})
         self.assertEqual(rc_fail, 1, out_fail)
-        self.assertIn("FAIL tests/t3-text-gate:part-2-of-6", out_fail)
+        self.assertIn(f"FAIL tests/t3-text-gate:part-2-of-{self.mod.TEXT_GATE_PARTS}", out_fail)
         self.assertIn("marker-text-gate-fail", out_fail)
         self._write_suite(self.mod.TEXT_GATE_DIR, "test_t3_text_gate.py", "import unittest\n")
         rc_empty, out_empty = self._run_ci_par([self.mod.TEXT_GATE_DIR], {})
