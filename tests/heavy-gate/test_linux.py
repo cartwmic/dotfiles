@@ -181,10 +181,12 @@ class LinuxGate(LinuxGateCase):
         self.set_memory(10)
         # The job waits as long as the test lets it (--wait 600): the memory change below, not a deadline, is what lets it run. The two
         # waits are hang guards (60 s), so a slow start in a loaded pod cannot fail the test.
+        self.clock.pause()
         job = self.start("--wait", "600", "--", "sh", "-c", "echo ran")
         self.addCleanup(macos.HeavyGate.end_job, job)
         self.assertTrue(self.wait_for(lambda: self.waiters.exists(), 60), "the job is waiting")
         self.set_memory(60)
+        self.clock.resume()
         out, err = job.communicate(timeout=60)
         self.assertEqual(job.returncode, 0, err)
         self.assertIn("ran", out)
@@ -205,8 +207,6 @@ class LinuxDiskPressure(LinuxGateCase):
         super().setUp()
         (self.proc / "pressure").mkdir()
         self.set_pressure("1.00")
-        (self.bin / "sleep").write_text('#!/bin/sh\nif [ -f "$FAKE/on_sleep" ]; then sh "$FAKE/on_sleep"; rm -f "$FAKE/on_sleep"; fi\nexec /bin/sleep "$@"\n')
-        (self.bin / "sleep").chmod(0o755)
 
     def set_pressure(self, avg10):
         tmp = self.proc / "pressure" / "io.new"
@@ -223,7 +223,7 @@ class LinuxDiskPressure(LinuxGateCase):
             with self.subTest(first=first, second=second):
                 self.set_pressure(first)
                 if second:
-                    (self.fake / "on_sleep").write_text(f'printf "%s" "{pressure(second)}" > "{self.proc}/pressure/io"\n')
+                    self.clock.set_on_sleep(f'printf "%s" "{pressure(second)}" > "{self.proc}/pressure/io"\n')
                 result = self.gate(**self.limit("5"))
                 self.assertEqual(result.returncode, rc, result.stderr)
                 self.assertIn(line, result.stderr)
@@ -242,10 +242,12 @@ class LinuxDiskPressure(LinuxGateCase):
 
     def test_waiting_runs_the_job_once_pressure_falls(self):
         self.set_pressure("9.00")
+        self.clock.pause()
         job = self.start("--wait", "600", "--", "sh", "-c", "echo ran", env={"HEAVY_GATE_MAX_IO_PRESSURE": "5"})   # released by the pressure change, not a deadline
         self.addCleanup(macos.HeavyGate.end_job, job)
         self.assertTrue(self.wait_for(lambda: self.log_file.exists() and "refused" in self.log_file.read_text(), 60), "the job was refused and is waiting")
         self.set_pressure("1.00")
+        self.clock.resume()
         out, err = job.communicate(timeout=60)   # hang guard
         self.assertEqual(job.returncode, 0, err)
         self.assertIn("refused: disk pressure (some avg10) 9.00 is above the 5 limit", err)

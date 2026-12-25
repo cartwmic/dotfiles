@@ -20,6 +20,7 @@ from pathlib import Path
 import sys as _sys
 from pathlib import Path as _Path
 _sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from fake_clock import FakeClock, Hold  # noqa: E402
 from old_suite import pruned  # noqa: E402
 import procscan  # noqa: E402  (finds and signals processes from /proc, with no pkill or ps to start: tests/support/procscan.py)
 
@@ -40,10 +41,14 @@ echo "$cmd ctx=${QMD_EMBED_CONTEXT_SIZE:-unset}" >> "$FAKE/ctx"
 if [ "${FAKE_QMD_SLEEP:-}" = "$cmd" ]; then
   [ -z "${FAKE_QMD_DEAF:-}" ] || trap '' TERM
   # an orphan: a TERM-deaf process whose parent has exited (reparented to init), so it is in no process tree under the wrapper
-  [ -z "${FAKE_QMD_ORPHAN:-}" ] || ( ( trap '' TERM; exec sh -c 'echo $$ > "$FAKE/orphan.pid.tmp"; mv "$FAKE/orphan.pid.tmp" "$FAKE/orphan.pid"; exec sleep 60' ) & )
+  [ -z "${FAKE_QMD_ORPHAN:-}" ] || ( ( trap '' TERM; exec sh -c 'echo $$ > "$FAKE/orphan.pid.tmp"; mv "$FAKE/orphan.pid.tmp" "$FAKE/orphan.pid"; exec sleep infinity' ) & )
   echo $$ > "$FAKE/qmd.pid.tmp"; mv "$FAKE/qmd.pid.tmp" "$FAKE/qmd.pid"
-  sleep ${FAKE_QMD_SECS:-60} &
-  wait
+  if [ -n "${FAKE_QMD_HOLD:-}" ]; then
+    read _ < "$FAKE_QMD_HOLD"
+  else
+    sleep infinity &
+    wait
+  fi
 fi
 [ "${FAKE_QMD_FAIL:-}" = "$cmd" ] && exit "${FAKE_QMD_CODE:-3}"
 exit 0
@@ -51,7 +56,7 @@ exit 0
 FAKE_GATE = r"""#!/bin/sh
 echo "heavy-gate $1 $2 $3 $4 $5 | $7 $8 $9" >> "$FAKE/calls"
 echo "nice=$(ps -o nice= -p $$ | tr -d ' ')" >> "$FAKE/nice"
-if [ -n "${FAKE_GATE_SLEEP:-}" ]; then echo $$ > "$FAKE/gate.pid"; sleep "$FAKE_GATE_SLEEP"; fi
+if [ -n "${FAKE_GATE_SLEEP:-}" ]; then echo $$ > "$FAKE/gate.pid"; exec sleep infinity; fi
 [ -z "${FAKE_GATE_EVICT:-}" ] || rm -f "$FAKE_GATE_EVICT"
 shift 3
 "$@"
@@ -74,11 +79,13 @@ def alive(pid):
 
 def until(cond, secs=10):
     end = time.time() + secs
-    while time.time() < end:
+    while time.time() < end:  # safety-deadline: hang guard for test condition
         if cond():
             return True
         time.sleep(0.05)
-    return cond()
+    if cond():
+        return True
+    return False
 
 
 DEFAULT = object()
@@ -89,8 +96,7 @@ class Env:
         """The refresh.conf these tests start with. cleanup=False (the default) writes cleanup=off, and embed=True (the default) writes embed=on:
         the refresh-step tests need embed on, because no file or embed=off means update only. cleanup=True writes no file at all (the
         missing-file case: embed off, so no cleanup either); test_cleanup writes its own. conf: the exact text of the file, or None for no file.
-        real_sleep=False (the default outside CI_OLD_SUITE=1) puts a tiny sleep wrapper first on PATH that shortens only `sleep 2` (the wrapper's
-        poll loop) to 0.05 s so the installed script runs unchanged, only faster; SignalTest, LockTest and one RefreshTest keep real_sleep=True."""
+        A shared FakeClock is placed first on PATH so the installed qmd-refresh script runs unchanged without real-time sleeps."""
         if conf is DEFAULT:
             conf = None if cleanup else "cleanup=off\nembed=%s\n" % ("on" if embed else "off")
         self.tmp = tempfile.TemporaryDirectory()
@@ -104,11 +110,6 @@ class Env:
         (self.bin / "agent-refuse").write_text(AGENT_REFUSE.read_text())   # the real one: qmd-refresh refuses through it
         for f in (self.bin / "qmd", self.bin / "heavy-gate", self.bin / "qmd-export", self.bin / "agent-refuse"):
             f.chmod(0o755)
-        if not real_sleep and os.environ.get("CI_OLD_SUITE") != "1":
-            real_sleep_bin = shutil.which("sleep") or "/bin/sleep"
-            sleep_shim = self.bin / "sleep"
-            sleep_shim.write_text('#!/bin/sh\n[ "$#" -eq 1 ] && [ "$1" = "2" ] && exec "%s" 0.05\nexec "%s" "$@"\n' % (real_sleep_bin, real_sleep_bin))
-            sleep_shim.chmod(0o755)
         # The sqlite3 this computer's own PATH finds: in the cluster's test image the one in /usr/bin does not fit the library there and stops, the one in /usr/local/bin works.
         (self.bin / "sqlite3").symlink_to(shutil.which("sqlite3"))
         self.cache = self.root / "cache"
@@ -123,6 +124,7 @@ class Env:
         self.env = dict(os.environ, HOME=str(self.home), FAKE=str(self.fake), FAKE_DB=str(self.cache / "qmd" / "index.sqlite"), XDG_CACHE_HOME=str(self.cache),
                         XDG_STATE_HOME=str(self.state), XDG_CONFIG_HOME=str(self.root / "config"), AGENT_HARNESS_GUARD_LOG=str(self.root / "guard.jsonl"),
                         PATH="%s:/usr/bin:/bin:/usr/sbin:/sbin" % self.bin, QMD_REFRESH_GRACE="1")
+        self.clock = FakeClock(self.root, self.env, start=int(time.time()))
         for k in ("QMD_BIN", "QMD_EMBED_PARALLELISM", "QMD_EMBED_MODEL", "QMD_CONFIG_DIR"):
             self.env.pop(k, None)
         self.procs = []
@@ -207,6 +209,7 @@ class Env:
             except (ProcessLookupError, ValueError):
                 pass
         procscan.kill_matching(str(self.root))
+        self.clock.close()
         self.tmp.cleanup()
 
 
@@ -619,14 +622,14 @@ class StatusPassThroughTest(Base):
 
 class LockTest(Base):
     def setUp(self):
-        self.e = self.make(real_sleep=True)
+        self.e = self.make()
 
     def hold(self, e):
         """Hold the lock the way a live job does, from a separate process."""
         e.lockfile.parent.mkdir(parents=True, exist_ok=True)
-        holder = subprocess.Popen(["perl", "-e", 'use Fcntl qw(:flock); open(F, ">>", shift); flock(F, LOCK_EX); print "held\\n"; $|=1; sleep 60',
-                                   str(e.lockfile)], stdout=subprocess.PIPE, text=True)
-        self.addCleanup(lambda: (holder.kill(), holder.wait(), holder.stdout.close()))
+        holder = subprocess.Popen(["perl", "-e", 'use Fcntl qw(:flock); open(F, ">>", shift); flock(F, LOCK_EX); print "held\\n"; $|=1; <STDIN>',
+                                   str(e.lockfile)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: (holder.stdin.close(), holder.kill(), holder.wait(), holder.stdout.close()))
         self.assertEqual(holder.stdout.readline().strip(), "held")
         return holder
 
@@ -646,13 +649,21 @@ class LockTest(Base):
         self.assertEqual(self.e.run(), 0, self.e.err)
 
     def test_concurrent_starts_run_exactly_one(self):
-        procs = [self.e.popen(FAKE_QMD_SLEEP="update", FAKE_QMD_SECS="2") for _ in range(6)]
-        codes = sorted(p.wait(timeout=60) for p in procs)
+        gate = Hold(self.e.fake / "concurrent.hold")
+        self.addCleanup(gate.close)
+        first = self.e.popen(FAKE_QMD_SLEEP="update", FAKE_QMD_HOLD=str(gate.path))
+        self.assertIsNotNone(self.e.qmd_pid())
+        others = [self.e.popen(FAKE_QMD_SLEEP="update", FAKE_QMD_HOLD=str(gate.path)) for _ in range(5)]
+        other_codes = [p.wait(timeout=60) for p in others]
+        gate.release()
+        codes = sorted([first.wait(timeout=60), *other_codes])
         self.assertEqual(codes, [0, 75, 75, 75, 75, 75])
         self.assertEqual(self.e.calls.count("qmd update | par=unset"), 1)
 
     def test_a_killed_wrapper_does_not_free_the_lock_while_its_job_lives(self):
-        p = self.e.popen(FAKE_QMD_SLEEP="embed", FAKE_QMD_SECS="5")
+        gate = Hold(self.e.fake / "orphan.hold")
+        self.addCleanup(gate.close)
+        p = self.e.popen(FAKE_QMD_SLEEP="embed", FAKE_QMD_HOLD=str(gate.path))
         qpid = self.e.qmd_pid()
         self.assertTrue(self.e.assert_started)
         p.kill()          # SIGKILL: no trap runs, the job is orphaned (it keeps the pipes open, so do not communicate())
@@ -661,15 +672,17 @@ class LockTest(Base):
         p.stderr.close()
         self.assertTrue(alive(qpid))
         self.assertEqual(self.e.run(), 75, "the orphaned job still holds the lock")
-        # every process of the job (also the fake's `sleep`) holds the lock: it frees when the last one exits
+        gate.release()
         self.assertTrue(until(lambda: self.e.run() == 0, 15), "free once the whole job is gone")
 
 
 class SignalTest(Base):
     def setUp(self):
-        self.e = self.make(real_sleep=True)
+        self.e = self.make()
 
     def start_embed(self, **env):
+        self.e.clock.pause()
+        self.addCleanup(self.e.clock.resume)
         p = self.e.popen(FAKE_QMD_SLEEP="embed", **env)
         qpid = self.e.qmd_pid(60)   # waits for the job's pid file: 60 s is a hang guard, a loaded machine can be slow to get the job going
         self.assertTrue(self.e.assert_started, "job never started")
@@ -679,8 +692,9 @@ class SignalTest(Base):
         for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
             with self.subTest(sig=sig.name):
                 (self.e.fake / "qmd.pid").unlink(missing_ok=True)
-                p, qpid = self.start_embed(FAKE_QMD_SECS="600")   # the embed never ends by itself: a run that ends did not wait it out
+                p, qpid = self.start_embed()   # the embed blocks on sleep infinity: a run that ends did not wait it out
                 p.send_signal(sig)
+                self.e.clock.resume()
                 p.communicate(timeout=60)   # hang guard: a wrapper that waited out the embed fails here, however slow the machine is
                 self.assertEqual(p.returncode, 143)
                 self.assertTrue(until(lambda: not alive(qpid), 60), "qmd child survived")
@@ -692,16 +706,21 @@ class SignalTest(Base):
     def test_a_job_that_ignores_term_is_killed_after_the_grace_period(self):
         p, qpid = self.start_embed(FAKE_QMD_DEAF="1")
         p.send_signal(signal.SIGTERM)
+        self.e.clock.resume()
         _, err = p.communicate(timeout=30)
         self.assertEqual(p.returncode, 143)
         self.assertTrue(until(lambda: not alive(qpid), 5), "TERM-resistant job survived")
         self.assertIn("sending KILL", err)
+        self.assertGreaterEqual(self.e.clock.sleeps().count("0.2"), 5, "grace period elapsed before KILL")
 
     def test_ctrl_c_reaches_the_whole_foreground_process_group(self):
         """A terminal sends SIGINT to every process of the foreground group, including the wrapper's own sleep."""
-        for where, env in (("in the job", dict(FAKE_QMD_SLEEP="embed")), ("in the gate", dict(FAKE_GATE_SLEEP="60"))):
+        for where, env in (("in the job", dict(FAKE_QMD_SLEEP="embed")), ("in the gate", dict(FAKE_GATE_SLEEP="1"))):
             with self.subTest(where=where):
                 (self.e.fake / "qmd.pid").unlink(missing_ok=True)
+                self.e.clock.reset(int(time.time()))
+                self.e.clock.pause()
+                self.addCleanup(self.e.clock.resume)
                 p = self.e.popen(new_session=True, **env)
                 if where == "in the job":
                     qpid = self.e.qmd_pid()
@@ -710,8 +729,9 @@ class SignalTest(Base):
                     gate = self.e.fake / "gate.pid"
                     self.assertTrue(until(lambda: gate.exists() and gate.read_text().strip()))   # the fake creates the file, then writes the pid: wait for the pid
                     qpid = int(gate.read_text())
-                time.sleep(0.5)
+                self.assertTrue(until(lambda: self.e.clock.sleep_count() >= 1), "wrapper entered its wait sleep")
                 os.killpg(p.pid, signal.SIGINT)
+                self.e.clock.resume()
                 p.communicate(timeout=30)
                 self.assertEqual(p.returncode, 143)
                 self.assertTrue(until(lambda: not alive(qpid), 5), "job survived Ctrl-C")
@@ -727,7 +747,7 @@ class SignalTest(Base):
         return procscan.with_environment("FAKE=%s" % self.e.fake)
 
     def kill_leftover_job(self):
-        """Clears what a failed subtest left of the job: a TERM-deaf process holds the lock and the pipes for the rest of its 60 s, and every later
+        """Clears what a failed subtest left of the job: a TERM-deaf process holds the lock and the pipes, and every later
         subtest would then fail on it (a busy lock, exit 75, and a survivor) instead of on its own account. It kills every process of the job, the
         TERM-deaf sleep it started too, and returns when none is left. It runs after a subtest's assertions, so it cannot make one pass, and it
         asserts nothing: it runs in a `finally`, where a failed assertion would hide the one that is being raised. A job it could not clear fails
@@ -742,12 +762,19 @@ class SignalTest(Base):
         until(clear, 5)
 
     def test_a_signal_at_any_moment_of_startup_leaves_nothing_running(self):
-        for delay in (0, 0.02, 0.05, 0.1, 0.2, 0.4):
-            with self.subTest(delay=delay):
+        for stage in ("before_job", "at_job_pid", "in_wait_loop"):
+            with self.subTest(stage=stage):
                 try:
+                    self.e.clock.reset(int(time.time()))
+                    self.e.clock.pause()
                     p = self.e.popen(FAKE_QMD_SLEEP="update", FAKE_QMD_DEAF="1", QMD_REFRESH_GRACE="1", quiet=True)
-                    time.sleep(delay)
+                    if stage == "at_job_pid":
+                        self.assertIsNotNone(self.e.qmd_pid())
+                    elif stage == "in_wait_loop":
+                        self.assertIsNotNone(self.e.qmd_pid())
+                        self.assertTrue(until(lambda: self.e.clock.sleep_count() >= 1))
                     p.send_signal(signal.SIGTERM)
+                    self.e.clock.resume()
                     p.wait(timeout=30)   # the wrapper's exit, not the end of its pipes: a survivor that holds them must fail the assertion below, not a timeout
                     self.assertIn(p.returncode, (143, -signal.SIGTERM))
                     self.assertTrue(until(lambda: not self.job_pids(), 8), "a job process survived: %s" % self.job_pids())
@@ -756,6 +783,7 @@ class SignalTest(Base):
                         (self.e.fake / n).unlink(missing_ok=True)
                     self.e.stamp.unlink(missing_ok=True)
                 finally:
+                    self.e.clock.resume()
                     self.kill_leftover_job()   # after the assertions: a failed subtest leaves nothing running for the next one
 
     def test_a_ps_that_lists_nothing_does_not_end_the_stop_before_the_kill(self):
@@ -768,11 +796,13 @@ class SignalTest(Base):
             p, qpid = self.start_embed(FAKE_QMD_DEAF="1", quiet=True)
             (self.e.fake / "failps").write_text("x")   # from here every ps lists nothing
             p.send_signal(signal.SIGTERM)
+            self.e.clock.resume()
             p.wait(timeout=20)
             self.assertEqual(p.returncode, 143)
             self.assertTrue(until(lambda: not alive(qpid), 5), "the TERM-deaf job survived the stop")
             self.assertTrue(until(lambda: not self.job_pids(), 5), "a process of the job survived the stop: %s" % self.job_pids())
         finally:
+            self.e.clock.resume()
             self.kill_leftover_job()
 
     def test_a_stop_runs_few_commands(self):
@@ -786,6 +816,7 @@ class SignalTest(Base):
         p, qpid = self.start_embed(FAKE_QMD_DEAF="1")
         before = len(forks.read_text().split()) if forks.exists() else 0
         p.send_signal(signal.SIGTERM)
+        self.e.clock.resume()
         _, err = p.communicate(timeout=60)
         self.assertEqual(p.returncode, 143)
         self.assertIn("sending KILL", err)
@@ -796,22 +827,28 @@ class SignalTest(Base):
     def test_an_orphaned_job_process_is_stopped_too(self):
         """A process of the job whose parent exited is no longer under the wrapper in the process tree; it must still be stopped.
         This is what the startup race left behind (a process forked while the signal arrived): a TERM-deaf job process holding the pipes."""
+        self.e.clock.pause()
+        self.addCleanup(self.e.clock.resume)
         p = self.e.popen(FAKE_QMD_SLEEP="update", FAKE_QMD_ORPHAN="1")
         self.assertTrue(until((self.e.fake / "orphan.pid").exists), "the orphan never started")
         opid = int((self.e.fake / "orphan.pid").read_text())
         self.assertTrue(alive(opid))
         p.send_signal(signal.SIGTERM)
+        self.e.clock.resume()
         p.communicate(timeout=30)
         self.assertEqual(p.returncode, 143)
         self.assertTrue(until(lambda: not alive(opid), 5), "the orphaned job process survived")
         self.assertEqual(self.e.run(), 0, "the lock is free again")
 
     def test_signal_while_still_waiting_for_the_gate(self):
-        p = self.e.popen(FAKE_GATE_SLEEP="60")
+        self.e.clock.pause()
+        self.addCleanup(self.e.clock.resume)
+        p = self.e.popen(FAKE_GATE_SLEEP="1")
         gate = self.e.fake / "gate.pid"
         self.assertTrue(until(lambda: gate.exists() and gate.read_text().strip()))   # the fake creates the file, then writes the pid: wait for the pid
         gpid = int(gate.read_text())
         p.send_signal(signal.SIGTERM)
+        self.e.clock.resume()
         p.communicate(timeout=30)
         self.assertEqual(p.returncode, 143)
         self.assertTrue(until(lambda: not alive(gpid), 5), "waiting gate survived")

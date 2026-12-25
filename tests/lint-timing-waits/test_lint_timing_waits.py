@@ -282,7 +282,7 @@ class Repo(unittest.TestCase):
         code, out, _ = self.lint("--summary", "--top", "3")
         lines = out.splitlines()
         self.assertEqual(lines[-1], "TIMING-WAITS 6")
-        self.assertIn("by kind: fixed-sleep 5, deadline-wait 0, quiet-deadline 0, timeout-passes 0, elapsed-assert 1", lines)
+        self.assertIn("by kind: fixed-sleep 5, deadline-wait 0, quiet-deadline 0, timeout-passes 0, elapsed-assert 1, program-sleep 0", lines)
         suites = {x.split()[1]: int(x.split()[2]) for x in lines if x.startswith("suite ")}
         self.assertEqual(len(suites), 3)
         self.assertEqual(suites["tests/a"], 2)
@@ -314,6 +314,42 @@ class Repo(unittest.TestCase):
         self.put("tests/a/test_a.py", SLEEPING)
         proc = subprocess.run([sys.executable, str(SCRIPT), "--root", str(self.root)], capture_output=True, text=True)
         self.assertEqual((proc.returncode, proc.stdout), (1, "tests/a/test_a.py:2 fixed-sleep " + SLEEP + "(1)\nTIMING-WAITS 1\n"))
+
+    def test_spawning_a_sleeping_product_script_requires_fake_clock_or_a_reason(self):
+        self.put("bin/worker.sh", "#!/bin/sh\n" + SH_WAIT)
+        self.put("tests/a/test_uncontrolled.py",
+                 'import subprocess\nfrom pathlib import Path\nSCRIPT = Path("bin/worker.sh")\nsubprocess.run(["sh", str(SCRIPT)])\n')
+        self.put("tests/a/test_controlled.py",
+                 'import subprocess\nfrom pathlib import Path\nfrom fake_clock import FakeClock\nSCRIPT = Path("bin/worker.sh")\nsubprocess.run(["sh", str(SCRIPT)])\n')
+        self.put("tests/a/test_reasoned.py",
+                 'import subprocess\nfrom pathlib import Path\nSCRIPT = Path("bin/worker.sh")\n# real-clock: tests --help without sleeping\nsubprocess.run(["sh", str(SCRIPT), "--help"])\n')
+        self.put("tests/a/test_reader_only.py",
+                 'import subprocess\nfrom pathlib import Path\nDATA = {"bin/worker.sh": "comment"}\nsubprocess.run(["true"])\n')
+        code, out, _ = self.lint()
+        self.assertEqual(code, 1)
+        self.assertEqual(out.splitlines(), [
+            'tests/a/test_uncontrolled.py:4 program-sleep subprocess.run(["sh", str(SCRIPT)]) [bin/worker.sh]',
+            "TIMING-WAITS 1",
+        ])
+
+    def test_spawning_a_sleeping_product_script_imported_from_a_sibling_is_caught(self):
+        self.put("bin/runner.sh", "#!/bin/sh\n" + SH_WAIT)
+        self.put("tests/a/test_one.py",
+                 'from pathlib import Path\nfrom fake_clock import FakeClock\nRUNNER = Path("bin/runner.sh")\n')
+        self.put("tests/a/test_two.py",
+                 'import subprocess\nfrom test_one import RUNNER\nsubprocess.run(["sh", str(RUNNER)])\n')
+        code, out, _ = self.lint()
+        self.assertEqual(code, 1)
+        self.assertEqual(out.splitlines(), [
+            'tests/a/test_two.py:3 program-sleep subprocess.run(["sh", str(RUNNER)]) [bin/runner.sh]',
+            "TIMING-WAITS 1",
+        ])
+
+    def test_unittest_assert_methods_count_as_loud_for_safety_deadlines(self):
+        self.put("tests/a/test_loud.py",
+                 'import time\ndef t(self, f):\n    end = time.monotonic() + 10\n    while not f.exists() and time.monotonic() < end:  # safety-deadline: hang guard\n        ' + SLEEP + '(0.01)\n    self.assertTrue(f.exists())\n')
+        code, out, _ = self.lint()
+        self.assertEqual((code, out), (0, "TIMING-WAITS 0\n"))
 
     def test_this_test_file_follows_the_rules(self):
         code, out, _ = run(str(Path(__file__)))

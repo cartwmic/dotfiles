@@ -14,6 +14,8 @@ passes for the wrong reason) on a loaded one. Four kinds, one line each: `PATH:L
   timeout-passes   a timeout whose expiry makes the test pass: assertFalse(wait_until(...)), `assert not wait_for(...)`,
                    assertRaises(TimeoutExpired), `except TimeoutError: pass`, and "nothing happened within N s" in a comment or message.
   elapsed-assert   a wall-clock bound the test asserts on: assertLess(time.monotonic() - started, 30), `assert elapsed < 2`.
+  program-sleep    a test file spawns a tracked product script that calls `sleep` without handing it a controlled clock (`FakeClock` from
+                   `tests/support/fake_clock.py`) or an inline `real-clock: <reason>` comment.
 
 Allowed (not reported):
   - a loop that waits only on a condition and has no clock or count in it: `while not path.exists(): time.sleep(0.05)`,
@@ -48,7 +50,7 @@ import re
 import subprocess
 import sys
 
-KINDS = ("fixed-sleep", "deadline-wait", "quiet-deadline", "timeout-passes", "elapsed-assert")
+KINDS = ("fixed-sleep", "deadline-wait", "quiet-deadline", "timeout-passes", "elapsed-assert", "program-sleep")
 SKIP_DIRS = {".git", "node_modules", "climb-holdout", ".hill-climb", "fixtures", "__pycache__"}
 TEST_DIRS = {"tests", "test", "__tests__", "fake", "fakes"}
 MANUAL_PROOFS = "tests/live/"  # manual live proofs that CI does not run: not a test suite, so not linted
@@ -58,6 +60,7 @@ LANGS = {"py": "py", "sh": "sh", "bash": "sh", "zsh": "sh", "mjs": "js", "cjs": 
 PRE_FILTER = re.compile(r"sleep|Sleep|setTimeout|Timer\b|timeout|Timeout|deadline|monotonic|time\.time|Date\.now|perf_counter|elapsed|within|wait|Atomics|nanosleep|usleep", re.I)
 
 MARKER = re.compile(r"safety-deadline:\s*\S")
+REAL_CLOCK_MARKER = re.compile(r"real-clock:\s*\S")
 SH_SLEEP = re.compile(r"(?:^|[;&|(`{\"']|\bdo\b|\bthen\b|\belse\b|\$\()\s*(?:exec\s+)?sleep\s+(?!infinity\b)[^\s;&|)]")
 PY_SLEEP_TEXT = re.compile(r"\b(?:time|asyncio)\.sleep\(")
 JS_SLEEP = re.compile(r"\bsetTimeout\s*\(|\bAtomics\.wait\(|\bawait\s+(?:sleep|delay)\s*\(|\bThread\.sleep\(|\bsleep\(\s*\d")
@@ -91,7 +94,7 @@ PY_WAIT_ASSERT = re.compile(r"assertFalse\(.*%s|assert\s+not\s+.*%s" % (PY_WAIT_
 PY_RAISES_TIMEOUT = re.compile(r"(?:assertRaises|raises)\(\s*[\w.]*Timeout")
 PY_SWALLOW = re.compile(r"(?:pass|continue|break|return\b.*|[\w.\[\]]+\s*=[^=].*)$")
 PY_EXCEPT = re.compile(r"\s*except\b[^:]*(?:Timeout\w*|\bEmpty\b|\btimeout\b)[^:]*:\s*(.*)$")
-PY_LOUD = re.compile(r"\braise\b|\bassert\b|\bfail\(|\bexit\(|_exit\(|\babort\(")
+PY_LOUD = re.compile(r"\braise\b|\bassert\w*\(|\bassert\b|\bfail\(|\bexit\(|_exit\(|\babort\(")
 PY_RETURNS_FLAG = re.compile(r"\breturn\s+(?:False|None)\b|\breturn\s*$")
 PY_STRING = re.compile(r"\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'")
 PY_COMMENT = re.compile(r"\s#\s.*$")
@@ -467,22 +470,111 @@ def suite_of(path):
     return "/".join(parts[:-1]) or "."
 
 
+def product_sleeps(lang, text):
+    """True when a non-test shell or Python program contains a real sleep call."""
+    if lang == "sh":
+        return any(SH_SLEEP.search(ln) for ln in text.splitlines() if not ln.lstrip().startswith("#"))
+    if lang == "py":
+        return any(PY_SLEEP_TEXT.search(ln) for ln in text.splitlines() if not ln.lstrip().startswith("#"))
+    return False
+
+
 def lint_file(job):
-    """(findings, info) for one file: findings are (path, line, kind, text), info are (path, line, text)."""
+    """(findings, info, sleeping_prog) for one file."""
     rel, full, as_test, want_info, explicit = job
     if os.path.isdir(full) or os.path.islink(full):
-        return [], []
+        return [], [], None
     text = read(full)
     lang = language(rel, text, explicit) if text is not None else None
     if lang is None:
-        return [], []
+        return [], [], None
     if as_test:
         lines = text.splitlines()
-        return [(rel, line, kind, lines[line - 1].strip()[:110] if line <= len(lines) else "") for line, kind in lint_text(text, lang)], []
-    if want_info and os.path.basename(rel) != "lint-timing-waits":
+        return [(rel, line, kind, lines[line - 1].strip()[:110] if line <= len(lines) else "") for line, kind in lint_text(text, lang)], [], None
+    if os.path.basename(rel) == "lint-timing-waits":
+        return [], [], None
+    sleeps = rel if product_sleeps(lang, text) else None
+    if want_info:
         return [], [(rel, i, ln.strip()[:110]) for i, ln in enumerate(text.splitlines(), 1)
-                    if PRODUCT_TIMEOUT.search(ln) and not ln.lstrip().startswith(("#", "//", "*"))]
-    return [], []
+                    if PRODUCT_TIMEOUT.search(ln) and not ln.lstrip().startswith(("#", "//", "*"))], sleeps
+    return [], [], sleeps
+
+
+SUBPROCESS_CALL = re.compile(r"\bsubprocess\.(?:run|Popen|check_output|check_call)\s*\(")
+CONST_ASSIGN = re.compile(r"^([A-Z_][A-Z0-9_]*)\s*=\s*(.+)$")
+SIBLING_IMPORT = re.compile(r"^from\s+(\w+)\s+import\s+([^\n]+)", re.M)
+CLOCK_CONTROL = re.compile(r"\b(?:FakeClock|fake_clock)\b")
+
+
+def _path_mentioned(rhs, prog):
+    """True when rhs names prog either as a slash path or Path / segments."""
+    if prog in rhs:
+        return True
+    parts = prog.split("/")
+    return len(parts) >= 2 and all(f'"{p}"' in rhs or f"'{p}'" in rhs for p in parts[-2:])
+
+
+def program_sleep_findings(base, jobs, sleeping_progs):
+    """Find Python test files that spawn a sleeping product script without FakeClock or a `real-clock:` reason."""
+    if not sleeping_progs:
+        return []
+    progs = sorted(sleeping_progs, key=len, reverse=True)
+    py_tests = {}
+    bindings = {}
+    for rel, full, as_test, _, _ in jobs:
+        if not as_test or not rel.endswith(".py") or rel == "tests/support/fake_clock.py":
+            continue
+        text = read(full)
+        if text is None:
+            continue
+        py_tests[rel] = text
+        bound = {}
+        for ln in text.splitlines():
+            m = CONST_ASSIGN.match(ln.strip())
+            if not m:
+                continue
+            var, rhs = m.group(1), m.group(2)
+            for sp in progs:
+                if _path_mentioned(rhs, sp):
+                    bound[var] = sp
+                    break
+        bindings[rel] = bound
+    for rel, text in py_tests.items():
+        folder = os.path.dirname(rel)
+        for m in SIBLING_IMPORT.finditer(text):
+            sib = f"{folder}/{m.group(1)}.py" if folder else f"{m.group(1)}.py"
+            if sib in bindings:
+                for name in re.findall(r"\b[A-Z_][A-Z0-9_]*\b", m.group(2)):
+                    if name in bindings[sib]:
+                        bindings[rel].setdefault(name, bindings[sib][name])
+    out = []
+    for rel, text in py_tests.items():
+        if CLOCK_CONTROL.search(text) or not SUBPROCESS_CALL.search(text):
+            continue
+        lines = text.splitlines()
+        bound = bindings[rel]
+        for m in SUBPROCESS_CALL.finditer(text):
+            end = match_close(text, m.end() - 1, "(", ")")
+            call = text[m.start():end + 1]
+            if re.search(r"""["'](?:[^\s"']*/)?(?:ba|z|da|)?sh["']\s*,\s*["']-n["']""", call):
+                continue
+            hit = None
+            for var, sp in bound.items():
+                if re.search(r"\b%s\b" % re.escape(var), call):
+                    hit = sp
+                    break
+            if hit is None:
+                for sp in progs:
+                    if _path_mentioned(call, sp):
+                        hit = sp
+                        break
+            if hit is None:
+                continue
+            lineno = line_of(text, m.start())
+            if any(REAL_CLOCK_MARKER.search(lines[k]) for k in range(max(0, lineno - 3), min(len(lines), lineno))):
+                continue
+            out.append((rel, lineno, "program-sleep", f"{lines[lineno - 1].strip()[:80]} [{hit}]"[:110]))
+    return out
 
 
 DEFAULT_BASELINE = "scripts/lint-timing-waits.baseline"
@@ -582,8 +674,11 @@ def main(argv):
             results = pool.map(lint_file, jobs, chunksize=16)
     else:
         results = [lint_file(job) for job in jobs]
-    findings = [f for found, _ in results for f in found]
-    info = [i for _, infos in results for i in infos]
+    findings = [f for found, _, _ in results for f in found]
+    info = [i for _, infos, _ in results for i in infos]
+    if not explicit:
+        sleeping_progs = {sp for _, _, sp in results if sp}
+        findings.extend(program_sleep_findings(base, jobs, sleeping_progs))
     findings.sort()
     if write_baseline or baseline:
         return ratchet(findings, baseline or os.path.join(base, DEFAULT_BASELINE), write_baseline)
