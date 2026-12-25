@@ -59,6 +59,8 @@ printf '%s\n' {{ if $on }}on{{ else }}off{{ end }} > "$HOME/.config/gh-wrapper/b
 mv "$HOME/.config/gh-wrapper/budget.tmp" "$HOME/.config/gh-wrapper/budget"
 printf '%s\n' {{ if eq .profile "personal" }}on{{ else }}off{{ end }} > "$HOME/.config/gh-wrapper/policy.tmp"
 mv "$HOME/.config/gh-wrapper/policy.tmp" "$HOME/.config/gh-wrapper/policy"
+printf '%s\n' {{ if eq .profile "axon-work-computer" }}on{{ else }}off{{ end }} > "$HOME/.config/gh-wrapper/shartifacts-link.tmp"
+mv "$HOME/.config/gh-wrapper/shartifacts-link.tmp" "$HOME/.config/gh-wrapper/shartifacts-link"
 installed=1
 if [ -e "$dir/gh" ] && ! grep -qF "$MARK" "$dir/gh"; then
   installed=0

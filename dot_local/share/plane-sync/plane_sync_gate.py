@@ -75,14 +75,14 @@ def approval(text, host=None, name=KEY):
     """(ok, reason) for the entry: ok | host-mismatch | disabled | approval-incomplete. Raises Unreadable when the text has no such entry."""
     entry, found, inside = [], False, False
     for line in text.splitlines():
-        header = re.match(r"^  ([A-Za-z0-9_-]+):\s*$", line)
+        header = re.match(r"^  ([A-Za-z0-9_-]+):(?:\s+#.*|\s*)$", line)
         if header:
             if inside:
                 break
             inside = header.group(1) == name
             found = found or inside
             continue
-        if inside and re.match(r"^\S", line):
+        if inside and re.match(r"^ {0,2}[^ \t#]", line):
             break
         if inside:
             entry.append(line)

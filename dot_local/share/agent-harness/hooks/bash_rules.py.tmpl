@@ -1666,7 +1666,7 @@ def _shartifacts_covered(cmd):
             return None
         if gh.group == "api":
             endpoint = gh.operands[0] if gh.operands else None
-            found = SHARTIFACTS_API_ENDPOINT.fullmatch(endpoint) if endpoint else None
+            found = SHARTIFACTS_API_ENDPOINT.fullmatch(endpoint.split("?", 1)[0]) if endpoint else None
             if not found or not _shartifacts_api_write(gh):
                 return None
             return "gh api", gh, found.group("sub") is not None

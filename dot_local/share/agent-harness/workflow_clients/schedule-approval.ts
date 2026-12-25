@@ -58,6 +58,18 @@ function entryScalar(entry: string[], key: string): string {
 
 const APPROVED_AT = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/;
 
+const SCHEDULE_HEADING = /^  ([A-Za-z0-9_-]+):(?:\s+#.*|\s*)$/;
+
+// Every two-space schedule heading name in `raw`, allowing an optional trailing YAML comment.
+export function scheduleEntryNames(raw: string): string[] {
+  const names: string[] = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const header = line.match(SCHEDULE_HEADING);
+    if (header) names.push(header[1]);
+  }
+  return names;
+}
+
 // Whether schedule `name` is approved to run on host `hostname`: `enabled: true`, the host is on `hosts:` when the entry has one (case ignored), and the entry names who approved it and when.
 // Checked in this order: not-found, host-mismatch, disabled, approval-incomplete. Only `ok` runs, and `disabled` says that it is this host's and switched off.
 export function scheduleApproval(raw: string, name: string, hostname?: string): ScheduleApproval {
@@ -65,14 +77,14 @@ export function scheduleApproval(raw: string, name: string, hostname?: string): 
   let inTarget = false;
   let found = false;
   for (const line of raw.split(/\r?\n/)) {
-    const header = line.match(/^  ([A-Za-z0-9_-]+):\s*$/);
+    const header = line.match(SCHEDULE_HEADING);
     if (header) {
       if (inTarget) break;
       inTarget = header[1] === name;
       found = found || inTarget;
       continue;
     }
-    if (inTarget && /^\S/.test(line)) break;
+    if (inTarget && /^ {0,2}[^ \t#]/.test(line)) break;
     if (inTarget) entry.push(line);
   }
   if (!found) return { ok: false, reason: "not-found" };

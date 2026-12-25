@@ -708,6 +708,60 @@
    "host": "agent-host",
    "ok": false,
    "reason": "not-found"
+  },
+  {
+   "id": "unapproved-above-commented-heading",
+   "yaml": [
+    "version: 1",
+    "schedules:",
+    "  mine:",
+    "    enabled: true",
+    "    hosts: [agent-host]",
+    "  other: # trailing comment",
+    "    enabled: true",
+    "    hosts: [agent-host]",
+    "    approved_by: michael",
+    "    approved_at: \"2026-12-02\""
+   ],
+   "name": "mine",
+   "host": "agent-host",
+   "ok": false,
+   "reason": "approval-incomplete"
+  },
+  {
+   "id": "approved-with-trailing-comment-heading",
+   "yaml": [
+    "version: 1",
+    "schedules:",
+    "  mine: # trailing comment",
+    "    enabled: true",
+    "    hosts: [agent-host]",
+    "    approved_by: michael",
+    "    approved_at: \"2026-12-02\""
+   ],
+   "name": "mine",
+   "host": "agent-host",
+   "ok": true,
+   "reason": "ok"
+  },
+  {
+   "id": "unapproved-above-indent2-non-heading",
+   "yaml": [
+    "version: 1",
+    "schedules:",
+    "  mine:",
+    "    enabled: true",
+    "    hosts: [agent-host]",
+    "  other:#no-space",
+    "    enabled: true",
+    "    hosts: [agent-host]",
+    "    approved_by: michael",
+    "    approved_at: \"2026-12-02\""
+   ],
+   "name": "mine",
+   "host": "agent-host",
+   "ok": false,
+   "reason": "approval-incomplete"
   }
  ]
 }
