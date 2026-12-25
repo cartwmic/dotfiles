@@ -163,6 +163,7 @@ class WordsCheckJourneyTests(unittest.TestCase):
                 "plan-good": {"title": "Plan", "kind": "markdown", "content": "# Plan\nKeep the one-command off switch and log cost.\n"},
                 "plan-bad": {"title": "Plan", "kind": "html", "content": "<h1>Plan</h1><p>Log cost only.</p>"},
                 "mockup": {"title": "Mockup", "kind": "markdown", "content": "# Mockup\nButton layout.\n"},
+                "script-only": {"title": "Empty HTML", "kind": "html", "content": "<script>render()</script>"},
             },
         }
         threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
@@ -388,6 +389,15 @@ class WordsCheckJourneyTests(unittest.TestCase):
             "--shartifact-url", f"{self.base_url}/view/mockup",
         )
         self.assertEqual((r2.returncode, json.loads(r2.stdout)["status"]), (0, "sent_with_missing"), r2.stderr)
+
+        # Script-only HTML pages with empty visible text fail closed even when paired with a second link.
+        empty_pair = self.run_check(
+            "--item", "WORK-1", "--caller", "test-empty-html-pair",
+            "--shartifact-url", f"{self.base_url}/view/script-only",
+            "--shartifact-url", f"{self.base_url}/view/mockup",
+        )
+        self.assertEqual(empty_pair.returncode, 2)
+        self.assertEqual(self.log_rows()[-1]["error"], "empty-shartifact")
 
     def test_read_t3_messages_validates_store_thread_role_and_author_directly(self):
         secret = "voice-id-42"

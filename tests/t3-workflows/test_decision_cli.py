@@ -5,7 +5,6 @@ Every test writes its log and state to a temp folder, never to the real ~/.local
 
     python3 tests/t3-workflows/test_decision_cli.py
 """
-import hashlib
 import http.server
 import importlib.machinery
 import importlib.util
@@ -584,6 +583,16 @@ class WordsCheckOnTheCard(Base):
         self.assertEqual(sent["recommendation"], self.PLAN["recommendation"])
         self.assertEqual(sent["missing"], "Drops the off switch.")
 
+    def test_blank_labelled_shartifact_link_is_not_credited_by_the_reader(self):
+        # decision.ts drops links with blank labels; words_check must not credit an off-switch only on a dropped link.
+        card = {**self.PLAN, "links": [
+            {"label": "Plan", "url": f"{self.api_base}/view/plan-gap"},
+            {"label": "   ", "url": f"{self.api_base}/view/plan-ok"},
+        ]}
+        r = self.open(card)
+        self.assertEqual((r.returncode, self.t3_calls()), (64, []), r.stderr)
+        self.assertIn("Drops the off switch.", r.stderr)
+
     def test_multi_shartifact_card_checks_pages_together_and_supports_send_with_missing(self):
         # Clean plan + mockup opens cleanly in ONE reader call (mockup alone does not have to repeat the off switch).
         ok_card = {**self.PLAN, "links": [
@@ -760,7 +769,7 @@ class Logging(Base):
         self.assertEqual([r["outcome"] for r in recs], ["empty", "usage-error", "usage-error"])
 
 
-# gate-mover run B, step B5: decision-open supersedes and decision-close closes cards by item. A fake t3 that answers each subcommand
+# gate-mover run B, step B5: decision-open leaves shared-item cards open and decision-close closes cards by item. A fake t3 that answers each subcommand
 # from the environment, so one test can make the start, the list or a withdraw fail on its own.
 DISPATCH = """argv = sys.argv[1:]
 if argv[:2] == ["workflow", "start"]:
@@ -830,10 +839,43 @@ class Supersede(SupersedeBase):
         self.assertEqual(self.workflow_rows(), [])
 
     def test_two_different_questions_on_one_item_both_stay_open(self):
-        self.cards = [listed_card("old-run", item="item-12"), listed_card("other-run", item="item-13"), listed_card("no-item")]
-        proc = self.open_card(open_card_payload("k2", item="item-12"), real=True)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(self.subcommands(), [["workflow", "start"]], "opening a second question on the same item lists and withdraws nothing")
+        state = self.tmp / "open-cards.json"
+        state.write_text("[]", encoding="utf-8")
+        stateful = self.fake_t3(f"""
+import pathlib
+path = pathlib.Path({str(state)!r})
+cards = json.loads(path.read_text(encoding="utf-8"))
+argv = sys.argv[1:]
+if argv[:2] == ["workflow", "start"]:
+    payload = json.loads(argv[argv.index("--input") + 1])
+    key = payload["key"]
+    existing = next((c for c in cards if c["request"]["data"]["key"] == key), None)
+    if existing:
+        sys.stdout.write(json.dumps({{"id": existing["runId"], "status": "waiting"}}))
+    else:
+        run_id = f"run-{{len(cards) + 1}}"
+        cards.append({{"runId": run_id, "name": "decision", "request": {{"title": key, "data": payload}}}})
+        path.write_text(json.dumps(cards), encoding="utf-8")
+        sys.stdout.write(json.dumps({{"id": run_id, "status": "waiting"}}))
+    sys.exit(0)
+if argv[:2] == ["workflow", "questions"]:
+    sys.stdout.write(path.read_text(encoding="utf-8"))
+    sys.exit(0)
+if argv[:2] == ["workflow", "withdraw"]:
+    run_id = argv[argv.index("--run") + 1]
+    cards = [c for c in cards if c["runId"] != run_id]
+    path.write_text(json.dumps(cards), encoding="utf-8")
+    sys.stdout.write("{{}}")
+    sys.exit(0)
+sys.exit(9)
+""")
+        env = {"DECISION_T3_BIN": str(stateful)}
+        p1 = self.open_card({**open_card_payload("q1-20261225-1", item="item-12"), "decision": "Keep the first rule?"}, env, real=True)
+        p2 = self.open_card({**open_card_payload("q2-20261225-1", item="item-12"), "decision": "Drop the second check?"}, env, real=True)
+        self.assertEqual((p1.returncode, p2.returncode), (0, 0), p1.stderr + p2.stderr)
+        waiting = json.loads(state.read_text(encoding="utf-8"))
+        self.assertEqual([(c["runId"], c["request"]["data"]["key"], c["request"]["data"]["item"]) for c in waiting],
+                         [("run-1", "q1-20261225-1", "item-12"), ("run-2", "q2-20261225-1", "item-12")])
         self.assertEqual(self.withdraws(), [])
         self.assertEqual(self.workflow_rows(), [])
 

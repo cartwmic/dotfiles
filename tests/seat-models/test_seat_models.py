@@ -128,7 +128,7 @@ class FixtureTest(unittest.TestCase):
         obj = load_fixture()
         for seat in SEATS:
             self.assertIn(seat, obj, seat)
-        self.assertEqual([r["name"] for r in obj["reviewers"]], ["opus", "neon"])
+        self.assertEqual([r["name"] for r in obj["reviewers"]], ["opus", "neon", "astra"])
 
     def test_the_seed_the_chezmoi_apply_creates_is_this_fixture(self):
         seed = REPO / "dot_config/private_agent-harness/create_seat-models.json"
@@ -179,12 +179,13 @@ class CommandTest(ScratchFile):
         self.assertEqual(r.returncode, 0, r.stderr)
         lines = r.stdout.splitlines()
         self.assertEqual(lines[0].split(), ["seat", "model", "effort", "instance", "harness"])
-        self.assertEqual(len(lines), 1 + len(SEATS) + 1 + 2)
+        self.assertEqual(len(lines), 1 + len(SEATS) + 1 + 3)
         rows = {line.split()[0]: line.split() for line in lines[1:]}
         self.assertEqual(rows["coordinator"], ["coordinator", "claude-opus-5-6", "medium", "claudeAgent", "claude-code"])
         self.assertEqual(rows["main"], ["main", "gemini-4-neon", "medium", "antigravity", "antigravity"])
         self.assertEqual(rows["words_reader"], ["words_reader", "claude-opus-5-6", "low", "claudeAgent", "claude-code"])
         self.assertEqual(rows["reviewers.neon"], ["reviewers.neon", "gemini-4-neon", "medium", "antigravity", "antigravity"])
+        self.assertEqual(rows["reviewers.astra"], ["reviewers.astra", "gpt-6.3-astra", "high", "codex", "codex"])
 
     def test_words_reader_is_optional_validated_when_present_and_creatable_with_set(self):
         obj = load_fixture()
@@ -476,7 +477,7 @@ class ValidationTest(ScratchFile):
         cases = {
             "a seat with no model": (lambda o: o["coordinator"].pop("model"), "coordinator needs label, instanceId and model"),
             "options that are not an array": (lambda o: o["lead"].update(options="high"), "lead.options must be an array of { id, value }"),
-            "a duplicate reviewer name": (lambda o: o["reviewers"].append(dict(o["reviewers"][0])), "reviewers[2].name opus is used twice"),
+            "a duplicate reviewer name": (lambda o: o["reviewers"].append(dict(o["reviewers"][0])), "reviewers[3].name opus is used twice"),
             "a reviewer name with a capital": (lambda o: o["reviewers"][0].update(name="Opus"), "reviewers[0].name must be lowercase letters, digits or dashes"),
             "no reviewers": (lambda o: o.update(reviewers=[]), "reviewers must list at least one reviewer"),
             "a seat that is missing": (lambda o: o.pop("computer"), "computer needs label, instanceId and model"),
@@ -570,7 +571,7 @@ class LoaderAgreementTest(ScratchFile):
         got = json.loads(r.stdout)
         want = load_fixture()["coordinator"]
         self.assertEqual(got["coordinator"], {"instanceId": want["instanceId"], "model": want["model"], "options": want["options"]})
-        self.assertEqual(got["reviewers"], ["opus", "neon"])
+        self.assertEqual(got["reviewers"], ["opus", "neon", "astra"])
         r = run_cli(["get", "coordinator", "--json"], self.file)
         self.assertEqual(json.loads(r.stdout), want)
 

@@ -58,7 +58,6 @@ tests/launchd-reload 21.3
 tests/lead-turn-end 23.8
 tests/leak-guard 42.3
 tests/lint-timing-waits 13.6
-tests/mac-backup 17.0
 tests/main-batch-run 24.9
 tests/op-token 36.9
 tests/pi-agents-render 15.9

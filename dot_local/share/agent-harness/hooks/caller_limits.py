@@ -255,6 +255,34 @@ def answer(harness, kind, why, raw):
     return json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny" if why else "allow", "permissionDecisionReason": why or "on the homelab chat's list"}})
 
 
+def codex_thread_id(raw):
+    """Resolve a Codex hook's stdin `session_id` to its T3 thread id (Codex runs a shared app-server so hooks inherit no T3CODE_THREAD_ID)."""
+    try:
+        session_id = json.loads(raw).get("session_id") if raw.strip() else ""
+    except (ValueError, AttributeError):
+        return ""
+    if not isinstance(session_id, str) or not session_id:
+        return ""
+    db = open_record()
+    try:
+        indexed = ("SELECT thread_id FROM orchestration_v2_projection_provider_threads "
+                   "WHERE driver = ? AND provider_instance_id = ? "
+                   "AND (CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.nativeThreadRef.nativeId') END) = ? LIMIT 1")
+        row = db.execute(indexed, ("codex", "codex", session_id)).fetchone()
+        if row:
+            return row[0]
+        fallback = ("SELECT thread_id FROM orchestration_v2_projection_provider_threads "
+                    "WHERE driver = 'codex' AND (CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.nativeThreadRef.nativeId') END) = ? "
+                    "ORDER BY updated_at DESC LIMIT 1")
+        row = db.execute(fallback, (session_id,)).fetchone()
+        if row:
+            return row[0]
+        log("no-reminder", reason="codex-session-unmatched", session=session_id)
+        return ""
+    finally:
+        db.close()
+
+
 def remind(thread_id):
     """The top of the thread's first message, which names its seat and its files. Main's names no seat, so its thread id tells. '' for any other thread that names none."""
     seats = seat_reader()
@@ -283,6 +311,10 @@ def check_record():
         for like in ("workflow:%", "%"):
             for (thread_id,) in db.execute(newest, (like,)).fetchall():
                 classify(db, thread_id)
+        for (raw,) in db.execute("SELECT payload_json FROM orchestration_v2_projection_provider_threads WHERE driver = 'codex' ORDER BY updated_at DESC LIMIT 5").fetchall():
+            native_id = json.loads(raw)["nativeThreadRef"]["nativeId"]
+            if not isinstance(native_id, str) or not native_id:
+                raise ValueError("codex provider thread has no nativeThreadRef.nativeId")
     finally:
         db.close()
 
@@ -297,11 +329,15 @@ def main(argv):
         return 0
     thread_id = os.environ.get("T3CODE_THREAD_ID", "")
     if argv == ["--remind"]:
-        if thread_id:
-            try:
-                print(remind(thread_id))
-            except Exception as err:
-                log("no-reminder", thread=thread_id, reason=type(err).__name__)
+        try:
+            if not thread_id and not sys.stdin.isatty():
+                thread_id = codex_thread_id(sys.stdin.read())
+            if thread_id:
+                text = remind(thread_id)
+                if text:
+                    print(text)
+        except Exception as err:
+            log("no-reminder", thread=thread_id, reason=type(err).__name__)
         return 0
     harness = argv[1]
     load("guard_deadline").arm("caller check", DEADLINE_S)

@@ -23,7 +23,7 @@ const submit = (overrides = {}) => runAsync('vouch', {...payload, ...overrides})
 const pass = (...findings) => ({ file_sha256: digest(), unread: [], findings });
 script.reply = () => pass();
 const NAMES = ['opus', 'neon', 'astra'];
-process.env.SEAT_MODELS_PATH = seatFile(m => m.reviewers.push({...m.reviewers[1], name: 'astra', label: 'Astra', instanceId: 'codex', model: 'gpt-6.3-astra', options: [{id: 'reasoningEffort', value: 'high'}]}));
+process.env.SEAT_MODELS_PATH = seatFile(m => m);
 const risk = {kind: 'hidden-risk', section: '3', detail: 'Existing parallelism omitted', misleads: 'Would buy runners that are not needed'};
 const falseClaim = {kind: 'false-claim', section: '3', detail: 'Headline contradicts the 5.3x gap', misleads: 'Thinks CI is as fast'};
 const clumsy = {kind: 'note', section: '3', detail: 'Clumsy sentence'};

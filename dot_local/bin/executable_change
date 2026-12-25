@@ -147,9 +147,12 @@ function checkWords(record, sendWithMissing) {
   }
   const detail = String(stderr || error?.message || "").trim();
   if (detail) console.error(detail);
-  throw Error(status === 1
-    ? "Fresh reader found missing owner content, so no card opens. Repair the request and run again, or re-run with --send-with-missing."
-    : "Fresh reader check failed, so no card opens.");
+  if (status === 1) {
+    throw Error(sendWithMissing && detail.includes("without --send-with-missing")
+      ? "Fresh reader requires seeing its finding on this exact text and message set first. Run without --send-with-missing before retrying."
+      : "Fresh reader found missing owner content, so no card opens. Repair the request and run again, or re-run with --send-with-missing.");
+  }
+  throw Error("Fresh reader check failed, so no card opens.");
 }
 /** Opens a card. The answer goes to the thread that asked. Without one the Coordinator gets it. */
 function askCard(ask) {

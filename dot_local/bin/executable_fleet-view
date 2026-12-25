@@ -57,8 +57,8 @@ Gate counts (null when the read behind one failed, never 0):
   gate_unmapped                        log rows with no mover plus open gates with no table row
   gate_duplicates                      open-items' own duplicates plus gate_duplicates_top_block
   gate_duplicates_top_block            gates and cards that belong to more than one row
-  needs_you_dupes                      rows that need the owner and share a gate, card or item with another
-  gate_table_missing, gate_measures_error, gate_fold_errors, card_item_duplicates, workflow_rows_24h, gates_cleared_24h, gates_cleared_median_age_ms
+  needs_you_dupes                      rows that need the owner and duplicate a gate or card (shared board items across distinct cards do not count)
+  gate_table_missing, gate_measures_error, gate_fold_errors, workflow_rows_24h, gates_cleared_24h, gates_cleared_median_age_ms
 
 Exit 0 printed; 1 nothing usable was printed (with --gate-measures: a read failed); 2 bad arguments, or a name that matches nothing.
 """
@@ -301,15 +301,21 @@ def handle_of(entry):
 
 
 def duplicate_counts(rows):
-    """(gates, cards and runs that belong to more than one row, rows that need the owner and share a gate, card or item with another)."""
+    """(gates, cards and runs that belong to more than one row, rows that need the owner and duplicate a gate or card).
+    Two different open cards that share a board item are normal and do not count; an unfolded card whose item equals an open gate's key still counts."""
     def identities(row):
         return {handle_of(row)} | ({"card %s" % card for card in row.get("folds") or []} if row["section"] == "needs" else set())
 
     owners = Counter(identity for row in rows for identity in identities(row))
+    needs_rows = [r for r in rows if r["section"] == "needs"]
+    gate_keys = {handle_of(r) for r in needs_rows if r["kind"] == "gate"}
     keyed = []
-    for row in (r for r in rows if r["section"] == "needs"):
+    for row in needs_rows:
+        keys = identities(row)
         item = row.get("item")
-        keyed.append(identities(row) | ({"item %s" % item.strip()} if isinstance(item, str) and item.strip() else set()))
+        if row["kind"] == "card" and isinstance(item, str) and item.strip() in gate_keys:
+            keys = keys | {item.strip()}
+        keyed.append(keys)
     shared = sum(1 for i, keys in enumerate(keyed) if any(keys & other for j, other in enumerate(keyed) if j != i))
     return sum(1 for n in owners.values() if n > 1), shared
 
@@ -1045,19 +1051,6 @@ def read_gates():
     return read
 
 
-def card_item_duplicates(entries):
-    """Open cards beyond the first for each item, counted from open-items --json: two open cards on one item count 1. The item is compared
-    after trimming; a card with no item, or a blank one, never counts. None when the open-items --json read failed (entries is None)."""
-    if entries is None:
-        return None
-    per_item = {}
-    for entry in entries:
-        item = entry.get("item")
-        if entry.get("kind") == "card" and isinstance(item, str) and item.strip():
-            per_item[item.strip()] = per_item.get(item.strip(), 0) + 1
-    return sum(n - 1 for n in per_item.values() if n > 1)
-
-
 def gate_fields(read, top_dups):
     """The gate_* log fields. A value is null when the read it comes from failed, never 0."""
     m = read["measures"]
@@ -1071,7 +1064,6 @@ def gate_fields(read, top_dups):
     else:
         table = read["table_missing"] if ok_json else None
     return {
-        "card_item_duplicates": card_item_duplicates(read["entries"]),
         "gate_missed": primary.get("missed_count") if ok_measures else None,
         "gate_missed_max_age_h": primary.get("max_age_h") if ok_measures else None,
         "gate_unmapped": (unmapped.get("log_rows", 0) + unmapped.get("open_gates_without_row", 0)) if ok_measures else None,
@@ -1096,7 +1088,7 @@ def log_row(row):
 # The B1, B2 and B5 outcomes that gate tracking, gate-park, decision-open and decision-close write to workflows.jsonl (none ends in -failed, so the watchdog
 # does not count them). open-cleared and open-carded are left out: paused runs write them too, so a count would not be about gates.
 WORKFLOW_OUTCOMES = ("gate-recommended", "gate-park-refused", "gate-park-error", "gate-park-usage", "dup-refused", "dup-check-error",
-                     "card-superseded", "supersede-error", "card-closed", "card-close-none", "card-close-error", "card-close-usage",
+                     "card-closed", "card-close-none", "card-close-error", "card-close-usage",
                      "gate-track-miss", "gates-untracked", "gates-table-missing", "gate-duplicate", "owner-lookup-error")
 
 
@@ -1176,8 +1168,6 @@ def gate_measures_text(read, top_dups, fields):
     table = fields["gate_table_missing"]
     lines.append("Gate table missing: %s" % ("unknown" if table is None else ("yes" if table else "no")))
     lines.append("Fleet view top block duplicates: %s" % (top_dups if top_dups is not None else "unknown: %s" % read["json_error"]))
-    shared = fields["card_item_duplicates"]
-    lines.append("Open cards sharing an item (extra cards): %s" % ("unknown" if shared is None else shared))
     rows = fields.get("workflow_rows_24h")
     if rows is None:
         lines.append("Gate and card rows in workflows.jsonl, last 24 h: unknown")

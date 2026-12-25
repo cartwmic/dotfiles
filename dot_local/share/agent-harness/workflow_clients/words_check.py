@@ -440,6 +440,8 @@ def fetch_one_shartifact(url):
         raise CheckError("shartifact %s has no readable text content" % art_id, code="empty-shartifact")
     title = flat(art.get("title") or "")
     body = visible_text(art["content"], art.get("kind", "markdown"))
+    if not body.strip():
+        raise CheckError("shartifact %s has no readable text content" % art_id, code="empty-shartifact")
     return art_id, title, body
 
 

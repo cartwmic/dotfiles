@@ -200,14 +200,17 @@ def parse_object(text):
 
 
 def shartifact_urls(payload):
-    """Unique shartifacts page URLs listed in `payload["links"]`, in order."""
+    """Unique displayable shartifacts page URLs listed in `payload["links"]`, in order.
+    Mirrors `usableLinks` in decision.ts: links without a non-blank label are dropped by the card and must not be credited."""
     links = payload.get("links") if isinstance(payload.get("links"), list) else []
     api_url = os.environ.get("SHARTIFACT_API_URL")
     urls, seen = [], set()
     for link in links:
         if not isinstance(link, dict):
             continue
-        url = link.get("url")
+        label, url = link.get("label"), link.get("url")
+        if not isinstance(label, str) or not label.strip():
+            continue
         if isinstance(url, str) and url.strip() and words_check.extract_shartifact_id(url, api_url=api_url):
             clean = url.strip()
             if clean not in seen:
@@ -249,7 +252,7 @@ def check_words(call, item, urls, send_with_missing):
         call.rec["words_check"] = "sent_with_missing" if missing else "clean"
         return (words_check.format_missing_line(missing) if missing else ""), None, None, None
     if code == 1:
-        call.rec["words_check"] = "refused"
+        call.rec["words_check"] = "refused-unseen" if "without --send-with-missing" in err else "refused"
         return None, EXIT_USAGE, "refused-missing-words", words_check.mask_sign_in(err.strip()) or "fresh reader found missing owner content."
     call.rec["error"] = "words-check-timeout" if code is None else "words-check-failed"
     return None, EXIT_ERROR, "cli-error", words_check.mask_sign_in(err.strip()) or "fresh reader check failed, so no card is opened."
@@ -343,7 +346,6 @@ def do_open(call, separate=False, send_with_missing=False):
             print("Not opened: this gate already has its line in Main: %s. Add a recommendation with gate-park GATE --recommend TEXT --by YOU, or for a different question pass --separate." % gate,
                   file=sys.stderr)
             return call.finish(EXIT_DUPLICATE, "refused-duplicate")
-
     plane_item = normalize_plane_item(item)
     urls = shartifact_urls(payload)
     if plane_item and urls:

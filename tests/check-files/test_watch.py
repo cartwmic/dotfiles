@@ -180,7 +180,7 @@ class Journey(Scratch):
         self.assertEqual(self.text("trusted"), "")
         self.repair()
         self.assertTrue((self.home / ".codex/config.toml").exists())
-        self.assertEqual([line.split()[0] for line in self.text("trusted").splitlines()], ["codex_trust_hooks.py"] + ["codex_trust_stop_hook.py"] * 3)
+        self.assertEqual([line.split()[0] for line in self.text("trusted").splitlines()], ["codex_trust_hooks.py"] + ["codex_trust_stop_hook.py"] * 4)
 
     def service(self):
         """What check-files.service starts, as systemd would start it."""
