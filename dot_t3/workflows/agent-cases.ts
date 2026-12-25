@@ -4,6 +4,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fill, report } from "../../.local/share/agent-harness/agent_cases/cases.ts";
+import type { Answer } from "../../.local/share/agent-harness/agent_cases/cases.ts";
 import { runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import { askClaude, byClaude, caseRows, gradeAndLog, makeCopy, planCases } from "../../.local/share/agent-harness/workflow_clients/agent-cases.ts";
 import type { Job, Plan } from "../../.local/share/agent-harness/workflow_clients/agent-cases.ts";
@@ -53,9 +54,14 @@ workflow("agent-cases", {
 
   const claude = (job: Job, name: string) => attempt(name, "case", async () => {
     const start = Date.now(), folder = job.tools === "read" ? path.join(copies(run.id), name) : "";
-    if (folder) await makeCopy(job.repo, job.at!, folder);
-    try { await gradeAndLog(job, from, start, await askClaude({ ...job, prompt: folder ? fill(job.prompt, "repo", folder) : job.prompt }, folder)); }
-    finally { if (folder) fs.rmSync(folder, { recursive: true, force: true }); }
+    let answer: Answer = { answer: "", cost: null, steps: null }, failed: unknown;
+    try {
+      if (folder) await makeCopy(job.repo, job.at!, folder);
+      answer = await askClaude({ ...job, prompt: folder ? fill(job.prompt, "repo", folder) : job.prompt }, folder);
+    } catch (error) { failed = error; }         // it counts as no answer
+    if (folder) fs.rmSync(folder, { recursive: true, force: true });
+    await gradeAndLog(job, from, start, answer);
+    if (failed) throw failed;
   });
   // Another model reads through T3, in plan mode as in review.ts. T3 says no cost and no steps.
   const throughT3 = (job: Job, name: string) => Effect.gen(function* () {
