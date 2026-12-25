@@ -441,8 +441,12 @@ script.fails = (name) => (['read-spotify-steward', 'read-agent-host'].includes(n
 same(await page(ready), 1, 'another one is off');
 script.fails = (name) => (name === 'read-spotify-steward' ? 'it is off' : null);
 same(await page(ready), 0, 'and is back');
+script.fails = () => null;
 answer({ 'read-agent-host': (o) => computerRead(o, { refused: {}, missing: ['landings'] }, mistakes) });
-same([await page(ready), await page(ready)], [1, 0], 'a log on another one cannot be read');
+same(await page(ready), 0, 'a log that this computer never had is no gap');
+answer({ 'read-agent-host': (o) => computerRead(o, { refused: {}, failed: { landings: 'locked' } }, mistakes) });
+same([await page(ready), await page(ready)], [1, 0], 'a log that is there and cannot be read, with every computer on');
+answer({});
 script.fails = () => null;
 process.env.STEWARD_AGENT_CASES_BIN = goodCases;
 const broken = async (items) => { process.env.STEWARD_MISTAKES_REPORT_BIN = fakeBin('report-down', `echo "${items} items got no class (signed out)" >&2; exit 1`); return report(true); };

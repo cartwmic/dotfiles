@@ -873,7 +873,7 @@ for (const spec of STEWARDS) {
           Effect.gen(function* () {
             const checked = yield* Effect.promise(() => runPrecheck(spec, ownReport?.top ?? "", readings, tryOut));
             const daily = spec.precheck!.kind === "mistakes-report" && !tryOut;
-            const news = daily && checked.status === "quiet" ? newsOf(checked, ownReport?.finding ?? "", readings.flatMap((x) => (x.counts ? x.counts.missing.map((log) => `${log} on ${x.name}`) : [x.name])), lastTold(spec.name)) : undefined;
+            const news = daily && checked.status === "quiet" ? newsOf(checked, ownReport?.finding ?? "", readings.flatMap((x) => (x.counts ? Object.keys(x.counts.failed).map((log) => `${log} on ${x.name}`) : [x.name])), lastTold(spec.name)) : undefined;
             const r = news ? { ...checked, text: news.text } : checked;
             const withRun = { ...runExtra, ...(r.runId && { run_id: r.runId }), ...(news && { told: news.told, ...(news.text && { tells: true }) }) };
             if (r.status === "failed") appendWorkflowLog(spec.name, "precheck-failed", r.detail, withRun);
