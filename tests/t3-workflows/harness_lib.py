@@ -1148,9 +1148,9 @@ const T3 = {
   daily: (t, o) => (o === undefined ? { kind: 'daily', t } : { kind: 'daily', t, o }),
   every: (i) => ({ kind: 'every', i }),
   sleep: (name, duration) => mkYieldable(() => {
-    noRunContext(`sleep(${name})`);
-    if (typeof name !== 'string' || !name.trim()) throw new Error('sleep needs a non-empty name');
-    if (typeof duration !== 'string' || !/^\d+ (second|minute|hour)s?$/.test(duration)) throw new Error(`sleep("${name}") cannot read ${JSON.stringify(duration)} as a duration`);
+    noRunContext(`durable wait ${name}`);
+    if (typeof name !== 'string' || !name.trim()) throw new Error('durable wait needs a non-empty name');
+    if (typeof duration !== 'string' || !/^\d+ (second|minute|hour)s?$/.test(duration)) throw new Error(`durable wait "${name}" cannot read ${JSON.stringify(duration)} as a duration`);
     sleeps.push({ name, duration });
   }),
   pullRequests: {
