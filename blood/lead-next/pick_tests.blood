@@ -18,6 +18,7 @@ priv fn qi(key: str, priority: str, td: Option<str>, sd: Option<str>, labels: Ve
 }
 
 test "rank_waiting orders deadlines, urgent, then oldest waiting, skipping owner waits and future start_date" {
+    let waits_item = QueueItem { key: "AGENT-478", title: "Title AGENT-478", priority: "urgent", target_date: .Some("2026-12-25"), start_date: .None, labels: [], waits_for_owner: true, created_at: "2026-12-17T01:00:00Z" }
     let items: Vec<QueueItem> = [
         qi("AGENT-400", "medium", .None, .None, [], "2026-12-24T10:00:00Z"),
         qi("AGENT-401", "urgent", .None, .None, [], "2026-12-25T05:00:00Z"),
@@ -26,11 +27,12 @@ test "rank_waiting orders deadlines, urgent, then oldest waiting, skipping owner
         qi("AGENT-404", "medium", .None, .None, [], "2026-12-20T01:00:00Z"),
         qi("AGENT-405", "urgent", .None, .Some("2026-12-29"), [], "2026-12-19T01:00:00Z"),
         qi("AGENT-406", "urgent", .Some("2026-12-25"), .None, [], "2026-12-18T01:00:00Z"),
+        waits_item,
     ]
     let waits: Set<str> = Set.new()
     waits.insert("AGENT-406")
     let (ranked, skipped) = rank_waiting(items, waits, "2026-12-25")
-    assert skipped == 1 && ranked.len() == 5
+    assert skipped == 2 && ranked.len() == 5
     assert ranked[0].key == "AGENT-403" && ranked[1].key == "AGENT-402" && ranked[2].key == "AGENT-401" && ranked[3].key == "AGENT-404" && ranked[4].key == "AGENT-400"
 }
 

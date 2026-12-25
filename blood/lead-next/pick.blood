@@ -13,6 +13,7 @@ pub struct QueueItem {
     pub target_date: Option<str>
     pub start_date: Option<str>
     pub labels: Vec<str> = []
+    pub waits_for_owner: bool = false
     pub created_at: str = ""
 }
 
@@ -154,7 +155,7 @@ pub fn rank_waiting(items: Vec<QueueItem>, owner_waits: Set<str>, today_date: st
     let out: Vec<QueueItem> = []
     let skipped: u64 = 0
     for item in items {
-        if owner_waits.contains(std.text.ascii_upper_str(item.key)) { skipped += 1; continue }
+        if item.waits_for_owner || owner_waits.contains(std.text.ascii_upper_str(item.key)) { skipped += 1; continue }
         if item.start_date is .Some(sd) && !sd.is_empty() && std.text.cmp(sd, today_date) == .Greater { continue }
         out.push(item.clone())
     }

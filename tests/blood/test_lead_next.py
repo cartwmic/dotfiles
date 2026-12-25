@@ -176,9 +176,10 @@ class LeadNextCli(unittest.TestCase):
 
     def test_end_to_end_ranking_owner_waits_tail_read_and_action_log_privacy(self) -> None:
         self.plane_file.write_text(json.dumps([
-            {"key": "AGENT-650", "title": "Secret owner-wait title", "priority": "urgent", "target_date": "2026-12-25", "start_date": None, "labels": [], "created_at": "2026-12-23T01:00:00Z"},
-            {"key": "AGENT-623", "title": "Secret deadline title", "priority": "medium", "target_date": "2026-12-28", "start_date": None, "labels": [], "created_at": "2026-12-24T23:50:00Z"},
-            {"key": "AGENT-699", "title": "Future item", "priority": "urgent", "target_date": "2026-12-26", "start_date": "2026-12-30", "labels": [], "created_at": "2026-12-20T01:00:00Z"},
+            {"key": "AGENT-650", "title": "Secret owner-wait title", "priority": "urgent", "target_date": "2026-12-25", "start_date": None, "labels": [], "waits_for_owner": False, "created_at": "2026-12-23T01:00:00Z"},
+            {"key": "AGENT-478", "title": "Secret waits-for-michael title", "priority": "urgent", "target_date": "2026-12-26", "start_date": None, "labels": [], "waits_for_owner": True, "created_at": "2026-12-23T02:00:00Z"},
+            {"key": "AGENT-623", "title": "Secret deadline title", "priority": "medium", "target_date": "2026-12-28", "start_date": None, "labels": [], "waits_for_owner": False, "created_at": "2026-12-24T23:50:00Z"},
+            {"key": "AGENT-699", "title": "Future item", "priority": "urgent", "target_date": "2026-12-26", "start_date": "2026-12-30", "labels": [], "waits_for_owner": False, "created_at": "2026-12-20T01:00:00Z"},
         ]), encoding="utf-8")
         self.open_items_file.write_text(json.dumps([
             {"kind": "card", "item": "agent-650", "mover": "card"},
@@ -195,7 +196,7 @@ class LeadNextCli(unittest.TestCase):
         self.assertTrue(data["actionId"])
         self.assertEqual(data["pick"]["item"]["key"], "AGENT-623")
         self.assertEqual(data["pick"]["model"]["name"], "neon")
-        self.assertEqual(data["ownerWaitCount"], 1)
+        self.assertEqual(data["ownerWaitCount"], 2)
         self.assertEqual([w["key"] for w in data["waiting"]], ["AGENT-623"])
 
         r_text = self.run_cli()

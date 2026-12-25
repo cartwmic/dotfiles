@@ -488,6 +488,7 @@ def list_items(plane, project, state_name=None):
                 resolved.append(label_by_id[lb])
             elif isinstance(lb, dict) and lb.get("name"):
                 resolved.append(str(lb["name"]))
+        first_line = next((ln.strip() for ln in plain_text(entry.get("description_html")).splitlines() if ln.strip()), "")
         rows.append({
             "key": "%s-%s" % (project.upper(), entry.get("sequence_id")),
             "title": str(entry.get("name") or ""),
@@ -497,6 +498,7 @@ def list_items(plane, project, state_name=None):
             "target_date": entry.get("target_date") or None,
             "start_date": entry.get("start_date") or None,
             "labels": resolved,
+            "waits_for_owner": first_line.lower().startswith("waits for michael"),
             "created_at": str(entry.get("created_at") or ""),
             "updated_at": str(entry.get("updated_at") or ""),
         })
