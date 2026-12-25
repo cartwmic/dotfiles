@@ -98,7 +98,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/caller-limits/` | `caller_limits.py`: which T3 thread makes a tool call and what it may use, against a scratch copy of T3's record; the wrapper when the script is missing, broken or slow; the settings it is rendered into. |
 | `tests/fleet-view/` | `fleet-view`, the owner's check-in: the approved examples on the real script with a private database and stand-ins for `gh` and `open-items`, any mix of records fits one screen and adds up, every source that cannot be read is said, a number keeps its meaning, notes are logged as shown only after they were printed, and the gate counts of `--gate-measures`. Also its reader `fleet_sources.py` and the rule for a plain sentence. |
 | `tests/git-credential/` | The `git-credential-gitea-op` credential helper for the Gitea server. |
-| `tests/golden-effects/` | Golden effect logs (`work-mac.jsonl`, `work-mode.jsonl`) that `scripts/golden-effects.py` compares against; no test files. Each record lists only the files its run added, changed or removed. |
+| `tests/golden-effects/` | Golden effect logs (`work-mode.jsonl`) that `scripts/golden-effects.py` compares against; no test files. Each record lists only the files its run added, changed or removed. |
 | `tests/guard-deadline/` | A safety check that hangs refuses the call in each of the five agent apps, a slow one still passes, every limit is longer than the ones inside it, and the guard log names each time-out. The README's stop and put-back commands are refused to an agent in all five. `test_live.py` shows it in the real Claude Code, Codex, Pi and Antigravity; it is skipped unless `GUARD_DEADLINE_LIVE=1`. |
 | `tests/harness-parity/` | Compare installed instructions, skills, seat briefs and hook wiring across five harnesses. Check T3 provider bindings, seat settings and scout write restrictions. |
 | `tests/heavy-gate/` | Black-box tests for dot_local/bin/executable_heavy-gate. |
@@ -196,7 +196,6 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/vouch/` | The `vouch` command and `vouch-bench`, and the audit locks in the personal seat playbooks (personal-only). |
 | `tests/warm-chromium/` | scripts/warm-chromium.sh reads Chromium's binary and the data files beside it, and nothing when there is no Chromium. |
 | `tests/web-search/` | Manual proof (`proof.py`) that the personal and work web-search settings work through a real Pi, offline. |
-| `tests/work-mac-instances/` | `docs/work-mac/work-mac-instances.sh`. CI runs this suite in the macOS job only. |
 | `tests/workshop-enabled/` | The `workshop.enabled` gate. |
 | `tests/workstream-rank/` | The workstream-rank scripts; `mutate.py` runs the suite against a broken copy. |
 | `tests/worktree-reap/` | Black-box tests for dot_local/bin/executable_git-worktree-reap. |

@@ -66,7 +66,7 @@
 2 tests/pi-mcp-lazy/harness.py
 6 tests/pi-mcp-lazy/proof.py
 4 tests/pi-mcp-lazy/test_descendants.py
-5 tests/pi-mcp-lazy/test_lifecycle.py
+4 tests/pi-mcp-lazy/test_lifecycle.py
 2 tests/pi-op-shim/test_op_shim_connect_fallback.py
 8 tests/pi-op-shim/test_op_shim_reentry.py
 3 tests/plane-sync/test_plane_sync_runs.py

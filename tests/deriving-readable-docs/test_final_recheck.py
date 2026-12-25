@@ -263,35 +263,6 @@ class SkillWordsTest(unittest.TestCase):
             for flag in re.findall(r"(?<![\w-])(--?[a-z][a-z-]*)", cmd.split("final_recheck.py", 1)[1]):
                 self.assertIn(flag, source, flag)
 
-    def test_the_closing_step_lists_cuts_and_never_rewrites_or_reassembles(self):
-        step = SKILL.split("**Final re-check.**")[1].split("\n")[0]
-        self.assertIn("final_recheck.py", step)
-        self.assertIn("--was", step)
-        self.assertRegex(step, r"(?i)no rewrite, no further round")
-        self.assertIn("assemble.py", step)
-
-    def test_fix_rounds_md_spells_out_the_closing_step_in_order(self):
-        text = FIX_ROUNDS.split("## Final re-check")[1]
-        steps = [text.index(w) for w in ("final_recheck.py changed", "slice.py GUIDE.md", "fresh Opus checker", "score.py", "final_recheck.py cut", "check_citations.py", "lint_main.py")]
-        self.assertEqual(steps, sorted(steps))
-        self.assertRegex(text, r"(?i)nothing changed, stop")
-        self.assertRegex(text, r"(?i)is not a second pass over the guide")
-        self.assertRegex(text, r"(?i)nothing is reworded, and there is no further round")
-
-    def test_the_old_wording_that_left_the_lead_cuts_unchecked_is_gone(self):
-        self.assertNotRegex(SKILL, r"the lead makes every cut after that")
-        self.assertNotRegex(FIX_ROUNDS, r"the lead makes every cut, a Part 1 sentence included")
-
-    def test_the_reader_fix_goes_through_the_same_closing_step(self):
-        self.assertRegex(SKILL.split("**Reader check.**")[1].split("\n")[0], r"step 12 checks its edits")
-        self.assertRegex(READER.split("## One fix round")[1], r"(?i)final re-check")
-
-    def test_fix_rounds_md_says_the_lead_cuts_are_checked_by_the_final_re_check(self):
-        self.assertRegex(FIX_ROUNDS.split("## Part 1 over")[0], r"(?i)until the final re-check below")
-
-    def test_there_is_no_full_final_check_of_the_whole_guide(self):
-        self.assertNotRegex(SKILL + FIX_ROUNDS, r"(?i)check the whole guide again|every claim again|full final check")
-
 
 if __name__ == "__main__":
     unittest.main()

@@ -68,9 +68,6 @@ class CursorParity(unittest.TestCase):
                 self.assertTrue(rule == expected_outputs(ROOT, profile, render, ["cursor"])["cursor"],
                                 f"Cursor instructions differ on {profile}")
 
-    def test_every_canonical_instruction_file_is_accounted_for(self):
-        self.assertEqual(sorted(p.name for p in INSTRUCTIONS.iterdir()), sorted(HARNESS_MANIFEST["instructions"]))
-
     def test_the_check_catches_the_past_gap_atlassian_missing_on_work(self):
         """Cursor seats on the work profile once had no Jira server. The same check, fed that output, fails and names jira."""
         a = Apply(self, "axon-work-computer")

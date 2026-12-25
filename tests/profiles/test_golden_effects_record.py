@@ -153,7 +153,7 @@ class ChangedFiles(unittest.TestCase):
 class SavedRecords(unittest.TestCase):
     def test_golden_file_order_matches_the_capture(self):
         files = sorted((ROOT / "tests/golden-effects").glob("*.jsonl"))
-        self.assertEqual([file.stem for file in files], ["work-mac", "work-mode"])
+        self.assertEqual([file.stem for file in files], ["work-mode"])
         for file in files:
             for line in file.read_text(encoding="utf-8").splitlines():
                 record = json.loads(line)

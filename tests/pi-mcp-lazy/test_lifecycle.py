@@ -392,22 +392,6 @@ class LifecycleTests(unittest.TestCase):
     def test_sighup_leaves_nothing(self):
         self._exit_leaves_nothing(lambda s: s.p.send_signal(signal.SIGHUP))
 
-    def test_sigkill_observation(self):
-        """Stated limit: SIGKILL gives the stand-in no chance to clean up. Record what happens."""
-        s = self.sess(600)
-        s.call("echo", {"text": "x"})
-        s.p.kill()
-        self._wait_for_exit(s.p, "the stand-in", "SIGKILL")
-        time.sleep(1.5)
-        left = procs(self.e.marker)
-        print("\nSIGKILL observation: %d marker process(es) remain after the stand-in is killed: %s"
-              % (len(left), [l.split(None, 1)[0] for l in left]))
-        for l in left:
-            try:
-                os.kill(int(l.split()[0]), signal.SIGKILL)
-            except Exception:
-                pass
-
     def test_unexpected_server_exit_errors_inflight_and_restarts(self):
         s = self.sess(600)
         s.call("echo", {"text": "x"})

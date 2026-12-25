@@ -41,4 +41,3 @@ Status: `current` means a tracked file outside `docs/` refers to the doc by name
 | [t3-nightly.md](./t3-nightly.md) | The nightly update of T3 and the agent programs: what a night does, the off switch and the log | current |
 | [video-rename.example.toml](./video-rename.example.toml) | Example config for `video-rename` (copy and fill in your own values) | example |
 | [work-coordinator-pull.md](./work-coordinator-pull.md) | The daily pull of the work coordinator checkout | current |
-| [work-mac/](./work-mac/) | One-time helper script and notes for the work Mac's coordinator instances | current |
