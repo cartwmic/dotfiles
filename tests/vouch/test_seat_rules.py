@@ -155,7 +155,7 @@ class SeatRules(unittest.TestCase):
             self.assertNotRegex(rules(seat), r"(?i)ordinary change|to one agent|new agent for each|in a project|without a lead")
 
     def test_a_builder_checks_its_part_and_the_lead_checks_the_whole_change(self):
-        self.need("lead", ("Read the whole diff yourself, also what a builder wrote and checked"))
+        self.need("lead", ("Read the whole diff yourself, also what a builder wrote and checked",))
 
     def test_an_answer_to_a_card_goes_straight_to_the_thread_that_asked(self):
         self.need("coordinator", ("put the thread that asked in `replyThreadId`: the answer goes straight to it",))
