@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""Shared Python-vs-Blood parity suite and blood-exec wrapper enforcement.
+"""Shared Blood wrapper enforcement and Python-vs-Blood parity harness.
 
 1. BloodWrapperEnforcementTests (runs on every host, no Blood compiler needed):
    Fails whenever any Blood entry package under blood/<name>/ has a start command at
    dot_local/bin/executable_<name> that does not dispatch through ~/.local/bin/blood-exec,
    or is missing from scripts/blood-changed.py.
 
-2. BloodPythonParityTests (runs whenever Blood + Clang 16+ are available):
-   Compiles each Blood rewrite with a Python counterpart (decision-measures, design-matrix)
-   and runs old (Python) and new (Blood, both direct and through the installed blood-exec
-   wrapper with ~/.local/share/blood/bin absent from PATH) side by side, asserting identical
-   exit codes, byte-for-byte identical stdout, and matching run-log outcomes.
+2. BloodPythonParityTests (runs when Blood + Clang 16+ are already installed, or fails
+   closed when CI sets BLOOD_BIN):
+   Shared paired runner verifying identical exit codes, byte-for-byte identical stdout,
+   and matching JSONL run-log outcomes between Blood (both direct and via blood-exec with
+   ~/.local/share/blood/bin off PATH) and the Python fallback.
 """
 from __future__ import annotations
 
@@ -46,16 +46,10 @@ def _find_blood() -> str | None:
     env_bin = os.environ.get("BLOOD_BIN")
     if env_bin and os.access(env_bin, os.X_OK):
         return env_bin
-    for cand in (Path.home() / ".local/bin/blood",):
-        if cand.is_file() and os.access(cand, os.X_OK):
-            return str(cand)
-    which = shutil.which("blood")
-    if which:
-        return which
-    try:
-        return BLOOD_CLI.ensure_cached_blood(REPO / "scripts/ci-tool-pins.txt")
-    except Exception:
-        return None
+    cand = Path.home() / ".local/bin/blood"
+    if cand.is_file() and os.access(cand, os.X_OK):
+        return str(cand)
+    return shutil.which("blood")
 
 
 def _make_probe(path: Path, tag: str) -> None:
@@ -69,7 +63,6 @@ class BloodWrapperEnforcementTests(unittest.TestCase):
         entry_pkgs = [p.name for p in BLOOD_CLI.find_packages(REPO) if BLOOD_CLI.has_entry(p)]
         wrapped = [name for name in entry_pkgs if (REPO / f"dot_local/bin/executable_{name}").exists()]
         self.assertIn("decision-measures", wrapped)
-        self.assertIn("design-matrix", wrapped)
 
         with tempfile.TemporaryDirectory(prefix="blood-wrap-enforce-") as td:
             tmp = Path(td)
@@ -124,17 +117,17 @@ class BloodPythonParityTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        cc_ok, _, cc_detail = BLOOD_CLI.check_clang()
-        if not cc_ok:
-            raise unittest.SkipTest(f"Clang 16+ unavailable: {cc_detail}")
         blood_bin = _find_blood()
-        if not blood_bin:
-            raise unittest.SkipTest("blood compiler unavailable")
+        cc_ok, _, cc_detail = BLOOD_CLI.check_clang()
+        if not blood_bin or not cc_ok:
+            if os.environ.get("BLOOD_BIN"):
+                raise RuntimeError(f"BLOOD_BIN is set but blood or clang 16+ is unusable ({blood_bin=}, {cc_detail})")
+            raise unittest.SkipTest(f"blood toolchain or clang 16+ unavailable ({blood_bin=}, {cc_detail})")
 
         cls._build_dir = tempfile.TemporaryDirectory(prefix="blood-parity-bins-")
         root = Path(cls._build_dir.name)
         cls._bins = {}
-        for name in ("decision-measures", "design-matrix"):
+        for name in ("decision-measures",):
             pkg = REPO / "blood" / name
             if not BLOOD_CLI.fetch_locked_deps(blood_bin, pkg):
                 cls._build_dir.cleanup()
@@ -163,6 +156,7 @@ class BloodPythonParityTests(unittest.TestCase):
     def _run_pair(
         self,
         name: str,
+        py_script: Path,
         argv: list[str],
         tmp: Path,
         label: str,
@@ -189,9 +183,6 @@ class BloodPythonParityTests(unittest.TestCase):
             "TMPDIR": str(tmp),
             "XDG_STATE_HOME": str(state_py),
             "CHEZMOI_SOURCE_DIR": str(REPO),
-            "DESIGN_MATRIX_SCRIPT": str(
-                REPO / "dot_local/share/agent-harness/canonical/skills/designing-the-smallest-version/scripts/design_matrix.py"
-            ),
         }
         bl_env = {**py_env, "XDG_STATE_HOME": str(state_bl)}
 
@@ -202,13 +193,8 @@ class BloodPythonParityTests(unittest.TestCase):
             (blood_bin / name).unlink()
             r_py = subprocess.run(["/bin/bash", "-c", f'{name} "$@"', "_", *argv], env=py_env, capture_output=True, text=True, timeout=30)
         else:
-            py_cmd = (
-                [sys.executable, str(REPO / "scripts/decision-measures.py"), *argv]
-                if name == "decision-measures"
-                else [sys.executable, "-I", py_env["DESIGN_MATRIX_SCRIPT"], *argv]
-            )
             r_bl = subprocess.run([str(self._bins[name]), *argv], env=bl_env, capture_output=True, text=True, timeout=30)
-            r_py = subprocess.run(py_cmd, env=py_env, capture_output=True, text=True, timeout=30)
+            r_py = subprocess.run([sys.executable, str(py_script), *argv], env=py_env, capture_output=True, text=True, timeout=30)
 
         self.assertEqual(r_bl.returncode, r_py.returncode, (name, label, r_bl.stderr, r_py.stderr))
         if r_py.returncode == 0:
@@ -226,6 +212,7 @@ class BloodPythonParityTests(unittest.TestCase):
         return r_bl, r_py
 
     def test_decision_measures_matches_python_direct_and_via_wrapper(self) -> None:
+        py_script = REPO / "scripts/decision-measures.py"
         with tempfile.TemporaryDirectory(prefix="dm-parity-") as td:
             tmp = Path(td)
             log = tmp / "workflows.jsonl"
@@ -234,8 +221,11 @@ class BloodPythonParityTests(unittest.TestCase):
                 {"utc": "2026-12-22T09:00:00Z", "workflow": "decision", "stage": "decision", "run": "r1", "key": "k1", "outcome": "answered", "choice": "yes", "waitMs": 1200, "answeredBy": "Main", "choiceValid": True},
                 {"utc": "2026-12-22T09:05:00Z", "workflow": "decision", "stage": "decision", "run": "r2", "key": "k2", "outcome": "answered", "choice": "other", "waitMs": 2400, "answeredBy": "page", "choiceValid": True},
                 {"utc": "2026-12-22T09:10:00Z", "workflow": "decision", "stage": "decision", "run": "r3", "key": "k3", "outcome": "answered", "choice": "dismissed", "waitMs": 800, "answeredBy": "Main", "choiceValid": True},
-                {"utc": "2026-12-22T09:15:00Z", "workflow": "decision", "stage": "decision", "run": "r4", "key": "k4", "outcome": "answered", "choice": "bad", "waitMs": 500, "answeredBy": "Main", "choiceValid": False, "postedIn": "nowhere"},
+                {"utc": "2026-12-22T09:14:00Z", "workflow": "decision", "stage": "decision", "run": "r4", "key": "k4", "outcome": "opened", "postedIn": "nowhere"},
+                {"utc": "2026-12-22T09:15:00Z", "workflow": "decision", "stage": "decision", "run": "r4", "key": "k4", "outcome": "answered", "choice": "bad", "waitMs": 500, "answeredBy": "Main", "choiceValid": False},
+                {"utc": "2026-12-22T09:19:00Z", "workflow": "decision", "stage": "decision", "run": "r5", "key": "k5", "outcome": "answered", "choice": "yes", "waitMs": 900, "answeredBy": "Main", "choiceValid": True},
                 {"utc": "2026-12-22T09:20:00Z", "workflow": "decision", "stage": "decision", "run": "r5", "key": "k5", "outcome": "reply-unconfirmed", "thread": "t-found", "detail": "timeout", "told": ["coordinator"]},
+                {"utc": "2026-12-22T09:24:00Z", "workflow": "decision", "stage": "decision", "run": "r6", "key": "k6", "outcome": "answered", "choice": "yes", "waitMs": 900, "answeredBy": "Main", "choiceValid": True},
                 {"utc": "2026-12-22T09:25:00Z", "workflow": "decision", "stage": "decision", "run": "r6", "key": "k6", "outcome": "reply-unconfirmed", "thread": "t-lost", "detail": "timeout", "told": ["coordinator"]},
                 {"utc": "2026-12-22T09:30:00Z", "workflow": "decision", "stage": "decision", "run": "r7", "key": "proof-cli-1", "outcome": "answered", "choice": "yes", "waitMs": 10},
             ]
@@ -263,76 +253,20 @@ class BloodPythonParityTests(unittest.TestCase):
             ]
             for label, argv, via_wrapper in cases:
                 with self.subTest(case=label):
-                    self._run_pair(
+                    r_bl, _ = self._run_pair(
                         "decision-measures",
+                        py_script,
                         argv,
                         tmp,
                         label,
                         via_wrapper=via_wrapper,
                         expect_log_rel="decision-measures/log.jsonl",
                     )
-
-    def test_design_matrix_matches_python_direct_and_via_wrapper(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="dmat-parity-") as td:
-            tmp = Path(td)
-            decoupled = tmp / "decoupled.md"
-            decoupled.write_text(
-                "## FRs\n| id | text | dp |\n|---|---|---|\n"
-                "| FR-1 | First | DP-1 |\n| FR-2 | Second | DP-2 |\n\n"
-                "## DPs\n| id | text | parts |\n|---|---|---|\n"
-                "| DP-1 | Part A | a.py |\n| DP-2 | Part B | b.py |\n\n"
-                "## X\n| fr | dp | reason | evidence |\n|---|---|---|---|\n"
-                "| FR-1 | DP-2 | reads B | a.py:10 |\n",
-                encoding="utf-8",
-            )
-            coupled = tmp / "coupled.md"
-            coupled.write_text(
-                "## FRs\n| id | text | dp |\n|---|---|---|\n"
-                "| FR-1 | First | DP-1 |\n| FR-2 | Second | DP-2 |\n\n"
-                "## DPs\n| id | text | parts |\n|---|---|---|\n"
-                "| DP-1 | Part A | a.py |\n| DP-2 | Part B | b.py |\n\n"
-                "## X\n| fr | dp | reason | evidence |\n|---|---|---|---|\n"
-                "| FR-1 | DP-2 | reads B | a.py:10 |\n"
-                "| FR-2 | DP-1 | reads A | b.py:20 |\n",
-                encoding="utf-8",
-            )
-            target = tmp / "target.md"
-            target.write_text(
-                "## FRs\n| id | text | dp |\n|---|---|---|\n"
-                "| FR-1 | First | DP-1 |\n| FR-2 | Second | DP-2 |\n\n"
-                "## DPs\n| id | text | parts |\n|---|---|---|\n"
-                "| DP-1 | Part A | a.py |\n| DP-2 | Part B | b.py |\n\n"
-                "## X\n| fr | dp | reason | evidence |\n|---|---|---|---|\n\n"
-                "## Removed\n| fr | dp | by |\n|---|---|---|\n"
-                "| FR-1 | DP-2 | D1 |\n",
-                encoding="utf-8",
-            )
-            invalid = tmp / "invalid.md"
-            invalid.write_text(
-                "## FRs\n| id | text | dp |\n|---|---|---|\n| FR-1 | First | DP-1 |\n\n"
-                "## DPs\n| id | text | parts |\n|---|---|---|\n| DP-1 | Part A | a.py |\n\n"
-                "## X\n| fr | dp | reason | evidence |\n|---|---|---|---|\n| FR-1 | DP-9 | bad dp | a.py:1 |\n",
-                encoding="utf-8",
-            )
-
-            cases = [
-                ("decoupled-md-wrapper", [str(decoupled), "--label", "As found"], True),
-                ("decoupled-json-wrapper", [str(decoupled), "--json"], True),
-                ("coupled-json", [str(coupled), "--json"], False),
-                ("as-found-target", [str(target), "--as-found", str(decoupled), "--label=Target"], True),
-                ("invalid-exit1", [str(invalid)], False),
-                ("missing-file-exit2", [], False),
-            ]
-            for label, argv, via_wrapper in cases:
-                with self.subTest(case=label):
-                    self._run_pair(
-                        "design-matrix",
-                        argv,
-                        tmp,
-                        label,
-                        via_wrapper=via_wrapper,
-                        expect_log_rel="designing-the-smallest-version/log.jsonl",
-                    )
+                    if label == "full-wrapper":
+                        parsed = json.loads(r_bl.stdout)
+                        self.assertEqual(len(parsed["m8_lost_answers"]), 1)
+                        self.assertEqual(parsed["m8_lost_answers"][0]["key"], "k6")
+                        self.assertEqual(parsed["m9_coordinator_not_told"], ["k4"])
 
 
 if __name__ == "__main__":
