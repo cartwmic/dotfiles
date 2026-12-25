@@ -100,24 +100,22 @@ chats.one.turns[chats.one.turns.length - 1] = [woken[0].text, 'completed'];
 same(await who(310), ['one'], 'no longer waiting once installed and stopped again');
 """)
 
-    def test_watchdog_checks_any_open_install_waiter_even_without_due_flag_and_skips_when_empty(self):
+    def test_watchdog_retries_open_install_waiter_and_skips_when_empty(self):
         scenario("lead-install-retry", r"""
 await begin();
 chats = {one: lead()};
 const stateHome = path.resolve(opsDir, '..');
-const waitersDir = path.join(stateHome, 'dotfiles-apply');
+const waitersDir = path.join(stateHome, 'dotfiles-apply', 'waiters');
 fs.mkdirSync(waitersDir, {recursive: true});
-const waitersFile = path.join(waitersDir, 'waiters.json');
+const waiterFile = path.join(waitersDir, 'w1.json');
 const callsFile = path.join(scratchHome, 'deliver-calls.log');
 const stub = path.join(scratchHome, 'fake-dotfiles-apply');
-fs.writeFileSync(stub, `#!/bin/sh\necho "$*|$XDG_STATE_HOME" >> ${JSON.stringify(callsFile)}\nrm -f ${JSON.stringify(waitersFile)}\n`, {mode: 0o755});
+fs.writeFileSync(stub, `#!/bin/sh\necho "$*|$XDG_STATE_HOME" >> ${JSON.stringify(callsFile)}\nrm -f ${JSON.stringify(waiterFile)}\n`, {mode: 0o755});
 process.env.WATCHDOG_DOTFILES_APPLY_BIN = stub;
-// Even without a `due` field (e.g. an apply stopped after writing log.jsonl before waking), the watchdog checks and delivers it.
-fs.writeFileSync(waitersFile, JSON.stringify([{id: 'w1', thread: 'one', asked: '#12', commit: 'a'.repeat(40), created_at: '2026-12-25T00:00:00Z'}]));
+fs.writeFileSync(waiterFile, JSON.stringify({thread: 'one', asked: '#12', commit: 'a'.repeat(40), created_at: '2026-12-25T00:00:00Z'}));
 same(await who(300), [], 'lead with open waiter is not reminded while delivery checks');
 const deliverCalls = fs.readFileSync(callsFile, 'utf8').trim().split('\n');
 same(deliverCalls, [`--deliver-wakes|${stateHome}`], 'watchdog called --deliver-wakes once');
-// Next scan has no waiter, so --deliver-wakes is not called again.
 same(await who(310), ['one'], 'waiter cleared and lead reminded if still idle without new alarm');
 same(fs.readFileSync(callsFile, 'utf8').trim().split('\n').length, 1, 'no second --deliver-wakes call');
 """)

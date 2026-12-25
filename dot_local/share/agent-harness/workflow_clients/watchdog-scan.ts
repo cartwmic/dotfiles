@@ -1101,24 +1101,24 @@ function threadsWithJobs(): Set<unknown> {
   return new Set([...open.values()].filter((row) => lives(row.pid)).map((row) => row.thread));
 }
 
-// The threads waiting for `dotfiles-apply` to install a dotfiles change (`waiters.json`).
+// The threads waiting for `dotfiles-apply` to install a dotfiles change (`~/.local/state/dotfiles-apply/waiters/*.json`).
 function readInstallWaiters(): Set<string> {
-  const file = path.join(path.dirname(LOG_PATH), "../dotfiles-apply/waiters.json");
+  const dir = path.join(path.dirname(LOG_PATH), "../dotfiles-apply/waiters");
   const threads = new Set<string>();
   try {
-    if (!fs.existsSync(file)) return threads;
-    const rows = JSON.parse(fs.readFileSync(file, "utf8"));
-    if (!Array.isArray(rows)) return threads;
-    for (const row of rows) {
-      if (row && typeof row === "object" && typeof row.thread === "string" && row.thread) threads.add(row.thread);
+    if (!fs.existsSync(dir)) return threads;
+    for (const name of fs.readdirSync(dir)) {
+      if (!name.endsWith(".json")) continue;
+      try {
+        const row = JSON.parse(fs.readFileSync(path.join(dir, name), "utf8"));
+        if (row && typeof row === "object" && typeof row.thread === "string" && row.thread) threads.add(row.thread);
+      } catch {}
     }
-  } catch {
-    // unreadable or half-written: treat as empty rather than failing the scan
-  }
+  } catch {}
   return threads;
 }
 
-// Checks and delivers satisfied install wakes (covers both T3-unreachable retries and an apply interrupted after logging). Only called when `waiters.json` is non-empty.
+// Retries install wakes when `waiters/` is non-empty.
 async function deliverInstallWakes(): Promise<boolean> {
   const bin = process.env.WATCHDOG_DOTFILES_APPLY_BIN || path.join(os.homedir(), ".local/bin/dotfiles-apply");
   if (!fs.existsSync(bin)) return false;
