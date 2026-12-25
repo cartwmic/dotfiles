@@ -10,7 +10,7 @@ priv fn rot() -> Vec<RotationEntry> {
 }
 
 priv fn al(driver: str, key: str, left: f64, headroom: Option<f64>, may_use: Option<f64>, session_left: Option<f64>, session_reset: Option<str>, resets_at: Option<str>, age_minutes: Option<f64>) -> AllowanceRow {
-    AllowanceRow { key: key.clone(), driver: driver.clone(), kind: "weekly", scope: "", state: "ok", left: .Some(left), may_use_per_hour: may_use, headroom_per_hour: headroom, session_left, session_resets_at: session_reset.clone(), resets_at: resets_at.clone(), age_minutes }
+    AllowanceRow { key: key.clone(), driver: driver.clone(), kind: "weekly", scope: "", state: "ok", left: .Some(left), may_use_per_hour: may_use, headroom_per_hour: headroom, session_left, session_resets_at: session_reset.clone(), resets_at: resets_at.clone(), reading_at: .None, age_minutes }
 }
 
 priv fn qi(key: str, priority: str, td: Option<str>, sd: Option<str>, labels: Vec<str>, created: str) -> QueueItem {
@@ -62,6 +62,17 @@ test "hard-build skips to normal item when Claude reading is stale (>2h via ageM
     let .Some(p) = rep.pick else { assert false; return }
     assert p.item.key == "AGENT-501" && p.model.name == "neon" && rep.skipped.len() == 1 && rep.skipped[0].key == "AGENT-500"
     assert rep.models[0].reason.contains("stale") && rep.models[2].reason.contains("reset")
+
+    // Over-budget Claude also lets a normal job pass hard-build onto Google, and an expired whole scan (>2h) holds all models.
+    let over_budget: Vec<AllowanceRow> = [
+        al("claudeAgent", "kc", 16.0, .Some(-1.20), .Some(0.84), .Some(80.0), .None, .Some("2026-12-26T02:00:00Z"), .Some(2.0)),
+        al("antigravity", "kg", 54.4, .Some(0.74), .Some(1.39), .Some(50.0), .None, .Some("2026-12-26T22:04:19Z"), .Some(2.0)),
+    ]
+    let rep_ob = pick_next(items, rot(), over_budget, Set.new(), Map.new(), "2026-12-25", now_ns, .Some("2026-12-25T06:58:00Z"))
+    assert rep_ob.pick is .Some(po) && po.item.key == "AGENT-501" && po.model.name == "neon"
+    let late_ns = std.time.parse_rfc3339("2026-12-25T09:30:00Z")?.ns
+    let rep_exp = pick_next(items, rot(), over_budget, Set.new(), Map.new(), "2026-12-25", late_ns, .Some("2026-12-25T06:58:00Z"))
+    assert rep_exp.pick.is_none()
 }
 
 test "5h session floor blocks <15% until reset and multi-account picks roomiest" {
@@ -79,23 +90,29 @@ test "5h session floor blocks <15% until reset and multi-account picks roomiest"
     assert c2 is .Some(m) && m.name == "neon"
 }
 
-test "cold-start uses mayUsePerHour and anti-stampede uses each provider's actual reading time across repeated cached scans" {
-    let scan2_ns = std.time.parse_rfc3339("2026-12-25T07:58:00Z")?.ns
+test "cold-start uses mayUsePerHour and anti-stampede uses exact readingAt across repeated cached scans" {
+    let scan2_ns = std.time.parse_rfc3339("2026-12-25T07:58:20Z")?.ns
     let now_ns = std.time.parse_rfc3339("2026-12-25T08:00:00Z")?.ns
-    // At 07:58Z Google still reports its 06:58Z cached reading (ageMinutes: 60), while a Google lead started at 07:01Z.
+    // Exact readingAt=06:58:00Z catches a lead started 15s later (06:58:15Z) even when rounded ageMinutes=60 would infer 06:58:20Z.
+    let agy_exact = AllowanceRow {
+        key: "kg", driver: "antigravity", kind: "weekly", scope: "", state: "ok", left: .Some(98.0),
+        may_use_per_hour: .Some(1.40), headroom_per_hour: .None, session_left: .Some(100.0),
+        session_resets_at: .None, resets_at: .Some("2026-12-26T22:00:00Z"),
+        reading_at: .Some("2026-12-25T06:58:00Z"), age_minutes: .Some(60.0),
+    }
     let allowances: Vec<AllowanceRow> = [
-        al("antigravity", "kg", 98.0, .None, .Some(1.40), .Some(100.0), .None, .Some("2026-12-26T22:00:00Z"), .Some(60.0)),
+        agy_exact,
         al("claudeAgent", "kc", 40.0, .Some(0.50), .Some(0.90), .Some(80.0), .None, .Some("2026-12-26T02:00:00Z"), .Some(1.0)),
     ]
     let since_map = reading_since_by_driver(allowances, scan2_ns)
-    let sql_one = "[{\"thread_id\":\"l1\",\"driver\":\"antigravity\",\"created_at\":\"2026-12-25T07:01:00Z\",\"settled_at\":null}]"
+    let sql_one = "[{\"thread_id\":\"l1\",\"driver\":\"antigravity\",\"created_at\":\"2026-12-25T06:58:15Z\",\"settled_at\":null}]"
     let nn1 = net_new_from_sql(sql_one, since_map, scan2_ns, "coord", Set.new())?
     let (c1, st1) = pick_model(rot(), allowances, nn1, now_ns, .Some(scan2_ns), .None)
     assert c1 is .Some(m) && m.name == "opus"
-    assert st1[1].reason.contains("pending next reading")
+    assert st1[1].reason.contains("pending next reading") && st1[1].headroom_per_hour is .Some(h) && h > 1.0
 
-    // Once an older Google lead settles after 06:58Z (1-for-1 replacement), cold-start Google unlocks.
-    let sql_rep = "[{\"thread_id\":\"l1\",\"driver\":\"antigravity\",\"created_at\":\"2026-12-25T07:01:00Z\",\"settled_at\":null},{\"thread_id\":\"l0\",\"driver\":\"antigravity\",\"created_at\":\"2026-12-25T05:00:00Z\",\"settled_at\":\"2026-12-25T07:02:00Z\"}]"
+    // Once an older Google lead settles after 06:58:00Z (1-for-1 replacement), cold-start Google unlocks.
+    let sql_rep = "[{\"thread_id\":\"l1\",\"driver\":\"antigravity\",\"created_at\":\"2026-12-25T06:58:15Z\",\"settled_at\":null},{\"thread_id\":\"l0\",\"driver\":\"antigravity\",\"created_at\":\"2026-12-25T05:00:00Z\",\"settled_at\":\"2026-12-25T07:02:00Z\"}]"
     let nn0 = net_new_from_sql(sql_rep, since_map, scan2_ns, "coord", Set.new())?
     let (c0, _) = pick_model(rot(), allowances, nn0, now_ns, .Some(scan2_ns), .None)
     assert c0 is .Some(m) && m.name == "neon" && m.cold_start

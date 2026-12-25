@@ -114,7 +114,7 @@ priv fn latest_allowances(jsonl: str) -> (Option<str>, Vec<AllowanceRow>) {
     (last_utc, last_rows)
 }
 
-/// Computes each driver's actual reading timestamp (`scan_ns - ageMinutes * 60s`), using the newest overall weekly row per driver.
+/// Computes each driver's actual reading timestamp (`readingAt`, else `scan_ns - ageMinutes * 60s`), using the newest overall weekly row per driver.
 pub fn reading_since_by_driver(allowances: Vec<AllowanceRow>, scan_ns: i64) -> Map<str, i64> {
     let out: Map<str, i64> = Map.new()
     for row in allowances {
@@ -176,23 +176,28 @@ priv fn append_log(path: str, row: LogRow) needs { std.sys.Fs } {
 
 priv fn build_rotation(seats: SeatModelsFile) -> Vec<RotationEntry> {
     if seats.lead_rotation is .Some(rot) && !rot.is_empty() { return rot.clone() }
-    // Fallback before `lead_rotation` is populated: keep Opus tagged `hard-build`, never tag non-Opus models `hard-build`.
+    // Fallback before `lead_rotation` is populated: keep the owner's `lead` setting first, and add an Opus reviewer only if `lead` is not Opus.
     let fb: Vec<RotationEntry> = []
     let seen: Set<str> = Set.new()
-    if seats.reviewers is .Some(revs) {
-        for r in revs {
-            if r.model.contains("opus") {
-                let _ = seen.insert(r.instance_id.clone())
-                fb.push(RotationEntry { name: if r.name.is_empty() { "opus" } else { r.name.clone() }, label: r.label.clone(), instance_id: r.instance_id.clone(), model: r.model.clone(), tags: [HARD_BUILD_LABEL] })
-            }
-        }
-    }
-    if seats.lead is .Some(l) && !seen.contains(l.instance_id) {
-        let tags: Vec<str> = if l.model.contains("opus") { [HARD_BUILD_LABEL] } else { [] }
+    let has_opus = false
+    if seats.lead is .Some(l) {
+        let is_opus = l.model.contains("opus")
+        let tags: Vec<str> = if is_opus { [HARD_BUILD_LABEL] } else { [] }
+        has_opus = is_opus
         let _ = seen.insert(l.instance_id.clone())
         fb.push(RotationEntry { name: if l.name.is_empty() { "lead" } else { l.name.clone() }, label: l.label.clone(), instance_id: l.instance_id.clone(), model: l.model.clone(), tags })
     }
     if seats.reviewers is .Some(revs) {
+        if !has_opus {
+            for r in revs {
+                if r.model.contains("opus") {
+                    has_opus = true
+                    let _ = seen.insert(r.instance_id.clone())
+                    fb.push(RotationEntry { name: if r.name.is_empty() { "opus" } else { r.name.clone() }, label: r.label.clone(), instance_id: r.instance_id.clone(), model: r.model.clone(), tags: [HARD_BUILD_LABEL] })
+                    break
+                }
+            }
+        }
         for r in revs { if !seen.contains(r.instance_id) { let _ = seen.insert(r.instance_id.clone()); fb.push(r.clone()) } }
     }
     fb
@@ -272,7 +277,9 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
     let fmt = if cli.as_json { "json" } else { "text" }
     let res: Result<PickReport, RunError> = try { .Ok(execute(cli, now_ts)?) } catch { e => .Err(e) }
     match res {
-        .Ok(rep) => {
+        .Ok(rep0) => {
+            let rep = rep0
+            rep.action_id = action_id.clone()
             let (item_key, model_name): (Option<str>, Option<str>) = match rep.pick {
                 .Some(p) => (.Some(p.item.key.clone()), .Some(p.model.name.clone())),
                 .None => (.None, .None),
@@ -280,6 +287,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
             let outcome = if rep.pick.is_some() { "picked" } else if rep.waiting.is_empty() { "empty" } else { "wait" }
             let reasons: Option<Vec<str>> = if outcome == "wait" {
                 let rs: Vec<str> = []
+                for sk in rep.skipped { rs.push("${sk.key}: ${sk.reason}") }
                 for m in rep.models { rs.push("${m.name}: ${m.reason}") }
                 .Some(rs)
             } else { .None }

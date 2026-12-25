@@ -1,6 +1,6 @@
 // The watchdog's warning before an allowance runs out (docs/allowance-warning.md) and its ten-minute slot-open wake.
 // Once an hour, on the owner's computer only, warnAllowances runs steward-checks/allowance-check.ts, sends warnings to Main and the Coordinator, and logs one row with every reading.
-// On every ten-minute scan, wakeOnSlotOpen checks whether a lead thread just settled or a fresh hourly allowance scan arrived; if so, and `lead-next` is installed, it calls `lead-next --json` and sends one deduplicated Coordinator wake.
+// On every ten-minute scan, wakeOnSlotOpen checks whether a lead thread (`Seat: Lead%`) just settled or a model's weekly headroom flipped from non-positive to positive; if so, and `lead-next` is installed, it sends one deduplicated Coordinator wake.
 // Off switches: STEWARD_WATCHDOG_ALLOWANCES=0 and STEWARD_WATCHDOG_SLOT_WAKE=0 in watchdog.env, read at every scan.
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -73,14 +73,15 @@ WHERE t.deleted_at IS NULL AND t.archived_at IS NULL AND json_valid(t.payload_js
   AND (SELECT json_extract(m.payload_json, '$.text') FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id AND m.role = 'user' ORDER BY m.created_at LIMIT 1) LIKE 'Seat: Lead%'
 ORDER BY julianday(json_extract(t.payload_json, '$.settledAt')) DESC LIMIT 1;`;
 
-// Ten-minute slot-open wake (AGENT-647): detects a settled lead thread (`Seat: Lead%`) or a model flipping eligible `false -> true` on a fresh hourly scan (using `lead-next --json`'s own `models` list; zero room math here).
+// Ten-minute slot-open wake (AGENT-647): detects a settled lead thread (`Seat: Lead%`) or a model's weekly headroom flipping non-positive -> positive on a fresh hourly scan (using `lead-next --json`'s own `models` list; zero room math here).
 async function wakeOnSlotOpen(now: number): Promise<string> {
   const bin = process.env.WATCHDOG_LEAD_NEXT_BIN || path.join(os.homedir(), ".local/share/blood/bin/lead-next");
   if (stewardHostname() !== "omarchy" || !fs.existsSync(bin)) return "not here";
   const row = (outcome: string, detail: string, extra: Record<string, unknown> = {}) => {
-    appendWorkflowLog("watchdog-hourly", outcome, detail, { action: "slot-open", ...extra });
+    appendWorkflowLog("watchdog-hourly", outcome, detail, { action: "slot-open", ...(settleQueryErr ? { settle_query_error: settleQueryErr } : {}), ...extra });
     return outcome;
   };
+  let settleQueryErr = "";
   try {
     if (isEnvSwitchOff("STEWARD_WATCHDOG_SLOT_WAKE")) return row("off", "STEWARD_WATCHDOG_SLOT_WAKE=0");
     const state = readSlotWakeState();
@@ -90,7 +91,9 @@ async function wakeOnSlotOpen(now: number): Promise<string> {
       try {
         const rows = JSON.parse((await runText(sqliteBin, ["-readonly", "-json", t3Db, NEWEST_SETTLED_SQL], { timeout: 10_000 })).trim() || "[]");
         if (Array.isArray(rows) && typeof rows[0]?.settled_at === "string" && Number.isFinite(Date.parse(rows[0].settled_at))) newestSettled = rows[0].settled_at;
-      } catch { /* scanThreads reports DB errors */ }
+      } catch (err) {
+        settleQueryErr = String((err as Error).message ?? err).split("\n")[0];
+      }
     }
     const settledTrigger = newestSettled !== "" && Date.parse(newestSettled) > Date.parse(state.lastSettledAt || new Date(now - SLOT_WAKE_LOOKBACK_MS).toISOString());
     const allowanceAt = readAllowanceState().checkedAt;
@@ -99,46 +102,48 @@ async function wakeOnSlotOpen(now: number): Promise<string> {
     const nextAllowanceAt = Math.max(allowanceAt, state.lastAllowanceAt);
     if (!settledTrigger && !scanTrigger) {
       if (nextSettled !== state.lastSettledAt || nextAllowanceAt !== state.lastAllowanceAt) saveSlotWakeState({ ...state, lastSettledAt: nextSettled, lastAllowanceAt: nextAllowanceAt });
-      return "quiet";
+      return settleQueryErr ? row("unavailable", `settled-lead query failed: ${settleQueryErr}`) : "quiet";
     }
     const started = Date.now();
     const res = await runCommandResult(bin, ["--json"], { timeout: 60_000, env: { ...process.env, PATH: checkPath() } });
     const leadNextMs = Date.now() - started;
     if (res.code !== 0) return row("unavailable", res.timedOut ? "lead-next timed out" : `lead-next exited ${res.code}: ${lastLineOf(res.stderr)}`, { lead_next_ms: leadNextMs });
     const parsed = JSON.parse(res.stdout.trim()) ?? {};
-    const nextEligible: Record<string, boolean> = { ...state.lastEligible };
+    const actionId = typeof parsed.actionId === "string" ? parsed.actionId : "";
+    const nextRoom: Record<string, boolean> = { ...state.lastModelRoom };
     const gained: string[] = [];
     if (Array.isArray(parsed.models)) {
       for (const m of parsed.models) {
-        if (typeof m?.name !== "string" || typeof m?.eligible !== "boolean") continue;
-        if (m.eligible && state.lastEligible[m.name] === false) gained.push(m.name);
-        nextEligible[m.name] = m.eligible;
+        if (typeof m?.name !== "string" || typeof m?.headroomPerHour !== "number" || !Number.isFinite(m.headroomPerHour)) continue;
+        const positive = m.headroomPerHour > 0;
+        if (positive && state.lastModelRoom[m.name] === false) gained.push(m.name);
+        nextRoom[m.name] = positive;
       }
     }
     gained.sort();
     const roomTrigger = gained.length > 0;
     if (!settledTrigger && !roomTrigger) {
-      saveSlotWakeState({ ...state, lastSettledAt: nextSettled, lastAllowanceAt: nextAllowanceAt, lastEligible: nextEligible });
-      return row("quiet", "scan checked, no model gained room", { lead_next_ms: leadNextMs });
+      saveSlotWakeState({ ...state, lastSettledAt: nextSettled, lastAllowanceAt: nextAllowanceAt, lastModelRoom: nextRoom });
+      return row("quiet", "scan checked, no model gained weekly room", { lead_next_ms: leadNextMs, ...(actionId ? { lead_next_action_id: actionId } : {}) });
     }
     const trigger = [settledTrigger ? "lead-settled" : "", roomTrigger ? `room-returned:${gained.join(",")}` : ""].filter(Boolean).join("+");
     const pick = parsed.pick ?? null;
     if (!pick?.item?.key || !pick?.model?.name) {
-      saveSlotWakeState({ lastSettledAt: nextSettled, lastAllowanceAt: nextAllowanceAt, lastEligible: nextEligible, lastPickKey: "" });
-      return row("quiet", "edge fired, no ready pick", { trigger, lead_next_ms: leadNextMs });
+      saveSlotWakeState({ lastSettledAt: nextSettled, lastAllowanceAt: nextAllowanceAt, lastModelRoom: nextRoom, lastPickKey: "" });
+      return row("quiet", "edge fired, no ready pick", { trigger, lead_next_ms: leadNextMs, ...(actionId ? { lead_next_action_id: actionId } : {}) });
     }
-    const pickKey = `${pick.item.key}|${pick.model.name}|${settledTrigger ? nextSettled : state.lastSettledAt}|${gained.join(",")}`;
+    const pickKey = `${pick.item.key}|${pick.model.name}|${settledTrigger ? nextSettled : state.lastSettledAt}|${roomTrigger ? `${nextAllowanceAt}:${gained.join(",")}` : ""}`;
     if (state.lastPickKey === pickKey) {
-      saveSlotWakeState({ lastSettledAt: nextSettled, lastAllowanceAt: nextAllowanceAt, lastEligible: nextEligible, lastPickKey: pickKey });
-      return row("quiet", "already woke for this pick", { trigger, pick_item: pick.item.key, pick_model: pick.model.name, lead_next_ms: leadNextMs });
+      saveSlotWakeState({ lastSettledAt: nextSettled, lastAllowanceAt: nextAllowanceAt, lastModelRoom: nextRoom, lastPickKey: pickKey });
+      return row("quiet", "already woke for this pick", { trigger, pick_item: pick.item.key, pick_model: pick.model.name, lead_next_ms: leadNextMs, ...(actionId ? { lead_next_action_id: actionId } : {}) });
     }
     const coord = readThreadId().threadId;
     const message = `Slot open (${trigger}): next ready item is ${pick.item.key} (${pick.item.title}) on ${pick.model.label} (${pick.model.name}). Run \`lead-next\` to review and launch.`;
     const sent = await deliverNotice("slot-open", coord, message, {
-      items: [pick.item.key],
-      told: (saved) => { saved.slotWake = { lastSettledAt: nextSettled, lastAllowanceAt: nextAllowanceAt, lastEligible: nextEligible, lastPickKey: pickKey }; },
+      items: [pick.item.key, ...(actionId ? [`lead-next:${actionId}`] : [])],
+      told: (saved) => { saved.slotWake = { lastSettledAt: nextSettled, lastAllowanceAt: nextAllowanceAt, lastModelRoom: nextRoom, lastPickKey: pickKey }; },
     });
-    return row(sent.ok ? "told" : "not-sent", sent.ok ? "" : sent.detail, { trigger, pick_item: pick.item.key, pick_model: pick.model.name, lead_next_ms: leadNextMs });
+    return row(sent.ok ? "told" : "not-sent", sent.ok ? "" : sent.detail, { trigger, pick_item: pick.item.key, pick_model: pick.model.name, lead_next_ms: leadNextMs, ...(actionId ? { lead_next_action_id: actionId } : {}) });
   } catch (err) {
     return row("unavailable", String((err as Error).message ?? err).split("\n")[0]);
   }

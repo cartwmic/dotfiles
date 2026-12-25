@@ -44,6 +44,8 @@ pub struct AllowanceRow {
     pub session_resets_at: Option<str>
     @std.Json(rename: "resetsAt")
     pub resets_at: Option<str>
+    @std.Json(rename: "readingAt")
+    pub reading_at: Option<str>
     @std.Json(rename: "ageMinutes")
     pub age_minutes: Option<f64>
 }
@@ -93,6 +95,8 @@ pub struct SkippedItem {
 
 @derive(std.Json)
 pub struct PickReport {
+    @std.Json(rename: "actionId")
+    pub action_id: str = ""
     pub pick: Option<PickedLead>
     @std.Json(rename: "readingUtc")
     pub reading_utc: Option<str>
@@ -121,6 +125,10 @@ pub fn fmt_signed_f2(v: f64) -> str {
 }
 
 pub fn row_reading_ns(row: AllowanceRow, scan_ns: i64) -> i64 {
+    if row.reading_at is .Some(ra) {
+        let exact_ns: Option<i64> = try { .Some(std.time.parse_rfc3339(ra)?.ns) } catch { std.Malformed { .. } => .None }
+        if exact_ns is .Some(exact) { return exact }
+    }
     let pre_ns: i64 = match row.age_minutes {
         .Some(mins) if mins > 0.0 => (mins * 60.0).to_i64() * 1_000_000_000,
         _ => 0,
@@ -185,10 +193,6 @@ priv fn eval_model(
     scan_ns: Option<i64>,
     required_tag: Option<str>,
 ) -> ModelStatus {
-    if required_tag is .Some(tag) && !entry.tags.contains(tag) { return mk_status(entry, false, "", .None, false, "missing tag $tag") }
-    let nn = net_new.lookup(entry.instance_id) ?? 0
-    if nn >= 1 { return mk_status(entry, false, "", .None, false, "pending next reading ($nn new started since last scan)") }
-
     let best: Option<(f64, bool, str)> = .None
     let seen_score: Option<(f64, bool)> = .None
     let reason = "no weekly reading"
@@ -197,20 +201,27 @@ priv fn eval_model(
         if row.state == "not known" { reason = "reading not known"; continue }
         if weekly_reset(row, now_ns) { reason = "weekly window reset; awaiting fresh scan"; continue }
         if scan_ns is .Some(sn) && now_ns - row_reading_ns(row, sn) > FRESH_NS { reason = "reading stale (>2h)"; continue }
-        if (row.left ?? 0.0) <= 0.0 { reason = "weekly allowance used up"; continue }
-        if session_blocked(row, now_ns) { reason = "5h window low (${fmt_f2(row.session_left ?? 0.0)}% left)"; continue }
+        if (row.left ?? 0.0) <= 0.0 {
+            if seen_score is .None { seen_score = .Some((0.0, false)) }
+            reason = "weekly allowance used up"
+            continue
+        }
         let (score, cold) = if row.headroom_per_hour is .Some(h) { (h, false) }
             else if row.may_use_per_hour is .Some(m) { (m, true) }
             else { reason = "pace and budget not known"; continue }
         if seen_score is .None || (seen_score is .Some((p, _)) && score > p) { seen_score = .Some((score, cold)) }
+        if session_blocked(row, now_ns) { reason = "5h window low (${fmt_f2(row.session_left ?? 0.0)}% left)"; continue }
         if score <= 0.0 { reason = "over budget (${fmt_signed_f2(score)} pts/h)"; continue }
         if best is .None || (best is .Some((p, _, _)) && score > p) { best = .Some((score, cold, row.key.clone())) }
     }
+    let (sc, cd): (Option<f64>, bool) = match seen_score { .Some((s, c)) => (.Some(s), c), .None => (.None, false) }
+    if required_tag is .Some(tag) && !entry.tags.contains(tag) { return mk_status(entry, false, "", sc, cd, "missing tag $tag") }
+    let nn = net_new.lookup(entry.instance_id) ?? 0
+    if nn >= 1 { return mk_status(entry, false, "", sc, cd, "pending next reading ($nn new started since last scan)") }
     if best is .Some((s, cold, key)) {
         let mode = if cold { "cold-start" } else { "recent pace" }
         return mk_status(entry, true, key, .Some(s), cold, "${fmt_signed_f2(s)} pts/h ($mode)")
     }
-    let (sc, cd): (Option<f64>, bool) = match seen_score { .Some((s, c)) => (.Some(s), c), .None => (.None, false) }
     mk_status(entry, false, "", sc, cd, reason)
 }
 

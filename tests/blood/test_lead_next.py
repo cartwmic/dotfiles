@@ -192,6 +192,7 @@ class LeadNextCli(unittest.TestCase):
         r_json = self.run_cli("--json")
         self.assertEqual(r_json.returncode, 0, r_json.stderr)
         data = json.loads(r_json.stdout)
+        self.assertTrue(data["actionId"])
         self.assertEqual(data["pick"]["item"]["key"], "AGENT-623")
         self.assertEqual(data["pick"]["model"]["name"], "neon")
         self.assertEqual(data["ownerWaitCount"], 1)
@@ -232,20 +233,30 @@ class LeadNextCli(unittest.TestCase):
         self.assertEqual(json.loads(r2.stdout)["pick"]["model"]["name"], "neon")
 
     def test_hard_build_stale_reset_and_unnamed_sonnet_lead_fallback(self) -> None:
-        # Remove lead_rotation so fallback runs on real unnamed Sonnet `lead` + `opus`/`neon` reviewers: Opus gets hard-build, never Sonnet.
+        # Remove lead_rotation so fallback runs: (1) Opus lead keeps its own 'Opus 5.6 low' label ahead of 'Opus 5.6 high' reviewer;
+        # (2) Sonnet lead still covers normal jobs while Opus reviewer covers hard-build.
         raw = json.loads(self.seat_models.read_text(encoding="utf-8"))
         del raw["lead_rotation"]
+        raw["reviewers"][0]["label"] = "Opus 5.6 high"
+        raw["lead"] = {"label": "Opus 5.6 low", "instanceId": "claudeAgent", "model": "claude-opus-5-6", "options": []}
         self.seat_models.write_text(json.dumps(raw), encoding="utf-8")
 
         self.plane_file.write_text(json.dumps([
             {"key": "AGENT-800", "title": "Hard task", "priority": "urgent", "target_date": None, "start_date": None, "labels": ["hard-build"], "created_at": "2026-12-24T01:00:00Z"},
             {"key": "AGENT-801", "title": "Normal task", "priority": "medium", "target_date": None, "start_date": None, "labels": [], "created_at": "2026-12-24T02:00:00Z"},
         ]), encoding="utf-8")
-        # Fresh Claude (+0.50) picks Opus (not Sonnet!) for AGENT-800.
         self._write_allowances("2026-12-25T06:58:00Z", [
-            {"driver": "claudeAgent", "key": "kc", "kind": "weekly", "scope": "", "state": "ok", "left": 40.0, "headroomPerHour": 0.50, "mayUsePerHour": 1.00, "sessionLeft": 80.0, "resetsAt": "2026-12-26T02:00:00Z", "ageMinutes": 2},
-            {"driver": "antigravity", "key": "kg", "kind": "weekly", "scope": "", "state": "ok", "left": 54.4, "headroomPerHour": 0.74, "mayUsePerHour": 1.39, "sessionLeft": 50.0, "resetsAt": "2026-12-26T22:04:19Z", "ageMinutes": 2},
+            {"driver": "claudeAgent", "key": "kc", "kind": "weekly", "scope": "", "state": "ok", "left": 40.0, "headroomPerHour": 0.50, "mayUsePerHour": 1.00, "sessionLeft": 80.0, "resetsAt": "2026-12-26T02:00:00Z", "readingAt": "2026-12-25T06:56:00Z", "ageMinutes": 2},
+            {"driver": "antigravity", "key": "kg", "kind": "weekly", "scope": "", "state": "ok", "left": 54.4, "headroomPerHour": 0.74, "mayUsePerHour": 1.39, "sessionLeft": 50.0, "resetsAt": "2026-12-26T22:04:19Z", "readingAt": "2026-12-25T06:56:00Z", "ageMinutes": 2},
         ])
+        r_lead_opus = self.run_cli("--json", now="2026-12-25T07:05:00Z")
+        self.assertEqual(r_lead_opus.returncode, 0, r_lead_opus.stderr)
+        p_lo = json.loads(r_lead_opus.stdout)["pick"]
+        self.assertEqual((p_lo["item"]["key"], p_lo["model"]["label"]), ("AGENT-800", "Opus 5.6 low"))
+
+        # With Sonnet lead, hard-build still routes to Opus reviewer (never Sonnet).
+        raw["lead"] = {"label": "Sonnet 5.5", "instanceId": "claudeAgent", "model": "claude-sonnet-5-5", "options": []}
+        self.seat_models.write_text(json.dumps(raw), encoding="utf-8")
         r_opus = self.run_cli("--json", now="2026-12-25T07:05:00Z")
         self.assertEqual(r_opus.returncode, 0, r_opus.stderr)
         p_opus = json.loads(r_opus.stdout)["pick"]
@@ -263,6 +274,11 @@ class LeadNextCli(unittest.TestCase):
         self.assertEqual(data["pick"]["item"]["key"], "AGENT-801")
         self.assertEqual(data["pick"]["model"]["name"], "neon")
         self.assertEqual([s["key"] for s in data["skipped"]], ["AGENT-800"])
+
+        # Expired full scan (>2h elapsed) holds every model.
+        r_exp = self.run_cli("--json", now="2026-12-25T09:30:00Z")
+        self.assertEqual(r_exp.returncode, 0, r_exp.stderr)
+        self.assertIsNone(json.loads(r_exp.stdout)["pick"])
 
     def test_fails_closed_when_sqlite_or_args_fail_and_logs_wait_reasons(self) -> None:
         self._add_thread("mcp:launch:existing", "antigravity", "2026-12-25T05:00:00Z")
