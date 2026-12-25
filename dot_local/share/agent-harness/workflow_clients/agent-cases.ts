@@ -109,6 +109,7 @@ async function planCases(request: CasesRequest): Promise<Plan> {
   for (const list of wanted) await guarded(list.agent, async () => {
     const models = [list.model, ...(request.allModels ? list.allModels ?? [] : [])].map(name => {
       const model = seatModel(name, seats), harness = harnessOfInstance(model.instanceId);
+      if (typeof name !== "string" && name.effort) model.options = [{ id: effortOptionOf(harness), value: name.effort }];
       if (list.tools === "none" && harness !== "claude") throw Error(model.model + " is not a Claude model, and a case without tools runs only on Claude");
       const effort = String(model.options.find(({ id }) => id === effortOptionOf(harness))?.value ?? "") || null;
       return { model, effort, label: label(model.model, effort) };
