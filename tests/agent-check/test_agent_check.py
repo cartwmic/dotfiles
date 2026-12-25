@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import ast
+import contextlib
+import io
 import json
 import os
 import re
@@ -26,6 +28,8 @@ PKG = REPO / "dot_local/share/agent-harness/agent_check"
 class _StubHandler(BaseHTTPRequestHandler):
     behavior = "ok"
     requests_seen = []
+    on_request = None
+    hold_event = None
 
     def log_message(self, format, *args):  # noqa: A002
         pass
@@ -65,8 +69,18 @@ class _StubHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(b'{"answers"')
             return
-        if mode in ("always_slow", "slow_ok") or (mode == "hang_once" and nth == 1):
-            # Answers `pass`, but only after a delay the client's --timeout is shorter than (or, for slow_ok, close to).
+        if mode == "hold_after_first":
+            if nth == 1:
+                if type(self).on_request is not None:
+                    type(self).on_request()
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(pass_body)
+            elif type(self).hold_event is not None:
+                type(self).hold_event.wait(timeout=10.0)
+            return
+        if mode == "always_slow" or (mode == "hang_once" and nth == 1):
+            # Answers `pass`, but only after a delay the client's --timeout is shorter than.
             time.sleep(1.0 if mode == "hang_once" else 0.8)
             try:
                 self.send_response(200)
@@ -170,6 +184,8 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
     def setUp(self):
         _StubHandler.behavior = "ok"
         _StubHandler.requests_seen = []
+        _StubHandler.on_request = None
+        _StubHandler.hold_event = None
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         routing_file = self.root / "system1-routing.json"
@@ -191,6 +207,23 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
 
     def _run(self, *args, env=None, stdin_text=None):
         return inproc.run(CLI, *args, env=env or self.env, input=stdin_text, timeout=10, isolated=False)
+
+    def _run_with_clock(self, *args, clock, env=None):
+        sys.path.insert(0, str(PKG.parent))
+        saved_env = dict(os.environ)
+        out, err = io.StringIO(), io.StringIO()
+        try:
+            from agent_check.adapters import cli as agent_check_cli
+
+            os.environ.clear()
+            os.environ.update(env or self.env)
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = agent_check_cli.main(list(args), clock=clock)
+        finally:
+            os.environ.clear()
+            os.environ.update(saved_env)
+            sys.path.pop(0)
+        return subprocess.CompletedProcess(["agent-check", *args], rc, out.getvalue(), err.getvalue())
 
     def _action_logs(self):
         p = self.root / "state/agent-check.jsonl"
@@ -928,20 +961,25 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
             self.assertIn(cause, row["error"])
 
     def test_retry_deadline_clamps_the_attempt_so_the_run_ends_inside_it(self):
-        # Each answer takes 0.8 s. With batch_limit=1, --timeout 1 alone would let all rules finish; --deadline 1.2 leaves rule 2 about 0.4 s.
+        # With batch_limit=1, rule 1 advances the clock by 1.0 s of a 1.2 s deadline, leaving 0.2 s for rule 2 (< --timeout 10 and <= 0.5 s retry floor).
         routing_file = Path(self.env["AGENT_CHECK_ROUTING_FILE"])
         cfg = json.loads(routing_file.read_text(encoding="utf-8"))
         cfg["roles"]["stop"]["batch_limit"] = 1
         routing_file.write_text(json.dumps(cfg), encoding="utf-8")
-        _StubHandler.behavior = "slow_ok"
-        t0 = time.monotonic()
-        r = self._run("stop", "--message-file", str(self._clean_message()), "--timeout", "1", "--deadline", "1.2")
-        wall = time.monotonic() - t0
+        now = [100.0]
+        hold = threading.Event()
+        _StubHandler.behavior = "hold_after_first"
+        _StubHandler.on_request = lambda: now.__setitem__(0, now[0] + 1.0)
+        _StubHandler.hold_event = hold
+        try:
+            r = self._run_with_clock("stop", "--message-file", str(self._clean_message()), "--timeout", "10", "--deadline", "1.2", clock=lambda: now[0])
+        finally:
+            hold.set()
         self.assertEqual(r.returncode, 0, r.stderr)
         rows = self._stop_rows()
         self.assertEqual([row["outcome"] for row in rows], ["pass", "error-let-through"])
         self.assertEqual(len(_StubHandler.requests_seen), 2)
-        self.assertLessEqual(wall, 2.2)
+        self.assertIn("timed out", rows[1]["error"].lower())
 
     def test_retry_a_server_that_always_answers_late_gives_one_error_row_and_stops_the_run(self):
         _StubHandler.behavior = "always_slow"
@@ -952,17 +990,23 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         self.assertEqual(len(_StubHandler.requests_seen), 2, "one try and one retry")
 
     def test_retry_the_key_lookup_counts_against_the_deadline(self):
+        marker = self.root / "key_looked_up"
         op_stub = self.root / "slow_op.sh"
-        op_stub.write_text("#!/bin/sh\nsleep 1.2\necho sk-or-v1-test-from-slow-stub\n", encoding="utf-8")
+        op_stub.write_text(f"#!/bin/sh\ntouch '{marker}'\necho sk-or-v1-test-from-slow-stub\n", encoding="utf-8")
         op_stub.chmod(0o755)
         env = {**self.env, "OPENROUTER_API_KEY": "", "AGENT_CHECK_OP_HELPER": str(op_stub)}
-        _StubHandler.behavior = "always_slow"  # an `ok` stub would pass in time and prove nothing
-        t0 = time.monotonic()
-        r = self._run("stop", "--message-file", str(self._clean_message()), "--rule", "unverified-assertion", "--timeout", "8", "--deadline", "1.5", env=env)
-        wall = time.monotonic() - t0
+        _StubHandler.behavior = "ok"  # if the key lookup were not counted, the request would pass
+        r = self._run_with_clock(
+            "stop", "--message-file", str(self._clean_message()), "--rule", "unverified-assertion", "--timeout", "8", "--deadline", "1.5",
+            clock=lambda: 101.6 if marker.exists() else 100.0,
+            env=env,
+        )
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self._stop_rows()[-1]["outcome"], "error-let-through")
-        self.assertLess(wall, 2.5)
+        self.assertTrue(marker.exists())
+        row = self._stop_rows()[-1]
+        self.assertEqual(row["outcome"], "error-let-through")
+        self.assertIn("deadline exhausted", row["error"])
+        self.assertEqual(len(_StubHandler.requests_seen), 0)
 
     def test_retry_bench_retries_a_hung_request_and_finishes_without_error(self):
         _StubHandler.behavior = "hang_once"

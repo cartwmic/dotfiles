@@ -170,12 +170,19 @@ class Programs(unittest.TestCase):
                 self.assertIsNone(self.code(text))
 
     def test_no_text_makes_it_fail_or_take_long(self):
-        for text in ("open('/h/.app/settings.json', 'w'" + "(" * 3000, "settings.json" + "[" * 5000, "p = " + "p + " * 5000 + "'settings.json'", "f'{" * 200 + "settings.json", "'settings.json\\"):
+        # Hostile inputs (including 3,000-10,000 unclosed or nested brackets) must finish in linear time without raising.
+        for text in (
+            "open('/h/.app/settings.json', 'w'" + "(" * 3000,
+            "open('/h/.app/settings.json', 'w'" + "(" * 10000,
+            "(" * 3000 + ").write_text('x')" * 3000,
+            "settings.json" + "[" * 5000,
+            "p = " + "p + " * 5000 + "'settings.json'",
+            "f'{" * 200 + "settings.json",
+            "'settings.json\\",
+        ):
             with self.subTest(text=text[:40]):
-                done = subprocess.run([sys.executable, "-I", "-c", "import importlib.util, sys\ns = importlib.util.spec_from_file_location('c', sys.argv[1])\nm = importlib.util.module_from_spec(s)\n"
-                                       "s.loader.exec_module(m)\nm.CheckFiles('/h', ['.app/settings.json']).code(sys.stdin.read(), [], {})", str(ROOT / "dot_local/share/agent-harness/hooks/check_files.py")],
-                                      input=text, capture_output=True, text=True, timeout=10)
-                self.assertEqual(done.returncode, 0, done.stderr[-300:])
+                self.assertIsNone(FILES.code(text, [], {}))
+        self.assertEqual(FILES.code("open('/h/.app/settings.json', 'w')\n" + "(" * 3000, [], {}), (SETTINGS, "code"))
 
 
 @unittest.skipUnless(shutil.which("chezmoi"), "chezmoi needed")

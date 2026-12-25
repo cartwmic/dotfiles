@@ -394,6 +394,16 @@ class _Program:
             else:
                 self.tokens.append((m.lastgroup, m.group(), line))
                 line = False
+        self.closer = {}
+        stack = []
+        for idx, (_, tok, _) in enumerate(self.tokens):
+            if tok in _OPENERS:
+                stack.append(idx)
+            elif tok in _CLOSERS and stack:
+                self.closer[stack.pop()] = idx
+        eof = len(self.tokens)
+        for idx in stack:
+            self.closer[idx] = eof
 
     def at(self, i):
         return self.tokens[i][1] if 0 <= i < len(self.tokens) else ""
@@ -440,11 +450,9 @@ class _Program:
             if self.kind(i) == "name" and self.at(i + 1) == "=":
                 name, i = self.at(i), i + 2
             value, i = self.value(i, deep + 1)
-            depth = 0
-            while i < len(self.tokens) and (depth or self.at(i) not in (",", ")")):
+            while i < len(self.tokens) and self.at(i) not in (",", ")"):
                 value = None  # more follows than was understood
-                depth += (self.at(i) in _OPENERS) - (self.at(i) in _CLOSERS)
-                i += 1
+                i = self.closer[i] + 1 if self.at(i) in _OPENERS else i + 1
             if name:
                 named[name] = value
             else:
@@ -464,7 +472,7 @@ class _Program:
     def term(self, i, deep=0):
         kind, token = self.kind(i), self.at(i)
         if deep > 20 or not kind:
-            return None, i + 1
+            return None, (self.closer[i] + 1 if token in _OPENERS else i + 1)
         if kind == "text":
             values, i = self.string(token), i + 1
         elif token in ("(", "["):  # a value in brackets, or a list of values
@@ -480,11 +488,9 @@ class _Program:
         plain, i = [], i + 1
         while i < len(self.tokens) and self.at(i) != "]":
             value, j = self.value(i, deep + 1)
-            depth = 0
-            while j < len(self.tokens) and (depth or self.at(j) not in (",", "]")):
+            while j < len(self.tokens) and self.at(j) not in (",", "]"):
                 value = None
-                depth += (self.at(j) in _OPENERS) - (self.at(j) in _CLOSERS)
-                j += 1
+                j = self.closer[j] + 1 if self.at(j) in _OPENERS else j + 1
             plain.append(value)
             i = j + (self.at(j) == ",")
         return plain, {}, i + 1
@@ -623,6 +629,10 @@ class _Program:
 
     def method(self, i):
         """What a method of the path at i does: path.write_text(...), path.unlink(), path.open("w")."""
+        if self.at(i) == "(":
+            close = self.closer[i]
+            if close >= len(self.tokens) or self.at(close + 1) != ".":
+                return None
         values, j = self.term(i)
         name = self.at(j + 1)
         if not values or self.at(j) != "." or self.at(j + 2) != "(":

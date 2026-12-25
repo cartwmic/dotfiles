@@ -760,8 +760,7 @@ assert.equal(plain().at(-1),'Nothing is ready to merge.'); assert.equal(started(
 for(const args of [['--batch','7','8'],['7','8'],['--look','7'],['--override'],['x'],['']]) assert.throws(()=>plain(...args),/Use land to merge every change that is ready/);
 """)
 
-    def test_a_change_that_breaks_a_batch_comes_out_and_the_rest_merge(self):
-        self.journey(self.PLAIN + r"""
+    BATCH_MERGE = r"""
 const f=pr=>'file-'+pr;
 let all=[7,8,10];
 delete data[8]; add(8); add(10);
@@ -777,12 +776,35 @@ const merges=async(prs,out,why)=>{
  assert.equal(git('ls-remote','origin','refs/heads/land/*'),''); assert(!fs.existsSync(file('decision')));
 };
 const red='The tests fail when it is added to the others. Require successful GitHub Actions ci-ok';
-// Three are ready and only the second breaks the tests. GitHub cancelling another job hides no real failure.
+"""
+
+    def test_a_change_that_breaks_a_batch_comes_out_and_the_rest_merge(self):
+        self.journey(self.PLAIN + self.BATCH_MERGE + r"""
+// Three are ready and only the second breaks the tests.
 data.breaks=[f(8)]; await merges([7,10],[8],red);
-data.jobs={linux:'failure',mac:'cancelled'}; await merges([7,10],[8],red); delete data.jobs;
+""")
+
+    def test_a_cancelled_job_does_not_hide_a_real_batch_failure(self):
+        self.journey(self.PLAIN + self.BATCH_MERGE + r"""
+// GitHub cancelling another job hides no real failure.
+data.breaks=[f(8)]; data.jobs={linux:'failure',mac:'cancelled'}; await merges([7,10],[8],red);
+""")
+
+    def test_a_third_change_breaking_a_four_pr_batch_comes_out_alone(self):
+        self.journey(self.PLAIN + self.BATCH_MERGE + r"""
 all=[7,8,10,11]; add(11);
 data.breaks=[f(10)]; await merges([7,8,11],[10],red);
+""")
+
+    def test_two_changes_breaking_a_four_pr_batch_both_come_out(self):
+        self.journey(self.PLAIN + self.BATCH_MERGE + r"""
+all=[7,8,10,11]; add(11);
 data.breaks=[f(8),f(11)]; await merges([7,10],[8,11],red);
+""")
+
+    def test_a_clean_four_pr_batch_merges_together(self):
+        self.journey(self.PLAIN + self.BATCH_MERGE + r"""
+all=[7,8,10,11]; add(11);
 delete data.breaks; await merges(all,[],'');
 """)
 
