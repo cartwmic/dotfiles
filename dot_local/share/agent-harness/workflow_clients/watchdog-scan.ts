@@ -1109,21 +1109,34 @@ export function dueLeads(rows: LeadRow[], marks: Record<string, LeadMark>, now: 
 }
 
 // The threads with a run-and-wake job that still runs: its end wakes them.
-function threadsWithJobs(): Set<unknown> {
+async function threadsWithJobs(): Promise<Set<unknown>> {
   const file = path.join(path.dirname(LOG_PATH), "../run-and-wake/log.jsonl");
   const open = new Map<unknown, Record<string, unknown>>();
   for (const row of fs.existsSync(file) ? readJsonlRows(file, RUN_AND_WAKE_TAIL_BYTES) : []) {
     if (row.event === "start") open.set(row.job, row);
     else if (row.event === "end") open.delete(row.job);
   }
-  const lives = (pid: unknown): boolean => {
+  const working = new Set<unknown>();
+  for (const { pid, pid_start, thread, boot } of open.values()) {
+    if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0) continue;
     try {
-      return process.kill(Number(pid), 0);
+      // Match run-and-wake's process start stamp so a reused pid cannot silence a reminder.
+      if (boot && boot !== fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim()) continue;
+      if (pid_start == null) {
+        process.kill(pid, 0);
+      } else if (process.platform === "linux") {
+        const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+        const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+        if (fields[0] === "Z" || fields[19] !== pid_start) continue;
+      } else if ((await runText("ps", ["-o", "lstart=", "-p", String(pid)], { timeout: 10000 })).trim() !== pid_start) {
+        continue;
+      }
+      working.add(thread);
     } catch {
-      return false;
+      // The job may have exited since the start row was read.
     }
-  };
-  return new Set([...open.values()].filter((row) => lives(row.pid)).map((row) => row.thread));
+  }
+  return working;
 }
 
 // The threads waiting for `dotfiles-apply` to install a dotfiles change (`~/.local/state/dotfiles-apply/waiters/*.json`).
@@ -1159,7 +1172,7 @@ async function deliverInstallWakes(): Promise<boolean> {
 // Read-only against the database; it changes only `alerted` and `found`, and nothing when the query fails.
 async function scanLeads(now: number, dbPath: string, sqliteBin: string, alerted: Alerted, found: Candidates, held: Set<string>, installWaiters: Set<string>): Promise<void> {
   const rows = (await sqliteRows(sqliteBin, dbPath, LEADS_SQL(new Date(now).toISOString(), new Date(now - LEAD_WAIT_MS).toISOString()))) as unknown as LeadRow[];
-  const working = rows.some((r) => !r.excused) ? threadsWithJobs() : new Set();
+  const working = rows.some((r) => !r.excused) ? await threadsWithJobs() : new Set();
   const due = dueLeads(rows.map((r) => ({ ...r, excused: r.excused || held.has(r.thread_id) || working.has(r.thread_id) || installWaiters.has(r.thread_id) ? 1 : 0 })), alerted.leads, now);
   found.leadsToRemind = due.remind;
   for (const stop of due.tell) {
