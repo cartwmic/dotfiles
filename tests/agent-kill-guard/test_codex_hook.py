@@ -37,6 +37,8 @@ COMMAND = (ROOT / ".chezmoitemplates/codex_guard_command").read_text()
 CODEX = shutil.which("codex") or next(iter(sorted(glob.glob(os.path.expanduser("~/.t3/tools/codex/*/bin/codex")))[::-1]), None)
 STOP_COMMAND = (ROOT / ".chezmoitemplates/codex_agent_check_stop_command").read_text()
 STOP_GROUP = {"hooks": [{"type": "command", "command": STOP_COMMAND, "timeout": 60}]}  # the personal profile's agent-check Stop group
+REMIND_COMMAND = (ROOT / ".chezmoitemplates/codex_remind_command").read_text()
+REMIND_GROUP = {"matcher": "compact", "hooks": [{"type": "command", "command": REMIND_COMMAND, "timeout": 30}]}  # the personal profile's role reminder group
 GATE_COMMAND = (ROOT / ".chezmoitemplates/codex_vouch_command").read_text()
 GATE_GROUP = {"matcher": "^(Bash|mcp__shartifacts__create_artifact|mcp__shartifacts__update_artifact|mcp__plane__page)$", "hooks": [{"type": "command", "command": GATE_COMMAND, "timeout": 90, "onFailure": "block"}]}
 with tempfile.TemporaryDirectory() as _home:  # the check of public text in T3's own tools (tests/t3-text-gate covers it)
@@ -52,6 +54,11 @@ WORK = {"profile": "axon-work-computer", "hub": {"enabled": False}}
 def stop_groups(profile):
     """The Stop groups our script adds: the agent-check Stop group on the personal profile, nothing at all on work."""
     return [STOP_GROUP] if profile == "personal" else []
+
+
+def session_start_groups(profile):
+    """The SessionStart groups our script adds: the role reminder on the personal profile, nothing at all on work."""
+    return [REMIND_GROUP] if profile == "personal" else []
 
 
 def adapter_pre(profile):
@@ -103,7 +110,9 @@ class HooksJson(unittest.TestCase):
         for profile, script in self.scripts.items():
             for existing in ("", "  \n"):
                 with self.subTest(profile=profile, existing=existing):
-                    want = {"hooks": {"PreToolUse": [OURS] + adapter_pre(profile), **({"Stop": stop_groups(profile)} if stop_groups(profile) else {})}}
+                    want = {"hooks": {"PreToolUse": [OURS] + adapter_pre(profile),
+                                      **({"Stop": stop_groups(profile)} if stop_groups(profile) else {}),
+                                      **({"SessionStart": session_start_groups(profile)} if session_start_groups(profile) else {})}}
                     self.assertEqual(json.loads(modify(script, existing)), want)
 
     def test_ours_is_appended_last_and_everything_else_is_kept(self):
@@ -127,7 +136,9 @@ class HooksJson(unittest.TestCase):
     def test_when_ours_is_already_there_the_input_comes_back_byte_for_byte(self):
         for profile, script in self.scripts.items():
             stop = ', "Stop": [%s]' % ", ".join(json.dumps(g) for g in stop_groups(profile))
-            text = '{\n  "hooks": {"PreToolUse": [%s,   %s]%s}\n}\n' % (json.dumps(OWNER_GROUP), ", ".join([json.dumps(OURS)] + [json.dumps(g) for g in adapter_pre(profile)]), stop if stop_groups(profile) else "")
+            ss = ', "SessionStart": [%s]' % ", ".join(json.dumps(g) for g in session_start_groups(profile))
+            extra = (stop if stop_groups(profile) else "") + (ss if session_start_groups(profile) else "")
+            text = '{\n  "hooks": {"PreToolUse": [%s,   %s]%s}\n}\n' % (json.dumps(OWNER_GROUP), ", ".join([json.dumps(OURS)] + [json.dumps(g) for g in adapter_pre(profile)]), extra)
             with self.subTest(profile=profile):  # ours not last, odd spacing
                 self.assertEqual(modify(script, text), text)
 
@@ -139,7 +150,9 @@ class HooksJson(unittest.TestCase):
         for profile, script in self.scripts.items():
             guard = old(OURS, 20)
             guard["hooks"].append(beside)
-            data = {"hooks": {"PreToolUse": [guard, OWNER_GROUP] + [old(g, 90) for g in adapter_pre(profile)], **({"Stop": stop_groups(profile)} if stop_groups(profile) else {})}}
+            data = {"hooks": {"PreToolUse": [guard, OWNER_GROUP] + [old(g, 90) for g in adapter_pre(profile)],
+                              **({"Stop": stop_groups(profile)} if stop_groups(profile) else {}),
+                              **({"SessionStart": session_start_groups(profile)} if session_start_groups(profile) else {})}}
             for end in ("\n", ""):
                 with self.subTest(profile=profile, end=end):
                     text = modify(script, json.dumps(data) + end)
@@ -164,10 +177,13 @@ class HooksJson(unittest.TestCase):
 
     def test_an_owner_stop_hook_is_kept_and_ours_is_found_by_command_equality_not_position(self):
         loose = {"hooks": [{"type": "command", "command": "echo agent-check stop"}]}  # mentions agent-check but is not our command
-        out = json.loads(modify(self.scripts["personal"], json.dumps({"hooks": {"Stop": [loose]}})))
+        loose_ss = {"matcher": "startup", "hooks": [{"type": "command", "command": "python3 $HOME/.local/share/agent-harness/hooks/caller_limits.py --check-record"}]}
+        out = json.loads(modify(self.scripts["personal"], json.dumps({"hooks": {"Stop": [loose], "SessionStart": [loose_ss]}})))
         self.assertEqual(out["hooks"]["Stop"], [loose, STOP_GROUP])
+        self.assertEqual(out["hooks"]["SessionStart"], [loose_ss, REMIND_GROUP])
         again = modify(self.scripts["personal"], json.dumps(out))
         self.assertEqual(json.loads(again)["hooks"]["Stop"], [loose, STOP_GROUP])  # present: not added twice
+        self.assertEqual(json.loads(again)["hooks"]["SessionStart"], [loose_ss, REMIND_GROUP])
 
     def test_the_stop_command_passes_exit_2_through_and_lets_everything_else_go(self):
         # The command Codex runs, with a stand-in agent-check: exit 2 keeps Codex going (its refusal on stderr), anything else lets the turn end.
@@ -472,7 +488,8 @@ for line in sys.stdin:
         stop = dict(hook, command=os.environ.get("STOP_COMMAND", ""), eventName="stop", key="k2")
         gate = dict(hook, command=os.environ.get("GATE_COMMAND", ""), key="k3")
         t3_text = dict(gate, command=os.environ.get("T3_TEXT_COMMAND", ""), key="k4")
-        result = {"data": [{"hooks": [hook, stop, gate, t3_text]}]}
+        remind = dict(hook, command=os.environ.get("REMIND_COMMAND", ""), eventName="sessionStart", key="k5")
+        result = {"data": [{"hooks": [hook, stop, gate, t3_text, remind]}]}
     else:
         result = {}
     print(json.dumps({"id": msg["id"], "result": result}), flush=True)
@@ -494,7 +511,7 @@ class Wrapper(unittest.TestCase):
         self.wrapper = self.home / "wrapper.sh"
         self.wrapper.write_text(self.script)
         self.fake = self.home / "fake-codex"
-        self.env = dict(os.environ, HOME=str(self.home), GUARD_COMMAND=COMMAND, STOP_COMMAND=STOP_COMMAND, GATE_COMMAND=GATE_COMMAND, T3_TEXT_COMMAND=T3_TEXT_COMMAND)
+        self.env = dict(os.environ, HOME=str(self.home), GUARD_COMMAND=COMMAND, STOP_COMMAND=STOP_COMMAND, GATE_COMMAND=GATE_COMMAND, T3_TEXT_COMMAND=T3_TEXT_COMMAND, REMIND_COMMAND=REMIND_COMMAND)
 
     def tearDown(self):
         shutil.rmtree(self.home, ignore_errors=True)
@@ -526,6 +543,7 @@ class Wrapper(unittest.TestCase):
         self.assertIn("Codex guard hook trusted", r.stdout)
         self.assertIn("Codex agent-check Stop hook trusted", r.stdout)  # personal: all are confirmed
         self.assertIn("Codex T3 text gate hook trusted", r.stdout)
+        self.assertIn("Codex role reminder hook trusted", r.stdout)
 
     def test_the_work_wrapper_has_no_stop_hook_step_at_all(self):
         work = render(WRAPPER_TMPL, WORK)
@@ -534,7 +552,7 @@ class Wrapper(unittest.TestCase):
         self.assertIn("codex_trust_stop_hook.py", self.script)
 
     def test_a_missing_stop_hook_fails_the_wrapper_loudly_but_the_guard_is_still_confirmed_first(self):
-        r = self.run_wrapper(FAKE_TRUSTED.replace('[hook, stop, gate, t3_text]', '[hook, gate, t3_text]'))
+        r = self.run_wrapper(FAKE_TRUSTED.replace('[hook, stop, gate, t3_text, remind]', '[hook, gate, t3_text, remind]'))
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("Codex guard hook trusted", r.stdout)  # the guard step ran and passed before the Stop step failed
         self.assertIn("no agent-check Stop hook", r.stdout)

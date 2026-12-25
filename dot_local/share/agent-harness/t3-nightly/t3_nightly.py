@@ -389,7 +389,7 @@ def visit(world, row, newest, line):
             seen = world.call(row, "look") or {}
             away = world.now() if seen.get("answers") == line["before"] else away
         line.update(after=seen["answers"], minutes_away=round((world.now() - away) / 60, 1))
-    if not app:
+    if not app and row.get("programs", True):
         line["programs"] = world.call(row, "programs", seconds=3600) or [{"program": "every program", "result": "failed", "why": "no answer"}]
 
 

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """plane-item: put a request on the board of the personal Plane (https://plane.internal.cartwmic.com), and read, comment on and finish it.
 
-usage: plane-item add PROJECT --title TITLE (--words WORDS | --words -) --said WHERE --finished-when WHEN --who WHO [--parent PROJECT-SEQ] [--state STATE] [--priority PRIORITY]
-       plane-item transition PROJECT-SEQ --state STATE [--group GROUP] [--owner-has TEXT]
+usage: plane-item add PROJECT --title TITLE (--words WORDS | --words -) --said REF [--said REF ...] --finished-when WHEN --who WHO [--parent PROJECT-SEQ] [--state STATE] [--priority PRIORITY]
+       plane-item transition PROJECT-SEQ --state STATE [--group GROUP] [--owner-has TEXT] [--signed-off WORDS]
        plane-item exists PROJECT-SEQ
        plane-item show PROJECT-SEQ [--no-comments]
        plane-item comment PROJECT-SEQ (--text TEXT | --text - | --text-file FILE)
@@ -12,14 +12,15 @@ name of one of that project's states ("In Progress", "Done"; the match ignores c
 succeeds. `--group` (started, unstarted, completed, cancelled, ...) is the fallback when no state has that exact name: the project's first state in that group
 (`unstarted` falls back to `backlog`), so a project that calls its states something else still moves.
 
-`add` makes an item for something the owner asked for. Its text starts with the owner's own words (`--words -` reads them from stdin), then where they said them, when it is finished and who
-does it. `--parent` is the goal it belongs to, an item of the same project. It prints the new item's key.
+`add` makes an item for something the owner asked for. Its text starts with the owner's own words (`--words -` reads them from stdin), then where they said them (`--said`, repeatable: one or more `t3:<thread_id>/<message_id>` pointers, or `off-t3: <where>` for an ask outside T3), when it is finished and who
+does it. `--parent` is the goal it belongs to, an item of the same project. It prints the new item's key. Follow-up owner messages attach to an existing item with `plane-item comment PROJ-N --text "Said: t3:<thread_id>/<message_id>"`.
 
 A merge finishes nothing: `land` comments on the item and leaves it In Progress. An item is done when the owner has what they asked for. So a move to a state of the group `completed` is refused
 (exit 1) while a part of it, at any depth, is not completed or cancelled; without `--owner-has`, one text on what the owner now has, checked against their words, which becomes a comment; and while an approved or merged
-request of the item has no final report (`change closeout`). An approved request that was replaced later is closed by a closeout that says so. Cancelled needs none of this.
+request of the item has no final report (`change closeout`). An approved request that was replaced later is closed by a closeout that says so. A counted failure (a comment `Counted by:`) is also
+refused until the newest page "Failures that repeat" has seen it fall since its case (mistakes-report/README.md). The owner alone can finish one without that: `--signed-off` takes their words and the id of their message, which become a line of the comment. Cancelled needs none of this.
 
-`show` prints one JSON object, `{"key", "state", "group", "parent", "children", "comments": [{"id", "created_at", "text"}]}`, the parent (or null) and each child as `{"key", "title", "state", "group"}`, comments oldest first and read page by page (`--no-comments` skips them;
+`show` prints one JSON object, `{"key", "title", "text", "description", "state", "group", "parent", "children", "messages": [{"thread_id", "message_id"}], "off_t3", "comments": [{"id", "created_at", "text"}]}`, the item's own text (`text` / `description`, with its "Finished when"), the parent (or null) and each child as `{"key", "title", "state", "group"}`, `messages` as the ordered unique `t3:<thread_id>/<message_id>` pointers from `Said:` lines in the description and comments, `off_t3` true when `messages` is empty and a `Said:` line starts with `off-t3:`, comments oldest first and read page by page (`--no-comments` skips them;
 `text` is Plane's comment HTML with tags removed). Exit 0 read it, 3 the project or the item is not there, 1 Plane could not be read. `comment` adds one comment (HTML-escaped
 paragraphs, `http(s)://` links made clickable); `--text -` reads stdin and `--text-file` a file, so text that starts with `-` or is long never meets argv.
 
@@ -40,6 +41,7 @@ Exit 0 done (`exists`: the item is there), 1 Plane or the key could not be had o
 3 (`show` only) no such project or item. The log never holds comment text, titles or the key: the command, the item, the state asked for and the outcome.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import html
 import http.client
 import json
@@ -59,8 +61,56 @@ DEFAULT_OP_HELPER = "~/.local/user_scripts/op_read_cached.sh"
 OP_KEY_REF = "op://developer/Plane API token/credential"
 PROJECT = r"[A-Za-z][A-Za-z0-9]*"
 ITEM = re.compile("(%s)-([0-9]+)" % PROJECT)
+MESSAGE_PTR = re.compile(r"(?<![A-Za-z0-9._:/-])t3:([A-Za-z0-9._:-]{1,200})/([A-Za-z0-9._:%-]+)")
+SAID_LINE = re.compile(r"(?im)^said:[ \t]*(.*)$")
+OFF_T3 = re.compile(r"^off-t3:\s*(\S.*)$", re.I | re.S)
 TIMEOUT_SECONDS = 30
 PAGE_SIZE = 100
+
+
+def parse_message_pointers(text):
+    """Unique (thread_id, message_id) pairs in order from `t3:<thread_id>/<message_id>` tokens in `text`."""
+    out, seen = [], set()
+    for match in MESSAGE_PTR.finditer(str(text or "")):
+        thread_id = match.group(1)
+        message_id = match.group(2).rstrip(".,;:")
+        if not message_id:
+            continue
+        pair = (thread_id, message_id)
+        if pair not in seen:
+            seen.add(pair)
+            out.append(pair)
+    return out
+
+
+def normalize_said(values):
+    """Validate and join repeatable `--said` values onto one line. Requires at least one `t3:<thread_id>/<message_id>` pointer, or `off-t3: <where>`."""
+    parts = [" ".join(v.split()) for v in (values if isinstance(values, (list, tuple)) else [values]) if isinstance(v, str) and v.strip()]
+    if not parts:
+        raise Usage("--said must name at least one T3 message pointer as t3:<thread_id>/<message_id>, or 'off-t3: <where>' for an ask outside T3")
+    joined = ", ".join(parts)
+    if parse_message_pointers(joined):
+        return joined
+    if len(parts) == 1 and OFF_T3.match(parts[0]):
+        return parts[0]
+    raise Usage("--said must include at least one T3 message pointer as t3:<thread_id>/<message_id> (repeatable), or start with 'off-t3: <where>' for an ask outside T3")
+
+
+def extract_said_messages(description, comments=()):
+    """Extract ordered unique message pointers and `off_t3` flag from `Said:` lines in `description` and `comments`."""
+    pointers, seen, has_off_t3 = [], set(), False
+    sources = [str(description or "")] + [str(c.get("text") if isinstance(c, dict) else c or "") for c in comments]
+    for src in sources:
+        for match in SAID_LINE.finditer(src):
+            val = match.group(1).strip()
+            found = parse_message_pointers(val)
+            for pair in found:
+                if pair not in seen:
+                    seen.add(pair)
+                    pointers.append({"thread_id": pair[0], "message_id": pair[1]})
+            if not found and OFF_T3.match(val):
+                has_off_t3 = True
+    return pointers, (has_off_t3 and not pointers)
 
 
 class Failure(Exception):
@@ -122,11 +172,11 @@ class Plane:
                 detail = exc.read(300).decode("utf-8", "replace").strip()
             finally:
                 exc.close()
-            raise Failure("%s %s answered %d: %s" % (method, path, exc.code, detail), "%s %s answered %d" % (method, path, exc.code))
+            raise Failure("%s %s answered %d: %s" % (method, path, exc.code, detail), "%s %s answered %d" % (method, path, exc.code)) from exc
         except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError) as exc:
             raise Failure("%s %s could not be reached: %s" % (method, path, getattr(exc, "reason", exc)))
         try:
-            return json.loads(raw)
+            return json.loads(raw) if raw else {}          # a deletion answers with nothing
         except ValueError:
             raise Failure("%s %s did not answer JSON" % (method, path))
 
@@ -145,6 +195,21 @@ class Plane:
             raise (NotFound if not hits else Failure)("%s project has identifier %r; projects here: %s" % ("no" if not hits else "more than one", identifier, known))
         return hits[0]["id"]
 
+    def lookup(self, item_ref):
+        prefix, number = ITEM.fullmatch(item_ref).groups()
+        key = "%s-%d" % (prefix.upper(), int(number))
+        try:
+            item = self.call("GET", "/api/v1/workspaces/%s/work-items/%s/" % (quote(self.workspace), key))
+        except Failure as exc:
+            # Some versions return 403 even for a missing project. Resolve it explicitly.
+            if getattr(exc.__cause__, "code", None) not in (403, 404):
+                raise
+            project = self.project(prefix)
+            return project, self.item(project, int(number))
+        if not isinstance(item, dict) or not item.get("project") or not item.get("id") or item.get("sequence_id") != int(number):
+            raise Failure("Plane returned an invalid item for %s" % key)
+        return item["project"], item
+
     def states(self, project_id):
         return self.results(self.call("GET", "/api/v1/workspaces/%s/projects/%s/states/" % (quote(self.workspace), quote(project_id))))
 
@@ -161,11 +226,11 @@ class Plane:
             raise Failure("%s state is named %r in this project; states here: %s" % ("no" if not hits else "more than one", name, known))
         return hits[0]
 
-    def pages(self, project_id, path):
+    def pages(self, project_id, path, **params):
         """Every entry of a list under the project, read page by page (Plane pages with a cursor)."""
         cursor, seen = None, set()
         while True:
-            query = {"per_page": PAGE_SIZE}
+            query = {"per_page": PAGE_SIZE, **params}
             if cursor:
                 query["cursor"] = cursor
             page = self.call("GET", "/api/v1/workspaces/%s/projects/%s/%s/?%s" % (quote(self.workspace), quote(project_id), path, urllib.parse.urlencode(query)))
@@ -190,18 +255,24 @@ class Plane:
         return self.call("POST", "/api/v1/workspaces/%s/projects/%s/issues/" % (quote(self.workspace), quote(project_id)), fields)
 
     def add_comment(self, project_id, item_id, comment_html):
-        self.call("POST", "/api/v1/workspaces/%s/projects/%s/issues/%s/comments/" % (quote(self.workspace), quote(project_id), quote(item_id)), {"comment_html": comment_html})
+        return self.call("POST", "/api/v1/workspaces/%s/projects/%s/issues/%s/comments/" % (quote(self.workspace), quote(project_id), quote(item_id)), {"comment_html": comment_html})
+
+    def delete_comment(self, project_id, item_id, comment_id):
+        self.call("DELETE", "/api/v1/workspaces/%s/projects/%s/issues/%s/comments/%s/" % tuple(quote(part) for part in (self.workspace, project_id, item_id, comment_id)))
 
     def set_state(self, project_id, item_id, state_id):
         self.call("PATCH", "/api/v1/workspaces/%s/projects/%s/issues/%s/" % (quote(self.workspace), quote(project_id), quote(item_id)), {"state": state_id})
 
 
-def family(plane, project_id, item_ref, states):
+def family(plane, project_id, item_ref, states, item=None):
     """The item, its state, its parent (or None), its children and every part below it at any depth; the last three as `show` prints them."""
     prefix, sequence = ITEM.fullmatch(item_ref).groups()
     states = {s.get("id"): s for s in states}
-    entries = list(plane.pages(project_id, "issues"))
-    item = plane.item(project_id, int(sequence), entries)
+    if item is None:  # Completion requires a full scan before the write.
+        entries = list(plane.pages(project_id, "issues"))
+        item = plane.item(project_id, int(sequence), entries)
+    else:
+        entries = list(plane.pages(project_id, "issues", per_page=1000, fields="id,sequence_id,parent,state,name"))
 
     def brief(entry):
         state = states.get(entry.get("state"), {})
@@ -260,6 +331,25 @@ def unreported(item_ref):
     return found
 
 
+FINISHED = "What the owner now has, checked against their words:"
+SIGNED = "Closed by the owner:"
+
+
+def measured_fall(item_ref, comments):
+    """"" for an ordinary item. A failure that is counted (the comment `Counted by:`) is done when the newest published page found that it may be: `fell` in its run record.
+    -> a line with this week's count, against which the report later sees whether it came back. docs: mistakes-report/README.md."""
+    if not any(line.strip().startswith("Counted by:") for c in comments for line in plain_text(c.get("comment_html")).splitlines()):
+        return ""
+    state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+    published = [row for row in json_lines(state / "mistakes-report/runs.jsonl") if row.get("published")]
+    counts = ((published[-1].get("failures") or {}).get("fell") or {} if published else {}).get(item_ref.upper())
+    begun = max((str(c.get("created_at") or "") for c in comments for line in plain_text(c.get("comment_html")).splitlines() if line.strip().startswith(("Given to:", "Has a case:", FINISHED))), default="")
+    if not counts or begun[:19] > str(published[-1].get("at"))[:19]:            # both are UTC. A page from before it was last given out or finished measured an earlier repair
+        raise Failure("%s is not done: it is a failure that is counted, and the newest page of repeated failures does not say that it can be finished. It needs a `Given to:` line, a `Has a case: NAME` line that is not older than the newest `Given to:` and at least a week old, "
+                      "and a lower count than in the week before it was given out. Otherwise it stays open, or the owner says that it may be finished: --signed-off with their words and the id of their message" % item_ref, "a counted failure that has not fallen")
+    return "Happened %d times in the week it was finished." % (counts[1] or 0)
+
+
 def check_finished(item_ref, parts, owner_has):
     """Refuses Done until the owner has what they asked for."""
     still = [part for part in parts if part["group"] not in ("completed", "cancelled")]
@@ -274,25 +364,43 @@ def check_finished(item_ref, parts, owner_has):
         raise Failure("%s is not done until you say what the owner now has. Read their words in the item, check them against what is there, and add --owner-has TEXT" % item_ref, "no --owner-has")
 
 
-def transition(plane, item_ref, state_name, group=None, owner_has=None):
+def really_moved(plane, project_id, item, state_id, comment_id):
+    """After an error, which can also be a lost answer: whether the item is finished all the same. If it is not, nothing may say so, because a second try would take the comment for an earlier finish."""
+    for pause in (0, 60):           # Plane answers 60 requests a minute
+        time.sleep(pause)
+        try:
+            if plane.item(project_id, item["sequence_id"]).get("state") == state_id:
+                return True
+            plane.delete_comment(project_id, item["id"], comment_id)
+            return False
+        except Failure:
+            pass
+    return False
+
+
+def transition(plane, item_ref, state_name, group=None, owner_has=None, signed_off=None):
     """Moves the item; returns `moved` or `unchanged`."""
-    match = ITEM.fullmatch(item_ref)
-    project_id = plane.project(match.group(1))
+    project_id, item = plane.lookup(item_ref)
     states = plane.states(project_id)
     state = plane.state(states, state_name, group)
     done = state.get("group") == "completed"
     if owner_has is not None and not done:
         raise Usage("--owner-has goes with a state that finishes the item, and %s does not" % state["name"])
+    if signed_off is not None and not (done and signed_off.strip()):
+        raise Usage("--signed-off takes the owner's words and goes with a state that finishes the item")
     if done:
         item, _, _, _, parts = family(plane, project_id, item_ref, states)
-    else:
-        item = plane.item(project_id, int(match.group(2)))
     if item.get("state") == state["id"]:
         return "unchanged"
     if done:
         check_finished(item_ref, parts, owner_has)
-        plane.add_comment(project_id, item["id"], comment_to_html("What the owner now has, checked against their words: " + owner_has.strip()))
-    plane.set_state(project_id, item["id"], state["id"])
+        proof = SIGNED + " " + signed_off.strip() if signed_off else measured_fall(item_ref, plane.comments(project_id, item["id"]))
+        said = plane.add_comment(project_id, item["id"], comment_to_html("\n".join(filter(None, [FINISHED + " " + owner_has.strip(), proof]))))
+    try:
+        plane.set_state(project_id, item["id"], state["id"])
+    except Failure:
+        if not (done and really_moved(plane, project_id, item, state["id"], said["id"])):
+            raise
     return "moved"
 
 
@@ -318,14 +426,13 @@ def add(plane, args):
 
 def exists(plane, item_ref):
     """Reads the project and the item; Failure when either is missing. Returns `exists`."""
-    match = ITEM.fullmatch(item_ref)
-    plane.item(plane.project(match.group(1)), int(match.group(2)))
+    plane.lookup(item_ref)
     return "exists"
 
 
 def plain_text(comment_html):
     """A comment's HTML as plain text: line breaks kept, tags dropped, entities unescaped."""
-    text = re.sub(r"<br\s*/?>|</p>|</div>|</li>", "\n", str(comment_html or ""), flags=re.I)
+    text = re.sub(r"<br\s*/?>|</p>|</div>|</li>|</h[1-6]>", "\n", str(comment_html or ""), flags=re.I)
     return html.unescape(re.sub(r"<[^>]*>", "", text)).strip()
 
 
@@ -339,17 +446,22 @@ def comment_to_html(text):
 
 
 def show(plane, item_ref, with_comments=True):
-    """The item's state and group, its parent and children and (oldest first) its comments, as the JSON object `show` prints."""
-    project_id = plane.project(ITEM.fullmatch(item_ref).group(1))
-    item, state, parent, children, _ = family(plane, project_id, item_ref, plane.states(project_id))
-    comments = [{"id": str(c.get("id")), "created_at": str(c.get("created_at") or ""), "text": plain_text(c.get("comment_html"))} for c in plane.comments(project_id, item["id"])] if with_comments else []
-    return {"key": item_ref, "state": state.get("name"), "group": state.get("group"), "parent": parent, "children": children, "comments": comments}
+    """The item's title, text/description, state, group, parent, children, extracted message pointers, off_t3 flag and (oldest first) its comments, as the JSON object `show` prints."""
+    project_id, item = plane.lookup(item_ref)
+    with ThreadPoolExecutor(2) as pool:
+        states = pool.submit(plane.states, project_id)
+        notes = pool.submit(plane.comments, project_id, item["id"]) if with_comments else None
+        item, state, parent, children, _ = family(plane, project_id, item_ref, states.result(), item)
+    description = plain_text(item.get("description_html"))
+    comments = [{"id": str(c.get("id")), "created_at": str(c.get("created_at") or ""), "text": plain_text(c.get("comment_html"))} for c in notes.result()] if notes else []
+    messages, off_t3 = extract_said_messages(description, comments)
+    return {"key": item_ref, "title": str(item.get("name") or ""), "text": description, "description": description,
+            "state": state.get("name"), "group": state.get("group"), "parent": parent, "children": children,
+            "messages": messages, "off_t3": off_t3, "comments": comments}
 
 
 def comment(plane, item_ref, text):
-    match = ITEM.fullmatch(item_ref)
-    project_id = plane.project(match.group(1))
-    item = plane.item(project_id, int(match.group(2)))
+    project_id, item = plane.lookup(item_ref)
     plane.add_comment(project_id, item["id"], comment_to_html(text))
     return "commented"
 
@@ -383,7 +495,7 @@ def parser():
     p.add_argument("item", metavar="project", help="the project's identifier, for example WORK")
     p.add_argument("--title", required=True, help="one line that says what the owner will have")
     p.add_argument("--words", required=True, help="the owner's own words, copied, or - to read them from stdin")
-    p.add_argument("--said", required=True, help="where and when they said them")
+    p.add_argument("--said", required=True, action="append", help="T3 message pointer t3:<thread_id>/<message_id> (repeatable), or 'off-t3: <where>' for an ask outside T3")
     p.add_argument("--finished-when", required=True, help="what the owner has when this is finished")
     p.add_argument("--who", required=True, help="who does it")
     p.add_argument("--parent", help="the goal it belongs to, an item of the same project")
@@ -394,9 +506,10 @@ def parser():
     p.add_argument("--state", required=True, help='the state\'s name, for example "In Progress"')
     p.add_argument("--group", help="when no state has that name: the project's first state in this group (started, unstarted, completed, cancelled; unstarted falls back to backlog)")
     p.add_argument("--owner-has", metavar="TEXT", help="needed for Done: what the owner now has, checked against their words; it becomes a comment")
+    p.add_argument("--signed-off", metavar="WORDS", help="finishes a counted failure that was not measured to have fallen: the owner's words, and the id of their message")
     p = sub.add_parser("exists", help="exit 0 when PROJECT-SEQ is an item in Plane, 1 when it is not or Plane cannot be read")
     p.add_argument("item", help="PROJECT-SEQ, for example WORK-12")
-    p = sub.add_parser("show", help="print the item's state, group and comments as JSON; exit 3 when the project or item is not there")
+    p = sub.add_parser("show", help="print the item's title, text, state, group and comments as JSON; exit 3 when the project or item is not there")
     p.add_argument("item", help="PROJECT-SEQ, for example WORK-12")
     p.add_argument("--no-comments", action="store_true", help="leave the comments out (one fewer read)")
     p = sub.add_parser("comment", help="add one comment to the item")
@@ -415,6 +528,7 @@ def main(argv=None):
             if not re.fullmatch(PROJECT, args.item):
                 raise Usage("project must be an identifier such as WORK, not %r" % args.item)
             args.words = sys.stdin.read() if args.words == "-" else args.words
+            args.said = normalize_said(args.said)
             if not all(text.strip() for text in (args.title, args.words, args.said, args.finished_when, args.who)):
                 raise Usage("the title, the words, where they were said, when it is finished and who does it must all say something")
         elif not ITEM.fullmatch(args.item):
@@ -438,7 +552,7 @@ def main(argv=None):
             args.item, outcome = add(plane, args), "added"
             print("%s %s" % (args.item, outcome))
         else:
-            outcome = transition(plane, args.item, args.state, args.group, args.owner_has)
+            outcome = transition(plane, args.item, args.state, args.group, args.owner_has, args.signed_off)
             print("%s %s: %s" % (args.item, outcome, args.state))
         log(args, started, outcome, None)
         return 0

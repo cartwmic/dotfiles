@@ -236,10 +236,14 @@ def main(argv):
         return 0
     env = dict(os.environ)
     env.setdefault("PYTHONPYCACHEPREFIX", "%s/ci-pycache" % os.environ.get("TMPDIR", "/tmp"))
+    env.setdefault("GIT_CONFIG_SYSTEM", str(ROOT / "scripts/ci-offline/gitconfig"))
     offline = str(ROOT / "scripts/ci-offline")
     if offline not in env["PATH"].split(":"):
         real = subprocess.run(["sh", "-c", "command -v chezmoi"], capture_output=True, text=True, env=env).stdout.strip()
+        real_git = subprocess.run(["sh", "-c", "command -v git"], capture_output=True, text=True, env=env).stdout.strip()
         env["CI_OFFLINE_REAL_CHEZMOI"] = env.get("CI_OFFLINE_REAL_CHEZMOI", real)
+        if not env.get("CI_OFFLINE_REAL_GIT") and not real_git.endswith(("scripts/ci-offline/git", "scripts/ci-offline/git-bin/git")):
+            env["CI_OFFLINE_REAL_GIT"] = real_git
         env["PATH"] = offline + ":" + env["PATH"]
     args = [part for folder in run for part in suites[folder].split()]
     sys.stdout.flush()

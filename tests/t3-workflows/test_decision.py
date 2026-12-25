@@ -905,24 +905,35 @@ same([decRows().map((x) => x.outcome), script.openCards.length], [['opened', 'an
 """
         scenario("decision-survives-update", body.replace("__OLD__", json.dumps(before)).replace("__NEW__", json.dumps(src)))
 
-    def test_a_timeout_and_a_withdraw_end_normally_with_a_timeout_row(self):
+    def test_a_timeout_and_a_withdraw_end_normally_with_their_own_outcomes(self):
         scenario("decision-timeout", r"""
 fresh();
 script.timeoutAsks = new Set(['decision']);
-const r = await runAsync('decision', base(), 'tr1');
-same(decodeRet(r.result), { outcome: 'timeout', key: 'k1', choice: '' }, 'timeout result');
+const r = await runAsync('decision', base({ timeout: '5m' }), 'tr1');
+same(decodeRet(r.result), { outcome: 'timeout', key: 'k1', choice: '' }, 'timeout result when timeout is set');
 const rows = decRows();
 same(rows.map((x) => x.outcome), ['opened', 'timeout'], 'rows');
 if (typeof rows[1].waitMs !== 'number') fail('waitMs on the timeout row');
 same(toThread(REPLY).length, 0, 'no reply on a timeout');
 if (rows.some((x) => x.outcome === 'answered')) fail('answered row on a timeout');
-// withdraw
+// withdraw on a card with no timeout records withdrawn, not timeout; missing travels in data when given
 fresh();
-const s = await sim.start('k1', base());
+const s = await sim.start('k1', base({ missing: 'Drops the off switch.' }));
+const q = sim.questions('decision')[0];
+same(q.request.data.missing, 'Drops the off switch.', 'missing in request.data');
+if (!q.request.title.endsWith(' Missing: Drops the off switch.')) fail(`title missing Missing line: ${q.request.title}`);
+if (!newCards('coord-thread')[0].stdin.includes('\nMissing: Drops the off switch.\n')) fail(`newCardText missing line: ${newCards('coord-thread')[0].stdin}`);
 same((await sim.withdraw(s.runId, 'decision')).code, 0, 'withdraw');
-same(sim.result(s.runId), { outcome: 'timeout', key: 'k1', choice: '' }, 'withdraw result');
-same(decRows().map((x) => x.outcome), ['opened', 'timeout'], 'withdraw rows');
+same(sim.result(s.runId), { outcome: 'withdrawn', key: 'k1', choice: '' }, 'withdraw result');
+same(decRows().map((x) => x.outcome), ['opened', 'withdrawn'], 'withdraw rows');
 same(toThread(REPLY).length, 0, 'no reply on a withdraw');
+// clean card with no missing carries no Missing field or text
+fresh();
+const clean = await sim.start('k2', base());
+const q2 = sim.questions('decision')[0];
+if ('missing' in q2.request.data) fail('clean card must not carry missing');
+if (q2.request.title.includes('Missing:')) fail(`clean title had Missing: ${q2.request.title}`);
+if (newCards('coord-thread')[0].stdin.includes('Missing:')) fail(`clean newCardText had Missing: ${newCards('coord-thread')[0].stdin}`);
 """)
 
     def test_a_failed_reply_is_a_separate_row_and_no_outcome_ends_in_failed(self):

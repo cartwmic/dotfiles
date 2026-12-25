@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""mistakes-report: one weekly page on shartifacts: how the development process did, and the mistakes that repeat. Contract and state files: README.md.
+"""mistakes-report: one page on shartifacts, brought up to date every day: how the development process did, and the mistakes that repeat. Contract and state files: README.md.
 
-First section: review rounds, refusals, time to merge, and what each guardrail caught and cost (process_week.py). No model.
+First section: whether the failures on the board get rarer (rarer.py). No model.
+Then: review rounds, refusals, time to merge, and what each guardrail caught and cost (process_week.py). No model.
 Table A: blocking review findings and escapes (defects that got past review), each given one class by a small model.
 Table B: failed tool calls in the Claude Code session files, counted by tool and the first line of the error. No model.
 Standard library only. The model call and the page host are arguments, so the tests replace both.
@@ -30,14 +31,16 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))         # the command runs `python3 -I`, which leaves the script's own folder out
 import other_computers  # noqa: E402
 import process_week  # noqa: E402
+import rarer  # noqa: E402
 
 WEEK = timedelta(days=7)
 CALL_SECONDS = 600    # one model call
 BATCH = 20            # findings per model call
 WORKERS = 4           # model calls in flight
-TITLE = "Repeated mistakes: weekly report"
+TITLE = "Failures that repeat"
+ABOUT = "Brought up to date every day by mistakes-report"
 EXIT_LINE = re.compile(r"^Exit code \d+$")   # a Bash command's own exit status: counted in one line, not as a table row
-SNAPSHOT_SLACK = timedelta(hours=36)   # a saved week counts as last week when it ended within this time of last week's end
+SNAPSHOT_SLACK = timedelta(hours=1)    # a saved week counts as last week when it ended within this time of last week's end: the page comes every day, so the next saved one is a day off
 KEY_CHARS = 100       # failures group by tool and the first 100 characters of the error's first line (a hook's refusal text varies after that)
 BAD_ARGS = re.compile(r"Invalid parameters for tool '[^']+'")   # every argument-check failure of one tool is one group, whatever argument it names
 
@@ -349,12 +352,14 @@ def render_page(m):
     h = escape
     out = ['<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
            "<title>%s</title><style>%s</style></head><body><main class=\"page\">" % (h(TITLE), CSS)]
-    out.append('<section><p class="eyebrow">Weekly report · made %s UTC</p><h1>%s</h1>' % (m["generated"], h(TITLE)))
+    out.append("<section>" + "".join("<p><strong>%s</strong></p>" % h(line) for line in m["first_lines"]))
+    out.append('<p class="eyebrow">Every day · the last 7 days beside the 7 before · made %s UTC</p><h1>%s</h1>' % (m["generated"], h(TITLE)))
     out.append("<p><strong>This week:</strong> %s (UTC). <strong>Last week:</strong> %s. %s</p></section>"
                % (fmt_range(*m["this"]), fmt_range(*m["last"]), h(m["last_source"])))
     if m["computers"]:
         out[-1] = out[-1].replace("</section>", "<p><strong>The detailed figures on this page are of %s only%s.</strong> %s</p></section>"
                                   % (h(m["counted"]), "; the other computers have a small table each" if m["others"] else "", h(m["computers"])))
+    out.append(m["failures_html"])
     out.append(m["process_html"])
     out.append(other_computers.render(m["others"]))
     out.append('<section><div class="card"><h2>How to read this</h2><ul>'
@@ -457,14 +462,14 @@ def publish(base, state_dir, html):
     aid = idfile.read_text().strip() if idfile.exists() else ""
     if not aid:
         a = http(base, "POST", "/api/artifacts", {"title": TITLE, "kind": "html", "content": html, "tags": ["mistakes-report"],
-                                                  "description": "Weekly repeated-mistakes report, updated in place by mistakes-report"})
+                                                  "description": ABOUT})
         idfile.parent.mkdir(parents=True, exist_ok=True)
         idfile.write_text(a["id"] + "\n")
         return a["id"], None, 1, True
     for _ in range(3):           # a version can land between the GET and the PUT (409)
         base_version = max(r["version"] for r in http(base, "GET", "/api/artifacts/" + aid)["revisions"])
         try:
-            http(base, "PUT", "/api/artifacts/" + aid, {"content": html, "base_version": base_version})
+            http(base, "PUT", "/api/artifacts/" + aid, {"title": TITLE, "description": ABOUT, "content": html, "base_version": base_version})
             return aid, base_version, base_version + 1, False
         except urllib.error.HTTPError as e:
             e.close()
@@ -474,6 +479,14 @@ def publish(base, state_dir, html):
 
 
 # ---------- one run ----------
+
+def failures_section(key, where, wins, now):
+    """-> (the lines that stand first on the page, the html of "Do failures get rarer?", its part of the run record). If it fails, the page says so and keeps the rest."""
+    try:
+        return rarer.section(key, where, process_week.read_process(where, now), wins, now)
+    except Exception as e:      # any fault in this section, which reads what other tools write
+        return [], "<section><h2>Do failures get rarer?</h2><p>This section could not be made this week. The reason is in the report's run record.</p></section>", {"failures_error": "%s: %s" % (type(e).__name__, str(e)[:300])}
+
 
 def process_section(where, review, wins, now, others=()):
     """-> (the html of "How the process did", its part of the run record). A removal that another computer speaks against is not proposed. If it fails, the page says so and keeps its other tables."""
@@ -489,7 +502,31 @@ def process_section(where, review, wins, now, others=()):
                 {"process_error": "%s: %s" % (type(e).__name__, str(e)[:300])})
 
 
+def log_run(a, record):
+    Path(a.state_dir).mkdir(parents=True, exist_ok=True)
+    with open(os.path.join(a.state_dir, "runs.jsonl"), "a") as fh:
+        fh.write(json.dumps(record) + "\n")
+
+
+def helpers(others):
+    """The computers on which the daily job started a small helper for this run. T3 does not say what one costs, so a sum of `cost_usd` is never the whole."""
+    return {"helpers": [o["name"] for o in others], **({"helpers_cost": "not known"} if others else {})}
+
+
 def run(a, model_fn=None, now=None):
+    paid = {}
+    try:
+        return make(a, model_fn, now, paid)
+    except Exception as e:          # what it cost stands in the log also when no page came of it: the paid answers are kept, and the next run does not pay for them
+        others = json.loads(a.others)
+        if paid.get("calls") or others:
+            paid = {"classified": 0, "calls": 0, "input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0, **paid}
+            log_run(a, {"run_id": uuid.uuid4().hex[:12], "at": stamp(now or datetime.now(timezone.utc)), "published": False, "error": type(e).__name__, "classified": paid["classified"], "calls": paid["calls"],
+                        "input_tokens": paid["input_tokens"], "output_tokens": paid["output_tokens"], "cost_usd": round(paid["cost_usd"], 6), **helpers(others)})
+        raise
+
+
+def make(a, model_fn, now, paid):
     started = time.monotonic()
     model_fn = model_fn or call_claude
     now = (now or datetime.now(timezone.utc)).replace(microsecond=0)
@@ -508,6 +545,7 @@ def run(a, model_fn=None, now=None):
     labels = cache.get("labels", {}) if cache.get("classes_hash") == chash else {}
     cached = sum(1 for it in items if it["key"] in labels)
     usage, failed, errors = classify(items, labels, config, model_fn)
+    paid.update(usage)
     write_json(cache_path, {"classes_hash": chash, "labels": labels})     # answers already paid for are kept even if some failed
     if failed:
         raise RuntimeError("%d items got no class%s; nothing published; run again (saved answers are kept)"
@@ -541,13 +579,14 @@ def run(a, model_fn=None, now=None):
             row["last"] = last.get(cid, 0)
     totals = week_totals({"findings": findings, "escapes": escapes}, items, review, wins, now, from_snapshot)
     process_html, process_record = process_section(where, review, wins, now, others)
+    first_lines, failures_html, failures_record = failures_section((read_json(HERE / "settings.json", None) or {}).get("board", ""), where, wins, now)
     partial = config.get("logs_partial_before") if wins["last"][0] < datetime.fromisoformat(config["logs_partial_before"]).replace(tzinfo=timezone.utc) else ""
     model = {"generated": now.strftime("%Y-%m-%d %H:%M"), "run_id": uuid.uuid4().hex[:12], "this": wins["this"][0:1] + (now,), "last": wins["last"],
              "last_source": last_source, "model": config["model"], "classes": config["classes"], "findings": findings, "escapes": escapes,
              "examples": {"finding": examples(items, labels, "finding", {"t": wins["this"], "l": wins["last"]}),
                           "escape": examples(items, labels, "escape", {})},
              "tools": tool_rows(this_rows, last_rows, failures), "exits": {"this": this_exits, "last": last_exits}, "partial_logs": partial,
-             "usage": usage, "cached": cached, "stats": stats, "totals": totals, "process_html": process_html,
+             "usage": usage, "cached": cached, "stats": stats, "totals": totals, "process_html": process_html, "failures_html": failures_html, "first_lines": first_lines,
              "computers": a.computers, "others": others, "counted": " and ".join(m.name for m in where), "sessions_from": where[0].name if len(where) > 1 else ""}
     html = render_page(model)
     Path(a.state_dir).mkdir(parents=True, exist_ok=True)
@@ -563,11 +602,10 @@ def run(a, model_fn=None, now=None):
         write_json(os.path.join(a.state_dir, "snapshots", now.strftime("%Y-%m-%d") + ".json"), snapshot)
     record = {"run_id": model["run_id"], "at": stamp(now), "duration_s": round(time.monotonic() - started, 1), "published": not a.no_publish,
               "page_id": result.get("page_id"), "version": result.get("version_after"), "classified": usage["classified"], "calls": usage["calls"],
-              "input_tokens": usage["input_tokens"], "output_tokens": usage["output_tokens"], "cost_usd": round(usage["cost_usd"], 6),
+              "input_tokens": usage["input_tokens"], "output_tokens": usage["output_tokens"], "cost_usd": round(usage["cost_usd"], 6), **helpers(others),
               "blocking_this_week": sum(v["this"] for v in findings.values()), "escapes_all": sum(v["all"] for v in escapes.values()),
-              "tool_results": stats["results"], "tool_failed": stats["failed"], "last_week_from": "snapshot" if snap else "logs", **process_record}
-    with open(os.path.join(a.state_dir, "runs.jsonl"), "a") as fh:
-        fh.write(json.dumps(record) + "\n")
+              "tool_results": stats["results"], "tool_failed": stats["failed"], "last_week_from": "snapshot" if snap else "logs", **process_record, **failures_record}
+    log_run(a, record)
     result["record"] = record
     return result
 
@@ -575,7 +613,7 @@ def run(a, model_fn=None, now=None):
 def parser():
     state = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
     traces = os.environ.get("AGENT_TRACES_DIR") or os.path.expanduser("~/.local/share/agent-traces")
-    p = argparse.ArgumentParser(description="Publish the weekly repeated-mistakes page (README.md).")
+    p = argparse.ArgumentParser(description="Bring the page of repeated failures up to date (README.md).")
     p.add_argument("--review-dir", default=os.path.join(traces, "emitted", "review"))
     p.add_argument("--sessions-dir", default=os.path.expanduser("~/.claude/projects"))
     p.add_argument("--logs-root", default=state, help="the folder that holds coordinator/, agent-harness/, agent-ops/ and public-text-check/")
@@ -602,6 +640,11 @@ def main(argv=None):
           % (rec["classified"], rec["calls"], rec["input_tokens"], rec["output_tokens"], rec["cost_usd"]))
     if r.get("url"):
         print("%s page %s version %s -> %s" % ("created" if r["created"] else "updated", r["page_id"], r["version_before"], r["version_after"]))
+        failures = rec.get("failures") or {}
+        for line in failures.get("todo") or []:
+            print("todo: " + line)                # stewards.ts tells the Coordinator, when `state` is another than in its last message
+        if failures.get("state"):
+            print("state: " + json.dumps(failures["state"]))
         print(r["url"])
     else:
         print("page written to " + r["page_html"])

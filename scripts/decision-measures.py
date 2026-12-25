@@ -19,7 +19,7 @@ M9  cards whose message T3 did not confirm in the Coordinator's thread: `opened`
 M4  Coordinator messages in Main per day: text starts `Coordinator:` or `Coordinator,` (exact case) and not `Coordinator: URGENT:`.
 M5  urgent messages per day: text starts `URGENT:` or `Coordinator: URGENT:` (exact case; Michael's own lowercase chat is not counted). Above 3 a day: tighten the urgent rule. M4 and M5 never count a message twice.
 M4 and M5 come from T3's own database (the CLI has no timestamps). If T3 changes that table, this prints "schema changed" and exits 1.
-A restart in the middle of a step writes that step's row again, so `opened`, `answered` and `timeout` count once per run, and a failure once per run and thread (its last row).
+A restart in the middle of a step writes that step's row again, so `opened`, `answered`, `withdrawn` and `timeout` count once per run, and a failure once per run and thread (its last row).
 Every run appends one JSON line to $XDG_STATE_HOME/decision-measures/log.jsonl (default ~/.local/state): the UTC time, `outcome` (ok, change-course, or failed when T3's database cannot be read), since, the counts of answered, M7 and M8, and duration_ms.
 """
 from __future__ import annotations
@@ -136,6 +136,7 @@ def answer_measures(rows: list[dict], first: int) -> dict:
     return {
         "opened": len(once_per_run(rows, "opened")),
         "answered": len(answered),
+        "withdrawn": len(once_per_run(rows, "withdrawn")),
         "timeouts": len(once_per_run(rows, "timeout")),
         "m1_wait_ms_median": int(statistics.median(waits)) if waits else None,
         "m1_wait_ms_per_key": {str(r.get("key")): r.get("waitMs") for r in answered},

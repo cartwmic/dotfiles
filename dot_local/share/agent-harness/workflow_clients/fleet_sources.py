@@ -26,14 +26,16 @@ IDLE_FOLD = timedelta(hours=24)
 ROUTINE_OUTCOMES = frozenset({
     # Nothing found, or nothing to do this time.
     "ok", "healthy", "quiet", "proof", "precheck-quiet",
-    "skipped", "skipped-concurrent", "skipped-disabled", "skipped-interval", "skipped-transient", "skipped-weekday",
+    "skipped-concurrent", "skipped-disabled", "skipped-interval", "skipped-transient", "skipped-weekday",
     # Found, and followed by a row of its own, an open card or a message to the Coordinator.
-    "candidates", "info-logged", "judged", "seen", "told", "suppressed", "carded",
+    "candidates", "info-logged", "seen", "told", "reminded", "told-coordinator", "suppressed", "carded",
     "ask-notified", "ask-answered", "ask-timeout", "open-carded", "warned",
     # Over, delivered or saved.
-    "cleared", "left", "open-cleared", "sent", "delivered", "run-end-notified", "relay-confirmed", "thread-saved",
+    "cleared", "open-cleared", "sent", "delivered", "run-end-notified", "relay-confirmed", "thread-saved",
+    # Which model a run took and what it cost: for whoever looks it up.
+    "model-chosen", "run-cost",
     # The watchdog wrote these until 24 December 2026, one for nearly every message. They stay here until those rows are older than a check-in looks back.
-    "confirmed", "superseded",
+    "confirmed", "superseded", "judged", "left", "skipped",
     # A lookup failed and the step went on without it: the gate is still tracked.
     "owner-lookup-error",
     # Somebody switched the allowance warning off.

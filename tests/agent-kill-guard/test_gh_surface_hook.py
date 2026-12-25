@@ -208,18 +208,12 @@ class LogAndFixText(unittest.TestCase):
                 self.assertIn(route, written[0]["matched"])
                 self.assertNotIn("gh pr merge", json.dumps(written[0]))
 
-    def test_the_comment_cases_refuse_on_a_public_repository_and_pass_on_a_private_one(self):
+    def test_the_personal_hook_leaves_comments_to_the_gh_wrapper(self):
         command = "gh pr comment 5 --body hi"
-        try:
-            self.hook.set_visibility("public")
-            done = self.hook.run(command, real=True)
-            self.assertEqual(done.returncode, 2, done.stderr)
-            self.assertIn("public-text-check --repo", done.stderr)
-            self.hook.set_visibility("private")
+        for vis in ("public", "private"):
+            self.hook.set_visibility(vis)
             done = self.hook.run(command, real=True)
             self.assertEqual(done.returncode, 0, done.stderr)
-        finally:
-            self.hook.set_visibility("private")
 
     def test_an_unknown_flag_shows_its_one_fix_and_never_its_value(self):
         done = self.hook.run("gh api user --newflag=SECRETVALUE")

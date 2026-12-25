@@ -1,5 +1,6 @@
 """The watchdog tells the Coordinator what it finds and never asks. Every test here runs the whole workflow, as T3 does every ten minutes."""
 import json
+import os
 import re
 import subprocess
 import time
@@ -19,7 +20,7 @@ const binHome = path.join(home, '.local/bin');
 fs.mkdirSync(binHome, {recursive:true});
 // The one program through which the watchdog can reach a model.
 const modelCalls = path.join(tmpRoot, 'model-calls');
-for (const name of ['WATCHDOG_TRIAGE_BIN', 'WATCHDOG_QUIET_BIN', 'WATCHDOG_AGENT_CHECK_BIN']) delete process.env[name];
+for (const name of ['WATCHDOG_TRIAGE_BIN', 'WATCHDOG_AGENT_CHECK_BIN']) delete process.env[name];
 fs.writeFileSync(path.join(binHome, 'agent-check'), `#!/bin/sh\necho "$@" >> '${modelCalls}'\ncat > /dev/null\n`, {mode:0o755});
 const main = (text) => fs.writeFileSync(path.join(binHome, 'ci-main-status'), `#!/bin/sh\necho '${text}'\n`, {mode:0o755});
 // Only the named schedules and the watchdog are approved, each at the time given for it, so no other schedule is missed, whatever the time of day.
@@ -300,6 +301,69 @@ same([
 """)
 
 
+PAGE = r"""
+const PAGE_JOB = 'steward-retro-mistakes-report';
+const DAY = 24 * HOUR;
+approve({[PAGE_JOB]: '00:00'});
+writeJsonl(wfLog, [{utc: iso(9 * DAY), workflow: PAGE_JOB, action: 'scheduled-run', outcome: 'precheck-quiet'}]); // it did not start for days: that is the same gap and no second line
+const record = path.join(tmpState, 'mistakes-report', 'runs.jsonl');
+const pages = (...rows) => { fs.mkdirSync(path.dirname(record), {recursive: true}); writeJsonl(record, rows); };
+const page = (days, more = {}) => ({at: iso(days * DAY), published: true, ...more});
+const day = (days) => iso(days * DAY).slice(0, 10);
+const notice = (end) => ['told', [`Watchdog: the page of repeated failures (${PAGE_JOB}) ${end}`, needs(STUCK_NEEDS)].join('\n')];
+const gap = (days) => `has not come for more than 2 days: the last one came on ${day(days)}; its rows in ~/.local/state/agent-ops/workflows.jsonl say why`;
+"""
+
+
+class RepeatedFailuresPage(unittest.TestCase):
+    def test_a_page_missing_for_three_days_is_told_once_and_again_after_a_page_came(self):
+        scenario("tells-page-gap", PAGE + r"""
+pages(page(5), page(3), page(1, {published: false}));
+same(await look(), notice(gap(3)), 'three days, and a try-out is no page');
+same([scans().at(-1).mistakesPageStale, scans().at(-1).candidateCount], [1, 1], 'the row of the look');
+same(await look(), ['healthy'], 'the same gap');
+pages(page(3), page(2.1));
+same(await look(), ['healthy'], 'a page came, also when somebody made it by hand');
+same(saved().mistakesPage, '', 'the memory is cleared');
+pages(page(2.3));
+same(await look(), notice(gap(2.3)), 'the next gap');
+pages(page(2.3), page(2.2));
+same(await look(), notice(gap(2.2)), 'a newer page that no look saw while it was fresh: a new gap');
+""")
+
+    def test_only_the_host_of_the_job_is_told_also_while_it_is_switched_off(self):
+        scenario("tells-page-host", PAGE + r"""
+same(await look(), ['healthy'], 'no page yet');
+const first = saved();
+fs.writeFileSync(stateFile, JSON.stringify({...first, mistakesFirst: iso(9 * DAY)}));
+same(await look(), notice(`has not come for more than 2 days: none came from this computer since ${day(9)}; its rows in ~/.local/state/agent-ops/workflows.jsonl say why`), 'nine days without a first page');
+same(await look(), ['healthy'], 'told once');
+pages(page(9));
+process.env.STEWARD_HOSTNAME = 'agent-host';
+same(await look(), ['healthy'], 'another host');
+const file = path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml');
+const on = fs.readFileSync(file, 'utf8');
+const off = on.replace(new RegExp(`(  ${PAGE_JOB}:\\n[\\s\\S]*?enabled: )true`), '$1false');
+if (off === on) fail('the schedule is still on');
+fs.writeFileSync(file, off);
+same(await look(), ['healthy'], 'switched off on another host');
+process.env.STEWARD_HOSTNAME = 'omarchy';
+same(await look(), notice(`${gap(9).split(";")[0]}, and its schedule is switched off`), 'switched off');
+fs.writeFileSync(file, on);
+same(await look(), ['healthy'], 'the same gap, switched on');
+""")
+
+    @unittest.skipIf(os.geteuid() == 0, "root can read every file")
+    def test_a_record_that_cannot_be_read_is_not_a_missing_page(self):
+        scenario("tells-page-unreadable", PAGE + r"""
+pages(page(9));
+fs.chmodSync(record, 0);
+const [outcome, text] = await look();
+fs.chmodSync(record, 0o600);
+same([outcome, text.includes('cannot read the record of the page of repeated failures'), text.includes('has not come')], ['told', true, false], 'the fault that is told');
+""")
+
+
 class Upgrade(unittest.TestCase):
     def test_an_old_state_file_loads_and_its_old_fields_drop_out(self):
         scenario("tells-old-state", r"""
@@ -343,14 +407,14 @@ class Measure(unittest.TestCase):
 
         delivery = {"action": "watchdog-delivery"}
         unsent = [
-            *(row("watchdog-hourly", "not-sent", kind=kind, **delivery) for kind in ("stuck-work", "quiet", "open-items", "allowance")),
-            row("watchdog-hourly", "notice-unsent", action="scheduled-run"), row("watchdog-hourly", "send-error", action="watchdog-quiet"),
+            *(row("watchdog-hourly", "not-sent", kind=kind, **delivery) for kind in ("stuck-work", "no-alarm", "open-items", "allowance")),
+            row("watchdog-hourly", "notice-unsent", action="scheduled-run"),
             row("watchdog-hourly", "delivery-error", stage="open-items", action="open-told"),
             row("steward-a", "notify-failed", "lost"), row("steward-obligations", "deliver-failed", "undelivered"), row("link-renew-daily", "notify-failed", "links"),
             row("steward-a", "flagged", "stopped"), row("steward-a", "flagged"), row("steward-a", "relay-queued-timeout", "open"),
         ]
         others = [
-            row("watchdog-hourly", "sent", kind="quiet", **delivery), row("watchdog-hourly", "told", action="scheduled-run"),
+            row("watchdog-hourly", "sent", kind="no-alarm", **delivery), row("watchdog-hourly", "told", action="scheduled-run"),
             row("steward-a", "flagged", "sent"), row("steward-a", "run-end-notified", "sent"), row("steward-obligations", "flagged", "delivered"), row("steward-obligations", "delivered", "delivered"),
             row("steward-a", "relay-queued-timeout", "late"), row("steward-a", "run-end-notified", "late"), row("steward-a", "healthy", "quiet"),
             row("steward-a", "flagged", "old", days=8), row("land", "notify-failed", "land"), row("land", "run-end-notified"), {"outcome": "x"},

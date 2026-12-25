@@ -59,7 +59,7 @@ function entryScalar(entry: string[], key: string): string {
 const APPROVED_AT = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/;
 
 // Whether schedule `name` is approved to run on host `hostname`: `enabled: true`, the host is on `hosts:` when the entry has one (case ignored), and the entry names who approved it and when.
-// Checked in this order: not-found, disabled, host-mismatch, approval-incomplete. Only `ok` runs.
+// Checked in this order: not-found, host-mismatch, disabled, approval-incomplete. Only `ok` runs, and `disabled` says that it is this host's and switched off.
 export function scheduleApproval(raw: string, name: string, hostname?: string): ScheduleApproval {
   const entry: string[] = [];
   let inTarget = false;
@@ -76,9 +76,9 @@ export function scheduleApproval(raw: string, name: string, hostname?: string): 
     if (inTarget) entry.push(line);
   }
   if (!found) return { ok: false, reason: "not-found" };
-  if (!entry.some((l) => /^\s+enabled:\s*true\s*(?:#.*)?$/.test(l))) return { ok: false, reason: "disabled" };
   const hosts = scheduleHosts(entry);
   if (!(hosts === null || (hostname !== undefined && hosts.includes(hostname.trim().toLowerCase())))) return { ok: false, reason: "host-mismatch" };
+  if (!entry.some((l) => /^\s+enabled:\s*true\s*(?:#.*)?$/.test(l))) return { ok: false, reason: "disabled" };
   if (entryScalar(entry, "approved_by") === "" || !APPROVED_AT.test(entryScalar(entry, "approved_at"))) return { ok: false, reason: "approval-incomplete" };
   return { ok: true, reason: "ok" };
 }

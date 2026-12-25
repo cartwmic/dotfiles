@@ -27,6 +27,8 @@
 .pi/agent/extensions/browse-only/*.test.*
 .pi/agent/extensions/shartifact-vouch/*.test.*
 .pi/agent/extensions/t3-text-gate/*.test.*
+.pi/agent/extensions/role-reminder/*.test.*
+.pi/agent/extensions/inspect-prompt/profile.test.ts
 .local/share/passage-review/__pycache__
 .local/share/passage-review/__pycache__/**
 # Python bytecode caches that tests and the CLIs leave inside the source packages: never deployed, never prompted on at apply.
@@ -219,20 +221,27 @@ bin/**
 .local/bin/decision-open
 # open-items: the open decision cards and gates as data, for fleet-view and other commands (personal only). main-inbox: the on-demand skill for Main's check-in and answers (personal only; test_t3_hub.py).
 .local/bin/open-items
+# phone-notice: ntfy phone notice when owner questions wait in Main (personal only; reads open-items).
+.local/bin/phone-notice
 # gate-park: the one command for a recommendation on an open gate (personal only; it reads open-items).
 .local/bin/gate-park
 # cluster-builder: hands a task to a helper in a throwaway container on the cluster (personal only: the work computer has no such cluster; docs/cluster-builder.md).
 .local/bin/cluster-builder
+# agent-cases: tries an agent's instructions on situations it once got wrong (personal only, like the T3 workflows and seat models it uses; docs/agent-cases.md).
+.local/bin/agent-cases
+.local/share/agent-harness/agent_cases
+.local/share/agent-harness/agent_cases/**
+.config/agent-harness/agent-cases.json
 # decision-close: withdraws the open decision cards about one item (gate-mover run B, B5; personal only, like decision-open).
 .local/bin/decision-close
-# plan-record: checks the record that comes with a plan sent for approval (personal only; decision-open runs it).
-.local/bin/plan-record
 .local/share/agent-harness/canonical/skills/main-inbox
 .local/share/agent-harness/canonical/skills/main-inbox/**
 .pi/agent/extensions/agent-check
 .pi/agent/extensions/agent-check/**
 .pi/agent/extensions/shartifact-vouch
 .pi/agent/extensions/shartifact-vouch/**
+.pi/agent/extensions/role-reminder
+.pi/agent/extensions/role-reminder/**
 .local/user_scripts/codex_trust_stop_hook.py
 .t3/workflows
 .t3/workflows/**
@@ -276,7 +285,7 @@ Library/LaunchAgents/local.agent-events.plist
 {{- $mistakes := includeTemplate "mistakes_report_config" . | fromJson }}
 {{- if or (ne .chezmoi.os "linux") (not $mistakes.enabled) }}
 # Repeated-mistakes report (mistakes-report): Linux with chezmoi data mistakesReport.enabled, default true on personal only. Nothing is read on the work Mac.
-# The coordinator's Retro lead keeper runs the command weekly (schedule mistakes-weekly); there is no timer. A bad mistakesReport value fails this render.
+# The T3 workflow steward-retro-mistakes-report runs the command every day; there is no timer. A bad mistakesReport value fails this render.
 .local/bin/mistakes-report
 .local/share/mistakes-report
 .local/share/mistakes-report/**
@@ -468,15 +477,6 @@ Personal Linux is the only place the timer can run, so `true` anywhere else fail
 {{-   end }}
 {{- end }}
 
-{{- if ne (includeTemplate "mac_backup_config" .) "true" }}
-# NAS backup (docs/mac-backup.md): the scripts, the config templates, the four systemd user units and the load script. Opt-in: chezmoi data macBackup.enabled, default false, and
-# `true` only works on the personal profile on Linux outside container mode. Disabled (every other profile, container mode, and personal without the key): none of it is managed.
-.local/share/mac-backup
-.local/share/mac-backup/**
-.config/systemd/user/mac-backup*
-95_mac_backup_systemd.sh
-{{- end }}
-
 {{- if or (ne .profile "axon-work-computer") (ne .chezmoi.os "darwin") }}
 # The work coordinator's unit (Matrix; cartwmic/coordinator docs/work-instance.md): work macOS only. An inert copy: only the reconcile script puts a unit in ~/Library/LaunchAgents, and only for an opted-in instance.
 .local/share/instances/launchd/local.coordinatord.work.plist
@@ -610,6 +610,15 @@ Library/LaunchAgents/local.session-keepalive.plist
 {{- if eq .profile "personal" }}
 # The Loop Engine importer stays on the work computer only, with the programs it is for (docs/profiles.md). Run script 64 removes a copy an earlier apply left.
 .local/user_scripts/import_release_skills.py
+# Pi terminal extras retired on personal machines (status bars, token counters, stamps, goals, passage review, prompt inspection); the work computer stays unchanged. Run script 98 removes copies an earlier apply left.
+.pi/agent/pi-sub-bar-settings.json
+.pi/agent/pi-stamp.json
+.pi/agent/extensions/goal
+.pi/agent/extensions/goal/**
+.pi/agent/extensions/inspect-prompt
+.pi/agent/extensions/inspect-prompt/**
+.pi/agent/extensions/passage-review
+.pi/agent/extensions/passage-review/**
 {{- end }}
 
 {{- if ne .profile "personal" }}
@@ -628,8 +637,8 @@ Library/LaunchAgents/local.session-keepalive.plist
 .pi/agent/extensions/claude-compat-guard/**
 # Codex Fast is configured only in personal Pi settings.
 .pi/agent/extensions/pi-codex-fast.json
-# Session titles use the personal Codex login; the auto-session-name package is personal only.
-.pi/agent/extensions/auto-session-name.json
+# One-time removal of retired personal Pi terminal extras and their settings.json package entries; work keeps them.
+98_retire_personal_pi_extras.sh
 # The kgate binary lands on both desktop profiles. This host file points at the personal homelab Kubernetes cluster, which the work Mac has no business reaching.
 .config/kgate/host
 # /Volumes/Workshop exists only on the personal Mac; the script turns Spotlight off for it.
