@@ -12,7 +12,6 @@ import subprocess
 import sys
 import tempfile
 import unittest
-import unittest.mock
 from pathlib import Path
 
 sys.path.insert(0, str(support.SCRIPTS))
@@ -475,11 +474,13 @@ class T(unittest.TestCase):
 
     def test_the_day_changes_at_midnight_on_this_computer_and_not_in_utc(self):
         w, hour = self.w, 1 / 24
-        with unittest.mock.patch.dict(os.environ, {"TZ": "America/Los_Angeles"}):
-            w.msg(iso(N0 + datetime.timedelta(hours=22)))
-            self.assertEqual([r["reason"] for r in w.cycle(23 * hour, new=[("x", None)], chat=False)[2]], ["new"])   # 15:00 on 3 January
-            self.assertFalse(w.inputs(25 * hour)["wake"], "17:00 of the same day, already the next day in UTC")
-            self.assertEqual([r["reason"] for r in w.cycle(33 * hour, chat=False)[2]], ["standing"])   # 01:00 on 4 January
+        before = os.environ.get("TZ")
+        self.addCleanup(lambda: os.environ.pop("TZ") if before is None else os.environ.update(TZ=before))
+        os.environ["TZ"] = "America/Los_Angeles"
+        w.msg(iso(N0 + datetime.timedelta(hours=22)))
+        self.assertEqual([r["reason"] for r in w.cycle(23 * hour, new=[("x", None)], chat=False)[2]], ["new"])   # 15:00 on 3 January
+        self.assertFalse(w.inputs(25 * hour)["wake"], "17:00 of the same day, already the next day in UTC")
+        self.assertEqual([r["reason"] for r in w.cycle(33 * hour, chat=False)[2]], ["standing"])   # 01:00 on 4 January
 
     def test_every_source_spelling_maps_to_its_thread_and_an_unknown_one_is_unmapped(self):
         w = self.w
