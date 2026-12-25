@@ -26,6 +26,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 CLANG_RE = re.compile(r"clang version (\d+)")
+ENTRY_RE = re.compile(r"^\s*entry\s*:", re.M)
 
 
 def state_dir() -> Path:
@@ -87,6 +88,12 @@ def find_packages(root: Path) -> list[Path]:
         d for d in blood_root.iterdir()
         if d.is_dir() and not d.name.startswith(".") and (d / "package.blood").is_file()
     )
+
+
+def has_entry(pkg: Path) -> bool:
+    text = (pkg / "package.blood").read_text(encoding="utf-8")
+    stripped = "\n".join(line.split("//", 1)[0] for line in text.splitlines())
+    return bool(ENTRY_RE.search(stripped))
 
 
 def sha256_file(path: Path) -> str:
@@ -156,7 +163,7 @@ def cmd_apply(source_dir: Path, install_tool: bool) -> int:
             log_jsonl("install.jsonl", "blood_apply", "failed", start_ms, error="ci-install-tool blood failed")
             return inst.returncode
 
-    pkgs = find_packages(source_dir)
+    pkgs = [p for p in find_packages(source_dir) if has_entry(p)]
     present_names = {p.name for p in pkgs}
 
     blood_bin = os.environ.get("BLOOD_BIN") or ""
@@ -295,19 +302,20 @@ def cmd_check() -> int:
                     msg = f"blood {verb} failed in {rel}"
                     log_jsonl("check.jsonl", "blood_check", "failed", start_ms, blood_version=ver, packages=checked, error=msg)
                     return 1
-            out_exe = scratch_dir / f"bin-{idx}"
-            if subprocess.run([blood_bin, "--db", str(db), "build", "--release", "-o", str(out_exe)], cwd=pkg).returncode != 0:
-                msg = f"blood build failed in {rel}"
-                log_jsonl("check.jsonl", "blood_check", "failed", start_ms, blood_version=ver, packages=checked, error=msg)
-                return 1
-            if pkg == smoke_dir:
-                run = subprocess.run([str(out_exe)], capture_output=True, text=True, timeout=30)
-                if run.returncode != 0 or run.stdout.strip() != "blood-smoke ok":
-                    msg = f"smoke binary failed (exit {run.returncode}, stdout {run.stdout.strip()!r})"
-                    print(f"[blood] ERROR: {msg}", file=sys.stderr)
+            if has_entry(pkg):
+                out_exe = scratch_dir / f"bin-{idx}"
+                if subprocess.run([blood_bin, "--db", str(db), "build", "--release", "-o", str(out_exe)], cwd=pkg).returncode != 0:
+                    msg = f"blood build failed in {rel}"
                     log_jsonl("check.jsonl", "blood_check", "failed", start_ms, blood_version=ver, packages=checked, error=msg)
                     return 1
-                print(f"[blood] smoke binary verified: {run.stdout.strip()}")
+                if pkg == smoke_dir:
+                    run = subprocess.run([str(out_exe)], capture_output=True, text=True, timeout=30)
+                    if run.returncode != 0 or run.stdout.strip() != "blood-smoke ok":
+                        msg = f"smoke binary failed (exit {run.returncode}, stdout {run.stdout.strip()!r})"
+                        print(f"[blood] ERROR: {msg}", file=sys.stderr)
+                        log_jsonl("check.jsonl", "blood_check", "failed", start_ms, blood_version=ver, packages=checked, error=msg)
+                        return 1
+                    print(f"[blood] smoke binary verified: {run.stdout.strip()}")
             checked.append(rel)
 
     log_jsonl("check.jsonl", "blood_check", "ok", start_ms, blood_version=ver, packages=checked)

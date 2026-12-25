@@ -1,0 +1,479 @@
+/// Markdown and sorted-key JSON output rendering for design-matrix.
+namespace dmat
+
+priv fn escape_cell(text: str) -> str {
+    if !text.contains("|") { return text.clone() }
+    let v = std.bytes.of_str(text)
+    let b = v.view_of()
+    let out = std.bytes.Bytes.with_capacity(b.len() + 8u64)
+    for i in 0u64..b.len() {
+        if b[i] == 124u8 { out.push_str("\\|") } else { out.push_byte(b[i]) }
+    }
+    try { out.to_str()? } catch { _ => text.clone() }
+}
+
+priv fn join_v(items: [str], sep: str) -> str {
+    if items.is_empty() { return "" }
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0u64..items.len() {
+        if i > 0u64 { out.push_str(sep) }
+        out.push_str(items[i])
+    }
+    try { out.to_str()? } catch { _ => "" }
+}
+
+priv fn describe(cls: str, order: [str], blocks: [Vec<str>]) -> str {
+    if cls == "uncoupled" {
+        return "uncoupled. Every FR has its own DP and no off-diagonal X; the DPs can be set in any order."
+    }
+    if cls == "decoupled" {
+        return "decoupled. DP order (set earlier ones first): ${join_v(order, " -> ")}."
+    }
+    let blk_strs: Vec<str> = []
+    for b in blocks {
+        blk_strs.push("{${join_v(b.view_of(), ", ")}}")
+    }
+    "coupled. Coupled blocks (strongly connected): ${join_v(blk_strs.view_of(), "; ")}. Order of the DPs, with each block kept together: ${join_v(order, " -> ")}."
+}
+
+pub fn render_markdown(res: Analysis, label: str, changes: Option<Changes>) -> str {
+    let lines: Vec<str> = ["#### ${label}", ""]
+    let in_matrix: Vec<str> = []
+    for d in res.order.view_of() {
+        if res.pair.lookup(d).is_some() { in_matrix.push(d.clone()) }
+    }
+    if res.cls == "not classified" {
+        let th = match res.theorem { .Some(t) => t.clone(), .None => "" }
+        lines.push("Classification: not classified as a whole. ${th}")
+        match res.paired_class {
+            .Some(pc) => {
+                let paired_frs: Vec<str> = []
+                for k in res.pair.keys_view() {
+                    let .Some(fv) = res.pair.lookup(k) else { continue }
+                    paired_frs.push(fv.clone())
+                }
+                sort_strs_natural(mut paired_frs)
+                lines.push("The ${res.pair.len()} FR(s) that have a DP of their own (${join_v(paired_frs.view_of(), ", ")}) are ${describe(pc, in_matrix.view_of(), res.blocks.view_of())}")
+            }
+            .None => lines.push("No FR has a DP of its own, so no part is classified.")
+        }
+        lines.push("")
+    } else {
+        lines.push("Classification: ${describe(res.cls, in_matrix.view_of(), res.blocks.view_of())}")
+        lines.push("")
+    }
+
+    let rows: Vec<str> = []
+    let cols: Vec<str> = []
+    if res.pair.len() > 0u64 {
+        for d in in_matrix.view_of() {
+            let .Some(fr) = res.pair.lookup(d) else { continue }
+            rows.push(fr.clone())
+            cols.push(d.clone())
+        }
+    } else {
+        for f in res.frs.view_of() { rows.push(f.id.clone()) }
+        for d in res.order.view_of() { cols.push(d.clone()) }
+    }
+
+    let own = Map.new<str, str>()
+    for f in res.frs.view_of() { own.insert(f.id.clone(), f.dp.clone()) }
+    let xset = Set.new<str>()
+    for c in res.xs.view_of() { let _ = xset.insert("${c.fr}\t${c.dp}") }
+
+    lines.push("| | ${join_v(cols.view_of(), " | ")} |")
+    let sep = std.bytes.Bytes.with_capacity(cols.len() * 4u64 + 6u64)
+    sep.push_str("|---|")
+    for _ in 0u64..cols.len() { sep.push_str("---|") }
+    lines.push(try { sep.to_str()? } catch { _ => "|---|" })
+    for fr in rows.view_of() {
+        let marks: Vec<str> = []
+        let my_dp = own.lookup(fr) ?? ""
+        for dp in cols.view_of() {
+            if my_dp == dp || xset.contains("${fr}\t${dp}") { marks.push("X") } else { marks.push("0") }
+        }
+        lines.push("| **${fr}** | ${join_v(marks.view_of(), " | ")} |")
+    }
+    lines.push("")
+
+    lines.push("| FR | text | DP | text | parts |")
+    lines.push("|---|---|---|---|---|")
+    let fr_by_id = Map.new<str, u64>()
+    for i in 0u64..res.frs.len() { fr_by_id.insert(res.frs[i].id.clone(), i) }
+    let dp_by_id = Map.new<str, u64>()
+    for i in 0u64..res.dps.len() { dp_by_id.insert(res.dps[i].id.clone(), i) }
+
+    let row_set = Set.new<str>()
+    let ordered_frs: Vec<str> = []
+    for r in rows.view_of() {
+        ordered_frs.push(r.clone())
+        let _ = row_set.insert(r.clone())
+    }
+    for f in res.frs.view_of() {
+        if !row_set.contains(f.id) { ordered_frs.push(f.id.clone()) }
+    }
+    for fr_id in ordered_frs.view_of() {
+        let .Some(fi) = fr_by_id.lookup(fr_id) else { continue }
+        let f = res.frs[fi]
+        let dp_label = if f.dp.is_empty() { "(none)" } else { f.dp.clone() }
+        let dp_text = ""
+        let dp_parts = ""
+        match dp_by_id.lookup(f.dp) {
+            .Some(di) => {
+                dp_text = escape_cell(res.dps[di].text)
+                dp_parts = escape_cell(join_v(res.dps[di].parts.view_of(), "; "))
+            }
+            .None => {}
+        }
+        lines.push("| ${f.id} | ${escape_cell(f.text)} | ${dp_label} | ${dp_text} | ${dp_parts} |")
+    }
+    for rem_dp in res.removal_candidates.view_of() {
+        let .Some(di) = dp_by_id.lookup(rem_dp) else { continue }
+        let d = res.dps[di]
+        lines.push("| (none) | | ${d.id} | ${escape_cell(d.text)} | ${escape_cell(join_v(d.parts.view_of(), "; "))} |")
+    }
+    lines.push("")
+
+    if !res.xs.is_empty() {
+        lines.push("Off-diagonal X (this skill's rule: changing the DP to tune its own FR forces a change to keep the FR met):")
+        lines.push("")
+        lines.push("| FR | DP | reason | evidence |")
+        lines.push("|---|---|---|---|")
+        for c in res.xs.view_of() {
+            lines.push("| ${c.fr} | ${c.dp} | ${escape_cell(c.reason)} | ${escape_cell(join_v(c.evidence.view_of(), "; "))} |")
+        }
+        lines.push("")
+    }
+
+    let notes: Vec<str> = []
+    if !res.unmet_frs.is_empty() {
+        notes.push("FRs with no DP: ${join_v(res.unmet_frs.view_of(), ", ")}.")
+    }
+    for dp in res.removal_candidates.view_of() {
+        let into: Vec<str> = []
+        for c in res.xs.view_of() {
+            if c.dp == dp { into.push(c.fr.clone()) }
+        }
+        sort_strs_natural(mut into)
+        if into.is_empty() {
+            notes.push("DP ${dp} serves no FR (removal candidate).")
+        } else {
+            notes.push("DP ${dp} serves no FR (removal candidate); it still affects ${join_v(into.view_of(), ", ")}, so keep those FRs met if it goes.")
+        }
+    }
+    for d in res.dps.view_of() {
+        let .Some(v) = res.dps_serving_several_frs.get_view(d.id) else { continue }
+        notes.push("DP ${d.id} delivers several FRs (${join_v(v.view_of(), ", ")}): coupled or integrated; check the X cells.")
+    }
+    let part_keys: Vec<str> = []
+    for pk in res.parts_in_several_dps.keys_view() { part_keys.push(pk.clone()) }
+    part_keys.sort()
+    for pk in part_keys.view_of() {
+        let .Some(v) = res.parts_in_several_dps.get_view(pk) else { continue }
+        notes.push("Part ${pk} sits in several DPs (${join_v(v.view_of(), ", ")}): that is not coupling by itself, but each pair needs an X or a reason.")
+    }
+    for c in res.shared_reasons.view_of() {
+        notes.push("Shared part, no coupling (${c.dp1}, ${c.dp2}): ${c.reason}")
+    }
+    if res.cls == "not classified" && !res.x_outside_matrix.is_empty() {
+        let pairs: Vec<str> = []
+        for c in res.x_outside_matrix.view_of() { pairs.push("(${c.fr}, ${c.dp})") }
+        notes.push("X cells left out of the matrix above (their FR or DP is not paired): ${join_v(pairs.view_of(), ", ")}.")
+    }
+    for c in res.x_cochange_only.view_of() {
+        notes.push("X (${c.fr}, ${c.dp}) cites only co-change, which is correlation: its reason has to stand on its own.")
+    }
+    for w in res.warnings.view_of() {
+        notes.push("Warning: ${w}.")
+    }
+    if !notes.is_empty() {
+        for n in notes.view_of() { lines.push("- ${n}") }
+        lines.push("")
+    }
+
+    if !res.fix_owed.is_empty() {
+        lines.push("Fix owed (each needs a fix, or a reason the owner accepted, in DESIGN.md):")
+        lines.push("")
+        for o in res.fix_owed.view_of() { lines.push("- ${o}") }
+        lines.push("")
+    }
+
+    match changes {
+        .Some(ch) => {
+            lines.push("Changes from the as-found matrix:")
+            lines.push("")
+            for c in ch.removed.view_of() {
+                lines.push("- removed X (${c.fr}, ${c.dp}) by ${c.by}: ${c.reason}")
+            }
+            for c in ch.added.view_of() {
+                lines.push("- added X (${c.fr}, ${c.dp}): ${c.reason} [${join_v(c.evidence.view_of(), "; ")}]")
+            }
+            if ch.removed.is_empty() && ch.added.is_empty() {
+                lines.push("- none")
+            }
+            lines.push("")
+        }
+        .None => {}
+    }
+
+    // Python: '\n'.join(out).rstrip() + '\n'
+    let joined = join_v(lines.view_of(), "\n")
+    let jv = std.bytes.of_str(joined)
+    let jb = jv.view_of()
+    let end = jb.len()
+    while end > 0u64 && (jb[end - 1u64] == 10u8 || jb[end - 1u64] == 13u8 || jb[end - 1u64] == 32u8 || jb[end - 1u64] == 9u8) {
+        end = end - 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(end + 1u64)
+    out.push_bytes(jb[0u64..end])
+    out.push_byte(10u8)
+    try { out.to_str()? } catch { _ => "\n" }
+}
+
+priv fn push_str_vec_map(mut out: std.bytes.Bytes, m: Map<str, Vec<str>>, depth: u64) {
+    if m.len() == 0u64 { out.push_str("{}"); return }
+    let keys: Vec<str> = []
+    for k in m.keys_view() { keys.push(k.clone()) }
+    keys.sort()
+    out.push_str("{\n")
+    for i in 0u64..keys.len() {
+        common.push_indent(mut out, depth + 1u64)
+        common.push_json_str(mut out, keys[i])
+        out.push_str(": ")
+        let .Some(v) = m.get_view(keys[i]) else { out.push_str("[]"); continue }
+        common.push_json_str_list(mut out, v.view_of(), depth + 1u64)
+        if i + 1u64 < keys.len() { out.push_str(",\n") } else { out.push_str("\n") }
+    }
+    common.push_indent(mut out, depth)
+    out.push_str("}")
+}
+
+priv fn push_str_str_map(mut out: std.bytes.Bytes, m: Map<str, str>, depth: u64) {
+    if m.len() == 0u64 { out.push_str("{}"); return }
+    let keys: Vec<str> = []
+    for k in m.keys_view() { keys.push(k.clone()) }
+    keys.sort()
+    out.push_str("{\n")
+    for i in 0u64..keys.len() {
+        common.push_indent(mut out, depth + 1u64)
+        common.push_json_str(mut out, keys[i])
+        out.push_str(": ")
+        common.push_json_str(mut out, m.lookup(keys[i]) ?? "")
+        if i + 1u64 < keys.len() { out.push_str(",\n") } else { out.push_str("\n") }
+    }
+    common.push_indent(mut out, depth)
+    out.push_str("}")
+}
+
+priv fn push_cell_pairs(mut out: std.bytes.Bytes, items: [CellPair], depth: u64) {
+    if items.is_empty() { out.push_str("[]"); return }
+    out.push_str("[\n")
+    for i in 0u64..items.len() {
+        common.push_indent(mut out, depth + 1u64); out.push_str("{\n")
+        common.push_indent(mut out, depth + 2u64); out.push_str("\"dp\": "); common.push_json_str(mut out, items[i].dp); out.push_str(",\n")
+        common.push_indent(mut out, depth + 2u64); out.push_str("\"fr\": "); common.push_json_str(mut out, items[i].fr); out.push_str("\n")
+        common.push_indent(mut out, depth + 1u64); out.push_str("}")
+        if i + 1u64 < items.len() { out.push_str(",\n") } else { out.push_str("\n") }
+    }
+    common.push_indent(mut out, depth)
+    out.push_str("]")
+}
+
+/// Format the Analysis result as sorted-key 2-space-indented JSON matching Python's `json.dumps(res, indent=2, sort_keys=True) + '\n'`.
+pub fn render_json(res: Analysis, changes: Option<Changes>) -> str {
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    out.push_str("{\n")
+    // 1. blocks
+    out.push_str("  \"blocks\": ")
+    if res.blocks.is_empty() {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0u64..res.blocks.len() {
+            out.push_str("    ")
+            common.push_json_str_list(mut out, res.blocks[i].view_of(), 2u64)
+            if i + 1u64 < res.blocks.len() { out.push_str(",\n") } else { out.push_str("\n") }
+        }
+        out.push_str("  ]")
+    }
+    out.push_str(",\n")
+    // 2. changes (optional, only present when --as-found was given)
+    match changes {
+        .Some(ch) => {
+            out.push_str("  \"changes\": {\n")
+            out.push_str("    \"added\": ")
+            if ch.added.is_empty() {
+                out.push_str("[]")
+            } else {
+                out.push_str("[\n")
+                for i in 0u64..ch.added.len() {
+                    let a = ch.added[i]
+                    out.push_str("      {\n")
+                    out.push_str("        \"dp\": "); common.push_json_str(mut out, a.dp); out.push_str(",\n")
+                    out.push_str("        \"evidence\": "); common.push_json_str_list(mut out, a.evidence.view_of(), 4u64); out.push_str(",\n")
+                    out.push_str("        \"fr\": "); common.push_json_str(mut out, a.fr); out.push_str(",\n")
+                    out.push_str("        \"reason\": "); common.push_json_str(mut out, a.reason); out.push_str("\n")
+                    out.push_str("      }")
+                    if i + 1u64 < ch.added.len() { out.push_str(",\n") } else { out.push_str("\n") }
+                }
+                out.push_str("    ]")
+            }
+            out.push_str(",\n")
+            out.push_str("    \"removed\": ")
+            if ch.removed.is_empty() {
+                out.push_str("[]")
+            } else {
+                out.push_str("[\n")
+                for i in 0u64..ch.removed.len() {
+                    let r = ch.removed[i]
+                    out.push_str("      {\n")
+                    out.push_str("        \"by\": "); common.push_json_str(mut out, r.by); out.push_str(",\n")
+                    out.push_str("        \"dp\": "); common.push_json_str(mut out, r.dp); out.push_str(",\n")
+                    out.push_str("        \"fr\": "); common.push_json_str(mut out, r.fr); out.push_str(",\n")
+                    out.push_str("        \"reason\": "); common.push_json_str(mut out, r.reason); out.push_str("\n")
+                    out.push_str("      }")
+                    if i + 1u64 < ch.removed.len() { out.push_str(",\n") } else { out.push_str("\n") }
+                }
+                out.push_str("    ]")
+            }
+            out.push_str("\n  },\n")
+        }
+        .None => {}
+    }
+    // 3. class
+    out.push_str("  \"class\": "); common.push_json_str(mut out, res.cls); out.push_str(",\n")
+    // 4. dps
+    out.push_str("  \"dps\": ")
+    if res.dps.is_empty() {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0u64..res.dps.len() {
+            let d = res.dps[i]
+            out.push_str("    {\n")
+            out.push_str("      \"id\": "); common.push_json_str(mut out, d.id); out.push_str(",\n")
+            out.push_str("      \"parts\": "); common.push_json_str_list(mut out, d.parts.view_of(), 3u64); out.push_str(",\n")
+            out.push_str("      \"text\": "); common.push_json_str(mut out, d.text); out.push_str("\n")
+            out.push_str("    }")
+            if i + 1u64 < res.dps.len() { out.push_str(",\n") } else { out.push_str("\n") }
+        }
+        out.push_str("  ]")
+    }
+    out.push_str(",\n")
+    // 5. dps_serving_several_frs
+    out.push_str("  \"dps_serving_several_frs\": "); push_str_vec_map(mut out, res.dps_serving_several_frs, 1u64); out.push_str(",\n")
+    // 6. fix_owed
+    out.push_str("  \"fix_owed\": "); common.push_json_str_list(mut out, res.fix_owed.view_of(), 1u64); out.push_str(",\n")
+    // 7. frs
+    out.push_str("  \"frs\": ")
+    if res.frs.is_empty() {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0u64..res.frs.len() {
+            let f = res.frs[i]
+            out.push_str("    {\n")
+            out.push_str("      \"dp\": "); common.push_json_str(mut out, f.dp); out.push_str(",\n")
+            out.push_str("      \"id\": "); common.push_json_str(mut out, f.id); out.push_str(",\n")
+            out.push_str("      \"text\": "); common.push_json_str(mut out, f.text); out.push_str("\n")
+            out.push_str("    }")
+            if i + 1u64 < res.frs.len() { out.push_str(",\n") } else { out.push_str("\n") }
+        }
+        out.push_str("  ]")
+    }
+    out.push_str(",\n")
+    // 8. order
+    out.push_str("  \"order\": "); common.push_json_str_list(mut out, res.order.view_of(), 1u64); out.push_str(",\n")
+    // 9. pair
+    out.push_str("  \"pair\": "); push_str_str_map(mut out, res.pair, 1u64); out.push_str(",\n")
+    // 10. paired_class
+    out.push_str("  \"paired_class\": ")
+    match res.paired_class {
+        .Some(s) => common.push_json_str(mut out, s)
+        .None => out.push_str("null")
+    }
+    out.push_str(",\n")
+    // 11. parts_in_several_dps
+    out.push_str("  \"parts_in_several_dps\": "); push_str_vec_map(mut out, res.parts_in_several_dps, 1u64); out.push_str(",\n")
+    // 12. removal_candidates
+    out.push_str("  \"removal_candidates\": "); common.push_json_str_list(mut out, res.removal_candidates.view_of(), 1u64); out.push_str(",\n")
+    // 13. shared_parts_unexplained
+    out.push_str("  \"shared_parts_unexplained\": ")
+    if res.shared_parts_unexplained.len() == 0u64 {
+        out.push_str("{}")
+    } else {
+        let pks: Vec<str> = []
+        for pk in res.shared_parts_unexplained.keys_view() { pks.push(pk.clone()) }
+        pks.sort()
+        out.push_str("{\n")
+        for i in 0u64..pks.len() {
+            out.push_str("    "); common.push_json_str(mut out, pks[i]); out.push_str(": [\n")
+            let .Some(prs) = res.shared_parts_unexplained.get_view(pks[i]) else { continue }
+            for j in 0u64..prs.len() {
+                out.push_str("      [\n")
+                out.push_str("        "); common.push_json_str(mut out, prs[j].dp1); out.push_str(",\n")
+                out.push_str("        "); common.push_json_str(mut out, prs[j].dp2); out.push_str("\n")
+                out.push_str("      ]")
+                if j + 1u64 < prs.len() { out.push_str(",\n") } else { out.push_str("\n") }
+            }
+            out.push_str("    ]")
+            if i + 1u64 < pks.len() { out.push_str(",\n") } else { out.push_str("\n") }
+        }
+        out.push_str("  }")
+    }
+    out.push_str(",\n")
+    // 14. shared_reasons
+    out.push_str("  \"shared_reasons\": ")
+    if res.shared_reasons.is_empty() {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0u64..res.shared_reasons.len() {
+            let s = res.shared_reasons[i]
+            out.push_str("    {\n")
+            out.push_str("      \"dp1\": "); common.push_json_str(mut out, s.dp1); out.push_str(",\n")
+            out.push_str("      \"dp2\": "); common.push_json_str(mut out, s.dp2); out.push_str(",\n")
+            out.push_str("      \"reason\": "); common.push_json_str(mut out, s.reason); out.push_str("\n")
+            out.push_str("    }")
+            if i + 1u64 < res.shared_reasons.len() { out.push_str(",\n") } else { out.push_str("\n") }
+        }
+        out.push_str("  ]")
+    }
+    out.push_str(",\n")
+    // 15. theorem
+    out.push_str("  \"theorem\": ")
+    match res.theorem {
+        .Some(t) => common.push_json_str(mut out, t)
+        .None => out.push_str("null")
+    }
+    out.push_str(",\n")
+    // 16. unmet_frs
+    out.push_str("  \"unmet_frs\": "); common.push_json_str_list(mut out, res.unmet_frs.view_of(), 1u64); out.push_str(",\n")
+    // 17. warnings
+    out.push_str("  \"warnings\": "); common.push_json_str_list(mut out, res.warnings.view_of(), 1u64); out.push_str(",\n")
+    // 18. x
+    out.push_str("  \"x\": ")
+    if res.xs.is_empty() {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0u64..res.xs.len() {
+            let x = res.xs[i]
+            out.push_str("    {\n")
+            out.push_str("      \"dp\": "); common.push_json_str(mut out, x.dp); out.push_str(",\n")
+            out.push_str("      \"evidence\": "); common.push_json_str_list(mut out, x.evidence.view_of(), 3u64); out.push_str(",\n")
+            out.push_str("      \"fr\": "); common.push_json_str(mut out, x.fr); out.push_str(",\n")
+            out.push_str("      \"reason\": "); common.push_json_str(mut out, x.reason); out.push_str("\n")
+            out.push_str("    }")
+            if i + 1u64 < res.xs.len() { out.push_str(",\n") } else { out.push_str("\n") }
+        }
+        out.push_str("  ]")
+    }
+    out.push_str(",\n")
+    // 19. x_cochange_only
+    out.push_str("  \"x_cochange_only\": "); push_cell_pairs(mut out, res.x_cochange_only.view_of(), 1u64); out.push_str(",\n")
+    // 20. x_outside_matrix
+    out.push_str("  \"x_outside_matrix\": "); push_cell_pairs(mut out, res.x_outside_matrix.view_of(), 1u64); out.push_str("\n")
+    out.push_str("}\n")
+    try { out.to_str()? } catch { _ => "{}\n" }
+}

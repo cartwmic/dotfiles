@@ -66,6 +66,10 @@ windows/
 scripts/
 # Blood program sources are built out of the checkout by run_onchange_after_68_blood.sh into ~/.local/share/blood/bin (personal only).
 blood/
+{{- if and (eq .profile "personal") (not (includeTemplate "container" . | fromJson).enabled) }}
+# Personal non-container hosts run ~/.local/share/blood/bin/design-matrix instead of the Python copy (work and container keep scripts/design_matrix.py).
+.local/share/agent-harness/canonical/skills/designing-the-smallest-version/scripts/design_matrix.py
+{{- end }}
 .playwright-mcp/
 .claude/*
 .codex/*

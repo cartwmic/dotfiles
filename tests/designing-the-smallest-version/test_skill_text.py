@@ -3,7 +3,7 @@ Run: python3 -I tests/designing-the-smallest-version/test_skill_text.py"""
 import unittest
 from pathlib import Path
 
-SKILL = (Path(__file__).resolve().parents[2] / "dot_local/share/agent-harness/canonical/skills/designing-the-smallest-version/SKILL.md").read_text(encoding="utf-8")
+SKILL = (Path(__file__).resolve().parents[2] / "dot_local/share/agent-harness/canonical/skills/designing-the-smallest-version/SKILL.md.tmpl").read_text(encoding="utf-8")
 
 
 class SecurityRule(unittest.TestCase):

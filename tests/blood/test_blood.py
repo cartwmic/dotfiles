@@ -250,7 +250,7 @@ class BloodBuildAndCheckTests(unittest.TestCase):
         self.home.mkdir()
         self.src = self.tmp / "repo with space"
         (self.src / "blood/my tool").mkdir(parents=True)
-        (self.src / "blood/my tool/package.blood").write_text('Package { name: "my_tool" entry: "my_tool.main" }\n', encoding="utf-8")
+        (self.src / "blood/my tool/package.blood").write_text('Package {\n    name: "my_tool"\n    entry: "my_tool.main"\n}\n', encoding="utf-8")
         self.fake_bin = self.tmp / "fake-bin"
         self.fake_blood = exe(
             self.fake_bin / "blood",
@@ -309,8 +309,14 @@ exit 2
 
         # Hand-placed binary whose checksum differs is never deleted.
         (self.src / "blood/my tool").mkdir(parents=True)
-        (self.src / "blood/my tool/package.blood").write_text('Package { name: "my_tool" }\n', encoding="utf-8")
+        (self.src / "blood/my tool/package.blood").write_text('Package {\n    name: "my_tool"\n    entry: "my_tool.main"\n}\n', encoding="utf-8")
+        # Library packages (no entry:) are not built into executables or listed in installed.json.
+        (self.src / "blood/shared-lib").mkdir(parents=True)
+        (self.src / "blood/shared-lib/package.blood").write_text('Package {\n    name: "shared_lib"\n    // entry: "not.active"\n}\n', encoding="utf-8")
         self.assertEqual(subprocess.run([sys.executable, str(BLOOD_SCRIPT), "build", str(self.src)], env=self.env(cc=self.fake_clang), capture_output=True, text=True, timeout=60).returncode, 0)
+        self.assertFalse((self.home / ".local/share/blood/bin/shared-lib").exists())
+        installed_meta = json.loads((self.tmp / "state/blood/installed.json").read_text(encoding="utf-8"))
+        self.assertNotIn("shared-lib", installed_meta)
         installed.write_text("#!/bin/sh\necho custom\n", encoding="utf-8")
         shutil.rmtree(self.src / "blood/my tool")
         r3 = subprocess.run([sys.executable, str(BLOOD_SCRIPT), "build", str(self.src)], env=self.env(cc=self.fake_clang), capture_output=True, text=True, timeout=60)
@@ -324,7 +330,7 @@ exit 2
         self.assertTrue((self.home / ".local/share/blood/bin/my tool").exists())
         shutil.rmtree(self.src / "blood/my tool")
         (self.src / "blood/zzz-broken").mkdir(parents=True)
-        (self.src / "blood/zzz-broken/package.blood").write_text('Package { name: "broken" }\n', encoding="utf-8")
+        (self.src / "blood/zzz-broken/package.blood").write_text('Package {\n    name: "broken"\n    entry: "broken.main"\n}\n', encoding="utf-8")
         (self.src / "blood/zzz-broken/fail.flag").write_text("1\n", encoding="utf-8")
         r = subprocess.run([sys.executable, str(BLOOD_SCRIPT), "build", str(self.src)], env=self.env(cc=self.fake_clang), capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 1)

@@ -343,6 +343,14 @@ jobs:
           key: blood-${{ steps.blood_pin.outputs.key }}-linux-x86_64
       - name: Check, test, and build Blood packages
         run: python3 scripts/blood.py check
+      - name: Run Blood integration tests
+        run: |
+          BLOOD_BIN="$(python3 -c 'import pathlib, scripts.blood as b; print(b.ensure_cached_blood(pathlib.Path("scripts/ci-tool-pins.txt")))')"
+          export BLOOD_BIN
+          for t in tests/blood/test_*.py; do
+            [ "$(basename "$t")" = "test_blood.py" ] && continue
+            python3 "$t" -v
+          done
 
   ci-ok:
     name: ci-ok

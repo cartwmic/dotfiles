@@ -1,0 +1,35 @@
+/// Unit tests for the shared Blood common library package.
+namespace common
+
+test "pad_u64 pads shorter numbers and preserves wider ones" {
+    assert pad_u64(0u64, 2u64) == "00"
+    assert pad_u64(7u64, 4u64) == "0007"
+    assert pad_u64(42u64, 2u64) == "42"
+    assert pad_u64(12345u64, 3u64) == "12345"
+}
+
+test "format_utc_secs formats epoch, leap day, and modern timestamps" {
+    assert format_utc_secs(0) == "1970-01-01T00:00:00"
+    assert format_utc_secs(1709164800) == "2024-02-29T00:00:00"
+    assert format_utc_secs(1798185905) == "2026-12-25T08:05:05"
+}
+
+test "format_duration_s_3 matches Python round(dt, 3) formatting" {
+    assert format_duration_s_3(0u64) == "0.0"
+    assert format_duration_s_3(5u64) == "0.005"
+    assert format_duration_s_3(50u64) == "0.05"
+    assert format_duration_s_3(500u64) == "0.5"
+    assert format_duration_s_3(1000u64) == "1.0"
+    assert format_duration_s_3(1234u64) == "1.234"
+}
+
+test "push_json_str and push_json_str_list format indented JSON arrays" {
+    let empty = std.bytes.Bytes.new()
+    push_json_str_list(mut empty, [], 0u64)
+    assert try { empty.to_str()? } catch { _ => "" } == "[]"
+
+    let items: Vec<str> = ["a", "b\"c"]
+    let out = std.bytes.Bytes.new()
+    push_json_str_list(mut out, items.view_of(), 1u64)
+    assert try { out.to_str()? } catch { _ => "" } == "[\n    \"a\",\n    \"b\\\"c\"\n  ]"
+}
