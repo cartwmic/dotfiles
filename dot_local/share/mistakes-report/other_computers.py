@@ -1,4 +1,4 @@
-"""The other linked computers on the weekly page: a small table for each, and which of them speak against removing a guardrail. Pure: it reads no file and calls nothing.
+"""The other linked computers on the page: a small table for each, and which of them speak against removing a guardrail. Pure: it reads no file and calls nothing.
 
 others: [{"name", "counts"}] with what steward-checks/count_days.py printed on that computer, or [{"name", "notRead"}] with the reason. The workflow has checked the counts (workflow_clients/look-back.ts).
 """

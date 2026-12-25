@@ -96,7 +96,7 @@ or “evaluate the goal.” `turn_end` is per internal LLM turn (including retri
 and continuations). It is the wrong default for notify and for goal
 evaluation.
 
-[goal](./goal/) evaluates a completed attempt at `agent_end` and treats an error as terminal only at
+{{ if ne .profile "personal" }}[goal](./goal/) evaluates a completed attempt at `agent_end` and treats an error as terminal only at
 `agent_settled` after Pi has exhausted retries. Some extensions (for example
 [auto-compact](./auto-compact/README.md)) still listen on `turn_end` for
 mid-run work; that does not make `turn_end` the notify/goal hook.
@@ -107,12 +107,18 @@ mid-run work; that does not make `turn_end` the notify/goal hook.
 judge model (or optional command judge) decides whether the condition is met.
 It is not an OpenSpec/`opsx` runner. Do not couple goal to that retired
 workflow.
+{{- else }}Some extensions (for example [auto-compact](./auto-compact/README.md)) still
+listen on `turn_end` for mid-run work; that does not make `turn_end` the
+notify hook.
+{{- end }}
 
 ### `create_` files
 
 Chezmoi `create_` sources write the destination only when it does not already
 exist. Examples: [auto-compact/create_config.json](./auto-compact/create_config.json),
+{{- if ne .profile "personal" }}
 [goal/create_config.json](./goal/create_config.json),
+{{- end }}
 [openrouter-gate/create_config.json](./openrouter-gate/create_config.json). After the first apply,
 interactive edits to that dest file stay machine-local. Do not expect
 `chezmoi apply` to reset them.
@@ -144,6 +150,7 @@ Pi does not save a session file until it contains a conversation message.
 A pre-chat toggle survives reload in memory, but cannot be resumed after
 quitting an empty session. Historical branches without a Fast snapshot
 initialize from the current default when first visited.
+{{- if ne .profile "personal" }}
 
 ### Auto session name
 
@@ -179,6 +186,7 @@ full permissions.
 alone. `ticketPrefix` is off on purpose: the package's ticket pattern is
 case-insensitive and would prefix titles with things like `GPT-6`. The title
 shows in the footer and the terminal title (`π - <name> - <cwd>`).
+{{- end }}
 
 ### `op` in agent shells
 
@@ -204,8 +212,9 @@ Gates live in the repo-root `.chezmoiignore`:
 | [openrouter-gate](./openrouter-gate/README.md) | `personal` only |
 | [claude-compat-guard](./claude-compat-guard/README.md) | `personal` only |
 | [axon-playbook](./axon-playbook/README.md) | `axon-work-computer` only |
-| [auto session name](#auto-session-name) (package in settings) | `personal` only |
-| shartifact-vouch (runs the artifact gate on tool calls) | `personal` only |
+{{ if ne .profile "personal" }}| [auto session name](#auto-session-name) (package in settings) | `personal` only |
+{{ else }}| goal, inspect-prompt, passage-review (terminal extras) | `axon-work-computer` only |
+{{ end }}| shartifact-vouch (runs the artifact gate on tool calls) | `personal` only |
 {{ if eq .profile "personal" }}| t3-text-gate (checks the public text in T3's own pull request and issue tools) | `personal` only |
 {{ end }}| [learnings-monitor](./learnings-monitor/README.md) | `personal` and `axon-work-computer`; Termux skips `.pi` |
 | [system-one](./system-one/README.md) (docs; package in settings) | `personal` and `axon-work-computer`; Termux skips `.pi` |
@@ -230,12 +239,16 @@ READMEs already in this tree:
 - [openrouter-gate](./openrouter-gate/README.md)
 - [refuse-pattern-kill](./refuse-pattern-kill/README.md)
 - [catalog-overlay-nudge](./catalog-overlay-nudge/README.md)
+{{- if ne .profile "personal" }}
 - [goal](./goal/README.md)
 - [inspect-prompt](./inspect-prompt/README.md)
+{{- end }}
 - [lead-turn-end](./lead-turn-end/README.md)
 - [learnings-monitor](./learnings-monitor/README.md)
 - [subagent](./subagent/README.md)
+{{- if ne .profile "personal" }}
 - [passage-review](./passage-review/README.md)
+{{- end }}
 - [web-search](./web-search/README.md)
 - [system-one](./system-one/README.md)
 - [winnow-local](./winnow-local/README.md) (local Winnow server: setup and launch)
