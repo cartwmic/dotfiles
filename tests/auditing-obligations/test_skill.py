@@ -116,7 +116,7 @@ class SkillFolderTest(unittest.TestCase):
         self.assertIn("A page is not an answer to the owner: a link, a sentence on what a page is about, or a plan to do it later tells nothing of what came out.", personal)
         self.assertIn("A list, an opinion, advice, a plan or a look that found nothing new is neither", personal)
         example = re.search(r"such as `(On the board: [^`]+)`", personal).group(1)
-        self.assertEqual(load("standing").COVERED_BY.match(example).group(1), "AGENT-12, AGENT-15", "the ledger finds the items in the evidence that the question asks for")
+        self.assertEqual(load("standing").BOARD_KEY.findall(example), ["AGENT-12", "AGENT-15"], "the ledger finds the items in the evidence that the question asks for")
 
     def test_a_request_that_stands_on_the_board_is_not_raised_because_its_work_is_not_finished(self):
         personal = MD.split("**The question.**", 1)[1].split("{{ else }}", 1)[0]

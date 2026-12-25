@@ -279,6 +279,11 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual([m for m, _ in self.state["requests"] if m != "GET"], [])
         self.assertEqual((self.run_script("updated", "NOPE").returncode, self.run_script("updated", "WORK-3").returncode), (3, 2))
 
+    def test_show_keeps_named_result_links(self):
+        self.state["comments"]["item-3"] = [{"id": "c", "comment_html": '<p><a href="https://example.org/page">Full results</a></p>'}]
+        shown = json.loads(self.run_script("show", "WORK-3").stdout)
+        self.assertEqual(shown["comments"][0]["text"], "Full results (https://example.org/page)")
+
     def test_show_no_comments_does_not_read_them(self):
         r = self.run_script("show", "WORK-1", "--no-comments")
         self.assertEqual((r.returncode, json.loads(r.stdout)["comments"]), (0, []), r.stdout + r.stderr)

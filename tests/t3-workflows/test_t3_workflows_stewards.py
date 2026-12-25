@@ -400,7 +400,7 @@ OBLIGATIONS = r"""
 runScenario(async () => {
 process.env.STEWARD_HOSTNAME = 'omarchy';
 const NAME = 'steward-obligations';
-const HEADER = 'steward-obligations: unvouched leads, check live state before acting.';
+const HEADER = 'steward-obligations: unvouched leads, check live state before acting. For results missing from chat, first check the latest replies, then ask Main to tell the owner each result still missing.';
 // the message starts as every finding does: what was found, what it needs; then the header and the counts
 const opening = (found) => `${found} to be still open.\nIt needs you to check each one against the live state, and to act on what is still open.\n${HEADER}\n`;
 const many = (n) => opening(`${n} things the owner asked for or was promised seem`);

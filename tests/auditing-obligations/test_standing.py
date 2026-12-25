@@ -491,9 +491,9 @@ class T(unittest.TestCase):
         w, hour = self.w, 1 / 24
         self.assertEqual([(r["state"], r["noticed"]) for r in self.held()], [("covered", "AGENT-7 AGENT-9 2030-01-03T00:00:00.000Z")])
         self.board(n7=-1, n9=-2)
-        self.assertFalse(w.inputs(1 * hour)["wake"], "nothing has changed since it was judged")
-        self.board(n7=-1, n9=1.5)
-        out, s, new = w.cycle(2 * hour, verdicts={"explore it together": "PARTIAL"}, chat=False)
+        self.assertFalse(w.inputs(7)["wake"], "nothing has changed in a week")
+        self.board(n7=-1, n9=7 * 24 + 1)
+        out, s, new = w.cycle(7 + 2 * hour, verdicts={"explore it together": "PARTIAL"}, chat=False)
         self.assertEqual([(r["reason"], r["words"], r["verdict"]) for r in new], [("changed", "Do: explore it together", "PARTIAL")], s.stderr)
         self.assertEqual([(r["state"], r["noticed"]) for r in w.ledger()], [("open", "")])
 
@@ -524,6 +524,43 @@ class T(unittest.TestCase):
         self.assertIn("Plane is down", (Path(out) / "NOT-READ.txt").read_text())
         self.board(n7=0.5, n9=-2)
         self.assertTrue(w.inputs(3 * hour)["wake"], "the change of before the failed read is still found")
+
+    def test_missing_item_number_refuses_settlement(self):
+        _, s, _ = self.w.cycle(0, new=[("measure", None)], verdicts={"measure": "DONE|On the board: an open item"})
+        self.assertEqual(s.returncode, 1)
+        self.assertIn("name the board item", s.stderr)
+
+    def test_board_evidence_with_statuses_keeps_both_items(self):
+        rows = self.held("On the board and Live: open item AGENT-7 (In Progress) and AGENT-9 (Backlog) both quote it")
+        self.assertEqual([r["noticed"].split()[:-1] for r in rows], [["AGENT-7", "AGENT-9"]])
+
+    def test_a_later_reply_with_a_link_reopens_the_covered_request(self):
+        asked = iso(N0 - datetime.timedelta(hours=23), "250")
+        self.w.cycle(0, new=[("measure", None, "measure", asked)], verdicts={"measure": "DONE|On the board: AGENT-7"})
+        self.board(n7=-1)
+        self.w.msg(iso(N0 + datetime.timedelta(minutes=5)), role="assistant", text="See https://example.org/other", run="other")
+        self.assertFalse(self.w.inputs(0.15 / 24)["wake"])
+        self.w.msg(iso(N0 + datetime.timedelta(minutes=10)), role="assistant", text="See https://example.org/results", run="r2")
+        self.assertTrue(self.w.inputs(1 / 24)["wake"])
+
+    def test_a_result_link_after_a_helper_finishes_reopens_its_request(self):
+        asked = iso(N0 - datetime.timedelta(hours=23), "250")
+        self.w.cycle(0, new=[("measure", None, "measure", asked)], verdicts={"measure": "DONE|On the board: AGENT-7"})
+        self.board(n7=-1)
+        self.w.msg(iso(N0 + datetime.timedelta(minutes=4)), by="agent", run="later", payload={"delegatedCompletion": {"parentRunId": "r2"}})
+        self.w.msg(iso(N0 + datetime.timedelta(minutes=5)), role="assistant", text="See https://example.org/results", run="later")
+        self.assertTrue(self.w.inputs(1 / 24)["wake"])
+
+    def test_later_untold_result_on_same_item_is_reported(self):
+        w = self.w
+        first = "PARTIAL|On the board: AGENT-7. [not told: speed]"
+        w.cycle(0, new=[("measure", None)], verdicts={"measure": first})
+        self.board(n7=0.5)
+        _, s, new = w.cycle(1 / 24, verdicts={"measure": first + ". [not told: size]"}, chat=False)
+        self.assertEqual([r["reason"] for r in new], ["changed"], s.stderr)
+        self.board(n7=1.5)
+        _, s, new = w.cycle(2 / 24, verdicts={"measure": first + ". [not told: size]"}, chat=False)
+        self.assertEqual(new, [], s.stderr)
 
     def test_an_answered_or_live_request_is_not_kept(self):
         self.assertEqual(self.held("Answered in the thread; AGENT-7 is about something else"), [])

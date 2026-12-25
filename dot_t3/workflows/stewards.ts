@@ -641,7 +641,7 @@ const STEWARDS: StewardSpec[] = [
     // standing.py inputs is the model-free check: it prints `wake: false` when the owner wrote nothing, nothing is tracked or due a re-send and nothing sent is unacknowledged. When it wakes it has already written the owner's messages and their answers.
     precheck: { kind: "skill-script", skill: "auditing-obligations", script: "standing.py", args: ["inputs"], timeoutMs: 600_000 },
     deliver: "coordinator",
-    deliverHeader: "steward-obligations: unvouched leads, check live state before acting.",
+    deliverHeader: "steward-obligations: unvouched leads, check live state before acting. For results missing from chat, first check the latest replies, then ask Main to tell the owner each result still missing.",
     ack: {
       skill: "auditing-obligations",
       script: "standing.py",

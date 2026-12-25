@@ -44,7 +44,7 @@ LEDGER_COLUMNS = ["id", "state", "first_seen", "last_sent", "resends", "pending"
 NEW_COLUMNS = ["id", "reason", "thread", "target", "words", "verdict", "evidence"]
 THREAD_COLUMNS = ["thread_id", "title", "messages", "answers", "file"]
 MILLIS = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.000Z$")
-{{ if eq .profile "personal" }}COVERED_BY = re.compile(r"^On the board: ([A-Z]+-\d+(?:(?:, and |, | and )[A-Z]+-\d+)*)")   # how the evidence of a yes by the board starts
+{{ if eq .profile "personal" }}BOARD_KEY = re.compile(r"\bAGENT-\d+\b", re.I)  # On the board: AGENT-1 (open) and AGENT-2
 {{ end }}HEADER = re.compile(r"^# window_end=(\S*) run_id=(\S*) settled_at=(\S*)$")
 REAL = "{a}.streaming = 0 AND json_type({a}.payload_json,'$.notification') IS NULL AND json_type({a}.payload_json,'$.delegatedCompletion') IS NULL AND COALESCE(json_extract({a}.payload_json,'$.text'),'') <> ''"
 # The owner's own outside sign-in (the voice assistant) is `agent` to T3, which writes the sign-in into the message id. :sign_in is null without its file, and then matches nothing.
@@ -174,12 +174,21 @@ def read_tsv(path):
 # the owner's message in the run that started the helper, which the notice names (`parentRunId`); a notice may stand in that run too, so the way back is walked. A helper that an agent's run
 # started leads to no owner's message, and its answer is not read. A notice that names no run counts only when the owner wrote the last message in the thread before it.
 # The owner can ask twice on that way back, and nothing says to which question the answer belongs. It is read with each, so in two windows when a window ends between them.
+# Unary + keeps SQLite from building a temporary index on role instead of using the run_id index.
 STARTED_BY_SQL = """WITH RECURSIVE back(run_id) AS (SELECT m.run_id UNION SELECT json_extract(n.payload_json,'$.delegatedCompletion.parentRunId') FROM back JOIN orchestration_v2_projection_messages n
-  ON n.run_id = back.run_id AND n.role = 'user' AND n.created_at <= m.created_at) SELECT run_id FROM back"""
+  ON n.run_id = back.run_id AND +n.role = 'user' AND n.created_at <= m.created_at) SELECT run_id FROM back"""
 UNNAMED_SQL = """SELECT (SELECT b.message_id FROM orchestration_v2_projection_messages b WHERE b.thread_id = m.thread_id AND b.created_at >= :start AND b.created_at <= n.created_at AND b.role = 'user' AND %s
     ORDER BY b.created_at DESC, b.message_id DESC LIMIT 1)
   FROM orchestration_v2_projection_messages n WHERE n.run_id IN (%s) AND n.role = 'user' AND n.created_at <= m.created_at AND json_type(n.payload_json,'$.notification') IS NOT NULL""" % (REAL.format(a="b"), STARTED_BY_SQL)
-MESSAGES_SQL = MESSAGES_SQL.replace("o.run_id = m.run_id", f"(o.run_id IN ({STARTED_BY_SQL}) OR o.message_id IN ({UNNAMED_SQL}))").replace("o.created_at <= m.created_at", "o.created_at <= m.created_at AND (o.run_id = m.run_id OR o.created_at < :end)")
+ANSWER_TO_SQL = f"(o.run_id IN ({STARTED_BY_SQL}) OR o.message_id IN ({UNNAMED_SQL}))"
+MESSAGES_SQL = MESSAGES_SQL.replace("o.run_id = m.run_id", ANSWER_TO_SQL).replace("o.created_at <= m.created_at", "o.created_at <= m.created_at AND (o.run_id = m.run_id OR o.created_at < :end)")
+# Both reads use the thread and creation time index. Only a reply with a link can reopen an unchanged item.
+LINKS_SQL = """SELECT m.thread_id, o.created_at FROM orchestration_v2_projection_messages m
+  CROSS JOIN orchestration_v2_projection_messages o
+  WHERE m.thread_id IN (SELECT value FROM json_each(:threads)) AND m.created_at >= :since AND m.created_at < :end
+    AND m.role = 'assistant' AND %s AND instr(json_extract(m.payload_json,'$.text'), '://') > 0
+    AND o.thread_id = m.thread_id AND o.created_at IN (SELECT value FROM json_each(:times))
+    AND o.created_at <= m.created_at AND %s AND %s""" % (REAL.format(a="m"), OWNER.format(a="o"), ANSWER_TO_SQL)
 #{{ end }}
 
 def open_store(t3_home):
@@ -228,7 +237,7 @@ def read_window(out):
 {{ if eq .profile "personal" }}def read_board(rows):
     """item -> when it last changed, for the projects whose items cover a request; {} without one. Raises Refused when the board cannot be read."""
     board = {}
-    for project in sorted({key.split("-")[0] for r in rows if r["state"] == "covered" for key in r["noticed"].split()[:-1]}):
+    for project in sorted({key.split("-")[0] for r in rows for key in r["noticed"].split()[:-1]}):
         try:
             done = subprocess.run([os.environ.get("STANDING_PLANE_ITEM", os.path.expanduser("~/.local/bin/plane-item")), "updated", project], capture_output=True, text=True, timeout=300)
         except (OSError, subprocess.TimeoutExpired) as e:
@@ -279,12 +288,19 @@ def cmd_inputs(a, stats):
         due = [r["id"] for r in rows if is_due(r, today)]
         unacked = [r["id"] for r in rows if r["state"] in ("open", "tracked") and r["pending"] and r["pending"] != run_id]
         tracked = [r["id"] for r in rows if r["state"] == "tracked"]   # judged again in every run: work that has stopped makes no message of the owner
-{{ if eq .profile "personal" }}        unread = ""
+{{ if eq .profile "personal" }}        watched = [r for r in rows if r["state"] == "covered" or (r["state"] == "open" and r["noticed"])]
+        # Use the same answer ancestry as extraction, even when a helper finishes in a later hour.
+        linked = set()
+        if watched:
+            params = {**window, "start": min(r["time"] for r in watched), "since": start, "threads": json.dumps(sorted({r["thread"] for r in watched})),
+                      "times": json.dumps(sorted({r["time"] for r in watched}))}
+            linked = set(db.execute(LINKS_SQL, params))
+        unread = ""
         try:
-            board = read_board(rows)
-            changed = [r["id"] for r in rows if r["state"] == "covered" and has_changed(r, board)]
+            board = read_board(watched)
         except Refused as e:
-            changed, unread = [], str(e)   # the covered rows keep the time they were judged at, so the next run that reads the board finds the same changes
+            board, unread = None, str(e)   # the covered rows keep the time they were judged at, so the next run that reads the board finds the same changes
+        changed = [r["id"] for r in watched if (r["thread"], r["time"]) in linked or (board is not None and has_changed(r, board))]
 {{ else }}        changed, unread = [], ""
 {{ end }}        stats.update(threads=len(threads), due=len(due), unacked=len(unacked), tracked=len(tracked), changed=len(changed), board_unread=unread, run_id=run_id)
         if not (threads or due or unacked or tracked or changed):
@@ -423,7 +439,7 @@ def cmd_settle(a, stats):
         counter = max([int(m.group(1)) for r in ledger for m in [re.match(rf"^F{stamp}-(\d+)$", r["id"])] if m] or [0])
         # Each message is a request of its own, also when it repeats an earlier one: no row joins another. A message that is in the ledger already, open or closed, is not taken in twice.
         known = {(r["target"], r["words"], r["time"]) for r in ledger}
-        sent, c = [], {"new": 0, "changed": 0, "resend": 0, "redeliver": 0, "done": 0, "covered": 0, "closed_midrun": 0, "unmapped": 0, "to_tracked": 0, "folded": 0}
+        sent, c = [], {"new": 0, "changed": 0, "resend": 0, "redeliver": 0, "done": 0, "closed_midrun": 0, "unmapped": 0, "to_tracked": 0, "folded": 0}
         tally = {v: 0 for v in obligations.VERDICTS}
         kept = list(ledger)
         added = []
@@ -434,17 +450,20 @@ def cmd_settle(a, stats):
 
         dropped = set()
 
-        def covered(v):
-            """The fields of a row that a board item holds, or None: it stays in the ledger in silence and is judged again when the item changes."""
-{{ if eq .profile "personal" }}            hit = COVERED_BY.match(v["evidence"]) if v["verdict"] == "DONE" else None
-            if not hit:
-                return None
-            c["covered"] += 1
-            return {"state": "covered", "last_sent": "", "pending": "", "noticed": " ".join([*re.findall(r"[A-Z]+-\d+", hit.group(1)), win["now"]]), "verdict": "DONE", "evidence": v["evidence"]}
+        def watch(v):
+{{ if eq .profile "personal" }}            evidence = v["evidence"]
+            if v["verdict"] == "PARTIAL" or (v["verdict"] == "DONE" and not re.match(r"\s*(Answered|Live)\b", evidence, re.I)):
+                keys = dict.fromkeys(k.upper() for k in BOARD_KEY.findall(evidence))
+                if keys:
+                    return " ".join([*keys, win["now"]])
+                if v["verdict"] == "DONE" and re.match(r"On the board\b", evidence, re.I):
+                    raise Refused(f"{v['id']}: name the board item that covers the request")
+{{ end }}            return ""
 
-{{ else }}            return None
+        def untold(evidence):
+            {{ if eq .profile "personal" }}return set(re.findall(r"\[not told: ([^\]]+)\]", evidence, re.I)){{ else }}return set(){{ end }}
 
-{{ end }}        for r in reg:
+        for r in reg:
             v = verdict_of[r["id"]]
             tally[v["verdict"]] += 1
             led = by_id.get(r["id"])
@@ -454,14 +473,15 @@ def cmd_settle(a, stats):
                     continue
                 if v["verdict"] == "DONE":
                     c["done"] += 1
-                    held = covered(v)
-                    if held:
-                        led.update(held)
+                    noticed = watch(v)
+                    if noticed:
+                        led.update(state="covered", last_sent="", pending="", noticed=noticed, verdict="DONE", evidence=v["evidence"])
                     else:
                         dropped.add(led["id"])
                     continue
                 prev_state = led["state"]
-                led.update(verdict=v["verdict"], evidence=v["evidence"], noticed="")
+                new_result = untold(v["evidence"]) - untold(led["evidence"])
+                led.update(verdict=v["verdict"], evidence=v["evidence"], noticed=watch(v))
                 if v["verdict"] == "GATED":
                     if prev_state != "tracked":
                         c["to_tracked"] += 1   # now silent: the unacknowledged mark goes too, or it would wake the next run for a row nobody is waiting on
@@ -471,8 +491,8 @@ def cmd_settle(a, stats):
                         send(led, "redeliver", v)
                     continue
                 led["state"] = "open"
-                if not led["last_sent"]:
-                    c["changed"] += 1   # never told: the work on it has stopped. A row that was told keeps its line of the day, also when its verdict moves to and fro
+                if not led["last_sent"] or new_result:
+                    c["changed"] += 1
                     send(led, "changed", v)
                 elif led["pending"] and led["pending"] != run_id:   # before the line of the day: a finding nobody received is told in full
                     c["redeliver"] += 1
@@ -491,7 +511,8 @@ def cmd_settle(a, stats):
             if (r["target"], r["words"], r["time"]) in known:
                 c["folded"] += 1
                 continue
-            held = covered(v)
+            noticed = watch(v)
+            held = noticed and v["verdict"] == "DONE"
             if v["verdict"] == "DONE":
                 c["done"] += 1
                 if not held:
@@ -500,8 +521,8 @@ def cmd_settle(a, stats):
             thread = resolve(r["source"])
             if thread == "-":
                 c["unmapped"] += 1
-            row = {**{k: r[k] for k in obligations.COLUMNS}, "id": f"F{stamp}-{counter}", "state": "tracked" if v["verdict"] == "GATED" else "open", "first_seen": today, "last_sent": "", "resends": "0",
-                   "pending": "", "noticed": "", "thread": thread, "verdict": v["verdict"], "evidence": v["evidence"], "why": "", **(held or {})}
+            row = {**{k: r[k] for k in obligations.COLUMNS}, "id": f"F{stamp}-{counter}", "state": "covered" if held else "tracked" if v["verdict"] == "GATED" else "open", "first_seen": today, "last_sent": "", "resends": "0",
+                   "pending": "", "noticed": noticed, "thread": thread, "verdict": v["verdict"], "evidence": v["evidence"], "why": ""}
             added.append(row)
             if held:
                 continue

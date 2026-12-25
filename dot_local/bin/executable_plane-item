@@ -435,6 +435,10 @@ def exists(plane, item_ref):
 def plain_text(comment_html):
     """A comment's HTML as plain text: line breaks kept, tags dropped, entities unescaped."""
     text = re.sub(r"<br\s*/?>|</p>|</div>|</li>|</h[1-6]>", "\n", str(comment_html or ""), flags=re.I)
+    def named_link(match):
+        url, label = match.group(2, 3)
+        return label if label == url else f"{label} ({url})"
+    text = re.sub(r"""<a\b[^>]*?\shref=(["'])(https?://[^"']+)\1[^>]*>(.*?)</a>""", named_link, text, flags=re.I | re.S)
     return html.unescape(re.sub(r"<[^>]*>", "", text)).strip()
 
 
