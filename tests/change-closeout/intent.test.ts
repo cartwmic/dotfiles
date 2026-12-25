@@ -1,7 +1,7 @@
 // The pure checks in change/intent.ts: the examples an intent carries, the closeout form, and what a closeout refuses.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { checkAsk, checkCloseout, closeoutTemplate, hashIntent, planeLine, question } from "../../dot_local/share/agent-harness/change/intent.ts";
+import { checkAsk, checkCloseout, closeoutTemplate, hashIntent, planeLine, question, reservedQuestion } from "../../dot_local/share/agent-harness/change/intent.ts";
 import type { Closeout, Intent, RecordFile } from "../../dot_local/share/agent-harness/change/intent.ts";
 
 const EXAMPLES = ["You can ask for a refund by text.", "You see the refund date."];
@@ -41,6 +41,21 @@ test("a recommendation is on the card and changes neither the hash nor the text 
   const asked = { ...INTENT, recommendation: "Yes: one revert undoes it." };
   assert.equal(hashIntent(asked), hashIntent(INTENT));
   assert.deepEqual(question(asked), { ...question(INTENT), recommendation: "Yes: one revert undoes it." });
+});
+
+test("reservedQuestion skips work-machine and protected-paths while keeping spend and one-way-door", () => {
+  const withExceptions = (exceptions: string[]): RecordFile => {
+    const intent = { ...INTENT, exceptions };
+    return { ...intent, sha256: hashIntent(intent), card: "c1" };
+  };
+  const head = "a".repeat(40);
+  assert.equal(reservedQuestion(withExceptions([]), 7, head), undefined);
+  assert.equal(reservedQuestion(withExceptions(["work-machine"]), 7, head), undefined);
+  assert.equal(reservedQuestion(withExceptions(["protected-paths"]), 7, head), undefined);
+  assert.equal(reservedQuestion(withExceptions(["work-machine", "protected-paths"]), 7, head), undefined);
+  assert.match(reservedQuestion(withExceptions(["spend"]), 7, head)!.decision, /^Approve spend for /);
+  assert.match(reservedQuestion(withExceptions(["one-way-door"]), 7, head)!.decision, /^Approve one-way-door for /);
+  assert.match(reservedQuestion(withExceptions(["protected-paths", "spend"]), 7, head)!.decision, /^Approve spend for /);
 });
 
 test("a request to the owner needs a recommendation and a first sentence of at most 120 characters", () => {

@@ -14,7 +14,7 @@ message answers quoted lines, the line has all of the owner's words and the star
   leaves_out     what the owner asked for that the plan leaves out, a list of texts; [] says "nothing"
 Each deletes and leaves_out item must stand in the page's text, letter for letter; only line breaks and spacing may differ, and in Markdown the
 marks around `code` and *emphasis* may be left out. The check cannot see styling that hides text, so what it prints (which `decision-open`
-puts on the card) carries both lists and every answer for the owner to read there. A message id is <thread id>@<UTC time the message was made>.
+and `change intent --ask` publish behind a link on the card) carries both lists and every answer for the owner to read there. A message id is <thread id>@<UTC time the message was made>.
 `draft` prints a record to fill in, with each message's text under `text`, which `check` ignores.
 The command cannot know whether the threads and the window are the right ones, so its summary shows them for the owner to judge.
 
