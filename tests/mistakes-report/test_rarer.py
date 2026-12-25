@@ -165,6 +165,14 @@ class BoardTest(unittest.TestCase):
                       item("fell", counted, (10, "Happened 2 times in the week it was finished."), group="cancelled"), item("no failure", group="cancelled")], guard=refusals("r", 1))
         self.assertEqual((shown(left), left["todo"]), ([("hidden", 1, None)], ["The first that nobody has: “hidden” (WORK-9), once this week."]))
 
+    def test_the_state_changes_with_the_work_and_not_with_the_counts(self):
+        counted, given, case = (60, "Counted by: guard r"), (20, "Given to: a"), (12, "Has a case: x")
+        state = lambda n, *lines, group="started": board([item("mine", counted, *lines, group=group)], guard=refusals("r", *[1] * n, 21, 22, 23, 24))["state"]  # noqa: E731
+        self.assertEqual(state(1, given), state(3, given))
+        self.assertEqual(state(1, given), {"in work": ["WORK-9"], "can be finished": [], "nobody has": None})
+        self.assertEqual(state(1, given, case)["can be finished"], ["WORK-9"])
+        self.assertEqual(state(1, group="unstarted")["nobody has"], "WORK-9")
+
     def test_a_week_that_is_not_measured_is_not_a_quiet_one(self):
         b = board([item("mine", (60, "Counted by: agent-check q"), (20, "Given to: a"), (12, "Has a case: x"), group="started")], models=checks("q", "refused", 21, 22))
         self.assertIn("not measured this week. It cannot be finished yet", b["todo"][0])
@@ -509,7 +517,7 @@ class CommandTest(unittest.TestCase):
         text, record = self.run_command()
         self.assertTrue(text.startswith("The most frequent failure has not moved for a week: “Agents <wait> in a loop” happened 2 times this week and once the week before, and nobody is working on it. "
                                         "The newest 5 changes to agents made no difference to any case. The owner decides whether this goes on. "
-                                        "Failures that have a case and came back: 1 (“Fixed & gone”). The owner decides whether this goes on. Weekly report"), text[:600])
+                                        "Failures that have a case and came back: 1 (“Fixed & gone”). The owner decides whether this goes on. Every day"), text[:600])
         self.assertLess(text.index("Do failures get rarer?"), text.index("How the process did"))
         for words in ("Agents <wait> in a loop 2 1 ", "“Fixed & gone” came back: once this week after it was finished on ", "The first that nobody has: “Agents <wait> in a loop” (WORK-2), 2 times this week.", "lead 1 of 1; 0 with no answer 1 of 1; 0 with no answer", "the cause of a fault: 1 10 in a row are needed", "since the start: 6; in 0 of them"):
             self.assertIn(words, text)

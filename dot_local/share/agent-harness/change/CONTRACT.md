@@ -91,8 +91,8 @@ forms: `Caused by: #<number>, <what went wrong>. A reviewer had named it: yes|no
 or `Caused by: not a recent change`. The number is the PR that brought the fault
 in, as `OWNER/REPO#N` in another repository. A merge is a repair when it has the
 line, or when its title or its branch starts with the word fix, repair or revert.
-Nothing refuses, asks or warns about a line that is missing or wrong. The Monday
-page counts it as a gap.
+Nothing refuses, asks or warns about a line that is missing or wrong. The page
+"Failures that repeat" counts it as a gap.
 
 ## Closing out
 
@@ -538,7 +538,7 @@ the review log, as an `escape` of the change that brought the fault in
 (`findings-contract.md`): `found_by` is the repair and `text` the line after the
 number. `head` and `round` are those of that change's last review on this
 machine, and are left out when there is none. One repair writes one of each,
-also when a run is carried on after a stop. The Monday page counts the rows and
+also when a run is carried on after a stop. The page "Failures that repeat" counts the rows and
 does not read the escape.
 
 Investigate any readback mismatch or missed seeded fault immediately.

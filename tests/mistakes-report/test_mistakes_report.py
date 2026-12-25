@@ -269,6 +269,15 @@ class WeeklyTest(Base):
         self.assertEqual(snap.read_text(), before)
         self.assertEqual(len(Shartifacts.log), 1)
 
+    def test_the_coordinator_hears_only_of_a_change(self):
+        runs = Path(self.tmp.name) / "runs.jsonl"
+        row = lambda state, published=True: {"published": published, "failures": {"state": state, "todo": ["do it"]}}  # noqa: E731
+        before = lambda *rows: (runs.write_text("".join(json.dumps(r) + "\n" for r in rows) + "half a li"), mr.state_before(runs))[1]  # noqa: E731
+        self.assertEqual(mr.news(row({"a": 1}), mr.state_before(runs)), ["do it"], "the first page")
+        self.assertEqual(mr.news(row({"a": 1}), before(row({"a": 1}))), [])
+        self.assertEqual(mr.news(row({"a": 2}), before(row({"a": 1}))), ["do it"])
+        self.assertEqual(before(row({"a": 1}), row({"a": 2}, published=False), row(None), {"published": True}), {"a": 1}, "a preview and a board that could not be read change nothing")
+
     def test_a_run_record_is_appended(self):
         self.run_at(NOW)
         self.run_at(NOW + timedelta(hours=1))

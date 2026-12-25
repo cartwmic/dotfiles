@@ -352,7 +352,7 @@ r = await run();
 same([r.outcome, r.helpers.length, r.turns, r.rows.map((x) => x.outcome)], ['config-failed', 0, 0, ['config-failed']], 'a broken list stops the run');
 if (!/look_back_computers, line \d+: /.test(r.summary) || !sends().some((m) => m.stdin.includes('config-failed'))) fail(`and is told: ${r.summary}`);
 
-// the Monday report: the same helpers, for the counts only. It gets the sentence for its top and the numbers for its tables, and its row names the computers
+// the page of repeated failures: the same helpers, for the counts only. It gets the sentence for its top and the numbers for its tables, and its row names the computers
 fs.writeFileSync(cfg, shipped);
 day(1);
 const args = path.join(tmpRoot, 'report-args.json');
@@ -361,15 +361,15 @@ process.env.STEWARD_MISTAKES_REPORT_BIN = fakeBin('report', `python3 -c 'import 
 const casesRan = path.join(tmpRoot, 'cases-ran');
 process.env.STEWARD_AGENT_CASES_BIN = fakeBin('agent-cases', `echo "$*" >> '${casesRan}'`);
 const REPORT = 'steward-retro-mistakes-report';
-const report = async () => {
-  for (const f of [path.join(tmpState, 'agent-ops', 'workflows.jsonl'), t3SendLog]) fs.rmSync(f, { force: true });
+const report = async (keep) => {
+  for (const f of [...(keep ? [] : [path.join(tmpState, 'agent-ops', 'workflows.jsonl')]), t3SendLog]) fs.rmSync(f, { force: true });
   const { result, calls } = await runAsync(REPORT, {});
   const [, computers, , others] = JSON.parse(fs.readFileSync(args, 'utf8'));
   return { ...result, calls, computers, others: JSON.parse(others), rows: logRows().filter((x) => x.workflow === REPORT && x.action === 'scheduled-run'), messages: sends().length };
 };
 answer({ 'read-agent-host': (o) => computerRead(o, { refused: { merge: 2 }, missing: ['landings'] }, mistakes) });
 r = await report();
-same([r.outcome, r.summary, r.messages, r.computers], ['precheck-quiet', URL_LINE, 0, ALL_READ], 'the Monday report, all read');
+same([r.outcome, r.summary, r.messages, r.computers], ['precheck-quiet', URL_LINE, 0, ALL_READ], 'the page, all read');
 same(r.calls.map((c) => c.name), FOUR.map((n) => `read-${n}`), 'four helpers and no other model');
 for (const { opts } of r.calls) if (!opts.brief.includes('count_days.py 7`') || !opts.brief.includes('Leave `mistakes` empty')) fail(`counts of 7 days and nothing else: ${opts.brief.slice(0, 1500)}`);
 same([r.others.map((o) => Object.keys(o)), r.others[0].counts.refused], [FOUR.map(() => ['name', 'counts']), { merge: 2 }], 'the numbers for the tables, and no words of a helper');
@@ -382,6 +382,10 @@ same([r.outcome, r.messages, r.calls.length, r.summary.startsWith(told), r.summa
 if (!sends().at(-1).stdin.startsWith(told)) fail(`the Coordinator reads it first: ${sends().at(-1).stdin}`);
 same(r.rows.map((x) => [x.outcome, x.detail])[0], ['precheck-quiet', URL_LINE], 'the row with the page address stays');
 same(fs.readFileSync(casesRan, 'utf8'), 'run\nrun\n', 'each Monday starts the cases that have no answer yet');
+day(2);
+r = await report();
+same([r.outcome, fs.readFileSync(casesRan, 'utf8')], ['flagged', 'run\nrun\n'], 'on another day the page comes and starts no case');
+day(1);
 const goodCases = process.env.STEWARD_AGENT_CASES_BIN;
 process.env.STEWARD_AGENT_CASES_BIN = fakeBin('agent-cases-broken', 'echo "Not tried: lead" >&2; exit 1');
 r = await report();
@@ -396,6 +400,13 @@ script.fails = (name) => (name === 'read-spotify-steward' ? 'it is off' : null);
 r = await report();
 same([r.outcome, r.summary.split('\n').slice(0, 4), r.messages, r.others[3]], ['flagged', ['This look back is not complete: spotify-steward could not be read.', NEEDS, 'Read: omarchy (this computer), agent-host, budget-steward, homelab-steward. Not read: spotify-steward (it is off).', URL_LINE], 1, { name: 'spotify-steward', notRead: 'it is off' }], 'one not read: a finding, with the page');
 same(r.rows.map((x) => [x.outcome, x.not_read]).slice(0, 2), [['precheck-quiet', ['spotify-steward']], ['flagged', ['spotify-steward']]], 'the row with the page address stays');
+r = await report(true);
+same([r.outcome, r.messages, r.rows.at(-1).not_read], ['precheck-quiet', 0, ['spotify-steward']], 'the same the next day: its row has it, and nobody is told again');
+script.fails = () => null;
+r = await report(true);
+same([r.outcome, r.messages], ['precheck-quiet', 0], 'all read again');
+script.fails = (name) => (name === 'read-spotify-steward' ? 'it is off' : null);
+same((await report(true)).messages, 1, 'and told anew when it happens again');
 script.fails = () => null;
 console.log(JSON.stringify({ ok: true }));
 });
@@ -502,7 +513,7 @@ for (const payload of [{ scheduledAt: '2026-12-23T17:30:00Z' }, {}]) {
   r = await run(RETRO, payload);
   same([r.outcome, r.rows, logRows().filter((x) => x.workflow === RETRO).map((x) => x.outcome), r.calls.at(-1).opts.thread.threadId], ['healthy', [], ['healthy'], 'daily'], 'a real run');
   if (r.model.brief.includes('try-out')) fail('a real run is told nothing of a try-out');
-  same((await run(REPORT, payload)).outcome, 'skipped-weekday', 'and keeps its weekday');
+  same((await run(REPORT, payload)).outcome, 'precheck-quiet', 'and the page comes every day');
 }
 console.log(JSON.stringify({ ok: true }));
 });

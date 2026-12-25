@@ -1,6 +1,6 @@
 # mistakes-report
 
-One script, run weekly by the coordinator's Retro lead keeper (schedule `mistakes-weekly`; since 2026-11-16 there is no systemd timer), that publishes one page on shartifacts: whether failures get rarer, how the development process did, then the mistakes that repeat. No new service, no join to T3. The design is the "smallest first step" in the agent-traces audit (shartifacts page 05b4024e55201cca4768a408, section 5; insights 1 and 2).
+One script, run every day by the job `steward-retro-mistakes-report` (docs/t3-link-renew.md), that keeps one page on shartifacts up to date, "Failures that repeat", always the last 7 days beside the 7 before: whether failures get rarer, how the development process did, then the mistakes that repeat. No new service, no join to T3. The design is the "smallest first step" in the agent-traces audit (shartifacts page 05b4024e55201cca4768a408, section 5; insights 1 and 2).
 
 Personal profile, Linux only (`docs/profiles.md`). Nothing is read on the work Mac.
 
@@ -39,7 +39,7 @@ It is empty by default, and then the page says "not set up". The template `mista
 | `. Harm: high` after any of these | The failure is ranked before the others that happened this week. |
 | `Given to: THREAD` | An agent repairs it from now on. The newest one counts. |
 | `Has a case: NAME` | An agent case tests for this failure. The name does not reach the page. |
-| `Happened N times in the week it was finished.` | Written by `plane-item transition` when it finishes the item. It refuses an item with a `Counted by:` line that the newest published run does not let go (`fell` in `runs.jsonl`). |
+| `Happened N times in the week it was finished.` | Written by `plane-item transition` when it finishes the item. It refuses an item with a `Counted by:` line that the newest published run does not let go (`fell` in `runs.jsonl`). The Coordinator is told only when `state` there is another than on the last published page that had one: an item came into work or left it, may be finished, or another one is the first that nobody has. |
 
 The newest `Counted by:` line counts, and it corrects a wrong one before it. A failure with none is "not counted yet". A line that starts with `Counted by:` and has another form, and a comment with no readable time, are skipped and the page says how many. A rule that no log names is "not measured", not 0: it may be misspelled.
 
@@ -171,4 +171,4 @@ Set `mistakesReport.enabled: false` in the local chezmoi data and apply: chezmoi
 
 ## The retired timer
 
-`mistakes-report.timer` and `mistakes-report.service` (Mondays 07:30) are gone. One apply on a host that still has them runs `run_onchange_after_78_retire_mistakes_report_timer.sh`: it runs `systemctl --user disable --now mistakes-report.timer`, removes both unit files and reloads systemd. `~/.local/state/mistakes-report/` and the published page stay. Prune that script, its `.chezmoiignore` lines and its test once every machine has applied.
+`mistakes-report.timer` and `mistakes-report.service` (once a week) are gone. One apply on a host that still has them runs `run_onchange_after_78_retire_mistakes_report_timer.sh`: it runs `systemctl --user disable --now mistakes-report.timer`, removes both unit files and reloads systemd. `~/.local/state/mistakes-report/` and the published page stay. Prune that script, its `.chezmoiignore` lines and its test once every machine has applied.

@@ -839,16 +839,15 @@ const effRows = outcomesOf('steward-token-efficiency');
 if (!effRows.includes('precheck-unavailable')) fail(`unavailable reading not logged: ${JSON.stringify(effRows)}`);
 if (effRows.some((o) => o.endsWith('-failed'))) fail('an unavailable optional reading must not look like a failed run to the watchdog');
 
-// 4. steward-retro-mistakes-report: Mondays only; it runs the report and logs the page URL; it wakes no model here (its helpers on linked computers: test_lookback_jobs.py)
+// 4. steward-retro-mistakes-report: every day; it runs the report and logs the page URL; it wakes no model here (its helpers on linked computers: test_lookback_jobs.py)
 const here = (run) => run.calls.filter((c) => !c.opts.environment).length;
 clearLog();
 day(2);
 r = await runHome('steward-retro-mistakes-report');
-same([r.result.outcome, here(r)], ['skipped-weekday', 0], 'mistakes report on a Tuesday');
-if (!outcomesOf('steward-retro-mistakes-report').includes('skipped-weekday')) fail('the weekday skip must be logged (the missed-wake rule reads it)');
+same([r.result.outcome, here(r)], ['precheck-quiet', 0], 'the page on a Tuesday');
 day(1);
 r = await runHome('steward-retro-mistakes-report');
-same([r.result.outcome, here(r)], ['precheck-quiet', 0], 'mistakes report on a Monday');
+same([r.result.outcome, here(r)], ['precheck-quiet', 0], 'the page on a Monday');
 if (!rowsOf('steward-retro-mistakes-report').some((x) => x.outcome === 'precheck-quiet' && x.detail === 'https://shartifacts.example/a/mistakes-1')) fail(`the page URL must be logged: ${JSON.stringify(rowsOf('steward-retro-mistakes-report'))}`);
 for (const [mode, what] of [['nourl', 'prints no page URL'], ['fail', 'exits non-zero']]) {
   setMistakes(mode);

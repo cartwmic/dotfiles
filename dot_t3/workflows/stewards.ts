@@ -654,7 +654,7 @@ async function startAgentCases(): Promise<string> {
 
 // What was wrong with the page the last time it came, from that run's row.
 function lastWrong(name: string): string {
-  const row = readLines(LOG_PATH).filter((line) => line.includes(`"${name}"`)).map((line) => { try { return JSON.parse(line); } catch { return {}; } }).filter((x) => x.workflow === name && x.outcome === "precheck-quiet").at(-1);
+  const row = (fs.existsSync(LOG_PATH) ? readLines(LOG_PATH) : []).filter((line) => line.includes(`"${name}"`)).map((line) => { try { return JSON.parse(line); } catch { return {}; } }).filter((x) => x.workflow === name && x.outcome === "precheck-quiet").at(-1);
   return String(row?.wrong ?? "");
 }
 
@@ -669,7 +669,7 @@ async function runPrecheck(spec: StewardSpec, computers: string, readings: Readi
     const bin = process.env.STEWARD_MISTAKES_REPORT_BIN || path.join(os.homedir(), ".local/bin/mistakes-report");
     if (!fs.existsSync(bin)) return fail(`mistakes-report is not installed (${bin})`);
     const off = casesAreOff(); // `agent-cases off`: no case runs and no failure is handed out; the page still comes
-    const untried = off || tryOut ? "" : await startAgentCases();
+    const untried = off || tryOut || new Date().getDay() !== 1 ? "" : await startAgentCases(); // once a week; a review starts them too
     const own = path.join(tryOutDir(), "mistakes-report");
     if (tryOut && fs.existsSync(skillStateDir("mistakes-report"))) fs.cpSync(skillStateDir("mistakes-report"), own, { recursive: true }); // it compares with the saved weeks
     const r = await runCommandResult(bin, ["--computers", computers, "--others", JSON.stringify(readings.map(({ name, notRead, counts }) => ({ name, notRead, counts }))), ...(tryOut ? ["--no-publish", "--state-dir", own] : [])], { timeout: pre.timeoutMs, env: { ...process.env, PATH: checkPath() } });
@@ -845,7 +845,7 @@ for (const spec of STEWARDS) {
             // The page of repeated failures comes every day. What is wrong with it (a computer that could not be read, cases that did not start) is told on the first day; each day's row has it.
             const daily = spec.precheck!.kind === "mistakes-report" && checked.status === "quiet";
             const wrong = daily ? [checked.wrong, ownReport?.finding].filter(Boolean).join("\n") : "";
-            const r = daily ? { ...checked, text: [checked.text, wrong === lastWrong(spec.name) ? "" : wrong].filter(Boolean).join("\n") } : checked;
+            const r = daily ? { ...checked, text: [checked.text, ...(wrong === lastWrong(spec.name) ? [] : [checked.wrong, ownReport?.finding && ownFinding(ownReport)])].filter(Boolean).join("\n") } : checked;
             const withRun = { ...runExtra, ...(r.runId && { run_id: r.runId }), ...(daily && { wrong }) };
             if (r.status === "failed") appendWorkflowLog(spec.name, "precheck-failed", r.detail, withRun);
             else if (r.status === "unavailable") appendWorkflowLog(spec.name, "precheck-unavailable", r.detail, withRun);

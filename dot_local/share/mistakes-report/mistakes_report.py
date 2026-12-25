@@ -456,7 +456,13 @@ def state_before(path):
             rows.append(json.loads(line))
         except ValueError:
             continue
-    return next(((r.get("failures") or {}).get("state") for r in reversed(rows) if r.get("published")), None)
+    return next((r["failures"]["state"] for r in reversed(rows) if r.get("published") and (r.get("failures") or {}).get("state")), None)
+
+
+def news(record, before):
+    """What the Coordinator is told: the page comes every day, so only when the state is another than before."""
+    failures = record.get("failures") or {}
+    return failures.get("todo") or [] if failures.get("state") != before else []
 
 
 def http(base, method, path, body=None):
@@ -627,9 +633,8 @@ def main(argv=None):
           % (rec["classified"], rec["calls"], rec["input_tokens"], rec["output_tokens"], rec["cost_usd"]))
     if r.get("url"):
         print("%s page %s version %s -> %s" % ("created" if r["created"] else "updated", r["page_id"], r["version_before"], r["version_after"]))
-        if rec.get("failures", {}).get("state") != r["state_before"]:             # the page comes every day; the Coordinator hears only of a change
-            for line in rec.get("failures", {}).get("todo", []):
-                print("todo: " + line)            # stewards.ts tells the Coordinator
+        for line in news(rec, r["state_before"]):
+            print("todo: " + line)                # stewards.ts tells the Coordinator
         print(r["url"])
     else:
         print("page written to " + r["page_html"])
