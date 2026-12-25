@@ -29,6 +29,8 @@ WORK = "Never merge or deploy without my explicit approval for that change."
 PERSONAL = "Merging and deploying approved work is yours to do: if checks pass and it keeps the product requirements, ship it and tell me after."
 T3_UPDATE = ("Update T3 only with its Update button, never with `t3 update`. "
              "One exception: the nightly job `t3-nightly` sends T3's own update requests itself.")
+PERSONAL_TESTS = ("On personal Linux, run tests with `kgate test FILE [Class.test_m]` or `kgate test FOLDER` "
+                  "(one named test runs here for up to a minute; the rest go to the cluster), and run other heavy test or build jobs with `run-and-wake -- kgate -- <cmd>`.")
 SEAT_HEADING = "## Agent seats and models"
 SEAT_POINTER = "The seat models live in `~/.config/agent-harness/seat-models.json`."
 SEAT_ROWS = {
@@ -292,6 +294,31 @@ class InstructionProfileTests(unittest.TestCase):
         self.assertLess(len(skill.split("\n---\n", 1)[0]), 1500)
         # The skill is personal only: the work and termux profiles ignore it (.chezmoiignore) and their seat files and script 20 leave it out
         self.assertIn(".local/share/agent-harness/canonical/skills/main-inbox", (ROOT / ".chezmoiignore").read_text(encoding="utf-8"))
+
+    def test_personal_instructions_and_repo_guides_name_kgate_test_while_work_stays_unchanged(self):
+        for name, template in {**TEMPLATES, "cursor": CURSOR, "worker": WORKER}.items():
+            for profile in ("personal", "axon-work-computer", "termux"):
+                with self.subTest(harness=name, profile=profile):
+                    text = render(template, profile)
+                    self.assertEqual(text.count(PERSONAL_TESTS), int(profile == "personal"))
+        self.assertEqual(render(GEMINI, "personal").count(PERSONAL_TESTS), 1)
+        guides = (
+            "README.md",
+            "tests/README.md",
+            "docs/agent-desktop.md",
+            "docs/container-mode.md",
+            "docs/gh-wrapper.md",
+            "docs/kgate-split.md",
+            "docs/kgate.md",
+            "docs/leak-guard.md",
+            "docs/run-and-wake.md",
+            "docs/session-keepalive.md",
+        )
+        for rel in guides:
+            with self.subTest(guide=rel):
+                content = (ROOT / rel).read_text(encoding="utf-8")
+                self.assertIn("kgate test", content)
+                self.assertNotRegex(content, r"`python3 -m unittest discover -s tests/[A-Za-z0-9_-]+(?: -v)?`")
 
     def test_catch_me_up_is_written_from_the_collected_material_and_stands_alone(self):
         body = MAIN_SKILL.read_text(encoding="utf-8").split("\n---\n", 1)[1]

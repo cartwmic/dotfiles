@@ -98,7 +98,7 @@ Cases:
 
 Each of the two writes one line to `agent-desktop.log` with the run id and the outcome. Tests: `tests/agent-desktop/test_agent_desktop.py` (`test_save_*`, `test_restore_*`, and the per-caller ones: `test_two_callers_*`, `test_a_caller_*`, `test_a_second_save_*`, `test_the_claude_code_session_*`, `test_a_key_with_*`).
 
-Reproduce: `chezmoi apply ~/.local/bin/agent-desktop` (after the preflight in `AGENTS.md`), then `agent-desktop cursor`. Tests: `python3 -m unittest discover -s tests/agent-desktop -v`.
+Reproduce: `chezmoi apply ~/.local/bin/agent-desktop` (after the preflight in `AGENTS.md`), then `agent-desktop cursor`. Tests: `kgate test tests/agent-desktop`.
 
 ## Mac mini and any Mac
 

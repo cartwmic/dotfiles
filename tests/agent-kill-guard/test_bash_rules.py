@@ -1649,6 +1649,75 @@ class HeavyOutsideThePod(unittest.TestCase):
                 for profile in ("axon-work-computer", None):
                     self.assertIsNone(self.outside(text, platform="linux", profile=profile))
 
+    def test_help_version_and_syntax_checks_pass_while_real_tests_stay_refused_with_clean_kgate_suggestion(self):
+        # Real 7-day false refusals that run no test: help, version, and shell noexec syntax checks.
+        allowed = (
+            "python3 scripts/ci-par.py --help",
+            "python3 scripts/ci-par.py -h",
+            "scripts/ci-par.py --help",
+            "python3 scripts/ci-par.py --help 2>&1",
+            "python3 scripts/ci-par.py --split 2 tests/x --help",
+            "python3 -m unittest --help",
+            "python3 -m unittest -h",
+            "python3 -m unittest --help 2>&1",
+            "python3 -m unittest discover --help",
+            "python3 -m unittest discover -h",
+            "python3 -m unittest -v discover -s tests/x --help 2>&1",
+            "python3 -m pytest --version",
+            "python3 -m pytest -V",
+            "python3 -m pytest --version 2>&1",
+            "pytest --help",
+            "pytest --version",
+            "bash -n scripts/ci-linux.sh",
+            "sh -n scripts/ci-linux.sh",
+            "sh -en scripts/ci-linux.sh",
+            "bash --noexec scripts/ci-linux.sh",
+            "sh -o noexec scripts/ci-linux.sh",
+            "sh -n scripts/ci-linux.sh 2>&1",
+        )
+        for text in allowed:
+            with self.subTest(allowed=text):
+                self.assertIsNone(self.outside(text))
+                self.assertIsNone(check(text, container=True))
+
+        # Real tests and shell suite scripts that ignore --help or run preflight stay refused.
+        still_refused = (
+            ("python3 -m unittest test_ci_suite.TestCiSuiteRun.test_missing_chezmoi_refuses 2>&1", "python3 -m unittest"),
+            ("python3 -m unittest discover -s tests/profiles 2>&1", "python3 -m unittest discover"),
+            ("python3 tests/test-ledger/test_runner.py", "test_runner.py"),
+            ("scripts/ci-linux.sh --help", "ci-linux.sh"),
+            ("scripts/ci-suite --help", "ci-suite"),
+            ("sh -e scripts/ci-linux.sh", "ci-linux.sh"),
+            ("python3 scripts/ci-par.py --hold-file --help tests/x", "ci-par.py"),
+            ("python3 scripts/ci-par.py --split --help tests/x", "ci-par.py"),
+            ("python3 scripts/ci-par.py --change-shard 1/2 tests/t3-workflows --help", "ci-par.py"),
+            ("python3 scripts/ci-par.py tests/x -- --help", "ci-par.py"),
+            ("python3 -m unittest -k --help", "python3 -m unittest"),
+            ("python3 -m unittest discover -p --help", "python3 -m unittest discover"),
+            ("python3 -m unittest -k discover discover -p --help", "python3 -m unittest discover"),
+            ("python3 -m pytest -m --version", "python3 -m pytest"),
+            ("python3 -m pytest -p --help", "python3 -m pytest"),
+        )
+        for text, spelling in still_refused:
+            with self.subTest(refused=text):
+                rule, _message, matched = self.outside(text)
+                self.assertEqual((rule, matched), ("heavy", spelling))
+                pod = bash_rules.refusal(text, ctx(container=True))
+                self.assertEqual((pod[0], pod[2]), ("heavy", spelling))
+
+        # A refused command with shell redirects suggests a copyable kgate command without quoted redirects.
+        for text, want in (
+            ("python3 -m unittest discover -s tests/profiles 2>&1", "run-and-wake -- kgate -- python3 -m unittest discover -s tests/profiles"),
+            ("python3 -m unittest test_ci_suite.TestCiSuiteRun.test_missing_chezmoi_refuses 2>&1", "run-and-wake -- kgate -- python3 -m unittest test_ci_suite.TestCiSuiteRun.test_missing_chezmoi_refuses"),
+            ("python3 -m unittest discover -s tests/profiles > /tmp/out.txt 2>&1", "run-and-wake -- kgate -- python3 -m unittest discover -s tests/profiles"),
+        ):
+            with self.subTest(suggestion=text):
+                rule, message, _matched = self.outside(text)
+                self.assertEqual(rule, "heavy")
+                self.assertIn("`%s`" % want, message)
+                self.assertNotIn("'2>&1'", message)
+                self.assertNotIn("'>'", message)
+
 
 @on_work
 class LiveGit(unittest.TestCase):

@@ -985,11 +985,13 @@ FLAG_ROWS = {
     ("js", ""): "C:cwd=,F:filter=,w:workspace=,prefix=,dir=",  # npm, pnpm, yarn, bun: the options before the subcommand that take a value
     # Python suite runs (the heavy rule). Only the flags that take a value are listed, as for grep: the rule needs to know which words are values, not names or files.
     ("python", ""): "m:=,c:=,W:=,X:=,check-hash-based-pycs=",  # the interpreter's options before the script or `-m module`
-    ("unittest", ""): "v:verbose,q:quiet,f:failfast,c:catch,b:buffer,k:=,durations=,locals,color",  # `python -m unittest`: every option it has; the rest are test names or `discover`
-    ("pytest", ""): "k:=,m:=,p:=,c:=,o:=,W:=,n:=,r:=,deselect=,ignore=,ignore-glob=,maxfail=,rootdir=,confcutdir=,tb=,basetemp=,junitxml=,import-mode=,capture=,durations=",
+    ("unittest", ""): "v:verbose,q:quiet,f:failfast,c:catch,b:buffer,k:=,durations=,locals,color,h:help",  # `python -m unittest`: every option it has; the rest are test names or `discover`
+    ("unittest", "discover"): "s:start-directory=,p:pattern=,t:top-level-directory=",  # `python -m unittest discover`: its own options in addition to `unittest`
+    ("pytest", ""): "k:=,m:=,p:=,c:=,o:=,W:=,n:=,r:=,deselect=,ignore=,ignore-glob=,maxfail=,rootdir=,confcutdir=,tb=,basetemp=,junitxml=,import-mode=,capture=,durations=,h:help,V:version",
+    ("ci-par", ""): "per-test=,split==,shards==,hold=,hold-file=,change-path=,change-shard==,h:help",  # scripts/ci-par.py; --help prints usage and runs nothing
     ("test-changed", ""): "list,slow,plain,commands,h:help",  # scripts/test-changed in this repo; --plain and --commands only print (see _suite_driver)
     ("jobs", ""): "j:jobs=",  # any command's parallelism flag, read to catch `--jobs 6` over a test folder
-    ("sh", ""): "c:=,o:=,O:=",  # sh, bash, zsh: the options before the script that take a value
+    ("sh", ""): "c:=,o:=,O:=,n:noexec",  # sh, bash, zsh: options before the script (`-n`/`--noexec` syntax-checks only)
     ("find", ""): "H:,L:,P:,x:,s:,E:,X:,D:=,O:=",  # find and bfs: the options that may come before the roots (the rest are expression primaries)
     # fd and rg are listed in full, value flags and the others, from `rg --help` (ripgrep 14.1.1) and fd's src/cli.rs (v10.5.2), because the home-search rule fails closed on a flag it does not
     # know: a value flag it did not know would hand its value to the pattern or the root slot. `-x`/`-X` run a command and take the rest of the words (the walker reads that command).
@@ -1809,32 +1811,44 @@ def _python_command(words):
 
 
 def _suite_driver(script, args):
-    """The fixed name of a whole-suite driver (`scripts/ci-linux.sh`), else None. `test-changed --list`, `--plain` and `--commands` print the selection and run nothing."""
+    """The fixed name of a whole-suite driver (`scripts/ci-linux.sh`), else None. `test-changed --list`, `--plain`, `--commands` and `--help`, and `ci-par.py --help` (without `--change-shard`), print and run nothing."""
     base = _base(script)
     name = SUITE_DRIVERS.get(base) or (base if RUNNER_SCRIPT.fullmatch(base) else None)
     if name == "test-changed" and any(normalise([("test-changed", "")], args).has(flag) for flag in ("list", "help", "plain", "commands")):
         return None
+    if name == "ci-par.py":
+        read = normalise([("ci-par", "")], args)
+        if read.has("help") and not read.has("change-shard"):
+            return None
     return name
 
 
 def _python_spelling(python, run):
-    """The heavy spelling of a python command read by `_python_command`, else None: a unittest run that is not named single tests, a pytest run with no node id and no -k,
+    """The heavy spelling of a python command read by `_python_command`, else None: a unittest run that is not named single tests (or `--help`), a pytest run with no node id, `-k`, `--help` or `--version`,
     journeys.py and the suite drivers."""
     kind, target, rest = run
     if kind == "script":
         return "%s %s" % (python, target) if _base(target) == "journeys.py" else _suite_driver(target, rest)
     if target == "unittest":
-        names = normalise([("unittest", "")], rest).positional
-        if names[:1] == ["discover"]:
+        head = normalise([("unittest", "")], rest, until_positional=True)
+        if head.has("help"):
+            return None
+        if head.positional[:1] == ["discover"]:
+            if normalise([("unittest", ""), ("unittest", "discover")], head.tail).has("help"):
+                return None
             return "%s -m unittest discover" % python
+        read = normalise([("unittest", "")], rest)
+        if read.has("help"):
+            return None
+        names = read.positional
         return None if names and all(UNITTEST_ONE_TEST.fullmatch(one) for one in names) else "%s -m unittest" % python
     return _pytest_spelling("%s -m pytest" % python, rest) if target == "pytest" else None
 
 
 def _pytest_spelling(spelling, args):
-    """`spelling` for a pytest run that names no test: a node id (`file.py::test_x`) or a `-k` expression picks tests, anything else (a directory, a file, nothing) runs the lot."""
+    """`spelling` for a pytest run that names no test: a node id (`file.py::test_x`), a `-k` expression, or `--help`/`--version` passes; anything else (a directory, a file, nothing) runs the lot."""
     read = normalise([("pytest", "")], args)
-    return None if read.has("k") or any("::" in word for word in read.positional) else spelling
+    return None if read.has("k") or read.has("help") or read.has("version") or any("::" in word for word in read.positional) else spelling
 
 
 def _parallel_over_tests(args):
@@ -1856,8 +1870,10 @@ def _heavy_spelling(words):
         return _pytest_spelling("pytest", words[1:])
     if name in SUITE_DRIVERS or RUNNER_SCRIPT.fullmatch(name):
         return _suite_driver(name, words[1:])
-    if name in SHELLS:  # sh scripts/ci-linux.sh
+    if name in SHELLS:  # sh scripts/ci-linux.sh (`sh -n` / `--noexec` / `-o noexec` only syntax-checks)
         script = normalise([("sh", "")], words[1:], until_positional=True)
+        if script.has("noexec") or "noexec" in script.values("o"):
+            return None
         return _suite_driver(script.positional[0], script.tail) if script.positional else None
     if name.startswith("python"):
         run = _python_command(words)
@@ -1903,7 +1919,8 @@ def heavy_rule(walk, ctx):
             continue
         if in_pod:
             return Matched(HEAVY % spelling, spelling)
-        gated = " ".join(["run-and-wake -- kgate --"] + list(cmd.assigns) + [shlex.quote(word) for word in cmd.words])
+        argv = cmd.argv or cmd.words
+        gated = " ".join(["run-and-wake -- kgate --"] + list(cmd.assigns) + [shlex.quote(word) for word in argv])
         return Matched(HEAVY_UNGATED % (spelling, gated), spelling)
     return None
 
