@@ -7,8 +7,10 @@ SUITES=${SUITES:-"agent-host agent-kit qmd cost-reports-retired coordinator-help
 OUT=${TMPDIR:-/tmp}/repeat-offline
 rm -rf "$OUT"; mkdir -p "$OUT"
 CI_OFFLINE_REAL_CHEZMOI="${CI_OFFLINE_REAL_CHEZMOI:-$(command -v chezmoi)}"
-CI_OFFLINE_REAL_GIT="${CI_OFFLINE_REAL_GIT:-$(command -v git)}"
-export CI_OFFLINE_REAL_CHEZMOI CI_OFFLINE_REAL_GIT
+ci_offline_git=$(command -v git 2>/dev/null || true)
+case "${CI_OFFLINE_REAL_GIT:-}:$ci_offline_git" in :""|:*/scripts/ci-offline/git|:*/scripts/ci-offline/git-bin/git) ;; :*) CI_OFFLINE_REAL_GIT=$ci_offline_git ;; esac
+GIT_CONFIG_SYSTEM="$PWD/scripts/ci-offline/gitconfig"
+export CI_OFFLINE_REAL_CHEZMOI CI_OFFLINE_REAL_GIT GIT_CONFIG_SYSTEM
 export PATH="$PWD/scripts/ci-offline:$PATH"
 export OUT
 i=1

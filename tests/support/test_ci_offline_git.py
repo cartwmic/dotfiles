@@ -100,6 +100,29 @@ class CiOfflineGitTest(unittest.TestCase):
             self.assertFalse(started, f"scripts/ci-offline/git did not stop maintenance ({extra})")
             self.assertIsNone(err)
 
+    def test_wrapper_chained_symlink_and_kgate_git_bin_never_loop(self):
+        repo = Path(__file__).resolve().parents[2]
+        git_bin = repo / "scripts/ci-offline/git-bin"
+        rg = real_git()
+        clean_path = os.pathsep.join(d for d in os.environ.get("PATH", "").split(os.pathsep) if not d.rstrip("/").endswith(("scripts/ci-offline", "scripts/ci-offline/git-bin")))
+        with tempfile.TemporaryDirectory(prefix="ci-offline-link-") as tmp:
+            link = Path(tmp) / "git"
+            link.symlink_to(git_bin / "git")
+            # Chained symlink + poisoned CI_OFFLINE_REAL_GIT pointing back to the symlink must never recurse.
+            env = {"PATH": f"{tmp}{os.pathsep}{git_bin}{os.pathsep}{clean_path}", "HOME": tmp, "CI_OFFLINE_REAL_GIT": str(link), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
+            out = subprocess.check_output([str(link), "config", "--get", "--type=bool", "maintenance.auto"], env=env, text=True, timeout=15).strip()
+            self.assertEqual(out, "false")
+            # Simulating `kgate -- scripts/ci-suite` where git-bin is already first on PATH: ci-suite must not overwrite CI_OFFLINE_REAL_GIT with git-bin/git.
+            probe_cmd = (
+                f'ci_offline_git=$(command -v git 2>/dev/null || true); '
+                f'case "${{CI_OFFLINE_REAL_GIT:-}}:$ci_offline_git" in :""|:*/scripts/ci-offline/git|:*/scripts/ci-offline/git-bin/git) ;; :*) CI_OFFLINE_REAL_GIT=$ci_offline_git ;; esac; '
+                f'PATH="{repo}/scripts/ci-offline:$PATH"; export CI_OFFLINE_REAL_GIT PATH; '
+                f'git config --get --type=bool maintenance.auto && printf "%s\\n" "$CI_OFFLINE_REAL_GIT"'
+            )
+            env2 = {"PATH": f"{git_bin}{os.pathsep}{clean_path}", "HOME": tmp, "CI_OFFLINE_REAL_GIT": rg, "GIT_CONFIG_GLOBAL": "/dev/null"}
+            lines = subprocess.check_output(["sh", "-c", probe_cmd], env=env2, text=True, timeout=15).splitlines()
+            self.assertEqual(lines, ["false", rg])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -228,6 +228,7 @@ jobs:
           set -euo pipefail
           echo "CI_OFFLINE_REAL_CHEZMOI=$(command -v chezmoi)" >> "$GITHUB_ENV"
           echo "CI_OFFLINE_REAL_GIT=$(command -v git)" >> "$GITHUB_ENV"
+          echo "GIT_CONFIG_SYSTEM=$PWD/scripts/ci-offline/gitconfig" >> "$GITHUB_ENV"
           echo "$PWD/scripts/ci-offline" >> "$GITHUB_PATH"
       # The pool below names its commands by file and class; a test added later that no command names would not run on macOS. This loads every test id
       # of the pooled suites (runs none) and fails on one that no command selects, or that two do.

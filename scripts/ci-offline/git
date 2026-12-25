@@ -1,31 +1,36 @@
 #!/bin/sh
 # Every test's git: the real git with background maintenance switched off via GIT_CONFIG_SYSTEM.
 set -e
-src=$0
-if [ -L "$src" ]; then
-  if [ -x /usr/bin/readlink ]; then link=$(/usr/bin/readlink "$src")
-  elif [ -x /bin/readlink ]; then link=$(/bin/readlink "$src")
-  else link=; fi
-  case "$link" in /*) src=$link ;; ?*) src=${src%/*}/$link ;; esac
-fi
-case $src in */*) here=${src%/*} ;; *) here=. ;; esac
-self=$(cd "$here" && pwd -P) || :
+resolve() {
+  p=$1; i=0
+  while [ -L "$p" ] && [ "$i" -lt 16 ]; do
+    if [ -x /usr/bin/readlink ]; then l=$(/usr/bin/readlink "$p")
+    elif [ -x /bin/readlink ]; then l=$(/bin/readlink "$p")
+    else break; fi
+    case "$l" in /*) p=$l ;; ?*) p=${p%/*}/$l ;; *) break ;; esac
+    i=$((i + 1))
+  done
+  case $p in */*) d=${p%/*}; b=${p##*/} ;; *) d=.; b=$p ;; esac
+  d=$(cd "$d" 2>/dev/null && pwd -P) || { printf '%s\n' "$p"; return; }
+  printf '%s/%s\n' "$d" "$b"
+}
+self_file=$(resolve "$0")
+self=${self_file%/*}
 if [ -z "${GIT_CONFIG_SYSTEM:-}" ] || [ "$GIT_CONFIG_SYSTEM" = /dev/null ]; then
   unset GIT_CONFIG_NOSYSTEM
   GIT_CONFIG_SYSTEM="$self/gitconfig"
   export GIT_CONFIG_SYSTEM
 fi
-if [ -n "${CI_OFFLINE_REAL_GIT:-}" ] && [ -x "$CI_OFFLINE_REAL_GIT" ]; then
+if [ -n "${CI_OFFLINE_REAL_GIT:-}" ] && [ -x "$CI_OFFLINE_REAL_GIT" ] && [ "$(resolve "$CI_OFFLINE_REAL_GIT")" != "$self_file" ]; then
   exec "$CI_OFFLINE_REAL_GIT" "$@"
 fi
 rest=$PATH
 while [ -n "$rest" ]; do
   dir=${rest%%:*}
   case $rest in *:*) rest=${rest#*:} ;; *) rest= ;; esac
-  [ -n "$dir" ] || continue
-  real=$(cd "$dir" 2>/dev/null && pwd -P) || continue
-  [ "$real" = "$self" ] || [ "$real" = "$self/git-bin" ] && continue
-  [ -x "$dir/git" ] && exec "$dir/git" "$@"
+  [ -n "$dir" ] && [ -x "$dir/git" ] || continue
+  [ "$(resolve "$dir/git")" = "$self_file" ] && continue
+  exec "$dir/git" "$@"
 done
 echo "[ci-offline/git] ERROR: no git on PATH after $self" >&2
 exit 127

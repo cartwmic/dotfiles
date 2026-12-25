@@ -71,12 +71,13 @@ class TestCiSuiteRun(unittest.TestCase):
         subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.com",
                         "commit", "-qm", "initial", "--allow-empty"], cwd=root, check=True)
         shutil.copy(REPO / "scripts/ci-suite", root / "scripts/ci-suite")
-        shutil.copytree(REPO / "scripts/ci-offline", root / "scripts/ci-offline")
+        shutil.copytree(REPO / "scripts/ci-offline", root / "scripts/ci-offline", symlinks=True)
         # A stand-in for ci-par.py: prints the setup it was given and the arguments, one per line.
         (root / "scripts/ci-par.py").write_text(
-            "import json, os, sys\n"
+            "import json, os, subprocess, sys\n"
+            "maint = subprocess.check_output(['git', 'config', '--get', '--type=bool', 'maintenance.auto'], env={**os.environ, 'GIT_CONFIG_GLOBAL': '/dev/null'}, text=True).strip()\n"
             "print(json.dumps({'argv': sys.argv[1:], 'xdg': os.environ.get('XDG_RUNTIME_DIR'), 'path': os.environ['PATH'].split(':')[0],\n"
-            "  'real': os.environ.get('CI_OFFLINE_REAL_CHEZMOI'), 'real_git': os.environ.get('CI_OFFLINE_REAL_GIT'), 'cache': os.environ.get('PYTHONPYCACHEPREFIX')}))\n")
+            "  'real': os.environ.get('CI_OFFLINE_REAL_CHEZMOI'), 'real_git': os.environ.get('CI_OFFLINE_REAL_GIT'), 'git_cfg': os.environ.get('GIT_CONFIG_SYSTEM'), 'maint': maint, 'cache': os.environ.get('PYTHONPYCACHEPREFIX')}))\n")
         bin_dir = Path(cls.tmp.name) / "bin"
         bin_dir.mkdir()
         (bin_dir / "chezmoi").write_text("#!/bin/sh\nexit 0\n")
@@ -101,8 +102,23 @@ class TestCiSuiteRun(unittest.TestCase):
         self.assertEqual(oct(os.stat(seen["xdg"]).st_mode & 0o777), "0o700")
         self.assertTrue(seen["path"].endswith("scripts/ci-offline"), seen["path"])
         self.assertEqual(seen["real"], str(self.bin / "chezmoi"))
-        self.assertTrue(seen["real_git"] and not seen["real_git"].endswith("scripts/ci-offline/git"), seen["real_git"])
+        self.assertTrue(seen["real_git"] and not seen["real_git"].endswith(("scripts/ci-offline/git", "scripts/ci-offline/git-bin/git")), seen["real_git"])
+        self.assertTrue((seen["git_cfg"] or "").endswith("scripts/ci-offline/gitconfig"), seen["git_cfg"])
+        self.assertEqual(seen["maint"], "false")
         self.assertTrue(seen["cache"])
+
+    def test_kgate_git_bin_ahead_on_path_does_not_overwrite_real_git_or_loop(self):
+        import json
+        clean = ":".join(d for d in os.environ["PATH"].split(":") if not d.rstrip("/").endswith(("scripts/ci-offline", "scripts/ci-offline/git-bin")))
+        real_git = shutil.which("git", path=clean)
+        env = dict(os.environ, PATH=f"{self.root / 'scripts/ci-offline/git-bin'}:{self.bin}:{clean}", CI_OFFLINE_REAL_GIT=real_git)
+        env.pop("XDG_RUNTIME_DIR", None)
+        env["TIER0_PREFLIGHT_LOG"] = str(Path(self.tmp.name) / "preflight-kgate.jsonl")
+        got = subprocess.run([str(self.root / "scripts/ci-suite"), "tests/support"], cwd=self.root, env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(got.returncode, 0, got.stderr)
+        seen = json.loads(got.stdout)
+        self.assertEqual(seen["real_git"], real_git)
+        self.assertEqual(seen["maint"], "false")
 
     def test_missing_chezmoi_refuses(self):
         with tempfile.TemporaryDirectory() as runtime:

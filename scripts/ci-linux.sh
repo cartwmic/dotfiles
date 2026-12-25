@@ -301,9 +301,10 @@ fi
 # removes .git/objects/maintenance.lock while a test copies a scratch repository, making unrelated tests fail.
 case "$(command -v chezmoi)" in */scripts/ci-offline/chezmoi) ;; *) CI_OFFLINE_REAL_CHEZMOI="$(command -v chezmoi)" ;; esac
 ci_offline_git=$(command -v git 2>/dev/null || true)
-case "$ci_offline_git" in ""|*/scripts/ci-offline/git) ;; *) CI_OFFLINE_REAL_GIT=$ci_offline_git ;; esac
+case "${CI_OFFLINE_REAL_GIT:-}:$ci_offline_git" in :""|:*/scripts/ci-offline/git|:*/scripts/ci-offline/git-bin/git) ;; :*) CI_OFFLINE_REAL_GIT=$ci_offline_git ;; esac
 PATH="$(pwd)/scripts/ci-offline:$PATH"
-export CI_OFFLINE_REAL_CHEZMOI CI_OFFLINE_REAL_GIT PATH
+GIT_CONFIG_SYSTEM="$(pwd)/scripts/ci-offline/gitconfig"
+export CI_OFFLINE_REAL_CHEZMOI CI_OFFLINE_REAL_GIT PATH GIT_CONFIG_SYSTEM
 
 # The Pi extension tests written for bun's test runner (bun:test). One pinned download, about two CPU seconds, so every runner of this script (GitHub, a kgate pod,
 # another Linux host) runs them. A bun already on PATH is used as it is; one installed is kept in the cache folder below and reused.
