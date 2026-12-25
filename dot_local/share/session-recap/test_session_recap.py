@@ -240,7 +240,7 @@ class SessionRecapCliTests(unittest.TestCase):
             "--kind",
             "group",
             "--source-kind",
-            "herdr-session",
+            "host-session",
             "--source-id",
             "active",
             input_text=json.dumps(
@@ -251,7 +251,7 @@ class SessionRecapCliTests(unittest.TestCase):
         session_record = next(item for item in self.records() if item["record_id"] == session_id)
         self.assertEqual(workspace_record["source_id"], "native-workspace-42")
         self.assertEqual(workspace_record["member_record_ids"], [first_id, second_id])
-        self.assertEqual(session_record["source_kind"], "herdr-session")
+        self.assertEqual(session_record["source_kind"], "host-session")
         self.assertEqual(session_record["source_id"], "active")
         self.assertEqual(session_record["member_record_ids"], [workspace_id])
 
@@ -359,7 +359,7 @@ class SessionRecapCliTests(unittest.TestCase):
         env["SESSION_RECAP_PYTHON"] = sys.executable
         result = subprocess.run(
             [str(CLI), "create", "--kind", "single", "--source-kind", "other", "--source-id", "hosted"],
-            input="Current user prompt from Herdr-hosted Pi",
+            input="Current user prompt from hosted Pi",
             text=True,
             encoding="utf-8",
             stdout=subprocess.PIPE,

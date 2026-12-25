@@ -124,7 +124,7 @@ schedules:
     hosts: [omarchy]
     approved_by: michael
     approved_at: "2026-12-06"
-    notes: "Hourly tick of the NAS backup (mac-backup.timer; `mac_backup.py run` backs up only when today's 03:00 run has not succeeded; no model call; docs/mac-backup.md). Michael approved on 2026-12-06 (ask 11, answer a)."
+    notes: "Hourly tick of the NAS backup (mac-backup.timer; `mac_backup.py run` backs up only when today's 03:00 run has not succeeded; no model call; cartwmic-homelab-v2 docs/mac-backup.md). Michael approved on 2026-12-06 (ask 11, answer a)."
   mac-backup-restore-check:
     kind: systemd-user-timer
     schedule: "monthly, 1st at 06:30"
