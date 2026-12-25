@@ -21,7 +21,7 @@ The `termux` profile skips `.pi` entirely, so none of these extensions deploy
 there. Remaining machines use `personal` or `axon-work-computer`, plus the
 gates in the Profile gates section.
 
-## System One Git package
+{{ if ne .profile "personal" }}## System One Git package
 
 [System One](./system-one/README.md) is included once in personal and
 axon-work-computer settings. Its local directory is docs-only, not a loader;
@@ -33,7 +33,7 @@ codemode are separate. See the guide for native typed forms, selection
 lifecycle, separate accounting and the 30-second deadline / per-operation
 `maxRetries:2`. Source reconciliation does not authorize apply or installation.
 
-## Setup
+{{ end }}## Setup
 
 Work in the chezmoi source tree. From any cwd, list this directory:
 
@@ -115,17 +115,16 @@ notify hook.
 ### `create_` files
 
 Chezmoi `create_` sources write the destination only when it does not already
-exist. Examples: [auto-compact/create_config.json](./auto-compact/create_config.json),
-{{- if ne .profile "personal" }}
+exist. Examples: [auto-compact/create_config.json](./auto-compact/create_config.json){{ if ne .profile "personal" }},
 [goal/create_config.json](./goal/create_config.json),
-{{- end }}
-[openrouter-gate/create_config.json](./openrouter-gate/create_config.json). After the first apply,
+[openrouter-gate/create_config.json](./openrouter-gate/create_config.json){{ end }}. After the first apply,
 interactive edits to that dest file stay machine-local. Do not expect
 `chezmoi apply` to reset them.
 
 [web-search/modify_config.json.tmpl](./web-search/modify_config.json.tmpl) instead
 manages the personal profile's search provider, Codex model, and reasoning effort
 on every apply, preserving other config fields and existing work-profile settings.
+{{- if ne .profile "personal" }}
 
 ### Codex Fast
 
@@ -150,7 +149,6 @@ Pi does not save a session file until it contains a conversation message.
 A pre-chat toggle survives reload in memory, but cannot be resumed after
 quitting an empty session. Historical branches without a Fast snapshot
 initialize from the current default when first visited.
-{{- if ne .profile "personal" }}
 
 ### Auto session name
 
@@ -208,18 +206,18 @@ Gates live in the repo-root `.chezmoiignore`:
 
 | Path | Who receives it |
 | --- | --- |
-| [system-one](./system-one/README.md) (docs only) | `personal` and `axon-work-computer` |
+{{ if ne .profile "personal" }}| [system-one](./system-one/README.md) (docs only) | `personal` and `axon-work-computer` |
 | [openrouter-gate](./openrouter-gate/README.md) | `personal` only |
-| [claude-compat-guard](./claude-compat-guard/README.md) | `personal` only |
+{{ end }}| [claude-compat-guard](./claude-compat-guard/README.md) | `personal` only |
 | [axon-playbook](./axon-playbook/README.md) | `axon-work-computer` only |
 {{ if ne .profile "personal" }}| [auto session name](#auto-session-name) (package in settings) | `personal` only |
-{{ else }}| goal, inspect-prompt, passage-review (terminal extras) | `axon-work-computer` only |
+{{ else }}| goal, inspect-prompt, passage-review, catalog-overlay-nudge, learnings-monitor, subagent, system-one, winnow-local | `axon-work-computer` only |
 {{ end }}| shartifact-vouch (runs the artifact gate on tool calls) | `personal` only |
 {{ if eq .profile "personal" }}| t3-text-gate (checks the public text in T3's own pull request and issue tools) | `personal` only |
-{{ end }}| [learnings-monitor](./learnings-monitor/README.md) | `personal` and `axon-work-computer`; Termux skips `.pi` |
+{{ end }}{{ if ne .profile "personal" }}| [learnings-monitor](./learnings-monitor/README.md) | `personal` and `axon-work-computer`; Termux skips `.pi` |
 | [system-one](./system-one/README.md) (docs; package in settings) | `personal` and `axon-work-computer`; Termux skips `.pi` |
 | [winnow-local](./winnow-local/README.md) | `personal` and `axon-work-computer`; Termux skips `.pi` |
-| [coordinator-helper-gate](./coordinator-helper-gate/README.md) | `personal` and `axon-work-computer`; Termux skips `.pi`. Does nothing where the coordinator checkout is absent |
+{{ end }}| [coordinator-helper-gate](./coordinator-helper-gate/README.md) | `personal` and `axon-work-computer`; Termux skips `.pi`. Does nothing where the coordinator checkout is absent |
 | [bash-default-timeout](./bash-default-timeout/README.md) | `personal` and `axon-work-computer`; Termux skips `.pi` |
 | [lead-turn-end](./lead-turn-end/README.md) | `personal` and `axon-work-computer`; Termux skips `.pi` |
 | [refuse-pattern-kill](./refuse-pattern-kill/README.md) | `personal` and `axon-work-computer`; Termux skips `.pi` |
@@ -236,25 +234,29 @@ READMEs already in this tree:
 - [claude-compat-guard](./claude-compat-guard/README.md)
 - [coordinator-helper-gate](./coordinator-helper-gate/README.md)
 - [hindsight](./hindsight/README.md)
-- [openrouter-gate](./openrouter-gate/README.md)
-- [refuse-pattern-kill](./refuse-pattern-kill/README.md)
-- [catalog-overlay-nudge](./catalog-overlay-nudge/README.md)
 {{- if ne .profile "personal" }}
+- [openrouter-gate](./openrouter-gate/README.md)
+{{- end }}
+- [refuse-pattern-kill](./refuse-pattern-kill/README.md)
+{{- if ne .profile "personal" }}
+- [catalog-overlay-nudge](./catalog-overlay-nudge/README.md)
 - [goal](./goal/README.md)
 - [inspect-prompt](./inspect-prompt/README.md)
 {{- end }}
 - [lead-turn-end](./lead-turn-end/README.md)
+{{- if ne .profile "personal" }}
 - [learnings-monitor](./learnings-monitor/README.md)
 - [subagent](./subagent/README.md)
-{{- if ne .profile "personal" }}
 - [passage-review](./passage-review/README.md)
 {{- end }}
 - [web-search](./web-search/README.md)
+{{- if ne .profile "personal" }}
 - [system-one](./system-one/README.md)
 - [winnow-local](./winnow-local/README.md) (local Winnow server: setup and launch)
 
 `subagent` is currently a config overlay (`config.json` with
 `maxSubagentDepth`); it has no `index.ts` yet.
+{{- end }}
 
 ## Validation
 
@@ -268,9 +270,9 @@ cd ./hindsight && node --test
 
 Other in-tree suites today: `auto-compact/index.test.ts`, `axon-playbook/index.test.ts`,
 `shartifact-vouch/index.test.ts` (`node --test`; a stub adapter, plus the real one from this tree), {{ if eq .profile "personal" }}`t3-text-gate/index.test.ts`, {{ end }}`browse-only/index.test.ts` (the Pi adapter of the shared browse-only hook; needs `dot_local/share/agent-harness/hooks/browse_only_hook.py` from the same tree),
-`goal/helpers.test.ts`, `hindsight/index.test.ts`, `inspect-prompt/index.test.ts`,
+{{ if ne .profile "personal" }}`goal/helpers.test.ts`, `hindsight/index.test.ts`, `inspect-prompt/index.test.ts`,
 `openrouter-gate/index.test.ts`, `coordinator-helper-gate/index.test.ts` (run with `node --experimental-strip-types --disable-warning=ExperimentalWarning --test`),
 `web-search/config.test.ts`, `web-search/codex.test.ts`, and
 `learnings-monitor/` (`node --test`).
 `catalog-overlay-nudge` and `subagent` do not have tests yet. `passage-review`
-has `index.test.ts`.
+has `index.test.ts`.{{ else }}`hindsight/index.test.ts`, `coordinator-helper-gate/index.test.ts`, `web-search/config.test.ts` and `web-search/codex.test.ts`.{{ end }}

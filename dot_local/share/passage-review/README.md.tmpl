@@ -159,7 +159,7 @@ changed snapshot fails closed. Files are created user-private. The library is
 local data and is not automatically synced. Set `XDG_DATA_HOME` before
 invoking the command to use another local library root.
 
-## Pi entry point
+{{ if ne .profile "personal" }}## Pi entry point
 
 The optional Pi `/review` entry point in
 `dot_pi/private_agent/extensions/passage-review/README.md` (relative to the
@@ -168,7 +168,7 @@ chezmoi source root) passes the latest assistant text to
 standalone command runs. The extension only provides this source entry point;
 the CLI owns snapshots, notes, state, and export.
 
-## Troubleshooting
+{{ end }}## Troubleshooting
 
 - `passage-review` is missing: check the profile-specific wrapper path under
   `~/.local/bin` on desktop or `~/bin` on Termux, and that its directory is on

@@ -426,6 +426,11 @@ def expected_outputs(source, profile, execute, variants):
         return ("# Home agent instructions (Pi global)\n\n" + agents + "\n\n" + pi_policy
                 + "\n\n## Authority\n" + authority)
 
+    def pi_append():
+        # Render the profile-specific wrapper, then append the independent canonical bytes.
+        wrapper = (pi / "APPEND_SYSTEM.md.tmpl").read_text().split("{{ include ", 1)[0]
+        return execute(wrapper) + guide
+
     build = {
         "claude-main": lambda: claude() + common,
         "claude-worker": lambda: claude() + agents + "\n\n" + policy,
@@ -433,7 +438,7 @@ def expected_outputs(source, profile, execute, variants):
         "cursor": cursor,
         "gemini": lambda: common,
         "pi-agents": pi_agents,
-        "pi-append": lambda: (pi / "APPEND_SYSTEM.md.tmpl").read_text().split("{{", 1)[0] + guide,
+        "pi-append": pi_append,
     }
     return {variant: build[variant]() for variant in variants}
 
@@ -649,7 +654,6 @@ NOT_GUARDS = {
     "playbook-context": "the same, in Claude Code",
     "hook.ts": "the coordinator's own hooks, where its checkout is",
     "hindsight": "recalls memory by itself; elsewhere the agent calls the memory tools, as the instructions say",
-    "openrouter-gate": "for a model service that only Pi uses",
     "claude-compat-guard": "for the way Pi reaches Claude models",
     "catalog-overlay-nudge": "for Pi's own model list",
     "auto-compact": "Pi's own way to shorten a history",
