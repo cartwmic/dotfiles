@@ -411,12 +411,16 @@ class PrivateWordHelpers(Units):
         fields, _, _ = K._sent_parts_multi([("raw-field", "input[threads][][body]=first"), ("raw-field", "input[threads][][body]=second"),
                                             ("field", "input[comments][][body]=@" + self.file("t", "third"))], "graphql")
         self.assertEqual(K._review_inline_texts([fields["input"]]), ["third", "first", "second"])
-        self.unreadable("unreadable-text", "api", K._sent_parts_multi, [("field", "body=hi {repo}")], "repos/o/r/issues/5/comments")
+        for ph in ("hi {repo}", "hi :repo", "HEAD:branch", ":owner"):
+            ph_fields, _, _ = K._sent_parts_multi([("field", "body=" + ph)], "repos/o/r/issues/5/comments")
+            self.assertIsInstance(ph_fields["body"], K.PlaceholderValue, ph)
+            self.unreadable("unreadable-text", "api", K._text_value, "api", ph_fields["body"])
         for bad in ({"comments": K.UNKNOWN}, {"comments": [K.UNKNOWN]}, {"comments": [{"body": K.UNKNOWN}]}, {"threads": [{"body": []}]}):
             self.unreadable("unreadable-text", "review", K._review_inline_texts, [bad])
 
     def test_node_repo_and_host_matching(self):
         self.assertEqual(K._node_repo({"data": {"node": {"repository": {"nameWithOwner": "o/r"}}}}), "o/r")
+        self.assertEqual(K._node_repo({"data": {"node": {"discussion": {"repository": {"nameWithOwner": "o/r"}}}}}), "o/r")
         for bad in (None, {}, {"data": None}, {"data": {"node": None}}, {"data": {"node": {"repository": None}}}, {"data": {"node": {"repository": {"nameWithOwner": "bad"}}}}):
             self.assertEqual(K._node_repo(bad), K.UNKNOWN_REPO, bad)
         self.assertTrue(K._same_host("github.com", {}))
@@ -425,6 +429,18 @@ class PrivateWordHelpers(Units):
         self.assertTrue(K._same_host("ghe.example", {"GH_HOST": "ghe.example"}))
         self.assertEqual(K._endpoint_host("https://api.github.com/repos/o/r/issues/5/comments", [], {}), "github.com")
         self.assertEqual(K._endpoint_host("repos/o/r/issues/5/comments", [("hostname", "ghe.example")], {}), "ghe.example")
+
+    def test_snapshot_value_flag_tables_match_the_wrapper(self):
+        cli_longs, cli_shorts = set(), {}
+        for cmd in (("pr", "comment"), ("issue", "comment"), ("pr", "review")):
+            longs, shorts = W.flag_table(*cmd)
+            cli_longs |= {k for k, takes in longs.items() if takes}
+            cli_shorts.update({s: l for s, l in shorts.items() if longs[l]})
+        self.assertEqual(K._CLI_VALUE_FLAGS, cli_longs)
+        self.assertEqual(K._CLI_VALUE_SHORTS, cli_shorts)
+        api_longs, api_shorts = W.flag_table("api", "")
+        self.assertEqual(K._API_VALUE_FLAGS, {k for k, takes in api_longs.items() if takes})
+        self.assertEqual(K._API_VALUE_SHORTS, {s: l for s, l in api_shorts.items() if api_longs[l]})
 
 
 if __name__ == "__main__":

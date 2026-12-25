@@ -485,9 +485,9 @@ def advice(kind, api):
 
 # --- private-words: personal only (begin) ---
 UNKNOWN_REPO = "unknown.invalid/unknown"
-PLACEHOLDERS = {"{owner}", ":owner", "{repo}", ":repo"}
-FIELD_PLACEHOLDER = re.compile(r"\{(?:owner|repo|branch)\}")
-NODE_ID_FIELDS = ("subjectId", "id", "pullRequestId", "pullRequestReviewId", "pullRequestReviewThreadId", "pullRequestReviewCommentId", "inReplyTo", "discussionId")
+PLACEHOLDERS = {"{owner}", ":owner", "{repo}", ":repo", "{branch}", ":branch"}
+FIELD_PLACEHOLDER = re.compile(r":(?:owner|repo|branch)\b|\{(?:owner|repo|branch)\}")
+NODE_ID_FIELDS = ("subjectId", "id", "pullRequestId", "pullRequestReviewId", "pullRequestReviewThreadId", "pullRequestReviewCommentId", "inReplyTo", "discussionId", "commentId")
 EXTRA_REST = tuple(re.compile(_REPO + path, re.I) for path in (r"commits/[^/]+/comments", r"comments/[^/]+"))
 EXTRA_MUTATIONS = {"addDiscussionComment", "updateDiscussionComment"}
 NODE_REPO_QUERY = (
@@ -499,17 +499,33 @@ NODE_REPO_QUERY = (
     " ... on PullRequestReviewComment { repository { nameWithOwner } }"
     " ... on PullRequestReviewThread { repository { nameWithOwner } }"
     " ... on Discussion { repository { nameWithOwner } }"
-    " ... on DiscussionComment { repository { nameWithOwner } }"
+    " ... on DiscussionComment { discussion { repository { nameWithOwner } } }"
     " ... on Commit { repository { nameWithOwner } }"
     " ... on CommitComment { repository { nameWithOwner } }"
     " } }"
 )
 
-# Value flags for rewriting file arguments in call.args before gh runs (must match scripts/gh-wrapper FLAGS).
+# Value flags for rewriting file arguments in call.args before gh runs (checked against scripts/gh-wrapper FLAGS in test_gh_comment_units.py).
 _CLI_VALUE_FLAGS = {"attach", "body", "body-file", "repo"}
 _CLI_VALUE_SHORTS = {"b": "body", "F": "body-file", "R": "repo"}
 _API_VALUE_FLAGS = {"cache", "field", "header", "hostname", "input", "jq", "method", "preview", "raw-field", "template"}
 _API_VALUE_SHORTS = {"F": "field", "H": "header", "q": "jq", "X": "method", "p": "preview", "f": "raw-field", "t": "template"}
+_DISCUSSION_FLAGS = {"body": True, "body-file": True, "delete": False, "edit": False, "repo": True, "yes": False, "help": False}
+_DISCUSSION_SHORTS = {"b": "body", "F": "body-file", "R": "repo", "h": "help"}
+
+
+class PlaceholderValue:
+    """An inline `-F` field value holding `{owner}`, `{repo}`, `{branch}`, `:owner`, `:repo` or `:branch`: refused only when it lands in posted comment/review text."""
+
+    def __init__(self, raw):
+        self.raw = raw
+
+
+def _text_value(kind, val):
+    """Like as_text(), but refuses a PlaceholderValue when it reaches posted comment or review text."""
+    if isinstance(val, PlaceholderValue):
+        raise Unreadable(kind, "unreadable-text", "inline -F field holds an owner, repo or branch placeholder that gh expands before posting; use -f for literal text or -F key=@FILE")
+    return as_text(kind, val)
 
 
 def _put_multi(doc, key, val):
@@ -520,7 +536,6 @@ def _put_multi(doc, key, val):
     cur = doc
     for i, name in enumerate(names[:-1]):
         if name == "":
-            # Shouldn't happen at root, handled below when next segment is ""
             return
         nxt = names[i + 1]
         if nxt == "":
@@ -545,7 +560,7 @@ def _put_multi(doc, key, val):
 
 
 def _sent_parts_multi(flags, endpoint):
-    """Like sent_parts(), preserving repeated `[]` array fields and flagging inline `-F` placeholders that gh expands."""
+    """Like sent_parts(), preserving repeated `[]` array fields and marking inline `-F` placeholders as PlaceholderValue (judged only if used as posted text)."""
     fields, query = {}, {}
     for name in ("raw-field", "field"):
         for kv in gh_policy.values(flags, name):
@@ -554,9 +569,9 @@ def _sent_parts_multi(flags, endpoint):
                 _put_multi(fields, key[:-2], [])
             elif name == "field" and val.startswith("@"):
                 _put_multi(fields, key, FileValue(val[1:]))
+            elif name == "field" and FIELD_PLACEHOLDER.search(val):
+                _put_multi(fields, key, PlaceholderValue(val))
             else:
-                if name == "field" and FIELD_PLACEHOLDER.search(val):
-                    raise Unreadable("api", "unreadable-text", "inline -F field holds a {owner}, {repo} or {branch} placeholder that gh expands before posting; use -f for literal text or -F key=@FILE")
                 _put_multi(fields, key, val)
     for key, val in parse_qsl(endpoint.partition("?")[2], keep_blank_values=True):
         _put_multi(query, key, val)
@@ -593,6 +608,27 @@ def _filled_deep(val, variables):
     return val
 
 
+def _checked_bodies(kind, documents):
+    return [_text_value(kind, d["body"]) for d in documents if d.get("body") is not None]
+
+
+def _checked_body_or_refuse(kind, documents):
+    texts = _checked_bodies(kind, documents)
+    if not texts:
+        raise no_text(kind, "the call names no `body`")
+    return texts
+
+
+def _checked_review_bodies(documents):
+    texts = [t for t in _checked_bodies("review", documents) if t.strip()]
+    if texts:
+        return texts
+    events = {_text_value("review", d["event"]).upper() for d in documents if d.get("event") is not None}
+    if events <= {"APPROVE"} and not any(d.get("comments") or d.get("threads") for d in documents):
+        return []
+    raise Unreadable("review", "no-header", "the review has no main text, and that is where the agent-written header goes")
+
+
 def _review_inline_texts(documents):
     """Every `body` inside `comments` and `threads` of a REST or GraphQL review (lists, single-object coercion, or FileValue JSON)."""
     texts = []
@@ -606,6 +642,8 @@ def _review_inline_texts(documents):
                     items = json.loads(file_text("review", items.path))
                 except ValueError:
                     raise no_text("review", "its review comments file is not valid JSON")
+            if isinstance(items, PlaceholderValue):
+                _text_value("review", items)
             if items is UNKNOWN:
                 raise no_text("review", "its review comments are not shown as plain text")
             if isinstance(items, dict):
@@ -619,14 +657,95 @@ def _review_inline_texts(documents):
                     val = item["body"]
                     if val is UNKNOWN or isinstance(val, (dict, list)):
                         raise no_text("review", "its review comment text is not shown as plain text")
-                    text = as_text("review", val)
+                    text = _text_value("review", val)
                     if text:
                         texts.append(text)
     return texts
 
 
-def _snapshot_file(path, state):
-    """Copy a regular file into the call's private snapshot directory so gh posts the exact checked bytes. Non-regular or missing paths stay unchanged so file_text refuses them."""
+def _parse_discussion_comment(args):
+    """(flags, positionals) if args is a `gh discussion comment` command (with optional leading -R/--repo), else None. Returns (None, None) on an unreadable flag."""
+    if not args:
+        return None
+    i, lead = 0, []
+    while i < len(args) and args[i].startswith("-"):
+        a = args[i]
+        if a in ("-R", "--repo") and i + 1 < len(args):
+            lead += [("repo", args[i + 1])]
+            i += 2
+        elif a.startswith("--repo="):
+            lead += [("repo", a[len("--repo="):])]
+            i += 1
+        elif re.match(r"^-R.", a):
+            lead += [("repo", a[2:].lstrip("="))]
+            i += 1
+        else:
+            return None
+    if i >= len(args) or args[i] != "discussion":
+        return None
+    i += 1
+    while i < len(args) and args[i].startswith("-"):
+        a = args[i]
+        if a in ("-R", "--repo") and i + 1 < len(args):
+            lead += [("repo", args[i + 1])]
+            i += 2
+        elif a.startswith("--repo="):
+            lead += [("repo", a[len("--repo="):])]
+            i += 1
+        elif re.match(r"^-R.", a):
+            lead += [("repo", a[2:].lstrip("="))]
+            i += 1
+        else:
+            return (None, None) if "comment" in args[i:] else None
+    if i >= len(args) or args[i] != "comment":
+        return None
+    flags, positionals = list(lead), []
+    i += 1
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            positionals += args[i + 1:]
+            break
+        if a.startswith("--"):
+            name, eq, val = a[2:].partition("=")
+            if name not in _DISCUSSION_FLAGS:
+                return None, None
+            if _DISCUSSION_FLAGS[name] and not eq:
+                if i + 1 >= len(args):
+                    return None, None
+                i += 1
+                flags.append((name, args[i]))
+            else:
+                flags.append((name, val if eq else None))
+        elif a.startswith("-") and len(a) > 1:
+            j = 1
+            while j < len(a):
+                if a[j] not in _DISCUSSION_SHORTS:
+                    return None, None
+                name = _DISCUSSION_SHORTS[a[j]]
+                if _DISCUSSION_FLAGS[name]:
+                    rest = a[j + 1:]
+                    if rest:
+                        flags.append((name, rest[1:] if rest.startswith("=") else rest))
+                    elif i + 1 < len(args):
+                        i += 1
+                        flags.append((name, args[i]))
+                    else:
+                        return None, None
+                    break
+                if a[j + 1:j + 2] == "=":
+                    flags.append((name, a[j + 2:]))
+                    break
+                flags.append((name, None))
+                j += 1
+        else:
+            positionals.append(a)
+        i += 1
+    return flags, positionals
+
+
+def _snapshot_file(path, state, call):
+    """Copy a regular file into the call's private snapshot directory so gh posts the exact checked bytes. Registers _checked_dir on creation so cleanup runs even on failure."""
     if path == "-" or re.match(r"/dev/(?:stdin$|fd/)|/proc/[^/]+/fd/", os.path.abspath(path)):
         return path
     try:
@@ -647,6 +766,7 @@ def _snapshot_file(path, state):
         os.close(fd)
     if state["dir"] is None:
         state["dir"] = tempfile.mkdtemp(prefix="gh-checked-")
+        call._checked_dir = state["dir"]
     dest = os.path.join(state["dir"], "f%d" % state["n"])
     state["n"] += 1
     out = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -662,25 +782,35 @@ def _snapshot_file(path, state):
 
 def _snapshot_call(call):
     """Snapshot every regular file argument (`--body-file`, `--input`, `-F key=@path`) before any check reads it, rewriting call.args and call.parsed to point at the private copy."""
-    if not hasattr(call, "args") or call.parsed is None:
+    if not hasattr(call, "args"):
         return
-    flags, positionals = call.parsed
-    if any(name == "help" for name, _ in flags):
-        return
-    api = call.klass == "api" or call.klass.startswith("api ")
-    if api:
-        endpoint = positionals[0] if positionals else ""
-        path = rest_path(endpoint)
-        method = call.klass.split(" ")[1] if " " in call.klass else ""
-        is_gql = path.lower() in ("graphql", "api/graphql")
-        is_rest = method not in ("GET", "HEAD", "DELETE") and (any(f.fullmatch(path) for f, _ in REST) or any(f.fullmatch(path) for f in EXTRA_REST))
-        if not (is_gql or is_rest) or not any(n in ("input", "field") for n, _ in flags):
+    disc = _parse_discussion_comment(call.args) if call.parsed is None and call.klass == "unrecognised" else None
+    if disc is not None:
+        dflags, _ = disc
+        if dflags is None or switched_on(dflags, "help") or switched_on(dflags, "delete") or not any(n == "body-file" for n, _ in dflags):
             return
-    elif call.klass in ("pr comment", "issue comment", "pr review"):
-        if switched_on(flags, "delete-last") or not any(n == "body-file" for n, _ in flags):
-            return
+        api = False
+        flags, positionals = dflags, None
     else:
-        return
+        if call.parsed is None:
+            return
+        flags, positionals = call.parsed
+        if any(name == "help" for name, _ in flags):
+            return
+        api = call.klass == "api" or call.klass.startswith("api ")
+        if api:
+            endpoint = positionals[0] if positionals else ""
+            path = rest_path(endpoint)
+            method = call.klass.split(" ")[1] if " " in call.klass else ""
+            is_gql = path.lower() in ("graphql", "api/graphql")
+            is_rest = method not in ("GET", "HEAD", "DELETE") and (any(f.fullmatch(path) for f, _ in REST) or any(f.fullmatch(path) for f in EXTRA_REST))
+            if not (is_gql or is_rest) or not any(n in ("input", "field") for n, _ in flags):
+                return
+        elif call.klass in ("pr comment", "issue comment", "pr review"):
+            if switched_on(flags, "delete-last") or not any(n == "body-file" for n, _ in flags):
+                return
+        else:
+            return
 
     val_flags = _API_VALUE_FLAGS if api else _CLI_VALUE_FLAGS
     val_shorts = _API_VALUE_SHORTS if api else _CLI_VALUE_SHORTS
@@ -691,13 +821,13 @@ def _snapshot_call(call):
         if api and name == "field":
             k, eq, v = raw.partition("=")
             if eq and v.startswith("@"):
-                new_val = "%s=@%s" % (k, _snapshot_file(v[1:], state))
+                new_val = "%s=@%s" % (k, _snapshot_file(v[1:], state, call))
                 replaced.append((name, new_val))
                 return new_val
             replaced.append((name, raw))
             return raw
         if (api and name == "input") or (not api and name == "body-file"):
-            new_val = _snapshot_file(raw, state)
+            new_val = _snapshot_file(raw, state, call)
             replaced.append((name, new_val))
             return new_val
         return raw
@@ -745,12 +875,12 @@ def _snapshot_call(call):
         i += 1
 
     if state["dir"] is not None:
-        call._checked_dir = state["dir"]
         call.args = new_args
-        it = iter(replaced)
-        target_names = ("input", "field") if api else ("body-file",)
-        new_flags = [(n, next(it)[1]) if n in target_names and v is not None else (n, v) for n, v in flags]
-        call.parsed = (new_flags, positionals)
+        if call.parsed is not None:
+            it = iter(replaced)
+            target_names = ("input", "field") if api else ("body-file",)
+            new_flags = [(n, next(it)[1]) if n in target_names and v is not None else (n, v) for n, v in flags]
+            call.parsed = (new_flags, positionals)
 
 
 def _api_host_args(flags):
@@ -779,18 +909,13 @@ def _rest_repo(call, path, endpoint, flags, environ):
     m = re.match(r"repos/([^/]+)/([^/]+)/", path, re.I)
     if m:
         owner, repo = m.group(1), m.group(2)
+        if not _same_host(_endpoint_host(endpoint, flags, environ), environ):
+            return UNKNOWN_REPO
         if owner.lower() in PLACEHOLDERS or repo.lower() in PLACEHOLDERS:
-            if not _same_host(_endpoint_host(endpoint, flags, environ), environ):
-                return UNKNOWN_REPO
-            doc, _ = gh_policy.read_json(call, "api", *_api_host_args(flags), "repos/{owner}/{repo}")
+            doc, _ = gh_policy.read_json(call, "api", *_api_host_args(flags), "repos/%s/%s" % (owner, repo))
             full = str((doc if isinstance(doc, dict) else {}).get("full_name") or "")
-            if not re.fullmatch(r"[^/\s]+/[^/\s]+", full):
-                return None
-            cur_owner, cur_repo = full.split("/", 1)
-            owner = cur_owner if owner.lower() in PLACEHOLDERS else owner
-            repo = cur_repo if repo.lower() in PLACEHOLDERS else repo
-            return "%s/%s" % (owner, repo)
-        return "%s/%s" % (owner, repo) if _same_host(_endpoint_host(endpoint, flags, environ), environ) else UNKNOWN_REPO
+            return full if re.fullmatch(r"[^/\s]+/[^/\s]+", full) else None
+        return "%s/%s" % (owner, repo)
     m = re.match(r"repositories/(\d+)/", path, re.I)
     if m:
         if not _same_host(_endpoint_host(endpoint, flags, environ), environ):
@@ -802,12 +927,28 @@ def _rest_repo(call, path, endpoint, flags, environ):
 
 
 def _node_repo(doc):
-    """OWNER/REPO from a `node(id: $id)` GraphQL answer, or UNKNOWN_REPO when it cannot be read."""
-    node = ((doc if isinstance(doc, dict) else {}).get("data") or {})
-    node = node.get("node") if isinstance(node, dict) else None
-    repo = node.get("repository") if isinstance(node, dict) else None
+    """OWNER/REPO from a `node(id: $id)` GraphQL answer (including DiscussionComment.discussion.repository), or UNKNOWN_REPO when it cannot be read."""
+    data = (doc if isinstance(doc, dict) else {}).get("data")
+    node = data.get("node") if isinstance(data, dict) else None
+    if not isinstance(node, dict):
+        return UNKNOWN_REPO
+    repo = node.get("repository")
+    if not isinstance(repo, dict):
+        disc = node.get("discussion")
+        repo = disc.get("repository") if isinstance(disc, dict) else None
     full = str((repo if isinstance(repo, dict) else {}).get("nameWithOwner") or "")
     return full if re.fullmatch(r"[^/\s]+/[^/\s]+", full) else UNKNOWN_REPO
+
+
+def _checked_mutation_texts(kind, sent):
+    unseen = "its text is not in the query or its variables as plain text"
+    if not isinstance(sent, dict) or sent.get("body") is UNKNOWN or any(isinstance(sent.get("body"), t) for t in (dict, list)):
+        raise no_text(kind, unseen)
+    if kind == "review":
+        if UNKNOWN in [sent.get(name) for name in ("event", "comments", "threads")]:
+            raise no_text(kind, unseen)
+        return _checked_review_bodies([sent]) + _review_inline_texts([sent])
+    return _checked_body_or_refuse(kind, [sent])
 
 
 def _graphql_groups(call, flags, endpoint, environ, extra_only=False):
@@ -834,9 +975,7 @@ def _graphql_groups(call, flags, endpoint, environ, extra_only=False):
             continue
         kind = MUTATIONS.get(name, "either-comment")
         inp = _filled_deep(arguments, variables).get("input", UNKNOWN)
-        mut_texts = [t for _, t in mutation_posts(kind, inp)]
-        if kind == "review":
-            mut_texts += _review_inline_texts([inp])
+        mut_texts = _checked_mutation_texts(kind, inp)
         if not mut_texts:
             continue
         node_id = next((inp[k] for k in NODE_ID_FIELDS if isinstance(inp, dict) and isinstance(inp.get(k), str) and inp[k]), None)
@@ -849,6 +988,29 @@ def _graphql_groups(call, flags, endpoint, environ, extra_only=False):
             repo = UNKNOWN_REPO
         by_repo.setdefault(repo, []).extend(mut_texts)
     return list(by_repo.items())
+
+
+def _discussion_repo(call, flags, positionals, environ):
+    """OWNER/REPO for `gh discussion comment`, UNKNOWN_REPO for another host/unresolved node, or None when gh cannot say."""
+    target = positionals[0] if positionals else ""
+    url = re.match(r"https?://([^/\s]+)/([^/\s]+/[^/\s]+)/discussions/", target)
+    if url:
+        return url[2] if _same_host(url[1], environ) else UNKNOWN_REPO
+    if target and not target.isdigit():
+        doc, _ = gh_policy.read_json(call, "api", "graphql", "-f", "query=" + NODE_REPO_QUERY, "-f", "id=" + target)
+        return _node_repo(doc)
+    repos = gh_policy.values(flags, "repo")
+    if repos:
+        val = repos[-1].strip()
+        m = re.match(r"^(?:https?://)?([^/\s]+)/([^/\s]+/[^/\s]+?)(?:\.git)?/?$", val)
+        if m:
+            return m[2] if _same_host(m[1], environ) else UNKNOWN_REPO
+        if re.fullmatch(r"[^/\s]+/[^/\s]+", val):
+            return val
+        return None
+    doc, _ = gh_policy.read_json(call, "api", "repos/{owner}/{repo}")
+    full = str((doc if isinstance(doc, dict) else {}).get("full_name") or "")
+    return full if re.fullmatch(r"[^/\s]+/[^/\s]+", full) else None
 
 
 def _run_public_text_check(repo, texts, environ):
@@ -869,9 +1031,11 @@ def _run_public_text_check(repo, texts, environ):
         return "check-not-run", "public-text-check did not run (%s)" % type(e).__name__, None
 
 
-def _extra_api_private_words(call, environ):
-    """True when an uncovered `gh api` call (commit comment or discussion comment) should be checked for private words."""
-    if call.parsed is None or not call.klass.startswith("api "):
+def _extra_private_words(call, environ):
+    """True when an uncovered call (`gh discussion comment`, or `gh api` commit/discussion comment) should be checked for private words."""
+    if call.parsed is None:
+        return call.klass == "unrecognised" and hasattr(call, "args") and _parse_discussion_comment(call.args) is not None
+    if not call.klass.startswith("api "):
         return False
     flags, positionals = call.parsed
     if any(name == "help" for name, _ in flags):
@@ -888,13 +1052,26 @@ def private_words(call, rule, environ, extra_only=False):
     """Every comment, reply, review, edit, commit comment, discussion comment or closing/reopening note an agent sends is read by public-text-check first, as its other public texts are; text that check does not pass is refused.
     gh itself says which repository the call goes to, so --repo, GH_REPO, a URL and the checkout count as they do for the post. The check lets a private repository be. Unlike the header check, this one asks GitHub."""
     api = call.klass.startswith("api")
+    disc = _parse_discussion_comment(call.args) if extra_only and call.parsed is None and hasattr(call, "args") else None
     is_note = COMMANDS.get(call.klass, ("",))[0] == "note"
     what = "note" if is_note else "text"
-    cmd_name = "api" if api else call.klass
+    cmd_name = "discussion comment" if disc is not None else ("api" if api else call.klass)
+    log_klass = "discussion comment" if disc is not None else call.klass
     reason = said = None
     pass_reason = "read"
     try:
-        if api:
+        if disc is not None:
+            dflags, dpos = disc
+            if dflags is None:
+                raise Unreadable("discussion", "unreadable-call", "its flags cannot be read before gh runs")
+            if switched_on(dflags, "help") or switched_on(dflags, "delete"):
+                return
+            texts = body_flags("discussion", dflags)
+            if not texts:
+                raise no_text("discussion", "it has no text, or gh would ask for one")
+            repo = _discussion_repo(call, dflags, dpos, environ)
+            groups = [(repo, texts)] if repo else None
+        elif api:
             flags, positionals = call.parsed
             endpoint = positionals[0] if positionals else ""
             path = rest_path(endpoint)
@@ -907,9 +1084,9 @@ def private_words(call, rule, environ, extra_only=False):
                 docs = [d for d in (fields, query, *inputs) if d]
                 kind = next((k for form, k in REST if form.fullmatch(path)), None)
                 if kind == "review":
-                    texts = [t for _, t in api_review(docs)] + _review_inline_texts(docs)
+                    texts = _checked_review_bodies(docs) + _review_inline_texts(docs)
                 else:
-                    texts = [t for _, t in body_or_refuse(kind or "either-comment", docs)]
+                    texts = _checked_body_or_refuse(kind or "either-comment", docs)
                 repo = _rest_repo(call, path, endpoint, flags, environ)
                 groups = [(repo, texts)] if repo else None
         else:
@@ -936,7 +1113,7 @@ def private_words(call, rule, environ, extra_only=False):
         reason, said = e.reason, e.sentence
     except Exception as e:
         reason, said = "check-error", "private-words check failed (%s)" % type(e).__name__
-    gh_policy.log(rule, "refused" if reason else "allowed", call.klass, environ=environ, reason=reason or pass_reason)
+    gh_policy.log(rule, "refused" if reason else "allowed", log_klass, environ=environ, reason=reason or pass_reason)
     if reason:
         raise Stop(gh_policy.REFUSED, "gh-wrapper: refused `gh %s`: its %s was not passed as free of private details, and it would be public.\n%s" % (cmd_name, what, said))
 
@@ -956,7 +1133,7 @@ def before(call, rule, environ=os.environ):
     ruling = judge(call, marker)
     if ruling is None:
 # --- private-words: personal only (begin) ---
-        if marker and _extra_api_private_words(call, environ):
+        if marker and _extra_private_words(call, environ):
             private_words(call, "private-words", environ, extra_only=True)
 # --- private-words: personal only (end) ---
         return

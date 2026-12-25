@@ -43,6 +43,10 @@ if sys.argv[1:2] == ["api"] and sys.argv[2:3] == ["repos/{owner}/{repo}"]:
     said = os.environ.get("GH_REPO") or "o/r"
     print(json.dumps({"full_name": said}) if said != "o/gone" else "")
     sys.exit(0)
+if sys.argv[1:2] == ["api"] and sys.argv[2:3] == ["repos/{owner}/{owner}"]:
+    owner = (os.environ.get("GH_REPO") or "o/r").split("/")[0]
+    print(json.dumps({"full_name": "%s/%s" % (owner, owner)}))
+    sys.exit(0)
 if sys.argv[1:2] == ["api"] and sys.argv[2:3] == ["repositories/77"]:
     print(json.dumps({"full_name": "o/r"}))
     sys.exit(0)
@@ -50,10 +54,13 @@ if sys.argv[1:2] == ["api"] and sys.argv[2:3] == ["repositories/99"]:
     sys.exit(1)
 if sys.argv[1:3] == ["api", "graphql"] and any(a.startswith("id=") for a in sys.argv[3:]):
     nid = next(a[3:] for a in sys.argv[3:] if a.startswith("id="))
-    repo = {"NODE_PRIVATE": "o/hidden", "NODE_PUBLIC": "o/r"}.get(nid)
-    print(json.dumps({"data": {"node": {"repository": {"nameWithOwner": repo}} if repo else None}}))
+    repo = {"NODE_PRIVATE": "o/hidden", "NODE_PUBLIC": "o/r", "DC_PRIVATE": "o/hidden", "DC_PUBLIC": "o/r"}.get(nid)
+    if nid.startswith("DC_"):
+        print(json.dumps({"data": {"node": {"discussion": {"repository": {"nameWithOwner": repo}}} if repo else None}}))
+    else:
+        print(json.dumps({"data": {"node": {"repository": {"nameWithOwner": repo}} if repo else None}}))
     sys.exit(0)
-if sys.argv[1:2] == ["api"] and sys.argv[2:3] in (["repos/o/hidden"], ["repos/o/r"], ["repos/someone/other"]):
+if sys.argv[1:2] == ["api"] and sys.argv[2:3] in (["repos/o/hidden"], ["repos/o/r"], ["repos/o/o"], ["repos/someone/other"]):
     if os.environ.get("OVERWRITE_ON_LOOKUP"):
         p, _, txt = os.environ["OVERWRITE_ON_LOOKUP"].partition("=")
         open(p, "w").write(txt)
@@ -204,6 +211,22 @@ class CommandLine(Comments):
             handle.write(GOOD)
         for args in (["pr", "comment", "5", "--body-file", path], ["issue", "comment", "5", "--body-file", path], ["pr", "review", "5", "--comment", "--body-file", path]):
             with self.subTest(clean=args):
+                self.passed(self.run_gh(*args, env=env), args)
+        # gh discussion comment is checked for private words (inline, file with snapshot, URL, node ID, -R, --edit, --delete passes).
+        with open(path, "w") as handle:
+            handle.write(secret)
+        for args in (["discussion", "comment", "12", "-R", "o/r", "--body", "On zebra-host."],
+                     ["discussion", "comment", "12", "-R", "o/r", "--body-file", path],
+                     ["discussion", "comment", "https://github.com/o/r/discussions/12", "--body", "On zebra-host."],
+                     ["discussion", "comment", "DC_PUBLIC", "--edit", "--body", "On zebra-host."],
+                     ["discussion", "comment", "12", "-R", "o/r"]):      # no body -> interactive editor refused
+            with self.subTest(discussion_refused=args):
+                self.refused(self.run_gh(*args, env=env))
+        for args in (["discussion", "comment", "12", "-R", "o/r", "--body", "Clean discussion comment."],
+                     ["discussion", "comment", "12", "-R", "o/hidden", "--body", "On zebra-host."],
+                     ["discussion", "comment", "DC_PRIVATE", "--edit", "--body", "On zebra-host."],
+                     ["discussion", "comment", "DC_PUBLIC", "--delete", "--yes"]):
+            with self.subTest(discussion_passed=args):
                 self.passed(self.run_gh(*args, env=env), args)
         self.assertNotIn("zebra", json.dumps(self.policy_log()))
 
@@ -390,6 +413,8 @@ class Rest(Comments):
         # Private repository passes; GH_REPO drives {owner}/{repo}; unknown repository ID refuses.
         self.passed(self.run_gh("api", "repos/o/hidden/issues/5/comments", "-f", "body=" + secret, env=env), ["api", "repos/o/hidden/issues/5/comments", "-f", "body=" + secret])
         self.passed(self.run_gh("api", "repos/{owner}/{repo}/issues/5/comments", "-f", "body=" + secret, env=dict(env, GH_REPO="o/hidden")), ["api", "repos/{owner}/{repo}/issues/5/comments", "-f", "body=" + secret])
+        # repos/{owner}/{owner} resolves to o/o (public), not the private o/hidden checkout.
+        self.refused(self.run_gh("api", "repos/{owner}/{owner}/issues/5/comments", "-f", "body=" + secret, env=dict(env, GH_REPO="o/hidden")), "for o/o", "host name")
         self.refused(self.run_gh("api", "repositories/99/issues/5/comments", "-f", "body=" + GOOD, env=env), "gh does not say which repository")
         # Review inline comments are checked too, whether from --input JSON or repeated -f flags.
         reviews = "repos/o/r/pulls/5/reviews"
@@ -399,10 +424,12 @@ class Rest(Comments):
         clean_doc = self.doc({"event": "COMMENT", "body": GOOD, "comments": [{"path": "a.py", "line": 1, "body": "Clean inline note."}]})
         self.passed(self.run_gh("api", reviews, "--input", clean_doc, env=env), ["api", reviews, "--input", clean_doc])
         self.passed(self.run_gh("api", reviews, "--input", review_doc, env=dict(env, PUBLIC_TEXT_SKIP="made-up")), ["api", reviews, "--input", review_doc], allow_warn=True)
-        # Inline -F placeholders ({owner}, {repo}, {branch}) that gh expands are refused; -f and -F @file are literal and pass.
-        self.refused(self.run_gh("api", ISSUE_COMMENTS, "-F", "body=" + GOOD + " {repo}", env=env), "placeholder")
-        self.passed(self.run_gh("api", ISSUE_COMMENTS, "-f", "body=" + GOOD + " {repo}", env=env), ["api", ISSUE_COMMENTS, "-f", "body=" + GOOD + " {repo}"])
-        ph_file = self.body(GOOD + " {repo}")
+        # Inline -F placeholders (brace and colon forms) in posted text are refused; non-text fields, -f and -F @file pass.
+        for bad_ph in (GOOD + " {repo}", GOOD + " :repo", GOOD + " HEAD:branch", GOOD + " :owner"):
+            self.refused(self.run_gh("api", ISSUE_COMMENTS, "-F", "body=" + bad_ph, env=env), "placeholder")
+        self.passed(self.run_gh("api", ISSUE_COMMENTS, "-f", "body=" + GOOD + " {repo} :repo", env=env), ["api", ISSUE_COMMENTS, "-f", "body=" + GOOD + " {repo} :repo"])
+        self.passed(self.run_gh("api", ISSUE_COMMENTS, "-F", "other={repo}", "-f", "body=" + GOOD, env=env), ["api", ISSUE_COMMENTS, "-F", "other={repo}", "-f", "body=" + GOOD])
+        ph_file = self.body(GOOD + " {repo} :branch")
         self.passed(self.run_gh("api", ISSUE_COMMENTS, "-F", "body=@" + ph_file, env=env), ["api", ISSUE_COMMENTS, "-F", "body=@" + ph_file])
         # Commit comments are checked for private words (without requiring the PR/issue header).
         self.refused(self.run_gh("api", "repos/o/r/commits/abc123/comments", "-f", "body=On zebra-host.", env=env), "host name")
@@ -647,14 +674,23 @@ class GraphQL(Comments):
         multi_q = 'mutation($input: AddPullRequestReviewInput!) { addPullRequestReview(input: $input) { clientMutationId } }'
         self.refused(self.run_gh(*self.graphql(multi_q, "-f", "input[pullRequestId]=NODE_PUBLIC", "-f", "input[event]=COMMENT", "-f", "input[body]=" + GOOD,
                                                "-f", "input[threads][][body]=On zebra-host.", "-f", "input[threads][][body]=Clean second."), env=env), "host name")
-        # Inline -F placeholder in a GraphQL variable is refused.
+        # Inline -F placeholder in a GraphQL text variable is refused, while read queries and non-comment mutations using -F {owner}/{repo} pass.
         self.refused(self.run_gh(*self.graphql(mutation("addComment", args='subjectId: "NODE_PUBLIC", body: $b'), "-F", "b=" + GOOD + " {branch}"), env=env), "placeholder")
-        # Discussion comments are checked for private words (without requiring the PR/issue header).
+        self.refused(self.run_gh(*self.graphql(mutation("addComment", args='subjectId: "NODE_PUBLIC", body: $b'), "-F", "b=" + GOOD + " :repo"), env=env), "placeholder")
+        read_ph = self.graphql("query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { name } }", "-F", "owner={owner}", "-F", "name={repo}")
+        self.passed(self.run_gh(*read_ph, env=env), read_ph)
+        non_comment_mut = self.graphql('mutation($t: ID!) { resolveReviewThread(input: {threadId: $t}) { thread { isResolved } } }', "-F", "t={repo}")
+        self.passed(self.run_gh(*non_comment_mut, env=env), non_comment_mut)
+        # Discussion comments and edits (commentId + discussion.repository) are checked for private words.
         disc_pub = self.graphql('mutation { addDiscussionComment(input: {discussionId: "NODE_PUBLIC", body: "On zebra-host."}) { clientMutationId } }')
         disc_priv = self.graphql('mutation { addDiscussionComment(input: {discussionId: "NODE_PRIVATE", body: "On zebra-host."}) { clientMutationId } }')
+        disc_edit_priv = self.graphql('mutation { updateDiscussionComment(input: {commentId: "DC_PRIVATE", body: "On zebra-host."}) { clientMutationId } }')
+        disc_edit_pub = self.graphql('mutation { updateDiscussionComment(input: {commentId: "DC_PUBLIC", body: "On zebra-host."}) { clientMutationId } }')
         disc_clean = self.graphql('mutation { addDiscussionComment(input: {discussionId: "NODE_PUBLIC", body: "Clean discussion reply."}) { clientMutationId } }')
         self.refused(self.run_gh(*disc_pub, env=env), "host name")
+        self.refused(self.run_gh(*disc_edit_pub, env=env), "host name")
         self.passed(self.run_gh(*disc_priv, env=env), disc_priv)
+        self.passed(self.run_gh(*disc_edit_priv, env=env), disc_edit_priv)
         self.passed(self.run_gh(*disc_clean, env=env), disc_clean)
         self.assertNotIn("zebra", json.dumps(self.policy_log()))
 
