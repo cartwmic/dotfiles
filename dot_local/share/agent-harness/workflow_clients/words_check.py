@@ -146,7 +146,7 @@ def build_prompt(owner_text, candidate_text, item_title=""):
     return USER_PROMPT.format(scope=scope, owner=owner_text, text=candidate_text)
 
 
-def parse_runner_output(stdout):
+def reader_result(stdout):
     try:
         outer = json.loads(str(stdout or "").strip())
     except ValueError as exc:
@@ -155,7 +155,7 @@ def parse_runner_output(stdout):
         raise ReaderError("fresh reader output is not a JSON object", code="invalid-verdict")
     raw_cost = outer.get("total_cost_usd")
     cost = round(float(raw_cost), 6) if isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool) else None
-    if "loss" in outer:
+    if "loss" in outer or "untaken" in outer:
         verdict = outer
     elif isinstance(outer.get("result"), str):
         match = re.search(r"\{.*\}", outer["result"], re.S)
@@ -169,6 +169,11 @@ def parse_runner_output(stdout):
         raise ReaderError("fresh reader output has neither 'result' nor 'loss'", code="invalid-verdict")
     if not isinstance(verdict, dict):
         raise ReaderError("fresh reader verdict is not a JSON object", code="invalid-verdict")
+    return verdict, cost
+
+
+def parse_runner_output(stdout):
+    verdict, cost = reader_result(stdout)
     loss, words, how = verdict.get("loss"), verdict.get("words", ""), verdict.get("how", "")
     if not isinstance(loss, bool) or not isinstance(words, str) or not isinstance(how, str) or (loss and not flat(how)):
         raise ReaderError("fresh reader verdict fields invalid", code="invalid-verdict")
@@ -372,7 +377,7 @@ def load_shartifacts(urls):
     )
 
 
-def invoke_reader(model, effort, prompt):
+def invoke_reader(model, effort, prompt, system_prompt=SYSTEM_PROMPT):
     started = time.monotonic()
     runner = os.environ.get("WORDS_CHECK_RUNNER")
     timeout = float(os.environ.get("WORDS_CHECK_TIMEOUT") or RUNNER_SECONDS)
@@ -385,7 +390,7 @@ def invoke_reader(model, effort, prompt):
                 "claude", "-p", "--model", model, "--output-format", "json", "--tools", "",
                 "--setting-sources", "user", "--settings", '{"disableAllHooks":true}',
                 "--strict-mcp-config", "--no-session-persistence", "--disable-slash-commands",
-                "--system-prompt", SYSTEM_PROMPT,
+                "--system-prompt", system_prompt,
             ]
             if effort:
                 cmd += ["--effort", effort]

@@ -137,7 +137,7 @@ class PlaneItemTests(unittest.TestCase):
 
     def env(self, **extra):
         env = {"PATH": os.environ["PATH"], "PLANE_BASE_URL": "http://127.0.0.1:%d" % self.server.server_address[1], "PLANE_API_KEY": KEY,
-               "PLANE_ITEM_LOG": str(self.log), "HOME": self.tmp.name}
+               "PLANE_ITEM_LOG": str(self.log), "HOME": self.tmp.name, "SEAT_MODELS_BIN": "false"}
         env.update(extra)
         return env
 
@@ -324,6 +324,59 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual(r.returncode, 1, "no state of that name and none in the group")
         r = self.run_script("transition", "WORK-1", "--state", "Nowhere")
         self.assertEqual(r.returncode, 1, "without --group an unknown name still fails")
+
+    def comparison(self, result, *extra):
+        home = Path(self.tmp.name)
+        seat = home / "seat"
+        seat.write_text('import json\nprint(json.dumps({"instanceId":"claudeAgent","model":"test-opus"}))')
+        runner = home / "reader"
+        runner.write_text("import sys,json,pathlib\npathlib.Path(sys.argv[1]).write_text(sys.stdin.read())\nprint(" +
+                          repr(json.dumps({"result": result, "total_cost_usd": 0.02})) + ")")
+        prompt = home / "input"
+        r = self.run_script("add", "WORK", "--title", "Compare", "--finished-when", "Options compared", "--who", "lead", *extra,
+                            SEAT_MODELS_BIN=str(seat), WORDS_CHECK_RUNNER=f"{sys.executable} {runner} {prompt}")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r, prompt
+
+    def test_comparison_is_private_and_never_changes_the_promise(self):
+        r, prompt = self.comparison('{"untaken":["explain the risks"]}', "--said", "off-t3: meeting", "--words", "Compare both and explain risks")
+        self.assertEqual(r.stdout, "WORK-6 added\n")
+        self.assertIn("explain the risks", r.stderr)
+        self.assertNotIn("explain the risks", self.state["items"][-1]["description_html"])
+        self.assertNotIn("risks", self.log.read_text())
+        self.assertEqual(self.rows()[-1]["comparison"], "missing")
+        self.assertIn("Options compared", json.loads(prompt.read_text())["accepted_or_answered"])
+
+    def test_whole_message_or_only_the_exact_passage(self):
+        import sqlite3
+        store = Path(self.tmp.name) / ".t3/userdata"
+        store.mkdir(parents=True)
+        original = "Compare both and explain risks. Also book a train."
+        with sqlite3.connect(store / "statev2.sqlite") as db:
+            db.execute("CREATE TABLE orchestration_v2_projection_messages(thread_id,message_id,role,created_at,payload_json)")
+            db.execute("INSERT INTO orchestration_v2_projection_messages VALUES('t','m','user','2026-12-25T01:00:00.000Z',?)",
+                       (json.dumps({"createdBy": "user", "text": original}),))
+        for words in (None, "Compare both and explain risks."):
+            r, prompt = self.comparison('{"untaken":[]}', "--said", "t3:t/m", *(["--words", words] if words else []))
+            self.assertEqual(r.stderr, "")
+            self.assertEqual(json.loads(prompt.read_text())["original"], words or original)
+            self.assertTrue(self.state["items"][-1]["description_html"].startswith("<p>" + (words or original) + "</p>"))
+
+        with sqlite3.connect(store / "statev2.sqlite") as db:
+            db.execute("UPDATE orchestration_v2_projection_messages SET payload_json=?", (json.dumps({"createdBy": "user", "text": "[quote](t3-citation://v1/x?text=Options&comment=Compare+both)"}),))
+        _, prompt = self.comparison('{"untaken":[]}', "--said", "t3:t/m", "--words", "Compare both")
+        self.assertEqual(json.loads(prompt.read_text())["original"], "Compare both")
+
+    def test_unavailable_reader_and_switch_keep_the_task(self):
+        r, prompt = self.comparison("bad", "--said", "off-t3: meeting", "--words", "Compare both")
+        self.assertIn("not checked", r.stderr)
+        prompt.unlink()
+        switch = Path(self.tmp.name) / ".config/agent-harness/plane-compare.off"
+        switch.parent.mkdir(parents=True)
+        switch.touch()
+        r, prompt = self.comparison("bad", "--said", "off-t3: meeting", "--words", "Compare both")
+        self.assertEqual(r.stderr, "")
+        self.assertFalse(prompt.exists())
 
     def add(self, *more, project="WORK"):
         return self.run_script("add", project, "--title", "Refunds by text", "--words", "let me text <you> for a refund", "--said", "t3:thread-1/msg-1",
