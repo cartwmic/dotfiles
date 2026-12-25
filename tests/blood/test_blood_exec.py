@@ -23,6 +23,7 @@ import source_tree  # noqa: E402
 from work_data import WORK_DATA  # noqa: E402
 
 BLOOD_EXEC = ROOT / "dot_local/bin/executable_blood-exec"
+AGENT_REFUSE = ROOT / "dot_local/bin/executable_agent-refuse"
 DMAT_SHIM = ROOT / "dot_local/bin/executable_design-matrix"
 
 
@@ -125,9 +126,20 @@ class BloodExecDispatchTests(unittest.TestCase):
         self.assertEqual(r4.stdout, "FALLBACK|2|--fb-flag|nohome\n")
 
     def test_rejects_bad_usage_and_path_traversal(self) -> None:
+        guard_log = self.tmp / "guard.jsonl"
+        env = {
+            "HOME": str(self.home),
+            "PATH": "/usr/bin:/bin",
+            "AGENT_REFUSE": str(AGENT_REFUSE),
+            "AGENT_HARNESS_GUARD_LOG": str(guard_log),
+        }
         for bad_args in ([], ["a", "b"], ["bad/name", "echo", "--"], ["..", "echo", "--"], ["demo", "--"], ["demo", "echo", "no-sep"]):
-            r = subprocess.run([str(BLOOD_EXEC), *bad_args], capture_output=True, text=True, timeout=30)
-            self.assertEqual(r.returncode, 2, bad_args)
+            r = subprocess.run([str(BLOOD_EXEC), *bad_args], env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 2, (bad_args, r.stderr))
+            self.assertIn("blood-exec:", r.stderr)
+        rows = [json.loads(line) for line in guard_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertEqual(len(rows), 6)
+        self.assertTrue(all(row["tool"] == "blood-exec" and row["exit"] == 2 for row in rows))
 
     def test_design_matrix_wrapper_uses_blood_when_present_and_python_when_absent(self) -> None:
         shutil.copy2(DMAT_SHIM, self.local_bin / "design-matrix")
