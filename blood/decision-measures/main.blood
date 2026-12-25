@@ -201,11 +201,18 @@ priv fn query_day_counts(db_path: str, thread: str) -> Vec<DayCount> needs { Sql
 
 priv const HELP_TEXT: str = "usage: decision-measures [-h] [--log LOG] [--db DB] [--main-thread MAIN_THREAD] [--first FIRST] [--since SINCE]\n\nM1  wait per decision: stage `decision` rows `answered` (waitMs, per key).\nM2  share of answers that are `other` (a listed `other`, not a bad choice): the most in any 20 answers in a row (all of them when fewer than 20). Above 8: the cards are the wrong shape.\nM3  answers by `answeredBy` (the title of the signalling thread, stamped by T3). 0 page answers of the first 20: drop the page from the instructions.\nM4  Coordinator messages in Main per day: text starts `Coordinator:` or `Coordinator,` (exact case) and not `Coordinator: URGENT:`.\nM5  urgent messages per day: text starts `URGENT:` or `Coordinator: URGENT:` (exact case). Above 3 a day: tighten the urgent rule.\nM6  bad answers that got past T3: `answered` rows with choiceValid:false or reasonMissing:true (0 expected by design).\nM7  cards the owner merely dismissed: `answered` rows with choice `dismissed`. Above 1 in 5 of answered cards: change course.\nM8  lost answers: a failed reply or failed gate forward more than an hour old whose thread is in T3's record without the answer (or whose warning reached nobody). One is enough to change course. `m8_check` lists unjudgeable failures to inspect.\nM9  cards whose message T3 did not confirm in the Coordinator's thread (`postedIn` `main` or `nowhere`).\n"
 
-priv fn parse_opt_arg(args: [str], mut i: u64, flag: str) -> Option<str> {
+priv fn is_flag_like(s: str) -> bool {
+    s.len() > 1u64 && std.text.starts_with(s, "-")
+}
+
+priv fn parse_opt_arg(args: [str], mut i: u64, flag: str, allow_neg: bool) -> Option<str> {
     let a = args[i]
     if a == flag && i + 1u64 < args.len() {
-        i = i + 2u64
-        return .Some(args[i - 1u64].clone())
+        let next = args[i + 1u64]
+        if allow_neg || !is_flag_like(next) {
+            i = i + 2u64
+            return .Some(next.clone())
+        }
     }
     try {
         let v = std.text.strip_prefix(a, "${flag}=")?
@@ -226,13 +233,13 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
     let args = std.os.args()
     let i = 0u64
     while i < args.len() {
-        if parse_opt_arg(args.view_of(), mut i, "--log") is .Some(v) {
+        if parse_opt_arg(args.view_of(), mut i, "--log", false) is .Some(v) {
             log_path = v
-        } else if parse_opt_arg(args.view_of(), mut i, "--db") is .Some(v) {
+        } else if parse_opt_arg(args.view_of(), mut i, "--db", false) is .Some(v) {
             db_path = v
-        } else if parse_opt_arg(args.view_of(), mut i, "--main-thread") is .Some(v) {
+        } else if parse_opt_arg(args.view_of(), mut i, "--main-thread", false) is .Some(v) {
             main_thread = v
-        } else if parse_opt_arg(args.view_of(), mut i, "--first") is .Some(v) {
+        } else if parse_opt_arg(args.view_of(), mut i, "--first", true) is .Some(v) {
             let parsed = try { std.num.parse_i64(v)? } catch {
                 _ => {
                     std.sys.Stdio.eprintln("decision-measures: invalid --first: ${v}")
@@ -240,7 +247,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
                 }
             }
             first = if parsed <= 0 { 0u64 } else { parsed.to_u64() }
-        } else if parse_opt_arg(args.view_of(), mut i, "--since") is .Some(v) {
+        } else if parse_opt_arg(args.view_of(), mut i, "--since", false) is .Some(v) {
             let norm = try { utc_time(v)? } catch {
                 BadTime { input } => {
                     std.sys.Stdio.eprintln("decision-measures: not a date or time: '${input}' (use 2026-12-22 or 2026-12-22T10:00Z)")

@@ -14,6 +14,7 @@ import os
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -380,6 +381,25 @@ class Measures(unittest.TestCase):
         )
         self.assertEqual(r_fb.returncode, 0, r_fb.stderr)
         self.assertEqual(json.loads(r_fb.stdout)["answered"], 0)
+
+    def test_missing_or_flag_like_option_values_match_python(self):
+        assert self._binary is not None and self._state_dir is not None
+        py_script = REPO / "scripts/decision-measures.py"
+        env = {**os.environ, "XDG_STATE_HOME": self._state_dir.name}
+        for argv, want_rc in (
+            (["--log", "--db=history.sqlite"], 2),
+            (["--log", "-x"], 2),
+            (["--db", "--since=2026-12-22"], 2),
+            (["--main-thread", "-x"], 2),
+            (["--since", "--first", "5"], 2),
+            (["--first", "--db=history.sqlite"], 2),
+            (["--log"], 2),
+            (["--log=-nonexistent", "--db", str(self.dir / "none.sqlite")], 0),
+        ):
+            r_bl = subprocess.run([str(self._binary), *argv], capture_output=True, text=True, timeout=30, env=env)
+            r_py = subprocess.run([sys.executable, str(py_script), *argv], capture_output=True, text=True, timeout=30, env=env)
+            self.assertEqual(r_bl.returncode, want_rc, (argv, r_bl.stderr))
+            self.assertEqual(r_py.returncode, want_rc, (argv, r_py.stderr))
 
 
 if __name__ == "__main__":
