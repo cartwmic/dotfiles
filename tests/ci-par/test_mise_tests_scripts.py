@@ -196,6 +196,16 @@ class CoverTest(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stdout)
         self.assertIn("NOT RUN by any pool command: tests/agent-browser test_page.P.test_p", r.stdout)
 
+    def test_linux_only_no_shell_omission_is_checked_and_never_allows_overlap(self):
+        """A test listed in LINUX_ONLY_NO_SHELL may be omitted from the Mac pool when its suite is in scripts/ci-linux.sh, must not also run in the pool, and fails if the exclusion is stale."""
+        (self.root / "tests/hub/test_hub.py").write_text("import unittest\nclass GateTest(unittest.TestCase):\n    def test_g(self): pass\n")
+        r = self.cover(self.POOL)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("1 Linux-only no-shell omitted", r.stdout)
+        r2 = self.cover(self.POOL + [DISCOVER + " -s tests/hub -p " + "test_hub.py -k GateTest -v"])
+        self.assertEqual(r2.returncode, 1, r2.stdout)
+        self.assertIn("BOTH IN POOL AND LINUX_ONLY_NO_SHELL: tests/hub test_hub.GateTest.test_g", r2.stdout)
+
 
 class GoldenEffectsTest(unittest.TestCase):
     RECS = [{"family": "work-mac", "test": "t.A.test_x", "n": 0, "rc": 0, "stdout": "ok\n", "git": [["git", "status"]]},

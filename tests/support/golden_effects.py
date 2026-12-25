@@ -9,6 +9,7 @@ an edit to a file that the tests copy changes no record unless it changes a resu
 two runs of the same tree record the same bytes. scripts/golden-effects.py compares a capture with the locked golden: a change that makes either script cheaper must leave
 every record byte for byte as it was. Without GOLDEN_EFFECTS_DIR nothing changes.
 """
+import atexit
 import hashlib
 import inspect
 import json
@@ -27,6 +28,8 @@ REPO = str(Path(__file__).resolve().parents[2])
 TMPROOTS = {tempfile.gettempdir(), os.path.realpath(tempfile.gettempdir())}
 _seen = {}
 _installed = False
+_SHIM_DIR = None
+_LOG_SEQ = 0
 WORK_MODE_MARK = "# Work mode (axon-work-computer)"
 
 
@@ -83,15 +86,30 @@ def _text(b):
 def _state(root):
     """{path under root: (mode, bytes)} of every file, link and empty directory. Git's own folders and the logging shim are left out."""
     out = {}
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d != ".git" and not d.endswith(".git") and d != "golden-shim"]
-        for name in filenames + [d for d in dirnames if os.path.islink(os.path.join(dirpath, d))]:
-            p = os.path.join(dirpath, name)
-            st = os.lstat(p)
-            link = stat.S_ISLNK(st.st_mode)
-            out[os.path.relpath(p, root)] = ("link", os.readlink(p).encode()) if link else (oct(st.st_mode & 0o777), Path(p).read_bytes())
-        if dirpath != str(root) and not os.listdir(dirpath):
-            out[os.path.relpath(dirpath, root) + "/"] = ("dir", b"")
+    root_s = str(root)
+    prefix_len = len(root_s) + 1
+
+    def walk(dirpath):
+        has_entry = False
+        with os.scandir(dirpath) as it:
+            for entry in it:
+                has_entry = True
+                name = entry.name
+                p = entry.path
+                if entry.is_symlink():
+                    out[p[prefix_len:]] = ("link", os.readlink(p).encode())
+                elif entry.is_dir(follow_symlinks=False):
+                    if name == ".git" or name.endswith(".git") or name == "golden-shim":
+                        continue
+                    walk(p)
+                else:
+                    st = entry.stat(follow_symlinks=False)
+                    with open(p, "rb") as f:
+                        out[p[prefix_len:]] = (oct(st.st_mode & 0o777), f.read())
+        if not has_entry and dirpath != root_s:
+            out[dirpath[prefix_len:] + "/"] = ("dir", b"")
+
+    walk(root_s)
     return out
 
 
@@ -120,7 +138,21 @@ def _changes(before, after, roots, ids):
     return sorted(out)
 
 
+def _git_shim():
+    """One per-process logging git wrapper reused across runs (reads GOLDEN_GIT_LOG and GOLDEN_REAL_GIT from env)."""
+    global _SHIM_DIR
+    if _SHIM_DIR is None:
+        d = Path(tempfile.mkdtemp(prefix="golden-shim."))
+        atexit.register(shutil.rmtree, d, True)
+        wrapper = d / "git"
+        wrapper.write_text('#!/bin/sh\n{ printf git; for a in "$@"; do printf \'\\037%s\' "$a"; done; printf \'\\n\'; } >> "$GOLDEN_GIT_LOG"\nexec "$GOLDEN_REAL_GIT" "$@"\n')
+        wrapper.chmod(0o755)
+        _SHIM_DIR = d
+    return _SHIM_DIR
+
+
 def _run(*a, **kw):
+    global _LOG_SEQ
     argv = a[0] if a else kw.get("args")
     fam = family(argv)
     if not fam:
@@ -128,12 +160,13 @@ def _run(*a, **kw):
     env = dict(kw.get("env") or os.environ)
     home = Path(env["HOME"])
     root = home.parent if fam == "work-mac" else home
-    shim = Path(tempfile.mkdtemp(prefix="golden-shim."))
-    log = shim / "log"
+    shim = _git_shim()
+    _LOG_SEQ += 1
+    log = shim / ("log.%d" % _LOG_SEQ)
     real_git = shutil.which("git", path=env.get("PATH", ""))
     if real_git:
-        (shim / "git").write_text("#!/bin/sh\n{ printf git; for a in \"$@\"; do printf '\\037%%s' \"$a\"; done; printf '\\n'; } >> '%s'\nexec '%s' \"$@\"\n" % (log, real_git))
-        (shim / "git").chmod(0o755)
+        env["GOLDEN_GIT_LOG"] = str(log)
+        env["GOLDEN_REAL_GIT"] = real_git
         env["PATH"] = "%s:%s" % (shim, env.get("PATH", ""))
     kw["env"] = env
     # only a scratch root is listed (a run with the real HOME lists nothing)
@@ -146,6 +179,11 @@ def _run(*a, **kw):
     n = _seen.get(tid, 0)
     _seen[tid] = n + 1
     stdin = kw.get("input")
+    git_lines = log.read_text().splitlines() if log.exists() else []
+    try:
+        log.unlink()
+    except FileNotFoundError:
+        pass
     rec = {
         "family": fam, "test": tid, "n": n,
         "argv": [_norm(str(x), roots, ids) for x in argv[1:]] if fam == "work-mac" else ["sh", "-c", "<the work-mode script>"],
@@ -154,10 +192,9 @@ def _run(*a, **kw):
         "rc": r.returncode,
         "stdout": _norm(_text(r.stdout) or "", roots, ids),
         "stderr": _norm(_text(r.stderr) or "", roots, ids),
-        "git": [_norm(line, roots, ids).split("\x1f") for line in (log.read_text().splitlines() if log.exists() else [])],
+        "git": [_norm(line, roots, ids).split("\x1f") for line in git_lines],
         "files": _changes(before, _state(root), roots, ids) if scratch else None,
     }
-    shutil.rmtree(shim, ignore_errors=True)
     with open(os.path.join(DIR, "%s.%d.jsonl" % (fam, os.getpid())), "a") as f:
         f.write(json.dumps(rec, sort_keys=True) + "\n")
     return r

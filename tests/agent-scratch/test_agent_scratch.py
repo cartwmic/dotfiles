@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/support"))
 import zsh_startup  # noqa: E402
 import inproc  # noqa: E402
+import source_tree  # noqa: E402
 ENV_FILE = ROOT / "dot_config/agent-scratch/workshop.env"
 CREATE = ROOT / "run_onchange_after_81_agent_scratch_workshop.sh"
 MOVE = ROOT / "dot_local/user_scripts/executable_agent_tmp_move.py"
@@ -145,6 +146,18 @@ def old(path, hours=5):
 
 @unittest.skipUnless(shutil.which("lsof") and shutil.which("rsync") and shutil.which("git"), "needs lsof, rsync and git")
 class MoveScriptTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._proto_tmp = tempfile.TemporaryDirectory(prefix="agent-tmp-proto-")
+        cls._proto_repo = Path(cls._proto_tmp.name) / "repo"
+        cls._proto_repo.mkdir()
+        git("init", "-q", cwd=cls._proto_repo)
+        git("commit", "-q", "--allow-empty", "-m", "i", cwd=cls._proto_repo)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._proto_tmp.cleanup()
+
     def setUp(self):
         self.t = Path(tempfile.mkdtemp(prefix="agent-tmp-move-")).resolve()
         self.addCleanup(shutil.rmtree, self.t, ignore_errors=True)
@@ -152,9 +165,12 @@ class MoveScriptTest(unittest.TestCase):
         self.src.mkdir()
         self.dst.mkdir(parents=True)
         self.repo = self.t / "repo"
-        self.repo.mkdir()
-        git("init", "-q", cwd=self.repo)
-        git("commit", "-q", "--allow-empty", "-m", "i", cwd=self.repo)
+        if os.environ.get("CI_OLD_SUITE") == "1":
+            self.repo.mkdir()
+            git("init", "-q", cwd=self.repo)
+            git("commit", "-q", "--allow-empty", "-m", "i", cwd=self.repo)
+        else:
+            source_tree.clone_tree(self._proto_repo, self.repo)
         self.holders = []
         self.addCleanup(self.stop_holders)
 

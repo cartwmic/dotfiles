@@ -100,6 +100,8 @@ EMPTY_HOME.mkdir()
 
 def source():
     """A copy of the data and templates (a small source tree: chezmoi reads only what the tests need). The gates are the real ones."""
+    if os.environ.get("CI_OLD_SUITE") != "1":
+        return ROOT  # execute-template redirects ROOT to source_slice.source_for(stdin)
     dest = SCRATCH / "src"
     if not dest.exists():
         shutil.copytree(ROOT / ".chezmoitemplates", dest / ".chezmoitemplates")
@@ -115,7 +117,7 @@ def chezmoi(src, data, *args, stdin=None, home=None, cwd=None):
         cfg = Path(tmp) / "chezmoi.yaml"
         cfg.write_text(json.dumps({"data": data}))
         r = subprocess.run(["chezmoi", "--source", str(src), "--config", str(cfg), "--config-format", "yaml", *args],
-                           input=stdin, capture_output=True, text=True, timeout=120, env=dict(os.environ, HOME=str(home or HOME)))
+                           input=stdin, capture_output=True, text=True, timeout=120, env=source_tree.chezmoi_env(home or HOME))
     assert r.returncode == 0, r.stderr
     return r.stdout
 

@@ -23,7 +23,8 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 SCRIPT = Path(os.environ.get("WORK_MAC_SCRIPT", ROOT / "docs/work-mac/work-mac-instances.sh"))
 DOTFILES = Path(os.environ.get("DOTFILES_SRC", ROOT))
-REAL_CHEZMOI = shutil.which("chezmoi")
+REAL_CHEZMOI = os.environ.get("CI_OFFLINE_REAL_CHEZMOI") or shutil.which("chezmoi")
+REAL_GIT = os.environ.get("CI_OFFLINE_REAL_GIT") or shutil.which("git")
 GOLDEN_WORK = DOTFILES / "tests/instances/golden/local.coordinatord.work.plist"
 SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 LABEL = "local.coordinatord.work"
@@ -41,7 +42,7 @@ STUBS = {
                ' execute-template)\n  case "$*" in *--override-data*) if [ -n "${STUB_CHEZMOI_NO_OVERRIDE:-}" ]; then echo "chezmoi: unknown flag: --override-data" >&2; exit 1; fi;; esac\n  if [ -n "${STUB_CHEZMOI_LIE_EXTRA:-}" ]; then case "$*" in *\'"extraPath"\'*) exit 0;; esac; fi\n  if [ -n "${STUB_CHEZMOI_LIE_REPO:-}" ]; then case "$*" in *\'"repo"\'*) if [ -n "${STUB_LIE_TOUCH:-}" ]; then echo "# edited later" >> "$HOME/.config/chezmoi/chezmoi.yaml"; fi; exit 0;; esac; fi;;\nesac\nexec "$REAL_CHEZMOI" "$@"\n',
     "awk": '#!/bin/sh\nif [ -n "${STUB_AWK_TOUCH:-}" ]; then echo "# edited elsewhere" >> "$HOME/.config/chezmoi/chezmoi.yaml"; fi\nif [ -n "${STUB_AWK_CORRUPT:-}" ]; then /usr/bin/awk "$@" | sed "s/^# my chezmoi config/# changed by a bug/"; exit 0; fi\nexec /usr/bin/awk "$@"\n',
     "cp": '#!/bin/sh\nif [ -n "${STUB_CP_TOUCH_BAK:-}" ]; then for a in "$@"; do case "$a" in *.bak.*) /bin/cp "$@"; echo "# edited elsewhere" >> "$HOME/.config/chezmoi/chezmoi.yaml"; exit 0;; esac; done; fi\nif [ -n "${STUB_CP_FAIL_RENDERED:-}" ]; then for a in "$@"; do case "$a" in */rendered.plist) echo "cp: stub failure" >&2; exit 1;; esac; done; fi\nif [ -n "${STUB_CP_EMPTY_BAK:-}" ]; then for a in "$@"; do case "$a" in *.bak.*) : > "$a"; exit 0;; esac; done; fi\nif [ -n "${STUB_CP_FAIL_BAK:-}" ]; then for a in "$@"; do case "$a" in *.bak.*) echo "cp: stub failure" >&2; exit 1;; esac; done; fi\nexec /bin/cp "$@"\n',
-    "git": '#!/bin/sh\nif [ -n "${STUB_GIT_FAIL_STATUS:-}" ]; then for a in "$@"; do [ "$a" = status ] && exit 1; done; fi\nexec /usr/bin/git "$@"\n',
+    "git": '#!/bin/sh\nif [ -n "${STUB_GIT_FAIL_STATUS:-}" ]; then for a in "$@"; do [ "$a" = status ] && exit 1; done; fi\nexec "${REAL_GIT:-/usr/bin/git}" "$@"\n',
     "mv": '#!/bin/sh\nif [ -n "${STUB_MV_FAIL:-}" ]; then for a in "$@"; do case "$a" in *.${STUB_MV_FAIL}.*) echo "mv: stub failure" >&2; exit 1;; esac; done; fi\nexec /bin/mv "$@"\n',
     "date": '#!/bin/sh\nif [ -n "${STUB_DATE_FIXED:-}" ]; then echo 20260101-000000; exit 0; fi\nexec /bin/date "$@"\n',
     "id": '#!/bin/sh\nif [ -n "${STUB_ID_ROOT:-}" ] && [ "$*" = "-u" ]; then echo 0; exit 0; fi\nexec /usr/bin/id "$@"\n',
@@ -83,7 +84,7 @@ def _build_prototype(base, final, full=False):
                GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com", GIT_TERMINAL_PROMPT="0")
 
     def git(*args, cwd):
-        subprocess.run(["git", *args], cwd=str(cwd), check=True, capture_output=True, text=True, env=env)
+        subprocess.run([REAL_GIT or "git", *args], cwd=str(cwd), check=True, capture_output=True, text=True, env=env)
     seed = base / "seed"
     (seed / "dot_local/share/instances").mkdir(parents=True)
     shutil.copytree(DOTFILES / "dot_local/share/instances/launchd", seed / "dot_local/share/instances/launchd")
@@ -125,6 +126,8 @@ def _build_prototype(base, final, full=False):
     write_exec(coord / "scripts/work-instance-setup.sh", '#!/bin/sh\necho run >> "$HOME/SETUP_RAN"\nexit 1\n')
     for name, text in STUBS.items():
         write_exec((base / ("faults" if name in FAULT_STUBS else "bin")) / name, text)
+    if REAL_GIT and os.access(REAL_GIT, os.X_OK) and os.path.realpath(REAL_GIT) != "/usr/bin/git":
+        (base / "bin" / "git").symlink_to(REAL_GIT)
     for name in ("node", "git", "op"):
         write_exec(base / "tools" / name, "#!/bin/sh\nexit 0\n")
 
@@ -137,7 +140,7 @@ def prototype(full=False):
     shared = source_tree.shared_root()
     if shared is not None and not old_suite.OLD:
         key = hashlib.sha256(os.path.realpath(str(DOTFILES)).encode()).hexdigest()[:16]
-        prefix = "wmi-proto2-full-" if use_full else "wmi-proto2-"
+        prefix = "wmi-proto3-full-" if use_full else "wmi-proto3-"
         base = source_tree.build_once(Path(os.path.realpath(str(shared))) / (prefix + key), lambda part, final: _build_prototype(part, final, full=use_full))
     else:
         base = Path(os.path.realpath(tempfile.mkdtemp(prefix="wmi-proto.")))
@@ -187,7 +190,7 @@ class WorkMacTestCase(unittest.TestCase):
 
     # ---- fixtures
     def git(self, *args, cwd):
-        return subprocess.run(["git", *args], cwd=str(cwd), check=True, capture_output=True, text=True, env=self.genv).stdout.strip()
+        return subprocess.run([REAL_GIT or "git", *args], cwd=str(cwd), check=True, capture_output=True, text=True, env=self.genv).stdout.strip()
 
     def make_source(self):
         """The dotfiles source (a clone of a bare remote that holds one seed commit). Built once per process, then copied for each test: the copy
@@ -256,9 +259,13 @@ class WorkMacTestCase(unittest.TestCase):
     # ---- running
     def env(self, **extra):
         env = {k: v for k, v in os.environ.items() if not k.startswith(("XDG_", "COORDINATOR_DIR", "STUB_", "INSTANCES_"))}
-        env.pop("GIT_CONFIG_NOSYSTEM", None)
+        for k in ("GIT_CONFIG_NOSYSTEM", "https_proxy", "http_proxy", "all_proxy", "ALL_PROXY", "no_proxy"):
+            env.pop(k, None)
         faults = any(k.startswith("STUB_") for k in extra)
-        env.update(HOME=str(self.home), PATH="%s%s:%s" % (str(self.faults) + ":" if faults else "", self.bin, SYSTEM_PATH), STUB_DIR=str(self.stub), REAL_CHEZMOI=REAL_CHEZMOI, TMPDIR=str(self.base / "tmp"),
+        env.update(HOME=str(self.home), PATH="%s%s:%s" % (str(self.faults) + ":" if faults else "", self.bin, SYSTEM_PATH), STUB_DIR=str(self.stub),
+                   REAL_CHEZMOI=REAL_CHEZMOI, REAL_GIT=REAL_GIT or "/usr/bin/git", TMPDIR=str(self.base / "tmp"),
+                   GOGC="off", GOMEMLIMIT="256MiB", GOMAXPROCS="1",
+                   HTTPS_PROXY="http://127.0.0.1:1", HTTP_PROXY="http://127.0.0.1:1", NO_PROXY="",
                    INSTANCES_TOOL_PATH=str(self.tools), GIT_CONFIG_GLOBAL=str(self.base / "gitconfig"), GIT_CONFIG_SYSTEM=str(ROOT / "scripts/ci-offline/gitconfig"),
                    GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com")
         env.update({k: str(v) for k, v in extra.items()})
