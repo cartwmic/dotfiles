@@ -60,6 +60,12 @@ ADVISOR_LIMIT = (
 CLI_PROXY_LINE = "- Computer use runs through my cli proxy, like the other seats."
 WORK_ESCALATION_HEADING = "## Work escalation"
 PERSONAL_ESCALATION_HEADING = "## Escalation (native T3)"
+PERSONAL_ESCALATION = (
+    "A lead hands a decision up by sending it, with its recommendation, to the pinned Coordinator thread with `t3_thread_send`, "
+    "one question in plain words. The coordinator opens each decision for me as a `decision` T3 question card (T3's Workflows page, "
+    '"Questions waiting on you", or "what\'s open?" in Main) and keeps FYIs in its own thread. It does not use a question tool, '
+    "because that tool holds its pane. A worker still goes to its lead."
+)
 SENT_ALREADY = (
     "A message to a thread on another machine that ends with \"The linked environment's answer did not match this version\" has arrived there: "
     "look at that thread, and do not send it again."
@@ -68,6 +74,10 @@ MAIN_INBOX_HEADING = "## Main: what's open and what happened"
 MAIN_INBOX_TOKENS = ("load the `main-inbox` skill", "forwarding inbox-off decisions", "In Main (the Antigravity chat thread), for any inbox, status or check-in question")
 BLOOD_DEFAULT = "New programs are written in Blood; name the reason when one is not."
 SCHEDULE_HEADING = "## Scheduled work"
+SCHEDULE_RULE = (
+    "A schedule is agent work if a run starts or messages a model. On personal hosts, standing agent schedules run "
+    "as native T3 workflows (`~/.t3/workflows/`), and I approve each one first unless it is a one-off less than 24 hours out."
+)
 BAR_HEADING = "## The bar"
 WORK_NO_ROW_LINE = (
     "On this machine, never add a row for an employer repo to dotfiles (that would put its name in a public repo): "
@@ -150,6 +160,7 @@ class InstructionProfileTests(unittest.TestCase):
                 with self.subTest(harness=name, profile=profile):
                     text = render(template, profile)
                     is_personal = int(profile == "personal")
+                    self.assertEqual(text.count(PERSONAL_ESCALATION), is_personal)
                     self.assertEqual(text.count(PERSONAL_ESCALATION_HEADING), is_personal)
                     self.assertEqual(text.count(SENT_ALREADY), is_personal)
                     self.assertEqual(text.count(MAIN_INBOX_HEADING), is_personal)
@@ -172,6 +183,7 @@ class InstructionProfileTests(unittest.TestCase):
     def test_gemini_render_is_personal_only_and_native_t3(self):
         # dot_gemini/GEMINI.md.tmpl has no profile branches (it is ignored on every other profile in .chezmoiignore), so only personal is rendered.
         text = render(GEMINI, "personal")
+        self.assertEqual(text.count(PERSONAL_ESCALATION), 1)
         self.assertEqual(text.count(PERSONAL_ESCALATION_HEADING), 1)
         self.assertEqual(text.count(MAIN_INBOX_HEADING), 1)
         self.assertEqual(text.count(PERSONAL_TESTS), 1)
@@ -249,6 +261,7 @@ class InstructionProfileTests(unittest.TestCase):
                 with self.subTest(harness=name, profile=profile):
                     text = render(template, profile)
                     self.assertEqual(text.count(SCHEDULE_HEADING), int(profile == "personal"))
+                    self.assertEqual(text.count(SCHEDULE_RULE), int(profile == "personal"))
                     self.assertEqual("schedule-approvals.yaml" in text, profile == "personal")
 
     def test_bar_rule_and_table_in_every_harness(self):
