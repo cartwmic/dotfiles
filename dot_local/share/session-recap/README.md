@@ -211,7 +211,7 @@ identity/membership belong to the adapters that publish them, not this CLI.
 From the source root:
 
 ```sh
-PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s dot_local/share/session-recap -p 'test_*.py' -v
+kgate test dot_local/share/session-recap
 python3 tests/recap-proof/proof.py recap
 # test_requests.py drives the public CLI for fences, retry, recursion,
 # storage faults, owned descendants, broken pipes and detached host exit.

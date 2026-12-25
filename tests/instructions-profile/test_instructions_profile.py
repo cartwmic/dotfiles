@@ -302,23 +302,29 @@ class InstructionProfileTests(unittest.TestCase):
                     text = render(template, profile)
                     self.assertEqual(text.count(PERSONAL_TESTS), int(profile == "personal"))
         self.assertEqual(render(GEMINI, "personal").count(PERSONAL_TESTS), 1)
-        guides = (
-            "README.md",
-            "tests/README.md",
-            "docs/agent-desktop.md",
-            "docs/container-mode.md",
-            "docs/gh-wrapper.md",
-            "docs/kgate-split.md",
-            "docs/kgate.md",
-            "docs/leak-guard.md",
-            "docs/run-and-wake.md",
-            "docs/session-keepalive.md",
+        # Non-guide references that legitimately mention `python3 -m unittest discover`:
+        # CI/guard descriptions, historical proof receipts, commands already wrapped in `kgate --`, and external-repo skills.
+        allowed_mentions = {
+            "AGENTS.md": 2,
+            "docs/no-skip-gate.md": 2,
+            "dot_local/share/agent-harness/README.md.tmpl": 1,
+            "dot_local/share/agent-harness/canonical/skills/minimizing-prompt-compat-edits/SKILL.md": 1,
+            "tests/README.md": 2,
+        }
+        tracked = subprocess.check_output(
+            ["git", "ls-files", "*.md", "*.md.tmpl"], cwd=ROOT, text=True
+        ).splitlines()
+        found = {}
+        for rel in tracked:
+            content = (ROOT / rel).read_text(encoding="utf-8")
+            hits = [line.strip() for line in content.splitlines() if "python3 -m unittest discover" in line]
+            if hits:
+                found[rel] = len(hits)
+        self.assertEqual(
+            found,
+            allowed_mentions,
+            "Repo guides should name `kgate test <folder>` rather than bare `python3 -m unittest discover`",
         )
-        for rel in guides:
-            with self.subTest(guide=rel):
-                content = (ROOT / rel).read_text(encoding="utf-8")
-                self.assertIn("kgate test", content)
-                self.assertNotRegex(content, r"`python3 -m unittest discover -s tests/[A-Za-z0-9_-]+(?: -v)?`")
 
     def test_catch_me_up_is_written_from_the_collected_material_and_stands_alone(self):
         body = MAIN_SKILL.read_text(encoding="utf-8").split("\n---\n", 1)[1]

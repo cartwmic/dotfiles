@@ -73,14 +73,16 @@
   heavy       (agent host pod; Linux outside the pod)  a test, journey or stress run in the pod itself: `npm test` / `npm t` / `npm run test*` (and pnpm, yarn, bun,
               `yarn workspace <x> test`, `corepack pnpm test`), `vitest` (also `npx`, `bunx`, `pnpx`, `pnpm exec`, `npm exec`, `node .../vitest`),
               `python3 scripts/journeys.py` (also `uv run scripts/journeys.py`), `stress` and `stress-ng`, and a whole Python suite: `python3 -m unittest discover ...`
-              (any options), `python3 -m unittest` with no test name (it discovers) or with a module, class or file name, `python3 -m pytest` / `pytest` / `py.test` with no `::` node id and
+              (except `--help`/`-h`), `python3 -m unittest` with no test name (it discovers) or with a module, class or file name, `python3 -m pytest` / `pytest` / `py.test` with no `::` node id and
               no `-k` (a directory, a file or the lot), and this repo's suite drivers `scripts/ci-linux.sh`, `scripts/ci-par.py` and `scripts/test-changed` (also run by `sh`, `bash` or `python3`;
-              `test-changed --list` prints the selection and passes), a runner script by its file name (`linux_check.py`, `run_tests.py`, `run-tests.sh`, `ci-check.py`, `test_all.py`: a fixed set of shapes), and `--jobs N` (N above 1, also `-j N`)
+              `test-changed --list`/`--plain`/`--commands`/`--help` and `ci-par.py --help` without `--change-shard` print and pass), a runner script by its file name (`linux_check.py`, `run_tests.py`, `run-tests.sh`, `ci-check.py`, `test_all.py`: a fixed set of shapes), and `--jobs N` (N above 1, also `-j N`)
               over a test folder, whatever program starts it (`python3 tools/x.py --jobs 6 tests/t3-hub`; not `rg`, `grep`, `fd`, `find` or `git`, whose `-j` only reads files): the pod is shared
-              by every agent and the coordinator, so these run on the cluster (playbook 83fbe006); the refusal names `run-and-wake -- kgate -- <cmd>`.
+              by every agent and the coordinator, so these run on the cluster (playbook 83fbe006); the refusal shows the command rewritten as `run-and-wake -- kgate -- <cmd>`.
               Not refused: anything after `kgate` (it runs on the cluster), `scripts/kgate-journeys.sh`, typecheck, lint (also scripts named `typecheck:test`, `lint:test`),
+              help/version queries (`unittest --help`, `unittest discover --help`, `pytest --help`/`--version`, `vitest --help`/`--version`, `ci-par.py --help`, `test-changed --help`),
+              shell syntax checks (`sh -n`, `bash -n`, `--noexec`, `-o noexec`, including `-c` and heredocs),
               other runners (playwright; `make test` without `-j N`), `node script.ts`, git, and one test while editing: `python3 -m unittest pkg.module.Class.test_name` (a dotted name that ends in a
-              test method of a class, as many as you like), `pytest path::test_x`, `pytest -k expr`, and one test file run directly (`python3 tests/x/test_y.py`).
+              test method of a class, as many as you like, without redirects), `pytest path::test_x`, `pytest -k expr`, and one test file run directly (`python3 tests/x/test_y.py`).
               The spelling in the refusal and the guard log is fixed (`python3 -m unittest discover`, `pytest`, `ci-linux.sh`), never the directory, pattern or path typed.
               The pod is known by the `container` file beside this script (chezmoi renders it from container mode, true only there) or
               AGENT_HARNESS_CONTAINER=true. Outside the pod, on a personal Linux machine (the host's platform), the same commands are refused unless they run under
@@ -309,7 +311,7 @@ ONE_TEST = {{ if eq .profile "personal" }}"To run a test, type `kgate test <file
 
 HEAVY = (
     "`%s` is refused in agent sessions in the agent host pod: the pod is shared by every agent and the coordinator, and heavy jobs (tests, journeys, stress runs) run on the cluster (playbook 83fbe006). "
-    "Run it on kgate: `run-and-wake -- kgate -- <cmd>` (for example `run-and-wake -- kgate -- npm test`). "
+    "Run it as `%s` (in general: `run-and-wake -- kgate -- <cmd>`). "
     "If GitHub CI runs the same suite on the same commit, push and read CI instead of running it again. " + ONE_TEST
 )
 
@@ -355,7 +357,7 @@ def origin_of(directory):
         return None
 
 
-Cmd = namedtuple("Cmd", "words assigns under gated cwd seen piped argv stdin extra", defaults=(frozenset(), False, (), None, ()))
+Cmd = namedtuple("Cmd", "words assigns under gated cwd seen piped argv stdin extra raw_argv raw_assigns", defaults=(frozenset(), False, (), None, (), (), ()))
 # piped: the command is itself a member of a pipeline after the first (the join before it is exactly `|` or `|&` and no `{`, `if`, `do` ... opens a group in front of it), so a pipe is its stdin
 # unless it redirects it; a command a data runner (`xargs`) starts is not. argv: words with every redirect (and its target) taken out. stdin: what the command's own redirects make its stdin,
 # None when it has none: ("file", path), ("data",) for a here-string, a heredoc or `< <(...)`, ("other",) for `<&-`, `<&N`, `<>`, `0>f`. extra: the targets the redirects took out (a redirect
@@ -414,11 +416,12 @@ CWD_PROGRAMS = {"tmux", "screen", "systemd-run", "su", "login", "machinectl", "n
 DATA_RUNNERS = ("xargs", "parallel")  # run what follows once per input word, and once with no words when the input is empty
 
 
-def _strip_redirects(words):
-    """(argv, stdin, extra, tokens) of a command's words: argv without a redirect or its target; stdin what the last redirect of file descriptor 0 makes it (see Cmd), None when none;
-    extra the targets taken out, tokens the redirect words themselves in order. Scan keeps a redirect as one word with its target attached (`2>&1`, `<list`) or as an operator word followed by the target, and a heredoc as a lone `<<`
-    (it has already taken the delimiter)."""
-    argv, extra, tokens, stdin, i = [], [], [], None, 0
+def _parse_redirects(words, raw_words=None):
+    """(argv, stdin, extra, tokens, raw_argv) of a command's words: argv without a redirect or its target; stdin what the last redirect of file descriptor 0 makes it (see Cmd), None when none;
+    extra the targets taken out, tokens the redirect words themselves in order, raw_argv the raw source tokens aligned with argv (or empty when raw_words is absent or unaligned).
+    Scan keeps a redirect as one word with its target attached (`2>&1`, `<list`) or as an operator word followed by the target, and a heredoc as a lone `<<` (it has already taken the delimiter)."""
+    have_raw = raw_words is not None and len(raw_words) == len(words)
+    argv, raw_argv, extra, tokens, stdin, i = [], [], [], [], None, 0
     after_amp = False  # `&>` is bash only: in sh it ends the command in the background, so a `<` after it belongs to a command of its own and the search gets no input
     while i < len(words):
         word = words[i]
@@ -428,6 +431,8 @@ def _strip_redirects(words):
         amp = None if match else (None if word == "<(...)" else REDIR_AMP.match(word))
         if not match and not amp:
             argv.append(word)
+            if have_raw:
+                raw_argv.append(raw_words[start])
             continue
         after_here, after_amp = after_amp, after_amp or bool(amp)
         fd, op, target = ("", "&>", amp.group("arg")) if amp else (match.group("fd"), match.group("op"), match.group("arg"))
@@ -454,7 +459,12 @@ def _strip_redirects(words):
             stdin = ("file", target)
         else:
             stdin = ("other",)  # `<>`, `<&N`, `<&-`, `0>f`, `0>&1`
-    return argv, stdin, extra, tokens
+    return argv, stdin, extra, tokens, raw_argv
+
+
+def _strip_redirects(words):
+    """(argv, stdin, extra, tokens) of a command's words: see `_parse_redirects`."""
+    return _parse_redirects(words)[:4]
 
 
 PLACEHOLDER = re.compile(r"^\{(/|//|\.|/\.)?\}$")
@@ -566,7 +576,11 @@ class Walk:
                     before, opened = token, False
                 last = token
             words = _command_words(raw)
-            lead = raw[:len(raw) - len(words)]
+            lead_n = len(raw) - len(words)
+            lead = raw[:lead_n]
+            raw_src = scan.raw_commands[index] if index < len(scan.raw_commands) and len(scan.raw_commands[index]) == len(raw) else None
+            raw_lead = raw_src[:lead_n] if raw_src is not None else None
+            raw_cmd = raw_src[lead_n:] if raw_src is not None else None
             for word in lead:
                 top = blocks[-1] if blocks else None
                 if word == "then" and top == "if":
@@ -622,8 +636,12 @@ class Walk:
             if opens_function and words:  # `function f { ... }`: the name, then the body
                 functions.add(words[0])
                 words = words[1:]
+                if raw_cmd is not None:
+                    raw_cmd = raw_cmd[1:]
                 if words[:1] == ["{"]:
                     words = words[1:]
+                    if raw_cmd is not None:
+                        raw_cmd = raw_cmd[1:]
                     frames.append(("{", start, chain, end))
                     blocks.append(Block("func{", end))
                 else:
@@ -631,11 +649,12 @@ class Walk:
             if not words:
                 continue
             assigns = tuple(w for w in lead if ASSIGN.match(w))
+            raw_assigns = tuple(rw for w, rw in zip(lead, raw_lead) if ASSIGN.match(w)) if raw_lead is not None else ()
             gate = gated | self._and_listed(scan, index)
             seen = frozenset().union(*(Walk._checks(_command_words(c)) for c in scan.commands[:index]))
             piped, group_stdin = self._group(scan, index, raw, lead, tokens, before, opened)
             own = _strip_redirects(raw)[1]
-            self._command(words, assigns, under, gate, at, depth, scan, index, seen, piped, own if own is not None else group_stdin)
+            self._command(words, assigns, under, gate, at, depth, scan, index, seen, piped, own if own is not None else group_stdin, raw_cmd, raw_assigns)
             name = _base(words[0])
             in_function = any(kind.startswith("func") for kind in blocks)
             if len(words) == 1 and self._after_tokens(scan, index)[:2] == ["(", ")"]:
@@ -790,20 +809,24 @@ class Walk:
                     found.add(BODY_PAIR + body_file + "\0" + title)  # one check saw both, not a file from one check and a title from another
         return found
 
-    def _command(self, words, assigns, under, gated, cwd, depth, scan=None, index=None, seen=frozenset(), piped=False, stdin=None):
-        argv, own, extra, tokens = _strip_redirects(words)
+    def _command(self, words, assigns, under, gated, cwd, depth, scan=None, index=None, seen=frozenset(), piped=False, stdin=None, raw_words=None, raw_assigns=()):
+        argv, own, extra, tokens, raw_argv = _parse_redirects(words, raw_words)
         if not argv:
             return  # only redirects: no command
         words = argv + tokens  # the command first, its redirects after: `&> out </dev/null rg foo` and `rg foo </dev/null` read the same
         stdin = own if own is not None else stdin
-        self.cmds.append(Cmd(words, assigns, under, gated, cwd, seen, piped, tuple(argv), stdin, tuple(extra)))
+        self.cmds.append(Cmd(words, assigns, under, gated, cwd, seen, piped, tuple(argv), stdin, tuple(extra), tuple(raw_argv), raw_assigns))
         name, rest = _base(words[0]), words[1:]
+        rest_raw = (list(raw_argv[1:]) + list(tokens)) if len(raw_argv) == len(argv) else None
         if "kgate" in [_base(w) for w in rest]:
-            rest = rest[:[_base(w) for w in rest].index("kgate")]  # what follows runs on the cluster, not here
+            cut = [_base(w) for w in rest].index("kgate")
+            rest = rest[:cut]  # what follows runs on the cluster, not here
+            if rest_raw is not None:
+                rest_raw = rest_raw[:cut]
         if name == "kgate":
             return
         if name in WRAPPERS:
-            rest_argv, _, _, rest_tokens = _strip_redirects(rest)  # `timeout 5 </dev/null rg foo`: the redirect is the wrapper's, and the command it runs inherits it
+            rest_argv, _, _, rest_tokens, rest_raw_argv = _parse_redirects(rest, rest_raw)  # `timeout 5 </dev/null rg foo`: the redirect is the wrapper's, and the command it runs inherits it
             command, strings = unwrap(name, rest_argv)
             inner_under = under | {name} if name == "heavy-gate" and "--" in rest_argv[:len(rest_argv) - len(command)] else under
             for text in strings:
@@ -813,11 +836,15 @@ class Walk:
             if command:
                 if " " in command[0] or "\n" in command[0]:  # watch "sleep 1": the one argument is a whole command line
                     self._text(command[0], cwd, inner_under, gated, depth + 1)
-                options = rest_argv[:len(rest_argv) - len(command)]
+                opt_n = len(rest_argv) - len(command)
+                options = rest_argv[:opt_n]
                 more = tuple(w for w in options if ASSIGN.match(w))
+                more_raw = tuple(rw for w, rw in zip(options, rest_raw_argv[:opt_n]) if ASSIGN.match(w)) if len(rest_raw_argv) == len(rest_argv) else ()
                 keeps = name in STDIN_PASSES  # only these hand their own stdin on to the command; `xargs` hands it paths (or none), `script` and `unbuffer` a terminal, and any other program is not known to keep it
+                inner_raw = (list(rest_raw_argv[opt_n:]) + list(rest_tokens) + ([] if keeps else [NO_INPUT])) if len(rest_raw_argv) == len(rest_argv) else None
+                next_raw_assigns = (raw_assigns + more_raw) if len(raw_assigns) == len(assigns) and len(more_raw) == len(more) else ()
                 self._command(list(command) + rest_tokens + ([] if keeps else [NO_INPUT]), assigns + more, inner_under, gated, _wrapper_cwd(name, options, cwd, self.home), depth + 1,
-                              piped=piped and keeps, stdin=stdin if keeps else None)
+                              piped=piped and keeps, stdin=stdin if keeps else None, raw_words=inner_raw, raw_assigns=next_raw_assigns)
         if name not in WRAPPERS and name not in SHELLS and name not in HOME_SEARCHERS and name not in INERT and name not in LOCAL_ONLY_NOT and name not in ("mise", "eval", "cd", "pushd", "popd", "find", "fd"):
             self._embedded(argv, cwd, depth, raw=words)
         if name == "mise":
@@ -827,7 +854,7 @@ class Walk:
                 if w in ("-exec", "-execdir", "-ok", "-okdir", "-x", "--exec") and k + 1 < len(rest):
                     inherits = name == "find"  # find runs the command with find's own stdin (a pipe or a file it was given); fd's is not known, so it proves nothing
                     self._command(_exec_words(name, rest, k), assigns, under, gated, cwd, depth + 1, piped=piped and inherits, stdin=stdin if inherits else None)
-        if name in SHELLS:
+        if name in SHELLS and not _shell_noexec(argv):
             self._text(shell_script(words), cwd, under, gated, depth + 1)
             if scan is not None and index in scan.bodies:  # heredoc fed to a shell
                 self._text(scan.bodies[index], cwd, under, gated, depth + 1)
@@ -988,6 +1015,7 @@ FLAG_ROWS = {
     ("unittest", ""): "v:verbose,q:quiet,f:failfast,c:catch,b:buffer,k:=,durations=,locals,color,h:help",  # `python -m unittest`: every option it has; the rest are test names or `discover`
     ("unittest", "discover"): "s:start-directory=,p:pattern=,t:top-level-directory=",  # `python -m unittest discover`: its own options in addition to `unittest`
     ("pytest", ""): "k:=,m:=,p:=,c:=,o:=,W:=,n:=,r:=,deselect=,ignore=,ignore-glob=,maxfail=,rootdir=,confcutdir=,tb=,basetemp=,junitxml=,import-mode=,capture=,durations=,h:help,V:version",
+    ("vitest", ""): "r:root=,c:config=,t:testNamePattern=,reporter=,outputFile=,environment=,mode=,dir=,project=,pool=,maxWorkers=,minWorkers=,shard=,bail=,testTimeout=,hookTimeout=,retry=,sequence=,api=,browser=,coverage=,h:help,v:version",
     ("ci-par", ""): "per-test=,split==,shards==,hold=,hold-file=,change-path=,change-shard==,h:help",  # scripts/ci-par.py; --help prints usage and runs nothing
     ("test-changed", ""): "list,slow,plain,commands,h:help",  # scripts/test-changed in this repo; --plain and --commands only print (see _suite_driver)
     ("jobs", ""): "j:jobs=",  # any command's parallelism flag, read to catch `--jobs 6` over a test folder
@@ -1823,8 +1851,25 @@ def _suite_driver(script, args):
     return name
 
 
-def _python_spelling(python, run):
-    """The heavy spelling of a python command read by `_python_command`, else None: a unittest run that is not named single tests (or `--help`), a pytest run with no node id, `-k`, `--help` or `--version`,
+def _shell_noexec(words):
+    """True when a shell invocation (`sh`, `bash`, `zsh`) has `-n`, `--noexec` or `-o noexec` before `-c` or its script, so it only syntax-checks and runs nothing."""
+    read = normalise([("sh", "")], words[1:], until_positional=True)
+    for flag, value, _ in read.flags:
+        if flag == "c":
+            return False
+        if flag == "noexec" or (flag == "o" and value == "noexec"):
+            return True
+    return False
+
+
+def _vitest_spelling(spelling, args):
+    """`spelling` for a vitest run; `--help`/`-h` and `--version`/`-v` print and run no test."""
+    read = normalise([("vitest", "")], args)
+    return None if read.has("help") or read.has("version") else spelling
+
+
+def _python_spelling(python, run, has_redirect=False):
+    """The heavy spelling of a python command read by `_python_command`, else None: a unittest run that is not named single tests without redirects (or `--help`), a pytest run with no node id, `-k`, `--help` or `--version`,
     journeys.py and the suite drivers."""
     kind, target, rest = run
     if kind == "script":
@@ -1841,7 +1886,7 @@ def _python_spelling(python, run):
         if read.has("help"):
             return None
         names = read.positional
-        return None if names and all(UNITTEST_ONE_TEST.fullmatch(one) for one in names) else "%s -m unittest" % python
+        return None if (not has_redirect and names and all(UNITTEST_ONE_TEST.fullmatch(one) for one in names)) else "%s -m unittest" % python
     return _pytest_spelling("%s -m pytest" % python, rest) if target == "pytest" else None
 
 
@@ -1858,11 +1903,19 @@ def _parallel_over_tests(args):
     return bool(jobs and jobs.isdigit() and int(jobs) > 1 and any(TEST_FOLDER.search(word) for word in read.positional))
 
 
-def _heavy_spelling(words):
-    """The heavy command in words (`npm test`, `npx vitest`, ...), else None. Only the command position counts."""
+def _js_first(words):
+    """(first positional word, remaining words after it) from JS runner words, skipping `("js", "")` options."""
+    read = normalise([("js", "")], words, until_positional=True)
+    return (read.positional[0], read.positional[1:] + list(read.tail)) if read.positional else (None, [])
+
+
+def _heavy_spelling(words, has_redirect=False):
+    """The heavy command in words (`npm test`, `npx vitest`, ...), else None. Only the command position counts; `words` has redirects stripped (`cmd.argv`)."""
     name = _base(words[0])
     args = _js_args(words[1:])
-    if name in ("vitest", "stress", "stress-ng", "journeys.py"):
+    if name == "vitest":
+        return _vitest_spelling("vitest", words[1:])
+    if name in ("stress", "stress-ng", "journeys.py"):
         return name
     if name not in SEARCH_TOOLS and _parallel_over_tests(words[1:]):
         return PARALLEL_TESTS
@@ -1871,32 +1924,44 @@ def _heavy_spelling(words):
     if name in SUITE_DRIVERS or RUNNER_SCRIPT.fullmatch(name):
         return _suite_driver(name, words[1:])
     if name in SHELLS:  # sh scripts/ci-linux.sh (`sh -n` / `--noexec` / `-o noexec` only syntax-checks)
-        script = normalise([("sh", "")], words[1:], until_positional=True)
-        if script.has("noexec") or "noexec" in script.values("o"):
+        if _shell_noexec(words):
             return None
+        script = normalise([("sh", "")], words[1:], until_positional=True)
         return _suite_driver(script.positional[0], script.tail) if script.positional else None
     if name.startswith("python"):
         run = _python_command(words)
-        return _python_spelling(name, run) if run else None
-    if name in ("node", "nodejs") and args and _base(args[0]) in ("vitest", "vitest.mjs"):  # node node_modules/.bin/vitest run
-        return "%s vitest" % name
+        return _python_spelling(name, run, has_redirect=has_redirect) if run else None
+    if name in ("node", "nodejs"):  # node node_modules/.bin/vitest run
+        first, rest = _js_first(words[1:])
+        return _vitest_spelling("%s vitest" % name, rest) if first and _base(first) in ("vitest", "vitest.mjs") else None
     if name in ("corepack", "uv") and args:  # corepack pnpm test; uv run scripts/journeys.py
         inner = words[2:] if name == "uv" and args[0] == "run" else words[1:] if name == "corepack" else None
-        return _heavy_spelling(inner) if inner else None
+        return _heavy_spelling(inner, has_redirect=has_redirect) if inner else None
     if name in ("npx", "bunx", "pnpx"):
-        return "%s vitest" % name if args and _base(args[0]) == "vitest" else None
+        first, rest = _js_first(words[1:])
+        return _vitest_spelling("%s vitest" % name, rest) if first and _base(first) == "vitest" else None
     if name not in JS_RUNNERS or not args:
         return None
-    sub, more = args[0], args[1:]
-    if name == "yarn" and sub == "workspace" and len(more) >= 2:  # yarn workspace web test
-        sub, more = more[1], more[2:]
-    if sub in ("exec", "dlx", "x") and more and _base(more[0]) == "vitest":
-        return "%s %s vitest" % (name, sub)
-    if sub in ("run", "run-script", "rum", "urn") and more and _heavy_script(more[0]):
-        return "%s %s %s" % (name, sub, more[0])
+    sub, rest = _js_first(words[1:])
+    if name == "yarn" and sub == "workspace":  # yarn workspace web test
+        _pkg, after_pkg = _js_first(rest)
+        sub, rest = _js_first(after_pkg)
+    if not sub:
+        return None
+    more_first, more_rest = _js_first(rest)
+    if sub in ("exec", "dlx", "x") and more_first and _base(more_first) == "vitest":
+        return _vitest_spelling("%s %s vitest" % (name, sub), more_rest)
+    if sub in ("run", "run-script", "rum", "urn") and more_first and _heavy_script(more_first):
+        return "%s %s %s" % (name, sub, more_first)
     if sub in NPM_TEST or (name != "npm" and _heavy_script(sub)):
         return "%s %s" % (name, sub)
     return None
+
+
+def _shell_token(word, raw):
+    """A shell-safe token for a copyable refusal suggestion: keep the caller's raw token so `$VAR`, `~/` and globs still expand (and `'...'` stays quoted),
+    falling back to `shlex.quote(word)` when the raw text is unavailable or holds a newline or backtick."""
+    return raw if raw and "\n" not in raw and "`" not in raw else shlex.quote(word)
 
 
 class Matched(str):
@@ -1912,15 +1977,17 @@ def heavy_rule(walk, ctx):
     if not in_pod and (ctx.profile != "personal" or not (ctx.platform or sys.platform).startswith("linux")):
         return None
     for cmd in walk.cmds:
-        spelling = _heavy_spelling(cmd.words)
+        spelling = _heavy_spelling(list(cmd.argv), has_redirect=len(cmd.argv) != len(cmd.words))
         if not spelling and not in_pod and "heavy-gate" in cmd.under:
             spelling = "heavy-gate"
         if not spelling:
             continue
+        raw_assigns = cmd.raw_assigns if len(cmd.raw_assigns) == len(cmd.assigns) else (None,) * len(cmd.assigns)
+        raw_argv = cmd.raw_argv if len(cmd.raw_argv) == len(cmd.argv) else (None,) * len(cmd.argv)
+        prefix = ["env"] + [_shell_token(a, r) for a, r in zip(cmd.assigns, raw_assigns)] if cmd.assigns else []
+        gated = " ".join(["run-and-wake -- kgate --"] + prefix + [_shell_token(w, r) for w, r in zip(cmd.argv, raw_argv)])
         if in_pod:
-            return Matched(HEAVY % spelling, spelling)
-        argv = cmd.argv or cmd.words
-        gated = " ".join(["run-and-wake -- kgate --"] + list(cmd.assigns) + [shlex.quote(word) for word in argv])
+            return Matched(HEAVY % (spelling, gated), spelling)
         return Matched(HEAVY_UNGATED % (spelling, gated), spelling)
     return None
 

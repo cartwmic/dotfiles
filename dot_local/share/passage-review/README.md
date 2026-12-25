@@ -185,5 +185,5 @@ the CLI owns snapshots, notes, state, and export.
 ## Validation
 
 ```sh
-PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s dot_local/share/passage-review -p 'test_*.py' -v
+kgate test dot_local/share/passage-review
 ```

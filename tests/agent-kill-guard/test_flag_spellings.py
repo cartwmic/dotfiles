@@ -20,7 +20,12 @@ GATES = "ci-main-status --merge-gate coordinator && pr-body-check coordinator 5 
 def verdict(text, **kw):
     """(rule, message) the hook gives the command, or None when it is allowed."""
     found = base.bash_rules.refusal(text, base.bash_rules.Context(**dict(base.ctx(**kw)._asdict(), platform="linux")))
-    return (found[0], str(found[1])) if found else None
+    if not found:
+        return None
+    message = str(found[1])
+    if found[0] == "heavy":  # the heavy refusal echoes the typed command inside its copyable kgate suggestion
+        message = message.replace("`run-and-wake -- kgate -- %s`" % text, "`run-and-wake -- kgate -- <cmd>`")
+    return (found[0], message)
 
 
 # (name, Context keywords, the long form, its other spellings, the rule that refuses the long form or None when it is allowed)

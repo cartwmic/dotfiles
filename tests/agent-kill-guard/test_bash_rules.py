@@ -1668,26 +1668,60 @@ class HeavyOutsideThePod(unittest.TestCase):
             "python3 -m pytest --version 2>&1",
             "pytest --help",
             "pytest --version",
+            "vitest --help",
+            "vitest -h",
+            "vitest --version",
+            "vitest -v",
+            "vitest run --help",
+            "npx vitest --help",
+            "npx -y vitest --version",
+            "bunx vitest --help",
+            "pnpx vitest --version",
+            "node node_modules/.bin/vitest --version",
+            "nodejs node_modules/.bin/vitest --help",
+            "pnpm exec vitest --help",
+            "pnpm exec -- vitest --help",
+            "npm exec vitest --version",
+            "yarn exec vitest --help",
             "bash -n scripts/ci-linux.sh",
             "sh -n scripts/ci-linux.sh",
             "sh -en scripts/ci-linux.sh",
             "bash --noexec scripts/ci-linux.sh",
             "sh -o noexec scripts/ci-linux.sh",
             "sh -n scripts/ci-linux.sh 2>&1",
+            "bash -n -c 'python3 -m unittest discover -s tests/profiles'",
+            "bash -nc 'python3 -m unittest discover -s tests/profiles'",
+            "sh -o noexec -c 'pytest tests'",
+            "bash -n <<'EOF'\npython3 -m unittest discover -s tests/profiles\nEOF",
         )
         for text in allowed:
             with self.subTest(allowed=text):
                 self.assertIsNone(self.outside(text))
                 self.assertIsNone(check(text, container=True))
 
+        # Unquoted heredoc with backtick stays refused even under bash -n (outer shell expands it).
+        self.assertEqual(bash_rules.refusal("bash -n <<EOF\n`python3 -m unittest discover`\nEOF", ctx(container=True))[0], "heredoc")
+
         # Real tests and shell suite scripts that ignore --help or run preflight stay refused.
         still_refused = (
             ("python3 -m unittest test_ci_suite.TestCiSuiteRun.test_missing_chezmoi_refuses 2>&1", "python3 -m unittest"),
+            ("python3 -m unittest test_ci_suite.TestCiSuiteRun.test_missing_chezmoi_refuses > --help", "python3 -m unittest"),
             ("python3 -m unittest discover -s tests/profiles 2>&1", "python3 -m unittest discover"),
+            ("python3 -m unittest discover -s tests/profiles > --help", "python3 -m unittest discover"),
+            ("python3 -m unittest discover -s tests/profiles>--help", "python3 -m unittest discover"),
+            ("python3 -m pytest tests > --help", "python3 -m pytest"),
+            ("pytest tests > --version", "pytest"),
+            ("python3 scripts/ci-par.py tests/x > --help", "ci-par.py"),
+            ("vitest run > --help", "vitest"),
+            ("vitest --config --help", "vitest"),
+            ("npx vitest --config --help", "npx vitest"),
+            ("pnpm exec vitest -- --help", "pnpm exec vitest"),
             ("python3 tests/test-ledger/test_runner.py", "test_runner.py"),
             ("scripts/ci-linux.sh --help", "ci-linux.sh"),
             ("scripts/ci-suite --help", "ci-suite"),
             ("sh -e scripts/ci-linux.sh", "ci-linux.sh"),
+            ("bash -c 'python3 -m unittest discover -s tests/profiles' -n", "python3 -m unittest discover"),
+            ("bash -c 'python3 -m unittest discover -s tests/profiles' --noexec", "python3 -m unittest discover"),
             ("python3 scripts/ci-par.py --hold-file --help tests/x", "ci-par.py"),
             ("python3 scripts/ci-par.py --split --help tests/x", "ci-par.py"),
             ("python3 scripts/ci-par.py --change-shard 1/2 tests/t3-workflows --help", "ci-par.py"),
@@ -1705,18 +1739,26 @@ class HeavyOutsideThePod(unittest.TestCase):
                 pod = bash_rules.refusal(text, ctx(container=True))
                 self.assertEqual((pod[0], pod[2]), ("heavy", spelling))
 
-        # A refused command with shell redirects suggests a copyable kgate command without quoted redirects.
+        # A refused command suggests a copyable kgate command (outside and inside the pod): redirects stripped, env assignments via `env`, and shell expansions/quotes preserved.
         for text, want in (
             ("python3 -m unittest discover -s tests/profiles 2>&1", "run-and-wake -- kgate -- python3 -m unittest discover -s tests/profiles"),
             ("python3 -m unittest test_ci_suite.TestCiSuiteRun.test_missing_chezmoi_refuses 2>&1", "run-and-wake -- kgate -- python3 -m unittest test_ci_suite.TestCiSuiteRun.test_missing_chezmoi_refuses"),
             ("python3 -m unittest discover -s tests/profiles > /tmp/out.txt 2>&1", "run-and-wake -- kgate -- python3 -m unittest discover -s tests/profiles"),
+            ("python3 -m unittest discover -s tests/profiles>out.log 2>&1", "run-and-wake -- kgate -- python3 -m unittest discover -s tests/profiles"),
+            ("PYTHONPATH=src python3 -m unittest discover -s tests/profiles 2>&1", "run-and-wake -- kgate -- env PYTHONPATH=src python3 -m unittest discover -s tests/profiles"),
+            ('PYTHONPATH="a b" python3 -m unittest discover -s tests/profiles 2>&1', 'run-and-wake -- kgate -- env PYTHONPATH="a b" python3 -m unittest discover -s tests/profiles'),
+            ('python3 -m unittest discover -s "$PWD/tests/x" 2>&1', 'run-and-wake -- kgate -- python3 -m unittest discover -s "$PWD/tests/x"'),
+            ("pytest tests/x/test_*.py 2>&1", "run-and-wake -- kgate -- pytest tests/x/test_*.py"),
+            ("python3 -m unittest discover -s ~/repo/tests/x 2>&1", "run-and-wake -- kgate -- python3 -m unittest discover -s ~/repo/tests/x"),
+            ("python3 -m unittest discover -s tests/ci-par -p 'test_*.py' 2>&1", "run-and-wake -- kgate -- python3 -m unittest discover -s tests/ci-par -p 'test_*.py'"),
         ):
             with self.subTest(suggestion=text):
-                rule, message, _matched = self.outside(text)
-                self.assertEqual(rule, "heavy")
-                self.assertIn("`%s`" % want, message)
-                self.assertNotIn("'2>&1'", message)
-                self.assertNotIn("'>'", message)
+                for where, refusal in (("outside", self.outside(text)), ("pod", bash_rules.refusal(text, ctx(container=True)))):
+                    rule, message, _matched = refusal
+                    self.assertEqual(rule, "heavy", where)
+                    self.assertIn("`%s`" % want, message, where)
+                    self.assertNotIn("'2>&1'", message, where)
+                    self.assertNotIn("'>'", message, where)
 
 
 @on_work

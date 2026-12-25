@@ -163,7 +163,7 @@ mistakes-report --computers TEXT --others JSON   # the workflow passes both: whi
 mistakes-report --copy-root DIR # read omarchy's copied logs from DIR
 ```
 
-Tests: `python3 -m unittest discover -s tests/mistakes-report` (the model and shartifacts are replaced by fakes).
+Tests: `kgate test tests/mistakes-report` (the model and shartifacts are replaced by fakes).
 
 ## Turning it off
 

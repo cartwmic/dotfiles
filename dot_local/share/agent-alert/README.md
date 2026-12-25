@@ -195,7 +195,7 @@ The tests are source-only and are not deployed (`.chezmoiignore`). From the
 repository root:
 
 ```sh
-PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s dot_local/share/agent-alert/tests
+kgate test dot_local/share/agent-alert/tests
 ```
 
 They never apply anything and never touch the live home or `claude`; see
