@@ -180,13 +180,16 @@ class BoardTest(unittest.TestCase):
         back = lambda *days: [f.title for f, _ in board([closed], guard=refusals("r", *days))["back"]]  # noqa: E731
         self.assertEqual((back(4, 5, 1), back(4, 1, 2)), ([], ["rare"]))
 
-    def test_the_state_changes_with_the_work_and_not_with_the_counts(self):
-        counted, given, case = (60, "Counted by: guard r"), (20, "Given to: a"), (12, "Has a case: x")
-        state = lambda n, *lines, group="started": board([item("mine", counted, *lines, group=group)], guard=refusals("r", *[1] * n, 21, 22, 23, 24))["state"]  # noqa: E731
+    def test_the_state_is_the_step_of_each_repair_and_not_its_counts(self):
+        counted, given = (60, "Counted by: guard r"), (20, "Given to: a")
+        state = lambda n, *lines, group="started", before=(21, 22, 23, 24): board([item("mine", counted, *lines, group=group)], guard=refusals("r", *[1] * n, *before))["state"]  # noqa: E731
         self.assertEqual(state(1, given), state(3, given))
-        self.assertEqual(state(1, given), {"in work": ["WORK-9"], "can be finished": [], "nobody has": None})
-        self.assertEqual(state(1, given, case)["can be finished"], ["WORK-9"])
-        self.assertEqual(state(1, group="unstarted")["nobody has"], "WORK-9")
+        self.assertEqual(state(1, given), {"WORK-9": "no case", "nobody has": None})
+        step = lambda *a, **k: state(*a, **k)["WORK-9"]  # noqa: E731
+        self.assertEqual([step(1), step(1, given, (6, "Has a case: x")), step(1, given, (8, "Has a case: x")), step(9, given, (8, "Has a case: x"))], ["no date", "live", "can be finished", "not rarer"])
+        self.assertEqual(state(1, group="unstarted"), {"nobody has": "WORK-9"})
+        unread = board([({"key": "WORK-9", "title": "a", "group": "started"}, None)])["state"]
+        self.assertEqual(unread, {"WORK-9": "?", "nobody has": "?"})
 
     def test_a_week_that_is_not_measured_is_not_a_quiet_one(self):
         b = board([item("mine", (60, "Counted by: agent-check q"), (20, "Given to: a"), (12, "Has a case: x"), group="started")], models=checks("q", "refused", 21, 22))
@@ -437,12 +440,15 @@ class ReadBoardTest(unittest.TestCase):
 
 class Plane(http.server.BaseHTTPRequestHandler):
     """The parts of Plane's API that plane-item uses. Project WORK: item 1 is the parent."""
-    STATES = [{"id": "todo", "name": "Todo", "group": "unstarted"}, {"id": "done", "name": "Done", "group": "completed"}]
+    STATES = [{"id": "todo", "name": "Todo", "group": "unstarted"}, {"id": "doing", "name": "In Progress", "group": "started"}, {"id": "done", "name": "Done", "group": "completed"}]
 
     def log_message(self, *args):
         pass
 
     def answer(self):
+        if "/api/artifacts" in self.path:          # the page server, which only has to take the page
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            return self.send({"id": "page", "revisions": [{"version": 1}]})
         path, size = urlparse(self.path).path.split("/projects/")[1].strip("/").split("/"), int(self.headers.get("Content-Length") or 0)
         body, items, comments = json.loads(self.rfile.read(size) or b"{}"), self.server.items, self.server.comments
         if path == [""]:
@@ -459,13 +465,16 @@ class Plane(http.server.BaseHTTPRequestHandler):
             out = {}
         else:
             out = comments[path[2]]
+        self.send(out)
+
+    def send(self, out):
         data = json.dumps(out).encode()
         self.send_response(200)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
 
-    do_GET = do_POST = do_PATCH = answer
+    do_GET = do_POST = do_PATCH = do_PUT = answer
 
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "the report is installed on Linux only")
@@ -507,6 +516,26 @@ class CommandTest(unittest.TestCase):
     def gh(self, script):
         (self.bin / "gh").write_text("#!/bin/sh\n" + script)
         (self.bin / "gh").chmod(0o755)
+
+    def told(self):
+        """What the published run prints for the daily job."""
+        (self.report / "settings.json").write_text(json.dumps({"enabled": True, "board": "WORK-1"}))
+        done = subprocess.run(["sh", str(self.bin / "mistakes-report")], env={**self.env, "SHARTIFACTS_URL": self.env["PLANE_BASE_URL"]}, capture_output=True, text=True, timeout=60)
+        self.assertEqual((done.returncode, done.stderr), (0, ""))
+        lines = done.stdout.splitlines()
+        return [l[6:] for l in lines if l.startswith("todo: ")], json.loads(next(l[7:] for l in lines if l.startswith("state: ")))
+
+    def test_a_published_page_prints_what_to_do_and_the_step_of_each_repair(self):
+        self.gh("echo '[]'\n")
+        self.write("agent-harness/guard.jsonl", [{"ts": self.ago(d), "action": "refuse", "rule": "poll", "tool": "Bash"} for d in (30, 22, 21, 1)])
+        self.failure(2, "Agents wait", (40, "Counted by: guard poll"), (20, "Given to: a"), (6.9, "Has a case: x"))
+        self.server.items[-1]["state"] = "doing"
+        todo, state = self.told()
+        self.assertEqual((state, "the next repair can start" in todo[0]), ({"WORK-2": "live", "nobody has": None}, True))
+        self.server.comments["i2"][-1]["created_at"] = self.ago(7.1)
+        todo, state = self.told()                    # by hand or not: the page says it each time, and the job compares with its last message
+        self.assertEqual((state["WORK-2"], "It can be finished" in todo[0]), ("can be finished", True))
+        self.assertEqual(self.told(), (todo, state))
 
     def run_command(self, key="WORK-1"):
         (self.report / "settings.json").write_text(json.dumps({"enabled": True, "board": key}))

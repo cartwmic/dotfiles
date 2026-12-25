@@ -1,4 +1,4 @@
-"""Do failures get rarer?: the first section of the weekly page. No model call. README.md, "Do failures get rarer?", has the definitions.
+"""Do failures get rarer?: the first section of the page. No model call. README.md, "Do failures get rarer?", has the definitions.
 
 section() reads the board (plane-item), the agents' case runs (a log) and GitHub (gh); everything between those reads and the html is pure.
 Refusals are counted by process_week.guardrails(), so a number here is the number in the guardrail tables, with the same "not measured".
@@ -160,20 +160,23 @@ def taken(f):
 
 
 def in_work(f, this, before, now):
-    """-> (a sentence for the Coordinator, who decides, and the two counts if plane-item may finish it). It may when its case was named when it was given out or later, at least a week ago, and
+    """-> (a sentence for the Coordinator, who decides; the two counts if plane-item may finish it; its step, or "?" when that cannot be seen). It may when its case was named when it was given out or later, at least a week ago, and
     it happened less often this week than in the week before it was given out. A failure that was quiet in both weeks stays open: nothing shows that it is repaired."""
     name = "“%s” (%s%s)" % (f.title, f.key, ", high harm" if f.harm else "")
     if f.bad is None:
-        return name + " is in work, and its item could not be read.", None
+        return name + " is in work, and its item could not be read.", None, "?"
     if f.bad and not (f.given and f.case and f.case >= f.given):       # the line that seems to be missing can stand in what could not be read
-        return name + " is in work. %d of its comments or lines could not be read." % f.bad, None
+        return name + " is in work. %d of its comments or lines could not be read." % f.bad, None, "?"
     if not f.given:
-        return name + " is in work, and no “Given to:” line says since when.", None
+        return name + " is in work, and no “Given to:” line says since when.", None, "no date"
     n, was = this["value"], before["value"]
-    free = f.case and f.case >= f.given and n is not None and now - f.case >= pw.WEEK and was is not None and n < was
+    live = f.case and f.case >= f.given
+    waited, known = live and now - f.case >= pw.WEEK, n is not None and was is not None
+    free = waited and known and n < was
+    step = "no case" if not live else "live" if not waited else "?" if not known else "can be finished" if free else "not rarer"
     said = "%s was given out on %s: %s in the week before, %s this week. %s." % (
-        name, pw.day(f.given), *("not measured" if x is None else times(x) for x in (was, n)), "It can be finished" if free else "It cannot be finished yet" + ("; the next repair can start" if f.case and f.case >= f.given else ": no “Has a case:” line since then"))
-    return said, [was, n] if free else None
+        name, pw.day(f.given), *("not measured" if x is None else times(x) for x in (was, n)), "It can be finished" if free else "It cannot be finished yet" + ("; the next repair can start" if live else ": no “Has a case:” line since then"))
+    return said, [was, n] if free else None, step
 
 
 def board(items, logs, wins, now):
@@ -197,10 +200,11 @@ def board(items, logs, wins, now):
     work = {f.key: in_work(f, cells["this"], tally(f, logs, rails, ("given", f.given), (f.given - pw.WEEK, f.given)) if f.given else None, now) for f, cells in ranked if taken(f)}
     first = next(((f, count(cells)) for f, cells in ranked if count(cells) and not taken(f)), None)
     return {"ranked": ranked, "back": back, "undated": [f.title for f, c in rows if f.group == "completed" and not f.done and count(c)], "stuck": stuck, "most": stuck in most,
-            "todo": [said for said, _ in work.values()] + (["The first that nobody has: “%s” (%s), %s this week%s." % (first[0].title, first[0].key, times(first[1]), ", high harm" if first[0].harm else "")] if first else []),
+            "todo": [said for said, _, _ in work.values()] + (["The first that nobody has: “%s” (%s), %s this week%s." % (first[0].title, first[0].key, times(first[1]), ", high harm" if first[0].harm else "")] if first else []),
             "finished": sorted((r for r in rows if r[0].group == "completed" and r[0] not in open_again), key=lambda r: (-count(r[1]), -count(r[1], "last"), r[0].title)),
-            "state": {"in work": sorted(work), "can be finished": sorted(key for key, (_, counts) in work.items() if counts), "nobody has": first[0].key if first else None},
-            "fell": {key: counts for key, (_, counts) in work.items() if counts},
+            # The first that nobody has can be another one only because an item could not be read.
+            "state": {**{key: step for key, (_, _, step) in work.items()}, "nobody has": "?" if any(f.bad is None for f in failures) else first[0].key if first else None},
+            "fell": {key: counts for key, (_, counts, _) in work.items() if counts},
             "returned": [f.title for f in open_again if f.case],
             "unknown": [f.title for f, cells in rows if f.group == "completed" and f.case and cells["this"]["gap"] and f.bad is not None] + [f.title for f in failures if f.bad is None], "bad": sum(f.bad or 0 for f in failures)}
 

@@ -38,8 +38,9 @@ CALL_SECONDS = 600    # one model call
 BATCH = 20            # findings per model call
 WORKERS = 4           # model calls in flight
 TITLE = "Failures that repeat"
+ABOUT = "Brought up to date every day by mistakes-report"
 EXIT_LINE = re.compile(r"^Exit code \d+$")   # a Bash command's own exit status: counted in one line, not as a table row
-SNAPSHOT_SLACK = timedelta(hours=36)   # a saved week counts as last week when it ended within this time of last week's end
+SNAPSHOT_SLACK = timedelta(hours=1)    # a saved week counts as last week when it ended within this time of last week's end: the page comes every day, so the next saved one is a day off
 KEY_CHARS = 100       # failures group by tool and the first 100 characters of the error's first line (a hook's refusal text varies after that)
 BAD_ARGS = re.compile(r"Invalid parameters for tool '[^']+'")   # every argument-check failure of one tool is one group, whatever argument it names
 
@@ -448,23 +449,6 @@ def find_snapshot(state_dir, last_end, hash_):
     return best
 
 
-def state_before(path):
-    """`state` of the failures on the last published page: which are in work, which of them can be finished, and the first that nobody has. The counts are not in it: they move every day."""
-    rows = []
-    for line in Path(path).read_text().splitlines() if Path(path).exists() else []:
-        try:
-            rows.append(json.loads(line))
-        except ValueError:
-            continue
-    return next((r["failures"]["state"] for r in reversed(rows) if r.get("published") and (r.get("failures") or {}).get("state")), None)
-
-
-def news(record, before):
-    """What the Coordinator is told: the page comes every day, so only when the state is another than before."""
-    failures = record.get("failures") or {}
-    return failures.get("todo") or [] if failures.get("state") != before else []
-
-
 def http(base, method, path, body=None):
     req = urllib.request.Request(base + path, method=method, data=json.dumps(body).encode() if body is not None else None,
                                  headers={"Content-Type": "application/json"})
@@ -478,14 +462,14 @@ def publish(base, state_dir, html):
     aid = idfile.read_text().strip() if idfile.exists() else ""
     if not aid:
         a = http(base, "POST", "/api/artifacts", {"title": TITLE, "kind": "html", "content": html, "tags": ["mistakes-report"],
-                                                  "description": "Failures that repeat, brought up to date every day by mistakes-report"})
+                                                  "description": ABOUT})
         idfile.parent.mkdir(parents=True, exist_ok=True)
         idfile.write_text(a["id"] + "\n")
         return a["id"], None, 1, True
     for _ in range(3):           # a version can land between the GET and the PUT (409)
         base_version = max(r["version"] for r in http(base, "GET", "/api/artifacts/" + aid)["revisions"])
         try:
-            http(base, "PUT", "/api/artifacts/" + aid, {"title": TITLE, "content": html, "base_version": base_version})
+            http(base, "PUT", "/api/artifacts/" + aid, {"title": TITLE, "description": ABOUT, "content": html, "base_version": base_version})
             return aid, base_version, base_version + 1, False
         except urllib.error.HTTPError as e:
             e.close()
@@ -518,7 +502,24 @@ def process_section(where, review, wins, now, others=()):
                 {"process_error": "%s: %s" % (type(e).__name__, str(e)[:300])})
 
 
+def log_run(a, record):
+    Path(a.state_dir).mkdir(parents=True, exist_ok=True)
+    with open(os.path.join(a.state_dir, "runs.jsonl"), "a") as fh:
+        fh.write(json.dumps(record) + "\n")
+
+
 def run(a, model_fn=None, now=None):
+    paid = {}
+    try:
+        return make(a, model_fn, now, paid)
+    except Exception as e:          # what it cost stands in the log also when no page came of it: the paid answers are kept, and the next run does not pay for them
+        if paid.get("calls"):
+            log_run(a, {"run_id": uuid.uuid4().hex[:12], "at": stamp(now or datetime.now(timezone.utc)), "published": False, "error": type(e).__name__, "classified": paid["classified"], "calls": paid["calls"],
+                        "input_tokens": paid["input_tokens"], "output_tokens": paid["output_tokens"], "cost_usd": round(paid["cost_usd"], 6)})
+        raise
+
+
+def make(a, model_fn, now, paid):
     started = time.monotonic()
     model_fn = model_fn or call_claude
     now = (now or datetime.now(timezone.utc)).replace(microsecond=0)
@@ -537,6 +538,7 @@ def run(a, model_fn=None, now=None):
     labels = cache.get("labels", {}) if cache.get("classes_hash") == chash else {}
     cached = sum(1 for it in items if it["key"] in labels)
     usage, failed, errors = classify(items, labels, config, model_fn)
+    paid.update(usage)
     write_json(cache_path, {"classes_hash": chash, "labels": labels})     # answers already paid for are kept even if some failed
     if failed:
         raise RuntimeError("%d items got no class%s; nothing published; run again (saved answers are kept)"
@@ -593,12 +595,10 @@ def run(a, model_fn=None, now=None):
         write_json(os.path.join(a.state_dir, "snapshots", now.strftime("%Y-%m-%d") + ".json"), snapshot)
     record = {"run_id": model["run_id"], "at": stamp(now), "duration_s": round(time.monotonic() - started, 1), "published": not a.no_publish,
               "page_id": result.get("page_id"), "version": result.get("version_after"), "classified": usage["classified"], "calls": usage["calls"],
-              "input_tokens": usage["input_tokens"], "output_tokens": usage["output_tokens"], "cost_usd": round(usage["cost_usd"], 6),
+              "input_tokens": usage["input_tokens"], "output_tokens": usage["output_tokens"], "cost_usd": round(usage["cost_usd"], 6), "helpers": [o["name"] for o in others],
               "blocking_this_week": sum(v["this"] for v in findings.values()), "escapes_all": sum(v["all"] for v in escapes.values()),
               "tool_results": stats["results"], "tool_failed": stats["failed"], "last_week_from": "snapshot" if snap else "logs", **process_record, **failures_record}
-    result["state_before"] = state_before(os.path.join(a.state_dir, "runs.jsonl"))
-    with open(os.path.join(a.state_dir, "runs.jsonl"), "a") as fh:
-        fh.write(json.dumps(record) + "\n")
+    log_run(a, record)
     result["record"] = record
     return result
 
@@ -633,8 +633,11 @@ def main(argv=None):
           % (rec["classified"], rec["calls"], rec["input_tokens"], rec["output_tokens"], rec["cost_usd"]))
     if r.get("url"):
         print("%s page %s version %s -> %s" % ("created" if r["created"] else "updated", r["page_id"], r["version_before"], r["version_after"]))
-        for line in news(rec, r["state_before"]):
-            print("todo: " + line)                # stewards.ts tells the Coordinator
+        failures = rec.get("failures") or {}
+        for line in failures.get("todo") or []:
+            print("todo: " + line)                # stewards.ts tells the Coordinator, when `state` is another than in its last message
+        if failures.get("state"):
+            print("state: " + json.dumps(failures["state"]))
         print(r["url"])
     else:
         print("page written to " + r["page_html"])

@@ -578,7 +578,7 @@ function scanPlaneSync(file: string, now: number, alerted: Alerted, found: Candi
 
 // The page of repeated failures, which comes every day. A job that runs and makes no page is no missed wake. The report's own record has every page, also one that somebody made by hand.
 const MISTAKES_PAGE_JOB = "steward-retro-mistakes-report";
-const MISTAKES_PAGE_MAX_AGE_MS = 2 * DAY_MS;
+const MISTAKES_PAGE_MAX_AGE_MS = 2 * DAY_MS + 3_600_000; // the hour in which the third day's page is being made
 // One gap is told once: `mistakesPage` is the page it was told for, and a newer page starts a new two days. Only the host of the job looks, also while the job is switched off: a page that nobody switched on again is the gap that nobody saw from 16 November to 23 December 2026.
 function scanMistakesPage(file: string, now: number, alerted: Alerted, found: Candidates): void {
   const { ok, reason } = scheduleApprovalNow(MISTAKES_PAGE_JOB);

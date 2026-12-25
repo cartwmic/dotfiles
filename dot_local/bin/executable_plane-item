@@ -127,7 +127,7 @@ class Plane:
         except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError) as exc:
             raise Failure("%s %s could not be reached: %s" % (method, path, getattr(exc, "reason", exc)))
         try:
-            return json.loads(raw)
+            return json.loads(raw) if raw else {}          # a deletion answers with nothing
         except ValueError:
             raise Failure("%s %s did not answer JSON" % (method, path))
 
@@ -191,7 +191,10 @@ class Plane:
         return self.call("POST", "/api/v1/workspaces/%s/projects/%s/issues/" % (quote(self.workspace), quote(project_id)), fields)
 
     def add_comment(self, project_id, item_id, comment_html):
-        self.call("POST", "/api/v1/workspaces/%s/projects/%s/issues/%s/comments/" % (quote(self.workspace), quote(project_id), quote(item_id)), {"comment_html": comment_html})
+        return self.call("POST", "/api/v1/workspaces/%s/projects/%s/issues/%s/comments/" % (quote(self.workspace), quote(project_id), quote(item_id)), {"comment_html": comment_html})
+
+    def delete_comment(self, project_id, item_id, comment_id):
+        self.call("DELETE", "/api/v1/workspaces/%s/projects/%s/issues/%s/comments/%s/" % tuple(quote(part) for part in (self.workspace, project_id, item_id, comment_id)))
 
     def set_state(self, project_id, item_id, state_id):
         self.call("PATCH", "/api/v1/workspaces/%s/projects/%s/issues/%s/" % (quote(self.workspace), quote(project_id), quote(item_id)), {"state": state_id})
@@ -313,13 +316,20 @@ def transition(plane, item_ref, state_name, group=None, owner_has=None, signed_o
         return "unchanged"
     if done:
         check_finished(item_ref, parts, owner_has)
-        comments, said = plane.comments(project_id, item["id"]), FINISHED + " " + owner_has.strip()
-        # The same words as the newest comment: Plane took them the last time and refused the state after them.
-        again = bool(comments) and plain_text(comments[-1].get("comment_html")).startswith(plain_text(comment_to_html(said)))
-        proof = SIGNED + " " + signed_off.strip() if signed_off else measured_fall(item_ref, comments[:-1] if again else comments)
-        if not again:
-            plane.add_comment(project_id, item["id"], comment_to_html("\n".join(filter(None, [said, proof]))))
-    plane.set_state(project_id, item["id"], state["id"])
+        proof = SIGNED + " " + signed_off.strip() if signed_off else measured_fall(item_ref, plane.comments(project_id, item["id"]))
+        said = plane.add_comment(project_id, item["id"], comment_to_html("\n".join(filter(None, [FINISHED + " " + owner_has.strip(), proof]))))
+    try:
+        plane.set_state(project_id, item["id"], state["id"])
+    except Failure:
+        if done:                  # the item is not finished, so nothing may say so: a second try would take the comment for an earlier finish
+            for pause in (0, 60):       # Plane answers 60 requests a minute
+                time.sleep(pause)
+                try:
+                    plane.delete_comment(project_id, item["id"], said["id"])
+                    break
+                except Failure:
+                    pass
+        raise
     return "moved"
 
 

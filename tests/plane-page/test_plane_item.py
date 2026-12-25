@@ -82,6 +82,11 @@ class FakePlane(BaseHTTPRequestHandler):
             start, size = int((query.get("cursor") or ["0"])[0]), state["page_size"]
             newest_first = list(reversed(mine))  # Plane gives no order: the script sorts
             return self.reply(200, {"results": newest_first[start:start + size], "next_cursor": str(start + size), "next_page_results": start + size < len(newest_first)})
+        if method == "DELETE" and "/comments/" in parsed.path:
+            item_id, gone = parsed.path[len(BASE + PROJECT + "/issues/"):].strip("/").split("/comments/")
+            state["comments"][item_id] = [c for c in state["comments"][item_id] if c["id"] != gone]
+            self.send_response(204)
+            return self.end_headers()
         if parsed.path.startswith(BASE + PROJECT + "/issues/") and method == "PATCH":
             item_id = parsed.path[len(BASE + PROJECT + "/issues/"):].strip("/")
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
@@ -102,6 +107,9 @@ class FakePlane(BaseHTTPRequestHandler):
 
     def do_POST(self):
         self.handle_any("POST")
+
+    def do_DELETE(self):
+        self.handle_any("DELETE")
 
 
 class PlaneItemTests(unittest.TestCase):
@@ -373,7 +381,7 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual((r.returncode, self.state["patches"]), (0, [("item-1", {"state": "s-done"})]), r.stderr)
         self.assertTrue(self.state["comments"]["item-1"][-1]["comment_html"].endswith("<br>Happened 2 times in the week it was finished.</p>"))
 
-    def test_a_second_try_goes_through_when_plane_took_the_comment_and_refused_the_state(self):
+    def test_a_state_that_plane_refused_leaves_no_word_that_it_is_finished(self):
         runs = Path(self.tmp.name) / ".local/state/mistakes-report/runs.jsonl"
         runs.parent.mkdir(parents=True)
         self.assertEqual(self.run_script("comment", "WORK-1", "--text", "Counted by: seen").returncode, 0)
@@ -381,9 +389,11 @@ class PlaneItemTests(unittest.TestCase):
         self.state["busy"] = True
         done = lambda: self.run_script("transition", "WORK-1", "--state", "Done", *HAS).returncode  # noqa: E731
         self.assertNotEqual(done(), 0)
-        self.assertEqual((len(self.state["comments"]["item-1"]), self.state["patches"]), (2, []))
-        self.state["comments"]["item-1"][-1]["created_at"] = "2026-12-06T11:00:00Z"          # newer than the page
-        self.assertEqual((done(), len(self.state["comments"]["item-1"]), len(self.state["patches"])), (0, 2, 1))
+        self.assertEqual((len(self.state["comments"]["item-1"]), self.state["patches"]), (1, []))
+        self.assertEqual((done(), len(self.state["comments"]["item-1"]), len(self.state["patches"])), (0, 2, 1), "a second try goes through")
+        self.state["comments"]["item-1"][-1]["created_at"] = "2026-12-06T11:00:00Z"
+        self.state["items"][0]["state"] = "s-todo"
+        self.assertEqual((done(), len(self.state["comments"]["item-1"])), (1, 2), "opened again: the page from before measured the earlier repair")
 
     def test_a_counted_failure_that_was_not_measured_closes_only_by_the_owners_word(self):
         self.assertEqual(self.run_script("comment", "WORK-1", "--text", "Counted by: seen").returncode, 0)

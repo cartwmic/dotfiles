@@ -1,4 +1,4 @@
-"""How the development process did: one section of the weekly page, counted from local logs. No model call.
+"""How the development process did: one section of the page, counted from local logs. No model call.
 
 read_process() reads the logs, build() counts them (pure), render() writes the html (pure). README.md, "How the process did", has the definitions.
 The report runs on omarchy and reads its logs. On any other machine it also reads a copy of omarchy's logs: every log is read from both and an event in both counts once.
