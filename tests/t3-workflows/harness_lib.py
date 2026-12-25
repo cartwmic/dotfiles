@@ -348,10 +348,10 @@ const standingReport = path.join(tmpRoot, 'standing-report.mode');
 // The settle-mode file says which: `ok` (default), `refused` (an outcome `refused` row), or `none` (no row).
 const standingSettle = path.join(tmpRoot, 'standing-settle.mode');
 const settleLog = path.join(tmpState, 'auditing-obligations', 'log.jsonl');
-// The real scripts under the names they are installed with: standing.py is a template whose markers stand in comments, so the file as it is runs as the personal copy does.
+// The personal copy of the real scripts, under the names they are installed with.
 const realStanding = path.join(tmpRoot, 'real', 'auditing-obligations', 'scripts');
 fs.cpSync(path.resolve(path.dirname(process.argv[3]), '../..', 'dot_local/share/agent-harness/canonical/skills/auditing-obligations/scripts'), realStanding, { recursive: true });
-fs.renameSync(path.join(realStanding, 'standing.py.tmpl'), path.join(realStanding, 'standing.py'));
+execFileSync('python3', ['-I', '-B', path.resolve(path.dirname(process.argv[3]), '../..', 'tests/support/personal_copy.py'), realStanding]);
 const standingStandIn = path.join(standingScripts, 'stand_in.py');
 fs.writeFileSync(path.join(standingScripts, 'standing.py'), `import os, runpy, sys
 sys.dont_write_bytecode = True
