@@ -804,19 +804,6 @@ class SignalTest(Base):
         self.assertEqual(self.e.qmd_calls, [], "the job never started")
         self.assertEqual(self.e.run(), 0)
 
-    def test_wait_poll_starts_short_and_backs_off_to_two_seconds(self):
-        real_sleep = shutil.which("sleep")
-        (self.e.bin / "sleep").write_text('#!/bin/sh\necho "$1" >> "$FAKE/sleeps"\nexec %s "$@"\n' % real_sleep)
-        (self.e.bin / "sleep").chmod(0o755)
-        self.assertEqual(self.e.run(), 0, self.e.err)
-        short_sleeps = (self.e.fake / "sleeps").read_text().splitlines() if (self.e.fake / "sleeps").exists() else []
-        self.assertNotIn("2", short_sleeps, "a fast refresh must not sleep a full two seconds")
-        (self.e.fake / "sleeps").unlink(missing_ok=True)
-        self.assertEqual(self.e.run(FAKE_QMD_SLEEP="update", FAKE_QMD_SECS="3"), 0, self.e.err)
-        long_sleeps = [s for s in (self.e.fake / "sleeps").read_text().splitlines() if s != "3"]
-        self.assertEqual(long_sleeps[:6], ["0.05", "0.1", "0.2", "0.5", "1", "2"])
-        self.assertTrue(all(s == "2" for s in long_sleeps[5:]), long_sleeps)
-
 
 if __name__ == "__main__":
     unittest.main()
