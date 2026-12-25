@@ -1,0 +1,350 @@
+/// CLI entry point and SQLite/log adapters for decision-measures.
+namespace dm
+
+extern service SqlShim {
+    fn query(
+        path: std.ffi.CStr,
+        sql: std.ffi.CStr,
+        p1: std.ffi.CStr,
+        p2: std.ffi.CStr,
+        nparams: i32,
+        ncols: i32,
+        mut handle_out: u64,
+        mut out_len: std.ffi.CSize,
+        mut err: [u8],
+    ) -> i32 = "dm_sqlite_query"
+    fn take_buf(handle: u64, mut dst: [u8]) = "dm_buf_take"
+}
+
+@derive(std.Json)
+priv struct LogRow {
+    pub action: str,
+    @std.Json(omit_empty: true)
+    pub answered: Option<u64>,
+    pub duration_ms: u64,
+    @std.Json(omit_empty: true)
+    pub m7_dismissed: Option<u64>,
+    @std.Json(omit_empty: true)
+    pub m8_check: Option<u64>,
+    @std.Json(omit_empty: true)
+    pub m8_lost_answers: Option<u64>,
+    pub outcome: str,
+    pub since: Option<str>,
+    pub utc: str,
+}
+
+priv fn c_err_str(buf: [u8]) -> str {
+    let end = 0u64
+    while end < buf.len() && buf[end] != 0u8 { end = end + 1u64 }
+    try { std.text.from_utf8_slice(buf[0u64..end])? } catch { _ => "sqlite error" }
+}
+
+priv fn state_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_STATE_HOME") is .Some(v) && !v.is_empty() { return v }
+    "${std.sys.Env.var("HOME") ?? ""}/.local/state"
+}
+
+priv fn log_run(row: LogRow) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let dir = "${state_dir()}/decision-measures"
+    let path = "${dir}/log.jsonl"
+    let line = "${std.json.encode(row)}\n"
+    let ok = try {
+        std.sys.Fs.make_dir_all(dir)?
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+        let wrote = try {
+            std.sys.Fs.write_all(fd, std.bytes.of_str(line).view_of())?
+            true
+        } catch { _ => false }
+        let closed = try {
+            std.sys.Fs.close(move fd)?
+            true
+        } catch { _ => false }
+        wrote && closed
+    } catch { _ => false }
+    if !ok { std.sys.Stdio.eprintln("decision-measures: could not write ${path}") }
+}
+
+priv fn log_failed(timer: std.time.Timer, utc_z: str, since: Option<str>) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    log_run(LogRow {
+        action: "measure",
+        answered: .None,
+        duration_ms: timer.elapsed_ms(),
+        m7_dismissed: .None,
+        m8_check: .None,
+        m8_lost_answers: .None,
+        outcome: "failed",
+        since: since.clone(),
+        utc: utc_z.clone(),
+    })
+}
+
+priv fn read_u32_le(b: [u8], pos: u64) -> u64 {
+    b[pos].to_u64()
+        + (b[pos + 1u64].to_u64() << 8u64)
+        + (b[pos + 2u64].to_u64() << 16u64)
+        + (b[pos + 3u64].to_u64() << 24u64)
+}
+
+priv fn alloc_zero_vec(n: u64) -> std.Vec<u8> {
+    let cap = std.num.max(n, 1u64)
+    let v = std.Vec.with_capacity<u8>(cap)
+    for _ in 0u64..cap { v.push(0u8) }
+    v
+}
+
+priv fn run_query(db_path: str, sql: str, p1: str, p2: str, nparams: i32, ncols: i32) -> Vec<str> needs { SqlShim, std.sys.Stdio } fails { std.Malformed } {
+    let fields: Vec<str> = []
+    provide { std.mem.Arena } {
+        let err = alloc_zero_vec(512u64)
+        let handle = 0u64
+        let out_len = std.ffi.CSize.from_u64(0u64)
+        let rc = SqlShim.query(
+            std.ffi.CStr.from_str(db_path)?,
+            std.ffi.CStr.from_str(sql)?,
+            std.ffi.CStr.from_str(p1)?,
+            std.ffi.CStr.from_str(p2)?,
+            nparams,
+            ncols,
+            mut handle,
+            mut out_len,
+            mut err.slice_mut(0u64, err.len()),
+        )
+        if rc == -1 {
+            std.sys.Stdio.eprintln("cannot open ${db_path}: ${c_err_str(err.view_of())}")
+            fail std.Malformed { at: 0u64 }
+        }
+        if rc != 0 {
+            std.sys.Stdio.eprintln("schema changed: ${c_err_str(err.view_of())}")
+            fail std.Malformed { at: 0u64 }
+        }
+        let n = out_len.to_u64()
+        if n > 0u64 && handle != 0u64 {
+            let out = alloc_zero_vec(n)
+            SqlShim.take_buf(handle, mut out.slice_mut(0u64, out.len()))
+            let bv = out.view_of()
+            let pos = 0u64
+            while pos + 4u64 <= n {
+                let flen = read_u32_le(bv, pos)
+                pos = pos + 4u64
+                if pos + flen > n { break }
+                fields.push(try { std.text.from_utf8_slice(bv[pos..(pos + flen)])? } catch { _ => "" })
+                pos = pos + flen
+            }
+        } else if handle != 0u64 {
+            let empty = alloc_zero_vec(1u64)
+            SqlShim.take_buf(handle, mut empty.slice_mut(0u64, 0u64))
+        }
+    }
+    fields
+}
+
+priv fn query_answers(db_path: str, rows: [Row]) -> Map<u64, bool> needs { SqlShim, std.sys.Stdio } fails { std.Malformed } {
+    let found = Map.new<u64, bool>()
+    let cache_exists = Map.new<str, bool>()
+    let cache_texts = Map.new<str, Vec<str>>()
+    for i in 0u64..rows.len() {
+        let r = rows[i]
+        if !is_answer_failed(r.outcome) { continue }
+        let bare = try { std.text.strip_prefix(r.thread, "mcp:")? } catch { _ => r.thread.clone() }
+        if cache_exists.lookup(bare).is_none() {
+            let mcp = "mcp:${bare}"
+            let ex = run_query(
+                db_path,
+                "select exists (select 1 from orchestration_v2_projection_messages where thread_id in (?1, ?2))",
+                bare,
+                mcp,
+                2,
+                1,
+            )?
+            let has_thread = !ex.is_empty() && ex[0u64] != "0"
+            cache_exists.insert(bare.clone(), has_thread)
+            let texts = if has_thread {
+                run_query(
+                    db_path,
+                    "select coalesce(json_extract(payload_json, '$.text'), '') from orchestration_v2_projection_messages where role = 'user' and thread_id in (?1, ?2)",
+                    bare,
+                    mcp,
+                    2,
+                    1,
+                )?
+            } else {
+                []
+            }
+            cache_texts.insert(bare.clone(), move texts)
+        }
+        if cache_exists.lookup(bare) ?? false {
+            if cache_texts.get_view(bare) is .Some(texts) {
+                found.insert(i, thread_has_answer(r, texts.view_of()))
+            }
+        }
+    }
+    found
+}
+
+priv fn query_day_counts(db_path: str, thread: str) -> Vec<DayCount> needs { SqlShim, std.sys.Stdio } fails { std.Malformed } {
+    let raw = run_query(
+        db_path,
+        "select coalesce(created_at, ''), coalesce(json_extract(payload_json, '$.text'), '') from orchestration_v2_projection_messages where thread_id = ? and role = 'user'",
+        thread,
+        "",
+        1,
+        2,
+    )?
+    let messages: Vec<ThreadMessage> = []
+    let i = 0u64
+    while i + 1u64 < raw.len() {
+        messages.push(ThreadMessage { created_at: raw[i].clone(), text: raw[i + 1u64].clone() })
+        i = i + 2u64
+    }
+    count_m4_m5_per_day(messages.view_of())
+}
+
+priv const HELP_TEXT: str = "usage: decision-measures [-h] [--log LOG] [--db DB] [--main-thread MAIN_THREAD] [--first FIRST] [--since SINCE]\n\nM1  wait per decision: stage `decision` rows `answered` (waitMs, per key).\nM2  share of answers that are `other` (a listed `other`, not a bad choice): the most in any 20 answers in a row (all of them when fewer than 20). Above 8: the cards are the wrong shape.\nM3  answers by `answeredBy` (the title of the signalling thread, stamped by T3). 0 page answers of the first 20: drop the page from the instructions.\nM4  Coordinator messages in Main per day: text starts `Coordinator:` or `Coordinator,` (exact case) and not `Coordinator: URGENT:`.\nM5  urgent messages per day: text starts `URGENT:` or `Coordinator: URGENT:` (exact case). Above 3 a day: tighten the urgent rule.\nM6  bad answers that got past T3: `answered` rows with choiceValid:false or reasonMissing:true (0 expected by design).\nM7  cards the owner merely dismissed: `answered` rows with choice `dismissed`. Above 1 in 5 of answered cards: change course.\nM8  lost answers: a failed reply or failed gate forward more than an hour old whose thread is in T3's record without the answer (or whose warning reached nobody). One is enough to change course. `m8_check` lists unjudgeable failures to inspect.\nM9  cards whose message T3 did not confirm in the Coordinator's thread (`postedIn` `main` or `nowhere`).\n"
+
+priv fn is_flag_like(s: str) -> bool {
+    s.len() > 1u64 && std.text.starts_with(s, "-")
+}
+
+priv fn parse_opt_arg(args: [str], mut i: u64, flag: str, allow_neg: bool) -> Option<str> {
+    let a = args[i]
+    if a == flag && i + 1u64 < args.len() {
+        let next = args[i + 1u64]
+        if allow_neg || !is_flag_like(next) {
+            i = i + 2u64
+            return .Some(next.clone())
+        }
+    }
+    try {
+        let v = std.text.strip_prefix(a, "${flag}=")?
+        i = i + 1u64
+        .Some(v)
+    } catch { _ => .None }
+}
+
+priv fn is_regular_file(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        st.kind == std.sys.FileKind.File
+    } catch { _ => false }
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let timer = std.time.Timer.start()
+    let home = std.sys.Env.var("HOME") ?? ""
+    let log_path = "${state_dir()}/agent-ops/workflows.jsonl"
+    let db_path = "${home}/.t3/userdata/statev2.sqlite"
+    let main_thread = MAIN_THREAD
+    let first = 20u64
+    let since_opt: Option<str> = .None
+
+    let args = std.os.args()
+    let i = 0u64
+    while i < args.len() {
+        if parse_opt_arg(args.view_of(), mut i, "--log", false) is .Some(v) {
+            log_path = v
+        } else if parse_opt_arg(args.view_of(), mut i, "--db", false) is .Some(v) {
+            db_path = v
+        } else if parse_opt_arg(args.view_of(), mut i, "--main-thread", false) is .Some(v) {
+            main_thread = v
+        } else if parse_opt_arg(args.view_of(), mut i, "--first", true) is .Some(v) {
+            let parsed = try { std.num.parse_i64(v)? } catch {
+                _ => {
+                    std.sys.Stdio.eprintln("decision-measures: invalid --first: ${v}")
+                    return 2
+                }
+            }
+            first = if parsed <= 0 { 0u64 } else { parsed.to_u64() }
+        } else if parse_opt_arg(args.view_of(), mut i, "--since", false) is .Some(v) {
+            let norm = try { utc_time(v)? } catch {
+                BadTime { input } => {
+                    std.sys.Stdio.eprintln("decision-measures: not a date or time: '${input}' (use 2026-12-22 or 2026-12-22T10:00Z)")
+                    return 2
+                }
+            }
+            since_opt = .Some(norm)
+        } else if args[i] == "-h" || args[i] == "--help" {
+            let ok = try {
+                std.sys.Stdio.write_out(HELP_TEXT)?
+                true
+            } catch { _ => false }
+            return if ok { 0 } else { 1 }
+        } else {
+            std.sys.Stdio.eprintln("decision-measures: unrecognized argument: ${args[i]}")
+            return 2
+        }
+    }
+
+    let now_s = std.sys.Clock.wall().ns / 1_000_000_000
+    let utc_z = "${format_utc_secs(now_s)}Z"
+    let hour_ago = format_utc_secs(now_s - 3600)
+    let since_str = match since_opt { .Some(s) => s.clone(), .None => "" }
+
+    let log_is_file = is_regular_file(log_path)
+    let log_text = if log_is_file {
+        try { std.sys.Fs.read_text(log_path)? } catch {
+            _ => {
+                std.sys.Stdio.eprintln("decision-measures: cannot read ${log_path}")
+                log_failed(timer, utc_z, since_opt)
+                return 1
+            }
+        }
+    } else {
+        ""
+    }
+    let rows = parse_decision_rows(log_text, since_str)
+    let has_db = is_regular_file(db_path)
+
+    provide { dm.SqlShim } {
+        let found = if has_db {
+            try { query_answers(db_path, rows.view_of())? } catch {
+                _ => {
+                    log_failed(timer, utc_z, since_opt)
+                    return 1
+                }
+            }
+        } else {
+            Map.new<u64, bool>()
+        }
+
+        let days: Option<Vec<DayCount>> = if has_db {
+            let d = try { query_day_counts(db_path, main_thread)? } catch {
+                _ => {
+                    log_failed(timer, utc_z, since_opt)
+                    return 1
+                }
+            }
+            .Some(move d)
+        } else {
+            .None
+        }
+
+        let m = compute_measures(rows.view_of(), first, found, hour_ago)
+        let outcome = if m.change_course { "change-course" } else { "ok" }
+        let answered = m.answered
+        let m7 = m.m7_dismissed.len()
+        let m8_lost = m.m8_lost_answers.len()
+        let m8_check = m.m8_check.len()
+        let json_out = format_output_json(m, db_path, days)
+        let wrote = try {
+            std.sys.Stdio.write_out(json_out)?
+            true
+        } catch { _ => false }
+        if !wrote {
+            std.sys.Stdio.eprintln("decision-measures: failed to write report to stdout")
+            log_failed(timer, utc_z, since_opt)
+            return 1
+        }
+        log_run(LogRow {
+            action: "measure",
+            answered: .Some(answered),
+            duration_ms: timer.elapsed_ms(),
+            m7_dismissed: .Some(m7),
+            m8_check: .Some(m8_check),
+            m8_lost_answers: .Some(m8_lost),
+            outcome,
+            since: since_opt,
+            utc: utc_z,
+        })
+        0
+    }
+}
