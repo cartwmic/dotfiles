@@ -36,12 +36,6 @@ All tests run through the cluster runner (`kgate`) or the CI scripts (`scripts/c
 run-and-wake -- kgate -- scripts/test-changed
 ```
 
-One suite:
-
-```sh
-run-and-wake -- kgate -- python3 -m unittest discover -s tests/profiles
-```
-
 On the personal Mac, `tests/heavy-gate` and `tests/workstream-rank` also go through kgate (profile `kgate.toml`; see `AGENTS.md`):
 
 ```sh

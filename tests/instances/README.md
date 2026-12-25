@@ -2,10 +2,10 @@
 
 Source-only tests (`./tests/` is in .chezmoiignore).
 
-    python3 -m unittest discover -s tests/instances -v
+    kgate test tests/instances                         # personal Linux (on macOS or work, use scripts/ci-suite tests/instances)
     python3 tests/instances/mutate.py [name substring]
 
-- `golden/*.plist`: the work unit as the repo ships it, rendered for `HOME=/Users/test`. Default renders must stay byte-identical. `golden/coordinator-repo.local.coordinatord.work.plist` is a copy of the coordinator repo's `docs/launchd/local.coordinatord.work.plist` (last changed in coordinator ef403d3): RenderTests apply the setup script's `sed` to it and require the rendered work unit to be byte-identical, so adopting the hand-installed unit sees no difference. `COORDINATOR_CHECKOUT=/path python3 -m unittest discover -s tests/instances` also compares with a live checkout's template.
+- `golden/*.plist`: the work unit as the repo ships it, rendered for `HOME=/Users/test`. Default renders must stay byte-identical. `golden/coordinator-repo.local.coordinatord.work.plist` is a copy of the coordinator repo's `docs/launchd/local.coordinatord.work.plist` (last changed in coordinator ef403d3): RenderTests apply the setup script's `sed` to it and require the rendered work unit to be byte-identical, so adopting the hand-installed unit sees no difference. `COORDINATOR_CHECKOUT=/path scripts/ci-suite tests/instances` (on macOS or work) also compares with a live checkout's template.
 - MatrixTests run `dot_local/user_scripts/executable_instances_reconcile.sh` directly in a scratch HOME. The stub `launchctl` keeps loaded state, exits 113 from `print` for a service that is not loaded (as the real one does), can be told to fail `bootstrap` or `bootout`, and records every call. Cases assert the exact call list.
 - ApplyTests (macOS) run `chezmoi apply` into a scratch HOME with the same stub, to prove the flags in chezmoi.yaml reach the script.
 - WorkMatrixTests are the same matrix for the work coordinator (label `local.coordinatord.work`, `coordinator-work` markers), adoption of the hand-made service included; its setup script is a stub that records its arguments and PATH.
