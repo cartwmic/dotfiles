@@ -30,13 +30,13 @@ def printing_hook(payload):
 OLDER_SRC = "process.exit(1);\n"
 GUARD = {"command": 'python3 -I "$HOME/.cursor/hooks/shell_guard.py"', "matcher": "Shell"}
 # The browse-only guard (tests/browse-only covers it) is added after the Shell guard on every profile.
-BROWSE_GUARD = {"command": '/usr/bin/python3 -I "$HOME/.cursor/hooks/browse_only_guard.py"', "matcher": "^(Shell|Read|MCP:.*|CallDynamicTool)$"}
+BROWSE_GUARD = {"command": '/usr/bin/python3 -I -B "$HOME/.cursor/hooks/browse_only_guard.py"', "matcher": "^(Shell|Read|MCP:.*|CallDynamicTool)$"}
 # The personal profile also gets the agent-check relay (afterAgentResponse saves the reply, stop checks it); the work profile gets neither entry.
 RELAY_AFTER = {"command": 'python3 -I "$HOME/.local/share/agent-harness/hooks/cursor_agent_check.py" after-response', "timeout": 10}
 RELAY_STOP = {"command": 'python3 -I "$HOME/.local/share/agent-harness/hooks/cursor_agent_check.py" stop', "timeout": 30}
 
 # The personal profile also gets the vouch and shartifacts-vouch adapter (tests/cursor/test_vouch_adapter_hooks.py covers it): a preToolUse entry.
-VOUCH_PRE = {"command": 'python3 -I "$HOME/.local/share/agent-harness/hooks/vouch_adapter.py" --harness cursor', "matcher": "^(Shell|Write|Edit|MCP:(create_artifact|update_artifact|page)|CallDynamicTool)$", "timeout": 90}
+VOUCH_PRE = {"command": '/usr/bin/python3 -I -B "$HOME/.local/share/agent-harness/hooks/vouch_adapter.py" --harness cursor', "matcher": "^(Shell|Write|Edit|MCP:(create_artifact|update_artifact|page)|CallDynamicTool)$", "timeout": 90}
 
 
 def without_t3_text(doc):

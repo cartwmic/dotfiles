@@ -16,12 +16,10 @@ A check that `arm` watches and that ends by itself after more than SLOW_S writes
 {{- if eq .profile "personal" }}
 import atexit
 {{- end }}
-import datetime
-import json
 import os
 import signal
-{{- if eq .profile "personal" }}
 import time
+{{- if eq .profile "personal" }}
 
 SLOW_S = 10  # the owner's number for the core limit of the agent sessions: change course if a safety check takes longer (40-agent-fence.conf)
 {{- end }}
@@ -36,9 +34,10 @@ def refusal(check, seconds):
 def log(check, seconds, limit):
     """One line in the guard log. A write that fails is ignored: the call is refused either way."""
     try:
+        import json
         path = os.environ.get("AGENT_HARNESS_GUARD_LOG") or os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "agent-harness", "guard.jsonl")
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        record = {"ts": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"), "action": "refuse", "rule": "timed-out", "check": check, "limit": limit, "timed_out_s": seconds}
+        record = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime()), "action": "refuse", "rule": "timed-out", "check": check, "limit": limit, "timed_out_s": seconds}
         with open(path, "a") as handle:
             handle.write(json.dumps(record) + "\n")
     except OSError:
@@ -62,9 +61,10 @@ def note_if_slow(check, seconds, started):
     if took <= SLOW_S:
         return
     signal.setitimer(signal.ITIMER_REAL, 0)  # the check has decided, so its limit must not change the answer now
+    import json
     import subprocess  # here, so that a quick check does not load it
     path = os.environ.get("AGENT_HARNESS_GUARD_LOG") or os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "agent-harness", "guard.jsonl")  # as in `log`
-    note = json.dumps({"ts": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"), "action": "slow", "rule": "slow-check", "check": check, "took_s": round(took, 1), "limit_s": seconds}) + "\n"
+    note = json.dumps({"ts": time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime()), "action": "slow", "rule": "slow-check", "check": check, "took_s": round(took, 1), "limit_s": seconds}) + "\n"
     try:
         subprocess.Popen(["/bin/sh", "-c", 'mkdir -p "$1" && printf %s "$2" >>"$3"', "sh", os.path.dirname(path), note, path],
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)

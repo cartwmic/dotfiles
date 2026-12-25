@@ -28,7 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
 import hooks_render  # noqa: E402
 
 ADAPTER = HARNESS / "hooks/executable_vouch_adapter.py"
-COMMAND = 'python3 -I "$HOME/.local/share/agent-harness/hooks/vouch_adapter.py" --harness antigravity'
+COMMAND = '/usr/bin/python3 -I -B "$HOME/.local/share/agent-harness/hooks/vouch_adapter.py" --harness antigravity'
 NAME = "agent-harness-shell-guard"
 FOREIGN = {
     "team-lint": {"enabled": True, "PreToolUse": [{"matcher": "run_command", "hooks": [{"type": "command", "command": "/opt/team/lint.sh", "timeout": 5}]}]},

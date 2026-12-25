@@ -15,11 +15,13 @@ name (the cookie rule reads its file_path); a direct MCP call MCP:<rest> becomes
 mcp__<rest>; a deferred MCP call CallDynamicTool with tool_input.namespace and tool_input.toolName becomes
 mcp__<namespace>__<toolName> with tool_input.arguments as the input. Every other tool is not this guard's business.
 """
+import io
 import json
 import os
-import runpy
-import subprocess
+import re
+import signal
 import sys
+import time
 
 GUARD_LIMIT_S = 25  # longer than the hook's own 15 s, for one that is slow to start
 
@@ -50,6 +52,20 @@ def core_payload(data):
     return None
 
 
+class _GuardTimedOut(BaseException):
+    pass
+
+
+def _load_guard_deadline(here):
+    path = os.path.join(here, "guard_deadline.py")
+    if not os.path.isfile(path):
+        return None
+    scope = {"__name__": "guard_deadline", "__file__": path}
+    with open(path, "rb") as handle:
+        exec(compile(handle.read(), path, "exec"), scope)
+    return scope
+
+
 def decide(raw):
     data = json.loads(raw)
     payload = core_payload(data)
@@ -58,14 +74,62 @@ def decide(raw):
     hook = os.path.join(os.environ.get("HOME") or os.path.expanduser("~"), ".local/share/agent-harness/hooks/browse_only_hook.py")
     if not os.path.isfile(hook):
         return None  # python exits 2 for a file it cannot open, which would read as a refusal
+    here = os.path.dirname(hook)
+    with open(hook, "rb") as handle:
+        source = handle.read()
+    found_deadline = re.search(rb"(?m)^DEADLINE_S\s*=\s*([0-9]+(?:\.[0-9]+)?)\b", source)
+    inner_s = float(found_deadline.group(1)) if found_deadline else None
+    limit_s = min(GUARD_LIMIT_S, inner_s) if inner_s is not None else GUARD_LIMIT_S
+    limit_who = "check" if (inner_s is not None and inner_s < GUARD_LIMIT_S) else "cursor"
+    started = time.monotonic()
+    prev_handler = signal.getsignal(signal.SIGALRM)
+    prev_timer = signal.getitimer(signal.ITIMER_REAL)
+    old_stdin, old_stderr = sys.stdin, sys.stderr
     cwd = data.get("cwd")
+    target_cwd = cwd if isinstance(cwd, str) and os.path.isdir(cwd) else None
+    old_cwd = os.getcwd() if target_cwd else None
+    err_buf = io.StringIO()
+
+    def _on_alarm(signum, frame):
+        raise _GuardTimedOut()
+
+    rc = 0
     try:
-        result = subprocess.run([sys.executable, "-I", "-X", "pycache_prefix=/var/empty", hook, "--harness", "cursor"], input=json.dumps(payload),
-                                capture_output=True, text=True, timeout=GUARD_LIMIT_S,
-                                cwd=cwd if isinstance(cwd, str) and os.path.isdir(cwd) else None)
-    except subprocess.TimeoutExpired:
-        return deny(runpy.run_path(os.path.join(os.path.dirname(hook), "guard_deadline.py"))["expired"]("browse-only check", GUARD_LIMIT_S, "cursor"))
-    return deny(result.stderr.strip()) if result.returncode == 2 else None
+        signal.signal(signal.SIGALRM, _on_alarm)
+        signal.setitimer(signal.ITIMER_REAL, limit_s)
+        sys.stdin = io.StringIO(json.dumps(payload))
+        sys.stderr = err_buf
+        if target_cwd:
+            os.chdir(target_cwd)
+        scope = {"__name__": "_inproc_browse_only_hook", "__file__": hook}
+        exec(compile(source, hook, "exec"), scope)
+        entry = scope.get("main")
+        if callable(entry):
+            result = entry(["--harness", "cursor"])
+            rc = result if isinstance(result, int) else 0
+    except _GuardTimedOut:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        gd = _load_guard_deadline(here)
+        if gd and "expired" in gd:
+            return deny(gd["expired"]("browse-only check", limit_s, limit_who))
+        return deny("refused in agent sessions: the browse-only check did not finish in %g seconds, so this call was not checked and did not run." % limit_s)
+    except SystemExit as exc:
+        rc = exc.code if isinstance(exc.code, int) else (1 if exc.code else 0)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, prev_handler)
+        if prev_timer[0] > 0:
+            signal.setitimer(signal.ITIMER_REAL, prev_timer[0], prev_timer[1])
+        sys.stdin, sys.stderr = old_stdin, old_stderr
+        if old_cwd:
+            try:
+                os.chdir(old_cwd)
+            except OSError:
+                pass
+    gd = _load_guard_deadline(here)
+    if gd and "note_if_slow" in gd:
+        gd["note_if_slow"]("browse-only check", inner_s if inner_s is not None else GUARD_LIMIT_S, started)
+    return deny(err_buf.getvalue().strip()) if rc == 2 else None
 
 
 def main():

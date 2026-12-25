@@ -4,13 +4,13 @@
 A call that cannot be judged is refused and leaves a row in guard.jsonl. Antigravity runs this for every tool, the other harnesses only for the tools
 the gate judges, so there a named tool that cannot publish is not refused for a fault here.
 """
-import argparse
+import io
 import json
 import os
-import runpy
-import subprocess
+import re
+import signal
 import sys
-from datetime import datetime, timezone
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 GATE_TIMEOUT_S = 45  # longer than the gate's own 35 s, for one that is slow to start
@@ -93,6 +93,7 @@ def parse_payload(harness, raw, server_of=SERVER_OF):
 
 def log_row(row):
     """Append one row to the guard log. A log that cannot be written never changes the answer."""
+    from datetime import datetime, timezone
     path = os.environ.get("AGENT_HARNESS_GUARD_LOG") or os.path.join(os.path.expanduser("~"), ".local/state/agent-harness/guard.jsonl")
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -106,6 +107,25 @@ def log_failure(harness, why):
     log_row({"action": "error", "rule": "vouch-adapter", "tool": harness, "reason": why})
 
 
+class _GateTimedOut(BaseException):
+    pass
+
+
+def _load_guard_deadline():
+    path = os.path.join(HERE, "guard_deadline.py")
+    if not os.path.isfile(path):
+        return None
+    scope = {"__name__": "guard_deadline", "__file__": path}
+    with open(path, "rb") as handle:
+        exec(compile(handle.read(), path, "exec"), scope)
+    return scope
+
+
+def _inner_deadline(source_bytes):
+    found = re.search(rb"(?m)^DEADLINE_S\s*=\s*([0-9]+(?:\.[0-9]+)?)\b", source_bytes)
+    return float(found.group(1)) if found else None
+
+
 def run_gate(harness, payload):
     """None to pass, or the refusal text of the first gate that refuses."""
     body = json.dumps(payload)
@@ -117,21 +137,71 @@ def run_gate(harness, payload):
             return f"Publication refused. Restore {script} from dotfiles and retry."
         return None
     try:
-        done = subprocess.run([sys.executable, "-I", "-X", "pycache_prefix=/var/empty", script], input=body, capture_output=True, text=True, timeout=GATE_TIMEOUT_S,
-                              cwd=payload.get("cwd") if isinstance(payload.get("cwd"), str) and os.path.isdir(payload["cwd"]) else None)
-    except subprocess.TimeoutExpired:
-        return runpy.run_path(os.path.join(HERE, "guard_deadline.py"))["expired"]("page check", GATE_TIMEOUT_S, harness)
+        with open(script, "rb") as handle:
+            source = handle.read()
     except OSError as exc:
         log_failure(harness, "%s %s" % (name, type(exc).__name__))
         if payload.get("tool_name") in ARTIFACT_TOOLS:
             return "shartifact-vouch gate: the check did not finish (%s); the shartifacts publish is refused." % type(exc).__name__
         return None
-    if done.returncode == 2:
-        return done.stderr.strip() or "refused by %s" % name
-    if done.returncode != 0 and payload.get("tool_name") in ARTIFACT_TOOLS:
+    inner_s = _inner_deadline(source)
+    limit_s = min(GATE_TIMEOUT_S, inner_s) if inner_s is not None else GATE_TIMEOUT_S
+    limit_who = "check" if (inner_s is not None and inner_s < GATE_TIMEOUT_S) else harness
+    started = time.monotonic()
+    prev_handler = signal.getsignal(signal.SIGALRM)
+    prev_timer = signal.getitimer(signal.ITIMER_REAL)
+    old_stdin, old_stderr = sys.stdin, sys.stderr
+    target_cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) and os.path.isdir(payload["cwd"]) else None
+    old_cwd = os.getcwd() if target_cwd else None
+    err_buf = io.StringIO()
+
+    def _on_alarm(signum, frame):
+        raise _GateTimedOut()
+
+    rc = 0
+    try:
+        signal.signal(signal.SIGALRM, _on_alarm)
+        signal.setitimer(signal.ITIMER_REAL, limit_s)
+        sys.stdin = io.StringIO(body)
+        sys.stderr = err_buf
+        if target_cwd:
+            os.chdir(target_cwd)
+        scope = {"__name__": "_inproc_shartifact_vouch_gate", "__file__": script}
+        exec(compile(source, script, "exec"), scope)
+        entry = scope.get("main")
+        if callable(entry):
+            result = entry()
+            rc = result if isinstance(result, int) else 0
+    except _GateTimedOut:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        gd = _load_guard_deadline()
+        if gd and "expired" in gd:
+            return gd["expired"]("page check", limit_s, limit_who)
+        return "refused in agent sessions: the page check did not finish in %g seconds, so this call was not checked and did not run." % limit_s
+    except SystemExit as exc:
+        rc = exc.code if isinstance(exc.code, int) else (1 if exc.code else 0)
+    except Exception:
+        rc = 1
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, prev_handler)
+        if prev_timer[0] > 0:
+            signal.setitimer(signal.ITIMER_REAL, prev_timer[0], prev_timer[1])
+        sys.stdin, sys.stderr = old_stdin, old_stderr
+        if old_cwd:
+            try:
+                os.chdir(old_cwd)
+            except OSError:
+                pass
+    gd = _load_guard_deadline()
+    if gd and "note_if_slow" in gd:
+        gd["note_if_slow"]("page check", inner_s if inner_s is not None else GATE_TIMEOUT_S, started)
+    if rc == 2:
+        return err_buf.getvalue().strip() or "refused by %s" % name
+    if rc != 0 and payload.get("tool_name") in ARTIFACT_TOOLS:
         # the vouch gate fails closed: an import error or a crash (exit 1) on a publish is a refusal, not a pass
-        log_failure(harness, "%s exited %d" % (name, done.returncode))
-        return "shartifact-vouch gate: the check failed (exit %d); the shartifacts publish is refused." % done.returncode
+        log_failure(harness, "%s exited %d" % (name, rc))
+        return "shartifact-vouch gate: the check failed (exit %d); the shartifacts publish is refused." % rc
     return None
 
 
@@ -162,6 +232,7 @@ def gate(harness, raw):
 
 
 def main(argv=None):
+    import argparse
     parser = argparse.ArgumentParser(prog="vouch_adapter.py")
     parser.add_argument("--harness", required=True, choices=("cursor", "antigravity", "pi", "codex"))
     args = parser.parse_args(argv)

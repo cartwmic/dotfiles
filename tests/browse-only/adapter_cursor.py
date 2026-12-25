@@ -171,18 +171,15 @@ class CursorAdapterCases(unittest.TestCase):
             command = 'python3 -I "$HOME/.cursor/hooks/browse_only_guard.py"'
             return subprocess.run(["sh", "-c", command], input=raw, capture_output=True, text=True, timeout=30,
                                   env=dict(os.environ, HOME=str(home), XDG_STATE_HOME=str(state)))
-        def fake_run(cmd, input="", **kw):
-            return _runner.run_hook_inproc(input, harness="cursor", home=home, state=state, cwd=kw.get("cwd"), profile=profile)
         old_home = os.environ.get("HOME")
         old_state = os.environ.get("XDG_STATE_HOME")
         try:
             os.environ["HOME"] = str(home)
             os.environ["XDG_STATE_HOME"] = str(state)
-            with mock.patch.object(self._guard_mod.subprocess, "run", side_effect=fake_run):
-                try:
-                    answer = self._guard_mod.decide(raw)
-                except Exception:
-                    return subprocess.CompletedProcess([str(ADAPTER)], 1, "", "")
+            try:
+                answer = self._guard_mod.decide(raw)
+            except Exception:
+                return subprocess.CompletedProcess([str(ADAPTER)], 1, "", "")
         finally:
             if old_home is None:
                 os.environ.pop("HOME", None)

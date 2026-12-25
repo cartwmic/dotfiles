@@ -22,12 +22,11 @@ backticks, `sh -c '...'` (and bash, zsh, dash, ksh; also `-lc`), `eval`, heredoc
 `nohup`, `time`, `xargs`, `find -exec`. A path (/usr/bin/pkill) counts. The word merely appearing as an argument (`grep pkill x`,
 `git commit -m "..pkill.."`, `echo killall`) does not. Not covered: a command built at run time (`$cmd`), a script file, `python -c`.
 """
-import datetime
 import json
 import os
 import re
-import subprocess
 import sys
+import types
 
 CHECK = "shell command check"
 DEADLINE_S = 15  # the slowest honest run seen on a busy computer took 4.5 s. Each lookup below and in bash_rules.py has a shorter limit; several in one command can add up to more, and then the command is refused
@@ -479,6 +478,7 @@ class DoorSource:
     def render(self, command_text):
         """The refusal text for this command, or None (nothing to tell, or the renderer could not run: the command runs). A renderer that could not run, or answered with something unreadable, is one `door-failed` line in the guard log,
         so rules that stop arriving can be traced. The line names the failure, never the command."""
+        import subprocess
         try:
             run = subprocess.run(self.command, input=json.dumps({"run": self.run, "kind": "cmd", "value": command_text, "adapter": self.adapter}),
                                  capture_output=True, text=True, timeout=DOOR_LOOKUP_S, env=dict(self.env, COORDINATOR_STATE_DIR=self.state))
@@ -567,6 +567,7 @@ def load_container(env, directory):
 def log_door_failure(env, reason, run, adapter):
     """One JSON line when the door rule could not get an answer from the renderer. Same log as `log_refusal`; a failed write is ignored."""
     try:
+        import datetime
         path = env.get("AGENT_HARNESS_GUARD_LOG") or os.path.join(env.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "agent-harness", "guard.jsonl")
         os.makedirs(os.path.dirname(path), exist_ok=True)
         record = {"ts": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"), "action": "door-failed", "outcome": "failed", "run": run, "adapter": adapter,
@@ -581,6 +582,7 @@ def log_refusal(rule, tool, env, cwd=None, matched=None, extra=None, action="ref
     """One JSON line per bash_rules refusal, so the logs answer how often each rule refuses. `extra` adds fields a rule chose to log (the gh api body rule's reason and redacted command).
     `action` is "override" for a use of a rule's way past (the same line, so the counts of refusals and of ways past sit in one file). A failed write is ignored."""
     try:
+        import datetime
         path = env.get("AGENT_HARNESS_GUARD_LOG") or os.path.join(env.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "agent-harness", "guard.jsonl")
         os.makedirs(os.path.dirname(path), exist_ok=True)
         record = {"ts": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"), "action": action, "rule": rule, "tool": tool, "cwd": cwd, "matched": matched}
@@ -607,10 +609,38 @@ def gh_surface_missing(command, raw):
     return GH_SURFACE_MISSING
 
 
+def _register_self():
+    """Bind sys.modules['refuse_pattern_kill'] to this script's globals so bash_rules imports from this file even under in-process test runners."""
+    existing = sys.modules.get("refuse_pattern_kill")
+    if existing is not None and getattr(existing, "__file__", None) == __file__:
+        return
+    mod = types.ModuleType("refuse_pattern_kill")
+    mod.__dict__.update(globals())
+    sys.modules["refuse_pattern_kill"] = mod
+
+
+def _load_sibling(name, here):
+    """Load a sibling hook module beside this file."""
+    path = os.path.join(here, name + ".py")
+    if not os.path.isfile(path):
+        raise ModuleNotFoundError("No module named %r" % name, name=name)
+    existing = sys.modules.get(name)
+    if existing is not None and getattr(existing, "__file__", None) == path:
+        return existing
+    with open(path, "rb") as handle:
+        source = handle.read()
+    module = types.ModuleType(name)
+    module.__file__ = path
+    sys.modules[name] = module
+    exec(compile(source, path, "exec"), module.__dict__)
+    return module
+
+
 def requires_land_review(repo):
     """Whether main takes merges only through `land`. Only an affirmative protection requirement counts; None when GitHub did not answer in time, which refuses the merge."""
     if not re.fullmatch(r"[a-zA-Z0-9_-]+/[a-zA-Z0-9_.-]+", repo) or repo.split("/")[1] in (".", ".."):
         return False
+    import subprocess
     try:
         result = subprocess.run(["gh", "api", "repos/%s/branches/main/protection/required_status_checks" % repo],
                                 capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=LAND_REVIEW_LOOKUP_S)
@@ -628,10 +658,13 @@ def bash_rules_message(command, raw):
     """The refusal from the bash_rules module (heredoc, kube context, merge, PR body, local docker, heavy jobs in the pod, git stash, live-checkout git), else None. Any error allows the command."""
     try:
         here = os.path.dirname(os.path.abspath(__file__))
-        if here not in sys.path:
-            sys.path.insert(0, here)
+        if not os.path.isfile(os.path.join(here, "gh_surface.py")):
+            missing = gh_surface_missing(command, raw)
+            if missing:
+                return missing
+        _register_self()
         try:
-            import bash_rules
+            bash_rules = _load_sibling("bash_rules", here)
         except ModuleNotFoundError as error:
             if error.name != "gh_surface":
                 raise
@@ -642,7 +675,12 @@ def bash_rules_message(command, raw):
                                  container=load_container(os.environ, here), coordinator_repo=load_coordinator_repo(os.environ, here),
                                  requires_land_review=requires_land_review, run=run_id, door=load_door(os.environ, here, run_id, adapter),
                                  note=lambda rule, matched, extra: log_refusal(rule, tool, os.environ, cwd or os.getcwd(), matched, extra, action="override"))
-        found = bash_rules.refusal(command, ctx)
+        try:
+            found = bash_rules.refusal(command, ctx)
+        except ModuleNotFoundError as error:
+            if error.name != "gh_surface":
+                raise
+            return gh_surface_missing(command, raw)
         if not found:
             return None
         if found[0] != "door":  # the renderer writes the line for the rules it told
@@ -708,9 +746,8 @@ def search_tool_message(raw):
         return None
     try:
         here = os.path.dirname(os.path.abspath(__file__))
-        if here not in sys.path:
-            sys.path.insert(0, here)
-        import bash_rules
+        _register_self()
+        bash_rules = _load_sibling("bash_rules", here)
         found = bash_rules.search_tool_refusal(tool, params, bash_rules.Context(env=dict(os.environ), cwd=cwd))
     except Exception:
         try:
@@ -726,9 +763,8 @@ def search_tool_message(raw):
 
 def arm_deadline():
     try:
-        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-        import guard_deadline
-    except ImportError:
+        guard_deadline = _load_sibling("guard_deadline", os.path.dirname(os.path.abspath(__file__)))
+    except (ImportError, OSError, SyntaxError):
         return
     guard_deadline.arm(CHECK, DEADLINE_S)
 

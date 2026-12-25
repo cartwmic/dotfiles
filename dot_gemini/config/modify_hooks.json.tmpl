@@ -20,10 +20,10 @@ exec jq -s {{ if eq .profile "personal" }}--arg t3text {{ includeTemplate "shquo
 {{- if eq .profile "personal" }}
         {type: "command", command: {{ includeTemplate "caller_limits_command" "antigravity" | toJson }}, timeout: 45}
 {{- else }}
-        {type: "command", command: "/usr/bin/python3 -I \"$HOME/.local/share/agent-harness/hooks/browse_only_antigravity.py\"", timeout: 45}
+        {type: "command", command: "/usr/bin/python3 -I -B \"$HOME/.local/share/agent-harness/hooks/browse_only_antigravity.py\"", timeout: 45}
 {{- end }}
 {{- if eq .profile "personal" }},
-        {type: "command", command: "python3 -I \"$HOME/.local/share/agent-harness/hooks/vouch_adapter.py\" --harness antigravity", timeout: 90}
+        {type: "command", command: "/usr/bin/python3 -I -B \"$HOME/.local/share/agent-harness/hooks/vouch_adapter.py\" --harness antigravity", timeout: 90}
 {{- end }}
       ]}
 {{- if eq .profile "personal" }}, {matcher: "^(call_mcp_tool|mcp_t3-code_(tool_call|{{ includeTemplate "t3_text_tools" . }}))$", hooks: [{type: "command", command: $t3text, timeout: 60}]}
