@@ -269,7 +269,7 @@ class LoopbackPreflightAndSpotterTests(unittest.TestCase):
         self.assertEqual(_LoopbackHandler.requests_seen, [])
 
         # Stop batch CLI also refuses to dispatch and logs over-limit with 0 retries when stop model limit is exceeded
-        self._write_model_limits(m.DEFAULT_MODEL, max_input_tokens=50_000, max_input_bytes=500)
+        self._write_model_limits(default_routing_config().role("stop").model, max_input_tokens=50_000, max_input_bytes=500)
         msg = self.root / "stop.txt"
         msg.write_text("Clean verified reply.")
         r_stop = self._run("stop", "--message-file", str(msg), "--turn-key", "stop-over")
