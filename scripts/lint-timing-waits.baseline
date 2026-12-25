@@ -83,7 +83,6 @@
 1 tests/stop-running-jobs/test_stop_running_jobs.py
 1 tests/support/killmatrix.py
 2 tests/support/test_inproc.py
-2 tests/system-one/gate-journey.mjs
 1 tests/t3-workflows/node_worker.py
 2 tests/t3-workflows/test_node_worker.py
 3 tests/terminal-review-recording/action-overlays.py

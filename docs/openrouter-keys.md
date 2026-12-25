@@ -8,7 +8,7 @@ State as of 2026-11-06:
 
 | Key | Caller | How the caller gets it |
 |---|---|---|
-| `pi-daily` | Pi interactive and subagent use | Stored in `~/.pi/agent/auth.json` as `openrouter-stashed` (machine-local). Written with `/openrouter stash`; read by the openrouter-gate extension. To rotate: `op read "op://developer/OpenRouter key - pi-daily/credential"`, then `/openrouter stash`. |
+| `pi-daily` | Former personal Pi add-on | Personal Pi no longer installs the key picker. The reply checker connects to OpenRouter independently. Existing local credentials stay in place. |
 | `eval-system-one` | System One / Jev classifier evals and calibration runs | Set `OPENROUTER_API_KEY` for the run from `op://developer/OpenRouter key - eval-system-one/credential`. |
 | `probe` | One-off probes and smoke tests | Same pattern: set `OPENROUTER_API_KEY` from `op://developer/OpenRouter key - probe/credential`. |
 | `hindsight-rerank` | Hindsight reranker | Unused. Hindsight reranks locally (homelab `k8s/hindsight`). The key is ready if reranking moves back to OpenRouter. |
