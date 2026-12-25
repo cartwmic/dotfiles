@@ -560,7 +560,7 @@ def gather_view(data, now):
     paused = [run for run in db["active_runs"] if run["status"] == "paused"]
     rows = summary_entries(entries, folds, paused, data["paused_since"], now)
     gate_runs = {e.get("runId") for e in entries}
-    jobs = [run for run in db["active_runs"] if run["status"] != "paused" and run["workflow"] not in ("decision", "phone-notice") and run["runId"] not in gate_runs]
+    jobs = [run for run in db["active_runs"] if run["status"] != "paused" and run["workflow"] != "decision" and run["runId"] not in gate_runs]
     merged = sort_merged(data["merged"])
     opened = sort_opened(data["opened"], db["approved_intents"], data["request_line"], now)
     threads = sort_threads(db, now)

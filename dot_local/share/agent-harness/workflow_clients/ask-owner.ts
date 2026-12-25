@@ -551,47 +551,6 @@ export function phoneNoticeBin(): string {
   return path.join(home, ".local/bin/phone-notice");
 }
 
-/** Directory holding per-event pending recovery files when arming or switching on could not start a timer. */
-export function phoneNoticePendingDir(): string {
-  return path.join(stateDir(), "phone-notice-pending");
-}
-
-/** True when at least one completed pending phone-notice recovery entry awaits a watchdog scan. */
-export function hasPhoneNoticePending(): boolean {
-  try {
-    return fs.readdirSync(phoneNoticePendingDir()).some((name) => !name.startsWith("."));
-  } catch {
-    return false;
-  }
-}
-
-/** Records a lock-free pending recovery entry atomically via dotfile + rename so cleanup never reads a partial file. Never throws. */
-export function markPhoneNoticePending(runId: string): void {
-  try {
-    const dir = phoneNoticePendingDir();
-    fs.mkdirSync(dir, { recursive: true });
-    const ts = Date.now();
-    const stem = `${ts}-${process.pid}-${randomBytes(4).toString("hex")}`;
-    const tmp = path.join(dir, `.tmp-${stem}`);
-    const file = path.join(dir, `${stem}.json`);
-    const fd = fs.openSync(tmp, "wx", 0o600);
-    try {
-      fs.writeFileSync(fd, `${JSON.stringify({ run: runId, ts })}\n`, "utf8");
-      fs.fsyncSync(fd);
-    } finally {
-      fs.closeSync(fd);
-    }
-    fs.renameSync(tmp, file);
-  } catch {
-    // best-effort marker
-  }
-}
-
-/** True when an ask is owner-facing and should arm a phone notice; agent gates and unknown-table gates never arm one. */
-export function shouldArmPhoneNotice(kind: string | undefined, mover: string | null | undefined): boolean {
-  return kind === "decision" || (mover !== "agent" && mover !== "unknown");
-}
-
 /**
  * The mover of one ask name: the single table key whose stem + suffix fully matches the name (`^(?:stem suffix)$`). Null when the table is missing, no key matches, or two do.
  * ask_ban.py and open-items apply the same rule; tests/t3-workflows/gate_mover_cases.json runs against all three. Pure.
@@ -675,29 +634,14 @@ export function makeAskOwner(T3: any, deps: { Effect: any; Schema: any; runComma
             ...retried,
             ...early,
           });
-          // Best-effort phone notice arming inside this journaled step (so replayed waiting runs never re-arm). Never blocks or pauses the ask.
-          const armMover = table ? (found ? found.mover : null) : "unknown";
-          if (shouldArmPhoneNotice(askBase.kind, armMover)) {
+          // Urgent owner questions trigger one best-effort phone notice immediately; if it fails, the ten-minute watchdog sends it.
+          const urgent = Boolean((askBase.data as Record<string, unknown> | undefined)?.urgent === true);
+          const ownerFacing = askBase.kind === "decision" || (table !== null && found?.mover !== "agent");
+          if (urgent && ownerFacing) {
             const pbin = phoneNoticeBin();
             if (fs.existsSync(pbin)) {
-              const urgent = Boolean((askBase.data as Record<string, unknown> | undefined)?.urgent === true);
-              const armAttempt = `${ctx.run}:${name}:${startedAtMs}`;
-              const armArgs = ["arm", ...(urgent ? ["--urgent"] : []), "--run", ctx.run, "--attempt", armAttempt];
-              const armRes = yield* Effect.promise(() => runCommand(pbin, armArgs, { timeout: 20_000 }));
-              // phone-notice arm logs its own arm-failed row on non-zero exit; only log here if it timed out or could not start,
-              // and share `attempt` so a shutdown race is never counted twice.
-              if (armRes.code === null || armRes.timedOut) {
-                markPhoneNoticePending(ctx.run);
-                const alreadyLogged = stageRows("phone-notice", "phone-notice").some(
-                  (r) => r.outcome === "arm-failed" && r.attempt === armAttempt,
-                );
-                if (!alreadyLogged) {
-                  const detail = armRes.timedOut
-                    ? "phone-notice arm timed out"
-                    : firstLineOf(armRes.stderr, 200) || "phone-notice arm could not start";
-                  safeWorkflowRow({ workflow: cfg.workflow, run: ctx.run, stage: "phone-notice", outcome: "arm-failed", ask: name, attempt: armAttempt, detail });
-                }
-              }
+              const args = ["check", "--json", "--urgent", "--key", `${ctx.run}:${name}`, "--question", stripPrivateReasons(askBase.title)];
+              yield* Effect.promise(() => runCommand(pbin, args, { timeout: 15_000 }));
             }
           }
           return { notified, startedAtMs, reason, ...(found ? { mover: found.mover } : {}) };

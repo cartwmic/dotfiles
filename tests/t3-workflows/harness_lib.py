@@ -34,7 +34,6 @@ EXPECTED_FILES = (
     "land.ts",
     "review.ts",
     "coordinator-clear.ts",
-    "phone-notice.ts",
 )
 
 # name -> the trigger it registers (daily(time, options) as the stand-in prints it)
@@ -824,7 +823,6 @@ const agentCalls = [];
 const stepNames = [];
 const stepReturns = {};
 const asks = [];
-const sleeps = [];
 let seenSteps = new Set();
 let seenAgents = new Set();
 // Scripted by each scenario: what an agent replies, whether one fails, how an ask is answered, which saved threads are gone.
@@ -1147,12 +1145,6 @@ const T3 = {
   }),
   daily: (t, o) => (o === undefined ? { kind: 'daily', t } : { kind: 'daily', t, o }),
   every: (i) => ({ kind: 'every', i }),
-  sleep: (name, duration) => mkYieldable(() => {
-    noRunContext(`durable wait ${name}`);
-    if (typeof name !== 'string' || !name.trim()) throw new Error('durable wait needs a non-empty name');
-    if (typeof duration !== 'string' || !/^\d+ (second|minute|hour)s?$/.test(duration)) throw new Error(`durable wait "${name}" cannot read ${JSON.stringify(duration)} as a duration`);
-    sleeps.push({ name, duration });
-  }),
   pullRequests: {
     wait: () => mkYieldable(() => Option.some({ checks: 'passed' })),
     read: () => mkYieldable(() => {
@@ -1537,7 +1529,6 @@ loadScenarioTs(path.join(wfDir, 'review.ts'));
 process.env.COORDINATOR_CLEAR_RETRY_MS = '0';
 process.env.COORDINATOR_CLEAR_VERIFY_POLL_MS = '0';
 const coordinatorClearMod = loadScenarioTs(path.join(wfDir, 'coordinator-clear.ts'));
-const phoneNoticeMod = loadScenarioTs(path.join(wfDir, 'phone-notice.ts'));
 
 // One run of a registered workflow: a fresh journal (names unique within the run), the agent calls it made returned beside the result.
 function run(name, payload) {
