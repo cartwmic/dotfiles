@@ -361,11 +361,17 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual((shown_off["messages"], shown_off["off_t3"]), ([], True))
 
         # A multiline pasted --said value keeps every pointer on the Said: line instead of dropping line 2+.
-        multiline = self.run_script("add", "WORK", "--title", "Multiline", "--words", "do both", "--said", "t3:t-1/m-1\nt3:t-2/m-2",
+        multiline = self.run_script("add", "WORK", "--title", "Multiline", "--words", "do both", "--said", "t3:t-1/m-1\nt3:thread%3Achild/m-2",
                                     "--finished-when", "both work", "--who", "lead")
         self.assertEqual(multiline.returncode, 0, multiline.stderr)
         shown_multi = json.loads(self.run_script("show", "WORK-8").stdout)
-        self.assertEqual(shown_multi["messages"], [{"thread_id": "t-1", "message_id": "m-1"}, {"thread_id": "t-2", "message_id": "m-2"}])
+        self.assertEqual(shown_multi["messages"], [{"thread_id": "t-1", "message_id": "m-1"}, {"thread_id": "thread%3Achild", "message_id": "m-2"}])
+
+        # Every repeated --said value must carry a valid t3: pointer; a broken second flag is refused.
+        bad_second = self.run_script("add", "WORK", "--title", "Bad second", "--words", "do both", "--said", "t3:t-1/m-1", "--said", "t-2/m-2",
+                                     "--finished-when", "both work", "--who", "lead")
+        self.assertEqual(bad_second.returncode, 2)
+        self.assertIn("t-2/m-2", bad_second.stderr)
 
         bad = self.run_script("add", "WORK", "--title", "Bad said", "--words", "do thing", "--said", "in the chat, 24 December",
                               "--finished-when", "done", "--who", "lead")

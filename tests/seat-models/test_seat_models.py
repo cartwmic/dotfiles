@@ -179,63 +179,12 @@ class CommandTest(ScratchFile):
         self.assertEqual(r.returncode, 0, r.stderr)
         lines = r.stdout.splitlines()
         self.assertEqual(lines[0].split(), ["seat", "model", "effort", "instance", "harness"])
-        self.assertEqual(len(lines), 1 + len(SEATS) + 1 + 3)
+        self.assertEqual(len(lines), 1 + len(SEATS) + 3)
         rows = {line.split()[0]: line.split() for line in lines[1:]}
         self.assertEqual(rows["coordinator"], ["coordinator", "claude-opus-5-6", "medium", "claudeAgent", "claude-code"])
         self.assertEqual(rows["main"], ["main", "gemini-4-neon", "medium", "antigravity", "antigravity"])
-        self.assertEqual(rows["words_reader"], ["words_reader", "claude-opus-5-6", "low", "claudeAgent", "claude-code"])
         self.assertEqual(rows["reviewers.neon"], ["reviewers.neon", "gemini-4-neon", "medium", "antigravity", "antigravity"])
         self.assertEqual(rows["reviewers.astra"], ["reviewers.astra", "gpt-6.3-astra", "high", "codex", "codex"])
-
-    def test_words_reader_is_optional_validated_when_present_and_creatable_with_set(self):
-        obj = load_fixture()
-        del obj["words_reader"]
-        self.write(obj)
-        before = self.file.read_bytes()
-        self.assertEqual(run_cli(["check"], self.file).returncode, 0)
-        shown = run_cli(["show"], self.file)
-        self.assertEqual(shown.returncode, 0)
-        self.assertNotIn("words_reader", shown.stdout)
-        missing = run_cli(["get", "words_reader"], self.file)
-        self.assertEqual(missing.returncode, 1)
-        self.assertIn("seat-models set words_reader", missing.stderr)
-        # Adding words_reader via set requires --label and writes a clean optional seat reversible by undo.
-        no_label = run_cli(["set", "words_reader", "--instance", "claudeAgent", "--model", "claude-opus-5-6", "--effort", "low"], self.file)
-        self.assertEqual(no_label.returncode, 1)
-        added = run_cli(["set", "words_reader", "--instance", "claudeAgent", "--model", "claude-opus-5-6", "--effort", "low", "--label", "Opus 5.6 low (via Claude Code)"], self.file)
-        self.assertEqual(added.returncode, 0, added.stderr)
-        got = run_cli(["get", "words_reader", "--json"], self.file)
-        self.assertEqual(got.returncode, 0, got.stderr)
-        self.assertEqual(json.loads(got.stdout)["model"], "claude-opus-5-6")
-        self.assertEqual(run_cli(["undo"], self.file).returncode, 0)
-        self.assertEqual(self.file.read_bytes(), before)
-        # Invalid words_reader (missing options or non-claudeAgent instance) fails set, check, and Node loader.
-        bad_set = run_cli(["set", "words_reader", "--instance", "codex", "--model", "gpt-6.3-astra", "--effort", "low", "--label", "Codex"], self.file)
-        self.assertEqual(bad_set.returncode, 1)
-        self.assertIn("words_reader cannot use (must be claudeAgent)", bad_set.stderr)
-        bad_inst = load_fixture()
-        bad_inst["words_reader"] = {"label": "Codex", "instanceId": "codex", "model": "gpt-6.3-astra", "options": [{"id": "reasoningEffort", "value": "low"}]}
-        self.write(bad_inst)
-        cli_inst = run_cli(["check"], self.file)
-        self.assertEqual(cli_inst.returncode, 1)
-        self.assertIn("words_reader cannot use (must be claudeAgent)", cli_inst.stderr)
-        if HAS_NODE:
-            node_inst = subprocess.run(["node", "-e", f"const m = require({json.dumps(str(LOADER))}); m.loadSeatModels();"],
-                                       capture_output=True, text=True, env={**os.environ, "SEAT_MODELS_PATH": str(self.file), "SEATS_POLICY_PATH": str(REPO_POLICY)})
-            self.assertNotEqual(node_inst.returncode, 0)
-            self.assertIn("words_reader cannot use (must be claudeAgent)", node_inst.stderr)
-        bad = load_fixture()
-        bad["words_reader"]["options"] = []
-        self.write(bad)
-        self.assertEqual(run_cli(["check"], self.file).returncode, 1)
-        if HAS_NODE:
-            node_bad = subprocess.run(["node", "-e", f"const m = require({json.dumps(str(LOADER))}); m.loadSeatModels();"],
-                                      capture_output=True, text=True, env={**os.environ, "SEAT_MODELS_PATH": str(self.file), "SEATS_POLICY_PATH": str(REPO_POLICY)})
-            self.assertNotEqual(node_bad.returncode, 0)
-            self.write(obj)
-            node_ok = subprocess.run(["node", "-e", f"const m = require({json.dumps(str(LOADER))}); console.log(m.loadSeatModels().words_reader === undefined);"],
-                                     capture_output=True, text=True, env={**os.environ, "SEAT_MODELS_PATH": str(self.file), "SEATS_POLICY_PATH": str(REPO_POLICY)})
-            self.assertEqual((node_ok.returncode, node_ok.stdout.strip()), (0, "true"), node_ok.stderr)
 
     def test_an_entry_without_its_harness_effort_option_is_refused_by_show_and_get(self):
         # Test-edit (AGENT-41 run 4, Slice 3): the old dash fallback (AGENT-218) cannot be reached by a valid table. Every harness a seat can run
