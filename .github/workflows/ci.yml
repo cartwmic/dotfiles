@@ -257,7 +257,8 @@ jobs:
         run: |
           scripts/mise-tests-par.py <<'EOF'
           python3 -m unittest discover -s tests/work-mac-instances -k 'SafetyTests.test_[!a]' -k 'SafetyTests.test_a[!_]' -k 'SafetyTests.test_a_[!a-g]' -v
-          python3 -m unittest discover -s tests/t3-hub -p test_t3_hub.py -k WorkModeTest -v
+          python3 -m unittest discover -s tests/t3-hub -p test_t3_hub.py -k WorkModeTest.test_no_input_shape_loses_data -v
+          python3 -m unittest discover -s tests/t3-hub -p test_t3_hub.py -k 'WorkModeTest.test_[!n]' -k 'WorkModeTest.test_n[!o]' -k 'WorkModeTest.test_no_[!i]' -v
           python3 -m unittest discover -s tests/work-mac-instances -k DerivedFromTheLiveUnitTests -v
           python3 -m unittest discover -s tests/work-mac-instances -k ApplyAndCompareTests -v
           python3 -m unittest discover -s tests/profiles -p test_gate_coverage.py -v

@@ -665,21 +665,38 @@ class QuotingTests(unittest.TestCase):
         self.assertIn("/Users/te&st/Library/Logs/coordinator-work/coordinatord.log", strings)
 
 
+def _build_instances_source(dest):
+    (dest / "dot_local" / "user_scripts").mkdir(parents=True)
+    shutil.copytree(UNIT_DIR, dest / "dot_local" / "share" / "instances" / "launchd")
+    shutil.copytree(ROOT / ".chezmoitemplates", dest / ".chezmoitemplates")
+    shutil.copytree(ROOT / ".texts", dest / ".texts")
+    shutil.copy(SCRIPT, dest / "dot_local" / "user_scripts" / "executable_instances_reconcile.sh")
+    shutil.copy(WRAPPER, dest / WRAPPER.name)
+    shutil.copy(IGNORE, dest / ".chezmoiignore")
+
+
 @unittest.skipUnless(HAVE_CHEZMOI and sys.platform == "darwin", "needs chezmoi on macOS (launchd units and the reconcile script are darwin-only)")
 class ApplyTests(unittest.TestCase):
     """chezmoi apply into a scratch HOME. Real home, real chezmoi state and real launchd are never involved."""
 
+    @classmethod
+    def setUpClass(cls):
+        cls._src_tmp = tempfile.TemporaryDirectory(prefix="instances-apply-src-")
+        cls._shared_source = Path(cls._src_tmp.name) / "src"
+        _build_instances_source(cls._shared_source)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._src_tmp.cleanup()
+
     def setUp(self):
         self.s = Scratch()
         self.addCleanup(self.s.cleanup)
-        self.source = self.s.base / "src"
-        (self.source / "dot_local" / "user_scripts").mkdir(parents=True)
-        shutil.copytree(UNIT_DIR, self.source / "dot_local" / "share" / "instances" / "launchd")
-        shutil.copytree(ROOT / ".chezmoitemplates", self.source / ".chezmoitemplates")
-        shutil.copytree(ROOT / ".texts", self.source / ".texts")
-        shutil.copy(SCRIPT, self.source / "dot_local" / "user_scripts" / "executable_instances_reconcile.sh")
-        shutil.copy(WRAPPER, self.source / WRAPPER.name)
-        shutil.copy(IGNORE, self.source / ".chezmoiignore")
+        if os.environ.get("CI_OLD_SUITE") == "1":
+            self.source = self.s.base / "src"
+            _build_instances_source(self.source)
+        else:
+            self.source = self._shared_source
 
     def apply(self, data, **env_extra):
         config = self.s.base / "chezmoi.yaml"
@@ -758,21 +775,35 @@ class ApplyTests(unittest.TestCase):
 
 @unittest.skipUnless(HAVE_CHEZMOI, "chezmoi not installed")
 class IgnoreTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._src_tmp = tempfile.TemporaryDirectory(prefix="instances-ignore-src-")
+        cls._shared_source = Path(cls._src_tmp.name) / "src"
+        _build_instances_source(cls._shared_source)
+        cls._managed_cache = {}
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._src_tmp.cleanup()
+        cls._managed_cache.clear()
+
     def managed(self, data, os_name=None):
+        use_cache = os.environ.get("CI_OLD_SUITE") != "1"
+        key = (json.dumps(data, sort_keys=True), os_name)
+        if use_cache and key in self._managed_cache:
+            return self._managed_cache[key]
         with tempfile.TemporaryDirectory() as tmp:
-            source = Path(tmp) / "src"
-            source.mkdir()
-            shutil.copy(IGNORE, source / ".chezmoiignore")
-            shutil.copytree(UNIT_DIR, source / "dot_local" / "share" / "instances" / "launchd")
-            (source / "dot_local" / "user_scripts").mkdir(parents=True)
-            shutil.copy(SCRIPT, source / "dot_local" / "user_scripts" / "executable_instances_reconcile.sh")
-            shutil.copytree(ROOT / ".chezmoitemplates", source / ".chezmoitemplates")
-            shutil.copytree(ROOT / ".texts", source / ".texts")
-            shutil.copy(WRAPPER, source / WRAPPER.name)
+            if use_cache:
+                source = self._shared_source
+            else:
+                source = Path(tmp) / "src"
+                _build_instances_source(source)
             config = Path(tmp) / "chezmoi.yaml"
             config.write_text(json.dumps({"sourceDir": str(source), "destDir": str(Path(tmp) / "h"), "data": data}))
             result = subprocess.run(["chezmoi", "--config", str(config), "managed", "--include=files"], capture_output=True, text=True, timeout=120)
         self.assertEqual(result.returncode, 0, result.stderr)
+        if use_cache:
+            self._managed_cache[key] = result.stdout
         return result.stdout
 
     def test_work_profile_manages_only_the_work_unit_on_macos_and_none_elsewhere(self):

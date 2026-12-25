@@ -118,8 +118,9 @@ class Env:
     def set_enabled(self, enabled):
         self.write_config(self.profile, enabled)
 
-    def chezmoi(self, *args, stdin=None):
-        source = source_slice.source_for(stdin) if args[0] == "execute-template" else source_tree.source()
+    def chezmoi(self, *args, stdin=None, source=None):
+        if source is None:
+            source = source_slice.source_for(stdin) if args[0] == "execute-template" else source_tree.source()
         if args == ("execute-template",):   # the same on every computer that runs this: one host has a setting of its own (LinuxSettingsTest)
             args += ("--override-data", json.dumps({"chezmoi": {"hostname": "a-test-host"}}))
         r = subprocess.run(["chezmoi", "--source", str(source), "--config", str(self.cfg), "--config-format", "yaml",
@@ -263,8 +264,13 @@ class ApplyPathTest(unittest.TestCase):
         (env.home / ".codex/config.toml").write_text(CODEX_BASE)
         return env
 
+    APPLY_KEEP = ("dot_t3/private_userdata/modify_private_settings.json.tmpl", "dot_config/t3-hub-claude-settings.json.tmpl", "dot_codex/modify_private_config.toml.tmpl")
+
     def targets(self, env):
         return [str(env.home / p) for p in TARGETS]
+
+    def apply_targets(self, env, *paths):
+        return env.chezmoi("apply", *paths, source=source_slice.apply_source(*self.APPLY_KEEP))
 
     def test_full_apply_keeps_userdata_private(self):
         """A full apply of ~/.t3 (as chezmoi apply or update does) leaves T3's userdata directory at 0700, on and off."""
@@ -281,7 +287,7 @@ class ApplyPathTest(unittest.TestCase):
         env = self.fresh()
         try:
             self.assertFalse((env.home / CLAUDE_FILE).exists())
-            env.chezmoi("apply", *self.targets(env))
+            self.apply_targets(env, *self.targets(env))
             settings = json.loads((env.home / ".t3/userdata/settings.json").read_text())
             self.assertEqual(list(settings["providerInstances"]), ["codex", "claudeAgent", *OURS])
             helper = json.loads((env.home / CLAUDE_FILE).read_text())
@@ -297,7 +303,7 @@ class ApplyPathTest(unittest.TestCase):
             self.assertEqual(toml["model_providers"]["cliproxy"]["auth"]["args"], [CODEX_REF])
             # A second apply changes nothing.
             before = [Path(t).read_bytes() for t in self.targets(env)]
-            env.chezmoi("apply", *self.targets(env))
+            self.apply_targets(env, *self.targets(env))
             self.assertEqual([Path(t).read_bytes() for t in self.targets(env)], before)
         finally:
             env.close()
@@ -305,18 +311,18 @@ class ApplyPathTest(unittest.TestCase):
     def test_switch_off_retires_everything_and_nothing_else(self):
         env = self.fresh()
         try:
-            env.chezmoi("apply", *self.targets(env))
+            self.apply_targets(env, *self.targets(env))
             self.assertTrue((env.home / CLAUDE_FILE).exists())
             env.set_enabled(False)
-            env.chezmoi("apply", *self.targets(env))
+            self.apply_targets(env, *self.targets(env))
             self.assertEqual((env.home / ".t3/userdata/settings.json").read_text(), hub_off_settings())
             self.assertEqual(without_codex_guard((env.home / ".codex/config.toml").read_text()), CODEX_BASE)
             self.assertFalse((env.home / CLAUDE_FILE).exists())
             # Off is stable, and back on restores all three.
-            env.chezmoi("apply", *self.targets(env))
+            self.apply_targets(env, *self.targets(env))
             self.assertEqual((env.home / ".t3/userdata/settings.json").read_text(), hub_off_settings())
             env.set_enabled(True)
-            env.chezmoi("apply", *self.targets(env))
+            self.apply_targets(env, *self.targets(env))
             self.assertEqual(list(json.loads((env.home / ".t3/userdata/settings.json").read_text())["providerInstances"])[-2:], list(OURS))
             self.assertTrue((env.home / CLAUDE_FILE).exists())
         finally:
@@ -325,13 +331,13 @@ class ApplyPathTest(unittest.TestCase):
     def test_reapply_restores_instances_edited_in_t3(self):
         env = self.fresh()
         try:
-            env.chezmoi("apply", *self.targets(env))
+            self.apply_targets(env, *self.targets(env))
             path = env.home / ".t3/userdata/settings.json"
             data = json.loads(path.read_text())
             data["providerInstances"]["claude-hub"]["displayName"] = "edited in the T3 UI"
             data["providerInstances"]["mine"] = {"driver": "codex"}
             path.write_text(json.dumps(data, indent=2))
-            env.chezmoi("apply", *self.targets(env))
+            self.apply_targets(env, *self.targets(env))
             out = json.loads(path.read_text())["providerInstances"]
             self.assertEqual(out["claude-hub"]["displayName"], "Claude (hub)")
             self.assertIn("mine", out)
@@ -342,29 +348,16 @@ class ApplyPathTest(unittest.TestCase):
         env = Env()
         try:
             (env.home / ".t3/userdata").mkdir(parents=True, exist_ok=True)
-            env.chezmoi("apply", str(env.home / ".t3/userdata/settings.json"))
+            self.apply_targets(env, str(env.home / ".t3/userdata/settings.json"))
             self.assertFalse((env.home / ".t3/userdata/settings.json").exists())
         finally:
             env.close()
 
 
-_MANAGED_CACHE = {}  # (profile, os_name) -> list of managed paths from chezmoi managed
-
-
 def cached_managed(profile, os_name=None):
-    """`chezmoi managed` for `(profile, os_name)` on an empty home, cached per process unless CI_OLD_SUITE=1."""
-    key = (profile, os_name)
-    if os.environ.get("CI_OLD_SUITE") != "1" and key in _MANAGED_CACHE:
-        return list(_MANAGED_CACHE[key])
-    env = Env(profile=profile, codex_active=False)
-    try:
-        args = ("managed", "--override-data", json.dumps({"chezmoi": {"os": os_name}})) if os_name else ("managed",)
-        out = env.chezmoi(*args).split()
-    finally:
-        env.close()
-    if os.environ.get("CI_OLD_SUITE") != "1":
-        _MANAGED_CACHE[key] = out
-    return list(out)
+    """`chezmoi managed` for `(profile, os_name)` on an empty home with Env's t3Hub=true / hub=false data, shared across processes via source_tree.managed() unless CI_OLD_SUITE=1."""
+    extra_yaml = "  t3Hub:\n    enabled: true\n  hub:\n    enabled: false\n"
+    return list(source_tree.managed(profile, os_name=os_name, extra_yaml=extra_yaml))
 
 
 class CodexBlockTest(unittest.TestCase):
@@ -1186,16 +1179,24 @@ collapses {"a":1,"a":2} to {"a":2,...} and the first
         return cls._renders[key]
 
     def merge_base_source(self):
-        """A scratch copy of origin/main's source tree, for rendering the merge-base template; one copy for both tests. Skips when origin/main is absent."""
-        r = subprocess.run(["git", "rev-parse", "--verify", "origin/main"], cwd=REPO, capture_output=True)
+        """A scratch copy of origin/main's source tree, for rendering the merge-base template; shared across processes via DOTFILES_TEST_SOURCE_DIR when set. Skips when origin/main is absent."""
+        r = subprocess.run(["git", "rev-parse", "--verify", "origin/main"], cwd=REPO, capture_output=True, text=True)
         if r.returncode:
             self.skipTest("origin/main is not available")
         if WorkModeTest._base_dir is None:
-            base = Path(tempfile.mkdtemp()) / "base"
-            base.mkdir()
-            WorkModeTest.addClassCleanup(shutil.rmtree, base.parent, ignore_errors=True)  # the cache is WorkModeTest's: any class that asks for it must not delete it early
-            subprocess.run("git -C " + str(REPO) + " archive origin/main | tar -x -C " + str(base), shell=True, check=True)
-            WorkModeTest._base_dir = base
+            shared = source_tree.shared_root() if os.environ.get("CI_OLD_SUITE") != "1" else None
+            if shared is not None:
+                sha = r.stdout.strip()[:16]
+                WorkModeTest._base_dir = source_tree.build_once(
+                    shared / ("origin-main-" + sha),
+                    lambda part, _final: subprocess.run("git -C " + str(REPO) + " archive origin/main | tar -x -C " + str(part), shell=True, check=True),
+                )
+            else:
+                base = Path(tempfile.mkdtemp()) / "base"
+                base.mkdir()
+                WorkModeTest.addClassCleanup(shutil.rmtree, base.parent, ignore_errors=True)  # the cache is WorkModeTest's: any class that asks for it must not delete it early
+                subprocess.run("git -C " + str(REPO) + " archive origin/main | tar -x -C " + str(base), shell=True, check=True)
+                WorkModeTest._base_dir = base
         return WorkModeTest._base_dir
 
     @staticmethod
@@ -1857,7 +1858,7 @@ class HindsightSkillLinkTest(unittest.TestCase):
             home = tmp / "home"
             home.mkdir()
             base = tmp / "base"
-            shutil.copytree(source_slice.source_for(tpl), base, symlinks=True)
+            source_tree.clone_tree(source_slice.source_for(tpl), base)
 
             def hash_line(src):
                 r = subprocess.run(["chezmoi", "--source", str(src), "--config", str(tmp / "c.yaml"), "--config-format", "yaml",
@@ -1870,7 +1871,7 @@ class HindsightSkillLinkTest(unittest.TestCase):
 
             def variant(name, edit):
                 dest = tmp / name
-                shutil.copytree(base, dest, symlinks=True)
+                source_tree.clone_tree(base, dest)
                 edit(dest / skills)
                 return dest
 
@@ -1904,10 +1905,10 @@ class HindsightSkillLinkTest(unittest.TestCase):
             home = tmp / "home"
             home.mkdir()
             base = tmp / "base"
-            shutil.copytree(source_slice.source_for(tpl), base, symlinks=True)
+            source_tree.clone_tree(source_slice.source_for(tpl), base)
             self.assertTrue((base / skills / "main-inbox/SKILL.md").is_file())
             without = tmp / "without"
-            shutil.copytree(base, without, symlinks=True)
+            source_tree.clone_tree(base, without)
             shutil.rmtree(without / skills / "main-inbox")
 
             def hash_line(src, profile):
@@ -2057,9 +2058,16 @@ class RetiredInstancesTest(unittest.TestCase):
                 self.assertEqual(WorkModeTest.outcome(self.run_script_over(head, text)), WorkModeTest.outcome(self.run_script_over(base, text)))
 
 
+_RENDER_TEMPLATE_CACHE = {}
+
+
 def render_template(source, name, profile="personal", os_name="linux", container=False):
     """The T3 template `name` (under dot_t3/private_userdata) rendered from `source` for one profile, OS and container switch. The scratch
     config holds only the data each mode needs, and every render shares one fixed home, so a render depends on the source alone."""
+    key = (str(source), name, profile, os_name, bool(container))
+    use_cache = os.environ.get("CI_OLD_SUITE") != "1"
+    if use_cache and key in _RENDER_TEMPLATE_CACHE:
+        return _RENDER_TEMPLATE_CACHE[key]
     home = Path(tempfile.gettempdir()) / "run3-gate-home"
     home.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:
@@ -2067,12 +2075,16 @@ def render_template(source, name, profile="personal", os_name="linux", container
         extra = "  container:\n    enabled: true\n" if container else ""
         cfg.write_text("data:\n  profile: %s\n%s  hub:\n    enabled: false\n" % (profile, extra))
         tpl = (Path(source) / "dot_t3/private_userdata" / name).read_text()
-        r = subprocess.run(["chezmoi", "--source", str(source), "--config", str(cfg), "--config-format", "yaml",
+        src = source_slice.source_for(tpl) if (use_cache and Path(source) == REPO) else source
+        r = subprocess.run(["chezmoi", "--source", str(src), "--config", str(cfg), "--config-format", "yaml",
                             "--destination", str(home), "execute-template", "--override-data",
                             json.dumps({"chezmoi": {"os": os_name}})],
                            input=tpl, capture_output=True, text=True, timeout=120, env=dict(os.environ, HOME=str(home)))
         assert r.returncode == 0, r.stderr
-        return r.stdout
+        out = r.stdout
+    if use_cache:
+        _RENDER_TEMPLATE_CACHE[key] = out
+    return out
 
 
 def run_modify(script, text):

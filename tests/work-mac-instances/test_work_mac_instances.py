@@ -117,6 +117,16 @@ def _build_prototype(base, final, full=False):
     if base != final:
         cfg = base / "source/.git/config"
         cfg.write_text(cfg.read_text().replace(str(base / "remote.git"), str(final / "remote.git")))
+    # Pre-build the default coordinator checkout and stub directories once so every test clones them O(1) via APFS clonefile.
+    coord = base / "coord"
+    (coord / "src/coordinatord").mkdir(parents=True)
+    (coord / "src/coordinatord/main.ts").write_text("// stub\n")
+    git("init", "-q", cwd=coord)
+    write_exec(coord / "scripts/work-instance-setup.sh", '#!/bin/sh\necho run >> "$HOME/SETUP_RAN"\nexit 1\n')
+    for name, text in STUBS.items():
+        write_exec((base / ("faults" if name in FAULT_STUBS else "bin")) / name, text)
+    for name in ("node", "git", "op"):
+        write_exec(base / "tools" / name, "#!/bin/sh\nexit 0\n")
 
 
 def prototype(full=False):
@@ -127,7 +137,7 @@ def prototype(full=False):
     shared = source_tree.shared_root()
     if shared is not None and not old_suite.OLD:
         key = hashlib.sha256(os.path.realpath(str(DOTFILES)).encode()).hexdigest()[:16]
-        prefix = "wmi-proto-full-" if use_full else "wmi-proto-"
+        prefix = "wmi-proto2-full-" if use_full else "wmi-proto2-"
         base = source_tree.build_once(Path(os.path.realpath(str(shared))) / (prefix + key), lambda part, final: _build_prototype(part, final, full=use_full))
     else:
         base = Path(os.path.realpath(tempfile.mkdtemp(prefix="wmi-proto.")))
@@ -155,10 +165,15 @@ class WorkMacTestCase(unittest.TestCase):
         # they go in their own directory, first on PATH only for a run that sets a STUB_ variable; every other run calls the real tool
         # without one sh start per call.
         self.faults = self.base / "faults"
-        for name, text in STUBS.items():
-            write_exec((self.faults if name in FAULT_STUBS else self.bin) / name, text)
-        for name in ("node", "git", "op"):
-            write_exec(self.tools / name, "#!/bin/sh\nexit 0\n")
+        if old_suite.OLD:
+            for name, text in STUBS.items():
+                write_exec((self.faults if name in FAULT_STUBS else self.bin) / name, text)
+            for name in ("node", "git", "op"):
+                write_exec(self.tools / name, "#!/bin/sh\nexit 0\n")
+        else:
+            proto = prototype(full=self.full_seed)
+            for name, dst in (("bin", self.bin), ("faults", self.faults), ("tools", self.tools)):
+                source_tree.clone_tree(proto / name, dst)
         (self.base / "gitconfig").write_text("")
         self.genv = dict(os.environ, GIT_CONFIG_GLOBAL=str(self.base / "gitconfig"), GIT_CONFIG_NOSYSTEM="1", GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com",
                          GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com", GIT_TERMINAL_PROMPT="0")
@@ -178,13 +193,17 @@ class WorkMacTestCase(unittest.TestCase):
         """The dotfiles source (a clone of a bare remote that holds one seed commit). Built once per process, then copied for each test: the copy
         is byte for byte what `git init`, `add`, `commit`, `push` and `clone` made, and costs a file copy instead of seven git processes."""
         proto = prototype(full=self.full_seed)
-        shutil.copytree(proto / "remote.git", self.remote, symlinks=True)
+        source_tree.clone_tree(proto / "remote.git", self.remote)
         self.source.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(proto / "source", self.source, symlinks=True)
+        source_tree.clone_tree(proto / "source", self.source)
         cfg = self.source / ".git/config"
         cfg.write_text(cfg.read_text().replace(str(proto / "remote.git"), str(self.remote)))
 
     def make_coordinator(self, path, git=True, main=True):
+        if git and main and not old_suite.OLD:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            source_tree.clone_tree(prototype(full=self.full_seed) / "coord", path)
+            return
         (path / "src/coordinatord").mkdir(parents=True)
         if main:
             (path / "src/coordinatord/main.ts").write_text("// stub\n")

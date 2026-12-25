@@ -9,6 +9,7 @@ installed, it is asked too. Nothing is installed.
     python3 tests/mise/test_shared_source.py -v
 """
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -46,9 +47,16 @@ def render(profile, data):
     """{path under ~/.config/mise: text} of the mise files chezmoi deploys on that machine."""
     cm = source_tree.ScratchChezmoi(profile)
     override = ("--override-data", json.dumps(data))
-    listed = cm.run("managed", *override, "--include=files", "--path-style=relative", text=True, check=True).stdout.split()
     prefix = ".config/mise/"
-    return {f.removeprefix(prefix): cm.run("cat", *override, cm.home / f, text=True, check=True).stdout for f in listed if f.startswith(prefix)}
+    if os.environ.get("CI_OLD_SUITE") == "1":
+        listed = cm.run("managed", *override, "--include=files", "--path-style=relative", text=True, check=True).stdout.split()
+        return {f.removeprefix(prefix): cm.run("cat", *override, cm.home / f, text=True, check=True).stdout for f in listed if f.startswith(prefix)}
+    mise_dir = cm.home / ".config/mise"
+    mise_dir.parent.mkdir(parents=True, exist_ok=True)
+    cm.run("apply", *override, "--force", "--exclude=scripts,externals", "--no-tty", mise_dir, text=True, check=True)
+    if not mise_dir.is_dir():
+        return {}
+    return {p.relative_to(mise_dir).as_posix(): p.read_text() for p in sorted(mise_dir.rglob("*")) if p.is_file()}
 
 
 class Rule(unittest.TestCase):

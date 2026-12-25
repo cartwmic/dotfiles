@@ -55,8 +55,19 @@ class Chezmoi:
     def set(self, profile="personal", data=""):
         self.cfg.write_text("data:\n  profile: %s\n%s" % (profile, "".join("  %s\n" % l for l in data.splitlines())))
 
+    AGENT_EVENTS_KEEP = (
+        "Library/LaunchAgents/local.agent-events.plist.tmpl",
+        "run_onchange_after_70_agent_events_launchd.sh.tmpl",
+        "dot_local/bin/executable_agent-events.tmpl",
+    )
+
     def run(self, *args, stdin=None, check=True):
-        source = source_slice.source_for(stdin) if args[0] == "execute-template" else source_tree.source()
+        if args[0] == "execute-template":
+            source = source_slice.apply_source() if stdin == IGNORE.read_text() else source_slice.source_for(stdin)
+        elif args[0] == "managed":
+            source = source_slice.apply_source(*self.AGENT_EVENTS_KEEP)
+        else:
+            source = source_tree.source()
         r = subprocess.run(["chezmoi", "--source", str(source), "--config", str(self.cfg), "--config-format", "yaml",
                             "--destination", str(self.home), "--no-tty", *args],
                            input=stdin, capture_output=True, text=True, env=self.env, timeout=120)
