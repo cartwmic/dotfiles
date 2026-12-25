@@ -65,8 +65,9 @@ async function main() {
   if (plan.problems.length) process.exitCode = 1;
   const nothing = compare ? !plan.entries.length : !plan.jobs.length;
   if (run) console.log("Started. The result comes as one message. Read t3 workflow show " + run);
-  else if (nothing) console.log(compare ? "No prompt differs between the two commits. Nothing was started." : "Every case has its three answers. Nothing was started.");
-  return { outcome: run ? "started" : nothing ? "nothing" : "dry-run", ...(run && { started: run }), ...request, runs: plan.jobs.reduce((sum, job) => sum + job.runs, 0), problems: plan.problems };
+  else if (nothing && !plan.problems.length) console.log(compare ? "No prompt differs between the two commits. Nothing was started." : "Every case has its three answers. Nothing was started.");
+  else if (nothing) console.log("No case was tried. Nothing was started.");
+  return { outcome: run ? "started" : nothing ? (plan.problems.length ? "failed" : "nothing") : "dry-run", ...(run && { started: run }), ...request, runs: plan.jobs.reduce((sum, job) => sum + job.runs, 0), problems: plan.problems };
 }
 
 const start = Date.now();

@@ -5,7 +5,8 @@ usage: plane-item add PROJECT --title TITLE (--words WORDS | --words -) --said R
        plane-item transition PROJECT-SEQ --state STATE [--group GROUP] [--owner-has TEXT] [--signed-off WORDS]
        plane-item exists PROJECT-SEQ
        plane-item show PROJECT-SEQ [--no-comments]
-       plane-item comment PROJECT-SEQ (--text TEXT | --text - | --text-file FILE)
+       plane-item list PROJECT [--state STATE] [--json]
+       plane-item comment PROJECT-SEQ (--text TEXT | --text-file FILE | --text -)
 
 PROJECT-SEQ is the item's short id as Plane shows it (WORK-12: the project's identifier, a dash, the item's sequence number). STATE is the exact
 name of one of that project's states ("In Progress", "Done"; the match ignores case). An item already in that state is left alone and the run still
@@ -53,6 +54,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -212,6 +214,9 @@ class Plane:
 
     def states(self, project_id):
         return self.results(self.call("GET", "/api/v1/workspaces/%s/projects/%s/states/" % (quote(self.workspace), quote(project_id))))
+
+    def labels(self, project_id):
+        return list(self.pages(project_id, "labels"))
 
     def state(self, found, name, group=None):
         """The state of that name among `found`, the project's states."""
@@ -460,6 +465,44 @@ def show(plane, item_ref, with_comments=True):
             "messages": messages, "off_t3": off_t3, "comments": comments}
 
 
+def list_items(plane, project, state_name=None):
+    """Every item of `project` (optionally filtered to one state name), sorted by sequence number."""
+    project_id = plane.project(project)
+    with ThreadPoolExecutor(3) as pool:
+        states_f = pool.submit(plane.states, project_id)
+        labels_f = pool.submit(plane.labels, project_id)
+        entries_f = pool.submit(lambda: list(plane.pages(project_id, "issues")))
+        states, labels, entries = states_f.result(), labels_f.result(), entries_f.result()
+    wanted_state = plane.state(states, state_name)["id"] if state_name else None
+    state_by_id = {s.get("id"): s for s in states if isinstance(s, dict)}
+    label_by_id = {lb.get("id"): str(lb.get("name") or "") for lb in labels if isinstance(lb, dict) and lb.get("id")}
+    rows = []
+    for entry in sorted(entries, key=lambda e: (e.get("sequence_id") is None, e.get("sequence_id") or 0)):
+        if wanted_state is not None and entry.get("state") != wanted_state:
+            continue
+        state = state_by_id.get(entry.get("state"), {})
+        raw_labels = entry.get("labels") if isinstance(entry.get("labels"), list) else []
+        resolved = []
+        for lb in raw_labels:
+            if isinstance(lb, str) and lb in label_by_id and label_by_id[lb]:
+                resolved.append(label_by_id[lb])
+            elif isinstance(lb, dict) and lb.get("name"):
+                resolved.append(str(lb["name"]))
+        rows.append({
+            "key": "%s-%s" % (project.upper(), entry.get("sequence_id")),
+            "title": str(entry.get("name") or ""),
+            "state": state.get("name"),
+            "group": state.get("group"),
+            "priority": str(entry.get("priority") or "none"),
+            "target_date": entry.get("target_date") or None,
+            "start_date": entry.get("start_date") or None,
+            "labels": resolved,
+            "created_at": str(entry.get("created_at") or ""),
+            "updated_at": str(entry.get("updated_at") or ""),
+        })
+    return rows
+
+
 def comment(plane, item_ref, text):
     project_id, item = plane.lookup(item_ref)
     plane.add_comment(project_id, item["id"], comment_to_html(text))
@@ -476,10 +519,14 @@ def read_text(args):
     return sys.stdin.read() if args.text == "-" else args.text
 
 
-def log(args, started, outcome, error):
+def log(args, started, outcome, error, extra=None):
     path = Path(os.environ.get("PLANE_ITEM_LOG") or Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "agent-harness/plane-item.jsonl")
-    record = {"ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "script": "plane-item", "command": args.command, "item": args.item,
+    record = {"ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "action_id": uuid.uuid4().hex[:12], "script": "plane-item", "command": args.command, "item": args.item,
               "state": getattr(args, "state", None), "outcome": outcome, "duration_ms": round((time.monotonic() - started) * 1000), "error": error}
+    if args.command == "list":
+        record["format"] = "json" if getattr(args, "json", False) else "text"
+    if extra:
+        record.update(extra)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a") as handle:
@@ -512,6 +559,10 @@ def parser():
     p = sub.add_parser("show", help="print the item's title, text, state, group and comments as JSON; exit 3 when the project or item is not there")
     p.add_argument("item", help="PROJECT-SEQ, for example WORK-12")
     p.add_argument("--no-comments", action="store_true", help="leave the comments out (one fewer read)")
+    p = sub.add_parser("list", help="list items of a project, optionally filtered to one state")
+    p.add_argument("item", metavar="project", help="the project's identifier, for example AGENT")
+    p.add_argument("--state", help='filter to one state name (case-insensitive), for example "Todo"')
+    p.add_argument("--json", action="store_true", help="print items as a JSON array")
     p = sub.add_parser("comment", help="add one comment to the item")
     p.add_argument("item", help="PROJECT-SEQ, for example WORK-12")
     source = p.add_mutually_exclusive_group(required=True)
@@ -522,7 +573,7 @@ def parser():
 
 def main(argv=None):
     args = parser().parse_args(argv)
-    started, error, logged = time.monotonic(), None, None
+    started, error, logged, extra = time.monotonic(), None, None, None
     try:
         if args.command == "add":
             if not re.fullmatch(PROJECT, args.item):
@@ -531,6 +582,11 @@ def main(argv=None):
             args.said = normalize_said(args.said)
             if not all(text.strip() for text in (args.title, args.words, args.said, args.finished_when, args.who)):
                 raise Usage("the title, the words, where they were said, when it is finished and who does it must all say something")
+        elif args.command == "list":
+            if not re.fullmatch(PROJECT, args.item):
+                raise Usage("project must be an identifier such as WORK, not %r" % args.item)
+            if args.state is not None and not args.state.strip():
+                raise Usage("--state must name a state")
         elif not ITEM.fullmatch(args.item):
             raise Usage("item must look like PROJECT-12 (the project's identifier, a dash, the sequence number), not %r" % args.item)
         if args.command == "transition" and not args.state.strip():
@@ -542,6 +598,15 @@ def main(argv=None):
         elif args.command == "show":
             outcome = "shown"
             print(json.dumps(show(plane, args.item, not args.no_comments)))
+        elif args.command == "list":
+            rows = list_items(plane, args.item, args.state)
+            args.item, outcome = args.item.upper(), "listed"
+            extra = {"count": len(rows), "keys": [row["key"] for row in rows]}
+            if args.json:
+                print(json.dumps(rows))
+            else:
+                for row in rows:
+                    print("%s [%s] %s" % (row["key"], row["state"] or "?", row["title"]))
         elif args.command == "comment":
             text = read_text(args)
             if not text.strip():
@@ -554,7 +619,7 @@ def main(argv=None):
         else:
             outcome = transition(plane, args.item, args.state, args.group, args.owner_has, args.signed_off)
             print("%s %s: %s" % (args.item, outcome, args.state))
-        log(args, started, outcome, None)
+        log(args, started, outcome, None, extra)
         return 0
     except Usage as exc:
         error, code = str(exc), 2
