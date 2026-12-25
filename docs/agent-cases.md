@@ -64,6 +64,16 @@ Every run is a row in `~/.local/state/agent-ops/workflows.jsonl` (`workflow` `ag
 jq -s '[.[] | select(.workflow=="agent-cases" and .action=="case")] | group_by(.outcome) | map({(.[0].outcome): length}) | add' ~/.local/state/agent-ops/workflows.jsonl
 ```
 
+## Which set-up is better
+
+A version is the whole set-up: instructions, model, thinking level, and who builds. After the lines of the cases the result shows both versions together: right answers first, then money, time and steps for each right answer. A step is one turn of the model; in a building job, one use of a tool, a helper's included. The cheaper version counts as better only when it was right at least as often. Runs without an answer are not in these figures. Nothing is switched by a result.
+
+```sh
+agent-cases compare building-alone-low building-builder-low    # any two agents or set-ups, on the cases both have
+```
+
+**Real building jobs.** A merged change is given again from the commit before it, by the runner of the prompt study, outside this command. `agent-cases take TRIALS.jsonl --faults FAULTS.json --version NAME` puts its finished runs into the same log, one agent for each set-up (`building-SET-UP`), and the Monday page then shows them like the others. A job is right when the tests of the real change pass and a reading of its code found none of the serious faults that the reviews of the real change had found. `FAULTS.json` has the faults of each run by its `kgate_id`, and `[]` for none; a run that nobody read is left out and named. `NAME` is the version of the instructions. Taking the same file again adds only what is new.
+
 ## What it cannot judge
 
 - Long work over many hours: a case is one answer.

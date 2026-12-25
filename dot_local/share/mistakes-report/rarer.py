@@ -198,7 +198,7 @@ def board(items, logs, wins, now):
 
 # ---------- the agents (pure) ----------
 
-Run = namedtuple("Run", "t agent case version key outcome")
+Run = namedtuple("Run", "t agent case version key outcome cost")
 OUTCOMES = ("right", "wrong", "no-answer", "no-grade")
 
 
@@ -206,7 +206,7 @@ def pick_run(r):
     if pw.text(r, "workflow") != "agent-cases" or pw.text(r, "action") != "case":
         return None
     version = str(r["version"]) if type(r["version"]) is int else pw.text(r, "version")
-    row = Run(pw.when(r.get("utc") or r["ts"]), pw.text(r, "agent"), pw.text(r, "case"), version, pw.text(r, "key"), pw.one_of(pw.text(r, "outcome"), OUTCOMES))
+    row = Run(pw.when(r.get("utc") or r["ts"]), pw.text(r, "agent"), pw.text(r, "case"), version, pw.text(r, "key"), pw.one_of(pw.text(r, "outcome"), OUTCOMES), r.get("cost_usd") if type(r.get("cost_usd")) in (int, float) else None)
     if not (pw.NAME.fullmatch(row.agent) and row.case and row.version and row.key):
         raise ValueError("a run that does not say what was run")
     return row
@@ -251,7 +251,9 @@ def agents(log, wins):
             newest = max((r.version for r in part), key=order.index, default=None)
             n = Counter(r.outcome for r in part if r.version == newest)
             answered = n["right"] + n["wrong"]
-            cells.append(pw.joined("%d of %d" % (n["right"], answered) if answered else "no answered run", "%d with no answer" % n["no-answer"], n["no-grade"] and "%d not graded" % n["no-grade"]) if part else none)
+            costs = [r.cost for r in part if r.version == newest and r.outcome in ("right", "wrong")]
+            price = "cost not known" if None in costs else "$%.2f for each right answer" % (sum(costs) / n["right"]) if n["right"] else ""
+            cells.append(pw.joined("%d of %d" % (n["right"], answered) if answered else "no answered run", price, "%d with no answer" % n["no-answer"], n["no-grade"] and "%d not graded" % n["no-grade"]) if part else none)
         table.append((name, *cells))
     changes = [same for _, same in sorted((c for runs in each.values() for c in differences(runs)), key=lambda c: c[0])]
     bad = sum(len(p.bad) for p in log.parts)

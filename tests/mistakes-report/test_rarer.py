@@ -253,7 +253,7 @@ class CaseCameBackTest(unittest.TestCase):
 
 def run(agent, version, day, **outcomes):
     """One run of an agent's cases: case name -> outcome. Its key is that of the version."""
-    return [{"utc": at(day), "workflow": "agent-cases", "action": "case", "agent": agent, "case": c.replace("_", "-"), "control": False, "model": "made-up", "version": version, "key": "k-%s" % version, "outcome": o}
+    return [{"utc": at(day), "workflow": "agent-cases", "action": "case", "agent": agent, "case": c.replace("_", "-"), "control": False, "model": "made-up", "version": version, "key": "k-%s" % version, "outcome": o, "cost_usd": 0.1}
             for c, o in outcomes.items()]
 
 
@@ -266,8 +266,11 @@ class AgentsTest(unittest.TestCase):
     def test_right_of_answered_in_the_newest_version_of_this_week_and_before(self):
         a = agents(run("lead", "v1", 30, a="wrong", b="wrong"), run("lead", "v2", 9, a="right", b="wrong", c="no-answer"),
                    run("lead", "v3", 3, a="wrong", b="wrong"), run("lead", "v4", 1, a="right", b="right", c="no-answer", d="no-grade"), run("scout", "v1", 9, a="right"))
-        self.assertEqual(a["table"], [("lead", "2 of 2; 1 with no answer; 1 not graded", "1 of 2; 1 with no answer"), ("scout", "not run this week", "1 of 1; 0 with no answer")])
-        self.assertIn("lead 2 of 2; 1 with no answer; 1 not graded 1 of 2; 1 with no answer", page(None, "Not set up.", a))
+        self.assertEqual(a["table"], [("lead", "2 of 2; $0.10 for each right answer; 1 with no answer; 1 not graded", "1 of 2; $0.20 for each right answer; 1 with no answer"),
+                                      ("scout", "not run this week", "1 of 1; $0.10 for each right answer; 0 with no answer")])
+        self.assertEqual([agents([{**r, "cost_usd": None} for r in run("lead", "v1", 1, a="right")])["table"][0][1], agents(run("lead", "v1", 1, a="wrong"))["table"][0][1]],
+                         ["1 of 1; cost not known; 0 with no answer", "0 of 1; 0 with no answer"])
+        self.assertIn("lead 2 of 2; $0.10 for each right answer; 1 with no answer; 1 not graded 1 of 2; $0.20 for each right answer; 1 with no answer", page(None, "Not set up.", a))
 
     def test_no_rows_a_missing_log_and_a_wrong_row_are_three_things(self):
         self.assertIn("No cases run yet.", page(None, "", agents()))
@@ -276,7 +279,7 @@ class AgentsTest(unittest.TestCase):
         self.assertIn("Changes to agents with cases since the start: not measured.", text)
         good = run("lead", "v1", 1, a="right")
         wrong = [{**good[0], "outcome": "maybe"}, {**good[0], "agent": None}, {**good[0], "key": 5}, '{"workflow": "agent-cases", "act']
-        self.assertIn("1 of 1; 0 with no answer not run before this week Each figure is of the newest version that was run in that time. Not in these figures: 4 rows of the agents' case log could not be read.",
+        self.assertIn("1 of 1; $0.10 for each right answer; 0 with no answer not run before this week Each figure is of the newest version that was run in that time. Not in these figures: 4 rows of the agents' case log could not be read.",
                       page(None, "", agents(good, raw=wrong)))
         self.assertIn("Not measured: 4 rows", page(None, "", agents(raw=wrong)))
 
@@ -503,7 +506,7 @@ class CommandTest(unittest.TestCase):
                                         "The newest 5 changes to agents made no difference to any case. The owner decides whether this goes on. "
                                         "Failures that have a case and came back: 1 (“Fixed & gone”). The owner decides whether this goes on. Weekly report"), text[:600])
         self.assertLess(text.index("Do failures get rarer?"), text.index("How the process did"))
-        for words in ("Agents <wait> in a loop 2 1 ", "“Fixed & gone” came back: once this week after it was finished on ", "The first that nobody has: “Agents <wait> in a loop” (WORK-2), 2 times this week.", "lead 1 of 1; 0 with no answer 1 of 1; 0 with no answer", "the cause of a fault: 1 10 in a row are needed", "since the start: 6; in 0 of them"):
+        for words in ("Agents <wait> in a loop 2 1 ", "“Fixed & gone” came back: once this week after it was finished on ", "The first that nobody has: “Agents <wait> in a loop” (WORK-2), 2 times this week.", "lead 1 of 1; $0.10 for each right answer; 0 with no answer 1 of 1; $0.10 for each right answer; 0 with no answer", "the cause of a fault: 1 10 in a row are needed", "since the start: 6; in 0 of them"):
             self.assertIn(words, text)
         self.assertNotIn("secret", text)
         failures = record["failures"]

@@ -1,17 +1,22 @@
 #!/usr/bin/env node
 // Try an agent's instructions on real situations it once got wrong. docs/agent-cases.md explains it.
+const { readFileSync } = require("node:fs");
 const path = require("node:path");
 const { parseArgs } = require("node:util");
 const { randomUUID } = require("node:crypto");
 const root = path.resolve(__dirname, "../share/agent-harness");
-const { planLines } = require(root + "/agent_cases/cases.ts");
+const { compareAgents, planLines, takeBuilding } = require(root + "/agent_cases/cases.ts");
 const { caseRows, planCases, startCases, switchCases } = require(root + "/workflow_clients/agent-cases.ts");
-const { safeWorkflowRow } = require(root + "/workflow_clients/ask-owner.ts");
+const { appendWorkflowRow, safeWorkflowRow } = require(root + "/workflow_clients/ask-owner.ts");
 
 const USAGE = `agent-cases run [--agent NAME] [--all-models] [--dry-run]
     every list, at main: runs what has no three answers yet
 agent-cases run --repo OWNER/NAME --base SHA --head SHA [--checkout PATH] [the options above]
     only the agents whose prompts differ between the two commits, the old and the new version
+agent-cases compare NAME NAME
+    two agents or set-ups on the cases both have: right answers first, then cost, time and steps for each right answer
+agent-cases take TRIALS.jsonl --faults FAULTS.json --version NAME
+    puts finished building jobs into the same log, each set-up as building-SET-UP
 agent-cases off | on
     nothing starts a case any more, by hand or by a review | they start again; logs, lists and results stay
 --checkout PATH   take the commits from this checkout, when they are not on GitHub
@@ -27,12 +32,22 @@ From then on every change of its instructions or model is tried on them. All fie
 
 async function main() {
   const text = { type: "string" }, flag = { type: "boolean" };
-  const { values, positionals } = parseArgs({ allowPositionals: true, options: { repo: text, base: text, head: text, checkout: text, agent: text, "all-models": flag, "dry-run": flag, help: { ...flag, short: "h" } } });
+  const { values, positionals } = parseArgs({ allowPositionals: true, options: { repo: text, base: text, head: text, checkout: text, agent: text, faults: text, version: text, "all-models": flag, "dry-run": flag, help: { ...flag, short: "h" } } });
   if (values.help) { console.log(USAGE); return { outcome: "help" }; }
   if (["off", "on"].includes(positionals.join()) && !Object.keys(values).length) {
     switchCases(positionals[0] === "on");
     console.log(positionals[0] === "on" ? "The cases start again." : "Nothing starts a case any more. Logs, lists and results stay. A run that is under way goes on.");
     return { outcome: "switched-" + positionals[0] };
+  }
+  if (positionals[0] === "compare" && positionals.length === 3 && !Object.keys(values).length) {
+    console.log(compareAgents(caseRows(), positionals.slice(1)));
+    return { outcome: "compared" };
+  }
+  if (positionals[0] === "take" && positionals.length === 2 && values.faults && values.version && Object.keys(values).length === 2) {
+    const { rows, unread } = takeBuilding(readFileSync(positionals[1], "utf8"), JSON.parse(readFileSync(values.faults, "utf8")), values.version, caseRows());
+    for (const row of rows) appendWorkflowRow({ workflow: "agent-cases", action: "case", ...row });
+    console.log(rows.length + " jobs are now in the log." + (unread.length ? " Left out, because nobody read their code for faults: " + unread.join(", ") : ""));
+    return { outcome: "taken", runs: rows.length };
   }
   const { repo, base, head, checkout, agent } = values;
   const compare = [repo, base, head].filter(Boolean).length;

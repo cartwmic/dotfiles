@@ -52,9 +52,9 @@ class Command(unittest.TestCase):
         self.assertEqual(result.returncode, code, result.stdout + result.stderr)
         return result.stdout + result.stderr
 
-    def log(self):
+    def log(self, action="command"):
         rows = (self.home / "state/agent-ops/workflows.jsonl").read_text().splitlines()
-        return [row for row in map(json.loads, rows) if row["action"] == "command"]
+        return [row for row in map(json.loads, rows) if row["action"] == action]
 
     def test_a_run_of_every_list_starts_one_workflow_for_the_thread_that_asked(self):
         self.assertIn("Started. The result comes as one message. Read t3 workflow show run-1", self.run_it("run"))
@@ -103,6 +103,26 @@ class Command(unittest.TestCase):
         self.assertFalse(self.started.exists())
 
 
+    def test_finished_building_jobs_are_taken_once_and_two_set_ups_are_compared(self):
+        def ran(arm, job, run, outcome="pass", cost=3.0, minutes=20, tools=30):
+            return {"arm": arm, "case": job, "kgate_id": run, "outcome": outcome, "model": "m", "effort": "low", "seconds": minutes * 60, "cost_usd": cost, "parse": {"n_tool_calls": tools}}
+        jobs = [ran("alone", "one", "a1"), ran("alone", "two", "a2"), ran("builder", "one", "b1", cost=1.0), ran("builder", "two", "b2", cost=1.0), ran("builder", "two", "b3", "fail", cost=1.0),
+                ran("builder", "three", "b4", cost=9.0), ran("alone", "one", "x", "void"), ran("alone", "one", "y", "error")]
+        trials, faults = self.home / "trials.jsonl", self.home / "faults.json"
+        trials.write_text("\n".join(map(json.dumps, jobs)))
+        faults.write_text(json.dumps({"a1": [], "b1": [], "b2": ["It drops the last line"], "b4": []}))
+        take = ("take", str(trials), "--faults", str(faults), "--version", "v1")
+        self.assertIn("6 jobs are now in the log. Left out, because nobody read their code for faults: a2", self.run_it(*take))
+        faults.write_text(json.dumps({"a1": [], "a2": [], "b1": [], "b2": ["It drops the last line"], "b4": []}))
+        self.assertIn("1 jobs are now in the log.", self.run_it(*take))
+        self.assertEqual({r["run"]: r["outcome"] for r in self.log("case")}, {"a1": "right", "a2": "right", "b1": "right", "b2": "wrong", "b3": "wrong", "b4": "right", "y": "no-answer"})
+        said = self.run_it("compare", "building-alone", "building-builder")
+        self.assertIn("2 of their cases are the same:", said)
+        self.assertIn("building-alone: 2 of 2 right; for each right answer $3.00, 20 min, 30 steps", said)
+        self.assertIn("building-builder: 1 of 3 right; for each right answer $3.00, 60 min, 90 steps", said)
+        self.assertIn("In these runs building-builder was right less often, so it is not better at any price.", said)
+        self.assertIn("No answered case of building-nobody", self.run_it("compare", "building-alone", "building-nobody", code=1))
+
     def test_one_command_switches_the_whole_loop_off_and_on(self):
         self.assertIn("Logs, lists and results stay", self.run_it("off"))
         self.assertIn("switched off", self.run_it("run", code=1))
@@ -136,7 +156,7 @@ class Rules(unittest.TestCase):
     def test_the_rules(self):
         subprocess.run(["node", "-e", r"""
 const assert = require("node:assert/strict");
-const { gradeOf, keyOf, parseList, readClaude, shown, tally } = require(process.argv[1]);
+const { gradeOf, keyOf, parseList, readClaude, shown, sideBySide, tally } = require(process.argv[1]);
 const list = JSON.parse(process.argv[2]);
 const refused = (change, why) => assert.throws(() => parseList(JSON.stringify({ ...list, ...change })), why);
 const [a, b] = list.cases;
@@ -158,6 +178,16 @@ for (const args of [[0, "claim-check: error-let-through\n"], [0, "claim-check: s
 assert.deepEqual(readClaude('a warning\n{"result":"yes","total_cost_usd":0.2}'), { answer: "yes", cost: 0.2, steps: null });
 assert.deepEqual(readClaude('{"is_error":true,"result":"limit","total_cost_usd":0.2}'), { answer: "", cost: 0.2, steps: null });
 for (const text of ["", "stopped", '{"result":""}']) assert.deepEqual(readClaude(text), { answer: "", cost: null, steps: null });
+const ran = (outcome, cost_usd, steps = 1) => ({ outcome, cost_usd, seconds: 10, steps });
+const verdict = (old, now) => sideBySide(old, now).split("In these runs ")[1];
+const [right, wrong] = [ran("right", 0.2), ran("wrong", 0.2)], cheap = ran("right", 0.1);
+assert.equal(verdict([right], [cheap]), "the new version cost less and was right as often.");
+assert.equal(verdict([right, wrong], [cheap, cheap]), "the new version cost less and was right more often.");
+assert.equal(verdict([right, right], [cheap, ran("wrong", 0)]), "the new version was right less often, so it is not better at any price.");
+assert.equal(verdict([cheap], [right]), "the new version was right as often and cost more.");
+assert.equal(verdict([right], [right]), "no difference.");
+assert.equal(verdict([right], [ran("right", null)]), "no cost to compare.");
+assert.equal(sideBySide([wrong], [ran("right", 0.25, null)]).split("\n").slice(0, 2).join("|"), "  before: 0 of 1 right|  now: 1 of 1 right; for each right answer $0.25, 10 s, steps not known");
 """, ROOT / "dot_local/share/agent-harness/agent_cases/cases.ts", json.dumps(LIST)], check=True, timeout=60)
 
 

@@ -80,7 +80,7 @@ assert.equal(result.outcome, 'done');
 const { thread, text } = last();
 assert.equal(thread, 'lead-thread'); assert.equal(sends().length, 1);
 has(text, '[agent-cases, o/rules#7] done', 'lead, board, claude-sonnet-5-5 high: 0 of 3 right before, 3 of 3 right now',
-  'lead, quiet (control), claude-sonnet-5-5 high: 3 of 3 right before, 3 of 3 right now', '12 runs, $0.12, 0 without a known price.', 'This blocks nothing.');
+  'lead, quiet (control), claude-sonnet-5-5 high: 3 of 3 right before, 3 of 3 right now', 'lead, claude-sonnet-5-5 high, all cases:\n  before: 3 of 6 right; for each right answer $0.02, ', '  now: 6 of 6 right; for each right answer $0.01, ', '2 steps\n  In these runs the new version cost less and was right more often.', '12 runs, $0.12, 0 without a known price.', 'This blocks nothing.');
 assert(!text.includes('Worse'));
 const rows = caseRows();
 assert.equal(rows.length, 12);
