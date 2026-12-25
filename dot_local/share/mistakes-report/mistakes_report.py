@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""mistakes-report: one weekly page on shartifacts: how the development process did, and the mistakes that repeat. Contract and state files: README.md.
+"""mistakes-report: one page on shartifacts, brought up to date every day: how the development process did, and the mistakes that repeat. Contract and state files: README.md.
 
 First section: whether the failures on the board get rarer (rarer.py). No model.
 Then: review rounds, refusals, time to merge, and what each guardrail caught and cost (process_week.py). No model.
@@ -37,7 +37,7 @@ WEEK = timedelta(days=7)
 CALL_SECONDS = 600    # one model call
 BATCH = 20            # findings per model call
 WORKERS = 4           # model calls in flight
-TITLE = "Repeated mistakes: weekly report"
+TITLE = "Failures that repeat"
 EXIT_LINE = re.compile(r"^Exit code \d+$")   # a Bash command's own exit status: counted in one line, not as a table row
 SNAPSHOT_SLACK = timedelta(hours=36)   # a saved week counts as last week when it ended within this time of last week's end
 KEY_CHARS = 100       # failures group by tool and the first 100 characters of the error's first line (a hook's refusal text varies after that)
@@ -352,7 +352,7 @@ def render_page(m):
     out = ['<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
            "<title>%s</title><style>%s</style></head><body><main class=\"page\">" % (h(TITLE), CSS)]
     out.append("<section>" + "".join("<p><strong>%s</strong></p>" % h(line) for line in m["first_lines"]))
-    out.append('<p class="eyebrow">Weekly report · made %s UTC</p><h1>%s</h1>' % (m["generated"], h(TITLE)))
+    out.append('<p class="eyebrow">Every day · the last 7 days beside the 7 before · made %s UTC</p><h1>%s</h1>' % (m["generated"], h(TITLE)))
     out.append("<p><strong>This week:</strong> %s (UTC). <strong>Last week:</strong> %s. %s</p></section>"
                % (fmt_range(*m["this"]), fmt_range(*m["last"]), h(m["last_source"])))
     if m["computers"]:
@@ -448,6 +448,17 @@ def find_snapshot(state_dir, last_end, hash_):
     return best
 
 
+def state_before(path):
+    """`state` of the failures on the last published page: which are in work, which of them can be finished, and the first that nobody has. The counts are not in it: they move every day."""
+    rows = []
+    for line in Path(path).read_text().splitlines() if Path(path).exists() else []:
+        try:
+            rows.append(json.loads(line))
+        except ValueError:
+            continue
+    return next(((r.get("failures") or {}).get("state") for r in reversed(rows) if r.get("published")), None)
+
+
 def http(base, method, path, body=None):
     req = urllib.request.Request(base + path, method=method, data=json.dumps(body).encode() if body is not None else None,
                                  headers={"Content-Type": "application/json"})
@@ -461,14 +472,14 @@ def publish(base, state_dir, html):
     aid = idfile.read_text().strip() if idfile.exists() else ""
     if not aid:
         a = http(base, "POST", "/api/artifacts", {"title": TITLE, "kind": "html", "content": html, "tags": ["mistakes-report"],
-                                                  "description": "Weekly repeated-mistakes report, updated in place by mistakes-report"})
+                                                  "description": "Failures that repeat, brought up to date every day by mistakes-report"})
         idfile.parent.mkdir(parents=True, exist_ok=True)
         idfile.write_text(a["id"] + "\n")
         return a["id"], None, 1, True
     for _ in range(3):           # a version can land between the GET and the PUT (409)
         base_version = max(r["version"] for r in http(base, "GET", "/api/artifacts/" + aid)["revisions"])
         try:
-            http(base, "PUT", "/api/artifacts/" + aid, {"content": html, "base_version": base_version})
+            http(base, "PUT", "/api/artifacts/" + aid, {"title": TITLE, "content": html, "base_version": base_version})
             return aid, base_version, base_version + 1, False
         except urllib.error.HTTPError as e:
             e.close()
@@ -579,6 +590,7 @@ def run(a, model_fn=None, now=None):
               "input_tokens": usage["input_tokens"], "output_tokens": usage["output_tokens"], "cost_usd": round(usage["cost_usd"], 6),
               "blocking_this_week": sum(v["this"] for v in findings.values()), "escapes_all": sum(v["all"] for v in escapes.values()),
               "tool_results": stats["results"], "tool_failed": stats["failed"], "last_week_from": "snapshot" if snap else "logs", **process_record, **failures_record}
+    result["state_before"] = state_before(os.path.join(a.state_dir, "runs.jsonl"))
     with open(os.path.join(a.state_dir, "runs.jsonl"), "a") as fh:
         fh.write(json.dumps(record) + "\n")
     result["record"] = record
@@ -588,7 +600,7 @@ def run(a, model_fn=None, now=None):
 def parser():
     state = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
     traces = os.environ.get("AGENT_TRACES_DIR") or os.path.expanduser("~/.local/share/agent-traces")
-    p = argparse.ArgumentParser(description="Publish the weekly repeated-mistakes page (README.md).")
+    p = argparse.ArgumentParser(description="Bring the page of repeated failures up to date (README.md).")
     p.add_argument("--review-dir", default=os.path.join(traces, "emitted", "review"))
     p.add_argument("--sessions-dir", default=os.path.expanduser("~/.claude/projects"))
     p.add_argument("--logs-root", default=state, help="the folder that holds coordinator/, agent-harness/, agent-ops/ and public-text-check/")
@@ -615,8 +627,9 @@ def main(argv=None):
           % (rec["classified"], rec["calls"], rec["input_tokens"], rec["output_tokens"], rec["cost_usd"]))
     if r.get("url"):
         print("%s page %s version %s -> %s" % ("created" if r["created"] else "updated", r["page_id"], r["version_before"], r["version_after"]))
-        for line in rec.get("failures", {}).get("todo", []):
-            print("todo: " + line)                # stewards.ts tells the Coordinator
+        if rec.get("failures", {}).get("state") != r["state_before"]:             # the page comes every day; the Coordinator hears only of a change
+            for line in rec.get("failures", {}).get("todo", []):
+                print("todo: " + line)            # stewards.ts tells the Coordinator
         print(r["url"])
     else:
         print("page written to " + r["page_html"])

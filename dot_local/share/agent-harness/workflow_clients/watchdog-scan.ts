@@ -42,7 +42,7 @@ export interface Candidates {
   linksExpiring: number;
   // A scheduled workflow approved on this host whose last row in workflows.jsonl is older than its period plus slack.
   missedWakes: number;
-  // The Monday page of repeated mistakes has not come for more than 8 days (see scanMistakesPage).
+  // The page of repeated failures has not come for more than 2 days (see scanMistakesPage).
   mistakesPageStale: number;
   // A pull request whose latest recheck the review workflow logged as going in circles.
   churnAlerts: number;
@@ -574,22 +574,22 @@ function scanPlaneSync(file: string, now: number, alerted: Alerted, found: Candi
   }
 }
 
-// The Monday page of repeated mistakes. Its job logs a skip on every other day, so a page that never comes is no missed wake. The report's own record has every page, also one that somebody made by hand.
+// The page of repeated failures, which comes every day. A job that runs and makes no page is no missed wake. The report's own record has every page, also one that somebody made by hand.
 const MISTAKES_PAGE_JOB = "steward-retro-mistakes-report";
-const MISTAKES_PAGE_MAX_AGE_MS = 8 * DAY_MS;
-// One gap is told once: `mistakesPage` is the page it was told for, and a newer page starts a new eight days. Only the host of the job looks, also while the job is switched off: a page that nobody switched on again is the gap that nobody saw from 16 November to 23 December 2026.
+const MISTAKES_PAGE_MAX_AGE_MS = 2 * DAY_MS;
+// One gap is told once: `mistakesPage` is the page it was told for, and a newer page starts a new two days. Only the host of the job looks, also while the job is switched off: a page that nobody switched on again is the gap that nobody saw from 16 November to 23 December 2026.
 function scanMistakesPage(file: string, now: number, alerted: Alerted, found: Candidates): void {
   const { ok, reason } = scheduleApprovalNow(MISTAKES_PAGE_JOB);
   if (!ok && reason !== "disabled") return;
   const pages = (fs.existsSync(file) ? readJsonlRows(file) : []).filter((row) => row.published === true).map((row) => Date.parse(String(row.at))).filter((at) => !Number.isNaN(at));
-  // A computer that has made none yet, as after the job moved there: its eight days start at the first look.
+  // A computer that has made none yet, as after the job moved there: its two days start at the first look.
   if (!pages.length) alerted.mistakesFirst ||= new Date(now).toISOString();
   const last = pages.length ? new Date(Math.max(...pages)).toISOString() : alerted.mistakesFirst;
   if (now - Date.parse(last) <= MISTAKES_PAGE_MAX_AGE_MS) alerted.mistakesPage = "";
   else if (alerted.mistakesPage !== last) {
     alerted.mistakesPage = last;
     found.mistakesPageStale += 1;
-    noteStuck(found, `the Monday page of repeated mistakes (${MISTAKES_PAGE_JOB}) has not come for more than 8 days: ${pages.length ? "the last one came on" : "none came from this computer since"} ${last.slice(0, 10)}${ok ? "" : ", and its schedule is switched off"}`);
+    noteStuck(found, `the page of repeated failures (${MISTAKES_PAGE_JOB}) has not come for more than 2 days: ${pages.length ? "the last one came on" : "none came from this computer since"} ${last.slice(0, 10)}${ok ? "" : ", and its schedule is switched off"}`);
   }
 }
 
@@ -1408,7 +1408,7 @@ async function scanCandidates(now: number, p: ReturnType<typeof watchdogPaths>, 
   try {
     scanMistakesPage(p.mistakesRuns, now, alerted, found);
   } catch (err) {
-    crash("cannot read the record of the Monday page", err);
+    crash("cannot read the record of the page of repeated failures", err);
   }
 
   // 6. T3 links close to their expiry, read straight from `t3 environment list`

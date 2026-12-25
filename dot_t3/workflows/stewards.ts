@@ -552,19 +552,18 @@ const STEWARDS: StewardSpec[] = [
       "The brief also has the counts, and the mistakes that repeat, of the other computers over the same time. Look for patterns there and across the computers too: many failed runs, jobs or landings on one of them are a pattern. Name the computer with every number that is not from this one. " +
       "This workflow adds to your reply which computers were read and what is missing there: do not write that yourself. Name each pattern with evidence and a suggested fix; with none, the status is `healthy`.",
     mondayTask:
-      "It is Monday: also do the weekly retro over the last 7 days, and say which patterns repeat across days, not only today's. The latest weekly mistakes report URL is in the `steward-retro-mistakes-report` row of ~/.local/state/agent-ops/workflows.jsonl (its detail): read that page too.",
+      "It is Monday: also do the weekly retro over the last 7 days, and say which patterns repeat across days, not only today's. The address of the page of repeated failures is in the `steward-retro-mistakes-report` row of ~/.local/state/agent-ops/workflows.jsonl (its detail): read that page too.",
   },
   {
     name: "steward-retro-mistakes-report",
     threadKey: "steward-retro-mistakes-report",
     trigger: daily("07:30"),
-    weekday: 1,
     project: SCRATCH_PROJECT,
     reads: "week",
     tryOut: true,
-    // Runs the weekly report, logs the page URL and tells the Coordinator what the page says about the failures that repeat (its `todo:` lines). It never wakes a model, as the legacy mistakes-weekly check never woke the lead; the task is only used if a later change makes the check wake.
+    // Brings the page of repeated failures up to date, logs its URL and tells the Coordinator what it says about the failures that repeat (its `todo:` lines, which come only when they changed). It never wakes a model, as the legacy mistakes-weekly check never woke the lead; the task is only used if a later change makes the check wake.
     precheck: { kind: "mistakes-report", timeoutMs: 15 * 60_000 },
-    task: `Read the weekly mistakes report named below and report the patterns that repeat. ${SCOUT_RULE} The status is \`healthy\` if there is nothing new.`,
+    task: `Read the page of repeated failures named below and report the patterns that repeat. ${SCOUT_RULE} The status is \`healthy\` if there is nothing new.`,
   },
   {
     name: "steward-retro-intent-replay",
@@ -639,6 +638,8 @@ interface PrecheckResult {
   detail: string;
   // The id the check was given as its `run.id` (0 when the precheck has no check input); the steward's log rows for this run repeat it as `run_id`.
   runId: number;
+  // What the maker of the daily page could not do.
+  wrong?: string;
   report?: RunReport;
 }
 
@@ -649,6 +650,12 @@ async function startAgentCases(): Promise<string> {
   const bin = process.env.STEWARD_AGENT_CASES_BIN || path.join(os.homedir(), ".local/bin/agent-cases");
   const r = await runCommandResult(bin, ["run"], { timeout: 5 * 60_000, cwd: path.join(os.homedir(), ".local/share/chezmoi"), env: { ...process.env, PATH: checkPath() } });
   return r.code === 0 ? "" : `Some agents' cases were not tried: ${lastLineOf(r.stderr) || `agent-cases exited ${r.code}`}`;
+}
+
+// What was wrong with the page the last time it came, from that run's row.
+function lastWrong(name: string): string {
+  const row = readLines(LOG_PATH).filter((line) => line.includes(`"${name}"`)).map((line) => { try { return JSON.parse(line); } catch { return {}; } }).filter((x) => x.workflow === name && x.outcome === "precheck-quiet").at(-1);
+  return String(row?.wrong ?? "");
 }
 
 // `computers`: which computers were read, for a report that says it at its top. `readings`: their numbers, for its tables.
@@ -673,7 +680,7 @@ async function runPrecheck(spec: StewardSpec, computers: string, readings: Readi
     if (!/^https?:\/\/\S+$/.test(url)) return fail("mistakes-report printed no page URL (its last line was not one)");
     const todo = off ? [] : r.stdout.split("\n").filter((line) => line.startsWith("todo: ")).map((line) => line.slice(6));
     const repeat = todo.length ? `Failures that repeat: ${todo.join(" ")}\nIt needs you to finish, repeat or start repairs as your playbook says, without asking the owner.` : "";
-    return { status: "quiet", text: [repeat, untried].filter(Boolean).join("\n"), detail: url, runId };
+    return { status: "quiet", text: repeat, wrong: untried, detail: url, runId };
   }
   if (pre.kind === "skill-script") {
     const script = path.join(stewardSkillsDir(), pre.skill, "scripts", pre.script);
@@ -834,8 +841,12 @@ for (const spec of STEWARDS) {
           "run-precheck",
           { returns: Schema.Struct({ status: Schema.String, text: Schema.String, detail: Schema.String, runId: Schema.Number, report: Schema.optionalKey(Schema.Struct({ top: Schema.String, rest: Schema.String, finding: Schema.String, replay: Schema.optionalKey(Schema.Struct({ read: Schema.String, given: Schema.Array(Schema.String), failed: Schema.Array(Schema.String) })) })) }) },
           Effect.gen(function* () {
-            const r = yield* Effect.promise(() => runPrecheck(spec, ownReport?.top ?? "", readings, tryOut));
-            const withRun = r.runId ? { ...runExtra, run_id: r.runId } : runExtra;
+            const checked = yield* Effect.promise(() => runPrecheck(spec, ownReport?.top ?? "", readings, tryOut));
+            // The page of repeated failures comes every day. What is wrong with it (a computer that could not be read, cases that did not start) is told on the first day; each day's row has it.
+            const daily = spec.precheck!.kind === "mistakes-report" && checked.status === "quiet";
+            const wrong = daily ? [checked.wrong, ownReport?.finding].filter(Boolean).join("\n") : "";
+            const r = daily ? { ...checked, text: [checked.text, wrong === lastWrong(spec.name) ? "" : wrong].filter(Boolean).join("\n") } : checked;
+            const withRun = { ...runExtra, ...(r.runId && { run_id: r.runId }), ...(daily && { wrong }) };
             if (r.status === "failed") appendWorkflowLog(spec.name, "precheck-failed", r.detail, withRun);
             else if (r.status === "unavailable") appendWorkflowLog(spec.name, "precheck-unavailable", r.detail, withRun);
             else if (r.status === "quiet") appendWorkflowLog(spec.name, "precheck-quiet", r.detail, withRun);
@@ -844,8 +855,8 @@ for (const spec of STEWARDS) {
         );
         if (pre.status === "failed") return yield* end({ outcome: "precheck-failed", summary: pre.detail });
         // A quiet check with something about the computers to tell: its own row (above) has its detail, and the finding says it too.
-        if (pre.status === "quiet" && spec.precheck.kind === "mistakes-report" && pre.text) return yield* tellFinding([pre.text, ownReport?.finding, pre.detail].filter(Boolean).join("\n"));
-        if (pre.status === "quiet" && ownReport?.finding) return yield* tellFinding(`${ownFinding(ownReport)}\n${pre.detail}`);
+        if (pre.status === "quiet" && spec.precheck.kind === "mistakes-report" && pre.text) return yield* tellFinding([pre.text, pre.detail].filter(Boolean).join("\n"));
+        if (pre.status === "quiet" && ownReport?.finding && spec.precheck.kind !== "mistakes-report") return yield* tellFinding(`${ownFinding(ownReport)}\n${pre.detail}`);
         if (pre.status === "quiet") return { outcome: "precheck-quiet", summary: pre.detail };
         checkText = pre.status === "wake" ? pre.text : "";
         if (pre.runId) runExtra = { ...runExtra, run_id: pre.runId };
