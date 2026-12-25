@@ -16,19 +16,33 @@ extern service SqlShim {
     fn take_buf(handle: u64, mut dst: [u8]) = "dm_buf_take"
 }
 
+priv struct DbErr {
+    pub op: str,
+    pub detail: str,
+}
+
 @derive(std.Json)
 priv struct LogRow {
     pub action: str,
+    pub action_id: str,
     @std.Json(omit_empty: true)
     pub answered: Option<u64>,
     pub duration_ms: u64,
+    @std.Json(omit_empty: true)
+    pub error: Option<str>,
+    @std.Json(omit_empty: true)
+    pub first: Option<i64>,
     @std.Json(omit_empty: true)
     pub m7_dismissed: Option<u64>,
     @std.Json(omit_empty: true)
     pub m8_check: Option<u64>,
     @std.Json(omit_empty: true)
     pub m8_lost_answers: Option<u64>,
+    @std.Json(omit_empty: true)
+    pub operation: Option<str>,
     pub outcome: str,
+    @std.Json(omit_empty: true)
+    pub path: Option<str>,
     pub since: Option<str>,
     pub utc: str,
 }
@@ -64,15 +78,30 @@ priv fn log_run(row: LogRow) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     if !ok { std.sys.Stdio.eprintln("decision-measures: could not write ${path}") }
 }
 
-priv fn log_failed(timer: std.time.Timer, utc_z: str, since: Option<str>) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+priv fn log_failed(
+    timer: std.time.Timer,
+    action_id: str,
+    utc_z: str,
+    outcome: str,
+    since: Option<str>,
+    first: Option<i64>,
+    operation: str,
+    path: Option<str>,
+    err_msg: str,
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     log_run(LogRow {
         action: "measure",
+        action_id: action_id.clone(),
         answered: .None,
         duration_ms: timer.elapsed_ms(),
+        error: .Some(err_msg.clone()),
+        first: first.clone(),
         m7_dismissed: .None,
         m8_check: .None,
         m8_lost_answers: .None,
-        outcome: "failed",
+        operation: .Some(operation.clone()),
+        outcome: outcome.clone(),
+        path: path.clone(),
         since: since.clone(),
         utc: utc_z.clone(),
     })
@@ -92,17 +121,33 @@ priv fn alloc_zero_vec(n: u64) -> std.Vec<u8> {
     v
 }
 
-priv fn run_query(db_path: str, sql: str, p1: str, p2: str, nparams: i32, ncols: i32) -> Vec<str> needs { SqlShim, std.sys.Stdio } fails { std.Malformed } {
+priv fn run_query(db_path: str, sql: str, p1: str, p2: str, nparams: i32, ncols: i32) -> Vec<str> needs { SqlShim, std.sys.Stdio } fails { DbErr } {
     let fields: Vec<str> = []
     provide { std.mem.Arena } {
         let err = alloc_zero_vec(512u64)
         let handle = 0u64
         let out_len = std.ffi.CSize.from_u64(0u64)
+        let c_db = try { std.ffi.CStr.from_str(db_path)? } catch {
+            _ => {
+                let msg = "cannot open ${db_path}: invalid path"
+                std.sys.Stdio.eprintln(msg)
+                fail DbErr { op: "open_db", detail: msg }
+            }
+        }
+        let c_sql = try { std.ffi.CStr.from_str(sql)? } catch {
+            _ => fail DbErr { op: "query_db", detail: "invalid sql" }
+        }
+        let c_p1 = try { std.ffi.CStr.from_str(p1)? } catch {
+            _ => fail DbErr { op: "query_db", detail: "invalid query parameter" }
+        }
+        let c_p2 = try { std.ffi.CStr.from_str(p2)? } catch {
+            _ => fail DbErr { op: "query_db", detail: "invalid query parameter" }
+        }
         let rc = SqlShim.query(
-            std.ffi.CStr.from_str(db_path)?,
-            std.ffi.CStr.from_str(sql)?,
-            std.ffi.CStr.from_str(p1)?,
-            std.ffi.CStr.from_str(p2)?,
+            c_db,
+            c_sql,
+            c_p1,
+            c_p2,
             nparams,
             ncols,
             mut handle,
@@ -110,12 +155,14 @@ priv fn run_query(db_path: str, sql: str, p1: str, p2: str, nparams: i32, ncols:
             mut err.slice_mut(0u64, err.len()),
         )
         if rc == -1 {
-            std.sys.Stdio.eprintln("cannot open ${db_path}: ${c_err_str(err.view_of())}")
-            fail std.Malformed { at: 0u64 }
+            let msg = "cannot open ${db_path}: ${c_err_str(err.view_of())}"
+            std.sys.Stdio.eprintln(msg)
+            fail DbErr { op: "open_db", detail: msg }
         }
         if rc != 0 {
-            std.sys.Stdio.eprintln("schema changed: ${c_err_str(err.view_of())}")
-            fail std.Malformed { at: 0u64 }
+            let msg = "schema changed: ${c_err_str(err.view_of())}"
+            std.sys.Stdio.eprintln(msg)
+            fail DbErr { op: "query_db", detail: msg }
         }
         let n = out_len.to_u64()
         if n > 0u64 && handle != 0u64 {
@@ -138,7 +185,7 @@ priv fn run_query(db_path: str, sql: str, p1: str, p2: str, nparams: i32, ncols:
     fields
 }
 
-priv fn query_answers(db_path: str, rows: [Row]) -> Map<u64, bool> needs { SqlShim, std.sys.Stdio } fails { std.Malformed } {
+priv fn query_answers(db_path: str, rows: [Row]) -> Map<u64, bool> needs { SqlShim, std.sys.Stdio } fails { DbErr } {
     let found = Map.new<u64, bool>()
     let cache_exists = Map.new<str, bool>()
     let cache_texts = Map.new<str, Vec<str>>()
@@ -181,7 +228,7 @@ priv fn query_answers(db_path: str, rows: [Row]) -> Map<u64, bool> needs { SqlSh
     found
 }
 
-priv fn query_day_counts(db_path: str, thread: str) -> Vec<DayCount> needs { SqlShim, std.sys.Stdio } fails { std.Malformed } {
+priv fn query_day_counts(db_path: str, thread: str) -> Vec<DayCount> needs { SqlShim, std.sys.Stdio } fails { DbErr } {
     let raw = run_query(
         db_path,
         "select coalesce(created_at, ''), coalesce(json_extract(payload_json, '$.text'), '') from orchestration_v2_projection_messages where thread_id = ? and role = 'user'",
@@ -199,7 +246,7 @@ priv fn query_day_counts(db_path: str, thread: str) -> Vec<DayCount> needs { Sql
     count_m4_m5_per_day(messages.view_of())
 }
 
-priv const HELP_TEXT: str = "usage: decision-measures [-h] [--log LOG] [--db DB] [--main-thread MAIN_THREAD] [--first FIRST] [--since SINCE]\n\nM1  wait per decision: stage `decision` rows `answered` (waitMs, per key).\nM2  share of answers that are `other` (a listed `other`, not a bad choice): the most in any 20 answers in a row (all of them when fewer than 20). Above 8: the cards are the wrong shape.\nM3  answers by `answeredBy` (the title of the signalling thread, stamped by T3). 0 page answers of the first 20: drop the page from the instructions.\nM4  Coordinator messages in Main per day: text starts `Coordinator:` or `Coordinator,` (exact case) and not `Coordinator: URGENT:`.\nM5  urgent messages per day: text starts `URGENT:` or `Coordinator: URGENT:` (exact case). Above 3 a day: tighten the urgent rule.\nM6  bad answers that got past T3: `answered` rows with choiceValid:false or reasonMissing:true (0 expected by design).\nM7  cards the owner merely dismissed: `answered` rows with choice `dismissed`. Above 1 in 5 of answered cards: change course.\nM8  lost answers: a failed reply or failed gate forward more than an hour old whose thread is in T3's record without the answer (or whose warning reached nobody). One is enough to change course. `m8_check` lists unjudgeable failures to inspect.\nM9  cards whose message T3 did not confirm in the Coordinator's thread (`postedIn` `main` or `nowhere`).\n"
+priv const HELP_TEXT: str = "usage: decision-measures [-h] [--log LOG] [--db DB] [--main-thread MAIN_THREAD]\n                         [--first FIRST] [--since SINCE]\n\ndecision-measures: the numbers that say whether the decision inbox (dot_t3/workflows/decision.ts, AGENT-146) works. It only reads, and appends each result to its own log.\n\n    python3 scripts/decision-measures.py [--log workflows.jsonl] [--db statev2.sqlite] [--main-thread ID] [--first 20] [--since 2026-12-22]\n\nM1  wait per decision: stage `decision` rows `answered` (waitMs, per key).\nM2  share of answers that are `other` (a listed `other`, not a bad choice): the most in any 20 answers in a row (all of them when fewer than 20). Above 8: the cards are the wrong shape.\nM3  answers by `answeredBy` (the TITLE of the signalling thread, stamped by T3: the page user's name versus the chat thread's title; the first real card must show that the two doors read differently, DESIGN.md section 8). 0 page answers of the first 20: drop the page from the instructions.\nM6  bad answers that got past T3: `answered` rows with choiceValid:false or reasonMissing:true. 0 is expected by design: T3 refuses a choice that is not on the card and a choice that needs a reason with none\n    at signal time (exit 1, nothing reaches the workflow; proved on T3 0.1.16), so the workflow's own checks only see an answer that got past that.\n    What was probed: a bad choice, a missing required reason, a non-JSON value. That T3 refuses a bare string, null or array answer is an ASSUMPTION, not probed. A quiet M6 is therefore not a sign that the main-inbox skill is followed\n    (a refused signal leaves no row); there is no change-course number for it, and any non-zero count means T3's check changed: look at that row.\nM7  cards the owner merely dismissed: `answered` rows with the choice `dismissed`. A card that expired or that an agent withdrew is not one. Above 1 in 5 of the answered cards: change course.\nM8  lost answers: a failed reply (`reply-undelivered`, `reply-unconfirmed`) or a failed forward to a gate (`card-answer-forward-failed`) more than an hour old, whose thread is in T3's record without the answer. One is enough to change course.\n    A `reply-undelivered` whose warning also failed for the Coordinator and for Main (`told` names nobody who may have it) is lost after an hour even with no thread to look in.\n    An answer that arrived late or that someone passed on is in the record, so it is not lost. A failed row of a run with no `answered` row was a notice, not an answer, and is not counted.\n    m8_check: a failure nobody can judge from here: under an hour old, or somebody was told and there is no thread to look in, the thread is on another machine, or there is no T3 database. Look at each one; they do not change course.\nM9  cards whose message T3 did not confirm in the Coordinator's thread: `opened` rows with postedIn `main` (it went there instead) or `nowhere`.\nM4  Coordinator messages in Main per day: text starts `Coordinator:` or `Coordinator,` (exact case) and not `Coordinator: URGENT:`.\nM5  urgent messages per day: text starts `URGENT:` or `Coordinator: URGENT:` (exact case; Michael's own lowercase chat is not counted). Above 3 a day: tighten the urgent rule. M4 and M5 never count a message twice.\nM4 and M5 come from T3's own database (the CLI has no timestamps). If T3 changes that table, this prints \"schema changed\" and exits 1.\nA restart in the middle of a step writes that step's row again, so `opened`, `answered`, `withdrawn` and `timeout` count once per run, and a failure once per run and thread (its last row).\nEvery run appends one JSON line to $$XDG_STATE_HOME/decision-measures/log.jsonl (default ~/.local/state): the UTC time, `action_id`, `first` (answer window), `outcome` (ok, change-course, failed, or usage-error), since, counts on success (answered, M7, M8), `operation`, `path` (when a file failed), and `error` on failure, and duration_ms.\n\noptions:\n  -h, --help            show this help message and exit\n  --log LOG\n  --db DB\n  --main-thread MAIN_THREAD\n  --first FIRST\n  --since SINCE         only log rows from this UTC time on (YYYY-MM-DD or\n                        YYYYMMDD, optional T/t/space + time, optional Z or\n                        +-HH[:MM])\n"
 
 priv fn is_flag_like(s: str) -> bool {
     s.len() > 1u64 && std.text.starts_with(s, "-")
@@ -230,6 +277,13 @@ priv fn is_regular_file(path: str) -> bool needs { std.sys.Fs } {
 
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let timer = std.time.Timer.start()
+    let now_ns = std.sys.Clock.wall().ns
+    let now_s = now_ns / 1_000_000_000
+    let utc_z = "${format_utc_secs(now_s)}Z"
+    let hour_ago = format_utc_secs(now_s - 3600)
+    let (pid, nonce) = std.sys.Fs.temp_seed("decision-measures")
+    let action_id = "${now_ns}-${pid}-${nonce}"
+
     let home = std.sys.Env.var("HOME") ?? ""
     let log_path = "${state_dir()}/agent-ops/workflows.jsonl"
     let db_path = "${home}/.t3/userdata/statev2.sqlite"
@@ -249,7 +303,9 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
         } else if parse_opt_arg(args.view_of(), mut i, "--first", true) is .Some(v) {
             let parsed = try { std.num.parse_i64(v)? } catch {
                 _ => {
-                    std.sys.Stdio.eprintln("decision-measures: invalid --first: ${v}")
+                    let msg = "decision-measures: invalid --first: ${v}"
+                    std.sys.Stdio.eprintln(msg)
+                    log_failed(timer, action_id, utc_z, "usage-error", .None, .None, "parse_args", .None, msg)
                     return 2
                 }
             }
@@ -257,7 +313,9 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
         } else if parse_opt_arg(args.view_of(), mut i, "--since", false) is .Some(v) {
             let norm = try { utc_time(v)? } catch {
                 BadTime { input } => {
-                    std.sys.Stdio.eprintln("decision-measures: not a date or time: '${input}' (use 2026-12-22 or 2026-12-22T10:00Z)")
+                    let msg = "decision-measures: not a date or time: '${input}' (use 2026-12-22 or 2026-12-22T10:00Z)"
+                    std.sys.Stdio.eprintln(msg)
+                    log_failed(timer, action_id, utc_z, "usage-error", .None, .None, "parse_args", .None, msg)
                     return 2
                 }
             }
@@ -267,24 +325,30 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
                 std.sys.Stdio.write_out(HELP_TEXT)?
                 true
             } catch { _ => false }
-            return if ok { 0 } else { 1 }
+            if !ok {
+                let msg = "decision-measures: failed to write help to stdout"
+                std.sys.Stdio.eprintln(msg)
+                log_failed(timer, action_id, utc_z, "failed", .None, .None, "write_stdout", .None, msg)
+                return 1
+            }
+            return 0
         } else {
-            std.sys.Stdio.eprintln("decision-measures: unrecognized argument: ${args[i]}")
+            let msg = "decision-measures: unrecognized argument: ${args[i]}"
+            std.sys.Stdio.eprintln(msg)
+            log_failed(timer, action_id, utc_z, "usage-error", .None, .None, "parse_args", .None, msg)
             return 2
         }
     }
 
-    let now_s = std.sys.Clock.wall().ns / 1_000_000_000
-    let utc_z = "${format_utc_secs(now_s)}Z"
-    let hour_ago = format_utc_secs(now_s - 3600)
     let since_str = match since_opt { .Some(s) => s.clone(), .None => "" }
 
     let log_is_file = is_regular_file(log_path)
     let log_text = if log_is_file {
         try { std.sys.Fs.read_text(log_path)? } catch {
             _ => {
-                std.sys.Stdio.eprintln("decision-measures: cannot read ${log_path}")
-                log_failed(timer, utc_z, since_opt)
+                let msg = "decision-measures: cannot read ${log_path}"
+                std.sys.Stdio.eprintln(msg)
+                log_failed(timer, action_id, utc_z, "failed", since_opt, .Some(first), "read_log", .Some(log_path), msg)
                 return 1
             }
         }
@@ -297,8 +361,8 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
     provide { dm.SqlShim } {
         let found = if has_db {
             try { query_answers(db_path, rows.view_of())? } catch {
-                _ => {
-                    log_failed(timer, utc_z, since_opt)
+                DbErr { op, detail } => {
+                    log_failed(timer, action_id, utc_z, "failed", since_opt, .Some(first), op, .Some(db_path), detail)
                     return 1
                 }
             }
@@ -308,8 +372,8 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
 
         let days: Option<Vec<DayCount>> = if has_db {
             let d = try { query_day_counts(db_path, main_thread)? } catch {
-                _ => {
-                    log_failed(timer, utc_z, since_opt)
+                DbErr { op, detail } => {
+                    log_failed(timer, action_id, utc_z, "failed", since_opt, .Some(first), op, .Some(db_path), detail)
                     return 1
                 }
             }
@@ -330,18 +394,24 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
             true
         } catch { _ => false }
         if !wrote {
-            std.sys.Stdio.eprintln("decision-measures: failed to write report to stdout")
-            log_failed(timer, utc_z, since_opt)
+            let msg = "decision-measures: failed to write report to stdout"
+            std.sys.Stdio.eprintln(msg)
+            log_failed(timer, action_id, utc_z, "failed", since_opt, .Some(first), "write_stdout", .None, msg)
             return 1
         }
         log_run(LogRow {
             action: "measure",
+            action_id,
             answered: .Some(answered),
             duration_ms: timer.elapsed_ms(),
+            error: .None,
+            first: .Some(first),
             m7_dismissed: .Some(m7),
             m8_check: .Some(m8_check),
             m8_lost_answers: .Some(m8_lost),
+            operation: .None,
             outcome,
+            path: .None,
             since: since_opt,
             utc: utc_z,
         })
