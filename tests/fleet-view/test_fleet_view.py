@@ -19,7 +19,7 @@ from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
-from sqlite_fixture import add_message, add_thread, add_workflow, make_db
+from sqlite_fixture import add_message, add_step, add_thread, add_workflow, make_db
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/support"))
@@ -826,17 +826,14 @@ The owner, 8 December 19:59:
         self.assertIn("> “The well's dry (1 + 1).” fix it\n", self.material())
 
     def test_unreacted_direct_question_survives_going_to_bed_and_repeated_catchups_until_reaction(self):
-        # Exact 25 December TextFold timeline: question at 08:05:44Z, "going to bed" 5s later, answer at 08:08:08Z,
-        # morning summary at 16:01Z, first catch-up at 16:44:52Z, second catch-up at 17:30Z, long 18:17Z reply about
-        # other items (leaves TextFold standing), then auto-drop when its answer is quoted or its card is answered.
         add_message(self.con, "thread-main", "m-080544", "user", "2026-12-25T08:05:44.409Z",
-                    "[Assistant quote](t3-citation://v1/e/t/m%253A0?text=10.+TextFold%2C+which+folds+long+texts.&start=0&end=39&prefix=a&suffix=b) what it's this?", "user")
-        add_message(self.con, "thread-main", "m-080549", "user", "2026-12-25T08:05:49.843Z", "going to bed", "user")
+                    "[Assistant quote](t3-citation://v1/e/t/m%253A0?text=10.+TextFold%2C+which+folds+long+texts.&start=0&end=39&prefix=a&suffix=b) what it's this?", "user", run_id="r-3514")
+        add_message(self.con, "thread-main", "m-080549", "user", "2026-12-25T08:05:49.843Z", "going to bed", "user", run_id="r-3515")
         add_message(self.con, "thread-main", "m-080808", "assistant", "2026-12-25T08:08:08.212Z",
-                    "TextFold is a free tool from your reading list. Advice: skip it.", "agent")
+                    "TextFold is a free tool from your reading list. Advice: skip it.", "agent", run_id="r-3514")
         add_message(self.con, "thread-main", "m-160148", "assistant", "2026-12-25T16:01:48.673Z",
-                    "Good morning. TextFold needs your choice.", "agent")
-        add_message(self.con, "thread-main", "m-164452", "user", "2026-12-25T16:44:52.637Z", "catch me up", "user")
+                    "Good morning. TextFold needs your choice.", "agent", run_id="r-3530")
+        add_message(self.con, "thread-main", "m-164452", "user", "2026-12-25T16:44:52.637Z", "catch me up", "user", run_id="r-3531")
 
         first = self.view("--catch-up", HOME=self.home(), FLEET_VIEW_NOW="2026-12-25T16:45:00Z")
         self.assertIn("25 December 08:05", first)
@@ -847,18 +844,17 @@ The owner, 8 December 19:59:
         self.assertNotIn("Good morning. TextFold needs your choice.", unreacted)
 
         add_message(self.con, "thread-main", "m-164521", "assistant", "2026-12-25T16:45:21.727Z",
-                    "Twelve questions need yes to all, and TextFold needs your choice.", "agent")
-        add_message(self.con, "thread-main", "m-173000", "user", "2026-12-25T17:30:00.000Z", "catch me up", "user")
+                    "Twelve questions need yes to all, and TextFold needs your choice.", "agent", run_id="r-3531")
+        add_message(self.con, "thread-main", "m-173000", "user", "2026-12-25T17:30:00.000Z", "catch me up", "user", run_id="r-3532")
         second = self.view("--catch-up", HOME=self.home(), FLEET_VIEW_NOW="2026-12-25T17:30:10Z")
         unreacted2 = second.split("# Direct questions from the owner not yet reacted to")[1].split("# Said in this chat")[0]
         self.assertIn("what it's this?", unreacted2)
         self.assertIn("TextFold is a free tool from your reading list.", unreacted2)
 
-        # A long reply about other items (18:17Z) leaves TextFold standing and prints what the owner wrote after it.
         add_message(self.con, "thread-main", "m-181707", "user", "2026-12-25T18:17:07.864Z",
                     "[Assistant quote](t3-citation://v1/e/t/m-164521?text=Block+private+links%3F&start=0&end=20&prefix=a&suffix=b) yes block\n"
-                    "yes unless commented on above\nit has a climate button", "user")
-        add_message(self.con, "thread-main", "m-190000", "user", "2026-12-25T19:00:00.000Z", "catch me up", "user")
+                    "yes unless commented on above\nit has a climate button", "user", run_id="r-3533")
+        add_message(self.con, "thread-main", "m-190000", "user", "2026-12-25T19:00:00.000Z", "catch me up", "user", run_id="r-3534")
         third = self.view("--catch-up", HOME=self.home(), FLEET_VIEW_NOW="2026-12-25T19:00:10Z")
         unreacted3 = third.split("# Direct questions from the owner not yet reacted to")[1].split("# Said in this chat")[0]
         self.assertIn("what it's this?", unreacted3)
@@ -866,25 +862,76 @@ The owner, 8 December 19:59:
         self.assertIn("Owner wrote after this, 25 December 18:17:", unreacted3)
         self.assertIn("yes unless commented on above", unreacted3)
 
-        # Auto-drop 1: when a later owner message quotes that answer (m-080808), the question drops automatically.
         add_message(self.con, "thread-main", "m-190500", "user", "2026-12-25T19:05:00.000Z",
-                    "[Assistant quote](t3-citation://v1/e/t/m-080808?text=Advice%3A+skip+it.&start=0&end=16&prefix=a&suffix=b) ok skip", "user")
-        add_message(self.con, "thread-main", "m-193000", "user", "2026-12-25T19:30:00.000Z", "catch me up", "user")
-        fourth = self.view("--catch-up", HOME=self.home(), FLEET_VIEW_NOW="2026-12-25T19:30:10Z")
+                    "[Assistant quote](t3-citation://v1/e/t/m-080808?text=Advice%3A+skip+it.&start=0&end=16&prefix=a&suffix=b) ok skip", "user", run_id="r-3535")
+        add_message(self.con, "thread-main", "m-191000", "user", "2026-12-25T19:10:00.000Z", "catch me up", "user", run_id="r-3536")
+        fourth = self.view("--catch-up", HOME=self.home(), FLEET_VIEW_NOW="2026-12-25T19:10:10Z")
         self.assertNotIn("# Direct questions from the owner not yet reacted to", fourth)
+        last_log = json.loads(self.log.read_text(encoding="utf-8").splitlines()[-1])
+        self.assertEqual((last_log["questions"], last_log["questions_unanswered"], last_log["questions_dropped_quote"], last_log["questions_dropped_card"]),
+                         (0, 0, 1, 0))
 
-    def test_direct_question_auto_drops_when_its_card_is_answered(self):
+    def test_direct_question_auto_drops_only_for_matching_card_answered_after_question(self):
         add_message(self.con, "thread-main", "m-080544", "user", "2026-12-25T08:05:44.409Z",
-                    "[Assistant quote](t3-citation://v1/e/t/m%253A0?text=10.+TextFold%2C+which+folds+long+texts.&start=0&end=39&prefix=a&suffix=b) what it's this?", "user")
+                    "[Assistant quote](t3-citation://v1/e/t/m%253A0?text=Install+TextFold+for+papers%3F&start=0&end=28&prefix=a&suffix=b)\nwhat it's this?",
+                    "user", run_id="r-1")
+        add_message(self.con, "thread-main", "m-080600", "user", "2026-12-25T08:06:00.000Z",
+                    "Where did TextFold come from?", "user", run_id="r-2")
         add_message(self.con, "thread-main", "m-080808", "assistant", "2026-12-25T08:08:08.212Z",
-                    "TextFold is a free tool from your reading list. Advice: skip it.", "agent")
+                    "TextFold is a free tool from your reading list. Advice: skip it.", "agent", run_id="r-1")
+        add_message(self.con, "thread-main", "m-080900", "assistant", "2026-12-25T08:09:00.000Z",
+                    "You saved it from a blog post.", "agent", run_id="r-2")
         add_workflow(self.con, "run-tf", "decision", "decision textfold-20261225-1", "completed",
-                     "2026-12-25T07:00:00.000Z", ended_at="2026-12-25T18:20:00.000Z",
+                     "2026-12-25T07:00:00.000Z", ended_at="2026-12-25T18:20:05.000Z",
                      asked={"key": "textfold-20261225-1", "decision": "Install TextFold for papers?", "recommendation": "Skip."},
                      result={"outcome": "answered", "key": "textfold-20261225-1", "choice": "skip"})
-        add_message(self.con, "thread-main", "m-190000", "user", "2026-12-25T19:00:00.000Z", "catch me up", "user")
+        add_step(self.con, "run-tf", "decision", "ask", "2026-12-25T18:20:00.000Z")
+        add_message(self.con, "thread-main", "m-182002", "user", "2026-12-25T18:20:02.000Z",
+                    "Install TextFold for papers? Wait, did that really skip it?", "user", run_id="r-3")
+        add_message(self.con, "thread-main", "m-190000", "user", "2026-12-25T19:00:00.000Z", "catch me up", "user", run_id="r-4")
         text = self.view("--catch-up", HOME=self.home(), FLEET_VIEW_NOW="2026-12-25T19:00:10Z")
-        self.assertNotIn("# Direct questions from the owner not yet reacted to", text)
+        unreacted = text.split("# Direct questions from the owner not yet reacted to")[1].split("# Said in this chat")[0]
+        self.assertNotIn("what it's this?", unreacted)
+        self.assertIn("Where did TextFold come from?", unreacted)
+        self.assertIn("Wait, did that really skip it?", unreacted)
+        last_log = json.loads(self.log.read_text(encoding="utf-8").splitlines()[-1])
+        self.assertEqual((last_log["questions"], last_log["questions_unanswered"], last_log["questions_dropped_card"]), (2, 1, 1))
+
+    def test_partial_quote_of_multi_topic_reply_only_drops_the_quoted_question(self):
+        add_message(self.con, "thread-main", "m-q", "user", "2026-12-25T08:05:44.000Z",
+                    "[Assistant quote](t3-citation://v1/e/t/m0?text=Camera+retention+card&start=0&end=21&prefix=a&suffix=b) why is camera open?\n\n"
+                    "[Assistant quote](t3-citation://v1/e/t/m0?text=10.+TextFold+macOS+app&start=0&end=22&prefix=a&suffix=b) what is this?",
+                    "user", run_id="r-multi")
+        add_message(self.con, "thread-main", "m-ans", "assistant", "2026-12-25T08:08:08.000Z",
+                    "The camera retention card waits until you choose a window.\n\n"
+                    "TextFold is a free macOS tool from your reading list. Advice: skip it.",
+                    "agent", run_id="r-multi")
+        add_message(self.con, "thread-main", "m-react", "user", "2026-12-25T09:00:00.000Z",
+                    "[Assistant quote](t3-citation://v1/e/t/m-ans?text=camera+retention+card+waits&start=0&end=27&prefix=a&suffix=b) keep 30 days",
+                    "user", run_id="r-react")
+        add_message(self.con, "thread-main", "m-cu", "user", "2026-12-25T10:00:00.000Z", "catch me up", "user", run_id="r-cu")
+        text = self.view("--catch-up", HOME=self.home(), FLEET_VIEW_NOW="2026-12-25T10:00:10Z")
+        unreacted = text.split("# Direct questions from the owner not yet reacted to")[1].split("# Said in this chat")[0]
+        self.assertNotIn("why is camera open?", unreacted)
+        self.assertIn("TextFold macOS app", unreacted)
+        self.assertIn("what is this?", unreacted)
+
+    def test_unanswered_question_never_steals_later_catchup_and_long_run_keeps_real_answer(self):
+        add_message(self.con, "thread-main", "m-pump", "user", "2026-12-25T09:00:00.000Z", "Why did the pump stop", "user", run_id="r-pump")
+        add_message(self.con, "thread-main", "m-more", "user", "2026-12-25T09:01:00.000Z", "More than one pump stopped?", "user", run_id="r-more")
+        add_message(self.con, "thread-main", "m-link", "user", "2026-12-25T09:02:00.000Z", "https://example.test/watch?v=1", "user", run_id="r-link")
+        add_message(self.con, "thread-main", "m-cu1", "user", "2026-12-25T09:10:00.000Z", "catch me up", "user", run_id="r-cu1")
+        add_message(self.con, "thread-main", "m-cu1-ans", "assistant", "2026-12-25T09:10:15.000Z", "Here is your catch-up list.", "agent", run_id="r-cu1")
+        add_message(self.con, "thread-main", "m-prog", "assistant", "2026-12-25T09:01:10.000Z", "Checking the pump logs.", "agent", run_id="r-more")
+        add_message(self.con, "thread-main", "m-real", "assistant", "2026-12-25T09:08:00.000Z", "Only the north pump stopped due to low voltage.", "agent", run_id="r-more")
+        add_message(self.con, "thread-main", "m-cu2", "user", "2026-12-25T09:20:00.000Z", "catch me up", "user", run_id="r-cu2")
+        text = self.view("--catch-up", HOME=self.home(), FLEET_VIEW_NOW="2026-12-25T09:20:10Z")
+        unreacted = text.split("# Direct questions from the owner not yet reacted to")[1].split("# Said in this chat")[0]
+        self.assertIn("> Why did the pump stop\n\nNot answered yet.", unreacted)
+        self.assertNotIn("Here is your catch-up list.", unreacted)
+        self.assertIn("More than one pump stopped?", unreacted)
+        self.assertIn("Only the north pump stopped due to low voltage.", unreacted)
+        self.assertNotIn("Asked, 25 December 09:02:", unreacted)
 
     def test_unanswered_direct_question_is_flagged_until_answered_and_reacted_to(self):
         self.say("09:00", "Why did the pump stop?", "owner")
