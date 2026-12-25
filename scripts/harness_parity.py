@@ -621,7 +621,6 @@ LACKS = {
     },
     "codex": {
         "shartifact-vouch/apply_patch": "Open. Its edit tool can make the file that switches the page check off.",
-        "browse-only/mcp__any-server__any_tool": "Open. Codex can hook server tools (mcp__...).",
         "caller-limits": NO_JOBS,
         "role-reminder": "Open. Codex starts a SessionStart hook after it shortens a history.",
     },

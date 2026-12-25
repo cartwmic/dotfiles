@@ -2,7 +2,7 @@
 #!/bin/sh
 # Install the pattern-kill guard in ~/.codex/hooks.json (agent-harness README, "Pattern-kill guard") without touching anything else there.
 #
-# One PreToolUse group on Bash whose handler command is the frozen text of .chezmoitemplates/codex_guard_command (it runs the shared
+# One PreToolUse group on Bash and `mcp__*` whose handler command is the frozen text of .chezmoitemplates/codex_guard_command (it runs the shared
 # classifier and fails open). Ours is found by that command compared for EQUALITY, never by a substring. The command is frozen text, but it
 # can change: when it does, the previous texts move to .chezmoitemplates/codex_guard_command_previous (one per line) and this installer
 # REPLACES the group holding a previous text in place with the new one - same position, so the other groups keep their positions and their
@@ -117,11 +117,14 @@ if printf '%s' "$input" | jq -e --argjson prevs "$PREVS" '[(.hooks.PreToolUse //
   [ -z "$end_nl" ] || printf '\n'
   exit 0
 fi
-present=$(printf '%s' "$input" | jq -r --arg cmd "$CMD" "$handler as \$handler |"'
-  [(.hooks.PreToolUse // [])[]? | (.hooks // [])[]? | select(.command == $cmd)] | if length == 0 then "no" elif all(. == $handler) then "same" else "stale" end' 2>/dev/null) || present=no
+present=$(printf '%s' "$input" | jq -r --arg cmd "$CMD" "$ours as \$ours |"' ($ours).hooks[0] as $handler |
+  [(.hooks.PreToolUse // [])[]? | select((.hooks // []) | any(.command == $cmd))]
+  | if length == 0 then "no"
+    elif all(.matcher == $ours.matcher and ((.hooks // []) | map(select(.command == $cmd)) | all(. == $handler))) then "same"
+    else "stale" end' 2>/dev/null) || present=no
 [ "$present" != same ] || keep
 if [ "$present" = stale ]; then
-  change="$handler as \$handler |"' .hooks.PreToolUse |= map(if (.hooks | type) == "array" then .hooks |= map(if .command == $cmd then $handler else . end) else . end)'
+  change="$ours as \$ours |"' ($ours).hooks[0] as $handler | .hooks.PreToolUse |= map(if ((.hooks // []) | type) == "array" and ((.hooks // []) | any(.command == $cmd)) then (if (.hooks | length) == 1 then $ours else .matcher = $ours.matcher | .hooks |= map(if .command == $cmd then $handler else . end) end) else . end)'
 else
   change=".hooks.PreToolUse = ((.hooks.PreToolUse // []) + [$ours])"
 fi

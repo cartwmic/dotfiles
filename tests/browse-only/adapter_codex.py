@@ -109,7 +109,7 @@ class CodexAdapterWiring(unittest.TestCase):
                 out = json.loads(modify(profile, ""))
                 groups = our_groups(out)
                 self.assertEqual(len(groups), 1, groups)
-                self.assertEqual(groups[0]["matcher"], "^Bash$")
+                self.assertEqual(groups[0]["matcher"], "^(Bash|mcp__.*)$")
                 self.assertEqual([h["command"] for g in groups for h in g["hooks"]], [COMMAND])
 
     def test_a_reapply_is_idempotent_and_owner_hooks_are_kept(self):
@@ -126,6 +126,10 @@ def old_group():
     return {"matcher": "^Bash$", "hooks": [{"type": "command", "command": OLD_COMMAND, "timeout": 20}]}
 
 def new_group():
+    return {"matcher": "^(Bash|mcp__.*)$", "hooks": [{"type": "command", "command": COMMAND, "timeout": 45, "onFailure": "block"}]}
+
+def bash_only_group():
+    """A live hooks.json from before Codex hooked MCP tools: the current command, still on ^Bash$ only."""
     return {"matcher": "^Bash$", "hooks": [{"type": "command", "command": COMMAND, "timeout": 45, "onFailure": "block"}]}
 
 @unittest.skipUnless(shutil.which("chezmoi") and shutil.which("jq"), "chezmoi and jq needed")
@@ -167,6 +171,16 @@ class CodexAdapterUpgrade(unittest.TestCase):
             with self.subTest(profile=profile):
                 once = json.loads(modify(profile, json.dumps({"hooks": {"PreToolUse": [owner, new_group()]}})))
                 self.assertEqual(json.loads(modify(profile, json.dumps(once))), once)
+
+    def test_an_existing_bash_only_group_with_the_current_command_upgrades_its_matcher_in_place(self):
+        before_owner = self.owner_group("echo before")
+        after_owner = self.owner_group("echo after")
+        for profile in PROFILES:
+            with self.subTest(profile=profile):
+                upgraded = json.loads(modify(profile, json.dumps({"hooks": {"PreToolUse": [before_owner, bash_only_group(), after_owner]}})))
+                groups = upgraded["hooks"]["PreToolUse"]
+                self.assertEqual(groups[:3], [before_owner, new_group(), after_owner])
+                self.assertEqual(json.loads(modify(profile, json.dumps(upgraded))), upgraded)
 
 @unittest.skipUnless(shutil.which("chezmoi") and shutil.which("jq"), "chezmoi and jq needed")
 class CodexAdapterCases(unittest.TestCase):
@@ -239,22 +253,49 @@ class CodexAdapterCases(unittest.TestCase):
             return r1
         return _runner.run_hook_inproc(raw, harness="codex", home=home, state=state, profile=profile)
 
-    def test_the_rendered_hook_command_refuses_and_allows_the_shared_bash_cases(self):
-        # Codex's hook fires on its Bash tool only (the matcher is ^Bash$, asserted in CodexAdapterWiring), so only the Bash
-        # cases reach the command; the other tools never get here, which is the wiring doing its job.
+    def test_the_rendered_hook_command_refuses_and_allows_the_shared_bash_and_mcp_cases(self):
+        # Codex's guard matcher is ^(Bash|mcp__.*)$ (asserted in CodexAdapterWiring), so both Bash and MCP calls reach it.
         for profile in PROFILES:
             seen_expect = set()
-            for case in (c for c in _runner.cases(profile=profile) if c["tool_name"] == "Bash"):
-                with self.subTest(profile=profile, case=case.get("name", case)):
-                    first = case["expect"] not in seen_expect
-                    seen_expect.add(case["expect"])
-                    r = self.run_command(profile, {"tool_name": "Bash", "tool_input": case["tool_input"]}, force_subprocess=first)
+            for case in (c for c in _runner.cases(profile=profile) if c["tool_name"] == "Bash" or c["tool_name"].startswith("mcp__")):
+                tool_name = case["tool_name"]
+                if tool_name.startswith("mcp__t3-code__"):
+                    tool_name = "mcp__t3_code__" + tool_name[len("mcp__t3-code__"):]
+                with self.subTest(profile=profile, case=case.get("name", case), tool=tool_name):
+                    first = (case["tool_name"] == "Bash", case["expect"]) not in seen_expect
+                    seen_expect.add((case["tool_name"] == "Bash", case["expect"]))
+                    r = self.run_command(profile, {"tool_name": tool_name, "tool_input": case["tool_input"]}, force_subprocess=first)
                     if case["expect"] == "refuse":
                         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
                         self.assertIn("Browse", r.stderr)
                     else:
                         self.assertEqual(case["expect"], "allow", case.get("expect"))
                         self.assertEqual((r.returncode, r.stderr), (0, ""))
+
+    def test_card_examples_codex_mcp_tools(self):
+        """The three examples of card fc91a66a: T3 preview refused naming Browse; Browse opens a page; Plane project list works."""
+        for profile in PROFILES:
+            matcher = our_groups(json.loads(modify(profile, "")))[0]["matcher"]
+            for tool_name, tool_input in (
+                ("mcp__t3_code__preview_open", {"url": "https://example.com"}),
+                ("mcp__t3_code__tool_call", {"name": "preview_open", "arguments": {"url": "https://example.com"}}),
+            ):
+                with self.subTest(profile=profile, refused=tool_name):
+                    self.assertRegex(tool_name, matcher)
+                    r = self.run_command(profile, {"tool_name": tool_name, "tool_input": tool_input}, force_subprocess=True)
+                    self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                    self.assertIn("Browse", r.stderr)
+            for tool_name, tool_input in (
+                ("mcp__browse__execute", {"command": "pkill -f fake", "code": "await page.goto('https://example.com')"}),
+                ("mcp__plane__project", {"action": "list"}),
+                ("mcp__shartifacts__create_artifact", {"title": "t"}),
+                ("mcp__t3_code__t3_preview_close", {}),
+                ("mcp__t3_code__tool_call", {"name": "t3_thread_read", "arguments": {"threadId": "x"}}),
+            ):
+                with self.subTest(profile=profile, allowed=tool_name):
+                    self.assertRegex(tool_name, matcher)
+                    r = self.run_command(profile, {"tool_name": tool_name, "tool_input": tool_input}, force_subprocess=True)
+                    self.assertEqual((r.returncode, r.stderr), (0, ""))
 
 
 class CodexGuardCommand(unittest.TestCase):

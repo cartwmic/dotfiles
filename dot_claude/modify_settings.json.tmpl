@@ -42,7 +42,7 @@
 # Every personal machine is in the Off state above (.chezmoitemplates/coordinator_hook_off): no hook file is looked for or run, and the entries are removed.
 # Lead turn-end Stop hook (the work profile only): one Stop group running hooks/lead_turn_end.py, which asks `coordinator t3 turn-end` when a lead thread ends a turn. It is
 # registered here, in the user-level settings every T3 provider instance reads, and not in a seat file: the default `claudeAgent` instance has no seat file, so a lead thread
-# there (the sweep lead) never ran it. Seat files carry no copy, so a thread on seat-lead gets it once. The script skips the seats that must not be asked (builder, planner,
+# there (the sweep lead) never ran it. The script skips the seats that must not be asked (builder, planner,
 # reviewer, scout, computer, coordinator, homelab-chat: its COORDINATOR_SEAT), a session with no T3CODE_THREAD_ID, a session with no seat that the ledger does not name a lead workstream's
 # thread (one the owner opens), and a one-shot `claude -p` a lead's shell started (it inherits the lead's seat and thread). See the script's docstring. The checkout and state directory are this profile's own
 # coordinator, the places the Pi extension uses. On a personal machine the group is removed, as the coordinator hook is. It fails open: a missing script or python3 allows the stop.

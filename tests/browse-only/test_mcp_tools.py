@@ -31,10 +31,26 @@ class McpToolCases(HookCase):
             self.assert_refused(self.run_hook({"tool_name": name, "tool_input": {}}), name)
 
     def test_the_t3_list_and_close_pair_is_allowed(self):
-        self.assert_allowed(self.run_hook({"tool_name": "mcp__t3-code__t3_preview_list", "tool_input": {}}),
-                            "t3_preview_list")
-        self.assert_allowed(self.run_hook({"tool_name": "mcp__t3-code__t3_preview_close", "tool_input": {}}),
-                            "t3_preview_close")
+        for server in ("t3-code", "t3_code"):
+            self.assert_allowed(self.run_hook({"tool_name": f"mcp__{server}__t3_preview_list", "tool_input": {}}),
+                                f"{server} t3_preview_list")
+            self.assert_allowed(self.run_hook({"tool_name": f"mcp__{server}__t3_preview_close", "tool_input": {}}),
+                                f"{server} t3_preview_close")
+
+    def test_codex_underscore_t3_server_and_deferred_tool_call_are_refused(self):
+        for payload in (
+            {"tool_name": "mcp__t3_code__preview_open", "tool_input": {"url": "https://example.com"}},
+            {"tool_name": "mcp__t3_code__tool_call", "tool_input": {"name": "preview_open", "arguments": {"url": "https://example.com"}}},
+            {"tool_name": "mcp__t3-code__tool_call", "tool_input": {"name": "preview_open", "arguments": {"url": "https://example.com"}}},
+        ):
+            with self.subTest(payload=payload):
+                self.assert_refused(self.run_hook(payload), payload["tool_name"])
+        for payload in (
+            {"tool_name": "mcp__t3_code__tool_call", "tool_input": {"name": "t3_preview_close", "arguments": {}}},
+            {"tool_name": "mcp__t3_code__tool_call", "tool_input": {"name": "t3_thread_read", "arguments": {"threadId": "x"}}},
+        ):
+            with self.subTest(payload=payload):
+                self.assert_allowed(self.run_hook(payload), payload["tool_name"])
 
 
 if __name__ == "__main__":

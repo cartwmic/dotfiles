@@ -59,12 +59,10 @@ class Shim(unittest.TestCase):
         self.calls = self.home / "calls.txt"
         self.log = self.home / ".local/state/antigravity-bridge/log.jsonl"
 
-    def run_shim(self, profile=None, path=None, *args, seat=None):
+    def run_shim(self, profile=None, path=None, *args):
         env = {"HOME": str(self.home), "PATH": path or "%s:%s:/usr/bin:/bin" % (self.shim.parent, self.real), "AGY_CALLS": str(self.calls)}
         if profile is not None:
             env["GEMINI_HOME"] = str(profile)
-        if seat is not None:
-            env["T3_SEAT"] = seat
         return subprocess.run(["sh", str(self.shim), *args], env=env, capture_output=True, text=True, timeout=60)
 
     def new_profile(self, instance="gemini-seat"):
@@ -104,15 +102,6 @@ class Shim(unittest.TestCase):
         self.assertEqual([l["action"] for l in self.lines()], ["shim-launch", "shim-fault"])
         self.assertEqual({l["profile"] for l in self.lines()}, {digest("gemini-seat")[:12]}, "a fault names the profile it happened in")
 
-    def test_a_planner_seat_refuses_to_start_agy_when_the_bridge_is_missing_and_logs_it(self):
-        (self.home / ".local/user_scripts/antigravity_bridge.py").unlink()
-        r = self.run_shim(self.new_profile("agy-seat-planner"), seat="planner")
-        self.assertEqual(r.returncode, 2, r.stderr)
-        self.assertFalse(self.calls.exists(), "the recorder starts zero: agy never ran")
-        self.assertEqual([l["action"] for l in self.lines()], ["shim-launch", "shim-fault"])
-        self.assertIn("refused", self.lines()[-1]["detail"])
-        self.assertEqual({l["profile"] for l in self.lines()}, {digest("agy-seat-planner")[:12]})
-
     def test_a_main_antigravity_launch_with_the_bridge_missing_still_starts_agy(self):
         (self.home / ".local/user_scripts/antigravity_bridge.py").unlink()
         r = self.run_shim(self.new_profile("antigravity"))
@@ -128,59 +117,11 @@ class Shim(unittest.TestCase):
         self.assertIn("agy ran", self.calls.read_text())
         self.assertEqual([l["action"] for l in self.lines()], ["shim-launch", "shim-fault"])
 
-    def test_a_planner_seat_refuses_to_start_agy_when_the_bridge_exits_non_zero_and_logs_it(self):
-        (self.home / ".local/user_scripts/antigravity_bridge.py").write_text("import sys\nsys.exit(3)\n")
-        r = self.run_shim(self.new_profile("agy-seat-planner"), seat="planner")
-        self.assertEqual(r.returncode, 2, r.stderr)
-        self.assertFalse(self.calls.exists(), "the recorder starts zero: agy never ran")
-        self.assertEqual([l["action"] for l in self.lines()], ["shim-launch", "shim-fault"])
-        self.assertIn("refused", self.lines()[-1]["detail"])
-        self.assertEqual({l["profile"] for l in self.lines()}, {digest("agy-seat-planner")[:12]})
-
-    def test_a_planner_seat_refuses_to_start_agy_when_the_hooks_file_is_missing_and_logs_it(self):
-        (self.home / ".gemini/config/hooks.json").unlink()
-        r = self.run_shim(self.new_profile("agy-seat-planner"), seat="planner")
-        self.assertEqual(r.returncode, 2, r.stderr)
-        self.assertFalse(self.calls.exists(), "the recorder starts zero: agy never ran")
-        self.assertIn(("skip-source-missing", "config/hooks.json"), {(l["action"], l["path"]) for l in self.lines()})
-        self.assertEqual([l["action"] for l in self.lines()].count("shim-fault"), 1)
-        self.assertEqual(self.lines()[-1]["action"], "shim-fault")
-        self.assertIn("refused", self.lines()[-1]["detail"])
-        self.assertEqual(self.lines()[-1]["profile"], digest("agy-seat-planner")[:12])
-
-    def test_a_planner_seat_with_the_hooks_file_present_starts_agy_once(self):
-        r = self.run_shim(self.new_profile("agy-seat-planner"), seat="planner")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(len(self.calls.read_text().splitlines()), 1, "one start")
-        self.assertNotIn("shim-fault", {l["action"] for l in self.lines()})
-
     def test_an_ordinary_launch_with_the_hooks_file_missing_still_starts_agy_once(self):
         (self.home / ".gemini/config/hooks.json").unlink()
         r = self.run_shim(self.new_profile("antigravity"))
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(len(self.calls.read_text().splitlines()), 1, "one start")
-        self.assertIn("skip-source-missing", {l["action"] for l in self.lines()})
-        self.assertNotIn("shim-fault", {l["action"] for l in self.lines()})
-
-    def test_a_planner_seat_refuses_when_the_source_exists_but_the_bridge_made_no_link(self):
-        profile = self.t3 / digest("agy-seat-planner")
-        profile.mkdir(parents=True)  # no config/ folder: the bridge makes no link and exits 0
-        r = self.run_shim(profile, seat="planner")
-        self.assertEqual(r.returncode, 2, r.stderr)
-        self.assertFalse(self.calls.exists(), "the recorder starts zero: agy never ran")
-        self.assertFalse((profile / "config/hooks.json").exists())
-        self.assertEqual([l["action"] for l in self.lines()].count("shim-fault"), 1)
-        self.assertEqual(self.lines()[-1]["action"], "shim-fault")
-        self.assertIn("hooks file", self.lines()[-1]["detail"])
-
-    def test_a_planner_seat_with_its_own_hooks_file_and_no_source_starts_agy_once(self):
-        (self.home / ".gemini/config/hooks.json").unlink()
-        profile = self.new_profile("agy-seat-planner")
-        (profile / "config/hooks.json").write_text('{"hooks": {"mine": {}}}')
-        r = self.run_shim(profile, seat="planner")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(len(self.calls.read_text().splitlines()), 1, "one start")
-        self.assertFalse((profile / "config/hooks.json").is_symlink(), "the profile's own file is kept")
         self.assertIn("skip-source-missing", {l["action"] for l in self.lines()})
         self.assertNotIn("shim-fault", {l["action"] for l in self.lines()})
 

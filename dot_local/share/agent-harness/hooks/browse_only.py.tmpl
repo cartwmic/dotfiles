@@ -1255,7 +1255,7 @@ _MCP_BAD_SERVER = re.compile(
 _MCP_REA_TOOL = re.compile(r"browser|web|electron")
 
 
-def _decide_mcp(tool_name):
+def _decide_mcp(tool_name, tool_input=None):
     parts = tool_name.split("__")
     if len(parts) == 2:  # Cursor's direct MCP call names the tool and not the server: judge the tool name alone
         tool = parts[1]
@@ -1268,7 +1268,9 @@ def _decide_mcp(tool_name):
     server, tool = parts[1], "__".join(parts[2:])
     if server.lower() == "browse":
         return None
-    if server == "t3-code":
+    if server in ("t3-code", "t3_code"):
+        if tool == "tool_call" and isinstance(tool_input, dict) and isinstance(tool_input.get("name"), str):
+            tool = tool_input["name"]
         if tool in ("t3_preview_list", "t3_preview_close"):
             return None
         if tool.startswith("preview"):
@@ -1302,7 +1304,7 @@ def decide(tool_name, tool_input, read_text, home):
     if not isinstance(tool_name, str) or not isinstance(tool_input, dict):
         return None
     if tool_name.startswith("mcp__"):
-        return _decide_mcp(tool_name)
+        return _decide_mcp(tool_name, tool_input)
     if tool_name in ("Bash", "Monitor"):
         command = tool_input.get("command")
         if isinstance(command, str) and command.strip():

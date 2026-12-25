@@ -7,9 +7,7 @@
 # tests/antigravity/test_t3_path.py replays the capture. ~/.local/bin/agy is a link to this file. T3's managed agy install (~/.t3/tools/antigravity-acp) would
 # bypass it, because T3 ignores PATH for that one.
 # Every launch with GEMINI_HOME set is one `shim-launch` line in ~/.local/state/antigravity-bridge/log.jsonl (profile: its first 12 characters), so launches
-# can be counted against the profiles the bridge made links in. Fails open: a bridge error is a `shim-fault` line and agy starts anyway, except for a planner seat
-# (T3_SEAT=planner): it logs the fault and exits 2 without starting agy when the bridge exits non-zero or is missing, or when the profile's config/hooks.json is still missing after the
-# bridge has run (a source that exists does not help if the bridge made no link). It never calls itself:
+# can be counted against the profiles the bridge made links in. Fails open: a bridge error is a `shim-fault` line and agy starts anyway. It never calls itself:
 # the real agy is the first agy on PATH that is not this file, and AGY_SHIM_ACTIVE stops a second pass.
 state="${XDG_STATE_HOME:-$HOME/.local/state}/antigravity-bridge"
 bridge="$HOME/.local/user_scripts/antigravity_bridge.py"
@@ -27,23 +25,9 @@ log_fault() { log_line shim-fault "$1"; }
 if [ -z "${AGY_SHIM_ACTIVE:-}" ] && [ -n "${GEMINI_HOME:-}" ]; then
   log_line shim-launch "agy started through the launch shim"
   if [ -f "$bridge" ] && command -v python3 >/dev/null 2>&1; then
-    python3 -I "$bridge" --profile "$GEMINI_HOME" >/dev/null 2>&1 || {
-      if [ "${T3_SEAT:-}" = planner ]; then
-        log_fault "the bridge exited non-zero; planner launch refused"
-        exit 2
-      fi
-      log_fault "the bridge exited non-zero; agy started anyway"
-    }
+    python3 -I "$bridge" --profile "$GEMINI_HOME" >/dev/null 2>&1 || log_fault "the bridge exited non-zero; agy started anyway"
   else
-    if [ "${T3_SEAT:-}" = planner ]; then
-      log_fault "the bridge script or python3 is missing; planner launch refused"
-      exit 2
-    fi
     log_fault "the bridge script or python3 is missing; agy started anyway"
-  fi
-  if [ "${T3_SEAT:-}" = planner ] && [ ! -f "$GEMINI_HOME/config/hooks.json" ]; then
-    log_fault "the hooks file is missing; planner launch refused"
-    exit 2
   fi
 fi
 AGY_SHIM_ACTIVE=1

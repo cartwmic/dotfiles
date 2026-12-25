@@ -419,6 +419,9 @@ def command_from_stdin(raw):
         return None
     if not isinstance(data, dict):
         return None
+    tool_name = data.get("tool_name")
+    if isinstance(tool_name, str) and tool_name.startswith("mcp__"):
+        return None
     tool_input = data.get("tool_input")
     if isinstance(tool_input, dict):
         value = tool_input.get("command", tool_input.get("cmd"))

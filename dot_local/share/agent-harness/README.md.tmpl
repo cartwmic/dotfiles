@@ -491,7 +491,6 @@ A builder started a run-and-wake or kgate job, ended its session and handed off 
 
 | Piece | Source | Lands at |
 |---|---|---|
-| Stop hook entry, builder seat file only | `.chezmoitemplates/fleet_seat` (`seat-builder.json.tmpl` calls it) | `~/.claude/fleet/seat-builder.json`, read when a builder session starts |
 | The check | `dot_local/share/agent-harness/hooks/stop_running_jobs.py` | `~/.local/share/agent-harness/hooks/` |
 | The job's thread, recorded by kgate | `dot_local/bin/executable_kgate.tmpl` (`thread` in the `active/<id>.json` entry) | `~/.local/bin/kgate` |
 
@@ -560,7 +559,7 @@ Agents open or act on a web page only through Browse. A guard in every harness r
 | Claude Code | `dot_claude/modify_settings.json.tmpl` | one PreToolUse entry on `Bash`, `Monitor`, `Read` and `mcp__.*`; fleet seat sessions read the user-level hooks, so no seat copy |
 | Pi | `dot_pi/private_agent/extensions/browse-only` | shells out to the hook command |
 | Cursor | `dot_cursor/hooks/executable_browse_only_guard.py`, `dot_cursor/modify_hooks.json.tmpl` | Shell, Read and MCP |
-| Codex | `.chezmoitemplates/codex_guard_command` | Codex hooks see Bash only; the one hook command carries the whole guard (pattern-kill and browse-only), with no second rule table beside it. The hook command is trusted by the same step as before |
+| Codex | `.chezmoitemplates/codex_guard_command` | Codex hooks see Bash and `mcp__*` server tools; the one hook command carries the whole guard (pattern-kill and browse-only), with no second rule table beside it. The hook command is trusted by the same step as before |
 | Antigravity (personal only) | `dot_local/share/agent-harness/hooks/executable_browse_only_antigravity.py`, `dot_gemini/config/modify_hooks.json.tmpl` | every tool; it judges `run_command`, `read_file`, `call_mcp_tool`, `mcp_<server>_<tool>` and agy's own browser tools |
 
 {{ if eq .profile "personal" }}**What it does not stop on this computer.** A wildcard path is refused only when it can reach a browser profile: `docs/*/*`, `~/git/*/*` and `/srv/data/*/*` run; `~/*/*`, `~/Library/*`, `~/.config/*/Default/*`, the same under another user's home, and a folder that cannot be told (`$D/*/*`, `../x/*/*`) are refused. `sh -n FILE` runs, because it only checks the syntax. A test that compares a text with the debug port's address runs; a call to the port does not. One rare way to write such a path passes, and it works from no folder a session here uses. To take the smaller rule back, revert the commit that brought it.

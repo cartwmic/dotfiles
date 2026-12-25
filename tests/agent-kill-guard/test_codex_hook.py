@@ -44,7 +44,7 @@ with tempfile.TemporaryDirectory() as _home:  # the check of public text in T3's
                                      capture_output=True, text=True, check=True, env=dict(os.environ, HOME=_home, XDG_CONFIG_HOME=_home)).stdout
 T3_TEXT_GROUP = {"matcher": "^mcp__t3[-_]code__(%s)$" % (ROOT / ".chezmoitemplates/t3_text_tools").read_text(), "hooks": [{"type": "command", "command": T3_TEXT_COMMAND, "timeout": 60, "onFailure": "block"}]}
 OWNER_GROUP = {"matcher": "^Bash$", "hooks": [{"type": "command", "command": "echo someone-elses-hook", "timeout": 5}]}
-OURS = {"matcher": "^Bash$", "hooks": [{"type": "command", "command": COMMAND, "timeout": 45, "onFailure": "block"}]}
+OURS = {"matcher": "^(Bash|mcp__.*)$", "hooks": [{"type": "command", "command": COMMAND, "timeout": 45, "onFailure": "block"}]}
 PERSONAL_HUB = {"profile": "personal", "hub": {"enabled": True}, "t3Hub": {"enabled": False}}
 WORK = {"profile": "axon-work-computer", "hub": {"enabled": False}}
 
