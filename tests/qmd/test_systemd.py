@@ -86,39 +86,9 @@ class UnitTest(unittest.TestCase):
         self.assertTrue(conds[0].endswith("qmd_refresh_check.py enabled"))
         self.assertLess(lines.index(conds[0]), lines.index(starts[0]))
         self.assertTrue(any(l.startswith("Environment=PATH=") and "mise/shims" in l for l in lines))
-        self.assertIn("Environment=QMD_COLLECTIONS_ALLOW_EMPTY=cursor-sessions,antigravity-sessions", lines)
         # The embed must not starve etcd on a homelab node: at most 2 cores, idle-only scheduling.
         self.assertIn("CPUQuota=200%", lines)
         self.assertIn("CPUSchedulingPolicy=idle", lines)
-
-    def test_service_allows_empty_cursor_and_antigravity_without_failing_hourly_check(self):
-        # Personal Linux hosts that have never used Cursor or Antigravity still declare those collections in index.yml;
-        # the unit's QMD_COLLECTIONS_ALLOW_EMPTY keeps them from failing the hourly check while core collections still fail.
-        m = re.search(r"^Environment=QMD_COLLECTIONS_ALLOW_EMPTY=(.+)$", self.service(), re.M)
-        self.assertIsNotNone(m)
-        allow = m.group(1)
-        with tempfile.TemporaryDirectory() as tmp:
-            d = Path(tmp)
-            def run_list(body):
-                fake = d / "qmd"
-                fake.write_text("#!/bin/sh\ncat <<'EOF'\n%s\nEOF\n" % body)
-                fake.chmod(0o755)
-                env = dict(os.environ, QMD_BIN=str(fake), QMD_COLLECTIONS_ALLOW_EMPTY=allow,
-                           QMD_REFRESH_LOG_DIR=str(d / "logs"))
-                return subprocess.run([sys.executable, "-I", str(CHECK), "collections"],
-                                      capture_output=True, text=True, env=env, timeout=30)
-            ok_out = (
-                "Collections (4):\n\n"
-                "notes (qmd://notes/)\n  Pattern:  */*.md\n  Files:    40\n  Updated:  1h ago\n\n"
-                "sessions (qmd://sessions/) [excluded]\n  Pattern:  **/*.md\n  Files:    900\n  Updated:  1h ago\n\n"
-                "cursor-sessions (qmd://cursor-sessions/) [excluded]\n  Pattern:  **/*.md\n  Files:    0\n  Updated:  0s ago\n\n"
-                "antigravity-sessions (qmd://antigravity-sessions/) [excluded]\n  Pattern:  **/*.md\n  Files:    0\n  Updated:  0s ago\n"
-            )
-            r_ok = run_list(ok_out)
-            self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
-            r_bad = run_list(ok_out.replace("Files:    900", "Files:    0"))
-            self.assertEqual(r_bad.returncode, 1)
-            self.assertIn("sessions", r_bad.stderr)
 
     def test_timer_shape(self):
         lines = [l for l in self.timer().splitlines() if l and not l.startswith("#")]

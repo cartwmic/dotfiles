@@ -19,8 +19,6 @@ TimeoutStartSec={{ add $secs 14400 }}
 # qmd, node and python3 must be found from here (the mise shims, then the user's bin directories); a user service has no shell PATH.
 Environment=PATH={{ $home }}/.local/share/mise/shims:{{ $home }}/.local/bin:/usr/local/bin:/usr/bin:/bin
 Environment=QMD_REFRESH_LOG_DIR=%h/.local/state/qmd-refresh
-# Personal hosts that have never used Cursor or Antigravity keep those collections empty without failing the hourly check.
-Environment=QMD_COLLECTIONS_ALLOW_EMPTY=cursor-sessions,antigravity-sessions
 # No Nice= here: qmd-refresh already runs its job under nice -n 10, and a second one would add to it.
 # CPU cap: nice 10 still lets `qmd embed` fill every idle core. On omarchy on 2026-12-05 it held about 6.4 of 8 cores for 7.5 h,
 # and etcd there failed 43 proposals near 08:20Z, with one etcd voter already down (homelab-v2#840).
