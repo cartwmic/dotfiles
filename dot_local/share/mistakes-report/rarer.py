@@ -227,22 +227,24 @@ def pick_run(r):
 
 
 def by_version(runs):
-    """{(version, model, effort): its runs}, the set-up that was run first comes first."""
+    """{version: its runs}, the version that was run first comes first."""
     out = {}
     for r in sorted(runs, key=lambda r: r.t):
-        out.setdefault((r.version, r.model, r.effort), []).append(r)
+        out.setdefault(r.version, []).append(r)
     return out
 
 
 def differences(runs):
     """One agent's changes, oldest first: [(when, whether a case was right more or less often, or None when no case was answered both before and after)].
     A change is a version with another key for a case than the version before it. A version with no answer is passed over."""
+    multi = any(len({(r.model, r.effort) for r in runs if r.version == v}) > 1 for v in {r.version for r in runs})
+    slot = (lambda r: (r.case, r.model, r.effort)) if multi else (lambda r: r.case)
     out, keys, results = [], {}, {}
     for mine in by_version(runs).values():
-        new_keys, answers = {r.case: r.key for r in mine}, {}
+        new_keys, answers = {slot(r): r.key for r in mine}, {}
         for r in mine:
             if r.outcome in ("right", "wrong"):
-                answers.setdefault(r.case, []).append(r.outcome == "right")
+                answers.setdefault(slot(r), []).append(r.outcome == "right")
         new = {c: Fraction(sum(a), len(a)) for c, a in answers.items()}
         if not new:
             continue
@@ -269,17 +271,27 @@ def agents(log, wins):
             each[name] = runs
     table, start = [], wins["this"][0]
     for name, runs in sorted(each.items()):
-        order, cells = list(by_version(runs)), []
+        cells = []
         for part, none in (([r for r in runs if r.t >= start], "not run this week"), ([r for r in runs if r.t < start], "not run before this week")):
-            newest = max(((r.version, r.model, r.effort) for r in part), key=order.index, default=None)
-            mine = [r for r in part if (r.version, r.model, r.effort) == newest]
+            # For each case keep its newest prompt key in that window so adding or re-running one case never drops the others.
+            latest = {r.case: r.key for r in sorted(part, key=lambda r: r.t)}
+            mine = [r for r in part if latest.get(r.case) == r.key]
             n = Counter(r.outcome for r in mine)
             answered = n["right"] + n["wrong"]
             costs = [r.cost for r in mine]
-            price = ("cost not known" if None in costs else "$%.2f for each right answer" % (sum(costs) / n["right"])) if n["right"] else ""
+            known = [c for c in costs if c is not None]
+            miss = len(costs) - len(known)
+            if not n["right"]:
+                price = ""
+            elif not known:
+                price = "cost not known"
+            elif miss:
+                price = "at least $%.2f for each right answer (%d without a known price)" % (sum(known) / n["right"], miss)
+            else:
+                price = "$%.2f for each right answer" % (sum(known) / n["right"])
             cells.append(pw.joined("%d of %d" % (n["right"], answered) if answered else "no answered run", price, "%d with no answer" % n["no-answer"], n["no-grade"] and "%d not graded" % n["no-grade"]) if part else none)
         table.append((name, *cells))
-    changes = [same for _, same in sorted((c for runs in each.values() for c in differences(runs)), key=lambda c: c[0])]
+    changes = [same for _, same in sorted((c for runs in by_agent.values() for c in differences(runs)), key=lambda c: c[0])]
     bad = sum(len(p.bad) for p in log.parts)
     gaps = ["%s %s" % (p.log, p.problem) for p in log.parts if p.problem] + (["%d rows of %s could not be read" % (bad, CASES[1])] if bad else [])
     return {"table": table, "changes": len(changes), "differed": changes.count(True), "unknown": changes.count(None), "same": len(changes) >= SAME and set(changes[-SAME:]) == {False}, "gaps": gaps}

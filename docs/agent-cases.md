@@ -66,12 +66,14 @@ jq -s '[.[] | select(.workflow=="agent-cases" and .action=="case")] | group_by(.
 
 ## Which set-up is better
 
-A version is the whole set-up: instructions, model, thinking level, and who builds. After the lines of the cases the result shows both versions together across all cases that both answered: right answers first (each case counting equally, whatever its run count), then money, time and steps for each right answer. A step is one turn of the model; in a building job, one use of a tool, a helper's included. Runs without an answer or a grade do not lower the right-answer rate, are shown beside the count, and their cost, time and steps count in what each right answer cost. The cheaper version counts as better only when it was right at least as often. Nothing is switched by a result.
+A version is the whole set-up: instructions, model, thinking level, and who builds. After the lines of the cases the result shows both versions together across all cases that both tried: right answers first, then money, time and steps for each right answer, with each case weighted equally so uneven run counts never skew either figure. A step is one turn of the model; in a building job, one use of a tool, a helper's included. Runs without an answer or a grade do not lower the right-answer rate, are shown beside the count, and their cost, time and steps count in what each right answer cost (when a failed run lacks a figure, the known total stays visible as `at least ...`). A shared case where one side had no graded answer is named with its run count and cost. The cheaper version counts as better only when it was right at least as often and answered every shared case the other did. Nothing is switched by a result.
 
 ```sh
-agent-cases compare building-alone-low building-builder-low    # two agents or set-ups, on the cases both answered
-agent-cases compare "lead@claude-opus-5-6 low" "lead@claude-opus-5-6 high"   # two models, thinking levels or commits of one agent
+agent-cases compare building-alone-low building-builder-low    # two agents or set-ups, on the cases both tried
+agent-cases compare "lead@claude-opus-5-6 low" "lead@claude-opus-5-6 high"   # two models, thinking levels or commits (`NAME@MODEL EFFORT@VERSION`)
 ```
+
+For listed agents, `compare` reads the prompt keys of `main` unless a version is named, so merged review runs count and unmerged pull requests are skipped. For unlisted building set-ups it picks the newest version by run time (`utc`).
 
 **Real building jobs.** A merged change is given again from the commit before it, by the runner of the prompt study, outside this command. `agent-cases take TRIALS.jsonl --faults FAULTS.json --version NAME` puts its finished runs into the same log (keeping each run's `utc` time when present), one agent for each set-up (`building-SET-UP`), and the page of repeated failures then shows them like the others. A job is right when the tests of the real change pass and a reading of its code found none of the serious faults that the reviews of the real change had found. `FAULTS.json` has the faults of each run by its `kgate_id`, and `[]` for none; a run that nobody read is left out and named. `NAME` is the version of the instructions. Taking the same file again adds only what is new.
 

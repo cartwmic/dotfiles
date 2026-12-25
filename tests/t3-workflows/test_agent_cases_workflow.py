@@ -100,6 +100,13 @@ commit('o/rules', { 'lead.md': 'Say compare' });
 await start();
 has(last().text, '[agent-cases, main] done', 'lead, board, claude-sonnet-5-5 high: 3 of 3 right before, 3 of 3 right now', 'lead, quiet (control), claude-sonnet-5-5 high: 3 of 3 right before, 0 of 3 right now',
   'Worse: lead, quiet, claude-sonnet-5-5 high is a control case.');
+// When only one rendered case changes on main, the unchanged control case stays in the all-cases summary.
+const rbase = commit('o/rules', { 'render.cjs': 'const g = JSON.parse(require("fs").readFileSync(0,"utf8")); console.log(g.c === "b" ? "Say carry on" : "Say carry on")' });
+commit('o/lists', { 'agent-cases/part.json': list({ agent: 'part', instructions: null, render: 'render.cjs', cases: list().cases.map((c, i) => ({ ...c, given: { c: i ? 'q' : 'b' } })) }) });
+await start({ agent: 'part' });
+commit('o/rules', { 'render.cjs': 'const g = JSON.parse(require("fs").readFileSync(0,"utf8")); console.log(g.c === "b" ? "Say compare" : "Say carry on")' });
+await start({ agent: 'part' });
+has(last().text, 'part, quiet (control), claude-sonnet-5-5 high: 3 of 3 right, same prompt before', 'part, claude-sonnet-5-5 high, all cases:\n  before: 3 of 6 right; for each right answer $0.02, ', '  now: 6 of 6 right; for each right answer $0.01, ');
 """)
 
     def test_only_the_agents_whose_prompts_differ_are_compared(self):

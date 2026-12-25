@@ -313,14 +313,19 @@ class AgentsTest(unittest.TestCase):
         self.assertIn("lead 2 of 2; $0.20 for each right answer; 1 with no answer; 1 not graded 1 of 2; $0.30 for each right answer; 1 with no answer", page(None, "Not set up.", a))
 
     def test_models_and_thinking_levels_on_one_commit_stay_separate_and_paid_failures_count(self):
-        opus_ok = [{**r, "model": "opus", "effort": "high", "cost_usd": 0.10} for r in run("reviewer", "v1", 1, a="right")]
-        opus_fail = [{**r, "model": "opus", "effort": "high", "cost_usd": 0.50} for r in run("reviewer", "v1", 1, b="no-answer")]
-        astra_ok = [{**r, "model": "astra", "effort": "high", "key": "k-astra", "cost_usd": None} for r in run("reviewer", "v1", 1, a="right")]
-        older = [{**r, "model": "opus", "effort": "low", "key": "k-low", "cost_usd": 0.05} for r in run("reviewer", "v1", 10, a="right")]
-        self.assertEqual(agents(opus_ok, opus_fail, astra_ok, older)["table"], [
-            ("reviewer (astra high)", "1 of 1; cost not known; 0 with no answer", "not run before this week"),
-            ("reviewer (opus high)", "1 of 1; $0.60 for each right answer; 1 with no answer", "not run before this week"),
-            ("reviewer (opus low)", "not run this week", "1 of 1; $0.05 for each right answer; 0 with no answer"),
+        opus_v1 = [{**r, "model": "opus", "effort": "high", "key": "k-v1-o", "cost_usd": 0.10} for r in run("reviewer", "v1", 10, a="right")]
+        astra_v1 = [{**r, "model": "astra", "effort": "high", "key": "k-v1-a", "cost_usd": None} for r in run("reviewer", "v1", 10, a="right")]
+        opus_ok = [{**r, "model": "opus", "effort": "high", "key": "k-v2-o", "cost_usd": 0.10} for r in run("reviewer", "v2", 2, a="right")]
+        opus_fail = [{**r, "model": "opus", "effort": "high", "key": "k-v2-o", "cost_usd": 0.50} for r in run("reviewer", "v2", 2, a="no-answer")]
+        opus_new_case = [{**r, "model": "opus", "effort": "high", "key": "k-v3-o", "cost_usd": 0.20} for r in run("reviewer", "v3", 1, b="right")]
+        opus_unpriced = [{**r, "model": "opus", "effort": "high", "key": "k-v3-o", "cost_usd": None} for r in run("reviewer", "v3", 1, b="no-answer")]
+        astra_ok = [{**r, "model": "astra", "effort": "high", "key": "k-v2-a", "cost_usd": None} for r in run("reviewer", "v2", 2, a="right")]
+        res = agents(opus_v1, astra_v1, opus_ok, opus_fail, opus_new_case, opus_unpriced, astra_ok)
+        # Multi-model change from v1 to v2 counts as one agent change, not two; adding case b on v3 keeps case a; unpriced error shows "at least ...".
+        self.assertEqual(res["changes"], 1)
+        self.assertEqual(res["table"], [
+            ("reviewer (astra high)", "1 of 1; cost not known; 0 with no answer", "1 of 1; cost not known; 0 with no answer"),
+            ("reviewer (opus high)", "2 of 2; at least $0.40 for each right answer (1 without a known price); 2 with no answer", "1 of 1; $0.10 for each right answer; 0 with no answer"),
         ])
 
     def test_no_rows_a_missing_log_and_a_wrong_row_are_three_things(self):

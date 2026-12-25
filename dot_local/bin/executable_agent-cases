@@ -6,7 +6,7 @@ const { parseArgs } = require("node:util");
 const { randomUUID } = require("node:crypto");
 const root = path.resolve(__dirname, "../share/agent-harness");
 const { compareAgents, planLines, takeBuilding } = require(root + "/agent_cases/cases.ts");
-const { caseRows, planCases, startCases, switchCases } = require(root + "/workflow_clients/agent-cases.ts");
+const { caseRows, currentSetups, planCases, startCases, switchCases } = require(root + "/workflow_clients/agent-cases.ts");
 const { appendWorkflowRow, safeWorkflowRow } = require(root + "/workflow_clients/ask-owner.ts");
 
 const USAGE = `agent-cases run [--agent NAME] [--all-models] [--dry-run]
@@ -14,7 +14,7 @@ const USAGE = `agent-cases run [--agent NAME] [--all-models] [--dry-run]
 agent-cases run --repo OWNER/NAME --base SHA --head SHA [--checkout PATH] [the options above]
     only the agents whose prompts differ between the two commits, the old and the new version
 agent-cases compare SPEC SPEC
-    two agents or set-ups (NAME, or NAME@MODEL, "NAME@MODEL EFFORT", NAME@VERSION) on the cases both answered: right answers first, then cost, time and steps for each right answer
+    two agents or set-ups (NAME, or NAME@MODEL, "NAME@MODEL EFFORT", NAME@VERSION, "NAME@MODEL EFFORT@VERSION") on the cases both tried: right answers first, then cost, time and steps for each right answer
 agent-cases take TRIALS.jsonl --faults FAULTS.json --version NAME
     puts finished building jobs into the same log, each set-up as building-SET-UP
 agent-cases off | on
@@ -40,9 +40,10 @@ async function main() {
     return { outcome: "switched-" + positionals[0] };
   }
   if (positionals[0] === "compare" && positionals.length === 3 && !Object.keys(values).length) {
-    const result = compareAgents(caseRows(), positionals.slice(1));
+    const specs = positionals.slice(1);
+    const result = compareAgents(caseRows(), specs, await currentSetups(specs.map(s => s.split("@")[0].trim())));
     console.log(result);
-    return { outcome: "compared", agents: positionals.slice(1), result };
+    return { outcome: "compared", agents: specs, result };
   }
   if (positionals[0] === "take" && positionals.length === 2 && values.faults && values.version && Object.keys(values).length === 2) {
     const action_id = randomUUID();
