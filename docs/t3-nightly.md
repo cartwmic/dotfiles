@@ -8,7 +8,7 @@ For each machine:
 2. **T3.** It sends the request of T3's own Update button, once, and waits until T3 answers on the new version and its own record says `committed`. T3 makes a copy first and goes back by itself when the new version does not start. After 30 minutes the job reports and leaves T3 alone. A machine that has the newest build already skips this step.
 3. **The agent programs.** T3 updates each installation where it can. `mise upgrade` does it for the ones T3 cannot update. A program that agents are using waits for the next night: T3 says so for its programs, and for the others the job looks whether a process runs from their folder. A program that fails is told and does not stop the night.
 
-The first failure stops the night, and the Coordinator's thread gets one message. The job never puts an old copy back. Going back after an update costs the chats since the last backup.
+The first failure stops the night, and the Coordinator's thread gets one message. One case does not stop it: T3 refuses the new build because the service launcher it runs under on that machine is too old. T3 has changed nothing then, so that machine is left out, with a message, and the others go on. It stays out until its launcher is renewed: restart T3's service there, or on a cluster machine use the homelab's offline upgrade when the version on it is too old as well. The job never puts an old copy back. Going back after an update costs the chats since the last backup.
 
 ## Switch it off
 
@@ -45,6 +45,6 @@ The off file and the log are the same as here. What the job prints is in `~/Libr
 
 ## Where to look
 
-- `~/.local/state/agent-ops/t3-nightly.jsonl`: one line per machine and night (`run` is the same for one night): `done`, `skipped` or `failed` with the reason, the versions before and after, the minutes away, and each program (`done`, `left` for the next night, or `failed`).
+- `~/.local/state/agent-ops/t3-nightly.jsonl`: one line per machine and night (`run` is the same for one night): `done`, `skipped`, `left out` or `failed` with the reason, the versions before and after, the minutes away, and each program (`done`, `left` for the next night, or `failed`).
 - `journalctl --user -u t3-nightly`. When this computer's own T3 is down, the message waits in `~/.local/state/agent-ops/t3-nightly.unsent`, and the journal says once why it was not sent. The job tries every minute until T3 takes it, for 23 hours at most, and then counts as failed. What is still in the file is tried again when the next night begins and after it. A waiting message never holds up an update. Each one names its night.
 - `~/.local/state/agent-ops/t3-nightly.lock` is held during a run. A job that touches the same machines takes the same lock. The nightly job waits a few minutes for it, then leaves the night out.

@@ -74,7 +74,7 @@ class Case(unittest.TestCase):
 
 
 class Nights(Case):
-    """`after` says what an update does on a machine: good, never comes back, goes back, or refused."""
+    """`after` says what an update does on a machine: good, never comes back, goes back, refused, or what T3 says when it refuses."""
 
     def night(self, after=None, versions=None, why=None, programs=None, takes=lambda now: None, begins=0.0):
         after, clock, self.asked, self.told, self.slept = after or {}, [begins], [], [], []
@@ -109,6 +109,8 @@ class Nights(Case):
                     case.asked.append((name, *args))
                     if how == "refused":
                         return {"refused": "no room"}
+                    if how not in ("good", "never comes back", "goes back"):
+                        return {"refused": how}
                     records[name] = {"id": "ours", "status": "pending", "until": clock[0] + 240}
                     return {}
                 record = records[name]
@@ -169,6 +171,19 @@ class Nights(Case):
                 line, = self.night({"agent-host": how})
                 self.assertIn(why, line["why"])
                 self.assertEqual((line["result"], len(self.told), len(self.asked)), ("failed", 1, 1))
+
+    def test_a_machine_whose_launcher_is_too_old_is_left_out_and_the_others_go_on(self):
+        for says in ("The running t3@%s service launcher cannot update safely. Update manually on the server; nothing was changed." % OLD,   # T3's own words, 0.1.18-nightly.20261224.6746
+                     "Run `systemctl restart t3` on the server, then update again. The service still runs an old launcher; nothing was changed.",
+                     "The installed service launcher speaks protocol 3, but t3@%s requires protocol 4." % NEW):
+            with self.subTest(says):
+                self.setUp()
+                lines = self.night({"homelab-steward": says})
+                self.assertEqual([name for name, _ in self.asked], self.names)
+                self.assertEqual([line["result"] for line in lines], ["done", "left out", "done", "done", "done"])
+                self.assertNotIn("programs", lines[1])
+                self.assertEqual(len(self.told), 1)
+                self.assertIn("homelab-steward was left out: T3 refused the update to %s: %s The night went on with the others." % (NEW, says), self.told[0])
 
     def test_a_volume_without_a_copy_elsewhere_stops_the_night_at_once_without_a_message(self):
         line, = self.night(why=lambda asked, now: "no whole copy on another machine: chats")
