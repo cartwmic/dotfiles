@@ -149,7 +149,8 @@ export function compareBuilding(rows: Row[], names: string[]): string {
   const describe = (list: Row[], perRight: boolean) => {
     const right = list.filter(row => row.outcome === "right").length;
     const noAnswer = list.filter(row => row.outcome === "no-answer").length, noGrade = list.filter(row => row.outcome === "no-grade").length;
-    const count = shown({ right, graded: list.length, noAnswer, noGrade });
+    const count = right + " of " + list.length + (list.length === 1 ? " run" : " runs") + " right" +
+      (noAnswer ? ", " + noAnswer + " no answer" : "") + (noGrade ? ", " + noGrade + " no grade" : "");
     const spend = metric(list, "cost_usd", 1, dollars, "cost", "a known price");
     if (!perRight) return count + "; " + [spend, metric(list, "seconds", 1, dur, "time", "time"), metric(list, "steps", 1, turns, "steps", "steps")].join(", ");
     const each = right ? "; for each right answer " + [metric(list, "cost_usd", right, dollars, "cost", "a known price"),

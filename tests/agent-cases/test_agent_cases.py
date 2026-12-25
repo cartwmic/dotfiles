@@ -125,9 +125,9 @@ class Command(unittest.TestCase):
         alone_low, alone_high, builder_low = "building-alone:v1:m:low", "building-alone:v1:m:high", "building-builder:v1:m:low"
         said = self.run_it("compare", alone_low, builder_low)
         self.assertIn("2 shared building jobs:", said)
-        self.assertIn("  one:\n    " + alone_low + ": 1 of 2 right, 1 no answer; $6.00, 40 min, 60 steps\n    " + builder_low + ": 1 of 1 right; $1.00, 20 min, 30 steps", said)
-        self.assertIn("  two:\n    " + alone_low + ": 1 of 1 right; $3.00, 20 min, 30 steps\n    " + builder_low + ": 0 of 2 right; $2.00, 40 min, 60 steps", said)
-        self.assertIn("Totals:\n  " + alone_low + ": 2 of 3 right, 1 no answer; total $9.00; for each right answer $4.50, 30 min, 45 steps\n  " + builder_low + ": 1 of 3 right; total $3.00; for each right answer $3.00, 60 min, 90 steps", said)
+        self.assertIn("  one:\n    " + alone_low + ": 1 of 2 runs right, 1 no answer; $6.00, 40 min, 60 steps\n    " + builder_low + ": 1 of 1 run right; $1.00, 20 min, 30 steps", said)
+        self.assertIn("  two:\n    " + alone_low + ": 1 of 1 run right; $3.00, 20 min, 30 steps\n    " + builder_low + ": 0 of 2 runs right; $2.00, 40 min, 60 steps", said)
+        self.assertIn("Totals:\n  " + alone_low + ": 2 of 3 runs right, 1 no answer; total $9.00; for each right answer $4.50, 30 min, 45 steps\n  " + builder_low + ": 1 of 3 runs right; total $3.00; for each right answer $3.00, 60 min, 90 steps", said)
         self.assertIn("Only in one set-up (not counted): " + builder_low + ": three.", said)
         self.assertNotIn("better", said)
         self.assertEqual(self.log()[-1]["agents"], [alone_low, builder_low])
@@ -135,8 +135,8 @@ class Command(unittest.TestCase):
         # Two thinking levels of the same agent on the same version are distinct set-ups.
         same_agent = self.run_it("compare", alone_low, alone_high)
         self.assertIn("1 shared building job:", same_agent)
-        self.assertIn(alone_low + ": 1 of 2 right, 1 no answer; total $6.00; for each right answer $6.00, 40 min, 60 steps", same_agent)
-        self.assertIn(alone_high + ": 1 of 1 right; total $4.00; for each right answer $4.00, 20 min, 30 steps", same_agent)
+        self.assertIn(alone_low + ": 1 of 2 runs right, 1 no answer; total $6.00; for each right answer $6.00, 40 min, 60 steps", same_agent)
+        self.assertIn(alone_high + ": 1 of 1 run right; total $4.00; for each right answer $4.00, 20 min, 30 steps", same_agent)
         self.assertIn("Only in one set-up (not counted): " + alone_low + ": two.", same_agent)
         # Missing or unknown set-up prints the imported building set-ups that have results and stops.
         missing = self.run_it("compare", "building-alone", builder_low, code=1)
@@ -213,12 +213,12 @@ const rows = [
 ];
 const bothFailed = compareBuilding(rows.slice(0, 3), ["building-A:v1:m:low", "building-B:v1:m:low"]);
 assert(bothFailed.includes("1 shared building job:"), bothFailed);
-assert(bothFailed.includes("building-A:v1:m:low: 0 of 1 right, 1 no answer; $0.50, 2 min, 2 steps"), bothFailed);
-assert(bothFailed.includes("building-B:v1:m:low: 0 of 1 right, 1 no grade; cost not known, time not known, steps not known"), bothFailed);
-assert(bothFailed.includes("Totals:\n  building-A:v1:m:low: 0 of 1 right, 1 no answer; total $0.50\n  building-B:v1:m:low: 0 of 1 right, 1 no grade; total cost not known"), bothFailed);
+assert(bothFailed.includes("building-A:v1:m:low: 0 of 1 run right, 1 no answer; $0.50, 2 min, 2 steps"), bothFailed);
+assert(bothFailed.includes("building-B:v1:m:low: 0 of 1 run right, 1 no grade; cost not known, time not known, steps not known"), bothFailed);
+assert(bothFailed.includes("Totals:\n  building-A:v1:m:low: 0 of 1 run right, 1 no answer; total $0.50\n  building-B:v1:m:low: 0 of 1 run right, 1 no grade; total cost not known"), bothFailed);
 assert(!bothFailed.includes("for each right answer"), bothFailed);
 const mixed = compareBuilding(rows, ["building-A:v1:m:low", "building-B:v1:m:low"]);
-assert(mixed.includes("building-B:v1:m:low: 1 of 3 right, 1 no answer, 1 no grade; total at least $0.40 (2 without a known price); for each right answer at least $0.40 (2 without a known price), at least 40 s (1 without time), at least 1 step (2 without steps)"), mixed);
+assert(mixed.includes("building-B:v1:m:low: 1 of 3 runs right, 1 no answer, 1 no grade; total at least $0.40 (2 without a known price); for each right answer at least $0.40 (2 without a known price), at least 40 s (1 without time), at least 1 step (2 without steps)"), mixed);
 assert(!mixed.includes("lead:v1:m:low"), mixed);
 assert.throws(() => compareBuilding(rows, ["lead:v1:m:low", "building-A:v1:m:low"]), /Building set-ups with results:\nbuilding-A:v1:m:low\nbuilding-B:v1:m:low/);
 """, ROOT / "dot_local/share/agent-harness/agent_cases/cases.ts", json.dumps(LIST)], check=True, timeout=60)
