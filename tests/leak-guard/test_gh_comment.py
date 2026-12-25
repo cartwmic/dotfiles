@@ -219,10 +219,12 @@ class CommandLine(Comments):
                      ["discussion", "comment", "12", "-R", "o/r", "--body-file", path],
                      ["discussion", "comment", "https://github.com/o/r/discussions/12", "--body", "On zebra-host."],
                      ["discussion", "comment", "DC_PUBLIC", "--edit", "--body", "On zebra-host."],
+                     ["discussion", "--edit", "DC_PUBLIC", "comment", "--body", "On zebra-host."],      # --edit + target before comment
+                     ["--edit", "DC_PUBLIC", "discussion", "comment", "--body", "On zebra-host."],      # --edit + target before discussion
                      ["-F", path, "discussion", "comment", "12", "-R", "o/r"],      # leading flag before discussion
                      ["--body", "--help", "discussion", "comment", "12", "-R", "o/r", "--body", "On zebra-host."],      # --help as flag value, not help
                      ["--help", "discussion", "comment", "12", "-R", "o/r", "--help=false", "--body", "On zebra-host."],      # --help switched off
-                     ["--frobnicate", "discussion", "comment", "12", "-R", "o/r", "--body", "Clean."],      # unknown leading flag
+                     ["--frobnicate", "x", "discussion", "comment", "12", "-R", "o/r", "--body", "Clean."],      # unknown leading flag
                      ["discussion", "comment", "12", "-R", "o/r", "--body", ""],    # empty body would open editor
                      ["discussion", "comment", "12", "-R", "o/r", "-b", "Draft", "--body", ""],    # empty final body overrides draft and opens editor
                      ["discussion", "comment", "12", "-R", "o/r"]):      # no body -> interactive editor refused
@@ -232,9 +234,13 @@ class CommandLine(Comments):
                      ["discussion", "comment", "12", "-R", "o/r", "--body", "", "-b", "Clean override."],
                      ["--help", "discussion", "comment", "12", "-R", "o/r"],
                      ["-F", path, "discussion", "comment", "12", "-R", "o/r", "--help"],
+                     ["-F", path, "discussion", "comment", "12", "-R", "o/r", "-h", "--web"],
+                     ["discussion", "-h", "comment", "12", "-R", "o/r", "--web"],
                      ["--body", "--help", "discussion", "comment", "12", "-R", "o/r", "--help"],
+                     ["discussion", "--edit", "DC_PUBLIC", "comment", "--help"],
                      ["discussion", "comment", "12", "-R", "o/hidden", "--body", "On zebra-host."],
                      ["discussion", "comment", "DC_PRIVATE", "--edit", "--body", "On zebra-host."],
+                     ["discussion", "--edit", "DC_PRIVATE", "comment", "--body", "On zebra-host."],
                      ["discussion", "comment", "DC_PUBLIC", "--delete", "--yes"]):
             with self.subTest(discussion_passed=args):
                 self.passed(self.run_gh(*args, env=env), args)

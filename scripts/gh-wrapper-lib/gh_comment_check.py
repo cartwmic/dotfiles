@@ -669,46 +669,66 @@ def _review_inline_texts(documents):
 
 
 def _parse_discussion_comment(args):
-    """(flags, positionals) if args is a `gh discussion comment` command (flags in any position), else None. Returns (None, None) when `discussion` and `comment` appear with unreadable flags."""
+    """(flags, positionals) if args is a `gh discussion comment` command (mirroring Cobra's stripFlags command lookup, then parsing all flags), else None. Returns (None, None) when `discussion comment` has unreadable flags."""
     if not args:
         return None
-    flags, positionals, i = [], [], 0
-
-    def bad_at(idx):
-        words = positionals + [w for w in args[idx:] if w and not w.startswith("-")]
-        return (None, None) if ("discussion" in words and "comment" in words[words.index("discussion") + 1:]) else None
-
-    while i < len(args):
+    # Cobra's stripFlags resolves the command path before knowing subcommand flags:
+    # --flag without '=' (except root --help/--version or discussion --help) and 2-char -x skip the next word.
+    i, found = 0, []
+    while i < len(args) and len(found) < 2:
         a = args[i]
         if a == "--":
-            positionals += args[i + 1:]
+            break
+        if a.startswith("--"):
+            name, eq, _ = a[2:].partition("=")
+            bools = ("help", "version") if not found else ("help",)
+            i += 1 if (eq or name in bools) else 2
+        elif a.startswith("-"):
+            i += 2 if len(a) == 2 else 1
+        elif a:
+            if (not found and a != "discussion") or (len(found) == 1 and a != "comment"):
+                return None
+            found.append(i)
+            i += 1
+        else:
+            i += 1
+    if len(found) < 2:
+        return None
+    rest = [a for k, a in enumerate(args) if k not in found]
+    flags, positionals, i = [], [], 0
+    while i < len(rest):
+        a = rest[i]
+        if a == "--":
+            positionals += rest[i + 1:]
             break
         if a.startswith("--"):
             name, eq, val = a[2:].partition("=")
             if name not in _DISCUSSION_FLAGS:
-                return bad_at(i + 1)
+                return None, None
             if _DISCUSSION_FLAGS[name] and not eq:
-                if i + 1 >= len(args):
-                    return bad_at(i + 1)
+                if i + 1 >= len(rest):
+                    return None, None
                 i += 1
-                flags.append((name, args[i]))
+                flags.append((name, rest[i]))
             else:
                 flags.append((name, val if eq else None))
         elif a.startswith("-") and len(a) > 1:
             j = 1
             while j < len(a):
+                if a[j] == "h":
+                    return [("help", None)], positionals      # pflag's unregistered -h returns ErrHelp at once, before later flags
                 if a[j] not in _DISCUSSION_SHORTS:
-                    return bad_at(i + 1)
+                    return None, None
                 name = _DISCUSSION_SHORTS[a[j]]
                 if _DISCUSSION_FLAGS[name]:
-                    rest = a[j + 1:]
-                    if rest:
-                        flags.append((name, rest[1:] if rest.startswith("=") else rest))
-                    elif i + 1 < len(args):
+                    tail = a[j + 1:]
+                    if tail:
+                        flags.append((name, tail[1:] if tail.startswith("=") else tail))
+                    elif i + 1 < len(rest):
                         i += 1
-                        flags.append((name, args[i]))
+                        flags.append((name, rest[i]))
                     else:
-                        return bad_at(i + 1)
+                        return None, None
                     break
                 if a[j + 1:j + 2] == "=":
                     flags.append((name, a[j + 2:]))
@@ -717,12 +737,8 @@ def _parse_discussion_comment(args):
                 j += 1
         else:
             positionals.append(a)
-            if positionals[0] != "discussion" or (len(positionals) >= 2 and positionals[1] != "comment"):
-                return None
         i += 1
-    if len(positionals) < 2 or positionals[:2] != ["discussion", "comment"]:
-        return None
-    return flags, positionals[2:]
+    return flags, positionals
 
 
 def _snapshot_file(path, state, call):

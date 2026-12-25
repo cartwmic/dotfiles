@@ -422,8 +422,13 @@ class PrivateWordHelpers(Units):
         self.assertEqual(K._parse_discussion_comment(["--body", "--help", "discussion", "comment", "12"]), ([("body", "--help")], ["12"]))
         self.assertEqual(K._parse_discussion_comment(["--help", "discussion", "comment", "12", "--help=false"]), ([("help", None), ("help", "false")], ["12"]))
         self.assertEqual(K._parse_discussion_comment(["-F", "d.md", "discussion", "comment", "12", "--help"]), ([("body-file", "d.md"), ("help", None)], ["12"]))
-        self.assertEqual(K._parse_discussion_comment(["--frobnicate", "discussion", "comment", "12"]), (None, None))
+        self.assertEqual(K._parse_discussion_comment(["-F", "d.md", "discussion", "comment", "12", "-h", "--web"]), ([("help", None)], ["12"]))
+        self.assertIsNone(K._parse_discussion_comment(["discussion", "-h", "comment", "12", "--web"]))
+        self.assertEqual(K._parse_discussion_comment(["discussion", "--edit", "DC_abc", "comment", "--body", "hi"]), ([("edit", None), ("body", "hi")], ["DC_abc"]))
+        self.assertEqual(K._parse_discussion_comment(["--edit", "DC_abc", "discussion", "comment", "--body", "hi"]), ([("edit", None), ("body", "hi")], ["DC_abc"]))
+        self.assertEqual(K._parse_discussion_comment(["--frobnicate", "x", "discussion", "comment", "12"]), (None, None))
         self.assertIsNone(K._parse_discussion_comment(["--frobnicate", "pr", "view", "12"]))
+        self.assertIsNone(K._parse_discussion_comment(["discussion", "view", "comment"]))
         for bad in ({"comments": K.UNKNOWN}, {"comments": [K.UNKNOWN]}, {"comments": [{"body": K.UNKNOWN}]}, {"threads": [{"body": []}]}):
             self.unreadable("unreadable-text", "review", K._review_inline_texts, [bad])
 
