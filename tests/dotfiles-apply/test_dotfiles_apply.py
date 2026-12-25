@@ -1394,8 +1394,9 @@ sys.exit(2)
 
     def test_broken_template_holds_wake_until_applied_and_root_commit_works(self):
         self.install_t3_send()
-        # Root commit (no parent) works cleanly.
-        self.assertEqual(self.apply("--contains", self.base).returncode, 0)
+        # Root commit (no parent) works cleanly once applied whole (running 20_always.sh too).
+        (self.home / ".a").unlink()
+        self.assertEqual(self.apply("--contains", self.base, "--whole-commit").returncode, 0)
         r = self.apply("--wake-when-installed", self.base, T3CODE_THREAD_ID="lead-root")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("is already installed here", r.stdout)
@@ -1476,12 +1477,21 @@ sys.exit(2)
         change = self.commit("edit always script")
         self.set_green(change)
         self.assertEqual(self.apply("--wake-when-installed", change, T3CODE_THREAD_ID="lead-s").returncode, 0)
-        # Path-only apply of .a does not run 20_always.sh -> still_pending includes ~/20_always.sh -> waiter holds!
-        self.assertEqual(self.apply("--contains", change, ".a", "--leave-pending", ".b").returncode, 0)
+        # Path-only apply of .a and .b installs all ordinary files without running 20_always.sh -> still_pending includes ~/20_always.sh -> waiter holds!
+        self.assertEqual(self.apply("--contains", change, ".a", ".b").returncode, 0)
         self.assertIn("~/20_always.sh", self.log()[-1]["still_pending"])
         self.assertEqual(self.t3_sends(), [])
-        # Whole-commit apply runs dotfiles-update (which runs 20_always.sh) -> wakes lead-s!
+        # A subsequent whole-commit apply at the SAME commit has nothing to apply (so dotfiles-update does NOT run 20_always.sh):
+        # still_pending MUST STILL keep ~/20_always.sh and MUST NOT wake lead-s!
         self.assertEqual(self.apply("--contains", change, "--whole-commit").returncode, 0)
+        self.assertEqual(self.log()[-1]["outcome"], "nothing-to-do")
+        self.assertIn("~/20_always.sh", self.log()[-1]["still_pending"])
+        self.assertEqual(self.t3_sends(), [])
+        # Once a real whole-commit apply actually runs dotfiles-update (and therefore 20_always.sh), lead-s wakes!
+        self.write("dot_b", "v3\n")
+        later = self.commit("later whole")
+        self.set_green(later)
+        self.assertEqual(self.apply("--contains", later, "--whole-commit").returncode, 0)
         self.assertEqual(self.log()[-1]["still_pending"], [])
         self.assertEqual([s["thread"] for s in self.t3_sends()], ["lead-s"])
 
@@ -1507,6 +1517,51 @@ sys.exit(2)
         self.assertEqual(self.apply("--deliver-wakes").returncode, 0)
         self.assertEqual(self.t3_sends(), [])
         self.assertEqual(len(self.waiters()), 1)
+
+    def test_mid_batch_rollback_prevents_waking_remaining_threads(self):
+        self.install_t3_send(mode="unreachable")
+        self.write("dot_a", "v2\n")
+        change = self.commit("v2")
+        self.set_green(change)
+        self.assertEqual(self.apply("--wake-when-installed", change, T3CODE_THREAD_ID="lead-1").returncode, 0)
+        self.assertEqual(self.apply("--wake-when-installed", change, T3CODE_THREAD_ID="lead-2").returncode, 0)
+        self.assertEqual(self.apply("--contains", change, ".a").returncode, 0)
+        # Stub t3: while waking lead-1, append a rollback apply row (commit = base) to log.jsonl.
+        # Because deliver_wakes re-checks is_installed per thread, lead-2 MUST NOT be woken!
+        sends_log = self.tmp / "t3-sends.jsonl"
+        apply_log = self.state / "log.jsonl"
+        self.install("t3", f"""#!{sys.executable}
+import json, sys
+thread = sys.argv[3]
+text = sys.stdin.read()
+with open({str(sends_log)!r}, "a", encoding="utf-8") as handle:
+    handle.write(json.dumps({{"thread": thread, "text": text}}) + "\\n")
+if thread == "lead-1":
+    with open({str(apply_log)!r}, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps({{"action": "apply", "commit": {self.base!r}, "dry_run": False, "exit": 0, "still_pending": [], "ts": "2026-12-25T01:00:00Z"}}) + "\\n")
+""")
+        self.assertEqual(self.apply("--deliver-wakes").returncode, 0)
+        self.assertEqual([s["thread"] for s in self.t3_sends()], ["lead-1"])
+        self.assertEqual([w["thread"] for w in self.waiters()], ["lead-2"])
+
+    def test_unreadable_t3_db_holds_retry_after_prior_attempt_to_avoid_duplicate_wake(self):
+        self.install_t3_send(mode="unreachable")
+        self.write("dot_a", "v2\n")
+        change = self.commit("v2")
+        self.set_green(change)
+        self.assertEqual(self.apply("--wake-when-installed", change, T3CODE_THREAD_ID="lead-u").returncode, 0)
+        # First delivery attempt fails (unreachable) and marks the waiter `attempted: True`.
+        self.assertEqual(self.apply("--contains", change, ".a").returncode, 0)
+        self.assertTrue(self.waiters()[0].get("attempted"))
+        # Simulate an unreadable/corrupt T3 SQLite database on retry: MUST NOT send a duplicate wake!
+        bad_db = self.tmp / "corrupt.sqlite"
+        bad_db.write_text("not a sqlite database")
+        self.install_t3_send(mode="ok")
+        self.assertEqual(self.apply("--deliver-wakes", ASK_OWNER_T3_DB=str(bad_db)).returncode, 0)
+        self.assertEqual(self.t3_sends(), [])
+        self.assertEqual(len(self.waiters()), 1)
+        self.assertEqual(self.wakes_log()[-1]["outcome"], "retry")
+        self.assertIn("unreadable", self.wakes_log()[-1]["reason"])
 
     def test_t3_message_record_prevents_duplicate_wake_and_mid_batch_progress_is_persisted(self):
         self.install_t3_send(mode="unreachable")

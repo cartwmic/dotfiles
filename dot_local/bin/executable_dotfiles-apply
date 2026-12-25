@@ -730,7 +730,8 @@ def complete_install_row(window_entries, changed_fn):
 def is_installed(commit, source, home, config):
     """(installed_commit, ts) once `commit` is installed on this machine, else None.
     A change is installed when at least one successful non-dry-run apply since the last rollback contains `commit`, and no path changed by `commit` has stayed
-    pending across all of them (monotonic intersection: a later edit to the same file does not un-install an earlier change)."""
+    pending across all of them (monotonic intersection: a later edit to the same file does not un-install an earlier change).
+    Walks log.jsonl newest-first and stops at the first non-containing row, so checking a waiter takes O(recent applies) git calls regardless of log length."""
     if git(source, "cat-file", "-e", commit + "^{commit}", check=False).returncode != 0:
         return None
     cache = {}
@@ -740,14 +741,14 @@ def is_installed(commit, source, home, config):
             cache[other] = git(source, "merge-base", "--is-ancestor", commit, other, check=False).returncode == 0
         return cache[other]
 
-    window = []
-    for row in apply_log_rows():
-        if contains(row["commit"]):
-            paths = row["still_pending"] if "still_pending" in row else (row.get("left") or [])
-            window.append((row, {normalize(path, home) for path in paths}))
-        else:
-            window = []   # a rollback (--kept-commit) clears earlier installs
-    done = complete_install_row(window, lambda paths: changed_by(commit, paths, source, config))
+    suffix = []
+    for row in reversed(apply_log_rows()):
+        if not contains(row["commit"]):
+            break   # everything older precedes a rollback or pre-merge apply
+        paths = row["still_pending"] if "still_pending" in row else (row.get("left") or [])
+        suffix.append((row, {normalize(path, home) for path in paths}))
+    suffix.reverse()
+    done = complete_install_row(suffix, lambda paths: changed_by(commit, paths, source, config))
     if not done:
         return None
     return done["commit"], done.get("finished_ts") or done.get("ts") or ""
@@ -766,11 +767,11 @@ def wake_marker(waiter):
     return "[dotfiles-wake-%s]" % wid if wid else "[dotfiles-wake-%s-%s]" % (waiter["commit"][:12], waiter.get("created_at") or "")
 
 
-def message_delivered(thread, marker):
-    """True when T3's read-only SQLite store already holds a user message in `thread` containing `marker`, else False."""
+def message_record(thread, marker):
+    """What T3's read-only SQLite store says about `marker` in `thread`: 'here', 'missing' (confirmed absent or no DB file on this host), or 'unreadable' (DB exists but could not be read)."""
     db = t3_db_path()
     if not db or not os.path.exists(db):
-        return False
+        return "missing"
     bare = thread[4:] if thread.startswith("mcp:") else thread
     try:
         conn = sqlite3.connect("file:%s?mode=ro" % db, uri=True, timeout=3.0)
@@ -780,11 +781,11 @@ def message_delivered(thread, marker):
                 "WHERE thread_id IN (?, ?) AND role = 'user' AND instr(json_extract(payload_json, '$.text'), ?) > 0 LIMIT 1",
                 (bare, "mcp:" + bare, marker),
             ).fetchone()
-            return row is not None
+            return "here" if row is not None else "missing"
         finally:
             conn.close()
     except sqlite3.Error:
-        return False
+        return "unreadable"
 
 
 def t3_send_wake(thread, text):
@@ -810,48 +811,64 @@ def waited_seconds(created_at):
 
 
 def deliver_wakes(source, home, config):
-    """Wake every registered thread whose awaited change is currently installed. Re-evaluates `is_installed` fresh every time (so rollbacks never send stale wakes),
-    checks T3's read-only message record by per-waiter marker before sending and after retryable failures, and saves `waiters.json` after each thread.
-    Returns (exit_code, error_reason_or_None)."""
+    """Wake every registered thread whose awaited change is currently installed. Checks `is_installed` per thread right before sending (so a concurrent rollback
+    finishing mid-batch prevents stale wakes), checks T3's read-only message record by per-waiter marker (holding back retries when the DB is unreadable after a
+    prior attempt so no duplicate turn is paid for), and persists `waiters.json` after each thread. Returns (exit_code, error_reason_or_None)."""
     errors = []
     try:
         with waiters_lock():
             waiters = read_waiters()
             if not waiters:
                 return 0, None
-            installed_now = {}
-            for idx, waiter in enumerate(waiters):
-                try:
-                    installed = is_installed(waiter["commit"], source, home, config)
-                except Exception as error:
-                    msg = "could not check waiter for %s: %s" % (waiter.get("asked") or waiter["commit"][:12], error)
-                    print("dotfiles-apply: " + msg)
-                    errors.append(msg)
-                    continue
-                if installed:
-                    installed_now[idx] = installed
-            if not installed_now:
-                return (1, "; ".join(errors)[:300]) if errors else (0, None)
-            by_thread = {}
-            for idx, installed in installed_now.items():
-                w = waiters[idx]
-                by_thread.setdefault(w["thread"], []).append((idx, w, installed))
+            threads = list(dict.fromkeys(w["thread"] for w in waiters))
             dropped = set()
-            for thread, items in by_thread.items():
+            for thread in threads:
+                thread_items = [(idx, w) for idx, w in enumerate(waiters) if w["thread"] == thread and idx not in dropped]
+                installed_items = []
+                for idx, w in thread_items:
+                    try:
+                        installed = is_installed(w["commit"], source, home, config)
+                    except Exception as error:
+                        msg = "could not check waiter for %s: %s" % (w.get("asked") or w["commit"][:12], error)
+                        print("dotfiles-apply: " + msg)
+                        errors.append(msg)
+                        continue
+                    if installed:
+                        installed_items.append((idx, w, installed))
+                if not installed_items:
+                    continue
                 to_send = []
-                for idx, w, installed in items:
+                state_changed = False
+                for idx, w, installed in installed_items:
                     marker = wake_marker(w)
-                    if message_delivered(thread, marker):
+                    rec = message_record(thread, marker)
+                    if rec == "here":
                         dropped.add(idx)
+                        state_changed = True
                         write_wake_record({
                             "ts": utc_now(), "action": "wake", "outcome": "sent", "exit": 0, "duration_ms": 0,
                             "thread": thread, "asked": w.get("asked"), "commit": w["commit"],
                             "installed_commit": installed[0], "waited_s": waited_seconds(w.get("created_at")),
                             "caller": caller(), "reason": "already in T3 message record",
                         })
+                    elif rec == "unreadable" and w.get("attempted"):
+                        write_wake_record({
+                            "ts": utc_now(), "action": "wake", "outcome": "retry", "exit": 1, "duration_ms": 0,
+                            "thread": thread, "asked": w.get("asked"), "commit": w["commit"],
+                            "installed_commit": installed[0], "waited_s": waited_seconds(w.get("created_at")),
+                            "caller": caller(), "reason": "T3 message record unreadable after prior send attempt",
+                        })
                     else:
                         to_send.append((idx, w, installed, marker))
                 if to_send:
+                    # Mark attempted on disk BEFORE calling t3_send_wake so an interrupted send cannot be re-sent blindly while the DB is unreadable.
+                    for _, w, _, _ in to_send:
+                        if not w.get("attempted"):
+                            w["attempted"] = True
+                            state_changed = True
+                    if state_changed:
+                        save_waiters([w for i, w in enumerate(waiters) if i not in dropped])
+                        state_changed = False
                     text = "\n".join(
                         "[dotfiles-apply] %s (%s) is installed here (commit %s at %s). %s"
                         % (w.get("asked") or w["commit"][:12], w["commit"][:12], installed[0][:12], installed[1], marker)
@@ -860,11 +877,12 @@ def deliver_wakes(source, home, config):
                     began = time.time()
                     outcome, reason = t3_send_wake(thread, text)
                     elapsed_ms = round((time.time() - began) * 1000)
-                    if outcome == "retry" and all(message_delivered(thread, marker) for _, _, _, marker in to_send):
+                    if outcome == "retry" and all(message_record(thread, marker) == "here" for _, _, _, marker in to_send):
                         outcome, reason = "sent", "confirmed in T3 message record after retryable send error"
                     if outcome != "retry":
                         for idx, _, _, _ in to_send:
                             dropped.add(idx)
+                        state_changed = True
                     for _, w, installed, _ in to_send:
                         write_wake_record({
                             "ts": utc_now(), "action": "wake", "outcome": outcome, "exit": 0 if outcome == "sent" else 1,
@@ -872,8 +890,8 @@ def deliver_wakes(source, home, config):
                             "installed_commit": installed[0], "waited_s": waited_seconds(w.get("created_at")),
                             "caller": caller(), "reason": reason,
                         })
-                # Persist immediately after each thread so a mid-batch kill never re-sends already-settled threads.
-                save_waiters([w for i, w in enumerate(waiters) if i not in dropped])
+                if state_changed:
+                    save_waiters([w for i, w in enumerate(waiters) if i not in dropped])
     except Exception as error:
         msg = "could not deliver install wakes: %s" % error
         print("dotfiles-apply: " + msg)
@@ -956,7 +974,7 @@ def apply(args, record, home, source, argv):
     if said:
         record["scripts"] = said
     if not applied:
-        unrun = [] if (record["whole"] and here == commit) else [s for s in always_scripts if s not in ran_scripts]
+        unrun = [s for s in always_scripts if s not in ran_scripts]
         record["still_pending"] = sorted({tilde(path, home) for path in [p for _, p in entries] + unrun})
         record["finished_ts"] = utc_now()
         record["outcome"] = "nothing-to-do"
