@@ -1360,6 +1360,18 @@ for (const [answer, model, effort] of [
   if (!logRows().filter((x) => x.outcome === 'model-chosen').at(-1).detail.startsWith(`${model}. `)) fail('the choice is logged with its reason');
 }
 same(roomiest([neon], 'not json', 0).seat.model, neon.model, 'an answer that is no JSON');
+// Logged burn-rate headroom overrides raw remainingPercent/hours and respects the 15% 5h floor.
+const leadRow = seatModels.lead;
+const loggedHeadroom = [
+  { driver: 'claudeAgent', kind: 'weekly', scope: '', state: 'low', left: 50, headroomPerHour: -1.5, mayUsePerHour: 1.0, sessionLeft: 80 },
+  { driver: 'antigravity', kind: 'weekly', scope: '', state: 'ok', left: 30, headroomPerHour: 0.74, mayUsePerHour: 1.39, sessionLeft: 50 },
+];
+same(roomiest([leadRow, neon], JSON.stringify(limits(50, 30)), Date.now(), loggedHeadroom).seat.model, neon.model, 'recent headroom beats raw remaining%');
+const loggedShortBlocked = [
+  { driver: 'claudeAgent', kind: 'weekly', scope: '', state: 'ok', left: 50, headroomPerHour: 0.2, mayUsePerHour: 1.0, sessionLeft: 80 },
+  { driver: 'antigravity', kind: 'weekly', scope: '', state: 'ok', left: 30, headroomPerHour: 0.9, mayUsePerHour: 1.39, sessionLeft: 7, sessionResetsAt: new Date(Date.now() + 3600_000).toISOString() },
+];
+same(roomiest([leadRow, neon], JSON.stringify(limits(50, 90, 7)), Date.now(), loggedShortBlocked).seat.model, leadRow.model, '5h session <15% blocks logged pick');
 
 // what the run cost stands in its log, and a cost nobody can tell stops nothing
 const cost = () => logRows().filter((x) => x.outcome === 'run-cost').at(-1).detail;

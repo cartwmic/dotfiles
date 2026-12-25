@@ -205,6 +205,29 @@ def validate(raw, policy):
         if name in seen:
             raise ValueError("reviewers[%d].name %s is used twice" % (i, name))
         seen.add(name)
+    if "lead_rotation" in raw:
+        rotation = raw.get("lead_rotation")
+        if not isinstance(rotation, list) or not rotation:
+            raise ValueError("lead_rotation must list at least one entry")
+        seen_rotation = set()
+        for i, r in enumerate(rotation):
+            _check_seat("lead_rotation[%d]" % i, r)
+            check_instance("lead_rotation[%d]" % i, r["instanceId"], None)
+            check_effort("lead_rotation[%d]" % i, r, policy)
+            check_model("lead_rotation[%d]" % i, r, policy)
+            name = r.get("name")
+            if not _text(name) or not re.fullmatch(r"[a-z0-9-]+", name):
+                raise ValueError("lead_rotation[%d].name must be lowercase letters, digits or dashes" % i)
+            if name in seen_rotation:
+                raise ValueError("lead_rotation[%d].name %s is used twice" % (i, name))
+            seen_rotation.add(name)
+            if "tags" in r:
+                tags = r["tags"]
+                if not isinstance(tags, list):
+                    raise ValueError("lead_rotation[%d].tags must be an array of tags" % i)
+                for tag in tags:
+                    if not _text(tag) or not re.fullmatch(r"[a-z0-9-]+", tag):
+                        raise ValueError("lead_rotation[%d].tags entry must be lowercase letters, digits or dashes" % i)
 
 
 def parse_unique(text):
@@ -232,19 +255,26 @@ def read_valid(path, policy):
 
 
 def resolve(raw, seat):
-    """The seat's entry, the reviewer's entry for reviewers.NAME, and a ValueError for a name that is not a seat."""
+    """The seat's entry, the reviewer's entry for reviewers.NAME, the lead_rotation entry for lead_rotation.NAME, and a ValueError for a name that is not a seat."""
     if seat.startswith("reviewers."):
         name = seat[len("reviewers."):]
         for r in raw["reviewers"]:
             if r["name"] == name:
                 return r
         raise ValueError("no reviewer named %s (reviewers: %s)" % (name, ", ".join(r["name"] for r in raw["reviewers"])))
+    if seat.startswith("lead_rotation."):
+        name = seat[len("lead_rotation."):]
+        rotation = raw.get("lead_rotation") or []
+        for r in rotation:
+            if r["name"] == name:
+                return r
+        raise ValueError("no lead_rotation entry named %s (lead_rotation: %s)" % (name, ", ".join(r["name"] for r in rotation) or "none"))
     if seat in OPTIONAL_SEATS:
         if seat in raw:
             return raw[seat]
         raise ValueError("optional seat %s is not set (set it with: seat-models set %s --instance claudeAgent --model <model> --effort <effort> --label '<label>')" % (seat, seat))
     if seat not in SEATS:
-        raise ValueError("no seat named %s (seats: %s, and reviewers.NAME)" % (seat, ", ".join(ALL_SEATS)))
+        raise ValueError("no seat named %s (seats: %s, reviewers.NAME, lead_rotation.NAME)" % (seat, ", ".join(ALL_SEATS)))
     return raw[seat]
 
 
@@ -450,22 +480,23 @@ def insert_top_level_key(cur_text, key, value):
 
 
 def spliced_seat(cur_text, raw, seat):
-    """cur_text with only the parts of the named seat that differ from raw replaced. A reviewer is one element of the reviewers array: the
+    """cur_text with only the parts of the named seat that differ from raw replaced. A reviewer or lead_rotation entry is one element of its array: the
     other elements keep their bytes. A newly added optional seat is inserted before the closing brace. Every other character of the file is kept as it is."""
     old = parse_unique(cur_text)
     spans = top_level_spans(cur_text)
-    if not seat.startswith("reviewers."):
-        if seat not in spans:
-            return insert_top_level_key(cur_text, seat, raw[seat])
-        start, end = spans[seat]
-        return cur_text[:start] + value_splice(cur_text, start, end, old[seat], raw[seat]) + cur_text[end:]
-    name = seat[len("reviewers."):]
-    index = next(i for i, r in enumerate(raw["reviewers"]) if r["name"] == name)
-    elements = array_element_spans(cur_text, spans["reviewers"][0])
-    if len(elements) != len(raw["reviewers"]):
-        raise ValueError("the reviewers array cannot be located in the file")
-    start, end = elements[index]
-    return cur_text[:start] + value_splice(cur_text, start, end, old["reviewers"][index], raw["reviewers"][index]) + cur_text[end:]
+    for array_key in ("reviewers", "lead_rotation"):
+        if seat.startswith(array_key + "."):
+            name = seat[len(array_key) + 1:]
+            index = next(i for i, r in enumerate(raw[array_key]) if r["name"] == name)
+            elements = array_element_spans(cur_text, spans[array_key][0])
+            if len(elements) != len(raw[array_key]):
+                raise ValueError("the %s array cannot be located in the file" % array_key)
+            start, end = elements[index]
+            return cur_text[:start] + value_splice(cur_text, start, end, old[array_key][index], raw[array_key][index]) + cur_text[end:]
+    if seat not in spans:
+        return insert_top_level_key(cur_text, seat, raw[seat])
+    start, end = spans[seat]
+    return cur_text[:start] + value_splice(cur_text, start, end, old[seat], raw[seat]) + cur_text[end:]
 
 
 def replace_table(path, after, mode):
@@ -479,7 +510,9 @@ def replace_table(path, after, mode):
 def cmd_show(path, args, rec, policy):
     raw = read_valid(path, policy)
     rows = [("seat", "model", "effort", "instance", "harness")]
-    seats = [(s, raw[s]) for s in SEATS] + [(s, raw[s]) for s in OPTIONAL_SEATS if s in raw] + [("reviewers." + r["name"], r) for r in raw["reviewers"]]
+    seats = ([(s, raw[s]) for s in SEATS] + [(s, raw[s]) for s in OPTIONAL_SEATS if s in raw]
+             + [("reviewers." + r["name"], r) for r in raw["reviewers"]]
+             + [("lead_rotation." + r["name"], r) for r in raw.get("lead_rotation") or []])
     for name, e in seats:
         rows.append((name, e["model"], effort_of(e), e["instanceId"], harness_of(e)))
     widths = [max(len(r[i]) for r in rows) for i in range(5)]

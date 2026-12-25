@@ -21,6 +21,9 @@ export interface SeatModel {
 export interface Reviewer extends SeatModel {
   name: string;
 }
+export interface LeadRotationEntry extends Reviewer {
+  tags?: string[];
+}
 export interface SeatModels {
   version: number;
   main: SeatModel;
@@ -31,6 +34,7 @@ export interface SeatModels {
   computer: SeatModel;
   words_reader?: SeatModel;
   reviewers: Reviewer[];
+  lead_rotation?: LeadRotationEntry[];
 }
 
 const SEATS = [
@@ -107,6 +111,25 @@ export function loadSeatModels(): SeatModels {
       if (seen.has(r.name)) throw new Error(`reviewers[${i}].name ${r.name} is used twice`);
       seen.add(r.name);
     });
+    if (raw.lead_rotation !== undefined) {
+      if (!Array.isArray(raw.lead_rotation) || raw.lead_rotation.length === 0) throw new Error("lead_rotation must list at least one entry");
+      const seenRotation = new Set<string>();
+      raw.lead_rotation.forEach((r: any, i: number) => {
+        checkSeat(`lead_rotation[${i}]`, r);
+        checkInstance(`lead_rotation[${i}]`, r.instanceId, null);
+        checkEffort(policy, `lead_rotation[${i}]`, r);
+        checkModel(policy, `lead_rotation[${i}]`, r);
+        if (!text(r.name) || !/^[a-z0-9-]+$/.test(r.name)) throw new Error(`lead_rotation[${i}].name must be lowercase letters, digits or dashes`);
+        if (seenRotation.has(r.name)) throw new Error(`lead_rotation[${i}].name ${r.name} is used twice`);
+        seenRotation.add(r.name);
+        if (r.tags !== undefined) {
+          if (!Array.isArray(r.tags)) throw new Error(`lead_rotation[${i}].tags must be an array of tags`);
+          for (const tag of r.tags) {
+            if (!text(tag) || !/^[a-z0-9-]+$/.test(tag)) throw new Error(`lead_rotation[${i}].tags entry must be lowercase letters, digits or dashes`);
+          }
+        }
+      });
+    }
   } catch (err) {
     throw fail(String((err as Error).message));
   }

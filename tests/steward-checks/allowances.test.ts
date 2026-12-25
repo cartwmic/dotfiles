@@ -25,11 +25,15 @@ const texts = (r: ReturnType<typeof run>): string[] => r.notices.map((n) => n.te
 const marksOf = (r: ReturnType<typeof run>): Marks => ({ ...r.marks, ...Object.fromEntries(r.notices.map((n) => [n.key, n.mark])) });
 
 describe("when a message is due", () => {
-  it("runs out before its reset at the pace of the last day", () => {
-    const reading = t3(account("claudeAgent", [{ used: 60 }]));
+  it("runs out before its reset at the recent pace (~2 hours) and exposes driver, key, basisHours and 5h session window", () => {
+    const reading = t3(account("claudeAgent", [{ kind: "session", label: "Session", used: 22, resetsAt: at(3) }, { used: 60 }]));
     const r = run(reading, { history: earlier(reading, 24, 36, 1) }); // 1 point an hour, 40 left, 72 hours to go
-    assert.deepEqual(texts(r), ["At the pace of the last day, Claude's weekly allowance runs out on Friday 25 December at 04:00, before it resets on Saturday 26 December at 12:00. It has 40% left; uses 1.0 points an hour, may use 0.6."]);
-    assert.deepEqual(r.allowances, [{ name: "Claude weekly allowance", state: "low", left: 40, perDay: 24, perHour: 1, mayUsePerHour: 0.56, headroomPerHour: -0.44, runsOutAt: at(40), resetsAt: RESET, ageMinutes: 0, source: "t3" }]);
+    assert.deepEqual(texts(r), ["At the pace of the last 2 hours, Claude's weekly allowance runs out on Friday 25 December at 04:00, before it resets on Saturday 26 December at 12:00. It has 40% left; uses 1.0 points an hour, may use 0.6."]);
+    assert.deepEqual(r.allowances, [{
+      name: "Claude weekly allowance", key: reading!.allowances[0]!.key, driver: "claudeAgent", kind: "weekly", scope: "",
+      state: "low", left: 40, perDay: 24, perHour: 1, mayUsePerHour: 0.56, headroomPerHour: -0.44, basisHours: 2,
+      sessionLeft: 78, sessionResetsAt: at(3), runsOutAt: at(40), resetsAt: RESET, ageMinutes: 0, source: "t3",
+    }]);
   });
 
   it("lasts until its reset: nothing", () => {
@@ -37,15 +41,53 @@ describe("when a message is due", () => {
     assert.deepEqual(texts(run(reading, { history: earlier(reading, 24, 48, 0.5) })), []); // 40 left at 0.5 an hour is 80 hours
   });
 
-  it("has too few readings for a pace: 1 hour gives none, 2 hours do", () => {
+  it("has too few readings for a pace: under 1 hour gives none, 1 hour and 2 hours do", () => {
     const reading = t3(account("claudeAgent", [{ used: 60 }]));
-    assert.equal(run(reading, { history: earlier(reading, 1, 59, 1) }).allowances[0]!.perDay, null);
+    assert.equal(run(reading, { history: [{ at: at(-0.8), account: reading!.allowances[0]!.key, usedPercent: 59, resetsAt: RESET }] }).allowances[0]!.perDay, null);
+    const one = run(reading, { history: earlier(reading, 1, 59, 1) });
+    assert.equal(one.allowances[0]!.perHour, 1);
+    assert.equal(one.allowances[0]!.basisHours, 1);
+    assert.deepEqual(texts(one), ["At the pace of the last hour, Claude's weekly allowance runs out on Friday 25 December at 04:00, before it resets on Saturday 26 December at 12:00. It has 40% left; uses 1.0 points an hour, may use 0.6."]);
     const two = run(reading, { history: earlier(reading, 2, 58, 1) });
     assert.equal(two.allowances[0]!.perDay, 24);
     assert.equal(two.allowances[0]!.perHour, 1);
     assert.equal(two.allowances[0]!.mayUsePerHour, 0.56);
     assert.equal(two.allowances[0]!.headroomPerHour, -0.44);
+    assert.equal(two.allowances[0]!.basisHours, 2);
     assert.deepEqual(texts(two), ["At the pace of the last 2 hours, Claude's weekly allowance runs out on Friday 25 December at 04:00, before it resets on Saturday 26 December at 12:00. It has 40% left; uses 1.0 points an hour, may use 0.6."]);
+  });
+
+  it("tracks current concurrency after a slowdown or shift (Dec 25 replay: 05:20Z -> 06:58Z) instead of lagging behind a 24h average", () => {
+    const reading = t3(
+      account("claudeAgent", [{ used: 84, resetsAt: at(19) }]), // 16 left / 19h = 0.84/h
+      account("antigravity", [{ kind: "session", label: "Session", used: 93, resetsAt: at(1) }, { used: 45.6, resetsAt: at(39) }]), // 54.4 left / 39h = 1.39/h
+      account("codex", [{ used: 87, resetsAt: at(39) }]), // 13 left / 39h = 0.33/h
+    );
+    const [claude, agy, codex] = reading!.allowances;
+    const history: HistoryLine[] = [
+      // Earlier heavy Google & Claude burn, quiet Codex (5h ago)
+      { at: at(-5), account: claude!.key, usedPercent: 70, resetsAt: claude!.resetsAt },
+      { at: at(-5), account: agy!.key, usedPercent: 14, resetsAt: agy!.resetsAt },
+      { at: at(-5), account: codex!.key, usedPercent: 79, resetsAt: codex!.resetsAt },
+      // Concurrency shift 1.6h ago: Google & Claude paused, Codex ramped up
+      { at: at(-1.6), account: claude!.key, usedPercent: 83, resetsAt: claude!.resetsAt },
+      { at: at(-1.6), account: agy!.key, usedPercent: 44.6, resetsAt: agy!.resetsAt },
+      { at: at(-1.6), account: codex!.key, usedPercent: 80, resetsAt: codex!.resetsAt },
+    ];
+    const r = run(reading, { history });
+    const byDriver = Object.fromEntries(r.allowances.map((a) => [a.driver, a]));
+    // Google slowed down -> positive headroom, NO stale pace warning.
+    assert.equal(byDriver.antigravity!.state, "ok");
+    assert.ok(byDriver.antigravity!.headroomPerHour! > 0.7);
+    assert.equal(byDriver.antigravity!.sessionLeft, 7);
+    // Claude slowed down -> positive headroom, ok.
+    assert.equal(byDriver.claudeAgent!.state, "ok");
+    assert.ok(byDriver.claudeAgent!.headroomPerHour! > 0.2);
+    // Codex ramped up -> negative headroom, low warning.
+    assert.equal(byDriver.codex!.state, "low");
+    assert.ok(byDriver.codex!.headroomPerHour! < -3.5);
+    assert.equal(r.notices.length, 1);
+    assert.equal(r.notices[0]!.name, "Codex weekly allowance");
   });
 
   it("fast burn two hours after a reset warns with hourly rate and allowed rate; a quiet night or sub-1-point dips raise nothing", () => {
@@ -61,23 +103,23 @@ describe("when a message is due", () => {
     assert.equal(warned.allowances[0]!.headroomPerHour, -6.6);
     assert.match(texts(warned)[0]!, /^At the pace of the last 2 hours, Antigravity's weekly allowance runs out .* It has 80% left; uses 8\.5 points an hour, may use 1\.9\.$/);
 
-    // Quiet night with sub-1-point dips: pace is computed across the dips, headroom is positive, no warning.
+    // Quiet night with sub-1-point dips: pace is computed across the dip, headroom is positive, no warning.
     const quiet = t3(account("antigravity", [{ used: 2.0, resetsAt: at(42) }]));
     const quietHistory: HistoryLine[] = [
       { at: at(-6), account: quiet!.allowances[0]!.key, usedPercent: 42, resetsAt: at(42) }, // before early reset
       { at: at(-5), account: quiet!.allowances[0]!.key, usedPercent: 0.4, resetsAt: at(42) },
-      { at: at(-3), account: quiet!.allowances[0]!.key, usedPercent: 1.5, resetsAt: at(42) },
-      { at: at(-2), account: quiet!.allowances[0]!.key, usedPercent: 1.1, resetsAt: at(42) }, // 0.4-point dip: jitter, not a reset
+      { at: at(-2), account: quiet!.allowances[0]!.key, usedPercent: 1.5, resetsAt: at(42) },
+      { at: at(-1), account: quiet!.allowances[0]!.key, usedPercent: 1.1, resetsAt: at(42) }, // 0.4-point dip: jitter, not a reset
     ];
     const ok = run(quiet, { history: quietHistory });
     assert.deepEqual(texts(ok), []);
-    assert.equal(ok.allowances[0]!.perHour, 0.32);
+    assert.equal(ok.allowances[0]!.perHour, 0.25);
     assert.equal(ok.allowances[0]!.mayUsePerHour, 2.33);
-    assert.equal(ok.allowances[0]!.headroomPerHour, 2.01);
+    assert.equal(ok.allowances[0]!.headroomPerHour, 2.08);
 
     // Close rates that would match at 1 decimal show 2 decimals so the cut stays clear.
     const close = t3(account("codex", [{ used: 73, resetsAt: at(45) }])); // 27 / 45 = 0.60/h
-    const closeWarn = run(close, { history: [{ at: at(-24), account: close!.allowances[0]!.key, usedPercent: 57.88, resetsAt: at(45) }] }); // 0.63/h
+    const closeWarn = run(close, { history: [{ at: at(-2), account: close!.allowances[0]!.key, usedPercent: 71.74, resetsAt: at(45) }] }); // 0.63/h
     assert.match(texts(closeWarn)[0]!, /uses 0\.63 points an hour, may use 0\.60\.$/);
   });
 
@@ -90,7 +132,7 @@ describe("when a message is due", () => {
 
   it("below 10% but slow enough: the message says that it lasts", () => {
     const reading = t3(account("codex", [{ used: 92 }]));
-    assert.deepEqual(texts(run(reading, { history: earlier(reading, 24, 91, 0) })), ["Codex's weekly allowance has 8% left and resets on Saturday 26 December at 12:00. At the pace of the last day it lasts until then."]);
+    assert.deepEqual(texts(run(reading, { history: earlier(reading, 24, 91.9, 0) })), ["Codex's weekly allowance has 8% left and resets on Saturday 26 December at 12:00. At the pace of the last 2 hours it lasts until then."]);
   });
 
   it("is used up", () => {
@@ -141,7 +183,7 @@ describe("one message until the reset", () => {
     // Later drops below 10% with more than a day to go: the below-10% warning still comes once.
     const below10 = run(t3(account("claudeAgent", [{ used: 92, resetsAt: at(58) }])), {
       marks: { [key]: { ...pace.notices[0]!.mark, resetsAt: at(58) } },
-      history: [{ at: at(-24), account: key, usedPercent: 90, resetsAt: at(58) }],
+      history: [{ at: at(-2), account: key, usedPercent: 91.8, resetsAt: at(58) }],
     });
     assert.equal(below10.notices.length, 1);
     assert.equal(below10.notices[0]!.mark.stage, "below-10");
@@ -193,13 +235,13 @@ describe("one message until the reset", () => {
     assert.deepEqual(texts(run(reading(91.5), { marks: marksOf(first) })), []);
   });
 
-  it("no pace across an early reset: under two hours gives none, two hours after gives the new pace", () => {
+  it("no pace across an early reset: under an hour gives none, 1 to 2 hours after gives the new pace", () => {
     const now = reading(20);
-    const before = earlier(now, 24, 50, 1).slice(0, 20); // up to 69% four hours ago, then a free reset
-    const oneHourAfter = [{ at: at(-1), account: now!.allowances[0]!.key, usedPercent: 18, resetsAt: RESET }];
-    assert.equal(run(now, { history: [...before, ...oneHourAfter] }).allowances[0]!.perDay, null);
-    const threeHoursAfter = [3, 2, 1].map((h) => ({ at: at(-h), account: now!.allowances[0]!.key, usedPercent: 20 - h, resetsAt: RESET }));
-    assert.equal(run(now, { history: [...before, ...threeHoursAfter] }).allowances[0]!.perDay, 24);
+    const before = earlier(now, 6, 50, 1).slice(0, 4); // up to 53% three hours ago, then a free reset
+    const halfHourAfter = [{ at: at(-0.5), account: now!.allowances[0]!.key, usedPercent: 18, resetsAt: RESET }];
+    assert.equal(run(now, { history: [...before, ...halfHourAfter] }).allowances[0]!.perDay, null);
+    const twoHoursAfter = [2, 1].map((h) => ({ at: at(-h), account: now!.allowances[0]!.key, usedPercent: 20 - h, resetsAt: RESET }));
+    assert.equal(run(now, { history: [...before, ...twoHoursAfter] }).allowances[0]!.perDay, 24);
   });
 
   it("a missing reading keeps the mark until its reset has passed, retries pending roles, and drops stale forecasts when back within budget", () => {
@@ -289,7 +331,7 @@ describe("which reading is used", () => {
     const hub = fromHub([{ name: "claudeAgent@example.test", provider: "claude", failure: null, windows: [{ label: "Session", usedPercent: 99, resetsAt: at(2) }, { label: "Weekly", usedPercent: 60, resetsAt: RESET }, { label: "Weekly · Fable", usedPercent: 2, resetsAt: RESET }] }], NOW);
     assert.deepEqual(hub.map((a) => a.key), old!.allowances.map((a) => a.key));
     const r = run(old, { hub, history: earlier(old, 24, 36, 1) });
-    assert.deepEqual(r.allowances.map((a) => [a.name, a.state, a.source, a.perDay]), [["Claude weekly allowance", "low", "hub", 24], ["Claude weekly Fable allowance", "ok", "hub", null]]);
+    assert.deepEqual(r.allowances.map((a) => [a.name, a.state, a.source, a.perDay, a.sessionLeft]), [["Claude weekly allowance", "low", "hub", 24, 1], ["Claude weekly Fable allowance", "ok", "hub", null, undefined]]);
   });
 
   it("anything that is not T3's reply is no reading", () => {

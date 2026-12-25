@@ -17,7 +17,7 @@ import { isOff as casesAreOff } from "../../.local/share/agent-harness/workflow_
 import { LOG_PATH, DAY_MS, DAILY_SLACK_MS, appendWorkflowLog, checkPath, runCommandResult, stewardCheckPath, runStewardCheck, lastLineOf, readLines, rowTime } from "../../.local/share/agent-harness/workflow_clients/scheduled-runtime.ts";
 import { computersBrief, computersReport, helperBrief, linkedComputers, readingOf, readWithGitHub } from "../../.local/share/agent-harness/workflow_clients/look-back.ts";
 import type { HelperResult, LinkedComputer, Reading } from "../../.local/share/agent-harness/workflow_clients/look-back.ts";
-import { deliverNotice } from "../../.local/share/agent-harness/workflow_clients/watchdog-scan.ts";
+import { deliverNotice, readJsonlRows } from "../../.local/share/agent-harness/workflow_clients/watchdog-scan.ts";
 export { scheduleApproval };
 
 const { workflow, step, agent, daily, every } = T3;
@@ -532,28 +532,86 @@ function onHigh(row: SeatModel): SeatModel {
 }
 
 interface LimitWindow { kind?: string; label?: string; remainingPercent?: number; resetsAt?: string }
+interface LoggedAllowance {
+  driver?: string;
+  kind?: string;
+  scope?: string;
+  state?: string;
+  left?: number;
+  mayUsePerHour?: number | null;
+  headroomPerHour?: number | null;
+  sessionLeft?: number | null;
+  sessionResetsAt?: string | null;
+}
 const SHORT_WINDOW_FLOOR = 15; // percent of the few-hours window: with less left, a run could stop half way
+const ALLOWANCE_FRESH_MS = 2 * 3_600_000;
+const ALLOWANCE_LOG_TAIL_BYTES = 2 * 1024 * 1024;
+// Newest non-test `action: "allowances"` row in workflows.jsonl within 2h, or undefined when absent or stale.
+function latestAllowancesRow(now: number): LoggedAllowance[] | undefined {
+  if (!fs.existsSync(LOG_PATH)) return undefined;
+  const rows = readJsonlRows(LOG_PATH, ALLOWANCE_LOG_TAIL_BYTES);
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const r = rows[i];
+    if (r.action !== "allowances" || r.test || !Array.isArray(r.allowances)) continue;
+    const at = Date.parse(typeof r.utc === "string" ? r.utc : "");
+    return Number.isFinite(at) && now - at <= ALLOWANCE_FRESH_MS ? (r.allowances as LoggedAllowance[]) : undefined;
+  }
+  return undefined;
+}
 // What `t3 usage limits` says of one app's own models: percent of the week left for each hour until its reset. undefined: no reading, or its short window is nearly used up.
 function weekRoom(answer: { accounts?: { driver?: string; limits?: { windows?: LimitWindow[] } }[] }, driver: string, now: number): number | undefined {
-  const windows = answer.accounts?.find((a) => a.driver === driver)?.limits?.windows ?? [];
-  // A window with another label is for one model or for another maker's models.
-  const week = windows.find((w) => w.kind === "weekly" && w.label === "Weekly");
-  const short = windows.find((w) => w.kind === "session" && w.label === "Session");
-  const hours = (Date.parse(week?.resetsAt ?? "") - now) / 3_600_000;
-  if (typeof week?.remainingPercent !== "number" || !(hours > 0) || (short?.remainingPercent ?? 100) < SHORT_WINDOW_FLOOR) return undefined;
-  return week.remainingPercent / Math.max(hours, 1);
-}
-// The one of these seats with the most room, and the reason in words. The first one when no app has a reading.
-export function roomiest(seats: SeatModel[], limitsJson: string, now: number): { seat: SeatModel; why: string } {
-  let answer = {};
-  try {
-    answer = JSON.parse(limitsJson) ?? {};
-  } catch {
-    // no reading
+  const accounts = (answer.accounts ?? []).filter((a) => a.driver === driver);
+  let best: number | undefined;
+  for (const account of accounts) {
+    const windows = account.limits?.windows ?? [];
+    // A window with another label is for one model or for another maker's models.
+    const week = windows.find((w) => w.kind === "weekly" && w.label === "Weekly");
+    const short = windows.find((w) => w.kind === "session" && w.label === "Session");
+    const hours = (Date.parse(week?.resetsAt ?? "") - now) / 3_600_000;
+    if (typeof week?.remainingPercent !== "number" || !(hours > 0) || (short?.remainingPercent ?? 100) < SHORT_WINDOW_FLOOR) continue;
+    const room = week.remainingPercent / Math.max(hours, 1);
+    if (best === undefined || room > best) best = room;
   }
-  const rooms = seats.map((seat) => ({ seat, room: weekRoom(answer, seat.instanceId, now) }));
-  const best = rooms.reduce((a, b) => ((b.room ?? -1) > (a.room ?? -1) ? b : a));
-  return { seat: best.seat, why: rooms.map(({ seat, room }) => `${seat.model}: ${room === undefined ? "no reading, or nearly used up" : `${room.toFixed(2)}% of the week left for each hour until the reset`}`).join("; ") };
+  return best;
+}
+// Recent burn-rate headroom from the latest hourly allowance scan (mayUsePerHour - perHour, or cold-start mayUsePerHour).
+function loggedRoom(allowances: readonly LoggedAllowance[] | undefined, driver: string, now: number): { room: number; unit: string } | undefined {
+  if (!allowances?.length) return undefined;
+  let best: { room: number; unit: string } | undefined;
+  for (const a of allowances) {
+    if (!a || a.driver !== driver || a.kind !== "weekly" || (a.scope ?? "") !== "") continue;
+    if (a.state === "not known" || typeof a.left !== "number" || a.left <= 0) continue;
+    const sessionReset = typeof a.sessionResetsAt === "string" && Date.parse(a.sessionResetsAt) <= now;
+    if (!sessionReset && typeof a.sessionLeft === "number" && a.sessionLeft < SHORT_WINDOW_FLOOR) continue;
+    const score = typeof a.headroomPerHour === "number" ? a.headroomPerHour : typeof a.mayUsePerHour === "number" ? a.mayUsePerHour : undefined;
+    if (score === undefined) continue;
+    const unit = typeof a.headroomPerHour === "number" ? "pts/h headroom (recent pace)" : "pts/h allowed (cold-start)";
+    if (!best || score > best.room) best = { room: score, unit };
+  }
+  return best;
+}
+// The one of these seats with the most room, and the reason in words. Prefers fresh logged burn-rate headroom when available (never mixing headroom with raw remaining%/hours), else falls back to raw `t3 usage limits`. The first one when no app has a reading.
+export function roomiest(seats: SeatModel[], limitsJson: string, now: number, loggedAllowances?: readonly LoggedAllowance[]): { seat: SeatModel; why: string } {
+  const drivers = new Set(seats.map((s) => s.instanceId));
+  const useLogged = Boolean(loggedAllowances?.some((a) => a && typeof a.driver === "string" && drivers.has(a.driver) && a.kind === "weekly" && (a.scope ?? "") === "" && a.state !== "not known"));
+  let answer = {};
+  if (!useLogged) {
+    try {
+      answer = JSON.parse(limitsJson) ?? {};
+    } catch {
+      // no reading
+    }
+  }
+  const scored = seats.map((seat) => {
+    if (useLogged) {
+      const logged = loggedRoom(loggedAllowances, seat.instanceId, now);
+      return { seat, room: logged?.room, text: logged ? `${logged.room >= 0 ? "+" : ""}${logged.room.toFixed(2)} ${logged.unit}` : "no reading, or nearly used up" };
+    }
+    const raw = weekRoom(answer, seat.instanceId, now);
+    return { seat, room: raw, text: raw === undefined ? "no reading, or nearly used up" : `${raw.toFixed(2)}% of the week left for each hour until the reset` };
+  });
+  const best = scored.reduce((a, b) => (b.room !== undefined && (a.room === undefined || b.room > a.room) ? b : a));
+  return { seat: best.seat, why: scored.map(({ seat, text }) => `${seat.model}: ${text}`).join("; ") };
 }
 
 const STEWARDS: StewardSpec[] = [
@@ -976,8 +1034,9 @@ for (const spec of STEWARDS) {
             let seatEntry = seat === "lead" ? onHigh(models.lead) : models.scout;
             const neon = models.reviewers.find((row) => row.name === "neon");
             if (spec.sharesAllowance && neon) {
+              const nowMs = Date.now();
               const limits = yield* Effect.promise(() => runCommandResult(t3Bin(), ["usage", "limits"], { timeout: 60_000, maxBuffer: Infinity, env: { ...process.env, PATH: checkPath() } }));
-              const pick = roomiest([seatEntry, onHigh(neon)], limits.code === 0 ? limits.stdout : "", Date.now());
+              const pick = roomiest([seatEntry, onHigh(neon)], limits.code === 0 ? limits.stdout : "", nowMs, latestAllowancesRow(nowMs));
               seatEntry = pick.seat;
               appendWorkflowLog(spec.name, "model-chosen", `${seatEntry.model}. ${pick.why}`, runExtra);
             }

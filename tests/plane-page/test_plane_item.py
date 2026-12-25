@@ -66,6 +66,8 @@ class FakePlane(BaseHTTPRequestHandler):
             return self.reply(200, {"results": [{"id": PROJECT, "identifier": "WORK", "name": "Work stream"}, {"id": "other", "identifier": "OTH", "name": "Other"}]})
         if parsed.path == BASE + PROJECT + "/states/":
             return self.reply(200, {"results": STATES})
+        if parsed.path == BASE + PROJECT + "/labels/":
+            return self.reply(200, {"results": state.get("labels", [])})
         if parsed.path == BASE + PROJECT + "/issues/" and method == "GET":
             query = urllib.parse.parse_qs(parsed.query)
             everyone, size = state["items"], state["page_size"]
@@ -123,7 +125,8 @@ class FakePlane(BaseHTTPRequestHandler):
 class PlaneItemTests(unittest.TestCase):
     def setUp(self):
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), FakePlane)
-        self.server.state = {"requests": [], "patches": [], "items": items(5), "page_size": 2, "comments": {}}
+        self.server.state = {"requests": [], "patches": [], "items": items(5), "page_size": 2, "comments": {},
+                             "labels": [{"id": "lb-hard", "name": "hard-build"}, {"id": "lb-ops", "name": "ops"}]}
         threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
         self.addCleanup(self.server.shutdown)
         self.addCleanup(self.server.server_close)
@@ -514,6 +517,38 @@ class PlaneItemTests(unittest.TestCase):
         self.state["requests"].clear()
         self.assertEqual(self.run_script("transition", "WORK-1", "--state", "Done", *HAS).returncode, 0)
         self.assertEqual(len([path for _, path in self.state["requests"] if path.endswith("/states/")]), 1, "the states are read once")
+
+    def test_list_returns_items_with_labels_dates_priority_state_filter_and_never_logs_titles(self):
+        self.state["items"][0].update(priority="urgent", target_date="2026-12-27", labels=["lb-hard"], created_at="2026-12-24T01:00:00Z", updated_at="2026-12-25T02:00:00Z")
+        self.state["items"][1].update(state="s-prog", start_date="2026-12-30", labels=["lb-ops"])
+        self.state["items"][4].update(state="s-todo", priority="medium", created_at="2026-12-23T01:00:00Z")
+        all_r = self.run_script("list", "work", "--json")
+        self.assertEqual(all_r.returncode, 0, all_r.stderr)
+        rows = json.loads(all_r.stdout)
+        self.assertEqual([r["key"] for r in rows], ["WORK-1", "WORK-2", "WORK-3", "WORK-4", "WORK-5"])
+        self.assertEqual(rows[0], {
+            "key": "WORK-1", "title": "secret item title 1", "state": "Todo", "group": "unstarted",
+            "priority": "urgent", "target_date": "2026-12-27", "start_date": None, "labels": ["hard-build"],
+            "created_at": "2026-12-24T01:00:00Z", "updated_at": "2026-12-25T02:00:00Z",
+        })
+        self.assertEqual((rows[1]["state"], rows[1]["start_date"], rows[1]["labels"]), ("In Progress", "2026-12-30", ["ops"]))
+        # Case-insensitive --state filter returns only matching items across pages.
+        todo_r = self.run_script("list", "WORK", "--state", "todo", "--json")
+        self.assertEqual(todo_r.returncode, 0, todo_r.stderr)
+        self.assertEqual([r["key"] for r in json.loads(todo_r.stdout)], ["WORK-1", "WORK-3", "WORK-4", "WORK-5"])
+        # Plain text output without --json.
+        plain = self.run_script("list", "WORK", "--state", "In Progress")
+        self.assertEqual((plain.returncode, plain.stdout.strip()), (0, "WORK-2 [In Progress] secret item title 2"))
+        # Unknown state and bad project fail closed.
+        self.assertEqual(self.run_script("list", "WORK", "--state", "Nope", "--json").returncode, 1)
+        self.assertEqual(self.run_script("list", "NOPE", "--json").returncode, 1)
+        self.assertEqual(self.run_script("list", "WORK-1", "--json").returncode, 2)
+        self.assertEqual(self.run_script("list", "WORK", "--state", " ", "--json").returncode, 2)
+        # Log records command and outcome without titles.
+        listed_rows = [r for r in self.rows() if r["command"] == "list" and r["outcome"] == "listed"]
+        self.assertEqual(len(listed_rows), 3)
+        self.assertEqual((listed_rows[1]["item"], listed_rows[1]["state"]), ("WORK", "todo"))
+        self.assertNotIn("secret item title", self.log.read_text())
 
     def test_the_record_survives_the_terminal_per_log_probe(self):
         env = {k: v for k, v in self.env().items() if k != "PLANE_ITEM_LOG"}

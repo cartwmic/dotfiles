@@ -64,16 +64,16 @@ for (; hour <= 41; hour += 1) {   // 40% used at the start and 1.5 points an hou
   for (const t of coord) coordMessages.push([hour, t]);
 }
 const expected = [
-  [2, "At the pace of the last 2 hours, Claude's weekly allowance runs out on Tuesday 22 December at 04:00, before it resets on Wednesday 23 December at 00:00. It has 57% left; uses 1.5 points an hour, may use 1.0."],
-  [34, "At the pace of the last day, Claude's weekly allowance runs out on Tuesday 22 December at 04:00, before it resets on Wednesday 23 December at 00:00. It has 9% left; uses 1.5 points an hour, may use 0.3."],
+  [1, "At the pace of the last hour, Claude's weekly allowance runs out on Tuesday 22 December at 04:00, before it resets on Wednesday 23 December at 00:00. It has 59% left; uses 1.5 points an hour, may use 1.0."],
+  [34, "At the pace of the last 2 hours, Claude's weekly allowance runs out on Tuesday 22 December at 04:00, before it resets on Wednesday 23 December at 00:00. It has 9% left; uses 1.5 points an hour, may use 0.3."],
   [40, "Claude's weekly allowance is used up. It comes back on Wednesday 23 December at 00:00."],
 ];
-same(messages, expected, 'one pace message from two hours, one when below 10% with >24h left, then one when used up');
+same(messages, expected, 'one pace message from the first hour, one when below 10% with >24h left, then one when used up');
 same(coordMessages, expected, 'the Coordinator receives the exact same warnings');
 const warnedRow = logRows().filter((r) => r.action === 'allowances' && r.outcome === 'warned')[0];
-same([warnedRow.allowances[0].perHour, warnedRow.allowances[0].mayUsePerHour, warnedRow.allowances[0].headroomPerHour], [1.5, 0.98, -0.52], 'hourly pace, budget and headroom are logged on the warned row');
+same([warnedRow.allowances[0].perHour, warnedRow.allowances[0].mayUsePerHour, warnedRow.allowances[0].headroomPerHour, warnedRow.allowances[0].basisHours], [1.5, 0.99, -0.51, 1], 'hourly pace, budget, headroom and basisHours are logged on the warned row');
 const quietRow = logRows().filter((r) => r.action === 'allowances' && r.outcome === 'ok')[2];
-same([quietRow.allowances[0].perHour, quietRow.allowances[0].mayUsePerHour, quietRow.allowances[0].headroomPerHour], [1.5, 0.97, -0.53], 'hourly pace, budget and headroom are logged on non-warned hours too');
+same([quietRow.allowances[0].perHour, quietRow.allowances[0].mayUsePerHour, quietRow.allowances[0].headroomPerHour, quietRow.allowances[0].basisHours], [1.5, 0.97, -0.53, 2], 'hourly pace, budget, headroom and 2h basis are logged on non-warned hours too');
 hour = 100;
 show({ driver: 'claudeAgent', used: 95, reset: 60 + 168 });
 const afterReset = await scan();
@@ -122,10 +122,11 @@ same((await scan()).texts.length, 1, 'low');
 hour = 1;
 show({ driver: 'codex', used: 2, reset: 100 });   // a free reset was used, and T3 still shows the old reset time
 same((await scan()).texts, [], 'plenty left');
+same(row().allowances[0].perDay, null, 'no pace across the fall');
 hour = 2;
 show({ driver: 'codex', used: 93, reset: 100 });
 same((await scan()).texts.length, 1, 'low again in the new period');
-same(row().allowances[0].perDay, null, 'no pace across the fall');
+same([row().allowances[0].perHour, row().allowances[0].basisHours], [91, 1], 'pace uses only readings after the early reset');
 """)
 
     def test_a_t3_that_fails_leaves_the_rest_of_the_watchdog_as_it_was(self):
