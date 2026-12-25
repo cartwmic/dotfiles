@@ -274,7 +274,7 @@ def measured_fall(item_ref, comments):
     counts = ((published[-1].get("failures") or {}).get("fell") or {} if published else {}).get(item_ref.upper())
     begun = max((str(c.get("created_at") or "") for c in comments for line in plain_text(c.get("comment_html")).splitlines() if line.strip().startswith(("Given to:", "Has a case:", FINISHED))), default="")
     if not counts or begun[:19] > str(published[-1].get("at"))[:19]:            # both are UTC. A page from before it was last given out or finished measured an earlier repair
-        raise Failure("%s is not done: it is a failure that is counted, and the newest Monday page does not say that it can be finished. It needs a `Given to:` comment at least a week old, a `Has a case: NAME` comment, "
+        raise Failure("%s is not done: it is a failure that is counted, and the newest Monday page does not say that it can be finished. It needs a `Given to:` line, a `Has a case: NAME` line that is not older than the newest `Given to:` and at least a week old, "
                       "and a lower count than in the week before it was given out" % item_ref, "a counted failure that has not fallen")
     return "Happened %d times in the week it was finished." % (counts[1] or 0)
 

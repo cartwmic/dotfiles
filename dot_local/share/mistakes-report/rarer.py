@@ -151,18 +151,23 @@ def tally(f, logs, rails, name, w):
     return found if found["gap"] or isinstance(found["value"], int) else pw.cell(gap="this check refuses nothing")
 
 
+def taken(f):
+    """An agent has it: it is in work, and was not only reopened after it was finished. An item that could not be read counts as in work."""
+    return f.group == "started" and not (f.done and (f.given is None or f.given < f.done))
+
+
 def in_work(f, this, before, now):
-    """-> (a sentence for the Coordinator, who decides, and the two counts if plane-item may finish it). It may when its case was named after it was given out and at least a week ago, and
+    """-> (a sentence for the Coordinator, who decides, and the two counts if plane-item may finish it). It may when its case was named when it was given out or later, at least a week ago, and
     it happened less often this week than in the week before it was given out, or not at all."""
-    name = "“%s” (%s)" % (f.title, f.key)
+    name = "“%s” (%s%s)" % (f.title, f.key, ", high harm" if f.harm else "")
     if f.bad is None:
         return name + " is in work, and its item could not be read.", None
-    if not f.given or f.done and f.given < f.done:
+    if not f.given:
         return name + " is in work, and no “Given to:” line says since when.", None
     n, was = this["value"], before["value"]
-    free = f.case and f.case > f.given and n is not None and now - f.case >= pw.WEEK and (n == 0 or was is not None and n < was)
+    free = f.case and f.case >= f.given and n is not None and now - f.case >= pw.WEEK and (n == 0 or was is not None and n < was)
     said = "%s was given out on %s: %s in the week before, %s this week. %s." % (
-        name, pw.day(f.given), *("not measured" if x is None else times(x) for x in (was, n)), "It can be finished" if free else "It cannot be finished yet" + ("" if f.case and f.case > f.given else ": no “Has a case:” line since then"))
+        name, pw.day(f.given), *("not measured" if x is None else times(x) for x in (was, n)), "It can be finished" if free else "It cannot be finished yet" + ("" if f.case and f.case >= f.given else ": no “Has a case:” line since then"))
     return said, [was, n] if free else None
 
 
@@ -181,8 +186,8 @@ def board(items, logs, wins, now):
     ranked = sorted((r for r in rows if r[0].group != "completed" or r[0] in open_again), key=lambda r: (not count(r[1]), not r[0].harm, bool(r[1]["this"]["gap"]), -count(r[1]), r[0].title))
     most = [r for r in ranked if count(r[1]) == max(count(c) for _, c in ranked)]          # the first of the list can be a rare one with high harm: it does not hide the most frequent one
     stuck = next((r for r in (*most, *ranked[:1]) if 0 < count(r[1], "last") <= count(r[1])), None)
-    work = {f.key: in_work(f, cells["this"], tally(f, logs, rails, ("given", f.given), (f.given - pw.WEEK, f.given)) if f.given else None, now) for f, cells in ranked if f.group == "started"}
-    first = next(((f, count(cells)) for f, cells in ranked if count(cells) and f.group != "started"), None)
+    work = {f.key: in_work(f, cells["this"], tally(f, logs, rails, ("given", f.given), (f.given - pw.WEEK, f.given)) if f.given else None, now) for f, cells in ranked if taken(f)}
+    first = next(((f, count(cells)) for f, cells in ranked if count(cells) and not taken(f)), None)
     return {"ranked": ranked, "back": back, "undated": [f.title for f, c in rows if f.group == "completed" and not f.done and count(c)], "stuck": stuck, "most": stuck in most,
             "todo": [said for said, _ in work.values()] + (["The first that nobody has: “%s” (%s), %s this week%s." % (first[0].title, first[0].key, times(first[1]), ", high harm" if first[0].harm else "")] if first else []),
             "finished": sorted((r for r in rows if r[0].group == "completed" and r[0] not in open_again), key=lambda r: (-count(r[1]), -count(r[1], "last"), r[0].title)),

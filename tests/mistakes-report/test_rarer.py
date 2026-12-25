@@ -136,7 +136,7 @@ class BoardTest(unittest.TestCase):
         self.assertEqual((shown(b), b["todo"]), ([("busy", 2, None), ("quiet", 0, 1)], ["The first that nobody has: “busy” (WORK-9), 2 times this week."]))
         self.assertIn("The first that nobody has: “busy” (WORK-9), 2 times this week.", page(b))
         b = board([({**quiet[0], "group": "started"}, quiet[1]), busy], **rows)
-        self.assertEqual(b["todo"], ["“quiet” (WORK-9) is in work, and no “Given to:” line says since when.", "The first that nobody has: “busy” (WORK-9), 2 times this week."])
+        self.assertEqual(b["todo"], ["“quiet” (WORK-9, high harm) is in work, and no “Given to:” line says since when.", "The first that nobody has: “busy” (WORK-9), 2 times this week."])
         self.assertIn("Nothing to repair", page(board([quiet], **rows)))
         done = item("done", (90, "Counted by: guard r"), (20, "What the owner now has, checked against their words: x"), group="completed")
         self.assertEqual(board([quiet, done], **rows)["todo"], ["The first that nobody has: “done” (WORK-9), 2 times this week."], "a finished one that came back can win")
@@ -164,7 +164,9 @@ class BoardTest(unittest.TestCase):
     def test_one_that_came_back_cannot_be_finished_with_what_was_measured_before(self):
         old = ((40, "Given to: a"), (35, "Has a case: x"), (20, "What the owner now has, checked against their words: x\nHappened 1 times in the week it was finished."))
         self.assertEqual(self.work(*old, (3, "Given to: b"), before=(41, 42, 43), this=(4, 5))[1], None)
-        self.assertIn("no “Given to:” line", self.work(*old, before=(41, 42, 43), this=(1,))[0], "in work again, and nobody has it yet")
+        reopened = item("mine", (60, "Counted by: guard q. Harm: high"), *old, group="started")
+        b = board([reopened, BUSY], guard=refusals("q", 70, 1) + refusals("r", 1, 2))
+        self.assertEqual(b["todo"], ["The first that nobody has: “mine” (WORK-9), once this week, high harm."], "reopened, and not given to anybody")
         self.assertEqual(self.work(*old, (20, "Given to: b"), before=(21, 22, 23), this=(1,))[1], None, "the case of the repair before")
         self.assertEqual(self.work(*old, (18, "Given to: b"), (8, "Has a case: x"), before=(18.5, 19, 19.5), this=(1,))[1], [3, 1])
 
@@ -176,6 +178,7 @@ class BoardTest(unittest.TestCase):
         self.assertIn("not measured in the week before, once this week. It cannot be finished yet", fell()[1])
         self.assertEqual(fell((12, "Given to: a"), (11, "Has a case: x"))[0], {"WORK-9": [2, 1]})
         self.assertEqual(fell(this=())[0], {"WORK-9": [None, 0]}, "it did not happen at all")
+        self.assertEqual(fell((12, "Given to: a\nHas a case: x"))[0], {"WORK-9": [2, 1]}, "both lines in one comment")
         self.assertIn("could not be read", board([({"key": "WORK-9", "title": "a", "group": "started"}, None)])["todo"][0])
 
     def test_one_comment_can_say_that_it_happened_several_times(self):
