@@ -311,6 +311,9 @@ def stray_scan(lines, section, errors):
     pieces = []
     shaped = {}  # line number -> (kind, detail), for lines the phrase scan must classify
     for i, (no, t) in enumerate(lines):
+        if in_fence and section and i == section["start_idx"]:
+            errors.append((fence_opener, "fence never closes before the Known limits section"))
+            in_fence = False
         if i in skip:
             pieces.append((no, ""))
             continue
@@ -335,7 +338,7 @@ def stray_scan(lines, section, errors):
             in_fence = True
             fence_char = m.group(1)[0]
             fence_len = len(m.group(1))
-            fence_opener = (i, no)
+            fence_opener = no
             pieces.append((no, ""))
             continue
         kind, detail = shape_of(t)
@@ -347,8 +350,8 @@ def stray_scan(lines, section, errors):
             pieces.append((no, strip_decoration(t)))
         else:
             pieces.append((no, strip_decoration(re.sub(r"`[^`]*`", " ", t))))
-    if in_fence and fence_opener and (section is None or fence_opener[0] >= section["end_idx"]):
-        errors.append((fence_opener[1], "fence never closes; close it, because what follows it "
+    if in_fence:
+        errors.append((fence_opener, "fence never closes; close it, because what follows it "
                        "would silently vanish from the scan"))
     scan_text = "\n".join(p for _, p in pieces)
     starts = []

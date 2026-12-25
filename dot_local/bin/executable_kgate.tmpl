@@ -4427,7 +4427,7 @@ def list_active(state):
     if not entries:
         print("no kgate jobs running")
     for e in entries:
-        gone = "" if proc_identity(e["pid"]) == (e.get("start"), e.get("proc_cmd")) else " (client gone)"
+        gone = " (client gone)" if client_gone(state, e) else ""
         print("%s job=%s pid=%d%s node=%s age=%s cwd=%s cmd=%s" % (e["id"], e.get("job") or "-", e["pid"], gone, e.get("node") or "-", age(e),
                                                                   e.get("cwd"), e.get("cmd")))
     return 0
@@ -4566,7 +4566,12 @@ def cancel_live(state, e, wait):
             return report_end(rec)
         if proc_identity(e["pid"]) != ident:  # the client is gone; its end line is written before it exits
             rec, offset = end_line(state, e["id"], offset)
-            return report_end(rec) if rec else cancel_orphan(state, e)
+            if rec:
+                return report_end(rec)
+            if client_gone(state, e):
+                return cancel_orphan(state, e)
+            print("kgate cancel: client identity changed but the job is still held", file=sys.stderr)
+            return UNAVAILABLE
         if time.time() >= resend:   # the client may have lost the first one (see main(): Python drops an interrupt raised inside a __del__); once it has the stop it ignores this
             resend += CANCEL_RESEND_S
             try:
@@ -4611,9 +4616,13 @@ def cancel_main(argv):
     if rec and rec.get("cleanup") is not False:  # it ended; only its registry entry was left behind
         forget(os.path.join(state, "active", e["id"] + ".json"), os.path.join(state, "active", e["id"] + ".cancel"))
         return report_end(rec)
-    if proc_identity(e["pid"]) == (e.get("start"), e.get("proc_cmd")):
+    if client_gone(state, e):
+        return cancel_orphan(state, e, rec)
+    if ("pidns" in e and e["pidns"] == pid_namespace()
+            and proc_identity(e["pid"]) == (e.get("start"), e.get("proc_cmd"))):
         return cancel_live(state, e, o.wait)
-    return cancel_orphan(state, e, rec)
+    print("kgate cancel: cannot verify the live client here; cancel from its original environment", file=sys.stderr)
+    return UNAVAILABLE
 
 
 # kgate report: a read-only summary of the job log, per repo and command (docs/kgate.md, "Report"). The report_* functions
@@ -5178,7 +5187,12 @@ def nodes_main(argv):
         print("usage: kgate nodes [--all]      (prints the machines that take ordinary jobs, one per line; --all: every machine, its label, and why it takes none)", file=sys.stderr)
         return USAGE
     try:
-        nodes = read_nodes(Cluster(HOSTS, KEY))
+        cluster = Cluster(HOSTS, KEY)
+        try:
+            cluster.pick()
+            nodes = read_nodes(cluster)
+        finally:
+            cluster.close()
     except Unavailable as e:
         print("kgate nodes: %s" % e, file=sys.stderr)
         return UNAVAILABLE

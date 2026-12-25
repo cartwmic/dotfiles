@@ -2648,6 +2648,23 @@ class Black(unittest.TestCase):
         self.assertIn("kill -9 %d" % stubborn.pid, done.stdout)
         self.assertIsNone(stubborn.poll())
 
+    def test_cancel_preserves_clients_outside_its_view(self):
+        for locked in (False, True):
+            with self.subTest(locked=locked):
+                name = "kgate-1700000001-11" + str(int(locked))
+                self.dead_entry(name, None, pidns=True if locked else "foreign")
+                entry = self.active() / (name + ".json")
+                with (self.state / "kgate" / (name + ".log")).open("w") as log:
+                    if locked:
+                        fcntl.flock(log, fcntl.LOCK_EX)
+                        entry.write_text(json.dumps({**json.loads(entry.read_text()), "locked": True}))
+                    listing = self.kgate("cancel", "--list")
+                    result = self.kgate("cancel", name)
+                    self.assertNotIn("client gone", listing.stdout)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertTrue(entry.exists())
+                    self.assertFalse(self.deletes())
+
     def test_list_shows_the_running_jobs_and_changes_nothing(self):
         a = self.fake_client("kgate-1700000001-111", "20261107T000000Z-aaaaaa")
         self.dead_entry("kgate-1700000003-333", "20261107T000000Z-cccccc", node="agent-2")
@@ -5222,7 +5239,7 @@ class KubectlBlack(unittest.TestCase):
         start, command = K.proc_identity(corpse.pid)
         (self.state / "kgate" / "active").mkdir(parents=True)
         (self.state / "kgate" / "active" / (job_id + ".json")).write_text(json.dumps({
-            "id": job_id, "job": "rw-1", "pid": corpse.pid, "start": start, "proc_cmd": command, "cwd": str(self.repo),
+            "id": job_id, "job": "rw-1", "pid": corpse.pid, "pidns": K.pid_namespace(), "start": start, "proc_cmd": command, "cwd": str(self.repo),
             "argv": ["kgate", "--", "x"], "cmd": "x", "node": None, "cluster": "example"}))
         corpse.kill()
         corpse.wait()
@@ -5844,7 +5861,7 @@ class KubectlBlack(unittest.TestCase):
         start, command = K.proc_identity(corpse.pid)
         active = self.state / "kgate" / "active"
         active.mkdir(parents=True, exist_ok=True)
-        (active / (job_id + ".json")).write_text(json.dumps({"id": job_id, "job": None, "pid": corpse.pid, "start": start, "proc_cmd": command, "cwd": str(self.repo),
+        (active / (job_id + ".json")).write_text(json.dumps({"id": job_id, "job": None, "pid": corpse.pid, "pidns": K.pid_namespace(), "start": start, "proc_cmd": command, "cwd": str(self.repo),
                                                               "argv": ["kgate", "--", "sleep"], "cmd": "sleep infinity", "node": "n", "cluster": "example", "pod": job_id + "-r2"}))
         corpse.kill()
         corpse.wait()
@@ -7151,7 +7168,7 @@ class InterruptDeletesThePod:
         corpse = subprocess.Popen(["sleep", "300"])
         start, command = K.proc_identity(corpse.pid)
         job_id = "kgate-1700000003-333"
-        entry = {"id": job_id, "job": None, "pid": corpse.pid, "start": start, "proc_cmd": command, "cwd": str(self.repo), "argv": ["kgate", "--", "sleep"],
+        entry = {"id": job_id, "job": None, "pid": corpse.pid, "pidns": K.pid_namespace(), "start": start, "proc_cmd": command, "cwd": str(self.repo), "argv": ["kgate", "--", "sleep"],
                  "cmd": "sleep infinity", "node": "n", "cluster": self.cluster_name}
         (stale / (job_id + ".json")).write_text(json.dumps(entry))
         corpse.kill()
@@ -7228,6 +7245,17 @@ class SshMux:
         folder = Path(next(iter(paths))).parent
         self.assertFalse(folder.exists(), "no socket or folder is left: %s" % folder)
         return working, closing
+
+    def test_failed_nodes_lookup_also_closes_connections(self):
+        done = self.job("nodes", host="u@one-down,u@two", env={"FAKE_NODES_FAIL": "1"})
+        self.assertEqual(done.returncode, 69, done.stdout)
+        self.assert_one_master_closed_last()
+
+    def test_nodes_uses_fallback_and_closes_connections(self):
+        done = self.job("nodes", host="u@one-down,u@two", env={"FAKE_NODES": "worker", "FAKE_LABELS": "worker=yes"})
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertEqual([c["probe"] for c in self.calls() if "probe" in c], ["u@one-down", "u@two"])
+        self.assert_one_master_closed_last()
 
     def test_a_job_that_passes_shares_one_connection_and_closes_it(self):
         done = self.job("--", "true")
