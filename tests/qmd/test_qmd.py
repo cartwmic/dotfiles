@@ -17,7 +17,7 @@ import source_slice  # noqa: E402  (execute-template reads a slice of the source
 import source_tree  # noqa: E402  (the repo's source with its archive URLs pointed at local stand-ins: chezmoi downloads nothing)
 PIN = REPO / "dot_config/mise/conf.d/qmd.toml"
 INDEX = REPO / "dot_config/qmd/index.yml.tmpl"
-SKILL = REPO / "dot_local/share/agent-harness/canonical/skills/searching-with-qmd/SKILL.md"
+SKILL = REPO / "dot_local/share/agent-harness/canonical/skills/searching-with-qmd/SKILL.md.tmpl"
 BOOTSTRAP = REPO / "run_onchange_after_10_mise_bootstrap.sh.tmpl"
 
 DESKTOP = [  # personal and axon-work-computer; Termux gets none
@@ -147,9 +147,9 @@ class IndexTemplateTest(unittest.TestCase):
     def test_collections(self):
         names = re.findall(r"^  ([a-z0-9-]+):$", self.out.split("models:")[0], re.M)
         self.assertEqual(names[:3], ["notes", "notes-internal", "repo-dotfiles"])
-        self.assertEqual(names[-4:], ["sessions", "claude-sessions", "codex-sessions", "recaps"])
+        self.assertEqual(names[-6:], ["sessions", "claude-sessions", "codex-sessions", "cursor-sessions", "antigravity-sessions", "recaps"])
         for n in names:
-            self.assertTrue(n in ("notes", "notes-internal", "sessions", "claude-sessions", "codex-sessions", "recaps") or n.startswith("repo-"), n)
+            self.assertTrue(n in ("notes", "notes-internal", "sessions", "claude-sessions", "codex-sessions", "cursor-sessions", "antigravity-sessions", "recaps") or n.startswith("repo-"), n)
         self.assertEqual(len(names), len(set(names)))
         home = str(self.home)
         # qmd does not follow links: `notes` reads the real directory on the Workshop SSD, `notes-internal` the ~/tmp that has not moved.
@@ -160,6 +160,8 @@ class IndexTemplateTest(unittest.TestCase):
         self.assertIn("    path: %s/.local/share/qmd-corpus/recaps\n" % home, self.out)
         self.assertIn("    path: %s/.local/share/qmd-corpus/claude-sessions\n" % home, self.out)
         self.assertIn("    path: %s/.local/share/qmd-corpus/codex-sessions\n" % home, self.out)
+        self.assertIn("    path: %s/.local/share/qmd-corpus/cursor-sessions\n" % home, self.out)
+        self.assertIn("    path: %s/.local/share/qmd-corpus/antigravity-sessions\n" % home, self.out)
 
     def test_masks_and_contexts(self):
         # Parse each collection block; a wrong mask would silently index nothing (or everything).
@@ -167,8 +169,10 @@ class IndexTemplateTest(unittest.TestCase):
         blocks = re.findall(r"^  ([a-z0-9-]+):\n    path: (.*)\n    pattern: (.*)\n    context:\n      /: (.*)(\n    includeByDefault: false)?$",
                             self.out.split("\nmodels:")[0], re.M)
         by = {b[0]: b for b in blocks}
-        self.assertEqual([b[0] for b in blocks if b[4]], ["sessions", "claude-sessions", "codex-sessions"], "only the session transcripts are left out of a plain search")
-        self.assertEqual(self.out.count("includeByDefault"), 3)
+        self.assertEqual([b[0] for b in blocks if b[4]],
+                         ["sessions", "claude-sessions", "codex-sessions", "cursor-sessions", "antigravity-sessions"],
+                         "only the session transcripts are left out of a plain search")
+        self.assertEqual(self.out.count("includeByDefault"), 5)
         self.assertEqual(len(blocks), len(re.findall(r"^    path: ", self.out, re.M)), "every block parsed")
         self.assertEqual(by["notes"][2], '"*/*.md"')
         self.assertEqual(by["notes-internal"][2], '"*/*.md"')
@@ -176,6 +180,8 @@ class IndexTemplateTest(unittest.TestCase):
         self.assertEqual(by["recaps"][2], '"**/*.md"')
         self.assertEqual(by["claude-sessions"][2], '"**/*.md"')
         self.assertEqual(by["codex-sessions"][2], '"**/*.md"')
+        self.assertEqual(by["cursor-sessions"][2], '"**/*.md"')
+        self.assertEqual(by["antigravity-sessions"][2], '"**/*.md"')
         self.assertEqual(by["repo-dotfiles"][2], '"**/README.md,**/AGENTS.md,docs/**/*.md"')
         for name, _path, pattern, ctx, _excluded in blocks:
             if name.startswith("repo-"):
@@ -214,6 +220,10 @@ class WorkIndexTemplateTest(unittest.TestCase):
     def test_a_bare_work_home_gets_dotfiles_all_sessions_and_recaps(self):
         out, home = self.render()
         self.assertEqual(self.names(out), ["repo-dotfiles", "sessions", "claude-sessions", "codex-sessions", "recaps"])
+        self.assertNotIn("cursor-sessions", out)
+        self.assertNotIn("antigravity-sessions", out)
+        self.assertEqual(out.count("includeByDefault"), 3)
+        self.assertTrue(out.startswith('global_context: "Michael\'s agent work: design notes, repo docs, Pi session recaps and Pi, Claude Code and Codex sessions"\n'))
         self.assertIn("    path: %s/.local/share/qmd-corpus/sessions\n" % home, out)
         self.assertTrue(out.endswith(MODELS))
         self.assertFalse([l for l in out.splitlines() if not l.strip() or l.lstrip().startswith("#")])
@@ -250,45 +260,70 @@ class WorkIndexTemplateTest(unittest.TestCase):
 
 
 class SkillTest(unittest.TestCase):
-    text = SKILL.read_text()
+    @classmethod
+    def setUpClass(cls):
+        cls.rendered = {}
+        for profile in ("personal", "axon-work-computer"):
+            c = Chezmoi(profile)
+            try:
+                cls.rendered[profile] = c.run("execute-template", stdin=SKILL.read_text())
+            finally:
+                c.close()
+        cls.text = cls.rendered["personal"]
 
     def test_frontmatter(self):
-        m = re.match(r"---\nname: (.+)\ndescription: (.+)\n---\n", self.text)
-        self.assertTrue(m)
-        self.assertEqual(m.group(1), SKILL.parent.name)
-        self.assertRegex(m.group(1), r"^[a-z0-9]+(-[a-z0-9]+)*$")
-        self.assertLessEqual(len(m.group(2)), 1024)
+        for profile, text in self.rendered.items():
+            with self.subTest(profile=profile):
+                m = re.match(r"---\nname: (.+)\ndescription: (.+)\n---\n", text)
+                self.assertTrue(m)
+                self.assertEqual(m.group(1), SKILL.parent.name)
+                self.assertRegex(m.group(1), r"^[a-z0-9]+(-[a-z0-9]+)*$")
+                self.assertLessEqual(len(m.group(2)), 1024)
 
     def test_it_stays_short_and_static(self):
-        self.assertLessEqual(len(self.text.splitlines()), 30)
-        self.assertLessEqual(len(self.text), 2600)
-        # No dates, versions or counts that would go stale.
-        self.assertNotRegex(self.text, r"2\d{3}-\d\d-\d\d(?!/<)")
+        for profile, text in self.rendered.items():
+            with self.subTest(profile=profile):
+                self.assertLessEqual(len(text.splitlines()), 30)
+                self.assertLessEqual(len(text), 2600)
+                # No dates, versions or counts that would go stale.
+                self.assertNotRegex(text, r"2\d{3}-\d\d-\d\d(?!/<)")
 
     def test_it_is_keyword_only_and_names_the_full_path_and_the_fallback(self):
-        # ask #1452: keyword-only. Run by full path; reword; then add the three transcript collections; never query or vsearch.
-        t = self.text
+        # ask #1452: keyword-only. Run by full path; reword; then add the transcript collections; never query or vsearch.
+        t = self.rendered["personal"]
         self.assertIn('~/.local/bin/qmd search "', t)
         self.assertRegex(t, r"(?i)reword")
-        self.assertIn("-c sessions -c claude-sessions -c codex-sessions", t)
-        self.assertLess(t.index("Reword"), t.index("-c sessions -c claude-sessions -c codex-sessions"))
+        self.assertIn("-c sessions -c claude-sessions -c codex-sessions -c cursor-sessions -c antigravity-sessions", t)
+        self.assertLess(t.index("Reword"), t.index("-c sessions -c claude-sessions -c codex-sessions -c cursor-sessions -c antigravity-sessions"))
         self.assertRegex(t, r"Never run `qmd query` or `qmd vsearch`")
         self.assertNotRegex(t, r"(?i)semantic search\)|keyword plus semantic|the default:|5-28 s")
         self.assertNotIn('qmd query "', t)
         self.assertNotIn('qmd vsearch "', t)
 
+    def test_work_profile_skill_keeps_only_the_three_work_collections(self):
+        # qmd 2.8.3 exits 1 on the first unknown -c collection, and the work profile keeps its existing SKILL.md unchanged.
+        w = self.rendered["axon-work-computer"]
+        self.assertIn("-c sessions -c claude-sessions -c codex-sessions", w)
+        self.assertNotIn("cursor-sessions", w)
+        self.assertNotIn("antigravity-sessions", w)
+        self.assertNotIn("Main", w)
+        self.assertIn("Find his: `~/.local/bin/qmd search ownerturn -c claude-sessions -c codex-sessions`.", w)
+
     def test_the_description_says_keyword_only_and_not_semantic(self):
-        desc = re.match(r"---\nname: .+\ndescription: (.+)\n---\n", self.text).group(1)
-        self.assertRegex(desc, r"(?i)keyword")
-        self.assertRegex(desc, r"(?i)no semantic search")
-        self.assertNotRegex(desc, r"(?i)keyword plus semantic")
+        for profile, text in self.rendered.items():
+            with self.subTest(profile=profile):
+                desc = re.match(r"---\nname: .+\ndescription: (.+)\n---\n", text).group(1)
+                self.assertRegex(desc, r"(?i)keyword")
+                self.assertRegex(desc, r"(?i)no semantic search")
+                self.assertNotRegex(desc, r"(?i)keyword plus semantic")
 
     def test_it_does_not_hand_out_heavy_or_unbuilt_commands(self):
-        t = self.text
-        self.assertRegex(t, r"Do not run `qmd update`, `qmd embed`, `qmd pull` or `qmd mcp`")
-        self.assertIn("run `qmd-refresh` only if they ask", t)
-        self.assertNotRegex(t, r"(?i)qmd-refresh (--|\n)")  # no flags handed out; only the bare name and `status`
-        self.assertNotRegex(t, r"(?i)primer|inject")
+        for profile, text in self.rendered.items():
+            with self.subTest(profile=profile):
+                self.assertRegex(text, r"Do not run `qmd update`, `qmd embed`, `qmd pull` or `qmd mcp`")
+                self.assertIn("run `qmd-refresh` only if they ask", text)
+                self.assertNotRegex(text, r"(?i)qmd-refresh (--|\n)")  # no flags handed out; only the bare name and `status`
+                self.assertNotRegex(text, r"(?i)primer|inject")
 
 
 class DocTest(unittest.TestCase):
