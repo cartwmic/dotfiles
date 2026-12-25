@@ -4,20 +4,30 @@
 Also guards raw curl writes, Plane Pages and the operator switch. Every decision goes to guard.jsonl.
 The publisher uses the same verifier and revision reader. A check that hangs is refused after DEADLINE_S (guard_deadline.py).
 """
-import hashlib
-import subprocess
-import urllib.error
-import urllib.request
 import json
 import os
 import re
-import socket
 import sys
-from datetime import datetime, timezone
-from pathlib import Path
+import types
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, HERE)
+
+
+def _load_sibling(name):
+    """Load a sibling hook module beside this file."""
+    path = os.path.join(HERE, name + ".py")
+    if not os.path.isfile(path):
+        raise ModuleNotFoundError("No module named %r" % name, name=name)
+    existing = sys.modules.get(name)
+    if existing is not None and getattr(existing, "__file__", None) == path:
+        return existing
+    with open(path, "rb") as handle:
+        source = handle.read()
+    module = types.ModuleType(name)
+    module.__file__ = path
+    sys.modules[name] = module
+    exec(compile(source, path, "exec"), module.__dict__)
+    return module
 CHECK = "page check"
 DEADLINE_S = 35  # an update makes two lookups, one after the other, of LOOKUP_S each
 LOOKUP_S = 15.0
@@ -83,6 +93,8 @@ def check_content(content):
     if not marker or not sep or not os.path.isabs(os.path.expanduser(marker[1])):
         return False, "first line must be `<!-- vouched-file: /abs/path -->` followed by the vouched text"
     path = expand(marker[1])
+    import hashlib
+    import subprocess
     try:
         result = subprocess.run([vouch_bin(), "verify", "--json", path], capture_output=True,
                                 stdin=subprocess.DEVNULL, timeout=timeout_s())
@@ -104,6 +116,7 @@ def check_content(content):
 
 def is_slow(exc):
     """Whether a failed request ran out of time. urlopen wraps a slow connection, not a slow answer; before Python 3.10 (macOS has 3.9) socket.timeout is not a TimeoutError."""
+    import socket
     return isinstance(getattr(exc, "reason", exc), (TimeoutError, socket.timeout))
 
 
@@ -111,6 +124,8 @@ def fetch_artifact(artifact_id):
     """{title, kind, content, version} of the latest revision. Unreadable on any failure."""
     if not ID.fullmatch(artifact_id or ""):
         raise Unreadable("%r is not an artifact id" % (artifact_id,))
+    import urllib.error
+    import urllib.request
     url = "%s/%s" % (api_url(), artifact_id)
     try:
         with urllib.request.urlopen(urllib.request.Request(url, headers={"Accept": "application/json"}), timeout=timeout_s()) as response:
@@ -146,11 +161,14 @@ class Deny(Exception):
 
 
 def log(action, rule, tool, cwd, matched, reason):
-    path = Path(os.environ.get("AGENT_HARNESS_GUARD_LOG") or Path.home() / ".local/state/agent-harness/guard.jsonl")
+    from datetime import datetime, timezone
+    path = os.environ.get("AGENT_HARNESS_GUARD_LOG") or os.path.join(os.path.expanduser("~"), ".local/state/agent-harness/guard.jsonl")
     record = {"ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "action": action, "rule": rule, "tool": tool, "cwd": cwd, "matched": matched, "reason": reason}
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a") as handle:
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(path, "a") as handle:
             handle.write(json.dumps(record) + "\n")
     except OSError:
         pass
@@ -181,7 +199,7 @@ def effective(tool_input):
 def check_shartifact(tool, tool_input):
     """Returns (matched, reason) for an allowed call; raises Deny."""
     matched = "create_artifact" if tool == CREATE else "update_artifact"
-    if (Path.home() / ".config/agent-harness/disable-shartifact-vouch").exists():
+    if os.path.exists(os.path.join(os.path.expanduser("~"), ".config/agent-harness/disable-shartifact-vouch")):
         return matched, "kill-switch"
     if tool == CREATE:
         title, kind = tool_input.get("title", ""), tool_input.get("kind")
@@ -225,7 +243,8 @@ def short_cluster(word, nxt):
 
 def curl_writes(command, cwd):
     """True when a `curl` in the command writes to /api/artifacts or /api/artifacts/<id>."""
-    import bash_rules
+    _load_sibling("refuse_pattern_kill")
+    bash_rules = _load_sibling("bash_rules")
     for cmd in bash_rules.Walk(command, cwd=cwd).cmds:
         if os.path.basename(cmd.words[0]) != "curl":
             continue
@@ -288,8 +307,8 @@ def decide(data):
 
 def arm_deadline():
     try:
-        import guard_deadline
-    except ImportError:
+        guard_deadline = _load_sibling("guard_deadline")
+    except (ImportError, OSError, SyntaxError):
         return
     guard_deadline.arm(CHECK, DEADLINE_S)
 
@@ -307,7 +326,7 @@ def main():
         try:
             found = decide(data)
         except TimedOut:
-            import guard_deadline
+            guard_deadline = _load_sibling("guard_deadline")
             print(guard_deadline.expired(CHECK, timeout_s(), "check"), file=sys.stderr)
             return 2
     except Exception as exc:  # a bug while deciding must not let a publish through

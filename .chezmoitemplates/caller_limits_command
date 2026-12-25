@@ -10,6 +10,6 @@
 {{- $pass := "exit 0" -}}
 {{- if eq . "antigravity" -}}
 {{-   $refuse = printf `echo "{\"decision\": \"deny\", \"reason\": \"%s\"}"` $why -}}
-{{-   $pass = `exec /usr/bin/python3 -I "$HOME/.local/share/agent-harness/hooks/browse_only_antigravity.py"` -}}
+{{-   $pass = `exec /usr/bin/python3 -I -B "$HOME/.local/share/agent-harness/hooks/browse_only_antigravity.py"` -}}
 {{- end -}}
-[ -e "$HOME/.config/agent-harness/caller-limits.off" ] && {{ $pass }}; g="$HOME/.local/share/agent-harness/hooks/caller_limits.py"; s=1; [ -r "$g" ] && { /usr/bin/python3 -I "$g" --harness {{ . }}; s=$?; }; [ $s -eq 0 ] && exit 0; [ $s -eq 2 ] || case "$T3CODE_THREAD_ID" in workflow:*) ;; *) [ -n "$T3CODE_THREAD_ID" ] && [ -e /etc/agent-harness/homelab-chat.json ] && [ "$T3CODE_THREAD_ID" != "$(head -n 1 "$HOME/.local/state/agent-ops/coordinator-relay-thread-id" 2>/dev/null)" ] || {{ $pass }};; esac; {{ $refuse -}}
+[ -e "$HOME/.config/agent-harness/caller-limits.off" ] && {{ $pass }}; g="$HOME/.local/share/agent-harness/hooks/caller_limits.py"; s=1; [ -r "$g" ] && { /usr/bin/python3 -I -B "$g" --harness {{ . }}; s=$?; }; [ $s -eq 0 ] && exit 0; [ $s -eq 2 ] || case "$T3CODE_THREAD_ID" in workflow:*) ;; *) [ -n "$T3CODE_THREAD_ID" ] && [ -e /etc/agent-harness/homelab-chat.json ] && [ "$T3CODE_THREAD_ID" != "$(head -n 1 "$HOME/.local/state/agent-ops/coordinator-relay-thread-id" 2>/dev/null)" ] || {{ $pass }};; esac; {{ $refuse -}}

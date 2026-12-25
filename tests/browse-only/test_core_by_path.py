@@ -33,7 +33,7 @@ class CoreIsLoadedByPath(unittest.TestCase):
 
     def run_cli(self):
         env = dict(os.environ, HOME=str(self.home), XDG_STATE_HOME=str(self.tmp / "state"))
-        return subprocess.run([sys.executable, "-I", "-X", "pycache_prefix=/var/empty", str(self.hooks / HOOK.name), "--harness", "claude"],
+        return subprocess.run([sys.executable, "-I", "-B", str(self.hooks / HOOK.name), "--harness", "claude"],
                               input=PAYLOAD, capture_output=True, text=True, timeout=60, env=env)
 
     def test_control_refuses_without_a_plant(self):

@@ -126,9 +126,7 @@ class AntigravityBrowseOnly(unittest.TestCase):
                                env=dict(os.environ, HOME=str(home or self.home), XDG_STATE_HOME=str(self.state), T3CODE_THREAD_ID=""))
             self.assertEqual((r.returncode, r.stderr), (0, ""))
             return json.loads(r.stdout)
-        def fake_run(cmd, input="", **kw):
-            return _runner.run_hook_inproc(input, harness="antigravity", home=self.home, state=self.state)
-        with mock.patch.object(self._agy_mod.subprocess, "run", side_effect=fake_run):
+        with mock.patch.dict(os.environ, HOME=str(self.home), XDG_STATE_HOME=str(self.state)):
             return self._agy_mod.decide(raw)
 
     def test_the_guard_sees_every_tool_once_and_the_shell_guard_only_commands(self):
@@ -189,7 +187,7 @@ class AntigravityBrowseOnly(unittest.TestCase):
                 self.assertEqual(self.guard(raw, force_subprocess=False), {})
 
     def test_a_file_edit_passes_without_starting_the_shared_check(self):
-        with mock.patch.object(self._agy_mod.subprocess, "run", side_effect=AssertionError("it was asked")):
+        with mock.patch.object(self._agy_mod, "_exec_hook", side_effect=AssertionError("it was asked")):
             for tool in ("write_file", "edit_file"):
                 self.assertEqual(self.rows(file_payload(tool, "~/.gemini/config/hooks.json")), ({}, []))
 
@@ -221,12 +219,12 @@ class AntigravityBrowseOnly(unittest.TestCase):
             ("not json", {}, row("error", "JSONDecodeError"))):
             with self.subTest(raw=raw[:60]):
                 self.assertEqual(self.rows(raw), (passed, expected))
-        timed_out = [{"action": "refuse", "rule": "timed-out", "check": "browse-only check", "limit": "antigravity", "timed_out_s": 25}]
-        for name, answer, passed, expected in (("TimeoutExpired", subprocess.TimeoutExpired("hook", 25), {"decision": "deny"}, timed_out),
-                                               ("CalledProcessError", [subprocess.CompletedProcess("hook", 1, "", "hidden-error")], {}, row("error", "CalledProcessError"))):
-            with self.subTest(answer=name), mock.patch.object(self._agy_mod.subprocess, "run", side_effect=answer):
+        timed_out = [{"action": "refuse", "rule": "timed-out", "check": "browse-only check", "limit": "check", "timed_out_s": 15.0}]
+        for name, answer, passed, expected in (("GuardTimedOut", self._agy_mod._GuardTimedOut(), {"decision": "deny"}, timed_out),
+                                               ("RuntimeError", [(1, "hidden-error")], {}, row("error", "RuntimeError"))):
+            with self.subTest(answer=name), mock.patch.object(self._agy_mod, "_exec_hook", side_effect=answer):
                 out, rows = self.rows(file_payload("read_file", "/hidden-path"))
-                self.assertEqual("did not finish in 25 seconds" in out.pop("reason", ""), name == "TimeoutExpired")
+                self.assertEqual("did not finish in 15 seconds" in out.pop("reason", ""), name == "GuardTimedOut")
                 self.assertEqual((out, rows), (passed, expected))
         with mock.patch.object(self._agy_mod, "HOOK", "absent.py"):
             self.assertEqual(self.rows(payload("ls")), ({"decision": "allow"}, row("error", "FileNotFoundError")))
