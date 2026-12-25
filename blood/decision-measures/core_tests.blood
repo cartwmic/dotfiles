@@ -35,8 +35,13 @@ priv fn mk_row(
     }
 }
 
-test "utc_time normalizes naive, offset, and Z timestamps and rejects bad input" {
+test "utc_time normalizes naive, offset, compact, and Z timestamps and rejects bad input" {
     assert utc_time("2026-12-22")? == "2026-12-22T00:00:00"
+    assert utc_time("20261222")? == "2026-12-22T00:00:00"
+    assert utc_time("2026-12-22T10")? == "2026-12-22T10:00:00"
+    assert utc_time("2026-12-22T10+01")? == "2026-12-22T09:00:00"
+    assert utc_time("20261222T1030Z")? == "2026-12-22T10:30:00"
+    assert utc_time("20261222T103045+0100")? == "2026-12-22T09:30:45"
     assert utc_time("2026-12-22 10:15")? == "2026-12-22T10:15:00"
     assert utc_time("2026-12-22T11:15+01:00")? == "2026-12-22T10:15:00"
     assert utc_time("2026-12-22T10:15Z")? == "2026-12-22T10:15:00"
@@ -45,13 +50,16 @@ test "utc_time normalizes naive, offset, and Z timestamps and rejects bad input"
     assert bad
 }
 
-test "format_share_3 matches Python banker rounding" {
+test "format_share_3 matches Python IEEE-754 banker rounding" {
     assert format_share_3(0u64, 0u64) == "null"
     assert format_share_3(1u64, 5u64) == "0.2"
     assert format_share_3(0u64, 5u64) == "0.0"
+    assert format_share_3(5u64, 5u64) == "1.0"
     assert format_share_3(1u64, 3u64) == "0.333"
     assert format_share_3(2u64, 3u64) == "0.667"
-    assert format_share_3(1u64, 2000u64) == "0.0"
+    assert format_share_3(1u64, 80u64) == "0.013"
+    assert format_share_3(3u64, 80u64) == "0.037"
+    assert format_share_3(1u64, 2000u64) == "0.001"
     assert format_share_3(3u64, 2000u64) == "0.002"
 }
 
@@ -67,7 +75,7 @@ test "property: m2 sliding window is bounded by window size and monotonic with a
         if i < first && is_oth && !invalid { first_win_others = first_win_others + 1u64 }
         rows.push(mk_row(i, "2026-12-22T09:00:00Z", "r${i}", "k${i}", "answered", ch, invalid, false, "Main", "", false))
     }
-    let m = compute_measures(rows.view_of(), first, Map.new<u64, bool>(), "2026-12-22T10:00:00")
+    let m = compute_measures(rows.view_of(), first.to_i64(), Map.new<u64, bool>(), "2026-12-22T10:00:00")
     assert m.answered == n
     assert m.m2_other_of_window <= first
     assert m.m2_other_of_window <= n
@@ -88,8 +96,8 @@ test "property: duplicating any answered or opened rows with the same run id nev
             with_dups.push(mk_row(with_dups.len(), "2026-12-22T09:01:00Z", "r${i}", "k${i}", "answered", ch, false, false, "Main", "", false))
         }
     }
-    let m1 = compute_measures(base.view_of(), 20u64, Map.new<u64, bool>(), "2026-12-22T10:00:00")
-    let m2 = compute_measures(with_dups.view_of(), 20u64, Map.new<u64, bool>(), "2026-12-22T10:00:00")
+    let m1 = compute_measures(base.view_of(), 20i64, Map.new<u64, bool>(), "2026-12-22T10:00:00")
+    let m2 = compute_measures(with_dups.view_of(), 20i64, Map.new<u64, bool>(), "2026-12-22T10:00:00")
     assert m1.opened == m2.opened
     assert m1.answered == m2.answered
     assert m1.m7_dismissed.len() == m2.m7_dismissed.len()
@@ -113,7 +121,7 @@ test "property: change_course equals (m8_lost > 0 or dismissed * 5 > answered)" 
         rows.push(mk_row(idx, "2026-12-22T08:00:00Z", "r0", "k0", "reply-undelivered", "", false, false, "", "", true))
         found.insert(idx, false)
     }
-    let m = compute_measures(rows.view_of(), 20u64, found, "2026-12-22T10:00:00")
+    let m = compute_measures(rows.view_of(), 20i64, found, "2026-12-22T10:00:00")
     let expected = add_lost || (dismissed * 5u64 > n)
     assert m.change_course == expected
 }
@@ -156,7 +164,7 @@ test "exhaustive step-order check: all permutations of answer + reply retries + 
                 found.insert(j, false)
             }
         }
-        let m = compute_measures(rows.view_of(), 20u64, found, "2026-12-22T10:00:00")
+        let m = compute_measures(rows.view_of(), 20i64, found, "2026-12-22T10:00:00")
         let want_lost = if pos1 > pos2 { 2u64 } else { 1u64 }
         let want_check = if pos1 > pos2 { 0u64 } else { 1u64 }
         assert m.m8_lost_answers.len() == want_lost

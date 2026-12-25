@@ -130,42 +130,96 @@ pub fn format_utc_secs(epoch_secs: i64) -> str {
     try { std.text.strip_suffix(s, "Z")? } catch { _ => s }
 }
 
-/// Parse an ISO date or date-time using std.time.parse_date / std.time.parse_rfc3339 into YYYY-MM-DDTHH:MM:SS.
-pub fn utc_time(text: str) -> str fails { BadTime } {
-    if text.len() == 10u64 {
-        let d = try { std.time.parse_date(text)? } catch { _ => fail BadTime { input: text.clone() } }
-        return "${std.time.format_date(d)}T00:00:00"
+priv fn is_ascii_digit(c: u8) -> bool {
+    c >= 48u8 && c <= 57u8
+}
+
+priv fn all_digits(b: [u8], lo: u64, hi: u64) -> bool {
+    for i in lo..hi {
+        if !is_ascii_digit(b[i]) { return false }
     }
+    true
+}
+
+/// Parse an ISO date or date-time (including compact YYYYMMDD, HH, HHMM, HHMMSS, and ±HH)
+/// using std.time.parse_date / std.time.parse_rfc3339 into YYYY-MM-DDTHH:MM:SS.
+pub fn utc_time(text: str) -> str fails { BadTime } {
     let bv = std.bytes.of_str(text)
     let b = bv.view_of()
     let n = b.len()
-    if n < 16u64 || (b[10u64] != 84u8 && b[10u64] != 116u8 && b[10u64] != 32u8) {
+    let date_len = if n >= 10u64 && b[4u64] == 45u8 && b[7u64] == 45u8 {
+        10u64
+    } else if n >= 8u64 && all_digits(b, 0u64, 8u64) {
+        8u64
+    } else {
         fail BadTime { input: text.clone() }
     }
-    // Split time-part and optional timezone suffix after index 10 so std.time.parse_rfc3339 can validate & convert.
+    let date_str = if date_len == 10u64 {
+        text[0u64..10u64].clone()
+    } else {
+        "${text[0u64..4u64]}-${text[4u64..6u64]}-${text[6u64..8u64]}"
+    }
+    if n == date_len {
+        let d = try { std.time.parse_date(date_str)? } catch { _ => fail BadTime { input: text.clone() } }
+        return "${std.time.format_date(d)}T00:00:00"
+    }
+    if n <= date_len + 1u64 || (b[date_len] != 84u8 && b[date_len] != 116u8 && b[date_len] != 32u8) {
+        fail BadTime { input: text.clone() }
+    }
+    let t_start = date_len + 1u64
     let tz_at = n
     if b[n - 1u64] == 90u8 || b[n - 1u64] == 122u8 {
         tz_at = n - 1u64
     } else {
-        for i in 11u64..n {
+        for i in t_start..n {
             if b[i] == 43u8 || b[i] == 45u8 {
                 tz_at = i
                 break
             }
         }
     }
-    let out = std.bytes.Bytes.with_capacity(n + 8u64)
-    out.push_bytes(b[0u64..10u64])
+    let t_len = tz_at - t_start
+    if t_len < 2u64 { fail BadTime { input: text.clone() } }
+    let out = std.bytes.Bytes.with_capacity(n + 16u64)
+    out.push_str(date_str)
     out.push_byte(84u8) // 'T'
-    for i in 11u64..tz_at {
-        out.push_byte(if b[i] == 44u8 { 46u8 } else { b[i] }) // ',' -> '.'
+    // Normalize time-of-day: HH, HH:MM, HHMM, HHMMSS(.frac), or HH:MM:SS(.frac) -> HH:MM:SS(.frac)
+    let has_colon = t_len >= 3u64 && b[t_start + 2u64] == 58u8
+    if has_colon {
+        for i in t_start..tz_at {
+            out.push_byte(if b[i] == 44u8 { 46u8 } else { b[i] })
+        }
+        if t_len == 5u64 { out.push_str(":00") }
+    } else if t_len == 2u64 {
+        out.push_bytes(b[t_start..tz_at])
+        out.push_str(":00:00")
+    } else if t_len == 4u64 {
+        out.push_bytes(b[t_start..(t_start + 2u64)])
+        out.push_byte(58u8)
+        out.push_bytes(b[(t_start + 2u64)..tz_at])
+        out.push_str(":00")
+    } else if t_len >= 6u64 {
+        out.push_bytes(b[t_start..(t_start + 2u64)])
+        out.push_byte(58u8)
+        out.push_bytes(b[(t_start + 2u64)..(t_start + 4u64)])
+        out.push_byte(58u8)
+        out.push_bytes(b[(t_start + 4u64)..(t_start + 6u64)])
+        for i in (t_start + 6u64)..tz_at {
+            out.push_byte(if b[i] == 44u8 { 46u8 } else { b[i] })
+        }
+    } else {
+        fail BadTime { input: text.clone() }
     }
-    if tz_at == 16u64 { out.push_str(":00") } // HH:MM -> HH:MM:00
-    if tz_at == n {
-        out.push_byte(90u8) // naive -> UTC 'Z'
-    } else if b[tz_at] == 90u8 || b[tz_at] == 122u8 {
+    let tz_len = n - tz_at
+    if tz_len == 0u64 {
         out.push_byte(90u8)
-    } else if n - tz_at == 5u64 {
+    } else if tz_len == 1u64 && (b[tz_at] == 90u8 || b[tz_at] == 122u8) {
+        out.push_byte(90u8)
+    } else if tz_len == 3u64 {
+        // ±HH -> ±HH:00
+        out.push_bytes(b[tz_at..n])
+        out.push_str(":00")
+    } else if tz_len == 5u64 {
         // ±HHMM -> ±HH:MM
         out.push_bytes(b[tz_at..(tz_at + 3u64)])
         out.push_byte(58u8)
@@ -296,19 +350,31 @@ pub fn parse_decision_rows(text: str, since: str) -> Vec<Row> {
     rows
 }
 
-/// Format round(num / den, 3) matching Python's banker's rounding and JSON float representation.
+/// Format round(num / den, 3) matching Python's exact IEEE-754 binary64 banker's rounding.
 pub fn format_share_3(num: u64, den: u64) -> str {
     if den == 0u64 { return "null" }
-    let scaled = num * 1000u64
-    let q = scaled / den
-    let two_r = (scaled % den) * 2u64
-    let rounded = if two_r > den || (two_r == den && (q % 2u64) == 1u64) { q + 1u64 } else { q }
+    if num == 0u64 { return "0.0" }
+    if num >= den { return "1.0" }
+    let bits = std.f64.to_bits(num.to_f64() / den.to_f64())
+    let exp = ((bits >> 52u64) & 0x7FFu64).to_i64() - 1023
+    let mant = (1u64 << 52u64) | (bits & ((1u64 << 52u64) - 1u64))
+    let s = (52 - exp).to_u64()
+    if s > 64u64 { return "0.0" }
+    let scaled = mant * 1000u64
+    let rounded = if s == 64u64 {
+        if scaled > (1u64 << 63u64) { 1u64 } else { 0u64 }
+    } else {
+        let q = scaled >> s
+        let rem = scaled & ((1u64 << s) - 1u64)
+        let half = 1u64 << (s - 1u64)
+        if rem > half || (rem == half && (q & 1u64) == 1u64) { q + 1u64 } else { q }
+    }
     let whole = rounded / 1000u64
     let frac = rounded % 1000u64
     if frac == 0u64 { return "${whole}.0" }
     let f = if frac < 10u64 { "00${frac}" } else if frac < 100u64 { "0${frac}" } else { "${frac}" }
-    let s = if f.ends_with("00") { f[0u64..1u64].clone() } else if f.ends_with("0") { f[0u64..2u64].clone() } else { f }
-    "${whole}.${s}"
+    let s_str = if f.ends_with("00") { f[0u64..1u64].clone() } else if f.ends_with("0") { f[0u64..2u64].clone() } else { f }
+    "${whole}.${s_str}"
 }
 
 priv fn once_per_run_indices(rows: [Row], outcome: str) -> Vec<u64> {
@@ -338,12 +404,19 @@ priv fn median_int(waits: [f64]) -> Option<i64> {
     .Some((if (n % 2u64) == 1u64 { s[mid] } else { (s[mid - 1u64] + s[mid]) / 2.0 }).to_i64())
 }
 
-pub fn compute_measures(rows: [Row], first: u64, found: Map<u64, bool>, hour_ago: str) -> Measures {
+pub fn compute_measures(rows: [Row], first: i64, found: Map<u64, bool>, hour_ago: str) -> Measures {
     let opened_idx = once_per_run_indices(rows, "opened")
     let answered_idx = once_per_run_indices(rows, "answered")
     let withdrawn_idx = once_per_run_indices(rows, "withdrawn")
     let timeout_idx = once_per_run_indices(rows, "timeout")
-    let win_len = std.num.min(first, answered_idx.len())
+    let ans_len = answered_idx.len()
+    let win_len = if first >= 0 {
+        std.num.min(first.to_u64(), ans_len)
+    } else if first <= -(ans_len.to_i64()) {
+        0u64
+    } else {
+        (ans_len.to_i64() + first).to_u64()
+    }
 
     let waits: Vec<f64> = []
     let per_key = Map.new<str, WaitVal>()
@@ -377,7 +450,7 @@ pub fn compute_measures(rows: [Row], first: u64, found: Map<u64, bool>, hour_ago
         if r.choice_valid_false || r.reason_missing_true { bad = bad + 1u64 }
     }
 
-    let win_size = std.num.max(first, 1u64)
+    let win_size = if first <= 1 { 1u64 } else { first.to_u64() }
     let max_other = 0u64
     let cur_sum = 0u64
     for i in 0u64..is_other.len() {
