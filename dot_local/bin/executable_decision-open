@@ -38,6 +38,7 @@ agent-ops decision-cli.jsonl under XDG_STATE_HOME). The line never holds the inp
 """
 import argparse
 import datetime
+import hashlib
 import json
 import os
 import re
@@ -252,6 +253,23 @@ def plan_record(call, given):
         given, err.strip() or "plan-record gave no reason (exit %s)" % code, PLAN_RECORD_HELP)
 
 
+def open_card_for_key(key):
+    """The open decision card with this exact key, or None (also when `t3 workflow questions` cannot be read)."""
+    code, out, _ = run_t3(["workflow", "questions", "--kind", "decision", "--json"])
+    if code != 0:
+        return None
+    cards = parse_object(out)
+    if not isinstance(cards, list):
+        return None
+    for card in cards:
+        if not isinstance(card, dict):
+            continue
+        data = card.get("request", {}).get("data") if isinstance(card.get("request"), dict) else None
+        if isinstance(data, dict) and data.get("key") == key:
+            return card
+    return None
+
+
 def publish_plan_record(call, key, text):
     """Publish a checked plan record to shartifacts as a draft markdown page: (url, None) on success, else (None, error message)."""
     body = text.replace("\n- ", "\n\n- ", 1) + "\n"
@@ -365,13 +383,26 @@ def do_open(call, separate=False):
         recommendation = payload["recommendation"].strip()
         payload["recommendation"] = "%s%s (%s)" % (recommendation, "" if recommendation[-1] in ".!?" else ".", record_text)
     elif record_kind == "record":
-        url, pub_err = publish_plan_record(call, key, record_text)
-        if pub_err is not None:
-            print("%s: %s" % (PROG, pub_err), file=sys.stderr)
-            return call.finish(EXIT_ERROR, "cli-error")
-        links = list(payload["links"]) if isinstance(payload.get("links"), list) else []
-        links.append({"label": "Plan record", "url": url})
-        payload["links"] = links
+        record_hash = hashlib.sha256(record_text.encode("utf-8")).hexdigest()
+        existing = open_card_for_key(key)
+        if existing is not None:
+            data = existing.get("request", {}).get("data") if isinstance(existing.get("request"), dict) else {}
+            same = (data.get("planRecordHash") == record_hash
+                    or str(data.get("recommendation") or "").endswith(" (%s)" % record_text))
+            if not same:
+                run_id = existing.get("runId") or "unknown"
+                print("%s: an open card for key %s already shows an older plan record (run %s): bump n (and withdraw the old card with `t3 workflow withdraw --run %s --wait decision --reason 'corrected plan record'`) before asking again."
+                      % (PROG, key, run_id, run_id), file=sys.stderr)
+                return call.finish(EXIT_USAGE, "refused-plan-record")
+        else:
+            url, pub_err = publish_plan_record(call, key, record_text)
+            if pub_err is not None:
+                print("%s: %s" % (PROG, pub_err), file=sys.stderr)
+                return call.finish(EXIT_ERROR, "cli-error")
+            links = list(payload["links"]) if isinstance(payload.get("links"), list) else []
+            links.append({"label": "Plan record", "url": url})
+            payload["links"] = links
+        payload["planRecordHash"] = record_hash
     code, out, err = run_t3(["workflow", "start", "decision", "--key", key, "--json", "--input",
                              json.dumps(payload, separators=(",", ":"))])
     call.rec["t3_exit"] = code

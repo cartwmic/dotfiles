@@ -525,7 +525,8 @@ class PlanRecordOnTheCard(Base):
         r = self.open(self.PLAN, real=True, planRecord=str(fx.record(self.tmp / "plan")))
         self.assertEqual(r.returncode, 0, r.stderr)
         url = f"{self.api_base}/view/art-1"
-        self.assertEqual(self.sent(), {**self.PLAN, "links": [*self.PLAN["links"], {"label": "Plan record", "url": url}]},
+        expected_hash = hashlib.sha256(fx.SUMMARY.encode("utf-8")).hexdigest()
+        self.assertEqual(self.sent(), {**self.PLAN, "links": [*self.PLAN["links"], {"label": "Plan record", "url": url}], "planRecordHash": expected_hash},
                          "planRecord is not passed on and recommendation stays short")
         self.assertNotIn("Plan record:", self.sent()["recommendation"])
         self.assertEqual(len(self.published), 1)
@@ -535,10 +536,31 @@ class PlanRecordOnTheCard(Base):
         check, = self.checks()
         self.assertEqual((check["outcome"], check["caller"]), ("ok", "decision-open:" + self.last()["id"]), "one id ties the card's row to the check's")
 
+    def test_retrying_an_open_plan_card_skips_republish_and_refuses_an_older_record(self):
+        first = str(fx.record(self.tmp / "first", messages={fx.MOVE: "in: first", fx.COLOUR: "out: Colours on the dashboard", fx.THANKS: "no ask: x"}))
+        second = str(fx.record(self.tmp / "second", messages={fx.MOVE: "in: second", fx.COLOUR: "out: Colours on the dashboard", fx.THANKS: "no ask: x"}))
+        dispatch = self.fake_t3(DISPATCH)
+        env = {"DECISION_T3_BIN": str(dispatch), "FAKE_START": json.dumps({"id": "run-1", "status": "waiting", "endedAt": None}), "FAKE_QUESTIONS": "[]"}
+        r1 = self.run_cmd(OPEN, stdin=json.dumps({**self.PLAN, "planRecord": first}), env=env)
+        self.assertEqual((r1.returncode, len(self.published)), (0, 1), r1.stderr)
+        first_sent = self.sent()
+        open_cards = json.dumps([{"runId": "run-1", "name": "decision", "request": {"title": "k1", "data": first_sent}}])
+        # Same key and same plan record: no duplicate publish and no new plan_record_url logged.
+        self.calls.unlink()
+        r2 = self.run_cmd(OPEN, stdin=json.dumps({**self.PLAN, "planRecord": first}), env={**env, "FAKE_QUESTIONS": open_cards})
+        self.assertEqual((r2.returncode, len(self.published)), (0, 1), r2.stderr)
+        self.assertNotIn("plan_record_url", self.last())
+        # Same key with a corrected plan record while the older card is open: refused, no publish, no start.
+        self.calls.unlink()
+        r3 = self.run_cmd(OPEN, stdin=json.dumps({**self.PLAN, "planRecord": second}), env={**env, "FAKE_QUESTIONS": open_cards})
+        self.assertEqual((r3.returncode, len(self.published), self.last()["outcome"]), (64, 1, "refused-plan-record"), r3.stderr)
+        self.assertIn("already shows an older plan record (run run-1)", r3.stderr)
+        self.assertEqual([c["argv"][1] for c in self.t3_calls()], ["questions"])
+
     def test_a_failed_shartifact_publish_opens_no_card_and_logs_error(self):
         self.__class__.fail_publish = True
         r = self.open(self.PLAN, planRecord=str(fx.record(self.tmp / "plan")))
-        self.assertEqual((r.returncode, self.t3_calls()), (1, []), r.stderr)
+        self.assertEqual((r.returncode, self.starts()), (1, []), r.stderr)
         self.assertIn("could not publish the plan record to shartifacts", r.stderr)
         self.assertEqual((self.last()["outcome"], self.last()["exit"]), ("cli-error", 1))
         self.assertIn("shartifact-publish failed", self.last()["error"])
@@ -817,7 +839,7 @@ class Logging(Base):
         self.assertEqual([r["outcome"] for r in recs], ["empty", "usage-error", "usage-error"])
 
 
-# gate-mover run B, step B5: decision-open supersedes and decision-close closes cards by item. A fake t3 that answers each subcommand
+# gate-mover run B, step B5: decision-open leaves shared-item cards open and decision-close closes cards by item. A fake t3 that answers each subcommand
 # from the environment, so one test can make the start, the list or a withdraw fail on its own.
 DISPATCH = """argv = sys.argv[1:]
 if argv[:2] == ["workflow", "start"]:
@@ -887,10 +909,43 @@ class Supersede(SupersedeBase):
         self.assertEqual(self.workflow_rows(), [])
 
     def test_two_different_questions_on_one_item_both_stay_open(self):
-        self.cards = [listed_card("old-run", item="item-12"), listed_card("other-run", item="item-13"), listed_card("no-item")]
-        proc = self.open_card(open_card_payload("k2", item="item-12"), real=True)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(self.subcommands(), [["workflow", "start"]], "opening a second question on the same item lists and withdraws nothing")
+        state = self.tmp / "open-cards.json"
+        state.write_text("[]", encoding="utf-8")
+        stateful = self.fake_t3(f"""
+import pathlib
+path = pathlib.Path({str(state)!r})
+cards = json.loads(path.read_text(encoding="utf-8"))
+argv = sys.argv[1:]
+if argv[:2] == ["workflow", "start"]:
+    payload = json.loads(argv[argv.index("--input") + 1])
+    key = payload["key"]
+    existing = next((c for c in cards if c["request"]["data"]["key"] == key), None)
+    if existing:
+        sys.stdout.write(json.dumps({{"id": existing["runId"], "status": "waiting"}}))
+    else:
+        run_id = f"run-{{len(cards) + 1}}"
+        cards.append({{"runId": run_id, "name": "decision", "request": {{"title": key, "data": payload}}}})
+        path.write_text(json.dumps(cards), encoding="utf-8")
+        sys.stdout.write(json.dumps({{"id": run_id, "status": "waiting"}}))
+    sys.exit(0)
+if argv[:2] == ["workflow", "questions"]:
+    sys.stdout.write(path.read_text(encoding="utf-8"))
+    sys.exit(0)
+if argv[:2] == ["workflow", "withdraw"]:
+    run_id = argv[argv.index("--run") + 1]
+    cards = [c for c in cards if c["runId"] != run_id]
+    path.write_text(json.dumps(cards), encoding="utf-8")
+    sys.stdout.write("{{}}")
+    sys.exit(0)
+sys.exit(9)
+""")
+        env = {"DECISION_T3_BIN": str(stateful)}
+        p1 = self.open_card({**open_card_payload("q1-20261225-1", item="item-12"), "decision": "Keep the first rule?"}, env, real=True)
+        p2 = self.open_card({**open_card_payload("q2-20261225-1", item="item-12"), "decision": "Drop the second check?"}, env, real=True)
+        self.assertEqual((p1.returncode, p2.returncode), (0, 0), p1.stderr + p2.stderr)
+        waiting = json.loads(state.read_text(encoding="utf-8"))
+        self.assertEqual([(c["runId"], c["request"]["data"]["key"], c["request"]["data"]["item"]) for c in waiting],
+                         [("run-1", "q1-20261225-1", "item-12"), ("run-2", "q2-20261225-1", "item-12")])
         self.assertEqual(self.withdraws(), [])
         self.assertEqual(self.workflow_rows(), [])
 
