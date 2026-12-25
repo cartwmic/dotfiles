@@ -321,7 +321,7 @@ hour = 5.6;
 await scan();
 same([slotRows().at(-1).outcome, slotRows().at(-1).trigger, slotCoordSends().length], ['told', 'room-returned:antigravity', 3], 'second genuine weekly headroom recovery wakes again');
 
-// 5. Settlement with waiting items but no eligible model keeps the trigger pending until a later hourly scan produces a pick.
+// 5. Settlement with waiting items but no eligible model keeps the trigger pending and fires on the next ten-minute scan once a model opens (without waiting for the next hourly scan).
 setPick({
   actionId: 'act-6',
   pick: null,
@@ -345,9 +345,9 @@ setPick({
     { name: 'neon', instanceId: 'antigravity', eligible: true, headroomPerHour: 0.60 },
   ],
 });
-hour = 6.9;
+hour = 6.0;
 await scan();
-same([slotRows().at(-1).outcome, slotRows().at(-1).trigger, slotRows().at(-1).pick_item, slotCoordSends().length], ['told', 'lead-settled', 'AGENT-300', 4], 'next hourly scan fires the pending settlement wake once a model becomes eligible');
+same([slotRows().at(-1).outcome, slotRows().at(-1).trigger, slotRows().at(-1).pick_item, slotCoordSends().length], ['told', 'lead-settled', 'AGENT-300', 4], 'ten-minute scan fires the pending settlement wake as soon as a model becomes eligible');
 
 // 6. Failed lead-next still records the shared LEAD_NEXT_ACTION_ID on the unavailable row.
 const failBin = fakeBin('lead-next-fail', 'echo "plane down" >&2; exit 1');

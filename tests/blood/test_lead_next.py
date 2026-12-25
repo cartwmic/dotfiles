@@ -268,7 +268,22 @@ class LeadNextCli(unittest.TestCase):
             {"driver": "antigravity", "key": "kg", "kind": "weekly", "scope": "", "state": "ok", "left": 54.4, "headroomPerHour": 0.74, "mayUsePerHour": 1.39, "sessionLeft": 50.0, "resetsAt": "2026-12-26T22:04:19Z", "ageMinutes": 5},
             {"driver": "codex", "key": "kx", "kind": "weekly", "scope": "", "state": "ok", "left": 50.0, "headroomPerHour": 1.50, "mayUsePerHour": 1.50, "sessionLeft": 90.0, "resetsAt": "2026-12-25T07:00:00Z", "ageMinutes": 0},
         ])
-        r = self.run_cli("--json", now="2026-12-25T07:15:00Z")
+        # Over-budget Claude skips hard-build and picks normal job on Google; verify JSON contract fields read by watchdog even when 5h-blocked.
+        self._write_allowances("2026-12-25T07:00:00Z", [
+            {"driver": "claudeAgent", "key": "kc", "kind": "weekly", "scope": "", "state": "low", "left": 10.0, "headroomPerHour": -0.50, "mayUsePerHour": 0.84, "sessionLeft": 80.0, "resetsAt": "2026-12-26T02:00:00Z", "ageMinutes": 2},
+            {"driver": "antigravity", "key": "kg", "kind": "weekly", "scope": "", "state": "ok", "left": 54.4, "headroomPerHour": 0.74, "mayUsePerHour": 1.39, "sessionLeft": 8.0, "sessionResetsAt": "2026-12-25T07:20:00Z", "resetsAt": "2026-12-26T22:04:19Z", "ageMinutes": 2},
+        ])
+        r_5h = self.run_cli("--json", now="2026-12-25T07:15:00Z")
+        self.assertEqual(r_5h.returncode, 0, r_5h.stderr)
+        d_5h = json.loads(r_5h.stdout)
+        self.assertIsNone(d_5h["pick"])
+        by_inst = {m["instanceId"]: m for m in d_5h["models"]}
+        self.assertFalse(by_inst["antigravity"]["eligible"])
+        self.assertAlmostEqual(by_inst["antigravity"]["headroomPerHour"], 0.74)
+        self.assertAlmostEqual(by_inst["claudeAgent"]["headroomPerHour"], -0.50)
+
+        # After 5h reset at 07:20Z, Google becomes eligible and picks normal job while skipping hard-build.
+        r = self.run_cli("--json", now="2026-12-25T07:25:00Z")
         self.assertEqual(r.returncode, 0, r.stderr)
         data = json.loads(r.stdout)
         self.assertEqual(data["pick"]["item"]["key"], "AGENT-801")

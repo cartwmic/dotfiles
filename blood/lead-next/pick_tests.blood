@@ -82,8 +82,9 @@ test "5h session floor blocks <15% until reset and multi-account picks roomiest"
         al("claudeAgent", "kc2", 50.0, .Some(0.55), .Some(1.00), .Some(60.0), .None, .Some("2026-12-26T02:00:00Z"), .Some(5.0)),
         al("antigravity", "kg", 60.0, .Some(1.20), .Some(1.50), .Some(7.0), .Some("2026-12-25T08:00:00Z"), .Some("2026-12-26T22:00:00Z"), .Some(5.0)),
     ]
-    let (c1, _) = pick_model(rot(), rows, Map.new(), now_ns, .Some(now_ns), .None)
+    let (c1, st1) = pick_model(rot(), rows, Map.new(), now_ns, .Some(now_ns), .None)
     assert c1 is .Some(m) && m.name == "opus" && m.account_key == "kc2"
+    assert !st1[1].eligible && st1[1].headroom_per_hour is .Some(h) && h > 1.1 && st1[1].instance_id == "antigravity"
 
     let after_ns = std.time.parse_rfc3339("2026-12-25T08:05:00Z")?.ns
     let (c2, _) = pick_model(rot(), rows, Map.new(), after_ns, .Some(now_ns), .None)

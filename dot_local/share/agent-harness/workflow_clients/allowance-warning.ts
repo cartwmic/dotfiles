@@ -101,7 +101,7 @@ async function wakeOnSlotOpen(now: number): Promise<string> {
     const scanTrigger = allowanceAt > (state.lastAllowanceAt || now - SLOT_WAKE_LOOKBACK_MS);
     const nextSettled = newestSettled || state.lastSettledAt;
     const nextAllowanceAt = Math.max(allowanceAt, state.lastAllowanceAt);
-    if (!settledTrigger && !scanTrigger) {
+    if (!settledTrigger && !scanTrigger && !state.pendingTrigger) {
       if (nextSettled !== state.lastSettledAt || nextAllowanceAt !== state.lastAllowanceAt) saveSlotWakeState({ ...state, lastSettledAt: nextSettled, lastAllowanceAt: nextAllowanceAt });
       return settleQueryErr ? row("unavailable", `settled-lead query failed: ${settleQueryErr}`) : "quiet";
     }
