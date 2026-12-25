@@ -149,6 +149,19 @@ describe("one message until the reset", () => {
     assert.deepEqual(texts(run(t3(account("claudeAgent", [{ used: 95, resetsAt: at(58) }])), { marks: marksOf(below10) })), []);
     // Exhaustion still warns once.
     assert.equal(texts(run(t3(account("claudeAgent", [{ used: 100, resetsAt: at(58) }])), { marks: marksOf(below10) })).length, 1);
+    // A legacy "low" mark saved at <=90% used (from before "pace" existed) still lets the below-10% warning fire.
+    const legacyMarks: Marks = { [key]: { stage: "low", resetsAt: at(58), usedPercent: 80 } };
+    const upgraded = run(t3(account("claudeAgent", [{ used: 92, resetsAt: at(58) }])), { marks: legacyMarks });
+    assert.equal(upgraded.notices.length, 1);
+    assert.equal(upgraded.notices[0]!.mark.stage, "low");
+    // A pending below-10% retry uses fresh run-out forecast text even once <24h remain (stage shifts from "low" to "pace").
+    const pendingLow: Marks = { [key]: { stage: "low", resetsAt: at(23), usedPercent: 92, pending: ["coordinator"], pendingText: "old reassurance", pendingName: "Claude weekly allowance" } };
+    const retried = run(t3(account("claudeAgent", [{ used: 96, resetsAt: at(23) }])), {
+      marks: pendingLow,
+      history: [{ at: at(-2), account: key, usedPercent: 92, resetsAt: at(23) }],
+    });
+    assert.deepEqual(retried.notices.map((n) => n.targets), [["coordinator"]]);
+    assert.match(retried.notices[0]!.text, /runs out .* uses 2\.0 points an hour, may use 0\.2\.$/);
   });
 
   it("a reset time that moves by seconds is the same reset", () => {

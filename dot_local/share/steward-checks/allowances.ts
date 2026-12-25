@@ -241,8 +241,10 @@ export function judge({ now, t3, hub = [], history, marks, test = false }: Judge
   });
 
   // A mark holds until the allowance's reset. A reading that is missing now changes nothing; a moved reset or a fall in use ends it.
+  // A legacy `"low"` mark saved at `<= 90%` used came from a pace warning before `"pace"` existed; treat it as `"pace"` so `< 10%` still warns.
   const kept: Marks = {};
-  for (const [key, mark] of Object.entries(marks)) {
+  for (const [key, rawMark] of Object.entries(marks)) {
+    const mark: Mark = rawMark.stage === "low" && rawMark.usedPercent <= 100 - LOW_PERCENT ? { ...rawMark, stage: "pace" } : rawMark;
     const a = usable.find((u) => u.key === key);
     if (a === undefined) {
       if (Date.parse(mark.resetsAt) > now) kept[key] = mark;
@@ -269,7 +271,7 @@ export function judge({ now, t3, hub = [], history, marks, test = false }: Judge
       kept[key] = rest;
       continue;
     }
-    const current = seenNow?.stage === mark.stage ? seenNow : undefined;
+    const current = seenNow && (mark.stage === "used up" ? seenNow.stage === "used up" : seenNow.log.state === "low") ? seenNow : undefined;
     const text = current?.text ?? mark.pendingText;
     if (!text) continue;
     retryNotices.push({

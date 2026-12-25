@@ -1,6 +1,6 @@
 # allowance-warning
 
-One message in Main and the Coordinator before a weekly or monthly allowance that T3 shows (Claude, Codex, Antigravity, Cursor) runs out. The watchdog on omarchy reads the numbers once an hour. No model runs.
+Warnings in Main and the Coordinator before a weekly or monthly allowance that T3 shows (Claude, Codex, Antigravity, Cursor) runs out. The watchdog on omarchy reads the numbers once an hour. No model runs.
 
 You get a message when an allowance
 
