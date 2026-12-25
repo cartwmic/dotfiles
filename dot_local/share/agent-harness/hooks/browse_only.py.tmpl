@@ -328,6 +328,10 @@ def _in_cwd(path, cwd):
 def _bare_glob(path):
     """No component of the path carries a literal character (each is only * and ?)."""
     return not any(c.replace("*", "").replace("?", "") for c in path.split("/") if c)
+
+
+_CTRL_OPEN = frozenset({"if", "while", "until", "case"})
+_CTRL_CLOSE = frozenset({"fi", "done", "esac"})
 {{- if eq .profile "personal" }}
 
 
@@ -339,6 +343,50 @@ _BROWSER_WORDS = re.compile(r"chrom|firefox|mozilla|librewolf|brave|microsoft[ -
 _PIECES = re.compile(r"[\s\x22\x27`(),;:=|<>&!{}]")
 _CD, _CD_PIPED = re.compile(r"\b(?:cd|pushd|popd)\b"), re.compile(r"\b(?:cd|pushd|popd)\b[^;&\n]*\|")
 _GROUP, _BACKGROUND = re.compile(r"(?<!\$)\(|\{\s"), re.compile(r"(?<![&><])&(?![&>\d])")
+_VAR_REF = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
+_ASSIGN_BUILTINS = frozenset({"export", "local", "declare", "typeset", "readonly"})
+
+
+def _expand_vars(word, env_vars):
+    """Expand $NAME and ${NAME} from shell variables assigned earlier in the same command."""
+    if not env_vars or "$" not in word:
+        return word
+    return _VAR_REF.sub(lambda m: env_vars.get(m.group(1) or m.group(2), m.group(0)), word)
+
+
+def _update_vars(env_vars, raw_words, exe, args, left_out, uncond, lost, home):
+    """Track simple shell variable assignments so known paths ($N/...) resolve instead of reading as `..`.
+    HOME is never overwritten. Dynamic, conditional (when lost=True), unset, read and loop vars are dropped."""
+    def apply_assign(word):
+        name, _, val = word.partition("=")
+        if name.endswith("+"):
+            env_vars.pop(name[:-1], None)
+            return
+        if name == "HOME":
+            return
+        if left_out or (lost and not uncond) or any(tok in val for tok in ("$(", "`", "*", "?")):
+            env_vars.pop(name, None)
+            return
+        expanded = _expand(_expand_vars(val, env_vars), home)
+        if "$" in expanded:
+            env_vars.pop(name, None)
+        else:
+            env_vars[name] = expanded
+
+    if exe is None:
+        for w in raw_words:
+            if _ASSIGN.match(w):
+                apply_assign(w)
+    elif exe in _ASSIGN_BUILTINS:
+        for w in args:
+            if _ASSIGN.match(w):
+                apply_assign(w)
+    elif exe in ("unset", "read"):
+        for w in args:
+            if not w.startswith("-"):
+                env_vars.pop(w, None)
+    elif exe == "for" and args:
+        env_vars.pop(args[0], None)
 
 
 def _cd_may_end(text):
@@ -369,7 +417,7 @@ def _reaches_profile(word, home, cwd=None):
         for offset in range(len(comps) - len(dcomps) + 1):
             part = comps[offset:offset + len(dcomps)]
             if all(map(_comp_glob_matches, part, dcomps)):
-                if not _bare_glob("/".join(part)):
+                if not any("*" in p or "?" in p for p in part):
                     return True
                 before.append(("/" if path.startswith("/") else "") + "/".join(comps[:offset]))
     if before and _BROWSER_WORDS.search(path):
@@ -378,7 +426,7 @@ def _reaches_profile(word, home, cwd=None):
     if len(pieces) > 1:  # code, a text or --flag=PATH: judge each path in it, from the cd folder and from an unknown one (ssh)
         if any(_reaches_profile(piece, home, where) for piece in pieces for where in (None, cwd)):
             return True
-        if not word.startswith("/"):  # else it can also be one path with a space in it
+        if not path.startswith("/") and all(_PIECES.search(folder) for folder in before):  # else it can also be one path with a space in it
             return False
     if before and _bare_glob(_normalize(word)) and not path.startswith("/"):
         return False  # `*/*` in an unknown folder, as in a `case` pattern, names nothing
@@ -497,6 +545,8 @@ def _scan_shell(text):
     word = []
     pending = []  # redirect op waiting for its target word
     body_ends = {}  # index of the newline that ends a heredoc's line -> index after that heredoc's body
+    sep_before = ""
+    depth, brace_depth, ctrl_depth = 0, 0, 0
 
     def end_word():
         if word:
@@ -511,15 +561,31 @@ def _scan_shell(text):
             else:
                 words.append(w)
 
-    def end_command():
+    def end_command(sep_after=""):
+        nonlocal sep_before, brace_depth, ctrl_depth
         end_word()
         if words or redirects or heredocs:
+            for w in words:
+                if w == "{":
+                    brace_depth += 1
+                elif w == "}":
+                    brace_depth = max(0, brace_depth - 1)
+                elif w in _CTRL_OPEN:
+                    ctrl_depth += 1
+                elif w in _CTRL_CLOSE:
+                    ctrl_depth = max(0, ctrl_depth - 1)
+                elif not _ASSIGN.match(w) and w not in _SHELL_KEYWORDS:
+                    break
+            uncond = (depth == 0 and brace_depth == 0 and ctrl_depth == 0
+                      and sep_before in ("", ";", "\n") and sep_after not in ("|", "&"))
             commands.append({"words": list(words), "redirects": list(redirects),
-                             "heredocs": list(heredocs), "left_out": bool(left_out)})
+                             "heredocs": list(heredocs), "left_out": bool(left_out), "uncond": uncond})
         del left_out[:]
         del words[:]
         del redirects[:]
         del heredocs[:]
+        if sep_after:
+            sep_before = sep_after
 
     def flush_nested(inner):
         end_word()
@@ -693,15 +759,15 @@ def _scan_shell(text):
             i += 1
             continue
         if c == "\n" and i in body_ends:
-            end_command()
+            end_command("\n")
             i = body_ends.pop(i)
             continue
         if c == "\n" or c == ";":
-            end_command()
+            end_command(c)
             i += 1
             continue
         if text[i:i + 2] in ("&&", "||"):
-            end_command()
+            end_command(text[i:i + 2])
             i += 2
             continue
         if c in "<>" or (c == "&" and text[i:i + 2] == "&>"):
@@ -726,22 +792,26 @@ def _scan_shell(text):
                 del pending[:]
                 i = j
                 continue
-            end_command()
+            end_command(c)
             i += 1
             continue
         if c == "(" and text[i:i + 2] == "((" and not word and not words and not pending:
-            depth, j = 2, i + 2
-            while j < n and depth:
-                depth += 1 if text[j] == "(" else -1 if text[j] == ")" else 0
+            depth_arith, j = 2, i + 2
+            while j < n and depth_arith:
+                depth_arith += 1 if text[j] == "(" else -1 if text[j] == ")" else 0
                 j += 1
             inner = text[i + 2:j - 2]
-            if depth == 0 and text[j - 2:j] == "))" and ";" not in inner:
+            if depth_arith == 0 and text[j - 2:j] == "))" and ";" not in inner:
                 nested.extend(_expansions(inner))  # an arithmetic command runs only the substitutions inside it
                 i = j
                 continue
         if c in "()":
             end_word()
-            end_command()
+            end_command(c)
+            if c == "(":
+                depth += 1
+            else:
+                depth = max(0, depth - 1)
             i += 1
             continue
         word.append(c)
@@ -1090,26 +1160,32 @@ def _direct_script_code(fullword, exe, read_text):
 
 
 {{ if eq .profile "personal" -}}
-def _decide_shell(text, read_text, home, cwd=None, lost=False):
+def _decide_shell(text, read_text, home, cwd=None, lost=False, env_vars=None):
     """Refuse (rule, fragment, reason) or None. cwd is the directory an enclosing command already
     changed to; None is unknown, and a relative name from an unknown directory names nothing. With lost,
-    every cd leads to a folder that nobody knows."""
-    if not lost and _cd_may_end(text):  # judged twice: as if each cd were lost, and in the folder each cd names
-        r = _decide_shell(text, read_text, home, cwd, lost=True)
+    every cd leads to a folder that nobody knows and conditional/grouped assignments are dropped."""
+    commands, nested = _scan_shell(text)
+    env_vars = dict(env_vars) if env_vars else {}
+    if not lost and (_cd_may_end(text) or any(not cmd["uncond"] and any(_ASSIGN.match(w) for w in cmd["words"]) for cmd in commands)):
+        r = _decide_shell(text, read_text, home, cwd, lost=True, env_vars=env_vars)
         if r:
             return r
 {{- else -}}
 def _decide_shell(text, read_text, home, cwd=None):
     """Refuse (rule, fragment, reason) or None. cwd is the directory an enclosing command already
     changed to; None is unknown, and a relative name from an unknown directory names nothing."""
-{{- end }}
     commands, nested = _scan_shell(text)
+{{- end }}
     seen = [cwd]  # every directory this text runs in: nested texts are judged in each of them
     earlier = []  # words and heredoc bodies of the commands before this one: what a pipe feeds an interpreter's stdin
     prev = None  # the directory before the last cd, for cd -
     stack = []  # pushd directories, for popd
     for cmd in commands:
+{{- if eq .profile "personal" }}
+        words = [_expand(_expand_vars(w, env_vars), home) for w in cmd["words"]]
+{{- else }}
         words = [_expand(w, home) for w in cmd["words"]]
+{{- end }}
         feeds = [" ".join(words[1:])] + words[1:] + list(cmd["heredocs"])
         if not words:
             continue
@@ -1119,9 +1195,16 @@ def _decide_shell(text, read_text, home, cwd=None):
                 if r:
                     return r
         exe, args, fullword = _resolve_exe(words)
+        written = cmd["words"]
         if exe is None:
+{{- if eq .profile "personal" }}
+            _update_vars(env_vars, written, None, (), cmd["left_out"], cmd["uncond"], lost, home)
+{{- end }}
             earlier.extend(feeds)
             continue
+{{- if eq .profile "personal" }}
+        _update_vars(env_vars, written, exe, written[len(written) - len(args):], cmd["left_out"], cmd["uncond"], lost, home)
+{{- end }}
         if exe in ("cd", "pushd", "popd"):
             if exe == "popd":
                 cwd, prev = (stack.pop() if stack else None), cwd
@@ -1203,7 +1286,11 @@ def _decide_shell(text, read_text, home, cwd=None):
         earlier.extend(feeds)
     for text_inside in nested:
         for where in dict.fromkeys(seen):
+{{- if eq .profile "personal" }}
+            r = _decide_shell(text_inside, read_text, home, where, env_vars=env_vars)
+{{- else }}
             r = _decide_shell(text_inside, read_text, home, where)
+{{- end }}
             if r:
                 return r
     return None

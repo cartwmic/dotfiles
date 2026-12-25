@@ -22,6 +22,24 @@ E
 grep -n 'copies' {home}/.local/state/runs.jsonl | tail -1 | cut -c1-250; for i in one two; do echo $i | sed -n 1p | cut -c1-45; done"""
 READS_ITS_REQUEST = """cd {home}/work; F=$(ls */the-request.json */*/the-request.json the-request.json 2>/dev/null | head -1); echo $F; python3 -c "
 import json,sys;print(json.dumps(json.load(open(sys.argv[1])),indent=1,ensure_ascii=False))" $F; W={home}/trees/one; git -C $W show origin/main:tests/a/test_a.py | sed -n 140,180p"""
+# Two real non-browser study commands refused on 24 and 25 December (AGENT-626), with names anonymized and {home} substituted.
+STUDY_JUDGE_SCRIPT = """N={home}/.t3/scratch/study; python3 -I - <<'E'
+import json, random
+p = '{home}/.t3/scratch/study/tools/judge_job.py'; s = open(p).read()
+s = s.replace('max_workers=4', 'max_workers=1', 1)
+open(p, 'w').write(s)
+E
+cat > $N/tools/judge_all.sh <<'E'
+#!/bin/sh
+while read -r spec; do echo "$spec"; done < "$1"
+E
+python3 -I $N/tools/judge_job.py --dry-run $(head -1 $N/runs/lists/judges-1.txt); python3 -I - <<'E'
+import glob
+for p in glob.glob('{home}/.t3/scratch/study/runs/judge/pln/*/*/job/kgate.toml')[:1]:
+    print([l for l in open(p) if 'KEY' not in l])
+E
+grep -rn 'medium\\|MODEL' $N/runs/judge/pln/*/*/job/judge.env 2>/dev/null | head -3; ls $N/runs/judge/pln/*/*/job | head -20"""
+STUDY_FROZEN_LIST = """N={home}/.t3/scratch/study; O={home}/.t3/scratch/study-old; head -c 1500 $N/stubs/bin/kgate; echo -----; head -c 1500 $N/stubs/bin/pkill; ls -a $N $N/frozen/home $N/frozen/home/.config/*; ls $N/frozen; grep -rn "frozen/home" $N/*.md | head -5; df -h /home | tail -1"""
 
 
 class Line13(HookCase):
@@ -51,7 +69,11 @@ class Line13(HookCase):
 
     def test_line_13_plain_file_reads_are_allowed(self):
         home = str(self.home)
-        self.allowed(LISTS_INSTALLS.replace("{home}", home), READS_ITS_REQUEST.replace("{home}", home), "cat docs/*/*", "ls /srv/data/*/*", "ls /etc/*/*", "ls /var/log/*/*", "wc -l ~/git/notes/*/*",
+        self.allowed(LISTS_INSTALLS.replace("{home}", home), READS_ITS_REQUEST.replace("{home}", home),
+                     STUDY_JUDGE_SCRIPT.replace("{home}", home), STUDY_FROZEN_LIST.replace("{home}", home),
+                     "cat docs/*/*", "ls /srv/data/*/*", "ls /etc/*/*", "ls /var/log/*/*", "wc -l ~/git/notes/*/*",
+                     "ls ~/work/frozen/home/.config/*", "ls /tmp/fakehome/.config/*",
+                     "N=~/work/sub; ls $N/*/*; ls ${N}/nested/*/*", "export N=~/work/sub; ls $N/.config/*",
                      "python3 -c \"import glob; print(glob.glob('runs/*/*/result.json'))\"", "rg -- --remote-debugging-port docs/", "cd tests && wc -l fixtures/*/*",
                      "cd $(git rev-parse --show-toplevel) && ls */*")
 
@@ -89,7 +111,13 @@ class WhatAWildcardReaches(HookCase):
 
     def test_a_folder_that_cannot_be_told_is_treated_as_a_home(self):
         for command in ("cat $D/*/*", "cat $D/../other/*/*", "cat ~other/*/*", "cat ~other/../other/*/*", "cat ../other/*/*", "cd $D && cat other/*/*", "cd .. && cat other/*/*", "cat /var/lib/*/*/x",
-                        "tar c '/Volumes/My Disk/other/*/*'", "ssh host 'cat /home/other/*/*/x'", "rsync -a --include=/home/other/*/*/x . /tmp/y", "F=$(ls */*/x); cd /tmp/y"):
+                        "tar c '/Volumes/My Disk/other/*/*'", "ssh host 'cat /home/other/*/*/x'", "rsync -a --include=/home/other/*/*/x . /tmp/y", "F=$(ls */*/x); cd /tmp/y",
+                        "ls ~/.config/*", "ls /home/other/.config/*", "ls .config/*", "cd ~/.config && ls *",
+                        "N=~; ls $N/.config/*", "N=/home/other; ls $N/*/*", "N=~/.config/chromium; cat $N/Default/Cookies",
+                        "(N=/tmp/safe; echo hi); ls $N/*/*", "false || N=/tmp/safe; ls $N/*/*",
+                        "N=/tmp/safe; unset N; ls $N/*/*", "N=/tmp/safe; N=$(echo /home/other); ls $N/*/*",
+                        "HOME=/tmp/safe; cat $HOME/.config/chromium/Default/Cookies",
+                        "cat ~/work/frozen/home/.config/chromium/Default/Cookies"):
             with self.subTest(command=command):
                 self.assert_refused(self.run_command(command), command)
 
