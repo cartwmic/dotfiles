@@ -73,12 +73,11 @@ class AntigravityVouchHooks(unittest.TestCase):
         self.assertEqual([h for h in groups[1]["hooks"] if "vouch_adapter.py" in h["command"]], [{"type": "command", "command": COMMAND, "timeout": 90}])
         self.assertEqual(adapter_commands(self.personal), [COMMAND])
 
-    def test_the_adapter_comes_after_the_shell_and_browse_only_guards(self):
+    def test_the_adapter_comes_after_the_shell_and_caller_guards(self):
         got = commands(self.personal)
         self.assertEqual(len(got), 4)
         self.assertIn("antigravity_guard.py", got[0])
         self.assertIn("caller_limits.py", got[1])
-        self.assertIn("browse_only_antigravity.py", got[1])
         self.assertEqual(got[2], COMMAND)
         self.assertIn("t3_text_gate.py", got[3])
 
@@ -93,7 +92,7 @@ class AntigravityVouchHooks(unittest.TestCase):
     def test_work_render_holds_no_trace_of_the_adapter(self):
         for word in ("vouch", "vouch", "shartifact", "vouch_adapter"):
             self.assertNotIn(word, self.work_text)
-        self.assertEqual(len(commands(json.loads(self.work_text))), 2)
+        self.assertEqual(len(commands(json.loads(self.work_text))), 1)
 
     def test_work_render_is_byte_identical_to_a_template_without_the_personal_adapter_blocks(self):
         cut = without_personal_vouch(self.tmpl)
@@ -218,7 +217,7 @@ class AntigravityVouchCalls(unittest.TestCase):
                 self.assertEqual(ask(name, args), expected)
 
     def test_what_a_crash_answers_for_each_kind_of_call(self):
-        mapping = self.hooks / "browse_only_antigravity.py"
+        mapping = self.hooks / "antigravity_payload.py"
         self.addCleanup(mapping.write_bytes, mapping.read_bytes())
         mapping.write_text("raise SystemError\n")
 
@@ -281,7 +280,7 @@ class AntigravityVouchCalls(unittest.TestCase):
                 self.assertGreater(self.log.read_text().count("\n"), before)  # every such call leaves a row
 
     def test_a_broken_mapping_refuses_publications_and_nothing_else(self):
-        mapping = self.hooks / "browse_only_antigravity.py"
+        mapping = self.hooks / "antigravity_payload.py"
         self.addCleanup(mapping.write_bytes, mapping.read_bytes())
         mapping.write_text("raise SystemError\n")
         page = {"title": "Page", "kind": "markdown", "content": "<!-- vouched-file: %s -->\nchecked page" % self.page}

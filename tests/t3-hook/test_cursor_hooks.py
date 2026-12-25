@@ -29,8 +29,6 @@ def printing_hook(payload):
 
 OLDER_SRC = "process.exit(1);\n"
 GUARD = {"command": ('python3 -I' if sys.platform == "darwin" else '/usr/bin/python3 -I -B') + ' "$HOME/.cursor/hooks/shell_guard.py"', "matcher": "Shell"}
-# The browse-only guard (tests/browse-only covers it) is added after the Shell guard on every profile.
-BROWSE_GUARD = {"command": '/usr/bin/python3 -I -B "$HOME/.cursor/hooks/browse_only_guard.py"', "matcher": "^(Shell|Read|MCP:.*|CallDynamicTool)$"}
 # The personal profile also gets the agent-check relay (afterAgentResponse saves the reply, stop checks it); the work profile gets neither entry.
 RELAY_AFTER = {"command": 'python3 -I "$HOME/.local/share/agent-harness/hooks/cursor_agent_check.py" after-response', "timeout": 10}
 RELAY_STOP = {"command": 'python3 -I "$HOME/.local/share/agent-harness/hooks/cursor_agent_check.py" stop', "timeout": 30}
@@ -121,7 +119,7 @@ class CursorHooksModifyTest(unittest.TestCase):
         r = subprocess.run(["sh", "-c", script], input=json.dumps(existing), capture_output=True, text=True, timeout=30)
         self.assertEqual(r.returncode, 0)
         self.assertIn("WARN", r.stderr)
-        self.assertEqual(json.loads(r.stdout), {"version": 1, "hooks": {"sessionStart": [{"command": "echo keep"}], "preToolUse": [GUARD, BROWSE_GUARD]}})
+        self.assertEqual(json.loads(r.stdout), {"version": 1, "hooks": {"sessionStart": [{"command": "echo keep"}], "preToolUse": [GUARD]}})
 
     def test_missing_or_removed_cleans_only_ours(self):
         existing = {"version": 1, "hooks": {"beforeSubmitPrompt": [{"command": "echo user"}, {"command": "node /x/src/t3-coordinator/hook.ts --cursor"}]}}
@@ -130,7 +128,7 @@ class CursorHooksModifyTest(unittest.TestCase):
         self.assertEqual((r.returncode, r.stderr), (0, ""))
         self.assertEqual(
             without_t3_text(json.loads(r.stdout)),
-            {"version": 1, "hooks": {"beforeSubmitPrompt": [{"command": "echo user"}], "preToolUse": [GUARD, BROWSE_GUARD, VOUCH_PRE], "afterAgentResponse": [RELAY_AFTER], "stop": [RELAY_STOP]}},
+            {"version": 1, "hooks": {"beforeSubmitPrompt": [{"command": "echo user"}], "preToolUse": [GUARD, VOUCH_PRE], "afterAgentResponse": [RELAY_AFTER], "stop": [RELAY_STOP]}},
         )
 
     def test_one_shell_guard_entry_beside_the_t3_entries_and_a_foreign_one_on_every_checkout(self):

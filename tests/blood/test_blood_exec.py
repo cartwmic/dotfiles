@@ -78,6 +78,11 @@ class BloodExecDispatchTests(unittest.TestCase):
         self.assertEqual(r2.stdout, "BLOOD|0\n")
 
         # Case 3: login shell (bash -lc) with ~/.local/bin ahead of ~/.local/share/blood/bin
+        # Write ~/.profile so Debian's /etc/profile (which resets PATH) still mirrors a real user login shell.
+        (self.home / ".profile").write_text(
+            'export PATH="$HOME/.local/bin:$HOME/.local/share/blood/bin:$PATH"\n',
+            encoding="utf-8",
+        )
         env = {
             "HOME": str(self.home),
             "PATH": f"{self.local_bin}:{self.blood_bin}:/usr/bin:/bin",
@@ -126,15 +131,18 @@ class BloodExecDispatchTests(unittest.TestCase):
         self.assertEqual(r4.stdout, "FALLBACK|2|--fb-flag|nohome\n")
 
     def test_rejects_bad_usage_and_path_traversal(self) -> None:
+        # Install sibling agent-refuse next to blood-exec and omit ~/.local/bin from PATH to prove
+        # full-path invocation still logs and exits 2 without AGENT_REFUSE set.
+        shutil.copy2(AGENT_REFUSE, self.local_bin / "agent-refuse")
+        (self.local_bin / "agent-refuse").chmod(0o755)
         guard_log = self.tmp / "guard.jsonl"
         env = {
             "HOME": str(self.home),
             "PATH": "/usr/bin:/bin",
-            "AGENT_REFUSE": str(AGENT_REFUSE),
             "AGENT_HARNESS_GUARD_LOG": str(guard_log),
         }
         for bad_args in ([], ["a", "b"], ["bad/name", "echo", "--"], ["..", "echo", "--"], ["demo", "--"], ["demo", "echo", "no-sep"]):
-            r = subprocess.run([str(BLOOD_EXEC), *bad_args], env=env, capture_output=True, text=True, timeout=30)
+            r = subprocess.run([str(self.local_bin / "blood-exec"), *bad_args], env=env, capture_output=True, text=True, timeout=30)
             self.assertEqual(r.returncode, 2, (bad_args, r.stderr))
             self.assertIn("blood-exec:", r.stderr)
         rows = [json.loads(line) for line in guard_log.read_text(encoding="utf-8").splitlines() if line.strip()]

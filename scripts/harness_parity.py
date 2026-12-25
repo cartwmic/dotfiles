@@ -579,7 +579,6 @@ HOOK_MODIFIERS = {
 # shown exactly that ("*" is everything). In Pi a check is the extension of that name.
 GUARDS = {
     "refuse-pattern-kill": ("pretooluse", ("refuse_pattern_kill.py", "shell_guard.py", "antigravity_guard.py"), ("shell", "search")),
-    "browse-only": ("pretooluse", ("browse_only_hook.py", "browse_only_guard.py", "browse_only_antigravity.py"), ("shell", "read", "server")),
     "shartifact-vouch": ("pretooluse", ("shartifact_vouch_gate.py", "vouch_adapter.py"), ("shell", "edit", "page")),
     "t3-text-gate": ("pretooluse", ("t3_text_gate.py",), ("public-text",)),
     "caller-limits": ("pretooluse", ("caller_limits.py",), "*"),
@@ -626,7 +625,6 @@ LACKS = {
     },
     "codex": {
         "shartifact-vouch/apply_patch": "Open. Its edit tool can make the file that switches the page check off.",
-        "browse-only/mcp__any-server__any_tool": "Open. Codex can hook server tools (mcp__...).",
         "caller-limits": NO_JOBS,
     },
     "cursor": {
@@ -663,7 +661,7 @@ NOT_GUARDS = {
     "web-search": "a tool Pi does not bring along", "winnow-local": "a tool for Pi",
 }
 PI_EXTENSIONS = Path("dot_pi/private_agent/extensions")
-WHOLE_FOLDERS = ("browse-only", "refuse-pattern-kill", "shartifact-vouch")   # Pi extensions of which every installed file is compared, not only index.ts
+WHOLE_FOLDERS = ("refuse-pattern-kill", "shartifact-vouch")   # Pi extensions of which every installed file is compared, not only index.ts
 
 
 def hook_files(source, profile, variants):
@@ -671,7 +669,7 @@ def hook_files(source, profile, variants):
     files = {}
     excluded = set()
     if "gemini" not in variants:
-        excluded.update(("antigravity_guard.py", "browse_only_antigravity.py", "antigravity_agent_check.py"))
+        excluded.update(("antigravity_guard.py", "antigravity_payload.py", "antigravity_agent_check.py"))
     if profile == WORK:
         excluded.update(("caller_limits.py", "homelab_chat_allowlist.py", "pr_plane_key.py", "shartifact_vouch_gate.py", "vouch_adapter.py", "t3_text_gate.py", "t3_text_leak.py", "t3_text_header.py"))
     if profile in (WORK, POD):

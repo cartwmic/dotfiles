@@ -20,8 +20,6 @@ The answer is fixed at the thread's first call and saved in ~/.local/state/agent
 than it. When that fails, the saved answer stands, with a line in guard.jsonl.
 With no saved answer and no readable record, a thread a workflow started is read-only and any other is normal (unknown on the homelab chat's machine). Each such call
 leaves a line in guard.jsonl and a failure row in workflows.jsonl. The watchdog tells the Coordinator, once for as long as it lasts.
-In Antigravity one program answers for this check and the browse-only one, because a second program for every call took too long there: a call the caller may make goes on to
-browse_only_antigravity.py. The call is read only after the caller is known, so that the browse-only check still gets it when this one crashes before that.
 A check that hangs is refused (guard_deadline.py). When this file is missing or crashes, the command that runs it decides (.chezmoitemplates/caller_limits_command).
 """
 import os
@@ -40,7 +38,7 @@ RELAY_FILE = os.path.join(STATE, "agent-ops/coordinator-relay-thread-id")  # the
 DEADLINE_S = 15
 HOMELAB, READ_ONLY, NORMAL, UNKNOWN = "homelab-chat", "read-only", "normal", "unknown"
 READ_ONLY_TOOLS = frozenset("Agent Bash Glob Grep Monitor Read Skill Task ToolSearch WebFetch WebSearch mcp__t3-code__t3_submit_output".split())
-# Antigravity's names for the same tools, where browse_only_antigravity.py has no mapping. T3's tool_search only finds a tool's name; a job there needs it to hand in its result.
+# Antigravity's names for the same tools, where antigravity_payload.py has no mapping. T3's tool_search only finds a tool's name; a job there needs it to hand in its result.
 ANTIGRAVITY_TOOLS = {"view_file": "Read", "list_dir": "Glob", "find_by_name": "Glob", "file_search": "Grep", "grep_search": "Grep", "search_web": "WebSearch",
                      "read_url_content": "WebFetch", "manage_task": "Monitor", "invoke_subagent": "Agent", "mcp__t3-code__tool_search": "ToolSearch"}
 SCOUT = re.compile(r"seat\s*:[\s*_`]*scout", re.I)
@@ -50,7 +48,7 @@ FIX = "If this thread has to change things, start a new one whose brief says wha
 
 
 def load(name, folder=HERE):
-    """A module compiled from its file, so that no planted module or cached copy of that name can stand in for it (as in browse_only_hook.py)."""
+    """A module compiled from its file, so that no planted module or cached copy of that name can stand in for it."""
     path = os.path.join(folder, name + ".py")
     module = types.ModuleType(name)
     module.__file__ = path
@@ -213,7 +211,7 @@ def claude_call(harness, data):
     if harness != "antigravity":
         return data
     call = data["toolCall"]
-    mapped = load("browse_only_antigravity").core_payload(call["name"], call.get("args"), data.get("cwd")) or {"tool_name": call["name"], "tool_input": call.get("args")}
+    mapped = load("antigravity_payload").core_payload(call["name"], call.get("args"), data.get("cwd")) or {"tool_name": call["name"], "tool_input": call.get("args")}
     return dict(mapped, tool_name=ANTIGRAVITY_TOOLS.get(mapped["tool_name"], mapped["tool_name"]))
 
 
@@ -252,8 +250,11 @@ def answer(harness, kind, why, raw):
     allow = kind == HOMELAB and not why
     if harness == "antigravity":
         import json
-        said = {"decision": "deny", "reason": why} if why else load("browse_only_antigravity").decide(raw)
-        return json.dumps({"decision": "allow"} if allow and said.get("decision") != "deny" else said)
+        if why:
+            return json.dumps({"decision": "deny", "reason": why})
+        if allow:
+            return json.dumps({"decision": "allow"})
+        return json.dumps(load("antigravity_payload").pass_answer(raw))
     if not why and not allow:
         return ""
     import json
@@ -356,7 +357,7 @@ def main(argv):
         kind = caller(thread_id)
     raw = sys.stdin.read()
     why = None if kind == NORMAL else judge(kind, harness, raw)
-    signal.setitimer(signal.ITIMER_REAL, 0)  # this check is done, and the browse-only one has a limit of its own
+    signal.setitimer(signal.ITIMER_REAL, 0)
     out = answer(harness, kind, why, raw)
     if out:
         print(out)

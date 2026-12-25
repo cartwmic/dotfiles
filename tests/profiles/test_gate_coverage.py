@@ -90,12 +90,12 @@ DESKTOP = {
     "pr-body-check pr-record pr-open pr-redact public-text-check intent-review-check ci-main-status agent-traces issue-open claims agent-refuse".split()
 } | {
     CHEZMOI_DEST + "/hooks/" + name for name in
-    "bash_rules.py refuse_pattern_kill.py gh_surface.py browse_only.py browse_only_hook.py profile".split()
-} | {".cursor/hooks/browse_only_guard.py", ".cursor/hooks/shell_guard.py", ".pi/agent/extensions/browse-only/index.ts",
+    "bash_rules.py refuse_pattern_kill.py gh_surface.py profile".split()
+} | {".cursor/hooks/shell_guard.py",
      ".pi/agent/extensions/refuse-pattern-kill/index.ts", ".claude/settings.json", CHEZMOI_DEST + "/bin/config-show",
      CHEZMOI_DEST + "/public-text-classes.json", CHEZMOI_DEST + "/coordinator-instance"}
 PERSONAL_GATES = {".local/bin/comment-sync", ".local/bin/land", ".local/bin/shartifact-publish", ".t3/workflows/land.ts", ".gemini/config/hooks.json",
-                  *(CHEZMOI_DEST + "/hooks/" + name for name in ("antigravity_guard.py", "browse_only_antigravity.py", "shartifact_vouch_gate.py", "vouch_adapter.py", "t3_text_gate.py", "t3_text_leak.py")),
+                  *(CHEZMOI_DEST + "/hooks/" + name for name in ("antigravity_guard.py", "antigravity_payload.py", "shartifact_vouch_gate.py", "vouch_adapter.py", "t3_text_gate.py", "t3_text_leak.py")),
                   ".pi/agent/extensions/t3-text-gate/index.ts"}
 
 

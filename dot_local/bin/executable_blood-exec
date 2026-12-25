@@ -9,7 +9,7 @@ set -eu
 refuse() {
   rule=$1
   shift
-  exec "${AGENT_REFUSE:-agent-refuse}" blood-exec "$rule" 2 "$*"
+  PATH="${0%/*}:$PATH" exec "${AGENT_REFUSE:-agent-refuse}" blood-exec "$rule" 2 "$*"
 }
 
 [ "$#" -ge 3 ] || refuse usage "usage: blood-exec <name> <fallback...> -- [args...]"

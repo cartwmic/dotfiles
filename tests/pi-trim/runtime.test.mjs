@@ -10,7 +10,7 @@
  *     - Hindsight memory recall (`before_agent_start`) and retain (`agent_end` + `session_shutdown`)
  *       against a local loopback HTTP stub server.
  *     - Web search (`web_search` tool registered with parameters and execute function).
- *     - Safety hooks (`refuse-pattern-kill`, `browse-only` logging into the isolated guard log,
+ *     - Safety hooks (`refuse-pattern-kill`, `shartifact-vouch`),
  *       `bash-default-timeout`, `t3-text-gate`, `shartifact-vouch`, `agent-check`, `role-reminder`).
  */
 import assert from "node:assert/strict";
@@ -82,7 +82,6 @@ const KEPT_EXTENSIONS = [
 	"agent-check",
 	"auto-compact",
 	"bash-default-timeout",
-	"browse-only",
 	"claude-compat-guard",
 	"coordinator-helper-gate",
 	"hindsight",
@@ -182,7 +181,6 @@ test("rendered personal Pi starts in RPC mode, loads kept extensions without ret
 	const cfgFile = path.join(tmp, "chezmoi.json");
 	const stateDir = path.join(home, ".local/state");
 	const guardLog = path.join(stateDir, "agent-harness/guard.jsonl");
-	const browseLog = path.join(stateDir, "agent-harness/browse-only.log");
 	mkdirSync(agentDir, { recursive: true });
 	mkdirSync(path.join(home, ".local/share/agent-harness"), { recursive: true });
 	writeFileSync(cfgFile, JSON.stringify({ data: { profile: "personal" } }));
@@ -344,18 +342,7 @@ test("rendered personal Pi starts in RPC mode, loads kept extensions without ret
 		}
 		assert.ok(rpkBlock && rpkBlock.includes("kill-mine"), `refuse-pattern-kill did not block pkill: ${rpkBlock}`);
 
-		// 4. browse-only blocks launch_browser and logs into the isolated throwaway browse-only.log (not caller HOME).
-		const bo = findExt("browse-only");
-		let boBlock = null;
-		for (const h of bo.handlers.get("tool_call") ?? []) {
-			const res = await h({ toolName: "launch_browser", input: {} }, { cwd: home });
-			if (res?.block) boBlock = res.reason;
-		}
-		assert.ok(boBlock, "browse-only did not block launch_browser");
-		assert.ok(existsSync(browseLog), `Expected isolated browse-only log at ${browseLog}`);
-		assert.match(readFileSync(browseLog, "utf8"), /"outcome":\s*"refused"/);
-
-		// 5. bash-default-timeout attaches a default timeout to bash calls without one.
+		// 4. bash-default-timeout attaches a default timeout to bash calls without one.
 		const bdt = findExt("bash-default-timeout");
 		const bashInput = { command: "echo hi" };
 		for (const h of bdt.handlers.get("tool_call") ?? []) {
