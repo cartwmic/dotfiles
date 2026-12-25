@@ -218,16 +218,14 @@ same((await scan()).texts.length, 1, 'the real warning still comes, in the same 
 
     def test_slot_open_wake_fires_on_settled_lead_and_room_return_with_dedupe_and_off_switch(self):
         run("slot-wake", r"""
-const { execFileSync } = require('node:child_process');
 const dbPath = path.join(tmpRoot, 'slot.sqlite');
 process.env.WATCHDOG_T3_DB = dbPath;
-const sql = (q) => execFileSync('sqlite3', [dbPath, q], { encoding: 'utf8' });
-sql(`
-CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT, deleted_at TEXT, archived_at TEXT, payload_json TEXT);
-CREATE TABLE orchestration_v2_projection_runs (thread_id TEXT, run_id TEXT, status TEXT, ordinal INTEGER, payload_json TEXT);
-CREATE TABLE orchestration_v2_projection_messages (thread_id TEXT, role TEXT, created_at TEXT, payload_json TEXT);
-`);
-const addSettled = (tid, iso) => sql(`INSERT INTO orchestration_v2_projection_threads VALUES ('${tid}', NULL, NULL, '{"createdBy":"agent","lineage":{"parentThreadId":null},"settledAt":"${iso}"}');`);
+const settledThreads = [];
+const addSettled = (tid, iso) => {
+  settledThreads.push({ id: tid, payload: { createdBy: 'agent', lineage: { parentThreadId: null }, settledAt: iso } });
+  makeT3Db(dbPath, { threads: settledThreads });
+};
+makeT3Db(dbPath, { threads: [] });
 const pickFile = path.join(tmpRoot, 'lead-next.json');
 const setPick = (obj) => fs.writeFileSync(pickFile, JSON.stringify(obj));
 const leadNextBin = fakeBin('lead-next', `[ "$1" = "--json" ] || exit 2\ncat '${pickFile}'`);

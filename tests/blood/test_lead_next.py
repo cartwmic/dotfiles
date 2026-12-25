@@ -11,15 +11,17 @@ import importlib.util
 import json
 import os
 import shutil
-import sqlite3
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 PKG_DIR = REPO / "blood/lead-next"
+sys.path.insert(0, str(REPO / "tests/support"))
+import t3_store  # noqa: E402
 
 _spec = importlib.util.spec_from_file_location("blood_cli", REPO / "scripts/blood.py")
 BLOOD_CLI = importlib.util.module_from_spec(_spec)
@@ -83,7 +85,8 @@ class LeadNextCli(unittest.TestCase):
         self.seat_models = self.dir / "seat-models.json"
         self.workflows_log = self.state_dir / "workflows.jsonl"
         self.log_path = self.state_dir / "lead-next.jsonl"
-        self.t3_db = self.dir / "statev2.sqlite"
+        self.t3_home = self.dir / ".t3"
+        self.t3_db = self.t3_home / "userdata/statev2.sqlite"
         self.plane_file = self.dir / "plane.json"
         self.open_items_file = self.dir / "open-items.json"
 
@@ -99,21 +102,6 @@ class LeadNextCli(unittest.TestCase):
         self.open_items_file.write_text("[]", encoding="utf-8")
         self.plane_bin = _write_fake_bin(self.dir / "fake-plane-item", f'cat "{self.plane_file}"')
         self.open_items_bin = _write_fake_bin(self.dir / "fake-open-items", f'cat "{self.open_items_file}"')
-        self._init_db()
-
-    def _init_db(self) -> None:
-        conn = sqlite3.connect(self.t3_db)
-        conn.execute("""
-            CREATE TABLE orchestration_v2_projection_threads (
-                thread_id TEXT,
-                deleted_at TEXT,
-                archived_at TEXT,
-                created_at TEXT,
-                payload_json TEXT
-            )
-        """)
-        conn.commit()
-        conn.close()
 
     def _add_thread(self, tid: str, driver: str, created_at: str, settled_at: str | None = None, parent: str | None = None) -> None:
         payload = {
@@ -123,13 +111,15 @@ class LeadNextCli(unittest.TestCase):
             "lineage": {"parentThreadId": parent},
             "settledAt": settled_at,
         }
-        conn = sqlite3.connect(self.t3_db)
-        conn.execute(
-            "INSERT INTO orchestration_v2_projection_threads VALUES (?, NULL, NULL, ?, ?)",
-            (tid, created_at, json.dumps(payload)),
+        t3_store.add(
+            self.t3_home,
+            "orchestration_v2_projection_threads",
+            thread_id=tid,
+            deleted_at=None,
+            archived_at=None,
+            created_at=created_at,
+            payload_json=json.dumps(payload),
         )
-        conn.commit()
-        conn.close()
 
     def _write_allowances(self, scan_utc: str, rows: list[dict], *, pad_bytes: int = 0) -> None:
         lines: list[str] = []
@@ -247,6 +237,7 @@ class LeadNextCli(unittest.TestCase):
         self.assertEqual([s["key"] for s in data["skipped"]], ["AGENT-800"])
 
     def test_fails_closed_when_sqlite_or_args_fail_and_logs_error(self) -> None:
+        self._add_thread("mcp:launch:existing", "antigravity", "2026-12-25T05:00:00Z")
         self._write_allowances("2026-12-25T06:58:00Z", [
             {"name": "Antigravity weekly allowance", "key": "kg", "driver": "antigravity", "kind": "weekly", "scope": "", "state": "ok", "left": 54.4, "headroomPerHour": 0.74, "mayUsePerHour": 1.39, "sessionLeft": 50.0, "resetsAt": "2026-12-26T22:04:19Z", "ageMinutes": 2},
         ])
