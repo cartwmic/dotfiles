@@ -159,15 +159,19 @@ class BloodExecDispatchTests(unittest.TestCase):
 
         (self.blood_bin / "design-matrix").unlink()
         py_script = ROOT / "dot_local/share/agent-harness/canonical/skills/designing-the-smallest-version/scripts/design_matrix.py"
+        state_home = self.tmp / "state"
         env = {
-            **os.environ,
             "HOME": str(self.home),
-            "PATH": f"{self.local_bin}:/usr/bin:/bin",
+            "PATH": f"{self.local_bin}:{Path(sys.executable).parent}:/usr/bin:/bin",
+            "TMPDIR": str(self.tmp),
+            "XDG_STATE_HOME": str(state_home),
             "DESIGN_MATRIX_SCRIPT": str(py_script),
         }
         r_py = subprocess.run(["/bin/bash", "-c", "design-matrix --help"], env=env, capture_output=True, text=True, timeout=30)
         self.assertEqual(r_py.returncode, 0, r_py.stderr)
         self.assertIn("design_matrix", r_py.stdout)
+        log_file = state_home / "designing-the-smallest-version/log.jsonl"
+        self.assertTrue(log_file.is_file())
 
 
 @unittest.skipUnless(shutil.which("chezmoi"), "needs chezmoi")

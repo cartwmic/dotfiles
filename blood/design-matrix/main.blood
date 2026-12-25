@@ -68,10 +68,18 @@ priv enum OptRes {
     Val(str),
 }
 
+priv fn is_flag_token(s: str) -> bool {
+    if s.len() <= 1u64 || !s.starts_with("-") || s.contains(" ") { return false }
+    let b1 = s.byte(1u64)
+    if b1 >= 48u8 && b1 <= 57u8 { return false }
+    if b1 == 46u8 && s.len() >= 3u64 && s.byte(2u64) >= 48u8 && s.byte(2u64) <= 57u8 { return false }
+    true
+}
+
 priv fn take_opt(args: [str], mut i: u64, flag: str) -> OptRes {
     let a = args[i]
     if a == flag {
-        if i + 1u64 >= args.len() || args[i + 1u64].starts_with("-") { return OptRes.Missing }
+        if i + 1u64 >= args.len() || is_flag_token(args[i + 1u64]) { return OptRes.Missing }
         i = i + 2u64
         return OptRes.Val(args[i - 1u64].clone())
     }
