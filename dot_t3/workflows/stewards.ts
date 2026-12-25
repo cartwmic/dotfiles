@@ -988,7 +988,10 @@ for (const spec of STEWARDS) {
               return { ok: true };
             }),
           );
-          if (!(yield* settledAnyway())) return yield* end({ outcome: "failed", summary: reason.slice(0, 500) });
+          if (!(yield* settledAnyway())) {
+            yield* logCost(loaded.threadId);
+            return yield* end({ outcome: "failed", summary: reason.slice(0, 500) });
+          }
           res = { value: NO_RESULT, thread: reused.thread };
         } else {
           yield* step(
@@ -1029,7 +1032,10 @@ for (const spec of STEWARDS) {
             return { ok: true };
           }),
         );
-        if (!threadId || !(yield* settledAnyway())) return yield* end({ outcome: "failed", summary: reason.slice(0, 500) });
+        if (!threadId || !(yield* settledAnyway())) {
+          yield* logCost(threadId);
+          return yield* end({ outcome: "failed", summary: reason.slice(0, 500) });
+        }
         res = { value: NO_RESULT, thread: freshRes?.thread };
       }
 
@@ -1058,18 +1064,7 @@ for (const spec of STEWARDS) {
             return { ok };
           }),
         );
-        if (spec.logsCost) {
-          yield* step(
-            "log-cost",
-            { returns: Schema.Struct({ ok: Schema.Boolean }) },
-            Effect.gen(function* () {
-              const after = new Date(Number(settleRunId) || Date.now() - DAY_MS).toISOString();
-              const r = yield* Effect.promise(() => runCommandResult(path.join(os.homedir(), ".local/bin/role-cost"), ["--thread", threadId, "--after", after], { timeout: 60_000, env: { ...process.env, PATH: checkPath() } }));
-              appendWorkflowLog(spec.name, "run-cost", r.code === 0 ? r.stdout.trim() : `not known: ${lastLineOf(r.stderr) || `role-cost exited ${r.code}`}`, { ...runExtra, threadId });
-              return { ok: r.code === 0 };
-            }),
-          );
-        }
+        yield* logCost(threadId);
         if (!settled.ok) return yield* end({ outcome: "incomplete", summary: "the audit did not finish (no standing.py settle for this run); no findings were sent" });
         const report = yield* step(
           "read-report",
@@ -1121,6 +1116,20 @@ for (const spec of STEWARDS) {
         const skill = spec.ack.skill;
         const look = Effect.gen(function* () { return { ok: settledThisRun(skill, String(runExtra.run_id ?? "")) }; });
         return (yield* step("check-settled-without-result", { returns: Schema.Struct({ ok: Schema.Boolean }) }, look)).ok;
+      }
+      // One `run-cost` row for a run that had a thread, also when it failed: a run that was stopped after two hours is the dearest kind.
+      function* logCost(thread: string) {
+        if (!spec.logsCost || !thread) return;
+        yield* step(
+          "log-cost",
+          { returns: Schema.Struct({ ok: Schema.Boolean }) },
+          Effect.gen(function* () {
+            const after = new Date(Number(runExtra.run_id) || Date.now() - DAY_MS).toISOString();
+            const r = yield* Effect.promise(() => runCommandResult(path.join(os.homedir(), ".local/bin/role-cost"), ["--thread", thread, "--after", after], { timeout: 60_000, env: { ...process.env, PATH: checkPath() } }));
+            appendWorkflowLog(spec.name, "run-cost", r.code === 0 ? r.stdout.trim() : `not known: ${lastLineOf(r.stderr) || `role-cost exited ${r.code}`}`, { ...runExtra, threadId: thread });
+            return { ok: r.code === 0 };
+          }),
+        );
       }
       // From here on: how a finding is logged and told. A function, because a check that found something for the owner and nothing for a model comes here without a turn.
       // With an `ownReport` nothing is cut from the row or the summary: they are where its numbers are read.

@@ -7,7 +7,7 @@ every model of its provider. Cost with no matching turn is "not placed", so the 
 T3's `otherUsage` (helper work inside a turn) names no model or kind of token, so it is not used.
 A thread's role is the `Seat:` line at the top of its first user message, else the T3 instance it ran on.
 
-role-cost --thread ID [--after TIME]: one line of JSON, what one thread cost, for a job that logs its own runs. With TIME, only turns that finished at or after it count. `dollars` is the thread's own turns. `helperTokens` is T3's `otherUsage` of the same turns: helper work, for which T3 names no model, so it has no price here.
+role-cost --thread ID [--after TIME]: one line of JSON, what one thread cost, for a job that logs its own runs. With TIME, only turns that finished at or after it count. `dollarsWithoutHelpers` is the thread's own turns. `helperTokens` is T3's `otherUsage` of the same turns: helper work, for which T3 names no model, so it has no price here.
 
 It reads T3's database without writing to it, and shows no message text. Exit 0: done, or T3 has no cost for those days. Exit 1: T3 is
 missing or keeps its records in another way; it says what is missing and prints no figure. Exit 2: a day it cannot read.
@@ -119,7 +119,7 @@ def read_turns(since, until, one=None):
             provider = PROVIDERS.get(driver, driver)
             if total or output:
                 (named if usage.get("models") else unnamed).add(provider)
-            if thread not in roles:
+            if one is None and thread not in roles:
                 roles[thread], has_message = role_of(db, thread, driver, instance)
                 found = found or has_message
             for model in usage.get("models") or [None]:
@@ -230,7 +230,7 @@ def main():
         turns = read_turns(days.since, days.until, one)
         if one:
             dollars = round(share(read_cost(t3)[1], turns[0])["this"], 2)
-            print(json.dumps({"dollars": dollars, **{key: one[key] for key in ("turns", "helperTokens", "turnsWithoutTokens")}}))
+            print(json.dumps({"dollarsWithoutHelpers": dollars, **{key: one[key] for key in ("turns", "helperTokens", "turnsWithoutTokens")}}))
         else:
             report(days.since, days.until, *read_cost(t3), *turns)
     except Stop as stop:

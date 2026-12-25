@@ -379,6 +379,7 @@ for (const thread of ['new', 'saved']) for (const why of ["the agent's turn was 
   // why the turn gave no result is logged each time, also when the run is reported from its list
   const failed = logRows().filter((r) => r.workflow === NAME && r.outcome === 'turn-failed').map((r) => [r.detail, r.run_id, r.threadId]);
   same(failed, [[why, Number(standingCalls()[0].split(' ').pop()), JSON.parse(fs.readFileSync(process.env.STEWARD_THREADS_PATH, 'utf8'))[NAME]]], `${what}: one turn-failed row, with the reason, the run and the thread`);
+  same(logRows().filter((r) => r.outcome === 'run-cost').length, 1, `${what}: the cost is logged, also when the run fails`);
   const got = [run.result.outcome, rows(), sends().length, ackCalls(), asks.length];
   if (!settled) {
     same(got, ['failed', ['turn-failed'], 1, 0, 0], `${what}: it fails, and nothing is acked`);

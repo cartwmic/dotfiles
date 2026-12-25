@@ -322,7 +322,7 @@ class RoleCost(unittest.TestCase):
         self.cost(bucket("claude", "claude-a", 4, 8, 12, 16))
         for more, dollars, turns, helpers in (((), 10.0, 1, 42), (("--after", DAY + "T12:00:00Z"), 10.0, 1, 42), (("--after", DAY + "T12:00:01Z"), 0, 0, 0)):
             result = self.run_it("--thread", "t2", "--since", DAY, *more)
-            self.assertEqual((result.returncode, json.loads(result.stdout)), (0, {"dollars": dollars, "turns": turns, "helperTokens": helpers, "turnsWithoutTokens": 0}), result.stderr)
+            self.assertEqual((result.returncode, json.loads(result.stdout)), (0, {"dollarsWithoutHelpers": dollars, "turns": turns, "helperTokens": helpers, "turnsWithoutTokens": 0}), result.stderr)
         self.assertEqual(self.run_it("--after", DAY + "T12:00:00Z").returncode, 2)
 
     def test_refuses_days_it_cannot_read(self):

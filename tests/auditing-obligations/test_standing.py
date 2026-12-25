@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 sys.path.insert(0, str(support.SCRIPTS))
@@ -24,6 +25,7 @@ TABLES = "orchestration_v2_projection_"
 STATE = Path(support.STATE) / "auditing-obligations"
 N0 = datetime.datetime(2030, 1, 3, 0, 0, 0, tzinfo=datetime.timezone.utc)
 DAY = datetime.timedelta(days=1)
+os.environ["TZ"] = "UTC"   # the day changes at midnight on the clock of the computer
 PROBE = ("a live read", "2030-01-04T00:00:00Z")
 
 
@@ -388,9 +390,9 @@ class T(unittest.TestCase):
 
     def test_an_id_is_not_given_again_on_the_day_its_finding_was_done(self):
         w = self.w
-        w.cycle(0, new=[("one", None)])
-        w.msg(iso(N0 + DAY / 3 - datetime.timedelta(hours=1)))
-        w.cycle(1 / 3, verdicts={"one": "DONE"}, chat=False)   # done: it leaves the ledger
+        w.cycle(0, new=[("one", None)], ack=False)   # not acknowledged, so the next run judges it again
+        self.assertEqual(w.cycle(1 / 3, verdicts={"one": "DONE"}, chat=False)[1].returncode, 0)
+        self.assertEqual(w.ledger(), [])
         w.msg(iso(N0 + 2 * DAY / 3 - datetime.timedelta(hours=1)))
         _, _, new = w.cycle(2 / 3, new=[("two", None)], chat=False)
         self.assertEqual([(r["id"], r["target"]) for r in new], [("F20300103-2", "two")])
@@ -466,34 +468,19 @@ class T(unittest.TestCase):
         r = stand("settle", "--out", out2, "--empty", "--now", w2.day(1))
         self.assertEqual(r.returncode, 1)
 
-    # ---- already noticed ----
-    def test_a_thread_the_detector_reported_holds_its_finding_until_day_3(self):
+    def test_a_notice_about_the_thread_does_not_hold_back_its_dropped_request(self):
         w = self.w
         w.watchdog_row("2030-01-02T00:00:00.000Z", "t-lead")
-        w.watchdog_row("2030-01-02T00:00:00.000Z", "t-lead", outcome="reminded")
-        out, s, new = w.cycle(0, new=[("the nightly export job", None)])
-        self.assertEqual(new, [])
-        self.assertEqual((w.ledger()[0]["noticed"], w.ledger()[0]["last_sent"]), ("1", ""))
-        self.assertEqual(w.cycle(3, chat=False)[2][0]["reason"], "standing")
+        self.assertEqual([r["reason"] for r in w.cycle(0, new=[("the nightly export job", None)])[2]], ["new"])
 
-    def test_only_a_line_to_the_coordinator_at_or_after_the_ask_marks_a_thread(self):
-        for kw in ({"action": "watchdog-delivery"}, {"outcome": "reminded"}):
-            w = World()
-            w.watchdog_row("2030-01-02T00:00:00.000Z", "t-lead", **kw)
-            self.assertEqual(len(w.cycle(0, new=[("t", None)])[2]), 1, kw)
-        w = World()
-        w.watchdog_row("2029-12-31T00:00:00.000Z", "t-lead")   # before the window: an ask with no time is not covered
-        row = ["", f"x", "L1", "no time", "ask", "explicit", "w", "t", "c"]
-        w.chat(0)
-        out = w.inputs(0)["out"]
-        row[1] = f"{out}/threads/t-lead.json"
-        Path(out, "extract.tsv").write_text("\t".join(obligations.COLUMNS) + "\n" + "\t".join(row) + "\n")
-        subprocess.run([sys.executable, "-I", str(support.SCRIPTS / "merge_obligations.py"), str(Path(out) / "extract.tsv"), "--out", str(Path(out) / "OBLIGATIONS.tsv")], check=True, capture_output=True)
-        w.verdicts(out, {})
-        self.assertEqual(stand("settle", "--out", out, "--now", w.day(0)).returncode, 0)
-        self.assertEqual(len(tsv_rows(Path(out) / "NEW.tsv")), 1)
+    def test_the_day_changes_at_midnight_on_this_computer_and_not_in_utc(self):
+        w, hour = self.w, 1 / 24
+        with unittest.mock.patch.dict(os.environ, {"TZ": "America/Los_Angeles"}):
+            w.msg(iso(N0 + datetime.timedelta(hours=22)))
+            self.assertEqual([r["reason"] for r in w.cycle(23 * hour, new=[("x", None)], chat=False)[2]], ["new"])   # 15:00 on 3 January
+            self.assertFalse(w.inputs(25 * hour)["wake"], "17:00 of the same day, already the next day in UTC")
+            self.assertEqual([r["reason"] for r in w.cycle(33 * hour, chat=False)[2]], ["standing"])   # 01:00 on 4 January
 
-    # ---- sources ----
     def test_every_source_spelling_maps_to_its_thread_and_an_unknown_one_is_unmapped(self):
         w = self.w
         w.thread("t-chat", "A chat")
@@ -518,15 +505,14 @@ class T(unittest.TestCase):
         text = "file\tkind\torigin\tunits\tchars\n" + "".join("\t".join([r["file"], r["kind"], r["origin"], r["units"], r["chars"]]) + "\n" for r in rows + [dup])
         Path(out, "SOURCES.tsv").write_text(text)
         self.assertEqual(standing.make_resolver(out)(os.path.basename(rows[0]["file"])), "-")
-        # an origin written by a worker (not the sources/ file) is reported-thread aware: held as already noticed
-        w.watchdog_row("2030-01-02T00:00:00.000Z", "t-chat")
+        # an origin written by a worker (not the sources/ file) maps to its thread too; a page has none
         row = ["", chat_file["origin"], "L1", "2030-01-01T05:00:00Z", "ask", "explicit", "w", "t", "c"]
         Path(out, "extract.tsv").write_text("\t".join(obligations.COLUMNS) + "\n" + "\t".join(row) + "\n" + "\t".join(["", "https://shartifacts.internal.cartwmic.com/view/abc", "c1", "no time", "ask", "explicit", "w2", "t2", "c"]) + "\n")
         subprocess.run([sys.executable, "-I", str(support.SCRIPTS / "merge_obligations.py"), str(Path(out) / "extract.tsv"), "--out", str(Path(out) / "OBLIGATIONS.tsv")], check=True, capture_output=True)
         w.verdicts(out, {})
         self.assertEqual(stand("settle", "--out", out, "--now", w.day(0)).returncode, 0)
-        self.assertEqual([r["target"] for r in tsv_rows(Path(out) / "NEW.tsv")], ["t2"])   # t is held as already noticed; the page-comment row is not
-        self.assertEqual({r["target"]: r["noticed"] for r in w.ledger()}, {"t": "1", "t2": ""})
+        self.assertEqual([r["target"] for r in tsv_rows(Path(out) / "NEW.tsv")], ["t", "t2"])
+        self.assertEqual({r["target"]: r["thread"] for r in w.ledger()}, {"t": "t-chat", "t2": "-"})
         self.assertEqual(log_rows("standing-settle")[-1]["unmapped"], 1)
 
     def test_the_daily_check_says_nothing_about_cost(self):
