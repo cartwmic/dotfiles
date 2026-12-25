@@ -521,12 +521,35 @@ class T(unittest.TestCase):
         os.environ["TZ"] = "America/Los_Angeles"
         w.msg(iso(N0 + datetime.timedelta(hours=31)))
         self.assertEqual([r["reason"] for r in w.cycle(31.9 * hour, new=[("x", None)], chat=False)[2]], ["new"])   # 23:54 on 3 January
-        told = []
-        for h in range(33, 33 + 48):
-            info = w.inputs(h * hour)
-            if info["wake"]:
-                told.append((h, [r["reason"] for r in w.cycle(h * hour, chat=False)[2]]))
-        self.assertEqual(told, [(44, ["standing"]), (68, ["standing"])], "noon on 4 January and noon on 5 January")
+        self.assertFalse(w.inputs(32.9 * hour)["wake"], "00:54 on 4 January: still before noon")
+        self.assertFalse(w.inputs(43 * hour)["wake"], "11:00 on 4 January: still before noon")
+        self.assertEqual([r["reason"] for r in w.cycle(44 * hour, chat=False)[2]], ["standing"])   # 12:00 on 4 January
+        self.assertFalse(w.inputs(67 * hour)["wake"], "11:00 on 5 January")
+        self.assertEqual([r["reason"] for r in w.cycle(68 * hour, chat=False)[2]], ["standing"])   # 12:00 on 5 January
+
+    def test_round_of_uses_local_noon_wall_clock_across_dst_changes(self):
+        import time as _time
+        before = os.environ.get("TZ")
+        def restore():
+            os.environ.pop("TZ", None) if before is None else os.environ.update(TZ=before)
+            _time.tzset()
+        self.addCleanup(restore)
+        os.environ["TZ"] = "America/Los_Angeles"
+        _time.tzset()
+        # Spring forward 2030-03-10 (PST -08 -> PDT -07): 11:30 PDT = 18:30Z, 12:00 PDT = 19:00Z
+        self.assertEqual(standing.round_of(standing.parse("2030-03-10T18:30:00.000Z")), "2030-03-09")
+        self.assertEqual(standing.round_of(standing.parse("2030-03-10T19:00:00.000Z")), "2030-03-10")
+        # Fall back 2030-11-03 (PDT -07 -> PST -08): 11:30 PST = 19:30Z, 12:00 PST = 20:00Z
+        self.assertEqual(standing.round_of(standing.parse("2030-11-03T19:30:00.000Z")), "2030-11-02")
+        self.assertEqual(standing.round_of(standing.parse("2030-11-03T20:00:00.000Z")), "2030-11-03")
+
+    def test_work_profile_does_not_export_said_directory(self):
+        import re as _re
+        tmpl = (support.SKILL / "scripts" / "standing.py.tmpl").read_text(encoding="utf-8")
+        # Strip `{{ if eq .profile "personal" }}...{{ end }}` blocks to simulate the work-profile render.
+        work = _re.sub(r"\{\{\s*if eq \.profile \"personal\"\s*\}\}.*?\{\{\s*(?:else\s*\}\}(.*?)\{\{\s*)?end\s*\}\}", lambda m: m.group(1) or "", tmpl, flags=_re.S)
+        self.assertNotIn("write_said", work)
+        self.assertNotIn("SAID_SQL", work)
 
     def test_every_source_spelling_maps_to_its_thread_and_an_unknown_one_is_unmapped(self):
         w = self.w

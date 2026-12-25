@@ -43,10 +43,13 @@ def usage(fresh, cached, written, output, *models, status="complete"):
     return dict(record, models=list(models)) if models else record
 
 
-def bucket(provider, model, fresh, cached, written, output, day=DAY):
+def bucket(provider, model, fresh, cached, written, output, day=DAY, totals=None):
     """One T3 cost row, from the dollars of its four kinds of token."""
-    return {"day": day, "provider": provider, "model": model, "costUsd": fresh + cached + written + output,
-            "categoryCostUsd": {"input": fresh, "cacheRead": cached, "cacheWrite": written, "output": output}}
+    row = {"day": day, "provider": provider, "model": model, "costUsd": fresh + cached + written + output,
+           "categoryCostUsd": {"input": fresh, "cacheRead": cached, "cacheWrite": written, "output": output}}
+    if totals is not None:
+        row["totals"] = dict(zip(("uncachedInputTokens", "cachedInputTokens", "cacheCreationTokens", "outputTokens"), totals))
+    return row
 
 
 class RoleCost(unittest.TestCase):
@@ -89,6 +92,8 @@ class RoleCost(unittest.TestCase):
 
     def run_it(self, *args):
         env = {"PATH": str(self.bin), "HOME": str(self.userdata.parent), "T3CODE_HOME": str(self.userdata.parent)}
+        if "ROLE_COST_WAIT_SECONDS" in os.environ:
+            env["ROLE_COST_WAIT_SECONDS"] = os.environ["ROLE_COST_WAIT_SECONDS"]
         return subprocess.run([sys.executable, str(COMMAND), *(args or ("--since", DAY, "--until", DAY))], env=env, capture_output=True, text=True, timeout=30)
 
     def table(self, *args):
@@ -320,7 +325,7 @@ class RoleCost(unittest.TestCase):
     def test_one_thread_costs_what_its_own_turns_since_a_time_cost(self):
         self.turn("Seat: Lead", "claudeAgent", "claudeAgent", dict(usage(1, 1, 1, 1, "claude-a"), otherUsage={"inputTokens": 40, "outputTokens": 2}))   # t2, 12:00
         self.turn("Seat: Lead", "claudeAgent", "claudeAgent", usage(3, 3, 3, 3, "claude-a"))
-        self.cost(bucket("claude", "claude-a", 4, 8, 12, 16))
+        self.cost(bucket("claude", "claude-a", 4, 8, 12, 16, totals=(4, 4, 4, 4)))
         for more, dollars, turns, helpers in (((), 10.0, 1, 42), (("--after", DAY + "T12:00:00Z"), 10.0, 1, 42), (("--after", DAY + "T12:00:01Z"), 0, 0, 0)):
             result = self.run_it("--thread", "t2", "--since", DAY, *more)
             self.assertEqual((result.returncode, json.loads(result.stdout)), (0, {"dollars": None if helpers else 0, "dollarsWithoutHelpers": dollars, "helpers": None if helpers else 0, "helperTokens": helpers, "helperDollars": None if helpers else 0, "unpriced": [], "turns": turns, "turnsWithoutTokens": 0}), result.stderr)
@@ -333,7 +338,7 @@ class RoleCost(unittest.TestCase):
 
     def test_the_helpers_of_claude_code_are_in_the_cost_at_the_price_t3_charged_for_their_model(self):
         self.turn("Seat: Lead", "claudeAgent", "claudeAgent", dict(usage(1, 1, 1, 1, "claude-a"), otherUsage={"inputTokens": 40}))
-        self.cost(bucket("claude", "claude-a", 1, 1, 1, 1), dict(bucket("claude", "claude-small", 10, 20, 30, 40), totals={"uncachedInputTokens": 100, "cachedInputTokens": 200, "cacheCreationTokens": 300, "outputTokens": 100}))
+        self.cost(bucket("claude", "claude-a", 1, 1, 1, 1, totals=(1, 1, 1, 1)), dict(bucket("claude", "claude-small", 10, 20, 30, 40), totals={"uncachedInputTokens": 100, "cachedInputTokens": 200, "cacheCreationTokens": 300, "outputTokens": 100}))
         line = lambda i, out: json.dumps({"message": {"id": i, "model": "claude-small", "usage": {"input_tokens": 10, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 30, "output_tokens": out}}})
         folder = self.userdata.parent / ".claude/projects/-a-project/native-2/subagents"
         folder.mkdir(parents=True)
@@ -362,13 +367,35 @@ class RoleCost(unittest.TestCase):
 
     def test_the_helpers_of_antigravity_are_in_the_cost_also_when_t3_has_no_price_for_them(self):
         self.turn("Seat: Lead", "antigravity", "antigravity", usage(1, 1, 0, 1, "gemini-a-high"))
-        self.cost(bucket("antigravity", "gemini-a", 1, 1, 0, 1), {"day": DAY, "provider": "antigravity", "model": "gemini-4-hydrogen-tiered-high", "costUsd": 0})
+        self.cost(bucket("antigravity", "gemini-a", 1, 1, 0, 1, totals=(1, 1, 0, 1)), {"day": DAY, "provider": "antigravity", "model": "gemini-4-hydrogen-tiered-high", "costUsd": 0})
         self.antigravity_file("native-2", "native-2", ("gemini-a", 9, 9, 9))   # the thread's own file: T3 has its cost
         self.antigravity_file("helper", "native-2", ("gemini-4-hydrogen-tiered-high", 1000000, 10000000, 100000), ("", 1000000, 0, 0))
         self.antigravity_file("another", "native-1", ("gemini-4-hydrogen-tiered-high", 5000000, 0, 0))
         self.assertEqual(self.one(), {"dollars": 7.5, "dollarsWithoutHelpers": 3.0, "helpers": 1, "helperTokens": 12100000, "unpriced": [], "helperDollars": 4.5, "turns": 1, "turnsWithoutTokens": 0})
         self.antigravity_file("unknown", "native-2", ("gemini-new", 1, 1, 1))
         self.assertEqual({key: self.one()[key] for key in ("dollars", "helperDollars", "unpriced")}, {"dollars": None, "helperDollars": None, "unpriced": ["gemini-new"]}, "no figure that leaves a helper out")
+
+    def test_thread_cost_is_not_inflated_by_other_helpers_or_running_turns_on_the_same_model(self):
+        # T3's day bucket includes 9x more tokens from other agents' helpers or running turns on the same model.
+        self.turn("Seat: Lead", "antigravity", "antigravity", usage(10, 20, 0, 5, "gemini-a-high"))
+        self.cost(bucket("antigravity", "gemini-a", 100, 400, 0, 500, totals=(100, 200, 0, 50)))
+        # Per-token rates are $1 input, $2 cacheRead, $10 output -> t2's own (10, 20, 0, 5) costs $10 + $40 + $50 = $100, not $1,000.
+        self.assertEqual(self.one(), {"dollars": 100.0, "dollarsWithoutHelpers": 100.0, "helpers": 0, "helperTokens": 0, "unpriced": [], "helperDollars": 0, "turns": 1, "turnsWithoutTokens": 0})
+
+    def test_unpriced_token_kind_and_unfinished_or_unavailable_turns_give_no_sum(self):
+        self.turn("Seat: Lead", "claudeAgent", "claudeAgent", usage(1, 1, 0, 1, "claude-a"))
+        # Helper writes cache tokens on a model whose T3 bucket saw 0 cacheWrite tokens -> unpriced, not $0.
+        self.cost(bucket("claude", "claude-a", 1, 1, 0, 1, totals=(1, 1, 0, 1)), bucket("claude", "claude-small", 10, 20, 0, 40, totals=(100, 200, 0, 100)))
+        folder = self.userdata.parent / ".claude/projects/-a-project/native-2/subagents"
+        folder.mkdir(parents=True)
+        (folder / "agent-1.jsonl").write_text(json.dumps({"message": {"id": "m1", "model": "claude-small", "usage": {"input_tokens": 10, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 5, "output_tokens": 10}}}) + "\n")
+        self.assertEqual({k: self.one()[k] for k in ("dollars", "helperDollars", "unpriced")}, {"dollars": None, "helperDollars": None, "unpriced": ["claude-small"]})
+        # Running turn (completed_at is null) gives no sum when still open.
+        t3_store.add(self.userdata.parent, TABLES + "provider_turns", provider_turn_id="u-open", thread_id="t2", provider_thread_id="p2", completed_at=None, payload_json="{}")
+        before = os.environ.get("ROLE_COST_WAIT_SECONDS")
+        os.environ["ROLE_COST_WAIT_SECONDS"] = "0"
+        self.addCleanup(lambda: os.environ.pop("ROLE_COST_WAIT_SECONDS", None) if before is None else os.environ.update(ROLE_COST_WAIT_SECONDS=before))
+        self.assertEqual({k: self.one()[k] for k in ("dollars", "dollarsWithoutHelpers")}, {"dollars": None, "dollarsWithoutHelpers": None})
 
     def test_refuses_days_it_cannot_read(self):
         for args in (("--since", "yesterday"), ("--since", "2026-12-22", "--until", "2026-12-21")):

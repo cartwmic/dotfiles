@@ -465,7 +465,7 @@ clearAll();
 setStanding(woke);
 script.reply = () => 'HEALTHY';
 r = await runAsync(NAME, {});
-for (const re of [/do not end your turn/i, /every helper has returned/, /never reply with a progress note/, /answered, live or on the board/, /Keep to `The question` and `How to look` in `Standing audits`/, /Join, drop or reword no row yourself/]) if (!re.test(r.calls[0].opts.brief)) fail(`the brief must say ${re}: ${r.calls[0].opts.brief}`);
+for (const re of [/do not end your turn/i, /every helper has returned/, /never reply with a progress note/, /answered, live or on the board/, /Keep to `The question` and `How to look` in `Standing audits`/, /more than 40 owner messages/, /Join, drop or reword no row yourself/]) if (!re.test(r.calls[0].opts.brief)) fail(`the brief must say ${re}: ${r.calls[0].opts.brief}`);
 
 // no settle row for this run in time: a progress note is not sent, not acked, and the run ends `incomplete`; the Coordinator is told once
 process.env.STEWARD_SETTLE_WAIT_MS = '200';

@@ -215,8 +215,10 @@ DAY_STARTS = {{ if eq .profile "personal" }}12{{ else }}0{{ end }}
 
 
 def round_of(when):
-    """The daily round a run belongs to: its day, or the day before until DAY_STARTS."""
-    return day_of(when.astimezone() - datetime.timedelta(hours=DAY_STARTS))
+    """The daily round a run belongs to: its local date from DAY_STARTS on, else the day before (by local wall clock, also on DST change days)."""
+    local = when.astimezone()
+    day = local.date()
+    return (day - datetime.timedelta(days=1) if local.hour < DAY_STARTS else day).isoformat()
 
 
 def is_due(row, win):
@@ -241,7 +243,7 @@ def to_judge(row, win):
     return (row["state"] == "tracked" and is_first_of_round(win)) or is_due(row, win) or (row["state"] in ("open", "tracked") and row["pending"] not in ("", win["run_id"]))
 
 
-SAID_SQL = """SELECT m.created_at AS time, CASE m.role WHEN 'user' THEN 'owner' ELSE 'assistant' END AS author, json_extract(m.payload_json,'$.text') AS text FROM orchestration_v2_projection_messages m
+{{ if eq .profile "personal" }}SAID_SQL = """SELECT m.created_at AS time, CASE m.role WHEN 'user' THEN 'owner' ELSE 'assistant' END AS author, json_extract(m.payload_json,'$.text') AS text FROM orchestration_v2_projection_messages m
   WHERE m.thread_id = :thread AND m.created_at >= :since AND (m.role = 'assistant' AND %s OR %s) ORDER BY m.created_at, m.message_id""" % (REAL.format(a="m"), OWNER.format(a="m"))
 
 
@@ -257,6 +259,7 @@ def write_said(db, out, judged, threads, start):
         with open(os.path.join(out, "said", safe(thread) + ".txt"), "w", encoding="utf-8") as f:
             for m in db.execute(SAID_SQL, {"thread": thread, "since": first, "sign_in": owner_sign_in()}):
                 f.write(f"{m['time']} {m['author']}: {' / '.join(m['text'].split(chr(10)))}\n")
+{{ end }}
 
 
 def cmd_inputs(a, stats):
@@ -292,8 +295,8 @@ def cmd_inputs(a, stats):
                 json.dump({"thread_id": thread_id, "title": title, "messages": messages}, f, ensure_ascii=False, indent=1)
             asked = sum(m["author"] == "owner" for m in messages)
             tsv.append({"thread_id": thread_id, "title": title, "messages": asked, "answers": len(messages) - asked, "file": path})
-        write_table(os.path.join(out, "THREADS.tsv"), THREAD_COLUMNS, tsv)
-        write_said(db, out, [r for r in rows if to_judge(r, win)], [t[0] for t in threads], start)
+        write_table(os.path.join(out, "THREADS.tsv"), THREAD_COLUMNS, tsv){{ if eq .profile "personal" }}
+        write_said(db, out, [r for r in rows if to_judge(r, win)], [t[0] for t in threads], start){{ end }}
         with open(os.path.join(out, "ADAPT-ARGS.txt"), "w", encoding="utf-8") as f:
             f.write(" ".join(f"--thread {shlex.quote(t['file'])}" for t in tsv) + "\n")
         open(os.path.join(out, "NOT-READ.txt"), "w").close()   # for the auditing agent: what it could not fetch

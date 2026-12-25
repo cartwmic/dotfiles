@@ -84,7 +84,7 @@ schedules:
     hosts: [omarchy]
     approved_by: michael
     approved_at: "2026-12-24"
-    notes: "Audit of dropped asks, asked for hourly on 2026-12-24 (his message in Main), with no cost limit (each run logs what it cost): reads the owner's messages in any thread, the answers to them and his shartifacts comments; PRs, Plane and the machines are read only to check whether a thing was done. A few Haiku helpers, lead-seat judge, unvouched findings to the Coordinator. Model-free skip when the owner wrote nothing and nothing is due, and when an earlier run is still going."
+    notes: "Audit of dropped asks, asked for hourly on 2026-12-24 (his message in Main), with no cost limit (each run logs what it cost): reads the owner's messages in any thread, the answers to them and his shartifacts comments; PRs, Plane and the machines are read only to check whether a thing was done. Lead-seat judge (helpers only above 40 requests), unvouched findings to the Coordinator. Model-free skip when the owner wrote nothing and nothing is due, and when an earlier run is still going."
   link-renew-daily:
     kind: t3-workflow
     schedule: "daily 05:15"
