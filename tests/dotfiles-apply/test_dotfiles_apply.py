@@ -1188,8 +1188,17 @@ esac
 
     def install_t3_send(self, mode="ok", fail_threads=()):
         sends_log = self.tmp / "t3-sends.jsonl"
+        t3_home = self.tmp / "t3-home"
+        db = t3_home / "userdata/statev2.sqlite"
+        db.parent.mkdir(parents=True, exist_ok=True)
+        if not db.exists():
+            conn = sqlite3.connect(db)
+            conn.execute("CREATE TABLE orchestration_v2_projection_messages (thread_id TEXT, role TEXT, payload_json TEXT)")
+            conn.commit()
+            conn.close()
+        self.env["T3CODE_HOME"] = str(t3_home)
         self.install("t3", """#!%s
-import json, os, sys
+import json, os, sqlite3, sys
 args = sys.argv[1:]
 if len(args) == 4 and args[:2] == ["thread", "send"] and args[3] == "-":
     thread = args[2]
@@ -1204,10 +1213,14 @@ if len(args) == 4 and args[:2] == ["thread", "send"] and args[3] == "-":
         sys.exit(1)
     with open(%r, "a", encoding="utf-8") as handle:
         handle.write(json.dumps({"thread": thread, "text": text}) + "\\n")
+    conn = sqlite3.connect(%r)
+    conn.execute("INSERT INTO orchestration_v2_projection_messages VALUES (?, 'user', ?)", (thread, json.dumps({"text": text})))
+    conn.commit()
+    conn.close()
     sys.exit(0)
 sys.stderr.write("unexpected t3 args: " + repr(args) + "\\n")
 sys.exit(2)
-""" % (sys.executable, mode, list(fail_threads), str(sends_log)))
+""" % (sys.executable, mode, list(fail_threads), str(sends_log), str(db)))
         return sends_log
 
     def wakes_log(self):
@@ -1490,20 +1503,45 @@ sys.exit(2)
         # Path-only apply of .a and .b installs all ordinary files without running 20_always.sh -> still_pending includes ~/20_always.sh -> waiter holds!
         self.assertEqual(self.apply("--contains", change, ".a", ".b").returncode, 0)
         self.assertIn("~/20_always.sh", self.log()[-1]["still_pending"])
+        self.assertIsNone(self.read_or_none("always-v2"))
         self.assertEqual(self.t3_sends(), [])
-        # A subsequent whole-commit apply at the SAME commit has nothing to apply (so dotfiles-update does NOT run 20_always.sh):
-        # still_pending MUST STILL keep ~/20_always.sh and MUST NOT wake lead-s!
+        # A subsequent whole-commit apply at the SAME commit ACTUALLY runs 20_always.sh, clears still_pending, and wakes lead-s!
         self.assertEqual(self.apply("--contains", change, "--whole-commit").returncode, 0)
-        self.assertEqual(self.log()[-1]["outcome"], "nothing-to-do")
-        self.assertIn("~/20_always.sh", self.log()[-1]["still_pending"])
-        self.assertEqual(self.t3_sends(), [])
-        # Once a real whole-commit apply actually runs dotfiles-update (and therefore 20_always.sh), lead-s wakes!
-        self.write("dot_b", "v3\n")
-        later = self.commit("later whole")
-        self.set_green(later)
-        self.assertEqual(self.apply("--contains", later, "--whole-commit").returncode, 0)
+        self.assertEqual(self.read("always-v2"), "ran\n")
         self.assertEqual(self.log()[-1]["still_pending"], [])
         self.assertEqual([s["thread"] for s in self.t3_sends()], ["lead-s"])
+        # Naming an always-run script directly on a path-only apply also runs it and wakes a waiting lead!
+        self.write("run_after_20_always.sh", "#!/bin/sh\necho ran >> \"$HOME/always-v3\"\n")
+        change2 = self.commit("edit always script only")
+        self.set_green(change2)
+        self.assertEqual(self.apply("--wake-when-installed", change2, T3CODE_THREAD_ID="lead-s2").returncode, 0)
+        self.assertEqual(self.apply("--contains", change2, ".a").returncode, 0)
+        self.assertIsNone(self.read_or_none("always-v3"))
+        self.assertEqual([s["thread"] for s in self.t3_sends()], ["lead-s"])
+        self.assertEqual(self.apply("--contains", change2, "20_always.sh").returncode, 0)
+        self.assertEqual(self.read("always-v3"), "ran\n")
+        self.assertEqual([s["thread"] for s in self.t3_sends()], ["lead-s", "lead-s2"])
+
+    def test_legacy_path_only_log_row_without_still_pending_does_not_clear_edited_always_run_script(self):
+        self.install_t3_send()
+        self.write("dot_a", "v2\n")
+        self.write("run_after_20_always.sh", "#!/bin/sh\necho ran >> \"$HOME/always-legacy\"\n")
+        change = self.commit("edit always script")
+        self.set_green(change)
+        # Apply .a then overwrite the log row to simulate a pre-upgrade path-only apply (whole: false, left: [], no still_pending).
+        self.assertEqual(self.apply("--contains", change, ".a").returncode, 0)
+        legacy = self.log()[-1]
+        legacy.pop("still_pending", None)
+        legacy["left"] = []
+        legacy["whole"] = False
+        (self.state / "log.jsonl").write_text(json.dumps(legacy) + "\n")
+        r = self.apply("--wake-when-installed", change, T3CODE_THREAD_ID="lead-leg")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("will wake lead-leg", r.stdout)
+        # Running --whole-commit actually runs 20_always.sh and wakes lead-leg!
+        self.assertEqual(self.apply("--contains", change, "--whole-commit").returncode, 0)
+        self.assertEqual(self.read("always-legacy"), "ran\n")
+        self.assertEqual([s["thread"] for s in self.t3_sends()], ["lead-leg"])
 
     def test_rollback_before_retry_does_not_wake_for_rolled_back_change(self):
         self.install_t3_send(mode="unreachable")
@@ -1563,11 +1601,12 @@ if thread == "lead-1":
         # First delivery attempt fails (unreachable) and marks the waiter `attempted: True`.
         self.assertEqual(self.apply("--contains", change, ".a").returncode, 0)
         self.assertTrue(self.waiters()[0].get("attempted"))
-        # Simulate an unreadable/corrupt T3 SQLite database on retry: MUST NOT send a duplicate wake!
+        # Simulate an unreadable/corrupt T3 SQLite database AND a missing T3CODE_HOME DB on retry: neither sends a duplicate wake!
         bad_db = self.tmp / "corrupt.sqlite"
         bad_db.write_text("not a sqlite database")
         self.install_t3_send(mode="ok")
         self.assertEqual(self.apply("--deliver-wakes", ASK_OWNER_T3_DB=str(bad_db)).returncode, 0)
+        self.assertEqual(self.apply("--deliver-wakes", T3CODE_HOME=str(self.tmp / "missing-t3-home")).returncode, 0)
         self.assertEqual(self.t3_sends(), [])
         self.assertEqual(len(self.waiters()), 1)
         wake_row = [row for row in self.wakes_log() if row["action"] == "wake"][-1]
