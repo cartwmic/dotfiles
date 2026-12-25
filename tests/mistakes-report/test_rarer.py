@@ -133,18 +133,18 @@ class BoardTest(unittest.TestCase):
         quiet, busy = item("quiet", (20, "Counted by: guard q. Harm: high")), item("busy", (20, "Counted by: guard r"))
         rows = {"guard": refusals("q", 9) + refusals("r", 1, 2)}
         b = board([quiet, busy], **rows)
-        self.assertEqual((shown(b), b["todo"]), ([("busy", 2, None), ("quiet", 0, 1)], ["The first that nobody has: “busy” (WORK-9)."]))
-        self.assertIn("The first that nobody has: “busy” (WORK-9).", page(b))
+        self.assertEqual((shown(b), b["todo"]), ([("busy", 2, None), ("quiet", 0, 1)], ["The first that nobody has: “busy” (WORK-9), 2 times this week."]))
+        self.assertIn("The first that nobody has: “busy” (WORK-9), 2 times this week.", page(b))
         b = board([({**quiet[0], "group": "started"}, quiet[1]), busy], **rows)
-        self.assertEqual(b["todo"], ["“quiet” (WORK-9) is in work, and no “Given to:” line says since when.", "The first that nobody has: “busy” (WORK-9)."])
+        self.assertEqual(b["todo"], ["“quiet” (WORK-9) is in work, and no “Given to:” line says since when.", "The first that nobody has: “busy” (WORK-9), 2 times this week."])
         self.assertIn("Nothing to repair", page(board([quiet], **rows)))
         done = item("done", (90, "Counted by: guard r"), (20, "What the owner now has, checked against their words: x"), group="completed")
-        self.assertEqual(board([quiet, done], **rows)["todo"], ["The first that nobody has: “done” (WORK-9)."], "a finished one that came back can win")
+        self.assertEqual(board([quiet, done], **rows)["todo"], ["The first that nobody has: “done” (WORK-9), 2 times this week."], "a finished one that came back can win")
 
     def work(self, *comments, before=(), this=()):
         """The sentence for an item in work and whether it can be finished. before, this: days ago of its refusals."""
         b = board([item("mine", (60, "Counted by: guard q"), *comments, group="started"), BUSY], guard=refusals("q", 70, *before, *this) + refusals("r", 1))
-        self.assertEqual(b["todo"][1:], ["The first that nobody has: “busy” (WORK-8)."], "named whatever the other one does")
+        self.assertEqual(b["todo"][1:], ["The first that nobody has: “busy” (WORK-8), once this week."], "named whatever the other one does")
         return b["todo"][0], b["fell"].get("WORK-9")
 
     def test_an_item_in_work_shows_both_counts_and_can_be_finished_when_it_got_rarer(self):
@@ -153,7 +153,7 @@ class BoardTest(unittest.TestCase):
         for more in ({"before": (21,), "this": (1,)}, {"this": (1,)}):
             self.assertEqual(self.work(given, case, **more)[1], None, more)
         self.assertEqual(self.work(given, case)[1], [0, 0], "a rare one that did not happen again")
-        self.assertIn("it has no case", self.work(given, before=(21, 22))[0])
+        self.assertIn("no “Has a case:” line since then", self.work(given, before=(21, 22))[0])
         self.assertIn("no “Given to:” line", self.work(case)[0])
         self.assertEqual(self.work(given, (3, "Has a case: x"), before=(21, 22, 23), this=(1,))[1], None, "live for three days only")
 
@@ -165,15 +165,16 @@ class BoardTest(unittest.TestCase):
         old = ((40, "Given to: a"), (35, "Has a case: x"), (20, "What the owner now has, checked against their words: x\nHappened 1 times in the week it was finished."))
         self.assertEqual(self.work(*old, (3, "Given to: b"), before=(41, 42, 43), this=(4, 5))[1], None)
         self.assertIn("no “Given to:” line", self.work(*old, before=(41, 42, 43), this=(1,))[0], "in work again, and nobody has it yet")
-        self.assertEqual(self.work(*old, (8, "Given to: b"), before=(9, 10, 11), this=(1,))[1], [3, 1], "the old case still stands")
+        self.assertEqual(self.work(*old, (20, "Given to: b"), before=(21, 22, 23), this=(1,))[1], None, "the case of the repair before")
+        self.assertEqual(self.work(*old, (18, "Given to: b"), (8, "Has a case: x"), before=(18.5, 19, 19.5), this=(1,))[1], [3, 1])
 
     def test_a_count_that_began_with_the_repair_is_no_drop_until_a_new_line_gives_it_a_week(self):
         def fell(*more, this=(1,)):
-            b = board([item("mine", (30, "Counted by: guard q\nGiven to: a\nHas a case: x"), *more, group="started")], guard=refusals("q", 29, 13, 14, *this))
+            b = board([item("mine", (30, "Counted by: guard q\nGiven to: a"), (29, "Has a case: x"), *more, group="started")], guard=refusals("q", 29, 13, 14, *this))
             return b["fell"], b["todo"][0]
         self.assertEqual(fell()[0], {})
         self.assertIn("not measured in the week before, once this week. It cannot be finished yet", fell()[1])
-        self.assertEqual(fell((12, "Given to: a"))[0], {"WORK-9": [2, 1]})
+        self.assertEqual(fell((12, "Given to: a"), (11, "Has a case: x"))[0], {"WORK-9": [2, 1]})
         self.assertEqual(fell(this=())[0], {"WORK-9": [None, 0]}, "it did not happen at all")
         self.assertIn("could not be read", board([({"key": "WORK-9", "title": "a", "group": "started"}, None)])["todo"][0])
 
@@ -199,6 +200,10 @@ class NotMovedTest(unittest.TestCase):
         rare = lambda *days: item("rare", (20, "Counted by: seen. Harm: high"), *[(d, "Seen again: x") for d in days])  # noqa: E731
         self.assertIn("The most frequent failure has not moved for a week: “Agents wait", self.lines(3, 2, extra=[rare(1)])[0])
         self.assertIn("The failure at the top of the list has not moved for a week: “rare”", self.lines(2, 5, extra=[rare(1, 8)])[0])
+
+    def test_of_two_equally_frequent_ones_the_one_that_stayed_level_is_named(self):
+        b = board([item("a fell", (20, "Counted by: guard r")), item("b stayed", (20, "Counted by: guard q"))], guard=refusals("r", 30, 1, 8, 9) + refusals("q", 30, 2, 8))
+        self.assertIn("“b stayed”", rarer.first_lines(b, NO_AGENTS)[0])
 
     def test_a_repair_that_takes_long_does_not_hide_it(self):
         self.assertTrue(self.lines(3, 2, "started")[0].endswith("2 times the week before, and its repair is not finished."))
@@ -490,11 +495,11 @@ class CommandTest(unittest.TestCase):
                                         "The newest 5 changes to agents made no difference to any case. The owner decides whether this goes on. "
                                         "Failures that have a case and came back: 1 (“Fixed & gone”). The owner decides whether this goes on. Weekly report"), text[:600])
         self.assertLess(text.index("Do failures get rarer?"), text.index("How the process did"))
-        for words in ("Agents <wait> in a loop 2 1 ", "“Fixed & gone” came back: once this week after it was finished on ", "The first that nobody has: “Agents <wait> in a loop” (WORK-2).", "lead 1 of 1; 0 with no answer 1 of 1; 0 with no answer", "the cause of a fault: 1 10 in a row are needed", "since the start: 6; in 0 of them"):
+        for words in ("Agents <wait> in a loop 2 1 ", "“Fixed & gone” came back: once this week after it was finished on ", "The first that nobody has: “Agents <wait> in a loop” (WORK-2), 2 times this week.", "lead 1 of 1; 0 with no answer 1 of 1; 0 with no answer", "the cause of a fault: 1 10 in a row are needed", "since the start: 6; in 0 of them"):
             self.assertIn(words, text)
         self.assertNotIn("secret", text)
         failures = record["failures"]
-        self.assertEqual((failures["board"], failures["open"], failures["came_back"], failures["agent_changes"], failures["added_tests"], failures["todo"], failures["faults"]), ("read", 2, 1, 6, 1, ["The first that nobody has: “Agents <wait> in a loop” (WORK-2)."], []))
+        self.assertEqual((failures["board"], failures["open"], failures["came_back"], failures["agent_changes"], failures["added_tests"], failures["todo"], failures["faults"]), ("read", 2, 1, 6, 1, ["The first that nobody has: “Agents <wait> in a loop” (WORK-2), 2 times this week."], []))
         self.assertEqual((len(failures["first_lines"]), failures["agents"][0][0]), (3, "lead"), "the log says what the page said")
 
     def test_a_board_and_a_github_that_cannot_be_read_do_not_stop_the_page(self):
