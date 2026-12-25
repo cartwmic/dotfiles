@@ -671,7 +671,8 @@ python3 scripts/ci-par.py \
   tests/pnpm-store \
   tests/omarchy-remote-unlock \
   tests/reading-review \
-  tests/reviewing-prs || status=1
+  tests/reviewing-prs \
+  tests/board-page || status=1
 unset CI_POOL_SHARD
 if [ "${is_secondary_pool:-0}" -eq 1 ]; then exit "$status"; fi
 
