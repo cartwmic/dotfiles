@@ -10,8 +10,7 @@ export type List = {
 };
 // One line of the report: a case on one model. `old` and `now` are keys of results, and `old` is "" when there is no earlier version.
 export type Entry = { agent: string; id: string; control: boolean; label: string; old: string; oldLabel: string; now: string };
-export type Row = { utc?: string; run: string; why?: string; agent: string; case: string; key: string; model: string; effort: string | null; version: string; outcome: string; cost_usd: number | null; seconds?: number | null; steps?: number | null };
-export type CurrentSetups = Record<string, { version: string; setups: { model: string; effort: string | null; keys: string[] }[] }>;
+export type Row = { utc?: string; run: string; agent: string; case: string; key: string; model: string; effort: string | null; version: string; outcome: string; cost_usd: number | null; seconds?: number | null; steps?: number | null };
 type Tally = { right: number; graded: number; noAnswer: number; noGrade: number };
 
 // What one run gave. A step is one turn of the model. null: not known.
@@ -111,117 +110,87 @@ function line(entry: Entry, rows: Row[]): string {
     (!entry.old ? now + " (no earlier version)" : entry.old === entry.now ? now + ", same prompt before" : before + " before, " + now + " now");
 }
 
-// Two versions of an agent, or two set-ups, on the same cases: right answers first (equal weight per case so uneven run counts never skew the verdict),
-// then equal-weight cost, time and steps for each right answer across all runs (including paid runs with no answer or no grade).
-// When some failed runs lack a figure, the known spend stays visible as "at least ...". Shared cases where one side has no graded answer are named.
+// Exact identity of a logged set-up: who builds (agent), instructions version, model, and thinking level.
+export function setupId(row: Pick<Row, "agent" | "version" | "model" | "effort">): string {
+  return [row.agent, row.version, row.model, row.effort || "-"].join(":");
+}
+
+// Two set-ups on the cases both were given: right answers first (equal weight per case), then equal-weight cost, time and steps for each right answer.
+// Runs with no answer or no grade count as not right and in cost, time and steps. Cases given to only one side are listed below and not counted.
+// If any run on the shared cases has an unknown price, neither set-up is called cheaper.
 export function sideBySide(before: Row[], now: Row[], names = ["before", "now"], newer = "the new version"): string {
-  const allCases = [...new Set([...before, ...now].map(row => row.case ?? ""))];
-  const gradedCases = (rows: Row[]) => new Set(rows.filter(graded).map(row => row.case ?? ""));
-  const [gA, gB] = [gradedCases(before), gradedCases(now)];
-  const matched = allCases.filter(id => gA.has(id) && gB.has(id));
+  const casesOf = (rows: Row[]) => [...new Set(rows.map(row => row.case ?? ""))];
+  const [casesA, casesB] = [casesOf(before), casesOf(now)];
+  const shared = casesA.filter(id => casesB.includes(id));
+  if (!shared.length) throw Error(names.join(" and ") + " have no case in common");
+  const onlyA = casesA.filter(id => !casesB.includes(id)), onlyB = casesB.filter(id => !casesA.includes(id));
   type Metric = { value: number | null; missing: number };
   const sides = [before, now].map(rows => {
-    const answered = rows.filter(graded), right = answered.filter(row => row.outcome === "right").length;
-    const noAnswer = rows.filter(row => row.outcome === "no-answer").length, noGrade = rows.filter(row => row.outcome === "no-grade").length;
+    const mine = rows.filter(row => shared.includes(row.case ?? ""));
+    const right = mine.filter(row => row.outcome === "right").length;
+    const noAnswer = mine.filter(row => row.outcome === "no-answer").length, noGrade = mine.filter(row => row.outcome === "no-grade").length;
     const byCase = new Map<string, Row[]>();
-    for (const row of rows) { const id = row.case ?? ""; byCase.set(id, [...(byCase.get(id) ?? []), row]); }
-    let matchedRate = 0, totalRightRate = 0;
-    for (const id of allCases) {
-      const list = byCase.get(id) ?? [], g = list.filter(graded), r = g.filter(row => row.outcome === "right").length;
-      if (g.length) {
-        totalRightRate += r / g.length;
-        if (matched.includes(id)) matchedRate += r / g.length;
-      }
+    for (const row of mine) { const id = row.case ?? ""; byCase.set(id, [...(byCase.get(id) ?? []), row]); }
+    let totalRightRate = 0;
+    for (const id of shared) {
+      const list = byCase.get(id)!;
+      totalRightRate += list.filter(row => row.outcome === "right").length / list.length;
     }
-    const rate = matched.length ? matchedRate / matched.length : 0;
+    const rate = totalRightRate / shared.length;
     const each = (field: "cost_usd" | "seconds" | "steps"): Metric => {
       let knownSum = 0, known = 0, missing = 0;
-      for (const id of allCases) {
-        const list = byCase.get(id) ?? [], weight = Math.max(1, list.filter(graded).length);
+      for (const id of shared) {
+        const list = byCase.get(id)!;
         for (const row of list) {
           const v = number(row[field]);
           if (v === null) missing++;
-          else { known++; knownSum += v / weight; }
+          else { known++; knownSum += v / list.length; }
         }
       }
       return { value: totalRightRate && known ? knownSum / totalRightRate : null, missing };
     };
-    return { right, runs: answered.length, noAnswer, noGrade, rate, cost: each("cost_usd"), seconds: each("seconds"), steps: each("steps"), byCase };
+    return { right, runs: mine.length, noAnswer, noGrade, rate, cost: each("cost_usd"), seconds: each("seconds"), steps: each("steps") };
   });
   const [a, b] = sides;
   const formatMetric = (m: Metric, show: (n: number) => string, what: string, lack: string) =>
     m.value === null ? what + " not known" : m.missing ? "at least " + show(m.value) + " (" + m.missing + " without " + lack + ")" : show(m.value);
-  const unanswered: { side: number; id: string; text: string }[] = [];
-  for (const id of allCases) for (const [side, rows] of [before, now].entries()) {
-    const list = sides[side].byCase.get(id) ?? [];
-    if (!list.length || list.some(graded)) continue;
-    const na = list.filter(r => r.outcome === "no-answer").length, ng = list.filter(r => r.outcome === "no-grade").length;
-    const counts = [na && na + " no answer", ng && ng + " no grade"].filter(Boolean).join(", ");
-    const prices = list.map(r => number(r.cost_usd)), known = prices.filter((x): x is number => x !== null), miss = prices.length - known.length;
-    const spent = !known.length ? "cost not known" : miss ? "at least $" + known.reduce((s, n) => s + n, 0).toFixed(2) + " (" + miss + " without a known price)" : "$" + known.reduce((s, n) => s + n, 0).toFixed(2);
-    unanswered.push({ side, id, text: names[side] + " on " + id + " (" + counts + ", " + spent + ")" });
-  }
-  const newerMissing = unanswered.filter(u => u.side === 1 && gA.has(u.id)).length;
   const more = Math.abs(b.rate - a.rate) < 1e-9 ? 0 : b.rate - a.rate;
   const fullCost = (m: Metric) => m.value !== null && !m.missing ? m.value : null;
   const [ca, cb] = [fullCost(a.cost), fullCost(b.cost)];
   const diff = ca === null || cb === null ? null : Math.abs(cb - ca) < 1e-9 ? 0 : cb - ca;
-  const verdict = !matched.length ? "no shared case has a graded answer on both sides"
-    : newerMissing ? newer + " gave no graded answer on " + newerMissing + " shared " + (newerMissing === 1 ? "case" : "cases") + ", so it is not better at any price"
-    : more < 0 ? newer + " was right less often, so it is not better at any price"
+  const verdict = more < 0 ? newer + " was right less often, so it is not better at any price"
     : diff === null ? (more ? newer + " was right more often; no cost to compare" : "no cost to compare")
-    : diff < 0 ? newer + " cost less and was right " + (more ? "more often" : "as often") : more ? newer + " was right more often and cost " + (diff > 0 ? "more" : "the same")
+    : diff < 0 ? newer + " cost less and was right " + (more ? "more often" : "as often")
+    : more ? newer + " was right more often and cost " + (diff > 0 ? "more" : "the same")
     : diff > 0 ? newer + " was right as often and cost more" : "no difference";
+  const only = [onlyA.length && names[0] + ": " + onlyA.join(", "), onlyB.length && names[1] + ": " + onlyB.join(", ")].filter(Boolean);
   return [
     ...sides.map((side, i) => "  " + names[i] + ": " + shown({ right: side.right, graded: side.runs, noAnswer: side.noAnswer, noGrade: side.noGrade }) +
       (side.right ? "; for each right answer " + [formatMetric(side.cost, n => "$" + n.toFixed(2), "cost", "a known price"),
         formatMetric(side.seconds, n => n < 120 ? Math.round(n) + " s" : Math.round(n / 60) + " min", "time", "time"),
         formatMetric(side.steps, n => { const r = Math.round(n * 10) / 10; return (Number.isInteger(r) ? r : r.toFixed(1)) + (r === 1 ? " step" : " steps"); }, "steps", "steps")].join(", ") : "")),
-    ...(unanswered.length ? ["  No graded answer: " + unanswered.map(u => u.text).join("; ") + "."] : []),
+    ...(only.length ? ["  Only in one set-up (not counted): " + only.join("; ") + "."] : []),
     "  In these runs " + verdict + ".",
   ].join("\n");
 }
 
-const setupKey = (row: Row) => JSON.stringify([row.version, row.model, row.effort ?? null]);
-const setupText = (row: Row, ver = row.version.slice(0, 9)) => row.agent + " (" + [label(row.model, row.effort), ver].filter(Boolean).join(", ") + ")";
-const timeOf = (row: Row) => { const t = row.utc ? Date.parse(row.utc) : NaN; return Number.isFinite(t) ? t : null; };
-const byTime = (rows: Row[]) => rows.map((row, i) => ({ row, i, t: timeOf(row) }))
-  .sort((a, b) => a.t !== null && b.t !== null && a.t !== b.t ? a.t - b.t : a.i - b.i).map(({ row }) => row);
-
-// Two agents or set-ups on the cases both tried (with at least one graded answer).
-// Accepts NAME, or NAME@FILTER[@FILTER] where each filter matches model, "model effort", or version/commit prefix.
-// For listed agents without an explicit version filter, `current` picks the exact prompt keys at main regardless of which commit or review ran them.
-export function compareAgents(rows: Row[], specs: string[], current: CurrentSetups = {}): string {
-  const ordered = byTime(rows);
-  const pick = (spec: string): { rows: Row[]; name: string } => {
-    const [agent, ...filters] = spec.split("@").map(part => part.trim());
-    const live = current[agent];
-    const matchesModel = (m: string, e: string | null, f: string) => label(m, e) === f || m === f;
-    const hasVersionFilter = filters.some(f => !live?.setups.some(s => matchesModel(s.model, s.effort, f)));
-    if (live && !hasVersionFilter) {
-      const setup = filters.length ? live.setups.find(s => filters.every(f => matchesModel(s.model, s.effort, f))) : live.setups[0];
-      if (!setup) throw Error("No set-up of " + spec + " is on main");
-      const wanted = new Set(setup.keys);
-      const mine = ordered.filter(row => row.agent === agent && wanted.has(row.key));
-      if (!mine.some(graded)) throw Error("No answered case of " + spec + " is in the log");
-      return { rows: mine, name: agent + " (" + [label(setup.model, setup.effort), "main@" + live.version.slice(0, 9)].filter(Boolean).join(", ") + ")" };
-    }
-    const matches = (row: Row, f: string) => matchesModel(row.model, row.effort, f) || row.version === f || (f.length >= 6 && row.version.startsWith(f));
-    const pool = ordered.filter(row => row.agent === agent && filters.every(f => matches(row, f)));
-    const last = pool.filter(graded).at(-1);
-    if (!last) throw Error("No answered case of " + spec + " is in the log");
-    const chosen = setupKey(last);
-    const mine = pool.filter(row => setupKey(row) === chosen);
-    return { rows: mine, name: setupText(last) };
-  };
-  const picked = specs.map(pick);
-  const tried = (list: Row[]) => new Set(list.map(row => row.case));
-  const shared = new Set([...tried(picked[0].rows)].filter(id => tried(picked[1].rows).has(id)));
-  const relevant = new Set([...shared].filter(id => picked.some(p => p.rows.some(r => r.case === id && graded(r)))));
-  if (!relevant.size) throw Error(specs.join(" and ") + " have no case in common");
-  const both = picked.map(p => p.rows.filter(row => relevant.has(row.case)));
-  const names = picked.map(p => p.name);
-  return relevant.size + " of their cases are the same:\n" + sideBySide(both[0], both[1], names, names[1]);
+// Compare two fully named set-ups (agent:version:model:effort) as logged. If either is missing or unknown, list the set-ups that have results and stop.
+export function compareAgents(rows: Row[], names: string[]): string {
+  const bySetup = new Map<string, Row[]>();
+  for (const row of rows) {
+    const id = setupId(row);
+    bySetup.set(id, [...(bySetup.get(id) ?? []), row]);
+  }
+  const available = [...bySetup.keys()].sort().join("\n") || "(none)";
+  if (names.length !== 2) throw Error("Give two set-ups to compare.\nSet-ups with results:\n" + available);
+  const mine = names.map(name => {
+    const found = bySetup.get(name);
+    if (!found) throw Error("Unknown set-up: " + name + "\nSet-ups with results:\n" + available);
+    return found;
+  });
+  const casesA = new Set(mine[0].map(row => row.case)), shared = [...casesA].filter(id => mine[1].some(row => row.case === id));
+  if (!shared.length) throw Error(names.join(" and ") + " have no case in common");
+  return shared.length + " of their cases are the same:\n" + sideBySide(mine[0], mine[1], names, names[1]);
 }
 
 // Real building jobs (docs/agent-cases.md): the rows of the runner become rows of cases. lines: its trials.jsonl. faults: for each run the faults that a reading found in its code, so [] is none.
@@ -244,13 +213,13 @@ export function takeBuilding(lines: string, faults: Record<string, string[]>, ve
   return { rows, unread };
 }
 
-// One summary for each agent and model whose cases have runs in both versions (at least one graded), including unchanged cases, when at least one case changed.
+// One summary for each agent and model compared in this run, across the cases both versions were given.
 function together(entries: Entry[], rows: Row[]): string[] {
   const groups = new Map<string, { before: Row[]; now: Row[]; changed: boolean }>();
   for (const { agent, label, oldLabel, old, now } of entries) {
     if (!old) continue;
     const [a, b] = [old, now].map(key => rows.filter(row => row.key === key));
-    if (!a.length || !b.length || (!a.some(graded) && !b.some(graded))) continue;
+    if (!a.length || !b.length) continue;
     const name = agent + ", " + (oldLabel === label ? label : oldLabel + " to " + label);
     const group = groups.get(name) ?? { before: [], now: [], changed: false };
     group.before.push(...a); group.now.push(...b); group.changed ||= old !== now;

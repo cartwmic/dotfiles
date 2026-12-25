@@ -6,15 +6,15 @@ const { parseArgs } = require("node:util");
 const { randomUUID } = require("node:crypto");
 const root = path.resolve(__dirname, "../share/agent-harness");
 const { compareAgents, planLines, takeBuilding } = require(root + "/agent_cases/cases.ts");
-const { caseRows, currentSetups, planCases, startCases, switchCases } = require(root + "/workflow_clients/agent-cases.ts");
+const { caseRows, planCases, startCases, switchCases } = require(root + "/workflow_clients/agent-cases.ts");
 const { appendWorkflowRow, safeWorkflowRow } = require(root + "/workflow_clients/ask-owner.ts");
 
 const USAGE = `agent-cases run [--agent NAME] [--all-models] [--dry-run]
     every list, at main: runs what has no three answers yet
 agent-cases run --repo OWNER/NAME --base SHA --head SHA [--checkout PATH] [the options above]
     only the agents whose prompts differ between the two commits, the old and the new version
-agent-cases compare SPEC SPEC
-    two agents or set-ups (NAME, or NAME@MODEL, "NAME@MODEL EFFORT", NAME@VERSION, "NAME@MODEL EFFORT@VERSION") on the cases both tried: right answers first, then cost, time and steps for each right answer
+agent-cases compare SET-UP SET-UP
+    two fully named set-ups (agent:version:model:effort) on the cases both were given; with missing or unknown names, prints the set-ups that have results and stops
 agent-cases take TRIALS.jsonl --faults FAULTS.json --version NAME
     puts finished building jobs into the same log, each set-up as building-SET-UP
 agent-cases off | on
@@ -39,11 +39,11 @@ async function main() {
     console.log(positionals[0] === "on" ? "The cases start again." : "Nothing starts a case any more. Logs, lists and results stay. A run that is under way goes on.");
     return { outcome: "switched-" + positionals[0] };
   }
-  if (positionals[0] === "compare" && positionals.length === 3 && !Object.keys(values).length) {
-    const specs = positionals.slice(1);
-    const result = compareAgents(caseRows(), specs, await currentSetups(specs.map(s => s.split("@")[0].trim())));
+  if (positionals[0] === "compare" && !Object.keys(values).length) {
+    const names = positionals.slice(1);
+    const result = compareAgents(caseRows(), names);
     console.log(result);
-    return { outcome: "compared", agents: specs, result };
+    return { outcome: "compared", agents: names, result };
   }
   if (positionals[0] === "take" && positionals.length === 2 && values.faults && values.version && Object.keys(values).length === 2) {
     const action_id = randomUUID();

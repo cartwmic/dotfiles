@@ -121,20 +121,29 @@ class Command(unittest.TestCase):
         faults.write_text(json.dumps({"a1": [], "a2": [], "a3": [], "b1": [], "b2": ["It drops the last line"], "b4": []}))
         self.assertIn("1 jobs are now in the log.", self.run_it(*take))
         self.assertEqual({r["run"]: r["outcome"] for r in self.log("case")}, {"a1": "right", "a2": "right", "a3": "right", "b1": "right", "b2": "wrong", "b3": "wrong", "b4": "right", "y": "no-answer"})
-        # Comparing two set-ups keeps different thinking levels separate and counts paid no-answer runs in the cost.
-        said = self.run_it("compare", "building-alone@m low", "building-builder")
+        # Comparing two fully named set-ups keeps all four fields distinct, counts no-answer as not right and in cost, and lists cases only one side was given.
+        alone_low, alone_high, builder_low = "building-alone:v1:m:low", "building-alone:v1:m:high", "building-builder:v1:m:low"
+        said = self.run_it("compare", alone_low, builder_low)
         self.assertIn("2 of their cases are the same:", said)
-        self.assertIn("building-alone (m low, v1): 2 of 2 right, 1 no answer; for each right answer $4.50, 30 min, 45 steps", said)
-        self.assertIn("building-builder (m low, v1): 1 of 3 right; for each right answer $2.00, 40 min, 60 steps", said)
-        self.assertIn("In these runs building-builder (m low, v1) was right less often, so it is not better at any price.", said)
-        self.assertEqual(self.log()[-1]["agents"], ["building-alone@m low", "building-builder"])
-        self.assertIn("building-alone (m low, v1)", self.log()[-1]["result"])
-        # Two thinking levels of the same agent on the same commit can be compared directly.
-        same_agent = self.run_it("compare", "building-alone@m low", "building-alone@m high")
+        self.assertIn(alone_low + ": 2 of 3 right, 1 no answer; for each right answer $4.00, 27 min, 40 steps", said)
+        self.assertIn(builder_low + ": 1 of 3 right; for each right answer $2.00, 40 min, 60 steps", said)
+        self.assertIn("Only in one set-up (not counted): " + builder_low + ": three.", said)
+        self.assertIn("In these runs " + builder_low + " was right less often, so it is not better at any price.", said)
+        self.assertEqual(self.log()[-1]["agents"], [alone_low, builder_low])
+        self.assertIn(alone_low, self.log()[-1]["result"])
+        # Two thinking levels of the same agent on the same version are distinct set-ups.
+        same_agent = self.run_it("compare", alone_low, alone_high)
         self.assertIn("1 of their cases are the same:", same_agent)
-        self.assertIn("building-alone (m low, v1): 1 of 1 right, 1 no answer; for each right answer $6.00", same_agent)
-        self.assertIn("building-alone (m high, v1): 1 of 1 right; for each right answer $4.00", same_agent)
-        self.assertIn("No answered case of building-nobody", self.run_it("compare", "building-alone", "building-nobody", code=1))
+        self.assertIn(alone_low + ": 1 of 2 right, 1 no answer; for each right answer $6.00", same_agent)
+        self.assertIn(alone_high + ": 1 of 1 right; for each right answer $4.00", same_agent)
+        self.assertIn("Only in one set-up (not counted): " + alone_low + ": two.", same_agent)
+        # Missing or unknown set-up prints the exact set-ups that have results and stops.
+        missing = self.run_it("compare", "building-alone", builder_low, code=1)
+        self.assertIn("Unknown set-up: building-alone", missing)
+        self.assertIn("Set-ups with results:", missing)
+        for name in (alone_low, alone_high, builder_low):
+            self.assertIn(name, missing)
+        self.assertIn("Set-ups with results:", self.run_it("compare", code=1))
 
     def test_one_command_switches_the_whole_loop_off_and_on(self):
         self.assertIn("Logs, lists and results stay", self.run_it("off"))
@@ -202,44 +211,29 @@ assert.equal(verdict([ran("right", 0.1), ran("wrong", 0.2)], [ran("right", 0.3),
 assert.equal(verdict([right], [ran("right", null)]), "no cost to compare.");
 assert.equal(verdict([wrong], [ran("right", 0.25, null)]), "the new version was right more often; no cost to compare.");
 assert.equal(sideBySide([wrong], [ran("right", 0.25, null)]).split("\n").slice(0, 2).join("|"), "  before: 0 of 1 right|  now: 1 of 1 right; for each right answer $0.25, 10 s, steps not known");
-// Uneven run counts per case cannot make a worse version look right more often, nor make equal prices look cheaper.
+// Uneven run counts per case cannot skew right-answer rate or cost; no-answer counts as not right and in cost; missing price prevents calling either cheaper.
 const of = (c, o, cost = 0.2, extra = {}) => ({ case: c, outcome: o, cost_usd: cost, seconds: cost === null ? null : 10, steps: cost === null ? null : 1, ...extra });
 assert.equal(verdict([...Array(2).fill(of("hard", "right")), ...Array(7).fill(of("hard", "wrong")), ...Array(3).fill(of("easy", "right"))],
   [...Array(3).fill(of("hard", "wrong", 0.1)), ...Array(3).fill(of("easy", "right", 0.1))]),
   "the new version was right less often, so it is not better at any price.");
 assert.equal(verdict([of("big", "right", 3), of("big", "right", 3), of("big", "right", 3), of("small", "right", 0.3)],
   [of("big", "right", 3), of("small", "right", 0.3)]), "no difference.");
-// Paid runs with no answer count in cost per right answer; an unpriced failure keeps known spend visible as "at least ...".
 assert.equal(sideBySide([of("c", "no-answer", 0.5), of("c", "right", 0.1)], [of("c", "right", 0.2)]),
-  "  before: 1 of 1 right, 1 no answer; for each right answer $0.60, 20 s, 2 steps\n  now: 1 of 1 right; for each right answer $0.20, 10 s, 1 step\n  In these runs the new version cost less and was right as often.");
+  "  before: 1 of 2 right, 1 no answer; for each right answer $0.60, 20 s, 2 steps\n  now: 1 of 1 right; for each right answer $0.20, 10 s, 1 step\n  In these runs the new version cost less and was right more often.");
 const partial = sideBySide([of("c", "no-answer", null), of("c", "right", 2.5)], [of("c", "right", 3.0)]);
 assert(partial.includes("at least $2.50 (1 without a known price), at least 10 s (1 without time), at least 1 step (1 without steps)"));
-assert(partial.includes("In these runs no cost to compare."));
-// A shared case where one side only had no-answer is named with its run count and cost and stops it from being called better.
-const drop = compareAgents([
+assert(partial.includes("In these runs the new version was right more often; no cost to compare."));
+// Symmetric verdict when one set-up fails to answer a shared job, and exact 4-field set-up matching in compareAgents.
+const shared = [
   { agent: "A", version: "v1", model: "m", effort: "low", ...of("one", "right", 1) },
   { agent: "A", version: "v1", model: "m", effort: "low", ...of("two", "right", 1) },
   { agent: "D", version: "v1", model: "m", effort: "low", ...of("one", "right", 0.5) },
   { agent: "D", version: "v1", model: "m", effort: "low", ...of("two", "no-answer", 0.1) },
-], ["A", "D"]);
-assert(drop.includes("2 of their cases are the same:"));
-assert(drop.includes("D (m low, v1): 1 of 1 right, 1 no answer; for each right answer $0.60"));
-assert(drop.includes("No graded answer: D (m low, v1) on two (1 no answer, $0.10)."));
-assert(drop.includes("In these runs D (m low, v1) gave no graded answer on 1 shared case, so it is not better at any price."));
-// compareAgents orders by utc, keeps review runs on the chosen set-up, supports multi-part @model@version, and uses main keys for listed agents.
-const logRows = [
-  { utc: "2026-12-24T00:00:00Z", agent: "a", why: "review", key: "k-main", case: "c1", version: "main111111", model: "opus", effort: "low", outcome: "no-answer", cost_usd: 0.4, seconds: 5, steps: 1 },
-  { utc: "2026-12-24T00:01:00Z", agent: "a", why: "command", key: "k-main", case: "c1", version: "main111111", model: "opus", effort: "low", outcome: "right", cost_usd: 0.1, seconds: 5, steps: 1 },
-  { utc: "2026-12-24T00:02:00Z", agent: "a", why: "review", key: "k-pr", case: "c1", version: "pr22222222", model: "opus", effort: "low", outcome: "wrong", cost_usd: 0.1, seconds: 5, steps: 1 },
-  { utc: "2026-12-20T00:00:00Z", agent: "a", why: "building", key: "k-old", case: "c1", version: "old0000000", model: "opus", effort: "low", outcome: "wrong", cost_usd: 0.1, seconds: 5, steps: 1 },
-  { utc: "2026-12-24T00:01:00Z", agent: "a", why: "command", key: "k-hi", case: "c1", version: "main111111", model: "opus", effort: "high", outcome: "wrong", cost_usd: 0.2, seconds: 5, steps: 1 },
-  { utc: "2026-12-24T00:01:00Z", agent: "b", why: "command", key: "k-b", case: "c1", version: "main111111", model: "opus", effort: "low", outcome: "right", cost_usd: 0.2, seconds: 5, steps: 1 },
 ];
-const live = { a: { version: "main111111", setups: [{ model: "opus", effort: "low", keys: ["k-main"] }] } };
-assert(compareAgents(logRows, ["a", "b"], live).includes("a (opus low, main@main11111): 1 of 1 right, 1 no answer; for each right answer $0.50"));
-assert(compareAgents(logRows, ["a@opus low@main111111", "b"]).includes("a (opus low, main11111): 1 of 1 right, 1 no answer; for each right answer $0.50"));
-assert(compareAgents(logRows.slice(2), ["a@opus low", "b"]).includes("a (opus low, pr2222222): 0 of 1 right"));
-// together() includes unchanged cases when at least one case changed, and stays silent when none changed.
+assert(compareAgents(shared, ["A:v1:m:low", "D:v1:m:low"]).includes("D:v1:m:low was right less often, so it is not better at any price."));
+assert(compareAgents(shared, ["D:v1:m:low", "A:v1:m:low"]).includes("A:v1:m:low was right more often and cost more."));
+assert.throws(() => compareAgents(shared, ["A", "D:v1:m:low"]), /Set-ups with results:\nA:v1:m:low\nD:v1:m:low/);
+// together() compares the two set-ups of the run across their shared cases when at least one case changed.
 const bothCases = [
   { agent: "lead", id: "c1", control: false, label: "m", old: "k1o", oldLabel: "m", now: "k1n" },
   { agent: "lead", id: "c2", control: true, label: "m", old: "k2", oldLabel: "m", now: "k2" },

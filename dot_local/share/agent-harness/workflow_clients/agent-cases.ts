@@ -4,7 +4,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fill, gradeOf, keyOf, label, missing, parseList, readClaude, seatModel } from "../agent_cases/cases.ts";
-import type { Answer, CurrentSetups, Entry, List, Model, Row } from "../agent_cases/cases.ts";
+import type { Answer, Entry, List, Model, Row } from "../agent_cases/cases.ts";
 import { agentCheckBin, runCommand } from "../agent_check/intent-check.ts";
 import { effortOptionOf, harnessOfInstance, loadSeatModels } from "../seats/load-seat-models.ts";
 import { appendWorkflowRow, workflowLogPath } from "./ask-owner.ts";
@@ -130,60 +130,19 @@ async function planCases(request: CasesRequest): Promise<Plan> {
       }
       return { old: "", oldLabel: "" };
     };
-    for (const { model, effort, label } of models) {
-      const mine: Entry[] = [];
-      let needed = 0;
-      for (const [i, item] of list.cases.entries()) {
-        const keys = made.map(all => keyOf(all[i], model.model, effort, item)), now = keys.at(-1)!;
-        const before = request.base ? { old: keys[0], oldLabel: label } : !missing(rows, now) ? { old: now, oldLabel: label } : await earlier(item.id, now, model.model);
-        for (const [v, key] of keys.entries()) if (missing(rows, key) && !plan.jobs.some(job => job.key === key)) {
-          needed += missing(rows, key);
-          plan.jobs.push({ key, runs: missing(rows, key), agent: list.agent, id: item.id, control: item.control, right: item.right, at: item.at ?? null,
-            tools: list.tools, repo: list.repo, version: versions[v], prompt: made[v][i], model, effort, label });
-        }
-        mine.push({ agent: list.agent, id: item.id, control: item.control, label, now, ...before });
+    for (const { model, effort, label } of models) for (const [i, item] of list.cases.entries()) {
+      const keys = made.map(all => keyOf(all[i], model.model, effort, item)), now = keys.at(-1)!;
+      const before = request.base ? { old: keys[0], oldLabel: label } : await earlier(item.id, now, model.model);
+      let runs = 0;
+      for (const [v, key] of keys.entries()) if (missing(rows, key) && !plan.jobs.some(job => job.key === key)) {
+        runs += missing(rows, key);
+        plan.jobs.push({ key, runs: missing(rows, key), agent: list.agent, id: item.id, control: item.control, right: item.right, at: item.at ?? null,
+          tools: list.tools, repo: list.repo, version: versions[v], prompt: made[v][i], model, effort, label });
       }
-      if (request.base || needed) plan.entries.push(...mine);
+      if (request.base || runs) plan.entries.push({ agent: list.agent, id: item.id, control: item.control, label, now, ...before });
     }
   });
   return plan;
-}
-
-// For listed agents, the exact prompt keys at main for each configured model and thinking level, so `compare` reads what main has now rather than whichever commit logged last.
-async function currentSetups(agents: string[]): Promise<CurrentSetups> {
-  const config = path.join(os.homedir(), ".config/agent-harness/agent-cases.json");
-  if (!fs.existsSync(config)) return {};
-  const wanted = new Set(agents), out: CurrentSetups = {}, lists: List[] = [];
-  const { repos } = JSON.parse(fs.readFileSync(config, "utf8"));
-  for (const repo of repos) {
-    try {
-      const sha = await mainOf(repo), dir = await clone(repo);
-      const files = (await git(dir, "ls-tree", "--name-only", sha, "agent-cases/")).split("\n").filter(file => file.endsWith(".json"));
-      for (const file of files) {
-        try {
-          const list = parseList(await git(dir, "show", sha + ":" + file));
-          if (wanted.has(list.agent)) lists.push(list);
-        } catch { /* skip broken lists of other agents */ }
-      }
-    } catch { /* list repo unavailable */ }
-  }
-  if (!lists.length) return out;
-  const seats = loadSeatModels();
-  for (const list of lists) {
-    const sha = await mainOf(list.repo), dir = await clone(list.repo), made = await prompts(list, dir, sha);
-    const seen = new Set<string>(), setups: CurrentSetups[string]["setups"] = [];
-    for (const name of [list.model, ...(list.allModels ?? [])]) {
-      const model = seatModel(name, seats), harness = harnessOfInstance(model.instanceId);
-      if (typeof name !== "string" && name.effort) model.options = [{ id: effortOptionOf(harness), value: name.effort }];
-      const effort = String(model.options.find(({ id }) => id === effortOptionOf(harness))?.value ?? "") || null;
-      const tag = JSON.stringify([model.model, effort]);
-      if (seen.has(tag)) continue;
-      seen.add(tag);
-      setups.push({ model: model.model, effort, keys: list.cases.map((item, i) => keyOf(made[i], model.model, effort, item)) });
-    }
-    out[list.agent] = { version: sha, setups };
-  }
-  return out;
 }
 
 // `agent-cases off` stops the whole loop: no case starts, by hand or by a review. The logs, the lists and the results stay.
@@ -247,4 +206,4 @@ async function gradeAndLog(job: Job, from: { run: string; why: string; pr?: numb
     effort: job.effort, version: job.version, outcome, seconds, cost_usd: cost, steps, answer: answer.slice(0, 1500) });
 }
 
-export { askClaude, byClaude, currentSetups, gradeAndLog, isOff, makeCopy, planCases, startCases, switchCases };
+export { askClaude, byClaude, gradeAndLog, isOff, makeCopy, planCases, startCases, switchCases };

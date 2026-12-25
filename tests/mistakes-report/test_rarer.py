@@ -301,31 +301,35 @@ def agents(*runs, raw=()):
 
 
 class AgentsTest(unittest.TestCase):
-    def test_right_of_answered_in_the_newest_version_of_this_week_and_before(self):
+    def test_one_row_for_each_setup_that_ran_with_runs_and_cost(self):
         a = agents(run("lead", "v1", 30, a="wrong", b="wrong"), run("lead", "v2", 9, a="right", b="wrong", c="no-answer"),
                    run("lead", "v3", 3, a="wrong", b="wrong"), run("lead", "v4", 1, a="right", b="right", c="no-answer", d="no-grade"), run("scout", "v1", 9, a="right"))
-        self.assertEqual(a["table"], [("lead", "2 of 2; $0.20 for each right answer; 1 with no answer; 1 not graded", "1 of 2; $0.30 for each right answer; 1 with no answer"),
-                                      ("scout", "not run this week", "1 of 1; $0.10 for each right answer; 0 with no answer")])
+        self.assertEqual(a["table"], [
+            ("lead (v2, made-up)", "not run this week", "1 of 3; $0.30 for each right answer; 1 with no answer"),
+            ("lead (v3, made-up)", "0 of 2", "not run the week before"),
+            ("lead (v4, made-up)", "2 of 4; $0.20 for each right answer; 1 with no answer; 1 not graded", "not run the week before"),
+            ("scout (v1, made-up)", "not run this week", "1 of 1; $0.10 for each right answer"),
+        ])
         self.assertEqual([agents([{**r, "cost_usd": None} for r in run("lead", "v1", 1, a="right")])["table"][0][1],
                           agents(run("lead", "v1", 1, a="wrong"))["table"][0][1],
                           agents([{**r, "cost_usd": None} for r in run("lead", "v1", 1, a="wrong")])["table"][0][1]],
-                         ["1 of 1; cost not known; 0 with no answer", "0 of 1; 0 with no answer", "0 of 1; 0 with no answer"])
-        self.assertIn("lead 2 of 2; $0.20 for each right answer; 1 with no answer; 1 not graded 1 of 2; $0.30 for each right answer; 1 with no answer", page(None, "Not set up.", a))
+                         ["1 of 1; cost not known", "0 of 1", "0 of 1"])
+        self.assertIn("lead (v4, made-up) 2 of 4; $0.20 for each right answer; 1 with no answer; 1 not graded not run the week before", page(None, "Not set up.", a))
 
-    def test_models_and_thinking_levels_on_one_commit_stay_separate_and_paid_failures_count(self):
+    def test_models_and_thinking_levels_stay_separate_and_unpriced_failures_keep_known_cost(self):
         opus_v1 = [{**r, "model": "opus", "effort": "high", "key": "k-v1-o", "cost_usd": 0.10} for r in run("reviewer", "v1", 10, a="right")]
         astra_v1 = [{**r, "model": "astra", "effort": "high", "key": "k-v1-a", "cost_usd": None} for r in run("reviewer", "v1", 10, a="right")]
         opus_ok = [{**r, "model": "opus", "effort": "high", "key": "k-v2-o", "cost_usd": 0.10} for r in run("reviewer", "v2", 2, a="right")]
-        opus_fail = [{**r, "model": "opus", "effort": "high", "key": "k-v2-o", "cost_usd": 0.50} for r in run("reviewer", "v2", 2, a="no-answer")]
-        opus_new_case = [{**r, "model": "opus", "effort": "high", "key": "k-v3-o", "cost_usd": 0.20} for r in run("reviewer", "v3", 1, b="right")]
-        opus_unpriced = [{**r, "model": "opus", "effort": "high", "key": "k-v3-o", "cost_usd": None} for r in run("reviewer", "v3", 1, b="no-answer")]
+        opus_fail = [{**r, "model": "opus", "effort": "high", "key": "k-v2-o", "cost_usd": 0.50} for r in run("reviewer", "v2", 2, b="no-answer")]
+        opus_unpriced = [{**r, "model": "opus", "effort": "high", "key": "k-v2-o", "cost_usd": None} for r in run("reviewer", "v2", 2, c="no-answer")]
         astra_ok = [{**r, "model": "astra", "effort": "high", "key": "k-v2-a", "cost_usd": None} for r in run("reviewer", "v2", 2, a="right")]
-        res = agents(opus_v1, astra_v1, opus_ok, opus_fail, opus_new_case, opus_unpriced, astra_ok)
-        # Multi-model change from v1 to v2 counts as one agent change, not two; adding case b on v3 keeps case a; unpriced error shows "at least ...".
+        res = agents(opus_v1, astra_v1, opus_ok, opus_fail, opus_unpriced, astra_ok)
         self.assertEqual(res["changes"], 1)
         self.assertEqual(res["table"], [
-            ("reviewer (astra high)", "1 of 1; cost not known; 0 with no answer", "1 of 1; cost not known; 0 with no answer"),
-            ("reviewer (opus high)", "2 of 2; at least $0.40 for each right answer (1 without a known price); 2 with no answer", "1 of 1; $0.10 for each right answer; 0 with no answer"),
+            ("reviewer (v1, astra high)", "not run this week", "1 of 1; cost not known"),
+            ("reviewer (v1, opus high)", "not run this week", "1 of 1; $0.10 for each right answer"),
+            ("reviewer (v2, astra high)", "1 of 1; cost not known", "not run the week before"),
+            ("reviewer (v2, opus high)", "1 of 3; at least $0.60 for each right answer (1 without a known price); 2 with no answer", "not run the week before"),
         ])
 
     def test_no_rows_a_missing_log_and_a_wrong_row_are_three_things(self):
@@ -335,8 +339,9 @@ class AgentsTest(unittest.TestCase):
         self.assertIn("Changes to agents with cases since the start: not measured.", text)
         good = run("lead", "v1", 1, a="right")
         wrong = [{**good[0], "outcome": "maybe"}, {**good[0], "agent": None}, {**good[0], "key": 5}, {**good[0], "cost_usd": -1}, '{"workflow": "agent-cases", "act']
-        self.assertIn("1 of 1; $0.10 for each right answer; 0 with no answer not run before this week Each figure is of the newest version that was run in that time. Not in these figures: 5 rows of the agents' case log could not be read.",
+        self.assertIn("lead (v1, made-up) 1 of 1; $0.10 for each right answer not run the week before One line for each set-up",
                       page(None, "", agents(good, raw=wrong)))
+        self.assertIn("Not in these figures: 5 rows of the agents' case log could not be read.", page(None, "", agents(good, raw=wrong)))
         self.assertIn("Not measured: 5 rows", page(None, "", agents(raw=wrong)))
 
     def test_five_changes_that_made_no_difference_come_back_to_the_owner(self):
@@ -588,12 +593,12 @@ class CommandTest(unittest.TestCase):
                                         "The newest 5 changes to agents made no difference to any case. The owner decides whether this goes on. "
                                         "Failures that have a case and came back: 1 (“Fixed & gone”). The owner decides whether this goes on. Every day"), text[:600])
         self.assertLess(text.index("Do failures get rarer?"), text.index("How the process did"))
-        for words in ("Agents <wait> in a loop 2 1 ", "“Fixed & gone” came back: once this week after it was finished on ", "The first that nobody has: “Agents <wait> in a loop” (WORK-2), 2 times this week.", "lead 1 of 1; $0.10 for each right answer; 0 with no answer 1 of 1; $0.10 for each right answer; 0 with no answer", "the cause of a fault: 1 10 in a row are needed", "since the start: 6; in 0 of them"):
+        for words in ("Agents <wait> in a loop 2 1 ", "“Fixed & gone” came back: once this week after it was finished on ", "The first that nobody has: “Agents <wait> in a loop” (WORK-2), 2 times this week.", "lead (v7, made-up) 1 of 1; $0.10 for each right answer not run the week before", "the cause of a fault: 1 10 in a row are needed", "since the start: 6; in 0 of them"):
             self.assertIn(words, text)
         self.assertNotIn("secret", text)
         failures = record["failures"]
         self.assertEqual((failures["board"], failures["open"], failures["came_back"], failures["agent_changes"], failures["added_tests"], failures["todo"], failures["faults"]), ("read", 2, 1, 6, 1, ["The first that nobody has: “Agents <wait> in a loop” (WORK-2), 2 times this week."], []))
-        self.assertEqual((len(failures["first_lines"]), failures["agents"][0][0]), (3, "lead"), "the log says what the page said")
+        self.assertEqual((len(failures["first_lines"]), failures["agents"][0][0]), (3, "lead (v1, made-up)"), "the log says what the page said")
 
     def test_a_board_and_a_github_that_cannot_be_read_do_not_stop_the_page(self):
         self.write("coordinator/actions.jsonl", [{**landing(5, 0), "ts": self.ago(1)}])

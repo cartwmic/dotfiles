@@ -238,7 +238,7 @@ def differences(runs):
     """One agent's changes, oldest first: [(when, whether a case was right more or less often, or None when no case was answered both before and after)].
     A change is a version with another key for a case than the version before it. A version with no answer is passed over."""
     multi = any(len({(r.model, r.effort) for r in runs if r.version == v}) > 1 for v in {r.version for r in runs})
-    slot = (lambda r: (r.case, r.model, r.effort)) if multi else (lambda r: r.case)
+    slot = (lambda r: (r.case, r.model)) if multi else (lambda r: r.case)
     out, keys, results = [], {}, {}
     for mine in by_version(runs).values():
         new_keys, answers = {slot(r): r.key for r in mine}, {}
@@ -257,28 +257,24 @@ def differences(runs):
 
 
 def agents(log, wins):
-    by_agent = {}
+    by_agent, by_setup = {}, {}
     for r in log.rows:
         by_agent.setdefault(r.agent, []).append(r)
-    each = {}
-    for name, runs in by_agent.items():
-        # When one commit ran on more than one model or thinking level (such as --all-models), keep each set-up on its own row so they never mix.
-        if any(len({(r.model, r.effort) for r in runs if r.version == v}) > 1 for v in {r.version for r in runs}):
-            for r in runs:
-                tag = " ".join(filter(None, (r.model, r.effort)))
-                each.setdefault("%s (%s)" % (name, tag) if tag else name, []).append(r)
-        else:
-            each[name] = runs
-    table, start = [], wins["this"][0]
-    for name, runs in sorted(each.items()):
+        by_setup.setdefault((r.agent, r.version, r.model, r.effort), []).append(r)
+    table = []
+    for (name, version, model, effort), runs in sorted(by_setup.items()):
+        parts = [[r for r in runs if pw.inside(r.t, wins[w])] for w in ("this", "last")]
+        if not any(parts):
+            continue
+        tag = " ".join(filter(None, (model, effort))) or "-"
+        label = "%s (%s, %s)" % (name, version[:9], tag)
         cells = []
-        for part, none in (([r for r in runs if r.t >= start], "not run this week"), ([r for r in runs if r.t < start], "not run before this week")):
-            # For each case keep its newest prompt key in that window so adding or re-running one case never drops the others.
-            latest = {r.case: r.key for r in sorted(part, key=lambda r: r.t)}
-            mine = [r for r in part if latest.get(r.case) == r.key]
-            n = Counter(r.outcome for r in mine)
-            answered = n["right"] + n["wrong"]
-            costs = [r.cost for r in mine]
+        for part, none in zip(parts, ("not run this week", "not run the week before")):
+            if not part:
+                cells.append(none)
+                continue
+            n = Counter(r.outcome for r in part)
+            costs = [r.cost for r in part]
             known = [c for c in costs if c is not None]
             miss = len(costs) - len(known)
             if not n["right"]:
@@ -289,12 +285,12 @@ def agents(log, wins):
                 price = "at least $%.2f for each right answer (%d without a known price)" % (sum(known) / n["right"], miss)
             else:
                 price = "$%.2f for each right answer" % (sum(known) / n["right"])
-            cells.append(pw.joined("%d of %d" % (n["right"], answered) if answered else "no answered run", price, "%d with no answer" % n["no-answer"], n["no-grade"] and "%d not graded" % n["no-grade"]) if part else none)
-        table.append((name, *cells))
+            cells.append(pw.joined("%d of %d" % (n["right"], len(part)), price, n["no-answer"] and "%d with no answer" % n["no-answer"], n["no-grade"] and "%d not graded" % n["no-grade"]))
+        table.append((label, *cells))
     changes = [same for _, same in sorted((c for runs in by_agent.values() for c in differences(runs)), key=lambda c: c[0])]
     bad = sum(len(p.bad) for p in log.parts)
     gaps = ["%s %s" % (p.log, p.problem) for p in log.parts if p.problem] + (["%d rows of %s could not be read" % (bad, CASES[1])] if bad else [])
-    return {"table": table, "changes": len(changes), "differed": changes.count(True), "unknown": changes.count(None), "same": len(changes) >= SAME and set(changes[-SAME:]) == {False}, "gaps": gaps}
+    return {"table": table, "any": bool(log.rows), "changes": len(changes), "differed": changes.count(True), "unknown": changes.count(None), "same": len(changes) >= SAME and set(changes[-SAME:]) == {False}, "gaps": gaps}
 
 
 # ---------- changes that only added tests ----------
@@ -393,10 +389,10 @@ def render(b, why, a, added, since):
 
     out.append("<h3>Right answers of each agent on its cases</h3>")
     if a["table"]:
-        out.append('<div class="wrap"><table><tr><th>Agent</th><th>This week</th><th>Before</th></tr>%s</table></div>' % "".join("<tr>%s</tr>" % "".join("<td>%s</td>" % h(x) for x in row) for row in a["table"]))
-        out.append('<p class="small">Each figure is of the newest version that was run in that time.</p>')
+        out.append('<div class="wrap"><table><tr><th>Set-up</th><th>This week</th><th>The week before</th></tr>%s</table></div>' % "".join("<tr>%s</tr>" % "".join("<td>%s</td>" % h(x) for x in row) for row in a["table"]))
+        out.append('<p class="small">One line for each set-up (agent, version, model and thinking level) that ran. Runs with no answer or no grade count as not right and in the cost.</p>')
     else:
-        out.append("<p>%s.</p>" % h("Not measured: " + "; ".join(a["gaps"]) if a["gaps"] else "No cases run yet"))
+        out.append("<p>%s.</p>" % h("Not measured: " + "; ".join(a["gaps"]) if a["gaps"] else "No cases run in the last two weeks" if a.get("any") else "No cases run yet"))
     if a["table"] and a["gaps"]:
         out.append('<p class="small">Not in these figures: %s.</p>' % h("; ".join(a["gaps"])))
 
@@ -404,7 +400,7 @@ def render(b, why, a, added, since):
         "at least %d" % NEEDED if added["value"] == NEEDED else pw.show(added), NEEDED, " Counted back from the newest merge to the one of %s." % h(since) if since else ""))
 
     out.append("<h3>When it comes back to the owner</h3>")
-    if a["table"]:
+    if a.get("any") or a["table"]:
         out.append("<p>Changes to agents with cases since the start: %d; in %d of them a case came out differently.%s%s</p>" % (
             a["changes"], a["differed"], " In %d no case was answered both before and after." % a["unknown"] if a["unknown"] else "", " The newest %d all came out the same. %s" % (SAME, DECIDES) if a["same"] else ""))
     else:
