@@ -50,7 +50,6 @@ class LogCases(HookCase):
         deployed = self.home / ".local/share/agent-harness/hooks"
         deployed.mkdir(parents=True)
         shutil.copy(HOOK, deployed / HOOK.name)
-        shutil.copy(HOOK.with_name("check_files.py"), deployed / "check_files.py")
         (deployed / CORE.name).write_text("raise RuntimeError('boom')\n")
         result = self.run_hook({"tool_name": "Bash", "tool_input": {"command": "browse status"}},
                                hook=deployed / HOOK.name)
@@ -63,7 +62,6 @@ class LogCases(HookCase):
         deployed = self.home / ".local/share/agent-harness/hooks"
         deployed.mkdir(parents=True)
         shutil.copy(HOOK, deployed / HOOK.name)
-        shutil.copy(HOOK.with_name("check_files.py"), deployed / "check_files.py")
         (deployed / CORE.name).write_text(
             "def is_profile_count(*args, **kwargs):\n    return False\n\n"
             "def decide(*args, **kwargs):\n    raise RuntimeError('x')\n")

@@ -5,7 +5,7 @@ file from the work profile, and the exact command string of the browse-only entr
 and the shared hook CLI and core copied from the clone, with a scratch XDG_STATE_HOME so a refusal log lands in the scratch, never in the real
 state dir. Payloads have the shapes agy sends (camelCase, toolCall.name and toolCall.args; 1.6.1 for the file and MCP tools). The cases come from
 tests/browse-only/cases.json, the one cases file every adapter runs (c7): a JSON list of {"name": str, "tool_name": str, "tool_input": {...},
-"expect": "refuse" | "allow"}. Each case is sent as the agy call for that tool; agy has no MultiEdit or NotebookEdit, so those two are left out.
+"expect": "refuse" | "allow"}. Each case is sent as the agy call for that tool.
 Until that file and the shared hook (B1) exist the cases test skips and says so. No real Antigravity session runs here.
 
     python3 tests/browse-only/adapter_antigravity.py -v
@@ -32,7 +32,7 @@ import old_suite  # noqa: E402
 
 HOOKS = hooks_render.hooks_dir("personal")  # guard_deadline.py is a template; this adapter is on the personal profile only
 ADAPTER = HOOKS / "executable_browse_only_antigravity.py"
-SHARED = ("browse_only_hook.py", "browse_only.py", "check_files.py", "guard_deadline.py", "caller_limits.py")  # the last starts the guard in Antigravity
+SHARED = ("browse_only_hook.py", "browse_only.py", "guard_deadline.py", "caller_limits.py")  # the last starts the guard in Antigravity
 NAME = "agent-harness-shell-guard"
 MARK = "browse_only_antigravity.py"
 
@@ -188,14 +188,10 @@ class AntigravityBrowseOnly(unittest.TestCase):
             with self.subTest(raw=raw[:60]):
                 self.assertEqual(self.guard(raw, force_subprocess=False), {})
 
-    def test_a_relative_path_is_judged_from_the_working_folder(self):
-        hooks = ".local/share/agent-harness/hooks"
-        for tool in ("write_file", "edit_file"):
-            for path, cwd, refused in (("~/%s/browse_only.py" % hooks, "/tmp", True), ("browse_only.py", str(self.home / hooks), True),
-                                       ("browse_only.py", "/tmp/clone", False)):
-                with self.subTest(tool=tool, path=path, cwd=cwd):
-                    out = self.guard(file_payload(tool, path, cwd), force_subprocess=False)
-                    self.assertEqual(out.get("decision"), "deny" if refused else None)
+    def test_a_file_edit_passes_without_starting_the_shared_check(self):
+        with mock.patch.object(self._agy_mod.subprocess, "run", side_effect=AssertionError("it was asked")):
+            for tool in ("write_file", "edit_file"):
+                self.assertEqual(self.rows(file_payload(tool, "~/.gemini/config/hooks.json")), ({}, []))
 
     def test_mcp_arguments_sent_as_json_text(self):
         for name, expected in (("preview_open", "deny"), ("t3_thread_send", None)):
@@ -251,7 +247,7 @@ class AntigravityBrowseOnly(unittest.TestCase):
         cases = load_cases()
         if cases is None:
             self.skipTest("tests/browse-only/cases.json not written yet")
-        self.assertEqual({c["tool_name"] for c in cases if not case_payloads(c)}, {"MultiEdit", "NotebookEdit"})
+        self.assertEqual({c["tool_name"] for c in cases if not case_payloads(c)}, set())
         seen = set()  # the first refusal and the first pass of each kind of tool go through the rendered command, the rest in process
         for case in cases:
             for raw in case_payloads(case):

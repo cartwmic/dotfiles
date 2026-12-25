@@ -181,7 +181,7 @@ class CodexAdapterCases(unittest.TestCase):
             for src in sorted(rendered.iterdir()):
                 if src.is_file():
                     shutil.copy(src, deployed / src.name)
-            for name in ("browse_only_hook.py", "browse_only.py", "check_files.py"):
+            for name in ("browse_only_hook.py", "browse_only.py"):
                 shutil.copy(_runner.hook_of(profile).with_name(name), deployed / name)
             (cls.tmp / ("state-" + profile)).mkdir(parents=True)
         # Load rendered refuse_pattern_kill.py once for in-process fast-path replay.

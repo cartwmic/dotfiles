@@ -387,6 +387,11 @@ Library/LaunchAgents/local.heavy-gate-watchdog.plist
 86_retire_session_cost_timer.sh
 {{- end }}
 
+{{- if or (ne .chezmoi.os "linux") (not (stat (joinPath (toString .chezmoi.destDir) ".config/systemd/user/check-files.timer"))) }}
+# Retires the check-files timer (2026-12-24): runs only on a Linux host that still has check-files.timer; it removes the timer, so later applies skip it.
+85_retire_check_files_timer.sh
+{{- end }}
+
 {{- if or (ne .chezmoi.os "linux") (not (stat (joinPath (toString .chezmoi.destDir) ".config/systemd/user/schedules-check.timer"))) }}
 # Retires the daily schedules-check timer (2026-12-04): runs only on a Linux host that still has schedules-check.timer; it removes the timer, so later applies skip it.
 91_retire_schedules_check_timer.sh
@@ -465,19 +470,15 @@ Personal Linux is the only place the timer can run, so `true` anywhere else fail
 97_main_audit_systemd.sh
 {{- end }}
 {{- if or (ne .profile "personal") (ne .chezmoi.os "linux") (includeTemplate "container" . | fromJson).enabled }}
-# check-files (the ten-minute look at the files of the safety checks): the script, its timer units and the loader. Personal Linux only, not the pod (no systemd).
-.config/systemd/user/check-files.service
-.config/systemd/user/check-files.timer
-98_check_files_systemd.sh
 # t3-nightly (the nightly update of T3 and the agent programs, docs/t3-nightly.md): the script, its settings, its timer units and the loader. It runs on the personal desktop and reaches the pods from there.
 .config/agent-harness/t3-nightly.json
 .config/systemd/user/t3-nightly.service
 .config/systemd/user/t3-nightly.timer
 98_t3_nightly_systemd.sh
 {{-   if or (ne .profile "axon-work-computer") (ne .chezmoi.os "darwin") }}
-# Both scripts are on the work Mac too: its T3 updates itself with the first and sends its message with the second.
+# The script is on the work Mac too: its T3 updates itself with it. So is the message sender it shares with agent-host-sync.
 .local/share/agent-harness/t3-nightly
-.local/share/agent-harness/hooks/check_files_watch.py
+.local/share/agent-harness/tell_coordinator.py
 {{-   end }}
 {{- end }}
 
