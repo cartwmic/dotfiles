@@ -43,6 +43,7 @@ Exit 0 done (`exists`: the item is there), 1 Plane or the key could not be had o
 3 (`show` only) no such project or item. The log never holds comment text, titles or the key: the command, the item, the state asked for and the outcome.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import html
 import http.client
 import json
@@ -173,7 +174,7 @@ class Plane:
                 detail = exc.read(300).decode("utf-8", "replace").strip()
             finally:
                 exc.close()
-            raise Failure("%s %s answered %d: %s" % (method, path, exc.code, detail), "%s %s answered %d" % (method, path, exc.code))
+            raise Failure("%s %s answered %d: %s" % (method, path, exc.code, detail), "%s %s answered %d" % (method, path, exc.code)) from exc
         except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError) as exc:
             raise Failure("%s %s could not be reached: %s" % (method, path, getattr(exc, "reason", exc)))
         try:
@@ -196,6 +197,21 @@ class Plane:
             raise (NotFound if not hits else Failure)("%s project has identifier %r; projects here: %s" % ("no" if not hits else "more than one", identifier, known))
         return hits[0]["id"]
 
+    def lookup(self, item_ref):
+        prefix, number = ITEM.fullmatch(item_ref).groups()
+        key = "%s-%d" % (prefix.upper(), int(number))
+        try:
+            item = self.call("GET", "/api/v1/workspaces/%s/work-items/%s/" % (quote(self.workspace), key))
+        except Failure as exc:
+            # Some versions return 403 even for a missing project. Resolve it explicitly.
+            if getattr(exc.__cause__, "code", None) not in (403, 404):
+                raise
+            project = self.project(prefix)
+            return project, self.item(project, int(number))
+        if not isinstance(item, dict) or not item.get("project") or not item.get("id") or item.get("sequence_id") != int(number):
+            raise Failure("Plane returned an invalid item for %s" % key)
+        return item["project"], item
+
     def states(self, project_id):
         return self.results(self.call("GET", "/api/v1/workspaces/%s/projects/%s/states/" % (quote(self.workspace), quote(project_id))))
 
@@ -212,11 +228,11 @@ class Plane:
             raise Failure("%s state is named %r in this project; states here: %s" % ("no" if not hits else "more than one", name, known))
         return hits[0]
 
-    def pages(self, project_id, path):
+    def pages(self, project_id, path, **params):
         """Every entry of a list under the project, read page by page (Plane pages with a cursor)."""
         cursor, seen = None, set()
         while True:
-            query = {"per_page": PAGE_SIZE}
+            query = {"per_page": PAGE_SIZE, **params}
             if cursor:
                 query["cursor"] = cursor
             page = self.call("GET", "/api/v1/workspaces/%s/projects/%s/%s/?%s" % (quote(self.workspace), quote(project_id), path, urllib.parse.urlencode(query)))
@@ -250,12 +266,15 @@ class Plane:
         self.call("PATCH", "/api/v1/workspaces/%s/projects/%s/issues/%s/" % (quote(self.workspace), quote(project_id), quote(item_id)), {"state": state_id})
 
 
-def family(plane, project_id, item_ref, states):
+def family(plane, project_id, item_ref, states, item=None):
     """The item, its state, its parent (or None), its children and every part below it at any depth; the last three as `show` prints them."""
     prefix, sequence = ITEM.fullmatch(item_ref).groups()
     states = {s.get("id"): s for s in states}
-    entries = list(plane.pages(project_id, "issues"))
-    item = plane.item(project_id, int(sequence), entries)
+    if item is None:  # Completion requires a full scan before the write.
+        entries = list(plane.pages(project_id, "issues"))
+        item = plane.item(project_id, int(sequence), entries)
+    else:
+        entries = list(plane.pages(project_id, "issues", per_page=1000, fields="id,sequence_id,parent,state,name"))
 
     def brief(entry):
         state = states.get(entry.get("state"), {})
@@ -363,8 +382,7 @@ def really_moved(plane, project_id, item, state_id, comment_id):
 
 def transition(plane, item_ref, state_name, group=None, owner_has=None, signed_off=None):
     """Moves the item; returns `moved` or `unchanged`."""
-    match = ITEM.fullmatch(item_ref)
-    project_id = plane.project(match.group(1))
+    project_id, item = plane.lookup(item_ref)
     states = plane.states(project_id)
     state = plane.state(states, state_name, group)
     done = state.get("group") == "completed"
@@ -374,8 +392,6 @@ def transition(plane, item_ref, state_name, group=None, owner_has=None, signed_o
         raise Usage("--signed-off takes the owner's words and goes with a state that finishes the item")
     if done:
         item, _, _, _, parts = family(plane, project_id, item_ref, states)
-    else:
-        item = plane.item(project_id, int(match.group(2)))
     if item.get("state") == state["id"]:
         return "unchanged"
     if done:
@@ -412,8 +428,7 @@ def add(plane, args):
 
 def exists(plane, item_ref):
     """Reads the project and the item; Failure when either is missing. Returns `exists`."""
-    match = ITEM.fullmatch(item_ref)
-    plane.item(plane.project(match.group(1)), int(match.group(2)))
+    plane.lookup(item_ref)
     return "exists"
 
 
@@ -434,10 +449,13 @@ def comment_to_html(text):
 
 def show(plane, item_ref, with_comments=True):
     """The item's title, text/description, state, group, parent, children, extracted message pointers, off_t3 flag and (oldest first) its comments, as the JSON object `show` prints."""
-    project_id = plane.project(ITEM.fullmatch(item_ref).group(1))
-    item, state, parent, children, _ = family(plane, project_id, item_ref, plane.states(project_id))
+    project_id, item = plane.lookup(item_ref)
+    with ThreadPoolExecutor(2) as pool:
+        states = pool.submit(plane.states, project_id)
+        notes = pool.submit(plane.comments, project_id, item["id"]) if with_comments else None
+        item, state, parent, children, _ = family(plane, project_id, item_ref, states.result(), item)
     description = plain_text(item.get("description_html"))
-    comments = [{"id": str(c.get("id")), "created_at": str(c.get("created_at") or ""), "text": plain_text(c.get("comment_html"))} for c in plane.comments(project_id, item["id"])] if with_comments else []
+    comments = [{"id": str(c.get("id")), "created_at": str(c.get("created_at") or ""), "text": plain_text(c.get("comment_html"))} for c in notes.result()] if notes else []
     messages, off_t3 = extract_said_messages(description, comments)
     return {"key": item_ref, "title": str(item.get("name") or ""), "text": description, "description": description,
             "state": state.get("name"), "group": state.get("group"), "parent": parent, "children": children,
@@ -450,9 +468,7 @@ def updated(plane, identifier):
 
 
 def comment(plane, item_ref, text):
-    match = ITEM.fullmatch(item_ref)
-    project_id = plane.project(match.group(1))
-    item = plane.item(project_id, int(match.group(2)))
+    project_id, item = plane.lookup(item_ref)
     plane.add_comment(project_id, item["id"], comment_to_html(text))
     return "commented"
 

@@ -56,6 +56,12 @@ class FakePlane(BaseHTTPRequestHandler):
         state["requests"].append((method, parsed.path))
         if self.headers.get("X-API-Key") != KEY:
             return self.reply(403, {"detail": "Given API token is not valid"})
+        if parsed.path.startswith("/api/v1/workspaces/personal/work-items/WORK-") and not state.get("legacy"):
+            seq = int(parsed.path.rstrip("/").split("-")[-1])
+            for item in state["items"]:
+                if item["sequence_id"] == seq:
+                    return self.reply(200, dict(item, project=PROJECT))
+            return self.reply(403, {})
         if parsed.path == BASE:
             return self.reply(200, {"results": [{"id": PROJECT, "identifier": "WORK", "name": "Work stream"}, {"id": "other", "identifier": "OTH", "name": "Other"}]})
         if parsed.path == BASE + PROJECT + "/states/":
@@ -137,6 +143,12 @@ class PlaneItemTests(unittest.TestCase):
 
     def rows(self):
         return [json.loads(line) for line in self.log.read_text().splitlines()]
+
+    def test_one_direct_read_and_legacy_fallback(self):
+        self.assertEqual(self.run_script("exists", "work-5").returncode, 0)
+        self.assertEqual(self.state["requests"], [("GET", "/api/v1/workspaces/personal/work-items/WORK-5/")])
+        self.state["legacy"] = True
+        self.assertEqual(self.run_script("exists", "WORK-5").returncode, 0)
 
     def test_transition_moves_the_item_found_on_a_later_page(self):
         r = self.run_script("transition", "WORK-5", "--state", "In Progress")
