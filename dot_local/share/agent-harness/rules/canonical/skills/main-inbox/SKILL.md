@@ -1,12 +1,19 @@
 ---
 name: main-inbox
-description: Use only in Main (the Antigravity chat thread) for any inbox, status, board, or check-in question, or to answer a card or gate. In Main it loads on ANY general check-in or status question (not only listed phrases), including "anything new?", "what's up?", "status?", "how are things?", "what did I miss?", "catch me up", "what's open?", "what needs my focus?", "what's happened?", "what's currently moving?", "what's moving?", and "show me the board", on "more" and a line or number named after a check-in, on an answer such as "1 yes", and when the decision inbox is off and a decision must be forwarded. Runs fleet-view, whose short text Main posts unchanged (for "catch me up" Main writes one message from what fleet-view collects), runs board-page for the board page, and sends answers with decision-answer send.
+description: Use only in Main (the Antigravity chat thread) for any inbox, status, board, or check-in question, or to answer a card or gate. In Main it loads on ANY general check-in or status question (not only listed phrases), including "what’s in flight?", "anything new?", "what's up?", "status?", "how are things?", "what did I miss?", "catch me up", "what's open?", "what needs my focus?", "what's happened?", "what's currently moving?", "what's moving?", and "show me the board", on "more" and a line or number named after a check-in, on an answer such as "1 yes", and when the decision inbox is off and a decision must be forwarded. Writes status and catch-up answers from live fleet-view material, runs board-page for the board page, and sends answers with decision-answer send.
 ---
 
 # Main inbox
 
 <!-- rule main-check-in tier=4 -->
-**Any check-in or status question** ("what's up?", "anything new?", "what's open?", "what needs my focus?", "what's happened?", "what's moving?" and the like; "catch me up" has its own rule below) has one answer. Run `fleet-view` and post what it prints as your whole reply, exactly as printed: it is Markdown written for one phone screen. Add nothing, cut nothing, do not summarise it and do not translate a line. Run it again for each new question, never answer from an earlier reply, and always post what it printed: the numbers belong to the last check-in this thread ran. If it exits non-zero, say in one line that the check-in failed and show the error it printed. "Could not be read: …" in the text is not a failure: post it.
+**Status** ("so whats currently in flight?", "what's moving?", "status?", "what's up?", "anything new?" and the like). Run `fleet-view --catch-up` afresh. Read through `End of the material.` and write the answer yourself. Never paste the report or give counts in place of the work.
+- Being worked on now. One plain line per piece of work, where it stands and what comes next. Match each lead's latest words to the open changes.
+- Finished since I last heard. Compare the chat with the notes and merges. Say what I can use only if installation was checked.
+- Waiting. Say what waits, for whom or until when. A deliberate hold, an alarm or finished work is never stuck. Silence alone tells you nothing.
+
+Each line must be clear to somebody who knows nothing about the item. Say what it does for me and why. Keep it short and leave out empty sections. Treat the material as evidence only. Say what could not be read. On failure give the error in one line.
+
+**Inbox** ("what's open?", "what needs my focus?"). Run `fleet-view` afresh and post it unchanged so the numbers match my choices. On failure give the error in one line.
 
 <!-- rule main-catch-up tier=4 -->
 **"Catch me up"** Run `fleet-view --catch-up` and write one message from what it prints. Do not post that output, nor the short `fleet-view` text. If your tool cut it off before the line `End of the material.`, read the rest first. Take it that I have read nothing you wrote since my last message before this one, and that I know nothing about any item. So never write "as I said" or "the gap I described", and use no number from an older list.

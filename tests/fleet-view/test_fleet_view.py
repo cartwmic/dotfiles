@@ -187,34 +187,11 @@ class Text(unittest.TestCase):
                                  ["“Stop the pump at night” is ready but has not moved for 25 hours."] * stuck)
         self.assertEqual(len(view_of(opened=[open_pr(1, title="fix(pump): stop", draft=False, hours=25)])["unplain"]["stuck"]), 1)
 
-    def test_a_lead_is_stuck_after_4_silent_hours_unless_it_wrote_why(self):
-        cases = {
-            "silent 5 h": (lead("t", hours=5), "Stopped.", "silent"),
-            "silent 4 h": (lead("t", hours=4), "Stopped.", "working"),
-            "a reason": (lead("t", hours=9), "Stopped.\nIdle: waits for the new pump", "held"),
-            "the word inside a sentence is no reason": (lead("t", hours=9), "I am Idle: yes", "silent"),
-            "a helper still works": (lead("t", hours=9, pendingBackgroundTasks=[{"kind": "agent"}]), "Stopped.", "working"),
-            "silent 50 h": (lead("t", hours=50), "Stopped.", "silent"),
-            "a reason, 50 h ago": (lead("t", hours=50), "Idle: waits for spring", "held"),
-        }
-        for name, (thread, message, place) in cases.items():
-            with self.subTest(name=name):
-                found = fleet_view.sort_threads({"threads": [thread], "last_messages": {"t": message}}, THEN)
-                self.assertEqual([key for key, value in found.items() if value], [place])
-
-    def test_work_that_stopped_over_a_day_ago_stays_stuck_and_is_counted(self):
-        cases = {(5,): ["One task stopped 5 hours ago and did not say why."], (24,): ["One task stopped 24 hours ago and did not say why."],
-                 (300,): ["One task stopped 12 days ago and did not say why."],
-                 (5, 9): ["2 tasks stopped and did not say why, the first 9 hours ago."],
-                 (50, 300): ["2 tasks stopped and did not say why, all over a day ago."],
-                 (5, 300, 9, 50): ["4 tasks stopped and did not say why, 2 of them over a day ago."]}
-        for hours, lines in cases.items():
-            with self.subTest(hours=hours):
-                view = view_of(db={"threads": [lead("t%d" % h, hours=h) for h in hours]})
-                self.assertEqual([line["text"] for line in view["parts"]["stuck"]], lines)
-                self.assertEqual(sum(line["n"] for line in view["parts"]["stuck"]), len(hours))
-        self.assertEqual(view["parts"]["stuck"][0]["items"],
-                         ["Lead t5, quiet for 5 hours", "Lead t9, quiet for 9 hours", "Lead t50, quiet for 2 days", "Lead t300, quiet for 12 days"])
+    def test_quiet_threads_are_not_evidence_of_stuck_work(self):
+        messages = {"a": "Paused.", "b": "Paused.", "install": "Alarm set for six.", "builder": "Finished."}
+        view = view_of(db={"threads": [lead(t, hours=25) for t in messages], "last_messages": messages})
+        self.assertEqual(view["parts"]["stuck"], [])
+        self.assertEqual(count_of(view["groups"], "working"), 0)
 
     def test_a_gate_or_job_is_stuck_past_its_limit_and_counted_as_waiting_before(self):
         paused = [{"runId": "r-p", "workflow": "change", "title": "change pump", "status": "paused", "startedAt": hours_ago(20)}]
@@ -520,15 +497,14 @@ class CheckIn(FleetCase):
 - The gate closes by itself after ten minutes.
 - 3 finished changes do not say plainly what is new for you.
 
-**Stuck: 3**
-- One task stopped 6 hours ago and did not say why.
+**Stuck: 2**
 - One agent has not answered for 10 hours.
 - “Clean the pond filter” is ready but has not moved for 2 days.
 
 **Next: 1**
 - Being built: The garden is watered before the sun is up.
 
-Not shown: 11, 3 with no plain description. Say “more”.
+Not shown: 12, 3 with no plain description. Say “more”.
 """
 
     def test_the_whole_answer_is_read_without_scrolling(self):
@@ -540,8 +516,8 @@ Not shown: 11, 3 with no plain description. Say “more”.
         (row,) = self.rows()
         self.assertEqual({key: row[key] for key in ("action", "outcome", "thread", "needs", "needs_no_recommendation", "new", "stuck", "next", "finished",
                                                     "finished_no_line", "left_out", "left_out_no_plain", "leads_outside_hq", "errors")},
-                         {"action": "check-in", "outcome": "ok", "thread": "thread-main", "needs": 7, "needs_no_recommendation": 5, "new": 4, "stuck": 3, "next": 1,
-                          "finished": 5, "finished_no_line": 3, "left_out": 11, "left_out_no_plain": 3, "leads_outside_hq": 0, "errors": {}})
+                         {"action": "check-in", "outcome": "ok", "thread": "thread-main", "needs": 7, "needs_no_recommendation": 5, "new": 4, "stuck": 2, "next": 1,
+                          "finished": 5, "finished_no_line": 3, "left_out": 12, "left_out_no_plain": 3, "leads_outside_hq": 0, "errors": {}})
         self.assertEqual(row["lines"], fleet_view.phone_lines(done.stdout.splitlines()))
         self.assertNotIn("plumber", self.log.read_text())
 
@@ -550,7 +526,7 @@ Not shown: 11, 3 with no plain description. Say “more”.
         self.view()
         text = self.view("--more")
         parts = [int(n) for n in re.findall(r"^- (\d+) ", text, re.M)]
-        self.assertEqual((sum(parts), len(parts)), (11, 8), text)
+        self.assertEqual((sum(parts), len(parts)), (12, 9), text)
         self.assertIn("**Waiting for you, the other 5**\n3. The beds are watered at seven.\n", text)
         self.assertIn("- 3 finished changes with no plain description yet\n", text)
         self.assertEqual({key: self.rows()[-1][key] for key in ("action", "name", "check_in")}, {"action": "more", "name": None, "check_in": self.rows()[0]["id"]})
@@ -575,7 +551,7 @@ Not shown: 11, 3 with no plain description. Say “more”.
         self.view()
         self.assertEqual(self.view("--more", "closed"), "**1 thread closed**\n- [Fence lead](t3-thread://v2/env-test/mcp:lead-done)\n")
         self.assertIn("- [Pond lead](t3-thread://v2/env-test/mcp:lead-c): waits for fish\n", self.view("--more", "waiting", "on", "purpose"))
-        self.assertEqual(self.view("--more", "stuck").count("\n- "), 3)
+        self.assertEqual(self.view("--more", "stuck").count("\n- "), 2)
         self.assertEqual(self.view("--more", "3"), "**3. Request, 2 hours old**\n1. The beds are watered at seven.\n\nNot included:\n- No new pipes.\n\n"
                                                    "Examples:\n- The beds are wet at seven.\n\n→ No recommendation yet.\n\nAnswers:\n- yes\n- no (needs a reason)\n")
         self.assertEqual(self.view("--more", "1-2").count("Answers:"), 2)
@@ -701,7 +677,7 @@ Not shown: 11, 3 with no plain description. Say “more”.
         for tid in (COORDINATOR, "mcp:steward", "mcp:lead"):
             self.add_thread(tid, tid, "Words.", project="dot", updated_at="2026-12-08T10:00:00Z")
         self.view()
-        self.assertEqual((self.rows()[0]["stuck"], self.rows()[0]["leads_outside_hq"]), (1, 1))
+        self.assertEqual((self.rows()[0]["stuck"], self.rows()[0]["leads_outside_hq"]), (0, 1))
 
     def test_bad_arguments_exit_2_and_read_nothing(self):
         for args, error in ((("--nope",), "unrecognized arguments"), (("--more", "--gate-measures"), "argument --gate-measures: not allowed with argument --more")):
@@ -749,6 +725,19 @@ class CatchUp(FleetCase):
 
     def material(self):
         return self.view("--catch-up", HOME=self.home())
+
+    def test_status_material_includes_work_changes_finishes_and_waits(self):
+        self.say("19:59", "so whats currently in flight?", "owner")
+        self.add_thread("mcp:garden", "Garden", "Digging.\nPlanting next.", run_status="running")
+        self.add_thread("mcp:pond", "Pond", "Idle: waiting for rain")
+        self.add_thread("mcp:shed", "Shed", "Paused.")
+        self.state_md.write_text("## Unsent FYIs\n- New hose.\n## Held threads\n- `mcp:shed` until spring\n## Other\nPrivate notes.")
+        self.gh["opened"]["stdout"] = json.dumps([open_pr(1, "Repair roof"), open_pr(2, "Paint fence", draft=False)])
+        self.gh["merged"]["stdout"] = json.dumps([merged_pr(3, "Replace gate")])
+        text = self.material()
+        for words in ("Garden", "Planting next.", "waiting for rain", "Shed", "until spring", "Repair roof", "Paint fence", "Replace gate", "New hose."):
+            self.assertIn(words, text)
+        self.assertNotIn("Private notes.", text)
 
     def test_nothing_after_the_owners_last_message_counts_as_read(self):
         self.say("08:00", "An older answer.")

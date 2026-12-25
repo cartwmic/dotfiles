@@ -702,6 +702,7 @@ def read_state_fyis(state_md_path):
         text = Path(state_md_path).read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as error:
         return {"fyis": [], "error": str(error), "heading_found": True}
-    return {"fyis": parse_unsent_fyis(text), "error": None,
+    held = re.search(r"^## Held threads[ \t]*$(.*?)(?=^## |\Z)", text, re.M | re.S | re.I)
+    return {"fyis": parse_unsent_fyis(text), "held": held[1].strip() if held else "", "error": None,
             "heading_found": FYI_SECTION.search(text) is not None
             or [line.rstrip() for line in text.splitlines() if line.strip()] == EMPTY_STATE}
