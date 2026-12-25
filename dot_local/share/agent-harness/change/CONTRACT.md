@@ -481,8 +481,9 @@ thread runs `land` while the card is open, it finds the same card, whose answer
 still goes to the first thread. The Coordinator is told of every new card.
 
 To override review, `land --override <card-id>` requires decision key
-`land-override:OWNER/REPO#N@HEAD` and question
-`Override review for OWNER/REPO#N@HEAD?` with the full head SHA, choice
+`land-override:OWNER/REPO#N@HEAD` (with the full head SHA in the key) and
+question `Override review for OWNER/REPO#N?` (legacy
+`Override review for OWNER/REPO#N@HEAD?` is also accepted), choice
 `override` and a nonblank reason. This permits an administrative merge of
 that PR only. It never publishes a review status or creates an integration
 PR. A moved base or a head that needs recomposition blocks the override.

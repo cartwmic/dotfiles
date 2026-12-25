@@ -683,7 +683,9 @@ await reject('',/owner's comments.*#7 .*Resolve any thread/);
         self.journey(r"""
 await reject('red',/^Main is red: /,[7,8]);
 await reject('race',/Fix-forward/);
-assert.match(JSON.parse(fs.readFileSync(file('decision'))).key,/^land-fix-/);
+const fixCard=JSON.parse(fs.readFileSync(file('decision')));
+assert.match(fixCard.key,/^land-fix-[0-9a-f]{40}$/);
+assert(!/[0-9a-f]{40}/.test(fixCard.decision),fixCard.decision);
 const failed=await reject('race',/Fix forward/,[7,8]);
 const tested=failed.trace.find(r=>r.outcome==='tested');
 assert.equal(tested.pr,9);

@@ -635,12 +635,20 @@ export function makeAskOwner(T3: any, deps: { Effect: any; Schema: any; runComma
             ...early,
           });
           // Urgent owner questions trigger one best-effort phone notice immediately; if it fails, the ten-minute watchdog sends it.
-          const urgent = Boolean((askBase.data as Record<string, unknown> | undefined)?.urgent === true);
+          const urgentData = askBase.data as Record<string, unknown> | undefined;
+          const urgent = Boolean(urgentData?.urgent === true);
           const ownerFacing = askBase.kind === "decision" || (table !== null && found?.mover !== "agent");
           if (urgent && ownerFacing) {
             const pbin = phoneNoticeBin();
             if (fs.existsSync(pbin)) {
-              const args = ["check", "--json", "--urgent", "--key", `${ctx.run}:${name}`, "--question", stripPrivateReasons(askBase.title)];
+              const cardKey = typeof urgentData?.key === "string" ? urgentData.key.trim() : "";
+              const args = [
+                "check", "--json", "--urgent",
+                "--key", `${ctx.run}:${name}`,
+                "--question", stripPrivateReasons(askBase.title),
+                ...(cardKey !== "" ? ["--card-key", cardKey] : []),
+                ...(askBase.kind !== "decision" ? ["--kind", "gate"] : []),
+              ];
               yield* Effect.promise(() => runCommand(pbin, args, { timeout: 30_000 }));
             }
           }
