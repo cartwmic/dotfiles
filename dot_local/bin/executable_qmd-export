@@ -33,14 +33,14 @@ and Antigravity user turns). Markdown headings inside message text
 are escaped so they do not split chunks. Every output directory is created even when its source is missing, so the QMD
 collection folder always exists.
 
-T3: a Claude, Cursor or Antigravity session that T3 ran is headed with its T3 thread (title, project, parent thread), and each user turn that T3
+T3: a Claude, Cursor, Antigravity or (when personal collections are enabled) Codex session that T3 ran is headed with its T3 thread (title, project, parent thread), and each user turn that T3
 matches is headed "## ownerturn" (Michael typed it) or "## agentturn"; other user turns stay "## user". The words are not
 ordinary text on purpose: qmd search cannot filter on "owner", which is common in prose. Without a T3 db, or with one
 that is unreadable or from another T3 version, the output is what it is without T3, and nothing is said.
-Multi-day or long Antigravity sessions are split into one markdown file per UTC day, and long days into ~4 KB turn chunks
+Multi-day or long Antigravity and T3 Codex sessions are split into one markdown file per UTC day, and long days into ~4 KB turn chunks
 (<day>/<session-id>-p01.md, ...) so long threads stay searchable by keyword rank.
 When ~/.config/qmd/index.yml is missing, unreadable or omits cursor-sessions or antigravity-sessions (as on the work profile),
-those kinds are skipped unless their --*-root flag is passed explicitly (fail closed).
+those kinds and T3 Codex matching/splitting are skipped unless their --*-root flag is passed explicitly (fail closed).
 """
 import argparse
 import fcntl
@@ -59,7 +59,7 @@ STATE = ".qmd-export-state.json"
 LOCK = ".qmd-export.lock"
 SKIP = ('"role":"toolResult"', '"type":"custom"', '"type":"thinking_level_change"', '"type":"model_change"', '"role":"system"')
 MAXMSG = 4000
-AG_CHUNK_CHARS = 4000
+CHUNK_CHARS = 4000
 
 
 def text_of(c):
@@ -507,7 +507,7 @@ def codex_header(path):
     return None
 
 
-def chunk_entries(sid, cwd, started, first, entries, parts, t3_title, extra, chunk_chars=AG_CHUNK_CHARS):
+def chunk_entries(sid, cwd, started, first, entries, parts, t3_title, extra, chunk_chars=CHUNK_CHARS):
     """Split multi-day / long session entries by UTC day and user-turn boundaries once a chunk reaches chunk_chars.
     Returns [(day, part_suffix, markdown), ...]."""
     by_day = {}
@@ -696,7 +696,7 @@ def render_antigravity(path, info=None):
     """Antigravity: USER_INPUT text and PLANNER_RESPONSE text; GENERIC tool output, PLANNER_RESPONSE thinking and
     tool_calls, CHECKPOINT summaries (mostly repeated T3 instructions; full turns stay in transcript_full.jsonl),
     SYSTEM_MESSAGE, ERROR_MESSAGE and harness wrappers stay out. Multi-day sessions emit one file per UTC day, and
-    busy days split at user-turn boundaries once a chunk reaches AG_CHUNK_CHARS so long threads (such as Main)
+    busy days split at user-turn boundaries once a chunk reaches CHUNK_CHARS so long threads (such as Main)
     remain competitive under BM25 document-length normalisation. Returns [(day, part_suffix, markdown), ...]."""
     sid = antigravity_sid(path)
     cwd = started = first = None
@@ -1068,8 +1068,12 @@ def main(argv=None):
         roots["antigravity-sessions"] = ag_roots
     roots["recaps"] = a.recaps_root
     try:
+        # Fail closed on work/unconfigured profiles: T3 Codex metadata + chunking runs only when personal collections are enabled.
+        codex_t3 = include_cursor or include_ag
         for kind, root in roots.items():
             driver = T3_DRIVERS.get(kind)
+            if kind == "codex-sessions" and not codex_t3:
+                driver = None
             res[kind] = export_kind(kind, root, os.path.join(out, kind), cutoff, state, a.dry_run, log,
                                     t3.get(driver) if driver else None)
     finally:

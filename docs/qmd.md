@@ -517,10 +517,10 @@ sessions and recaps; nothing is copied between machines).
   **Only what Michael typed:** `qmd search "ownerturn <words>" -c claude-sessions -c codex-sessions -c cursor-sessions -c antigravity-sessions` narrows topic searches in those T3-backed collections to sessions with an owner turn (the work profile keeps its existing `SKILL.md` unchanged). `ownerturn` is not ordinary text, so the search itself filters out automated agent threads. `qmd get --no-line-numbers "#docid" | awk '/^## /{p = /^## ownerturn /} p'` prints only those turns.
 - **Codex** (`codex-sessions`): user and assistant `response_item` messages and `compacted` summaries. Developer messages,
   reasoning, tool calls and output and the duplicate `event_msg` copies stay out. The id, cwd and day come from the first
-  line (`session_meta`). When a Codex session belongs to a T3 thread (personal machines with T3), `qmd-export` attaches T3
-  metadata and `ownerturn`/`agentturn` marks and splits multi-day or long threads by UTC day and ~4 KB user-turn chunks
-  (`<day>/<session-id>-p01.md`, ...) so decisions in long threads such as Main stay competitive in BM25; non-T3 Codex
-  sessions stay single-file unchanged.
+  line (`session_meta`). When personal collections are enabled in `index.yml` and a Codex session belongs to a T3 thread,
+  `qmd-export` attaches T3 metadata and `ownerturn`/`agentturn` marks and splits multi-day or long threads by UTC day and
+  ~4 KB user-turn chunks (`<day>/<session-id>-p01.md`, ...) so decisions in long threads such as Main stay competitive in
+  BM25; non-T3 Codex sessions and the work profile (even when T3 is present there) stay single-file unchanged.
 - **Cursor** (`cursor-sessions`, personal `index.yml` only): user and assistant `text` blocks from `.jsonl` agent transcripts.
   Tool calls (`tool_use`), tool results (`tool_result`), `thinking`, non-user/assistant roles and harness envelopes
   (`<timestamp>`, `<user_query>`, `<t3_code_orchestration_instructions>`, `<user_request>`) stay out. Non-`.jsonl` files
