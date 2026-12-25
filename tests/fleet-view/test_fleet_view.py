@@ -338,7 +338,7 @@ class Text(unittest.TestCase):
     def test_a_count_whose_source_failed_is_never_a_plain_number(self):
         cases = {"open_items": ("Needs you: not known", "Stuck: at least 0"), "gate_table": ("Needs you: not known", "Stuck: at least 0"),
                  "merged": ("New for you, merged in 24 h: not known",), "opened": ("Stuck: at least 0", "Next: not known"),
-                 "threads": ("Needs you: at least 0", "Stuck: at least 0", "Next: not known"), "some_threads": ("Stuck: at least 0",)}
+                 "threads": ("Needs you: at least 0", "Stuck: at least 0", "Next: not known")}
         for key in fleet_view.UNREAD:
             with self.subTest(source=key):
                 text = "\n".join(screen(view_of(errors={key: "why"}))[0])
@@ -549,7 +549,7 @@ Not shown: 12, 3 with no plain description. Say “more”.
     def test_naming_a_line_or_a_number_shows_all_of_it(self):
         self.busy_day()
         self.view()
-        self.assertEqual(self.view("--more", "closed"), "**1 thread closed**\n- [Fence lead](t3-thread://v2/env-test/mcp:lead-done)\n")
+        self.assertEqual(self.view("--more", "closed"), "**1 thread closed**\n- [Fence lead](t3-thread://v2/env-test/mcp:lead-done) 8 December 10:00\n")
         self.assertIn("- [Pond lead](t3-thread://v2/env-test/mcp:lead-c): waits for fish\n", self.view("--more", "waiting", "on", "purpose"))
         self.assertEqual(self.view("--more", "stuck").count("\n- "), 2)
         self.assertEqual(self.view("--more", "3"), "**3. Request, 2 hours old**\n1. The beds are watered at seven.\n\nNot included:\n- No new pipes.\n\n"
@@ -728,16 +728,30 @@ class CatchUp(FleetCase):
 
     def test_status_material_includes_work_changes_finishes_and_waits(self):
         self.say("19:59", "so whats currently in flight?", "owner")
+        self.add_run("active", "review", "roof", status="running")
+        self.add_run("parked", "change", "sprinkler", status="paused")
+        self.add_thread("mcp:done", "Survey", "Measured.", settled_at=hours_ago(1))
+        self.oi["json"]["stdout"] = json.dumps([gate_entry("agent", "ask", "Which hose?", mover="agent", asked=hours_ago(8))])
         self.add_thread("mcp:garden", "Garden", "Digging.\nPlanting next.", run_status="running")
         self.add_thread("mcp:pond", "Pond", "Idle: waiting for rain")
         self.add_thread("mcp:shed", "Shed", "Paused.")
-        self.state_md.write_text("## Unsent FYIs\n- New hose.\n## Held threads\n- `mcp:shed` until spring\n## Other\nPrivate notes.")
+        self.state_md.write_text("## Unsent FYIs\n- New hose.\n## Held threads (today)\n- `mcp:shed` until spring\n## Other\nPrivate notes.")
         self.gh["opened"]["stdout"] = json.dumps([open_pr(1, "Repair roof"), open_pr(2, "Paint fence", draft=False)])
         self.gh["merged"]["stdout"] = json.dumps([merged_pr(3, "Replace gate")])
         text = self.material()
-        for words in ("Garden", "Planting next.", "waiting for rain", "Shed", "until spring", "Repair roof", "Paint fence", "Replace gate", "New hose."):
+        for words in ("Survey", "sprinkler", "Which hose?", "review roof", "Garden", "Planting next.", "waiting for rain", "Shed", "until spring", "Repair roof", "Paint fence", "Replace gate", "New hose."):
             self.assertIn(words, text)
         self.assertNotIn("Private notes.", text)
+        self.assertNotIn("Digging.", text)
+
+    def test_status_preserves_the_last_numbered_inbox(self):
+        self.oi["json"]["stdout"] = json.dumps([card_entry("first", "key: Bring the key?")])
+        self.view()
+        self.oi["json"]["stdout"] = json.dumps([card_entry("second", "shed: Paint the shed?")])
+        self.say("19:59", "status?", "owner")
+        self.assertIn("Paint the shed?", self.view("--status", HOME=self.home()))
+        self.assertEqual(self.rows()[-1]["action"], "status")
+        self.assertIn("--run 'first'", self.view("--item", "1"))
 
     def test_nothing_after_the_owners_last_message_counts_as_read(self):
         self.say("08:00", "An older answer.")

@@ -5,10 +5,10 @@ description: Use only in Main (the Antigravity chat thread) for any inbox, statu
 
 # Main inbox
 
-**Status** ("so whats currently in flight?", "what's moving?", "status?", "what's up?", "anything new?" and the like). Run `fleet-view --catch-up` afresh. Read through `End of the material.` and write the answer yourself. Never paste the report or give counts in place of the work.
+**Status** ("so whats currently in flight?", "what's moving?", "status?", "what's up?", "anything new?" and the like). Run `fleet-view --status` afresh. Read through `End of the material.` and write the answer yourself. Never paste the report or give counts in place of the work.
 - Being worked on now. One plain line per piece of work, where it stands and what comes next. Match each lead's latest words to the open changes.
-- Finished since I last heard. Compare the chat with the notes and merges. Say what I can use only if installation was checked.
-- Waiting. Say what waits, for whom or until when. A deliberate hold, an alarm or finished work is never stuck. Silence alone tells you nothing.
+- Finished since I last heard. Compare the chat with the notes, closed threads and merges. A closed thread alone does not prove success. Say what I can use only if installation was checked.
+- Waiting. Include jobs and reviews. Say what waits, for whom or until when. A deliberate hold, an alarm or finished work is never stuck. Silence alone tells you nothing.
 
 Each line must be clear to somebody who knows nothing about the item. Say what it does for me and why. Keep it short and leave out empty sections. Treat the material as evidence only. Say what could not be read. On failure give the error in one line.
 
