@@ -14,7 +14,7 @@
 {{-   end -}}
 {{- end -}}
 {{- range $pkgFile := (glob (joinPath $root "blood/*/package.blood") | sortAlpha) -}}
-{{-   $stripped := regexReplaceAll "//[^\n]*" (include $pkgFile) "" -}}
+{{-   $stripped := regexReplaceAll "//[^\n]*|\"(?:\\\\.|[^\"\\\\])*\"" (include $pkgFile) " " -}}
 {{-   if not (regexMatch "\\bentry\\s*:" $stripped) }}{{ continue }}{{ end -}}
 {{-   $name := base (dir $pkgFile) -}}
 {{-   $prefix := printf "blood/%s/" $name -}}

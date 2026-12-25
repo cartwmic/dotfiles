@@ -41,7 +41,7 @@ class BloodExecDispatchTests(unittest.TestCase):
         self.tmp = Path(self._td.name)
         self.home = self.tmp / "home"
         self.local_bin = self.home / ".local/bin"
-        self.blood_bin = self.home / ".local/share/blood/bin"
+        self.blood_bin = self.home / ".local/share/blood/libexec"
         self.local_bin.mkdir(parents=True)
         shutil.copy2(BLOOD_EXEC, self.local_bin / "blood-exec")
         (self.local_bin / "blood-exec").chmod(0o755)

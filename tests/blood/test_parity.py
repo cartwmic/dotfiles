@@ -68,7 +68,7 @@ class BloodWrapperEnforcementTests(unittest.TestCase):
             tmp = Path(td)
             home = tmp / "home"
             local_bin = home / ".local/bin"
-            blood_bin = home / ".local/share/blood/bin"
+            blood_bin = home / ".local/share/blood/libexec"
             local_bin.mkdir(parents=True)
             shutil.copy2(BLOOD_EXEC, local_bin / "blood-exec")
             (local_bin / "blood-exec").chmod(0o755)
@@ -168,7 +168,7 @@ class BloodPythonParityTests(unittest.TestCase):
     ) -> tuple[subprocess.CompletedProcess[str], subprocess.CompletedProcess[str]]:
         home = tmp / f"home-{label}"
         local_bin = home / ".local/bin"
-        blood_bin = home / ".local/share/blood/bin"
+        blood_bin = home / ".local/share/blood/libexec"
         state_bl = tmp / f"state-bl-{label}"
         state_py = tmp / f"state-py-{label}"
         local_bin.mkdir(parents=True, exist_ok=True)

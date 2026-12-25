@@ -355,6 +355,7 @@ exit 2
         self.assertEqual(row["outcome"], "skipped-no-clang")
         self.assertIn("decision-measures", row["skipped"])
         self.assertFalse((self.home / ".local/share/blood/bin/decision-measures").exists())
+        self.assertFalse((self.home / ".local/share/blood/libexec/decision-measures").exists())
 
         local_bin = self.home / ".local/bin"
         local_bin.mkdir(parents=True, exist_ok=True)
@@ -381,15 +382,27 @@ exit 2
         self.assertEqual(r_cmd.returncode, 0, r_cmd.stderr)
         self.assertEqual(json.loads(r_cmd.stdout)["answered"], 0)
 
-    def test_losing_clang_after_source_update_drops_stale_binary_and_runs_python(self):
-        # 1. Build v1 of decision-measures with Clang present; blood.py writes .decision-measures.stamp.
-        pkg = self.src / "blood/decision-measures"
-        pkg.mkdir(parents=True)
-        (pkg / "package.blood").write_text(
+    def test_losing_clang_after_source_update_drops_stale_wrapped_binary_keeps_lead_next_and_survives_bash_hash(self):
+        # 1. Add wrapped decision-measures (with dot_local/bin/executable_decision-measures)
+        #    and standalone Blood-only lead-next (no wrapper).
+        pkg_dm = self.src / "blood/decision-measures"
+        pkg_dm.mkdir(parents=True)
+        (pkg_dm / "package.blood").write_text(
             'Package {\n    name: "decision_measures"\n    entry: "dm.main"\n}\n',
             encoding="utf-8",
         )
-        (pkg / "main.blood").write_text("// v1\n", encoding="utf-8")
+        (pkg_dm / "main.blood").write_text("// v1\n", encoding="utf-8")
+        (self.src / "dot_local/bin").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / "dot_local/bin/executable_decision-measures", self.src / "dot_local/bin/executable_decision-measures")
+
+        pkg_ln = self.src / "blood/lead-next"
+        pkg_ln.mkdir(parents=True)
+        (pkg_ln / "package.blood").write_text(
+            'Package {\n    name: "lead_next"\n    entry: "leadnext.main"\n}\n',
+            encoding="utf-8",
+        )
+        (pkg_ln / "main.blood").write_text("// lead-next v1\n", encoding="utf-8")
+
         r1 = subprocess.run(
             [sys.executable, str(BLOOD_SCRIPT), "build", str(self.src)],
             env=self.env(cc=self.fake_clang),
@@ -398,11 +411,21 @@ exit 2
             timeout=60,
         )
         self.assertEqual(r1.returncode, 0, r1.stderr)
-        bin_path = self.home / ".local/share/blood/bin/decision-measures"
-        stamp_path = self.home / ".local/share/blood/bin/.decision-measures.stamp"
-        self.assertTrue(bin_path.is_file())
-        self.assertTrue(stamp_path.is_file())
-        v1_hash = stamp_path.read_text(encoding="utf-8").strip()
+        # Wrapped decision-measures installs into libexec (off PATH); standalone lead-next stays in bin (on PATH).
+        dm_libexec = self.home / ".local/share/blood/libexec/decision-measures"
+        dm_stamp = self.home / ".local/share/blood/libexec/.decision-measures.stamp"
+        ln_bin = self.home / ".local/share/blood/bin/lead-next"
+        self.assertTrue(dm_libexec.is_file())
+        self.assertTrue(dm_stamp.is_file())
+        self.assertFalse((self.home / ".local/share/blood/bin/decision-measures").exists())
+        self.assertTrue(ln_bin.is_file())
+        v1_hash = dm_stamp.read_text(encoding="utf-8").strip()
+
+        # Simulate legacy installed.json record (missing src_sha256) for lead-next so we prove upgrade without Clang keeps it.
+        inst_file = self.tmp / "state/blood/installed.json"
+        inst_data = json.loads(inst_file.read_text(encoding="utf-8"))
+        inst_data["lead-next"].pop("src_sha256", None)
+        inst_file.write_text(json.dumps(inst_data, indent=2) + "\n", encoding="utf-8")
 
         local_bin = self.home / ".local/bin"
         local_bin.mkdir(parents=True, exist_ok=True)
@@ -415,63 +438,51 @@ exit 2
 
         log = self.tmp / "empty.jsonl"
         log.write_text("", encoding="utf-8")
-        run_env = {
+        # Put ~/.local/share/blood/bin AHEAD of ~/.local/bin (zsh/T3/blood-bin.toml order) in ONE long-lived Bash shell.
+        blood_first_env = {
             "HOME": str(self.home),
-            "PATH": f"{local_bin}:{Path(sys.executable).parent}:/usr/bin:/bin",
+            "PATH": f"{ln_bin.parent}:{local_bin}:{Path(sys.executable).parent}:/usr/bin:/bin",
             "TMPDIR": str(self.tmp),
             "XDG_STATE_HOME": str(self.tmp / "dm-state"),
             "CHEZMOI_SOURCE_DIR": str(ROOT),
         }
-        # While v1 matches expected.txt, blood-exec runs the built v1 binary.
-        r_v1 = subprocess.run(["/bin/bash", "-c", "decision-measures"], env=run_env, capture_output=True, text=True, timeout=30)
-        self.assertEqual(r_v1.returncode, 0, r_v1.stderr)
-        self.assertEqual(r_v1.stdout.strip(), "blood-smoke ok")
 
-        # 2. Source updates to v2 and expected.txt updates, while Clang is lost:
-        #    even before blood.py runs, blood-exec refuses the stale v1 binary and runs Python.
-        (pkg / "main.blood").write_text("// v2\n", encoding="utf-8")
+        # 2. Update both package sources to v2, lose Clang, and verify in ONE open Bash process (no hash -r):
+        #    first call hits Blood v1, second call (after expected.txt update before blood.py) hits Python,
+        #    third call (after blood.py drops stale decision-measures) STILL hits Python, and lead-next stays alive!
         import importlib.util
 
         spec = importlib.util.spec_from_file_location("blood_cli_mod", BLOOD_SCRIPT)
         assert spec and spec.loader
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
+
+        (pkg_dm / "main.blood").write_text("// v2\n", encoding="utf-8")
+        (pkg_ln / "main.blood").write_text("// lead-next v2\n", encoding="utf-8")
         v2_hash = mod.expected_source_hashes(self.src)["decision-measures"]
         self.assertNotEqual(v1_hash, v2_hash)
-        expected_file.write_text(f"{v2_hash} decision-measures\n", encoding="utf-8")
 
-        r_pre = subprocess.run(
-            ["/bin/bash", "-c", f'decision-measures --log "{log}" --db /dev/null'],
-            env=run_env,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        self.assertEqual(r_pre.returncode, 0, r_pre.stderr)
-        self.assertEqual(json.loads(r_pre.stdout)["answered"], 0)
-
-        # 3. Running blood.py without Clang also deletes the stale v1 binary and its stamp,
-        #    so shells with ~/.local/share/blood/bin ahead of ~/.local/bin also run Python.
-        r2 = subprocess.run(
-            [sys.executable, str(BLOOD_SCRIPT), "build", str(self.src)],
-            env=self.env(cc=self.tmp / "no-clang"),
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        self.assertEqual(r2.returncode, 0, r2.stderr)
-        self.assertFalse(bin_path.exists())
-        self.assertFalse(stamp_path.exists())
-        blood_first_env = {**run_env, "PATH": f"{bin_path.parent}:{run_env['PATH']}"}
-        r_post = subprocess.run(
-            ["/bin/bash", "-c", f'decision-measures --log "{log}" --db /dev/null'],
-            env=blood_first_env,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        self.assertEqual(r_post.returncode, 0, r_post.stderr)
-        self.assertEqual(json.loads(r_post.stdout)["answered"], 0)
+        # Open ONE interactive-style bash process (hash enabled by default) and step through v1 -> stale -> cleaned.
+        no_clang_env = self.env(cc=self.tmp / "no-clang")
+        script = f"""
+set -e
+v1=$(decision-measures)
+printf "V1=%s\\n" "$v1"
+printf "%s decision-measures\\n" "{v2_hash}" > "{expected_file}"
+v2_pre=$(decision-measures --log "{log}" --db /dev/null | {sys.executable} -c 'import json,sys; print(json.load(sys.stdin)["answered"])')
+printf "V2_PRE=%s\\n" "$v2_pre"
+BLOOD_BIN="{no_clang_env['BLOOD_BIN']}" BLOOD_CC="{no_clang_env['BLOOD_CC']}" XDG_STATE_HOME="{no_clang_env['XDG_STATE_HOME']}" XDG_CACHE_HOME="{no_clang_env['XDG_CACHE_HOME']}" {sys.executable} "{BLOOD_SCRIPT}" build "{self.src}" >/dev/null 2>&1
+v2_post=$(decision-measures --log "{log}" --db /dev/null | {sys.executable} -c 'import json,sys; print(json.load(sys.stdin)["answered"])')
+printf "V2_POST=%s\\n" "$v2_post"
+ln_out=$(lead-next)
+printf "LN=%s\\n" "$ln_out"
+"""
+        r_shell = subprocess.run(["/bin/bash", "-c", script], env=blood_first_env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r_shell.returncode, 0, r_shell.stderr)
+        self.assertEqual(r_shell.stdout.splitlines(), ["V1=blood-smoke ok", "V2_PRE=0", "V2_POST=0", "LN=blood-smoke ok"])
+        self.assertFalse(dm_libexec.exists())
+        self.assertFalse(dm_stamp.exists())
+        self.assertTrue(ln_bin.is_file())
 
     @unittest.skipUnless(shutil.which("chezmoi"), "needs chezmoi")
     def test_expected_txt_template_matches_blood_py_hashes(self):

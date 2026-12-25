@@ -1,10 +1,12 @@
 #!/bin/sh
 # Shared dispatcher for Blood rewrites with a Python fallback.
 # Usage: blood-exec <name> <fallback-cmd> [fallback-arg ...] -- [user-arg ...]
-# Runs ${BLOOD_INSTALL_BIN:-$HOME/.local/share/blood/bin}/<name> only when it exists, is executable,
-# and its built source stamp (.<name>.stamp) matches the installed source stamp in
-# ${BLOOD_EXPECTED_STAMPS:-$HOME/.local/share/blood/expected.txt}, regardless of PATH order.
-# Falls back to <fallback-cmd> [fallback-arg ...] [user-arg ...] when the Blood binary is absent or stale.
+# Runs ${BLOOD_INSTALL_LIBEXEC:-${BLOOD_INSTALL_BIN:-$HOME/.local/share/blood/libexec}}/<name>
+# only when it exists, is executable, and its built source stamp (.<name>.stamp) matches the
+# installed source stamp in ${BLOOD_EXPECTED_STAMPS:-$HOME/.local/share/blood/expected.txt}.
+# Wrapped binaries live in libexec (off PATH) so every shell (including zsh, T3, and open Bash
+# shells with cached command paths) enters via ~/.local/bin/<name> -> blood-exec and falls back
+# to <fallback-cmd> [fallback-arg ...] [user-arg ...] whenever the Blood binary is absent or stale.
 set -eu
 
 refuse() {
@@ -29,7 +31,7 @@ for arg in "$@"; do
 done
 [ "$found" -eq 1 ] && [ "$fb_n" -ge 1 ] || refuse usage "missing fallback command or -- separator"
 
-dir=${BLOOD_INSTALL_BIN:-${HOME:+${HOME}/.local/share/blood/bin}}
+dir=${BLOOD_INSTALL_LIBEXEC:-${BLOOD_INSTALL_BIN:-${HOME:+${HOME}/.local/share/blood/libexec}}}
 stamps=${BLOOD_EXPECTED_STAMPS:-${HOME:+${HOME}/.local/share/blood/expected.txt}}
 expected=
 if [ -n "$stamps" ] && [ -r "$stamps" ]; then

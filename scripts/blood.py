@@ -160,27 +160,36 @@ def expected_source_hashes(source_dir: Path) -> dict[str, str]:
     return out
 
 
-def _write_stamp(out_bin: Path, name: str, src_hash: str) -> None:
-    stamp = out_bin / f".{name}.stamp"
-    tmp = out_bin / f".{name}.stamp.tmp.{os.getpid()}"
+def has_fallback_wrapper(source_dir: Path, name: str) -> bool:
+    return (source_dir / f"dot_local/bin/executable_{name}").is_file()
+
+
+def _write_stamp(dest_dir: Path, name: str, src_hash: str) -> None:
+    stamp = dest_dir / f".{name}.stamp"
+    tmp = dest_dir / f".{name}.stamp.tmp.{os.getpid()}"
     tmp.write_text(f"{src_hash}\n", encoding="utf-8")
     os.replace(tmp, stamp)
 
 
-def _unlink_stamp(out_bin: Path, name: str) -> None:
-    stamp = out_bin / f".{name}.stamp"
+def _unlink_stamp(dest_dir: Path, name: str) -> None:
+    stamp = dest_dir / f".{name}.stamp"
     try:
         stamp.unlink()
     except FileNotFoundError:
         pass
 
 
+def _target_dir_for(meta_dict: dict, out_bin: Path, out_libexec: Path) -> Path:
+    return out_libexec if meta_dict.get("install_dir") == "libexec" else out_bin
+
+
 def reconcile_installed(
     installed_path: Path,
     out_bin: Path,
+    out_libexec: Path,
     expected: dict[str, str],
     *,
-    remove_stale: bool = False,
+    stale_removable: set[str] | None = None,
 ) -> list[str]:
     prev = load_installed(installed_path)
     if not prev:
@@ -190,20 +199,21 @@ def reconcile_installed(
     for name, meta in sorted(prev.items()):
         in_source = name in expected
         meta_dict = meta if isinstance(meta, dict) else {}
-        is_stale = in_source and remove_stale and meta_dict.get("src_sha256") != expected[name]
+        is_stale = in_source and bool(stale_removable and name in stale_removable) and meta_dict.get("src_sha256") != expected[name]
         if in_source and not is_stale:
             continue
-        target = out_bin / name
+        target_dir = _target_dir_for(meta_dict, out_bin, out_libexec)
+        target = target_dir / name
         want = meta_dict.get("bin_sha256")
         if target.is_file() and not target.is_symlink():
             if want and sha256_file(target) == want:
                 target.unlink()
-                _unlink_stamp(out_bin, name)
+                _unlink_stamp(target_dir, name)
                 removed.append(name)
             else:
                 print(f"[blood] WARN: leaving {target} untouched (checksum differs from installed.json)", file=sys.stderr)
         else:
-            _unlink_stamp(out_bin, name)
+            _unlink_stamp(target_dir, name)
         kept.pop(name, None)
     if kept != prev:
         save_installed(installed_path, kept)
@@ -218,6 +228,7 @@ def blood_version(blood_bin: str) -> str:
 def cmd_apply(source_dir: Path, install_tool: bool) -> int:
     start_ms = int(time.time() * 1000)
     out_bin = Path(os.environ.get("BLOOD_INSTALL_BIN") or Path.home() / ".local/share/blood/bin")
+    out_libexec = Path(os.environ.get("BLOOD_INSTALL_LIBEXEC") or out_bin.parent / "libexec")
     installed_path = state_dir() / "installed.json"
 
     if install_tool:
@@ -231,13 +242,14 @@ def cmd_apply(source_dir: Path, install_tool: bool) -> int:
 
     pkgs = [p for p in find_packages(source_dir) if has_entry(p)]
     expected = expected_source_hashes(source_dir)
+    wrapped_names = {p.name for p in pkgs if has_fallback_wrapper(source_dir, p.name)}
 
     blood_bin = os.environ.get("BLOOD_BIN") or ""
     if not blood_bin:
         cand = Path.home() / ".local/bin/blood"
         blood_bin = str(cand) if cand.is_file() and os.access(cand, os.X_OK) else (shutil.which("blood") or "")
     if not blood_bin or not os.access(blood_bin, os.X_OK):
-        removed = reconcile_installed(installed_path, out_bin, expected, remove_stale=not pkgs) if not pkgs else []
+        removed = reconcile_installed(installed_path, out_bin, out_libexec, expected) if not pkgs else []
         msg = "blood executable not found"
         print(f"[blood] ERROR: {msg}", file=sys.stderr)
         log_jsonl("install.jsonl", "blood_apply", "failed", start_ms, removed=removed, error=msg)
@@ -246,19 +258,20 @@ def cmd_apply(source_dir: Path, install_tool: bool) -> int:
     ver = blood_version(blood_bin)
     cc_ok, _, cc_detail = check_clang()
     if not cc_ok:
-        # Clean up removed packages and any stale binaries whose source changed since they were built.
-        removed = reconcile_installed(installed_path, out_bin, expected, remove_stale=True)
+        # Clean up removed packages and stale wrapped binaries (which have Python fallbacks).
+        # Never delete standalone Blood-only tools (such as lead-next) when Clang is absent.
+        removed = reconcile_installed(installed_path, out_bin, out_libexec, expected, stale_removable=wrapped_names)
         skipped = [p.name for p in pkgs]
         skip_note = f" ({', '.join(skipped)})" if skipped else ""
         print(
-            f"[blood] WARN: {cc_detail}; skipping Blood builds{skip_note} — Python fallback commands stay in place (install with: {clang_hint()})",
+            f"[blood] WARN: {cc_detail}; skipping Blood builds{skip_note} — Python fallback commands stay in place for wrapped tools (install with: {clang_hint()})",
             file=sys.stderr,
         )
         log_jsonl("install.jsonl", "blood_apply", "skipped-no-clang", start_ms, blood_version=ver, skipped=skipped, removed=removed, error=cc_detail)
         return 0
 
     if not pkgs:
-        removed = reconcile_installed(installed_path, out_bin, expected)
+        removed = reconcile_installed(installed_path, out_bin, out_libexec, expected)
         log_jsonl("install.jsonl", "blood_apply", "ok", start_ms, blood_version=ver, built=[], removed=removed)
         print(f"[blood] ok: built=[] removed={removed} ({ver})")
         return 0
@@ -266,6 +279,7 @@ def cmd_apply(source_dir: Path, install_tool: bool) -> int:
     db_root = cache_dir() / "dotfiles-blood-db"
     db_root.mkdir(parents=True, exist_ok=True)
     out_bin.mkdir(parents=True, exist_ok=True)
+    out_libexec.mkdir(parents=True, exist_ok=True)
 
     # Build every package into a staging folder first so a build failure leaves existing binaries and installed.json untouched.
     staged: list[tuple[str, Path, str]] = []
@@ -291,15 +305,34 @@ def cmd_apply(source_dir: Path, install_tool: bool) -> int:
 
         installed = load_installed(installed_path)
         for name, out_tmp, digest in staged:
-            dest_tmp = out_bin / f".{name}.tmp.{os.getpid()}"
+            is_wrapped = name in wrapped_names
+            dest_dir = out_libexec if is_wrapped else out_bin
+            install_dir_tag = "libexec" if is_wrapped else "bin"
+            prev_meta = installed.get(name) if isinstance(installed.get(name), dict) else {}
+            prev_dir = _target_dir_for(prev_meta, out_bin, out_libexec) if prev_meta else dest_dir
+
+            dest_tmp = dest_dir / f".{name}.tmp.{os.getpid()}"
             shutil.copy2(out_tmp, dest_tmp)
-            os.replace(dest_tmp, out_bin / name)
+            os.replace(dest_tmp, dest_dir / name)
             src_hash = expected[name]
-            _write_stamp(out_bin, name, src_hash)
-            installed[name] = {"bin_sha256": digest, "blood_version": ver, "src_sha256": src_hash}
+            _write_stamp(dest_dir, name, src_hash)
+
+            if prev_dir != dest_dir:
+                old_target = prev_dir / name
+                old_want = prev_meta.get("bin_sha256")
+                if old_target.is_file() and not old_target.is_symlink() and old_want and sha256_file(old_target) == old_want:
+                    old_target.unlink()
+                    _unlink_stamp(prev_dir, name)
+
+            installed[name] = {
+                "bin_sha256": digest,
+                "blood_version": ver,
+                "install_dir": install_dir_tag,
+                "src_sha256": src_hash,
+            }
             save_installed(installed_path, installed)
 
-    removed = reconcile_installed(installed_path, out_bin, expected)
+    removed = reconcile_installed(installed_path, out_bin, out_libexec, expected)
     built = [name for name, _, _ in staged]
     log_jsonl("install.jsonl", "blood_apply", "ok", start_ms, blood_version=ver, built=built, removed=removed)
     print(f"[blood] ok: built={built} removed={removed} ({ver})")
