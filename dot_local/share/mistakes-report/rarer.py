@@ -158,14 +158,14 @@ def taken(f):
 
 def in_work(f, this, before, now):
     """-> (a sentence for the Coordinator, who decides, and the two counts if plane-item may finish it). It may when its case was named when it was given out or later, at least a week ago, and
-    it happened less often this week than in the week before it was given out, or not at all."""
+    it happened less often this week than in the week before it was given out. A failure that was quiet in both weeks stays open: nothing shows that it is repaired."""
     name = "“%s” (%s%s)" % (f.title, f.key, ", high harm" if f.harm else "")
     if f.bad is None:
         return name + " is in work, and its item could not be read.", None
     if not f.given:
         return name + " is in work, and no “Given to:” line says since when.", None
     n, was = this["value"], before["value"]
-    free = f.case and f.case >= f.given and n is not None and now - f.case >= pw.WEEK and (n == 0 or was is not None and n < was)
+    free = f.case and f.case >= f.given and n is not None and now - f.case >= pw.WEEK and was is not None and n < was
     said = "%s was given out on %s: %s in the week before, %s this week. %s." % (
         name, pw.day(f.given), *("not measured" if x is None else times(x) for x in (was, n)), "It can be finished" if free else "It cannot be finished yet" + ("" if f.case and f.case >= f.given else ": no “Has a case:” line since then"))
     return said, [was, n] if free else None
