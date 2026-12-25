@@ -6,7 +6,7 @@ Update T3 only with its Update button, never with `t3 update`. One exception: th
 
 Do not add sandboxing or require it as a condition of work unless Michael explicitly asks for it. Respect existing access controls and task permissions.
 
-New programs are written in Blood; name the reason when one is not.
+New programs are written in Blood; name the reason when one is not. Use the supplied pieces first (std and Blood's pkg/*) before writing your own.
 
 ## Parallel work
 

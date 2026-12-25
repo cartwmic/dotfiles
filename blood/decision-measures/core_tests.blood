@@ -200,13 +200,15 @@ test "property: M4 and M5 are mutually exclusive on every message and return exa
         let k = random.pick(6u64)
         let txt = kinds[k].clone()
         assert !(is_m4_coordinator(txt) && is_m5_urgent(txt))
-        msgs.push(ThreadMessage { created_at: "2026-12-${pad_u64(day_num, 2u64)}T10:00:00Z", text: move txt })
+        let day_s = if day_num < 10u64 { "0${day_num}" } else { "${day_num}" }
+        msgs.push(ThreadMessage { created_at: "2026-12-${day_s}T10:00:00Z", text: move txt })
     }
     let want_days: Vec<str> = []
     let d = 20u64
     while d >= 1u64 && want_days.len() < 14u64 {
         if seen[d - 1u64] {
-            want_days.push("2026-12-${pad_u64(d, 2u64)}")
+            let ds = if d < 10u64 { "0${d}" } else { "${d}" }
+            want_days.push("2026-12-${ds}")
         }
         d = d - 1u64
     }
