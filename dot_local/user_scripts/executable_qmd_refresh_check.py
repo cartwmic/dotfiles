@@ -97,14 +97,14 @@ def read_block(text, name):
 
 
 def approval_outcome(text, name, host):
-    """enabled | row-missing | disabled | host-not-listed | approval-incomplete, in that order of checking."""
+    """enabled | row-missing | host-not-listed | disabled | approval-incomplete, in that order of checking."""
     block = read_block(text, name)
     if block is None:
         return "row-missing"
-    if block[0] != "true":
-        return "disabled"
     if host not in (block[1] or []):
         return "host-not-listed"
+    if block[0] != "true":
+        return "disabled"
     if block[2] == "" or not APPROVED_AT.match(block[3]):
         return "approval-incomplete"
     return "enabled"

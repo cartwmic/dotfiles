@@ -70,7 +70,7 @@ for (const c of caseTable) {
   same(stewardsMod.scheduleApproval(text, c.name, c.host), { ok: c.ok, reason: c.reason }, `approval case ${c.id}`);
   same(stewardsMod.isScheduleEnabledInText(text, c.name, c.host), c.ok, `isScheduleEnabledInText case ${c.id}`);
 }
-// the reasons come in a fixed order: not-found, disabled, host-mismatch, approval-incomplete
+// the reasons come in a fixed order: not-found, host-mismatch, disabled, approval-incomplete
 same(stewardsMod.scheduleApproval(entry(['enabled: true', 'hosts: [omarchy]']), 'mine', undefined).reason, 'host-mismatch', 'hosts: with no hostname is a host mismatch, not an incomplete approval');
 // the repo's own approvals file pins every entry: no entry leaves out `hosts:`; each steward and the link renewal runs on one machine (never on both); the systemd timers stay on omarchy; the watchdog is on both
 const shippedNames = [...approvalsRaw.matchAll(/^  ([A-Za-z0-9_-]+):\s*$/gm)].map((m) => m[1]);

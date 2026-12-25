@@ -472,5 +472,5 @@ bin/herdr-jump
 .local/share/agent-harness/t3-nightly/t3_far.mjs
 {{ end -}}
 
-# Retired 2026-12-24: twelve examples for reviewers, which live reviews no longer read (docs/agent-cases.md has the real cases). Prune once every machine has applied.
+# Retired 2026-12-24: twelve examples for reviewers, which live reviews no longer read. Prune once every machine has applied.
 .local/share/agent-harness/reviewer-examples.md

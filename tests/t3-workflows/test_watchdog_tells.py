@@ -305,92 +305,56 @@ PAGE = r"""
 const PAGE_JOB = 'steward-retro-mistakes-report';
 const DAY = 24 * HOUR;
 approve({[PAGE_JOB]: '00:00'});
-// The job logs a skip on every day without a page, so it is no missed wake.
-const log = (...more) => writeJsonl(wfLog, [...more, {utc: iso(1000), workflow: PAGE_JOB, action: 'scheduled-run', outcome: 'skipped-weekday', detail: 'runs on Mondays'}]);
-const page = (days, more = {}) => ({utc: iso(days * DAY), workflow: PAGE_JOB, action: 'scheduled-run', outcome: 'precheck-quiet', detail: 'https://pages.example/week', ...more});
-const other = (days) => ({utc: iso(days * DAY), workflow: 'change', outcome: 'done'});
+writeJsonl(wfLog, [{utc: iso(1000), workflow: PAGE_JOB, action: 'scheduled-run', outcome: 'skipped-weekday', detail: 'runs on Mondays'}]); // so it is no missed wake
+const record = path.join(tmpState, 'mistakes-report', 'runs.jsonl');
+const pages = (...rows) => { fs.mkdirSync(path.dirname(record), {recursive: true}); writeJsonl(record, rows); };
+const page = (days, more = {}) => ({at: iso(days * DAY), published: true, ...more});
 const day = (days) => iso(days * DAY).slice(0, 10);
-const notice = (end) => ['told', [`Watchdog: the Monday page of repeated mistakes (${PAGE_JOB}) has not come for more than 8 days: ${end}`, needs(STUCK_NEEDS)].join('\n')];
+const notice = (end) => ['told', [`Watchdog: the Monday page of repeated mistakes (${PAGE_JOB}) ${end}`, needs(STUCK_NEEDS)].join('\n')];
+const gap = (days) => `has not come for more than 8 days: the last one came on ${day(days)}`;
 """
 
 
 class MondayPage(unittest.TestCase):
     def test_a_page_missing_for_nine_days_is_told_once_and_again_after_a_page_came(self):
         scenario("tells-page-gap", PAGE + r"""
-log(other(30), page(16), page(9));
-same(await look(), notice(`the last one came on ${day(9)}`), 'nine days');
+pages(page(16), page(9), page(1, {published: false}));
+same(await look(), notice(gap(9)), 'nine days, and a try-out is no page');
 same([scans().at(-1).mistakesPageStale, scans().at(-1).candidateCount], [1, 1], 'the row of the look');
 same(await look(), ['healthy'], 'the same gap');
-log(other(8.5));
-same(await look(), ['healthy'], 'the same gap, when the last page has left the log');
-log();
-same(await look(), ['healthy'], 'the log starts again');
-log(other(9));
-same(await look(), ['healthy'], 'and gets old with no page: still the same gap');
-log(page(9), page(0.1));
-same(await look(), ['healthy'], 'a page comes');
+pages(page(9), page(7.9));
+same(await look(), ['healthy'], 'a page came, also when somebody made it by hand');
 same(saved().mistakesPage, '', 'the memory is cleared');
-log(page(9));
-same(await look(), notice(`the last one came on ${day(9)}`), 'the next gap');
-""")
-
-    def test_a_log_with_no_page_is_told_with_the_day_it_began(self):
-        scenario("tells-page-never", PAGE + r"""
-log(other(9), page(1, {action: 'try-out'}));
-same(await look(), notice(`no page since the log began on ${day(9)}`), 'nine days of log, and only a try-out has a page');
-same(await look(), ['healthy'], 'the same gap');
-log(page(0.1));
-same(await look(), ['healthy'], 'a page comes');
-same(saved().mistakesPage, '', 'the memory is cleared');
+pages(page(8.1));
+same(await look(), notice(gap(8.1)), 'the next gap');
 """)
 
     def test_only_the_host_of_the_job_is_told_also_while_it_is_switched_off(self):
         scenario("tells-page-host", PAGE + r"""
-log(page(9));
+same(await look(), ['healthy'], 'no page yet');
+pages(page(9));
 process.env.STEWARD_HOSTNAME = 'agent-host';
 same(await look(), ['healthy'], 'another host');
-process.env.STEWARD_HOSTNAME = 'omarchy';
 const file = path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml');
 const on = fs.readFileSync(file, 'utf8');
 const off = on.replace(new RegExp(`(  ${PAGE_JOB}:\\n[\\s\\S]*?enabled: )true`), '$1false');
 if (off === on) fail('the schedule is still on');
 fs.writeFileSync(file, off);
-process.env.STEWARD_HOSTNAME = 'agent-host';
 same(await look(), ['healthy'], 'switched off on another host');
 process.env.STEWARD_HOSTNAME = 'omarchy';
-same(await look(), notice(`the last one came on ${day(9)}, and its schedule is switched off`), 'switched off');
+same(await look(), notice(`${gap(9)}, and its schedule is switched off`), 'switched off');
 fs.writeFileSync(file, on);
 same(await look(), ['healthy'], 'the same gap, switched on');
 """)
 
     @unittest.skipIf(os.geteuid() == 0, "root can read every file")
-    def test_a_log_that_cannot_be_read_is_not_a_missing_page(self):
+    def test_a_record_that_cannot_be_read_is_not_a_missing_page(self):
         scenario("tells-page-unreadable", PAGE + r"""
-log(page(9));
-same(await look(), notice(`the last one came on ${day(9)}`), 'the gap is told');
-const memory = saved().mistakesPage;
-fs.chmodSync(wfLog, 0o200); // the looks can still add their rows
+pages(page(9));
+fs.chmodSync(record, 0);
 const [outcome, text] = await look();
-same(await look(), ['info-logged'], 'still unreadable');
-fs.chmodSync(wfLog, 0o600);
-same([outcome, text.includes('a watchdog check does not work: cannot read workflows.jsonl'), text.includes('Monday page')], ['told', true, false], 'the fault that is told');
-same([scans().at(-1).mistakesPageStale, saved().mistakesPage], [0, memory], 'the memory of the gap stays');
-same(await look(), ['healthy'], 'readable again: the same gap');
-""")
-
-    def test_the_limit_is_eight_days(self):
-        scenario("tells-page-limit", r"""
-const {mistakesPageState} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
-const now = Date.parse('2026-12-24T12:00:00Z');
-const row = (utc, more = {}) => ({utc, workflow: 'steward-retro-mistakes-report', action: 'scheduled-run', outcome: 'precheck-quiet', detail: 'https://pages.example/week', ...more});
-const last = (...rows) => { const {lastPage, gap} = mistakesPageState(rows, now); return gap && (lastPage || 'never'); };
-const OLD = '2026-12-01T12:00:00Z';
-same([
-  last(), last(row('2026-12-17T12:00:00Z')), last(row('2026-12-16T12:00:00Z')), last(row('2026-12-16T11:59:59Z')), last(row('2026-12-17T12:00:00Z'), row(OLD)),
-  last({utc: '2026-12-17T12:00:00Z', workflow: 'change'}), last({utc: 'x', workflow: 'change'}),
-  last({utc: OLD, workflow: 'change'}),
-], ['', '', '', '2026-12-16T11:59:59.000Z', '', '', '', 'never'], 'the newest page decides, and a young log has no gap');
-for (const more of [{action: 'try-out'}, {detail: '/tmp/page.html'}, {outcome: 'precheck-failed'}, {workflow: 'steward-retro'}]) same(last(row(OLD), row('2026-12-23T12:00:00Z', more)), '2026-12-01T12:00:00.000Z', `no page: ${JSON.stringify(more)}`);
+fs.chmodSync(record, 0o600);
+same([outcome, text.includes('cannot read the record of the Monday page'), text.includes('has not come')], ['told', true, false], 'the fault that is told');
 """)
 
 

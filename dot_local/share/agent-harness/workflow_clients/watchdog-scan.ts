@@ -42,7 +42,7 @@ export interface Candidates {
   linksExpiring: number;
   // A scheduled workflow approved on this host whose last row in workflows.jsonl is older than its period plus slack.
   missedWakes: number;
-  // The Monday page of repeated mistakes has not come for more than 8 days (see mistakesPageState).
+  // The Monday page of repeated mistakes has not come for more than 8 days (see scanMistakesPage).
   mistakesPageStale: number;
   // A pull request whose latest recheck the review workflow logged as going in circles.
   churnAlerts: number;
@@ -139,6 +139,7 @@ function commonPaths() {
     t3ListFile: process.env.WATCHDOG_T3_LIST_FILE || "",
     tracePath: process.env.WATCHDOG_TRACE_PATH || path.join(os.homedir(), ".t3/userdata/logs/server.trace.ndjson"),
     planeSyncLog: process.env.PLANE_SYNC_LOG || path.join(path.dirname(LOG_PATH), "plane-sync.jsonl"),
+    mistakesRuns: path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local/state"), "mistakes-report", "runs.jsonl"),
     t3EnvListFile: process.env.WATCHDOG_T3_ENV_LIST_FILE || "",
     alertedPath: path.join(path.dirname(LOG_PATH), "watchdog-alerted.json"),
     t3Db: t3DbPath(),
@@ -364,7 +365,7 @@ interface Untold {
 }
 
 // What the watchdog already alerted on, so one fault raises one alert and not one a scan. Keys: `plane` (source -> the `ts` of the row that showed the streak), `planeStale` (the newest `ts` of a stale log),
-// `mistakesPage` (the `utc` of the last Monday page when its gap was told, or "never"), `wake` (workflow -> its last row's utc, or "never"), `link` (environment id -> the expiresAt alerted), `seen` (workflow -> when the watchdog first saw it approved with no row, the start of its grace),
+// `mistakesPage` (the time of the last Monday page when its gap was told), `wake` (workflow -> its last row's utc, or "never"), `link` (environment id -> the expiresAt alerted), `seen` (workflow -> when the watchdog first saw it approved with no row, the start of its grace),
 // `approval` (schedule -> "incomplete" once alerted: it is enabled here but has no approved_by or approved_at), `runs` (T3 run id -> the `status|pauses|detail` it was alerted at: a failed run that stays failed is one
 // alert, not one per scan), `rows` (a counted log row's key -> its time in ms: a row inside the overlap of two scans is counted once), `agentCheck` ("active" while an agent-check error episode, 5 or more in an hour, is alerted),
 // `threads` (`<thread id>|<run id>` of a stalled thread, or "unavailable" while T3's state cannot be read -> the detail alerted), `orphans` (subagent id -> detail), `stewards` (`<steward>|<fault>`, or "cluster" while the cluster
@@ -568,37 +569,22 @@ function scanPlaneSync(file: string, now: number, alerted: Alerted, found: Candi
   }
 }
 
-// The Monday page of repeated mistakes. Its job logs a skip on every other day, so a page that never comes is no missed wake.
+// The Monday page of repeated mistakes. Its job logs a skip on every other day, so a page that never comes is no missed wake. The report's own record has every page, also one that somebody made by hand.
 const MISTAKES_PAGE_JOB = "steward-retro-mistakes-report";
 const MISTAKES_PAGE_MAX_AGE_MS = 8 * DAY_MS;
-// The `utc` of the newest page in the log ("" with none) and, when that page or with none the log's oldest row is more than 8 days old, the line that says so.
-// A page that came out is a `precheck-quiet` row of a scheduled run with the page's address; a try-out's row is neither.
-export function mistakesPageState(rows: Record<string, unknown>[], now: number): { lastPage: string; gap: string } {
-  let page = Number.NEGATIVE_INFINITY;
-  let oldest = Number.POSITIVE_INFINITY;
-  for (const row of rows) {
-    const at = rowTime(row);
-    if (Number.isNaN(at)) continue;
-    oldest = Math.min(oldest, at);
-    if (row.workflow === MISTAKES_PAGE_JOB && row.action === "scheduled-run" && row.outcome === "precheck-quiet" && /^https?:\/\//.test(String(row.detail))) page = Math.max(page, at);
-  }
-  const lastPage = Number.isFinite(page) ? new Date(page).toISOString() : "";
-  const since = lastPage ? page : oldest;
-  if (now - since <= MISTAKES_PAGE_MAX_AGE_MS) return { lastPage, gap: "" }; // also a log with no rows: `since` is Infinity
-  const date = new Date(since).toISOString().slice(0, 10);
-  return { lastPage, gap: `the Monday page of repeated mistakes (${MISTAKES_PAGE_JOB}) has not come for more than 8 days: ${lastPage ? `the last one came on ${date}` : `no page since the log began on ${date}`}` };
-}
-// One gap is told once, and only a page ends it: a log that starts again, or that no longer has the last page, is still the same gap. Only the host of the job looks, also while the job is switched off: a page that
-// nobody switched on again is the gap that nobody saw from 16 November to 23 December 2026.
-function scanMistakesPage(now: number, alerted: Alerted, found: Candidates): void {
+// One gap is told once, and only a page ends it. Only the host of the job looks, also while the job is switched off: a page that nobody switched on again is the gap that nobody saw from 16 November to 23 December 2026.
+function scanMistakesPage(file: string, now: number, alerted: Alerted, found: Candidates): void {
   const { ok, reason } = scheduleApprovalNow(MISTAKES_PAGE_JOB);
   if (!ok && reason !== "disabled") return;
-  const { lastPage, gap } = mistakesPageState(readJsonlRows(LOG_PATH), now);
-  if (lastPage && lastPage !== alerted.mistakesPage) alerted.mistakesPage = "";
-  if (!gap || alerted.mistakesPage) return;
-  alerted.mistakesPage = lastPage || "never";
-  found.mistakesPageStale += 1;
-  noteStuck(found, ok ? gap : `${gap}, and its schedule is switched off`);
+  const pages = (fs.existsSync(file) ? readJsonlRows(file) : []).filter((row) => row.published === true).map((row) => Date.parse(String(row.at))).filter((at) => !Number.isNaN(at));
+  if (!pages.length) return; // a computer that has made none yet: the first one that fails is told as a failed run
+  const last = new Date(Math.max(...pages)).toISOString();
+  if (now - Date.parse(last) <= MISTAKES_PAGE_MAX_AGE_MS) alerted.mistakesPage = "";
+  else if (!alerted.mistakesPage) {
+    alerted.mistakesPage = last;
+    found.mistakesPageStale += 1;
+    noteStuck(found, `the Monday page of repeated mistakes (${MISTAKES_PAGE_JOB}) has not come for more than 8 days: the last one came on ${last.slice(0, 10)}${ok ? "" : ", and its schedule is switched off"}`);
+  }
 }
 
 // Every T3 environment link the local T3 holds, read from `t3 environment list --json`, with no config in between: a link within 5 days of `expiresAt` (or past it) counts once per (environment, expiresAt).
@@ -1355,7 +1341,6 @@ async function scanCandidates(now: number, p: ReturnType<typeof watchdogPaths>, 
       );
       found.workflowFailures = r.count;
       found.details.push(...r.details);
-      scanMistakesPage(now, alerted, found); // here, so a log that cannot be read is told by the catch below and is not "no page"
     }
   } catch (err) {
     crash("cannot read workflows.jsonl", err);
@@ -1411,6 +1396,12 @@ async function scanCandidates(now: number, p: ReturnType<typeof watchdogPaths>, 
     scanPlaneSync(p.planeSyncLog, now, alerted, found);
   } catch (err) {
     crash("cannot read plane-sync.jsonl", err);
+  }
+
+  try {
+    scanMistakesPage(p.mistakesRuns, now, alerted, found);
+  } catch (err) {
+    crash("cannot read the record of the Monday page", err);
   }
 
   // 6. T3 links close to their expiry, read straight from `t3 environment list`
