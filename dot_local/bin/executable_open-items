@@ -253,6 +253,8 @@ def entry(question, table):
     question_text = title.strip() if isinstance(title, str) and title.strip() else None
     recommendation = data.get("recommendation")
     text = recommendation.strip() if isinstance(recommendation, str) and recommendation.strip() else None
+    missing = data.get("missing")
+    missing_text = missing.strip() if isinstance(missing, str) and missing.strip() else None
     also = []
     if kind == "gate":
         text, also = ranked_recommendation(key, text)
@@ -262,6 +264,7 @@ def entry(question, table):
         "recommendation": text, "also_recommended": also, "folded_cards": [],
         "runId": run_id, "name": name, "askedAt": question.get("askedAt"), "thread": question.get("thread"),
         "complete": bool(question_text) and (not page or bool(link_urls(links))),
+        **({"missing": missing_text} if missing_text else {}),
         **({"status_unknown": True} if question.get("status_unknown") else {}),
     }
 

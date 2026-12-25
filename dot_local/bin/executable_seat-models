@@ -40,6 +40,10 @@ from pathlib import Path
 SEATS = (
     "main", "coordinator", "lead", "builder", "scout", "computer",
 )
+OPTIONAL_SEATS = (
+    "words_reader",
+)
+ALL_SEATS = SEATS + OPTIONAL_SEATS
 DEFAULT_PATH = "~/.config/agent-harness/seat-models.json"
 POLICY_PATH = "~/.local/share/agent-harness/seats/seats.json"  # the default of seatsPolicyPath() in the loader
 LOG_ENV = "SEAT_MODELS_LOG"
@@ -178,6 +182,12 @@ def validate(raw, policy):
         check_instance(seat, raw[seat]["instanceId"], seat)
         check_effort(seat, raw[seat], policy)
         check_model(seat, raw[seat], policy)
+    for seat in OPTIONAL_SEATS:
+        if seat in raw:
+            _check_seat(seat, raw[seat])
+            check_instance(seat, raw[seat]["instanceId"], seat)
+            check_effort(seat, raw[seat], policy)
+            check_model(seat, raw[seat], policy)
     reviewers = raw.get("reviewers")
     if not isinstance(reviewers, list) or not reviewers:
         raise ValueError("reviewers must list at least one reviewer")
@@ -227,8 +237,12 @@ def resolve(raw, seat):
             if r["name"] == name:
                 return r
         raise ValueError("no reviewer named %s (reviewers: %s)" % (name, ", ".join(r["name"] for r in raw["reviewers"])))
+    if seat in OPTIONAL_SEATS:
+        if seat in raw:
+            return raw[seat]
+        raise ValueError("optional seat %s is not set (set it with: seat-models set %s --instance claudeAgent --model <model> --effort <effort> --label '<label>')" % (seat, seat))
     if seat not in SEATS:
-        raise ValueError("no seat named %s (seats: %s, and reviewers.NAME)" % (seat, ", ".join(SEATS)))
+        raise ValueError("no seat named %s (seats: %s, and reviewers.NAME)" % (seat, ", ".join(ALL_SEATS)))
     return raw[seat]
 
 
@@ -419,12 +433,28 @@ def value_splice(text, start, end, old, new):
     return json.dumps(new, indent=2, ensure_ascii=False).replace("\n", "\n" + line_indent(text, start))
 
 
+def insert_top_level_key(cur_text, key, value):
+    """Insert a new top-level JSON key before the closing brace of cur_text, preserving every existing byte."""
+    end = cur_text.rfind("}")
+    if end < 0:
+        raise ValueError("the top-level object has no closing brace")
+    before = cur_text[:end].rstrip()
+    trail = cur_text[len(before):end]
+    indent = "  "
+    formatted = json.dumps(value, indent=2, ensure_ascii=False).replace("\n", "\n" + indent)
+    prefix = "," if before and not before.endswith("{") else ""
+    sep = "\n" if "\n" in cur_text else " "
+    return before + prefix + sep + indent + json.dumps(key) + ": " + formatted + (trail if "\n" in trail else "\n") + cur_text[end:]
+
+
 def spliced_seat(cur_text, raw, seat):
     """cur_text with only the parts of the named seat that differ from raw replaced. A reviewer is one element of the reviewers array: the
-    other elements keep their bytes. Every other character of the file is kept as it is."""
+    other elements keep their bytes. A newly added optional seat is inserted before the closing brace. Every other character of the file is kept as it is."""
     old = parse_unique(cur_text)
     spans = top_level_spans(cur_text)
     if not seat.startswith("reviewers."):
+        if seat not in spans:
+            return insert_top_level_key(cur_text, seat, raw[seat])
         start, end = spans[seat]
         return cur_text[:start] + value_splice(cur_text, start, end, old[seat], raw[seat]) + cur_text[end:]
     name = seat[len("reviewers."):]
@@ -447,7 +477,7 @@ def replace_table(path, after, mode):
 def cmd_show(path, args, rec, policy):
     raw = read_valid(path, policy)
     rows = [("seat", "model", "effort", "instance", "harness")]
-    seats = [(s, raw[s]) for s in SEATS] + [("reviewers." + r["name"], r) for r in raw["reviewers"]]
+    seats = [(s, raw[s]) for s in SEATS] + [(s, raw[s]) for s in OPTIONAL_SEATS if s in raw] + [("reviewers." + r["name"], r) for r in raw["reviewers"]]
     for name, e in seats:
         rows.append((name, e["model"], effort_of(e), e["instanceId"], harness_of(e)))
     widths = [max(len(r[i]) for r in rows) for i in range(5)]
@@ -478,20 +508,23 @@ def cmd_set(path, args, rec, policy):
     if current is None:
         raise ValueError("the change is refused: %s does not exist" % path.name)
     raw = read_valid(path, policy)
-    entry = resolve(raw, args.seat)
-    rec["from"] = described(entry)
+    creating = args.seat in OPTIONAL_SEATS and args.seat not in raw
+    entry = {} if creating else resolve(raw, args.seat)
+    rec["from"] = None if creating else described(entry)
     bare = no_effort(policy, args.instance)
     if bare and args.effort is not None:
         raise ValueError("the change is refused: %s has no effort option, so leave out --effort (its row gets options [])" % args.instance)
-    actual = {"model": entry["model"], "instance": entry["instanceId"], "effort": effort_of(entry), "label": entry["label"]}
+    actual = {} if creating else {"model": entry["model"], "instance": entry["instanceId"], "effort": effort_of(entry), "label": entry["label"]}
     for name, want in (("model", args.expect_model), ("instance", args.expect_instance), ("effort", args.expect_effort), ("label", args.expect_label)):
         # compare-and-set, under the same lock as the write: the caller names the value it expects to replace
-        if want is not None and actual[name] != want:
+        if want is not None and actual.get(name) != want:
             raise ValueError("the change is refused: %s is not the expected value (%s is %r, expected %r); nothing was written"
-                             % (args.seat, name, actual[name], want))
+                             % (args.seat, name, actual.get(name), want))
     effort = "-" if bare else args.effort  # effort_of reads "-" for a row with no effort option
-    if args.label is None and described(entry) != {"model": args.model, "effort": effort, "instance": args.instance}:
+    if args.label is None and (creating or described(entry) != {"model": args.model, "effort": effort, "instance": args.instance}):
         # the label is what every workflow brief prints as the seat's model, and vouch checks it holds the effort word: a kept label would lie
+        if creating:
+            raise ValueError("setting %s for the first time needs --label, for example --label 'Opus 5.6 low (via Claude Code)'" % args.seat)
         raise ValueError("the label %r would be stale: pass --label with the new model and effort, for example --label 'Opus 5.5 medium (via Claude Code)'" % entry["label"])
     entry["model"] = args.model
     entry["instanceId"] = args.instance
@@ -499,6 +532,8 @@ def cmd_set(path, args, rec, policy):
     entry["options"] = [] if bare else [{"id": option, "value": args.effort}]
     if args.label is not None:
         entry["label"] = args.label
+    if creating:
+        raw[args.seat] = {"label": entry["label"], "instanceId": entry["instanceId"], "model": entry["model"], "options": entry["options"]}
     try:
         validate(raw, policy)  # the change itself must pass the same rules before anything is written
     except ValueError as e:

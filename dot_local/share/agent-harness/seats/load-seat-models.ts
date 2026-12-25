@@ -29,6 +29,7 @@ export interface SeatModels {
   builder: SeatModel;
   scout: SeatModel;
   computer: SeatModel;
+  words_reader?: SeatModel;
   reviewers: Reviewer[];
 }
 
@@ -39,6 +40,10 @@ const SEATS = [
   "builder",
   "scout",
   "computer",
+] as const;
+
+const OPTIONAL_SEATS = [
+  "words_reader",
 ] as const;
 
 export function seatModelsPath(): string {
@@ -82,6 +87,14 @@ export function loadSeatModels(): SeatModels {
       checkInstance(seat, raw[seat].instanceId, seat);
       checkEffort(policy, seat, raw[seat]);
       checkModel(policy, seat, raw[seat]);
+    }
+    for (const seat of OPTIONAL_SEATS) {
+      if (raw[seat] !== undefined) {
+        checkSeat(seat, raw[seat]);
+        checkInstance(seat, raw[seat].instanceId, seat);
+        checkEffort(policy, seat, raw[seat]);
+        checkModel(policy, seat, raw[seat]);
+      }
     }
     if (!Array.isArray(raw.reviewers) || raw.reviewers.length === 0) throw new Error("reviewers must list at least one reviewer");
     const seen = new Set<string>();

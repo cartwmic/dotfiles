@@ -225,8 +225,6 @@ bin/**
 .local/bin/cluster-builder
 # decision-close: withdraws the open decision cards about one item (gate-mover run B, B5; personal only, like decision-open).
 .local/bin/decision-close
-# plan-record: checks the record that comes with a plan sent for approval (personal only; decision-open runs it).
-.local/bin/plan-record
 .local/share/agent-harness/canonical/skills/main-inbox
 .local/share/agent-harness/canonical/skills/main-inbox/**
 .pi/agent/extensions/agent-check

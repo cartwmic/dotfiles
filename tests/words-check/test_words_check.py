@@ -1,0 +1,320 @@
+#!/usr/bin/env python3
+"""words_check.py: fresh reader comparing approval requests and shartifacts pages against a board item's T3 owner messages.
+
+Pure base (zero I/O) + real-caller journeys against local Plane and shartifacts HTTP stand-ins, scratch T3 SQLite store,
+scratch seat-models.json, and a scripted reader runner. All texts and ids are synthetic.
+
+    python3 tests/words-check/test_words_check.py
+"""
+import datetime
+import http.server
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.parse
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+SCRIPT = REPO / "dot_local/share/agent-harness/workflow_clients/words_check.py"
+PLANE_ITEM = REPO / "dot_local/bin/executable_plane-item"
+SEAT_MODELS = REPO / "dot_local/bin/executable_seat-models"
+SEAT_FIXTURE = REPO / "tests/seat-models/fixtures/seat-models.json"
+SEAT_POLICY = REPO / "dot_local/share/agent-harness/seats/seats.json"
+LOG_PROBE = REPO / "dot_local/share/agent-harness/bin/executable_log-probe"
+
+sys.path.insert(0, str(SCRIPT.parent))
+sys.path.insert(0, str(REPO / "tests/support"))
+import t3_store  # noqa: E402
+import words_check  # noqa: E402
+
+KEY = "plane_api_NOT_A_REAL_KEY"
+PROJECT = "11111111-2222-3333-4444-555555555555"
+BASE = "/api/v1/workspaces/personal/projects/"
+STATES = [{"id": "s-todo", "name": "Todo", "group": "unstarted"}, {"id": "s-prog", "name": "In Progress", "group": "started"}]
+
+
+class PureWordsCheckTests(unittest.TestCase):
+    def test_extract_shartifact_id_matches_known_hosts_only(self):
+        self.assertEqual(words_check.extract_shartifact_id("https://shartifacts.internal.cartwmic.com/view/abc_123-XYZ"), "abc_123-XYZ")
+        self.assertEqual(words_check.extract_shartifact_id("https://shartifacts.example.test/a/art-1/"), "art-1")
+        self.assertEqual(words_check.extract_shartifact_id("http://127.0.0.1:9999/view/art-2", api_url="http://127.0.0.1:9999/api/artifacts"), "art-2")
+        for nope in ("", None, "https://github.com/org/repo/pull/12", "https://example.com/view/art-1", "https://shartifacts.example.test/other/art-1", "ftp://shartifacts.example.test/a/art-1"):
+            with self.subTest(url=nope):
+                self.assertIsNone(words_check.extract_shartifact_id(nope))
+
+    def test_readable_quotes_expands_t3_citation_comments(self):
+        q = urllib.parse.urlencode({"text": "Drop the timer?", "comment": "no keep the one-command switch"})
+        raw = f"[Assistant quote](t3-citation://v1/env/t1/m1?{q}) and log cost"
+        self.assertEqual(words_check.readable_quotes(raw), " [on: Drop the timer?] no keep the one-command switch  and log cost")
+
+    def test_visible_text_strips_html_and_comments(self):
+        html_doc = "<html><head><style>.x{}</style><title>Hidden</title></head><body><!-- secret --><h1>Plan</h1><p>Keep <b>off</b>_switch.</p><script>bad()</script></body></html>"
+        self.assertEqual(words_check.visible_text(html_doc, "html"), "Plan Keep off_switch.")
+        self.assertEqual(words_check.visible_text("# Plan\n<!-- hidden -->\nKeep off switch.", "markdown"), "# Plan\n\nKeep off switch.")
+
+    def test_format_owner_messages_includes_deduped_context(self):
+        t0 = datetime.datetime(2030, 1, 1, 9, 59, tzinfo=datetime.timezone.utc)
+        t1 = datetime.datetime(2030, 1, 1, 10, 0, tzinfo=datetime.timezone.utc)
+        ctx = {"at": t0, "role": "assistant", "who": "agent", "text": "Shall we add a kill switch?"}
+        msgs = [
+            {"thread_id": "t1", "message_id": "m1", "at": t1, "who": "owner", "text": "yes lock it in", "context": ctx},
+            {"thread_id": "t1", "message_id": "m2", "at": t1, "who": "owner", "text": "and log cost", "context": ctx},
+        ]
+        out = words_check.format_owner_messages(msgs)
+        self.assertEqual(out.count("Shall we add a kill switch?"), 1)
+        self.assertIn("[2030-01-01T10:00 OWNER]\nyes lock it in", out)
+        self.assertIn("[2030-01-01T10:00 OWNER]\nand log cost", out)
+
+    def test_parse_runner_output_accepts_claude_envelope_and_rejects_bad_payloads(self):
+        envelope = json.dumps({"result": '```json\n{"loss": true, "words": "keep switch", "how": "Drops the off switch."}\n```', "total_cost_usd": 0.0791})
+        self.assertEqual(words_check.parse_runner_output(envelope), (True, "keep switch", "Drops the off switch.", 0.0791))
+        direct = json.dumps({"loss": False, "words": "", "how": ""})
+        self.assertEqual(words_check.parse_runner_output(direct), (False, "", "", None))
+        for bad in ("", "not json", "[]", "{}", json.dumps({"result": "no braces"}), json.dumps({"loss": "yes", "words": "", "how": "x"}),
+                    json.dumps({"loss": True, "words": "x", "how": "  "}), json.dumps({"loss": False, "words": 3, "how": ""})):
+            with self.subTest(bad=bad):
+                with self.assertRaises(words_check.CheckError):
+                    words_check.parse_runner_output(bad)
+
+    def test_format_missing_line_caps_at_120_chars_on_one_line(self):
+        self.assertEqual(words_check.format_missing_line('  "Drops\n  the off switch."  '), "Drops the off switch.")
+        long_text = " ".join(["missing"] * 40)
+        formatted = words_check.format_missing_line(long_text)
+        self.assertLessEqual(len(formatted), 120)
+        self.assertTrue(formatted.endswith("..."))
+        self.assertNotIn("\n", formatted)
+
+    def test_has_prior_refusal_requires_real_loss_refusal_for_same_item_and_digest(self):
+        rows = [
+            {"outcome": "refused-unseen", "loss": None, "item": "WORK-1", "text_sha256": "aaa"},
+            {"outcome": "clean", "loss": False, "item": "WORK-1", "text_sha256": "aaa"},
+            {"outcome": "refused", "loss": True, "item": "WORK-2", "text_sha256": "aaa"},
+            {"outcome": "refused", "loss": True, "item": "WORK-1", "text_sha256": "bbb"},
+        ]
+        self.assertFalse(words_check.has_prior_refusal(rows, "WORK-1", "aaa"))
+        rows.append({"outcome": "refused", "loss": True, "item": "work-1", "text_sha256": "aaa"})
+        self.assertTrue(words_check.has_prior_refusal(rows, "WORK-1", "aaa"))
+
+
+class FakeBackend(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def reply(self, code, body):
+        raw = json.dumps(body).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self):
+        st = self.server.state
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path.startswith("/api/artifacts/"):
+            art_id = parsed.path[len("/api/artifacts/"):].strip("/")
+            art = st["artifacts"].get(art_id)
+            if not art:
+                return self.reply(404, {"error": "not found"})
+            return self.reply(200, {"id": art_id, "revisions": [art]})
+        if self.headers.get("X-API-Key") != KEY:
+            return self.reply(403, {"detail": "bad key"})
+        if parsed.path == BASE:
+            return self.reply(200, {"results": [{"id": PROJECT, "identifier": "WORK", "name": "Work"}]})
+        if parsed.path == BASE + PROJECT + "/states/":
+            return self.reply(200, {"results": STATES})
+        if parsed.path == BASE + PROJECT + "/issues/":
+            return self.reply(200, {"results": st["items"], "next_page_results": False})
+        if parsed.path.startswith(BASE + PROJECT + "/issues/") and parsed.path.endswith("/comments/"):
+            item_id = parsed.path[len(BASE + PROJECT + "/issues/"):].split("/")[0]
+            return self.reply(200, {"results": st["comments"].get(item_id, []), "next_page_results": False})
+        return self.reply(404, {"error": "no route"})
+
+
+def make_t3_db(home, rows):
+    """Create scratch T3 store with (message_id, thread_id, role, created_at, payload_dict) rows."""
+    for mid, tid, role, ts, payload in rows:
+        t3_store.add(home, "orchestration_v2_projection_messages", message_id=mid, thread_id=tid, role=role, created_at=ts, payload_json=json.dumps(payload))
+    return home
+
+
+class WordsCheckJourneyTests(unittest.TestCase):
+    def setUp(self):
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeBackend)
+        self.server.state = {
+            "items": [
+                {"id": "item-1", "sequence_id": 1, "name": "Export switch", "state": "s-todo",
+                 "description_html": "<p>Keep a one-command off switch.</p><p>Said: t3:thread-1/msg-2</p>"},
+                {"id": "item-2", "sequence_id": 2, "name": "Off T3 ask", "state": "s-todo",
+                 "description_html": "<p>Fix issue.</p><p>Said: off-t3: GitHub issue #5</p>"},
+                {"id": "item-3", "sequence_id": 3, "name": "Legacy item", "state": "s-todo",
+                 "description_html": "<p>Old task.</p><p>Said: yesterday in chat</p>"},
+            ],
+            "comments": {
+                "item-1": [{"id": "c-1", "created_at": "2030-01-01T10:05:00Z", "comment_html": "<p>Said: t3:thread-1/msg-3</p>"}],
+            },
+            "artifacts": {
+                "plan-good": {"title": "Plan", "kind": "markdown", "content": "# Plan\nKeep the one-command off switch and log cost.\n"},
+                "plan-bad": {"title": "Plan", "kind": "html", "content": "<h1>Plan</h1><p>Log cost only.</p>"},
+            },
+        }
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+        self.addCleanup(self.server.shutdown)
+        self.addCleanup(self.server.server_close)
+
+        self.tmp = tempfile.TemporaryDirectory(prefix="words-check-test-")
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.t3_home = make_t3_db(self.root / "t3", [
+            ("msg-1", "thread-1", "assistant", "2030-01-01T09:59:00.000Z", {"text": "Should one command disable it?"}),
+            ("msg-2", "thread-1", "user", "2030-01-01T10:00:00.000Z", {"createdBy": "user", "text": "Yes keep the one-command off switch."}),
+            ("msg-3", "thread-1", "user", "2030-01-01T10:02:00.000Z", {"createdBy": "user", "text": "Also log cost per run."}),
+        ])
+        self.seat_file = self.root / "seat-models.json"
+        shutil.copy(SEAT_FIXTURE, self.seat_file)
+        self.log = self.root / "state/agent-ops/words-check.jsonl"
+        self.runner_calls = self.root / "runner-calls.jsonl"
+        self.runner = self.root / "fake-runner.py"
+        self.runner.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "prompt = sys.stdin.read()\n"
+            "with open(os.environ['RUNNER_CALLS'], 'a', encoding='utf-8') as f:\n"
+            "    f.write(json.dumps({'model': os.environ.get('WORDS_CHECK_MODEL'), 'effort': os.environ.get('WORDS_CHECK_EFFORT'), 'prompt': prompt}) + '\\n')\n"
+            "if os.environ.get('RUNNER_FAIL'):\n"
+            "    sys.stderr.write('runner exploded\\n')\n"
+            "    sys.exit(1)\n"
+            "text_part = prompt.split('<text>', 1)[1].split('</text>', 1)[0]\n"
+            "has_switch = 'off switch' in text_part.lower()\n"
+            "verdict = {'loss': False, 'words': '', 'how': ''} if has_switch else {'loss': True, 'words': 'keep the one-command off switch', 'how': 'Drops the one-command off switch.'}\n"
+            "print(json.dumps({'result': json.dumps(verdict), 'total_cost_usd': 0.0812}))\n",
+            encoding="utf-8",
+        )
+        self.runner.chmod(0o755)
+        self.base_url = f"http://127.0.0.1:{self.server.server_address[1]}"
+
+    def env(self, **extra):
+        env = {
+            **os.environ,
+            "XDG_STATE_HOME": str(self.root / "state"),
+            "T3CODE_HOME": str(self.t3_home),
+            "PLANE_BASE_URL": self.base_url,
+            "PLANE_API_KEY": KEY,
+            "PLANE_ITEM_BIN": str(PLANE_ITEM),
+            "SEAT_MODELS_BIN": str(SEAT_MODELS),
+            "SEAT_MODELS_PATH": str(self.seat_file),
+            "SEATS_POLICY_PATH": str(SEAT_POLICY),
+            "SHARTIFACT_API_URL": f"{self.base_url}/api/artifacts",
+            "WORDS_CHECK_RUNNER": f"{sys.executable} {self.runner}",
+            "WORDS_CHECK_LOG": str(self.log),
+            "RUNNER_CALLS": str(self.runner_calls),
+        }
+        env.update(extra)
+        return env
+
+    def run_check(self, *args, stdin_text=None, **extra_env):
+        return subprocess.run(
+            [sys.executable, "-IB", str(SCRIPT), *args],
+            input=stdin_text, capture_output=True, text=True, timeout=60, env=self.env(**extra_env),
+        )
+
+    def log_rows(self):
+        return [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()]
+
+    def calls(self):
+        if not self.runner_calls.exists():
+            return []
+        return [json.loads(line) for line in self.runner_calls.read_text(encoding="utf-8").splitlines()]
+
+    def test_clean_request_passes_uses_seat_model_setting_and_logs_cost_without_owner_text(self):
+        r = self.run_check("--item", "WORK-1", "--caller", "test-clean", "--text-stdin", stdin_text="Keep the one-command off switch and log cost.")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = json.loads(r.stdout)
+        self.assertEqual((out["status"], out["missing"], out["cost_usd"], out["model"], out["effort"]), ("clean", "", 0.0812, "claude-opus-5-6", "low"))
+        call, = self.calls()
+        self.assertEqual((call["model"], call["effort"]), ("claude-opus-5-6", "low"))
+        self.assertIn("Should one command disable it?", call["prompt"])
+        self.assertIn("Yes keep the one-command off switch.", call["prompt"])
+        self.assertIn("Also log cost per run.", call["prompt"])
+        row, = self.log_rows()
+        self.assertEqual((row["outcome"], row["loss"], row["pointers"], row["cost_usd"], row["model"], row["effort"]), ("clean", False, 2, 0.0812, "claude-opus-5-6", "low"))
+        self.assertNotIn("one-command off switch", self.log.read_text(encoding="utf-8"))
+
+    def test_loss_refuses_author_first_blocks_blind_override_allows_repair_or_override_after_refusal(self):
+        bad_text = "1. Log cost per run."
+        # Blind --send-with-missing twice must still refuse without calling the reader or unlocking override.
+        for _ in range(2):
+            blind = self.run_check("--item", "WORK-1", "--caller", "test-blind", "--send-with-missing", "--text-stdin", stdin_text=bad_text)
+            self.assertEqual(blind.returncode, 1, blind.stdout + blind.stderr)
+            self.assertIn("without --send-with-missing", blind.stderr)
+        self.assertEqual(self.calls(), [], "blind override does not invoke reader")
+        self.assertEqual([r["outcome"] for r in self.log_rows()], ["refused-unseen", "refused-unseen"])
+
+        # First real check sees the loss and refuses so author can repair.
+        first = self.run_check("--item", "WORK-1", "--caller", "test-first", "--text-stdin", stdin_text=bad_text)
+        self.assertEqual(first.returncode, 1, first.stdout + first.stderr)
+        self.assertIn("Owner words: keep the one-command off switch", first.stderr)
+        self.assertIn("Missing: Drops the one-command off switch.", first.stderr)
+        self.assertEqual(self.log_rows()[-1]["outcome"], "refused")
+        self.assertNotIn("one-command off switch", self.log.read_text(encoding="utf-8"))
+
+        # Author repairs and re-runs without flag -> clean.
+        repaired = self.run_check("--item", "WORK-1", "--caller", "test-repaired", "--text-stdin", stdin_text="1. Keep the one-command off switch and log cost.")
+        self.assertEqual(repaired.returncode, 0, repaired.stderr)
+        self.assertEqual(json.loads(repaired.stdout)["status"], "clean")
+
+        # Or author proceeds on the un-repaired text with --send-with-missing -> re-runs reader and returns one short Missing line.
+        override = self.run_check("--item", "WORK-1", "--caller", "test-override", "--send-with-missing", "--text-stdin", stdin_text=bad_text)
+        self.assertEqual(override.returncode, 0, override.stderr)
+        out = json.loads(override.stdout)
+        self.assertEqual((out["status"], out["missing"]), ("sent_with_missing", "Drops the one-command off switch."))
+        self.assertEqual(self.log_rows()[-1]["outcome"], "sent_with_missing")
+        self.assertEqual(len(self.calls()), 3)
+
+    def test_shartifact_url_checks_markdown_and_html_pages(self):
+        good = self.run_check("--item", "WORK-1", "--caller", "test-shart", "--shartifact-url", f"{self.base_url}/view/plan-good")
+        self.assertEqual((good.returncode, json.loads(good.stdout)["status"]), (0, "clean"), good.stderr)
+        bad = self.run_check("--item", "WORK-1", "--caller", "test-shart", "--shartifact-url", f"{self.base_url}/view/plan-bad")
+        self.assertEqual(bad.returncode, 1)
+        self.assertIn("Drops the one-command off switch.", bad.stderr)
+
+    def test_off_t3_item_skips_reader_and_legacy_item_fails_closed_with_attach_command(self):
+        off = self.run_check("--item", "WORK-2", "--caller", "test-off", "--text-stdin", stdin_text="Fix issue.")
+        self.assertEqual((off.returncode, json.loads(off.stdout)), (0, {"status": "off_t3", "missing": ""}), off.stderr)
+        self.assertEqual(self.calls(), [])
+        legacy = self.run_check("--item", "WORK-3", "--caller", "test-legacy", "--text-stdin", stdin_text="Old task.")
+        self.assertEqual(legacy.returncode, 2)
+        self.assertIn('plane-item comment WORK-3 --text "Said: t3:<thread_id>/<message_id>"', legacy.stderr)
+
+    def test_missing_words_reader_setting_and_runner_error_fail_closed(self):
+        no_reader = json.loads(self.seat_file.read_text(encoding="utf-8"))
+        del no_reader["words_reader"]
+        alt = self.root / "no-reader.json"
+        alt.write_text(json.dumps(no_reader, indent=2), encoding="utf-8")
+        r = self.run_check("--item", "WORK-1", "--caller", "test-no-setting", "--text-stdin", stdin_text="Keep off switch.", SEAT_MODELS_PATH=str(alt))
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("seat-models set words_reader", r.stderr)
+
+        boom = self.run_check("--item", "WORK-1", "--caller", "test-boom", "--text-stdin", stdin_text="Keep off switch.", RUNNER_FAIL="1")
+        self.assertEqual(boom.returncode, 2)
+        self.assertEqual(self.log_rows()[-1]["outcome"], "error")
+        self.assertIn("runner exploded", self.log_rows()[-1]["error"])
+
+    def test_log_replays_actions_faults_and_usage_without_owner_text(self):
+        self.run_check("--item", "WORK-1", "--caller", "replay-1", "--text-stdin", stdin_text="Keep the one-command off switch.")
+        self.run_check("--item", "WORK-1", "--caller", "replay-2", "--text-stdin", stdin_text="Keep the one-command off switch.", RUNNER_FAIL="1")
+        rows = self.log_rows()
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(sum(1 for r in rows if r["outcome"] == "error"), 1)
+        self.assertEqual(sum(r["cost_usd"] or 0.0 for r in rows), 0.0812)
+        self.assertTrue(all(isinstance(r["seconds"], (int, float)) and r["ts"].endswith("Z") for r in rows))
+        self.assertNotIn("one-command off switch", self.log.read_text(encoding="utf-8"))
+
+
+if __name__ == "__main__":
+    unittest.main()

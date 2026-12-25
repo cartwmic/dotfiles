@@ -11,6 +11,7 @@ import support  # noqa: E402
 import formats  # noqa: E402
 
 sys.path.insert(0, str(support.SCRIPTS))
+import authors  # noqa: E402
 import readers  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
@@ -154,6 +155,36 @@ class AuthorsTest(unittest.TestCase):
             with self.subTest(kind):
                 self.assertRegex(section, rf"(?m)^- \*\*{kind}\*\*")
         self.assertIn("orchestration_v2_projection_messages", section)
+
+    def test_read_t3_messages_fetches_exact_owner_messages_and_preceding_context_and_fails_closed(self):
+        home = new_dir()
+        rows = [
+            ("ctx-1", "t1", "assistant", "2030-01-01T09:59:00.000Z", {"text": "Shall we keep the switch?"}),
+            ("m-owner", "t1", "user", "2030-01-01T10:00:00.000Z", {"createdBy": "user", "text": "Yes keep it."}),
+            ("m-unnamed", "t1", "user", "2030-01-01T10:01:00.000Z", {"text": "Also log cost."}),
+            ("m-agent", "t1", "user", "2030-01-01T10:02:00.000Z", {"createdBy": "agent", "text": "Agent report"}),
+            ("m-other", "t2", "user", "2030-01-01T10:03:00.000Z", {"createdBy": "user", "text": "Other thread"}),
+        ]
+        for mid, tid, role, ts, payload in rows:
+            t3_store.add(home, "orchestration_v2_projection_messages", message_id=mid, thread_id=tid, role=role, created_at=ts, payload_json=json.dumps(payload))
+
+        found, _ = authors.read_t3_messages([("t1", "m-owner"), ("t1", "m-unnamed")], home=home, limit=10)
+        self.assertEqual([(m["message_id"], m["who"], m["text"]) for m in found], [("m-owner", "owner", "Yes keep it."), ("m-unnamed", "cannot_tell", "Also log cost.")])
+        self.assertEqual((found[0]["context"]["role"], found[0]["context"]["text"]), ("assistant", "Shall we keep the switch?"))
+        self.assertEqual((found[1]["context"]["who"], found[1]["context"]["text"]), ("owner", "Yes keep it."))
+
+        for bad_ptrs, expected in (
+            ([], "no T3 message pointers"),
+            ([("t1", "missing")], "holds no message t1/missing"),
+            ([("t1", "m-other")], "belongs to thread t2, not t1"),
+            ([("t1", "ctx-1")], "has role 'assistant'"),
+            ([("t1", "m-agent")], "written by an agent"),
+        ):
+            with self.subTest(bad_ptrs=bad_ptrs):
+                with self.assertRaisesRegex(authors.Unavailable, expected):
+                    authors.read_t3_messages(bad_ptrs, home=home, limit=10)
+        with self.assertRaisesRegex(authors.Unavailable, "no T3 store"):
+            authors.read_t3_messages([("t1", "m-owner")], home=new_dir(), limit=10)
 
 
 if __name__ == "__main__":

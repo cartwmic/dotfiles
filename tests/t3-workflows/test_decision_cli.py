@@ -24,7 +24,16 @@ SUPPORT = REPO / "tests/support"
 if str(SUPPORT) not in sys.path:
     sys.path.insert(0, str(SUPPORT))
 import inproc  # noqa: E402
-import plan_record_fixture as fx  # noqa: E402
+import t3_store  # noqa: E402
+import urllib.parse
+
+PLANE_ITEM = REPO / "dot_local/bin/executable_plane-item"
+SEAT_MODELS = REPO / "dot_local/bin/executable_seat-models"
+SEAT_FIXTURE = REPO / "tests/seat-models/fixtures/seat-models.json"
+SEAT_POLICY = REPO / "dot_local/share/agent-harness/seats/seats.json"
+PLANE_KEY = "plane_api_NOT_A_REAL_KEY"
+PLANE_PROJ = "11111111-2222-3333-4444-555555555555"
+PLANE_BASE = "/api/v1/workspaces/personal/projects/"
 
 ANSWER = REPO / "dot_local/bin/executable_decision-answer"
 OPEN = REPO / "dot_local/bin/executable_decision-open"
@@ -443,40 +452,57 @@ def decision_open():
     return module
 
 
-def needs_plan_record():
-    return decision_open().needs_plan_record
-
-
-class PlanRecordOnTheCard(Base):
-    """A card that asks the owner to approve a plan comes with a plan record behind a shartifacts link. The real plan-record and shartifact-publish run against a scratch T3 store and local HTTP server."""
-    PLAN = {**PAYLOAD, "decision": "Approve the plan?", "recommendation": "approve", "choices": ["approve", "reject"],
-            "links": [{"label": "Plan", "url": "https://shartifacts.example.test/a/abc"}]}
+class WordsCheckOnTheCard(Base):
+    """`decision-open` (for Plane items with shartifacts links) and `change intent --ask` run the fresh reader (`words_check.py`) against the board item's T3 owner messages."""
+    PLAN = {**PAYLOAD, "item": "SHOP-7", "decision": "Approve the plan?", "recommendation": "Yes: keeps it small.", "choices": ["approve", "reject"]}
 
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
-        cls.published = []
-        cls.fail_publish = False
+        cls.state = {
+            "items": [
+                {"id": "item-7", "sequence_id": 7, "name": "Shop plan", "state": "s-todo",
+                 "description_html": "<p>Keep it small and add an off switch.</p><p>Said: t3:thread-1/msg-2</p>"},
+                {"id": "item-8", "sequence_id": 8, "name": "External ask", "state": "s-todo",
+                 "description_html": "<p>External request.</p><p>Said: off-t3: GitHub issue #4</p>"},
+            ],
+            "comments": {},
+            "artifacts": {
+                "plan-ok": {"title": "Plan", "kind": "markdown", "content": "# Plan\nKeep it small and add an off switch.\n"},
+                "plan-gap": {"title": "Plan", "kind": "markdown", "content": "# Plan\nKeep it small.\n"},
+            },
+        }
 
         class Handler(http.server.BaseHTTPRequestHandler):
-            def do_POST(self):
-                length = int(self.headers.get("Content-Length", "0"))
-                body = json.loads(self.rfile.read(length).decode("utf-8"))
-                if cls.fail_publish:
-                    self.send_response(500)
-                    self.end_headers()
-                    return
-                art_id = f"art-{len(cls.published) + 1}"
-                cls.published.append({"id": art_id, **body})
-                reply = json.dumps({"id": art_id}).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(reply)))
-                self.end_headers()
-                self.wfile.write(reply)
-
             def log_message(self, *args):
                 pass
+
+            def reply(self, code, body):
+                raw = json.dumps(body).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self):
+                parsed = urllib.parse.urlparse(self.path)
+                if parsed.path.startswith("/api/artifacts/"):
+                    art_id = parsed.path[len("/api/artifacts/"):].strip("/")
+                    art = cls.state["artifacts"].get(art_id)
+                    return self.reply(200, {"id": art_id, "revisions": [art]}) if art else self.reply(404, {"error": "not found"})
+                if self.headers.get("X-API-Key") != PLANE_KEY:
+                    return self.reply(403, {"detail": "bad key"})
+                if parsed.path == PLANE_BASE:
+                    return self.reply(200, {"results": [{"id": PLANE_PROJ, "identifier": "SHOP", "name": "Shop"}]})
+                if parsed.path == PLANE_BASE + PLANE_PROJ + "/states/":
+                    return self.reply(200, {"results": [{"id": "s-todo", "name": "Todo", "group": "unstarted"}]})
+                if parsed.path == PLANE_BASE + PLANE_PROJ + "/issues/":
+                    return self.reply(200, {"results": cls.state["items"], "next_page_results": False})
+                if parsed.path.startswith(PLANE_BASE + PLANE_PROJ + "/issues/") and parsed.path.endswith("/comments/"):
+                    item_id = parsed.path[len(PLANE_BASE + PLANE_PROJ + "/issues/"):].split("/")[0]
+                    return self.reply(200, {"results": cls.state["comments"].get(item_id, []), "next_page_results": False})
+                return self.reply(404, {"error": "no route"})
 
         cls.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         cls.port = cls.server.server_address[1]
@@ -491,140 +517,81 @@ class PlanRecordOnTheCard(Base):
 
     def setUp(self):
         super().setUp()
-        self.__class__.published.clear()
-        self.__class__.fail_publish = False
         self.api_base = f"http://127.0.0.1:{self.__class__.port}"
-        self.env["T3CODE_HOME"] = str(fx.store(self.tmp / "t3-home"))
-        self.env["SHARTIFACT_API_URL"] = f"{self.api_base}/api/artifacts"
-        self.env["SHARTIFACT_PUBLISH_LOG"] = str(self.tmp / "state/agent-harness/shartifact-publish.jsonl")
-        self.env.pop("PLAN_RECORD_BIN", None)
-        self.env.pop("SHARTIFACT_PUBLISH_BIN", None)
+        t3_home = self.tmp / "t3-home"
+        t3_store.add(t3_home, "orchestration_v2_projection_messages", message_id="msg-2", thread_id="thread-1", role="user",
+                     created_at="2030-01-01T10:00:00.000Z", payload_json=json.dumps({"createdBy": "user", "text": "Keep it small and add an off switch."}))
+        seat_file = self.tmp / "seat-models.json"
+        shutil.copy(SEAT_FIXTURE, seat_file)
+        runner = self.tmp / "fake-reader.py"
+        runner.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "prompt = sys.stdin.read()\n"
+            "text_part = prompt.split('<text>', 1)[1].split('</text>', 1)[0]\n"
+            "ok = 'off switch' in text_part.lower()\n"
+            "verdict = {'loss': False, 'words': '', 'how': ''} if ok else {'loss': True, 'words': 'add an off switch', 'how': 'Drops the off switch.'}\n"
+            "print(json.dumps({'result': json.dumps(verdict), 'total_cost_usd': 0.08}))\n",
+            encoding="utf-8",
+        )
+        runner.chmod(0o755)
+        self.env.update({
+            "T3CODE_HOME": str(t3_home),
+            "PLANE_BASE_URL": self.api_base,
+            "PLANE_API_KEY": PLANE_KEY,
+            "PLANE_ITEM_BIN": str(PLANE_ITEM),
+            "SEAT_MODELS_BIN": str(SEAT_MODELS),
+            "SEAT_MODELS_PATH": str(seat_file),
+            "SEATS_POLICY_PATH": str(SEAT_POLICY),
+            "SHARTIFACT_API_URL": f"{self.api_base}/api/artifacts",
+            "WORDS_CHECK_RUNNER": f"{sys.executable} {runner}",
+        })
 
-    def open(self, card, real=False, **fields):
+    def open(self, card, args=(), real=False, **fields):
         opened = self.replies(json.dumps({"id": "run-1", "status": "waiting", "endedAt": None}))
-        return self.run_cmd(OPEN, stdin=json.dumps({**card, **fields}), env=opened, real=real)
+        return self.run_cmd(OPEN, list(args), stdin=json.dumps({**card, **fields}), env=opened, real=real)
 
     def sent(self):
         call, = (call for call in self.t3_calls() if call["argv"][1] != "questions")
         return json.loads(call["argv"][call["argv"].index("--input") + 1])
 
-    def refused(self, card, *said, **fields):
-        """No card opens, and whatever the reason the message says both ways to pass."""
-        said += ('"planRecord": "<path of the record>"', '"planRecord": "not a plan: <why>"')
-        r = self.open(card, **fields)
-        self.assertEqual((r.returncode, self.t3_calls()), (64, []), r.stderr)
-        for text in said:
-            self.assertIn(text, r.stderr)
-        self.assertEqual((self.last()["outcome"], self.last()["exit"]), ("refused-plan-record", 64))
-
     def checks(self):
-        path = Path(self.env["XDG_STATE_HOME"]) / "agent-ops/plan-record.jsonl"
+        path = Path(self.env["XDG_STATE_HOME"]) / "agent-ops/words-check.jsonl"
         return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
 
-    def test_a_record_that_passes_opens_the_card_with_short_advice_and_a_link(self):
-        r = self.open(self.PLAN, real=True, planRecord=str(fx.record(self.tmp / "plan")))
+    def test_shartifact_card_clean_opens_with_nothing_added(self):
+        card = {**self.PLAN, "links": [{"label": "Plan", "url": f"{self.api_base}/view/plan-ok"}]}
+        r = self.open(card, real=True)
         self.assertEqual(r.returncode, 0, r.stderr)
-        url = f"{self.api_base}/view/art-1"
-        self.assertEqual(self.sent(), {**self.PLAN, "links": [*self.PLAN["links"], {"label": "Plan record", "url": url}]},
-                         "planRecord is not passed on and recommendation stays short")
-        self.assertNotIn("Plan record:", self.sent()["recommendation"])
-        self.assertEqual(len(self.published), 1)
-        self.assertEqual((self.published[0]["title"], self.published[0]["kind"]), ("[UNVOUCHED] Plan record: k1", "markdown"))
-        self.assertEqual(self.published[0]["content"], fx.SUMMARY.replace("\n- ", "\n\n- ", 1) + "\n")
-        self.assertEqual(self.last()["plan_record_url"], url)
-        check, = self.checks()
-        self.assertEqual((check["outcome"], check["caller"]), ("ok", "decision-open:" + self.last()["id"]), "one id ties the card's row to the check's")
+        sent = self.sent()
+        self.assertEqual(sent, card, "clean card carries nothing extra")
+        self.assertNotIn("missing", sent)
+        row, = self.checks()
+        self.assertEqual((row["outcome"], row["caller"]), ("clean", "decision-open:" + self.last()["id"]))
 
-    def test_a_failed_shartifact_publish_opens_no_card_and_logs_error(self):
-        self.__class__.fail_publish = True
-        r = self.open(self.PLAN, planRecord=str(fx.record(self.tmp / "plan")))
-        self.assertEqual((r.returncode, self.t3_calls()), (1, []), r.stderr)
-        self.assertIn("could not publish the plan record to shartifacts", r.stderr)
-        self.assertEqual((self.last()["outcome"], self.last()["exit"]), ("cli-error", 1))
-        self.assertIn("shartifact-publish failed", self.last()["error"])
+    def test_shartifact_card_with_loss_refuses_first_then_allows_send_with_missing(self):
+        card = {**self.PLAN, "links": [{"label": "Plan", "url": f"{self.api_base}/view/plan-gap"}]}
+        # First try refuses and prints what is missing; no card opens.
+        r1 = self.open(card)
+        self.assertEqual((r1.returncode, self.t3_calls()), (64, []), r1.stderr)
+        self.assertIn("Drops the off switch.", r1.stderr)
+        self.assertEqual(self.last()["outcome"], "refused-missing-words")
+        # Re-run with --send-with-missing opens the card with one short Missing line, recommendation untouched.
+        r2 = self.open(card, args=["--send-with-missing"])
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        sent = self.sent()
+        self.assertEqual(sent["recommendation"], self.PLAN["recommendation"])
+        self.assertEqual(sent["missing"], "Drops the off switch.")
 
-    def test_a_record_that_fails_opens_no_card_and_names_the_fault(self):
-        cases = {"no answer for owner message %s" % fx.MOVE: {"messages": {fx.COLOUR: "out: Colours on the dashboard", fx.THANKS: "no ask: x"}},
-                 "deletes must be a list": {"deletes": None}, "leaves_out must be a list": {"leaves_out": None}, "does not show this deletes item: Another": {"deletes": ["Another"]}}
-        for n, (fault, change) in enumerate(cases.items()):
-            with self.subTest(fault=fault):
-                self.refused(self.PLAN, fault, planRecord=str(fx.record(self.tmp / f"plan-{n}", **change)))
-        self.refused(self.PLAN, "the record cannot be read", planRecord=str(self.tmp / "gone.json"))
-        self.assertEqual(self.last()["plan_record"], str(self.tmp / "gone.json"))
-        self.refused(self.PLAN, "the record cannot be read", planRecord="--caller")
-        self.env["T3CODE_HOME"] = str(self.tmp / "nowhere")
-        self.refused(self.PLAN, "no T3 store", planRecord=str(fx.record(self.tmp / "plan")))
-        self.env["PLAN_RECORD_BIN"] = str(self.tmp / "missing")
-        self.refused(self.PLAN, "does not pass", planRecord=str(fx.record(self.tmp / "plan")))
-
-    def test_the_log_tells_a_missing_or_broken_checker_from_a_record_that_fails(self):
-        record = str(fx.record(self.tmp / "plan", deletes=None))
-        self.refused(self.PLAN, "deletes must be a list", planRecord=record)
-        self.assertNotIn("error", self.last(), "the checker's own row holds the faults")
-        self.env["PLAN_RECORD_BIN"] = str(self.tmp / "missing")
-        self.refused(self.PLAN, "does not pass", planRecord=record)
-        self.assertIn("plan-record gave no result: [Errno 2]", self.last()["error"])
-        broken = self.tmp / "broken"
-        broken.write_text("#!/usr/bin/env python3\nimport no_such_module\n", encoding="utf-8")
-        broken.chmod(0o755)
-        self.env["PLAN_RECORD_BIN"] = str(broken)
-        self.refused(self.PLAN, "no_such_module", planRecord=record)
-        self.assertEqual(self.last()["error"], "plan-record broke (exit 1): ModuleNotFoundError")
-
-    def test_not_a_plan_opens_the_card_with_the_reason_on_it_and_in_the_log(self):
-        r = self.open(self.PLAN, planRecord="not a plan: a report on last week")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.sent(), {**self.PLAN, "recommendation": "approve. (Not a plan, so it has no plan record: a report on last week)"})
-        self.assertEqual(self.last()["plan_record"], "not a plan: a report on last week")
-        self.assertEqual(self.checks(), [])
-
-    def test_without_the_field_or_a_reason_no_card_opens_and_the_message_says_what_to_add(self):
-        self.refused(self.PLAN)
-        self.assertEqual(self.last()["plan_record"], "missing")
-        for value in ("", "  ", "not a plan", "not a plan: ", 7):
-            with self.subTest(value=value):
-                self.refused(self.PLAN, planRecord=value)
-
-    def test_which_cards_must_say_what_they_are_about(self):
-        """The rule on its own, one trigger at a time: no other field of these cards could ask for a record."""
-        needs = needs_plan_record()
-        page = {"url": "https://shartifacts.example.test/a/abc"}
-        for card in (*({"decision": "Should we %s the migration plan?" % words} for words in ("proceed with", "start", "begin", "build", "carry out", "run with", "move ahead with", "implement")),
-                     {"decision": "Can we green-light the design?"}, {"decision": "Can we greenlight the design?"},
-                     {"decision": "Is the plan good?", "choices": ["yes", "no"]}, {"decision": "New inbox design: ready?", "choices": [{"value": "a", "label": "Approve"}, "revise"]},
-                     {"decision": "The migration plan is ready.", "choices": ["start_now", "wait"]},
-                     {"decision": "Is the proposal good enough to approve?"}, {"decision": "Here is the roadmap. Sign off?"}, {"decision": "Blueprints: which one do we go with?"},
-                     *({"recommendation": "%s the plan." % word} for word in ("Approve", "Sign off", "Accept", "Adopt", "Agree to", "Endorse", "Go ahead with", "Proceed with", "Confirm")),
-                     {"choices": ["approve_plan"]}, {"choices": ["later", {"value": "a", "description": "Approve the design"}]},
-                     {"choices": [{"id": "a", "label": "Approve"}], "links": [{**page, "label": "Plan and findings"}]}):
-            with self.subTest(needs=card):
-                self.assertTrue(needs(card))
-        for card in ({"decision": "Merge PR 12? It is step 3 of the plan.", "choices": ["merge", "hold"]}, {"decision": "Is the plan good?", "choices": ["later", "never"]}, {"decision": "The signed-off plan has a typo. Fix it now or later?"}, {"decision": "Which design is on the page?"},
-                     {}, {"decision": "Approve buying the disk?", "recommendation": "Approve.", "choices": ["approve"], "links": [{**page, "label": "Price comparison"}]},
-                     {"decision": "Approve the wording of the design-principles rule?"}, {"decision": "The run stopped at explore-and-plan. Resume?"}, {"decision": "Is it planned?"},
-                     {"recommendation": "Approve. The plan stays as it is."}, {"choices": ["merge"], "links": [{**page, "label": "Plan"}]}, {"choices": ["approve"], "links": [page, "x"]},
-                     {"choices": [{"label": "later"}, {"value": None}]}, {"decision": None, "choices": None, "links": None}):
-            with self.subTest(free=card):
-                self.assertFalse(needs(card))
-
-    def test_every_way_the_old_cards_asked_for_approval_of_a_plan_still_needs_a_record(self):
-        """56 of 212 old cards asked for approval of a plan or design. Each row stands for the old cards that used these words: how many, and made-up text."""
-        rows = ((28 + 4, "Approve the plan for the shop?"), (5, "Do you adopt this design? Your approval starts the work."), (2, "Approve the plan? Approval covers step 1."),
-                (2, "Sign off the plan? One sign-off covers both pages."), (1, "Approve the plan and adopt its rules?"), (1, "The design and the plan are ready. Approve, so the build can start after sign-off?"),
-                (1, "The design is ready. Approve it, and go ahead with the build?"), (1, "Approve the design?"), (1, "Sign off the plan and its design?"), (1, "Sign off, then build the design?"),
-                (1, "Sign off and build? The design had its last sign-off round."), (1, "The design and plan wait for approval. Approve?"), (1, "Approve and implement the blueprint? Approval covers the design."),
-                (1, "Plan and design: waive the last round, give approval and build?"), (1, "Give approval, waive the last round and build the plan? The waiver covers the design."), (1, "Accept the plan and design? To approve is a sign-off."))
-        elsewhere = ((2, {"decision": "Approve? Your approval covers all three.", "recommendation": "Approve the plan."}),
-                     (1, {"decision": "Approve?", "choices": ["approve"], "links": [{"label": "The plan", "url": "https://shartifacts.example.test/a/abc"}]}))
-        self.assertEqual(sum(count for count, _ in rows + elsewhere), 56)
-        for _, card in [(count, {"decision": question}) for count, question in rows] + list(elsewhere):
-            with self.subTest(card=card):
-                self.assertTrue(needs_plan_record()(card))
-
-    def test_the_choice_words_do_not_matter_when_the_question_asks_for_a_plan(self):
-        for choices in (["yes", "no"], [{"value": "start", "description": "Yes, start now"}, {"value": "revise"}], []):
-            with self.subTest(choices=choices):
-                self.refused({**PAYLOAD, "decision": "Start implementing this plan?", "recommendation": "Wait for the plan record.", "choices": choices, "links": []}, "planRecord")
+    def test_retired_plan_record_field_is_refused_and_non_shartifact_cards_skip_reader(self):
+        bad = self.open(self.PLAN, planRecord="record.json")
+        self.assertEqual((bad.returncode, self.t3_calls()), (64, []))
+        self.assertIn("planRecord is retired", bad.stderr)
+        plain = {**PAYLOAD, "item": "SHOP-7", "decision": "Buy the disk?", "recommendation": "Yes: needed for storage.", "choices": ["approve", "reject"],
+                 "links": [{"label": "PR", "url": "https://github.com/octo/shop/pull/1"}]}
+        ok = self.open(plain)
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertEqual(self.checks(), [], "non-shartifact cards skip the fresh reader")
 
     def test_a_checker_that_never_answers_opens_no_card(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -634,66 +601,34 @@ class PlanRecordOnTheCard(Base):
             code, out, err = decision_open().run_bin([str(slow)], "", 0.2)
         self.assertEqual((code, out, err), (None, "", "no answer after 0.2 seconds"))
 
-    def test_other_cards_open_as_before(self):
-        page = {"url": "https://shartifacts.example.test/a/abc"}
-        for n, change in enumerate(({"decision": "Buy the disk?", "choices": ["approve", "reject"], "links": [{**page, "label": "Price comparison"}]},
-                                    {"decision": "The report on last week is done. Is it good enough to close?", "choices": ["approve", "keep-open"], "links": [{**page, "label": "Report"}]},
-                                    {"decision": "Approve the wording of the design-principles rule?", "choices": ["approve", "revise"], "links": [{**page, "label": "Rule"}]},
-                                    {"decision": "Merge PR 12?", "choices": ["merge", "hold"], "links": [{**page, "label": "Plan"}]},
-                                    {"choices": ["later"], "links": [page, "x"]})):
-            with self.subTest(card=n):
-                card = {**PAYLOAD, "recommendation": "Open it.", **change}
-                r = self.open(card)
-                self.assertEqual(r.returncode, 0, r.stderr)
-                self.assertEqual(json.loads(self.t3_calls()[-1]["argv"][7]), card)
-                self.assertNotIn("plan_record", self.last())
-
-    def test_a_refused_duplicate_logs_the_recommendation_as_written_and_nothing_from_the_record(self):
+    def test_a_refused_duplicate_logs_the_recommendation_before_running_the_reader(self):
         gate = self.tmp / "gate"
         gate.write_text("#!/bin/sh\necho '{\"gate\":\"r1:gate\",\"rule\":\"item\"}'\n", encoding="utf-8")
         gate.chmod(0o755)
         self.env["OPEN_ITEMS_BIN"] = str(gate)
-        for given in (str(fx.record(self.tmp / "plan")), "not a plan: a report on last week"):
-            with self.subTest(given=given):
-                r = self.open(self.PLAN, planRecord=given)
-                self.assertEqual((r.returncode, self.t3_calls()), (3, []), r.stderr)
-                self.assertEqual(self.published, [], "a refused duplicate publishes no plan record")
-                rows = [json.loads(line) for line in (Path(self.env["XDG_STATE_HOME"]) / "agent-ops/workflows.jsonl").read_text(encoding="utf-8").splitlines()]
-                self.assertEqual((rows[-1]["outcome"], rows[-1]["text"]), ("gate-recommended", "approve"))
+        card = {**self.PLAN, "links": [{"label": "Plan", "url": f"{self.api_base}/view/plan-gap"}]}
+        r = self.open(card)
+        self.assertEqual((r.returncode, self.t3_calls(), self.checks()), (3, [], []), r.stderr)
 
-    def test_a_plan_card_that_was_already_open_is_listed_and_answered_without_a_record(self):
-        self.refused(self.PLAN)
-        waiting = {"runId": "run-1", "name": "decision", "request": {"title": "k1", "data": {**self.PLAN, "choices": [{"value": "approve"}, {"value": "reject"}]}}}
-        shown = self.run_cmd(ANSWER, ["list"], env=self.replies(json.dumps([waiting])))
-        self.assertEqual((shown.returncode, "Approve the plan?" in shown.stdout), (0, True), shown.stderr)
-        sent = self.run_cmd(ANSWER, ["send", "--run", "run-1", "--wait", "decision", "--id", "ans-run-1-1", "--choice", "approve"], env=self.replies("Delivered.\n"))
-        self.assertEqual(sent.returncode, 0, sent.stderr)
-        self.assertEqual((self.last()["outcome"], self.t3_calls()[-1]["argv"][:4]), ("ok", ["workflow", "signal", "--run", "run-1"]))
-        self.assertEqual(self.checks(), [])
-
-    def test_a_purchase_that_reads_like_a_plan_opens_once_it_says_so(self):
-        for decision in ("Approve buying the annual hosting plan?", "Buy the disk? It is in the server plan."):
-            with self.subTest(decision=decision):
-                self.calls.unlink(missing_ok=True)
-                card = {**self.PLAN, "decision": decision}
-                self.refused(card, '"not a plan: a purchase"')
-                r = self.open(card, planRecord="not a plan: a purchase")
-                self.assertEqual(r.returncode, 0, r.stderr)
-                self.assertEqual(self.sent()["recommendation"], "approve. (Not a plan, so it has no plan record: a purchase)")
-
-    def request(self, design="design: reviewed plan-1", cards=(), ask=True, **fields):
-        """Run `change intent --ask` (or without --ask) on a request in its own folder, while `cards` are open: (the finished command, the file, its text before)."""
+    def request(self, design="design: skipped A revert undoes it.", cards=(), ask=True, send_with_missing=False, **fields):
+        """Run `change intent --ask` (or without --ask) on a request in its own folder, while `cards` are open."""
         self.fake_t3(DISPATCH)
         path = self.tmp / "request" / "intent.json"
         path.parent.mkdir(exist_ok=True)
-        path.write_text(json.dumps({"repo": "octo/shop", "source": "message-1", "lines": ["1. Keep it small."], "exclusions": [], "plane": "Plane: SHOP-7", "design": design,
-                                    "exceptions": [], "examples": ["You open the shop page and it loads in one screen."], "recommendation": self.ADVICE, **fields}), encoding="utf-8")
+        path.write_text(json.dumps({
+            "repo": "octo/shop", "source": "message-1",
+            "lines": ["1. Keep it small and add an off switch."], "exclusions": [],
+            "plane": "Plane: SHOP-7", "design": design, "exceptions": [],
+            "examples": ["You flip the off switch and the loop stops."],
+            "recommendation": self.ADVICE, **fields,
+        }), encoding="utf-8")
         before = path.read_text(encoding="utf-8")
         env = {**self.env, "FAKE_START": json.dumps({"runId": "card-1"}), "FAKE_QUESTIONS": json.dumps(list(cards)), "PATH": f"{self.tmp}{os.pathsep}{os.environ['PATH']}"}
-        return subprocess.run(["node", str(CHANGE), "intent", str(path), *(["--ask"] if ask else [])], capture_output=True, text=True, env=env, timeout=120), path, before
+        extra = (["--ask"] if ask else []) + (["--send-with-missing"] if send_with_missing else [])
+        return subprocess.run(["node", str(CHANGE), "intent", str(path), *extra], capture_output=True, text=True, env=env, timeout=120), path, before
 
     ADVICE = "Yes: one revert undoes it"
-    OLD_ADVICE = "Check the numbered lines and exclusions against the original request."  # what every card said before a request had its own
+    OLD_ADVICE = "Check the numbered lines and exclusions against the original request."
 
     def starts(self):
         return [call["argv"] for call in self.t3_calls() if call["argv"][1] == "start"]
@@ -701,7 +636,7 @@ class PlanRecordOnTheCard(Base):
     def test_a_request_with_no_recommendation_opens_no_card_and_the_message_says_what_to_add(self):
         for given in (None, "", "  ", "Yes: it is small.\nOne revert undoes it.", 7):
             with self.subTest(given=given):
-                r, path, before = self.request("design: skipped A revert undoes it.", recommendation=given)
+                r, path, before = self.request(recommendation=given)
                 self.assertEqual((r.returncode, self.starts()), (1, []), r.stdout)
                 self.assertIn('"recommendation": "Yes: the page gets shorter and one revert undoes it."', r.stderr)
                 self.assertEqual(path.read_text(encoding="utf-8"), before)
@@ -711,96 +646,48 @@ class PlanRecordOnTheCard(Base):
             with self.subTest(length=length):
                 self.calls.unlink(missing_ok=True)
                 sentence = "Keep " + "x" * (length - 6) + "."
-                r, _, _ = self.request("design: skipped A revert undoes it.", lines=["1. " + sentence + " " + "More words. " * 30, "2. " + "y" * 300])
+                r, _, _ = self.request(lines=["1. " + sentence + " Keep the off switch.", "2. " + "y" * 300])
                 self.assertEqual((r.returncode, len(self.starts())), (code, started), r.stderr)
         self.assertIn("The first sentence of line 1 is 121 characters and the limit is 120.", r.stderr)
 
-    def test_a_card_that_is_already_open_stays_usable_with_what_it_was_opened_with(self):
-        """The same request text always gets the same card, so a card from before a request had its own recommendation is found again and nothing is refused."""
-        for line in ("1. Keep it small.", "1. Keep " + "x" * 200 + "."):
-            with self.subTest(line=line[:20]):
-                draft = {"design": "design: skipped A revert undoes it.", "lines": [line], "recommendation": None}
-                r, path, _ = self.request(ask=False, **draft)
-                self.assertEqual((r.returncode, self.t3_calls()), (0, []), r.stderr)
-                key = "land-intent-" + json.loads(path.read_text(encoding="utf-8"))["sha256"]
-                r, path, _ = self.request(cards=[{"runId": "card-7", "request": {"data": {"key": key, "recommendation": self.OLD_ADVICE}}}], **draft)
-                self.assertEqual((r.returncode, self.starts()), (0, []), r.stderr)
-                self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["card"], "card-7")
-                self.calls.unlink()
+    def test_a_card_that_is_already_open_stays_usable_without_rerunning_reader(self):
+        draft = {"lines": ["1. Keep it small."], "recommendation": None}
+        r, path, _ = self.request(ask=False, **draft)
+        self.assertEqual((r.returncode, self.t3_calls()), (0, []), r.stderr)
+        key = "land-intent-" + json.loads(path.read_text(encoding="utf-8"))["sha256"]
+        r, path, _ = self.request(cards=[{"runId": "card-7", "request": {"data": {"key": key, "recommendation": self.OLD_ADVICE}}}], **draft)
+        self.assertEqual((r.returncode, self.starts(), self.checks()), (0, [], []), r.stderr)
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["card"], "card-7")
 
-    def test_a_request_with_a_reviewed_design_links_its_plan_record_on_the_card(self):
-        record = fx.record(self.tmp / "plan")
-        expected_hash = hashlib.sha256(fx.SUMMARY.encode("utf-8")).hexdigest()
-        hashes = set()
-        for n, given in enumerate((str(record), "../plan/record.json"), 1):
-            with self.subTest(given=given):
-                self.calls.unlink(missing_ok=True)
-                r, path, _ = self.request(planRecord=given)
-                self.assertEqual(r.returncode, 0, r.stderr)
-                sent = self.sent()
-                self.assertEqual(sent["recommendation"], self.ADVICE, "recommendation stays short")
-                self.assertEqual(sent["links"], [{"label": "Plan record", "url": f"{self.api_base}/view/art-{n}"}])
-                self.assertEqual(sent["planRecordHash"], expected_hash)
-                self.assertNotIn("planRecord", sent["decision"], "the approved text is the request alone")
-                saved = json.loads(path.read_text(encoding="utf-8"))
-                self.assertEqual((saved["card"], saved["planRecord"]), ("card-1", given))
-                hashes.add(saved["sha256"])
-        self.assertEqual(len(hashes), 1, "the record is not part of the hash, so approved requests keep theirs")
-        self.assertEqual(len(self.published), 2)
-        self.assertEqual(self.published[0]["content"], fx.SUMMARY.replace("\n- ", "\n\n- ", 1) + "\n")
-        self.assertEqual([(c["outcome"], c["caller"].partition(":")[0]) for c in self.checks()], [("ok", "change-intent")] * 2)
-
-    def test_a_request_with_a_reviewed_design_fails_closed_when_shartifact_publish_fails(self):
-        self.__class__.fail_publish = True
-        r, path, before = self.request(planRecord=str(fx.record(self.tmp / "plan")))
-        self.assertEqual((r.returncode, self.starts()), (1, []), r.stdout)
-        self.assertIn("Could not publish the plan record to shartifacts", r.stderr)
-        self.assertEqual(path.read_text(encoding="utf-8"), before)
-
-    def test_a_request_with_a_reviewed_design_opens_no_card_without_a_record_that_passes(self):
-        silent = str(fx.record(self.tmp / "silent", messages={fx.COLOUR: "out: Something private", fx.THANKS: "no ask: x"}))
-        for given, said in (({}, "needs a plan record"), ({"planRecord": " "}, "needs a plan record"), ({"planRecord": "not a plan: a purchase"}, "the record cannot be read"),
-                            ({"planRecord": "gone.json"}, "the record cannot be read"), ({"planRecord": silent}, "no answer for owner message " + fx.MOVE)):
-            with self.subTest(given=given):
-                r, path, before = self.request(**given)
-                self.assertEqual((r.returncode, self.starts()), (1, []), r.stdout)
-                self.assertIn(said, r.stderr)
-                self.assertIn('Put "planRecord": "<path of the record>" in', r.stderr)
-                self.assertEqual(path.read_text(encoding="utf-8"), before)
-        self.assertIn("Something private", r.stderr)
-        self.assertNotIn("Something private", (Path(self.env["XDG_STATE_HOME"]) / "coordinator/actions.jsonl").read_text(encoding="utf-8"))
-
-    def test_a_corrected_record_is_refused_while_the_card_with_the_older_one_is_open(self):
-        """T3 gives the same card for the same request text, so without this the lead would think the owner sees the corrected record."""
-        first, second = (str(fx.record(self.tmp / where, messages={fx.MOVE: "in: " + where, fx.COLOUR: "out: Colours on the dashboard", fx.THANKS: "no ask: x"}))
-                         for where in ("first", "second"))
-        r, _, _ = self.request(planRecord=first)
+    def test_change_intent_ask_checks_against_board_item_refuses_loss_and_supports_repair_or_override(self):
+        # Clean request opens with nothing extra.
+        r, path, _ = self.request()
         self.assertEqual(r.returncode, 0, r.stderr)
-        other = {"runId": "card-0", "request": {"data": {"key": "land-intent-other", "recommendation": "x"}}}
-        cards = [listed_card("card-9"), other, {"runId": "card-1", "request": {"data": self.sent()}}]
+        sent = self.sent()
+        self.assertEqual(sent["recommendation"], self.ADVICE)
+        self.assertNotIn("missing", sent)
+
+        # Loss refuses on first run, opens no card, prints finding, keeps owner words out of actions.jsonl.
         self.calls.unlink()
-        r, path, before = self.request(planRecord=second, cards=cards)
-        self.assertEqual(r.returncode, 1, r.stdout)
-        self.assertIn("shows an older plan record", r.stderr)
-        self.assertIn("t3 workflow withdraw --run card-1 --wait decision", r.stderr)
-        self.assertEqual([call["argv"][1] for call in self.t3_calls()], ["questions"], "no card is asked for")
-        self.assertEqual(path.read_text(encoding="utf-8"), before)
-        self.assertEqual(len(self.published), 1, "refused re-check publishes nothing")
-        first_summary = fx.SUMMARY.replace("in: the first line", "in: first").replace("no ask: a thank you", "no ask: x")
-        legacy = {"runId": "card-1", "request": {"data": {"key": cards[2]["request"]["data"]["key"], "recommendation": self.OLD_ADVICE + " (" + first_summary + ")"}}}
-        for name, again, cards_open, started, extra_pub in (("the first record", {"planRecord": first}, cards, 0, 0),
-                                                            ("a legacy card with inline record", {"planRecord": first}, [legacy], 0, 0),
-                                                            ("another line", {"planRecord": second, "lines": ["1. Keep it small and quick."]}, cards, 1, 1)):
-            with self.subTest(name):
-                self.calls.unlink()
-                before_pub = len(self.published)
-                r, _, _ = self.request(cards=cards_open, **again)
-                self.assertEqual((r.returncode, len(self.starts()), len(self.published) - before_pub), (0, started, extra_pub), r.stderr)
+        loss_lines = ["1. Keep it small."]
+        r1, _, before = self.request(lines=loss_lines, examples=["You open the shop page."])
+        self.assertEqual((r1.returncode, self.starts()), (1, []), r1.stdout)
+        self.assertIn("Drops the off switch.", r1.stderr)
+        self.assertNotIn("add an off switch", (Path(self.env["XDG_STATE_HOME"]) / "coordinator/actions.jsonl").read_text(encoding="utf-8"))
 
-    def test_a_request_with_a_skipped_design_opens_as_before(self):
-        r, _, _ = self.request("design: skipped A revert undoes it.")
+        # Re-run with --send-with-missing after prior refusal opens card with one short Missing line.
+        self.calls.unlink()
+        r2, _, _ = self.request(lines=loss_lines, examples=["You open the shop page."], send_with_missing=True)
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        sent2 = self.sent()
+        self.assertEqual(sent2["recommendation"], self.ADVICE)
+        self.assertEqual(sent2["missing"], "Drops the off switch.")
+
+    def test_change_intent_ask_skips_reader_for_off_t3_board_item(self):
+        r, _, _ = self.request(plane="Plane: SHOP-8", lines=["1. External fix."], examples=["External fix works."])
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual((self.sent()["recommendation"], self.checks()), (self.ADVICE, []))
+        self.assertNotIn("missing", self.sent())
+        self.assertEqual(self.checks()[-1]["outcome"], "off_t3")
 
 
 class Logging(Base):

@@ -1005,5 +1005,25 @@ class GateMeasures(FleetCase):
                 self.assertIn("last 24 h: unknown", bad.stdout)
 
 
+class MissingLineOnCards(unittest.TestCase):
+    def test_missing_line_renders_on_screen_one_screen_two_and_detail_without_breaking_plain_rec(self):
+        with_missing = {**card_entry("r-1", "k1: Approve the plan? Recommendation: Yes: keeps it small. Missing: Drops the off switch.",
+                                     recommendation="Yes: keeps it small."), "missing": "Drops the off switch."}
+        clean = card_entry("r-2", "k2: Merge the change? Recommendation: Yes: tests pass.", recommendation="Yes: tests pass.")
+        view = view_of(entries=[with_missing, clean])
+        lines, needs, _ = fleet_view.render(view, fleet_view.fit(view))
+        text = "\n".join(lines)
+        self.assertIn("1. Approve the plan?\n→ Yes: keeps it small.\nMissing: Drops the off switch.", text)
+        self.assertIn("2. Merge the change?\n→ Yes: tests pass.", text)
+        self.assertEqual(text.count("Missing:"), 1, "clean card renders nothing extra")
+        detail_missing = "\n".join(fleet_view.need_lines(needs[0], THEN))
+        self.assertIn("Missing: Drops the off switch.", detail_missing)
+        self.assertNotIn("Missing:", "\n".join(fleet_view.need_lines(needs[1], THEN)))
+        shot = {"needs": needs, "shown": 0, "groups": []}
+        s2 = "\n".join(fleet_view.screen_two(shot, THEN))
+        self.assertIn("Missing: Drops the off switch.", s2)
+        self.assertEqual(s2.count("Missing:"), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
