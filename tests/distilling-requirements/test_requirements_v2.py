@@ -21,7 +21,7 @@ STATE = runlog_support.STATE  # runlog_support keeps these runs out of the real 
 SKILLS = Path(__file__).resolve().parents[2] / "dot_local/share/agent-harness/canonical/skills"
 SCRIPTS = SKILLS / "distilling-requirements/scripts"
 ENV = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid",
-           GIT_CONFIG_GLOBAL=os.devnull, **({"GIT_CONFIG_SYSTEM": os.environ["GIT_CONFIG_SYSTEM"]} if os.environ.get("GIT_CONFIG_SYSTEM") else {"GIT_CONFIG_NOSYSTEM": "1"}))
+           GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
 SHA = "a" * 40
 LINE = "Snapshot of demo at aaaaaaa on 2026-11-26. Not maintained: it records the code at that commit, not today's."
 COLS = "| id | lens | kind | durability | status | requirement | evidence | check | fit | enforced | note |\n|---|---|---|---|---|---|---|---|---|---|---|\n"

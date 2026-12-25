@@ -28,7 +28,7 @@ APPLY = Path(os.environ.get("DOTFILES_APPLY_SCRIPT") or BIN / "executable_dotfil
 SECRET = "cpa_not-a-real-key"
 FILES = {".local/bin/agent-host-sync", ".config/agent-harness/agent-host-follow"}
 GIT = {"GIT_AUTHOR_NAME": "agent-host-sync tests", "GIT_AUTHOR_EMAIL": "agent-host-sync-tests@localhost", "GIT_COMMITTER_NAME": "agent-host-sync tests",
-       "GIT_COMMITTER_EMAIL": "agent-host-sync-tests@localhost", **({"GIT_CONFIG_SYSTEM": os.environ["GIT_CONFIG_SYSTEM"]} if os.environ.get("GIT_CONFIG_SYSTEM") else {"GIT_CONFIG_NOSYSTEM": "1"})}
+       "GIT_COMMITTER_EMAIL": "agent-host-sync-tests@localhost", "GIT_CONFIG_NOSYSTEM": "1"}
 
 STUBS = {
     "ci-main-status": '#!/bin/sh\necho asked >> "$HOME/gate-asked"\n[ -e "$HOME/at-gate" ] && sh "$HOME/at-gate"\necho "dotfiles: GREEN  run 777 passed on x, which contains x; commit $(git -C "$WORLD/remote.git" rev-parse main)"\n',

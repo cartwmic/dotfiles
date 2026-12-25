@@ -1468,7 +1468,16 @@ cg=${KGATE_CGROUP:-/sys/fs/cgroup}
 up0=; { read up0 _ < /proc/uptime; } 2>/dev/null
 say "running $*"
 {{- if eq .profile "personal" }}
-[ -f "$ROOT/scripts/ci-offline/gitconfig" ] && { GIT_CONFIG_SYSTEM="$ROOT/scripts/ci-offline/gitconfig"; export GIT_CONFIG_SYSTEM; }
+if [ -x "$ROOT/scripts/ci-offline/git-bin/git" ]; then
+  case ":$PATH:" in
+    *":$ROOT/scripts/ci-offline:"*|*":$ROOT/scripts/ci-offline/git-bin:"*) ;;
+    *)
+      [ -n "${CI_OFFLINE_REAL_GIT:-}" ] || CI_OFFLINE_REAL_GIT=$(command -v git 2>/dev/null || true)
+      PATH="$ROOT/scripts/ci-offline/git-bin:$PATH"
+      export PATH CI_OFFLINE_REAL_GIT
+      ;;
+  esac
+fi
 {{- end }}
 ( cd "$CWD" && exec "$@" )
 code=$?
@@ -1911,9 +1920,12 @@ def pod_main(jobfile):
         extra, result = install_setup(os.path.dirname(os.path.abspath(jobfile)), job["root"], "%s/u%d/nm/%s" % (os.environ.get("KGATE_CACHE_ROOT") or CACHE_ROOT, job["uid"], job["install"]["repo"]), env.get("PATH", ""))   # KGATE_CACHE_ROOT: the tests only, as in POD_SH
         env.update(extra)
 {{- if eq .profile "personal" }}
-    gitconfig = os.path.join(job["root"], "scripts", "ci-offline", "gitconfig")
-    if os.path.isfile(gitconfig):
-        env["GIT_CONFIG_SYSTEM"] = gitconfig
+    git_bin = os.path.join(job["root"], "scripts", "ci-offline", "git-bin")
+    if os.path.isfile(os.path.join(git_bin, "git")) and os.access(os.path.join(git_bin, "git"), os.X_OK):
+        parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
+        if not any(p.rstrip("/").endswith(("scripts/ci-offline", "scripts/ci-offline/git-bin")) for p in parts):
+            env.setdefault("CI_OFFLINE_REAL_GIT", shutil.which("git", path=env.get("PATH", "")) or "")
+            env["PATH"] = git_bin + (os.pathsep + env["PATH"] if env.get("PATH") else "")
 {{- end }}
     meter = PeakMeter()
     meter.start()
@@ -4103,9 +4115,11 @@ def run_child(cmd, over, show):
     adopt_orphans(True)
     before = processes_below_me()
     env = dict(os.environ)
-    gitconfig = os.path.join(nearest(os.getcwd(), "/", ".git") or os.getcwd(), "scripts", "ci-offline", "gitconfig")
-    if os.path.isfile(gitconfig):
-        env["GIT_CONFIG_SYSTEM"] = gitconfig
+    git_bin = os.path.join(nearest(os.getcwd(), "/", ".git") or os.getcwd(), "scripts", "ci-offline", "git-bin")
+    parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
+    if os.path.isfile(os.path.join(git_bin, "git")) and os.access(os.path.join(git_bin, "git"), os.X_OK) and not any(p.rstrip("/").endswith(("scripts/ci-offline", "scripts/ci-offline/git-bin")) for p in parts):
+        env.setdefault("CI_OFFLINE_REAL_GIT", shutil.which("git", path=env.get("PATH", "")) or "")
+        env["PATH"] = git_bin + (os.pathsep + env["PATH"] if env.get("PATH") else "")
     child = subprocess.Popen(["nice", "-n", "19", *cmd], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
     try:
         pipes = [child.stdout.fileno()]

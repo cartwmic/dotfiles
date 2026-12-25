@@ -95,8 +95,7 @@ class GiteaGate(unittest.TestCase):
         self.records = []
         home = t / "home"
         home.mkdir()
-        self.env = {**os.environ, "HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config"), "GIT_CONFIG_GLOBAL": "/dev/null",
-                    **({"GIT_CONFIG_SYSTEM": os.environ["GIT_CONFIG_SYSTEM"]} if os.environ.get("GIT_CONFIG_SYSTEM") else {"GIT_CONFIG_NOSYSTEM": "1"}),
+        self.env = {**os.environ, "HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config"), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
                     "CI_MAIN_STATUS_GITEA_API": f"http://127.0.0.1:{self.server.server_port}/api/v1",
                     "CI_MAIN_STATUS_GITEA_GIT": "file://" + str(self.src),
                     "CI_MAIN_STATUS_GITEA_TOKEN": TOKEN, "CI_MAIN_STATUS_KGATE_LOG": str(self.kgate_log),

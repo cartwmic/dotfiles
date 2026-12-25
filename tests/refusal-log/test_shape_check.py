@@ -133,7 +133,7 @@ class Check(unittest.TestCase):
 QMD2 = "#!/bin/sh\n[ -f x ] || exit 2\n[ -f y ] || exit 4\n"
 QMD3 = QMD2 + "[ -f z ] || exit 3\n"
 GIT_ENV = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid",
-           "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": os.environ.get("GIT_CONFIG_SYSTEM", "/dev/null")}
+           "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null"}
 
 
 class Ratchet(unittest.TestCase):

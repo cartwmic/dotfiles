@@ -53,8 +53,7 @@ class ChangeCloseout(unittest.TestCase):
     def place(self, home):
         self.dir, self.bin, self.repo, self.state = home, home / ".local/bin", home / "repo", home / "state"
         self.env = {"PATH": f"{home}/kit-bin:{self.bin}:{os.environ['PATH']}", "HOME": str(home), "XDG_STATE_HOME": str(self.state),
-                    "GIT_CONFIG_GLOBAL": "/dev/null", **({"GIT_CONFIG_SYSTEM": os.environ["GIT_CONFIG_SYSTEM"]} if os.environ.get("GIT_CONFIG_SYSTEM") else {}),
-                    "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
+                    "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
                     "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"}
 
     def git(self, *args):

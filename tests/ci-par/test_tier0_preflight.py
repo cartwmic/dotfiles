@@ -22,7 +22,7 @@ class Preflight(unittest.TestCase):
         self.repo.mkdir()
         self.log = self.state / "logs/runs.jsonl"
         self.env = dict(os.environ, XDG_STATE_HOME=str(self.state), TIER0_PREFLIGHT_LOG=str(self.log),
-                        GIT_CONFIG_GLOBAL=os.devnull, **({"GIT_CONFIG_SYSTEM": os.environ["GIT_CONFIG_SYSTEM"]} if os.environ.get("GIT_CONFIG_SYSTEM") else {"GIT_CONFIG_NOSYSTEM": "1"}))
+                        GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
         self.env.pop("TIER0_PREFLIGHT_SKIP", None)
         self.git("init", "-q", "-b", "main")
         (self.repo / "README").write_text("clean\n")
