@@ -583,6 +583,7 @@ def read_talk(db_path, thread_id, now, *, connect=connect_ro):
     con = connect(db_path)
     try:
         said, owners, answered, moment = [], [], False, 0
+        since_tail_at = None
         for message_id, role, created_at, raw in con.execute(
             """
             SELECT message_id, role, created_at, payload_json
@@ -600,19 +601,32 @@ def read_talk(db_path, thread_id, now, *, connect=connect_ro):
                 continue
             text = QUOTE.sub(lambda m: "“%s”" % unquote_plus(m.group(1)), str(payload.get("text") or "")).strip()
             message = {"at": at, "owner": owner, "text": text}
+            if since_tail_at is not None:
+                if owner and since_tail_at - at <= SAME_MOMENT:
+                    since_tail_at = at
+                    owners[-1] = message
+                    said.append(message)
+                    continue
+                break
             said.append(message)
             if owner:
                 owners.append(message)
                 # Messages with no answer between them are one moment too, however long the answer takes.
                 if answered and owners[0]["at"] - at > SAME_MOMENT:
-                    break
+                    since_tail_at = at
+                    continue
                 moment = len(owners)
             answered = not owner
     finally:
         con.close()
     # The first "catch me up" of this moment is the question, also when they wrote it twice.
     asking = max((n for n, m in enumerate(owners[:moment]) if CATCH_UP.search(m["text"])), default=0)
-    since = owners[asking + 1]["at"] if len(owners) > asking + 1 else None
+    prev = asking + 1
+    while prev + 1 < len(owners) and owners[prev]["at"] - owners[prev + 1]["at"] <= SAME_MOMENT:
+        if any(not m["owner"] and owners[prev + 1]["at"] < m["at"] < owners[prev]["at"] for m in said):
+            break
+        prev += 1
+    since = owners[prev]["at"] if len(owners) > prev else None
     return {"since": since, "said": [m for m in reversed(said) if m["text"] and (since is None or m["at"] >= since)]}
 
 

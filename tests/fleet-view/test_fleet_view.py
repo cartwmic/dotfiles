@@ -825,6 +825,42 @@ The owner, 8 December 19:59:
         self.say("19:59", "catch me up", "owner")
         self.assertIn("> “The well's dry (1 + 1).” fix it\n", self.material())
 
+    def test_consecutive_owner_messages_within_fifteen_minutes_stay_together_in_since(self):
+        add_message(self.con, "thread-main", "m-0740", "user", "2026-12-25T07:35:43.000Z", "Earlier unrelated note", "user")
+        add_message(self.con, "thread-main", "m-0750", "user", "2026-12-25T07:50:44.409Z", "Exactly fifteen minutes earlier", "user")
+        add_message(self.con, "thread-main", "m-080544", "user", "2026-12-25T08:05:44.409Z",
+                    "[Assistant quote](t3-citation://v1/e/t/m%253A0?text=10.+TextFold%2C+which+folds+long+texts.&start=0&end=39&prefix=a&suffix=b) what it's this?", "user")
+        add_message(self.con, "thread-main", "m-080549", "user", "2026-12-25T08:05:49.843Z", "going to bed", "user")
+        add_message(self.con, "thread-main", "m-080808", "assistant", "2026-12-25T08:08:08.212Z",
+                    "TextFold is a free tool from your reading list. Advice: skip it.", "agent")
+        add_message(self.con, "thread-main", "m-164452", "user", "2026-12-25T16:44:52.637Z", "catch me up", "user")
+        self.con.commit()
+        talk = fs.read_talk(self.db, "thread-main", fs.parse_time("2026-12-25T16:45:00Z"))
+        self.assertEqual(talk["since"], fs.parse_time("2026-12-25T07:50:44.409Z"))
+        text = self.view("--catch-up", HOME=self.home(), FLEET_VIEW_NOW="2026-12-25T16:45:00Z")
+        said = text.split("# Said in this chat since then\n")[1].split("\n# Merged")[0]
+        self.assertIn("Exactly fifteen minutes earlier", said)
+        self.assertIn("what it's this?", said)
+        self.assertIn("going to bed", said)
+        self.assertIn("TextFold is a free tool from your reading list.", said)
+        self.assertNotIn("Earlier unrelated note", said)
+
+    def test_quick_followup_burst_stays_together_before_reply_and_within_fifteen_minutes(self):
+        add_message(self.con, "thread-main", "m-080544", "user", "2026-12-25T08:05:44.409Z", "what is TextFold?", "user")
+        add_message(self.con, "thread-main", "m-080549", "user", "2026-12-25T08:05:49.843Z", "going to bed", "user")
+        add_message(self.con, "thread-main", "m-164452", "user", "2026-12-25T16:44:52.637Z", "catch me up", "user")
+        self.con.commit()
+        no_reply = fs.read_talk(self.db, "thread-main", fs.parse_time("2026-12-25T16:45:00Z"))
+        self.assertEqual(no_reply["since"], fs.parse_time("2026-12-25T08:05:44.409Z"))
+        self.assertIn("what is TextFold?", [m["text"] for m in no_reply["said"]])
+
+        add_message(self.con, "thread-main", "m-080808", "assistant", "2026-12-25T08:08:08.212Z", "TextFold folds papers.", "agent")
+        add_message(self.con, "thread-main", "m-081500", "user", "2026-12-25T08:15:00.000Z", "catch me up", "user")
+        self.con.commit()
+        soon = fs.read_talk(self.db, "thread-main", fs.parse_time("2026-12-25T08:15:10Z"))
+        self.assertEqual(soon["since"], fs.parse_time("2026-12-25T08:05:44.409Z"))
+        self.assertIn("what is TextFold?", [m["text"] for m in soon["said"]])
+
     def test_every_open_question_is_there_in_full_and_its_number_can_be_answered(self):
         lines = ["1. The beds are watered at seven.", "2. The pump stops by itself."]
         self.oi["json"]["stdout"] = json.dumps(
