@@ -407,7 +407,7 @@ interface Alerted {
   slotWake?: SlotWakeState;
 }
 export interface AllowanceState { checkedAt: number; marks: Record<string, unknown> }
-export interface SlotWakeState { lastSettledAt: string; lastAllowanceAt: number; lastModelRoom: Record<string, boolean>; lastPickKey: string }
+export interface SlotWakeState { lastSettledAt: string; lastAllowanceAt: number; lastModelRoom: Record<string, boolean>; lastPickKey: string; pendingTrigger: string }
 
 function readAlerted(file: string): Alerted {
   const empty: Alerted = { sourceErrors: {}, crashes: {}, main: {}, holdAnchor: {}, plane: {}, planeStale: "", mistakesPage: "", mistakesFirst: "", wake: {}, link: {}, seen: {}, approval: {}, runs: {}, rows: {}, agentCheck: "", threads: {}, threadFailStreak: 0, orphans: {}, stewards: {}, failures: {}, leads: {}, untold: { main: [], stuck: [], marker: "" } };
@@ -459,6 +459,7 @@ export function readSlotWakeState(): SlotWakeState {
     lastAllowanceAt: Number(raw?.lastAllowanceAt) || 0,
     lastModelRoom: room,
     lastPickKey: typeof raw?.lastPickKey === "string" ? raw.lastPickKey : "",
+    pendingTrigger: typeof raw?.pendingTrigger === "string" ? raw.pendingTrigger : "",
   };
 }
 export function saveSlotWakeState(state: SlotWakeState): void {

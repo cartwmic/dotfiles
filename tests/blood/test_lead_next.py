@@ -293,7 +293,7 @@ class LeadNextCli(unittest.TestCase):
         self.assertIsNone(json.loads(r_wait.stdout)["pick"])
 
         bad_sqlite = _write_fake_bin(self.dir / "bad-sqlite", "echo 'database locked' >&2; exit 5")
-        r_err = self.run_cli("--json", extra_env={"LEAD_NEXT_SQLITE_BIN": str(bad_sqlite)})
+        r_err = self.run_cli("--json", extra_env={"LEAD_NEXT_SQLITE_BIN": str(bad_sqlite), "LEAD_NEXT_ACTION_ID": "caller-corr-123"})
         self.assertEqual(r_err.returncode, 1)
         self.assertIn("database locked", r_err.stderr)
 
@@ -303,6 +303,7 @@ class LeadNextCli(unittest.TestCase):
         rows = self._log_rows()
         self.assertEqual([r["outcome"] for r in rows], ["wait", "error", "usage-error"])
         self.assertTrue(rows[0]["wait_reasons"])
+        self.assertEqual(rows[1]["action_id"], "caller-corr-123")
         self.assertEqual(len({r["action_id"] for r in rows}), 3)
 
 

@@ -260,7 +260,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
     let ops = env_or("LEAD_NEXT_STATE_DIR", std.path.join(env_or("XDG_STATE_HOME", std.path.join(home, ".local/state")), "agent-ops"))
     let log_path = env_or("LEAD_NEXT_LOG", std.path.join(ops, "lead-next.jsonl"))
     let (pid, nonce) = std.sys.Fs.temp_seed("lead-next")
-    let action_id = "${now_ts.ns}-${pid}-${nonce}"
+    let action_id = env_or("LEAD_NEXT_ACTION_ID", "${now_ts.ns}-${pid}-${nonce}")
     let raw_args = std.os.args()
     let raw_fmt = if raw_args.contains("--json") { "json" } else { "text" }
 

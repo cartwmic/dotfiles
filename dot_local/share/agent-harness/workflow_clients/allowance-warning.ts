@@ -2,6 +2,7 @@
 // Once an hour, on the owner's computer only, warnAllowances runs steward-checks/allowance-check.ts, sends warnings to Main and the Coordinator, and logs one row with every reading.
 // On every ten-minute scan, wakeOnSlotOpen checks whether a lead thread (`Seat: Lead%`) just settled or a model's weekly headroom flipped from non-positive to positive; if so, and `lead-next` is installed, it sends one deduplicated Coordinator wake.
 // Off switches: STEWARD_WATCHDOG_ALLOWANCES=0 and STEWARD_WATCHDOG_SLOT_WAKE=0 in watchdog.env, read at every scan.
+import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -92,7 +93,7 @@ async function wakeOnSlotOpen(now: number): Promise<string> {
         const rows = JSON.parse((await runText(sqliteBin, ["-readonly", "-json", t3Db, NEWEST_SETTLED_SQL], { timeout: 10_000 })).trim() || "[]");
         if (Array.isArray(rows) && typeof rows[0]?.settled_at === "string" && Number.isFinite(Date.parse(rows[0].settled_at))) newestSettled = rows[0].settled_at;
       } catch (err) {
-        settleQueryErr = String((err as Error).message ?? err).split("\n")[0];
+        settleQueryErr = lastLineOf(String((err as Error).message ?? err));
       }
     }
     const settledTrigger = newestSettled !== "" && Date.parse(newestSettled) > Date.parse(state.lastSettledAt || new Date(now - SLOT_WAKE_LOOKBACK_MS).toISOString());
@@ -105,45 +106,54 @@ async function wakeOnSlotOpen(now: number): Promise<string> {
       return settleQueryErr ? row("unavailable", `settled-lead query failed: ${settleQueryErr}`) : "quiet";
     }
     const started = Date.now();
-    const res = await runCommandResult(bin, ["--json"], { timeout: 60_000, env: { ...process.env, PATH: checkPath() } });
+    const runActionId = crypto.randomUUID();
+    const res = await runCommandResult(bin, ["--json"], { timeout: 60_000, env: { ...process.env, PATH: checkPath(), LEAD_NEXT_ACTION_ID: runActionId } });
     const leadNextMs = Date.now() - started;
-    if (res.code !== 0) return row("unavailable", res.timedOut ? "lead-next timed out" : `lead-next exited ${res.code}: ${lastLineOf(res.stderr)}`, { lead_next_ms: leadNextMs });
+    if (res.code !== 0) return row("unavailable", res.timedOut ? "lead-next timed out" : `lead-next exited ${res.code}: ${lastLineOf(res.stderr)}`, { lead_next_ms: leadNextMs, lead_next_action_id: runActionId });
     const parsed = JSON.parse(res.stdout.trim()) ?? {};
-    const actionId = typeof parsed.actionId === "string" ? parsed.actionId : "";
+    const actionId = typeof parsed.actionId === "string" && parsed.actionId ? parsed.actionId : runActionId;
     const nextRoom: Record<string, boolean> = { ...state.lastModelRoom };
-    const gained: string[] = [];
+    const byProvider = new Map<string, boolean>();
     if (Array.isArray(parsed.models)) {
       for (const m of parsed.models) {
-        if (typeof m?.name !== "string" || typeof m?.headroomPerHour !== "number" || !Number.isFinite(m.headroomPerHour)) continue;
-        const positive = m.headroomPerHour > 0;
-        if (positive && state.lastModelRoom[m.name] === false) gained.push(m.name);
-        nextRoom[m.name] = positive;
+        const provider = typeof m?.instanceId === "string" && m.instanceId ? m.instanceId : "";
+        if (!provider || typeof m?.headroomPerHour !== "number" || !Number.isFinite(m.headroomPerHour)) continue;
+        byProvider.set(provider, (byProvider.get(provider) ?? false) || m.headroomPerHour > 0);
       }
+    }
+    const gained: string[] = [];
+    for (const [provider, positive] of byProvider) {
+      if (positive && state.lastModelRoom[provider] === false) gained.push(provider);
+      nextRoom[provider] = positive;
     }
     gained.sort();
     const roomTrigger = gained.length > 0;
-    if (!settledTrigger && !roomTrigger) {
+    const freshTrigger = [settledTrigger ? "lead-settled" : "", roomTrigger ? `room-returned:${gained.join(",")}` : ""].filter(Boolean).join("+");
+    const trigger = freshTrigger || state.pendingTrigger;
+    if (!trigger) {
       saveSlotWakeState({ ...state, lastSettledAt: nextSettled, lastAllowanceAt: nextAllowanceAt, lastModelRoom: nextRoom });
-      return row("quiet", "scan checked, no model gained weekly room", { lead_next_ms: leadNextMs, ...(actionId ? { lead_next_action_id: actionId } : {}) });
+      return row("quiet", "scan checked, no model gained weekly room", { lead_next_ms: leadNextMs, lead_next_action_id: actionId });
     }
-    const trigger = [settledTrigger ? "lead-settled" : "", roomTrigger ? `room-returned:${gained.join(",")}` : ""].filter(Boolean).join("+");
     const pick = parsed.pick ?? null;
     if (!pick?.item?.key || !pick?.model?.name) {
-      saveSlotWakeState({ lastSettledAt: nextSettled, lastAllowanceAt: nextAllowanceAt, lastModelRoom: nextRoom, lastPickKey: "" });
-      return row("quiet", "edge fired, no ready pick", { trigger, lead_next_ms: leadNextMs, ...(actionId ? { lead_next_action_id: actionId } : {}) });
+      const waitingCount = Array.isArray(parsed.waiting) ? parsed.waiting.length : 0;
+      const keepPending = waitingCount > 0 ? trigger : "";
+      saveSlotWakeState({ lastSettledAt: nextSettled, lastAllowanceAt: nextAllowanceAt, lastModelRoom: nextRoom, lastPickKey: "", pendingTrigger: keepPending });
+      return row("quiet", keepPending ? "edge fired, no ready pick (kept pending)" : "edge fired, no waiting items", { trigger, lead_next_ms: leadNextMs, lead_next_action_id: actionId });
     }
-    const pickKey = `${pick.item.key}|${pick.model.name}|${settledTrigger ? nextSettled : state.lastSettledAt}|${roomTrigger ? `${nextAllowanceAt}:${gained.join(",")}` : ""}`;
+    const wakeCause = settledTrigger ? `settled:${nextSettled}` : roomTrigger ? `room:${nextAllowanceAt}:${gained.join(",")}` : `pending:${nextAllowanceAt}:${state.pendingTrigger}`;
+    const pickKey = `${pick.item.key}|${pick.model.name}|${wakeCause}`;
     if (state.lastPickKey === pickKey) {
-      saveSlotWakeState({ lastSettledAt: nextSettled, lastAllowanceAt: nextAllowanceAt, lastModelRoom: nextRoom, lastPickKey: pickKey });
-      return row("quiet", "already woke for this pick", { trigger, pick_item: pick.item.key, pick_model: pick.model.name, lead_next_ms: leadNextMs, ...(actionId ? { lead_next_action_id: actionId } : {}) });
+      saveSlotWakeState({ lastSettledAt: nextSettled, lastAllowanceAt: nextAllowanceAt, lastModelRoom: nextRoom, lastPickKey: pickKey, pendingTrigger: "" });
+      return row("quiet", "already woke for this pick", { trigger, pick_item: pick.item.key, pick_model: pick.model.name, lead_next_ms: leadNextMs, lead_next_action_id: actionId });
     }
     const coord = readThreadId().threadId;
     const message = `Slot open (${trigger}): next ready item is ${pick.item.key} (${pick.item.title}) on ${pick.model.label} (${pick.model.name}). Run \`lead-next\` to review and launch.`;
     const sent = await deliverNotice("slot-open", coord, message, {
-      items: [pick.item.key, ...(actionId ? [`lead-next:${actionId}`] : [])],
-      told: (saved) => { saved.slotWake = { lastSettledAt: nextSettled, lastAllowanceAt: nextAllowanceAt, lastModelRoom: nextRoom, lastPickKey: pickKey }; },
+      items: [pick.item.key, `lead-next:${actionId}`],
+      told: (saved) => { saved.slotWake = { lastSettledAt: nextSettled, lastAllowanceAt: nextAllowanceAt, lastModelRoom: nextRoom, lastPickKey: pickKey, pendingTrigger: "" }; },
     });
-    return row(sent.ok ? "told" : "not-sent", sent.ok ? "" : sent.detail, { trigger, pick_item: pick.item.key, pick_model: pick.model.name, lead_next_ms: leadNextMs, ...(actionId ? { lead_next_action_id: actionId } : {}) });
+    return row(sent.ok ? "told" : "not-sent", sent.ok ? "" : sent.detail, { trigger, pick_item: pick.item.key, pick_model: pick.model.name, lead_next_ms: leadNextMs, lead_next_action_id: actionId });
   } catch (err) {
     return row("unavailable", String((err as Error).message ?? err).split("\n")[0]);
   }

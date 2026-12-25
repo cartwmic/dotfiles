@@ -240,12 +240,15 @@ show({ driver: 'antigravity', used: 40, reset: 100 });
 await scan();
 same([slotRows().length, slotCoordSends().length], [0, 0], 'no binary -> silent no-op');
 
-// 2. First scan with binary seeds model weekly headroom polarity (opus +0.50, neon -0.20); no wake on baseline.
+// 2. First scan with binary seeds provider weekly headroom polarity (claudeAgent +0.50, antigravity -0.20); no wake on baseline.
 process.env.WATCHDOG_LEAD_NEXT_BIN = leadNextBin;
 setPick({
   actionId: 'act-1',
-  pick: { item: { key: 'AGENT-100', title: 'First' }, model: { name: 'opus', label: 'Opus 5.6 low' } },
-  models: [{ name: 'opus', eligible: true, headroomPerHour: 0.50 }, { name: 'neon', eligible: false, headroomPerHour: -0.20 }],
+  pick: { item: { key: 'AGENT-100', title: 'First' }, model: { name: 'lead', label: 'Opus 5.6 low' } },
+  models: [
+    { name: 'lead', instanceId: 'claudeAgent', eligible: false, headroomPerHour: 0.50 },
+    { name: 'neon', instanceId: 'antigravity', eligible: false, headroomPerHour: -0.20 },
+  ],
 });
 addSettled('mcp:launch:old', new Date(START - 2 * HOUR).toISOString(), 'Lead');
 hour = 1;
@@ -268,29 +271,39 @@ hour = 1.4;
 await scan();
 same(slotCoordSends().length, 1, 'unchanged next scan sends nothing');
 
-// 4. Queue change without weekly headroom flip stays quiet; neon flipping -0.20 -> +0.40 wakes once; going negative (-0.30) then recovering (+0.60) a SECOND time wakes again!
+// 4. Eligibility flip alone (claudeAgent false->true while headroom stays +0.50) and renaming seats across providers stay quiet.
+//    antigravity flipping -0.20 -> +0.40 wakes even while eligible stays false (5h low), and a second genuine recovery (-0.30 -> +0.60) wakes again!
 setPick({
   actionId: 'act-2',
-  pick: { item: { key: 'AGENT-200', title: 'New top item' }, model: { name: 'opus', label: 'Opus 5.6 low' } },
-  models: [{ name: 'opus', eligible: true, headroomPerHour: 0.50 }, { name: 'neon', eligible: false, headroomPerHour: -0.15 }],
+  pick: { item: { key: 'AGENT-200', title: 'New top item' }, model: { name: 'lead', label: 'Opus 5.6 low' } },
+  models: [
+    { name: 'opus', instanceId: 'claudeAgent', eligible: true, headroomPerHour: 0.50 },
+    { name: 'lead', instanceId: 'antigravity', eligible: false, headroomPerHour: -0.15 },
+  ],
 });
 hour = 2.3;
 await scan();
-same([slotRows().at(-1).outcome, slotCoordSends().length], ['quiet', 1], 'queue change without weekly headroom flip sends no wake');
+same([slotRows().at(-1).outcome, slotCoordSends().length], ['quiet', 1], 'eligibility flip and seat rename without provider headroom flip send no wake');
 
 setPick({
   actionId: 'act-3',
   pick: { item: { key: 'AGENT-200', title: 'New top item' }, model: { name: 'opus', label: 'Opus 5.6 low' } },
-  models: [{ name: 'opus', eligible: true, headroomPerHour: 0.50 }, { name: 'neon', eligible: true, headroomPerHour: 0.40 }],
+  models: [
+    { name: 'opus', instanceId: 'claudeAgent', eligible: true, headroomPerHour: 0.50 },
+    { name: 'neon', instanceId: 'antigravity', eligible: false, headroomPerHour: 0.40 },
+  ],
 });
 hour = 3.4;
 await scan();
-same([slotRows().at(-1).outcome, slotRows().at(-1).trigger, slotCoordSends().length], ['told', 'room-returned:neon', 2], 'first weekly headroom recovery wakes even when top pick stays on opus');
+same([slotRows().at(-1).outcome, slotRows().at(-1).trigger, slotCoordSends().length], ['told', 'room-returned:antigravity', 2], 'first provider weekly headroom recovery wakes even while eligible stays false');
 
 setPick({
   actionId: 'act-4',
   pick: { item: { key: 'AGENT-200', title: 'New top item' }, model: { name: 'opus', label: 'Opus 5.6 low' } },
-  models: [{ name: 'opus', eligible: true, headroomPerHour: 0.50 }, { name: 'neon', eligible: false, headroomPerHour: -0.30 }],
+  models: [
+    { name: 'opus', instanceId: 'claudeAgent', eligible: true, headroomPerHour: 0.50 },
+    { name: 'neon', instanceId: 'antigravity', eligible: false, headroomPerHour: -0.30 },
+  ],
 });
 hour = 4.5;
 await scan();
@@ -299,18 +312,57 @@ same([slotRows().at(-1).outcome, slotCoordSends().length], ['quiet', 2], 'dip ba
 setPick({
   actionId: 'act-5',
   pick: { item: { key: 'AGENT-200', title: 'New top item' }, model: { name: 'opus', label: 'Opus 5.6 low' } },
-  models: [{ name: 'opus', eligible: true, headroomPerHour: 0.50 }, { name: 'neon', eligible: true, headroomPerHour: 0.60 }],
+  models: [
+    { name: 'opus', instanceId: 'claudeAgent', eligible: true, headroomPerHour: 0.50 },
+    { name: 'neon', instanceId: 'antigravity', eligible: true, headroomPerHour: 0.60 },
+  ],
 });
 hour = 5.6;
 await scan();
-same([slotRows().at(-1).outcome, slotRows().at(-1).trigger, slotCoordSends().length], ['told', 'room-returned:neon', 3], 'second genuine weekly headroom recovery wakes again');
+same([slotRows().at(-1).outcome, slotRows().at(-1).trigger, slotCoordSends().length], ['told', 'room-returned:antigravity', 3], 'second genuine weekly headroom recovery wakes again');
 
-// 5. STEWARD_WATCHDOG_SLOT_WAKE=0 suppresses wakes on the next scan.
-fs.writeFileSync(watchdogEnv, 'STEWARD_WATCHDOG_SLOT_WAKE=0\n');
-addSettled('mcp:launch:while-off', new Date(START + 5.65 * HOUR).toISOString(), 'Lead');
-hour = 5.7;
+// 5. Settlement with waiting items but no eligible model keeps the trigger pending until a later hourly scan produces a pick.
+setPick({
+  actionId: 'act-6',
+  pick: null,
+  waiting: [{ key: 'AGENT-300', title: 'Blocked by 5h' }],
+  models: [
+    { name: 'opus', instanceId: 'claudeAgent', eligible: false, headroomPerHour: -0.40 },
+    { name: 'neon', instanceId: 'antigravity', eligible: false, headroomPerHour: 0.60 },
+  ],
+});
+addSettled('mcp:launch:blocked-slot', new Date(START + 5.7 * HOUR).toISOString(), 'Lead');
+hour = 5.8;
 await scan();
-same([slotRows().at(-1).outcome, slotCoordSends().length], ['off', 3], 'off switch suppresses slot-open wake');
+same([slotRows().at(-1).outcome, slotCoordSends().length], ['quiet', 3], 'settlement while no model can start stays quiet and keeps trigger pending');
+
+setPick({
+  actionId: 'act-7',
+  pick: { item: { key: 'AGENT-300', title: 'Blocked by 5h' }, model: { name: 'neon', label: 'Gemini 4 Neon high' } },
+  waiting: [{ key: 'AGENT-300', title: 'Blocked by 5h' }],
+  models: [
+    { name: 'opus', instanceId: 'claudeAgent', eligible: false, headroomPerHour: -0.40 },
+    { name: 'neon', instanceId: 'antigravity', eligible: true, headroomPerHour: 0.60 },
+  ],
+});
+hour = 6.9;
+await scan();
+same([slotRows().at(-1).outcome, slotRows().at(-1).trigger, slotRows().at(-1).pick_item, slotCoordSends().length], ['told', 'lead-settled', 'AGENT-300', 4], 'next hourly scan fires the pending settlement wake once a model becomes eligible');
+
+// 6. Failed lead-next still records the shared LEAD_NEXT_ACTION_ID on the unavailable row.
+const failBin = fakeBin('lead-next-fail', 'echo "plane down" >&2; exit 1');
+process.env.WATCHDOG_LEAD_NEXT_BIN = failBin;
+hour = 8.0;
+await scan();
+same([slotRows().at(-1).outcome, Boolean(slotRows().at(-1).lead_next_action_id), slotCoordSends().length], ['unavailable', true, 4], 'failed lead-next logs correlated lead_next_action_id');
+process.env.WATCHDOG_LEAD_NEXT_BIN = leadNextBin;
+
+// 7. STEWARD_WATCHDOG_SLOT_WAKE=0 suppresses wakes on the next scan.
+fs.writeFileSync(watchdogEnv, 'STEWARD_WATCHDOG_SLOT_WAKE=0\n');
+addSettled('mcp:launch:while-off', new Date(START + 8.05 * HOUR).toISOString(), 'Lead');
+hour = 8.1;
+await scan();
+same([slotRows().at(-1).outcome, slotCoordSends().length], ['off', 4], 'off switch suppresses slot-open wake');
 """)
 
 
