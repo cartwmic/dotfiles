@@ -258,6 +258,18 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual((row["command"], row["outcome"]), ("show", "shown"))
         self.assertNotIn("note 1", self.log.read_text(), "the log never holds comment text")
 
+    def test_list_prints_every_item_newest_first_in_one_line_each_with_its_text(self):
+        self.state["items"][0]["description_html"] = "<p>First &amp; <b>best</b></p><p>Finished when: it\tworks</p>"
+        r = self.run_script("list", "WORK")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        rows = [line.split("\t") for line in r.stdout.splitlines()]
+        self.assertEqual({len(row) for row in rows}, {4})
+        numbers = [int(row[0].removeprefix("WORK-")) for row in rows]
+        self.assertEqual((numbers, len(numbers) > 2), (sorted(numbers, reverse=True), True), "over all pages")
+        self.assertIn("First & best / Finished when: it works", [row[3] for row in rows])
+        self.assertEqual([m for m, _ in self.state["requests"] if m != "GET"], [], "it writes nothing")
+        self.assertEqual([self.run_script("list", project).returncode for project in ("NOPE", "WORK-1")], [3, 2])
+
     def test_show_no_comments_does_not_read_them(self):
         r = self.run_script("show", "WORK-1", "--no-comments")
         self.assertEqual((r.returncode, json.loads(r.stdout)["comments"]), (0, []), r.stdout + r.stderr)

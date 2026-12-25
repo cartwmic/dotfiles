@@ -24,7 +24,7 @@ TABLES = "orchestration_v2_projection_"
 STATE = Path(support.STATE) / "auditing-obligations"
 N0 = datetime.datetime(2030, 1, 3, 0, 0, 0, tzinfo=datetime.timezone.utc)
 DAY = datetime.timedelta(days=1)
-os.environ["TZ"] = "UTC"   # the day changes at midnight on the clock of the computer
+os.environ["TZ"] = "Etc/GMT-14"   # on the clock of this computer N0 is 14:00 on 3 January: after noon, when the lines of the day go out
 PROBE = ("a live read", "2030-01-04T00:00:00Z")
 
 
@@ -304,14 +304,45 @@ class T(unittest.TestCase):
         self.assertEqual(tsv_rows(Path(out) / "carry.tsv"), [])
         self.assertEqual([r["target"] for r in w.ledger()], ["the nightly export job", "another"])
 
+    def test_what_somebody_has_in_hand_is_judged_once_a_day_and_wakes_no_run_in_between(self):
+        w = self.w
+        w.cycle(0, new=[("in work", None)], verdicts={"in work": "GATED"})
+        self.assertFalse(w.inputs(1 / 24)["wake"])
+        w.msg(iso(N0 + datetime.timedelta(hours=1, minutes=30)))
+        out, s, new = w.cycle(2 / 24, new=[("another", None)], chat=False)
+        self.assertEqual((s.returncode, [r["target"] for r in new], tsv_rows(Path(out) / "carry.tsv")), (0, ["another"], []), "a run between reads only what is new")
+        out, s, new = w.cycle(1, chat=False)
+        self.assertEqual([(r["target"], r["reason"]) for r in new], [("in work", "changed"), ("another", "standing")])
+
+    def test_all_that_was_written_in_the_thread_can_be_searched_and_is_no_source_of_requests(self):
+        """25 December: "never told" was said of four things. The owner had been told each of them, in a turn that an agent's message or a scheduled task had started."""
+        w = self.w
+        w.chat(0)
+        at = lambda minutes: iso(N0 - datetime.timedelta(minutes=minutes))
+        w.msg(at(9), by="agent", run="r-agent", text="From the coordinator: the page is ready.")
+        w.msg(at(8), by="agent", role="assistant", run="r-agent", text="The page you waited for:\nhttps://example.invalid/page")
+        out = Path(w.inputs(0)["out"])
+        self.assertNotIn("The page you waited for", (out / "threads" / "t-lead.json").read_text())
+        said = (out / "said" / "t-lead.txt").read_text().splitlines()
+        self.assertEqual(said[-1], f"{at(8)} assistant: The page you waited for: / https://example.invalid/page")
+        self.assertIn("owner: please move the export first", said[0])
+        self.assertFalse([l for l in said if "From the coordinator" in l], "what one agent writes to another tells the owner nothing")
+
+    def test_a_carried_finding_can_be_searched_from_the_day_it_was_asked(self):
+        w = self.w
+        w.msg("2030-01-02T14:00:00.000Z", by="agent", role="assistant", run="r-early", text="Told on the first day.")
+        w.cycle(0, new=[("the page", None, "Send me the page", "2030-01-02T13:00:00.000Z")])
+        out = Path(w.inputs(3)["out"])
+        self.assertIn("Told on the first day.", (out / "said" / "t-lead.txt").read_text())
+
     def test_a_verdict_that_moves_to_and_fro_sends_nothing_more_that_day(self):
         w = self.w
         w.cycle(0, new=[("a", None)])
         sent = []
-        for k, v in ((1, "GATED"), (1 + 1 / 24, "PARTIAL"), (1 + 2 / 24, "DROPPED"), (2, "PARTIAL")):
+        for k, v in ((1, "GATED"), (1 + 1 / 24, "PARTIAL"), (2, "PARTIAL"), (2 + 1 / 24, "DROPPED"), (3, "PARTIAL")):
             w.msg(iso(N0 + k * DAY - datetime.timedelta(minutes=30)))
             sent.append([(r["reason"], r["verdict"]) for r in w.cycle(k, verdicts={"a": v}, chat=False)[2]])
-        self.assertEqual(sent, [[], [("standing", "PARTIAL")], [], [("standing", "PARTIAL")]])
+        self.assertEqual(sent, [[], [], [("standing", "PARTIAL")], [], [("standing", "PARTIAL")]])
         self.assertEqual(w.ledger()[0]["first_seen"], "2030-01-03")
 
     def test_a_request_somebody_still_works_on_is_not_sent_until_the_work_stops(self):
@@ -382,27 +413,27 @@ class T(unittest.TestCase):
     def test_ids_of_one_day_do_not_repeat_when_an_earlier_finding_was_closed(self):
         w = self.w
         for run, target in enumerate(("one", "two", "three")):
-            w.msg(iso(N0 + run * DAY / 3 - datetime.timedelta(hours=1)))
-            out, s, new = w.cycle(run / 3, new=[(target, None)], chat=False)
+            w.msg(iso(N0 + run * DAY / 6 - datetime.timedelta(hours=1)))
+            out, s, new = w.cycle(run / 6, new=[(target, None)], chat=False)
             self.assertEqual([(r["id"], r["target"]) for r in new], [(f"F20300103-{run + 1}", target)])
             self.assertEqual(stand("close", new[0]["id"], "--why", "no").returncode, 0)
 
     def test_an_id_is_not_given_again_on_the_day_its_finding_was_done(self):
         w = self.w
         w.cycle(0, new=[("one", None)], ack=False)   # not acknowledged, so the next run judges it again
-        self.assertEqual(w.cycle(1 / 3, verdicts={"one": "DONE"}, chat=False)[1].returncode, 0)
+        self.assertEqual(w.cycle(1 / 6, verdicts={"one": "DONE"}, chat=False)[1].returncode, 0)
         self.assertEqual(w.ledger(), [])
-        w.msg(iso(N0 + 2 * DAY / 3 - datetime.timedelta(hours=1)))
-        _, _, new = w.cycle(2 / 3, new=[("two", None)], chat=False)
+        w.msg(iso(N0 + 2 * DAY / 6 - datetime.timedelta(hours=1)))
+        _, _, new = w.cycle(2 / 6, new=[("two", None)], chat=False)
         self.assertEqual([(r["id"], r["target"]) for r in new], [("F20300103-2", "two")])
 
     def test_an_id_seen_only_in_the_open_list_is_not_given_again_either(self):
         w = self.w
-        self.assertEqual(w.cycle(0, new=[("one", None)], verdicts={"one": "GATED"})[2], [])   # in work: in the list, in no message
-        w.msg(iso(N0 + DAY / 3 - datetime.timedelta(hours=1)))
-        w.cycle(1 / 3, verdicts={"one": "DONE"}, chat=False)
-        w.msg(iso(N0 + 2 * DAY / 3 - datetime.timedelta(hours=1)))
-        w.cycle(2 / 3, new=[("two", None)], chat=False)
+        self.assertEqual(w.cycle(-1 / 6, new=[("one", None)], verdicts={"one": "GATED"})[2], [])   # 10:00, in work: in the list, in no message
+        w.msg(iso(N0 - datetime.timedelta(hours=1)))
+        w.cycle(0, verdicts={"one": "DONE"}, chat=False)
+        w.msg(iso(N0 + 2 * DAY / 6 - datetime.timedelta(hours=1)))
+        w.cycle(2 / 6, new=[("two", None)], chat=False)
         self.assertEqual([(r["id"], r["target"]) for r in w.ledger()], [("F20300103-2", "two")])
 
     # ---- settle refuses ----
@@ -480,7 +511,22 @@ class T(unittest.TestCase):
         w.msg(iso(N0 + datetime.timedelta(hours=22)))
         self.assertEqual([r["reason"] for r in w.cycle(23 * hour, new=[("x", None)], chat=False)[2]], ["new"])   # 15:00 on 3 January
         self.assertFalse(w.inputs(25 * hour)["wake"], "17:00 of the same day, already the next day in UTC")
-        self.assertEqual([r["reason"] for r in w.cycle(33 * hour, chat=False)[2]], ["standing"])   # 01:00 on 4 January
+        self.assertFalse(w.inputs(33 * hour)["wake"], "01:00 on 4 January: the lines of the day go out after noon")
+        self.assertEqual([r["reason"] for r in w.cycle(45 * hour, chat=False)[2]], ["standing"])   # 13:00 on 4 January
+
+    def test_a_finding_told_shortly_before_midnight_is_not_told_again_in_the_next_hour(self):
+        w, hour = self.w, 1 / 24
+        before = os.environ.get("TZ")
+        self.addCleanup(lambda: os.environ.pop("TZ") if before is None else os.environ.update(TZ=before))
+        os.environ["TZ"] = "America/Los_Angeles"
+        w.msg(iso(N0 + datetime.timedelta(hours=31)))
+        self.assertEqual([r["reason"] for r in w.cycle(31.9 * hour, new=[("x", None)], chat=False)[2]], ["new"])   # 23:54 on 3 January
+        told = []
+        for h in range(33, 33 + 48):
+            info = w.inputs(h * hour)
+            if info["wake"]:
+                told.append((h, [r["reason"] for r in w.cycle(h * hour, chat=False)[2]]))
+        self.assertEqual(told, [(44, ["standing"]), (68, ["standing"])], "noon on 4 January and noon on 5 January")
 
     def test_every_source_spelling_maps_to_its_thread_and_an_unknown_one_is_unmapped(self):
         w = self.w

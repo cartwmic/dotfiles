@@ -8,8 +8,8 @@ Usage: standing.py inputs [--now ISO] [--run-id ID] [--t3-home DIR]
        standing.py close ID --why TEXT [--false] [--miss]
 inputs  gives the window [start, end) (end is now, start is the last settled end, or 24 hours before now when there is none) and writes, into OUT, one file for each T3 thread the owner wrote a message in: the
         owner's messages and the answers to them, nothing else (MESSAGES_SQL). The last line it prints is JSON: {"wake": bool, "text": str, ...}. It is the steward's model-free check:
-        "wake": false (and nothing written) when the owner wrote nothing, no finding is tracked or due for its line of the day and nothing sent is unacknowledged.
-carry   writes OUT/carry.tsv: the findings this run judges again (tracked ones; open ones when their line of the day is due or was not delivered) as register rows, to be merged with the extract output by merge_obligations.py.
+        "wake": false (and nothing written) when the owner wrote nothing, no finding is due for its line of the day or for the daily look at what somebody has in hand and nothing sent is unacknowledged.
+carry   writes OUT/carry.tsv: the findings this run judges again (tracked ones once a day; open ones when their line of the day is due or was not delivered) as register rows, to be merged with the extract output by merge_obligations.py.
 settle  reads OUT/OBLIGATIONS.tsv and OUT/VERDICTS.tsv, writes OUT/NEW.tsv (what to send), rewrites the ledger and moves the window end, all or nothing. Twice is the same as once.
 ack     the message was delivered: clears the `pending` mark of that run.
 close   the Coordinator declines a finding (`declined`), or says it was never real (`--false`); `--miss` also logs a dropped ask found by hand.
@@ -210,9 +210,23 @@ def day_of(when):
     return when.astimezone().date().isoformat()
 
 
-def is_due(row, today):
+# The lines of the day go out after this hour of this computer's clock, and the work somebody has in hand is looked at again then. With 0, a finding told shortly before midnight would be told again in the next hour.
+DAY_STARTS = {{ if eq .profile "personal" }}12{{ else }}0{{ end }}
+
+
+def round_of(when):
+    """The daily round a run belongs to: its day, or the day before until DAY_STARTS."""
+    return day_of(when.astimezone() - datetime.timedelta(hours=DAY_STARTS))
+
+
+def is_due(row, win):
     """An open row is due once a day: for its first message, or for its line that says how long it is open, until it is done or closed."""
-    return row["state"] == "open" and row["last_sent"] < today
+    return row["state"] == "open" and row["last_sent"] < round_of(parse(win["now"]))
+
+
+def is_first_of_round(win):
+    """The one run a day that looks again at everything in hand: the last settled run belongs to an earlier round. A failed run settles nothing, so the next one does it."""
+    return round_of(parse(win["start"])) < round_of(parse(win["now"]))
 
 
 def read_window(out):
@@ -223,14 +237,31 @@ def read_window(out):
 
 
 def to_judge(row, win):
-    """Is this row judged again in this run? A tracked one always, because the work on it can stop at any time. One the Coordinator knows only when its line of the day is due, or was not delivered."""
-    return row["state"] == "tracked" or is_due(row, win["today"]) or (row["state"] == "open" and row["pending"] not in ("", win["run_id"]))
+    """Is this row judged again in this run? A tracked one in the first run of the daily round, because the work on it can stop. One the Coordinator knows only when its line of the day is due, or was not delivered."""
+    return (row["state"] == "tracked" and is_first_of_round(win)) or is_due(row, win) or (row["state"] in ("open", "tracked") and row["pending"] not in ("", win["run_id"]))
+
+
+SAID_SQL = """SELECT m.created_at AS time, CASE m.role WHEN 'user' THEN 'owner' ELSE 'assistant' END AS author, json_extract(m.payload_json,'$.text') AS text FROM orchestration_v2_projection_messages m
+  WHERE m.thread_id = :thread AND m.created_at >= :since AND (m.role = 'assistant' AND %s OR %s) ORDER BY m.created_at, m.message_id""" % (REAL.format(a="m"), OWNER.format(a="m"))
+
+
+def write_said(db, out, judged, threads, start):
+    """OUT/said/<thread>.txt: all that the owner and the assistant wrote in the thread since the oldest row this run judges, one message in one line. No source of requests: here a helper looks whether
+    the owner was told. The answers in `threads/` leave out what the assistant wrote after another agent's message or a scheduled task, and "never told" was then said of things the owner had been told."""
+    os.makedirs(os.path.join(out, "said"), exist_ok=True)
+    since = {t: start for t in threads}
+    for r in judged:
+        if r["thread"] not in ("", "-"):
+            since[r["thread"]] = min(since.get(r["thread"], start), r["time"] if re.match(r"\d{4}-\d\d-\d\dT", r["time"]) else start)
+    for thread, first in since.items():
+        with open(os.path.join(out, "said", safe(thread) + ".txt"), "w", encoding="utf-8") as f:
+            for m in db.execute(SAID_SQL, {"thread": thread, "since": first, "sign_in": owner_sign_in()}):
+                f.write(f"{m['time']} {m['author']}: {' / '.join(m['text'].split(chr(10)))}\n")
 
 
 def cmd_inputs(a, stats):
     now = parse(a.now) if a.now else utcnow()
     run_id = a.run_id or str(int(now.timestamp() * 1000))
-    today = day_of(now)
     end_dt = now.replace(microsecond=0)
     end = fmt(end_dt)
     header, rows = read_ledger()
@@ -239,17 +270,18 @@ def cmd_inputs(a, stats):
     try:
         window = {"start": start, "end": end, "sign_in": owner_sign_in()}
         threads = db.execute(THREADS_SQL, window).fetchall() if start < end else []
-        due = [r["id"] for r in rows if is_due(r, today)]
+        win = {"start": start, "end": end, "run_id": run_id, "now": fmt(now.replace(microsecond=0))}
+        due = [r["id"] for r in rows if is_due(r, win)]
         unacked = [r["id"] for r in rows if r["state"] in ("open", "tracked") and r["pending"] and r["pending"] != run_id]
-        tracked = [r["id"] for r in rows if r["state"] == "tracked"]   # judged again in every run: work that has stopped makes no message of the owner
+        tracked = [r["id"] for r in rows if r["state"] == "tracked" and is_first_of_round(win)]   # work that has stopped makes no message of the owner
         stats.update(threads=len(threads), due=len(due), unacked=len(unacked), tracked=len(tracked), run_id=run_id)
         if not (threads or due or unacked or tracked):
-            print(json.dumps({"wake": False, "text": f"the owner wrote nothing in [{start}, {end}), nothing tracked, nothing due, nothing unacked"}))
+            print(json.dumps({"wake": False, "text": f"the owner wrote nothing in [{start}, {end}), nothing to look at again, nothing due, nothing unacked"}))
             return 0
         out = os.path.join(state_dir(), "runs", run_id)
         os.makedirs(os.path.join(out, "threads"), exist_ok=True)
         with open(os.path.join(out, "standing-window.json"), "w", encoding="utf-8") as f:
-            json.dump({"start": start, "end": end, "run_id": run_id, "now": fmt(now.replace(microsecond=0))}, f)
+            json.dump(win, f)
         write_table(os.path.join(out, "OPEN-TARGETS.tsv"), ["id", "target"], rows)
         db.row_factory = sqlite3.Row
         tsv = []
@@ -261,6 +293,7 @@ def cmd_inputs(a, stats):
             asked = sum(m["author"] == "owner" for m in messages)
             tsv.append({"thread_id": thread_id, "title": title, "messages": asked, "answers": len(messages) - asked, "file": path})
         write_table(os.path.join(out, "THREADS.tsv"), THREAD_COLUMNS, tsv)
+        write_said(db, out, [r for r in rows if to_judge(r, win)], [t[0] for t in threads], start)
         with open(os.path.join(out, "ADAPT-ARGS.txt"), "w", encoding="utf-8") as f:
             f.write(" ".join(f"--thread {shlex.quote(t['file'])}" for t in tsv) + "\n")
         open(os.path.join(out, "NOT-READ.txt"), "w").close()   # for the auditing agent: what it could not fetch
@@ -417,7 +450,7 @@ def cmd_settle(a, stats):
                 elif led["pending"] and led["pending"] != run_id:   # before the line of the day: a finding nobody received is told in full
                     c["redeliver"] += 1
                     send(led, "redeliver", v)
-                elif is_due(led, today):
+                elif is_due(led, win):
                     c["resend"] += 1
                     send(led, "standing", v)
                 continue

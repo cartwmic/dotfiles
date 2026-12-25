@@ -71,7 +71,8 @@ class RoleCost(unittest.TestCase):
         """A thread whose first user message is `first_line` (None: no message), with one turn. A later message names another role and must not count."""
         self.count += 1
         n, home = str(self.count), self.userdata.parent
-        t3_store.add(home, TABLES + "provider_threads", provider_thread_id="p" + n, driver=driver, provider_instance_id=instance, updated_at=at)
+        t3_store.add(home, TABLES + "provider_threads", provider_thread_id="p" + n, thread_id="t" + n, driver=driver, provider_instance_id=instance, updated_at=at,
+                     payload_json=json.dumps({"nativeThreadRef": {"nativeId": "native-" + n}}))
         t3_store.add(home, TABLES + "provider_turns", provider_turn_id="u" + n, thread_id="t" + n, provider_thread_id="p" + n, completed_at=at,
                      payload_json=json.dumps({"turnTokenUsage": record} if record else {}))
         for order, text in (("2", "Seat: Later"), ("1", first_line)) if first_line is not None else ():
@@ -322,8 +323,52 @@ class RoleCost(unittest.TestCase):
         self.cost(bucket("claude", "claude-a", 4, 8, 12, 16))
         for more, dollars, turns, helpers in (((), 10.0, 1, 42), (("--after", DAY + "T12:00:00Z"), 10.0, 1, 42), (("--after", DAY + "T12:00:01Z"), 0, 0, 0)):
             result = self.run_it("--thread", "t2", "--since", DAY, *more)
-            self.assertEqual((result.returncode, json.loads(result.stdout)), (0, {"dollarsWithoutHelpers": dollars, "turns": turns, "helperTokens": helpers, "turnsWithoutTokens": 0}), result.stderr)
+            self.assertEqual((result.returncode, json.loads(result.stdout)), (0, {"dollars": None if helpers else 0, "dollarsWithoutHelpers": dollars, "helpers": None if helpers else 0, "helperTokens": helpers, "helperDollars": None if helpers else 0, "unpriced": [], "turns": turns, "turnsWithoutTokens": 0}), result.stderr)
         self.assertEqual(self.run_it("--after", DAY + "T12:00:00Z").returncode, 2)
+
+    def one(self, *more):
+        result = self.run_it("--thread", "t2", "--since", DAY, "--until", DAY, *more)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_the_helpers_of_claude_code_are_in_the_cost_at_the_price_t3_charged_for_their_model(self):
+        self.turn("Seat: Lead", "claudeAgent", "claudeAgent", dict(usage(1, 1, 1, 1, "claude-a"), otherUsage={"inputTokens": 40}))
+        self.cost(bucket("claude", "claude-a", 1, 1, 1, 1), dict(bucket("claude", "claude-small", 10, 20, 30, 40), totals={"uncachedInputTokens": 100, "cachedInputTokens": 200, "cacheCreationTokens": 300, "outputTokens": 100}))
+        line = lambda i, out: json.dumps({"message": {"id": i, "model": "claude-small", "usage": {"input_tokens": 10, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 30, "output_tokens": out}}})
+        folder = self.userdata.parent / ".claude/projects/-a-project/native-2/subagents"
+        folder.mkdir(parents=True)
+        (folder / "agent-1.jsonl").write_text("\n".join([json.dumps({"type": "user"}), line("m1", 5), line("m1", 10), line("m2", 10)]) + "\n")
+        (folder / "agent-2.jsonl").write_text(line("m3", 10) + "\n")
+        # three calls of 10, 20, 30 and 10 tokens; a token costs 0.1, 0.1, 0.1 and 0.4 dollars
+        self.assertEqual(self.one(), {"dollars": 34.0, "dollarsWithoutHelpers": 4.0, "helpers": 2, "helperTokens": 210, "unpriced": [], "helperDollars": 30.0, "turns": 1, "turnsWithoutTokens": 0})
+
+    def antigravity_file(self, name, root, *calls):
+        """A conversation file as Antigravity writes it: protobuf in SQLite. `calls` are (model, new input, cached, output)."""
+        def number(n):
+            return bytes([n & 127 | 128]) + number(n >> 7) if n > 127 else bytes([n])
+
+        def field(key, value):
+            return number(key << 3) + number(value) if isinstance(value, int) else number(key << 3 | 2) + number(len(value)) + value
+        folder = self.userdata / "providers/antigravity/x/antigravity-acp/conversations"
+        folder.mkdir(parents=True, exist_ok=True)
+        db = sqlite3.connect(folder / (name + ".db"))
+        db.executescript("create table trajectory_metadata_blob (id, data); create table gen_metadata (idx, data)")
+        db.execute("insert into trajectory_metadata_blob values ('main', ?)", (field(1, b"folder") + field(5, b"some-helper") + field(6, root.encode()),))
+        for n, (model, fresh, cached, output) in enumerate(calls):
+            call = field(4, field(2, fresh) + field(5, cached) + field(3, output)) + (field(19, model.encode()) if model else b"")
+            db.execute("insert into gen_metadata values (?, ?)", (n, field(1, call)))
+        db.commit()
+        db.close()
+
+    def test_the_helpers_of_antigravity_are_in_the_cost_also_when_t3_has_no_price_for_them(self):
+        self.turn("Seat: Lead", "antigravity", "antigravity", usage(1, 1, 0, 1, "gemini-a-high"))
+        self.cost(bucket("antigravity", "gemini-a", 1, 1, 0, 1), {"day": DAY, "provider": "antigravity", "model": "gemini-4-hydrogen-tiered-high", "costUsd": 0})
+        self.antigravity_file("native-2", "native-2", ("gemini-a", 9, 9, 9))   # the thread's own file: T3 has its cost
+        self.antigravity_file("helper", "native-2", ("gemini-4-hydrogen-tiered-high", 1000000, 10000000, 100000), ("", 1000000, 0, 0))
+        self.antigravity_file("another", "native-1", ("gemini-4-hydrogen-tiered-high", 5000000, 0, 0))
+        self.assertEqual(self.one(), {"dollars": 7.5, "dollarsWithoutHelpers": 3.0, "helpers": 1, "helperTokens": 12100000, "unpriced": [], "helperDollars": 4.5, "turns": 1, "turnsWithoutTokens": 0})
+        self.antigravity_file("unknown", "native-2", ("gemini-new", 1, 1, 1))
+        self.assertEqual({key: self.one()[key] for key in ("dollars", "helperDollars", "unpriced")}, {"dollars": None, "helperDollars": None, "unpriced": ["gemini-new"]}, "no figure that leaves a helper out")
 
     def test_refuses_days_it_cannot_read(self):
         for args in (("--since", "yesterday"), ("--since", "2026-12-22", "--until", "2026-12-21")):

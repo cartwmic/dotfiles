@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """role-cost [--since DAY] [--until DAY]: what each agent role cost, from T3's own cost. DAY is a UTC day (YYYY-MM-DD); both count, and both default to today.
 
-An estimate. Every dollar comes from `t3 usage cost`; there is no price here. T3's cost for a day, provider and model is shared out over the roles by the
+An estimate. Every dollar in this table comes from `t3 usage cost`. T3's cost for a day, provider and model is shared out over the roles by the
 tokens of their finished turns that day, each kind of token (new input, cache read, cache write, output) by itself. A turn that names no model (Pi, Cursor) counts for
 every model of its provider. Cost with no matching turn is "not placed", so the rows always add up to T3's total.
 T3's `otherUsage` (helper work inside a turn) names no model or kind of token, so it is not used.
 A thread's role is the `Seat:` line at the top of its first user message, else the T3 instance it ran on.
 
-role-cost --thread ID [--after TIME]: one line of JSON, what one thread cost, for a job that logs its own runs. With TIME, only turns that finished at or after it count. `dollarsWithoutHelpers` is the thread's own turns. `helperTokens` is T3's `otherUsage` of the same turns: helper work, for which T3 names no model, so it has no price here.
+role-cost --thread ID [--after TIME]: one line of JSON, what one thread cost, for a job that logs its own runs. With TIME, only turns that finished at or after it count. `dollars` is all of it: `dollarsWithoutHelpers`, the thread's own turns, and `helperDollars`, its `helpers` and theirs. T3 names no model for a helper, and counts none at all in Antigravity, so their
+tokens (`helperTokens`) come from the program's own files: Claude Code's subagents/*.jsonl and Antigravity's conversations/*.db. A helper file counts when it was written to since TIME. The price of
+a token is what T3 charged for that model in those days, else PRICES below. `dollars` and `helperDollars` are null when a helper's model has no price (`unpriced` names it) or the program is another one.
 
 It reads T3's database without writing to it, and shows no message text. Exit 0: done, or T3 has no cost for those days. Exit 1: T3 is
 missing or keeps its records in another way; it says what is missing and prints no figure. Exit 2: a day it cannot read.
@@ -15,6 +17,7 @@ missing or keeps its records in another way; it says what is missing and prints 
 import argparse
 import collections
 import datetime
+import glob
 import json
 import os
 import re
@@ -24,6 +27,7 @@ import sys
 
 PROVIDERS = {"claudeAgent": "claude"}   # T3's cost and T3's database use the same name for every other provider
 KINDS = ("input", "cacheRead", "cacheWrite", "output")
+PRICES = {"gemini-4-hydrogen": (1.50, 0.075, 0, 7.50)}   # dollars for a million tokens of each kind, for a model T3 has no price for: the public list price, read on 2026-12-25. T3's own price wins
 ALWAYS_NAME_A_MODEL = ("claude", "antigravity")
 SEAT = re.compile(r"(?:.*\n){0,4}?Seat:[ \t]*([a-z-]+)", re.I)   # a delegated thread has two lines before it; further down it may be a quoted brief
 SAME_ROLE = {"reviewers": "reviewer", "fast-ship": "lead"}   # "Seat: Fast-Ship Lead"
@@ -40,6 +44,9 @@ FIRST_MESSAGE = """
     where thread_id = ? and role = 'user' order by created_at, message_id limit 1"""
 
 
+NATIVE = "select driver, json_extract(payload_json, '$.nativeThreadRef.nativeId') from orchestration_v2_projection_provider_threads where thread_id = ? and json_extract(payload_json, '$.nativeThreadRef.nativeId') is not null order by updated_at"
+
+
 class Stop(Exception):
     """T3 is missing, or its records are not as this command knows them."""
 
@@ -51,7 +58,7 @@ def need(record, field, where):
 
 
 def read_cost(t3):
-    """T3's total, {(day, provider, model): {kind: dollars}} and the number of records T3 had no price for, from the running `t3 usage cost`."""
+    """T3's total, {(day, provider, model): {kind: dollars}}, the number of records T3 had no price for and T3's rows as they are, from the running `t3 usage cost`."""
     out, err = t3.communicate()
     if t3.returncode:
         raise Stop("t3 usage cost failed: %s" % ((err or out).strip().splitlines() or ["exit %d" % t3.returncode])[-1])
@@ -79,7 +86,109 @@ def read_cost(t3):
     total = need(answer, "costUsd", where)
     if abs(total - added) >= 0.005:
         raise Stop("the rows of t3 usage cost add up to $%.2f, but its total is $%.2f" % (added, total))
-    return total, costs, need(answer, "unpricedRecords", where)
+    return total, costs, need(answer, "unpricedRecords", where), answer["buckets"]
+
+
+def fields(data):
+    """The (number, value) pairs of one protobuf message: a number, or bytes for text and for a message inside it."""
+    at = 0
+
+    def number():
+        nonlocal at
+        value = shift = 0
+        while True:
+            byte = data[at]
+            at, value, shift = at + 1, value | (byte & 127) << shift, shift + 7
+            if byte < 128:
+                return value
+    while at < len(data):
+        key = number()
+        size = {0: 0, 1: 8, 5: 4}.get(key & 7)
+        if size is None:
+            if key & 7 != 2:
+                raise ValueError("not a protobuf message")
+            size = number()
+        yield key >> 3, data[at:at + size] if size else number() if key & 7 == 0 else b""
+        at += size
+
+
+def claude_helpers(native, after):
+    """[{model: {kind: tokens}}], one for each helper of that Claude Code session. A message stands in the file once for each of its parts, each time with the same count."""
+    for path in glob.glob(os.path.join(os.path.expanduser("~/.claude/projects/*"), glob.escape(native), "subagents", "**", "*.jsonl"), recursive=True):
+        messages = {}
+        if os.path.getmtime(path) < after:
+            continue
+        with open(path, encoding="utf-8") as lines:
+            for line in lines:
+                message = json.loads(line).get("message") or {}
+                if message.get("usage"):
+                    messages[message.get("id")] = message
+        used = collections.defaultdict(collections.Counter)
+        for message in messages.values():
+            usage = message["usage"]
+            used[message["model"]].update(input=usage["input_tokens"], cacheRead=usage.get("cache_read_input_tokens") or 0, cacheWrite=usage.get("cache_creation_input_tokens") or 0, output=usage["output_tokens"])
+        yield used
+
+
+def antigravity_helpers(native, after):
+    """The same for an Antigravity conversation. Each helper, also a helper's helper, has a file of its own that names the conversation it all began in (field 6)."""
+    home = os.environ.get("T3CODE_HOME") or os.path.expanduser("~/.t3")
+    for path in glob.glob(os.path.join(home, "userdata/providers/antigravity/*/antigravity-acp/conversations/*.db")):
+        if os.path.basename(path) == native + ".db" or max(os.path.getmtime(p) for p in (path, path + "-wal") if os.path.exists(p)) < after:
+            continue
+        db = sqlite3.connect("file:%s?mode=ro" % path, uri=True)
+        try:
+            if not any((6, native.encode()) in fields(blob) for (blob,) in db.execute("select data from trajectory_metadata_blob")):
+                continue
+            used, model = collections.defaultdict(collections.Counter), "a model without a name"
+            for (blob,) in db.execute("select data from gen_metadata order by idx"):
+                call = dict(fields(dict(fields(blob)).get(1, b"")))
+                count = dict(fields(call.get(4, b"")))
+                if count:
+                    model = call[19].decode() if call.get(19) else model   # now and then a call leaves it out
+                    used[model].update(input=count.get(2, 0), cacheRead=count.get(5, 0), cacheWrite=0, output=count.get(3, 0))
+            yield used
+        finally:
+            db.close()
+
+
+HELPERS = {"claudeAgent": claude_helpers, "antigravity": antigravity_helpers}
+
+
+def price_of(model, buckets):
+    """What a token of each kind costs: T3's own dollars for the model over its tokens, else PRICES. None when neither knows it. A kind T3 saw no token of costs nothing here."""
+    dollars, count = collections.Counter(), collections.Counter()
+    for row in buckets:
+        if row["model"] == model and row.get("costUsd"):
+            totals = need(row, "totals", "a row of t3 usage cost")
+            dollars.update(row["categoryCostUsd"])
+            count.update(input=totals["uncachedInputTokens"], cacheRead=totals["cachedInputTokens"], cacheWrite=totals["cacheCreationTokens"], output=totals["outputTokens"])
+    if dollars:
+        return {kind: dollars[kind] / count[kind] if count[kind] else 0 for kind in KINDS}
+    known = next((prices for name, prices in PRICES.items() if model.startswith(name)), None)
+    return known and {kind: price / 1e6 for kind, price in zip(KINDS, known)}
+
+
+def helper_cost(one, buckets):
+    """The helpers of one thread: how many, their tokens, their dollars, and the models without a price."""
+    unknown = {"helpers": None, "helperTokens": one["helperTokens"], "helperDollars": None, "unpriced": []}
+    if one["driver"] not in HELPERS:
+        return unknown
+    try:
+        helpers = [used for native in one["natives"] for used in HELPERS[one["driver"]](native, one["afterSeconds"])]
+    except (sqlite3.Error, OSError, ValueError, LookupError, TypeError, AttributeError) as error:
+        print("role-cost: the files of the helpers cannot be read as before: %s: %s" % (type(error).__name__, error), file=sys.stderr)
+        return unknown
+    if one["helperTokens"] and not helpers:
+        return unknown   # T3 counted helper work, and there is no file of it
+    used = collections.defaultdict(collections.Counter)
+    for helper in helpers:
+        for model, count in helper.items():
+            used[model].update(count)
+    prices = {model: price_of(model, buckets) for model in used}
+    unpriced = sorted(model for model, price in prices.items() if price is None and sum(used[model].values()))
+    return {"helpers": len(helpers), "helperTokens": sum(sum(count.values()) for count in used.values()), "unpriced": unpriced,
+            "helperDollars": None if unpriced else round(sum(count[kind] * prices[model][kind] for model, count in used.items() if prices[model] for kind in KINDS), 2)}
 
 
 def role_of(db, thread, driver, instance):
@@ -95,7 +204,7 @@ def role_of(db, thread, driver, instance):
 
 def read_turns(since, until, one=None):
     """{(day, provider): {model or None: {role: {kind: tokens}}}}, the number of finished turns, and how many of them have no token count.
-    With `one` (a Counter with a thread and a time) that thread's turns since then have the role "this", every other turn "others", and it counts them and the tokens of their helpers."""
+    With `one` (a thread and a time) that thread's turns since then have the role "this", every other turn "others", and it counts them and the tokens of their helpers."""
     path = os.path.join(os.environ.get("T3CODE_HOME") or os.path.expanduser("~/.t3"), "userdata", "statev2.sqlite")
     if not os.path.isfile(path):
         raise Stop("T3's database is not at %s" % path)
@@ -105,6 +214,10 @@ def read_turns(since, until, one=None):
     try:
         db = sqlite3.connect("file:%s?mode=ro" % path.replace("%", "%25").replace("?", "%3f").replace("#", "%23"), uri=True)
         turns = db.execute(TURNS, (since.isoformat(), since.isoformat(), (until + datetime.timedelta(days=1)).isoformat())).fetchall()
+        if one:
+            for driver, native in db.execute(NATIVE, (one["thread"],)):
+                one["driver"] = driver
+                one["natives"].add(native)
         for thread, day, usage, driver, instance, done in turns:
             usage = json.loads(usage) if usage else None
             this = one and thread == one["thread"] and done >= one["after"]
@@ -216,8 +329,8 @@ def main():
     if days.thread:
         after = days.after and days.after.astimezone(datetime.timezone.utc)
         days.since = after.date() if after else days.since
-        one = collections.Counter(turns=0, helperTokens=0, turnsWithoutTokens=0)
-        one["thread"], one["after"] = days.thread, after.strftime("%Y-%m-%dT%H:%M:%S") if after else str(days.since)
+        one = {"turns": 0, "helperTokens": 0, "turnsWithoutTokens": 0, "driver": None, "natives": set(), "thread": days.thread, "after": after.strftime("%Y-%m-%dT%H:%M:%S") if after else str(days.since)}
+        one["afterSeconds"] = (after or datetime.datetime.combine(days.since, datetime.time(), datetime.timezone.utc)).timestamp()
     if days.since > days.until:
         parser.error("--since %s is after --until %s" % (days.since, days.until))
     t3 = None
@@ -229,10 +342,12 @@ def main():
             raise Stop("t3 cannot be started: %s" % ("command not found" if isinstance(error, FileNotFoundError) else error.strerror))
         turns = read_turns(days.since, days.until, one)
         if one:
-            dollars = round(share(read_cost(t3)[1], turns[0])["this"], 2)
-            print(json.dumps({"dollarsWithoutHelpers": dollars, **{key: one[key] for key in ("turns", "helperTokens", "turnsWithoutTokens")}}))
+            _, costs, _, buckets = read_cost(t3)
+            own, helpers = round(share(costs, turns[0])["this"], 2), helper_cost(one, buckets)
+            total = None if helpers["helperDollars"] is None else round(own + helpers["helperDollars"], 2)
+            print(json.dumps({"dollars": total, "dollarsWithoutHelpers": own, **helpers, "turns": one["turns"], "turnsWithoutTokens": one["turnsWithoutTokens"]}))
         else:
-            report(days.since, days.until, *read_cost(t3), *turns)
+            report(days.since, days.until, *read_cost(t3)[:3], *turns)
     except Stop as stop:
         print("role-cost: %s." % stop, file=sys.stderr)
         return 1
