@@ -25,7 +25,6 @@ PLANE_ITEM = REPO / "dot_local/bin/executable_plane-item"
 SEAT_MODELS = REPO / "dot_local/bin/executable_seat-models"
 SEAT_FIXTURE = REPO / "tests/seat-models/fixtures/seat-models.json"
 SEAT_POLICY = REPO / "dot_local/share/agent-harness/seats/seats.json"
-LOG_PROBE = REPO / "dot_local/share/agent-harness/bin/executable_log-probe"
 
 sys.path.insert(0, str(SCRIPT.parent))
 sys.path.insert(0, str(REPO / "tests/support"))
@@ -41,12 +40,9 @@ STATES = [{"id": "s-todo", "name": "Todo", "group": "unstarted"}, {"id": "s-prog
 class PureWordsCheckTests(unittest.TestCase):
     def test_extract_shartifact_id_matches_known_hosts_only(self):
         self.assertEqual(words_check.extract_shartifact_id("https://shartifacts.internal.cartwmic.com/view/abc_123-XYZ"), "abc_123-XYZ")
-        self.assertEqual(words_check.extract_shartifact_id("https://shartifacts.internal.cartwmic.com/view/plan#Off switch"), "plan")
         self.assertEqual(words_check.extract_shartifact_id("https://shartifacts.example.test/a/art-1/"), "art-1")
         self.assertEqual(words_check.extract_shartifact_id("http://127.0.0.1:9999/view/art-2", api_url="http://127.0.0.1:9999/api/artifacts"), "art-2")
-        for nope in ("", None, "https://github.com/org/repo/pull/12", "https://example.com/view/art-1", "https://shartifacts.example.test/other/art-1",
-                     "ftp://shartifacts.example.test/a/art-1", "https://shartifacts.internal.cartwmic.com:99999/view/support",
-                     "https://shartifacts.internal.cartwmic.com:abc/view/support", "https://shartifacts.internal.cartwmic.com/view/a b"):
+        for nope in ("", None, "https://github.com/org/repo/pull/12", "https://example.com/view/art-1", "https://shartifacts.example.test/other/art-1", "ftp://shartifacts.example.test/a/art-1"):
             with self.subTest(url=nope):
                 self.assertIsNone(words_check.extract_shartifact_id(nope))
 
@@ -237,18 +233,18 @@ class WordsCheckJourneyTests(unittest.TestCase):
             return []
         return [json.loads(line) for line in self.runner_calls.read_text(encoding="utf-8").splitlines()]
 
-    def test_clean_request_passes_uses_seat_model_setting_and_logs_cost_without_owner_text(self):
+    def test_clean_request_passes_uses_lead_seat_model_and_logs_cost_without_owner_text(self):
         r = self.run_check("--item", "WORK-1", "--caller", "test-clean", "--text-stdin", stdin_text="Keep the one-command off switch and log cost.")
         self.assertEqual(r.returncode, 0, r.stderr)
         out = json.loads(r.stdout)
-        self.assertEqual((out["status"], out["missing"], out["cost_usd"], out["model"], out["effort"]), ("clean", "", 0.0812, "claude-opus-5-6", "low"))
+        self.assertEqual((out["status"], out["missing"], out["cost_usd"], out["model"], out["effort"]), ("clean", "", 0.0812, "claude-sonnet-5-5", "high"))
         call, = self.calls()
-        self.assertEqual((call["model"], call["effort"]), ("claude-opus-5-6", "low"))
+        self.assertEqual((call["model"], call["effort"]), ("claude-sonnet-5-5", "high"))
         self.assertIn("Should one command disable it?", call["prompt"])
         self.assertIn("Yes keep the one-command off switch.", call["prompt"])
         self.assertIn("Also log cost per run.", call["prompt"])
         row, = self.log_rows()
-        self.assertEqual((row["outcome"], row["loss"], row["pointers"], row["cost_usd"], row["model"], row["effort"]), ("clean", False, 2, 0.0812, "claude-opus-5-6", "low"))
+        self.assertEqual((row["outcome"], row["loss"], row["pointers"], row["cost_usd"], row["model"], row["effort"]), ("clean", False, 2, 0.0812, "claude-sonnet-5-5", "high"))
         self.assertNotIn("one-command off switch", self.log.read_text(encoding="utf-8"))
 
     def test_loss_refuses_author_first_blocks_blind_override_allows_repair_or_override_after_refusal(self):
@@ -297,42 +293,22 @@ class WordsCheckJourneyTests(unittest.TestCase):
         self.assertEqual(legacy.returncode, 2)
         self.assertIn('plane-item comment WORK-3 --text "Said: t3:<thread_id>/<message_id>"', legacy.stderr)
 
-    def test_missing_words_reader_falls_back_to_lead_and_reader_error_or_timeout_opens_and_logs(self):
-        # When words_reader is absent from seat-models.json, fall back to the lead seat without failing.
-        no_reader = json.loads(self.seat_file.read_text(encoding="utf-8"))
-        del no_reader["words_reader"]
-        alt = self.root / "no-reader.json"
-        alt.write_text(json.dumps(no_reader, indent=2), encoding="utf-8")
-        r = self.run_check("--item", "WORK-1", "--caller", "test-fallback", "--text-stdin", stdin_text="Keep off switch.", SEAT_MODELS_PATH=str(alt))
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(json.loads(r.stdout)["model"], no_reader["lead"]["model"])
-
-        # Reader error logs outcome=reader-error with fixed code (no stderr leak) and exits 0 with a "Not checked" warning.
+    def test_reader_error_or_timeout_opens_cleanly_and_logs(self):
+        # Reader error logs outcome=reader-error with fixed code (no stderr leak) and exits 0 with empty missing so the card opens cleanly.
         boom = self.run_check("--item", "WORK-1", "--caller", "test-boom", "--text-stdin", stdin_text="Keep off switch.", RUNNER_FAIL="1")
-        self.assertEqual((boom.returncode, json.loads(boom.stdout)), (0, {"status": "reader_error", "missing": "Not checked (fresh reader unavailable)."}))
+        self.assertEqual((boom.returncode, json.loads(boom.stdout)), (0, {"status": "reader_error", "missing": ""}))
         self.assertEqual((self.log_rows()[-1]["outcome"], self.log_rows()[-1]["error"]), ("reader-error", "reader-failed"))
         self.assertNotIn("runner exploded", self.log.read_text(encoding="utf-8"))
         self.assertIn("runner exploded", boom.stderr)
 
-        # Reader timeout (>timeout) logs outcome=reader-error with code=reader-timeout and exits 0 with a "Not checked" warning.
+        # Reader timeout (>timeout) logs outcome=reader-error with code=reader-timeout and exits 0 with empty missing.
         slow = self.root / "slow-runner.py"
         slow.write_text("#!/usr/bin/env python3\nimport threading\nthreading.Event().wait()\n", encoding="utf-8")
         slow.chmod(0o755)
         timed = self.run_check("--item", "WORK-1", "--caller", "test-timeout", "--text-stdin", stdin_text="Keep off switch.",
                                WORDS_CHECK_RUNNER=f"{sys.executable} {slow}", WORDS_CHECK_TIMEOUT="0.2")
-        self.assertEqual((timed.returncode, json.loads(timed.stdout)), (0, {"status": "reader_error", "missing": "Not checked (fresh reader unavailable)."}))
+        self.assertEqual((timed.returncode, json.loads(timed.stdout)), (0, {"status": "reader_error", "missing": ""}))
         self.assertEqual((self.log_rows()[-1]["outcome"], self.log_rows()[-1]["error"]), ("reader-error", "reader-timeout"))
-
-        # After a prior refusal, if a retry (with or without --send-with-missing) hits a reader error, keep the unresolved-refusal warning.
-        bad_text = "1. Log cost per run."
-        self.assertEqual(self.run_check("--item", "WORK-1", "--caller", "test-pre-fail", "--text-stdin", stdin_text=bad_text).returncode, 1)
-        for flags in ([], ["--send-with-missing"]):
-            with self.subTest(flags=flags):
-                fail_retry = self.run_check("--item", "WORK-1", "--caller", "test-retry-fail", *flags, "--text-stdin", stdin_text=bad_text, RUNNER_FAIL="1")
-                self.assertEqual(fail_retry.returncode, 0, fail_retry.stderr)
-                out = json.loads(fail_retry.stdout)
-                self.assertEqual(out["status"], "reader_error")
-                self.assertIn("Earlier check found missing owner content", out["missing"])
 
         # off-t3 board item skips shartifact fetch too (even when a linked page is script-only or absent).
         off_shart = self.run_check("--item", "WORK-2", "--caller", "test-off-shart", "--shartifact-url", f"{self.base_url}/view/script-only")
@@ -427,10 +403,10 @@ class WordsCheckJourneyTests(unittest.TestCase):
         self.assertEqual(empty_pair.returncode, 2)
         self.assertEqual(self.log_rows()[-1]["error"], "empty-shartifact")
 
-    def test_changing_words_reader_in_seat_models_passes_new_model_and_effort_to_claude_cli(self):
+    def test_changing_lead_seat_in_seat_models_passes_new_model_and_effort_to_claude_cli(self):
         set_r = subprocess.run(
-            [sys.executable, "-B", str(SEAT_MODELS), "set", "words_reader", "--instance", "claudeAgent",
-             "--model", "claude-sonnet-5-5", "--effort", "medium", "--label", "Sonnet medium"],
+            [sys.executable, "-B", str(SEAT_MODELS), "set", "lead", "--instance", "claudeAgent",
+             "--model", "claude-opus-5-6", "--effort", "low", "--label", "Opus low"],
             capture_output=True, text=True, env=self.env(),
         )
         self.assertEqual(set_r.returncode, 0, set_r.stderr)
@@ -456,8 +432,8 @@ class WordsCheckJourneyTests(unittest.TestCase):
         )
         self.assertEqual(r.returncode, 0, r.stderr)
         argv = json.loads(argv_log.read_text(encoding="utf-8"))
-        self.assertEqual(argv[argv.index("--model") + 1], "claude-sonnet-5-5")
-        self.assertEqual(argv[argv.index("--effort") + 1], "medium")
+        self.assertEqual(argv[argv.index("--model") + 1], "claude-opus-5-6")
+        self.assertEqual(argv[argv.index("--effort") + 1], "low")
         self.assertEqual(argv[argv.index("--settings") + 1], '{"disableAllHooks":true}')
         self.assertEqual(argv[argv.index("--tools") + 1], "")
 

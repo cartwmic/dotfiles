@@ -8,10 +8,12 @@ and personal carries the native T3 escalation paragraph. Skipped when chezmoi is
 """
 
 import functools
+import io
 import json
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -19,6 +21,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/support"))
 import source_slice  # noqa: E402  (a render reads a slice of the source: only the templates its text reaches)
+import source_tree  # noqa: E402
 INSTR = ROOT / "dot_local" / "share" / "agent-harness" / "canonical" / "instructions"
 TEMPLATES = {
     "claude": ROOT / "dot_claude" / "CLAUDE.md.tmpl",
@@ -127,6 +130,7 @@ OWNERSHIP = (
 )
 NO_SANDBOX = ("Do not add sandboxing or require it as a condition of work unless Michael explicitly asks for it. "
               "Respect existing access controls and task permissions.")
+BLOOD_DEFAULT = "New programs are written in Blood; name the reason when one is not."
 SCHEDULE_HEADING = "## Scheduled work"
 SCHEDULE_RULE = (
     "A schedule is agent work if a run starts or messages a model. On personal hosts, standing agent schedules run "
@@ -348,6 +352,34 @@ class InstructionProfileTests(unittest.TestCase):
                 with self.subTest(harness=name, profile=profile):
                     text = render(template, profile)
                     self.assertEqual(text.split("\n").count(NO_SANDBOX), int(profile == "personal"))
+
+    def test_the_blood_default_rule_is_in_every_personal_render_only(self):
+        # Nothing about Blood may reach axon-work-computer or termux without explicit word.
+        self.assertEqual(render(GEMINI, "personal").split("\n").count(BLOOD_DEFAULT), 1)
+        for name, template in {**TEMPLATES, "cursor": CURSOR, "worker": WORKER}.items():
+            for profile in ("personal", "axon-work-computer", "termux"):
+                with self.subTest(harness=name, profile=profile):
+                    text = render(template, profile)
+                    self.assertEqual(text.split("\n").count(BLOOD_DEFAULT), int(profile == "personal"))
+                    if profile != "personal":
+                        self.assertNotIn("blood", text.lower())
+        principles = (ROOT / "dot_local" / "share" / "agent-harness" / "design-principles.md").read_text(encoding="utf-8")
+        self.assertNotIn("blood", principles.lower())
+        # Scan every managed file rendered for axon-work-computer (via chezmoi archive) to prove zero Blood references reach the work computer,
+        # and confirm profile-personal.md is excluded outside personal.
+        for goos in ("darwin", "linux"):
+            cm = source_tree.ScratchChezmoi("axon-work-computer")
+            override = json.dumps({"profile": "axon-work-computer", "chezmoi": {"os": goos}, **WORK_DATA})
+            res = cm.run("archive", "--format=tar", "--override-data", override, check=True)
+            names = set()
+            with tarfile.open(fileobj=io.BytesIO(res.stdout), mode="r:") as tf:
+                for member in tf.getmembers():
+                    if member.isfile():
+                        names.add(member.name)
+                        data = tf.extractfile(member).read()
+                        self.assertNotIn(b"blood", data.lower(), f"{goos}: {member.name}")
+            self.assertGreater(len(names), 100)
+            self.assertNotIn(".local/share/agent-harness/canonical/instructions/profile-personal.md", names, goos)
 
     def test_personal_seat_section_points_at_the_file_and_has_no_table(self):
         for name, template in {**TEMPLATES, "cursor": CURSOR, "gemini": GEMINI, "worker": WORKER}.items():

@@ -67,7 +67,7 @@ class Backend(BaseHTTPRequestHandler):
             if not results:
                 delta = {"role": "assistant", "tool_calls": [{
                     "index": 0, "id": "proof-search", "type": "function",
-                    "function": {"name": "web_search", "arguments": json.dumps({"query": "Find the scripted fact"})},
+                    "function": {"name": self.server.search_name, "arguments": json.dumps({"query": "Find the scripted fact"})},
                 }]}
                 reason = "tool_calls"
             else:
@@ -85,7 +85,7 @@ class Backend(BaseHTTPRequestHandler):
         pass
 
 
-def prove_pi(profile: str, config: str) -> None:
+def prove_pi(profile: str, config: str, *, excluded=False) -> None:
     with tempfile.TemporaryDirectory(prefix="pi-web-search-proof-") as temporary:
         root = Path(temporary)
         agent = root / ".pi/agent"
@@ -103,10 +103,12 @@ def prove_pi(profile: str, config: str) -> None:
         auth.chmod(0o600)
         server = ThreadingHTTPServer(("127.0.0.1", 0), Backend)
         server.requests = []
+        server.search_name = "claude_web_search" if excluded else "web_search"
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         base = f"http://127.0.0.1:{server.server_port}"
-        (agent / "models.json").write_text(json.dumps({"providers": {"web-search-proof": {
+        provider = "work-llm" if excluded else "web-search-proof"
+        (agent / "models.json").write_text(json.dumps({"providers": {provider: {
             "api": "openai-completions", "apiKey": "dummy-proof-key", "baseUrl": base + "/v1",
             "models": [{"id": "scripted", "reasoning": False, "input": ["text"],
                         "contextWindow": 32000, "maxTokens": 512}],
@@ -134,11 +136,20 @@ def prove_pi(profile: str, config: str) -> None:
         command = [shutil.which("pi"), "--mode", "json", "--no-session", "--offline", "--approve",
                    "--no-context-files", "--no-extensions", "--no-skills", "--no-prompt-templates",
                    "--no-themes", "--extension", str(fixture), "--extension", str(extension / "index.ts"),
-                   "--provider", "web-search-proof", "--model", "web-search-proof/scripted",
-                   "--tools", "web_search", "Find the scripted fact using web_search, then cite its source."]
+                   "--provider", provider, "--model", provider + "/scripted",
+                   "--exclude-tools" if excluded else "--tools", "web_search",
+                   "Find the scripted fact using web_search, then cite its source."]
         try:
             result = subprocess.run(command, cwd=root, env=env, text=True, capture_output=True, timeout=60)
             require(result.returncode == 0, f"Pi failed: {result.stderr}")
+            if excluded:
+                require(server.requests, "Expected a model request")
+                for route, body in server.requests:
+                    require(route != "/codex/responses", "An excluded search reached the backend")
+                    names = {tool["function"]["name"] for tool in body.get("tools", [])}
+                    require(not names.intersection({"web_search", "claude_web_search"}), "Excluded search still offered")
+                print("PASS: excluding web_search also disables the alias and sends no search")
+                return
             events = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
             messages = [e["message"] for e in events if e.get("type") == "message_end"]
             final = [m for m in messages if m.get("role") == "assistant"][-1]
@@ -189,6 +200,8 @@ def main() -> None:
         require(invalid.returncode != 0, "Modifier did not reject non-object config")
         print(f"PASS: {profile} modifier preservation, bootstrap, idempotence, invalid-input rejection")
         prove_pi(profile, config)
+        if profile == "axon-work-computer":
+            prove_pi(profile, config, excluded=True)
 
 
 if __name__ == "__main__":

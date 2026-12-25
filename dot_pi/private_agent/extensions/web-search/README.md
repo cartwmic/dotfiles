@@ -24,8 +24,7 @@ Responses path follows the ChatGPT Codex `web_search` tool used by community
 extensions such as Leechael `pi-codex-search`.
 
 The session model (`PI_PROVIDER`) is independent of the search backend.
-The work LLM gateway providers (`work-anthropic`, `work-glm`) only alias
-the search tool name to `claude_web_search`.
+Gateway Claude sessions use the search alias `claude_web_search`.
 
 Do not put tokens in this file or in chezmoi source.
 
@@ -160,12 +159,12 @@ the page body. Claude is prompted to return content, not commentary.
 ### Private-gateway alias
 
 Both search aliases and `web_fetch` are registered, but the active set omits
-`web_fetch` while Codex is configured. When the active model provider is one of
-`WEB_SEARCH_ALIAS_PROVIDERS` (`work-anthropic` and `work-glm`, both on the work LLM
-gateway), the search tool name in the active set is
-`claude_web_search` instead of `web_search`. Session start and model changes keep
-the alias in sync. Callers still want search-vs-fetch behavior; only the search
-tool **name** changes.
+`web_fetch` while Codex is configured. The providers
+`work-anthropic`, `work-glm` and `work-llm` use `claude_web_search`, except that
+`work-llm` models using the Responses API keep `web_search`. Session start and
+model changes select the matching name. When restricting tools across models,
+use `--tools web_search,claude_web_search` so Pi registers both names.
+Excluding `web_search` disables both names.
 
 This alias is not cosmetic. The gateway intercepts any tool literally named
 `web_search` as a server-side tool and answers via its OpenAI-completions shim,
