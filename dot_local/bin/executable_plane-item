@@ -63,7 +63,7 @@ DEFAULT_OP_HELPER = "~/.local/user_scripts/op_read_cached.sh"
 OP_KEY_REF = "op://developer/Plane API token/credential"
 PROJECT = r"[A-Za-z][A-Za-z0-9]*"
 ITEM = re.compile("(%s)-([0-9]+)" % PROJECT)
-MESSAGE_PTR = re.compile(r"(?<![A-Za-z0-9._:/-])t3:([A-Za-z0-9._:-]{1,200})/([A-Za-z0-9._:%-]+)")
+MESSAGE_PTR = re.compile(r"(?<![A-Za-z0-9._:/-])t3:([A-Za-z0-9._:%-]{1,200})/([A-Za-z0-9._:%-]+)")
 SAID_LINE = re.compile(r"(?im)^said:[ \t]*(.*)$")
 OFF_T3 = re.compile(r"^off-t3:\s*(\S.*)$", re.I | re.S)
 TIMEOUT_SECONDS = 30
@@ -86,16 +86,16 @@ def parse_message_pointers(text):
 
 
 def normalize_said(values):
-    """Validate and join repeatable `--said` values onto one line. Requires at least one `t3:<thread_id>/<message_id>` pointer, or `off-t3: <where>`."""
+    """Validate and join repeatable `--said` values onto one line. Each repeated value needs a `t3:<thread_id>/<message_id>` pointer, or use a single `off-t3: <where>`."""
     parts = [" ".join(v.split()) for v in (values if isinstance(values, (list, tuple)) else [values]) if isinstance(v, str) and v.strip()]
     if not parts:
         raise Usage("--said must name at least one T3 message pointer as t3:<thread_id>/<message_id>, or 'off-t3: <where>' for an ask outside T3")
-    joined = ", ".join(parts)
-    if parse_message_pointers(joined):
-        return joined
-    if len(parts) == 1 and OFF_T3.match(parts[0]):
+    if len(parts) == 1 and OFF_T3.match(parts[0]) and not parse_message_pointers(parts[0]):
         return parts[0]
-    raise Usage("--said must include at least one T3 message pointer as t3:<thread_id>/<message_id> (repeatable), or start with 'off-t3: <where>' for an ask outside T3")
+    for idx, part in enumerate(parts, 1):
+        if not parse_message_pointers(part):
+            raise Usage("--said value #%d must include a T3 message pointer as t3:<thread_id>/<message_id> (or use one 'off-t3: <where>' for an ask outside T3)" % idx)
+    return ", ".join(parts)
 
 
 def extract_said_messages(description, comments=()):

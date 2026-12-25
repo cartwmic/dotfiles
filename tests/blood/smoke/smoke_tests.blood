@@ -1,0 +1,18 @@
+namespace smoke
+
+test "clamp_nonneg handles negative, in-range, and above-ceiling values" {
+    assert clamp_nonneg(-5, 10u64) == 0u64
+    assert clamp_nonneg(0, 10u64) == 0u64
+    assert clamp_nonneg(7, 10u64) == 7u64
+    assert clamp_nonneg(42, 10u64) == 10u64
+}
+
+test "clamp_nonneg always stays within ceiling" (seed: u64, mut random: std.Tape) {
+    let raw = random.pick(2000u64).to_i64() - 1000
+    let ceiling = random.pick(500u64)
+    let out = clamp_nonneg(raw, ceiling)
+    assert out <= ceiling
+    if raw <= 0 {
+        assert out == 0u64
+    }
+}
