@@ -62,6 +62,15 @@ class SkillFolderTest(unittest.TestCase):
         self.assertIn("correct the report by cutting or correcting the sentence; add one only if the reader needs something that is missing.", personal)
         self.assertNotRegex(personal, r"(?i)two (independent|read-only)|both (readers|reviewers|sets)|resolve all findings|addresses findings")
 
+    def test_work_audit_has_no_board_client_or_board_verdict(self):
+        template = support.source("scripts/standing.py").read_text()
+        work = re.sub(r'{{ if eq \.profile "personal" }}(.*?)(?:{{ else }}(.*?))?{{ end }}', r"\2", template, flags=re.S)
+        self.assertNotIn("{{", work)
+        compile(work, "standing.py", "exec")
+        for needle in ("plane-item", "On the board:"):
+            self.assertFalse(needle in work, needle)
+            self.assertIn(needle, (SCRIPTS / "standing.py").read_text())
+
     def test_the_standing_check_asks_one_question_and_a_green_test_does_not_answer_it(self):
         def text(profile):
             branch = r"\1" if profile == "personal" else r"\2"
