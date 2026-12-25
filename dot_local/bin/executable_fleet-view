@@ -379,8 +379,24 @@ def need_of(row):
     else:
         text = first_sentence((question.splitlines() or [""])[0])
         folded = [card for card in row.get("folded_cards") or [] if isinstance(card, dict)]
-        cards = [strip_card_key(str(card.get("question") or ""), card.get("card_key")) for card in folded]
-        text = next((s for s in [text] + [first_sentence(card) for card in cards] if is_plain(s)), text)
+        cards = []
+        for card in folded:
+            cq = strip_card_key(str(card.get("question") or "").strip(), card.get("card_key"))
+            cm = flat(card.get("missing")) if isinstance(card.get("missing"), str) and card.get("missing").strip() else ""
+            if cm:
+                cq = cq.removesuffix(" Missing: " + cm)
+            if cq.rfind(" Recommendation: ") > 0:
+                cq = cq[: cq.rfind(" Recommendation: ")].strip()
+            if cq:
+                cards.append(cq)
+        plain_text = next((s for s in [text] + [first_sentence(card) for card in cards] if is_plain(s)), None)
+        if plain_text is not None:
+            text = plain_text
+        elif cards:
+            text = first_sentence(cards[0])
+        extra = [c for c in cards if c not in question]
+        if extra:
+            question = "\n".join(([question] if question else []) + extra)
         if not missing:
             folded_missing = list(dict.fromkeys(flat(card.get("missing")) for card in folded if isinstance(card.get("missing"), str) and card.get("missing").strip()))
             if folded_missing:

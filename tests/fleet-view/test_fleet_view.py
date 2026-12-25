@@ -287,10 +287,17 @@ class Text(unittest.TestCase):
         }
         self.assertEqual(shown(colon_card)[:3], ("question", "Urgent: replace the battery?", "Yes: it is low."))
         folded_colon = gate_entry("r-fc", "plan", "approve-plan-r4 `x`", folded=[{"runId": "r-c2", "question": "Payroll: approve rollback?"}])
-        self.assertEqual(fleet_view.strip_card_key("Payroll: approve rollback?"), "Payroll: approve rollback?")
-        self.assertNotEqual(fleet_view.need_of(folded_colon)["text"], "approve rollback?")
+        self.assertEqual(fleet_view.need_of(folded_colon)["text"], "Payroll: approve rollback?")
         folded_plain = gate_entry("r-fp", "plan", "approve-plan-r5 `x`", folded=[{"runId": "r-c3", "question": "Catch me up on a phone: approve rollback?"}])
         self.assertEqual(fleet_view.need_of(folded_plain)["text"], "Catch me up on a phone: approve rollback?")
+        folded_lower = gate_entry("r-fl", "plan", "approve-plan-r6 `x`", folded=[{"runId": "r-c4", "card_key": "rollback-20261225-1", "question": "dotfiles: roll back now? Recommendation: Yes: broken."}], recommendation="")
+        need_lower = fleet_view.need_of(folded_lower)
+        self.assertEqual(need_lower["text"], "dotfiles: roll back now?")
+        self.assertEqual(need_lower["question"], "approve-plan-r6 `x`\ndotfiles: roll back now?")
+        folded_both = gate_entry("r-fb", "plan", "Approve plan?", folded=[{"runId": "r-c5", "card_key": "rollback-20261225-2", "question": "dotfiles: roll back now? Recommendation: Yes."}], recommendation="Yes.")
+        need_both = fleet_view.need_of(folded_both)
+        self.assertEqual(need_both["text"], "Approve plan?")
+        self.assertEqual(need_both["question"], "Approve plan?\ndotfiles: roll back now?")
 
     def test_a_request_that_does_not_read_is_still_counted(self):
         for question in ("land-intent-%s: Approve this intent? {bad" % SHA_C, "land-intent-%s: Approve this intent? {}" % SHA_C,
