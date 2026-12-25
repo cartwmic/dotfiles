@@ -9,15 +9,17 @@
 # Setting GIT_CONFIG_SYSTEM to the 6-line `gitconfig` beside this wrapper (only maintenance.auto=false,
 # gc.auto=0, receive.autogc=false; never the host's /etc/gitconfig) covers every git command including
 # bare-repo `git-receive-pack` on a local push (git push unsets GIT_CONFIG_COUNT and GIT_CONFIG_PARAMETERS
-# before spawning git-receive-pack, but keeps GIT_CONFIG_SYSTEM). Because system config is the lowest
-# precedence layer, any test that explicitly enables maintenance in `.git/config`, GIT_CONFIG_GLOBAL,
-# GIT_CONFIG_COUNT, or `-c` wins automatically; CI_OFFLINE_ALLOW_GIT_MAINTENANCE=1 skips it altogether.
+# before spawning git-receive-pack, but keeps GIT_CONFIG_SYSTEM). Tests that isolate git from /etc/gitconfig
+# with GIT_CONFIG_SYSTEM=/dev/null still get this 6-line file (zero host config leaks in). Because system
+# config is the lowest precedence layer, any test that explicitly enables maintenance in `.git/config`,
+# GIT_CONFIG_GLOBAL, GIT_CONFIG_COUNT, or `-c` wins automatically, and a custom GIT_CONFIG_SYSTEM file is
+# left untouched.
 # shellcheck disable=SC1007
 set -e
 
 case $0 in */*) here=${0%/*} ;; *) here=. ;; esac
 
-if [ "${CI_OFFLINE_ALLOW_GIT_MAINTENANCE:-}" != 1 ] && [ -z "${GIT_CONFIG_SYSTEM:-}" ]; then
+if [ -z "${GIT_CONFIG_SYSTEM:-}" ] || [ "$GIT_CONFIG_SYSTEM" = /dev/null ]; then
   cfg=$here/gitconfig
   if [ ! -f "$cfg" ] && [ -L "$0" ]; then
     target=

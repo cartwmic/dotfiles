@@ -1467,6 +1467,19 @@ fi
 cg=${KGATE_CGROUP:-/sys/fs/cgroup}
 up0=; { read up0 _ < /proc/uptime; } 2>/dev/null
 say "running $*"
+{{- if eq .profile "personal" }}
+if [ -x "$ROOT/scripts/ci-offline/git" ]; then
+  case ":$PATH:" in
+    *":$ROOT/scripts/ci-offline:"*) ;;
+    *)
+      [ -n "${CI_OFFLINE_REAL_GIT:-}" ] || CI_OFFLINE_REAL_GIT=$(command -v git 2>/dev/null || true)
+      [ -n "${CI_OFFLINE_REAL_CHEZMOI:-}" ] || CI_OFFLINE_REAL_CHEZMOI=$(command -v chezmoi 2>/dev/null || true)
+      PATH="$ROOT/scripts/ci-offline:$PATH"
+      export PATH CI_OFFLINE_REAL_GIT CI_OFFLINE_REAL_CHEZMOI
+      ;;
+  esac
+fi
+{{- end }}
 ( cd "$CWD" && exec "$@" )
 code=$?
 up1=; { read up1 _ < /proc/uptime; } 2>/dev/null
@@ -1850,6 +1863,29 @@ def fetch_languages(languages, node, mise, folder, env, as_user, out):
                 os.symlink(at, link)
     # .../installs/go/1.23.12: the version that go@1.23 became
     return env, ["%s@%s" % (name.partition("@")[0], os.path.basename(at) or "?") for name, at in zip(languages, where)]
+{{- if eq .profile "personal" }}
+
+
+def ci_offline_env(root, base_env):
+    """When the repo carries scripts/ci-offline/git, prepend scripts/ci-offline to PATH (and record real git/chezmoi) so
+    `kgate test` and cluster jobs get the repo's offline/quiet wrappers automatically."""
+    if not root:
+        return base_env
+    offline = os.path.join(root, "scripts", "ci-offline")
+    if not (os.path.isfile(os.path.join(offline, "git")) and os.access(os.path.join(offline, "git"), os.X_OK)):
+        return base_env
+    env = dict(base_env)
+    parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
+    if offline not in parts:
+        clean_path = os.pathsep.join(p for p in parts if not p.rstrip("/").endswith("scripts/ci-offline"))
+        for var, tool in (("CI_OFFLINE_REAL_GIT", "git"), ("CI_OFFLINE_REAL_CHEZMOI", "chezmoi")):
+            if not env.get(var):
+                found = shutil.which(tool, path=clean_path)
+                if found:
+                    env[var] = found
+        env["PATH"] = offline + os.pathsep + env.get("PATH", "")
+    return env
+{{- end }}
 
 
 def pod_main(jobfile):
@@ -1907,6 +1943,9 @@ def pod_main(jobfile):
     if job.get("install"):
         extra, result = install_setup(os.path.dirname(os.path.abspath(jobfile)), job["root"], "%s/u%d/nm/%s" % (os.environ.get("KGATE_CACHE_ROOT") or CACHE_ROOT, job["uid"], job["install"]["repo"]), env.get("PATH", ""))   # KGATE_CACHE_ROOT: the tests only, as in POD_SH
         env.update(extra)
+{{- if eq .profile "personal" }}
+    env = ci_offline_env(job["root"], env)
+{{- end }}
     meter = PeakMeter()
     meter.start()
     t0 = time.monotonic()
@@ -4094,7 +4133,8 @@ def run_child(cmd, over, show):
     """Run cmd at low priority until it ends or over() is true, give its output to show(), and leave no process of it behind. Its exit code, or None when it was stopped."""
     adopt_orphans(True)
     before = processes_below_me()
-    child = subprocess.Popen(["nice", "-n", "19", *cmd], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+    env = ci_offline_env(nearest(os.getcwd(), "/", ".git") or os.getcwd(), os.environ)
+    child = subprocess.Popen(["nice", "-n", "19", *cmd], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
     try:
         pipes = [child.stdout.fileno()]
         while not over():

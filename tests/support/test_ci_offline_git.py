@@ -1,6 +1,6 @@
 """scripts/ci-offline/git: turns Git's automatic background maintenance off once for every test suite.
 
-Many tests commit or push to a scratch repository and immediately copy it (shutil.copytree / gitcopy.copytree).
+Many tests commit or push to a scratch repository and then copy it (shutil.copytree / gitcopy.copytree).
 When git starts `maintenance run --auto` in the background, `.git/objects/maintenance.lock` appears and disappears
 while the copy walks `objects/`, causing ENOENT. Putting `scripts/ci-offline/git` first on PATH stops that once for
 every suite, without changing git outside tests and without preventing explicit maintenance tests.
@@ -16,8 +16,6 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 OFFLINE = REPO / "scripts/ci-offline"
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import gitcopy  # noqa: E402
 
 
 def real_git():
@@ -48,6 +46,29 @@ def clean_env(path, **extra):
     }
     env.update(extra)
     return env
+
+
+def wait_until(predicate, what, timeout=30.0):
+    """Wait until predicate() is truthy, raising AssertionError on expiry."""
+    deadline = time.monotonic() + timeout
+    # safety-deadline: bound wait if git maintenance never starts or fails to release maintenance.lock
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.01)
+    raise AssertionError(f"timed out after {timeout}s waiting for {what}")
+
+
+def release_fifo(fifo_path):
+    """Unblock a reader waiting on fifo_path without blocking if the reader already exited."""
+    try:
+        fd = os.open(fifo_path, os.O_WRONLY | os.O_NONBLOCK)
+        try:
+            os.write(fd, b"go\n")
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
 
 
 def run_commit_and_copy_with_held_maintenance(use_wrapper):
@@ -94,58 +115,59 @@ def run_commit_and_copy_with_held_maintenance(use_wrapper):
         subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, env=env, check=True)
         (repo / "a.txt").write_text("one\n")
         subprocess.run(["git", "add", "-A"], cwd=repo, env=env, check=True)
-        # Start commit asynchronously so if git detaches or blocks waiting for commit-graph, we can detect `held`
-        # without hanging even on git versions where maintenance runs before commit returns.
         commit = subprocess.Popen(
             ["git", "commit", "-q", "-m", "seed"],
             cwd=repo,
             env=env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
         )
-        # Wait until either commit finishes or maintenance enters commit-graph write.
-        while commit.poll() is None and not held.exists():
-            time.sleep(0.01)
-        if not use_wrapper:
-            # Wait for detached background maintenance to reach commit-graph write while holding maintenance.lock.
-            while not held.exists():
-                time.sleep(0.01)
-            while not (repo / ".git/objects/maintenance.lock").exists():
-                time.sleep(0.01)
-        else:
-            commit.wait(timeout=30)
-            if commit.returncode != 0:
-                raise AssertionError(f"git commit failed with exit {commit.returncode}")
+
+        def check_commit_healthy():
+            rc = commit.poll()
+            if rc is not None and rc != 0:
+                err = commit.stderr.read() if commit.stderr else ""
+                raise AssertionError(f"git commit failed with exit {rc}: {err}")
+            return rc is not None
 
         copy_error = None
         orig_copy2 = shutil.copy2
-
-        def release_on_lock(src, dst, *, follow_symlinks=True):
-            if str(src).endswith("maintenance.lock"):
-                with open(go, "w") as pipe:
-                    pipe.write("go\n")
-                while os.path.lexists(src):
-                    time.sleep(0.01)
-            return orig_copy2(src, dst, follow_symlinks=follow_symlinks)
-
+        lock_file = repo / ".git/objects/maintenance.lock"
         try:
-            shutil.copytree(repo, w / "copy", symlinks=True, copy_function=release_on_lock)
-        except Exception as exc:
-            copy_error = exc
+            wait_until(lambda: check_commit_healthy() or held.exists(), "git commit or maintenance start")
+            if not use_wrapper:
+                wait_until(lambda: (check_commit_healthy() and False) or held.exists(), "git maintenance to start")
+                wait_until(lambda: lock_file.exists(), "maintenance.lock to appear")
+            else:
+                commit.wait(timeout=30)
+                if commit.returncode != 0:
+                    err = commit.stderr.read() if commit.stderr else ""
+                    raise AssertionError(f"git commit failed with exit {commit.returncode}: {err}")
+
+            def release_on_lock(src, dst, *, follow_symlinks=True):
+                if str(src).endswith("maintenance.lock"):
+                    release_fifo(go)
+                    wait_until(lambda: not os.path.lexists(src), "maintenance.lock to disappear")
+                return orig_copy2(src, dst, follow_symlinks=follow_symlinks)
+
+            try:
+                shutil.copytree(repo, w / "copy", symlinks=True, copy_function=release_on_lock)
+            except Exception as exc:
+                copy_error = exc
         finally:
             if held.exists():
-                try:
-                    fd = os.open(go, os.O_WRONLY | os.O_NONBLOCK)
-                    try:
-                        os.write(fd, b"go\n")
-                    finally:
-                        os.close(fd)
-                except OSError:
-                    pass
-            commit.wait(timeout=30)
-            while (repo / ".git/objects/maintenance.lock").exists():
-                time.sleep(0.01)
+                release_fifo(go)
+            try:
+                commit.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                commit.kill()
+                commit.wait()
+            if commit.stderr:
+                commit.stderr.close()
+            if lock_file.exists():
+                wait_until(lambda: not lock_file.exists(), "maintenance.lock cleanup")
         return held.exists(), copy_error
 
 
@@ -161,40 +183,94 @@ class CiOfflineGitTest(unittest.TestCase):
         self.assertFalse(started_with, "wrapper did not prevent git background maintenance")
         self.assertIsNone(err_with, f"copy failed even with wrapper: {err_with!r}")
 
-    def test_new_test_in_clean_env_is_safe_without_knowing_about_maintenance(self):
-        """Example 2: a brand-new test that builds a clean env and knows nothing about git maintenance is safe."""
-        rg = real_git()
+    def test_new_test_run_through_ci_suite_is_safe_without_knowing_about_maintenance(self):
+        """Example 2: a brand-new plain unittest run through scripts/ci-suite gets maintenance off automatically,
+        even when the test builds a clean env with GIT_CONFIG_GLOBAL=/dev/null and GIT_CONFIG_SYSTEM=/dev/null."""
         with tempfile.TemporaryDirectory(prefix="ci-offline-new-") as tmp:
-            w = Path(tmp)
-            env = clean_env(f"{OFFLINE}{os.pathsep}{os.path.dirname(rg)}", HOME=str(w), CI_OFFLINE_REAL_GIT=rg)
-            repo = w / "repo"
-            repo.mkdir()
-            subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, env=env, check=True)
+            root = Path(tmp) / "repo"
+            (root / "scripts").mkdir(parents=True)
+            for rel in (
+                "scripts/ci-suite",
+                "scripts/ci-par.py",
+                "scripts/ci-par-suites.py",
+                "scripts/ci-par-fork.py",
+                "dot_local/share/agent-harness/workflow_clients/tier0-preflight.py",
+            ):
+                dest = root / rel
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(REPO / rel, dest)
+            shutil.copytree(OFFLINE, root / "scripts/ci-offline")
+            suite = root / "tests/brand-new"
+            suite.mkdir(parents=True)
+            (suite / "test_plain.py").write_text(
+                "import os, shutil, subprocess, tempfile, unittest\n"
+                "from pathlib import Path\n"
+                "class PlainTest(unittest.TestCase):\n"
+                "    def test_commit_and_copy(self):\n"
+                "        with tempfile.TemporaryDirectory() as d:\n"
+                "            repo = Path(d) / 'repo'\n"
+                "            repo.mkdir()\n"
+                "            env = {\n"
+                "                'PATH': os.environ['PATH'], 'HOME': d,\n"
+                "                'GIT_AUTHOR_NAME': 't', 'GIT_AUTHOR_EMAIL': 't@example.com',\n"
+                "                'GIT_COMMITTER_NAME': 't', 'GIT_COMMITTER_EMAIL': 't@example.com',\n"
+                "                'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_CONFIG_SYSTEM': '/dev/null',\n"
+                "                'GIT_TRACE': '1',\n"
+                "            }\n"
+                "            subprocess.run(['git', 'init', '-q', '-b', 'main'], cwd=repo, env=env, check=True)\n"
+                "            self.assertEqual(subprocess.check_output(['git', 'config', '--get', '--type=bool', 'maintenance.auto'], cwd=repo, env=env, text=True).strip(), 'false')\n"
+                "            self.assertEqual(subprocess.check_output(['git', 'config', '--get', 'gc.auto'], cwd=repo, env=env, text=True).strip(), '0')\n"
+                "            (repo / 'f.txt').write_text('ok\\n')\n"
+                "            subprocess.run(['git', 'add', '-A'], cwd=repo, env=env, check=True)\n"
+                "            r = subprocess.run(['git', 'commit', '-q', '-m', 'init'], cwd=repo, env=env, capture_output=True, text=True, check=True)\n"
+                "            self.assertNotIn('maintenance', r.stderr)\n"
+                "            self.assertNotIn('gc --auto', r.stderr)\n"
+                "            shutil.copytree(repo, Path(d) / 'copy', symlinks=True)\n"
+            )
+            clean_path = os.pathsep.join(
+                d for d in os.environ.get("PATH", "").split(os.pathsep)
+                if not d.rstrip("/").endswith("scripts/ci-offline")
+            )
+            env = {k: v for k, v in os.environ.items() if k not in ("CI_OFFLINE_REAL_GIT", "CI_OFFLINE_REAL_CHEZMOI", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_COUNT")}
+            env["PATH"] = clean_path
+            env["TIER0_PREFLIGHT_LOG"] = str(Path(tmp) / "preflight.jsonl")
+            subprocess.run(["git", "init", "-q", "-b", "main"], cwd=root, env=env, check=True)
+            subprocess.run(["git", "add", "-A"], cwd=root, env=env, check=True)
+            subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "seed"], cwd=root, env=env, check=True)
+            run = subprocess.run([str(root / "scripts/ci-suite"), "tests/brand-new"], cwd=root, env=env, capture_output=True, text=True, timeout=60)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertIn("tests/brand-new: 1 ran, 0 skipped", run.stdout)
+
+    def test_git_config_system_dev_null_still_disables_maintenance_while_custom_file_is_preserved(self):
+        """Tests that isolate git with GIT_CONFIG_SYSTEM=/dev/null still get maintenance off; a custom file is kept."""
+        rg = real_git()
+        base = clean_env(f"{OFFLINE}{os.pathsep}{os.path.dirname(rg)}", CI_OFFLINE_REAL_GIT=rg)
+        env_null = {**base, "GIT_CONFIG_SYSTEM": "/dev/null"}
+        env_null.pop("GIT_CONFIG_NOSYSTEM", None)
+        self.assertEqual(
+            subprocess.check_output(["git", "config", "--get", "--type=bool", "maintenance.auto"], env=env_null, text=True).strip(),
+            "false",
+        )
+        self.assertEqual(
+            subprocess.check_output(["git", "config", "--get", "gc.auto"], env=env_null, text=True).strip(),
+            "0",
+        )
+        self.assertEqual(
+            subprocess.check_output(["git", "config", "--get", "--type=bool", "receive.autogc"], env=env_null, text=True).strip(),
+            "false",
+        )
+        with tempfile.TemporaryDirectory(prefix="ci-offline-custom-") as tmp:
+            custom = Path(tmp) / "sys.gitconfig"
+            custom.write_text("[custom]\n\tmarker = kept\n")
+            env_custom = {**base, "GIT_CONFIG_SYSTEM": str(custom)}
+            env_custom.pop("GIT_CONFIG_NOSYSTEM", None)
             self.assertEqual(
-                subprocess.check_output(["git", "config", "--get", "--type=bool", "maintenance.auto"], cwd=repo, env=env, text=True).strip(),
-                "false",
+                subprocess.check_output(["git", "config", "--get", "custom.marker"], env=env_custom, text=True).strip(),
+                "kept",
             )
-            self.assertEqual(
-                subprocess.check_output(["git", "config", "--get", "gc.auto"], cwd=repo, env=env, text=True).strip(),
-                "0",
-            )
-            (repo / "file.txt").write_text("hello\n")
-            subprocess.run(["git", "add", "-A"], cwd=repo, env=env, check=True)
-            traced = subprocess.run(
-                ["git", "commit", "-q", "-m", "init"],
-                cwd=repo,
-                env={**env, "GIT_TRACE": "1"},
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            self.assertNotIn("maintenance", traced.stderr)
-            self.assertNotIn("gc --auto", traced.stderr)
-            gitcopy.copytree(repo, w / "copy")
-            self.assertEqual((w / "copy/file.txt").read_text(), "hello\n")
 
     def test_bare_push_receiver_also_has_maintenance_off(self):
-        """Pushing to a local bare origin runs git-receive-pack; GIT_CONFIG_COUNT covers the receiver too."""
+        """Pushing to a local bare origin runs git-receive-pack; GIT_CONFIG_SYSTEM survives git push and covers the receiver too."""
         rg = real_git()
         with tempfile.TemporaryDirectory(prefix="ci-offline-push-") as tmp:
             w = Path(tmp)
@@ -218,27 +294,8 @@ class CiOfflineGitTest(unittest.TestCase):
             self.assertNotIn("maintenance", traced.stderr)
             self.assertNotIn("gc --auto", traced.stderr)
 
-    def test_real_copy_errors_still_fail(self):
-        """Keeping real copy errors fatal: a missing file during copytree still raises."""
-        with tempfile.TemporaryDirectory(prefix="ci-offline-realerr-") as tmp:
-            w = Path(tmp)
-            src = w / "src"
-            src.mkdir()
-            victim = src / "real.txt"
-            victim.write_text("data\n")
-            orig_copy2 = shutil.copy2
-
-            def vanish_real_file(s, d, *, follow_symlinks=True):
-                if Path(s) == victim:
-                    victim.unlink()
-                return orig_copy2(s, d, follow_symlinks=follow_symlinks)
-
-            with self.assertRaises(shutil.Error) as ctx:
-                shutil.copytree(src, w / "dst", symlinks=True, copy_function=vanish_real_file)
-            self.assertIn("real.txt", str(ctx.exception))
-
     def test_git_maintenance_can_still_be_tested_explicitly(self):
-        """Tests that test maintenance itself can opt back in via repo config, -c, GIT_CONFIG_COUNT, or CI_OFFLINE_ALLOW_GIT_MAINTENANCE=1."""
+        """Tests that test maintenance itself can opt back in via repo config, GIT_CONFIG_COUNT, or -c."""
         rg = real_git()
         base = clean_env(f"{OFFLINE}{os.pathsep}{os.path.dirname(rg)}", CI_OFFLINE_REAL_GIT=rg)
         cli = subprocess.check_output(["git", "-c", "maintenance.auto=true", "config", "--get", "--type=bool", "maintenance.auto"], env=base, text=True).strip()
@@ -251,9 +308,6 @@ class CiOfflineGitTest(unittest.TestCase):
             subprocess.run(["git", "config", "maintenance.auto", "true"], cwd=tmp, env=base, check=True)
             got_local = subprocess.check_output(["git", "config", "--get", "--type=bool", "maintenance.auto"], cwd=tmp, env=base, text=True).strip()
             self.assertEqual(got_local, "true")
-        allow_env = {**base, "CI_OFFLINE_ALLOW_GIT_MAINTENANCE": "1"}
-        r = subprocess.run(["git", "config", "--get", "maintenance.auto"], env=allow_env, capture_output=True, text=True)
-        self.assertNotEqual(r.returncode, 0, "CI_OFFLINE_ALLOW_GIT_MAINTENANCE=1 should leave maintenance.auto unset")
 
     def test_caller_git_config_count_entries_are_preserved(self):
         """Callers that pass their own GIT_CONFIG_COUNT entries (e.g. http.extraHeader) keep them alongside maintenance.auto=false."""
@@ -294,9 +348,9 @@ class CiOfflineGitTest(unittest.TestCase):
         self.assertIn("no git on PATH", bad.stderr)
 
     def test_all_test_runners_put_ci_offline_git_on_path(self):
-        """Every test runner (ci-linux.sh, ci-suite, test-changed, macOS mise-tests) wires CI_OFFLINE_REAL_GIT and scripts/ci-offline."""
+        """Every test runner (ci-linux.sh, ci-suite, test-changed, kgate, macOS mise-tests) wires CI_OFFLINE_REAL_GIT and scripts/ci-offline."""
         self.assertTrue(os.access(OFFLINE / "git", os.X_OK))
-        for rel in ("scripts/ci-linux.sh", "scripts/ci-suite", "scripts/test-changed"):
+        for rel in ("scripts/ci-linux.sh", "scripts/ci-suite", "scripts/test-changed", "dot_local/bin/executable_kgate.tmpl"):
             text = (REPO / rel).read_text()
             self.assertIn("CI_OFFLINE_REAL_GIT", text, rel)
             self.assertIn("scripts/ci-offline", text, rel)

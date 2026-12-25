@@ -477,6 +477,32 @@ class Command(unittest.TestCase):
         self.assertEqual(round(sum(r["agents_cpu_h"] or 0 for r in rows), 1), 3.5)
 
 
+class CiOfflineGit(unittest.TestCase):
+    def test_ci_offline_env_prepends_scripts_ci_offline_for_repos_that_ship_it(self):
+        """A repository carrying scripts/ci-offline/git gets it first on PATH in both local `kgate test` and cluster pods."""
+        repo = Path(tempfile.mkdtemp(prefix="kt-ci-offline-")).resolve()
+        self.addCleanup(shutil.rmtree, repo, True)
+        shutil.copytree(Path(__file__).resolve().parents[2] / "scripts/ci-offline", repo / "scripts/ci-offline")
+        clean_path = os.pathsep.join(
+            p for p in os.environ.get("PATH", "").split(os.pathsep)
+            if not p.rstrip("/").endswith("scripts/ci-offline")
+        )
+        env = K.ci_offline_env(str(repo), {"PATH": clean_path, "HOME": str(repo)})
+        self.assertEqual(env["PATH"].split(os.pathsep)[0], str(repo / "scripts/ci-offline"))
+        self.assertTrue(env.get("CI_OFFLINE_REAL_GIT") and not env["CI_OFFLINE_REAL_GIT"].endswith("scripts/ci-offline/git"))
+        maint = subprocess.check_output(
+            ["git", "config", "--get", "--type=bool", "maintenance.auto"],
+            env={**env, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null"},
+            text=True,
+        ).strip()
+        self.assertEqual(maint, "false")
+        # A repo without scripts/ci-offline/git keeps the caller's environment untouched.
+        plain = Path(tempfile.mkdtemp(prefix="kt-plain-")).resolve()
+        self.addCleanup(shutil.rmtree, plain, True)
+        base = {"PATH": clean_path}
+        self.assertEqual(K.ci_offline_env(str(plain), base), base)
+
+
 class WorkProfile(unittest.TestCase):
     def test_the_work_profile_has_no_kgate_test_and_nothing_else_changed(self):
         """Every line of `kgate test` is in a personal-only block: without those blocks the template gives the work profile the very same text."""
