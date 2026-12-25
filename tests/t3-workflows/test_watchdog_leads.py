@@ -129,6 +129,12 @@ fs.mkdirSync(path.dirname(jobs), {recursive: true});
 const start = {job: 'j1', event: 'start', thread: 'one', pid: process.pid};
 writeJsonl(jobs, [start]);
 same(await who(300), [], 'the job runs');
+if (process.platform === 'linux') {
+  const stat = fs.readFileSync('/proc/self/stat', 'utf8');
+  const pid_start = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19];
+  writeJsonl(jobs, [{...start, pid_start, boot: fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim()}]);
+  same(await who(305), [], 'the recorded process still runs');
+}
 writeJsonl(jobs, [{...start, thread: 'another'}]);
 same(await who(310), ['one'], 'a job of another thread');
 chats = {two: lead()};
@@ -137,6 +143,17 @@ same(await who(320), ['two'], 'the job has ended');
 chats = {three: lead()};
 writeJsonl(jobs, [{...start, thread: 'three', pid: 2 ** 22 + 1}]);
 same(await who(330), ['three'], 'its process is gone, and no end was written');
+""")
+
+    def test_invalid_and_reused_job_pids_do_not_silence_the_reminder(self):
+        scenario("lead-job-identity", r"""
+await begin();
+const jobs = path.join(opsDir, '../run-and-wake/log.jsonl');
+fs.mkdirSync(path.dirname(jobs), {recursive: true});
+const cases = [{pid: 0}, {pid: null}, {}, {pid: -1}, {pid: process.pid, pid_start: 'old'}];
+chats = Object.fromEntries(cases.map((_, i) => ['lead' + i, lead()]));
+writeJsonl(jobs, cases.map((fields, i) => ({job: 'job' + i, event: 'start', thread: 'lead' + i, ...fields})));
+same((await who(300)).sort(), Object.keys(chats), 'invalid or reused process ids');
 """)
 
     def test_a_lead_with_a_timer_for_its_report_is_not_reminded(self):
