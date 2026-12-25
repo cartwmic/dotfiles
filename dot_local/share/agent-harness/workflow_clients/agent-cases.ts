@@ -161,6 +161,7 @@ async function startCases({ checkout, key, project, ...rest }: CasesRequest & { 
   if (isOff()) throw Error("The cases are switched off. `agent-cases on` switches them on");
   let plan: Plan;
   try { plan = await planCases({ ...rest, checkout }); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") throw error;
     return { plan: { entries: [], jobs: [], problems: [(error as Error).message] }, run: "" };
   }
   if (!(rest.base ? plan.entries : plan.jobs).length) return { plan, run: "" };

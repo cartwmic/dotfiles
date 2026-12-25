@@ -2698,16 +2698,16 @@ data[7]=pin(commit('render-same',renderBase,{'README.md':'Unrelated.\n'}));
 const sameRender=await review(7,{T3CODE_THREAD_ID:'lead-thread'});
 assert.equal(sameRender.outcome,'reviewed',sameRender.summary); same(noted(sameRender),['nothing','ok']); assert.equal(started().length,3);
 assert(!sameRender.sends[0].body.includes('Agent cases were not tried'));
-// When planning problems prevent any start (a broken head render script or missing config), the review tells the lead and still blocks nothing.
+// When planning problems prevent any start (a broken head render script or malformed config), the review tells the lead and still blocks nothing.
 data[7]=pin(commit('broken-render',renderBase,{'render.cjs':'process.exit(5)\n'}));
 const broken=await review(7,{T3CODE_THREAD_ID:'lead-thread'});
 assert.equal(broken.outcome,'reviewed',broken.summary); same(noted(broken),['refused']);
 assert.match(broken.sends[0].body,/Agent cases were not tried: lead:.*exit 5/);
-fs.rmSync(path.join(scratchHome,'.config/agent-harness/agent-cases.json'));
-data[7]=pin(commit('missing-config',renderBase,{'README.md':'Still unrelated.\n'}));
-const missingCfg=await review(7,{T3CODE_THREAD_ID:'lead-thread'});
-assert.equal(missingCfg.outcome,'reviewed',missingCfg.summary); same(noted(missingCfg),['refused']);
-assert.match(missingCfg.sends[0].body,/Agent cases were not tried:.*ENOENT/);
+fs.writeFileSync(path.join(scratchHome,'.config/agent-harness/agent-cases.json'),'{');
+data[7]=pin(commit('bad-config',renderBase,{'README.md':'Still unrelated.\n'}));
+const badCfg=await review(7,{T3CODE_THREAD_ID:'lead-thread'});
+assert.equal(badCfg.outcome,'reviewed',badCfg.summary); same(noted(badCfg),['refused']);
+assert.match(badCfg.sends[0].body,/Agent cases were not tried:/);
 data.base=base;
 """)
 
