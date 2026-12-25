@@ -1,5 +1,4 @@
 #!/bin/sh
 set -eu
-# Fallback when Blood could not build ~/.local/share/blood/bin/decision-measures (e.g. missing Clang 16+).
-# ~/.local/share/blood/bin sits ahead of ~/.local/bin on PATH, so the native Blood binary wins whenever built.
-exec python3 "${CHEZMOI_SOURCE_DIR:-$HOME/.local/share/chezmoi}/scripts/decision-measures.py" "$@"
+# Dispatches to ~/.local/share/blood/bin/decision-measures when installed (regardless of PATH order), else Python.
+exec "${BLOOD_EXEC:-$HOME/.local/bin/blood-exec}" decision-measures python3 "${CHEZMOI_SOURCE_DIR:-$HOME/.local/share/chezmoi}/scripts/decision-measures.py" -- "$@"
