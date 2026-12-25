@@ -71,7 +71,7 @@ priv enum OptRes {
 priv fn take_opt(args: [str], mut i: u64, flag: str) -> OptRes {
     let a = args[i]
     if a == flag {
-        if i + 1u64 >= args.len() { return OptRes.Missing }
+        if i + 1u64 >= args.len() || args[i + 1u64].starts_with("-") { return OptRes.Missing }
         i = i + 2u64
         return OptRes.Val(args[i - 1u64].clone())
     }
@@ -93,9 +93,21 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
     let out_path: Option<str> = .None
 
     let i = 0u64
+    let end_of_opts = false
     while i < args.len() {
         let a = args[i]
-        if a == "-h" || a == "--help" {
+        if end_of_opts {
+            if !file_path.is_empty() {
+                std.sys.Stdio.eprintln("design-matrix: error: unrecognized arguments: ${a}")
+                write_run_log(timer, 2, .None, .None, .None, 0u64, 0u64, 0u64)
+                return 2
+            }
+            file_path = a.clone()
+            i = i + 1u64
+        } else if a == "--" {
+            end_of_opts = true
+            i = i + 1u64
+        } else if a == "-h" || a == "--help" {
             let wrote = try { std.sys.Stdio.write_out(HELP_TEXT)?; true } catch { _ => false }
             if !wrote {
                 std.sys.Stdio.eprintln("design_matrix: failed to write output to stdout")

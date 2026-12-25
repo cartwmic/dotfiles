@@ -380,6 +380,43 @@ exit 2
         self.assertEqual(chk["outcome"], "failed")
         self.assertIn("exit 7", chk["error"])
 
+    @unittest.skipUnless(shutil.which("chezmoi"), "needs chezmoi")
+    def test_onchange_template_ignores_dot_blood_cache_dir(self):
+        # Creating blood/.blood/* during `blood pkg fetch` must NOT mutate 68_blood.sh's hash.
+        tmpl_src = ROOT / "run_onchange_after_68_blood.sh.tmpl"
+        src = self.tmp / "cm-src"
+        (src / "scripts").mkdir(parents=True)
+        shutil.copy2(ROOT / "scripts/ci-tool-pins.txt", src / "scripts/ci-tool-pins.txt")
+        shutil.copy2(ROOT / "scripts/blood.py", src / "scripts/blood.py")
+        (src / "blood/demo").mkdir(parents=True)
+        (src / "blood/demo/package.blood").write_text('Package { name: "demo", entry: "demo.main" }\n', encoding="utf-8")
+        cfg = self.tmp / "cm.yaml"
+        cfg.write_text("{}\n", encoding="utf-8")
+        tmpl_text = tmpl_src.read_text(encoding="utf-8")
+
+        def render() -> str:
+            return subprocess.run(
+                ["chezmoi", "--source", str(src), "--config", str(cfg), "execute-template"],
+                input=tmpl_text,
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=60,
+                env={**os.environ, "BLOOD_CC": str(self.fake_clang)},
+            ).stdout
+
+        before = render()
+        (src / "blood/.blood/pkgs/regex").mkdir(parents=True)
+        (src / "blood/.blood/pkg-mutation.lock").write_text("1\n", encoding="utf-8")
+        (src / "blood/.blood/pkgs/regex/lib.blood").write_text("namespace regex\n", encoding="utf-8")
+        after_cache = render()
+        self.assertEqual(before, after_cache, "blood/.blood/* cache files must not alter 68_blood.sh hash")
+        self.assertNotIn("/.blood/", after_cache)
+
+        # Editing a real package source file MUST still change the rendered script hash.
+        (src / "blood/demo/package.blood").write_text('Package { name: "demo", version: "0.2.0", entry: "demo.main" }\n', encoding="utf-8")
+        self.assertNotEqual(after_cache, render())
+
 
 if __name__ == "__main__":
     unittest.main()

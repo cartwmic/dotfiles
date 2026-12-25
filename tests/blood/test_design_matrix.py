@@ -79,8 +79,16 @@ def _ensure_binary() -> Path:
     return out
 
 
+_SKIP_REASON: str | None = None
+
+
 def setUpModule() -> None:
-    binary = _ensure_binary()
+    global _SKIP_REASON
+    try:
+        binary = _ensure_binary()
+    except unittest.SkipTest as exc:
+        _SKIP_REASON = str(exc)
+        return
 
     def blood_cli(*args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
@@ -102,15 +110,25 @@ def tearDownModule() -> None:
         _BINARY = None
 
 
+def _blood_setup_class(cls) -> None:
+    if _SKIP_REASON is not None:
+        raise unittest.SkipTest(_SKIP_REASON)
+    super(cls, cls).setUpClass()
+
+
 # Subclass every TestCase from tests/designing-the-smallest-version/test_design_matrix.py
 # into this module so unittest shares one setUpModule/tearDownModule lifecycle across all 59 tests.
 for _name, _obj in list(vars(ORIG_TESTS).items()):
     if isinstance(_obj, type) and issubclass(_obj, unittest.TestCase) and _obj is not unittest.TestCase:
-        globals()[_name] = type(_name, (_obj,), {"__module__": __name__})
+        globals()[_name] = type(_name, (_obj,), {"__module__": __name__, "setUpClass": classmethod(_blood_setup_class)})
 del _name, _obj
 
 
 class DesignMatrixPythonParity(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        if _SKIP_REASON is not None:
+            raise unittest.SkipTest(_SKIP_REASON)
     def _run_both(self, *args: str) -> tuple[subprocess.CompletedProcess[str], subprocess.CompletedProcess[str]]:
         assert _BINARY is not None
         py_state = tempfile.mkdtemp(prefix="dmat-py-state-")
@@ -200,6 +218,31 @@ class DesignMatrixPythonParity(unittest.TestCase):
             self.assertEqual(bl_help.returncode, 0)
             self.assertIn("## FRs", bl_help.stdout)
             self.assertIn("## Removed", bl_help.stdout)
+
+            # Missing option value followed by another flag must exit 2 without creating a file named --json.
+            py_miss, bl_miss = self._run_both(str(target), "--out", "--json")
+            self.assertEqual(py_miss.returncode, 2)
+            self.assertEqual(bl_miss.returncode, 2)
+            self.assertFalse((Path.cwd() / "--json").exists())
+            py_lbl, bl_lbl = self._run_both(str(target), "--label", "-neg")
+            self.assertEqual(py_lbl.returncode, 2)
+            self.assertEqual(bl_lbl.returncode, 2)
+
+            # End-of-options marker (`--`) accepts leading-dash filenames.
+            dash_md = d / "-draft.md"
+            dash_md.write_text(ORIG_TESTS.build([("FR1", "DP1")], ["DP1"]), encoding="utf-8")
+            py_dash, bl_dash = self._run_both("--", str(dash_md))
+            self.assertEqual(bl_dash.returncode, py_dash.returncode, bl_dash.stderr)
+            self.assertEqual(bl_dash.stdout, py_dash.stdout)
+            old_cwd = os.getcwd()
+            try:
+                os.chdir(d)
+                py_rel, bl_rel = self._run_both("--", "-draft.md")
+                self.assertEqual(py_rel.returncode, 0, py_rel.stderr)
+                self.assertEqual(bl_rel.returncode, 0, bl_rel.stderr)
+                self.assertEqual(bl_rel.stdout, py_rel.stdout)
+            finally:
+                os.chdir(old_cwd)
 
     def test_failed_stdout_write_exits_non_zero_and_logs_failed(self):
         assert _BINARY is not None

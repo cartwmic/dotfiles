@@ -570,10 +570,10 @@ pub fn validate(rx: Patterns, data: RawData, target: bool) -> Validated {
             errors.push("${where}: two different DPs of the DP table are needed")
         } else if !shares_any {
             errors.push("${where}: these DPs share no part")
-        } else if !seen_pairs.insert("${a}\t${b}") {
-            errors.push("${where}: listed twice")
         } else if reason.is_empty() {
             errors.push("${where}: reason is missing")
+        } else if !seen_pairs.insert("${a}\t${b}") {
+            errors.push("${where}: listed twice")
         } else {
             shared.push(SharedItem { dp1: a, dp2: b, reason })
         }
