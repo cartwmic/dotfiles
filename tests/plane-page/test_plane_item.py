@@ -20,6 +20,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "dot_local/bin/executable_plane-item"
 sys.path.insert(0, str(ROOT / "tests/support"))
+import t3_store  # noqa: E402
 import inproc  # noqa: E402  the first run of the script is a real start, later runs in this process (tests/support/inproc.py)
 import sys as _sys
 from pathlib import Path as _Path
@@ -348,23 +349,17 @@ class PlaneItemTests(unittest.TestCase):
         self.assertIn("Options compared", json.loads(prompt.read_text())["accepted_or_answered"])
 
     def test_whole_message_or_only_the_exact_passage(self):
-        import sqlite3
-        store = Path(self.tmp.name) / ".t3/userdata"
-        store.mkdir(parents=True)
         original = "Compare both and explain risks. Also book a train."
-        with sqlite3.connect(store / "statev2.sqlite") as db:
-            db.execute("CREATE TABLE orchestration_v2_projection_messages(thread_id,message_id,role,created_at,payload_json)")
-            db.execute("INSERT INTO orchestration_v2_projection_messages VALUES('t','m','user','2026-12-25T01:00:00.000Z',?)",
-                       (json.dumps({"createdBy": "user", "text": original}),))
+        quote = "[quote](t3-citation://v1/x?text=Options&comment=Compare+both)"
+        t3_store.make(Path(self.tmp.name) / ".t3", [("t", "2026-12-25T01:00:00.000Z", "user", original),
+                                                      ("t", "2026-12-25T01:01:00.000Z", "user", quote)])
         for words in (None, "Compare both and explain risks."):
-            r, prompt = self.comparison('{"untaken":[]}', "--said", "t3:t/m", *(["--words", words] if words else []))
+            r, prompt = self.comparison('{"untaken":[]}', "--said", "t3:t/m0", *(["--words", words] if words else []))
             self.assertEqual(r.stderr, "")
             self.assertEqual(json.loads(prompt.read_text())["original"], words or original)
             self.assertTrue(self.state["items"][-1]["description_html"].startswith("<p>" + (words or original) + "</p>"))
 
-        with sqlite3.connect(store / "statev2.sqlite") as db:
-            db.execute("UPDATE orchestration_v2_projection_messages SET payload_json=?", (json.dumps({"createdBy": "user", "text": "[quote](t3-citation://v1/x?text=Options&comment=Compare+both)"}),))
-        _, prompt = self.comparison('{"untaken":[]}', "--said", "t3:t/m", "--words", "Compare both")
+        _, prompt = self.comparison('{"untaken":[]}', "--said", "t3:t/m1", "--words", "Compare both")
         self.assertEqual(json.loads(prompt.read_text())["original"], "Compare both")
 
     def test_unavailable_reader_and_switch_keep_the_task(self):
