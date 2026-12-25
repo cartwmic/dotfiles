@@ -452,12 +452,11 @@ def linux_pools(specs, flagged=(), dedicated=DEDICATED, sharded=SHARDED, workflo
     pools = {n: list(dedicated.get(n, ())) for n in range(1, LINUX_LEGS + 1)}
     pinned = {s for group in pools.values() for s in group}
     rest = [s for s in specs if s not in pinned and s != SHARD_DIR]
-    # Deal the heaviest 48 ordinary suites across 9/10/11 first; leg 6 already carries
-    # seat-models (4 parts) and ci-par (3 shards) in separate pools,
-    # so sharing only the light tail avoids 3-pool CPU thrashing on 4 cores.
+    # Deal the heaviest 6 ordinary suites across 9/10/11 first, then share the rest across 9/10/11/6:
+    # with tests/plane-shared moved off leg 6 into POOLED_SHARDS, leg 6 has room to lighten legs 9/10/11.
     order = (9, 10, 11)
     shared = (9, 10, 11, 6)
-    heavy_first = 16 * len(order)
+    heavy_first = 2 * len(order)
     for i, spec in enumerate(rest):
         target = order[i % len(order)] if i < heavy_first else shared[(i - heavy_first) % len(shared)]
         pools[target].append(spec)

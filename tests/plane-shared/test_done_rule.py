@@ -57,8 +57,9 @@ class DoneRule(unittest.TestCase):
         if shutil.which("uvx"):
             cls.python, cls.more = ["uvx", "--from", program, "python"], {"UV_CACHE_DIR": subprocess.run(["uv", "cache", "dir"], capture_output=True, text=True, check=True, timeout=60).stdout.strip()}
             return
-        if not os.environ.get("CI_OLD_SUITE") and os.environ.get("DOTFILES_TEST_SOURCE_DIR"):
-            venv = source_tree.build_once(f"plane-mcp-venv-{VERSION}", lambda d: _build_venv(d, program))
+        shared = source_tree.shared_root()
+        if not os.environ.get("CI_OLD_SUITE") and shared is not None:
+            venv = source_tree.build_once(shared / f"plane-mcp-venv-{VERSION}", lambda part, _final: _build_venv(part, program))
             cls.python, cls.more = [str(venv / "bin/python")], {}
             return
         folder = tempfile.TemporaryDirectory()

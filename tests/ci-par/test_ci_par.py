@@ -422,13 +422,13 @@ class LinuxPoolsTest(unittest.TestCase):
         self.assertIn("tests/ci-par", pools[6])
         self.assertIn("tests/running-a-design-trial", pools[8])
         self.assertEqual(pools[9], [*mod.DEDICATED[9], "a", "d"])
-        many = [mod.SHARD_DIR, *pinned, *[f"s{i}" for i in range(52)]]
+        many = [mod.SHARD_DIR, *pinned, *[f"s{i}" for i in range(10)]]
         many_pools = mod.linux_pools(many)
         self.assertCountEqual([s for group in many_pools.values() for s in group], many[1:])
-        self.assertEqual(many_pools[6], [*mod.DEDICATED[6], "s51"])
-        self.assertEqual(many_pools[9][:len(mod.DEDICATED[9]) + 4], [*mod.DEDICATED[9], "s0", "s3", "s6", "s9"])
-        self.assertEqual(many_pools[10][:4], ["s1", "s4", "s7", "s10"])
-        self.assertEqual(many_pools[11][:4], ["s2", "s5", "s8", "s11"])
+        self.assertEqual(many_pools[6], [*mod.DEDICATED[6], "s9"])
+        self.assertEqual(many_pools[9], [*mod.DEDICATED[9], "s0", "s3", "s6"])
+        self.assertEqual(many_pools[10], ["s1", "s4", "s7"])
+        self.assertEqual(many_pools[11], ["s2", "s5", "s8"])
         self.assertEqual(len(mod.WORKFLOW_LEGS), 4)
         self.assertCountEqual(mod.WORKFLOW_LEGS.values(), list(range(1, len(mod.WORKFLOW_LEGS) + 1)))
         self.assertEqual(set(mod.WORKFLOW_BASE_LOADS), set(mod.WORKFLOW_LEGS.values()))
