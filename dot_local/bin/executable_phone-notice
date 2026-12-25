@@ -2,11 +2,11 @@
 """phone-notice: send one ntfy phone notice when owner questions wait in Main.
 
     phone-notice arm [--urgent] [--run ID]
-        Arm a durable T3 workflow wake for an open owner question (ten minutes out,
-        or at the end of the quiet window; two seconds for an urgent card).
-        Exits 0 when switched off or unconfigured without calling t3.
+        Arm a durable T3 workflow wake for an open owner question (ten minutes out
+        plus a brief commit buffer, or at the end of the quiet window; five seconds
+        for an urgent card). Exits 0 when switched off or unconfigured without calling t3.
 
-    phone-notice check [--json]
+    phone-notice check [--json] [--run ID] [--expect-run ID] [--expect-attempt N]
         Read live open questions from `open-items --json`, apply the ten-minute wait,
         new-only filter, five-hour quiet window, and urgent bypass, and send at most
         one ntfy push containing only the count line, the first question's first
@@ -21,12 +21,9 @@ Config: PHONE_NOTICE_CONFIG, else ${XDG_CONFIG_HOME:-~/.config}/agent-harness/ph
       "topic": "t3-questions",
       "mainUrl": "https://app.t3.codes/threads/<env-id>/<main-thread-id>",
       "delaySec": 600,
-      "quietSec": 18000,
-      "enabled": true
+      "quietSec": 18000
     }
-Env overrides: PHONE_NOTICE_NTFY_URL, PHONE_NOTICE_TOPIC, PHONE_NOTICE_MAIN_URL,
-PHONE_NOTICE_DELAY_SEC, PHONE_NOTICE_QUIET_SEC, PHONE_NOTICE_TOKEN_FILE,
-PHONE_NOTICE_TOKEN, PHONE_NOTICE (off|0 disables).
+(Or set "mainThreadId" instead of "mainUrl" to resolve the local T3 environment id automatically.)
 """
 from __future__ import annotations
 
@@ -51,12 +48,13 @@ PROG = "phone-notice"
 DEFAULT_TOPIC = "t3-questions"
 DEFAULT_DELAY_SEC = 600       # 10 minutes without an answer
 DEFAULT_QUIET_SEC = 18000     # 5 hours quiet after a notice (<= 5/day non-urgent)
-URGENT_WAKE_MS = 2000         # brief delay so T3.ask commits to workflow_waits first
-RETRY_DELAY_MS = 120_000      # 2 minutes on transient check/send failure
-MAX_RETRIES = 3
+ARM_LEAD_BUFFER_MS = 10_000   # buffer so T3.ask commits before the 10-minute wake fires
+URGENT_WAKE_MS = 5_000        # brief delay so T3.ask commits to workflow_waits first
+MAX_EXPECT_RETRIES = 2        # quick follow-ups if an urgent card has not appeared yet
+RETRY_BACKOFF_SEC = (120, 300, 900, 1800, 3600)  # 2m, 5m, 15m, 30m, hourly cap
 PRUNE_AFTER_MS = 14 * 86400 * 1000
 HTTP_TIMEOUT_SEC = 10
-OWNER_MOVERS = ("card", "owner", None, "unknown")
+OWNER_GATE_MOVERS = ("owner", None)
 TOPIC_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 CARD_KEY_RE = re.compile(r"^\S+:\s+")
 LAND_REQUEST_RE = re.compile(r"^(?:land-intent-[0-9a-f]{64}:\s+)?Approve this intent\?\s+")
@@ -64,15 +62,8 @@ PRIVATE_REASONS_MARKER = "\n--- private reasons (not for notices) ---\n"
 DEFAULT_MAIN_BASE = "https://app.t3.codes"
 DEFAULT_SENTENCE = "Open Main to answer."
 
-try:
-    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "share/agent-harness/workflow_clients"))
-    from plain_sentence import first_sentence as _first_sentence  # type: ignore
-except Exception:
-    _SENTENCE_END = re.compile(r"(?<=[.!?])\s+(?=[A-Z\"'`(])")
-
-    def _first_sentence(text):
-        flat = re.sub(r"^\d+\.(?!\d)\s*", "", " ".join(str(text or "").split()))
-        return _SENTENCE_END.split(flat)[0]
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "share/agent-harness/workflow_clients"))
+from plain_sentence import first_sentence as _first_sentence  # noqa: E402
 
 
 def config_dir() -> Path:
@@ -145,36 +136,33 @@ def valid_http_url(url: object) -> str:
 
 
 def read_token(cfg: dict) -> str:
-    env_tok = (os.environ.get("PHONE_NOTICE_TOKEN") or "").strip()
-    if env_tok:
-        return env_tok
-    tok_file = (os.environ.get("PHONE_NOTICE_TOKEN_FILE") or str(cfg.get("tokenFile") or "")).strip()
-    if tok_file:
-        try:
-            return Path(tok_file).expanduser().read_text(encoding="utf-8").strip()
-        except OSError:
-            return ""
-    return ""
+    tok_file = str(cfg.get("tokenFile") or "").strip()
+    if not tok_file:
+        return ""
+    try:
+        return Path(tok_file).expanduser().read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
 
 
-def resolve_main_url(cfg: dict) -> str:
-    direct = valid_http_url(os.environ.get("PHONE_NOTICE_MAIN_URL") or cfg.get("mainUrl"))
+def resolve_main_url(raw: dict) -> str:
+    direct = valid_http_url(raw.get("mainUrl"))
     if direct:
         return direct
-    thread_id = (os.environ.get("PHONE_NOTICE_MAIN_THREAD_ID") or str(cfg.get("mainThreadId") or "")).strip()
+    thread_id = str(raw.get("mainThreadId") or "").strip()
     if not thread_id:
         return ""
-    env_id = (os.environ.get("PHONE_NOTICE_ENV_ID") or str(cfg.get("envId") or "")).strip()
+    env_id = str(raw.get("envId") or "").strip()
     if not env_id:
         t3_home = os.environ.get("T3CODE_HOME") or os.path.join(os.path.expanduser("~"), ".t3")
-        env_file = Path(os.environ.get("PHONE_NOTICE_ENV_ID_FILE") or os.path.join(t3_home, "userdata/environment-id"))
+        env_file = Path(t3_home) / "userdata/environment-id"
         try:
             env_id = env_file.read_text(encoding="utf-8").strip()
         except OSError:
             return ""
     if not env_id:
         return ""
-    base = valid_http_url(cfg.get("mainBaseUrl") or DEFAULT_MAIN_BASE) or DEFAULT_MAIN_BASE
+    base = valid_http_url(raw.get("mainBaseUrl") or DEFAULT_MAIN_BASE) or DEFAULT_MAIN_BASE
     return f"{base.rstrip('/')}/threads/{urllib.parse.quote(env_id, safe='')}/{urllib.parse.quote(thread_id, safe='')}"
 
 
@@ -196,38 +184,42 @@ def load_config() -> dict:
                 raw = parsed
         except (OSError, ValueError):
             raw = {}
-    ntfy_url = valid_http_url(os.environ.get("PHONE_NOTICE_NTFY_URL") or raw.get("ntfyUrl"))
-    topic_raw = (os.environ.get("PHONE_NOTICE_TOPIC") or str(raw.get("topic") or DEFAULT_TOPIC)).strip()
+    ntfy_url = valid_http_url(raw.get("ntfyUrl"))
+    topic_raw = str(raw.get("topic") or DEFAULT_TOPIC).strip()
     topic = topic_raw if TOPIC_RE.fullmatch(topic_raw) else ""
-    delay_sec = parse_nonneg_int(os.environ.get("PHONE_NOTICE_DELAY_SEC") if os.environ.get("PHONE_NOTICE_DELAY_SEC") is not None else raw.get("delaySec"), DEFAULT_DELAY_SEC)
-    quiet_sec = parse_nonneg_int(os.environ.get("PHONE_NOTICE_QUIET_SEC") if os.environ.get("PHONE_NOTICE_QUIET_SEC") is not None else raw.get("quietSec"), DEFAULT_QUIET_SEC)
-    enabled_cfg = raw.get("enabled", True) is not False
+    delay_sec = parse_nonneg_int(raw.get("delaySec"), DEFAULT_DELAY_SEC)
+    quiet_sec = parse_nonneg_int(raw.get("quietSec"), DEFAULT_QUIET_SEC)
     return {
         "ntfyUrl": ntfy_url,
         "topic": topic,
         "mainUrl": resolve_main_url(raw),
         "delaySec": delay_sec,
         "quietSec": quiet_sec,
-        "enabled": enabled_cfg,
         "tokenFile": str(raw.get("tokenFile") or ""),
     }
 
 
-def is_switched_off(cfg: dict) -> tuple[bool, str]:
-    env_flag = (os.environ.get("PHONE_NOTICE") or "").strip().lower()
-    if env_flag in ("0", "off", "false", "no"):
-        return True, "env"
-    if off_flag_path().exists():
-        return True, "flag-file"
-    if not cfg.get("enabled", True):
-        return True, "config"
-    return False, ""
+def check_configured(cfg: dict) -> tuple[bool, str]:
+    missing = [k for k in ("ntfyUrl", "topic", "mainUrl") if not cfg.get(k)]
+    if missing:
+        return False, "missing " + ", ".join(missing)
+    return True, ""
+
+
+def is_switched_off() -> bool:
+    return off_flag_path().exists()
 
 
 def append_row(outcome: str, **fields: object) -> None:
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-    row = {"utc": stamp, "workflow": "phone-notice", "run": fields.pop("run", None) or "phone-notice",
-           "stage": "phone-notice", "outcome": outcome, **fields}
+    row = {
+        "utc": stamp,
+        "workflow": "phone-notice",
+        "run": fields.pop("run", None) or "phone-notice",
+        "stage": "phone-notice",
+        "outcome": outcome,
+        **fields,
+    }
     try:
         state_dir().mkdir(parents=True, exist_ok=True)
         with workflow_log_path().open("a", encoding="utf-8") as handle:
@@ -237,8 +229,7 @@ def append_row(outcome: str, **fields: object) -> None:
 
 
 def default_state() -> dict:
-    return {"version": 1, "lastNoticeAtMs": 0, "quietUntilMs": 0, "retryCount": 0,
-            "notifiedKeys": {}, "firstSeenMs": {}, "lastScheduledKey": ""}
+    return {"version": 1, "quietUntilMs": 0, "retryCount": 0, "notifiedKeys": {}}
 
 
 def load_state() -> dict:
@@ -250,18 +241,11 @@ def load_state() -> dict:
         raw = json.loads(p.read_text(encoding="utf-8"))
         if not isinstance(raw, dict):
             return st
-        st["lastNoticeAtMs"] = parse_nonneg_int(raw.get("lastNoticeAtMs"), 0)
         st["quietUntilMs"] = parse_nonneg_int(raw.get("quietUntilMs"), 0)
         st["retryCount"] = parse_nonneg_int(raw.get("retryCount"), 0)
         nk = raw.get("notifiedKeys")
         if isinstance(nk, dict):
             st["notifiedKeys"] = {str(k): parse_nonneg_int(v, 0) for k, v in nk.items() if isinstance(k, str) and k}
-        fs_map = raw.get("firstSeenMs")
-        if isinstance(fs_map, dict):
-            st["firstSeenMs"] = {str(k): parse_nonneg_int(v, 0) for k, v in fs_map.items() if isinstance(k, str) and k}
-        lsk = raw.get("lastScheduledKey")
-        if isinstance(lsk, str):
-            st["lastScheduledKey"] = lsk
     except (OSError, ValueError):
         return default_state()
     return st
@@ -314,8 +298,14 @@ def parse_iso_ms(value: object) -> int | None:
         return None
 
 
+def retry_backoff_sec(retry_count: int) -> int:
+    idx = max(0, min(retry_count - 1, len(RETRY_BACKOFF_SEC) - 1))
+    return RETRY_BACKOFF_SEC[idx]
+
+
 def is_owner_item(item: object) -> bool:
-    """True only for owner-facing open questions (decision cards and owner/unknown gates), never agent gates."""
+    """True only for owner-facing open questions (decision cards and known owner gates).
+    Agent gates and gates with unknown ownership (missing gate table) are excluded."""
     if not isinstance(item, dict):
         return False
     key = item.get("key")
@@ -326,7 +316,7 @@ def is_owner_item(item: object) -> bool:
         return False
     if item.get("kind") == "card":
         return True
-    return mover in OWNER_MOVERS
+    return mover in OWNER_GATE_MOVERS
 
 
 def strip_private_reasons(text: str) -> str:
@@ -335,7 +325,7 @@ def strip_private_reasons(text: str) -> str:
 
 
 def question_first_sentence(item: dict) -> str:
-    """Extract the first question's first sentence cleanly, matching fleet-view for land-intent and regular cards."""
+    """Extract the first question's first sentence cleanly for land-intent and regular cards."""
     raw = strip_private_reasons(str(item.get("question") or "")).strip()
     if not raw:
         return DEFAULT_SENTENCE
@@ -375,16 +365,6 @@ def format_notice(items: list[dict]) -> tuple[str, str]:
     return title, body
 
 
-def _item_asked_ms(item: dict, first_seen: dict[str, int], now: int) -> int:
-    parsed = parse_iso_ms(item.get("askedAt"))
-    if parsed is not None:
-        return parsed
-    key = str(item["key"])
-    if key not in first_seen:
-        first_seen[key] = now
-    return first_seen[key]
-
-
 def evaluate(items: list[dict], state: dict, now: int, cfg: dict) -> dict:
     """Pure decision function. Returns {action, batch, urgent, nextWakeMs, state}.
     Actions: 'send', 'quiet', 'waiting', 'none'."""
@@ -400,17 +380,12 @@ def evaluate(items: list[dict], state: dict, now: int, cfg: dict) -> dict:
         k: v for k, v in (state.get("notifiedKeys") or {}).items()
         if k in live_keys or (now - parse_nonneg_int(v, 0)) < PRUNE_AFTER_MS
     }
-    first_seen = {
-        k: v for k, v in (state.get("firstSeenMs") or {}).items()
-        if k in live_keys
-    }
 
     new_items = [it for it in owner_items if str(it["key"]) not in notified_keys]
     new_state = {
         **default_state(),
         **state,
         "notifiedKeys": notified_keys,
-        "firstSeenMs": first_seen,
     }
     if not new_items:
         return {"action": "none", "batch": [], "urgent": False, "nextWakeMs": None, "state": new_state}
@@ -419,9 +394,11 @@ def evaluate(items: list[dict], state: dict, now: int, cfg: dict) -> dict:
     ready_list: list[tuple[int, dict]] = []
     young_list: list[tuple[int, dict]] = []
     for it in new_items:
-        asked = _item_asked_ms(it, first_seen, now)
+        asked = parse_iso_ms(it.get("askedAt"))
         if it.get("urgent") is True:
-            urgent_list.append((asked, it))
+            urgent_list.append((asked if asked is not None else now, it))
+        elif asked is None:
+            continue
         elif (now - asked) >= delay_ms:
             ready_list.append((asked, it))
         else:
@@ -432,9 +409,19 @@ def evaluate(items: list[dict], state: dict, now: int, cfg: dict) -> dict:
     young_list.sort(key=lambda pair: (pair[0], str(pair[1]["key"])))
 
     if urgent_list:
-        batch = [it for _, it in urgent_list] + [it for _, it in ready_list]
         next_quiet = now + quiet_ms
-        next_wake = max(young_list[0][0] + delay_ms, next_quiet) if young_list else None
+        if now < quiet_until:
+            # During quiet hours, send only urgent questions; ordinary questions wait for quiet rollover.
+            batch = [it for _, it in urgent_list]
+            if ready_list:
+                next_wake: int | None = next_quiet
+            elif young_list:
+                next_wake = max(young_list[0][0] + delay_ms, next_quiet)
+            else:
+                next_wake = None
+        else:
+            batch = [it for _, it in urgent_list] + [it for _, it in ready_list]
+            next_wake = max(young_list[0][0] + delay_ms, next_quiet) if young_list else None
         return {"action": "send", "batch": batch, "urgent": True, "nextWakeMs": next_wake, "state": new_state}
 
     if ready_list:
@@ -445,30 +432,33 @@ def evaluate(items: list[dict], state: dict, now: int, cfg: dict) -> dict:
         next_wake = max(young_list[0][0] + delay_ms, next_quiet) if young_list else None
         return {"action": "send", "batch": batch, "urgent": False, "nextWakeMs": next_wake, "state": new_state}
 
-    earliest_ready = young_list[0][0] + delay_ms
-    next_wake = max(earliest_ready, quiet_until)
-    return {"action": "waiting", "batch": [], "urgent": False, "nextWakeMs": next_wake, "state": new_state}
+    if young_list:
+        earliest_ready = young_list[0][0] + delay_ms
+        next_wake = max(earliest_ready, quiet_until)
+        return {"action": "waiting", "batch": [], "urgent": False, "nextWakeMs": next_wake, "state": new_state}
+
+    return {"action": "none", "batch": [], "urgent": False, "nextWakeMs": None, "state": new_state}
 
 
 # ---- adapters ----
 
-def read_open_items() -> tuple[list[dict] | None, str]:
+def read_open_items() -> tuple[list[dict] | None, str, int]:
     cmd = [sibling_bin("open-items", "OPEN_ITEMS_BIN"), "--json"]
     try:
         done = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False, timeout=30)
     except (OSError, subprocess.TimeoutExpired) as exc:
-        return None, str(exc)[:200]
-    # open-items exits 0 (normal) or 2 (gate table missing, still prints valid JSON array with mover=unknown)
+        return None, str(exc)[:200], -1
+    # open-items exits 0 (normal) or 2 (gate table missing; cards still valid, gates have mover="unknown" and are excluded).
     if done.returncode not in (0, 2):
         err = " ".join((done.stderr or done.stdout or "").split())[:200]
-        return None, err or f"open-items exited {done.returncode}"
+        return None, err or f"open-items exited {done.returncode}", done.returncode
     try:
         parsed = json.loads(done.stdout)
     except ValueError:
-        return None, "open-items printed invalid JSON"
+        return None, "open-items printed invalid JSON", done.returncode
     if not isinstance(parsed, list):
-        return None, "open-items did not print a JSON array"
-    return parsed, ""
+        return None, "open-items did not print a JSON array", done.returncode
+    return parsed, "", done.returncode
 
 
 def send_ntfy(cfg: dict, title: str, body: str, urgent: bool) -> tuple[bool, str]:
@@ -479,9 +469,8 @@ def send_ntfy(cfg: dict, title: str, body: str, urgent: bool) -> tuple[bool, str
         "Title": title.encode("ascii", "replace").decode("ascii"),
         "Priority": "high" if urgent else "default",
         "Content-Type": "text/plain; charset=utf-8",
+        "Click": cfg["mainUrl"],
     }
-    if cfg.get("mainUrl"):
-        headers["Click"] = cfg["mainUrl"]
     token = read_token(cfg)
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -499,97 +488,144 @@ def send_ntfy(cfg: dict, title: str, body: str, urgent: bool) -> tuple[bool, str
         return False, str(exc)[:200]
 
 
-def wake_key_for(wake_at_ms: int, urgent_tag: str = "") -> str:
+def wake_key_for(wake_at_ms: int, prefix: str = "wake", urgent_tag: str = "", attempt: int = 0) -> str:
     if urgent_tag:
         slug = re.sub(r"[^A-Za-z0-9_-]+", "-", urgent_tag).strip("-")[:48] or str(wake_at_ms)
-        return f"urgent-{slug}"
-    bucket = math.ceil(wake_at_ms / 60_000)
-    return f"wake-{bucket}"
+        return f"urgent-{slug}-r{attempt}" if attempt > 0 else f"urgent-{slug}"
+    sec = math.ceil(wake_at_ms / 1000)
+    return f"{prefix}-{sec}"
 
 
-def schedule_wake(wake_at_ms: int, st: dict, urgent_tag: str = "") -> tuple[bool, str, str]:
-    key = wake_key_for(wake_at_ms, urgent_tag=urgent_tag)
-    if not urgent_tag and st.get("lastScheduledKey") == key:
-        return True, key, "already-scheduled"
-    payload = json.dumps({"wakeAtMs": int(wake_at_ms)}, separators=(",", ":"))
+def schedule_wake(
+    wake_at_ms: int,
+    prefix: str = "wake",
+    urgent_tag: str = "",
+    expect_run: str = "",
+    expect_attempt: int = 0,
+    avoid_key: str = "",
+) -> tuple[bool, str, str, int]:
+    target_ms = int(wake_at_ms)
+    key = wake_key_for(target_ms, prefix=prefix, urgent_tag=urgent_tag, attempt=expect_attempt)
+    if not urgent_tag and avoid_key and key == avoid_key:
+        target_ms += 1000
+        key = wake_key_for(target_ms, prefix=prefix)
+    payload_obj: dict[str, object] = {"wakeAtMs": target_ms, "wakeKey": key}
+    if expect_run:
+        payload_obj["expectRun"] = expect_run
+        payload_obj["expectAttempt"] = expect_attempt
+    payload = json.dumps(payload_obj, separators=(",", ":"))
     cmd = [t3_bin(), "workflow", "start", "phone-notice", "--key", key, "--json", "--input", payload]
     try:
         done = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False, timeout=20)
     except (OSError, subprocess.TimeoutExpired) as exc:
-        return False, key, str(exc)[:200]
+        return False, key, str(exc)[:200], target_ms
     if done.returncode != 0:
         err = " ".join((done.stderr or done.stdout or "").split())[:200]
-        return False, key, err or f"t3 exited {done.returncode}"
-    st["lastScheduledKey"] = key
-    return True, key, "started"
+        return False, key, err or f"t3 exited {done.returncode}", target_ms
+    return True, key, "started", target_ms
 
 
 # ---- commands ----
 
 def cmd_arm(urgent: bool, run_tag: str) -> int:
     cfg = load_config()
+    if is_switched_off():
+        append_row("suppressed-off", reason="flag-file", run=run_tag or "arm")
+        return 0
+    ok_cfg, cfg_detail = check_configured(cfg)
+    if not ok_cfg:
+        append_row("unconfigured", detail=cfg_detail, run=run_tag or "arm")
+        return 0
+    # Never acquire state_lock here: state file is atomically replaced, so arm never blocks behind a slow check.
+    st = load_state()
     now = now_ms()
-    off, why = is_switched_off(cfg)
-    if off:
-        append_row("suppressed-off", reason=why, run=run_tag or "arm")
-        return 0
-    if not cfg["ntfyUrl"] or not cfg["topic"]:
-        append_row("unconfigured", detail="missing ntfyUrl or topic", run=run_tag or "arm")
-        return 0
-    with state_lock():
-        st = load_state()
-        if urgent:
-            wake_at = now + URGENT_WAKE_MS
-            tag = run_tag or str(now)
-            ok, key, detail = schedule_wake(wake_at, st, urgent_tag=tag)
-        else:
-            delay_ms = cfg["delaySec"] * 1000
-            wake_at = max(now + delay_ms, st["quietUntilMs"])
-            ok, key, detail = schedule_wake(wake_at, st)
-        save_state(st)
+    if urgent:
+        wake_at = now + URGENT_WAKE_MS
+        tag = run_tag or str(now)
+        ok, key, detail, actual_ms = schedule_wake(wake_at, urgent_tag=tag, expect_run=run_tag, expect_attempt=0)
+    else:
+        delay_ms = cfg["delaySec"] * 1000
+        wake_at = max(now + delay_ms + ARM_LEAD_BUFFER_MS, st["quietUntilMs"])
+        ok, key, detail, actual_ms = schedule_wake(wake_at, prefix="wake")
     if ok:
-        append_row("armed", wakeAtMs=wake_at, wakeKey=key, urgent=urgent, detail=detail, run=run_tag or key)
+        append_row("armed", wakeAtMs=actual_ms, wakeKey=key, urgent=urgent, detail=detail, run=run_tag or key)
         return 0
-    append_row("arm-error", wakeAtMs=wake_at, wakeKey=key, urgent=urgent, detail=detail, run=run_tag or key)
+    append_row("arm-failed", wakeAtMs=actual_ms, wakeKey=key, urgent=urgent, detail=detail, run=run_tag or key)
     return 1
 
 
-def cmd_check(as_json: bool) -> int:
+def _has_expected_run(items: list[dict], expect_run: str) -> bool:
+    prefix = f"{expect_run}:"
+    return any(str(it.get("runId") or "") == expect_run or str(it.get("key") or "").startswith(prefix) for it in items)
+
+
+def cmd_check(as_json: bool, run_tag: str = "", expect_run: str = "", expect_attempt: int = 0) -> int:
+    started_mono = time.monotonic()
+    log_run = run_tag or "phone-notice"
     cfg = load_config()
-    now = now_ms()
     result: dict = {"outcome": "none"}
+
+    def elapsed_ms() -> int:
+        return int((time.monotonic() - started_mono) * 1000)
 
     def finish(code: int = 0) -> int:
         if as_json:
             print(json.dumps(result, sort_keys=True))
         return code
 
-    off, why = is_switched_off(cfg)
-    if off:
-        append_row("suppressed-off", reason=why)
-        result = {"outcome": "suppressed-off", "reason": why}
+    if is_switched_off():
+        append_row("suppressed-off", reason="flag-file", run=log_run, durationMs=elapsed_ms())
+        result = {"outcome": "suppressed-off", "reason": "flag-file"}
         return finish(0)
-    if not cfg["ntfyUrl"] or not cfg["topic"]:
-        append_row("unconfigured", detail="missing ntfyUrl or topic")
-        result = {"outcome": "unconfigured"}
+    ok_cfg, cfg_detail = check_configured(cfg)
+    if not ok_cfg:
+        append_row("unconfigured", detail=cfg_detail, run=log_run, durationMs=elapsed_ms())
+        result = {"outcome": "unconfigured", "detail": cfg_detail}
         return finish(0)
 
+    # Read open-items outside state_lock so arm and off never wait behind a 10-30s inbox read.
+    items, err, oi_code = read_open_items()
+    now = now_ms()
+
     with state_lock():
+        # Re-check switch inside lock so `phone-notice off` cannot race an in-flight check.
+        if is_switched_off():
+            append_row("suppressed-off", reason="flag-file", run=log_run, durationMs=elapsed_ms())
+            result = {"outcome": "suppressed-off", "reason": "flag-file"}
+            return finish(0)
+
         st = load_state()
-        items, err = read_open_items()
         if items is None:
             st["retryCount"] = st.get("retryCount", 0) + 1
-            retry_at = now + RETRY_DELAY_MS if st["retryCount"] <= MAX_RETRIES else None
-            if retry_at is not None:
-                schedule_wake(retry_at, st, urgent_tag=f"retry-{now}")
+            retry_at = now + retry_backoff_sec(st["retryCount"]) * 1000
+            sched_ok, sched_key, sched_detail, actual_retry = schedule_wake(retry_at, prefix="retry", avoid_key=run_tag)
             save_state(st)
-            append_row("check-failed", detail=err, retryCount=st["retryCount"])
+            dur = elapsed_ms()
+            append_row("check-failed", detail=err, retryCount=st["retryCount"], retryAtMs=actual_retry, wakeKey=sched_key, run=log_run, durationMs=dur)
+            if not sched_ok:
+                append_row("schedule-failed", intendedAction="check-retry", wakeAtMs=actual_retry, wakeKey=sched_key, detail=sched_detail, run=log_run, durationMs=dur)
             result = {"outcome": "check-failed", "detail": err}
             return finish(1)
 
         plan = evaluate(items, st, now, cfg)
         next_st = plan["state"]
         action = plan["action"]
+
+        # If an urgent arm fired before T3.ask committed to workflow_waits, do a brief retry before giving up.
+        if expect_run and action != "send" and expect_attempt < MAX_EXPECT_RETRIES and not _has_expected_run(items, expect_run):
+            retry_at = now + URGENT_WAKE_MS
+            sched_ok, sched_key, sched_detail, actual_retry = schedule_wake(
+                retry_at, urgent_tag=expect_run, expect_run=expect_run, expect_attempt=expect_attempt + 1,
+            )
+            save_state(next_st)
+            dur = elapsed_ms()
+            if not sched_ok:
+                append_row("schedule-failed", intendedAction="urgent-commit-retry", wakeAtMs=actual_retry, wakeKey=sched_key, detail=sched_detail, run=log_run, durationMs=dur)
+                result = {"outcome": "schedule-failed", "detail": sched_detail, "intendedAction": "urgent-commit-retry"}
+                return finish(1)
+            append_row("waiting", nextWakeMs=actual_retry, wakeKey=sched_key, expectRun=expect_run, expectAttempt=expect_attempt + 1, run=log_run, durationMs=dur)
+            result = {"outcome": "waiting", "nextWakeMs": actual_retry}
+            return finish(0)
 
         if action == "send":
             batch = plan["batch"]
@@ -598,47 +634,53 @@ def cmd_check(as_json: bool) -> int:
             if ok:
                 for it in batch:
                     next_st["notifiedKeys"][str(it["key"])] = now
-                next_st["lastNoticeAtMs"] = now
                 next_st["quietUntilMs"] = now + cfg["quietSec"] * 1000
                 next_st["retryCount"] = 0
-                next_st["lastScheduledKey"] = ""
-                if plan["nextWakeMs"] is not None:
-                    schedule_wake(plan["nextWakeMs"], next_st)
                 save_state(next_st)
+                dur = elapsed_ms()
                 keys = [str(it["key"]) for it in batch]
-                append_row("sent", count=len(batch), urgent=plan["urgent"], topic=cfg["topic"], keys=keys)
+                extra: dict[str, object] = {"openItemsExit": oi_code} if oi_code == 2 else {}
+                append_row("sent", count=len(batch), urgent=plan["urgent"], topic=cfg["topic"], keys=keys, run=log_run, durationMs=dur, **extra)
+                if plan["nextWakeMs"] is not None:
+                    follow_ms = max(int(plan["nextWakeMs"]), now + 1000)
+                    sched_ok, sched_key, sched_detail, actual_ms = schedule_wake(follow_ms, prefix="wake", avoid_key=run_tag)
+                    if not sched_ok:
+                        append_row("schedule-failed", intendedAction="post-send-followup", wakeAtMs=actual_ms, wakeKey=sched_key, detail=sched_detail, run=log_run, durationMs=elapsed_ms())
                 result = {"outcome": "sent", "count": len(batch), "urgent": plan["urgent"], "title": title}
                 return finish(0)
+
             next_st["retryCount"] = next_st.get("retryCount", 0) + 1
-            if next_st["retryCount"] <= MAX_RETRIES:
-                schedule_wake(now + RETRY_DELAY_MS, next_st, urgent_tag=f"retry-{now}")
+            retry_at = now + retry_backoff_sec(next_st["retryCount"]) * 1000
+            sched_ok, sched_key, sched_detail, actual_retry = schedule_wake(retry_at, prefix="retry", avoid_key=run_tag)
             save_state(next_st)
-            append_row("send-failed", detail=detail, count=len(batch), urgent=plan["urgent"], retryCount=next_st["retryCount"])
+            dur = elapsed_ms()
+            append_row("send-failed", detail=detail, count=len(batch), urgent=plan["urgent"], retryCount=next_st["retryCount"], retryAtMs=actual_retry, wakeKey=sched_key, run=log_run, durationMs=dur)
+            if not sched_ok:
+                append_row("schedule-failed", intendedAction="send-retry", wakeAtMs=actual_retry, wakeKey=sched_key, detail=sched_detail, run=log_run, durationMs=dur)
             result = {"outcome": "send-failed", "detail": detail}
             return finish(1)
 
-        if action == "quiet":
+        if action in ("quiet", "waiting"):
             next_st["retryCount"] = 0
-            if plan["nextWakeMs"] is not None:
-                schedule_wake(plan["nextWakeMs"], next_st)
+            follow_ms = max(int(plan["nextWakeMs"]), now + 1000)
+            sched_ok, sched_key, sched_detail, actual_ms = schedule_wake(follow_ms, prefix="wake", avoid_key=run_tag)
             save_state(next_st)
-            append_row("suppressed-quiet", quietUntilMs=next_st["quietUntilMs"], nextWakeMs=plan["nextWakeMs"])
-            result = {"outcome": "suppressed-quiet", "nextWakeMs": plan["nextWakeMs"]}
-            return finish(0)
-
-        if action == "waiting":
-            next_st["retryCount"] = 0
-            if plan["nextWakeMs"] is not None:
-                schedule_wake(plan["nextWakeMs"], next_st)
-            save_state(next_st)
-            append_row("waiting", nextWakeMs=plan["nextWakeMs"])
-            result = {"outcome": "waiting", "nextWakeMs": plan["nextWakeMs"]}
+            dur = elapsed_ms()
+            if not sched_ok:
+                append_row("schedule-failed", intendedAction=action, wakeAtMs=actual_ms, wakeKey=sched_key, detail=sched_detail, run=log_run, durationMs=dur)
+                result = {"outcome": "schedule-failed", "detail": sched_detail, "intendedAction": action}
+                return finish(1)
+            if action == "quiet":
+                append_row("suppressed-quiet", quietUntilMs=next_st["quietUntilMs"], nextWakeMs=actual_ms, wakeKey=sched_key, run=log_run, durationMs=dur)
+                result = {"outcome": "suppressed-quiet", "nextWakeMs": actual_ms}
+            else:
+                append_row("waiting", nextWakeMs=actual_ms, wakeKey=sched_key, run=log_run, durationMs=dur)
+                result = {"outcome": "waiting", "nextWakeMs": actual_ms}
             return finish(0)
 
         next_st["retryCount"] = 0
-        next_st["lastScheduledKey"] = ""
         save_state(next_st)
-        append_row("none")
+        append_row("none", run=log_run, durationMs=elapsed_ms())
         result = {"outcome": "none"}
         return finish(0)
 
@@ -652,6 +694,13 @@ def cmd_switch(turn_on: bool) -> int:
             print(f"{PROG}: could not remove {flag}: {exc}", file=sys.stderr)
             return 1
         append_row("switched-on")
+        cfg = load_config()
+        ok_cfg, _ = check_configured(cfg)
+        if ok_cfg:
+            now = now_ms()
+            sched_ok, sched_key, sched_detail, actual_ms = schedule_wake(now + 1000, prefix="on")
+            if not sched_ok:
+                append_row("schedule-failed", intendedAction="switch-on-check", wakeAtMs=actual_ms, wakeKey=sched_key, detail=sched_detail, run="switch-on")
         print("Phone notices are on.")
         return 0
     try:
@@ -660,6 +709,9 @@ def cmd_switch(turn_on: bool) -> int:
     except OSError as exc:
         print(f"{PROG}: could not write {flag}: {exc}", file=sys.stderr)
         return 1
+    # Wait for any check currently inside state_lock so no push finishes after off returns.
+    with state_lock():
+        pass
     append_row("switched-off")
     print("Phone notices are off.")
     return 0
@@ -669,9 +721,18 @@ def cmd_status(as_json: bool) -> int:
     cfg = load_config()
     st = load_state()
     now = now_ms()
-    off, why = is_switched_off(cfg)
+    off = is_switched_off()
+    ok_cfg, cfg_detail = check_configured(cfg)
     cutoff = now - 86400 * 1000
-    counts = {"sent": 0, "suppressed-quiet": 0, "suppressed-off": 0, "send-failed": 0, "check-failed": 0}
+    counts = {
+        "sent": 0,
+        "suppressed-quiet": 0,
+        "suppressed-off": 0,
+        "send-failed": 0,
+        "check-failed": 0,
+        "arm-failed": 0,
+        "schedule-failed": 0,
+    }
     log_file = workflow_log_path()
     if log_file.is_file():
         try:
@@ -690,10 +751,12 @@ def cmd_status(as_json: bool) -> int:
         except OSError:
             pass
     quiet_rem_s = max(0, (st["quietUntilMs"] - now) // 1000)
+    failed_total = counts["send-failed"] + counts["check-failed"] + counts["arm-failed"] + counts["schedule-failed"]
     info = {
         "enabled": not off,
-        "offReason": why or None,
-        "configured": bool(cfg["ntfyUrl"] and cfg["topic"]),
+        "offReason": "flag-file" if off else None,
+        "configured": ok_cfg,
+        "configDetail": cfg_detail or None,
         "topic": cfg["topic"] or None,
         "delaySec": cfg["delaySec"],
         "quietSec": cfg["quietSec"],
@@ -704,10 +767,11 @@ def cmd_status(as_json: bool) -> int:
     if as_json:
         print(json.dumps(info, sort_keys=True))
     else:
-        state_str = "on" if info["enabled"] else f"off ({why})"
-        print(f"Phone notices: {state_str} | configured: {'yes' if info['configured'] else 'no'} | topic: {info['topic'] or 'unset'}")
+        state_str = "on" if info["enabled"] else "off"
+        cfg_str = "yes" if ok_cfg else f"no ({cfg_detail})"
+        print(f"Phone notices: {state_str} | configured: {cfg_str} | topic: {info['topic'] or 'unset'}")
         print(f"Delay: {cfg['delaySec']}s | Quiet: {cfg['quietSec']}s (remaining: {quiet_rem_s}s) | Notified open/recent: {info['notifiedCount']}")
-        print(f"Last 24h: sent={counts['sent']}, quiet={counts['suppressed-quiet']}, off={counts['suppressed-off']}, failed={counts['send-failed'] + counts['check-failed']}")
+        print(f"Last 24h: sent={counts['sent']}, quiet={counts['suppressed-quiet']}, off={counts['suppressed-off']}, failed={failed_total}")
     return 0
 
 
@@ -721,6 +785,9 @@ def main(argv: list[str] | None = None) -> int:
 
     p_check = sub.add_parser("check", help="Evaluate open owner questions and send at most one ntfy notice.")
     p_check.add_argument("--json", action="store_true", help="Print outcome as JSON.")
+    p_check.add_argument("--run", default="", help="Wake identifier for logging and follow-up deduplication.")
+    p_check.add_argument("--expect-run", default="", help="Urgent source run id expected in open-items.")
+    p_check.add_argument("--expect-attempt", type=int, default=0, help="Retry attempt count for an urgent commit check.")
 
     sub.add_parser("off", help="Turn phone notices off immediately without restarting T3.")
     sub.add_parser("on", help="Turn phone notices back on.")
@@ -732,7 +799,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "arm":
         return cmd_arm(args.urgent, args.run)
     if args.cmd == "check":
-        return cmd_check(args.json)
+        return cmd_check(args.json, run_tag=args.run, expect_run=args.expect_run, expect_attempt=args.expect_attempt)
     if args.cmd == "off":
         return cmd_switch(False)
     if args.cmd == "on":

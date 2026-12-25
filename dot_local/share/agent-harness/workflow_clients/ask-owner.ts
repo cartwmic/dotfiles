@@ -551,9 +551,9 @@ export function phoneNoticeBin(): string {
   return path.join(home, ".local/bin/phone-notice");
 }
 
-/** True when an ask is owner-facing and should arm a phone notice; agent gates never arm one. */
+/** True when an ask is owner-facing and should arm a phone notice; agent gates and unknown-table gates never arm one. */
 export function shouldArmPhoneNotice(kind: string | undefined, mover: string | null | undefined): boolean {
-  return kind === "decision" || mover !== "agent";
+  return kind === "decision" || (mover !== "agent" && mover !== "unknown");
 }
 
 /**
@@ -640,14 +640,19 @@ export function makeAskOwner(T3: any, deps: { Effect: any; Schema: any; runComma
             ...early,
           });
           // Best-effort phone notice arming inside this journaled step (so replayed waiting runs never re-arm). Never blocks or pauses the ask.
-          if (shouldArmPhoneNotice(askBase.kind, found ? found.mover : null)) {
+          const armMover = table ? (found ? found.mover : null) : "unknown";
+          if (shouldArmPhoneNotice(askBase.kind, armMover)) {
             const pbin = phoneNoticeBin();
             if (fs.existsSync(pbin)) {
               const urgent = Boolean((askBase.data as Record<string, unknown> | undefined)?.urgent === true);
               const armArgs = ["arm", ...(urgent ? ["--urgent"] : []), "--run", ctx.run];
-              yield* Effect.promise(() =>
-                runCommand(pbin, armArgs, { timeout: 10_000 }).catch(() => ({ code: null, stdout: "", stderr: "" })),
-              );
+              const armRes = yield* Effect.promise(() => runCommand(pbin, armArgs, { timeout: 20_000 }));
+              if (armRes.code !== 0) {
+                const detail = armRes.timedOut
+                  ? "phone-notice arm timed out"
+                  : firstLineOf(armRes.stderr, 200) || `phone-notice arm exited ${armRes.code ?? "null"}`;
+                safeWorkflowRow({ workflow: cfg.workflow, run: ctx.run, stage: "phone-notice", outcome: "arm-failed", ask: name, detail });
+              }
             }
           }
           return { notified, startedAtMs, reason, ...(found ? { mover: found.mover } : {}) };

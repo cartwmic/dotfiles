@@ -1,9 +1,8 @@
 // Non-scheduled durable timer workflow for phone notices (personal profile, no standing schedule).
 // Started on demand by `phone-notice arm` when an owner question opens, or by `phone-notice check`
 // when a quiet window or ten-minute wait rolls over. Uses T3's durable sleep so no daemon or cron is needed.
-import * as os from "node:os";
-import * as path from "node:path";
 import { runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
+import { phoneNoticeBin } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 
 const { workflow, step, sleep } = T3;
 const MAX_WAIT_SEC = 86400;
@@ -15,25 +14,21 @@ export function computeWaitSeconds(wakeAtMs: number, nowMs: number): number {
   return Math.min(MAX_WAIT_SEC, diff);
 }
 
-export function phoneNoticeCli(): string {
-  const override = process.env.PHONE_NOTICE_BIN;
-  if (override) return override;
-  const home = process.env.HOME || os.homedir();
-  return path.join(home, ".local/bin/phone-notice");
-}
-
 workflow(
   "phone-notice",
   {
     version: 1,
     payload: Schema.Struct({
       wakeAtMs: Schema.Number,
+      wakeKey: Schema.optionalKey(Schema.String),
+      expectRun: Schema.optionalKey(Schema.String),
+      expectAttempt: Schema.optionalKey(Schema.Number),
     }),
     returns: Schema.Struct({
       outcome: Schema.String,
     }),
   },
-  Effect.fn(function* (payload: { wakeAtMs: number }) {
+  Effect.fn(function* (payload: { wakeAtMs: number; wakeKey?: string; expectRun?: string; expectAttempt?: number }) {
     const plan = yield* step(
       "compute-wait",
       { returns: Schema.Struct({ waitSec: Schema.Number }) },
@@ -50,7 +45,13 @@ workflow(
       "run-check",
       { returns: Schema.Struct({ outcome: Schema.String }) },
       Effect.gen(function* () {
-        const out = yield* Effect.promise(() => runCommand(phoneNoticeCli(), ["check", "--json"], { timeout: 60_000 }));
+        const args = ["check", "--json"];
+        if (payload.wakeKey) args.push("--run", payload.wakeKey);
+        if (payload.expectRun) args.push("--expect-run", payload.expectRun);
+        if (typeof payload.expectAttempt === "number" && payload.expectAttempt > 0) {
+          args.push("--expect-attempt", String(payload.expectAttempt));
+        }
+        const out = yield* Effect.promise(() => runCommand(phoneNoticeBin(), args, { timeout: 60_000 }));
         try {
           const parsed = JSON.parse(String(out.stdout || "").trim());
           if (parsed && typeof parsed.outcome === "string" && parsed.outcome) {
