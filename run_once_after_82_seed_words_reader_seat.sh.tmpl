@@ -1,0 +1,32 @@
+#!/bin/sh
+# Seed the optional `words_reader` model setting into an existing personal seat-models.json when missing.
+# Chezmoi's create_seat-models.json only writes new machines; existing files belong to the owner, so this
+# adds ONLY the missing `words_reader` row from the seed file and never overwrites an existing choice.
+{{- if ne .profile "personal" }}
+exit 0
+{{- end }}
+set -eu
+
+SEAT_MODELS_BIN="${SEAT_MODELS_BIN:-$HOME/.local/bin/seat-models}"
+SEAT_MODELS_PATH="${SEAT_MODELS_PATH:-$HOME/.config/agent-harness/seat-models.json}"
+SEED_FILE="${WORDS_READER_SEED_FILE:-{{ .chezmoi.sourceDir }}/dot_config/private_agent-harness/create_seat-models.json}"
+
+[ -f "$SEAT_MODELS_PATH" ] || exit 0
+if "$SEAT_MODELS_BIN" get words_reader --json >/dev/null 2>&1; then
+  exit 0
+fi
+
+python3 - "$SEAT_MODELS_BIN" "$SEED_FILE" <<'PY'
+import json, subprocess, sys
+seat_bin, seed_path = sys.argv[1], sys.argv[2]
+seed = json.loads(open(seed_path, encoding="utf-8").read())
+entry = seed.get("words_reader")
+if not isinstance(entry, dict):
+    sys.exit("seed file is missing words_reader")
+effort = next((o["value"] for o in entry.get("options") or [] if isinstance(o, dict) and o.get("id") == "effort"), None)
+cmd = [seat_bin, "set", "words_reader", "--instance", entry["instanceId"], "--model", entry["model"], "--label", entry["label"]]
+if effort:
+    cmd += ["--effort", str(effort)]
+subprocess.run(cmd, check=True)
+subprocess.run([seat_bin, "check"], check=True)
+PY

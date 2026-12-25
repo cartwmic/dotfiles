@@ -43,7 +43,9 @@ class PureWordsCheckTests(unittest.TestCase):
         self.assertEqual(words_check.extract_shartifact_id("https://shartifacts.internal.cartwmic.com/view/abc_123-XYZ"), "abc_123-XYZ")
         self.assertEqual(words_check.extract_shartifact_id("https://shartifacts.example.test/a/art-1/"), "art-1")
         self.assertEqual(words_check.extract_shartifact_id("http://127.0.0.1:9999/view/art-2", api_url="http://127.0.0.1:9999/api/artifacts"), "art-2")
-        for nope in ("", None, "https://github.com/org/repo/pull/12", "https://example.com/view/art-1", "https://shartifacts.example.test/other/art-1", "ftp://shartifacts.example.test/a/art-1"):
+        for nope in ("", None, "https://github.com/org/repo/pull/12", "https://example.com/view/art-1", "https://shartifacts.example.test/other/art-1",
+                     "ftp://shartifacts.example.test/a/art-1", "https://shartifacts.internal.cartwmic.com:99999/view/support",
+                     "https://shartifacts.internal.cartwmic.com:abc/view/support", "https://shartifacts.internal.cartwmic.com/view/a b"):
             with self.subTest(url=nope):
                 self.assertIsNone(words_check.extract_shartifact_id(nope))
 
@@ -52,9 +54,17 @@ class PureWordsCheckTests(unittest.TestCase):
         raw = f"[Assistant quote](t3-citation://v1/env/t1/m1?{q}) and log cost"
         self.assertEqual(words_check.readable_quotes(raw), " [on: Drop the timer?] no keep the one-command switch  and log cost")
 
-    def test_visible_text_strips_html_and_comments(self):
-        html_doc = "<html><head><style>.x{}</style><title>Hidden</title></head><body><!-- secret --><h1>Plan</h1><p>Keep <b>off</b>_switch.</p><script>bad()</script></body></html>"
+    def test_visible_text_strips_html_comments_scripts_and_hidden_elements(self):
+        html_doc = (
+            "<html><head><style>.x{}</style><title>Hidden</title></head>"
+            "<body><!-- secret --><h1>Plan</h1><p>Keep <b>off</b>_switch.</p>"
+            "<p hidden>Dropped old promise</p>"
+            "<div style='color:red; display: none'><span>Nested hidden</span></div>"
+            "<span style='visibility:hidden'>Ghost</span>"
+            "<script>bad()</script></body></html>"
+        )
         self.assertEqual(words_check.visible_text(html_doc, "html"), "Plan Keep off_switch.")
+        self.assertEqual(words_check.visible_text("<p hidden>Only hidden</p><div style='display:none'>Also hidden</div>", "html"), "")
         self.assertEqual(words_check.visible_text("# Plan\n<!-- hidden -->\nKeep off switch.", "markdown"), "# Plan\n\nKeep off switch.")
 
     def test_format_owner_messages_includes_deduped_context(self):
@@ -164,6 +174,7 @@ class WordsCheckJourneyTests(unittest.TestCase):
                 "plan-bad": {"title": "Plan", "kind": "html", "content": "<h1>Plan</h1><p>Log cost only.</p>"},
                 "mockup": {"title": "Mockup", "kind": "markdown", "content": "# Mockup\nButton layout.\n"},
                 "script-only": {"title": "Empty HTML", "kind": "html", "content": "<script>render()</script>"},
+                "hidden-only": {"title": "Hidden Panel", "kind": "html", "content": "<div hidden>Keep the one-command off switch.</div><p style='display:none'>Old promise</p>"},
             },
         }
         threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
@@ -390,14 +401,50 @@ class WordsCheckJourneyTests(unittest.TestCase):
         )
         self.assertEqual((r2.returncode, json.loads(r2.stdout)["status"]), (0, "sent_with_missing"), r2.stderr)
 
-        # Script-only HTML pages with empty visible text fail closed even when paired with a second link.
-        empty_pair = self.run_check(
-            "--item", "WORK-1", "--caller", "test-empty-html-pair",
-            "--shartifact-url", f"{self.base_url}/view/script-only",
-            "--shartifact-url", f"{self.base_url}/view/mockup",
+        # Script-only or hidden-only HTML pages with empty visible text fail closed even when paired with a second link.
+        for empty_id in ("script-only", "hidden-only"):
+            with self.subTest(page=empty_id):
+                empty_pair = self.run_check(
+                    "--item", "WORK-1", "--caller", "test-empty-html-pair",
+                    "--shartifact-url", f"{self.base_url}/view/{empty_id}",
+                    "--shartifact-url", f"{self.base_url}/view/mockup",
+                )
+                self.assertEqual(empty_pair.returncode, 2)
+                self.assertEqual(self.log_rows()[-1]["error"], "empty-shartifact")
+
+    def test_changing_words_reader_in_seat_models_passes_new_model_and_effort_to_claude_cli(self):
+        set_r = subprocess.run(
+            [sys.executable, "-B", str(SEAT_MODELS), "set", "words_reader", "--instance", "claudeAgent",
+             "--model", "claude-sonnet-5-5", "--effort", "medium", "--label", "Sonnet medium"],
+            capture_output=True, text=True, env=self.env(),
         )
-        self.assertEqual(empty_pair.returncode, 2)
-        self.assertEqual(self.log_rows()[-1]["error"], "empty-shartifact")
+        self.assertEqual(set_r.returncode, 0, set_r.stderr)
+        fake_bin = self.root / "fake-claude-bin"
+        fake_bin.mkdir()
+        argv_log = self.root / "claude-argv.json"
+        fake_claude = fake_bin / "claude"
+        fake_claude.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "sys.stdin.read()\n"
+            "with open(os.environ['CLAUDE_ARGV_LOG'], 'w', encoding='utf-8') as f:\n"
+            "    json.dump(sys.argv[1:], f)\n"
+            "print(json.dumps({'result': json.dumps({'loss': False, 'words': '', 'how': ''}), 'total_cost_usd': 0.04}))\n",
+            encoding="utf-8",
+        )
+        fake_claude.chmod(0o755)
+        env = self.env(PATH=f"{fake_bin}{os.pathsep}{os.environ['PATH']}", CLAUDE_ARGV_LOG=str(argv_log))
+        env.pop("WORDS_CHECK_RUNNER", None)
+        r = subprocess.run(
+            [sys.executable, "-IB", str(SCRIPT), "--item", "WORK-1", "--caller", "test-claude-argv", "--text-stdin"],
+            input="Keep the one-command off switch.", capture_output=True, text=True, timeout=60, env=env,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        argv = json.loads(argv_log.read_text(encoding="utf-8"))
+        self.assertEqual(argv[argv.index("--model") + 1], "claude-sonnet-5-5")
+        self.assertEqual(argv[argv.index("--effort") + 1], "medium")
+        self.assertEqual(argv[argv.index("--settings") + 1], '{"disableAllHooks":true}')
+        self.assertEqual(argv[argv.index("--tools") + 1], "")
 
     def test_read_t3_messages_validates_store_thread_role_and_author_directly(self):
         secret = "voice-id-42"

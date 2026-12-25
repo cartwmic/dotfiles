@@ -237,6 +237,35 @@ class CommandTest(ScratchFile):
                                      capture_output=True, text=True, env={**os.environ, "SEAT_MODELS_PATH": str(self.file), "SEATS_POLICY_PATH": str(REPO_POLICY)})
             self.assertEqual((node_ok.returncode, node_ok.stdout.strip()), (0, "true"), node_ok.stderr)
 
+    def test_seed_words_reader_upgrade_script_adds_only_when_missing_and_preserves_custom_choice(self):
+        tmpl = (REPO / "run_once_after_82_seed_words_reader_seat.sh.tmpl").read_text(encoding="utf-8")
+        # Render personal profile body (drop the non-personal exit guard and substitute sourceDir).
+        rendered = tmpl.replace('{{- if ne .profile "personal" }}\nexit 0\n{{- end }}\n', "")
+        rendered = rendered.replace("{{ .chezmoi.sourceDir }}", str(REPO))
+        script = self.dir / "seed-words-reader.sh"
+        script.write_text(rendered, encoding="utf-8")
+        script.chmod(0o755)
+        import sys
+        seat_wrapper = self.dir / "seat-models"
+        seat_wrapper.write_text(f"#!/bin/sh\nexec {sys.executable} -B {CLI} \"$@\"\n", encoding="utf-8")
+        seat_wrapper.chmod(0o755)
+        env = {**os.environ, "SEAT_MODELS_BIN": str(seat_wrapper), "SEAT_MODELS_PATH": str(self.file),
+               "SEATS_POLICY_PATH": str(REPO_POLICY), "SEAT_MODELS_LOG": os.devnull}
+        # Existing table without words_reader receives the seeded row and passes check.
+        obj = load_fixture()
+        del obj["words_reader"]
+        self.write(obj)
+        r1 = subprocess.run(["sh", str(script)], capture_output=True, text=True, env=env)
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        self.assertEqual(json.loads(self.file.read_text(encoding="utf-8"))["words_reader"], load_fixture()["words_reader"])
+        # Custom owner choice is never overwritten when the script runs again.
+        self.assertEqual(run_cli(["set", "words_reader", "--instance", "claudeAgent", "--model", "claude-sonnet-5-5",
+                                  "--effort", "medium", "--label", "Sonnet medium"], self.file).returncode, 0)
+        custom_bytes = self.file.read_bytes()
+        r2 = subprocess.run(["sh", str(script)], capture_output=True, text=True, env=env)
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertEqual(self.file.read_bytes(), custom_bytes)
+
     def test_an_entry_without_its_harness_effort_option_is_refused_by_show_and_get(self):
         # Test-edit (AGENT-41 run 4, Slice 3): the old dash fallback (AGENT-218) cannot be reached by a valid table. Every harness a seat can run
         # on has an effort option, so a Claude builder whose options hold only "thinking" is refused, by both show and get.

@@ -42,6 +42,7 @@ import re
 import subprocess
 import sys
 import time
+import urllib.parse
 import uuid
 from pathlib import Path
 
@@ -57,14 +58,31 @@ PROG = "decision-open"
 ENDED_STATUSES = ("completed", "stopped", "skipped", "cancelled")
 OPEN_STATUSES = ("waiting", "running")
 THREAD_ID_SHAPE = re.compile(r"[A-Za-z0-9._:-]{1,200}")  # the same shape as THREAD_ID_SHAPE in decision.ts
-PLANE_ITEM_REF = re.compile(r"^(?:plane:)?\s*(?:https?://\S+/)?([A-Za-z][A-Za-z0-9]*-[1-9]\d*)/?$", re.I)
+PLANE_KEY_ONLY = re.compile(r"^([A-Za-z][A-Za-z0-9]*-[1-9]\d*)(?:-[A-Za-z][A-Za-z0-9._-]*)?$")
+PLANE_PREFIX = re.compile(r"^plane:\s*", re.I)
 
 
 def normalize_plane_item(value):
-    """Return canonical PROJ-N when `value` is a Plane item key, `Plane: PROJ-N`, or a board item URL; else None."""
+    """Return canonical PROJ-N when `value` is a Plane item key (`PROJ-N`, suffixed `PROJ-N-slug`), `Plane: PROJ-N`, or a board URL (with optional query/fragment); else None."""
     if not isinstance(value, str):
         return None
-    match = PLANE_ITEM_REF.fullmatch(value.strip())
+    text = PLANE_PREFIX.sub("", value.strip()).strip()
+    if not text:
+        return None
+    if text.lower().startswith(("http://", "https://")):
+        try:
+            parsed = urllib.parse.urlparse(text)
+            _ = parsed.port
+        except ValueError:
+            return None
+        segments = [seg for seg in (parsed.path or "").split("/") if seg]
+        if not segments:
+            return None
+        match = re.fullmatch(r"([A-Za-z][A-Za-z0-9]*-[1-9]\d*)", segments[-1])
+        return match.group(1).upper() if match else None
+    if ":" in text:
+        return None
+    match = PLANE_KEY_ONLY.fullmatch(text)
     return match.group(1).upper() if match else None
 
 
@@ -258,6 +276,23 @@ def check_words(call, item, urls, send_with_missing):
     return None, EXIT_ERROR, "cli-error", words_check.mask_sign_in(err.strip()) or "fresh reader check failed, so no card is opened."
 
 
+def open_card_for_key(key):
+    """The open decision card with this exact key, or None (also when `t3 workflow questions` cannot be read)."""
+    code, out, _ = run_t3(["workflow", "questions", "--kind", "decision", "--json"])
+    if code != 0:
+        return None
+    cards = parse_object(out)
+    if not isinstance(cards, list):
+        return None
+    for card in cards:
+        if not isinstance(card, dict):
+            continue
+        data = card.get("request", {}).get("data") if isinstance(card.get("request"), dict) else None
+        if isinstance(data, dict) and data.get("key") == key:
+            return card
+    return None
+
+
 def run_of(obj):
     """The run: the `run` of a {run, steps} reply, or the reply itself when it is flat. None when it is not an object."""
     if not isinstance(obj, dict):
@@ -348,11 +383,32 @@ def do_open(call, separate=False, send_with_missing=False):
             return call.finish(EXIT_DUPLICATE, "refused-duplicate")
     plane_item = normalize_plane_item(item)
     urls = shartifact_urls(payload)
-    if plane_item and urls:
+    if urls:
+        if not plane_item:
+            print(
+                '%s: cards linking a shartifacts page must name a Plane board item in "item" (for example "item": "AGENT-641") '
+                'so the fresh reader can compare the page against the owner\'s messages. Put the item on the board first '
+                '(plane-item add ... --said t3:<thread>/<msg> or --said "off-t3: <where>") and pass its key in "item".' % PROG,
+                file=sys.stderr,
+            )
+            return call.finish(EXIT_USAGE, "refused-missing-item")
         missing, fail_code, fail_outcome, fail_msg = check_words(call, plane_item, urls, send_with_missing)
         if fail_code is not None:
             print("%s: %s" % (PROG, fail_msg), file=sys.stderr)
             return call.finish(fail_code, fail_outcome)
+        existing = open_card_for_key(key)
+        if existing is not None:
+            data = existing.get("request", {}).get("data") if isinstance(existing.get("request"), dict) else {}
+            existing_missing = str(data.get("missing") or "").strip() if isinstance(data, dict) else ""
+            if existing_missing != missing:
+                run_id = existing.get("runId") or "unknown"
+                print(
+                    "%s: an open card for key %s (run %s) already shows a different Missing state than this check: "
+                    "bump n (and withdraw the old card with `t3 workflow withdraw --run %s --wait decision --reason 'updated check'`) before asking again."
+                    % (PROG, key, run_id, run_id),
+                    file=sys.stderr,
+                )
+                return call.finish(EXIT_USAGE, "refused-stale-card")
         if missing:
             payload["missing"] = missing
         else:
@@ -398,7 +454,7 @@ Notes:
     shows these two, so without them no card opens.
   - The card posts the decision and the recommendation in the Coordinator's thread as you write them, and Main reads them out on a phone: one or two plain sentences each.
   - Links need a non-blank label and an http or https url.
-  - When "item" names a Plane item (`PROJ-N`, `Plane: PROJ-N`, or its board URL) and "links" includes one or more shartifacts pages, a fresh reader compares the linked page(s) together against the board item's T3 owner messages. What is missing is reported to the author first; pass --send-with-missing on a re-run if something stays out and should show as one short Missing line on the card.
+  - Any card whose "links" include one or more displayable shartifacts pages MUST set "item" to its Plane board item (`PROJ-N`, `Plane: PROJ-N`, suffixed `PROJ-N-slug`, or board URL) so the fresh reader can compare the linked page(s) together against the board item's T3 owner messages. Without a Plane item, no card opens (exit 64). What is missing is reported to the author first; pass --send-with-missing on a re-run if something stays out and should show as one short Missing line on the card.
   - For a paused run/gate from a watchdog notice, copy its Item: line into "item".
 
 Exit codes:

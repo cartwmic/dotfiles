@@ -20,7 +20,9 @@ belong to the owner. The work profile receives no table or command.
 
 Version 1 requires main, coordinator, lead, builder,
 scout, computer and a nonempty reviewers array. `words_reader` is an
-optional model setting (seeded in `create_seat-models.json`) for the fresh
+optional model setting (seeded in `create_seat-models.json`, and added once
+when missing on existing personal hosts by `82_seed_words_reader_seat.sh`
+without overwriting an existing choice) for the fresh
 reader that compares approval requests against the owner's messages; when
 present it must use `claudeAgent` and is validated by the same rules, and
 `seat-models set words_reader` can create or update it. Each reviewer has a unique

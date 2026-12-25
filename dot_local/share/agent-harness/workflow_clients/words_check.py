@@ -27,6 +27,7 @@ import argparse
 import datetime
 import hashlib
 import html
+import html.parser
 import json
 import os
 import re
@@ -54,10 +55,13 @@ PLANE_SECONDS = 60
 MISSING_MAX = 120
 ITEM_KEY = re.compile(r"^[A-Z][A-Z0-9]*-[1-9]\d*$")
 QUOTE_LINK = re.compile(r"\[[^\]\n]*\]\(t3-citation://[^)?\n]*\?([^)\n]*)\)")
-UNSEEN = re.compile(r"<!--.*?-->|<(script|style|title|template)\b.*?</\1\s*>", re.S | re.I)
-TAG = re.compile(r"""</?[a-z](?:"[^"]*"|'[^']*'|[^'">])*>|<![^>]*>""", re.I)
-INLINE = re.compile(r"""</?(?:a|abbr|b|cite|code|del|em|i|ins|kbd|mark|q|s|samp|small|span|strong|sub|sup|tt|u|var|wbr)(?:\s(?:"[^"]*"|'[^']*'|[^'">])*)?/?>""", re.I)
+HTML_COMMENT = re.compile(r"<!--.*?-->", re.S)
+HIDDEN_STYLE = re.compile(r"(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\s*(?:!important\s*)?(?:;|$)", re.I)
+HIDDEN_TAGS = frozenset({"script", "style", "title", "template", "noscript"})
+VOID_TAGS = frozenset({"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"})
+INLINE_TAGS = frozenset({"a", "abbr", "b", "cite", "code", "del", "em", "i", "ins", "kbd", "mark", "q", "s", "samp", "small", "span", "strong", "sub", "sup", "tt", "u", "var", "wbr"})
 SHARTIFACT_PATH = re.compile(r"^/(?:view|a)/([A-Za-z0-9_-]{1,64})/?$")
+VALID_HOST = re.compile(r"^[A-Za-z0-9.-]+$|^[0-9A-Fa-f:.]+$")
 SIGN_IN_MASK = re.compile(r"(message:mcp:client%3A)[^:/\s]+")
 MSG_SQL = "select thread_id, role, created_at, payload_json from orchestration_v2_projection_messages where message_id = ?"
 PREV_SQL = "select message_id, role, created_at, payload_json from orchestration_v2_projection_messages where thread_id = ? and created_at < ? order by created_at desc limit 1"
@@ -121,25 +125,89 @@ def readable_quotes(text):
     return QUOTE_LINK.sub(written, str(text or ""))
 
 
+class _VisibleHTMLParser(html.parser.HTMLParser):
+    """Extract only reader-visible HTML text, skipping script/style/title/template/noscript and hidden or display:none/visibility:hidden subtrees."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts = []
+        self.hidden_stack = []
+
+    @staticmethod
+    def _is_hidden(tag, attrs):
+        if tag in HIDDEN_TAGS:
+            return True
+        for name, value in attrs:
+            key = (name or "").lower()
+            if key == "hidden":
+                return True
+            if key == "style" and value and HIDDEN_STYLE.search(value):
+                return True
+        return False
+
+    def handle_starttag(self, tag, attrs):
+        t = tag.lower()
+        hidden_here = self._is_hidden(t, attrs)
+        if not self.hidden_stack and not hidden_here and t not in INLINE_TAGS:
+            self.parts.append(" ")
+        if t not in VOID_TAGS:
+            if hidden_here or self.hidden_stack:
+                self.hidden_stack.append(t)
+
+    def handle_startendtag(self, tag, attrs):
+        t = tag.lower()
+        if not self.hidden_stack and not self._is_hidden(t, attrs) and t not in INLINE_TAGS:
+            self.parts.append(" ")
+
+    def handle_endtag(self, tag):
+        t = tag.lower()
+        if self.hidden_stack:
+            if t in self.hidden_stack:
+                while self.hidden_stack:
+                    if self.hidden_stack.pop() == t:
+                        break
+            return
+        if t not in INLINE_TAGS:
+            self.parts.append(" ")
+
+    def handle_data(self, data):
+        if not self.hidden_stack and data:
+            self.parts.append(data)
+
+
 def visible_text(content, kind="markdown"):
-    """Extract reader-visible text from Markdown or HTML."""
-    seen = UNSEEN.sub("", str(content or ""))
+    """Extract reader-visible text from Markdown or HTML (excluding comments, scripts/styles, and hidden HTML elements)."""
+    raw = str(content or "")
     if str(kind or "").lower() == "html":
-        return flat(html.unescape(TAG.sub(" ", INLINE.sub("", seen))))
-    return seen.strip()
+        parser = _VisibleHTMLParser()
+        parser.feed(raw)
+        parser.close()
+        return flat("".join(parser.parts))
+    return HTML_COMMENT.sub("", raw).strip()
 
 
 def extract_shartifact_id(url, api_url=None):
-    """Return the shartifact id if `url` is a shartifacts view/a link, else None."""
+    """Return the shartifact id if `url` is a valid http/https shartifacts view/a link (matching Node URL.parse port/host checks), else None."""
     if not isinstance(url, str) or not url.strip():
         return None
-    parsed = urllib.parse.urlparse(url.strip())
+    raw = url.strip()
+    if any(ch.isspace() or ord(ch) < 32 for ch in raw):
+        return None
+    try:
+        parsed = urllib.parse.urlparse(raw)
+        port = parsed.port
+    except ValueError:
+        return None
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return None
+    if port is not None and not (1 <= port <= 65535):
+        return None
+    host = (parsed.hostname or "").lower()
+    if not host or not VALID_HOST.fullmatch(host):
         return None
     match = SHARTIFACT_PATH.match(parsed.path or "")
     if not match:
         return None
-    host = (parsed.hostname or "").lower()
     allowed_hosts = {"shartifacts.internal.cartwmic.com"}
     if api_url:
         api_host = (urllib.parse.urlparse(api_url).hostname or "").lower()

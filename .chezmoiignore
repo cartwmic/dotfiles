@@ -245,6 +245,7 @@ bin/**
 # dot_config/private_agent-harness/create_seat-models.json (create_: written only when missing, never overwritten). Personal only: the work profile's seats are Pi/GLM and Gemini.
 .config/agent-harness/seat-models.json
 .local/bin/seat-models
+82_seed_words_reader_seat.sh
 {{- end }}
 
 {{- if and (ne .profile "termux") (ne .profile "personal") }}

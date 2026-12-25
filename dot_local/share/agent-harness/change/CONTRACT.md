@@ -49,11 +49,17 @@ one preceding context turn from T3's store (`words_check.read_t3_messages`,
 accepting messages from the owner's configured `~/.config/agent-harness/owner-sign-in`
 voice assistant as owner), and compares the request (`lines`, `exclusions`,
 `examples`, `exceptions`) against them. `decision-open` runs the same check
-whenever `item` names a Plane item (`PROJ-N`, `Plane: PROJ-N`, or its board
-URL) and `links` contains one or more displayable (non-blank label) shartifacts
-page URLs, checking all linked pages together in one reader call. The reader's
-model comes from `seat-models get words_reader --json` (must use `claudeAgent`,
-never hardcoded in code); explicit `off-t3:` items skip the reader.
+whenever `links` contains one or more displayable (non-blank label, valid
+http/https URL) shartifacts page URLs, requiring `item` to name a Plane board
+item (`PROJ-N`, `Plane: PROJ-N`, suffixed `PROJ-N-slug`, or its board URL
+with optional query/fragment; missing or non-Plane `item` fails closed) and
+checking all linked pages together in one reader call. If an open card for the
+same key already shows a different `Missing:` state, `decision-open` refuses
+(exit 64) instead of silently returning the stale card. The reader's model
+comes from `seat-models get words_reader --json` (must use `claudeAgent`,
+never hardcoded in code; seeded on existing personal hosts by
+`82_seed_words_reader_seat.sh` when missing); explicit `off-t3:` items skip
+the reader.
 
 What the reader finds goes to the author first (no card opens) so the author
 can repair the text and run again. If the author intentionally leaves something
