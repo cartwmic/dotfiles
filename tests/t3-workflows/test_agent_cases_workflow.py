@@ -203,7 +203,7 @@ assert.equal(calls.length, 6);
 for (const { args, prompt, cwd, code } of calls) {
   const option = name => args[args.indexOf(name) + 1];
   eq(['--tools', '--permission-mode', '--disallowedTools'].map(option), ['Read,Grep,Glob,Bash', 'dontAsk', 'Bash(*--output*)']);
-  eq(option('--allowedTools').split(','), ['Read', 'Grep', 'Glob', 'Bash(git diff *)', 'Bash(git show *)', 'Bash(git log *)']);
+  eq(option('--allowedTools').split(','), ['Read', 'Grep', 'Glob', ...['git', 'git -C ' + cwd].flatMap(git => [`Bash(${git} diff *)`, `Bash(${git} show *)`, `Bash(${git} log *)`])]);
   has(prompt, 'Look in ' + cwd + '\n'); assert.equal(code, 'broken');
 }
 const folders = [...seen.map(call => call[4]), ...calls.map(call => call.cwd)];

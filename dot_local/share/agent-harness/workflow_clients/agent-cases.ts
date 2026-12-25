@@ -19,7 +19,8 @@ export type Plan = { entries: Entry[]; jobs: Job[]; problems: string[] };
 
 const MINUTE = 60_000;
 // A reviewer needs the diff, so git may show things. `dontAsk` denies every other command, also one behind a ";" or a ">"; git's own --output would write a file.
-const READ_ONLY = ["--tools", "Read,Grep,Glob,Bash", "--allowedTools", "Read,Grep,Glob,Bash(git diff *),Bash(git show *),Bash(git log *)", "--disallowedTools", "Bash(*--output*)", "--permission-mode", "dontAsk"];
+const readOnly = (copy: string) => ["--tools", "Read,Grep,Glob,Bash", "--disallowedTools", "Bash(*--output*)", "--permission-mode", "dontAsk", "--allowedTools",
+  ["Read", "Grep", "Glob", ...["git", "git -C " + copy].flatMap(git => ["diff", "show", "log"].map(show => "Bash(" + git + " " + show + " *)"))].join()];
 
 async function output(bin: string, args: string[], opts: { timeout?: number; cwd?: string; input?: string } = {}): Promise<string> {
   const { code, stdout, stderr } = await runCommand(bin, args, { timeout: MINUTE, ...opts });
@@ -181,7 +182,7 @@ const byClaude = (job: Job) => harnessOfInstance(job.model.instanceId) === "clau
 
 // Claude without any tools in an empty folder, or with what only reads in this copy. The options and the environment are those of call_claude in mistakes_report.py.
 async function askClaude({ prompt, model, effort }: Pick<Job, "prompt" | "model" | "effort">, copy = ""): Promise<Answer> {
-  const ask = async (cwd: string) => readClaude((await runCommand("claude", ["-p", "--model", model.model, "--output-format", "json", "--no-session-persistence", ...(copy ? READ_ONLY : ["--tools", ""]),
+  const ask = async (cwd: string) => readClaude((await runCommand("claude", ["-p", "--model", model.model, "--output-format", "json", "--no-session-persistence", ...(copy ? readOnly(copy) : ["--tools", ""]),
     "--disable-slash-commands", "--strict-mcp-config", "--setting-sources", "user", "--settings", '{"disableAllHooks":true}', ...(effort ? ["--effort", effort] : [])],
     { timeout: (copy ? 20 : 4) * MINUTE, cwd, input: prompt })).stdout);
   return copy ? ask(copy) : inFolder(ask);
