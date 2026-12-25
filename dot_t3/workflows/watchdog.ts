@@ -8,7 +8,7 @@ import { scheduleApprovalNow, approvalSkipDetail, stewardHostname, readWatchdogE
 import { LOG_PATH, appendWorkflowLog, checkPath, runCommandResult } from "../../.local/share/agent-harness/workflow_clients/scheduled-runtime.ts";
 import type { MergeFacts, MergeGap } from "../../.local/share/agent-harness/workflow_clients/watchdog-scan.ts";
 import { candidateCountOf, mergeGapDue, mergeGapLine, readJsonlRows, scanCandidates as scanSystem, scanThreadsProof as scanProof, remindLeads, deliverInstallWakes, watchdogNow, watchdogPaths as resolvePaths, deliverNotice, pendingAsks, tellCoordinator, trackGatesNow, scanOwnIncompleteApproval, runText } from "../../.local/share/agent-harness/workflow_clients/watchdog-scan.ts";
-import { warnAllowances } from "../../.local/share/agent-harness/workflow_clients/allowance-warning.ts";
+import { warnAllowances, wakeOnSlotOpen } from "../../.local/share/agent-harness/workflow_clients/allowance-warning.ts";
 
 const { workflow, step, every } = T3;
 const SCAN_DETAIL_MAX = 4000;
@@ -228,6 +228,7 @@ workflow(
           candidateCount,
         }, SCAN_DETAIL_MAX);
         yield* Effect.promise(() => warnAllowances(watchdogNow()));
+        yield* Effect.promise(() => wakeOnSlotOpen(watchdogNow()));
         return {
           enabled: true,
           errorsLastHour: found.agentCheckErrors,
