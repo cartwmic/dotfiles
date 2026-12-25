@@ -453,6 +453,10 @@ class Plane(http.server.BaseHTTPRequestHandler):
         if "/api/artifacts" in self.path:          # the page server, which only has to take the page
             self.rfile.read(int(self.headers.get("Content-Length") or 0))
             return self.send({"id": "page", "revisions": [{"version": 1}]})
+        if "/work-items/WORK-" in self.path:
+            number = int(self.path.rstrip("/").split("-")[-1])
+            item = next(i for i in self.server.items if i["sequence_id"] == number)
+            return self.send(dict(item, project="p"))
         path, size = urlparse(self.path).path.split("/projects/")[1].strip("/").split("/"), int(self.headers.get("Content-Length") or 0)
         body, items, comments = json.loads(self.rfile.read(size) or b"{}"), self.server.items, self.server.comments
         if path == [""]:
