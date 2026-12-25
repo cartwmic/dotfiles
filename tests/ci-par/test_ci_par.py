@@ -874,6 +874,26 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
         self.assertIn(f"  {self.mod.TEXT_GATE_DIR}: 4 ran, 0 skipped", out9)
         self.assertIn(f"  {self.mod.TEXT_GATE_DIR}: 4 ran, 0 skipped", out10)
 
+    def test_plane_shared_shards_cover_every_test_once_across_legs_5_and_3(self):
+        methods = "".join(
+            f"    def test_{i:02d}(self):\n"
+            f"        with open(os.environ['MARKS'], 'a') as fh:\n"
+            f"            fh.write(os.environ['LEG_TAG'] + ':' + self.id() + '\\n')\n"
+            for i in range(8)
+        )
+        self._write_suite(self.mod.PLANE_SHARED_DIR, "test_plane_shared.py", f"import os, unittest\nclass P(unittest.TestCase):\n{methods}")
+        self.marks.write_text("")
+        rc5, out5 = self.leg(5)
+        rc3, out3 = self.leg(3)
+        self.assertEqual((rc5, rc3), (0, 0), out5 + out3)
+        rows = [row for row in self.marks.read_text().splitlines() if "test_plane_shared.P.test_" in row]
+        leg5_ids = [row.split(":", 1)[1] for row in rows if row.startswith("5:")]
+        leg3_ids = [row.split(":", 1)[1] for row in rows if row.startswith("3:")]
+        self.assertEqual((len(leg5_ids), len(leg3_ids)), (4, 4), out5 + out3)
+        self.assertCountEqual(leg5_ids + leg3_ids, [f"test_plane_shared.P.test_{i:02d}" for i in range(8)])
+        self.assertIn(f"  {self.mod.PLANE_SHARED_DIR}: 4 ran, 0 skipped", out5)
+        self.assertIn(f"  {self.mod.PLANE_SHARED_DIR}: 4 ran, 0 skipped", out3)
+
     def test_unsharded_text_gate_splits_round_robin_at_front_and_fails_closed(self):
         methods = "".join(
             f"    def test_{i:02d}(self):\n"
