@@ -38,10 +38,10 @@ async function scan(input = {}) {
   const { result } = await runAsync(WD, input);
   const sent = sends().slice(before);
   const strip = (s) => s.stdin.replace(/\n\n\[wd-allowance-[^\]]+\]$/, '');
-  const allowed = input.allowanceTest ? [MAIN_THREAD_ID] : [MAIN_THREAD_ID, 'coord-thread'];
+  const allowed = input.allowanceTest ? [MAIN_THREAD_ID] : [MAIN_THREAD_ID, process.env.AGENT_COORDINATOR_THREAD_ID];
   for (const s of sent) if (!allowed.some((t) => s.args.includes(t))) fail(`sent to unexpected thread: ${JSON.stringify(s)}`);
   const main = sent.filter((s) => s.args.includes(MAIN_THREAD_ID)).map(strip);
-  const coord = sent.filter((s) => s.args.includes('coord-thread')).map(strip);
+  const coord = sent.filter((s) => s.args.includes(process.env.AGENT_COORDINATOR_THREAD_ID)).map(strip);
   return { result, texts: main, coord };
 }
 """
@@ -141,12 +141,14 @@ hour = 1;
 setSendMode('not coord-thread');
 const partial = await scan();
 same([row().outcome, partial.texts.length], ['not-sent', 1], 'Main got it, Coordinator failed -> not-sent');
-// Even if the next reading is stale/unavailable, the Coordinator retry still delivers without duplicating Main.
+// Even if the Coordinator thread address is replaced AND the next reading is stale/unavailable,
+// the retry resolves the new Coordinator address and delivers without duplicating Main.
 hour = 2;
+process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread-v2';
 show({ driver: 'codex', used: 95, reset: 100, age: 3 });
 setSendMode('ok');
 const retried = await scan();
-same([row().outcome, retried.texts.length, retried.coord.length], ['warned', 0, 1], 'retry sends only to Coordinator even when reading is stale');
+same([row().outcome, retried.texts.length, retried.coord.length], ['warned', 0, 1], 'retry sends to new Coordinator address even when reading is stale');
 hour = 3;
 show({ driver: 'codex', used: 95, reset: 100 });
 const quiet = await scan();
@@ -157,7 +159,7 @@ show({ driver: 'codex', used: 2, reset: 100 });
 await scan();
 hour = 5;
 show({ driver: 'codex', used: 92, reset: 100 });
-setSendMode('not coord-thread');
+setSendMode('not coord-thread-v2');
 const partial2 = await scan();
 same([row().outcome, partial2.texts.length], ['not-sent', 1], 'second partial send');
 hour = 6;

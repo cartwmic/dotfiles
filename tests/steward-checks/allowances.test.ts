@@ -154,21 +154,35 @@ describe("one message until the reset", () => {
     assert.equal(run(now, { history: [...before, ...threeHoursAfter] }).allowances[0]!.perDay, 24);
   });
 
-  it("a missing reading keeps the mark until its reset has passed, and still retries pending threads", () => {
+  it("a missing reading keeps the mark until its reset has passed, retries pending roles, and drops stale forecasts when back within budget", () => {
     const marks = marksOf(first);
     assert.deepEqual(run(undefined, { marks }).marks, marks);
     assert.deepEqual(run(undefined, { marks, now: Date.parse(RESET) + 1 }).marks, {});
-    // A pending thread survives an unavailable reading and emits a retry notice only for that thread.
+    // A pending role survives an unavailable reading and emits a retry notice only for that role.
     const key = first.notices[0]!.key;
-    const pendingMarks: Marks = { [key]: { ...first.notices[0]!.mark, pending: ["coord-thread"], pendingText: first.notices[0]!.text, pendingName: first.notices[0]!.name } };
+    const pendingMarks: Marks = { [key]: { ...first.notices[0]!.mark, pending: ["coordinator"], pendingText: first.notices[0]!.text, pendingName: first.notices[0]!.name } };
     const retried = run(undefined, { marks: pendingMarks });
-    assert.deepEqual(retried.notices.map((n) => [n.targets, n.text]), [[["coord-thread"], first.notices[0]!.text]]);
-    // An early reset drops a pending mark immediately, so a later shortage warns all targets again.
+    assert.deepEqual(retried.notices.map((n) => [n.targets, n.text]), [[["coordinator"], first.notices[0]!.text]]);
+    // An early reset drops a pending mark immediately, so a later shortage warns all roles again.
     const afterFreeReset = run(reading(2), { marks: pendingMarks });
     assert.deepEqual([afterFreeReset.marks, afterFreeReset.notices], [{}, []]);
     const laterHigh = run(reading(95), { marks: afterFreeReset.marks });
     assert.equal(laterHigh.notices.length, 1);
     assert.equal(laterHigh.notices[0]!.targets, undefined);
+    // When a fresh reading shows the allowance is back within budget ("ok"), no outdated forecast is sent,
+    // even if a later reading goes stale; if it goes low again, only the missed role gets the fresh warning.
+    const burst = t3(account("claudeAgent", [{ used: 4, resetsAt: at(60) }]));
+    const burstWarn = run(burst, { history: [{ at: at(-2), account: burst!.allowances[0]!.key, usedPercent: 0, resetsAt: at(60) }] });
+    const burstKey = burstWarn.notices[0]!.key;
+    const burstPending: Marks = { [burstKey]: { ...burstWarn.notices[0]!.mark, pending: ["coordinator"], pendingText: burstWarn.notices[0]!.text, pendingName: burstWarn.notices[0]!.name } };
+    const calmed = t3(account("claudeAgent", [{ used: 3.8, resetsAt: at(60) }], { checkedAt: at(1) }));
+    const calmRun = run(calmed, { now: Date.parse(at(1)), marks: burstPending, history: [{ at: at(-2), account: burstKey, usedPercent: 0, resetsAt: at(60) }, { at: at(0), account: burstKey, usedPercent: 4, resetsAt: at(60) }] });
+    assert.deepEqual(calmRun.notices, [], "no outdated forecast once a fresh reading is ok");
+    assert.deepEqual(run(undefined, { now: Date.parse(at(2)), marks: calmRun.marks }).notices, [], "still no outdated forecast if the next reading is unavailable");
+    const hotAgain = t3(account("claudeAgent", [{ used: 20, resetsAt: at(60) }], { checkedAt: at(3) }));
+    const hotRun = run(hotAgain, { now: Date.parse(at(3)), marks: calmRun.marks, history: [{ at: at(-2), account: burstKey, usedPercent: 0, resetsAt: at(60) }] });
+    assert.deepEqual(hotRun.notices.map((n) => n.targets), [["coordinator"]], "only the missed role receives the fresh warning");
+    assert.match(hotRun.notices[0]!.text, /It has 80% left;/, "uses the fresh forecast, not the old one");
   });
 });
 

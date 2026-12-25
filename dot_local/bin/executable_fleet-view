@@ -1302,9 +1302,10 @@ def allowances_lines(entry, now):
     """Plain lines for the latest hourly allowance reading, with Claude, Antigravity (Google), and Codex weekly first."""
     stamp = entry.get("utc") or ""
     parsed = fs.parse_time(stamp)
+    scan_age_mins = max(0.0, (now - parsed).total_seconds() / 60) if parsed is not None else 0.0
     age = ""
     if parsed is not None:
-        mins = max(0, int(round((now - parsed).total_seconds() / 60)))
+        mins = int(round(scan_age_mins))
         age = ", %dm ago" % mins if mins < 120 else ", %.1fh ago" % (mins / 60)
     when = stamp[:16].replace("T", " ") + "Z" if len(stamp) >= 16 else (stamp or "unknown time")
     if entry.get("outcome") == "off":
@@ -1314,7 +1315,7 @@ def allowances_lines(entry, now):
         return ["Allowances (%s%s): no readings (%s)." % (when, age, entry.get("outcome") or "unknown")]
     rank = {name: i for i, name in enumerate(LEAD_ALLOWANCE_ORDER)}
     ordered = sorted(items, key=lambda a: (rank.get(a.get("name"), len(rank)), str(a.get("name") or "")))
-    lines = ["Allowances (last reading %s%s; headroom = %% left / hours to reset - pts/h used):" % (when, age)]
+    lines = ["Allowances (last scan %s%s; headroom = %% left / hours to reset - pts/h used):" % (when, age)]
     for item in ordered:
         name = str(item.get("name") or "unknown")
         state = str(item.get("state") or "not known")
@@ -1336,7 +1337,7 @@ def allowances_lines(entry, now):
         if isinstance(resets, str) and len(resets) >= 16:
             parts.append("resets %sZ" % resets[:16].replace("T", " "))
         if is_num(item.get("ageMinutes")) and item["ageMinutes"] > 0:
-            parts.append("reading %dm old" % round(item["ageMinutes"]))
+            parts.append("reading %dm old" % round(item["ageMinutes"] + scan_age_mins))
         if state != "ok":
             parts.append(state)
         detail = " (%s)" % ", ".join(parts) if parts else ""

@@ -37,13 +37,14 @@ export interface Allowance {
   at: number;
   source: "t3" | "hub";
 }
-/** One warning that was sent (or still pending for some threads after a partial send). `usedPercent` follows the readings, so a fall shows. */
+export type NoticeRole = "main" | "coordinator";
+/** One warning that was sent (or still pending for some roles after a partial send). `usedPercent` follows the readings, so a fall shows. */
 export interface Mark {
   stage: "low" | "used up";
   resetsAt: string;
   usedPercent: number;
-  /** Threads still waiting for this notice after a failed send; omitted once every target received it. */
-  pending?: string[];
+  /** Roles still waiting for this notice after a failed send; omitted once every target received it. */
+  pending?: NoticeRole[];
   pendingText?: string;
   pendingName?: string;
 }
@@ -68,7 +69,7 @@ export interface Judged {
   ageMinutes?: number;
   source?: "t3" | "hub";
 }
-export interface Notice { key: string; mark: Mark; name: string; text: string; targets?: string[] }
+export interface Notice { key: string; mark: Mark; name: string; text: string; targets?: NoticeRole[] }
 
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const textOf = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
@@ -233,12 +234,22 @@ export function judge({ now, t3, hub = [], history, marks, test = false }: Judge
   const freshKeys = new Set(freshNotices.map((n) => n.key));
   const retryNotices: Notice[] = [];
   for (const [key, mark] of Object.entries(kept)) {
-    if (!mark.pending?.length || !mark.pendingText || freshKeys.has(key)) continue;
-    const current = speaks.find(({ a, log }) => a.key === key && log.state === mark.stage);
+    if (!mark.pending?.length || freshKeys.has(key)) continue;
+    const seenNow = judged.find(({ a }) => a.key === key);
+    if (seenNow && seenNow.log.state === "ok") {
+      // Fresh reading is back within budget: drop stale saved wording so we never send an outdated forecast;
+      // keep `pending` so only the missed role(s) receive a fresh warning if it turns low again.
+      const { pendingText: _, ...rest } = mark;
+      kept[key] = rest;
+      continue;
+    }
+    const current = seenNow?.log.state === mark.stage ? seenNow : undefined;
+    const text = current?.text ?? mark.pendingText;
+    if (!text) continue;
     retryNotices.push({
       key,
       name: current?.log.name ?? mark.pendingName ?? key,
-      text: current?.text ?? mark.pendingText,
+      text,
       mark: { stage: mark.stage, resetsAt: mark.resetsAt, usedPercent: mark.usedPercent },
       targets: mark.pending,
     });

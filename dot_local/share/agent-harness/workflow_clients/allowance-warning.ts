@@ -28,19 +28,21 @@ async function warnAllowances(now: number, test = false): Promise<string> {
     const { notices, marks, ...reading } = JSON.parse(lastLineOf(run.stdout));
     if (!test) saveAllowanceState({ checkedAt: now, marks });
     const coord = readThreadId().threadId;
-    const allTargets = test ? [MAIN_THREAD_ID] : [...new Set([MAIN_THREAD_ID, coord])];
+    const resolveRole = (role: string): string => (role === "main" ? MAIN_THREAD_ID : role === "coordinator" ? coord : role);
+    const allRoles = test ? ["main"] : coord === MAIN_THREAD_ID ? ["main"] : ["main", "coordinator"];
     let unsent = 0;
     for (const notice of notices) {
-      const targets: string[] = test ? [MAIN_THREAD_ID] : (Array.isArray(notice.targets) && notice.targets.length ? [...new Set(notice.targets.map((t: string) => t || coord))] : allTargets);
-      const remaining = new Set<string>(targets);
+      const roles: string[] = test ? ["main"] : (Array.isArray(notice.targets) && notice.targets.length ? [...new Set(notice.targets)] : allRoles);
+      const remaining = new Set<string>(roles);
       const markFor = () => (remaining.size === 0 ? notice.mark : { ...notice.mark, pending: [...remaining], pendingText: notice.text, pendingName: notice.name });
-      for (const dest of targets) {
+      for (const role of roles) {
+        const dest = resolveRole(role);
         const sent = await deliverNotice("allowance", dest, notice.text, {
           items: [notice.name],
-          // Save progress as each thread receives the notice; any missed thread stays in `mark.pending` for the next hour.
+          // Save progress as each role receives the notice; any missed role stays in `mark.pending` for the next hour.
           told: (saved) => {
             if (test || !saved.allowances) return;
-            remaining.delete(dest);
+            remaining.delete(role);
             saved.allowances.marks[notice.key] = markFor();
           },
         });

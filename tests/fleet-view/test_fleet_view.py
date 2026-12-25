@@ -1111,8 +1111,8 @@ class Allowances(FleetCase):
             "Claude weekly allowance", "Antigravity weekly allowance", "Codex weekly allowance",
         ])
         self.assertIn("headroom +0.40 pts/h (45% left, uses 1.10/h, may use 1.50/h, resets 2026-12-10 02:00Z)", lines[1])
-        self.assertIn("headroom -6.69 pts/h (67% left, uses 8.28/h, may use 1.59/h, resets 2026-12-10 22:04Z, reading 52m old, low)", lines[2])
-        self.assertIn("headroom -0.34 pts/h (21% left, uses 0.84/h, may use 0.50/h, resets 2026-12-10 22:21Z, reading 64m old, low)", lines[3])
+        self.assertIn("headroom -6.69 pts/h (67% left, uses 8.28/h, may use 1.59/h, resets 2026-12-10 22:04Z, reading 82m old, low)", lines[2])
+        self.assertIn("headroom -0.34 pts/h (21% left, uses 0.84/h, may use 0.50/h, resets 2026-12-10 22:21Z, reading 94m old, low)", lines[3])
         self.assertIn("not known (the reading is 2.5 hours old)", done.stdout)
         (row,) = self.rows()
         self.assertEqual((row["action"], row["outcome"], row["count"], row["reading_utc"]), ("allowances", "ok", 5, "2026-12-08T19:30:00Z"))
