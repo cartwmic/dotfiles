@@ -64,6 +64,17 @@ Every run is a row in `~/.local/state/agent-ops/workflows.jsonl` (`workflow` `ag
 jq -s '[.[] | select(.workflow=="agent-cases" and .action=="case")] | group_by(.outcome) | map({(.[0].outcome): length}) | add' ~/.local/state/agent-ops/workflows.jsonl
 ```
 
+## Comparing building jobs
+
+A merged change is given again from the commit before it, by the runner of the prompt study, outside this command. `agent-cases take TRIALS.jsonl --faults FAULTS.json --version NAME` puts its finished runs into the same log (keeping each run's `utc` time when present), one agent for each set-up (`building-SET-UP`). A job is right when the tests of the real change pass and a reading of its code found none of the serious faults that the reviews of the real change had found. `FAULTS.json` has the faults of each run by its `kgate_id`, and `[]` for none; a run that nobody read is left out and named. `NAME` is the version of the instructions. Taking the same file again adds only what is new.
+
+`agent-cases compare A B` compares two fully named imported building set-ups (`agent:version:model:effort`) on the jobs both were given: for each shared job it shows both results (including failures and ungraded runs) and both costs, times and steps, then the totals (including cost, time and steps per right answer when any succeeded). Runs with no answer or no grade stay in the run count (for example, "1 of 2 runs right, 1 no answer" means two runs in all) and in the cost, time and steps. Jobs given to only one set-up are listed below and not counted. It gives no verdict; the reader sees the numbers directly, and nothing is switched by a result.
+
+```sh
+agent-cases compare building-alone:v1:m:low building-builder:v1:m:low    # two imported building set-ups
+agent-cases compare                                                       # prints the building set-ups that have results
+```
+
 ## What it cannot judge
 
 - Long work over many hours: a case is one answer.
