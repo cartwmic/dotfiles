@@ -235,7 +235,7 @@ twin of the launchd agent above. It uses the same chezmoi data (`qmd.refresh.ena
 **Collection check.** After each refresh the second `ExecStart` runs `qmd collection list`, prints `collection=<name> files=<N>`, and exits 1
 (failing the unit, which shows in the journal) if any collection has 0 files or the output cannot be read. qmd prints ` [excluded]` after a
 collection with `includeByDefault: false` (`sessions (qmd://sessions/) [excluded]`); the check reads those lines too, tested with real output. `QMD_COLLECTIONS_ALLOW_EMPTY`
-(comma-separated names) lists exceptions. A collection that is empty after a refresh is the failure this exists to catch.
+(comma-separated names) lists exceptions; `qmd-refresh.service` sets `cursor-sessions,antigravity-sessions` so personal Linux hosts without Cursor or Antigravity do not fail the hourly check. A collection that is empty after a refresh is the failure this exists to catch.
 
 **Measures** (all under `~/.local/state/qmd-refresh/`, one JSON line each; the unit sets `QMD_REFRESH_LOG_DIR`):
 
