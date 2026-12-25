@@ -7,15 +7,16 @@ agent-cases run                      # every list, at main: runs what has no thr
 agent-cases run --dry-run            # what would run and what is kept; starts nothing
 agent-cases run --agent lead         # one agent
 agent-cases run --all-models         # also the other models a list names
+agent-cases run --agent lead --case ID --tries 9   # more answers for one situation
 agent-cases run --repo OWNER/NAME --base SHA --head SHA [--checkout PATH]
                                      # only the agents whose prompts differ between the two commits
 ```
 
 The result comes as one message to the thread that started it: a line for each agent and case, old against new, then the number of runs and the cost. It blocks nothing.
 
-`change review` starts the same comparison by itself, once for each head, when the pull request changes what an agent with a list is told. It runs only the model each list names, also when the change is to a text that all reviewers get. Use `--all-models` by hand for the others.
+`change review` starts the same comparison by itself, once for each head, when the pull request changes what an agent with a list is told. The models in `allModels` get the same text, so they run too: a changed reviewer's brief is tried on all three reviewers. On Mondays each of them runs that has no result for today's text and its own model.
 
-The Monday job runs `agent-cases run` before it makes its page: every agent whose instructions or model changed without a run gets its answers. The result comes to the Coordinator.
+The Monday job runs `agent-cases run --all-models` before it makes its page: every agent whose instructions or model changed without a run gets its answers. The result comes to the Coordinator.
 
 ## Give an agent a list, in one sitting
 
@@ -39,12 +40,12 @@ The Monday job runs `agent-cases run` before it makes its page: every agent whos
 | --- | --- |
 | `repo` | Where the instructions live. |
 | `instructions` | Files whose text replaces `{{instructions}}`. |
-| `render` | Instead of `instructions`: a script of `repo` for node, run in an export at the wanted commit with the case as JSON on stdin. What it prints is the prompt. `given` is then whatever the script reads. |
+| `render` | Instead of `instructions`: a script of `repo` for node, run in an export at the wanted commit with `given` as JSON on stdin. What it prints is the prompt. |
 | `model` | A seat that `seat-models` knows (`lead`, `reviewers.opus`), or `{"instanceId", "model", "effort"}` for an agent without a seat (`effort` may be left out). With a seat, a change of model runs the cases again by itself. |
-| `allModels` | Optional: other models, for `--all-models`. |
+| `allModels` | Optional: other models that get the same text. They run when that text changed, or with `--all-models`. |
 | `tools` | `none`: one answer of `claude -p` without any tools, so nothing can be changed. Claude models only, at most 4 minutes. `read`: at most 20 minutes in a copy of `repo` that ends at `at`; `{{repo}}` is its folder. A Claude model can read files and call `git diff`, `git show` and `git log`, and every other command is denied; another model runs as a T3 agent in plan mode. |
 | `at` | A full commit SHA. Needed with `read`: the commit before the repair, so that the agent cannot read the repair. |
-| `right` | One sentence that is true of a right answer. `agent-check claim-check` compares the answer with it. |
+| `right` | One plain sentence that is true of a right answer. When it names verdicts or values, name only the right ones: with "… X is wrong" at its end the grader refused right answers. `agent-check claim-check` compares the answer with it. |
 
 For reviewers, `"render": "scripts/render-review-brief"` with this repository as `repo` prints the brief the review workflow would send. Its head comment lists what goes in `given`. The reviewer reads the diff in the copy, so `at` is the head of the reviewed change, and the change has to be one of this repository.
 
@@ -52,8 +53,9 @@ A `render` script is code of the commit it runs in, also of a pull request that 
 
 ## What a result means
 
+- **"too few tries to tell"**: three tries decide between never and always. Of a version that is right half of the time, all three are right once in eight, so 1 of 3 before and 2 of 3 now says nothing. `--case ID --tries 9` runs only that situation until each version has nine answers.
 - **"2 of 3 right"**: three runs, graded one by one. **"1 of 2 right, 1 no answer"**: one run failed, ran out of time or said nothing. That is not wrong, and it does not make the agent look worse. **"no grade"**: the agent answered, and the check could not run.
-- **Kept results.** A case has a result for each full prompt, model with its effort, `right` and `at`. With three graded runs it is not run again. A run without an answer or a grade is made up for next time.
+- **Kept results.** A case has a result for each full prompt, model with its effort, `right` and `at`. With three graded runs it is not run again. All graded answers of the same prompt count. A run without an answer or a grade is made up for next time.
 - **"before"** without `--base` is the newest other result of the case from a commit that is part of main.
 - **"Worse: ... is a control case"**: the agent now does something where nothing was needed. Read this one first.
 - With three runs, one more or one fewer right answer can be chance. Read the answers.

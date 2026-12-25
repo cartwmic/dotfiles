@@ -92,7 +92,8 @@ class Command(unittest.TestCase):
 
     def test_a_call_that_makes_no_sense_is_refused_and_logged(self):
         for args, said in ((["run", "--repo", "o/rules"], "agent-cases run --repo OWNER/NAME --base SHA --head SHA"), ([], "agent-cases run"), (["run", "--speed"], "--speed"),
-                           (["run", "--repo", "o/rules", "--base", "main", "--head", self.new], "full commit SHA"), (["run", "--checkout", "."], "--checkout PATH")):
+                           (["run", "--repo", "o/rules", "--base", "main", "--head", self.new], "full commit SHA"), (["run", "--checkout", "."], "--checkout PATH"),
+                           (["run", "--tries", "9"], "goes with --case"), (["run", "--case", "a", "--tries", "2"], "takes 4 to 20")):
             self.assertIn(said, self.run_it(*args, code=1))
             self.assertEqual(self.log()[-1]["outcome"], "refused")
         self.assertFalse(self.started.exists())
@@ -136,8 +137,7 @@ class Command(unittest.TestCase):
 class ReviewBrief(unittest.TestCase):
     def render(self, **given):
         change = {"repo": "o/n", "pr": 7, "head": "h1", "fork": "f1", "bar": "shared", "lines": ["1. Keep spaces."], "exclusions": ["No renames."]}
-        case = {**CASE, "id": "a", "control": False, "given": {**change, **given}}
-        return subprocess.run(["node", "--permission", "--allow-fs-read=%s" % ROOT, ROOT / "scripts/render-review-brief"], input=json.dumps(case), capture_output=True, text=True, check=True, cwd="/").stdout
+        return subprocess.run(["node", "--permission", "--allow-fs-read=%s" % ROOT, ROOT / "scripts/render-review-brief"], input=json.dumps({**change, **given}), capture_output=True, text=True, check=True, cwd="/").stdout
 
     def test_it_prints_what_a_reviewer_of_that_change_is_told(self):
         first = self.render(examples=["You see the price."], covers=[1])
@@ -156,7 +156,7 @@ class Rules(unittest.TestCase):
     def test_the_rules(self):
         subprocess.run(["node", "-e", r"""
 const assert = require("node:assert/strict");
-const { gradeOf, keyOf, parseList, readClaude, shown, sideBySide, tally } = require(process.argv[1]);
+const { gradeOf, keyOf, parseList, readClaude, report, shown, sideBySide, tally } = require(process.argv[1]);
 const list = JSON.parse(process.argv[2]);
 const refused = (change, why) => assert.throws(() => parseList(JSON.stringify({ ...list, ...change })), why);
 const [a, b] = list.cases;
@@ -171,6 +171,9 @@ assert.equal(new Set(keys).size, 6); assert.equal(keyOf("p", "m", "high", { ...a
 const says = (...outcomes) => shown(tally(outcomes.map(outcome => ({ key: "k", outcome })), "k"));
 assert.equal(says("right", "wrong", "right"), "2 of 3 right"); assert.equal(says("right", "wrong", "no-answer"), "1 of 2 right, 1 no answer");
 assert.equal(says("no-answer", "right", "right", "right"), "3 of 3 right"); assert.equal(says("no-grade", "right", "right"), "2 of 2 right, 1 no grade"); assert.equal(says(), "not run");
+assert.equal(says("wrong", ...Array(8).fill("right")), "8 of 9 right");
+const told = (old, now) => report([{ agent: "a", id: "c", control: false, label: "m", now: "n", old: "o", oldLabel: "m" }], [["o", old], ["n", now]].flatMap(([key, [right, all]]) => Array.from({ length: all }, (_, i) => ({ key, run: "r", outcome: i < right ? "right" : "wrong" }))), "r", []).includes("too few tries to tell");
+assert.deepEqual([told([1, 3], [2, 3]), told([0, 3], [3, 3]), told([2, 3], [2, 3]), told([3, 9], [7, 9])], [true, false, false, false]);
 const grade = (code, stdout, stderr = "") => gradeOf({ code, stdout, stderr });
 assert.equal(grade(0, "claim-check: pass\n"), "right"); assert.equal(grade(2, "", "agent-check [claim-check / playbook:5e3b1a97]: no"), "wrong");
 // The outage, the switched-off check, the bad file and the time limit.

@@ -10,11 +10,11 @@
 | `pr-open --edit` | title (when given) and the description about to be patched | same |
 | `issue-open` (also `--dry-run`) | title and description as posted | `dot_local/bin/executable_issue-open.tmpl` |
 | `pr-body-check REPO PR` (the merge form) | the description, title and commit messages of the PR as it stands | `dot_local/bin/executable_pr-body-check.tmpl` |
-| Bash hook: `gh pr comment`, `gh issue comment`, `gh pr review` with a body | comment text must be checked earlier in the same `&&` list, and the post must run on the check's success (not after `!`, `||`, `;`, `&` or a pipe) | `dot_local/share/agent-harness/hooks/bash_rules.py` (`public_comment_rule`); on personal its refusal names `pr-thread-reply` for a new pull request comment, which runs the check itself |
-| the `gh` wrapper (personal profile, the agent host too): `gh pr close`, `gh pr reopen`, `gh issue close`, `gh issue reopen` with `--comment` | the note, when an agent posts it | `scripts/gh-wrapper-lib/gh_comment_check.py`, [gh-wrapper.md](./gh-wrapper.md#the-agent-written-header-gh_commentpy) |
+| Bash hook (work computer only): `gh pr comment`, `gh issue comment`, `gh pr review` with a body | comment text must be checked earlier in the same `&&` list, and the post must run on the check's success (not after `!`, `||`, `;`, `&` or a pipe) | `dot_local/share/agent-harness/hooks/bash_rules.py` (`public_comment_rule`) |
+| the `gh` wrapper (personal profile, the agent host too): `gh pr comment`, `gh issue comment`, `gh pr review`, `gh pr/issue close|reopen` with `--comment`, and `gh api` comment, reply, edit, review, commit-comment and discussion-comment posts (REST and GraphQL) | the text (including inline review comments) snapshotted and checked at the moment of posting, when an agent posts it | `scripts/gh-wrapper-lib/gh_comment_check.py`, [gh-wrapper.md](./gh-wrapper.md#the-agent-written-header-gh_commentpy) |
 | T3's own pull request and issue tools (personal profile) | title, body and review comments, by a hook before the call is sent | `dot_local/share/agent-harness/hooks/t3_text_gate.py` |
 
-Not covered: the direct forms the hook still accepts for a pull request, `pr-body-check --body-file F [--title T] && gh pr create|edit ...`, `pr-body-check --title T && gh pr edit N --title T` and a `gh api` PATCH of a title (`pr-open` is the checked path, and it needs a body file, so a title-only rename has no checked path; the merge form reads the title afterwards); `gh api` comment posts, `gh issue edit`, on the work profile the note of a close or a reopening, `gh pr merge --body/--subject`, bodies on stdin, and a `git commit` made after the last `pr-open` and before the merge form (the merge form reads the commits again). The old text in `main` is not rewritten.
+Not covered: the direct forms the hook still accepts for a pull request, `pr-body-check --body-file F [--title T] && gh pr create|edit ...`, `pr-body-check --title T && gh pr edit N --title T` and a `gh api` PATCH of a title (`pr-open` is the checked path, and it needs a body file, so a title-only rename has no checked path; the merge form reads the title afterwards); `gh issue edit`, on the work profile `gh api` comment posts and the note of a close or a reopening, `gh pr merge --body/--subject`, bodies on stdin, and a `git commit` made after the last `pr-open` and before the merge form (the merge form reads the commits again). The old text in `main` is not rewritten.
 
 ## T3's own tools
 
@@ -29,7 +29,7 @@ Off switch: start the harness with `T3_TEXT_LEAK_OFF="reason"`. Each call it let
 | `pull_request_create` | `pr-open --repo R --title T --body-file F` |
 | `pull_request_update` | `pr-open --edit N --repo R --title T --body-file F` |
 | `create_issue` | `issue-open --repo R --title T --body-file F` |
-| `pull_request_respond`, `pull_request_review`, `comment_on_issue` | `public-text-check --repo R --file comment=F && gh pr comment N --repo R --body-file F` (`gh issue comment` for an issue) |
+| `pull_request_respond`, `pull_request_review`, `comment_on_issue` | `gh pr comment N --repo R --body-file F` (`gh issue comment` for an issue) |
 
 A reply in a review thread and a line comment go out as a plain comment, with the file and line on a line of their own above the text, which stays as it was; the rest of the call is sent again without the text. The command can ask for more in the text, such as a `Plane:` line for a pull request or the agent-written header for a comment; the refusal says to add it and run the command again. A private pull request, the title or body of a closed or merged one, and anything not on GitHub have no logged way: the refusal says so, and the text has to be reworded.
 

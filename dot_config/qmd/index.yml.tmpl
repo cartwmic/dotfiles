@@ -1,4 +1,4 @@
-global_context: "Michael's agent work: design notes, repo docs, Pi session recaps and Pi, Claude Code and Codex sessions"
+global_context: "Michael's agent work: design notes, repo docs, Pi session recaps and Pi, Claude Code{{ if eq .profile "axon-work-computer" }} and Codex{{ else }}, Codex, Cursor and Antigravity{{ end }} sessions"
 collections:
 {{- /* Personal: agent scratch lives on the Workshop SSD (docs/agent-scratch.md) and ~/tmp holds a link for each subtree that moved; qmd does not follow links (fast-glob followSymbolicLinks: false), so `notes` reads the real directory and `notes-internal` reads what is still a real directory in ~/tmp (the links are skipped, so nothing is indexed twice). Work: ~/tmp/<project>/ notes only where that folder exists, and the checkouts are the ones the work instances use (the coordinator from instance_repo, the rest under ~/git). */}}
 {{- $workshop := (includeTemplate "workshop_config" . | fromJson).enabled }}
@@ -65,6 +65,20 @@ collections:
     context:
       /: Codex session transcripts (user and assistant text only, tool output omitted), frontmatter has the session id and cwd
     includeByDefault: false
+{{- if ne .profile "axon-work-computer" }}
+  cursor-sessions:
+    path: {{ .chezmoi.homeDir }}/.local/share/qmd-corpus/cursor-sessions
+    pattern: "**/*.md"
+    context:
+      /: Cursor session transcripts (user and assistant text only, tool output omitted), frontmatter has the session id and cwd
+    includeByDefault: false
+  antigravity-sessions:
+    path: {{ .chezmoi.homeDir }}/.local/share/qmd-corpus/antigravity-sessions
+    pattern: "**/*.md"
+    context:
+      /: Antigravity session transcripts (user and assistant text only, tool output omitted), frontmatter has the session id and cwd
+    includeByDefault: false
+{{- end }}
   recaps:
     path: {{ .chezmoi.homeDir }}/.local/share/qmd-corpus/recaps
     pattern: "**/*.md"

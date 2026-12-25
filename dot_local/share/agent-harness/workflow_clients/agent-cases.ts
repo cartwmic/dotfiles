@@ -10,7 +10,7 @@ import { effortOptionOf, harnessOfInstance, loadSeatModels } from "../seats/load
 import { appendWorkflowRow, workflowLogPath } from "./ask-owner.ts";
 
 // With `base` and `head` it compares two commits of `repo`. Without them it takes main of every repository.
-export type CasesRequest = { repo?: string; base?: string; head?: string; checkout?: string; agent?: string; allModels?: boolean };
+export type CasesRequest = { repo?: string; base?: string; head?: string; checkout?: string; agent?: string; allModels?: boolean; case?: string; tries?: number };
 export type Job = {
   key: string; runs: number; agent: string; id: string; control: boolean; right: string; at: string | null; tools: List["tools"]; repo: string;
   version: string; prompt: string; model: Model; effort: string | null; label: string;
@@ -20,9 +20,9 @@ export type Plan = { entries: Entry[]; jobs: Job[]; problems: string[] };
 const MINUTE = 60_000;
 // A reviewer needs the diff, so git may show things. `dontAsk` denies every other command, also one behind a ";" or a ">"; git's own --output would write a file.
 const readOnly = (copy: string) => ["--tools", "Read,Grep,Glob,Bash", "--disallowedTools", "Bash(*--output*)", "--permission-mode", "dontAsk", "--allowedTools",
-  ["Read", "Grep", "Glob", ...["git", "git -C " + copy].flatMap(git => ["diff", "show", "log"].map(show => "Bash(" + git + " " + show + " *)"))].join()];
+  ["Read", "Grep", "Glob", ...["git", "git -C " + copy, `git -C "${copy}"`].flatMap(git => ["diff", "show", "log"].map(show => "Bash(" + git + " " + show + " *)"))].join()];
 
-async function output(bin: string, args: string[], opts: { timeout?: number; cwd?: string; input?: string } = {}): Promise<string> {
+async function output(bin: string, args: string[], opts: { timeout?: number; cwd?: string; input?: string; env?: NodeJS.ProcessEnv } = {}): Promise<string> {
   const { code, stdout, stderr } = await runCommand(bin, args, { timeout: MINUTE, ...opts });
   if (code !== 0) throw Error([path.basename(bin), ...args].join(" ").slice(0, 200) + " failed: " + (stderr.trim().split("\n").at(-1) || "exit " + code).slice(0, 300));
   return stdout;
@@ -83,7 +83,8 @@ async function prompts(list: List, dir: string, version: string): Promise<string
     await output("tar", ["-xf", tar, "-C", tree]);
     return Promise.all(list.cases.map(async item => {
       // It is code of a change that nobody merged yet: it can read the export and nothing else, and it can write nothing, start nothing and reach no network.
-      const prompt = await output("node", ["--permission", "--allow-fs-read=" + fs.realpathSync(tree), path.join(fs.realpathSync(tree), list.render!)], { cwd: tree, input: JSON.stringify(item) });
+      // It gets the situation alone, so no prompt can hold the right answer, the source or the name, and not the environment, where a sign-in can stand.
+      const prompt = await output("node", ["--permission", "--allow-fs-read=" + fs.realpathSync(tree), path.join(fs.realpathSync(tree), list.render!)], { cwd: tree, input: JSON.stringify(item.given), env: { PATH: process.env.PATH } });
       if (!prompt.trim()) throw Error(list.render + " printed nothing for " + item.id);
       return prompt;
     }));
@@ -107,7 +108,8 @@ async function planCases(request: CasesRequest): Promise<Plan> {
   const wanted = lists.filter(list => (!request.agent || list.agent === request.agent) && (!request.repo || list.repo.toLowerCase() === request.repo.toLowerCase()));
   const rows = wanted.length ? caseRows() : [], seats = wanted.length ? loadSeatModels() : null;
   for (const list of wanted) await guarded(list.agent, async () => {
-    const models = [list.model, ...(request.allModels ? list.allModels ?? [] : [])].map(name => {
+    // `allModels` get the same text, so a change of that text concerns them all.
+    const models = [list.model, ...(request.allModels || request.base ? list.allModels ?? [] : [])].map(name => {
       const model = seatModel(name, seats), harness = harnessOfInstance(model.instanceId);
       if (typeof name !== "string" && name.effort) model.options = [{ id: effortOptionOf(harness), value: name.effort }];
       if (list.tools === "none" && harness !== "claude") throw Error(model.model + " is not a Claude model, and a case without tools runs only on Claude");
@@ -129,12 +131,13 @@ async function planCases(request: CasesRequest): Promise<Plan> {
       return { old: "", oldLabel: "" };
     };
     for (const { model, effort, label } of models) for (const [i, item] of list.cases.entries()) {
+      if (request.case && item.id !== request.case) continue;
       const keys = made.map(all => keyOf(all[i], model.model, effort, item)), now = keys.at(-1)!;
       const before = request.base ? { old: keys[0], oldLabel: label } : await earlier(item.id, now, model.model);
       let runs = 0;
-      for (const [v, key] of keys.entries()) if (missing(rows, key) && !plan.jobs.some(job => job.key === key)) {
-        runs += missing(rows, key);
-        plan.jobs.push({ key, runs: missing(rows, key), agent: list.agent, id: item.id, control: item.control, right: item.right, at: item.at ?? null,
+      for (const [v, key] of keys.entries()) if (missing(rows, key, request.tries) && !plan.jobs.some(job => job.key === key)) {
+        runs += missing(rows, key, request.tries);
+        plan.jobs.push({ key, runs: missing(rows, key, request.tries), agent: list.agent, id: item.id, control: item.control, right: item.right, at: item.at ?? null,
           tools: list.tools, repo: list.repo, version: versions[v], prompt: made[v][i], model, effort, label });
       }
       if (request.base || runs) plan.entries.push({ agent: list.agent, id: item.id, control: item.control, label, now, ...before });
@@ -196,7 +199,9 @@ async function gradeAndLog(job: Job, from: { run: string; why: string; pr?: numb
     const [claim, evidence] = ["claim", "evidence"].map(name => path.join(folder, name));
     fs.writeFileSync(claim, job.right);
     fs.writeFileSync(evidence, answer);
-    return gradeOf(await runCommand(agentCheckBin(undefined), ["claim-check", "--claim-file", claim, "--evidence-file", evidence, "--timeout", "20"], { timeout: MINUTE }));
+    // Its refusals stay out of the real logs: a replayed old mistake is no failure of today, and the page of repeated failures counts those rows.
+    return gradeOf(await runCommand(agentCheckBin(undefined), ["claim-check", "--claim-file", claim, "--evidence-file", evidence, "--timeout", "20"],
+      { timeout: MINUTE, env: { ...process.env, AGENT_OPS_LOG: path.join(folder, "checks"), AGENT_HARNESS_GUARD_LOG: path.join(folder, "refusals") } }));
   });
   appendWorkflowRow({ workflow: "agent-cases", action: "case", ...from, agent: job.agent, case: job.id, control: job.control, key: job.key, model: job.model.model,
     effort: job.effort, version: job.version, outcome, seconds, cost_usd: cost, steps, answer: answer.slice(0, 1500) });

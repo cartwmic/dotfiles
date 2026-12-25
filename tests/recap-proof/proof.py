@@ -2,7 +2,7 @@
 """Source-only proof driver for session-recap, passage-review and chezmoi profile mapping.
 
 Every scenario runs in isolated temporary homes with a scripted recap backend;
-none touches the owner's Herdr, Pi sessions or live config. Run one scenario at
+none touches the owner's Pi sessions or live config. Run one scenario at
 a time and keep each JSON result by command_id.
 """
 
@@ -164,7 +164,7 @@ def latest_entry(data_dir: Path, kind: str, source_id: str) -> dict[str, Any] | 
 
 
 def scenario_recap() -> dict[str, Any]:
-    with tempfile.TemporaryDirectory(prefix="herdr-proof-recap-") as temp:
+    with tempfile.TemporaryDirectory(prefix="recap-proof-recap-") as temp:
         root = Path(temp)
         home, config_dir, data_dir = copy_recap_install(root)
         env = recap_env(root, home=home, config_dir=config_dir, data_dir=data_dir)
@@ -251,10 +251,10 @@ def scenario_recap() -> dict[str, Any]:
                                   "--source-id", f"history-{suffix}", "--metadata-json", json.dumps(metadata),
                                   stdin=f"Pi response {suffix}.\n").stdout.strip()
             attribution = {"pane_id": f"pane-{suffix}", "workspace_id": "workspace-proof"}
-            cli_recap(home, env, "annotate", published, "--namespace", "herdr",
+            cli_recap(home, env, "annotate", published, "--namespace", "host",
                       "--metadata-json", json.dumps(attribution))
             _path, record = find_record(data_dir, published)
-            if record.get("annotations", {}).get("herdr") != attribution or record.get("metadata") != metadata:
+            if record.get("annotations", {}).get("host") != attribution or record.get("metadata") != metadata:
                 raise ProofFailure("Generic annotation lost membership or changed Pi metadata")
             pi_ids.append(published)
         workspace_group_input = json.dumps({"members": [
@@ -271,11 +271,11 @@ def scenario_recap() -> dict[str, Any]:
             "label": "workspace-proof",
             "text": workspace_record["summary"],
         }]}) + "\n"
-        session_id = cli_recap(home, env, "create", "--kind", "group", "--source-kind", "herdr-session",
+        session_id = cli_recap(home, env, "create", "--kind", "group", "--source-kind", "host-session",
                                "--source-id", "active", stdin=session_input).stdout.strip()
         _path, session_record = find_record(data_dir, session_id)
         if session_record.get("member_record_ids") != [workspace_id]:
-            raise ProofFailure("Herdr-session recap did not retain its workspace member ID")
+            raise ProofFailure("Host-session recap did not retain its workspace member ID")
 
         # A fresh CLI process above must not erase earlier dated history.
         for record_id in [single_id, group_id, *pi_ids, workspace_id, session_id]:
@@ -372,7 +372,7 @@ def run_pty_command(
 
 
 def scenario_review() -> dict[str, Any]:
-    with tempfile.TemporaryDirectory(prefix="herdr-proof-review-") as temp:
+    with tempfile.TemporaryDirectory(prefix="recap-proof-review-") as temp:
         root = Path(temp)
         home = root / "home"
         home.mkdir()
@@ -474,7 +474,7 @@ def scenario_review() -> dict[str, Any]:
             "selected_export_note_id": note_ids[0],
             "source_unchanged": True,
             "pending_state_unchanged_after_export": True,
-            "pi_or_herdr_process_required": False,
+            "pi_process_required": False,
             "export_path": str(export_files[0].relative_to(root)),
             "cli_export_bytes": len(export.stdout.encode("utf-8")),
         }
@@ -521,7 +521,7 @@ def scenario_chezmoi() -> dict[str, Any]:
     if not (ROOT / "tests/recap-proof/fake_recap_backend.py").is_file():
         raise ProofFailure("source-only fake recap backend is missing")
     rendered_profiles: dict[str, str] = {}
-    with tempfile.TemporaryDirectory(prefix="herdr-proof-profile-") as temp:
+    with tempfile.TemporaryDirectory(prefix="recap-proof-profile-") as temp:
         tmp = Path(temp)
         for profile in ("personal", "axon-work-computer"):
             override = tmp / f"{profile}.json"
@@ -539,7 +539,7 @@ def scenario_chezmoi() -> dict[str, Any]:
                 raise ProofFailure(f"{profile} session-recap must default off without a managed backend")
             rendered_profiles[profile] = template.stdout
     profile_paths: dict[str, list[str]] = {}
-    with tempfile.TemporaryDirectory(prefix="herdr-proof-profile-map-") as temp:
+    with tempfile.TemporaryDirectory(prefix="recap-proof-profile-map-") as temp:
         tmp = Path(temp)
         for profile in ("personal", "axon-work-computer", "termux"):
             override = tmp / f"{profile}.json"

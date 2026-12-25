@@ -158,6 +158,15 @@ class BoardTest(unittest.TestCase):
         self.assertIn("no “Given to:” line", self.work(case)[0])
         self.assertEqual(self.work(given, (3, "Has a case: x"), before=(21, 22, 23), this=(1,))[1], None, "live for three days only")
 
+    def test_a_cancelled_failure_stays_on_the_page(self):
+        left = board([item("hidden", (20, "Counted by: guard r"), group="cancelled"), item("no failure", group="cancelled")], guard=refusals("r", 1))
+        self.assertEqual((shown(left), left["todo"]), ([("hidden", 1, None)], ["The first that nobody has: “hidden” (WORK-9), once this week."]))
+
+    def test_one_that_the_owner_closed_comes_back_only_when_it_happens_more_often(self):
+        closed = item("rare", (40, "Counted by: guard r"), (3, "What the owner now has, checked against their words: enough\nClosed by the owner: let it be"), group="completed")
+        back = lambda *days: [f.title for f, _ in board([closed], guard=refusals("r", *days))["back"]]  # noqa: E731
+        self.assertEqual((back(4, 5, 1), back(4, 1, 2)), ([], ["rare"]))
+
     def test_a_week_that_is_not_measured_is_not_a_quiet_one(self):
         b = board([item("mine", (60, "Counted by: agent-check q"), (20, "Given to: a"), (12, "Has a case: x"), group="started")], models=checks("q", "refused", 21, 22))
         self.assertIn("not measured this week. It cannot be finished yet", b["todo"][0])
@@ -392,20 +401,20 @@ class ReadBoardTest(unittest.TestCase):
     def test_a_busy_board_is_asked_again_and_one_bad_item_leaves_the_rest(self):
         busy = lambda n: [rarer.Unread("plane-item exited 1: GET /x answered 429") for _ in range(n)]  # noqa: E731
         items, faults, asked, pauses = self.read({"WORK-3": busy(1), "WORK-4": [rarer.Unread("answered 500")]})
-        self.assertEqual((items, faults, pauses), ([("WORK-3", []), ("WORK-4", None), ("WORK-1", [])], 1, 1))        # the cancelled one is not read, the finished one last
-        self.assertEqual(asked, ["WORK-0", "WORK-3", "WORK-3", "WORK-4", "WORK-1"])
+        self.assertEqual((items, faults, pauses), ([("WORK-3", []), ("WORK-4", None), ("WORK-2", []), ("WORK-1", [])], 1, 1))        # the closed ones last, the newest first
+        self.assertEqual(asked, ["WORK-0", "WORK-3", "WORK-3", "WORK-4", "WORK-2", "WORK-1"])
         self.assertEqual(self.read({"WORK-3": busy(99)})[3], rarer.PAUSES)
 
     def test_a_slow_board_does_not_hold_the_page(self):
         clock = iter([0, 10, rarer.BOARD_SECONDS + 1])
         items, faults = rarer.read_board("WORK-0", lambda cmd: {"children": self.CHILDREN} if cmd[2] == "WORK-0" else {"comments": []}, None, lambda: next(clock))
-        self.assertEqual(([(c["key"], comments) for c, comments in items], len(faults)), ([("WORK-3", []), ("WORK-4", None), ("WORK-1", None)], 1))
+        self.assertEqual(([(c["key"], comments) for c, comments in items], len(faults)), ([("WORK-3", []), ("WORK-4", None), ("WORK-2", None), ("WORK-1", None)], 1))
 
     def test_nothing_more_is_asked_after_a_call_that_hung(self):
         hung = rarer.Unread("plane-item: TimeoutExpired")
         hung.__cause__ = subprocess.TimeoutExpired("plane-item", 60)
         items, _, asked, _ = self.read({"WORK-3": [hung]})
-        self.assertEqual((items, asked), ([("WORK-3", None), ("WORK-4", None), ("WORK-1", None)], ["WORK-0", "WORK-3"]))
+        self.assertEqual((items, asked), ([("WORK-3", None), ("WORK-4", None), ("WORK-2", None), ("WORK-1", None)], ["WORK-0", "WORK-3"]))
 
 
 class Plane(http.server.BaseHTTPRequestHandler):

@@ -16,7 +16,7 @@ type Tally = { right: number; graded: number; noAnswer: number; noGrade: number 
 // What one run gave. A step is one turn of the model. null: not known.
 export type Answer = { answer: string; cost: number | null; steps: number | null };
 
-const RUNS = 3;
+const RUNS = 3, CLEAR = 9;
 
 const number = (value: unknown) => typeof value === "number" ? value : null;
 const text = (value: unknown): value is string => typeof value === "string" && value.trim() !== "";
@@ -79,18 +79,24 @@ export function keyOf(prompt: string, model: string, effort: string | null, { ri
   return createHash("sha256").update(JSON.stringify([prompt, model, effort, right, at ?? null])).digest("hex");
 }
 
-const graded3 = (rows: Row[], key: string) => rows.filter(row => row.key === key && ["right", "wrong"].includes(row.outcome)).slice(-RUNS);
+const gradedOf = (rows: Row[], key: string) => rows.filter(row => row.key === key && ["right", "wrong"].includes(row.outcome));
 
 export function tally(rows: Row[], key: string): Tally {
-  const mine = rows.filter(row => row.key === key), graded = graded3(rows, key);
+  const mine = rows.filter(row => row.key === key), graded = gradedOf(rows, key);
   // A run without a grade counts only until another one took its place.
-  const rest = mine.filter(row => !["right", "wrong"].includes(row.outcome)).reverse().slice(0, RUNS - graded.length);
+  const rest = mine.filter(row => !["right", "wrong"].includes(row.outcome)).reverse().slice(0, Math.max(0, RUNS - graded.length));
   const count = (outcome: string, of: Row[]) => of.filter(row => row.outcome === outcome).length;
   return { right: count("right", graded), graded: graded.length, noAnswer: count("no-answer", rest), noGrade: count("no-grade", rest) };
 }
 
-export function missing(rows: Row[], key: string): number {
-  return RUNS - tally(rows, key).graded;
+export function missing(rows: Row[], key: string, tries = RUNS): number {
+  return Math.max(0, tries - gradedOf(rows, key).length);
+}
+
+// Three tries decide only between never and always: a result in between comes out differently by itself. Nine on both sides say more.
+function unclear(old: Tally, now: Tally): boolean {
+  const share = [old, now].map(({ right, graded }) => right / graded);
+  return !!old.graded && !!now.graded && share[0] !== share[1] && Math.abs(share[0] - share[1]) < 1 && Math.min(old.graded, now.graded) < CLEAR;
 }
 
 export function shown({ right, graded, noAnswer, noGrade }: Tally): string {
@@ -104,10 +110,10 @@ function worse(old: Tally, now: Tally): boolean {
 }
 
 function line(entry: Entry, rows: Row[]): string {
-  const now = shown(tally(rows, entry.now));
-  const before = entry.old && shown(tally(rows, entry.old)) + (entry.oldLabel === entry.label ? "" : " on " + entry.oldLabel);
+  const [was, is] = [tally(rows, entry.old), tally(rows, entry.now)], now = shown(is);
+  const before = entry.old && shown(was) + (entry.oldLabel === entry.label ? "" : " on " + entry.oldLabel);
   return entry.agent + ", " + entry.id + (entry.control ? " (control)" : "") + ", " + entry.label + ": " +
-    (!entry.old ? now + " (no earlier version)" : entry.old === entry.now ? now + ", same prompt before" : before + " before, " + now + " now");
+    (!entry.old ? now + " (no earlier version)" : entry.old === entry.now ? now + ", same prompt before" : before + " before, " + now + " now" + (unclear(was, is) ? "; too few tries to tell: --tries " + CLEAR : ""));
 }
 
 // Two versions of an agent, or two set-ups, on the same cases: right answers first, then what one right answer cost. What a run without an answer cost is not in it.
@@ -161,7 +167,7 @@ export function takeBuilding(lines: string, faults: Record<string, string[]>, ve
 function together(entries: Entry[], rows: Row[]): string[] {
   const groups = new Map<string, [Row[], Row[]]>();
   for (const { agent, label, oldLabel, old, now } of entries) {
-    const [a, b] = [old, now].map(key => graded3(rows, key));
+    const [a, b] = [old, now].map(key => gradedOf(rows, key));
     if (!a.length || !b.length || old === now) continue;
     const name = agent + ", " + (oldLabel === label ? label : oldLabel + " to " + label), group = groups.get(name) ?? [[], []];
     group[0].push(...a); group[1].push(...b); groups.set(name, group);

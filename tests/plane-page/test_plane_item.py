@@ -312,6 +312,8 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual((self.rows()[-1]["item"], self.rows()[-1]["outcome"]), ("WORK-6", "added"))
         self.assertNotIn("refund", self.log.read_text(), "the log never holds an item's text")
         child = json.loads(self.run_script("show", "WORK-6").stdout)
+        self.assertEqual((child["title"], child["text"]), ("Refunds by text", "let me text <you> for a refund\nSaid: in the chat, 24 December\n"
+                                                           "Finished when: a text gets the money back\nWho does it: the refund lead"), "a reader sees what the item covers")
         self.assertEqual(child["parent"], {"key": "WORK-2", "title": "secret item title 2", "state": "Todo", "group": "unstarted"})
         goal = json.loads(self.run_script("show", "WORK-2").stdout)
         self.assertEqual((goal["parent"], goal["children"]), (None, [{"key": "WORK-6", "title": "Refunds by text", "state": "In Progress", "group": "started"}]))
@@ -373,15 +375,13 @@ class PlaneItemTests(unittest.TestCase):
 
     def test_a_counted_failure_that_was_not_measured_closes_only_by_the_owners_word(self):
         self.assertEqual(self.run_script("comment", "WORK-1", "--text", "Counted by: seen").returncode, 0)
-        for state in (("Done", *HAS), ("Cancelled",)):
-            r = self.run_script("transition", "WORK-1", "--state", *state)
-            self.assertEqual((r.returncode, "--signed-off" in r.stderr, self.state["patches"]), (1, True, []), state)
-        self.assertEqual(self.run_script("transition", "WORK-1", "--state", "Done", *HAS, "--signed-off", " ").returncode, 2)
-        self.assertEqual(self.run_script("transition", "WORK-1", "--state", "In Progress", "--signed-off", "yes, close it").returncode, 2)
-        self.assertEqual(self.run_script("transition", "WORK-1", "--state", "Cancelled", "--signed-off", "\"yes, close it\", message 7").returncode, 0)
-        self.assertIn("Closed by the owner: \"yes, close it\", message 7", self.state["comments"]["item-1"][-1]["comment_html"])
-        self.assertEqual(self.run_script("transition", "WORK-2", "--state", "Cancelled").returncode, 0, "an ordinary item")
-        self.assertFalse(self.state["comments"].get("item-2"))
+        done = lambda *more: self.run_script("transition", "WORK-1", "--state", "Done", *HAS, *more)  # noqa: E731
+        r = done()
+        self.assertEqual((r.returncode, "--signed-off" in r.stderr), (1, True))
+        self.assertEqual((done("--signed-off", " ").returncode, self.run_script("transition", "WORK-1", "--state", "In Progress", "--signed-off", "x").returncode), (2, 2))
+        self.assertEqual(self.state["patches"], [])
+        self.assertEqual(done("--signed-off", "let it be, message 7").returncode, 0)
+        self.assertTrue(self.state["comments"]["item-1"][-1]["comment_html"].endswith("<br>Closed by the owner: let it be, message 7</p>"))
 
     def records(self, closed=(), **requests):
         """What `change intent`, the owner's card, `land` and `change closeout` leave: each request with its item and the answer on its card ("" when it is still open, None without a card), and

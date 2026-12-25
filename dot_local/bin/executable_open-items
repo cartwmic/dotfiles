@@ -262,6 +262,7 @@ def entry(question, table):
         "recommendation": text, "also_recommended": also, "folded_cards": [],
         "runId": run_id, "name": name, "askedAt": question.get("askedAt"), "thread": question.get("thread"),
         "complete": bool(question_text) and (not page or bool(link_urls(links))),
+        "urgent": bool(data.get("urgent") is True),
         **({"status_unknown": True} if question.get("status_unknown") else {}),
     }
 

@@ -29,7 +29,7 @@ Open an issue with `issue-open`. It reads the text for private details. The hook
 Agents cannot write commit statuses.
 
 <!-- rule check-public-comment tier=3 proof=bash.public_comment -->
-Check comment text before posting to a repository of unknown or public visibility.
+On the work computer, check comment text before posting to a repository of unknown or public visibility. On personal machines, the `gh` wrapper checks it at posting time.
 
 <!-- rule remote-containers tier=3 proof=bash.docker -->
 Run container workloads off the personal Linux desktop.

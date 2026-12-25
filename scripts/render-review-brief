@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Print the brief a reviewer would get, from brief() in dot_t3/workflows/review.ts of the checkout this file stands in. It needs no T3.
-// A case of agent-cases comes on stdin (docs/agent-cases.md). Its `given` holds what the review workflow would know of the change:
+// The `given` of a case of agent-cases comes on stdin (docs/agent-cases.md). It holds what the review workflow would know of the change:
 //   {"repo", "pr", "head", "fork", "bar", "lines", "exclusions", "examples"?, "covers"?, "hints"?, "job"?}
 // `job` holds what differs from a first full read, with the names of Job in review.ts, such as {"kind": "fixes", "from", "fixed"}.
 // The checkout of the change stays {{repo}}. The diff is not in the text, so the reviewer reads it there, as it does with a long one.
@@ -16,8 +16,7 @@ globalThis.T3 = { workflow() {} };
 globalThis.Effect = { fn: () => null };
 globalThis.Schema = new Proxy({}, { get: () => () => null });
 
-const { given } = JSON.parse(fs.readFileSync(0, "utf8"));
-const { repo, pr, head, fork, bar, lines, exclusions, examples, covers = [], hints = [], job = {} } = given;
+const { repo, pr, head, fork, bar, lines, exclusions, examples, covers = [], hints = [], job = {} } = JSON.parse(fs.readFileSync(0, "utf8"));
 import(path.join(root, "dot_t3/workflows/review.ts")).then(({ brief }) => {
   const { lineKeys } = require(path.join(root, "dot_local/share/agent-harness/change/review.ts"));
   const principles = fs.readFileSync(path.join(root, "dot_local/share/agent-harness/design-principles.md"), "utf8");

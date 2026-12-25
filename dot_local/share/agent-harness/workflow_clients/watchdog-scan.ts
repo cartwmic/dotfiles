@@ -74,6 +74,8 @@ export interface Candidates {
   mergeGap?: MergeGap;
   // The leads that stopped without an alarm and get a reminder after the scan (see scanLeads). Not a candidate.
   leadsToRemind: LeadStop[];
+  // Whether dotfiles-apply has registered install waiters for the watchdog to check/deliver. Not a candidate.
+  hasInstallWaiters?: boolean;
 }
 
 // The watchdog tells the Coordinator when this many pull requests are open and not drafts, and nothing has merged for this many hours. Both settings are here.
@@ -1123,11 +1125,41 @@ function threadsWithJobs(): Set<unknown> {
   return new Set([...open.values()].filter((row) => lives(row.pid)).map((row) => row.thread));
 }
 
+// The threads waiting for `dotfiles-apply` to install a dotfiles change (`~/.local/state/dotfiles-apply/waiters/*.json`).
+function readInstallWaiters(): Set<string> {
+  const dir = path.join(path.dirname(LOG_PATH), "../dotfiles-apply/waiters");
+  const threads = new Set<string>();
+  try {
+    if (!fs.existsSync(dir)) return threads;
+    for (const name of fs.readdirSync(dir)) {
+      if (!name.endsWith(".json")) continue;
+      try {
+        const row = JSON.parse(fs.readFileSync(path.join(dir, name), "utf8"));
+        if (row && typeof row === "object" && typeof row.thread === "string" && row.thread) threads.add(row.thread);
+      } catch {}
+    }
+  } catch {}
+  return threads;
+}
+
+// Retries install wakes when `waiters/` is non-empty.
+async function deliverInstallWakes(): Promise<boolean> {
+  const bin = process.env.WATCHDOG_DOTFILES_APPLY_BIN || path.join(os.homedir(), ".local/bin/dotfiles-apply");
+  if (!fs.existsSync(bin)) return false;
+  const stateHome = path.resolve(path.dirname(LOG_PATH), "..");
+  const r = await runCommandResult(bin, ["--deliver-wakes"], { timeout: 30_000, env: { ...process.env, PATH: checkPath(), XDG_STATE_HOME: stateHome } });
+  if (r.code !== 0) {
+    appendWorkflowLog("watchdog-hourly", "unavailable", (r.stderr || r.stdout || `exit ${r.code}`).trim().slice(0, 240), { action: "watchdog-install-wake" });
+    return false;
+  }
+  return true;
+}
+
 // Read-only against the database; it changes only `alerted` and `found`, and nothing when the query fails.
-async function scanLeads(now: number, dbPath: string, sqliteBin: string, alerted: Alerted, found: Candidates, held: Set<string>): Promise<void> {
+async function scanLeads(now: number, dbPath: string, sqliteBin: string, alerted: Alerted, found: Candidates, held: Set<string>, installWaiters: Set<string>): Promise<void> {
   const rows = (await sqliteRows(sqliteBin, dbPath, LEADS_SQL(new Date(now).toISOString(), new Date(now - LEAD_WAIT_MS).toISOString()))) as unknown as LeadRow[];
   const working = rows.some((r) => !r.excused) ? threadsWithJobs() : new Set();
-  const due = dueLeads(rows.map((r) => ({ ...r, excused: r.excused || held.has(r.thread_id) || working.has(r.thread_id) ? 1 : 0 })), alerted.leads, now);
+  const due = dueLeads(rows.map((r) => ({ ...r, excused: r.excused || held.has(r.thread_id) || working.has(r.thread_id) || installWaiters.has(r.thread_id) ? 1 : 0 })), alerted.leads, now);
   found.leadsToRemind = due.remind;
   for (const stop of due.tell) {
     alerted.leads[stop.threadId].told = true;
@@ -1135,7 +1167,7 @@ async function scanLeads(now: number, dbPath: string, sqliteBin: string, alerted
   }
 }
 
-const LEAD_REMINDER = "Watchdog: you stopped with an open chat, and nothing will wake you: no watched pull request, open card, running helper, timer or running job. If you wait for something, look whether it is already done and set an alarm for it if not (`watch_pull_request`, or a one-off `schedule_task`); if you owe nothing, settle this thread.";
+const LEAD_REMINDER = "Watchdog: you stopped with an open chat, and nothing will wake you: no watched pull request, open card, running helper, timer, install alarm or running job. If you wait for something, look whether it is already done and set an alarm for it if not (`watch_pull_request`, `dotfiles-apply --wake-when-installed`, or a one-off `schedule_task`); if you owe nothing, settle this thread.";
 
 // One reminder for each. The marker is the same for the same stop, so one that T3 took without saying so is found in T3's record at the next scan, and is not sent twice.
 async function remindLeads(now: number, leads: readonly LeadStop[]): Promise<number> {
@@ -1434,9 +1466,11 @@ async function scanCandidates(now: number, p: ReturnType<typeof watchdogPaths>, 
   else found.stewardsInfo = await scanStewards(p.opBin, p.kubectlBin, p.agentsRegister, alerted, found, now).catch((err) => `failed: ${String((err as Error).message ?? err).split("\n")[0]}`);
 
   // 10. leads that stopped without an alarm. A database that the thread check could not read is reported there.
+  const installWaiters = readInstallWaiters();
+  if (installWaiters.size > 0) found.hasInstallWaiters = true;
   if (found.threadCheckStreak === 0) {
     try {
-      await scanLeads(now, p.t3Db, p.sqliteBin, alerted, found, holds.threads);
+      await scanLeads(now, p.t3Db, p.sqliteBin, alerted, found, holds.threads, installWaiters);
     } catch (err) {
       crash("cannot read which leads have an alarm", err);
     }
@@ -1486,4 +1520,4 @@ function candidateCountOf(c: Candidates): number {
     + c.linksExpiring + c.missedWakes + c.mistakesPageStale + c.churnAlerts + c.incompleteApprovals + c.stalledThreads + c.threadCheckFailures + c.orphanSubagents + c.stewardFaults + (c.carriedOver ?? 0);
 }
 
-export { candidateCountOf, scanCandidates, scanThreadsProof, remindLeads, WILL_WAKE_SQL, watchdogNow, watchdogPaths, deliverNotice, pendingAsks, tellCoordinator, trackGatesNow, scanOwnIncompleteApproval };
+export { candidateCountOf, scanCandidates, scanThreadsProof, remindLeads, deliverInstallWakes, WILL_WAKE_SQL, watchdogNow, watchdogPaths, deliverNotice, pendingAsks, tellCoordinator, trackGatesNow, scanOwnIncompleteApproval };

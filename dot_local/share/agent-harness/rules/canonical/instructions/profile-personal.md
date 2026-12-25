@@ -59,7 +59,7 @@ The seat models live in `~/.config/agent-harness/seat-models.json`. Read them wi
 <!-- rule personal-lookup tier=4 -->
 - If you are unsure of a model ID for a harness, read the file with `seat-models get <seat>` rather than your memory.
 <!-- rule personal-agent-cases tier=4 -->
-- Whoever sets up a new agent gives it a list of real situations on the same day. `agent-cases --help` has the three steps.
+- `agent-cases` tries an agent on real situations it once got wrong. `agent-cases --help` has the three steps for a new agent.
 
 ## Bar table
 

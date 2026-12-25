@@ -21,6 +21,7 @@ agent-cases off | on
     nothing starts a case any more, by hand or by a review | they start again; logs, lists and results stay
 --checkout PATH   take the commits from this checkout, when they are not on GitHub
 --all-models      also run the other models a list names
+--case ID --tries N  this situation, until each version has N answers: when three do not decide, nine say more
 --dry-run         print what would run and what is kept
 
 A new agent, or one that made a mistake, gets its cases in three steps:
@@ -32,7 +33,7 @@ From then on every change of its instructions or model is tried on them. All fie
 
 async function main() {
   const text = { type: "string" }, flag = { type: "boolean" };
-  const { values, positionals } = parseArgs({ allowPositionals: true, options: { repo: text, base: text, head: text, checkout: text, agent: text, faults: text, version: text, "all-models": flag, "dry-run": flag, help: { ...flag, short: "h" } } });
+  const { values, positionals } = parseArgs({ allowPositionals: true, options: { repo: text, base: text, head: text, checkout: text, agent: text, faults: text, version: text, case: text, tries: text, "all-models": flag, "dry-run": flag, help: { ...flag, short: "h" } } });
   if (values.help) { console.log(USAGE); return { outcome: "help" }; }
   if (["off", "on"].includes(positionals.join()) && !Object.keys(values).length) {
     switchCases(positionals[0] === "on");
@@ -53,7 +54,9 @@ async function main() {
   const compare = [repo, base, head].filter(Boolean).length;
   if (positionals.join() !== "run" || (compare !== 0 && compare !== 3) || (checkout && !compare)) throw Error(USAGE);
   if (compare && ![base, head].every(sha => /^[a-f0-9]{40}$/.test(sha))) throw Error("--base and --head take a full commit SHA: git rev-parse <name>");
-  const request = { ...(compare && { repo, base, head }), ...(checkout && { checkout: path.resolve(checkout) }), ...(agent && { agent }), ...(values["all-models"] && { allModels: true }) };
+  const tries = Number(values.tries ?? 3);
+  if (values.tries && !(values.case && Number.isInteger(tries) && tries > 3 && tries <= 20)) throw Error("--tries takes 4 to 20 and goes with --case, so that only what is unclear costs more");
+  const request = { ...(compare && { repo, base, head }), ...(checkout && { checkout: path.resolve(checkout) }), ...(agent && { agent }), ...(values["all-models"] && { allModels: true }), ...(values.case && { case: values.case }), ...(values.tries && { tries }) };
   const thread = (process.env.T3CODE_THREAD_ID || "").trim();
   const { plan, run } = values["dry-run"] ? { plan: await planCases(request), run: "" }
     : await startCases({ ...request, key: randomUUID(), why: "command", ...(thread && { notifyThreadId: thread }) });
@@ -62,7 +65,7 @@ async function main() {
   if (plan.problems.length) process.exitCode = 1;
   const nothing = compare ? !plan.entries.length : !plan.jobs.length;
   if (run) console.log("Started. The result comes as one message. Read t3 workflow show " + run);
-  else if (nothing) console.log(compare ? "No prompt differs between the two commits. Nothing was started." : "Every case has its three answers. Nothing was started.");
+  else if (nothing) console.log(compare ? "No prompt differs between the two commits. Nothing was started." : "Every case has its answers. Nothing was started.");
   return { outcome: run ? "started" : nothing ? "nothing" : "dry-run", ...(run && { started: run }), ...request, runs: plan.jobs.reduce((sum, job) => sum + job.runs, 0), problems: plan.problems };
 }
 

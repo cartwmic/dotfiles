@@ -38,7 +38,7 @@ NAMES = re.compile(r"session-cost|session_cost|share/token-efficiency|audit-1116
 MAY_NAME = {".chezmoiignore", ".chezmoiremove", RETIRE.name, "docs/profiles.md", "tests/README.md", "tests/cost-reports-retired/test_retired.py",
             "tests/auditing-obligations/test_standing.py", "tests/golden-effects/work-mac.jsonl",
             # In a comment only: an edit would make the next apply load these timers again for nothing.
-            "run_onchange_after_93_qmd_refresh_systemd.sh.tmpl", "run_onchange_after_94_plane_sync_systemd.sh.tmpl", "run_onchange_after_95_mac_backup_systemd.sh.tmpl"}
+            "run_onchange_after_93_qmd_refresh_systemd.sh.tmpl", "run_onchange_after_94_plane_sync_systemd.sh.tmpl"}
 
 
 def chezmoi(tmp, home, data, *args, stdin=None, override=None):

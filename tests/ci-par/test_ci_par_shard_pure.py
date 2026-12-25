@@ -139,7 +139,7 @@ class ShardJobsTest(unittest.TestCase):
         self.assertCountEqual(legs[0] + legs[1], ids)
         for names in order.values():
             parts = [name for name in names if name != CP.SHARD_CRASH_JOB]
-            self.assertEqual(len(parts), 2)
+            self.assertEqual(len(parts), 8)
             for name in parts:
                 self.assertEqual(jobs[name][0], SHARD_SECONDS[name.split(":", 1)[1]])
 
@@ -322,7 +322,7 @@ class WorkloadReplayTest(unittest.TestCase):
         where, order = CP.shard_assign(jobs)
         self._assert_workload_invariants(files, jobs, where, order)
         for names in order.values():
-            self.assertEqual(sum("test_land_workflow.py" in name for name in names), 2)
+            self.assertEqual(sum("test_land_workflow.py" in name for name in names), 8)
         self.assertEqual({name.split(":", 1)[1] for name in jobs}, set(SHARD_SECONDS))
         loads = [sum(jobs[n][0] for n in order[s]) for s in (1, 2)]
         self.assertLess(abs(loads[0] - loads[1]), 1)

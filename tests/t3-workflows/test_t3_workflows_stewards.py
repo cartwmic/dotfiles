@@ -329,15 +329,20 @@ const report = (rows, { notRead = [] } = {}) => stewardsMod.findingsMessage(rows
 const NEEDS = 'It needs you to check each one against the live state, and to act on what is still open.';
 const found = (n) => (n === 1 ? '1 thing the owner asked for or was promised seems to be still open.' : `${n} things the owner asked for or was promised seem to be still open.`);
 const head = (counts, notRead = 0) => `${found(parseInt(counts, 10))}\n${NEEDS}\nFindings: ${counts}. Not read: ${notRead}. Every open finding: LEDGER`;
-const block = (id, verdict = 'DROPPED', reason = 'new') => `\n\n${id} ${reason}, ${verdict} since 2030-01-03: target ${id}\nasked: words ${id}\nfound: found ${id}`;
+const block = (id, verdict = 'DROPPED', reason = 'new') => `\n\n${id} ${reason}, ${verdict}, found 2030-01-03: target ${id}\nasked: words ${id}\nfound: found ${id}`;
 
 same(report([row('A'), row('G', { verdict: 'PARTIAL' }), row('H')]), `${head('3 (3 new; 2 DROPPED, 1 PARTIAL)')}${block('A')}${block('G', 'PARTIAL')}${block('H')}`, 'every row, counted by verdict');
 // why each one is sent, counted and on its row
-const why = { A: ['changed', 'changed'], B: ['resend-3', 're-sent'], C: ['new', 'new'], D: ['resend-7', 're-sent'], E: ['redeliver', 'redelivered'], F: ['later-word', 'later-word'], G: ['', 'reason not known'], H: [undefined, 'reason not known'] };
+const why = { A: ['changed', 'changed'], C: ['new', 'new'], E: ['redeliver', 'redelivered'], F: ['later-word', 'later-word'], G: ['', 'reason not known'], H: [undefined, 'reason not known'] };
 same(report(Object.entries(why).map(([id, [reason]]) => row(id, { reason }))),
-  `${head('8 (1 changed, 2 re-sent, 1 new, 1 redelivered, 1 later-word, 2 reason not known; 8 DROPPED)')}${Object.entries(why).map(([id, [, words]]) => block(id, 'DROPPED', words)).join('')}`, 'the reason of every row');
+  `${head('6 (1 changed, 1 new, 1 redelivered, 1 later-word, 2 reason not known; 6 DROPPED)')}${Object.entries(why).map(([id, [, words]]) => block(id, 'DROPPED', words)).join('')}`, 'the reason of every row');
+// told on an earlier day: one line each, below the new ones; alone, the message says at once that it holds nothing new
+const old = (id) => row(id, { reason: 'standing', first_seen: '2030-01-01' });
+const lines = (...ids) => `\n\nStill open, told before:\n${ids.map((id) => `${id} since 2030-01-01, DROPPED: target ${id}`).join('\n')}`;
+same(report([old('A'), row('B'), old('C')]), `${head('3 (2 standing, 1 new; 3 DROPPED)')}${block('B')}${lines('A', 'C')}`, 'new ones first and whole, the others in one line');
+same(report([old('A')]), `${head('1 (1 standing; 1 DROPPED)').replace('still open.', 'still open, all told before.')}${lines('A')}`, 'nothing new');
 // the reasons are read by column name, and a file that is not that table gives none
-for (const [text, want] of [['id\treason\tthread\nA\tnew\tt\nB\tresend-3\tt', { A: 'new', B: 'resend-3' }], ['reason\tid\nnew\tA', { A: 'new' }], ['id\treason\nA', { A: '' }], ['id\twhy\nA\tnew', {}], ['name\treason\nA\tnew', {}], ['', {}]])
+for (const [text, want] of [['id\treason\tthread\nA\tnew\tt\nB\tstanding\tt', { A: 'new', B: 'standing' }], ['reason\tid\nnew\tA', { A: 'new' }], ['id\treason\nA', { A: '' }], ['id\twhy\nA\tnew', {}], ['name\treason\nA\tnew', {}], ['', {}]])
   same(Object.fromEntries(stewardsMod.sendReasons(text)), want, `reasons in ${JSON.stringify(text)}`);
 same(report([]), 'HEALTHY', 'nothing to send is the all-clear');
 // the pages not read
@@ -355,7 +360,7 @@ process.env.STEWARD_HOSTNAME = 'omarchy';
 const NAME = 'steward-obligations', settled = process.argv[6] === 'settled';
 process.env.STEWARD_SETTLE_WAIT_MS = '200';   // a run that waits for the list, which it must not, ends soon
 const ROW = { id: 'F20300103-1', first_seen: '2030-01-03', target: 'the nightly export job', words: 'move the export first', verdict: 'DROPPED', evidence: 'no such job', reason: 'new' };
-const rows = () => logRows().filter((r) => r.workflow === NAME && r.stage !== 'ask-owner' && r.outcome !== 'thread-saved').map((r) => r.outcome);
+const rows = () => logRows().filter((r) => r.workflow === NAME && r.stage !== 'ask-owner' && !['thread-saved', 'model-chosen', 'run-cost'].includes(r.outcome)).map((r) => r.outcome);
 const ackCalls = () => standingCalls().filter((c) => c.startsWith('ack ')).length;
 script.failsWithThread = () => true;
 for (const thread of ['new', 'saved']) for (const why of ["the agent's turn was stopped: it was not done after 2h", 'the agent did not return a result: its turn ended with none accepted']) for (const found of [[ROW], []]) {
@@ -370,10 +375,11 @@ for (const thread of ['new', 'saved']) for (const why of ["the agent's turn was 
   }
   script.fails = () => why;
   const run = await runAsync(NAME, {});
-  same([run.calls.map((c) => c.name), Boolean(run.calls[0].opts.thread)], [['run-steward'], thread === 'saved'], `${what}: one turn`);
+  same([run.calls.map((c) => c.name), Boolean(run.calls[0].opts.thread)], [['run-steward'], false], `${what}: one turn, in a new thread`);
   // why the turn gave no result is logged each time, also when the run is reported from its list
   const failed = logRows().filter((r) => r.workflow === NAME && r.outcome === 'turn-failed').map((r) => [r.detail, r.run_id, r.threadId]);
   same(failed, [[why, Number(standingCalls()[0].split(' ').pop()), JSON.parse(fs.readFileSync(process.env.STEWARD_THREADS_PATH, 'utf8'))[NAME]]], `${what}: one turn-failed row, with the reason, the run and the thread`);
+  same(logRows().filter((r) => r.outcome === 'run-cost').length, 1, `${what}: the cost is logged, also when the run fails`);
   const got = [run.result.outcome, rows(), sends().length, ackCalls(), asks.length];
   if (!settled) {
     same(got, ['failed', ['turn-failed'], 1, 0, 0], `${what}: it fails, and nothing is acked`);
@@ -389,7 +395,7 @@ console.log(JSON.stringify({ ok: true }));
 """
 
 
-# steward-obligations (the dropped-asks audit, every 8 hours): pinned to omarchy, a model-free check from the skill's standing.py, findings to the Coordinator thread as one message and no card.
+# steward-obligations (the dropped-asks audit, every hour): pinned to omarchy, a model-free check from the skill's standing.py, findings to the Coordinator thread as one message and no card.
 OBLIGATIONS = r"""
 runScenario(async () => {
 process.env.STEWARD_HOSTNAME = 'omarchy';
@@ -438,7 +444,7 @@ same([r.result.outcome, sends().length, asks.length, ackCalls().length], ['healt
 clearAll();
 setStanding(woke);
 const ROW = { id: 'F20300103-1', first_seen: '2030-01-03', target: 'the nightly export job', words: 'move the export first', verdict: 'DROPPED', evidence: 'no such job', reason: 'new' };
-const ONE = 'F20300103-1 new, DROPPED since 2030-01-03: the nightly export job\nasked: move the export first\nfound: no such job';
+const ONE = 'F20300103-1 new, DROPPED, found 2030-01-03: the nightly export job\nasked: move the export first\nfound: no such job';
 const NOISE = 'I could not read the ledger.';
 setReport([ROW]);
 script.reply = () => NOISE;
@@ -536,12 +542,12 @@ same([r.result.outcome, sends().length, ackCalls().length], ['healthy', 0, 0], '
 // several rows: each one is in the message, with the verdicts counted, and what was not read. The rows that are not due are left out. The real ack then clears exactly the rows that were sent.
 clearAll();
 setStanding(woke);
-setReport([ROW, { ...ROW, id: 'F20300103-2', first_seen: '2029-12-31', verdict: 'PARTIAL', target: 'the import job', reason: 'resend-3' }, ...NOT_DUE],
+setReport([ROW, { ...ROW, id: 'F20300103-2', first_seen: '2029-12-31', verdict: 'PARTIAL', target: 'the import job', reason: 'standing' }, ...NOT_DUE],
   { files: { 'runs/RUNID/NOT-READ.txt': 'one page: no access\n' } });
 script.reply = () => 'SETTLED';
 r = await runAsync(NAME, {});
 same([r.result.outcome, sends().length, ackCalls().length], ['flagged', 1, 1], 'two findings, one message');
-same(sentText(), `${many(2)}Findings: 2 (1 new, 1 re-sent; 1 DROPPED, 1 PARTIAL). Not read: 1. Every open finding: ${ledgerFile}\n\n${ONE}\n\nF20300103-2 re-sent, PARTIAL since 2029-12-31: the import job\nasked: move the export first\nfound: no such job\n\nNot read:\none page: no access`, 'exactly the rows waiting for this run');
+same(sentText(), `${many(2)}Findings: 2 (1 new, 1 standing; 1 DROPPED, 1 PARTIAL). Not read: 1. Every open finding: ${ledgerFile}\n\n${ONE}\n\nStill open, told before:\nF20300103-2 since 2029-12-31, PARTIAL: the import job\n\nNot read:\none page: no access`, 'exactly the rows waiting for this run');
 const waiting = () => { const [, columns, ...rows] = fs.readFileSync(ledgerFile, 'utf8').trim().split('\n').map((l) => l.split('\t')); return rows.filter((l) => l[columns.indexOf('pending')]).map((l) => l[columns.indexOf('id')]); };
 same(waiting(), ['OTHER', 'LONGER', 'LONGER-AT-THE-START', 'SHORTER'], 'the ack cleared the rows that were sent and no other');
 // the run's list of reasons and its list of what was not read are both gone: the finding is still sent, and says that neither is known
@@ -557,13 +563,13 @@ if (!sentText().includes('Findings: 1 (1 reason not known; 1 DROPPED)') || !sent
   setStanding(woke);
   setSettle('none');
   const finding = (id, more = {}) => ({ source: 'a-thread', ref: 'L1', time: 'no time', type: 'ask', kind: 'explicit', words: `words ${id}`, target: `target ${id}`, check: 'read it', id, first_seen: '2030-01-02', resends: '0', pending: '', verdict: 'DROPPED', evidence: 'an earlier probe', ...more });
-  const before = [finding('CHANGED', { verdict: 'PARTIAL' }), finding('OLD', { first_seen: '2029-12-31' }), finding('UNCONFIRMED', { pending: '1' }), finding('SENT-YESTERDAY'), finding('DONE-NOW')];
+  const before = [finding('CHANGED', { state: 'tracked', verdict: 'GATED' }), finding('OLD', { first_seen: '2029-12-31', last_sent: '2030-01-01' }), finding('UNCONFIRMED', { pending: '1', last_sent: '2030-01-02' }), finding('SENT-TODAY', { last_sent: '2030-01-03' }), finding('DONE-NOW', { last_sent: '2030-01-02' })];
   setReport(before, { damage: [['run_id=RUNID', 'run_id=1'], ['window_end=2030-01-02', 'window_end=2030-01-01']] });
   const table = (file, columns, rows) => fs.writeFileSync(file, [columns, ...rows.map((x) => columns.map((k) => x[k]))].map((cells) => cells.join('\t') + '\n').join(''));
   script.reply = () => {
     const out = path.join(path.dirname(ledgerFile), 'runs', String(runIdOfRun()));
-    fs.writeFileSync(path.join(out, 'standing-window.json'), JSON.stringify({ start: '2030-01-01T00:00:00.000Z', end: '2030-01-02T00:00:00.000Z', run_id: String(runIdOfRun()) }));
-    const register = [...before, finding('O1')];
+    fs.writeFileSync(path.join(out, 'standing-window.json'), JSON.stringify({ start: '2030-01-01T00:00:00.000Z', end: '2030-01-02T00:00:00.000Z', run_id: String(runIdOfRun()), now: '2030-01-03T00:00:00Z' }));
+    const register = [...before.filter((x) => x.id !== 'SENT-TODAY'), finding('O1')];   // told today: not judged again before tomorrow
     table(path.join(out, 'OBLIGATIONS.tsv'), ['id', 'source', 'ref', 'time', 'type', 'kind', 'words', 'target', 'check'], register);
     table(path.join(out, 'VERDICTS.tsv'), ['id', 'verdict', 'probe', 'probed_at', 'evidence'], register.map(({ id }) => ({ id, verdict: id === 'DONE-NOW' ? 'DONE' : 'DROPPED', probe: 'a live read', probed_at: '2030-01-03T00:00:00Z', evidence: `found ${id}` })));
     execFileSync('python3', ['-I', '-B', path.join(realStanding, 'standing.py'), 'settle', '--out', out, '--now', '2030-01-03T00:00:00Z'], { stdio: 'pipe' });
@@ -571,9 +577,9 @@ if (!sentText().includes('Findings: 1 (1 reason not known; 1 DROPPED)') || !sent
   };
   r = await runAsync(NAME, {});
   same([r.result.outcome, sends().length, ackCalls().length], ['flagged', 1, 1], 'a run settled by the real script');
-  const said = (id, words, since, from = id) => `\n\n${id} ${words}, DROPPED since ${since}: target ${from}\nasked: words ${from}\nfound: found ${from}`;
-  same(sentText(), `${many(4)}Findings: 4 (1 changed, 1 re-sent, 1 redelivered, 1 new; 4 DROPPED). Not read: 0. Every open finding: ${ledgerFile}`
-    + said('CHANGED', 'changed', '2030-01-03') + said('OLD', 're-sent', '2029-12-31') + said('UNCONFIRMED', 'redelivered', '2030-01-02') + said('F20300103-1', 'new', '2030-01-03', 'O1'), 'what the real settle marked, each with its reason');
+  const said = (id, words, since, from = id) => `\n\n${id} ${words}, DROPPED, found ${since}: target ${from}\nasked: words ${from}\nfound: found ${from}`;
+  same(sentText(), `${many(4)}Findings: 4 (1 changed, 1 standing, 1 redelivered, 1 new; 4 DROPPED). Not read: 0. Every open finding: ${ledgerFile}`
+    + said('CHANGED', 'changed', '2030-01-02') + said('UNCONFIRMED', 'redelivered', '2030-01-02') + said('F20300103-1', 'new', '2030-01-03', 'O1') + '\n\nStill open, told before:\nOLD since 2029-12-31, DROPPED: target OLD', 'what the real settle marked, each with its reason');
   same(waiting(), [], 'the real ack cleared what the real settle marked');  // -3: the reports above gave -1 and -2 on the same day
   script.reply = () => 'SETTLED';
 }
@@ -653,7 +659,7 @@ for (const settledMeanwhile of [true, false]) {
   const recorded = { 'run-steward': JSON.parse(JSON.stringify(script.agentOutcomes['run-steward'])) };
   const until = journal['settle-deadline'].until;
   const runId = runIdOfRun();
-  for (const k of Object.keys(journal)) if (!['check-approval', 'run-precheck', 'load-steward-thread', 'set-thread-model', 'save-steward-thread', 'settle-deadline'].includes(k)) delete journal[k];
+  for (const k of Object.keys(journal)) if (!['check-approval', 'check-earlier-run', 'run-precheck', 'load-steward-thread', 'set-thread-model', 'save-steward-thread', 'settle-deadline'].includes(k)) delete journal[k];
   clearAll();
   setSettle('none');
   const settleNow = () => {
@@ -1258,13 +1264,14 @@ class SeatModelsFile(unittest.TestCase):
         for seat in SEAT_NAMES:
             self.assert_selection(seat, self.models[seat])
 
-    def test_reviewers_default_to_opus_medium_and_gemini_neon_medium(self):
+    def test_reviewers_default_to_opus_medium_gemini_neon_medium_and_astra_high(self):
         reviewers = self.models["reviewers"]
-        self.assertEqual([r["name"] for r in reviewers], ["opus", "neon"])
+        self.assertEqual([r["name"] for r in reviewers], ["opus", "neon", "astra"])
         for r in reviewers:
             self.assert_selection(f"reviewers.{r['name']}", r)
         self.assertEqual((reviewers[0]["model"], reviewers[0]["options"]), ("claude-opus-5-6", [{"id": "effort", "value": "medium"}]))
         self.assertEqual((reviewers[1]["model"], reviewers[1]["options"]), ("gemini-4-neon", [{"id": "thought_level", "value": "medium"}]))
+        self.assertEqual((reviewers[2]["model"], reviewers[2]["options"]), ("gpt-6.3-astra", [{"id": "reasoningEffort", "value": "high"}]))
 
     def test_seats_follow_the_seat_table(self):
         m = self.models
@@ -1304,6 +1311,70 @@ console.log(JSON.stringify({ summary: run.result.summary }));
 """
 
 
+# The hourly job: a run that starts while an earlier one is going does nothing, each run takes the model with more of its week left for each hour, and its cost is logged.
+HOURLY = r"""
+runScenario(async () => {
+process.env.STEWARD_HOSTNAME = 'omarchy';
+const NAME = 'steward-obligations';
+const { earlierRun, roomiest } = loadTs(path.join(wfDir, 'stewards.ts'), globals);
+const outcomes = () => logRows().filter((r) => r.workflow === NAME).map((r) => r.outcome);
+const woke = { wake: true, out: '/tmp/OUT-SENTINEL', text: 'OUT: /tmp/OUT-SENTINEL', counts: {} };
+script.reply = () => 'SETTLED';
+setSettle('ok');
+const going = (runId, startedAt, more = {}) => ({ runId, workflow: NAME, status: 'waiting', startedAt, endedAt: null, ...more });
+const limits = (claudeWeek, neonWeek, neonShort = 100) => { const at = (hours) => new Date(Date.now() + hours * 3_600_000).toISOString(); return { accounts: [
+  { driver: 'claudeAgent', limits: { windows: [{ kind: 'weekly', label: 'Fable', remainingPercent: 100, resetsAt: at(1) }, { kind: 'weekly', label: 'Weekly', remainingPercent: claudeWeek, resetsAt: at(20) }] } },
+  { driver: 'antigravity', limits: { windows: [{ kind: 'session', label: 'Session', remainingPercent: neonShort, resetsAt: at(1) }, { kind: 'weekly', label: 'Weekly', remainingPercent: neonWeek, resetsAt: at(40) }] } }] }; };
+
+// an earlier run is going: no check, no model, no message, and a row that says why
+setStanding(woke);
+setT3Answers({ list: [going('older', '2020-01-01T00:00:00.000Z')], limits: limits(50, 50) });
+let r = await runAsync(NAME, {});
+same([r.result.outcome, r.calls.length, standingCalls().length, sends().length], ['skipped-concurrent', 0, 0, 0], 'an earlier run is going');
+if (!outcomes().includes('skipped-concurrent')) fail(`the skip is logged: ${outcomes()}`);
+// T3's list cannot be read: the run stops and says so, because two runs at once would judge the same messages
+setT3Answers({ limits: limits(50, 50) });
+r = await runAsync(NAME, {});
+same([r.result.outcome, r.calls.length], ['precheck-failed', 0], 'no list of runs');
+const me = going('b', '2030-01-01T00:00:00.000Z');
+for (const [other, want, what] of [
+  [going('a', me.startedAt), 'a', 'two that start together: the first id goes on'],
+  [going('c', me.startedAt), undefined, 'and only that one'],
+  [going('a', '2030-01-01T01:00:00.000Z'), undefined, 'a later one'],
+  [going('a', '2029-12-31T00:00:00.000Z', { endedAt: '2029-12-31T01:00:00.000Z' }), undefined, 'one that has ended'],
+  [going('a', '2029-12-31T00:00:00.000Z', { status: 'paused' }), undefined, 'one that waits for a person'],
+  [going('a', '2029-12-31T00:00:00.000Z', { workflow: 'another' }), undefined, 'another job'],
+]) same(earlierRun([me, other], NAME, 'b'), want, what);
+
+// the model with more room runs it, on high; without a reading it is the lead's
+const lead = modelOf(seatModels.lead).model;
+const neon = seatModels.reviewers.find((x) => x.name === 'neon');
+for (const [answer, model, effort] of [
+  [limits(50, 50), lead, 'effort'], [limits(10, 90), neon.model, 'thought_level'],
+  [limits(10, 90, 5), lead, 'effort'],   // Neon's few-hours window is nearly used up
+  [{ accounts: [] }, lead, 'effort'], [undefined, lead, 'effort'],
+]) {
+  setStanding(woke);
+  setT3Answers({ list: [], limits: answer });
+  r = await runAsync(NAME, {});
+  same([r.result.outcome, r.calls[0].opts.model.model, r.calls[0].opts.model.options.find((o) => o.id === effort)?.value], ['healthy', model, 'high'], `room ${JSON.stringify(answer)}`);
+  if (!logRows().filter((x) => x.outcome === 'model-chosen').at(-1).detail.startsWith(`${model}. `)) fail('the choice is logged with its reason');
+}
+same(roomiest([neon], 'not json', 0).seat.model, neon.model, 'an answer that is no JSON');
+
+// what the run cost stands in its log, and a cost nobody can tell stops nothing
+const cost = () => logRows().filter((x) => x.outcome === 'run-cost').at(-1).detail;
+if (!cost().startsWith('not known: ')) fail(`no role-cost here: ${cost()}`);
+const bin = path.join(process.env.HOME, '.local/bin');
+fs.mkdirSync(bin, { recursive: true });
+fs.writeFileSync(path.join(bin, 'role-cost'), '#!/bin/sh\necho "$@"\n', { mode: 0o755 });
+r = await runAsync(NAME, {});
+if (!/^--thread \S+ --after \d{4}-\d\d-\d\dT\S+Z$/.test(cost())) fail(`the cost of the run's own thread since its start: ${cost()}`);
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+
 # The lead row is low here, as the owner may set it: the two jobs that run as a lead start on high all the same, on a new thread and on a continued one. A read-only job keeps its row.
 LEAD_JOBS_ON_HIGH = r"""
 runScenario(async () => {
@@ -1326,6 +1397,11 @@ for (const name of ['steward-obligations', 'steward-retro-intent-replay']) {
   const fresh = (await runHome(name)).calls[0];
   same([fresh.opts.thread, fresh.opts.model], [undefined, opusHigh], `${name}: a new thread starts on high`);
   same(firstLine(fresh), 'Seat: Lead — Opus 5.6 high (via Claude Code)', `${name}: the brief says high too`);
+  if (name === 'steward-obligations') {   // a new thread for every run
+    const again = (await runHome(name)).calls[0];
+    same([again.opts.thread, again.opts.model], [undefined, opusHigh], `${name}: no thread is continued`);
+    continue;
+  }
   const next = (await runHome(name)).calls[0];
   if (!next.opts.thread?.threadId) fail(`${name}: the second run must continue the thread`);
   same(configured(), asArgs(opusHigh), `${name}: a continued thread is set to high before its turn`);
@@ -1346,6 +1422,9 @@ console.log(JSON.stringify({ ok: true }));
 class T3WorkflowsTests(unittest.TestCase):
     def test_the_two_jobs_that_run_as_a_lead_start_on_high_whatever_the_lead_row_says(self):
         run_harness("lead-jobs-on-high", LEAD_JOBS_ON_HIGH)
+
+    def test_the_hourly_job_runs_alone_on_the_model_with_more_room_and_logs_its_cost(self):
+        run_harness("steward-hourly", HOURLY)
 
     def test_a_read_only_job_runs_only_in_an_app_with_the_check(self):
         """It dispatches on Antigravity and refuses Pi and Codex, where hooks/caller_limits.py does not run."""
@@ -1471,7 +1550,7 @@ class T3WorkflowsTests(unittest.TestCase):
             self.assertIn("    hosts: [agent-host]\n", entry, name)
         for name in OMARCHY_STEWARDS:   # pinned to omarchy: the T3 database, the session records and the logs are there
             self.assertIn("    hosts: [omarchy]\n", blocks[name], name)
-        self.assertTrue(blocks["steward-obligations"].startswith('    kind: t3-workflow\n    schedule: "every 8 hours (daily 04:00, 12:00, 20:00 America/Los_Angeles)"\n    enabled: true\n    hosts: [omarchy]\n    approved_by: michael\n    approved_at: "2026-12-24"\n'))
+        self.assertTrue(blocks["steward-obligations"].startswith('    kind: t3-workflow\n    schedule: "every 60 minutes"\n    enabled: true\n    hosts: [omarchy]\n    approved_by: michael\n    approved_at: "2026-12-24"\n'))
         self.assertIn("    hosts: [omarchy, agent-host]\n", re.search(r"^  watchdog-hourly:\n((?:    .*\n)+)", text, re.M).group(1))
         entry = re.search(r"^  steward-token-efficiency:\n((?:    .*\n)+)", text, re.M).group(1)
         self.assertIn('    schedule: "daily 08:00"\n    enabled: false\n    hosts: [agent-host]\n    approved_by: michael\n    approved_at: "2026-12-03"\n', entry)
