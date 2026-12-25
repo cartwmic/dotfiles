@@ -65,6 +65,10 @@ class SeatRules(unittest.TestCase):
         # In the playbook, not in the main-inbox skill: Main asks questions in chats that never load the skill.
         self.need("main", ("Every question you ask Michael needs a card", "ask the Coordinator for a card in the same turn"))
 
+    def test_main_names_no_cause_or_saving_as_a_fact_before_it_is_compared(self):
+        # Word for word: this exact text was tried on Main with and without the rule.
+        self.need("main", ('- A cause or a saving is a claim that needs a test. Before you state one, or order work because of it, compare the same amount of work with and without the supposed cause. Not compared: say "not tested" in the same sentence, name what else could explain the numbers, and order only the test. Once it is compared, say the result plainly.\n',))
+
     def test_main_answers_a_card_with_a_yes_from_before_it_opened(self):
         text = (SEATS.parent / "canonical/skills/main-inbox/SKILL.md").read_text(encoding="utf-8")
         self.assertIn("a yes I typed here to that same question counts, also when I typed it before the card opened", text)
