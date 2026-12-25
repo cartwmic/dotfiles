@@ -34,7 +34,7 @@ LOGIN, TICKET = "login-that-must-stay-secret", "ticket-that-must-stay-secret"
 HERE = os.uname().nodename.split(".")[0]
 ROW = '  t3-nightly:\n    enabled: true\n    hosts: [%s]\n    approved_by: x\n    approved_at: "2026-12-24"\n  other:\n    enabled: true\n' % HERE
 OFF = ".config/agent-harness/t3-nightly.off"
-ALL = ["agent-host", "homelab-steward", "spotify-steward", "omarchy", "budget-steward"]   # the machines that are on as delivered
+ALL = ["agent-host", "homelab-steward", "spotify-steward", "budget-steward", "omarchy"]   # the machines that are on as delivered
 
 
 class Case(unittest.TestCase):
@@ -189,8 +189,8 @@ class Nights(Case):
 
     def test_a_machine_with_the_newest_build_gets_only_its_programs(self):
         lines = self.night(versions={"agent-host": NEW, "homelab-steward": "0.1.19-nightly.20261225.6800"})
-        self.assertEqual([name for name, _ in self.asked], ["spotify-steward", "omarchy", "budget-steward"])
-        self.assertEqual([len(line.get("programs", [])) for line in lines], [1, 1, 1, 1, 0])   # the last one's programs are part of its image
+        self.assertEqual([name for name, _ in self.asked], ["spotify-steward", "budget-steward", "omarchy"])
+        self.assertEqual([len(line.get("programs", [])) for line in lines], [1, 1, 1, 0, 1])   # the budget steward's programs are part of its image
 
     def test_a_program_that_fails_is_told_and_does_not_stop_the_order(self):
         lines = self.night(programs=[{"program": "claudeAgent", "result": "left", "why": "Active turns"}, {"program": "pi", "result": "failed", "why": "exit 1"}])
