@@ -83,8 +83,10 @@ async function prompts(list: List, dir: string, version: string): Promise<string
     await output("tar", ["-xf", tar, "-C", tree]);
     return Promise.all(list.cases.map(async item => {
       // It is code of a change that nobody merged yet: it can read the export and nothing else, and it can write nothing, start nothing and reach no network.
-      // It gets the situation alone, so no prompt can hold the right answer, the source or the name, and not the environment, where a sign-in can stand. HOME stays: node starts through mise here, which needs it.
-      const prompt = await output("node", ["--permission", "--allow-fs-read=" + fs.realpathSync(tree), path.join(fs.realpathSync(tree), list.render!)], { cwd: tree, input: JSON.stringify(item.given), env: { PATH: process.env.PATH, HOME: process.env.HOME } });
+      // It gets the situation alone, so no prompt can hold the right answer, the source or the name, and not the environment, where a sign-in can stand.
+      // Call this Node binary directly when running under Node so a mise shim cannot fail; keep HOME for the fallback when another host calls "node".
+      const nodeBin = /^node(\.exe)?$/i.test(path.basename(process.execPath)) ? process.execPath : "node";
+      const prompt = await output(nodeBin, ["--permission", "--allow-fs-read=" + fs.realpathSync(tree), path.join(fs.realpathSync(tree), list.render!)], { cwd: tree, input: JSON.stringify(item.given), env: { PATH: process.env.PATH, HOME: process.env.HOME } });
       if (!prompt.trim()) throw Error(list.render + " printed nothing for " + item.id);
       return prompt;
     }));

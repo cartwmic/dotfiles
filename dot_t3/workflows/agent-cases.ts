@@ -83,7 +83,7 @@ workflow("agent-cases", {
     return byClaude(job) ? claude(job, name, place) : throughT3(job, name, place);
   })), { concurrency: 6 });
 
-  const outcome = planned.reason ? "failed" : "done";
+  const outcome = planned.reason || (problems.length && !entries.length) ? "failed" : problems.length ? "incomplete" : "done";
   const ended = yield* attempt("finish", "finish", async () => {
     const summary = report(entries, caseRows(), run.id, problems);
     log("result", outcome, Date.now(), { problems });

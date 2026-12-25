@@ -115,9 +115,12 @@ export function planLines(entries: Entry[], jobs: { key: string; runs: number; l
 
 export function report(entries: Entry[], rows: Row[], run: string, problems: string[]): string {
   const mine = rows.filter(row => row.run === run), priced = mine.filter(row => typeof row.cost_usd === "number");
-  const controls = entries.filter(entry => entry.control && entry.old && worse(tally(rows, entry.old), tally(rows, entry.now)));
+  const regressed = entries.filter(entry => !entry.control && entry.old && entry.old !== entry.now && worse(tally(rows, entry.old), tally(rows, entry.now)));
+  const controls = entries.filter(entry => entry.control && entry.old && entry.old !== entry.now && worse(tally(rows, entry.old), tally(rows, entry.now)));
   return [
     ...entries.map(entry => line(entry, rows)),
+    ...regressed.map(entry => "Warning: " + entry.agent + ", " + entry.id + ", " + entry.label + " misses a known fault more often than before (" +
+      shown(tally(rows, entry.old)) + (entry.oldLabel === entry.label ? "" : " on " + entry.oldLabel) + " before, " + shown(tally(rows, entry.now)) + " now)."),
     ...controls.map(({ agent, id, label }) => "Worse: " + agent + ", " + id + ", " + label + " is a control case. The agent now does something where nothing was needed."),
     ...problems.map(problem => "Not tried: " + problem),
     mine.length + " runs, $" + priced.reduce((sum, row) => sum + row.cost_usd!, 0).toFixed(2) + ", " + (mine.length - priced.length) + " without a known price.",

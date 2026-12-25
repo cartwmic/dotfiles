@@ -2688,6 +2688,14 @@ data[7]=pin(commit('told-2',base,{'README.md':'Do not wait.\n'})); fs.writeFileS
 const failed=await review();
 assert.equal(failed.outcome,'reviewed',failed.summary); same(noted(failed),['refused']); assert.equal(started().length,3);
 assert(!failed.summary.includes('agent-cases'));
+// When planning problems prevent any start, the review tells the lead and still blocks nothing.
+fs.rmSync(file('no-cases'));
+fs.writeFileSync(path.join(lists,'agent-cases/lead.json'),JSON.stringify({agent:'lead',repo,instructions:null,render:'broken.cjs',model:'lead',tools:'none',cases:[{...item,id:'a',control:true}]}));
+for(const args of [['add','.'],['commit','-qm','broken list']]) execFileSync('git',['-C',lists,...args]);
+data[7]=pin(commit('broken-render',base,{'broken.cjs':'process.exit(5)\n'}));
+const broken=await review(7,{T3CODE_THREAD_ID:'lead-thread'});
+assert.equal(broken.outcome,'reviewed',broken.summary); same(noted(broken),['refused']);
+assert.match(broken.summary,/Agent cases were not tried: lead:.*broken\.cjs failed/);
 """)
 
     def test_a_reviewer_that_skips_a_line_has_not_finished(self):

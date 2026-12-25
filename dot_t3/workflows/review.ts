@@ -320,14 +320,15 @@ workflow("review", {
     return both.reason ?? both.value;
   });
   // When this change alters what an agent is told, its cases run on the old and the new text (docs/agent-cases.md). The review does not wait for
-  // their result, and a start that fails is only logged. The key makes a repeated round of the same head start them once.
+  // their result, and nothing blocks it. When planning problems prevent any start, the review tells the lead; other start failures are only logged.
   const cases = Effect.gen(function* () {
-    yield* attempt("agent-cases", "agent-cases", async () => {
+    const ran = yield* attempt("agent-cases", "agent-cases", async () => {
       const { plan, run: started } = await startCases({ repo: p.repo, base: item.fork, head: item.head, checkout: p.projectPath, pr: p.pr, project: p.project, why: "review",
         key: ["agent-cases", p.repo.replace("/", "-"), p.pr, item.head].join("-"), ...(p.notifyThreadId && { notifyThreadId: p.notifyThreadId }) });
+      if (!started && plan.problems.length) throw Error("Agent cases were not tried: " + plan.problems.join("; "));
       log("agent-cases", started ? "started" : "nothing", start, { started, problems: plan.problems });
     });
-    return "";
+    return ran.reason?.startsWith("Agent cases were not tried:") ? ran.reason : "";
   });
   const left: string[] = yield* Effect.all([...jobs.map(job => Effect.gen(function* () {
     const why: string = yield* readOne(job);
