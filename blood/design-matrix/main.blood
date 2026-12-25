@@ -94,6 +94,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
 
     let i = 0u64
     let end_of_opts = false
+    let opt_after_file = false
     while i < args.len() {
         let a = args[i]
         if end_of_opts {
@@ -105,6 +106,11 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
             file_path = a.clone()
             i = i + 1u64
         } else if a == "--" {
+            if opt_after_file {
+                std.sys.Stdio.eprintln("design-matrix: error: unrecognized arguments: --")
+                write_run_log(timer, 2, .None, .None, .None, 0u64, 0u64, 0u64)
+                return 2
+            }
             end_of_opts = true
             i = i + 1u64
         } else if a == "-h" || a == "--help" {
@@ -117,15 +123,20 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
             write_run_log(timer, 0, .None, .None, .None, 0u64, 0u64, 0u64)
             return 0
         } else if a == "--target" {
+            if !file_path.is_empty() { opt_after_file = true }
             target_flag = true
             i = i + 1u64
         } else if a == "--json" {
+            if !file_path.is_empty() { opt_after_file = true }
             json_flag = true
             i = i + 1u64
         } else {
             let matched = true
             match take_opt(args.view_of(), mut i, "--as-found") {
-                .Val(v) => as_found_path = if v.is_empty() { .None } else { .Some(v) }
+                .Val(v) => {
+                    if !file_path.is_empty() { opt_after_file = true }
+                    as_found_path = if v.is_empty() { .None } else { .Some(v) }
+                }
                 .Missing => {
                     std.sys.Stdio.eprintln("design-matrix: error: argument --as-found: expected one argument")
                     write_run_log(timer, 2, .None, .None, .None, 0u64, 0u64, 0u64)
@@ -133,7 +144,10 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
                 }
                 .NoMatch => {
                     match take_opt(args.view_of(), mut i, "--label") {
-                        .Val(v) => label = v
+                        .Val(v) => {
+                            if !file_path.is_empty() { opt_after_file = true }
+                            label = v
+                        }
                         .Missing => {
                             std.sys.Stdio.eprintln("design-matrix: error: argument --label: expected one argument")
                             write_run_log(timer, 2, .None, .None, .None, 0u64, 0u64, 0u64)
@@ -141,7 +155,10 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
                         }
                         .NoMatch => {
                             match take_opt(args.view_of(), mut i, "--out") {
-                                .Val(v) => out_path = if v.is_empty() { .None } else { .Some(v) }
+                                .Val(v) => {
+                                    if !file_path.is_empty() { opt_after_file = true }
+                                    out_path = if v.is_empty() { .None } else { .Some(v) }
+                                }
                                 .Missing => {
                                     std.sys.Stdio.eprintln("design-matrix: error: argument --out: expected one argument")
                                     write_run_log(timer, 2, .None, .None, .None, 0u64, 0u64, 0u64)

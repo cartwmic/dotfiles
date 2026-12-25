@@ -234,6 +234,19 @@ class DesignMatrixPythonParity(unittest.TestCase):
             py_dash, bl_dash = self._run_both("--", str(dash_md))
             self.assertEqual(bl_dash.returncode, py_dash.returncode, bl_dash.stderr)
             self.assertEqual(bl_dash.stdout, py_dash.stdout)
+            # Trailing `--` after file + option must exit 2 without overwriting `--out` (matches Python argparse).
+            keep_out = d / "keep.md"
+            keep_out.write_text("KEEP-ME\n", encoding="utf-8")
+            py_trail, bl_trail = self._run_both(str(dash_md), "--out", str(keep_out), "--")
+            self.assertEqual(py_trail.returncode, 2)
+            self.assertEqual(bl_trail.returncode, 2)
+            self.assertEqual(keep_out.read_text(encoding="utf-8"), "KEEP-ME\n")
+            py_ok_trail, bl_ok_trail = self._run_both(str(dash_md), "--")
+            self.assertEqual(bl_ok_trail.returncode, py_ok_trail.returncode, bl_ok_trail.stderr)
+            self.assertEqual(bl_ok_trail.stdout, py_ok_trail.stdout)
+            py_dbl, bl_dbl = self._run_both("--", str(dash_md), "--")
+            self.assertEqual(py_dbl.returncode, 2)
+            self.assertEqual(bl_dbl.returncode, 2)
             old_cwd = os.getcwd()
             try:
                 os.chdir(d)
