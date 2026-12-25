@@ -152,7 +152,8 @@ class BoardTest(unittest.TestCase):
         self.assertEqual(self.work(given, case, before=(21, 22, 23), this=(1,)), ("“mine” (WORK-9) was given out on 26 Oct: 3 times in the week before, once this week. It can be finished.", [3, 1]))
         for more in ({"before": (21,), "this": (1,)}, {"this": (1,)}):
             self.assertEqual(self.work(given, case, **more)[1], None, more)
-        self.assertEqual(self.work(given, case)[1], [0, 0], "a rare one that did not happen again")
+        self.assertEqual(self.work(given, case)[1], None, "a rare one that was quiet in both weeks: nothing shows that it is repaired")
+        self.assertEqual(self.work(given, case, before=(21,))[1], [1, 0])
         self.assertIn("no “Has a case:” line since then", self.work(given, before=(21, 22))[0])
         self.assertIn("no “Given to:” line", self.work(case)[0])
         self.assertEqual(self.work(given, (3, "Has a case: x"), before=(21, 22, 23), this=(1,))[1], None, "live for three days only")
@@ -177,7 +178,7 @@ class BoardTest(unittest.TestCase):
         self.assertEqual(fell()[0], {})
         self.assertIn("not measured in the week before, once this week. It cannot be finished yet", fell()[1])
         self.assertEqual(fell((12, "Given to: a"), (11, "Has a case: x"))[0], {"WORK-9": [2, 1]})
-        self.assertEqual(fell(this=())[0], {"WORK-9": [None, 0]}, "it did not happen at all")
+        self.assertEqual(fell(this=())[0], {}, "it did not happen this week, and the week before was not measured")
         self.assertEqual(fell((12, "Given to: a\nHas a case: x"))[0], {"WORK-9": [2, 1]}, "both lines in one comment")
         self.assertIn("could not be read", board([({"key": "WORK-9", "title": "a", "group": "started"}, None)])["todo"][0])
 

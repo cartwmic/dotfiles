@@ -371,6 +371,18 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual((r.returncode, self.state["patches"]), (0, [("item-1", {"state": "s-done"})]), r.stderr)
         self.assertTrue(self.state["comments"]["item-1"][-1]["comment_html"].endswith("<br>Happened 2 times in the week it was finished.</p>"))
 
+    def test_a_counted_failure_that_was_not_measured_closes_only_by_the_owners_word(self):
+        self.assertEqual(self.run_script("comment", "WORK-1", "--text", "Counted by: seen").returncode, 0)
+        for state in (("Done", *HAS), ("Cancelled",)):
+            r = self.run_script("transition", "WORK-1", "--state", *state)
+            self.assertEqual((r.returncode, "--signed-off" in r.stderr, self.state["patches"]), (1, True, []), state)
+        self.assertEqual(self.run_script("transition", "WORK-1", "--state", "Done", *HAS, "--signed-off", " ").returncode, 2)
+        self.assertEqual(self.run_script("transition", "WORK-1", "--state", "In Progress", "--signed-off", "yes, close it").returncode, 2)
+        self.assertEqual(self.run_script("transition", "WORK-1", "--state", "Cancelled", "--signed-off", "\"yes, close it\", message 7").returncode, 0)
+        self.assertIn("Closed by the owner: \"yes, close it\", message 7", self.state["comments"]["item-1"][-1]["comment_html"])
+        self.assertEqual(self.run_script("transition", "WORK-2", "--state", "Cancelled").returncode, 0, "an ordinary item")
+        self.assertFalse(self.state["comments"].get("item-2"))
+
     def records(self, closed=(), **requests):
         """What `change intent`, the owner's card, `land` and `change closeout` leave: each request with its item and the answer on its card ("" when it is still open, None without a card), and
         for a request that was sent to be merged how that went."""
