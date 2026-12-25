@@ -40,7 +40,7 @@ that is unreadable or from another T3 version, the output is what it is without 
 Multi-day or long Antigravity and T3 Codex sessions are split into one markdown file per UTC day, and long days into ~4 KB turn chunks
 (<day>/<session-id>-p01.md, ...) so long threads stay searchable by keyword rank.
 When ~/.config/qmd/index.yml is missing, unreadable or omits cursor-sessions or antigravity-sessions (as on the work profile),
-those kinds and T3 Codex matching/splitting are skipped unless their --*-root flag is passed explicitly (fail closed).
+those kinds are skipped unless their --*-root flag is passed explicitly, and T3 Codex matching/splitting stays off (fail closed).
 """
 import argparse
 import fcntl
@@ -1068,8 +1068,9 @@ def main(argv=None):
         roots["antigravity-sessions"] = ag_roots
     roots["recaps"] = a.recaps_root
     try:
-        # Fail closed on work/unconfigured profiles: T3 Codex metadata + chunking runs only when personal collections are enabled.
-        codex_t3 = include_cursor or include_ag
+        # Fail closed on work/unconfigured profiles: T3 Codex metadata + chunking runs only when index.yml declares
+        # personal collections, independent of --cursor-root / --antigravity-root flags.
+        codex_t3 = configured is not None and ("cursor-sessions" in configured or "antigravity-sessions" in configured)
         for kind, root in roots.items():
             driver = T3_DRIVERS.get(kind)
             if kind == "codex-sessions" and not codex_t3:

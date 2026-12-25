@@ -74,6 +74,7 @@ class Fx:
         self.antigravity = self.root / "antigravity"
         self.out = self.root / "corpus"
         self.t3db = self.root / "no-t3.sqlite"          # the T3 db the exporter reads; missing unless a test sets one
+        self.qmd_cfg = self.root / "no-qmd-cfg"         # missing index.yml by default unless a test sets one
         for d in (self.sessions, self.recaps, self.claude, self.codex, self.cursor, self.antigravity):
             d.mkdir()
 
@@ -117,7 +118,7 @@ class Fx:
         if "--antigravity-root" not in args:
             argv += ["--antigravity-root", str(self.antigravity)]
         argv += list(args)
-        env = dict(os.environ, QMD_EXPORT_T3_DB=str(self.t3db), QMD_CONFIG_DIR=str(self.root / "no-qmd-cfg"))
+        env = dict(os.environ, QMD_EXPORT_T3_DB=str(self.t3db), QMD_CONFIG_DIR=str(self.qmd_cfg))
         if real:
             p = subprocess.run([sys.executable, str(SCRIPT), *argv], capture_output=True, text=True, timeout=120, env=env)
         else:
@@ -1046,6 +1047,10 @@ class T3Test(Base):
 
     def test_a_codex_thread_carries_t3_context_in_codex_sessions_and_is_not_exported_twice(self):
         f = self.f
+        cfg = f.root / "personal-qmd"
+        cfg.mkdir()
+        (cfg / "index.yml").write_text("collections:\n  cursor-sessions:\n    path: /tmp/c\n  antigravity-sessions:\n    path: /tmp/a\n")
+        f.qmd_cfg = cfg
         f.cx([cx_meta("cx1"), cx_msg("user", "plan the work", ts="2026-10-20T10:00:00.050Z")])
         self.use([{"id": "C1", "title": "Codex thread", "codex": "cx1", "messages": [(ts_at(0), "plan the work", "user")]}])
         f.run()
@@ -1085,7 +1090,11 @@ class T3Test(Base):
         self.assertNotIn("t3_", plain)
         self.assertNotIn("ownerturn", plain)
 
-        # 2. With a T3 db: re-renders automatically into UTC day + ~4 KB chunks, prunes old single file, marks owner/agent.
+        # 2. With a T3 db and personal index.yml: re-renders automatically into UTC day + ~4 KB chunks, prunes old single file, marks owner/agent.
+        cfg = f.root / "personal-qmd"
+        cfg.mkdir()
+        (cfg / "index.yml").write_text("collections:\n  cursor-sessions:\n    path: /tmp/c\n  antigravity-sessions:\n    path: /tmp/a\n")
+        f.qmd_cfg = cfg
         self.use([{"id": "T-MAIN", "title": "Main", "codex": "cx-main", "messages": [
             ("2026-12-12T18:00:00.000Z", "codex dec 12 routine 0 " + ("chatter " * 300), "agent"),
             ("2026-12-12T18:02:00.000Z", "sandboxing in general is an antipattern we should avoid unless asked", "user"),
@@ -1138,7 +1147,9 @@ class T3Test(Base):
             t3_db(t3db, [{"id": "TW1", "title": "Work T3 Codex", "codex": "wcx1",
                           "messages": [("2026-12-12T10:00:00.000Z", "work turn 0 " + ("note " * 300), "user")]}])
             env = dict(os.environ, HOME=str(home), QMD_CONFIG_DIR=str(home / ".config/qmd"), QMD_EXPORT_T3_DB=str(t3db))
-            p = subprocess.run([sys.executable, str(SCRIPT)], env=env, capture_output=True, text=True)
+            # Even when --cursor-root / --antigravity-root are passed on a work index.yml, codex-sessions stays single-file and unmarked.
+            p = subprocess.run([sys.executable, str(SCRIPT), "--cursor-root", str(root / "c"), "--antigravity-root", str(root / "a")],
+                               env=env, capture_output=True, text=True)
             self.assertEqual(p.returncode, 0, p.stderr)
             out_dir = home / ".local/share/qmd-corpus/codex-sessions"
             produced = sorted(str(x.relative_to(out_dir)) for x in out_dir.rglob("*.md"))
