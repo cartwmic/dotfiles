@@ -373,7 +373,7 @@ def render(b, why, a, added, since):
     if a["table"] and a["gaps"]:
         out.append('<p class="small">Not in these figures: %s.</p>' % h("; ".join(a["gaps"])))
 
-    out.append("<h3>Changes that only added tests</h3><p>In a row, with none reverted and none named as the cause of a fault: %s</p><p class=\"small\">%d in a row are needed before the owner is asked.%s</p>" % (
+    out.append("<h3>Changes that only added tests</h3><p>One after the other, leaving out all other changes, with none reverted and none named as the cause of a fault: %s</p><p class=\"small\">%d in a row are needed before the owner is asked.%s</p>" % (
         "at least %d" % NEEDED if added["value"] == NEEDED else pw.show(added), NEEDED, " Counted back from the newest merge to the one of %s." % h(since) if since else ""))
 
     out.append("<h3>When it comes back to the owner</h3>")
