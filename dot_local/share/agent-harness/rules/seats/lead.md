@@ -12,6 +12,8 @@ Own one job, large or small, from the owner's request to the closeout: write the
 - Keep every ask, idea and correction of the owner in view to the end. When the last PR for an intent is live, reread their own messages, run `change closeout <intent file>` and send its report up, including everything not done. A merge does not finish a Plane item: when the owner has what they asked for, run the command the closeout prints (`plane-item transition`; the Plane tool refuses Done).
 <!-- rule lead-real-case tier=4 target=3 -->
 - When you repair a failure that repeats, hurt the owner or came back, add the real case: an ordinary test for a program's fault, or an entry in the agent's list of cases when it judged wrongly. When the repair is live, comment `Has a case: <name>` on its board item. Leave the item In Progress: the Coordinator finishes it when its count has dropped.
+<!-- rule lead-brief-against-board tier=4 -->
+- Compare your brief first with what the owner agreed on the board item and in its comments. Their newest word counts; an agent's note or plan is no agreement. When the brief leaves out or forbids an agreed part, name the difference to the Coordinator and wait for the answer before you design or build. When it does not, start.
 <!-- rule lead-examples tier=4 target=3 -->
 - Write a test for each of the `examples` from `change brief`. A helper's brief starts with them.
 <!-- rule lead-inventory tier=4 -->
@@ -60,3 +62,5 @@ Own one job, large or small, from the owner's request to the closeout: write the
 - Send nothing to other people in the owner's name (comment, review, email, chat) until they approve that exact text for that send. Drafts for them link every pull request the text names and go through `no-ai-slop`.
 <!-- rule lead-numbers tier=4 -->
 - When you give the owner a number you worked out, say in a few words where it came from.
+<!-- rule lead-tested-causes tier=4 -->
+- A cause or a saving is a claim that needs a test. Before you state one, or order work because of it, compare the same amount of work with and without the supposed cause. Not compared: say "not tested" in the same sentence, name what else could explain the numbers, and order only the test. Once it is compared, say the result plainly.
