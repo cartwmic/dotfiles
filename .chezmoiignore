@@ -467,15 +467,6 @@ Personal Linux is the only place the timer can run, so `true` anywhere else fail
 {{-   end }}
 {{- end }}
 
-{{- if ne (includeTemplate "mac_backup_config" .) "true" }}
-# NAS backup (docs/mac-backup.md): the scripts, the config templates, the four systemd user units and the load script. Opt-in: chezmoi data macBackup.enabled, default false, and
-# `true` only works on the personal profile on Linux outside container mode. Disabled (every other profile, container mode, and personal without the key): none of it is managed.
-.local/share/mac-backup
-.local/share/mac-backup/**
-.config/systemd/user/mac-backup*
-95_mac_backup_systemd.sh
-{{- end }}
-
 {{- if or (ne .profile "axon-work-computer") (ne .chezmoi.os "darwin") }}
 # The work coordinator's unit (Matrix; cartwmic/coordinator docs/work-instance.md): work macOS only. An inert copy: only the reconcile script puts a unit in ~/Library/LaunchAgents, and only for an opted-in instance.
 .local/share/instances/launchd/local.coordinatord.work.plist
