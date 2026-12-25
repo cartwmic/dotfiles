@@ -187,6 +187,16 @@ class PhoneNoticeTests(unittest.TestCase):
                         "--question", "Homelab: delete the old backups? Recommendation: Yes.", now_ms=t_later + 60_000)
         self.assertEqual(r3.returncode, 0)
         self.assertEqual(self.f.ntfy.requests[2]["body"], "Homelab: delete the old backups?")
+        r4 = self.f.run("check", "--json", "--urgent", "--key", "r6:decision",
+                        "--card-key", "rollback-20261225-1",
+                        "--question", "dotfiles: roll back now? Recommendation: Yes.", now_ms=t_later + 120_000)
+        self.assertEqual(r4.returncode, 0)
+        self.assertEqual(self.f.ntfy.requests[3]["body"], "dotfiles: roll back now?")
+        r5 = self.f.run("check", "--json", "--urgent", "--key", "r7:approve-plan",
+                        "--kind", "gate",
+                        "--question", "dotfiles: deploy the fix?", now_ms=t_later + 180_000)
+        self.assertEqual(r5.returncode, 0)
+        self.assertEqual(self.f.ntfy.requests[4]["body"], "dotfiles: deploy the fix?")
 
     # Example 3: An old question already notified is never repeated.
     def test_already_notified_old_question_is_never_repeated(self):
@@ -351,8 +361,16 @@ same(fs.existsSync(callsFile), false, 'non-urgent cards, agent gates, merge noti
 
 seenSteps = new Set();
 await runEffectSync(askOwner('decision', { title: 'k: Urgent?\n--- private reasons (not for notices) ---\nHidden', kind: 'decision', data: { urgent: true }, notify: false }, owner));
+seenSteps = new Set();
+await runEffectSync(askOwner('decision', { title: 'dotfiles: roll back now? Recommendation: Yes.', kind: 'decision', data: { urgent: true, key: 'rollback-20261225-1' }, notify: false }, owner));
+seenSteps = new Set();
+await runEffectSync(askOwner('approve-plan', { title: 'dotfiles: deploy now?', data: { urgent: true }, notify: false }, owner));
 const calls = fs.readFileSync(callsFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
-same(calls, [['check', '--json', '--urgent', '--key', 'r-test:decision', '--question', 'k: Urgent?']], 'urgent decision calls phone-notice directly');
+same(calls, [
+  ['check', '--json', '--urgent', '--key', 'r-test:decision', '--question', 'k: Urgent?'],
+  ['check', '--json', '--urgent', '--key', 'r-test:decision', '--question', 'dotfiles: roll back now? Recommendation: Yes.', '--card-key', 'rollback-20261225-1'],
+  ['check', '--json', '--urgent', '--key', 'r-test:approve-plan', '--question', 'dotfiles: deploy now?', '--kind', 'gate'],
+], 'urgent decision passes card key and urgent owner gate passes gate kind');
 console.log(JSON.stringify({ ok: true }));
 });
 """

@@ -250,12 +250,13 @@ class BloodBuildAndCheckTests(unittest.TestCase):
         self.home.mkdir()
         self.src = self.tmp / "repo with space"
         (self.src / "blood/my tool").mkdir(parents=True)
-        (self.src / "blood/my tool/package.blood").write_text('Package { name: "my_tool" entry: "my_tool.main" }\n', encoding="utf-8")
+        (self.src / "blood/my tool/package.blood").write_text('Package {\n    name: "my_tool"\n    entry: "my_tool.main"\n}\n', encoding="utf-8")
         self.fake_bin = self.tmp / "fake-bin"
         self.fake_blood = exe(
             self.fake_bin / "blood",
             """
 if [ "$1" = "--version" ]; then echo "blood 0.0.22 (test)"; exit 0; fi
+if [ "$1" = "pkg" ] && [ "$2" = "fetch" ]; then exit 0; fi
 if [ "$1" = "--db" ]; then db="$2"; shift 2; fi
 [ -n "${db:-}" ] || { echo "missing --db" >&2; exit 2; }
 case "$1" in
@@ -306,11 +307,19 @@ exit 2
         row = json.loads((self.tmp / "state/blood/install.jsonl").read_text(encoding="utf-8").splitlines()[-1])
         self.assertEqual(row["outcome"], "skipped-no-clang")
         self.assertEqual(row["removed"], ["my tool"])
+        self.assertIn("Python fallback commands stay in place", r2.stderr)
 
-        # Hand-placed binary whose checksum differs is never deleted.
+        # Hand-placed binary whose checksum differs is never deleted; inline Package { name: ..., entry: ... } is detected.
         (self.src / "blood/my tool").mkdir(parents=True)
-        (self.src / "blood/my tool/package.blood").write_text('Package { name: "my_tool" }\n', encoding="utf-8")
+        (self.src / "blood/my tool/package.blood").write_text('Package { name: "my_tool", entry: "my_tool.main" }\n', encoding="utf-8")
+        # Library packages (no real entry:, even if entry: appears in a comment or string) are never built into binaries.
+        (self.src / "blood/shared-lib").mkdir(parents=True)
+        (self.src / "blood/shared-lib/package.blood").write_text('Package {\n    name: "shared_lib"\n    description: "no entry: here"\n    // entry: "not.active"\n}\n', encoding="utf-8")
         self.assertEqual(subprocess.run([sys.executable, str(BLOOD_SCRIPT), "build", str(self.src)], env=self.env(cc=self.fake_clang), capture_output=True, text=True, timeout=60).returncode, 0)
+        self.assertFalse((self.home / ".local/share/blood/bin/shared-lib").exists())
+        installed_meta = json.loads((self.tmp / "state/blood/installed.json").read_text(encoding="utf-8"))
+        self.assertIn("my tool", installed_meta)
+        self.assertNotIn("shared-lib", installed_meta)
         installed.write_text("#!/bin/sh\necho custom\n", encoding="utf-8")
         shutil.rmtree(self.src / "blood/my tool")
         r3 = subprocess.run([sys.executable, str(BLOOD_SCRIPT), "build", str(self.src)], env=self.env(cc=self.fake_clang), capture_output=True, text=True, timeout=60)
@@ -324,7 +333,7 @@ exit 2
         self.assertTrue((self.home / ".local/share/blood/bin/my tool").exists())
         shutil.rmtree(self.src / "blood/my tool")
         (self.src / "blood/zzz-broken").mkdir(parents=True)
-        (self.src / "blood/zzz-broken/package.blood").write_text('Package { name: "broken" }\n', encoding="utf-8")
+        (self.src / "blood/zzz-broken/package.blood").write_text('Package {\n    name: "broken"\n    entry: "broken.main"\n}\n', encoding="utf-8")
         (self.src / "blood/zzz-broken/fail.flag").write_text("1\n", encoding="utf-8")
         r = subprocess.run([sys.executable, str(BLOOD_SCRIPT), "build", str(self.src)], env=self.env(cc=self.fake_clang), capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 1)
@@ -351,6 +360,7 @@ exit 2
             self.tmp / "crash-blood",
             """
 if [ "$1" = "--version" ]; then echo "blood 0.0.22 (test)"; exit 0; fi
+if [ "$1" = "pkg" ] && [ "$2" = "fetch" ]; then exit 0; fi
 if [ "$1" = "--db" ]; then shift 2; fi
 case "$1" in
   check|test) exit 0 ;;
@@ -369,6 +379,43 @@ exit 2
         chk = json.loads((self.tmp / "state/blood/check.jsonl").read_text(encoding="utf-8").splitlines()[-1])
         self.assertEqual(chk["outcome"], "failed")
         self.assertIn("exit 7", chk["error"])
+
+    @unittest.skipUnless(shutil.which("chezmoi"), "needs chezmoi")
+    def test_onchange_template_ignores_dot_blood_cache_dir(self):
+        # Creating blood/.blood/* during `blood pkg fetch` must NOT mutate 68_blood.sh's hash.
+        tmpl_src = ROOT / "run_onchange_after_68_blood.sh.tmpl"
+        src = self.tmp / "cm-src"
+        (src / "scripts").mkdir(parents=True)
+        shutil.copy2(ROOT / "scripts/ci-tool-pins.txt", src / "scripts/ci-tool-pins.txt")
+        shutil.copy2(ROOT / "scripts/blood.py", src / "scripts/blood.py")
+        (src / "blood/demo").mkdir(parents=True)
+        (src / "blood/demo/package.blood").write_text('Package { name: "demo", entry: "demo.main" }\n', encoding="utf-8")
+        cfg = self.tmp / "cm.yaml"
+        cfg.write_text("{}\n", encoding="utf-8")
+        tmpl_text = tmpl_src.read_text(encoding="utf-8")
+
+        def render() -> str:
+            return subprocess.run(
+                ["chezmoi", "--source", str(src), "--config", str(cfg), "execute-template"],
+                input=tmpl_text,
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=60,
+                env={**os.environ, "BLOOD_CC": str(self.fake_clang)},
+            ).stdout
+
+        before = render()
+        (src / "blood/.blood/pkgs/regex").mkdir(parents=True)
+        (src / "blood/.blood/pkg-mutation.lock").write_text("1\n", encoding="utf-8")
+        (src / "blood/.blood/pkgs/regex/lib.blood").write_text("namespace regex\n", encoding="utf-8")
+        after_cache = render()
+        self.assertEqual(before, after_cache, "blood/.blood/* cache files must not alter 68_blood.sh hash")
+        self.assertNotIn("/.blood/", after_cache)
+
+        # Editing a real package source file MUST still change the rendered script hash.
+        (src / "blood/demo/package.blood").write_text('Package { name: "demo", version: "0.2.0", entry: "demo.main" }\n', encoding="utf-8")
+        self.assertNotEqual(after_cache, render())
 
 
 if __name__ == "__main__":

@@ -129,8 +129,12 @@ VOUCH_WANT=false
 {{- end }}
 # Lock 3 (personal profile only): hooks/shartifact_vouch_gate.py refuses an unvouched sign-off publish on shartifacts, a raw curl write to /api/artifacts, any Plane Pages write and the kill-switch write.
 # The MCP group refuses when the script is missing (the publish gate must not open); the Bash/Write/Edit group passes with a note on stderr (a blanket refusal would also refuse dotfiles-apply, the fix).
-SHARTIFACT_VOUCH_MCP_COMMAND='g="$HOME/.local/share/agent-harness/hooks/shartifact_vouch_gate.py"; [ -r "$g" ] || { echo "shartifact-vouch gate: $g is missing, so this shartifacts or Plane page write is refused: apply the dotfiles" >&2; exit 2; }; python3 "$g"; [ $? -eq 2 ] && exit 2; exit 0'
-SHARTIFACT_VOUCH_BASH_COMMAND='g="$HOME/.local/share/agent-harness/hooks/shartifact_vouch_gate.py"; if [ ! -r "$g" ]; then echo "shartifact-vouch gate: $g is missing, so raw shartifacts writes are not checked" >&2; exit 0; fi; python3 "$g"; [ $? -eq 2 ] && exit 2; exit 0'
+{{- $py_fast := "/usr/bin/python3 -I -B" }}
+{{- if eq .chezmoi.os "darwin" }}
+{{-   $py_fast = "python3" }}
+{{- end }}
+SHARTIFACT_VOUCH_MCP_COMMAND='g="$HOME/.local/share/agent-harness/hooks/shartifact_vouch_gate.py"; [ -r "$g" ] || { echo "shartifact-vouch gate: $g is missing, so this shartifacts or Plane page write is refused: apply the dotfiles" >&2; exit 2; }; {{ $py_fast }} "$g"; [ $? -eq 2 ] && exit 2; exit 0'
+SHARTIFACT_VOUCH_BASH_COMMAND='g="$HOME/.local/share/agent-harness/hooks/shartifact_vouch_gate.py"; if [ ! -r "$g" ]; then echo "shartifact-vouch gate: $g is missing, so raw shartifacts writes are not checked" >&2; exit 0; fi; i=$(/bin/cat; printf x); i=${i%x}; case $i in *curl*|*disable-shartifact-vouch*|*\\u*) ;; *"\"tool_name\""*) exit 0;; esac; printf "%s" "$i" | {{ $py_fast }} "$g"; [ $? -eq 2 ] && exit 2; exit 0'
 SHARTIFACT_VOUCH_MARKER='hooks/shartifact_vouch_gate.py'
 {{- if eq .profile "personal" }}
 # Personal profile only: hooks/t3_text_gate.py checks the public text in T3's own pull request and issue tools (.chezmoitemplates/t3_text_tools) before a call is sent.
@@ -142,7 +146,7 @@ T3_TEXT_COMMAND={{ includeTemplate "shquote" (includeTemplate "t3_text_gate_comm
 CALLER_LIMITS={{ eq .profile "personal" }}
 CALLER_COMMAND={{ includeTemplate "shquote" (includeTemplate "caller_limits_command" "claude") }}
 CALLER_MARKER='hooks/caller_limits.py'
-REMIND_COMMAND='g="$HOME/.local/share/agent-harness/hooks/caller_limits.py"; [ -r "$g" ] || exit 0; /usr/bin/python3 -I "$g" --remind; exit 0'
+REMIND_COMMAND='g="$HOME/.local/share/agent-harness/hooks/caller_limits.py"; [ -r "$g" ] || exit 0; /usr/bin/python3 -I -B "$g" --remind; exit 0'
 # Personal only: tools no Claude session gets. To give one back, remove its line. Pages go on shartifacts, not Artifact; the other four were used once in three weeks.
 DENY_TOOLS='
 Artifact
@@ -162,10 +166,10 @@ HUB_WANT=false
 # Only the script's own exit 2 blocks: a missing or unreadable script exits 0 here (python3 would exit 2 on a missing file and block every command).
 # The entries carry `timeout` and `onFailure: "block"`: without them Claude Code waits ten minutes for a check that hangs, then runs the call. Each timeout is
 # longer than the check's own limit (agent-harness README, "When a check runs out of time").
-GUARD_COMMAND='g="$HOME/.local/share/agent-harness/hooks/refuse_pattern_kill.py"; [ -r "$g" ] || exit 0; python3 "$g"; [ $? -eq 2 ] && exit 2; exit 0'
+GUARD_COMMAND='g="$HOME/.local/share/agent-harness/hooks/refuse_pattern_kill.py"; [ -r "$g" ] || exit 0; {{ $py_fast }} "$g"; [ $? -eq 2 ] && exit 2; exit 0'
 GUARD_MARKER='g="$HOME/.local/share/agent-harness/hooks/refuse_pattern_kill.py";'
-# Single quotes on purpose: $HOME expands when the hook runs, not here. -I isolates python from the caller's environment.
-BROWSE_COMMAND='g="$HOME/.local/share/agent-harness/hooks/browse_only_hook.py"; [ -r "$g" ] || exit 0; /usr/bin/python3 -I -X pycache_prefix=/var/empty "$g" --harness claude; [ $? -eq 2 ] && exit 2; exit 0'
+# Single quotes on purpose: $HOME expands when the hook runs, not here. -I isolates python from the caller's environment and -B skips writing bytecode.
+BROWSE_COMMAND='g="$HOME/.local/share/agent-harness/hooks/browse_only_hook.py"; [ -r "$g" ] || exit 0; /usr/bin/python3 -I -B "$g" --harness claude; [ $? -eq 2 ] && exit 2; exit 0'
 BROWSE_MARKER='g="$HOME/.local/share/agent-harness/hooks/browse_only_hook.py";'
 
 {{ if $container.enabled -}}

@@ -113,6 +113,43 @@ class WhatAWildcardReaches(HookCase):
                 self.assert_refused(self.run_command(command), command)
         self.assert_allowed(self.run_command("ssh host '/usr/bin/ls /srv/data/*/*'"), "a remote folder that holds no homes")
 
+    def test_unknown_home_stays_protected_across_branches(self):
+        for command in (
+            'N=~; (( $# > 0 )) && N=/tmp/copy; ls "$N"/.config/*',
+            'N=/tmp/a; if test -d /tmp/b; then N=~; else N=/tmp/b; fi; ls "$N"/.config/*',
+            'N=/tmp; ls "$N"/.config/*',
+            'N=$(pwd); ls "${N}"/.config/*',
+            'N=/tmp; N[0]="$HOME"; ls "$N"/.config/*',
+            'N=/tmp; N=~ files=$(ls "$N"/.config/*)',
+            'N=~; $(true) && N=/tmp; ls "$N"/.config/*',
+            'N=~; (unset N); ls "$N"/.config/*',
+            "ssh host '/usr/bin/ls .config/*/*'",
+        ):
+            with self.subTest(command=command):
+                self.assert_refused(self.run_command(command), command)
+
+    def test_only_a_plain_listing_of_a_known_folder_is_allowed(self):
+        core = load(CORE)
+        def decide(command):
+            return core.decide("Bash", {"command": command}, lambda _: None, "/home/owner")
+        self.assertIsNone(decide("ls ~/work/frozen/home/.config/*"))
+        for command in ("cp -R ~/work/frozen/home/.config/* backup/", "ls -R /tmp/study/.config/*",
+                        "ls /tmp/$HOME_COPY/.config/*", "ls /tmp/${HOME_COPY}/.config/*",
+                        "cat /tmp/study/.config/*", "ls /tmp/study/.config/* | xargs cat",
+                        "ls ~/work/.config/chromium/sub/.config/*", "ls /tmp/study/.config/* > out"):
+            with self.subTest(command=command):
+                self.assertTrue(decide(command))
+        self.assertTrue(core.decide("Read", {"file_path": "/tmp/study/.config/*"}, lambda _: None, "/home/owner"))
+
+    def test_scratch_config_listing_with_a_literal_folder(self):
+        self.assert_allowed(self.run_command("ls -a ~/.t3/scratch/study/frozen/home/.config/*"))
+        self.assert_allowed(self.run_command("ls /tmp/study/home/.config/*"))
+        for command in ("ls ~/.config/*", "ls /home/other/.config/*", "ls /tmp/$N/.config/*",
+                        "ls ~/work/../.config/*", "ls /tmp/chromium/.config/*",
+                        "cat /tmp/study/home/.config/chromium/Default/Cookies"):
+            with self.subTest(command=command):
+                self.assert_refused(self.run_command(command), command)
+
     def test_the_work_computer_answers_the_marked_cases_the_old_way(self):
         core = load(hook_of(WORK).with_name("browse_only.py"))
         marked = [case for case in cases() if case.get("profile")]

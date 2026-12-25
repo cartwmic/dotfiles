@@ -369,7 +369,7 @@ def read_questions(call, state=None, **counts):
 
 
 def attach_folds(entries, folded):
-    """The entries with each folded card dropped from the list and listed on its gate as folded_cards [{runId, rule, question, missing?}]."""
+    """The entries with each folded card dropped from the list and listed on its gate as folded_cards [{runId, rule, question, card_key?, item?, missing?}]."""
     by_run = {item["runId"]: item for item in entries if item["kind"] == "card"}
     for item in entries:
         if item["kind"] == "gate":
@@ -378,6 +378,7 @@ def attach_folds(entries, folded):
                     "runId": run_id,
                     "rule": rule,
                     "question": by_run[run_id]["question"],
+                    **({"card_key": by_run[run_id]["card_key"]} if by_run[run_id].get("card_key") else {}),
                     **({"item": by_run[run_id]["item"]} if by_run[run_id].get("item") else {}),
                     **({"missing": by_run[run_id]["missing"]} if by_run[run_id].get("missing") else {}),
                 }

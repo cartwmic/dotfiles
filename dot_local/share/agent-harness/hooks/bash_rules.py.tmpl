@@ -164,13 +164,31 @@ Context; the file reads and the git call are the Context's `read_file` and `orig
 """
 import os
 import re
-import shlex
-import subprocess
 import sys
+import types
 from collections import namedtuple
 
 from refuse_pattern_kill import ASSIGN, HOME_SEARCH, LAND_REVIEW_LOOKUP_S, SHELLS, SKIP, WRAPPERS, Scan, _base, _command_words, home_search_refused, shell_script, unwrap
-import gh_surface as gs
+
+gs = None
+
+
+def _load_gh_surface():
+    """Load gh_surface.py beside this file on first gh command."""
+    global gs
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gh_surface.py")
+    if gs is not None and getattr(gs, "__file__", None) == path:
+        return gs
+    if not os.path.isfile(path):
+        raise ModuleNotFoundError("No module named 'gh_surface'", name="gh_surface")
+    with open(path, "rb") as handle:
+        source = handle.read()
+    module = types.ModuleType("gh_surface")
+    module.__file__ = path
+    sys.modules["gh_surface"] = module
+    exec(compile(source, path, "exec"), module.__dict__)
+    gs = module
+    return gs
 
 HOMELAB = "kubernetes-admin@kubernetes"
 MERGE_PR = "~/git/coordinator/scripts/merge-pr.sh"
@@ -349,6 +367,7 @@ def origin_of(directory):
     try:
         if not directory or not os.path.isdir(directory):
             return None
+        import subprocess
         run = subprocess.run(["git", "-C", directory, "remote", "get-url", "origin"], capture_output=True, text=True,
                              timeout=2, stdin=subprocess.DEVNULL)
         return run.stdout.strip() if run.returncode == 0 else None
@@ -844,6 +863,7 @@ class Walk:
         where = None if _sets_cwd(argv) else cwd
         for k, word in enumerate(argv[1:], 1):
             if not texts_only and not word.startswith("-") and _base(word) in HOME_SEARCHERS:
+                import shlex
                 self._sub(" ".join(shlex.quote(w) for w in argv[k:]), where, depth)
                 break
         for word in (raw or argv)[1:]:  # a quoted command line that opens like a redirect (`'2>/dev/null rg foo'`) was taken out of argv as one, so the words as written are read too
@@ -1348,7 +1368,7 @@ def _gh_surface(cmd):
     gh = gh_command(cmd.words[1:])
     if gh is not None:
         gh.operands = _redirects(gh.operands)[0]  # the walker leaves `2>/dev/null` and `> out.json` among the words; they are not endpoints or numbers
-    return gh, gs.surface(gh)
+    return gh, _load_gh_surface().surface(gh)
 
 
 def _refused(found):
@@ -1503,6 +1523,7 @@ def pr_body_rule(walk, ctx):
         if BODY_FILE + body_file not in cmd.gated:
             problems.append(PR_BODY % (verb, PR_OPEN[verb], verb))
         elif title is not None and BODY_PAIR + body_file + "\0" + title not in cmd.gated:
+            import shlex
             problems.append(PR_TITLE % (verb, shlex.quote(title), verb, PR_OPEN[verb]))
             title_unchecked = True
         problems = [p for p in problems if p]
@@ -1568,7 +1589,10 @@ def status_write_rule(walk, ctx):
 
 def _title_refusal(verb, title, message=None):
     """The refusal for a title the body check was not given, with the reason the guard log counts it by (principle 14)."""
-    refusal = Matched(message or PR_TITLE % (verb, shlex.quote(title), verb, PR_OPEN[verb]), "gh pr %s --title" % verb)
+    if message is None:
+        import shlex
+        message = PR_TITLE % (verb, shlex.quote(title), verb, PR_OPEN[verb])
+    refusal = Matched(message, "gh pr %s --title" % verb)
     refusal.log = {"reason": "title not given to the check"}
     return refusal
 
@@ -1596,6 +1620,7 @@ def _visibility(ctx, repo):
     if ctx.visibility is not None:
         return ctx.visibility(repo)
     try:
+        import subprocess
         run = subprocess.run(["public-text-check", "--repo", repo, "--visibility"], capture_output=True, text=True, timeout=VISIBILITY_LOOKUP_S, stdin=subprocess.DEVNULL)
         return run.stdout.strip() if run.returncode == 0 and run.stdout.strip() in ("private", "public") else "unknown"
     except Exception:
@@ -1633,7 +1658,7 @@ def public_comment_rule(walk, ctx):
 # --- shartifacts-link: the internal shartifacts host in pull request or issue text (work profile only) ---
 SHARTIFACTS_HOST = re.compile(r"(?<![\w-])shartifacts\.internal\.cartwmic\.com", re.I)
 SHARTIFACTS_API_ENDPOINT = re.compile(
-    r"(?:https://[^/]+/(?:api/v3/)?|/)?repos/[^/]+/[^/]+/(?P<kind>pulls|issues)(?:/\d+)?(?:/(?P<sub>comments(?:/\d+(?:/replies)?)?|reviews(?:/\d+(?:/events)?)?))?/?")
+    r"(?:https://[^/]+/(?:api/v3/)?|/)?(?:repos/[^/]+/[^/]+|repositories/\d+)/(?P<kind>pulls|issues)(?:/\d+)?(?:/(?P<sub>comments(?:/\d+(?:/replies)?)?|reviews(?:/\d+(?:/events)?)?))?/?")
 SHARTIFACTS_TEXT_VERBS = {("pr", "create"), ("pr", "edit"), ("pr", "comment"), ("pr", "review"),
                           ("issue", "create"), ("issue", "edit"), ("issue", "comment")}
 SHARTIFACTS_LINK = (
@@ -1666,7 +1691,7 @@ def _shartifacts_covered(cmd):
             return None
         if gh.group == "api":
             endpoint = gh.operands[0] if gh.operands else None
-            found = SHARTIFACTS_API_ENDPOINT.fullmatch(endpoint) if endpoint else None
+            found = SHARTIFACTS_API_ENDPOINT.fullmatch(endpoint.split("?", 1)[0]) if endpoint else None
             if not found or not _shartifacts_api_write(gh):
                 return None
             return "gh api", gh, found.group("sub") is not None

@@ -1,0 +1,35 @@
+/// Unit tests for the shared Blood common library package.
+namespace common
+
+@derive(std.Json)
+priv struct PrettySample {
+    pub empty: Vec<str>,
+    pub items: Vec<str>,
+    pub uni: str,
+}
+
+test "format_utc_secs formats epoch, leap day, and modern timestamps" {
+    assert format_utc_secs(0) == "1970-01-01T00:00:00"
+    assert format_utc_secs(1709164800) == "2024-02-29T00:00:00"
+    assert format_utc_secs(1798185905) == "2026-12-25T08:05:05"
+}
+
+test "format_duration_s_3 matches Python round(dt, 3) formatting" {
+    assert format_duration_s_3(0u64) == "0.0"
+    assert format_duration_s_3(5u64) == "0.005"
+    assert format_duration_s_3(50u64) == "0.05"
+    assert format_duration_s_3(500u64) == "0.5"
+    assert format_duration_s_3(1000u64) == "1.0"
+    assert format_duration_s_3(1234u64) == "1.234"
+}
+
+test "push_json_str escapes non-ASCII and surrogate pairs" {
+    let uni = std.bytes.Bytes.new()
+    push_json_str(mut uni, "a—b→😀")
+    assert try { uni.to_str()? } catch { _ => "" } == "\"a\\u2014b\\u2192\\ud83d\\ude00\""
+}
+
+test "encode_pretty_ascii formats indented JSON matching Python ensure_ascii" {
+    let s = PrettySample { empty: [], items: ["a", "b\"c"], uni: "café" }
+    assert encode_pretty_ascii(s) == "{\n  \"empty\": [],\n  \"items\": [\n    \"a\",\n    \"b\\\"c\"\n  ],\n  \"uni\": \"caf\\u00e9\"\n}"
+}

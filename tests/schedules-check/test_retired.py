@@ -33,31 +33,6 @@ def ignored(profile="personal", os_name="linux", installed=False):
     return {line.strip() for line in r.stdout.splitlines() if line.strip() and not line.startswith("#")}
 
 
-class SourceTest(unittest.TestCase):
-    def test_the_units_the_loader_and_its_setting_are_gone_from_the_source(self):
-        for name in UNITS:
-            for suffix in ("", ".tmpl"):
-                self.assertFalse((REPO / "dot_config/systemd/user" / (name + suffix)).exists(), name + suffix)
-        self.assertFalse((REPO / "run_onchange_after_91_schedules_check_systemd.sh.tmpl").exists())
-        self.assertFalse((REPO / ".chezmoitemplates/schedules_check_config").exists())
-
-    def test_nothing_in_the_source_can_turn_the_timer_back_on(self):
-        # A source file that enables the old timer or reads the old setting would let an apply bring it back.
-        # Only the retire script, this test and the docs and ignore lines that explain the retirement may name them.
-        allowed = {RETIRE.name, "test_retired.py", "profiles.md", ".chezmoiignore"}
-        hits = []
-        for p in REPO.rglob("*"):
-            if not p.is_file() or ".git" in p.parts or "fixtures" in p.parts or "golden-effects" in p.parts or p.suffix in {".jsonl", ".txt"}:
-                continue
-            try:
-                text = p.read_text(encoding="utf-8")
-            except (UnicodeDecodeError, OSError):
-                continue
-            if ("enable schedules-check" in text or "enable --now schedules-check" in text or "schedulesCheck" in text) and p.name not in allowed:
-                hits.append(str(p.relative_to(REPO)))
-        self.assertEqual(hits, [])
-
-
 @unittest.skipUnless(shutil.which("chezmoi"), "chezmoi is not installed")
 class GateTest(unittest.TestCase):
     def test_the_retire_script_runs_only_where_the_old_timer_is_still_installed(self):

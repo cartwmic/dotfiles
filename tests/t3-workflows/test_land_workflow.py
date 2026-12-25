@@ -683,7 +683,10 @@ await reject('',/owner's comments.*#7 .*Resolve any thread/);
         self.journey(r"""
 await reject('red',/^Main is red: /,[7,8]);
 await reject('race',/Fix-forward/);
-assert.match(JSON.parse(fs.readFileSync(file('decision'))).key,/^land-fix-/);
+const fixCard=JSON.parse(fs.readFileSync(file('decision')));
+const snap7=JSON.parse(fs.readFileSync(file('snapshot')))[7];
+assert.equal(fixCard.key,'land-fix-'+snap7.merge_commit_sha);
+assert.equal(fixCard.decision,'Fix forward '+repo+'? The merged commit did not match what was tested.');
 const failed=await reject('race',/Fix forward/,[7,8]);
 const tested=failed.trace.find(r=>r.outcome==='tested');
 assert.equal(tested.pr,9);

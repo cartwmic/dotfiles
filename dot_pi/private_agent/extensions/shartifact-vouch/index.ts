@@ -51,7 +51,7 @@ export const run: Run = (args, input, script, timeoutMs) =>
 		};
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		try {
-			const child = spawn(PYTHON, ["-I", "-X", "pycache_prefix=/var/empty", script, "--harness", "pi", ...args], { stdio: ["pipe", "pipe", "pipe"] });
+			const child = spawn(PYTHON, ["-I", "-B", script, "--harness", "pi", ...args], { stdio: ["pipe", "pipe", "pipe"] });
 			timer = setTimeout(() => {
 				child.kill("SIGKILL");
 				done(null, true);

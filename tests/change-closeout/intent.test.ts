@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { authorize, checkAsk, checkCloseout, closeoutTemplate, hashIntent, intentBody, planeLine, question, reservedQuestion } from "../../dot_local/share/agent-harness/change/intent.ts";
+import { overrideTarget } from "../../dot_local/share/agent-harness/change/override.ts";
 import type { Card, Closeout, Intent, RecordFile } from "../../dot_local/share/agent-harness/change/intent.ts";
 
 const EXAMPLES = ["You can ask for a refund by text.", "You see the refund date."];
@@ -162,4 +163,22 @@ test("a closeout with a gap is refused", () => {
     spoil(out);
     assert.throws(() => checkCloseout(RECORD, out, onMain), (err: Error) => err.message.includes(message), message);
   }
+});
+
+test("overrideTarget accepts plain PR question while keeping full head in key and legacy wording", () => {
+  const head = "a".repeat(40);
+  const base: Card = {
+    id: "card-ov",
+    key: "land-override:example/repo#7@" + head,
+    decision: "Override review for example/repo#7?",
+    choice: "override",
+    choices: ["override", "hold"],
+    reason: "urgent hotfix",
+    answeredBy: "owner",
+  };
+  const plain = overrideTarget(base, "card-ov");
+  assert.deepEqual({ repo: plain.repo, pr: plain.pr, head: plain.head }, { repo: "example/repo", pr: 7, head });
+  const legacy = overrideTarget({ ...base, decision: "Override review for example/repo#7@" + head + "?" }, "card-ov");
+  assert.equal(legacy.head, head);
+  assert.throws(() => overrideTarget({ ...base, decision: "Override review for example/repo#8?" }, "card-ov"), /exact PR head/);
 });

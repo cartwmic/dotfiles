@@ -3,7 +3,6 @@ import { piSourceId, privacyFilter } from "./capture.mjs";
 export const DEFAULT_OBSERVER_TOOLS = Object.freeze(["read", "grep", "find", "ls"]);
 const READ_ONLY_TOOLS = new Set(DEFAULT_OBSERVER_TOOLS);
 const MAX_FOCUS_CHARS = 500;
-const MAX_PROPOSAL_CHARS = 700;
 
 function commandError(message) {
 	return `Learnings monitor: ${message}`;

@@ -24,9 +24,9 @@ The rules of the text
   - Everything else is counted in "Not shown", which is the sum of the lines under it on screen two.
   - A source that cannot be read is named, and what depends on it says "not known" or "at least N", never 0.
 
---catch-up assumes that the owner has read nothing since their last message before the one that asks. It prints every open question in full, what
-was said in the chat since that message (it and the answers, not what other agents wrote there), and what was merged since then. The owner's
-messages are those typed in T3 and those of the sign-in in ~/.config/agent-harness/owner-sign-in.
+--catch-up prints every open question in full, what was said in the chat since the earlier of six hours ago or the previous catch-up (or the
+owner's previous 15-minute burst when there was no earlier catch-up; owner messages and answers, not what other agents wrote there), and what
+was merged since then. The owner's messages are those typed in T3 and those of the sign-in in ~/.config/agent-harness/owner-sign-in.
 
 Each screen one, and each --catch-up, is saved before it is printed, for the thread that asked (T3CODE_THREAD_ID, else `cli`). --more and --item
 read only that file, so a number always means the list that was shown. If it cannot be saved, nothing is printed.
@@ -41,7 +41,7 @@ Log: one JSON line per call in agent-ops/fleet.jsonl, never with a title or a me
 source failed, `failed`, `usage-error`), duration_ms, and errors {source: why}.
   check-in       lines, needs, needs_no_recommendation, needs_no_plain, new, stuck, next, finished, finished_no_line, left_out, left_out_no_plain,
                  groups {key: count}, leads_outside_hq, db_ms
-  catch-up       needs, needs_no_recommendation, said (messages), merged, chars, hours (since the owner's last message; null when there is none), db_ms
+  catch-up       needs, needs_no_recommendation, said (messages), merged, chars, hours (span of the catch-up window; null when there is none), db_ms
   more           check_in (the id of the check-in it belongs to), name (null for screen two itself)
   item           check_in, item (the run of the question that the number meant)
   gate-measures  the gate_* counts below
@@ -379,8 +379,24 @@ def need_of(row):
     else:
         text = first_sentence((question.splitlines() or [""])[0])
         folded = [card for card in row.get("folded_cards") or [] if isinstance(card, dict)]
-        cards = [strip_card_key(str(card.get("question") or ""), card.get("card_key")) for card in folded]
-        text = next((s for s in [text] + [first_sentence(card) for card in cards] if is_plain(s)), text)
+        cards = []
+        for card in folded:
+            cq = strip_card_key(str(card.get("question") or "").strip(), card.get("card_key"))
+            cm = flat(card.get("missing")) if isinstance(card.get("missing"), str) and card.get("missing").strip() else ""
+            if cm:
+                cq = cq.removesuffix(" Missing: " + cm)
+            if cq.rfind(" Recommendation: ") > 0:
+                cq = cq[: cq.rfind(" Recommendation: ")].strip()
+            if cq:
+                cards.append(cq)
+        plain_text = next((s for s in [text] + [first_sentence(card) for card in cards] if is_plain(s)), None)
+        if plain_text is not None:
+            text = plain_text
+        elif cards:
+            text = first_sentence(cards[0])
+        extra = [c for c in cards if c not in question]
+        if extra:
+            question = "\n".join(([question] if question else []) + extra)
         if not missing:
             folded_missing = list(dict.fromkeys(flat(card.get("missing")) for card in folded if isinstance(card.get("missing"), str) and card.get("missing").strip()))
             if folded_missing:
@@ -808,7 +824,7 @@ def catch_up_lines(needs, needs_count, talk, merged, now):
     """The material for one answer to "catch me up". It is for Main to write from, so nothing is counted, shortened or left for a second screen."""
     since = talk["since"]
     out = ["# Material for one catch-up. Write from it, do not post it.", "",
-           "The owner's last message before this question: %s. Take nothing after it as read." % ("%s, %s ago" % (clock(since), ago(now - since)) if since else "none found")]
+           "Chat material from: %s. Judge from the chat what the owner has read or reacted to." % ("%s, %s ago" % (clock(since), ago(now - since)) if since else "none found")]
     out += ["", "# Waits for the owner: %s" % needs_count]
     for need in needs:
         out += [""] + need_lines(need, now)
@@ -1418,7 +1434,7 @@ def main(argv=None):
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--more", nargs="*", metavar="NAME", help="screen two; with a name or a number of the shown check-in, all of that")
     mode.add_argument("--item", type=int, metavar="N", help="item N of the shown check-in in full, with the command that answers it")
-    mode.add_argument("--catch-up", action="store_true", help="what Main writes the answer to \"catch me up\" from: everything open, and all since the owner's last message")
+    mode.add_argument("--catch-up", action="store_true", help="what Main writes the answer to \"catch me up\" from: everything open, and chat since the earlier of 6h ago or the previous catch-up")
     mode.add_argument("--gate-measures", action="store_true", help="the live counts about gates and cards")
     mode.add_argument("--allowances", action="store_true", help="the last hourly allowance reading: headroom, burn rate and reset time")
     args = parser.parse_args(argv)
