@@ -1125,7 +1125,7 @@ async function deliverInstallWakes(): Promise<boolean> {
   const stateHome = path.resolve(path.dirname(LOG_PATH), "..");
   const r = await runCommandResult(bin, ["--deliver-wakes"], { timeout: 30_000, env: { ...process.env, PATH: checkPath(), XDG_STATE_HOME: stateHome } });
   if (r.code !== 0) {
-    appendWorkflowLog("watchdog-hourly", "install-wake-retry-error", (r.stderr || r.stdout || `exit ${r.code}`).trim().slice(0, 240), { action: "watchdog-install-wake" });
+    appendWorkflowLog("watchdog-hourly", "unavailable", (r.stderr || r.stdout || `exit ${r.code}`).trim().slice(0, 240), { action: "watchdog-install-wake" });
     return false;
   }
   return true;

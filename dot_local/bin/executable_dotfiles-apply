@@ -956,7 +956,7 @@ def apply(args, record, home, source, argv):
     if said:
         record["scripts"] = said
     if not applied:
-        unrun = [s for s in always_scripts if s not in ran_scripts]
+        unrun = [] if (record["whole"] and here == commit) else [s for s in always_scripts if s not in ran_scripts]
         record["still_pending"] = sorted({tilde(path, home) for path in [p for _, p in entries] + unrun})
         record["finished_ts"] = utc_now()
         record["outcome"] = "nothing-to-do"

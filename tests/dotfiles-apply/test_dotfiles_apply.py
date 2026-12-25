@@ -1494,6 +1494,9 @@ sys.exit(2)
         self.assertEqual(self.apply("--contains", change, ".a").returncode, 0)
         self.assertEqual(len(self.waiters()), 1)
         # Following host rolls back to base before delivery succeeds.
+        t3_state = self.home / ".t3/runtime/service-state.json"
+        t3_state.parent.mkdir(parents=True, exist_ok=True)
+        t3_state.write_text(json.dumps({"update": {"status": "none"}}))
         kept = self.home / ".local/state/agent-host/dotfiles-commit"
         kept.parent.mkdir(parents=True, exist_ok=True)
         kept.write_text(self.base + "\n")
