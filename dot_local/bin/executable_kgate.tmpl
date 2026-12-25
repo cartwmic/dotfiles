@@ -1241,6 +1241,10 @@ def job_sh(job):
         lines.append("CACHE_CAP_KIB=%d" % (job["cache_cap"] // 1024))
     if job.get("install_dir"):   # [install] npm = true and a cache that outlives the pod: the pod side puts INSTALL_SH first on PATH as `npm`
         lines.append("INSTALL_DIR=" + q(job["install_dir"]))
+{{- if eq .profile "personal" }}
+    if job.get("ci_offline"):   # only `kgate test` puts scripts/ci-offline on PATH; non-test `kgate -- CMD` runs untouched
+        lines.append("CI_OFFLINE=1")
+{{- end }}
     lines.append("kg_tools() {")
     lines += ["  kg_check %s %s %s || return" % (q(name), q(version), q(cmd or name + " --version")) for name, (version, cmd) in job["tools"].items()]
     lines += ["  :", "}", "set -- " + " ".join(q(a) for a in job["argv"])]
@@ -1468,7 +1472,7 @@ cg=${KGATE_CGROUP:-/sys/fs/cgroup}
 up0=; { read up0 _ < /proc/uptime; } 2>/dev/null
 say "running $*"
 {{- if eq .profile "personal" }}
-if [ -x "$ROOT/scripts/ci-offline/git" ]; then
+if [ "${CI_OFFLINE:-0}" = 1 ] && [ -x "$ROOT/scripts/ci-offline/git" ]; then
   case ":$PATH:" in
     *":$ROOT/scripts/ci-offline:"*) ;;
     *)
@@ -1944,7 +1948,8 @@ def pod_main(jobfile):
         extra, result = install_setup(os.path.dirname(os.path.abspath(jobfile)), job["root"], "%s/u%d/nm/%s" % (os.environ.get("KGATE_CACHE_ROOT") or CACHE_ROOT, job["uid"], job["install"]["repo"]), env.get("PATH", ""))   # KGATE_CACHE_ROOT: the tests only, as in POD_SH
         env.update(extra)
 {{- if eq .profile "personal" }}
-    env = ci_offline_env(job["root"], env)
+    if job.get("ci_offline"):
+        env = ci_offline_env(job["root"], env)
 {{- end }}
     meter = PeakMeter()
     meter.start()
@@ -3555,6 +3560,10 @@ class Job:
                "cache": None if self.unknown else {"root": CACHE_ROOT, "cap": CACHE_CAP}}   # an unknown repository's own cache is empty: nothing to trim or to share
         if self.unknown:
             job["rule"] = RULE_WAIT_S, RULE_TRY_S
+{{- if eq .profile "personal" }}
+        if isinstance(self, TestJob):
+            job["ci_offline"] = True
+{{- end }}
         if self.languages or self.node:
             job["languages"], job["node"], job["mise"] = self.languages, self.node, MISE
         memory_files = {"size": prof["files_in_memory"], "own": job["own"]} if prof["files_in_memory"] else None

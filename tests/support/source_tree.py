@@ -33,6 +33,9 @@ import threading
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import git_quiet  # noqa: E402
+git_quiet.install()
 EXTERNALS = ".chezmoiexternal.toml"
 # A `url = "....tar.gz"` line and the first `include = ["..."]` after it in the same table.
 ARCHIVE = re.compile(r'url = "(https://[^"\n]+\.tar\.gz)"\n(?:(?!\n\[)[^\n]*\n)*?\s*include = \["([^"\n]+)"\]')

@@ -12,6 +12,12 @@ How: unittest collects an attribute only if it is callable. `pruned` returns the
 attribute is None and the loader skips it (no skip line in the log, no id).
 """
 import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import git_quiet  # noqa: E402
+git_quiet.install()
 
 OLD = os.environ.get("CI_OLD_SUITE") == "1"
 

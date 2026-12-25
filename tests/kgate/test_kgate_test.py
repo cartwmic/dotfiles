@@ -479,7 +479,7 @@ class Command(unittest.TestCase):
 
 class CiOfflineGit(unittest.TestCase):
     def test_ci_offline_env_prepends_scripts_ci_offline_for_repos_that_ship_it(self):
-        """A repository carrying scripts/ci-offline/git gets it first on PATH in both local `kgate test` and cluster pods."""
+        """A repository carrying scripts/ci-offline/git gets it first on PATH in `kgate test` (local and cluster)."""
         repo = Path(tempfile.mkdtemp(prefix="kt-ci-offline-")).resolve()
         self.addCleanup(shutil.rmtree, repo, True)
         shutil.copytree(Path(__file__).resolve().parents[2] / "scripts/ci-offline", repo / "scripts/ci-offline")
@@ -501,6 +501,15 @@ class CiOfflineGit(unittest.TestCase):
         self.addCleanup(shutil.rmtree, plain, True)
         base = {"PATH": clean_path}
         self.assertEqual(K.ci_offline_env(str(plain), base), base)
+
+    def test_ci_offline_flag_is_emitted_only_for_kgate_test_not_plain_cluster_commands(self):
+        """Non-test `kgate -- CMD` jobs do not get CI_OFFLINE=1, so git and chezmoi behave normally outside tests."""
+        base_job = {"id": "j1", "root": "/r", "cwd": "/r", "tree": "abc", "head": "def", "tools": {}, "argv": ["git", "status"]}
+        plain_sh = K.job_sh(base_job)
+        self.assertNotIn("CI_OFFLINE=1", plain_sh)
+        test_sh = K.job_sh({**base_job, "ci_offline": True})
+        self.assertIn("CI_OFFLINE=1\n", test_sh)
+        self.assertIn('[ "${CI_OFFLINE:-0}" = 1 ]', K.POD_SH)
 
 
 class WorkProfile(unittest.TestCase):

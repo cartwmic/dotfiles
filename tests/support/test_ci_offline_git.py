@@ -60,15 +60,16 @@ def wait_until(predicate, what, timeout=30.0):
 
 
 def release_fifo(fifo_path):
-    """Unblock a reader waiting on fifo_path without blocking if the reader already exited."""
+    """Try to unblock a reader waiting on fifo_path. Returns True once a reader accepts the byte."""
     try:
         fd = os.open(fifo_path, os.O_WRONLY | os.O_NONBLOCK)
         try:
             os.write(fd, b"go\n")
         finally:
             os.close(fd)
+        return True
     except OSError:
-        pass
+        return False
 
 
 def run_commit_and_copy_with_held_maintenance(use_wrapper):
@@ -148,7 +149,10 @@ def run_commit_and_copy_with_held_maintenance(use_wrapper):
 
             def release_on_lock(src, dst, *, follow_symlinks=True):
                 if str(src).endswith("maintenance.lock"):
-                    release_fifo(go)
+                    wait_until(
+                        lambda: (not os.path.lexists(src)) or release_fifo(go),
+                        "reader to open maintenance release pipe",
+                    )
                     wait_until(lambda: not os.path.lexists(src), "maintenance.lock to disappear")
                 return orig_copy2(src, dst, follow_symlinks=follow_symlinks)
 
@@ -157,8 +161,11 @@ def run_commit_and_copy_with_held_maintenance(use_wrapper):
             except Exception as exc:
                 copy_error = exc
         finally:
-            if held.exists():
-                release_fifo(go)
+            if held.exists() and lock_file.exists():
+                wait_until(
+                    lambda: (not lock_file.exists()) or release_fifo(go),
+                    "maintenance release cleanup",
+                )
             try:
                 commit.wait(timeout=30)
             except subprocess.TimeoutExpired:
@@ -358,6 +365,32 @@ class CiOfflineGitTest(unittest.TestCase):
         job = ci_yml[ci_yml.index("\n  mise-tests:\n"):]
         self.assertIn('echo "CI_OFFLINE_REAL_GIT=$(command -v git)" >> "$GITHUB_ENV"', job)
         self.assertIn('echo "$PWD/scripts/ci-offline" >> "$GITHUB_PATH"', job)
+
+
+    def test_direct_unittest_run_via_support_gets_maintenance_off(self):
+        """A direct `python3 -m unittest` run without scripts/ci-offline on PATH still turns git maintenance off via tests/support/git_quiet.py."""
+        base_path = os.pathsep.join(
+            d for d in os.environ.get("PATH", "").split(os.pathsep)
+            if not d.rstrip("/").endswith("scripts/ci-offline")
+        )
+        for mod in ("old_suite", "source_tree", "golden_effects"):
+            env = {
+                k: v for k, v in os.environ.items()
+                if k not in ("CI_OFFLINE_REAL_GIT", "CI_OFFLINE_REAL_CHEZMOI", "GIT_CONFIG_SYSTEM")
+            }
+            env["PATH"] = base_path
+            code = (
+                f"import os, subprocess, sys; "
+                f"sys.path.insert(0, {str(REPO / 'tests/support')!r}); "
+                f"import {mod}; "
+                f"env = dict(os.environ, GIT_CONFIG_GLOBAL='/dev/null', GIT_CONFIG_NOSYSTEM='1'); "
+                f"print(subprocess.check_output(['git', 'config', '--get', '--type=bool', 'maintenance.auto'], env=env, text=True).strip()); "
+                f"print(subprocess.check_output(['git', 'config', '--get', 'gc.auto'], env=env, text=True).strip()); "
+                f"print(subprocess.check_output(['git', 'config', '--get', '--type=bool', 'receive.autogc'], env=env, text=True).strip())"
+            )
+            r = subprocess.run([sys.executable, "-c", code], cwd=REPO, env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 0, f"{mod}: {r.stderr}")
+            self.assertEqual(r.stdout.splitlines(), ["false", "0", "false"], f"{mod}: {r.stdout}")
 
 
 if __name__ == "__main__":
