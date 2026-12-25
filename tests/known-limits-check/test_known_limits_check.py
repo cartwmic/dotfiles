@@ -266,6 +266,54 @@ class KnownLimitsCheck(unittest.TestCase):
         self.assertEqual(out.returncode, 1, out.stderr)
         self.assertIn("fence never closes", out.stderr)
 
+    def test_unclosed_fence_before_known_limits_is_refused_and_does_not_hide_later_warnings(self):
+        text = (
+            "## Summary\n"
+            "```text\n"
+            "never closes\n\n"
+            "## Known limits\n"
+            "None\n\n"
+            "## Notes\n"
+            "There is a known limit here that is not tracked.\n"
+        )
+        out = run("--no-lookup", "--body-file", self.body(text))
+        self.assertEqual(out.returncode, 1, out.stderr)
+        self.assertIn("line 2: fence never closes", out.stderr)
+        self.assertIn("line 9:", out.stderr)
+
+    def test_unclosed_fence_before_known_limits_followed_by_closed_block_is_refused(self):
+        text = (
+            "## Summary\n"
+            "~~~\n"
+            "never closes\n\n"
+            "## Known limits\n"
+            "None\n\n"
+            "## Notes\n"
+            "~~~\n"
+            "closed block\n"
+            "~~~\n"
+        )
+        out = run("--no-lookup", "--body-file", self.body(text))
+        self.assertEqual(out.returncode, 1, out.stderr)
+        self.assertIn("line 2: fence never closes", out.stderr)
+
+    def test_closed_fences_around_known_limits_and_inline_triple_backticks_pass(self):
+        text = (
+            "## Summary\n"
+            "```python\n"
+            "print('ok')\n"
+            "```\n"
+            "```inline``` at column zero\n\n"
+            "## Known limits\n"
+            "None\n\n"
+            "## Notes\n"
+            "```\n"
+            "after section\n"
+            "```\n"
+        )
+        out = run("--no-lookup", "--body-file", self.body(text))
+        self.assertEqual(out.returncode, 0, out.stderr)
+
     # -- A4: the judge is unchanged -----------------------------------------------------------
 
     def test_a_nested_item_needs_its_own_marker(self):
