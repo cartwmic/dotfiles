@@ -1,9 +1,8 @@
 """Which computer gets which agent-desktop file: personal Linux the Omarchy script, a Mac the `66` install step, Windows nothing.
 
 Runs the real chezmoi against the real source with a throwaway config and destination, once per system and profile
-(`--override-data` sets chezmoi.os and profile, so every case runs on this machine). The `windows/` folder is also checked in
-a scratch source that holds the real ignore file and a planted `windows/` file, so the ignore rule is tested on files
-that exist even before the folder does. The Mac side of the `66` script (it is managed on darwin) is `test_layout_macos.py`.
+(`--override-data` sets chezmoi.os and profile, so every case runs on this machine). The Mac side of the `66` script
+(it is managed on darwin) is `test_layout_macos.py`.
 Run: python3 tests/agent-desktop/test_layout.py
 """
 import functools

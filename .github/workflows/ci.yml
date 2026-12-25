@@ -278,10 +278,10 @@ jobs:
           python3 -m unittest discover -s tests/pnpm-store -v
           python3 -m unittest discover -s tests/spotlight-workshop -v
           EOF
-      # A change meant to alter either script's output, or a new test in its two test modules, changes the golden on purpose. To regenerate it:
+      # A change meant to alter the work-mode settings script's output, or a new test in its test module, changes the golden on purpose. To regenerate it:
       # download the failed run's capture into a folder, run `python3 scripts/golden-effects.py merge <folder> tests/golden-effects`,
       # then read the diff of tests/golden-effects before committing it: every changed record is a changed effect.
-      - name: work-profile scripts, golden effects (outputs, commands and files of every run equal tests/golden-effects)
+      - name: work-mode settings script, golden effects (outputs, commands and files of every run equal tests/golden-effects)
         if: ${{ !cancelled() }}
         run: python3 scripts/golden-effects.py check "$RUNNER_TEMP/golden-effects" tests/golden-effects
       - name: Keep the golden-effects capture when the check fails

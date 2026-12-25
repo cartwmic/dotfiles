@@ -15,7 +15,6 @@ SCRIPTS = HERE.parents[1] / "dot_local/share/agent-harness/canonical/skills/deri
 SKILL_DIR = SCRIPTS.parent
 SKILL = (SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
 FIX_ROUNDS = (SKILL_DIR / "references/fix-rounds.md").read_text(encoding="utf-8")
-READER = (SKILL_DIR / "references/reader-check.md").read_text(encoding="utf-8")
 
 PART1 = """# Part 1: In plain English
 

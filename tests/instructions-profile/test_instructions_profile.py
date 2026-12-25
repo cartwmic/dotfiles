@@ -1,8 +1,10 @@
 """Render the harness instruction templates for each profile with the real chezmoi.
 
 Verifies profile separation and work-computer isolation: profile-work.md reaches only axon-work-computer,
-profile-personal.md and Blood references reach only personal, termux gets neither, ledger rules stay work-only,
-native T3 escalation stays personal-only, and rendered outputs carry no source rulebook tags. Skipped when chezmoi is not installed.
+profile-personal.md and personal-only rules (Blood, kgate test, T3 Update button, no-sandboxing, Main inbox,
+native T3 escalation, seat-models/scout/main rules, scheduling) reach only personal, work keeps its employer-repo
+privacy rule and ledger rules off personal/termux, and rendered outputs carry no source rulebook tags.
+Skipped when chezmoi is not installed.
 
     python3 -m unittest discover -s tests/instructions-profile -v
 """
@@ -30,6 +32,12 @@ TEMPLATES = {
 }
 WORK = "Never merge or deploy without my explicit approval for that change."
 PERSONAL = "Merging and deploying approved work is yours to do: if checks pass and it keeps the product requirements, ship it and tell me after."
+T3_UPDATE = ("Update T3 only with its Update button, never with `t3 update`. "
+             "One exception: the nightly job `t3-nightly` sends T3's own update requests itself.")
+PERSONAL_TESTS = ("On personal Linux, run tests with `kgate test FILE [Class.test_m]` or `kgate test FOLDER` "
+                  "(one named test runs here for up to a minute; the rest go to the cluster), and run other heavy test or build jobs with `run-and-wake -- kgate -- <cmd>`.")
+NO_SANDBOX = ("Do not add sandboxing or require it as a condition of work unless Michael explicitly asks for it. "
+              "Respect existing access controls and task permissions.")
 SEAT_HEADING = "## Agent seats and models"
 SEAT_ROWS = {
     "axon-work-computer": (
@@ -41,6 +49,9 @@ SEAT_ROWS = {
         "| Computer use | Sonnet 5.5 high, Claude Code (claude-sonnet-5-5) |",
     ),
 }
+MAIN_RULE = ("- The `main` seat in the file is the model my own main session is meant to run. The harness defaults (Claude Code, Pi) are set separately; "
+             "the file does not switch them.")
+SCOUT_LINE = "- A scout is for wide reading and searching that needs no judgment. It reports what it found and changes nothing."
 ADVISOR_LIMIT = (
     "Advisor tool. If you have it, call it once per session, early, before you commit to an approach. This replaces the tool's own "
     "advice to call it again before declaring done. Call it a second time only when you are stuck or changing approach. "
@@ -49,10 +60,19 @@ ADVISOR_LIMIT = (
 CLI_PROXY_LINE = "- Computer use runs through my cli proxy, like the other seats."
 WORK_ESCALATION_HEADING = "## Work escalation"
 PERSONAL_ESCALATION_HEADING = "## Escalation (native T3)"
+SENT_ALREADY = (
+    "A message to a thread on another machine that ends with \"The linked environment's answer did not match this version\" has arrived there: "
+    "look at that thread, and do not send it again."
+)
 MAIN_INBOX_HEADING = "## Main: what's open and what happened"
+MAIN_INBOX_TOKENS = ("load the `main-inbox` skill", "forwarding inbox-off decisions", "In Main (the Antigravity chat thread), for any inbox, status or check-in question")
 BLOOD_DEFAULT = "New programs are written in Blood; name the reason when one is not."
 SCHEDULE_HEADING = "## Scheduled work"
 BAR_HEADING = "## The bar"
+WORK_NO_ROW_LINE = (
+    "On this machine, never add a row for an employer repo to dotfiles (that would put its name in a public repo): "
+    "after Michael answers, the answer holds for the session."
+)
 BAR_TABLE_HEADING = "## Bar table"
 BAR_ROWS = {
     "personal": (
@@ -112,6 +132,7 @@ class InstructionProfileTests(unittest.TestCase):
                         self.assertNotIn(PERSONAL, text)
                     self.assertEqual(profile == "axon-work-computer", "## Work computer" in text)
                     self.assertEqual(profile == "personal", "## Personal computer" in text)
+                    self.assertEqual(text.count(T3_UPDATE), int(profile == "personal"))
 
     def test_the_ledger_is_work_only(self):
         # profile-work.md carries the ledger mechanism; personal and termux never name it.
@@ -123,23 +144,41 @@ class InstructionProfileTests(unittest.TestCase):
                     if profile != "axon-work-computer":
                         self.assertNotIn("ledger", text)
 
-    def test_personal_escalation_is_native_t3_and_never_lead_asks(self):
+    def test_personal_escalation_and_personal_rules_stay_off_work_and_termux(self):
         for name, template in {**TEMPLATES, "cursor": CURSOR, "worker": WORKER}.items():
             for profile in ("personal", "axon-work-computer", "termux"):
                 with self.subTest(harness=name, profile=profile):
                     text = render(template, profile)
-                    self.assertEqual(text.count(PERSONAL_ESCALATION_HEADING), int(profile == "personal"))
-                    self.assertEqual(text.count(MAIN_INBOX_HEADING), int(profile == "personal"))
+                    is_personal = int(profile == "personal")
+                    self.assertEqual(text.count(PERSONAL_ESCALATION_HEADING), is_personal)
+                    self.assertEqual(text.count(SENT_ALREADY), is_personal)
+                    self.assertEqual(text.count(MAIN_INBOX_HEADING), is_personal)
+                    self.assertEqual(text.count(PERSONAL_TESTS), is_personal)
+                    self.assertEqual(text.split("\n").count(NO_SANDBOX), is_personal)
+                    self.assertEqual(text.count(MAIN_RULE), is_personal)
+                    self.assertEqual(text.count(SCOUT_LINE), is_personal)
+                    for token in MAIN_INBOX_TOKENS:
+                        self.assertGreaterEqual(text.count(token), is_personal, token)
+                        if not is_personal:
+                            self.assertEqual(text.count(token), 0, f"{token} reached {profile}")
                     self.assertEqual(text.count("does not ask me directly"), 1)
                     self.assertNotIn("lead asks", text)
                     if profile != "axon-work-computer":
                         self.assertNotIn("a lead records the decision", text)
+                    else:
+                        self.assertNotIn("| Main |", text)
+                        self.assertNotIn("Scout", text)
 
     def test_gemini_render_is_personal_only_and_native_t3(self):
         # dot_gemini/GEMINI.md.tmpl has no profile branches (it is ignored on every other profile in .chezmoiignore), so only personal is rendered.
         text = render(GEMINI, "personal")
         self.assertEqual(text.count(PERSONAL_ESCALATION_HEADING), 1)
         self.assertEqual(text.count(MAIN_INBOX_HEADING), 1)
+        self.assertEqual(text.count(PERSONAL_TESTS), 1)
+        self.assertEqual(text.split("\n").count(NO_SANDBOX), 1)
+        self.assertEqual(text.count(MAIN_RULE), 1)
+        for token in MAIN_INBOX_TOKENS:
+            self.assertIn(token, text)
         self.assertNotIn("ledger", text)
         self.assertIn(".local/share/agent-harness/canonical/skills/main-inbox", (ROOT / ".chezmoiignore").read_text(encoding="utf-8"))
 
@@ -218,6 +257,7 @@ class InstructionProfileTests(unittest.TestCase):
                 with self.subTest(harness=name, profile=profile):
                     text = render(template, profile)
                     self.assertEqual(text.count(BAR_HEADING), 1)
+                    self.assertEqual(text.count(WORK_NO_ROW_LINE), int(profile == "axon-work-computer"))
                     self.assertEqual(text.count(BAR_TABLE_HEADING), 1)
                     self.assertLess(text.index(BAR_HEADING), text.index(BAR_TABLE_HEADING))
                     for row in BAR_ROWS[profile]:

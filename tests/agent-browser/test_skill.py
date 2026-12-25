@@ -12,6 +12,7 @@ from test_render import ROOT, chezmoi
 
 TMPL = ROOT / "dot_local/share/agent-harness/canonical/skills/using-browse/SKILL.md.tmpl"
 WORK_INTRO = "Work Mac. Never use personal accounts, personal 1Password, Beeper or Gmail. If a site needs a sign-in, a code or an approval you do not have, stop and ask your lead."
+PERSONAL_NO_WORK_SITE = "No work site and no work login unless Michael asked for exactly that; never the work Mac."
 
 
 def render(profile, os_name):
@@ -23,6 +24,7 @@ class UsingBrowseSkillTest(unittest.TestCase):
         text = render("personal", "linux")
         self.assertIn("agent-desktop focus chromium", text)
         self.assertIn("## 1Password rules", text)
+        self.assertIn(PERSONAL_NO_WORK_SITE, text)
 
     def test_personal_linux_puts_the_password_only_into_the_right_field(self):
         # The guide's own command, with a stand-in for `op` and one for `browse` that runs the script on a made-up page.
@@ -59,7 +61,7 @@ new (Object.getPrototypeOf(async () => {}).constructor)('ref', code)(ref).then(c
 
     def test_personal_macos_focuses_chrome_and_keeps_the_personal_text(self):
         text = render("personal", "darwin")
-        for want in ('agent-desktop focus "Google Chrome"', "agent-desktop key x cmd shift", "~/Downloads", "## 1Password rules"):
+        for want in ('agent-desktop focus "Google Chrome"', "agent-desktop key x cmd shift", "~/Downloads", "## 1Password rules", PERSONAL_NO_WORK_SITE):
             self.assertIn(want, text)
 
     def test_the_work_mac_has_no_personal_instruction(self):

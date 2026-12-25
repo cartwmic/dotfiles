@@ -1,4 +1,4 @@
-"""The test record of the two work-profile scripts lists only the files that a run itself added, changed or removed.
+"""The test record of the work-profile settings script lists only the files that a run itself added, changed or removed.
 
 tests/support/golden_effects.py records each run, tests/golden-effects holds the records, and scripts/golden-effects.py compares the two on
 macOS. This test runs on every pull request (tests/profiles is in the guard job). It runs a small stand-in script through the real recorder
@@ -21,7 +21,8 @@ import golden_effects  # noqa: E402  (install() is not called: the test calls th
 
 COMPARE = ROOT / "scripts/golden-effects.py"
 BIG = "a line of a source file\n" * 30  # over 256 characters: the record never holds this text itself
-SCRIPT = """cd "$HOME"
+SCRIPT = """# Work mode (axon-work-computer)
+cd "$HOME"
 printf 'after\\n' > changed.txt
 printf 'new\\n' > added.txt
 rm removed.txt
@@ -42,7 +43,7 @@ class RecordOfOneRun(unittest.TestCase):
         self.addCleanup(setattr, golden_effects, "DIR", golden_effects.DIR)
 
     def record(self, name, big=BIG, unused="unused\n"):
-        """Run the script once on a fresh scratch home, as the work-mac tests do, and return the folder with its record."""
+        """Run the work-mode stand-in script once on a fresh scratch home and return the folder with its record."""
         base, capture = self.tmp / name / "base", self.tmp / name / "capture"
         home = base / "home"
         (home / "source").mkdir(parents=True)
@@ -52,10 +53,8 @@ class RecordOfOneRun(unittest.TestCase):
             (home / rel).write_text(text)
             (home / rel).chmod(0o644)
         (home / "link").symlink_to("changed.txt")
-        script = base / "work-mac-instances.sh"
-        script.write_text(SCRIPT)
         golden_effects.DIR = str(capture)
-        done = golden_effects._run(["sh", str(script)], capture_output=True, text=True, env=dict(os.environ, HOME=str(home)))
+        done = golden_effects._run(["sh", "-c", SCRIPT], capture_output=True, text=True, env=dict(os.environ, HOME=str(home)))
         self.assertEqual((done.returncode, done.stderr), (0, ""))
         return capture
 
@@ -75,21 +74,21 @@ class RecordOfOneRun(unittest.TestCase):
         os.umask(umask)
         new = oct(0o666 & ~umask)
         rows = self.rows(self.record("one"))
-        checksum = rows.pop("home/rendered.txt")
+        checksum = rows.pop("rendered.txt")
         self.assertRegex(checksum[1], "^<sha256 [0-9a-f]{64}>$")
         self.assertEqual(rows, {
-            "home/added.txt": (new, "new\n"),
-            "home/applied.txt": (new, "<copy of home/source/big.txt>"),
-            "home/changed.txt": ("0o644", "after\n"),
-            "home/empty/": ("dir", ""),
-            "home/link": ("link", "added.txt"),
-            "home/mode.sh": ("0o755", "true\n"),
-            "home/removed.txt": ("removed", ""),
+            "added.txt": (new, "new\n"),
+            "applied.txt": (new, "<copy of source/big.txt>"),
+            "changed.txt": ("0o644", "after\n"),
+            "empty/": ("dir", ""),
+            "link": ("link", "added.txt"),
+            "mode.sh": ("0o755", "true\n"),
+            "removed.txt": ("removed", ""),
         })
 
     def test_an_edit_to_a_copied_file_changes_only_the_result_made_from_it(self):
         one, two = self.rows(self.record("one")), self.rows(self.record("two", big=BIG + "an edit\n"))
-        self.assertEqual({path for path in one if one[path] != two[path]}, {"home/rendered.txt"})
+        self.assertEqual({path for path in one if one[path] != two[path]}, {"rendered.txt"})
         self.assertEqual(set(one), set(two))
 
     def test_edits_to_files_that_change_no_result_leave_the_whole_record_the_same(self):
@@ -103,25 +102,25 @@ class RecordOfOneRun(unittest.TestCase):
         capture.mkdir()
         golden.mkdir()
         runs = [{"test": "t", "n": n, "rc": 0, "files": []} for n in range(10)]
-        saved = [dict(run, rc=1) for run in runs[:9]] + [dict(runs[9], files=[["home/late.txt", "0o644", ""]])]
+        saved = [dict(run, rc=1) for run in runs[:9]] + [dict(runs[9], files=[["late.txt", "0o644", ""]])]
         for folder, records in ((capture, runs), (golden, saved)):
-            (folder / "work-mac.jsonl").write_text("".join(json.dumps(record) + "\n" for record in records))
+            (folder / "work-mode.jsonl").write_text("".join(json.dumps(record) + "\n" for record in records))
         result = self.compare("check", capture, golden)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertIn("The record lists a file this run did not change: home/late.txt. Record it again with `scripts/golden-effects.py`.",
+        self.assertIn("The record lists a file this run did not change: late.txt. Record it again with `scripts/golden-effects.py`.",
                       result.stdout.splitlines())
 
     def test_the_compare_fails_and_names_a_listed_file_that_the_run_did_not_change(self):
         capture, golden = self.record("one"), self.tmp / "golden"
         self.assertEqual(self.compare("merge", capture, golden).returncode, 0)
         self.assertEqual(self.compare("check", capture, golden).returncode, 0)
-        file = golden / "work-mac.jsonl"
+        file = golden / "work-mode.jsonl"
         good = json.loads(file.read_text())
         for listed, message in (
-                (good["files"] + [["home/source/small.txt", "0o644", "small\n"]],
-                 "The record lists a file this run did not change: home/source/small.txt. Record it again with `scripts/golden-effects.py`."),
-                ([row for row in good["files"] if row[0] != "home/removed.txt"],
-                 "This run changed a file the record does not list: home/removed.txt.")):
+                (good["files"] + [["source/small.txt", "0o644", "small\n"]],
+                 "The record lists a file this run did not change: source/small.txt. Record it again with `scripts/golden-effects.py`."),
+                ([row for row in good["files"] if row[0] != "removed.txt"],
+                 "This run changed a file the record does not list: removed.txt.")):
             file.write_text(json.dumps(dict(good, files=sorted(listed)), sort_keys=True) + "\n")
             result = self.compare("check", capture, golden)
             self.assertEqual(result.returncode, 1, result.stdout + result.stderr)

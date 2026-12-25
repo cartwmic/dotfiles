@@ -1155,40 +1155,23 @@ collapses {"a":1,"a":2} to {"a":2,...} and the first
                 self.assertNotIn(name, lines[0])
 
 
-    _renders = {}  # (source, os) -> the personal render (see render_personal)
-    _home = None
-
     @classmethod
     def render_personal(cls, source, os_name):
-        """Render the template from `source` for the personal profile with the hub off, pretending to be os_name, in an empty home.
-        A render depends only on the source, the OS and that empty home (the same for every call, so a head and a base render are comparable),
-        so each (source, OS) pair is rendered once however many tests ask for it."""
-        key = (str(source), os_name)
-        if key not in cls._renders:
-            if cls._home is None:
-                cls._home = Path(tempfile.mkdtemp()) / "home"
-                cls._home.mkdir()
-                cls.addClassCleanup(shutil.rmtree, cls._home.parent, ignore_errors=True)
-            home = cls._home
-            with tempfile.TemporaryDirectory() as tmp:
-                cfg = Path(tmp) / "c.yaml"
-                cfg.write_text("""data:
-  profile: personal
-  hub:
-    enabled: false
-""")
-                folder = Path(source) / "dot_t3/private_userdata"
-                # The merge base may be older than the rename to modify_private_settings.json.tmpl (the file mode fix): take whichever name it has.
-                tpl = next(f for f in (folder / "modify_private_settings.json.tmpl", folder / "modify_settings.json.tmpl") if f.exists()).read_text()
-                src = source_slice.source_for(tpl) if Path(source) == REPO else source
-                r = subprocess.run(["chezmoi", "--source", str(src), "--config", str(cfg), "--config-format", "yaml",
-                                    "--destination", str(home), "execute-template", "--override-data",
-                                    json.dumps({"chezmoi": {"os": os_name}})],
-                                   input=tpl,
-                                   capture_output=True, text=True, timeout=120, env=dict(os.environ, HOME=str(home)))
-                assert r.returncode == 0, r.stderr
-            cls._renders[key] = r.stdout
-        return cls._renders[key]
+        """Render the T3 settings template from `source` for the personal profile with the hub off, pretending to be os_name, in an empty home."""
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            home.mkdir()
+            cfg = Path(tmp) / "c.yaml"
+            cfg.write_text("data:\n  profile: personal\n  hub:\n    enabled: false\n")
+            tpl = (Path(source) / "dot_t3/private_userdata/modify_private_settings.json.tmpl").read_text()
+            src = source_slice.source_for(tpl) if Path(source) == REPO else source
+            r = subprocess.run(["chezmoi", "--source", str(src), "--config", str(cfg), "--config-format", "yaml",
+                                "--destination", str(home), "execute-template", "--override-data",
+                                json.dumps({"chezmoi": {"os": os_name}})],
+                               input=tpl,
+                               capture_output=True, text=True, timeout=120, env=dict(os.environ, HOME=str(home)))
+            assert r.returncode == 0, r.stderr
+            return r.stdout
 
 
 # --- agent seat instances, the per-seat settings files, the shared MCP file and the reader helper ---

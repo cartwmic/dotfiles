@@ -2,7 +2,7 @@
 
 Two kinds of test. The apply tests run a real `chezmoi apply` into a scratch HOME, with a source dir that holds only a copy of .chezmoiremove
 (the full source pulls a GitHub archive on any apply). That source has no .chezmoiignore, so it proves the removal itself; FullSourceTest then dry-runs the removal against
-the full source, so the ignore rules are in play and a personal Mac or a work host loses nothing. The source tests read the repo: the retired files are gone and .chezmoiremove lists each one.
+the full source, so the ignore rules are in play and a personal Mac or a work host loses nothing.
 Run: python3 -m unittest discover -s tests/instances -v
 """
 import json

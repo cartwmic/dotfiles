@@ -51,7 +51,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/agent-browser/` | Browse render, skill and wrapper, `agent-download`, the retirement of agent-chrome (`test_retire_agent_chrome.py`) and the managed Chromium policy installer (`test_chromium_policy.py`) and `browser-1password` (`test_browser_1password.py`, Linux only). |
 | `tests/agent-cases/` | The `agent-cases` command with real git and a stand-in `t3`, the rules for a list, a key and a grade, and `scripts/render-review-brief`. The workflow is in `tests/t3-workflows/test_agent_cases_workflow.py`. |
 | `tests/agent-check/` | Black-box and conformance tests for agent-check (M1/M2). |
-| `tests/agent-desktop/` | `agent-desktop` on every computer: the Linux command, the macOS script, install step and kitty relay, the Windows (G14) bridge and files, the shared bad-call contract, the doc and the live-run record check. Needs PowerShell 7.7 or newer. |
+| `tests/agent-desktop/` | `agent-desktop` on every computer: the Linux command, the macOS script, install step and kitty relay, the Windows (G14) bridge and files, the shared bad-call contract, and the live-run record check. Needs PowerShell 7.7 or newer. |
 | `tests/agent-docker/` | Black-box tests for the agent docker config (docs/agent-docker.md). |
 | `tests/agent-events/` | The agent-events exporter's chezmoi setting (off by default). |
 | `tests/agent-host/` | The `agentHost.disableTimers` and `agentHost.removeCoordinatorHook` settings. |
@@ -84,8 +84,8 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/check-files-retired/` | The retired lock on the files of the safety checks and its ten-minute timer: an apply takes their files off and leaves the logs, and a script stops the timer before its units go. |
 | `tests/coordinator-helper-gate/` | Render dot_pi/private_agent/extensions/coordinator-helper-gate/config.json.tmpl for both desktop profiles with the real chezmoi. |
 | `tests/coordinator-pull-main/` | The daily pull of the work coordinator checkout. |
-| `tests/cost-reports-retired/` | The retired `session-cost` command, timer and Monday token audit: a real apply takes their files off the desktop and the agent host and leaves the collected data, a script stops the timer before its units go, and no other file names them. |
-| `tests/council/` | The council skill’s independent reviews, evidence checks and comparison of ideas. |
+| `tests/cost-reports-retired/` | The retired `session-cost` command, timer and Monday token audit: a real apply takes their files off the desktop and the agent host and leaves the collected data, and a script stops the timer before its units go. |
+| `tests/council/` | The council skill’s front matter and work-profile content guard. |
 | `tests/cursor/` | Cursor as a harness: `apply_harness_config.sh cursor` (MCP file, except `cursor-exclude.txt`, and skills, on both profiles), parity with the canonical files, the Shell guard, the artifact adapter hooks, the agent-check relay and `cursor-mcp-login`. |
 | `tests/decisions-scan/` | Black-box test for dot_local/bin/executable_decisions-scan with a scripted judge (DECISIONS_SCAN_JUDGE), so no model runs. |
 | `tests/deriving-readable-docs/` | The deriving-readable-docs skill's scripts (`assemble.py`, `slice.py`, `lint_main.py`, `check_citations.py`, `score.py`, `surfaces.py` and the rest), its SKILL.md and the logs they leave. |
@@ -119,7 +119,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/lead-turn-end/` | Where the lead's turn-end Stop hook is registered, and which sessions the script skips. |
 | `tests/leak-guard/` | `leak-guard` and the `gh` wrapper, as processes with a fake `claude` and a fake `gh`: the two layers and the Pi fallback, hidden terms, repo context, the installers, and the wrapper's budget, classification, policy, rewrites, log and PATH order. |
 | `tests/learnings-monitor/` | Proofs for the learnings-monitor Pi extension: core, profile render, UI and source preview. |
-| `tests/leaving-pr-comments/` | The leaving-pr-comments skill’s checks for attribution, duplicate replies and thread resolution. |
+| `tests/leaving-pr-comments/` | The leaving-pr-comments skill’s front matter and work-profile content guard. |
 | `tests/lint-timing-waits/` | `scripts/lint-timing-waits`: finds waits in test code that depend on the clock. |
 | `tests/live/` | Manual live proofs (shell scripts) that need a real cluster, a work Mac or a deployed harness; not a test suite. |
 | `tests/log-probe/` | Black-box test for dot_local/share/agent-harness/bin/executable_log-probe. |
@@ -148,7 +148,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/pnpm-store/` | pnpm's store directory on the Workshop volume. |
 | `tests/pr-body-check/` | The Plane key gate in `pr-body-check` (personal profile only) and the run without a coordinator checkout. |
 | `tests/pr-open/` | Black-box test for dot_local/bin/executable_pr-open.tmpl. |
-| `tests/pr-record/` | `pr-record` fills the PR record, and the reviewer brief reaches both desktop profiles. |
+| `tests/pr-record/` | `pr-record` fills the PR record. |
 | `tests/pr-redact/` | Black-box test for dot_local/bin/executable_pr-redact. |
 | `tests/pr-thread-reply/` | `pr-thread-reply` checks, posts and verifies comments and resolves eligible bot threads. |
 | `tests/prior-art-clone/` | Black-box tests for dot_local/bin/executable_prior-art-clone: the folder is deleted on exit, error and signal, the size cap stops a run, and only its own folder is deleted. Red controls cut each protection out of a copy; `mutate.sh` does the same to the real file, in a kgate pod. |
