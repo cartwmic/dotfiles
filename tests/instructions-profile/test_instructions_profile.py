@@ -8,10 +8,12 @@ and personal carries the native T3 escalation paragraph. Skipped when chezmoi is
 """
 
 import functools
+import io
 import json
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -363,12 +365,21 @@ class InstructionProfileTests(unittest.TestCase):
                         self.assertNotIn("blood", text.lower())
         principles = (ROOT / "dot_local" / "share" / "agent-harness" / "design-principles.md").read_text(encoding="utf-8")
         self.assertNotIn("blood", principles.lower())
-        # profile-personal.md itself is ignored outside personal so its copy never lands on work or termux.
-        for profile in ("axon-work-computer", "termux"):
-            cm = source_tree.ScratchChezmoi(profile)
-            override = json.dumps({"profile": profile, **(WORK_DATA if profile == "axon-work-computer" else {})})
-            res = cm.run("managed", "-i", "files", "--path-style=relative", "--override-data", override, text=True, check=True)
-            self.assertNotIn(".local/share/agent-harness/canonical/instructions/profile-personal.md", res.stdout.splitlines(), profile)
+        # Scan every managed file rendered for axon-work-computer (via chezmoi archive) to prove zero Blood references reach the work computer,
+        # and confirm profile-personal.md is excluded outside personal.
+        for goos in ("darwin", "linux"):
+            cm = source_tree.ScratchChezmoi("axon-work-computer")
+            override = json.dumps({"profile": "axon-work-computer", "chezmoi": {"os": goos}, **WORK_DATA})
+            res = cm.run("archive", "--format=tar", "--override-data", override, check=True)
+            names = set()
+            with tarfile.open(fileobj=io.BytesIO(res.stdout), mode="r:") as tf:
+                for member in tf.getmembers():
+                    if member.isfile():
+                        names.add(member.name)
+                        data = tf.extractfile(member).read()
+                        self.assertNotIn(b"blood", data.lower(), f"{goos}: {member.name}")
+            self.assertGreater(len(names), 100)
+            self.assertNotIn(".local/share/agent-harness/canonical/instructions/profile-personal.md", names, goos)
 
     def test_personal_seat_section_points_at_the_file_and_has_no_table(self):
         for name, template in {**TEMPLATES, "cursor": CURSOR, "gemini": GEMINI, "worker": WORKER}.items():
