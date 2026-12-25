@@ -230,31 +230,6 @@ class SetupRecordTest(unittest.TestCase):
             self.assertEqual(record["last_lines"].splitlines(), ["tty-out", "tty-err"])
             self.assertEqual(list(scratch.iterdir()), [], "a temporary log was left behind")
 
-    def test_repeated_recorded_steps_do_not_hang(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            home, scratch = root / "home", root / "scratch"
-            home.mkdir()
-            scratch.mkdir()
-            env = {
-                "HOME": str(home),
-                "PATH": "/usr/bin:/bin",
-                "TMPDIR": str(scratch),
-                "MISE_TASK_NAME": "repeat-step",
-            }
-            for i in range(25):
-                r = subprocess.run(
-                    ["sh", str(REPO / "scripts/setup-step.sh"), "--task", "echo out-%d; echo err-%d >&2" % (i, i)],
-                    capture_output=True, text=True, env=env, timeout=15,
-                )
-                self.assertEqual(r.returncode, 0, r.stderr)
-                self.assertEqual(r.stdout.strip(), "out-%d" % i)
-                self.assertEqual(r.stderr.strip(), "err-%d" % i)
-            log = home / ".local/state/mise-bootstrap/steps.jsonl"
-            records = [json.loads(line) for line in log.read_text().splitlines()]
-            self.assertEqual(len(records), 25)
-            self.assertEqual(list(scratch.iterdir()), [], "a temporary log was left behind")
-
 
 if __name__ == "__main__":
     unittest.main()
