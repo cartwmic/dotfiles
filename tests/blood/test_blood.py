@@ -74,6 +74,8 @@ class PinAndChangedTests(unittest.TestCase):
             "scripts/ci-install-tool.sh",
             "run_onchange_after_68_blood.sh.tmpl",
             "dot_config/mise/conf.d/blood-bin.toml",
+            "dot_local/bin/executable_blood-exec",
+            "dot_local/bin/executable_design-matrix",
         ):
             with self.subTest(path=path):
                 self.assertTrue(BLOOD_CHANGED.paths_touch_blood([path]))
