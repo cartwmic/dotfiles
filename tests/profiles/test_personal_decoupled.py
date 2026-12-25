@@ -98,8 +98,6 @@ class Allowlist(unittest.TestCase):
 
 
 class Tripwire(unittest.TestCase):
-    _proved_subproc = False
-
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp(prefix="personal-decoupled-"))
         self.addCleanup(shutil.rmtree, self.dir, True)
@@ -130,9 +128,8 @@ class Tripwire(unittest.TestCase):
 
     def hook(self, command, **env):
         payload = {"tool_name": "Bash", "cwd": str(self.home), "tool_input": {"command": command}}
-        if os.environ.get("CI_OLD_SUITE") != "1" and Tripwire._proved_subproc:
-            return inproc.run(self.hooks / "refuse_pattern_kill.py", input=json.dumps(payload), env=self.env(**env), cwd=self.home, timeout=30)
-        Tripwire._proved_subproc = True
+        if os.environ.get("CI_OLD_SUITE") != "1":
+            return inproc.run(self.hooks / "refuse_pattern_kill.py", input=json.dumps(payload), env=self.env(**env), cwd=self.home, timeout=30, command="refuse_pattern_kill.py")
         return subprocess.run([sys.executable, str(self.hooks / "refuse_pattern_kill.py")], input=json.dumps(payload),
                               capture_output=True, text=True, env=self.env(**env), timeout=30)
 

@@ -219,8 +219,6 @@ CLEAN = ["git status", "ls -la", "gh pr list", GATED]
 class WorkHookTest(Base):
     """The real hook, as the work profile renders it: `profile` and `coordinator-instance` from chezmoi, the scripts from the source."""
 
-    _proved_subproc = False
-
     def setUp(self):
         super().setUp()
         self.hooks = self.home / ".local/share/agent-harness/hooks"
@@ -237,9 +235,8 @@ class WorkHookTest(Base):
         env = {k: v for k, v in os.environ.items() if k not in ("AGENT_HARNESS_PROFILE", "AGENT_HARNESS_CONTAINER", "KUBECONFIG")}
         env.update(HOME=str(self.home), AGENT_HARNESS_GUARD_LOG=os.devnull)
         payload = {"tool_name": tool, "cwd": str(self.home), "tool_input": {"command": command}}
-        if os.environ.get("CI_OLD_SUITE") != "1" and WorkHookTest._proved_subproc:
-            return inproc.run(self.hooks / "refuse_pattern_kill.py", input=json.dumps(payload), env=env, cwd=self.home, timeout=30)
-        WorkHookTest._proved_subproc = True
+        if os.environ.get("CI_OLD_SUITE") != "1":
+            return inproc.run(self.hooks / "refuse_pattern_kill.py", input=json.dumps(payload), env=env, cwd=self.home, timeout=30, command="refuse_pattern_kill.py")
         return subprocess.run([sys.executable, str(self.hooks / "refuse_pattern_kill.py")], input=json.dumps(payload),
                               capture_output=True, text=True, env=env, timeout=30)
 

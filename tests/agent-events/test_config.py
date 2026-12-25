@@ -61,12 +61,13 @@ class Chezmoi:
         "dot_local/bin/executable_agent-events.tmpl",
     )
 
-    def run(self, *args, stdin=None, check=True, source=None):
-        if source is None:
-            if args[0] == "execute-template":
-                source = source_slice.apply_source() if stdin == IGNORE.read_text() else source_slice.source_for(stdin)
-            else:
-                source = source_slice.apply_source(*self.AGENT_EVENTS_KEEP)
+    def run(self, *args, stdin=None, check=True):
+        if args[0] == "execute-template":
+            source = source_slice.apply_source() if stdin == IGNORE.read_text() else source_slice.source_for(stdin)
+        elif args[0] == "managed":
+            source = source_slice.apply_source(*self.AGENT_EVENTS_KEEP)
+        else:
+            source = source_tree.source()
         r = subprocess.run(["chezmoi", "--source", str(source), "--config", str(self.cfg), "--config-format", "yaml",
                             "--destination", str(self.home), "--no-tty", *args],
                            input=stdin, capture_output=True, text=True, env=self.env, timeout=120)

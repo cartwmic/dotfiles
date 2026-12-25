@@ -355,8 +355,9 @@ class ApplyPathTest(unittest.TestCase):
 
 
 def cached_managed(profile, os_name=None):
-    """`chezmoi managed` for `(profile, os_name)` on an empty home, shared across processes via source_tree.managed() unless CI_OLD_SUITE=1."""
-    return list(source_tree.managed(profile, os_name=os_name))
+    """`chezmoi managed` for `(profile, os_name)` on an empty home with Env's t3Hub=true / hub=false data, shared across processes via source_tree.managed() unless CI_OLD_SUITE=1."""
+    extra_yaml = "  t3Hub:\n    enabled: true\n  hub:\n    enabled: false\n"
+    return list(source_tree.managed(profile, os_name=os_name, extra_yaml=extra_yaml))
 
 
 class CodexBlockTest(unittest.TestCase):
@@ -1612,63 +1613,48 @@ class SeatFilesRefreshTest(unittest.TestCase):
 class FleetFilesTest(unittest.TestCase):
     """~/.claude/fleet/*.json, rendered for the work computer, and ~/.claude/agents/reader.md."""
 
-    _seat_cache = {}
-    _work_env = None
-
-    @classmethod
-    def tearDownClass(cls):
-        if cls._work_env is not None:
-            cls._work_env.close()
-            cls._work_env = None
-        cls._seat_cache.clear()
-
     def render(self, env, source):
         return json.loads(env.render("dot_claude/fleet/%s.tmpl" % source))
 
-    def cached_work_render(self, source):
-        if os.environ.get("CI_OLD_SUITE") == "1":
-            env = fleet_env(WORK)
-            try:
-                return self.render(env, source)
-            finally:
-                env.close()
-        if FleetFilesTest._work_env is None:
-            FleetFilesTest._work_env = fleet_env(WORK)
-        if source not in FleetFilesTest._seat_cache:
-            FleetFilesTest._seat_cache[source] = self.render(FleetFilesTest._work_env, source)
-        return copy.deepcopy(FleetFilesTest._seat_cache[source])
-
     def test_every_seat_file_denies_its_tools_trims_skills_and_keeps_only_its_list(self):
         for profile in (WORK,):
-            for seat, keep in KEEP.items():
-                f = self.cached_work_render("seat-%s.json" % seat)
-                # the builder seat also carries its Stop hook (tests/stop-running-jobs); the lead's turn-end Stop hook is in the global settings, not here (tests/lead-turn-end); the coordinator seat carries its auto-compact window
-                # every seat file also names its seat in env (COORDINATOR_SEAT)
-                self.assertEqual(set(f), {"permissions", "syncClaudeAiSkills", "disableBundledSkills", "skillOverrides", "env"} | ({"hooks"} if seat in ("builder", "computer", "scout") else set()) | ({"advisorModel"} if seat == "builder" else set()) | ({"model", "modelSettings"} if seat == "scout" else set())
-                                 | ({"claudeMdExcludes"} if seat in WORKER_SEATS else set())
-                                 | ({"autoCompactWindow"} if seat == "coordinator" else set()), (profile, seat))
-                if seat == "coordinator":
-                    self.assertEqual(f["autoCompactWindow"], 200000, profile)
-                self.assertEqual(f["permissions"], {"deny": expected_deny(seat)}, (profile, seat))
-                for tool in COORDINATOR_KEEPS:
-                    self.assertNotIn(tool, f["permissions"]["deny"], (profile, seat, tool))
-                self.assertIs(f["syncClaudeAiSkills"], False)
-                # bundled skills stay on so the Workflow tool keeps its short text (workflow-authoring carries the reference); every other bundled skill is off
-                self.assertIs(f["disableBundledSkills"], False)
-                self.assertEqual(set(f["skillOverrides"].values()), {"off"})
-                # a seat that denies the Workflow tool has no use for workflow-authoring, so it is off there
-                # main-inbox is personal only: the seat files do not name it (.chezmoitemplates/fleet_seat)
-                canonical = set(CANONICAL) - {"main-inbox"}
-                self.assertEqual(set(f["skillOverrides"]), ((set(INSTALLED) | canonical | FROM_SOURCE) - keep) | BUNDLED_OFF | {"workflow-authoring"}, (profile, seat))
-                self.assertNotIn("synced", f["skillOverrides"])
+            env = fleet_env(profile)
+            try:
+                for seat, keep in KEEP.items():
+                    f = self.render(env, "seat-%s.json" % seat)
+                    # the builder seat also carries its Stop hook (tests/stop-running-jobs); the lead's turn-end Stop hook is in the global settings, not here (tests/lead-turn-end); the coordinator seat carries its auto-compact window
+                    # every seat file also names its seat in env (COORDINATOR_SEAT)
+                    self.assertEqual(set(f), {"permissions", "syncClaudeAiSkills", "disableBundledSkills", "skillOverrides", "env"} | ({"hooks"} if seat in ("builder", "computer", "scout") else set()) | ({"advisorModel"} if seat == "builder" else set()) | ({"model", "modelSettings"} if seat == "scout" else set())
+                                     | ({"claudeMdExcludes"} if seat in WORKER_SEATS else set())
+                                     | ({"autoCompactWindow"} if seat == "coordinator" else set()), (profile, seat))
+                    if seat == "coordinator":
+                        self.assertEqual(f["autoCompactWindow"], 200000, profile)
+                    self.assertEqual(f["permissions"], {"deny": expected_deny(seat)}, (profile, seat))
+                    for tool in COORDINATOR_KEEPS:
+                        self.assertNotIn(tool, f["permissions"]["deny"], (profile, seat, tool))
+                    self.assertIs(f["syncClaudeAiSkills"], False)
+                    # bundled skills stay on so the Workflow tool keeps its short text (workflow-authoring carries the reference); every other bundled skill is off
+                    self.assertIs(f["disableBundledSkills"], False)
+                    self.assertEqual(set(f["skillOverrides"].values()), {"off"})
+                    # a seat that denies the Workflow tool has no use for workflow-authoring, so it is off there
+                    # main-inbox is personal only: the seat files do not name it (.chezmoitemplates/fleet_seat)
+                    canonical = set(CANONICAL) - {"main-inbox"}
+                    self.assertEqual(set(f["skillOverrides"]), ((set(INSTALLED) | canonical | FROM_SOURCE) - keep) | BUNDLED_OFF | {"workflow-authoring"}, (profile, seat))
+                    self.assertNotIn("synced", f["skillOverrides"])
+            finally:
+                env.close()
 
     @pruned
     def test_every_seat_file_names_its_seat_in_env_and_only_there(self):
         # The coordinator repo's rules hook reads COORDINATOR_SEAT (Claude Code puts a settings `env` into the session's process environment) instead of asking T3 which seat the thread is.
         for profile in (WORK,):
-            for seat in sorted(KEEP) + ["homelab-chat"]:
-                f = self.cached_work_render("seat-%s.json" % seat)
-                self.assertEqual(f["env"], {"COORDINATOR_SEAT": seat}, (profile, seat))
+            env = fleet_env(profile)
+            try:
+                for seat in sorted(KEEP) + ["homelab-chat"]:
+                    f = self.render(env, "seat-%s.json" % seat)
+                    self.assertEqual(f["env"], {"COORDINATOR_SEAT": seat}, (profile, seat))
+            finally:
+                env.close()
 
     @pruned
     def test_no_seat_keeps_a_skill_named_like_a_bundled_one_that_every_seat_turns_off(self):

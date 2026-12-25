@@ -16,8 +16,9 @@ A text that names the source folder itself (`.chezmoi.sourceDir`, `.chezmoi.sour
 (no such template). tests/support/test_source_slice.py renders each template the converted suites use from the
 full copy and from its slice and requires the same output and exit code.
 
-Not for `managed`, a bare `apply` or `status`, or a test of `.chezmoiignore` across the tree: those read the whole source, so they stay on
-`source_tree.source()`. `keep=` adds source files by hand, for a call that reads a target (`cat`, `apply PATH`) and so needs its source file.
+Not for whole-tree `managed`, a bare `apply` or `status`, or a container-mode `.chezmoiignore` test that globs `run_*`: those stay on
+`source_tree.source()`. `keep=` adds source files by hand, and `apply_source(*keep)` builds a slice with `.chezmoiignore`'s templates and
+`keep` for targeted `apply PATH`, `cat PATH`, or non-container `.chezmoiignore` checks.
 """
 import atexit
 import hashlib

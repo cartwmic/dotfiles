@@ -468,22 +468,16 @@ class CloneTreeAndManagedTest(unittest.TestCase):
     @unittest.skipUnless(shutil.which("chezmoi"), "needs chezmoi")
     def test_managed_shares_across_calls_under_shared_root(self):
         with tempfile.TemporaryDirectory() as tmp:
-            old_val = os.environ.get("DOTFILES_TEST_SOURCE_DIR")
-            os.environ["DOTFILES_TEST_SOURCE_DIR"] = tmp
-            try:
-                source_tree._managed_cache.clear()
-                first = source_tree.managed("termux")
-                self.assertTrue(first)
-                self.assertTrue(list(Path(tmp).glob("managed-*")))
-                source_tree._managed_cache.clear()
-                second = source_tree.managed("termux")
-                self.assertEqual(first, second)
-            finally:
-                source_tree._managed_cache.clear()
-                if old_val is None:
-                    os.environ.pop("DOTFILES_TEST_SOURCE_DIR", None)
-                else:
-                    os.environ["DOTFILES_TEST_SOURCE_DIR"] = old_val
+            env = {k: v for k, v in os.environ.items() if k != "CI_OLD_SUITE"}
+            env["DOTFILES_TEST_SOURCE_DIR"] = tmp
+            code = "import json, sys; sys.path.insert(0, %r); import source_tree; print(json.dumps(list(source_tree.managed('termux'))))" % str(Path(__file__).resolve().parent)
+            first = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, timeout=120)
+            self.assertEqual(first.returncode, 0, first.stderr)
+            self.assertTrue(list(Path(tmp).glob("managed-*")))
+            second = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, timeout=120)
+            self.assertEqual(second.returncode, 0, second.stderr)
+            self.assertEqual(first.stdout, second.stdout)
+            self.assertTrue(json.loads(first.stdout))
 
 
 if __name__ == "__main__":

@@ -83,10 +83,9 @@ def clone_tree(src, dst):
 _managed_cache = {}
 
 
-def managed(profile, os_name=None, extra_args=()):
-    """`chezmoi managed` on the no-network source for `(profile, os_name, extra_args)` in an empty home, shared across processes via DOTFILES_TEST_SOURCE_DIR."""
-    extra = tuple(str(a) for a in extra_args)
-    key = (profile, os_name, extra)
+def managed(profile, os_name=None, extra_yaml=""):
+    """`chezmoi managed` on the no-network source for `(profile, os_name, extra_yaml)` in an empty home, shared across processes via DOTFILES_TEST_SOURCE_DIR."""
+    key = (profile, os_name, extra_yaml)
     use_cache = os.environ.get("CI_OLD_SUITE") != "1"
     if use_cache:
         with _lock:
@@ -98,11 +97,10 @@ def managed(profile, os_name=None, extra_args=()):
             home = Path(tmp) / "home"
             home.mkdir()
             cfg = Path(tmp) / "chezmoi.yaml"
-            cfg.write_text("data:\n  profile: %s\n" % profile)
+            cfg.write_text("data:\n  profile: %s\n%s" % (profile, extra_yaml))
             cmd = ["chezmoi", "--source", str(source()), "--config", str(cfg), "--config-format", "yaml", "--destination", str(home), "managed"]
             if os_name:
                 cmd += ["--override-data", json.dumps({"chezmoi": {"os": os_name}})]
-            cmd += list(extra)
             r = subprocess.run(cmd, capture_output=True, text=True, env=chezmoi_env(home), timeout=120)
         if r.returncode:
             raise AssertionError("chezmoi managed (%s) failed: %s" % (profile, r.stderr))
@@ -110,7 +108,7 @@ def managed(profile, os_name=None, extra_args=()):
 
     shared = shared_root() if use_cache else None
     if shared is not None:
-        digest = hashlib.sha256(json.dumps([profile, os_name, list(extra)], sort_keys=True).encode()).hexdigest()[:16]
+        digest = hashlib.sha256(json.dumps([profile, os_name, extra_yaml], sort_keys=True).encode()).hexdigest()[:16]
         folder = build_once(shared / ("managed-" + digest), lambda part, _final: (part / "out.txt").write_text(_run()))
         out = tuple((folder / "out.txt").read_text().split())
     else:
