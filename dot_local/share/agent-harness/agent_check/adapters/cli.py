@@ -207,7 +207,13 @@ def _sample_utility(log: Path, judge: OpenRouterDecisionAdapter, model: str) -> 
     return 2 if failed else 0
 
 
-def main(argv: Optional[List[str]] = None, *, clock: Callable[[], float] = time.monotonic) -> int:
+def main(
+    argv: Optional[List[str]] = None,
+    *,
+    clock: Callable[[], float] = time.monotonic,
+    transport: Optional[Callable] = None,
+    key_lookup: Optional[Callable[[bool], str]] = None,
+) -> int:
     started = clock()  # first: the stop deadline counts the key lookup that the adapter's constructor does
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -346,7 +352,7 @@ def main(argv: Optional[List[str]] = None, *, clock: Callable[[], float] = time.
 
         def retrying_classifier() -> RetryingClassifier:
             return RetryingClassifier(
-                OpenRouterDecisionAdapter(timeout_s=args.timeout, **adapter_limits_kw),
+                OpenRouterDecisionAdapter(timeout_s=args.timeout, transport=transport, key_lookup=key_lookup, **adapter_limits_kw),
                 timeout_s=args.timeout,
                 deadline_s=args.deadline,
                 started_at=started if args.cmd == "stop" else None,
