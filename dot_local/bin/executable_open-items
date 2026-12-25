@@ -373,6 +373,7 @@ def attach_folds(entries, folded):
                     "runId": run_id,
                     "rule": rule,
                     "question": by_run[run_id]["question"],
+                    **({"item": by_run[run_id]["item"]} if by_run[run_id].get("item") else {}),
                     **({"missing": by_run[run_id]["missing"]} if by_run[run_id].get("missing") else {}),
                 }
                 for run_id, (key, rule) in folded.items() if key == item["key"]

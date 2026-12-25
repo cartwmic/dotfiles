@@ -11,7 +11,9 @@ pub struct RunError { pub detail: str }
 @derive(std.Json)
 priv struct SeatModelsFile { pub lead_rotation: Option<Vec<RotationEntry>>, pub lead: Option<RotationEntry>, pub reviewers: Option<Vec<RotationEntry>> }
 @derive(std.Json)
-priv struct OpenItemRow { pub kind: str = "", pub item: Option<str> }
+priv struct FoldedCardRow { pub item: Option<str> }
+@derive(std.Json)
+priv struct OpenItemRow { pub kind: str = "", pub item: Option<str>, pub folded_cards: Vec<FoldedCardRow> = [] }
 @derive(std.Json)
 priv struct WorkflowsRow { pub action: str = "", @std.Json(rename: "test") pub is_test: Option<bool>, pub utc: Option<str>, @std.Json(rename: "checkedAt") pub checked_at: Option<str>, pub allowances: Option<Vec<AllowanceRow>> }
 @derive(std.Json)
@@ -28,6 +30,8 @@ pub struct LogRow {
     pub reading_utc: Option<str>
     pub waiting_count: u64 = 0
     pub owner_wait_count: u64 = 0
+    @std.Json(omit_empty: true)
+    pub owner_waits: Option<Vec<str>>
     pub duration_ms: u64 = 0
     @std.Json(omit_empty: true)
     pub wait_reasons: Option<Vec<str>>
@@ -154,7 +158,17 @@ pub fn format_table(r: PickReport) -> str {
         out.push("\nSkipped:\n")
         for sk in r.skipped { out.push("  ${sk.key}: ${sk.reason}\n") }
     }
-    out.push("\nWaiting (${r.waiting.len()} ready, ${r.owner_wait_count} waiting on owner):\n")
+    out.push("\nWaiting (${r.waiting.len()} ready, ${r.owner_wait_count} waiting on owner")
+    if !r.owner_waits.is_empty() {
+        out.push(": ")
+        let idx: u64 = 0
+        for hw in r.owner_waits {
+            if idx > 0u64 { out.push(", ") }
+            out.push(hw)
+            idx += 1u64
+        }
+    }
+    out.push("):\n")
     for w in r.waiting {
         let due = match w.target_date { .Some(d) => " due $d", .None => "" }
         let urg = if w.priority == "urgent" { " [urgent]" } else { "" }
@@ -222,7 +236,16 @@ priv fn execute(cli: CliArgs, now_ts: std.time.Timestamp) -> PickReport needs { 
     let oi_rows = try { std.json.decode<Vec<OpenItemRow>>(oi_json)? } catch { e => fail RunError { detail: "open-items JSON: ${e.format()}" } }
     let owner_waits: Set<str> = Set.new()
     for r in oi_rows {
-        if r.kind == "card" && r.item is .Some(k) && !k.trim().is_empty() { let _ = owner_waits.insert(std.text.ascii_upper_str(k.trim())) }
+        if r.kind == "card" && r.item is .Some(k) {
+            if extract_plane_key(k) is .Some(pk) { let _ = owner_waits.insert(pk) }
+            else if !k.trim().is_empty() { let _ = owner_waits.insert(std.text.ascii_upper_str(k.trim())) }
+        }
+        for fc in r.folded_cards {
+            if fc.item is .Some(k) {
+                if extract_plane_key(k) is .Some(pk) { let _ = owner_waits.insert(pk) }
+                else if !k.trim().is_empty() { let _ = owner_waits.insert(std.text.ascii_upper_str(k.trim())) }
+            }
+        }
     }
 
     let (reading_utc, allowances) = latest_allowances(read_tail(env_or("LEAD_NEXT_WORKFLOWS_LOG", std.path.join(ops, "workflows.jsonl")), WORKFLOWS_TAIL_BYTES) ?? "")
@@ -267,7 +290,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
     let cli = try { parse_args(raw_args)? } catch {
         e => {
             std.sys.Stdio.eprintln("lead-next: ${e.detail}")
-            append_log(log_path, LogRow { utc, action_id, format: raw_fmt, outcome: "usage-error", pick_item: .None, pick_model: .None, reading_utc: .None, duration_ms: timer.elapsed_ms(), wait_reasons: .None, error: .Some(e.detail) })
+            append_log(log_path, LogRow { utc, action_id, format: raw_fmt, outcome: "usage-error", pick_item: .None, pick_model: .None, reading_utc: .None, owner_waits: .None, duration_ms: timer.elapsed_ms(), wait_reasons: .None, error: .Some(e.detail) })
             return 2
         }
     }
@@ -291,13 +314,14 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
                 for m in rep.models { rs.push("${m.name}: ${m.reason}") }
                 .Some(rs)
             } else { .None }
-            append_log(log_path, LogRow { utc, action_id, format: fmt, outcome, pick_item: item_key, pick_model: model_name, reading_utc: rep.reading_utc.clone(), waiting_count: rep.waiting.len(), owner_wait_count: rep.owner_wait_count, duration_ms: timer.elapsed_ms(), wait_reasons: reasons, error: .None })
+            let logged_waits: Option<Vec<str>> = if rep.owner_waits.is_empty() { .None } else { .Some(rep.owner_waits.clone()) }
+            append_log(log_path, LogRow { utc, action_id, format: fmt, outcome, pick_item: item_key, pick_model: model_name, reading_utc: rep.reading_utc.clone(), waiting_count: rep.waiting.len(), owner_wait_count: rep.owner_wait_count, owner_waits: logged_waits, duration_ms: timer.elapsed_ms(), wait_reasons: reasons, error: .None })
             let text = if cli.as_json { "${std.json.encode(rep)}\n" } else { format_table(rep) }
             try { std.sys.Stdio.write_out(text)?; 0 } catch { std.sys.IoError { .. } => 1 }
         },
         .Err(err) => {
             std.sys.Stdio.eprintln("lead-next: ${err.detail}")
-            append_log(log_path, LogRow { utc, action_id, format: fmt, outcome: "error", pick_item: .None, pick_model: .None, reading_utc: .None, duration_ms: timer.elapsed_ms(), wait_reasons: .None, error: .Some(err.detail) })
+            append_log(log_path, LogRow { utc, action_id, format: fmt, outcome: "error", pick_item: .None, pick_model: .None, reading_utc: .None, owner_waits: .None, duration_ms: timer.elapsed_ms(), wait_reasons: .None, error: .Some(err.detail) })
             1
         },
     }

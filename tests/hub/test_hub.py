@@ -139,6 +139,7 @@ def render(path, case, home=None):
     text = re.sub(r"(?m)^AUTO_COMPACT_WINDOWS=.*$", "AUTO_COMPACT_WINDOWS='{}'", text)
     text = re.sub(r"(?m)^ENV_VARS=.*$", "ENV_VARS='{}'", text)  # the CLAUDE_CODE_FIZZY_GROVE environment entry is tests/t3-hub's too
     text = text.replace("\n  | .workflowsEnabled = true", "")  # the personal merge's workflows switch is tests/t3-hub's too
+    text = text.replace("\n  | del(.backgroundCompactionEnabled)", "")  # AGENT-506: tests/t3-hub covers it
     out = re.sub(r"(?m)^IDLE_COMPACTION=.*$", "IDLE_COMPACTION=''", text)
     if os.environ.get("CI_OLD_SUITE") != "1":
         _RENDER_CACHE[key] = out

@@ -475,6 +475,19 @@ class LinuxSettingsTest(unittest.TestCase):
         off["workflowsEnabled"] = False
         self.assertIs(json.loads(run_script(script, json.dumps(off)))["workflowsEnabled"], True)
 
+    def test_background_compaction_is_turned_off_and_kept_off_on_personal_machines(self):
+        """AGENT-506: personal machines remove backgroundCompactionEnabled (T3 default is false and stripDefaultServerSettings omits it); work profile is untouched."""
+        for chezmoi_os in ("darwin", "linux"):
+            with self.subTest(chezmoi_os):
+                script, _ = self.render(chezmoi_os)
+                self.assertNotIn("backgroundCompactionEnabled", json.loads(run_script(script, FIXTURE)))
+                on = {**json.loads(FIXTURE), "backgroundCompactionEnabled": True}
+                self.assertNotIn("backgroundCompactionEnabled", json.loads(run_script(script, json.dumps(on))))
+                explicit_false = {**json.loads(FIXTURE), "backgroundCompactionEnabled": False}
+                self.assertNotIn("backgroundCompactionEnabled", json.loads(run_script(script, json.dumps(explicit_false))))
+        work_script = render_template(REPO, "modify_private_settings.json.tmpl", profile="axon-work-computer", os_name="darwin")
+        self.assertNotIn("backgroundCompactionEnabled", work_script[work_script.index("\nset -eu\n"):])
+
     def test_a_chat_stopped_by_a_usage_limit_goes_on_by_itself_on_the_one_desktop_and_nowhere_else_here(self):   # the agent host and the stewards' pods: tests/container-mode
         for host, chezmoi_os, expected in (("omarchy", "linux", True), ("a-test-host", "linux", None), ("omarchy", "darwin", None)):
             with self.subTest((host, chezmoi_os)):
@@ -1207,6 +1220,7 @@ collapses {"a":1,"a":2} to {"a":2,...} and the first
             for name in RETIRED_CLAUDE:
                 entries.pop(name, None)
             return match.group(1) + "='" + json.dumps(entries, separators=(",", ":")) + "'"
+        script = script.replace("\n  | del(.backgroundCompactionEnabled)", "")
         return re.sub(r"(?m)^(WANT|NAMES|ENV_VARS|AUTO_COMPACT_WINDOWS)='(.*)'$", remove_retired, script)
 
     @staticmethod
