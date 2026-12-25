@@ -104,6 +104,11 @@ class _Stage1StubHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(b"unavailable")
             return
+        if mode == "no_route":
+            self.send_response(404)
+            self.end_headers()
+            self.wfile.write(b'{"error":{"message":"No endpoints match your data policy"}}')
+            return
         if mode == "http500":
             self.send_response(500)
             self.end_headers()
@@ -296,6 +301,7 @@ class Stage1CliTests(unittest.TestCase):
         self.assertEqual(len(sent), 1)
         self.assertEqual([r["rule"] for r in self._logs()], list(stop["questions"]))
         self.assertEqual(sent[0]["model"], stop["model"])
+        self.assertIs(sent[0]["provider"]["zdr"], True)
         self.assertEqual(
             sent[0]["questions"],
             {qid: {"type": "noul", **question} for qid, question in stop["questions"].items()},
@@ -311,6 +317,7 @@ class Stage1CliTests(unittest.TestCase):
         self.assertEqual(len(sent_serial), 2)
         for request, (qid, question) in zip(sent_serial, stop["questions"].items()):
             self.assertEqual(request["model"], stop["model"])
+            self.assertIs(request["provider"]["zdr"], True)
             self.assertEqual(request["questions"], {qid: {"type": "noul", **question}})
 
     def test_one_adapter_keeps_its_opener_so_the_tls_certificates_are_loaded_once(self):
@@ -378,6 +385,19 @@ class Stage1CliTests(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 validate_api_base(bad_url, allow_loopback=True)
+
+    def test_no_zero_retention_route_allows_reply_without_relaxing_privacy(self):
+        _Stage1StubHandler.mode = "no_route"
+        msg = self.root / "reply.txt"
+        msg.write_text("The build passed 3 checks.")
+        result = self._run("stop", "--message-file", str(msg))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(_Stage1StubHandler.requests_seen), 1)
+        body = _Stage1StubHandler.requests_seen[0]["body"]
+        self.assertIs(body.get("provider", {}).get("zdr"), True)
+        errors = [row for row in self._logs() if row["outcome"] == "error-let-through"]
+        self.assertEqual(len(errors), 1)
+        self.assertIn("404", errors[0]["error"])
 
     def test_malformed_replies_redirects_and_identity_drift_are_permanent_errors(self):
         msg = self.root / "bad.txt"

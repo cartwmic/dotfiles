@@ -382,6 +382,7 @@ class OpenRouterDecisionAdapter:
         payload = json.dumps(
             {
                 "model": model,
+                "provider": {"zdr": True},
                 "state": {"text": text},
                 "questions": {
                     key: {
