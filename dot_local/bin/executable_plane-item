@@ -2,7 +2,7 @@
 """plane-item: put a request on the board of the personal Plane (https://plane.internal.cartwmic.com), and read, comment on and finish it.
 
 usage: plane-item add PROJECT --title TITLE (--words WORDS | --words -) --said REF [--said REF ...] --finished-when WHEN --who WHO [--parent PROJECT-SEQ] [--state STATE] [--priority PRIORITY]
-       plane-item transition PROJECT-SEQ --state STATE [--group GROUP] [--owner-has TEXT]
+       plane-item transition PROJECT-SEQ --state STATE [--group GROUP] [--owner-has TEXT] [--signed-off WORDS]
        plane-item exists PROJECT-SEQ
        plane-item show PROJECT-SEQ [--no-comments]
        plane-item comment PROJECT-SEQ (--text TEXT | --text - | --text-file FILE)
@@ -17,7 +17,8 @@ does it. `--parent` is the goal it belongs to, an item of the same project. It p
 
 A merge finishes nothing: `land` comments on the item and leaves it In Progress. An item is done when the owner has what they asked for. So a move to a state of the group `completed` is refused
 (exit 1) while a part of it, at any depth, is not completed or cancelled; without `--owner-has`, one text on what the owner now has, checked against their words, which becomes a comment; and while an approved or merged
-request of the item has no final report (`change closeout`). An approved request that was replaced later is closed by a closeout that says so. Cancelled needs none of this.
+request of the item has no final report (`change closeout`). An approved request that was replaced later is closed by a closeout that says so. A counted failure (a comment `Counted by:`) is also
+refused until the newest Monday page has seen it fall since its case (mistakes-report/README.md). The owner alone can finish one without that: `--signed-off` takes their words and the id of their message, which become a line of the comment. Cancelled needs none of this.
 
 `show` prints one JSON object, `{"key", "title", "state", "group", "parent", "children", "description", "messages": [{"thread_id", "message_id"}], "off_t3", "comments": [{"id", "created_at", "text"}]}`, the parent (or null) and each child as `{"key", "title", "state", "group"}`, `description` as plain text, `messages` as the ordered unique `t3:<thread_id>/<message_id>` pointers from `Said:` lines in the description and comments, `off_t3` true when `messages` is empty and a `Said:` line starts with `off-t3:`, comments oldest first and read page by page (`--no-comments` skips them;
 `text` is Plane's comment HTML with tags removed). Exit 0 read it, 3 the project or the item is not there, 1 Plane could not be read. `comment` adds one comment (HTML-escaped
@@ -308,6 +309,25 @@ def unreported(item_ref):
     return found
 
 
+FINISHED = "What the owner now has, checked against their words:"
+SIGNED = "Closed by the owner:"
+
+
+def measured_fall(item_ref, comments):
+    """"" for an ordinary item. A failure that is counted (the comment `Counted by:`) is done when the newest published Monday report found that it may be: `fell` in its run record.
+    -> a line with this week's count, against which the report later sees whether it came back. docs: mistakes-report/README.md."""
+    if not any(line.strip().startswith("Counted by:") for c in comments for line in plain_text(c.get("comment_html")).splitlines()):
+        return ""
+    state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+    published = [row for row in json_lines(state / "mistakes-report/runs.jsonl") if row.get("published")]
+    counts = ((published[-1].get("failures") or {}).get("fell") or {} if published else {}).get(item_ref.upper())
+    begun = max((str(c.get("created_at") or "") for c in comments for line in plain_text(c.get("comment_html")).splitlines() if line.strip().startswith(("Given to:", "Has a case:", FINISHED))), default="")
+    if not counts or begun[:19] > str(published[-1].get("at"))[:19]:            # both are UTC. A page from before it was last given out or finished measured an earlier repair
+        raise Failure("%s is not done: it is a failure that is counted, and the newest Monday page does not say that it can be finished. It needs a `Given to:` line, a `Has a case: NAME` line that is not older than the newest `Given to:` and at least a week old, "
+                      "and a lower count than in the week before it was given out. Otherwise it stays open, or the owner says that it may be finished: --signed-off with their words and the id of their message" % item_ref, "a counted failure that has not fallen")
+    return "Happened %d times in the week it was finished." % (counts[1] or 0)
+
+
 def check_finished(item_ref, parts, owner_has):
     """Refuses Done until the owner has what they asked for."""
     still = [part for part in parts if part["group"] not in ("completed", "cancelled")]
@@ -322,7 +342,7 @@ def check_finished(item_ref, parts, owner_has):
         raise Failure("%s is not done until you say what the owner now has. Read their words in the item, check them against what is there, and add --owner-has TEXT" % item_ref, "no --owner-has")
 
 
-def transition(plane, item_ref, state_name, group=None, owner_has=None):
+def transition(plane, item_ref, state_name, group=None, owner_has=None, signed_off=None):
     """Moves the item; returns `moved` or `unchanged`."""
     match = ITEM.fullmatch(item_ref)
     project_id = plane.project(match.group(1))
@@ -331,6 +351,8 @@ def transition(plane, item_ref, state_name, group=None, owner_has=None):
     done = state.get("group") == "completed"
     if owner_has is not None and not done:
         raise Usage("--owner-has goes with a state that finishes the item, and %s does not" % state["name"])
+    if signed_off is not None and not (done and signed_off.strip()):
+        raise Usage("--signed-off takes the owner's words and goes with a state that finishes the item")
     if done:
         item, _, _, _, parts = family(plane, project_id, item_ref, states)
     else:
@@ -339,7 +361,8 @@ def transition(plane, item_ref, state_name, group=None, owner_has=None):
         return "unchanged"
     if done:
         check_finished(item_ref, parts, owner_has)
-        plane.add_comment(project_id, item["id"], comment_to_html("What the owner now has, checked against their words: " + owner_has.strip()))
+        proof = SIGNED + " " + signed_off.strip() if signed_off else measured_fall(item_ref, plane.comments(project_id, item["id"]))
+        plane.add_comment(project_id, item["id"], comment_to_html("\n".join(filter(None, [FINISHED + " " + owner_has.strip(), proof]))))
     plane.set_state(project_id, item["id"], state["id"])
     return "moved"
 
@@ -445,6 +468,7 @@ def parser():
     p.add_argument("--state", required=True, help='the state\'s name, for example "In Progress"')
     p.add_argument("--group", help="when no state has that name: the project's first state in this group (started, unstarted, completed, cancelled; unstarted falls back to backlog)")
     p.add_argument("--owner-has", metavar="TEXT", help="needed for Done: what the owner now has, checked against their words; it becomes a comment")
+    p.add_argument("--signed-off", metavar="WORDS", help="finishes a counted failure that was not measured to have fallen: the owner's words, and the id of their message")
     p = sub.add_parser("exists", help="exit 0 when PROJECT-SEQ is an item in Plane, 1 when it is not or Plane cannot be read")
     p.add_argument("item", help="PROJECT-SEQ, for example WORK-12")
     p = sub.add_parser("show", help="print the item's state, group and comments as JSON; exit 3 when the project or item is not there")
@@ -490,7 +514,7 @@ def main(argv=None):
             args.item, outcome = add(plane, args), "added"
             print("%s %s" % (args.item, outcome))
         else:
-            outcome = transition(plane, args.item, args.state, args.group, args.owner_has)
+            outcome = transition(plane, args.item, args.state, args.group, args.owner_has, args.signed_off)
             print("%s %s: %s" % (args.item, outcome, args.state))
         log(args, started, outcome, None)
         return 0

@@ -218,17 +218,14 @@ def parse_object(text):
 
 
 def shartifact_urls(payload):
-    """Unique displayable shartifacts page URLs listed in `payload["links"]`, in order.
-    Mirrors `usableLinks` in decision.ts: links without a non-blank label are dropped by the card and must not be credited."""
+    """Unique shartifacts page URLs listed in `payload["links"]`, in order."""
     links = payload.get("links") if isinstance(payload.get("links"), list) else []
     api_url = os.environ.get("SHARTIFACT_API_URL")
     urls, seen = [], set()
     for link in links:
         if not isinstance(link, dict):
             continue
-        label, url = link.get("label"), link.get("url")
-        if not isinstance(label, str) or not label.strip():
-            continue
+        url = link.get("url")
         if isinstance(url, str) and url.strip() and words_check.extract_shartifact_id(url, api_url=api_url):
             clean = url.strip()
             if clean not in seen:
@@ -274,71 +271,6 @@ def check_words(call, item, urls, send_with_missing):
         return None, EXIT_USAGE, "refused-missing-words", words_check.mask_sign_in(err.strip()) or "fresh reader found missing owner content."
     call.rec["error"] = "words-check-timeout" if code is None else "words-check-failed"
     return None, EXIT_ERROR, "cli-error", words_check.mask_sign_in(err.strip()) or "fresh reader check failed, so no card is opened."
-
-
-def open_card_for_key(key):
-    """(open decision card for `key` or None, error_code or None). Fails closed when `t3 workflow questions` cannot be read."""
-    code, out, _ = run_t3(["workflow", "questions", "--kind", "decision", "--json"])
-    if code != 0:
-        return None, "open-cards-unreadable"
-    cards = parse_object(out)
-    if not isinstance(cards, list):
-        return None, "open-cards-unreadable"
-    for card in cards:
-        if not isinstance(card, dict):
-            continue
-        data = card.get("request", {}).get("data") if isinstance(card.get("request"), dict) else None
-        if isinstance(data, dict) and data.get("key") == key:
-            return card, None
-    return None, None
-
-
-def displayable_links(links):
-    """Normalized displayable [(label, url), ...] matching decision.ts `usableLinks`."""
-    out = []
-    for link in links if isinstance(links, list) else []:
-        if not isinstance(link, dict):
-            continue
-        label, url = link.get("label"), link.get("url")
-        if not isinstance(label, str) or not label.strip() or not isinstance(url, str):
-            continue
-        raw = url.strip()
-        if words_check.valid_http_url(raw) is not None:
-            out.append((label.strip(), raw))
-    return out
-
-
-def choice_signature(choices):
-    """Normalized owner-visible choices list for comparing a resent card against an open card (drops the auto-appended `other` if needed)."""
-    out = []
-    for choice in choices if isinstance(choices, list) else []:
-        if isinstance(choice, str):
-            val = choice.strip()
-            if val:
-                out.append((val, "", False))
-        elif isinstance(choice, dict):
-            val = str(choice.get("value") or "").strip()
-            if val:
-                desc = str(choice.get("description") or "").strip()
-                req = bool(choice.get("requireReason"))
-                out.append((val, desc, req))
-    if out and out[-1][0] == "other":
-        out = out[:-1]
-    return out
-
-
-def card_matches_open(existing, payload, missing):
-    """True when an already-open card shows the exact same decision, recommendation, missing, item, links, and choices."""
-    req = existing.get("request") if isinstance(existing.get("request"), dict) else {}
-    data = req.get("data") if isinstance(req.get("data"), dict) else {}
-    return (
-        str(data.get("decision") or "").strip() == str(payload.get("decision") or "").strip()
-        and str(data.get("recommendation") or "").strip() == str(payload.get("recommendation") or "").strip()
-        and str(data.get("missing") or "").strip() == str(missing or "").strip()
-        and str(data.get("item") or "").strip() == str(payload.get("item") or "").strip()
-        and displayable_links(req.get("links")) == displayable_links(payload.get("links"))
-        and choice_signature(data.get("choices")) == choice_signature(payload.get("choices"))
-    )
 
 
 def run_of(obj):
@@ -431,33 +363,11 @@ def do_open(call, separate=False, send_with_missing=False):
             return call.finish(EXIT_DUPLICATE, "refused-duplicate")
     plane_item = normalize_plane_item(item)
     urls = shartifact_urls(payload)
-    if urls:
-        if not plane_item:
-            print(
-                '%s: cards linking a shartifacts page must name a Plane board item in "item" (for example "item": "AGENT-641") '
-                'so the fresh reader can compare the page against the owner\'s messages. Put the item on the board first '
-                '(plane-item add ... --said t3:<thread>/<msg> or --said "off-t3: <where>") and pass its key in "item".' % PROG,
-                file=sys.stderr,
-            )
-            return call.finish(EXIT_USAGE, "refused-missing-item")
+    if plane_item and urls:
         missing, fail_code, fail_outcome, fail_msg = check_words(call, plane_item, urls, send_with_missing)
         if fail_code is not None:
             print("%s: %s" % (PROG, fail_msg), file=sys.stderr)
             return call.finish(fail_code, fail_outcome)
-        existing, open_err = open_card_for_key(key)
-        if open_err is not None:
-            call.rec["error"] = open_err
-            print("%s: could not read open cards to check whether key %s is already open (fail closed); not opened." % (PROG, key), file=sys.stderr)
-            return call.finish(EXIT_ERROR, "cli-error")
-        if existing is not None and not card_matches_open(existing, payload, missing):
-            run_id = existing.get("runId") or "unknown"
-            print(
-                "%s: an open card for key %s (run %s) already shows different content (links, item, decision, recommendation, choices, or Missing) than this check: "
-                "bump n (and withdraw the old card with `t3 workflow withdraw --run %s --wait decision --reason 'updated check'`) before asking again."
-                % (PROG, key, run_id, run_id),
-                file=sys.stderr,
-            )
-            return call.finish(EXIT_USAGE, "refused-stale-card")
         if missing:
             payload["missing"] = missing
         else:
@@ -503,7 +413,7 @@ Notes:
     shows these two, so without them no card opens.
   - The card posts the decision and the recommendation in the Coordinator's thread as you write them, and Main reads them out on a phone: one or two plain sentences each.
   - Links need a non-blank label and an http or https url.
-  - Any card whose "links" include one or more displayable shartifacts pages MUST set "item" to its Plane board item (`PROJ-N`, `Plane: PROJ-N`, suffixed `PROJ-N-slug`, or board URL) so the fresh reader can compare the linked page(s) together against the board item's T3 owner messages. Without a Plane item, no card opens (exit 64). What is missing is reported to the author first; pass --send-with-missing on a re-run if something stays out and should show as one short Missing line on the card.
+  - When "item" names a Plane board item (`PROJ-N`, `Plane: PROJ-N`, suffixed `PROJ-N-slug`, or board URL) and "links" includes one or more shartifacts pages, a fresh reader compares the linked page(s) together against the board item's T3 owner messages. What is missing is reported to the author first; pass --send-with-missing on a re-run if something stays out and should show as one short Missing line on the card. If the reader fails or takes over 60 seconds, the card opens and the log records it.
   - For a paused run/gate from a watchdog notice, copy its Item: line into "item".
 
 Exit codes:

@@ -543,6 +543,14 @@ export function loadGateMovers(file: string): Record<string, GateMoverRow> | nul
   }
 }
 
+/** The phone-notice command: PHONE_NOTICE_BIN (a test's stand-in), else ~/.local/bin/phone-notice. */
+export function phoneNoticeBin(): string {
+  const override = process.env.PHONE_NOTICE_BIN;
+  if (override) return override;
+  const home = process.env.HOME || os.homedir();
+  return path.join(home, ".local/bin/phone-notice");
+}
+
 /**
  * The mover of one ask name: the single table key whose stem + suffix fully matches the name (`^(?:stem suffix)$`). Null when the table is missing, no key matches, or two do.
  * ask_ban.py and open-items apply the same rule; tests/t3-workflows/gate_mover_cases.json runs against all three. Pure.
@@ -626,6 +634,16 @@ export function makeAskOwner(T3: any, deps: { Effect: any; Schema: any; runComma
             ...retried,
             ...early,
           });
+          // Urgent owner questions trigger one best-effort phone notice immediately; if it fails, the ten-minute watchdog sends it.
+          const urgent = Boolean((askBase.data as Record<string, unknown> | undefined)?.urgent === true);
+          const ownerFacing = askBase.kind === "decision" || (table !== null && found?.mover !== "agent");
+          if (urgent && ownerFacing) {
+            const pbin = phoneNoticeBin();
+            if (fs.existsSync(pbin)) {
+              const args = ["check", "--json", "--urgent", "--key", `${ctx.run}:${name}`, "--question", stripPrivateReasons(askBase.title)];
+              yield* Effect.promise(() => runCommand(pbin, args, { timeout: 30_000 }));
+            }
+          }
           return { notified, startedAtMs, reason, ...(found ? { mover: found.mover } : {}) };
         }),
       );

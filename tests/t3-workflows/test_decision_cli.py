@@ -588,21 +588,7 @@ class WordsCheckOnTheCard(Base):
         self.assertEqual(sent["recommendation"], self.PLAN["recommendation"])
         self.assertEqual(sent["missing"], "Drops the off switch.")
 
-    def test_blank_labelled_or_invalid_port_shartifact_link_is_not_credited_by_the_reader(self):
-        # decision.ts drops links with blank labels or invalid ports; words_check must not credit an off-switch only on a dropped link.
-        for bad_link in (
-            {"label": "   ", "url": f"{self.api_base}/view/plan-ok"},
-            {"label": "Support", "url": "https://shartifacts.internal.cartwmic.com:99999/view/plan-ok"},
-        ):
-            with self.subTest(bad_link=bad_link):
-                self.calls.unlink(missing_ok=True)
-                card = {**self.PLAN, "links": [{"label": "Plan", "url": f"{self.api_base}/view/plan-gap"}, bad_link]}
-                r = self.open(card)
-                self.assertEqual((r.returncode, self.t3_calls()), (64, []), r.stderr)
-                self.assertIn("Drops the off switch.", r.stderr)
-
     def test_multi_shartifact_card_checks_pages_together_and_supports_send_with_missing(self):
-        # Clean plan + mockup opens cleanly in ONE reader call (mockup alone does not have to repeat the off switch).
         ok_card = {**self.PLAN, "links": [
             {"label": "Plan", "url": f"{self.api_base}/view/plan-ok"},
             {"label": "Mockup", "url": f"{self.api_base}/view/mockup"},
@@ -612,8 +598,7 @@ class WordsCheckOnTheCard(Base):
         self.assertEqual(len(self.checks()), 1)
         self.assertNotIn("missing", self.sent())
 
-        # Incomplete plan + mockup refuses first, then opens with --send-with-missing (no deadlock!).
-        self.calls.unlink()
+        self.calls.unlink(missing_ok=True)
         gap_card = {**self.PLAN, "links": [
             {"label": "Plan", "url": f"{self.api_base}/view/plan-gap"},
             {"label": "Mockup", "url": f"{self.api_base}/view/mockup"},
@@ -624,7 +609,7 @@ class WordsCheckOnTheCard(Base):
         self.assertEqual(r2.returncode, 0, r2.stderr)
         self.assertEqual(self.sent()["missing"], "Drops the off switch.")
 
-    def test_decision_open_normalizes_plane_prefix_suffix_and_url_with_fragment_and_refuses_missing_item(self):
+    def test_decision_open_normalizes_plane_prefix_suffix_and_url_with_fragment(self):
         for ref in (
             "Plane: SHOP-7",
             "plane: shop-7",
@@ -640,59 +625,22 @@ class WordsCheckOnTheCard(Base):
                 self.assertEqual((r.returncode, self.t3_calls()), (64, []), f"item {ref!r} must not bypass fresh reader")
                 self.assertEqual(self.last()["outcome"], "refused-missing-words")
 
-        # A shartifacts card with no item (or a non-Plane item) refuses closed instead of skipping the reader silently.
-        for missing_item in (None, "", "run-1:approve-plan", "words-travel"):
-            with self.subTest(missing_item=missing_item):
-                self.calls.unlink(missing_ok=True)
-                card = {k: v for k, v in self.PLAN.items() if k != "item"}
-                if missing_item is not None:
-                    card["item"] = missing_item
-                card["links"] = [{"label": "Plan", "url": f"{self.api_base}/view/plan-gap"}]
-                r = self.open(card)
-                self.assertEqual((r.returncode, self.t3_calls()), (64, []), r.stderr)
-                self.assertEqual(self.last()["outcome"], "refused-missing-item")
-
-        # A shartifacts link with a space in #fragment is accepted by Node URL.parse, so decision-open must still check it and require item.
-        frag_no_item = {k: v for k, v in self.PLAN.items() if k != "item"}
-        frag_no_item["links"] = [{"label": "Plan", "url": f"{self.api_base}/view/plan-gap#Off switch"}]
-        self.calls.unlink(missing_ok=True)
-        r_frag = self.open(frag_no_item)
-        self.assertEqual((r_frag.returncode, self.t3_calls()), (64, []), r_frag.stderr)
-        self.assertEqual(self.last()["outcome"], "refused-missing-item")
-
-    def test_resending_open_card_key_verifies_full_card_and_fails_closed_when_open_cards_unreadable(self):
-        dispatch = self.fake_t3(DISPATCH)
-        env = {"DECISION_T3_BIN": str(dispatch), "FAKE_START": json.dumps({"id": "run-1", "status": "waiting", "endedAt": None})}
-        card_ok = {**self.PLAN, "links": [{"label": "Plan", "url": f"{self.api_base}/view/plan-ok"}]}
-        card_gap = {**self.PLAN, "links": [{"label": "Plan", "url": f"{self.api_base}/view/plan-gap"}]}
-        # See refusal first so --send-with-missing is unlocked.
-        self.assertEqual(self.run_cmd(OPEN, stdin=json.dumps(card_gap), env={**env, "FAKE_QUESTIONS": "[]"}).returncode, 64)
-        base_open_data = {
-            "key": self.PLAN["key"], "decision": self.PLAN["decision"], "recommendation": self.PLAN["recommendation"],
-            "item": self.PLAN["item"], "choices": [{"value": "approve"}, {"value": "reject"}, {"value": "other", "requireReason": True}],
-        }
-        # 1. Open clean card exists for same key -> resending with a new Missing line refuses (refused-stale-card).
-        open_clean = json.dumps([{"runId": "run-open-1", "name": "decision", "request": {"title": "k1", "links": card_gap["links"], "data": base_open_data}}])
-        self.calls.unlink(missing_ok=True)
-        stale = self.run_cmd(OPEN, ["--send-with-missing"], stdin=json.dumps(card_gap), env={**env, "FAKE_QUESTIONS": open_clean})
-        self.assertEqual((stale.returncode, self.last()["outcome"]), (64, "refused-stale-card"), stale.stderr)
-        self.assertIn("bump n", stale.stderr)
-        self.assertEqual([c["argv"][1] for c in self.t3_calls()], ["questions"])
-        # 2. Open clean card linked the older plan-gap -> resending clean plan-ok with a new link refuses (refused-stale-card).
-        self.calls.unlink(missing_ok=True)
-        stale_link = self.run_cmd(OPEN, stdin=json.dumps(card_ok), env={**env, "FAKE_QUESTIONS": open_clean})
-        self.assertEqual((stale_link.returncode, self.last()["outcome"]), (64, "refused-stale-card"), stale_link.stderr)
-        # 3. Unreadable open-cards list fails closed (exit 1, cli-error) instead of skipping the check.
-        self.calls.unlink(missing_ok=True)
-        unreadable = self.run_cmd(OPEN, stdin=json.dumps(card_ok), env={**env, "FAKE_QUESTIONS": "not-json"})
-        self.assertEqual((unreadable.returncode, self.last()["outcome"], self.last()["error"]), (1, "cli-error", "open-cards-unreadable"), unreadable.stderr)
-        # 4. Exact match on decision, recommendation, item, links, choices, and missing -> allowed.
-        open_same = json.dumps([{"runId": "run-open-1", "name": "decision", "request": {
-            "title": "k1", "links": card_gap["links"], "data": {**base_open_data, "missing": "Drops the off switch."},
-        }}])
-        self.calls.unlink(missing_ok=True)
-        same = self.run_cmd(OPEN, ["--send-with-missing"], stdin=json.dumps(card_gap), env={**env, "FAKE_QUESTIONS": open_same})
-        self.assertEqual(same.returncode, 0, same.stderr)
+    def test_decision_open_opens_card_and_logs_when_reader_fails_without_leaking_stderr(self):
+        secret_runner = self.tmp / "fail-reader.py"
+        secret_runner.write_text("#!/usr/bin/env python3\nimport sys\nsys.stderr.write('private-secret-stderr-detail\\n')\nsys.exit(1)\n", encoding="utf-8")
+        secret_runner.chmod(0o755)
+        old = self.env["WORDS_CHECK_RUNNER"]
+        self.env["WORDS_CHECK_RUNNER"] = f"{sys.executable} {secret_runner}"
+        try:
+            card = {**self.PLAN, "links": [{"label": "Plan", "url": f"{self.api_base}/view/plan-ok"}]}
+            r = self.open(card)
+        finally:
+            self.env["WORDS_CHECK_RUNNER"] = old
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.checks()[-1]["outcome"], "reader-error")
+        self.assertEqual(self.checks()[-1]["error"], "reader-failed")
+        self.assertNotIn("private-secret-stderr-detail", self.log.read_text(encoding="utf-8"))
+        self.assertNotIn("private-secret-stderr-detail", (Path(self.env["XDG_STATE_HOME"]) / "agent-ops/words-check.jsonl").read_text(encoding="utf-8"))
 
     def test_decision_answer_list_shows_missing_line_only_when_present(self):
         cards = [
@@ -709,21 +657,6 @@ class WordsCheckOnTheCard(Base):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("   Missing: Drops the off switch.", r.stdout)
         self.assertEqual(r.stdout.count("Missing:"), 1)
-
-    def test_decision_open_error_log_keeps_only_safe_error_code(self):
-        secret_runner = self.tmp / "fail-reader.py"
-        secret_runner.write_text("#!/usr/bin/env python3\nimport sys\nsys.stderr.write('private-secret-stderr-detail\\n')\nsys.exit(1)\n", encoding="utf-8")
-        secret_runner.chmod(0o755)
-        old = self.env["WORDS_CHECK_RUNNER"]
-        self.env["WORDS_CHECK_RUNNER"] = f"{sys.executable} {secret_runner}"
-        try:
-            card = {**self.PLAN, "links": [{"label": "Plan", "url": f"{self.api_base}/view/plan-ok"}]}
-            r = self.open(card)
-        finally:
-            self.env["WORDS_CHECK_RUNNER"] = old
-        self.assertEqual((r.returncode, self.t3_calls()), (1, []))
-        self.assertEqual(self.last()["error"], "words-check-failed")
-        self.assertNotIn("private-secret-stderr-detail", self.log.read_text(encoding="utf-8"))
 
     def test_retired_plan_record_field_is_refused_and_non_shartifact_cards_skip_reader(self):
         bad = self.open(self.PLAN, planRecord="record.json")

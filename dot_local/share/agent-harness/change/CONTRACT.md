@@ -47,19 +47,15 @@ Before opening a new card, `change intent <file> --ask` runs a fresh reader
 message pointers (`plane-item show`), loads those exact owner messages and
 one preceding context turn from T3's store (`words_check.read_t3_messages`,
 accepting messages from the owner's configured `~/.config/agent-harness/owner-sign-in`
-voice assistant as owner), and compares the request (`lines`, `exclusions`,
-`examples`, `exceptions`) against them. `decision-open` runs the same check
-whenever `links` contains one or more displayable (non-blank label, valid
-http/https URL) shartifacts page URLs, requiring `item` to name a Plane board
-item (`PROJ-N`, `Plane: PROJ-N`, suffixed `PROJ-N-slug`, or its board URL
-with optional query/fragment; missing or non-Plane `item` fails closed) and
-checking all linked pages together in one reader call. If an open card for the
-same key already shows a different `Missing:` state, `decision-open` refuses
-(exit 64) instead of silently returning the stale card. The reader's model
-comes from `seat-models get words_reader --json` (must use `claudeAgent`,
-never hardcoded in code; seeded on existing personal hosts by
-`82_seed_words_reader_seat.sh` when missing); explicit `off-t3:` items skip
-the reader.
+voice assistant as owner), strips tags from stored HTML pages, and compares
+the request (`lines`, `exclusions`, `examples`, `exceptions`) against them.
+`decision-open` runs the same check whenever `item` names a Plane board item
+(`PROJ-N`, `Plane: PROJ-N`, suffixed `PROJ-N-slug`, or board URL) and `links`
+contains one or more shartifacts page URLs. The reader's model comes from
+`seat-models get words_reader --json`, falling back to `seat-models get lead --json`
+when `words_reader` is not yet set (never hardcoded in code); explicit `off-t3:`
+items skip the reader. If the reader fails or takes over 60 seconds, the card
+still opens and the log records `outcome: "reader-error"`.
 
 What the reader finds goes to the author first (no card opens) so the author
 can repair the text and run again. If the author intentionally leaves something
@@ -67,13 +63,14 @@ out and re-runs with `--send-with-missing` after seeing a refusal for that
 exact text and message set (`(item, text_sha256, pointers_sha256)`), the reader
 runs again and, if something is still missing, the card carries one short
 `Missing:` line (at most 120 characters) without changing `recommendation`
-(and folded gate cards preserve it in `open-items`/`fleet-view`). When nothing
-is missing, nothing extra is added to the card. Each run appends one JSON line
-(timestamp, caller, item, `text_sha256`, `pointers_sha256`, pointer count,
-model, effort, outcome, loss, `cost_usd`, `duration_ms`, `seconds`, fixed safe
-error code; never owner text, message IDs, voice sign-ins, or secrets) to
-`agent-ops/words-check.jsonl`. Known limit: the reader catches losses in
-written plans and requests, not chat misreadings. Course-change bar: mean
+(and folded gate cards preserve it in `open-items`/`fleet-view`, and
+`decision-answer list` prints it). When nothing is missing, nothing extra is
+added to the card. Each run appends one JSON line (timestamp, caller, item,
+`text_sha256`, `pointers_sha256`, pointer count, model, effort, outcome, loss,
+`cost_usd`, `duration_ms`, `seconds`, fixed safe error code; never owner text,
+message IDs, voice sign-ins, or secrets) to `agent-ops/words-check.jsonl`. Known
+limit: the reader catches losses in written plans and requests, not chat
+misreadings, and does not evaluate CSS/JS visibility. Course-change bar: mean
 `cost_usd > $0.25`, median `seconds > 20`, error rate `> 10%` over 20 runs, or
 `> 50%` of refusals sent with `--send-with-missing`; way back is `git revert`.
 

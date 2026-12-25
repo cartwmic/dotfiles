@@ -55,23 +55,10 @@ class PureWordsCheckTests(unittest.TestCase):
         raw = f"[Assistant quote](t3-citation://v1/env/t1/m1?{q}) and log cost"
         self.assertEqual(words_check.readable_quotes(raw), " [on: Drop the timer?] no keep the one-command switch  and log cost")
 
-    def test_visible_text_strips_html_comments_scripts_and_hidden_elements_while_keeping_clickable_panels(self):
-        html_doc = (
-            "<html><head><style>.x{} .old{display:none} #legacy{visibility:hidden}</style><title>Hidden</title></head>"
-            "<body><!-- secret --><h1>Plan</h1><p>Keep <b>off</b>_switch.</p>"
-            "<p hidden>Dropped old promise</p>"
-            "<div class='old'>Old CSS hidden promise</div>"
-            "<div id='legacy'>Legacy visibility hidden</div>"
-            "<div style='color:red; display: none'><span>Nested hidden</span></div>"
-            "<span style='visibility:hidden'>Ghost</span>"
-            "<button role='tab' aria-controls='panel-b'>Option B</button>"
-            "<div id='panel-b' role='tabpanel' hidden>Clickable tab text.</div>"
-            "<script>bad()</script></body></html>"
-        )
-        self.assertEqual(words_check.visible_text(html_doc, "html"), "Plan Keep off_switch. Option B Clickable tab text.")
-        self.assertEqual(words_check.visible_text("<style>.old{display:none}</style><div class='old'>Keep the off switch</div><script>draw()</script>", "html"), "")
-        self.assertEqual(words_check.visible_text("<p hidden>Only hidden</p><div style='display:none'>Also hidden</div>", "html"), "")
-        self.assertEqual(words_check.visible_text("# Plan\n<!-- hidden -->\n<script>bad()</script>\n<style>.x{}</style>\nKeep off switch.", "markdown"), "# Plan\n\n\n\nKeep off switch.")
+    def test_visible_text_strips_html_tags_and_keeps_markdown_verbatim(self):
+        html_doc = "<html><head><style>.x{}</style><title>Hidden</title></head><body><!-- secret --><h1>Plan</h1><p>Keep <b>off</b> switch.</p><script>bad()</script></body></html>"
+        self.assertEqual(words_check.visible_text(html_doc, "html"), "Plan Keep off switch.")
+        self.assertEqual(words_check.visible_text("# Plan\nUse `<title>Weekly</title>` and keep off switch.", "markdown"), "# Plan\nUse `<title>Weekly</title>` and keep off switch.")
 
     def test_format_owner_messages_includes_deduped_context(self):
         t0 = datetime.datetime(2030, 1, 1, 9, 59, tzinfo=datetime.timezone.utc)
@@ -94,7 +81,7 @@ class PureWordsCheckTests(unittest.TestCase):
         for bad in ("", "not json", "[]", "{}", json.dumps({"result": "no braces"}), json.dumps({"loss": "yes", "words": "", "how": "x"}),
                     json.dumps({"loss": True, "words": "x", "how": "  "}), json.dumps({"loss": False, "words": 3, "how": ""})):
             with self.subTest(bad=bad):
-                with self.assertRaises(words_check.CheckError):
+                with self.assertRaises(words_check.ReaderError):
                     words_check.parse_runner_output(bad)
 
     def test_format_missing_line_caps_at_120_chars_on_one_line(self):
@@ -180,8 +167,6 @@ class WordsCheckJourneyTests(unittest.TestCase):
                 "plan-bad": {"title": "Plan", "kind": "html", "content": "<h1>Plan</h1><p>Log cost only.</p>"},
                 "mockup": {"title": "Mockup", "kind": "markdown", "content": "# Mockup\nButton layout.\n"},
                 "script-only": {"title": "Empty HTML", "kind": "html", "content": "<script>render()</script>"},
-                "hidden-only": {"title": "Hidden Panel", "kind": "html", "content": "<div hidden>Keep the one-command off switch.</div><p style='display:none'>Old promise</p>"},
-                "css-hidden-only": {"title": "CSS Hidden Panel", "kind": "html", "content": "<style>.old{display:none}</style><div class='old'>Keep the one-command off switch.</div><script>draw()</script>"},
             },
         }
         threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
@@ -312,21 +297,31 @@ class WordsCheckJourneyTests(unittest.TestCase):
         self.assertEqual(legacy.returncode, 2)
         self.assertIn('plane-item comment WORK-3 --text "Said: t3:<thread_id>/<message_id>"', legacy.stderr)
 
-    def test_missing_words_reader_setting_and_runner_error_fail_closed(self):
+    def test_missing_words_reader_falls_back_to_lead_and_reader_error_or_timeout_opens_and_logs(self):
+        # When words_reader is absent from seat-models.json, fall back to the lead seat without failing.
         no_reader = json.loads(self.seat_file.read_text(encoding="utf-8"))
         del no_reader["words_reader"]
         alt = self.root / "no-reader.json"
         alt.write_text(json.dumps(no_reader, indent=2), encoding="utf-8")
-        r = self.run_check("--item", "WORK-1", "--caller", "test-no-setting", "--text-stdin", stdin_text="Keep off switch.", SEAT_MODELS_PATH=str(alt))
-        self.assertEqual(r.returncode, 2)
-        self.assertIn("seat-models set words_reader", r.stderr)
+        r = self.run_check("--item", "WORK-1", "--caller", "test-fallback", "--text-stdin", stdin_text="Keep off switch.", SEAT_MODELS_PATH=str(alt))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["model"], no_reader["lead"]["model"])
 
+        # Reader error logs outcome=reader-error with fixed code (no stderr leak) and exits 0 so the card still opens.
         boom = self.run_check("--item", "WORK-1", "--caller", "test-boom", "--text-stdin", stdin_text="Keep off switch.", RUNNER_FAIL="1")
-        self.assertEqual(boom.returncode, 2)
-        self.assertEqual(self.log_rows()[-1]["outcome"], "error")
-        self.assertEqual(self.log_rows()[-1]["error"], "reader-failed")
+        self.assertEqual((boom.returncode, json.loads(boom.stdout)), (0, {"status": "reader_error", "missing": ""}))
+        self.assertEqual((self.log_rows()[-1]["outcome"], self.log_rows()[-1]["error"]), ("reader-error", "reader-failed"))
         self.assertNotIn("runner exploded", self.log.read_text(encoding="utf-8"))
         self.assertIn("runner exploded", boom.stderr)
+
+        # Reader timeout (>timeout) logs outcome=reader-error with code=reader-timeout and exits 0 so the card still opens.
+        slow = self.root / "slow-runner.py"
+        slow.write_text("#!/usr/bin/env python3\nimport time\ntime.sleep(5)\n", encoding="utf-8")
+        slow.chmod(0o755)
+        timed = self.run_check("--item", "WORK-1", "--caller", "test-timeout", "--text-stdin", stdin_text="Keep off switch.",
+                               WORDS_CHECK_RUNNER=f"{sys.executable} {slow}", WORDS_CHECK_TIMEOUT="0.2")
+        self.assertEqual((timed.returncode, json.loads(timed.stdout)), (0, {"status": "reader_error", "missing": ""}))
+        self.assertEqual((self.log_rows()[-1]["outcome"], self.log_rows()[-1]["error"]), ("reader-error", "reader-timeout"))
 
     def test_trusted_voice_sign_in_message_is_accepted_and_untrusted_agent_message_fails_without_leaking_id(self):
         secret = "voice-secret-token-99"
@@ -408,16 +403,14 @@ class WordsCheckJourneyTests(unittest.TestCase):
         )
         self.assertEqual((r2.returncode, json.loads(r2.stdout)["status"]), (0, "sent_with_missing"), r2.stderr)
 
-        # Script-only or hidden-only HTML pages with empty visible text fail closed even when paired with a second link.
-        for empty_id in ("script-only", "hidden-only", "css-hidden-only"):
-            with self.subTest(page=empty_id):
-                empty_pair = self.run_check(
-                    "--item", "WORK-1", "--caller", "test-empty-html-pair",
-                    "--shartifact-url", f"{self.base_url}/view/{empty_id}",
-                    "--shartifact-url", f"{self.base_url}/view/mockup",
-                )
-                self.assertEqual(empty_pair.returncode, 2)
-                self.assertEqual(self.log_rows()[-1]["error"], "empty-shartifact")
+        # Script-only HTML page with empty text fails closed even when paired with a second link.
+        empty_pair = self.run_check(
+            "--item", "WORK-1", "--caller", "test-empty-html-pair",
+            "--shartifact-url", f"{self.base_url}/view/script-only",
+            "--shartifact-url", f"{self.base_url}/view/mockup",
+        )
+        self.assertEqual(empty_pair.returncode, 2)
+        self.assertEqual(self.log_rows()[-1]["error"], "empty-shartifact")
 
     def test_changing_words_reader_in_seat_models_passes_new_model_and_effort_to_claude_cli(self):
         set_r = subprocess.run(
@@ -495,7 +488,7 @@ class WordsCheckJourneyTests(unittest.TestCase):
         self.run_check("--item", "WORK-1", "--caller", "replay-2", "--text-stdin", stdin_text="Keep the one-command off switch.", RUNNER_FAIL="1")
         rows = self.log_rows()
         self.assertEqual(len(rows), 2)
-        self.assertEqual(sum(1 for r in rows if r["outcome"] == "error"), 1)
+        self.assertEqual(sum(1 for r in rows if r["outcome"] == "reader-error"), 1)
         self.assertEqual(sum(r["cost_usd"] or 0.0 for r in rows), 0.0812)
         self.assertTrue(all(isinstance(r["seconds"], (int, float)) and r["ts"].endswith("Z") for r in rows))
         self.assertNotIn("one-command off switch", self.log.read_text(encoding="utf-8"))

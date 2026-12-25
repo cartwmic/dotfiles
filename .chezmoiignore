@@ -220,6 +220,8 @@ bin/**
 .local/bin/decision-open
 # open-items: the open decision cards and gates as data, for fleet-view and other commands (personal only). main-inbox: the on-demand skill for Main's check-in and answers (personal only; test_t3_hub.py).
 .local/bin/open-items
+# phone-notice: ntfy phone notice when owner questions wait in Main (personal only; reads open-items).
+.local/bin/phone-notice
 # gate-park: the one command for a recommendation on an open gate (personal only; it reads open-items).
 .local/bin/gate-park
 # cluster-builder: hands a task to a helper in a throwaway container on the cluster (personal only: the work computer has no such cluster; docs/cluster-builder.md).
@@ -245,7 +247,6 @@ bin/**
 # dot_config/private_agent-harness/create_seat-models.json (create_: written only when missing, never overwritten). Personal only: the work profile's seats are Pi/GLM and Gemini.
 .config/agent-harness/seat-models.json
 .local/bin/seat-models
-82_seed_words_reader_seat.sh
 {{- end }}
 
 {{- if and (ne .profile "termux") (ne .profile "personal") }}
@@ -759,7 +760,7 @@ Library/Preferences/pnpm/**
 # (the lean set is dot_config/mise/conf.d/container.toml.tmpl). A new path is in the pod unless it is listed here; tests/container-mode names the exact set that stays.
 # Run scripts: only the eight below run (the tools, the harness config, agent-kit, the gh wrapper, the two git settings a pod needs to push and commit, and the removal of the retired research install a pod from before its retirement still holds). A script nobody listed is left out, so a new one never reaches the pod unseen, and plain `chezmoi verify` has no always-pending run_after
 # script to fail on (c6). The list is computed, not written: every run_ script in the source root, minus these.
-{{- $keep := list "05_container_tools.sh" "20_apply_harness_config.sh" "47_install-gh-wrapper.sh" "64_retire_rust_lean_change_skill.sh" "65_agent_kit_install.sh" "76_git_credential_linux.sh" "69_retire_research_mise_install.sh" "77_git_identity_linux.sh" "82_seed_words_reader_seat.sh" }}
+{{- $keep := list "05_container_tools.sh" "20_apply_harness_config.sh" "47_install-gh-wrapper.sh" "64_retire_rust_lean_change_skill.sh" "65_agent_kit_install.sh" "76_git_credential_linux.sh" "69_retire_research_mise_install.sh" "77_git_identity_linux.sh" }}
 {{- /* Two more run only on the agent host itself (its T3 container, not a steward's pod). The second installs Codex.
      Nothing of Codex is there while the agent host does not follow this computer (agentHostSync.follow, docs/agent-host-sync.md). */}}
 {{- $agentHost := eq (includeTemplate "on_agent_host" .) "true" }}
