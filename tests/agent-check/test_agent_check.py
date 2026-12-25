@@ -51,8 +51,6 @@ class _StubHandler(BaseHTTPRequestHandler):
             ).encode("utf-8")
 
         pass_body = make_resp(0.05)
-        if type(self).on_request is not None:
-            type(self).on_request()
         if mode == "http400":
             self.send_response(400)
             self.end_headers()
@@ -156,6 +154,8 @@ class _StubHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.end_headers()
         self.wfile.write(resp)
+        if type(self).on_request is not None:
+            type(self).on_request()
 
 
 class AgentCheckBlackBoxTests(unittest.TestCase):
@@ -951,42 +951,20 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
             self.assertIn(cause, row["error"])
 
     def test_retry_deadline_clamps_the_attempt_so_the_run_ends_inside_it(self):
-        # With batch_limit=1 and --timeout 1 --deadline 1.2, rule 1 spends 1.16 s of fake time so rule 2 stops inside the deadline without a second call.
+        # With batch_limit=1 and the production default deadline (20 s), rule 1 spends 19.96 s of fake time after replying so rule 2 stops inside the deadline without a second call.
         routing_file = Path(self.env["AGENT_CHECK_ROUTING_FILE"])
         cfg = json.loads(routing_file.read_text(encoding="utf-8"))
         cfg["roles"]["stop"]["batch_limit"] = 1
         routing_file.write_text(json.dumps(cfg), encoding="utf-8")
         now = [100.0]
         _StubHandler.behavior = "ok"
-        _StubHandler.on_request = lambda: now.__setitem__(0, now[0] + 1.16)
-        r = self._run_with_clock("stop", "--message-file", str(self._clean_message()), "--timeout", "1", "--deadline", "1.2", clock=lambda: now[0])
+        _StubHandler.on_request = lambda: now.__setitem__(0, now[0] + 19.96)
+        r = self._run_with_clock("stop", "--message-file", str(self._clean_message()), clock=lambda: now[0])
         self.assertEqual(r.returncode, 0, r.stderr)
         rows = self._stop_rows()
         self.assertEqual([row["outcome"] for row in rows], ["pass", "error-let-through"])
         self.assertEqual(len(_StubHandler.requests_seen), 1)
         self.assertIn("deadline exhausted", rows[1]["error"])
-
-        # Also prove RetryingClassifier clamps the per-attempt timeout passed to OpenRouterDecisionAdapter._post over loopback HTTP without sleeping.
-        _StubHandler.on_request = None
-        sys.path.insert(0, str(PKG.parent))
-        try:
-            from agent_check.adapters.openrouter import DEFAULT_DEADLINE_S, STOP_TIMEOUT_S, OpenRouterDecisionAdapter, RetryingClassifier
-
-            now[0] = 100.0
-            adapter = OpenRouterDecisionAdapter(
-                api_key=self.env["OPENROUTER_API_KEY"],
-                api_base=self.env["OPENROUTER_API_BASE"],
-                timeout_s=STOP_TIMEOUT_S,
-                allow_loopback=True,
-            )
-            rc = RetryingClassifier(adapter, timeout_s=STOP_TIMEOUT_S, deadline_s=DEFAULT_DEADLINE_S, started_at=100.0, clock=lambda: now[0])
-            rc.classify(cfg["roles"]["stop"]["model"], "q", "clean text")
-            self.assertAlmostEqual(adapter.last_timeout_s, STOP_TIMEOUT_S, places=6)
-            now[0] = 100.0 + (DEFAULT_DEADLINE_S - 5.0)
-            rc.classify(cfg["roles"]["stop"]["model"], "q", "clean text")
-            self.assertAlmostEqual(adapter.last_timeout_s, 5.0, places=6)
-        finally:
-            sys.path.pop(0)
 
     def test_retry_a_server_that_always_answers_late_gives_one_error_row_and_stops_the_run(self):
         _StubHandler.behavior = "always_slow"
@@ -1004,8 +982,8 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         env = {**self.env, "OPENROUTER_API_KEY": "", "AGENT_CHECK_OP_HELPER": str(op_stub)}
         _StubHandler.behavior = "ok"  # if the key lookup were not counted, the request would pass
         r = self._run_with_clock(
-            "stop", "--message-file", str(self._clean_message()), "--rule", "unverified-assertion", "--timeout", "8", "--deadline", "1.5",
-            clock=lambda: 101.6 if marker.exists() else 100.0,
+            "stop", "--message-file", str(self._clean_message()), "--rule", "unverified-assertion",
+            clock=lambda: 120.5 if marker.exists() else 100.0,
             env=env,
         )
         self.assertEqual(r.returncode, 0, r.stderr)

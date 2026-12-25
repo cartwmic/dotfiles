@@ -552,7 +552,13 @@ class _Program:
             return (self.argv[k] if 0 <= k < len(self.argv) else None), j + 3
         if m:
             j = self.closer[j]
-        return tuple(v for values in self.argv for v in values)[:MOST] or None, j + bool(m)
+        out = []
+        for values in self.argv:
+            for v in values:
+                out.append(v)
+                if len(out) >= MOST:
+                    return tuple(out), j + bool(m)
+        return tuple(out) or None, j + bool(m)
 
     def after(self, values, i, deep):
         """What follows a value and gives another path: .expanduser(), .parent, .joinpath(x), .replace(a, b)."""
@@ -651,15 +657,7 @@ class _Program:
 
     def forget(self, i, stop):
         """The names from i up to the mark stop hold something unknown (the parameters of a function)."""
-        if not self.held:
-            return i
-        limit = len(self.tokens)
-        if stop == ")":
-            open_at = i if self.at(i) == "(" else (i + 1 if self.kind(i) == "name" and self.at(i + 1) == "(" else -1)
-            if open_at < 0:
-                return i
-            limit = self.closer[open_at]
-        while i < limit and self.held and self.at(i) not in stop and self.at(i) not in ("def", "function", "lambda"):
+        while i < len(self.tokens) and self.at(i) not in stop:
             if self.kind(i) == "name":
                 self.held.pop(self.at(i).lstrip("$@"), None)
             i += 1
