@@ -343,6 +343,10 @@ jobs:
           key: blood-${{ steps.blood_pin.outputs.key }}-linux-x86_64
       - name: Check, test, and build Blood packages
         run: python3 scripts/blood.py check
+      - name: Run Blood integration tests
+        run: |
+          BLOOD_VER=$(awk '$1 == "blood" && $3 == "linux-amd64" { print $2; exit }' scripts/ci-tool-pins.txt)
+          BLOOD_BIN="$HOME/.cache/dotfiles-ci/blood/$BLOOD_VER/blood" python3 -m unittest discover -s tests/blood -p "test_*.py" -v
 
   ci-ok:
     name: ci-ok

@@ -1,0 +1,718 @@
+/// Pure domain logic for decision-measures (M1 to M9, UTC parsing, JSONL filtering, and output formatting).
+namespace dm
+
+pub const FORWARD_FAILED: str = "card-answer-forward-failed"
+pub const MAIN_THREAD: str = "a6ef7baf-c273-4a3e-91f8-535cef4d7aaf"
+pub const M6_NOTE: str = "0 expected: T3 refuses a bad choice, a missing required reason and a non-JSON value at signal time (probed on T3 0.1.16); it is an assumption, not probed, that a bare string, null or array answer is refused too; this only counts a bad answer that got past T3"
+
+pub struct BadTime {
+    pub input: str
+}
+
+pub enum WaitVal {
+    None,
+    Int(i64),
+    Float(f64, str),
+}
+
+pub struct Row {
+    pub index: u64,
+    pub utc: str,
+    pub run: str,
+    pub key: str,
+    pub key_json: str,
+    pub outcome: str,
+    pub stage: str,
+    pub choice: str,
+    pub choice_valid_false: bool,
+    pub reason_missing_true: bool,
+    pub answered_by: str,
+    pub posted_in: str,
+    pub thread: str,
+    pub wait_ms: WaitVal,
+    pub detail_json: str,
+    pub told_json: str,
+    pub told_all_absent: bool,
+}
+
+pub struct FailureItem {
+    pub key_json: str,
+    pub detail_json: str,
+    pub told_json: str,
+}
+
+pub struct DayCount {
+    pub day: str,
+    pub m4: i64,
+    pub m5: i64,
+}
+
+pub struct Measures {
+    pub opened: u64,
+    pub answered: u64,
+    pub withdrawn: u64,
+    pub timeouts: u64,
+    pub window: u64,
+    pub m1_wait_ms_median: Option<i64>,
+    pub m1_wait_ms_per_key: Map<str, WaitVal>,
+    pub m2_other_of_window: u64,
+    pub m3_answered_by: Map<str, u64>,
+    pub m6_bad_signals_of_window: u64,
+    pub m7_dismissed: Vec<str>,
+    pub m7_dismissed_share_json: str,
+    pub m8_lost_answers: Vec<FailureItem>,
+    pub m8_check: Vec<FailureItem>,
+    pub m9_coordinator_not_told: Vec<str>,
+    pub change_course: bool,
+}
+
+pub fn is_answer_failed(outcome: str) -> bool {
+    outcome == "reply-undelivered" || outcome == "reply-unconfirmed" || outcome == FORWARD_FAILED
+}
+
+/// Format an unsigned integer padded with leading zeroes to `width` digits.
+pub fn pad_u64(n: u64, width: u64) -> str {
+    let s = "${n}"
+    if s.len() >= width { return s }
+    let out = std.bytes.Bytes.with_capacity(width)
+    for _ in 0u64..(width - s.len()) { out.push_byte(48u8) }
+    out.push_str(s)
+    try { out.to_str()? } catch { _ => s }
+}
+
+/// Format an epoch second (UTC) as YYYY-MM-DDTHH:MM:SS.
+pub fn format_utc_secs(epoch_secs: i64) -> str {
+    let day = if epoch_secs >= 0 { epoch_secs / 86400 } else { (epoch_secs - 86399) / 86400 }
+    let rem = (epoch_secs - day * 86400).to_u64()
+    let hour = rem / 3600u64
+    let minute = (rem % 3600u64) / 60u64
+    let second = rem % 60u64
+    // std.time.civil_from_days expects days since 1970-01-01 within [CIVIL_MIN_DAY, CIVIL_MAX_DAY]
+    let clamped = std.num.clamp(day, -3652425, 3652425)
+    let d = std.time.civil_from_days(clamped)
+    let y = if d.year < 0 { 0u64 } else { d.year.to_u64() }
+    let m = d.month.to_u64()
+    let dd = d.day.to_u64()
+    "${pad_u64(y, 4u64)}-${pad_u64(m, 2u64)}-${pad_u64(dd, 2u64)}T${pad_u64(hour, 2u64)}:${pad_u64(minute, 2u64)}:${pad_u64(second, 2u64)}"
+}
+
+priv fn parse_digits(b: [u8], lo: u64, hi: u64) -> Option<u64> {
+    if hi <= lo || hi > b.len() { return .None }
+    let acc = 0u64
+    for i in lo..hi {
+        let c = b[i]
+        if c < 48u8 || c > 57u8 { return .None }
+        acc = acc * 10u64 + (c - 48u8).to_u64()
+    }
+    .Some(acc)
+}
+
+/// Parse an ISO date or date-time (naive is UTC; Z or ±HH:MM/±HHMM offsets converted to UTC) into YYYY-MM-DDTHH:MM:SS.
+pub fn utc_time(text: str) -> str fails { BadTime } {
+    let b_vec = std.bytes.of_str(text)
+    let b = b_vec.view_of()
+    let n = b.len()
+    if n < 10u64 || b[4u64] != 45u8 || b[7u64] != 45u8 { fail BadTime { input: text.clone() } }
+    let .Some(yr) = parse_digits(b, 0u64, 4u64) else { fail BadTime { input: text.clone() } }
+    let .Some(mo) = parse_digits(b, 5u64, 7u64) else { fail BadTime { input: text.clone() } }
+    let .Some(dy) = parse_digits(b, 8u64, 10u64) else { fail BadTime { input: text.clone() } }
+    if mo < 1u64 || mo > 12u64 || dy < 1u64 || dy > 31u64 { fail BadTime { input: text.clone() } }
+    let mo_u8 = mo.to_u8()
+    let dy_u8 = dy.to_u8()
+    if mo_u8 < 1u8 || mo_u8 > 12u8 || dy_u8 < 1u8 || dy_u8 > 31u8 { fail BadTime { input: text.clone() } }
+    let d = try {
+        std.time.date(yr.to_i32(), mo_u8, dy_u8)?
+    } catch { _ => fail BadTime { input: text.clone() } }
+    let days = std.time.days_from_civil(d)
+    if n == 10u64 {
+        return format_utc_secs(days * 86400)
+    }
+    // Separator 'T', 't', or ' '
+    let sep = b[10u64]
+    if sep != 84u8 && sep != 116u8 && sep != 32u8 { fail BadTime { input: text.clone() } }
+    if n < 16u64 || b[13u64] != 58u8 { fail BadTime { input: text.clone() } }
+    let .Some(hh) = parse_digits(b, 11u64, 13u64) else { fail BadTime { input: text.clone() } }
+    let .Some(mm) = parse_digits(b, 14u64, 16u64) else { fail BadTime { input: text.clone() } }
+    if hh > 23u64 || mm > 59u64 { fail BadTime { input: text.clone() } }
+    let pos = 16u64
+    let ss = 0u64
+    if pos < n && b[pos] == 58u8 {
+        if pos + 3u64 > n { fail BadTime { input: text.clone() } }
+        let .Some(sv) = parse_digits(b, pos + 1u64, pos + 3u64) else { fail BadTime { input: text.clone() } }
+        if sv > 59u64 { fail BadTime { input: text.clone() } }
+        ss = sv
+        pos = pos + 3u64
+    }
+    // Optional fractional seconds (.ddd or ,ddd)
+    if pos < n && (b[pos] == 46u8 || b[pos] == 44u8) {
+        pos = pos + 1u64
+        let frac_start = pos
+        while pos < n && b[pos] >= 48u8 && b[pos] <= 57u8 { pos = pos + 1u64 }
+        if pos == frac_start { fail BadTime { input: text.clone() } }
+    }
+    // Optional timezone: Z / z / +HH:MM / -HH:MM / +HHMM / -HHMM
+    let tz_offset_s = 0i64
+    if pos < n {
+        let tz = b[pos]
+        if tz == 90u8 || tz == 122u8 {
+            if pos + 1u64 != n { fail BadTime { input: text.clone() } }
+        } else if tz == 43u8 || tz == 45u8 {
+            let sign = if tz == 43u8 { 1i64 } else { -1i64 }
+            let rest = n - (pos + 1u64)
+            if rest == 5u64 && b[pos + 3u64] == 58u8 {
+                let .Some(oh) = parse_digits(b, pos + 1u64, pos + 3u64) else { fail BadTime { input: text.clone() } }
+                let .Some(om) = parse_digits(b, pos + 4u64, pos + 6u64) else { fail BadTime { input: text.clone() } }
+                if oh > 23u64 || om > 59u64 { fail BadTime { input: text.clone() } }
+                tz_offset_s = sign * (oh.to_i64() * 3600 + om.to_i64() * 60)
+            } else if rest == 4u64 {
+                let .Some(oh) = parse_digits(b, pos + 1u64, pos + 3u64) else { fail BadTime { input: text.clone() } }
+                let .Some(om) = parse_digits(b, pos + 3u64, pos + 5u64) else { fail BadTime { input: text.clone() } }
+                if oh > 23u64 || om > 59u64 { fail BadTime { input: text.clone() } }
+                tz_offset_s = sign * (oh.to_i64() * 3600 + om.to_i64() * 60)
+            } else {
+                fail BadTime { input: text.clone() }
+            }
+        } else {
+            fail BadTime { input: text.clone() }
+        }
+    }
+    let epoch = days * 86400 + hh.to_i64() * 3600 + mm.to_i64() * 60 + ss.to_i64() - tz_offset_s
+    format_utc_secs(epoch)
+}
+
+priv fn cursor_to_py_str(c: std.json.Cursor) -> str {
+    try {
+        match c.kind()? {
+            .Null => "None"
+            .Bool => if c.as_bool()? { "True" } else { "False" }
+            .Str => c.as_str()?
+            .Number => std.text.from_utf8_slice(c.raw()?)?
+            _ => std.text.from_utf8_slice(c.raw()?)?
+        }
+    } catch { _ => "" }
+}
+
+priv fn cursor_raw_str(c: std.json.Cursor) -> str {
+    try { std.text.from_utf8_slice(c.raw()?)? } catch { _ => "null" }
+}
+
+priv fn check_told_all_absent(c: std.json.Cursor) -> bool {
+    try {
+        match c.kind()? {
+            .Array => {
+                let cur = c
+                while true {
+                    let .Some(elem) = cur.next_elem()? else { break }
+                    let st = elem.str_or("state", "")?
+                    if st != "absent" { return false }
+                }
+                true
+            }
+            _ => false
+        }
+    } catch { _ => false }
+}
+
+priv fn parse_wait(c: std.json.Cursor) -> WaitVal {
+    try {
+        match c.kind()? {
+            .Number => {
+                let raw = std.text.from_utf8_slice(c.raw()?)?
+                if raw.contains(".") || raw.contains("e") || raw.contains("E") {
+                    WaitVal.Float(c.as_f64()?, raw)
+                } else {
+                    WaitVal.Int(c.as_i64()?)
+                }
+            }
+            _ => WaitVal.None
+        }
+    } catch { _ => WaitVal.None }
+}
+
+/// Parse JSONL text into filtered decision rows matching Python's `decision_rows(log, since)`.
+pub fn parse_decision_rows(text: str, since: str) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    let bytes_vec = std.bytes.of_str(text)
+    let bytes = bytes_vec.view_of()
+    let len = bytes.len()
+    let start = 0u64
+    while start < len {
+        let end = start
+        while end < len && bytes[end] != 10u8 { end = end + 1u64 }
+        let line_end = if end > start && bytes[end - 1u64] == 13u8 { end - 1u64 } else { end }
+        let line = bytes[start..line_end]
+        start = if end < len { end + 1u64 } else { len }
+        if line.len() == 0u64 { continue }
+
+        let parsed = try {
+            let root = std.json.Cursor.new(line)
+            match root.kind()? {
+                .Object => {}
+                _ => fail std.Malformed { at: 0u64 }
+            }
+            let wf = ""
+            let stage = ""
+            let outcome = ""
+            let utc = ""
+            let run = ""
+            let key = ""
+            let key_present = false
+            let key_json = "null"
+            let choice = ""
+            let choice_valid_false = false
+            let reason_missing_true = false
+            let answered_by = ""
+            let posted_in = ""
+            let thread = ""
+            let wait_ms = WaitVal.None
+            let detail_json = "null"
+            let told_json = "null"
+            let told_all_absent = false
+
+            let cur = root
+            while true {
+                let .Some(f) = cur.next_field()? else { break }
+                if f.key_eq("workflow") {
+                    wf = match f.value.kind()? { .Str => f.value.as_str()?, _ => "" }
+                } else if f.key_eq("stage") {
+                    stage = match f.value.kind()? { .Str => f.value.as_str()?, _ => "" }
+                } else if f.key_eq("outcome") {
+                    outcome = match f.value.kind()? { .Str => f.value.as_str()?, _ => "" }
+                } else if f.key_eq("utc") {
+                    utc = match f.value.kind()? { .Null => "", _ => cursor_to_py_str(f.value) }
+                } else if f.key_eq("run") {
+                    run = match f.value.kind()? { .Null => "", .Str => f.value.as_str()?, _ => cursor_to_py_str(f.value) }
+                } else if f.key_eq("key") {
+                    key_present = true
+                    key = match f.value.kind()? { .Null => "None", .Str => f.value.as_str()?, _ => cursor_to_py_str(f.value) }
+                    key_json = cursor_raw_str(f.value)
+                } else if f.key_eq("choice") {
+                    choice = match f.value.kind()? { .Str => f.value.as_str()?, _ => "" }
+                } else if f.key_eq("choiceValid") {
+                    choice_valid_false = match f.value.kind()? { .Bool => !f.value.as_bool()?, _ => false }
+                } else if f.key_eq("reasonMissing") {
+                    reason_missing_true = match f.value.kind()? { .Bool => f.value.as_bool()?, _ => false }
+                } else if f.key_eq("answeredBy") {
+                    answered_by = match f.value.kind()? { .Null => "", .Str => f.value.as_str()?, _ => cursor_to_py_str(f.value) }
+                } else if f.key_eq("postedIn") {
+                    posted_in = match f.value.kind()? { .Str => f.value.as_str()?, _ => "" }
+                } else if f.key_eq("thread") {
+                    thread = match f.value.kind()? { .Null => "", .Str => f.value.as_str()?, _ => cursor_to_py_str(f.value) }
+                } else if f.key_eq("waitMs") {
+                    wait_ms = parse_wait(f.value)
+                } else if f.key_eq("detail") {
+                    detail_json = cursor_raw_str(f.value)
+                } else if f.key_eq("told") {
+                    told_json = cursor_raw_str(f.value)
+                    told_all_absent = check_told_all_absent(f.value)
+                }
+            }
+            if !key_present { key = "None" }
+            let key_for_proof = if key_present && key_json != "null" { key.clone() } else { "" }
+            if utc < since { fail std.Malformed { at: 0u64 } }
+            if !(wf == "decision" && (stage == "decision" || outcome == FORWARD_FAILED)) { fail std.Malformed { at: 0u64 } }
+            if key_for_proof.starts_with("proof-") { fail std.Malformed { at: 0u64 } }
+            Option.Some(Row {
+                index: rows.len(),
+                utc,
+                run,
+                key,
+                key_json,
+                outcome,
+                stage,
+                choice,
+                choice_valid_false,
+                reason_missing_true,
+                answered_by,
+                posted_in,
+                thread,
+                wait_ms,
+                detail_json,
+                told_json,
+                told_all_absent,
+            })
+        } catch { _ => Option<Row>.None }
+        match parsed {
+            .Some(r) => rows.push(move r)
+            .None => {}
+        }
+    }
+    rows
+}
+
+/// Format round(num / den, 3) matching Python's banker's rounding and JSON float representation.
+pub fn format_share_3(num: u64, den: u64) -> str {
+    if den == 0u64 { return "null" }
+    let scaled = num * 1000u64
+    let q = scaled / den
+    let r = scaled % den
+    let two_r = r * 2u64
+    let rounded = if two_r > den {
+        q + 1u64
+    } else if two_r == den && (q % 2u64) == 1u64 {
+        q + 1u64
+    } else {
+        q
+    }
+    let whole = rounded / 1000u64
+    let frac = rounded % 1000u64
+    if frac == 0u64 { return "${whole}.0" }
+    let f3 = pad_u64(frac, 3u64)
+    let fb_vec = std.bytes.of_str(f3)
+    let fb = fb_vec.view_of()
+    let end = 3u64
+    while end > 1u64 && fb[end - 1u64] == 48u8 { end = end - 1u64 }
+    let trim = try { std.text.from_utf8_slice(fb[0u64..end])? } catch { _ => f3 }
+    "${whole}.${trim}"
+}
+
+priv fn once_per_run_indices(rows: [Row], outcome: str) -> Vec<u64> {
+    let by_run = Map.new<str, u64>()
+    let order: Vec<str> = []
+    for i in 0u64..rows.len() {
+        if rows[i].outcome == outcome {
+            let k = if rows[i].run.is_empty() { "row ${i}" } else { rows[i].run.clone() }
+            if by_run.lookup(k).is_none() {
+                order.push(k.clone())
+            }
+            by_run.insert(move k, i)
+        }
+    }
+    let out: Vec<u64> = []
+    for k in order.view_of() {
+        let .Some(idx) = by_run.lookup(k) else { continue }
+        out.push(idx)
+    }
+    out
+}
+
+priv fn median_int(waits: [f64]) -> Option<i64> {
+    if waits.is_empty() { return .None }
+    let s: Vec<f64> = []
+    for w in waits { s.push(w) }
+    s.sort_by() { a, b =>
+        if a < b { std.Ordering.Less }
+        else if a > b { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    }
+    let n = s.len()
+    let mid = n / 2u64
+    let med = if (n % 2u64) == 1u64 { s[mid] } else { (s[mid - 1u64] + s[mid]) / 2.0 }
+    .Some(med.to_i64())
+}
+
+/// Compute M1 to M9 and change_course over parsed decision rows.
+pub fn compute_measures(rows: [Row], first: u64, found: Map<u64, bool>, hour_ago: str) -> Measures {
+    let opened_idx = once_per_run_indices(rows, "opened")
+    let answered_idx = once_per_run_indices(rows, "answered")
+    let withdrawn_idx = once_per_run_indices(rows, "withdrawn")
+    let timeout_idx = once_per_run_indices(rows, "timeout")
+
+    let win_len = if first < answered_idx.len() { first } else { answered_idx.len() }
+    let waits: Vec<f64> = []
+    let per_key = Map.new<str, WaitVal>()
+    let is_other: Vec<u64> = []
+    let answered_runs = Set.new<str>()
+    let dismissed: Vec<str> = []
+
+    for pos in 0u64..answered_idx.len() {
+        let idx = answered_idx[pos]
+        let r = rows[idx]
+        if !r.run.is_empty() {
+            let _ = answered_runs.insert(r.run.clone())
+        } else {
+            let _ = answered_runs.insert("")
+        }
+        match r.wait_ms {
+            .Int(v) => {
+                waits.push(v.to_f64())
+                per_key.insert(r.key.clone(), WaitVal.Int(v))
+            }
+            .Float(v, raw) => {
+                waits.push(v)
+                per_key.insert(r.key.clone(), WaitVal.Float(v, raw.clone()))
+            }
+            .None => {
+                per_key.insert(r.key.clone(), WaitVal.None)
+            }
+        }
+        let oth = if r.choice == "other" && !r.choice_valid_false { 1u64 } else { 0u64 }
+        is_other.push(oth)
+        if r.choice == "dismissed" {
+            dismissed.push(r.key.clone())
+        }
+    }
+
+    let by = Map.new<str, u64>()
+    let bad = 0u64
+    for pos in 0u64..win_len {
+        let r = rows[answered_idx[pos]]
+        let who = if r.answered_by.is_empty() { "(none)" } else { r.answered_by.clone() }
+        let prev = by.lookup(who) ?? 0u64
+        by.insert(move who, prev + 1u64)
+        if r.choice_valid_false || r.reason_missing_true {
+            bad = bad + 1u64
+        }
+    }
+
+    // M2 sliding window max over any `max(1, first)` consecutive answers
+    let win_size = if first > 1u64 { first } else { 1u64 }
+    let max_other = 0u64
+    if !is_other.is_empty() {
+        let cur_sum = 0u64
+        for i in 0u64..is_other.len() {
+            cur_sum = cur_sum + is_other[i]
+            if i >= win_size {
+                cur_sum = cur_sum - is_other[i - win_size]
+            }
+            if cur_sum > max_other { max_other = cur_sum }
+        }
+    }
+
+    // M8 failures: last row per (run, outcome == FORWARD_FAILED) for answered runs
+    let fail_map = Map.new<str, u64>()
+    let fail_order: Vec<str> = []
+    for i in 0u64..rows.len() {
+        let r = rows[i]
+        if is_answer_failed(r.outcome) && answered_runs.contains(r.run) {
+            let fk = if r.outcome == FORWARD_FAILED { "F:${r.run}" } else { "R:${r.run}" }
+            if fail_map.lookup(fk).is_none() {
+                fail_order.push(fk.clone())
+            }
+            fail_map.insert(move fk, i)
+        }
+    }
+
+    let lost: Vec<FailureItem> = []
+    let check: Vec<FailureItem> = []
+    for fk in fail_order.view_of() {
+        let .Some(i) = fail_map.lookup(fk) else { continue }
+        let r = rows[i]
+        let f_val = found.lookup(i)
+        match f_val {
+            .Some(true) => continue
+            _ => {}
+        }
+        let in_found = f_val.is_some()
+        let reached_nobody = r.outcome == "reply-undelivered" && r.told_all_absent
+        let judged = (in_found || reached_nobody) && r.utc <= hour_ago
+        let item = FailureItem {
+            key_json: r.key_json.clone(),
+            detail_json: r.detail_json.clone(),
+            told_json: r.told_json.clone(),
+        }
+        if judged { lost.push(move item) } else { check.push(move item) }
+    }
+
+    let not_told: Vec<str> = []
+    for pos in 0u64..opened_idx.len() {
+        let r = rows[opened_idx[pos]]
+        if r.posted_in == "main" || r.posted_in == "nowhere" {
+            not_told.push(r.key.clone())
+        }
+    }
+
+    let share_json = format_share_3(dismissed.len(), answered_idx.len())
+    let cc = !lost.is_empty() || (dismissed.len() * 5u64 > answered_idx.len())
+
+    Measures {
+        opened: opened_idx.len(),
+        answered: answered_idx.len(),
+        withdrawn: withdrawn_idx.len(),
+        timeouts: timeout_idx.len(),
+        window: win_len,
+        m1_wait_ms_median: median_int(waits.view_of()),
+        m1_wait_ms_per_key: move per_key,
+        m2_other_of_window: max_other,
+        m3_answered_by: move by,
+        m6_bad_signals_of_window: bad,
+        m7_dismissed: move dismissed,
+        m7_dismissed_share_json: share_json,
+        m8_lost_answers: move lost,
+        m8_check: move check,
+        m9_coordinator_not_told: move not_told,
+        change_course: cc,
+    }
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_str(std.json.encode<str>(s))
+}
+
+priv fn push_sorted_str_map_wait(mut out: std.bytes.Bytes, m: Map<str, WaitVal>) {
+    if m.len() == 0u64 { out.push_str("{}"); return }
+    let keys: Vec<str> = []
+    for k in m.keys_view() { keys.push(k.clone()) }
+    keys.sort()
+    out.push_str("{\n")
+    for i in 0u64..keys.len() {
+        out.push_str("    ")
+        push_json_str(mut out, keys[i])
+        out.push_str(": ")
+        let .Some(wv) = m.get_view(keys[i]) else { out.push_str("null"); continue }
+        match wv {
+            .Int(v) => out.push_i64(v)
+            .Float(_, raw) => out.push_str(raw)
+            .None => out.push_str("null")
+        }
+        if i + 1u64 < keys.len() { out.push_str(",\n") } else { out.push_str("\n") }
+    }
+    out.push_str("  }")
+}
+
+priv fn push_sorted_str_map_u64(mut out: std.bytes.Bytes, m: Map<str, u64>) {
+    if m.len() == 0u64 { out.push_str("{}"); return }
+    let keys: Vec<str> = []
+    for k in m.keys_view() { keys.push(k.clone()) }
+    keys.sort()
+    out.push_str("{\n")
+    for i in 0u64..keys.len() {
+        out.push_str("    ")
+        push_json_str(mut out, keys[i])
+        out.push_str(": ")
+        out.push_u64(m.lookup(keys[i]) ?? 0u64)
+        if i + 1u64 < keys.len() { out.push_str(",\n") } else { out.push_str("\n") }
+    }
+    out.push_str("  }")
+}
+
+priv fn push_str_list(mut out: std.bytes.Bytes, items: [str]) {
+    if items.is_empty() { out.push_str("[]"); return }
+    out.push_str("[\n")
+    for i in 0u64..items.len() {
+        out.push_str("    ")
+        push_json_str(mut out, items[i])
+        if i + 1u64 < items.len() { out.push_str(",\n") } else { out.push_str("\n") }
+    }
+    out.push_str("  ]")
+}
+
+priv fn push_indent(mut out: std.bytes.Bytes, depth: u64) {
+    for _ in 0u64..depth { out.push_str("  ") }
+}
+
+priv fn push_pretty_raw_json(mut out: std.bytes.Bytes, raw: str, depth: u64) {
+    let b_vec = std.bytes.of_str(raw)
+    let c = std.json.Cursor.new(b_vec.view_of())
+    let ok = try {
+        match c.kind()? {
+            .Object => {
+                let cur = c
+                let entries = Map.new<str, str>()
+                let keys: Vec<str> = []
+                while true {
+                    let .Some(f) = cur.next_field()? else { break }
+                    let k = std.text.from_utf8_slice(f.key_raw)?
+                    let v = std.text.from_utf8_slice(f.value.raw()?)?
+                    if entries.lookup(k).is_none() { keys.push(k.clone()) }
+                    entries.insert(move k, move v)
+                }
+                if keys.is_empty() {
+                    out.push_str("{}")
+                } else {
+                    keys.sort()
+                    out.push_str("{\n")
+                    for i in 0u64..keys.len() {
+                        push_indent(mut out, depth + 1u64)
+                        push_json_str(mut out, keys[i])
+                        out.push_str(": ")
+                        let v = entries.lookup(keys[i]) ?? "null"
+                        push_pretty_raw_json(mut out, v, depth + 1u64)
+                        if i + 1u64 < keys.len() { out.push_str(",\n") } else { out.push_str("\n") }
+                    }
+                    push_indent(mut out, depth)
+                    out.push_str("}")
+                }
+            }
+            .Array => {
+                let cur = c
+                let elems: Vec<str> = []
+                while true {
+                    let .Some(el) = cur.next_elem()? else { break }
+                    elems.push(std.text.from_utf8_slice(el.raw()?)?)
+                }
+                if elems.is_empty() {
+                    out.push_str("[]")
+                } else {
+                    out.push_str("[\n")
+                    for i in 0u64..elems.len() {
+                        push_indent(mut out, depth + 1u64)
+                        push_pretty_raw_json(mut out, elems[i], depth + 1u64)
+                        if i + 1u64 < elems.len() { out.push_str(",\n") } else { out.push_str("\n") }
+                    }
+                    push_indent(mut out, depth)
+                    out.push_str("]")
+                }
+            }
+            .Str => push_json_str(mut out, c.as_str()?)
+            _ => out.push_str(std.text.from_utf8_slice(c.raw()?)?)
+        }
+        true
+    } catch { _ => false }
+    if !ok { out.push_str(raw) }
+}
+
+priv fn push_failure_list(mut out: std.bytes.Bytes, items: [FailureItem]) {
+    if items.is_empty() { out.push_str("[]"); return }
+    out.push_str("[\n")
+    for i in 0u64..items.len() {
+        out.push_str("    {\n")
+        out.push_str("      \"detail\": "); push_pretty_raw_json(mut out, items[i].detail_json, 3u64); out.push_str(",\n")
+        out.push_str("      \"key\": "); push_pretty_raw_json(mut out, items[i].key_json, 3u64); out.push_str(",\n")
+        out.push_str("      \"told\": "); push_pretty_raw_json(mut out, items[i].told_json, 3u64); out.push_str("\n")
+        out.push_str("    }")
+        if i + 1u64 < items.len() { out.push_str(",\n") } else { out.push_str("\n") }
+    }
+    out.push_str("  ]")
+}
+
+/// Format the full Measures result as sorted-key, 2-space-indented JSON matching Python's `json.dumps(out, indent=2, sort_keys=True)`.
+pub fn format_output_json(m: Measures, db_path: str, days: Option<Vec<DayCount>>) -> str {
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    out.push_str("{\n")
+    out.push_str("  \"answered\": "); out.push_u64(m.answered); out.push_str(",\n")
+    out.push_str("  \"change_course\": "); out.push_str(if m.change_course { "true" } else { "false" }); out.push_str(",\n")
+    out.push_str("  \"m1_wait_ms_median\": ")
+    match m.m1_wait_ms_median {
+        .Some(v) => out.push_i64(v)
+        .None => out.push_str("null")
+    }
+    out.push_str(",\n")
+    out.push_str("  \"m1_wait_ms_per_key\": "); push_sorted_str_map_wait(mut out, m.m1_wait_ms_per_key); out.push_str(",\n")
+    out.push_str("  \"m2_other_of_window\": "); out.push_u64(m.m2_other_of_window); out.push_str(",\n")
+    out.push_str("  \"m3_answered_by\": "); push_sorted_str_map_u64(mut out, m.m3_answered_by); out.push_str(",\n")
+    out.push_str("  \"m4_m5_per_day\": ")
+    match days {
+        .None => push_json_str(mut out, "no T3 database at ${db_path}")
+        .Some(list) => {
+            if list.is_empty() {
+                out.push_str("[]")
+            } else {
+                out.push_str("[\n")
+                for i in 0u64..list.len() {
+                    out.push_str("    {\n")
+                    out.push_str("      \"day\": "); push_json_str(mut out, list[i].day); out.push_str(",\n")
+                    out.push_str("      \"m4\": "); out.push_i64(list[i].m4); out.push_str(",\n")
+                    out.push_str("      \"m5\": "); out.push_i64(list[i].m5); out.push_str("\n")
+                    out.push_str("    }")
+                    if i + 1u64 < list.len() { out.push_str(",\n") } else { out.push_str("\n") }
+                }
+                out.push_str("  ]")
+            }
+        }
+    }
+    out.push_str(",\n")
+    out.push_str("  \"m6_bad_signals_of_window\": "); out.push_u64(m.m6_bad_signals_of_window); out.push_str(",\n")
+    out.push_str("  \"m6_note\": "); push_json_str(mut out, M6_NOTE); out.push_str(",\n")
+    out.push_str("  \"m7_dismissed\": "); push_str_list(mut out, m.m7_dismissed.view_of()); out.push_str(",\n")
+    out.push_str("  \"m7_dismissed_share\": "); out.push_str(m.m7_dismissed_share_json); out.push_str(",\n")
+    out.push_str("  \"m8_check\": "); push_failure_list(mut out, m.m8_check.view_of()); out.push_str(",\n")
+    out.push_str("  \"m8_lost_answers\": "); push_failure_list(mut out, m.m8_lost_answers.view_of()); out.push_str(",\n")
+    out.push_str("  \"m9_coordinator_not_told\": "); push_str_list(mut out, m.m9_coordinator_not_told.view_of()); out.push_str(",\n")
+    out.push_str("  \"opened\": "); out.push_u64(m.opened); out.push_str(",\n")
+    out.push_str("  \"timeouts\": "); out.push_u64(m.timeouts); out.push_str(",\n")
+    out.push_str("  \"window\": "); out.push_u64(m.window); out.push_str(",\n")
+    out.push_str("  \"withdrawn\": "); out.push_u64(m.withdrawn); out.push_str("\n")
+    out.push_str("}\n")
+    try { out.to_str()? } catch { _ => "{}\n" }
+}

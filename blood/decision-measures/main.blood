@@ -1,0 +1,277 @@
+/// CLI entry point and SQLite/log adapters for decision-measures.
+namespace dm
+
+extern service SqlShim {
+    fn day_counts(
+        path: std.ffi.CStr,
+        thread: std.ffi.CStr,
+        mut out: [u8],
+        mut out_len: std.ffi.CSize,
+        mut err: [u8],
+    ) -> i32 = "dm_sqlite_day_counts"
+
+    fn look_for_answers(
+        path: std.ffi.CStr,
+        queries: [u8],
+        mut out: [u8],
+        mut out_len: std.ffi.CSize,
+        mut err: [u8],
+    ) -> i32 = "dm_sqlite_look_for_answers"
+}
+
+priv fn c_err_str(buf: [u8]) -> str {
+    let end = 0u64
+    while end < buf.len() && buf[end] != 0u8 { end = end + 1u64 }
+    try { std.text.from_utf8_slice(buf[0u64..end])? } catch { _ => "sqlite error" }
+}
+
+priv fn state_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("XDG_STATE_HOME") {
+        .Some(v) => if !v.is_empty() { return v }
+        .None => {}
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    "${home}/.local/state"
+}
+
+priv fn log_run(
+    utc_z: str,
+    outcome: str,
+    since: Option<str>,
+    duration_ms: u64,
+    has_counts: bool,
+    answered: u64,
+    m7: u64,
+    m8_lost: u64,
+    m8_check: u64,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let dir = "${state_dir()}/decision-measures"
+    let path = "${dir}/log.jsonl"
+    let line = std.bytes.Bytes.with_capacity(256u64)
+    line.push_str("{\"action\": \"measure\"")
+    if has_counts {
+        line.push_str(", \"answered\": "); line.push_u64(answered)
+    }
+    line.push_str(", \"duration_ms\": "); line.push_u64(duration_ms)
+    if has_counts {
+        line.push_str(", \"m7_dismissed\": "); line.push_u64(m7)
+        line.push_str(", \"m8_check\": "); line.push_u64(m8_check)
+        line.push_str(", \"m8_lost_answers\": "); line.push_u64(m8_lost)
+    }
+    line.push_str(", \"outcome\": "); line.push_str(std.json.encode<str>(outcome))
+    line.push_str(", \"since\": ")
+    match since {
+        .Some(s) => line.push_str(std.json.encode<str>(s))
+        .None => line.push_str("null")
+    }
+    line.push_str(", \"utc\": "); line.push_str(std.json.encode<str>(utc_z))
+    line.push_str("}\n")
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        let existing = if std.sys.Fs.exists(path)? { std.sys.Fs.read_text(path)? } else { "" }
+        let out = std.bytes.Bytes.with_capacity(existing.len() + line.len())
+        out.push_str(existing)
+        out.push_bytes(line.view_of())
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move out))?
+    } catch {
+        _ => std.sys.Stdio.eprintln("decision-measures: could not write ${path}")
+    }
+}
+
+priv fn strip_mcp(t: str) -> str {
+    if t.starts_with("mcp:") {
+        let bv = std.bytes.of_str(t)
+        let b = bv.view_of()
+        try { std.text.from_utf8_slice(b[4u64..b.len()])? } catch { _ => t.clone() }
+    } else {
+        t.clone()
+    }
+}
+
+priv fn query_answers(db_path: str, rows: [Row]) -> Map<u64, bool> needs { SqlShim, std.sys.Stdio } fails { std.Malformed } {
+    let found = Map.new<u64, bool>()
+    let failed_indices: Vec<u64> = []
+    let qbuf = std.bytes.Bytes.with_capacity(256u64)
+    for i in 0u64..rows.len() {
+        let r = rows[i]
+        if is_answer_failed(r.outcome) {
+            failed_indices.push(i)
+            qbuf.push_str(strip_mcp(r.thread))
+            qbuf.push_byte(9u8)
+            if r.outcome == FORWARD_FAILED {
+                qbuf.push_str("Card ${r.run} answers gate ")
+            } else {
+                qbuf.push_str("Decision ${r.key}: ")
+            }
+            qbuf.push_byte(10u8)
+        }
+    }
+    if failed_indices.is_empty() { return found }
+    provide { std.mem.Arena } {
+        let p = std.ffi.CStr.from_str(db_path)?
+        let out = std.Vec.with_capacity<u8>(failed_indices.len() + 16u64)
+        for _ in 0u64..(failed_indices.len() + 16u64) { out.push(0u8) }
+        let err = std.Vec.with_capacity<u8>(512u64)
+        for _ in 0u64..512u64 { err.push(0u8) }
+        let out_len = std.ffi.CSize.from_u64(0u64)
+        let rc = SqlShim.look_for_answers(
+            p,
+            qbuf.view_of(),
+            mut out.slice_mut(0u64, out.len()),
+            mut out_len,
+            mut err.slice_mut(0u64, err.len()),
+        )
+        if rc == -1 {
+            std.sys.Stdio.eprintln("cannot open ${db_path}: ${c_err_str(err.view_of())}")
+            fail std.Malformed { at: 0u64 }
+        }
+        if rc != 0 {
+            std.sys.Stdio.eprintln("schema changed: ${c_err_str(err.view_of())}")
+            fail std.Malformed { at: 0u64 }
+        }
+        let n = out_len.to_u64()
+        for k in 0u64..failed_indices.len() {
+            if k >= n { break }
+            let code = out[k]
+            if code == 49u8 { found.insert(failed_indices[k], false) }
+            else if code == 50u8 { found.insert(failed_indices[k], true) }
+        }
+    }
+    found
+}
+
+priv fn query_day_counts(db_path: str, thread: str) -> Vec<DayCount> needs { SqlShim, std.sys.Stdio } fails { std.Malformed } {
+    let days: Vec<DayCount> = []
+    provide { std.mem.Arena } {
+        let p = std.ffi.CStr.from_str(db_path)?
+        let t = std.ffi.CStr.from_str(thread)?
+        let out = std.Vec.with_capacity<u8>(4096u64)
+        for _ in 0u64..4096u64 { out.push(0u8) }
+        let err = std.Vec.with_capacity<u8>(512u64)
+        for _ in 0u64..512u64 { err.push(0u8) }
+        let out_len = std.ffi.CSize.from_u64(0u64)
+        let rc = SqlShim.day_counts(
+            p, t,
+            mut out.slice_mut(0u64, out.len()),
+            mut out_len,
+            mut err.slice_mut(0u64, err.len()),
+        )
+        if rc == -1 {
+            std.sys.Stdio.eprintln("cannot open ${db_path}: ${c_err_str(err.view_of())}")
+            fail std.Malformed { at: 0u64 }
+        }
+        if rc != 0 {
+            std.sys.Stdio.eprintln("schema changed: ${c_err_str(err.view_of())}")
+            fail std.Malformed { at: 0u64 }
+        }
+        let n = out_len.to_u64()
+        let text = std.text.from_utf8_slice(out.view_of()[0u64..n])?
+        for line in text.lines() {
+            if line.is_empty() { continue }
+            let parts = line.split("\t")
+            if parts.len() == 3u64 {
+                let m4 = try { std.num.parse_i64(parts[1])? } catch { _ => 0 }
+                let m5 = try { std.num.parse_i64(parts[2])? } catch { _ => 0 }
+                days.push(DayCount { day: parts[0].clone(), m4, m5 })
+            }
+        }
+    }
+    days
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let timer = std.time.Timer.start()
+    let home = std.sys.Env.var("HOME") ?? ""
+    let log_path = "${state_dir()}/agent-ops/workflows.jsonl"
+    let db_path = "${home}/.t3/userdata/statev2.sqlite"
+    let main_thread = MAIN_THREAD
+    let first = 20u64
+    let since_opt: Option<str> = .None
+
+    let args = std.os.args()
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--log" && i + 1u64 < args.len() {
+            log_path = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--db" && i + 1u64 < args.len() {
+            db_path = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--main-thread" && i + 1u64 < args.len() {
+            main_thread = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--first" && i + 1u64 < args.len() {
+            let parsed = try { std.num.parse_i64(args[i + 1u64])? } catch {
+                _ => {
+                    std.sys.Stdio.eprintln("decision-measures: invalid --first: ${args[i + 1u64]}")
+                    return 2
+                }
+            }
+            first = if parsed <= 0 { 0u64 } else { parsed.to_u64() }
+            i = i + 2u64
+        } else if a == "--since" && i + 1u64 < args.len() {
+            let norm = try { utc_time(args[i + 1u64])? } catch {
+                BadTime { input } => {
+                    std.sys.Stdio.eprintln("decision-measures: not a date or time: '${input}' (use 2026-12-22 or 2026-12-22T10:00Z)")
+                    return 2
+                }
+            }
+            since_opt = .Some(norm)
+            i = i + 2u64
+        } else if a == "-h" || a == "--help" {
+            let _ = try { std.sys.Stdio.write_out("usage: decision-measures [--log FILE] [--db FILE] [--main-thread ID] [--first N] [--since TIME]\n")? } catch { _ => {} }
+            return 0
+        } else {
+            std.sys.Stdio.eprintln("decision-measures: unrecognized argument: ${a}")
+            return 2
+        }
+    }
+
+    let now_s = std.sys.Clock.wall().ns / 1_000_000_000
+    let utc_z = "${format_utc_secs(now_s)}Z"
+    let hour_ago = format_utc_secs(now_s - 3600)
+    let since_str = match since_opt { .Some(s) => s.clone(), .None => "" }
+
+    let log_text = try {
+        if std.sys.Fs.exists(log_path)? { std.sys.Fs.read_text(log_path)? } else { "" }
+    } catch { _ => "" }
+    let rows = parse_decision_rows(log_text, since_str)
+    let has_db = try { std.sys.Fs.exists(db_path)? } catch { _ => false }
+
+    provide { dm.SqlShim } {
+        let found = if has_db {
+            try { query_answers(db_path, rows.view_of())? } catch {
+                _ => {
+                    log_run(utc_z, "failed", since_opt, timer.elapsed_ms(), false, 0u64, 0u64, 0u64, 0u64)
+                    return 1
+                }
+            }
+        } else {
+            Map.new<u64, bool>()
+        }
+
+        let days: Option<Vec<DayCount>> = if has_db {
+            let d = try { query_day_counts(db_path, main_thread)? } catch {
+                _ => {
+                    log_run(utc_z, "failed", since_opt, timer.elapsed_ms(), false, 0u64, 0u64, 0u64, 0u64)
+                    return 1
+                }
+            }
+            .Some(move d)
+        } else {
+            .None
+        }
+
+        let m = compute_measures(rows.view_of(), first, found, hour_ago)
+        let outcome = if m.change_course { "change-course" } else { "ok" }
+        let answered = m.answered
+        let m7_n = m.m7_dismissed.len()
+        let m8_lost_n = m.m8_lost_answers.len()
+        let m8_check_n = m.m8_check.len()
+        let json_out = format_output_json(m, db_path, days)
+        let _ = try { std.sys.Stdio.write_out(json_out)? } catch { _ => {} }
+        log_run(utc_z, outcome, since_opt, timer.elapsed_ms(), true, answered, m7_n, m8_lost_n, m8_check_n)
+        0
+    }
+}
