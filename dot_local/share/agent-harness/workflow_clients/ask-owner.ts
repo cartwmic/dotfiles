@@ -789,7 +789,7 @@ function replaceNotice(file: string, record: NoticeRecord): void {
 }
 
 /** The run-end notice, at most once per T3 run id: identity, exclusive durable reservation, `sendRunEndNotice`, then confirmation. Never rejects. */
-export function endNoticeOnce(run: OwnerRunner, workflow: string, t3RunId: string | undefined, ctx: OwnerCtx, result: { outcome: string; summary?: string; branch?: string; worktreePath?: string }): Promise<{ ok: boolean; route?: "relay" | "direct"; detail?: string }> {
+export function endNoticeOnce(run: OwnerRunner, workflow: string, t3RunId: string | undefined, ctx: OwnerCtx, result: { outcome: string; summary?: string; branch?: string; worktreePath?: string; message?: string }): Promise<{ ok: boolean; route?: "relay" | "direct"; detail?: string }> {
   return (async () => {
     const row = (outcome: string, extra: Record<string, unknown>) =>
       safeWorkflowRow({ workflow, run: ctx.run, stage: "end-notice", outcome, run_id: t3RunId ?? null, thread_source: ctx.threadSource, ...extra });

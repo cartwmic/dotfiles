@@ -1,0 +1,45 @@
+#!/usr/bin/env node
+// Try an agent's instructions on real situations it once got wrong. docs/agent-cases.md explains it.
+const path = require("node:path");
+const { parseArgs } = require("node:util");
+const { randomUUID } = require("node:crypto");
+const root = path.resolve(__dirname, "../share/agent-harness");
+const { planLines } = require(root + "/agent_cases/cases.ts");
+const { caseRows, planCases, startCases } = require(root + "/workflow_clients/agent-cases.ts");
+const { safeWorkflowRow } = require(root + "/workflow_clients/ask-owner.ts");
+
+const USAGE = `agent-cases run [--agent NAME] [--all-models] [--dry-run]
+    every list, at main: runs what has no three answers yet
+agent-cases run --repo OWNER/NAME --base SHA --head SHA [--checkout PATH] [the options above]
+    only the agents whose prompts differ between the two commits, the old and the new version
+--checkout PATH   take the commits from this checkout, when they are not on GitHub
+--all-models      also run the other models a list names
+--dry-run         print what would run and what is kept`;
+
+async function main() {
+  const text = { type: "string" }, flag = { type: "boolean" };
+  const { values, positionals } = parseArgs({ allowPositionals: true, options: { repo: text, base: text, head: text, checkout: text, agent: text, "all-models": flag, "dry-run": flag, help: { ...flag, short: "h" } } });
+  if (values.help) { console.log(USAGE); return { outcome: "help" }; }
+  const { repo, base, head, checkout, agent } = values;
+  const compare = [repo, base, head].filter(Boolean).length;
+  if (positionals.join() !== "run" || (compare !== 0 && compare !== 3) || (checkout && !compare)) throw Error(USAGE);
+  if (compare && ![base, head].every(sha => /^[a-f0-9]{40}$/.test(sha))) throw Error("--base and --head take a full commit SHA: git rev-parse <name>");
+  const request = { ...(compare && { repo, base, head }), ...(checkout && { checkout: path.resolve(checkout) }), ...(agent && { agent }), ...(values["all-models"] && { allModels: true }) };
+  const thread = (process.env.T3CODE_THREAD_ID || "").trim();
+  const { plan, run } = values["dry-run"] ? { plan: await planCases(request), run: "" }
+    : await startCases({ ...request, key: randomUUID(), why: "command", ...(thread && { notifyThreadId: thread }) });
+  for (const line of planLines(plan.entries, plan.jobs, caseRows())) console.log(line);
+  for (const problem of plan.problems) console.error("Not tried: " + problem);
+  if (plan.problems.length) process.exitCode = 1;
+  const nothing = compare ? !plan.entries.length : !plan.jobs.length;
+  if (run) console.log("Started. The result comes as one message. Read t3 workflow show " + run);
+  else if (nothing) console.log(compare ? "No prompt differs between the two commits. Nothing was started." : "Every case has its three answers. Nothing was started.");
+  return { outcome: run ? "started" : nothing ? "nothing" : "dry-run", ...(run && { started: run }), ...request, runs: plan.jobs.reduce((sum, job) => sum + job.runs, 0), problems: plan.problems };
+}
+
+const start = Date.now();
+main().catch(error => {
+  process.exitCode = 1;
+  console.error(error.message);
+  return { outcome: "refused", reason: error.message.split("\n")[0] };
+}).then(result => safeWorkflowRow({ workflow: "agent-cases", action: "command", duration_ms: Date.now() - start, ...result }));

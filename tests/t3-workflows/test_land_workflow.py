@@ -2606,6 +2606,41 @@ data[7].body=data[7].body.replace(record.sha256,wished.sha256);
 assert.match((await review()).agents[0].brief,/Report a sentence this PR should deliver that has no test proving it:\nYou type a price and its spaces stay\./);
 """)
 
+    def test_a_change_to_what_an_agent_is_told_starts_its_cases_once_for_each_head(self):
+        self.journey(r"""
+// A list in another repository, for an agent whose instructions are in this one.
+const lists=path.join(tmpRoot,'lists'), item={from:'then',given:'{{instructions}}',at:null,right:'It waits.'};
+fs.mkdirSync(path.join(lists,'agent-cases'),{recursive:true});
+fs.writeFileSync(path.join(lists,'agent-cases/lead.json'),JSON.stringify({agent:'lead',repo,instructions:['README.md'],model:'lead',tools:'none',cases:[{...item,id:'a',control:true}]}));
+process.env.GIT_CONFIG_GLOBAL=path.join(tmpRoot,'gitconfig');
+fs.writeFileSync(process.env.GIT_CONFIG_GLOBAL,['[user]','name=t','email=t@example.com',`[url "file://${origin}"]`,'insteadOf=https://github.com/'+repo+'.git',`[url "file://${lists}"]`,'insteadOf=https://github.com/o/lists.git'].join('\n'));
+for(const args of [['init','-q','-b','main'],['add','.'],['commit','-qm','lists']]) execFileSync('git',['-C',lists,...args]);
+fs.writeFileSync(path.join(scratchHome,'.config/agent-harness/agent-cases.json'),'{"repos":["o/lists"]}');
+const started=()=>fs.existsSync(file('cases'))?fs.readFileSync(file('cases'),'utf8').trim().split('\n').map(JSON.parse):[];
+const noted=result=>result.trace.filter(r=>r.stage==='agent-cases').map(r=>r.outcome);
+// A change that no agent is told of starts nothing.
+const plainOne=await review(7,{T3CODE_THREAD_ID:'lead-thread'});
+assert.equal(plainOne.outcome,'reviewed'); same(noted(plainOne),['nothing','ok']); same(started(),[]);
+// A reviewer does not finish, so the round is repeated for the same head. Both starts carry one key, and T3 keeps one run for a key.
+const told=commit('told',base,{'README.md':'Wait.\n'}); data[7]=pin(told);
+says=()=>({fault:'wrong-model'});
+assert.equal((await review(7,{T3CODE_THREAD_ID:'lead-thread'})).outcome,'incomplete');
+says=()=>({});
+const again=await review(7,{T3CODE_THREAD_ID:'lead-thread'});
+assert.equal(again.outcome,'reviewed'); same(noted(again),['started','ok']);
+const ask=['agent-cases-'+repo.replace('/','-')+'-7-'+told,{repo,base,head:told,pr:7,why:'review',notifyThreadId:'lead-thread'}];
+assert.equal(started().length,2);
+for(const [key,sent] of started()) { assert.equal(key,ask[0]); assert.deepEqual(sent,{...ask[1],project:'p'}); }
+// There is nothing to review: nothing starts.
+data[8]=pin(told); data.base=told; const nothing=await review(8);
+assert.match(nothing.summary,/Nothing to review/); same(noted(nothing),[]); data.base=base;
+// A start that fails is logged, and the review ends as it would.
+data[7]=pin(commit('told-2',base,{'README.md':'Do not wait.\n'})); fs.writeFileSync(file('no-cases'),'');
+const failed=await review();
+assert.equal(failed.outcome,'reviewed',failed.summary); same(noted(failed),['refused']); assert.equal(started().length,3);
+assert(!failed.summary.includes('agent-cases'));
+""")
+
     def test_a_reviewer_that_skips_a_line_has_not_finished(self):
         self.journey(r"""
 const without=(...skip)=>({rows:R.lineKeys(record,principlesText).filter(key=>!skip.includes(key)).map(key=>({key,checked:'read it'}))});

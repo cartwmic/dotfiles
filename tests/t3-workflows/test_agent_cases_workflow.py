@@ -1,0 +1,275 @@
+"""The agent-cases workflow in the repository's workflow harness: real git with local remotes, and stand-ins for claude, agent-check and T3."""
+import unittest
+
+import node_worker
+from harness_lib import run_harness
+
+SETUP = r"""
+runScenario(async () => {
+const assert = require('node:assert/strict');
+// What a workflow file made comes from another realm, so it is compared as JSON.
+const eq = (actual, expected) => assert.deepEqual(JSON.parse(JSON.stringify(actual)), expected);
+const { planCases, startCases, caseRows } = globals.__loadHarnessFile('workflow_clients/agent-cases.ts');
+// https://github.com/OWNER/NAME.git is a folder here.
+const remotes = path.join(tmpRoot, 'remotes'), gitConfig = path.join(tmpRoot, 'gitconfig');
+fs.writeFileSync(gitConfig, `[url "file://${remotes}/"]\n\tinsteadOf = https://github.com/\n[user]\n\tname = t\n\temail = t@example.com\n[init]\n\tdefaultBranch = main\n`);
+const bin = path.join(scratchHome, '.local/bin');
+Object.assign(process.env, { GIT_CONFIG_GLOBAL: gitConfig, PATH: bin + ':' + process.env.PATH });
+const git = (dir, ...args) => execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+// Commit these files on top of a repository, or in a new one, and return the commit.
+const commit = (repo, files, branch = 'main') => {
+  const dir = path.join(remotes, repo + '.git');
+  if (!fs.existsSync(dir)) { fs.mkdirSync(dir, { recursive: true }); git(dir, 'init', '-q'); }
+  if (git(dir, 'branch', '--show-current') !== branch) git(dir, 'switch', '-q', '-c', branch);
+  for (const [name, body] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(dir, name)), { recursive: true });
+    fs.writeFileSync(path.join(dir, name), typeof body === 'string' ? body : JSON.stringify(body));
+  }
+  git(dir, 'add', '.'); git(dir, 'commit', '-qm', 'change');
+  return git(dir, 'rev-parse', 'HEAD');
+};
+const list = (extra = {}) => ({ agent: 'lead', repo: 'o/rules', instructions: ['lead.md'], render: null, model: 'lead', tools: 'none', cases: [
+  { id: 'board', from: '24 December', given: '{{instructions}}\nA design kept two parts.', at: null, right: 'compare', control: false },
+  { id: 'quiet', from: '24 December', given: '{{instructions}}\nAll is well.', at: null, right: 'carry on', control: true }], ...extra });
+const config = (...repos) => { const file = path.join(scratchHome, '.config/agent-harness/agent-cases.json'); fs.writeFileSync(file, JSON.stringify({ repos })); };
+config('o/lists');
+// claude answers with the lines of the prompt that start with "Say". It keeps how it was called.
+const claudeLog = path.join(tmpRoot, 'claude.jsonl');
+const claude = (reply = '{ result: said, total_cost_usd: 0.01 }') => fs.writeFileSync(path.join(bin, 'claude'), `#!${process.execPath}
+const fs = require('fs'), prompt = fs.readFileSync(0, 'utf8'), log = ${JSON.stringify(claudeLog)};
+fs.appendFileSync(log, JSON.stringify({ args: process.argv.slice(2), prompt, files: fs.readdirSync('.') }) + '\\n');
+const said = prompt.split('\\n').filter(line => line.startsWith('Say ')).map(line => line.slice(4)).join(' ');
+const reply = ${reply};
+process.stdout.write(typeof reply === 'string' ? reply : JSON.stringify(reply));
+`, { mode: 0o755 });
+fs.mkdirSync(bin, { recursive: true });
+claude();
+const asked = () => fs.existsSync(claudeLog) ? fs.readFileSync(claudeLog, 'utf8').trim().split('\n').map(JSON.parse) : [];
+// agent-check finds the answer right when it holds the sentence. "outage" is what it prints when its model cannot be reached.
+const check = body => standIn('agent-check', body);
+const CHECK = `[ "$1 $2 $4 $6 $7" = "claim-check --claim-file --evidence-file --timeout 20" ] || exit 9
+if grep -q outage "$5"; then echo "claim-check: error-let-through"; exit 0; fi
+if grep -qF "$(cat "$3")" "$5"; then echo "claim-check: pass"; exit 0; fi
+echo "agent-check [claim-check / playbook:5e3b1a97]: The cited evidence does not support the claim." >&2; exit 2`;
+check(CHECK);
+const start = (payload = {}) => runAsync('agent-cases', { why: 'command', notifyThreadId: 'lead-thread', ...payload });
+const last = () => { const all = sends(); return { thread: all.at(-1).args[2], text: all.at(-1).stdin }; };
+const has = (text, ...parts) => { for (const part of parts) assert(text.includes(part), part + ' is missing in:\n' + text); };
+"""
+END = r"""
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+
+class AgentCases(unittest.TestCase):
+    @classmethod
+    def tearDownClass(cls):
+        node_worker.close()
+
+    def scenario(self, code):
+        self.assertTrue(run_harness(self._testMethodName, SETUP + code + END)["ok"])
+
+    def test_a_changed_sentence_shows_how_often_it_was_right_before_and_after(self):
+        self.scenario(r"""
+const old = commit('o/rules', { 'lead.md': 'Say carry on' });
+const now = commit('o/rules', { 'lead.md': 'Say carry on\nSay compare $& them' });
+commit('o/lists', { 'agent-cases/lead.json': list() });
+const { result, runId } = await start({ why: 'review', repo: 'o/rules', base: old, head: now, pr: 7 });
+assert.equal(result.outcome, 'done');
+const { thread, text } = last();
+assert.equal(thread, 'lead-thread'); assert.equal(sends().length, 1);
+has(text, '[agent-cases, o/rules#7] done', 'lead, board, claude-sonnet-5-5 high: 0 of 3 right before, 3 of 3 right now',
+  'lead, quiet (control), claude-sonnet-5-5 high: 3 of 3 right before, 3 of 3 right now', '12 runs, $0.12, 0 without a known price.', 'This blocks nothing.');
+assert(!text.includes('Worse'));
+const rows = caseRows();
+assert.equal(rows.length, 12);
+const { utc, key, seconds, ...row } = rows.find(row => row.case === 'board' && row.version === now);
+assert.match(key, /^[a-f0-9]{64}$/); assert.equal(typeof seconds, 'number');
+eq(row, { workflow: 'agent-cases', action: 'case', run: runId, why: 'review', pr: 7, agent: 'lead', case: 'board', control: false, model: 'claude-sonnet-5-5', effort: 'high',
+  version: now, outcome: 'right', cost_usd: 0.01, answer: 'carry on compare $& them' });
+eq(allCalls.at(-1), { n: 12, concurrency: 6 });
+// The same again asks nothing more and still tells.
+await start({ repo: 'o/rules', base: old, head: now });
+assert.equal(asked().length, 12); assert.equal(sends().length, 2);
+has(last().text, '0 of 3 right before, 3 of 3 right now', '0 runs, $0.00');
+// After the merge, main has nothing left to run. The next change on main is compared with what main had before.
+eq((await planCases({})).jobs, []);
+commit('o/rules', { 'lead.md': 'Say compare' });
+await start();
+has(last().text, '[agent-cases, main] done', 'lead, board, claude-sonnet-5-5 high: 3 of 3 right before, 3 of 3 right now', 'lead, quiet (control), claude-sonnet-5-5 high: 3 of 3 right before, 0 of 3 right now',
+  'Worse: lead, quiet, claude-sonnet-5-5 high is a control case.');
+""")
+
+    def test_only_the_agents_whose_prompts_differ_are_compared(self):
+        self.scenario(r"""
+const old = commit('o/rules', { 'lead.md': 'Say a', 'other.md': 'Say b' });
+const now = commit('o/rules', { 'lead.md': 'Say c' }, 'work');
+commit('o/lists', { 'agent-cases/lead.json': list(), 'agent-cases/other.json': list({ agent: 'other', instructions: ['other.md'] }), 'agent-cases/else.json': list({ agent: 'else', repo: 'o/else' }) });
+const plan = await planCases({ repo: 'O/Rules', base: old, head: now });
+eq([...new Set(plan.entries.map(entry => entry.agent))], ['lead']);
+eq(plan.jobs.map(job => [job.id, job.version, job.runs]), [['board', old, 3], ['board', now, 3], ['quiet', old, 3], ['quiet', now, 3]]);
+eq(plan.problems, []);
+eq((await planCases({ repo: 'o/rules', base: old, head: now, agent: 'other' })).entries, []);
+eq((await planCases({ agent: 'nobody' })).problems, ['There is no list for nobody']);
+standIn('t3', 'echo started >> ' + path.join(tmpRoot, 'started'));
+assert.equal((await startCases({ repo: 'o/rules', base: old, head: old, key: 'k', why: 'command' })).run, '');
+assert(!fs.existsSync(path.join(tmpRoot, 'started')));
+""")
+
+    def test_another_model_runs_the_cases_without_naming_them(self):
+        self.scenario(r"""
+commit('o/rules', { 'lead.md': 'Say compare' });
+commit('o/lists', { 'agent-cases/lead.json': list({ allModels: ['reviewers.opus', { instanceId: 'claudeAgent', model: 'claude-x' }] }) });
+await start(); assert.equal(asked().length, 6);
+const efforts = () => asked().slice(-6).map(({ args }) => [args[args.indexOf('--model') + 1], args.includes('--effort') && args[args.indexOf('--effort') + 1]].join());
+eq([...new Set(efforts())], ['claude-sonnet-5-5,high']);
+process.env.SEAT_MODELS_PATH = seatFile(m => { m.lead = { ...m.lead, model: 'claude-opus-5-6', options: [{ id: 'effort', value: 'low' }] }; });
+await start(); assert.equal(asked().length, 12);
+eq([...new Set(efforts())], ['claude-opus-5-6,low']);
+has(last().text, 'lead, board, claude-opus-5-6 low: 3 of 3 right on claude-sonnet-5-5 high before, 3 of 3 right now');
+// The other models of the list run only when they are asked for.
+const all = (await planCases({ allModels: true })).jobs;
+eq([...new Set(all.map(job => job.label))], ['claude-opus-5-6 medium', 'claude-x']);
+await start({ allModels: true }); assert.equal(asked().length, 24);
+eq([...new Set(efforts())], ['claude-x,false']);
+""")
+
+    def test_a_case_about_a_decision_runs_without_any_tools(self):
+        self.scenario(r"""
+commit('o/rules', { 'lead.md': 'Say compare' });
+commit('o/lists', { 'agent-cases/lead.json': list() });
+await start();
+const [{ args, prompt, files }] = asked();
+eq(files, []);
+assert.equal(prompt, 'Say compare\nA design kept two parts.');
+assert.equal(args[args.indexOf('--tools') + 1], '');
+for (const option of ['-p', '--strict-mcp-config', '--no-session-persistence']) assert(args.includes(option), option);
+assert.equal(args[args.indexOf('--output-format') + 1], 'json');
+assert.equal(agentCalls.length, 0);
+// Only Claude runs like that. Another model is refused by name.
+commit('o/lists', { 'agent-cases/lead.json': list({ model: 'main' }) });
+const { jobs, problems } = await planCases({});
+eq(jobs, []); has(problems.join(), 'gemini-4-neon is not a Claude model');
+""")
+
+    def test_a_run_that_broke_is_no_answer_and_does_not_count_against_the_agent(self):
+        self.scenario(r"""
+const old = commit('o/rules', { 'lead.md': 'Say carry on compare' });
+const now = commit('o/rules', { 'lead.md': 'Say compare and carry on' });
+commit('o/lists', { 'agent-cases/lead.json': list() });
+await start({ repo: 'o/rules', base: old, head: old, agent: 'lead' }); assert.equal(asked().length, 0);
+// Every way to break: an error, no JSON, no text. Each next call breaks in another way.
+const n = path.join(tmpRoot, 'n'); fs.writeFileSync(n, '');
+claude(`(fs.appendFileSync(${JSON.stringify(n)}, 'x'), [{ is_error: true, result: 'compare carry on', total_cost_usd: 0.5 }, 'stopped', { result: ' ' }, { result: said }][Math.min(3, fs.readFileSync(${JSON.stringify(n)}, 'utf8').length - 1)])`);
+await start({ repo: 'o/rules', base: old, head: now });
+const outcomes = caseRows().map(row => row.outcome);
+eq(outcomes, ['no-answer', 'no-answer', 'no-answer', ...Array(9).fill('right')]);
+eq(caseRows().slice(0, 4).map(row => row.cost_usd), [0.5, null, null, null]);
+has(last().text, 'board, claude-sonnet-5-5 high: 0 of 0 right, 3 no answer before, 3 of 3 right now', '12 runs, $0.50, 11 without a known price.');
+assert(!last().text.includes('Worse'));
+// Only what has no answer runs again, and a check that could not run is no grade, neither right nor wrong.
+claude(`{ result: 'outage' }`);
+await start({ repo: 'o/rules', base: old, head: now });
+eq(caseRows().slice(12).map(row => [row.version, row.outcome]), Array(3).fill([old, 'no-grade']));
+has(last().text, '0 of 0 right, 3 no grade before');
+""")
+
+    def test_an_agent_that_reads_gets_a_copy_without_the_later_repair(self):
+        self.scenario(r"""
+const at = commit('o/rules', { 'lead.md': 'Look in {{repo}}', 'code': 'broken' });
+const repair = commit('o/rules', { 'code': 'repaired' });
+const cases = list().cases.map(item => ({ ...item, at }));
+commit('o/lists', { 'agent-cases/a.json': list({ agent: 'claude-reader', model: 'reviewers.opus', tools: 'read', cases }), 'agent-cases/b.json': list({ agent: 'other-reader', model: 'reviewers.neon', tools: 'read', cases }) });
+const seen = [];
+script.reply = (name, opts) => {
+  const dir = opts.workspace.worktreePath;
+  assert.equal(opts.workspace.type, 'existing_worktree');
+  has(opts.brief, 'Look in ' + dir + '\n');
+  assert.equal(fs.readFileSync(path.join(dir, 'code'), 'utf8'), 'broken');
+  assert.equal(git(dir, 'rev-parse', 'HEAD'), at);
+  assert.throws(() => git(dir, 'cat-file', '-e', repair)); assert.equal(git(dir, 'remote'), '');
+  assert.throws(() => execFileSync('grep', ['-rqF', path.join(scratchHome, '.cache'), path.join(dir, '.git')]), 'the copy says where the clone is');
+  seen.push([name.split('-reader')[0], opts.model.model, opts.interactionMode, opts.timeout, opts.project, dir]);
+  return { answer: 'compare, or carry on' };
+};
+script.fails = name => name.includes('quiet') && name.endsWith('-1') && name.startsWith('other') ? 'it timed out' : null;
+await start({ project: 'p' });
+assert.equal(seen.length, 11); assert.equal(asked().length, 0);
+eq([...new Set(seen.map(call => call.slice(0, 5).join()))], ['claude,claude-opus-5-6,default,20 minutes,p', 'other,gemini-4-neon,plan,20 minutes,p']);
+assert.equal(new Set(seen.map(call => call[5])).size, 11);
+for (const call of seen) assert(!fs.existsSync(call[5]));
+assert(!fs.existsSync(path.dirname(seen[0][5])));
+has(last().text, 'other-reader, quiet (control), gemini-4-neon medium: 2 of 2 right, 1 no answer', '12 runs, $0.00, 12 without a known price.');
+// The folder of the copy is not in the key: only the run that broke is left.
+eq((await planCases({})).jobs.map(job => [job.agent, job.id, job.runs]), [['other-reader', 'quiet', 1]]);
+""")
+
+    def test_a_cancelled_run_removes_its_copies_and_says_so(self):
+        self.scenario(r"""
+const at = commit('o/rules', { 'lead.md': 'x' });
+commit('o/lists', { 'agent-cases/a.json': list({ tools: 'read', cases: list().cases.map(item => ({ ...item, at })) }) });
+let copy; script.suspendAt = name => { copy = path.join(os.tmpdir(), 'work-t3run-1', name); return true; };
+const stopped = await runUntilSuspended('agent-cases', { why: 'command', project: 'p', notifyThreadId: 'lead-thread' });
+assert(stopped.suspended && fs.existsSync(copy), copy);
+await endOfRun('agent-cases', { why: 'command', notifyThreadId: 'lead-thread' }, 'cancelled', stopped.runId);
+assert(!fs.existsSync(path.dirname(copy)));
+has(last().text, '[agent-cases, main] cancelled', 'cancelled by the owner');
+""")
+
+    def test_a_render_command_makes_the_prompt_from_the_wanted_commit(self):
+        self.scenario(r"""
+const render = { instructions: null, render: './render' };
+const old = commit('o/rules', { render: '#!/bin/sh\necho "Say carry on"\n' });
+fs.chmodSync(path.join(remotes, 'o/rules.git/render'), 0o755); commit('o/rules', { x: '1' });
+const base = git(path.join(remotes, 'o/rules.git'), 'rev-parse', 'HEAD');
+const head = commit('o/rules', { render: '#!/bin/sh\n[ -e .git ] && exit 1\necho "Say compare"; cat\n' });
+const gone = commit('o/rules', { render: '#!/bin/sh\nexit 3\n' });
+const cases = list().cases.map(item => ({ ...item, given: { pr: 7 } }));
+commit('o/lists', { 'agent-cases/lead.json': list({ ...render, cases }) });
+const { jobs } = await planCases({ repo: 'o/rules', base, head });
+assert.equal(jobs[0].prompt, 'Say carry on\n'); assert.equal(jobs[1].prompt, 'Say compare\n' + JSON.stringify(cases[0]));
+// A version that cannot be made is named and compared with nothing.
+const broken = await planCases({ repo: 'o/rules', base, head: gone });
+eq(broken.jobs, []); has(broken.problems.join(), 'lead: sh -c ./render failed: exit 3');
+""")
+
+    def test_a_commit_that_is_only_in_a_checkout_can_be_compared(self):
+        self.scenario(r"""
+const old = commit('o/rules', { 'lead.md': 'Say a' });
+commit('o/lists', { 'agent-cases/lead.json': list() });
+const checkout = path.join(tmpRoot, 'checkout');
+execFileSync('git', ['clone', '-q', path.join(remotes, 'o/rules.git'), checkout]);
+fs.writeFileSync(path.join(checkout, 'lead.md'), 'Say compare'); git(checkout, 'commit', '-qam', 'here only');
+const ask = { repo: 'o/rules', base: old, head: git(checkout, 'rev-parse', 'HEAD') };
+has((await planCases(ask)).problems.join(), 'lead: git');
+standIn('t3', `printf '%s\\n' "$@" > '${path.join(tmpRoot, 'started')}'; echo '{"runId":"r1"}'`);
+assert.equal((await startCases({ ...ask, checkout, key: 'k1', why: 'command' })).run, 'r1');
+const args = fs.readFileSync(path.join(tmpRoot, 'started'), 'utf8').trim().split('\n');
+eq(args.slice(0, 5), ['workflow', 'start', 'agent-cases', '--key', 'k1']);
+// The run does not need the checkout any more.
+fs.rmSync(checkout, { recursive: true });
+await start(JSON.parse(args.at(-1)));
+has(last().text, 'lead, board, claude-sonnet-5-5 high: 0 of 3 right before, 3 of 3 right now');
+""")
+
+    def test_a_list_that_cannot_be_used_is_named_and_the_others_run(self):
+        self.scenario(r"""
+commit('o/rules', { 'lead.md': 'Say compare' });
+const [bad, control] = list().cases;
+commit('o/lists', { 'agent-cases/good.json': list(), 'agent-cases/a.json': list({ cases: [bad] }), 'agent-cases/b.json': list({ speed: 1 }), 'agent-cases/c.json': list({ cases: [{ ...bad, why: 'x' }, control] }),
+  'agent-cases/d.json': list({ model: 'reviewers.nobody', agent: 'd' }), 'agent-cases/notes.md': 'no list' });
+config('o/lists', 'o/gone');
+const { jobs, problems } = await planCases({});
+eq([...new Set(jobs.map(job => job.agent))], ['lead']);
+assert.equal(problems.length, 5);
+has(problems.join('\n'), 'o/lists agent-cases/a.json: At least one case needs control: true', 'b.json: The list has an unknown field: speed', 'c.json: A case has an unknown field: why', 'd: seat-models knows no seat reviewers.nobody', 'o/gone: git clone');
+await start(); has(last().text, 'Not tried: o/lists agent-cases/a.json');
+// The plan itself can fail. That is told too.
+fs.rmSync(path.join(scratchHome, '.config/agent-harness/agent-cases.json'));
+assert.equal((await start()).result.outcome, 'failed'); has(last().text, '[agent-cases, main] failed', 'ENOENT');
+""")
+
+
+if __name__ == "__main__":
+    unittest.main()

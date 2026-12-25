@@ -194,7 +194,7 @@ class FleetSourcesPure(unittest.TestCase):
                    clients / "stalled-items.ts": {"openRow": 2, "log": 1, "row": 0}, clients / "ask-owner.ts": {"row": 0},
                    clients / "allowance-warning.ts": {"row": 0}}
         # These write under a workflow name of their own, or only define the writer.
-        others = {flows / name for name in ("coordinator-clear.ts", "decision.ts", "land.ts", "review.ts", "vouch.ts")} | {clients / "scheduled-runtime.ts"}
+        others = {flows / name for name in ("agent-cases.ts", "coordinator-clear.ts", "decision.ts", "land.ts", "review.ts", "vouch.ts")} | {clients / "agent-cases.ts", clients / "scheduled-runtime.ts"}
         calls = re.compile(r"\b(?:appendWorkflowLog|appendWorkflowRow|safeWorkflowRow|makeAskOwner)\(")
         found = {path for folder in (flows, clients) for path in folder.glob("*.ts") if calls.search(path.read_text(encoding="utf-8"))}
         self.assertEqual(found, set(writers) | others, "a file that writes workflow rows is new or gone: add it here")
