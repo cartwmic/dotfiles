@@ -320,10 +320,21 @@ class WorkShartifactsLinkJourney(unittest.TestCase):
         self.fake, self.realbin, self.tools = self.tmp / "fake", self.tmp / "realbin", self.tmp / "tools"
         for d in (self.fake, self.realbin, self.tools):
             d.mkdir()
-        (self.realbin / "gh").write_text(FAKE_GH.replace(
+        fake_gh = FAKE_GH.replace(
+            'stdin = sys.stdin.read() if os.environ.get("FAKE_GH_STDIN") else ""',
+            'stdin = sys.stdin.read() if os.environ.get("FAKE_GH_STDIN") else ""\n'
+            'body_text = ""\n'
+            'for idx, a in enumerate(sys.argv[1:]):\n'
+            '    if a == "--body-file" and idx + 2 < len(sys.argv) and sys.argv[idx + 2] != "-":\n'
+            '        body_text = open(sys.argv[idx + 2], encoding="utf-8", errors="replace").read()\n',
+        ).replace(
+            '"prompt_disabled": os.environ.get("GH_PROMPT_DISABLED")})',
+            '"prompt_disabled": os.environ.get("GH_PROMPT_DISABLED"), "body_text": body_text})',
+        ).replace(
             'sys.stdout.write("real gh out\\n")',
             'sys.stdout.write("https://github.com/acme/app/%s/42\\n" % ("issues" if sys.argv[1:2] == ["issue"] else "pull"))',
-        ))
+        )
+        (self.realbin / "gh").write_text(fake_gh)
         (self.realbin / "gh").chmod(0o755)
         ran = run_script(self.tmp, render(self.tmp, "", profile="axon-work-computer").stdout, self.home)
         self.assertEqual(ran.returncode, 0, ran.stderr)
@@ -388,16 +399,18 @@ class WorkShartifactsLinkJourney(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("shartifacts-link", r.stderr)
         self.assertEqual(self.calls(), [])
-        # Clean piped body into pr-open and issue-open: both succeed
+        # Clean piped body into pr-open and issue-open: both succeed with the exact body intact
         r = subprocess.run(["sh", "-c", 'cat "$1" | "$2" --title "t" --body-file - --base main', "sh", str(clean), str(self.pr_open)],
                            cwd=str(self.repo), capture_output=True, text=True, env=self._env(), timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(len(self.calls()), 1)
+        self.assertEqual(self.calls()[0]["body_text"], clean.read_text())
         self.clear_calls()
         r = subprocess.run(["sh", "-c", 'cat "$1" | "$2" --title "t" --body-file -', "sh", str(clean), str(self.issue_open)],
                            cwd=str(self.repo), capture_output=True, text=True, env=self._env(), timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(len(self.calls()), 1)
+        self.assertEqual(self.calls()[0]["body_text"], clean.read_text())
 
     def test_query_string_api_comment_and_stdin_are_checked_and_clean_passes(self):
         gh_bin = str(self.home / ".local" / "share" / "gh-wrapper" / "bin" / "gh")
@@ -441,6 +454,52 @@ class WorkShartifactsLinkJourney(unittest.TestCase):
         (self.home / ".config" / "gh-wrapper" / "shartifacts-link").write_text("off\n")
         r = subprocess.run([gh_bin, "api", "repos/acme/app/issues/5/comments?per_page=1", "-f", "body=see " + self.LINK],
                            cwd=str(self.repo), capture_output=True, text=True, env=self._env(agent=True), timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_guarded_repos_keep_clean_stdin_and_leading_repo_flag_and_repo_id_are_checked(self):
+        gh_bin = str(self.home / ".local" / "share" / "gh-wrapper" / "bin" / "gh")
+        # Install with leakGuard.repos set (a guarded repo that is NOT acme/app)
+        ran = run_script(self.tmp, render(self.tmp, DATA, profile="axon-work-computer").stdout, self.home)
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        clean_json = '{"body":"clean note with guarded repos configured"}\n'
+        r = subprocess.run([gh_bin, "api", "repos/acme/app/issues/5/comments?per_page=1", "--input", "-"],
+                           input=clean_json, cwd=str(self.repo), capture_output=True, text=True, env=self._env(stdin_record=True), timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual(self.calls()[0]["stdin"], clean_json)
+        self.clear_calls()
+        clean_comment = "clean comment from stdin\n"
+        r = subprocess.run([gh_bin, "pr", "comment", "5", "--body-file", "-"],
+                           input=clean_comment, cwd=str(self.repo), capture_output=True, text=True, env=self._env(stdin_record=True), timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual(self.calls()[0]["stdin"], clean_comment)
+        # Leading -R before command words still checks --body-file
+        self.clear_calls()
+        bad = self.tmp / "bad-flag-first.md"
+        bad.write_text("see %s\n" % self.LINK)
+        clean = self.tmp / "clean-flag-first.md"
+        clean.write_text("plain comment\n")
+        r = subprocess.run([gh_bin, "-R", "acme/app", "issue", "comment", "5", "--body-file", str(bad)],
+                           cwd=str(self.repo), capture_output=True, text=True, env=self._env(), timeout=60)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("shartifacts-link", r.stderr)
+        self.assertEqual(self.calls(), [])
+        r = subprocess.run([gh_bin, "-R", "acme/app", "issue", "comment", "5", "--body-file", str(clean)],
+                           cwd=str(self.repo), capture_output=True, text=True, env=self._env(), timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(self.calls()), 1)
+        # Numeric repository id API comment is checked too (when no leakGuard.repos blocks numeric ids)
+        (self.home / ".config" / "leak-guard" / "repos").unlink(missing_ok=True)
+        self.clear_calls()
+        r = subprocess.run([gh_bin, "api", "repositories/12345/issues/5/comments", "-f", "body=see " + self.LINK],
+                           cwd=str(self.repo), capture_output=True, text=True, env=self._env(), timeout=60)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("shartifacts-link", r.stderr)
+        self.assertEqual(self.calls(), [])
+        r = subprocess.run([gh_bin, "api", "repositories/12345/issues/5/comments", "-f", "body=plain note"],
+                           cwd=str(self.repo), capture_output=True, text=True, env=self._env(), timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(len(self.calls()), 1)
 

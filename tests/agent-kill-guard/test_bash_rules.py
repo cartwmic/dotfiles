@@ -2838,6 +2838,7 @@ class ShartifactsLinkRuleTest(unittest.TestCase):
             ("gh api repos/acme/app/issues/5/comments -f body='see %s'" % self.LINK, {}),
             ("gh api 'repos/acme/app/issues/5/comments?per_page=1' -f body='see %s'" % self.LINK, {}),
             ("gh api 'repos/acme/app/pulls/5/comments?x=1' -F body=@%s" % body, {}),
+            ("gh api repositories/12345/issues/5/comments -f body='see %s'" % self.LINK, {}),
             ("gh api repos/acme/app/issues/5/comments -f body='@alice see %s'" % self.LINK, {}),  # the host in the literal -f text
             ("gh api -X POST repos/acme/app/pulls/5/reviews -f body='see %s'" % self.LINK, {}),
             ("gh api repos/acme/app/pulls/5/comments/9/replies -F body=@%s" % body, {}),
@@ -2881,6 +2882,7 @@ class ShartifactsLinkRuleTest(unittest.TestCase):
             ("gh issue comment 5 --body-file %s" % body, self.PRIVATE),
             ("gh api repos/acme/app/issues/5/comments -f body=hi", {}),
             ("gh api 'repos/acme/app/issues/5/comments?per_page=1' -f body=hi", {}),
+            ("gh api repositories/12345/issues/5/comments -f body=hi", {}),
             ("gh api repos/acme/app/pulls/5/comments -f body=hi", {}),
             ("gh api repos/acme/app/issues/5/comments -f body='@alice thanks'", {}),  # -f posts the literal text; @alice is a mention, not a file
             ("gh api repos/acme/app/issues/5/comments --raw-field body=@alice", {}),  # -f/--raw-field never reads a file

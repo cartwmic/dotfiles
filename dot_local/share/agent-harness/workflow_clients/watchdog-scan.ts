@@ -8,7 +8,7 @@ import { appendWorkflowRow, deliverToThread, isRelayTarget, readThreadId, relayR
 import { trackGates } from "./stalled-items.ts";
 import { loadK8sStewards, stewardState } from "./k8s-stewards.ts";
 import type { K8sStewardSpec, StewardState } from "./k8s-stewards.ts";
-import { approvalsPath, scheduleApproval, scheduleApprovalNow, scheduleEntryNames, stewardHostname, readWatchdogEnv as watchdogEnvFile, isEnvSwitchOff as watchdogCheckOff } from "./schedule-approval.ts";
+import { approvalsPath, scheduleApproval, scheduleApprovalNow, scheduleEntries, scheduleEntryNames, stewardHostname, readWatchdogEnv as watchdogEnvFile, isEnvSwitchOff as watchdogCheckOff } from "./schedule-approval.ts";
 import { LOG_PATH, DAY_MS, DAILY_SLACK_MS, appendWorkflowLog, checkPath, runCommandResult, lastLineOf, readLines, rowTime } from "./scheduled-runtime.ts";
 
 // ---- watchdog-hourly: crash-aware, deterministic scan (F1.3) ----
@@ -652,12 +652,9 @@ async function scanLinkExpiry(p: ReturnType<typeof watchdogPaths>, now: number, 
 // Read the approved cadence even if a workflow has gone missing entirely.
 export function wakePeriods(raw: string) {
   const periods = new Map<string, { everyMs?: number; dailyMs: number; dailyAt?: string }>();
-  for (const entry of raw.split(/^  (?=[A-Za-z0-9_-]+:(?:\s+#.*|\s*)$)/m)) {
-    const lines = entry.split(/\r?\n/);
-    const end = lines.findIndex((l, i) => i > 0 && /^ {0,2}[^ \t#]/.test(l));
-    const block = (end > 0 ? lines.slice(0, end) : lines).join("\n");
-    const name = /^([A-Za-z0-9_-]+):(?:\s+#.*|\s*)(?:\r?\n|$)/.exec(block)?.[1];
-    if (!name || name === "watchdog-hourly" || !/^    kind: t3-workflow(?:\s+#.*|\s*)$/m.test(block)) continue;
+  for (const { name, lines } of scheduleEntries(raw)) {
+    const block = lines.join("\n");
+    if (name === "watchdog-hourly" || !/^    kind: t3-workflow(?:\s+#.*|\s*)$/m.test(block)) continue;
     const interval = /^    schedule:\s*["']?every (\d+) (minutes|hours)\b/m.exec(block);
     const everyMs = interval ? Number(interval[1]) * (interval[2] === "hours" ? 3_600_000 : 60_000) : undefined;
     const dailyAt = /^    schedule:\s*["']?daily (\d\d:\d\d)["']?\s*$/m.exec(block)?.[1];
