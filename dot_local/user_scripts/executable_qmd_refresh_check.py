@@ -72,8 +72,9 @@ def read_block(text, name):
             continue
         indent = len(line) - len(line.lstrip())
         body = line.strip()
-        if indent == 2 and body.endswith(":"):
-            inside = body[:-1].strip("\"'") == name
+        heading = re.sub(r"\s+#.*$", "", body)
+        if indent == 2 and heading.endswith(":"):
+            inside = heading[:-1].strip("\"'") == name
             found = found or inside
             continue
         if indent <= 2:
