@@ -360,7 +360,7 @@ process.env.STEWARD_HOSTNAME = 'omarchy';
 const NAME = 'steward-obligations', settled = process.argv[6] === 'settled';
 process.env.STEWARD_SETTLE_WAIT_MS = '200';   // a run that waits for the list, which it must not, ends soon
 const ROW = { id: 'F20300103-1', first_seen: '2030-01-03', target: 'the nightly export job', words: 'move the export first', verdict: 'DROPPED', evidence: 'no such job', reason: 'new' };
-const rows = () => logRows().filter((r) => r.workflow === NAME && r.stage !== 'ask-owner' && !['thread-saved', 'run-cost'].includes(r.outcome)).map((r) => r.outcome);
+const rows = () => logRows().filter((r) => r.workflow === NAME && r.stage !== 'ask-owner' && !['thread-saved', 'model-chosen', 'run-cost'].includes(r.outcome)).map((r) => r.outcome);
 const ackCalls = () => standingCalls().filter((c) => c.startsWith('ack ')).length;
 script.failsWithThread = () => true;
 for (const thread of ['new', 'saved']) for (const why of ["the agent's turn was stopped: it was not done after 2h", 'the agent did not return a result: its turn ended with none accepted']) for (const found of [[ROW], []]) {
@@ -1309,26 +1309,29 @@ console.log(JSON.stringify({ summary: run.result.summary }));
 """
 
 
-# The hourly job: a run that starts while an earlier one is going does nothing, and what each run cost is logged.
+# The hourly job: a run that starts while an earlier one is going does nothing, each run takes the model with more of its week left for each hour, and its cost is logged.
 HOURLY = r"""
 runScenario(async () => {
 process.env.STEWARD_HOSTNAME = 'omarchy';
 const NAME = 'steward-obligations';
-const { earlierRun } = loadTs(path.join(wfDir, 'stewards.ts'), globals);
+const { earlierRun, roomiest } = loadTs(path.join(wfDir, 'stewards.ts'), globals);
 const outcomes = () => logRows().filter((r) => r.workflow === NAME).map((r) => r.outcome);
 const woke = { wake: true, out: '/tmp/OUT-SENTINEL', text: 'OUT: /tmp/OUT-SENTINEL', counts: {} };
 script.reply = () => 'SETTLED';
 setSettle('ok');
 const going = (runId, startedAt, more = {}) => ({ runId, workflow: NAME, status: 'waiting', startedAt, endedAt: null, ...more });
+const limits = (claudeWeek, neonWeek, neonShort = 100) => { const at = (hours) => new Date(Date.now() + hours * 3_600_000).toISOString(); return { accounts: [
+  { driver: 'claudeAgent', limits: { windows: [{ kind: 'weekly', label: 'Fable', remainingPercent: 100, resetsAt: at(1) }, { kind: 'weekly', label: 'Weekly', remainingPercent: claudeWeek, resetsAt: at(20) }] } },
+  { driver: 'antigravity', limits: { windows: [{ kind: 'session', label: 'Session', remainingPercent: neonShort, resetsAt: at(1) }, { kind: 'weekly', label: 'Weekly', remainingPercent: neonWeek, resetsAt: at(40) }] } }] }; };
 
 // an earlier run is going: no check, no model, no message, and a row that says why
 setStanding(woke);
-setT3Answers({ list: [going('older', '2020-01-01T00:00:00.000Z')] });
+setT3Answers({ list: [going('older', '2020-01-01T00:00:00.000Z')], limits: limits(50, 50) });
 let r = await runAsync(NAME, {});
 same([r.result.outcome, r.calls.length, standingCalls().length, sends().length], ['skipped-concurrent', 0, 0, 0], 'an earlier run is going');
 if (!outcomes().includes('skipped-concurrent')) fail(`the skip is logged: ${outcomes()}`);
 // T3's list cannot be read: the run stops and says so, because two runs at once would judge the same messages
-setT3Answers({});
+setT3Answers({ limits: limits(50, 50) });
 r = await runAsync(NAME, {});
 same([r.result.outcome, r.calls.length], ['precheck-failed', 0], 'no list of runs');
 const me = going('b', '2030-01-01T00:00:00.000Z');
@@ -1341,10 +1344,21 @@ for (const [other, want, what] of [
   [going('a', '2029-12-31T00:00:00.000Z', { workflow: 'another' }), undefined, 'another job'],
 ]) same(earlierRun([me, other], NAME, 'b'), want, what);
 
-setStanding(woke);
-setT3Answers({ list: [] });
-r = await runAsync(NAME, {});
-same([r.result.outcome, r.calls.length], ['healthy', 1], 'nothing else is going');
+// the model with more room runs it, on high; without a reading it is the lead's
+const lead = modelOf(seatModels.lead).model;
+const neon = seatModels.reviewers.find((x) => x.name === 'neon');
+for (const [answer, model, effort] of [
+  [limits(50, 50), lead, 'effort'], [limits(10, 90), neon.model, 'thought_level'],
+  [limits(10, 90, 5), lead, 'effort'],   // Neon's few-hours window is nearly used up
+  [{ accounts: [] }, lead, 'effort'], [undefined, lead, 'effort'],
+]) {
+  setStanding(woke);
+  setT3Answers({ list: [], limits: answer });
+  r = await runAsync(NAME, {});
+  same([r.result.outcome, r.calls[0].opts.model.model, r.calls[0].opts.model.options.find((o) => o.id === effort)?.value], ['healthy', model, 'high'], `room ${JSON.stringify(answer)}`);
+  if (!logRows().filter((x) => x.outcome === 'model-chosen').at(-1).detail.startsWith(`${model}. `)) fail('the choice is logged with its reason');
+}
+same(roomiest([neon], 'not json', 0).seat.model, neon.model, 'an answer that is no JSON');
 
 // what the run cost stands in its log, and a cost nobody can tell stops nothing
 const cost = () => logRows().filter((x) => x.outcome === 'run-cost').at(-1).detail;
@@ -1407,7 +1421,7 @@ class T3WorkflowsTests(unittest.TestCase):
     def test_the_two_jobs_that_run_as_a_lead_start_on_high_whatever_the_lead_row_says(self):
         run_harness("lead-jobs-on-high", LEAD_JOBS_ON_HIGH)
 
-    def test_the_hourly_job_runs_alone_and_logs_its_cost(self):
+    def test_the_hourly_job_runs_alone_on_the_model_with_more_room_and_logs_its_cost(self):
         run_harness("steward-hourly", HOURLY)
 
     def test_a_read_only_job_runs_only_in_an_app_with_the_check(self):

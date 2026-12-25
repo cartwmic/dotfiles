@@ -365,6 +365,8 @@ interface StewardSpec {
   deliver?: "coordinator";
   // A run that finds an earlier one of this job still going starts nothing (`skipped-concurrent`): T3 has no such setting.
   oneAtATime?: true;
+  // The lead's model or the `neon` reviewer's, on high: the one with more of its week left for each hour until the reset (roomiest).
+  sharesAllowance?: true;
   // Every run has a new thread: a continued one copies its tools and its question from its earlier runs, and reads all of them again each hour.
   newThread?: true;
   // Logs what the run's thread cost (`run-cost`), from the command role-cost.
@@ -528,6 +530,31 @@ function onHigh(row: SeatModel): SeatModel {
   return { ...withEffort(row, "high"), label: (words.includes("high") ? words : [...words, "high"]).join(" ") };
 }
 
+interface LimitWindow { kind?: string; label?: string; remainingPercent?: number; resetsAt?: string }
+const SHORT_WINDOW_FLOOR = 15; // percent of the few-hours window: with less left, a run could stop half way
+// What `t3 usage limits` says of one app's own models: percent of the week left for each hour until its reset. undefined: no reading, or its short window is nearly used up.
+function weekRoom(answer: { accounts?: { driver?: string; limits?: { windows?: LimitWindow[] } }[] }, driver: string, now: number): number | undefined {
+  const windows = answer.accounts?.find((a) => a.driver === driver)?.limits?.windows ?? [];
+  // A window with another label is for one model or for another maker's models.
+  const week = windows.find((w) => w.kind === "weekly" && w.label === "Weekly");
+  const short = windows.find((w) => w.kind === "session" && w.label === "Session");
+  const hours = (Date.parse(week?.resetsAt ?? "") - now) / 3_600_000;
+  if (typeof week?.remainingPercent !== "number" || !(hours > 0) || (short?.remainingPercent ?? 100) < SHORT_WINDOW_FLOOR) return undefined;
+  return week.remainingPercent / Math.max(hours, 1);
+}
+// The one of these seats with the most room, and the reason in words. The first one when no app has a reading.
+export function roomiest(seats: SeatModel[], limitsJson: string, now: number): { seat: SeatModel; why: string } {
+  let answer = {};
+  try {
+    answer = JSON.parse(limitsJson) ?? {};
+  } catch {
+    // no reading
+  }
+  const rooms = seats.map((seat) => ({ seat, room: weekRoom(answer, seat.instanceId, now) }));
+  const best = rooms.reduce((a, b) => ((b.room ?? -1) > (a.room ?? -1) ? b : a));
+  return { seat: best.seat, why: rooms.map(({ seat, room }) => `${seat.model}: ${room === undefined ? "no reading, or nearly used up" : `${room.toFixed(2)}% of the week left for each hour until the reset`}`).join("; ") };
+}
+
 const STEWARDS: StewardSpec[] = [
   {
     name: "steward-token-efficiency",
@@ -605,6 +632,7 @@ const STEWARDS: StewardSpec[] = [
     threadKey: "steward-obligations",
     trigger: every("1 hour"),
     oneAtATime: true,
+    sharesAllowance: true,
     newThread: true,
     logsCost: true,
     // One hour of the owner's messages takes minutes. A longer run is not cut off: the next ones are skipped, and the first after it reads on from where it stopped.
@@ -624,8 +652,8 @@ const STEWARDS: StewardSpec[] = [
       "Take OUT, the window and the counts from the check output below: standing.py inputs has already written the owner's messages and the answers to them, one file per thread, with ADAPT-ARGS.txt, THREADS.tsv and NOT-READ.txt, into OUT. Read no other thread and no session record as a source. " +
       "1. Save, as JSON per references/inputs.md into OUT/extra/, the owner's shartifacts comments that changed in the window (the `comments` key alone, not the page). Pull requests and Plane items are no source: the helpers read them live in step 4 to see whether a thing was done. Name anything you could not fetch in OUT/NOT-READ.txt. " +
       "2. Run `python3 -I <skill>/scripts/standing.py carry --out OUT`. " +
-      "3. Run adapt_inputs.py with the contents of OUT/ADAPT-ARGS.txt plus one flag for each file in OUT/extra/. Extract with read-only Haiku helpers, one for each file of OUT/sources/. Each request keeps the owner's own words, also when it repeats an earlier one. Leave each row's `source` as the `file` or the `origin` from SOURCES.tsv. " +
-      "4. Merge the extract output AND OUT/carry.tsv together with merge_obligations.py into OUT/OBLIGATIONS.tsv (settle refuses when a carried row is missing), shard it, and probe every shard with a handful of read-only helpers into OUT/VERDICTS.tsv: is each row answered, live or on the board? Give every helper `The question` in `Standing audits`, word for word. Join, drop or reword no row yourself, by hand or with a script. The helpers of one step start together, in one message. When there is nothing to extract, merge carry.tsv alone; when there is nothing at all, use `settle --empty`. " +
+      "3. Run adapt_inputs.py with the contents of OUT/ADAPT-ARGS.txt plus one flag for each file in OUT/extra/. Extract with read-only helpers on your program's small model (Haiku in Claude Code), one for each file of OUT/sources/; do it yourself when there is one short file or your program has no helpers. Each request keeps the owner's own words, also when it repeats an earlier one. Leave each row's `source` as the `file` or the `origin` from SOURCES.tsv. " +
+      "4. Merge the extract output AND OUT/carry.tsv together with merge_obligations.py into OUT/OBLIGATIONS.tsv (settle refuses when a carried row is missing), shard it, and probe every shard with a handful of such helpers into OUT/VERDICTS.tsv: is each row answered, live or on the board? Give every helper `The question` in `Standing audits`, word for word. Join, drop or reword no row yourself, by hand or with a script. The helpers of one step start together, in one message. When there is nothing to extract, merge carry.tsv alone; when there is nothing at all, use `settle --empty`. " +
       "5. Run `python3 -I <skill>/scripts/standing.py settle --out OUT`. On a refusal, fix the cause it names and run it again; never edit the ledger by hand. " +
       "Do not end your turn, and do not reply, until every helper has returned and `standing.py settle` has succeeded: run helpers in the foreground, or wait for every background task; never reply with a progress note. Then the status is `healthy` and the text SETTLED: the findings are sent from settle's own output, not from your reply. " +
       "Do not vouch or publish a report. Read-only except OUT and the ledger the script keeps: change no repo, thread or Plane item.",
@@ -890,7 +918,15 @@ for (const spec of STEWARDS) {
         { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String, scoutJson: Schema.String, label: Schema.String, threadId: Schema.String, monday: Schema.Boolean }) },
         Effect.gen(function* () {
           try {
-            const seatEntry = seat === "lead" ? onHigh(loadSeatModels().lead) : loadSeatModels().scout;
+            const models = loadSeatModels();
+            let seatEntry = seat === "lead" ? onHigh(models.lead) : models.scout;
+            const neon = models.reviewers.find((row) => row.name === "neon");
+            if (spec.sharesAllowance && neon) {
+              const limits = yield* Effect.promise(() => runCommandResult(t3Bin(), ["usage", "limits"], { timeout: 60_000, maxBuffer: Infinity, env: { ...process.env, PATH: checkPath() } }));
+              const pick = roomiest([seatEntry, onHigh(neon)], limits.code === 0 ? limits.stdout : "", Date.now());
+              seatEntry = pick.seat;
+              appendWorkflowLog(spec.name, "model-chosen", `${seatEntry.model}. ${pick.why}`, runExtra);
+            }
             // The check that keeps a job read-only (hooks/caller_limits.py) runs in these two apps only.
             if (seat === "scout" && !["claude", "antigravity"].includes(harnessOfInstance(seatEntry.instanceId) ?? "")) {
               throw new Error(`the model row for read-only jobs (scout) points to ${seatEntry.instanceId}, where nothing keeps a read-only job read-only: use a Claude or Antigravity instance`);
