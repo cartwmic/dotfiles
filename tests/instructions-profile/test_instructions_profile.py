@@ -19,6 +19,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/support"))
 import source_slice  # noqa: E402  (a render reads a slice of the source: only the templates its text reaches)
+import source_tree  # noqa: E402
 INSTR = ROOT / "dot_local" / "share" / "agent-harness" / "canonical" / "instructions"
 TEMPLATES = {
     "claude": ROOT / "dot_claude" / "CLAUDE.md.tmpl",
@@ -363,17 +364,11 @@ class InstructionProfileTests(unittest.TestCase):
         principles = (ROOT / "dot_local" / "share" / "agent-harness" / "design-principles.md").read_text(encoding="utf-8")
         self.assertNotIn("blood", principles.lower())
         # profile-personal.md itself is ignored outside personal so its copy never lands on work or termux.
-        with tempfile.TemporaryDirectory() as home:
-            cfg = Path(home) / "chezmoi.yaml"
-            cfg.write_text("{}\n")
-            for profile in ("axon-work-computer", "termux"):
-                res = subprocess.run(
-                    ["chezmoi", "--source", str(ROOT), "--destination", home, "--config", str(cfg),
-                     "managed", "-i", "files", "--override-data",
-                     json.dumps({"profile": profile, **(WORK_DATA if profile == "axon-work-computer" else {})})],
-                    capture_output=True, text=True, check=True, timeout=120,
-                )
-                self.assertNotIn(".local/share/agent-harness/canonical/instructions/profile-personal.md", res.stdout.splitlines(), profile)
+        for profile in ("axon-work-computer", "termux"):
+            cm = source_tree.ScratchChezmoi(profile)
+            override = json.dumps({"profile": profile, **(WORK_DATA if profile == "axon-work-computer" else {})})
+            res = cm.run("managed", "-i", "files", "--path-style=relative", "--override-data", override, text=True, check=True)
+            self.assertNotIn(".local/share/agent-harness/canonical/instructions/profile-personal.md", res.stdout.splitlines(), profile)
 
     def test_personal_seat_section_points_at_the_file_and_has_no_table(self):
         for name, template in {**TEMPLATES, "cursor": CURSOR, "gemini": GEMINI, "worker": WORKER}.items():
