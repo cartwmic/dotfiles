@@ -20,7 +20,8 @@ atexit.register(shutil.rmtree, STATE, True)
 SKILLS = Path(__file__).resolve().parents[2] / "dot_local/share/agent-harness/canonical/skills"
 REPO_FACTS = SKILLS / "designing-the-smallest-version/scripts/repo_facts.py"
 ENV = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid", GIT_COMMITTER_NAME="t",
-           GIT_COMMITTER_EMAIL="t@example.invalid", GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+           GIT_COMMITTER_EMAIL="t@example.invalid", GIT_CONFIG_GLOBAL=os.devnull,
+           **({"GIT_CONFIG_SYSTEM": os.environ["GIT_CONFIG_SYSTEM"]} if os.environ.get("GIT_CONFIG_SYSTEM") else {"GIT_CONFIG_NOSYSTEM": "1"}))
 
 
 def run(repo, *args, cwd=None):

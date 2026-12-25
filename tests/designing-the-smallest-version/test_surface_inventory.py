@@ -21,7 +21,8 @@ SKILLS = Path(__file__).resolve().parents[2] / "dot_local/share/agent-harness/ca
 REPO_FACTS = SKILLS / "designing-the-smallest-version/scripts/repo_facts.py"
 SURFACES = SKILLS / "deriving-readable-docs/scripts/surfaces.py"
 ENV = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid", GIT_COMMITTER_NAME="t",
-           GIT_COMMITTER_EMAIL="t@example.invalid", GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+           GIT_COMMITTER_EMAIL="t@example.invalid", GIT_CONFIG_GLOBAL=os.devnull,
+           **({"GIT_CONFIG_SYSTEM": os.environ["GIT_CONFIG_SYSTEM"]} if os.environ.get("GIT_CONFIG_SYSTEM") else {"GIT_CONFIG_NOSYSTEM": "1"}))
 
 FILES = {
     "pyproject.toml": '[project]\nname = "x"\n\n[project.scripts]\nxcli = "x.cli:main"\n',

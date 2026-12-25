@@ -3,8 +3,6 @@ without scripts/ci-offline/gitconfig and passes with GIT_CONFIG_SYSTEM pointed a
 import os, shutil, subprocess, tempfile, time, unittest
 from pathlib import Path
 
-GITCONFIG = Path(__file__).resolve().parents[2] / "scripts/ci-offline/gitconfig"
-
 
 def wait_until(pred, what, timeout=30.0):
     # safety-deadline: bound wait for held git maintenance so a broken signal fails fast
@@ -43,9 +41,12 @@ def commit_and_copy(use_gitconfig):
         (w / "core/git").write_text(f'#!/bin/sh\ncase " $* " in *" commit-graph write "*) : > "{held}"; read -r _ < "{go}";; esac\nexec "{git}" "$@"\n')
         (w / "core/git").chmod(0o755)
         (w / "gitconfig").write_text('[maintenance "commit-graph"]\n\tenabled = true\n\tauto = -1\n[maintenance "gc"]\n\tenabled = false\n[maintenance]\n\tautoDetach = true\n[gc]\n\tautoDetach = true\n')
+        cfg = os.environ.get("GIT_CONFIG_SYSTEM") or ""
+        if use_gitconfig:
+            assert cfg.endswith("scripts/ci-offline/gitconfig") and os.path.isfile(cfg), f"runner did not set GIT_CONFIG_SYSTEM: {cfg!r}"
         env = {"PATH": os.environ.get("PATH", ""), "HOME": str(w), "GIT_EXEC_PATH": str(w / "core"), "GIT_CONFIG_GLOBAL": str(w / "gitconfig"),
                "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com", "GIT_TERMINAL_PROMPT": "0",
-               **({"GIT_CONFIG_SYSTEM": str(GITCONFIG)} if use_gitconfig else {"GIT_CONFIG_NOSYSTEM": "1"})}
+               **({"GIT_CONFIG_SYSTEM": cfg} if use_gitconfig else {"GIT_CONFIG_NOSYSTEM": "1"})}
         repo = w / "repo"
         repo.mkdir()
         subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, env=env, check=True)
