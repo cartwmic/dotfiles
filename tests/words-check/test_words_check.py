@@ -307,30 +307,32 @@ class WordsCheckJourneyTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(json.loads(r.stdout)["model"], no_reader["lead"]["model"])
 
-        # Reader error logs outcome=reader-error with fixed code (no stderr leak) and exits 0 so the card still opens.
+        # Reader error logs outcome=reader-error with fixed code (no stderr leak) and exits 0 with a "Not checked" warning.
         boom = self.run_check("--item", "WORK-1", "--caller", "test-boom", "--text-stdin", stdin_text="Keep off switch.", RUNNER_FAIL="1")
-        self.assertEqual((boom.returncode, json.loads(boom.stdout)), (0, {"status": "reader_error", "missing": ""}))
+        self.assertEqual((boom.returncode, json.loads(boom.stdout)), (0, {"status": "reader_error", "missing": "Not checked (fresh reader unavailable)."}))
         self.assertEqual((self.log_rows()[-1]["outcome"], self.log_rows()[-1]["error"]), ("reader-error", "reader-failed"))
         self.assertNotIn("runner exploded", self.log.read_text(encoding="utf-8"))
         self.assertIn("runner exploded", boom.stderr)
 
-        # Reader timeout (>timeout) logs outcome=reader-error with code=reader-timeout and exits 0 so the card still opens.
+        # Reader timeout (>timeout) logs outcome=reader-error with code=reader-timeout and exits 0 with a "Not checked" warning.
         slow = self.root / "slow-runner.py"
         slow.write_text("#!/usr/bin/env python3\nimport threading\nthreading.Event().wait()\n", encoding="utf-8")
         slow.chmod(0o755)
         timed = self.run_check("--item", "WORK-1", "--caller", "test-timeout", "--text-stdin", stdin_text="Keep off switch.",
                                WORDS_CHECK_RUNNER=f"{sys.executable} {slow}", WORDS_CHECK_TIMEOUT="0.2")
-        self.assertEqual((timed.returncode, json.loads(timed.stdout)), (0, {"status": "reader_error", "missing": ""}))
+        self.assertEqual((timed.returncode, json.loads(timed.stdout)), (0, {"status": "reader_error", "missing": "Not checked (fresh reader unavailable)."}))
         self.assertEqual((self.log_rows()[-1]["outcome"], self.log_rows()[-1]["error"]), ("reader-error", "reader-timeout"))
 
-        # After a prior refusal, if --send-with-missing hits a reader error, keep a short fallback Missing warning instead of clearing it.
+        # After a prior refusal, if a retry (with or without --send-with-missing) hits a reader error, keep the unresolved-refusal warning.
         bad_text = "1. Log cost per run."
         self.assertEqual(self.run_check("--item", "WORK-1", "--caller", "test-pre-fail", "--text-stdin", stdin_text=bad_text).returncode, 1)
-        fail_override = self.run_check("--item", "WORK-1", "--caller", "test-override-fail", "--send-with-missing", "--text-stdin", stdin_text=bad_text, RUNNER_FAIL="1")
-        self.assertEqual(fail_override.returncode, 0, fail_override.stderr)
-        out = json.loads(fail_override.stdout)
-        self.assertEqual(out["status"], "reader_error")
-        self.assertIn("Earlier check found missing owner content", out["missing"])
+        for flags in ([], ["--send-with-missing"]):
+            with self.subTest(flags=flags):
+                fail_retry = self.run_check("--item", "WORK-1", "--caller", "test-retry-fail", *flags, "--text-stdin", stdin_text=bad_text, RUNNER_FAIL="1")
+                self.assertEqual(fail_retry.returncode, 0, fail_retry.stderr)
+                out = json.loads(fail_retry.stdout)
+                self.assertEqual(out["status"], "reader_error")
+                self.assertIn("Earlier check found missing owner content", out["missing"])
 
         # off-t3 board item skips shartifact fetch too (even when a linked page is script-only or absent).
         off_shart = self.run_check("--item", "WORK-2", "--caller", "test-off-shart", "--shartifact-url", f"{self.base_url}/view/script-only")

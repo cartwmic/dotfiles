@@ -179,8 +179,6 @@ def question_first_sentence(item: dict) -> str:
         missing = str(item.get("missing") or "").strip()
         if missing and text.endswith(" Missing: " + missing):
             text = text[:-len(" Missing: " + missing)].strip()
-        elif not missing and text.rfind(" Missing: ") > 0:
-            text = text[:text.rfind(" Missing: ")].strip()
         rec = str(item.get("recommendation") or "").strip()
         if rec and text.endswith(" Recommendation: " + rec):
             text = text[:-len(" Recommendation: " + rec)].strip()
