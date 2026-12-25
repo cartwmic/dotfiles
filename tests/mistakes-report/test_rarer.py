@@ -158,9 +158,11 @@ class BoardTest(unittest.TestCase):
         self.assertIn("no “Given to:” line", self.work(case)[0])
         self.assertEqual(self.work(given, (3, "Has a case: x"), before=(21, 22, 23), this=(1,))[1], None, "live for three days only")
 
-    def test_a_cancelled_failure_is_gone_only_when_the_owner_closed_it(self):
+    def test_a_cancelled_failure_is_gone_only_when_the_owner_closed_it_or_it_fell(self):
         counted = (20, "Counted by: guard r")
-        left = board([item("hidden", counted, group="cancelled"), item("signed", counted, (1, "Closed by the owner: card close-work-9-20261225-1"), group="cancelled"), item("no failure", group="cancelled")], guard=refusals("r", 1))
+        signed = (10, "Closed by the owner: card close-work-9-20261225-1")
+        left = board([item("hidden", counted, signed, (5, "Given to: b"), group="cancelled"), item("signed", counted, signed, group="cancelled"),
+                      item("fell", counted, (10, "Happened 2 times in the week it was finished."), group="cancelled"), item("no failure", group="cancelled")], guard=refusals("r", 1))
         self.assertEqual((shown(left), left["todo"]), ([("hidden", 1, None)], ["The first that nobody has: “hidden” (WORK-9), once this week."]))
 
     def test_a_week_that_is_not_measured_is_not_a_quiet_one(self):
