@@ -252,9 +252,25 @@ function pendingAsks(): Map<string, number> {
   return pending;
 }
 
-// Only failed runs are stuck here. A paused run is an open item (stalled-items.ts, processOpenItems): it is told to its owner and laddered there, not counted here.
-function stuckRuns(text: string): RunRow[] {
-  return parseRuns(text).filter((r) => r.id && r.status === "failed");
+function stuckRuns(rows: RunRow[]): RunRow[] {
+  return rows.filter((r) => r.id && r.status === "failed");
+}
+const WORKFLOW_LIST_LIMIT = 50;
+const WORKFLOW_LIST_QUERIES: readonly (readonly string[])[] = [
+  ["workflow", "list", "--status", "running", "--json"],
+  ["workflow", "list", "--status", "waiting", "--json"],
+  ["workflow", "list", "--status", "paused", "--json"],
+  ["workflow", "list", "--limit", String(WORKFLOW_LIST_LIMIT), "--json"],
+];
+export function mergeRuns(lists: readonly RunRow[][]): RunRow[] {
+  const byId = new Map<string, RunRow>();
+  for (const list of lists) for (const row of list) if (row.id && !byId.has(row.id)) byId.set(row.id, row);
+  return [...byId.values()];
+}
+async function readWorkflowRuns(p: ReturnType<typeof watchdogPaths>): Promise<RunRow[]> {
+  if (p.t3ListFile) return parseRuns(fs.readFileSync(p.t3ListFile, "utf8"));
+  const texts = await Promise.all(WORKFLOW_LIST_QUERIES.map((args) => runText(p.t3Bin, [...args], { timeout: 5_000 })));
+  return mergeRuns(texts.map(parseRuns));
 }
 const describeRun = (r: RunRow) => `run ${r.name} ${r.id.slice(0, 8)} is ${r.status}`;
 
@@ -1470,9 +1486,9 @@ async function scanCandidates(now: number, p: ReturnType<typeof watchdogPaths>, 
   // 3. live T3 workflow runs: a failed run is stuck and counted here. A paused run is an open item (processOpenItems), not counted here. If the list itself cannot be had, that is a crash.
   let starts: Map<string, number> | undefined;
   try {
-    const text = p.t3ListFile ? fs.readFileSync(p.t3ListFile, "utf8") : await runText(p.t3Bin, ["workflow", "list", "--json"], { timeout: 15_000 });
-    starts = newestStarts(parseRuns(text));
-    newStuckRuns(stuckRuns(text), alerted, found);
+    const runs = await readWorkflowRuns(p);
+    starts = newestStarts(runs);
+    newStuckRuns(stuckRuns(runs), alerted, found);
   } catch (err) {
     crash("`t3 workflow list` failed", err);
   }

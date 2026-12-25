@@ -113,6 +113,45 @@ await runAsync(WD, {});
 same(scans().pop().churnAlerts, 0, 'and stays silent on the next scan');
 """ + WATCHDOG_END)
 
+    def test_workflow_list_queries_only_needed_runs_within_five_seconds_and_keeps_waiting_runs(self):
+        run_harness("watchdog-workflow-list-filtered", WATCHDOG_SETUP + r"""
+reset();
+setSendMode('ok');
+process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
+process.env.WATCHDOG_T3_LIST_FILE = '';
+const now = new Date('2026-12-25T19:00:00Z').getTime();
+process.env.WATCHDOG_NOW = String(now);
+const due = new Date(now - 90 * 60_000);
+const hh = String(due.getHours()).padStart(2, '0'), mm = String(due.getMinutes()).padStart(2, '0');
+const approvals = path.join(tmpRoot, 'approvals-filtered.yaml');
+fs.writeFileSync(approvals, `schedules:\n  steward-audit:\n    kind: t3-workflow\n    schedule: "daily ${hh}:${mm}"\n    enabled: true\n    hosts: [omarchy]\n    approved_by: owner\n    approved_at: "2026-12-20"\n`);
+process.env.STEWARD_APPROVALS_FILE = approvals;
+process.env.STEWARD_HOSTNAME = 'omarchy';
+writeJsonl(path.join(tmpState, 'agent-ops/workflows.jsonl'), [{utc: new Date(now - 24 * 3600_000).toISOString(), workflow: 'steward-audit', outcome: 'ok'}]);
+const callsFile = path.join(tmpRoot, 't3-list-calls.log');
+const waitingRun = JSON.stringify([{runId: 'wait-old-1', workflow: 'steward-audit', status: 'waiting', title: `steward-audit trigger:steward-audit/daily:${hh}:${mm}:all:1`, startedAt: new Date(now - 85 * 60_000).toISOString()}]);
+const failedRun = JSON.stringify([{runId: 'fail-recent-1', workflow: 'review', status: 'failed', pauses: 0, detail: 'boom', startedAt: new Date(now - 60_000).toISOString()}]);
+process.env.WATCHDOG_T3_BIN = fakeBin('t3-filtered', `echo "$*" >> "${callsFile}"
+case "$*" in
+  "workflow list --status running --json") printf '[]\n' ;;
+  "workflow list --status waiting --json") printf '%s\n' '${waitingRun}' ;;
+  "workflow list --status paused --json") printf '%s\n' '${failedRun}' ;;
+  "workflow list --limit 50 --json") printf '%s\n' '${failedRun}' ;;
+  *) echo "unexpected args: $*" >&2; exit 9 ;;
+esac`);
+const {result} = await runAsync(WD, {});
+const recordedCalls = fs.readFileSync(callsFile, 'utf8').trim().split('\n').sort();
+same(recordedCalls, [
+  'workflow list --limit 50 --json',
+  'workflow list --status paused --json',
+  'workflow list --status running --json',
+  'workflow list --status waiting --json',
+], 'only targeted --status and --limit queries run');
+same(timers.all.map((t) => t.ms), [5000, 5000, 5000, 5000], 'keeps the 5 s timeout');
+const scan = scans().pop();
+same([result.outcome, scan.crashedRuns, scan.missedWakes], ['told', 1, 0], 'failed run deduplicated across queries and waiting daily run never falls out of --limit 50');
+""" + WATCHDOG_END)
+
     def test_distinct_private_failure_details_are_two_logged_faults(self):
         run_harness("watchdog-private-failures", WATCHDOG_SETUP + r"""
 reset();
