@@ -25,7 +25,7 @@ const scheduled = JSON.parse(process.argv[6]);
 const userTimers = JSON.parse(process.argv[8]);
 const t3Tasks = JSON.parse(process.argv[9]);
 const omarchySchedules = JSON.parse(process.argv[10]);
-const hostsOf = (n) => (n === 'watchdog-hourly' ? ['omarchy', 'agent-host'] : n === 'coordinator-clear' ? ['omarchy'] : ['steward-obligations', 'steward-retro', 'steward-retro-mistakes-report', 'steward-retro-intent-replay'].includes(n) ? ['omarchy'] : userTimers.includes(n) ? ['omarchy'] : ['seedbox-sweeper', 'syncthing-watch', 'homelab-steward-renovate'].includes(n) ? ['homelab-cluster'] : n === 'pve-pool01-replicate' ? ['pve'] : omarchySchedules.includes(n) ? ['omarchy'] : ['homelab-steward-nightly-updates', 'homelab-steward-weekly-alert-review'].includes(n) ? ['homelab-steward'] : t3Tasks.includes(n) ? ['budget-steward'] : ['agent-host']);
+const hostsOf = (n) => (n === 'watchdog-hourly' ? ['omarchy', 'agent-host'] : n === 'coordinator-clear' ? ['omarchy'] : ['steward-obligations', 'steward-retro', 'steward-retro-mistakes-report', 'steward-retro-intent-replay'].includes(n) ? ['omarchy'] : userTimers.includes(n) ? ['omarchy'] : ['seedbox-sweeper', 'syncthing-watch', 'homelab-steward-renovate'].includes(n) ? ['homelab-cluster'] : n === 'pve-pool01-replicate' ? ['pve'] : omarchySchedules.includes(n) ? ['omarchy'] : ['homelab-steward-nightly-updates', 'homelab-steward-weekly-alert-review', 'homelab-steward-alertmanager-webhook'].includes(n) ? ['homelab-steward'] : t3Tasks.includes(n) ? ['budget-steward'] : ['agent-host']);
 // every row is on except agent-events (retired 2026-12-22, docs/agent-kit-frozen.md) and the two old Claude checks (docs/allowance-warning.md)
 const isOn = (n) => !['agent-events', 'steward-token-efficiency', 'steward-token-burn-rate'].includes(n);
 for (const name of scheduled) {
@@ -70,7 +70,7 @@ for (const c of caseTable) {
   same(stewardsMod.scheduleApproval(text, c.name, c.host), { ok: c.ok, reason: c.reason }, `approval case ${c.id}`);
   same(stewardsMod.isScheduleEnabledInText(text, c.name, c.host), c.ok, `isScheduleEnabledInText case ${c.id}`);
 }
-// the reasons come in a fixed order: not-found, disabled, host-mismatch, approval-incomplete
+// the reasons come in a fixed order: not-found, host-mismatch, disabled, approval-incomplete
 same(stewardsMod.scheduleApproval(entry(['enabled: true', 'hosts: [omarchy]']), 'mine', undefined).reason, 'host-mismatch', 'hosts: with no hostname is a host mismatch, not an incomplete approval');
 // the repo's own approvals file pins every entry: no entry leaves out `hosts:`; each steward and the link renewal runs on one machine (never on both); the systemd timers stay on omarchy; the watchdog is on both
 const shippedNames = [...approvalsRaw.matchAll(/^  ([A-Za-z0-9_-]+):\s*$/gm)].map((m) => m[1]);

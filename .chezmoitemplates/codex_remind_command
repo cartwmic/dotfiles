@@ -1,0 +1,1 @@
+g="$HOME/.local/share/agent-harness/hooks/caller_limits.py"; [ -r "$g" ] || exit 0; /usr/bin/python3 -I "$g" --remind; exit 0

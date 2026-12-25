@@ -145,7 +145,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/pi-settings-render/` | Render dot_pi/private_agent/private_models.json.tmpl with the real chezmoi and a stand-in op. |
 | `tests/plan-record/` | `plan-record`, against a scratch T3 store: a complete record passes with its summary line; a message with no answer, a missing list, an item the page does not show and a store that cannot be read are each refused; no message text in the log. The cards and requests it guards are in `tests/t3-workflows/test_decision_cli.py`. |
 | `tests/plane-page/` | The `plane` MCP server reaches every personal harness and no work, termux or container one. |
-| `tests/plane-shared/` | The shared copy of the Plane tools: switching it on and off on a scratch computer with the real chezmoi and list writer, who gets in, the key, the log, the watchdog's row, and that other computers keep their files. |
+| `tests/plane-shared/` | The shared copy of the Plane tools: switching it on and off on a scratch computer with the real chezmoi and list writer, who gets in, the key, the log, the rule for Done in the real Plane program, the watchdog's row, and that other computers keep their files. |
 | `tests/plane-sync/` | `plane-sync`, against fake Plane, `gh` and TickTick: the engine and its runs, the TickTick adapter, personal-only isolation, read-only upstream, the log probe, the timer gate and the `schedule-approvals.yaml` reader. |
 | `tests/pnpm-store/` | pnpm's store directory on the Workshop volume. |
 | `tests/pr-body-check/` | The Plane key gate in `pr-body-check` (personal profile only) and the run without a coordinator checkout. |

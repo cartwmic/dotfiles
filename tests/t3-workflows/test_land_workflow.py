@@ -125,7 +125,7 @@ fs.writeFileSync(file('intent.json'),JSON.stringify(record));
 if (personal) assert(!cli('intent','intent.json').includes('Card:'));
 else assert.match(cli('intent','intent.json','--ask'),/Card: card/);
 assert.match(cli('verify-intent','intent.json'),new RegExp(record.sha256));
-assert.match(cli('brief'),/1\. Keep spaces exactly\.[^]*Builder: check your diff[^]*the lead does the same[^]*run change review/);
+assert.match(cli('brief'),/1\. Keep spaces exactly\.[^]*Check your diff[^]*The lead checks the whole change[^]*Then run the change once on a real case[^]*Only then run change review[^]*Show a reported fault failing before you repair it/);
 const dir=path.join(tmpState,'coordinator');
 const saved=path.join(dir,'intents',record.sha256+'.json');
 const log=()=>fs.readFileSync(path.join(dir,'actions.jsonl'),'utf8').trim().split('\n').map(JSON.parse);
@@ -942,6 +942,12 @@ settle({T3CODE_THREAD_ID:'lead-thread'});
 assert.match(asked().key,/^land-finding-/); assert.equal(asked().replyThreadId,'lead-thread');
 settle({});
 assert.match(asked().key,/^land-finding-/); assert(!('replyThreadId' in asked()));
+const request=(source,env)=>{ fs.writeFileSync(file('intent.json'),JSON.stringify({...record,source,examples:['You type a price and its spaces stay.']}));
+ execFileSync(kit,['intent','intent.json','--ask'],{cwd:projectPath,env:{...process.env,...env}}); };
+request('owner-asked-by-an-agent',{T3CODE_THREAD_ID:'lead-thread'});
+assert.match(asked().key,/^land-intent-/); assert.equal(asked().replyThreadId,'lead-thread');
+request('owner-asked-by-hand',{});
+assert.match(asked().key,/^land-intent-/); assert(!('replyThreadId' in asked()));
 """)
 
     def test_merge_status_from_lines_pure(self):
@@ -1335,9 +1341,15 @@ const approve=(name,exceptions)=>{
 approve('work',['work-machine']);
 const work=await land(); noCard();
 assert.equal(work.outcome,'merged',JSON.stringify(work));
-approve('both',['work-machine','spend']);
+approve('prot',['protected-paths']);
+const prot=await land(); noCard();
+assert.equal(prot.outcome,'merged',JSON.stringify(prot));
+approve('both',['work-machine','protected-paths','spend']);
 await reject('',/Await owner decision reserved/);
 assert.match(JSON.parse(fs.readFileSync(file('decision'))).decision,/^Approve spend for /);
+approve('door',['one-way-door']);
+await reject('',/Await owner decision reserved/);
+assert.match(JSON.parse(fs.readFileSync(file('decision'))).decision,/^Approve one-way-door for /);
 """)
 
     def test_two_reviewers_who_doubt_ask_the_owner_once(self):
@@ -1490,12 +1502,12 @@ assert.equal(await tried(),'merged');
         self.journey(r"""
 assert.equal((await land()).outcome,'merged');
 const [comment,move]=plane();
-assert.match(comment.at(-1),/^Merged https:.*\/pull\/7 as [0-9a-f]{40}\.$/);
-assert.deepEqual(move.slice(0,6),['transition','AGENT-467','--state','Done','--group','completed']);
+assert.match(comment.at(-1),/^Merged https:.*\/pull\/7 as [0-9a-f]{40}\. Nothing remains in this change\. The item stays open\.$/);
+assert.deepEqual(move.slice(0,6),['transition','AGENT-467','--state','In Progress','--group','started']);
 data[8].body+='\nRemaining: the second half';
 assert.equal((await land('',[7,8])).outcome,'merged');
 assert.equal(plane().length,2,'one item gets one comment for the whole batch');
-assert.match(plane()[0].at(-1),/pull\/7, .*pull\/8 as .* Remaining: the second half$/);
+assert.match(plane()[0].at(-1),/pull\/7, .*pull\/8 as .* Remaining: the second half\. The item stays open\.$/);
 assert.equal(plane()[1][3],'In Progress');
 const down=await land('plane-down');
 assert.equal(down.outcome,'merged',JSON.stringify(down));

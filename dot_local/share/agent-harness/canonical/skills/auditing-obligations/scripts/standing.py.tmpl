@@ -6,9 +6,9 @@ Usage: standing.py inputs [--now ISO] [--run-id ID] [--t3-home DIR]
        standing.py settle --out OUT [--register F] [--verdicts F] [--empty] [--now ISO]
        standing.py ack --run-id ID
        standing.py close ID --why TEXT [--false] [--miss]
-inputs  gives the window [start, end) (end is 24 hours before now, start is the last settled end) and writes, into OUT, one file for each T3 thread the owner wrote a message in: the
+inputs  gives the window [start, end) (end is now, start is the last settled end, or 24 hours before now when there is none) and writes, into OUT, one file for each T3 thread the owner wrote a message in: the
         owner's messages and the answers to them, nothing else (MESSAGES_SQL). The last line it prints is JSON: {"wake": bool, "text": str, ...}. It is the steward's model-free check:
-        "wake": false (and nothing written) when the owner wrote nothing, no finding is due for a re-send and nothing sent is unacknowledged.
+        "wake": false (and nothing written) when the owner wrote nothing, no finding is tracked or due for a re-send and nothing sent is unacknowledged.
 carry   writes OUT/carry.tsv: the open and tracked findings as register rows, to be merged with the extract output by merge_obligations.py.
 settle  reads OUT/OBLIGATIONS.tsv and OUT/VERDICTS.tsv, writes OUT/NEW.tsv (what to send), rewrites the ledger and moves the window end, all or nothing. Twice is the same as once.
 ack     the message was delivered: clears the `pending` mark of that run.
@@ -165,7 +165,19 @@ def read_tsv(path):
     return [dict(zip(cols, l.split("\t"))) for l in lines[1:]]
 
 
-# ---- the T3 store ----
+# ---- the T3 store ----{{ if eq .profile "personal" }}
+
+# When a helper or a background job has finished, T3 writes a notice into the thread: it starts a run, or lands in the one that is under way. What the assistant writes after it goes with
+# the owner's message in the run that started the helper, which the notice names (`parentRunId`); a notice may stand in that run too, so the way back is walked. A helper that an agent's run
+# started leads to no owner's message, and its answer is not read. A notice that names no run counts only when the owner wrote the last message in the thread before it.
+# The owner can ask twice on that way back, and nothing says to which question the answer belongs. It is read with each, so in two windows when a window ends between them.
+STARTED_BY_SQL = """WITH RECURSIVE back(run_id) AS (SELECT m.run_id UNION SELECT json_extract(n.payload_json,'$.delegatedCompletion.parentRunId') FROM back JOIN orchestration_v2_projection_messages n
+  ON n.run_id = back.run_id AND n.role = 'user' AND n.created_at <= m.created_at) SELECT run_id FROM back"""
+UNNAMED_SQL = """SELECT (SELECT b.message_id FROM orchestration_v2_projection_messages b WHERE b.thread_id = m.thread_id AND b.created_at >= :start AND b.created_at <= n.created_at AND b.role = 'user' AND %s
+    ORDER BY b.created_at DESC, b.message_id DESC LIMIT 1)
+  FROM orchestration_v2_projection_messages n WHERE n.run_id IN (%s) AND n.role = 'user' AND n.created_at <= m.created_at AND json_type(n.payload_json,'$.notification') IS NOT NULL""" % (REAL.format(a="b"), STARTED_BY_SQL)
+MESSAGES_SQL = MESSAGES_SQL.replace("o.run_id = m.run_id", f"(o.run_id IN ({STARTED_BY_SQL}) OR o.message_id IN ({UNNAMED_SQL}))").replace("o.created_at <= m.created_at", "o.created_at <= m.created_at AND (o.run_id = m.run_id OR o.created_at < :end)")
+#{{ end }}
 
 def open_store(t3_home):
     path = os.path.join(authors.t3_home(t3_home), *authors.STORE)
@@ -212,7 +224,7 @@ def cmd_inputs(a, stats):
     now = parse(a.now) if a.now else utcnow()
     run_id = a.run_id or str(int(now.timestamp() * 1000))
     today = now.astimezone(datetime.timezone.utc).date().isoformat()
-    end_dt = (now - datetime.timedelta(hours=24)).replace(microsecond=0)
+    end_dt = now.replace(microsecond=0)
     end = fmt(end_dt)
     header, rows = read_ledger()
     start = header.get("window_end") or fmt(end_dt - datetime.timedelta(hours=24))
@@ -222,9 +234,10 @@ def cmd_inputs(a, stats):
         threads = db.execute(THREADS_SQL, window).fetchall() if start < end else []
         due = [r["id"] for r in rows if due_step(r, today)]
         unacked = [r["id"] for r in rows if r["state"] in ("open", "tracked") and r["pending"] and r["pending"] != run_id]
-        stats.update(threads=len(threads), due=len(due), unacked=len(unacked), run_id=run_id)
-        if not (threads or due or unacked):
-            print(json.dumps({"wake": False, "text": f"the owner wrote nothing in [{start}, {end}), nothing due, nothing unacked"}))
+        tracked = [r["id"] for r in rows if r["state"] == "tracked"]   # judged again in every run: work that has stopped makes no message of the owner
+        stats.update(threads=len(threads), due=len(due), unacked=len(unacked), tracked=len(tracked), run_id=run_id)
+        if not (threads or due or unacked or tracked):
+            print(json.dumps({"wake": False, "text": f"the owner wrote nothing in [{start}, {end}), nothing tracked, nothing due, nothing unacked"}))
             return 0
         out = os.path.join(state_dir(), "runs", run_id)
         os.makedirs(os.path.join(out, "threads"), exist_ok=True)
@@ -298,29 +311,31 @@ def make_resolver(out):
 
 
 def watchdog_handoffs():
-    """The `watchdog-quiet` judged rows that sent a notice, as (utc datetime, set of threads called `handoff`). Read once per settle."""
+    """{{ if eq .profile "personal" }}When the watchdog told the Coordinator about a lead that stopped without an alarm, as (utc datetime, set of that one thread).{{ else }}The `watchdog-quiet` judged rows that sent a notice, as (utc datetime, set of threads called `handoff`).{{ end }} Read once per settle."""
     path = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state"), "agent-ops", "workflows.jsonl")
     found = []
     if not os.path.exists(path):
         return found
     with open(path, encoding="utf-8") as f:
         for line in f:
-            if "watchdog-quiet" not in line:
+            if "watchdog-{{ if eq .profile "personal" }}lead{{ else }}quiet{{ end }}" not in line:
                 continue
             try:
-                row = json.loads(line)
+                row = json.loads(line){{ if eq .profile "personal" }}
+                if row.get("action") == "watchdog-lead" and row.get("outcome") == "told-coordinator":
+                    found.append((parse(row["utc"]), {row["threadId"]})){{ else }}
                 if row.get("action") != "watchdog-quiet" or row.get("outcome") != "judged" or row.get("notice") != "sent":
                     continue
                 threads = {t.get("threadId") for t in row.get("threads") or [] if t.get("verdict") == "handoff"}
                 if threads:
-                    found.append((parse(row["utc"]), threads))
+                    found.append((parse(row["utc"]), threads)){{ end }}
             except (ValueError, KeyError, TypeError, AttributeError):
                 continue
     return found
 
 
 def noticed_since(handoffs, thread, since):
-    """Did a `watchdog-quiet` notice, at or after `since` (a datetime), call this thread `handoff`?"""
+    """{{ if eq .profile "personal" }}Did the watchdog tell the Coordinator about this thread at or after `since` (a datetime)?{{ else }}Did a `watchdog-quiet` notice, at or after `since` (a datetime), call this thread `handoff`?{{ end }}"""
     return any(utc >= since and thread in threads for utc, threads in handoffs)
 
 
@@ -392,7 +407,8 @@ def cmd_settle(a, stats):
         stamp = re.sub(r"-", "", today)
         counter = max([int(m.group(1)) for r in ledger for m in [re.match(rf"^F{stamp}-(\d+)$", r["id"])] if m] or [0])
         win_start = parse(start)
-        targets = {r["target"] for r in ledger}
+        # Each message is a request of its own, also when it repeats an earlier one: no row joins another. A message that is in the ledger already, open or closed, is not taken in twice.
+        known = {(r["target"], r["words"], r["time"]) for r in ledger}
         sent, c = [], {"new": 0, "changed": 0, "resend": 0, "redeliver": 0, "done": 0, "closed_midrun": 0, "unmapped": 0, "to_tracked": 0, "folded": 0}
         tally = {v: 0 for v in obligations.VERDICTS}
         kept = list(ledger)
@@ -446,8 +462,8 @@ def cmd_settle(a, stats):
                 numbers = [r["id"].removeprefix(f"F{stamp}-") for r in read_tsv(listed)] if os.path.isfile(listed) else []
                 counter = max([counter, *(int(n) for n in numbers if n.isdigit())])
             #{{ end }}
-            if r["target"] in targets:
-                c["folded"] += 1   # a restated ask: the exact target text is already a ledger row, and that row's own probe decides
+            if (r["target"], r["words"], r["time"]) in known:
+                c["folded"] += 1
                 continue
             if v["verdict"] == "DONE":
                 c["done"] += 1
@@ -460,10 +476,9 @@ def cmd_settle(a, stats):
             noticed = thread != "-" and noticed_since(handoffs, thread, when)
             row = {**{k: r[k] for k in obligations.COLUMNS}, "id": f"F{stamp}-{counter}", "state": "tracked" if v["verdict"] == "GATED" else "open", "first_seen": today, "last_sent": "", "resends": "0",
                    "pending": "", "noticed": "1" if noticed else "", "thread": thread, "verdict": v["verdict"], "evidence": v["evidence"], "why": ""}
-            targets.add(r["target"])
             added.append(row)
-            if noticed and row["state"] == "open":
-                continue   # the detector already told the Coordinator: held until the first re-send step
+            if noticed or row["state"] == "tracked":
+                continue   # held until the first re-send step, because the detector already told the Coordinator; or silent until its verdict changes, because somebody is still working on it
             c["new"] += 1
             send(row, "new", v)
         out_rows = [r for r in kept if r["id"] not in dropped] + added

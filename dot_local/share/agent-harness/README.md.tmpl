@@ -9,7 +9,6 @@ dot_local/share/agent-harness/
   reviewer-brief.md      # the one brief every reviewer follows: the blocking bar, inputs, re-review scope, return
   findings-contract.md   # v1: the shape of a reviewer's return and the review log records
   finding-triage.md      # the four tests every review finding gets before anyone acts on it
-  reviewer-examples.md   # twelve real cases (seven blocking, five notes) for calibrating the bar
   hooks/
     refuse_pattern_kill.py   # the pkill/killall classifier that Claude's hook, Codex's hook and Pi's extension run (see "Pattern-kill guard")
     guard_deadline.py        # the time limit of the {{ if eq .profile "personal" }}four{{ else }}three{{ end }} checks: one that hangs refuses the call (see "When a check runs out of time"){{ if eq .profile "personal" }}
@@ -260,7 +259,7 @@ A helper inside a thread, or a `claude -p` it starts, has the thread's limits. T
 
 A thread that was taken for read-only by mistake: start a new one whose brief says what it is on the first line (`Seat: Builder`). The answer is fixed at a thread's first call and saved in `~/.local/state/agent-harness/callers`. A change of `seats.json` (add a job that has to write to `lead_jobs`) or of `/etc/agent-harness/homelab-chat.json` reaches a running thread at its next call; when T3's record cannot be read then, the saved answer stands.
 
-After T3 shortens a thread's history, the same script prints the top of its first message again and tells it to read its role file (`--remind`). Main's first message names no role, so Main is known by its thread id, the one in `decision.ts`. After a T3 update, run `python3 -I ~/.local/share/agent-harness/hooks/caller_limits.py --check-record` by hand: it says whether the check can still read T3's record.
+After T3 shortens a thread's history, the same script prints the top of its first message again and tells it to read its role file (`--remind`), wired in Claude Code (`SessionStart`), Codex (`SessionStart`, resolving Codex's `session_id` to its T3 thread) and Pi (the `role-reminder` extension). Main's first message names no role, so Main is known by its thread id, the one in `decision.ts`. After a T3 update, run `python3 -I ~/.local/share/agent-harness/hooks/caller_limits.py --check-record` by hand: it says whether the check can still read T3's record.
 
 **Measure.** Refusals per kind and tool: `jq -r 'select(.rule == "caller-limits") | [.action, .caller, .tool] | @tsv' ~/.local/state/agent-harness/guard.jsonl | sort | uniq -c`. A `record-unreadable` line means a thread nobody knows yet met a record that cannot be read. The watchdog tells the Coordinator within ten minutes, once for as long as it lasts, on the machines its row in `schedule-approvals.yaml` names.
 
@@ -499,9 +498,15 @@ jq -s '[.[] | select(.utc >= (now-7*86400|todate) and .stage=="ask-owner" and .o
 jq -rs '([.[] | select(.outcome=="run-end-notified" or .outcome=="delivered") | .run // empty] | unique) as $sent | .[] | select(.utc >= (now-7*86400|todate) and (.workflow//""|test("^(steward|watchdog|link-renew)"))) | select((.outcome|IN("not-sent","notice-unsent","send-error","delivery-error","notify-failed","notify-skipped","deliver-failed")) or ((.outcome|IN("flagged","relay-queued-timeout")) and (.run|IN($sent[])|not))) | [.utc, .workflow, .kind // .action // .stage // "-", .run // "-", .outcome] | @tsv' ~/.local/state/agent-ops/workflows.jsonl
 ```
 
-The last command covers every message of the stewards, the link renewal and the watchdog. A steward's finding or failed run ends `notify-failed` or `deliver-failed` when it was not sent. Every message of the watchdog (`stuck-work`, `quiet`, `open-items`, `allowance`) has a `watchdog-delivery` row that says `not-sent`; with no Coordinator thread id, `quiet` has only `send-error` and `open-items` only `delivery-error`. One message can show on two lines. A message of the watchdog that was not sent is tried again at the next look (an allowance warning after an hour), and its line stays in the list. A look that stopped between its log row and the send shows nothing here: its lines are in `watchdog-alerted.json` and go out at the next look.
+The last command covers every message of the stewards, the link renewal and the watchdog. A steward's finding or failed run ends `notify-failed` or `deliver-failed` when it was not sent. Every message of the watchdog (`stuck-work`, `{{ if eq .profile "personal" }}no-alarm{{ else }}quiet{{ end }}`, `open-items`, `allowance`) has a `watchdog-delivery` row that says `not-sent`; with no Coordinator thread id, {{ if ne .profile "personal" }}`quiet` has only `send-error` and {{ end }}`open-items` {{ if eq .profile "personal" }}has {{ end }}only `delivery-error`. One message can show on two lines. A message of the watchdog that was not sent is tried again at the next look (an allowance warning after an hour), and its line stays in the list. A look that stopped between its log row and the send shows nothing here: its lines are in `watchdog-alerted.json` and go out at the next look.
 
 {{ if eq .profile "personal" -}}
+**Leads that stopped without an alarm.** Every ten minutes the watchdog looks for a lead that stopped 45 minutes ago or longer with an open chat and nothing that will wake it (a watched pull request, an open card or workflow run that answers into its thread, a scheduled task, a running helper or launched thread, a `run-and-wake` job, a background wait). It reminds that lead once; with still no alarm 45 minutes later the Coordinator gets one line. A new message to the lead starts afresh, and a thread held in the Coordinator's STATE.md is left alone. More than 120 reminders or 20 lines in a week change the course:
+
+```bash
+jq -r 'select(.action=="watchdog-lead" and .utc >= (now-7*86400|todate)) | .outcome' ~/.local/state/agent-ops/workflows.jsonl | sort | uniq -c
+```
+
 ## Running jobs at the end of a turn
 
 No thread is held because a job it started still runs. When the job ends, `run-and-wake` sends the thread one message, which starts its next turn. To read the result in the same turn, wait with `run-and-wake --wait <job>`.

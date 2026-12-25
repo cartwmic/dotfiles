@@ -2,7 +2,6 @@
 """Stage 1 offline conformance, security, routing and recall tests for agent-check."""
 from __future__ import annotations
 
-import importlib.util
 import json
 import os
 import shutil
@@ -141,7 +140,7 @@ class _Stage1StubHandler(BaseHTTPRequestHandler):
 
 
 class PureRoutingAndBenchTests(unittest.TestCase):
-    """Pure tests for routing, benchmark scoring and quiet command arguments."""
+    """Pure tests for routing and benchmark scoring."""
 
     def test_seed_file_matches_default_config(self):
         raw = json.loads(SEED_ROUTING.read_text(encoding="utf-8"))
@@ -192,8 +191,8 @@ class PureRoutingAndBenchTests(unittest.TestCase):
         mutate(lambda d: d.update({"schema_version": 2}))
         mutate(lambda d: d.update({"schema_version": True}))
         mutate(lambda d: d.update({"extra": 1}))
-        mutate(lambda d: d["roles"].pop("quiet"))
-        mutate(lambda d: d["roles"].update({"extra": base["roles"]["quiet"]}))
+        mutate(lambda d: d["roles"].pop("intent"))
+        mutate(lambda d: d["roles"].update({"extra": base["roles"]["intent"]}))
         mutate(lambda d: d["roles"]["stop"].update({"model": "liquid/d1.3-ultra"}))
         mutate(lambda d: d["roles"]["stop"].update({"status": "paused"}))
         mutate(lambda d: d["roles"]["stop"].update({"batch_limit": 0}))
@@ -211,18 +210,6 @@ class PureRoutingAndBenchTests(unittest.TestCase):
                 {"criteria": {"true": "same", "false": "same"}}
             )
         )
-
-    def test_quiet_bench_omits_stale_alias_by_default_and_forwards_explicit_model(self):
-        spec = importlib.util.spec_from_file_location("quiet_bench_stage1", str(REPO / "scripts/quiet-bench.py"))
-        qb = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(qb)
-
-        parser = qb.build_parser()
-        base = ["gold", "--agent-check", "/bin/agent-check"]
-        default = parser.parse_args(base)
-        explicit = parser.parse_args([*base, "--model", "liquid/d1.3-20261210"])
-        self.assertEqual(qb.quiet_command(default), ["/bin/agent-check", "quiet"])
-        self.assertEqual(qb.quiet_command(explicit), ["/bin/agent-check", "quiet", "--model", "liquid/d1.3-20261210"])
 
     def test_evaluate_bench_recall_boundaries(self):
         # 1 of 40 caught with 0 FP: 100% precision, 2.5% recall -> FAIL
@@ -325,6 +312,15 @@ class Stage1CliTests(unittest.TestCase):
         for request, (qid, question) in zip(sent_serial, stop["questions"].items()):
             self.assertEqual(request["model"], stop["model"])
             self.assertEqual(request["questions"], {qid: {"type": "noul", **question}})
+
+    def test_one_adapter_keeps_its_opener_so_the_tls_certificates_are_loaded_once(self):
+        adapter = OpenRouterDecisionAdapter(api_key="test-many", api_base=self.env["OPENROUTER_API_BASE"], allow_loopback=True)
+        adapter.classify(DEFAULT_MODEL, "question", "first")
+        opener = adapter._opener
+        adapter.classify(DEFAULT_MODEL, "question", "second")
+        self.assertIsNotNone(opener)
+        self.assertIs(adapter._opener, opener)
+        self.assertEqual(len(_Stage1StubHandler.requests_seen), 2)
 
     def test_many_requires_matching_identity_and_complete_answers(self):
         adapter = OpenRouterDecisionAdapter(api_key="test-many", api_base=self.env["OPENROUTER_API_BASE"], allow_loopback=True)

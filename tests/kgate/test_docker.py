@@ -333,6 +333,29 @@ class DockerJobs(unittest.TestCase):
         spec = self.manifest()["items"][-1]["spec"]
         self.assertEqual((spec["priorityClassName"], [c["name"] for c in spec["containers"]], [c["name"] for c in spec["initContainers"]]), ("kgate-docker", ["job"], ["dind"]))
 
+    def test_a_docker_job_without_an_image_of_its_own_books_2_cpus_as_before(self):
+        (self.repo / "kgate.toml").write_text('services = ["docker"]\n' + DOCKER_TABLE)
+        done = self.kgate("--", "true", env={"FAKE_DOCKER": "ready"})
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertEqual(self.manifest()["items"][-1]["spec"]["containers"][0]["resources"]["requests"]["cpu"], "2")
+
+    def test_the_cpu_flag_books_all_it_asks_for_in_a_docker_job(self):
+        # the sidecar's 2 count in the slots: 6 + 2 is two slots, 3 + 2 is raised to them; a cpu_limit below the flag is lifted to it
+        for extra, asked, booked, files, said in (("", 6, 6, "6Gi", None), ("", 3, 6, "6Gi", "cpu request raised from 3 to 6: "), ("cpu_limit = 4", 6, 6, "6Gi", "cpu limit raised from 4 to 6, "), ("cpu_limit = 4", 3, 3, "6Gi", None)):
+            with self.subTest(extra=extra, asked=asked):
+                self.use_docker(extra=extra)
+                (self.fake / "calls.jsonl").unlink(missing_ok=True)
+                done = self.kgate("--cpu", str(asked), "--", "true", env={"FAKE_DOCKER": "ready"})
+                self.assertEqual(done.returncode, 0, done.stdout)
+                res = self.manifest()["items"][-1]["spec"]["containers"][0]["resources"]
+                limit = 4 if extra and asked < 4 else booked
+                rec = self.records()[-1]
+                self.assertEqual((res["requests"]["cpu"], res["limits"]["cpu"], rec["cpu"], rec["cpu_limit"], rec["files_in_memory"]), (str(booked), str(limit), booked, limit, files))
+                self.assertNotIn("the job books", done.stdout)
+                self.assertEqual(res["requests"]["memory"], K.plus_mem(rec["mem"], K.plus_mem(files, K.DEFAULT_SHM)), "all of the space for its files, as before")
+                self.assertEqual("raised" in done.stdout, said is not None, done.stdout)
+                self.assertIn(said or "", done.stdout)
+
     def space_job(self, table, cmd):
         """A Docker job whose space for Docker's data has 12Gi in blocks of 4096, 1000 of them used until CMD rewrites the file."""
         self.use_docker(table=DOCKER_TABLE + table)

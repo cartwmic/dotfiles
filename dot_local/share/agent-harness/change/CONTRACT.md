@@ -45,15 +45,17 @@ without the field.
 A request with `design: reviewed <id>` asks the owner to approve a plan, so
 `--ask` also needs `planRecord`: the path of a plan record, from the intent
 file's folder, that `plan-record check` passes. Without one that passes, no
-card opens. The card shows what the record says: what became of each owner
-message, what the plan deletes and what it leaves out. The field is not
-hashed, so it changes no intent that is already approved, and only `--ask`
-reads it. The same request text always gets the same card, so `--ask` with a
-corrected record is refused while the card with the older one is open. The
-message says how to withdraw that card and ask again.
+card opens. The checked record is published to shartifacts and attached to the
+card as a `Plan record` link, leaving only the short advice in
+`recommendation`. The field is not hashed, so it changes no intent that is
+already approved, and only `--ask` reads it. The same request text always gets
+the same card, so `--ask` with a corrected record is refused while the card
+with the older one is open. The message says how to withdraw that card and ask
+again.
 
 The file gains `sha256` and, with `--ask`, `card` (the decision run ID). No vouch round
-rewrites the owner's words. The card shows the exact record. The owner can
+rewrites the owner's words. The card shows the exact record, and the
+answer goes to the thread that ran `--ask`. The owner can
 answer directly on desktop or mobile. Main can relay a listed choice with
 `decision-answer send --owner-message <id>` using a nonblank user message
 sent in Main from mobile or web, or by the outside sign-in whose id is in
@@ -107,7 +109,7 @@ command again.
 | `lines`, `examples` | Prefilled from the intent, in order |
 | `test` | For each example shown working, `path::name` of its test on `origin/main` |
 | `proof` or `not_done` | On every row, exactly one: what was seen working, or why it was not done and where it went |
-| `friction` | One line on what slowed the work, or `none` |
+| `friction` | `none` is the normal answer. One line only if something really cost time; the daily look-back reads it |
 
 The command does not run the tests, and the report says so for each one: `Test
 named, not run`. It looks for the name as plain text in the file on
@@ -130,16 +132,20 @@ closes the intent, so a log that is switched off or cannot be written leaves
 the intent open. The command writes it itself, while it holds a lock, so no
 helper can write it later. If it is stopped at any point, run it again. Two closeouts at
 the same moment cannot both log: the second is refused. Last, it prints the
-report.
+report and the command that finishes the Plane item. That command,
+`plane-item transition <item> --state Done --owner-has <text>`, refuses while a
+part of the item, at any depth, is open or an approved or merged request of
+it has no closeout. An approved request that was replaced later needs a closeout that says so.
 
 ## Review
 
-First the builder checks the diff against each approved line and fixes
-what does not hold. Then the lead does the same. Nothing records or blocks
-on these two checks.
+First the lead checks the diff against each approved line and fixes what does
+not hold. A builder checks its own part before that, and the lead then checks it too.
+Nothing records or blocks on these checks.
 
-After that, and after the tests pass, run `change review 42` from the
-checkout, on the same machine as `land`. The PR must not be a draft. It
+After that, after the tests pass and after one run on a real case (or, when
+nothing real can run before the merge, with the reason in the PR body), run
+`change review 42` from the checkout, on the same machine as `land`. The PR must not be a draft. It
 starts the `review` workflow for that exact head. Before that it shows the
 owner's comments that no agent has marked as read. They do not stop a review;
 `land` does stop on them.
@@ -288,7 +294,8 @@ Every later brief lists the findings that were declined or left for a follow-up,
 whoever raised them, with the reason. A reviewer gives one again, under its ID, only
 if that answer is wrong or the new lines make it so.
 
-After a fix, run `change review 42` again. Reviewers that finished an
+Show a reported fault failing before you repair it. After a fix, run
+`change review 42` again. Reviewers that finished an
 earlier round under the same approved text read only the diff since then
 and the findings marked fixed. A reviewer that has never finished reads
 everything. If nothing changed since a reviewer last finished, as after a
@@ -376,10 +383,11 @@ happens in two rare cases:
 1. Load pins open, same-repository PRs targeting main. Each must still have
    the head it had when `land` was started. It then takes the PRs and checks their
    hashes, approvals and protected paths. A match in `shared_paths` raises
-   the bar to shared. A declared `spend`, `protected-paths` or `one-way-door`
+   the bar to shared. A declared `spend` or `one-way-door`
    needs an owner decision for the intent, PR and exact head. `work-machine`
-   needs none: the owner's yes to the request covers it, and a merge puts
-   nothing on the work computer. The owner's comments must be answered:
+   and `protected-paths` need none: the owner's yes to the request covers them
+   (merging puts nothing on the work computer, and review and tests already check
+   edits to safety-check files). The owner's comments must be answered:
    run `comment-sync check --pr OWNER/REPO#42 --from OWNER`, respond, then
    run `comment-sync ack --pr OWNER/REPO#42` and resolve the owner's
    threads. Comments from bots and other people do not block.
@@ -416,8 +424,9 @@ happens in two rare cases:
    override. If it cannot be written, no merge is sent.
    Read back the first parent and tree. A mismatch opens an urgent
    fix-forward card, or without a number the run is refused with that text. Record a merge receipt only after successful readback.
-5. After the merge, comment on each cited Plane item and move it to Done,
-   or to In Progress when a PR body has a `Remaining: <what is left>` line.
+5. After the merge, comment on each cited Plane item what was merged and what a
+   `Remaining: <what is left>` line in a PR body says, and move the item to
+   In Progress. A merge never moves it to Done (see "Closing out").
    Log what each repair says of its fault as one `caused-by` row, and copy a
    fault with a number into the review log.
    Send the Coordinator's thread one message that names every finding that was

@@ -23,7 +23,7 @@
 //
 // The way back: `t3 workflow store set decision-inbox '"off"'`. With it set the run sends the question to Main as a chat message (never to the reply thread) and ends: outcome `off`.
 // Rows (workflows.jsonl, stage `decision`, every row has workflow, run and key): `opened` {urgent, postedIn (`coordinator`, `main` when the Coordinator could not be told, or `nowhere`), and when that is not `coordinator` postDetail (why not)}; `answered` {choice, choiceValid, reasonMissing, hasReason, waitMs, answeredBy, rawChoice when invalid};
-// `timeout` {waitMs} (a timeout or `t3 workflow withdraw`); `off` {delivered, detail}; `off-notice-undelivered` {detail}; `reply-undelivered` {thread, detail, told} (T3's record does not show the answer in the waiting thread, or there is no thread: `thread` is then "") and `reply-unconfirmed` {thread, detail, told} (the record cannot be read, so it may be there), where `told` lists each thread that was warned and whether that arrived. One row has the stage `reply`: `asking` {thread}, written before a thread is asked to pass the answer on, so that a restart knows it. No outcome ends in `-failed` except `card-answer-forward-failed` (the forward-gate step: the forward did not reach the Coordinator, or it is not known which gate the card stood for): off, timeout and answered are normal ends.
+// `withdrawn` {waitMs} (withdrawn when no `timeout` is set); `timeout` {waitMs} (when `timeout` is set and no answer came); `off` {delivered, detail}; `off-notice-undelivered` {detail}; `reply-undelivered` {thread, detail, told} (T3's record does not show the answer in the waiting thread, or there is no thread: `thread` is then "") and `reply-unconfirmed` {thread, detail, told} (the record cannot be read, so it may be there), where `told` lists each thread that was warned and whether that arrived. One row has the stage `reply`: `asking` {thread}, written before a thread is asked to pass the answer on, so that a restart knows it. No outcome ends in `-failed` except `card-answer-forward-failed` (the forward-gate step: the forward did not reach the Coordinator, or it is not known which gate the card stood for): off, withdrawn, timeout and answered are normal ends.
 // The `answered` row is written BEFORE the reply is sent, so a failed reply adds a row and loses nothing.
 // One resume per answer: the answer is sent once, and never again when T3's own record already shows it (`deliverToThread`). When it is not confirmed, one other thread, the Coordinator or else Main, gets the answer with the words "Look there first".
 // Every side effect is inside a journaled step, so a replay (a signal resumes the run) never sends a second message or writes a second row.
@@ -259,6 +259,7 @@ workflow(
       notifyThreadId: Schema.optionalKey(Schema.String),
       timeout: Schema.optionalKey(Schema.String),
       item: Schema.optionalKey(Schema.String),
+      planRecordHash: Schema.optionalKey(Schema.String),
     }),
     returns: Schema.Struct({ outcome: Schema.String, key: Schema.String, choice: Schema.String }),
   },
@@ -275,6 +276,7 @@ workflow(
       notifyThreadId?: string;
       timeout?: string;
       item?: string;
+      planRecordHash?: string;
     },
     run?: { id: string },
   ) {
@@ -283,6 +285,8 @@ workflow(
     const urgent = payload.urgent === true;
     // The open item this card is about (S1, stalled-items.ts): the watchdog reads it back from `request.data.item` and then sends nothing more about that item while the card is open.
     const itemKey = String(payload.item ?? "").trim();
+    const planRecordHash = String(payload.planRecordHash ?? "").trim();
+    const noAnswerOutcome = payload.timeout ? "timeout" : "withdrawn";
     const { links, dropped: droppedLinks } = usableLinks(payload.links);
     const normChoices = normaliseChoices(payload.choices);
     const wantMain = String(payload.mainThreadId ?? "").trim();
@@ -347,7 +351,16 @@ workflow(
     const askOpts: { title: string; kind: string; data: unknown; links?: Array<{ label: string; url: string }>; choices: DecisionChoice[]; timeout?: string; notify: boolean } = {
       title: `${key}: ${payload.decision} Recommendation: ${payload.recommendation}`,
       kind: "decision",
-      data: { key, decision: payload.decision, recommendation: payload.recommendation, replyThreadId, urgent, choices: normChoices, ...(itemKey !== "" ? { item: itemKey } : {}) },
+      data: {
+        key,
+        decision: payload.decision,
+        recommendation: payload.recommendation,
+        replyThreadId,
+        urgent,
+        choices: normChoices,
+        ...(itemKey !== "" ? { item: itemKey } : {}),
+        ...(planRecordHash !== "" ? { planRecordHash } : {}),
+      },
       choices: normChoices,
       notify: false,
     };
@@ -363,7 +376,7 @@ workflow(
         justAnswered = true;
         const waitMs = Math.max(0, Date.now() - opened.startedAtMs);
         if (!Option.isSome(answer)) {
-          row({ outcome: "timeout", waitMs });
+          row({ outcome: noAnswerOutcome, waitMs });
           return { answered: false, choice: "", text: "" };
         }
         const raw: any = answer.value;
@@ -382,7 +395,7 @@ workflow(
         return { answered: true, choice: j.choice, text: replyText(key, j, answeredBy) };
       }),
     );
-    if (!given.answered) return done("timeout", "");
+    if (!given.answered) return done(noAnswerOutcome, "");
 
     const reply = yield* step(
       "reply",

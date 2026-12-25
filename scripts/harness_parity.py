@@ -627,7 +627,6 @@ LACKS = {
         "shartifact-vouch/apply_patch": "Open, close it with the one above. Its edit tool can make the file that switches the page check off.",
         "browse-only/mcp__any-server__any_tool": "Open. Codex can hook server tools (mcp__...).",
         "caller-limits": NO_JOBS,
-        "role-reminder": "Open. Codex starts a SessionStart hook after it shortens a history.",
     },
     "cursor": {
         "protected-files/Delete": "Open. Its delete tool can remove the files of our checks; its edits and shell commands are looked at.",
@@ -642,7 +641,6 @@ LACKS = {
     },
     "pi": {
         "caller-limits": NO_JOBS,
-        "role-reminder": "Open. A Pi extension can see that a history was shortened.",
     },
 }
 # Scripts in our hook commands, and Pi extensions, that are no check every harness needs. A new one must be named here or in GUARDS.
@@ -693,7 +691,7 @@ def hook_files(source, profile, variants):
     if profile != WORK:
         files[Path("dot_local/bin/executable_agent-check")] = Path(".local/bin/agent-check")
     for extension in (*GUARDS, "lead-turn-end"):
-        if profile == WORK and extension in ("agent-check", "shartifact-vouch", "t3-text-gate") or not (source / PI_EXTENSIONS / extension).is_dir():
+        if profile == WORK and extension in ("agent-check", "shartifact-vouch", "t3-text-gate", "role-reminder") or not (source / PI_EXTENSIONS / extension).is_dir():
             continue
         names = {"index.ts", "config.json.tmpl"} if extension == "lead-turn-end" else {"index.ts"}
         if f".pi/agent/extensions/{extension}/" in protected:

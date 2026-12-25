@@ -13,7 +13,7 @@ if (require.main !== module) return;
 const fs = require("node:fs");
 const path = require("node:path");
 const { execFileSync, spawnSync } = require("node:child_process");
-const { randomUUID } = require("node:crypto");
+const { createHash, randomUUID } = require("node:crypto");
 const root = path.resolve(__dirname, "../share/agent-harness");
 const { appendAction, validateAction } = require(root + "/change/actionlog.ts");
 const { authorize, checkAsk, checkCloseout, closeoutTemplate, hashIntent, LONGEST, planeLine, question, verifyIntent } = require(root + "/change/intent.ts");
@@ -82,7 +82,7 @@ function fillOrClose(record, file) {
   if (closed(record.sha256)) throw Error("This intent is already closed out: " + file);
   if (!fs.existsSync(file)) {
     write(file, closeoutTemplate(record));
-    console.log("Source: " + record.source + "\nReread the owner's own messages, not a summary. Fill " + file + " and run the command again.");
+    console.log("Source: " + record.source + "\nReread the owner's own messages, not a summary. Fill " + file + " and run the command again.\nFor friction, none is the normal answer. Write one line only if something really cost time.");
     return { template: true, sha256: record.sha256 };
   }
   const input = JSON.parse(fs.readFileSync(file, "utf8"));
@@ -95,7 +95,9 @@ function fillOrClose(record, file) {
   fs.appendFileSync(log, JSON.stringify({ ts: new Date().toISOString().slice(0, 19) + "Z", run: record.sha256, stage: "closeout", seat: COORDINATOR_SEAT || "lead",
     message: record.repo + ": " + input.friction.trim(), session: T3CODE_THREAD_ID || CODEX_THREAD_ID || CLAUDE_CODE_SESSION_ID || null }) + "\n");
   if (!closed(record.sha256)) throw Error("The feedback log " + log + " did not keep the line, so this is not closed. Run this again");
-  console.log([...report, "Not done: " + notDone + ". Tests named, not run: " + notRun].join("\n"));
+  console.log([...report, "Not done: " + notDone + ". Tests named, not run: " + notRun,
+    "When the owner has everything they asked for, finish the item: plane-item transition " + record.plane.slice("Plane: ".length) +
+      " --state Done --group completed --owner-has '<what the owner now has, checked against their words>'"].join("\n"));
   return { sha256: record.sha256, not_done: notDone, not_run: notRun };
 }
 /** `owner/repo` of a repository, given as a name or a URL. Without one, of this checkout. */
@@ -135,18 +137,39 @@ function planRecord(record, file) {
   console.error(error?.message || stderr.trim() || "plan-record gave no reason (exit " + status + ")");
   throw Error("The plan record does not pass, so no card opens. " + help);
 }
+/** Publish a checked plan record to shartifacts as a draft markdown page and return its URL. Fails closed on error. */
+function publishPlanRecord(key, text) {
+  const beside = ["shartifact-publish", "executable_shartifact-publish"].map(name => path.join(__dirname, name)).find(name => fs.existsSync(name));
+  const bin = process.env.SHARTIFACT_PUBLISH_BIN || beside || "shartifact-publish";
+  const body = text.replace("\n- ", "\n\n- ") + "\n";
+  const { status, stdout, stderr, error } = spawnSync(bin, ["--title", "Plan record: " + key, "--kind", "markdown", "--draft", "-"],
+    { input: body, encoding: "utf8", timeout: 60_000 });
+  const lines = String(stdout || "").split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  if (status === 0 && lines.length >= 2 && /^https?:\/\/\S+$/.test(lines[1])) return lines[1];
+  console.error(error?.message || String(stderr || "").trim() || "shartifact-publish gave no URL (exit " + status + ")");
+  throw Error("Could not publish the plan record to shartifacts, so no card opens.");
+}
+/** Opens a card. The answer goes to the thread that asked. Without one the Coordinator gets it. */
+function askCard(ask) {
+  return workflow("decision", ask.key, { ...ask, ...(thread ? { replyThreadId: thread } : {}) });
+}
 /** Opens the owner's card for a request and returns its run ID. The same request text always gets the same card, so while one is open it is kept as it is,
- * even when it was opened before a request needed a recommendation. It keeps the plan record it was opened with too, so a corrected record would never be seen. */
+ * even when it was opened before a request needed a recommendation. A checked plan record is published to shartifacts behind a link, leaving only the short
+ * advice in recommendation, and its SHA-256 is stored on the card so a corrected record is still refused while an older card is open. */
 function askOwner(record, file) {
   const ask = question(record);
   const open = JSON.parse(run("t3", "workflow", "questions", "--kind", "decision", "--json")).find(card => card.request?.data?.key === ask.key);
   if (!open) checkAsk(record);
-  const summary = planRecord(record, file), shown = " (" + summary + ")";
+  const summary = planRecord(record, file);
+  const recordHash = summary ? createHash("sha256").update(summary).digest("hex") : "";
   if (!open) {
     const advice = record.recommendation.trim();
-    return workflow("decision", ask.key, { ...ask, recommendation: summary ? advice.replace(/[^.!?]$/, "$&.") + shown : advice });
+    if (!summary) return askCard({ ...ask, recommendation: advice });
+    const url = publishPlanRecord(ask.key, summary);
+    return askCard({ ...ask, recommendation: advice, links: [{ label: "Plan record", url }], planRecordHash: recordHash });
   }
-  if (!summary || open.request.data.recommendation.endsWith(shown)) return open.runId;
+  const openData = open.request?.data || {};
+  if (!summary || openData.planRecordHash === recordHash || String(openData.recommendation || "").endsWith(" (" + summary + ")")) return open.runId;
   throw Error("The card that is open for this request shows an older plan record. Withdraw it: t3 workflow withdraw --run " + open.runId +
     " --wait decision --reason 'corrected plan record'. Then change a line or an example in the request, because the same text gets the same card, and run this again");
 }
@@ -209,8 +232,7 @@ async function settle() {
       const again = (await refusedBefore(record, key => evidence("answer", key))).find(item => item.id === id);
       if (again) throw Error(id + " is " + again.before + " again, and the owner said no to this fault. Fix it");
       const ask = markQuestion(record, id, given);
-      // The answer goes to the thread that asked. Without one the Coordinator gets it.
-      given.card = workflow("decision", ask.key, { ...ask, ...(thread ? { replyThreadId: thread } : {}) });
+      given.card = askCard(ask);
       console.log("Asked the owner: card " + given.card);
     }
     record = await addUnlessHeld(record.pr, checked);
@@ -234,7 +256,7 @@ async function settle() {
 }
 const USAGE = `change intent [file]                  write a request (intent.json when no file is named) or check it
 change intent <file> --ask            check a request and open the owner's card
-change brief <file>                   print what a builder needs
+change brief <file>                   print what building it needs
 change verify-intent <file>           check that an approved request is unchanged
 change closeout <file>                account for every line of a request
 change review <pr>                    start the review of a pull request
@@ -298,10 +320,10 @@ function main() {
     const examples = record.examples ? ["What the owner will be able to do. Write a test for each sentence:", ...record.examples, "Owner lines"] : [];
     console.log([...examples, ...record.lines, "Exclusions", ...record.exclusions, record.design,
       "Run git diff --check and run-and-wake -- kgate -- scripts/test-changed.",
-      "Builder: check your diff against each approved line above and fix what does not hold. Then the lead does the same.",
-      "Only then run change review <pr>. Read every finding with change settle <pr>, and mark each one that says NOT MARKED with change settle <pr> <finding-id> fixed|declined|follow-up. A small one needs no mark. Run change review <pr> again after a fix.",
-      "Then run land. It merges every change whose review is complete, whose owner comments are answered and whose tests pass, on its own commit and on the exact combined one. A change that should wait stays a GitHub draft.",
-      "Include these lines in the PR body and replace the builder placeholder with your model ID. pr-open adds '" + record.plane + "' from the request. Add a line 'Remaining: <what is left>' if the Plane item is not finished by this PR, and a line 'Covers: 1, 5, 7' if this PR covers only those approved lines.",
+      "Check your diff against each approved line above and fix what does not hold. The lead checks the whole change, also what a builder checked.",
+      "Then run the change once on a real case. If nothing real can run before the merge, say in the PR body why and what is checked after. Only then run change review <pr>. Read every finding with change settle <pr>, and mark each one that says NOT MARKED with change settle <pr> <finding-id> fixed|declined|follow-up. A small one needs no mark. Show a reported fault failing before you repair it, and run change review <pr> again after a fix.",
+      "Then send the PR to the landing thread your brief names. If it names none, run land: it merges every change whose review is complete, whose owner comments are answered and whose tests pass, on its own commit and on the exact combined one. A change that should wait stays a GitHub draft.",
+      "Include these lines in the PR body and replace the builder placeholder with your model ID. pr-open adds '" + record.plane + "' from the request. Add a line 'Remaining: <what is left>' if this PR leaves a part of the request open, and a line 'Covers: 1, 5, 7' if this PR covers only those approved lines.",
       "Add one more line to the PR body: 'New for you: <one plain sentence of at most " + LONGEST + " characters that says what the owner gets from this change, as a fact; no ids, paths or code>', or 'New for you: nothing new'. Write what the change gives, not 'you can now', because merged is not installed.",
       "If this change repairs a fault, put one line in the PR body: 'Caused by: #<number>, <what went wrong>. A reviewer had named it: yes|no' with the number of the change that brought it in (OWNER/REPO#N in another repository), or 'Caused by: not a recent change'.",
       "Give each known limit to pr-open as --limit '<the limit>' --next '<what comes next>', in any words, and it writes the section.",
