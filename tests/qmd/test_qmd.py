@@ -306,7 +306,7 @@ class SkillTest(unittest.TestCase):
         self.assertIn("-c sessions -c claude-sessions -c codex-sessions", w)
         self.assertNotIn("cursor-sessions", w)
         self.assertNotIn("antigravity-sessions", w)
-        self.assertIn("ownerturn -c claude-sessions -c codex-sessions", w)
+        self.assertIn('"ownerturn <words>" -c claude-sessions -c codex-sessions', w)
 
     def test_the_description_says_keyword_only_and_not_semantic(self):
         for profile, text in self.rendered.items():

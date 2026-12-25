@@ -11,7 +11,7 @@ QMD indexes markdown: scratch notes (`notes`: `$AGENT_TMP/*/*.md` personal, `~/t
 - Nothing found? Reword and search again. Still nothing: add `-c sessions -c claude-sessions -c codex-sessions{{ if not $work }} -c cursor-sessions -c antigravity-sessions{{ end }}`.
 - Never run `qmd query` or `qmd vsearch`: no embeddings are used, and they load models (1-5 GB).
 
-T3 sessions: heading = thread title{{ if not $work }} (add `Main` to narrow to Main){{ end }}. `## ownerturn` marks Michael's turns, `## agentturn` agents'. Find his: `~/.local/bin/qmd search ownerturn -c claude-sessions{{ if $work }} -c codex-sessions{{ else }} -c cursor-sessions -c antigravity-sessions{{ end }}`.
+T3 sessions: heading = thread title. `## ownerturn` marks Michael's turns, `## agentturn` agents'. To narrow to what Michael typed (including talks with Main), add `ownerturn` to the words: `~/.local/bin/qmd search "ownerturn <words>" -c claude-sessions{{ if $work }} -c codex-sessions{{ else }} -c cursor-sessions -c antigravity-sessions{{ end }}`.
 
 Add `-n 5` or `-c <collection>` (repeat `-c` for several). Results show `qmd://collection/path`, `#docid` and score.
 

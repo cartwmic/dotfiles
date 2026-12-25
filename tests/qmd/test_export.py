@@ -1196,15 +1196,20 @@ class EndToEndSearchJourneyTest(unittest.TestCase):
         self.assertIsNotNone(m, skill_md)
         skill_c_flags = m.group(1).split()
         self.assertEqual(skill_c_flags, ["-c", "sessions", "-c", "claude-sessions", "-c", "codex-sessions", "-c", "cursor-sessions", "-c", "antigravity-sessions"])
+        om = re.search(r'"ownerturn <words>" ((?:-c [a-z-]+\s*)+)`', skill_md)
+        self.assertIsNotNone(om, skill_md)
+        owner_c_flags = om.group(1).split()
+        self.assertEqual(owner_c_flags, ["-c", "claude-sessions", "-c", "cursor-sessions", "-c", "antigravity-sessions"])
 
-        # Busy multi-day Main thread: Dec 7 has the chromium policy decision alongside 8 noisy turns (>30 KB without chunking),
-        # plus 10 more days + 15 competing shorter Claude chats mentioning chromium policy so unchunked Main would lose in BM25.
+        # Busy multi-day Main thread: Dec 7 has early-December decisions alongside 8 noisy turns (>30 KB without chunking),
+        # plus 10 more days + 15 short, focused competing agentturn Claude chats discussing the same topic ("decision inbox")
+        # so un-narrowed searches face real competition while "ownerturn decision inbox" narrows directly to Main.
         main_rows = []
         step = 0
         for turn in range(8):
             if turn == 3:
-                prompt = "chromium policy decision: enforce managed chromium policy for desktop browser"
-                reply = "Agreed: managed chromium policy is the early December decision."
+                prompt = "decision inbox and chromium policy: enforce managed chromium policy and decision inbox"
+                reply = "Agreed: decision inbox and chromium policy recorded in early December."
             else:
                 prompt = "dec 7 routine update %d " % turn + ("chatter " * 300)
                 reply = "noted dec 7 update %d " % turn + ("details " * 300)
@@ -1226,13 +1231,19 @@ class EndToEndSearchJourneyTest(unittest.TestCase):
         ag_path.parent.mkdir(parents=True)
         ag_path.write_text(jl(*main_rows))
 
+        t3_threads = [{"id": "T-MAIN", "title": "Main", "antigravity": "main-dec",
+                       "messages": [("2026-12-07T10:03:00.000Z",
+                                     "decision inbox and chromium policy: enforce managed chromium policy and decision inbox", "user")]}]
         for i in range(15):
             cp = home / (".claude/projects/-w/comp-%d.jsonl" % i)
             cp.parent.mkdir(parents=True, exist_ok=True)
+            msg = "decision inbox worker %d: decision inbox update for main branch decision inbox" % i
             cp.write_text(jl(
-                cc_user("other chat %d mentioning chromium policy once " % i + ("filler " * 120), sid="comp-%d" % i),
-                cc_asst([{"type": "text", "text": "noted %d " % i + ("notes " * 120)}], sid="comp-%d" % i),
+                cc_user(msg, sid="comp-%d" % i, ts="2026-12-10T10:00:00.000Z"),
+                cc_asst([{"type": "text", "text": "decision inbox task %d done on main branch" % i}], sid="comp-%d" % i),
             ))
+            t3_threads.append({"id": "T-COMP-%d" % i, "title": "Decision inbox %d" % i, "claude": "comp-%d" % i,
+                               "messages": [("2026-12-10T10:00:00.000Z", msg, "agent")]})
 
         cur_path = home / ".cursor/projects/p/agent-transcripts/agent-cur99/agent-cur99.jsonl"
         cur_path.parent.mkdir(parents=True)
@@ -1245,36 +1256,47 @@ class EndToEndSearchJourneyTest(unittest.TestCase):
         pi_path.parent.mkdir(parents=True)
         pi_path.write_text(session("pi1", msgs=(("user", "pi zebra note"), ("assistant", "ok"))))
         t3db = root / "statev2.sqlite"
-        t3_db(t3db, [{"id": "T-MAIN", "title": "Main", "antigravity": "main-dec",
-                      "messages": [("2026-12-07T10:03:00.000Z", "chromium policy decision: enforce managed chromium policy for desktop browser", "user")]}])
+        t3_db(t3db, t3_threads)
 
         env = dict(os.environ, HOME=str(home), QMD_CONFIG_DIR=str(home / ".config/qmd"), QMD_EXPORT_T3_DB=str(t3db))
         p = subprocess.run([sys.executable, str(SCRIPT)], env=env, capture_output=True, text=True)
         self.assertEqual(p.returncode, 0, p.stderr)
-        return home, idx_yml, skill_c_flags, env
+        return home, idx_yml, skill_c_flags, owner_c_flags, env
 
     def test_both_promised_searches_and_chunk_ranking_in_fts5(self):
         with tempfile.TemporaryDirectory() as tmp:
-            home, idx_yml, _flags, _env = self.setup_personal_home(Path(tmp))
+            root = Path(tmp)
+            home, idx_yml, _flags, _oflags, _env = self.setup_personal_home(root)
+            blocks = dict((n, (p, pat.strip('"'))) for n, p, pat in re.findall(
+                r"^  ([a-z0-9-]+):\n    path: (.*)\n    pattern: (.*)$", idx_yml.split("\nmodels:")[0], re.M))
             db = sqlite3.connect(":memory:")
             db.execute("CREATE VIRTUAL TABLE docs USING fts5(filepath, title, body, tokenize='porter unicode61')")
             for col in ("sessions", "claude-sessions", "codex-sessions", "cursor-sessions", "antigravity-sessions"):
-                cdir = home / ".local/share/qmd-corpus" / col
-                self.assertIn("    path: %s\n" % cdir, idx_yml)
-                for md in sorted(cdir.rglob("*.md")):
+                cdir_s, pat = blocks[col]
+                cdir = Path(cdir_s)
+                for md in sorted(cdir.glob(pat)):
                     text = md.read_text()
                     m = re.search(r"(?m)^# (.+)$", text)
                     title = m.group(1) if m else ""
                     db.execute("INSERT INTO docs VALUES (?, ?, ?)", ("%s/%s" % (col, md.relative_to(cdir)), title, text))
-            # Example 1: early-December Main decision ranks in top 5 even against 15 competing Claude chats
+            # Example 1: adding ownerturn narrows past 15 short competing agent chats straight to early-December Main at #1
             hits1 = [r[0] for r in db.execute(
-                "SELECT filepath FROM docs WHERE docs MATCH 'chromium policy' ORDER BY bm25(docs, 1.5, 4.0, 1.0) LIMIT 5").fetchall()]
-            self.assertTrue(any(h.startswith("antigravity-sessions/2026-12-07/main-dec") for h in hits1), hits1)
+                "SELECT filepath FROM docs WHERE docs MATCH 'ownerturn decision inbox' ORDER BY bm25(docs, 1.5, 4.0, 1.0) LIMIT 5").fetchall()]
+            self.assertTrue(hits1 and hits1[0].startswith("antigravity-sessions/2026-12-07/main-dec"), hits1)
             # Example 2: search across all past chats finds the Cursor conversation
             hits2 = [r[0] for r in db.execute(
                 "SELECT filepath FROM docs WHERE docs MATCH 'zebra' ORDER BY bm25(docs, 1.5, 4.0, 1.0) LIMIT 5").fetchall()]
             self.assertIn("cursor-sessions/2026-12-22/agent-cur99.md", hits2)
             db.close()
+            # Work profile contract check (runs in CI even without qmd binary): every -c collection named in rendered work SKILL.md exists in work index.yml
+            whome = root / "work-home-check"
+            whome.mkdir()
+            widx = self.render_template(REPO / "dot_config/qmd/index.yml.tmpl", "axon-work-computer", whome)
+            wskill = self.render_template(REPO / "dot_local/share/agent-harness/canonical/skills/searching-with-qmd/SKILL.md.tmpl", "axon-work-computer", whome)
+            wcols = set(re.findall(r"^  ([a-z0-9-]+):$", widx.split("\nmodels:")[0], re.M))
+            w_mentioned = set(re.findall(r"-c ([a-z-]+)", wskill))
+            self.assertTrue(w_mentioned)
+            self.assertLessEqual(w_mentioned, wcols, (w_mentioned, wcols))
 
     def test_real_qmd_cli_runs_skill_commands_on_personal_and_work_profiles(self):
         qmd, mise_dir = find_qmd()
@@ -1282,13 +1304,13 @@ class EndToEndSearchJourneyTest(unittest.TestCase):
             self.skipTest("qmd binary is not installed in this environment")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            _home, _idx, skill_c_flags, env = self.setup_personal_home(root)
+            _home, _idx, skill_c_flags, owner_c_flags, env = self.setup_personal_home(root)
             qenv = dict(env, MISE_DATA_DIR=mise_dir, INDEX_PATH=str(root / "personal.sqlite"), XDG_STATE_HOME=str(root / "state"))
             subprocess.run([qmd, "update"], env=qenv, capture_output=True, text=True, check=True)
-            s1 = subprocess.run([qmd, "search", "chromium policy", *skill_c_flags, "-n", "5", "--format", "json"],
+            s1 = subprocess.run([qmd, "search", "ownerturn decision inbox", *owner_c_flags, "-n", "5", "--format", "json"],
                                 env=qenv, capture_output=True, text=True, check=True)
             files1 = [x.get("file") for x in json.loads(s1.stdout)]
-            self.assertTrue(any((f or "").startswith("qmd://antigravity-sessions/2026-12-07/main-dec") for f in files1), files1)
+            self.assertTrue(files1 and (files1[0] or "").startswith("qmd://antigravity-sessions/2026-12-07/main-dec"), files1)
             s2 = subprocess.run([qmd, "search", "zebra", *skill_c_flags, "-n", "5", "--format", "json"],
                                 env=qenv, capture_output=True, text=True, check=True)
             files2 = [x.get("file") for x in json.loads(s2.stdout)]
