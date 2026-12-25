@@ -19,17 +19,23 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
 import source_slice  # noqa: E402  (execute-template reads a slice of the source: only the templates its text reaches)
 SETTINGS = ROOT / "dot_claude/modify_settings.json.tmpl"
-COMMAND = 'g="$HOME/.local/share/agent-harness/hooks/refuse_pattern_kill.py"; [ -r "$g" ] || exit 0; /usr/bin/python3 -I -B "$g"; [ $? -eq 2 ] && exit 2; exit 0'
+COMMAND_LINUX = 'g="$HOME/.local/share/agent-harness/hooks/refuse_pattern_kill.py"; [ -r "$g" ] || exit 0; /usr/bin/python3 -I -B "$g"; [ $? -eq 2 ] && exit 2; exit 0'
+COMMAND_DARWIN = 'g="$HOME/.local/share/agent-harness/hooks/refuse_pattern_kill.py"; [ -r "$g" ] || exit 0; python3 "$g"; [ $? -eq 2 ] && exit 2; exit 0'
+COMMAND = COMMAND_DARWIN if sys.platform == "darwin" else COMMAND_LINUX
 MARK = 'g="$HOME/.local/share/agent-harness/hooks/refuse_pattern_kill.py";'
 USER_HOOK = {"matcher": "Bash", "hooks": [{"type": "command", "command": "echo user"}]}
 
 
-def render(profile):
+def render(profile, chezmoi_os=None):
     with tempfile.TemporaryDirectory() as tmp:
         cfg = Path(tmp) / "chezmoi.yaml"
-        cfg.write_text(json.dumps({"data": {"profile": profile, "hub": {"enabled": False}}}))
-        r = subprocess.run(["chezmoi", "--source", str(source_slice.source_for(SETTINGS.read_text())), "--config", str(cfg), "--config-format", "yaml", "execute-template"],
-                           input=SETTINGS.read_text(), capture_output=True, text=True, timeout=120, env=dict(os.environ, HOME=tmp))
+        data = {"profile": profile, "hub": {"enabled": False}}
+        cfg.write_text(json.dumps({"data": data}))
+        cmd = ["chezmoi", "--source", str(source_slice.source_for(SETTINGS.read_text())), "--config", str(cfg), "--config-format", "yaml"]
+        if chezmoi_os:
+            cmd += ["--override-data", json.dumps({"chezmoi": {"os": chezmoi_os}})]
+        cmd.append("execute-template")
+        r = subprocess.run(cmd, input=SETTINGS.read_text(), capture_output=True, text=True, timeout=120, env=dict(os.environ, HOME=tmp))
     assert r.returncode == 0, r.stderr
     return r.stdout
 
@@ -61,6 +67,14 @@ class GuardSettingsTest(unittest.TestCase):
         for profile in self.scripts:
             with self.subTest(profile=profile):
                 self.assertEqual(guards(self.modify(profile, {})), [("Bash|Monitor|Glob|Grep", COMMAND)])
+
+    def test_linux_and_darwin_render_their_expected_interpreter_commands(self):
+        for chezmoi_os, expected in (("linux", COMMAND_LINUX), ("darwin", COMMAND_DARWIN)):
+            with self.subTest(chezmoi_os=chezmoi_os):
+                script = render("axon-work-computer", chezmoi_os=chezmoi_os)
+                r = subprocess.run(["sh", "-c", script], input="{}", capture_output=True, text=True, timeout=30)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(guards(json.loads(r.stdout)), [("Bash|Monitor|Glob|Grep", expected)])
 
     def test_the_guard_entry_refuses_when_its_limit_runs_out(self):
         """Without these two keys Claude Code waits ten minutes for a check that hangs and then runs the call. An old entry without them is replaced."""

@@ -36,7 +36,9 @@ def log(check, seconds, limit):
     try:
         import json
         path = os.environ.get("AGENT_HARNESS_GUARD_LOG") or os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "agent-harness", "guard.jsonl")
-        os.makedirs(os.path.dirname(path), exist_ok=True)
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
         record = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime()), "action": "refuse", "rule": "timed-out", "check": check, "limit": limit, "timed_out_s": seconds}
         with open(path, "a") as handle:
             handle.write(json.dumps(record) + "\n")

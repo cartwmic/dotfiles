@@ -81,7 +81,7 @@ exec jq -s --arg mode "$T3_MODE" --argjson printed "$T3_JSON" --arg repo "$T3_RE
   def add_guard:
     .version = (.version // 1)
     | .hooks = (.hooks // {})
-    | .hooks.preToolUse = ((.hooks.preToolUse // []) + [{command: "python3 -I \"$HOME/.cursor/hooks/shell_guard.py\"", matcher: "Shell"}]);
+    | .hooks.preToolUse = ((.hooks.preToolUse // []) + [{command: "{{ if eq .chezmoi.os "darwin" }}python3 -I{{ else }}/usr/bin/python3 -I -B{{ end }} \"$HOME/.cursor/hooks/shell_guard.py\"", matcher: "Shell"}]);
   def add_browse_guard:
     .version = (.version // 1)
     | .hooks = (.hooks // {})

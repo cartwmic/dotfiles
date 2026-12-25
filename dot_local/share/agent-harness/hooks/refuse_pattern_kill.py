@@ -569,7 +569,9 @@ def log_door_failure(env, reason, run, adapter):
     try:
         import datetime
         path = env.get("AGENT_HARNESS_GUARD_LOG") or os.path.join(env.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "agent-harness", "guard.jsonl")
-        os.makedirs(os.path.dirname(path), exist_ok=True)
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
         record = {"ts": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"), "action": "door-failed", "outcome": "failed", "run": run, "adapter": adapter,
                   "door": "cmd", "reason": reason[:300]}
         with open(path, "a") as handle:
@@ -584,7 +586,9 @@ def log_refusal(rule, tool, env, cwd=None, matched=None, extra=None, action="ref
     try:
         import datetime
         path = env.get("AGENT_HARNESS_GUARD_LOG") or os.path.join(env.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "agent-harness", "guard.jsonl")
-        os.makedirs(os.path.dirname(path), exist_ok=True)
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
         record = {"ts": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"), "action": action, "rule": rule, "tool": tool, "cwd": cwd, "matched": matched}
         record.update(extra or {})
         with open(path, "a") as handle:

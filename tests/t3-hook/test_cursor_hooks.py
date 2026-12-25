@@ -28,7 +28,7 @@ def printing_hook(payload):
 
 
 OLDER_SRC = "process.exit(1);\n"
-GUARD = {"command": 'python3 -I "$HOME/.cursor/hooks/shell_guard.py"', "matcher": "Shell"}
+GUARD = {"command": ('python3 -I' if sys.platform == "darwin" else '/usr/bin/python3 -I -B') + ' "$HOME/.cursor/hooks/shell_guard.py"', "matcher": "Shell"}
 # The browse-only guard (tests/browse-only covers it) is added after the Shell guard on every profile.
 BROWSE_GUARD = {"command": '/usr/bin/python3 -I -B "$HOME/.cursor/hooks/browse_only_guard.py"', "matcher": "^(Shell|Read|MCP:.*|CallDynamicTool)$"}
 # The personal profile also gets the agent-check relay (afterAgentResponse saves the reply, stop checks it); the work profile gets neither entry.

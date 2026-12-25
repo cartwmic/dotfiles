@@ -81,7 +81,9 @@ def write_log(home, harness, tool, rule, fragment, outcome, limit=80):
     try:
         from datetime import datetime, timezone
         path = log_path(home)
-        os.makedirs(os.path.dirname(path), exist_ok=True)
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
         line = json.dumps({
             "ts": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
             "harness": harness,

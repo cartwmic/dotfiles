@@ -57,13 +57,30 @@ class _GuardTimedOut(BaseException):
 
 
 def _load_guard_deadline(here):
-    path = os.path.join(here, "guard_deadline.py")
-    if not os.path.isfile(path):
+    try:
+        path = os.path.join(here, "guard_deadline.py")
+        if not os.path.isfile(path):
+            return None
+        scope = {"__name__": "guard_deadline", "__file__": path}
+        with open(path, "rb") as handle:
+            exec(compile(handle.read(), path, "exec"), scope)
+        return scope
+    except Exception:
         return None
-    scope = {"__name__": "guard_deadline", "__file__": path}
-    with open(path, "rb") as handle:
-        exec(compile(handle.read(), path, "exec"), scope)
-    return scope
+
+
+def _timeout_refusal(here, limit_s, limit_who):
+    fallback = "refused in agent sessions: the browse-only check did not finish in %g seconds, so this call was not checked and did not run." % limit_s
+    try:
+        signal.setitimer(signal.ITIMER_REAL, 2)
+        gd = _load_guard_deadline(here)
+        if gd and "expired" in gd:
+            return deny(gd["expired"]("browse-only check", limit_s, limit_who))
+    except (_GuardTimedOut, Exception):
+        pass
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+    return deny(fallback)
 
 
 def decide(raw):
@@ -75,12 +92,6 @@ def decide(raw):
     if not os.path.isfile(hook):
         return None  # python exits 2 for a file it cannot open, which would read as a refusal
     here = os.path.dirname(hook)
-    with open(hook, "rb") as handle:
-        source = handle.read()
-    found_deadline = re.search(rb"(?m)^DEADLINE_S\s*=\s*([0-9]+(?:\.[0-9]+)?)\b", source)
-    inner_s = float(found_deadline.group(1)) if found_deadline else None
-    limit_s = min(GUARD_LIMIT_S, inner_s) if inner_s is not None else GUARD_LIMIT_S
-    limit_who = "check" if (inner_s is not None and inner_s < GUARD_LIMIT_S) else "cursor"
     started = time.monotonic()
     prev_handler = signal.getsignal(signal.SIGALRM)
     prev_timer = signal.getitimer(signal.ITIMER_REAL)
@@ -94,9 +105,23 @@ def decide(raw):
         raise _GuardTimedOut()
 
     rc = 0
+    inner_s = None
+    limit_s = GUARD_LIMIT_S
+    limit_who = "cursor"
     try:
         signal.signal(signal.SIGALRM, _on_alarm)
-        signal.setitimer(signal.ITIMER_REAL, limit_s)
+        signal.setitimer(signal.ITIMER_REAL, GUARD_LIMIT_S)
+        with open(hook, "rb") as handle:
+            source = handle.read()
+        found_deadline = re.search(rb"(?m)^DEADLINE_S\s*=\s*([0-9]+(?:\.[0-9]+)?)\b", source)
+        inner_s = float(found_deadline.group(1)) if found_deadline else None
+        if inner_s is not None and inner_s < GUARD_LIMIT_S:
+            limit_s = inner_s
+            limit_who = "check"
+            remaining = limit_s - (time.monotonic() - started)
+            if remaining <= 0:
+                raise _GuardTimedOut()
+            signal.setitimer(signal.ITIMER_REAL, remaining)
         sys.stdin = io.StringIO(json.dumps(payload))
         sys.stderr = err_buf
         if target_cwd:
@@ -109,10 +134,7 @@ def decide(raw):
             rc = result if isinstance(result, int) else 0
     except _GuardTimedOut:
         signal.setitimer(signal.ITIMER_REAL, 0)
-        gd = _load_guard_deadline(here)
-        if gd and "expired" in gd:
-            return deny(gd["expired"]("browse-only check", limit_s, limit_who))
-        return deny("refused in agent sessions: the browse-only check did not finish in %g seconds, so this call was not checked and did not run." % limit_s)
+        return _timeout_refusal(here, limit_s, limit_who)
     except SystemExit as exc:
         rc = exc.code if isinstance(exc.code, int) else (1 if exc.code else 0)
     finally:
@@ -126,9 +148,12 @@ def decide(raw):
                 os.chdir(old_cwd)
             except OSError:
                 pass
-    gd = _load_guard_deadline(here)
-    if gd and "note_if_slow" in gd:
-        gd["note_if_slow"]("browse-only check", inner_s if inner_s is not None else GUARD_LIMIT_S, started)
+    try:
+        gd = _load_guard_deadline(here)
+        if gd and "note_if_slow" in gd:
+            gd["note_if_slow"]("browse-only check", inner_s if inner_s is not None else GUARD_LIMIT_S, started)
+    except Exception:
+        pass
     return deny(err_buf.getvalue().strip()) if rc == 2 else None
 
 

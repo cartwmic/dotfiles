@@ -165,7 +165,9 @@ def log(action, rule, tool, cwd, matched, reason):
     path = os.environ.get("AGENT_HARNESS_GUARD_LOG") or os.path.join(os.path.expanduser("~"), ".local/state/agent-harness/guard.jsonl")
     record = {"ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "action": action, "rule": rule, "tool": tool, "cwd": cwd, "matched": matched, "reason": reason}
     try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
         with open(path, "a") as handle:
             handle.write(json.dumps(record) + "\n")
     except OSError:

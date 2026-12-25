@@ -92,13 +92,30 @@ class _GuardTimedOut(BaseException):
 
 
 def _load_guard_deadline(here):
-    path = os.path.join(here, "guard_deadline.py")
-    if not os.path.isfile(path):
+    try:
+        path = os.path.join(here, "guard_deadline.py")
+        if not os.path.isfile(path):
+            return None
+        scope = {"__name__": "guard_deadline", "__file__": path}
+        with open(path, "rb") as handle:
+            exec(compile(handle.read(), path, "exec"), scope)
+        return scope
+    except Exception:
         return None
-    scope = {"__name__": "guard_deadline", "__file__": path}
-    with open(path, "rb") as handle:
-        exec(compile(handle.read(), path, "exec"), scope)
-    return scope
+
+
+def _timeout_refusal(here, limit_s, limit_who):
+    fallback = "refused in agent sessions: the browse-only check did not finish in %g seconds, so this call was not checked and did not run." % limit_s
+    try:
+        signal.setitimer(signal.ITIMER_REAL, 2)
+        gd = _load_guard_deadline(here)
+        if gd and "expired" in gd:
+            return gd["expired"]("browse-only check", limit_s, limit_who)
+    except (_GuardTimedOut, Exception):
+        pass
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+    return fallback
 
 
 def _exec_hook(source, hook, payload_json):
@@ -134,12 +151,6 @@ def refusal(call, cwd):
     hook = os.path.join(here, HOOK)
     if not os.path.isfile(hook):
         raise FileNotFoundError(HOOK)  # python exits 2 for a file it cannot open, which would read as a refusal
-    with open(hook, "rb") as handle:
-        source = handle.read()
-    found_deadline = re.search(rb"(?m)^DEADLINE_S\s*=\s*([0-9]+(?:\.[0-9]+)?)\b", source)
-    inner_s = float(found_deadline.group(1)) if found_deadline else None
-    limit_s = min(GUARD_LIMIT_S, inner_s) if inner_s is not None else GUARD_LIMIT_S
-    limit_who = "check" if (inner_s is not None and inner_s < GUARD_LIMIT_S) else "antigravity"
     started = time.monotonic()
     prev_handler = signal.getsignal(signal.SIGALRM)
     prev_timer = signal.getitimer(signal.ITIMER_REAL)
@@ -147,24 +158,38 @@ def refusal(call, cwd):
     def _on_alarm(signum, frame):
         raise _GuardTimedOut()
 
+    inner_s = None
+    limit_s = GUARD_LIMIT_S
+    limit_who = "antigravity"
     try:
         signal.signal(signal.SIGALRM, _on_alarm)
-        signal.setitimer(signal.ITIMER_REAL, limit_s)
+        signal.setitimer(signal.ITIMER_REAL, GUARD_LIMIT_S)
+        with open(hook, "rb") as handle:
+            source = handle.read()
+        found_deadline = re.search(rb"(?m)^DEADLINE_S\s*=\s*([0-9]+(?:\.[0-9]+)?)\b", source)
+        inner_s = float(found_deadline.group(1)) if found_deadline else None
+        if inner_s is not None and inner_s < GUARD_LIMIT_S:
+            limit_s = inner_s
+            limit_who = "check"
+            remaining = limit_s - (time.monotonic() - started)
+            if remaining <= 0:
+                raise _GuardTimedOut()
+            signal.setitimer(signal.ITIMER_REAL, remaining)
         rc, stderr_text = _exec_hook(source, hook, json.dumps(payload))
     except _GuardTimedOut:
         signal.setitimer(signal.ITIMER_REAL, 0)
-        gd = _load_guard_deadline(here)
-        if gd and "expired" in gd:
-            return gd["expired"]("browse-only check", limit_s, limit_who)
-        return "refused in agent sessions: the browse-only check did not finish in %g seconds, so this call was not checked and did not run." % limit_s
+        return _timeout_refusal(here, limit_s, limit_who)
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, prev_handler)
         if prev_timer[0] > 0:
             signal.setitimer(signal.ITIMER_REAL, prev_timer[0], prev_timer[1])
-    gd = _load_guard_deadline(here)
-    if gd and "note_if_slow" in gd:
-        gd["note_if_slow"]("browse-only check", inner_s if inner_s is not None else GUARD_LIMIT_S, started)
+    try:
+        gd = _load_guard_deadline(here)
+        if gd and "note_if_slow" in gd:
+            gd["note_if_slow"]("browse-only check", inner_s if inner_s is not None else GUARD_LIMIT_S, started)
+    except Exception:
+        pass
     if rc not in (0, 2):
         raise RuntimeError("browse_only_hook exited %d" % rc)
     return stderr_text.strip() if rc == 2 else None

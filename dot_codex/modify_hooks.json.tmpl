@@ -32,6 +32,7 @@ set -eu
 if [ -z "${CODEX_HOOKS_GUARD_ONLY:-}" ]; then
   STOP_GROUP={{ includeTemplate "shquote" (index $hooks.Stop 0 | toJson) }}
   VOUCH_GROUP={{ includeTemplate "shquote" (index $hooks.PreToolUse 1 | toJson) }}
+  VOUCH_PREV='command -v python3 >/dev/null 2>&1 || exit 0; a=$HOME/.local/share/agent-harness/hooks/vouch_adapter.py; [ -r "$a" ] || exit 0; python3 -I -X pycache_prefix=/var/empty "$a" --harness codex; [ $? -eq 2 ] && exit 2; exit 0'
   T3_TEXT_GROUP={{ includeTemplate "shquote" (index $hooks.PreToolUse 2 | toJson) }}
   REMIND_GROUP={{ includeTemplate "shquote" (index $hooks.SessionStart 0 | toJson) }}
   stage1=$(mktemp) || exit 1
@@ -51,24 +52,26 @@ if [ -z "${CODEX_HOOKS_GUARD_ONLY:-}" ]; then
     printf '%s' "$out"
     exit 0
   fi
-  if printf '%s' "$out" | jq -e --argjson stop "$STOP_GROUP" --argjson vouch "$VOUCH_GROUP" --argjson t3text "$T3_TEXT_GROUP" --argjson remind "$REMIND_GROUP" '$vouch.hooks[0] as $gate |
+  if printf '%s' "$out" | jq -e --argjson stop "$STOP_GROUP" --argjson vouch "$VOUCH_GROUP" --arg vouch_prev "$VOUCH_PREV" --argjson t3text "$T3_TEXT_GROUP" --argjson remind "$REMIND_GROUP" '$vouch.hooks[0] as $gate |
        def hascmd($c): [(. // [])[]? | (.hooks // [])[]? | select(.command == $c)] | length > 0;
        def ours: [(.hooks.PreToolUse // [])[]? | (.hooks // [])[]? | select(.command == $gate.command)];
-       (.hooks.Stop | hascmd($stop.hooks[0].command)) and (ours | length > 0 and all(. == $gate)) and (.hooks.PreToolUse | any(. == $t3text))
+       (.hooks.Stop | hascmd($stop.hooks[0].command)) and (ours | length > 0 and all(. == $gate)) and ((.hooks.PreToolUse | hascmd($vouch_prev)) | not) and (.hooks.PreToolUse | any(. == $t3text))
        and ((.hooks.SessionStart // []) | any(. == $remind))
        and ([(.hooks.PreToolUse // [])[]?, (.hooks.UserPromptSubmit // [])[]? | (.hooks // [])[]? | .command as $c | select((($c // "") | contains("hooks/comment_sync_adapter.py")))] | length == 0)' >/dev/null 2>&1; then
     printf '%s' "$out"
     exit 0
   fi
-  res=$(printf '%s' "$out" | jq --argjson stop "$STOP_GROUP" --argjson vouch "$VOUCH_GROUP" --argjson t3text "$T3_TEXT_GROUP" --argjson remind "$REMIND_GROUP" '$vouch.hooks[0] as $gate |
+  res=$(printf '%s' "$out" | jq --argjson stop "$STOP_GROUP" --argjson vouch "$VOUCH_GROUP" --arg vouch_prev "$VOUCH_PREV" --argjson t3text "$T3_TEXT_GROUP" --argjson remind "$REMIND_GROUP" '$vouch.hooks[0] as $gate |
        def hascmd($c): [(. // [])[]? | (.hooks // [])[]? | select(.command == $c)] | length > 0;
+       def is_vouch_cmd: (.command == $gate.command or .command == $vouch_prev);
        def strip: map(if (.hooks | type) == "array" then
          .hooks |= map(select((.command // "" | contains("hooks/comment_sync_adapter.py")) | not))
          | select(.hooks | length > 0) else . end);
        (if (.hooks.PreToolUse | type) == "array" then .hooks.PreToolUse |= strip else . end)
        | (if (.hooks.UserPromptSubmit | type) == "array" then .hooks.UserPromptSubmit |= strip else . end)
        | (if (.hooks.Stop | hascmd($stop.hooks[0].command)) then . else .hooks.Stop = ((.hooks.Stop // []) + [$stop]) end)
-       | (if (.hooks.PreToolUse | any((.hooks // []) | any((.command // "") | contains("hooks/vouch_adapter.py")))) then .hooks.PreToolUse |= map(if ((.hooks // []) | length == 1 and (.[0].command // "" | contains("hooks/vouch_adapter.py"))) then $vouch elif (.hooks | type) == "array" then .hooks |= map(if ((.command // "") | contains("hooks/vouch_adapter.py")) then $gate else . end) else . end)
+       | (if (.hooks.PreToolUse | hascmd($gate.command)) or (.hooks.PreToolUse | hascmd($vouch_prev)) then
+            .hooks.PreToolUse |= map(if ((.hooks // []) | length == 1 and (.[0] | is_vouch_cmd)) then $vouch elif (.hooks | type) == "array" then .hooks |= map(if is_vouch_cmd then $gate else . end) else . end)
           else .hooks.PreToolUse = ((.hooks.PreToolUse // []) + [$vouch]) end)
        | .hooks.PreToolUse |= (map(if ((.hooks // []) | length == 1 and (.[0].command // "" | contains("hooks/t3_text_gate.py"))) then $t3text else . end)
          | if any(. == $t3text) then . else . + [$t3text] end)
