@@ -1020,8 +1020,6 @@ def check_shartifacts_link(args, texts, real=None, depth=0):
     if args[0][:1] in ("", "-"):
         if any(SHARTIFACTS_HOST_BYTES.search(a.encode()) for a in args):
             return SHARTIFACTS_LINK_MSG, "shartifacts-link"
-        if help_token(args):
-            return None
         words = [a for a in args if a and not a.startswith("-")]
         if any(w in ("pr", "issue", "api") for w in words):
             return SHARTIFACTS_UNREADABLE_MSG % "flags before the command words prevented reading the post", "unreadable-text"
@@ -1029,7 +1027,7 @@ def check_shartifacts_link(args, texts, real=None, depth=0):
     group = args[0]
     if group == "api":
         method, endpoint, fields, inputs, _, helped, unknown, missing = parse_api(args[1:])
-        if helped or ((unknown is not None or missing is not None) and help_token(args)):
+        if helped:
             return None
         if unknown is not None or missing is not None:
             if any(SHARTIFACTS_HOST_BYTES.search(a.encode()) for a in args):
@@ -1090,13 +1088,20 @@ def check_shartifacts_link(args, texts, real=None, depth=0):
         verb = "create"
         norm = [group, "create"] + norm[2:]
     if (group, verb) in SHARTIFACTS_VERBS:
-        found, _, _, refusal, unparsed, helped = parse_text(norm[1:], group, verb)
-        if helped or (unparsed and help_token(args)):
+        flags, _, unknown, missing = parse_flags(norm[1:], group, verb)
+        if unknown is None and missing is None and last_help(flags):
             return None
-        if refusal:
+        if unknown is not None or missing is not None:
             if any(SHARTIFACTS_HOST_BYTES.search(a.encode()) for a in args):
                 return SHARTIFACTS_LINK_MSG, "shartifacts-link"
-            return SHARTIFACTS_UNREADABLE_MSG % refusal, "unreadable-text"
+            return SHARTIFACTS_UNREADABLE_MSG % "an unrecognised or incomplete flag prevented reading the post", "unreadable-text"
+        kinds = TEXT[(group, verb)]
+        found = [(kinds[name], val, kinds[name] in FROM_FILE) for name, val in flags if name in kinds and val is not None]
+        composed = {name for name, _ in flags} & COMPOSED.get((group, verb), set())
+        if found:
+            composed.discard("edit-last")
+        if composed:
+            return SHARTIFACTS_UNREADABLE_MSG % ("--%s lets gh compose text the wrapper cannot read" % sorted(composed)[0]), "unreadable-text"
         try:
             for _, val, from_file in found:
                 data = _read_link_source(texts, val) if from_file else val.encode()
