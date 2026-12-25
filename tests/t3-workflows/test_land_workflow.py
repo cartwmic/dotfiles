@@ -125,7 +125,7 @@ fs.writeFileSync(file('intent.json'),JSON.stringify(record));
 if (personal) assert(!cli('intent','intent.json').includes('Card:'));
 else assert.match(cli('intent','intent.json','--ask'),/Card: card/);
 assert.match(cli('verify-intent','intent.json'),new RegExp(record.sha256));
-assert.match(cli('brief'),/1\. Keep spaces exactly\.[^]*Check your diff[^]*The lead checks the whole change[^]*Then run the change once on a real case[^]*Only then run change review/);
+assert.match(cli('brief'),/1\. Keep spaces exactly\.[^]*Check your diff[^]*The lead checks the whole change[^]*Then run the change once on a real case[^]*Only then run change review[^]*Show a reported fault failing before you repair it/);
 const dir=path.join(tmpState,'coordinator');
 const saved=path.join(dir,'intents',record.sha256+'.json');
 const log=()=>fs.readFileSync(path.join(dir,'actions.jsonl'),'utf8').trim().split('\n').map(JSON.parse);

@@ -107,7 +107,7 @@ class SeatRules(unittest.TestCase):
         for words in ("never edits outside its brief", "changes nothing", "gives the source of every number", "names a gap instead of guessing"):
             self.assertIn(words, bullet)
         every_brief = bullet.partition("Every helper brief also says:")[2]  # what every helper is told, so a rule elsewhere in the file does not count
-        for words in ("`op-shim`", "a repair first shows the reported fault failing", "after two it stops and reports to you", "never committed", "`kgate test`", "`prior-art-clone URL -- CMD` with nothing installed in it", "settings of a server or this computer as code in git"):
+        for words in ("`op-shim`", "a builder checks its own part against the brief before it hands it in", "a repair first shows the reported fault failing", "after two it stops and reports to you", "never committed", "`kgate test`", "`prior-art-clone URL -- CMD` with nothing installed in it", "settings of a server or this computer as code in git"):
             self.assertIn(words, every_brief)
         [pointer] = [line for line in rules("coordinator").splitlines() if line.startswith("- Follow `lead.md` for")]
         self.assertIn("what every helper brief says", pointer)  # the coordinator briefs helpers too
@@ -152,14 +152,10 @@ class SeatRules(unittest.TestCase):
         self.need("lead", ("Own one job, large or small, from the owner's request to the closeout", "build it yourself", "Use a builder only for a part that can run beside other work; the job stays yours",
                            "send the landing thread named in your brief one message"))
         for seat in ("coordinator", "lead"):
-            self.assertNotRegex(rules(seat), r"(?i)ordinary change|one agent|in a project|without a lead")
+            self.assertNotRegex(rules(seat), r"(?i)ordinary change|to one agent|new agent for each|in a project|without a lead")
 
     def test_a_builder_checks_its_part_and_the_lead_checks_the_whole_change(self):
-        self.need("lead", ("A builder checks its own part against the brief before it hands it in", "Read the whole diff yourself, also what a builder wrote and checked"))
-        printed = (REPO / "dot_local/bin/executable_change").read_text(encoding="utf-8")
-        self.assertIn("The lead checks the whole change, also what a builder checked.", printed)
-        self.assertLess(printed.index("Then run the change once on a real case."), printed.index("Only then run change review <pr>."))
-        self.assertIn("Show a reported fault failing before you repair it", printed)
+        self.need("lead", ("Read the whole diff yourself, also what a builder wrote and checked"))
 
     def test_an_answer_to_a_card_goes_straight_to_the_thread_that_asked(self):
         self.need("coordinator", ("put the thread that asked in `replyThreadId`: the answer goes straight to it",))
@@ -175,7 +171,7 @@ class SeatRules(unittest.TestCase):
 
     def test_agents_write_to_each_other_and_the_coordinator_keeps_orders_decisions_and_questions(self):
         self.need("lead", ("Write to the Coordinator only for a decision, when you are stuck, to answer the owner's question, and with the closing report", "goes straight to that agent"))
-        self.need("coordinator", ("Pass on the owner's orders, decisions and questions", "Alerts and merge messages from programs you still give to whoever has the subject", "What leads and stewards have for each other they send each other"))
+        self.need("coordinator", ("Pass on the owner's orders, decisions and questions", "Alerts and merge messages from programs you still give to whoever has the subject", "What one agent has for another they send each other"))
 
     def test_a_lead_gives_its_own_thread_to_its_runs(self):
         self.need("lead", ("`notifyThreadId` set to your own thread",))
