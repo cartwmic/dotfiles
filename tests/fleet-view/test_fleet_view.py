@@ -758,7 +758,7 @@ class CatchUp(FleetCase):
         self.say("13:00", "The shed key is only with you:\n\n## Steps\n1. Bring it.")
         self.say("19:59", "catch me up", "owner")
         text = self.material()
-        self.assertIn("last message before this question: 8 December 09:00, 11 hours ago.", text)
+        self.assertIn("Chat material from: 8 December 09:00, 11 hours ago.", text)
         said = text.split("# Said in this chat since then\n")[1].split("\n# Merged")[0]
         self.assertEqual(said, """
 The owner, 8 December 09:00:
@@ -865,8 +865,44 @@ The owner, 8 December 19:59:
         add_message(self.con, "thread-main", "m-081500", "user", "2026-12-25T08:15:00.000Z", "catch me up", "user")
         self.con.commit()
         soon = fs.read_talk(self.db, "thread-main", fs.parse_time("2026-12-25T08:15:10Z"))
-        self.assertEqual(soon["since"], fs.parse_time("2026-12-25T08:05:44.409Z"))
+        self.assertEqual(soon["since"], fs.parse_time("2026-12-25T02:15:10Z"))
         self.assertIn("what is TextFold?", [m["text"] for m in soon["said"]])
+
+    def test_short_assistant_progress_line_does_not_split_fifteen_minute_burst(self):
+        add_message(self.con, "thread-main", "m-080544", "user", "2026-12-25T08:05:44.409Z", "what is TextFold?", "user")
+        add_message(self.con, "thread-main", "m-080546", "assistant", "2026-12-25T08:05:46.000Z", "Checking what TextFold is.", "agent")
+        add_message(self.con, "thread-main", "m-080549", "user", "2026-12-25T08:05:49.843Z", "going to bed", "user")
+        add_message(self.con, "thread-main", "m-080808", "assistant", "2026-12-25T08:08:08.212Z", "TextFold folds papers.", "agent")
+        add_message(self.con, "thread-main", "m-164452", "user", "2026-12-25T16:44:52.637Z", "catch me up", "user")
+        self.con.commit()
+        talk = fs.read_talk(self.db, "thread-main", fs.parse_time("2026-12-25T16:45:00Z"))
+        self.assertEqual(talk["since"], fs.parse_time("2026-12-25T08:05:44.409Z"))
+        texts = [m["text"] for m in talk["said"]]
+        self.assertIn("what is TextFold?", texts)
+        self.assertIn("Checking what TextFold is.", texts)
+        self.assertIn("TextFold folds papers.", texts)
+
+    def test_note_just_before_catch_up_keeps_previous_catch_up_or_six_hours(self):
+        add_message(self.con, "thread-main", "m-072650", "user", "2026-12-25T07:26:50.000Z", "catch me up", "user")
+        add_message(self.con, "thread-main", "m-072710", "assistant", "2026-12-25T07:27:10.000Z", "Morning catch-up.", "agent")
+        add_message(self.con, "thread-main", "m-080544", "user", "2026-12-25T08:05:44.409Z", "what is TextFold?", "user")
+        add_message(self.con, "thread-main", "m-080808", "assistant", "2026-12-25T08:08:08.212Z", "TextFold folds papers.", "agent")
+        add_message(self.con, "thread-main", "m-164000", "user", "2026-12-25T16:40:00.000Z", "good morning", "user")
+        add_message(self.con, "thread-main", "m-164100", "assistant", "2026-12-25T16:41:00.000Z", "Good morning!", "agent")
+        add_message(self.con, "thread-main", "m-164452", "user", "2026-12-25T16:44:52.637Z", "catch me up", "user")
+        self.con.commit()
+        overnight = fs.read_talk(self.db, "thread-main", fs.parse_time("2026-12-25T16:45:00Z"))
+        self.assertEqual(overnight["since"], fs.parse_time("2026-12-25T07:26:50.000Z"))
+        self.assertIn("TextFold folds papers.", [m["text"] for m in overnight["said"]])
+
+        add_message(self.con, "thread-main", "m-164600", "assistant", "2026-12-25T16:46:00.000Z", "Afternoon catch-up.", "agent")
+        add_message(self.con, "thread-main", "m-194810", "user", "2026-12-25T19:48:10.000Z", "checking in", "user")
+        add_message(self.con, "thread-main", "m-194900", "assistant", "2026-12-25T19:49:00.000Z", "Noted.", "agent")
+        add_message(self.con, "thread-main", "m-195000", "user", "2026-12-25T19:50:00.000Z", "catch me up", "user")
+        self.con.commit()
+        six_hour = fs.read_talk(self.db, "thread-main", fs.parse_time("2026-12-25T19:50:10Z"))
+        self.assertEqual(six_hour["since"], fs.parse_time("2026-12-25T13:50:10Z"))
+        self.assertIn("Afternoon catch-up.", [m["text"] for m in six_hour["said"]])
 
     def test_every_open_question_is_there_in_full_and_its_number_can_be_answered(self):
         lines = ["1. The beds are watered at seven.", "2. The pump stops by itself."]
@@ -907,7 +943,7 @@ The owner, 8 December 19:59:
         self.oi["json"]["stdout"] = json.dumps([card_entry("r-key", "key: Bring the shed key? It is with you.")])
         self.say("19:59", "catch me up", "owner")
         text = self.material()
-        self.assertIn("last message before this question: none found.", text)
+        self.assertIn("Chat material from: none found.", text)
         self.assertIn("Bring the shed key?", text)
 
     def test_a_source_that_fails_is_said_and_the_others_still_show(self):

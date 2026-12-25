@@ -824,7 +824,7 @@ def catch_up_lines(needs, needs_count, talk, merged, now):
     """The material for one answer to "catch me up". It is for Main to write from, so nothing is counted, shortened or left for a second screen."""
     since = talk["since"]
     out = ["# Material for one catch-up. Write from it, do not post it.", "",
-           "The owner's last message before this question: %s. Take nothing after it as read." % ("%s, %s ago" % (clock(since), ago(now - since)) if since else "none found")]
+           "Chat material from: %s. Judge from the chat what the owner has read or reacted to." % ("%s, %s ago" % (clock(since), ago(now - since)) if since else "none found")]
     out += ["", "# Waits for the owner: %s" % needs_count]
     for need in needs:
         out += [""] + need_lines(need, now)
