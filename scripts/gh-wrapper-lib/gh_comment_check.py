@@ -669,50 +669,15 @@ def _review_inline_texts(documents):
 
 
 def _parse_discussion_comment(args):
-    """(flags, positionals) if args is a `gh discussion comment` command (with optional leading -R/--repo), else None. Returns (None, None) when `discussion` and `comment` appear behind unreadable flags."""
+    """(flags, positionals) if args is a `gh discussion comment` command (flags in any position), else None. Returns (None, None) when `discussion` and `comment` appear with unreadable flags."""
     if not args:
         return None
-    i, lead = 0, []
-    while i < len(args) and args[i].startswith("-"):
-        a = args[i]
-        if a in ("-R", "--repo") and i + 1 < len(args):
-            lead += [("repo", args[i + 1])]
-            i += 2
-        elif a.startswith("--repo="):
-            lead += [("repo", a[len("--repo="):])]
-            i += 1
-        elif re.match(r"^-R.", a):
-            lead += [("repo", a[2:].lstrip("="))]
-            i += 1
-        else:
-            if a in ("-h", "--help") and not any(w.startswith(("--help=", "-h=")) for w in args[i + 1:]):
-                return None
-            words = [w for w in args if w and not w.startswith("-")]
-            if "discussion" in words and "comment" in words[words.index("discussion") + 1:]:
-                return None, None
-            return None
-    if i >= len(args) or args[i] != "discussion":
-        return None
-    i += 1
-    while i < len(args) and args[i].startswith("-"):
-        a = args[i]
-        if a in ("-R", "--repo") and i + 1 < len(args):
-            lead += [("repo", args[i + 1])]
-            i += 2
-        elif a.startswith("--repo="):
-            lead += [("repo", a[len("--repo="):])]
-            i += 1
-        elif re.match(r"^-R.", a):
-            lead += [("repo", a[2:].lstrip("="))]
-            i += 1
-        else:
-            if a in ("-h", "--help") and not any(w.startswith(("--help=", "-h=")) for w in args[i + 1:]):
-                return None
-            return (None, None) if "comment" in args[i:] else None
-    if i >= len(args) or args[i] != "comment":
-        return None
-    flags, positionals = list(lead), []
-    i += 1
+    flags, positionals, i = [], [], 0
+
+    def bad_at(idx):
+        words = positionals + [w for w in args[idx:] if w and not w.startswith("-")]
+        return (None, None) if ("discussion" in words and "comment" in words[words.index("discussion") + 1:]) else None
+
     while i < len(args):
         a = args[i]
         if a == "--":
@@ -721,10 +686,10 @@ def _parse_discussion_comment(args):
         if a.startswith("--"):
             name, eq, val = a[2:].partition("=")
             if name not in _DISCUSSION_FLAGS:
-                return None, None
+                return bad_at(i + 1)
             if _DISCUSSION_FLAGS[name] and not eq:
                 if i + 1 >= len(args):
-                    return None, None
+                    return bad_at(i + 1)
                 i += 1
                 flags.append((name, args[i]))
             else:
@@ -733,7 +698,7 @@ def _parse_discussion_comment(args):
             j = 1
             while j < len(a):
                 if a[j] not in _DISCUSSION_SHORTS:
-                    return None, None
+                    return bad_at(i + 1)
                 name = _DISCUSSION_SHORTS[a[j]]
                 if _DISCUSSION_FLAGS[name]:
                     rest = a[j + 1:]
@@ -743,7 +708,7 @@ def _parse_discussion_comment(args):
                         i += 1
                         flags.append((name, args[i]))
                     else:
-                        return None, None
+                        return bad_at(i + 1)
                     break
                 if a[j + 1:j + 2] == "=":
                     flags.append((name, a[j + 2:]))
@@ -752,8 +717,12 @@ def _parse_discussion_comment(args):
                 j += 1
         else:
             positionals.append(a)
+            if positionals[0] != "discussion" or (len(positionals) >= 2 and positionals[1] != "comment"):
+                return None
         i += 1
-    return flags, positionals
+    if len(positionals) < 2 or positionals[:2] != ["discussion", "comment"]:
+        return None
+    return flags, positionals[2:]
 
 
 def _snapshot_file(path, state, call):

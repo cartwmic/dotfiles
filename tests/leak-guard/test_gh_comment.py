@@ -222,6 +222,7 @@ class CommandLine(Comments):
                      ["-F", path, "discussion", "comment", "12", "-R", "o/r"],      # leading flag before discussion
                      ["--body", "--help", "discussion", "comment", "12", "-R", "o/r", "--body", "On zebra-host."],      # --help as flag value, not help
                      ["--help", "discussion", "comment", "12", "-R", "o/r", "--help=false", "--body", "On zebra-host."],      # --help switched off
+                     ["--frobnicate", "discussion", "comment", "12", "-R", "o/r", "--body", "Clean."],      # unknown leading flag
                      ["discussion", "comment", "12", "-R", "o/r", "--body", ""],    # empty body would open editor
                      ["discussion", "comment", "12", "-R", "o/r", "-b", "Draft", "--body", ""],    # empty final body overrides draft and opens editor
                      ["discussion", "comment", "12", "-R", "o/r"]):      # no body -> interactive editor refused
@@ -230,6 +231,8 @@ class CommandLine(Comments):
         for args in (["discussion", "comment", "12", "-R", "o/r", "--body", "Clean discussion comment."],
                      ["discussion", "comment", "12", "-R", "o/r", "--body", "", "-b", "Clean override."],
                      ["--help", "discussion", "comment", "12", "-R", "o/r"],
+                     ["-F", path, "discussion", "comment", "12", "-R", "o/r", "--help"],
+                     ["--body", "--help", "discussion", "comment", "12", "-R", "o/r", "--help"],
                      ["discussion", "comment", "12", "-R", "o/hidden", "--body", "On zebra-host."],
                      ["discussion", "comment", "DC_PRIVATE", "--edit", "--body", "On zebra-host."],
                      ["discussion", "comment", "DC_PUBLIC", "--delete", "--yes"]):

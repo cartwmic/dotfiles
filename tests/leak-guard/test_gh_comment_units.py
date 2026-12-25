@@ -419,9 +419,11 @@ class PrivateWordHelpers(Units):
         self.assertIsInstance(q_raw_ph["body"], K.PlaceholderValue)
         _, q_encoded_lit, _ = K._sent_parts_multi([], "repos/o/r/issues/5/comments?body=%7Brepo%7D")
         self.assertEqual(q_encoded_lit["body"], "{repo}")
-        self.assertEqual(K._parse_discussion_comment(["--body", "--help", "discussion", "comment", "12"]), (None, None))
-        self.assertEqual(K._parse_discussion_comment(["--help", "discussion", "comment", "12", "--help=false"]), (None, None))
-        self.assertIsNone(K._parse_discussion_comment(["--help", "discussion", "comment", "12"]))
+        self.assertEqual(K._parse_discussion_comment(["--body", "--help", "discussion", "comment", "12"]), ([("body", "--help")], ["12"]))
+        self.assertEqual(K._parse_discussion_comment(["--help", "discussion", "comment", "12", "--help=false"]), ([("help", None), ("help", "false")], ["12"]))
+        self.assertEqual(K._parse_discussion_comment(["-F", "d.md", "discussion", "comment", "12", "--help"]), ([("body-file", "d.md"), ("help", None)], ["12"]))
+        self.assertEqual(K._parse_discussion_comment(["--frobnicate", "discussion", "comment", "12"]), (None, None))
+        self.assertIsNone(K._parse_discussion_comment(["--frobnicate", "pr", "view", "12"]))
         for bad in ({"comments": K.UNKNOWN}, {"comments": [K.UNKNOWN]}, {"comments": [{"body": K.UNKNOWN}]}, {"threads": [{"body": []}]}):
             self.unreadable("unreadable-text", "review", K._review_inline_texts, [bad])
 
