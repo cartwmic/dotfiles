@@ -69,12 +69,14 @@ class ModifyScript(unittest.TestCase):
                 self.assertEqual(profile == "axon-work-computer", "npm:@narumitw/pi-stamp" in s["packages"])
                 self.assertFalse(any("pi-auto-session-name" in (p["source"] if isinstance(p, dict) else p) for p in s["packages"]))
                 self.assertEqual(profile == "personal", any(isinstance(p, dict) and p["source"] == PINNED for p in s["packages"]))
-                # sub-agents default to Haiku 5.5 on personal and to the work builder's model on work (which also keeps its thinking switch)
-                self.assertEqual(s["subagents"], {"defaultModel": "claude-compat/claude-haiku-5-5"} if profile == "personal" else {"defaultModel": "work-glm/test-model", "disableThinking": True})
                 if profile == "axon-work-computer":
+                    self.assertEqual(s["subagents"], {"defaultModel": "work-glm/test-model", "disableThinking": True})
                     self.assertIn("work-glm/test-model", s["enabledModels"])
                     self.assertEqual(s["modelThinkingLevels"], {"anthropic/claude-opus-5-5": "medium"})
                 else:
+                    self.assertNotIn("subagents", s)
+                    custom = {"defaultModel": "local/custom"}
+                    self.assertEqual(self.modify(profile, {"subagents": custom})["subagents"], custom)
                     self.assertEqual(s["modelThinkingLevels"][DEFAULT[profile]], "high")
                     self.assertIn(DEFAULT[profile], s["enabledModels"])
                     self.assertIn("claude-compat/claude-opus-5-5", s["enabledModels"])  # still there to pick

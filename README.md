@@ -354,7 +354,7 @@ into whatever is on disk, and never collides:
 
 | Policy | Keys |
 |---|---|
-| owned, set on every apply | `defaultProvider`, `defaultModel`, `tuiMode`, `defaultTools`, `codemode`, `compaction`, and `subagents` (the default sub-agent model; work also the thinking switch) |
+| owned, set on every apply | `defaultProvider`, `defaultModel`, `tuiMode`, `defaultTools`, `codemode`, `compaction`, and on work only, `subagents` |
 | seeded, set only while absent (a choice made in Pi is kept) | `defaultThinkingLevel`, `theme`, `hideThinkingBlock`, `lastChangelogVersion`, and each `modelThinkingLevels` entry on its own |
 | unioned (ours first, yours kept) | `packages` (an entry of ours replaces yours with the same source, so a pin bump arrives; a list that already holds all of ours is left as it is), `enabledModels` |
 | untouched | everything else, including `deviceId` and any key a newer Pi adds |

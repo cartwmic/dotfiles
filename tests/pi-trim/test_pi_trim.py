@@ -1,9 +1,9 @@
 """Personal Pi standalone and terminal trim (status bars, token counters, automatic session names, stamps, goals, passage review, prompt inspection).
 
-Verifies with real chezmoi renders and both real cleanup scripts in a throwaway HOME:
+Verifies with real chezmoi renders and the real cleanup script in a throwaway HOME:
   1. Personal profile drops the retired terminal extras while keeping required hooks, memory, web search, model connections, and standalone passage-review CLI.
   2. Work profile (axon-work-computer) keeps every retired terminal extra unchanged.
-  3. The one-time personal cleanup script removes only retired extension code files and strips the 4 retired packages from $HOME/.pi/agent/settings.json, ignores PI_CODING_AGENT_DIR pointing elsewhere, preserves user data and locally editable config files, is idempotent, refuses invalid JSON, and writes structured action log records on both success and failure.
+  3. Both generations of personal extras are recoverable after the one-time cleanup.
 
     python3 -m unittest discover -s tests/pi-trim -v
 """
@@ -22,8 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
 import source_tree  # noqa: E402
 from work_data import WORK_DATA  # noqa: E402
 
-SCRIPT = ROOT / "run_once_after_98_retire_personal_pi_extras.sh"
-SCRIPT_STANDALONE = ROOT / "run_once_after_97_retire_personal_pi_standalone_extras.sh"
+SCRIPT = ROOT / "run_once_after_97_retire_personal_pi_standalone_extras.sh"
 RETIRED_PERSONAL_PATHS = (
     ".pi/agent/pi-sub-bar-settings.json",
     ".pi/agent/pi-stamp.json",
@@ -102,7 +101,6 @@ class ProfileGatingTests(unittest.TestCase):
         for path in RETIRED_PERSONAL_PATHS + DELETED_PERSONAL_ONLY_PATHS:
             self.assertNotIn(path, self.personal, path)
         self.assertIn("97_retire_personal_pi_standalone_extras.sh", self.personal)
-        self.assertIn("98_retire_personal_pi_extras.sh", self.personal)
         for path in KEPT_PERSONAL_EXTENSIONS:
             self.assertIn(path, self.personal, path)
         # Standalone passage-review CLI stays intact on personal.
@@ -113,10 +111,8 @@ class ProfileGatingTests(unittest.TestCase):
         for path in RETIRED_PERSONAL_PATHS:
             self.assertIn(path, self.work, path)
         self.assertNotIn("97_retire_personal_pi_standalone_extras.sh", self.work)
-        self.assertNotIn("98_retire_personal_pi_extras.sh", self.work)
 
 
-@unittest.skipUnless(shutil.which("jq"), "jq needed")
 class RetireScriptTests(unittest.TestCase):
     def run_script(self, home: Path, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
         env = {"HOME": str(home), "PATH": os.environ["PATH"], "XDG_STATE_HOME": str(home / ".local/state")}
@@ -191,27 +187,36 @@ class RetireScriptTests(unittest.TestCase):
             after = json.loads(raw)
             self.assertEqual(after["theme"], "omarchy-system")
             self.assertEqual(after["packages"], [
-                "https://github.com/cartwmic/pi-rtk-optimizer",
-                "https://github.com/cartwmic/system-one-tools",
                 "npm:my-custom-pkg",
             ])
 
-            # Structured JSONL action log emitted with action_id and removed_names:
-            log_file = home / ".local/state/agent-harness/retire-personal-pi-extras.jsonl"
+            # Structured JSONL action log emitted with action_id and removed:
+            log_file = home / ".local/state/agent-harness/retire-personal-pi-standalone-extras.jsonl"
             rows = [json.loads(line) for line in log_file.read_text().splitlines()]
             self.assertEqual(len(rows), 1)
-            self.assertTrue(rows[0]["action_id"].startswith("retire-personal-pi-extras-"))
+            self.assertTrue(rows[0]["action_id"])
             self.assertEqual((rows[0]["action"], rows[0]["outcome"], rows[0]["removed_paths"], rows[0]["removed_packages"]),
-                             ("retire-personal-pi-extras", "ok", 4, 5))
-            self.assertIn("extensions/goal/index.ts", rows[0]["removed_names"])
-            self.assertIn("extensions/passage-review/index.ts", rows[0]["removed_names"])
+                             ("retire-personal-pi-standalone-extras", "ok", 4, 7))
+            self.assertIn("extensions/goal/index.ts", rows[0]["removed"])
+            self.assertIn("extensions/passage-review/index.ts", rows[0]["removed"])
+
+            saved = log_file.parent / rows[0]["action"] / rows[0]["action_id"]
+            self.assertEqual(json.loads((saved / ".pi/agent/settings.json").read_text()), original)
+            self.assertEqual((saved / ".pi/agent/extensions/goal/helpers.ts").read_text(), "// helpers\n")
 
             # Second run is a clean idempotent no-op:
             r2 = self.run_script(home)
             self.assertEqual(r2.returncode, 0, r2.stderr)
             self.assertEqual(settings.read_text(), raw)
             rows2 = [json.loads(line) for line in log_file.read_text().splitlines()]
-            self.assertEqual((rows2[-1]["removed_paths"], rows2[-1]["removed_packages"], rows2[-1]["removed_names"]), (0, 0, ""))
+            self.assertEqual((rows2[-1]["removed_paths"], rows2[-1]["removed_packages"], rows2[-1]["removed"]), (0, 0, []))
+
+            # Restore a pinned selection and an edit, then retire again without collisions.
+            subprocess.run(["cp", "-R", str(saved) + "/.", str(home)], check=True)
+            self.assertEqual(json.loads(settings.read_text()), original)
+            self.assertEqual((agent / "extensions/goal/helpers.ts").read_text(), "// helpers\n")
+            self.assertEqual(self.run_script(home).returncode, 0)
+            self.assertFalse((agent / "extensions/goal/index.ts").exists())
 
     def test_refuses_corrupt_settings_json_without_overwriting_and_logs_error(self):
         with tempfile.TemporaryDirectory() as td:
@@ -222,10 +227,10 @@ class RetireScriptTests(unittest.TestCase):
             r = self.run_script(home)
             self.assertNotEqual(r.returncode, 0)
             self.assertEqual(settings.read_text(), "{not valid json")
-            log_file = home / ".local/state/agent-harness/retire-personal-pi-extras.jsonl"
+            log_file = home / ".local/state/agent-harness/retire-personal-pi-standalone-extras.jsonl"
             rows = [json.loads(line) for line in log_file.read_text().splitlines()]
             self.assertEqual(rows[-1]["outcome"], "error")
-            self.assertIn("not a valid JSON object", rows[-1]["reason"])
+            self.assertIn("settings.json", rows[-1]["reason"])
 
     def test_skips_symlinked_extension_dir_and_preserves_settings_without_trailing_newline(self):
         with tempfile.TemporaryDirectory() as td:
@@ -273,13 +278,6 @@ class RetireScriptTests(unittest.TestCase):
             self.assertFalse((home / ".pi/agent/settings.json").exists())
 
 
-class RetireStandaloneScriptTests(unittest.TestCase):
-    def run_script(self, home: Path, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
-        env = {"HOME": str(home), "PATH": os.environ["PATH"], "XDG_STATE_HOME": str(home / ".local/state")}
-        if extra_env:
-            env.update(extra_env)
-        return subprocess.run(["sh", str(SCRIPT_STANDALONE)], capture_output=True, text=True, env=env, timeout=30)
-
     def test_removes_standalone_code_and_9_packages_while_preserving_user_configs_and_separate_agent_dir(self):
         with tempfile.TemporaryDirectory() as td:
             home = Path(td) / "home"
@@ -324,7 +322,7 @@ class RetireStandaloneScriptTests(unittest.TestCase):
 
             for rel in managed:
                 self.assertFalse((agent / "extensions" / rel).exists(), rel)
-            self.assertEqual((agent / "extensions/openrouter-gate/index.ts").read_text(), "// local edit")
+            self.assertFalse((agent / "extensions/openrouter-gate/index.ts").exists())
             # Preserved configs & data:
             self.assertEqual((agent / "extensions/openrouter-gate/config.json").read_text(), '{"enabled":true}\n')
             self.assertEqual((agent / "extensions/subagent/config.json").read_text(), '{"maxSubagentDepth":2}\n')
@@ -341,7 +339,9 @@ class RetireStandaloneScriptTests(unittest.TestCase):
 
             log_file = home / ".local/state/agent-harness/retire-personal-pi-standalone-extras.jsonl"
             rows = [json.loads(line) for line in log_file.read_text().splitlines()]
-            self.assertEqual((rows[0]["outcome"], rows[0]["removed_paths"], rows[0]["removed_packages"]), ("ok", len(managed), 9))
+            self.assertEqual((rows[0]["outcome"], rows[0]["removed_paths"], rows[0]["removed_packages"]), ("ok", len(managed) + 1, 9))
+            saved = log_file.parent / rows[0]["action"] / rows[0]["action_id"] / ".pi/agent"
+            self.assertEqual((saved / "extensions/openrouter-gate/index.ts").read_text(), "// local edit")
 
             # Idempotent second run:
             r2 = self.run_script(home)
@@ -378,22 +378,64 @@ class RetireStandaloneScriptTests(unittest.TestCase):
             (git / "pi-token-usage").symlink_to(git / "pi-claude-request-compat")
             manifest = agent / "npm/package.json"
             manifest.write_text(json.dumps({"name": "pi-extensions", "private": True,
-                "dependencies": {"@narumitw/pi-stamp": "1", "keep": "2"}}))
+                "dependencies": {"@narumitw/pi-stamp": "file:custom", "@juicesharp/rpiv-ask-user-question": "file:mine", "keep": "2"}}))
             (git / "pi-sub/local.txt").write_text("mine")
             result = self.run_script(home)
             self.assertEqual(result.returncode, 0, result.stderr)
             state = home / ".local/state/agent-harness"
             log = json.loads((state / "retire-personal-pi-standalone-extras.jsonl").read_text())
-            self.assertEqual(json.loads(manifest.read_text())["dependencies"], {"keep": "2"})
+            self.assertEqual(json.loads(manifest.read_text())["dependencies"], {"@juicesharp/rpiv-ask-user-question": "file:mine", "keep": "2"})
+            saved = state / log["action"] / log["action_id"] / ".pi/agent/npm/package.json"
+            self.assertEqual(json.loads(saved.read_text())["dependencies"]["@narumitw/pi-stamp"], "file:custom")
             self.assertEqual(log["npm_dependencies"], ["@narumitw/pi-stamp"])
             self.assertEqual(set(log["moved"]), {"git/github.com/cartwmic/pi-sub", "git/github.com/cartwmic/pi-cursor",
                 "npm/node_modules/@narumitw/pi-stamp", "npm/node_modules/@injaneity/pi-computer-use"})
             for rel in log["moved"]:
                 self.assertFalse((agent / rel).exists())
-            self.assertEqual((state / log["action"] / "git/github.com/cartwmic/pi-sub/local.txt").read_text(), "mine")
+            self.assertEqual((state / log["action"] / log["action_id"] / ".pi/agent/git/github.com/cartwmic/pi-sub/local.txt").read_text(), "mine")
             self.assertTrue((git / "pi-token-usage").is_symlink())
             self.assertTrue((git / "pi-claude-request-compat").is_dir())
             self.assertTrue((npm / "@juicesharp/rpiv-ask-user-question").is_dir())
+
+    def test_only_unused_dependencies_and_identified_helpers_are_archived(self):
+        import plistlib
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            agent = home / ".pi/agent"
+            npm = agent / "npm"
+            modules = npm / "node_modules"
+            computer = "@injaneity/pi-computer-use"
+            stamp = "@narumitw/pi-stamp"
+            kit = "@narumitw/pi-tui-kit"
+            graph = {computer: [], stamp: [kit], kit: ["diff", "highlight.js", "grok-mermaid"],
+                     "diff": [], "highlight.js": [], "grok-mermaid": [], "keep": ["diff"]}
+            packages = {}
+            for name, children in graph.items():
+                (modules / name).mkdir(parents=True)
+                meta = {"name": name, "dependencies": dict.fromkeys(children, "1")}
+                (modules / name / "package.json").write_text(json.dumps(meta))
+                packages["node_modules/" + name] = meta
+            packages[""] = {"dependencies": dict.fromkeys([computer, stamp, "keep"], "1")}
+            (npm / "package.json").write_text(json.dumps(dict(packages[""], name="pi-extensions", private=True)))
+            lock = npm / "package-lock.json"
+            lock.write_text(json.dumps({"lockfileVersion": 3, "packages": packages}))
+            bridge = agent / "helpers/pi-computer-use/linux-bridge"
+            prebuilt = modules / computer / "prebuilt/linux/x64/linux-bridge"
+            for path in (bridge, prebuilt):
+                path.parent.mkdir(parents=True)
+                path.write_bytes(b"helper")
+            app = home / "Applications/pi-computer-use.app/Contents"
+            (app / "MacOS").mkdir(parents=True)
+            (app / "MacOS/bridge").write_bytes(b"app")
+            (app / "Info.plist").write_bytes(plistlib.dumps({
+                "CFBundleIdentifier": "com.injaneity.pi-computer-use", "CFBundleExecutable": "bridge"}))
+            result = self.run_script(home)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(bridge.exists())
+            self.assertFalse(app.exists())
+            self.assertEqual(set(json.loads(lock.read_text())["packages"]), {"", "node_modules/keep", "node_modules/diff"})
+            for name in graph:
+                self.assertEqual((modules / name).exists(), name in ("keep", "diff"), name)
 
     def test_stops_at_first_bad_download_and_logs_prior_changes(self):
         with tempfile.TemporaryDirectory() as td:
