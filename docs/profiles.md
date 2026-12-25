@@ -133,6 +133,20 @@ Pi on Linux: `install-pi` links `~/.local/bin/pi` to `~/.pi/agent/bin/pi` (Linux
 
 Both profiles, by decision (no row, because no profile is left out): the shartifacts page server's MCP entry, the `shx-note-image` and `shx-waiting` commands and the `using-shartifacts` skill (the MCP entry sends `X-Origin: personal|work` from the profile). Michael, 2026-11-13, on the question whether the work profile should get them (rule 272f08d0): "work profile should get sharitfacts as well". `.local/bin/suite-receipt` (AGENT-38) lands on both desktop profiles like `kgate` and `run-and-wake`: it only wraps `kgate` and writes only under `~/.local/state/agent-ops` (`docs/suite-receipt.md`). The `shartifacts-link` Bash rule in `bash_rules.py` is work-profile only: on the work profile a pull request or issue title, body or comment may not carry a link to `shartifacts.internal.cartwmic.com`, because its readers cannot open the host, while the shartifacts MCP server itself stays on both profiles.
 
+## Retiring add-ons on an existing personal Pi desktop
+
+The profile preserves locally installed packages. Close Pi before changing an existing installation. Record the loaded extension paths and time three starts with `python3 tests/pi-trim/terminal.py "$(command -v pi)"`. Repeat with the same launcher after removal. Stop on the first error and record each operation.
+
+1. Create a private, dated directory under `~/.local/state/pi-recovery/`. Set `RECOVERY` to its absolute path. Mirror the affected paths relative to your home under `$RECOVERY/home`. Include Pi's `settings.json`, `APPEND_SYSTEM.md`, extensions, affected downloads and installed helper. Save the package list separately. Compare the saved files and links to the originals before proceeding.
+2. Move the retired package checkouts into a separate folder under `$RECOVERY` to preserve local edits. Run `pi remove` once for each retired source still listed, using the exact source from settings. Compare settings after each removal. Only that entry may disappear. Move verified retired extension code and helper files aside. Leave personal configuration, unknown files and chats alone.
+3. Check that the retired extensions are absent and retained extensions load without errors. Reopen an old chat, check approval instructions, and verify memory, search, the default connection and safety checks in a live session.
+
+To undo the removal and restore the previous Pi instructions, close Pi and save any later edits first. From the same shell run:
+
+```sh
+rsync -rlc "${RECOVERY:?select the verified recovery directory}/home/" "$HOME/"
+```
+
 ## One Claude set-up
 
 Builder and scout are model settings, not roles (`helper_settings` in `seats/seats.json`): each has a row in the model table and no role file.

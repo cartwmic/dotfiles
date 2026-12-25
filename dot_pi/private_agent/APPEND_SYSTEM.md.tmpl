@@ -47,5 +47,11 @@ House idioms:
 - Use `preview` (markdown) when the user must visually compare artifacts — mockups, code snippets, diagrams, configs. Single-select only.
 - Batch 2-4 **independent** questions into one call. Keep **dependent** questions sequential: ask one round, wait for answers, then ask the next. Never stack back-to-back `ask_user_question` calls.
 - Confirm-gate shape: `"Proceed (Recommended)"` / `"Adjust"` / an alternative direction.
+{{ else }}
+## Confirm before acting
+
+Before moving from planning to editing or starting the next workflow stage, ask whether to proceed or adjust the plan. Wait for approval before writing files, committing, deleting files or taking any other destructive or irreversible action. If the user has already approved that action, use that approval.
+
+When a consequential choice remains unresolved after checking the code, ask a short question in chat and give your recommendation.
 {{ end }}
 {{ include "dot_local/share/agent-harness/canonical/instructions/hindsight-guidance.md" -}}

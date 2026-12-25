@@ -237,6 +237,17 @@ test("rendered personal Pi starts in RPC mode, loads kept extensions without ret
 	const savedEnv = Object.fromEntries(envKeys.map((k) => [k, process.env[k]]));
 
 	try {
+		const session = path.join(agentDir, "sessions", "old.jsonl");
+		mkdirSync(path.dirname(session), { recursive: true });
+		const timestamp = new Date().toISOString();
+		writeFileSync(session, [
+			{ type: "session", version: 3, id: "old", timestamp, cwd: home },
+			{ type: "model_change", id: "a1", parentId: null, timestamp, provider: "cursor", modelId: "old-model" },
+			{ type: "message", id: "a2", parentId: "a1", timestamp,
+				message: { role: "user", content: [{ type: "text", text: "saved with Cursor" }], timestamp: Date.now() } },
+		].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+
+		const originalChat = readFileSync(session);
 		// Apply the real personal profile (files + hooks + Pi extensions) offline via source_tree.py.
 		execFileSync(
 			"python3",
@@ -258,21 +269,12 @@ test("rendered personal Pi starts in RPC mode, loads kept extensions without ret
 			{ env: childEnv, encoding: "utf8", timeout: 120_000 },
 		);
 
+		assert.deepEqual(readFileSync(session), originalChat, "applying the profile must preserve saved chat bytes");
 		// Keep isolated env across all in-process DefaultResourceLoader and handler calls so nothing leaks to the caller's HOME or guard logs.
 		for (const k of envKeys) {
 			if (childEnv[k] === undefined) delete process.env[k];
 			else process.env[k] = childEnv[k];
 		}
-
-		const session = path.join(agentDir, "sessions", "old.jsonl");
-		mkdirSync(path.dirname(session), { recursive: true });
-		const timestamp = new Date().toISOString();
-		writeFileSync(session, [
-			{ type: "session", version: 3, id: "old", timestamp, cwd: home },
-			{ type: "model_change", id: "a1", parentId: null, timestamp, provider: "cursor", modelId: "old-model" },
-			{ type: "message", id: "a2", parentId: "a1", timestamp,
-				message: { role: "user", content: [{ type: "text", text: "saved with Cursor" }], timestamp: Date.now() } },
-		].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
 
 		const terminal = () => execFileSync("python3", [path.join(ROOT, "tests/pi-trim/terminal.py"), process.execPath, cliPath],
 			{ cwd: home, env: childEnv, encoding: "utf8", timeout: 35_000 }).trim();
@@ -290,6 +292,9 @@ test("rendered personal Pi starts in RPC mode, loads kept extensions without ret
 		const appendSystem = readFileSync(path.join(agentDir, "APPEND_SYSTEM.md"), "utf8");
 		assert.ok(!appendSystem.includes("pi-subagents"), "APPEND_SYSTEM.md on personal should omit pi-subagents");
 		assert.ok(!appendSystem.includes("rpiv-ask-user-question"), "APPEND_SYSTEM.md on personal should omit rpiv-ask-user-question");
+		assert.match(appendSystem, /Before moving from planning to editing.*ask.*proceed or adjust/i);
+		assert.match(appendSystem, /writing files, committing, deleting files.*irreversible/i);
+		assert.doesNotMatch(appendSystem, /ask_user_question/);
 		const guide = readFileSync(path.join(agentDir, "extensions/README.md"), "utf8");
 		assert.doesNotMatch(guide, /\/(so off|auto-name|fast)\b|openrouter-gate|inspect-prompt\//);
 		assert.ok(appendSystem.includes("## Bash tool usage"), "APPEND_SYSTEM.md on personal should keep bash guidance");
