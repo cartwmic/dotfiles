@@ -239,7 +239,7 @@ async function settle() {
 }
 const USAGE = `change intent [file]                  write a request (intent.json when no file is named) or check it
 change intent <file> --ask            check a request and open the owner's card
-change brief <file>                   print what a builder needs
+change brief <file>                   print what building it needs
 change verify-intent <file>           check that an approved request is unchanged
 change closeout <file>                account for every line of a request
 change review <pr>                    start the review of a pull request
@@ -303,8 +303,8 @@ function main() {
     const examples = record.examples ? ["What the owner will be able to do. Write a test for each sentence:", ...record.examples, "Owner lines"] : [];
     console.log([...examples, ...record.lines, "Exclusions", ...record.exclusions, record.design,
       "Run git diff --check and run-and-wake -- kgate -- scripts/test-changed.",
-      "Builder: check your diff against each approved line above and fix what does not hold. If you build for a lead, the lead does the same.",
-      "Only then run change review <pr>. Read every finding with change settle <pr>, and mark each one that says NOT MARKED with change settle <pr> <finding-id> fixed|declined|follow-up. A small one needs no mark. Run change review <pr> again after a fix.",
+      "Check your diff against each approved line above and fix what does not hold. The lead checks the whole change, also what a builder checked.",
+      "Then run the change once on a real case. If nothing real can run before the merge, say in the PR body why and what is checked after. Only then run change review <pr>. Read every finding with change settle <pr>, and mark each one that says NOT MARKED with change settle <pr> <finding-id> fixed|declined|follow-up. A small one needs no mark. Show a reported fault failing before you repair it, and run change review <pr> again after a fix.",
       "Then send the PR to the landing thread your brief names. If it names none, run land: it merges every change whose review is complete, whose owner comments are answered and whose tests pass, on its own commit and on the exact combined one. A change that should wait stays a GitHub draft.",
       "Include these lines in the PR body and replace the builder placeholder with your model ID. pr-open adds '" + record.plane + "' from the request. Add a line 'Remaining: <what is left>' if this PR leaves a part of the request open, and a line 'Covers: 1, 5, 7' if this PR covers only those approved lines.",
       "Add one more line to the PR body: 'New for you: <one plain sentence of at most " + LONGEST + " characters that says what the owner gets from this change, as a fact; no ids, paths or code>', or 'New for you: nothing new'. Write what the change gives, not 'you can now', because merged is not installed.",

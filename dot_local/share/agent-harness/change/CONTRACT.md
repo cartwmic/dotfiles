@@ -138,8 +138,8 @@ it has no closeout. An approved request that was replaced later needs a closeout
 
 ## Review
 
-First whoever built the change checks the diff against each approved line and
-fixes what does not hold. If a helper built it, the lead then does the same.
+First the lead checks the diff against each approved line and fixes what does
+not hold. A builder checks its own part before that, and the lead then checks it too.
 Nothing records or blocks on these checks.
 
 After that, after the tests pass and after one run on a real case (or, when
