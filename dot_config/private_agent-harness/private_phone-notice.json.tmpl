@@ -1,0 +1,8 @@
+{{- with index . "phoneNotice" -}}
+{{- if not (kindIs "map" .) }}{{ fail "phoneNotice must be a map with ntfyUrl, topic, and mainThreadId" }}{{ end -}}
+{{- $url := printf "%v" (index . "ntfyUrl" | default "") -}}
+{{- $topic := printf "%v" (index . "topic" | default "t3-questions") -}}
+{{- $thread := printf "%v" (index . "mainThreadId" | default "") -}}
+{{- if or (eq $url "") (eq $thread "") }}{{ fail "phoneNotice requires non-empty ntfyUrl and mainThreadId" }}{{ end -}}
+{{ dict "ntfyUrl" $url "topic" $topic "mainThreadId" $thread | toPrettyJson }}
+{{ end -}}

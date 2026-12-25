@@ -356,6 +356,7 @@ class NewMergeToolTest(unittest.TestCase):
     def test_the_check_for_reviews_that_go_in_circles_is_known_and_changes_no_number(self):
         rows = [*new_round(3, "v1", 7, 1), *new_round(2.5, "v2", 7, 2), *new_land(2, "l1", 7)]
         circles = [review(at(2.4), outcome, "v2", 7, stage="circles", **({} if outcome in pw.STEP else {"round": 2, "reason": SECRET})) for outcome in ("ok", "refused", "progress", "churn", "uncertain")]
+        circles += [review(at(2.4), outcome, "v2", 7, stage="agent-cases") for outcome in ("ok", "refused", "started", "nothing")]
         p, html = section({"land": [*self.OLD, *rows, *circles]})
         self.assertEqual((p["bad"], html), ([], section({"land": [*self.OLD, *rows]})[1]))
 

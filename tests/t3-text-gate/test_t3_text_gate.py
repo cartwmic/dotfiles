@@ -518,6 +518,11 @@ if ".private" in args:
     print("false")
 elif args[:2] == ["repo", "view"]:
     print("main")
+elif len(args) >= 4 and args[1] == "view" and args[-2:] == ["--json", "url"]:
+    kind = "issues" if args[0] == "issue" else "pull"
+    print(json.dumps({"url": "https://github.com/acme/public/%s/%s" % (kind, args[2])}))
+elif args[:3] == ["issue", "view", "1"] and args[-2:] == ["--json", "state,url"]:
+    print(json.dumps({"state": "OPEN", "url": "https://github.com/acme/public/issues/1"}))
 elif args[-2:] == ["--jq", '.state + " " + (.merged | tostring) + " " + .head.sha']:
     print("open false abc")
 else:
@@ -529,12 +534,14 @@ else:
 
 
 class Retry(Gate):
-    """The command a refusal gives for a false hit is taken from the refusal, filled in, and run through the real shell hook, the real pr-open or issue-open, the real checker
+    """The command a refusal gives for a false hit is taken from the refusal, filled in, and run through the real shell hook, the real gh wrapper, the real pr-open or issue-open, the real checker
     and, for a pull request, the real Plane gate of pr-body-check. The tracker is a stand-in that has one item, ABC-7."""
 
     WORD = "AsiaPacificTimeZones".upper()  # not a key; it is as long as an AWS key id and all capitals
+    HEAD = "> [!NOTE]\n> 🤖 Agent-assisted reply for @octo\n\n"
     TITLE, TEXT, OTHER = "Rename " + WORD, "Why " + WORD + " is renamed.", "The description as it is now."
     PLANE = "\n\nPlane: ABC-7\n"
+    PR_LINK = "Refs #1\n\n"
     LOG = "kgate: step 2 is slow."  # a pattern looks for this at the start of a line
     PLACE = "b.py line 9\n"
 
@@ -554,6 +561,14 @@ class Retry(Gate):
                            ("pr-body-check", '#!/bin/sh\npython3 "%s" gate "$@"\n' % (HOOKS / "pr_plane_key.py"))):  # the step of the real one that reads a body
             (self.home / "bin" / name).write_text(text)
             (self.home / "bin" / name).chmod(0o755)
+        wbase = self.home / ".local/share/gh-wrapper"
+        (wbase / "bin").mkdir(parents=True, exist_ok=True)
+        shutil.copy(ROOT / "scripts/gh-wrapper", wbase / "bin/gh")
+        (wbase / "bin/gh").chmod(0o755)
+        shutil.copytree(ROOT / "scripts/gh-wrapper-lib", wbase / "lib", dirs_exist_ok=True)
+        (wbase / "lib/gh_policy.py").write_text((wbase / "lib/gh_policy.py").read_text().replace('"issue create": "issue-form", "issue new": "issue-form", ', ""))
+        (self.home / ".config/gh-wrapper").mkdir(parents=True, exist_ok=True)
+        (self.home / ".config/gh-wrapper/policy").write_text("on\n")
         shutil.copy(bin_render.script("pr-open", "personal"), self.home / "bin/pr-open")
         shutil.copy(bin_render.script("issue-open", "personal"), self.home / "bin/issue-open")
         shutil.copy(self.checker, self.home / "bin/public-text-check")
@@ -564,7 +579,7 @@ class Retry(Gate):
         (self.home / "coordinator/src/claims").mkdir(parents=True)
         (self.home / "coordinator/src/claims/cli.ts").write_text("")
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(("T3_TEXT_", "PUBLIC_TEXT_", "XDG_", "AGENT_HARNESS_", "GH_", "LAND_"))}
-        self.env.update(HOME=str(self.home), PATH="%s:%s" % (self.home / "bin", os.environ["PATH"]),
+        self.env.update(HOME=str(self.home), CLAUDECODE="1", PATH="%s:%s:%s" % (wbase / "bin", self.home / "bin", os.environ["PATH"]),
                         AGENT_HARNESS_COORDINATOR_REPO=str(self.home / "coordinator"), PR_BODY_CHECK_PLANE_ITEM=str(self.home / "bin/plane-item"))
 
     def shell_refusal(self, command):
@@ -604,9 +619,10 @@ class Retry(Gate):
         return post
 
     def test_a_pull_request_and_an_issue(self):
-        post = self.retry("pull_request_create", {"title": self.TITLE, "body": self.TEXT, "draft": True, "base": "main"}, self.TEXT + self.PLANE, self.TITLE, " --base main --draft")
+        body = self.PR_LINK + self.TEXT + self.PLANE
+        post = self.retry("pull_request_create", {"title": self.TITLE, "body": self.TEXT, "draft": True, "base": "main"}, body, self.TITLE, " --base main --draft")
         self.assertIn("with --base and --draft added if the call had them", self.refusal)
-        self.assertEqual(post, ["pr", "create", "--repo", "acme/public", "--base", "main", "--head", "topic", "--title", self.TITLE, "--body-file", self.TEXT + self.PLANE, "--draft"])
+        self.assertEqual(post, ["pr", "create", "--repo", "acme/public", "--base", "main", "--head", "topic", "--title", self.TITLE, "--body-file", body, "--draft"])
         for args in ({"title": self.TITLE}, {"title": self.TITLE, "body": self.TEXT}):
             post = self.retry("create_issue", {**args, "labels": ["bug"]}, args.get("body", self.OTHER), self.TITLE, " --label bug")
             self.assertEqual(post, ["issue", "create", "--repo", "acme/public", "--title", self.TITLE, "--body-file", args.get("body", self.OTHER), "--label", "bug"])
@@ -621,13 +637,13 @@ class Retry(Gate):
         more = "The command can ask for more in the text, such as a `Plane:` line for a pull request or the agent-written header for a comment: add it and run it again."
         for tool, args, flags in (("pull_request_create", {}, " --base main"), ("pull_request_update", {"number": 5}, "")):
             with self.subTest(tool=tool):
-                command = self.command_for(tool, {**args, "title": self.TITLE, "body": self.TEXT}, self.TEXT, self.TITLE, flags)
+                command = self.command_for(tool, {**args, "title": self.TITLE, "body": self.TEXT}, self.PR_LINK + self.TEXT, self.TITLE, flags)
                 self.assertIn(more, self.refusal)
                 done = self.run_command(command)
                 self.assertNotEqual(done.returncode, 0)
                 self.assertIn("the PR body has no `Plane: PROJ-N` line", done.stderr)
                 self.assertEqual(self.lines("posts"), [])
-                (self.home / "text").write_text(self.TEXT + self.PLANE)
+                (self.home / "text").write_text(self.PR_LINK + self.TEXT + self.PLANE)
                 done = self.run_command(command)
                 self.assertEqual((done.returncode, len(self.lines("posts"))), (0, 1), done.stderr)
         self.assertIn(more, self.call("claude", "create_issue", {"title": self.TITLE})[0])
@@ -636,13 +652,13 @@ class Retry(Gate):
         fine = {"path": "a.py", "line": 7, "body": CLEAN}
         blocked = {"path": "b.py", "line": 9, "body": self.TEXT}
         for tool, args, text, rest in (
-                ("pull_request_respond", {"body": self.TEXT}, self.TEXT, None),
-                ("pull_request_respond", {"reviewThreadId": "t", "resolved": True, "body": self.TEXT}, self.PLACE + self.TEXT, {"reviewThreadId": "t", "resolved": True}),
-                ("pull_request_review", {"verdict": "approve", "expectedHeadSha": "abc", "body": self.TEXT}, self.TEXT, {"verdict": "approve", "expectedHeadSha": "abc"}),
-                ("pull_request_review", {"verdict": "request-changes", "body": self.TEXT}, self.TEXT, {"verdict": "request-changes", "body": "See my comment."}),
-                ("pull_request_review", {"verdict": "comment", "body": CLEAN, "comments": [fine, blocked]}, self.PLACE + self.TEXT, {"verdict": "comment", "body": CLEAN, "comments": [fine]}),
-                ("pull_request_review", {"verdict": "approve", "comments": [{**blocked, "body": self.LOG}]}, self.PLACE + self.LOG, {"verdict": "approve"}),
-                ("comment_on_issue", {"key": "#5", "body": self.TEXT}, self.TEXT, None)):
+                ("pull_request_respond", {"body": self.TEXT}, self.HEAD + self.TEXT, None),
+                ("pull_request_respond", {"reviewThreadId": "t", "resolved": True, "body": self.TEXT}, self.HEAD + self.PLACE + self.TEXT, {"reviewThreadId": "t", "resolved": True}),
+                ("pull_request_review", {"verdict": "approve", "expectedHeadSha": "abc", "body": self.TEXT}, self.HEAD + self.TEXT, {"verdict": "approve", "expectedHeadSha": "abc"}),
+                ("pull_request_review", {"verdict": "request-changes", "body": self.TEXT}, self.HEAD + self.TEXT, {"verdict": "request-changes", "body": self.HEAD + "See my comment."}),
+                ("pull_request_review", {"verdict": "comment", "body": self.HEAD + CLEAN, "comments": [fine, blocked]}, self.HEAD + self.PLACE + self.TEXT, {"verdict": "comment", "body": self.HEAD + CLEAN, "comments": [fine]}),
+                ("pull_request_review", {"verdict": "approve", "comments": [{**blocked, "body": self.LOG}]}, self.HEAD + self.PLACE + self.LOG, {"verdict": "approve"}),
+                ("comment_on_issue", {"key": "#5", "body": self.TEXT}, self.HEAD + self.TEXT, None)):
             with self.subTest(tool=tool, args=args):
                 kind = "issue" if tool == "comment_on_issue" else "pr"
                 self.assertEqual(self.retry(tool, args, text), [kind, "comment", "5", "--repo", "acme/public", "--body-file", text])
@@ -652,9 +668,13 @@ class Retry(Gate):
                     self.assertRegex(self.refusal, "again without the (blocked )?text")
                     self.assertIsNone(self.call("claude", tool, rest)[0])
 
-    def test_a_skip_in_front_of_gh_itself_is_refused_by_the_shell_hook(self):
+    def test_a_comment_without_a_skip_is_refused_by_the_gh_wrapper_and_with_a_skip_passes_and_logs(self):
+        (self.home / "text").write_text(self.HEAD + self.TEXT)
         for command in ("gh pr comment 5", "gh issue comment 5", "gh pr review 5 --comment"):
-            self.assertRegex(self.shell_refusal('PUBLIC_TEXT_SKIP="reason" %s --repo acme/public --body-file F' % command), "nothing has checked (this text|it) for private details")
+            full = "%s --repo acme/public --body-file %s" % (command, self.home / "text")
+            self.assertIsNone(self.shell_refusal(full))
+            self.assertEqual(self.run_command(full).returncode, 1)
+            self.assertEqual(self.run_command('PUBLIC_TEXT_SKIP="reason" ' + full).returncode, 0)
 
     def test_where_no_way_is_logged_the_refusal_says_so_and_what_to_do(self):
         no_way = ' has no logged way past: say it in other words, or ask a person to start the harness with T3_TEXT_LEAK_OFF="reason".'
@@ -914,7 +934,7 @@ class Functions(unittest.TestCase):
                 self.assertEqual(self.leak.repo_of(self.a_call("create_issue", cwd=str(work))), unknown)
 
     def test_way_past(self):
-        comment = "public-text-check --repo %s --file comment=F && gh {} comment N --repo %s --body-file F"
+        comment = "gh {} comment N --repo %s --body-file F"
         no_way = 'has no logged way past: say it in other words, or ask a person to start the harness with T3_TEXT_LEAK_OFF="reason".'
         above = "put its file and line on a line of their own above the text, which stays as it was"
         table = [  # the tool, its command, words the agent needs with it
