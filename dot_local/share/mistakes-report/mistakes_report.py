@@ -615,6 +615,8 @@ def main(argv=None):
           % (rec["classified"], rec["calls"], rec["input_tokens"], rec["output_tokens"], rec["cost_usd"]))
     if r.get("url"):
         print("%s page %s version %s -> %s" % ("created" if r["created"] else "updated", r["page_id"], r["version_before"], r["version_after"]))
+        for line in rec.get("failures", {}).get("todo", []):
+            print("todo: " + line)                # stewards.ts tells the Coordinator
         print(r["url"])
     else:
         print("page written to " + r["page_html"])

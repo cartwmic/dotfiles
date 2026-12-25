@@ -550,7 +550,7 @@ const STEWARDS: StewardSpec[] = [
       "The brief also has the counts, and the mistakes that repeat, of the other computers over the same time. Look for patterns there and across the computers too: many failed runs, jobs or landings on one of them are a pattern. Name the computer with every number that is not from this one. " +
       "This workflow adds to your reply which computers were read and what is missing there: do not write that yourself. Name each pattern with evidence and a suggested fix; with none, the status is `healthy`.",
     mondayTask:
-      "It is Monday: also do the weekly retro over the last 7 days, and say which patterns repeat across days, not only today's. The latest weekly mistakes report URL is in the `steward-retro-mistakes-report` row of ~/.local/state/agent-ops/workflows.jsonl (its detail): read that page too. When it says `Next to repair`, name that failure first in your reply, as the one the Coordinator now gives to a new agent.",
+      "It is Monday: also do the weekly retro over the last 7 days, and say which patterns repeat across days, not only today's. The latest weekly mistakes report URL is in the `steward-retro-mistakes-report` row of ~/.local/state/agent-ops/workflows.jsonl (its detail): read that page too.",
   },
   {
     name: "steward-retro-mistakes-report",
@@ -560,7 +560,7 @@ const STEWARDS: StewardSpec[] = [
     project: SCRATCH_PROJECT,
     reads: "week",
     tryOut: true,
-    // Runs the weekly report and logs the page URL. It never wakes a model, as the legacy mistakes-weekly check never woke the lead; the task is only used if a later change makes the check wake.
+    // Runs the weekly report, logs the page URL and tells the Coordinator what the page says about the failures that repeat (its `todo:` lines). It never wakes a model, as the legacy mistakes-weekly check never woke the lead; the task is only used if a later change makes the check wake.
     precheck: { kind: "mistakes-report", timeoutMs: 15 * 60_000 },
     task: `Read the weekly mistakes report named below and report the patterns that repeat. ${SCOUT_RULE} The status is \`healthy\` if there is nothing new.`,
   },
@@ -659,7 +659,8 @@ async function runPrecheck(spec: StewardSpec, computers: string, readings: Readi
     const page = path.join(own, "page.html");
     if (tryOut) return url === `page written to ${page}` ? { status: "quiet", text: "", detail: page, runId } : fail("mistakes-report did not say that it only wrote the page");
     if (!/^https?:\/\/\S+$/.test(url)) return fail("mistakes-report printed no page URL (its last line was not one)");
-    return { status: "quiet", text: "", detail: url, runId };
+    const todo = r.stdout.split("\n").filter((line) => line.startsWith("todo: ")).map((line) => line.slice(6));
+    return { status: "quiet", text: todo.length ? `Failures that repeat: ${todo.join(" ")}\nIt needs you to do that as your playbook says, without asking the owner.` : "", detail: url, runId };
   }
   if (pre.kind === "skill-script") {
     const script = path.join(stewardSkillsDir(), pre.skill, "scripts", pre.script);
@@ -830,6 +831,7 @@ for (const spec of STEWARDS) {
         );
         if (pre.status === "failed") return yield* end({ outcome: "precheck-failed", summary: pre.detail });
         // A quiet check with something about the computers to tell: its own row (above) has its detail, and the finding says it too.
+        if (pre.status === "quiet" && spec.precheck.kind === "mistakes-report" && pre.text) return yield* tellFinding([pre.text, ownReport?.finding, pre.detail].filter(Boolean).join("\n"));
         if (pre.status === "quiet" && ownReport?.finding) return yield* tellFinding(`${ownFinding(ownReport)}\n${pre.detail}`);
         if (pre.status === "quiet") return { outcome: "precheck-quiet", summary: pre.detail };
         checkText = pre.status === "wake" ? pre.text : "";
