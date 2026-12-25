@@ -20,7 +20,7 @@ A merge finishes nothing: `land` comments on the item and leaves it In Progress.
 request of the item has no final report (`change closeout`). An approved request that was replaced later is closed by a closeout that says so. A counted failure (a comment `Counted by:`) is also
 refused until the newest Monday page has seen it fall since its case (mistakes-report/README.md). The owner alone can finish one without that: `--signed-off` takes their words and the id of their message, which become a line of the comment. Cancelled needs none of this.
 
-`show` prints one JSON object, `{"key", "state", "group", "parent", "children", "comments": [{"id", "created_at", "text"}]}`, the parent (or null) and each child as `{"key", "title", "state", "group"}`, comments oldest first and read page by page (`--no-comments` skips them;
+`show` prints one JSON object, `{"key", "title", "text", "state", "group", "parent", "children", "comments": [{"id", "created_at", "text"}]}`, the item's own text with its "Finished when", the parent (or null) and each child as `{"key", "title", "state", "group"}`, comments oldest first and read page by page (`--no-comments` skips them;
 `text` is Plane's comment HTML with tags removed). Exit 0 read it, 3 the project or the item is not there, 1 Plane could not be read. `comment` adds one comment (HTML-escaped
 paragraphs, `http(s)://` links made clickable); `--text -` reads stdin and `--text-file` a file, so text that starts with `-` or is long never meets argv.
 
@@ -348,7 +348,7 @@ def exists(plane, item_ref):
 
 def plain_text(comment_html):
     """A comment's HTML as plain text: line breaks kept, tags dropped, entities unescaped."""
-    text = re.sub(r"<br\s*/?>|</p>|</div>|</li>", "\n", str(comment_html or ""), flags=re.I)
+    text = re.sub(r"<br\s*/?>|</p>|</div>|</li>|</h[1-6]>", "\n", str(comment_html or ""), flags=re.I)
     return html.unescape(re.sub(r"<[^>]*>", "", text)).strip()
 
 
@@ -362,11 +362,11 @@ def comment_to_html(text):
 
 
 def show(plane, item_ref, with_comments=True):
-    """The item's state and group, its parent and children and (oldest first) its comments, as the JSON object `show` prints."""
+    """The item's title, text, state and group, its parent and children and (oldest first) its comments, as the JSON object `show` prints."""
     project_id = plane.project(ITEM.fullmatch(item_ref).group(1))
     item, state, parent, children, _ = family(plane, project_id, item_ref, plane.states(project_id))
     comments = [{"id": str(c.get("id")), "created_at": str(c.get("created_at") or ""), "text": plain_text(c.get("comment_html"))} for c in plane.comments(project_id, item["id"])] if with_comments else []
-    return {"key": item_ref, "state": state.get("name"), "group": state.get("group"), "parent": parent, "children": children, "comments": comments}
+    return {"key": item_ref, "title": item.get("name"), "text": plain_text(item.get("description_html")), "state": state.get("name"), "group": state.get("group"), "parent": parent, "children": children, "comments": comments}
 
 
 def comment(plane, item_ref, text):
@@ -420,7 +420,7 @@ def parser():
     p.add_argument("--signed-off", metavar="WORDS", help="finishes a counted failure that was not measured to have fallen: the owner's words, and the id of their message")
     p = sub.add_parser("exists", help="exit 0 when PROJECT-SEQ is an item in Plane, 1 when it is not or Plane cannot be read")
     p.add_argument("item", help="PROJECT-SEQ, for example WORK-12")
-    p = sub.add_parser("show", help="print the item's state, group and comments as JSON; exit 3 when the project or item is not there")
+    p = sub.add_parser("show", help="print the item's title, text, state, group and comments as JSON; exit 3 when the project or item is not there")
     p.add_argument("item", help="PROJECT-SEQ, for example WORK-12")
     p.add_argument("--no-comments", action="store_true", help="leave the comments out (one fewer read)")
     p = sub.add_parser("comment", help="add one comment to the item")
