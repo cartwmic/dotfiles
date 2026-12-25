@@ -375,7 +375,7 @@ same(r.rows.map((x) => [x.outcome, x.detail, x.read, x.not_read]), [['precheck-q
 const plainBin = process.env.STEWARD_MISTAKES_REPORT_BIN;
 process.env.STEWARD_MISTAKES_REPORT_BIN = fakeBin('report-todo', `'${plainBin}' "$@" >/dev/null\necho 'todo: “A” (WORK-1) fell.'\necho 'todo: Next to repair: “B” (WORK-2).'\necho ${URL_LINE}`);
 r = await report();
-const told = 'Failures that repeat: “A” (WORK-1) fell. Next to repair: “B” (WORK-2).\nIt needs you to do that as your playbook says, without asking the owner.';
+const told = 'Failures that repeat: “A” (WORK-1) fell. Next to repair: “B” (WORK-2).\nIt needs you to finish, repeat or start repairs as your playbook says, without asking the owner.';
 same([r.outcome, r.messages, r.calls.length, r.summary.startsWith(told), r.summary.includes(URL_LINE)], ['flagged', 1, 4, true, true], 'what to do with the failures is told, and no other model runs');
 if (!sends().at(-1).stdin.startsWith(told)) fail(`the Coordinator reads it first: ${sends().at(-1).stdin}`);
 same(r.rows.map((x) => [x.outcome, x.detail])[0], ['precheck-quiet', URL_LINE], 'the row with the page address stays');

@@ -660,7 +660,7 @@ async function runPrecheck(spec: StewardSpec, computers: string, readings: Readi
     if (tryOut) return url === `page written to ${page}` ? { status: "quiet", text: "", detail: page, runId } : fail("mistakes-report did not say that it only wrote the page");
     if (!/^https?:\/\/\S+$/.test(url)) return fail("mistakes-report printed no page URL (its last line was not one)");
     const todo = r.stdout.split("\n").filter((line) => line.startsWith("todo: ")).map((line) => line.slice(6));
-    return { status: "quiet", text: todo.length ? `Failures that repeat: ${todo.join(" ")}\nIt needs you to do that as your playbook says, without asking the owner.` : "", detail: url, runId };
+    return { status: "quiet", text: todo.length ? `Failures that repeat: ${todo.join(" ")}\nIt needs you to finish, repeat or start repairs as your playbook says, without asking the owner.` : "", detail: url, runId };
   }
   if (pre.kind === "skill-script") {
     const script = path.join(stewardSkillsDir(), pre.skill, "scripts", pre.script);

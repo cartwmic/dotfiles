@@ -37,19 +37,19 @@ It is empty by default, and then the page says "not set up". The template `mista
 | `Counted by: agent-check CHECK` | The refusals of that small-model check, likewise. |
 | `Counted by: seen` | The lines that start with `Seen again:`, by the time of the comment. `Seen again (3):` counts as three. |
 | `. Harm: high` after any of these | The failure is ranked before the others that happened this week. |
-| `Given to: THREAD` | An agent has it now. A case from before this line belongs to an earlier repair and does not count for this one. |
+| `Given to: THREAD` | An agent repairs it from now on. The newest one counts. |
 | `Has a case: NAME` | An agent case tests for this failure. The name does not reach the page. |
-| `Count fell: N to M` | Written by `plane-item transition` when it finishes the item, from the newest published run's record (`fell` in `runs.jsonl`). It refuses an item with a `Counted by:` line that this record has not seen fall. |
+| `Happened N times in the week it was finished.` | Written by `plane-item transition` when it finishes the item. It refuses an item with a `Counted by:` line that the newest published run does not let go (`fell` in `runs.jsonl`). |
 
 The newest `Counted by:` line counts, and it corrects a wrong one before it. A failure with none is "not counted yet". A line that starts with `Counted by:` and has another form, and a comment with no readable time, are skipped and the page says how many. A rule that no log names is "not measured", not 0: it may be misspelled.
 
 | Number | Meaning |
 |---|---|
 | Order | What happened this week comes before what did not; then high harm, then this week's count. A finished item is ranked only when it came back. |
-| Fell | An item that is not finished did not happen this week, or less often than in the worst of the four weeks before its case, without the time before it was last finished. The case is at least a week old. |
-| Next to repair | The first in that order that happened this week. An item of the group `started` holds it back until it fell; one whose count is not measured holds nothing back. For each such item the page says what to do: finish it, give it out again, or wait. The Monday job (`stewards.ts`) sends these sentences, which the command prints as `todo:` lines, to the Coordinator. |
+| Can be finished | An item in work was given out at least a week ago, has a case, and happened less often this week than in the 7 days before it was given out, or not at all. A week that was not measured cannot forbid it. |
+| The first that nobody has | The first in that order that happened this week and is not of the group `started`. The page says this, and the two counts of each item in work; the Coordinator decides what to do. The Monday job (`stewards.ts`) sends these sentences, which the command prints as `todo:` lines, to the Coordinator. |
 | "Has not moved for a week" | The first failure in that order that happened this week happened at least as often as the week before, also while it is being repaired. Nothing is said when it did not happen or was not measured the week before: a failure that is new this week had no week to move in. |
-| "Came back" (a finished item) | It happened this week after it was finished, more often than the M of its `Count fell: N to M`. The date is that of the comment `plane-item transition` writes when it finishes an item. An item finished by hand in Plane has none: the page then lists it apart. |
+| "Came back" (a finished item) | It happened this week after it was finished, more often than in the week it was finished. The date is that of the comment `plane-item transition` writes when it finishes an item. An item finished by hand in Plane has none: the page then lists it apart. |
 | Right answers of each agent | From the rows of `agent-ops/workflows.jsonl` with the workflow `agent-cases` and the action `case`. Runs that were `right`, of those that were `right` or `wrong`, in the newest version that was run in that time. A version is as new as its first run. Control cases count like the others. |
 | Changes to agents | A version in which a case has another `key` than in the version before it. A case is the same when it was right in the same share of its answers. A version with no answered run is passed over. When no case was answered both before and after, the change is counted and the page says that it cannot tell; the newest five are then not "all the same". |
 | Failures that have a case and came back | The finished items that came back, as above, and have a case. |

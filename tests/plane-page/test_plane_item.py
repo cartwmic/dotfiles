@@ -352,7 +352,7 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual([c["comment_html"] for c in self.state["comments"]["item-1"]], ["<p>What the owner now has, checked against their words: %s</p>" % HAS[1]])
         self.assertEqual(self.run_script("transition", "WORK-2", "--state", "In Progress", *HAS).returncode, 2, "the text belongs to Done only")
 
-    def test_a_counted_failure_is_done_when_the_newest_monday_page_saw_it_fall(self):
+    def test_a_counted_failure_is_done_when_the_newest_monday_page_lets_it_go(self):
         runs = Path(self.tmp.name) / ".local/state/mistakes-report/runs.jsonl"
         runs.parent.mkdir(parents=True)
 
@@ -363,10 +363,10 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual(self.run_script("comment", "WORK-1", "--text", "Why.\nCounted by: seen. Harm: high").returncode, 0)
         for rows in ([], [{"published": True}], [fell, {"published": True, "failures": {"fell": {}}}], [{**fell, "published": False}]):
             r = done(*rows)
-            self.assertEqual((r.returncode, "has not seen it fall" in r.stderr, self.state["patches"]), (1, True, []), rows)
+            self.assertEqual((r.returncode, "does not say that it can be finished" in r.stderr, self.state["patches"]), (1, True, []), rows)
         r = done(fell, {"published": False, "failures": {"fell": {}}})
         self.assertEqual((r.returncode, self.state["patches"]), (0, [("item-1", {"state": "s-done"})]), r.stderr)
-        self.assertTrue(self.state["comments"]["item-1"][-1]["comment_html"].endswith("<br>Count fell: 9 to 2</p>"))
+        self.assertTrue(self.state["comments"]["item-1"][-1]["comment_html"].endswith("<br>Happened 2 times in the week it was finished.</p>"))
 
     def records(self, closed=(), **requests):
         """What `change intent`, the owner's card, `land` and `change closeout` leave: each request with its item and the answer on its card ("" when it is still open, None without a card), and
