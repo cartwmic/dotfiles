@@ -34,14 +34,14 @@ const ghDirForLand = path.join(tmpRoot, 'github-cli');
 const backendScript = path.join(repoRoot,'tests/t3-workflows/land_backend.py');
 const backendDir = path.join(tmpRoot, 'land-backend-srv');
 fs.mkdirSync(backendDir, {recursive:true});
-const backendProc = require('node:child_process').spawn('python3', ['-IS', backendScript, '--serve', backendDir], {stdio:'ignore'});
-{
-  const deadline = Date.now() + 10000;
-  while (!fs.existsSync(path.join(backendDir, 'ready'))) {
-    if (backendProc.exitCode !== null || Date.now() > deadline) throw Error('land_backend server failed to start');
-    await new Promise(r => setTimeout(r, 5));
-  }
-}
+const backendProc = require('node:child_process').spawn('python3', ['-IS', backendScript, '--serve', backendDir], {stdio:['ignore','pipe','ignore']});
+await new Promise((resolve, reject) => {
+  let buf = '';
+  const done = err => { backendProc.stdout.removeAllListeners(); backendProc.removeAllListeners('exit'); backendProc.removeAllListeners('error'); err ? reject(err) : resolve(); };
+  backendProc.stdout.on('data', chunk => { buf += chunk; if (buf.includes('READY\n')) done(); });
+  backendProc.once('exit', code => done(Error('land_backend server exited early: ' + code)));
+  backendProc.once('error', done);
+});
 const backendClient = `#!/bin/sh
 d=${JSON.stringify(backendDir)}
 id=$$

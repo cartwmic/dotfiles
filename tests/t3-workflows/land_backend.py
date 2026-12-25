@@ -363,7 +363,8 @@ def serve(sock_dir):
         os.mkfifo(req_fifo, 0o600)
     server_ppid = os.getppid()
     fd = os.open(req_fifo, os.O_RDWR)
-    (sock_dir / "ready").write_text("1")
+    sys.stdout.write("READY\n")
+    sys.stdout.flush()
     with os.fdopen(fd, "r", encoding="utf-8", buffering=1) as fh:
         for line in fh:
             req_id = line.strip()
