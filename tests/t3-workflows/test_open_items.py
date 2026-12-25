@@ -290,7 +290,7 @@ class Movers(OpenItems):
         self.assertEqual((r.returncode, r.stderr), (0, ""))
         entries = {e["key"]: e for e in json.loads(r.stdout)}
         self.assertEqual(sorted(entries), ["run-a:repair-stop-review-r2", "run-p2:approve-plan-o1", "run-p:approve-plan"])
-        self.assertEqual(entries["run-p:approve-plan"]["folded_cards"], [{"runId": "run-c", "rule": "item", "question": "k-one: A decision?"}])
+        self.assertEqual(entries["run-p:approve-plan"]["folded_cards"], [{"runId": "run-c", "rule": "item", "question": "k-one: A decision?", "item": "run-p:approve-plan"}])
         self.assertEqual((entries["run-p:approve-plan"]["mover"], entries["run-p:approve-plan"]["item"]), ("owner", "run-p:approve-plan"))
         self.assertFalse(entries["run-p:approve-plan"]["complete"], "a page-backed gate with no link is incomplete")
         self.assertTrue(entries["run-p2:approve-plan-o1"]["complete"])
@@ -630,7 +630,7 @@ class Fold(OpenItems):
         r = self.run_open_items(args=["--json"])
         self.assertEqual((r.returncode, r.stderr), (0, ""), r.stderr)
         entries = {e["key"]: e for e in json.loads(r.stdout)}
-        self.assertEqual(entries["run-p:approve-plan"]["folded_cards"], [{"runId": "run-c", "rule": "link", "question": "k-old: A decision?"}])
+        self.assertEqual(entries["run-p:approve-plan"]["folded_cards"], [{"runId": "run-c", "rule": "link", "question": "k-old: A decision?", "item": "a free-text item that names no gate"}])
         self.assertEqual([e for e in json.loads(r.stdout) if e.get("runId") == "run-c"], [], "the folded card has no entry of its own")
 
     def test_missing_field_carries_through_json_for_standalone_and_folded_cards(self):

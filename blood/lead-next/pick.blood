@@ -103,6 +103,8 @@ pub struct PickReport {
     pub reading_utc: Option<str>
     @std.Json(rename: "ownerWaitCount")
     pub owner_wait_count: u64
+    @std.Json(rename: "ownerWaits")
+    pub owner_waits: Vec<str> = []
     pub waiting: Vec<PickedItem>
     pub skipped: Vec<SkippedItem>
     pub models: Vec<ModelStatus>
@@ -151,16 +153,50 @@ priv fn cmp_items(a: QueueItem, b: QueueItem) -> Ordering {
     std.text.cmp(a.key, b.key)
 }
 
-pub fn rank_waiting(items: Vec<QueueItem>, owner_waits: Set<str>, today_date: str) -> (Vec<QueueItem>, u64) {
+priv fn is_ascii_upper(b: u8) -> bool { b >= 65u8 && b <= 90u8 }
+priv fn is_ascii_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+priv fn is_ascii_alnum(b: u8) -> bool { is_ascii_upper(b) || is_ascii_digit(b) }
+
+/// Extracts a canonical uppercase Plane key (`PROJ-123`) from bare keys, `Plane: PROJ-123`, `PROJ-123-slug`, or board URLs.
+pub fn extract_plane_key(raw: str) -> Option<str> {
+    let up = std.text.ascii_upper_str(raw.trim())
+    let bs = std.bytes.of_str(up)
+    let n = bs.len()
+    let i: u64 = 0
+    while i < n {
+        if is_ascii_upper(bs[i]) && (i == 0u64 || !is_ascii_alnum(bs[i - 1u64])) {
+            let j = i + 1u64
+            while j < n && is_ascii_alnum(bs[j]) { j += 1u64 }
+            if j >= i + 2u64 && j < n && bs[j] == 45u8 {
+                let d = j + 1u64
+                while d < n && is_ascii_digit(bs[d]) { d += 1u64 }
+                if d > j + 1u64 && (d == n || !is_ascii_alnum(bs[d])) {
+                    let out: Option<str> = try { .Some(std.text.from_utf8_slice(bs[i..d])?) } catch { std.Malformed { .. } => .None }
+                    if out is .Some(k) { return .Some(k) }
+                }
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn rank_waiting(items: Vec<QueueItem>, owner_waits: Set<str>, today_date: str) -> (Vec<QueueItem>, Vec<str>) {
     let out: Vec<QueueItem> = []
-    let skipped: u64 = 0
+    let held: Vec<str> = []
     for item in items {
-        if item.waits_for_owner || owner_waits.contains(std.text.ascii_upper_str(item.key)) { skipped += 1; continue }
+        let by_card = owner_waits.contains(std.text.ascii_upper_str(item.key))
+        if item.waits_for_owner || by_card {
+            let tag = if by_card && item.waits_for_owner { "card+description" } else if by_card { "card" } else { "description" }
+            held.push("${item.key} ($tag)")
+            continue
+        }
         if item.start_date is .Some(sd) && !sd.is_empty() && std.text.cmp(sd, today_date) == .Greater { continue }
         out.push(item.clone())
     }
     out.sort_by { a, b => cmp_items(a, b) }
-    (out, skipped)
+    held.sort_by { a, b => std.text.cmp(a, b) }
+    (out, held)
 }
 
 priv fn session_blocked(row: AllowanceRow, now_ns: i64) -> bool {
@@ -268,7 +304,8 @@ pub fn pick_next(
         .Some(ru) => try { .Some(std.time.parse_rfc3339(ru)?.ns) } catch { std.Malformed { .. } => .None },
         .None => .None,
     }
-    let (ranked, owner_wait_count) = rank_waiting(items, owner_waits, today_date)
+    let (ranked, held_owner_waits) = rank_waiting(items, owner_waits, today_date)
+    let owner_wait_count = held_owner_waits.len()
     let (any_choice, models) = pick_model(rotation, allowances, net_new, now_ns, scan_ns, .None)
     let hard_choice: Option<Option<ModelStatus>> = .None
     let skipped: Vec<SkippedItem> = []
@@ -302,5 +339,5 @@ pub fn pick_next(
         .Some(p) => "Pick ${p.item.key} on ${p.model.name} (${fmt_signed_f2(p.model.headroom_per_hour ?? 0.0)} pts/h)",
         .None => if waiting.is_empty() { "Idle: no ready waiting items" } else { "Wait: no model has spare room (${waiting.len()} waiting)" },
     }
-    PickReport { pick: picked, reading_utc: reading_utc.clone(), owner_wait_count, waiting, skipped, models, summary }
+    PickReport { pick: picked, reading_utc: reading_utc.clone(), owner_wait_count, owner_waits: held_owner_waits, waiting, skipped, models, summary }
 }

@@ -31,9 +31,14 @@ test "rank_waiting orders deadlines, urgent, then oldest waiting, skipping owner
     ]
     let waits: Set<str> = Set.new()
     waits.insert("AGENT-406")
-    let (ranked, skipped) = rank_waiting(items, waits, "2026-12-25")
-    assert skipped == 2 && ranked.len() == 5
+    let (ranked, held) = rank_waiting(items, waits, "2026-12-25")
+    assert held.len() == 2 && ranked.len() == 5
+    assert held[0] == "AGENT-406 (card)" && held[1] == "AGENT-478 (description)"
     assert ranked[0].key == "AGENT-403" && ranked[1].key == "AGENT-402" && ranked[2].key == "AGENT-401" && ranked[3].key == "AGENT-404" && ranked[4].key == "AGENT-400"
+    assert extract_plane_key("Plane: AGENT-650") is .Some(k1) && k1 == "AGENT-650"
+    assert extract_plane_key("agent-651-review-alerts") is .Some(k2) && k2 == "AGENT-651"
+    assert extract_plane_key("https://plane.internal/personal/browse/AGENT-652") is .Some(k3) && k3 == "AGENT-652"
+    assert extract_plane_key("free text without key").is_none()
 }
 
 test "Dec 25 06:58Z replay picks Google (+0.74) over Claude (+0.23) and Codex (-3.94)" {

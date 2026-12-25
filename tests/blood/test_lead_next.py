@@ -177,12 +177,14 @@ class LeadNextCli(unittest.TestCase):
     def test_end_to_end_ranking_owner_waits_tail_read_and_action_log_privacy(self) -> None:
         self.plane_file.write_text(json.dumps([
             {"key": "AGENT-650", "title": "Secret owner-wait title", "priority": "urgent", "target_date": "2026-12-25", "start_date": None, "labels": [], "waits_for_owner": False, "created_at": "2026-12-23T01:00:00Z"},
+            {"key": "AGENT-652", "title": "Secret folded-card title", "priority": "urgent", "target_date": "2026-12-25", "start_date": None, "labels": [], "waits_for_owner": False, "created_at": "2026-12-23T01:30:00Z"},
             {"key": "AGENT-478", "title": "Secret waits-for-michael title", "priority": "urgent", "target_date": "2026-12-26", "start_date": None, "labels": [], "waits_for_owner": True, "created_at": "2026-12-23T02:00:00Z"},
             {"key": "AGENT-623", "title": "Secret deadline title", "priority": "medium", "target_date": "2026-12-28", "start_date": None, "labels": [], "waits_for_owner": False, "created_at": "2026-12-24T23:50:00Z"},
             {"key": "AGENT-699", "title": "Future item", "priority": "urgent", "target_date": "2026-12-26", "start_date": "2026-12-30", "labels": [], "waits_for_owner": False, "created_at": "2026-12-20T01:00:00Z"},
         ]), encoding="utf-8")
         self.open_items_file.write_text(json.dumps([
-            {"kind": "card", "item": "agent-650", "mover": "card"},
+            {"kind": "card", "item": "Plane: agent-650-alerts", "mover": "card"},
+            {"kind": "gate", "item": "run-g:approve-plan", "mover": "gate", "folded_cards": [{"runId": "run-c", "rule": "link", "question": "Ship?", "item": "https://plane.example/browse/AGENT-652"}]},
         ]), encoding="utf-8")
         self._write_allowances("2026-12-25T06:58:00Z", [
             {"driver": "claudeAgent", "key": "kc", "kind": "weekly", "scope": "", "state": "ok", "left": 16.0, "headroomPerHour": 0.23, "mayUsePerHour": 0.84, "sessionLeft": 80.0, "resetsAt": "2026-12-26T02:00:00Z", "ageMinutes": 2},
@@ -196,15 +198,18 @@ class LeadNextCli(unittest.TestCase):
         self.assertTrue(data["actionId"])
         self.assertEqual(data["pick"]["item"]["key"], "AGENT-623")
         self.assertEqual(data["pick"]["model"]["name"], "neon")
-        self.assertEqual(data["ownerWaitCount"], 2)
+        self.assertEqual(data["ownerWaitCount"], 3)
+        self.assertEqual(data["ownerWaits"], ["AGENT-478 (description)", "AGENT-650 (card)", "AGENT-652 (card)"])
         self.assertEqual([w["key"] for w in data["waiting"]], ["AGENT-623"])
 
         r_text = self.run_cli()
         self.assertEqual(r_text.returncode, 0, r_text.stderr)
         self.assertIn("Pick AGENT-623 on neon (+0.74 pts/h)", r_text.stdout)
+        self.assertIn("AGENT-478 (description)", r_text.stdout)
 
         rows = self._log_rows()
         self.assertEqual([r["format"] for r in rows], ["json", "text"])
+        self.assertEqual(rows[0]["owner_waits"], ["AGENT-478 (description)", "AGENT-650 (card)", "AGENT-652 (card)"])
         self.assertEqual(len({r["action_id"] for r in rows}), 2)
         self.assertNotIn("Secret", self.log_path.read_text(encoding="utf-8"))
 
@@ -269,6 +274,13 @@ class LeadNextCli(unittest.TestCase):
             {"driver": "antigravity", "key": "kg", "kind": "weekly", "scope": "", "state": "ok", "left": 54.4, "headroomPerHour": 0.74, "mayUsePerHour": 1.39, "sessionLeft": 50.0, "resetsAt": "2026-12-26T22:04:19Z", "ageMinutes": 5},
             {"driver": "codex", "key": "kx", "kind": "weekly", "scope": "", "state": "ok", "left": 50.0, "headroomPerHour": 1.50, "mayUsePerHour": 1.50, "sessionLeft": 90.0, "resetsAt": "2026-12-25T07:00:00Z", "ageMinutes": 0},
         ])
+        r_stale = self.run_cli("--json", now="2026-12-25T07:15:00Z")
+        self.assertEqual(r_stale.returncode, 0, r_stale.stderr)
+        d_stale = json.loads(r_stale.stdout)
+        self.assertEqual(d_stale["pick"]["item"]["key"], "AGENT-801")
+        self.assertEqual(d_stale["pick"]["model"]["name"], "neon")
+        self.assertEqual([s["key"] for s in d_stale["skipped"]], ["AGENT-800"])
+
         # Over-budget Claude skips hard-build and picks normal job on Google; verify JSON contract fields read by watchdog even when 5h-blocked.
         self._write_allowances("2026-12-25T07:00:00Z", [
             {"driver": "claudeAgent", "key": "kc", "kind": "weekly", "scope": "", "state": "low", "left": 10.0, "headroomPerHour": -0.50, "mayUsePerHour": 0.84, "sessionLeft": 80.0, "resetsAt": "2026-12-26T02:00:00Z", "ageMinutes": 2},
