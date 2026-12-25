@@ -30,6 +30,8 @@ run-and-wake -- kgate --cpu 4 --mem 4Gi --mem-limit 6Gi --wait 1800 -- scripts/c
 
 The suites a change can affect (`scripts/test-changed --list` prints the choice and runs nothing):
 
+All tests run through the cluster runner (`kgate`) or the CI scripts (`scripts/ci-suite`, `scripts/ci-linux.sh`, `scripts/test-changed`), which put `scripts/ci-offline/git` ahead of `git` on `PATH` and export `GIT_CONFIG_SYSTEM` to `scripts/ci-offline/gitconfig` so Git's background maintenance stays off across `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_SYSTEM=/dev/null`, and tests that override either `PATH` or Git env vars; direct `python3 -m unittest` on the host is not our normal use.
+
 ```sh
 run-and-wake -- kgate -- scripts/test-changed
 ```

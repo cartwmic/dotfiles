@@ -295,11 +295,16 @@ if [ -z "${XDG_RUNTIME_DIR:-}" ] || [ ! -d "$XDG_RUNTIME_DIR" ]; then
   export XDG_RUNTIME_DIR
 fi
 
-# Every test's chezmoi refuses all connections (scripts/ci-offline/chezmoi). chezmoi downloads the archives in .chezmoiexternal.toml whenever it reads the
-# source, so a test that runs it on the real source tree, not on tests/support/source_tree.py's copy, fails on every run and not when GitHub answers 503.
-CI_OFFLINE_REAL_CHEZMOI="$(command -v chezmoi)"
+# Every test's chezmoi refuses all connections (scripts/ci-offline/chezmoi) and every test's git turns automatic background maintenance off
+# (scripts/ci-offline/git). chezmoi downloads the archives in .chezmoiexternal.toml whenever it reads the source, so a test that runs it on the
+# real source tree, not on tests/support/source_tree.py's copy, fails on every run and not when GitHub answers 503. git's background maintenance
+# removes .git/objects/maintenance.lock while a test copies a scratch repository, making unrelated tests fail.
+case "$(command -v chezmoi)" in */scripts/ci-offline/chezmoi) ;; *) CI_OFFLINE_REAL_CHEZMOI="$(command -v chezmoi)" ;; esac
+ci_offline_git=$(command -v git 2>/dev/null || true)
+case "${CI_OFFLINE_REAL_GIT:-}:$ci_offline_git" in :""|:*/scripts/ci-offline/git|:*/scripts/ci-offline/git-bin/git) ;; :*) CI_OFFLINE_REAL_GIT=$ci_offline_git ;; esac
 PATH="$(pwd)/scripts/ci-offline:$PATH"
-export CI_OFFLINE_REAL_CHEZMOI PATH
+GIT_CONFIG_SYSTEM="$(pwd)/scripts/ci-offline/gitconfig"
+export CI_OFFLINE_REAL_CHEZMOI CI_OFFLINE_REAL_GIT PATH GIT_CONFIG_SYSTEM
 
 # The Pi extension tests written for bun's test runner (bun:test). One pinned download, about two CPU seconds, so every runner of this script (GitHub, a kgate pod,
 # another Linux host) runs them. A bun already on PATH is used as it is; one installed is kept in the cache folder below and reused.
