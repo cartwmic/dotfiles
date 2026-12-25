@@ -5,7 +5,7 @@ const path = require("node:path");
 const { parseArgs } = require("node:util");
 const { randomUUID } = require("node:crypto");
 const root = path.resolve(__dirname, "../share/agent-harness");
-const { compareAgents, planLines, takeBuilding } = require(root + "/agent_cases/cases.ts");
+const { compareBuilding, planLines, takeBuilding } = require(root + "/agent_cases/cases.ts");
 const { caseRows, planCases, startCases, switchCases } = require(root + "/workflow_clients/agent-cases.ts");
 const { appendWorkflowRow, safeWorkflowRow } = require(root + "/workflow_clients/ask-owner.ts");
 
@@ -14,7 +14,7 @@ const USAGE = `agent-cases run [--agent NAME] [--all-models] [--dry-run]
 agent-cases run --repo OWNER/NAME --base SHA --head SHA [--checkout PATH] [the options above]
     only the agents whose prompts differ between the two commits, the old and the new version
 agent-cases compare SET-UP SET-UP
-    two fully named set-ups (agent:version:model:effort) on the cases both were given; with missing or unknown names, prints the set-ups that have results and stops
+    two imported building set-ups (agent:version:model:effort) on the jobs both were given; with missing or unknown names, prints the building set-ups that have results and stops
 agent-cases take TRIALS.jsonl --faults FAULTS.json --version NAME
     puts finished building jobs into the same log, each set-up as building-SET-UP
 agent-cases off | on
@@ -41,7 +41,7 @@ async function main() {
   }
   if (positionals[0] === "compare" && !Object.keys(values).length) {
     const names = positionals.slice(1);
-    const result = compareAgents(caseRows(), names);
+    const result = compareBuilding(caseRows(), names);
     console.log(result);
     return { outcome: "compared", agents: names, result };
   }

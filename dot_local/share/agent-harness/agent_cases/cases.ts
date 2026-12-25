@@ -110,87 +110,63 @@ function line(entry: Entry, rows: Row[]): string {
     (!entry.old ? now + " (no earlier version)" : entry.old === entry.now ? now + ", same prompt before" : before + " before, " + now + " now");
 }
 
-// Exact identity of a logged set-up: who builds (agent), instructions version, model, and thinking level.
+// Exact identity of a logged building set-up: who builds (agent), instructions version, model, and thinking level.
 export function setupId(row: Pick<Row, "agent" | "version" | "model" | "effort">): string {
   return [row.agent, row.version, row.model, row.effort || "-"].join(":");
 }
 
-// Two set-ups on the cases both were given: right answers first (equal weight per case), then equal-weight cost, time and steps for each right answer.
-// Runs with no answer or no grade count as not right and in cost, time and steps. Cases given to only one side are listed below and not counted.
-// If any run on the shared cases has an unknown price, neither set-up is called cheaper.
-export function sideBySide(before: Row[], now: Row[], names = ["before", "now"], newer = "the new version"): string {
-  const casesOf = (rows: Row[]) => [...new Set(rows.map(row => row.case ?? ""))];
-  const [casesA, casesB] = [casesOf(before), casesOf(now)];
-  const shared = casesA.filter(id => casesB.includes(id));
-  if (!shared.length) throw Error(names.join(" and ") + " have no case in common");
-  const onlyA = casesA.filter(id => !casesB.includes(id)), onlyB = casesB.filter(id => !casesA.includes(id));
-  type Metric = { value: number | null; missing: number };
-  const sides = [before, now].map(rows => {
-    const mine = rows.filter(row => shared.includes(row.case ?? ""));
-    const right = mine.filter(row => row.outcome === "right").length;
-    const noAnswer = mine.filter(row => row.outcome === "no-answer").length, noGrade = mine.filter(row => row.outcome === "no-grade").length;
-    const byCase = new Map<string, Row[]>();
-    for (const row of mine) { const id = row.case ?? ""; byCase.set(id, [...(byCase.get(id) ?? []), row]); }
-    let totalRightRate = 0;
-    for (const id of shared) {
-      const list = byCase.get(id)!;
-      totalRightRate += list.filter(row => row.outcome === "right").length / list.length;
-    }
-    const rate = totalRightRate / shared.length;
-    const each = (field: "cost_usd" | "seconds" | "steps"): Metric => {
-      let knownSum = 0, known = 0, missing = 0;
-      for (const id of shared) {
-        const list = byCase.get(id)!;
-        for (const row of list) {
-          const v = number(row[field]);
-          if (v === null) missing++;
-          else { known++; knownSum += v / list.length; }
-        }
-      }
-      return { value: totalRightRate && known ? knownSum / totalRightRate : null, missing };
-    };
-    return { right, runs: mine.length, noAnswer, noGrade, rate, cost: each("cost_usd"), seconds: each("seconds"), steps: each("steps") };
-  });
-  const [a, b] = sides;
-  const formatMetric = (m: Metric, show: (n: number) => string, what: string, lack: string) =>
-    m.value === null ? what + " not known" : m.missing ? "at least " + show(m.value) + " (" + m.missing + " without " + lack + ")" : show(m.value);
-  const more = Math.abs(b.rate - a.rate) < 1e-9 ? 0 : b.rate - a.rate;
-  const fullCost = (m: Metric) => m.value !== null && !m.missing ? m.value : null;
-  const [ca, cb] = [fullCost(a.cost), fullCost(b.cost)];
-  const diff = ca === null || cb === null ? null : Math.abs(cb - ca) < 1e-9 ? 0 : cb - ca;
-  const verdict = more < 0 ? newer + " was right less often, so it is not better at any price"
-    : diff === null ? (more ? newer + " was right more often; no cost to compare" : "no cost to compare")
-    : diff < 0 ? newer + " cost less and was right " + (more ? "more often" : "as often")
-    : more ? newer + " was right more often and cost " + (diff > 0 ? "more" : "the same")
-    : diff > 0 ? newer + " was right as often and cost more" : "no difference";
-  const only = [onlyA.length && names[0] + ": " + onlyA.join(", "), onlyB.length && names[1] + ": " + onlyB.join(", ")].filter(Boolean);
-  return [
-    ...sides.map((side, i) => "  " + names[i] + ": " + shown({ right: side.right, graded: side.runs, noAnswer: side.noAnswer, noGrade: side.noGrade }) +
-      (side.right ? "; for each right answer " + [formatMetric(side.cost, n => "$" + n.toFixed(2), "cost", "a known price"),
-        formatMetric(side.seconds, n => n < 120 ? Math.round(n) + " s" : Math.round(n / 60) + " min", "time", "time"),
-        formatMetric(side.steps, n => { const r = Math.round(n * 10) / 10; return (Number.isInteger(r) ? r : r.toFixed(1)) + (r === 1 ? " step" : " steps"); }, "steps", "steps")].join(", ") : "")),
-    ...(only.length ? ["  Only in one set-up (not counted): " + only.join("; ") + "."] : []),
-    "  In these runs " + verdict + ".",
-  ].join("\n");
-}
-
-// Compare two fully named set-ups (agent:version:model:effort) as logged. If either is missing or unknown, list the set-ups that have results and stop.
-export function compareAgents(rows: Row[], names: string[]): string {
+// Compare two fully named imported building set-ups (agent:version:model:effort) on the jobs both were given.
+// Shows per-job results and spend (including failures and ungraded runs) and totals, with no verdict.
+export function compareBuilding(rows: Row[], names: string[]): string {
   const bySetup = new Map<string, Row[]>();
   for (const row of rows) {
+    if (row.why !== "building") continue;
     const id = setupId(row);
     bySetup.set(id, [...(bySetup.get(id) ?? []), row]);
   }
   const available = [...bySetup.keys()].sort().join("\n") || "(none)";
-  if (names.length !== 2) throw Error("Give two set-ups to compare.\nSet-ups with results:\n" + available);
+  if (names.length !== 2) throw Error("Give two building set-ups to compare.\nBuilding set-ups with results:\n" + available);
   const mine = names.map(name => {
     const found = bySetup.get(name);
-    if (!found) throw Error("Unknown set-up: " + name + "\nSet-ups with results:\n" + available);
+    if (!found) throw Error("Unknown building set-up: " + name + "\nBuilding set-ups with results:\n" + available);
     return found;
   });
-  const casesA = new Set(mine[0].map(row => row.case)), shared = [...casesA].filter(id => mine[1].some(row => row.case === id));
-  if (!shared.length) throw Error(names.join(" and ") + " have no case in common");
-  return shared.length + " of their cases are the same:\n" + sideBySide(mine[0], mine[1], names, names[1]);
+  const casesOf = (list: Row[]) => [...new Set(list.map(row => row.case))].sort();
+  const [casesA, casesB] = [casesOf(mine[0]), casesOf(mine[1])];
+  const shared = casesA.filter(id => casesB.includes(id));
+  if (!shared.length) throw Error(names.join(" and ") + " have no building job in common");
+  const onlyA = casesA.filter(id => !casesB.includes(id)), onlyB = casesB.filter(id => !casesA.includes(id));
+  const metric = (list: Row[], field: "cost_usd" | "seconds" | "steps", div: number, show: (n: number) => string, what: string, lack: string) => {
+    const known = list.map(row => number(row[field])).filter((v): v is number => v !== null);
+    const miss = list.length - known.length;
+    if (!known.length) return what + " not known";
+    const value = show(known.reduce((sum, v) => sum + v, 0) / div);
+    return miss ? "at least " + value + " (" + miss + " without " + lack + ")" : value;
+  };
+  const dollars = (n: number) => "$" + n.toFixed(2);
+  const dur = (n: number) => n < 120 ? Math.round(n) + " s" : Math.round(n / 60) + " min";
+  const turns = (n: number) => { const r = Math.round(n * 10) / 10; return (Number.isInteger(r) ? r : r.toFixed(1)) + (r === 1 ? " step" : " steps"); };
+  const describe = (list: Row[], perRight: boolean) => {
+    const right = list.filter(row => row.outcome === "right").length;
+    const noAnswer = list.filter(row => row.outcome === "no-answer").length, noGrade = list.filter(row => row.outcome === "no-grade").length;
+    const count = shown({ right, graded: list.length, noAnswer, noGrade });
+    const spend = metric(list, "cost_usd", 1, dollars, "cost", "a known price");
+    if (!perRight) return count + "; " + [spend, metric(list, "seconds", 1, dur, "time", "time"), metric(list, "steps", 1, turns, "steps", "steps")].join(", ");
+    const each = right ? "; for each right answer " + [metric(list, "cost_usd", right, dollars, "cost", "a known price"),
+      metric(list, "seconds", right, dur, "time", "time"), metric(list, "steps", right, turns, "steps", "steps")].join(", ") : "";
+    return count + "; total " + spend + each;
+  };
+  const only = [onlyA.length && names[0] + ": " + onlyA.join(", "), onlyB.length && names[1] + ": " + onlyB.join(", ")].filter(Boolean);
+  return [
+    shared.length + " shared building " + (shared.length === 1 ? "job" : "jobs") + ":",
+    ...shared.flatMap(job => [
+      "  " + job + ":",
+      ...mine.map((list, i) => "    " + names[i] + ": " + describe(list.filter(row => row.case === job), false)),
+    ]),
+    "Totals:",
+    ...mine.map((list, i) => "  " + names[i] + ": " + describe(list.filter(row => shared.includes(row.case)), true)),
+    ...(only.length ? ["Only in one set-up (not counted): " + only.join("; ") + "."] : []),
+  ].join("\n");
 }
 
 // Real building jobs (docs/agent-cases.md): the rows of the runner become rows of cases. lines: its trials.jsonl. faults: for each run the faults that a reading found in its code, so [] is none.
@@ -213,21 +189,6 @@ export function takeBuilding(lines: string, faults: Record<string, string[]>, ve
   return { rows, unread };
 }
 
-// One summary for each agent and model compared in this run, across the cases both versions were given.
-function together(entries: Entry[], rows: Row[]): string[] {
-  const groups = new Map<string, { before: Row[]; now: Row[]; changed: boolean }>();
-  for (const { agent, label, oldLabel, old, now } of entries) {
-    if (!old) continue;
-    const [a, b] = [old, now].map(key => rows.filter(row => row.key === key));
-    if (!a.length || !b.length) continue;
-    const name = agent + ", " + (oldLabel === label ? label : oldLabel + " to " + label);
-    const group = groups.get(name) ?? { before: [], now: [], changed: false };
-    group.before.push(...a); group.now.push(...b); group.changed ||= old !== now;
-    groups.set(name, group);
-  }
-  return [...groups].filter(([, group]) => group.changed).map(([name, group]) => name + ", all cases:\n" + sideBySide(group.before, group.now));
-}
-
 export function planLines(entries: Entry[], jobs: { key: string; runs: number; label: string; agent: string; id: string; version: string }[], rows: Row[]): string[] {
   return [...entries.filter(entry => [entry.now, entry.old].some(key => rows.some(row => row.key === key))).map(entry => "Kept: " + line(entry, rows)),
     ...jobs.map(job => "To run: " + job.agent + ", " + job.id + ", " + job.label + " at " + job.version.slice(0, 9) + ": " + job.runs + " times")];
@@ -238,7 +199,6 @@ export function report(entries: Entry[], rows: Row[], run: string, problems: str
   const controls = entries.filter(entry => entry.control && entry.old && worse(tally(rows, entry.old), tally(rows, entry.now)));
   return [
     ...entries.map(entry => line(entry, rows)),
-    ...together(entries, rows),
     ...controls.map(({ agent, id, label }) => "Worse: " + agent + ", " + id + ", " + label + " is a control case. The agent now does something where nothing was needed."),
     ...problems.map(problem => "Not tried: " + problem),
     mine.length + " runs, $" + priced.reduce((sum, row) => sum + row.cost_usd!, 0).toFixed(2) + ", " + (mine.length - priced.length) + " without a known price.",
