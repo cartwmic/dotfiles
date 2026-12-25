@@ -188,8 +188,9 @@ class LimitOrder(unittest.TestCase):
 
     def test_the_lookups_inside_each_check_end_before_the_check_does(self):
         shell = self.own("refuse_pattern_kill.py")
-        for path, name in (("refuse_pattern_kill.py", "LAND_REVIEW_LOOKUP_S"), ("refuse_pattern_kill.py", "DOOR_LOOKUP_S"), ("bash_rules.py", "VISIBILITY_LOOKUP_S")):
-            self.assertLess(number(RENDERED / path, name), shell, name)
+        for path, name in ((RENDERED / "refuse_pattern_kill.py", "LAND_REVIEW_LOOKUP_S"), (RENDERED / "refuse_pattern_kill.py", "DOOR_LOOKUP_S"),
+                           (hooks_render.hooks_dir("axon-work-computer") / "bash_rules.py", "VISIBILITY_LOOKUP_S")):
+            self.assertLess(number(path, name), shell, name)
         for name in ("bash_rules.py", "refuse_pattern_kill.py", "gh_surface.py"):  # and no lookup is written with a longer number in place
             for seconds in re.findall(r"timeout=(\d+)", (RENDERED / name).read_text()):
                 self.assertLess(int(seconds), shell, name)

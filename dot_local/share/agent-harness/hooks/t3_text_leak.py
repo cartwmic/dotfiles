@@ -31,7 +31,7 @@ LOCATION = {
     "comment_on_issue": ("url", "key", "projectId"),
 }
 NO_WAY = 'has no logged way past: say it in other words, or ask a person to start the harness with T3_TEXT_LEAK_OFF="reason".'
-COMMENT = "public-text-check --repo {0} --file comment=F && gh %s comment N --repo {0} --body-file F"
+COMMENT = "gh %s comment N --repo {0} --body-file F"
 MORE = "The command can ask for more in the text, such as a `Plane:` line for a pull request or the agent-written header for a comment: add it and run it again. "
 # tool: what to do about a false hit, and the command for it. The shell rules (bash_rules.py) let the command run, and its skip is logged. {0} is the repository.
 RETRY = {

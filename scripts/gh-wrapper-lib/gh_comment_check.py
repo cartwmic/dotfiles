@@ -482,28 +482,220 @@ def advice(kind, api):
 
 
 # --- private-words: personal only (begin) ---
-def private_words(call, rule, notes, environ):
-    """A closing or reopening note an agent sends is read by public-text-check first, as its other public texts are; a note that check does not pass is refused.
+UNKNOWN_REPO = "unknown.invalid/unknown"
+PLACEHOLDERS = {"{owner}", ":owner", "{repo}", ":repo"}
+NODE_ID_FIELDS = ("subjectId", "id", "pullRequestId", "pullRequestReviewId", "pullRequestReviewThreadId", "pullRequestReviewCommentId", "inReplyTo")
+NODE_REPO_QUERY = (
+    "query($id: ID!) { node(id: $id) {"
+    " ... on Issue { repository { nameWithOwner } }"
+    " ... on PullRequest { repository { nameWithOwner } }"
+    " ... on IssueComment { repository { nameWithOwner } }"
+    " ... on PullRequestReview { repository { nameWithOwner } }"
+    " ... on PullRequestReviewComment { repository { nameWithOwner } }"
+    " ... on PullRequestReviewThread { repository { nameWithOwner } }"
+    " ... on Discussion { repository { nameWithOwner } }"
+    " ... on Commit { repository { nameWithOwner } }"
+    " } }"
+)
+
+
+def _filled_deep(val, variables):
+    """Resolve GraphQL variables inside dicts and lists, so inline review comments (`comments`, `threads`) are read too."""
+    if isinstance(val, Variable):
+        return variables.get(val.name, UNKNOWN)
+    if isinstance(val, dict):
+        return {name: _filled_deep(inner, variables) for name, inner in val.items()}
+    if isinstance(val, list):
+        return [_filled_deep(item, variables) for item in val]
+    return val
+
+
+def _review_inline_texts(documents, flags=()):
+    """Every `body` inside `comments` and `threads` of a REST or GraphQL review, plus any repeated `-f`/`-F` array entries that `put()` overwrote."""
+    texts = []
+    for doc in documents:
+        if not isinstance(doc, dict):
+            continue
+        for key in ("comments", "threads"):
+            items = doc.get(key)
+            if isinstance(items, FileValue):
+                try:
+                    items = json.loads(file_text("review", items.path))
+                except ValueError:
+                    raise no_text("review", "its review comments file is not valid JSON")
+            if items is UNKNOWN:
+                raise no_text("review", "its review comments are not shown as plain text")
+            if isinstance(items, dict):
+                items = list(items.values())
+            if not isinstance(items, list):
+                continue
+            for item in items:
+                if item is UNKNOWN:
+                    raise no_text("review", "its review comment is not shown as plain text")
+                if isinstance(item, dict) and item.get("body") is not None:
+                    val = item["body"]
+                    if val is UNKNOWN or isinstance(val, (dict, list)):
+                        raise no_text("review", "its review comment text is not shown as plain text")
+                    text = as_text("review", val)
+                    if text:
+                        texts.append(text)
+    for name in ("raw-field", "field"):
+        for kv in gh_policy.values(flags, name):
+            key, eq, val = kv.partition("=")
+            if not eq:
+                continue
+            parts = re.findall(r"[^\[\]]+|(?<=\[)(?=\])", key)
+            if len(parts) >= 2 and parts[0] in ("comments", "threads") and parts[-1] == "body":
+                text = file_text("review", val[1:]) if name == "field" and val.startswith("@") else val
+                if text and text not in texts:
+                    texts.append(text)
+    return texts
+
+
+def _api_host_args(flags):
+    hosts = gh_policy.values(flags, "hostname")
+    return ["--hostname", hosts[-1]] if hosts else []
+
+
+def _endpoint_host(endpoint, flags, environ):
+    m = re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://(?:[^@/\s]+@)?([^/?#:]+)", endpoint)
+    if m:
+        host = m.group(1).lower()
+        return "github.com" if host == "api.github.com" else host
+    hosts = gh_policy.values(flags, "hostname")
+    if hosts:
+        return hosts[-1].lower()
+    return (environ.get("GH_HOST") or "github.com").lower()
+
+
+def _same_host(host, environ):
+    expected = (environ.get("GH_HOST") or "github.com").lower()
+    return host.lower() in (expected, "api." + expected)
+
+
+def _rest_repo(call, path, endpoint, flags, environ):
+    """OWNER/REPO for a REST comment or review endpoint, UNKNOWN_REPO for another host, or None when gh cannot say."""
+    m = re.match(r"repos/([^/]+)/([^/]+)/", path, re.I)
+    if m:
+        owner, repo = m.group(1), m.group(2)
+        if owner.lower() in PLACEHOLDERS or repo.lower() in PLACEHOLDERS:
+            if not _same_host(_endpoint_host(endpoint, flags, environ), environ):
+                return UNKNOWN_REPO
+            doc, _ = gh_policy.read_json(call, "repo", "view", "--json", "nameWithOwner")
+            full = str((doc if isinstance(doc, dict) else {}).get("nameWithOwner") or "")
+            if not re.fullmatch(r"[^/\s]+/[^/\s]+", full):
+                return None
+            cur_owner, cur_repo = full.split("/", 1)
+            owner = cur_owner if owner.lower() in PLACEHOLDERS else owner
+            repo = cur_repo if repo.lower() in PLACEHOLDERS else repo
+            return "%s/%s" % (owner, repo)
+        return "%s/%s" % (owner, repo) if _same_host(_endpoint_host(endpoint, flags, environ), environ) else UNKNOWN_REPO
+    m = re.match(r"repositories/(\d+)/", path, re.I)
+    if m:
+        doc, _ = gh_policy.read_json(call, "api", *_api_host_args(flags), "repositories/" + m.group(1))
+        full = str((doc if isinstance(doc, dict) else {}).get("full_name") or "")
+        return full if re.fullmatch(r"[^/\s]+/[^/\s]+", full) else None
+    return None
+
+
+def _node_repo(doc):
+    """OWNER/REPO from a `node(id: $id)` GraphQL answer, or UNKNOWN_REPO when it cannot be read."""
+    node = ((doc if isinstance(doc, dict) else {}).get("data") or {})
+    node = node.get("node") if isinstance(node, dict) else None
+    repo = node.get("repository") if isinstance(node, dict) else None
+    full = str((repo if isinstance(repo, dict) else {}).get("nameWithOwner") or "")
+    return full if re.fullmatch(r"[^/\s]+/[^/\s]+", full) else UNKNOWN_REPO
+
+
+def _graphql_groups(call, flags, endpoint, environ):
+    """[(repo, [texts])] for every comment or review mutation in a GraphQL call. An unreadable node or foreign host falls back to UNKNOWN_REPO (checked as public)."""
+    sent = graphql_sent(flags, endpoint)
+    texts = [as_text("api", document["query"]) for document, _ in sent if document.get("query") is not None]
+    variables = sent[0][1] if isinstance(sent[0][1], dict) else {}
+    fields = Reader(texts[0]).mutation_fields()
+    host_args = _api_host_args(flags)
+    same = _same_host(_endpoint_host(endpoint, flags, environ), environ)
+    cache, by_repo = {}, {}
+    for name, arguments in fields:
+        if name not in MUTATIONS:
+            continue
+        kind = MUTATIONS[name]
+        inp = _filled_deep(arguments, variables).get("input", UNKNOWN)
+        mut_texts = [t for _, t in mutation_posts(kind, inp)]
+        if kind == "review":
+            mut_texts += _review_inline_texts([inp])
+        if not mut_texts:
+            continue
+        node_id = next((inp[k] for k in NODE_ID_FIELDS if isinstance(inp, dict) and isinstance(inp.get(k), str) and inp[k]), None)
+        if same and node_id:
+            if node_id not in cache:
+                doc, _ = gh_policy.read_json(call, "api", *host_args, "graphql", "-f", "query=" + NODE_REPO_QUERY, "-f", "id=" + node_id)
+                cache[node_id] = _node_repo(doc)
+            repo = cache[node_id]
+        else:
+            repo = UNKNOWN_REPO
+        by_repo.setdefault(repo, []).extend(mut_texts)
+    return list(by_repo.items())
+
+
+def _run_public_text_check(repo, texts, environ):
+    """(reason, message) from public-text-check on texts for repo, or (None, None) on pass."""
+    try:      # an error that left this function would let the text out unread, so a full disk or a text that cannot be written refuses it too
+        with tempfile.NamedTemporaryFile("w", prefix="gh-note-", encoding="utf-8") as f:
+            f.write("\n".join(texts))
+            f.flush()
+            done = subprocess.run(["public-text-check", "--repo", repo, "--caller", "gh-wrapper", "--file", "comment=" + f.name], stdin=subprocess.DEVNULL,
+                                  capture_output=True, text=True, errors="replace", timeout=2 * gh_policy.READ_TIMEOUT, env=dict(environ))
+        return (None, None) if done.returncode == 0 else ("private-words", done.stderr.strip() or "public-text-check gave no reason")
+    except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+        return "check-not-run", "public-text-check did not run (%s)" % type(e).__name__
+
+
+def private_words(call, rule, environ):
+    """Every comment, reply, review, edit or closing/reopening note an agent sends is read by public-text-check first, as its other public texts are; text that check does not pass is refused.
     gh itself says which repository the call goes to, so --repo, GH_REPO, a URL and the checkout count as they do for the post. The check lets a private repository be. Unlike the header check, this one asks GitHub."""
-    group = call.klass.split(" ")[0]
-    flags, positionals = call.parsed      # the first positional is the verb itself
-    doc, _ = gh_policy.read_json(call, group, "view", *positionals[1:2], *gh_policy.repo_args(flags), "--json", "url")
-    named = re.match(r"https?://[^/\s]+/([^/\s]+/[^/\s]+)/", str((doc or {}).get("url")))
-    if not named:
-        reason, said = "repository-unknown", "gh does not say which repository it goes to"
-    else:
-        try:      # an error that left this function would let the note out unread, so a full disk or a text that cannot be written refuses it too
-            with tempfile.NamedTemporaryFile("w", prefix="gh-note-", encoding="utf-8") as f:
-                f.write("\n".join(notes))
-                f.flush()
-                done = subprocess.run(["public-text-check", "--repo", named[1], "--caller", "gh-wrapper", "--file", "comment=" + f.name], stdin=subprocess.DEVNULL,
-                                      capture_output=True, text=True, errors="replace", timeout=2 * gh_policy.READ_TIMEOUT)
-            reason, said = (None, None) if done.returncode == 0 else ("private-words", done.stderr.strip() or "public-text-check gave no reason")
-        except (OSError, ValueError, subprocess.TimeoutExpired) as e:
-            reason, said = "check-not-run", "public-text-check did not run (%s)" % type(e).__name__
+    api = call.klass.startswith("api")
+    is_note = COMMANDS.get(call.klass, ("",))[0] == "note"
+    what = "note" if is_note else "text"
+    cmd_name = "api" if api else call.klass
+    reason = said = None
+    try:
+        if api:
+            flags, positionals = call.parsed
+            endpoint = positionals[0] if positionals else ""
+            path = rest_path(endpoint)
+            if path.lower() in ("graphql", "api/graphql"):
+                groups = _graphql_groups(call, flags, endpoint, environ)
+            else:
+                texts = [text for _, text in posts(call)]
+                kind = next((k for form, k in REST if form.fullmatch(path)), None)
+                if kind == "review":
+                    texts += _review_inline_texts(sent_documents(flags, endpoint), flags)
+                repo = _rest_repo(call, path, endpoint, flags, environ)
+                groups = [(repo, texts)] if repo else None
+        else:
+            group = call.klass.split(" ")[0]
+            flags, positionals = call.parsed      # the first positional is the verb itself
+            texts = [text for _, text in posts(call)]
+            doc, _ = gh_policy.read_json(call, group, "view", *positionals[1:2], *gh_policy.repo_args(flags), "--json", "url")
+            named = re.match(r"https?://([^/\s]+)/([^/\s]+/[^/\s]+)/", str((doc if isinstance(doc, dict) else {}).get("url")))
+            if not named:
+                groups = None
+            else:
+                repo = named[2] if _same_host(named[1], environ) else UNKNOWN_REPO
+                groups = [(repo, texts)]
+        if groups is None:
+            reason, said = "repository-unknown", "gh does not say which repository it goes to"
+        else:
+            for repo, texts in groups:
+                reason, said = _run_public_text_check(repo, texts, environ)
+                if reason:
+                    break
+    except Unreadable as e:
+        reason, said = e.reason, e.sentence
     gh_policy.log(rule, "refused" if reason else "allowed", call.klass, environ=environ, reason=reason or "read")
     if reason:
-        raise Stop(gh_policy.REFUSED, "gh-wrapper: refused `gh %s`: its note was not passed as free of private details, and it would be public.\n%s" % (call.klass, said))
+        raise Stop(gh_policy.REFUSED, "gh-wrapper: refused `gh %s`: its %s was not passed as free of private details, and it would be public.\n%s" % (cmd_name, what, said))
 
 
 # --- private-words: personal only (end) ---
@@ -517,6 +709,6 @@ def before(call, rule, environ=os.environ):
         api = call.klass.startswith("api")
         raise Stop(gh_policy.REFUSED, "gh-wrapper: refused `gh %s`: %s. %s" % ("api" if api else call.klass, ruling.sentence, advice(ruling.kind, api)))
 # --- private-words: personal only (begin) ---
-    if marker and COMMANDS.get(call.klass, ("",))[0] == "note":
-        private_words(call, "private-words", [text for _, text in posts(call)], environ)
+    if marker:
+        private_words(call, "private-words", environ)
 # --- private-words: personal only (end) ---

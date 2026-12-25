@@ -25,14 +25,36 @@ TOOL, HAND = "pr-thread-reply --repo", "> 🤖 Agent-assisted reply for @LOGIN"
 ISSUE_COMMENTS = "repos/o/r/issues/5/comments"
 LOOKUPS = """import json, os, sys
 if sys.argv[2:3] == ["view"] and sys.argv[-2:] == ["--json", "url"]:
-    if sys.argv[1] not in ("issue", "pr") or sys.argv[3] not in ("5", "https://github.com/o/r/issues/5"):
-        sys.exit("fake gh: no such number: " + sys.argv[3])
+    if sys.argv[1] not in ("issue", "pr"):
+        sys.exit("fake gh: bad group: " + sys.argv[1])
+    target = sys.argv[3] if len(sys.argv) > 3 and not sys.argv[3].startswith("-") else "5"
+    if target not in ("5", "https://github.com/o/r/issues/5", "https://github.com/o/r/pull/5"):
+        sys.exit("fake gh: no such number: " + target)
+    if target.startswith("https://"):
+        print(json.dumps({"url": target}))
+        sys.exit(0)
     said = sys.argv[sys.argv.index("-R") + 1] if "-R" in sys.argv else os.environ.get("GH_REPO") or "someone/other"
     print(json.dumps({"url": "https://github.com/%s/issues/5" % said}) if said != "o/gone" else "")
+    sys.exit(0)
+if sys.argv[1:3] == ["repo", "view"] and sys.argv[-2:] == ["--json", "nameWithOwner"]:
+    said = os.environ.get("GH_REPO") or "o/r"
+    print(json.dumps({"nameWithOwner": said}) if said != "o/gone" else "")
+    sys.exit(0)
+if sys.argv[1:2] == ["api"] and sys.argv[2:3] == ["repositories/77"]:
+    print(json.dumps({"full_name": "o/r"}))
+    sys.exit(0)
+if sys.argv[1:2] == ["api"] and sys.argv[2:3] == ["repositories/99"]:
+    sys.exit(1)
+if sys.argv[1:3] == ["api", "graphql"] and any(a.startswith("id=") for a in sys.argv[3:]):
+    nid = next(a[3:] for a in sys.argv[3:] if a.startswith("id="))
+    repo = {"NODE_PRIVATE": "o/hidden", "NODE_PUBLIC": "o/r"}.get(nid)
+    print(json.dumps({"data": {"node": {"repository": {"nameWithOwner": repo}} if repo else None}}))
     sys.exit(0)
 if sys.argv[1:2] == ["api"] and sys.argv[2:3] in (["repos/o/hidden"], ["repos/o/r"], ["repos/someone/other"]):
     print("true" if sys.argv[2] == "repos/o/hidden" else "false")
     sys.exit(0)
+if sys.argv[1:2] == ["api"] and sys.argv[2:3] == ["repos/unknown.invalid/unknown"]:
+    sys.exit(1)
 """
 
 
@@ -90,6 +112,43 @@ class Comments(WrapperBase):
 
 
 class CommandLine(Comments):
+    def test_a_comment_changed_after_a_check_is_checked_again_at_posting_and_clean_text_posts(self):
+        """An agent checks a comment, then changes the file and posts it: the new text is checked at posting time, and a made-up private word stops it. A clean comment posts as today."""
+        self.checker((ROOT / "dot_local/bin/executable_public-text-check").read_text())
+        classes, terms = self.body(public_text_table.render()), self.body("host name\tzebra-host\n")
+        env = dict(AGENT, PUBLIC_TEXT_CLASSES_FILE=classes, PUBLIC_TEXT_TERMS_FILE=terms)
+        secret = GOOD.replace("the last push", "zebra-host")
+        path = self.body(GOOD)
+        # First check passes on clean text, as a pre-check would.
+        pre = subprocess.run([str(self.cbin / "public-text-check"), "--repo", "o/r", "--file", "comment=" + path], env=self.env(env), capture_output=True, text=True, timeout=30)
+        self.assertEqual(pre.returncode, 0, pre.stderr)
+        # File changes before posting: every comment and review command stops the new private word.
+        with open(path, "w") as handle:
+            handle.write(secret)
+        for args in (["pr", "comment", "5", "--body-file", path], ["issue", "comment", "5", "--body-file", path], ["pr", "review", "5", "--comment", "--body-file", path],
+                     ["pr", "comment", "--body-file", path], ["pr", "comment", "5", "--edit-last", "--body", secret], ["pr", "review", "5", "--approve", "--body", secret]):
+            with self.subTest(args=args):
+                done = self.run_gh(*args, env=env)
+                self.refused(done, "its text was not passed", "comment:4: host name")
+                self.assertNotIn("zebra", done.stderr)
+                self.assertEqual(self.last(), ("private-words", "refused", "private-words", True))
+        # A private repository passes; GH_REPO naming a public repository stops it; URL overrides; PUBLIC_TEXT_SKIP lets a false hit pass; no marker passes.
+        for args in (["pr", "comment", "5", "-R", "o/hidden", "--body-file", path], ["pr", "review", "5", "--comment", "-R", "o/hidden", "--body-file", path]):
+            self.passed(self.run_gh(*args, env=env), args)
+        comment = ["pr", "comment", "5", "--body-file", path]
+        self.passed(self.run_gh(*comment, env=dict(env, GH_REPO="o/hidden")), comment)
+        self.refused(self.run_gh(*comment, env=dict(env, GH_REPO="o/r")), "for o/r", "comment:4: host name")
+        self.refused(self.run_gh("pr", "comment", "https://github.com/o/r/pull/5", "--body-file", path, env=dict(env, GH_REPO="o/hidden")), "for o/r", "comment:4: host name")
+        self.passed(self.run_gh(*comment, env=dict(env, PUBLIC_TEXT_SKIP="a made-up word")), comment)
+        self.passed(self.run_gh(*comment, env={k: v for k, v in env.items() if k not in AGENT}), comment)
+        # Clean text posts as today.
+        with open(path, "w") as handle:
+            handle.write(GOOD)
+        for args in (["pr", "comment", "5", "--body-file", path], ["issue", "comment", "5", "--body-file", path], ["pr", "review", "5", "--comment", "--body-file", path]):
+            with self.subTest(clean=args):
+                self.passed(self.run_gh(*args, env=env), args)
+        self.assertNotIn("zebra", json.dumps(self.policy_log()))
+
     def test_an_agents_comment_without_the_header_is_refused_and_with_it_reaches_gh(self):
         self.refused(self.run_gh("pr", "comment", "5", "--body", BARE), TOOL)
         for args in (["pr", "comment", "5", "--body", GOOD], ["pr", "comment", "5", "--body-file", self.body(GOOD)]):
@@ -258,6 +317,31 @@ class Rest(Comments):
             with self.subTest(args):
                 self.passed(self.run_gh("api", *args), ["api", *args])
         self.assertEqual(self.policy_log(), [])
+
+    def test_a_rest_comment_or_review_is_checked_for_private_words_inline_comments_included(self):
+        self.checker((ROOT / "dot_local/bin/executable_public-text-check").read_text())
+        classes, terms = self.body(public_text_table.render()), self.body("host name\tzebra-host\n")
+        env = dict(AGENT, PUBLIC_TEXT_CLASSES_FILE=classes, PUBLIC_TEXT_TERMS_FILE=terms)
+        secret = GOOD.replace("the last push", "zebra-host")
+        for path in (ISSUE_COMMENTS, "repos/o/r/pulls/5/comments", "repos/o/r/issues/comments/7", "repos/{owner}/{repo}/issues/5/comments"):
+            with self.subTest(path=path):
+                done = self.run_gh("api", path, "-f", "body=" + secret, env=env)
+                self.refused(done, "its text was not passed", "comment:4: host name")
+                self.assertNotIn("zebra", done.stderr)
+                self.passed(self.run_gh("api", path, "-f", "body=" + GOOD, env=env), ["api", path, "-f", "body=" + GOOD])
+        # Private repository passes; GH_REPO drives {owner}/{repo}; unknown repository ID refuses.
+        self.passed(self.run_gh("api", "repos/o/hidden/issues/5/comments", "-f", "body=" + secret, env=env), ["api", "repos/o/hidden/issues/5/comments", "-f", "body=" + secret])
+        self.passed(self.run_gh("api", "repos/{owner}/{repo}/issues/5/comments", "-f", "body=" + secret, env=dict(env, GH_REPO="o/hidden")), ["api", "repos/{owner}/{repo}/issues/5/comments", "-f", "body=" + secret])
+        self.refused(self.run_gh("api", "repositories/99/issues/5/comments", "-f", "body=" + GOOD, env=env), "gh does not say which repository")
+        # Review inline comments are checked too, whether from --input JSON or repeated -f flags.
+        reviews = "repos/o/r/pulls/5/reviews"
+        review_doc = self.doc({"event": "COMMENT", "body": GOOD, "comments": [{"path": "a.py", "line": 1, "body": "On zebra-host."}]})
+        self.refused(self.run_gh("api", reviews, "--input", review_doc, env=env), "host name")
+        self.refused(self.run_gh("api", reviews, "-f", "event=COMMENT", "-f", "body=" + GOOD, "-f", "comments[][body]=On zebra-host.", "-f", "comments[][body]=clean", env=env), "host name")
+        clean_doc = self.doc({"event": "COMMENT", "body": GOOD, "comments": [{"path": "a.py", "line": 1, "body": "Clean inline note."}]})
+        self.passed(self.run_gh("api", reviews, "--input", clean_doc, env=env), ["api", reviews, "--input", clean_doc])
+        self.passed(self.run_gh("api", reviews, "--input", review_doc, env=dict(env, PUBLIC_TEXT_SKIP="made-up")), ["api", reviews, "--input", review_doc])
+        self.assertNotIn("zebra", json.dumps(self.policy_log()))
 
     def test_a_call_whose_method_or_path_cannot_be_told_is_refused(self):
         for args in (["api", ISSUE_COMMENTS, "--frobnicate"], ["-X", "POST", "api", ISSUE_COMMENTS, "-f", "body=" + GOOD], ["--method=POST", "api", ISSUE_COMMENTS],
@@ -465,6 +549,28 @@ class GraphQL(Comments):
             with self.subTest(args):
                 self.passed(self.run_gh(*args), args)
 
+    def test_a_graphql_comment_or_review_is_checked_for_private_words_and_private_nodes_pass(self):
+        self.checker((ROOT / "dot_local/bin/executable_public-text-check").read_text())
+        classes, terms = self.body(public_text_table.render()), self.body("host name\tzebra-host\n")
+        env = dict(AGENT, PUBLIC_TEXT_CLASSES_FILE=classes, PUBLIC_TEXT_TERMS_FILE=terms)
+        secret = GOOD.replace("the last push", "zebra-host")
+        pub = self.graphql(mutation("addComment", args='subjectId: "NODE_PUBLIC", body: $b'), "-f", "b=" + secret)
+        priv = self.graphql(mutation("addComment", args='subjectId: "NODE_PRIVATE", body: $b'), "-f", "b=" + secret)
+        unknown = self.graphql(mutation("addComment", args='subjectId: "NODE_UNKNOWN", body: $b'), "-f", "b=" + secret)
+        unknown_clean = self.graphql(mutation("addComment", args='subjectId: "NODE_UNKNOWN", body: $b'), "-f", "b=" + GOOD)
+        done = self.run_gh(*pub, env=env)
+        self.refused(done, "its text was not passed", "for o/r", "host name")
+        self.assertNotIn("zebra", done.stderr)
+        self.passed(self.run_gh(*priv, env=env), priv)
+        self.refused(self.run_gh(*unknown, env=env), "host name")      # unreadable node fails closed (checked as public)
+        self.passed(self.run_gh(*unknown_clean, env=env), unknown_clean)
+        self.passed(self.run_gh(*pub, env=dict(env, PUBLIC_TEXT_SKIP="made-up")), pub)
+        # Inline review comments and threads in addPullRequestReview are checked too.
+        review_q = 'mutation($b: String!, $c: String!) { addPullRequestReview(input: {pullRequestId: "NODE_PUBLIC", event: COMMENT, body: $b, comments: [{path: "a.py", position: 1, body: $c}]}) { clientMutationId } }'
+        self.refused(self.run_gh(*self.graphql(review_q, "-f", "b=" + GOOD, "-f", "c=On zebra-host."), env=env), "host name")
+        self.passed(self.run_gh(*self.graphql(review_q, "-f", "b=" + GOOD, "-f", "c=Clean note."), env=env), self.graphql(review_q, "-f", "b=" + GOOD, "-f", "c=Clean note."))
+        self.assertNotIn("zebra", json.dumps(self.policy_log()))
+
     def test_the_mutation_reader_agrees_with_the_bash_hooks(self):
         """gh_surface.mutation_fields reads the same documents for the Bash hook. Two readers, since each is installed without the other, so one table holds them together."""
         sys.path.insert(0, str(ROOT / "dot_local/share/agent-harness/hooks"))
@@ -605,19 +711,24 @@ class Switch(Comments):
 class Log(Comments):
     def test_every_covered_call_is_one_line_with_its_outcome_reason_and_marker_and_never_the_text(self):
         path = self.body(BARE)
-        for args, env, want in ((["pr", "comment", "5", "--body", BARE], AGENT, ("refused", "no-header", True)), (["pr", "comment", "5", "--body", GOOD], AGENT, ("allowed", "header", True)),
-                                (["pr", "comment", "5", "--body", BARE], {}, ("allowed", "no-marker", False)), (["pr", "comment", "5", "--body", GOOD], {}, ("allowed", "header", False)),
-                                (["pr", "comment", "5", "-F", "-"], AGENT, ("refused", "unreadable-text", True)), (["pr", "comment", "5", "-F", "-"], {}, ("allowed", "no-marker", False)),
-                                (["api", "graphql", "-F", "query=@-"], AGENT, ("refused", "unreadable-call", True)), (["pr", "close", "5", "-c", BARE], AGENT, ("refused", "no-header", True)),
-                                (["api", ISSUE_COMMENTS, "-F", "body=@" + path], AGENT, ("refused", "no-header", True))):
+        for args, env, want in ((["pr", "comment", "5", "--body", BARE], AGENT, [("agent-header", "refused", "no-header", True)]),
+                                (["pr", "comment", "5", "--body", GOOD], AGENT, [("agent-header", "allowed", "header", True), ("private-words", "allowed", "read", True)]),
+                                (["pr", "comment", "5", "--body", BARE], {}, [("agent-header", "allowed", "no-marker", False)]),
+                                (["pr", "comment", "5", "--body", GOOD], {}, [("agent-header", "allowed", "header", False)]),
+                                (["pr", "comment", "5", "-F", "-"], AGENT, [("agent-header", "refused", "unreadable-text", True)]),
+                                (["pr", "comment", "5", "-F", "-"], {}, [("agent-header", "allowed", "no-marker", False)]),
+                                (["api", "graphql", "-F", "query=@-"], AGENT, [("agent-header", "refused", "unreadable-call", True)]),
+                                (["pr", "close", "5", "-c", BARE], AGENT, [("agent-header", "refused", "no-header", True)]),
+                                (["api", ISSUE_COMMENTS, "-F", "body=@" + path], AGENT, [("agent-header", "refused", "no-header", True)])):
             with self.subTest(args=args, env=env):
                 before = len(self.policy_log())
                 self.run_gh(*args, env=dict(env, GH_CALLER="who-test"))
-                (line,) = self.policy_log()[before:]
-                self.assertEqual((line["rule"], line["outcome"], line["reason"], line["marker"]), ("agent-header",) + want)
-                self.assertEqual((line["who"], line["kind"], line["pr"]), ("who-test", None, None))
-                self.assertRegex(line["utc"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
-                self.assertEqual(set(line), {"utc", "rule", "outcome", "class", "kind", "pr", "who", "reason", "marker"})
+                rows = self.policy_log()[before:]
+                self.assertEqual([(line["rule"], line["outcome"], line["reason"], line["marker"]) for line in rows], want)
+                for line in rows:
+                    self.assertEqual((line["who"], line["kind"], line["pr"]), ("who-test", None, None))
+                    self.assertRegex(line["utc"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+                    self.assertEqual(set(line), {"utc", "rule", "outcome", "class", "kind", "pr", "who", "reason", "marker"})
         text = (self.home / ".local/state/gh-wrapper/policy.jsonl").read_text()
         for private in ("SECRETWORD", "Fixed in", "octo-login", str(self.files)):
             self.assertNotIn(private, text)

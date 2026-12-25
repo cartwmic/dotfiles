@@ -396,5 +396,33 @@ class Ruling(Units):
         self.assertEqual([(r["outcome"], r["reason"], r["marker"]) for r in self.rows()], [("refused", "no-header", True), ("allowed", "no-marker", False)])
 
 
+class PrivateWordHelpers(Units):
+    """Pure helpers for finding review inline texts and target repositories."""
+
+    def test_filled_deep_resolves_variables_inside_lists_and_dicts(self):
+        got = K._filled_deep({"input": {"comments": [{"body": K.Variable("c")}, {"body": K.Variable("missing")}]}}, {"c": "hi"})
+        self.assertEqual(got, {"input": {"comments": [{"body": "hi"}, {"body": K.UNKNOWN}]}})
+
+    def test_review_inline_texts_reads_json_and_repeated_fields_and_refuses_unknown(self):
+        self.assertEqual(K._review_inline_texts([{"comments": [{"body": "a"}], "threads": [{"body": "b"}]}]), ["a", "b"])
+        self.assertEqual(K._review_inline_texts([{"comments": K.FileValue(self.file("c.json", '[{"body": "from-file"}]'))}]), ["from-file"])
+        self.unreadable("unreadable-text", "review", K._review_inline_texts, [{"comments": K.FileValue(self.file("bad.json", "not json"))}])
+        flags = [("raw-field", "comments[][body]=first"), ("raw-field", "comments[][body]=second"), ("field", "threads[][body]=@" + self.file("t", "third"))]
+        self.assertEqual(K._review_inline_texts([{"comments": {"": {"body": "second"}}}], flags), ["second", "first", "third"])
+        for bad in ({"comments": K.UNKNOWN}, {"comments": [K.UNKNOWN]}, {"comments": [{"body": K.UNKNOWN}]}, {"threads": [{"body": []}]}):
+            self.unreadable("unreadable-text", "review", K._review_inline_texts, [bad])
+
+    def test_node_repo_and_host_matching(self):
+        self.assertEqual(K._node_repo({"data": {"node": {"repository": {"nameWithOwner": "o/r"}}}}), "o/r")
+        for bad in (None, {}, {"data": None}, {"data": {"node": None}}, {"data": {"node": {"repository": None}}}, {"data": {"node": {"repository": {"nameWithOwner": "bad"}}}}):
+            self.assertEqual(K._node_repo(bad), K.UNKNOWN_REPO, bad)
+        self.assertTrue(K._same_host("github.com", {}))
+        self.assertTrue(K._same_host("api.github.com", {}))
+        self.assertFalse(K._same_host("ghe.example", {}))
+        self.assertTrue(K._same_host("ghe.example", {"GH_HOST": "ghe.example"}))
+        self.assertEqual(K._endpoint_host("https://api.github.com/repos/o/r/issues/5/comments", [], {}), "github.com")
+        self.assertEqual(K._endpoint_host("repos/o/r/issues/5/comments", [("hostname", "ghe.example")], {}), "ghe.example")
+
+
 if __name__ == "__main__":
     unittest.main()
