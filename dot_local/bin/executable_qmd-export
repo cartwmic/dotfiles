@@ -281,7 +281,7 @@ def t3_db_path():
     return os.environ.get("QMD_EXPORT_T3_DB") or os.path.join(os.path.expanduser("~"), ".t3", "userdata", "statev2.sqlite")
 
 
-def open_t3_index(path):
+def open_t3_index(path, state=None):
     """Open T3's state db read-only and build {driver: {nativeId: info}} without holding all message bodies in RAM.
     Each info carries a per-thread msgDigest (streamed once) and loadMessages() to fetch only that thread's user messages
     on demand when rendering a changed session. Returns (index, db_or_None). A missing, unreadable or foreign-schema db
@@ -293,7 +293,10 @@ def open_t3_index(path):
     except sqlite3.Error:
         return {}, None
     try:
-        return _t3_index(db), db
+        db.execute("BEGIN")  # Read the event boundary and digests from the same snapshot.
+        index = _t3_index(db, state)
+        db.rollback()  # Release the reader before walking source files.
+        return index, db
     except sqlite3.Error:
         db.close()
         return {}, None
@@ -328,7 +331,48 @@ def _t3_thread_messages(db, tid):
         return []
 
 
-def _t3_index(db):
+def message_digests(db, versions, state):
+    """Reuse digests between daily sweeps only when T3 can identify changed threads."""
+    now = time.time()
+    cache = (state or {}).get("t3_digests", {})
+    last = cache.get("sequence")
+    full = cache.get("full", 0)
+    try:
+        end = db.execute("SELECT max(sequence) FROM orchestration_events").fetchone()[0]
+    except sqlite3.OperationalError:
+        end = None  # Older databases have no event stream.
+    incremental = end is not None and last is not None and last <= end and 0 <= now - full < 86400
+    saved = {}
+    if incremental:
+        changed = {row[0] for row in db.execute(
+            "SELECT DISTINCT stream_id FROM orchestration_events NOT INDEXED WHERE sequence > ?", (last,))}
+        for tid, (updated, digest) in cache["threads"].items():
+            if tid in versions and versions[tid] == updated and tid not in changed:
+                saved[tid] = digest
+
+    query = ("SELECT thread_id, created_at, json_extract(payload_json, '$.text'), json_extract(payload_json, '$.createdBy') "
+             "FROM orchestration_v2_projection_messages WHERE role = 'user' AND streaming = 0 ")
+    order = "ORDER BY thread_id, created_at, message_id"
+    if incremental:
+        rows = (row for tid in versions.keys() - saved.keys()
+                for row in db.execute(query + "AND thread_id = ? " + order, (tid,)))
+    else:
+        rows = db.execute(query + order)
+    hashes = {}
+    for tid, at, text, by in rows:
+        if tid not in versions:
+            continue
+        if tid not in hashes:
+            hashes[tid] = hashlib.sha1()
+        hashes[tid].update(("%s\0%s\0%s\n" % (at or "", "owner" if by == "user" else "agent", text or "")).encode("utf-8", "replace"))
+    digests = {tid: hashes[tid].hexdigest() if tid in hashes else saved.get(tid, "") for tid in versions}
+    if state is not None:
+        state["t3_digests"] = {"sequence": end, "full": full if incremental else now,
+                               "threads": {tid: [updated, digests[tid]] for tid, updated in versions.items()}}
+    return digests
+
+
+def _t3_index(db, state=None):
     titles = dict(db.execute("SELECT thread_id, title FROM orchestration_v2_projection_threads"))
     projects = dict(db.execute("SELECT project_id, title FROM projection_projects"))
     threads = db.execute(
@@ -338,26 +382,15 @@ def _t3_index(db):
         "JOIN orchestration_v2_projection_threads t ON t.thread_id = p.thread_id "
         "WHERE p.driver IN ('claudeAgent', 'codex', 'cursor', 'antigravity') "
         "AND json_extract(p.payload_json, '$.nativeThreadRef.nativeId') IS NOT NULL").fetchall()
-    wanted_tids = {tid for _, tid, *_ in threads}
-    # Stream user messages one row at a time into a 20-byte SHA-1 per thread so all message bodies are never held in RAM.
-    digests = {}
-    for tid, at, text, by in db.execute(
-            "SELECT thread_id, created_at, json_extract(payload_json, '$.text'), json_extract(payload_json, '$.createdBy') "
-            "FROM orchestration_v2_projection_messages WHERE role = 'user' AND streaming = 0 ORDER BY thread_id, created_at, message_id"):
-        if tid not in wanted_tids:
-            continue
-        h = digests.get(tid)
-        if h is None:
-            h = digests[tid] = hashlib.sha1()
-        h.update(("%s\0%s\0%s\n" % (at or "", "owner" if by == "user" else "agent", text or "")).encode("utf-8", "replace"))
+    versions = {tid: updated for _, tid, _, _, _, updated, _ in threads}
+    digests = message_digests(db, versions, state)
     index = {}
     for driver, tid, nid, title, pid, updated, parent in threads:
-        h = digests.get(tid)
         info = {
             "threadId": tid,
             "title": title or "",
             "updatedAt": updated,
-            "msgDigest": h.hexdigest() if h is not None else "",
+            "msgDigest": digests[tid],
             "loadMessages": lambda _db=db, _tid=tid: _t3_thread_messages(_db, _tid),
         }
         if projects.get(pid):
@@ -1055,7 +1088,7 @@ def main(argv=None):
                 state = json.load(f)
         except (OSError, ValueError):
             state = {}
-    t3, t3_db = open_t3_index(t3_db_path())   # read-only; message bodies are streamed to digests and loaded per rendered thread
+    t3, t3_db = open_t3_index(t3_db_path(), state)   # read-only; message bodies are streamed to digests and loaded per rendered thread
     res = {}
     roots = {
         "sessions": a.sessions_root,
