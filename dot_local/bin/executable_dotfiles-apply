@@ -677,26 +677,37 @@ def changed_in_commit(commit, source):
     return set(git(source, "diff-tree", "--no-commit-id", "--name-only", "-r", "--root", commit).stdout.splitlines())
 
 
-def install_status(commit, source, entries=None):
-    """(checkout_head, changed_always_run_scripts) if `commit` is in checkout HEAD and nothing it changed is still pending by `chezmoi status` NOW, else None."""
-    if git(source, "merge-base", "--is-ancestor", commit, "HEAD", check=False).returncode != 0:
+def install_status(commit, source, entries=None, head=None):
+    """(checkout_head, pending_paths, changed_always_run_scripts) if `commit` is in `head` and none of its edited source files is pending by `chezmoi status` NOW, else None.
+    Reads `HEAD` before and after `pending()` when not supplied, so an advancing checkout never pairs a stale pending list with a newer `HEAD`."""
+    if head is None:
+        head = git(source, "rev-parse", "HEAD").stdout.strip()
+        if git(source, "merge-base", "--is-ancestor", commit, head, check=False).returncode != 0:
+            return None
+        entries = pending()
+        if git(source, "rev-parse", "HEAD").stdout.strip() != head:
+            return None
+    elif git(source, "merge-base", "--is-ancestor", commit, head, check=False).returncode != 0:
         return None
     changed = changed_in_commit(commit, source)
-    entries = pending() if entries is None else entries
     if entries:
-        if any(path.startswith((".chezmoidata", ".chezmoitemplates", ".chezmoi.")) for path in changed):
+        if any(path.startswith(".chezmoi") for path in changed):
             return None
         for _, dest in entries:
             found = chezmoi("source-path", dest, check=False)
             if found.returncode != 0 or os.path.relpath(found.stdout.strip(), source) in changed:
                 return None
-    head = git(source, "rev-parse", "HEAD").stdout.strip()
+    still = [dest for _, dest in entries]
     always = sorted(path for path in changed if os.path.basename(path).startswith(("run_after_", "run_before_")))
-    return head, always
+    return head, still, always
 
 
-def always_note(always):
-    return " Always-run script(s) in this change: %s (check whether a full apply ran them)." % ", ".join(always) if always else ""
+def status_sentence(asked, commit, head, still, always):
+    base = "the files of %s (%s) are installed here (commit %s)" % (asked, commit[:12], head[:12])
+    items = [*still, *always]
+    if items:
+        return "%s; still pending: %s; scripts and templates that read other files are not checked." % (base, ", ".join(items))
+    return base + "; scripts and templates that read other files are not checked."
 
 
 def register_wait(raw, source, wake_record):
@@ -709,13 +720,13 @@ def register_wait(raw, source, wake_record):
     path = waiter_path(thread, commit)
     status = install_status(commit, source)
     if status:
-        head, always = status
+        head, still, always = status
         try:
             os.unlink(path)
         except FileNotFoundError:
             pass
         wake_record.update(outcome="already-installed", installed_commit=head)
-        print("dotfiles-apply: %s (%s) is already installed here (commit %s).%s" % (asked, commit[:12], head[:12], always_note(always)))
+        print("dotfiles-apply: " + status_sentence(asked, commit, head, still, always))
         return 0
     os.makedirs(waiters_dir(), exist_ok=True)
     tmp = path + ".tmp.%d" % os.getpid()
@@ -728,7 +739,7 @@ def register_wait(raw, source, wake_record):
 
 
 def deliver_wakes(source):
-    """For each waiter file whose commit is now installed in `source` with nothing of it pending, send one wake and delete the file."""
+    """For each waiter file whose commit is now installed in `source` with none of its edited files pending, send one wake and delete the file."""
     wdir = waiters_dir()
     try:
         names = sorted(name for name in os.listdir(wdir) if name.endswith(".json"))
@@ -736,7 +747,10 @@ def deliver_wakes(source):
         return 0
     if not names:
         return 0
+    head = git(source, "rev-parse", "HEAD").stdout.strip()
     entries = pending()
+    if git(source, "rev-parse", "HEAD").stdout.strip() != head:
+        return 0   # checkout moved mid-scan: skip this pass rather than pairing old status with a newer HEAD
     t3 = shutil.which("t3") or os.environ.get("T3CODE_CLI_PATH") or os.path.expanduser("~/.t3/bin/t3")
     for name in names:
         path = os.path.join(wdir, name)
@@ -747,12 +761,12 @@ def deliver_wakes(source):
             continue
         if not isinstance(w, dict) or not isinstance(w.get("thread"), str) or not isinstance(w.get("commit"), str):
             continue
-        status = install_status(w["commit"], source, entries)
+        status = install_status(w["commit"], source, entries, head)
         if not status:
             continue
-        head, always = status
+        head_out, still, always = status
         asked = w.get("asked") or w["commit"][:12]
-        text = "[dotfiles-apply] %s (%s) is installed here (commit %s).%s" % (asked, w["commit"][:12], head[:12], always_note(always))
+        text = "[dotfiles-apply] " + status_sentence(asked, w["commit"], head_out, still, always)
         began = time.time()
         try:
             done = subprocess.run([t3, "thread", "send", w["thread"], "-"], input=text, capture_output=True, text=True, errors="replace", timeout=WAKE_SEND_TIMEOUT)
@@ -766,7 +780,7 @@ def deliver_wakes(source):
                 pass
         write_wake_record({"ts": utc_now(), "action": "wake", "outcome": "sent" if ok else "retry", "exit": 0 if ok else 1,
                            "duration_ms": round((time.time() - began) * 1000), "thread": w["thread"], "asked": asked,
-                           "commit": w["commit"], "installed_commit": head, "caller": caller(), "reason": reason})
+                           "commit": w["commit"], "installed_commit": head_out, "caller": caller(), "reason": reason})
     return 0
 
 

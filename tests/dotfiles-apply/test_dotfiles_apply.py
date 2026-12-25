@@ -1220,10 +1220,10 @@ with open({str(sends_log)!r}, "a", encoding="utf-8") as handle:
         self.assertEqual([s["thread"] for s in self.t3_sends()], ["lead-1"])
         self.assertIn("#12", self.t3_sends()[0]["text"])
         self.assertEqual(self.waiters(), [])
-        # Asking again after install says already installed and writes no waiter file.
+        # Asking again after install says installed and writes no waiter file.
         r2 = self.apply("--wake-when-installed", "#12", T3CODE_THREAD_ID="lead-2")
         self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
-        self.assertIn("is already installed here", r2.stdout)
+        self.assertIn("are installed here", r2.stdout)
         self.assertEqual(self.waiters(), [])
 
     def test_wake_when_installed_refuses_open_closed_unmerged_and_missing_thread(self):
@@ -1255,11 +1255,36 @@ with open({str(sends_log)!r}, "a", encoding="utf-8") as handle:
         # Applying only .a leaves .b (from change) pending -> no wake yet.
         self.assertEqual(self.apply("--contains", later, "--leave-pending", ".b", "--leave-pending", ".c", ".a").returncode, 0)
         self.assertEqual(self.t3_sends(), [])
-        # Applying .b while unrelated .c stays pending -> wakes immediately and notes the always-run script!
+        # Applying .b while unrelated .c stays pending -> wakes immediately and states what is still pending + what is not checked.
         self.assertEqual(self.apply("--contains", later, "--leave-pending", ".c", ".b").returncode, 0)
         self.assertEqual([s["thread"] for s in self.t3_sends()], ["lead-p"])
+        self.assertIn("still pending:", self.t3_sends()[0]["text"])
+        self.assertIn(".c", self.t3_sends()[0]["text"])
         self.assertIn("run_after_20_always.sh", self.t3_sends()[0]["text"])
+        self.assertIn("scripts and templates that read other files are not checked", self.t3_sends()[0]["text"])
         self.assertEqual(self.waiters(), [])
+
+    def test_deliver_wakes_skips_when_checkout_advances_during_status_scan(self):
+        self.install_t3_send()
+        self.write("dot_a", "v2\n")
+        change = self.commit("v2")
+        self.assertEqual(self.apply("--wake-when-installed", change, T3CODE_THREAD_ID="lead-race").returncode, 0)
+        # Wrap chezmoi so `chezmoi status` runs on the clean base checkout and advances src HEAD to `change` right before returning.
+        real_shim = (self.bin / "chezmoi").read_text()
+        self.install("chezmoi", f"""#!/bin/sh
+if [ "$2" = "status" ] || echo "$*" | grep -q " status "; then
+  "{self.bin / 'chezmoi-orig'}" "$@"
+  rc=$?
+  git -C "{self.src}" checkout -q "{change}"
+  exit $rc
+fi
+exec "{self.bin / 'chezmoi-orig'}" "$@"
+""")
+        (self.bin / "chezmoi-orig").write_text(real_shim)
+        (self.bin / "chezmoi-orig").chmod(0o755)
+        self.assertEqual(self.apply("--deliver-wakes").returncode, 0)
+        self.assertEqual(self.t3_sends(), [], "must not wake when checkout moved mid-scan")
+        self.assertEqual(len(self.waiters()), 1)
 
     def test_failed_send_keeps_waiter_file_and_deliver_wakes_retries_and_deletes_it(self):
         self.install_t3_send(ok=False)

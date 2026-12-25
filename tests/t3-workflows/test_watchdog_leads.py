@@ -91,7 +91,7 @@ same(await who(300), [], '5 hours later, still waiting for install');
 // The change is installed -> dotfiles-apply wakes `one` directly and clears the waiter.
 execFileSync('python3', [applyBin, '--contains', change, '.a'], {env: applyEnv});
 const woken = fs.readFileSync(wakeFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
-same([woken.length, woken[0].thread, woken[0].text.includes(`${change.slice(0, 12)}`) && woken[0].text.includes('is installed here')], [1, 'one', true], 'install woke lead one');
+same([woken.length, woken[0].thread, woken[0].text.includes(`${change.slice(0, 12)}`) && woken[0].text.includes('are installed here')], [1, 'one', true], 'install woke lead one');
 // The wake starts `one`'s next turn (running -> completed) and `one` goes on by itself.
 chats.one.turns.push([woken[0].text, 'running']);
 same(await who(305), [], 'running its resumed turn');
