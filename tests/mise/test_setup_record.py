@@ -6,6 +6,8 @@ to MISE_LOG_FILE. Run: python3 -m unittest discover -s tests/mise
 """
 import json
 import os
+import pty
+import select
 import shutil
 import subprocess
 import tempfile
@@ -161,10 +163,89 @@ class SetupRecordTest(unittest.TestCase):
     def test_an_unwritable_record_or_temp_folder_does_not_stop_the_setup(self):
         for extra in ({"XDG_STATE_HOME": "/dev/null/state"}, {"TMPDIR": "/dev/null/tmp"}):
             with self.subTest(extra=extra):
-                r, _ = self.run_script(**extra)
+                r, records = self.run_script(**extra)
                 self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(records, [])
                 self.assertIn("rust ready", r.stdout)
                 self.assertEqual([l for l in r.stderr.splitlines() if " INFO: " not in l], [])
+
+    def test_large_output_on_both_streams_does_not_deadlock(self):
+        rust = (
+            "i=0; while [ $i -lt 1500 ]; do i=$((i+1)); "
+            "printf 'stdout-%04d-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n' $i; "
+            "printf 'stderr-%04d-yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\\n' $i >&2; "
+            "done; exit 5"
+        )
+        r, records = self.run_script(rust=rust)
+        self.assertEqual(r.returncode, 5)
+        out_lines = [l for l in r.stdout.splitlines() if l.startswith("stdout-")]
+        err_lines = [l for l in r.stderr.splitlines() if l.startswith("stderr-")]
+        self.assertEqual(len(out_lines), 1500)
+        self.assertEqual(len(err_lines), 1500)
+        self.assertTrue(out_lines[-1].startswith("stdout-1500-"))
+        self.assertTrue(err_lines[-1].startswith("stderr-1500-"))
+        (failed,) = [s for s in records if s["step"] == "install-rust"]
+        self.assertEqual((failed["result"], failed["status"]), ("failed", 5))
+        kept = failed["last_lines"].splitlines()
+        self.assertEqual(len(kept), 20)
+        self.assertTrue(all(l.startswith(("stdout-", "stderr-")) for l in kept))
+        self.assertTrue(any(l.startswith(("stdout-1500-", "stderr-1500-")) for l in kept))
+
+    def test_terminal_run_records_failed_step_and_keeps_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home, scratch = root / "home", root / "scratch"
+            home.mkdir()
+            scratch.mkdir()
+            env = {
+                "HOME": str(home),
+                "PATH": "/usr/bin:/bin",
+                "TMPDIR": str(scratch),
+                "MISE_TASK_NAME": "tty-step",
+            }
+            cmd = (
+                "i=0; while [ $i -lt 500 ]; do i=$((i+1)); "
+                "printf 'tty-out-%04d-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n' $i; "
+                "printf 'tty-err-%04d-yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\\n' $i >&2; "
+                "done; echo tty-out-last; echo tty-err-last >&2; exit 4"
+            )
+            master, slave = pty.openpty()
+            try:
+                p = subprocess.Popen(
+                    ["sh", str(REPO / "scripts/setup-step.sh"), "--task", cmd],
+                    stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True,
+                )
+            finally:
+                os.close(slave)
+            chunks = []
+            try:
+                while True:
+                    ready, _, _ = select.select([master], [], [], 10)
+                    if not ready:
+                        break
+                    try:
+                        data = os.read(master, 4096)
+                    except OSError:
+                        break
+                    if not data:
+                        break
+                    chunks.append(data)
+            finally:
+                os.close(master)
+            rc = p.wait(timeout=15)
+            output = b"".join(chunks).decode("utf-8", errors="replace").replace("\r\n", "\n")
+            self.assertEqual(rc, 4)
+            self.assertEqual(len([l for l in output.splitlines() if l.startswith("tty-out-0")]), 500)
+            self.assertEqual(len([l for l in output.splitlines() if l.startswith("tty-err-0")]), 500)
+            self.assertIn("tty-out-last", output)
+            self.assertIn("tty-err-last", output)
+            log = home / ".local/state/mise-bootstrap/steps.jsonl"
+            (record,) = [json.loads(line) for line in log.read_text().splitlines()]
+            self.assertEqual((record["step"], record["result"], record["status"]), ("tty-step", "failed", 4))
+            kept = record["last_lines"].splitlines()
+            self.assertEqual(len(kept), 20)
+            self.assertEqual(kept[-2:], ["tty-out-last", "tty-err-last"])
+            self.assertEqual(list(scratch.iterdir()), [], "a temporary log was left behind")
 
 
 if __name__ == "__main__":

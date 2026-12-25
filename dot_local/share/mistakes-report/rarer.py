@@ -216,7 +216,7 @@ OUTCOMES = ("right", "wrong", "no-answer", "no-grade")
 
 
 def pick_run(r):
-    if pw.text(r, "workflow") != "agent-cases" or pw.text(r, "action") != "case":
+    if pw.text(r, "workflow") != "agent-cases" or pw.text(r, "action") != "case" or pw.text(r, "why") == "building":
         return None
     version = str(r["version"]) if type(r["version"]) is int else pw.text(r, "version")
     row = Run(pw.when(r.get("utc") or r["ts"]), pw.text(r, "agent"), pw.text(r, "case"), version, pw.text(r, "key"), pw.one_of(pw.text(r, "outcome"), OUTCOMES))

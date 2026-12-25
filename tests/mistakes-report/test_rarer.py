@@ -335,6 +335,12 @@ class AgentsTest(unittest.TestCase):
         self.assertEqual((a["changes"], a["differed"]), (1, 1))
         self.assertEqual(agents(three("v1", 9, "wrong", "right"), three("v2", 8, "right", "wrong"))["differed"], 0)
 
+    def test_imported_building_rows_are_skipped_on_the_page(self):
+        building = [{**r, "why": "building"} for r in run("building-alone", "v1", 1, a="right") + run("building-alone", "v2", 1, a="wrong")]
+        a = agents(run("lead", "v1", 1, a="right"), building)
+        self.assertEqual([row[0] for row in a["table"]], ["lead"])
+        self.assertEqual(a["changes"], 0)
+
     def test_what_is_a_change(self):
         first = run("lead", "v1", 9, a="right")
         same_key = [{**r, "key": "k-v1"} for r in run("lead", "v2", 8, a="right")]

@@ -14,6 +14,14 @@ fi
 if [ -d "$HOME/.local/share/agent-kit/bin" ]; then
   path=(${path:#"$HOME/.local/share/agent-kit/bin"} "$HOME/.local/share/agent-kit/bin")
 fi
+# Compiled Blood binaries stay ahead of ~/.local/bin (and behind op-shim and gh-wrapper) on personal desktops.
+if [ -d "$HOME/.local/share/blood/bin" ]; then
+  path=("$HOME/.local/share/blood/bin" ${path:#"$HOME/.local/share/blood/bin"})
+  path=("$HOME/.local/share/op-shim" ${path:#"$HOME/.local/share/op-shim"})
+  if [ -d "$HOME/.local/share/gh-wrapper/bin" ]; then
+    path=("$HOME/.local/share/gh-wrapper/bin" ${path:#"$HOME/.local/share/gh-wrapper/bin"})
+  fi
+fi
 {{ else -}}
 # The kit's `workflows` and `lean-change` wrappers go ahead of the Rust `lean-change` shim. The directory exists only where the kit's files were applied
 # (agentKit.enabled, personal by default). ~/.zprofile does it again for login shells and the mise config's [env] keeps it first where mise is active.

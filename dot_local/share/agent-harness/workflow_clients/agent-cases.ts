@@ -132,16 +132,22 @@ async function planCases(request: CasesRequest): Promise<Plan> {
       }
       return { old: "", oldLabel: "" };
     };
-    for (const { model, effort, label } of models) for (const [i, item] of list.cases.entries()) {
-      const keys = made.map(all => keyOf(all[i], model.model, effort, item)), now = keys.at(-1)!;
-      const before = request.base ? { old: keys[0], oldLabel: label } : await earlier(item.id, now, model.model);
-      let runs = 0;
-      for (const [v, key] of keys.entries()) if (missing(rows, key) && !plan.jobs.some(job => job.key === key)) {
-        runs += missing(rows, key);
-        plan.jobs.push({ key, runs: missing(rows, key), agent: list.agent, id: item.id, control: item.control, right: item.right, at: item.at ?? null,
-          tools: list.tools, repo: list.repo, version: versions[v], prompt: made[v][i], model, effort, label });
+    for (const { model, effort, label } of models) {
+      const group: Entry[] = [];
+      let ranAny = false;
+      for (const [i, item] of list.cases.entries()) {
+        const keys = made.map(all => keyOf(all[i], model.model, effort, item)), now = keys.at(-1)!;
+        const before = request.base ? { old: keys[0], oldLabel: label } : await earlier(item.id, now, model.model);
+        let runs = 0;
+        for (const [v, key] of keys.entries()) if (missing(rows, key) && !plan.jobs.some(job => job.key === key)) {
+          runs += missing(rows, key);
+          plan.jobs.push({ key, runs: missing(rows, key), agent: list.agent, id: item.id, control: item.control, right: item.right, at: item.at ?? null,
+            tools: list.tools, repo: list.repo, version: versions[v], prompt: made[v][i], model, effort, label });
+        }
+        ranAny ||= runs > 0;
+        group.push({ agent: list.agent, id: item.id, control: item.control, label, now, ...before });
       }
-      if (request.base || runs) plan.entries.push({ agent: list.agent, id: item.id, control: item.control, label, now, ...before });
+      if (request.base || ranAny) plan.entries.push(...group);
     }
   });
   return plan;

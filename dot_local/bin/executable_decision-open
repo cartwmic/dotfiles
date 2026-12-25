@@ -17,7 +17,7 @@ If so it starts nothing: it logs the gate's line as the recommendation (gate-rec
 If the check itself fails, the card opens anyway and a dup-check-error row says so (not a -failed name: the watchdog counts those as failures).
 
 When `item` is a Plane item key (`PROJ-N`) and `links` contains one or more shartifacts page URLs, a fresh reader (`words_check.py`)
-compares each page against the owner's T3 messages linked on that board item before opening the card. What the reader finds goes to
+compares the linked page(s) together against the owner's T3 messages linked on that board item before opening the card. What the reader finds goes to
 the author first (exit 64, `refused-missing-words`) so they can repair the page. If the author re-runs with `--send-with-missing`
 after seeing that refusal and something is still missing, the card opens with one short `missing` line; when nothing is missing,
 nothing is added. If the fresh reader fails or takes over 60 seconds, the card still opens and the log records `reader_error`; on

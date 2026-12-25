@@ -113,6 +113,21 @@ const sameHead = commit('o/rules', { 'notes.md': 'unrelated' });
 eq((await planCases({ repo: 'o/rules', base: worseHead, head: sameHead })).entries, []);
 """)
 
+    def test_a_retry_still_warns_about_a_completed_control_that_got_worse(self):
+        self.scenario(r"""
+commit('o/rules', { 'lead.md': 'Say carry on\nSay compare' });
+commit('o/lists', { 'agent-cases/lead.json': list() });
+await start();
+// Next main breaks the control (0 of 3) while board misses one run; the retry must still warn about the control.
+commit('o/rules', { 'lead.md': 'Say compare' });
+const miss = path.join(tmpRoot, 'miss'); fs.writeFileSync(miss, '');
+claude(`(prompt.includes('two parts') && !fs.readFileSync(${JSON.stringify(miss)}, 'utf8') ? (fs.writeFileSync(${JSON.stringify(miss)}, '1'), { is_error: true, result: '' }) : { result: said, total_cost_usd: 0.01, num_turns: 2 })`);
+await start();
+has(last().text, 'Worse: lead, quiet, claude-sonnet-5-5 high is a control case.');
+await start();
+has(last().text, 'lead, quiet (control), claude-sonnet-5-5 high: 3 of 3 right before, 0 of 3 right now', 'Worse: lead, quiet, claude-sonnet-5-5 high is a control case.');
+""")
+
     def test_only_the_agents_whose_prompts_differ_are_compared(self):
         self.scenario(r"""
 const old = commit('o/rules', { 'lead.md': 'Say a', 'other.md': 'Say b' });
