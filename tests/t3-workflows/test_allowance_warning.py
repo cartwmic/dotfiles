@@ -216,6 +216,65 @@ same([row().test, scans().length], [true, 0], 'it is on the log as a test, and n
 same((await scan()).texts.length, 1, 'the real warning still comes, in the same hour');
 """)
 
+    def test_slot_open_wake_fires_on_settled_lead_and_room_return_with_dedupe_and_off_switch(self):
+        run("slot-wake", r"""
+const { execFileSync } = require('node:child_process');
+const dbPath = path.join(tmpRoot, 'slot.sqlite');
+process.env.WATCHDOG_T3_DB = dbPath;
+const sql = (q) => execFileSync('sqlite3', [dbPath, q], { encoding: 'utf8' });
+sql(`
+CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT, deleted_at TEXT, archived_at TEXT, payload_json TEXT);
+CREATE TABLE orchestration_v2_projection_runs (thread_id TEXT, run_id TEXT, status TEXT, ordinal INTEGER, payload_json TEXT);
+CREATE TABLE orchestration_v2_projection_messages (thread_id TEXT, role TEXT, created_at TEXT, payload_json TEXT);
+`);
+const addSettled = (tid, iso) => sql(`INSERT INTO orchestration_v2_projection_threads VALUES ('${tid}', NULL, NULL, '{"createdBy":"agent","lineage":{"parentThreadId":null},"settledAt":"${iso}"}');`);
+const pickFile = path.join(tmpRoot, 'lead-next.json');
+const setPick = (obj) => fs.writeFileSync(pickFile, JSON.stringify(obj));
+const leadNextBin = fakeBin('lead-next', `[ "$1" = "--json" ] || exit 2\ncat '${pickFile}'`);
+const slotRows = () => logRows().filter((r) => r.action === 'slot-open');
+const slotCoordSends = () => sends().filter((s) => s.args.includes(process.env.AGENT_COORDINATOR_THREAD_ID) && s.stdin.includes('[wd-slot-open-'));
+
+// 1. Without WATCHDOG_LEAD_NEXT_BIN present, slot-open wake is a silent no-op.
+process.env.WATCHDOG_LEAD_NEXT_BIN = path.join(tmpRoot, 'missing-lead-next');
+show({ driver: 'antigravity', used: 40, reset: 100 });
+await scan();
+same([slotRows().length, slotCoordSends().length], [0, 0], 'no binary -> silent no-op');
+
+// 2. With binary present and a lead that settled 2 hours ago (old), no spurious wake on first scan.
+process.env.WATCHDOG_LEAD_NEXT_BIN = leadNextBin;
+setPick({ pick: { item: { key: 'AGENT-647', title: 'Lead picking' }, model: { name: 'neon', label: 'Gemini 4 Neon high' } } });
+addSettled('mcp:launch:old', new Date(START - 2 * HOUR).toISOString());
+hour = 1;
+show({ driver: 'antigravity', used: 41, reset: 100 });
+await scan();
+same([slotRows().length, slotCoordSends().length], [0, 0], 'old settlement does not wake');
+
+// 3. A newly settled lead triggers one Coordinator wake, and the next scan with no new edge sends nothing.
+addSettled('mcp:launch:fresh', new Date(START + 1.1 * HOUR).toISOString());
+hour = 1.2;
+await scan();
+same([slotRows().at(-1).outcome, slotRows().at(-1).trigger, slotRows().at(-1).pick_item, slotCoordSends().length], ['told', 'lead-settled', 'AGENT-647', 1], 'newly settled lead wakes Coordinator once');
+if (!slotCoordSends().at(-1).stdin.includes('Slot open (lead-settled): next ready item is AGENT-647')) fail('wake text names trigger and item');
+hour = 1.4;
+await scan();
+same(slotCoordSends().length, 1, 'unchanged next scan sends nothing');
+
+// 4. Room returning (false -> true on antigravity when pace cools or 5h resets) wakes once, and STEWARD_WATCHDOG_SLOT_WAKE=0 suppresses it.
+hour = 2;
+show({ driver: 'antigravity', used: 50, reset: 100 }); // 9 pts in 1h -> negative headroom (room=false)
+await scan();
+hour = 3.6;
+show({ driver: 'antigravity', used: 50.5, reset: 100 }); // 0.5 pts in 1.6h -> positive headroom (room=true!)
+await scan();
+same([slotRows().at(-1).outcome, slotRows().at(-1).trigger, slotCoordSends().length], ['told', 'room-returned:antigravity', 2], 'room flip false -> true wakes Coordinator on the same scan');
+
+fs.writeFileSync(watchdogEnv, 'STEWARD_WATCHDOG_SLOT_WAKE=0\n');
+addSettled('mcp:launch:while-off', new Date(START + 3.7 * HOUR).toISOString());
+hour = 3.8;
+await scan();
+same([slotRows().at(-1).outcome, slotCoordSends().length], ['off', 2], 'off switch suppresses slot-open wake');
+""")
+
 
 if __name__ == "__main__":
     unittest.main()

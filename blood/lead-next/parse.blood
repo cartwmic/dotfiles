@@ -1,0 +1,462 @@
+/// Pure JSON parsers and output formatters for `lead-next`.
+namespace leadnext
+
+pub struct ParseError { pub detail: str }
+
+priv fn opt_nonempty_str(c: std.json.Cursor, key: str) -> Option<str> {
+    try {
+        let raw = c.opt_str(key)?
+        if raw is .Some(s) {
+            let t = s.trim()
+            if t.is_empty() { .None } else { .Some(t) }
+        } else {
+            .None
+        }
+    } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn str_array_field(c: std.json.Cursor, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let _ = try {
+        let .Some(arr_val) = c.opt_field(key)? else { return out }
+        let arr = arr_val
+        while arr.next_elem()? is .Some(el) {
+            let val: Option<str> = try { .Some(el.as_str()?) } catch { std.json.Bad { .. } => .None }
+            if val is .Some(s) {
+                out.push(s)
+            }
+        }
+        true
+    } catch { std.json.Bad { .. } => false }
+    out
+}
+
+/// Parses `plane-item list PROJECT --state Todo --json`.
+pub fn parse_queue_items(text: str) -> Vec<QueueItem> fails { ParseError } {
+    let out: Vec<QueueItem> = []
+    try {
+        let raw = std.bytes.of_str(text)
+        let cur = std.json.Cursor.new(raw)
+        while cur.next_elem()? is .Some(el) {
+            let key = el.str_or("key", "")?
+            if key.is_empty() { continue }
+            out.push(QueueItem {
+                key,
+                title: el.str_or("title", "")?,
+                priority: el.str_or("priority", "none")?,
+                target_date: opt_nonempty_str(el, "target_date"),
+                start_date: opt_nonempty_str(el, "start_date"),
+                labels: str_array_field(el, "labels"),
+                created_at: el.str_or("created_at", "")?,
+            })
+        }
+    } catch { e => fail ParseError { detail: "queue JSON: ${e.format()}" } }
+    out
+}
+
+/// Parses `open-items --json` and returns the uppercase Plane keys currently waiting on the owner.
+pub fn parse_owner_waits(text: str) -> Set<str> fails { ParseError } {
+    let waits: Set<str> = Set.new()
+    try {
+        let raw = std.bytes.of_str(text)
+        let cur = std.json.Cursor.new(raw)
+        while cur.next_elem()? is .Some(el) {
+            let kind = el.str_or("kind", "")?
+            let mover = opt_nonempty_str(el, "mover")
+            let is_owner = kind == "card" || (kind == "gate" && match mover {
+                .None => true,
+                .Some(m) => m == "owner" || m == "unknown",
+            })
+            if !is_owner { continue }
+            if opt_nonempty_str(el, "item") is .Some(item_key) {
+                waits.insert(upper_ascii(item_key))
+            }
+        }
+    } catch { e => fail ParseError { detail: "open-items JSON: ${e.format()}" } }
+    waits
+}
+
+priv fn parse_rotation_entry(el: std.json.Cursor, fallback_name: str) -> Option<RotationEntry> {
+    try {
+        let name = opt_nonempty_str(el, "name") ?? fallback_name
+        let label = el.str_or("label", "")?
+        let instance_id = el.str_or("instanceId", "")?
+        let model = el.str_or("model", "")?
+        if name.is_empty() || instance_id.is_empty() || model.is_empty() { return .None }
+        .Some(RotationEntry {
+            name,
+            label: if label.is_empty() { model.clone() } else { label },
+            instance_id,
+            model,
+            tags: str_array_field(el, "tags"),
+        })
+    } catch { std.json.Bad { .. } => .None }
+}
+
+/// Parses `seat-models.json`. Uses `lead_rotation` when present; otherwise falls back to `lead` + `reviewers` (neon/astra).
+pub fn parse_rotation(text: str) -> Vec<RotationEntry> fails { ParseError } {
+    let out: Vec<RotationEntry> = []
+    try {
+        let raw = std.bytes.of_str(text)
+        let root = std.json.Cursor.new(raw)
+        if root.opt_field("lead_rotation")? is .Some(arr_val) {
+            let arr = arr_val
+            while arr.next_elem()? is .Some(el) {
+                if parse_rotation_entry(el, "") is .Some(e) {
+                    out.push(e)
+                }
+            }
+            if !out.is_empty() { return out }
+        }
+        // Fallback before `lead_rotation` is populated: lead (tagged hard-build when Claude) + non-duplicate reviewers.
+        let seen_drivers: Set<str> = Set.new()
+        if root.opt_field("lead")? is .Some(lead_el) {
+            if parse_rotation_entry(lead_el, "lead") is .Some(entry) {
+                let tags: Vec<str> = if entry.instance_id == "claudeAgent" { [HARD_BUILD_LABEL] } else { [] }
+                let _ = seen_drivers.insert(entry.instance_id.clone())
+                out.push(RotationEntry { name: entry.name, label: entry.label, instance_id: entry.instance_id, model: entry.model, tags })
+            }
+        }
+        if root.opt_field("reviewers")? is .Some(revs_val) {
+            let revs = revs_val
+            while revs.next_elem()? is .Some(el) {
+                if parse_rotation_entry(el, "") is .Some(entry) {
+                    if !seen_drivers.contains(entry.instance_id) {
+                        let _ = seen_drivers.insert(entry.instance_id.clone())
+                        out.push(entry)
+                    }
+                }
+            }
+        }
+    } catch { e => fail ParseError { detail: "seat-models JSON: ${e.format()}" } }
+    out
+}
+
+priv fn parse_allowance_row(el: std.json.Cursor) -> Option<AllowanceRow> {
+    try {
+        let name = el.str_or("name", "")?
+        let state = el.str_or("state", "not known")?
+        let driver = el.str_or("driver", "")?
+        let kind = el.str_or("kind", "")?
+        let scope = el.str_or("scope", "")?
+        let key = el.str_or("key", "")?
+        // Backwards compatibility with older rows that omitted `driver`/`kind`: infer from `name`.
+        let eff_driver = if !driver.is_empty() {
+            driver
+        } else if name.starts_with("Claude ") {
+            "claudeAgent"
+        } else if name.starts_with("Antigravity ") {
+            "antigravity"
+        } else if name.starts_with("Codex ") {
+            "codex"
+        } else {
+            ""
+        }
+        let eff_kind = if !kind.is_empty() {
+            kind
+        } else if name.contains(" weekly ") {
+            "weekly"
+        } else if name.contains(" monthly ") {
+            "monthly"
+        } else {
+            ""
+        }
+        let eff_scope = if !scope.is_empty() {
+            scope
+        } else if name.ends_with(" weekly allowance") || name.ends_with(" monthly allowance") {
+            ""
+        } else {
+            "scoped"
+        }
+        .Some(AllowanceRow {
+            name,
+            key,
+            driver: eff_driver,
+            kind: eff_kind,
+            scope: eff_scope,
+            state,
+            left: el.f64_or("left", 0.0)?,
+            per_hour: el.opt_f64("perHour")?,
+            may_use_per_hour: el.opt_f64("mayUsePerHour")?,
+            headroom_per_hour: el.opt_f64("headroomPerHour")?,
+            session_left: el.opt_f64("sessionLeft")?,
+            session_resets_at: opt_nonempty_str(el, "sessionResetsAt"),
+            resets_at: opt_nonempty_str(el, "resetsAt"),
+            age_minutes: el.opt_f64("ageMinutes")?,
+        })
+    } catch { std.json.Bad { .. } => .None }
+}
+
+/// Scans `workflows.jsonl` lines for the newest non-test `action == "allowances"` row.
+pub fn parse_latest_allowances(jsonl_text: str) -> (Option<str>, Vec<AllowanceRow>) {
+    let last_utc: Option<str> = .None
+    let last_rows: Vec<AllowanceRow> = []
+    for line in jsonl_text.lines() {
+        if !line.contains("\"allowances\"") { continue }
+        let _ = try {
+            let raw = std.bytes.of_str(line)
+            let cur = std.json.Cursor.new(raw)
+            if cur.str_or("action", "")? != "allowances" { continue }
+            if cur.bool_or("test", false)? { continue }
+            let .Some(arr_val) = cur.opt_field("allowances")? else { continue }
+            let arr = arr_val
+            let rows: Vec<AllowanceRow> = []
+            while arr.next_elem()? is .Some(el) {
+                if parse_allowance_row(el) is .Some(r) {
+                    rows.push(r)
+                }
+            }
+            let checked = opt_nonempty_str(cur, "checkedAt")
+            last_utc = if checked.is_some() { checked } else { opt_nonempty_str(cur, "utc") }
+            last_rows = rows
+            true
+        } catch { std.json.Bad { .. } => false }
+    }
+    (last_utc, last_rows)
+}
+
+/// Parses `steward-threads.json` (`{ key: threadId }`) into a set of steward thread IDs.
+pub fn parse_steward_ids(text: str) -> Set<str> {
+    let out: Set<str> = Set.new()
+    let _ = try {
+        let raw = std.bytes.of_str(text)
+        let cur = std.json.Cursor.new(raw)
+        while cur.next_field()? is .Some(f) {
+            let val: Option<str> = try { .Some(f.value.as_str()?) } catch { std.json.Bad { .. } => .None }
+            if val is .Some(tid) {
+                if !tid.is_empty() { let _ = out.insert(tid) }
+            }
+        }
+        true
+    } catch { std.json.Bad { .. } => false }
+    out
+}
+
+/// Computes `net_new(driver) = started_since - settled_since` from `sqlite3 -readonly -json` output.
+pub fn parse_net_new_rows(
+    json_text: str,
+    since_ns: i64,
+    coord_id: str,
+    steward_ids: Set<str>,
+) -> Map<str, i64> {
+    let counts: Map<str, i64> = Map.new()
+    let trimmed = json_text.trim()
+    if trimmed.is_empty() { return counts }
+    let _ = try {
+        let raw = std.bytes.of_str(trimmed)
+        let cur = std.json.Cursor.new(raw)
+        while cur.next_elem()? is .Some(el) {
+            let tid = el.str_or("thread_id", "")?
+            if tid.is_empty() || tid == coord_id || steward_ids.contains(tid) { continue }
+            let driver = el.str_or("driver", "")?
+            if driver.is_empty() { continue }
+            let delta: i64 = 0
+            if opt_nonempty_str(el, "created_at") is .Some(ca) {
+                let started_after = try { std.time.parse_rfc3339(ca)?.ns > since_ns } catch { std.Malformed { .. } => false }
+                if started_after { delta += 1 }
+            }
+            if opt_nonempty_str(el, "settled_at") is .Some(sa) {
+                let settled_after = try { std.time.parse_rfc3339(sa)?.ns > since_ns } catch { std.Malformed { .. } => false }
+                if settled_after { delta -= 1 }
+            }
+            if delta != 0 {
+                let prev = counts.lookup(driver) ?? 0
+                counts.insert(driver, prev + delta)
+            }
+        }
+        true
+    } catch { std.json.Bad { .. } => false }
+    counts
+}
+
+priv fn push_json_str(mut b: std.bytes.Bytes, s: str) {
+    std.json.push_str_with(mut b, s, std.json.PutStrOptions {})
+}
+
+priv fn push_opt_json_str(mut b: std.bytes.Bytes, opt: Option<str>) {
+    match opt {
+        .Some(s) => push_json_str(mut b, s),
+        .None => b.push_str("null"),
+    }
+}
+
+/// Serializes `PickReport` as JSON matching the `wakeOnSlotOpen` contract.
+pub fn format_json(report: PickReport) -> str {
+    let b = std.bytes.Bytes.with_capacity(1024)
+    b.push_str("{\"pick\":")
+    match report.pick {
+        .None => b.push_str("null"),
+        .Some(p) => {
+            b.push_str("{\"item\":{\"key\":")
+            push_json_str(mut b, p.item.key)
+            b.push_str(",\"title\":")
+            push_json_str(mut b, p.item.title)
+            b.push_str(",\"priority\":")
+            push_json_str(mut b, p.item.priority)
+            b.push_str(",\"targetDate\":")
+            push_opt_json_str(mut b, p.item.target_date)
+            b.push_str(",\"waitingSince\":")
+            push_json_str(mut b, p.item.created_at)
+            b.push_str("},\"model\":{\"name\":")
+            push_json_str(mut b, p.model.name)
+            b.push_str(",\"label\":")
+            push_json_str(mut b, p.model.label)
+            b.push_str(",\"instanceId\":")
+            push_json_str(mut b, p.model.instance_id)
+            b.push_str(",\"model\":")
+            push_json_str(mut b, p.model.model)
+            b.push_str(",\"accountKey\":")
+            push_json_str(mut b, p.model.account_key)
+            b.push_str(",\"headroomPerHour\":")
+            b.push_str(fmt_f2(p.model.headroom_per_hour))
+            b.push_str(",\"coldStart\":")
+            b.push_str(if p.model.cold_start { "true" } else { "false" })
+            b.push_str("}}")
+        },
+    }
+    b.push_str(",\"readingUtc\":")
+    push_opt_json_str(mut b, report.reading_utc)
+    b.push_str(",\"ownerWaitCount\":")
+    b.push_u64(report.owner_wait_count)
+    b.push_str(",\"waiting\":[")
+    for i in 0..report.waiting.len() {
+        if i > 0 { b.push_byte(',') }
+        let w = report.waiting[i]
+        b.push_str("{\"key\":")
+        push_json_str(mut b, w.key)
+        b.push_str(",\"title\":")
+        push_json_str(mut b, w.title)
+        b.push_str(",\"priority\":")
+        push_json_str(mut b, w.priority)
+        b.push_str(",\"targetDate\":")
+        push_opt_json_str(mut b, w.target_date)
+        b.push_str(",\"waitingSince\":")
+        push_json_str(mut b, w.created_at)
+        b.push_byte('}')
+    }
+    b.push_str("],\"skipped\":[")
+    for i in 0..report.skipped.len() {
+        if i > 0 { b.push_byte(',') }
+        let sk = report.skipped[i]
+        b.push_str("{\"key\":")
+        push_json_str(mut b, sk.key)
+        b.push_str(",\"title\":")
+        push_json_str(mut b, sk.title)
+        b.push_str(",\"requiredTag\":")
+        push_json_str(mut b, sk.required_tag)
+        b.push_str(",\"reason\":")
+        push_json_str(mut b, sk.reason)
+        b.push_byte('}')
+    }
+    b.push_str("],\"models\":[")
+    for i in 0..report.models.len() {
+        if i > 0 { b.push_byte(',') }
+        let m = report.models[i]
+        b.push_str("{\"name\":")
+        push_json_str(mut b, m.name)
+        b.push_str(",\"label\":")
+        push_json_str(mut b, m.label)
+        b.push_str(",\"instanceId\":")
+        push_json_str(mut b, m.instance_id)
+        b.push_str(",\"model\":")
+        push_json_str(mut b, m.model)
+        b.push_str(",\"eligible\":")
+        b.push_str(if m.eligible { "true" } else { "false" })
+        b.push_str(",\"headroomPerHour\":")
+        match m.headroom_per_hour {
+            .Some(h) => b.push_str(fmt_f2(h)),
+            .None => b.push_str("null"),
+        }
+        b.push_str(",\"coldStart\":")
+        b.push_str(if m.cold_start { "true" } else { "false" })
+        b.push_str(",\"reason\":")
+        push_json_str(mut b, m.reason)
+        b.push_byte('}')
+    }
+    b.push_str("],\"summary\":")
+    push_json_str(mut b, report.summary)
+    b.push_str("}\n")
+    try { b.to_str()? } catch { std.Malformed { .. } => "{}\n" }
+}
+
+/// Formats `PickReport` as a compact plain-English summary table.
+pub fn format_table(report: PickReport) -> str {
+    let out: str = ""
+    out.push("${report.summary}\n")
+    if report.reading_utc is .Some(ru) {
+        out.push("Last allowance scan: $ru\n")
+    } else {
+        out.push("Last allowance scan: none\n")
+    }
+    out.push("\nModels:\n")
+    for m in report.models {
+        let status = if m.eligible { "ready" } else { "wait" }
+        out.push("  ${m.name} (${m.model}): $status — ${m.reason}\n")
+    }
+    if !report.skipped.is_empty() {
+        out.push("\nSkipped:\n")
+        for sk in report.skipped {
+            out.push("  ${sk.key}: ${sk.reason}\n")
+        }
+    }
+    out.push("\nWaiting (${report.waiting.len()} ready, ${report.owner_wait_count} waiting on owner):\n")
+    for w in report.waiting {
+        let due = match w.target_date { .Some(d) => " due $d", .None => "" }
+        let urg = if w.priority == "urgent" { " [urgent]" } else { "" }
+        let hard = if has_label(w.labels, HARD_BUILD_LABEL) { " [hard-build]" } else { "" }
+        out.push("  ${w.key}$due$urg$hard — ${w.title}\n")
+    }
+    out
+}
+
+pub struct LogEntry {
+    pub utc: str
+    pub action_id: str
+    pub format: str
+    pub outcome: str
+    pub report: Option<PickReport>
+    pub error: Option<str>
+    pub duration_ms: u64
+}
+
+/// Formats one structured JSONL replay record for `lead-next.jsonl` (no item titles).
+pub fn format_log_row(entry: LogEntry) -> str {
+    let b = std.bytes.Bytes.with_capacity(256)
+    b.push_str("{\"utc\":")
+    push_json_str(mut b, entry.utc)
+    b.push_str(",\"action_id\":")
+    push_json_str(mut b, entry.action_id)
+    b.push_str(",\"action\":\"lead-next\",\"format\":")
+    push_json_str(mut b, entry.format)
+    b.push_str(",\"outcome\":")
+    push_json_str(mut b, entry.outcome)
+    match entry.report {
+        .Some(r) => {
+            let (item_key, model_name): (Option<str>, Option<str>) = match r.pick {
+                .Some(p) => (.Some(p.item.key.clone()), .Some(p.model.name.clone())),
+                .None => (.None, .None),
+            }
+            b.push_str(",\"pick_item\":")
+            push_opt_json_str(mut b, item_key)
+            b.push_str(",\"pick_model\":")
+            push_opt_json_str(mut b, model_name)
+            b.push_str(",\"reading_utc\":")
+            push_opt_json_str(mut b, r.reading_utc)
+            b.push_str(",\"waiting_count\":")
+            b.push_u64(r.waiting.len())
+            b.push_str(",\"owner_wait_count\":")
+            b.push_u64(r.owner_wait_count)
+        },
+        .None => {
+            b.push_str(",\"pick_item\":null,\"pick_model\":null,\"reading_utc\":null,\"waiting_count\":0,\"owner_wait_count\":0")
+        },
+    }
+    b.push_str(",\"duration_ms\":")
+    b.push_u64(entry.duration_ms)
+    if entry.error is .Some(err) {
+        b.push_str(",\"error\":")
+        push_json_str(mut b, err)
+    }
+    b.push_str("}\n")
+    try { b.to_str()? } catch { std.Malformed { .. } => "{}\n" }
+}

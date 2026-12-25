@@ -1,0 +1,7 @@
+/// Deterministic next-lead and model picker (AGENT-647).
+Package {
+    name: "lead-next"
+    version: "0.1.0"
+    src: "."
+    entry: "leadnext.main"
+}

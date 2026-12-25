@@ -1,0 +1,289 @@
+/// Comprehensive unit tests for `lead-next` pure picking, anti-stampede, and JSON parsers.
+namespace leadnext
+
+priv fn mk_rotation() -> Vec<RotationEntry> {
+    [
+        RotationEntry { name: "opus", label: "Opus 5.6 low", instance_id: "claudeAgent", model: "claude-opus-5-6", tags: ["hard-build"] },
+        RotationEntry { name: "neon", label: "Gemini 4 Neon high", instance_id: "antigravity", model: "gemini-4-neon", tags: [] },
+        RotationEntry { name: "astra", label: "GPT 6.3 Astra medium", instance_id: "codex", model: "gpt-6.3-astra", tags: [] },
+    ]
+}
+
+priv fn mk_allowance(driver: str, key: str, left: f64, headroom: Option<f64>, may_use: Option<f64>, session_left: Option<f64>, session_reset: Option<str>) -> AllowanceRow {
+    AllowanceRow {
+        name: "$driver weekly allowance",
+        key: key.clone(),
+        driver: driver.clone(),
+        kind: "weekly",
+        scope: "",
+        state: "ok",
+        left,
+        per_hour: .None,
+        may_use_per_hour: may_use,
+        headroom_per_hour: headroom,
+        session_left: session_left,
+        session_resets_at: session_reset.clone(),
+        resets_at: .Some("2026-12-27T00:00:00Z"),
+        age_minutes: .Some(5.0),
+    }
+}
+
+priv fn mk_item(key: str, priority: str, target_date: Option<str>, start_date: Option<str>, labels: Vec<str>, created_at: str) -> QueueItem {
+    QueueItem {
+        key: key.clone(),
+        title: "Title $key",
+        priority: priority.clone(),
+        target_date: target_date.clone(),
+        start_date: start_date.clone(),
+        labels: labels.clone(),
+        created_at: created_at.clone(),
+    }
+}
+
+test "rank_waiting orders deadlines, then urgent, then oldest waiting, excluding owner waits and future start_date" {
+    let items: Vec<QueueItem> = [
+        mk_item("AGENT-400", "medium", .None, .None, [], "2026-12-24T10:00:00Z"),
+        mk_item("AGENT-401", "urgent", .None, .None, [], "2026-12-25T05:00:00Z"),
+        mk_item("AGENT-402", "medium", .Some("2026-12-28"), .None, [], "2026-12-25T01:00:00Z"),
+        mk_item("AGENT-403", "low", .Some("2026-12-26"), .None, [], "2026-12-25T04:00:00Z"),
+        mk_item("AGENT-404", "medium", .None, .None, [], "2026-12-20T01:00:00Z"),
+        mk_item("AGENT-405", "urgent", .None, .Some("2026-12-29"), [], "2026-12-19T01:00:00Z"),
+        mk_item("AGENT-406", "urgent", .Some("2026-12-25"), .None, [], "2026-12-18T01:00:00Z"),
+    ]
+    let waits: Set<str> = Set.new()
+    waits.insert("AGENT-406")
+    let (ranked, owner_skipped) = rank_waiting(items, waits, "2026-12-25")
+    assert owner_skipped == 1
+    assert ranked.len() == 5
+    assert ranked[0].key == "AGENT-403"
+    assert ranked[1].key == "AGENT-402"
+    assert ranked[2].key == "AGENT-401"
+    assert ranked[3].key == "AGENT-404"
+    assert ranked[4].key == "AGENT-400"
+}
+
+test "pick_next replays Dec 25 06:58Z numbers and picks Google (+0.74) over Claude (+0.23) and Codex (-3.94)" {
+    let now_ns = std.time.parse_rfc3339("2026-12-25T06:58:00Z")?.ns
+    let allowances: Vec<AllowanceRow> = [
+        mk_allowance("claudeAgent", "k-claude", 16.0, .Some(0.23), .Some(0.84), .Some(80.0), .None),
+        mk_allowance("antigravity", "k-agy", 54.4, .Some(0.74), .Some(1.39), .Some(50.0), .None),
+        mk_allowance("codex", "k-codex", 13.0, .Some(-3.94), .Some(0.33), .Some(90.0), .None),
+    ]
+    let items: Vec<QueueItem> = [mk_item("AGENT-623", "medium", .Some("2026-12-28"), .None, [], "2026-12-24T23:50:00Z")]
+    let rep = pick_next(items, mk_rotation(), allowances, Set.new(), Map.new(), "2026-12-25", now_ns, .Some("2026-12-25T06:58:00Z"))
+    let .Some(p) = rep.pick else { assert false; return }
+    assert p.item.key == "AGENT-623"
+    assert p.model.name == "neon"
+    assert p.model.account_key == "k-agy"
+}
+
+test "hard-build skips to next normal item when Claude has no room while Neon has room" {
+    let now_ns = std.time.parse_rfc3339("2026-12-25T07:00:00Z")?.ns
+    let allowances: Vec<AllowanceRow> = [
+        mk_allowance("claudeAgent", "k-claude", 16.0, .Some(-1.2), .Some(0.84), .Some(80.0), .None),
+        mk_allowance("antigravity", "k-agy", 54.4, .Some(0.74), .Some(1.39), .Some(50.0), .None),
+    ]
+    let items: Vec<QueueItem> = [
+        mk_item("AGENT-500", "urgent", .None, .None, ["hard-build"], "2026-12-24T01:00:00Z"),
+        mk_item("AGENT-501", "medium", .None, .None, [], "2026-12-24T02:00:00Z"),
+    ]
+    let rep = pick_next(items, mk_rotation(), allowances, Set.new(), Map.new(), "2026-12-25", now_ns, .None)
+    let .Some(p) = rep.pick else { assert false; return }
+    assert p.item.key == "AGENT-501"
+    assert p.model.name == "neon"
+    assert rep.skipped.len() == 1
+    assert rep.skipped[0].key == "AGENT-500"
+}
+
+test "5h session floor blocks <15% until sessionResetsAt passes, and multi-account picks roomiest" {
+    let now_ns = std.time.parse_rfc3339("2026-12-25T07:00:00Z")?.ns
+    let blocked: Vec<AllowanceRow> = [
+        mk_allowance("claudeAgent", "k-c1", 20.0, .Some(0.20), .Some(0.80), .Some(60.0), .None),
+        mk_allowance("claudeAgent", "k-c2", 50.0, .Some(0.55), .Some(1.00), .Some(60.0), .None),
+        mk_allowance("antigravity", "k-agy", 60.0, .Some(1.20), .Some(1.50), .Some(7.0), .Some("2026-12-25T08:00:00Z")),
+    ]
+    let (choice1, _) = pick_model(mk_rotation(), blocked, Map.new(), now_ns, .Some(now_ns), .None)
+    let .Some(c1) = choice1 else { assert false; return }
+    assert c1.name == "opus"
+    assert c1.account_key == "k-c2"
+
+    // Once sessionResetsAt has passed, Antigravity unlocks and wins (+1.20 > +0.55).
+    let after_reset_ns = std.time.parse_rfc3339("2026-12-25T08:05:00Z")?.ns
+    let (choice2, _) = pick_model(mk_rotation(), blocked, Map.new(), after_reset_ns, .Some(now_ns), .None)
+    let .Some(c2) = choice2 else { assert false; return }
+    assert c2.name == "neon"
+}
+
+test "stale readings (>2h including ageMinutes) and passed weekly resetsAt are rejected" {
+    let scan_ns = std.time.parse_rfc3339("2026-12-25T06:00:00Z")?.ns
+    let now_ns = std.time.parse_rfc3339("2026-12-25T07:00:00Z")?.ns
+    let stale_agy = AllowanceRow {
+        name: "Antigravity weekly allowance", key: "k-agy", driver: "antigravity", kind: "weekly", scope: "", state: "ok",
+        left: 50.0, per_hour: .Some(0.5), may_use_per_hour: .Some(1.4), headroom_per_hour: .Some(0.9),
+        session_left: .Some(80.0), session_resets_at: .None, resets_at: .Some("2026-12-27T00:00:00Z"), age_minutes: .Some(70.0),
+    }
+    let reset_codex = AllowanceRow {
+        name: "Codex weekly allowance", key: "k-codex", driver: "codex", kind: "weekly", scope: "", state: "ok",
+        left: 50.0, per_hour: .Some(0.2), may_use_per_hour: .Some(1.4), headroom_per_hour: .Some(1.2),
+        session_left: .Some(80.0), session_resets_at: .None, resets_at: .Some("2026-12-25T06:30:00Z"), age_minutes: .Some(0.0),
+    }
+    let fresh_claude = mk_allowance("claudeAgent", "k-c", 40.0, .Some(0.23), .Some(0.84), .Some(80.0), .None)
+    let (choice, statuses) = pick_model(mk_rotation(), [fresh_claude, stale_agy, reset_codex], Map.new(), now_ns, .Some(scan_ns), .None)
+    let .Some(c) = choice else { assert false; return }
+    assert c.name == "opus"
+    assert statuses[1].reason.contains("stale")
+    assert statuses[2].reason.contains("reset")
+}
+
+test "cold-start uses mayUsePerHour and anti-stampede holds provider at +1 net-new while allowing 1-for-1 replacement" {
+    let now_ns = std.time.parse_rfc3339("2026-12-25T07:00:00Z")?.ns
+    let allowances: Vec<AllowanceRow> = [
+        mk_allowance("antigravity", "k-agy", 98.0, .None, .Some(1.40), .Some(100.0), .None),
+        mk_allowance("claudeAgent", "k-c", 40.0, .Some(0.50), .Some(0.90), .Some(80.0), .None),
+    ]
+    // Cold-start wins when net_new == 0 (or <= 0 for 1-for-1 replacement).
+    let net_zero: Map<str, i64> = Map.new()
+    net_zero.insert("antigravity", 0)
+    let (ch0, _) = pick_model(mk_rotation(), allowances, net_zero, now_ns, .Some(now_ns), .None)
+    let .Some(c0) = ch0 else { assert false; return }
+    assert c0.name == "neon"
+    assert c0.cold_start
+
+    // After 1 net-new lead started on antigravity since the last reading, antigravity waits and claude wins.
+    let net_one: Map<str, i64> = Map.new()
+    net_one.insert("antigravity", 1)
+    let (ch1, statuses) = pick_model(mk_rotation(), allowances, net_one, now_ns, .Some(now_ns), .None)
+    let .Some(c1) = ch1 else { assert false; return }
+    assert c1.name == "opus"
+    assert statuses[1].reason.contains("pending next reading")
+}
+
+test "parsers decode plane-item list, open-items, seat-models, workflows.jsonl, and sqlite net-new rows" {
+    let items = parse_queue_items("[{\"key\":\"AGENT-623\",\"title\":\"Check\",\"priority\":\"medium\",\"target_date\":\"2026-12-28\",\"start_date\":null,\"labels\":[\"hard-build\"],\"created_at\":\"2026-12-24T23:50:00Z\"}]")?
+    assert items.len() == 1
+    assert items[0].key == "AGENT-623"
+    assert items[0].target_date == .Some("2026-12-28")
+    assert has_label(items[0].labels, "hard-build")
+
+    let waits = parse_owner_waits("[{\"kind\":\"card\",\"item\":\"agent-650\"},{\"kind\":\"gate\",\"mover\":\"owner\",\"item\":\"AGENT-651\"},{\"kind\":\"gate\",\"mover\":\"agent\",\"item\":\"AGENT-652\"}]")?
+    assert waits.contains("AGENT-650")
+    assert waits.contains("AGENT-651")
+    assert !waits.contains("AGENT-652")
+
+    let rot = parse_rotation("{\"lead_rotation\":[{\"name\":\"opus\",\"label\":\"Opus\",\"instanceId\":\"claudeAgent\",\"model\":\"claude-opus-5-6\",\"tags\":[\"hard-build\"]},{\"name\":\"neon\",\"label\":\"Neon\",\"instanceId\":\"antigravity\",\"model\":\"gemini-4-neon\"}]}")?
+    assert rot.len() == 2
+    assert rot[0].name == "opus"
+    assert has_label(rot[0].tags, "hard-build")
+
+    let wf = "{\"utc\":\"2026-12-25T06:58:00Z\",\"action\":\"allowances\",\"outcome\":\"ok\",\"allowances\":[{\"name\":\"Antigravity weekly allowance\",\"key\":\"k1\",\"driver\":\"antigravity\",\"kind\":\"weekly\",\"scope\":\"\",\"state\":\"ok\",\"left\":54.4,\"headroomPerHour\":0.74,\"mayUsePerHour\":1.39,\"sessionLeft\":50}]}\n{\"utc\":\"2026-12-25T07:05:00Z\",\"action\":\"allowances\",\"test\":true,\"allowances\":[]}\n"
+    let (ru, al) = parse_latest_allowances(wf)
+    assert ru == .Some("2026-12-25T06:58:00Z")
+    assert al.len() == 1
+    assert al[0].driver == "antigravity"
+
+    let since_ns = std.time.parse_rfc3339("2026-12-25T06:58:00Z")?.ns
+    let stewards: Set<str> = Set.new()
+    stewards.insert("st-1")
+    let sql = "[{\"thread_id\":\"lead-1\",\"driver\":\"antigravity\",\"created_at\":\"2026-12-25T07:05:00Z\",\"settled_at\":null},{\"thread_id\":\"lead-2\",\"driver\":\"codex\",\"created_at\":\"2026-12-25T05:00:00Z\",\"settled_at\":\"2026-12-25T07:02:00Z\"},{\"thread_id\":\"lead-3\",\"driver\":\"codex\",\"created_at\":\"2026-12-25T07:04:00Z\",\"settled_at\":null},{\"thread_id\":\"st-1\",\"driver\":\"antigravity\",\"created_at\":\"2026-12-25T07:06:00Z\",\"settled_at\":null}]"
+    let nn = parse_net_new_rows(sql, since_ns, "coord-1", stewards)
+    assert (nn.lookup("antigravity") ?? 0) == 1
+    assert (nn.lookup("codex") ?? 0) == 0
+
+    let rep = pick_next(items, rot, al, Set.new(), Map.new(), "2026-12-25", since_ns, ru)
+    let json_out = format_json(rep)
+    assert json_out.contains("\"pick\":null")
+    assert json_out.contains("\"AGENT-623\"")
+}
+
+test "pick_next invariants hold across randomized queues and allowances" (seed: u64, mut random: std.Tape) {
+    let now_ns = std.time.parse_rfc3339("2026-12-25T07:00:00Z")?.ns
+    let rot = mk_rotation()
+    let waits: Set<str> = Set.new()
+    let items: Vec<QueueItem> = []
+    let n = random.pick(6u64)
+    for i in 0..n {
+        let key = "AGENT-${100 + i}"
+        if random.pick(4u64) == 0 { let _ = waits.insert(key.clone()) }
+        let prio = if random.pick(3u64) == 0 { "urgent" } else { "medium" }
+        let td: Option<str> = if random.pick(3u64) == 0 { .Some("2026-12-2${6 + random.pick(3u64)}") } else { .None }
+        let sd: Option<str> = if random.pick(4u64) == 0 { .Some("2026-12-29") } else { .None }
+        let lbs: Vec<str> = if random.pick(3u64) == 0 { ["hard-build"] } else { [] }
+        items.push(mk_item(key, prio, td, sd, lbs, "2026-12-24T0${random.pick(9u64)}:00:00Z"))
+    }
+    let hr_c = (random.pick(600u64).to_i64() - 300).to_f64() / 100.0
+    let hr_g = (random.pick(600u64).to_i64() - 300).to_f64() / 100.0
+    let hr_x = (random.pick(600u64).to_i64() - 300).to_f64() / 100.0
+    let sl_g = random.pick(100u64).to_f64()
+    let allowances: Vec<AllowanceRow> = [
+        mk_allowance("claudeAgent", "kc", 50.0, .Some(hr_c), .Some(1.0), .Some(80.0), .None),
+        mk_allowance("antigravity", "kg", 50.0, .Some(hr_g), .Some(1.0), .Some(sl_g), .Some("2026-12-25T10:00:00Z")),
+        mk_allowance("codex", "kx", 50.0, .Some(hr_x), .Some(1.0), .Some(80.0), .None),
+    ]
+    let nn: Map<str, i64> = Map.new()
+    if random.pick(3u64) == 0 { nn.insert("codex", 1) }
+    let rep = pick_next(items, rot, allowances, waits, nn, "2026-12-25", now_ns, .Some("2026-12-25T06:58:00Z"))
+    if rep.pick is .Some(p) {
+        assert !waits.contains(p.item.key)
+        assert p.model.headroom_per_hour > 0.0
+        if has_label(p.item.labels, "hard-build") {
+            assert p.model.name == "opus"
+        }
+        if p.model.name == "neon" {
+            assert sl_g >= 15.0
+        }
+        if p.model.name == "astra" {
+            assert (nn.lookup("codex") ?? 0) < 1
+        }
+    }
+}
+
+test "parse_args handles defaults, flags, and rejects unknown flags or missing values" {
+    let empty: Vec<str> = []
+    let d = parse_args(empty)?
+    assert !d.as_json && d.project == "AGENT" && d.state == "Todo" && !d.show_help
+
+    let flags: Vec<str> = ["--json", "--project", "WORK", "--state", "Backlog"]
+    let f = parse_args(flags)?
+    assert f.as_json && f.project == "WORK" && f.state == "Backlog"
+
+    let bad: Vec<str> = ["--bogus"]
+    let bad_ok = try { let _ = parse_args(bad)?; true } catch { RunError { .. } => false }
+    assert !bad_ok
+
+    let missing: Vec<str> = ["--project"]
+    let miss_ok = try { let _ = parse_args(missing)?; true } catch { RunError { .. } => false }
+    assert !miss_ok
+}
+
+test "format_json, format_table, and format_log_row produce valid JSON matching the wakeOnSlotOpen contract" {
+    let now_ns = std.time.parse_rfc3339("2026-12-25T06:58:00Z")?.ns
+    let allowances: Vec<AllowanceRow> = [
+        mk_allowance("antigravity", "k-agy", 54.4, .Some(0.74), .Some(1.39), .Some(50.0), .None),
+    ]
+    let items: Vec<QueueItem> = [mk_item("AGENT-623", "medium", .Some("2026-12-28"), .None, [], "2026-12-24T23:50:00Z")]
+    let rep = pick_next(items, mk_rotation(), allowances, Set.new(), Map.new(), "2026-12-25", now_ns, .Some("2026-12-25T06:58:00Z"))
+
+    let json_text = format_json(rep)
+    let raw = std.bytes.of_str(json_text)
+    let cur = std.json.Cursor.new(raw)
+    let pick_cur = cur.field("pick")?
+    assert pick_cur.field("item")?.str_or("key", "")? == "AGENT-623"
+    assert pick_cur.field("model")?.str_or("name", "")? == "neon"
+    assert pick_cur.field("model")?.str_or("instanceId", "")? == "antigravity"
+
+    let table = format_table(rep)
+    assert table.contains("Pick AGENT-623 on neon (+0.74 pts/h)")
+    assert table.contains("AGENT-623 due 2026-12-28")
+
+    let row_text = format_log_row(LogEntry { utc: "2026-12-25T07:00:00Z", action_id: "act-1", format: "json", outcome: "picked", report: .Some(rep), error: .None, duration_ms: 42u64 })
+    let row_raw = std.bytes.of_str(row_text)
+    let rcur = std.json.Cursor.new(row_raw)
+    assert rcur.str_or("action_id", "")? == "act-1"
+    assert rcur.str_or("format", "")? == "json"
+    assert rcur.str_or("action", "")? == "lead-next"
+    assert rcur.str_or("outcome", "")? == "picked"
+    assert rcur.str_or("pick_item", "")? == "AGENT-623"
+    assert rcur.str_or("pick_model", "")? == "neon"
+    assert rcur.str_or("reading_utc", "")? == "2026-12-25T06:58:00Z"
+    assert rcur.u64_or("duration_ms", 0u64)? == 42u64
+}
