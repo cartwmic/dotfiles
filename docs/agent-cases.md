@@ -74,7 +74,7 @@ A version is the whole set-up: instructions, model, thinking level, and who buil
 agent-cases compare building-alone-low building-builder-low    # any two agents or set-ups, on the cases both have
 ```
 
-**Real building jobs.** A merged change is given again from the commit before it, by the runner of the prompt study, outside this command. `agent-cases take TRIALS.jsonl --faults FAULTS.json --version NAME` puts its finished runs into the same log, one agent for each set-up (`building-SET-UP`), and the Monday page then shows them like the others. A job is right when the tests of the real change pass and a reading of its code found none of the serious faults that the reviews of the real change had found. `FAULTS.json` has the faults of each run by its `kgate_id`, and `[]` for none; a run that nobody read is left out and named. `NAME` is the version of the instructions. Taking the same file again adds only what is new.
+**Real building jobs.** A merged change is given again from the commit before it, by the runner of the prompt study, outside this command. `agent-cases take TRIALS.jsonl --faults FAULTS.json --version NAME` puts its finished runs into the same log, one agent for each set-up (`building-SET-UP`), and the page of repeated failures then shows them like the others. A job is right when the tests of the real change pass and a reading of its code found none of the serious faults that the reviews of the real change had found. `FAULTS.json` has the faults of each run by its `kgate_id`, and `[]` for none; a run that nobody read is left out and named. `NAME` is the version of the instructions. Taking the same file again adds only what is new.
 
 ## What it cannot judge
 

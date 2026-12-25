@@ -18,7 +18,7 @@ export type Answer = { answer: string; cost: number | null; steps: number | null
 
 const RUNS = 3, CLEAR = 9;
 
-const number = (value: unknown) => typeof value === "number" ? value : null;
+const number = (value: unknown) => typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
 const text = (value: unknown): value is string => typeof value === "string" && value.trim() !== "";
 const ofModel = (value: any) => text(value) || (!!value && Object.keys(value).every(key => ["instanceId", "model", "effort"].includes(key) && text(value[key])) && value.instanceId && value.model);
 
@@ -125,10 +125,10 @@ export function sideBySide(before: Row[], now: Row[], names = ["before", "now"],
     return { right, runs: rows.length, cost: each("cost_usd"), seconds: each("seconds"), steps: each("steps") };
   });
   const [a, b] = sides, one = (n: number | null, show: (n: number) => string, what: string) => n === null ? what + " not known" : show(n);
-  const more = b.right / b.runs - a.right / a.runs;
-  const verdict = more < 0 ? newer + " was right less often, so it is not better at any price" : a.cost === null || b.cost === null ? "no cost to compare"
-    : b.cost < a.cost ? newer + " cost less and was right " + (more ? "more often" : "as often") : more ? newer + " was right more often and cost " + (b.cost > a.cost ? "more" : "the same")
-    : b.cost > a.cost ? newer + " was right as often and cost more" : "no difference";
+  const more = b.right * a.runs - a.right * b.runs, diff = a.cost === null || b.cost === null ? null : Math.abs(b.cost - a.cost) < 1e-9 ? 0 : b.cost - a.cost;
+  const verdict = more < 0 ? newer + " was right less often, so it is not better at any price" : diff === null ? (more ? newer + " was right more often; no cost to compare" : "no cost to compare")
+    : diff < 0 ? newer + " cost less and was right " + (more ? "more often" : "as often") : more ? newer + " was right more often and cost " + (diff > 0 ? "more" : "the same")
+    : diff > 0 ? newer + " was right as often and cost more" : "no difference";
   return sides.map((side, i) => "  " + names[i] + ": " + side.right + " of " + side.runs + " right" + (side.right ? "; for each right answer " + [one(side.cost, n => "$" + n.toFixed(2), "cost"),
     one(side.seconds, n => n < 120 ? Math.round(n) + " s" : Math.round(n / 60) + " min", "time"), one(side.steps, n => (Number.isInteger(n) ? n : n.toFixed(1)) + (n === 1 ? " step" : " steps"), "steps")].join(", ") : "")).join("\n") +
     "\n  In these runs " + verdict + ".";
@@ -149,12 +149,14 @@ export function compareAgents(rows: Row[], names: string[]): string {
 // Real building jobs (docs/agent-cases.md): the rows of the runner become rows of cases. lines: its trials.jsonl. faults: for each run the faults that a reading found in its code, so [] is none.
 // A job is right when the tests of the real change pass and no such fault is in it. A run that nobody read yet, and one that is there already, is left out.
 export function takeBuilding(lines: string, faults: Record<string, string[]>, version: string, there: Row[]) {
+  if (!faults || typeof faults !== "object" || Array.isArray(faults)) throw Error("faults must be a JSON object");
   const known = new Set(there.map(row => row.run)), unread: string[] = [], rows = [];
   for (const line of lines.split("\n").filter(text)) {
     const { arm, case: job, kgate_id: run, outcome, model, effort, seconds, cost_usd, parse } = JSON.parse(line);
     if (known.has(run) || ["void", "dry-run"].includes(outcome)) continue;
     const answered = ["pass", "fail"].includes(outcome), found = faults[run];
-    if (outcome === "pass" && !Array.isArray(found)) { unread.push(run); continue; }
+    if (outcome === "pass" && !Array.isArray(found)) { if (!unread.includes(run)) unread.push(run); continue; }
+    known.add(run);
     const agent = "building-" + arm;
     rows.push({ run, why: "building", agent, case: job, control: false, key: createHash("sha256").update(JSON.stringify([agent, job, model, effort, version])).digest("hex"), model, effort, version,
       outcome: !answered ? "no-answer" : outcome === "pass" && !found.length ? "right" : "wrong", seconds: number(seconds), cost_usd: number(cost_usd), steps: number(parse?.n_tool_calls),

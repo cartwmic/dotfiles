@@ -106,6 +106,7 @@ async function planCases(request: CasesRequest): Promise<Plan> {
   });
   if (request.agent && !lists.some(list => list.agent === request.agent)) plan.problems.push("There is no list for " + request.agent);
   const wanted = lists.filter(list => (!request.agent || list.agent === request.agent) && (!request.repo || list.repo.toLowerCase() === request.repo.toLowerCase()));
+  if (request.case && wanted.length && !wanted.some(list => list.cases.some(item => item.id === request.case))) plan.problems.push("There is no case " + request.case);
   const rows = wanted.length ? caseRows() : [], seats = wanted.length ? loadSeatModels() : null;
   for (const list of wanted) await guarded(list.agent, async () => {
     // `allModels` get the same text, so a change of that text concerns them all.

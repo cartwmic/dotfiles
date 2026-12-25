@@ -306,8 +306,10 @@ class AgentsTest(unittest.TestCase):
                    run("lead", "v3", 3, a="wrong", b="wrong"), run("lead", "v4", 1, a="right", b="right", c="no-answer", d="no-grade"), run("scout", "v1", 9, a="right"))
         self.assertEqual(a["table"], [("lead", "2 of 2; $0.10 for each right answer; 1 with no answer; 1 not graded", "1 of 2; $0.20 for each right answer; 1 with no answer"),
                                       ("scout", "not run this week", "1 of 1; $0.10 for each right answer; 0 with no answer")])
-        self.assertEqual([agents([{**r, "cost_usd": None} for r in run("lead", "v1", 1, a="right")])["table"][0][1], agents(run("lead", "v1", 1, a="wrong"))["table"][0][1]],
-                         ["1 of 1; cost not known; 0 with no answer", "0 of 1; 0 with no answer"])
+        self.assertEqual([agents([{**r, "cost_usd": None} for r in run("lead", "v1", 1, a="right")])["table"][0][1],
+                          agents(run("lead", "v1", 1, a="wrong"))["table"][0][1],
+                          agents([{**r, "cost_usd": None} for r in run("lead", "v1", 1, a="wrong")])["table"][0][1]],
+                         ["1 of 1; cost not known; 0 with no answer", "0 of 1; 0 with no answer", "0 of 1; 0 with no answer"])
         self.assertIn("lead 2 of 2; $0.10 for each right answer; 1 with no answer; 1 not graded 1 of 2; $0.20 for each right answer; 1 with no answer", page(None, "Not set up.", a))
 
     def test_no_rows_a_missing_log_and_a_wrong_row_are_three_things(self):
@@ -316,10 +318,10 @@ class AgentsTest(unittest.TestCase):
         self.assertIn("Not measured: the agents' case log is missing.", text)
         self.assertIn("Changes to agents with cases since the start: not measured.", text)
         good = run("lead", "v1", 1, a="right")
-        wrong = [{**good[0], "outcome": "maybe"}, {**good[0], "agent": None}, {**good[0], "key": 5}, '{"workflow": "agent-cases", "act']
-        self.assertIn("1 of 1; $0.10 for each right answer; 0 with no answer not run before this week Each figure is of the newest version that was run in that time. Not in these figures: 4 rows of the agents' case log could not be read.",
+        wrong = [{**good[0], "outcome": "maybe"}, {**good[0], "agent": None}, {**good[0], "key": 5}, {**good[0], "cost_usd": -1}, '{"workflow": "agent-cases", "act']
+        self.assertIn("1 of 1; $0.10 for each right answer; 0 with no answer not run before this week Each figure is of the newest version that was run in that time. Not in these figures: 5 rows of the agents' case log could not be read.",
                       page(None, "", agents(good, raw=wrong)))
-        self.assertIn("Not measured: 4 rows", page(None, "", agents(raw=wrong)))
+        self.assertIn("Not measured: 5 rows", page(None, "", agents(raw=wrong)))
 
     def test_five_changes_that_made_no_difference_come_back_to_the_owner(self):
         same = [run("lead" if n % 2 else "scout", "v%d" % n, 40 - n, a="right", b="wrong") for n in range(1, 8)]        # 3 changes to each agent at most: 5 in all

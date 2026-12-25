@@ -52,7 +52,7 @@ async function main() {
   }
   const { repo, base, head, checkout, agent } = values;
   const compare = [repo, base, head].filter(Boolean).length;
-  if (positionals.join() !== "run" || (compare !== 0 && compare !== 3) || (checkout && !compare)) throw Error(USAGE);
+  if (positionals.join() !== "run" || values.faults || values.version || (compare !== 0 && compare !== 3) || (checkout && !compare)) throw Error(USAGE);
   if (compare && ![base, head].every(sha => /^[a-f0-9]{40}$/.test(sha))) throw Error("--base and --head take a full commit SHA: git rev-parse <name>");
   const tries = Number(values.tries ?? 3);
   if (values.tries && !(values.case && Number.isInteger(tries) && tries > 3 && tries <= 20)) throw Error("--tries takes 4 to 20 and goes with --case, so that only what is unclear costs more");

@@ -93,7 +93,7 @@ class Command(unittest.TestCase):
     def test_a_call_that_makes_no_sense_is_refused_and_logged(self):
         for args, said in ((["run", "--repo", "o/rules"], "agent-cases run --repo OWNER/NAME --base SHA --head SHA"), ([], "agent-cases run"), (["run", "--speed"], "--speed"),
                            (["run", "--repo", "o/rules", "--base", "main", "--head", self.new], "full commit SHA"), (["run", "--checkout", "."], "--checkout PATH"),
-                           (["run", "--tries", "9"], "goes with --case"), (["run", "--case", "a", "--tries", "2"], "takes 4 to 20")):
+                           (["run", "--faults", "f.json"], "agent-cases run"), (["run", "--tries", "9"], "goes with --case"), (["run", "--case", "a", "--tries", "2"], "takes 4 to 20")):
             self.assertIn(said, self.run_it(*args, code=1))
             self.assertEqual(self.log()[-1]["outcome"], "refused")
         self.assertFalse(self.started.exists())
@@ -107,7 +107,7 @@ class Command(unittest.TestCase):
     def test_finished_building_jobs_are_taken_once_and_two_set_ups_are_compared(self):
         def ran(arm, job, run, outcome="pass", cost=3.0, minutes=20, tools=30):
             return {"arm": arm, "case": job, "kgate_id": run, "outcome": outcome, "model": "m", "effort": "low", "seconds": minutes * 60, "cost_usd": cost, "parse": {"n_tool_calls": tools}}
-        jobs = [ran("alone", "one", "a1"), ran("alone", "two", "a2"), ran("builder", "one", "b1", cost=1.0), ran("builder", "two", "b2", cost=1.0), ran("builder", "two", "b3", "fail", cost=1.0),
+        jobs = [ran("alone", "one", "a1"), ran("alone", "one", "a1"), ran("alone", "two", "a2"), ran("builder", "one", "b1", cost=1.0), ran("builder", "two", "b2", cost=1.0), ran("builder", "two", "b3", "fail", cost=1.0),
                 ran("builder", "three", "b4", cost=9.0), ran("alone", "one", "x", "void"), ran("alone", "one", "y", "error")]
         trials, faults = self.home / "trials.jsonl", self.home / "faults.json"
         trials.write_text("\n".join(map(json.dumps, jobs)))
@@ -189,7 +189,9 @@ assert.equal(verdict([right, wrong], [cheap, cheap]), "the new version cost less
 assert.equal(verdict([right, right], [cheap, ran("wrong", 0)]), "the new version was right less often, so it is not better at any price.");
 assert.equal(verdict([cheap], [right]), "the new version was right as often and cost more.");
 assert.equal(verdict([right], [right]), "no difference.");
+assert.equal(verdict([ran("right", 0.1), ran("wrong", 0.2)], [ran("right", 0.3), ran("wrong", 0)]), "no difference.");
 assert.equal(verdict([right], [ran("right", null)]), "no cost to compare.");
+assert.equal(verdict([wrong], [ran("right", 0.25, null)]), "the new version was right more often; no cost to compare.");
 assert.equal(sideBySide([wrong], [ran("right", 0.25, null)]).split("\n").slice(0, 2).join("|"), "  before: 0 of 1 right|  now: 1 of 1 right; for each right answer $0.25, 10 s, steps not known");
 """, ROOT / "dot_local/share/agent-harness/agent_cases/cases.ts", json.dumps(LIST)], check=True, timeout=60)
 

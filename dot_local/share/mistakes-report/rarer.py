@@ -219,7 +219,7 @@ def pick_run(r):
     if pw.text(r, "workflow") != "agent-cases" or pw.text(r, "action") != "case":
         return None
     version = str(r["version"]) if type(r["version"]) is int else pw.text(r, "version")
-    row = Run(pw.when(r.get("utc") or r["ts"]), pw.text(r, "agent"), pw.text(r, "case"), version, pw.text(r, "key"), pw.one_of(pw.text(r, "outcome"), OUTCOMES), r.get("cost_usd") if type(r.get("cost_usd")) in (int, float) else None)
+    row = Run(pw.when(r.get("utc") or r["ts"]), pw.text(r, "agent"), pw.text(r, "case"), version, pw.text(r, "key"), pw.one_of(pw.text(r, "outcome"), OUTCOMES), pw.number(r, "cost_usd"))
     if not (pw.NAME.fullmatch(row.agent) and row.case and row.version and row.key):
         raise ValueError("a run that does not say what was run")
     return row
@@ -265,7 +265,7 @@ def agents(log, wins):
             n = Counter(r.outcome for r in part if r.version == newest)
             answered = n["right"] + n["wrong"]
             costs = [r.cost for r in part if r.version == newest and r.outcome in ("right", "wrong")]
-            price = "cost not known" if None in costs else "$%.2f for each right answer" % (sum(costs) / n["right"]) if n["right"] else ""
+            price = ("cost not known" if None in costs else "$%.2f for each right answer" % (sum(costs) / n["right"])) if n["right"] else ""
             cells.append(pw.joined("%d of %d" % (n["right"], answered) if answered else "no answered run", price, "%d with no answer" % n["no-answer"], n["no-grade"] and "%d not graded" % n["no-grade"]) if part else none)
         table.append((name, *cells))
     changes = [same for _, same in sorted((c for runs in each.values() for c in differences(runs)), key=lambda c: c[0])]
