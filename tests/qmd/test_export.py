@@ -21,6 +21,7 @@ from old_suite import pruned  # noqa: E402
 import inproc  # noqa: E402
 import source_slice  # noqa: E402
 import source_tree  # noqa: E402
+import t3_store  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[2]
 SCRIPT = Path(os.environ.get("QMD_EXPORT_SCRIPT") or REPO / "dot_local/bin/executable_qmd-export")
@@ -1033,6 +1034,35 @@ class T3Test(Base):
                      (json.dumps({"text": "plan the work", "createdBy": "user"}),))
         self.assertIn("claude-sessions: 1 written", f.run().stdout)
         self.assertIn("## ownerturn 2026-10-20T10:00:00.050Z", self.claude_out())
+
+    def test_incremental_message_changes_and_daily_sweep_match_a_clean_export(self):
+        f = self.f
+        f.cc([cc_user("plan the work", ts="2026-10-20T10:00:00.050Z")])
+
+        def snapshot(name, author, sequence):
+            # Each source snapshot is immutable. Only the author and event boundary vary.
+            home = f.root / name
+            t3_store.add(home, "orchestration_events", sequence=sequence, stream_id="T1")
+            f.t3db = home / "userdata/statev2.sqlite"
+            t3_db(f.t3db, [{"id": "T1", "title": "Fix", "claude": "cc1",
+                            "messages": [(ts_at(0), "plan the work", author)]}])
+
+        snapshot("original", "agent", 1)
+        f.run()
+        original = self.claude_out()
+        self.assertIn("## agentturn ", original)
+        self.assertIn("claude-sessions: 0 written, 1 unchanged", f.run().stdout)
+        # No change to either timestamp. The event identifies which digest to refresh.
+        snapshot("edited", "user", 2)
+        f.run()
+        self.assertIn("## ownerturn ", self.claude_out())
+        snapshot("silent", "agent", 2)
+        path = f.out / ".qmd-export-state.json"
+        state = json.loads(path.read_text())
+        state["t3_digests"]["full"] -= DAY
+        path.write_text(json.dumps(state))
+        f.run()
+        self.assertEqual(self.claude_out(), original)
 
     def test_removing_the_db_re_renders_without_t3_fields(self):
         f = self.f
