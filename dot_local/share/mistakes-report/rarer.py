@@ -177,11 +177,11 @@ def board(items, logs, wins, now):
     back = [(f, c) for f, c in back if (c["value"] or 0) > f.low]
     open_again = [f for f, _ in back]
     ranked = sorted((r for r in rows if r[0].group != "completed" or r[0] in open_again), key=lambda r: (not count(r[1]), not r[0].harm, bool(r[1]["this"]["gap"]), -count(r[1]), r[0].title))
-    top = next((r for r in ranked if count(r[1])), None)
+    most = max(ranked, key=lambda r: count(r[1]), default=None)          # the first of the list can be a rare one with high harm: it does not hide the most frequent one
+    stuck = next((r for r in (most, *ranked[:1]) if r and 0 < count(r[1], "last") <= count(r[1])), None)
     work = {f.key: in_work(f, cells["this"], tally(f, logs, rails, ("given", f.given), (f.given - pw.WEEK, f.given)) if f.given else None, now) for f, cells in ranked if f.group == "started"}
     first = next((f for f, cells in ranked if count(cells) and f.group != "started"), None)
-    stuck = top and 0 < count(top[1], "last") <= count(top[1])
-    return {"ranked": ranked, "back": back, "undated": [f.title for f, c in rows if f.group == "completed" and not f.done and count(c)], "stuck": top if stuck else None,
+    return {"ranked": ranked, "back": back, "undated": [f.title for f, c in rows if f.group == "completed" and not f.done and count(c)], "stuck": stuck, "most": stuck is most,
             "todo": [said for said, _ in work.values()] + (["The first that nobody has: “%s” (%s)." % (first.title, first.key)] if first else []),
             "finished": sorted((r for r in rows if r[0].group == "completed" and r[0] not in open_again), key=lambda r: (-count(r[1]), -count(r[1], "last"), r[0].title)),
             "fell": {key: counts for key, (_, counts) in work.items() if counts},
@@ -309,8 +309,8 @@ def first_lines(b, a):
     out = []
     if b and b["stuck"]:
         f, cells = b["stuck"]
-        out.append("The failure at the top of the list has not moved for a week: “%s” happened %s this week and %s the week before, and %s." % (
-            f.title, times(cells["this"]["value"]), times(cells["last"]["value"]), "its repair is not finished" if f.group == "started" else "nobody is working on it"))
+        out.append("The %s has not moved for a week: “%s” happened %s this week and %s the week before, and %s." % (
+            "most frequent failure" if b["most"] else "failure at the top of the list", f.title, times(cells["this"]["value"]), times(cells["last"]["value"]), "its repair is not finished" if f.group == "started" else "nobody is working on it"))
     if a["same"]:
         out.append("The newest %d changes to agents made no difference to any case. %s" % (SAME, DECIDES))
     if b and b["returned"]:
