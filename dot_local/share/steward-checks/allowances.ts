@@ -1,8 +1,8 @@
 // The weekly and monthly allowances T3 shows, and which of them need a warning. Pure: no I/O, no clock. allowance-check.ts gives it the readings, the kept history and what was already told.
 //
-// - A reading counts while it is at most 2 hours old, its reset has not passed, and (past 10 minutes) its checkedAt has not already been recorded. For Claude and Codex, T3 copies older than 10 minutes ask the account hub first, falling back to T3 if the hub does not answer. Five-hour allowances are left out: they come back by themselves.
+// - A reading counts while it is at most 2 hours old, its reset has not passed, and (past 10 minutes) it is not older than a reading already recorded. For Claude and Codex, T3 copies older than 10 minutes ask the account hub first, falling back to T3 if the hub does not answer. A repeated `checkedAt` is never stored again or counted as a new point for the pace, while keeping the latest reading visible with its age. Five-hour allowances are left out: they come back by themselves.
 // - An allowance is "low" when it would run out before its reset at its recent pace (from two hours of readings after a reset, up to the last day, via burn-rate.ts), or has less than 10% left with more than a day to go. It is "used up" at 0%. Both go by the exact number; only the number in the text is rounded.
-// - One message per allowance until its reset, and one more when it is used up. A reset can come early (a free one was used): then the used share falls. That starts a new period, with no pace across the fall and no memory of the old message.
+// - At most one pace warning, one below-10% warning, and one used-up warning per allowance until its reset, so an early short busy spell cannot eat the below-10% warning later. A reset can come early (a free one was used): then the used share falls. That starts a new period, with no pace across the fall and no memory of the old message.
 import { createHash } from "node:crypto";
 import { burnRate, sameReset } from "./burn-rate.ts";
 import type { HistoryLine } from "./burn-rate.ts";
@@ -40,9 +40,12 @@ export interface Allowance {
   source: "t3" | "hub";
 }
 export type NoticeRole = "main" | "coordinator";
+/** Warning escalation within one reset period: pace-only run-out, below-10% shortage, then exhausted. */
+export type WarningStage = "pace" | "low" | "used up";
+const STAGE_RANK: Record<WarningStage, number> = { pace: 1, low: 2, "used up": 3 };
 /** One warning that was sent (or still pending for some roles after a partial send). `usedPercent` follows the readings, so a fall shows. */
 export interface Mark {
-  stage: "low" | "used up";
+  stage: WarningStage;
   resetsAt: string;
   usedPercent: number;
   /** Roles still waiting for this notice after a failed send; omitted once every target received it. */
@@ -139,8 +142,8 @@ function outdated(a: Allowance, now: number, latestAt?: ReadonlyMap<string, numb
   if (a.resetsAt !== null && Date.parse(a.resetsAt) <= now) return "it has reset since the reading";
   if (now - a.at > MAX_AGE_MS) return `the reading is ${((now - a.at) / HOUR_MS).toFixed(1)} hours old`;
   const last = latestAt?.get(a.key);
-  if (last !== undefined && now - a.at > HUB_REFRESH_AGE_MS && a.at <= last) {
-    return `same reading as before (${((now - a.at) / HOUR_MS).toFixed(1)} hours old)`;
+  if (last !== undefined && now - a.at > HUB_REFRESH_AGE_MS && a.at < last) {
+    return `older than the last reading (${((now - a.at) / HOUR_MS).toFixed(1)} hours old)`;
   }
   return "";
 }
@@ -215,8 +218,10 @@ export function judge({ now, t3, hub = [], history, marks, test = false }: Judge
     const mayUse = hoursToReset !== null && hoursToReset > 0 ? rest / hoursToReset : null;
     const headroom = mayUse !== null && burn.rate !== null ? mayUse - burn.rate : null;
     const early = burn.shortByHours !== null;
+    const belowTen = a.resetsAt !== null && rest > 0 && rest < LOW_PERCENT && Date.parse(a.resetsAt) - now > 24 * HOUR_MS;
     // With no reset time there is no "before its reset" and no "until its reset", so there is nothing to say.
-    const state: Judged["state"] = a.resetsAt === null ? "ok" : rest === 0 ? "used up" : early || (rest < LOW_PERCENT && Date.parse(a.resetsAt) - now > 24 * HOUR_MS) ? "low" : "ok";
+    const stage: WarningStage | undefined = a.resetsAt === null ? undefined : rest === 0 ? "used up" : belowTen ? "low" : early ? "pace" : undefined;
+    const state: Judged["state"] = stage === undefined ? "ok" : stage === "used up" ? "used up" : "low";
     const log: Judged = {
       name: `${owner} ${thing}`, state, left,
       perDay: burn.rate === null ? null : Number((burn.rate * 24).toFixed(2)),
@@ -232,7 +237,7 @@ export function judge({ now, t3, hub = [], history, marks, test = false }: Judge
     const text = rest === 0 ? `${name} is used up. It comes back on ${day(a.resetsAt ?? now)}.`
       : early ? `At the pace of ${period}, ${name.replace(/^One /, "one ")} runs out on ${day(burn.runOutAt!)}, before it resets on ${day(a.resetsAt!)}. It has ${left}% left${cut}.`
       : `${amount} ${burn.rate === null ? "How long it will last is not known yet." : `At the pace of ${period} it lasts until then.`}`;
-    return { a, log, text, amount };
+    return { a, log, stage, text, amount };
   });
 
   // A mark holds until the allowance's reset. A reading that is missing now changes nothing; a moved reset or a fall in use ends it.
@@ -248,10 +253,10 @@ export function judge({ now, t3, hub = [], history, marks, test = false }: Judge
 
   // Cursor shows one allowance under two names while they are equal: the plain one speaks for both, unless only one of them needs a warning.
   const equal = (x: Allowance, y: Allowance): boolean => x.driver === "cursor" && y.driver === "cursor" && x.account === y.account && x.kind === y.kind && x.usedPercent === y.usedPercent && x.resetsAt === y.resetsAt;
-  const speaks = judged.filter(({ a, log }) => !judged.some(({ a: b, log: other }) => b !== a && equal(a, b) && log.state === other.state && (b.scope === "" ? a.scope !== "" : a.scope !== "" && b.scope < a.scope)));
+  const speaks = judged.filter(({ a, stage }) => !judged.some(({ a: b, stage: other }) => b !== a && equal(a, b) && stage === other && (b.scope === "" ? a.scope !== "" : a.scope !== "" && b.scope < a.scope)));
   const freshNotices = speaks
-    .filter(({ a, log }) => (log.state === "low" && kept[a.key] === undefined) || (log.state === "used up" && kept[a.key]?.stage !== "used up"))
-    .map(({ a, log, text }): Notice => ({ key: a.key, name: log.name, text, mark: { stage: log.state as Mark["stage"], resetsAt: a.resetsAt!, usedPercent: a.usedPercent } }));
+    .filter(({ a, stage }) => stage !== undefined && (kept[a.key] === undefined || STAGE_RANK[stage] > STAGE_RANK[kept[a.key]!.stage]))
+    .map(({ a, log, stage, text }): Notice => ({ key: a.key, name: log.name, text, mark: { stage: stage!, resetsAt: a.resetsAt!, usedPercent: a.usedPercent } }));
   const freshKeys = new Set(freshNotices.map((n) => n.key));
   const retryNotices: Notice[] = [];
   for (const [key, mark] of Object.entries(kept)) {
@@ -264,7 +269,7 @@ export function judge({ now, t3, hub = [], history, marks, test = false }: Judge
       kept[key] = rest;
       continue;
     }
-    const current = seenNow?.log.state === mark.stage ? seenNow : undefined;
+    const current = seenNow?.stage === mark.stage ? seenNow : undefined;
     const text = current?.text ?? mark.pendingText;
     if (!text) continue;
     retryNotices.push({

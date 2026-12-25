@@ -67,20 +67,25 @@ describe("allowance-check.ts as a process", () => {
     assert.equal(readFileSync(history(), "utf8").trim().split("\n").length, 2);
   });
 
-  it("T3 copy older than 10 minutes asks the hub for Claude and Codex, falls back to T3 once if the hub is down, and never repeats an old checkedAt", async () => {
+  it("T3 copy older than 10 minutes asks the hub for Claude and Codex, falls back to T3 if the hub is down without duplicating history, and rejects older copies after a hub read", async () => {
     const t3 = prints(account("claudeAgent", "c@example.test", 83, minutesAgo(52)), account("codex", "x@example.test", 80, minutesAgo(52)));
     hub.failAll(503);
     const fallback = await check(t3);
     assert.equal(fallback.hub, "down");
     assert.deepEqual(fallback.allowances.map((a) => [a.name, a.source, a.left]), [["Claude weekly allowance", "t3", 17], ["Codex weekly allowance", "t3", 20]]);
-    // Repeating the exact same old checkedAt while the hub is still down does not count as a new reading.
+    // Repeating the exact same checkedAt under two hours keeps the latest reading visible without adding another history line.
     const repeated = await check(t3);
-    assert.deepEqual(repeated.allowances.map((a) => [a.name, a.state]), [["Claude weekly allowance", "not known"], ["Codex weekly allowance", "not known"]]);
+    assert.deepEqual(repeated.allowances.map((a) => [a.name, a.source, a.left]), [["Claude weekly allowance", "t3", 17], ["Codex weekly allowance", "t3", 20]]);
+    assert.equal(readFileSync(history(), "utf8").trim().split("\n").length, 2);
     // Once the hub answers, its fresh reading wins over the 52-minute-old T3 copy.
     hub.failAll(null);
     const fresh = await check(t3);
     assert.equal(fresh.hub, "read");
     assert.deepEqual(fresh.allowances.map((a) => [a.name, a.source, a.left]), [["Claude weekly allowance", "hub", 5], ["Codex weekly allowance", "hub", 45]]);
+    // After a newer hub reading is in history, the older T3 copy is no longer used if the hub goes down again.
+    hub.failAll(503);
+    const older = await check(t3);
+    assert.deepEqual(older.allowances.map((a) => [a.name, a.state]), [["Claude weekly allowance", "not known"], ["Codex weekly allowance", "not known"]]);
   });
 
   it("numbers of three hours ago: Claude and Codex come from the hub, Cursor is not known", async () => {

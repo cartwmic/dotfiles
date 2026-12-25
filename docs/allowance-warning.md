@@ -8,7 +8,7 @@ You get a message when an allowance
 - has less than 10% left with more than a day to go, or
 - is used up.
 
-There is one message per allowance until its reset, and one more when it is used up. Five-hour allowances give none. It only warns: it stops no work and uses no free reset.
+There is at most one pace warning, one below-10% warning, and one used-up warning per allowance until its reset, so an early busy spell cannot hide a later below-10% shortage. Five-hour allowances give none. It only warns: it stops no work and uses no free reset.
 
 ## Switches
 
@@ -40,7 +40,7 @@ Switch the old checks off only after both show something. A pace needs 2 hours o
 
 - `workflow_clients/allowance-warning.ts` is the part in the watchdog: once an hour, only on omarchy, it runs the check, sends to Main and the Coordinator, and remembers what was sent (`allowances` in `watchdog-alerted.json`; a partial failure retries only the missed thread an hour later). A failure is a log row and never a fault of the watchdog.
 - `steward-checks/allowance-check.ts` reads `t3 usage limits` and keeps the readings in `~/.local/state/steward-checks/allowances/history.jsonl` (14 days, no account names). `allowances.ts` holds the rules; the pace is the one of the old check (`burn-rate.ts`) over up to 24 hours (at least 2 hours after a reset, tolerating sub-1-point reading dips). Each run logs `perHour`, `mayUsePerHour`, and `headroomPerHour` into `workflows.jsonl`, and `fleet-view --allowances` prints the last reading.
-- T3 refreshes its numbers only while somebody has it open. For Claude and Codex, a T3 copy older than 10 minutes asks our own account hub first, falling back to T3 (up to two hours old) if the hub does not answer. A number older than two hours, from before its reset, or a repeated old reading (same `checkedAt` past 10 minutes) is `not known` in the log and not counted as new.
+- T3 refreshes its numbers only while somebody has it open. For Claude and Codex, a T3 copy older than 10 minutes asks our own account hub first, falling back to T3 (up to two hours old) if the hub does not answer. A repeated `checkedAt` under two hours stays visible with its age and is never stored again or counted as a new point for the pace; a reading older than two hours, from before its reset, or older than a reading already recorded is `not known`.
 - A reset can come early, when a free one is used. The used share falls, and that starts a new period: no pace across the fall, and the next warning comes again.
 - Each message ends with the mark every watchdog message has. A message that could not be sent is tried again an hour later.
 

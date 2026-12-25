@@ -126,6 +126,31 @@ describe("one message until the reset", () => {
     assert.deepEqual(texts(run(reading(100), { marks: marksOf(empty) })), []);
   });
 
+  it("an early pace warning does not eat the later below-10% warning", () => {
+    const busy = t3(account("claudeAgent", [{ used: 2, resetsAt: at(166) }]));
+    const key = busy!.allowances[0]!.key;
+    const pace = run(busy, { history: [{ at: at(-2), account: key, usedPercent: 0, resetsAt: at(166) }] });
+    assert.equal(pace.notices.length, 1);
+    assert.equal(pace.notices[0]!.mark.stage, "pace");
+    // Still running fast above 10% left: no second pace warning.
+    const stillFast = run(t3(account("claudeAgent", [{ used: 30, resetsAt: at(166) }])), {
+      marks: marksOf(pace),
+      history: [{ at: at(-2), account: key, usedPercent: 25, resetsAt: at(166) }],
+    });
+    assert.deepEqual(texts(stillFast), []);
+    // Later drops below 10% with more than a day to go: the below-10% warning still comes once.
+    const below10 = run(t3(account("claudeAgent", [{ used: 92, resetsAt: at(58) }])), {
+      marks: { [key]: { ...pace.notices[0]!.mark, resetsAt: at(58) } },
+      history: [{ at: at(-24), account: key, usedPercent: 90, resetsAt: at(58) }],
+    });
+    assert.equal(below10.notices.length, 1);
+    assert.equal(below10.notices[0]!.mark.stage, "low");
+    assert.match(texts(below10)[0]!, /has 8% left/);
+    assert.deepEqual(texts(run(t3(account("claudeAgent", [{ used: 95, resetsAt: at(58) }])), { marks: marksOf(below10) })), []);
+    // Exhaustion still warns once.
+    assert.equal(texts(run(t3(account("claudeAgent", [{ used: 100, resetsAt: at(58) }])), { marks: marksOf(below10) })).length, 1);
+  });
+
   it("a reset time that moves by seconds is the same reset", () => {
     assert.deepEqual(texts(run(reading(93, new Date(Date.parse(RESET) + 20_000).toISOString()), { marks: marksOf(first) })), []);
   });
@@ -202,7 +227,7 @@ describe("which reading is used", () => {
     assert.equal(needsHub(t3(account("antigravity", [{ used: 1 }], { checkedAt: at(-1) })), NOW), false, "Antigravity is not on the hub");
   });
 
-  it("past ten minutes: hub wins when it answers, T3 fallback stays up to two hours, and a repeated old checkedAt is not counted as new", () => {
+  it("past ten minutes: hub wins when it answers, a repeated checkedAt stays visible with its age without counting for pace, and an older T3 copy after a hub read is rejected", () => {
     const staleT3 = t3(account("claudeAgent", [{ used: 83 }], { checkedAt: at(-52 / 60) }), account("codex", [{ used: 80 }], { checkedAt: at(-52 / 60) }));
     const hub = fromHub([
       { name: "claudeAgent@example.test", provider: "claude", failure: null, windows: [{ label: "Weekly", usedPercent: 84, resetsAt: RESET }] },
@@ -220,18 +245,19 @@ describe("which reading is used", () => {
       ["Claude weekly allowance", "t3", 17, 52],
       ["Codex weekly allowance", "t3", 20, 52],
     ]);
-    // On a later scan with the exact same old checkedAt already in history and no hub reply, it is not counted as a new reading.
+    // On a later scan with the exact same checkedAt still under two hours (e.g. Antigravity or hub down),
+    // the latest reading stays visible with its honest age, is not stored again, and does not count as a new point for pace.
     const repeated = run(staleT3, { now: NOW + 46 * 60_000, history: noHubFirst.keep });
-    assert.deepEqual(repeated.allowances.map((a) => [a.name, a.state, a.why]), [
-      ["Claude weekly allowance", "not known", "same reading as before (1.6 hours old)"],
-      ["Codex weekly allowance", "not known", "same reading as before (1.6 hours old)"],
+    assert.deepEqual(repeated.allowances.map((a) => [a.name, a.state, a.left, a.ageMinutes, a.perHour]), [
+      ["Claude weekly allowance", "ok", 17, 98, null],
+      ["Codex weekly allowance", "ok", 20, 98, null],
     ]);
     assert.deepEqual(repeated.keep, []);
-    // Likewise, if a newer hub reading was already recorded and the hub is later down, the older T3 copy is not counted as new.
+    // If a newer hub reading was already recorded and the hub is later down, the strictly older T3 copy is not used.
     const afterHub = run(staleT3, { now: NOW + 46 * 60_000, history: withHub.keep });
-    assert.deepEqual(afterHub.allowances.map((a) => [a.name, a.state]), [
-      ["Claude weekly allowance", "not known"],
-      ["Codex weekly allowance", "not known"],
+    assert.deepEqual(afterHub.allowances.map((a) => [a.name, a.state, a.why]), [
+      ["Claude weekly allowance", "not known", "older than the last reading (1.6 hours old)"],
+      ["Codex weekly allowance", "not known", "older than the last reading (1.6 hours old)"],
     ]);
   });
 
