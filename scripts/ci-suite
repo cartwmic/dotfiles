@@ -24,9 +24,12 @@ if [ -z "${XDG_RUNTIME_DIR:-}" ] || [ ! -d "$XDG_RUNTIME_DIR" ]; then
   export XDG_RUNTIME_DIR
 fi
 
-CI_OFFLINE_REAL_CHEZMOI="$(command -v chezmoi)"
+case "$(command -v chezmoi)" in */scripts/ci-offline/chezmoi) ;; *) CI_OFFLINE_REAL_CHEZMOI="$(command -v chezmoi)" ;; esac
+ci_offline_git=$(command -v git 2>/dev/null || true)
+case "${CI_OFFLINE_REAL_GIT:-}:$ci_offline_git" in :""|:*/scripts/ci-offline/git|:*/scripts/ci-offline/git-bin/git) ;; :*) CI_OFFLINE_REAL_GIT=$ci_offline_git ;; esac
 PATH="$(pwd)/scripts/ci-offline:$PATH"
-export CI_OFFLINE_REAL_CHEZMOI PATH
+GIT_CONFIG_SYSTEM="$(pwd)/scripts/ci-offline/gitconfig"
+export CI_OFFLINE_REAL_CHEZMOI CI_OFFLINE_REAL_GIT PATH GIT_CONFIG_SYSTEM
 
 # Shard workers only run tests. Direct suite selections also run preflight.
 if [ "$#" -eq 3 ] && [ "$1" = --change-shard ] && [ "$3" = tests/t3-workflows ] &&

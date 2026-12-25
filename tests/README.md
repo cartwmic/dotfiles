@@ -30,6 +30,8 @@ run-and-wake -- kgate --cpu 4 --mem 4Gi --mem-limit 6Gi --wait 1800 -- scripts/c
 
 The suites a change can affect (`scripts/test-changed --list` prints the choice and runs nothing):
 
+All tests run through the cluster runner (`kgate`) or the CI scripts (`scripts/ci-suite`, `scripts/ci-linux.sh`, `scripts/test-changed`), which put `scripts/ci-offline/git` ahead of `git` on `PATH` and export `GIT_CONFIG_SYSTEM` to `scripts/ci-offline/gitconfig` so Git's background maintenance stays off across `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_SYSTEM=/dev/null`, and tests that override either `PATH` or Git env vars; direct `python3 -m unittest` on the host is not our normal use.
+
 ```sh
 run-and-wake -- kgate -- scripts/test-changed
 ```
@@ -130,7 +132,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/mcp-pins/` | MCP servers start from a pinned mise install, never through `npx` or `npm exec`. |
 | `tests/mcp-ticket-lookup/` | Black-box tests for dot_local/share/agent-harness/bin/executable_mcp-ticket-lookup. |
 | `tests/mise/` | The mise bootstrap and install tasks: the PATH an agent harness keeps from `zsh -ilc`, the chezmoi pin, the mise floor, the GitHub token, the record of each set-up step and script, the install tasks (Rust, kubectl, Chrome, Pi, RustDesk, Spotify, uv tools), no tool switched off by name while a wanted one shares its source, no Loop Engine program on a personal machine, and the retired research install. |
-| `tests/mistakes-report/` | The mistakes-report's chezmoi gate (data mistakesReport.enabled, default on only on personal Linux) and the script that retires its old timer. `test_process_week.py`: the "How the process did" section on made-up rows in memory, from one machine and from two, and the installed command under a scratch home. `test_on_the_desktop.py`: the page on the desktop counts its own logs and names none as missing, and an apply removes the retired copy of the landing log and no data. |
+| `tests/mistakes-report/` | The mistakes-report's chezmoi gate (data mistakesReport.enabled, default on only on personal Linux) and the script that retires its old timer. `test_rarer.py`: the section "Do failures get rarer?" on made-up rows in memory, and the installed command with the real `plane-item` against a stand-in Plane and `gh`. `test_process_week.py`: the "How the process did" section on made-up rows in memory, from one machine and from two, and the installed command under a scratch home. `test_on_the_desktop.py`: the page on the desktop counts its own logs and names none as missing, and an apply removes the retired copy of the landing log and no data. |
 | `tests/native-mcp/` | Manual proof (`proof.py`) of the native MCP migration through a real Pi, with scripted model and MCP traffic. |
 | `tests/no-ai-slop/` | Behavioural runner (`run.py`) for the no-ai-slop skill: runs each case through `pi -p` and checks the output with fixed patterns. |
 | `tests/node-no-leak/` | `scripts/node-test-leak-guard.mjs`, which fails a node test that leaves state changed. |

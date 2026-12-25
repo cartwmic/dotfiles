@@ -95,9 +95,9 @@ class Home(unittest.TestCase):
                 db.execute("INSERT INTO fixture_rows VALUES ('message', ?)", (json.dumps(message),))
         return thread_id
 
-    def provider_thread(self, thread_id, native_id, driver="codex", instance_id="codex", updated_at="1"):
+    def provider_thread(self, thread_id, native_id, driver="codex", instance_id="codex", updated_at="1", status="idle"):
         with contextlib.closing(sqlite3.connect(self.db)) as db, db:
-            add_provider_thread(db, thread_id, native_id, driver=driver, instance_id=instance_id, updated_at=updated_at)
+            add_provider_thread(db, thread_id, native_id, driver=driver, instance_id=instance_id, updated_at=updated_at, status=status)
 
     def run_command(self, text, thread_id, stdin="", **env):
         env = {"HOME": str(self.home), "PATH": os.environ["PATH"], **({"T3CODE_THREAD_ID": thread_id} if thread_id else {}), **env}
@@ -350,6 +350,15 @@ class NoAnswer(Home):
         self.thread("workflow:1", run=("steward-x", "run-steward"))
         self.assertEqual(self.run_command("/usr/bin/python3 -I $HOME/%s --check-record" % CHECK, "x").returncode, 0)
 
+    def test_check_record_allows_not_loaded_codex_thread_and_fails_on_broken_loaded_row(self):
+        self.thread("workflow:1", run=("steward-x", "run-steward"))
+        self.provider_thread("codex-pending", None, status="not_loaded", updated_at="2")
+        done = self.run_command("/usr/bin/python3 -I $HOME/%s --check-record" % CHECK, "x")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.provider_thread("codex-broken", None, status="idle", updated_at="3")
+        bad = self.run_command("/usr/bin/python3 -I $HOME/%s --check-record" % CHECK, "x")
+        self.assertEqual(bad.returncode, 1, bad.stdout)
+
     def test_the_log_names_the_file_an_older_install_lacks(self):
         self.thread("job", run=("steward-x", "run-steward"))
         self.thread("t")
@@ -560,6 +569,7 @@ class Reminder(Home):
 
     def test_it_says_nothing_without_a_role(self):
         self.assertEqual(self.remind("Hello."), "")
+        self.assertEqual(self.remind("Please review this.\nLine two.\nLine three.\nSeat: Builder · a model\nDo this."), "")
 
     def test_main_whose_first_message_names_no_role_is_sent_to_its_role_file(self):
         """An ordinary chat of the owner, with the same first message, gets nothing."""
@@ -598,44 +608,30 @@ class Reminder(Home):
         claude_text = self.run_command(command("claude", "SessionStart"), "pi-builder", "{}").stdout.strip()
         driver = """
 import { pathToFileURL } from "node:url";
-const [extPath, persistStr] = process.argv.slice(1);
-const persist = persistStr === "true";
+const [extPath] = process.argv.slice(1);
 const mod = await import(pathToFileURL(extPath).href);
 const sent = [];
-const history = [{ role: "compactionSummary", summary: "s" }];
 const handlers = {};
 const pi = {
   on(event, fn) { (handlers[event] ||= []).push(fn); },
-  sendMessage(msg, opts) {
-    sent.push({ msg, opts });
-    if (persist) history.push({ role: "custom", ...msg, timestamp: 1 });
-  },
+  sendMessage(msg, opts) { sent.push({ msg, opts }); },
 };
 mod.default(pi);
-for (const fn of handlers.session_compact || []) await fn({ type: "session_compact", reason: "manual", willRetry: false }, { isIdle: () => false });
-let ctxOut = null;
-for (const fn of handlers.context || []) {
-  const res = await fn({ type: "context", messages: history });
-  if (res) ctxOut = res;
-}
-console.log(JSON.stringify({ sent, ctxOut }));
+for (const fn of handlers.session_compact || []) await fn({ type: "session_compact", reason: "manual", willRetry: false });
+console.log(JSON.stringify({ sent, contextHandlers: (handlers.context || []).length }));
 """
-        for tid, persist, want in (("pi-builder", "true", claude_text), ("pi-builder", "false", claude_text), ("pi-plain", "true", ""), ("", "true", "")):
-            with self.subTest(tid=tid, persist=persist):
-                done = self.run_command("node --input-type=module -e %s %s %s" % tuple(map(shlex.quote, (driver, str(ext), persist))), tid)
+        for tid, want in (("pi-builder", claude_text), ("pi-plain", ""), ("", "")):
+            with self.subTest(tid=tid):
+                done = self.run_command("node --input-type=module -e %s %s" % tuple(map(shlex.quote, (driver, str(ext)))), tid)
                 self.assertEqual(done.returncode, 0, done.stderr)
                 out = json.loads(done.stdout)
+                self.assertEqual(out["contextHandlers"], 0)
                 if not want:
                     self.assertEqual(out["sent"], [])
-                    self.assertIsNone(out["ctxOut"])
-                elif persist == "true":
+                else:
                     self.assertEqual(len(out["sent"]), 1)
                     self.assertEqual(out["sent"][0]["msg"]["content"], want)
                     self.assertEqual(out["sent"][0]["opts"], {"triggerTurn": False})
-                    self.assertIsNone(out["ctxOut"])
-                else:
-                    self.assertIsNotNone(out["ctxOut"])
-                    self.assertEqual(out["ctxOut"]["messages"][-1]["content"], want)
 
 
 class EndOfTurn(Home):

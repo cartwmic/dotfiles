@@ -90,11 +90,8 @@ def prototype():
     git("add", "-A", cwd=seed)
     git("commit", "-q", "-m", "seed", cwd=seed)
     git("init", "-q", "--bare", "-b", "main", str(base / "remote.git"), cwd=base)
-    # A background repack after a push or fetch can race the dry-run snapshot, so keep maintenance in the foreground in every copy make_source makes.
-    git("config", "maintenance.autoDetach", "false", cwd=base / "remote.git")
     git("push", "-q", str(base / "remote.git"), "main", cwd=seed)
     git("clone", "-q", str(base / "remote.git"), str(base / "source"), cwd=base)
-    git("config", "maintenance.autoDetach", "false", cwd=base / "source")
     _PROTO.append(base)
     return base
 
@@ -197,9 +194,10 @@ class WorkMacTestCase(unittest.TestCase):
     # ---- running
     def env(self, **extra):
         env = {k: v for k, v in os.environ.items() if not k.startswith(("XDG_", "COORDINATOR_DIR", "STUB_", "INSTANCES_"))}
+        env.pop("GIT_CONFIG_NOSYSTEM", None)
         faults = any(k.startswith("STUB_") for k in extra)
         env.update(HOME=str(self.home), PATH="%s%s:%s" % (str(self.faults) + ":" if faults else "", self.bin, SYSTEM_PATH), STUB_DIR=str(self.stub), REAL_CHEZMOI=REAL_CHEZMOI, TMPDIR=str(self.base / "tmp"),
-                   INSTANCES_TOOL_PATH=str(self.tools), GIT_CONFIG_GLOBAL=str(self.base / "gitconfig"), GIT_CONFIG_NOSYSTEM="1",
+                   INSTANCES_TOOL_PATH=str(self.tools), GIT_CONFIG_GLOBAL=str(self.base / "gitconfig"), GIT_CONFIG_SYSTEM=str(ROOT / "scripts/ci-offline/gitconfig"),
                    GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com")
         env.update({k: str(v) for k, v in extra.items()})
         return env

@@ -82,8 +82,6 @@ class TestChanged(unittest.TestCase):
             (cls.template / name).parent.mkdir(parents=True, exist_ok=True)
             (cls.template / name).write_text(text)
         git(cls.template, "init", "-q", "-b", "main")
-        git(cls.template, "config", "gc.auto", "0")  # no background maintenance: it could remove its lock file while a test copies this repository
-        git(cls.template, "config", "maintenance.auto", "false")
         git(cls.template, "add", "-A")
         git(cls.template, "commit", "-q", "-m", "seed")
 
