@@ -24,9 +24,9 @@ def _reject_constant(token):
 
 
 def antigravity_payload(name, args, cwd):
-    """The mapping in browse_only_antigravity.py, compiled from the file beside this one so no planted module or cached copy can stand in for it."""
-    path = os.path.join(HERE, "browse_only_antigravity.py")
-    scope = {"__name__": "browse_only_antigravity", "__file__": path}
+    """The mapping in antigravity_payload.py, compiled from the file beside this one so no planted module or cached copy can stand in for it."""
+    path = os.path.join(HERE, "antigravity_payload.py")
+    scope = {"__name__": "antigravity_payload", "__file__": path}
     with open(path, "rb") as handle:
         exec(compile(handle.read(), path, "exec"), scope)
     return scope["core_payload"](name, args, cwd)

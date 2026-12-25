@@ -1,11 +1,10 @@
 #!/bin/sh
-# Install or refresh the shell guard, the browse-only guard and the agent-check Stop hook in ~/.gemini/config/hooks.json (agy's user hooks file; personal profile). The file is a JSON object of named hooks:
+# Install or refresh the shell guard and the agent-check Stop hook in ~/.gemini/config/hooks.json (agy's user hooks file; personal profile). The file is a JSON object of named hooks:
 # only the two named below are ours (agent-harness-shell-guard, agent-check-stop; a Stop entry has no matcher group: agy takes {type, command, timeout} directly); every other named hook is kept. A file that is empty is treated as {}.
-# The first PreToolUse group runs the adapter beside the shared classifier (~/.local/share/agent-harness/hooks/antigravity_guard.py) on run_command. The second runs the caller check (caller_limits.py: what this T3 thread may use), which goes on to the browse-only guard
-# (~/.local/share/agent-harness/hooks/browse_only_antigravity.py, which runs browse_only_hook.py --harness antigravity) in the same program, on every tool: agy shows a hook its file and MCP calls too, and a list of names would miss a renamed tool.
+# The first PreToolUse group runs the adapter beside the shared classifier (~/.local/share/agent-harness/hooks/antigravity_guard.py) on run_command.
 # agy lets a call run when a timeout here runs out, so each is longer than the adapter's own limit, which refuses (README, "When a check runs out of time").
 # agy runs each command through `sh -c`, so $HOME expands. T3's antigravity instances link their profile's config/hooks.json to this file (dot_local/user_scripts/executable_antigravity_bridge.py).
-{{- /* The shartifacts vouch adapter (vouch_adapter.py --harness antigravity) follows the browse-only guard in the every-tool group, personal only, decided here so any other profile renders none of it. It only judges calls, so there is no inject entry.
+{{- /* Personal only, decided here so any other profile renders none of it: the second PreToolUse group runs caller_limits.py (what this T3 thread may use) and the shartifacts vouch adapter (vouch_adapter.py --harness antigravity, no inject entry) on every tool.
 The third group, personal only too, runs the check of public text in T3's own pull request and issue tools (hooks/t3_text_gate.py) on the names those calls can have, so that other tools do not start it. */}}
 set -eu
 exec jq -s {{ if eq .profile "personal" }}--arg t3text {{ includeTemplate "shquote" (includeTemplate "t3_text_gate_command" (dict "harness" "antigravity")) }} {{ end }}'
@@ -16,17 +15,11 @@ exec jq -s {{ if eq .profile "personal" }}--arg t3text {{ includeTemplate "shquo
       enabled: true,
       PreToolUse: [{matcher: "run_command", hooks: [
         {type: "command", command: "{{ if eq .chezmoi.os "darwin" }}python3 -I{{ else }}/usr/bin/python3 -I -B{{ end }} \"$HOME/.local/share/agent-harness/hooks/antigravity_guard.py\"", timeout: 45}
-      ]}, {matcher: "*", hooks: [
-{{- if eq .profile "personal" }}
-        {type: "command", command: {{ includeTemplate "caller_limits_command" "antigravity" | toJson }}, timeout: 45}
-{{- else }}
-        {type: "command", command: "/usr/bin/python3 -I -B \"$HOME/.local/share/agent-harness/hooks/browse_only_antigravity.py\"", timeout: 45}
-{{- end }}
-{{- if eq .profile "personal" }},
-        {type: "command", command: "/usr/bin/python3 -I -B \"$HOME/.local/share/agent-harness/hooks/vouch_adapter.py\" --harness antigravity", timeout: 90}
-{{- end }}
       ]}
-{{- if eq .profile "personal" }}, {matcher: "^(call_mcp_tool|mcp_t3-code_(tool_call|{{ includeTemplate "t3_text_tools" . }}))$", hooks: [{type: "command", command: $t3text, timeout: 60}]}
+{{- if eq .profile "personal" }}, {matcher: "*", hooks: [
+        {type: "command", command: {{ includeTemplate "caller_limits_command" "antigravity" | toJson }}, timeout: 45},
+        {type: "command", command: "/usr/bin/python3 -I -B \"$HOME/.local/share/agent-harness/hooks/vouch_adapter.py\" --harness antigravity", timeout: 90}
+      ]}, {matcher: "^(call_mcp_tool|mcp_t3-code_(tool_call|{{ includeTemplate "t3_text_tools" . }}))$", hooks: [{type: "command", command: $t3text, timeout: 60}]}
 {{- end }}]
     }
   | .["agent-check-stop"] = {
