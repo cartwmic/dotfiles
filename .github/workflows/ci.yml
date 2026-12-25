@@ -36,6 +36,8 @@ jobs:
     if: ${{ github.event_name == 'pull_request' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      blood_changed: ${{ steps.blood_changed.outputs.changed }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -88,6 +90,11 @@ jobs:
         run: python3 scripts/check-refusal-log.py --base "$BASE_SHA"
       - name: "CI coverage: fail on a test file that neither CI runs nor scripts/ci-not-run.txt names (scripts/check-ci-coverage.py)"
         run: python3 scripts/check-ci-coverage.py
+      - id: blood_changed
+        name: "Blood: check whether this pull request touches Blood files"
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: echo "changed=$(python3 scripts/blood-changed.py --base "$BASE_SHA" --head HEAD)" >> "$GITHUB_OUTPUT"
 
   # Is this exact tree already tested in full by a pull_request run? Only a push to main asks; the answer is the id of that run, or empty.
   # permissions: actions read for the artifact and run lookups; the checkout is only for the tree hash.
@@ -311,6 +318,32 @@ jobs:
           path: ${{ runner.temp }}/golden-effects
           overwrite: true
 
+  # Blood packages and toolchain: runs on PRs that touch Blood files, and on non-reused main/manual runs.
+  # PRs that touch no Blood files skip this job (0s overhead; preserves the <120s CI target).
+  blood:
+    name: blood
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: [plan, pr-checks]
+    if: ${{ !cancelled() && ((github.event_name == 'pull_request' && needs.pr-checks.result == 'success' && needs.pr-checks.outputs.blood_changed == 'true') || (github.event_name != 'pull_request' && needs.plan.result == 'success' && needs.plan.outputs.run == '')) }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - name: Blood pin version (read from scripts/ci-tool-pins.txt)
+        id: blood_pin
+        run: echo "key=$(awk '$1 == "blood" && $3 == "linux-amd64" { print $2 "-" substr($6, 1, 12); exit }' scripts/ci-tool-pins.txt)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v6
+        with:
+          path: ~/.cache/dotfiles-ci
+          key: blood-${{ steps.blood_pin.outputs.key }}-linux-x86_64
+      - name: Check, test, and build Blood packages
+        run: scripts/blood-check.sh
+
   ci-ok:
     name: ci-ok
     runs-on: ubuntu-latest
@@ -318,7 +351,7 @@ jobs:
     if: ${{ always() }}
     permissions:
       actions: read
-    needs: [plan, pr-checks, tests, mise-tests]
+    needs: [plan, pr-checks, tests, mise-tests, blood]
     steps:
       - name: Report elapsed time including runner queues
         continue-on-error: true
@@ -393,3 +426,12 @@ jobs:
           for job in ("tests", "mise-tests"):
               if results[job] != ("skipped" if reuse else "success"):
                   raise SystemExit(f"{job} has the wrong result")
+          if event == "pull_request":
+              blood_changed = (needs["pr-checks"].get("outputs") or {}).get("blood_changed", "")
+              if blood_changed not in ("true", "false"):
+                  raise SystemExit(f"pr-checks.outputs.blood_changed must be true or false, got {blood_changed!r}")
+              want_blood = "success" if blood_changed == "true" else "skipped"
+          else:
+              want_blood = "skipped" if reuse else "success"
+          if results["blood"] != want_blood:
+              raise SystemExit(f"blood has the wrong result: expected {want_blood}, got {results['blood']}")

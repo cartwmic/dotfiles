@@ -64,6 +64,8 @@ windows/
 ./tests/
 # CI scripts (scripts/ci-par.py, scripts/ci-linux.sh) are source-only; they run from the checkout.
 scripts/
+# Blood program sources are built out of the checkout by run_onchange_after_68_blood.sh into ~/.local/share/blood/bin (personal only).
+blood/
 .playwright-mcp/
 .claude/*
 .codex/*
@@ -563,6 +565,9 @@ Library/**
 .config/mise/conf.d/agentsview.toml
 .local/share/agentsview
 .local/share/agentsview/**
+# Blood toolchain setup and compiled-binary PATH entry: personal non-container machines only; never installed on the work computer without explicit approval.
+.config/mise/conf.d/blood-bin.toml
+68_blood.sh
 {{- end }}
 
 {{- if or (ne .profile "personal") (ne .chezmoi.os "darwin") (ne .chezmoi.hostname "cartwmic-server") }}
@@ -848,6 +853,7 @@ Library/Preferences/pnpm/**
 .config/mise/conf.d/linux.toml
 .config/mise/conf.d/qmd.toml
 .config/mise/conf.d/agentsview.toml
+.config/mise/conf.d/blood-bin.toml
 .config/mise/conf.d/browse.toml
 .local/bin/agent-download
 .local/bin/browse

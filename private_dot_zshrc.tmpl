@@ -55,6 +55,11 @@ if command -v mise &> /dev/null; then
     # a shim finds the pinned version when it runs. The op shim and the gh wrapper stay ahead of it, as ~/.zshenv and ~/.zprofile
     # leave them. A person's terminal has no execution string and keeps full activation below (docs/mise-path.md).
     eval "$(mise activate zsh --shims)"
+{{- if and (eq .profile "personal") (not (includeTemplate "container" . | fromJson).enabled) }}
+    if [ -d "$HOME/.local/share/blood/bin" ]; then
+      path=("$HOME/.local/share/blood/bin" ${path:#"$HOME/.local/share/blood/bin"})
+    fi
+{{- end }}
     path=("$HOME/.local/share/op-shim" ${path:#"$HOME/.local/share/op-shim"})
     if [ -d "$HOME/.local/share/gh-wrapper/bin" ]; then
       path=("$HOME/.local/share/gh-wrapper/bin" ${path:#"$HOME/.local/share/gh-wrapper/bin"})
