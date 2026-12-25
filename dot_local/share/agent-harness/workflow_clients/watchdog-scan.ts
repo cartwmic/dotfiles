@@ -662,7 +662,8 @@ function scanMissedWakes(now: number, alerted: Alerted, found: Candidates, start
   const host = stewardHostname();
   const entries = [...raw.matchAll(/^  ([A-Za-z0-9_-]+):\s*$/gm)].map((m) => m[1]);
   const periods = wakePeriods(raw);
-  const names = entries.filter((n) => periods.has(n) && scheduleApproval(raw, n, host).ok);
+  // The job of the page of repeated failures has its own warning, also for a day it did not start (scanMistakesPage): one gap is told once.
+  const names = entries.filter((n) => periods.has(n) && n !== MISTAKES_PAGE_JOB && scheduleApproval(raw, n, host).ok);
   // An entry that is enabled on this host but lacks approved_by/approved_at is refused by every reader (workflow, plane-sync, qmd-refresh), so it would drop out of `names` without a word:
   // it is alerted here, once, and the alert clears when the entry is completed (or switched off).
   scanIncompleteApprovals(raw, host, entries, alerted, found);

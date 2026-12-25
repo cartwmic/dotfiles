@@ -305,7 +305,7 @@ PAGE = r"""
 const PAGE_JOB = 'steward-retro-mistakes-report';
 const DAY = 24 * HOUR;
 approve({[PAGE_JOB]: '00:00'});
-writeJsonl(wfLog, [{utc: iso(1000), workflow: PAGE_JOB, action: 'scheduled-run', outcome: 'precheck-quiet'}]); // it ran, so it is no missed wake
+writeJsonl(wfLog, [{utc: iso(9 * DAY), workflow: PAGE_JOB, action: 'scheduled-run', outcome: 'precheck-quiet'}]); // it did not start for days: that is the same gap and no second line
 const record = path.join(tmpState, 'mistakes-report', 'runs.jsonl');
 const pages = (...rows) => { fs.mkdirSync(path.dirname(record), {recursive: true}); writeJsonl(record, rows); };
 const page = (days, more = {}) => ({at: iso(days * DAY), published: true, ...more});

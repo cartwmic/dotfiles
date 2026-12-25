@@ -114,7 +114,7 @@ class BoardTest(unittest.TestCase):
         b = board([seen, (item("gone")[0], None), item("typo", (1, "Counted by: gaurd r"))])
         self.assertEqual(sorted(shown(b)), [("gone", None, None), ("seen", None, None), ("typo", None, None)])
         text = page(b)
-        self.assertIn("Nothing to give out: no failure that could be counted", text)
+        self.assertIn("An item could not be read, so this page does not say which failure comes next.", text)
         self.assertIn("gone not measured: its item on the board could not be read", text)
         self.assertIn("Comments or lines on the board that could not be read: 2.", text)
 
@@ -188,9 +188,12 @@ class BoardTest(unittest.TestCase):
         step = lambda *a, **k: state(*a, **k)["WORK-9"]  # noqa: E731
         self.assertEqual([step(1), step(1, given, (6, "Has a case: x")), step(1, given, (8, "Has a case: x")), step(9, given, (8, "Has a case: x"))], ["no date", "live", "can be finished", "not rarer"])
         self.assertEqual(state(1, given, (8, "Has a case: x"), before=())["WORK-9"], "no week to compare", "the counting began with the repair")
+        self.assertEqual(board([item("mine", given, (8, "Has a case: x"), group="started")])["state"]["WORK-9"], "not measured", "nobody said how it is counted")
         self.assertEqual(state(1, group="unstarted"), {"nobody has": "WORK-9"})
         unread = board([({"key": "WORK-9", "title": "a", "group": "started"}, None)])["state"]
         self.assertEqual(unread, {"WORK-9": "?", "nobody has": "?"})
+        some = board([item("open", counted), ({"key": "WORK-8", "title": "b", "group": "completed"}, None)], guard=refusals("r", 1, 2))
+        self.assertEqual((some["todo"], "does not say which failure comes next" in page(some), "Nothing to repair" in page(some)), ([], True, False))
 
     def test_a_week_that_is_not_measured_is_not_a_quiet_one(self):
         b = board([item("mine", (60, "Counted by: agent-check q"), (20, "Given to: a"), (12, "Has a case: x"), group="started")], models=checks("q", "refused", 21, 22))

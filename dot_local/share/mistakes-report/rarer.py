@@ -160,7 +160,7 @@ def taken(f):
 
 
 def in_work(f, this, before, now):
-    """-> (a sentence for the Coordinator, who decides; the two counts if plane-item may finish it; its step, or "?" when that cannot be seen). It may when its case was named when it was given out or later, at least a week ago, and
+    """-> (a sentence for the Coordinator, who decides; the two counts if plane-item may finish it; its step, or "?" when the item could not be read). It may when its case was named when it was given out or later, at least a week ago, and
     it happened less often this week than in the week before it was given out. A failure that was quiet in both weeks stays open: nothing shows that it is repaired."""
     name = "“%s” (%s%s)" % (f.title, f.key, ", high harm" if f.harm else "")
     if f.bad is None:
@@ -173,7 +173,7 @@ def in_work(f, this, before, now):
     live = f.case and f.case >= f.given
     waited = live and now - f.case >= pw.WEEK
     free = waited and n is not None and was is not None and n < was
-    step = "no case" if not live else "live" if not waited else "?" if n is None else "no week to compare" if was is None else "can be finished" if free else "not rarer"
+    step = "no case" if not live else "live" if not waited else "not measured" if n is None else "no week to compare" if was is None else "can be finished" if free else "not rarer"
     said = "%s was given out on %s: %s in the week before, %s this week. %s." % (
         name, pw.day(f.given), *("not measured" if x is None else times(x) for x in (was, n)), "It can be finished" if free else "It cannot be finished yet" + ("; the next repair can start" if live else ": no “Has a case:” line since then"))
     return said, [was, n] if free else None, step
@@ -357,7 +357,7 @@ def render(b, why, a, added, since):
                 "<tr><td><strong>%s</strong>%s</td><td>%s</td><td>%s</td></tr>" % (h(f.title), '<br><span class="small">%s</span>' % note if note else "", show(c["this"]), show(c["last"]))
                 for rows, finished in ((b["ranked"], False), (b["finished"], True)) for f, c in rows for note in ["finished" if finished else "high harm" if f.harm else ""]))
             out.append('<p class="small">Those that happened this week come first: high harm, then the most frequent.</p>')
-            out += ["<p>%s</p>" % h(x) for x in b["todo"] or ["Nothing to repair: no open failure happened this week, and no finished one came back." if all(not c["this"]["gap"] for _, c in b["ranked"]) else "Nothing to give out: no failure that could be counted happened this week."]]
+            out += ["<p>%s</p>" % h(x) for x in b["todo"] or ["An item could not be read, so this page does not say which failure comes next." if b["state"]["nobody has"] == "?" else "Nothing to repair: no open failure happened this week, and no finished one came back." if all(not c["this"]["gap"] for _, c in b["ranked"]) else "Nothing to give out: no failure that could be counted happened this week."]]
         else:
             out.append("<p>No open failure is on the board.</p>")
         out += ["<p>“%s” came back: %s this week after it was finished on %s.</p>" % (h(f.title), times(c["value"]), pw.day(f.done)) for f, c in b["back"]]

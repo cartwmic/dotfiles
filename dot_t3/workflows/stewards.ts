@@ -673,7 +673,7 @@ function lastTold(name: string): Told {
 
 // The page comes every day, and the Coordinator hears only what is new since the last message. -> what to tell, and what is told then.
 function newsOf(r: PrecheckResult, finding: string, notRead: string[], before: Told): { text: string; told: Told } {
-  // "?": it could not be read or measured this time, which is no change.
+  // "?": it could not be read this time, which is no change.
   const state = r.state ? Object.fromEntries(Object.entries(r.state).map(([key, now]) => [key, now === "?" ? before.state[key] : now]).filter(([, now]) => now !== undefined)) : before.state;
   const same = Object.keys({ ...state, ...before.state }).every((key) => state[key] === before.state[key]);
   const untried = r.wrong ?? "";
@@ -873,7 +873,7 @@ for (const spec of STEWARDS) {
           Effect.gen(function* () {
             const checked = yield* Effect.promise(() => runPrecheck(spec, ownReport?.top ?? "", readings, tryOut));
             const daily = spec.precheck!.kind === "mistakes-report" && !tryOut;
-            const news = daily && checked.status === "quiet" ? newsOf(checked, ownReport?.finding ?? "", readings.filter((x) => !x.counts).map((x) => x.name), lastTold(spec.name)) : undefined;
+            const news = daily && checked.status === "quiet" ? newsOf(checked, ownReport?.finding ?? "", readings.flatMap((x) => (x.counts ? x.counts.missing.map((log) => `${log} on ${x.name}`) : [x.name])), lastTold(spec.name)) : undefined;
             const r = news ? { ...checked, text: news.text } : checked;
             const withRun = { ...runExtra, ...(r.runId && { run_id: r.runId }), ...(news && { told: news.told, ...(news.text && { tells: true }) }) };
             if (r.status === "failed") appendWorkflowLog(spec.name, "precheck-failed", r.detail, withRun);
