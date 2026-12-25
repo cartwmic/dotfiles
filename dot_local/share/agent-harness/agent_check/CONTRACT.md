@@ -31,6 +31,7 @@ Before any HTTP dispatch (across both single `classify` and batched `classify_ma
 - Auth: `Authorization: Bearer <key>`. Key resolution order:
   1. `OPENROUTER_API_KEY` environment variable.
   2. Cached 1Password helper `~/.local/user_scripts/op_read_cached.sh` (overridable via `AGENT_CHECK_OP_HELPER`) reading `op://developer/OpenRouter key - eval-system-one/credential` (overridable via `AGENT_CHECK_OP_REF`; disabled when `AGENT_CHECK_DISABLE_OP=1`). Never invoked when targeting loopback unless `AGENT_CHECK_OP_HELPER` is explicitly set.
+- Before serialization, `scrub_secrets` masks recognized credentials in the input text, question instructions and both criteria. Names, personal details and unknown key formats can still be sent.
 - Request body (per-question contrastive `criteria` from routing config on both single and batched calls; no fallback/provider fields):
   ```json
   {

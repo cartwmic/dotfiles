@@ -379,6 +379,31 @@ class Stage1CliTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 validate_api_base(bad_url, allow_loopback=True)
 
+    def test_decision_requests_scrub_known_secrets_and_preserve_ordinary_text(self):
+        adapter = OpenRouterDecisionAdapter(api_key="test-filter", api_base=self.env["OPENROUTER_API_BASE"], allow_loopback=True)
+        examples = [
+            "github_pat_" + "fake_token", "sk-or-v1-" + "fake", "sk-test-key",
+            "prefixsk-" + "fake" * 5, "AKIA" + "TEST" * 4, "ASIA" + "TEST" * 4,
+            "bEaReR fake.value==", "op://vault/item/field",
+            *[f"gh{kind}_fake123" for kind in "pousr"],
+            *[f"xox{kind}-fake-123" for kind in "baprs"],
+        ]
+        text = " | ".join(examples)
+        expected = " | ".join("prefix[REDACTED]" if e.startswith("prefix") else "[REDACTED]" for e in examples)
+        ordinary = "The build passed 3 tests.\nNo changes needed."
+        self.assertEqual(adapter.classify(DEFAULT_MODEL, "Did it pass?", ordinary).confidence, 0.08)
+        self.assertEqual(_Stage1StubHandler.requests_seen[-1]["body"]["state"]["text"], ordinary)
+        self.assertEqual(adapter.classify(DEFAULT_MODEL, "Did it pass?", text).confidence, 0.08)
+        self.assertEqual(_Stage1StubHandler.requests_seen[-1]["body"]["state"]["text"], expected)
+        q = QuestionSpec("check", text, text, text)
+        verdict = adapter.classify_many(DEFAULT_MODEL, [q, QuestionSpec("other", "Did it pass?")], text)
+        self.assertEqual(verdict.scores, (0.08, 0.08))
+        body = _Stage1StubHandler.requests_seen[-1]["body"]
+        self.assertEqual(body["state"]["text"], expected)
+        self.assertEqual(body["questions"]["check"], {
+            "type": "noul", "instructions": expected, "criteria": {"true": expected, "false": expected},
+        })
+
     def test_malformed_replies_redirects_and_identity_drift_are_permanent_errors(self):
         msg = self.root / "bad.txt"
         msg.write_text("FLAG_ALL 3")

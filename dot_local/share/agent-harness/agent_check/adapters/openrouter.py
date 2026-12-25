@@ -382,14 +382,14 @@ class OpenRouterDecisionAdapter:
         payload = json.dumps(
             {
                 "model": model,
-                "state": {"text": text},
+                "state": {"text": scrub_secrets(text)},
                 "questions": {
                     key: {
                         "type": "noul",
-                        "instructions": spec.instructions,
+                        "instructions": scrub_secrets(spec.instructions),
                         "criteria": {
-                            "true": spec.criteria_true,
-                            "false": spec.criteria_false,
+                            "true": scrub_secrets(spec.criteria_true),
+                            "false": scrub_secrets(spec.criteria_false),
                         },
                     }
                     for key, spec in questions.items()
