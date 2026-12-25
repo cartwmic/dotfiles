@@ -650,6 +650,7 @@ python3 scripts/ci-par.py \
   tests/seed-op-connect-token \
   tests/seat-context \
   tests/pi-settings-modify \
+  tests/pi-trim \
   tests/tmp-on-disk \
   tests/le-verify-clean \
   tests/mcp-pins \
