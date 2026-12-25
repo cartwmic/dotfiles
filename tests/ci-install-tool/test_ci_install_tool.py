@@ -165,6 +165,11 @@ class CiInstallToolTests(unittest.TestCase):
         self.assertEqual(self.run_script(s2.url, p2_bad).returncode, 1)
         self.assertEqual(subprocess.run([str(self.bin / "faketool")], capture_output=True, text=True).stdout, "v1\n")
 
+        # An unrelated folder without .pin is never pruned.
+        backup = self.bin / "faketool.d.backup"
+        backup.mkdir()
+        (backup / "keep.txt").write_text("keep\n")
+
         # Valid v2 swaps the symlink atomically to a new versioned folder and prunes v1's folder.
         p2 = self.tmp / "pins2.txt"
         sha2 = hashlib.sha256(v2).hexdigest()
@@ -172,6 +177,7 @@ class CiInstallToolTests(unittest.TestCase):
         self.assertEqual(self.run_script(s2.url, p2).returncode, 0)
         self.assertEqual(subprocess.run([str(self.bin / "faketool")], capture_output=True, text=True).stdout, "v2\n")
         self.assertFalse(v1_dir.exists())
+        self.assertTrue((backup / "keep.txt").exists())
         v2_dir = self.bin / f"faketool.d.v2.0-{sha2[:12]}"
         self.assertTrue(v2_dir.is_dir())
         self.assertFalse((v2_dir / "stale.txt").exists())

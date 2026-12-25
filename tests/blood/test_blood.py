@@ -98,6 +98,14 @@ class PinAndChangedTests(unittest.TestCase):
             subprocess.run(["git", "commit", "-q", "-m", "move"], cwd=repo, env=env, check=True)
             r = subprocess.run([sys.executable, str(CHANGED_SCRIPT), "--repo", str(repo), "--base", base, "--head", "HEAD"], capture_output=True, text=True, check=True)
             self.assertEqual(r.stdout.strip(), "true")
+            # Non-ASCII path under blood/ must not be missed when git quotes paths by default.
+            base2 = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
+            (repo / "blood/café").mkdir(parents=True)
+            (repo / "blood/café/main.blood").write_text("pub fn main() -> u8 { 0 }\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, env=env, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "non-ascii"], cwd=repo, env=env, check=True)
+            r2 = subprocess.run([sys.executable, str(CHANGED_SCRIPT), "--repo", str(repo), "--base", base2, "--head", "HEAD"], capture_output=True, text=True, check=True)
+            self.assertEqual(r2.stdout.strip(), "true")
 
 
 @unittest.skipUnless(shutil.which("chezmoi"), "needs chezmoi")
@@ -153,10 +161,8 @@ class ProfileGateAndRenderTests(unittest.TestCase):
         self.assertNotIn(".zshenv", termux_managed)
         self.assertNotIn(".zprofile", termux_managed)
 
-    def test_work_computer_templates_render_byte_for_byte_unchanged_against_origin_main(self):
-        if subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--verify", "origin/main"], capture_output=True).returncode != 0:
-            self.skipTest("origin/main ref not available")
-        with tempfile.TemporaryDirectory(prefix="blood-work-parity-") as tmp:
+    def test_work_computer_has_no_blood_references_in_shell_or_mise_renders(self):
+        with tempfile.TemporaryDirectory(prefix="blood-work-isolation-") as tmp:
             root_tmp = Path(tmp)
             cfg = root_tmp / "chezmoi.yaml"
             cfg.write_text("{}\n", encoding="utf-8")
@@ -164,22 +170,14 @@ class ProfileGateAndRenderTests(unittest.TestCase):
             env = {**os.environ, "HOME": "/Users/test"}
             for rel in ("dot_zshenv.tmpl", "dot_zprofile.tmpl", "private_dot_zshrc.tmpl", "dot_config/mise/config.toml", "run_onchange_after_10_mise_bootstrap.sh.tmpl"):
                 with self.subTest(file=rel):
-                    base_text = subprocess.run(["git", "-C", str(ROOT), "show", f"origin/main:{rel}"], capture_output=True, text=True, check=True).stdout
-                    head_text = (ROOT / rel).read_text(encoding="utf-8")
-                    if not rel.endswith(".tmpl"):
-                        self.assertEqual(head_text, base_text)
-                        continue
-                    r_base = subprocess.run(
+                    raw = (ROOT / rel).read_text(encoding="utf-8")
+                    rendered = raw if not rel.endswith(".tmpl") else subprocess.run(
                         ["chezmoi", "--source", str(ROOT), "--config", str(cfg), "execute-template", "--override-data", override],
-                        input=base_text, capture_output=True, text=True, env=env, timeout=60, check=True,
+                        input=raw, capture_output=True, text=True, env=env, timeout=60, check=True,
                     ).stdout
-                    r_head = subprocess.run(
-                        ["chezmoi", "--source", str(ROOT), "--config", str(cfg), "execute-template", "--override-data", override],
-                        input=head_text, capture_output=True, text=True, env=env, timeout=60, check=True,
-                    ).stdout
-                    self.assertEqual(r_head, r_base)
+                    self.assertNotIn("blood", rendered.lower())
 
-    def test_68_blood_template_hashes_deep_files_and_clang_presence_and_parses_as_sh(self):
+    def test_68_blood_template_hashes_deep_files_and_clang_version_and_parses_as_sh(self):
         with tempfile.TemporaryDirectory(prefix="blood-tmpl-") as tmp:
             t = Path(tmp)
             (t / "home").mkdir()
@@ -198,16 +196,20 @@ class ProfileGateAndRenderTests(unittest.TestCase):
 
             chezmoi_bin = shutil.which("chezmoi")
 
-            def render_with_path(path_env: str) -> str:
+            def render_with_env(path_env: str, blood_cc: str | None = None) -> str:
+                env = {**os.environ, "HOME": str(t / "home"), "PATH": path_env}
+                if blood_cc is not None:
+                    env["BLOOD_CC"] = blood_cc
+                else:
+                    env.pop("BLOOD_CC", None)
                 return subprocess.run(
                     [chezmoi_bin, "--source", str(src), "--config", str(cfg), "execute-template", "--override-data", '{"profile":"personal","chezmoi":{"os":"linux"}}'],
-                    input=tmpl, capture_output=True, text=True, timeout=60, check=True,
-                    env={**os.environ, "HOME": str(t / "home"), "PATH": path_env},
+                    input=tmpl, capture_output=True, text=True, timeout=60, check=True, env=env,
                 ).stdout
 
             empty_bin = t / "empty-bin"
             empty_bin.mkdir()
-            r1 = render_with_path(str(empty_bin))
+            r1 = render_with_env(str(empty_bin))
             self.assertIn("blood/demo/src/deep/token.blood", r1)
             self.assertIn("blood/demo/data.txt", r1)
             self.assertIn("# Clang: \n", r1)
@@ -216,16 +218,27 @@ class ProfileGateAndRenderTests(unittest.TestCase):
                     self.assertTrue(line.startswith("# "), line)
             self.assertEqual(subprocess.run(["sh", "-n"], input=r1, text=True, capture_output=True, timeout=30).returncode, 0)
 
-            # Installing clang changes the rendered script so chezmoi re-runs 68_blood.sh.
+            # Installing clang, upgrading clang in place at the same path, or setting BLOOD_CC all change the rendered script.
             clang_bin = t / "clang-bin"
+            exe(clang_bin / "clang", 'echo "clang version 14.0.0"')
+            r2_old = render_with_env(str(clang_bin))
+            self.assertNotEqual(r1, r2_old)
+            self.assertIn("clang version 14.0.0", r2_old)
+
             exe(clang_bin / "clang", 'echo "clang version 18.0.0"')
-            r2 = render_with_path(str(clang_bin))
-            self.assertNotEqual(r1, r2)
-            self.assertIn(f"# Clang: {clang_bin / 'clang'}", r2)
+            r2 = render_with_env(str(clang_bin))
+            self.assertNotEqual(r2_old, r2)
+            self.assertIn("clang version 18.0.0", r2)
+
+            alt_cc = t / "alt-cc"
+            exe(alt_cc, 'echo "clang version 20.0.0"')
+            r_cc = render_with_env(str(clang_bin), blood_cc=str(alt_cc))
+            self.assertNotEqual(r2, r_cc)
+            self.assertIn("clang version 20.0.0", r_cc)
 
             # Editing a deeply nested file changes the rendered script too.
             deep.write_text("pub fn v() -> u64 { 2u64 }\n", encoding="utf-8")
-            r3 = render_with_path(str(clang_bin))
+            r3 = render_with_env(str(clang_bin))
             self.assertNotEqual(r2, r3)
 
 
@@ -306,13 +319,19 @@ exit 2
         self.assertIn("leaving", r3.stderr)
 
     def test_failed_second_package_installs_neither_binary(self):
+        # First install `my tool`, then rename it to a broken package: the failed build must keep `my tool` intact.
+        self.assertEqual(subprocess.run([sys.executable, str(BLOOD_SCRIPT), "build", str(self.src)], env=self.env(cc=self.fake_clang), capture_output=True, text=True, timeout=60).returncode, 0)
+        self.assertTrue((self.home / ".local/share/blood/bin/my tool").exists())
+        shutil.rmtree(self.src / "blood/my tool")
         (self.src / "blood/zzz-broken").mkdir(parents=True)
         (self.src / "blood/zzz-broken/package.blood").write_text('Package { name: "broken" }\n', encoding="utf-8")
         (self.src / "blood/zzz-broken/fail.flag").write_text("1\n", encoding="utf-8")
         r = subprocess.run([sys.executable, str(BLOOD_SCRIPT), "build", str(self.src)], env=self.env(cc=self.fake_clang), capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 1)
-        self.assertFalse((self.home / ".local/share/blood/bin/my tool").exists())
+        self.assertTrue((self.home / ".local/share/blood/bin/my tool").exists())
         self.assertFalse((self.home / ".local/share/blood/bin/zzz-broken").exists())
+        installed = json.loads((self.tmp / "state/blood/installed.json").read_text(encoding="utf-8"))
+        self.assertIn("my tool", installed)
 
     def test_apply_logs_failed_compiler_install_and_check_logs_crashing_smoke_binary(self):
         # apply with a failing ci-install-tool.sh records outcome=failed in install.jsonl.

@@ -158,14 +158,13 @@ def cmd_apply(source_dir: Path, install_tool: bool) -> int:
 
     pkgs = find_packages(source_dir)
     present_names = {p.name for p in pkgs}
-    # Always remove reverted binaries even when clang is absent.
-    removed = reconcile_removed(installed_path, out_bin, present_names)
 
     blood_bin = os.environ.get("BLOOD_BIN") or ""
     if not blood_bin:
         cand = Path.home() / ".local/bin/blood"
         blood_bin = str(cand) if cand.is_file() and os.access(cand, os.X_OK) else (shutil.which("blood") or "")
     if not blood_bin or not os.access(blood_bin, os.X_OK):
+        removed = reconcile_removed(installed_path, out_bin, present_names) if not pkgs else []
         msg = "blood executable not found"
         print(f"[blood] ERROR: {msg}", file=sys.stderr)
         log_jsonl("install.jsonl", "blood_apply", "failed", start_ms, removed=removed, error=msg)
@@ -174,11 +173,14 @@ def cmd_apply(source_dir: Path, install_tool: bool) -> int:
     ver = blood_version(blood_bin)
     cc_ok, _, cc_detail = check_clang()
     if not cc_ok:
+        # Still clean up reverted binaries when clang is absent.
+        removed = reconcile_removed(installed_path, out_bin, present_names)
         print(f"[blood] WARN: {cc_detail}; skipping Blood builds (install with: {clang_hint()})", file=sys.stderr)
         log_jsonl("install.jsonl", "blood_apply", "skipped-no-clang", start_ms, blood_version=ver, removed=removed, error=cc_detail)
         return 0
 
     if not pkgs:
+        removed = reconcile_removed(installed_path, out_bin, present_names)
         log_jsonl("install.jsonl", "blood_apply", "ok", start_ms, blood_version=ver, built=[], removed=removed)
         print(f"[blood] ok: built=[] removed={removed} ({ver})")
         return 0
@@ -187,7 +189,7 @@ def cmd_apply(source_dir: Path, install_tool: bool) -> int:
     db_root.mkdir(parents=True, exist_ok=True)
     out_bin.mkdir(parents=True, exist_ok=True)
 
-    # Build every package into a staging folder first so a failure never leaves partial installs untracked.
+    # Build every package into a staging folder first so a build failure leaves existing binaries and installed.json untouched.
     staged: list[tuple[str, Path, str]] = []
     with tempfile.TemporaryDirectory(prefix="blood-build-") as scratch:
         stage_dir = Path(scratch)
@@ -199,7 +201,7 @@ def cmd_apply(source_dir: Path, install_tool: bool) -> int:
             if r.returncode != 0:
                 msg = f"blood build failed for {pkg.name}"
                 print(f"[blood] ERROR: {msg}", file=sys.stderr)
-                log_jsonl("install.jsonl", "blood_apply", "failed", start_ms, blood_version=ver, removed=removed, error=msg)
+                log_jsonl("install.jsonl", "blood_apply", "failed", start_ms, blood_version=ver, error=msg)
                 return 1
             out_tmp.chmod(0o755)
             staged.append((pkg.name, out_tmp, sha256_file(out_tmp)))
@@ -210,8 +212,9 @@ def cmd_apply(source_dir: Path, install_tool: bool) -> int:
             shutil.copy2(out_tmp, dest_tmp)
             os.replace(dest_tmp, out_bin / name)
             installed[name] = {"bin_sha256": digest, "blood_version": ver}
-        save_installed(installed_path, installed)
+            save_installed(installed_path, installed)
 
+    removed = reconcile_removed(installed_path, out_bin, present_names)
     built = [name for name, _, _ in staged]
     log_jsonl("install.jsonl", "blood_apply", "ok", start_ms, blood_version=ver, built=built, removed=removed)
     print(f"[blood] ok: built={built} removed={removed} ({ver})")

@@ -30,7 +30,8 @@ def paths_touch_blood(changed_paths: list[str], pins_diff: str = "") -> bool:
 def git_changed(base: str, head: str, repo: str | None = None) -> tuple[list[str], str]:
     cmd = ["git"] + (["-C", repo] if repo else [])
     diff_range = f"{base}...{head}"
-    names = subprocess.run([*cmd, "diff", "--name-only", "--no-renames", diff_range], capture_output=True, text=True, check=True).stdout.splitlines()
+    raw = subprocess.run([*cmd, "diff", "--name-only", "--no-renames", "-z", diff_range], capture_output=True, text=True, check=True).stdout
+    names = [p for p in raw.split("\0") if p]
     pins_diff = ""
     if "scripts/ci-tool-pins.txt" in names:
         pins_diff = subprocess.run([*cmd, "diff", "-U0", diff_range, "--", "scripts/ci-tool-pins.txt"], capture_output=True, text=True, check=True).stdout

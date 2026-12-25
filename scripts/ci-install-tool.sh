@@ -83,9 +83,10 @@ case $member in
     ln -s "$tool.d.$tag/$program" "$link_tmp" || fail "cannot stage link for $tool"
     mv -f "$link_tmp" "$bin/$tool" || fail "cannot flip link for $tool"
     link_tmp=
-    for prev in "$bin/$tool.d" "$bin/$tool.d."*; do
-      [ -e "$prev" ] || [ -L "$prev" ] || continue
+    for prev in "$bin/$tool.d."*; do
+      [ -d "$prev" ] || continue
       [ "$prev" = "$dest" ] && continue
+      [ -f "$prev/.pin" ] || continue
       rm -rf "$prev"
     done
     echo "ci-install-tool: installed $tool $version to $dest (sha256 $got)"
