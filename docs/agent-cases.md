@@ -39,7 +39,7 @@ On Mondays the job that makes the page of repeated failures runs `agent-cases ru
 | --- | --- |
 | `repo` | Where the instructions live. |
 | `instructions` | Files whose text replaces `{{instructions}}`. |
-| `render` | Instead of `instructions`: a script of `repo` for node, run in an export at the wanted commit with the case as JSON on stdin. What it prints is the prompt. `given` is then whatever the script reads. |
+| `render` | Instead of `instructions`: a script of `repo` for node, run in an export at the wanted commit with `given` as JSON on stdin. What it prints is the prompt. |
 | `model` | A seat that `seat-models` knows (`lead`, `reviewers.opus`), or `{"instanceId", "model", "effort"}` for an agent without a seat (`effort` may be left out). With a seat, a change of model runs the cases again by itself. |
 | `allModels` | Optional: other models that get the same text. They run when that text changed, or with `--all-models`. |
 | `tools` | `none`: one answer of `claude -p` without any tools, so nothing can be changed. Claude models only, at most 4 minutes. `read`: at most 20 minutes in a copy of `repo` that ends at `at`; `{{repo}}` is its folder. A Claude model can read files and call `git diff`, `git show` and `git log`, and every other command is denied; another model runs as a T3 agent in plan mode. |

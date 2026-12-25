@@ -116,8 +116,7 @@ class Command(unittest.TestCase):
 class ReviewBrief(unittest.TestCase):
     def render(self, **given):
         change = {"repo": "o/n", "pr": 7, "head": "h1", "fork": "f1", "bar": "shared", "lines": ["1. Keep spaces."], "exclusions": ["No renames."]}
-        case = {**CASE, "id": "a", "control": False, "given": {**change, **given}}
-        return subprocess.run(["node", "--permission", "--allow-fs-read=%s" % ROOT, ROOT / "scripts/render-review-brief"], input=json.dumps(case), capture_output=True, text=True, check=True, cwd="/").stdout
+        return subprocess.run(["node", "--permission", "--allow-fs-read=%s" % ROOT, ROOT / "scripts/render-review-brief"], input=json.dumps({**change, **given}), capture_output=True, text=True, check=True, cwd="/").stdout
 
     def test_it_prints_what_a_reviewer_of_that_change_is_told(self):
         first = self.render(examples=["You see the price."], covers=[1])
