@@ -120,8 +120,8 @@ class World:
         reg = tsv_rows(Path(out) / "OBLIGATIONS.tsv")
         lines = ["\t".join(obligations.VERDICT_COLUMNS)]
         for r in reg:
-            v = by_target.get(r["time"], by_target.get(r["words"], by_target.get(r["target"], default)))
-            lines.append("\t".join([r["id"], v, PROBE[0] if v in obligations.NEEDS_PROBE else "", PROBE[1] if v in obligations.NEEDS_PROBE else "", f"saw {v}"]))
+            v, _, evidence = by_target.get(r["time"], by_target.get(r["words"], by_target.get(r["target"], default))).partition("|")
+            lines.append("\t".join([r["id"], v, PROBE[0] if v in obligations.NEEDS_PROBE else "", PROBE[1] if v in obligations.NEEDS_PROBE else "", evidence or f"saw {v}"]))
         (Path(out) / "VERDICTS.tsv").write_text("\n".join(lines) + "\n")
 
     def ledger(self):
@@ -471,6 +471,62 @@ class T(unittest.TestCase):
         w = self.w
         w.watchdog_row("2030-01-02T00:00:00.000Z", "t-lead")
         self.assertEqual([r["reason"] for r in w.cycle(0, new=[("the nightly export job", None)])[2]], ["new"])
+
+    # ---- a request that a board item holds ----
+    def board(self, **changed):
+        """A stand-in for `plane-item updated AGENT`: item number -> hours after N0 when it last changed; without arguments the board cannot be read."""
+        tool = self.w.t3 / "plane-item"
+        lines = "".join(f"AGENT-{k[1:]}\t{iso(N0 + datetime.timedelta(hours=h), '512345')}\n" for k, h in changed.items())
+        tool.write_text(f"#!/bin/sh\n[ \"$1 $2\" = 'updated AGENT' ] || exit 2\ncat <<'X'\n{lines}X\n" if changed else "#!/bin/sh\necho 'Plane is down' >&2\nexit 1\n")
+        tool.chmod(0o755)
+        os.environ["STANDING_PLANE_ITEM"] = str(tool)
+        self.addCleanup(os.environ.pop, "STANDING_PLANE_ITEM", None)
+
+    def held(self, evidence="On the board: AGENT-7, AGENT-9. Its Finished when covers it"):
+        out, s, new = self.w.cycle(0, new=[("explore it together", None)], verdicts={"explore it together": "DONE|" + evidence})
+        self.assertEqual((s.returncode, new), (0, []), s.stderr)
+        return self.w.ledger()
+
+    def test_a_request_that_an_item_holds_is_silent_until_the_item_changes_and_is_raised_when_the_item_was_closed_without_it(self):
+        w, hour = self.w, 1 / 24
+        self.assertEqual([(r["state"], r["noticed"]) for r in self.held()], [("covered", "AGENT-7 AGENT-9 2030-01-03T00:00:00.000Z")])
+        self.board(n7=-1, n9=-2)
+        self.assertFalse(w.inputs(1 * hour)["wake"], "nothing has changed since it was judged")
+        self.board(n7=-1, n9=1.5)
+        out, s, new = w.cycle(2 * hour, verdicts={"explore it together": "PARTIAL"}, chat=False)
+        self.assertEqual([(r["reason"], r["words"], r["verdict"]) for r in new], [("changed", "Do: explore it together", "PARTIAL")], s.stderr)
+        self.assertEqual([(r["state"], r["noticed"]) for r in w.ledger()], [("open", "")])
+
+    def test_an_item_that_changed_and_still_holds_the_request_is_watched_on_from_the_new_time(self):
+        w, hour = self.w, 1 / 24
+        self.held()
+        self.board(n7=1.5, n9=-2)
+        out, s, new = w.cycle(2 * hour, verdicts={"explore it together": "DONE|On the board: AGENT-7"}, chat=False)
+        self.assertEqual((s.returncode, new), (0, []), s.stderr)
+        self.assertEqual([(r["state"], r["noticed"]) for r in w.ledger()], [("covered", "AGENT-7 2030-01-03T02:00:00.000Z")])
+        self.assertFalse(w.inputs(3 * hour)["wake"])
+
+    def test_a_deleted_item_wakes_and_a_held_request_that_is_live_leaves_the_ledger(self):
+        w, hour = self.w, 1 / 24
+        self.held()
+        self.board(n9=-2)
+        out, s, new = w.cycle(2 * hour, verdicts={"explore it together": "DONE"}, chat=False)
+        self.assertEqual((s.returncode, new, w.ledger()), (0, [], []), s.stderr)
+
+    def test_a_board_that_cannot_be_read_stops_no_run_and_loses_no_change(self):
+        w, hour = self.w, 1 / 24
+        self.held()
+        self.board()
+        self.assertIn("Plane is down", w.inputs(1 * hour)["text"])
+        w.msg(iso(N0 + datetime.timedelta(hours=1)))
+        out, s, new = w.cycle(2 * hour, new=[("x", None)], verdicts={"x": "DONE"}, chat=False)
+        self.assertEqual(s.returncode, 0, s.stderr)
+        self.assertIn("Plane is down", (Path(out) / "NOT-READ.txt").read_text())
+        self.board(n7=0.5, n9=-2)
+        self.assertTrue(w.inputs(3 * hour)["wake"], "the change of before the failed read is still found")
+
+    def test_an_answered_or_live_request_is_not_kept(self):
+        self.assertEqual(self.held("Answered in the thread; AGENT-7 is about something else"), [])
 
     def test_the_day_changes_at_midnight_on_this_computer_and_not_in_utc(self):
         w, hour = self.w, 1 / 24

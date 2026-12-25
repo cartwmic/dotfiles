@@ -96,9 +96,17 @@ class SkillFolderTest(unittest.TestCase):
     def test_an_item_holds_a_request_only_as_far_as_its_finish_line_covers_it(self):
         """A request for several things was lost, because an item quoted all of it and was finished when one of them was done."""
         personal = MD.split("**The question.**", 1)[1].split("{{ else }}", 1)[0]
-        self.assertIn("One missing in an item that quotes them: `PARTIAL`", personal)
+        self.assertIn("One thing missing in an item that quotes them: `PARTIAL`", personal)
         self.assertIn("Words that ask to do, try or change something are not answered by telling", personal)
         self.assertIn("when a completed one is about the same subject, name it in the evidence, so that it can be opened again", personal)
+
+    def test_a_finished_result_counts_only_when_it_was_named_to_the_owner(self):
+        """Four trials were finished and on a page; the answer in chat named two, and an open item held the whole request."""
+        personal = MD.split("**The question.**", 1)[1].split("{{ else }}", 1)[0]
+        self.assertIn("Each one must be named in some answer to the owner, with what came out. A link, or a sentence on what a page is about, does not name it.", personal)
+        self.assertIn("What is not finished yet is no gap, because the item holds it.", personal)
+        example = re.search(r"such as `(On the board: [^`]+)`", personal).group(1)
+        self.assertEqual(load("standing").COVERED_BY.match(example).group(1), "AGENT-12, AGENT-15", "the ledger finds the items in the evidence that the question asks for")
 
     def test_a_request_that_stands_on_the_board_is_not_raised_because_its_work_is_not_finished(self):
         personal = MD.split("**The question.**", 1)[1].split("{{ else }}", 1)[0]

@@ -24,6 +24,8 @@ refused until the newest Monday page has seen it fall since its case (mistakes-r
 `text` is Plane's comment HTML with tags removed). Exit 0 read it, 3 the project or the item is not there, 1 Plane could not be read. `comment` adds one comment (HTML-escaped
 paragraphs, `http(s)://` links made clickable); `--text -` reads stdin and `--text-file` a file, so text that starts with `-` or is long never meets argv.
 
+`updated PROJECT` prints one line `KEY<tab>time` for each item of the project: when it last changed. Plane counts a new comment, a new state and a new text as a change. Exit codes as for `show`.
+
 `exists` reads only: exit 0 and `KEY exists` when the project and the item are there; exit 1 when the project, the item or the key is missing or Plane could not be reached (the
 message says which; nothing is retried and nothing passes on an error). The pr-body-check Plane gate calls it.
 
@@ -369,6 +371,11 @@ def show(plane, item_ref, with_comments=True):
     return {"key": item_ref, "title": item.get("name"), "text": plain_text(item.get("description_html")), "state": state.get("name"), "group": state.get("group"), "parent": parent, "children": children, "comments": comments}
 
 
+def updated(plane, identifier):
+    """Every item's key and the time of its last change, one list read for the whole project."""
+    return "".join("%s-%s\t%s\n" % (identifier, entry.get("sequence_id"), entry.get("updated_at")) for entry in plane.pages(plane.project(identifier), "issues"))
+
+
 def comment(plane, item_ref, text):
     match = ITEM.fullmatch(item_ref)
     project_id = plane.project(match.group(1))
@@ -423,6 +430,8 @@ def parser():
     p = sub.add_parser("show", help="print the item's title, text, state, group and comments as JSON; exit 3 when the project or item is not there")
     p.add_argument("item", help="PROJECT-SEQ, for example WORK-12")
     p.add_argument("--no-comments", action="store_true", help="leave the comments out (one fewer read)")
+    p = sub.add_parser("updated", help="print when each item of a project last changed, one line `KEY<tab>time` each")
+    p.add_argument("item", metavar="project", help="the project's identifier, for example WORK")
     p = sub.add_parser("comment", help="add one comment to the item")
     p.add_argument("item", help="PROJECT-SEQ, for example WORK-12")
     source = p.add_mutually_exclusive_group(required=True)
@@ -435,13 +444,13 @@ def main(argv=None):
     args = parser().parse_args(argv)
     started, error, logged = time.monotonic(), None, None
     try:
+        if args.command in ("add", "updated") and not re.fullmatch(PROJECT, args.item):
+            raise Usage("project must be an identifier such as WORK, not %r" % args.item)
         if args.command == "add":
-            if not re.fullmatch(PROJECT, args.item):
-                raise Usage("project must be an identifier such as WORK, not %r" % args.item)
             args.words = sys.stdin.read() if args.words == "-" else args.words
             if not all(text.strip() for text in (args.title, args.words, args.said, args.finished_when, args.who)):
                 raise Usage("the title, the words, where they were said, when it is finished and who does it must all say something")
-        elif not ITEM.fullmatch(args.item):
+        elif args.command != "updated" and not ITEM.fullmatch(args.item):
             raise Usage("item must look like PROJECT-12 (the project's identifier, a dash, the sequence number), not %r" % args.item)
         if args.command == "transition" and not args.state.strip():
             raise Usage("--state must name a state")
@@ -452,6 +461,9 @@ def main(argv=None):
         elif args.command == "show":
             outcome = "shown"
             print(json.dumps(show(plane, args.item, not args.no_comments)))
+        elif args.command == "updated":
+            outcome = "listed"
+            print(updated(plane, args.item), end="")
         elif args.command == "comment":
             text = read_text(args)
             if not text.strip():

@@ -8,13 +8,13 @@ Usage: standing.py inputs [--now ISO] [--run-id ID] [--t3-home DIR]
        standing.py close ID --why TEXT [--false] [--miss]
 inputs  gives the window [start, end) (end is now, start is the last settled end, or 24 hours before now when there is none) and writes, into OUT, one file for each T3 thread the owner wrote a message in: the
         owner's messages and the answers to them, nothing else (MESSAGES_SQL). The last line it prints is JSON: {"wake": bool, "text": str, ...}. It is the steward's model-free check:
-        "wake": false (and nothing written) when the owner wrote nothing, no finding is tracked or due for its line of the day and nothing sent is unacknowledged.
-carry   writes OUT/carry.tsv: the findings this run judges again (tracked ones; open ones when their line of the day is due or was not delivered) as register rows, to be merged with the extract output by merge_obligations.py.
+        "wake": false (and nothing written) when the owner wrote nothing, no finding is tracked or due for its line of the day, no board item that covers a request has changed and nothing sent is unacknowledged.
+carry   writes OUT/carry.tsv: the findings this run judges again (tracked ones; open ones when their line of the day is due or was not delivered; covered ones when their board item has changed) as register rows, to be merged with the extract output by merge_obligations.py.
 settle  reads OUT/OBLIGATIONS.tsv and OUT/VERDICTS.tsv, writes OUT/NEW.tsv (what to send), rewrites the ledger and moves the window end, all or nothing. Twice is the same as once.
 ack     the message was delivered: clears the `pending` mark of that run.
 close   the Coordinator declines a finding (`declined`), or says it was never real (`--false`); `--miss` also logs a dropped ask found by hand.
 Times are `YYYY-MM-DDTHH:MM:SS.000Z`, always: T3 stores milliseconds, so text order is time order. A message is in a window when start <= created_at < end.
-The ledger is `<state>/auditing-obligations/standing/open.tsv`; a state is one of new (only in NEW.tsv), open, tracked, done (dropped at settle), declined, false.
+The ledger is `<state>/auditing-obligations/standing/open.tsv`; a state is one of new (only in NEW.tsv), open, tracked, covered (a board item holds it: silent until that item changes), done (dropped at settle), declined, false.
 Exit codes: 0 done; 1 refused or could not read (a ledger, window or register that would be damaged is left as it was); 2 bad usage or an unknown id.
 """
 import argparse
@@ -26,6 +26,7 @@ import os
 import re
 import shlex
 import sqlite3
+import subprocess
 import sys
 import time
 
@@ -37,11 +38,13 @@ import runlog  # noqa: E402
 from logged import logged  # noqa: E402
 
 COMMANDS = ["inputs", "carry", "settle", "ack", "close"]
-# `resends` and `noticed` are not used any more. They stay, so that the version before this one can still read the ledger after a revert.
+# `noticed` belongs to a covered row: the items that cover it and the start of the run that judged them, "AGENT-1 AGENT-2 2030-01-03T12:00:00.000Z".
+# `resends` is not used any more. It stays, so that an earlier version can still read the ledger after a revert.
 LEDGER_COLUMNS = ["id", "state", "first_seen", "last_sent", "resends", "pending", "noticed", "thread", "source", "ref", "time", "type", "kind", "words", "target", "check", "verdict", "evidence", "why"]
 NEW_COLUMNS = ["id", "reason", "thread", "target", "words", "verdict", "evidence"]
 THREAD_COLUMNS = ["thread_id", "title", "messages", "answers", "file"]
 MILLIS = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.000Z$")
+COVERED_BY = re.compile(r"^On the board: ([A-Z]+-\d+(?:(?:, | and )[A-Z]+-\d+)*)")   # how the evidence of a yes by the board starts
 HEADER = re.compile(r"^# window_end=(\S*) run_id=(\S*) settled_at=(\S*)$")
 REAL = "{a}.streaming = 0 AND json_type({a}.payload_json,'$.notification') IS NULL AND json_type({a}.payload_json,'$.delegatedCompletion') IS NULL AND COALESCE(json_extract({a}.payload_json,'$.text'),'') <> ''"
 # The owner's own outside sign-in (the voice assistant) is `agent` to T3, which writes the sign-in into the message id. :sign_in is null without its file, and then matches nothing.
@@ -222,9 +225,30 @@ def read_window(out):
     return {**win, "run_id": str(win["run_id"]), "today": day_of(parse(win["now"]))}
 
 
+def read_board(rows):
+    """item -> when it last changed, for the projects whose items cover a request; {} without one. Raises Refused when the board cannot be read."""
+    board = {}
+    for project in sorted({key.split("-")[0] for r in rows if r["state"] == "covered" for key in r["noticed"].split()[:-1]}):
+        try:
+            done = subprocess.run([os.environ.get("STANDING_PLANE_ITEM", os.path.expanduser("~/.local/bin/plane-item")), "updated", project], capture_output=True, text=True, timeout=300)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise Refused(f"the board could not be read: {type(e).__name__}")
+        if done.returncode:
+            raise Refused(f"the board could not be read: {(done.stderr.strip().splitlines() or ['no reason'])[-1][:200]}")
+        board.update(line.split("\t") for line in done.stdout.splitlines())
+    return board
+
+
+def has_changed(row, board):
+    """Did an item that covers this row change, or go, since the run that judged it began?"""
+    *items, judged = row["noticed"].split()
+    return any(key not in board or parse(board[key]) > parse(judged) for key in items)
+
+
 def to_judge(row, win):
-    """Is this row judged again in this run? A tracked one always, because the work on it can stop at any time. One the Coordinator knows only when its line of the day is due, or was not delivered."""
-    return row["state"] == "tracked" or is_due(row, win["today"]) or (row["state"] == "open" and row["pending"] not in ("", win["run_id"]))
+    """Is this row judged again in this run? A tracked one always, because the work on it can stop at any time. A covered one when `inputs` saw that its item had changed.
+    One the Coordinator knows only when its line of the day is due, or was not delivered."""
+    return row["state"] == "tracked" or row["id"] in win.get("changed", []) or is_due(row, win["today"]) or (row["state"] == "open" and row["pending"] not in ("", win["run_id"]))
 
 
 def cmd_inputs(a, stats):
@@ -242,14 +266,20 @@ def cmd_inputs(a, stats):
         due = [r["id"] for r in rows if is_due(r, today)]
         unacked = [r["id"] for r in rows if r["state"] in ("open", "tracked") and r["pending"] and r["pending"] != run_id]
         tracked = [r["id"] for r in rows if r["state"] == "tracked"]   # judged again in every run: work that has stopped makes no message of the owner
-        stats.update(threads=len(threads), due=len(due), unacked=len(unacked), tracked=len(tracked), run_id=run_id)
-        if not (threads or due or unacked or tracked):
-            print(json.dumps({"wake": False, "text": f"the owner wrote nothing in [{start}, {end}), nothing tracked, nothing due, nothing unacked"}))
+        unread = ""
+        try:
+            board = read_board(rows)
+            changed = [r["id"] for r in rows if r["state"] == "covered" and has_changed(r, board)]
+        except Refused as e:
+            changed, unread = [], str(e)   # the covered rows keep the time they were judged at, so the next run that reads the board finds the same changes
+        stats.update(threads=len(threads), due=len(due), unacked=len(unacked), tracked=len(tracked), changed=len(changed), board_unread=unread, run_id=run_id)
+        if not (threads or due or unacked or tracked or changed):
+            print(json.dumps({"wake": False, "text": f"the owner wrote nothing in [{start}, {end}), nothing tracked, nothing due, nothing unacked, no covering item changed" + (f"; {unread}" if unread else "")}))
             return 0
         out = os.path.join(state_dir(), "runs", run_id)
         os.makedirs(os.path.join(out, "threads"), exist_ok=True)
         with open(os.path.join(out, "standing-window.json"), "w", encoding="utf-8") as f:
-            json.dump({"start": start, "end": end, "run_id": run_id, "now": fmt(now.replace(microsecond=0))}, f)
+            json.dump({"start": start, "end": end, "run_id": run_id, "now": fmt(now.replace(microsecond=0)), "changed": changed}, f)
         write_table(os.path.join(out, "OPEN-TARGETS.tsv"), ["id", "target"], rows)
         db.row_factory = sqlite3.Row
         tsv = []
@@ -263,9 +293,10 @@ def cmd_inputs(a, stats):
         write_table(os.path.join(out, "THREADS.tsv"), THREAD_COLUMNS, tsv)
         with open(os.path.join(out, "ADAPT-ARGS.txt"), "w", encoding="utf-8") as f:
             f.write(" ".join(f"--thread {shlex.quote(t['file'])}" for t in tsv) + "\n")
-        open(os.path.join(out, "NOT-READ.txt"), "w").close()   # for the auditing agent: what it could not fetch
+        with open(os.path.join(out, "NOT-READ.txt"), "w", encoding="utf-8") as f:   # for the auditing agent: what it could not fetch
+            f.write(unread + "\n" if unread else "")
         text = "\n".join([f"OUT: {out}", f"window: [{start}, {end})",
-                          f"messages of the owner: {sum(t['messages'] for t in tsv)}, answers to them: {sum(t['answers'] for t in tsv)}, in {len(tsv)} threads; findings due for their line of the day: {len(due)}; sent but not acknowledged: {len(unacked)}"])
+                          f"messages of the owner: {sum(t['messages'] for t in tsv)}, answers to them: {sum(t['answers'] for t in tsv)}, in {len(tsv)} threads; findings due for their line of the day: {len(due)}; covered by an item that has changed: {len(changed)}; sent but not acknowledged: {len(unacked)}"])
         print(json.dumps({"wake": True, "out": out, "text": text, "counts": {"threads": len(threads), "due": len(due), "unacked": len(unacked)}}))
         return 0
     finally:
@@ -378,7 +409,7 @@ def cmd_settle(a, stats):
         counter = max([int(m.group(1)) for r in ledger for m in [re.match(rf"^F{stamp}-(\d+)$", r["id"])] if m] or [0])
         # Each message is a request of its own, also when it repeats an earlier one: no row joins another. A message that is in the ledger already, open or closed, is not taken in twice.
         known = {(r["target"], r["words"], r["time"]) for r in ledger}
-        sent, c = [], {"new": 0, "changed": 0, "resend": 0, "redeliver": 0, "done": 0, "closed_midrun": 0, "unmapped": 0, "to_tracked": 0, "folded": 0}
+        sent, c = [], {"new": 0, "changed": 0, "resend": 0, "redeliver": 0, "done": 0, "covered": 0, "closed_midrun": 0, "unmapped": 0, "to_tracked": 0, "folded": 0}
         tally = {v: 0 for v in obligations.VERDICTS}
         kept = list(ledger)
         added = []
@@ -388,6 +419,15 @@ def cmd_settle(a, stats):
             row["last_sent"], row["pending"] = today, run_id
 
         dropped = set()
+
+        def covered(v):
+            """The fields of a row that a board item holds, or None: it stays in the ledger in silence and is judged again when the item changes."""
+            hit = COVERED_BY.match(v["evidence"]) if v["verdict"] == "DONE" else None
+            if not hit:
+                return None
+            c["covered"] += 1
+            return {"state": "covered", "pending": "", "noticed": " ".join([*re.findall(r"[A-Z]+-\d+", hit.group(1)), win["now"]]), "verdict": "DONE", "evidence": v["evidence"]}
+
         for r in reg:
             v = verdict_of[r["id"]]
             tally[v["verdict"]] += 1
@@ -397,13 +437,14 @@ def cmd_settle(a, stats):
                     c["closed_midrun"] += 1   # the close came after carry: it wins, and the verdict never overwrites it
                     continue
                 if v["verdict"] == "DONE":
-                    dropped.add(led["id"])
                     c["done"] += 1
+                    held = covered(v)
+                    led.update(held) if held else dropped.add(led["id"])
                     continue
                 prev_state = led["state"]
-                led.update(verdict=v["verdict"], evidence=v["evidence"])
+                led.update(verdict=v["verdict"], evidence=v["evidence"], noticed="")
                 if v["verdict"] == "GATED":
-                    if prev_state == "open":
+                    if prev_state != "tracked":
                         c["to_tracked"] += 1   # now silent: the unacknowledged mark goes too, or it would wake the next run for a row nobody is waiting on
                         led.update(state="tracked", pending="")
                     elif led["pending"] and led["pending"] != run_id:
@@ -431,30 +472,34 @@ def cmd_settle(a, stats):
             if (r["target"], r["words"], r["time"]) in known:
                 c["folded"] += 1
                 continue
+            held = covered(v)
             if v["verdict"] == "DONE":
                 c["done"] += 1
-                continue
+                if not held:
+                    continue
             counter += 1
             thread = resolve(r["source"])
             if thread == "-":
                 c["unmapped"] += 1
             row = {**{k: r[k] for k in obligations.COLUMNS}, "id": f"F{stamp}-{counter}", "state": "tracked" if v["verdict"] == "GATED" else "open", "first_seen": today, "last_sent": "", "resends": "0",
-                   "pending": "", "noticed": "", "thread": thread, "verdict": v["verdict"], "evidence": v["evidence"], "why": ""}
+                   "pending": "", "noticed": "", "thread": thread, "verdict": v["verdict"], "evidence": v["evidence"], "why": "", **(held or {})}
             added.append(row)
+            if held:
+                continue
             if row["state"] == "tracked":
                 continue   # silent until its verdict changes, because somebody is still working on it
             c["new"] += 1
             send(row, "new", v)
         out_rows = [r for r in kept if r["id"] not in dropped] + added
-        counts = {s: sum(1 for r in out_rows if r["state"] == s) for s in ("open", "tracked")}
+        counts = {s: sum(1 for r in out_rows if r["state"] == s) for s in ("open", "tracked", "covered")}
         total = len(reg)
-        stats.update(new=c["new"], changed=c["changed"], resend=c["resend"], redeliver=c["redeliver"], open=counts["open"], tracked=counts["tracked"], done=c["done"], total=total,
+        stats.update(new=c["new"], changed=c["changed"], resend=c["resend"], redeliver=c["redeliver"], open=counts["open"], tracked=counts["tracked"], covered=counts["covered"], done=c["done"], total=total,
                      unverified_share=round(tally["UNVERIFIED"] / total, 3) if total else 0, not_read=len(read_lines(os.path.join(a.out, "NOT-READ.txt"))), unmapped=c["unmapped"],
                      closed_midrun=c["closed_midrun"], to_tracked=c["to_tracked"], folded=c["folded"], run_id=run_id, **tally)
         # validate first, write last: NEW.tsv, then the ledger and the window in one rename
         write_table(os.path.join(a.out, "NEW.tsv"), NEW_COLUMNS, sent)
         write_ledger({"window_end": end, "run_id": run_id, "settled_at": fmt(now.replace(microsecond=0))}, out_rows)
-    print(f"settled {run_id}: {len(sent)} to send ({c['new']} new, {c['changed']} changed, {c['resend']} standing, {c['redeliver']} redelivered); {counts['open']} open, {counts['tracked']} tracked, {c['done']} done")
+    print(f"settled {run_id}: {len(sent)} to send ({c['new']} new, {c['changed']} changed, {c['resend']} standing, {c['redeliver']} redelivered); {counts['open']} open, {counts['tracked']} tracked, {counts['covered']} covered by an item, {c['done']} done")
     return 0
 
 

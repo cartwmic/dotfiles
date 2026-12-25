@@ -246,6 +246,15 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual((row["command"], row["outcome"]), ("show", "shown"))
         self.assertNotIn("note 1", self.log.read_text(), "the log never holds comment text")
 
+    def test_updated_lists_when_every_item_last_changed(self):
+        for item in self.state["items"]:
+            item["updated_at"] = "2026-12-06T10:00:00.5Z"
+        r = self.run_script("updated", "WORK")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stdout.splitlines(), ["WORK-%d\t2026-12-06T10:00:00.5Z" % item["sequence_id"] for item in self.state["items"]])
+        self.assertEqual([m for m, _ in self.state["requests"] if m != "GET"], [])
+        self.assertEqual((self.run_script("updated", "NOPE").returncode, self.run_script("updated", "WORK-3").returncode), (3, 2))
+
     def test_show_no_comments_does_not_read_them(self):
         r = self.run_script("show", "WORK-1", "--no-comments")
         self.assertEqual((r.returncode, json.loads(r.stdout)["comments"]), (0, []), r.stdout + r.stderr)
