@@ -17,27 +17,28 @@ If so it starts nothing: it logs the gate's line as the recommendation (gate-rec
 If the check itself fails, the card opens anyway and a dup-check-error row says so (not a -failed name: the watchdog counts those as failures).
 
 A card that asks for approval of a plan or design must say what it is about, in `planRecord`: the
-path of a plan record, which `plan-record check` must pass, or `not a plan: <why>`. What the check prints (the counts, both lists and what
-became of each message) or the reason goes on the card, at the end of the recommendation; the field itself is not passed on. Without it, or
-with a record that fails, no card opens (exit 64).
+path of a plan record, which `plan-record check` must pass, or `not a plan: <why>`. A checked plan record is published to shartifacts
+(`shartifact-publish --draft`) and attached to the card as a `Plan record` link, leaving only the short advice in `recommendation`.
+A `not a plan` reason stays as one short note at the end of the recommendation. The `planRecord` field itself is not passed on. Without it,
+or with a record that fails, no card opens (exit 64); if publishing fails, no card opens (exit 1, cli-error).
 It decides by words (needs_plan_record). `change intent --ask` asks for the same record when a request builds on a reviewed design. A plan sent
 in chat is seen by no script: there only the written rule holds.
 
-After a card opens (outcome ok), it withdraws each other open decision card with the same non-empty `item` (exact after trimming), with
-reason `superseded by KEY` (row card-superseded). A missing or blank item supersedes nothing. A failed list or withdraw is a supersede-error
-row and the exit stays 0. The same key re-run finds only its own card, so it withdraws nothing.
+Opening a card never withdraws other open cards that share the same `item`: two different questions on one board item both stay open. Use
+`decision-close ITEM --reason '...'` or `t3 workflow withdraw` when an older card is obsolete.
 
 Exit codes: 0 ok (the card is open) or off (the decision inbox is off, so decision sent the question to Main),
-1 cli-error (fail closed: t3 failed, or the run is paused or in a status this does not know), 2 already-ended (the key was used
+1 cli-error (fail closed: t3 or shartifact-publish failed, or the run is paused or in a status this does not know), 2 already-ended (the key was used
 before: bump n and open a new card), 3 refused-duplicate (the gate already has its line in Main: use gate-park --recommend, or --separate),
 64 usage-error, refused-question (no recommendation, or the first sentence of decision is over 120 characters), or refused-plan-record (planRecord is missing or its record fails).
 t3 is DECISION_T3_BIN, else T3CODE_CLI_PATH, else `t3` on PATH. Each call appends one JSON line to DECISION_CLI_LOG (default: the
 agent-ops decision-cli.jsonl under XDG_STATE_HOME). The line never holds the input JSON, except a
-`not a plan` reason, in plan_record. open-items is OPEN_ITEMS_BIN, else the sibling open-items, else open-items on PATH; plan-record is
-found the same way (PLAN_RECORD_BIN).
+`not a plan` reason, in plan_record. open-items is OPEN_ITEMS_BIN, else the sibling open-items, else open-items on PATH; plan-record
+(PLAN_RECORD_BIN) and shartifact-publish (SHARTIFACT_PUBLISH_BIN) are found the same way.
 """
 import argparse
 import datetime
+import hashlib
 import json
 import os
 import re
@@ -52,6 +53,7 @@ from plain_sentence import LONGEST, first_sentence   # the one first-sentence ru
 
 GENERIC_RECOMMENDATION = "Check the numbered lines and exclusions"   # the default change intent.ts wrote before it asked for a recommendation
 CHECK_SECONDS = 300   # plan-record reads each thread for at most 60 s; past this the card is refused and the sender can try again
+PUBLISH_SECONDS = 60  # shartifact-publish timeout (default 30 s) plus process overhead
 EXIT_OK, EXIT_ERROR, EXIT_ALREADY_ENDED, EXIT_DUPLICATE, EXIT_USAGE = 0, 1, 2, 3, 64
 PROG = "decision-open"
 ENDED_STATUSES = ("completed", "stopped", "skipped", "cancelled")
@@ -190,69 +192,6 @@ def parse_object(text):
         return None
 
 
-def topic_item(value):
-    """The item a card is about, as its topic key: the stripped text, or None when it is missing, not a string or blank. Only an exact match
-    on a non-empty item supersedes or closes a card, so a card with no item never withdraws another card with no item."""
-    if not isinstance(value, str):
-        return None
-    return value.strip() or None
-
-
-def card_item(card):
-    """(run id, item) of one card from `t3 workflow questions --json`; the run id and the item are None when they are missing."""
-    if not isinstance(card, dict):
-        return None, None
-    request = card.get("request")
-    data = request.get("data") if isinstance(request, dict) else None
-    run_id = card.get("runId")
-    return (run_id if isinstance(run_id, str) and run_id else None), (topic_item(data.get("item")) if isinstance(data, dict) else None)
-
-
-def open_decision_cards():
-    """(cards, detail): the open decision cards, or None and the reason the list could not be read."""
-    code, out, err = run_t3(["workflow", "questions", "--kind", "decision", "--json"])
-    if code != 0:
-        return None, one_line(err or out) or "t3 workflow questions exited %s" % code
-    try:
-        cards = json.loads(out)
-    except ValueError:
-        return None, "t3 workflow questions printed no JSON"
-    if not isinstance(cards, list):
-        return None, "t3 workflow questions printed no list"
-    return cards, None
-
-
-def call_row(call, outcome, **fields):
-    """One workflows.jsonl row for this call, with id and duration_ms. No outcome here ends in -failed or starts with refused-: the watchdog counts those as failures."""
-    append_row({"workflow": "decision-open", "stage": "decision-open", "outcome": outcome, "id": call.rec["id"],
-                "duration_ms": int((time.monotonic() - call.started) * 1000), "key": call.rec.get("key"), **fields})
-
-
-def supersede(call, item, key, run_id):
-    """After a card opened: withdraw each other open decision card with the same non-empty item, unless it is this run. A missing or blank
-    item does nothing at all (no list call). A failed list or withdraw is a supersede-error row; the open still exits 0."""
-    if item is None:
-        return
-    if not run_id:
-        call_row(call, "supersede-error", item=item, detail="the new card's run id is not known; nothing withdrawn")
-        return
-    cards, detail = open_decision_cards()
-    if cards is None:
-        call_row(call, "supersede-error", item=item, detail=detail)
-        return
-    for card in cards:
-        other_run, other_item = card_item(card)
-        if other_item != item or other_run is None or other_run == run_id:
-            continue
-        code, out, err = run_t3(["workflow", "withdraw", "--run", other_run, "--wait", "decision",
-                                 "--reason", "superseded by %s" % key, "--json"])
-        if code == 0:
-            call_row(call, "card-superseded", item=item, card=other_run, run=run_id)
-        else:
-            call_row(call, "supersede-error", item=item, card=other_run,
-                     detail=one_line(err or out) or "t3 workflow withdraw exited %s" % code)
-
-
 PLAN_RECORD_HELP = """To open it, put one of these in the card's JSON:
   a plan:      "planRecord": "<path of the record>"   (start one with `plan-record draft --help`; `plan-record check FILE` must pass)
   not a plan:  "planRecord": "not a plan: <why>"      (for example "not a plan: a purchase"; the reason is shown on the card)"""
@@ -293,25 +232,58 @@ def question_problem(payload):
 
 
 def plan_record(call, given):
-    """(text for the card, None) for a `not a plan` reason or a record that passes, else (None, why the card does not open)."""
+    """(kind, text, refusal): ("note", short reason, None) for `not a plan`, ("record", full checked output, None) for a passing record, else (None, None, why)."""
     given = given.strip() if isinstance(given, str) else ""
     label, _, reason = given.partition(":")
     if label.strip().lower() == "not a plan" and one_line(reason):
         call.rec["plan_record"] = "not a plan: " + one_line(reason)
-        return "Not a plan, so it has no plan record: " + one_line(reason), None
+        return "note", "Not a plan, so it has no plan record: " + one_line(reason), None
     if not given or label.strip().lower() == "not a plan":
         call.rec["plan_record"] = "missing"
-        return None, "this card asks for approval of a plan or design and does not say what it is about.\n" + PLAN_RECORD_HELP
+        return None, None, "this card asks for approval of a plan or design and does not say what it is about.\n" + PLAN_RECORD_HELP
     path = os.path.abspath(os.path.expanduser(given))   # absolute, so a value like `--help` is a file name and never an option
     call.rec["plan_record"] = path
     code, out, err = run_bin([sibling_bin("plan-record", "PLAN_RECORD_BIN"), "check", path, "--caller", "%s:%s" % (PROG, call.rec["id"])], "", CHECK_SECONDS)
     if code == 0 and out.startswith("Plan record: "):
-        return out.strip(), None
+        return "record", out.strip(), None
     if code is None or "plan-record: refused:" not in err:   # a refusal has its own row in plan-record.jsonl; a checker that is missing or broke has none
         call.rec["error"] = "plan-record gave no result: %s" % one_line(err) if code is None else (
             "plan-record broke (exit %s): %s" % (code, one_line(err.strip().rpartition("\n")[2].partition(":")[0]) or "it said nothing"))
-    return None, "the plan record %s does not pass, so the card is not opened.\n%s\n%s" % (
+    return None, None, "the plan record %s does not pass, so the card is not opened.\n%s\n%s" % (
         given, err.strip() or "plan-record gave no reason (exit %s)" % code, PLAN_RECORD_HELP)
+
+
+def open_card_for_key(key):
+    """The open decision card with this exact key, or None (also when `t3 workflow questions` cannot be read)."""
+    code, out, _ = run_t3(["workflow", "questions", "--kind", "decision", "--json"])
+    if code != 0:
+        return None
+    cards = parse_object(out)
+    if not isinstance(cards, list):
+        return None
+    for card in cards:
+        if not isinstance(card, dict):
+            continue
+        data = card.get("request", {}).get("data") if isinstance(card.get("request"), dict) else None
+        if isinstance(data, dict) and data.get("key") == key:
+            return card
+    return None
+
+
+def publish_plan_record(call, key, text):
+    """Publish a checked plan record to shartifacts as a draft markdown page: (url, None) on success, else (None, error message)."""
+    body = text.replace("\n- ", "\n\n- ", 1) + "\n"
+    code, out, err = run_bin(
+        [sibling_bin("shartifact-publish", "SHARTIFACT_PUBLISH_BIN"), "--title", "Plan record: %s" % key, "--kind", "markdown", "--draft", "-"],
+        body, PUBLISH_SECONDS,
+    )
+    lines = [line.strip() for line in out.splitlines() if line.strip()]
+    if code == 0 and len(lines) >= 2 and lines[1].startswith(("http://", "https://")):
+        call.rec["plan_record_url"] = lines[1]
+        return lines[1], None
+    detail = one_line(err) if code is None else (one_line(err or out) or "shartifact-publish exited %s" % code)
+    call.rec["error"] = "shartifact-publish failed: %s" % detail
+    return None, "could not publish the plan record to shartifacts (%s), so the card is not opened." % detail
 
 
 def run_of(obj):
@@ -385,9 +357,9 @@ def do_open(call, separate=False):
         return call.finish(EXIT_USAGE, "refused-question")
     item = payload.get("item") if isinstance(payload.get("item"), str) else None
 
-    given, record_line = payload.pop("planRecord", None), None
+    given, record_kind, record_text = payload.pop("planRecord", None), None, None
     if given is not None or needs_plan_record(payload):
-        record_line, refusal = plan_record(call, given)
+        record_kind, record_text, refusal = plan_record(call, given)
         if refusal is not None:
             print("%s: %s" % (PROG, refusal), file=sys.stderr)
             return call.finish(EXIT_USAGE, "refused-plan-record")
@@ -407,9 +379,30 @@ def do_open(call, separate=False):
             print("Not opened: this gate already has its line in Main: %s. Add a recommendation with gate-park GATE --recommend TEXT --by YOU, or for a different question pass --separate." % gate,
                   file=sys.stderr)
             return call.finish(EXIT_DUPLICATE, "refused-duplicate")
-    if record_line is not None:   # only now: the record's lists can quote the owner, and a refused duplicate logs the recommendation
+    if record_kind == "note":   # only now: a refused duplicate logs the recommendation as written
         recommendation = payload["recommendation"].strip()
-        payload["recommendation"] = "%s%s (%s)" % (recommendation, "" if recommendation[-1] in ".!?" else ".", record_line)
+        payload["recommendation"] = "%s%s (%s)" % (recommendation, "" if recommendation[-1] in ".!?" else ".", record_text)
+    elif record_kind == "record":
+        record_hash = hashlib.sha256(record_text.encode("utf-8")).hexdigest()
+        existing = open_card_for_key(key)
+        if existing is not None:
+            data = existing.get("request", {}).get("data") if isinstance(existing.get("request"), dict) else {}
+            same = (data.get("planRecordHash") == record_hash
+                    or str(data.get("recommendation") or "").endswith(" (%s)" % record_text))
+            if not same:
+                run_id = existing.get("runId") or "unknown"
+                print("%s: an open card for key %s already shows an older plan record (run %s): bump n (and withdraw the old card with `t3 workflow withdraw --run %s --wait decision --reason 'corrected plan record'`) before asking again."
+                      % (PROG, key, run_id, run_id), file=sys.stderr)
+                return call.finish(EXIT_USAGE, "refused-plan-record")
+        else:
+            url, pub_err = publish_plan_record(call, key, record_text)
+            if pub_err is not None:
+                print("%s: %s" % (PROG, pub_err), file=sys.stderr)
+                return call.finish(EXIT_ERROR, "cli-error")
+            links = list(payload["links"]) if isinstance(payload.get("links"), list) else []
+            links.append({"label": "Plan record", "url": url})
+            payload["links"] = links
+        payload["planRecordHash"] = record_hash
     code, out, err = run_t3(["workflow", "start", "decision", "--key", key, "--json", "--input",
                              json.dumps(payload, separators=(",", ":"))])
     call.rec["t3_exit"] = code
@@ -427,7 +420,6 @@ def do_open(call, separate=False):
         append_row({"workflow": "decision-open", "run": call.rec["run_id"], "stage": "decision-open", "outcome": "dup-override",
                     "card": call.rec["run_id"], "item": item})
     if outcome == "ok":
-        supersede(call, topic_item(payload.get("item")), key, call.rec["run_id"])
         print("Card open: run %s." % call.rec["run_id"])
     elif outcome == "off":
         print("The decision inbox is off: decision sent the question to Main.")
@@ -453,7 +445,7 @@ Notes:
   - The card posts the decision and the recommendation in the Coordinator's thread as you write them, and Main reads them out on a phone: one or two plain sentences each.
   - Links need a non-blank label and an http or https url.
   - A card that asks for approval of a plan or design needs "planRecord": the path of a plan record
-    (`plan-record --help`), or "not a plan: <why>". The record's counts, lists and answers, or the reason, are added to the recommendation.
+    (`plan-record --help`), or "not a plan: <why>". A checked record is published to shartifacts and attached as a Plan record link; a "not a plan" reason stays as a short note on the recommendation.
   - For a paused run/gate from a watchdog notice, copy its Item: line into "item".
 
 Exit codes:

@@ -47,6 +47,14 @@ def _empty_db():
                    data->>'$.created_at' created_at,
                    data->>'$.payload_json' payload_json
             FROM fixture_rows WHERE kind = 'message';
+        CREATE VIEW orchestration_v2_projection_provider_threads AS
+            SELECT data->>'$.provider_thread_id' provider_thread_id,
+                   data->>'$.thread_id' thread_id,
+                   data->>'$.driver' driver,
+                   data->>'$.provider_instance_id' provider_instance_id,
+                   data->>'$.updated_at' updated_at,
+                   data->>'$.payload_json' payload_json
+            FROM fixture_rows WHERE kind = 'provider_thread';
         CREATE VIEW workflow_runs AS
             SELECT data->>'$.run_id' run_id,
                    data->>'$.workflow' workflow,
@@ -108,6 +116,17 @@ def add_message(con, tid, message_id, role, created_at, text, created_by="agent"
     con.execute("INSERT INTO fixture_rows VALUES ('message', ?)", (json.dumps({
         "message_id": message_id, "thread_id": tid, "role": role, "created_at": created_at,
         "payload_json": json.dumps({"text": text, "createdBy": created_by}),
+    }),))
+
+
+def add_provider_thread(con, tid, native_id, driver="codex", instance_id="codex", updated_at="1", status="idle"):
+    ref = {"driver": driver, "nativeId": native_id, "strength": "strong"} if native_id is not None else None
+    payload = {"driver": driver, "providerInstanceId": instance_id, "appThreadId": tid, "status": status, "nativeThreadRef": ref}
+    key = "provider-thread:" + (native_id or tid)
+    con.execute("DELETE FROM fixture_rows WHERE kind = 'provider_thread' AND data->>'$.provider_thread_id' = ?", (key,))
+    con.execute("INSERT INTO fixture_rows VALUES ('provider_thread', ?)", (json.dumps({
+        "provider_thread_id": key, "thread_id": tid, "driver": driver,
+        "provider_instance_id": instance_id, "updated_at": updated_at, "payload_json": json.dumps(payload),
     }),))
 
 

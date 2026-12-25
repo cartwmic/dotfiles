@@ -13,7 +13,7 @@ if (require.main !== module) return;
 const fs = require("node:fs");
 const path = require("node:path");
 const { execFileSync, spawnSync } = require("node:child_process");
-const { randomUUID } = require("node:crypto");
+const { createHash, randomUUID } = require("node:crypto");
 const root = path.resolve(__dirname, "../share/agent-harness");
 const { appendAction, validateAction } = require(root + "/change/actionlog.ts");
 const { authorize, checkAsk, checkCloseout, closeoutTemplate, hashIntent, LONGEST, planeLine, question, verifyIntent } = require(root + "/change/intent.ts");
@@ -137,22 +137,39 @@ function planRecord(record, file) {
   console.error(error?.message || stderr.trim() || "plan-record gave no reason (exit " + status + ")");
   throw Error("The plan record does not pass, so no card opens. " + help);
 }
+/** Publish a checked plan record to shartifacts as a draft markdown page and return its URL. Fails closed on error. */
+function publishPlanRecord(key, text) {
+  const beside = ["shartifact-publish", "executable_shartifact-publish"].map(name => path.join(__dirname, name)).find(name => fs.existsSync(name));
+  const bin = process.env.SHARTIFACT_PUBLISH_BIN || beside || "shartifact-publish";
+  const body = text.replace("\n- ", "\n\n- ") + "\n";
+  const { status, stdout, stderr, error } = spawnSync(bin, ["--title", "Plan record: " + key, "--kind", "markdown", "--draft", "-"],
+    { input: body, encoding: "utf8", timeout: 60_000 });
+  const lines = String(stdout || "").split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  if (status === 0 && lines.length >= 2 && /^https?:\/\/\S+$/.test(lines[1])) return lines[1];
+  console.error(error?.message || String(stderr || "").trim() || "shartifact-publish gave no URL (exit " + status + ")");
+  throw Error("Could not publish the plan record to shartifacts, so no card opens.");
+}
 /** Opens a card. The answer goes to the thread that asked. Without one the Coordinator gets it. */
 function askCard(ask) {
   return workflow("decision", ask.key, { ...ask, ...(thread ? { replyThreadId: thread } : {}) });
 }
 /** Opens the owner's card for a request and returns its run ID. The same request text always gets the same card, so while one is open it is kept as it is,
- * even when it was opened before a request needed a recommendation. It keeps the plan record it was opened with too, so a corrected record would never be seen. */
+ * even when it was opened before a request needed a recommendation. A checked plan record is published to shartifacts behind a link, leaving only the short
+ * advice in recommendation, and its SHA-256 is stored on the card so a corrected record is still refused while an older card is open. */
 function askOwner(record, file) {
   const ask = question(record);
   const open = JSON.parse(run("t3", "workflow", "questions", "--kind", "decision", "--json")).find(card => card.request?.data?.key === ask.key);
   if (!open) checkAsk(record);
-  const summary = planRecord(record, file), shown = " (" + summary + ")";
+  const summary = planRecord(record, file);
+  const recordHash = summary ? createHash("sha256").update(summary).digest("hex") : "";
   if (!open) {
     const advice = record.recommendation.trim();
-    return askCard({ ...ask, recommendation: summary ? advice.replace(/[^.!?]$/, "$&.") + shown : advice });
+    if (!summary) return askCard({ ...ask, recommendation: advice });
+    const url = publishPlanRecord(ask.key, summary);
+    return askCard({ ...ask, recommendation: advice, links: [{ label: "Plan record", url }], planRecordHash: recordHash });
   }
-  if (!summary || open.request.data.recommendation.endsWith(shown)) return open.runId;
+  const openData = open.request?.data || {};
+  if (!summary || openData.planRecordHash === recordHash || String(openData.recommendation || "").endsWith(" (" + summary + ")")) return open.runId;
   throw Error("The card that is open for this request shows an older plan record. Withdraw it: t3 workflow withdraw --run " + open.runId +
     " --wait decision --reason 'corrected plan record'. Then change a line or an example in the request, because the same text gets the same card, and run this again");
 }

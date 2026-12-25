@@ -2038,7 +2038,7 @@ class RetiredInstancesTest(unittest.TestCase):
         for seat in ("coordinator", "lead", "builder", "computer", "scout"):
             self.assertEqual(seed[seat]["instanceId"], "claudeAgent")
         self.assertEqual({r["name"]: r["instanceId"] for r in seed["reviewers"]},
-                         {"opus": "claudeAgent", "neon": "antigravity"})
+                         {"opus": "claudeAgent", "neon": "antigravity", "astra": "codex"})
 
     @staticmethod
     def run_script_over(script, text):

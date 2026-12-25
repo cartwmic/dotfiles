@@ -5,6 +5,8 @@ Every test writes its log and state to a temp folder, never to the real ~/.local
 
     python3 tests/t3-workflows/test_decision_cli.py
 """
+import hashlib
+import http.server
 import importlib.machinery
 import importlib.util
 import json
@@ -13,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -445,14 +448,57 @@ def needs_plan_record():
 
 
 class PlanRecordOnTheCard(Base):
-    """A card that asks the owner to approve a plan comes with a plan record. The real plan-record runs, on a scratch T3 store."""
+    """A card that asks the owner to approve a plan comes with a plan record behind a shartifacts link. The real plan-record and shartifact-publish run against a scratch T3 store and local HTTP server."""
     PLAN = {**PAYLOAD, "decision": "Approve the plan?", "recommendation": "approve", "choices": ["approve", "reject"],
             "links": [{"label": "Plan", "url": "https://shartifacts.example.test/a/abc"}]}
 
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.published = []
+        cls.fail_publish = False
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                if cls.fail_publish:
+                    self.send_response(500)
+                    self.end_headers()
+                    return
+                art_id = f"art-{len(cls.published) + 1}"
+                cls.published.append({"id": art_id, **body})
+                reply = json.dumps({"id": art_id}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(reply)))
+                self.end_headers()
+                self.wfile.write(reply)
+
+            def log_message(self, *args):
+                pass
+
+        cls.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        cls.port = cls.server.server_address[1]
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+        super().tearDownClass()
+
     def setUp(self):
         super().setUp()
+        self.__class__.published.clear()
+        self.__class__.fail_publish = False
+        self.api_base = f"http://127.0.0.1:{self.__class__.port}"
         self.env["T3CODE_HOME"] = str(fx.store(self.tmp / "t3-home"))
+        self.env["SHARTIFACT_API_URL"] = f"{self.api_base}/api/artifacts"
+        self.env["SHARTIFACT_PUBLISH_LOG"] = str(self.tmp / "state/agent-harness/shartifact-publish.jsonl")
         self.env.pop("PLAN_RECORD_BIN", None)
+        self.env.pop("SHARTIFACT_PUBLISH_BIN", None)
 
     def open(self, card, real=False, **fields):
         opened = self.replies(json.dumps({"id": "run-1", "status": "waiting", "endedAt": None}))
@@ -475,12 +521,49 @@ class PlanRecordOnTheCard(Base):
         path = Path(self.env["XDG_STATE_HOME"]) / "agent-ops/plan-record.jsonl"
         return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
 
-    def test_a_record_that_passes_opens_the_card_with_its_summary(self):
+    def test_a_record_that_passes_opens_the_card_with_short_advice_and_a_link(self):
         r = self.open(self.PLAN, real=True, planRecord=str(fx.record(self.tmp / "plan")))
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.sent(), {**self.PLAN, "recommendation": "approve. (" + fx.SUMMARY + ")"}, "planRecord itself is not passed on")
+        url = f"{self.api_base}/view/art-1"
+        expected_hash = hashlib.sha256(fx.SUMMARY.encode("utf-8")).hexdigest()
+        self.assertEqual(self.sent(), {**self.PLAN, "links": [*self.PLAN["links"], {"label": "Plan record", "url": url}], "planRecordHash": expected_hash},
+                         "planRecord is not passed on and recommendation stays short")
+        self.assertNotIn("Plan record:", self.sent()["recommendation"])
+        self.assertEqual(len(self.published), 1)
+        self.assertEqual((self.published[0]["title"], self.published[0]["kind"]), ("[UNVOUCHED] Plan record: k1", "markdown"))
+        self.assertEqual(self.published[0]["content"], fx.SUMMARY.replace("\n- ", "\n\n- ", 1) + "\n")
+        self.assertEqual(self.last()["plan_record_url"], url)
         check, = self.checks()
         self.assertEqual((check["outcome"], check["caller"]), ("ok", "decision-open:" + self.last()["id"]), "one id ties the card's row to the check's")
+
+    def test_retrying_an_open_plan_card_skips_republish_and_refuses_an_older_record(self):
+        first = str(fx.record(self.tmp / "first", messages={fx.MOVE: "in: first", fx.COLOUR: "out: Colours on the dashboard", fx.THANKS: "no ask: x"}))
+        second = str(fx.record(self.tmp / "second", messages={fx.MOVE: "in: second", fx.COLOUR: "out: Colours on the dashboard", fx.THANKS: "no ask: x"}))
+        dispatch = self.fake_t3(DISPATCH)
+        env = {"DECISION_T3_BIN": str(dispatch), "FAKE_START": json.dumps({"id": "run-1", "status": "waiting", "endedAt": None}), "FAKE_QUESTIONS": "[]"}
+        r1 = self.run_cmd(OPEN, stdin=json.dumps({**self.PLAN, "planRecord": first}), env=env)
+        self.assertEqual((r1.returncode, len(self.published)), (0, 1), r1.stderr)
+        first_sent = self.sent()
+        open_cards = json.dumps([{"runId": "run-1", "name": "decision", "request": {"title": "k1", "data": first_sent}}])
+        # Same key and same plan record: no duplicate publish and no new plan_record_url logged.
+        self.calls.unlink()
+        r2 = self.run_cmd(OPEN, stdin=json.dumps({**self.PLAN, "planRecord": first}), env={**env, "FAKE_QUESTIONS": open_cards})
+        self.assertEqual((r2.returncode, len(self.published)), (0, 1), r2.stderr)
+        self.assertNotIn("plan_record_url", self.last())
+        # Same key with a corrected plan record while the older card is open: refused, no publish, no start.
+        self.calls.unlink()
+        r3 = self.run_cmd(OPEN, stdin=json.dumps({**self.PLAN, "planRecord": second}), env={**env, "FAKE_QUESTIONS": open_cards})
+        self.assertEqual((r3.returncode, len(self.published), self.last()["outcome"]), (64, 1, "refused-plan-record"), r3.stderr)
+        self.assertIn("already shows an older plan record (run run-1)", r3.stderr)
+        self.assertEqual([c["argv"][1] for c in self.t3_calls()], ["questions"])
+
+    def test_a_failed_shartifact_publish_opens_no_card_and_logs_error(self):
+        self.__class__.fail_publish = True
+        r = self.open(self.PLAN, planRecord=str(fx.record(self.tmp / "plan")))
+        self.assertEqual((r.returncode, self.starts()), (1, []), r.stderr)
+        self.assertIn("could not publish the plan record to shartifacts", r.stderr)
+        self.assertEqual((self.last()["outcome"], self.last()["exit"]), ("cli-error", 1))
+        self.assertIn("shartifact-publish failed", self.last()["error"])
 
     def test_a_record_that_fails_opens_no_card_and_names_the_fault(self):
         cases = {"no answer for owner message %s" % fx.MOVE: {"messages": {fx.COLOUR: "out: Colours on the dashboard", fx.THANKS: "no ask: x"}},
@@ -596,6 +679,7 @@ class PlanRecordOnTheCard(Base):
             with self.subTest(given=given):
                 r = self.open(self.PLAN, planRecord=given)
                 self.assertEqual((r.returncode, self.t3_calls()), (3, []), r.stderr)
+                self.assertEqual(self.published, [], "a refused duplicate publishes no plan record")
                 rows = [json.loads(line) for line in (Path(self.env["XDG_STATE_HOME"]) / "agent-ops/workflows.jsonl").read_text(encoding="utf-8").splitlines()]
                 self.assertEqual((rows[-1]["outcome"], rows[-1]["text"]), ("gate-recommended", "approve"))
 
@@ -666,21 +750,34 @@ class PlanRecordOnTheCard(Base):
                 self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["card"], "card-7")
                 self.calls.unlink()
 
-    def test_a_request_with_a_reviewed_design_shows_its_plan_record_on_the_card(self):
+    def test_a_request_with_a_reviewed_design_links_its_plan_record_on_the_card(self):
         record = fx.record(self.tmp / "plan")
+        expected_hash = hashlib.sha256(fx.SUMMARY.encode("utf-8")).hexdigest()
         hashes = set()
-        for given in (str(record), "../plan/record.json"):
+        for n, given in enumerate((str(record), "../plan/record.json"), 1):
             with self.subTest(given=given):
                 self.calls.unlink(missing_ok=True)
                 r, path, _ = self.request(planRecord=given)
                 self.assertEqual(r.returncode, 0, r.stderr)
-                self.assertEqual(self.sent()["recommendation"], self.ADVICE + ". (" + fx.SUMMARY + ")")
-                self.assertNotIn("planRecord", self.sent()["decision"], "the approved text is the request alone")
+                sent = self.sent()
+                self.assertEqual(sent["recommendation"], self.ADVICE, "recommendation stays short")
+                self.assertEqual(sent["links"], [{"label": "Plan record", "url": f"{self.api_base}/view/art-{n}"}])
+                self.assertEqual(sent["planRecordHash"], expected_hash)
+                self.assertNotIn("planRecord", sent["decision"], "the approved text is the request alone")
                 saved = json.loads(path.read_text(encoding="utf-8"))
                 self.assertEqual((saved["card"], saved["planRecord"]), ("card-1", given))
                 hashes.add(saved["sha256"])
         self.assertEqual(len(hashes), 1, "the record is not part of the hash, so approved requests keep theirs")
+        self.assertEqual(len(self.published), 2)
+        self.assertEqual(self.published[0]["content"], fx.SUMMARY.replace("\n- ", "\n\n- ", 1) + "\n")
         self.assertEqual([(c["outcome"], c["caller"].partition(":")[0]) for c in self.checks()], [("ok", "change-intent")] * 2)
+
+    def test_a_request_with_a_reviewed_design_fails_closed_when_shartifact_publish_fails(self):
+        self.__class__.fail_publish = True
+        r, path, before = self.request(planRecord=str(fx.record(self.tmp / "plan")))
+        self.assertEqual((r.returncode, self.starts()), (1, []), r.stdout)
+        self.assertIn("Could not publish the plan record to shartifacts", r.stderr)
+        self.assertEqual(path.read_text(encoding="utf-8"), before)
 
     def test_a_request_with_a_reviewed_design_opens_no_card_without_a_record_that_passes(self):
         silent = str(fx.record(self.tmp / "silent", messages={fx.COLOUR: "out: Something private", fx.THANKS: "no ask: x"}))
@@ -710,13 +807,17 @@ class PlanRecordOnTheCard(Base):
         self.assertIn("t3 workflow withdraw --run card-1 --wait decision", r.stderr)
         self.assertEqual([call["argv"][1] for call in self.t3_calls()], ["questions"], "no card is asked for")
         self.assertEqual(path.read_text(encoding="utf-8"), before)
-        old = {"runId": "card-1", "request": {"data": {**cards[2]["request"]["data"], "recommendation": self.OLD_ADVICE + cards[2]["request"]["data"]["recommendation"][len(self.ADVICE) + 1:]}}}
-        for name, again, cards_open, started in (("the first record", {"planRecord": first}, cards, 0), ("a card with the old text", {"planRecord": first}, [old], 0),
-                                                 ("another line", {"planRecord": second, "lines": ["1. Keep it small and quick."]}, cards, 1)):
+        self.assertEqual(len(self.published), 1, "refused re-check publishes nothing")
+        first_summary = fx.SUMMARY.replace("in: the first line", "in: first").replace("no ask: a thank you", "no ask: x")
+        legacy = {"runId": "card-1", "request": {"data": {"key": cards[2]["request"]["data"]["key"], "recommendation": self.OLD_ADVICE + " (" + first_summary + ")"}}}
+        for name, again, cards_open, started, extra_pub in (("the first record", {"planRecord": first}, cards, 0, 0),
+                                                            ("a legacy card with inline record", {"planRecord": first}, [legacy], 0, 0),
+                                                            ("another line", {"planRecord": second, "lines": ["1. Keep it small and quick."]}, cards, 1, 1)):
             with self.subTest(name):
                 self.calls.unlink()
+                before_pub = len(self.published)
                 r, _, _ = self.request(cards=cards_open, **again)
-                self.assertEqual((r.returncode, len(self.starts())), (0, started), r.stderr)
+                self.assertEqual((r.returncode, len(self.starts()), len(self.published) - before_pub), (0, started, extra_pub), r.stderr)
 
     def test_a_request_with_a_skipped_design_opens_as_before(self):
         r, _, _ = self.request("design: skipped A revert undoes it.")
@@ -738,7 +839,7 @@ class Logging(Base):
         self.assertEqual([r["outcome"] for r in recs], ["empty", "usage-error", "usage-error"])
 
 
-# gate-mover run B, step B5: decision-open supersedes and decision-close closes cards by item. A fake t3 that answers each subcommand
+# gate-mover run B, step B5: decision-open leaves shared-item cards open and decision-close closes cards by item. A fake t3 that answers each subcommand
 # from the environment, so one test can make the start, the list or a withdraw fail on its own.
 DISPATCH = """argv = sys.argv[1:]
 if argv[:2] == ["workflow", "start"]:
@@ -807,17 +908,48 @@ class Supersede(SupersedeBase):
         self.assertEqual(self.subcommands(), [["workflow", "start"], ["workflow", "start"]], "no list and no withdraw")
         self.assertEqual(self.workflow_rows(), [])
 
-    def test_a_card_with_the_same_item_withdraws_the_older_card_and_writes_one_row(self):
-        self.cards = [listed_card("old-run", item="pr-12"), listed_card("other-run", item="pr-13"), listed_card("no-item")]
-        proc = self.open_card(open_card_payload("k2", item="pr-12"))
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(self.withdraws(), [["workflow", "withdraw", "--run", "old-run", "--wait", "decision",
-                                             "--reason", "superseded by k2", "--json"]])
-        rows = self.workflow_rows()
-        self.assertEqual([(r["outcome"], r["card"], r["item"]) for r in rows], [("card-superseded", "old-run", "pr-12")])
-        self.assertTrue(rows[0]["id"] and isinstance(rows[0]["duration_ms"], int), rows[0])
+    def test_two_different_questions_on_one_item_both_stay_open(self):
+        state = self.tmp / "open-cards.json"
+        state.write_text("[]", encoding="utf-8")
+        stateful = self.fake_t3(f"""
+import pathlib
+path = pathlib.Path({str(state)!r})
+cards = json.loads(path.read_text(encoding="utf-8"))
+argv = sys.argv[1:]
+if argv[:2] == ["workflow", "start"]:
+    payload = json.loads(argv[argv.index("--input") + 1])
+    key = payload["key"]
+    existing = next((c for c in cards if c["request"]["data"]["key"] == key), None)
+    if existing:
+        sys.stdout.write(json.dumps({{"id": existing["runId"], "status": "waiting"}}))
+    else:
+        run_id = f"run-{{len(cards) + 1}}"
+        cards.append({{"runId": run_id, "name": "decision", "request": {{"title": key, "data": payload}}}})
+        path.write_text(json.dumps(cards), encoding="utf-8")
+        sys.stdout.write(json.dumps({{"id": run_id, "status": "waiting"}}))
+    sys.exit(0)
+if argv[:2] == ["workflow", "questions"]:
+    sys.stdout.write(path.read_text(encoding="utf-8"))
+    sys.exit(0)
+if argv[:2] == ["workflow", "withdraw"]:
+    run_id = argv[argv.index("--run") + 1]
+    cards = [c for c in cards if c["runId"] != run_id]
+    path.write_text(json.dumps(cards), encoding="utf-8")
+    sys.stdout.write("{{}}")
+    sys.exit(0)
+sys.exit(9)
+""")
+        env = {"DECISION_T3_BIN": str(stateful)}
+        p1 = self.open_card({**open_card_payload("q1-20261225-1", item="item-12"), "decision": "Keep the first rule?"}, env, real=True)
+        p2 = self.open_card({**open_card_payload("q2-20261225-1", item="item-12"), "decision": "Drop the second check?"}, env, real=True)
+        self.assertEqual((p1.returncode, p2.returncode), (0, 0), p1.stderr + p2.stderr)
+        waiting = json.loads(state.read_text(encoding="utf-8"))
+        self.assertEqual([(c["runId"], c["request"]["data"]["key"], c["request"]["data"]["item"]) for c in waiting],
+                         [("run-1", "q1-20261225-1", "item-12"), ("run-2", "q2-20261225-1", "item-12")])
+        self.assertEqual(self.withdraws(), [])
+        self.assertEqual(self.workflow_rows(), [])
 
-    def test_a_same_key_rerun_finds_only_its_own_card_and_withdraws_nothing(self):
+    def test_a_same_key_rerun_withdraws_nothing(self):
         self.cards = [listed_card("k2-run", item="pr-12")]
         proc = self.open_card(open_card_payload("k2", item="pr-12"), {"FAKE_START": json.dumps({"id": "k2-run", "status": "waiting"})})
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -838,21 +970,6 @@ class Supersede(SupersedeBase):
         proc = self.open_card(open_card_payload("k2", item="pr-12"), {"OPEN_ITEMS_BIN": str(stub)})
         self.assertEqual(proc.returncode, 3)
         self.assertEqual(self.argv_calls(), [], "the refusal calls t3 not at all")
-
-    def test_a_failed_list_is_a_supersede_error_row_and_the_open_still_exits_0(self):
-        self.cards = [listed_card("old-run", item="pr-12")]
-        proc = self.open_card(open_card_payload("k2", item="pr-12"), {"FAKE_QUESTIONS_EXIT": "1", "FAKE_QUESTIONS": "boom"})
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(self.withdraws(), [])
-        self.assertEqual([r["outcome"] for r in self.workflow_rows()], ["supersede-error"])
-
-    def test_a_failed_withdraw_is_a_supersede_error_row_and_the_open_still_exits_0(self):
-        self.cards = [listed_card("old-run", item="pr-12")]
-        proc = self.open_card(open_card_payload("k2", item="pr-12"), {"FAKE_WITHDRAW_EXIT": "1", "FAKE_WITHDRAW_ERR": "no such run"})
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        rows = self.workflow_rows()
-        self.assertEqual([(r["outcome"], r["card"]) for r in rows], [("supersede-error", "old-run")])
-        self.assertIn("no such run", rows[0]["detail"])
 
 
 class Close(SupersedeBase):
@@ -908,16 +1025,15 @@ class Close(SupersedeBase):
         self.assertEqual(self.argv_calls(), [])
         self.assertEqual([r["outcome"] for r in self.workflow_rows()], ["card-close-usage", "card-close-usage"])
 
-    def test_no_outcome_of_either_command_is_one_the_watchdog_counts_as_a_failure(self):
+    def test_no_outcome_of_decision_close_is_one_the_watchdog_counts_as_a_failure(self):
         self.cards = [listed_card("a", item="pr-12")]
-        self.open_card(open_card_payload("k2", item="pr-12"), {"FAKE_WITHDRAW_EXIT": "1"})
-        self.open_card(open_card_payload("k3", item="pr-12"), {"FAKE_QUESTIONS_EXIT": "1"})
+        self.close(["pr-12", "--reason", "merged"])
         self.close(["pr-12", "--reason", "merged"], {"FAKE_WITHDRAW_EXIT": "1"})
         self.close(["pr-12", "--reason", "merged"], {"FAKE_QUESTIONS_EXIT": "1"})
         self.close(["pr-13", "--reason", "merged"])
         self.close(["  ", "--reason", "merged"])
         outcomes = [r["outcome"] for r in self.workflow_rows()]
-        self.assertGreaterEqual(len(outcomes), 6, outcomes)
+        self.assertGreaterEqual(len(outcomes), 5, outcomes)
         self.assertEqual([o for o in outcomes if watchdog_failure(o)], [], outcomes)
 
 
