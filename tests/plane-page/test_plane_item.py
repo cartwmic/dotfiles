@@ -312,6 +312,8 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual((self.rows()[-1]["item"], self.rows()[-1]["outcome"]), ("WORK-6", "added"))
         self.assertNotIn("refund", self.log.read_text(), "the log never holds an item's text")
         child = json.loads(self.run_script("show", "WORK-6").stdout)
+        self.assertEqual((child["title"], child["text"]), ("Refunds by text", "let me text <you> for a refund\nSaid: in the chat, 24 December\n"
+                                                           "Finished when: a text gets the money back\nWho does it: the refund lead"), "a reader sees what the item covers")
         self.assertEqual(child["parent"], {"key": "WORK-2", "title": "secret item title 2", "state": "Todo", "group": "unstarted"})
         goal = json.loads(self.run_script("show", "WORK-2").stdout)
         self.assertEqual((goal["parent"], goal["children"]), (None, [{"key": "WORK-6", "title": "Refunds by text", "state": "In Progress", "group": "started"}]))

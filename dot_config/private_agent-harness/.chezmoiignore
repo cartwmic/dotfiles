@@ -1,3 +1,6 @@
 {{ if ne .profile "personal" }}
 system1-routing.json
 {{ end }}
+{{ if not (hasKey . "phoneNotice") }}
+phone-notice.json
+{{ end }}
