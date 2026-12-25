@@ -148,7 +148,7 @@ test("active tool listing omits fetch for Codex and restores it for Anthropic", 
   const anthropicTools = nextActiveWebSearchTools(
     codexTools,
     "openrouter",
-    "openrouter",
+    undefined,
     "anthropic"
   );
   assert.deepEqual(anthropicTools, ["read", "web_search", "web_fetch"]);
@@ -156,7 +156,7 @@ test("active tool listing omits fetch for Codex and restores it for Anthropic", 
   const privateTools = nextActiveWebSearchTools(
     ["read", "web_search", "web_fetch"],
     "work-anthropic",
-    "openrouter",
+    "anthropic-messages",
     "codex"
   );
   assert.deepEqual(privateTools, ["read", "claude_web_search"]);
@@ -165,7 +165,7 @@ test("active tool listing omits fetch for Codex and restores it for Anthropic", 
   const privateGlmTools = nextActiveWebSearchTools(
     ["read", "web_search", "web_fetch"],
     "work-glm",
-    "openrouter",
+    "anthropic-messages",
     "codex"
   );
   assert.deepEqual(privateGlmTools, ["read", "claude_web_search"]);
@@ -174,7 +174,7 @@ test("active tool listing omits fetch for Codex and restores it for Anthropic", 
   const backToPublic = nextActiveWebSearchTools(
     ["read", "claude_web_search"],
     "anthropic",
-    "work-glm",
+    "anthropic-messages",
     "codex"
   );
   assert.deepEqual(backToPublic, ["read", "web_search"]);
@@ -280,7 +280,19 @@ test("formatCodexItems joins answer, queries, and citation sources", () => {
 
 test("work gateway uses the search alias and restores the public name on exit", () => {
   assert.equal(searchToolNameForProvider("work-llm"), "claude_web_search");
-  const tools = nextActiveWebSearchTools(["read", "web_search"], "work-llm", "anthropic", "codex");
+  const tools = nextActiveWebSearchTools(["read", "web_search"], "work-llm", "anthropic-messages", "codex");
   assert.deepEqual(tools, ["read", "claude_web_search"]);
-  assert.deepEqual(nextActiveWebSearchTools(tools, "anthropic", "work-llm", "codex"), ["read", "web_search"]);
+  assert.deepEqual(nextActiveWebSearchTools(tools, "anthropic", "anthropic-messages", "codex"), ["read", "web_search"]);
+});
+
+test("resuming with only the gateway alias keeps search enabled", () => {
+  assert.deepEqual(nextActiveWebSearchTools(["claude_web_search"], "work-llm", undefined, "codex"),
+    ["claude_web_search"]);
+  assert.deepEqual(nextActiveWebSearchTools(["read"], "work-llm", undefined, "codex"), ["read"]);
+});
+
+test("a search-only tool list still works on work gateway Responses models", () => {
+  const allowed = ["web_search"];
+  const tools = nextActiveWebSearchTools(allowed, "work-llm", "openai-responses", "codex");
+  assert.deepEqual(tools.filter(name => allowed.includes(name)), allowed);
 });

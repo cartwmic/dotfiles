@@ -596,13 +596,13 @@ export default function webSearchExtension(pi: ExtensionAPI): void {
 
   const syncActiveTools = (
     nextModelProvider: string | undefined,
-    previousModelProvider?: string
+    nextModelApi?: string
   ): void => {
     const activeTools = pi.getActiveTools();
     const nextTools = nextActiveWebSearchTools(
       activeTools,
       nextModelProvider,
-      previousModelProvider,
+      nextModelApi,
       resolveEffectiveConfig(config).searchProvider
     );
     if (
@@ -614,10 +614,10 @@ export default function webSearchExtension(pi: ExtensionAPI): void {
   };
 
   pi.on("session_start", (_event, ctx) => {
-    syncActiveTools(ctx.model?.provider);
+    syncActiveTools(ctx.model?.provider, ctx.model?.api);
   });
   pi.on("model_select", (event) => {
-    syncActiveTools(event.model.provider, event.previousModel?.provider);
+    syncActiveTools(event.model.provider, event.model.api);
   });
 
   pi.registerCommand("web-search", {
@@ -640,7 +640,7 @@ export default function webSearchExtension(pi: ExtensionAPI): void {
 
       if (command.kind === "reload") {
         config = loadConfig(configPath);
-        syncActiveTools(ctx.model?.provider, ctx.model?.provider);
+        syncActiveTools(ctx.model?.provider, ctx.model?.api);
         ctx.ui.notify(`${describeConfig(config)}; reloaded from ${configPath}.${envOverride}`, "info");
         return;
       }
@@ -648,7 +648,7 @@ export default function webSearchExtension(pi: ExtensionAPI): void {
       if (command.kind === "provider") {
         config = { ...config, searchProvider: command.provider };
         saveConfig(configPath, config);
-        syncActiveTools(ctx.model?.provider, ctx.model?.provider);
+        syncActiveTools(ctx.model?.provider, ctx.model?.api);
         ctx.ui.notify(`${describeConfig(config)}; saved ${configPath}.${envOverride}`, "info");
         return;
       }
@@ -666,7 +666,7 @@ export default function webSearchExtension(pi: ExtensionAPI): void {
         if (!selected || selected === "Cancel") return;
         config = { ...config, searchProvider: selected as SearchProvider };
         saveConfig(configPath, config);
-        syncActiveTools(ctx.model?.provider, ctx.model?.provider);
+        syncActiveTools(ctx.model?.provider, ctx.model?.api);
         ctx.ui.notify(`${describeConfig(config)}; saved ${configPath}.${envOverride}`, "info");
         return;
       }
