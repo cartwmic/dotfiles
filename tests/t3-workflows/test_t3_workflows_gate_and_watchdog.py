@@ -76,20 +76,99 @@ runScenario(async () => {
 });
 """)
 
-    def test_a_review_going_in_circles_is_flagged_once(self):
+    def test_a_review_going_in_circles_is_flagged_once_per_episode_and_clears_on_progress(self):
         run_harness("watchdog-circles", WATCHDOG_SETUP + r"""
 reset();
 setSendMode('ok');
 process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
-const row = {ts:new Date().toISOString(), action:'review', stage:'circles', outcome:'churn', run:'r1', repo:'o/r', pr:7, round:3, reason:'the findings repeat'};
-writeJsonl(path.join(tmpState, 'coordinator/actions.jsonl'), [row, {...row, run:'r2', outcome:'progress'}, {...row, run:'r3', stage:'result'}, {...row, run:'r4', ts:new Date(Date.now()-86400000).toISOString()}]);
+const logFile = path.join(tmpState, 'coordinator/actions.jsonl');
+const now = Date.now();
+const row = (over = {}) => ({ts: new Date(now).toISOString(), action:'review', stage:'circles', outcome:'churn', source:'links', run:'r1', repo:'o/r', pr:7, round:2, reason:'reviewer linked unfixed 1-a-1', ...over});
+writeJsonl(logFile, [
+  row(),
+  row({pr:8, run:'r8a', round:2}),
+  row({pr:8, run:'r8b', round:3, outcome:'progress', source:'none', reason:'no stopping findings'}),
+  row({run:'r3', stage:'result'}),
+  row({pr:9, run:'r4', ts:new Date(now - 86400000).toISOString()}),
+]);
 const {result} = await runAsync(WD, {});
-const line = 'going in circles: o/r#7, review round 3: the findings repeat';
-same(script.journal['scan-recent-logs'].stuck, [line], 'one line for the one fresh row');
+const line = 'going in circles (links): o/r#7, review round 2: reviewer linked unfixed 1-a-1';
+same(script.journal['scan-recent-logs'].stuck, [line], 'one line for PR 7; recovered PR 8 and old PR 9 stay silent');
 same([result.outcome, asks.length, scans().pop().churnAlerts], ['told', 0, 1], 'no card');
 same(sends().filter(s => s.stdin.includes(line)).map(s => s.args[2]), ['coord-thread'], 'one message');
+fs.appendFileSync(logFile, JSON.stringify(row({run:'r5', round:3, source:'model', reason:'a mistake from an earlier round survived repair (score 0.91)'})) + '\n');
 await runAsync(WD, {});
-same([sends().filter(s => s.stdin.includes(line)).length, scans().pop().churnAlerts], [1, 0], 'not flagged again');
+same([sends().filter(s => s.stdin.includes('o/r#7')).length, scans().pop().churnAlerts], [1, 0], 'same stall episode is not flagged again');
+fs.appendFileSync(logFile, JSON.stringify(row({run:'r6', round:4, ts:new Date(now + 1000).toISOString(), outcome:'progress', source:'none', reason:'no stopping findings'})) + '\n');
+await runAsync(WD, {});
+same(scans().pop().churnAlerts, 0, 'progress clears without alerting');
+fs.appendFileSync(logFile, JSON.stringify(row({run:'r7', round:6, ts:new Date(now + 2000).toISOString(), source:'model', reason:'a mistake from an earlier round survived repair (score 0.94)'})) + '\n');
+await runAsync(WD, {});
+same([sends().filter(s => s.stdin.includes('o/r#7')).length, scans().pop().churnAlerts], [2, 1], 'a new stall episode alerts once');
+fs.appendFileSync(logFile, JSON.stringify(row({run:'r8', round:7, ts:new Date(now + 3000).toISOString(), outcome:'progress', source:'none', reason:'no stopping findings'})) + '\n');
+fs.appendFileSync(logFile, JSON.stringify(row({run:'r9', round:9, ts:new Date(now + 4000).toISOString(), source:'links', reason:'reviewer linked unfixed 8-a-1'})) + '\n');
+await runAsync(WD, {});
+same([sends().filter(s => s.stdin.includes('o/r#7')).length, scans().pop().churnAlerts], [3, 1], 'same-window recovery then new stall alerts once');
+await runAsync(WD, {});
+same(scans().pop().churnAlerts, 0, 'and stays silent on the next scan');
+// Missed scan: progress happened 20 min ago (outside the 12-min cutoff) and a new stall happened 1 min ago -> must still clear and alert once.
+const later = now + 25 * 60_000;
+process.env.WATCHDOG_NOW = String(later);
+fs.appendFileSync(logFile, JSON.stringify(row({run:'r10', round:10, ts:new Date(now + 5 * 60_000).toISOString(), outcome:'progress', source:'none', reason:'no stopping findings'})) + '\n');
+fs.appendFileSync(logFile, JSON.stringify(row({run:'r11', round:12, ts:new Date(later - 60_000).toISOString(), source:'links', reason:'reviewer linked unfixed 11-a-1'})) + '\n');
+await runAsync(WD, {});
+same([sends().filter(s => s.stdin.includes('o/r#7')).length, scans().pop().churnAlerts], [4, 1], 'missed scan after progress still clears old episode so new stall alerts once');
+// Next scan with no new progress or churn must NOT be cleared by the older progress row.
+process.env.WATCHDOG_NOW = String(later + 10 * 60_000);
+await runAsync(WD, {});
+fs.appendFileSync(logFile, JSON.stringify(row({run:'r12', round:13, ts:new Date(later + 11 * 60_000).toISOString(), source:'links', reason:'still same stall'})) + '\n');
+process.env.WATCHDOG_NOW = String(later + 12 * 60_000);
+await runAsync(WD, {});
+same([sends().filter(s => s.stdin.includes('o/r#7')).length, scans().pop().churnAlerts], [4, 0], 'old progress before latest alert does not clear active stall');
+""" + WATCHDOG_END)
+
+    def test_workflow_list_queries_only_needed_runs_within_five_seconds_and_keeps_waiting_runs(self):
+        run_harness("watchdog-workflow-list-filtered", WATCHDOG_SETUP + r"""
+reset();
+setSendMode('ok');
+process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
+process.env.WATCHDOG_T3_LIST_FILE = '';
+const now = new Date('2026-12-25T19:00:00Z').getTime();
+process.env.WATCHDOG_NOW = String(now);
+const due = new Date(now - 90 * 60_000);
+const hh = String(due.getHours()).padStart(2, '0'), mm = String(due.getMinutes()).padStart(2, '0');
+const liveApprovals = path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml');
+fs.writeFileSync(liveApprovals, `schedules:\n  watchdog-hourly:\n    kind: t3-workflow\n    schedule: "every 10 minutes"\n    enabled: true\n    hosts: [agent-host]\n    approved_by: owner\n    approved_at: "2026-12-20"\n  steward-audit:\n    kind: t3-workflow\n    schedule: "daily ${hh}:${mm}"\n    enabled: true\n    hosts: [agent-host]\n    approved_by: owner\n    approved_at: "2026-12-20"\n`);
+process.env.STEWARD_HOSTNAME = 'agent-host';
+writeJsonl(wfLog, [{utc: new Date(now - 24 * 3600_000).toISOString(), workflow: 'steward-audit', outcome: 'ok'}]);
+const callsFile = path.join(tmpRoot, 't3-list-calls.log');
+const waitingFile = path.join(tmpRoot, 't3-waiting.json');
+const waitingRun = JSON.stringify([{runId: 'wait-old-1', workflow: 'steward-audit', status: 'waiting', title: `steward-audit trigger:steward-audit/daily:${hh}:${mm}:all:1`, startedAt: new Date(now - 85 * 60_000).toISOString()}]);
+const failedRun = JSON.stringify([{runId: 'fail-recent-1', workflow: 'review', status: 'failed', pauses: 0, detail: 'boom', startedAt: new Date(now - 60_000).toISOString()}]);
+fs.writeFileSync(waitingFile, waitingRun);
+process.env.WATCHDOG_T3_BIN = fakeBin('t3-filtered', `echo "$*" >> "${callsFile}"
+case "$*" in
+  "workflow list --status running --json") printf '[]\n' ;;
+  "workflow list --status waiting --json") cat "${waitingFile}"; printf '\n' ;;
+  "workflow list --status paused --json") printf '%s\n' '${failedRun}' ;;
+  "workflow list --limit 50 --json") printf '%s\n' '${failedRun}' ;;
+  *) echo "unexpected args: $*" >&2; exit 9 ;;
+esac`);
+const {result} = await runAsync(WD, {});
+const recordedCalls = fs.readFileSync(callsFile, 'utf8').trim().split('\n').sort();
+same(recordedCalls, [
+  'workflow list --limit 50 --json',
+  'workflow list --status paused --json',
+  'workflow list --status running --json',
+  'workflow list --status waiting --json',
+], 'only targeted --status and --limit queries run');
+same(timers.all.map((t) => t.ms), [5000, 5000, 5000, 5000], 'keeps the 5 s timeout');
+const scan = scans().pop();
+same([result.outcome, scan.crashedRuns, scan.missedWakes], ['told', 1, 0], 'failed run deduplicated across queries and waiting daily run prevents missed wake');
+// Removing the waiting run must now trigger a missed wake for steward-audit, proving the waiting query was what prevented it.
+fs.writeFileSync(waitingFile, '[]');
+await runAsync(WD, {});
+same(scans().pop().missedWakes, 1, 'removing the waiting run produces a missed wake');
 """ + WATCHDOG_END)
 
     def test_distinct_private_failure_details_are_two_logged_faults(self):

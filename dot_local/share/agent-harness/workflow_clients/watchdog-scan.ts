@@ -252,9 +252,25 @@ function pendingAsks(): Map<string, number> {
   return pending;
 }
 
-// Only failed runs are stuck here. A paused run is an open item (stalled-items.ts, processOpenItems): it is told to its owner and laddered there, not counted here.
-function stuckRuns(text: string): RunRow[] {
-  return parseRuns(text).filter((r) => r.id && r.status === "failed");
+function stuckRuns(rows: RunRow[]): RunRow[] {
+  return rows.filter((r) => r.id && r.status === "failed");
+}
+const WORKFLOW_LIST_LIMIT = 50;
+const WORKFLOW_LIST_QUERIES: readonly (readonly string[])[] = [
+  ["workflow", "list", "--status", "running", "--json"],
+  ["workflow", "list", "--status", "waiting", "--json"],
+  ["workflow", "list", "--status", "paused", "--json"],
+  ["workflow", "list", "--limit", String(WORKFLOW_LIST_LIMIT), "--json"],
+];
+export function mergeRuns(lists: readonly RunRow[][]): RunRow[] {
+  const byId = new Map<string, RunRow>();
+  for (const list of lists) for (const row of list) if (row.id && !byId.has(row.id)) byId.set(row.id, row);
+  return [...byId.values()];
+}
+async function readWorkflowRuns(p: ReturnType<typeof watchdogPaths>): Promise<RunRow[]> {
+  if (p.t3ListFile) return parseRuns(fs.readFileSync(p.t3ListFile, "utf8"));
+  const texts = await Promise.all(WORKFLOW_LIST_QUERIES.map((args) => runText(p.t3Bin, [...args], { timeout: 5_000 })));
+  return mergeRuns(texts.map(parseRuns));
 }
 const describeRun = (r: RunRow) => `run ${r.name} ${r.id.slice(0, 8)} is ${r.status}`;
 
@@ -399,6 +415,7 @@ interface Alerted {
   orphans: Record<string, string>;
   stewards: Record<string, string>;
   failures: Record<string, string>;
+  circles: Record<string, string>;
   // Leads that were reminded (thread id -> the stop).
   leads: Record<string, LeadMark>;
   // Hold id -> first seen in ms.
@@ -417,7 +434,7 @@ export interface SlotWakeState { lastSettledAt: string; lastAllowanceAt: number;
 export interface MemoryLimitState { lastHigh: number | null; streak: number }
 
 function readAlerted(file: string): Alerted {
-  const empty: Alerted = { sourceErrors: {}, crashes: {}, main: {}, holdAnchor: {}, plane: {}, planeStale: "", mistakesPage: "", mistakesFirst: "", wake: {}, link: {}, seen: {}, approval: {}, runs: {}, rows: {}, agentCheck: "", threads: {}, threadFailStreak: 0, orphans: {}, stewards: {}, failures: {}, leads: {}, untold: { main: [], stuck: [], marker: "" } };
+  const empty: Alerted = { sourceErrors: {}, crashes: {}, main: {}, holdAnchor: {}, plane: {}, planeStale: "", mistakesPage: "", mistakesFirst: "", wake: {}, link: {}, seen: {}, approval: {}, runs: {}, rows: {}, agentCheck: "", threads: {}, threadFailStreak: 0, orphans: {}, stewards: {}, failures: {}, circles: {}, leads: {}, untold: { main: [], stuck: [], marker: "" } };
   try {
     const raw = JSON.parse(fs.readFileSync(file, "utf8"));
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return empty;
@@ -435,7 +452,7 @@ function readAlerted(file: string): Alerted {
           streak: Number.isInteger(raw.memoryLimit.streak) && raw.memoryLimit.streak >= 0 ? raw.memoryLimit.streak : 0,
         }
       : undefined;
-    return { ...(raw.allowances ? { allowances: raw.allowances } : {}), ...(raw.slotWake ? { slotWake: raw.slotWake } : {}), ...(memoryLimit ? { memoryLimit } : {}), untold, sourceErrors: map(raw.sourceErrors), crashes: map(raw.crashes), main: map(raw.main), holdAnchor: map(raw.holdAnchor), plane: map(raw.plane), planeStale: typeof raw.planeStale === "string" ? raw.planeStale : "", mistakesPage: typeof raw.mistakesPage === "string" ? raw.mistakesPage : "", mistakesFirst: typeof raw.mistakesFirst === "string" ? raw.mistakesFirst : "", wake: map(raw.wake), link: map(raw.link), seen: map(raw.seen), approval: map(raw.approval), runs: map(raw.runs), rows: map(raw.rows), agentCheck: typeof raw.agentCheck === "string" ? raw.agentCheck : "", threads: map(raw.threads), threadFailStreak: Number.isInteger(raw.threadFailStreak) && raw.threadFailStreak >= 0 ? raw.threadFailStreak : 0, orphans: map(raw.orphans), stewards: map(raw.stewards), failures: map(raw.failures), leads: leadMarks(raw.leads)};
+    return { ...(raw.allowances ? { allowances: raw.allowances } : {}), ...(raw.slotWake ? { slotWake: raw.slotWake } : {}), ...(memoryLimit ? { memoryLimit } : {}), untold, sourceErrors: map(raw.sourceErrors), crashes: map(raw.crashes), main: map(raw.main), holdAnchor: map(raw.holdAnchor), plane: map(raw.plane), planeStale: typeof raw.planeStale === "string" ? raw.planeStale : "", mistakesPage: typeof raw.mistakesPage === "string" ? raw.mistakesPage : "", mistakesFirst: typeof raw.mistakesFirst === "string" ? raw.mistakesFirst : "", wake: map(raw.wake), link: map(raw.link), seen: map(raw.seen), approval: map(raw.approval), runs: map(raw.runs), rows: map(raw.rows), agentCheck: typeof raw.agentCheck === "string" ? raw.agentCheck : "", threads: map(raw.threads), threadFailStreak: Number.isInteger(raw.threadFailStreak) && raw.threadFailStreak >= 0 ? raw.threadFailStreak : 0, orphans: map(raw.orphans), stewards: map(raw.stewards), failures: map(raw.failures), circles: map(raw.circles), leads: leadMarks(raw.leads)};
   } catch {
     return empty; // no file yet, or a damaged one: nothing is remembered, so the worst case is one repeated alert
   }
@@ -1104,7 +1121,7 @@ function leadMarks(v: unknown): Record<string, LeadMark> {
 // ends without a notice, the lead is reminded then.
 const WILL_WAKE_SQL = (nowIso: string, helperSince: string) => `(json_extract(t.payload_json,'$.pinnedAt') IS NOT NULL
   OR COALESCE(json_extract(t.payload_json,'$.snoozedUntil') > ${sqlQuote(nowIso)}, 0)
-  OR EXISTS (SELECT 1 FROM orchestration_v2_projection_runs r WHERE r.thread_id = t.thread_id AND ${OPEN_RUN_SQL})
+  OR EXISTS (SELECT 1 FROM orchestration_v2_projection_runs r WHERE r.thread_id = t.thread_id AND ${OPEN_RUN_SQL} AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_messages m WHERE m.run_id = r.run_id AND json_type(m.payload_json,'$.idleCompaction') IS NOT NULL))
   OR EXISTS (SELECT 1 FROM json_each(t.payload_json,'$.pullRequests') pr WHERE json_type(pr.value,'$.watch') = 'object' AND COALESCE(json_extract(pr.value,'$.snapshot.state'),'open') = 'open')
   OR EXISTS (SELECT 1 FROM scheduled_tasks s WHERE s.thread_id = t.thread_id AND s.enabled = 1)
   OR EXISTS (SELECT 1 FROM workflow_runs w WHERE w.ended_at IS NULL AND t.thread_id IN (json_extract(w.input_json,'$.replyThreadId'), json_extract(w.input_json,'$.notifyThreadId')))
@@ -1116,8 +1133,8 @@ const WILL_WAKE_SQL = (nowIso: string, helperSince: string) => `(json_extract(t.
 
 // Every open chat whose first message makes it a lead (LIKE takes `Seat: lead` too).
 const LEADS_SQL = (nowIso: string, helperSince: string) => `SELECT t.thread_id, substr(t.title,1,80) AS title,
-  (SELECT m.created_at FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id AND m.role = 'user' AND instr(json_extract(m.payload_json,'$.text'),'[${LEAD_MARKER}') = 0 ORDER BY m.created_at DESC LIMIT 1) AS stop,
-  (SELECT MAX(r.completed_at) FROM orchestration_v2_projection_runs r WHERE r.thread_id = t.thread_id) AS ended,
+  (SELECT m.created_at FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id AND m.role = 'user' AND instr(json_extract(m.payload_json,'$.text'),'[${LEAD_MARKER}') = 0 AND json_type(m.payload_json,'$.idleCompaction') IS NULL ORDER BY m.created_at DESC LIMIT 1) AS stop,
+  (SELECT MAX(r.completed_at) FROM orchestration_v2_projection_runs r WHERE r.thread_id = t.thread_id AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_messages m WHERE m.run_id = r.run_id AND json_type(m.payload_json,'$.idleCompaction') IS NOT NULL)) AS ended,
   ${WILL_WAKE_SQL(nowIso, helperSince)} AS excused
 FROM orchestration_v2_projection_threads t
 WHERE t.archived_at IS NULL AND t.deleted_at IS NULL AND t.thread_id NOT LIKE 'workflow:%'
@@ -1432,15 +1449,40 @@ async function scanCandidates(now: number, p: ReturnType<typeof watchdogPaths>, 
     crash("cannot read workflows.jsonl", err);
   }
 
-  // Reviews that are going in circles, from the review workflow's own rows in the action log.
   try {
     const log = path.join(path.dirname(LOG_PATH), "../coordinator/actions.jsonl");
+    const circlesRetainCutoff = now - 7 * DAY_MS;
+    for (const [prKey, saved] of Object.entries(alerted.circles)) {
+      if (!(Number(saved) >= circlesRetainCutoff)) delete alerted.circles[prKey];
+    }
+    const latest = new Map<string, { outcome: string; at: number; line: string; cleared: boolean }>();
     for (const row of fs.existsSync(log) ? readJsonlRows(log, ACTION_LOG_TAIL_BYTES) : []) {
       const at = Date.parse(String(row.ts));
-      if (row.action !== "review" || row.stage !== "circles" || row.outcome !== "churn" || !(at >= cutoff)) continue;
-      if (!firstSight(alerted, `circles|${row.run}`, at)) continue;
-      found.churnAlerts += 1;
-      noteStuck(found, `going in circles: ${row.repo}#${row.pr}, review round ${row.round}: ${row.reason}`);
+      if (row.action !== "review" || row.stage !== "circles" || !(at >= circlesRetainCutoff)) continue;
+      if (row.outcome !== "churn" && row.outcome !== "progress") continue;
+      const prKey = `${row.repo}#${row.pr}`;
+      const prev = latest.get(prKey);
+      const alertedAt = Number(alerted.circles[prKey]);
+      if (row.outcome === "progress") {
+        if (Number.isFinite(alertedAt) && at <= alertedAt) continue;
+        const cleared = (prev?.cleared ?? false) || Number.isFinite(alertedAt);
+        latest.set(prKey, { outcome: "progress", at, line: "", cleared });
+      } else if (at >= cutoff) {
+        const cleared = prev?.cleared ?? false;
+        const sourceTag = row.source === "links" || row.source === "model" ? ` (${row.source})` : "";
+        latest.set(prKey, { outcome: "churn", at, line: `going in circles${sourceTag}: ${prKey}, review round ${row.round}: ${row.reason}`, cleared });
+      }
+    }
+    for (const [prKey, state] of latest) {
+      if (state.outcome === "progress") {
+        delete alerted.circles[prKey];
+      } else if (alerted.circles[prKey] === undefined || state.cleared) {
+        alerted.circles[prKey] = String(state.at);
+        found.churnAlerts += 1;
+        noteStuck(found, state.line);
+      } else {
+        alerted.circles[prKey] = String(Math.max(Number(alerted.circles[prKey]) || 0, state.at));
+      }
     }
   } catch (err) {
     crash("cannot read actions.jsonl", err);
@@ -1449,9 +1491,9 @@ async function scanCandidates(now: number, p: ReturnType<typeof watchdogPaths>, 
   // 3. live T3 workflow runs: a failed run is stuck and counted here. A paused run is an open item (processOpenItems), not counted here. If the list itself cannot be had, that is a crash.
   let starts: Map<string, number> | undefined;
   try {
-    const text = p.t3ListFile ? fs.readFileSync(p.t3ListFile, "utf8") : await runText(p.t3Bin, ["workflow", "list", "--json"], { timeout: 5_000 });
-    starts = newestStarts(parseRuns(text));
-    newStuckRuns(stuckRuns(text), alerted, found);
+    const runs = await readWorkflowRuns(p);
+    starts = newestStarts(runs);
+    newStuckRuns(stuckRuns(runs), alerted, found);
   } catch (err) {
     crash("`t3 workflow list` failed", err);
   }

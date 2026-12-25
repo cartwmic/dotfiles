@@ -177,6 +177,31 @@ ALL_RULES: Dict[str, RuleSpec] = {
 }
 
 
+LEGACY_CHURN_REPEAT_INSTRUCTIONS = "Do the findings of the CURRENT round substantially repeat the findings of an earlier round?"
+CHURN_REPEAT_QUESTION = QuestionSpec(
+    id="repeat",
+    instructions=(
+        "Read the chronological review rounds below (each line is a stopping finding with its file/location). "
+        "Does the latest round show a concrete defect from an earlier round persisting after an attempted repair, "
+        "returning in new wording or a nearby location, or being undone by a regression?"
+    ),
+    criteria_true=(
+        "YES: At least one concrete defect from an earlier round survived repair, came back, or a fix undid earlier "
+        "progress — even if the total number of findings dropped or the wording changed."
+    ),
+    criteria_false=(
+        "NO: Earlier concrete defects were fixed and the latest round only reports genuinely new, distinct defects. "
+        "Touching the same file, subsystem, or general topic with a different bug does NOT count. "
+        "Multiple reviewers reporting the same bug within a single round does NOT count."
+    ),
+)
+LEGACY_CHURN_OSCILLATE_QUESTION = QuestionSpec(
+    id="oscillate",
+    instructions="Does the diff of the CURRENT round reverse or undo a change made in an earlier round?",
+    criteria_true="the current round's diff reverses or undoes a change made in an earlier round",
+    criteria_false="the current round's diff moves forward without reverting or undoing an earlier round's change",
+)
+
 # The questions of the retired `agent-check triage`. Only the unused role in the routing file still names them (OPTIONAL_ROLES in routing.py).
 TRIAGE_Q_CRITICAL = (
     "Do these watchdog signals show a fault that is still actively breaking agent work "
