@@ -40,7 +40,7 @@ export const TOOL_NAME_FETCH = "web_fetch";
 // `event:`, so it never sees `message_delta`, never gets a stop_reason, and throws
 // "Anthropic stream ended without a stop reason" — then retries forever. Aliasing the
 // tool name keeps the request on the gateway's native Anthropic path.
-export const WEB_SEARCH_ALIAS_PROVIDERS = ["work-anthropic", "work-glm"] as const;
+export const WEB_SEARCH_ALIAS_PROVIDERS = ["work-anthropic", "work-glm", "work-llm"] as const;
 export const SEARCH_TOOL_NAMES = [TOOL_NAME_SEARCH, TOOL_NAME_SEARCH_PRIVATE] as const;
 
 export function searchToolNameForProvider(modelProvider: string | undefined): string {

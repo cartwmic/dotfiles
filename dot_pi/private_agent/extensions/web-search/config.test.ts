@@ -15,6 +15,7 @@ import {
   parseWebSearchCommand,
   resolveEffectiveConfig,
   saveConfig,
+  searchToolNameForProvider,
 } from "./config.ts";
 import { formatCodexItems, resolveCodexUrl } from "./codex.ts";
 
@@ -275,4 +276,11 @@ test("formatCodexItems joins answer, queries, and citation sources", () => {
   assert.equal(details.model, "gpt-5.6-luna");
   assert.equal(details.sources[0]?.url, "https://example.com/docs");
   assert.equal(details.authSource, "auth.json:openai-codex");
+});
+
+test("work gateway uses the search alias and restores the public name on exit", () => {
+  assert.equal(searchToolNameForProvider("work-llm"), "claude_web_search");
+  const tools = nextActiveWebSearchTools(["read", "web_search"], "work-llm", "anthropic", "codex");
+  assert.deepEqual(tools, ["read", "claude_web_search"]);
+  assert.deepEqual(nextActiveWebSearchTools(tools, "anthropic", "work-llm", "codex"), ["read", "web_search"]);
 });
