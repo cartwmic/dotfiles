@@ -1813,7 +1813,7 @@ for (const [what, bin] of Object.entries({ 'exits non-zero': fakeBin('t3-bad', '
 reset();
 process.env.WATCHDOG_T3_LIST_FILE = '';
 const jsonList = (...runs) => JSON.stringify(runs.map(([status, workflow], n) => ({ runId: `aa11bb22cc3${n}ffffffffffffffffff`, workflow, version: 1, title: 'x', status })));
-process.env.WATCHDOG_T3_BIN = fakeBin('t3-good', `[ "$1" = workflow ] && [ "$2" = list ] && [ "$3" = --json ] || exit 9\necho '${jsonList(['completed', 'change'], ['failed', 'vouch'], ['paused', 'change'], ['waiting', 'watchdog-hourly'])}'`);
+process.env.WATCHDOG_T3_BIN = fakeBin('t3-good', `[ "$1" = workflow ] && [ "$2" = list ] || exit 9\necho '${jsonList(['completed', 'change'], ['failed', 'vouch'], ['paused', 'change'], ['waiting', 'watchdog-hourly'])}'`);
 const viaBin = await runAsync(WD, {});
 neverHealthy('t3 list via binary', viaBin);
 same(scans()[0].crashedRuns, 1, 't3 list via binary: crashedRuns (failed counts; paused and waiting do not)');
@@ -1911,10 +1911,10 @@ for (const [what, body] of Object.entries({ 'prints text that is not JSON': 'ech
   const sig = await standInSignal();
   process.env.WATCHDOG_T3_LIST_FILE = '';
   // Only the tested call hangs. Any other read (a thread show, for one) fails at once instead of waiting out a real 15 s kill.
-  process.env.WATCHDOG_T3_BIN = fakeBin('t3-hang', `case "$#:$1:$2:$3" in "3:workflow:list:--json") ${sig.call}; exec python3 -I -S -c 'import signal, sys; signal.signal(signal.SIGALRM, lambda *_: sys.exit(0)); signal.alarm(30); signal.pause()';; *) echo "t3-hang: only workflow list" >&2; exit 1;; esac`);
+  process.env.WATCHDOG_T3_BIN = fakeBin('t3-hang', `case "$1:$2:$3:$4" in "workflow:list:--limit:"*) ${sig.call}; exec python3 -I -S -c 'import signal, sys; signal.signal(signal.SIGALRM, lambda *_: sys.exit(0)); signal.alarm(30); signal.pause()';; "workflow:list:--status:"*) printf '[]\n'; exit 0;; *) echo "t3-hang: only workflow list" >&2; exit 1;; esac`);
   const pending = runAsync(WD, {});
   await sig.running(pending);
-  same(timers.all.map((t) => t.ms), [5000], 'the watchdog gives `t3 workflow list` 5 s');
+  same(timers.all.every((t) => t.ms === 5000), true, 'the watchdog gives each `t3 workflow list` query 5 s');
   fireTimer(5000);
   const hung = await pending; // settles only when the killed stand-in has gone
   sig.close();
@@ -1934,7 +1934,7 @@ for (const [what, body] of Object.entries({ 'prints text that is not JSON': 'ech
 }
 reset();
 process.env.WATCHDOG_T3_LIST_FILE = '';
-process.env.WATCHDOG_T3_BIN = fakeBin('t3-clean2', `[ "$1" = workflow ] && [ "$2" = list ] && [ "$3" = --json ] || exit 9\necho '${jsonList(['completed', 'vouch'], ['waiting', 'steward-budget'])}'`);
+process.env.WATCHDOG_T3_BIN = fakeBin('t3-clean2', `[ "$1" = workflow ] && [ "$2" = list ] || exit 9\necho '${jsonList(['completed', 'vouch'], ['waiting', 'steward-budget'])}'`);
 same((await runAsync(WD, {})).result.outcome, 'healthy', 'a clean t3 list through the binary is healthy');
 
 // 4. Failures the workflows logged themselves, inside the window, are each counted.
@@ -2092,12 +2092,12 @@ same([scans().length, asks.length], [0, 0], 'a disabled watchdog scans and asks 
   reset();
   // The test holds the watchdog's 5 s timer and never fires it here, so how long the stand-in takes to reach the server cannot decide the result.
   process.env.WATCHDOG_T3_LIST_FILE = '';
-  process.env.WATCHDOG_T3_BIN = fakeBin('t3-callback', `[ "$1" = workflow ] && [ "$2" = list ] && [ "$3" = --json ] || exit 9\ncat /dev/null\nexec ${callBack('/mcp')}`);
+  process.env.WATCHDOG_T3_BIN = fakeBin('t3-callback', `[ "$1" = workflow ] && [ "$2" = list ] || exit 9\ncat /dev/null\nexec ${callBack('/mcp')}`);
   const r = await runAsync(WD, {});
-  same(timers.all.map((t) => t.ms), [5000], 'the watchdog gives `t3 workflow list` 5 s');
+  same(timers.all.map((t) => t.ms), [5000, 5000, 5000, 5000], 'the watchdog gives each targeted `t3 workflow list` query 5 s');
   same(timers.all.filter((t) => !t.cleared && !t.fired).length, 0, 'a command that answered leaves no timer armed');
   server.close();
-  same(hits, 1, 'the stand-in t3 reached the server while the watchdog waited on it');
+  same(hits, 4, 'the stand-in t3 reached the server for all four targeted queries while the watchdog waited on them');
   neverHealthy('t3 list that calls back into the event loop', r);
   same(scans()[0].crashedRuns, 1, 'the failed run came back from the HTTP answer, not from a timeout');
   // No clock check: a blocking call would deadlock the stand-in until its timeout killed it, so the failed run above could not come back.
