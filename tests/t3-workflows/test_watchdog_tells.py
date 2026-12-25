@@ -305,30 +305,30 @@ PAGE = r"""
 const PAGE_JOB = 'steward-retro-mistakes-report';
 const DAY = 24 * HOUR;
 approve({[PAGE_JOB]: '00:00'});
-writeJsonl(wfLog, [{utc: iso(1000), workflow: PAGE_JOB, action: 'scheduled-run', outcome: 'skipped-weekday', detail: 'runs on Mondays'}]); // so it is no missed wake
+writeJsonl(wfLog, [{utc: iso(9 * DAY), workflow: PAGE_JOB, action: 'scheduled-run', outcome: 'precheck-quiet'}]); // it did not start for days: that is the same gap and no second line
 const record = path.join(tmpState, 'mistakes-report', 'runs.jsonl');
 const pages = (...rows) => { fs.mkdirSync(path.dirname(record), {recursive: true}); writeJsonl(record, rows); };
 const page = (days, more = {}) => ({at: iso(days * DAY), published: true, ...more});
 const day = (days) => iso(days * DAY).slice(0, 10);
-const notice = (end) => ['told', [`Watchdog: the Monday page of repeated mistakes (${PAGE_JOB}) ${end}`, needs(STUCK_NEEDS)].join('\n')];
-const gap = (days) => `has not come for more than 8 days: the last one came on ${day(days)}`;
+const notice = (end) => ['told', [`Watchdog: the page of repeated failures (${PAGE_JOB}) ${end}`, needs(STUCK_NEEDS)].join('\n')];
+const gap = (days) => `has not come for more than 2 days: the last one came on ${day(days)}; its rows in ~/.local/state/agent-ops/workflows.jsonl say why`;
 """
 
 
-class MondayPage(unittest.TestCase):
-    def test_a_page_missing_for_nine_days_is_told_once_and_again_after_a_page_came(self):
+class RepeatedFailuresPage(unittest.TestCase):
+    def test_a_page_missing_for_three_days_is_told_once_and_again_after_a_page_came(self):
         scenario("tells-page-gap", PAGE + r"""
-pages(page(16), page(9), page(1, {published: false}));
-same(await look(), notice(gap(9)), 'nine days, and a try-out is no page');
+pages(page(5), page(3), page(1, {published: false}));
+same(await look(), notice(gap(3)), 'three days, and a try-out is no page');
 same([scans().at(-1).mistakesPageStale, scans().at(-1).candidateCount], [1, 1], 'the row of the look');
 same(await look(), ['healthy'], 'the same gap');
-pages(page(9), page(7.9));
+pages(page(3), page(2.1));
 same(await look(), ['healthy'], 'a page came, also when somebody made it by hand');
 same(saved().mistakesPage, '', 'the memory is cleared');
-pages(page(8.1));
-same(await look(), notice(gap(8.1)), 'the next gap');
-pages(page(20), page(9));
-same(await look(), notice(gap(9)), 'a newer page that no look saw while it was fresh: a new gap');
+pages(page(2.3));
+same(await look(), notice(gap(2.3)), 'the next gap');
+pages(page(2.3), page(2.2));
+same(await look(), notice(gap(2.2)), 'a newer page that no look saw while it was fresh: a new gap');
 """)
 
     def test_only_the_host_of_the_job_is_told_also_while_it_is_switched_off(self):
@@ -336,7 +336,7 @@ same(await look(), notice(gap(9)), 'a newer page that no look saw while it was f
 same(await look(), ['healthy'], 'no page yet');
 const first = saved();
 fs.writeFileSync(stateFile, JSON.stringify({...first, mistakesFirst: iso(9 * DAY)}));
-same(await look(), notice(`has not come for more than 8 days: none came from this computer since ${day(9)}`), 'nine days without a first page');
+same(await look(), notice(`has not come for more than 2 days: none came from this computer since ${day(9)}; its rows in ~/.local/state/agent-ops/workflows.jsonl say why`), 'nine days without a first page');
 same(await look(), ['healthy'], 'told once');
 pages(page(9));
 process.env.STEWARD_HOSTNAME = 'agent-host';
@@ -348,7 +348,7 @@ if (off === on) fail('the schedule is still on');
 fs.writeFileSync(file, off);
 same(await look(), ['healthy'], 'switched off on another host');
 process.env.STEWARD_HOSTNAME = 'omarchy';
-same(await look(), notice(`${gap(9)}, and its schedule is switched off`), 'switched off');
+same(await look(), notice(`${gap(9).split(";")[0]}, and its schedule is switched off`), 'switched off');
 fs.writeFileSync(file, on);
 same(await look(), ['healthy'], 'the same gap, switched on');
 """)
@@ -360,7 +360,7 @@ pages(page(9));
 fs.chmodSync(record, 0);
 const [outcome, text] = await look();
 fs.chmodSync(record, 0o600);
-same([outcome, text.includes('cannot read the record of the Monday page'), text.includes('has not come')], ['told', true, false], 'the fault that is told');
+same([outcome, text.includes('cannot read the record of the page of repeated failures'), text.includes('has not come')], ['told', true, false], 'the fault that is told');
 """)
 
 

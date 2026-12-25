@@ -31,7 +31,7 @@ QMD indexes markdown: scratch notes (`notes`: `$AGENT_TMP/*/*.md`; `notes-intern
 - Nothing found? Reword and search again. Still nothing: add `-c sessions -c claude-sessions -c codex-sessions -c cursor-sessions -c antigravity-sessions`.
 - Never run `qmd query` or `qmd vsearch`: no embeddings are used, and they load models (1-5 GB).
 
-T3 sessions (Claude, Cursor, Antigravity): heading = thread title; `## ownerturn` marks Michael's turns, `## agentturn` agents'. Narrow to his turns: `~/.local/bin/qmd search "ownerturn <words>" -c claude-sessions -c cursor-sessions -c antigravity-sessions` (Codex has no `ownerturn` mark: search `-c codex-sessions` without it).
+T3 sessions (Claude, Codex, Cursor, Antigravity): heading = thread title; `## ownerturn` marks Michael's turns, `## agentturn` agents'. Narrow to his turns: `~/.local/bin/qmd search "ownerturn <words>" -c claude-sessions -c codex-sessions -c cursor-sessions -c antigravity-sessions`.
 
 Add `-n 5` or `-c <collection>` (repeat `-c` for several). Results show `qmd://collection/path`, `#docid` and score.
 

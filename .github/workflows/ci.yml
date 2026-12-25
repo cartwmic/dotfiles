@@ -199,7 +199,9 @@ jobs:
   # ships /usr/bin/kubectl, which makes the task skip itself.
   mise-tests:
     # One runner for all of it: only a few Mac runners start at a time, and each run took four.
-    runs-on: macos-latest
+    # Run on macos-15-intel while hosted arm64 capacity is short (macos-latest hit 11-16 min
+    # runner-acquisition cancellations after #2658); shallow checkout and the parallel suite split stay.
+    runs-on: macos-15-intel
     needs: plan
     if: ${{ !cancelled() && (needs.plan.result == 'success' || needs.plan.result == 'skipped') && needs.plan.outputs.run == '' }}
     steps:

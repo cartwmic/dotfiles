@@ -33,14 +33,14 @@ and Antigravity user turns). Markdown headings inside message text
 are escaped so they do not split chunks. Every output directory is created even when its source is missing, so the QMD
 collection folder always exists.
 
-T3: a Claude, Cursor or Antigravity session that T3 ran is headed with its T3 thread (title, project, parent thread), and each user turn that T3
+T3: a Claude, Cursor, Antigravity or (when personal collections are enabled) Codex session that T3 ran is headed with its T3 thread (title, project, parent thread), and each user turn that T3
 matches is headed "## ownerturn" (Michael typed it) or "## agentturn"; other user turns stay "## user". The words are not
 ordinary text on purpose: qmd search cannot filter on "owner", which is common in prose. Without a T3 db, or with one
 that is unreadable or from another T3 version, the output is what it is without T3, and nothing is said.
-Multi-day or long Antigravity sessions are split into one markdown file per UTC day, and long days into ~4 KB turn chunks
+Multi-day or long Antigravity and T3 Codex sessions are split into one markdown file per UTC day, and long days into ~4 KB turn chunks
 (<day>/<session-id>-p01.md, ...) so long threads stay searchable by keyword rank.
 When ~/.config/qmd/index.yml is missing, unreadable or omits cursor-sessions or antigravity-sessions (as on the work profile),
-those kinds are skipped unless their --*-root flag is passed explicitly (fail closed).
+those kinds are skipped unless their --*-root flag is passed explicitly, and T3 Codex matching/splitting stays off (fail closed).
 """
 import argparse
 import fcntl
@@ -59,7 +59,7 @@ STATE = ".qmd-export-state.json"
 LOCK = ".qmd-export.lock"
 SKIP = ('"role":"toolResult"', '"type":"custom"', '"type":"thinking_level_change"', '"type":"model_change"', '"role":"system"')
 MAXMSG = 4000
-AG_CHUNK_CHARS = 4000
+CHUNK_CHARS = 4000
 
 
 def text_of(c):
@@ -281,7 +281,7 @@ def t3_db_path():
     return os.environ.get("QMD_EXPORT_T3_DB") or os.path.join(os.path.expanduser("~"), ".t3", "userdata", "statev2.sqlite")
 
 
-def open_t3_index(path):
+def open_t3_index(path, state=None):
     """Open T3's state db read-only and build {driver: {nativeId: info}} without holding all message bodies in RAM.
     Each info carries a per-thread msgDigest (streamed once) and loadMessages() to fetch only that thread's user messages
     on demand when rendering a changed session. Returns (index, db_or_None). A missing, unreadable or foreign-schema db
@@ -293,7 +293,10 @@ def open_t3_index(path):
     except sqlite3.Error:
         return {}, None
     try:
-        return _t3_index(db), db
+        db.execute("BEGIN")  # Read the event boundary and digests from the same snapshot.
+        index = _t3_index(db, state)
+        db.rollback()  # Release the reader before walking source files.
+        return index, db
     except sqlite3.Error:
         db.close()
         return {}, None
@@ -309,6 +312,7 @@ def t3_index(path):
 
 T3_DRIVERS = {
     "claude-sessions": "claudeAgent",
+    "codex-sessions": "codex",
     "cursor-sessions": "cursor",
     "antigravity-sessions": "antigravity",
 }
@@ -327,7 +331,48 @@ def _t3_thread_messages(db, tid):
         return []
 
 
-def _t3_index(db):
+def message_digests(db, versions, state):
+    """Reuse digests between daily sweeps only when T3 can identify changed threads."""
+    now = time.time()
+    cache = (state or {}).get("t3_digests", {})
+    last = cache.get("sequence")
+    full = cache.get("full", 0)
+    try:
+        end = db.execute("SELECT max(sequence) FROM orchestration_events").fetchone()[0]
+    except sqlite3.OperationalError:
+        end = None  # Older databases have no event stream.
+    incremental = end is not None and last is not None and last <= end and 0 <= now - full < 86400
+    saved = {}
+    if incremental:
+        changed = {row[0] for row in db.execute(
+            "SELECT DISTINCT stream_id FROM orchestration_events NOT INDEXED WHERE sequence > ?", (last,))}
+        for tid, (updated, digest) in cache["threads"].items():
+            if tid in versions and versions[tid] == updated and tid not in changed:
+                saved[tid] = digest
+
+    query = ("SELECT thread_id, created_at, json_extract(payload_json, '$.text'), json_extract(payload_json, '$.createdBy') "
+             "FROM orchestration_v2_projection_messages WHERE role = 'user' AND streaming = 0 ")
+    order = "ORDER BY thread_id, created_at, message_id"
+    if incremental:
+        rows = (row for tid in versions.keys() - saved.keys()
+                for row in db.execute(query + "AND thread_id = ? " + order, (tid,)))
+    else:
+        rows = db.execute(query + order)
+    hashes = {}
+    for tid, at, text, by in rows:
+        if tid not in versions:
+            continue
+        if tid not in hashes:
+            hashes[tid] = hashlib.sha1()
+        hashes[tid].update(("%s\0%s\0%s\n" % (at or "", "owner" if by == "user" else "agent", text or "")).encode("utf-8", "replace"))
+    digests = {tid: hashes[tid].hexdigest() if tid in hashes else saved.get(tid, "") for tid in versions}
+    if state is not None:
+        state["t3_digests"] = {"sequence": end, "full": full if incremental else now,
+                               "threads": {tid: [updated, digests[tid]] for tid, updated in versions.items()}}
+    return digests
+
+
+def _t3_index(db, state=None):
     titles = dict(db.execute("SELECT thread_id, title FROM orchestration_v2_projection_threads"))
     projects = dict(db.execute("SELECT project_id, title FROM projection_projects"))
     threads = db.execute(
@@ -335,28 +380,17 @@ def _t3_index(db):
         "json_extract(t.payload_json, '$.lineage.parentThreadId') "
         "FROM orchestration_v2_projection_provider_threads p "
         "JOIN orchestration_v2_projection_threads t ON t.thread_id = p.thread_id "
-        "WHERE p.driver IN ('claudeAgent', 'cursor', 'antigravity') "
+        "WHERE p.driver IN ('claudeAgent', 'codex', 'cursor', 'antigravity') "
         "AND json_extract(p.payload_json, '$.nativeThreadRef.nativeId') IS NOT NULL").fetchall()
-    wanted_tids = {tid for _, tid, *_ in threads}
-    # Stream user messages one row at a time into a 20-byte SHA-1 per thread so all message bodies are never held in RAM.
-    digests = {}
-    for tid, at, text, by in db.execute(
-            "SELECT thread_id, created_at, json_extract(payload_json, '$.text'), json_extract(payload_json, '$.createdBy') "
-            "FROM orchestration_v2_projection_messages WHERE role = 'user' AND streaming = 0 ORDER BY thread_id, created_at, message_id"):
-        if tid not in wanted_tids:
-            continue
-        h = digests.get(tid)
-        if h is None:
-            h = digests[tid] = hashlib.sha1()
-        h.update(("%s\0%s\0%s\n" % (at or "", "owner" if by == "user" else "agent", text or "")).encode("utf-8", "replace"))
+    versions = {tid: updated for _, tid, _, _, _, updated, _ in threads}
+    digests = message_digests(db, versions, state)
     index = {}
     for driver, tid, nid, title, pid, updated, parent in threads:
-        h = digests.get(tid)
         info = {
             "threadId": tid,
             "title": title or "",
             "updatedAt": updated,
-            "msgDigest": h.hexdigest() if h is not None else "",
+            "msgDigest": digests[tid],
             "loadMessages": lambda _db=db, _tid=tid: _t3_thread_messages(_db, _tid),
         }
         if projects.get(pid):
@@ -506,22 +540,60 @@ def codex_header(path):
     return None
 
 
+def chunk_entries(sid, cwd, started, first, entries, parts, t3_title, extra, chunk_chars=CHUNK_CHARS):
+    """Split multi-day / long session entries by UTC day and user-turn boundaries once a chunk reaches chunk_chars.
+    Returns [(day, part_suffix, markdown), ...]."""
+    by_day = {}
+    for (day, ts, kind, utext, _), part in zip(entries, parts):
+        by_day.setdefault(day, []).append((ts, kind, utext, part))
+    out = []
+    for day, items in by_day.items():
+        chunks = []
+        cur = []
+        cur_len = 0
+        for item in items:
+            if cur and item[1] == "user" and cur_len >= chunk_chars:
+                chunks.append(cur)
+                cur, cur_len = [], 0
+            cur.append(item)
+            cur_len += len(item[3])
+        if cur:
+            chunks.append(cur)
+        multi = len(chunks) > 1
+        for idx, ch in enumerate(chunks, 1):
+            ch_started = next((t for t, _, _, _ in ch if t), started)
+            first_u = next((u for _, k, u, _ in ch if k == "user" and u), "")
+            snippet = norm(first_u)[:60] if first_u else ""
+            if t3_title:
+                title = ("%s — %s" % (t3_title, snippet)) if (multi and snippet) else t3_title
+            else:
+                title = snippet or first
+            suffix = "-p%02d" % idx if multi else ""
+            rday, body = transcript(sid, cwd or "", ch_started, title, [p for _, _, _, p in ch], extra)
+            out.append((rday, suffix, body))
+    return out
+
+
 def render_codex(path, info=None):
     """Codex: user and assistant messages (response_item); developer messages, reasoning, tool calls and their output, the
-    duplicate event_msg copies and the injected AGENTS.md / <environment_context> user messages stay out."""
+    duplicate event_msg copies and the injected AGENTS.md / <environment_context> user messages stay out.
+    When T3 metadata (info) is present, attaches T3 frontmatter and ownerturn/agentturn marks and splits multi-day or long
+    threads into day/size chunks via chunk_entries; non-T3 Codex sessions stay single-file unchanged."""
     sid = cwd = started = first = None
-    parts = []
+    entries = []   # (day, ts, kind, raw_user_text, part_text)
+    turns = []     # (index in entries, ts, text)
     for s, o in jsonl(path):
         head = s[:200]
         if '"session_meta"' not in head and '"response_item"' not in head and '"compacted"' not in head:
             continue
-        t, ts, p = o.get("type"), o.get("timestamp"), o.get("payload")
+        t, ts, p = o.get("type"), o.get("timestamp") or "", o.get("payload")
         if not isinstance(p, dict):
             continue
         if t == "session_meta" and sid is None:
             sid, cwd, started = p.get("id"), p.get("cwd"), p.get("timestamp") or ts
         elif t == "compacted" and isinstance(p.get("message"), str) and p["message"].strip():
-            parts.append(compaction(ts, p["message"].strip()))
+            day = ts[:10] if len(ts) >= 10 else ((started or "0000-00-00")[:10])
+            entries.append((day, ts, "compaction", "", compaction(ts, p["message"].strip())))
         elif t == "response_item" and p.get("type") == "message" and p.get("role") in ("user", "assistant"):
             role = p["role"]
             blocks = p.get("content") if isinstance(p.get("content"), list) else []
@@ -529,12 +601,22 @@ def render_codex(path, info=None):
             texts = [x.strip() for x in texts if isinstance(x, str) and x.strip() and (role == "assistant" or not injected(x))]
             if texts:
                 x = "\n\n".join(texts)
-                if role == "user" and not first:
-                    first = x[:80]
-                parts.append(message(role, ts, x))
-    if not sid or not parts:
+                day = ts[:10] if len(ts) >= 10 else ((started or "0000-00-00")[:10])
+                if role == "user":
+                    if not first:
+                        first = x[:80]
+                    turns.append((len(entries), ts, x))
+                    entries.append((day, ts, "user", x, message("user", ts, x)))
+                else:
+                    entries.append((day, ts, "assistant", "", message("assistant", ts, x)))
+    if not sid or not entries:
         return None
-    return transcript(str(sid), cwd, started, first, parts)
+    parts = [p for _, _, _, _, p in entries]
+    if not info:
+        return transcript(str(sid), cwd, started, first, parts)
+    t3_title = norm(info["title"]) if info.get("title") else None
+    _, extra = apply_t3(first, parts, turns, info)
+    return chunk_entries(str(sid), cwd, started, first, entries, parts, t3_title, extra)
 
 
 def apply_t3(title, parts, turns, info, mark=True):
@@ -647,7 +729,7 @@ def render_antigravity(path, info=None):
     """Antigravity: USER_INPUT text and PLANNER_RESPONSE text; GENERIC tool output, PLANNER_RESPONSE thinking and
     tool_calls, CHECKPOINT summaries (mostly repeated T3 instructions; full turns stay in transcript_full.jsonl),
     SYSTEM_MESSAGE, ERROR_MESSAGE and harness wrappers stay out. Multi-day sessions emit one file per UTC day, and
-    busy days split at user-turn boundaries once a chunk reaches AG_CHUNK_CHARS so long threads (such as Main)
+    busy days split at user-turn boundaries once a chunk reaches CHUNK_CHARS so long threads (such as Main)
     remain competitive under BM25 document-length normalisation. Returns [(day, part_suffix, markdown), ...]."""
     sid = antigravity_sid(path)
     cwd = started = first = None
@@ -689,35 +771,7 @@ def render_antigravity(path, info=None):
     parts = [p for _, _, _, _, p in entries]
     t3_title = norm(info["title"]) if info and info.get("title") else None
     _, extra = apply_t3(first, parts, turns, info)
-    by_day = {}
-    for (day, ts, kind, utext, _), part in zip(entries, parts):
-        by_day.setdefault(day, []).append((ts, kind, utext, part))
-    out = []
-    for day, items in by_day.items():
-        chunks = []
-        cur = []
-        cur_len = 0
-        for item in items:
-            if cur and item[1] == "user" and cur_len >= AG_CHUNK_CHARS:
-                chunks.append(cur)
-                cur, cur_len = [], 0
-            cur.append(item)
-            cur_len += len(item[3])
-        if cur:
-            chunks.append(cur)
-        multi = len(chunks) > 1
-        for idx, ch in enumerate(chunks, 1):
-            ch_started = next((t for t, _, _, _ in ch if t), started)
-            first_u = next((u for _, k, u, _ in ch if k == "user" and u), "")
-            snippet = norm(first_u)[:60] if first_u else ""
-            if t3_title:
-                title = ("%s — %s" % (t3_title, snippet)) if (multi and snippet) else t3_title
-            else:
-                title = snippet or first
-            suffix = "-p%02d" % idx if multi else ""
-            rday, body = transcript(sid, cwd or "", ch_started, title, [p for _, _, _, p in ch], extra)
-            out.append((rday, suffix, body))
-    return out
+    return chunk_entries(sid, cwd, started, first, entries, parts, t3_title, extra)
 
 
 def antigravity_logs(brain_dir, entries=None):
@@ -1034,7 +1088,7 @@ def main(argv=None):
                 state = json.load(f)
         except (OSError, ValueError):
             state = {}
-    t3, t3_db = open_t3_index(t3_db_path())   # read-only; message bodies are streamed to digests and loaded per rendered thread
+    t3, t3_db = open_t3_index(t3_db_path(), state)   # read-only; message bodies are streamed to digests and loaded per rendered thread
     res = {}
     roots = {
         "sessions": a.sessions_root,
@@ -1047,8 +1101,13 @@ def main(argv=None):
         roots["antigravity-sessions"] = ag_roots
     roots["recaps"] = a.recaps_root
     try:
+        # Fail closed on work/unconfigured profiles: T3 Codex metadata + chunking runs only when index.yml declares
+        # personal collections, independent of --cursor-root / --antigravity-root flags.
+        codex_t3 = configured is not None and ("cursor-sessions" in configured or "antigravity-sessions" in configured)
         for kind, root in roots.items():
             driver = T3_DRIVERS.get(kind)
+            if kind == "codex-sessions" and not codex_t3:
+                driver = None
             res[kind] = export_kind(kind, root, os.path.join(out, kind), cutoff, state, a.dry_run, log,
                                     t3.get(driver) if driver else None)
     finally:

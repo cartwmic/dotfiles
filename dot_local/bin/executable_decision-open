@@ -10,55 +10,80 @@ stdin is one JSON object with a non-empty string key; the rest is passed on unch
 
 A card must have a `recommendation` (one plain sentence; the generic "Check the numbered lines..." text does not count), and the first
 sentence of `decision` must be at most 120 characters: the owner's check-in shows these two. Otherwise no card opens (exit 64,
-refused-question) and t3, open-items and plan-record are not called.
+refused-question) and t3, open-items and the fresh reader are not called.
 Before it starts a card, it asks `open-items --match` whether the card is about an open owner gate (same item, or same link).
 If so it starts nothing: it logs the gate's line as the recommendation (gate-recommended, source decision-refused) and exits 3.
 `--separate` skips that check, for a question that is really a different one; the card is then never folded onto the gate.
 If the check itself fails, the card opens anyway and a dup-check-error row says so (not a -failed name: the watchdog counts those as failures).
 
-A card that asks for approval of a plan or design must say what it is about, in `planRecord`: the
-path of a plan record, which `plan-record check` must pass, or `not a plan: <why>`. A checked plan record is published to shartifacts
-(`shartifact-publish --draft`) and attached to the card as a `Plan record` link, leaving only the short advice in `recommendation`.
-A `not a plan` reason stays as one short note at the end of the recommendation. The `planRecord` field itself is not passed on. Without it,
-or with a record that fails, no card opens (exit 64); if publishing fails, no card opens (exit 1, cli-error).
-It decides by words (needs_plan_record). `change intent --ask` asks for the same record when a request builds on a reviewed design. A plan sent
-in chat is seen by no script: there only the written rule holds.
+When `item` is a Plane item key (`PROJ-N`) and `links` contains one or more shartifacts page URLs, a fresh reader (`words_check.py`)
+compares each page against the owner's T3 messages linked on that board item before opening the card. What the reader finds goes to
+the author first (exit 64, `refused-missing-words`) so they can repair the page. If the author re-runs with `--send-with-missing`
+after seeing that refusal and something is still missing, the card opens with one short `missing` line; when nothing is missing,
+nothing is added. If the fresh reader fails or takes over 60 seconds, the card still opens and the log records `reader_error`; on
+missing message pointers or an unreadable item/page/store, no card opens (exit 1, `cli-error`).
 
 Opening a card never withdraws other open cards that share the same `item`: two different questions on one board item both stay open. Use
 `decision-close ITEM --reason '...'` or `t3 workflow withdraw` when an older card is obsolete.
 
 Exit codes: 0 ok (the card is open) or off (the decision inbox is off, so decision sent the question to Main),
-1 cli-error (fail closed: t3 or shartifact-publish failed, or the run is paused or in a status this does not know), 2 already-ended (the key was used
+1 cli-error (fail closed: t3 failed, board item pointers/page could not be read, or the run is paused or in a status this does not know), 2 already-ended (the key was used
 before: bump n and open a new card), 3 refused-duplicate (the gate already has its line in Main: use gate-park --recommend, or --separate),
-64 usage-error, refused-question (no recommendation, or the first sentence of decision is over 120 characters), or refused-plan-record (planRecord is missing or its record fails).
+64 usage-error, refused-question (no recommendation, or the first sentence of decision is over 120 characters), or refused-missing-words (fresh reader found missing owner content; repair or pass --send-with-missing).
 t3 is DECISION_T3_BIN, else T3CODE_CLI_PATH, else `t3` on PATH. Each call appends one JSON line to DECISION_CLI_LOG (default: the
-agent-ops decision-cli.jsonl under XDG_STATE_HOME). The line never holds the input JSON, except a
-`not a plan` reason, in plan_record. open-items is OPEN_ITEMS_BIN, else the sibling open-items, else open-items on PATH; plan-record
-(PLAN_RECORD_BIN) and shartifact-publish (SHARTIFACT_PUBLISH_BIN) are found the same way.
+agent-ops decision-cli.jsonl under XDG_STATE_HOME). The line never holds the input JSON or owner text. open-items is OPEN_ITEMS_BIN,
+else the sibling open-items, else open-items on PATH.
 """
 import argparse
 import datetime
-import hashlib
 import json
 import os
 import re
 import subprocess
 import sys
 import time
+import urllib.parse
 import uuid
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "share/agent-harness/workflow_clients"))
+WORKFLOW_CLIENTS = Path(__file__).resolve().parent.parent / "share/agent-harness/workflow_clients"
+sys.path.insert(0, str(WORKFLOW_CLIENTS))
 from plain_sentence import LONGEST, first_sentence   # the one first-sentence rule, shared with fleet-view and tests/fleet-view/test_plain_sentence.py
+import words_check   # noqa: E402
 
 GENERIC_RECOMMENDATION = "Check the numbered lines and exclusions"   # the default change intent.ts wrote before it asked for a recommendation
-CHECK_SECONDS = 300   # plan-record reads each thread for at most 60 s; past this the card is refused and the sender can try again
-PUBLISH_SECONDS = 60  # shartifact-publish timeout (default 30 s) plus process overhead
+CHECK_SECONDS = 180   # fresh reader timeout plus Plane/T3/shartifacts read overhead
 EXIT_OK, EXIT_ERROR, EXIT_ALREADY_ENDED, EXIT_DUPLICATE, EXIT_USAGE = 0, 1, 2, 3, 64
 PROG = "decision-open"
 ENDED_STATUSES = ("completed", "stopped", "skipped", "cancelled")
 OPEN_STATUSES = ("waiting", "running")
 THREAD_ID_SHAPE = re.compile(r"[A-Za-z0-9._:-]{1,200}")  # the same shape as THREAD_ID_SHAPE in decision.ts
+PLANE_KEY_ONLY = re.compile(r"^([A-Za-z][A-Za-z0-9]*-[1-9]\d*)(?:-[A-Za-z][A-Za-z0-9._-]*)?$")
+PLANE_PREFIX = re.compile(r"^plane:\s*", re.I)
+
+
+def normalize_plane_item(value):
+    """Return canonical PROJ-N when `value` is a Plane item key (`PROJ-N`, suffixed `PROJ-N-slug`), `Plane: PROJ-N`, or a board URL (with optional query/fragment); else None."""
+    if not isinstance(value, str):
+        return None
+    text = PLANE_PREFIX.sub("", value.strip()).strip()
+    if not text:
+        return None
+    if text.lower().startswith(("http://", "https://")):
+        try:
+            parsed = urllib.parse.urlparse(text)
+            _ = parsed.port
+        except ValueError:
+            return None
+        segments = [seg for seg in (parsed.path or "").split("/") if seg]
+        if not segments:
+            return None
+        match = re.fullmatch(r"([A-Za-z][A-Za-z0-9]*-[1-9]\d*)", segments[-1])
+        return match.group(1).upper() if match else None
+    if ":" in text:
+        return None
+    match = PLANE_KEY_ONLY.fullmatch(text)
+    return match.group(1).upper() if match else None
 
 
 def state_dir():
@@ -192,29 +217,23 @@ def parse_object(text):
         return None
 
 
-PLAN_RECORD_HELP = """To open it, put one of these in the card's JSON:
-  a plan:      "planRecord": "<path of the record>"   (start one with `plan-record draft --help`; `plan-record check FILE` must pass)
-  not a plan:  "planRecord": "not a plan: <why>"      (for example "not a plan: a purchase"; the reason is shown on the card)"""
-PLAN = re.compile(r"(?<![\w-])(plan|design|proposal|blueprint|roadmap)s?\b(?![- ]principle)", re.I)
-APPROVE = re.compile(r"\b(approv(e|al|ing)|sign(ing)?[- ]?off|accept|adopt|agree|endorse|proceed|confirm|go(ing)? (ahead|with))\b", re.I)
-GO = re.compile(APPROVE.pattern + r"|\b(yes|start|begin|build|implement(ing)?|carry(ing)? out|run with|move (ahead|forward)|green[- ]?light)\b", re.I)   # the ways a card asks for a yes
-
-
-def needs_plan_record(payload):
-    """Whether the card must say if it asks for approval of a plan. Its question names a plan or design, and the question or a choice has a
-    word that asks for a yes; or one sentence of the recommendation, or one choice, names a plan and approves; or a choice approves and a link is labelled as a plan.
-    It reads words and judges no meaning, so a card that has both for another reason says `not a plan: <why>`. A plan that the
-    card never calls one, or a card with none of the words, is missed; the coordinator's rule covers that."""
-    choices = payload.get("choices") if isinstance(payload.get("choices"), list) else []
-    choices = [" ".join(str(c.get(k) or "") for k in ("value", "id", "label", "description")) if isinstance(c, dict) else str(c) for c in choices]
-    choices = [choice.replace("_", " ").replace("-", " ") for choice in choices]
+def shartifact_urls(payload):
+    """Unique displayable shartifacts page URLs listed in `payload["links"]` (non-blank label), in order."""
     links = payload.get("links") if isinstance(payload.get("links"), list) else []
-    sentences = re.split(r"(?<=[.?!])\s+|\n", str(payload.get("recommendation") or ""))
-    approves = any(APPROVE.search(choice) for choice in choices)
-    question = str(payload.get("decision") or "")
-    return bool(PLAN.search(question) and any(GO.search(text) for text in [question] + choices)
-                or any(PLAN.search(text) and APPROVE.search(text) for text in sentences + choices)
-                or approves and any(PLAN.search(str(link.get("label"))) for link in links if isinstance(link, dict)))
+    api_url = os.environ.get("SHARTIFACT_API_URL")
+    urls, seen = [], set()
+    for link in links:
+        if not isinstance(link, dict):
+            continue
+        label, url = link.get("label"), link.get("url")
+        if not isinstance(label, str) or not label.strip():
+            continue
+        if isinstance(url, str) and url.strip() and words_check.extract_shartifact_id(url, api_url=api_url):
+            clean = url.strip()
+            if clean not in seen:
+                seen.add(clean)
+                urls.append(clean)
+    return urls
 
 
 def question_problem(payload):
@@ -231,59 +250,32 @@ def question_problem(payload):
     return None
 
 
-def plan_record(call, given):
-    """(kind, text, refusal): ("note", short reason, None) for `not a plan`, ("record", full checked output, None) for a passing record, else (None, None, why)."""
-    given = given.strip() if isinstance(given, str) else ""
-    label, _, reason = given.partition(":")
-    if label.strip().lower() == "not a plan" and one_line(reason):
-        call.rec["plan_record"] = "not a plan: " + one_line(reason)
-        return "note", "Not a plan, so it has no plan record: " + one_line(reason), None
-    if not given or label.strip().lower() == "not a plan":
-        call.rec["plan_record"] = "missing"
-        return None, None, "this card asks for approval of a plan or design and does not say what it is about.\n" + PLAN_RECORD_HELP
-    path = os.path.abspath(os.path.expanduser(given))   # absolute, so a value like `--help` is a file name and never an option
-    call.rec["plan_record"] = path
-    code, out, err = run_bin([sibling_bin("plan-record", "PLAN_RECORD_BIN"), "check", path, "--caller", "%s:%s" % (PROG, call.rec["id"])], "", CHECK_SECONDS)
-    if code == 0 and out.startswith("Plan record: "):
-        return "record", out.strip(), None
-    if code is None or "plan-record: refused:" not in err:   # a refusal has its own row in plan-record.jsonl; a checker that is missing or broke has none
-        call.rec["error"] = "plan-record gave no result: %s" % one_line(err) if code is None else (
-            "plan-record broke (exit %s): %s" % (code, one_line(err.strip().rpartition("\n")[2].partition(":")[0]) or "it said nothing"))
-    return None, None, "the plan record %s does not pass, so the card is not opened.\n%s\n%s" % (
-        given, err.strip() or "plan-record gave no reason (exit %s)" % code, PLAN_RECORD_HELP)
-
-
-def open_card_for_key(key):
-    """The open decision card with this exact key, or None (also when `t3 workflow questions` cannot be read)."""
-    code, out, _ = run_t3(["workflow", "questions", "--kind", "decision", "--json"])
-    if code != 0:
-        return None
-    cards = parse_object(out)
-    if not isinstance(cards, list):
-        return None
-    for card in cards:
-        if not isinstance(card, dict):
-            continue
-        data = card.get("request", {}).get("data") if isinstance(card.get("request"), dict) else None
-        if isinstance(data, dict) and data.get("key") == key:
-            return card
-    return None
-
-
-def publish_plan_record(call, key, text):
-    """Publish a checked plan record to shartifacts as a draft markdown page: (url, None) on success, else (None, error message)."""
-    body = text.replace("\n- ", "\n\n- ", 1) + "\n"
-    code, out, err = run_bin(
-        [sibling_bin("shartifact-publish", "SHARTIFACT_PUBLISH_BIN"), "--title", "Plan record: %s" % key, "--kind", "markdown", "--draft", "-"],
-        body, PUBLISH_SECONDS,
-    )
-    lines = [line.strip() for line in out.splitlines() if line.strip()]
-    if code == 0 and len(lines) >= 2 and lines[1].startswith(("http://", "https://")):
-        call.rec["plan_record_url"] = lines[1]
-        return lines[1], None
-    detail = one_line(err) if code is None else (one_line(err or out) or "shartifact-publish exited %s" % code)
-    call.rec["error"] = "shartifact-publish failed: %s" % detail
-    return None, "could not publish the plan record to shartifacts (%s), so the card is not opened." % detail
+def check_words(call, item, urls, send_with_missing):
+    """Run `words_check.py` once across all shartifacts links on a Plane item card.
+    Returns (missing_line, exit_code, outcome, err_text). `exit_code` is None when the card may open."""
+    script = os.environ.get("WORDS_CHECK_SCRIPT") or str(WORKFLOW_CLIENTS / "words_check.py")
+    argv = [sys.executable, "-IB", script, "--item", item, "--caller", "%s:%s" % (PROG, call.rec["id"])]
+    for url in urls:
+        argv += ["--shartifact-url", url]
+    if send_with_missing:
+        argv.append("--send-with-missing")
+    code, out, err = run_bin(argv, "", CHECK_SECONDS)
+    if code == 0:
+        parsed = parse_object(out)
+        if not isinstance(parsed, dict) or not isinstance(parsed.get("missing"), str):
+            call.rec["error"] = "words-check-bad-json"
+            return None, EXIT_ERROR, "cli-error", "fresh reader returned unreadable output, so no card is opened."
+        missing = parsed["missing"].strip()
+        status = parsed.get("status") if isinstance(parsed.get("status"), str) and parsed.get("status") else ("sent_with_missing" if missing else "clean")
+        call.rec["words_check"] = status
+        if status == "reader_error" and err.strip():
+            print("%s: %s" % (PROG, words_check.mask_sign_in(err.strip())), file=sys.stderr)
+        return (words_check.format_missing_line(missing) if missing else ""), None, None, None
+    if code == 1:
+        call.rec["words_check"] = "refused-unseen" if "without --send-with-missing" in err else "refused"
+        return None, EXIT_USAGE, "refused-missing-words", words_check.mask_sign_in(err.strip()) or "fresh reader found missing owner content."
+    call.rec["error"] = "words-check-timeout" if code is None else "words-check-failed"
+    return None, EXIT_ERROR, "cli-error", words_check.mask_sign_in(err.strip()) or "fresh reader check failed, so no card is opened."
 
 
 def run_of(obj):
@@ -340,11 +332,13 @@ def has_text(value):
 
 # ---- the command ----
 
-def do_open(call, separate=False):
+def do_open(call, separate=False, send_with_missing=False):
     payload, key = read_input()
     if payload is None:
         return usage(call, "stdin must be one JSON object with a non-empty string key (use a quoted heredoc)")
     call.rec.update(action="open", key=key)
+    if "planRecord" in payload:
+        return usage(call, "planRecord is retired: attach T3 message pointers to the board item (plane-item add/comment Said: t3:<thread>/<msg>) and pass item + shartifacts link")
     problem = fix_choices(payload)
     reply = payload.get("replyThreadId")
     if problem is None and reply not in (None, "") and not (isinstance(reply, str) and THREAD_ID_SHAPE.fullmatch(reply.strip())):
@@ -356,13 +350,6 @@ def do_open(call, separate=False):
         print("%s: refused: %s. Run `decision-open --help` for the input format." % (PROG, question), file=sys.stderr)
         return call.finish(EXIT_USAGE, "refused-question")
     item = payload.get("item") if isinstance(payload.get("item"), str) else None
-
-    given, record_kind, record_text = payload.pop("planRecord", None), None, None
-    if given is not None or needs_plan_record(payload):
-        record_kind, record_text, refusal = plan_record(call, given)
-        if refusal is not None:
-            print("%s: %s" % (PROG, refusal), file=sys.stderr)
-            return call.finish(EXIT_USAGE, "refused-plan-record")
 
     if not separate:
         gate, rule, detail = match_gate(payload)
@@ -379,30 +366,17 @@ def do_open(call, separate=False):
             print("Not opened: this gate already has its line in Main: %s. Add a recommendation with gate-park GATE --recommend TEXT --by YOU, or for a different question pass --separate." % gate,
                   file=sys.stderr)
             return call.finish(EXIT_DUPLICATE, "refused-duplicate")
-    if record_kind == "note":   # only now: a refused duplicate logs the recommendation as written
-        recommendation = payload["recommendation"].strip()
-        payload["recommendation"] = "%s%s (%s)" % (recommendation, "" if recommendation[-1] in ".!?" else ".", record_text)
-    elif record_kind == "record":
-        record_hash = hashlib.sha256(record_text.encode("utf-8")).hexdigest()
-        existing = open_card_for_key(key)
-        if existing is not None:
-            data = existing.get("request", {}).get("data") if isinstance(existing.get("request"), dict) else {}
-            same = (data.get("planRecordHash") == record_hash
-                    or str(data.get("recommendation") or "").endswith(" (%s)" % record_text))
-            if not same:
-                run_id = existing.get("runId") or "unknown"
-                print("%s: an open card for key %s already shows an older plan record (run %s): bump n (and withdraw the old card with `t3 workflow withdraw --run %s --wait decision --reason 'corrected plan record'`) before asking again."
-                      % (PROG, key, run_id, run_id), file=sys.stderr)
-                return call.finish(EXIT_USAGE, "refused-plan-record")
+    plane_item = normalize_plane_item(item)
+    urls = shartifact_urls(payload)
+    if plane_item and urls:
+        missing, fail_code, fail_outcome, fail_msg = check_words(call, plane_item, urls, send_with_missing)
+        if fail_code is not None:
+            print("%s: %s" % (PROG, fail_msg), file=sys.stderr)
+            return call.finish(fail_code, fail_outcome)
+        if missing:
+            payload["missing"] = missing
         else:
-            url, pub_err = publish_plan_record(call, key, record_text)
-            if pub_err is not None:
-                print("%s: %s" % (PROG, pub_err), file=sys.stderr)
-                return call.finish(EXIT_ERROR, "cli-error")
-            links = list(payload["links"]) if isinstance(payload.get("links"), list) else []
-            links.append({"label": "Plan record", "url": url})
-            payload["links"] = links
-        payload["planRecordHash"] = record_hash
+            payload.pop("missing", None)
     code, out, err = run_t3(["workflow", "start", "decision", "--key", key, "--json", "--input",
                              json.dumps(payload, separators=(",", ":"))])
     call.rec["t3_exit"] = code
@@ -444,8 +418,7 @@ Notes:
     shows these two, so without them no card opens.
   - The card posts the decision and the recommendation in the Coordinator's thread as you write them, and Main reads them out on a phone: one or two plain sentences each.
   - Links need a non-blank label and an http or https url.
-  - A card that asks for approval of a plan or design needs "planRecord": the path of a plan record
-    (`plan-record --help`), or "not a plan: <why>". A checked record is published to shartifacts and attached as a Plan record link; a "not a plan" reason stays as a short note on the recommendation.
+  - When "item" names a Plane board item (`PROJ-N`, `Plane: PROJ-N`, suffixed `PROJ-N-slug`, or board URL) and "links" includes one or more shartifacts pages, a fresh reader compares the linked page(s) together against the board item's T3 owner messages. What is missing is reported to the author first; pass --send-with-missing on a re-run if something stays out and should show as one short Missing line on the card. If the reader fails or takes over 60 seconds, the card opens and the log records it.
   - For a paused run/gate from a watchdog notice, copy its Item: line into "item".
 
 Exit codes:
@@ -453,7 +426,7 @@ Exit codes:
   1  cli-error (fail closed; stop and tell Main)
   2  already-ended (key used before; bump n and open a new card)
   3  refused-duplicate (open owner gate; use gate-park --recommend, or --separate)
-  64 usage-error; or the card has no recommendation, its first sentence is over 120 characters, or planRecord is missing or its record fails (no card; the message says what to add)
+  64 usage-error; or the card has no recommendation, its first sentence is over 120 characters, or the fresh reader found missing owner content (repair or pass --send-with-missing)
 """
 
 
@@ -463,11 +436,13 @@ def main(argv=None):
                     epilog=HELP_EPILOG, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--separate", action="store_true",
                         help="open the card even when its item or link is an open owner gate (a different question)")
+    parser.add_argument("--send-with-missing", action="store_true",
+                        help="after seeing a fresh-reader refusal on this exact text, open the card with one short Missing line if still missing")
     try:
         args = parser.parse_args(argv)
     except Usage as error:
         return usage(call, str(error))
-    return do_open(call, separate=args.separate)
+    return do_open(call, separate=args.separate, send_with_missing=args.send_with_missing)
 
 
 if __name__ == "__main__":

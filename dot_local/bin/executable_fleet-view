@@ -7,6 +7,7 @@ usage: fleet-view                      screen one: at most 30 lines of 40 charac
        fleet-view --item N             for Main: item N in full, its exact choices and the command that sends the answer
        fleet-view --catch-up           for Main: what it writes the answer to "catch me up" from; never posted as it is
        fleet-view --gate-measures      the live counts about gates and cards (docs/gate-mover-run-b.md)
+       fleet-view --allowances         the last hourly allowance reading: headroom, burn rate and reset time
 
 The rules of the text
   - No sentence is made up or cut. A sentence is shown when somebody wrote it and it passes plain_sentence.is_plain; else the thing is counted
@@ -345,6 +346,7 @@ def need_of(row):
     """One thing that waits for the owner: its kind, first sentence and first sentence of the recommendation ("" for none), and all that
     --more and --item show of it."""
     question, recommendation = str(row.get("question") or "").strip(), str(row.get("recommendation") or "").strip()
+    missing = flat(row.get("missing")) if isinstance(row.get("missing"), str) and row.get("missing").strip() else ""
     also = [flat(a["text"]) for a in row.get("also_recommended") or [] if isinstance(a, dict) and a.get("text")]
     if recommendation.startswith(GENERIC_RECOMMENDATION):
         also = [text for text in [recommendation[len(first_sentence(recommendation)) :].strip()] if text] + also  # the plan record that followed it
@@ -355,14 +357,22 @@ def need_of(row):
             kind, request = "request", request_of(question)
             text = first_sentence((request["lines"] or [""])[0]) if request else ""
         else:
-            question = CARD_KEY.sub("", question).removesuffix(" Recommendation: " + str(row.get("recommendation") or "").strip())
+            question = CARD_KEY.sub("", question)
+            if missing:
+                question = question.removesuffix(" Missing: " + missing)
+            question = question.removesuffix(" Recommendation: " + str(row.get("recommendation") or "").strip())
             text = first_sentence(question)
     else:
         text = first_sentence((question.splitlines() or [""])[0])
-        cards = [CARD_KEY.sub("", str(card.get("question") or "")) for card in row.get("folded_cards") or [] if isinstance(card, dict)]
+        folded = [card for card in row.get("folded_cards") or [] if isinstance(card, dict)]
+        cards = [CARD_KEY.sub("", str(card.get("question") or "")) for card in folded]
         text = next((s for s in [text] + [first_sentence(card) for card in cards] if is_plain(s)), text)
+        if not missing:
+            folded_missing = list(dict.fromkeys(flat(card.get("missing")) for card in folded if isinstance(card.get("missing"), str) and card.get("missing").strip()))
+            if folded_missing:
+                missing = "; ".join(folded_missing)
     return {
-        "kind": kind, "text": text, "rec": first_sentence(recommendation), "recommendation": recommendation, "question": question, "request": request,
+        "kind": kind, "text": text, "rec": first_sentence(recommendation), "recommendation": recommendation, "missing": missing, "question": question, "request": request,
         "also": also,
         "links": ["%s%s" % (flat(l["label"]) + ": " if l.get("label") else "", l["url"])
                   for l in row.get("links") or [] if isinstance(l, dict) and isinstance(l.get("url"), str) and l["url"]],
@@ -377,7 +387,7 @@ def undelivered_row(decision):
     the question names none."""
     asked = decision["asked"]
     return {"kind": "card", "runId": decision["runId"], "question": "%s: %s" % (decision["key"] or "question", asked.get("decision") or decision["title"]),
-            "recommendation": asked.get("recommendation"), "choices": asked.get("choices"), "links": asked.get("links"),
+            "recommendation": asked.get("recommendation"), "missing": asked.get("missing"), "choices": asked.get("choices"), "links": asked.get("links"),
             "askedAt": decision["endedAt"], "reply_to": asked.get("replyThreadId") or ""}
 
 
@@ -642,6 +652,8 @@ def render(view, pick):
     out = ["**Needs you: %s**" % number_text(view, "needs", len(needs))]
     for need in needs[: pick["needs"]]:
         out += ["%d. %s" % (need["n"], need["text"]), "→ %s" % need["rec"]]
+        if need.get("missing"):
+            out.append("Missing: %s" % need["missing"])
     out += rest_lines(needs[pick["needs"] :])
     for key, heading, *_ in PARTS:
         out += ["", "**%s: %s**" % (heading, number_text(view, key, part_size(view, key)))]
@@ -694,6 +706,8 @@ def screen_two(shot, now):
             out.append("%d. %s" % (need["n"], need["text"] or "%s%s. No plain description yet." % (need["kind"].capitalize(), age)))
             if need["rec"]:
                 out.append("→ %s" % (need["rec"] if is_plain(need["rec"]) else "Its recommendation is not one short plain sentence: say “%d”." % need["n"]))
+            if need.get("missing"):
+                out.append("Missing: %s" % need["missing"])
         out.append("")
     listed = [g for g in shot["groups"] if g["count"]]
     if listed:
@@ -715,6 +729,8 @@ def need_lines(need, now):
     else:
         out += [line.rstrip() for line in need["question"].splitlines()] or ["It has no text."]
     out += ["", "→ " + (flat(need["recommendation"]) or "No recommendation yet.")]
+    if need.get("missing"):
+        out.append("Missing: %s" % need["missing"])
     out += [line.rstrip() for text in need["also"] for line in ("Also: " + text).splitlines()] + need["links"]
     answers = ["- %s%s%s" % (c.get("value"), ": " + flat(c["description"]) if c.get("description") else "", " (needs a reason)" if c.get("requireReason") else "")
                for c in need["choices"]]
@@ -1258,6 +1274,89 @@ def item(now, row, n):
     return 0
 
 
+def read_last_allowances(path):
+    """(row, error): the newest non-test `action == "allowances"` row from workflows.jsonl, streamed line by line."""
+    last = None
+    try:
+        with open(path, encoding="utf-8") as handle:
+            for line in handle:
+                if '"allowances"' not in line:
+                    continue
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(entry, dict) and entry.get("action") == "allowances" and not entry.get("test"):
+                    last = entry
+    except FileNotFoundError:
+        return None, None
+    except OSError as error:
+        return None, "workflows.jsonl: %s" % one_line(str(error), 200)
+    return last, None
+
+
+LEAD_ALLOWANCE_ORDER = ("Claude weekly allowance", "Antigravity weekly allowance", "Codex weekly allowance")
+
+
+def allowances_lines(entry, now):
+    """Plain lines for the latest hourly allowance reading, with Claude, Antigravity (Google), and Codex weekly first."""
+    stamp = entry.get("utc") or ""
+    parsed = fs.parse_time(stamp)
+    scan_age_mins = max(0.0, (now - parsed).total_seconds() / 60) if parsed is not None else 0.0
+    age = ""
+    if parsed is not None:
+        mins = int(round(scan_age_mins))
+        age = ", %dm ago" % mins if mins < 120 else ", %.1fh ago" % (mins / 60)
+    when = stamp[:16].replace("T", " ") + "Z" if len(stamp) >= 16 else (stamp or "unknown time")
+    if entry.get("outcome") == "off":
+        return ["Allowances (%s%s): switched off (%s)." % (when, age, entry.get("detail") or "STEWARD_WATCHDOG_ALLOWANCES=0")]
+    items = entry.get("allowances") if isinstance(entry.get("allowances"), list) else []
+    if not items:
+        return ["Allowances (%s%s): no readings (%s)." % (when, age, entry.get("outcome") or "unknown")]
+    rank = {name: i for i, name in enumerate(LEAD_ALLOWANCE_ORDER)}
+    ordered = sorted(items, key=lambda a: (rank.get(a.get("name"), len(rank)), str(a.get("name") or "")))
+    lines = ["Allowances (last scan %s%s; headroom = %% left / hours to reset - pts/h used):" % (when, age)]
+    for item in ordered:
+        name = str(item.get("name") or "unknown")
+        state = str(item.get("state") or "not known")
+        if state == "not known":
+            why = item.get("why") or "no reading"
+            lines.append("  %s: not known (%s)" % (name, why))
+            continue
+        is_num = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)
+        headroom = item.get("headroomPerHour")
+        head_text = "%+.2f pts/h" % headroom if is_num(headroom) else "not known yet"
+        parts = []
+        if is_num(item.get("left")):
+            parts.append("%g%% left" % item["left"])
+        if is_num(item.get("perHour")):
+            parts.append("uses %.2f/h" % item["perHour"])
+        if is_num(item.get("mayUsePerHour")):
+            parts.append("may use %.2f/h" % item["mayUsePerHour"])
+        resets = item.get("resetsAt")
+        if isinstance(resets, str) and len(resets) >= 16:
+            parts.append("resets %sZ" % resets[:16].replace("T", " "))
+        if is_num(item.get("ageMinutes")) and item["ageMinutes"] > 0:
+            parts.append("reading %dm old" % round(item["ageMinutes"] + scan_age_mins))
+        if state != "ok":
+            parts.append(state)
+        detail = " (%s)" % ", ".join(parts) if parts else ""
+        lines.append("  %s: headroom %s%s" % (name, head_text, detail))
+    return lines
+
+
+def allowances_view(now, row):
+    entry, error = read_last_allowances(state_dir() / "workflows.jsonl")
+    if error:
+        raise Failure(error)
+    if entry is None:
+        raise Failure("no allowance reading in workflows.jsonl yet")
+    print_lines(allowances_lines(entry, now))
+    items = entry.get("allowances") if isinstance(entry.get("allowances"), list) else []
+    row.update(outcome="ok", count=len(items), reading_utc=entry.get("utc"), errors={})
+    return 0
+
+
 def gate_measures(now, row):
     errors = {}
     db = read_t3(now, errors)
@@ -1301,8 +1400,9 @@ def main(argv=None):
     mode.add_argument("--item", type=int, metavar="N", help="item N of the shown check-in in full, with the command that answers it")
     mode.add_argument("--catch-up", action="store_true", help="what Main writes the answer to \"catch me up\" from: everything open, and all since the owner's last message")
     mode.add_argument("--gate-measures", action="store_true", help="the live counts about gates and cards")
+    mode.add_argument("--allowances", action="store_true", help="the last hourly allowance reading: headroom, burn rate and reset time")
     args = parser.parse_args(argv)
-    row["action"] = "gate-measures" if args.gate_measures else "item" if args.item is not None else "more" if args.more is not None else "catch-up" if args.catch_up else "check-in"
+    row["action"] = "allowances" if args.allowances else "gate-measures" if args.gate_measures else "item" if args.item is not None else "more" if args.more is not None else "catch-up" if args.catch_up else "check-in"
     try:
         if fs is None:
             raise Failure("could not load fleet_sources: %s" % SOURCE_ERROR)
@@ -1311,6 +1411,8 @@ def main(argv=None):
         now = fs.parse_time(fixed) if fixed else datetime.now(timezone.utc)
         if now is None:
             raise Failure("invalid FLEET_VIEW_NOW")
+        if args.allowances:
+            return finish(allowances_view(now, row))
         if args.gate_measures:
             return finish(gate_measures(now, row))
         if args.item is not None:

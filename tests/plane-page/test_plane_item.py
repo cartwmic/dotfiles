@@ -56,6 +56,12 @@ class FakePlane(BaseHTTPRequestHandler):
         state["requests"].append((method, parsed.path))
         if self.headers.get("X-API-Key") != KEY:
             return self.reply(403, {"detail": "Given API token is not valid"})
+        if parsed.path.startswith("/api/v1/workspaces/personal/work-items/WORK-") and not state.get("legacy"):
+            seq = int(parsed.path.rstrip("/").split("-")[-1])
+            for item in state["items"]:
+                if item["sequence_id"] == seq:
+                    return self.reply(200, dict(item, project=PROJECT))
+            return self.reply(403, {})
         if parsed.path == BASE:
             return self.reply(200, {"results": [{"id": PROJECT, "identifier": "WORK", "name": "Work stream"}, {"id": "other", "identifier": "OTH", "name": "Other"}]})
         if parsed.path == BASE + PROJECT + "/states/":
@@ -82,13 +88,22 @@ class FakePlane(BaseHTTPRequestHandler):
             start, size = int((query.get("cursor") or ["0"])[0]), state["page_size"]
             newest_first = list(reversed(mine))  # Plane gives no order: the script sorts
             return self.reply(200, {"results": newest_first[start:start + size], "next_cursor": str(start + size), "next_page_results": start + size < len(newest_first)})
+        if method == "DELETE" and "/comments/" in parsed.path:
+            item_id, gone = parsed.path[len(BASE + PROJECT + "/issues/"):].strip("/").split("/comments/")
+            state["comments"][item_id] = [c for c in state["comments"][item_id] if c["id"] != gone]
+            self.send_response(204)
+            return self.end_headers()
         if parsed.path.startswith(BASE + PROJECT + "/issues/") and method == "PATCH":
             item_id = parsed.path[len(BASE + PROJECT + "/issues/"):].strip("/")
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
+            if state.pop("busy", None):
+                return self.reply(429, {"error": "too many requests"})
             state["patches"].append((item_id, body))
             for item in state["items"]:
                 if item["id"] == item_id:
                     item.update(body)
+                    if state.pop("answer lost", None):
+                        return self.reply(502, {"error": "bad gateway"})
                     return self.reply(200, item)
         return self.reply(404, {"error": "no such route"})
 
@@ -100,6 +115,9 @@ class FakePlane(BaseHTTPRequestHandler):
 
     def do_POST(self):
         self.handle_any("POST")
+
+    def do_DELETE(self):
+        self.handle_any("DELETE")
 
 
 class PlaneItemTests(unittest.TestCase):
@@ -125,6 +143,12 @@ class PlaneItemTests(unittest.TestCase):
 
     def rows(self):
         return [json.loads(line) for line in self.log.read_text().splitlines()]
+
+    def test_one_direct_read_and_legacy_fallback(self):
+        self.assertEqual(self.run_script("exists", "work-5").returncode, 0)
+        self.assertEqual(self.state["requests"], [("GET", "/api/v1/workspaces/personal/work-items/WORK-5/")])
+        self.state["legacy"] = True
+        self.assertEqual(self.run_script("exists", "WORK-5").returncode, 0)
 
     def test_transition_moves_the_item_found_on_a_later_page(self):
         r = self.run_script("transition", "WORK-5", "--state", "In Progress")
@@ -299,7 +323,7 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual(r.returncode, 1, "without --group an unknown name still fails")
 
     def add(self, *more, project="WORK"):
-        return self.run_script("add", project, "--title", "Refunds by text", "--words", "let me text <you> for a refund", "--said", "in the chat, 24 December",
+        return self.run_script("add", project, "--title", "Refunds by text", "--words", "let me text <you> for a refund", "--said", "t3:thread-1/msg-1",
                                "--finished-when", "a text gets the money back", "--who", "the refund lead", *more)
 
     def test_add_puts_a_request_on_the_board_that_starts_with_the_owners_words_under_its_goal(self):
@@ -307,16 +331,47 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual((r.returncode, r.stdout), (0, "WORK-6 added\n"), r.stdout + r.stderr)
         new = self.state["items"][-1]
         self.assertEqual((new["name"], new["parent"], new["state"], new["priority"]), ("Refunds by text", "item-2", "s-prog", "high"))
-        self.assertEqual(new["description_html"], "<p>let me text &lt;you&gt; for a refund</p><p>Said: in the chat, 24 December</p>"
+        self.assertEqual(new["description_html"], "<p>let me text &lt;you&gt; for a refund</p><p>Said: t3:thread-1/msg-1</p>"
                                                   "<p>Finished when: a text gets the money back</p><p>Who does it: the refund lead</p>")
         self.assertEqual((self.rows()[-1]["item"], self.rows()[-1]["outcome"]), ("WORK-6", "added"))
         self.assertNotIn("refund", self.log.read_text(), "the log never holds an item's text")
+        self.assertEqual(self.run_script("comment", "WORK-6", "--text", "Said: t3:thread-1/msg-2, t3:thread-1/msg-1").returncode, 0)
         child = json.loads(self.run_script("show", "WORK-6").stdout)
-        self.assertEqual((child["title"], child["text"]), ("Refunds by text", "let me text <you> for a refund\nSaid: in the chat, 24 December\n"
+        self.assertEqual((child["title"], child["text"]), ("Refunds by text", "let me text <you> for a refund\nSaid: t3:thread-1/msg-1\n"
                                                            "Finished when: a text gets the money back\nWho does it: the refund lead"), "a reader sees what the item covers")
         self.assertEqual(child["parent"], {"key": "WORK-2", "title": "secret item title 2", "state": "Todo", "group": "unstarted"})
+        self.assertEqual(child["messages"], [{"thread_id": "thread-1", "message_id": "msg-1"}, {"thread_id": "thread-1", "message_id": "msg-2"}])
+        self.assertFalse(child["off_t3"])
+        self.assertIn("let me text <you> for a refund", child["description"])
         goal = json.loads(self.run_script("show", "WORK-2").stdout)
-        self.assertEqual((goal["parent"], goal["children"]), (None, [{"key": "WORK-6", "title": "Refunds by text", "state": "In Progress", "group": "started"}]))
+        self.assertEqual((goal["parent"], goal["children"], goal["messages"], goal["off_t3"]), (None, [{"key": "WORK-6", "title": "Refunds by text", "state": "In Progress", "group": "started"}], [], False))
+
+    def test_add_said_requires_t3_pointer_or_off_t3_and_supports_repeatable_flags(self):
+        r = self.run_script("add", "WORK", "--title", "Two pointers", "--words", "do both", "--said", "Main: t3:t-1/m-1.", "--said", "t3:t-2/m-2",
+                            "--finished-when", "both work", "--who", "lead")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        shown = json.loads(self.run_script("show", "WORK-6").stdout)
+        self.assertEqual(shown["messages"], [{"thread_id": "t-1", "message_id": "m-1"}, {"thread_id": "t-2", "message_id": "m-2"}])
+        self.assertFalse(shown["off_t3"])
+
+        off = self.run_script("add", "WORK", "--title", "External", "--words", "fix bug", "--said", "off-t3: GitHub issue #12",
+                              "--finished-when", "bug fixed", "--who", "lead")
+        self.assertEqual(off.returncode, 0, off.stderr)
+        shown_off = json.loads(self.run_script("show", "WORK-7").stdout)
+        self.assertEqual((shown_off["messages"], shown_off["off_t3"]), ([], True))
+
+        # A multiline pasted --said value keeps every pointer on the Said: line instead of dropping line 2+.
+        multiline = self.run_script("add", "WORK", "--title", "Multiline", "--words", "do both", "--said", "t3:t-1/m-1\nt3:t-2/m-2",
+                                    "--finished-when", "both work", "--who", "lead")
+        self.assertEqual(multiline.returncode, 0, multiline.stderr)
+        shown_multi = json.loads(self.run_script("show", "WORK-8").stdout)
+        self.assertEqual(shown_multi["messages"], [{"thread_id": "t-1", "message_id": "m-1"}, {"thread_id": "t-2", "message_id": "m-2"}])
+
+        bad = self.run_script("add", "WORK", "--title", "Bad said", "--words", "do thing", "--said", "in the chat, 24 December",
+                              "--finished-when", "done", "--who", "lead")
+        self.assertEqual(bad.returncode, 2)
+        self.assertIn("t3:<thread_id>/<message_id>", bad.stderr)
+        self.assertIn("off-t3:", bad.stderr)
 
     def test_add_without_options_sends_only_the_title_and_the_text_and_a_bad_request_writes_nothing(self):
         self.assertEqual(self.add().returncode, 0)
@@ -372,6 +427,23 @@ class PlaneItemTests(unittest.TestCase):
         r = done(fell, {"published": False, "failures": {"fell": {}}})
         self.assertEqual((r.returncode, self.state["patches"]), (0, [("item-1", {"state": "s-done"})]), r.stderr)
         self.assertTrue(self.state["comments"]["item-1"][-1]["comment_html"].endswith("<br>Happened 2 times in the week it was finished.</p>"))
+
+    def test_a_state_that_plane_refused_leaves_no_word_that_it_is_finished(self):
+        runs = Path(self.tmp.name) / ".local/state/mistakes-report/runs.jsonl"
+        runs.parent.mkdir(parents=True)
+        self.assertEqual(self.run_script("comment", "WORK-1", "--text", "Counted by: seen").returncode, 0)
+        runs.write_text(json.dumps({"published": True, "at": "2026-12-06T10:01:00Z", "failures": {"fell": {"WORK-1": [9, 2]}}}) + "\n")
+        self.state["busy"] = True
+        done = lambda: self.run_script("transition", "WORK-1", "--state", "Done", *HAS).returncode  # noqa: E731
+        self.assertNotEqual(done(), 0)
+        self.assertEqual((len(self.state["comments"]["item-1"]), self.state["patches"]), (1, []))
+        self.assertEqual((done(), len(self.state["comments"]["item-1"]), len(self.state["patches"])), (0, 2, 1), "a second try goes through")
+        self.state["comments"]["item-1"][-1]["created_at"] = "2026-12-06T11:00:00Z"
+        self.state["items"][0]["state"] = "s-todo"
+        self.assertEqual((done(), len(self.state["comments"]["item-1"])), (1, 2), "opened again: the page from before measured the earlier repair")
+        self.state["answer lost"] = True
+        r = self.run_script("transition", "WORK-2", "--state", "Done", *HAS)
+        self.assertEqual((r.returncode, len(self.state["comments"]["item-2"]), self.state["items"][1]["state"]), (0, 1, "s-done"), "Plane did it and its answer got lost: the comment stays")
 
     def test_a_counted_failure_that_was_not_measured_closes_only_by_the_owners_word(self):
         self.assertEqual(self.run_script("comment", "WORK-1", "--text", "Counted by: seen").returncode, 0)

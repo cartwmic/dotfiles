@@ -19,7 +19,12 @@ Chezmoi seeds `~/.config/agent-harness/seat-models.json` once, from
 belong to the owner. The work profile receives no table or command.
 
 Version 1 requires main, coordinator, lead, builder,
-scout, computer and a nonempty reviewers array. Each reviewer has a unique
+scout, computer and a nonempty reviewers array. `words_reader` is an
+optional model setting (seeded in `create_seat-models.json`; when absent on
+an existing host, `words_check.py` falls back to `lead`) for the fresh
+reader that compares approval requests against the owner's messages; when
+present it must use `claudeAgent` and is validated by the same rules, and
+`seat-models set words_reader` can create or update it. Each reviewer has a unique
 lowercase name made of letters, digits and dashes. Extra rows from older
 tables are ignored. The singular reviewer key is invalid.
 
