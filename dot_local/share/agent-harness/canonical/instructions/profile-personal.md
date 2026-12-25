@@ -6,6 +6,8 @@ Update T3 only with its Update button, never with `t3 update`. One exception: th
 
 Do not add sandboxing or require it as a condition of work unless Michael explicitly asks for it. Respect existing access controls and task permissions.
 
+On personal Linux, run tests with `kgate test FILE [Class.test_m]` or `kgate test FOLDER` (one named test runs here for up to a minute; the rest go to the cluster), and run other heavy test or build jobs with `run-and-wake -- kgate -- <cmd>`.
+
 New programs are written in Blood; name the reason when one is not.
 
 ## Parallel work

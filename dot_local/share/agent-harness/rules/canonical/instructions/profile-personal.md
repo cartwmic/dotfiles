@@ -9,6 +9,9 @@ Update T3 only with its Update button, never with `t3 update`. One exception: th
 <!-- rule personal-sandbox tier=4 -->
 Do not add sandboxing or require it as a condition of work unless Michael explicitly asks for it. Respect existing access controls and task permissions.
 
+<!-- rule personal-tests tier=4 -->
+On personal Linux, run tests with `kgate test FILE [Class.test_m]` or `kgate test FOLDER` (one named test runs here for up to a minute; the rest go to the cluster), and run other heavy test or build jobs with `run-and-wake -- kgate -- <cmd>`.
+
 <!-- rule personal-blood-default tier=4 -->
 New programs are written in Blood; name the reason when one is not.
 

@@ -275,7 +275,7 @@ addresses live only in local chezmoi data.
 python3 termux/bootstrap-phone.py verify --serial "$SERIAL"
 # Only AFTER on-device checks succeed:
 python3 termux/bootstrap-phone.py verify --serial "$SERIAL" --attest-android
-python3 -m unittest discover -s termux/tests -v # scripted CLI, no live mutations
+kgate test termux/tests # scripted CLI, no live mutations (on macOS or Termux, use scripts/ci-suite termux/tests)
 ```
 
 `verify` checks APK signers, key fingerprints, USB key-only SSH, managed

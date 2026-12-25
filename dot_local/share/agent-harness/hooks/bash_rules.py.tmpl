@@ -79,12 +79,13 @@
               over a test folder, whatever program starts it (`python3 tools/x.py --jobs 6 tests/t3-hub`; not `rg`, `grep`, `fd`, `find` or `git`, whose `-j` only reads files): the pod is shared
               by every agent and the coordinator, so these run on the cluster (playbook 83fbe006); the refusal names `run-and-wake -- kgate -- <cmd>`.
               Not refused: anything after `kgate` (it runs on the cluster), `scripts/kgate-journeys.sh`, typecheck, lint (also scripts named `typecheck:test`, `lint:test`),
+              a single plain `--help` or `--version` query (no pipe, redirect, wrapper or variable) on `ci-par.py`, `unittest`, `pytest` or `vitest`,
               other runners (playwright; `make test` without `-j N`), `node script.ts`, git, and one test while editing: `python3 -m unittest pkg.module.Class.test_name` (a dotted name that ends in a
               test method of a class, as many as you like), `pytest path::test_x`, `pytest -k expr`, and one test file run directly (`python3 tests/x/test_y.py`).
               The spelling in the refusal and the guard log is fixed (`python3 -m unittest discover`, `pytest`, `ci-linux.sh`), never the directory, pattern or path typed.
               The pod is known by the `container` file beside this script (chezmoi renders it from container mode, true only there) or
               AGENT_HARNESS_CONTAINER=true. Outside the pod, on a personal Linux machine (the host's platform), the same commands are refused unless they run under
-              `kgate -- ...` (including under `run-and-wake`, even if wrapped in `heavy-gate`); the refusal shows the command rewritten as `run-and-wake -- kgate -- <cmd>`.
+              `kgate -- ...` (including under `run-and-wake`, even if wrapped in `heavy-gate`); the refusal gives the fixed cluster command `kgate test <path or suite>` (or `run-and-wake -- kgate -- <cmd>`).
               On macOS and on the work profile the rule does nothing.
   docker      (personal, Linux only)  `docker run`, `docker build`, `docker compose up` and their spellings (`docker container run`,
               `docker image build`, `docker buildx build`, `docker builder build`, `docker-compose up`, global options before the
@@ -316,7 +317,7 @@ HEAVY = (
 
 HEAVY_UNGATED = (
     "`%s` is refused in agent sessions on this machine: heavy jobs (tests, journeys, stress runs) run on the cluster via kgate, not locally or through heavy-gate. "
-    "Run it as `%s`. " + ONE_TEST
+    "Run it on the cluster: `kgate test <path or suite>`, from the repository root (or `run-and-wake -- kgate -- <cmd>`). " + ONE_TEST
 )
 
 
@@ -988,6 +989,7 @@ FLAG_ROWS = {
     ("unittest", ""): "v:verbose,q:quiet,f:failfast,c:catch,b:buffer,k:=,durations=,locals,color",  # `python -m unittest`: every option it has; the rest are test names or `discover`
     ("pytest", ""): "k:=,m:=,p:=,c:=,o:=,W:=,n:=,r:=,deselect=,ignore=,ignore-glob=,maxfail=,rootdir=,confcutdir=,tb=,basetemp=,junitxml=,import-mode=,capture=,durations=",
     ("test-changed", ""): "list,slow,plain,commands,h:help",  # scripts/test-changed in this repo; --plain and --commands only print (see _suite_driver)
+    ("help-version", ""): "help,version",  # plain single-argument --help / --version queries on test tools (see _plain_help_or_version)
     ("jobs", ""): "j:jobs=",  # any command's parallelism flag, read to catch `--jobs 6` over a test folder
     ("sh", ""): "c:=,o:=,O:=",  # sh, bash, zsh: the options before the script that take a value
     ("find", ""): "H:,L:,P:,x:,s:,E:,X:,D:=,O:=",  # find and bfs: the options that may come before the roots (the rest are expression primaries)
@@ -1883,6 +1885,45 @@ def _heavy_spelling(words):
     return None
 
 
+def _only_help_or_version(args, allowed):
+    """True when `args` is exactly one bare `--help` or `--version` flag (no `=value`, no other flags or arguments)."""
+    if len(args) != 1:
+        return False
+    read = normalise([("help-version", "")], args)
+    return len(read.flags) == 1 and not read.positional and not read.unknown and read.flags[0][0] in allowed and read.flags[0][1] is None
+
+
+def _plain_help_or_version(walk, cmd):
+    """True when the whole command line is one plain command (no pipe, redirect, wrapper, assignment, heredoc or variable) whose only argument is `--help` or `--version`."""
+    if len(walk.scans) != 1 or len(walk.cmds) != 1 or "$" in walk.text or "`" in walk.text:
+        return False
+    scan = walk.scans[0]
+    if len(scan.commands) != 1 or scan.nested or scan.documents or scan.bodies:
+        return False
+    if scan.joins[0].strip() or getattr(scan, "tail", "").strip():
+        return False
+    if cmd.assigns or cmd.under or len(cmd.argv) != len(cmd.words) or cmd.words != scan.commands[0]:
+        return False
+    words = cmd.argv
+    name = _base(words[0])
+    if name in ("ci-par.py", "ci-par"):
+        return _only_help_or_version(words[1:], ("help",))
+    if name in ("pytest", "py.test", "vitest"):
+        return _only_help_or_version(words[1:], ("help", "version"))
+    if name.startswith("python"):
+        if len(words) == 3 and _base(words[1]) in ("ci-par.py", "ci-par"):
+            return _only_help_or_version(words[2:], ("help",))
+        run = _python_command(words)
+        if run and run[0] == "module" and len(words) == 3 + len(run[2]):
+            if run[1] == "unittest":
+                if _only_help_or_version(run[2], ("help",)):
+                    return True
+                return len(run[2]) == 2 and run[2][0] == "discover" and _only_help_or_version(run[2][1:], ("help",))
+            if run[1] == "pytest":
+                return _only_help_or_version(run[2], ("help", "version"))
+    return False
+
+
 class Matched(str):
     """A refusal message that also carries the command name the rule matched (`npx vitest`), for the guard log."""
     def __new__(cls, message, matched):
@@ -1896,6 +1937,8 @@ def heavy_rule(walk, ctx):
     if not in_pod and (ctx.profile != "personal" or not (ctx.platform or sys.platform).startswith("linux")):
         return None
     for cmd in walk.cmds:
+        if _plain_help_or_version(walk, cmd):
+            continue
         spelling = _heavy_spelling(cmd.words)
         if not spelling and not in_pod and "heavy-gate" in cmd.under:
             spelling = "heavy-gate"
@@ -1903,8 +1946,7 @@ def heavy_rule(walk, ctx):
             continue
         if in_pod:
             return Matched(HEAVY % spelling, spelling)
-        gated = " ".join(["run-and-wake -- kgate --"] + list(cmd.assigns) + [shlex.quote(word) for word in cmd.words])
-        return Matched(HEAVY_UNGATED % (spelling, gated), spelling)
+        return Matched(HEAVY_UNGATED % spelling, spelling)
     return None
 
 
