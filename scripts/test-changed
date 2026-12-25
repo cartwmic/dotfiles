@@ -63,7 +63,7 @@ def changed_files(base, cwd=ROOT):
 
 
 def ci_commands(runner_text):
-    """(suites, apart) read from every test command of ci-linux.sh. suites: {folder: ci-par argument} for what the ci-par pool runs (the per-test and split folders
+    """(suites, apart) read from every test command of ci-linux.sh. suites: {folder: all ci-par arguments} for what the ci-par pool runs (the per-test and split folders
     carry their flags). apart: {folder: how} for what only ci-linux.sh runs: the sharded kgate call and the node and bun test files."""
     suites, apart, ci_par_seen = {}, {}, False
     for line in runner_text.replace("\\\n", " ").splitlines():
@@ -96,7 +96,9 @@ def ci_commands(runner_text):
                     apart[a.split(":", 1)[0]] = "a ci-par run of its own"
                     per_test, split = False, None
                 else:
-                    suites[a.split(":", 1)[0]] = ("--per-test " if per_test else "--split %s " % split if split else "") + a
+                    folder = a.split(":", 1)[0]
+                    entry = ("--per-test " if per_test else "--split %s " % split if split else "") + a
+                    suites[folder] = (suites.get(folder, "") + " " + entry).strip()
                     per_test, split = False, None
                 i += 1
         elif "unittest" in tokens and "discover" in tokens and "-s" in tokens:

@@ -1,0 +1,18 @@
+/// Pure helper and entry point proving Blood compiles, tests, and runs cleanly.
+namespace smoke
+
+pub fn clamp_nonneg(value: i64, ceiling: u64) -> u64 {
+    if value <= 0 {
+        0u64
+    } else {
+        let u = value.to_u64()
+        if u > ceiling { ceiling } else { u }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out("blood-smoke ok\n")?
+        0
+    } catch { _ => 1 }
+}
