@@ -385,7 +385,8 @@ def need_of(row):
             cm = flat(card.get("missing")) if isinstance(card.get("missing"), str) and card.get("missing").strip() else ""
             if cm:
                 cq = cq.removesuffix(" Missing: " + cm)
-            cq = cq.removesuffix(" Recommendation: " + str(row.get("recommendation") or "").strip())
+            if cq.rfind(" Recommendation: ") > 0:
+                cq = cq[: cq.rfind(" Recommendation: ")].strip()
             if cq:
                 cards.append(cq)
         plain_text = next((s for s in [text] + [first_sentence(card) for card in cards] if is_plain(s)), None)
@@ -393,7 +394,9 @@ def need_of(row):
             text = plain_text
         elif cards:
             text = first_sentence(cards[0])
-            question = cards[0]
+        extra = [c for c in cards if c not in question]
+        if extra:
+            question = "\n".join(([question] if question else []) + extra)
         if not missing:
             folded_missing = list(dict.fromkeys(flat(card.get("missing")) for card in folded if isinstance(card.get("missing"), str) and card.get("missing").strip()))
             if folded_missing:
