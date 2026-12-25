@@ -44,7 +44,6 @@ DISCREPANCY = {
     "waiver-reuse", "contract-mismatch", "plane-key-conflict", "deployment-regression", "premature-closure",
 }
 INCOMPLETE = {"incomplete", "tip-moved", "range-unbound", "producer-unverified", "ambiguous"}
-ESCALATE = {"foreign-status", "forged-record"}
 COUNT_OF = {
     "uncovered-update": "uncovered", "stale-approval": "stale", "waiver-reuse": "waiver_reuse",
     "foreign-status": "foreign", "forged-record": "forged", "live-unverified": "outstanding_live",
@@ -531,12 +530,10 @@ class Ctx:
         self.files = man.get("files", {})
         self.run = run
         self.pin = pin
-        self.producer_id = producer_id
         self.journal = journal
         self.jrows = journal["rows"] if journal["ok"] else []
         # Foreign-status rows count even from an incomplete journal: a row that exists is evidence.
         self.foreign_rows = [r for r in journal.get("any_rows", []) if r.get("action") == "foreign-status"]
-        self.waivers = waivers
         self.repo = man.get("repo")
 
 
@@ -1231,7 +1228,6 @@ def check(a):
 
 
 def finish(run, man, journal, waivers, a, checked, n_req, n_post, observed, absent, forced=None):
-    root = os.path.dirname(run.dir)
     with open(os.path.join(run.dir, "events.jsonl"), "w") as f:
         for ev in run.events:
             f.write(json.dumps(ev, sort_keys=True) + "\n")
