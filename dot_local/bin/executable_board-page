@@ -546,11 +546,20 @@ def plan_apply(baseline_items, choices_payload, applied_rows, date_label):
         expected_sha = str(prev.get("content_sha") or base_sha) if prev else base_sha
         group = prev.get("new_group", base.get("group")) if prev else base.get("group")
 
-        if group not in OPEN_GROUPS:
-            skipped.append({"key": key, "choice": choice, "reason": "not-open"})
-            continue
-
+        reopening = False
         patch, new_group, new_prio = {}, group, expected_prio
+        if group not in OPEN_GROUPS:
+            if (
+                prev and prev.get("choice") == "drop" and choice in ("now", "later")
+                and base.get("group") in OPEN_GROUPS and base.get("state")
+            ):
+                reopening = True
+                patch["state_name"] = base["state"]
+                new_group = base["group"]
+            else:
+                skipped.append({"key": key, "choice": choice, "reason": "not-open"})
+                continue
+
         if choice == "drop":
             patch["state_group"] = "cancelled"
             new_group = "cancelled"
@@ -559,7 +568,7 @@ def plan_apply(baseline_items, choices_payload, applied_rows, date_label):
                 patch["priority"] = "low"
                 new_prio = "low"
         elif choice == "now":
-            if group == "started":
+            if new_group == "started" and not reopening:
                 skipped.append({"key": key, "choice": choice, "reason": "already-started"})
                 continue
             if expected_prio in ("low", "none"):
@@ -1256,7 +1265,15 @@ def cmd_apply(args, progress):
 
                 patch_body, new_state_name = {}, live_state
                 if not patched_done:
-                    if "state_group" in act["patch"]:
+                    if "state_name" in act["patch"]:
+                        target = next((s for s in sts if s.get("name") == act["patch"]["state_name"]), None)
+                        if not target:
+                            target = next((s for s in sts if s.get("group") == act["new_group"]), None)
+                        if not target:
+                            raise Failure("no %s state in project %s" % (act["patch"]["state_name"], act["project"]), "state-missing")
+                        patch_body["state"] = target["id"]
+                        new_state_name = target["name"]
+                    elif "state_group" in act["patch"]:
                         target = next((s for s in sts if s.get("group") == act["patch"]["state_group"]), None)
                         if not target:
                             raise Failure("no %s state in project %s" % (act["patch"]["state_group"], act["project"]), "state-missing")
