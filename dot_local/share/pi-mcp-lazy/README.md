@@ -143,7 +143,7 @@ costs the server's own start time (rea about 2 s here) plus about 0.04 s for the
 
 ## Tests and measurement
 
-- `kgate test tests/pi-mcp-lazy` on personal Linux (or `scripts/ci-suite tests/pi-mcp-lazy` on macOS and work): protocol, saved copies, start failure, idle lifecycle, rendering.
+- `python3 -m unittest discover -s tests/pi-mcp-lazy -v`: protocol, saved copies, start failure, idle lifecycle, rendering.
 - `python3 tests/pi-mcp-lazy/proof.py`: a real Pi session with a scripted model (discovery without starting a server,
   first use, idle stop, restart, long call, failure and retry, six servers).
 - `python3 tests/pi-idle-rss/pi_idle_rss.py measure --variants full,full-lazy ...`: idle memory before and after, with the

@@ -53,7 +53,7 @@ latter proof supplies a fake backend and needs no Pi process.
 
 ```sh
 mise exec -- python3 -c 'import sys; assert sys.version_info >= (3, 11)'
-kgate test dot_local/share/session-recap       # personal Linux; on macOS or work use: scripts/ci-suite dot_local/share/session-recap
+PYTHONDONTWRITEBYTECODE=1 mise exec -- python3 -m unittest discover -s dot_local/share/session-recap -p 'test_*.py' -v
 mise exec -- python3 tests/recap-proof/proof.py recap
 chezmoi apply --dry-run --verbose ~/.local/bin/session-recap ~/.local/share/session-recap ~/.config/session-recap
 ```

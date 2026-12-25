@@ -28,4 +28,4 @@ whether this end follows its own refusal.
 - **Restart Pi** after an apply so it loads the extension.
 
 Tests: `node --experimental-strip-types --disable-warning=ExperimentalWarning --test dot_pi/private_agent/extensions/lead-turn-end/index.test.ts` (a fake `run`, no coordinator) and
-`kgate test tests/lead-turn-end` on personal Linux (or `scripts/ci-suite tests/lead-turn-end` on macOS and work; renders `config.json` for both profiles).
+`python3 -m unittest discover -s tests/lead-turn-end -v` (renders `config.json` for both profiles).

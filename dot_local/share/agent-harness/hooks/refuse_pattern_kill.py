@@ -71,12 +71,10 @@ class Scan:
     def __init__(self, text):
         self.text = text
         self.commands = []   # list of word lists
-        self.raw_commands = []  # raw source text of each word, aligned with self.commands
         self.nested = []     # texts of $( ), backticks, <( ), >( ) to scan on their own
         self.nested_at = []  # for each nested text, the index of the command it sits in (len(commands) when that command is last)
         self.heredocs = []   # (delimiter, strip_tabs, index of the command that owns it, delimiter was quoted)
         self.bodies = {}     # command index -> heredoc body text
-        self.unquoted_bodies = {}  # command index -> unquoted heredoc body text (outer shell expands $(...) and `...` here)
         self.documents = []  # (delimiter was quoted, body text) of every heredoc, in order
         self.joins = []      # for each command, the operators between it and the one before (`&&`, `;`, `|`, ...)
         self._run()
@@ -112,53 +110,45 @@ class Scan:
 
     def _run(self):
         t, n = self.text, len(self.text)
-        words, raw_words, cur, in_word, word_start = [], [], [], False, None
+        words, cur, in_word = [], [], False
         ops = ""
         i = 0
 
-        def start_word():
-            nonlocal in_word, word_start
-            if not in_word:
-                word_start = i
-                in_word = True
-
         def end_word():
-            nonlocal cur, in_word, word_start
+            nonlocal cur, in_word
             if in_word:
                 words.append("".join(cur))
-                raw_words.append(t[word_start:i])
-            cur, in_word, word_start = [], False, None
+            cur, in_word = [], False
 
         def end_command():
-            nonlocal words, raw_words, ops
+            nonlocal words, ops
             end_word()
             if words:
                 self.commands.append(words)
-                self.raw_commands.append(raw_words)
                 self.joins.append(ops)
                 ops = ""
-            words, raw_words = [], []
+            words = []
 
         while i < n:
             c = t[i]
             if c == "\\":
                 if i + 1 < n:
                     if t[i + 1] != "\n":
-                        start_word()
                         cur.append(t[i + 1])
+                        in_word = True
                     i += 2
                 else:
                     i += 1
                 continue
             if c == "'":
-                start_word()
                 k = t.find("'", i + 1)
                 k = n if k < 0 else k
                 cur.append(t[i + 1:k])
+                in_word = True
                 i = k + 1
                 continue
             if c == '"':
-                start_word()
+                in_word = True
                 i += 1
                 while i < n and t[i] != '"':
                     if t[i] == "\\" and i + 1 < n:
@@ -178,24 +168,24 @@ class Scan:
                 i += 1
                 continue
             if c == "$" and t[i + 1:i + 2] == "(":
-                start_word()
                 inner, i = self._balanced(i + 2, "(", ")")
                 self._nest(inner)
                 cur.append("$(...)")
+                in_word = True
                 continue
             if c == "`":
-                start_word()
                 k = t.find("`", i + 1)
                 k = n if k < 0 else k
                 self._nest(t[i + 1:k])
                 cur.append("`...`")
+                in_word = True
                 i = k + 1
                 continue
             if c in "<>" and t[i + 1:i + 2] == "(":
-                start_word()
                 inner, i = self._balanced(i + 2, "(", ")")
                 self._nest(inner)
                 cur.append("<(...)")
+                in_word = True
                 continue
             if c == "#" and not in_word:
                 k = t.find("\n", i)
@@ -213,10 +203,9 @@ class Scan:
             if c == "<" and t.startswith("<<<", i):  # a here-string: its own word, and the text after it is the next word (`<<< x` is not a heredoc whose delimiter is x)
                 fd = "".join(cur) if in_word and "".join(cur).isdigit() else ""
                 if fd:
-                    cur, in_word, word_start = [], False, None
+                    cur, in_word = [], False
                 end_word()
                 words.append(fd + "<<<")
-                raw_words.append(fd + "<<<")
                 i += 3
                 continue
             if c in "<>":
@@ -227,24 +216,20 @@ class Scan:
                     self.heredocs.append((delim, m.group(1) == "-", len(self.commands), quoted))
                     end_word()
                     words.append("<<")
-                    raw_words.append("<<")
                     i = m.end()
                     continue
-                if in_word and not re.fullmatch(r"[0-9]+|&|[0-9]*[<>]|&>", "".join(cur)):
-                    end_word()  # an unquoted `<` or `>` ends the preceding word (`tests/x>out.log` -> `tests/x`, `>out.log`)
-                start_word()
                 if c == ">" and t[i + 1:i + 2] == "|":  # `>|` is one redirect operator (noclobber override), not a redirect followed by a pipe
                     cur.append(">|")
+                    in_word = True
                     i += 2
                     continue
                 cur.append(c)
+                in_word = True
                 i += 1
                 continue
             if c == "&" and (t[i - 1:i] in "<>" or t[i + 1:i + 2] == ">"):
-                if t[i - 1:i] not in "<>" and in_word:
-                    end_word()  # `&>` / `&>>` starts a new redirect token after a preceding word
-                start_word()
                 cur.append(c)  # part of a redirect such as 2>&1 or &>
+                in_word = True
                 i += 1
                 continue
             if c in ";&|()":
@@ -252,8 +237,8 @@ class Scan:
                 ops += c
                 i += 1
                 continue
-            start_word()
             cur.append(c)
+            in_word = True
             i += 1
         end_command()
         self.tail = ops  # the operators after the last command (`)` of `ps | (rg foo)`)
@@ -270,43 +255,9 @@ class Scan:
                 if (line.lstrip("\t") if strip_tabs else line) == delim:
                     break
                 lines.append(line)
-            body = "\n".join(lines) + "\n"
-            self.bodies[owner] = self.bodies.get(owner, "") + body
-            if not quoted:
-                self.unquoted_bodies[owner] = self.unquoted_bodies.get(owner, "") + body
-            self.documents.append((quoted, body))
+            self.bodies[owner] = self.bodies.get(owner, "") + "\n".join(lines) + "\n"
+            self.documents.append((quoted, "\n".join(lines) + "\n"))
         return i
-
-
-def heredoc_substitutions(text):
-    """Command-substitution texts (`$(...)` and `` `...` ``) that the outer shell runs inside an unquoted heredoc body.
-    Single and double quotes do not suppress expansion in an unquoted heredoc; only `\\` escapes `$`, `` ` `` or `\\`."""
-    found, i, n = [], 0, len(text)
-    scanner = Scan.__new__(Scan)
-    scanner.text = text
-    while i < n:
-        c = text[i]
-        if c == "\\" and i + 1 < n:
-            i += 2
-            continue
-        if c == "$" and text[i + 1:i + 2] == "(":
-            inner, i = scanner._balanced(i + 2, "(", ")")
-            found.append(inner)
-            continue
-        if c == "`":
-            j, buf = i + 1, []
-            while j < n and text[j] != "`":
-                if text[j] == "\\" and j + 1 < n and text[j + 1] in "$`\\":
-                    buf.append(text[j + 1])
-                    j += 2
-                else:
-                    buf.append(text[j])
-                    j += 1
-            found.append("".join(buf))
-            i = j + 1 if j < n else n
-            continue
-        i += 1
-    return found
 
 
 def _base(word):

@@ -37,7 +37,7 @@ From the chezmoi source root:
 
 ```sh
 node --test dot_pi/private_agent/extensions/passage-review/index.test.ts
-kgate test dot_local/share/passage-review      # personal Linux; on macOS or work use: scripts/ci-suite dot_local/share/passage-review
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s dot_local/share/passage-review -p 'test_*.py' -v
 chezmoi apply --dry-run --verbose ~/.pi/agent/extensions/passage-review
 ```
 

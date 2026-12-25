@@ -53,7 +53,7 @@ is unnecessary.
 
 ```sh
 dot_local/bin/executable_passage-review --help
-kgate test dot_local/share/passage-review      # personal Linux; on macOS or work use: scripts/ci-suite dot_local/share/passage-review
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s dot_local/share/passage-review -p 'test_*.py' -v
 python3 tests/recap-proof/proof.py review
 chezmoi apply --dry-run --verbose ~/.local/bin/passage-review ~/.local/share/passage-review
 ```

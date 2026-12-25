@@ -1633,7 +1633,8 @@ class HeavyOutsideThePod(unittest.TestCase):
                 self.assertEqual(self.outside(text)[0], "heavy")
         rule, message, matched = self.outside("heavy-gate --wait 7200 -- /tmp/p5-all.sh")
         self.assertEqual((rule, matched), ("heavy", "heavy-gate"))
-        self.assertIn("run-and-wake -- kgate -- /tmp/p5-all.sh", message)
+        self.assertIn("Run it on the cluster: `kgate test <path or suite>`, from the repository root", message)
+        self.assertIn("run-and-wake -- kgate -- <cmd>", message)
         self.assertIsNone(self.outside("heavy-gate priorities"))
         self.assertIsNone(self.outside("kgate -- heavy-gate --wait 7200 -- /tmp/p5-all.sh"))
         for text in Heavy.ALLOWED:
@@ -1649,149 +1650,61 @@ class HeavyOutsideThePod(unittest.TestCase):
                 for profile in ("axon-work-computer", None):
                     self.assertIsNone(self.outside(text, platform="linux", profile=profile))
 
-    def test_help_version_and_syntax_checks_pass_while_real_tests_stay_refused_with_clean_kgate_suggestion(self):
-        # Real 7-day false refusals that run no test: help, version, and shell noexec syntax checks.
+    def test_plain_help_and_version_pass_while_real_tests_stay_refused_with_fixed_hint(self):
+        # Single plain commands whose only argument is --help or --version pass (no pipe, redirect, wrapper, assignment or variable).
         allowed = (
             "python3 scripts/ci-par.py --help",
-            "python3 scripts/ci-par.py -h",
             "scripts/ci-par.py --help",
-            "python3 scripts/ci-par.py --help 2>&1",
-            "python3 scripts/ci-par.py --split 2 tests/x --help",
             "python3 -m unittest --help",
-            "python3 -m unittest -h",
-            "python3 -m unittest --help 2>&1",
             "python3 -m unittest discover --help",
-            "python3 -m unittest discover -h",
-            "python3 -m unittest -v discover -s tests/x --help 2>&1",
+            "python3 -m pytest --help",
             "python3 -m pytest --version",
-            "python3 -m pytest -V",
-            "python3 -m pytest --version 2>&1",
             "pytest --help",
             "pytest --version",
             "vitest --help",
-            "vitest -h",
             "vitest --version",
-            "vitest -v",
-            "vitest run --help",
-            "npx vitest run --coverage --help",
-            "vitest --api --help",
-            "vitest --browser --help",
             "npx vitest --help",
-            "npx -y vitest --version",
-            "bunx vitest --help",
-            "pnpx vitest --version",
-            "node node_modules/.bin/vitest --version",
-            "nodejs node_modules/.bin/vitest --help",
-            "pnpm exec vitest --help",
-            "pnpm exec -- vitest --help",
-            "npm exec vitest --version",
-            "yarn exec vitest --help",
-            "bash -n scripts/ci-linux.sh",
-            "sh -n scripts/ci-linux.sh",
-            "sh -en scripts/ci-linux.sh",
-            "bash --noexec scripts/ci-linux.sh",
-            "sh -o noexec scripts/ci-linux.sh",
-            "sh -n scripts/ci-linux.sh 2>&1",
-            "bash -n -c 'python3 -m unittest discover -s tests/profiles'",
-            "bash -nc 'python3 -m unittest discover -s tests/profiles'",
-            "bash -cn 'python3 -m unittest discover -s tests/profiles'",
-            "bash -c -n 'python3 -m unittest discover -s tests/profiles'",
-            "sh -o noexec -c 'pytest tests'",
-            "bash -n <<'EOF'\npython3 -m unittest discover -s tests/profiles\nEOF",
-            "bash -n <<'EOF'\nout=$(python3 -m unittest discover -s tests/profiles)\nEOF",
-            "bash -n <<EOF\npython3 -m unittest discover -s tests/profiles\nEOF",
-            "bash -n <<EOF\necho \\$(python3 -m unittest discover -s tests/profiles)\nEOF",
+            "npx vitest --version",
         )
         for text in allowed:
             with self.subTest(allowed=text):
                 self.assertIsNone(self.outside(text))
                 self.assertIsNone(check(text, container=True))
 
-        # Unquoted heredoc with backtick or $(...) stays refused even under bash -n (outer shell expands it).
-        self.assertEqual(bash_rules.refusal("bash -n <<EOF\n`python3 -m unittest discover`\nEOF", ctx(container=True))[0], "heredoc")
-        for unquoted_sub in (
-            "bash -n <<EOF\nresult=$(python3 -m unittest discover -s tests/profiles)\nEOF",
-            "bash -n <<EOF\necho '$(python3 -m unittest discover -s tests/profiles)'\nEOF",
-        ):
-            with self.subTest(unquoted_heredoc=unquoted_sub):
-                self.assertEqual(self.outside(unquoted_sub)[0], "heavy")
-                self.assertEqual(bash_rules.refusal(unquoted_sub, ctx(container=True))[0], "heavy")
-
-        # Real tests and shell suite scripts that ignore --help or run preflight stay refused.
+        # Everything refused before stays refused: real tests, redirected/piped/wrapped/variable forms, bash -n, shell suite scripts, and --help=false.
         still_refused = (
-            ("python3 -m unittest test_ci_suite.TestCiSuiteRun.test_missing_chezmoi_refuses 2>&1", "python3 -m unittest"),
-            ("python3 -m unittest test_ci_suite.TestCiSuiteRun.test_missing_chezmoi_refuses > --help", "python3 -m unittest"),
             ("python3 -m unittest discover -s tests/profiles 2>&1", "python3 -m unittest discover"),
             ("python3 -m unittest discover -s tests/profiles > --help", "python3 -m unittest discover"),
-            ("python3 -m unittest discover -s tests/profiles>--help", "python3 -m unittest discover"),
-            ("python3 -m pytest tests > --help", "python3 -m pytest"),
-            ("pytest tests > --version", "pytest"),
-            ("python3 scripts/ci-par.py tests/x > --help", "ci-par.py"),
-            ("vitest run > --help", "vitest"),
-            ("vitest run -v", "vitest"),
-            ("vitest run --version", "vitest"),
-            ("npx vitest run -v", "npx vitest"),
-            ("vitest watch -v", "vitest"),
-            ("vitest bench --version", "vitest"),
-            ("vitest --config --help", "vitest"),
-            ("npx vitest --config --help", "npx vitest"),
-            ("pnpm exec vitest -- --help", "pnpm exec vitest"),
+            ("python3 -m unittest test_ci_suite.TestCiSuiteRun.test_missing_chezmoi_refuses 2>&1", "python3 -m unittest"),
             ("python3 tests/test-ledger/test_runner.py", "test_runner.py"),
             ("scripts/ci-linux.sh --help", "ci-linux.sh"),
             ("scripts/ci-suite --help", "ci-suite"),
-            ("sh -e scripts/ci-linux.sh", "ci-linux.sh"),
-            ("bash -c 'python3 -m unittest discover -s tests/profiles' -n", "python3 -m unittest discover"),
-            ("bash -c 'python3 -m unittest discover -s tests/profiles' --noexec", "python3 -m unittest discover"),
-            ("python3 scripts/ci-par.py --hold-file --help tests/x", "ci-par.py"),
-            ("python3 scripts/ci-par.py --split --help tests/x", "ci-par.py"),
-            ("python3 scripts/ci-par.py --change-shard 1/2 tests/t3-workflows --help", "ci-par.py"),
-            ("python3 scripts/ci-par.py tests/x -- --help", "ci-par.py"),
-            ("python3 -m unittest -k --help", "python3 -m unittest"),
-            ("python3 -m unittest discover -p --help", "python3 -m unittest discover"),
-            ("python3 -m unittest -k discover discover -p --help", "python3 -m unittest discover"),
-            ("python3 -m pytest -m --version", "python3 -m pytest"),
-            ("python3 -m pytest -p --help", "python3 -m pytest"),
+            ("bash -n scripts/ci-linux.sh", "ci-linux.sh"),
+            ("sh -n scripts/ci-linux.sh", "ci-linux.sh"),
+            ("vitest run -v", "vitest"),
+            ("npx vitest run -v", "npx vitest"),
+            ("npx vitest --help=false", "npx vitest"),
+            ("npx vitest --version=false", "npx vitest"),
+            ("npx vitest run --help", "npx vitest"),
+            ("python3 scripts/ci-par.py --help 2>&1", "ci-par.py"),
+            ("python3 scripts/ci-par.py --help | head", "ci-par.py"),
+            ("env python3 scripts/ci-par.py --help", "ci-par.py"),
+            ("FOO=1 python3 scripts/ci-par.py --help", "ci-par.py"),
+            ("python3 scripts/ci-par.py --split 2 tests/x --help", "ci-par.py"),
+            ("python3 -m unittest --help; python3 -m unittest discover -s tests/profiles", "python3 -m unittest"),
+            ("python3 -B -m unittest --help", "python3 -m unittest"),
+            ('python3 scripts/ci-par.py --help && echo "$HOME"', "ci-par.py"),
         )
+        fixed = "Run it on the cluster: `kgate test <path or suite>`, from the repository root"
         for text, spelling in still_refused:
             with self.subTest(refused=text):
-                rule, _message, matched = self.outside(text)
+                rule, message, matched = self.outside(text)
                 self.assertEqual((rule, matched), ("heavy", spelling))
+                self.assertIn(fixed, message)
+                self.assertNotIn("'2>&1'", message)
+                self.assertNotIn("'>'", message)
                 pod = bash_rules.refusal(text, ctx(container=True))
                 self.assertEqual((pod[0], pod[2]), ("heavy", spelling))
-
-        # A refused command suggests a copyable kgate command (outside and inside the pod): redirects stripped, env assignments via `env` (word-split-safe), shell expansions/quotes and cd preserved.
-        for text, want in (
-            ("python3 -m unittest discover -s tests/profiles 2>&1", "run-and-wake -- kgate -- python3 -m unittest discover -s tests/profiles"),
-            ("python3 -m unittest test_ci_suite.TestCiSuiteRun.test_missing_chezmoi_refuses 2>&1", "run-and-wake -- kgate -- python3 -m unittest test_ci_suite.TestCiSuiteRun.test_missing_chezmoi_refuses"),
-            ("python3 -m unittest discover -s tests/profiles > /tmp/out.txt 2>&1", "run-and-wake -- kgate -- python3 -m unittest discover -s tests/profiles"),
-            ("python3 -m unittest discover -s tests/profiles>out.log 2>&1", "run-and-wake -- kgate -- python3 -m unittest discover -s tests/profiles"),
-            ("PYTHONPATH=src python3 -m unittest discover -s tests/profiles 2>&1", "run-and-wake -- kgate -- env PYTHONPATH=src python3 -m unittest discover -s tests/profiles"),
-            ('PYTHONPATH="a b" python3 -m unittest discover -s tests/profiles 2>&1', 'run-and-wake -- kgate -- env PYTHONPATH="a b" python3 -m unittest discover -s tests/profiles'),
-            ("PYTEST_ADDOPTS=$opts pytest tests 2>&1", 'run-and-wake -- kgate -- env PYTEST_ADDOPTS="$opts" pytest tests'),
-            ('python3 -m unittest discover -s "$PWD/tests/x" 2>&1', 'run-and-wake -- kgate -- python3 -m unittest discover -s "$PWD/tests/x"'),
-            ('mise exec -- python3 -m unittest discover -s "$PWD/tests/profiles" 2>&1', 'run-and-wake -- kgate -- python3 -m unittest discover -s "$PWD/tests/profiles"'),
-            ("mise exec -- pytest tests/x/test_*.py 2>&1", "run-and-wake -- kgate -- pytest tests/x/test_*.py"),
-            ("pytest tests/x/test_*.py 2>&1", "run-and-wake -- kgate -- pytest tests/x/test_*.py"),
-            ("python3 -m unittest discover -s ~/repo/tests/x 2>&1", "run-and-wake -- kgate -- python3 -m unittest discover -s ~/repo/tests/x"),
-            ("python3 -m unittest discover -s tests/ci-par -p 'test_*.py' 2>&1", "run-and-wake -- kgate -- python3 -m unittest discover -s tests/ci-par -p 'test_*.py'"),
-        ):
-            with self.subTest(suggestion=text):
-                for where, refusal in (("outside", self.outside(text)), ("pod", bash_rules.refusal(text, ctx(container=True)))):
-                    rule, message, _matched = refusal
-                    self.assertEqual(rule, "heavy", where)
-                    self.assertIn("`%s`" % want, message, where)
-                    self.assertNotIn("'2>&1'", message, where)
-                    self.assertNotIn("'>'", message, where)
-
-        # A refused suite after `cd` keeps the target directory in the copyable suggestion (outside and inside the pod).
-        cd_cmd = "cd tests && python3 -m unittest discover -s profiles 2>&1"
-        cd_want = "cd tests && run-and-wake -- kgate -- python3 -m unittest discover -s profiles"
-        for where, refusal in (
-            ("outside", self.outside(cd_cmd, cwd="/repo")),
-            ("pod", bash_rules.refusal(cd_cmd, ctx(container=True, cwd="/repo"))),
-        ):
-            self.assertEqual(refusal[0], "heavy", where)
-            self.assertIn("`%s`" % cd_want, refusal[1], where)
 
 
 @on_work
