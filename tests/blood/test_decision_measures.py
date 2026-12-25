@@ -401,6 +401,24 @@ class Measures(unittest.TestCase):
             self.assertEqual(r_bl.returncode, want_rc, (argv, r_bl.stderr))
             self.assertEqual(r_py.returncode, want_rc, (argv, r_py.stderr))
 
+    def test_non_regular_log_and_db_paths_match_python(self):
+        assert self._binary is not None and self._state_dir is not None
+        py_script = REPO / "scripts/decision-measures.py"
+        env = {**os.environ, "XDG_STATE_HOME": self._state_dir.name}
+        self.write_log([d(utc="2026-12-22T00:00:00Z", run="r1", key="k1", outcome="answered", waitMs=100)])
+        sym_log = self.dir / "log-link.jsonl"
+        sym_log.symlink_to(self.log)
+        for argv in (
+            ["--log", str(self.log), "--db", "/dev/null"],
+            ["--log", str(self.dir), "--db", str(self.dir)],
+            ["--log", str(sym_log), "--db", "/dev/null"],
+        ):
+            r_bl = subprocess.run([str(self._binary), *argv], capture_output=True, text=True, timeout=30, env=env)
+            r_py = subprocess.run([sys.executable, str(py_script), *argv], capture_output=True, text=True, timeout=30, env=env)
+            self.assertEqual(r_bl.returncode, 0, (argv, r_bl.stderr))
+            self.assertEqual(r_py.returncode, 0, (argv, r_py.stderr))
+            self.assertEqual(r_bl.stdout, r_py.stdout, argv)
+
 
 if __name__ == "__main__":
     unittest.main()

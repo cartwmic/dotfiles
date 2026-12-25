@@ -221,6 +221,13 @@ priv fn parse_opt_arg(args: [str], mut i: u64, flag: str, allow_neg: bool) -> Op
     } catch { _ => .None }
 }
 
+priv fn is_regular_file(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        st.kind == std.sys.FileKind.File
+    } catch { _ => false }
+}
+
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let timer = std.time.Timer.start()
     let home = std.sys.Env.var("HOME") ?? ""
@@ -272,14 +279,8 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
     let hour_ago = format_utc_secs(now_s - 3600)
     let since_str = match since_opt { .Some(s) => s.clone(), .None => "" }
 
-    let log_exists = try { std.sys.Fs.exists(log_path)? } catch {
-        _ => {
-            std.sys.Stdio.eprintln("decision-measures: cannot stat ${log_path}")
-            log_failed(timer, utc_z, since_opt)
-            return 1
-        }
-    }
-    let log_text = if log_exists {
+    let log_is_file = is_regular_file(log_path)
+    let log_text = if log_is_file {
         try { std.sys.Fs.read_text(log_path)? } catch {
             _ => {
                 std.sys.Stdio.eprintln("decision-measures: cannot read ${log_path}")
@@ -291,7 +292,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
         ""
     }
     let rows = parse_decision_rows(log_text, since_str)
-    let has_db = try { std.sys.Fs.exists(db_path)? } catch { _ => false }
+    let has_db = is_regular_file(db_path)
 
     provide { dm.SqlShim } {
         let found = if has_db {
