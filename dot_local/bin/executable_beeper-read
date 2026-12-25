@@ -1,0 +1,296 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import secrets
+import stat
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+DEFAULT_BASE_URL = "http://127.0.0.1:23373"
+ALLOWED_TOP_COMMANDS = {
+    "accounts",
+    "api",
+    "auth",
+    "chats",
+    "contacts",
+    "doctor",
+    "help",
+    "man",
+    "messages",
+    "status",
+    "version",
+}
+ALLOWED_SUBCOMMANDS = {
+    "accounts": {"list", "show"},
+    "api": {"get"},
+    "auth": {"status"},
+    "chats": {"list", "search", "show"},
+    "contacts": {"list", "search", "show"},
+    "messages": {"list", "search", "show"},
+}
+
+
+def log_record(state_dir: Path, payload: dict[str, object]) -> None:
+    try:
+        state_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(state_dir, 0o700)
+        log_path = state_dir / "beeper.jsonl"
+        fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(payload, sort_keys=True) + "\n")
+    except OSError:
+        pass
+
+
+def positional_command(argv: list[str]) -> tuple[str, str]:
+    positionals: list[str] = []
+    skip_next = False
+    for arg in argv:
+        if skip_next:
+            skip_next = False
+            continue
+        if arg == "--":
+            break
+        if arg in ("--base-url", "-t", "--target", "--timeout"):
+            skip_next = True
+            continue
+        if arg.startswith("-"):
+            continue
+        positionals.append(arg)
+        if len(positionals) == 2:
+            break
+    top = positionals[0] if positionals else ""
+    sub = positionals[1] if len(positionals) > 1 else ""
+    return top, sub
+
+
+def check_allowed_command(argv: list[str]) -> tuple[bool, str, str]:
+    for arg in argv:
+        if arg == "--":
+            break
+        if arg == "--base-url" or arg.startswith("--base-url="):
+            return False, "base-url", "read-only wrapper pins the local Beeper Desktop endpoint"
+    if not argv or any(a in ("-h", "--help", "-v", "--version") for a in argv[:2]):
+        return True, argv[0] if argv else "help", ""
+    top, sub = positional_command(argv)
+    if top not in ALLOWED_TOP_COMMANDS:
+        return False, top or "unknown", f"read-only wrapper refuses command '{top}'"
+    allowed_subs = ALLOWED_SUBCOMMANDS.get(top)
+    if allowed_subs is not None and sub and sub not in allowed_subs:
+        return False, f"{top} {sub}", f"read-only wrapper refuses '{top} {sub}'"
+    if allowed_subs is not None and not sub and top not in ("accounts", "chats", "contacts"):
+        return False, top, f"read-only wrapper requires a read subcommand under '{top}' ({', '.join(sorted(allowed_subs))})"
+    return True, f"{top} {sub}".strip(), ""
+
+
+def http_json(url: str, body: dict[str, object] | None = None, form: dict[str, str] | None = None, timeout: int = 30) -> dict[str, object]:
+    headers = {"User-Agent": "beeper-read/1"}
+    data: bytes | None = None
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    elif form is not None:
+        data = urllib.parse.urlencode(form).encode("utf-8")
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
+    req = urllib.request.Request(url, data=data, headers=headers, method="POST" if data is not None else "GET")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def save_token_private(token_file: Path, token: str) -> None:
+    token_file.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(token_file.parent, 0o700)
+    tmp_path = token_file.parent / f".{token_file.name}.tmp.{os.getpid()}"
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(token.strip() + "\n")
+    os.chmod(tmp_path, 0o600)
+    os.replace(tmp_path, token_file)
+
+
+def read_token_private(token_file: Path) -> str:
+    if not token_file.is_file():
+        raise FileNotFoundError(f"missing read-only token at {token_file}; run 'beeper-read --connect' after signing in to Beeper")
+    mode = stat.S_IMODE(token_file.stat().st_mode)
+    if mode & 0o077:
+        raise PermissionError(f"{token_file} has mode {oct(mode)}; run 'chmod 600 {token_file}'")
+    token = token_file.read_text(encoding="utf-8").strip()
+    if not token:
+        raise ValueError(f"{token_file} is empty")
+    return token
+
+
+def connect_read_only(base_url: str, token_file: Path, state_dir: Path, run_id: str, started: float) -> int:
+    redirect_uri = "http://127.0.0.1:1/cb"
+    verifier = base64.urlsafe_b64encode(secrets.token_bytes(32)).rstrip(b"=").decode("ascii")
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
+    try:
+        reg = http_json(
+            f"{base_url}/oauth/register",
+            body={
+                "client_name": "beeper-read",
+                "redirect_uris": [redirect_uri],
+                "grant_types": ["authorization_code"],
+                "response_types": ["code"],
+                "token_endpoint_auth_method": "none",
+            },
+            timeout=15,
+        )
+        client_id = str(reg.get("client_id") or "")
+        if not client_id:
+            raise RuntimeError("OAuth registration did not return client_id")
+        auth = http_json(
+            f"{base_url}/oauth/authorize/callback",
+            body={
+                "mode": "oauth2",
+                "clientInfo": {"name": "beeper-read", "clientID": client_id},
+                "scopes": ["read"],
+                "redirectUri": redirect_uri,
+                "scope": "read",
+                "codeChallenge": challenge,
+                "codeChallengeMethod": "S256",
+            },
+            timeout=150,
+        )
+        code = str(auth.get("code") or "")
+        if not code:
+            raise RuntimeError(f"authorization did not succeed: {auth.get('error') or 'no code returned'}")
+        tok = http_json(
+            f"{base_url}/oauth/token",
+            form={
+                "grant_type": "authorization_code",
+                "code": code,
+                "client_id": client_id,
+                "redirect_uri": redirect_uri,
+                "code_verifier": verifier,
+            },
+            timeout=15,
+        )
+        access_token = str(tok.get("access_token") or "")
+        if not access_token:
+            raise RuntimeError("token exchange did not return access_token")
+        introspect = http_json(
+            f"{base_url}/oauth/introspect",
+            form={"token": access_token, "token_type_hint": "access_token"},
+            timeout=15,
+        )
+        scopes = set(str(introspect.get("scope") or "").split())
+        if not introspect.get("active") or scopes != {"read"}:
+            try:
+                http_json(f"{base_url}/oauth/revoke", form={"token": access_token}, timeout=10)
+            except Exception:
+                pass
+            raise RuntimeError(f"refused non-read-only token (active={introspect.get('active')}, scopes={sorted(scopes)})")
+        save_token_private(token_file, access_token)
+    except Exception as exc:
+        log_record(state_dir, {
+            "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "id": run_id,
+            "action": "connect",
+            "outcome": "error",
+            "error": str(exc),
+            "duration_ms": int((time.monotonic() - started) * 1000),
+        })
+        print(f"beeper-read: {exc}", file=sys.stderr)
+        return 1
+
+    log_record(state_dir, {
+        "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "id": run_id,
+        "action": "connect",
+        "outcome": "ok",
+        "scopes": ["read"],
+        "duration_ms": int((time.monotonic() - started) * 1000),
+    })
+    print(f"Saved read-only token (scopes: read) to {token_file}")
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    started = time.monotonic()
+    run_id = str(uuid.uuid4())
+    home = Path.home()
+    state_dir = Path(os.environ.get("BEEPER_STATE_DIR") or (Path(os.environ.get("XDG_STATE_HOME") or (home / ".local/state")) / "agent-harness"))
+    base_url = (os.environ.get("BEEPER_DESKTOP_BASE_URL") or DEFAULT_BASE_URL).rstrip("/")
+    token_file = Path(os.environ.get("BEEPER_READ_TOKEN_FILE") or (home / ".config/beeper-read/token"))
+    cli_bin = Path(os.environ.get("BEEPER_CLI_BIN") or (home / ".local/opt/beeper-cli/bin/beeper"))
+
+    if argv == ["--connect"]:
+        return connect_read_only(base_url, token_file, state_dir, run_id, started)
+
+    allowed, cmd_label, reason = check_allowed_command(argv)
+    if not allowed:
+        log_record(state_dir, {
+            "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "id": run_id,
+            "action": "read",
+            "command": cmd_label,
+            "outcome": "refused",
+            "duration_ms": int((time.monotonic() - started) * 1000),
+        })
+        print(f"beeper-read: {reason}", file=sys.stderr)
+        return 2
+
+    if not cli_bin.is_file():
+        log_record(state_dir, {
+            "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "id": run_id,
+            "action": "read",
+            "command": cmd_label,
+            "outcome": "error",
+            "error": "cli-missing",
+            "duration_ms": int((time.monotonic() - started) * 1000),
+        })
+        print(f"beeper-read: Beeper CLI not found at {cli_bin}; run beeper-install", file=sys.stderr)
+        return 1
+
+    needs_token = cmd_label not in ("help", "version", "--help", "-h", "--version", "-v") and not any(
+        a in ("-h", "--help", "-v", "--version") for a in argv
+    )
+    env = dict(os.environ)
+    env["BEEPER_READONLY"] = "1"
+    env["BEEPER_DESKTOP_BASE_URL"] = base_url
+    if needs_token:
+        try:
+            env["BEEPER_ACCESS_TOKEN"] = read_token_private(token_file)
+        except Exception as exc:
+            log_record(state_dir, {
+                "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "id": run_id,
+                "action": "read",
+                "command": cmd_label,
+                "outcome": "refused",
+                "error": "token-unavailable",
+                "duration_ms": int((time.monotonic() - started) * 1000),
+            })
+            print(f"beeper-read: {exc}", file=sys.stderr)
+            return 3
+    else:
+        env.pop("BEEPER_ACCESS_TOKEN", None)
+
+    proc = subprocess.run([str(cli_bin), *argv], env=env, check=False)
+    log_record(state_dir, {
+        "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "id": run_id,
+        "action": "read",
+        "command": cmd_label,
+        "outcome": "ok" if proc.returncode == 0 else "error",
+        "exit": proc.returncode,
+        "duration_ms": int((time.monotonic() - started) * 1000),
+    })
+    return proc.returncode
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

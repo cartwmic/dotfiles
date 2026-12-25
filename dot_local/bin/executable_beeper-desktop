@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+opt_dir="${BEEPER_OPT_DIR:-$HOME/.local/opt/beeper}"
+exec "$opt_dir/AppRun" --no-sandbox "$@"

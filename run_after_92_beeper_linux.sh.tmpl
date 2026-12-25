@@ -1,0 +1,31 @@
+{{- if and (eq (printf "%v" (dig "profile" "" .)) "personal") (eq .chezmoi.os "linux") (not (includeTemplate "container" . | fromJson).enabled) -}}
+#!/bin/sh
+set -eu
+
+[ "$(uname -s)" = Linux ] || exit 0
+[ "$(uname -m)" = aarch64 ] || exit 0
+if [ -f "${BEEPER_WSL_MARKER:-/proc/sys/fs/binfmt_misc/WSLInterop}" ]; then exit 0; fi
+
+export PATH="$HOME/.local/bin:$PATH"
+summary=$(BEEPER_OFFLINE_OK=1 "$HOME/.local/bin/beeper-install") || exit 1
+
+if ! command -v systemctl >/dev/null 2>&1 || ! systemctl --user show-environment >/dev/null 2>&1; then
+  exit 0
+fi
+
+systemctl --user daemon-reload || exit 0
+systemctl --user enable beeper.service >/dev/null 2>&1 || exit 0
+
+if systemctl --user is-active --quiet graphical-session.target; then
+  case "$summary" in
+    *"desktop="*"(updated)"*)
+      systemctl --user restart beeper.service || true
+      ;;
+    *)
+      if ! systemctl --user is-active --quiet beeper.service; then
+        systemctl --user start beeper.service || true
+      fi
+      ;;
+  esac
+fi
+{{ end -}}

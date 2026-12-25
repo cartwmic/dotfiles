@@ -1,0 +1,15 @@
+[Unit]
+Description=Beeper Desktop
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+UMask=0077
+ExecStart=%h/.local/bin/beeper-desktop
+Restart=on-failure
+RestartSec=5
+Environment=ELECTRON_OZONE_PLATFORM_HINT=wayland
+
+[Install]
+WantedBy=graphical-session.target
