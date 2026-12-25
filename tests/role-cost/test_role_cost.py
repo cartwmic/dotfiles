@@ -397,6 +397,39 @@ class RoleCost(unittest.TestCase):
         self.addCleanup(lambda: os.environ.pop("ROLE_COST_WAIT_SECONDS", None) if before is None else os.environ.update(ROLE_COST_WAIT_SECONDS=before))
         self.assertEqual({k: self.one()[k] for k in ("dollars", "dollarsWithoutHelpers")}, {"dollars": None, "dollarsWithoutHelpers": None})
 
+    def test_default_until_extends_when_waiting_crosses_utc_midnight(self):
+        import contextlib, importlib.machinery, importlib.util, io
+        next_day = "2026-12-23"
+        self.turn("Seat: Lead", "claudeAgent", "claudeAgent", usage(1, 0, 0, 0, "claude-a"), at=DAY + "T23:55:00.000Z")
+        t3_store.add(self.userdata.parent, TABLES + "provider_turns", provider_turn_id="u-after-midnight", thread_id="t2", provider_thread_id="p2", completed_at=None, payload_json="{}")
+        self.cost(bucket("claude", "claude-a", 1, 0, 0, 0, day=DAY, totals=(1, 0, 0, 0)),
+                  bucket("claude", "claude-a", 4, 0, 0, 0, day=next_day, totals=(2, 0, 0, 0)))
+        spec = importlib.util.spec_from_loader("role_cost_mod", importlib.machinery.SourceFileLoader("role_cost_mod", str(COMMAND)))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        days = iter([datetime.date.fromisoformat(DAY), datetime.date.fromisoformat(next_day)])
+        mod.today = lambda: next(days)
+        def finish_turn(thread):
+            self.assertEqual(thread, "t2")
+            self.sql("update %sprovider_turns set completed_at='%sT00:00:02.000Z', payload_json='%s' where provider_turn_id='u-after-midnight'"
+                     % (TABLES, next_day, json.dumps({"turnTokenUsage": usage(2, 0, 0, 0, "claude-a")})))
+            return 0
+        mod.wait_for_turns = finish_turn
+        buf = io.StringIO()
+        old_env, old_argv = os.environ.copy(), sys.argv[:]
+        try:
+            os.environ.update(PATH=str(self.bin), HOME=str(self.userdata.parent), T3CODE_HOME=str(self.userdata.parent))
+            sys.argv = ["role-cost", "--thread", "t2", "--after", DAY + "T23:54:00Z"]
+            with contextlib.redirect_stdout(buf):
+                code = mod.main()
+        finally:
+            os.environ.clear()
+            os.environ.update(old_env)
+            sys.argv[:] = old_argv
+        self.assertEqual(code, 0)
+        self.assertEqual((self.bin / "asked").read_text(), "usage cost --since %s --until %s\n" % (DAY, next_day))
+        self.assertEqual(json.loads(buf.getvalue()), {"dollars": 5.0, "dollarsWithoutHelpers": 5.0, "helpers": 0, "helperTokens": 0, "unpriced": [], "helperDollars": 0, "turns": 2, "turnsWithoutTokens": 0})
+
     def test_refuses_days_it_cannot_read(self):
         for args in (("--since", "yesterday"), ("--since", "2026-12-22", "--until", "2026-12-21")):
             with self.subTest(args):

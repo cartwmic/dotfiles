@@ -366,13 +366,19 @@ def today():
 def main():
     parser = argparse.ArgumentParser(prog="role-cost", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     for name, text in (("--since", "first UTC day"), ("--until", "last UTC day")):
-        parser.add_argument(name, metavar="DAY", type=datetime.date.fromisoformat, default=today(), help=text + ", YYYY-MM-DD (default: today)")
+        parser.add_argument(name, metavar="DAY", type=datetime.date.fromisoformat, default=None, help=text + ", YYYY-MM-DD (default: today)")
     parser.add_argument("--thread", metavar="ID", help="only this thread, as one line of JSON")
     parser.add_argument("--after", metavar="TIME", type=datetime.datetime.fromisoformat, help="with --thread: only turns that finished at or after TIME")
     days = parser.parse_args()
+    until_given = days.until is not None
     one = None
     if days.after and not (days.thread and days.after.tzinfo):
         parser.error("--after needs --thread, and a time with its zone")
+    now_day = today()
+    if days.since is None:
+        days.since = now_day
+    if days.until is None:
+        days.until = now_day
     if days.thread:
         after = days.after and days.after.astimezone(datetime.timezone.utc)
         days.since = after.date() if after else days.since
@@ -384,6 +390,8 @@ def main():
     try:
         if one:
             one["openTurns"] = wait_for_turns(one["thread"])
+            if not until_given:
+                days.until = max(days.until, today())
         try:   # T3 takes a few seconds, so the database is read meanwhile
             t3 = subprocess.Popen(["t3", "usage", "cost", "--since", str(days.since), "--until", str(days.until)],
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
