@@ -154,10 +154,21 @@ describe("one message until the reset", () => {
     assert.equal(run(now, { history: [...before, ...threeHoursAfter] }).allowances[0]!.perDay, 24);
   });
 
-  it("a missing reading keeps the mark until its reset has passed", () => {
+  it("a missing reading keeps the mark until its reset has passed, and still retries pending threads", () => {
     const marks = marksOf(first);
     assert.deepEqual(run(undefined, { marks }).marks, marks);
     assert.deepEqual(run(undefined, { marks, now: Date.parse(RESET) + 1 }).marks, {});
+    // A pending thread survives an unavailable reading and emits a retry notice only for that thread.
+    const key = first.notices[0]!.key;
+    const pendingMarks: Marks = { [key]: { ...first.notices[0]!.mark, pending: ["coord-thread"], pendingText: first.notices[0]!.text, pendingName: first.notices[0]!.name } };
+    const retried = run(undefined, { marks: pendingMarks });
+    assert.deepEqual(retried.notices.map((n) => [n.targets, n.text]), [[["coord-thread"], first.notices[0]!.text]]);
+    // An early reset drops a pending mark immediately, so a later shortage warns all targets again.
+    const afterFreeReset = run(reading(2), { marks: pendingMarks });
+    assert.deepEqual([afterFreeReset.marks, afterFreeReset.notices], [{}, []]);
+    const laterHigh = run(reading(95), { marks: afterFreeReset.marks });
+    assert.equal(laterHigh.notices.length, 1);
+    assert.equal(laterHigh.notices[0]!.targets, undefined);
   });
 });
 
@@ -168,7 +179,7 @@ describe("which reading is used", () => {
         const reading = t3(account(driver, [{ used: 100, ...window }], over));
         const r = run(reading);
         assert.deepEqual([texts(r), r.keep], [[], []]);
-        assert.deepEqual(r.allowances.map((a) => [a.state, a.why]), [["not known", why]]);
+        assert.deepEqual(r.allowances.map((a) => [a.state, a.why, a.perHour, a.mayUsePerHour, a.headroomPerHour]), [["not known", why, null, null, null]]);
         assert.equal(needsHub(reading, NOW), driver === "claudeAgent" || driver === "codex", driver);
       }
     }

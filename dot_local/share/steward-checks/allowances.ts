@@ -1,7 +1,7 @@
 // The weekly and monthly allowances T3 shows, and which of them need a warning. Pure: no I/O, no clock. allowance-check.ts gives it the readings, the kept history and what was already told.
 //
 // - A reading counts while it is at most 2 hours old and its reset has not passed. Five-hour allowances are left out: they come back by themselves.
-// - An allowance is "low" when it would run out before its reset at the pace of the last day (burn-rate.ts), or has less than 10% left with more than a day to go. It is "used up" at 0%. Both go by the exact number; only the number in the text is rounded.
+// - An allowance is "low" when it would run out before its reset at its recent pace (from two hours of readings after a reset, up to the last day, via burn-rate.ts), or has less than 10% left with more than a day to go. It is "used up" at 0%. Both go by the exact number; only the number in the text is rounded.
 // - One message per allowance until its reset, and one more when it is used up. A reset can come early (a free one was used): then the used share falls. That starts a new period, with no pace across the fall and no memory of the old message.
 import { createHash } from "node:crypto";
 import { burnRate, sameReset } from "./burn-rate.ts";
@@ -37,8 +37,16 @@ export interface Allowance {
   at: number;
   source: "t3" | "hub";
 }
-/** One warning that was sent. `usedPercent` follows the readings, so a fall shows. */
-export interface Mark { stage: "low" | "used up"; resetsAt: string; usedPercent: number }
+/** One warning that was sent (or still pending for some threads after a partial send). `usedPercent` follows the readings, so a fall shows. */
+export interface Mark {
+  stage: "low" | "used up";
+  resetsAt: string;
+  usedPercent: number;
+  /** Threads still waiting for this notice after a failed send; omitted once every target received it. */
+  pending?: string[];
+  pendingText?: string;
+  pendingName?: string;
+}
 export type Marks = Record<string, Mark>;
 
 /** One allowance as the log shows it. */
@@ -60,7 +68,7 @@ export interface Judged {
   ageMinutes?: number;
   source?: "t3" | "hub";
 }
-export interface Notice { key: string; mark: Mark; name: string; text: string }
+export interface Notice { key: string; mark: Mark; name: string; text: string; targets?: string[] }
 
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const textOf = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
@@ -219,14 +227,29 @@ export function judge({ now, t3, hub = [], history, marks, test = false }: Judge
   // Cursor shows one allowance under two names while they are equal: the plain one speaks for both, unless only one of them needs a warning.
   const equal = (x: Allowance, y: Allowance): boolean => x.driver === "cursor" && y.driver === "cursor" && x.account === y.account && x.kind === y.kind && x.usedPercent === y.usedPercent && x.resetsAt === y.resetsAt;
   const speaks = judged.filter(({ a, log }) => !judged.some(({ a: b, log: other }) => b !== a && equal(a, b) && log.state === other.state && (b.scope === "" ? a.scope !== "" : a.scope !== "" && b.scope < a.scope)));
-  const notices = speaks
+  const freshNotices = speaks
     .filter(({ a, log }) => (log.state === "low" && kept[a.key] === undefined) || (log.state === "used up" && kept[a.key]?.stage !== "used up"))
     .map(({ a, log, text }): Notice => ({ key: a.key, name: log.name, text, mark: { stage: log.state as Mark["stage"], resetsAt: a.resetsAt!, usedPercent: a.usedPercent } }));
+  const freshKeys = new Set(freshNotices.map((n) => n.key));
+  const retryNotices: Notice[] = [];
+  for (const [key, mark] of Object.entries(kept)) {
+    if (!mark.pending?.length || !mark.pendingText || freshKeys.has(key)) continue;
+    const current = speaks.find(({ a, log }) => a.key === key && log.state === mark.stage);
+    retryNotices.push({
+      key,
+      name: current?.log.name ?? mark.pendingName ?? key,
+      text: current?.text ?? mark.pendingText,
+      mark: { stage: mark.stage, resetsAt: mark.resetsAt, usedPercent: mark.usedPercent },
+      targets: mark.pending,
+    });
+  }
+  const notices = [...freshNotices, ...retryNotices];
 
+  const nullRates = { perDay: null, perHour: null, mayUsePerHour: null, headroomPerHour: null } as const;
   const unknown: Judged[] = [
-    ...(t3 === undefined ? [{ name: "what only T3 shows", state: "not known" as const, why: "T3 could not be read" }] : []),
-    ...fromT3Now.filter((a) => !known.has(a.key)).map((a): Judged => ({ name: `${ownerOf(a, fromT3Now)} ${[a.kind, a.scope, "allowance"].filter(Boolean).join(" ")}`, state: "not known", why: outdated(a, now) })),
-    ...(t3?.unread ?? []).filter((u) => !hub.some((h) => h.driver === u.driver)).map((u): Judged => ({ name: u.provider, state: "not known", why: "T3 has no reading" })),
+    ...(t3 === undefined ? [{ name: "what only T3 shows", state: "not known" as const, why: "T3 could not be read", ...nullRates }] : []),
+    ...fromT3Now.filter((a) => !known.has(a.key)).map((a): Judged => ({ name: `${ownerOf(a, fromT3Now)} ${[a.kind, a.scope, "allowance"].filter(Boolean).join(" ")}`, state: "not known", why: outdated(a, now), ...nullRates })),
+    ...(t3?.unread ?? []).filter((u) => !hub.some((h) => h.driver === u.driver)).map((u): Judged => ({ name: u.provider, state: "not known", why: "T3 has no reading", ...nullRates })),
   ];
   const least = [...speaks].sort((x, y) => x.log.left! - y.log.left!)[0];
   const testNotice: Notice = { key: "", name: "test", mark: { stage: "low", resetsAt: "", usedPercent: 0 }, text: `TEST: nothing is wrong, this only shows that allowance warnings arrive here. ${least?.amount ?? "No allowance could be read just now."}` };

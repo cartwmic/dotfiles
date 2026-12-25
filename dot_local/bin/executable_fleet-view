@@ -1335,6 +1335,8 @@ def allowances_lines(entry, now):
         resets = item.get("resetsAt")
         if isinstance(resets, str) and len(resets) >= 16:
             parts.append("resets %sZ" % resets[:16].replace("T", " "))
+        if is_num(item.get("ageMinutes")) and item["ageMinutes"] > 0:
+            parts.append("reading %dm old" % round(item["ageMinutes"]))
         if state != "ok":
             parts.append(state)
         detail = " (%s)" % ", ".join(parts) if parts else ""

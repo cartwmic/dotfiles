@@ -69,11 +69,13 @@ const expected = [
 ];
 same(messages, expected, 'one message from two hours after start, then one when it is used up');
 same(coordMessages, expected, 'the Coordinator receives the exact same warnings');
+const warnedRow = logRows().filter((r) => r.action === 'allowances' && r.outcome === 'warned')[0];
+same([warnedRow.allowances[0].perHour, warnedRow.allowances[0].mayUsePerHour, warnedRow.allowances[0].headroomPerHour], [1.5, 0.98, -0.52], 'hourly pace, budget and headroom are logged on the watchdog row');
 hour = 100;
 show({ driver: 'claudeAgent', used: 95, reset: 60 + 168 });
 const afterReset = await scan();
 same([afterReset.texts.length, afterReset.coord.length], [1, 1], 'a new message to both after the reset');
-same([row().outcome, row().warnings.length, row().allowances[0].left, row().allowances[0].mayUsePerHour], ['warned', 1, 5, 0.04], 'the warning, left share and budget rate are on the row');
+same([row().outcome, row().warnings.length, row().allowances[0].left, row().allowances[0].perHour, row().allowances[0].mayUsePerHour, row().allowances[0].headroomPerHour], ['warned', 1, 5, null, 0.04, null], 'the warning, left share and rate fields are on the row');
 """)
 
     def test_below_ten_percent_is_told_and_five_hours_old_or_short_allowances_are_not(self):
@@ -139,13 +141,33 @@ hour = 1;
 setSendMode('not coord-thread');
 const partial = await scan();
 same([row().outcome, partial.texts.length], ['not-sent', 1], 'Main got it, Coordinator failed -> not-sent');
+// Even if the next reading is stale/unavailable, the Coordinator retry still delivers without duplicating Main.
 hour = 2;
+show({ driver: 'codex', used: 95, reset: 100, age: 3 });
 setSendMode('ok');
 const retried = await scan();
-same([row().outcome, retried.texts.length, retried.coord.length], ['warned', 0, 1], 'retry sends only to Coordinator without duplicating Main');
+same([row().outcome, retried.texts.length, retried.coord.length], ['warned', 0, 1], 'retry sends only to Coordinator even when reading is stale');
 hour = 3;
+show({ driver: 'codex', used: 95, reset: 100 });
 const quiet = await scan();
 same([quiet.texts, quiet.coord], [[], []], 'once to each');
+// Partial failure followed by an early reset clears the partial mark, so a later shortage warns both Main and Coordinator.
+hour = 4;
+show({ driver: 'codex', used: 2, reset: 100 });
+await scan();
+hour = 5;
+show({ driver: 'codex', used: 92, reset: 100 });
+setSendMode('not coord-thread');
+const partial2 = await scan();
+same([row().outcome, partial2.texts.length], ['not-sent', 1], 'second partial send');
+hour = 6;
+show({ driver: 'codex', used: 2, reset: 100 }); // free reset drops the pending mark
+await scan();
+hour = 7;
+show({ driver: 'codex', used: 94, reset: 100 });
+setSendMode('ok');
+const bothAgain = await scan();
+same([bothAgain.texts.length, bothAgain.coord.length], [1, 1], 'after free reset, both Main and Coordinator get the new warning');
 hour = 20;
 show({ driver: 'codex', used: 100, reset: 100 });
 const empty = await scan();
