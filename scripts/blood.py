@@ -182,8 +182,13 @@ def cmd_apply(source_dir: Path, install_tool: bool) -> int:
     if not cc_ok:
         # Still clean up reverted binaries when clang is absent.
         removed = reconcile_removed(installed_path, out_bin, present_names)
-        print(f"[blood] WARN: {cc_detail}; skipping Blood builds (install with: {clang_hint()})", file=sys.stderr)
-        log_jsonl("install.jsonl", "blood_apply", "skipped-no-clang", start_ms, blood_version=ver, removed=removed, error=cc_detail)
+        skipped = [p.name for p in pkgs]
+        skip_note = f" ({', '.join(skipped)})" if skipped else ""
+        print(
+            f"[blood] WARN: {cc_detail}; skipping Blood builds{skip_note} — Python fallback commands stay in place (install with: {clang_hint()})",
+            file=sys.stderr,
+        )
+        log_jsonl("install.jsonl", "blood_apply", "skipped-no-clang", start_ms, blood_version=ver, skipped=skipped, removed=removed, error=cc_detail)
         return 0
 
     if not pkgs:

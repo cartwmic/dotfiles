@@ -1,6 +1,7 @@
 """The rules the SKILL.md of designing-the-smallest-version states in prose, pinned so an edit cannot drop them.
 Run: python3 -I tests/designing-the-smallest-version/test_skill_text.py"""
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -77,17 +78,31 @@ class DesignMatrixProfileIsolation(unittest.TestCase):
                         self.assertNotIn(forbid, out, (label, name))
 
         py_rel = ".local/share/agent-harness/canonical/skills/designing-the-smallest-version/scripts/design_matrix.py"
-        for label, profile, data, expect_py in (
-            ("personal-desktop", "personal", {"chezmoi": {"os": "linux"}}, False),
-            ("personal-container", "personal", {"chezmoi": {"os": "linux"}, "container": {"enabled": True}}, True),
-            ("work", "axon-work-computer", {**WORK_DATA, "chezmoi": {"os": "darwin"}}, True),
+        shim_rel = ".local/bin/design-matrix"
+        for label, profile, data, expect_shim in (
+            ("personal-desktop", "personal", {"chezmoi": {"os": "linux"}}, True),
+            ("personal-container", "personal", {"chezmoi": {"os": "linux"}, "container": {"enabled": True}}, False),
+            ("work", "axon-work-computer", {**WORK_DATA, "chezmoi": {"os": "darwin"}}, False),
         ):
             cm = source_tree.ScratchChezmoi(profile)
             managed = set(cm.run("managed", "--override-data", json.dumps(data), "--path-style=relative", text=True, check=True).stdout.splitlines())
-            if expect_py:
-                self.assertIn(py_rel, managed, label)
+            # Python copy stays in place on every profile so no machine loses design-matrix if Clang 16+ is missing.
+            self.assertIn(py_rel, managed, label)
+            if expect_shim:
+                self.assertIn(shim_rel, managed, label)
             else:
-                self.assertNotIn(py_rel, managed, label)
+                self.assertNotIn(shim_rel, managed, label)
+
+        # Fallback shim runs design_matrix.py cleanly when no Blood binary is built.
+        shim = ROOT / "dot_local/bin/executable_design-matrix"
+        self.assertTrue(shim.is_file() and os.access(shim, os.X_OK))
+        r_fb = subprocess.run(
+            [str(shim), "--help"],
+            capture_output=True, text=True, timeout=60,
+            env={**os.environ, "DESIGN_MATRIX_SCRIPT": str(SKILL_DIR / "scripts/design_matrix.py")},
+        )
+        self.assertEqual(r_fb.returncode, 0, r_fb.stderr)
+        self.assertIn("design_matrix", r_fb.stdout)
 
 
 if __name__ == "__main__":
