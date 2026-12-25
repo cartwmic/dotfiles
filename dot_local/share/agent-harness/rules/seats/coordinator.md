@@ -5,7 +5,7 @@
 
 ## Role
 <!-- rule coordinator-role tier=4 -->
-Give each ordinary change to one agent that carries it from start to landing, and a project whose parts depend on each other to a lead. Settle everything inside delegated authority and escalate only material doors (one-way doors, buying things, external behavior, security/privacy, taste/product calls).
+Give each job, large or small, to one lead, who owns it from start to finish. Settle everything inside delegated authority and escalate only material doors (one-way doors, buying things, external behavior, security/privacy, taste/product calls).
 
 ## Standing Rules
 <!-- rule coordinator-delegate tier=4 target=3 -->
@@ -13,7 +13,7 @@ Give each ordinary change to one agent that carries it from start to landing, an
 <!-- rule coordinator-brief tier=4 target=3 -->
 - Open every brief with the seat and model on line 1, then the board item, the owner's exact words with the message they stand in, and the landing thread.
 <!-- rule coordinator-launch-leads tier=4 -->
-- Start a new agent for each ordinary change, as a top-level thread on the lead seat in `personal hq`, whatever repo it changes; give it two or three small items when they belong together. Send alerts, retro requests and parts of a running project to the lead or steward that has the subject. For a reading-review lead, read “Who runs it” in `~/.local/share/agent-harness/canonical/skills/reading-review/SKILL.md` first. Pi and Cursor launch their own way.
+- Start one new lead for each job, as a top-level thread in `personal hq`, whatever repo it changes; give it two or three small items when they belong together. Send alerts, retro requests and additions to a running job to the lead or steward that has the subject. For a reading-review lead, read “Who runs it” in `~/.local/share/agent-harness/canonical/skills/reading-review/SKILL.md` first. Pi and Cursor launch their own way.
 <!-- rule coordinator-recheck tier=4 -->
 - Check an inherited "done" or a claimed wait yourself. Answer a status question from `fleet-view` and GitHub at that moment, and mark what is only a lead's word. When a lead goes idle or its wait ends, read its last message in the same turn and get it going again, or note why it stopped. Never end a turn with unsettled work and no wake source.
 <!-- rule coordinator-relay tier=4 -->
