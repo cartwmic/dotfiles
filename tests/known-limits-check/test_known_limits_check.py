@@ -122,6 +122,11 @@ class KnownLimitsCheck(unittest.TestCase):
     # -- the blind design's 44-row conformance table (amendments applied where noted) --------
 
     ROWS = [
+        ("open fence before section", "~~~\nexample\n## Known limits\nNone\n## Notes\nThere are known limits here.\n",
+         1, ["fence never closes", "appears outside"]),
+        ("quoted section", "~~~md\n## Known limits\nNone\n## Notes\n~~~\n", 0, []),
+        ("after quoted section", "~~~md\n## Known limits\nNone\n## Notes\n~~~\nThere are known limits here.\n",
+         1, ["appears outside"]),
         ("no section", "## Summary\n\nFix the parser.\n", 0, []),
         ("ends at next heading", "## Summary\nx\n\n## Known limits\n\n- Slow. Follow-up: PROJ-12"
          "\n- No Windows. Accepted as permanent\n\n## Proven\nran it\n", 0, []),
@@ -260,13 +265,6 @@ class KnownLimitsCheck(unittest.TestCase):
     def test_a_fence_with_ordinary_prose_is_skipped(self):
         text = "## Summary\n```\nB is slow and untracked.\n```\n"
         self.assertEqual(run("--body-file", self.body(text)).returncode, 0)
-
-    def test_unclosed_fence_before_section(self):
-        body = "## Summary\n~~~\nexample\n## Known limits\nNone\n## Notes\nThere are known limits here.\n"
-        out = run("--body-file", self.body(body))
-        self.assertEqual(out.returncode, 1, out.stderr)
-        self.assertIn("fence never closes", out.stderr)
-        self.assertIn("appears outside", out.stderr)
 
     def test_an_unclosed_fence_is_an_error(self):
         out = run("--body-file", self.body("## Summary\n```\nnever closes\n"))

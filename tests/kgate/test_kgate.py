@@ -2648,6 +2648,19 @@ class Black(unittest.TestCase):
         self.assertIn("kill -9 %d" % stubborn.pid, done.stdout)
         self.assertIsNone(stubborn.poll())
 
+    def test_retry_ended_legacy_job_without_namespace(self):
+        for via in ("cancel", "startup"):
+            with self.subTest(via=via):
+                name = "kgate-1700000001-11" + str(int(via == "cancel"))
+                self.dead_entry(name, None, pidns=False)
+                with (self.state / "kgate" / "log.jsonl").open("a") as log:
+                    log.write(json.dumps({"id": name, "exit": 143, "cleanup": False}) + "\n")
+                done = self.kgate("cancel", name) if via == "cancel" else self.kgate("--", "true")
+                self.assertEqual(done.returncode, 0, done.stdout)
+                self.assertIn("pod/" + name, [x for d in self.deletes() for x in d])
+                self.assertFalse((self.active() / (name + ".json")).exists())
+                self.assertEqual(len(self.reaped(name)), 1)
+
     def test_cancel_preserves_clients_outside_its_view(self):
         for locked in (False, True):
             with self.subTest(locked=locked):
@@ -2660,8 +2673,11 @@ class Black(unittest.TestCase):
                         entry.write_text(json.dumps({**json.loads(entry.read_text()), "locked": True}))
                     listing = self.kgate("cancel", "--list")
                     result = self.kgate("cancel", name)
+                    self.assertEqual(listing.returncode, 0, listing.stdout)
+                    self.assertIn(name, listing.stdout)
                     self.assertNotIn("client gone", listing.stdout)
-                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(result.returncode, 69, result.stdout)
+                    self.assertIn("cannot verify", result.stdout)
                     self.assertTrue(entry.exists())
                     self.assertFalse(self.deletes())
 
@@ -7245,6 +7261,21 @@ class SshMux:
         folder = Path(next(iter(paths))).parent
         self.assertFalse(folder.exists(), "no socket or folder is left: %s" % folder)
         return working, closing
+
+    def test_nodes_termination_closes_pending_probe(self):
+        (self.bin / "ssh").write_text(FAKE_SSH.replace('log({"probe": host})', 'log({"probe": host}); time.sleep(15)'))
+        proc = self.kgate_popen("nodes", host="u@one,u@two")
+        self.addCleanup(lambda: (proc.poll() is None and os.killpg(proc.pid, 9), proc.wait(), proc.stdout.close()))
+        deadline = time.monotonic() + 10
+        while not self.calls() and proc.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(self.calls())
+        folder = Path(next(iter(self.control_paths(self.ssh_calls())))).parent
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+        os.killpg(proc.pid, signal.SIGTERM)
+        proc.communicate(timeout=20)
+        self.assertFalse(folder.exists())
+        self.assertEqual(proc.returncode, 143)
 
     def test_failed_nodes_lookup_also_closes_connections(self):
         done = self.job("nodes", host="u@one-down,u@two", env={"FAKE_NODES_FAIL": "1"})

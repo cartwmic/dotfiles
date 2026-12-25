@@ -310,16 +310,20 @@ def stray_scan(lines, section, errors):
     fence_opener = None
     pieces = []
     shaped = {}  # line number -> (kind, detail), for lines the phrase scan must classify
+    def closes_fence(text):
+        stripped = text.strip()
+        return stripped.startswith(fence_char * fence_len) and set(stripped) <= {fence_char}
+
     for i, (no, t) in enumerate(lines):
-        if in_fence and section and i == section["start_idx"]:
+        if (in_fence and section and i == section["start_idx"]
+                and not any(closes_fence(line) for _, line in lines[i + 1:])):
             errors.append((fence_opener, "fence never closes before the Known limits section"))
             in_fence = False
         if i in skip:
             pieces.append((no, ""))
             continue
         if in_fence:
-            s = t.strip()
-            if s.startswith(fence_char * fence_len) and set(s) <= {fence_char}:
+            if closes_fence(t):
                 in_fence = False
                 pieces.append((no, ""))
                 continue
