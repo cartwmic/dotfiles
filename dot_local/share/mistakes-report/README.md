@@ -37,16 +37,17 @@ It is empty by default, and then the page says "not set up". The template `mista
 | `Counted by: agent-check CHECK` | The refusals of that small-model check, likewise. |
 | `Counted by: seen` | The lines that start with `Seen again:`, by the time of the comment. `Seen again (3):` counts as three. |
 | `. Harm: high` after any of these | The failure is ranked before the others that happened this week. |
+| `Given to: THREAD` | An agent has it now. A case from before this line belongs to an earlier repair and does not count for this one. |
 | `Has a case: NAME` | An agent case tests for this failure. The name does not reach the page. |
 | `Count fell: N to M` | Written by `plane-item transition` when it finishes the item, from the newest published run's record (`fell` in `runs.jsonl`). It refuses an item with a `Counted by:` line that this record has not seen fall. |
 
-The newest `Counted by:` line counts. A failure with none is "not counted yet". A line that starts with `Counted by:` and has another form, and a comment with no readable time, are skipped and the page says how many. A rule that no log names is "not measured", not 0: it may be misspelled.
+The newest `Counted by:` line counts, and it corrects a wrong one before it. A failure with none is "not counted yet". A line that starts with `Counted by:` and has another form, and a comment with no readable time, are skipped and the page says how many. A rule that no log names is "not measured", not 0: it may be misspelled.
 
 | Number | Meaning |
 |---|---|
 | Order | What happened this week comes before what did not; then high harm, then this week's count. A finished item is ranked only when it came back. |
-| Fell | This week's count is lower than the worst of the four weeks before its newest `Has a case:` line, and that line is at least a week old. An item that is in work again needs a new case. |
-| Next to repair | The first in that order that happened this week. An item of the group `started` holds it back until it fell. For each such item the page says what to do: finish it, give it out again, or wait. The Monday job (`stewards.ts`) sends these sentences, which the command prints as `todo:` lines, to the Coordinator. |
+| Fell | An item that is not finished did not happen this week, or less often than in the worst of the four weeks before its case, without the time before it was last finished. The case is at least a week old. |
+| Next to repair | The first in that order that happened this week. An item of the group `started` holds it back until it fell; one whose count is not measured holds nothing back. For each such item the page says what to do: finish it, give it out again, or wait. The Monday job (`stewards.ts`) sends these sentences, which the command prints as `todo:` lines, to the Coordinator. |
 | "Has not moved for a week" | The first failure in that order that happened this week happened at least as often as the week before, also while it is being repaired. Nothing is said when it did not happen or was not measured the week before: a failure that is new this week had no week to move in. |
 | "Came back" (a finished item) | It happened this week after it was finished, more often than the M of its `Count fell: N to M`. The date is that of the comment `plane-item transition` writes when it finishes an item. An item finished by hand in Plane has none: the page then lists it apart. |
 | Right answers of each agent | From the rows of `agent-ops/workflows.jsonl` with the workflow `agent-cases` and the action `case`. Runs that were `right`, of those that were `right` or `wrong`, in the newest version that was run in that time. A version is as new as its first run. Control cases count like the others. |

@@ -28,6 +28,7 @@ COUNTED = re.compile(r"Counted by: (?:(guard|agent-check) (\S+?)|(seen))(\. Harm
 BEFORE = 4                    # weeks before a case, the worst of which a repair is measured against
 FELL = re.compile(r"Count fell: \d+ to (\d+)\b.*")
 HAS_CASE = re.compile(r"Has a case: \S.*")
+GIVEN = "Given to:"
 SEEN = re.compile(r"Seen again(?: \((\d{1,4})\))?:")
 DONE = "What the owner now has, checked against their words:"      # plane-item writes this comment when it finishes an item; `show` gives no other date for that
 DECIDES = "The owner decides whether this goes on."
@@ -107,11 +108,11 @@ def read_cases(where, now, lines=pw.file_lines):
 # ---------- the board (pure) ----------
 
 Failure = namedtuple("Failure", "key title group how harm seen case done low bad")
-# how: (kind, rule), or None. seen: the times of `Seen again:`, a time stands as often as its comment says. case: when the newest case was named, None in work again without a new one. done: when it was last finished. low: the lower count it was finished with. bad: lines and comments that could not be read; None: the item itself
+# how: (kind, rule), or None. seen: the times of `Seen again:`, a time stands as often as its comment says. case: when the newest case was named, None when that was before it was last given out or finished: it belongs to an earlier repair. done: when it was last finished. low: the lower count it was finished with. bad: lines and comments that could not be read; None: the item itself
 
 
 def pick_failure(child, comments):
-    how, harm, seen, cases, done, low, bad, rows = None, False, [], [], None, 0, 0, []
+    how, harm, seen, cases, done, given, low, bad, odd, rows = None, False, [], [], None, None, 0, 0, 0, []
     for c in comments or ():
         try:
             rows.append((pw.when(c["created_at"]), c["text"].strip()))
@@ -122,16 +123,19 @@ def pick_failure(child, comments):
         for line in map(str.strip, text.splitlines()):
             m = SEEN.match(line)
             seen += [t] * int(m[1] or 1) if m else []
+            given = t if line.startswith(GIVEN) else given
             m = COUNTED.fullmatch(line)
             if m:
+                odd = 0                         # the line that was wrong is corrected
                 how, harm = (m[1] or m[3], m[2] or ""), bool(m[4])
-            bad += line.startswith("Counted by:") and not m
+            odd += line.startswith("Counted by:") and not m
             cases += [t] if HAS_CASE.fullmatch(line) else []
             m = FELL.fullmatch(line)
             low = int(m[1]) if m else low
     case = max(cases, default=None)
-    case = None if case and done and case < done and child["group"] != "completed" else case
-    return Failure(child["key"], str(child["title"]), child["group"], how, harm, seen, case, done, low, None if comments is None else bad)
+    begun = [t for t in (given, done) if t] if child["group"] != "completed" else []
+    case = None if case and begun and case < max(begun) else case
+    return Failure(child["key"], str(child["title"]), child["group"], how, harm, seen, case, done, low, None if comments is None else bad + odd)
 
 
 def tally(f, logs, rails, name, w):
@@ -157,35 +161,38 @@ def worst(cells):
 
 
 def fell(this, was):
-    return not this["gap"] and not was["gap"] and this["value"] < was["value"]
+    """Also when it did not happen at all, whatever is known of before: a rare failure can have a quiet month before its case."""
+    return not this["gap"] and (this["value"] == 0 or not was["gap"] and this["value"] < was["value"])
 
 
-def handing_out(ranked, top, cased):
-    """What the Coordinator now does, a sentence each. One repair at a time: an item in work holds the next one back until its count has been lower for a week since its case."""
+def handing_out(ranked, cased):
+    """What the Coordinator now does, a sentence each. One repair at a time: an item in work holds the next one back until it fell. One that cannot be measured holds nothing back."""
     out, held, was_of = [], False, {f.key: (c, was) for f, c, was in cased}
     for f, cells in ranked:
         if f.group != "started":
             continue
         name, (this, was) = "“%s” (%s)" % (f.title, f.key), was_of.get(f.key, (None, None))
-        if this and fell(this, was):
-            out.append("%s fell from %d to %d in the week after its repair: finish it with plane-item." % (name, was["value"], this["value"]))
-            continue
-        held = True
-        if this and this["gap"] or was and was["gap"]:
-            out.append("%s has its case, and whether it fell is not measured: look at it and decide whether it is finished." % name)
-        elif this:
-            out.append("%s has its case and did not fall (%s this week, %s in the worst of the four weeks before the case): its repair did not work, give it to an agent again." % (name, times(this["value"]), times(was["value"])))
-        else:
+        if not this:
+            held = True
             out.append("%s is being repaired. Nothing else is started until its case is there and it has fallen." % name)
-    if top and not held and top[0].group != "started":
-        out.append("Next to repair: “%s” (%s)." % (top[0].title, top[0].key))
+        elif fell(this, was):
+            out.append("%s fell from %d to %d in the week after its repair: finish it with plane-item." % (name, was["value"] or 0, this["value"]))
+        elif this["gap"] or was["gap"]:
+            out.append("%s has its case, but whether it fell is not measured: correct its “Counted by:” line." % name)
+        else:
+            held = True
+            out.append("%s has its case and did not fall (%s this week, %s in the worst of the four weeks before the case): its repair did not work, give it out again." % (name, times(this["value"]), times(was["value"])))
+    waiting = next((f for f, cells in ranked if cells["this"]["value"] and f.group != "started"), None)
+    if waiting and not held:
+        out.append("Next to repair: “%s” (%s)." % (waiting.title, waiting.key))
     return out
 
 
 def board(items, logs, wins, now):
     """items: as read_board() gives them."""
     failures = [pick_failure(*item) for item in items]
-    before = {(f.case, n): (f.case - (n + 1) * pw.WEEK, f.case - n * pw.WEEK) for f in failures if f.case and f.case < wins["this"][0] for n in range(BEFORE)}
+    before = {(f.key, n): (max(f.case - (n + 1) * pw.WEEK, f.done or f.case - BEFORE * pw.WEEK), f.case - n * pw.WEEK) for f in failures if f.case and f.case < wins["this"][0] and f.group != "completed" for n in range(BEFORE)}
+    before = {k: w for k, w in before.items() if w[0] < w[1]}         # only what happened since it was last finished: an earlier repair is not this one's
     since = {f.done: (max(f.done, wins["this"][0]), now + timedelta(seconds=1)) for f in failures if f.done and f.group == "completed"}
     windows = {**wins, **{("case", t): w for t, w in before.items()}, **{("done", t): w for t, w in since.items()}}
     kinds = {id(logs["guard"]): "guard", id(logs["models"]): "agent-check"}
@@ -198,11 +205,11 @@ def board(items, logs, wins, now):
     ranked = sorted((r for r in rows if r[0].group != "completed" or r[0] in open_again), key=lambda r: (not count(r[1]), not r[0].harm, bool(r[1]["this"]["gap"]), -count(r[1]), r[0].title))
     top = next((r for r in ranked if count(r[1])), None)
     stuck = top and 0 < count(top[1], "last") <= count(top[1])
-    cased = [(f, cells["this"], worst([tally(f, logs, rails, ("case", (f.case, n)), before[f.case, n]) for n in range(BEFORE)])) for f, cells in rows if (f.case, 0) in before]
+    cased = [(f, cells["this"], worst([tally(f, logs, rails, ("case", (f.key, n)), before[f.key, n]) for n in range(BEFORE) if (f.key, n) in before])) for f, cells in rows if (f.key, 0) in before]
     return {"ranked": ranked, "back": back, "undated": [f.title for f, c in rows if f.group == "completed" and not f.done and count(c)], "stuck": top if stuck else None,
-            "todo": handing_out(ranked, top, cased),
+            "todo": handing_out(ranked, cased),
             "finished": sorted((r for r in rows if r[0].group == "completed" and r[0] not in open_again), key=lambda r: (-count(r[1]), -count(r[1], "last"), r[0].title)),
-            "fell": {f.key: [was["value"], c["value"]] for f, c, was in cased if fell(c, was)},
+            "fell": {f.key: [was["value"] or 0, c["value"]] for f, c, was in cased if fell(c, was)},
             "returned": [f.title for f in open_again if f.case],
             "unknown": [f.title for f, cells in rows if f.group == "completed" and f.case and cells["this"]["gap"] and f.bad is not None] + [f.title for f in failures if f.bad is None], "bad": sum(f.bad or 0 for f in failures)}
 
@@ -355,7 +362,7 @@ def render(b, why, a, added, since):
                 "<tr><td><strong>%s</strong>%s</td><td>%s</td><td>%s</td></tr>" % (h(f.title), '<br><span class="small">%s</span>' % note if note else "", show(c["this"]), show(c["last"]))
                 for rows, finished in ((b["ranked"], False), (b["finished"], True)) for f, c in rows for note in ["finished" if finished else "high harm" if f.harm else ""]))
             out.append('<p class="small">Those that happened this week come first: high harm, then the most frequent.</p>')
-            out += ["<p>%s</p>" % h(x) for x in b["todo"] or ["Nothing to repair: no failure on the list happened this week." if all(not c["this"]["gap"] for _, c in b["ranked"]) else "Nothing to give out: no failure that could be counted happened this week."]]
+            out += ["<p>%s</p>" % h(x) for x in b["todo"] or ["Nothing to repair: no open failure happened this week, and no finished one came back." if all(not c["this"]["gap"] for _, c in b["ranked"]) else "Nothing to give out: no failure that could be counted happened this week."]]
         else:
             out.append("<p>No open failure is on the board.</p>")
         out += ["<p>“%s” came back: %s this week after it was finished on %s.</p>" % (h(f.title), times(c["value"]), pw.day(f.done)) for f, c in b["back"]]

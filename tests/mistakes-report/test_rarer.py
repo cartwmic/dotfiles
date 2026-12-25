@@ -81,6 +81,9 @@ def page(b, why="", a=NO_AGENTS, added=pw.cell(3)):
     return " ".join(htmllib.unescape(re.sub(r"<[^>]+>", " ", rarer.render(b, why, a, added, ""))).split())
 
 
+BUSY = ({"key": "WORK-8", "title": "busy", "group": "unstarted"}, item("busy", (20, "Counted by: guard r"))[1])
+
+
 class BoardTest(unittest.TestCase):
     def test_each_failure_has_its_count_of_both_weeks_the_most_frequent_first(self):
         b = board([item("few", (20, "Counted by: guard few-rule")), item("many", (20, "Counted by: agent-check many-check")),
@@ -141,11 +144,31 @@ class BoardTest(unittest.TestCase):
     def test_a_repair_that_landed_is_finished_or_given_out_again_and_then_the_next_one_starts(self):
         def todo(*days, case=9):
             mine = item("mine", (30, "Counted by: guard q"), (case, "Has a case: x"), group="started")
-            return board([mine, item("busy", (20, "Counted by: guard r"))], guard=refusals("q", 60, 10, 11, 12, *days) + refusals("r", 1))["todo"]
-        self.assertEqual(todo(1), ["“mine” (WORK-9) fell from 3 to 1 in the week after its repair: finish it with plane-item.", "Next to repair: “busy” (WORK-9)."])
-        self.assertEqual(todo(1, 2, 3), ["“mine” (WORK-9) has its case and did not fall (3 times this week, 3 times in the worst of the four weeks before the case): its repair did not work, give it to an agent again."])
+            return board([mine, BUSY], guard=refusals("q", 60, 10, 11, 12, *days) + refusals("r", 1))["todo"]
+        self.assertEqual(todo(1), ["“mine” (WORK-9) fell from 3 to 1 in the week after its repair: finish it with plane-item.", "Next to repair: “busy” (WORK-8)."])
+        self.assertEqual(todo(1, 2, 3), ["“mine” (WORK-9) has its case and did not fall (3 times this week, 3 times in the worst of the four weeks before the case): its repair did not work, give it out again."])
         self.assertEqual(len(todo(1, case=3)), 1, "the first week after the case says nothing yet")
         self.assertIn("is being repaired", todo(1, case=3)[0])
+
+    def test_the_next_one_is_named_also_when_the_finished_one_is_still_the_most_frequent(self):
+        mine = item("mine", (30, "Counted by: guard q"), (9, "Has a case: x"), group="started")
+        b = board([mine, BUSY], guard=refusals("q", 60, *[10] * 9, 1, 2, 3) + refusals("r", 1))
+        self.assertEqual([x.split(":")[0] for x in b["todo"]], ["“mine” (WORK-9) fell from 9 to 3 in the week after its repair", "Next to repair"])
+
+    def test_one_that_was_given_out_again_is_not_given_out_a_second_time(self):
+        def todo(*more):
+            return board([item("a", (90, "Counted by: guard r"), (40, "Given to: one"), (20, "Has a case: x"), *more, group="started")], guard=refusals("r", 60, 21, 1, 2))["todo"][0]
+        self.assertIn("give it out again", todo())
+        self.assertIn("is being repaired", todo((6, "Given to: two")))
+
+    def test_a_repair_that_cannot_be_measured_holds_nothing_back_and_a_rare_one_can_be_finished(self):
+        busy = BUSY
+        def todo(*comments):
+            b = board([item("a", *comments, (9, "Has a case: x"), group="started"), busy], guard=refusals("r", 1))
+            return b["todo"], b["fell"]
+        said, fell = todo((30, "Counted by: guard misspelled"))
+        self.assertEqual((["correct its" in said[0], said[1][:14]], fell), ([True, "Next to repair"], {}))
+        self.assertEqual(todo((30, "Counted by: sean"), (29, "Counted by: seen"))[1], {"WORK-9": [0, 0]}, "the wrong line was corrected, and it never happened again")
 
     def test_what_fell_is_measured_against_the_worst_week_before_and_a_new_repair_needs_a_new_case(self):
         def fell(*comments, group="started"):
@@ -153,7 +176,8 @@ class BoardTest(unittest.TestCase):
         self.assertEqual(fell((9, "Has a case: x")), {"WORK-9": [3, 1]}, "the week just before the case was quiet")
         done = (20, "What the owner now has, checked against their words: x")
         self.assertEqual(fell((22, "Has a case: x"), done), {})
-        self.assertEqual(fell((22, "Has a case: x"), done, (9, "Has a case: y")), {"WORK-9": [3, 1]})
+        self.assertEqual(fell((22, "Has a case: x"), done, (9, "Has a case: y")), {}, "the three were before it was finished: not this repair's")
+        self.assertEqual(fell((22, "Has a case: x"), done, group="completed"), {}, "the page that says it came back cannot close it again")
 
     def test_one_comment_can_say_that_it_happened_several_times(self):
         self.assertEqual(shown(board([item("one comment", (1, "Counted by: seen. Harm: high\nSeen again (3): in one day"))])), [("one comment", 3, 0)])
