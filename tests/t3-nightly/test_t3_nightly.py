@@ -266,8 +266,7 @@ class Checks(Case):
             self.assertEqual(self.job.reason(jobs, volumes, [replica()], "here", backup), "a backup runs")
 
     def test_a_running_backup_of_this_computer_is_seen(self):
-        """The real question to systemd, for the real unit. A oneshot unit is "activating" while it runs, and `is-active` calls that no."""
-        self.assertIn("Type=oneshot", (ROOT / "dot_config/systemd/user/mac-backup.service").read_text())
+        """The real question to systemd, for the real unit (installed from the homelab repo as Type=oneshot). A oneshot unit is "activating" while it runs, and `is-active` calls that no."""
         world, tool = self.job.World(), self.home / "bin/systemctl"
         world.at_its_hour = True
         volumes = {"items": [{"metadata": {"name": "v1"}, "status": {}}]}
