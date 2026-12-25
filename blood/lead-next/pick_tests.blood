@@ -9,8 +9,8 @@ priv fn rot() -> Vec<RotationEntry> {
     ]
 }
 
-priv fn al(driver: str, key: str, left: f64, headroom: Option<f64>, may_use: Option<f64>, session_left: Option<f64>, session_reset: Option<str>) -> AllowanceRow {
-    AllowanceRow { key: key.clone(), driver: driver.clone(), kind: "weekly", scope: "", state: "ok", left: .Some(left), may_use_per_hour: may_use, headroom_per_hour: headroom, session_left, session_resets_at: session_reset.clone() }
+priv fn al(driver: str, key: str, left: f64, headroom: Option<f64>, may_use: Option<f64>, session_left: Option<f64>, session_reset: Option<str>, resets_at: Option<str>, age_minutes: Option<f64>) -> AllowanceRow {
+    AllowanceRow { key: key.clone(), driver: driver.clone(), kind: "weekly", scope: "", state: "ok", left: .Some(left), may_use_per_hour: may_use, headroom_per_hour: headroom, session_left, session_resets_at: session_reset.clone(), resets_at: resets_at.clone(), age_minutes }
 }
 
 priv fn qi(key: str, priority: str, td: Option<str>, sd: Option<str>, labels: Vec<str>, created: str) -> QueueItem {
@@ -37,9 +37,9 @@ test "rank_waiting orders deadlines, urgent, then oldest waiting, skipping owner
 test "Dec 25 06:58Z replay picks Google (+0.74) over Claude (+0.23) and Codex (-3.94)" {
     let now_ns = std.time.parse_rfc3339("2026-12-25T06:58:00Z")?.ns
     let allowances: Vec<AllowanceRow> = [
-        al("claudeAgent", "kc", 16.0, .Some(0.23), .Some(0.84), .Some(80.0), .None),
-        al("antigravity", "kg", 54.4, .Some(0.74), .Some(1.39), .Some(50.0), .None),
-        al("codex", "kx", 13.0, .Some(-3.94), .Some(0.33), .Some(90.0), .None),
+        al("claudeAgent", "kc", 16.0, .Some(0.23), .Some(0.84), .Some(80.0), .None, .Some("2026-12-26T02:00:00Z"), .Some(2.0)),
+        al("antigravity", "kg", 54.4, .Some(0.74), .Some(1.39), .Some(50.0), .None, .Some("2026-12-26T22:04:19Z"), .Some(2.0)),
+        al("codex", "kx", 13.0, .Some(-3.94), .Some(0.33), .Some(90.0), .None, .Some("2026-12-26T22:21:07Z"), .Some(2.0)),
     ]
     let rep = pick_next([qi("AGENT-623", "medium", .Some("2026-12-28"), .None, [], "2026-12-24T23:50:00Z")], rot(), allowances, Set.new(), Map.new(), "2026-12-25", now_ns, .Some("2026-12-25T06:58:00Z"))
     let .Some(p) = rep.pick else { assert false; return }
@@ -47,54 +47,56 @@ test "Dec 25 06:58Z replay picks Google (+0.74) over Claude (+0.23) and Codex (-
     assert std.json.encode(rep).contains("\"AGENT-623\"")
 }
 
-test "hard-build skips to next normal item when Claude has no room while Neon has room" {
-    let now_ns = std.time.parse_rfc3339("2026-12-25T07:00:00Z")?.ns
+test "hard-build skips to normal item when Claude reading is stale (>2h via ageMinutes) or past weekly reset" {
+    let now_ns = std.time.parse_rfc3339("2026-12-25T07:15:00Z")?.ns
     let allowances: Vec<AllowanceRow> = [
-        al("claudeAgent", "kc", 16.0, .Some(-1.2), .Some(0.84), .Some(80.0), .None),
-        al("antigravity", "kg", 54.4, .Some(0.74), .Some(1.39), .Some(50.0), .None),
+        al("claudeAgent", "kc", 40.0, .Some(0.90), .Some(1.00), .Some(80.0), .None, .Some("2026-12-26T02:00:00Z"), .Some(110.0)),
+        al("antigravity", "kg", 54.4, .Some(0.74), .Some(1.39), .Some(50.0), .None, .Some("2026-12-26T22:04:19Z"), .Some(5.0)),
+        al("codex", "kx", 50.0, .Some(1.50), .Some(1.50), .Some(90.0), .None, .Some("2026-12-25T07:00:00Z"), .Some(0.0)),
     ]
     let items: Vec<QueueItem> = [
         qi("AGENT-500", "urgent", .None, .None, ["hard-build"], "2026-12-24T01:00:00Z"),
         qi("AGENT-501", "medium", .None, .None, [], "2026-12-24T02:00:00Z"),
     ]
-    let rep = pick_next(items, rot(), allowances, Set.new(), Map.new(), "2026-12-25", now_ns, .None)
+    let rep = pick_next(items, rot(), allowances, Set.new(), Map.new(), "2026-12-25", now_ns, .Some("2026-12-25T06:58:00Z"))
     let .Some(p) = rep.pick else { assert false; return }
     assert p.item.key == "AGENT-501" && p.model.name == "neon" && rep.skipped.len() == 1 && rep.skipped[0].key == "AGENT-500"
+    assert rep.models[0].reason.contains("stale") && rep.models[2].reason.contains("reset")
 }
 
-test "5h session floor blocks <15% until reset, multi-account picks roomiest, and stale scan (>2h) waits" {
+test "5h session floor blocks <15% until reset and multi-account picks roomiest" {
     let now_ns = std.time.parse_rfc3339("2026-12-25T07:00:00Z")?.ns
     let rows: Vec<AllowanceRow> = [
-        al("claudeAgent", "kc1", 20.0, .Some(0.20), .Some(0.80), .Some(60.0), .None),
-        al("claudeAgent", "kc2", 50.0, .Some(0.55), .Some(1.00), .Some(60.0), .None),
-        al("antigravity", "kg", 60.0, .Some(1.20), .Some(1.50), .Some(7.0), .Some("2026-12-25T08:00:00Z")),
+        al("claudeAgent", "kc1", 20.0, .Some(0.20), .Some(0.80), .Some(60.0), .None, .Some("2026-12-26T02:00:00Z"), .Some(5.0)),
+        al("claudeAgent", "kc2", 50.0, .Some(0.55), .Some(1.00), .Some(60.0), .None, .Some("2026-12-26T02:00:00Z"), .Some(5.0)),
+        al("antigravity", "kg", 60.0, .Some(1.20), .Some(1.50), .Some(7.0), .Some("2026-12-25T08:00:00Z"), .Some("2026-12-26T22:00:00Z"), .Some(5.0)),
     ]
-    let (c1, _) = pick_model(rot(), rows, Map.new(), now_ns, false, .None)
+    let (c1, _) = pick_model(rot(), rows, Map.new(), now_ns, .Some(now_ns), .None)
     assert c1 is .Some(m) && m.name == "opus" && m.account_key == "kc2"
 
     let after_ns = std.time.parse_rfc3339("2026-12-25T08:05:00Z")?.ns
-    let (c2, _) = pick_model(rot(), rows, Map.new(), after_ns, false, .None)
+    let (c2, _) = pick_model(rot(), rows, Map.new(), after_ns, .Some(now_ns), .None)
     assert c2 is .Some(m) && m.name == "neon"
-
-    let (stale_pick, _) = pick_model(rot(), rows, Map.new(), now_ns, true, .None)
-    assert stale_pick.is_none()
 }
 
-test "cold-start uses mayUsePerHour and anti-stampede holds provider at +1 net-new while allowing 1-for-1 replacement" {
-    let now_ns = std.time.parse_rfc3339("2026-12-25T07:00:00Z")?.ns
+test "cold-start uses mayUsePerHour and anti-stampede uses each provider's actual reading time across repeated cached scans" {
+    let scan2_ns = std.time.parse_rfc3339("2026-12-25T07:58:00Z")?.ns
+    let now_ns = std.time.parse_rfc3339("2026-12-25T08:00:00Z")?.ns
+    // At 07:58Z Google still reports its 06:58Z cached reading (ageMinutes: 60), while a Google lead started at 07:01Z.
     let allowances: Vec<AllowanceRow> = [
-        al("antigravity", "kg", 98.0, .None, .Some(1.40), .Some(100.0), .None),
-        al("claudeAgent", "kc", 40.0, .Some(0.50), .Some(0.90), .Some(80.0), .None),
+        al("antigravity", "kg", 98.0, .None, .Some(1.40), .Some(100.0), .None, .Some("2026-12-26T22:00:00Z"), .Some(60.0)),
+        al("claudeAgent", "kc", 40.0, .Some(0.50), .Some(0.90), .Some(80.0), .None, .Some("2026-12-26T02:00:00Z"), .Some(1.0)),
     ]
-    let since_ns = std.time.parse_rfc3339("2026-12-25T06:58:00Z")?.ns
+    let since_map = reading_since_by_driver(allowances, scan2_ns)
     let sql_one = "[{\"thread_id\":\"l1\",\"driver\":\"antigravity\",\"created_at\":\"2026-12-25T07:01:00Z\",\"settled_at\":null}]"
-    let nn1 = net_new_from_sql(sql_one, since_ns, "coord", Set.new())?
-    let (c1, st1) = pick_model(rot(), allowances, nn1, now_ns, false, .None)
+    let nn1 = net_new_from_sql(sql_one, since_map, scan2_ns, "coord", Set.new())?
+    let (c1, st1) = pick_model(rot(), allowances, nn1, now_ns, .Some(scan2_ns), .None)
     assert c1 is .Some(m) && m.name == "opus"
     assert st1[1].reason.contains("pending next reading")
 
+    // Once an older Google lead settles after 06:58Z (1-for-1 replacement), cold-start Google unlocks.
     let sql_rep = "[{\"thread_id\":\"l1\",\"driver\":\"antigravity\",\"created_at\":\"2026-12-25T07:01:00Z\",\"settled_at\":null},{\"thread_id\":\"l0\",\"driver\":\"antigravity\",\"created_at\":\"2026-12-25T05:00:00Z\",\"settled_at\":\"2026-12-25T07:02:00Z\"}]"
-    let nn0 = net_new_from_sql(sql_rep, since_ns, "coord", Set.new())?
-    let (c0, _) = pick_model(rot(), allowances, nn0, now_ns, false, .None)
+    let nn0 = net_new_from_sql(sql_rep, since_map, scan2_ns, "coord", Set.new())?
+    let (c0, _) = pick_model(rot(), allowances, nn0, now_ns, .Some(scan2_ns), .None)
     assert c0 is .Some(m) && m.name == "neon" && m.cold_start
 }

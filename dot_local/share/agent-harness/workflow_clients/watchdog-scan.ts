@@ -403,11 +403,11 @@ interface Alerted {
   untold: Untold;
   // The allowance warning (allowance-warning.ts): when it last read, in ms, and the warnings already sent. Optional, so a state file from before it still loads.
   allowances?: AllowanceState;
-  // The slot-open wake (allowance-warning.ts): newest settled lead timestamp, per-driver room state on the prior scan, and last woke pick key.
+  // The slot-open wake (allowance-warning.ts): newest settled lead timestamp, last allowance scan ms, per-model eligibility from `lead-next`, and last woke pick key.
   slotWake?: SlotWakeState;
 }
 export interface AllowanceState { checkedAt: number; marks: Record<string, unknown> }
-export interface SlotWakeState { lastSettledAt: string; lastAllowanceAt: number; lastPickKey: string }
+export interface SlotWakeState { lastSettledAt: string; lastAllowanceAt: number; lastEligible: Record<string, boolean>; lastPickKey: string }
 
 function readAlerted(file: string): Alerted {
   const empty: Alerted = { sourceErrors: {}, crashes: {}, main: {}, holdAnchor: {}, plane: {}, planeStale: "", mistakesPage: "", mistakesFirst: "", wake: {}, link: {}, seen: {}, approval: {}, runs: {}, rows: {}, agentCheck: "", threads: {}, threadFailStreak: 0, orphans: {}, stewards: {}, failures: {}, leads: {}, untold: { main: [], stuck: [], marker: "" } };
@@ -450,9 +450,14 @@ export function saveAllowanceState(state: AllowanceState): void {
 }
 export function readSlotWakeState(): SlotWakeState {
   const raw = readAlerted(commonPaths().alertedPath).slotWake;
+  const elig: Record<string, boolean> = {};
+  if (raw?.lastEligible && typeof raw.lastEligible === "object" && !Array.isArray(raw.lastEligible)) {
+    for (const [k, v] of Object.entries(raw.lastEligible)) if (typeof v === "boolean") elig[k] = v;
+  }
   return {
     lastSettledAt: typeof raw?.lastSettledAt === "string" ? raw.lastSettledAt : "",
     lastAllowanceAt: Number(raw?.lastAllowanceAt) || 0,
+    lastEligible: elig,
     lastPickKey: typeof raw?.lastPickKey === "string" ? raw.lastPickKey : "",
   };
 }

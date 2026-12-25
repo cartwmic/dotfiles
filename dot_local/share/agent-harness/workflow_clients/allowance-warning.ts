@@ -64,9 +64,16 @@ async function warnAllowances(now: number, test = false): Promise<string> {
   }
 }
 
-const NEWEST_SETTLED_SQL = `SELECT json_extract(payload_json, '$.settledAt') AS settled_at FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL AND archived_at IS NULL AND json_valid(payload_json) AND json_extract(payload_json, '$.createdBy') = 'agent' AND json_extract(payload_json, '$.lineage.parentThreadId') IS NULL AND json_extract(payload_json, '$.settledAt') IS NOT NULL ORDER BY julianday(json_extract(payload_json, '$.settledAt')) DESC LIMIT 1;`;
+const NEWEST_SETTLED_SQL = `SELECT json_extract(t.payload_json, '$.settledAt') AS settled_at
+FROM orchestration_v2_projection_threads t
+WHERE t.deleted_at IS NULL AND t.archived_at IS NULL AND json_valid(t.payload_json)
+  AND json_extract(t.payload_json, '$.createdBy') = 'agent'
+  AND json_extract(t.payload_json, '$.lineage.parentThreadId') IS NULL
+  AND json_extract(t.payload_json, '$.settledAt') IS NOT NULL
+  AND (SELECT json_extract(m.payload_json, '$.text') FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id AND m.role = 'user' ORDER BY m.created_at LIMIT 1) LIKE 'Seat: Lead%'
+ORDER BY julianday(json_extract(t.payload_json, '$.settledAt')) DESC LIMIT 1;`;
 
-// Ten-minute slot-open wake (AGENT-647): detects only that a lead settled or a fresh hourly allowance scan arrived, then delegates all ranking/scoring to `lead-next --json`.
+// Ten-minute slot-open wake (AGENT-647): detects a settled lead thread (`Seat: Lead%`) or a model flipping eligible `false -> true` on a fresh hourly scan (using `lead-next --json`'s own `models` list; zero room math here).
 async function wakeOnSlotOpen(now: number): Promise<string> {
   const bin = process.env.WATCHDOG_LEAD_NEXT_BIN || path.join(os.homedir(), ".local/share/blood/bin/lead-next");
   if (stewardHostname() !== "omarchy" || !fs.existsSync(bin)) return "not here";
@@ -87,33 +94,51 @@ async function wakeOnSlotOpen(now: number): Promise<string> {
     }
     const settledTrigger = newestSettled !== "" && Date.parse(newestSettled) > Date.parse(state.lastSettledAt || new Date(now - SLOT_WAKE_LOOKBACK_MS).toISOString());
     const allowanceAt = readAllowanceState().checkedAt;
-    const allowanceTrigger = allowanceAt > (state.lastAllowanceAt || now - SLOT_WAKE_LOOKBACK_MS);
+    const scanTrigger = allowanceAt > (state.lastAllowanceAt || now - SLOT_WAKE_LOOKBACK_MS);
     const nextSettled = newestSettled || state.lastSettledAt;
     const nextAllowanceAt = Math.max(allowanceAt, state.lastAllowanceAt);
-    if (!settledTrigger && !allowanceTrigger) {
+    if (!settledTrigger && !scanTrigger) {
       if (nextSettled !== state.lastSettledAt || nextAllowanceAt !== state.lastAllowanceAt) saveSlotWakeState({ ...state, lastSettledAt: nextSettled, lastAllowanceAt: nextAllowanceAt });
       return "quiet";
     }
-    const trigger = [settledTrigger ? "lead-settled" : "", allowanceTrigger ? "allowance-scan" : ""].filter(Boolean).join("+");
+    const started = Date.now();
     const res = await runCommandResult(bin, ["--json"], { timeout: 60_000, env: { ...process.env, PATH: checkPath() } });
-    if (res.code !== 0) return row("unavailable", res.timedOut ? "lead-next timed out" : `lead-next exited ${res.code}: ${lastLineOf(res.stderr)}`, { trigger });
-    const pick = JSON.parse(res.stdout.trim())?.pick ?? null;
-    if (!pick?.item?.key || !pick?.model?.name) {
-      saveSlotWakeState({ lastSettledAt: nextSettled, lastAllowanceAt: nextAllowanceAt, lastPickKey: "" });
-      return row("quiet", "edge fired, no ready pick", { trigger });
+    const leadNextMs = Date.now() - started;
+    if (res.code !== 0) return row("unavailable", res.timedOut ? "lead-next timed out" : `lead-next exited ${res.code}: ${lastLineOf(res.stderr)}`, { lead_next_ms: leadNextMs });
+    const parsed = JSON.parse(res.stdout.trim()) ?? {};
+    const nextEligible: Record<string, boolean> = { ...state.lastEligible };
+    const gained: string[] = [];
+    if (Array.isArray(parsed.models)) {
+      for (const m of parsed.models) {
+        if (typeof m?.name !== "string" || typeof m?.eligible !== "boolean") continue;
+        if (m.eligible && state.lastEligible[m.name] === false) gained.push(m.name);
+        nextEligible[m.name] = m.eligible;
+      }
     }
-    const pickKey = `${pick.item.key}|${pick.model.name}|${settledTrigger ? nextSettled : state.lastSettledAt}`;
+    gained.sort();
+    const roomTrigger = gained.length > 0;
+    if (!settledTrigger && !roomTrigger) {
+      saveSlotWakeState({ ...state, lastSettledAt: nextSettled, lastAllowanceAt: nextAllowanceAt, lastEligible: nextEligible });
+      return row("quiet", "scan checked, no model gained room", { lead_next_ms: leadNextMs });
+    }
+    const trigger = [settledTrigger ? "lead-settled" : "", roomTrigger ? `room-returned:${gained.join(",")}` : ""].filter(Boolean).join("+");
+    const pick = parsed.pick ?? null;
+    if (!pick?.item?.key || !pick?.model?.name) {
+      saveSlotWakeState({ lastSettledAt: nextSettled, lastAllowanceAt: nextAllowanceAt, lastEligible: nextEligible, lastPickKey: "" });
+      return row("quiet", "edge fired, no ready pick", { trigger, lead_next_ms: leadNextMs });
+    }
+    const pickKey = `${pick.item.key}|${pick.model.name}|${settledTrigger ? nextSettled : state.lastSettledAt}|${gained.join(",")}`;
     if (state.lastPickKey === pickKey) {
-      saveSlotWakeState({ lastSettledAt: nextSettled, lastAllowanceAt: nextAllowanceAt, lastPickKey: pickKey });
-      return row("quiet", "already woke for this pick", { trigger, pick_item: pick.item.key, pick_model: pick.model.name });
+      saveSlotWakeState({ lastSettledAt: nextSettled, lastAllowanceAt: nextAllowanceAt, lastEligible: nextEligible, lastPickKey: pickKey });
+      return row("quiet", "already woke for this pick", { trigger, pick_item: pick.item.key, pick_model: pick.model.name, lead_next_ms: leadNextMs });
     }
     const coord = readThreadId().threadId;
     const message = `Slot open (${trigger}): next ready item is ${pick.item.key} (${pick.item.title}) on ${pick.model.label} (${pick.model.name}). Run \`lead-next\` to review and launch.`;
     const sent = await deliverNotice("slot-open", coord, message, {
       items: [pick.item.key],
-      told: (saved) => { saved.slotWake = { lastSettledAt: nextSettled, lastAllowanceAt: nextAllowanceAt, lastPickKey: pickKey }; },
+      told: (saved) => { saved.slotWake = { lastSettledAt: nextSettled, lastAllowanceAt: nextAllowanceAt, lastEligible: nextEligible, lastPickKey: pickKey }; },
     });
-    return row(sent.ok ? "told" : "not-sent", sent.ok ? "" : sent.detail, { trigger, pick_item: pick.item.key, pick_model: pick.model.name });
+    return row(sent.ok ? "told" : "not-sent", sent.ok ? "" : sent.detail, { trigger, pick_item: pick.item.key, pick_model: pick.model.name, lead_next_ms: leadNextMs });
   } catch (err) {
     return row("unavailable", String((err as Error).message ?? err).split("\n")[0]);
   }

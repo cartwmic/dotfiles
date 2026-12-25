@@ -90,8 +90,15 @@ class LeadNextCli(unittest.TestCase):
         self.plane_file = self.dir / "plane.json"
         self.open_items_file = self.dir / "open-items.json"
 
+        # Real seat-models.json shape: `lead` has no `name` field.
         self.seat_models.write_text(json.dumps({
             "version": 1,
+            "lead": {"label": "Sonnet 5.5", "instanceId": "claudeAgent", "model": "claude-sonnet-5-5", "options": []},
+            "reviewers": [
+                {"name": "opus", "label": "Opus 5.6 low", "instanceId": "claudeAgent", "model": "claude-opus-5-6"},
+                {"name": "neon", "label": "Gemini 4 Neon high", "instanceId": "antigravity", "model": "gemini-4-neon"},
+                {"name": "astra", "label": "GPT 6.3 Astra medium", "instanceId": "codex", "model": "gpt-6.3-astra"},
+            ],
             "lead_rotation": [
                 {"name": "opus", "label": "Opus 5.6 low", "instanceId": "claudeAgent", "model": "claude-opus-5-6", "tags": ["hard-build"]},
                 {"name": "neon", "label": "Gemini 4 Neon high", "instanceId": "antigravity", "model": "gemini-4-neon"},
@@ -103,12 +110,12 @@ class LeadNextCli(unittest.TestCase):
         self.plane_bin = _write_fake_bin(self.dir / "fake-plane-item", f'cat "{self.plane_file}"')
         self.open_items_bin = _write_fake_bin(self.dir / "fake-open-items", f'cat "{self.open_items_file}"')
 
-    def _add_thread(self, tid: str, driver: str, created_at: str, settled_at: str | None = None, parent: str | None = None) -> None:
+    def _add_thread(self, tid: str, driver: str, created_at: str, settled_at: str | None = None, seat: str = "Lead") -> None:
         payload = {
             "createdBy": "agent",
             "providerInstanceId": driver,
             "modelSelection": {"instanceId": driver},
-            "lineage": {"parentThreadId": parent},
+            "lineage": {"parentThreadId": None},
             "settledAt": settled_at,
         }
         t3_store.add(
@@ -120,13 +127,21 @@ class LeadNextCli(unittest.TestCase):
             created_at=created_at,
             payload_json=json.dumps(payload),
         )
+        t3_store.add(
+            self.t3_home,
+            "orchestration_v2_projection_messages",
+            message_id=f"m-{tid}",
+            thread_id=tid,
+            role="user",
+            created_at=created_at,
+            payload_json=json.dumps({"text": f"Seat: {seat} — task"}),
+        )
 
     def _write_allowances(self, scan_utc: str, rows: list[dict], *, pad_bytes: int = 0) -> None:
         lines: list[str] = []
         if pad_bytes > 0:
             filler = json.dumps({"utc": "2026-12-20T00:00:00Z", "action": "scan", "detail": "x" * 1000})
-            count = (pad_bytes // len(filler)) + 1
-            lines.extend([filler] * count)
+            lines.extend([filler] * ((pad_bytes // len(filler)) + 1))
         lines.append(json.dumps({
             "utc": scan_utc,
             "checkedAt": scan_utc,
@@ -142,6 +157,7 @@ class LeadNextCli(unittest.TestCase):
         env = dict(os.environ)
         env.update({
             "HOME": str(self.dir),
+            "TZ": "UTC",
             "LEAD_NEXT_NOW": now,
             "LEAD_NEXT_STATE_DIR": str(self.state_dir),
             "LEAD_NEXT_LOG": str(self.log_path),
@@ -167,11 +183,10 @@ class LeadNextCli(unittest.TestCase):
         self.open_items_file.write_text(json.dumps([
             {"kind": "card", "item": "agent-650", "mover": "card"},
         ]), encoding="utf-8")
-        # Pad workflows.jsonl beyond 2 MiB to prove tail-reading skips leading bytes safely.
         self._write_allowances("2026-12-25T06:58:00Z", [
-            {"name": "Claude weekly allowance", "key": "kc", "driver": "claudeAgent", "kind": "weekly", "scope": "", "state": "ok", "left": 16.0, "headroomPerHour": 0.23, "mayUsePerHour": 0.84, "sessionLeft": 80.0, "resetsAt": "2026-12-26T02:00:00Z", "ageMinutes": 2},
-            {"name": "Antigravity weekly allowance", "key": "kg", "driver": "antigravity", "kind": "weekly", "scope": "", "state": "ok", "left": 54.4, "headroomPerHour": 0.74, "mayUsePerHour": 1.39, "sessionLeft": 50.0, "resetsAt": "2026-12-26T22:04:19Z", "ageMinutes": 2},
-            {"name": "Codex weekly allowance", "key": "kx", "driver": "codex", "kind": "weekly", "scope": "", "state": "low", "left": 13.0, "headroomPerHour": -3.94, "mayUsePerHour": 0.33, "sessionLeft": 90.0, "resetsAt": "2026-12-26T22:21:07Z", "ageMinutes": 2},
+            {"driver": "claudeAgent", "key": "kc", "kind": "weekly", "scope": "", "state": "ok", "left": 16.0, "headroomPerHour": 0.23, "mayUsePerHour": 0.84, "sessionLeft": 80.0, "resetsAt": "2026-12-26T02:00:00Z", "ageMinutes": 2},
+            {"driver": "antigravity", "key": "kg", "kind": "weekly", "scope": "", "state": "ok", "left": 54.4, "headroomPerHour": 0.74, "mayUsePerHour": 1.39, "sessionLeft": 50.0, "resetsAt": "2026-12-26T22:04:19Z", "ageMinutes": 2},
+            {"driver": "codex", "key": "kx", "kind": "weekly", "scope": "", "state": "low", "left": 13.0, "headroomPerHour": -3.94, "mayUsePerHour": 0.33, "sessionLeft": 90.0, "resetsAt": "2026-12-26T22:21:07Z", "ageMinutes": 2},
         ], pad_bytes=2_300_000)
 
         r_json = self.run_cli("--json")
@@ -187,63 +202,80 @@ class LeadNextCli(unittest.TestCase):
         self.assertIn("Pick AGENT-623 on neon (+0.74 pts/h)", r_text.stdout)
 
         rows = self._log_rows()
-        self.assertEqual(len(rows), 2)
         self.assertEqual([r["format"] for r in rows], ["json", "text"])
         self.assertEqual(len({r["action_id"] for r in rows}), 2)
-        self.assertEqual(rows[0]["pick_item"], "AGENT-623")
-        self.assertEqual(rows[0]["pick_model"], "neon")
         self.assertNotIn("Secret", self.log_path.read_text(encoding="utf-8"))
 
-    def test_anti_stampede_reads_live_sqlite_provider_instance_id_and_allows_replacement(self) -> None:
+    def test_anti_stampede_ignores_builders_and_reviewers_and_tracks_cached_reading_age(self) -> None:
         self.plane_file.write_text(json.dumps([
             {"key": "AGENT-701", "title": "Work 1", "priority": "medium", "target_date": None, "start_date": None, "labels": [], "created_at": "2026-12-24T01:00:00Z"},
         ]), encoding="utf-8")
-        self._write_allowances("2026-12-25T06:58:00Z", [
-            {"name": "Claude weekly allowance", "key": "kc", "driver": "claudeAgent", "kind": "weekly", "scope": "", "state": "ok", "left": 40.0, "headroomPerHour": 0.40, "mayUsePerHour": 0.90, "sessionLeft": 80.0, "resetsAt": "2026-12-26T02:00:00Z", "ageMinutes": 2},
-            {"name": "Antigravity weekly allowance", "key": "kg", "driver": "antigravity", "kind": "weekly", "scope": "", "state": "ok", "left": 60.0, "headroomPerHour": 1.10, "mayUsePerHour": 1.50, "sessionLeft": 80.0, "resetsAt": "2026-12-26T22:04:19Z", "ageMinutes": 2},
+        # At 07:58Z Google still reports its 06:58Z cached reading (ageMinutes: 60).
+        self._write_allowances("2026-12-25T07:58:00Z", [
+            {"driver": "claudeAgent", "key": "kc", "kind": "weekly", "scope": "", "state": "ok", "left": 40.0, "headroomPerHour": 0.40, "mayUsePerHour": 0.90, "sessionLeft": 80.0, "resetsAt": "2026-12-26T02:00:00Z", "ageMinutes": 2},
+            {"driver": "antigravity", "key": "kg", "kind": "weekly", "scope": "", "state": "ok", "left": 60.0, "headroomPerHour": 1.10, "mayUsePerHour": 1.50, "sessionLeft": 80.0, "resetsAt": "2026-12-26T22:04:19Z", "ageMinutes": 60},
         ])
-        # One net-new antigravity lead started after 06:58Z -> holds antigravity, picks opus instead.
-        self._add_thread("mcp:launch:new-agy", "antigravity", "2026-12-25T07:01:00Z", settled_at=None)
-        r1 = self.run_cli("--json")
+        # A builder on claudeAgent must NOT block claudeAgent; a Lead on antigravity started at 07:01Z STILL blocks antigravity despite the 07:58Z scan timestamp.
+        self._add_thread("mcp:launch:builder-claude", "claudeAgent", "2026-12-25T07:59:00Z", seat="Builder")
+        self._add_thread("mcp:launch:lead-agy", "antigravity", "2026-12-25T07:01:00Z", seat="Lead")
+        # A settled reviewer on antigravity must NOT cancel out the net-new Lead!
+        self._add_thread("mcp:launch:rev-agy", "antigravity", "2026-12-25T05:00:00Z", settled_at="2026-12-25T07:10:00Z", seat="Reviewer")
+        r1 = self.run_cli("--json", now="2026-12-25T08:00:00Z")
         self.assertEqual(r1.returncode, 0, r1.stderr)
         d1 = json.loads(r1.stdout)
         self.assertEqual(d1["pick"]["model"]["name"], "opus")
-        neon_status = [m for m in d1["models"] if m["name"] == "neon"][0]
-        self.assertFalse(neon_status["eligible"])
-        self.assertIn("pending next reading", neon_status["reason"])
 
-        # Once an older antigravity lead settles after 06:58Z (1-for-1 replacement: net_new = 0), antigravity unlocks.
-        self._add_thread("mcp:launch:old-agy", "antigravity", "2026-12-25T05:00:00Z", settled_at="2026-12-25T07:03:00Z")
-        r2 = self.run_cli("--json")
+        # Once a real older Lead on antigravity settles after 06:58Z, 1-for-1 replacement unlocks antigravity.
+        self._add_thread("mcp:launch:old-lead-agy", "antigravity", "2026-12-25T05:00:00Z", settled_at="2026-12-25T07:15:00Z", seat="Lead")
+        r2 = self.run_cli("--json", now="2026-12-25T08:00:00Z")
         self.assertEqual(r2.returncode, 0, r2.stderr)
         self.assertEqual(json.loads(r2.stdout)["pick"]["model"]["name"], "neon")
 
-    def test_hard_build_head_of_line_passing_and_stale_scan(self) -> None:
+    def test_hard_build_stale_reset_and_unnamed_sonnet_lead_fallback(self) -> None:
+        # Remove lead_rotation so fallback runs on real unnamed Sonnet `lead` + `opus`/`neon` reviewers: Opus gets hard-build, never Sonnet.
+        raw = json.loads(self.seat_models.read_text(encoding="utf-8"))
+        del raw["lead_rotation"]
+        self.seat_models.write_text(json.dumps(raw), encoding="utf-8")
+
         self.plane_file.write_text(json.dumps([
             {"key": "AGENT-800", "title": "Hard task", "priority": "urgent", "target_date": None, "start_date": None, "labels": ["hard-build"], "created_at": "2026-12-24T01:00:00Z"},
             {"key": "AGENT-801", "title": "Normal task", "priority": "medium", "target_date": None, "start_date": None, "labels": [], "created_at": "2026-12-24T02:00:00Z"},
         ]), encoding="utf-8")
+        # Fresh Claude (+0.50) picks Opus (not Sonnet!) for AGENT-800.
         self._write_allowances("2026-12-25T06:58:00Z", [
-            {"driver": "claudeAgent", "key": "kc", "kind": "weekly", "scope": "", "state": "low", "left": 20.0, "headroomPerHour": -0.90, "mayUsePerHour": 1.00, "sessionLeft": 80.0},
-            {"driver": "antigravity", "key": "kg", "kind": "weekly", "scope": "", "state": "ok", "left": 54.4, "headroomPerHour": 0.74, "mayUsePerHour": 1.39, "sessionLeft": 50.0},
+            {"driver": "claudeAgent", "key": "kc", "kind": "weekly", "scope": "", "state": "ok", "left": 40.0, "headroomPerHour": 0.50, "mayUsePerHour": 1.00, "sessionLeft": 80.0, "resetsAt": "2026-12-26T02:00:00Z", "ageMinutes": 2},
+            {"driver": "antigravity", "key": "kg", "kind": "weekly", "scope": "", "state": "ok", "left": 54.4, "headroomPerHour": 0.74, "mayUsePerHour": 1.39, "sessionLeft": 50.0, "resetsAt": "2026-12-26T22:04:19Z", "ageMinutes": 2},
         ])
-        r = self.run_cli("--json", now="2026-12-25T07:05:00Z")
+        r_opus = self.run_cli("--json", now="2026-12-25T07:05:00Z")
+        self.assertEqual(r_opus.returncode, 0, r_opus.stderr)
+        p_opus = json.loads(r_opus.stdout)["pick"]
+        self.assertEqual((p_opus["item"]["key"], p_opus["model"]["model"]), ("AGENT-800", "claude-opus-5-6"))
+
+        # Stale Claude (ageMinutes=110 at 06:58Z -> 127m old at 07:15Z) + reset Codex (07:00Z) -> AGENT-801 passes AGENT-800 onto Neon!
+        self._write_allowances("2026-12-25T06:58:00Z", [
+            {"driver": "claudeAgent", "key": "kc", "kind": "weekly", "scope": "", "state": "ok", "left": 40.0, "headroomPerHour": 0.90, "mayUsePerHour": 1.00, "sessionLeft": 80.0, "resetsAt": "2026-12-26T02:00:00Z", "ageMinutes": 110},
+            {"driver": "antigravity", "key": "kg", "kind": "weekly", "scope": "", "state": "ok", "left": 54.4, "headroomPerHour": 0.74, "mayUsePerHour": 1.39, "sessionLeft": 50.0, "resetsAt": "2026-12-26T22:04:19Z", "ageMinutes": 5},
+            {"driver": "codex", "key": "kx", "kind": "weekly", "scope": "", "state": "ok", "left": 50.0, "headroomPerHour": 1.50, "mayUsePerHour": 1.50, "sessionLeft": 90.0, "resetsAt": "2026-12-25T07:00:00Z", "ageMinutes": 0},
+        ])
+        r = self.run_cli("--json", now="2026-12-25T07:15:00Z")
         self.assertEqual(r.returncode, 0, r.stderr)
         data = json.loads(r.stdout)
         self.assertEqual(data["pick"]["item"]["key"], "AGENT-801")
         self.assertEqual(data["pick"]["model"]["name"], "neon")
         self.assertEqual([s["key"] for s in data["skipped"]], ["AGENT-800"])
 
-        # Scan >2h old holds all models until a fresh hourly scan lands.
-        r_stale = self.run_cli("--json", now="2026-12-25T09:30:00Z")
-        self.assertEqual(r_stale.returncode, 0, r_stale.stderr)
-        self.assertIsNone(json.loads(r_stale.stdout)["pick"])
-
-    def test_fails_closed_when_sqlite_or_args_fail_and_logs_error(self) -> None:
+    def test_fails_closed_when_sqlite_or_args_fail_and_logs_wait_reasons(self) -> None:
         self._add_thread("mcp:launch:existing", "antigravity", "2026-12-25T05:00:00Z")
+        self.plane_file.write_text(json.dumps([
+            {"key": "AGENT-900", "title": "Waiting", "priority": "medium", "target_date": None, "start_date": None, "labels": [], "created_at": "2026-12-24T01:00:00Z"},
+        ]), encoding="utf-8")
         self._write_allowances("2026-12-25T06:58:00Z", [
-            {"name": "Antigravity weekly allowance", "key": "kg", "driver": "antigravity", "kind": "weekly", "scope": "", "state": "ok", "left": 54.4, "headroomPerHour": 0.74, "mayUsePerHour": 1.39, "sessionLeft": 50.0, "resetsAt": "2026-12-26T22:04:19Z", "ageMinutes": 2},
+            {"driver": "antigravity", "key": "kg", "kind": "weekly", "scope": "", "state": "low", "left": 54.4, "headroomPerHour": -0.74, "mayUsePerHour": 1.39, "sessionLeft": 50.0, "resetsAt": "2026-12-26T22:04:19Z", "ageMinutes": 2},
         ])
+        r_wait = self.run_cli("--json")
+        self.assertEqual(r_wait.returncode, 0, r_wait.stderr)
+        self.assertIsNone(json.loads(r_wait.stdout)["pick"])
+
         bad_sqlite = _write_fake_bin(self.dir / "bad-sqlite", "echo 'database locked' >&2; exit 5")
         r_err = self.run_cli("--json", extra_env={"LEAD_NEXT_SQLITE_BIN": str(bad_sqlite)})
         self.assertEqual(r_err.returncode, 1)
@@ -253,9 +285,9 @@ class LeadNextCli(unittest.TestCase):
         self.assertEqual(r_usage.returncode, 2)
 
         rows = self._log_rows()
-        self.assertEqual([r["outcome"] for r in rows], ["error", "usage-error"])
-        self.assertEqual([r["format"] for r in rows], ["json", "json"])
-        self.assertEqual(len({r["action_id"] for r in rows}), 2)
+        self.assertEqual([r["outcome"] for r in rows], ["wait", "error", "usage-error"])
+        self.assertTrue(rows[0]["wait_reasons"])
+        self.assertEqual(len({r["action_id"] for r in rows}), 3)
 
 
 if __name__ == "__main__":

@@ -3,7 +3,7 @@ namespace leadnext
 
 pub const SHORT_WINDOW_FLOOR: f64 = 15.0
 pub const HARD_BUILD_LABEL: str = "hard-build"
-pub const SCAN_FRESH_NS: i64 = 7_200_000_000_000 // 2 hours
+pub const FRESH_NS: i64 = 7_200_000_000_000 // 2 hours
 
 @derive(std.Json)
 pub struct QueueItem {
@@ -18,7 +18,7 @@ pub struct QueueItem {
 
 @derive(std.Json)
 pub struct RotationEntry {
-    pub name: str
+    pub name: str = ""
     pub label: str = ""
     @std.Json(rename: "instanceId")
     pub instance_id: str
@@ -42,6 +42,10 @@ pub struct AllowanceRow {
     pub session_left: Option<f64>
     @std.Json(rename: "sessionResetsAt")
     pub session_resets_at: Option<str>
+    @std.Json(rename: "resetsAt")
+    pub resets_at: Option<str>
+    @std.Json(rename: "ageMinutes")
+    pub age_minutes: Option<f64>
 }
 
 @derive(std.Json)
@@ -116,44 +120,34 @@ pub fn fmt_signed_f2(v: f64) -> str {
     if v >= 0.0 && !s.starts_with("-") { "+$s" } else { s }
 }
 
-pub fn upper_ascii(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        out.push_byte(if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b })
+pub fn row_reading_ns(row: AllowanceRow, scan_ns: i64) -> i64 {
+    let pre_ns: i64 = match row.age_minutes {
+        .Some(mins) if mins > 0.0 => (mins * 60.0).to_i64() * 1_000_000_000,
+        _ => 0,
     }
-    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
-}
-
-priv fn cmp_str(a: str, b: str) -> Ordering {
-    let n = if a.len() < b.len() { a.len() } else { b.len() }
-    for i in 0..n {
-        if a.byte(i) < b.byte(i) { return .Less }
-        if a.byte(i) > b.byte(i) { return .Greater }
-    }
-    if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
+    scan_ns - pre_ns
 }
 
 priv fn cmp_items(a: QueueItem, b: QueueItem) -> Ordering {
     // 1. Deadlines first (earliest target_date), 2. urgent asks, 3. longest waiting (created_at), 4. key.
     if a.target_date.is_some() != b.target_date.is_some() { return if a.target_date.is_some() { .Less } else { .Greater } }
     if a.target_date is .Some(ta) && b.target_date is .Some(tb) {
-        let c = cmp_str(ta, tb)
+        let c = std.text.cmp(ta, tb)
         if c != .Equal { return c }
     }
     if (a.priority == "urgent") != (b.priority == "urgent") { return if a.priority == "urgent" { .Less } else { .Greater } }
     if a.created_at.is_empty() != b.created_at.is_empty() { return if a.created_at.is_empty() { .Greater } else { .Less } }
-    let c_ts = cmp_str(a.created_at, b.created_at)
+    let c_ts = std.text.cmp(a.created_at, b.created_at)
     if c_ts != .Equal { return c_ts }
-    cmp_str(a.key, b.key)
+    std.text.cmp(a.key, b.key)
 }
 
 pub fn rank_waiting(items: Vec<QueueItem>, owner_waits: Set<str>, today_date: str) -> (Vec<QueueItem>, u64) {
     let out: Vec<QueueItem> = []
     let skipped: u64 = 0
     for item in items {
-        if owner_waits.contains(upper_ascii(item.key)) { skipped += 1; continue }
-        if item.start_date is .Some(sd) && !sd.is_empty() && cmp_str(sd, today_date) == .Greater { continue }
+        if owner_waits.contains(std.text.ascii_upper_str(item.key)) { skipped += 1; continue }
+        if item.start_date is .Some(sd) && !sd.is_empty() && std.text.cmp(sd, today_date) == .Greater { continue }
         out.push(item.clone())
     }
     out.sort_by { a, b => cmp_items(a, b) }
@@ -170,6 +164,11 @@ priv fn session_blocked(row: AllowanceRow, now_ns: i64) -> bool {
     true
 }
 
+priv fn weekly_reset(row: AllowanceRow, now_ns: i64) -> bool {
+    let .Some(ra) = row.resets_at else { return false }
+    try { std.time.parse_rfc3339(ra)?.ns <= now_ns } catch { std.Malformed { .. } => false }
+}
+
 priv fn mk_status(entry: RotationEntry, ok: bool, acct: str, score: Option<f64>, cold: bool, reason: str) -> ModelStatus {
     let lbl = if entry.label.is_empty() { entry.model.clone() } else { entry.label.clone() }
     ModelStatus {
@@ -183,13 +182,12 @@ priv fn eval_model(
     allowances: Vec<AllowanceRow>,
     net_new: Map<str, i64>,
     now_ns: i64,
-    scan_stale: bool,
+    scan_ns: Option<i64>,
     required_tag: Option<str>,
 ) -> ModelStatus {
     if required_tag is .Some(tag) && !entry.tags.contains(tag) { return mk_status(entry, false, "", .None, false, "missing tag $tag") }
     let nn = net_new.lookup(entry.instance_id) ?? 0
     if nn >= 1 { return mk_status(entry, false, "", .None, false, "pending next reading ($nn new started since last scan)") }
-    if scan_stale { return mk_status(entry, false, "", .None, false, "allowance scan stale (>2h)") }
 
     let best: Option<(f64, bool, str)> = .None
     let seen_score: Option<(f64, bool)> = .None
@@ -197,6 +195,8 @@ priv fn eval_model(
     for row in allowances {
         if row.driver != entry.instance_id || row.kind != "weekly" || !row.scope.is_empty() { continue }
         if row.state == "not known" { reason = "reading not known"; continue }
+        if weekly_reset(row, now_ns) { reason = "weekly window reset; awaiting fresh scan"; continue }
+        if scan_ns is .Some(sn) && now_ns - row_reading_ns(row, sn) > FRESH_NS { reason = "reading stale (>2h)"; continue }
         if (row.left ?? 0.0) <= 0.0 { reason = "weekly allowance used up"; continue }
         if session_blocked(row, now_ns) { reason = "5h window low (${fmt_f2(row.session_left ?? 0.0)}% left)"; continue }
         let (score, cold) = if row.headroom_per_hour is .Some(h) { (h, false) }
@@ -219,13 +219,13 @@ pub fn pick_model(
     allowances: Vec<AllowanceRow>,
     net_new: Map<str, i64>,
     now_ns: i64,
-    scan_stale: bool,
+    scan_ns: Option<i64>,
     required_tag: Option<str>,
 ) -> (Option<ModelStatus>, Vec<ModelStatus>) {
     let statuses: Vec<ModelStatus> = []
     let best: Option<ModelStatus> = .None
     for entry in rotation {
-        let st = eval_model(entry, allowances, net_new, now_ns, scan_stale, required_tag)
+        let st = eval_model(entry, allowances, net_new, now_ns, scan_ns, required_tag)
         if st.eligible {
             let take = match best {
                 .None => true,
@@ -238,6 +238,10 @@ pub fn pick_model(
     (best, statuses)
 }
 
+priv fn to_picked(item: QueueItem) -> PickedItem {
+    PickedItem { key: item.key.clone(), title: item.title.clone(), priority: item.priority.clone(), target_date: item.target_date.clone(), waiting_since: item.created_at.clone() }
+}
+
 pub fn pick_next(
     items: Vec<QueueItem>,
     rotation: Vec<RotationEntry>,
@@ -248,33 +252,39 @@ pub fn pick_next(
     now_ns: i64,
     reading_utc: Option<str>,
 ) -> PickReport {
-    let scan_stale = match reading_utc {
-        .Some(ru) => try { now_ns - std.time.parse_rfc3339(ru)?.ns > SCAN_FRESH_NS } catch { std.Malformed { .. } => false },
-        .None => false,
+    let scan_ns: Option<i64> = match reading_utc {
+        .Some(ru) => try { .Some(std.time.parse_rfc3339(ru)?.ns) } catch { std.Malformed { .. } => .None },
+        .None => .None,
     }
     let (ranked, owner_wait_count) = rank_waiting(items, owner_waits, today_date)
-    let (_, models) = pick_model(rotation, allowances, net_new, now_ns, scan_stale, .None)
+    let (any_choice, models) = pick_model(rotation, allowances, net_new, now_ns, scan_ns, .None)
+    let hard_choice: Option<Option<ModelStatus>> = .None
     let skipped: Vec<SkippedItem> = []
     let picked: Option<PickedLead> = .None
-    for item in ranked {
-        let req: Option<str> = if item.labels.contains(HARD_BUILD_LABEL) { .Some(HARD_BUILD_LABEL) } else { .None }
-        let (choice, _) = pick_model(rotation, allowances, net_new, now_ns, scan_stale, req)
-        if choice is .Some(m) {
-            picked = .Some(PickedLead {
-                item: PickedItem { key: item.key.clone(), title: item.title.clone(), priority: item.priority.clone(), target_date: item.target_date.clone(), waiting_since: item.created_at.clone() },
-                model: m,
-            })
-            break
-        }
-        if req is .Some(tag) {
-            skipped.push(SkippedItem { key: item.key.clone(), title: item.title.clone(), required_tag: tag, reason: "no $tag model has spare room" })
-        } else {
-            break
-        }
-    }
     let waiting: Vec<PickedItem> = []
-    for w in ranked {
-        waiting.push(PickedItem { key: w.key.clone(), title: w.title.clone(), priority: w.priority.clone(), target_date: w.target_date.clone(), waiting_since: w.created_at.clone() })
+
+    for item in ranked {
+        let pi = to_picked(item)
+        if picked.is_none() {
+            if item.labels.contains(HARD_BUILD_LABEL) {
+                let hc = match hard_choice {
+                    .Some(cached) => cached.clone(),
+                    .None => {
+                        let (c, _) = pick_model(rotation, allowances, net_new, now_ns, scan_ns, .Some(HARD_BUILD_LABEL))
+                        hard_choice = .Some(c.clone())
+                        c
+                    },
+                }
+                if hc is .Some(m) {
+                    picked = .Some(PickedLead { item: pi.clone(), model: m })
+                } else {
+                    skipped.push(SkippedItem { key: pi.key.clone(), title: pi.title.clone(), required_tag: HARD_BUILD_LABEL, reason: "no hard-build model has spare room" })
+                }
+            } else if any_choice is .Some(m) {
+                picked = .Some(PickedLead { item: pi.clone(), model: m.clone() })
+            }
+        }
+        waiting.push(pi)
     }
     let summary = match picked {
         .Some(p) => "Pick ${p.item.key} on ${p.model.name} (${fmt_signed_f2(p.model.headroom_per_hour ?? 0.0)} pts/h)",
