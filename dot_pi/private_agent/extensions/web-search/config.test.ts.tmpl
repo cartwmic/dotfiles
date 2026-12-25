@@ -17,7 +17,7 @@ import {
   saveConfig,
   searchToolNameForProvider,
 } from "./config.ts";
-import { formatCodexItems, resolveCodexUrl } from "./codex.ts";
+import { formatCodexItems{{ if ne .profile "personal" }}, resolveCodexUrl{{ end }} } from "./codex.ts";
 
 test("defaults to Anthropic search and Luna for Codex", () => {
   assert.deepEqual(normalizeConfig(undefined), DEFAULT_CONFIG);
@@ -219,7 +219,7 @@ test("saveConfig round-trips a normalized file", () => {
   }
 });
 
-test("resolveCodexUrl appends /codex/responses", () => {
+{{ if ne .profile "personal" }}test("resolveCodexUrl appends /codex/responses", () => {
   assert.equal(resolveCodexUrl("https://chatgpt.com/backend-api"), "https://chatgpt.com/backend-api/codex/responses");
   assert.equal(resolveCodexUrl("https://chatgpt.com/backend-api/codex"), "https://chatgpt.com/backend-api/codex/responses");
   assert.equal(
@@ -228,7 +228,7 @@ test("resolveCodexUrl appends /codex/responses", () => {
   );
 });
 
-test("parseWebSearchCommand defaults to status and rejects unknown actions", () => {
+{{ end }}test("parseWebSearchCommand defaults to status and rejects unknown actions", () => {
   assert.deepEqual(parseWebSearchCommand(""), { kind: "status" });
   assert.deepEqual(parseWebSearchCommand("STATUS"), { kind: "status" });
   assert.deepEqual(parseWebSearchCommand("reload"), { kind: "reload" });
