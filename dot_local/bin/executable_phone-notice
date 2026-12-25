@@ -168,6 +168,10 @@ def is_owner_item(item: object) -> bool:
 
 
 def question_first_sentence(item: dict) -> str:
+    intent = item.get("intent")
+    if isinstance(intent, dict) and isinstance(intent.get("lines"), list) and intent["lines"]:
+        if sent := _first_sentence(intent["lines"][0]).strip():
+            return sent
     raw = str(item.get("question") or "")
     raw = (raw[:raw.find(PRIVATE_MARKER)] if PRIVATE_MARKER in raw else raw).strip()
     if not raw:
@@ -181,7 +185,12 @@ def question_first_sentence(item: dict) -> str:
         except ValueError:
             pass
     if item.get("kind") == "card":
-        text = CARD_KEY_RE.sub("", raw)
+        card_key = item.get("card_key")
+        if isinstance(card_key, str) and card_key.strip():
+            prefix = card_key.strip() + ": "
+            text = raw[len(prefix):] if raw.startswith(prefix) else raw
+        else:
+            text = CARD_KEY_RE.sub("", raw)
         missing = str(item.get("missing") or "").strip()
         if missing and text.endswith(" Missing: " + missing):
             text = text[:-len(" Missing: " + missing)].strip()

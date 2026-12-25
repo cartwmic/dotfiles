@@ -275,7 +275,8 @@ const qs = sim.questions('decision');
 if (qs.length !== 1) fail(`expected exactly one card, got ${qs.length}`);
 const q = qs[0];
 same([q.kind, q.name], ['decision', 'decision'], 'the card kind and ask name');
-for (const want of ['k1', 'Merge PR 12?', 'Recommendation: merge']) if (!q.request.title.includes(want)) fail(`title lacks ${want}: ${q.request.title}`);
+for (const want of ['Merge PR 12?', 'Recommendation: merge']) if (!q.request.title.includes(want)) fail(`title lacks ${want}: ${q.request.title}`);
+if (q.request.title.startsWith('k1:')) fail(`title should not start with machine key: ${q.request.title}`);
 same(q.request.data.choices.map((c) => c.value), ['pick', 'merge', 'dismissed', 'other'], 'choices on the card = the caller\'s plus dismissed and other');
 same(q.request.data.choices.map((c) => c.requireReason === true), [false, true, false, true], 'which choices need a reason');
 same(q.request.choices, q.request.data.choices, 'the card choices are the data choices');
@@ -858,7 +859,7 @@ const got = toThread('coord-thread').map((c) => c.stdin);
 same([got.length, toThread(MAIN).length], [1, 0], 'one message to the Coordinator, none to Main');
 const lines = got[0].split('\n');
 same(lines.slice(0, 5), ['New decision: Merge PR 12?', 'Recommendation: merge', 'Choices: pick; merge (needs a reason); dismissed — Set the card aside with no answer; other (needs a reason) — None of these: say what you want', 'Link — PR: https://example.test/pr/12', ''], 'the decision first, in the caller\'s words');
-for (const want of ['bring this card to Main if Michael must decide, together with others where possible', 'never choose', `runId ${s.runId}, name decision`]) if (!lines[5].includes(want)) fail(`the note for the agent lacks "${want}": ${lines[5]}`);
+for (const want of ['ping Main right away only if this card is urgent or materially corrects a choice or recommendation already shown in chat; leave other non-urgent cards in the inbox for catch-up', 'never choose', `runId ${s.runId}, name decision`]) if (!lines[5].includes(want)) fail(`the note for the agent lacks "${want}": ${lines[5]}`);
 if (/\(answered by/.test(got[0])) fail('the notice looks like an answer');
 
 // The Coordinator cannot be reached: the card still opens, one message goes to Main, and the row says so
@@ -987,7 +988,7 @@ for (const [what, failing, db, replyThreadId, outcome, told] of [
     def test_the_new_card_message_word_for_word(self):
         scenario("decision-new-card-text", r"""
 const p = { key: 'k1', runId: 'run-7', decision: 'Merge PR 12?', recommendation: 'merge', links: [{ label: 'PR', url: 'https://example.test/pr/12' }], choices: [{ value: 'yes-1', description: 'yes' }, { value: 'other', requireReason: true }] };
-const NOTE = '(For the Coordinator: bring this card to Main if Michael must decide, together with others where possible. This message is not an answer: never choose for Michael. Card k1, runId run-7, name decision.)';
+const NOTE = '(For the Coordinator: ping Main right away only if this card is urgent or materially corrects a choice or recommendation already shown in chat; leave other non-urgent cards in the inbox for catch-up. This message is not an answer: never choose for Michael. Card k1, runId run-7, name decision.)';
 const MAIN_NOTE = '(For the agent in Main: the Coordinator could not be told about this card. Reply with this decision and its recommendation in one to three plain sentences, then ask which choice. This message is not an answer: never choose, and answer no card until Michael answers in this chat. Then answer the card with the main-inbox skill. If Michael only waves the card away, answer it "dismissed". Card k1, runId run-7, name decision.)';
 same(decMod.newCardText(p).split('\n'), ['New decision: Merge PR 12?', 'Recommendation: merge', 'Choices: yes-1 — yes; other (needs a reason)', 'Link — PR: https://example.test/pr/12', '', NOTE], 'with a link');
 same(decMod.newCardText({ ...p, links: [] }, true).split('\n'), ['New decision: Merge PR 12?', 'Recommendation: merge', 'Choices: yes-1 — yes; other (needs a reason)', '', MAIN_NOTE], 'for Main, without a link');

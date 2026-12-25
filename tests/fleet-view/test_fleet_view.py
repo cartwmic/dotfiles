@@ -203,11 +203,11 @@ class Text(unittest.TestCase):
                 self.assertEqual([key for key, value in found.items() if value], [place])
 
     def test_work_that_stopped_over_a_day_ago_stays_stuck_and_is_counted(self):
-        cases = {(5,): ["One piece of work stopped 5 hours ago and did not say why."], (24,): ["One piece of work stopped 24 hours ago and did not say why."],
-                 (300,): ["One piece of work stopped 12 days ago and did not say why."],
-                 (5, 9): ["2 pieces of work stopped and did not say why, the first 9 hours ago."],
-                 (50, 300): ["2 pieces of work stopped and did not say why, all over a day ago."],
-                 (5, 300, 9, 50): ["4 pieces of work stopped and did not say why, 2 of them over a day ago."]}
+        cases = {(5,): ["One task stopped 5 hours ago and did not say why."], (24,): ["One task stopped 24 hours ago and did not say why."],
+                 (300,): ["One task stopped 12 days ago and did not say why."],
+                 (5, 9): ["2 tasks stopped and did not say why, the first 9 hours ago."],
+                 (50, 300): ["2 tasks stopped and did not say why, all over a day ago."],
+                 (5, 300, 9, 50): ["4 tasks stopped and did not say why, 2 of them over a day ago."]}
         for hours, lines in cases.items():
             with self.subTest(hours=hours):
                 view = view_of(db={"threads": [lead("t%d" % h, hours=h) for h in hours]})
@@ -275,6 +275,17 @@ class Text(unittest.TestCase):
         self.assertEqual(shown(gate_entry("r", "watchdog-alert", "Watchdog [warn]: main is red."))[:2], ("question", "Watchdog [warn]: main is red."))
         folded = gate_entry("r", "plan", "approve-plan-r3 `x`", folded=[{"runId": "r-c", "question": "k: Build the shed?"}])
         self.assertEqual(shown(folded)[1], "Build the shed?")
+        structured_intent = {
+            **card_entry("r-si", "1. Water the beds at seven.\nRepository: example/repo (Plane: AGENT-1). Recommendation: Yes: simple.", recommendation="Yes: simple."),
+            "card_key": "land-intent-" + SHA_C,
+            "intent": {"repo": "example/repo", "lines": ["1. Water the beds at seven. Every day."], "exclusions": ["No sprinklers."], "examples": [], "exceptions": []},
+        }
+        self.assertEqual(shown(structured_intent), ("request", "Water the beds at seven.", "Yes: simple.", True))
+        colon_card = {
+            **card_entry("r-col", "Urgent: replace the battery? Recommendation: Yes: it is low.", recommendation="Yes: it is low."),
+            "card_key": "battery-20261225-1",
+        }
+        self.assertEqual(shown(colon_card)[:3], ("question", "Urgent: replace the battery?", "Yes: it is low."))
 
     def test_a_request_that_does_not_read_is_still_counted(self):
         for question in ("land-intent-%s: Approve this intent? {bad" % SHA_C, "land-intent-%s: Approve this intent? {}" % SHA_C,
@@ -498,7 +509,7 @@ class CheckIn(FleetCase):
 - 3 finished changes do not say plainly what is new for you.
 
 **Stuck: 3**
-- One piece of work stopped 6 hours ago and did not say why.
+- One task stopped 6 hours ago and did not say why.
 - One agent has not answered for 10 hours.
 - “Clean the pond filter” is ready but has not moved for 2 days.
 
