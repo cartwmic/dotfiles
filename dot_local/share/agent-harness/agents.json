@@ -315,6 +315,11 @@
     },
     {
       "kind": "approval-row",
+      "id": "homelab-steward-alertmanager-webhook",
+      "reason": "The direct Alertmanager webhook task of the agent homelab-steward (listed above): a webhook task in its own T3, which this register has no trigger kind for."
+    },
+    {
+      "kind": "approval-row",
       "id": "seedbox-sweeper",
       "reason": "CronJob; the row says no model call."
     },

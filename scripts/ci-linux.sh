@@ -444,6 +444,7 @@ node_tests() {
     dot_pi/private_agent/extensions/openrouter-gate/index.test.ts \
     dot_pi/private_agent/extensions/passage-review/index.test.ts \
     dot_pi/private_agent/extensions/refuse-pattern-kill/index.test.ts \
+    dot_pi/private_agent/extensions/role-reminder/index.test.ts \
     dot_pi/private_agent/extensions/web-search/codex.test.ts \
     dot_pi/private_agent/extensions/web-search/config.test.ts \
     dot_pi/private_agent/extensions/claude-compat-guard/guard.test.mjs \
@@ -585,7 +586,6 @@ python3 scripts/ci-par.py \
   tests/ci-main-status-any-repo \
   tests/t3-pin \
   tests/cost-reports-retired \
-  tests/mac-backup \
   tests/agents-register \
   tests/designing-the-smallest-version \
   tests/t3-hook \

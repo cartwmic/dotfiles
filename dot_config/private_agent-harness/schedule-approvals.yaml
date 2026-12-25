@@ -124,7 +124,7 @@ schedules:
     hosts: [omarchy]
     approved_by: michael
     approved_at: "2026-12-06"
-    notes: "Hourly tick of the NAS backup (mac-backup.timer; `mac_backup.py run` backs up only when today's 03:00 run has not succeeded; no model call; docs/mac-backup.md). Michael approved on 2026-12-06 (ask 11, answer a)."
+    notes: "Hourly tick of the NAS backup (mac-backup.timer; `mac_backup.py run` backs up only when today's 03:00 run has not succeeded; no model call; cartwmic-homelab-v2 docs/mac-backup.md). Michael approved on 2026-12-06 (ask 11, answer a)."
   mac-backup-restore-check:
     kind: systemd-user-timer
     schedule: "monthly, 1st at 06:30"
@@ -213,6 +213,14 @@ schedules:
     approved_by: "michael (ask 1204: 'the steward weekly review and digest are approved at their current times')"
     approved_at: "2026-11-16"
     notes: "Weekly alert review, a scheduled task in the homelab-steward pod's own T3 (a model runs): what runs in the cluster against the alert rules, the week's noisy alerts, the steward's own repairs; one page and a summary in its thread. Way back: disable the task in that T3. Source: k8s/homelab-steward/brief.md in cartwmic-homelab-v2."
+  homelab-steward-alertmanager-webhook:
+    kind: t3-task
+    schedule: "webhook"
+    enabled: true
+    hosts: [homelab-steward]
+    approved_by: "michael (card 98b8b722, 2026-12-24: '7 both', plan 9cff13a9045a509dc7f57557)"
+    approved_at: "2026-12-24"
+    notes: "Alertmanager webhook, a webhook task in the homelab-steward pod's own T3 bound to its thread (a model runs): Alertmanager posts alerts straight to T3 with coalesceKey {{body.groupKey}} (10s window) and max_alerts 15. Way back: disable the task in that T3 and keep the shim receiver in Alertmanager. Source: k8s/homelab-steward/brief.md in cartwmic-homelab-v2."
   budget-steward-daily-pass:
     kind: t3-task
     schedule: "daily 06:00 (America/Los_Angeles)"

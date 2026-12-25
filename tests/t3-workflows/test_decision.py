@@ -905,23 +905,24 @@ same([decRows().map((x) => x.outcome), script.openCards.length], [['opened', 'an
 """
         scenario("decision-survives-update", body.replace("__OLD__", json.dumps(before)).replace("__NEW__", json.dumps(src)))
 
-    def test_a_timeout_and_a_withdraw_end_normally_with_a_timeout_row(self):
+    def test_a_timeout_and_a_withdraw_end_normally_with_their_own_outcomes(self):
         scenario("decision-timeout", r"""
 fresh();
 script.timeoutAsks = new Set(['decision']);
-const r = await runAsync('decision', base(), 'tr1');
-same(decodeRet(r.result), { outcome: 'timeout', key: 'k1', choice: '' }, 'timeout result');
+const r = await runAsync('decision', base({ timeout: '5m' }), 'tr1');
+same(decodeRet(r.result), { outcome: 'timeout', key: 'k1', choice: '' }, 'timeout result when timeout is set');
 const rows = decRows();
 same(rows.map((x) => x.outcome), ['opened', 'timeout'], 'rows');
 if (typeof rows[1].waitMs !== 'number') fail('waitMs on the timeout row');
 same(toThread(REPLY).length, 0, 'no reply on a timeout');
 if (rows.some((x) => x.outcome === 'answered')) fail('answered row on a timeout');
-// withdraw
+// withdraw on a card with no timeout records withdrawn, not timeout; planRecordHash travels in data when given
 fresh();
-const s = await sim.start('k1', base());
+const s = await sim.start('k1', base({ planRecordHash: 'abc123' }));
+same(sim.questions('decision')[0].request.data.planRecordHash, 'abc123', 'planRecordHash in request.data');
 same((await sim.withdraw(s.runId, 'decision')).code, 0, 'withdraw');
-same(sim.result(s.runId), { outcome: 'timeout', key: 'k1', choice: '' }, 'withdraw result');
-same(decRows().map((x) => x.outcome), ['opened', 'timeout'], 'withdraw rows');
+same(sim.result(s.runId), { outcome: 'withdrawn', key: 'k1', choice: '' }, 'withdraw result');
+same(decRows().map((x) => x.outcome), ['opened', 'withdrawn'], 'withdraw rows');
 same(toThread(REPLY).length, 0, 'no reply on a withdraw');
 """)
 

@@ -27,6 +27,7 @@
 .pi/agent/extensions/browse-only/*.test.*
 .pi/agent/extensions/shartifact-vouch/*.test.*
 .pi/agent/extensions/t3-text-gate/*.test.*
+.pi/agent/extensions/role-reminder/*.test.*
 .local/share/passage-review/__pycache__
 .local/share/passage-review/__pycache__/**
 # Python bytecode caches that tests and the CLIs leave inside the source packages: never deployed, never prompted on at apply.
@@ -219,6 +220,8 @@ bin/**
 .local/bin/decision-open
 # open-items: the open decision cards and gates as data, for fleet-view and other commands (personal only). main-inbox: the on-demand skill for Main's check-in and answers (personal only; test_t3_hub.py).
 .local/bin/open-items
+# phone-notice: ntfy phone notice when owner questions wait in Main (personal only; reads open-items).
+.local/bin/phone-notice
 # gate-park: the one command for a recommendation on an open gate (personal only; it reads open-items).
 .local/bin/gate-park
 # cluster-builder: hands a task to a helper in a throwaway container on the cluster (personal only: the work computer has no such cluster; docs/cluster-builder.md).
@@ -238,6 +241,8 @@ bin/**
 .pi/agent/extensions/agent-check/**
 .pi/agent/extensions/shartifact-vouch
 .pi/agent/extensions/shartifact-vouch/**
+.pi/agent/extensions/role-reminder
+.pi/agent/extensions/role-reminder/**
 .local/user_scripts/codex_trust_stop_hook.py
 .t3/workflows
 .t3/workflows/**
@@ -470,15 +475,6 @@ Personal Linux is the only place the timer can run, so `true` anywhere else fail
 .local/share/agent-harness/t3-nightly
 .local/share/agent-harness/hooks/check_files_watch.py
 {{-   end }}
-{{- end }}
-
-{{- if ne (includeTemplate "mac_backup_config" .) "true" }}
-# NAS backup (docs/mac-backup.md): the scripts, the config templates, the four systemd user units and the load script. Opt-in: chezmoi data macBackup.enabled, default false, and
-# `true` only works on the personal profile on Linux outside container mode. Disabled (every other profile, container mode, and personal without the key): none of it is managed.
-.local/share/mac-backup
-.local/share/mac-backup/**
-.config/systemd/user/mac-backup*
-95_mac_backup_systemd.sh
 {{- end }}
 
 {{- if or (ne .profile "axon-work-computer") (ne .chezmoi.os "darwin") }}

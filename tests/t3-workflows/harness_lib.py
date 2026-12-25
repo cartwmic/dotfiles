@@ -59,7 +59,7 @@ EXPECTED_USER_TIMERS = ("qmd-refresh", "plane-sync", "mac-backup", "mac-backup-r
 EXPECTED_SYSTEM_TIMERS = ("pve-pool01-replicate",)   # approved schedules that are system timers on another host (kind systemd-timer)
 EXPECTED_SYSTEMD_TIMERS = (*EXPECTED_USER_TIMERS, *EXPECTED_SYSTEM_TIMERS)
 EXPECTED_K8S_CRONJOBS = ("seedbox-sweeper", "syncthing-watch", "homelab-steward-renovate")   # approved schedules that are CronJobs in the homelab cluster (cartwmic-homelab-v2 k8s/seedbox-watch; no model runs)
-EXPECTED_T3_TASKS = ("budget-steward-daily-pass", "budget-steward-weekly-report", "homelab-steward-nightly-updates", "homelab-steward-weekly-alert-review")   # approved scheduled tasks that run in the budget and homelab stewards' own T3 (kind t3-task; a model runs; not workflow files here)
+EXPECTED_T3_TASKS = ("budget-steward-daily-pass", "budget-steward-weekly-report", "homelab-steward-nightly-updates", "homelab-steward-weekly-alert-review", "homelab-steward-alertmanager-webhook")   # approved scheduled tasks that run in the budget and homelab stewards' own T3 (kind t3-task; a model runs; not workflow files here)
 OMARCHY_T3_RECURRING = {
     "t3-task-59e2f323-b96c-41ac-b6c7-75932fdf2080": "scheduled-task:59e2f323-b96c-41ac-b6c7-75932fdf2080",
 }
