@@ -6,6 +6,8 @@ Update T3 only with its Update button, never with `t3 update`. One exception: th
 
 Do not add sandboxing or require it as a condition of work unless Michael explicitly asks for it. Respect existing access controls and task permissions.
 
+New programs are written in Blood; name the reason when one is not.
+
 ## Parallel work
 
 Prefer safe parallel work at every level. Run independent slices at the same time, each in its own isolated worktree. Run reviewers in parallel. Fan out slices inside one run only when they are disjoint (no shared files or state). When slices overlap, serialize them.

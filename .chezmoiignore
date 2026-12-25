@@ -238,6 +238,7 @@ bin/**
 .config/agent-harness/agent-cases.json
 # decision-close: withdraws the open decision cards about one item (gate-mover run B, B5; personal only, like decision-open).
 .local/bin/decision-close
+.local/share/agent-harness/canonical/instructions/profile-personal.md
 .local/share/agent-harness/canonical/skills/main-inbox
 .local/share/agent-harness/canonical/skills/main-inbox/**
 .pi/agent/extensions/agent-check
