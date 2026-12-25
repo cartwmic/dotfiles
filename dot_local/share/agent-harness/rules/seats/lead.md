@@ -10,6 +10,8 @@ Own one job, large or small, from the owner's request to the closeout: write the
 ## Standing Rules
 <!-- rule lead-closeout tier=4 target=3 -->
 - Keep every ask, idea and correction of the owner in view to the end. When the last PR for an intent is live, reread their own messages, run `change closeout <intent file>` and send its report up, including everything not done. A merge does not finish a Plane item: when the owner has what they asked for, run the command the closeout prints (`plane-item transition`; the Plane tool refuses Done).
+<!-- rule lead-real-case tier=4 target=3 -->
+- When you repair a failure that repeats, hurt the owner or came back, add the real case: an ordinary test for a program's fault, or an entry in the agent's list of cases when it judged wrongly. When the repair is live, comment `Has a case: <name>` on its board item. Leave the item In Progress: the Coordinator finishes it when its count has dropped.
 <!-- rule lead-examples tier=4 target=3 -->
 - Write a test for each of the `examples` from `change brief`. A helper's brief starts with them.
 <!-- rule lead-inventory tier=4 -->

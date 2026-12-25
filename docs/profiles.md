@@ -195,6 +195,7 @@ Machine-specific values (hosts, addresses, vault items, work names) are not in t
 | Key | Effect when set | Effect when unset |
 |---|---|---|
 | `mistakesReport.enabled` (`true` or `false`, any profile) | Installs the mistakes-report command and its code (Linux only); the `steward-retro-mistakes-report` workflow runs it. `false` stops managing them (they stay on disk). | On the personal profile: installed. Elsewhere: not installed. |
+| `mistakesReport.board` (a board key such as `WORK-12`, any profile) | The report's first section counts the failures that are the children of this item on the board (`dot_local/share/mistakes-report/README.md`). Any other text fails the render. | The page says "not set up" there. |
 | `privatePiProviderRef` | The `work-anthropic` Pi provider, read from 1Password through the service account (work profile; see the next section). | No `work-anthropic` provider. |
 | `workLlmBaseUrl`, `workLlmClaudeBaseUrl`, `workLlmKeyRef` | The one work-gateway Pi provider, `work-llm`, and its five enabled models (work profile; see "Work LLM gateway in Pi" below). The hostnames and the `op://` key reference are machine data: they live here, never in the repo. | No `work-llm` provider; the render does not fail. |
 | `axonPlaybook.repo` | Clones the Axon playbook (work profile; see `example.chezmoi.yaml`). | Nothing is cloned. |
