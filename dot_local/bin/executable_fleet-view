@@ -818,17 +818,23 @@ def catch_up_lines(needs, needs_count, talk, merged, now):
     if questions:
         out += ["", "# Direct questions from the owner not yet reacted to",
                 "Repeat each answer in full, understandable without context, leaving one out only when the owner's later words clearly react to it. If a question was about a waiting item above, put its answer with that item before the choice."]
+        question_keys = {(q["at"], q["text"]) for q in questions}
         seen_after = set()
-        for item in questions:
+        for idx, item in enumerate(questions):
             out += ["", "Asked, %s:" % clock(item["at"])] + [("> " + line).rstrip() for line in item["text"].splitlines()]
-            if item["answers"]:
+            if item["answers"] or item.get("later_answers"):
                 for ans in item["answers"]:
                     out += ["", "Answered, %s:" % clock(ans["at"])] + [("> " + line).rstrip() for line in ans["text"].splitlines()]
+                for lat in item.get("later_answers") or []:
+                    out += ["", "Later reply, %s:" % clock(lat["at"])] + [("> " + line).rstrip() for line in lat["text"].splitlines()]
             else:
                 out += ["", "Not answered yet."]
+            next_at = questions[idx + 1]["at"] if idx + 1 < len(questions) else None
             for later in item.get("after") or []:
+                if next_at is not None and later["at"] >= next_at:
+                    break
                 key = (later["at"], later["text"])
-                if key not in seen_after:
+                if key not in question_keys and key not in seen_after:
                     seen_after.add(key)
                     out += ["", "Owner wrote after this, %s:" % clock(later["at"])] + [("> " + line).rstrip() for line in later["text"].splitlines()]
     out += ["", "# Said in this chat since then"]
@@ -1277,7 +1283,7 @@ def catch_up(now, row):
         merged=None if "merged" in data["errors"] else len(merged), chars=len(markdown(lines)),
         hours=round((now - talk["since"]).total_seconds() / 3600, 1) if talk["since"] else None,
         questions=None if talk_error else len(q_list),
-        questions_unanswered=None if talk_error else sum(1 for q in q_list if not q.get("answers")),
+        questions_unanswered=None if talk_error else sum(1 for q in q_list if not q.get("answers") and not q.get("later_answers")),
         questions_dropped_quote=None if talk_error else q_stats.get("dropped_quote", 0),
         questions_dropped_card=None if talk_error else dropped_card,
         db_ms=data["db"]["elapsed_ms"], errors=data["errors"])
