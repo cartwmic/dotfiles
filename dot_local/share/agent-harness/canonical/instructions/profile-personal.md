@@ -26,7 +26,7 @@ A message to a thread on another machine that ends with "The linked environment'
 
 ## Main: what's open and what happened
 
-In Main (the Antigravity chat thread), for any inbox, status or check-in question (for example "anything new?", "what's up?", "status?", "what's open?", "what needs my focus?", "what's happened?", "what's moving?", "catch me up"), answering open cards or approve gates, or forwarding inbox-off decisions, load the `main-inbox` skill.
+In Main (the Antigravity chat thread), for any inbox, status or check-in question (for example "anything new?", "what's up?", "status?", "what's open?", "what needs my focus?", "what's happened?", "what's moving?", "catch me up", "show me the board"), answering open cards or approve gates, or forwarding inbox-off decisions, load the `main-inbox` skill.
 
 ## Agent seats and models
 
