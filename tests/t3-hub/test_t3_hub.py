@@ -477,13 +477,18 @@ class LinuxSettingsTest(unittest.TestCase):
         self.assertIs(json.loads(run_script(script, json.dumps(off)))["workflowsEnabled"], True)
 
     def test_background_compaction_is_turned_off_and_kept_off_on_personal_machines(self):
-        """AGENT-506: personal machines keep T3's Background compaction off so finished sessions close in ~2 minutes."""
+        """AGENT-506: personal machines keep T3's Background compaction off so finished sessions close in ~2 minutes; work profile is untouched."""
         for chezmoi_os in ("darwin", "linux"):
             with self.subTest(chezmoi_os):
                 script, _ = self.render(chezmoi_os)
                 self.assertIs(json.loads(run_script(script, FIXTURE))["backgroundCompactionEnabled"], False)
                 on = {**json.loads(FIXTURE), "backgroundCompactionEnabled": True}
                 self.assertIs(json.loads(run_script(script, json.dumps(on)))["backgroundCompactionEnabled"], False)
+        work_script = render_template(REPO, "modify_private_settings.json.tmpl", profile="axon-work-computer", os_name="darwin")
+        self.assertNotIn("backgroundCompactionEnabled", json.loads(run_script(work_script, FIXTURE)))
+        for value in (True, False):
+            data = {**json.loads(FIXTURE), "backgroundCompactionEnabled": value}
+            self.assertIs(json.loads(run_script(work_script, json.dumps(data)))["backgroundCompactionEnabled"], value)
 
     def test_a_chat_stopped_by_a_usage_limit_goes_on_by_itself_on_the_one_desktop_and_nowhere_else_here(self):   # the agent host and the stewards' pods: tests/container-mode
         for host, chezmoi_os, expected in (("omarchy", "linux", True), ("a-test-host", "linux", None), ("omarchy", "darwin", None)):
@@ -634,13 +639,6 @@ class WorkModeTest(unittest.TestCase):
             data = json.loads(FIXTURE)
             data["workflowsEnabled"] = value
             self.assertIs(json.loads(self.apply(json.dumps(data)))["workflowsEnabled"], value)
-
-    def test_background_compaction_is_never_written_or_changed_on_work_computer(self):
-        """AGENT-506 line 11: the work computer's T3 settings are not touched for backgroundCompactionEnabled."""
-        self.assertNotIn("backgroundCompactionEnabled", json.loads(self.apply(FIXTURE)))
-        for value in (True, False):
-            data = {**json.loads(FIXTURE), "backgroundCompactionEnabled": value}
-            self.assertIs(json.loads(self.apply(json.dumps(data)))["backgroundCompactionEnabled"], value)
 
     @pruned
     def test_a_present_claude_agent_keeps_its_other_config_fields(self):
