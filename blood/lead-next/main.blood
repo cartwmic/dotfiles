@@ -1,96 +1,84 @@
-/// Thin CLI adapter for `lead-next` (AGENT-647).
-/// Reads Plane `Todo` items (`plane-item list`), open owner waits (`open-items --json`),
-/// `seat-models.json`, latest hourly allowances (`workflows.jsonl`), and read-only T3 SQLite
-/// net-new lead counts since the last scan; delegates all ranking and scoring to `pick_next`.
+/// Thin CLI adapter for `lead-next` (AGENT-647). Uses Blood `std.json` + `std.time`; zero hand-written JSON/date parsers.
 namespace leadnext
 
 priv const CMD_TIMEOUT_NS: u64 = 30_000_000_000
-priv const WORKFLOWS_TAIL_BYTES: u64 = 2_097_152 // 2 MiB tail of workflows.jsonl
+priv const WORKFLOWS_TAIL_BYTES: u64 = 2_097_152
 priv const LEAD_THREADS_SQL: str = "SELECT t.thread_id AS thread_id, COALESCE(json_extract(t.payload_json, '$.providerInstanceId'), json_extract(t.payload_json, '$.modelSelection.instanceId')) AS driver, t.created_at AS created_at, json_extract(t.payload_json, '$.settledAt') AS settled_at FROM orchestration_v2_projection_threads t WHERE t.deleted_at IS NULL AND t.archived_at IS NULL AND json_valid(t.payload_json) AND json_extract(t.payload_json, '$.createdBy') = 'agent' AND json_extract(t.payload_json, '$.lineage.parentThreadId') IS NULL;"
 
-pub struct CliArgs {
-    pub as_json: bool = false
-    pub project: str = "AGENT"
-    pub state: str = "Todo"
-    pub show_help: bool = false
-}
-
+pub struct CliArgs { pub as_json: bool = false, pub project: str = "AGENT", pub state: str = "Todo", pub show_help: bool = false }
 pub struct RunError { pub detail: str }
+
+@derive(std.Json)
+priv struct SeatModelsFile { pub lead_rotation: Option<Vec<RotationEntry>>, pub lead: Option<RotationEntry>, pub reviewers: Option<Vec<RotationEntry>> }
+@derive(std.Json)
+priv struct OpenItemRow { pub kind: str = "", pub mover: Option<str>, pub item: Option<str> }
+@derive(std.Json)
+priv struct WorkflowsRow { pub action: str = "", @std.Json(rename: "test") pub is_test: Option<bool>, pub utc: Option<str>, @std.Json(rename: "checkedAt") pub checked_at: Option<str>, pub allowances: Option<Vec<AllowanceRow>> }
+@derive(std.Json)
+priv struct SqlThreadRow { pub thread_id: str = "", pub driver: Option<str>, pub created_at: Option<str>, pub settled_at: Option<str> }
+@derive(std.Json)
+pub struct LogRow {
+    pub utc: str
+    pub action_id: str
+    pub action: str = "lead-next"
+    pub format: str
+    pub outcome: str
+    pub pick_item: Option<str>
+    pub pick_model: Option<str>
+    pub reading_utc: Option<str>
+    pub waiting_count: u64 = 0
+    pub owner_wait_count: u64 = 0
+    pub duration_ms: u64 = 0
+    @std.Json(omit_empty: true)
+    pub error: Option<str>
+}
 
 pub fn parse_args(args: Vec<str>) -> CliArgs fails { RunError } {
     let out = CliArgs {}
     let i: u64 = 0
     while i < args.len() {
         let a = args[i]
-        if a == "--json" {
-            out.as_json = true
-        } else if a == "-h" || a == "--help" {
-            out.show_help = true
-        } else if a == "--project" {
+        if a == "--json" { out.as_json = true }
+        else if a == "-h" || a == "--help" { out.show_help = true }
+        else if a == "--project" || a == "--state" {
             i += 1
-            if i >= args.len() { fail RunError { detail: "--project requires a value" } }
-            out.project = args[i].clone()
-        } else if a == "--state" {
-            i += 1
-            if i >= args.len() { fail RunError { detail: "--state requires a value" } }
-            out.state = args[i].clone()
-        } else {
-            fail RunError { detail: "unknown argument: $a" }
-        }
+            if i >= args.len() { fail RunError { detail: "$a requires a value" } }
+            if a == "--project" { out.project = args[i].clone() } else { out.state = args[i].clone() }
+        } else { fail RunError { detail: "unknown argument: $a" } }
         i += 1
     }
     out
 }
 
 priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
-    match std.sys.Env.var(name) {
-        .Some(v) => if v.trim().is_empty() { fallback } else { v },
-        .None => fallback,
-    }
+    match std.sys.Env.var(name) { .Some(v) if !v.trim().is_empty() => v, _ => fallback }
 }
 
-priv fn run_cmd(program: str, argv: Vec<str>) -> str needs { std.sys.Process } fails { RunError } {
+priv fn run_cmd(program: str, argv: Vec<str>, allow_exit_2: bool) -> str needs { std.sys.Process } fails { RunError } {
     let cmd = std.sys.command(program)
     for a in argv { std.sys.arg(mut cmd, a) }
     std.sys.timeout(mut cmd, CMD_TIMEOUT_NS)
-    let out = try { std.sys.Process.run_status(cmd)? } catch {
-        e => fail RunError { detail: "$program failed to start: ${e.kind.message()}" }
-    }
-    if out.timed_out {
-        fail RunError { detail: "$program timed out" }
-    }
+    let out = try { std.sys.Process.run_status(cmd)? } catch { e => fail RunError { detail: "$program failed to start: ${e.kind.message()}" } }
+    if out.timed_out { fail RunError { detail: "$program timed out" } }
     match out.status {
-        .Code { code } if code == 0 => out.stdout,
-        .Code { code } => {
-            let msg = out.stderr.trim()
-            let tail = if msg.is_empty() { out.stdout.trim() } else { msg }
-            fail RunError { detail: "$program exited $code: $tail" }
-        },
+        .Code { code } if code == 0 || (allow_exit_2 && code == 2) => out.stdout,
+        .Code { code } => fail RunError { detail: "$program exited $code: ${if out.stderr.trim().is_empty() { out.stdout.trim() } else { out.stderr.trim() }}" },
         _ => fail RunError { detail: "$program terminated abnormally" },
     }
 }
 
-priv fn read_optional_file(path: str) -> Option<str> needs { std.sys.Fs } {
-    try { .Some(std.sys.Fs.read_text(path)?) } catch {
-        std.sys.IoError { .. } => .None,
-        std.Malformed { .. } => .None,
-    }
+priv fn read_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
 }
 
-/// Reads at most the trailing `max_bytes` of a UTF-8 log file, discarding any partial leading line when truncated.
-priv fn read_tail_file(path: str, max_bytes: u64) -> Option<str> needs { std.sys.Fs } {
+priv fn read_tail(path: str, max_bytes: u64) -> Option<str> needs { std.sys.Fs } {
     try {
         let fd = std.sys.Fs.open(path, .Read)?
-        let sz = try { std.sys.Fs.size(fd)? } catch {
-            std.sys.IoError { .. } => {
-                let _ = try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
-                return .None
-            }
-        }
+        let sz = try { std.sys.Fs.size(fd)? } catch { std.sys.IoError { .. } => { let _ = try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false }; return .None } }
         let start = if sz > max_bytes { sz - max_bytes } else { 0u64 }
         let want = sz - start
         let buf = std.bytes.Bytes.with_capacity(want)
-        let read_ok = try {
+        let ok = try {
             while buf.len() < want {
                 let got = std.sys.Fs.read_at(fd, start + buf.len(), want - buf.len(), mut buf)?
                 if got == 0u64 { break }
@@ -98,98 +86,137 @@ priv fn read_tail_file(path: str, max_bytes: u64) -> Option<str> needs { std.sys
             true
         } catch { std.sys.IoError { .. } => false }
         let _ = try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
-        if !read_ok { return .None }
+        if !ok { return .None }
         let bytes = buf.view_of()
-        let offset: u64 = 0
-        if start > 0u64 {
-            while offset < bytes.len() && bytes[offset] != 10u8 { offset += 1 }
-            if offset < bytes.len() { offset += 1 }
-        }
-        .Some(std.text.from_utf8_slice(bytes[offset..bytes.len()])?)
-    } catch {
-        std.sys.IoError { .. } => .None,
-        std.Malformed { .. } => .None,
-    }
+        let off: u64 = 0
+        if start > 0u64 { while off < bytes.len() && bytes[off] != 10u8 { off += 1 }; if off < bytes.len() { off += 1 } }
+        .Some(std.text.from_utf8_slice(bytes[off..bytes.len()])?)
+    } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
 }
 
-priv fn append_log(log_path: str, line: str) needs { std.sys.Fs } {
-    if line.is_empty() { return }
+priv fn latest_allowances(jsonl: str) -> (Option<str>, Vec<AllowanceRow>) {
+    let last_utc: Option<str> = .None
+    let last_rows: Vec<AllowanceRow> = []
+    for line in jsonl.lines() {
+        if !line.contains("\"allowances\"") { continue }
+        let _ = try {
+            let row = std.json.decode<WorkflowsRow>(line)?
+            if row.action != "allowances" || (row.is_test ?? false) { continue }
+            if row.allowances is .Some(al) {
+                last_utc = if row.checked_at is .Some(c) && !c.is_empty() { .Some(c) } else { row.utc }
+                last_rows = al
+            }
+            true
+        } catch { std.json.Bad { .. } => false }
+    }
+    (last_utc, last_rows)
+}
+
+pub fn net_new_from_sql(json_text: str, since_ns: i64, coord_id: str, steward_ids: Set<str>) -> Map<str, i64> fails { RunError } {
+    let counts: Map<str, i64> = Map.new()
+    if json_text.trim().is_empty() { return counts }
+    let rows = try { std.json.decode<Vec<SqlThreadRow>>(json_text)? } catch { e => fail RunError { detail: "sqlite JSON: ${e.format()}" } }
+    for r in rows {
+        if r.thread_id.is_empty() || r.thread_id == coord_id || steward_ids.contains(r.thread_id) { continue }
+        let .Some(driver) = r.driver else { continue }
+        if driver.is_empty() { continue }
+        let delta: i64 = 0
+        if r.created_at is .Some(ca) {
+            if (try { std.time.parse_rfc3339(ca)?.ns > since_ns } catch { std.Malformed { .. } => false }) { delta += 1 }
+        }
+        if r.settled_at is .Some(sa) {
+            if (try { std.time.parse_rfc3339(sa)?.ns > since_ns } catch { std.Malformed { .. } => false }) { delta -= 1 }
+        }
+        if delta != 0 { counts.insert(driver.clone(), (counts.lookup(driver) ?? 0) + delta) }
+    }
+    counts
+}
+
+pub fn format_table(r: PickReport) -> str {
+    let out = "${r.summary}\nLast allowance scan: ${r.reading_utc ?? "none"}\n\nModels:\n"
+    for m in r.models { out.push("  ${m.name} (${m.model}): ${if m.eligible { "ready" } else { "wait" }} — ${m.reason}\n") }
+    if !r.skipped.is_empty() {
+        out.push("\nSkipped:\n")
+        for sk in r.skipped { out.push("  ${sk.key}: ${sk.reason}\n") }
+    }
+    out.push("\nWaiting (${r.waiting.len()} ready, ${r.owner_wait_count} waiting on owner):\n")
+    for w in r.waiting {
+        let due = match w.target_date { .Some(d) => " due $d", .None => "" }
+        let urg = if w.priority == "urgent" { " [urgent]" } else { "" }
+        out.push("  ${w.key}$due$urg — ${w.title}\n")
+    }
+    out
+}
+
+priv fn append_log(path: str, row: LogRow) needs { std.sys.Fs } {
+    let line = "${std.json.encode(row)}\n"
     let _ = try {
-        let dir = std.path.parent(log_path)?
-        std.sys.Fs.make_dir_all(dir)?
-        let fd = std.sys.Fs.open(log_path, .Append)?
-        let raw = std.bytes.of_str(line)
-        let w = try { std.sys.Fs.write_all(fd, raw)?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+        let fd = std.sys.Fs.open(path, .Append)?
+        let w = try { std.sys.Fs.write_all(fd, std.bytes.of_str(line))?; true } catch { std.sys.IoError { .. } => false }
         let c = try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
         w && c
-    } catch {
-        NotFound { .. } => false,
-        std.sys.IoError { .. } => false,
-    }
+    } catch { NotFound { .. } => false, std.sys.IoError { .. } => false }
 }
 
 priv fn execute(cli: CliArgs, now_ts: std.time.Timestamp) -> PickReport needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { RunError } {
     let home = env_or("HOME", "")
-    let state_home = env_or("XDG_STATE_HOME", std.path.join(home, ".local/state"))
-    let ops_dir = env_or("LEAD_NEXT_STATE_DIR", std.path.join(state_home, "agent-ops"))
+    let ops = env_or("LEAD_NEXT_STATE_DIR", std.path.join(env_or("XDG_STATE_HOME", std.path.join(home, ".local/state")), "agent-ops"))
+    let seat_path = env_or("SEAT_MODELS_PATH", std.path.join(home, ".config/agent-harness/seat-models.json"))
+    let seat_text = try { std.sys.Fs.read_text(seat_path)? } catch {
+        std.sys.IoError { kind, .. } => fail RunError { detail: "cannot read $seat_path: ${kind.message()}" },
+        std.Malformed { .. } => fail RunError { detail: "invalid UTF-8 in $seat_path" },
+    }
+    let seats = try { std.json.decode<SeatModelsFile>(seat_text)? } catch { e => fail RunError { detail: "seat-models JSON: ${e.format()}" } }
+    let rotation: Vec<RotationEntry> = match seats.lead_rotation {
+        .Some(rot) if !rot.is_empty() => rot,
+        _ => {
+            let fb: Vec<RotationEntry> = []
+            let seen: Set<str> = Set.new()
+            if seats.lead is .Some(l) {
+                let tags: Vec<str> = if l.instance_id == "claudeAgent" { [HARD_BUILD_LABEL] } else { [] }
+                let _ = seen.insert(l.instance_id.clone())
+                fb.push(RotationEntry { name: "lead", label: l.label, instance_id: l.instance_id, model: l.model, tags })
+            }
+            if seats.reviewers is .Some(revs) {
+                for r in revs { if !seen.contains(r.instance_id) { let _ = seen.insert(r.instance_id.clone()); fb.push(r.clone()) } }
+            }
+            fb
+        },
+    }
+    if rotation.is_empty() { fail RunError { detail: "no lead_rotation or lead entries in $seat_path" } }
 
-    let plane_bin = env_or("LEAD_NEXT_PLANE_BIN", std.path.join(home, ".local/bin/plane-item"))
-    let open_items_bin = env_or("LEAD_NEXT_OPEN_ITEMS_BIN", std.path.join(home, ".local/bin/open-items"))
-    let sqlite_bin = env_or("LEAD_NEXT_SQLITE_BIN", "sqlite3")
-    let seat_models_path = env_or("SEAT_MODELS_PATH", std.path.join(home, ".config/agent-harness/seat-models.json"))
-    let workflows_log = env_or("LEAD_NEXT_WORKFLOWS_LOG", std.path.join(ops_dir, "workflows.jsonl"))
-    let t3_db = env_or("LEAD_NEXT_T3_DB", std.path.join(home, ".t3/userdata/statev2.sqlite"))
+    let plane_json = run_cmd(env_or("LEAD_NEXT_PLANE_BIN", std.path.join(home, ".local/bin/plane-item")), ["list", cli.project.clone(), "--state", cli.state.clone(), "--json"], false)?
+    let items = try { std.json.decode<Vec<QueueItem>>(plane_json)? } catch { e => fail RunError { detail: "plane-item JSON: ${e.format()}" } }
 
-    let seat_text = try { std.sys.Fs.read_text(seat_models_path)? } catch {
-        std.sys.IoError { kind, .. } => fail RunError { detail: "cannot read seat-models at $seat_models_path: ${kind.message()}" },
-        std.Malformed { .. } => fail RunError { detail: "cannot decode seat-models at $seat_models_path as UTF-8" },
-    }
-    let rotation = try { parse_rotation(seat_text)? } catch {
-        e => fail RunError { detail: e.detail }
-    }
-    if rotation.is_empty() {
-        fail RunError { detail: "no lead_rotation or lead entries found in $seat_models_path" }
-    }
-
-    let plane_args: Vec<str> = ["list", cli.project.clone(), "--state", cli.state.clone(), "--json"]
-    let plane_json = run_cmd(plane_bin, plane_args)?
-    let items = try { parse_queue_items(plane_json)? } catch {
-        e => fail RunError { detail: e.detail }
-    }
-
-    // open-items exits 0 (normal) or 2 (gate table missing, still prints JSON); any other failure fails closed.
-    let oi_cmd = std.sys.command(open_items_bin)
-    std.sys.arg(mut oi_cmd, "--json")
-    std.sys.timeout(mut oi_cmd, CMD_TIMEOUT_NS)
-    let oi_out = try { std.sys.Process.run_status(oi_cmd)? } catch {
-        e => fail RunError { detail: "open-items failed to start: ${e.kind.message()}" }
-    }
-    let oi_ok = match oi_out.status { .Code { code } if code == 0 || code == 2 => true, _ => false }
-    if !oi_ok || oi_out.timed_out {
-        fail RunError { detail: "open-items failed: ${oi_out.stderr.trim()}" }
-    }
-    let owner_waits = try { parse_owner_waits(oi_out.stdout)? } catch {
-        e => fail RunError { detail: e.detail }
+    let oi_json = run_cmd(env_or("LEAD_NEXT_OPEN_ITEMS_BIN", std.path.join(home, ".local/bin/open-items")), ["--json"], true)?
+    let oi_rows = try { std.json.decode<Vec<OpenItemRow>>(oi_json)? } catch { e => fail RunError { detail: "open-items JSON: ${e.format()}" } }
+    let owner_waits: Set<str> = Set.new()
+    for r in oi_rows {
+        let is_owner = r.kind == "card" || (r.kind == "gate" && match r.mover { .None => true, .Some(m) => m == "owner" || m == "unknown" })
+        if is_owner && r.item is .Some(k) && !k.trim().is_empty() { let _ = owner_waits.insert(upper_ascii(k.trim())) }
     }
 
-    let (reading_utc, allowances) = parse_latest_allowances(read_tail_file(workflows_log, WORKFLOWS_TAIL_BYTES) ?? "")
-
+    let (reading_utc, allowances) = latest_allowances(read_tail(env_or("LEAD_NEXT_WORKFLOWS_LOG", std.path.join(ops, "workflows.jsonl")), WORKFLOWS_TAIL_BYTES) ?? "")
     let net_new: Map<str, i64> = Map.new()
+    let t3_db = env_or("LEAD_NEXT_T3_DB", std.path.join(home, ".t3/userdata/statev2.sqlite"))
     if reading_utc is .Some(ru) {
         let since_opt: Option<i64> = try { .Some(std.time.parse_rfc3339(ru)?.ns) } catch { std.Malformed { .. } => .None }
-        if since_opt is .Some(since_ns) {
-            let db_exists = try { std.sys.Fs.exists(t3_db)? } catch { std.sys.IoError { .. } => false }
-            if db_exists {
-                let coord_id = env_or("AGENT_COORDINATOR_THREAD_ID", (read_optional_file(std.path.join(ops_dir, "coordinator-thread-id")) ?? "").trim())
-                let steward_ids = parse_steward_ids(read_optional_file(std.path.join(ops_dir, "steward-threads.json")) ?? "")
-                let sql_json = run_cmd(sqlite_bin, ["-readonly", "-json", t3_db, LEAD_THREADS_SQL])?
-                net_new = parse_net_new_rows(sql_json, since_ns, coord_id, steward_ids)
-            }
+        let db_ok = try { std.sys.Fs.exists(t3_db)? } catch { std.sys.IoError { .. } => false }
+        if since_opt is .Some(since_ns) && db_ok {
+            let coord_id = env_or("AGENT_COORDINATOR_THREAD_ID", (read_opt(std.path.join(ops, "coordinator-thread-id")) ?? "").trim())
+            let stewards_text = read_opt(std.path.join(ops, "steward-threads.json")) ?? ""
+            let steward_ids: Set<str> = Set.new()
+            let _ = try {
+                let m = std.json.decode<Map<str, str>>(stewards_text)?
+                m.for_each { _, v => { if !v.is_empty() { let _ = steward_ids.insert(v.clone()) } } }
+                true
+            } catch { std.json.Bad { .. } => false }
+            let sql_json = run_cmd(env_or("LEAD_NEXT_SQLITE_BIN", "sqlite3"), ["-readonly", "-json", t3_db, LEAD_THREADS_SQL], false)?
+            net_new = net_new_from_sql(sql_json, since_ns, coord_id, steward_ids)?
         }
     }
-
-    let today_date = std.time.format_date(std.time.utc(now_ts).date)
-    pick_next(items, rotation, allowances, owner_waits, net_new, today_date, now_ts.ns, reading_utc)
+    pick_next(items, rotation, allowances, owner_waits, net_new, std.time.format_date(std.time.utc(now_ts).date), now_ts.ns, reading_utc)
 }
 
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
@@ -200,43 +227,39 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
     }
     let utc = std.time.format_rfc3339(now_ts)
     let home = env_or("HOME", "")
-    let state_home = env_or("XDG_STATE_HOME", std.path.join(home, ".local/state"))
-    let ops_dir = env_or("LEAD_NEXT_STATE_DIR", std.path.join(state_home, "agent-ops"))
-    let log_path = env_or("LEAD_NEXT_LOG", std.path.join(ops_dir, "lead-next.jsonl"))
+    let ops = env_or("LEAD_NEXT_STATE_DIR", std.path.join(env_or("XDG_STATE_HOME", std.path.join(home, ".local/state")), "agent-ops"))
+    let log_path = env_or("LEAD_NEXT_LOG", std.path.join(ops, "lead-next.jsonl"))
     let (pid, nonce) = std.sys.Fs.temp_seed("lead-next")
     let action_id = "${now_ts.ns}-${pid}-${nonce}"
     let raw_args = std.os.args()
-    let raw_format = if raw_args.contains("--json") { "json" } else { "text" }
+    let raw_fmt = if raw_args.contains("--json") { "json" } else { "text" }
 
     let cli = try { parse_args(raw_args)? } catch {
         e => {
             std.sys.Stdio.eprintln("lead-next: ${e.detail}")
-            append_log(log_path, format_log_row(LogEntry { utc, action_id, format: raw_format, outcome: "usage-error", report: .None, error: .Some(e.detail), duration_ms: timer.elapsed_ms() }))
+            append_log(log_path, LogRow { utc, action_id, format: raw_fmt, outcome: "usage-error", pick_item: .None, pick_model: .None, reading_utc: .None, duration_ms: timer.elapsed_ms(), error: .Some(e.detail) })
             return 2
         }
     }
     if cli.show_help {
-        return try {
-            std.sys.Stdio.write_out("usage: lead-next [--json] [--project AGENT] [--state Todo]\n")?
-            0
-        } catch { std.sys.IoError { .. } => 1 }
+        return try { std.sys.Stdio.write_out("usage: lead-next [--json] [--project AGENT] [--state Todo]\n")?; 0 } catch { std.sys.IoError { .. } => 1 }
     }
-
     let fmt = if cli.as_json { "json" } else { "text" }
     let res: Result<PickReport, RunError> = try { .Ok(execute(cli, now_ts)?) } catch { e => .Err(e) }
     match res {
-        .Ok(report) => {
-            let text = if cli.as_json { format_json(report) } else { format_table(report) }
-            let outcome = match report.pick {
-                .Some(_) => "picked",
-                .None => if report.waiting.is_empty() { "empty" } else { "wait" },
+        .Ok(rep) => {
+            let (item_key, model_name): (Option<str>, Option<str>) = match rep.pick {
+                .Some(p) => (.Some(p.item.key.clone()), .Some(p.model.name.clone())),
+                .None => (.None, .None),
             }
-            append_log(log_path, format_log_row(LogEntry { utc, action_id, format: fmt, outcome, report: .Some(report), error: .None, duration_ms: timer.elapsed_ms() }))
+            let outcome = if rep.pick.is_some() { "picked" } else if rep.waiting.is_empty() { "empty" } else { "wait" }
+            append_log(log_path, LogRow { utc, action_id, format: fmt, outcome, pick_item: item_key, pick_model: model_name, reading_utc: rep.reading_utc.clone(), waiting_count: rep.waiting.len(), owner_wait_count: rep.owner_wait_count, duration_ms: timer.elapsed_ms(), error: .None })
+            let text = if cli.as_json { "${std.json.encode(rep)}\n" } else { format_table(rep) }
             try { std.sys.Stdio.write_out(text)?; 0 } catch { std.sys.IoError { .. } => 1 }
         },
         .Err(err) => {
             std.sys.Stdio.eprintln("lead-next: ${err.detail}")
-            append_log(log_path, format_log_row(LogEntry { utc, action_id, format: fmt, outcome: "error", report: .None, error: .Some(err.detail), duration_ms: timer.elapsed_ms() }))
+            append_log(log_path, LogRow { utc, action_id, format: fmt, outcome: "error", pick_item: .None, pick_model: .None, reading_utc: .None, duration_ms: timer.elapsed_ms(), error: .Some(err.detail) })
             1
         },
     }

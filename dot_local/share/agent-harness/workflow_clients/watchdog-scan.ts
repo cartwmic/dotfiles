@@ -407,7 +407,7 @@ interface Alerted {
   slotWake?: SlotWakeState;
 }
 export interface AllowanceState { checkedAt: number; marks: Record<string, unknown> }
-export interface SlotWakeState { lastSettledAt: string; lastModelRoom: Record<string, boolean>; lastPickKey: string }
+export interface SlotWakeState { lastSettledAt: string; lastAllowanceAt: number; lastPickKey: string }
 
 function readAlerted(file: string): Alerted {
   const empty: Alerted = { sourceErrors: {}, crashes: {}, main: {}, holdAnchor: {}, plane: {}, planeStale: "", mistakesPage: "", mistakesFirst: "", wake: {}, link: {}, seen: {}, approval: {}, runs: {}, rows: {}, agentCheck: "", threads: {}, threadFailStreak: 0, orphans: {}, stewards: {}, failures: {}, leads: {}, untold: { main: [], stuck: [], marker: "" } };
@@ -450,13 +450,9 @@ export function saveAllowanceState(state: AllowanceState): void {
 }
 export function readSlotWakeState(): SlotWakeState {
   const raw = readAlerted(commonPaths().alertedPath).slotWake;
-  const room: Record<string, boolean> = {};
-  if (raw?.lastModelRoom && typeof raw.lastModelRoom === "object" && !Array.isArray(raw.lastModelRoom)) {
-    for (const [k, v] of Object.entries(raw.lastModelRoom)) if (typeof v === "boolean") room[k] = v;
-  }
   return {
     lastSettledAt: typeof raw?.lastSettledAt === "string" ? raw.lastSettledAt : "",
-    lastModelRoom: room,
+    lastAllowanceAt: Number(raw?.lastAllowanceAt) || 0,
     lastPickKey: typeof raw?.lastPickKey === "string" ? raw.lastPickKey : "",
   };
 }

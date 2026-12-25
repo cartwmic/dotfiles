@@ -238,16 +238,17 @@ show({ driver: 'antigravity', used: 40, reset: 100 });
 await scan();
 same([slotRows().length, slotCoordSends().length], [0, 0], 'no binary -> silent no-op');
 
-// 2. With binary present and a lead that settled 2 hours ago (old), no spurious wake on first scan.
+// 2. With binary present and no pick while an old lead settled 2h ago, no wake on first scan.
 process.env.WATCHDOG_LEAD_NEXT_BIN = leadNextBin;
-setPick({ pick: { item: { key: 'AGENT-647', title: 'Lead picking' }, model: { name: 'neon', label: 'Gemini 4 Neon high' } } });
+setPick({ pick: null });
 addSettled('mcp:launch:old', new Date(START - 2 * HOUR).toISOString());
 hour = 1;
 show({ driver: 'antigravity', used: 41, reset: 100 });
 await scan();
-same([slotRows().length, slotCoordSends().length], [0, 0], 'old settlement does not wake');
+same([slotRows().at(-1).outcome, slotCoordSends().length], ['quiet', 0], 'no ready pick stays quiet');
 
-// 3. A newly settled lead triggers one Coordinator wake, and the next scan with no new edge sends nothing.
+// 3. A newly settled lead with a ready pick wakes Coordinator once, and the next unchanged scan stays quiet.
+setPick({ pick: { item: { key: 'AGENT-647', title: 'Lead picking' }, model: { name: 'neon', label: 'Gemini 4 Neon high' } } });
 addSettled('mcp:launch:fresh', new Date(START + 1.1 * HOUR).toISOString());
 hour = 1.2;
 await scan();
@@ -257,18 +258,22 @@ hour = 1.4;
 await scan();
 same(slotCoordSends().length, 1, 'unchanged next scan sends nothing');
 
-// 4. Room returning (false -> true on antigravity when pace cools or 5h resets) wakes once, and STEWARD_WATCHDOG_SLOT_WAKE=0 suppresses it.
-hour = 2;
-show({ driver: 'antigravity', used: 50, reset: 100 }); // 9 pts in 1h -> negative headroom (room=false)
+// 4. Fresh hourly allowance scan: no pick resets dedupe, then room returning wakes once; STEWARD_WATCHDOG_SLOT_WAKE=0 suppresses it.
+setPick({ pick: null });
+hour = 2.2;
 await scan();
-hour = 3.6;
-show({ driver: 'antigravity', used: 50.5, reset: 100 }); // 0.5 pts in 1.6h -> positive headroom (room=true!)
+same(slotCoordSends().length, 1, 'no pick on hourly scan sends nothing');
+setPick({ pick: { item: { key: 'AGENT-647', title: 'Lead picking' }, model: { name: 'neon', label: 'Gemini 4 Neon high' } } });
+hour = 3.3;
 await scan();
-same([slotRows().at(-1).outcome, slotRows().at(-1).trigger, slotCoordSends().length], ['told', 'room-returned:antigravity', 2], 'room flip false -> true wakes Coordinator on the same scan');
+same([slotRows().at(-1).outcome, slotRows().at(-1).trigger, slotCoordSends().length], ['told', 'allowance-scan', 2], 'pick returning on next hourly scan wakes once');
+hour = 4.4;
+await scan();
+same(slotCoordSends().length, 2, 'same pick on next hourly scan is deduplicated');
 
 fs.writeFileSync(watchdogEnv, 'STEWARD_WATCHDOG_SLOT_WAKE=0\n');
-addSettled('mcp:launch:while-off', new Date(START + 3.7 * HOUR).toISOString());
-hour = 3.8;
+addSettled('mcp:launch:while-off', new Date(START + 4.5 * HOUR).toISOString());
+hour = 4.6;
 await scan();
 same([slotRows().at(-1).outcome, slotCoordSends().length], ['off', 2], 'off switch suppresses slot-open wake');
 """)

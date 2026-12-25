@@ -218,16 +218,14 @@ class LeadNextCli(unittest.TestCase):
         self.assertEqual(r2.returncode, 0, r2.stderr)
         self.assertEqual(json.loads(r2.stdout)["pick"]["model"]["name"], "neon")
 
-    def test_hard_build_head_of_line_passing_and_stale_or_reset_allowances(self) -> None:
+    def test_hard_build_head_of_line_passing_and_stale_scan(self) -> None:
         self.plane_file.write_text(json.dumps([
             {"key": "AGENT-800", "title": "Hard task", "priority": "urgent", "target_date": None, "start_date": None, "labels": ["hard-build"], "created_at": "2026-12-24T01:00:00Z"},
             {"key": "AGENT-801", "title": "Normal task", "priority": "medium", "target_date": None, "start_date": None, "labels": [], "created_at": "2026-12-24T02:00:00Z"},
         ]), encoding="utf-8")
-        # Scan at 06:00Z, now 07:05Z (65m old): Claude has ageMinutes=60 -> total age 125m (>2h stale); Codex already reset at 06:30Z; Neon fresh (+0.74).
-        self._write_allowances("2026-12-25T06:00:00Z", [
-            {"name": "Claude weekly allowance", "key": "kc", "driver": "claudeAgent", "kind": "weekly", "scope": "", "state": "ok", "left": 40.0, "headroomPerHour": 0.90, "mayUsePerHour": 1.00, "sessionLeft": 80.0, "resetsAt": "2026-12-26T02:00:00Z", "ageMinutes": 60},
-            {"name": "Antigravity weekly allowance", "key": "kg", "driver": "antigravity", "kind": "weekly", "scope": "", "state": "ok", "left": 54.4, "headroomPerHour": 0.74, "mayUsePerHour": 1.39, "sessionLeft": 50.0, "resetsAt": "2026-12-26T22:04:19Z", "ageMinutes": 5},
-            {"name": "Codex weekly allowance", "key": "kx", "driver": "codex", "kind": "weekly", "scope": "", "state": "ok", "left": 50.0, "headroomPerHour": 1.50, "mayUsePerHour": 1.50, "sessionLeft": 90.0, "resetsAt": "2026-12-25T06:30:00Z", "ageMinutes": 0},
+        self._write_allowances("2026-12-25T06:58:00Z", [
+            {"driver": "claudeAgent", "key": "kc", "kind": "weekly", "scope": "", "state": "low", "left": 20.0, "headroomPerHour": -0.90, "mayUsePerHour": 1.00, "sessionLeft": 80.0},
+            {"driver": "antigravity", "key": "kg", "kind": "weekly", "scope": "", "state": "ok", "left": 54.4, "headroomPerHour": 0.74, "mayUsePerHour": 1.39, "sessionLeft": 50.0},
         ])
         r = self.run_cli("--json", now="2026-12-25T07:05:00Z")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -235,6 +233,11 @@ class LeadNextCli(unittest.TestCase):
         self.assertEqual(data["pick"]["item"]["key"], "AGENT-801")
         self.assertEqual(data["pick"]["model"]["name"], "neon")
         self.assertEqual([s["key"] for s in data["skipped"]], ["AGENT-800"])
+
+        # Scan >2h old holds all models until a fresh hourly scan lands.
+        r_stale = self.run_cli("--json", now="2026-12-25T09:30:00Z")
+        self.assertEqual(r_stale.returncode, 0, r_stale.stderr)
+        self.assertIsNone(json.loads(r_stale.stdout)["pick"])
 
     def test_fails_closed_when_sqlite_or_args_fail_and_logs_error(self) -> None:
         self._add_thread("mcp:launch:existing", "antigravity", "2026-12-25T05:00:00Z")
