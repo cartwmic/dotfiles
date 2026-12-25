@@ -341,7 +341,7 @@ workflow("review", {
     const judged = yield* attempt("circles", "circles", async () => {
       const record = readRecord(p.repo, p.pr)!;
       if (reviewers.some(seat => !finished(record.rounds[round - 1], seat))) return "";
-      const verdict = judgeCircles(record, at.intent);
+      const verdict = judgeCircles(record);
       if (!verdict) return "";
       log("circles", verdict.verdict, start, { round, reason: verdict.reason });
       return verdict.verdict === "churn" ? verdict.reason : "";

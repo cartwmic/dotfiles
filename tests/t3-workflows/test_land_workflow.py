@@ -1851,7 +1851,7 @@ const five=await review();
 assert.equal(five.outcome,'reviewed'); assert.deepEqual(circles(five).map(r=>r.outcome),['progress']);
 """)
 
-    def test_a_changed_request_starts_the_comparison_over_and_a_lost_version_does_not_stop_it(self):
+    def test_a_changed_request_does_not_reset_the_comparison_and_a_lost_version_does_not_stop_it(self):
         self.journey(r"""
 const circles=run=>run.trace.filter(r=>r.stage==='circles'&&r.outcome!=='ok').map(r=>r.outcome);
 const change=text=>{ git('switch','-q','price'); fs.writeFileSync(file('price.py'),text); git('commit','-qam','again'); git('push','-q','origin','price'); data[7]=pin(git('rev-parse','HEAD')); };
@@ -1866,8 +1866,8 @@ change("print('a b d')\n");
 assert.deepEqual(circles(await review()),['churn'],'round 3 stalls at (1, 1, 1) without needing old git objects');
 edit(entry=>{ entry.intent='0'.repeat(64); });
 change("print('a b')\n");
-const fresh=await review();
-assert.equal(fresh.outcome,'reviewed'); assert.deepEqual(circles(fresh),[],'the first review of a changed request');
+const afterRewrite=await review();
+assert.equal(afterRewrite.outcome,'reviewed'); assert.deepEqual(circles(afterRewrite),['churn'],'rewriting the request does not reset a stalled cycle');
 """)
 
     def test_a_clean_merge_of_main_does_not_count_as_a_round_without_findings(self):
@@ -2889,34 +2889,44 @@ const s = (n) => Array.from({length: n}, (_, i) => ({...risk, breaks: `serious $
 const small = (n) => Array.from({length: n}, (_, i) => ({...found, breaks: `small ${i}`}));
 const already = (n) => Array.from({length: n}, (_, i) => ({...risk, already: true, breaks: `old ${i}`}));
 // First round has nothing to compare.
-same(R.circles(mk([{findings: s(3)}]), 'text'), null);
+same(R.circles(mk([{findings: s(3)}])), null);
 // Small and already-existing findings stop nothing: never churn even across 4 rounds.
 same(R.circles(mk([
   {findings: [...s(5), ...small(2)]},
   {findings: [...small(3), ...already(2)]},
   {findings: [...small(6), ...already(3)]},
   {findings: [...small(6), ...already(3)]},
-]), 'text')?.verdict, 'progress');
+]))?.verdict, 'progress');
 // Clean 0-stopping round resets the episode: new edits after a clean merge/round do not stall against the old 0.
 const afterClean = mk([
   {findings: s(10)}, {findings: s(2)}, {findings: s(6)}, {findings: s(6)},
   {findings: s(5)}, {findings: s(3)}, {findings: s(1)}, {findings: small(3)}, {findings: s(2)},
 ]);
-same(R.circles(afterClean, 'text')?.verdict, 'progress');
+same(R.circles(afterClean)?.verdict, 'progress');
 // Two rounds in a row without fewer stopping findings flags churn with the current episode counts.
-const stalled = R.circles(mk([{findings: s(8)}, {findings: s(5)}, {findings: s(9)}, {findings: s(28)}]), 'text');
+const stalled = R.circles(mk([{findings: s(8)}, {findings: s(5)}, {findings: s(9)}, {findings: s(28)}]));
 same(stalled, {verdict: 'churn', reason: '2 rounds in a row without fewer stopping findings (8, 5, 9, 28)'});
+// Rewriting the request does not reset the cycle; 3+ rounds with zero net progress (last >= first) also flags churn.
+const noNetProgress = R.circles(mk([{findings: s(13)}, {findings: s(11)}, {findings: s(14)}]));
+same(noNetProgress, {verdict: 'churn', reason: 'no net progress after 3 rounds (13, 11, 14)'});
+const acrossIntentBounce = R.circles(mk([{findings: s(7), intent: 'v1'}, {findings: s(4), intent: 'v2'}, {findings: s(8), intent: 'v2'}]));
+same(acrossIntentBounce, {verdict: 'churn', reason: 'no net progress after 3 rounds (7, 4, 8)'});
+const acrossIntentStall = R.circles(mk([
+  {findings: s(11), intent: 'v1'}, {findings: s(5), intent: 'v1'}, {findings: s(1), intent: 'v1'},
+  {findings: s(3), intent: 'v2'}, {findings: s(3), intent: 'v2'},
+]));
+same(acrossIntentStall?.verdict, 'churn');
 // Unchanged (clean main merge) rounds are skipped; a doubt about fit counts as a stopping finding.
 const withUnchanged = mk([{findings: s(3)}, {unchanged: true}, {findings: s(4)}, {findings: [], fits: false}]);
-same(R.circles(withUnchanged, 'text')?.verdict, 'progress');
+same(R.circles(withUnchanged)?.verdict, 'progress');
 const fitStall = mk([{findings: s(2)}, {findings: [...s(1)], fits: false}, {findings: [...s(1)], fits: false}]);
-same(R.circles(fitStall, 'text')?.verdict, 'churn');
+same(R.circles(fitStall)?.verdict, 'churn');
 // Replay of representative real Dec 22-25 stopping-finding shapes: false-alarm shapes stay progress, real stalls flag churn.
-const byCounts = (seq) => R.circles(mk(seq.map(n => ({findings: s(n)}))), 'text')?.verdict;
+const byCounts = (seq) => R.circles(mk(seq.map(n => ({findings: s(n)}))))?.verdict;
 for (const quiet of [[5, 0, 0], [8, 5, 5, 2], [11, 5, 6, 4, 2], [9, 2, 1], [10, 2, 6, 6, 5, 3, 1, 0, 2], [3, 0, 1, 1]]) {
   same(byCounts(quiet), 'progress', `expected progress for ${quiet}`);
 }
-for (const spin of [[8, 5, 9, 28], [4, 5, 9], [11, 3, 3, 4], [9, 4, 2, 4, 8], [7, 8, 13], [5, 0, 5, 5, 7], [7, 4, 3, 6, 3], [10, 2, 6, 6]]) {
+for (const spin of [[8, 5, 9, 28], [4, 5, 9], [11, 3, 3, 4], [9, 4, 2, 4, 8], [7, 8, 13], [5, 0, 5, 5, 7], [7, 4, 3, 6, 3], [10, 2, 6, 6], [7, 4, 8], [13, 11, 14]]) {
   same(byCounts(spin), 'churn', `expected churn for ${spin}`);
 }
 """)

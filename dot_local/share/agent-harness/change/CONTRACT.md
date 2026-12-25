@@ -332,11 +332,12 @@ nothing is left of it. A hand edit in a clean merge counts as a change.
 
 Once every reviewer finished a later round, `circles` in `change/review.ts` compares the
 stopping findings (`needsAnswer`: serious faults not already so before, doubts about fit,
-and owner-card findings) across read rounds of the same request since the last clean
-(0-stopping-finding) round. When two or more rounds in a row fail to drop below that
-cycle's lowest stopping count, the end notice says so, a `circles` row (`churn`) is logged,
-and the watchdog flags the PR once to the Coordinator until a later round logs `progress`.
-It never blocks a review or a merge, and needs no model call.
+and owner-card findings) across all read rounds since the last clean (0-stopping-finding)
+round (rewriting the request does not reset the cycle). When two or more rounds in a row
+fail to drop below that cycle's lowest stopping count, or when after three or more rounds
+the stopping count is still at least as high as when the cycle started, the end notice says
+so, a `circles` row (`churn`) is logged, and the watchdog flags the PR once to the Coordinator
+until a later round logs `progress`. It never blocks a review or a merge, and needs no model call.
 
 The review is complete when the last round is for the PR's head and its
 approved text, every configured reviewer finished it, every finding that is not
