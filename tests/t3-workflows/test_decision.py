@@ -916,11 +916,10 @@ same(rows.map((x) => x.outcome), ['opened', 'timeout'], 'rows');
 if (typeof rows[1].waitMs !== 'number') fail('waitMs on the timeout row');
 same(toThread(REPLY).length, 0, 'no reply on a timeout');
 if (rows.some((x) => x.outcome === 'answered')) fail('answered row on a timeout');
-// withdraw on a card with no timeout records withdrawn, not timeout; planRecordHash and missing travel in data when given
+// withdraw on a card with no timeout records withdrawn, not timeout; missing travels in data when given
 fresh();
-const s = await sim.start('k1', base({ planRecordHash: 'abc123', missing: 'Drops the off switch.' }));
+const s = await sim.start('k1', base({ missing: 'Drops the off switch.' }));
 const q = sim.questions('decision')[0];
-same(q.request.data.planRecordHash, 'abc123', 'planRecordHash in request.data');
 same(q.request.data.missing, 'Drops the off switch.', 'missing in request.data');
 if (!q.request.title.endsWith(' Missing: Drops the off switch.')) fail(`title missing Missing line: ${q.request.title}`);
 if (!newCards('coord-thread')[0].stdin.includes('\nMissing: Drops the off switch.\n')) fail(`newCardText missing line: ${newCards('coord-thread')[0].stdin}`);

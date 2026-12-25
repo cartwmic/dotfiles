@@ -161,6 +161,9 @@ function checkInstance(where: string, instanceId: string, ownSeat: string | null
     throw new Error(`${where} points to ${instanceId}, the ordinary Cursor instance, which only builder may use`);
   }
   if (!HAND_MADE.has(instanceId)) throw new Error(`${where} points to ${instanceId}, which is not a known instance`);
+  if (ownSeat === "words_reader" && instanceId !== "claudeAgent") {
+    throw new Error(`${where} points to ${instanceId}, which words_reader cannot use (must be claudeAgent)`);
+  }
 }
 
 // Mirrors allowed_efforts in seat-models.

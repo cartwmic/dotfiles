@@ -89,16 +89,17 @@ class PureWordsCheckTests(unittest.TestCase):
         self.assertTrue(formatted.endswith("..."))
         self.assertNotIn("\n", formatted)
 
-    def test_has_prior_refusal_requires_real_loss_refusal_for_same_item_and_digest(self):
+    def test_has_prior_refusal_requires_real_loss_refusal_for_same_item_digest_and_pointers(self):
         rows = [
-            {"outcome": "refused-unseen", "loss": None, "item": "WORK-1", "text_sha256": "aaa"},
-            {"outcome": "clean", "loss": False, "item": "WORK-1", "text_sha256": "aaa"},
-            {"outcome": "refused", "loss": True, "item": "WORK-2", "text_sha256": "aaa"},
-            {"outcome": "refused", "loss": True, "item": "WORK-1", "text_sha256": "bbb"},
+            {"outcome": "refused-unseen", "loss": None, "item": "WORK-1", "text_sha256": "aaa", "pointers_sha256": "p1"},
+            {"outcome": "clean", "loss": False, "item": "WORK-1", "text_sha256": "aaa", "pointers_sha256": "p1"},
+            {"outcome": "refused", "loss": True, "item": "WORK-2", "text_sha256": "aaa", "pointers_sha256": "p1"},
+            {"outcome": "refused", "loss": True, "item": "WORK-1", "text_sha256": "bbb", "pointers_sha256": "p1"},
+            {"outcome": "refused", "loss": True, "item": "WORK-1", "text_sha256": "aaa", "pointers_sha256": "p2"},
         ]
-        self.assertFalse(words_check.has_prior_refusal(rows, "WORK-1", "aaa"))
-        rows.append({"outcome": "refused", "loss": True, "item": "work-1", "text_sha256": "aaa"})
-        self.assertTrue(words_check.has_prior_refusal(rows, "WORK-1", "aaa"))
+        self.assertFalse(words_check.has_prior_refusal(rows, "WORK-1", "aaa", "p1"))
+        rows.append({"outcome": "refused", "loss": True, "item": "work-1", "text_sha256": "aaa", "pointers_sha256": "p1"})
+        self.assertTrue(words_check.has_prior_refusal(rows, "WORK-1", "aaa", "p1"))
 
 
 class FakeBackend(http.server.BaseHTTPRequestHandler):
@@ -161,6 +162,7 @@ class WordsCheckJourneyTests(unittest.TestCase):
             "artifacts": {
                 "plan-good": {"title": "Plan", "kind": "markdown", "content": "# Plan\nKeep the one-command off switch and log cost.\n"},
                 "plan-bad": {"title": "Plan", "kind": "html", "content": "<h1>Plan</h1><p>Log cost only.</p>"},
+                "mockup": {"title": "Mockup", "kind": "markdown", "content": "# Mockup\nButton layout.\n"},
             },
         }
         threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
@@ -303,7 +305,126 @@ class WordsCheckJourneyTests(unittest.TestCase):
         boom = self.run_check("--item", "WORK-1", "--caller", "test-boom", "--text-stdin", stdin_text="Keep off switch.", RUNNER_FAIL="1")
         self.assertEqual(boom.returncode, 2)
         self.assertEqual(self.log_rows()[-1]["outcome"], "error")
-        self.assertIn("runner exploded", self.log_rows()[-1]["error"])
+        self.assertEqual(self.log_rows()[-1]["error"], "reader-failed")
+        self.assertNotIn("runner exploded", self.log.read_text(encoding="utf-8"))
+        self.assertIn("runner exploded", boom.stderr)
+
+    def test_trusted_voice_sign_in_message_is_accepted_and_untrusted_agent_message_fails_without_leaking_id(self):
+        secret = "voice-secret-token-99"
+        voice_mid = f"message:mcp:client%3A{secret}:m-voice"
+        untrusted_mid = f"message:mcp:client%3Aother-client:m-agent"
+        sign_in_file = self.root / "owner-sign-in"
+        sign_in_file.write_text(secret + "\n", encoding="utf-8")
+        make_t3_db(self.t3_home, [
+            (voice_mid, "thread-1", "user", "2030-01-01T10:10:00.000Z", {"createdBy": "agent", "text": "Keep the one-command off switch."}),
+            (untrusted_mid, "thread-1", "user", "2030-01-01T10:11:00.000Z", {"createdBy": "agent", "text": "Agent summary."}),
+        ])
+        self.server.state["items"].append({
+            "id": "item-4", "sequence_id": 4, "name": "Spoken ask", "state": "s-todo",
+            "description_html": f"<p>Voice request.</p><p>Said: t3:thread-1/{voice_mid}</p>",
+        })
+        self.server.state["items"].append({
+            "id": "item-5", "sequence_id": 5, "name": "Agent ask", "state": "s-todo",
+            "description_html": f"<p>Untrusted.</p><p>Said: t3:thread-1/{untrusted_mid}</p>",
+        })
+        ok = self.run_check("--item", "WORK-4", "--caller", "test-voice", "--text-stdin", stdin_text="Keep the one-command off switch.",
+                            OWNER_SIGN_IN_FILE=str(sign_in_file))
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertEqual(json.loads(ok.stdout)["status"], "clean")
+
+        # Without the sign-in file, the voice message is rejected as agent-authored and its sign-in is masked on stderr and absent from the log.
+        blocked = self.run_check("--item", "WORK-4", "--caller", "test-voice-untrusted", "--text-stdin", stdin_text="Keep the one-command off switch.",
+                                 OWNER_SIGN_IN_FILE=str(self.root / "missing-sign-in"))
+        self.assertEqual(blocked.returncode, 2)
+        self.assertNotIn(secret, blocked.stderr)
+        self.assertIn("owner's assistant", blocked.stderr)
+        self.assertEqual(self.log_rows()[-1]["error"], "agent-authored-message")
+        self.assertNotIn(secret, self.log.read_text(encoding="utf-8"))
+        self.assertNotIn("m-voice", self.log.read_text(encoding="utf-8"))
+
+        # Untrusted agent message fails even with the owner's sign-in file present.
+        bad = self.run_check("--item", "WORK-5", "--caller", "test-agent-rejected", "--text-stdin", stdin_text="Keep the one-command off switch.",
+                             OWNER_SIGN_IN_FILE=str(sign_in_file))
+        self.assertEqual(bad.returncode, 2)
+        self.assertNotIn("other-client", bad.stderr)
+        self.assertNotIn("other-client", self.log.read_text(encoding="utf-8"))
+
+    def test_new_owner_message_invalidates_prior_refusal_for_send_with_missing(self):
+        bad_text = "1. Log cost per run."
+        first = self.run_check("--item", "WORK-1", "--caller", "test-p1", "--text-stdin", stdin_text=bad_text)
+        self.assertEqual(first.returncode, 1)
+        # Attach a follow-up owner message on Plane: prior refusal no longer covers the new message set.
+        make_t3_db(self.t3_home, [("msg-4", "thread-1", "user", "2030-01-01T10:15:00.000Z", {"createdBy": "user", "text": "Also add a timer."})])
+        self.server.state["comments"]["item-1"].append({"id": "c-2", "created_at": "2030-01-01T10:16:00Z", "comment_html": "<p>Said: t3:thread-1/msg-4</p>"})
+        stale = self.run_check("--item", "WORK-1", "--caller", "test-p2", "--send-with-missing", "--text-stdin", stdin_text=bad_text)
+        self.assertEqual(stale.returncode, 1)
+        self.assertEqual(self.log_rows()[-1]["outcome"], "refused-unseen")
+        # Viewing the new refusal unlocks --send-with-missing for the updated message set.
+        second = self.run_check("--item", "WORK-1", "--caller", "test-p3", "--text-stdin", stdin_text=bad_text)
+        self.assertEqual(second.returncode, 1)
+        override = self.run_check("--item", "WORK-1", "--caller", "test-p4", "--send-with-missing", "--text-stdin", stdin_text=bad_text)
+        self.assertEqual(override.returncode, 0, override.stderr)
+        self.assertEqual(json.loads(override.stdout)["status"], "sent_with_missing")
+
+    def test_multiple_shartifact_urls_are_checked_together_in_one_reader_call(self):
+        good = self.run_check(
+            "--item", "WORK-1", "--caller", "test-multi-ok",
+            "--shartifact-url", f"{self.base_url}/view/plan-good",
+            "--shartifact-url", f"{self.base_url}/view/mockup",
+        )
+        self.assertEqual((good.returncode, json.loads(good.stdout)["status"]), (0, "clean"), good.stderr)
+        self.assertEqual(len(self.calls()), 1, "both linked pages judged together in one call")
+        self.assertIn("Button layout.", self.calls()[0]["prompt"])
+
+        r1 = self.run_check(
+            "--item", "WORK-1", "--caller", "test-multi-gap",
+            "--shartifact-url", f"{self.base_url}/view/plan-bad",
+            "--shartifact-url", f"{self.base_url}/view/mockup",
+        )
+        self.assertEqual(r1.returncode, 1)
+        r2 = self.run_check(
+            "--item", "WORK-1", "--caller", "test-multi-gap-override", "--send-with-missing",
+            "--shartifact-url", f"{self.base_url}/view/plan-bad",
+            "--shartifact-url", f"{self.base_url}/view/mockup",
+        )
+        self.assertEqual((r2.returncode, json.loads(r2.stdout)["status"]), (0, "sent_with_missing"), r2.stderr)
+
+    def test_read_t3_messages_validates_store_thread_role_and_author_directly(self):
+        secret = "voice-id-42"
+        voice_prev = f"message:mcp:client%3A{secret}:prev"
+        voice_cur = f"message:mcp:client%3A{secret}:cur"
+        db_home = make_t3_db(self.root / "t3-direct", [
+            ("m-prev", "t-1", "assistant", "2030-01-01T09:59:00.000Z", {"text": "Ready?"}),
+            ("m-owner", "t-1", "user", "2030-01-01T10:00:00.000Z", {"createdBy": "user", "text": "Yes ship it."}),
+            ("m-unmarked", "t-1", "user", "2030-01-01T10:01:00.000Z", {"text": "Older message."}),
+            ("m-agent", "t-1", "user", "2030-01-01T10:02:00.000Z", {"createdBy": "agent", "text": "Agent summary."}),
+            (voice_prev, "t-2", "user", "2030-01-01T10:03:00.000Z", {"createdBy": "agent", "text": "First spoken ask."}),
+            (voice_cur, "t-2", "user", "2030-01-01T10:04:00.000Z", {"createdBy": "agent", "text": "Second spoken ask."}),
+        ])
+        msgs, _ = words_check.read_t3_messages([("t-1", "m-owner"), ("t-1", "m-unmarked"), ("t-2", voice_cur)], home=str(db_home), sign_in=secret)
+        self.assertEqual([(m["message_id"], m["who"], m["text"]) for m in msgs], [
+            ("m-owner", "owner", "Yes ship it."),
+            ("m-unmarked", "cannot_tell", "Older message."),
+            (voice_cur, "owner", "Second spoken ask."),
+        ])
+        self.assertEqual(msgs[0]["context"]["text"], "Ready?")
+        self.assertEqual(msgs[2]["context"]["who"], "owner")
+
+        for label, ptrs, code in (
+            ("empty pointers", [], "missing-pointers"),
+            ("missing message", [("t-1", "no-such")], "message-not-found"),
+            ("wrong thread", [("t-other", "m-owner")], "message-wrong-thread"),
+            ("assistant role", [("t-1", "m-prev")], "message-wrong-role"),
+            ("untrusted agent", [("t-1", "m-agent")], "agent-authored-message"),
+        ):
+            with self.subTest(label=label):
+                with self.assertRaises(words_check.CheckError) as ctx:
+                    words_check.read_t3_messages(ptrs, home=str(db_home), sign_in=secret)
+                self.assertEqual(ctx.exception.code, code)
+
+        with self.assertRaises(words_check.CheckError) as missing_store:
+            words_check.read_t3_messages([("t-1", "m-owner")], home=str(self.root / "no-t3"), sign_in=secret)
+        self.assertEqual(missing_store.exception.code, "t3-store-missing")
 
     def test_log_replays_actions_faults_and_usage_without_owner_text(self):
         self.run_check("--item", "WORK-1", "--caller", "replay-1", "--text-stdin", stdin_text="Keep the one-command off switch.")

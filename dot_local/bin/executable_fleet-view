@@ -357,8 +357,13 @@ def need_of(row):
             text = first_sentence(question)
     else:
         text = first_sentence((question.splitlines() or [""])[0])
-        cards = [CARD_KEY.sub("", str(card.get("question") or "")) for card in row.get("folded_cards") or [] if isinstance(card, dict)]
+        folded = [card for card in row.get("folded_cards") or [] if isinstance(card, dict)]
+        cards = [CARD_KEY.sub("", str(card.get("question") or "")) for card in folded]
         text = next((s for s in [text] + [first_sentence(card) for card in cards] if is_plain(s)), text)
+        if not missing:
+            folded_missing = list(dict.fromkeys(flat(card.get("missing")) for card in folded if isinstance(card.get("missing"), str) and card.get("missing").strip()))
+            if folded_missing:
+                missing = "; ".join(folded_missing)
     return {
         "kind": kind, "text": text, "rec": first_sentence(recommendation), "recommendation": recommendation, "missing": missing, "question": question, "request": request,
         "also": also,

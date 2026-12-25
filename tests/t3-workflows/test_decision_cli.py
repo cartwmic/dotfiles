@@ -470,6 +470,7 @@ class WordsCheckOnTheCard(Base):
             "artifacts": {
                 "plan-ok": {"title": "Plan", "kind": "markdown", "content": "# Plan\nKeep it small and add an off switch.\n"},
                 "plan-gap": {"title": "Plan", "kind": "markdown", "content": "# Plan\nKeep it small.\n"},
+                "mockup": {"title": "Mockup", "kind": "markdown", "content": "# Mockup\nShows the button.\n"},
             },
         }
 
@@ -583,6 +584,53 @@ class WordsCheckOnTheCard(Base):
         self.assertEqual(sent["recommendation"], self.PLAN["recommendation"])
         self.assertEqual(sent["missing"], "Drops the off switch.")
 
+    def test_multi_shartifact_card_checks_pages_together_and_supports_send_with_missing(self):
+        # Clean plan + mockup opens cleanly in ONE reader call (mockup alone does not have to repeat the off switch).
+        ok_card = {**self.PLAN, "links": [
+            {"label": "Plan", "url": f"{self.api_base}/view/plan-ok"},
+            {"label": "Mockup", "url": f"{self.api_base}/view/mockup"},
+        ]}
+        r_ok = self.open(ok_card)
+        self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+        self.assertEqual(len(self.checks()), 1)
+        self.assertNotIn("missing", self.sent())
+
+        # Incomplete plan + mockup refuses first, then opens with --send-with-missing (no deadlock!).
+        self.calls.unlink()
+        gap_card = {**self.PLAN, "links": [
+            {"label": "Plan", "url": f"{self.api_base}/view/plan-gap"},
+            {"label": "Mockup", "url": f"{self.api_base}/view/mockup"},
+        ]}
+        r1 = self.open(gap_card)
+        self.assertEqual((r1.returncode, self.t3_calls()), (64, []), r1.stderr)
+        r2 = self.open(gap_card, args=["--send-with-missing"])
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertEqual(self.sent()["missing"], "Drops the off switch.")
+
+    def test_decision_open_normalizes_plane_prefix_and_url_item_references(self):
+        for ref in ("Plane: SHOP-7", "plane: shop-7", "https://plane.example.test/personal/projects/SHOP-7"):
+            with self.subTest(item=ref):
+                self.calls.unlink(missing_ok=True)
+                card = {**self.PLAN, "item": ref, "links": [{"label": "Plan", "url": f"{self.api_base}/view/plan-gap"}]}
+                r = self.open(card)
+                self.assertEqual((r.returncode, self.t3_calls()), (64, []), f"item {ref!r} must not bypass fresh reader")
+                self.assertEqual(self.last()["outcome"], "refused-missing-words")
+
+    def test_decision_open_error_log_keeps_only_safe_error_code(self):
+        secret_runner = self.tmp / "fail-reader.py"
+        secret_runner.write_text("#!/usr/bin/env python3\nimport sys\nsys.stderr.write('private-secret-stderr-detail\\n')\nsys.exit(1)\n", encoding="utf-8")
+        secret_runner.chmod(0o755)
+        old = self.env["WORDS_CHECK_RUNNER"]
+        self.env["WORDS_CHECK_RUNNER"] = f"{sys.executable} {secret_runner}"
+        try:
+            card = {**self.PLAN, "links": [{"label": "Plan", "url": f"{self.api_base}/view/plan-ok"}]}
+            r = self.open(card)
+        finally:
+            self.env["WORDS_CHECK_RUNNER"] = old
+        self.assertEqual((r.returncode, self.t3_calls()), (1, []))
+        self.assertEqual(self.last()["error"], "words-check-failed")
+        self.assertNotIn("private-secret-stderr-detail", self.log.read_text(encoding="utf-8"))
+
     def test_retired_plan_record_field_is_refused_and_non_shartifact_cards_skip_reader(self):
         bad = self.open(self.PLAN, planRecord="record.json")
         self.assertEqual((bad.returncode, self.t3_calls()), (64, []))
@@ -674,6 +722,14 @@ class WordsCheckOnTheCard(Base):
         self.assertEqual((r1.returncode, self.starts()), (1, []), r1.stdout)
         self.assertIn("Drops the off switch.", r1.stderr)
         self.assertNotIn("add an off switch", (Path(self.env["XDG_STATE_HOME"]) / "coordinator/actions.jsonl").read_text(encoding="utf-8"))
+
+        # Author repairs the refused file and re-runs without --send-with-missing -> opens 1 clean card with no missing field.
+        self.calls.unlink()
+        repaired, _, _ = self.request(lines=["1. Keep it small and add an off switch."], examples=["You flip the off switch."])
+        self.assertEqual((repaired.returncode, len(self.starts())), (0, 1), repaired.stderr)
+        sent_clean = self.sent()
+        self.assertEqual(sent_clean["recommendation"], self.ADVICE)
+        self.assertNotIn("missing", sent_clean)
 
         # Re-run with --send-with-missing after prior refusal opens card with one short Missing line.
         self.calls.unlink()

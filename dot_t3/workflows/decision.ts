@@ -263,7 +263,6 @@ workflow(
       notifyThreadId: Schema.optionalKey(Schema.String),
       timeout: Schema.optionalKey(Schema.String),
       item: Schema.optionalKey(Schema.String),
-      planRecordHash: Schema.optionalKey(Schema.String),
       missing: Schema.optionalKey(Schema.String),
     }),
     returns: Schema.Struct({ outcome: Schema.String, key: Schema.String, choice: Schema.String }),
@@ -281,7 +280,6 @@ workflow(
       notifyThreadId?: string;
       timeout?: string;
       item?: string;
-      planRecordHash?: string;
       missing?: string;
     },
     run?: { id: string },
@@ -291,7 +289,6 @@ workflow(
     const urgent = payload.urgent === true;
     // The open item this card is about (S1, stalled-items.ts): the watchdog reads it back from `request.data.item` and then sends nothing more about that item while the card is open.
     const itemKey = String(payload.item ?? "").trim();
-    const planRecordHash = String(payload.planRecordHash ?? "").trim();
     const missing = String(payload.missing ?? "").replace(/\s+/g, " ").trim();
     const noAnswerOutcome = payload.timeout ? "timeout" : "withdrawn";
     const { links, dropped: droppedLinks } = usableLinks(payload.links);
@@ -366,7 +363,6 @@ workflow(
         urgent,
         choices: normChoices,
         ...(itemKey !== "" ? { item: itemKey } : {}),
-        ...(planRecordHash !== "" ? { planRecordHash } : {}),
         ...(missing !== "" ? { missing } : {}),
       },
       choices: normChoices,

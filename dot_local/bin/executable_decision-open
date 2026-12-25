@@ -57,7 +57,15 @@ PROG = "decision-open"
 ENDED_STATUSES = ("completed", "stopped", "skipped", "cancelled")
 OPEN_STATUSES = ("waiting", "running")
 THREAD_ID_SHAPE = re.compile(r"[A-Za-z0-9._:-]{1,200}")  # the same shape as THREAD_ID_SHAPE in decision.ts
-PLANE_ITEM_SHAPE = re.compile(r"^[A-Z][A-Z0-9]*-[1-9]\d*$")
+PLANE_ITEM_REF = re.compile(r"^(?:plane:)?\s*(?:https?://\S+/)?([A-Za-z][A-Za-z0-9]*-[1-9]\d*)/?$", re.I)
+
+
+def normalize_plane_item(value):
+    """Return canonical PROJ-N when `value` is a Plane item key, `Plane: PROJ-N`, or a board item URL; else None."""
+    if not isinstance(value, str):
+        return None
+    match = PLANE_ITEM_REF.fullmatch(value.strip())
+    return match.group(1).upper() if match else None
 
 
 def state_dir():
@@ -223,34 +231,28 @@ def question_problem(payload):
 
 
 def check_words(call, item, urls, send_with_missing):
-    """Run `words_check.py` for each shartifacts link on a Plane item card.
+    """Run `words_check.py` once across all shartifacts links on a Plane item card.
     Returns (missing_line, exit_code, outcome, err_text). `exit_code` is None when the card may open."""
     script = os.environ.get("WORDS_CHECK_SCRIPT") or str(WORKFLOW_CLIENTS / "words_check.py")
-    missing_parts = []
+    argv = [sys.executable, "-IB", script, "--item", item, "--caller", "%s:%s" % (PROG, call.rec["id"])]
     for url in urls:
-        argv = [sys.executable, "-IB", script, "--item", item, "--caller", "%s:%s" % (PROG, call.rec["id"]), "--shartifact-url", url]
-        if send_with_missing:
-            argv.append("--send-with-missing")
-        code, out, err = run_bin(argv, "", CHECK_SECONDS)
-        if code == 0:
-            parsed = parse_object(out)
-            if not isinstance(parsed, dict) or not isinstance(parsed.get("missing"), str):
-                call.rec["error"] = "words-check returned unreadable JSON"
-                return None, EXIT_ERROR, "cli-error", "fresh reader returned unreadable output, so no card is opened."
-            if parsed["missing"].strip():
-                missing_parts.append(parsed["missing"].strip())
-            continue
-        if code == 1:
-            call.rec["words_check"] = "refused"
-            return None, EXIT_USAGE, "refused-missing-words", err.strip() or "fresh reader found missing owner content."
-        detail = one_line(err) if code is None else (one_line(err or out) or "words-check exited %s" % code)
-        call.rec["error"] = "words-check failed: %s" % detail
-        return None, EXIT_ERROR, "cli-error", err.strip() or ("fresh reader check failed (%s), so no card is opened." % detail)
-    if not missing_parts:
-        call.rec["words_check"] = "clean"
-        return "", None, None, None
-    call.rec["words_check"] = "sent_with_missing"
-    return words_check.format_missing_line("; ".join(missing_parts)), None, None, None
+        argv += ["--shartifact-url", url]
+    if send_with_missing:
+        argv.append("--send-with-missing")
+    code, out, err = run_bin(argv, "", CHECK_SECONDS)
+    if code == 0:
+        parsed = parse_object(out)
+        if not isinstance(parsed, dict) or not isinstance(parsed.get("missing"), str):
+            call.rec["error"] = "words-check-bad-json"
+            return None, EXIT_ERROR, "cli-error", "fresh reader returned unreadable output, so no card is opened."
+        missing = parsed["missing"].strip()
+        call.rec["words_check"] = "sent_with_missing" if missing else "clean"
+        return (words_check.format_missing_line(missing) if missing else ""), None, None, None
+    if code == 1:
+        call.rec["words_check"] = "refused"
+        return None, EXIT_USAGE, "refused-missing-words", words_check.mask_sign_in(err.strip()) or "fresh reader found missing owner content."
+    call.rec["error"] = "words-check-timeout" if code is None else "words-check-failed"
+    return None, EXIT_ERROR, "cli-error", words_check.mask_sign_in(err.strip()) or "fresh reader check failed, so no card is opened."
 
 
 def run_of(obj):
@@ -342,9 +344,10 @@ def do_open(call, separate=False, send_with_missing=False):
                   file=sys.stderr)
             return call.finish(EXIT_DUPLICATE, "refused-duplicate")
 
+    plane_item = normalize_plane_item(item)
     urls = shartifact_urls(payload)
-    if item and PLANE_ITEM_SHAPE.fullmatch(item.strip().upper()) and urls:
-        missing, fail_code, fail_outcome, fail_msg = check_words(call, item.strip().upper(), urls, send_with_missing)
+    if plane_item and urls:
+        missing, fail_code, fail_outcome, fail_msg = check_words(call, plane_item, urls, send_with_missing)
         if fail_code is not None:
             print("%s: %s" % (PROG, fail_msg), file=sys.stderr)
             return call.finish(fail_code, fail_outcome)
@@ -393,7 +396,7 @@ Notes:
     shows these two, so without them no card opens.
   - The card posts the decision and the recommendation in the Coordinator's thread as you write them, and Main reads them out on a phone: one or two plain sentences each.
   - Links need a non-blank label and an http or https url.
-  - When "item" is a Plane key (PROJ-N) and "links" includes a shartifacts page, a fresh reader compares the page against the board item's T3 owner messages. What is missing is reported to the author first; pass --send-with-missing on a re-run if something stays out and should show as one short Missing line on the card.
+  - When "item" names a Plane item (`PROJ-N`, `Plane: PROJ-N`, or its board URL) and "links" includes one or more shartifacts pages, a fresh reader compares the linked page(s) together against the board item's T3 owner messages. What is missing is reported to the author first; pass --send-with-missing on a re-run if something stays out and should show as one short Missing line on the card.
   - For a paused run/gate from a watchdog notice, copy its Item: line into "item".
 
 Exit codes:

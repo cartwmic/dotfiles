@@ -108,6 +108,8 @@ def check_instance(where, instance_id, own_seat):
         raise ValueError("%s points to cursor, the ordinary Cursor instance, which only builder may use" % where)
     if instance_id not in HAND_MADE:
         raise ValueError("%s points to %s, which is not a known instance" % (where, instance_id))
+    if own_seat == "words_reader" and instance_id != "claudeAgent":
+        raise ValueError("%s points to %s, which words_reader cannot use (must be claudeAgent)" % (where, instance_id))
 
 
 def harness_policy(policy, harness):

@@ -82,8 +82,8 @@ def parse_message_pointers(text):
 
 
 def normalize_said(values):
-    """Validate and join repeatable `--said` values. Requires at least one `t3:<thread_id>/<message_id>` pointer, or `off-t3: <where>`."""
-    parts = [v.strip() for v in (values if isinstance(values, (list, tuple)) else [values]) if isinstance(v, str) and v.strip()]
+    """Validate and join repeatable `--said` values onto one line. Requires at least one `t3:<thread_id>/<message_id>` pointer, or `off-t3: <where>`."""
+    parts = [" ".join(v.split()) for v in (values if isinstance(values, (list, tuple)) else [values]) if isinstance(v, str) and v.strip()]
     if not parts:
         raise Usage("--said must name at least one T3 message pointer as t3:<thread_id>/<message_id>, or 'off-t3: <where>' for an ask outside T3")
     joined = ", ".join(parts)

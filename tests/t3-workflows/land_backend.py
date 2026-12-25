@@ -88,6 +88,8 @@ if Path(sys.argv[0]).name == "t3":
 if args[:2] == ["repo", "view"]:
     print("cartwmic/dotfiles")
     sys.exit()
+if Path(sys.argv[0]).name == "plane-item" and args[:1] == ["show"]:
+    emit({"key": args[1], "title": "Price", "messages": [], "off_t3": True})
 data = json.loads(Path("snapshot").read_text())
 if Path(sys.argv[0]).name == "gh":
     # "failRead" is the one GitHub call that fails, counted from the start.

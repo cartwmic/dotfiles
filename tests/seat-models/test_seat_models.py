@@ -208,7 +208,21 @@ class CommandTest(ScratchFile):
         self.assertEqual(json.loads(got.stdout)["model"], "claude-opus-5-6")
         self.assertEqual(run_cli(["undo"], self.file).returncode, 0)
         self.assertEqual(self.file.read_bytes(), before)
-        # Invalid words_reader fails both CLI and Node loader.
+        # Invalid words_reader (missing options or non-claudeAgent instance) fails set, check, and Node loader.
+        bad_set = run_cli(["set", "words_reader", "--instance", "codex", "--model", "gpt-6.3-astra", "--effort", "low", "--label", "Codex"], self.file)
+        self.assertEqual(bad_set.returncode, 1)
+        self.assertIn("words_reader cannot use (must be claudeAgent)", bad_set.stderr)
+        bad_inst = load_fixture()
+        bad_inst["words_reader"] = {"label": "Codex", "instanceId": "codex", "model": "gpt-6.3-astra", "options": [{"id": "reasoningEffort", "value": "low"}]}
+        self.write(bad_inst)
+        cli_inst = run_cli(["check"], self.file)
+        self.assertEqual(cli_inst.returncode, 1)
+        self.assertIn("words_reader cannot use (must be claudeAgent)", cli_inst.stderr)
+        if HAS_NODE:
+            node_inst = subprocess.run(["node", "-e", f"const m = require({json.dumps(str(LOADER))}); m.loadSeatModels();"],
+                                       capture_output=True, text=True, env={**os.environ, "SEAT_MODELS_PATH": str(self.file), "SEATS_POLICY_PATH": str(REPO_POLICY)})
+            self.assertNotEqual(node_inst.returncode, 0)
+            self.assertIn("words_reader cannot use (must be claudeAgent)", node_inst.stderr)
         bad = load_fixture()
         bad["words_reader"]["options"] = []
         self.write(bad)

@@ -71,7 +71,7 @@ sys.exit(2)
 '''
 
 
-def card(key, decision, recommendation=None, choices=None, links=None, run_id="run-card-1"):
+def card(key, decision, recommendation=None, choices=None, links=None, run_id="run-card-1", missing=None):
     """An open decision card, as `t3 workflow questions --kind decision --json` returns it."""
     choices = choices if choices is not None else [
         {"value": "yes", "description": "Go ahead."}, {"value": "no", "description": "Skip it."},
@@ -79,7 +79,14 @@ def card(key, decision, recommendation=None, choices=None, links=None, run_id="r
     data = {"key": key, "decision": decision, "choices": choices}
     if recommendation is not None:
         data["recommendation"] = recommendation
-    request = {"title": "%s: %s" % (key, decision), "choices": [c["value"] for c in choices], "choiceDetails": choices, "kind": "decision", "data": data}
+    if missing is not None:
+        data["missing"] = missing
+    title = "%s: %s" % (key, decision)
+    if recommendation is not None:
+        title += " Recommendation: %s" % recommendation
+    if missing is not None:
+        title += " Missing: %s" % missing
+    request = {"title": title, "choices": [c["value"] for c in choices], "choiceDetails": choices, "kind": "decision", "data": data}
     if links:
         request["links"] = links
     return {"runId": run_id, "name": "decision", "request": request, "kind": "decision", "askedAt": "2026-12-09T18:00:00.000Z", "thread": None}
@@ -632,6 +639,20 @@ class Fold(OpenItems):
         entries = {e["key"]: e for e in json.loads(r.stdout)}
         self.assertEqual(entries["run-p:approve-plan"]["folded_cards"], [{"runId": "run-c", "rule": "link", "question": "k-old: A decision?"}])
         self.assertEqual([e for e in json.loads(r.stdout) if e.get("runId") == "run-c"], [], "the folded card has no entry of its own")
+
+    def test_missing_field_carries_through_json_for_standalone_and_folded_cards(self):
+        page = [{"label": "Plan", "url": "https://shartifacts.example.test/view/p-1"}]
+        c_plain = card("k-clean", "Ship it?", recommendation="Yes: ready.", run_id="run-clean")
+        c_standalone = card("k-miss", "Approve design?", recommendation="Yes: small.", run_id="run-miss", missing="Drops the off switch.")
+        c_folded = card("k-fold", "Approve plan?", recommendation="Yes: ready.", links=page, run_id="run-fold", missing="Drops the cost log.")
+        g = gate("approve-plan", "run-g", "Approve plan?", PLAN_CHOICES, recommendation="Yes: ready.", links=page)
+        self.fixture_with([c_plain, c_standalone, c_folded, g])
+        r = self.run_open_items(args=["--json"])
+        self.assertEqual((r.returncode, r.stderr), (0, ""), r.stderr)
+        entries = {e["key"]: e for e in json.loads(r.stdout)}
+        self.assertNotIn("missing", entries["run-clean:decision"])
+        self.assertEqual(entries["run-miss:decision"]["missing"], "Drops the off switch.")
+        self.assertEqual(entries["run-g:approve-plan"]["folded_cards"][0]["missing"], "Drops the cost log.")
 
     def refused_row(self, text, by="t1"):
         """A gate-park row a refused card wrote for the gate run-p:approve-plan (decision-open's gate-recommended row)."""
