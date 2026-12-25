@@ -178,11 +178,18 @@ class SetupRecordTest(unittest.TestCase):
         )
         r, records = self.run_script(rust=rust)
         self.assertEqual(r.returncode, 5)
-        self.assertIn("stdout-1500-", r.stdout)
-        self.assertIn("stderr-1500-", r.stderr)
+        out_lines = [l for l in r.stdout.splitlines() if l.startswith("stdout-")]
+        err_lines = [l for l in r.stderr.splitlines() if l.startswith("stderr-")]
+        self.assertEqual(len(out_lines), 1500)
+        self.assertEqual(len(err_lines), 1500)
+        self.assertTrue(out_lines[-1].startswith("stdout-1500-"))
+        self.assertTrue(err_lines[-1].startswith("stderr-1500-"))
         (failed,) = [s for s in records if s["step"] == "install-rust"]
         self.assertEqual((failed["result"], failed["status"]), ("failed", 5))
-        self.assertEqual(len(failed["last_lines"].splitlines()), 20)
+        kept = failed["last_lines"].splitlines()
+        self.assertEqual(len(kept), 20)
+        self.assertTrue(all(l.startswith(("stdout-", "stderr-")) for l in kept))
+        self.assertTrue(any(l.startswith(("stdout-1500-", "stderr-1500-")) for l in kept))
 
     def test_terminal_run_records_failed_step_and_keeps_output(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -196,10 +203,16 @@ class SetupRecordTest(unittest.TestCase):
                 "TMPDIR": str(scratch),
                 "MISE_TASK_NAME": "tty-step",
             }
+            cmd = (
+                "i=0; while [ $i -lt 500 ]; do i=$((i+1)); "
+                "printf 'tty-out-%04d-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n' $i; "
+                "printf 'tty-err-%04d-yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\\n' $i >&2; "
+                "done; echo tty-out-last; echo tty-err-last >&2; exit 4"
+            )
             master, slave = pty.openpty()
             try:
                 p = subprocess.Popen(
-                    ["sh", str(REPO / "scripts/setup-step.sh"), "--task", "echo tty-out; echo tty-err >&2; exit 4"],
+                    ["sh", str(REPO / "scripts/setup-step.sh"), "--task", cmd],
                     stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True,
                 )
             finally:
@@ -220,14 +233,45 @@ class SetupRecordTest(unittest.TestCase):
             finally:
                 os.close(master)
             rc = p.wait(timeout=15)
-            output = b"".join(chunks).decode("utf-8", errors="replace")
+            output = b"".join(chunks).decode("utf-8", errors="replace").replace("\r\n", "\n")
             self.assertEqual(rc, 4)
-            self.assertIn("tty-out", output)
-            self.assertIn("tty-err", output)
+            self.assertEqual(len([l for l in output.splitlines() if l.startswith("tty-out-0")]), 500)
+            self.assertEqual(len([l for l in output.splitlines() if l.startswith("tty-err-0")]), 500)
+            self.assertIn("tty-out-last", output)
+            self.assertIn("tty-err-last", output)
             log = home / ".local/state/mise-bootstrap/steps.jsonl"
             (record,) = [json.loads(line) for line in log.read_text().splitlines()]
             self.assertEqual((record["step"], record["result"], record["status"]), ("tty-step", "failed", 4))
-            self.assertEqual(record["last_lines"].splitlines(), ["tty-out", "tty-err"])
+            kept = record["last_lines"].splitlines()
+            self.assertEqual(len(kept), 20)
+            self.assertEqual(kept[-2:], ["tty-out-last", "tty-err-last"])
+            self.assertEqual(list(scratch.iterdir()), [], "a temporary log was left behind")
+
+    def test_a_background_service_does_not_hold_a_piped_setup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home, bin_dir, scratch = root / "home", root / "bin", root / "scratch"
+            for d in (home, bin_dir, scratch):
+                d.mkdir()
+            link_tools(bin_dir)
+            hold = home / "hold"
+            os.mkfifo(hold)
+            env = {
+                "HOME": str(home),
+                "PATH": str(bin_dir),
+                "TMPDIR": str(scratch),
+                "MISE_TASK_NAME": "bg-service",
+            }
+            pid_file = home / "pid"
+            self.addCleanup(lambda: pid_file.exists() and subprocess.run(["kill", pid_file.read_text().strip()], capture_output=True))
+            r = subprocess.run(
+                ["sh", str(REPO / "scripts/setup-step.sh"), "--task", 'cat "$HOME/hold" & echo $! > "$HOME/pid"; echo started'],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env, timeout=12,
+            )
+            self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "started\n", ""))
+            log = home / ".local/state/mise-bootstrap/steps.jsonl"
+            (record,) = [json.loads(line) for line in log.read_text().splitlines()]
+            self.assertEqual((record["step"], record["result"], record["status"]), ("bg-service", "ok", 0))
             self.assertEqual(list(scratch.iterdir()), [], "a temporary log was left behind")
 
 
