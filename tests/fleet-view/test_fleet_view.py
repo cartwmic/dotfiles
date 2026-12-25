@@ -931,25 +931,22 @@ class GateMeasures(FleetCase):
             self.assertIsNone(row[field], field)
         self.assertEqual(row["gate_measures_error"], "open-items --measures exit 1: nope; open-items --json exit 1: boom")
 
-    def test_open_cards_sharing_an_item_count_the_extra_cards_and_blank_or_missing_items_never_count(self):
-        # two cards on "plan:x" (one spelled with spaces) give 1 extra card; the two cards with no item and the blank one give nothing
-        self.oi["json"]["stdout"] = json.dumps([card_entry("r-1", "Same", "plan:x"), card_entry("r-2", "Same again", " plan:x "),
-                                                 card_entry("r-3", "No item", None), card_entry("r-4", "No item too", None),
-                                                 card_entry("r-5", "Blank", "   ")])
+    def test_two_open_cards_sharing_an_item_are_not_counted_as_duplicates(self):
+        # two different open cards on the same board item are normal and never count as duplicates
+        self.oi["json"]["stdout"] = json.dumps([card_entry("r-1", "First question", "plan:x"), card_entry("r-2", "Second question", " plan:x "),
+                                                 card_entry("r-3", "No item", None), card_entry("r-4", "Blank", "   ")])
         done = self.run_view("--gate-measures")
-        self.assertIn("Open cards sharing an item (extra cards): 1", done.stdout, done.stderr)
-        self.assertEqual(self.rows()[0]["card_item_duplicates"], 1)
-        # the two cards on "plan:x" are two Needs-you lines that share an item: 2 lines; the no-item and blank cards share nothing
-        self.assertEqual(self.rows()[0]["needs_you_dupes"], 2)
+        self.assertNotIn("Open cards sharing an item", done.stdout, done.stderr)
+        self.assertNotIn("card_item_duplicates", self.rows()[0])
+        self.assertEqual(self.rows()[0]["needs_you_dupes"], 0)
         self.oi["json"] = {"exit": 1, "stdout": "", "stderr": "boom"}
         failed = self.run_view("--gate-measures")
-        self.assertIn("Open cards sharing an item (extra cards): unknown", failed.stdout)
-        self.assertIsNone(self.rows()[-1]["card_item_duplicates"])
+        self.assertNotIn("Open cards sharing an item", failed.stdout)
         self.assertIsNone(self.rows()[-1]["needs_you_dupes"])
 
     def test_gate_measures_counts_the_b2_and_b5_outcomes_of_the_last_24_hours_from_workflows_jsonl(self):
         rows = [{"utc": "2026-12-08T19:00:00.000000Z", "outcome": "dup-refused"},
-                {"utc": "2026-12-08T19:30:00Z", "outcome": "card-superseded"},
+                {"utc": "2026-12-08T19:30:00Z", "outcome": "card-closed"},
                 {"utc": "2026-12-08T19:31:00Z", "outcome": "gate-park-refused"},
                 {"utc": "bad", "outcome": "dup-refused"},
                 {"utc": "2026-12-06T19:00:00Z", "outcome": "dup-refused"},
@@ -959,9 +956,11 @@ class GateMeasures(FleetCase):
         done = self.run_view("--gate-measures")
         self.assertEqual(done.returncode, 0, done.stderr)
         counts = self.rows()[0]["workflow_rows_24h"]
-        self.assertEqual((counts["dup-refused"], counts["card-superseded"], counts["gate-park-refused"], counts["card-closed"]), (1, 1, 1, 0))
+        self.assertEqual((counts["dup-refused"], counts["card-closed"], counts["gate-park-refused"]), (1, 1, 1))
+        self.assertNotIn("card-superseded", counts)
+        self.assertNotIn("supersede-error", counts)
         self.assertNotIn("watchdog-something-failed", counts)
-        self.assertIn("last 24 h: gate-park-refused 1, dup-refused 1, card-superseded 1", done.stdout)
+        self.assertIn("last 24 h: gate-park-refused 1, dup-refused 1, card-closed 1", done.stdout)
 
     def test_gate_measures_counts_gates_cleared_from_open_items_in_24_hours_with_the_median_age(self):
         rows = [{"utc": "2026-12-08T19:00:00Z", "outcome": "open-cleared", "kind": "gate", "ageMs": 3600000},

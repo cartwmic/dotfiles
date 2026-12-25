@@ -64,12 +64,13 @@ class Measures(unittest.TestCase):
             d(run="r3", key="c", outcome="answered", choice="other", choiceValid=False, rawChoice="yse", reasonMissing=False, hasReason=False, waitMs=5000, answeredBy="Main"),
             d(run="r4", key="e", outcome="answered", choice="merge", choiceValid=True, reasonMissing=True, hasReason=False, waitMs=7000, answeredBy="Main"),
             d(run="r5", key="f", outcome="timeout", waitMs=9),
+            d(run="r6", key="g", outcome="withdrawn", waitMs=47000),
             {"workflow": "vouch", "stage": "decision", "outcome": "answered"},
         ])
         r = run("--log", str(self.log), "--db", str(self.dir / "none.sqlite"))
         self.assertEqual(r.returncode, 0, r.stderr)
         out = json.loads(r.stdout)
-        self.assertEqual((out["opened"], out["answered"], out["timeouts"]), (1, 4, 1))
+        self.assertEqual((out["opened"], out["answered"], out["withdrawn"], out["timeouts"]), (1, 4, 1, 1))
         self.assertEqual(out["m1_wait_ms_median"], 4000)
         self.assertEqual(out["m1_wait_ms_per_key"]["b"], 3000)
         self.assertEqual(out["m2_other_of_window"], 1, "a bad choice recorded as other is not counted as other")
@@ -82,7 +83,7 @@ class Measures(unittest.TestCase):
 
     def test_only_a_card_the_owner_dismissed_counts_as_dismissed(self):
         rows = [d(run=f"r{i}", key=f"k{i}", outcome="answered") for i in range(4)] + [d(run="r4", key="k4", outcome="answered", choice="dismissed")]
-        rows += [d(run=r, key=r, outcome="timeout") for r in ("expired", "withdrawn", "replaced")] + [d(run="r1", key="k1", outcome="opened", postedIn="main"), d(run="r2", key="k2", outcome="opened", postedIn="coordinator"), d(run="r3", key="k3", outcome="opened", postedIn="nowhere"), d(run="r4", key="k4", outcome="opened")]
+        rows += [d(run="expired", key="expired", outcome="timeout"), d(run="withdrawn", key="withdrawn", outcome="withdrawn"), d(run="replaced", key="replaced", outcome="withdrawn")] + [d(run="r1", key="k1", outcome="opened", postedIn="main"), d(run="r2", key="k2", outcome="opened", postedIn="coordinator"), d(run="r3", key="k3", outcome="opened", postedIn="nowhere"), d(run="r4", key="k4", outcome="opened")]
         self.assertEqual(MEASURES.change_course(rows, {}, HOUR_AGO), {"m7_dismissed": ["k4"], "m7_dismissed_share": 0.2, "m8_lost_answers": [], "m8_check": [], "m9_coordinator_not_told": ["k1", "k3"], "change_course": False}, "1 in 5 is not above it")
         self.assertTrue(MEASURES.change_course(rows + [d(run="r5", key="k5", outcome="answered", choice="dismissed")], {}, HOUR_AGO)["change_course"], "2 of 6 is")
         again = MEASURES.change_course(rows + [rows[4], rows[-2]], {}, HOUR_AGO)
