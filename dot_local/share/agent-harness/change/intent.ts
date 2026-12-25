@@ -197,7 +197,7 @@ export function checkCloseout(record: RecordFile, input: Closeout, onMain: (path
   sameItems(input.lines, record.lines, "lines", "line");
   input.lines.forEach(row => checkResult(row, row.line));
   sameItems(input.examples, record.examples ?? [], "examples", "example");
-  requireText(input.friction, 'friction: one line on what slowed the work, or "none"');
+  requireText(input.friction, 'friction: "none" is the normal answer; one line only if something really cost time');
   const found = input.examples.map(row => {
     checkResult(row, row.example, ["test"]);
     if (!row.proof.trim()) return "";
