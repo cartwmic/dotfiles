@@ -44,7 +44,7 @@ The Monday job runs `agent-cases run` before it makes its page: every agent whos
 | `allModels` | Optional: other models, for `--all-models`. |
 | `tools` | `none`: one answer of `claude -p` without any tools, so nothing can be changed. Claude models only, at most 4 minutes. `read`: at most 20 minutes in a copy of `repo` that ends at `at`; `{{repo}}` is its folder. A Claude model can read files and call `git diff`, `git show` and `git log`, and every other command is denied; another model runs as a T3 agent in plan mode. |
 | `at` | A full commit SHA. Needed with `read`: the commit before the repair, so that the agent cannot read the repair. |
-| `right` | One sentence that is true of a right answer. `agent-check claim-check` compares the answer with it. |
+| `right` | One plain sentence that is true of a right answer, without a word on what would be wrong: that made the grader refuse right answers. `agent-check claim-check` compares the answer with it. |
 
 For reviewers, `"render": "scripts/render-review-brief"` with this repository as `repo` prints the brief the review workflow would send. Its head comment lists what goes in `given`. The reviewer reads the diff in the copy, so `at` is the head of the reviewed change, and the change has to be one of this repository.
 
