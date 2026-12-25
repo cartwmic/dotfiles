@@ -247,6 +247,14 @@ class DesignMatrixPythonParity(unittest.TestCase):
             py_dbl, bl_dbl = self._run_both("--", str(dash_md), "--")
             self.assertEqual(py_dbl.returncode, 2)
             self.assertEqual(bl_dbl.returncode, 2)
+            # Empty positional filename counts as a supplied positional arg (matches Python argparse).
+            py_empty_pos, bl_empty_pos = self._run_both("", "--out", str(keep_out), "--", str(dash_md))
+            self.assertEqual(py_empty_pos.returncode, 2)
+            self.assertEqual(bl_empty_pos.returncode, 2)
+            self.assertEqual(keep_out.read_text(encoding="utf-8"), "KEEP-ME\n")
+            py_empty_only, bl_empty_only = self._run_both("")
+            self.assertEqual(py_empty_only.returncode, 1)
+            self.assertEqual(bl_empty_only.returncode, 1)
             old_cwd = os.getcwd()
             try:
                 os.chdir(d)

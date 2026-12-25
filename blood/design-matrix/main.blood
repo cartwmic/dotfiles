@@ -85,7 +85,7 @@ priv fn take_opt(args: [str], mut i: u64, flag: str) -> OptRes {
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let timer = std.time.Timer.start()
     let args = std.os.args()
-    let file_path = ""
+    let file_path_opt: Option<str> = .None
     let target_flag = false
     let as_found_path: Option<str> = .None
     let label = "Design matrix"
@@ -98,12 +98,12 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
     while i < args.len() {
         let a = args[i]
         if end_of_opts {
-            if !file_path.is_empty() {
+            if file_path_opt is .Some(_) {
                 std.sys.Stdio.eprintln("design-matrix: error: unrecognized arguments: ${a}")
                 write_run_log(timer, 2, .None, .None, .None, 0u64, 0u64, 0u64)
                 return 2
             }
-            file_path = a.clone()
+            file_path_opt = .Some(a.clone())
             i = i + 1u64
         } else if a == "--" {
             if opt_after_file {
@@ -123,18 +123,18 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
             write_run_log(timer, 0, .None, .None, .None, 0u64, 0u64, 0u64)
             return 0
         } else if a == "--target" {
-            if !file_path.is_empty() { opt_after_file = true }
+            if file_path_opt is .Some(_) { opt_after_file = true }
             target_flag = true
             i = i + 1u64
         } else if a == "--json" {
-            if !file_path.is_empty() { opt_after_file = true }
+            if file_path_opt is .Some(_) { opt_after_file = true }
             json_flag = true
             i = i + 1u64
         } else {
             let matched = true
             match take_opt(args.view_of(), mut i, "--as-found") {
                 .Val(v) => {
-                    if !file_path.is_empty() { opt_after_file = true }
+                    if file_path_opt is .Some(_) { opt_after_file = true }
                     as_found_path = if v.is_empty() { .None } else { .Some(v) }
                 }
                 .Missing => {
@@ -145,7 +145,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
                 .NoMatch => {
                     match take_opt(args.view_of(), mut i, "--label") {
                         .Val(v) => {
-                            if !file_path.is_empty() { opt_after_file = true }
+                            if file_path_opt is .Some(_) { opt_after_file = true }
                             label = v
                         }
                         .Missing => {
@@ -156,7 +156,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
                         .NoMatch => {
                             match take_opt(args.view_of(), mut i, "--out") {
                                 .Val(v) => {
-                                    if !file_path.is_empty() { opt_after_file = true }
+                                    if file_path_opt is .Some(_) { opt_after_file = true }
                                     out_path = if v.is_empty() { .None } else { .Some(v) }
                                 }
                                 .Missing => {
@@ -171,18 +171,18 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
                 }
             }
             if !matched {
-                if a.starts_with("-") || !file_path.is_empty() {
+                if a.starts_with("-") || file_path_opt is .Some(_) {
                     std.sys.Stdio.eprintln("design-matrix: error: unrecognized arguments: ${a}")
                     write_run_log(timer, 2, .None, .None, .None, 0u64, 0u64, 0u64)
                     return 2
                 }
-                file_path = a.clone()
+                file_path_opt = .Some(a.clone())
                 i = i + 1u64
             }
         }
     }
 
-    if file_path.is_empty() {
+    let .Some(file_path) = file_path_opt else {
         std.sys.Stdio.eprintln("design-matrix: error: the following arguments are required: file")
         write_run_log(timer, 2, .None, .None, .None, 0u64, 0u64, 0u64)
         return 2
