@@ -528,6 +528,31 @@ class T(unittest.TestCase):
     def test_an_answered_or_live_request_is_not_kept(self):
         self.assertEqual(self.held("Answered in the thread; AGENT-7 is about something else"), [])
 
+    def test_a_reopened_covered_request_that_was_previously_sent_sends_immediately_as_changed(self):
+        w, hour = self.w, 1 / 24
+        # Hour 0: open and sent today; not acked so it is re-judged at hour 1 and becomes covered.
+        out, s, new = w.cycle(0, new=[("explore it together", None)], verdicts={"explore it together": "PARTIAL"}, ack=False)
+        self.assertEqual([r["reason"] for r in new], ["new"], s.stderr)
+        out, s, new = w.cycle(1 * hour, verdicts={"explore it together": "DONE|On the board: AGENT-7, AGENT-8, and AGENT-9"}, chat=False)
+        self.assertEqual((s.returncode, new), (0, []), s.stderr)
+        self.assertEqual([(r["state"], r["last_sent"], r["noticed"]) for r in w.ledger()], [("covered", "", "AGENT-7 AGENT-8 AGENT-9 2030-01-03T01:00:00.000Z")])
+        # Hour 2 (same day): covering item closes without finishing it -> sent immediately as changed.
+        self.board(n7=0.5, n8=0.5, n9=1.5)
+        out, s, new = w.cycle(2 * hour, verdicts={"explore it together": "PARTIAL"}, chat=False)
+        self.assertEqual([(r["reason"], r["verdict"]) for r in new], [("changed", "PARTIAL")], s.stderr)
+
+    def test_malformed_board_output_records_unread_instead_of_crashing(self):
+        w, hour = self.w, 1 / 24
+        self.held()
+        tool = w.t3 / "plane-item"
+        tool.write_text("#!/bin/sh\necho 'AGENT-7\tnot-a-timestamp'\n")
+        tool.chmod(0o755)
+        os.environ["STANDING_PLANE_ITEM"] = str(tool)
+        self.addCleanup(os.environ.pop, "STANDING_PLANE_ITEM", None)
+        res = w.inputs(1 * hour)
+        self.assertFalse(res["wake"])
+        self.assertIn("unreadable timestamp", res["text"])
+
     def test_the_day_changes_at_midnight_on_this_computer_and_not_in_utc(self):
         w, hour = self.w, 1 / 24
         before = os.environ.get("TZ")

@@ -44,7 +44,7 @@ LEDGER_COLUMNS = ["id", "state", "first_seen", "last_sent", "resends", "pending"
 NEW_COLUMNS = ["id", "reason", "thread", "target", "words", "verdict", "evidence"]
 THREAD_COLUMNS = ["thread_id", "title", "messages", "answers", "file"]
 MILLIS = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.000Z$")
-COVERED_BY = re.compile(r"^On the board: ([A-Z]+-\d+(?:(?:, | and )[A-Z]+-\d+)*)")   # how the evidence of a yes by the board starts
+COVERED_BY = re.compile(r"^On the board: ([A-Z]+-\d+(?:(?:, and |, | and )[A-Z]+-\d+)*)")   # how the evidence of a yes by the board starts
 HEADER = re.compile(r"^# window_end=(\S*) run_id=(\S*) settled_at=(\S*)$")
 REAL = "{a}.streaming = 0 AND json_type({a}.payload_json,'$.notification') IS NULL AND json_type({a}.payload_json,'$.delegatedCompletion') IS NULL AND COALESCE(json_extract({a}.payload_json,'$.text'),'') <> ''"
 # The owner's own outside sign-in (the voice assistant) is `agent` to T3, which writes the sign-in into the message id. :sign_in is null without its file, and then matches nothing.
@@ -235,13 +235,26 @@ def read_board(rows):
             raise Refused(f"the board could not be read: {type(e).__name__}")
         if done.returncode:
             raise Refused(f"the board could not be read: {(done.stderr.strip().splitlines() or ['no reason'])[-1][:200]}")
-        board.update(line.split("\t") for line in done.stdout.splitlines())
+        for line in done.stdout.splitlines():
+            if not line.strip():
+                continue
+            parts = line.split("\t")
+            if len(parts) != 2 or not parts[0] or not parts[1]:
+                raise Refused("the board could not be read: unexpected output from plane-item updated")
+            try:
+                parse(parts[1])
+            except ValueError:
+                raise Refused(f"the board could not be read: unreadable timestamp for {parts[0]}")
+            board[parts[0]] = parts[1]
     return board
 
 
 def has_changed(row, board):
     """Did an item that covers this row change, or go, since the run that judged it began?"""
-    *items, judged = row["noticed"].split()
+    parts = row["noticed"].split()
+    if len(parts) < 2:
+        return True
+    *items, judged = parts
     return any(key not in board or parse(board[key]) > parse(judged) for key in items)
 
 
@@ -426,7 +439,7 @@ def cmd_settle(a, stats):
             if not hit:
                 return None
             c["covered"] += 1
-            return {"state": "covered", "pending": "", "noticed": " ".join([*re.findall(r"[A-Z]+-\d+", hit.group(1)), win["now"]]), "verdict": "DONE", "evidence": v["evidence"]}
+            return {"state": "covered", "last_sent": "", "pending": "", "noticed": " ".join([*re.findall(r"[A-Z]+-\d+", hit.group(1)), win["now"]]), "verdict": "DONE", "evidence": v["evidence"]}
 
         for r in reg:
             v = verdict_of[r["id"]]
@@ -538,7 +551,7 @@ def cmd_close(a, stats):
             print(f"standing.py: no finding {a.id} in the ledger (add --miss to log a dropped ask found by hand)", file=sys.stderr)
             return 2
         for r in hit:
-            r.update(state="false" if a.false else "declined", pending="", why=a.why)
+            r.update(state="false" if a.false else "declined", pending="", noticed="", why=a.why)
         stats["state"] = ("false" if a.false else "declined") if hit else "miss"
         if hit:
             write_ledger(header, rows)
