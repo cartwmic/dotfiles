@@ -887,9 +887,24 @@ clearLog();
 r = await runAsync('steward-board-gaps', {});
 same(r.calls.length, 1, 'board-gaps with no earlier run');
 const bgBrief = r.calls[0].opts.brief || '';
-for (const need of ["workflow = 'review'", 'statev2.sqlite', 'agent-traces/emitted/review/', 'not read']) {
+for (const need of [
+  'GitHub',
+  '22 December 2026',
+  'omarchy',
+  "workflow = 'review'",
+  'statev2.sqlite',
+  'input_json',
+  'result_json',
+  'reviewed',
+  'agent-traces/emitted/review/',
+  'findings.jsonl',
+  'report.json',
+  'not read',
+  'do not report PRs covered by that source as unreviewed',
+]) {
   if (!bgBrief.includes(need)) fail(`board-gaps brief missing ${need}: ${bgBrief}`);
 }
+if (bgBrief.includes('t3 workflow list')) fail(`board-gaps brief should not mention t3 workflow list: ${bgBrief}`);
 r = await runAsync('steward-board-gaps', {});
 same([r.result.outcome, r.calls.length], ['skipped-interval', 0], 'board-gaps right after a completed run');
 writeRows([{ utc: ago(3 * 86_400_000), workflow: 'steward-board-gaps', action: 'scheduled-run', outcome: 'healthy' }]);
