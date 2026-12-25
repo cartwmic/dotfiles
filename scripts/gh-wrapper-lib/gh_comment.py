@@ -5,6 +5,9 @@ gh_policy.py: they have already run. It acts only where ~/.config/gh-wrapper/pol
 
 A check that fails (an exception, a file that does not parse, a missing file) is one `failed` line in policy.jsonl and one warning line, and gh runs.
 """
+# --- private-words: personal only (begin) ---
+import shutil
+# --- private-words: personal only (end) ---
 import gh_policy
 from gh_layers import Stop
 
@@ -22,3 +25,11 @@ def before(call):
     except Exception as e:
         gh_policy.log_check_failed(RULE, e, call.klass)
         raise      # the seam prints the one warning line and lets the call go
+# --- private-words: personal only (begin) ---
+
+
+def after(call):
+    folder = getattr(call, "_checked_dir", None)
+    if folder:
+        shutil.rmtree(folder, ignore_errors=True)
+# --- private-words: personal only (end) ---
