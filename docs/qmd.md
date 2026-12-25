@@ -53,7 +53,9 @@ Pattern: `**/README.md,**/AGENTS.md,docs/**/*.md`. Add a repo by adding its name
 `sessions`, `claude-sessions`, `codex-sessions`, `cursor-sessions` and `antigravity-sessions` (the last two personal only) carry `includeByDefault: false` in `index.yml.tmpl`, as the last key of their block, where qmd
 writes it itself (checked on a scratch index with qmd 2.8.3: `qmd collection list`, `exclude` and `include` rewrote the rendered file byte for byte). A plain
 `qmd search "words"` then searches `notes`, `notes-internal`, `repo-*` and `recaps` only. The transcripts are one `-c` away:
-`qmd search "words" -c sessions -c claude-sessions -c codex-sessions -c cursor-sessions -c antigravity-sessions`. `qmd collection list` prints ` [excluded]` after those collections;
+- Personal: `qmd search "words" -c sessions -c claude-sessions -c codex-sessions -c cursor-sessions -c antigravity-sessions`
+- Work: `qmd search "words" -c sessions -c claude-sessions -c codex-sessions` (omit the last two on work; `qmd` exits on an unknown collection).
+`qmd collection list` prints ` [excluded]` after those collections;
 the collection check reads that ([Linux timer](#linux-timer)). Way back: delete the `includeByDefault: false` lines and apply `~/.config/qmd/index.yml`.
 
 ## First use on a machine
@@ -524,13 +526,15 @@ sessions and recaps; nothing is copied between machines).
   `<user_request>`) and `PLANNER_RESPONSE` text. `GENERIC` tool outputs, `PLANNER_RESPONSE`
   `thinking` and `tool_calls`, `CHECKPOINT` compaction summaries (redundant with full turns and full of T3 setup text),
   `SYSTEM_MESSAGE`, `ERROR_MESSAGE` and truncated boilerplate stay out. Multi-day sessions are split into one markdown file
-  per UTC day (`<day>/<session-id>.md`) so long conversations keep normal keyword rank. Reads only `transcript_full.jsonl`
+  per UTC day, and busy days split at user-turn boundaries (~4 KB chunks, `<day>/<session-id>-p01.md`, ...) so long
+  conversations (such as Main) stay competitive in BM25 ranking. Reads only `transcript_full.jsonl`
   (falling back to `transcript.jsonl`) inside `<id>/.system_generated/logs/` under `~/.gemini/antigravity-cli/brain` and
-  `~/.t3/userdata/providers/antigravity/*/antigravity-acp/brain`; login or sibling files are never opened. If one of the two
-  Antigravity roots is missing, prior exports from that root are kept rather than pruned.
-- **Work-profile guard:** when `~/.config/qmd/index.yml` exists and does not declare `cursor-sessions` or `antigravity-sessions`
-  (the work profile), `qmd-export` skips those two kinds completely unless `--cursor-root` / `--antigravity-root` is passed
-  explicitly — it creates neither folder and copies no Cursor or Antigravity chats there.
+  `~/.t3/userdata/providers/antigravity/*/antigravity-acp/brain`; login or sibling files are never opened. If a root or an
+  account's `antigravity-acp/brain` folder is missing, prior exports from that folder are kept rather than pruned.
+- **Work-profile guard (fail closed):** `qmd-export` exports `cursor-sessions` and `antigravity-sessions` only when their
+  `--cursor-root` / `--antigravity-root` flag is passed explicitly or when `~/.config/qmd/index.yml` declares them. When
+  `index.yml` is missing, unreadable, empty, or omits them (the work profile), `qmd-export` skips both kinds completely —
+  it creates neither folder and copies no Cursor or Antigravity chats there.
 - **What is not filtered:** none of the five session exporters scrubs passwords or keys out of user or assistant prose; they
   omit tool calls, tool results, thinking, system/meta entries and injected context blocks. The corpus stays on this machine.
 - **Injected context is dropped** for Claude and Codex: a user text that starts with `# AGENTS.md instructions`, or is one
