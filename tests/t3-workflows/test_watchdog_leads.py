@@ -201,16 +201,13 @@ same(await who(2010), ['one'], 'a new message starts afresh');
         scenario("lead-idle-compaction", r"""
 await begin();
 const makeCompactDb = (compactAt, extraTurns = []) => {
-  const rows = {threads: [{id: 'one', title: 'Title one'}], runs: [], messages: []};
-  rows.messages.push({id: 'm0', thread: 'one', runId: 'r0', role: 'user', at: T0 - 5 * MIN, text: LEAD});
-  rows.runs.push({id: 'r0', thread: 'one', ordinal: 1, status: 'completed', completedAt: at(-1)});
+  const rows = {threads: [{id: 'one', title: 'Title one'}], runs: [{id: 'r0', thread: 'one', ordinal: 1, status: 'completed', done: true}], messages: []};
+  rows.messages.push({id: 'm0', thread: 'one', role: 'user', at: T0 - 5 * MIN, text: LEAD});
   extraTurns.forEach(([text, m], i) => {
-    rows.messages.push({id: `mx${i}`, thread: 'one', runId: `rx${i}`, role: 'user', at: T0 + m * MIN, text});
-    rows.runs.push({id: `rx${i}`, thread: 'one', ordinal: 2 + i, status: 'completed', completedAt: at(m + 1)});
+    rows.messages.push({id: `mx${i}`, thread: 'one', role: 'user', at: T0 + m * MIN, text});
   });
   if (compactAt !== null) {
-    rows.messages.push({id: 'mc', thread: 'one', runId: 'rc', role: 'user', at: T0 + compactAt * MIN, text: '/compact', extra: {idleCompaction: 'beforeCacheExpires'}});
-    rows.runs.push({id: 'rc', thread: 'one', ordinal: 99, status: 'completed', completedAt: at(compactAt + 1)});
+    rows.messages.push({id: 'mc', thread: 'one', role: 'user', at: T0 + compactAt * MIN, text: '/compact', extra: {idleCompaction: 'beforeCacheExpires'}});
   }
   makeT3Db(t3DbFile, rows);
 };
