@@ -181,25 +181,23 @@ def fenced_lines(lines, errors):
     """Only closed examples can hide prose or quote a section heading."""
     covered = set()
     fence = ""
-    for i, (no, text) in enumerate(lines):
-        if fence and SECTION_HEADING.match(text):
-            quoted_heading = True
-        match = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", text)
-        if not match:
-            continue
-        marker, info = match.groups()
+    for i, (_, text) in enumerate(lines):
+        marker = re.match(r"^ {0,3}(`{3,}|~{3,})", text)
         if fence:
-            if not marker.startswith(fence):
-                continue
-            if not info.strip(" \t"):
+            if marker and marker[1].startswith(fence) and not text[marker.end():].strip(" \t"):
                 covered.update(range(start, i + 1))
                 fence = ""
                 continue
-            if not quoted_heading:
+            # A reserved heading takes priority over the fence. Allow an empty
+            # example, but never hide a limit item or the prose after the section.
+            if SECTION_HEADING.match(text):
+                quoted_heading = True
+            if not quoted_heading or not text.strip() or NONE_LINE.match(text.strip()) or END_HEADING.match(text):
                 continue
-            # A tagged example after the section cannot close the earlier fence.
             errors.append((lines[start][0], "fence never closes before the Known limits section"))
-        start, fence, quoted_heading = i, marker, False
+            fence = ""
+        if marker:
+            start, fence, quoted_heading = i, marker[1], False
     if fence:
         errors.append((lines[start][0], "fence never closes; close it, because what follows it "
                                        "would silently vanish from the scan"))

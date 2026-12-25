@@ -124,6 +124,12 @@ class KnownLimitsCheck(unittest.TestCase):
     ROWS = [
         ("open fence before section", "~~~\nexample\n## Known limits\nNone\n## Notes\nThere are known limits here.\n",
          1, ["fence never closes", "appears outside"]),
+        ("plain then tagged block", "```\nexample\n## Known limits\n- A is slow\n## Proven\nThere are known limits here.\n"
+         "```\noutput\n```\n```sh\nrun\n```\n", 1, ["fence never closes", "appears outside"]),
+        ("list example", "```\nexample\n## Known limits\nNone\n## Proven\nThere are known limits here.\n"
+         "- ```sh\n  run\n  ```\n", 1, ["fence never closes", "appears outside"]),
+        ("later plain block", "~~~\n## Known limits\nNone\n## Notes\nThere are known limits here.\n"
+         "~~~\noutput\n~~~\n", 1, ["fence never closes", "appears outside"]),
         ("later tagged blocks", "```\nexample\n## Known limits\nNone\n## Proven\nThere are known limits here.\n"
          "```sh\nrun\n```\n```py\npass\n```\n", 1, ["fence never closes", "appears outside"]),
         ("indented code cannot close", "~~~\n## Known limits\nNone\n## Notes\nThere are known limits here.\n    ~~~\n",
