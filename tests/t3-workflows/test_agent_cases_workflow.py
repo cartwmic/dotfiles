@@ -197,11 +197,13 @@ script.fails = name => name.includes('quiet') && name.endsWith('-1') && name.sta
 await start({ project: 'p' });
 assert.equal(seen.length, 5);
 eq([...new Set(seen.map(call => call.slice(0, 4).join()))], ['gemini-4-neon,plan,20 minutes,p']);
-// Claude is called itself, in a copy of its own, with nothing but tools that read.
+// Claude is called itself, in a copy of its own, with nothing but what reads.
 const calls = asked();
 assert.equal(calls.length, 6);
 for (const { args, prompt, cwd, code } of calls) {
-  eq(args.slice(args.indexOf('--tools'), args.indexOf('--tools') + 4), ['--tools', 'Read,Grep,Glob', '--allowedTools', 'Read,Grep,Glob']);
+  const option = name => args[args.indexOf(name) + 1];
+  eq(['--tools', '--permission-mode', '--disallowedTools'].map(option), ['Read,Grep,Glob,Bash', 'dontAsk', 'Bash(*--output*)']);
+  eq(option('--allowedTools').split(','), ['Read', 'Grep', 'Glob', 'Bash(git diff *)', 'Bash(git show *)', 'Bash(git log *)']);
   has(prompt, 'Look in ' + cwd + '\n'); assert.equal(code, 'broken');
 }
 const folders = [...seen.map(call => call[4]), ...calls.map(call => call.cwd)];
