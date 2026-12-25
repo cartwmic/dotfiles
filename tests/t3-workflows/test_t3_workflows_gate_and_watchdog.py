@@ -76,20 +76,41 @@ runScenario(async () => {
 });
 """)
 
-    def test_a_review_going_in_circles_is_flagged_once(self):
+    def test_a_review_going_in_circles_is_flagged_once_per_episode_and_clears_on_progress(self):
         run_harness("watchdog-circles", WATCHDOG_SETUP + r"""
 reset();
 setSendMode('ok');
 process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
-const row = {ts:new Date().toISOString(), action:'review', stage:'circles', outcome:'churn', run:'r1', repo:'o/r', pr:7, round:3, reason:'the findings repeat'};
-writeJsonl(path.join(tmpState, 'coordinator/actions.jsonl'), [row, {...row, run:'r2', outcome:'progress'}, {...row, run:'r3', stage:'result'}, {...row, run:'r4', ts:new Date(Date.now()-86400000).toISOString()}]);
+const logFile = path.join(tmpState, 'coordinator/actions.jsonl');
+const now = Date.now();
+const row = (over = {}) => ({ts: new Date(now).toISOString(), action:'review', stage:'circles', outcome:'churn', source:'links', run:'r1', repo:'o/r', pr:7, round:2, reason:'reviewer linked unfixed 1-a-1', ...over});
+writeJsonl(logFile, [
+  row(),
+  row({pr:8, run:'r8a', round:2}),
+  row({pr:8, run:'r8b', round:3, outcome:'progress', source:'none', reason:'no stopping findings'}),
+  row({run:'r3', stage:'result'}),
+  row({pr:9, run:'r4', ts:new Date(now - 86400000).toISOString()}),
+]);
 const {result} = await runAsync(WD, {});
-const line = 'going in circles: o/r#7, review round 3: the findings repeat';
-same(script.journal['scan-recent-logs'].stuck, [line], 'one line for the one fresh row');
+const line = 'going in circles (links): o/r#7, review round 2: reviewer linked unfixed 1-a-1';
+same(script.journal['scan-recent-logs'].stuck, [line], 'one line for PR 7; recovered PR 8 and old PR 9 stay silent');
 same([result.outcome, asks.length, scans().pop().churnAlerts], ['told', 0, 1], 'no card');
 same(sends().filter(s => s.stdin.includes(line)).map(s => s.args[2]), ['coord-thread'], 'one message');
+fs.appendFileSync(logFile, JSON.stringify(row({run:'r5', round:3, source:'model', reason:'a mistake from an earlier round survived repair (score 0.91)'})) + '\n');
 await runAsync(WD, {});
-same([sends().filter(s => s.stdin.includes(line)).length, scans().pop().churnAlerts], [1, 0], 'not flagged again');
+same([sends().filter(s => s.stdin.includes('o/r#7')).length, scans().pop().churnAlerts], [1, 0], 'same stall episode is not flagged again');
+fs.appendFileSync(logFile, JSON.stringify(row({run:'r6', round:4, ts:new Date(now + 1000).toISOString(), outcome:'progress', source:'none', reason:'no stopping findings'})) + '\n');
+await runAsync(WD, {});
+same(scans().pop().churnAlerts, 0, 'progress clears without alerting');
+fs.appendFileSync(logFile, JSON.stringify(row({run:'r7', round:6, ts:new Date(now + 2000).toISOString(), source:'model', reason:'a mistake from an earlier round survived repair (score 0.94)'})) + '\n');
+await runAsync(WD, {});
+same([sends().filter(s => s.stdin.includes('o/r#7')).length, scans().pop().churnAlerts], [2, 1], 'a new stall episode alerts once');
+fs.appendFileSync(logFile, JSON.stringify(row({run:'r8', round:7, ts:new Date(now + 3000).toISOString(), outcome:'progress', source:'none', reason:'no stopping findings'})) + '\n');
+fs.appendFileSync(logFile, JSON.stringify(row({run:'r9', round:9, ts:new Date(now + 4000).toISOString(), source:'links', reason:'reviewer linked unfixed 8-a-1'})) + '\n');
+await runAsync(WD, {});
+same([sends().filter(s => s.stdin.includes('o/r#7')).length, scans().pop().churnAlerts], [3, 1], 'same-window recovery then new stall alerts once');
+await runAsync(WD, {});
+same(scans().pop().churnAlerts, 0, 'and stays silent on the next scan');
 """ + WATCHDOG_END)
 
     def test_distinct_private_failure_details_are_two_logged_faults(self):

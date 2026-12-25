@@ -314,3 +314,103 @@ export function matchesExecution(model: string, executed: string): boolean {
   return !!executed && (model === executed ||
     (model.startsWith("gemini-") && model === executed.replace(/-(low|medium|high|xhigh)$/, "")));
 }
+
+export type CirclesFinding = { where: string; breaks: string };
+export type CirclesDecision =
+  | { kind: "progress"; reason: string }
+  | { kind: "churn"; source: "links"; reason: string; links: string[] }
+  | { kind: "check-model"; rounds: CirclesFinding[][] };
+
+export function circles(record: ReviewRecord): CirclesDecision | null {
+  const readRounds: { round: number; findings: Finding[] }[] = [];
+  record.rounds.forEach((round, i) => {
+    if (!round.reviewers.some(({ kind }) => kind !== "unchanged")) return;
+    const number = i + 1;
+    readRounds.push({
+      round: number,
+      findings: record.findings.filter(f => f.round === number && needsAnswer(f, record.marks[f.id])),
+    });
+  });
+  if (readRounds.length < 2) return null;
+  if (!readRounds.at(-1)!.findings.length) return { kind: "progress", reason: "no stopping findings" };
+  const lastZero = readRounds.findLastIndex(r => r.findings.length === 0);
+  const episode = lastZero >= 0 ? readRounds.slice(lastZero + 1) : readRounds;
+  if (episode.length < 2) return { kind: "progress", reason: "first failing round after a clean round" };
+
+  const latest = episode.at(-1)!;
+  const byId = new Map(record.findings.map(f => [f.id, f]));
+  const linked = latest.findings.filter(f => {
+    if (!f.serious || f.already) return false;
+    const parent = byId.get(f.key);
+    const mark = record.marks[f.key];
+    return !!parent && parent.round < f.round && mark?.mark === "fixed" && mark.round < f.round;
+  });
+  if (linked.length) {
+    const links = [...new Set(linked.map(f => f.key))];
+    return {
+      kind: "churn",
+      source: "links",
+      reason: "reviewer linked unfixed " + links.join(", "),
+      links,
+    };
+  }
+  return {
+    kind: "check-model",
+    rounds: episode.map(r => r.findings.map(({ where, breaks }) => ({ where, breaks }))),
+  };
+}
+
+export type CirclesSourceCounts = { total: number; right: number; wrong: number; ungraded: number };
+export type CirclesCountsSummary = {
+  total: number;
+  graded: number;
+  right: number;
+  wrong: number;
+  ungraded: number;
+  first20Wrong: number;
+  courseChange: boolean;
+  bySource: Record<"links" | "model" | "unknown", CirclesSourceCounts>;
+};
+
+export function summarizeCirclesAlerts(rows: Record<string, unknown>[]): CirclesCountsSummary {
+  const alerts = new Map<string, { source: "links" | "model" | "unknown"; grade?: "right" | "wrong"; gradeOrder?: number }>();
+  let order = 0;
+  const normSource = (v: unknown): "links" | "model" | "unknown" => (v === "links" || v === "model" ? v : "unknown");
+  for (const row of rows) {
+    if (row.action !== "review") continue;
+    const repo = typeof row.repo === "string" ? row.repo : "";
+    const pr = typeof row.pr === "number" ? row.pr : Number.NaN;
+    const round = typeof row.round === "number" ? row.round : Number.NaN;
+    if (!repo || !Number.isInteger(pr) || !Number.isInteger(round)) continue;
+    const key = `${repo}#${pr}@${round}`;
+    if (row.stage === "circles" && row.outcome === "churn") {
+      const existing = alerts.get(key);
+      alerts.set(key, { source: normSource(row.source), grade: existing?.grade, gradeOrder: existing?.gradeOrder });
+    } else if (row.stage === "circles-grade" && (row.outcome === "right" || row.outcome === "wrong")) {
+      const existing = alerts.get(key);
+      const source = existing ? existing.source : normSource(row.source);
+      const gradeOrder = existing?.gradeOrder ?? ++order;
+      alerts.set(key, { source, grade: row.outcome, gradeOrder });
+    }
+  }
+  const empty = (): CirclesSourceCounts => ({ total: 0, right: 0, wrong: 0, ungraded: 0 });
+  const bySource: Record<"links" | "model" | "unknown", CirclesSourceCounts> = { links: empty(), model: empty(), unknown: empty() };
+  let total = 0, graded = 0, right = 0, wrong = 0;
+  const gradedList: { order: number; grade: "right" | "wrong" }[] = [];
+  for (const item of alerts.values()) {
+    total += 1;
+    bySource[item.source].total += 1;
+    if (item.grade === "right") {
+      graded += 1; right += 1; bySource[item.source].right += 1;
+      gradedList.push({ order: item.gradeOrder!, grade: "right" });
+    } else if (item.grade === "wrong") {
+      graded += 1; wrong += 1; bySource[item.source].wrong += 1;
+      gradedList.push({ order: item.gradeOrder!, grade: "wrong" });
+    } else {
+      bySource[item.source].ungraded += 1;
+    }
+  }
+  gradedList.sort((a, b) => a.order - b.order);
+  const first20Wrong = gradedList.slice(0, 20).filter(x => x.grade === "wrong").length;
+  return { total, graded, right, wrong, ungraded: total - graded, first20Wrong, courseChange: first20Wrong > 2, bySource };
+}

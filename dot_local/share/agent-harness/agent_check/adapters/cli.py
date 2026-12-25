@@ -322,7 +322,16 @@ def main(
                 new_id=_new_id,
                 route=route,
             )
-            print(json.dumps({"verdict": result.verdict, "summary": result.summary}))
+            payload = {
+                "verdict": result.verdict,
+                "summary": result.summary,
+                "model": result.model,
+                "score": result.score,
+                "cost_usd": round(result.cost_usd, 8),
+            }
+            if result.error:
+                payload["error"] = result.error
+            print(json.dumps(payload))
             return 0
 
         if args.cmd == "pragmatism":

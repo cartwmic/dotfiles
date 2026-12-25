@@ -254,6 +254,72 @@ async function settle() {
   console.log(open.length ? "Still open for " + last.head.slice(0, 9) + ": " + open.join("; ") : "The review of " + last.head.slice(0, 9) + " is complete.");
   return { repo, pr: record.pr, open: open.length, ...(id ? { finding: id, mark, reason, owner, trigger: !!record.findings.find(item => item.id === id).happens } : {}) };
 }
+function readActionRows() {
+  const file = path.join(state, "actions.jsonl");
+  if (!fs.existsSync(file)) return [];
+  const rows = [];
+  for (const line of fs.readFileSync(file, "utf8").split("\n")) {
+    if (!line.trim()) continue;
+    try { rows.push(JSON.parse(line)); } catch {}
+  }
+  return rows;
+}
+function formatCirclesCounts(summary) {
+  const line = (name, c) => `${name}: ${c.total} alerts (${c.right} right, ${c.wrong} wrong, ${c.ungraded} ungraded)`;
+  const lines = [
+    line("Total", summary),
+    line("Links", summary.bySource.links),
+    line("Model", summary.bySource.model),
+  ];
+  if (summary.bySource.unknown.total) lines.push(line("Unknown", summary.bySource.unknown));
+  lines.push(`First 20 graded wrong: ${summary.first20Wrong} (${summary.courseChange ? "OVER BAR > 2: tell Coordinator" : "within bar <= 2"})`);
+  return lines.join("\n");
+}
+function circlesCounts() {
+  const { summarizeCirclesAlerts } = require(root + "/change/review.ts");
+  const jsonOut = arg === "--json";
+  if ((arg && !jsonOut) || rest.length) throw Error("Use change circles-counts [--json]");
+  const summary = summarizeCirclesAlerts(readActionRows());
+  console.log(jsonOut ? JSON.stringify(summary, null, 2) : formatCirclesCounts(summary));
+  return summary;
+}
+function circlesGrade() {
+  const { summarizeCirclesAlerts } = require(root + "/change/review.ts");
+  const args = [arg, ...rest].filter(v => v !== undefined);
+  let repo = "";
+  const pos = [];
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === "--repo" && args[i + 1]) { repo = args[++i]; }
+    else pos.push(args[i]);
+  }
+  const [prRaw, roundRaw, grade, reason = "", ...extra] = pos;
+  const pr = Number(prRaw), round = Number(roundRaw);
+  if (extra.length || !Number.isInteger(pr) || pr <= 0 || !Number.isInteger(round) || round <= 0 || !["right", "wrong"].includes(grade) || !reason.trim()) {
+    throw Error('Use change circles-grade <pr> <round> right|wrong "<reason>" [--repo owner/repo]');
+  }
+  const targetRepo = repo || here();
+  const rows = readActionRows();
+  const matched = rows.findLast(r => r.action === "review" && r.stage === "circles" && r.outcome === "churn" && r.repo === targetRepo && r.pr === pr && r.round === round);
+  if (!matched) throw Error(`No circles alert found for ${targetRepo}#${pr} round ${round}`);
+  const source = matched.source === "links" || matched.source === "model" ? matched.source : "unknown";
+  const entry = {
+    ts: new Date().toISOString(),
+    duration_ms: Math.max(0, Date.now() - started),
+    change_id,
+    action: "review",
+    stage: "circles-grade",
+    outcome: grade,
+    source,
+    repo: targetRepo,
+    pr,
+    round,
+    reason: reason.trim(),
+  };
+  appendAction(entry);
+  const summary = summarizeCirclesAlerts([...rows, entry]);
+  console.log(`Graded ${targetRepo}#${pr} round ${round} (${source}) as ${grade}.\n` + formatCirclesCounts(summary));
+  return { repo: targetRepo, pr, round, source, grade, courseChange: summary.courseChange };
+}
 const USAGE = `change intent [file]                               write a request (intent.json when no file is named) or check it
 change intent <file> --ask [--send-with-missing]   check a request against the board item's messages and open the owner's card
 change brief <file>                                print what building it needs
@@ -261,6 +327,8 @@ change verify-intent <file>                        check that an approved reques
 change closeout <file>                             account for every line of a request
 change review <pr>                                 start the review of a pull request
 change settle <pr> [<finding-id> fixed|declined|follow-up ["reason"] [--owner]]
+change circles-grade <pr> <round> right|wrong "<reason>" [--repo owner/repo]
+change circles-counts [--json]                     count review-circle alerts, right and wrong, per source
 change replay <id>                                 print what the log holds about one change
 land [--look | <pr> | --override <card-id>]`;
 function main() {
@@ -269,6 +337,8 @@ function main() {
   if (command === "land") return launch();
   if (command === "review") return review();
   if (command === "settle") return settle();
+  if (command === "circles-grade") return circlesGrade();
+  if (command === "circles-counts") return circlesCounts();
   if (command === "replay" && arg && !rest.length) {
     let count = 0;
     for (const line of fs.readFileSync(path.join(state, "actions.jsonl"), "utf8").split("\n")) {
@@ -346,4 +416,4 @@ let intent;
   console.error(reason);
   return { outcome: "refused", reason, ...(intent && { sha256: intent }) };
 }).then(result => appendAction({ ts: new Date().toISOString(), duration_ms: Date.now() - started, change_id,
-  action: "change-" + (["intent","brief","verify-intent","closeout","replay","land","review","settle"].includes(command) ? command : "usage"), stage: "result", ...result }));
+  action: "change-" + (["intent","brief","verify-intent","closeout","replay","land","review","settle","circles-grade","circles-counts"].includes(command) ? command : "usage"), stage: "result", ...result }));

@@ -3,7 +3,7 @@
 # started with a command word (setup, verify, intent-packet, review-packet, review-check, outcome-map) it runs that command.
 # This directory can precede ~/.local/bin in a new login shell.
 case ${1:-} in
-  intent|brief|verify-intent|closeout|replay|land|review|settle)
+  intent|brief|verify-intent|closeout|replay|land|review|settle|circles-grade|circles-counts)
     # During the upgrade the old link still points back here.
     if [ ! -L "$HOME/.local/bin/change" ]; then exec "$HOME/.local/bin/change" "$@"; fi ;;
 esac

@@ -53,8 +53,8 @@ class Stage1bPureTests(unittest.TestCase):
         self.assertEqual(parse_routing_config(raw), config)
         del raw["roles"]["triage"]
         self.assertEqual(parse_routing_config(raw), config)
-        # Files from before the check was retired still ask a third question.
-        raw["roles"]["churn"] = {**churn, "status": "disabled", "questions": {**churn["questions"], "fewer": churn["questions"]["repeat"]}}
+        # Files from before oscillate/fewer were retired still carry them and remain readable.
+        raw["roles"]["churn"] = {**churn, "status": "disabled", "questions": {**churn["questions"], "oscillate": churn["questions"]["repeat"], "fewer": churn["questions"]["repeat"]}}
         self.assertEqual(parse_routing_config(raw).role("churn").status, "disabled")
         for bad in ({**raw["roles"], "unknown": churn}, {k: v for k, v in raw["roles"].items() if k != "intent"}):
             with self.assertRaises(ValueError):

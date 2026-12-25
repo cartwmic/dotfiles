@@ -100,14 +100,13 @@ Run `agent-check utility-sample` weekly on the personal host. It installs no sch
 - Kill switch: `agent-check mode claim-check off`. In `once` mode the refuse-once key defaults to a hash of claim + evidence, so a different claim still refuses.
 
 ## Going in circles (`agent-check churn`)
-`agent-check churn [--model M] [--timeout S]` says whether a review and its rechecks make progress. It prints `{"verdict": "progress"|"churn"|"uncertain", "summary": "<text>"}`.
-- Input on stdin: `{"rounds": [{"findings": ["..."], "diff": "...", "diffStat": "..."}, ...]}`, at least two rounds, oldest first. `diff` is the change since the round before.
-- Code decides first. No findings, or fewer than in any round before, is `progress`. The same findings as any earlier round, or two rounds in a row without a new lowest number of findings is `churn`. These need no key and no model.
-- Otherwise the model answers `repeat` and `oscillate` over the last 6 rounds, each cut to 40 findings and 6,000 characters of diff. A yes to either is `churn`; two noes are `uncertain`.
-- A model failure is `uncertain` with exit `0`. Bad input or a disabled route exits `2`.
-- It only informs. The review workflow (`dot_t3/workflows/review.ts`) tells the lead and logs the verdict, and the watchdog flags it to the Coordinator. Neither stops a review or a merge.
+`agent-check churn [--model M] [--timeout S]` is the small-model fallback called by `dot_t3/workflows/review.ts` only when pure reviewer-link checks find nothing across two or more consecutive failing review rounds. It prints `{"verdict": "progress"|"churn"|"uncertain", "summary": "<text>", "model": "<id>", "score": <float|null>, "cost_usd": <float>}` (with optional `"error"` on failure).
+- Input on stdin: `{"rounds": [[{"where": "...", "breaks": "..."}, ...], ...]}`, at least two non-empty rounds of stopping findings, oldest first. No git diff is passed.
+- The model receives six worked examples from real reviews followed by the full secret-scrubbed findings of every round (no truncation below model input limits) and answers one yes/no question (`repeat`) on whether a concrete earlier defect survived repair or returned.
+- A score `>= route.t_high` (default `0.5`) returns `churn`; below returns `progress`. Any model failure (empty OpenRouter credit / HTTP 402, rate limit, timeout, missing key, or over-limit) returns `uncertain` with exit `0` so links continue alone and nothing stops. Bad input or a disabled route exits `2`.
+- Backward compatibility: `oscillate` and `fewer` are retired question IDs on the `churn` role so existing create-only `system1-routing.json` files stay readable and rollback-safe.
 - Off switch: `"status": "disabled"` on the `churn` role in the routing file.
-- Logs one `action: "churn"` row per call. Findings and diffs are never logged.
+- Logs one `action: "churn"` row per call (`confidence`, `cost_usd`, `outcome`, `error`). Findings are never logged.
 
 ## Timeouts, retry and the deadline (`stop`, `bench`)
 `agent-check stop` and `agent-check bench` share one wrapper (`RetryingClassifier`, `adapters/openrouter.py`, supporting both `classify` and `classify_many` and tracking `last_attempts` alongside `last_retries`). `intent` and `claim-check` do not use it: they keep a 5 s `--timeout` and no retry. A plan `intent` check makes up to four calls, each with that `--timeout`: see "Plan intent check".

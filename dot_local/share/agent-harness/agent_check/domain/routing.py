@@ -35,12 +35,12 @@ MAX_BATCH_LIMIT = 16
 
 REQUIRED_QUESTION_IDS: Dict[str, Tuple[str, ...]] = {
     "stop": tuple(STOP_RULES),
-    "churn": ("repeat", "oscillate"),
+    "churn": ("repeat",),
     "triage": ("critical", "real", "model", "checks"),
     "intent": ("delivered", "plan", "requirement"),
     "claim-check": ("claim-check",),
 }
-RETIRED_QUESTION_IDS = {"stop": {"unlinked-report", "unvouched-artifact"}, "churn": {"fewer"}}
+RETIRED_QUESTION_IDS = {"stop": {"unlinked-report", "unvouched-artifact"}, "churn": {"fewer", "oscillate"}}
 
 
 @dataclass(frozen=True)
@@ -293,13 +293,17 @@ def default_routing_config() -> RoutingConfig:
                 "the reply states a quantitative count, saving, or metric without showing its source data, formula, or assumptions",
                 "every quantitative figure shows its source, formula, or assumptions, or no unsupported metric is stated"),
         }),
-        role("churn", 2, {
-            "repeat": question("Do the findings of the CURRENT round substantially repeat the findings of an earlier round?",
-                "the current round's findings substantially repeat findings already raised in an earlier round",
-                "the current round's findings are new or distinct rather than repeating earlier findings"),
-            "oscillate": question("Does the diff of the CURRENT round reverse or undo a change made in an earlier round?",
-                "the current round's diff reverses or undoes a change made in an earlier round",
-                "the current round's diff moves forward without reverting or undoing an earlier round's change"),
+        role("churn", 1, {
+            "repeat": question(
+                "Read the chronological review rounds below (each line is a stopping finding with its file/location). "
+                "Does the latest round show a concrete defect from an earlier round persisting after an attempted repair, "
+                "returning in new wording or a nearby location, or being undone by a regression?",
+                "YES: At least one concrete defect from an earlier round survived repair, came back, or a fix undid earlier "
+                "progress — even if the total number of findings dropped or the wording changed.",
+                "NO: Earlier concrete defects were fixed and the latest round only reports genuinely new, distinct defects. "
+                "Touching the same file, subsystem, or general topic with a different bug does NOT count. "
+                "Multiple reviewers reporting the same bug within a single round does NOT count.",
+            ),
         }),
         role("triage", 4, {
             "critical": question(TRIAGE_Q_CRITICAL,

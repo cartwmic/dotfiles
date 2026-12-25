@@ -4,7 +4,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { appendAction } from "../../.local/share/agent-harness/change/actionlog.ts";
 import { intentBody } from "../../.local/share/agent-harness/change/intent.ts";
-import { askedRound, assignment, claimedLines, doubts, finished, fitsKey, fitsQuestion, lineKeys, madeUp, markKey, matchesExecution, mustHold, needsAnswer, newRound, withMark } from "../../.local/share/agent-harness/change/review.ts";
+import { askedRound, assignment, circles as judgeCircles, claimedLines, doubts, finished, fitsKey, fitsQuestion, lineKeys, madeUp, markKey, matchesExecution, mustHold, needsAnswer, newRound, withMark } from "../../.local/share/agent-harness/change/review.ts";
 import type { Finding, Reviewed } from "../../.local/share/agent-harness/change/review.ts";
 import { chunks, hunks, unitText } from "../../.local/share/agent-harness/change/units.ts";
 import { harnessOfInstance, loadSeatModels, modelOf } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
@@ -340,30 +340,46 @@ workflow("review", {
     return why;
   })), cases], { concurrency: "unbounded" });
 
-  // Is this PR going in circles? agent-check says so to the lead here and to the watchdog in the log. It never stops a review or a merge.
   let circles = "";
   if (jobs.length && round > 1) {
     const judged = yield* attempt("circles", "circles", async () => {
-      const { rounds, findings } = readRecord(p.repo, p.pr)!;
-      if (reviewers.some(seat => !finished(rounds[round - 1], seat))) return "";
-      // A round that nobody read, such as a clean merge of main, says nothing about progress. A changed request starts over.
-      const read = rounds.map((item, i) => ({ ...item, number: i + 1 }))
-        .filter(item => item.intent === at.intent && item.reviewers.some(({ kind }) => kind !== "unchanged"));
-      if (read.length < 2) return "";
-      const input = await Promise.all(read.map(async ({ number, head, fork }, i) => {
-        const diffs = async () => {
-          const { from } = await io.diffSince({ fork, head }, read[i - 1]?.head);
-          return { diff: await io.git("diff", "--no-ext-diff", "--no-textconv", from, head), diffStat: await io.git("diff", "--stat", from, head) };
-        };
-        // An old version can be gone after a rebase. Its findings still count.
-        return { findings: findings.filter(finding => finding.round === number).map(({ where, breaks }) => where + " " + breaks),
-          ...await diffs().catch(() => ({ diff: "(not available)", diffStat: "(not available)" })) };
-      }));
-      const result = await runCommand(agentCheckBin(undefined), ["churn"], { timeout: 60_000, cwd: p.projectPath, input: JSON.stringify({ rounds: input }) });
-      if (result.code !== 0) throw Error("agent-check churn failed");
-      const { verdict, summary } = JSON.parse(result.stdout);
-      log("circles", verdict, start, { round, reason: summary });
-      return verdict === "churn" ? summary : "";
+      const record = readRecord(p.repo, p.pr)!;
+      if (reviewers.some(seat => !finished(record.rounds[round - 1], seat))) return "";
+      const verdict = judgeCircles(record);
+      if (!verdict) return "";
+      if (verdict.kind === "progress") {
+        log("circles", "progress", start, { round, source: "none", reason: verdict.reason });
+        return "";
+      }
+      if (verdict.kind === "churn") {
+        log("circles", "churn", start, { round, source: verdict.source, links: verdict.links, reason: verdict.reason });
+        return verdict.reason;
+      }
+      const result = await runCommand(agentCheckBin(undefined), ["churn"], { timeout: 60_000, cwd: p.projectPath, input: JSON.stringify({ rounds: verdict.rounds }) });
+      if (result.code !== 0) {
+        const detail = (result.stderr || result.stdout || "exit " + result.code).trim().slice(0, 240);
+        log("circles", "uncertain", start, { round, source: "model", reason: "the check could not run", error: detail });
+        return "";
+      }
+      let parsed: { verdict?: string; summary?: string; model?: string; score?: number | null; cost_usd?: number; error?: string };
+      try {
+        parsed = JSON.parse(result.stdout);
+      } catch {
+        log("circles", "uncertain", start, { round, source: "model", reason: "the check returned invalid JSON", error: "invalid JSON" });
+        return "";
+      }
+      const outcome = parsed.verdict === "churn" || parsed.verdict === "progress" ? parsed.verdict : "uncertain";
+      const summary = typeof parsed.summary === "string" && parsed.summary.trim() ? parsed.summary.trim() : "no summary";
+      log("circles", outcome, start, {
+        round,
+        source: "model",
+        reason: summary,
+        ...(typeof parsed.model === "string" && parsed.model ? { model: parsed.model } : {}),
+        ...(typeof parsed.score === "number" ? { score: parsed.score } : {}),
+        ...(typeof parsed.cost_usd === "number" ? { cost_usd: parsed.cost_usd } : {}),
+        ...(typeof parsed.error === "string" && parsed.error ? { error: parsed.error } : {}),
+      });
+      return outcome === "churn" ? summary : "";
     });
     circles = judged.value ?? "";
   }
