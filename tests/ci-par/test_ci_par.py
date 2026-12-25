@@ -891,6 +891,30 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
         self.assertEqual(rc_empty, 1, out_empty)
         self.assertIn(f"FAIL {self.mod.TEXT_GATE_DIR}", out_empty)
 
+    def test_text_gate_import_error_fails_every_owning_leg_and_subtest_failure_reports_once(self):
+        self._write_suite(self.mod.TEXT_GATE_DIR, "test_t3_text_gate.py", "raise RuntimeError('text-gate-import-boom')\n")
+        for leg in (5, 9, 10):
+            rc, out = self.leg(leg)
+            self.assertEqual(rc, 1, f"leg {leg} must fail on loader error:\n{out}")
+            self.assertIn(f"FAIL {self.mod.TEXT_GATE_DIR}", out)
+            self.assertIn("text-gate-import-boom", out)
+        rc_unsharded, out_unsharded = self._run_ci_par([self.mod.TEXT_GATE_DIR], {})
+        self.assertEqual(rc_unsharded, 1, out_unsharded)
+        self.assertIn("text-gate-import-boom", out_unsharded)
+        self._write_suite(
+            self.mod.TEXT_GATE_DIR,
+            "test_t3_text_gate.py",
+            "import unittest\nclass T(unittest.TestCase):\n"
+            "    def test_a_sub(self):\n"
+            "        with self.subTest(case='bad'):\n"
+            "            self.fail('marker-subtest-fail')\n",
+        )
+        rc_sub, out_sub = self._run_ci_par([self.mod.TEXT_GATE_DIR], {})
+        self.assertEqual(rc_sub, 1, out_sub)
+        self.assertIn("marker-subtest-fail", out_sub)
+        self.assertNotIn("incomplete events", out_sub)
+        self.assertEqual(out_sub.count(f"FAIL {self.mod.TEXT_GATE_DIR}:part-1-of-{self.mod.TEXT_GATE_PARTS}"), 1, out_sub)
+
     def test_unsharded_land_workflow_splits_into_sixteen_parts_without_dropping_any_id(self):
         methods = "".join(
             f"    def test_{i:02d}(self):\n"
@@ -917,6 +941,17 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
         for k in range(1, self.mod.LAND_GROUPS + 1):
             self.assertIn(f"  {self.mod.SHARD_DIR}:{self.mod.LAND_FILE}#Land/{k}:", out)
         self.assertIn(f"  {self.mod.SHARD_DIR}:{self.mod.LAND_FILE}#ReviewRecord:", out)
+
+    def test_empty_land_or_class_split_file_fails_closed_in_unsharded_workflow_run(self):
+        for fname in (self.mod.LAND_FILE, "test_vouch_workflow.py"):
+            with self.subTest(file=fname):
+                self._write_suite(self.mod.SHARD_DIR, fname, "def helper_only():\n    return 1\n")
+                for argv in ([self.mod.SHARD_DIR], ["--change-path", self.mod.SHARD_DIR]):
+                    rc, out = self._run_ci_par(argv, {"CI_PAR_JOBS": "2"})
+                    self.assertEqual(rc, 1, out)
+                    self.assertIn(f"FAIL {self.mod.SHARD_DIR}:{fname}", out)
+                if fname == self.mod.LAND_FILE:
+                    (self.root / self.mod.SHARD_DIR / fname).unlink()
 
     def test_workflow_shard_overlaps_dedicated_pool_in_real_leg_4(self):
         import socket

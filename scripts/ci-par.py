@@ -24,10 +24,12 @@ usage: ci-par.py [--per-test DIR]... [--split N DIR]... [--shards N DIR [--hold 
 SUITE[:PATTERN]  `python3 -m unittest discover -s SUITE [-p PATTERN] -v`, one per CPU at a time, run from the current directory (the repo
                  root in CI). Each suite gets its own process, forked from one that has started Python and imported unittest
                  (scripts/ci-par-suites.py), so the interpreter start is paid once, not once per suite.
-A SUITE with a MEASURED_SECONDS entry (tests/t3-workflows) runs as one job per test*.py file, `SUITE:FILE` (a CLASS_SPLIT file: one job per group of its classes, `SUITE:FILE#A+B`), heaviest first, in that same
-suite pool: its files share the pool's CPUs, and no second pool starts. Its counts are summed under the directory, and it prints its elapsed
-time from its first file to its last. A file its listing finds and no job runs, a spec named twice, or a file that runs a different number of
-tests from its listing fails the run. A class or module setup skip leaves its tests unrun and fails that check.
+A SUITE with a MEASURED_SECONDS entry (tests/t3-workflows) runs as one job per test*.py file, `SUITE:FILE` (a CLASS_SPLIT file: one job per group of its classes, `SUITE:FILE#A+B`; LAND_FILE: LAND_GROUPS round-robin parts for Land and one job per other class), heaviest first, in that same
+suite pool: its files share the pool's CPUs, and no second pool starts. A SUITE in POOLED_SHARDS (tests/t3-text-gate) splits round-robin into
+TEXT_GATE_PARTS (12) `--ids` jobs at the front of the suite pool (4 parts each on Linux legs 5, 9 and 10, or all 12 parts unsharded). Its counts
+are summed under the directory, and it prints its elapsed time from its first part or file to its last. A file its listing finds and no job runs,
+a spec named twice, or a file that runs a different number of tests from its listing fails the run. A class or module setup skip leaves its tests
+unrun and fails that check.
 
 Both pools run at once. Prints the wall time and, for each failure, its name and its full output.
 Exits 1 if anything fails, including a per-test directory whose tests cannot be listed or are empty.
@@ -79,13 +81,19 @@ SUITE_PROCESSES = available_cpus()
 LIST_TESTS = """
 import sys, unittest
 pattern = sys.argv[1] if len(sys.argv) > 1 else "test*.py"
+loader = unittest.TestLoader()
+suite = loader.discover('.', pattern=pattern)
+if loader.errors:
+    for err in loader.errors:
+        sys.stderr.write(err + "\\n")
+    sys.exit(1)
 def ids(suite):
     for t in suite:
         if isinstance(t, unittest.TestSuite):
             yield from ids(t)
         else:
             yield t.id()
-for tid in ids(unittest.TestLoader().discover('.', pattern=pattern)):
+for tid in ids(suite):
     print(tid)
 """
 
@@ -154,11 +162,29 @@ def pack_class_groups(weights, cap):
     return [sorted(members) for _, members in groups]
 
 
+def group_by_class(ids):
+    """Group test ids by module.Class while keeping listing order."""
+    owners = {}
+    for t in ids:
+        owners.setdefault(t.rsplit(".", 1)[0], []).append(t)
+    return owners
+
+
+def round_robin_class_parts(f, cls, members, groups):
+    """Yield (suffix, [ids]) for non-empty round-robin parts of one class."""
+    short = cls.split(".", 1)[1]
+    for k in range(groups):
+        part = members[k::groups]
+        if part:
+            yield f"{f}#{short}/{k + 1}", part
+
+
 def change_path_jobs(d, files):
-    """The change path's jobs, heaviest first: one per file, or for a CLASS_SPLIT file one per group of its classes, SUITE:FILE#A+B. The classes are
-    packed by pack_class_groups under the heaviest class weight, and each group keeps its classes in listing order, so the group's one process pays
-    the cold setup once. A file job weighs MEASURED_SECONDS, a group the sum of its MEASURED_CLASS_SECONDS (unlisted: the mean of its table).
-    Returns {SUITE:FILE or SUITE:FILE#A+B: [ids]}; every listed id is in exactly one job."""
+    """The change path's jobs, heaviest first: one per file, for LAND_FILE LAND_GROUPS round-robin parts of Land plus one job per other class,
+    and for a CLASS_SPLIT file one per group of its classes, SUITE:FILE#A+B. An empty file keeps its file job so the runner rejects zero tests.
+    CLASS_SPLIT classes are packed by pack_class_groups under the heaviest class weight, keeping listing order so the group's one process pays
+    the cold setup once. A file job weighs MEASURED_SECONDS, a Land part weighs SHARD_JOB_SECONDS, and a class group weighs the sum of its
+    MEASURED_CLASS_SECONDS (unlisted: the mean of its table). Returns {job name: [ids]}; every listed id is in exactly one job."""
     seconds = MEASURED_SECONDS[d]
     mean = sum(seconds.values()) / len(seconds)
     class_mean = sum(MEASURED_CLASS_SECONDS.values()) / len(MEASURED_CLASS_SECONDS)
@@ -167,27 +193,19 @@ def change_path_jobs(d, files):
     for spec in module_specs(d):
         f = spec.split(":", 1)[1]
         ids = files.get(f, [])
-        if f == LAND_FILE:
-            owners = {}
-            for t in ids:
-                owners.setdefault(t.rsplit(".", 1)[0], []).append(t)
-            for cls, members in owners.items():
-                short = cls.split(".", 1)[1]
-                if cls == LAND_CLASS:
-                    for k in range(LAND_GROUPS):
-                        part = members[k::LAND_GROUPS]
-                        if part:
-                            suffix = f"{f}#{short}/{k + 1}"
-                            weighed.append((SHARD_JOB_SECONDS.get(suffix, mean), f"{d}:{suffix}", part))
-                else:
-                    weighed.append((class_mean, f"{spec}#{short}", members))
-            continue
-        if f not in CLASS_SPLIT:
+        if not ids or (f != LAND_FILE and f not in CLASS_SPLIT):
             weighed.append((seconds.get(f, mean), spec, ids))
             continue
-        owners = {}   # class -> its ids; the classes are in listing order, as discover lists them
-        for t in ids:
-            owners.setdefault(t.rsplit(".", 1)[0], []).append(t)
+        owners = group_by_class(ids)   # class -> its ids; the classes are in listing order, as discover lists them
+        if f == LAND_FILE:
+            for cls, members in owners.items():
+                if cls == LAND_CLASS:
+                    for suffix, part in round_robin_class_parts(f, cls, members, LAND_GROUPS):
+                        weighed.append((SHARD_JOB_SECONDS.get(suffix, mean), f"{d}:{suffix}", part))
+                else:
+                    short = cls.split(".", 1)[1]
+                    weighed.append((class_mean, f"{spec}#{short}", members))
+            continue
         names = list(owners)
         cls_weight = [MEASURED_CLASS_SECONDS.get(c, class_mean) for c in names]
         for members in pack_class_groups([(w, n) for n, w in enumerate(cls_weight)], cap):
@@ -447,9 +465,9 @@ class ShardFail(Exception):
 
 
 def shard_jobs(files):
-    """{job name: (weight, [ids])} for every id of tests/t3-workflows, each id in exactly one job. The crash case is a job alone. The non-crash methods of
-    Land and the two T3WorkflowsTests classes split round-robin into SHARD_GROUPS jobs each (listing order); every other class is one job,
-    and every other file is one job.
+    """{job name: (weight, [ids])} for every id of tests/t3-workflows, each id in exactly one job. The crash case is a job alone. Land splits
+    round-robin into LAND_GROUPS (16) jobs and the non-crash methods of the two T3WorkflowsTests classes split round-robin into SHARD_GROUPS (4)
+    jobs each (listing order); every other class is one job, and every other file is one job.
     Each job weighs SHARD_JOB_SECONDS, falling back to the table mean."""
     shard_mean = sum(SHARD_JOB_SECONDS.values()) / len(SHARD_JOB_SECONDS)
 
@@ -459,23 +477,18 @@ def shard_jobs(files):
     jobs = {SHARD_CRASH_JOB: (weight("test_t3_workflows_gate_and_watchdog.py#crash"), [CRASH_ID])}
     for f in sorted(files):
         ids = [t for t in files[f] if t != CRASH_ID]
-        classes = {}
-        for t in ids:
-            classes.setdefault(t.rsplit(".", 1)[0], []).append(t)
-        split_file = f in ("test_t3_workflows_gate_and_watchdog.py", "test_land_workflow.py")
+        classes = group_by_class(ids)
+        split_file = f in ("test_t3_workflows_gate_and_watchdog.py", LAND_FILE)
         if not split_file and f not in ("test_t3_workflows.py", "test_vouch_workflow.py"):
             jobs[f"{SHARD_DIR}:{f}"] = (weight(f), ids)
             continue
         for cls, members in classes.items():
-            short = cls.split(".", 1)[1]
             if split_file or cls == "test_t3_workflows.T3WorkflowsTests":
                 groups = LAND_GROUPS if cls == LAND_CLASS else SHARD_GROUPS
-                for k in range(groups):
-                    part = members[k::groups]
-                    if part:
-                        suffix = f"{f}#{short}/{k + 1}"
-                        jobs[f"{SHARD_DIR}:{suffix}"] = (weight(suffix), part)
+                for suffix, part in round_robin_class_parts(f, cls, members, groups):
+                    jobs[f"{SHARD_DIR}:{suffix}"] = (weight(suffix), part)
             else:
+                short = cls.split(".", 1)[1]
                 suffix = f"{f}#{short}"
                 jobs[f"{SHARD_DIR}:{suffix}"] = (weight(suffix), members)
     return jobs
@@ -770,7 +783,7 @@ def _run_pool(args, change):
         if spec in MEASURED_SECONDS:
             if change:
                 measured[spec] = list(change_idfiles)
-            else:   # full mode: one listing, made before the jobs are cut (a whole-class job needs its ids); CLASS_SPLIT files run one job per class group, the others stay one job per file
+            else:   # full mode: one listing, made before the jobs are cut (split jobs need their ids); CLASS_SPLIT and LAND_FILE run as # jobs, the others stay one job per file
                 try:
                     full_expect[spec] = module_ids(spec)
                 except RuntimeError as e:
@@ -947,14 +960,14 @@ def _run_pool(args, change):
     for spec in group_of:
         if seen.get(spec, 0) != 1:   # a spec named twice on the command line runs twice; a job that gave no record ran zero times
             failures.append((spec, 0.0, f"ran {seen.get(spec, 0)} times, expected once"))
-    for name, _, output, secs, group in results:
+    for name, rc, output, secs, group in results:
         if name in group_of and (group in expect or group in split_groups):
             f = name.split(":", 1)[1]
             ids = change_spec_ids[name] if name in change_spec_ids else expect[group].get(f, [])   # a whole-class or round-robin job has its own ids
             want, ran = len(ids), counts(output)[0]
             if ran != want:
                 failures.append((name, secs, f"incomplete: ran {ran} tests, expected {want} in {f}"))
-            elif group in split_groups and sorted(tid for tid, _ in events_by_spec.get(name, ())) != sorted(ids):
+            elif rc == 0 and group in split_groups and sorted(tid for tid, _ in events_by_spec.get(name, ())) != sorted(ids):
                 failures.append((name, secs, f"incomplete events: expected {want} ids in {f}"))
 
     want = [t for ids in change_expect.get(change_d, {}).values() for t in ids] if change else []
