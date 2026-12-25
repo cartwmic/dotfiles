@@ -69,6 +69,8 @@ class ModifyScript(unittest.TestCase):
                 self.assertEqual(profile == "axon-work-computer", "npm:@narumitw/pi-stamp" in s["packages"])
                 self.assertFalse(any("pi-auto-session-name" in (p["source"] if isinstance(p, dict) else p) for p in s["packages"]))
                 self.assertEqual(profile == "personal", any(isinstance(p, dict) and p["source"] == PINNED for p in s["packages"]))
+                if profile == "personal":
+                    self.assertEqual(s["packages"], [{"source": PINNED, "extensions": []}])
                 if profile == "axon-work-computer":
                     self.assertEqual(s["subagents"], {"defaultModel": "work-glm/test-model", "disableThinking": True})
                     self.assertIn("work-glm/test-model", s["enabledModels"])
