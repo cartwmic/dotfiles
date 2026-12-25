@@ -52,7 +52,9 @@ on this host: running, waiting or paused, read with `t3 workflow list --status S
 before the checkout moves, so a refusal moves and applies nothing. A dry run checks the same, from the files that differ between the checkout and the tested
 commit. It stops with outcome open-runs (exit 1): it names each run (run id, workflow, status, title) and prints the command to go ahead anyway, with
 --allow-open-run RUN_ID for every stopped run. The override is per run and repeatable; there is no blanket flag. An id that is not an open run in scope is
-ignored, with a note. If t3 is missing, exits non-zero, prints what is not a list of runs, or says more runs follow than it listed, the run stops with outcome t3-error (exit 1) and does not go ahead.
+ignored, with a note. If t3 is missing from PATH, the run goes ahead only when it is certain this machine never had T3 (no t3 command or T3 app in the usual places, no T3 process
+running, no T3 data in the home folder, and no T3 environment variables); otherwise, or when t3 exits non-zero, prints what is not a list of runs, says more
+runs follow, or anything cannot be read, the run stops with outcome t3-error (exit 1) and does not go ahead.
 
 Exit 0: applied, or nothing to do. Exit 1: refused or failed (the line before it says why; the outcome below names it). Exit 2: wrong usage.
 It refuses on any profile but personal: no agent applies on the work Mac, and the owner takes the merged commit there with his own `chezmoi update`.
@@ -81,6 +83,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -100,6 +103,12 @@ CALLER_VARIABLES = (("t3", "T3CODE_THREAD_ID"), ("codex", "CODEX_THREAD_ID"), ("
 OPEN_RUN_WORKFLOWS = ("change", "merge-gate", "vouch")   # the runs a change to a workflow file must not break: their saved steps may not load under new workflow code
 OPEN_RUN_STATUSES = ("running", "waiting", "paused")
 WORKFLOW_SOURCE = "dot_t3/workflows/"   # where the workflow files sit in the source checkout
+T3_ENV_VARS = ("T3CODE_CLI_PATH", "T3CODE_HOME", "T3CODE_THREAD_ID", "T3_BOOT_SERVICE_UNIT", "T3_SERVICE_LAUNCHER_CONTEXT", "T3_ACP_MCP_NODE", "T3_ACP_MCP_ENDPOINT")
+T3_HOME_BINS = (".local/bin/t3", ".t3/bin/t3", ".t3/runtime/current/t3", "bin/t3")
+T3_SYSTEM_BINS = ("/usr/local/bin/t3", "/opt/homebrew/bin/t3", "/usr/bin/t3", "/bin/t3")
+T3_APP_NAME = re.compile(r"^t3(?:$|[-_. ]|code)", re.IGNORECASE)
+T3_DATA_NAME = re.compile(r"^(?:t3|t3[-_ ]?code(?:[-_. ].*)?|.*\.t3code(?:\..*)?)$", re.IGNORECASE)
+T3_PROC_ARGS = re.compile(r"(?:/\.t3/(?:runtime|bin)/|(?:^|/)t3(?:[-_ ]?code)?\.app(?:/|$)|(?:^|[\s/=])(?:t3code|t3-code)(?:$|[\s/.-])|(?:^|/)t3[-_ ]code\b)", re.IGNORECASE)
 
 
 class Stop(Exception):
@@ -349,14 +358,151 @@ def format_open_runs_stop(blocked, argv):
     return "\n".join(lines)
 
 
-def read_open_runs():
-    """The runs in scope that are running, waiting or paused: `t3 workflow list --status STATUS --json` for each status (read only, no model). Stops with
-    t3-error when t3 cannot be run, exits non-zero, or prints what is not a list of runs."""
+def _check_t3_commands(home):
+    """Why a t3 command or T3 app may be installed here, or None when none is in any usual place."""
+    found = shutil.which("t3")
+    if found:
+        return "t3 is on PATH (%s)" % found
+    for path in (*[os.path.join(home, rel) for rel in T3_HOME_BINS], *T3_SYSTEM_BINS):
+        try:
+            os.lstat(path)
+            return "t3 command exists at %s" % path
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as error:
+            return "cannot inspect %s (%s)" % (path, error)
+    if sys.platform == "darwin":
+        for app_dir in ("/Applications", os.path.join(home, "Applications")):
+            try:
+                entries = sorted(os.listdir(app_dir))
+            except FileNotFoundError:
+                continue
+            except OSError as error:
+                return "cannot list %s (%s)" % (app_dir, error)
+            for name in entries:
+                if name.lower().endswith(".app") and T3_APP_NAME.match(name):
+                    return "T3 app exists at %s" % os.path.join(app_dir, name)
+    return None
+
+
+def _check_t3_home_data(home):
+    """Why T3 data may exist in the home folder, or None when absent. Empty ~/.t3/userdata and managed ~/.t3/workflows/*.ts files are allowed."""
+    t3_dir = os.path.join(home, ".t3")
+    try:
+        st = os.lstat(t3_dir)
+    except FileNotFoundError:
+        st = None
+    except OSError as error:
+        return "cannot inspect %s (%s)" % (t3_dir, error)
+    if st is not None:
+        if not stat.S_ISDIR(st.st_mode):
+            return "%s is not a directory" % t3_dir
+        try:
+            entries = sorted(os.listdir(t3_dir))
+        except OSError as error:
+            return "cannot list %s (%s)" % (t3_dir, error)
+        for name in entries:
+            child = os.path.join(t3_dir, name)
+            if name == "userdata":
+                try:
+                    cst = os.lstat(child)
+                    if not stat.S_ISDIR(cst.st_mode):
+                        return "%s is not a directory" % child
+                    items = sorted(os.listdir(child))
+                except OSError as error:
+                    return "cannot inspect %s (%s)" % (child, error)
+                if items:
+                    return "T3 data exists under %s (%s)" % (child, items[0])
+            elif name == "workflows":
+                try:
+                    cst = os.lstat(child)
+                    if not stat.S_ISDIR(cst.st_mode):
+                        return "%s is not a directory" % child
+                    items = sorted(os.listdir(child))
+                    for wf in items:
+                        wf_path = os.path.join(child, wf)
+                        wst = os.lstat(wf_path)
+                        if not (wf.endswith(".ts") and stat.S_ISREG(wst.st_mode)):
+                            return "unexpected entry in %s (%s)" % (child, wf)
+                except OSError as error:
+                    return "cannot inspect %s (%s)" % (child, error)
+            else:
+                return "T3 data exists at %s" % child
+    app_data_dirs = [os.path.join(home, ".config"), os.path.join(home, ".local", "share"), os.path.join(home, ".local", "state")]
+    for env_name in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"):
+        val = os.environ.get(env_name, "").strip()
+        if val:
+            app_data_dirs.append(os.path.expanduser(val))
+    if sys.platform == "darwin":
+        app_data_dirs += [os.path.join(home, "Library", "Application Support"), os.path.join(home, "Library", "Caches")]
+    for folder in dict.fromkeys(os.path.normpath(d) for d in app_data_dirs):
+        try:
+            entries = sorted(os.listdir(folder))
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            return "cannot list %s (%s)" % (folder, error)
+        for name in entries:
+            if T3_DATA_NAME.match(name):
+                return "T3 data exists at %s" % os.path.join(folder, name)
+    return None
+
+
+def _check_t3_processes():
+    """Why a T3 process may be running (or processes cannot be read), or None when ps succeeded and no T3 process is listed."""
+    try:
+        result = subprocess.run(["ps", "-axww", "-o", "pid=,args="], stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=10)
+    except (OSError, subprocess.SubprocessError) as error:
+        return "cannot read running processes (%s)" % error
+    if result.returncode != 0:
+        return "cannot read running processes (ps exited %d: %s)" % (result.returncode, (result.stderr or result.stdout).strip()[:200])
+    seen = 0
+    me = os.getpid()
+    for raw in result.stdout.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2 or not parts[0].isdigit():
+            return "cannot read running processes (unexpected ps line: %s)" % line[:120]
+        seen += 1
+        pid = int(parts[0])
+        if pid == me:
+            continue
+        args = parts[1]
+        base = os.path.basename(args.split()[0]).lower()
+        if base in ("t3", "t3code", "t3-code") or T3_PROC_ARGS.search(args):
+            return "T3 process is running (pid %d)" % pid
+    if seen == 0:
+        return "cannot read running processes (ps printed no processes)"
+    return None
+
+
+def t3_present_or_unclear(home):
+    """None only when it is certain this machine never had T3 (no T3 env, no t3 command/app, no T3 home data, no T3 process); otherwise the reason to refuse."""
+    for name in T3_ENV_VARS:
+        if os.environ.get(name, "").strip():
+            return "environment variable %s is set" % name
+    return _check_t3_commands(home) or _check_t3_home_data(home) or _check_t3_processes()
+
+
+def read_open_runs(home=None):
+    """The runs in scope that are running, waiting or paused: `t3 workflow list --status STATUS --json` for each status (read only, no model). When t3 is missing
+    from PATH and it is certain this machine never had T3, returns []. Otherwise stops with t3-error when t3 cannot be run, exits non-zero, or prints what is not a list of runs."""
+    home = home or os.path.expanduser("~")
     runs = []
-    for status in OPEN_RUN_STATUSES:
+    for index, status in enumerate(OPEN_RUN_STATUSES):
         try:
             result = subprocess.run(["t3", "workflow", "list", "--status", status, "--limit", "500", "--json"], stdin=subprocess.DEVNULL, capture_output=True, text=True,
                                     errors="replace")
+        except FileNotFoundError as error:
+            if index == 0:
+                why = t3_present_or_unclear(home)
+                if why is None:
+                    print("dotfiles-apply: T3 is not installed on this machine, so there are no open runs to protect")
+                    return []
+                raise Stop("t3-error", "cannot run t3 to read the open runs (%s; %s), so nothing was moved or applied." % (error, why))
+            raise Stop("t3-error", "cannot run t3 to read the open runs (%s), so nothing was moved or applied." % error)
         except OSError as error:
             raise Stop("t3-error", "cannot run t3 to read the open runs (%s), so nothing was moved or applied." % error)
         if result.returncode != 0:
@@ -371,9 +517,9 @@ def read_open_runs():
     return runs
 
 
-def check_open_runs(allow_ids, argv, record):
+def check_open_runs(allow_ids, argv, record, home=None):
     """Stops with open-runs when a change, merge-gate or vouch run is open and no --allow-open-run names it. Records the stopped and the overridden run ids."""
-    blocked, allowed, ignored = evaluate_open_runs(read_open_runs(), allow_ids)
+    blocked, allowed, ignored = evaluate_open_runs(read_open_runs(home), allow_ids)
     for run_id in ignored:
         print("dotfiles-apply: --allow-open-run %s: no open change, merge-gate or vouch run has that id, so it is ignored" % run_id)
     record.update(open_runs=[run["runId"] for run in blocked], allowed_runs=allowed)
@@ -506,7 +652,7 @@ def apply(args, record, home, source, argv):
     if here != commit:   # the checkout has not moved yet: the workflow files this run would change are the ones that differ from the tested commit
         changed = git(source, "diff", "--name-only", "--no-renames", here, commit).stdout
         if targets_workflow_files(workflow_paths_from_diff(changed, home), record["whole"], named, leave):
-            check_open_runs(args.allow_open_run, argv, record)
+            check_open_runs(args.allow_open_run, argv, record, home)
             checked = True
     if args.dry_run:
         if here != commit:
@@ -520,7 +666,7 @@ def apply(args, record, home, source, argv):
 
     def guard(dests):   # a workflow file already pending (the checkout was at the tested commit, or it was left pending earlier) is checked too
         if not checked and workflow_paths_from_pending(dests, home):
-            check_open_runs(args.allow_open_run, argv, record)
+            check_open_runs(args.allow_open_run, argv, record, home)
 
     applied = apply_whole(entries, leave, guard, may_write, [normalize(path, home) for path in args.take_source]) if record["whole"] else apply_paths(named, entries, home, leave, guard, may_write)
     record["paths"] = [path.replace(home, "~", 1) if path.startswith(home + os.sep) else path for path in applied]
