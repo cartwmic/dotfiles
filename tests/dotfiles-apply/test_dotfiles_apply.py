@@ -1421,10 +1421,10 @@ sys.exit(2)
         self.set_green(good)
         self.assertEqual(self.apply("--wake-when-installed", change, T3CODE_THREAD_ID="lead-b").returncode, 0)
         self.assertEqual(self.apply("--contains", good, ".b", "--leave-pending", ".c").returncode, 0)
-        self.assertEqual(self.t3_sends(), [])
+        self.assertEqual([s["thread"] for s in self.t3_sends()], ["lead-root"])
         # Because .chezmoidata.yaml is broken at `change`, no target can be proven unchanged until all pending targets (including 20_always.sh) are applied.
         self.assertEqual(self.apply("--contains", good, "--whole-commit").returncode, 0)
-        self.assertEqual([s["thread"] for s in self.t3_sends()], ["lead-b"])
+        self.assertEqual([s["thread"] for s in self.t3_sends()], ["lead-root", "lead-b"])
 
     def test_unreachable_t3_retains_due_waiters_and_deliver_wakes_coalesces_and_drops_permanent_refusal(self):
         self.install_t3_send(mode="unreachable")
