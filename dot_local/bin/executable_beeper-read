@@ -9,8 +9,8 @@ import secrets
 import stat
 import subprocess
 import sys
+import tempfile
 import time
-import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
@@ -20,7 +20,6 @@ from pathlib import Path
 DEFAULT_BASE_URL = "http://127.0.0.1:23373"
 ALLOWED_TOP_COMMANDS = {
     "accounts",
-    "api",
     "auth",
     "chats",
     "contacts",
@@ -33,12 +32,12 @@ ALLOWED_TOP_COMMANDS = {
 }
 ALLOWED_SUBCOMMANDS = {
     "accounts": {"list", "show"},
-    "api": {"get"},
     "auth": {"status"},
     "chats": {"list", "search", "show"},
     "contacts": {"list", "search", "show"},
     "messages": {"list", "search", "show"},
 }
+BLOCKED_FLAGS = {"--base-url", "-t", "--target", "--debug"}
 
 
 def log_record(state_dir: Path, payload: dict[str, object]) -> None:
@@ -53,6 +52,15 @@ def log_record(state_dir: Path, payload: dict[str, object]) -> None:
         pass
 
 
+def validate_loopback_base_url(url: str) -> str:
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme != "http" or parsed.hostname not in ("127.0.0.1", "localhost"):
+        raise ValueError("BEEPER_DESKTOP_BASE_URL must be a local http://127.0.0.1 or http://localhost URL")
+    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise ValueError("BEEPER_DESKTOP_BASE_URL must not include credentials, query, or fragment")
+    return url.rstrip("/")
+
+
 def positional_command(argv: list[str]) -> tuple[str, str]:
     positionals: list[str] = []
     skip_next = False
@@ -62,7 +70,7 @@ def positional_command(argv: list[str]) -> tuple[str, str]:
             continue
         if arg == "--":
             break
-        if arg in ("--base-url", "-t", "--target", "--timeout"):
+        if arg in ("--timeout", "--limit", "--chat", "--account", "--pick"):
             skip_next = True
             continue
         if arg.startswith("-"):
@@ -79,19 +87,24 @@ def check_allowed_command(argv: list[str]) -> tuple[bool, str, str]:
     for arg in argv:
         if arg == "--":
             break
-        if arg == "--base-url" or arg.startswith("--base-url="):
-            return False, "base-url", "read-only wrapper pins the local Beeper Desktop endpoint"
+        flag = arg.split("=", 1)[0]
+        if flag in BLOCKED_FLAGS:
+            return False, "disallowed", f"read-only wrapper refuses flag '{flag}'"
     if not argv or any(a in ("-h", "--help", "-v", "--version") for a in argv[:2]):
-        return True, argv[0] if argv else "help", ""
+        top, sub = positional_command(argv)
+        safe_top = top if top in ALLOWED_TOP_COMMANDS else "help"
+        safe_sub = sub if sub in ALLOWED_SUBCOMMANDS.get(safe_top, set()) else ""
+        return True, f"{safe_top} {safe_sub}".strip(), ""
     top, sub = positional_command(argv)
     if top not in ALLOWED_TOP_COMMANDS:
-        return False, top or "unknown", f"read-only wrapper refuses command '{top}'"
+        return False, "disallowed", "read-only wrapper refuses that command"
     allowed_subs = ALLOWED_SUBCOMMANDS.get(top)
     if allowed_subs is not None and sub and sub not in allowed_subs:
-        return False, f"{top} {sub}", f"read-only wrapper refuses '{top} {sub}'"
+        return False, "disallowed", f"read-only wrapper refuses that subcommand under '{top}'"
     if allowed_subs is not None and not sub and top not in ("accounts", "chats", "contacts"):
-        return False, top, f"read-only wrapper requires a read subcommand under '{top}' ({', '.join(sorted(allowed_subs))})"
-    return True, f"{top} {sub}".strip(), ""
+        return False, "disallowed", f"read-only wrapper requires a read subcommand under '{top}' ({', '.join(sorted(allowed_subs))})"
+    safe_label = f"{top} {sub}".strip() if (allowed_subs is not None and sub in allowed_subs) else top
+    return True, safe_label, ""
 
 
 def http_json(url: str, body: dict[str, object] | None = None, form: dict[str, str] | None = None, timeout: int = 30) -> dict[str, object]:
@@ -222,9 +235,22 @@ def main(argv: list[str]) -> int:
     run_id = str(uuid.uuid4())
     home = Path.home()
     state_dir = Path(os.environ.get("BEEPER_STATE_DIR") or (Path(os.environ.get("XDG_STATE_HOME") or (home / ".local/state")) / "agent-harness"))
-    base_url = (os.environ.get("BEEPER_DESKTOP_BASE_URL") or DEFAULT_BASE_URL).rstrip("/")
     token_file = Path(os.environ.get("BEEPER_READ_TOKEN_FILE") or (home / ".config/beeper-read/token"))
     cli_bin = Path(os.environ.get("BEEPER_CLI_BIN") or (home / ".local/opt/beeper-cli/bin/beeper"))
+
+    try:
+        base_url = validate_loopback_base_url(os.environ.get("BEEPER_DESKTOP_BASE_URL") or DEFAULT_BASE_URL)
+    except ValueError as exc:
+        log_record(state_dir, {
+            "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "id": run_id,
+            "action": "read",
+            "command": "disallowed",
+            "outcome": "refused",
+            "duration_ms": int((time.monotonic() - started) * 1000),
+        })
+        print(f"beeper-read: {exc}", file=sys.stderr)
+        return 2
 
     if argv == ["--connect"]:
         return connect_read_only(base_url, token_file, state_dir, run_id, started)
@@ -255,10 +281,12 @@ def main(argv: list[str]) -> int:
         print(f"beeper-read: Beeper CLI not found at {cli_bin}; run beeper-install", file=sys.stderr)
         return 1
 
-    needs_token = cmd_label not in ("help", "version", "--help", "-h", "--version", "-v") and not any(
+    needs_token = cmd_label not in ("help", "version") and not any(
         a in ("-h", "--help", "-v", "--version") for a in argv
     )
     env = dict(os.environ)
+    env.pop("DEBUG", None)
+    env.pop("BEEPER_DEBUG", None)
     env["BEEPER_READONLY"] = "1"
     env["BEEPER_DESKTOP_BASE_URL"] = base_url
     if needs_token:
@@ -279,7 +307,11 @@ def main(argv: list[str]) -> int:
     else:
         env.pop("BEEPER_ACCESS_TOKEN", None)
 
-    proc = subprocess.run([str(cli_bin), *argv], env=env, check=False)
+    with tempfile.TemporaryDirectory(prefix="beeper-read-cfg-") as isolated_cfg:
+        os.chmod(isolated_cfg, 0o700)
+        env["BEEPER_CLI_CONFIG_DIR"] = isolated_cfg
+        proc = subprocess.run([str(cli_bin), *argv], env=env, check=False)
+
     log_record(state_dir, {
         "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "id": run_id,
