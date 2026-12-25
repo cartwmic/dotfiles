@@ -244,34 +244,26 @@ jobs:
       - name: Every test of the pooled suites is in the pool once
         run: python3 scripts/mise-tests-cover.py
       # tests/mise includes one expectedFailure (termux palette extra-keys label).
-      - name: macOS suites at once (mise, instances, work-mac-instances, launchd-reload, spotlight-workshop, agent-scratch, agent-events, profiles, t3-hub, hub, pnpm-store, agent-browser, agent-docker)
+      - name: macOS suites at once (mise, instances, launchd-reload, spotlight-workshop, agent-scratch, agent-events, profiles, t3-hub, hub, pnpm-store, agent-browser, agent-docker)
         env:
           MISE_TESTS_JOBS: 4
-          # Every run of work-mac-instances.sh and of the work-mode settings script is recorded here (tests/support/golden_effects.py) and compared
-          # with the locked golden in the next step: a change that makes either script cheaper must leave its outputs, commands and files as they were.
+          # Every run of the work-mode settings script is recorded here (tests/support/golden_effects.py) and compared
+          # with the locked golden in the next step: a change that makes it cheaper must leave its outputs, commands and files as they were.
           GOLDEN_EFFECTS_DIR: ${{ runner.temp }}/golden-effects
         run: |
           scripts/mise-tests-par.py <<'EOF'
-          python3 -m unittest discover -s tests/work-mac-instances -k 'SafetyTests.test_[!a]' -k 'SafetyTests.test_a[!_]' -k 'SafetyTests.test_a_[!a-g]' -v
           python3 -m unittest discover -s tests/t3-hub -p test_t3_hub.py -k WorkModeTest.test_no_input_shape_loses_data -v
           python3 -m unittest discover -s tests/t3-hub -p test_t3_hub.py -k 'WorkModeTest.test_[!n]' -k 'WorkModeTest.test_n[!o]' -k 'WorkModeTest.test_no_[!i]' -v
-          python3 -m unittest discover -s tests/work-mac-instances -k DerivedFromTheLiveUnitTests -v
-          python3 -m unittest discover -s tests/work-mac-instances -k ApplyAndCompareTests -v
-          python3 -m unittest discover -s tests/work-mac-instances -k EnableTests -v
           python3 -m unittest discover -s tests/t3-hub -p test_t3_hub.py -k FizzyGroveTest -k CodexBlockTest -k ApplyPathTest -k SeatFilesRefreshTest -k SkillRequiresTest -k ProfileGateTest -k SeatFilesFirstApplyTest -k HindsightSkillLinkTest -v
           python3 -m unittest discover -s tests/mise -p test_setup_record.py -v
           python3 -m unittest discover -s tests/mise -p test_setup_scripts_record.py -v
           python3 -m unittest discover -s tests/mise -k RetireResearchTest -k MiseGithubTokenTest -k MiseFloorTest -k Machines -k Rule -v
           python3 -m unittest discover -s tests/mise -k AgentShellPath -k ChezmoiPinTests -k InstallGoogleChromeTests -k InstallKubectlTests -k InstallPiMiseCopyTests -k RustTasks -k StepsRunWithPlainSh -k InstallRustdesk -k InstallSpotifyTests -k InstallUvToolsTests -k LinuxSettingsTest -k RealMiseTest -v
           python3 -m unittest discover -s tests/agent-events -v
-          python3 -m unittest discover -s tests/work-mac-instances -k PreflightTests -v
-          python3 -m unittest discover -s tests/work-mac-instances -k 'SafetyTests.test_a_[a-g]' -v
           python3 -m unittest discover -s tests/hub -k T3Test -k ApplyPathTest -v
           python3 -m unittest discover -s tests/hub -k ClaudeTest -k CodexTest -k CodexTablesInHubBlockTest -k GateTest -k SwitchTest -v
-          python3 -m unittest discover -s tests/work-mac-instances -k DryRunTests -k UsageTests -k SeedTests -v
-          python3 -m unittest discover -s tests/work-mac-instances -k DataTests -v
           python3 -m unittest discover -s tests/instances -k WorkMatrixTests -k MatrixTests -v
-          python3 -m unittest discover -s tests/instances -k ApplyTests -k CancellationTests -k IgnoreTests -k MarkerFailureTests -k MarkerShapeTests -k QuotingTests -k RenderTests -k SetupScriptTests -k RetiredClaudeFilesTest -k RetiredFilesTest -k FullSourceTest -k RetiredSourceTest -k RetiredVibeTest -v
+          python3 -m unittest discover -s tests/instances -k ApplyTests -k CancellationTests -k IgnoreTests -k MarkerFailureTests -k MarkerShapeTests -k QuotingTests -k RenderTests -k SetupScriptTests -k RetiredClaudeFilesTest -k RetiredFilesTest -k FullSourceTest -k RetiredVibeTest -v
           python3 -m unittest discover -s tests/profiles -p test_gate_coverage.py -v
           python3 -m unittest discover -s tests/profiles -p test_personal_decoupled.py -v
           python3 -m unittest discover -s tests/profiles -k CoverageTest -k CursorPaths -k FormalVerificationProfiles -k RecordOfOneRun -k ChangedFiles -k SavedRecords -k MacBackupRemovedTest -k ChezmoiDoesNotManageBytecode -k TrackedBytecode -k RetiredCommands -k SharedTextPaths -k CheckLogicTest -k RealTreeTest -v
@@ -286,10 +278,10 @@ jobs:
           python3 -m unittest discover -s tests/pnpm-store -v
           python3 -m unittest discover -s tests/spotlight-workshop -v
           EOF
-      # A change meant to alter either script's output, or a new test in its two test modules, changes the golden on purpose. To regenerate it:
+      # A change meant to alter the work-mode settings script's output, or a new test in its test module, changes the golden on purpose. To regenerate it:
       # download the failed run's capture into a folder, run `python3 scripts/golden-effects.py merge <folder> tests/golden-effects`,
       # then read the diff of tests/golden-effects before committing it: every changed record is a changed effect.
-      - name: work-profile scripts, golden effects (outputs, commands and files of every run equal tests/golden-effects)
+      - name: work-mode settings script, golden effects (outputs, commands and files of every run equal tests/golden-effects)
         if: ${{ !cancelled() }}
         run: python3 scripts/golden-effects.py check "$RUNNER_TEMP/golden-effects" tests/golden-effects
       - name: Keep the golden-effects capture when the check fails

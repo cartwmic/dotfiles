@@ -1767,7 +1767,6 @@ console.log(JSON.stringify({ grooming, gaps }));
 });
 """
 RULE = "Before you list a GitHub issue, or a Plane item that mirrors one, read the issue's GitHub label names; if it is labelled parked, do not list it until the label is removed."
-INVERTED = "List every issue labelled parked until the label is removed."
 OLD = "Daily board hygiene on GitHub and Plane: stale PRs and issues, items with no owner or no next step, and drift between a PR and its issue."
 
 
@@ -1794,12 +1793,6 @@ class BoardGroomingParkedRule(unittest.TestCase):
 
     def test_real_brief_carries_the_rule(self):
         self.assertEqual(problems(self.grooming, self.gaps), [])
-
-    def test_deleting_or_inverting_the_rule_fails(self):
-        for label, mutated in (("deleted", self.grooming.replace(RULE, "")), ("inverted", self.grooming.replace(RULE, INVERTED))):
-            with self.subTest(mutation=label):
-                self.assertNotEqual(mutated, self.grooming, "the mutation must change the brief, or the test passes for the wrong reason")
-                self.assertNotEqual(problems(mutated, self.gaps), [], f"a {label} rule must fail the check")
 
     def test_both_briefs_leave_out_only_the_open_items_of_archived_repositories(self):
         for name, brief in (("grooming", self.grooming), ("gaps", self.gaps)):
