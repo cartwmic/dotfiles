@@ -1929,8 +1929,7 @@ def pod_main(jobfile):
             env["GIT_CONFIG_SYSTEM"] = gitconfig
         parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
         if not any(p.rstrip("/").endswith(("scripts/ci-offline", "scripts/ci-offline/git-bin")) for p in parts):
-            clean = os.pathsep.join(p for p in parts if not p.rstrip("/").endswith(("scripts/ci-offline", "scripts/ci-offline/git-bin")))
-            env.setdefault("CI_OFFLINE_REAL_GIT", shutil.which("git", path=clean) or "")
+            env.setdefault("CI_OFFLINE_REAL_GIT", shutil.which("git", path=env.get("PATH", "")) or "")
             env["PATH"] = git_bin + (os.pathsep + env["PATH"] if env.get("PATH") else "")
 {{- end }}
     meter = PeakMeter()
@@ -4129,8 +4128,7 @@ def run_child(cmd, over, show):
         if os.path.isfile(gitconfig):
             env["GIT_CONFIG_SYSTEM"] = gitconfig
         if not any(p.rstrip("/").endswith(("scripts/ci-offline", "scripts/ci-offline/git-bin")) for p in parts):
-            clean = os.pathsep.join(p for p in parts if not p.rstrip("/").endswith(("scripts/ci-offline", "scripts/ci-offline/git-bin")))
-            env.setdefault("CI_OFFLINE_REAL_GIT", shutil.which("git", path=clean) or "")
+            env.setdefault("CI_OFFLINE_REAL_GIT", shutil.which("git", path=env.get("PATH", "")) or "")
             env["PATH"] = git_bin + (os.pathsep + env["PATH"] if env.get("PATH") else "")
     child = subprocess.Popen(["nice", "-n", "19", *cmd], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
     try:

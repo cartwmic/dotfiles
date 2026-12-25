@@ -16,11 +16,13 @@ resolve() {
 }
 self_file=$(resolve "$0")
 self=${self_file%/*}
-if [ -z "${GIT_CONFIG_SYSTEM:-}" ] || [ "$GIT_CONFIG_SYSTEM" = /dev/null ]; then
-  unset GIT_CONFIG_NOSYSTEM
-  GIT_CONFIG_SYSTEM="$self/gitconfig"
-  export GIT_CONFIG_SYSTEM
-fi
+case "${GIT_CONFIG_SYSTEM:-}" in
+  ""|/dev/null|"$self/gitconfig"|*/scripts/ci-offline/gitconfig)
+    unset GIT_CONFIG_NOSYSTEM
+    GIT_CONFIG_SYSTEM="$self/gitconfig"
+    export GIT_CONFIG_SYSTEM
+    ;;
+esac
 if [ -n "${CI_OFFLINE_REAL_GIT:-}" ] && [ -x "$CI_OFFLINE_REAL_GIT" ] && [ "$(resolve "$CI_OFFLINE_REAL_GIT")" != "$self_file" ]; then
   exec "$CI_OFFLINE_REAL_GIT" "$@"
 fi

@@ -95,7 +95,8 @@ class CiOfflineGitTest(unittest.TestCase):
         self.assertTrue(started, "control: git did not start maintenance")
         self.assertIsInstance(err, shutil.Error)
         self.assertIn("maintenance.lock", str(err))
-        for extra in (None, {"GIT_CONFIG_SYSTEM": "/dev/null"}):
+        runner_cfg = os.environ.get("GIT_CONFIG_SYSTEM")
+        for extra in (None, {"GIT_CONFIG_SYSTEM": "/dev/null"}, *([{"GIT_CONFIG_SYSTEM": runner_cfg}] if runner_cfg else [])):
             started, err = commit_and_copy(use_wrapper=True, extra_env=extra)
             self.assertFalse(started, f"scripts/ci-offline/git did not stop maintenance ({extra})")
             self.assertIsNone(err)
