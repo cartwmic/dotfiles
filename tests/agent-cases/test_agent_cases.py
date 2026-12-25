@@ -100,7 +100,11 @@ class Command(unittest.TestCase):
 
     def test_a_list_that_cannot_be_used_is_named(self):
         self.commit("o/lists", "agent-cases/lead.json", json.dumps({**LIST, "cases": LIST["cases"][:1]}))
-        self.assertIn("Not tried: o/lists agent-cases/lead.json: At least one case needs control: true", self.run_it("run", code=1))
+        said = self.run_it("run", code=1)
+        self.assertIn("Not tried: o/lists agent-cases/lead.json: At least one case needs control: true", said)
+        self.assertIn("No case was tried. Nothing was started.", said)
+        self.assertNotIn("Every case has its three answers", said)
+        self.assertEqual(self.log()[-1]["outcome"], "failed")
         self.assertFalse(self.started.exists())
 
 
@@ -178,7 +182,7 @@ class Rules(unittest.TestCase):
     def test_the_rules(self):
         subprocess.run(["node", "-e", r"""
 const assert = require("node:assert/strict");
-const { compareBuilding, gradeOf, keyOf, parseList, readClaude, shown, tally } = require(process.argv[1]);
+const { compareBuilding, gradeOf, keyOf, parseList, readClaude, report, shown, tally } = require(process.argv[1]);
 const list = JSON.parse(process.argv[2]);
 const refused = (change, why) => assert.throws(() => parseList(JSON.stringify({ ...list, ...change })), why);
 const [a, b] = list.cases;
@@ -200,6 +204,26 @@ for (const args of [[0, "claim-check: error-let-through\n"], [0, "claim-check: s
 assert.deepEqual(readClaude('a warning\n{"result":"yes","total_cost_usd":0.2}'), { answer: "yes", cost: 0.2, steps: null });
 assert.deepEqual(readClaude('{"is_error":true,"result":"limit","total_cost_usd":0.2}'), { answer: "", cost: 0.2, steps: null });
 for (const text of ["", "stopped", '{"result":""}']) assert.deepEqual(readClaude(text), { answer: "", cost: null, steps: null });
+// A known fault missed more often than before warns with both scores; unchanged, improved, or first runs do not.
+const row = (run, key, outcome) => ({ run, agent: "reviewer", case: "c", key, model: "m", effort: "medium", version: "v", outcome, cost_usd: 0.1 });
+const warnRows = [
+  ...Array(3).fill(row("r0", "k3", "right")),
+  row("r1", "k1", "right"), row("r1", "k1", "wrong"), row("r1", "k1", "wrong"),
+  ...Array(3).fill(row("r1", "k3b", "right")),
+];
+const entry = (extra) => ({ agent: "reviewer", id: "lost-rule", control: false, label: "m medium", old: "k3", oldLabel: "m medium", now: "k1", ...extra });
+const warned = report([entry({})], warnRows, "r1", []);
+assert(warned.includes("Warning: reviewer, lost-rule, m medium misses a known fault more often than before (3 of 3 right before, 1 of 3 right now)."), warned);
+assert(warned.includes("This blocks nothing."), warned);
+assert(!warned.includes("Worse:"), warned);
+const crossModel = report([entry({ oldLabel: "m high" })], warnRows, "r1", []);
+assert(crossModel.includes("(3 of 3 right on m high before, 1 of 3 right now)."), crossModel);
+for (const quiet of [entry({ now: "k3b" }), entry({ old: "k1", now: "k3b" }), entry({ old: "" }), entry({ now: "k3" })]) {
+  assert(!report([quiet], warnRows, "r1", []).includes("Warning:"));
+}
+const ctrl = report([entry({ control: true })], warnRows, "r1", []);
+assert(ctrl.includes("Worse: reviewer, lost-rule, m medium is a control case."));
+assert(!ctrl.includes("Warning:"));
 // compareBuilding reads only imported building rows, shows per-job results and spend even on 0 right / no-answer / no-grade / missing price, and gives no verdict.
 const brow = (agent, job, outcome, cost, seconds = 10, steps = 1, extra = {}) =>
   ({ why: "building", agent, version: "v1", model: "m", effort: "low", case: job, outcome, cost_usd: cost, seconds, steps, ...extra });

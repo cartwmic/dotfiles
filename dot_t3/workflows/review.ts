@@ -320,13 +320,16 @@ workflow("review", {
     return both.reason ?? both.value;
   });
   // When this change alters what an agent is told, its cases run on the old and the new text (docs/agent-cases.md). The review does not wait for
-  // their result, and a start that fails is only logged. The key makes a repeated round of the same head start them once.
+  // their result, and nothing blocks it. When planning problems prevent any start, the review tells the lead; other start failures are only logged.
+  let casesNote = "";
   const cases = Effect.gen(function* () {
-    yield* attempt("agent-cases", "agent-cases", async () => {
+    const ran = yield* attempt("agent-cases", "agent-cases", async () => {
       const { plan, run: started } = await startCases({ repo: p.repo, base: item.fork, head: item.head, checkout: p.projectPath, pr: p.pr, project: p.project, why: "review",
         key: ["agent-cases", p.repo.replace("/", "-"), p.pr, item.head].join("-"), ...(p.notifyThreadId && { notifyThreadId: p.notifyThreadId }) });
+      if (!started && plan.problems.length) throw Error("Agent cases were not tried: " + plan.problems.join("; "));
       log("agent-cases", started ? "started" : "nothing", start, { started, problems: plan.problems });
     });
+    if (ran.reason?.startsWith("Agent cases were not tried:")) casesNote = ran.reason;
     return "";
   });
   const left: string[] = yield* Effect.all([...jobs.map(job => Effect.gen(function* () {
@@ -374,6 +377,7 @@ workflow("review", {
       ...(waiting.length ? ["Not finished: " + waiting.join(", ") + "."] : []),
       ...left.filter(Boolean).map(reason => reason + "."),
       ...(waiting.length ? ["Run change review " + p.pr + " again."] : []),
+      ...(casesNote ? [casesNote + "."] : []),
       ...(circles ? ["This looks like it is going in circles: " + circles + "."] : []),
       ...(open.length ? ["Read them with change settle " + p.pr + (answers ? " and mark each one that says NOT MARKED. Repair the cause in every place where it does harm, not only the example." : ".")] : []),
       ...(open.length && refused.length ? ["The owner said no to " + refused.join(", ") + ": check yourself whether a finding without that ID is the same fault. If it is, fix it."] : []),

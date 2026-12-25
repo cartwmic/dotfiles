@@ -206,8 +206,9 @@ its request has one, the same holds.
    start the repair. Marks wait for the end of the review.
    When the change alters what an agent with a list of cases is told, the review
    also starts `agent-cases` (docs/agent-cases.md) once for that head.
-   Its result comes as a message of its own. The review does not wait for it, and
-   a start that fails is only logged (stage `agent-cases`).
+   Its result comes as a message of its own. The review does not wait for it,
+   planning problems that prevent any start are reported in the review notice,
+   and other start failures are only logged (stage `agent-cases`).
 3. The record is a folder, `coordinator/reviews/<owner>-<repo>-<pr>/` in the
    state directory. Each opened round, each answer and each mark is a file of
    its own, `1.json`, `2.json` and so on, and none is ever overwritten. Two

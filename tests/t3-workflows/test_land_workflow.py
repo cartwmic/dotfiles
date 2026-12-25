@@ -2688,6 +2688,27 @@ data[7]=pin(commit('told-2',base,{'README.md':'Do not wait.\n'})); fs.writeFileS
 const failed=await review();
 assert.equal(failed.outcome,'reviewed',failed.summary); same(noted(failed),['refused']); assert.equal(started().length,3);
 assert(!failed.summary.includes('agent-cases'));
+// A rendered brief that does not change starts nothing and sends no warning.
+fs.rmSync(file('no-cases'));
+fs.writeFileSync(path.join(lists,'agent-cases/lead.json'),JSON.stringify({agent:'lead',repo,instructions:null,render:'render.cjs',model:'lead',tools:'none',cases:[{...item,id:'a',control:true}]}));
+for(const args of [['add','.'],['commit','-qm','render list']]) execFileSync('git',['-C',lists,...args]);
+const renderBase=commit('render-base',base,{'render.cjs':'console.log("Same prompt")\n'});
+data.base=renderBase;
+data[7]=pin(commit('render-same',renderBase,{'README.md':'Unrelated.\n'}));
+const sameRender=await review(7,{T3CODE_THREAD_ID:'lead-thread'});
+assert.equal(sameRender.outcome,'reviewed',sameRender.summary); same(noted(sameRender),['nothing','ok']); assert.equal(started().length,3);
+assert(!sameRender.sends[0].body.includes('Agent cases were not tried'));
+// When planning problems prevent any start (a broken head render script or malformed config), the review tells the lead and still blocks nothing.
+data[7]=pin(commit('broken-render',renderBase,{'render.cjs':'process.exit(5)\n'}));
+const broken=await review(7,{T3CODE_THREAD_ID:'lead-thread'});
+assert.equal(broken.outcome,'reviewed',broken.summary); same(noted(broken),['refused']);
+assert.match(broken.sends[0].body,/Agent cases were not tried: lead:.*exit 5/);
+fs.writeFileSync(path.join(scratchHome,'.config/agent-harness/agent-cases.json'),'{');
+data[7]=pin(commit('bad-config',renderBase,{'README.md':'Still unrelated.\n'}));
+const badCfg=await review(7,{T3CODE_THREAD_ID:'lead-thread'});
+assert.equal(badCfg.outcome,'reviewed',badCfg.summary); same(noted(badCfg),['refused']);
+assert.match(badCfg.sends[0].body,/Agent cases were not tried:/);
+data.base=base;
 """)
 
     def test_a_reviewer_that_skips_a_line_has_not_finished(self):
