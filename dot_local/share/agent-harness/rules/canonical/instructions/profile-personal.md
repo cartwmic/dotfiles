@@ -14,6 +14,7 @@ On personal Linux, run tests with `kgate test FILE [Class.test_m]` or `kgate tes
 
 <!-- rule personal-blood-default tier=4 -->
 New programs are written in Blood; name the reason when one is not.
+Use the supplied pieces first (std and Blood's pkg/*) before writing your own.
 
 ## Parallel work
 

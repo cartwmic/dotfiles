@@ -57,6 +57,10 @@ def _ensure_binary() -> Path:
     out = Path(_BUILD_DIR.name) / "design-matrix"
     db = Path(_BUILD_DIR.name) / "db"
     db.mkdir()
+    if (PKG_DIR / "package.lock").is_file() or (PKG_DIR.parent / "package.lock").is_file():
+        rf = subprocess.run([blood_bin, "pkg", "fetch"], cwd=PKG_DIR, capture_output=True, text=True, timeout=180)
+        if rf.returncode != 0:
+            raise RuntimeError(f"blood pkg fetch failed:\n{rf.stdout}\n{rf.stderr}")
     r = subprocess.run(
         [blood_bin, "--db", str(db), "build", "--release", "-o", str(out)],
         cwd=PKG_DIR,

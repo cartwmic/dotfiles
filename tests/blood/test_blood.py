@@ -256,6 +256,7 @@ class BloodBuildAndCheckTests(unittest.TestCase):
             self.fake_bin / "blood",
             """
 if [ "$1" = "--version" ]; then echo "blood 0.0.22 (test)"; exit 0; fi
+if [ "$1" = "pkg" ] && [ "$2" = "fetch" ]; then exit 0; fi
 if [ "$1" = "--db" ]; then db="$2"; shift 2; fi
 [ -n "${db:-}" ] || { echo "missing --db" >&2; exit 2; }
 case "$1" in
@@ -359,6 +360,7 @@ exit 2
             self.tmp / "crash-blood",
             """
 if [ "$1" = "--version" ]; then echo "blood 0.0.22 (test)"; exit 0; fi
+if [ "$1" = "pkg" ] && [ "$2" = "fetch" ]; then exit 0; fi
 if [ "$1" = "--db" ]; then shift 2; fi
 case "$1" in
   check|test) exit 0 ;;

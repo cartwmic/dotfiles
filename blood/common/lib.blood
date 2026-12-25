@@ -1,29 +1,10 @@
-/// Shared utilities for dotfiles Blood CLIs: UTC time formatting, JSON encoding helpers, and JSONL run logs.
+/// Shared utilities for dotfiles Blood CLIs: UTC time formatting, ASCII-safe JSON encoding, and JSONL run logs.
 namespace common
 
-/// Format an unsigned integer padded with leading zeroes to `width` digits.
-pub fn pad_u64(n: u64, width: u64) -> str {
-    let s = "${n}"
-    if s.len() >= width { return s }
-    let out = std.bytes.Bytes.with_capacity(width)
-    for _ in 0u64..(width - s.len()) { out.push_byte(48u8) }
-    out.push_str(s)
-    try { out.to_str()? } catch { _ => s }
-}
-
-/// Format an epoch second (UTC) as YYYY-MM-DDTHH:MM:SS.
+/// Format an epoch second (UTC) as YYYY-MM-DDTHH:MM:SS via std.time.format_rfc3339.
 pub fn format_utc_secs(epoch_secs: i64) -> str {
-    let day = if epoch_secs >= 0 { epoch_secs / 86400 } else { (epoch_secs - 86399) / 86400 }
-    let rem = (epoch_secs - day * 86400).to_u64()
-    let hour = rem / 3600u64
-    let minute = (rem % 3600u64) / 60u64
-    let second = rem % 60u64
-    let clamped = std.num.clamp(day, -3652425, 3652425)
-    let d = std.time.civil_from_days(clamped)
-    let y = if d.year < 0 { 0u64 } else { d.year.to_u64() }
-    let m = d.month.to_u64()
-    let dd = d.day.to_u64()
-    "${pad_u64(y, 4u64)}-${pad_u64(m, 2u64)}-${pad_u64(dd, 2u64)}T${pad_u64(hour, 2u64)}:${pad_u64(minute, 2u64)}:${pad_u64(second, 2u64)}"
+    let s = std.time.format_rfc3339(std.time.Timestamp { ns: epoch_secs * 1_000_000_000 })
+    try { std.text.strip_suffix(s, "Z")? } catch { _ => s }
 }
 
 /// Format milliseconds as decimal seconds rounded to 3 decimal places, matching Python's `round(dt, 3)`.
@@ -31,23 +12,15 @@ pub fn format_duration_s_3(elapsed_ms: u64) -> str {
     let whole = elapsed_ms / 1000u64
     let frac = elapsed_ms % 1000u64
     if frac == 0u64 { return "${whole}.0" }
-    let f3 = pad_u64(frac, 3u64)
-    let fv = std.bytes.of_str(f3)
-    let fb = fv.view_of()
-    let end = 3u64
-    while end > 1u64 && fb[end - 1u64] == 48u8 { end = end - 1u64 }
-    let trim = try { std.text.from_utf8_slice(fb[0u64..end])? } catch { _ => f3 }
+    let f = if frac < 10u64 { "00${frac}" } else if frac < 100u64 { "0${frac}" } else { "${frac}" }
+    let trim = if f.ends_with("00") { f[0u64..1u64].clone() } else if f.ends_with("0") { f[0u64..2u64].clone() } else { f }
     "${whole}.${trim}"
 }
 
 /// Resolve XDG_STATE_HOME (default $HOME/.local/state).
 pub fn state_dir() -> str needs { std.sys.Env } {
-    match std.sys.Env.var("XDG_STATE_HOME") {
-        .Some(v) => if !v.is_empty() { return v }
-        .None => {}
-    }
-    let home = std.sys.Env.var("HOME") ?? ""
-    "${home}/.local/state"
+    if std.sys.Env.var("XDG_STATE_HOME") is .Some(v) && !v.is_empty() { return v }
+    "${std.sys.Env.var("HOME") ?? ""}/.local/state"
 }
 
 /// Append one line (must end with '\n') to a state log file under XDG_STATE_HOME/<subdir>/<filename>.
@@ -58,9 +31,8 @@ pub fn append_state_jsonl(subdir: str, filename: str, line: str) -> bool needs {
     try {
         std.sys.Fs.make_dir_all(dir)?
         let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
-        let bv = std.bytes.of_str(line)
         let wrote = try {
-            std.sys.Fs.write_all(fd, bv.view_of())?
+            std.sys.Fs.write_all(fd, std.bytes.of_str(line).view_of())?
             true
         } catch { _ => false }
         let closed = try {
@@ -68,75 +40,40 @@ pub fn append_state_jsonl(subdir: str, filename: str, line: str) -> bool needs {
             true
         } catch { _ => false }
         wrote && closed
-    } catch {
-        _ => false
-    }
-}
-
-/// Push `depth * 2` spaces for JSON pretty-printing.
-pub fn push_indent(mut out: std.bytes.Bytes, depth: u64) {
-    for _ in 0u64..depth { out.push_str("  ") }
-}
-
-priv fn hex_digit(n: u64) -> u8 {
-    if n < 10u64 { (48u64 + n).to_u8() } else { (87u64 + n).to_u8() }
-}
-
-priv fn push_u16_escape(mut out: std.bytes.Bytes, v: u64) {
-    out.push_str("\\u")
-    out.push_byte(hex_digit((v >> 12u64) & 15u64))
-    out.push_byte(hex_digit((v >> 8u64) & 15u64))
-    out.push_byte(hex_digit((v >> 4u64) & 15u64))
-    out.push_byte(hex_digit(v & 15u64))
+    } catch { _ => false }
 }
 
 /// Push a JSON-encoded string matching Python's `json.dumps(..., ensure_ascii=True)`.
 pub fn push_json_str(mut out: std.bytes.Bytes, s: str) {
-    let raw = std.json.encode<str>(s)
-    let v = std.bytes.of_str(raw)
-    let b = v.view_of()
-    let n = b.len()
-    let i = 0u64
-    while i < n {
-        let c0 = b[i]
-        if c0 < 0x80u8 {
-            out.push_byte(c0)
-            i = i + 1u64
-        } else if (c0 & 0xe0u8) == 0xc0u8 && i + 1u64 < n {
-            let cp = ((c0 & 0x1fu8).to_u64() << 6u64) | (b[i + 1u64] & 0x3fu8).to_u64()
-            push_u16_escape(mut out, cp)
-            i = i + 2u64
-        } else if (c0 & 0xf0u8) == 0xe0u8 && i + 2u64 < n {
-            let cp = ((c0 & 0x0fu8).to_u64() << 12u64)
-                | ((b[i + 1u64] & 0x3fu8).to_u64() << 6u64)
-                | (b[i + 2u64] & 0x3fu8).to_u64()
-            push_u16_escape(mut out, cp)
-            i = i + 3u64
-        } else if (c0 & 0xf8u8) == 0xf0u8 && i + 3u64 < n {
-            let cp = ((c0 & 0x07u8).to_u64() << 18u64)
-                | ((b[i + 1u64] & 0x3fu8).to_u64() << 12u64)
-                | ((b[i + 2u64] & 0x3fu8).to_u64() << 6u64)
-                | (b[i + 3u64] & 0x3fu8).to_u64()
-            let adj = cp - 0x10000u64
-            push_u16_escape(mut out, 0xd800u64 + (adj >> 10u64))
-            push_u16_escape(mut out, 0xdc00u64 + (adj & 0x3ffu64))
-            i = i + 4u64
-        } else {
-            out.push_byte(c0)
-            i = i + 1u64
-        }
-    }
+    std.json.push_str_with(mut out, s, std.json.PutStrOptions { escape_del: false, escape_non_ascii: true })
 }
 
-/// Push a pretty-printed JSON array of strings matching Python's `json.dumps(list, indent=2)`.
-pub fn push_json_str_list(mut out: std.bytes.Bytes, items: [str], depth: u64) {
-    if items.is_empty() { out.push_str("[]"); return }
-    out.push_str("[\n")
-    for i in 0u64..items.len() {
-        push_indent(mut out, depth + 1u64)
-        push_json_str(mut out, items[i])
-        if i + 1u64 < items.len() { out.push_str(",\n") } else { out.push_str("\n") }
-    }
-    push_indent(mut out, depth)
-    out.push_str("]")
+/// Encode any `std.Json` value with 2-space indent and `\uXXXX` ASCII escaping (matching Python `json.dumps(..., indent=2)`).
+pub fn encode_pretty_ascii<T: std.Json>(val: T) -> str {
+    std.json.encode_pretty_with(val, std.json.PrettyOptions { indent: 2, max_output: 0, escape_non_ascii: true })
+}
+
+/// Encode a flat JSON object on one line with `": "` / `", "` spacing and `\uXXXX` ASCII escaping (matching Python `json.dumps`).
+pub fn encode_jsonl_ascii<T: std.Json>(val: T) -> str {
+    let raw = std.json.encode(val)
+    let bv = std.bytes.of_str(raw)
+    let cur = std.json.Cursor.new(bv.view_of())
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 32u64)
+    try {
+        out.push_byte(123u8)
+        let first = true
+        while true {
+            let .Some(f) = cur.next_field()? else { break }
+            if !first { out.push_str(", ") }
+            first = false
+            push_json_str(mut out, f.key_str()?)
+            out.push_str(": ")
+            match f.value.kind()? {
+                .Str => push_json_str(mut out, f.value.as_str()?)
+                _ => out.push_bytes(f.value.raw()?)
+            }
+        }
+        out.push_byte(125u8)
+        out.to_str()?
+    } catch { _ => raw }
 }

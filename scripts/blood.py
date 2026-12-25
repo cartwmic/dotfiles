@@ -206,6 +206,11 @@ def cmd_apply(source_dir: Path, install_tool: bool) -> int:
     with tempfile.TemporaryDirectory(prefix="blood-build-") as scratch:
         stage_dir = Path(scratch)
         for pkg in pkgs:
+            if not fetch_locked_deps(blood_bin, pkg):
+                msg = f"blood pkg fetch failed for {pkg.name}"
+                print(f"[blood] ERROR: {msg}", file=sys.stderr)
+                log_jsonl("install.jsonl", "blood_apply", "failed", start_ms, blood_version=ver, error=msg)
+                return 1
             pkg_db = db_root / hashlib.sha256(pkg.name.encode()).hexdigest()[:16]
             pkg_db.mkdir(parents=True, exist_ok=True)
             out_tmp = stage_dir / f"{len(staged)}.bin"
@@ -231,6 +236,12 @@ def cmd_apply(source_dir: Path, install_tool: bool) -> int:
     log_jsonl("install.jsonl", "blood_apply", "ok", start_ms, blood_version=ver, built=built, removed=removed)
     print(f"[blood] ok: built={built} removed={removed} ({ver})")
     return 0
+
+
+def fetch_locked_deps(blood_bin: str, pkg: Path) -> bool:
+    if (pkg / "package.lock").is_file() or (pkg.parent / "package.lock").is_file():
+        return subprocess.run([blood_bin, "pkg", "fetch"], cwd=pkg).returncode == 0
+    return True
 
 
 def ensure_cached_blood(pins_path: Path) -> str:
@@ -302,6 +313,10 @@ def cmd_check() -> int:
             db = scratch_dir / f"db-{idx}"
             db.mkdir()
             print(f"[blood] checking {rel}")
+            if not fetch_locked_deps(blood_bin, pkg):
+                msg = f"blood pkg fetch failed in {rel}"
+                log_jsonl("check.jsonl", "blood_check", "failed", start_ms, blood_version=ver, packages=checked, error=msg)
+                return 1
             for verb in ("check", "test"):
                 if subprocess.run([blood_bin, "--db", str(db), verb], cwd=pkg).returncode != 0:
                     msg = f"blood {verb} failed in {rel}"
