@@ -163,8 +163,8 @@ class RetireScriptTests(unittest.TestCase):
             r = self.run_script(home, extra_env={"PI_CODING_AGENT_DIR": str(other_agent)})
             self.assertEqual(r.returncode, 0, r.stderr)
 
-            # Retired code files gone; empty dirs removed, non-empty goal/ dir preserved for user's config.json:
-            for rel in ("extensions/goal/index.ts", "extensions/goal/helpers.ts", "extensions/inspect-prompt", "extensions/passage-review"):
+            # Retired code files gone; directories preserved for user's config.json:
+            for rel in ("extensions/goal/index.ts", "extensions/goal/helpers.ts", "extensions/inspect-prompt/index.ts", "extensions/passage-review/index.ts"):
                 self.assertFalse((agent / rel).exists(), rel)
             # Locally editable preferences & user data preserved untouched:
             self.assertEqual((agent / "extensions/goal/config.json").read_text(), '{"judgeModel":"custom/judge","maxTurns":9}\n')
@@ -437,18 +437,50 @@ class RetireScriptTests(unittest.TestCase):
             for name in graph:
                 self.assertEqual((modules / name).exists(), name in ("keep", "diff"), name)
 
-    def test_stops_at_first_bad_download_and_logs_prior_changes(self):
+    def test_helpers_outlive_the_npm_package(self):
+        import plistlib
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            bridge = home / ".pi/agent/helpers/pi-computer-use/linux-bridge"
+            bridge.parent.mkdir(parents=True)
+            bridge.write_bytes(b"custom executable")
+            app = home / "Applications/pi-computer-use.app/Contents"
+            (app / "MacOS").mkdir(parents=True)
+            (app / "MacOS/bridge").touch()
+            (app / "Info.plist").write_bytes(plistlib.dumps({
+                "CFBundleIdentifier": "com.injaneity.pi-computer-use", "CFBundleExecutable": "bridge"}))
+            result = self.run_script(home)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            log = json.loads((home / ".local/state/agent-harness/retire-personal-pi-standalone-extras.jsonl").read_text())
+            self.assertEqual(log["helpers"], ["Applications/pi-computer-use.app"])
+            self.assertFalse(app.exists())
+            self.assertIn(str(bridge.relative_to(home)), log["skipped"])
+            self.assertEqual(bridge.read_bytes(), b"custom executable")
+
+    def test_bad_download_stops_before_any_edit(self):
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)
             root = home / ".pi/agent/npm/node_modules"
             for name in ("@juicesharp/rpiv-ask-user-question", "@injaneity/pi-computer-use", "@narumitw/pi-stamp"):
                 (root / name).mkdir(parents=True)
                 (root / name / "package.json").write_text("{" if "computer-use" in name else json.dumps({"name": name}))
+            settings = root.parent.parent / "settings.json"
+            settings.write_text('{"packages":["npm:@narumitw/pi-stamp@1"]}')
+            helper = root.parent.parent / "extensions/goal/index.ts"
+            helper.parent.mkdir(parents=True)
+            helper.write_text("local edit")
+            manifest = root.parent / "package.json"
+            meta = {"private": True, "name": "pi-extensions", "dependencies": {"@juicesharp/rpiv-ask-user-question": "1"}}
+            manifest.write_text(json.dumps(meta))
             result = self.run_script(home)
             self.assertNotEqual(result.returncode, 0)
             log = json.loads((home / ".local/state/agent-harness/retire-personal-pi-standalone-extras.jsonl").read_text())
             self.assertEqual(log["outcome"], "error")
-            self.assertEqual(log["moved"], ["npm/node_modules/@juicesharp/rpiv-ask-user-question"])
+            self.assertEqual(log["moved"] + log["updated"] + log["removed"], [])
+            self.assertEqual(helper.read_text(), "local edit")
+            self.assertEqual(settings.read_text(), '{"packages":["npm:@narumitw/pi-stamp@1"]}')
+            self.assertEqual(json.loads(manifest.read_text()), meta)
+            self.assertTrue((root / "@juicesharp/rpiv-ask-user-question").is_dir())
             self.assertIn("pi-computer-use", log["reason"])
             self.assertTrue((root / "@narumitw/pi-stamp").is_dir())
 

@@ -899,7 +899,7 @@ Component READMEs cover setup and use:
 - [QMD search](./docs/qmd.md)
 - [passage-review](./dot_local/share/passage-review/README.md.tmpl) and its [Pi `/review` entry point](./dot_pi/private_agent/extensions/passage-review/README.md) (work profile only; the standalone CLI stays on both profiles and Termux)
 - [Pi extensions](./dot_pi/private_agent/extensions/README.md.tmpl) (index for the other extension guides)
-- [Harness skills and MCP](./dot_local/share/agent-harness/README.md.tmpl), [Neovim](./dot_config/nvim/README.md), and [Zellij](./dot_config/zellij/README.md)
+- [Harness skills and MCP](./dot_local/share/agent-harness/README.md.tmpl), [Neovim](./dot_config/nvim/README.md.tmpl), and [Zellij](./dot_config/zellij/README.md)
 - [docs/ index](./docs/README.md) (every doc in `docs/`, with a status column)
 
 ## Validation

@@ -262,7 +262,7 @@ to this guide's apply, secrets, and approval rules.
 
 For common Pi extension procedure, read
 [dot_pi/private_agent/extensions/README.md.tmpl](./dot_pi/private_agent/extensions/README.md.tmpl)
-when editing an extension. For Neovim, read [its guide](./dot_config/nvim/README.md) when
+when editing an extension. For Neovim, read [its guide](./dot_config/nvim/README.md.tmpl) when
 working there; avoid a second always-on rules file there.
 Ask before adding more nested `AGENTS.md` files. Do not create `~/AGENTS.md`.
 Claude and Codex already have `dot_claude/CLAUDE.md.tmpl` and

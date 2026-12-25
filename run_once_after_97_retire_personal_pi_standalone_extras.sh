@@ -4,7 +4,7 @@
 set -eu
 exec python3 - <<'PYTHON'
 import configparser
-import filecmp
+import hashlib
 import plistlib
 import json
 import os
@@ -98,7 +98,21 @@ record = dict(action=action, action_id=str(uuid.uuid4()), ts=time.strftime("%Y-%
 backup = state / action / record["action_id"]
 
 
+# Plan every move and replacement before changing Pi. A malformed package
+# must not strand earlier downloads or their settings in a partial backup.
+moves = []
+updates = []
+
+
 def archive(path, field):
+    if not os.access(path, os.R_OK) or not os.access(path.parent, os.W_OK | os.X_OK):
+        raise PermissionError(path)
+    if path.stat().st_dev != state.stat().st_dev:
+        raise ValueError("recovery directory must be on the same filesystem")
+    moves.append((path, field))
+
+
+def move(path, field):
     dest = backup / path.relative_to(home)
     dest.parent.mkdir(parents=True, exist_ok=True)
     path.rename(dest)
@@ -120,14 +134,21 @@ def present(path, kind=stat.S_ISREG):
     return True
 
 
-def write_json(path, data, raw):
+def replace_json(path, data, raw):
+    if not os.access(path.parent, os.W_OK | os.X_OK):
+        raise PermissionError(path.parent)
+    text = json.dumps(data, ensure_ascii=False, indent=2) + ("\n" if raw.endswith(b"\n") else "")
+    updates.append((path, text, raw))
+
+
+def write_json(path, text, original):
     dest = backup / path.relative_to(home)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_bytes(path.read_bytes())
+    dest.write_bytes(original)
     # Replace only a complete write, with the same trailing newline as Pi.
     with tempfile.TemporaryDirectory(dir=path.parent) as temp:
         replacement = Path(temp) / path.name
-        replacement.write_text(json.dumps(data, ensure_ascii=False, indent=2) + ("\n" if raw.endswith("\n") else ""))
+        replacement.write_text(text)
         os.replace(replacement, path)
     record["updated"].append(str(path.relative_to(agent)))
 
@@ -152,21 +173,31 @@ def retire_git(name):
     archive(root, "moved")
 
 
-def retire_helpers(package):
+def retire_helpers():
+    # These are the Linux arm64 and x64 releases in pi-computer-use 0.5.1.
+    # Postinstall copies them outside npm, where they survive an uninstall.
+    known = {
+        "42e11b2e77fa3f9ec4b858c99cbc28703d086acc84c2bd19df2fb3dbceeab759",
+        "671658d3dd237b5dc86bba0786a3cf48a9173ec24b9aa6775cb597b61b335eb9",
+    }
     bridge = agent / "helpers/pi-computer-use/linux-bridge"
     record["step"] = str(bridge.relative_to(home))
     if present(bridge):
-        for arch in ("arm64", "x64"):
-            original = package / "prebuilt/linux" / arch / "linux-bridge"
-            if present(original) and filecmp.cmp(bridge, original, shallow=False):
-                archive(bridge, "helpers")
-                break
+        package = agent / "npm/node_modules/@injaneity/pi-computer-use"
+        if (package, "moved") in moves:
+            for arch in ("arm64", "x64"):
+                original = package / "prebuilt/linux" / arch / "linux-bridge"
+                if present(original):
+                    known.add(hashlib.sha256(original.read_bytes()).hexdigest())
+        if hashlib.sha256(bridge.read_bytes()).hexdigest() in known:
+            archive(bridge, "helpers")
         else:
             record["skipped"].append(record["step"])
 
     # The installer only reuses a pre-existing system app. Never take it
     # away from other accounts. New installs go in the user's Applications.
     system = Path("/Applications/pi-computer-use.app")
+    record["step"] = str(system)
     try:
         system.lstat()
     except FileNotFoundError:
@@ -190,15 +221,19 @@ def retire_npm():
     modules = project / "node_modules"
     manifest = project / "package.json"
     record["step"] = "npm/package.json"
-    raw = manifest.read_text() if present(manifest) else "{}"
+    raw = manifest.read_bytes() if present(manifest) else b"{}"
     data = json.loads(raw)
     private = data.get("name") == "pi-extensions" and data.get("private") is True
     deps = data.get("dependencies", {})
+    if not isinstance(deps, dict):
+        raise ValueError("invalid npm dependencies")
     lock = project / "package-lock.json"
     record["step"] = "npm/package-lock.json"
-    lock_raw = lock.read_text() if private and present(lock) else "{}"
+    lock_raw = lock.read_bytes() if private and present(lock) else b"{}"
     locked = json.loads(lock_raw)
     packages = locked.get("packages", {})
+    if not isinstance(packages, dict):
+        raise ValueError("invalid npm lock packages")
 
     # Only follow the known, flat dependency chains in Pi's lock. Keep a
     # dependency if any remaining package or the user still requests it.
@@ -225,38 +260,37 @@ def retire_npm():
         if not present(marker) or json.loads(marker.read_text()).get("name") != name:
             record["skipped"].append(record["step"])
             continue
-        if name == "@injaneity/pi-computer-use":
-            retire_helpers(root)
-            record["step"] = "npm/" + key
         archive(root, "moved")
         retired.add(key)
 
+    dropped = []
     if private:
         record["step"] = "npm/package.json"
         dropped = [name for name in NPM if name in deps and "node_modules/" + name in retired]
         if dropped:
             for name in dropped:
                 del deps[name]
-            write_json(manifest, data, raw)
-            record["npm_dependencies"] = dropped
+            replace_json(manifest, data, raw)
         if retired.intersection(packages) and locked.get("lockfileVersion") == 3:
             record["step"] = "npm/package-lock.json"
             for key in retired:
                 packages.pop(key, None)
             for name in dropped:
                 packages.get("", {}).get("dependencies", {}).pop(name, None)
-            write_json(lock, locked, lock_raw)
+            replace_json(lock, locked, lock_raw)
+    return dropped
 
 
 def cleanup():
     record["step"] = "settings.json"
     settings = agent / "settings.json"
+    removed = []
     if present(settings):
-        raw = settings.read_text()
+        raw = settings.read_bytes()
         data = json.loads(raw)
         if not isinstance(data, dict) or not isinstance(data.get("packages", []), list):
             raise ValueError("invalid settings.json or packages")
-        kept, removed = [], []
+        kept = []
         for item in data.get("packages", []):
             source = item.get("source") if isinstance(item, dict) else item
             if not isinstance(source, str):
@@ -268,20 +302,29 @@ def cleanup():
                 kept.append(item)
         if removed:
             data["packages"] = kept
-            write_json(settings, data, raw)
-            record["packages"] = removed
+            replace_json(settings, data, raw)
 
     for rel in FILES:
         record["step"] = rel
         path = agent / rel
         if present(path):
             archive(path, "removed")
-            if not any(path.parent.iterdir()):
-                path.parent.rmdir()
 
     for name in GIT:
         retire_git(name)
-    retire_npm()
+    dropped = retire_npm()
+    retire_helpers()
+
+    for path, text, original in updates:
+        record["step"] = str(path.relative_to(agent))
+        write_json(path, text, original)
+        if path == settings:
+            record["packages"] = removed
+        elif path.name == "package.json":
+            record["npm_dependencies"] = dropped
+    for path, field in moves:
+        record["step"] = str(path.relative_to(home))
+        move(path, field)
 
 
 os.umask(0o077)
