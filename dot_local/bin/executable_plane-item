@@ -17,7 +17,8 @@ does it. `--parent` is the goal it belongs to, an item of the same project. It p
 
 A merge finishes nothing: `land` comments on the item and leaves it In Progress. An item is done when the owner has what they asked for. So a move to a state of the group `completed` is refused
 (exit 1) while a part of it, at any depth, is not completed or cancelled; without `--owner-has`, one text on what the owner now has, checked against their words, which becomes a comment; and while an approved or merged
-request of the item has no final report (`change closeout`). An approved request that was replaced later is closed by a closeout that says so. Cancelled needs none of this.
+request of the item has no final report (`change closeout`). An approved request that was replaced later is closed by a closeout that says so. A counted failure (a comment `Counted by:`) also needs
+the comments `Has a case: NAME` and `Count fell: N to M`. Cancelled needs none of this.
 
 `show` prints one JSON object, `{"key", "state", "group", "parent", "children", "comments": [{"id", "created_at", "text"}]}`, the parent (or null) and each child as `{"key", "title", "state", "group"}`, comments oldest first and read page by page (`--no-comments` skips them;
 `text` is Plane's comment HTML with tags removed). Exit 0 read it, 3 the project or the item is not there, 1 Plane could not be read. `comment` adds one comment (HTML-escaped
@@ -260,6 +261,23 @@ def unreported(item_ref):
     return found
 
 
+FINISHED = "What the owner now has, checked against their words:"
+
+
+def check_rarer(item_ref, comments):
+    """A failure that is counted (the comment `Counted by:`) is done when its real case is there and it happens less often. docs: mistakes-report/README.md, "What to write on the board"."""
+    texts = [plain_text(c.get("comment_html")) for c in comments]
+    lines = [line.strip() for text in texts for line in text.splitlines()]
+    if not any(line.startswith("Counted by:") for line in lines):
+        return
+    finished = max((n for n, text in enumerate(texts) if text.startswith(FINISHED)), default=-1)      # one that came back needs a new number
+    fell = [re.fullmatch(r"Count fell: (\d+) to (\d+)\b.*", line.strip()) for text in texts[finished + 1:] for line in text.splitlines()]
+    owed = [text for text, there in (("Has a case: NAME", any(re.match(r"Has a case: \S", line) for line in lines)),
+                                     ("Count fell: N to M (this week's number on the Monday page is lower)", any(m and int(m[2]) < int(m[1]) for m in fell))) if not there]
+    if owed:
+        raise Failure("%s is not done: it is a failure that is counted, and these comments are not there: %s" % (item_ref, "; ".join(owed)), "a counted failure without its case or its lower count")
+
+
 def check_finished(item_ref, parts, owner_has):
     """Refuses Done until the owner has what they asked for."""
     still = [part for part in parts if part["group"] not in ("completed", "cancelled")]
@@ -291,7 +309,8 @@ def transition(plane, item_ref, state_name, group=None, owner_has=None):
         return "unchanged"
     if done:
         check_finished(item_ref, parts, owner_has)
-        plane.add_comment(project_id, item["id"], comment_to_html("What the owner now has, checked against their words: " + owner_has.strip()))
+        check_rarer(item_ref, plane.comments(project_id, item["id"]))
+        plane.add_comment(project_id, item["id"], comment_to_html(FINISHED + " " + owner_has.strip()))
     plane.set_state(project_id, item["id"], state["id"])
     return "moved"
 

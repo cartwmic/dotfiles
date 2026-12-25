@@ -10,6 +10,7 @@ import subprocess
 import time
 from collections import Counter, namedtuple
 from datetime import timedelta
+from fractions import Fraction
 from html import escape
 
 import process_week as pw
@@ -17,7 +18,6 @@ import process_week as pw
 REPO = "cartwmic/dotfiles"
 NEEDED = 10                   # changes in a row that only added tests, before the owner is asked
 SAME = 5                      # changes to agents in a row that made no difference, before the owner is asked
-FINISHED = 4 * pw.WEEK        # a failure finished this recently can be shown as "came back"
 LISTED = 1000                 # merged PRs that are asked of GitHub, newest first
 CALL_SECONDS = 60             # one call of plane-item or gh
 BUSY_SECONDS, PAUSES = 61, 5  # Plane answers 60 requests a minute and reading one item takes several: wait a minute when it says so, this many times in one run
@@ -25,7 +25,7 @@ CASES = (pw.CLOCK, "the agents' case log", "how agents did on their cases")
 
 COUNTED = re.compile(r"Counted by: (?:(guard|agent-check) (\S+?)|(seen))(\. Harm: high)?\.?")
 HAS_CASE = re.compile(r"Has a case: \S.*")
-SEEN = "Seen again:"
+SEEN = re.compile(r"Seen again(?: \((\d{1,4})\))?:")
 DONE = "What the owner now has, checked against their words:"      # plane-item writes this comment when it finishes an item; `show` gives no other date for that
 DECIDES = "The owner decides whether this goes on."
 
@@ -100,7 +100,7 @@ def read_cases(where, now, lines=pw.file_lines):
 # ---------- the board (pure) ----------
 
 Failure = namedtuple("Failure", "title group how harm seen case done bad")
-# how: (kind, rule), or None. seen: the times of `Seen again:`. case: when the first case was named. done: when it was last finished. bad: lines and comments that could not be read; None: the item itself
+# how: (kind, rule), or None. seen: the times of `Seen again:`, a time stands as often as its comment says. case: when the first case was named. done: when it was last finished. bad: lines and comments that could not be read; None: the item itself
 
 
 def pick_failure(child, comments):
@@ -111,7 +111,8 @@ def pick_failure(child, comments):
         except (TypeError, KeyError, ValueError, AttributeError):
             bad += 1
     for t, text in sorted(rows):
-        seen += [t] if text.startswith(SEEN) else []
+        m = SEEN.match(text)
+        seen += [t] * int(m[1] or 1) if m else []
         done = t if text.startswith(DONE) else done
         for line in map(str.strip, text.splitlines()):
             m = COUNTED.fullmatch(line)
@@ -149,17 +150,22 @@ def board(items, logs, wins, now):
     """items: as read_board() gives them."""
     failures = [pick_failure(*item) for item in items]
     spans = {f.case: weeks_after(f.case, now) for f in failures if f.case}
-    windows = {**wins, **{t: w for t, w in spans.items() if w}}
+    since = {f.done: (max(f.done, wins["this"][0]), now + timedelta(seconds=1)) for f in failures if f.done and f.group == "completed"}
+    windows = {**wins, **{("case", t): w for t, w in spans.items() if w}, **{("done", t): w for t, w in since.items()}}
     kinds = {id(logs["guard"]): "guard", id(logs["models"]): "agent-check"}
     rails = {(kinds[id(r["logs"][0])], r["name"]): r["caught"] for r in pw.guardrails(logs, windows)[0] if id(r["logs"][0]) in kinds}
     rows = [(f, {week: tally(f, logs, rails, week, w) for week, w in wins.items()}) for f in failures]
     count = lambda cells, week="this": cells[week]["value"] or 0  # noqa: E731
-    ranked = sorted((r for r in rows if r[0].group != "completed"), key=lambda r: (not r[0].harm, bool(r[1]["this"]["gap"]), -count(r[1]), r[0].title))
-    again = [r for r in rows if r[0].group == "completed" and count(r[1])]
+    back = [(f, tally(f, logs, rails, ("done", f.done), since[f.done])) for f in failures if f.done in since]
+    back = [(f, c) for f, c in back if c["value"]]
+    open_again = [f for f, _ in back]
+    ranked = sorted((r for r in rows if r[0].group != "completed" or r[0] in open_again), key=lambda r: (not count(r[1]), not r[0].harm, bool(r[1]["this"]["gap"]), -count(r[1]), r[0].title))
     top = next((r for r in ranked if count(r[1])), None)
-    stuck = top and 0 < count(top[1], "last") <= count(top[1]) and top[0].group != "started"
-    cased = [(f, tally(f, logs, rails, f.case, spans[f.case])) for f in failures if f.case and spans[f.case]]
-    return {"ranked": ranked, "back": [r for r in again if r[0].done and r[0].done >= now - FINISHED], "undated": [f.title for f, _ in again if not f.done], "stuck": top if stuck else None,
+    stuck = top and 0 < count(top[1], "last") <= count(top[1])
+    repaired = [f.title for f, _ in ranked if f.group == "started"]
+    cased = [(f, tally(f, logs, rails, ("case", f.case), spans[f.case])) for f in failures if f.case and spans[f.case]]
+    return {"ranked": ranked, "back": back, "undated": [f.title for f, c in rows if f.group == "completed" and not f.done and count(c)], "stuck": top if stuck else None,
+            "repaired": repaired, "next": top[0].title if top and not repaired else None,
             "returned": [f.title for f, c in cased if c["value"]], "unknown": [f.title for f, c in cased if c["gap"]] + [f.title for f in failures if f.bad is None], "bad": sum(f.bad or 0 for f in failures)}
 
 
@@ -188,11 +194,15 @@ def by_version(runs):
 
 
 def differences(runs):
-    """One agent's changes, oldest first: [(when, whether a case came out differently, or None when no case was answered both before and after)].
+    """One agent's changes, oldest first: [(when, whether a case was right more or less often, or None when no case was answered both before and after)].
     A change is a version with another key for a case than the version before it. A version with no answer is passed over."""
     out, keys, results = [], {}, {}
     for mine in by_version(runs).values():
-        new_keys, new = {r.case: r.key for r in mine}, {r.case: r.outcome for r in mine if r.outcome in ("right", "wrong")}
+        new_keys, answers = {r.case: r.key for r in mine}, {}
+        for r in mine:
+            if r.outcome in ("right", "wrong"):
+                answers.setdefault(r.case, []).append(r.outcome == "right")
+        new = {c: Fraction(sum(a), len(a)) for c, a in answers.items()}
         if not new:
             continue
         if any(new_keys[c] != keys[c] for c in new_keys.keys() & keys.keys()):
@@ -225,8 +235,8 @@ def agents(log, wins):
 # ---------- changes that only added tests ----------
 
 def only_adds_tests(files):
-    """files: the rows of GitHub's list of a PR's files. A file moved here from another folder, or removed, is not an added test."""
-    return bool(files) and all(f["status"] in ("added", "modified") and f["filename"].startswith("tests/") for f in files)
+    """files: the rows of GitHub's list of a PR's files. A file moved here from another folder, or removed, is not an added test; nor is text alone."""
+    return any(not f["filename"].endswith(".md") for f in files) and all(f["status"] in ("added", "modified") and f["filename"].startswith("tests/") for f in files)
 
 
 def blamed(listed, causes):
@@ -279,7 +289,8 @@ def first_lines(b, a):
     out = []
     if b and b["stuck"]:
         f, cells = b["stuck"]
-        out.append("The failure at the top of the list has not moved for a week: “%s” happened %s this week and %s the week before, and nobody is working on it." % (f.title, times(cells["this"]["value"]), times(cells["last"]["value"])))
+        out.append("The failure at the top of the list has not moved for a week: “%s” happened %s this week and %s the week before, and %s." % (
+            f.title, times(cells["this"]["value"]), times(cells["last"]["value"]), "its repair is not finished" if f.group == "started" else "nobody is working on it"))
     if a["same"]:
         out.append("The newest %d changes to agents made no difference to any case. %s" % (SAME, DECIDES))
     if b and b["returned"]:
@@ -304,10 +315,12 @@ def render(b, why, a, added, since):
         if b["ranked"]:
             out.append('<div class="wrap"><table><tr><th>Failure</th><th>This week</th><th>The week before</th></tr>%s</table></div>' % "".join(
                 "<tr><td><strong>%s</strong>%s</td><td>%s</td><td>%s</td></tr>" % (h(f.title), '<br><span class="small">high harm</span>' if f.harm else "", show(c["this"]), show(c["last"])) for f, c in b["ranked"]))
-            out.append('<p class="small">Failures with high harm come first, then the most frequent.</p>')
+            out.append('<p class="small">Those that happened this week come first: high harm, then the most frequent.</p>')
+            out.append("<p>%s</p>" % h("Being repaired: %s. Nothing else is started until that is finished." % named(b["repaired"]) if b["repaired"]
+                                       else "Next to repair: %s." % named([b["next"]]) if b["next"] else "Nothing to repair: no failure on the list happened this week."))
         else:
             out.append("<p>No open failure is on the board.</p>")
-        out += ["<p>“%s” came back: %s this week. It was finished on %s.</p>" % (h(f.title), times(c["this"]["value"]), pw.day(f.done)) for f, c in b["back"]]
+        out += ["<p>“%s” came back: %s this week after it was finished on %s.</p>" % (h(f.title), times(c["value"]), pw.day(f.done)) for f, c in b["back"]]
         if b["undated"]:
             out.append('<p class="small">Finished, with a count this week, but the board does not say when they were finished: %s.</p>' % h(named(b["undated"])))
         if b["bad"]:
@@ -354,4 +367,4 @@ def section(key, where, logs, wins, now):
     added, since, fault = added_tests(logs["land"], now)
     lines = first_lines(b, a)
     return lines, render(b, why, a, added, since), {"failures": {"board": "read" if b else "not read" if key else "not set up", "open": len(b["ranked"]) if b else None, "came_back": len(b["returned"]) if b else None,
-                                                                 "agent_changes": a["changes"], "added_tests": added["value"], "first_lines": len(lines), "faults": [*faults, *filter(None, [fault])]}}
+                                                                 "agent_changes": a["changes"], "added_tests": added["value"], "first_lines": lines, "next": b["next"] if b else None, "agents": a["table"], "faults": [*faults, *filter(None, [fault])]}}

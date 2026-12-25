@@ -550,7 +550,7 @@ const STEWARDS: StewardSpec[] = [
       "The brief also has the counts, and the mistakes that repeat, of the other computers over the same time. Look for patterns there and across the computers too: many failed runs, jobs or landings on one of them are a pattern. Name the computer with every number that is not from this one. " +
       "This workflow adds to your reply which computers were read and what is missing there: do not write that yourself. Name each pattern with evidence and a suggested fix; with none, the status is `healthy`.",
     mondayTask:
-      "It is Monday: also do the weekly retro over the last 7 days, and say which patterns repeat across days, not only today's. The latest weekly mistakes report URL is in the `steward-retro-mistakes-report` row of ~/.local/state/agent-ops/workflows.jsonl (its detail): read that page too.",
+      "It is Monday: also do the weekly retro over the last 7 days, and say which patterns repeat across days, not only today's. The latest weekly mistakes report URL is in the `steward-retro-mistakes-report` row of ~/.local/state/agent-ops/workflows.jsonl (its detail): read that page too. When it says `Next to repair`, name that failure first in your reply, as the one the Coordinator now gives to a new agent.",
   },
   {
     name: "steward-retro-mistakes-report",

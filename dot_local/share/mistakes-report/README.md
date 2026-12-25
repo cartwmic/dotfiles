@@ -35,21 +35,23 @@ It is empty by default, and then the page says "not set up". The template `mista
 |---|---|
 | `Counted by: guard RULE` | The refusals of that rule in `guard.jsonl`: the number that the guardrail tables show. |
 | `Counted by: agent-check CHECK` | The refusals of that small-model check, likewise. |
-| `Counted by: seen` | The comments that start with `Seen again:`, by the time of the comment. |
-| `. Harm: high` after any of these | The failure is ranked before all that do not have it. |
+| `Counted by: seen` | The comments that start with `Seen again:`, by the time of the comment. `Seen again (3):` counts as three. |
+| `. Harm: high` after any of these | The failure is ranked before the others that happened this week. |
 | `Has a case: NAME` | An agent case tests for this failure. The name does not reach the page. |
+| `Count fell: N to M` | The number on the page is lower since the repair. `plane-item transition` refuses to finish an item that has a `Counted by:` line until it has this line and a case. |
 
 The newest `Counted by:` line counts. A failure with none is "not counted yet". A line that starts with `Counted by:` and has another form, and a comment with no readable time, are skipped and the page says how many. A rule that no log names is "not measured", not 0: it may be misspelled.
 
 | Number | Meaning |
 |---|---|
-| Order | High harm first, then this week's count; what has no count comes last in its group. Only items that are not finished are ranked. |
-| "Has not moved for a week" | The first failure in that order that happened this week happened at least as often as the week before, and its state is not of the group `started`. Nothing is said when it did not happen or was not measured the week before: a failure that is new this week had no week to move in. |
-| "Came back" (a finished item) | It was finished in the last 28 days and has a count this week, also when that was before it was finished. The date is that of the comment `plane-item transition` writes when it finishes an item. An item finished by hand in Plane has none: the page then lists it apart. |
+| Order | What happened this week comes before what did not; then high harm, then this week's count. A finished item is ranked only when it came back. |
+| Next to repair | The first in that order that happened this week, when no item is of the group `started`. Otherwise the page names what is being repaired. |
+| "Has not moved for a week" | The first failure in that order that happened this week happened at least as often as the week before, also while it is being repaired. Nothing is said when it did not happen or was not measured the week before: a failure that is new this week had no week to move in. |
+| "Came back" (a finished item) | It happened this week after it was finished. The date is that of the comment `plane-item transition` writes when it finishes an item. An item finished by hand in Plane has none: the page then lists it apart. |
 | Right answers of each agent | From the rows of `agent-ops/workflows.jsonl` with the workflow `agent-cases` and the action `case`. Runs that were `right`, of those that were `right` or `wrong`, in the newest version that was run in that time. A version is as new as its first run. Control cases count like the others. |
-| Changes to agents | A version in which a case has another `key` than in the version before it. Of a case that was run several times the newest answer counts. A version with no answered run is passed over. When no case was answered both before and after, the change is counted and the page says that it cannot tell; the newest five are then not "all the same". |
+| Changes to agents | A version in which a case has another `key` than in the version before it. A case is the same when it was right in the same share of its answers. A version with no answered run is passed over. When no case was answered both before and after, the change is counted and the page says that it cannot tell; the newest five are then not "all the same". |
 | Failures that have a case and came back | A count above 0 in any week after the week of the first `Has a case:` line, up to now. Weeks are the 7-day steps back from the run. It stays on the page for as long as the log or the comments show it. |
-| Changes that only added tests | From the newest merge in the landing log back: the PRs of this repository in which every file is new or changed (not moved or removed), is under `tests/`, and loses no line. The count stops at the first of them that a later PR reverted (a title that starts with "Revert" and names it by number or by title, or GitHub's own line `Reverts #N`), or that a `Caused by:` line names, and at ten, which is what is needed before the owner is asked. |
+| Changes that only added tests | From the newest merge in the landing log back: the PRs of this repository in which every file is new or changed (not moved or removed), is under `tests/`, and loses no line, and at least one is not a text (`.md`). The count stops at the first of them that a later PR reverted (a title that starts with "Revert" and names it by number or by title, or GitHub's own line `Reverts #N`), or that a `Caused by:` line names, and at ten, which is what is needed before the owner is asked. |
 
 A board or a GitHub that cannot be read is "not measured" and never stops the page. The board is read one item at a time, because Plane answers 60 requests a minute: when it says it is too busy, the report waits a minute, at most five times in a run. A failure that could not be read has no count. What went wrong is in `failures` in `runs.jsonl`, not on the page. If the section itself fails, the page says so and `failures_error` holds the error.
 

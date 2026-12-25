@@ -352,6 +352,22 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual([c["comment_html"] for c in self.state["comments"]["item-1"]], ["<p>What the owner now has, checked against their words: %s</p>" % HAS[1]])
         self.assertEqual(self.run_script("transition", "WORK-2", "--state", "In Progress", *HAS).returncode, 2, "the text belongs to Done only")
 
+    def test_a_counted_failure_is_done_with_its_case_and_a_lower_count(self):
+        def done(*said):
+            for text in said:
+                self.assertEqual(self.run_script("comment", "WORK-1", "--text", text).returncode, 0)
+            return self.run_script("transition", "WORK-1", "--state", "Done", *HAS)
+        r = done("Counted by: seen. Harm: high")
+        self.assertEqual((r.returncode, "Has a case" in r.stderr, "Count fell" in r.stderr, self.state["patches"]), (1, True, True, []))
+        self.assertEqual(done("Count fell: 3 to 1").returncode, 1)
+        r = self.run_script("transition", "WORK-1", "--state", "In Progress")
+        self.assertEqual(r.returncode, 0, "only Done is held")
+        self.assertEqual(done("Has a case: lost-file").returncode, 0)
+        self.assertEqual(self.run_script("transition", "WORK-1", "--state", "In Progress").returncode, 0)
+        self.assertEqual(done().returncode, 1, "it came back: the old number does not count")
+        self.assertEqual(done("Count fell: 3 to 3").returncode, 1)
+        self.assertEqual(done("Count fell: 3 to 0").returncode, 0)
+
     def records(self, closed=(), **requests):
         """What `change intent`, the owner's card, `land` and `change closeout` leave: each request with its item and the answer on its card ("" when it is still open, None without a card), and
         for a request that was sent to be merged how that went."""
