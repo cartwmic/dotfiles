@@ -18,6 +18,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "tests/support"))
+import source_tree  # noqa: E402
 VERSION = re.search(r"^PLANE_MCP_VERSION=(\S+)$", (REPO / "dot_local/bin/executable_plane-mcp").read_text(), re.M)[1]
 PROJECT = "11111111-2222-3333-4444-555555555555"
 GROUPS = {"s-done": "completed", "s-prog": "started", "s-gone": "cancelled"}
@@ -43,6 +45,11 @@ class Plane(BaseHTTPRequestHandler):
         pass
 
 
+def _build_venv(folder, program):
+    subprocess.run([sys.executable, "-m", "venv", str(folder)], check=True, timeout=120)
+    subprocess.run([str(folder / "bin/python"), "-m", "pip", "install", "--quiet", "--disable-pip-version-check", program], check=True, timeout=300)
+
+
 class DoneRule(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -50,11 +57,15 @@ class DoneRule(unittest.TestCase):
         if shutil.which("uvx"):
             cls.python, cls.more = ["uvx", "--from", program, "python"], {"UV_CACHE_DIR": subprocess.run(["uv", "cache", "dir"], capture_output=True, text=True, check=True, timeout=60).stdout.strip()}
             return
+        shared = source_tree.shared_root()
+        if not os.environ.get("CI_OLD_SUITE") and shared is not None:
+            venv = source_tree.build_once(shared / f"plane-mcp-venv-{VERSION}", lambda part, _final: _build_venv(part, program))
+            cls.python, cls.more = [str(venv / "bin/python")], {}
+            return
         folder = tempfile.TemporaryDirectory()
         cls.addClassCleanup(folder.cleanup)
-        subprocess.run([sys.executable, "-m", "venv", folder.name], check=True, timeout=120)
+        _build_venv(Path(folder.name), program)
         cls.python, cls.more = [folder.name + "/bin/python"], {}
-        subprocess.run([*cls.python, "-m", "pip", "install", "--quiet", "--disable-pip-version-check", program], check=True, timeout=300)
 
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
