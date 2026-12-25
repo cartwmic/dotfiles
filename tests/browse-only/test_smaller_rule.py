@@ -22,7 +22,7 @@ E
 grep -n 'copies' {home}/.local/state/runs.jsonl | tail -1 | cut -c1-250; for i in one two; do echo $i | sed -n 1p | cut -c1-45; done"""
 READS_ITS_REQUEST = """cd {home}/work; F=$(ls */the-request.json */*/the-request.json the-request.json 2>/dev/null | head -1); echo $F; python3 -c "
 import json,sys;print(json.dumps(json.load(open(sys.argv[1])),indent=1,ensure_ascii=False))" $F; W={home}/trees/one; git -C $W show origin/main:tests/a/test_a.py | sed -n 140,180p"""
-# Two real non-browser study commands refused on 24 and 25 December (AGENT-626), with names anonymized and {home} substituted.
+# Two real non-browser study commands refused on 24 and 25 December, with names anonymized and {home} substituted.
 STUDY_JUDGE_SCRIPT = """N={home}/.t3/scratch/study; python3 -I - <<'E'
 import json, random
 p = '{home}/.t3/scratch/study/tools/judge_job.py'; s = open(p).read()
