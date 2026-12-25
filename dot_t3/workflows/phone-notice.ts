@@ -6,12 +6,17 @@ import { phoneNoticeBin } from "../../.local/share/agent-harness/workflow_client
 
 const { workflow, step, sleep } = T3;
 const MAX_WAIT_SEC = 86400;
+const RETRY_BACKOFF_SEC = [120, 300, 900, 1800, 3600];
 
 export function computeWaitSeconds(wakeAtMs: number, nowMs: number): number {
   if (!Number.isFinite(wakeAtMs) || !Number.isFinite(nowMs)) return 0;
   const diff = Math.ceil((wakeAtMs - nowMs) / 1000);
   if (diff <= 0) return 0;
   return Math.min(MAX_WAIT_SEC, diff);
+}
+
+function fallbackRetrySec(attempt: number): number {
+  return RETRY_BACKOFF_SEC[Math.max(0, Math.min(attempt, RETRY_BACKOFF_SEC.length - 1))];
 }
 
 workflow(
@@ -41,29 +46,53 @@ workflow(
       yield* sleep("wait", `${plan.waitSec} seconds`);
     }
 
-    const res = yield* step(
-      "run-check",
-      { returns: Schema.Struct({ outcome: Schema.String }) },
-      Effect.gen(function* () {
-        const args = ["check", "--json"];
-        if (payload.wakeKey) args.push("--run", payload.wakeKey);
-        if (payload.expectRun) args.push("--expect-run", payload.expectRun);
-        if (typeof payload.expectAttempt === "number" && payload.expectAttempt > 0) {
-          args.push("--expect-attempt", String(payload.expectAttempt));
-        }
-        const out = yield* Effect.promise(() => runCommand(phoneNoticeBin(), args, { timeout: 60_000 }));
-        try {
-          const parsed = JSON.parse(String(out.stdout || "").trim());
-          if (parsed && typeof parsed.outcome === "string" && parsed.outcome) {
-            return { outcome: parsed.outcome };
+    let attempt = 0;
+    while (true) {
+      const stepName = attempt === 0 ? "run-check" : `run-check-${attempt}`;
+      const res = yield* step(
+        stepName,
+        {
+          returns: Schema.Struct({
+            outcome: Schema.String,
+            scheduleFailed: Schema.Boolean,
+            retryAfterSec: Schema.Number,
+          }),
+        },
+        Effect.gen(function* () {
+          const args = ["check", "--json"];
+          if (payload.wakeKey) args.push("--run", payload.wakeKey);
+          if (payload.expectRun) args.push("--expect-run", payload.expectRun);
+          const effAttempt = (typeof payload.expectAttempt === "number" ? payload.expectAttempt : 0) + attempt;
+          if (payload.expectRun && effAttempt > 0) {
+            args.push("--expect-attempt", String(effAttempt));
           }
-        } catch {
-          // non-JSON output falls through to exit status
-        }
-        return { outcome: out.code === 0 ? "ok" : "check-error" };
-      }),
-    );
+          const out = yield* Effect.promise(() => runCommand(phoneNoticeBin(), args, { timeout: 60_000 }));
+          try {
+            const parsed = JSON.parse(String(out.stdout || "").trim());
+            if (parsed && typeof parsed.outcome === "string" && parsed.outcome) {
+              const scheduleFailed = Boolean(parsed.scheduleFailed === true || parsed.outcome === "schedule-failed");
+              const retryAfterSec =
+                typeof parsed.retryAfterSec === "number" && Number.isFinite(parsed.retryAfterSec) && parsed.retryAfterSec > 0
+                  ? Math.min(MAX_WAIT_SEC, Math.ceil(parsed.retryAfterSec))
+                  : fallbackRetrySec(attempt);
+              return { outcome: parsed.outcome, scheduleFailed, retryAfterSec };
+            }
+          } catch {
+            // non-JSON output falls through to exit status
+          }
+          if (out.code === 0) {
+            return { outcome: "ok", scheduleFailed: false, retryAfterSec: 0 };
+          }
+          // If phone-notice check could not even produce JSON (e.g. crashed/timed out), retry in-place with backoff.
+          return { outcome: "check-error", scheduleFailed: true, retryAfterSec: fallbackRetrySec(attempt) };
+        }),
+      );
 
-    return { outcome: res.outcome };
+      if (!res.scheduleFailed) {
+        return { outcome: res.outcome };
+      }
+      attempt += 1;
+      yield* sleep(`retry-wait-${attempt}`, `${res.retryAfterSec} seconds`);
+    }
   }),
 );

@@ -647,10 +647,11 @@ export function makeAskOwner(T3: any, deps: { Effect: any; Schema: any; runComma
               const urgent = Boolean((askBase.data as Record<string, unknown> | undefined)?.urgent === true);
               const armArgs = ["arm", ...(urgent ? ["--urgent"] : []), "--run", ctx.run];
               const armRes = yield* Effect.promise(() => runCommand(pbin, armArgs, { timeout: 20_000 }));
-              if (armRes.code !== 0) {
+              // phone-notice arm logs its own arm-failed row on non-zero exit; only log here if it timed out or could not start.
+              if (armRes.code === null || armRes.timedOut) {
                 const detail = armRes.timedOut
                   ? "phone-notice arm timed out"
-                  : firstLineOf(armRes.stderr, 200) || `phone-notice arm exited ${armRes.code ?? "null"}`;
+                  : firstLineOf(armRes.stderr, 200) || "phone-notice arm could not start";
                 safeWorkflowRow({ workflow: cfg.workflow, run: ctx.run, stage: "phone-notice", outcome: "arm-failed", ask: name, detail });
               }
             }

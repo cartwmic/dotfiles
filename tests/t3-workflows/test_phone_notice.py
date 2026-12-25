@@ -658,14 +658,17 @@ same(armCalls, [
   ['arm', '--run', 'r-test'],
 ], 'askOwner arms decision+owner gates and skips agent gate');
 
-// 5. Failing phone-notice arm writes an arm-failed row to workflows.jsonl (never silent)
-const failCli = path.join(dir, 'phone-notice-fail');
-fs.writeFileSync(failCli, '#!/bin/sh\necho "t3 down" >&2\nexit 1\n', { mode: 0o755 });
-process.env.PHONE_NOTICE_BIN = failCli;
+// 5. Timed-out phone-notice arm (process killed before it can log) writes an arm-failed row from ask-owner
+process.env.PHONE_NOTICE_BIN = cli;
+const timeoutRunner = async (bin, args, opts) => {
+  if (bin === cli) return { code: null, stdout: '', stderr: '', timedOut: true };
+  return runCommand(bin, args, opts);
+};
+const { askOwner: askOwnerTimeout } = makeAskOwner(T3, { Effect, Schema, runCommand: timeoutRunner }, { workflow: 'test-wf' });
 seenSteps = new Set();
-await runEffectSync(askOwner('decision', { title: 'Fail arm?', kind: 'decision', notify: false }, { run: 'r-arm-fail', threadId: '', threadSource: 'none' }));
+await runEffectSync(askOwnerTimeout('decision', { title: 'Timeout arm?', kind: 'decision', notify: false }, { run: 'r-arm-timeout', threadId: '', threadSource: 'none' }));
 const wfLog = fs.readFileSync(path.join(process.env.XDG_STATE_HOME, 'agent-ops/workflows.jsonl'), 'utf8');
-if (!wfLog.includes('"arm-failed"') || !wfLog.includes('r-arm-fail')) fail('failing arm did not log arm-failed row');
+if (!wfLog.includes('"arm-failed"') || !wfLog.includes('r-arm-timeout')) fail('timed-out arm did not log arm-failed row');
 
 console.log(JSON.stringify({ ok: true }));
 });
@@ -925,6 +928,118 @@ class PhoneNoticeRegressionTests(unittest.TestCase):
         self.assertEqual(r_ok.returncode, 0)
         self.assertEqual(json.loads(r_ok.stdout)["outcome"], "sent")
         self.assertEqual(len(self.f.ntfy.requests), 1)
+
+    # 2-opus-2 / 2-astra-1: urgent commit retry must still be scheduled even when another card is sent
+    def test_regression_urgent_commit_retry_not_skipped_when_other_card_sends(self):
+        ordinary = make_card("r-ord", "ord", "Ordinary due card?", self.t0 - 15 * 60_000)
+        self.f.set_items([ordinary])
+        r = self.f.run("check", "--json", "--run", "urgent-r-urg", "--expect-run", "r-urg", "--expect-attempt", "0", now_ms=self.t0)
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(json.loads(r.stdout)["outcome"], "sent")
+        self.assertEqual(len(self.f.ntfy.requests), 1)
+        # MUST still schedule the urgent commit retry for r-urg
+        calls = self.f.t3_calls()
+        self.assertTrue(
+            any(parse_t3_start(c)[1].get("expectRun") == "r-urg" for c in calls),
+            f"urgent commit retry was skipped when ordinary card sent: {calls}",
+        )
+
+    # 2-astra-2: a card read at 9:55 must not be treated as 10:05 old if open-items finishes slowly
+    def test_regression_slow_open_items_snapshot_uses_read_start_time_for_age(self):
+        # Simulate open-items starting at 9:55 (card age 595s < 600s) and finishing at 10:05 (605s)
+        t_asked = self.t0
+        clock_file = self.f.root / "clock-ms"
+        clock_file.write_text(str(t_asked + 595_000), encoding="utf-8")
+        # Wrapper advances fake clock? Instead, inject a tiny python open-items that sleeps 0ms
+        # while testing evaluate directly via check: use real wall clock? No: check reads open-items
+        # after recording read_started_ms, so we can test with a 1-second delay? No sleeps!
+        # Use a python harness importing executable_phone-notice and monkeypatching now_ms to return
+        # 595s before read_open_items and 605s after read_open_items (zero sleep, deterministic!).
+        pn = load_module(PHONE_NOTICE_BIN, "phone_notice_snapshot_age_test")
+        card = make_card("r-edge", "edge", "Answered at 9:59?", t_asked)
+        clock_box = [t_asked + 595_000]
+        orig_now = pn.now_ms
+        orig_read = pn.read_open_items
+        orig_sched = pn.schedule_wake
+        orig_send = pn.send_ntfy
+        sent_calls = []
+        env_backup = {k: os.environ.get(k) for k in ("PHONE_NOTICE_CONFIG", "XDG_STATE_HOME", "PHONE_NOTICE_NOW_MS")}
+        def slow_read():
+            # Snapshot taken at 9:55; read finishes 10 seconds later at 10:05
+            clock_box[0] = t_asked + 605_000
+            return ([card], "", 0)
+        try:
+            os.environ["PHONE_NOTICE_CONFIG"] = str(self.f.cfg_file)
+            os.environ["XDG_STATE_HOME"] = str(self.f.state_dir)
+            os.environ.pop("PHONE_NOTICE_NOW_MS", None)
+            pn.now_ms = lambda: clock_box[0]
+            pn.read_open_items = slow_read
+            pn.schedule_wake = lambda wake_at_ms, **kw: (True, f"wake-{wake_at_ms // 1000}", "started", wake_at_ms)
+            pn.send_ntfy = lambda cfg, title, body, urgent: (sent_calls.append((title, body)) or (True, "http 200"))
+            rc = pn.cmd_check(as_json=False, run_tag="wake-early")
+        finally:
+            pn.now_ms = orig_now
+            pn.read_open_items = orig_read
+            pn.schedule_wake = orig_sched
+            pn.send_ntfy = orig_send
+            for k, v in env_backup.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        self.assertEqual(rc, 0)
+        self.assertEqual(sent_calls, [], "check used post-read clock and falsely sent a 9:55 snapshot")
+
+    # 2-astra-3: when schedule_wake fails inside check, phone-notice.ts retries in-workflow via durable sleep
+    def test_regression_workflow_retries_in_place_when_schedule_fails(self):
+        scenario = r"""
+runScenario(async () => {
+  const dir = fs.mkdtempSync(path.join(tmpRoot, 'pn-sched-fail-'));
+  const countFile = path.join(dir, 'count');
+  fs.writeFileSync(countFile, '0');
+  const cli = path.join(dir, 'phone-notice');
+  fs.writeFileSync(cli, `#!${process.execPath}
+const fs = require('fs');
+const n = Number(fs.readFileSync(${JSON.stringify(countFile)}, 'utf8')) + 1;
+fs.writeFileSync(${JSON.stringify(countFile)}, String(n));
+if (n === 1) {
+  process.stdout.write(JSON.stringify({ outcome: 'schedule-failed', scheduleFailed: true, retryAfterSec: 120 }) + '\\n');
+  process.exit(1);
+}
+process.stdout.write(JSON.stringify({ outcome: 'sent', count: 1 }) + '\\n');
+`, { mode: 0o755 });
+  process.env.PHONE_NOTICE_BIN = cli;
+  sleeps.length = 0;
+  const res = await runAsync('phone-notice', { wakeAtMs: Date.now() - 1000, wakeKey: 'wake-1' });
+  same(res.result.outcome, 'sent', 'workflow retried in-place after schedule-failed and delivered');
+  if (sleeps.length !== 1) fail('expected 1 in-workflow retry sleep, got ' + sleeps.length);
+  same(sleeps[0].duration, '120 seconds', 'retry sleep used backoff duration');
+  console.log(JSON.stringify({ ok: true }));
+});
+"""
+        run_harness("phone-notice-sched-fail-retry", scenario)
+
+    # 2-astra-4: failed phone-notice arm via askOwner must log exactly ONE arm-failed row, not two
+    def test_regression_ask_owner_arm_failure_counted_once(self):
+        self.f.fake_t3.write_text("#!/bin/sh\necho 't3 down' >&2\nexit 1\n", encoding="utf-8")
+        self.f.fake_t3.chmod(0o755)
+        scenario = f"""
+runScenario(async () => {{
+  process.env.PHONE_NOTICE_BIN = {json.dumps(str(PHONE_NOTICE_BIN))};
+  process.env.PHONE_NOTICE_CONFIG = {json.dumps(str(self.f.cfg_file))};
+  process.env.PHONE_NOTICE_T3_BIN = {json.dumps(str(self.f.fake_t3))};
+  process.env.XDG_STATE_HOME = {json.dumps(str(self.f.state_dir))};
+  const {{ makeAskOwner }} = globals.__loadHarnessFile('workflow_clients/ask-owner.ts');
+  const {{ runCommand }} = globals.__loadHarnessFile('agent_check/intent-check.ts');
+  const {{ askOwner }} = makeAskOwner(T3, {{ Effect, Schema, runCommand }}, {{ workflow: 'decision' }});
+  seenSteps = new Set();
+  await runEffectSync(askOwner('decision', {{ title: 'Single count?', kind: 'decision', notify: false }}, {{ run: 'r-once', threadId: '', threadSource: 'none' }}));
+  console.log(JSON.stringify({{ ok: true }}));
+}});
+"""
+        run_harness("phone-notice-arm-fail-once", scenario)
+        arm_failed = [r for r in self.f.log_rows() if r.get("outcome") == "arm-failed"]
+        self.assertEqual(len(arm_failed), 1, f"expected 1 arm-failed row, got {len(arm_failed)}: {arm_failed}")
 
 
 def tearDownModule():
