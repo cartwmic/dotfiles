@@ -1,4 +1,4 @@
-"""Tests for board-page: pure core unit tests + real-caller end-to-end journeys against local scripted HTTP backends."""
+"""Tests for board-page: pure core unit tests + real JS execution + real-caller HTTP journeys."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.machinery
 import importlib.util
@@ -15,6 +15,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 BIN = ROOT / "dot_local/bin/executable_board-page"
+PLANE_SYNC_LIB = ROOT / "dot_local/share/plane-sync"
 MAIN_SKILL = ROOT / "dot_local/share/agent-harness/canonical/skills/main-inbox/SKILL.md"
 PROFILE_PERSONAL = ROOT / "dot_local/share/agent-harness/canonical/instructions/profile-personal.md"
 CHEZMOIIGNORE = ROOT / ".chezmoiignore"
@@ -29,6 +30,97 @@ def load_board_page():
 
 
 BP = load_board_page()
+
+
+def run_page_js(html_doc, actions_js, initial_storage=None):
+    """Execute the rendered page's actual inline <script> inside Node with a minimal DOM and window.storage."""
+    data_m = re.search(r'<script id="d" type="application/json">(.*?)</script>', html_doc, re.S)
+    code_m = re.search(r'<script>\s*(.*?)\s*</script>\s*</body>', html_doc, re.S)
+    assert data_m and code_m, "missing embedded JSON or inline script"
+    harness = r"""
+const vm = require("node:vm");
+const dataText = process.env.PAGE_DATA;
+const scriptCode = process.env.PAGE_CODE;
+const actionsCode = process.env.PAGE_ACTIONS;
+const store = JSON.parse(process.env.PAGE_STORE || "{}");
+
+class El {
+  constructor(tag) {
+    this.tagName = tag.toUpperCase();
+    this.attrs = {};
+    this.dataset = {};
+    this.children = [];
+    this.className = "";
+    this.id = "";
+    this.type = "";
+    this.value = "";
+    this.href = "";
+    this.target = "";
+    this.rel = "";
+    this._text = "";
+    this.onclick = null;
+    this.onchange = null;
+  }
+  set textContent(v) { this._text = String(v); this.children = []; }
+  get textContent() { return this.children.length ? this.children.map(c => typeof c === "string" ? c : c.textContent).join("") : this._text; }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return this.attrs[k]; }
+  append(...kids) { for (const k of kids) this.children.push(k); }
+  replaceChildren(...kids) { this.children = []; this._text = ""; this.append(...kids); }
+  querySelectorAll(sel) {
+    const out = [];
+    const want = sel.toUpperCase();
+    const walk = (n) => {
+      for (const c of n.children || []) {
+        if (typeof c === "object") {
+          if (c.tagName === want) out.push(c);
+          walk(c);
+        }
+      }
+    };
+    walk(this);
+    return out;
+  }
+}
+
+const byId = {};
+for (const id of ["d", "warnings", "tabs", "list", "count", "state", "send", "groupBy", "sortBy"]) {
+  byId[id] = new El(id === "groupBy" || id === "sortBy" ? "select" : id === "send" ? "button" : "div");
+  byId[id].id = id;
+}
+byId.d.textContent = dataText;
+const storageCalls = [];
+const sandbox = {
+  document: {
+    getElementById: (id) => byId[id] || null,
+    createElement: (tag) => new El(tag),
+  },
+  window: {
+    storage: {
+      async get(key, shared) { return key in store ? { key, value: store[key], shared } : null; },
+      async set(key, value, shared) { store[key] = value; storageCalls.push({ key, value: JSON.parse(value), shared }); },
+    },
+  },
+  Date, JSON, Map, Object, Array, String, Number, Boolean, RegExp, Promise, setImmediate, console,
+};
+(async () => {
+  vm.runInNewContext(scriptCode, sandbox);
+  await new Promise(r => setImmediate(r));
+  const result = await vm.runInNewContext("(async () => { " + actionsCode + " })()", { ...sandbox, byId, store, storageCalls });
+  process.stdout.write(JSON.stringify({ result, store, storageCalls }));
+})().catch(err => { console.error(err.stack || String(err)); process.exit(1); });
+"""
+    env = {
+        **os.environ,
+        "PAGE_DATA": data_m.group(1),
+        "PAGE_CODE": code_m.group(1),
+        "PAGE_ACTIONS": actions_js,
+        "PAGE_STORE": json.dumps(initial_storage or {}),
+    }
+    done = subprocess.run(["node", "-e", harness], env=env, capture_output=True, text=True, timeout=30)
+    if done.returncode != 0:
+        raise AssertionError("page JS failed: " + (done.stderr or done.stdout))
+    return json.loads(done.stdout)
 
 
 class PureCoreTests(unittest.TestCase):
@@ -51,7 +143,6 @@ class PureCoreTests(unittest.TestCase):
             BP.summarize_item(pr_item, private=False),
             "Asking Main to show the board returns a fresh phone page.",
         )
-        # Private TickTick item shows only tracker metadata, never body prose.
         tt_item = {
             "tracker": "plane-tt",
             "project": "TT",
@@ -66,18 +157,21 @@ class PureCoreTests(unittest.TestCase):
         self.assertEqual(summary, "TickTick \u00b7 Personal \u00b7 due 2026-10-14 \u00b7 repeats \u00b7 reminder")
         self.assertNotIn("secret private notes", summary)
 
-    def test_pure_dedupe_merges_ticktick_and_github_and_keeps_unmirrored(self):
+    def test_pure_dedupe_merges_live_titles_and_hides_closed_mirrors(self):
         plane = [
             {"project": "AGENT", "uuid": "u1", "sequence_id": 10, "title": "Fix backups", "body": "Finished when: Backups restore cleanly.", "state": "Backlog", "group": "backlog", "priority": "high", "updated": "2026-12-24T10:00Z", "external_source": "", "external_id": "", "labels": [], "url": "https://plane.example/u1"},
-            {"project": "GH", "uuid": "u2", "sequence_id": 20, "title": "Old title", "body": "", "state": "Backlog", "group": "backlog", "priority": "none", "updated": "2026-12-24T09:00Z", "external_source": "github", "external_id": "owner/app#5", "labels": ["src:github"], "url": "https://plane.example/u2"},
-            {"project": "TT", "uuid": "u3", "sequence_id": 3, "title": "Check air filter", "body": "private note", "state": "Backlog", "group": "backlog", "priority": "none", "updated": "2026-12-20T09:00Z", "external_source": "ticktick", "external_id": "tt-abc", "labels": ["src:ticktick", "list:Personal"], "url": "https://plane.example/u3"},
+            {"project": "GH", "uuid": "u2", "sequence_id": 20, "title": "Old GH title", "body": "", "state": "Backlog", "group": "backlog", "priority": "none", "updated": "2026-12-24T09:00Z", "external_source": "github", "external_id": "owner/app#5", "labels": ["src:github"], "url": "https://plane.example/u2"},
+            {"project": "TT", "uuid": "u3", "sequence_id": 3, "title": "Old TT title", "body": "private note", "state": "Backlog", "group": "backlog", "priority": "none", "updated": "2026-12-20T09:00Z", "external_source": "ticktick", "external_id": "tt-abc", "labels": ["src:ticktick", "list:Personal"], "url": "https://plane.example/u3"},
         ]
+        closed_mirrors = {("github", "owner/app#88"), ("ticktick", "tt-dropped")}
         ticktick = [
-            {"id": "tt-abc", "title": "Check air filter", "list": "Personal", "due": "2026-09-05T00:00Z", "repeat": True, "has_reminder": False, "labels": [], "updated": "2026-12-20T09:00Z", "url": "https://ticktick.com/webapp/#p/p1/tasks/tt-abc"},
+            {"id": "tt-abc", "title": "Renamed live TT title", "list": "Personal", "due": "2026-09-05T00:00Z", "repeat": True, "has_reminder": False, "labels": [], "updated": "2026-12-20T09:00Z", "url": "https://ticktick.com/webapp/#p/p1/tasks/tt-abc"},
+            {"id": "tt-dropped", "title": "Already dropped in Plane", "list": "Personal", "due": None, "repeat": False, "has_reminder": False, "labels": [], "updated": "2026-12-20T09:00Z", "url": ""},
             {"id": "tt-new", "title": "Buy batteries", "list": "Inbox", "due": None, "repeat": False, "has_reminder": False, "labels": [], "updated": "2026-12-24T12:00Z", "url": "https://ticktick.com/webapp/#p/inbox/tasks/tt-new"},
         ]
         gh_issues = [
-            {"external_id": "owner/app#5", "repo": "owner/app", "title": "Old title", "body": "Makes startup twice as fast.", "url": "https://github.com/owner/app/issues/5", "labels": [], "updated": "2026-12-24T11:00Z"},
+            {"external_id": "owner/app#5", "repo": "owner/app", "title": "Renamed live GH title", "body": "Makes startup twice as fast.", "url": "https://github.com/owner/app/issues/5", "labels": [], "updated": "2026-12-24T11:00Z"},
+            {"external_id": "owner/app#88", "repo": "owner/app", "title": "Dropped GH issue", "body": "Already cancelled in Plane.", "url": "https://github.com/owner/app/issues/88", "labels": [], "updated": "2026-12-24T11:00Z"},
             {"external_id": "owner/app#6", "repo": "owner/app", "title": "Fresh issue", "body": "Not yet mirrored into Plane.", "url": "https://github.com/owner/app/issues/6", "labels": [], "updated": "2026-12-24T12:00Z"},
         ]
         gh_prs = [
@@ -86,11 +180,12 @@ class PureCoreTests(unittest.TestCase):
         gitea = [
             {"external_id": "owner/local-app#1", "repo": "owner/local-app", "title": "Bridge update", "body": "Adds mouse support.", "url": "https://gitea.example/owner/local-app/pulls/1", "is_pr": True, "draft": False, "updated": "2026-12-24T14:00Z"},
         ]
-        merged = BP.dedupe_and_merge(plane, ticktick, gh_issues, gh_prs, gitea)
+        merged = BP.dedupe_and_merge(plane, ticktick, gh_issues, gh_prs, gitea, closed_external=closed_mirrors)
         by_id = {x["id"]: x for x in merged}
         self.assertEqual(set(by_id), {"AGENT-10", "GH-20", "TT-3", "tt:tt-new", "gh:owner/app#6", "gh-pr:owner/app#7", "gitea-pr:owner/local-app#1"})
+        self.assertEqual(by_id["GH-20"]["title"], "Renamed live GH title")
+        self.assertEqual(by_id["TT-3"]["title"], "Renamed live TT title")
         self.assertEqual(by_id["GH-20"]["why"], "Makes startup twice as fast.")
-        self.assertEqual(by_id["GH-20"]["url"], "https://github.com/owner/app/issues/5")
         self.assertTrue(by_id["TT-3"]["private"])
         self.assertEqual(by_id["TT-3"]["body"], "")
         self.assertIn("due 2026-09-05", by_id["TT-3"]["why"])
@@ -98,80 +193,133 @@ class PureCoreTests(unittest.TestCase):
         self.assertTrue(by_id["gh-pr:owner/app#7"]["draft"])
         self.assertFalse(by_id["gitea-pr:owner/local-app#1"]["writable"])
 
-    def test_pure_xss_and_unsafe_url_escaping(self):
+    def test_pure_xss_html_comment_and_unsafe_url_escaping(self):
         items = BP.dedupe_and_merge(
-            [{"project": "AGENT", "uuid": "u1", "sequence_id": 1, "title": "</script><img src=x onerror=alert(1)>", "body": "<!-- comment --> hello world", "state": "Backlog", "group": "backlog", "priority": "none", "updated": "2026-12-24T00:00Z", "external_source": "", "external_id": "", "labels": [], "url": "javascript:alert(1)"}],
+            [{"project": "AGENT", "uuid": "u1", "sequence_id": 1, "title": "Template <!-- opener --> and </script><img src=x onerror=alert(1)>", "body": "Plain text.", "state": "Backlog", "group": "backlog", "priority": "none", "updated": "2026-12-24T00:00Z", "external_source": "", "external_id": "", "labels": [], "url": "javascript:alert(1)"}],
             [], [], [], [],
         )
         self.assertEqual(items[0]["url"], "")
-        page = BP.render_html(items, BP.DEFAULT_CATS, [], "key-1", "25 December 2026")
+        page = BP.render_html(items, BP.DEFAULT_CATS, ["TickTick down"], "key-1", "25 December 2026")
         self.assertNotIn("</script><img", page)
-        self.assertIn("<\\/script><img", page)
+        self.assertNotIn("<!--", page)
         self.assertNotIn("javascript:alert(1)", page)
+        # Prove the inline script actually parses the JSON and draws both the card and warning banner.
+        out = run_page_js(
+            page,
+            "return { warnings: byId.warnings.textContent, titles: byId.list.querySelectorAll('h3').map(h => h.textContent) };",
+        )
+        self.assertIn("TickTick down", out["result"]["warnings"])
+        self.assertEqual(len(out["result"]["titles"]), 1)
+        self.assertIn("Template <!-- opener -->", out["result"]["titles"][0])
 
     def test_html_renders_sortable_groups_and_persists_choices(self):
         items = BP.dedupe_and_merge(
             [
-                {"project": "AGENT", "uuid": "u1", "sequence_id": 1, "title": "First item", "body": "Finished when: First works.", "state": "Backlog", "group": "backlog", "priority": "low", "updated": "2026-12-24T00:00Z", "external_source": "", "external_id": "", "labels": [], "url": "https://plane.example/1"},
-                {"project": "TT", "uuid": "u2", "sequence_id": 2, "title": "Personal errand", "body": "private", "state": "Backlog", "group": "backlog", "priority": "none", "updated": "2026-12-24T01:00Z", "external_source": "ticktick", "external_id": "t2", "labels": ["list:Personal"], "url": ""},
+                {"project": "AGENT", "uuid": "u1", "sequence_id": 1, "title": "Zebra backlog", "body": "Finished when: First works.", "state": "Backlog", "group": "backlog", "priority": "low", "updated": "2026-12-24T01:00Z", "external_source": "", "external_id": "", "labels": [], "url": "https://plane.example/1"},
+                {"project": "AGENT", "uuid": "u3", "sequence_id": 3, "title": "Alpha moving", "body": "Finished when: Moving works.", "state": "In Progress", "group": "started", "priority": "high", "updated": "2026-12-24T03:00Z", "external_source": "", "external_id": "", "labels": [], "url": "https://plane.example/3"},
+                {"project": "TT", "uuid": "u2", "sequence_id": 2, "title": "Personal errand", "body": "private", "state": "Backlog", "group": "backlog", "priority": "none", "updated": "2026-12-24T02:00Z", "external_source": "ticktick", "external_id": "t2", "labels": ["list:Personal"], "url": ""},
             ],
             [], [], [], [],
         )
         notes = {
             "cats": {"home": "Home"},
             "items": {
-                "AGENT-1": {"cat": "home", "title": "Better title", "why": "Plain benefit", "pick": "now", "size": "S"},
+                "AGENT-1": {"cat": "home", "title": "Zebra plain", "why": "Plain benefit", "pick": "now"},
+                "AGENT-3": {"cat": "home", "pick": "drop"},  # suggestion on hidden Moving item must NEVER auto-submit!
                 "TT-2": {"cat": "home", "title": "Rewritten private", "why": "Rewritten why", "pick": "later"},
             },
         }
-        overlaid, cats, has_picks = BP.apply_notes(items, notes)
-        self.assertTrue(has_picks)
+        overlaid, cats = BP.apply_notes(items, notes)
         by_id = {x["id"]: x for x in overlaid}
-        self.assertEqual(by_id["AGENT-1"]["title"], "Better title")
+        self.assertEqual(by_id["AGENT-1"]["title"], "Zebra plain")
         self.assertEqual(by_id["AGENT-1"]["why"], "Plain benefit")
-        # Private item title and why are never rewritten by notes, even if pick/cat are set.
         self.assertEqual(by_id["TT-2"]["title"], "Personal errand")
         self.assertNotIn("Rewritten", by_id["TT-2"]["why"])
-        self.assertEqual(by_id["TT-2"]["pick"], "later")
 
-        page = BP.render_html(overlaid, cats, [], "board-key-test", "25 December 2026", has_picks)
-        self.assertIn('id="groupBy"', page)
-        self.assertIn('id="sortBy"', page)
-        self.assertIn('id="send"', page)
-        self.assertIn("window.storage.set(KEY", page)
-        self.assertIn("window.storage.get(KEY", page)
-        m = re.search(r'<script id="d" type="application/json">(.*?)</script>', page, re.S)
-        self.assertIsNotNone(m)
-        data = json.loads(m.group(1).replace("<\\/", "</"))
-        self.assertEqual(data["key"], "board-key-test")
-        self.assertEqual(len(data["rows"]), 2)
+        page = BP.render_html(overlaid, cats, [], "board-key-test", "25 December 2026")
+        # Execute real JS: switch group (Category -> Tracker), sort (Title), tap Now on AGENT-1, press Send,
+        # then tap Drop on TT-2 WITHOUT pressing Send again, and prove sentPicks only contains AGENT-1!
+        js = """
+        const initialGroups = byId.list.querySelectorAll('h2').map(h => h.textContent);
+        byId.groupBy.onchange({ target: { value: 'tr' } });
+        const trackerGroups = byId.list.querySelectorAll('h2').map(h => h.textContent);
+        byId.sortBy.onchange({ target: { value: 'title' } });
+        const sortedTitles = byId.list.querySelectorAll('h3').map(h => h.textContent);
 
-    def test_pure_plan_apply_idempotency_and_delta_resend(self):
+        // Tap Now on AGENT-1 (first visible item in Plane group)
+        const btns = byId.list.querySelectorAll('button');
+        const agent1Now = btns.find(b => b.dataset.v === 'now');
+        agent1Now.onclick();
+        await new Promise(r => setImmediate(r));
+        const afterTapState = byId.state.textContent;
+        const afterTapSaved = JSON.parse(store['board-key-test']);
+
+        // Press Send
+        await byId.send.onclick();
+        const afterSendState = byId.state.textContent;
+        const afterSendSaved = JSON.parse(store['board-key-test']);
+
+        // Tap Drop on TT-2 AFTER Send without pressing Send again
+        const allDropBtns = byId.list.querySelectorAll('button').filter(b => b.dataset.v === 'drop');
+        allDropBtns[allDropBtns.length - 1].onclick();
+        await new Promise(r => setImmediate(r));
+        const afterUnsentTapState = byId.state.textContent;
+        const afterUnsentTapSaved = JSON.parse(store['board-key-test']);
+
+        return { initialGroups, trackerGroups, sortedTitles, afterTapState, afterTapSaved, afterSendState, afterSendSaved, afterUnsentTapState, afterUnsentTapSaved };
+        """
+        out = run_page_js(page, js)["result"]
+        self.assertEqual(out["initialGroups"], ["Home (2)"])
+        self.assertEqual(out["trackerGroups"], ["Plane (1)", "TickTick (1)"])
+        self.assertEqual(len(out["sortedTitles"]), 2)
+        # Before Send: no sentAt, empty sentPicks; suggested drop on hidden AGENT-3 is NOT in picks or sentPicks!
+        self.assertIsNone(out["afterTapSaved"]["sentAt"])
+        self.assertEqual(out["afterTapSaved"]["sentPicks"], {})
+        self.assertNotIn("AGENT-3", out["afterTapSaved"]["picks"])
+        # After Send: sentAt set, sentPicks has ONLY AGENT-1 (never hidden suggested AGENT-3!)
+        self.assertIsNotNone(out["afterSendSaved"]["sentAt"])
+        self.assertEqual(out["afterSendSaved"]["sentPicks"], {"AGENT-1": "now"})
+        self.assertIn("Tell Main", out["afterSendState"])
+        # After unsent Drop tap on TT-2: draft picks has TT-2, but sentPicks STILL has only AGENT-1!
+        self.assertEqual(out["afterUnsentTapSaved"]["picks"]["TT-2"], "drop")
+        self.assertEqual(out["afterUnsentTapSaved"]["sentPicks"], {"AGENT-1": "now"})
+        self.assertIn("Press Send again", out["afterUnsentTapState"])
+
+    def test_pure_plan_apply_ignores_unsent_picks_and_handles_idempotency(self):
         baseline = {
-            "AGENT-1": {"tracker": "plane", "writable": True, "project": "AGENT", "uuid": "u1", "state": "Backlog", "group": "backlog", "priority": "low"},
-            "AGENT-2": {"tracker": "plane", "writable": True, "project": "AGENT", "uuid": "u2", "state": "In Progress", "group": "started", "priority": "medium"},
-            "gh-pr:o/r#1": {"tracker": "github-pr", "writable": False, "project": "", "uuid": "", "state": "Open PR", "group": "started", "priority": "none"},
+            "AGENT-1": {"tracker": "plane", "writable": True, "project": "AGENT", "uuid": "u1", "state": "Backlog", "group": "backlog", "priority": "low", "updated": "2026-12-24T10:00Z"},
+            "AGENT-2": {"tracker": "plane", "writable": True, "project": "AGENT", "uuid": "u2", "state": "In Progress", "group": "started", "priority": "medium", "updated": "2026-12-24T10:00Z"},
+            "gh-pr:o/r#1": {"tracker": "github-pr", "writable": False, "project": "", "uuid": "", "state": "Open PR", "group": "started", "priority": "none", "updated": "2026-12-24T10:00Z"},
         }
         with self.assertRaises(BP.NotSent):
-            BP.plan_apply(baseline, {"picks": {"AGENT-1": "now"}, "sentAt": None}, [], "25 December 2026")
+            BP.plan_apply(baseline, {"picks": {"AGENT-1": "now"}, "sentPicks": {}, "sentAt": None}, [], "25 December 2026")
+        # Unsent tap in picks (AGENT-1 -> drop) is ignored because sentPicks still has AGENT-1 -> now!
         plan1 = BP.plan_apply(
             baseline,
-            {"picks": {"AGENT-1": "now", "AGENT-2": "now", "gh-pr:o/r#1": "drop"}, "sentAt": "2026-12-25T01:00:00Z"},
+            {"picks": {"AGENT-1": "drop"}, "sentPicks": {"AGENT-1": "now", "AGENT-2": "now", "gh-pr:o/r#1": "drop"}, "sentAt": "2026-12-25T01:00:00Z"},
             [],
             "25 December 2026",
         )
         self.assertEqual([a["key"] for a in plan1["actions"]], ["AGENT-1"])
+        self.assertEqual(plan1["actions"][0]["choice"], "now")
         self.assertEqual(plan1["actions"][0]["patch"], {"priority": "medium"})
         self.assertEqual(plan1["skipped"][0]["reason"], "already-started")
         self.assertEqual(plan1["readonly"][0]["key"], "gh-pr:o/r#1")
 
         # Re-running with same sentAt skips AGENT-1; re-sending with changed choice applies delta.
-        applied = [{"key": "AGENT-1", "sent_at": "2026-12-25T01:00:00Z", "choice": "now", "new_state": "Backlog", "new_group": "backlog", "new_priority": "medium"}]
-        plan2 = BP.plan_apply(baseline, {"picks": {"AGENT-1": "now"}, "sentAt": "2026-12-25T01:00:00Z"}, applied, "25 December 2026")
+        applied = [{"key": "AGENT-1", "sent_at": "2026-12-25T01:00:00Z", "choice": "now", "new_state": "Backlog", "new_group": "backlog", "new_priority": "medium", "new_updated": "2026-12-25T01:01Z", "commented": True}]
+        plan2 = BP.plan_apply(baseline, {"sentPicks": {"AGENT-1": "now"}, "sentAt": "2026-12-25T01:00:00Z"}, applied, "25 December 2026")
         self.assertEqual(plan2["actions"], [])
         self.assertEqual(plan2["skipped"][0]["reason"], "already-applied")
 
-        plan3 = BP.plan_apply(baseline, {"picks": {"AGENT-1": "drop"}, "sentAt": "2026-12-25T02:00:00Z"}, applied, "25 December 2026")
+        # Partial write recovery: if patch succeeded but comment failed, retry finishes ONLY the missing comment.
+        half_applied = [{"key": "AGENT-1", "sent_at": "2026-12-25T01:00:00Z", "choice": "drop", "new_state": "Cancelled", "new_group": "cancelled", "new_priority": "low", "new_updated": "2026-12-25T01:01Z", "commented": False}]
+        plan_recover = BP.plan_apply(baseline, {"sentPicks": {"AGENT-1": "drop"}, "sentAt": "2026-12-25T01:00:00Z"}, half_applied, "25 December 2026")
+        self.assertEqual(len(plan_recover["actions"]), 1)
+        self.assertTrue(plan_recover["actions"][0]["comment_only"])
+        self.assertEqual(plan_recover["actions"][0]["patch"], {})
+
+        plan3 = BP.plan_apply(baseline, {"sentPicks": {"AGENT-1": "drop"}, "sentAt": "2026-12-25T02:00:00Z"}, applied, "25 December 2026")
         self.assertEqual(len(plan3["actions"]), 1)
         self.assertEqual(plan3["actions"][0]["expected_priority"], "medium")
         self.assertEqual(plan3["actions"][0]["patch"], {"state_group": "cancelled"})
@@ -200,9 +348,11 @@ class ScriptedTrackers:
                 {"id": "uuid-a2", "sequence_id": 2, "name": "Old cleanup", "description_html": "<p>Drop me.</p>", "state": "st-a-backlog", "priority": "none", "updated_at": "2026-12-23T10:00:00Z", "external_source": None, "external_id": None, "labels": []},
                 {"id": "uuid-a3", "sequence_id": 3, "name": "Concurrent edit item", "description_html": "<p>Changed elsewhere.</p>", "state": "st-a-backlog", "priority": "low", "updated_at": "2026-12-24T09:00:00Z", "external_source": None, "external_id": None, "labels": []},
                 {"id": "uuid-a4", "sequence_id": 4, "name": "Private family item SECRETTERM", "description_html": "<p>Sensitive details SECRETTERM</p>", "state": "st-a-backlog", "priority": "none", "updated_at": "2026-12-24T08:00:00Z", "external_source": None, "external_id": None, "labels": []},
+                {"id": "uuid-a5", "sequence_id": 5, "name": "Archived later item", "description_html": "<p>Will 404 on apply.</p>", "state": "st-a-backlog", "priority": "none", "updated_at": "2026-12-24T07:00:00Z", "external_source": None, "external_id": None, "labels": []},
             ],
             "p-gh": [
                 {"id": "uuid-g1", "sequence_id": 10, "name": "Mirrored issue", "description_html": "<p>old</p>", "state": "st-g-backlog", "priority": "none", "updated_at": "2026-12-24T11:00:00Z", "external_source": "github", "external_id": "owner/repo#5", "labels": []},
+                {"id": "uuid-g2", "sequence_id": 11, "name": "Already cancelled mirror", "description_html": "<p>dropped</p>", "state": "st-g-cancel", "priority": "none", "updated_at": "2026-12-24T11:00:00Z", "external_source": "github", "external_id": "owner/repo#11", "labels": []},
             ],
             "p-tt": [
                 {"id": "uuid-t1", "sequence_id": 4, "name": "Check smoke detectors", "description_html": "<p>private tt body</p>", "state": "st-t-backlog", "priority": "none", "updated_at": "2026-12-20T10:00:00Z", "external_source": "ticktick", "external_id": "tt-1", "labels": []},
@@ -218,6 +368,8 @@ class ScriptedTrackers:
         self.upstream_writes = []
         self.artifacts = {}
         self.storage = {}
+        self.archived_uuids = set()
+        self.fail_comment_once = False
         self.fail_ticktick = False
         self.gitea_issues_403 = False
         self.fail_all = False
@@ -262,11 +414,12 @@ class ScriptedTrackers:
                 m = re.fullmatch(r"/api/v1/workspaces/personal/projects/([^/]+)/issues/([^/]+)/", path)
                 if m:
                     pid, uid = m.groups()
+                    if uid in state.archived_uuids:
+                        return self.send_json(404, {"detail": "Not found."})
                     for it in state.plane_issues[pid]:
                         if it["id"] == uid:
                             return self.send_json(200, it)
                     return self.send_json(404, {"error": "not found"})
-                # TickTick
                 if path == "/open/v1/project":
                     if state.fail_ticktick:
                         return self.send_json(500, {"error": "boom"})
@@ -275,7 +428,6 @@ class ScriptedTrackers:
                     return self.send_json(200, {"tasks": [{"id": "tt-1", "projectId": "tt-p1", "title": "Check smoke detectors", "status": 0, "dueDate": "2026-10-14T00:00Z", "repeatFlag": "RRULE:FREQ=MONTHLY"}]})
                 if path == "/open/v1/project/inbox/data":
                     return self.send_json(200, {"tasks": [{"id": "tt-2", "projectId": "inbox", "title": "Unsynced private errand", "status": 0}]})
-                # Gitea
                 if path == "/api/v1/repos/search":
                     return self.send_json(200, {"data": [
                         {"full_name": "owner/mirror-repo", "mirror": True, "archived": False, "open_pr_counter": 5, "open_issues_count": 5},
@@ -299,6 +451,7 @@ class ScriptedTrackers:
                     for it in state.plane_issues[pid]:
                         if it["id"] == uid:
                             it.update(body)
+                            it["updated_at"] = "2026-12-25T04:10:00Z"
                             return self.send_json(200, it)
                 state.upstream_writes.append(("PATCH", path))
                 return self.send_json(404, {})
@@ -308,6 +461,9 @@ class ScriptedTrackers:
                 body = self.read_json()
                 m = re.fullmatch(r"/api/v1/workspaces/personal/projects/([^/]+)/issues/([^/]+)/comments/", path)
                 if m:
+                    if state.fail_comment_once:
+                        state.fail_comment_once = False
+                        return self.send_json(500, {"error": "transient comment error"})
                     pid, uid = m.groups()
                     state.plane_comments.append((pid, uid, body.get("comment_html", "")))
                     return self.send_json(201, {"id": "c-1"})
@@ -361,6 +517,7 @@ class JourneyTests(unittest.TestCase):
                                 "pageInfo": {"hasNextPage": False},
                                 "nodes": [
                                     {"number": 5, "title": "Mirrored issue", "body": "Speeds up deploy.", "url": "https://github.com/owner/repo/issues/5", "createdAt": "2026-12-24T00:00Z", "updatedAt": "2026-12-24T11:00Z", "labels": {"nodes": []}},
+                                    {"number": 11, "title": "Already cancelled mirror", "body": "Cancelled in Plane.", "url": "https://github.com/owner/repo/issues/11", "createdAt": "2026-12-24T00:00Z", "updatedAt": "2026-12-24T11:00Z", "labels": {"nodes": []}},
                                     {"number": 9, "title": "Unmirrored GH issue", "body": "Fresh GitHub issue.", "url": "https://github.com/owner/repo/issues/9", "createdAt": "2026-12-24T00:00Z", "updatedAt": "2026-12-24T12:00Z", "labels": {"nodes": []}},
                                 ],
                             },
@@ -418,6 +575,7 @@ class JourneyTests(unittest.TestCase):
             "PLANE_BASE_URL": self.srv.url,
             "PLANE_WORKSPACE_SLUG": "personal",
             "PLANE_API_KEY": "test-plane-secret-token",
+            "PLANE_SYNC_LIB": str(PLANE_SYNC_LIB),
             "PLANE_SYNC_TICKTICK_BASE": self.srv.url,
             "PLANE_SYNC_TICKTICK_TOKEN": "test-ticktick-secret-token",
             "BOARD_PAGE_GH_BIN": str(self.gh_bin),
@@ -445,13 +603,12 @@ class JourneyTests(unittest.TestCase):
 
         html_doc = self.srv.artifacts[aid]["content"]
         m = re.search(r'<script id="d" type="application/json">(.*?)</script>', html_doc, re.S)
-        data = json.loads(m.group(1).replace("<\\/", "</"))
+        data = json.loads(m.group(1))
         ids = {r["id"] for r in data["rows"]}
-        # Plane AGENT (4) + mirrored GH-10 (deduped with owner/repo#5) + unmirrored GH #9 + GH PR #42
-        # + mirrored TT-4 (deduped with tt-1) + unmirrored tt-2 + Gitea PR #14 + Gitea issue #2 (mirror repo skipped).
+        # owner/repo#11 is cancelled in Plane GH and must NOT reappear as gh:owner/repo#11.
         self.assertEqual(
             ids,
-            {"AGENT-1", "AGENT-2", "AGENT-3", "AGENT-4", "GH-10", "gh:owner/repo#9", "gh-pr:owner/repo#42", "TT-4", "tt:tt-2", "gitea-pr:owner/local-app#14", "gitea:owner/local-app#2"},
+            {"AGENT-1", "AGENT-2", "AGENT-3", "AGENT-4", "AGENT-5", "GH-10", "gh:owner/repo#9", "gh-pr:owner/repo#42", "TT-4", "tt:tt-2", "gitea-pr:owner/local-app#14", "gitea:owner/local-app#2"},
         )
         by_id = {r["id"]: r for r in data["rows"]}
         self.assertEqual(by_id["GH-10"]["w"], "Speeds up deploy.")
@@ -459,30 +616,33 @@ class JourneyTests(unittest.TestCase):
         self.assertIn("due 2026-10-14", by_id["TT-4"]["w"])
         self.assertIn("repeats", by_id["TT-4"]["w"])
         self.assertEqual(storage_key, data["key"])
-        # Main instructions and skill route "show me the board" to board-page.
         self.assertIn("show me the board", PROFILE_PERSONAL.read_text(encoding="utf-8"))
         self.assertIn("board-page apply", MAIN_SKILL.read_text(encoding="utf-8"))
 
-    def test_apply_writes_plane_skips_changed_and_preserves_upstream(self):
+    def test_apply_writes_plane_skips_changed_archived_and_preserves_upstream(self):
         pub = self.run_cmd("publish")
         self.assertEqual(pub.returncode, 0, pub.stderr)
         aid, _, storage_key = pub.stdout.strip().splitlines()
 
         # Before Send (no sentAt): exits 3, writes nothing.
-        self.srv.storage[(aid, storage_key)] = json.dumps({"picks": {"AGENT-1": "now"}, "sentAt": None})
+        self.srv.storage[(aid, storage_key)] = json.dumps({"picks": {"AGENT-1": "now"}, "sentPicks": {}, "sentAt": None})
         not_sent = self.run_cmd("apply", aid, "--go")
         self.assertEqual(not_sent.returncode, 3, not_sent.stderr)
         self.assertEqual(self.srv.plane_patches, [])
 
-        # Simulate concurrent edit on AGENT-3 before apply.
-        self.srv.plane_issues["p-agent"][2]["priority"] = "high"
+        # Simulate: (a) description/title edit on AGENT-3 (updated_at changes, priority/state unchanged!),
+        # (b) AGENT-5 archived/deleted (404 on get_issue).
+        self.srv.plane_issues["p-agent"][2]["updated_at"] = "2026-12-25T04:01:00Z"
+        self.srv.archived_uuids.add("uuid-a5")
 
-        # Save real choices with sentAt across Plane, mirrored TT, GitHub PR, Gitea PR, unsynced TickTick.
+        # Save choices via sentPicks; put an unsent Drop on AGENT-4 in picks only (must NOT apply!).
         self.srv.storage[(aid, storage_key)] = json.dumps({
-            "picks": {
+            "picks": {"AGENT-1": "now", "AGENT-4": "drop"},
+            "sentPicks": {
                 "AGENT-1": "now",
                 "AGENT-2": "drop",
                 "AGENT-3": "later",
+                "AGENT-5": "drop",
                 "TT-4": "drop",
                 "gh-pr:owner/repo#42": "now",
                 "gitea-pr:owner/local-app#14": "drop",
@@ -496,15 +656,17 @@ class JourneyTests(unittest.TestCase):
         self.assertEqual(dry.returncode, 0, dry.stderr)
         self.assertIn("DRY AGENT-1 now", dry.stdout)
         self.assertIn("SKIP AGENT-3 (later): changed meanwhile", dry.stdout)
+        self.assertIn("SKIP AGENT-5 (drop): changed meanwhile (deleted or archived)", dry.stdout)
         self.assertEqual(self.srv.plane_patches, [])
 
-        # Live apply writes only Plane items that did not change meanwhile.
+        # Live apply writes valid Plane items, skips changed AGENT-3 & archived AGENT-5, never drops unsent AGENT-4.
         go = self.run_cmd("apply", aid, "--go")
         self.assertEqual(go.returncode, 0, go.stderr)
         self.assertIn("APPLY AGENT-1 now", go.stdout)
         self.assertIn("APPLY AGENT-2 drop {'state': 'Cancelled'}", go.stdout)
         self.assertIn("APPLY TT-4 drop {'state': 'Cancelled'}", go.stdout)
         self.assertIn("SKIP AGENT-3 (later): changed meanwhile", go.stdout)
+        self.assertIn("SKIP AGENT-5 (drop): changed meanwhile (deleted or archived)", go.stdout)
         self.assertIn("Outside Plane (not changed upstream):", go.stdout)
         self.assertIn("gh-pr:owner/repo#42 now", go.stdout)
         self.assertIn("gitea-pr:owner/local-app#14 drop", go.stdout)
@@ -515,13 +677,36 @@ class JourneyTests(unittest.TestCase):
         self.assertEqual(patched_uids["uuid-a2"], {"state": "st-a-cancel"})
         self.assertEqual(patched_uids["uuid-t1"], {"state": "st-t-cancel"})
         self.assertNotIn("uuid-a3", patched_uids)
+        self.assertNotIn("uuid-a4", patched_uids)
+        self.assertNotIn("uuid-a5", patched_uids)
         self.assertEqual(len(self.srv.plane_comments), 3)
         self.assertEqual(self.srv.upstream_writes, [])
 
-        # Re-running apply --go with same sentAt is a clean idempotent no-op.
+        # Re-running apply --go with same sentAt is a clean idempotent no-op and names skipped items.
         again = self.run_cmd("apply", aid, "--go")
         self.assertEqual(again.returncode, 0, again.stderr)
         self.assertEqual(len(self.srv.plane_comments), 3)
+        self.assertIn("SKIP AGENT-1 (now): already-applied", again.stdout)
+
+    def test_apply_recovers_missing_comment_after_partial_failure(self):
+        pub = self.run_cmd("publish")
+        self.assertEqual(pub.returncode, 0, pub.stderr)
+        aid, _, storage_key = pub.stdout.strip().splitlines()
+        self.srv.storage[(aid, storage_key)] = json.dumps({
+            "sentPicks": {"AGENT-1": "now", "AGENT-2": "drop"},
+            "sentAt": "2026-12-25T04:05:00Z",
+        })
+        self.srv.fail_comment_once = True
+        first = self.run_cmd("apply", aid, "--go")
+        self.assertEqual(first.returncode, 1)
+        # AGENT-1 was patched before comment failed; log must still record error & applied count.
+        rows = [json.loads(line) for line in self.log_file.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(rows[-1]["outcome"], "failed")
+        # Retry finishes AGENT-1's missing comment AND applies AGENT-2 cleanly.
+        retry = self.run_cmd("apply", aid, "--go")
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        commented_uids = {uid for _, uid, _ in self.srv.plane_comments}
+        self.assertEqual(commented_uids, {"uuid-a1", "uuid-a2"})
 
     def test_private_tasks_keep_verbatim_title_and_logs_stay_clean(self):
         snap = self.run_cmd("collect")
@@ -538,33 +723,37 @@ class JourneyTests(unittest.TestCase):
         self.assertEqual(pub.returncode, 0, pub.stderr)
         aid = pub.stdout.strip().splitlines()[0]
 
-        # Inspect log and baseline: zero titles, descriptions, private terms, or tokens.
+        # Bad positional arg carrying private text must NOT leak into board-page.jsonl.
+        bad = self.run_cmd("SECRETTERM-bad-positional-title")
+        self.assertEqual(bad.returncode, 2)
+        bad_id = self.run_cmd("apply", "SECRETTERM/bad")
+        self.assertEqual(bad_id.returncode, 1)
+
         log_text = self.log_file.read_text(encoding="utf-8")
         baseline_text = (self.state_dir / ("%s.json" % aid)).read_text(encoding="utf-8")
         for blob in (log_text, baseline_text):
             for forbidden in ("SECRETTERM", "Check smoke detectors", "Unsynced private errand", "test-plane-secret-token", "test-ticktick-secret-token", "test-gitea-secret-token", "Build board page"):
                 self.assertNotIn(forbidden, blob)
 
-        # §14 log replay & usage counts: two valid JSON lines with ts, run_id, duration_ms, outcome.
         rows = [json.loads(line) for line in log_text.splitlines() if line.strip()]
-        self.assertEqual(len(rows), 2)
-        self.assertEqual([r["command"] for r in rows], ["collect", "publish"])
-        self.assertTrue(all(r["outcome"] == "ok" and isinstance(r["duration_ms"], int) for r in rows))
+        self.assertEqual([r["command"] for r in rows], ["collect", "publish", "unknown", "apply"])
+        self.assertTrue(all(isinstance(r["duration_ms"], int) for r in rows))
 
-    def test_partial_tracker_failure_publishes_with_top_banner(self):
+    def test_partial_tracker_failure_publishes_with_top_banner_and_logs_missed_tracker(self):
         self.srv.fail_ticktick = True
         self.srv.gitea_issues_403 = True
         res = self.run_cmd("publish")
         self.assertEqual(res.returncode, 0, res.stderr)
         aid = res.stdout.strip().splitlines()[0]
         html_doc = self.srv.artifacts[aid]["content"]
-        m = re.search(r'<script id="d" type="application/json">(.*?)</script>', html_doc, re.S)
-        data = json.loads(m.group(1).replace("<\\/", "</"))
-        self.assertTrue(any("TickTick" in w for w in data["warnings"]))
-        self.assertTrue(any("Gitea issues in owner/local-app" in w for w in data["warnings"]))
+        out = run_page_js(html_doc, "return byId.warnings.textContent;")
+        self.assertIn("TickTick", out["result"])
+        self.assertIn("Gitea issues in owner/local-app", out["result"])
         rows = [json.loads(line) for line in self.log_file.read_text(encoding="utf-8").splitlines()]
         self.assertEqual(rows[-1]["outcome"], "partial")
         self.assertGreaterEqual(rows[-1]["warnings"], 2)
+        self.assertIn("TickTick", rows[-1]["missed_trackers"])
+        self.assertIn("Gitea", rows[-1]["missed_trackers"])
 
         # When every tracker fails, command exits 1 and logs outcome=failed.
         self.srv.fail_all = True
