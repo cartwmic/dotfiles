@@ -68,11 +68,18 @@ priv fn log_run(
     line.push_str("}\n")
     try {
         std.sys.Fs.make_dir_all(dir)?
-        let existing = if std.sys.Fs.exists(path)? { std.sys.Fs.read_text(path)? } else { "" }
-        let out = std.bytes.Bytes.with_capacity(existing.len() + line.len())
-        out.push_str(existing)
-        out.push_bytes(line.view_of())
-        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move out))?
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+        let wrote = try {
+            std.sys.Fs.write_all(fd, line.view_of())?
+            true
+        } catch { _ => false }
+        let closed = try {
+            std.sys.Fs.close(move fd)?
+            true
+        } catch { _ => false }
+        if !wrote || !closed {
+            std.sys.Stdio.eprintln("decision-measures: could not write ${path}")
+        }
     } catch {
         _ => std.sys.Stdio.eprintln("decision-measures: could not write ${path}")
     }
@@ -179,6 +186,15 @@ priv fn query_day_counts(db_path: str, thread: str) -> Vec<DayCount> needs { Sql
     days
 }
 
+priv const HELP_TEXT: str = "usage: decision-measures [-h] [--log LOG] [--db DB] [--main-thread MAIN_THREAD] [--first FIRST] [--since SINCE]\n\nM1  wait per decision: stage `decision` rows `answered` (waitMs, per key).\nM2  share of answers that are `other` (a listed `other`, not a bad choice): the most in any 20 answers in a row (all of them when fewer than 20). Above 8: the cards are the wrong shape.\nM3  answers by `answeredBy` (the title of the signalling thread, stamped by T3). 0 page answers of the first 20: drop the page from the instructions.\nM4  Coordinator messages in Main per day: text starts `Coordinator:` or `Coordinator,` (exact case) and not `Coordinator: URGENT:`.\nM5  urgent messages per day: text starts `URGENT:` or `Coordinator: URGENT:` (exact case). Above 3 a day: tighten the urgent rule.\nM6  bad answers that got past T3: `answered` rows with choiceValid:false or reasonMissing:true (0 expected by design).\nM7  cards the owner merely dismissed: `answered` rows with choice `dismissed`. Above 1 in 5 of answered cards: change course.\nM8  lost answers: a failed reply or failed gate forward more than an hour old whose thread is in T3's record without the answer (or whose warning reached nobody). One is enough to change course. `m8_check` lists unjudgeable failures to inspect.\nM9  cards whose message T3 did not confirm in the Coordinator's thread (`postedIn` `main` or `nowhere`).\n"
+
+priv fn after_prefix(s: str, prefix: str) -> Option<str> {
+    if !s.starts_with(prefix) { return .None }
+    let bv = std.bytes.of_str(s)
+    let b = bv.view_of()
+    try { .Some(std.text.from_utf8_slice(b[prefix.len()..b.len()])?) } catch { _ => .None }
+}
+
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let timer = std.time.Timer.start()
     let home = std.sys.Env.var("HOME") ?? ""
@@ -195,12 +211,21 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
         if a == "--log" && i + 1u64 < args.len() {
             log_path = args[i + 1u64].clone()
             i = i + 2u64
+        } else if after_prefix(a, "--log=") is .Some(v) {
+            log_path = v
+            i = i + 1u64
         } else if a == "--db" && i + 1u64 < args.len() {
             db_path = args[i + 1u64].clone()
             i = i + 2u64
+        } else if after_prefix(a, "--db=") is .Some(v) {
+            db_path = v
+            i = i + 1u64
         } else if a == "--main-thread" && i + 1u64 < args.len() {
             main_thread = args[i + 1u64].clone()
             i = i + 2u64
+        } else if after_prefix(a, "--main-thread=") is .Some(v) {
+            main_thread = v
+            i = i + 1u64
         } else if a == "--first" && i + 1u64 < args.len() {
             let parsed = try { std.num.parse_i64(args[i + 1u64])? } catch {
                 _ => {
@@ -210,6 +235,15 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
             }
             first = if parsed <= 0 { 0u64 } else { parsed.to_u64() }
             i = i + 2u64
+        } else if after_prefix(a, "--first=") is .Some(v) {
+            let parsed = try { std.num.parse_i64(v)? } catch {
+                _ => {
+                    std.sys.Stdio.eprintln("decision-measures: invalid --first: ${v}")
+                    return 2
+                }
+            }
+            first = if parsed <= 0 { 0u64 } else { parsed.to_u64() }
+            i = i + 1u64
         } else if a == "--since" && i + 1u64 < args.len() {
             let norm = try { utc_time(args[i + 1u64])? } catch {
                 BadTime { input } => {
@@ -219,9 +253,18 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
             }
             since_opt = .Some(norm)
             i = i + 2u64
+        } else if after_prefix(a, "--since=") is .Some(v) {
+            let norm = try { utc_time(v)? } catch {
+                BadTime { input } => {
+                    std.sys.Stdio.eprintln("decision-measures: not a date or time: '${input}' (use 2026-12-22 or 2026-12-22T10:00Z)")
+                    return 2
+                }
+            }
+            since_opt = .Some(norm)
+            i = i + 1u64
         } else if a == "-h" || a == "--help" {
-            let _ = try { std.sys.Stdio.write_out("usage: decision-measures [--log FILE] [--db FILE] [--main-thread ID] [--first N] [--since TIME]\n")? } catch { _ => {} }
-            return 0
+            let ok = try { std.sys.Stdio.write_out(HELP_TEXT)?; true } catch { _ => false }
+            return if ok { 0 } else { 1 }
         } else {
             std.sys.Stdio.eprintln("decision-measures: unrecognized argument: ${a}")
             return 2
@@ -233,9 +276,24 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
     let hour_ago = format_utc_secs(now_s - 3600)
     let since_str = match since_opt { .Some(s) => s.clone(), .None => "" }
 
-    let log_text = try {
-        if std.sys.Fs.exists(log_path)? { std.sys.Fs.read_text(log_path)? } else { "" }
-    } catch { _ => "" }
+    let log_exists = try { std.sys.Fs.exists(log_path)? } catch {
+        _ => {
+            std.sys.Stdio.eprintln("decision-measures: cannot stat ${log_path}")
+            log_run(utc_z, "failed", since_opt, timer.elapsed_ms(), false, 0u64, 0u64, 0u64, 0u64)
+            return 1
+        }
+    }
+    let log_text = if log_exists {
+        try { std.sys.Fs.read_text(log_path)? } catch {
+            _ => {
+                std.sys.Stdio.eprintln("decision-measures: cannot read ${log_path}")
+                log_run(utc_z, "failed", since_opt, timer.elapsed_ms(), false, 0u64, 0u64, 0u64, 0u64)
+                return 1
+            }
+        }
+    } else {
+        ""
+    }
     let rows = parse_decision_rows(log_text, since_str)
     let has_db = try { std.sys.Fs.exists(db_path)? } catch { _ => false }
 
@@ -270,7 +328,12 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
         let m8_lost_n = m.m8_lost_answers.len()
         let m8_check_n = m.m8_check.len()
         let json_out = format_output_json(m, db_path, days)
-        let _ = try { std.sys.Stdio.write_out(json_out)? } catch { _ => {} }
+        let wrote_out = try { std.sys.Stdio.write_out(json_out)?; true } catch { _ => false }
+        if !wrote_out {
+            std.sys.Stdio.eprintln("decision-measures: failed to write report to stdout")
+            log_run(utc_z, "failed", since_opt, timer.elapsed_ms(), false, 0u64, 0u64, 0u64, 0u64)
+            return 1
+        }
         log_run(utc_z, outcome, since_opt, timer.elapsed_ms(), true, answered, m7_n, m8_lost_n, m8_check_n)
         0
     }

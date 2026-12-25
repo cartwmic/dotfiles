@@ -290,6 +290,65 @@ class Measures(unittest.TestCase):
         self.assertEqual(out["m2_other_of_window"], 0)
         self.assertEqual(out["m6_bad_signals_of_window"], 0)
 
+    def test_unreadable_existing_log_fails_closed_and_equals_flags_and_help_work(self):
+        # Invalid UTF-8 in an existing log must fail closed instead of silently printing 0 answers.
+        bad_log = self.dir / "bad.jsonl"
+        bad_log.write_bytes(b"\xff\xfe\xfd\n")
+        r = self.run_cmd("--log", str(bad_log), "--db", str(self.dir / "none.sqlite"))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("cannot read", r.stderr)
+        self.assertEqual(self.last_logged()["outcome"], "failed")
+
+        # Equals-sign flags and full --help output work.
+        self.write_log([])
+        r_eq = self.run_cmd(f"--log={self.log}", f"--db={self.dir / 'none.sqlite'}", "--since=2026-12-22")
+        self.assertEqual(r_eq.returncode, 0, r_eq.stderr)
+        self.assertEqual(self.last_logged()["since"], "2026-12-22T00:00:00")
+        r_help = self.run_cmd("--help")
+        self.assertEqual(r_help.returncode, 0)
+        self.assertIn("M8", r_help.stdout)
+        self.assertIn("change course", r_help.stdout)
+
+    def test_failed_stdout_write_exits_non_zero_and_logs_failed(self):
+        assert self._binary is not None and self._state_dir is not None
+        self.write_log([])
+        devfull = Path("/dev/full")
+        if not devfull.exists():
+            self.skipTest("/dev/full not available")
+        with open(devfull, "wb") as sink:
+            r = subprocess.run(
+                [str(self._binary), "--log", str(self.log), "--db", str(self.dir / "none.sqlite")],
+                stdout=sink,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=30,
+                env={**os.environ, "XDG_STATE_HOME": self._state_dir.name},
+            )
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(self.last_logged()["outcome"], "failed")
+
+    def test_readme_keeps_python_command_in_container_mode_and_work_profile(self):
+        if not shutil.which("chezmoi"):
+            self.skipTest("chezmoi not installed")
+        tmpl = (REPO / "dot_local/share/agent-harness/README.md.tmpl").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory(prefix="dm-readme-") as tmp:
+            cfg = Path(tmp) / "chezmoi.yaml"
+            cfg.write_text("{}\n", encoding="utf-8")
+            for label, override, want in (
+                ("personal-desktop", {"profile": "personal", "chezmoi": {"os": "linux"}}, "`decision-measures`."),
+                ("personal-container", {"profile": "personal", "chezmoi": {"os": "linux"}, "container": {"enabled": True}}, "`python3 scripts/decision-measures.py`."),
+                ("work", {"profile": "axon-work-computer", "chezmoi": {"os": "darwin"}}, "`python3 scripts/decision-measures.py`."),
+            ):
+                out = subprocess.run(
+                    ["chezmoi", "--source", str(REPO), "--config", str(cfg), "execute-template", "--override-data", json.dumps(override)],
+                    input=tmpl,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                    timeout=60,
+                ).stdout
+                self.assertIn(want, out, label)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -21,6 +21,9 @@ typedef const char *(*fn_errmsg)(sqlite3 *);
 typedef int (*fn_prepare_v2)(sqlite3 *, const char *, int, sqlite3_stmt **, const char **);
 typedef int (*fn_bind_text)(sqlite3_stmt *, int, const char *, int, void (*)(void *));
 typedef int (*fn_step)(sqlite3_stmt *);
+typedef int (*fn_reset)(sqlite3_stmt *);
+typedef int (*fn_clear_bindings)(sqlite3_stmt *);
+typedef int (*fn_busy_timeout)(sqlite3 *, int);
 typedef const unsigned char *(*fn_column_text)(sqlite3_stmt *, int);
 typedef int64_t (*fn_column_int64)(sqlite3_stmt *, int);
 typedef int (*fn_finalize)(sqlite3_stmt *);
@@ -33,6 +36,9 @@ typedef struct {
     fn_prepare_v2 prepare_v2;
     fn_bind_text bind_text;
     fn_step step;
+    fn_reset reset;
+    fn_clear_bindings clear_bindings;
+    fn_busy_timeout busy_timeout;
     fn_column_text column_text;
     fn_column_int64 column_int64;
     fn_finalize finalize;
@@ -66,11 +72,15 @@ static int load_sqlite(char *err, size_t err_cap) {
     g_api.prepare_v2 = (fn_prepare_v2)dlsym(h, "sqlite3_prepare_v2");
     g_api.bind_text = (fn_bind_text)dlsym(h, "sqlite3_bind_text");
     g_api.step = (fn_step)dlsym(h, "sqlite3_step");
+    g_api.reset = (fn_reset)dlsym(h, "sqlite3_reset");
+    g_api.clear_bindings = (fn_clear_bindings)dlsym(h, "sqlite3_clear_bindings");
+    g_api.busy_timeout = (fn_busy_timeout)dlsym(h, "sqlite3_busy_timeout");
     g_api.column_text = (fn_column_text)dlsym(h, "sqlite3_column_text");
     g_api.column_int64 = (fn_column_int64)dlsym(h, "sqlite3_column_int64");
     g_api.finalize = (fn_finalize)dlsym(h, "sqlite3_finalize");
     if (!g_api.open_v2 || !g_api.close || !g_api.errmsg || !g_api.prepare_v2 ||
-        !g_api.bind_text || !g_api.step || !g_api.column_text || !g_api.column_int64 || !g_api.finalize) {
+        !g_api.bind_text || !g_api.step || !g_api.reset || !g_api.clear_bindings ||
+        !g_api.busy_timeout || !g_api.column_text || !g_api.column_int64 || !g_api.finalize) {
         snprintf(err, err_cap, "missing sqlite3 symbols");
         return -1;
     }
@@ -97,6 +107,7 @@ static int open_ro(const char *path, sqlite3 **out_db, char *err, size_t err_cap
         }
         return -1;
     }
+    g_api.busy_timeout(*out_db, 5000);
     return 0;
 }
 
@@ -213,12 +224,8 @@ int dm_sqlite_look_for_answers(
             return -3;
         }
         out[pos++] = has_thread ? (has_ans ? '2' : '1') : '0';
-        g_api.finalize(st);
-        if (g_api.prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) {
-            snprintf(err, err_cap, "%s", g_api.errmsg(db));
-            g_api.close(db);
-            return -2;
-        }
+        g_api.reset(st);
+        g_api.clear_bindings(st);
         i = (nl < queries_len) ? (nl + 1) : queries_len;
     }
     g_api.finalize(st);
