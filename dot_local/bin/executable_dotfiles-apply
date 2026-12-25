@@ -70,7 +70,7 @@ Create it to hold an apply that a tool is about to make; remove it to let runs g
 With --kept-commit a T3 update on this host holds the run the same way, at the same moments.
 
 Every run, a refused one too, appends one JSON line to ~/.local/state/dotfiles-apply/log.jsonl: ts, duration_ms, action "apply", outcome, exit,
-asked (the sha it was given or the checkout's base), commit (the tested commit), run (the CI run that tested it, "kgate receipts of #N, #M" for a curated apply, or "--kept-commit"), curated, prs, paths (what was applied), still_pending (the non-always-run paths still pending after a successful non-dry-run apply), scripts (what a script said that this run started for a named or current file), requested (the paths named),
+asked (the sha it was given or the checkout's base), commit (the tested commit), run (the CI run that tested it, "kgate receipts of #N, #M" for a curated apply, or "--kept-commit"), curated, prs, paths (what was applied), still_pending (the pending paths and unrun always-run scripts after a successful non-dry-run apply), scripts (what a script said that this run started for a named or current file), requested (the paths named),
 left (the paths --leave-pending named), open_runs (the ids of the open runs it stopped on), allowed_runs (the ids of open runs overridden with --allow-open-run),
 whole, dry_run, caller (the T3, Codex or Claude session id when the environment gives one) and reason. Outcomes: applied, nothing-to-do (no file to apply; `scripts` says when a script still did something), dry-run; wrong usage: usage (exit 2);
 refused: follows (this host takes only the commit another computer gives it), untested, source-not-main, profile, hooks, stopped, source-dirty, source-not-behind, other-pending, open-runs, t3-updates; failed: gate-error, failed, held, still-pending, t3-error. "Was this applied from a tested
@@ -79,7 +79,7 @@ commit" is `grep '"outcome": "applied"'`; applies and refusals per day are count
 Tests: tests/dotfiles-apply. Environment: DOTFILES_APPLY_CHEZMOI_ARGS adds global chezmoi flags (the tests use it for a scratch source and destination).
 """
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import datetime
 import fcntl
 import json
@@ -430,23 +430,50 @@ def pending(refuse=()):
 
 
 def normalize(path, home):
+    if path == "~":
+        return os.path.normpath(home)
+    if path.startswith("~/"):
+        return os.path.normpath(os.path.join(home, path[2:]))
     path = os.path.expanduser(path)
     return os.path.normpath(path if os.path.isabs(path) else os.path.join(home, path))
+
+
+def run_script_lines(script):
+    """Run one script through chezmoi, forwarding stdout and stderr so setup warnings are never dropped, and return all output lines."""
+    done = chezmoi("apply", "--include=scripts", script)
+    out = done.stdout.splitlines()
+    err = done.stderr.splitlines()
+    if out:
+        print("".join(line + "\n" for line in out), end="")
+    if err:
+        print("".join(line + "\n" for line in err), end="", file=sys.stderr)
+    return out + err
+
+
+def needed_script_names(named, applied, home):
+    """Destination paths of NEEDED_SCRIPTS that run_needed_scripts runs for `named` and `applied` paths."""
+    def under(path, top):
+        return (path + os.sep).startswith(top + os.sep)
+    named = [normalize(path, home) for path in named]
+    applied = [normalize(path, home) for path in applied]
+    ran = set()
+    for script, files in NEEDED_SCRIPTS:
+        targets = [os.path.join(home, name) for name in files]
+        if any(under(p, t) for t in targets for p in [*named, *applied]) or any(under(t, p) for t in targets for p in named):
+            ran.add(os.path.join(home, script))
+    return ran
 
 
 def run_needed_scripts(named, applied, home):
     """Run each of NEEDED_SCRIPTS whose files are among these paths, or under a named directory; a script that fails fails this run. `named` counts too, not only what
     was pending: an earlier run may have put the files there and then failed at the script. Prints what they said and returns (lines, ran_scripts)."""
-    def under(path, top):
-        return (path + os.sep).startswith(top + os.sep)
+    wanted = needed_script_names(named, applied, home)
     said, ran = [], set()
-    for script, files in NEEDED_SCRIPTS:
-        script, files = os.path.join(home, script), [os.path.join(home, name) for name in files]
-        if any(under(path, name) for name in files for path in [*named, *applied]) or any(under(name, path) for name in files for path in named):
-            if always_runs(script):   # not on a machine that does not have the script
-                said += chezmoi("apply", "--include=scripts", script).stdout.splitlines()
-                ran.add(script)
-    print("".join(line + "\n" for line in said), end="")
+    for script, _ in NEEDED_SCRIPTS:
+        path = os.path.join(home, script)
+        if path in wanted and always_runs(path):   # not on a machine that does not have the script
+            said += run_script_lines(path)
+            ran.add(path)
     return said, ran
 
 
@@ -743,6 +770,22 @@ def legacy_always_scripts(source, commit, home):
     return out
 
 
+def legacy_pending(row, source, home):
+    """Pending set for a pre-upgrade log.jsonl row (no `still_pending` field), matching what the old command actually ran:
+    - whole + applied: dotfiles-update ran every always-run script; only `left` stayed pending.
+    - whole + nothing-to-do: old command ran only the four NEEDED_SCRIPTS; other always-run scripts did not run.
+    - path-only: old command ran only the NEEDED_SCRIPTS matching `requested` or `paths`; other always-run scripts did not run."""
+    left = {normalize(path, home) for path in (row.get("left") or [])}
+    if row.get("whole") and row.get("outcome") == "applied":
+        return left
+    all_always = legacy_always_scripts(source, row["commit"], home)
+    if row.get("whole"):
+        ran = {os.path.join(home, script) for script, _ in NEEDED_SCRIPTS}
+    else:
+        ran = needed_script_names(row.get("requested") or [], row.get("paths") or [], home)
+    return (left - ran) | (all_always - ran)
+
+
 def is_installed(commit, source, home, config):
     """(installed_commit, ts) once `commit` is installed on this machine, else None.
     A change is installed when at least one successful non-dry-run apply since the last rollback contains `commit`, and no path changed by `commit` has stayed
@@ -764,9 +807,7 @@ def is_installed(commit, source, home, config):
         if "still_pending" in row:
             pset = {normalize(path, home) for path in row["still_pending"]}
         else:
-            pset = {normalize(path, home) for path in (row.get("left") or [])}
-            if not row.get("whole"):
-                pset |= legacy_always_scripts(source, row["commit"], home)
+            pset = legacy_pending(row, source, home)
         suffix.append((row, pset))
     suffix.reverse()
     done = complete_install_row(suffix, lambda paths: changed_by(commit, paths, source, config))
@@ -961,7 +1002,7 @@ def register_wait(asked_raw, source, home, config, wake_record):
         return 0
 
 
-def apply(args, record, home, source, argv):
+def apply(args, record, home, source, argv, lock_stack=None, lock_error=None):
     def may_write():
         check_stop_file()
         why = t3_update() if args.kept_commit else None
@@ -992,6 +1033,14 @@ def apply(args, record, home, source, argv):
         record["outcome"] = "dry-run"
         print("dotfiles-apply: dry run, nothing moved or applied")
         return 0
+    # Hold waiters_lock across the entire disk mutation (move_checkout + apply) through write_record and wake delivery in main(),
+    # so a concurrent rollback cannot overwrite files before logging while --deliver-wakes or --wake-when-installed checks log.jsonl.
+    if lock_stack is not None:
+        try:
+            lock_stack.enter_context(waiters_lock())
+        except Exception as error:
+            if lock_error is not None:
+                lock_error[0] = ("could not lock waiters: %s" % error)[:300]
     if here != commit:
         move_checkout(source, here, commit)
     entries, always_scripts = pending_all(refuse=leave if record["whole"] else ())
@@ -1008,17 +1057,13 @@ def apply(args, record, home, source, argv):
         for script in always_scripts:
             if script in named and script not in leave and script not in ran_scripts:
                 may_write()
-                out = chezmoi("apply", "--include=scripts", script).stdout.splitlines()
-                print("".join(line + "\n" for line in out), end="")
-                said += out
+                said += run_script_lines(script)
                 ran_scripts.add(script)
     elif not applied:   # with something pending, dotfiles-update ran every always-run script; with nothing pending, run them here too
         for script in always_scripts:
             if script not in ran_scripts:
                 may_write()
-                out = chezmoi("apply", "--include=scripts", script).stdout.splitlines()
-                print("".join(line + "\n" for line in out), end="")
-                said += out
+                said += run_script_lines(script)
                 ran_scripts.add(script)
     if said:
         record["scripts"] = said
@@ -1138,84 +1183,82 @@ def main(argv):
     wake_record = {"ts": record["ts"], "action": "wake-when-installed", "asked": None, "commit": None, "installed_commit": None,
                    "thread": os.environ.get("T3CODE_THREAD_ID", "").strip() or None, "caller": record["caller"], "outcome": "failed", "reason": None}
     home = source = config = None
-    try:
+    lock_error = [None]
+    with ExitStack() as lock_stack:
         try:
-            args = parser.parse_args(argv)
-        except SystemExit:  # --help: argparse prints it and exits 0, and that is no run
-            return 0
-        if args.wake_when_installed is not None or args.deliver_wakes:
-            if args.deliver_wakes:
-                wake_record["action"] = "deliver-wakes"
-                if argv != ["--deliver-wakes"]:
-                    raise Usage("--deliver-wakes takes no other arguments")
-                home, source, config = check_profile()
-                code, reason = deliver_wakes(source, home, config)
-                wake_record.update(outcome="ok" if code == 0 else "failed", reason=reason)
+            try:
+                args = parser.parse_args(argv)
+            except SystemExit:  # --help: argparse prints it and exits 0, and that is no run
+                return 0
+            if args.wake_when_installed is not None or args.deliver_wakes:
+                if args.deliver_wakes:
+                    wake_record["action"] = "deliver-wakes"
+                    if argv != ["--deliver-wakes"]:
+                        raise Usage("--deliver-wakes takes no other arguments")
+                    home, source, config = check_profile()
+                    code, reason = deliver_wakes(source, home, config)
+                    wake_record.update(outcome="ok" if code == 0 else "failed", reason=reason)
+                else:
+                    if argv not in (["--wake-when-installed", args.wake_when_installed], ["--wake-when-installed=" + args.wake_when_installed]):
+                        raise Usage("--wake-when-installed takes one pull request number or commit sha, and nothing else")
+                    home, source, config = check_profile()
+                    code = register_wait(args.wake_when_installed, source, home, config, wake_record)
             else:
-                if argv not in (["--wake-when-installed", args.wake_when_installed], ["--wake-when-installed=" + args.wake_when_installed]):
-                    raise Usage("--wake-when-installed takes one pull request number or commit sha, and nothing else")
+                if args.kept_commit:
+                    if args.contains or args.paths:
+                        raise Usage("--kept-commit takes the kept commit whole: no --contains and no PATH")
+                    args.leave_pending.append(T3_SETTINGS)
+                elif args.take_source:
+                    raise Usage("--take-source goes with --kept-commit; elsewhere use `dotfiles-update --take-source PATH`")
+                record.update(requested=args.paths, left=args.leave_pending, whole=args.whole_commit or not args.paths, dry_run=args.dry_run)
+                if args.contains and not SHA.fullmatch(args.contains):
+                    raise Usage("--contains takes a commit sha of 7 to 40 hex digits")
+                if any(not run_id.strip() for run_id in args.allow_open_run):
+                    raise Usage("--allow-open-run takes a run id, not an empty value")
+                args.allow_open_run = [run_id.strip() for run_id in args.allow_open_run]
                 home, source, config = check_profile()
-                code = register_wait(args.wake_when_installed, source, home, config, wake_record)
-        else:
-            if args.kept_commit:
-                if args.contains or args.paths:
-                    raise Usage("--kept-commit takes the kept commit whole: no --contains and no PATH")
-                args.leave_pending.append(T3_SETTINGS)
-            elif args.take_source:
-                raise Usage("--take-source goes with --kept-commit; elsewhere use `dotfiles-update --take-source PATH`")
-            record.update(requested=args.paths, left=args.leave_pending, whole=args.whole_commit or not args.paths, dry_run=args.dry_run)
-            if args.contains and not SHA.fullmatch(args.contains):
-                raise Usage("--contains takes a commit sha of 7 to 40 hex digits")
-            if any(not run_id.strip() for run_id in args.allow_open_run):
-                raise Usage("--allow-open-run takes a run id, not an empty value")
-            args.allow_open_run = [run_id.strip() for run_id in args.allow_open_run]
-            home, source, config = check_profile()
-            code = apply(args, record, home, source, argv)
-    except Usage as usage:
+                code = apply(args, record, home, source, argv, lock_stack, lock_error)
+        except Usage as usage:
+            if wake_mode:
+                wake_record.update(outcome="usage", reason=str(usage)[:300])
+            else:
+                record.update(outcome="usage", reason=str(usage)[:300])
+            print("dotfiles-apply: wrong usage: %s (see --help)" % usage, file=sys.stderr)
+            code = 2
+        except Stop as stop:
+            if wake_mode:
+                wake_record.update(outcome=stop.outcome, reason=str(stop)[:300])
+            else:
+                record.update(outcome=stop.outcome, reason=str(stop)[:300])
+            print("dotfiles-apply: %s" % stop)
+            code = stop.code
+        except Exception as error:  # an unexpected failure is a failed run, recorded, never a silent pass
+            if wake_mode:
+                wake_record.update(outcome="failed", reason="%s: %s" % (type(error).__name__, error))
+            else:
+                record.update(outcome="failed", reason="%s: %s" % (type(error).__name__, error))
+            print("dotfiles-apply: unexpected failure: %s: %s" % (type(error).__name__, error))
+            code = 1
         if wake_mode:
-            wake_record.update(outcome="usage", reason=str(usage)[:300])
-        else:
-            record.update(outcome="usage", reason=str(usage)[:300])
-        print("dotfiles-apply: wrong usage: %s (see --help)" % usage, file=sys.stderr)
-        code = 2
-    except Stop as stop:
-        if wake_mode:
-            wake_record.update(outcome=stop.outcome, reason=str(stop)[:300])
-        else:
-            record.update(outcome=stop.outcome, reason=str(stop)[:300])
-        print("dotfiles-apply: %s" % stop)
-        code = stop.code
-    except Exception as error:  # an unexpected failure is a failed run, recorded, never a silent pass
-        if wake_mode:
-            wake_record.update(outcome="failed", reason="%s: %s" % (type(error).__name__, error))
-        else:
-            record.update(outcome="failed", reason="%s: %s" % (type(error).__name__, error))
-        print("dotfiles-apply: unexpected failure: %s: %s" % (type(error).__name__, error))
-        code = 1
-    if wake_mode:
-        wake_record.update(exit=code, duration_ms=round((time.time() - started) * 1000))
-        write_wake_record(wake_record)
-        return code
-    record.update(exit=code, duration_ms=round((time.time() - started) * 1000))
-    record["curated"] = record.get("curated_used") is not None and record["outcome"] == "applied"
-    record["prs"] = [p["pr"] for p in record.get("curated_used") or []]
-    write_measure(record)
-    for key in ("curated_used", "curated_refused_pr"):
-        record.pop(key, None)
-    if code == 0 and not record["dry_run"]:
-        # Hold waiters_lock across write_record + deliver_wakes_locked so a concurrent rollback cannot land between a wake check and send.
-        try:
-            with waiters_lock():
-                write_record(record)
-                wake_code, wake_err = deliver_wakes_locked(source, home, config)
-        except Exception as error:
-            write_record(record)
-            wake_code, wake_err = 1, ("could not lock waiters: %s" % error)[:300]
-        if wake_code != 0:
-            write_wake_record({"ts": utc_now(), "action": "deliver-wakes", "outcome": "failed", "exit": wake_code, "duration_ms": 0, "caller": record["caller"], "reason": wake_err})
-        follow_agent_host()
-    else:
+            wake_record.update(exit=code, duration_ms=round((time.time() - started) * 1000))
+            write_wake_record(wake_record)
+            return code
+        record.update(exit=code, duration_ms=round((time.time() - started) * 1000))
+        record["curated"] = record.get("curated_used") is not None and record["outcome"] == "applied"
+        record["prs"] = [p["pr"] for p in record.get("curated_used") or []]
+        write_measure(record)
+        for key in ("curated_used", "curated_refused_pr"):
+            record.pop(key, None)
         write_record(record)
+        if code == 0 and not record["dry_run"]:
+            if lock_error[0] is not None:
+                wake_code, wake_err = 1, lock_error[0]
+            else:
+                wake_code, wake_err = deliver_wakes_locked(source, home, config)
+            if wake_code != 0:
+                write_wake_record({"ts": utc_now(), "action": "deliver-wakes", "outcome": "failed", "exit": wake_code, "duration_ms": 0, "caller": record["caller"], "reason": wake_err})
+    if code == 0 and not record["dry_run"]:
+        follow_agent_host()
     return code
 
 

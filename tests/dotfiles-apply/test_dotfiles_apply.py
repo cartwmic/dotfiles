@@ -19,10 +19,11 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "tests/support"))
+sys.path[:0] = [str(ROOT / "tests/support"), str(ROOT / "tests/fleet-view")]
 import gitcopy  # noqa: E402
 import inproc  # noqa: E402
 import old_suite  # noqa: E402
+from sqlite_fixture import add_message, make_db  # noqa: E402
 
 SCRIPT = Path(os.environ.get("DOTFILES_APPLY_SCRIPT") or ROOT / "dot_local/bin/executable_dotfiles-apply")   # a red control runs these tests against another copy (the one before the curated route)
 UPDATE = ROOT / "dot_local/bin/executable_dotfiles-update"
@@ -1192,13 +1193,12 @@ esac
         db = t3_home / "userdata/statev2.sqlite"
         db.parent.mkdir(parents=True, exist_ok=True)
         if not db.exists():
-            conn = sqlite3.connect(db)
-            conn.execute("CREATE TABLE orchestration_v2_projection_messages (thread_id TEXT, role TEXT, payload_json TEXT)")
-            conn.commit()
-            conn.close()
+            make_db(db).close()
         self.env["T3CODE_HOME"] = str(t3_home)
         self.install("t3", """#!%s
 import json, os, sqlite3, sys
+sys.path.insert(0, %r)
+from sqlite_fixture import add_message
 args = sys.argv[1:]
 if len(args) == 4 and args[:2] == ["thread", "send"] and args[3] == "-":
     thread = args[2]
@@ -1214,13 +1214,13 @@ if len(args) == 4 and args[:2] == ["thread", "send"] and args[3] == "-":
     with open(%r, "a", encoding="utf-8") as handle:
         handle.write(json.dumps({"thread": thread, "text": text}) + "\\n")
     conn = sqlite3.connect(%r)
-    conn.execute("INSERT INTO orchestration_v2_projection_messages VALUES (?, 'user', ?)", (thread, json.dumps({"text": text})))
+    add_message(conn, thread, "msg-wake", "user", "2026-12-25T00:00:00Z", text)
     conn.commit()
     conn.close()
     sys.exit(0)
 sys.stderr.write("unexpected t3 args: " + repr(args) + "\\n")
 sys.exit(2)
-""" % (sys.executable, mode, list(fail_threads), str(sends_log), str(db)))
+""" % (sys.executable, str(ROOT / "tests/fleet-view"), mode, list(fail_threads), str(sends_log), str(db)))
         return sends_log
 
     def wakes_log(self):
@@ -1522,26 +1522,168 @@ sys.exit(2)
         self.assertEqual(self.read("always-v3"), "ran\n")
         self.assertEqual([s["thread"] for s in self.t3_sends()], ["lead-s", "lead-s2"])
 
-    def test_legacy_path_only_log_row_without_still_pending_does_not_clear_edited_always_run_script(self):
+    def test_legacy_log_rows_distinguish_whole_nothing_to_do_and_path_only_needed_scripts(self):
         self.install_t3_send()
+        # Case 1 (told too early): legacy path-only row + legacy whole nothing-to-do row (no still_pending) must NOT clear a non-needed always-run script.
         self.write("dot_a", "v2\n")
-        self.write("run_after_20_always.sh", "#!/bin/sh\necho ran >> \"$HOME/always-legacy\"\n")
-        change = self.commit("edit always script")
+        self.write("run_after_21_link_skills_and_refresh_seat_files.sh", "#!/bin/sh\necho ran >> \"$HOME/always-legacy\"\n")
+        change = self.commit("edit non-needed always script")
         self.set_green(change)
-        # Apply .a then overwrite the log row to simulate a pre-upgrade path-only apply (whole: false, left: [], no still_pending).
         self.assertEqual(self.apply("--contains", change, ".a").returncode, 0)
-        legacy = self.log()[-1]
-        legacy.pop("still_pending", None)
-        legacy["left"] = []
-        legacy["whole"] = False
-        (self.state / "log.jsonl").write_text(json.dumps(legacy) + "\n")
+        legacy_path = self.log()[-1]
+        legacy_path.pop("still_pending", None)
+        legacy_path["left"] = []
+        legacy_path["whole"] = False
+        legacy_whole_noop = dict(legacy_path, whole=True, outcome="nothing-to-do", paths=[], requested=[], left=[])
+        (self.state / "log.jsonl").write_text(json.dumps(legacy_path) + "\n" + json.dumps(legacy_whole_noop) + "\n")
         r = self.apply("--wake-when-installed", change, T3CODE_THREAD_ID="lead-leg")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("will wake lead-leg", r.stdout)
-        # Running --whole-commit actually runs 20_always.sh and wakes lead-leg!
-        self.assertEqual(self.apply("--contains", change, "--whole-commit").returncode, 0)
-        self.assertEqual(self.read("always-legacy"), "ran\n")
-        self.assertEqual([s["thread"] for s in self.t3_sends()], ["lead-leg"])
+        # Case 2 (whole + applied legacy row): old apply_whole ran every always-run script, so it clears the change immediately.
+        legacy_whole_applied = dict(legacy_path, whole=True, outcome="applied", paths=["~/.a"], requested=[], left=[])
+        (self.state / "log.jsonl").write_text(json.dumps(legacy_whole_applied) + "\n")
+        r_full = self.apply("--wake-when-installed", change, T3CODE_THREAD_ID="lead-leg-full")
+        self.assertEqual(r_full.returncode, 0, r_full.stdout + r_full.stderr)
+        self.assertIn("is already installed", r_full.stdout)
+        # Case 3 (left waiting): legacy path-only row for schedule-approvals.yaml ran NEEDED_SCRIPTS 98_t3_nightly_systemd.sh.
+        (self.author / "dot_config/agent-harness").mkdir(parents=True, exist_ok=True)
+        self.write("dot_config/agent-harness/schedule-approvals.yaml", "t3-nightly: on\n")
+        self.write("run_after_98_t3_nightly_systemd.sh", "#!/bin/sh\necho nightly >> \"$HOME/nightly-ran\"\n")
+        change_n = self.commit("edit nightly config and needed script")
+        self.set_green(change_n)
+        self.assertEqual(self.apply("--contains", change_n, ".config/agent-harness/schedule-approvals.yaml").returncode, 0)
+        legacy_needed = self.log()[-1]
+        legacy_needed.pop("still_pending", None)
+        legacy_needed["left"] = []
+        legacy_needed["whole"] = False
+        (self.state / "log.jsonl").write_text(json.dumps(legacy_needed) + "\n")
+        r_needed = self.apply("--wake-when-installed", change_n, T3CODE_THREAD_ID="lead-needed")
+        self.assertEqual(r_needed.returncode, 0, r_needed.stdout + r_needed.stderr)
+        self.assertIn("is already installed", r_needed.stdout)
+
+    def test_always_run_script_stderr_warning_is_forwarded_and_logged(self):
+        self.install_t3_send()
+        self.write("dot_a", "v2\n")
+        self.write("run_after_05_provision_ssh_keys.sh", "#!/bin/sh\necho 'warn: key fingerprint mismatch' >&2\n")
+        change = self.commit("stderr warning script")
+        self.set_green(change)
+        # Path-only apply of .a first, then name the script directly.
+        self.assertEqual(self.apply("--contains", change, ".a").returncode, 0)
+        r_named = self.apply("--contains", change, "05_provision_ssh_keys.sh")
+        self.assertEqual(r_named.returncode, 0, r_named.stdout + r_named.stderr)
+        self.assertIn("warn: key fingerprint mismatch", r_named.stderr)
+        self.assertIn("a script ran", r_named.stdout)
+        self.assertIn("warn: key fingerprint mismatch", " ".join(self.log()[-1].get("scripts", [])))
+        # Whole-commit apply with nothing pending also forwards stderr and records it.
+        r_whole = self.apply("--contains", change, "--whole-commit")
+        self.assertEqual(r_whole.returncode, 0, r_whole.stdout + r_whole.stderr)
+        self.assertIn("warn: key fingerprint mismatch", r_whole.stderr)
+        self.assertIn("a script ran", r_whole.stdout)
+        self.assertIn("warn: key fingerprint mismatch", " ".join(self.log()[-1].get("scripts", [])))
+
+    def test_concurrent_rollback_holds_lock_across_disk_write_and_log(self):
+        import time
+        self.install_t3_send(mode="unreachable")
+        self.write("dot_a", "v2\n")
+        change = self.commit("v2")
+        self.set_green(change)
+        self.assertEqual(self.apply("--wake-when-installed", change, T3CODE_THREAD_ID="lead-rb-race").returncode, 0)
+        self.assertEqual(self.apply("--contains", change, ".a").returncode, 0)
+        self.assertEqual(self.read(".a"), "v2\n")
+        # Prepare following-host rollback to base.
+        t3_state = self.home / ".t3/runtime/service-state.json"
+        t3_state.parent.mkdir(parents=True, exist_ok=True)
+        t3_state.write_text(json.dumps({"update": {"status": "none"}}))
+        kept = self.home / ".local/state/agent-host/dotfiles-commit"
+        kept.parent.mkdir(parents=True, exist_ok=True)
+        kept.write_text(self.base + "\n")
+        # Wrap dotfiles-update so it signals AFTER writing v1 back to disk and pauses briefly before dotfiles-apply writes log.jsonl.
+        wrote_flag = self.tmp / "rollback-wrote-disk"
+        release_flag = self.tmp / "rollback-release"
+        self.install("dotfiles-update", f"""#!/bin/sh
+python3 "{UPDATE}" "$@"
+rc=$?
+touch "{wrote_flag}"
+i=0
+while [ ! -f "{release_flag}" ] && [ "$i" -lt 60 ]; do
+  sleep 0.05
+  i=$((i + 1))
+done
+exit $rc
+""")
+        self.install_t3_send(mode="ok")
+        env = dict(self.env)
+        rb_proc = subprocess.Popen([sys.executable, str(SCRIPT), "--kept-commit"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            deadline = time.time() + 15
+            while not wrote_flag.exists() and time.time() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(wrote_flag.exists(), "rollback did not reach post-write pause")
+            self.assertEqual(self.read(".a"), "one\n")   # disk is already rolled back before log.jsonl is written
+            # Spawn concurrent --deliver-wakes and --wake-when-installed while rollback has written disk but not logged yet.
+            deliver_proc = subprocess.Popen([sys.executable, str(SCRIPT), "--deliver-wakes"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            reg_proc = subprocess.Popen([sys.executable, str(SCRIPT), "--wake-when-installed", change], env={**env, "T3CODE_THREAD_ID": "lead-rb-new"}, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            time.sleep(0.25)
+            release_flag.write_text("go\n")
+            rb_out, rb_err = rb_proc.communicate(timeout=20)
+            del_out, del_err = deliver_proc.communicate(timeout=20)
+            reg_out, reg_err = reg_proc.communicate(timeout=20)
+        finally:
+            release_flag.write_text("go\n")
+            if rb_proc.poll() is None:
+                rb_proc.wait(timeout=10)
+        self.assertEqual(rb_proc.returncode, 0, rb_out + rb_err)
+        self.assertEqual(deliver_proc.returncode, 0, del_out + del_err)
+        self.assertEqual(reg_proc.returncode, 0, reg_out + reg_err)
+        self.assertEqual(self.t3_sends(), [], "deliver-wakes must not wake a lead after rollback overwrote disk")
+        self.assertIn("will wake lead-rb-new", reg_out)
+        self.assertNotIn("already installed", reg_out)
+        # Reverse interleaving: re-install v2 (unreachable), then start --deliver-wakes first and pause inside t3 while --kept-commit starts.
+        # Because --kept-commit acquires waiters_lock before touching disk, .a MUST still be v2 while t3 sends the wake.
+        self.install("dotfiles-update", '#!/bin/sh\nexec python3 "%s" "$@"\n' % UPDATE)
+        kept.unlink()
+        self.install_t3_send(mode="unreachable")
+        self.assertEqual(self.apply("--contains", change, ".a").returncode, 0)
+        self.assertEqual(self.read(".a"), "v2\n")
+        kept.write_text(self.base + "\n")
+        sending_flag = self.tmp / "t3-sending"
+        t3_release = self.tmp / "t3-release"
+        disk_during_send = self.tmp / "disk-during-send"
+        sends_log = self.tmp / "t3-sends.jsonl"
+        self.install("t3", f"""#!{sys.executable}
+import json, pathlib, sys, time
+thread = sys.argv[3]
+text = sys.stdin.read()
+pathlib.Path({str(sending_flag)!r}).write_text("sending\\n")
+deadline = time.time() + 10
+while not pathlib.Path({str(t3_release)!r}).exists() and time.time() < deadline:
+    time.sleep(0.02)
+pathlib.Path({str(disk_during_send)!r}).write_text(pathlib.Path({str(self.home / ".a")!r}).read_text())
+with open({str(sends_log)!r}, "a", encoding="utf-8") as handle:
+    handle.write(json.dumps({{"thread": thread, "text": text}}) + "\\n")
+""")
+        del_proc2 = subprocess.Popen([sys.executable, str(SCRIPT), "--deliver-wakes"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        rb_proc2 = None
+        try:
+            deadline = time.time() + 15
+            while not sending_flag.exists() and time.time() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(sending_flag.exists(), "deliver-wakes did not reach t3 send")
+            rb_proc2 = subprocess.Popen([sys.executable, str(SCRIPT), "--kept-commit"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            time.sleep(0.35)
+            t3_release.write_text("go\n")
+            d2_out, d2_err = del_proc2.communicate(timeout=20)
+            r2_out, r2_err = rb_proc2.communicate(timeout=20)
+        finally:
+            t3_release.write_text("go\n")
+            if del_proc2.poll() is None:
+                del_proc2.wait(timeout=10)
+            if rb_proc2 is not None and rb_proc2.poll() is None:
+                rb_proc2.wait(timeout=10)
+        self.assertEqual(del_proc2.returncode, 0, d2_out + d2_err)
+        self.assertEqual(rb_proc2.returncode, 0, r2_out + r2_err)
+        self.assertEqual(disk_during_send.read_text(), "v2\n")   # rollback waited until wake delivery finished
+        self.assertEqual(self.read(".a"), "one\n")               # rollback completed right after
 
     def test_rollback_before_retry_does_not_wake_for_rolled_back_change(self):
         self.install_t3_send(mode="unreachable")
@@ -1625,10 +1767,8 @@ if thread == "lead-1":
         self.assertEqual(self.apply("--contains", change, ".a").returncode, 0)
         # Put lead-dup's marker into a real scratch T3 SQLite DB (simulating a send T3 accepted before timing out).
         db = self.tmp / "statev2.sqlite"
-        conn = sqlite3.connect(db)
-        conn.execute("CREATE TABLE orchestration_v2_projection_messages (thread_id TEXT, role TEXT, payload_json TEXT)")
-        conn.execute("INSERT INTO orchestration_v2_projection_messages VALUES (?, 'user', ?)",
-                     ("mcp:lead-dup", json.dumps({"text": f"[dotfiles-apply] installed [dotfiles-wake-{dup_id}]"})))
+        conn = make_db(db)
+        add_message(conn, "mcp:lead-dup", "msg-dup", "user", "2026-12-25T00:00:00Z", f"[dotfiles-apply] installed [dotfiles-wake-{dup_id}]")
         conn.commit()
         conn.close()
         # Deliver with T3 up for lead-other only: lead-dup is confirmed via DB with NO send, lead-other gets 1 send.
