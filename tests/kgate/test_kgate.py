@@ -7263,17 +7263,15 @@ class SshMux:
         return working, closing
 
     def test_nodes_termination_closes_pending_probe(self):
-        (self.bin / "ssh").write_text(FAKE_SSH.replace('log({"probe": host})', 'log({"probe": host}); time.sleep(15)'))
+        # The probe interrupts its own client once the control socket exists.
+        probe = 'log({"probe": host})'
+        (self.bin / "ssh").write_text(FAKE_SSH.replace(probe, probe + '; os.kill(os.getppid(), signal.SIGTERM); signal.pause()'))
         proc = self.kgate_popen("nodes", host="u@one,u@two")
         self.addCleanup(lambda: (proc.poll() is None and os.killpg(proc.pid, 9), proc.wait(), proc.stdout.close()))
-        deadline = time.monotonic() + 10
-        while not self.calls() and proc.poll() is None and time.monotonic() < deadline:
-            time.sleep(0.02)
+        proc.communicate(timeout=20)
         self.assertTrue(self.calls())
         folder = Path(next(iter(self.control_paths(self.ssh_calls())))).parent
         self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
-        os.killpg(proc.pid, signal.SIGTERM)
-        proc.communicate(timeout=20)
         self.assertFalse(folder.exists())
         self.assertEqual(proc.returncode, 143)
 
