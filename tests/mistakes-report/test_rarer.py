@@ -155,10 +155,16 @@ class BoardTest(unittest.TestCase):
         self.assertEqual(self.work(given, case)[1], [0, 0], "a rare one that did not happen again")
         self.assertIn("it has no case", self.work(given, before=(21, 22))[0])
         self.assertIn("no “Given to:” line", self.work(case)[0])
+        self.assertEqual(self.work(given, (3, "Has a case: x"), before=(21, 22, 23), this=(1,))[1], None, "live for three days only")
+
+    def test_a_week_that_is_not_measured_is_not_a_quiet_one(self):
+        b = board([item("mine", (60, "Counted by: agent-check q"), (20, "Given to: a"), (12, "Has a case: x"), group="started")], models=checks("q", "refused", 21, 22))
+        self.assertIn("not measured this week. It cannot be finished yet", b["todo"][0])
 
     def test_one_that_came_back_cannot_be_finished_with_what_was_measured_before(self):
         old = ((40, "Given to: a"), (35, "Has a case: x"), (20, "What the owner now has, checked against their words: x\nHappened 1 times in the week it was finished."))
         self.assertEqual(self.work(*old, (3, "Given to: b"), before=(41, 42, 43), this=(4, 5))[1], None)
+        self.assertIn("no “Given to:” line", self.work(*old, before=(41, 42, 43), this=(1,))[0], "in work again, and nobody has it yet")
         self.assertEqual(self.work(*old, (8, "Given to: b"), before=(9, 10, 11), this=(1,))[1], [3, 1], "the old case still stands")
 
     def test_a_count_that_began_with_the_repair_can_be_finished_by_judgment(self):

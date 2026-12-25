@@ -107,11 +107,11 @@ def read_cases(where, now, lines=pw.file_lines):
 # ---------- the board (pure) ----------
 
 Failure = namedtuple("Failure", "key title group how harm seen case given done low bad")
-# how: (kind, rule), or None. seen: the times of `Seen again:`, a time stands as often as its comment says. case: whether a case is named. given: when it was last given to an agent. done: when it was last finished. low: its count in that week. bad: lines and comments that could not be read; None: the item itself
+# how: (kind, rule), or None. seen: the times of `Seen again:`, a time stands as often as its comment says. case: when the newest case was named. given: when it was last given to an agent. done: when it was last finished. low: its count in that week. bad: lines and comments that could not be read; None: the item itself
 
 
 def pick_failure(child, comments):
-    how, harm, seen, case, given, done, low, bad, odd, rows = None, False, [], False, None, None, 0, 0, 0, []
+    how, harm, seen, case, given, done, low, bad, odd, rows = None, False, [], None, None, None, 0, 0, 0, []
     for c in comments or ():
         try:
             rows.append((pw.when(c["created_at"]), c["text"].strip()))
@@ -128,7 +128,7 @@ def pick_failure(child, comments):
                 odd = 0                         # the line that was wrong is corrected
                 how, harm = (m[1] or m[3], m[2] or ""), bool(m[4])
             odd += line.startswith("Counted by:") and not m
-            case = case or bool(HAS_CASE.fullmatch(line))
+            case = t if HAS_CASE.fullmatch(line) else case
             m = FINISHED_AT.fullmatch(line)
             low = int(m[1]) if m else low
     return Failure(child["key"], str(child["title"]), child["group"], how, harm, seen, case, given, done, low, None if comments is None else bad + odd)
@@ -152,13 +152,13 @@ def tally(f, logs, rails, name, w):
 
 
 def in_work(f, this, before, now):
-    """-> (a sentence for the Coordinator, who decides, and the two counts if plane-item may finish it). It may when it was given out at least a week ago, has a case, and happened
-    less often this week than in the week before it was given out, or not at all. A week that was not measured cannot forbid it."""
+    """-> (a sentence for the Coordinator, who decides, and the two counts if plane-item may finish it). It may when it was given out and its case was named at least a week ago, and
+    it happened less often this week than in the week before it was given out, or not at all. A week before that was not measured cannot forbid it."""
     name = "“%s” (%s)" % (f.title, f.key)
-    if not f.given:
+    if not f.given or f.done and f.given < f.done:
         return name + " is in work, and no “Given to:” line says since when.", None
     n, was = this["value"], before["value"]
-    free = f.case and now - f.given >= pw.WEEK and (not n or was is None or n < was)
+    free = f.case and n is not None and now - max(f.given, f.case) >= pw.WEEK and (n == 0 or was is None or n < was)
     said = "%s was given out on %s: %s in the week before, %s this week. %s." % (
         name, pw.day(f.given), *("not measured" if x is None else times(x) for x in (was, n)), "It can be finished" if free else "It cannot be finished yet" + ("" if f.case else ": it has no case"))
     return said, [was, n] if free else None

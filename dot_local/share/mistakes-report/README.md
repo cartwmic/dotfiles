@@ -46,7 +46,7 @@ The newest `Counted by:` line counts, and it corrects a wrong one before it. A f
 | Number | Meaning |
 |---|---|
 | Order | What happened this week comes before what did not; then high harm, then this week's count. A finished item is ranked only when it came back. |
-| Can be finished | An item in work was given out at least a week ago, has a case, and happened less often this week than in the 7 days before it was given out, or not at all. A week that was not measured cannot forbid it. |
+| Can be finished | An item in work was given out, and its case was named, at least a week ago, and it happened less often this week than in the 7 days before it was given out, or not at all. A week before that was not measured cannot forbid it; this week must be measured. |
 | The first that nobody has | The first in that order that happened this week and is not of the group `started`. The page says this, and the two counts of each item in work; the Coordinator decides what to do. The Monday job (`stewards.ts`) sends these sentences, which the command prints as `todo:` lines, to the Coordinator. |
 | "Has not moved for a week" | The most frequent failure, or else the first in that order, happened at least as often this week as the week before, also while it is being repaired. Nothing is said when it did not happen or was not measured the week before: a failure that is new this week had no week to move in. |
 | "Came back" (a finished item) | It happened this week after it was finished, more often than in the week it was finished. The date is that of the comment `plane-item transition` writes when it finishes an item. An item finished by hand in Plane has none: the page then lists it apart. |
