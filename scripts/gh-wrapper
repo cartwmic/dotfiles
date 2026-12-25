@@ -1018,14 +1018,26 @@ def check_shartifacts_link(args, texts, real=None, depth=0):
     if args[0] in NOT_REPO:
         return None
     if args[0][:1] in ("", "-"):
-        return (SHARTIFACTS_LINK_MSG, "shartifacts-link") if any(SHARTIFACTS_HOST_BYTES.search(a.encode()) for a in args) else None
+        if any(SHARTIFACTS_HOST_BYTES.search(a.encode()) for a in args):
+            return SHARTIFACTS_LINK_MSG, "shartifacts-link"
+        if help_token(args):
+            return None
+        words = [a for a in args if a and not a.startswith("-")]
+        if any(w in ("pr", "issue", "api") for w in words):
+            return SHARTIFACTS_UNREADABLE_MSG % "flags before the command words prevented reading the post", "unreadable-text"
+        return None
     group = args[0]
     if group == "api":
         method, endpoint, fields, inputs, _, helped, unknown, missing = parse_api(args[1:])
-        if helped:
+        if helped or ((unknown is not None or missing is not None) and help_token(args)):
             return None
-        if (unknown is not None or missing is not None) and any(SHARTIFACTS_HOST_BYTES.search(a.encode()) for a in args):
-            return SHARTIFACTS_LINK_MSG, "shartifacts-link"
+        if unknown is not None or missing is not None:
+            if any(SHARTIFACTS_HOST_BYTES.search(a.encode()) for a in args):
+                return SHARTIFACTS_LINK_MSG, "shartifacts-link"
+            ep = address_path(endpoint) if endpoint else ""
+            if not endpoint or is_graphql(endpoint) or SHARTIFACTS_API_REST.fullmatch(ep):
+                return SHARTIFACTS_UNREADABLE_MSG % "an unrecognised or incomplete `gh api` flag prevented reading the request", "unreadable-text"
+            return None
         write = (method or ("POST" if fields or inputs else "GET")).upper() not in ("GET", "HEAD")
         if not write:
             return None
@@ -1078,9 +1090,13 @@ def check_shartifacts_link(args, texts, real=None, depth=0):
         verb = "create"
         norm = [group, "create"] + norm[2:]
     if (group, verb) in SHARTIFACTS_VERBS:
-        found, _, _, _, unparsed, helped = parse_text(norm[1:], group, verb)
-        if helped:
+        found, _, _, refusal, unparsed, helped = parse_text(norm[1:], group, verb)
+        if helped or (unparsed and help_token(args)):
             return None
+        if refusal:
+            if any(SHARTIFACTS_HOST_BYTES.search(a.encode()) for a in args):
+                return SHARTIFACTS_LINK_MSG, "shartifacts-link"
+            return SHARTIFACTS_UNREADABLE_MSG % refusal, "unreadable-text"
         try:
             for _, val, from_file in found:
                 data = _read_link_source(texts, val) if from_file else val.encode()
@@ -1088,8 +1104,6 @@ def check_shartifacts_link(args, texts, real=None, depth=0):
                     return SHARTIFACTS_LINK_MSG, "shartifacts-link"
         except Refuse as r:
             return SHARTIFACTS_UNREADABLE_MSG % r, "unreadable-text"
-        if unparsed and any(SHARTIFACTS_HOST_BYTES.search(a.encode()) for a in args):
-            return SHARTIFACTS_LINK_MSG, "shartifacts-link"
     return None
 
 

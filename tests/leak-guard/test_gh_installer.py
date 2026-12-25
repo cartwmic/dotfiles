@@ -503,6 +503,30 @@ class WorkShartifactsLinkJourney(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(len(self.calls()), 1)
 
+    def test_unreadable_composed_or_unparsed_writes_fail_closed(self):
+        gh_bin = str(self.home / ".local" / "share" / "gh-wrapper" / "bin" / "gh")
+        bad = self.tmp / "bad-unparsed.md"
+        bad.write_text("see %s\n" % self.LINK)
+        for argv in (
+            ["pr", "create", "--fill"],
+            ["pr", "create", "-d=true", "--title", "t", "--body-file", str(bad)],
+            ["api", "repos/acme/app/issues/5/comments", "--unknown-flag", "-F", "body=@" + str(bad)],
+            ["--unknown-flag", "issue", "comment", "5", "--body-file", str(bad)],
+        ):
+            with self.subTest(argv=argv):
+                self.clear_calls()
+                r = subprocess.run([gh_bin, *argv], cwd=str(self.repo), capture_output=True, text=True, env=self._env(), timeout=60)
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertIn("shartifacts-link", r.stderr)
+                self.assertEqual(self.calls(), [])
+        # Help flags and unrelated API endpoints with unknown flags stay allowed
+        self.clear_calls()
+        r = subprocess.run([gh_bin, "pr", "create", "--fill", "--help"], cwd=str(self.repo), capture_output=True, text=True, env=self._env(), timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.clear_calls()
+        r = subprocess.run([gh_bin, "api", "repos/acme/app/actions/runs", "--unknown-flag"], cwd=str(self.repo), capture_output=True, text=True, env=self._env(), timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
