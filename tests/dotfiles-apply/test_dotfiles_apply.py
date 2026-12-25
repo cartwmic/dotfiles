@@ -1394,9 +1394,19 @@ sys.exit(2)
 
     def test_broken_template_holds_wake_until_applied_and_root_commit_works(self):
         self.install_t3_send()
-        # Root commit (no parent) works cleanly once applied whole (running 20_always.sh too).
-        (self.home / ".a").unlink()
-        self.assertEqual(self.apply("--contains", self.base, "--whole-commit").returncode, 0)
+        # Root commit (no ^1 parent): path-only leaves 20_always.sh unrun (changed_by sees absent -> managed and holds), whole-commit installs it.
+        self.write("dot_a", "v1b\n")
+        c2 = self.commit("c2")
+        self.set_green(c2)
+        self.assertEqual(self.apply("--contains", c2, ".a").returncode, 0)
+        r = self.apply("--wake-when-installed", self.base, T3CODE_THREAD_ID="lead-root")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("will wake lead-root", r.stdout)
+        self.write("dot_a", "v1c\n")
+        c3 = self.commit("c3")
+        self.set_green(c3)
+        self.assertEqual(self.apply("--contains", c3, "--whole-commit").returncode, 0)
+        self.assertEqual([s["thread"] for s in self.t3_sends()], ["lead-root"])
         r = self.apply("--wake-when-installed", self.base, T3CODE_THREAD_ID="lead-root")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("is already installed here", r.stdout)
@@ -1560,8 +1570,9 @@ if thread == "lead-1":
         self.assertEqual(self.apply("--deliver-wakes", ASK_OWNER_T3_DB=str(bad_db)).returncode, 0)
         self.assertEqual(self.t3_sends(), [])
         self.assertEqual(len(self.waiters()), 1)
-        self.assertEqual(self.wakes_log()[-1]["outcome"], "retry")
-        self.assertIn("unreadable", self.wakes_log()[-1]["reason"])
+        wake_row = [row for row in self.wakes_log() if row["action"] == "wake"][-1]
+        self.assertEqual(wake_row["outcome"], "retry")
+        self.assertIn("unreadable", wake_row["reason"])
 
     def test_t3_message_record_prevents_duplicate_wake_and_mid_batch_progress_is_persisted(self):
         self.install_t3_send(mode="unreachable")
