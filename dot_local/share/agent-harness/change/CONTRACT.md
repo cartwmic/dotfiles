@@ -108,7 +108,7 @@ command again.
 | `lines`, `examples` | Prefilled from the intent, in order |
 | `test` | For each example shown working, `path::name` of its test on `origin/main` |
 | `proof` or `not_done` | On every row, exactly one: what was seen working, or why it was not done and where it went |
-| `friction` | One line on what slowed the work, or `none` |
+| `friction` | `none` is the normal answer. One line only if something really cost time; the daily look-back reads it |
 
 The command does not run the tests, and the report says so for each one: `Test
 named, not run`. It looks for the name as plain text in the file on
