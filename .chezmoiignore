@@ -578,6 +578,7 @@ Library/**
 .config/mise/conf.d/blood-bin.toml
 68_blood.sh
 .local/bin/blood-exec
+.local/bin/decision-measures
 .local/bin/design-matrix
 {{- end }}
 
@@ -871,6 +872,7 @@ Library/Preferences/pnpm/**
 .config/mise/conf.d/agentsview.toml
 .config/mise/conf.d/blood-bin.toml
 .local/bin/blood-exec
+.local/bin/decision-measures
 .local/bin/design-matrix
 .config/mise/conf.d/browse.toml
 .local/bin/agent-download
