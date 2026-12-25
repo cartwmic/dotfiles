@@ -381,9 +381,9 @@ for editor configuration and limits. `/inspect-session` depends on Pi 0.87.1's
 private fullscreen layout and may refuse to open after an upgrade until the
 reader is updated and revalidated.
 
-## Learnings monitor in Pi
+## Learnings monitor in Pi (work profile)
 
-The desktop-only Learnings monitor starts off. `/learnings on` enables a
+The work profile’s Learnings monitor starts off. `/learnings on` enables a
 read-only observer for the current saved Pi session; `/learnings flush` asks
 it to catch up, `/learnings-review` opens local editable Markdown, and
 `/learnings off` stops observation. Advice stays machine-local unless you
@@ -401,9 +401,9 @@ is no runtime fail-closed guard. See the
 for configuration, review, promotion, and scripted-backend proofs. Termux
 does not deploy the extension.
 
-## System One in Pi
+## System One in Pi (work profile)
 
-The `personal` and `axon-work-computer` profiles include
+Only the work profile includes
 [cartwmic/system-one-tools](https://github.com/cartwmic/system-one-tools)
 as one Git package, not an npm package. Termux excludes `.pi`. The local
 [System One directory](./dot_pi/private_agent/extensions/system-one/README.md)
@@ -425,7 +425,7 @@ approval. The Git URL is unpinned. The scoped
 [agent guide](./dot_pi/private_agent/extensions/system-one/AGENTS.md) covers
 isolated source checks and rollout. Rendering does not prove a provider call.
 
-### Local Winnow (no API key)
+### Local Winnow (work profile, no API key)
 
 [Winnow-12B](https://huggingface.co/EldanRing/Winnow-12B) is a local Jev-class
 model that serves both System One and Pi's native classifier calls. One-time
@@ -482,7 +482,7 @@ Its local library works with Pi stopped and stays on the viewing
 machine. On Termux, the phone's own profile installs the CLI and local library;
 phone-to-desktop SSH output can be reviewed in the phone UI when direct remote
 selection capture is unavailable. See
-[`dot_local/share/passage-review/README.md`](./dot_local/share/passage-review/README.md).
+[`dot_local/share/passage-review/README.md.tmpl`](./dot_local/share/passage-review/README.md.tmpl).
 
 ## T3 hub providers (personal Mac)
 
@@ -897,7 +897,7 @@ Component READMEs cover setup and use:
 - [session-recap](./dot_local/share/session-recap/README.md)
 - [Profile coverage](./docs/profiles.md)
 - [QMD search](./docs/qmd.md)
-- [passage-review](./dot_local/share/passage-review/README.md) and its [Pi `/review` entry point](./dot_pi/private_agent/extensions/passage-review/README.md) (work profile only; the standalone CLI stays on both profiles and Termux)
+- [passage-review](./dot_local/share/passage-review/README.md.tmpl) and its [Pi `/review` entry point](./dot_pi/private_agent/extensions/passage-review/README.md) (work profile only; the standalone CLI stays on both profiles and Termux)
 - [Pi extensions](./dot_pi/private_agent/extensions/README.md.tmpl) (index for the other extension guides)
 - [Harness skills and MCP](./dot_local/share/agent-harness/README.md.tmpl), [Neovim](./dot_config/nvim/README.md), and [Zellij](./dot_config/zellij/README.md)
 - [docs/ index](./docs/README.md) (every doc in `docs/`, with a status column)

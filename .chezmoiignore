@@ -618,6 +618,17 @@ Library/LaunchAgents/local.session-keepalive.plist
 .pi/agent/extensions/inspect-prompt/**
 .pi/agent/extensions/passage-review
 .pi/agent/extensions/passage-review/**
+# Work keeps these Pi files. Script 97 retires previously deployed personal copies.
+.pi/agent/extensions/catalog-overlay-nudge
+.pi/agent/extensions/catalog-overlay-nudge/**
+.pi/agent/extensions/learnings-monitor
+.pi/agent/extensions/learnings-monitor/**
+.pi/agent/extensions/subagent
+.pi/agent/extensions/subagent/**
+.pi/agent/extensions/system-one
+.pi/agent/extensions/system-one/**
+.pi/agent/extensions/winnow-local
+.pi/agent/extensions/winnow-local/**
 {{- end }}
 
 {{- if ne .profile "personal" }}
@@ -630,13 +641,10 @@ Library/LaunchAgents/local.session-keepalive.plist
 .local/bin/dotfiles-apply
 # kgate-split serves a work queue from this host's LAN address to pods on the personal homelab cluster: personal only (docs/profiles.md).
 .local/bin/kgate-split
-.pi/agent/extensions/openrouter-gate
-.pi/agent/extensions/openrouter-gate/**
 .pi/agent/extensions/claude-compat-guard
 .pi/agent/extensions/claude-compat-guard/**
-# Codex Fast is configured only in personal Pi settings.
-.pi/agent/extensions/pi-codex-fast.json
-# One-time removal of retired personal Pi terminal extras and their settings.json package entries; work keeps them.
+# One-time removal of retired personal Pi terminal and standalone extras and their settings.json package entries; work keeps them.
+97_retire_personal_pi_standalone_extras.sh
 98_retire_personal_pi_extras.sh
 # The kgate binary lands on both desktop profiles. This host file points at the personal homelab Kubernetes cluster, which the work Mac has no business reaching.
 .config/kgate/host

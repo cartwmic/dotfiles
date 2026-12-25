@@ -1,14 +1,12 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, cpSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { resolve, join } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-const sourceRoot = fileURLToPath(new URL('../../', import.meta.url));
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 const profile = process.argv[process.argv.indexOf('--profile') + 1];
 assert.ok(['personal', 'axon-work-computer'].includes(profile), 'explicit supported profile required');
 const piRoot = process.env.PI_ROOT ?? '/Users/user/.local/share/mise/installs/node/24.18.1/lib/node_modules/@earendil-works/pi-coding-agent';
-const plusRoot = process.env.PI_OPENROUTER_PLUS_ROOT ?? '/Users/user/.pi/agent/git/github.com/olixis/pi-openrouter-plus';
 const load = p => import(pathToFileURL(join(piRoot, p)).href);
 const sandbox = mkdtempSync(join(tmpdir(), 'gate-proof-'));
 const oldHome = process.env.HOME;
@@ -21,7 +19,6 @@ try {
   delete process.env.OPENROUTER_API_KEY;
   const { ModelRuntime } = await load('dist/core/model-runtime.js');
   const { ModelRegistry } = await load('dist/core/model-registry.js');
-  const { loadExtensions, createExtensionRuntime } = await load('dist/core/extensions/loader.js');
   const { getBuiltinClassifierModels } = await load('node_modules/@earendil-works/pi-ai/dist/providers/all.js');
   const nativeId = getBuiltinClassifierModels('openrouter')[0]?.id;
   assert.ok(nativeId, 'real builtin native classifier must exist');
@@ -43,38 +40,10 @@ try {
   };
   mkdirSync(join(sandbox, '.pi/agent'), { recursive: true });
   const authPath = join(sandbox, '.pi/agent/auth.json');
-  writeFileSync(authPath, JSON.stringify(profile === 'personal' ? { 'openrouter-stashed': { type: 'api_key', key: 'fixture-only' } } : {}));
+  writeFileSync(authPath, JSON.stringify({}));
   const runtime = await ModelRuntime.create({ authPath, modelsPath: null, modelsStorePath: join(sandbox, 'models-cache.json'), refreshOnCreate: false });
   const registry = new ModelRegistry(runtime);
-  const extensionRuntime = createExtensionRuntime();
-  extensionRuntime.registerProvider = (id, config) => registry.registerProvider(id, config);
-  const paths = [];
-  if (profile === 'personal') {
-    const gate = join(sandbox, 'gate');
-    cpSync(resolve(sourceRoot, 'dot_pi/private_agent/extensions/openrouter-gate'), gate, { recursive: true });
-    writeFileSync(join(gate, 'config.json'), JSON.stringify({ enabled: true, allowedModels: [nativeId, chatId] }));
-    paths.push(join(gate, 'index.ts'), join(plusRoot, 'extensions/openrouter-routing/index.ts'));
-  } else {
-    await runtime.setRuntimeApiKey('openrouter', 'fixture-only', { allowNetwork: false });
-  }
-  const loaded = await loadExtensions(paths, sandbox, undefined, extensionRuntime);
-  assert.deepEqual(loaded.errors, []);
-  for (const registration of extensionRuntime.pendingProviderRegistrations) registry.registerProvider(registration.name, registration.config);
-  const ctx = { modelRegistry: registry, hasUI: false, ui: { notify() {}, setStatus() {} } };
-  const emit = async name => { for (const extension of loaded.extensions) for (const handler of extension.handlers.get(name) ?? []) await handler({ type: name }, ctx); };
-  const command = async (name, args) => {
-    const owner = loaded.extensions.find(e => e.commands.has(name));
-    assert.ok(owner, `missing command ${name}`);
-    await owner.commands.get(name).handler(args, ctx);
-  };
-  await emit('session_start');
-  if (profile === 'personal') {
-    await command('openrouter-sync', '');
-    assert.equal(registry.getModelOfType('classifier', 'openrouter', nativeId), undefined, 'actual plus chat overlay erases native before gate hook');
-  }
-  await emit('resources_discover');
-  await emit('before_agent_start');
-  await emit('model_select');
+  await runtime.setRuntimeApiKey('openrouter', 'fixture-only', { allowNetwork: false });
   const native = registry.getModelOfType('classifier', 'openrouter', nativeId);
   assert.equal(native?.type, 'classifier');
   assert.ok((await registry.getAvailableOfType('classifier', 'openrouter')).some(m => m.id === nativeId));
@@ -87,42 +56,9 @@ try {
   assert.equal(completed.content[0].text, 'completed scripted chat');
   for (const request of traffic.filter(t => /\/(systemone|chat\/completions)$/.test(t.url))) assert.equal(request.headers.authorization, 'Bearer fixture-only');
   assert.equal(Object.hasOwn(native, 'apiKey'), false);
-  if (profile === 'personal') {
-    const request = traffic.find(t => t.url.endsWith('/chat/completions'));
-    assert.equal(request.body.model, chatId);
-    assert.equal(request.headers['http-referer'], 'https://github.com/olixis/pi-openrouter-plus');
-    assert.equal(request.headers['x-title'], 'pi-openrouter-realtime');
-    await command('openrouter', 'off');
-    await command('openrouter-sync', '');
-    await emit('resources_discover');
-    assert.equal(registry.getModelOfType('classifier', 'openrouter', nativeId), undefined);
-    assert.equal((await registry.getAvailableOfType('classifier', 'openrouter')).length, 0);
-    assert.equal(process.env.OPENROUTER_API_KEY, undefined);
-    assert.equal(await registry.getApiKeyForProvider('openrouter'), undefined);
-    assert.equal(registry.getRegisteredProviderConfig('openrouter').apiKey, '$OPENROUTER_API_KEY');
-    const before = traffic.filter(t => t.url.endsWith('/systemone')).length;
-    const refused = await registry.classify(native, { state: { ready: true }, questions: { ready: { type: 'bool', instructions: 'Is the explicit ready flag true?', criteria: { true: 'ready is true', false: 'ready is false' } } } }, { maxRetries: 0 });
-    console.log(JSON.stringify({ profile, nativeId, allowedNativeSuccess: result.stopReason, completedChat: completed.content[0].text, offDiscoveryHidden: true, offAvailabilityEmpty: true, staleNativeAfterOff: refused.stopReason, nativeCalls: traffic.filter(t => t.url.endsWith('/systemone')).length, unexpected }));
-    assert.equal(refused.stopReason, 'error', 'off must refuse even a previously discovered native model');
-    assert.equal(traffic.filter(t => t.url.endsWith('/systemone')).length, before);
-    await command('openrouter', 'on');
-    writeFileSync(join(sandbox, 'gate/config.json'), JSON.stringify({ enabled: true, allowedModels: [chatId] }));
-    await command('openrouter', 'reload');
-    await command('openrouter-sync', '');
-    await emit('before_agent_start');
-    assert.equal(registry.getModelOfType('classifier', 'openrouter', nativeId), undefined);
-    assert.equal((await registry.getAvailableOfType('classifier', 'openrouter')).length, 0);
-    writeFileSync(join(sandbox, 'gate/config.json'), JSON.stringify({ enabled: true, allowedModels: [nativeId, chatId] }));
-    await command('openrouter', 'reload');
-    await command('openrouter-sync', '');
-    await emit('resources_discover');
-    assert.equal(registry.getModelOfType('classifier', 'openrouter', nativeId)?.type, 'classifier');
-    assert.ok((await registry.getAvailableOfType('classifier', 'openrouter')).some(m => m.id === nativeId));
-    assert.equal(await registry.getApiKeyForProvider('openrouter'), 'fixture-only');
-  } else assert.equal(loaded.extensions.length, 0);
   assert.deepEqual(unexpected, []);
   assert.equal(traffic.filter(t => t.url.endsWith('/systemone')).length, 1);
-  console.log(JSON.stringify({ profile, nativeId, nativeCalls: 1, completedChat: completed.content[0].text, traffic: traffic.map(t => ({ url: t.url, authorization: t.headers.authorization ?? null })), unexpected, personalComposition: profile === 'personal' }));
+  console.log(JSON.stringify({ profile, nativeId, nativeCalls: 1, completedChat: completed.content[0].text, traffic: traffic.map(t => ({ url: t.url, authorization: t.headers.authorization ?? null })), unexpected }));
 } finally {
   globalThis.fetch = oldFetch;
   if (oldHome === undefined) delete process.env.HOME; else process.env.HOME = oldHome;

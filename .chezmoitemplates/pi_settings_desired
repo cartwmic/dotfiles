@@ -78,26 +78,23 @@
     "mode": "only"
   },
   "packages": [
-    "https://github.com/cartwmic/pi-rtk-optimizer",
 {{- if eq .profile "axon-work-computer" }}
+    "https://github.com/cartwmic/pi-rtk-optimizer",
     "https://github.com/cartwmic/pi-sub",
     "https://github.com/cartwmic/pi-token-usage",
-{{- end }}
     "https://github.com/cartwmic/pi-subagents",
     "https://github.com/hk-vk/pi-connect",
     "https://github.com/cartwmic/pi-cursor",
-{{- if eq .profile "personal" }}
-    "https://github.com/cartwmic/pi-codex-fast",
-    "https://github.com/olixis/pi-openrouter-plus",
+    "https://github.com/cartwmic/system-one-tools",
+    "npm:@juicesharp/rpiv-ask-user-question",
+    "npm:@injaneity/pi-computer-use",
+    "npm:@narumitw/pi-stamp"
+{{- else if eq .profile "personal" }}
     {
       "source": "git:github.com/cartwmic/pi-claude-request-compat@9ecb03a8cafa77b555f08f7d640762adeb89d219",
       "extensions": []
-    },
+    }
 {{- end }}
-    "https://github.com/cartwmic/system-one-tools",
-    "npm:@juicesharp/rpiv-ask-user-question",
-    "npm:@injaneity/pi-computer-use"{{- if eq .profile "axon-work-computer" }},
-    "npm:@narumitw/pi-stamp"{{- end }}
   ],
   "compaction": {
     "enabled": false,
